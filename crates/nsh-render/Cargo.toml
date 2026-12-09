@@ -1,0 +1,20 @@
+[package]
+name = "nsh-render"
+description = "Skia painter and text engine for NSH Motion."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nsh-core.workspace = true
+nsh-scene = { path = "../nsh-scene" }
+skia-safe.workspace = true
+
+[dev-dependencies]
+nsh-media = { path = "../nsh-media" }

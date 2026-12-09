@@ -1,0 +1,791 @@
+//! The render pipeline: one engine steps a composition and turns its mount
+//! batches into display lists; N painter threads rasterize them with Skia into
+//! straight RGBA; a pump reorders the frames, repeats held ones, and writes
+//! them to ffmpeg through `nsh_media::OrderedWriter`.
+//!
+//! Painting never feeds back into the engine, so the worker count cannot change
+//! a pixel: a frame is a pure function of its display list.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use nsh_core::{Points, Size};
+use nsh_media::{
+    AudioInput, Codec, EncoderConfig, FfmpegEncoder, Fps, Frame, FrameSender, FrameSize, Hardware, ImageSequence,
+    OrderedWriter,
+};
+use nsh_render::{Painter, SkiaTextEngine};
+use nsh_scene::{DisplayItem, DisplayList, Scene};
+use serde_json::Value;
+
+use crate::{Driver, DriverOptions, Error, bundle::Bundle, bundle::compile, driver::CompositionMeta};
+
+/// A closed range of composition frames: `start` and `end` both render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl FrameRange {
+    /// A range; `end` must not be before `start`.
+    pub fn new(start: u32, end: u32) -> Result<Self, Error> {
+        if end < start {
+            return Err(Error::invalid(format!("frame range {start}-{end} ends before it starts")));
+        }
+        Ok(Self { start, end })
+    }
+
+    /// How many frames the range holds.
+    pub fn count(self) -> u32 {
+        self.end.saturating_sub(self.start).saturating_add(1)
+    }
+}
+
+/// Everything a video render needs.
+#[derive(Clone, Debug)]
+pub struct RenderJob {
+    /// The TSX entry: a file, or an app directory whose `nsh.json` names one.
+    pub entry: PathBuf,
+    /// The composition id; `None` renders the first registered one.
+    pub composition: Option<String>,
+    /// The output video; the container comes from its extension.
+    pub output: PathBuf,
+    pub codec: Codec,
+    /// Quality for x264/x265/VP9; `None` uses the codec's default.
+    pub crf: Option<u8>,
+    /// Video bitrate in bits per second; wins over `crf`.
+    pub bitrate: Option<u64>,
+    pub hardware: Hardware,
+    /// Render only these frames; `None` renders the whole composition.
+    pub frames: Option<FrameRange>,
+    /// Painter threads; `None` uses `min(4, cores)`.
+    pub concurrency: Option<usize>,
+    /// Device pixels per point: `0.5` renders a half-resolution preview.
+    pub scale: f32,
+    /// A JSON object merged over the composition's `defaultProps`.
+    pub props: Option<Value>,
+    /// Write a blake3 hash of every frame's RGBA to this file.
+    pub frame_hashes: Option<PathBuf>,
+}
+
+impl RenderJob {
+    /// An H.264 job at full scale with the default painters.
+    pub fn new(entry: impl Into<PathBuf>, output: impl Into<PathBuf>) -> Self {
+        Self {
+            entry: entry.into(),
+            composition: None,
+            output: output.into(),
+            codec: Codec::H264,
+            crf: None,
+            bitrate: None,
+            hardware: Hardware::Auto,
+            frames: None,
+            concurrency: None,
+            scale: 1.0,
+            props: None,
+            frame_hashes: None,
+        }
+    }
+}
+
+/// What a finished video render produced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderSummary {
+    pub frames: u32,
+    /// Frames rasterized.
+    pub painted: u32,
+    /// Frames whose display list matched the previous painted frame's and that reused its pixels.
+    pub deduped: u32,
+    pub elapsed: Duration,
+    /// Frames per second of wall time, not the composition's frame rate.
+    pub fps: f64,
+    pub output: PathBuf,
+}
+
+/// Frame-stepping and painting progress, delivered on the caller's thread.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// The last frame the engine stepped (it runs ahead of the painters).
+    pub frame: u32,
+    /// The number of frames the job renders.
+    pub total: u32,
+    /// Frames rasterized so far.
+    pub painted: u32,
+    /// Held frames written so far.
+    pub deduped: u32,
+}
+
+impl Progress {
+    /// Frames written to the output so far.
+    pub fn done(&self) -> u32 {
+        self.painted + self.deduped
+    }
+}
+
+/// One frame to PNG.
+#[derive(Clone, Debug)]
+pub struct StillJob {
+    pub entry: PathBuf,
+    pub composition: Option<String>,
+    pub output: PathBuf,
+    /// The composition frame to render.
+    pub frame: u32,
+    pub scale: f32,
+    pub props: Option<Value>,
+}
+
+impl StillJob {
+    pub fn new(entry: impl Into<PathBuf>, output: impl Into<PathBuf>) -> Self {
+        Self { entry: entry.into(), composition: None, output: output.into(), frame: 0, scale: 1.0, props: None }
+    }
+}
+
+/// What a still render produced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StillSummary {
+    pub frame: u32,
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub elapsed: Duration,
+}
+
+/// A PNG sequence job.
+#[derive(Clone, Debug)]
+pub struct FramesJob {
+    pub entry: PathBuf,
+    pub composition: Option<String>,
+    /// The directory that receives `frame-00000.png` and so on.
+    pub output: PathBuf,
+    pub frames: Option<FrameRange>,
+    pub concurrency: Option<usize>,
+    pub scale: f32,
+    pub props: Option<Value>,
+}
+
+impl FramesJob {
+    pub fn new(entry: impl Into<PathBuf>, output: impl Into<PathBuf>) -> Self {
+        Self {
+            entry: entry.into(),
+            composition: None,
+            output: output.into(),
+            frames: None,
+            concurrency: None,
+            scale: 1.0,
+            props: None,
+        }
+    }
+}
+
+/// What a PNG sequence render produced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FramesSummary {
+    pub frames: u32,
+    pub dir: PathBuf,
+    pub elapsed: Duration,
+}
+
+/// Renders a composition to a video file. The callback runs on the calling
+/// thread, once per stepped or written frame.
+pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<RenderSummary, Error> {
+    let started = Instant::now();
+    let config = RunConfig {
+        entry: job.entry.clone(),
+        composition: job.composition.clone(),
+        scale: job.scale,
+        props: job.props.clone(),
+        frames: job.frames,
+        concurrency: job.concurrency,
+        frame_hashes: job.frame_hashes.clone(),
+        mode: Mode::Video {
+            output: job.output.clone(),
+            codec: job.codec,
+            crf: job.crf,
+            bitrate: job.bitrate,
+            hardware: job.hardware,
+        },
+    };
+    let (outcome, painted, deduped) = spawn(config, progress)?;
+    let elapsed = started.elapsed();
+    Ok(RenderSummary {
+        frames: outcome.frames,
+        painted,
+        deduped,
+        elapsed,
+        fps: f64::from(outcome.frames) / elapsed.as_secs_f64().max(f64::EPSILON),
+        output: outcome.output,
+    })
+}
+
+/// Renders one composition frame to a PNG.
+pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
+    let started = Instant::now();
+    let config = RunConfig {
+        entry: job.entry.clone(),
+        composition: job.composition.clone(),
+        scale: job.scale,
+        props: job.props.clone(),
+        frames: Some(FrameRange { start: job.frame, end: job.frame }),
+        concurrency: Some(1),
+        frame_hashes: None,
+        mode: Mode::Png { path: job.output.clone() },
+    };
+    let (outcome, _, _) = spawn(config, |_| {})?;
+    Ok(StillSummary {
+        frame: job.frame,
+        path: job.output.clone(),
+        width: outcome.width,
+        height: outcome.height,
+        elapsed: started.elapsed(),
+    })
+}
+
+/// Renders a frame range to `frame-00000.png` files in a directory. The
+/// callback runs on the calling thread like [`render`]'s.
+pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<FramesSummary, Error> {
+    let started = Instant::now();
+    let config = RunConfig {
+        entry: job.entry.clone(),
+        composition: job.composition.clone(),
+        scale: job.scale,
+        props: job.props.clone(),
+        frames: job.frames,
+        concurrency: job.concurrency,
+        frame_hashes: None,
+        mode: Mode::PngSequence { dir: job.output.clone() },
+    };
+    let (outcome, _, _) = spawn(config, progress)?;
+    Ok(FramesSummary { frames: outcome.frames, dir: job.output.clone(), elapsed: started.elapsed() })
+}
+
+/// The compositions a TSX entry registers, without selecting one.
+pub fn compositions(entry: &Path) -> Result<Vec<CompositionMeta>, Error> {
+    let bundle = compile(entry)?;
+    let viewport = Size::new(Points(1920.0), Points(1080.0));
+    let driver = Driver::start(&bundle, viewport, 1.0, nsh_core::ApproxTextEngine)?;
+    Ok(driver.compositions())
+}
+
+#[derive(Clone, Debug)]
+struct RunConfig {
+    entry: PathBuf,
+    composition: Option<String>,
+    scale: f32,
+    props: Option<Value>,
+    frames: Option<FrameRange>,
+    concurrency: Option<usize>,
+    frame_hashes: Option<PathBuf>,
+    mode: Mode,
+}
+
+#[derive(Clone, Debug)]
+enum Mode {
+    Video { output: PathBuf, codec: Codec, crf: Option<u8>, bitrate: Option<u64>, hardware: Hardware },
+    PngSequence { dir: PathBuf },
+    Png { path: PathBuf },
+}
+
+struct RunOutcome {
+    output: PathBuf,
+    frames: u32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug)]
+enum Event {
+    Stepped { frame: u32, total: u32 },
+    Wrote { duplicate: bool },
+    Hash { index: u32, digest: [u8; 32] },
+}
+
+/// One unit of painter work.
+enum Task {
+    Paint { index: u32, list: DisplayList },
+    Duplicate { index: u32 },
+}
+
+struct FrameJob {
+    index: u32,
+    kind: FrameKind,
+}
+
+enum FrameKind {
+    Paint(Frame),
+    Duplicate,
+}
+
+#[derive(Clone)]
+enum Sink {
+    /// Hand the frame to the pump, which writes it to ffmpeg in order.
+    Pump(SyncSender<FrameJob>),
+    /// Write `frame-00000.png` and so on.
+    PngSequence(ImageSequence),
+    /// Write one PNG.
+    Png(PathBuf),
+}
+
+impl Sink {
+    fn store(&self, index: u32, frame: Frame, events: &Sender<Event>) -> Result<(), Error> {
+        match self {
+            Self::Pump(sender) => sender
+                .send(FrameJob { index, kind: FrameKind::Paint(frame) })
+                .map_err(|_| Error::Media(nsh_media::MediaError::Writer("the frame pump stopped".into()))),
+            Self::PngSequence(sequence) => {
+                sequence.write(u64::from(index), &frame)?;
+                let _ = events.send(Event::Wrote { duplicate: false });
+                Ok(())
+            }
+            Self::Png(path) => {
+                nsh_media::write_png(path, &frame)?;
+                let _ = events.send(Event::Wrote { duplicate: false });
+                Ok(())
+            }
+        }
+    }
+
+    fn duplicate(&self, index: u32) -> Result<(), Error> {
+        match self {
+            Self::Pump(sender) => sender
+                .send(FrameJob { index, kind: FrameKind::Duplicate })
+                .map_err(|_| Error::Media(nsh_media::MediaError::Writer("the frame pump stopped".into()))),
+            _ => Err(Error::invalid("a still sequence cannot repeat a held frame")),
+        }
+    }
+}
+
+fn spawn(
+    config: RunConfig,
+    mut progress: impl FnMut(Progress) + Send + 'static,
+) -> Result<(RunOutcome, u32, u32), Error> {
+    let hash_path = config.frame_hashes.clone();
+    let (events, received) = mpsc::channel();
+    let handle = thread::Builder::new()
+        .name("nsh-motion-engine".into())
+        .spawn(move || run(config, events))
+        .map_err(|error| Error::io("spawning the render thread", error))?;
+
+    let mut state = Progress::default();
+    let mut hashes: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
+    for event in received {
+        match event {
+            Event::Stepped { frame, total } => {
+                state.frame = frame;
+                state.total = total;
+            }
+            Event::Wrote { duplicate } => {
+                if duplicate {
+                    state.deduped += 1;
+                } else {
+                    state.painted += 1;
+                }
+            }
+            Event::Hash { index, digest } => {
+                hashes.insert(index, digest);
+            }
+        }
+        progress(state);
+    }
+
+    let outcome = match handle.join() {
+        Ok(result) => result?,
+        Err(_) => return Err(Error::engine("the render thread panicked")),
+    };
+    if let Some(path) = hash_path {
+        write_hashes(&path, &hashes)?;
+    }
+    Ok((outcome, state.painted, state.deduped))
+}
+
+fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
+    if !config.scale.is_finite() || config.scale <= 0.0 {
+        return Err(Error::invalid(format!("scale must be positive, got {}", config.scale)));
+    }
+    let concurrency = config.concurrency.unwrap_or_else(default_concurrency).max(1);
+    let video = matches!(config.mode, Mode::Video { .. });
+    let output = match &config.mode {
+        Mode::Video { output, .. } => output.clone(),
+        Mode::PngSequence { dir } => dir.clone(),
+        Mode::Png { path } => path.clone(),
+    };
+
+    let bundle = compile(&config.entry)?;
+    let audio = if video { collect_audio(&bundle, &config)? } else { Vec::new() };
+
+    let viewport = Size::new(Points(1920.0), Points(1080.0));
+    let mut driver = Driver::start_with(
+        &bundle,
+        viewport,
+        config.scale,
+        SkiaTextEngine::new(),
+        DriverOptions { track_animations: false, ..DriverOptions::default() },
+    )?;
+    if let Some(props) = &config.props {
+        driver.set_props(props.clone())?;
+    }
+    let meta = driver.select(config.composition.as_deref())?;
+    let range = resolve_range(config.frames, &meta)?;
+    let width = ((meta.width as f32) * config.scale).round().max(1.0) as u32;
+    let height = ((meta.height as f32) * config.scale).round().max(1.0) as u32;
+    let size = FrameSize::new(width, height);
+
+    let mut pump = None;
+    let sink = match &config.mode {
+        Mode::Video { output, codec, crf, bitrate, hardware } => {
+            let fps = fps_from_f64(meta.fps)?;
+            let mut encoder = EncoderConfig::new(output.clone(), size, fps, u64::from(range.count()), *codec);
+            if let Some(crf) = crf {
+                encoder.crf = Some(*crf);
+            }
+            if let Some(bitrate) = bitrate {
+                encoder.bitrate = Some(*bitrate);
+            }
+            encoder.hardware = *hardware;
+            encoder.audio = audio_inputs(&audio, bundle.asset_root())?;
+            encoder.validate().map_err(Error::Media)?;
+            let writer = OrderedWriter::new(FfmpegEncoder::spawn(encoder)?, 4)?;
+            let (job_sender, jobs) = mpsc::sync_channel(concurrency * 2);
+            let pump_events = events.clone();
+            let hashes = config.frame_hashes.is_some();
+            let first = range.start;
+            pump = Some(
+                thread::Builder::new()
+                    .name("nsh-motion-pump".into())
+                    .spawn(move || pump_frames(writer, jobs, hashes, first, pump_events))
+                    .map_err(|error| Error::io("spawning the frame pump thread", error))?,
+            );
+            Sink::Pump(job_sender)
+        }
+        Mode::PngSequence { dir } => Sink::PngSequence(ImageSequence::png(dir.clone())),
+        Mode::Png { path } => Sink::Png(path.clone()),
+    };
+
+    let (work_sender, work) = mpsc::sync_channel::<Task>(concurrency * 2);
+    let work = Arc::new(Mutex::new(work));
+    let asset_root = bundle.asset_root().to_path_buf();
+    let mut painters = Vec::with_capacity(concurrency);
+    for index in 0..concurrency {
+        let sink = sink.clone();
+        let work = work.clone();
+        let events = events.clone();
+        let root = asset_root.clone();
+        let handle = thread::Builder::new()
+            .name(format!("nsh-motion-paint-{index}"))
+            .spawn(move || paint(sink, work, events, root))
+            .map_err(|error| Error::io("spawning a paint thread", error))?;
+        painters.push(handle);
+    }
+
+    // Images arrive as bytes in the mount batch and decode synchronously, so
+    // there is nothing asynchronous to wait on; the hook reports whether the
+    // preload of the last list stayed clean, and a broken image fails the render
+    // where the list is built.
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let ready_flag = ready.clone();
+    driver.set_ready_hook(move || ready_flag.load(std::sync::atomic::Ordering::Relaxed));
+
+    let mut scene = Scene::new(meta.size(), config.scale);
+    let mut preloader = Painter::new();
+    preloader.set_asset_root(Some(asset_root));
+    let mut seen_images: HashSet<Arc<str>> = HashSet::new();
+    let mut last_painted: Option<([u8; 32], u32)> = None;
+
+    let stepped = (|| -> Result<(), Error> {
+        for frame in 0..=range.end {
+            let output = driver.step(frame)?;
+            for batch in &output.batches {
+                scene.apply(batch);
+            }
+            let finished = scene.tick(meta.time(frame));
+            driver.report_finished(finished)?;
+            if frame < range.start {
+                continue;
+            }
+            let list = scene.display_list();
+            if has_new_image(&list, &mut seen_images)
+                && let Some(error) = preloader.preload(&list).into_iter().next()
+            {
+                ready.store(false, std::sync::atomic::Ordering::Relaxed);
+                return Err(Error::Render(error));
+            }
+            let hash = list.hash();
+            let duplicate = last_painted.is_some_and(|(previous, _)| previous == hash);
+            let task = if duplicate {
+                Task::Duplicate { index: frame }
+            } else {
+                last_painted = Some((hash, frame));
+                Task::Paint { index: frame, list }
+            };
+            work_sender.send(task).map_err(|_| Error::engine("the paint workers stopped"))?;
+            let _ = events.send(Event::Stepped { frame, total: range.count() });
+        }
+        Ok(())
+    })();
+
+    drop(work_sender);
+    let mut failure = stepped.err();
+    for handle in painters {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failure = failure.or(Some(error)),
+            Err(_) => failure = failure.or(Some(Error::engine("a paint thread panicked"))),
+        }
+    }
+    drop(sink);
+    if let Some(pump) = pump {
+        match pump.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failure = failure.or(Some(error)),
+            Err(_) => failure = failure.or(Some(Error::engine("the frame pump panicked"))),
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(RunOutcome { output, frames: range.count(), width, height })
+}
+
+fn paint(
+    sink: Sink,
+    work: Arc<Mutex<Receiver<Task>>>,
+    events: Sender<Event>,
+    asset_root: PathBuf,
+) -> Result<(), Error> {
+    let mut painter = Painter::new();
+    painter.set_asset_root(Some(asset_root));
+    loop {
+        let task = {
+            let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            receiver.recv()
+        };
+        match task {
+            Ok(Task::Paint { index, list }) => {
+                let width = list.size().width.round().max(1.0) as u32;
+                let height = list.size().height.round().max(1.0) as u32;
+                let mut buffer = vec![0u8; width as usize * height as usize * 4];
+                painter.paint(&list, &mut buffer)?;
+                let frame = Frame::new(FrameSize::new(width, height), buffer)?;
+                sink.store(index, frame, &events)?;
+            }
+            Ok(Task::Duplicate { index }) => sink.duplicate(index)?,
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+/// Reorders painted frames, keeps the pixels of a frame that held ones repeat,
+/// and writes every index to the ordered writer exactly once.
+fn pump_frames(
+    writer: OrderedWriter,
+    jobs: Receiver<FrameJob>,
+    hashes: bool,
+    first: u32,
+    events: Sender<Event>,
+) -> Result<(), Error> {
+    let sender = writer.sender();
+    let mut pending: BTreeMap<u32, FrameKind> = BTreeMap::new();
+    let mut next = first;
+    let mut held: Option<(u32, Frame)> = None;
+    let mut held_pixels: Option<Frame> = None;
+    for job in jobs {
+        pending.insert(job.index, job.kind);
+        while let Some(kind) = pending.remove(&next) {
+            match kind {
+                FrameKind::Paint(frame) => {
+                    if let Some((index, previous)) = held.take() {
+                        write_frame(&sender, hashes, &events, first, index, previous, false)?;
+                    }
+                    held = Some((next, frame));
+                    held_pixels = None;
+                }
+                FrameKind::Duplicate => {
+                    if let Some((index, frame)) = held.take() {
+                        let copy = frame.clone();
+                        write_frame(&sender, hashes, &events, first, index, frame, false)?;
+                        write_frame(&sender, hashes, &events, first, next, copy.clone(), true)?;
+                        held_pixels = Some(copy);
+                    } else if let Some(pixels) = held_pixels.as_ref() {
+                        write_frame(&sender, hashes, &events, first, next, pixels.clone(), true)?;
+                    } else {
+                        return Err(Error::Media(nsh_media::MediaError::Writer(format!(
+                            "frame {next} is held but no earlier frame was painted"
+                        ))));
+                    }
+                }
+            }
+            next = next.saturating_add(1);
+        }
+    }
+    if let Some((index, frame)) = held.take() {
+        write_frame(&sender, hashes, &events, first, index, frame, false)?;
+    }
+    drop(sender);
+    writer.finish().map_err(Error::Media)?;
+    Ok(())
+}
+
+fn write_frame(
+    sender: &FrameSender,
+    hashes: bool,
+    events: &Sender<Event>,
+    first: u32,
+    index: u32,
+    frame: Frame,
+    duplicate: bool,
+) -> Result<(), Error> {
+    if hashes {
+        let digest = blake3::hash(frame.data());
+        let _ = events.send(Event::Hash { index, digest: *digest.as_bytes() });
+    }
+    let _ = events.send(Event::Wrote { duplicate });
+    // The encoder counts output frames from 0; the hash and the events keep the
+    // composition's frame numbers.
+    sender.send(u64::from(index - first), frame).map_err(Error::Media)
+}
+
+/// The audio pre-pass: registers every `<Audio>` the composition mounts over
+/// its whole duration, then drops the engine. Audio must be known before ffmpeg
+/// starts, and a clip inside a `<Sequence>` only posts when that sequence shows.
+fn collect_audio(bundle: &Bundle, config: &RunConfig) -> Result<Vec<crate::AudioClip>, Error> {
+    let viewport = Size::new(Points(1920.0), Points(1080.0));
+    let mut driver = Driver::start(bundle, viewport, 1.0, SkiaTextEngine::new())?;
+    if let Some(props) = &config.props {
+        driver.set_props(props.clone())?;
+    }
+    let meta = driver.select(config.composition.as_deref())?;
+    for frame in 0..meta.duration_in_frames {
+        driver.step(frame)?;
+    }
+    Ok(driver.audio_clips())
+}
+
+fn audio_inputs(clips: &[crate::AudioClip], asset_root: &Path) -> Result<Vec<AudioInput>, Error> {
+    let mut inputs = Vec::with_capacity(clips.len());
+    for clip in clips {
+        let path = resolve_audio(&clip.src, asset_root)?;
+        let mut input = AudioInput::new(path);
+        input.start_s = clip.start_s.max(0.0);
+        input.trim_start_s = clip.trim_start_s.max(0.0);
+        input.volume = clip.volume.clamp(0.0, 1.0);
+        // The enclosing sequence's end cuts the clip even when it sets no trim.
+        let sequence_seconds = clip.end_s.map(|end| (end - clip.start_s).max(0.0));
+        input.trim_end_s = match (clip.trim_end_s, sequence_seconds) {
+            (Some(trim), Some(seconds)) => Some(trim.min(clip.trim_start_s + seconds)),
+            (Some(trim), None) => Some(trim),
+            (None, Some(seconds)) => Some(clip.trim_start_s + seconds),
+            (None, None) => None,
+        };
+        inputs.push(input);
+    }
+    Ok(inputs)
+}
+
+fn resolve_audio(src: &str, asset_root: &Path) -> Result<PathBuf, Error> {
+    if src.starts_with("http://") || src.starts_with("https://") {
+        return Err(Error::invalid(format!("audio {src:?} is a URL: a headless render only muxes local files")));
+    }
+    if src.starts_with("data:") {
+        return Err(Error::invalid("audio data URIs are not supported yet: use a file path or an asset import"));
+    }
+    let path = if let Some(rest) = src.strip_prefix("asset:/") {
+        asset_root.join(rest)
+    } else if Path::new(src).is_absolute() {
+        PathBuf::from(src)
+    } else {
+        asset_root.join(src)
+    };
+    let metadata =
+        std::fs::metadata(&path).map_err(|error| Error::io(format!("reading audio {}", path.display()), error))?;
+    if !metadata.is_file() {
+        return Err(Error::invalid(format!("audio {} is not a file", path.display())));
+    }
+    Ok(path)
+}
+
+fn resolve_range(frames: Option<FrameRange>, meta: &CompositionMeta) -> Result<FrameRange, Error> {
+    let range = frames.unwrap_or(FrameRange { start: 0, end: meta.duration_in_frames.saturating_sub(1) });
+    if range.end >= meta.duration_in_frames {
+        return Err(Error::invalid(format!(
+            "frame range {}-{} is outside the composition's {} frames",
+            range.start, range.end, meta.duration_in_frames
+        )));
+    }
+    Ok(range)
+}
+
+fn default_concurrency() -> usize {
+    thread::available_parallelism().map(|cores| cores.get()).unwrap_or(1).clamp(1, 4)
+}
+
+fn fps_from_f64(fps: f64) -> Result<Fps, Error> {
+    if !fps.is_finite() || fps <= 0.0 || fps > 10_000.0 {
+        return Err(Error::invalid(format!("the composition's fps must be positive, got {fps}")));
+    }
+    let whole = fps.round();
+    if (fps - whole).abs() < 1e-6 {
+        return Fps::try_new(whole as u32, 1).map_err(Error::Media);
+    }
+    for numerator in [23u32, 24, 29, 30, 47, 48, 59, 60, 119, 120] {
+        if (fps - f64::from(numerator) * 1000.0 / 1001.0).abs() < 1e-3 {
+            return Fps::try_new(numerator * 1000, 1001).map_err(Error::Media);
+        }
+    }
+    Fps::try_new((fps * 1000.0).round() as u32, 1000).map_err(Error::Media)
+}
+
+/// True when the list draws an image key the render has not seen yet.
+fn has_new_image(list: &DisplayList, seen: &mut HashSet<Arc<str>>) -> bool {
+    let mut new = false;
+    for item in list.items() {
+        if let DisplayItem::Image(image) = item {
+            new |= seen.insert(image.key.clone());
+        }
+    }
+    new
+}
+
+fn write_hashes(path: &Path, hashes: &BTreeMap<u32, [u8; 32]>) -> Result<(), Error> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|error| Error::io(format!("creating {}", parent.display()), error))?;
+    }
+    let mut text = String::with_capacity(hashes.len() * 71);
+    for (index, digest) in hashes {
+        text.push_str(&format!("{index:05} "));
+        for byte in digest {
+            text.push_str(&format!("{byte:02x}"));
+        }
+        text.push('\n');
+    }
+    std::fs::write(path, text).map_err(|error| Error::io(format!("writing {}", path.display()), error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_rates_become_exact_rationals() {
+        assert_eq!(fps_from_f64(30.0).unwrap().as_arg(), "30/1");
+        assert_eq!(fps_from_f64(23.976).unwrap().as_arg(), "24000/1001");
+        assert_eq!(fps_from_f64(29.97).unwrap().as_arg(), "30000/1001");
+        assert_eq!(fps_from_f64(12.5).unwrap().as_arg(), "12500/1000");
+        assert!(fps_from_f64(0.0).is_err());
+        assert!(fps_from_f64(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn ranges_validate_their_order() {
+        assert!(FrameRange::new(5, 4).is_err());
+        assert_eq!(FrameRange::new(5, 5).unwrap().count(), 1);
+        assert_eq!(FrameRange::new(0, 9).unwrap().count(), 10);
+    }
+}

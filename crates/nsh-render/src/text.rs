@@ -1,0 +1,605 @@
+//! Skia Paragraph text: the engine the core measures with and the Send layout summary the painter redraws.
+//!
+//! A layout is typeset on the engine thread. The painter cannot keep the Paragraph (it is not Send), so
+//! [`SkiaTextLayout`] carries every input of typesetting, and the painter rebuilds the Paragraph from it
+//! with the same FontCollection configuration. Both paths go through [`build_paragraph`], which is what
+//! keeps measurement and painting in agreement.
+
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
+
+use nsh_core::{
+    AttachmentAlignments, AttributedText, DecorationStyle, EllipsizeMode, Points, ResolvedTextStyle, Size, TextAlign,
+    TextEngine, TextLayout, TextLine, TextOptions, geometry::px, platform::Locale,
+};
+use skia_safe::{
+    Color, FontStyle, Point,
+    font_style::{Slant, Weight, Width},
+    textlayout::{
+        FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, StrutStyle, TextAlign as SkTextAlign,
+        TextDecoration as SkTextDecoration, TextDecorationStyle, TextDirection, TextShadow as SkTextShadow, TextStyle,
+        TypefaceFontProvider,
+    },
+};
+
+use crate::{
+    fonts::{self, DEFAULT_FONT_FAMILY},
+    hash::Fnv,
+};
+
+/// A width wide enough that no line wraps: Skia wants a finite layout width.
+const NATURAL_WIDTH: f32 = 1.0e7;
+
+/// Typesetting state for one text, reused at every width the layout engine measures.
+pub struct SkiaPrepared {
+    spec: Arc<ParagraphSpec>,
+    paragraph: RefCell<Paragraph>,
+    measured: Cell<Option<(f32, f32, f32)>>,
+}
+
+impl std::fmt::Debug for SkiaPrepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkiaPrepared").field("text", &self.spec.text).field("runs", &self.spec.runs.len()).finish()
+    }
+}
+
+/// The Skia text engine: bundled Inter only, Skia's paragraph cache off, no system fonts.
+pub struct SkiaTextEngine {
+    provider: RefCell<TypefaceFontProvider>,
+    fonts: RefCell<FontCollection>,
+}
+
+impl Default for SkiaTextEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SkiaTextEngine {
+    pub fn new() -> Self {
+        let provider = fonts::new_provider();
+        let fonts = fonts::collection(&provider);
+        Self { provider: RefCell::new(provider), fonts: RefCell::new(fonts) }
+    }
+
+    fn collection(&self) -> FontCollection {
+        self.fonts.borrow().clone()
+    }
+}
+
+impl TextEngine for SkiaTextEngine {
+    type Prepared = SkiaPrepared;
+
+    fn prepare(&self, text: &AttributedText) -> SkiaPrepared {
+        self.prepare_with(text, &AttachmentAlignments::default(), &TextOptions::default())
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        _alignments: &AttachmentAlignments,
+        _options: &TextOptions,
+    ) -> SkiaPrepared {
+        let spec = Arc::new(ParagraphSpec::from_attributed(text));
+        let paragraph = build_paragraph(&self.collection(), &spec);
+        SkiaPrepared { spec, paragraph: RefCell::new(paragraph), measured: Cell::new(None) }
+    }
+
+    fn measure(&self, prepared: &SkiaPrepared, max_width: Option<Points>) -> Size<Points> {
+        let wrap = match max_width {
+            Some(width) if !prepared.spec.no_wrap => width.0.max(1.0),
+            _ => NATURAL_WIDTH,
+        };
+        if let Some((cached, width, height)) = prepared.measured.get()
+            && cached == wrap
+        {
+            return Size::new(Points(width), Points(height));
+        }
+        let mut paragraph = prepared.paragraph.borrow_mut();
+        paragraph.layout(wrap);
+        let width = if prepared.spec.no_wrap {
+            paragraph.max_intrinsic_width()
+        } else {
+            paragraph.max_intrinsic_width().min(wrap)
+        };
+        let height = paragraph.height();
+        prepared.measured.set(Some((wrap, width, height)));
+        Size::new(Points(width), Points(height))
+    }
+
+    fn first_baseline(&self, prepared: &SkiaPrepared, width: Points) -> Option<Points> {
+        let wrap = if prepared.spec.no_wrap { NATURAL_WIDTH } else { width.0.max(1.0) };
+        let mut paragraph = prepared.paragraph.borrow_mut();
+        paragraph.layout(wrap);
+        Some(Points(paragraph.alphabetic_baseline()))
+    }
+
+    // SkParagraph breaks lines greedily, so a width between the measured width and its maximum wraps
+    // at the same places without another typesetting pass.
+    fn breaks_lines_greedily(&self) -> bool {
+        true
+    }
+
+    // Colors are baked into the prepared runs and the layout; see ParagraphSpec.
+    fn draws_colors_from_text(&self) -> bool {
+        false
+    }
+
+    fn layout(&self, prepared: &SkiaPrepared, size: Size<Points>) -> TextLayout {
+        let spec = prepared.spec.clone();
+        let mut paragraph = prepared.paragraph.borrow_mut();
+        let wrap = if spec.no_wrap { NATURAL_WIDTH } else { size.width.0.max(1.0) };
+        paragraph.layout(wrap);
+        let lines = collect_lines(&spec.text, &paragraph);
+        let text_width =
+            if spec.no_wrap { paragraph.max_intrinsic_width() } else { paragraph.max_intrinsic_width().min(wrap) };
+        let layout = SkiaTextLayout {
+            wrap_width: wrap,
+            text_width,
+            text_height: paragraph.height(),
+            baseline: paragraph.alphabetic_baseline(),
+            lines,
+        };
+        TextLayout(Arc::new(layout))
+    }
+
+    fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
+        layout.downcast::<SkiaTextLayout>().map(|layout| layout.lines.clone()).unwrap_or_default()
+    }
+
+    fn register_font(&self, data: &[u8]) -> Result<(), String> {
+        let manager = skia_safe::FontMgr::new();
+        let typeface =
+            manager.new_from_bytes(data, None).ok_or_else(|| "not a TrueType or OpenType font".to_string())?;
+        let mut provider = self.provider.borrow_mut();
+        provider.register_typeface(typeface, None);
+        *self.fonts.borrow_mut() = fonts::collection(&provider);
+        Ok(())
+    }
+}
+
+/// Everything typesetting depends on, in Send form: text, styled runs and block options.
+#[derive(Clone, Debug)]
+pub(crate) struct ParagraphSpec {
+    pub(crate) text: String,
+    pub(crate) runs: Vec<TextRun>,
+    pub(crate) align: TextAlign,
+    pub(crate) max_lines: u32,
+    pub(crate) ellipsize: EllipsizeMode,
+    pub(crate) no_wrap: bool,
+    pub(crate) rtl: bool,
+    pub(crate) locale: Option<Locale>,
+    pub(crate) shadow: Option<ShadowSpec>,
+    pub(crate) strut: Option<RunStyle>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TextRun {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) style: RunStyle,
+}
+
+/// A resolved character style with the OpenType features already expanded from `fontVariant`.
+#[derive(Clone, Debug)]
+pub(crate) struct RunStyle {
+    pub(crate) color: u32,
+    pub(crate) font_size: f32,
+    pub(crate) font_weight: u16,
+    pub(crate) family: Option<Arc<str>>,
+    pub(crate) italic: bool,
+    pub(crate) letter_spacing: f32,
+    pub(crate) line_height: f32,
+    pub(crate) line_height_multiple: f32,
+    pub(crate) underline: bool,
+    pub(crate) line_through: bool,
+    pub(crate) decoration_color: Option<u32>,
+    pub(crate) decoration_style: DecorationStyle,
+    pub(crate) decoration_thickness: Option<f32>,
+    pub(crate) features: Vec<([u8; 4], u32)>,
+    pub(crate) background: Option<BackgroundSpec>,
+}
+
+/// A nested span's background: SkParagraph paints no span boxes, so the painter draws them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BackgroundSpec {
+    pub(crate) color: u32,
+    pub(crate) radius: f32,
+    pub(crate) top: f32,
+    pub(crate) bottom: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShadowSpec {
+    pub(crate) color: u32,
+    pub(crate) offset_x: f32,
+    pub(crate) offset_y: f32,
+    pub(crate) sigma: f32,
+}
+
+impl ParagraphSpec {
+    pub(crate) fn from_attributed(text: &AttributedText) -> Self {
+        let total = utf16_len(&text.text);
+        let mut runs = Vec::with_capacity(text.spans.len());
+        let mut at = 0;
+        for span in &text.spans {
+            let end = span.end.min(total);
+            let start = span.start.min(end).max(at);
+            if start > at {
+                push_default_run(&mut runs, at, start);
+            }
+            if end > start {
+                runs.push(TextRun { start, end, style: RunStyle::from_resolved(&span.style) });
+            }
+            at = end.max(at);
+        }
+        if at < total {
+            push_default_run(&mut runs, at, total);
+        }
+        Self {
+            text: text.text.clone(),
+            runs,
+            align: text.align,
+            max_lines: text.max_lines,
+            ellipsize: text.ellipsize,
+            no_wrap: text.no_wrap,
+            rtl: text.rtl || text.writing_direction == Some(true),
+            locale: text.locale,
+            shadow: text.shadow.map(|shadow| ShadowSpec {
+                color: shadow.color.0,
+                offset_x: shadow.offset_x.0,
+                offset_y: shadow.offset_y.0,
+                // CSS blur radius is two standard deviations; Skia's text shadow takes sigma.
+                sigma: shadow.radius.0 * 0.5,
+            }),
+            strut: text.paragraph_strut.as_ref().map(RunStyle::from_resolved),
+        }
+    }
+
+    pub(crate) fn hash_into(&self, hash: &mut Fnv) {
+        hash.str(&self.text);
+        hash.u32(self.runs.len() as u32);
+        for run in &self.runs {
+            hash.u32(run.start);
+            hash.u32(run.end);
+            run.style.hash_into(hash);
+        }
+        hash.u8(self.align as u8);
+        hash.u32(self.max_lines);
+        hash.u8(self.ellipsize as u8);
+        hash.u8(u8::from(self.no_wrap));
+        hash.u8(u8::from(self.rtl));
+        match self.locale {
+            Some(locale) => hash.str(locale.as_str()),
+            None => hash.str(""),
+        }
+        match &self.shadow {
+            Some(shadow) => {
+                hash.u8(1);
+                hash.u32(shadow.color);
+                hash.f32(shadow.offset_x);
+                hash.f32(shadow.offset_y);
+                hash.f32(shadow.sigma);
+            }
+            None => hash.u8(0),
+        }
+        match &self.strut {
+            Some(strut) => {
+                hash.u8(1);
+                strut.hash_into(hash);
+            }
+            None => hash.u8(0),
+        }
+    }
+}
+
+impl RunStyle {
+    pub(crate) fn from_resolved(style: &ResolvedTextStyle) -> Self {
+        let features = style.font_feature_settings.effective(style.font_variant).collect();
+        Self {
+            color: style.color.0,
+            font_size: style.font_size.0,
+            font_weight: style.font_weight,
+            family: style.font_family.map(|family| family.name()),
+            italic: style.italic,
+            letter_spacing: style.letter_spacing.0,
+            line_height: style.line_height.0,
+            line_height_multiple: style.line_height_multiple,
+            underline: style.decoration.underline,
+            line_through: style.decoration.line_through,
+            decoration_color: style.decoration_color.map(|color| color.0),
+            decoration_style: style.decoration_style,
+            decoration_thickness: style.decoration_thickness.map(|points| points.0),
+            features,
+            background: style.background.map(|background| BackgroundSpec {
+                color: background.color.0,
+                radius: background.radius.0,
+                top: background.top.0,
+                bottom: background.bottom.0,
+            }),
+        }
+    }
+
+    fn hash_into(&self, hash: &mut Fnv) {
+        hash.u32(self.color);
+        hash.f32(self.font_size);
+        hash.u16(self.font_weight);
+        match &self.family {
+            Some(family) => hash.str(family),
+            None => hash.str(""),
+        }
+        hash.u8(u8::from(self.italic));
+        hash.f32(self.letter_spacing);
+        hash.f32(self.line_height);
+        hash.f32(self.line_height_multiple);
+        hash.u8(u8::from(self.underline));
+        hash.u8(u8::from(self.line_through));
+        match self.decoration_color {
+            Some(color) => {
+                hash.u8(1);
+                hash.u32(color);
+            }
+            None => hash.u8(0),
+        }
+        hash.u8(self.decoration_style as u8);
+        match self.decoration_thickness {
+            Some(thickness) => {
+                hash.u8(1);
+                hash.f32(thickness);
+            }
+            None => hash.u8(0),
+        }
+        for (tag, value) in &self.features {
+            hash.bytes(tag);
+            hash.u32(*value);
+        }
+    }
+}
+
+/// The Send form of one final layout: the painter downcasts [`TextLayout`] to this and redraws it.
+#[derive(Clone, Debug)]
+pub struct SkiaTextLayout {
+    pub(crate) wrap_width: f32,
+    pub(crate) text_width: f32,
+    pub(crate) text_height: f32,
+    pub(crate) baseline: f32,
+    pub(crate) lines: Vec<TextLine>,
+}
+
+impl SkiaTextLayout {
+    /// The width the paragraph was laid out at: the box width, or the natural width when no wrap.
+    pub fn wrap_width(&self) -> f32 {
+        self.wrap_width
+    }
+
+    /// The paragraph's height, which can exceed the box when the text overflows.
+    pub fn text_height(&self) -> f32 {
+        self.text_height
+    }
+
+    /// The first line's baseline, from the top of the paragraph.
+    pub fn baseline(&self) -> f32 {
+        self.baseline
+    }
+
+    pub fn lines(&self) -> &[TextLine] {
+        &self.lines
+    }
+}
+
+/// Rebuilds the Paragraph from a layout summary. The engine's prepare and the painter both call this.
+pub(crate) fn paragraph_from_spec(fonts: &FontCollection, spec: &ParagraphSpec) -> Paragraph {
+    build_paragraph(fonts, spec)
+}
+
+fn build_paragraph(fonts: &FontCollection, spec: &ParagraphSpec) -> Paragraph {
+    let mut style = ParagraphStyle::new();
+    // A no-wrap layout is 1e7 pt wide; aligning inside that would put lines off the box, so the
+    // paragraph is laid out flush left and the painter aligns the block to the item.
+    style.set_text_align(if spec.no_wrap { SkTextAlign::Left } else { skia_align(spec.align) });
+    style.set_text_direction(if spec.rtl { TextDirection::RTL } else { TextDirection::LTR });
+    // The bundled family has real weights but no italic face; let Skia slant it rather than drop it.
+    style.set_fake_missing_font_styles(true);
+    // NSH's letter spacing is CSS's, which keeps no trailing space past the last glyph.
+    style.set_letter_spacing_by_css_spec(true);
+    if spec.max_lines > 0 {
+        style.set_max_lines(spec.max_lines as usize);
+        // SkParagraph truncates at the tail only; head/middle ellipsis degrade to it here.
+        if !matches!(spec.ellipsize, EllipsizeMode::Clip) {
+            style.set_ellipsis("\u{2026}");
+        }
+    }
+    if let Some(strut) = &spec.strut {
+        style.set_strut_style(strut_style(strut));
+    }
+    let mut builder = ParagraphBuilder::new(&style, fonts.clone());
+    for run in &spec.runs {
+        builder.push_style(&run_text_style(&run.style, spec));
+        builder.add_text(utf16_slice(&spec.text, run.start, run.end));
+    }
+    builder.build()
+}
+
+fn run_text_style(run: &RunStyle, spec: &ParagraphSpec) -> TextStyle {
+    let mut style = TextStyle::new();
+    style.set_color(argb(run.color));
+    style.set_font_size(run.font_size.max(0.0));
+    style.set_font_style(font_style(run.font_weight, run.italic));
+    let family = run.family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY);
+    style.set_font_families(&[family]);
+    if run.letter_spacing != 0.0 {
+        style.set_letter_spacing(run.letter_spacing);
+    }
+    if let Some(height) = line_height(run) {
+        style.set_height(height);
+        style.set_height_override(true);
+    }
+    let decoration = decoration_type(run);
+    if !decoration.is_empty() {
+        style.set_decoration_type(decoration);
+        style.set_decoration_style(skia_decoration_style(run.decoration_style));
+        style.set_decoration_color(argb(run.decoration_color.unwrap_or(run.color)));
+        if let Some(thickness) = run.decoration_thickness
+            && run.font_size > 0.0
+        {
+            style.set_decoration_thickness_multiplier(thickness / run.font_size);
+        }
+    }
+    for (tag, value) in &run.features {
+        if let Ok(tag) = std::str::from_utf8(tag) {
+            style.add_font_feature(tag, i32::try_from(*value).unwrap_or(i32::MAX));
+        }
+    }
+    if let Some(locale) = spec.locale {
+        style.set_locale(locale.as_str());
+    }
+    if let Some(shadow) = spec.shadow {
+        style.add_shadow(SkTextShadow::new(
+            argb(shadow.color),
+            Point::new(shadow.offset_x, shadow.offset_y),
+            f64::from(shadow.sigma),
+        ));
+    }
+    style
+}
+
+fn strut_style(run: &RunStyle) -> StrutStyle {
+    let mut style = StrutStyle::new();
+    style.set_strut_enabled(true);
+    style.set_font_style(font_style(run.font_weight, run.italic));
+    style.set_font_size(run.font_size.max(0.0));
+    style.set_font_families(&[run.family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY)]);
+    if let Some(height) = line_height(run) {
+        style.set_height(height);
+        // Skia reads a strut height only under fHeightOverride.
+        style.set_height_override(true);
+    }
+    style
+}
+
+fn line_height(run: &RunStyle) -> Option<f32> {
+    if run.line_height > 0.0 && run.font_size > 0.0 {
+        Some(run.line_height / run.font_size)
+    } else if run.line_height_multiple > 0.0 {
+        Some(run.line_height_multiple)
+    } else {
+        None
+    }
+}
+
+fn font_style(weight: u16, italic: bool) -> FontStyle {
+    let weight = Weight::from(i32::from(weight.clamp(1, 1000)));
+    let slant = if italic { Slant::Italic } else { Slant::Upright };
+    FontStyle::new(weight, Width::NORMAL, slant)
+}
+
+fn argb(color: u32) -> Color {
+    Color::from_argb(
+        (color & 0xff) as u8,
+        ((color >> 24) & 0xff) as u8,
+        ((color >> 16) & 0xff) as u8,
+        ((color >> 8) & 0xff) as u8,
+    )
+}
+
+fn skia_align(align: TextAlign) -> SkTextAlign {
+    match align {
+        TextAlign::Auto => SkTextAlign::Start,
+        TextAlign::Left => SkTextAlign::Left,
+        TextAlign::Center => SkTextAlign::Center,
+        TextAlign::Right => SkTextAlign::Right,
+        TextAlign::Justify => SkTextAlign::Justify,
+    }
+}
+
+fn decoration_type(run: &RunStyle) -> SkTextDecoration {
+    let mut decoration = SkTextDecoration::NO_DECORATION;
+    if run.underline {
+        decoration |= SkTextDecoration::UNDERLINE;
+    }
+    if run.line_through {
+        decoration |= SkTextDecoration::LINE_THROUGH;
+    }
+    decoration
+}
+
+fn skia_decoration_style(style: DecorationStyle) -> TextDecorationStyle {
+    match style {
+        DecorationStyle::Solid => TextDecorationStyle::Solid,
+        DecorationStyle::Double => TextDecorationStyle::Double,
+        DecorationStyle::Dotted => TextDecorationStyle::Dotted,
+        DecorationStyle::Dashed => TextDecorationStyle::Dashed,
+        DecorationStyle::Wavy => TextDecorationStyle::Wavy,
+    }
+}
+
+fn collect_lines(text: &str, paragraph: &Paragraph) -> Vec<TextLine> {
+    paragraph
+        .get_line_metrics()
+        .into_iter()
+        .map(|line| {
+            let start = u32::try_from(line.start_index).unwrap_or(u32::MAX);
+            let end = u32::try_from(line.end_index).unwrap_or(u32::MAX);
+            let ascent = line.ascent as f32;
+            let descent = line.descent as f32;
+            TextLine {
+                text: utf16_slice(text, start, end).to_owned(),
+                start,
+                end,
+                x: px(line.left as f32),
+                y: px(line.baseline as f32 - ascent),
+                width: px(line.width as f32),
+                height: px(ascent + descent),
+                ascender: px(ascent),
+                descender: px(descent),
+                cap_height: Points::ZERO,
+                x_height: Points::ZERO,
+            }
+        })
+        .collect()
+}
+
+fn push_default_run(runs: &mut Vec<TextRun>, start: u32, end: u32) {
+    runs.push(TextRun { start, end, style: RunStyle::from_resolved(&ResolvedTextStyle::default()) });
+}
+
+pub(crate) fn utf16_len(text: &str) -> u32 {
+    if text.is_ascii() {
+        return text.len() as u32;
+    }
+    text.chars().map(|c| c.len_utf16() as u32).sum()
+}
+
+/// The UTF-8 slice at UTF-16 offsets `start..end`; offsets past the text clamp to its ends.
+pub(crate) fn utf16_slice(text: &str, start: u32, end: u32) -> &str {
+    let start = byte_at(text, start);
+    let end = byte_at(text, end).max(start);
+    &text[start..end]
+}
+
+fn byte_at(text: &str, offset: u32) -> usize {
+    let mut utf16 = 0;
+    for (byte, character) in text.char_indices() {
+        if utf16 >= offset {
+            return byte;
+        }
+        utf16 += character.len_utf16() as u32;
+    }
+    text.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_slicing_handles_surrogate_pairs() {
+        let text = "a\u{1F600}b";
+        assert_eq!(utf16_slice(text, 0, 1), "a");
+        assert_eq!(utf16_slice(text, 1, 3), "\u{1F600}");
+        assert_eq!(utf16_slice(text, 3, 4), "b");
+        assert_eq!(utf16_slice(text, 3, 99), "b");
+    }
+}

@@ -1,0 +1,750 @@
+//! The frame driver: one `LocalEngine` on a manual clock, stepped frame by
+//! frame, delivering the frame index through the host channel and collecting
+//! the mount batches each frame commits.
+//!
+//! The loop follows G1 §4.2: advance the clock to the frame's time (`k / fps`
+//! from an epoch that a gate moving the clock re-anchors once), run the
+//! display frame, deliver `nsh-motion:frame`, settle until the engine is idle,
+//! apply the batches to an `Animator` mirror and tick it at `t_k`, then report
+//! the animations that finished so JS promises resolve.
+
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use nsh_core::{
+    Edges, MountBatch, Points, Size, TextEngine,
+    animation::{Animator, Finished},
+    platform::{ColorScheme, Locale, TimeZone},
+    time::Clock,
+};
+use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, LocalEngine, MountSink};
+use serde_json::{Value, json};
+
+use crate::{bundle::Bundle, error::Error};
+
+/// The host events the authoring module listens to.
+pub const FRAME_EVENT: &str = "nsh-motion:frame";
+pub const SELECT_EVENT: &str = "nsh-motion:select";
+pub const PROPS_EVENT: &str = "nsh-motion:props";
+/// The host functions the authoring module posts to.
+pub const COMPOSITION_POST: &str = "nsh-motion:composition";
+pub const AUDIO_POST: &str = "nsh-motion:audio";
+pub const DELAY_POST: &str = "nsh-motion:delay-render";
+pub const CONTINUE_POST: &str = "nsh-motion:continue-render";
+
+/// What a `<Composition>` registered: the static shape of a video.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompositionMeta {
+    /// The id the driver selects it by.
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub duration_in_frames: u32,
+    /// Reseeds `Math.random` when the composition mounts; `None` keeps the
+    /// bundle's seed.
+    pub seed: Option<u64>,
+}
+
+impl CompositionMeta {
+    /// The composition's size in points, for the engine viewport.
+    pub fn size(&self) -> Size<Points> {
+        Size::new(Points(self.width as f32), Points(self.height as f32))
+    }
+
+    /// The time frame `frame` starts at, in seconds.
+    pub fn time(&self, frame: u32) -> f64 {
+        f64::from(frame) / self.fps
+    }
+}
+
+/// An `<Audio>` clip, in the composition's timeline. Seconds throughout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioClip {
+    pub src: String,
+    /// Where it starts in the composition.
+    pub start_s: f64,
+    /// Where its enclosing sequence ends, when it has a duration.
+    pub end_s: Option<f64>,
+    pub trim_start_s: f64,
+    pub trim_end_s: Option<f64>,
+    pub volume: f64,
+}
+
+/// One frame's committed batches, for `nsh-scene` to retain and paint.
+#[derive(Debug)]
+pub struct FrameOutput {
+    pub frame: u32,
+    /// `frame / fps`.
+    pub time: f64,
+    pub batches: Vec<MountBatch>,
+}
+
+/// Options beyond the engine's, for callers that keep their own Animator.
+#[derive(Debug, Clone)]
+pub struct DriverOptions {
+    /// Apply batches to the driver's Animator and report its finishes inside
+    /// `step`, which is what resolves JS promises in the same frame. Off: the
+    /// caller owns the graph and calls `report_finished`, whose follow-up
+    /// batches then arrive with the next step (a frame later).
+    pub track_animations: bool,
+    /// How long a `delayRender` handle or the ready hook may hold a frame.
+    pub delay_timeout: Duration,
+}
+
+impl Default for DriverOptions {
+    fn default() -> Self {
+        Self { track_animations: true, delay_timeout: Duration::from_secs(30) }
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    compositions: Vec<CompositionMeta>,
+    audio: Vec<AudioClip>,
+    delays: BTreeMap<u64, String>,
+    errors: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+struct Sink {
+    batches: Arc<Mutex<Vec<MountBatch>>>,
+    errors: Arc<Mutex<Vec<String>>>,
+    frame_requests: Arc<AtomicU64>,
+    /// A display frame the app asked for and the driver has not served yet.
+    frame_wanted: Arc<AtomicBool>,
+}
+
+impl MountSink for Sink {
+    fn submit(&self, batch: MountBatch) {
+        lock(&self.batches).push(batch);
+    }
+
+    fn request_frame(&self) {
+        self.frame_requests.fetch_add(1, Ordering::Relaxed);
+        self.frame_wanted.store(true, Ordering::Relaxed);
+    }
+
+    fn report_error(&self, message: &str) {
+        lock(&self.errors).push(message.to_owned());
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The manual clock's wall time: Date.now() is fixed and repeatable.
+fn manual_start() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+}
+
+/// Drives one composition's frames on one thread.
+pub struct Driver<M: TextEngine + 'static> {
+    engine: LocalEngine<M>,
+    control: EngineControl,
+    clock: Clock,
+    epoch: Instant,
+    host: HostChannel,
+    sink: Sink,
+    shared: Arc<Mutex<Shared>>,
+    animator: Animator,
+    pending: Vec<MountBatch>,
+    options: DriverOptions,
+    ready_hook: Option<Box<dyn Fn() -> bool + Send + 'static>>,
+    viewport: Size<Points>,
+    selected: Option<CompositionMeta>,
+    /// The frame whose time the clock stands at, for re-anchoring the epoch
+    /// after a wait moved the clock.
+    frame_now: u32,
+    next_frame: u32,
+    steps: u32,
+}
+
+impl<M: TextEngine + 'static> Driver<M> {
+    /// Starts the bundle's engine with the environment pinned: UTC, en-US, no
+    /// reduced motion, no safe area, the given pixel ratio, light appearance.
+    pub fn start(bundle: &Bundle, viewport: Size<Points>, pixel_ratio: f32, text_engine: M) -> Result<Self, Error> {
+        Self::start_with(bundle, viewport, pixel_ratio, text_engine, DriverOptions::default())
+    }
+
+    /// [`Driver::start`] with [`DriverOptions`].
+    pub fn start_with(
+        bundle: &Bundle,
+        viewport: Size<Points>,
+        pixel_ratio: f32,
+        text_engine: M,
+        options: DriverOptions,
+    ) -> Result<Self, Error> {
+        let clock = Clock::manual(manual_start());
+        let sink = Sink::default();
+        let host = HostChannel::new();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        register_handlers(&host, &shared);
+
+        let mut config = EngineConfig::new(bundle.engine().clone());
+        config.viewport = viewport;
+        config.clock = clock.clone();
+        config.host = host.clone();
+        config.assets = Some(Arc::new(crate::assets::DirectoryAssets::new(bundle.asset_root().to_path_buf())));
+        config.content_culling = false;
+        // What nsh run serves: nsh/base's components, matching the build.
+        config.ui_sets = vec![nsh_base::registry()];
+        config.environment.window = viewport;
+        config.environment.pixel_ratio = pixel_ratio;
+        config.environment.color_scheme = ColorScheme::Light;
+        config.environment.reduce_motion = false;
+        let mut pinned = EnvironmentPins::default();
+        pinned.locale = Some(Locale::EN_US);
+        pinned.time_zone = Some(TimeZone::UTC);
+        pinned.reduce_motion = Some(false);
+        pinned.safe_area = Some(Edges::default());
+        config.pinned = pinned;
+
+        let engine = LocalEngine::start(config, text_engine, sink.clone())
+            .ok_or_else(|| Error::engine("the engine did not start"))?;
+        let epoch = clock.now();
+        let control = engine.control();
+        let mut driver = Self {
+            engine,
+            control,
+            clock,
+            epoch,
+            host,
+            sink,
+            shared,
+            animator: Animator::default(),
+            pending: Vec::new(),
+            options,
+            ready_hook: None,
+            viewport,
+            selected: None,
+            frame_now: 0,
+            next_frame: 0,
+            steps: 0,
+        };
+        // The engine submitted its first frame before start returned.
+        driver.settle()?;
+        driver.drain()?;
+        Ok(driver)
+    }
+
+    /// The compositions the bundle registered, in source order.
+    pub fn compositions(&self) -> Vec<CompositionMeta> {
+        lock(&self.shared).compositions.clone()
+    }
+
+    /// The composition being driven, once [`Driver::select`] ran.
+    pub fn composition(&self) -> Option<&CompositionMeta> {
+        self.selected.as_ref()
+    }
+
+    /// The audio clips registered so far, in source order.
+    pub fn audio_clips(&self) -> Vec<AudioClip> {
+        lock(&self.shared).audio.clone()
+    }
+
+    /// The labels of `delayRender` handles still holding the ready gate.
+    pub fn pending_delays(&self) -> Vec<String> {
+        lock(&self.shared).delays.values().cloned().collect()
+    }
+
+    /// How many frames the app asked for with `requestAnimationFrame`; the
+    /// driver ignores the hint and sends one frame per composition frame.
+    pub fn frame_requests(&self) -> u64 {
+        self.sink.frame_requests.load(Ordering::Relaxed)
+    }
+
+    /// The current viewport (the selected composition's size after selection).
+    pub fn viewport(&self) -> Size<Points> {
+        self.viewport
+    }
+
+    /// Holds frames until the hook returns true: the renderer's image
+    /// preloads, checked between flushes after the engine goes idle.
+    pub fn set_ready_hook(&mut self, hook: impl Fn() -> bool + Send + 'static) {
+        self.ready_hook = Some(Box::new(hook));
+    }
+
+    /// How long a `delayRender` handle may hold a frame.
+    pub fn set_delay_timeout(&mut self, timeout: Duration) {
+        self.options.delay_timeout = timeout;
+    }
+
+    /// Sets the props the composition's `defaultProps` are merged with. Send
+    /// them before `select`; the authoring module applies them when it mounts.
+    pub fn set_props(&mut self, props: Value) -> Result<(), Error> {
+        if self.selected.is_some() {
+            return Err(Error::composition("props must be set before the composition is selected"));
+        }
+        self.host.send(PROPS_EVENT, props).map_err(Error::engine)?;
+        self.settle()?;
+        Ok(())
+    }
+
+    /// Selects a composition by id (`None`: the first registered) and mounts
+    /// it. The root view resizes to the composition's width and height before
+    /// the select message reaches the app.
+    pub fn select(&mut self, id: Option<&str>) -> Result<CompositionMeta, Error> {
+        if self.steps > 0 || self.selected.is_some() {
+            return Err(Error::composition("the composition is already selected"));
+        }
+        let meta = {
+            let shared = lock(&self.shared);
+            match id {
+                Some(id) => shared.compositions.iter().find(|c| c.id == id).cloned().ok_or_else(|| {
+                    let known: Vec<&str> = shared.compositions.iter().map(|c| c.id.as_str()).collect();
+                    Error::composition(format!(
+                        "no composition `{id}` (registered: {})",
+                        if known.is_empty() { "none".to_owned() } else { known.join(", ") }
+                    ))
+                })?,
+                None => shared
+                    .compositions
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| Error::composition("the bundle registered no <Composition>"))?,
+            }
+        };
+        if meta.size() != self.viewport {
+            self.control.resize(meta.size());
+            self.viewport = meta.size();
+        }
+        self.host.send(SELECT_EVENT, Value::String(meta.id.clone())).map_err(Error::engine)?;
+        self.selected = Some(meta.clone());
+        self.frame_now = 0;
+        self.next_frame = 0;
+        self.settle_ready()?;
+        // The first tick fixes every mounted animation's start at t = 0.
+        self.tick(0.0)?;
+        Ok(meta)
+    }
+
+    /// Advances to frame `frame`, settles it and returns what it committed.
+    /// Frames go in order from 0; the first call selects the first
+    /// composition when none was selected.
+    pub fn step(&mut self, frame: u32) -> Result<FrameOutput, Error> {
+        if self.selected.is_none() {
+            self.select(None)?;
+        }
+        if frame != self.next_frame {
+            return Err(Error::FrameOrder { expected: self.next_frame, got: frame });
+        }
+        let meta = self.selected.as_ref().expect("selected");
+        let time = meta.time(frame);
+        self.frame_now = frame;
+        if frame > 0 {
+            self.advance_to(frame)?;
+        }
+        self.host.send(FRAME_EVENT, json!(frame)).map_err(Error::engine)?;
+        self.control.frame();
+        self.sink.frame_wanted.store(false, Ordering::Relaxed);
+        self.engine.pump();
+        self.settle_ready()?;
+        self.tick(time)?;
+        let batches = std::mem::take(&mut self.pending);
+        self.next_frame = frame + 1;
+        self.steps += 1;
+        Ok(FrameOutput { frame, time, batches })
+    }
+
+    /// Reports animation finishes from a caller-owned Animator, for drivers
+    /// started with `track_animations: false`. With the default mirror the
+    /// driver reports them inside `step`; calling this again would double-feed.
+    pub fn report_finished(&mut self, finished: Vec<Finished>) -> Result<(), Error> {
+        if finished.is_empty() {
+            return Ok(());
+        }
+        self.control.animations_finished(finished);
+        self.settle_ready()
+    }
+
+    /// Moves the manual clock to `frame`'s time and runs what that makes due.
+    fn advance_to(&mut self, frame: u32) -> Result<(), Error> {
+        let meta = self.selected.as_ref().expect("selected");
+        let target = self.epoch + frame_duration(frame, meta.fps);
+        let by = target.saturating_duration_since(self.clock.now());
+        self.advance_clock(by)
+    }
+
+    fn advance_clock(&mut self, by: Duration) -> Result<(), Error> {
+        let ran = Arc::new(AtomicBool::new(false));
+        let done = ran.clone();
+        self.control.advance_clock(by, move || done.store(true, Ordering::SeqCst));
+        self.engine.pump();
+        if !ran.load(Ordering::SeqCst) {
+            // The engine stopped before it handled the move (a quit, a
+            // stopped VM): the clock never moved.
+            return Err(Error::engine("the engine stopped before it could move the clock"));
+        }
+        Ok(())
+    }
+
+    /// Flushes until the engine is idle, returning when its next own work
+    /// (a timer, a held-back event) is due: `None` when nothing is scheduled.
+    fn settle(&mut self) -> Result<Option<Instant>, Error> {
+        let deadline = Instant::now() + self.options.delay_timeout.max(Duration::from_secs(1));
+        loop {
+            self.report_errors()?;
+            let idle = Arc::new(AtomicBool::new(false));
+            let answered = Arc::new(AtomicBool::new(false));
+            let due = Arc::new(Mutex::new(None));
+            let (done, called, at) = (idle.clone(), answered.clone(), due.clone());
+            self.control.flush_until_due(move |is_idle, next, _reading| {
+                called.store(true, Ordering::SeqCst);
+                *lock(&at) = next;
+                done.store(is_idle, Ordering::SeqCst);
+            });
+            // `pump` returns the next deadline only for a host on the system's
+            // clock; a manual clock's deadline is `flush_until_due`'s.
+            self.engine.pump();
+            if !answered.load(Ordering::SeqCst) {
+                return Err(Error::engine("the engine stopped before it could flush"));
+            }
+            if idle.load(Ordering::SeqCst) {
+                return Ok(*lock(&due));
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::engine("the engine did not go idle"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Settles, takes the batches, and waits while a `delayRender` handle or
+    /// the ready hook holds the frame.
+    ///
+    /// A handle is released by app code, so waiting on one moves the manual
+    /// clock to the next timer due (or a millisecond) and re-anchors the
+    /// frame's epoch; the hook waits on real work and never moves the clock.
+    /// The timeout is real time, so it bounds the wait either way.
+    fn settle_ready(&mut self) -> Result<(), Error> {
+        let started = Instant::now();
+        loop {
+            let due = self.settle()?;
+            self.drain()?;
+            let busy = !lock(&self.shared).delays.is_empty();
+            let hook_ready = self.ready_hook.as_ref().is_none_or(|hook| hook());
+            if !busy && hook_ready {
+                return Ok(());
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= self.options.delay_timeout {
+                let labels = self.pending_delays();
+                return Err(Error::DelayRenderTimeout { labels, waited: elapsed });
+            }
+            // A display frame the app asked for while its handle is open
+            // runs at the clock's time, so a handle released from a
+            // `requestAnimationFrame` callback continues.
+            if busy && self.sink.frame_wanted.swap(false, Ordering::Relaxed) {
+                self.control.frame();
+                continue;
+            }
+            if busy {
+                let now = self.clock.now();
+                let next = due.filter(|at| *at > now).map_or(Duration::from_millis(1), |at| at.duration_since(now));
+                // Waiting must not jump past the deadline on video time either.
+                let left = self.options.delay_timeout.saturating_sub(elapsed).max(Duration::from_millis(1));
+                self.advance_clock(next.min(left))?;
+                self.reanchor();
+            } else {
+                // The hook waits on real work (a preload): sleeping leaves the
+                // manual clock where it is, so gate time is not video time.
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Keeps frame `frame_now` at its nominal time: a wait that moved the
+    /// clock shifts the timeline once, and every later frame is still exactly
+    /// one interval after the one before.
+    fn reanchor(&mut self) {
+        let Some(meta) = &self.selected else {
+            return;
+        };
+        let now = self.clock.now();
+        self.epoch = now.checked_sub(frame_duration(self.frame_now, meta.fps)).unwrap_or(now);
+    }
+
+    /// Takes the sink's batches into `pending`, applying them to the Animator
+    /// mirror and surfacing errors the app reported.
+    fn drain(&mut self) -> Result<(), Error> {
+        let mut batches = std::mem::take(&mut *lock(&self.sink.batches));
+        if self.options.track_animations {
+            for batch in &batches {
+                for item in &batch.items {
+                    self.animator.apply(item);
+                }
+            }
+        }
+        self.pending.append(&mut batches);
+        self.report_errors()
+    }
+
+    /// Surfaces what the app or the driver's handlers reported: a fatal app
+    /// error ends the step at once, rather than waiting out the settle.
+    fn report_errors(&self) -> Result<(), Error> {
+        if let Some(message) = lock(&self.sink.errors).first() {
+            return Err(Error::engine(format!("the app failed: {message}")));
+        }
+        let shared = lock(&self.shared);
+        if let Some(message) = shared.errors.first() {
+            return Err(Error::composition(message.clone()));
+        }
+        Ok(())
+    }
+
+    /// Ticks the Animator mirror at `time` and feeds every finish back to JS,
+    /// which resolves the promises `timing()` and composites wait on. A finish
+    /// can start another animation that finishes at the same `time` (a
+    /// zero-duration chain), so rounds repeat until none is left.
+    fn tick(&mut self, time: f64) -> Result<(), Error> {
+        if !self.options.track_animations {
+            return Ok(());
+        }
+        self.animator.tick(time);
+        for _ in 0..MAX_FINISH_ROUNDS {
+            if self.animator.finished.is_empty() {
+                return Ok(());
+            }
+            let finished = std::mem::take(&mut self.animator.finished);
+            self.control.animations_finished(finished);
+            self.settle_ready()?;
+            self.animator.tick(time);
+        }
+        Err(Error::engine(format!(
+            "animation finishes kept starting animations that finish at once, {MAX_FINISH_ROUNDS} rounds"
+        )))
+    }
+}
+
+/// How many rounds of finishes one tick may feed back: a zero-duration chain
+/// of `timing()` calls resolves that many promises in one frame.
+const MAX_FINISH_ROUNDS: usize = 64;
+
+/// The duration of frame `frame` at `fps`, in nanoseconds from the epoch.
+fn frame_duration(frame: u32, fps: f64) -> Duration {
+    Duration::from_nanos(((f64::from(frame) / fps) * 1_000_000_000.0).round() as u64)
+}
+
+fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
+    let state = shared.clone();
+    host.handle(COMPOSITION_POST, move |call| match parse_composition(call.data()) {
+        Ok(meta) => {
+            let mut state = lock(&state);
+            if state.compositions.iter().any(|c| c.id == meta.id) {
+                state.errors.push(format!("two compositions registered the id `{}`", meta.id));
+            } else {
+                state.compositions.push(meta);
+            }
+        }
+        Err(message) => lock(&state).errors.push(message),
+    });
+    let state = shared.clone();
+    host.handle(AUDIO_POST, move |call| match parse_audio(call.data()) {
+        Ok((clip, key)) => {
+            let mut state = lock(&state);
+            if !state.audio.iter().any(|c| audio_key(c) == key) {
+                state.audio.push(clip);
+            }
+        }
+        Err(message) => lock(&state).errors.push(message),
+    });
+    let state = shared.clone();
+    host.handle(DELAY_POST, move |call| {
+        let data = call.data();
+        let Some(id) = data.get("id").and_then(Value::as_u64) else {
+            lock(&state).errors.push("delayRender posted no handle id".to_owned());
+            return;
+        };
+        let label = data.get("label").and_then(Value::as_str).unwrap_or("delayRender").to_owned();
+        lock(&state).delays.insert(id, label);
+    });
+    let state = shared.clone();
+    host.handle(CONTINUE_POST, move |call| {
+        if let Some(id) = call.data().get("id").and_then(Value::as_u64) {
+            lock(&state).delays.remove(&id);
+        }
+    });
+}
+
+fn parse_composition(data: &Value) -> Result<CompositionMeta, String> {
+    let id = data
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "a <Composition> registered no id".to_owned())?
+        .to_owned();
+    Ok(CompositionMeta {
+        id,
+        width: positive_u32(data, "width")?,
+        height: positive_u32(data, "height")?,
+        fps: positive_f64(data, "fps")?,
+        duration_in_frames: positive_u32(data, "durationInFrames")?,
+        seed: match data.get("seed") {
+            None | Some(Value::Null) => None,
+            Some(seed) => {
+                Some(seed.as_u64().ok_or_else(|| "a composition's seed must be a non-negative integer".to_owned())?)
+            }
+        },
+    })
+}
+
+fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
+    let src = data
+        .get("src")
+        .and_then(Value::as_str)
+        .filter(|src| !src.is_empty())
+        .ok_or_else(|| "an <Audio> has no src".to_owned())?
+        .to_owned();
+    let number = |key: &str| data.get(key).and_then(Value::as_f64);
+    let clip = AudioClip {
+        src,
+        start_s: number("start").unwrap_or(0.0),
+        end_s: number("end"),
+        trim_start_s: number("trimStart").unwrap_or(0.0),
+        trim_end_s: number("trimEnd"),
+        volume: number("volume").unwrap_or(1.0),
+    };
+    // The fields `nsh-media` needs to cut and mix the clip: reject what it
+    // cannot play here, where the <Audio> that posted it is named.
+    if !clip.start_s.is_finite() || clip.start_s < 0.0 {
+        return Err(format!("an <Audio> starts at {} s: the start must be finite and not negative", clip.start_s));
+    }
+    if let Some(end) = clip.end_s
+        && (!end.is_finite() || end < clip.start_s)
+    {
+        return Err(format!("an <Audio> ends at {end} s, before its start at {} s", clip.start_s));
+    }
+    if !clip.trim_start_s.is_finite() || clip.trim_start_s < 0.0 {
+        return Err(format!(
+            "an <Audio> trims from {} s: trimStart must be finite and not negative",
+            clip.trim_start_s
+        ));
+    }
+    if let Some(end) = clip.trim_end_s
+        && (!end.is_finite() || end <= clip.trim_start_s)
+    {
+        return Err(format!("an <Audio> trims to {end} s: trimEnd must be after trimStart at {} s", clip.trim_start_s));
+    }
+    if !clip.volume.is_finite() || !(0.0..=1.0).contains(&clip.volume) {
+        return Err(format!("an <Audio> has volume {}: volume must be finite and between 0 and 1", clip.volume));
+    }
+    let key = audio_key(&clip);
+    Ok((clip, key))
+}
+
+fn audio_key(clip: &AudioClip) -> String {
+    format!(
+        "{}|{}|{:?}|{}|{:?}|{}",
+        clip.src, clip.start_s, clip.end_s, clip.trim_start_s, clip.trim_end_s, clip.volume
+    )
+}
+
+fn positive_u32(data: &Value, key: &str) -> Result<u32, String> {
+    let value =
+        data.get(key).and_then(Value::as_f64).ok_or_else(|| format!("a <Composition> needs a numeric `{key}`"))?;
+    if !value.is_finite() || value <= 0.0 || value > f64::from(u32::MAX) {
+        return Err(format!("a <Composition> needs a positive `{key}`, got {value}"));
+    }
+    // Fractional sizes round to the nearest pixel, but must stay at least 1:
+    // `width: 0.4` must not become 0.
+    let rounded = value.round();
+    if rounded < 1.0 {
+        return Err(format!("a <Composition>'s `{key}` rounds to 0, the smallest is 1: got {value}"));
+    }
+    Ok(rounded as u32)
+}
+
+fn positive_f64(data: &Value, key: &str) -> Result<f64, String> {
+    let value =
+        data.get(key).and_then(Value::as_f64).ok_or_else(|| format!("a <Composition> needs a numeric `{key}`"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("a <Composition> needs a positive `{key}`, got {value}"));
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn composition(width: Value, height: Value, duration: Value) -> Value {
+        json!({
+            "id": "main",
+            "width": width,
+            "height": height,
+            "fps": 30,
+            "durationInFrames": duration,
+            "seed": null,
+        })
+    }
+
+    #[test]
+    fn a_composition_size_rounds_up_and_never_becomes_zero() {
+        let mut data = composition(json!(640.6), json!(360), json!(60));
+        let meta = parse_composition(&data).expect("a fractional size rounds");
+        assert_eq!((meta.width, meta.height, meta.duration_in_frames), (641, 360, 60));
+
+        for (key, value) in [("width", 0.4), ("height", 0.4), ("durationInFrames", 0.4)] {
+            data = composition(json!(640), json!(360), json!(60));
+            data[key] = json!(value);
+            let error = parse_composition(&data).expect_err("a size that rounds to 0 is rejected");
+            assert!(error.contains(key), "{key}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_composition_needs_a_positive_finite_fps() {
+        for fps in [json!(0), json!(-30), json!(f64::NAN), json!(f64::INFINITY), json!("30")] {
+            let mut data = composition(json!(640), json!(360), json!(60));
+            data["fps"] = fps;
+            assert!(parse_composition(&data).is_err());
+        }
+    }
+
+    #[test]
+    fn audio_rejects_trims_and_volumes_it_cannot_play() {
+        let audio = |patch: Value| -> Result<AudioClip, String> {
+            let mut data = json!({
+                "src": "clip.wav",
+                "start": 0.5,
+                "end": 4.0,
+                "trimStart": 1.0,
+                "trimEnd": 3.0,
+                "volume": 0.5,
+            });
+            for (key, value) in patch.as_object().expect("an object") {
+                data[key] = value.clone();
+            }
+            parse_audio(&data).map(|(clip, _)| clip)
+        };
+        let clip = audio(json!({})).expect("a playable clip");
+        assert_eq!(clip.start_s, 0.5);
+        assert_eq!(clip.end_s, Some(4.0));
+        assert_eq!(clip.trim_start_s, 1.0);
+        assert_eq!(clip.trim_end_s, Some(3.0));
+        assert_eq!(clip.volume, 0.5);
+
+        // JSON has no NaN or infinity: a JS NaN reaches the channel as null,
+        // which `parse_audio` reads as unset, so only finite values test here.
+        for patch in [
+            json!({ "start": -1.0 }),
+            json!({ "end": 0.25 }),
+            json!({ "trimStart": -1.0 }),
+            json!({ "trimEnd": 0.5 }),
+            json!({ "volume": 2.0 }),
+            json!({ "volume": -0.5 }),
+        ] {
+            let error = audio(patch.clone()).expect_err("a clip nsh-media cannot play is rejected");
+            let key = patch.as_object().expect("an object").keys().next().expect("a field");
+            assert!(error.contains(key), "{patch}: {error}");
+        }
+    }
+}

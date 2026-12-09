@@ -1,0 +1,389 @@
+//! Building a TSX entry for the driver: the embedded authoring module is
+//! written into a scratch app directory, aliased as `nsh-motion`, and the
+//! user's entry is imported through a wrapper there.
+//!
+//! The scratch app is what makes a bare `import … from "nsh-motion"` resolve:
+//! nsh resolves bare specifiers from the app's `nsh.json` (`resolve.alias`)
+//! and its `nsh.lock`, and the app is the nearest directory up from the
+//! bundled entry with an `nsh.json`. A wrapper entry in the scratch directory
+//! puts the app there. The user's `nsh.json` is merged in with its path values
+//! made absolute, its `locales/` copied and its `nsh.lock` copied with absolute
+//! package paths, so their capabilities, aliases, theme and packages apply.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use serde_json::{Map, Value, json};
+
+use crate::error::Error;
+
+/// The authoring module compiled into every bundle, by path in the scratch app.
+const TSX_FILES: &[(&str, &str)] = &[
+    ("index.tsx", include_str!("../../../tsx/index.tsx")),
+    ("host.ts", include_str!("../../../tsx/host.ts")),
+    ("math.ts", include_str!("../../../tsx/math.ts")),
+];
+
+/// The default seed for `Math.random`; the one G1's probe used.
+pub const DEFAULT_SEED: u64 = 0x2545_f491;
+
+/// The host functions the authoring module posts; the driver grants this
+/// unless the app's `nsh.json` already grants a name or prefix.
+const HOST_GRANT: &str = "nsh-motion:*";
+
+/// How a bundle is built.
+#[derive(Debug, Clone)]
+pub struct CompileOptions {
+    /// A development build: no minification of names, source positions kept.
+    pub development: bool,
+    /// Minify the JS (release builds); the driver keeps development on for
+    /// readable errors, so this is off by default.
+    pub minify: bool,
+    /// The seed of the `Math.random` prelude (0 is replaced by a non-zero one).
+    pub seed: u64,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self { development: true, minify: false, seed: DEFAULT_SEED }
+    }
+}
+
+/// A compiled composition entry, ready to start engines from.
+///
+/// Holds the scratch app directory the build resolved through: it must live
+/// as long as the bundle is used, and `asset_root` points into the user's app.
+pub struct Bundle {
+    pub(crate) engine: nsh_engine::Bundle,
+    pub(crate) scratch: tempfile::TempDir,
+    pub(crate) entry: PathBuf,
+    pub(crate) asset_root: PathBuf,
+    pub(crate) seed: u64,
+}
+
+impl std::fmt::Debug for Bundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bundle").field("entry", &self.entry).field("seed", &self.seed).finish_non_exhaustive()
+    }
+}
+
+impl Bundle {
+    /// The bundle the engine starts.
+    pub fn engine(&self) -> &nsh_engine::Bundle {
+        &self.engine
+    }
+
+    /// The user's TSX entry, canonical.
+    pub fn entry(&self) -> &Path {
+        &self.entry
+    }
+
+    /// The directory `asset:/…` URIs and imported assets are relative to: the
+    /// user's app directory.
+    pub fn asset_root(&self) -> &Path {
+        &self.asset_root
+    }
+
+    /// The seed of the `Math.random` prelude.
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// The scratch app directory the wrapper and the authoring module live in.
+    pub fn scratch_dir(&self) -> &Path {
+        self.scratch.path()
+    }
+}
+
+/// Compiles `entry` with the default options.
+pub fn compile(entry: &Path) -> Result<Bundle, Error> {
+    compile_with(entry, &CompileOptions::default())
+}
+
+/// Compiles `entry` (a TSX file, or an app directory whose `nsh.json` names
+/// one) into bytecode the driver can start.
+pub fn compile_with(entry: &Path, options: &CompileOptions) -> Result<Bundle, Error> {
+    let entry = resolve_entry(entry)?;
+    let app = nsh_bundler::app_dir::app_dir(entry.parent().unwrap_or(Path::new(".")));
+    let config = merged_config(&app, &entry)?;
+
+    let scratch = tempfile::Builder::new()
+        .prefix("nsh-motion-build-")
+        .tempdir()
+        .map_err(|e| Error::io("creating a build directory", e))?;
+    write_scratch(scratch.path(), &app, &config, &entry)?;
+
+    let wrapper = scratch.path().join("wrapper.tsx");
+    // The UI set nsh run serves: nsh/base's components compile to native
+    // modules, and the driver's engine serves them too.
+    let ui_sets = vec![nsh_base::registry().into()];
+    let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry: wrapper,
+        minify: options.minify,
+        split: false,
+        ui_sets: ui_sets.clone(),
+        development: options.development,
+        // Assets are named from the user's app, not the scratch directory.
+        asset_root_from: Some(entry.clone()),
+        ..Default::default()
+    })
+    .map_err(|e| Error::bundle(&entry, e))?;
+
+    let prelude = prelude(options.seed);
+    let code = format!("{prelude}\n{}", bundled.code);
+    // The map is for `bundled.code`; the bytecode starts after the prelude,
+    // so its lines move down by however many the prelude has.
+    let source_map = bundled.source_map.as_deref().and_then(|map| shift_source_map(map, prelude.lines().count()));
+    let bytecode = nsh_js::compile_bytecode_with(&code, false, &ui_sets).map_err(|e| Error::bundle(&entry, e))?;
+    let capabilities = bundled.capabilities.as_ref().map(|c| c.to_json().to_string());
+    // SAFETY: the bytecode was compiled by this build from the app's sources.
+    let mut engine = unsafe { nsh_engine::Bundle::bytecode(bytecode) }
+        .with_capabilities_json(capabilities.as_deref())
+        .map_err(|e| Error::bundle(&entry, e))?
+        .with_links(bundled.links)
+        .with_main_window(bundled.main_window.as_deref())
+        .with_application(bundled.application.as_deref());
+    if let Some(map) = source_map {
+        engine = engine.with_source_map(Arc::<str>::from(map));
+    }
+    let asset_root = bundled.asset_root.clone();
+    Ok(Bundle { engine, scratch, entry, asset_root, seed: options.seed })
+}
+
+/// An app directory's entry from its `nsh.json`, else `App.tsx`.
+fn resolve_entry(entry: &Path) -> Result<PathBuf, Error> {
+    let entry = if entry.is_dir() {
+        nsh_bundler::app_dir::config_entry(entry)
+            .map_err(|e| Error::bundle(entry, e))?
+            .unwrap_or_else(|| entry.join(nsh_bundler::app_dir::ENTRY))
+    } else {
+        entry.to_path_buf()
+    };
+    std::fs::canonicalize(&entry).map_err(|e| Error::io(format!("finding {}", entry.display()), e))
+}
+
+/// The user's `nsh.json` with the authoring module aliased and its host
+/// functions granted; empty when the app has none.
+fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Value>, Error> {
+    let path = app.join("nsh.json");
+    let mut config = match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => return Err(Error::bundle(entry, "nsh.json is not a JSON object")),
+            Err(e) => return Err(Error::bundle(entry, format!("nsh.json: {e}"))),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
+    };
+
+    // The merged config is written to the scratch app, where `nsh-bundler`
+    // resolves its relative paths: point them at the user's app first.
+    absolutize_paths(&mut config, app);
+
+    let resolve = config.entry("resolve").or_insert_with(|| json!({}));
+    if !resolve.is_object() {
+        *resolve = json!({});
+    }
+    let resolve = resolve.as_object_mut().expect("an object");
+    let alias = resolve.entry("alias").or_insert_with(|| json!({}));
+    if !alias.is_object() {
+        *alias = json!({});
+    }
+    alias.as_object_mut().expect("an object").insert("nsh-motion".to_owned(), json!("./nsh-motion/index.tsx"));
+
+    // NSH never grants host calls without a declaration, so the build declares
+    // the app's capabilities (or the unrestricted defaults) plus the driver's
+    // namespace; a declared app keeps every restriction it had.
+    let mut capabilities = match config.get("capabilities") {
+        None => nsh_core::access::Capabilities::all(),
+        Some(value) => {
+            nsh_core::access::Capabilities::from_json_lenient(value)
+                .map_err(|e| Error::bundle(entry, format!("nsh.json capabilities: {e}")))?
+                .0
+        }
+    };
+    if !capabilities.host.iter().any(|name| name == "*" || name == HOST_GRANT) {
+        capabilities.host.push(HOST_GRANT.to_owned());
+    }
+    config.insert("capabilities".to_owned(), capabilities.to_json());
+    Ok(config)
+}
+
+/// Writes the scratch app: its config, the authoring module, the wrapper and
+/// a copy of the user's lock.
+fn write_scratch(scratch: &Path, app: &Path, config: &Map<String, Value>, entry: &Path) -> Result<(), Error> {
+    std::fs::create_dir_all(scratch.join("nsh-motion")).map_err(|e| Error::io("creating the build directory", e))?;
+    let text = serde_json::to_string_pretty(&Value::Object(config.clone()))
+        .map_err(|e| Error::bundle(entry, format!("nsh.json: {e}")))?;
+    std::fs::write(scratch.join("nsh.json"), text).map_err(|e| Error::io("writing the build's nsh.json", e))?;
+
+    for (name, source) in TSX_FILES {
+        std::fs::write(scratch.join("nsh-motion").join(name), source)
+            .map_err(|e| Error::io(format!("writing the authoring module ({name})"), e))?;
+    }
+
+    let specifier = relative_path(scratch, entry).unwrap_or_else(|| entry.to_path_buf());
+    let specifier = specifier.to_string_lossy().replace('\\', "/");
+    let wrapper = format!("import {};\n", serde_json::to_string(&specifier).expect("a string is JSON"));
+    std::fs::write(scratch.join("wrapper.tsx"), wrapper).map_err(|e| Error::io("writing the build's entry", e))?;
+
+    copy_locales(app, scratch)?;
+    copy_lock(app, scratch, entry)
+}
+
+/// Makes the config's path values absolute: the scratch app's `nsh.json` is
+/// not where the user's aliases and theme files are.
+fn absolutize_paths(config: &mut Map<String, Value>, app: &Path) {
+    if let Some(alias) = config
+        .get_mut("resolve")
+        .and_then(Value::as_object_mut)
+        .and_then(|resolve| resolve.get_mut("alias"))
+        .and_then(Value::as_object_mut)
+    {
+        // Only `./` and `../` are paths to `nsh-bundler`; a bare specifier
+        // may name a module or an `nsh.lock` package.
+        for to in alias.values_mut() {
+            if let Value::String(path) = to
+                && (path.starts_with("./") || path.starts_with("../"))
+            {
+                *path = app.join(&*path).to_string_lossy().into_owned();
+            }
+        }
+    }
+    if let Some(Value::String(theme)) = config.get_mut("theme")
+        && Path::new(theme).is_relative()
+    {
+        *theme = app.join(&*theme).to_string_lossy().into_owned();
+    }
+}
+
+/// Copies the app's `locales/` into the scratch app: `nsh-bundler` reads
+/// translations from the config's directory.
+fn copy_locales(app: &Path, scratch: &Path) -> Result<(), Error> {
+    let from = app.join("locales");
+    if !from.is_dir() {
+        return Ok(());
+    }
+    copy_dir(&from, &scratch.join("locales"))
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<(), Error> {
+    std::fs::create_dir_all(to).map_err(|e| Error::io(format!("creating {}", to.display()), e))?;
+    for item in std::fs::read_dir(from).map_err(|e| Error::io(format!("reading {}", from.display()), e))? {
+        let item = item.map_err(|e| Error::io(format!("reading {}", from.display()), e))?;
+        let (path, target) = (item.path(), to.join(item.file_name()));
+        if path.is_dir() {
+            copy_dir(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target).map_err(|e| Error::io(format!("copying {}", path.display()), e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies the app's `nsh.lock` with the packages' relative paths made
+/// absolute, so their TSX still resolves from the scratch app.
+fn copy_lock(app: &Path, scratch: &Path, entry: &Path) -> Result<(), Error> {
+    let path = app.join("nsh.lock");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
+    };
+    let mut lock: Value = serde_json::from_str(&text).map_err(|e| Error::bundle(entry, format!("nsh.lock: {e}")))?;
+    if let Some(packages) = lock.get_mut("packages").and_then(Value::as_array_mut) {
+        for package in packages {
+            if let Some(Value::String(relative)) = package.get_mut("path")
+                && !Path::new(relative).is_absolute()
+            {
+                let absolute = app.join(&*relative);
+                *relative = absolute.to_string_lossy().into_owned();
+            }
+        }
+    }
+    let text = serde_json::to_string_pretty(&lock).map_err(|e| Error::bundle(entry, format!("nsh.lock: {e}")))?;
+    std::fs::write(scratch.join("nsh.lock"), text).map_err(|e| Error::io("writing the build's nsh.lock", e))
+}
+
+/// `to` relative to directory `from`; `None` for paths with no common root.
+fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
+    let from = std::fs::canonicalize(from).ok()?;
+    let to = std::fs::canonicalize(to).ok()?;
+    let (a, b): (Vec<_>, Vec<_>) = (from.components().collect(), to.components().collect());
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    if common == 0 {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for _ in common..a.len() {
+        out.push("..");
+    }
+    for component in &b[common..] {
+        out.push(component.as_os_str());
+    }
+    Some(out)
+}
+
+/// Shifts a source map's mappings down by `lines`: the prelude's lines are
+/// prepended to the code the map describes.
+fn shift_source_map(map: &str, lines: usize) -> Option<String> {
+    let mut value: Value = serde_json::from_str(map).ok()?;
+    let mappings = value.get("mappings").and_then(Value::as_str)?.to_owned();
+    *value.get_mut("mappings")? = Value::String(format!("{}{mappings}", ";".repeat(lines)));
+    serde_json::to_string(&value).ok()
+}
+
+/// The `Math.random` replacement prepended to the bundle: xorshift32, two
+/// 32-bit draws per double. QuickJS seeds it from the wall clock otherwise.
+fn prelude(seed: u64) -> String {
+    let seed = if seed == 0 { 0x9e37_79b9 } else { seed };
+    format!(
+        r#"(() => {{
+  let seed = 0x{seed:x};
+  const next = () => {{
+    seed ^= seed << 13; seed >>>= 0;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5; seed >>>= 0;
+    return seed;
+  }};
+  Math.random = () => (next() * 0x200000 + (next() >>> 11)) / 9007199254740992;
+}})();"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_paths_walk_up_to_a_common_ancestor() {
+        let root = std::env::temp_dir().join(format!("nsh-motion-relative-{}", std::process::id()));
+        let base = root.join("a/b");
+        let target = root.join("a/c/file.tsx");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "").unwrap();
+        let relative = relative_path(&base, &target).unwrap();
+        assert_eq!(relative, PathBuf::from("../c/file.tsx"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_source_map_moves_down_by_the_preludes_lines() {
+        let map = r#"{"version":3,"sources":["video.tsx"],"mappings":"AAAA;AACA"}"#;
+        let shifted: Value = serde_json::from_str(&shift_source_map(map, 10).expect("a map")).expect("JSON");
+        assert_eq!(shifted["mappings"], json!(";;;;;;;;;;AAAA;AACA"));
+        assert_eq!(shifted["sources"], json!(["video.tsx"]));
+        assert_eq!(shift_source_map("not JSON", 1), None);
+    }
+
+    #[test]
+    fn the_prelude_seeds_a_usable_generator() {
+        let text = prelude(0);
+        assert!(text.contains("let seed = 0x9e3779b9"));
+        assert!(text.contains("Math.random"));
+        assert!(prelude(7).contains("0x7"));
+    }
+}

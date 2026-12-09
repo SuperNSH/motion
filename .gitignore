@@ -1,0 +1,7 @@
+/target
+/out
+examples/*/out/
+.DS_Store
+*.log
+spikes/*/target
+spikes/*/out

@@ -1,0 +1,19 @@
+[package]
+name = "g2-paint"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+authors = ["hmziqrs"]
+publish = false
+
+[workspace]
+
+[features]
+default = []
+metal = ["dep:metal", "skia-safe/ganesh", "skia-safe/metal"]
+
+[dependencies]
+libc = "0.2"
+metal = { version = "0.33", optional = true }
+skia-safe = { version = "=0.157.0", features = ["textlayout", "svg", "webp"] }

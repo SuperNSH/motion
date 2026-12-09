@@ -1,0 +1,522 @@
+//! The driver's contract: compositions register, frames step on a manual
+//! clock, sequences rebase and unmount, waits gate deterministically, and
+//! separate drivers see the same batches.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Points, Size, animation::Animator};
+use nsh_motion::{DEFAULT_SEED, Driver, DriverOptions, Error, compile};
+use serde_json::json;
+
+const WIDTH: f32 = 640.0;
+const HEIGHT: f32 = 360.0;
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
+}
+
+fn start(name: &str) -> Driver<ApproxTextEngine> {
+    start_with(name, DriverOptions::default())
+}
+
+fn start_with(name: &str, options: DriverOptions) -> Driver<ApproxTextEngine> {
+    let bundle = compile(&fixture(name)).expect("compiles");
+    Driver::start_with(&bundle, Size::new(Points(WIDTH), Points(HEIGHT)), 1.0, ApproxTextEngine, options)
+        .expect("starts")
+}
+
+fn texts(batches: &[MountBatch]) -> Vec<String> {
+    let mut out = Vec::new();
+    for batch in batches {
+        for item in &batch.items {
+            if let MountItem::Text { text, .. } = item {
+                out.push(text.text.clone());
+            }
+        }
+    }
+    out
+}
+
+fn images(batches: &[MountBatch]) -> usize {
+    batches.iter().flat_map(|batch| batch.items.iter()).filter(|item| matches!(item, MountItem::Image { .. })).count()
+}
+
+fn step_texts(driver: &mut Driver<ApproxTextEngine>, frame: u32) -> Vec<String> {
+    texts(&driver.step(frame).expect("steps").batches)
+}
+
+fn stream(driver: &mut Driver<ApproxTextEngine>, frames: u32) -> Vec<String> {
+    (0..frames).map(|frame| format!("{:?}", driver.step(frame).expect("steps").batches)).collect()
+}
+
+/// The prelude's first `Math.random()` draw for `seed`, by the same xorshift32.
+fn first_draw(seed: u64) -> f64 {
+    let mut state = if seed == 0 { 0x9e37_79b9 } else { seed as u32 };
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let first = f64::from(next());
+    let second = f64::from(next() >> 11);
+    (first * 2_097_152.0 + second) / 9_007_199_254_740_992.0
+}
+
+#[test]
+fn composition_metadata_is_registered_at_mount() {
+    let driver = start("basic.tsx");
+    let compositions = driver.compositions();
+    assert_eq!(compositions.len(), 1);
+    let meta = &compositions[0];
+    assert_eq!(meta.id, "main");
+    assert_eq!((meta.width, meta.height), (640, 360));
+    assert_eq!(meta.fps, 30.0);
+    assert_eq!(meta.duration_in_frames, 60);
+    assert_eq!(meta.seed, None);
+    assert_eq!(meta.time(45), 1.5);
+}
+
+#[test]
+fn img_passes_through_to_an_image_item() {
+    let mut driver = start("basic.tsx");
+    driver.select(None).expect("selects");
+    let output = driver.step(0).expect("steps");
+    assert_eq!(images(&output.batches), 1);
+}
+
+#[test]
+fn a_composition_seed_reseeds_math_random() {
+    let draw = |name: &str| -> String {
+        let mut driver = start(name);
+        driver.select(None).expect("selects");
+        for frame in 0..3 {
+            let texts = step_texts(&mut driver, frame);
+            if frame == 3 - 1 {
+                return texts.iter().find(|text| text.starts_with("r ")).expect("a draw").clone();
+            }
+        }
+        unreachable!()
+    };
+    assert_ne!(draw("random.tsx"), draw("seed.tsx"));
+    assert_eq!(draw("seed.tsx"), draw("seed.tsx"), "a seed is stable across drivers");
+}
+
+#[test]
+fn frames_deliver_relative_offsets_and_sequences_mount_and_unmount() {
+    let mut driver = start("basic.tsx");
+    let meta = driver.select(None).expect("selects");
+    assert_eq!(meta.id, "main");
+    assert_eq!(driver.viewport(), Size::new(Points(WIDTH), Points(HEIGHT)));
+
+    let mut mounted = Vec::new();
+    for frame in 0..60 {
+        let texts = step_texts(&mut driver, frame);
+        let absolute = format!("hello frame {frame} of 60");
+        assert!(texts.contains(&absolute), "frame {frame}: {texts:?}");
+        let inside = texts.iter().find(|text| text.starts_with("inside ")).cloned();
+        let expected = (10..30).contains(&frame).then(|| format!("inside {}", frame - 10));
+        assert_eq!(inside, expected, "frame {frame}");
+        let nested = texts.iter().find(|text| text.starts_with("nested ")).cloned();
+        let expected = (15..20).contains(&frame).then(|| format!("nested {}", frame - 15));
+        assert_eq!(nested, expected, "frame {frame}");
+        if inside.is_some() {
+            mounted.push(frame);
+        }
+    }
+    assert_eq!(mounted, (10..30).collect::<Vec<_>>());
+}
+
+#[test]
+fn math_helpers_are_pure_functions_of_the_frame() {
+    let mut driver = start("math.tsx");
+    driver.select(None).expect("selects");
+
+    let mut spring = 0.0;
+    let mut stretched = 0.0;
+    let mut clamped = false;
+    for frame in 0..=30 {
+        let texts = step_texts(&mut driver, frame);
+        match frame {
+            0 => {
+                assert!(texts.contains(&"interp 0".to_owned()), "{texts:?}");
+                assert!(texts.contains(&"spring 0".to_owned()), "{texts:?}");
+            }
+            15 => {
+                assert!(texts.contains(&"interp 25".to_owned()), "{texts:?}");
+                assert!(texts.contains(&"bezier 0.5 stagger 30".to_owned()), "{texts:?}");
+            }
+            30 => assert!(texts.contains(&"interp 100".to_owned()), "{texts:?}"),
+            _ => {}
+        }
+        let text = texts.iter().find(|text| text.starts_with("spring ")).expect("a spring").clone();
+        spring = text.trim_start_matches("spring ").parse().expect("a number");
+        // Overshoot clamping holds it at exactly 1, which emits no new Text
+        // item once the text stops changing.
+        if let Some(text) = texts.iter().find(|text| text.starts_with("springd ")) {
+            stretched = text.trim_start_matches("springd ").parse().expect("a number");
+            clamped |= stretched == 1.0;
+        }
+    }
+    assert!(spring > 0.99 && spring < 1.01, "settled spring: {spring}");
+    assert!(clamped, "overshoot clamping holds the peak at 1");
+    // `durationInFrames` is exact at its end, not within the settle tolerance.
+    assert_eq!(stretched, 1.0, "a stretched spring reaches the target");
+}
+
+#[test]
+fn math_helpers_pass_their_own_checks() {
+    let mut driver = start("math-check.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["ok"]);
+}
+
+#[test]
+fn math_helpers_reject_inputs_they_cannot_evaluate() {
+    let mut driver = start("invalid.tsx");
+    driver.select(None).expect("selects");
+    let text = step_texts(&mut driver, 0);
+    assert_eq!(
+        text,
+        [concat!(
+            "interpolate input: interpolate: input must be a finite number\n",
+            "interpolate range: interpolate: inputRange values must be finite\n",
+            "bezier x: Easing.bezier: x1 and x2 must be finite and between 0 and 1\n",
+            "bezier y: Easing.bezier: y1 and y2 must be finite\n",
+            "spring frame: spring: frame must be a finite number\n",
+            "spring mass: spring: config.mass must be finite and positive\n",
+            "spring stiffness: spring: config.stiffness must be finite and positive\n",
+            "spring duration: spring: durationInFrames must be finite and positive",
+        )]
+    );
+}
+
+#[test]
+fn separate_drivers_produce_identical_batch_streams() {
+    let mut first = start("random.tsx");
+    first.select(None).expect("selects");
+    let left = stream(&mut first, 40);
+
+    let mut second = start("random.tsx");
+    second.select(None).expect("selects");
+    let right = stream(&mut second, 40);
+
+    assert_eq!(left, right, "two drivers diverged");
+    // Math.random is seeded, so the stream is not the constant one.
+    assert!(left[0].contains("r 0."), "seeded draw: {}", left[0]);
+}
+
+#[test]
+fn the_prelude_seeds_math_random_before_the_app_module() {
+    let mut driver = start("prelude.tsx");
+    driver.select(None).expect("selects");
+    let expected = format!("r {} f 0", first_draw(DEFAULT_SEED));
+    assert_eq!(step_texts(&mut driver, 0), [expected]);
+}
+
+#[test]
+fn a_throwing_component_reports_its_app_source_line() {
+    let mut driver = start("throw.tsx");
+    let error = match driver.select(None) {
+        Ok(_) => driver.step(0).expect_err("the scene throws"),
+        Err(error) => error,
+    };
+    // The source map follows the prelude: the frame is the app's line, not
+    // one shifted by the prelude's ten.
+    let message = error.to_string();
+    assert!(message.contains("throw.tsx:5:"), "{message}");
+}
+
+#[test]
+fn delay_render_holds_the_frame_until_continue_render() {
+    let mut driver = start("delay.tsx");
+    // Registered at mount and still open: starting does not gate frames.
+    assert_eq!(driver.pending_delays(), ["test-load"]);
+    // Selecting gates until the timeout releases the handle.
+    driver.select(None).expect("selects");
+    assert!(driver.pending_delays().is_empty());
+
+    let texts = step_texts(&mut driver, 0);
+    assert!(texts.contains(&"ready 0".to_owned()), "{texts:?}");
+}
+
+#[test]
+fn an_unreleased_delay_render_times_out() {
+    let mut driver = start("hang.tsx");
+    driver.set_delay_timeout(Duration::from_millis(100));
+    let error = driver.select(None).expect_err("the gate times out");
+    match error {
+        Error::DelayRenderTimeout { labels, .. } => assert_eq!(labels, ["never"]),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn one_released_handle_does_not_release_another() {
+    let mut driver = start("two-hang.tsx");
+    driver.set_delay_timeout(Duration::from_millis(200));
+    let error = driver.select(None).expect_err("the `never` handle still holds");
+    match error {
+        Error::DelayRenderTimeout { labels, .. } => assert_eq!(labels, ["never"]),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn a_delay_render_can_be_released_from_a_frame_callback() {
+    let mut driver = start("raf.tsx");
+    assert_eq!(driver.pending_delays(), ["raf-release"]);
+    driver.select(None).expect("the frame callback releases the handle");
+    assert!(driver.pending_delays().is_empty());
+    assert_eq!(step_texts(&mut driver, 0), ["ready 0"]);
+}
+
+#[test]
+fn an_app_error_ends_a_gated_frame_at_once() {
+    let mut driver = start("error-gate.tsx");
+    driver.set_delay_timeout(Duration::from_secs(30));
+    let started = Instant::now();
+    let error = driver.select(None).expect_err("the scene throws");
+    assert!(started.elapsed() < Duration::from_secs(5), "the error is not waited out");
+    assert_eq!(error.code(), "ERR_MOTION_ENGINE");
+    assert!(error.to_string().contains("gate boom"), "{error}");
+}
+
+#[test]
+fn a_delay_render_gate_shifts_the_clock_once_and_frames_stay_even() {
+    let mut driver = start("gated-timer.tsx");
+    let started = Instant::now();
+    driver.select(None).expect("selects");
+    assert!(started.elapsed() < Duration::from_secs(5), "the gate jumps to the release timer");
+    // The 1 s handle ran the app's 200 ms timer during the wait; the clock
+    // stands at the release when the frame renders.
+    let texts = step_texts(&mut driver, 0);
+    assert_eq!(texts.last().map(String::as_str), Some("t true f 0 p 200.000"), "{texts:?}");
+    // Frames are exactly one interval apart after the gate, not stuck on it.
+    assert_eq!(step_texts(&mut driver, 1), ["t true f 1 p 1033.333"]);
+    assert_eq!(step_texts(&mut driver, 2), ["t true f 2 p 1066.667"]);
+}
+
+#[test]
+fn a_timer_fires_on_the_frame_whose_time_reaches_it() {
+    let mut driver = start("timer.tsx");
+    driver.select(None).expect("selects");
+    for frame in 0..6 {
+        let texts = step_texts(&mut driver, frame);
+        assert!(texts[0].starts_with(&format!("t false f {frame} ")), "frame {frame}: {texts:?}");
+    }
+    // The 200 ms timer fires while the clock moves to frame 6: its commit
+    // reads frame 5, then the frame message re-renders at frame 6.
+    let texts = step_texts(&mut driver, 6);
+    assert_eq!(texts.last().map(String::as_str), Some("t true f 6 p 200.000"), "{texts:?}");
+    assert_eq!(step_texts(&mut driver, 7), ["t true f 7 p 233.333"]);
+}
+
+#[test]
+fn the_ready_hook_waits_in_real_time_without_moving_the_clock() {
+    let mut driver = start("clock.tsx");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let deadline = Instant::now() + Duration::from_millis(20);
+    driver.set_ready_hook(move || {
+        seen.fetch_add(1, Ordering::Relaxed);
+        Instant::now() >= deadline
+    });
+    driver.select(None).expect("selects");
+    // The hook held selection for 20 ms of real time; the video clock did
+    // not move, so frame 0 is still at 0.
+    assert_eq!(step_texts(&mut driver, 0), ["f 0 p 0.000"]);
+    assert_eq!(step_texts(&mut driver, 1), ["f 1 p 33.333"]);
+    assert_eq!(step_texts(&mut driver, 2), ["f 2 p 66.667"]);
+    let calls = calls.load(Ordering::Relaxed);
+    assert!(calls > 1, "the hook was checked again: {calls}");
+    assert!(calls < 400, "the hook is polled, not spun: {calls} calls");
+}
+
+#[test]
+fn more_than_eight_chained_animation_finishes_feed_back_in_one_tick() {
+    let mut driver = start("chain.tsx");
+    driver.select(None).expect("selects");
+    let mut texts = Vec::new();
+    for frame in 0..4 {
+        texts = step_texts(&mut driver, frame);
+    }
+    // Twelve zero-duration timings resolved at t = 0, so the 100 ms timing
+    // started at 0 and ended at 100 ms (frame 3), not a frame later.
+    assert_eq!(texts.last().map(String::as_str), Some("done 13 f 3"), "{texts:?}");
+}
+
+#[test]
+fn a_caller_animator_reports_finishes_with_animation_tracking_off() {
+    let options = DriverOptions { track_animations: false, ..DriverOptions::default() };
+    let mut driver = start_with("chain.tsx", options);
+    driver.select(None).expect("selects");
+    let mut animator = Animator::default();
+    let mut last = String::new();
+    for frame in 0..20 {
+        let output = driver.step(frame).expect("steps");
+        for batch in &output.batches {
+            for item in &batch.items {
+                animator.apply(item);
+            }
+        }
+        animator.tick(output.time);
+        driver.report_finished(std::mem::take(&mut animator.finished)).expect("reports finishes");
+        if let Some(text) = texts(&output.batches).into_iter().find(|text| text.starts_with("done ")) {
+            last = text;
+        }
+    }
+    // With tracking off the caller's ticks resolve the promises one frame
+    // later, which the chain still completes in.
+    assert!(last.starts_with("done 13 "), "the chain resolved: {last}");
+}
+
+#[test]
+fn set_props_overrides_the_default_props_before_selection() {
+    let mut driver = start("props.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["label default"]);
+
+    let mut driver = start("props.tsx");
+    driver.set_props(json!({ "label": "override" })).expect("sets props");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["label override"]);
+
+    let mut driver = start("props.tsx");
+    driver.select(None).expect("selects");
+    let error = driver.set_props(json!({ "label": "late" })).expect_err("props come before selection");
+    assert!(matches!(&error, Error::Composition(message) if message.contains("before")), "{error}");
+}
+
+#[test]
+fn audio_clips_account_for_the_enclosing_sequence() {
+    let mut driver = start("audio.tsx");
+    driver.select(None).expect("selects");
+    assert!(driver.audio_clips().is_empty());
+    for frame in 0..=10 {
+        driver.step(frame).expect("steps");
+    }
+    let clips = driver.audio_clips();
+    assert_eq!(clips.len(), 1, "{clips:?}");
+    let clip = &clips[0];
+    assert_eq!(clip.src, "clip.wav");
+    assert_eq!(clip.start_s, 0.5);
+    assert_eq!(clip.end_s, Some(1.0));
+    assert_eq!(clip.trim_start_s, 1.0);
+    assert_eq!(clip.trim_end_s, Some(3.0));
+    assert_eq!(clip.volume, 0.5);
+}
+
+#[test]
+fn an_audio_clip_nsh_media_cannot_play_fails_at_registration() {
+    for (patch, needle) in [
+        (json!({ "trimStart": -1 }), "trimStart"),
+        (json!({ "trimEnd": 0 }), "trimEnd"),
+        (json!({ "trimEnd": 0.5, "trimStart": 1 }), "trimEnd"),
+        (json!({ "volume": 2 }), "volume"),
+    ] {
+        let mut driver = start("audio-invalid.tsx");
+        driver.set_props(patch.clone()).expect("sets props");
+        let error = driver.select(None).expect_err("the clip is rejected");
+        assert!(matches!(error, Error::Composition(_)), "{patch}: {error}");
+        assert!(error.to_string().contains(needle), "{patch}: {error}");
+    }
+}
+
+#[test]
+fn a_driver_selects_one_composition_by_id() {
+    let driver = start("multi.tsx");
+    let ids: Vec<String> = driver.compositions().into_iter().map(|meta| meta.id).collect();
+    assert_eq!(ids, ["first", "second"]);
+
+    let mut default = start("multi.tsx");
+    default.select(None).expect("selects");
+    assert_eq!(step_texts(&mut default, 0), ["first"]);
+
+    let mut chosen = start("multi.tsx");
+    chosen.select(Some("second")).expect("selects");
+    assert_eq!(step_texts(&mut chosen, 0), ["second"]);
+}
+
+#[test]
+fn select_and_step_reject_misuse() {
+    let mut driver = start("basic.tsx");
+    let unknown = driver.select(Some("nope")).expect_err("no such composition");
+    assert!(matches!(unknown, Error::Composition(message) if message.contains("main")));
+
+    let mut driver = start("basic.tsx");
+    let order = driver.step(1).expect_err("frames start at 0");
+    assert!(matches!(order, Error::FrameOrder { expected: 0, got: 1 }));
+}
+
+#[test]
+fn duplicate_composition_ids_fail_the_build() {
+    let bundle = compile(&fixture("dup.tsx")).expect("compiles");
+    let error = Driver::start(&bundle, Size::new(Points(WIDTH), Points(HEIGHT)), 1.0, ApproxTextEngine)
+        .err()
+        .expect("two compositions share an id");
+    assert!(matches!(&error, Error::Composition(message) if message.contains("two compositions")), "{error}");
+}
+
+#[test]
+fn nsh_base_components_are_served() {
+    let mut driver = start("base.tsx");
+    driver.select(None).expect("selects");
+    let texts = step_texts(&mut driver, 0);
+    assert!(texts.iter().any(|text| text == "from nsh/base"), "{texts:?}");
+}
+
+#[test]
+fn an_app_directory_resolves_its_entry_and_keeps_its_capabilities() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app");
+    let bundle = compile(&dir).expect("compiles the app directory");
+    assert_eq!(bundle.entry(), dir.join("video.tsx").canonicalize().expect("the entry exists"));
+
+    let config: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(bundle.scratch_dir().join("nsh.json")).expect("the merged config"),
+    )
+    .expect("valid JSON");
+    let host = config["capabilities"]["host"].as_array().expect("a host grant");
+    assert!(host.iter().any(|name| name == "nsh-motion:*"), "{host:?}");
+    assert_eq!(config["capabilities"]["network"]["hosts"], serde_json::json!(["example.com"]));
+    // Paths in the merged config resolve from the scratch app, so they name
+    // the user's files absolutely.
+    let alias = config["resolve"]["alias"]["@lib"].as_str().expect("the alias");
+    assert_eq!(
+        Path::new(alias).canonicalize().expect("the aliased file"),
+        dir.join("lib/hello.tsx").canonicalize().expect("the aliased file"),
+    );
+    let theme = config["theme"].as_str().expect("the theme file");
+    assert_eq!(
+        Path::new(theme).canonicalize().expect("the theme file"),
+        dir.join("theme.json").canonicalize().expect("the theme file"),
+    );
+    // The translations are read from the config's directory: they follow it.
+    let locales = std::fs::read_to_string(bundle.scratch_dir().join("locales/en.json")).expect("the copied locale");
+    assert_eq!(locales.trim(), r#"{ "greeting": "hello from locales" }"#);
+
+    let mut driver =
+        Driver::start(&bundle, Size::new(Points(100.0), Points(100.0)), 1.0, ApproxTextEngine).expect("starts");
+    driver.select(None).expect("selects");
+    assert_eq!(driver.viewport(), Size::new(Points(320.0), Points(180.0)));
+    let texts = step_texts(&mut driver, 0);
+    assert!(texts.contains(&"app entry".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"from the alias".to_owned()), "the alias resolved: {texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "hello from locales #7c3aedff"),
+        "the translations and the theme applied: {texts:?}"
+    );
+}
+
+#[test]
+fn a_missing_entry_is_an_io_error() {
+    let error = compile(&fixture("missing.tsx")).expect_err("no such file");
+    assert_eq!(error.code(), "ERR_MOTION_IO");
+}

@@ -1,0 +1,21 @@
+{
+  "variants": [
+    "Create",
+    "Frame",
+    "Image",
+    "Insert",
+    "LayoutDirection",
+    "Text",
+    "ViewStyle"
+  ],
+  "items": [
+    "Create { id: 2, kind: View }",
+    "Create { id: 4, kind: Text }",
+    "Create { id: 8, kind: Image }",
+    "Image { id: 8, source: Some(ImageSource { uri: \"data:image/png;nsh-key=5e3d382db4dd83d59aa5742793ad6b79\", size: None, scales: ImageScales(0), data: Some(ImageData(68 bytes)) }), resize_mode: Cover, options: ImageOptions { placeholder: None, blur_radius: 0pt, fade_ms: None, position: ObjectPosition { x: PositionAxis { from_end: false, offset: 50% }, y: PositionAxis { from_end: false, offset: 50% } }, current_color: None } }",
+    "Text { id: 4, text: AttributedText { text: \"hello\", spans: [TextSpan { start: 0, end: 5, style: ResolvedTextStyle { color: Color(4294967295), font_size: 24pt, font_weight: 400, line_height: 0pt, font_family: None, italic: false, letter_spacing: 0pt, line_height_multiple: 0.0, decoration: TextDecoration { underline: false, line_through: false }, decoration_color: None, decoration_style: Solid, decoration_thickness: None, underline_offset: None, transform: None, font_variant: FontVariant(0), font_feature_settings: FontFeatureSettings(\"normal\"), font_smoothing: None, background: None, hidden: false } }], paragraph_strut: Some(ResolvedTextStyle { color: Color(4294967295), font_size: 24pt, font_weight: 400, line_height: 0pt, font_family: None, italic: false, letter_spacing: 0pt, line_height_multiple: 0.0, decoration: TextDecoration { underline: false, line_through: false }, decoration_color: None, decoration_style: Solid, decoration_thickness: None, underline_offset: None, transform: None, font_variant: FontVariant(0), font_feature_settings: FontFeatureSettings(\"normal\"), font_smoothing: None, background: None, hidden: false }), align: Auto, max_lines: 0, ellipsize: Tail, no_wrap: false, shadow: None, links: [], link_hrefs: [], test_ids: [], copy_texts: [], writing_direction: None, rtl: false, locale: Some(Locale(en-US)), selectable: None, selection_color: None, attachments: [] }, layout: TextLayout, content: Bounds { origin: Point { x: 0pt, y: 0pt }, size: Size { width: 1896pt, height: 29pt } } }"
+  ],
+  "texts": [
+    "hello"
+  ]
+}

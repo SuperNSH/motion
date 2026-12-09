@@ -1,0 +1,31 @@
+# My motion video
+
+A headless video project: every visual is a function of the frame, so a render
+is reproducible.
+
+## Render
+
+```sh
+nsh-motion render video.tsx -o out.mp4
+```
+
+Useful flags:
+
+```sh
+nsh-motion render video.tsx -o out.mp4 --frames 30-89   # a range only
+nsh-motion render video.tsx -o out.mp4 --scale 0.5      # half resolution
+nsh-motion still  video.tsx -o poster.png --frame 42
+nsh-motion frames video.tsx -o frames/ --frames 0-29    # PNG sequence
+nsh-motion preview video.tsx --watch                    # fast preview, re-renders on edit
+nsh-motion compositions video.tsx                       # list the compositions
+```
+
+`ffmpeg` and `ffprobe` must be on `PATH` (or set `FFMPEG` and
+`FFPROBE`); the preview needs a program that opens .mp4 files.
+
+## Edit
+
+`video.tsx` mounts one `<Composition>`. Read `useCurrentFrame()` only
+inside JSX expressions: NSH calls components untracked, so a value read once at
+the top of a component never updates. `<Sequence>` rebases the frame it hands
+its children and mounts them only while it shows.

@@ -1,0 +1,919 @@
+use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
+    fmt,
+    io::{Read, Write},
+    path::PathBuf,
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::OnceLock,
+    thread::{self, JoinHandle},
+};
+
+use crate::{
+    Fps, Frame, FrameSize, MediaError,
+    util::{env_binary, stderr_tail},
+};
+
+/// The ffmpeg binary: `$FFMPEG` when set, else `ffmpeg` on `PATH`.
+pub fn ffmpeg_binary() -> String {
+    env_binary("FFMPEG", "ffmpeg")
+}
+
+/// Encoder names from `ffmpeg -hide_banner -encoders`, probed once per process.
+///
+/// `FFMPEG` is read on the first probe; changing it later does not refresh this list.
+fn ffmpeg_encoders() -> Option<&'static HashSet<String>> {
+    static ENCODERS: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+    ENCODERS
+        .get_or_init(|| {
+            let output = Command::new(ffmpeg_binary())
+                .args(["-hide_banner", "-encoders"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            output.status.success().then(|| parse_encoders(&output.stdout))
+        })
+        .as_ref()
+}
+
+fn parse_encoders(listing: &[u8]) -> HashSet<String> {
+    String::from_utf8_lossy(listing)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let flags = fields.next()?;
+            if flags.len() != 6 || !matches!(flags.as_bytes()[0], b'V' | b'A' | b'S') {
+                return None;
+            }
+            fields.next().filter(|name| *name != "=").map(str::to_string)
+        })
+        .collect()
+}
+
+/// Video codecs supported by the ffmpeg backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    Hevc,
+    ProRes422,
+    ProRes4444,
+    Vp9,
+}
+
+impl Codec {
+    pub fn default_pix_fmt(self) -> PixelFormat {
+        match self {
+            Self::H264 | Self::Hevc | Self::Vp9 => PixelFormat::Yuv420p,
+            Self::ProRes422 => PixelFormat::Yuv422p10le,
+            Self::ProRes4444 => PixelFormat::Yuva444p10le,
+        }
+    }
+
+    fn default_crf(self) -> Option<u8> {
+        match self {
+            Self::H264 | Self::Hevc => Some(18),
+            Self::Vp9 => Some(32),
+            Self::ProRes422 | Self::ProRes4444 => None,
+        }
+    }
+
+    fn accepts(self, container: Container) -> bool {
+        match self {
+            Self::H264 | Self::Hevc => matches!(container, Container::Mp4 | Container::Mov),
+            Self::ProRes422 | Self::ProRes4444 => container == Container::Mov,
+            Self::Vp9 => container == Container::WebM,
+        }
+    }
+
+    fn containers(self) -> &'static str {
+        match self {
+            Self::H264 | Self::Hevc => ".mp4 or .mov",
+            Self::ProRes422 | Self::ProRes4444 => ".mov",
+            Self::Vp9 => ".webm",
+        }
+    }
+}
+
+impl fmt::Display for Codec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::ProRes422 => "ProRes 422",
+            Self::ProRes4444 => "ProRes 4444",
+            Self::Vp9 => "VP9",
+        })
+    }
+}
+
+/// Pixel format of the encoded video stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Yuv420p,
+    Yuva420p,
+    Yuv422p10le,
+    Yuva444p10le,
+}
+
+impl PixelFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yuv420p => "yuv420p",
+            Self::Yuva420p => "yuva420p",
+            Self::Yuv422p10le => "yuv422p10le",
+            Self::Yuva444p10le => "yuva444p10le",
+        }
+    }
+
+    /// Which dimensions chroma subsampling needs to be even: width first, then height.
+    fn even_dimensions(self) -> (bool, bool) {
+        match self {
+            Self::Yuv420p | Self::Yuva420p => (true, true),
+            Self::Yuv422p10le => (true, false),
+            Self::Yuva444p10le => (false, false),
+        }
+    }
+
+    fn subsampling(self) -> &'static str {
+        match self {
+            Self::Yuv420p | Self::Yuva420p => "4:2:0",
+            Self::Yuv422p10le => "4:2:2",
+            Self::Yuva444p10le => "4:4:4",
+        }
+    }
+}
+
+impl fmt::Display for PixelFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Output container, inferred from the output path's extension.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Container {
+    Mp4,
+    Mov,
+    WebM,
+}
+
+impl Container {
+    pub fn from_path(path: impl AsRef<std::path::Path>) -> Result<Self, MediaError> {
+        let path = path.as_ref();
+        let extension = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
+        match extension.as_deref() {
+            Some("mp4") => Ok(Self::Mp4),
+            Some("mov") => Ok(Self::Mov),
+            Some("webm") => Ok(Self::WebM),
+            Some(other) => Err(MediaError::invalid_config(format!(
+                "unsupported output extension .{other}; use .mp4, .mov or .webm"
+            ))),
+            None => Err(MediaError::invalid_config("output path has no extension; use .mp4, .mov or .webm")),
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mov => "mov",
+            Self::WebM => "webm",
+        }
+    }
+
+    pub fn audio_codec(self) -> &'static str {
+        match self {
+            Self::WebM => "libopus",
+            Self::Mp4 | Self::Mov => "aac",
+        }
+    }
+
+    pub fn audio_bitrate(self) -> &'static str {
+        match self {
+            Self::WebM => "160k",
+            Self::Mp4 | Self::Mov => "192k",
+        }
+    }
+
+    fn supports_faststart(self) -> bool {
+        !matches!(self, Self::WebM)
+    }
+}
+
+/// Encoder family.
+///
+/// `Auto` picks VideoToolbox for H.264/HEVC on macOS when the ffmpeg build lists that encoder,
+/// and software otherwise (or on other platforms).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hardware {
+    #[default]
+    Auto,
+    Software,
+    VideoToolbox,
+}
+
+/// One audio clip mixed into the output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioInput {
+    pub path: PathBuf,
+    /// Timeline position where the clip starts, in seconds.
+    pub start_s: f64,
+    /// Offset into the source file where playback starts, in seconds.
+    pub trim_start_s: f64,
+    /// Offset into the source file where playback stops; `None` plays to the end.
+    pub trim_end_s: Option<f64>,
+    /// Linear gain; `1.0` is unchanged.
+    pub volume: f64,
+}
+
+impl AudioInput {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), start_s: 0.0, trim_start_s: 0.0, trim_end_s: None, volume: 1.0 }
+    }
+}
+
+/// Everything needed to start an ffmpeg encode of straight RGBA frames.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncoderConfig {
+    /// Output file; the container comes from its extension.
+    pub output: PathBuf,
+    pub size: FrameSize,
+    pub fps: Fps,
+    /// Total frame count. The writer rejects any other count and audio muxing uses it for `-t`.
+    pub frames: u64,
+    pub codec: Codec,
+    /// x264, x265 and VP9 quality. `None` selects the codec default; ignored when `bitrate` is set.
+    pub crf: Option<u8>,
+    /// Target video bitrate in bits per second. Wins over `crf`; VideoToolbox always uses a bitrate.
+    pub bitrate: Option<u64>,
+    pub hardware: Hardware,
+    /// Output pixel format. `None` uses ProRes 4444 alpha, and opaque YUV 4:2:0 for the others;
+    /// set `Yuva420p` to carry alpha in VP9.
+    pub pix_fmt: Option<PixelFormat>,
+    pub audio: Vec<AudioInput>,
+}
+
+impl EncoderConfig {
+    pub fn new(output: impl Into<PathBuf>, size: FrameSize, fps: Fps, frames: u64, codec: Codec) -> Self {
+        Self {
+            output: output.into(),
+            size,
+            fps,
+            frames,
+            codec,
+            crf: codec.default_crf(),
+            bitrate: None,
+            hardware: Hardware::default(),
+            pix_fmt: None,
+            audio: Vec::new(),
+        }
+    }
+
+    pub fn container(&self) -> Result<Container, MediaError> {
+        Container::from_path(&self.output)
+    }
+
+    pub fn duration_s(&self) -> f64 {
+        self.fps.duration_s(self.frames)
+    }
+
+    pub fn resolved_pix_fmt(&self) -> PixelFormat {
+        self.pix_fmt.unwrap_or_else(|| self.codec.default_pix_fmt())
+    }
+
+    /// Rejects combinations ffmpeg would only fail on after the first frame.
+    pub fn validate(&self) -> Result<(), MediaError> {
+        if self.size.width == 0 || self.size.height == 0 {
+            return Err(MediaError::invalid_config(format!("frame size must be non-zero, got {}", self.size)));
+        }
+        if self.frames == 0 {
+            return Err(MediaError::invalid_config("frame count must be non-zero"));
+        }
+        if self.fps.num() == 0 || self.fps.den() == 0 {
+            return Err(MediaError::invalid_config(format!("fps must be positive, got {}", self.fps.as_arg())));
+        }
+        let container = self.container()?;
+        if !self.codec.accepts(container) {
+            return Err(MediaError::invalid_config(format!(
+                "{} cannot be written to .{}; use {}",
+                self.codec,
+                container.extension(),
+                self.codec.containers()
+            )));
+        }
+        let pix_fmt = self.resolved_pix_fmt();
+        let (even_width, even_height) = pix_fmt.even_dimensions();
+        let odd = |value: u32| !value.is_multiple_of(2);
+        if (even_width && odd(self.size.width)) || (even_height && odd(self.size.height)) {
+            let requirement = if even_height { "even width and height" } else { "an even width" };
+            return Err(MediaError::invalid_config(format!(
+                "{pix_fmt} ({}) needs {requirement}, got {}",
+                pix_fmt.subsampling(),
+                self.size
+            )));
+        }
+        for (index, audio) in self.audio.iter().enumerate() {
+            let reject = |field: &str, value: f64| {
+                Err(MediaError::invalid_config(format!(
+                    "audio input {index}: {field} must be finite and non-negative, got {value}"
+                )))
+            };
+            if !audio.start_s.is_finite() || audio.start_s < 0.0 {
+                return reject("start_s", audio.start_s);
+            }
+            if !audio.trim_start_s.is_finite() || audio.trim_start_s < 0.0 {
+                return reject("trim_start_s", audio.trim_start_s);
+            }
+            if !audio.volume.is_finite() || audio.volume < 0.0 {
+                return reject("volume", audio.volume);
+            }
+            if let Some(end) = audio.trim_end_s
+                && (!end.is_finite() || end <= audio.trim_start_s)
+            {
+                return Err(MediaError::invalid_config(format!(
+                    "audio input {index}: trim_end_s must be greater than trim_start_s, got {end}"
+                )));
+            }
+        }
+        self.effective_hardware()?;
+        Ok(())
+    }
+
+    /// The exact ffmpeg argument list, without the binary name.
+    ///
+    /// Resolving `Hardware::Auto` probes `ffmpeg -encoders` the first time in a process.
+    pub fn arguments(&self) -> Result<Vec<OsString>, MediaError> {
+        self.validate()?;
+        let container = self.container()?;
+        let hardware = self.resolved_hardware()?;
+        let pix_fmt = self.resolved_pix_fmt();
+        let mut args = Vec::new();
+
+        for name in ["-hide_banner", "-loglevel", "error", "-y"] {
+            flag(&mut args, name);
+        }
+        pair(&mut args, "-f", "rawvideo");
+        pair(&mut args, "-pix_fmt", "rgba");
+        pair(&mut args, "-s", self.size.to_string());
+        pair(&mut args, "-r", self.fps.as_arg());
+        pair(&mut args, "-i", "pipe:0");
+        for audio in &self.audio {
+            pair(&mut args, "-i", audio.path.as_os_str());
+        }
+        if self.audio.is_empty() {
+            flag(&mut args, "-an");
+        }
+
+        pair(&mut args, "-vf", video_filter(pix_fmt));
+        self.push_codec_args(&mut args, hardware);
+        pair(&mut args, "-pix_fmt", pix_fmt.as_str());
+        pair(&mut args, "-colorspace", "bt709");
+        pair(&mut args, "-color_primaries", "bt709");
+        pair(&mut args, "-color_trc", "bt709");
+        pair(&mut args, "-color_range", "tv");
+
+        if !self.audio.is_empty() {
+            let (graph, label) = audio_graph(&self.audio);
+            pair(&mut args, "-filter_complex", graph);
+            pair(&mut args, "-map", "0:v:0");
+            pair(&mut args, "-map", format!("[{label}]"));
+            pair(&mut args, "-c:a", container.audio_codec());
+            pair(&mut args, "-b:a", container.audio_bitrate());
+            pair(&mut args, "-t", seconds(self.duration_s()));
+        }
+        if container.supports_faststart() {
+            pair(&mut args, "-movflags", "+faststart");
+        }
+        args.push(self.output.as_os_str().to_owned());
+        Ok(args)
+    }
+
+    /// The requested hardware, before checking that this ffmpeg build can honour it.
+    fn effective_hardware(&self) -> Result<Hardware, MediaError> {
+        match self.hardware {
+            Hardware::Software => Ok(Hardware::Software),
+            Hardware::VideoToolbox => {
+                if !cfg!(target_os = "macos") {
+                    return Err(MediaError::invalid_config("VideoToolbox is only available on macOS"));
+                }
+                if !matches!(self.codec, Codec::H264 | Codec::Hevc) {
+                    return Err(MediaError::invalid_config(format!(
+                        "VideoToolbox cannot encode {}; use software",
+                        self.codec
+                    )));
+                }
+                Ok(Hardware::VideoToolbox)
+            }
+            Hardware::Auto => {
+                if cfg!(target_os = "macos") && matches!(self.codec, Codec::H264 | Codec::Hevc) {
+                    Ok(Hardware::VideoToolbox)
+                } else {
+                    Ok(Hardware::Software)
+                }
+            }
+        }
+    }
+
+    /// `Auto` falls back to software when this ffmpeg build has no VideoToolbox encoder.
+    fn resolved_hardware(&self) -> Result<Hardware, MediaError> {
+        let hardware = self.effective_hardware()?;
+        if self.hardware != Hardware::Auto || hardware != Hardware::VideoToolbox {
+            return Ok(hardware);
+        }
+        Ok(choose_auto_hardware(videotoolbox_encoder(self.codec), ffmpeg_encoders()))
+    }
+
+    fn push_codec_args(&self, args: &mut Vec<OsString>, hardware: Hardware) {
+        let videotoolbox = hardware == Hardware::VideoToolbox;
+        match self.codec {
+            Codec::H264 if videotoolbox => {
+                pair(args, "-c:v", "h264_videotoolbox");
+                pair(args, "-b:v", self.videotoolbox_bitrate());
+            }
+            Codec::H264 => {
+                pair(args, "-c:v", "libx264");
+                pair(args, "-preset", "veryfast");
+                self.push_rate_args(args);
+            }
+            Codec::Hevc if videotoolbox => {
+                pair(args, "-c:v", "hevc_videotoolbox");
+                pair(args, "-b:v", self.videotoolbox_bitrate());
+                pair(args, "-tag:v", "hvc1");
+            }
+            Codec::Hevc => {
+                pair(args, "-c:v", "libx265");
+                pair(args, "-preset", "veryfast");
+                self.push_rate_args(args);
+                pair(args, "-tag:v", "hvc1");
+            }
+            Codec::ProRes422 => {
+                pair(args, "-c:v", "prores_ks");
+                pair(args, "-profile:v", "3");
+            }
+            Codec::ProRes4444 => {
+                pair(args, "-c:v", "prores_ks");
+                pair(args, "-profile:v", "4");
+            }
+            Codec::Vp9 => {
+                pair(args, "-c:v", "libvpx-vp9");
+                pair(args, "-row-mt", "1");
+                self.push_rate_args(args);
+            }
+        }
+    }
+
+    fn push_rate_args(&self, args: &mut Vec<OsString>) {
+        if let Some(bitrate) = self.bitrate {
+            pair(args, "-b:v", bitrate.to_string());
+            return;
+        }
+        if let Some(crf) = self.crf.or_else(|| self.codec.default_crf()) {
+            pair(args, "-crf", crf.to_string());
+            if self.codec == Codec::Vp9 {
+                pair(args, "-b:v", "0");
+            }
+        }
+    }
+
+    fn videotoolbox_bitrate(&self) -> String {
+        self.bitrate.unwrap_or(12_000_000).to_string()
+    }
+}
+
+fn videotoolbox_encoder(codec: Codec) -> Option<&'static str> {
+    match codec {
+        Codec::H264 => Some("h264_videotoolbox"),
+        Codec::Hevc => Some("hevc_videotoolbox"),
+        Codec::ProRes422 | Codec::ProRes4444 | Codec::Vp9 => None,
+    }
+}
+
+fn choose_auto_hardware(encoder: Option<&str>, listed: Option<&HashSet<String>>) -> Hardware {
+    match (encoder, listed) {
+        (Some(name), Some(encoders)) if encoders.contains(name) => Hardware::VideoToolbox,
+        _ => Hardware::Software,
+    }
+}
+
+/// A running ffmpeg process fed straight RGBA frames on stdin.
+pub struct FfmpegEncoder {
+    config: EncoderConfig,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stderr: Option<JoinHandle<String>>,
+    frames_written: u64,
+    finished: bool,
+}
+
+/// What a finished encode produced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncodeSummary {
+    pub output: PathBuf,
+    pub frames: u64,
+    pub duration_s: f64,
+    pub bytes: u64,
+}
+
+impl FfmpegEncoder {
+    pub fn spawn(config: EncoderConfig) -> Result<Self, MediaError> {
+        let args = config.arguments()?;
+        let binary = ffmpeg_binary();
+        let mut command = Command::new(&binary);
+        command.args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                MediaError::ffmpeg_not_found(&binary)
+            } else {
+                MediaError::io(format!("spawn {binary}"), error)
+            }
+        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| MediaError::io("ffmpeg stdin", std::io::Error::other("stdin was not piped")))?;
+        let stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| MediaError::io("ffmpeg stderr", std::io::Error::other("stderr was not piped")))?;
+        let stderr =
+            match thread::Builder::new().name("nsh-media-ffmpeg-stderr".into()).spawn(move || read_stderr(stderr_pipe))
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(MediaError::io("spawn the ffmpeg stderr thread", error));
+                }
+            };
+        Ok(Self { config, child, stdin: Some(stdin), stderr: Some(stderr), frames_written: 0, finished: false })
+    }
+
+    pub fn config(&self) -> &EncoderConfig {
+        &self.config
+    }
+
+    /// Writes one frame. Blocks while ffmpeg's pipe is full.
+    pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
+        if self.frames_written >= self.config.frames {
+            return Err(MediaError::Writer(format!(
+                "frame {} exceeds the configured {} frames",
+                self.frames_written, self.config.frames
+            )));
+        }
+        if frame.size() != self.config.size {
+            return Err(MediaError::invalid_frame(format!("frame is {}, expected {}", frame.size(), self.config.size)));
+        }
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(MediaError::Writer("the encoder is already finishing".into()));
+        };
+        match stdin.write_all(frame.data()) {
+            Ok(()) => {
+                self.frames_written += 1;
+                Ok(())
+            }
+            Err(error) => Err(self.abort(error)),
+        }
+    }
+
+    /// Closes stdin, waits for ffmpeg and checks the frame count and exit status.
+    pub fn finish(mut self) -> Result<EncodeSummary, MediaError> {
+        drop(self.stdin.take());
+        let stderr = self.take_stderr();
+        let status = self.child.wait().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
+        self.finished = true;
+        if !status.success() {
+            return Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) });
+        }
+        if self.frames_written != self.config.frames {
+            return Err(MediaError::Writer(format!(
+                "the encoder received {} of {} frames",
+                self.frames_written, self.config.frames
+            )));
+        }
+        let bytes = std::fs::metadata(&self.config.output)
+            .map_err(|error| MediaError::io(format!("stat {}", self.config.output.display()), error))?
+            .len();
+        Ok(EncodeSummary {
+            output: self.config.output.clone(),
+            frames: self.frames_written,
+            duration_s: self.config.duration_s(),
+            bytes,
+        })
+    }
+
+    fn abort(&mut self, error: std::io::Error) -> MediaError {
+        self.finished = true;
+        drop(self.stdin.take());
+        let stderr = self.take_stderr();
+        match self.child.wait() {
+            Ok(status) if !status.success() => {
+                MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) }
+            }
+            _ => MediaError::io("write to ffmpeg's stdin", error),
+        }
+    }
+
+    fn take_stderr(&mut self) -> String {
+        self.stderr.take().and_then(|handle| handle.join().ok()).unwrap_or_default()
+    }
+}
+
+impl Drop for FfmpegEncoder {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(handle) = self.stderr.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// ffmpeg messages can contain non-UTF-8 bytes (typically in paths); a lossy read keeps them.
+fn read_stderr(mut pipe: impl Read) -> String {
+    let mut bytes = Vec::new();
+    let _ = pipe.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn flag(args: &mut Vec<OsString>, name: &str) {
+    args.push(OsString::from(name));
+}
+
+fn pair(args: &mut Vec<OsString>, name: &str, value: impl Into<OsString>) {
+    args.push(OsString::from(name));
+    args.push(value.into());
+}
+
+fn seconds(value: f64) -> String {
+    format!("{value:.6}")
+}
+
+fn video_filter(pix_fmt: PixelFormat) -> String {
+    format!(
+        "scale=out_color_matrix=bt709:out_range=tv,format={},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+        pix_fmt.as_str()
+    )
+}
+
+fn audio_graph(audio: &[AudioInput]) -> (String, String) {
+    let mut chains = Vec::with_capacity(audio.len() + 1);
+    for (index, input) in audio.iter().enumerate() {
+        let mut chain = format!("[{}:a]atrim=start={}", index + 1, seconds(input.trim_start_s));
+        if let Some(end) = input.trim_end_s {
+            chain.push_str(&format!(":end={}", seconds(end)));
+        }
+        chain.push_str(&format!(
+            ",asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,volume={},adelay={}:all=1[a{index}]",
+            seconds(input.volume),
+            (input.start_s * 1000.0).round() as u64
+        ));
+        chains.push(chain);
+    }
+    let inputs: String = (0..audio.len()).map(|index| format!("[a{index}]")).collect();
+    chains.push(format!("{inputs}amix=inputs={}:normalize=0:dropout_transition=0[aout]", audio.len()));
+    (chains.join(";"), "aout".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H264_FILTER: &str = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+
+    fn config(codec: Codec, output: &str) -> EncoderConfig {
+        let mut config = EncoderConfig::new(output, FrameSize::new(320, 240), Fps::new(30, 1), 30, codec);
+        config.hardware = Hardware::Software;
+        config
+    }
+
+    fn args(config: &EncoderConfig) -> Vec<String> {
+        config.arguments().unwrap().into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    }
+
+    fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+        args.windows(2).any(|pair| pair[0] == flag && pair[1] == value)
+    }
+
+    fn value_of<'a>(args: &'a [String], flag: &str) -> &'a str {
+        &args[args.iter().position(|arg| arg == flag).unwrap_or_else(|| panic!("{flag} missing")) + 1]
+    }
+
+    #[test]
+    fn h264_software_mp4() {
+        let args = args(&config(Codec::H264, "out.mp4"));
+        assert!(has_pair(&args, "-c:v", "libx264"));
+        assert!(has_pair(&args, "-preset", "veryfast"));
+        assert!(has_pair(&args, "-crf", "18"));
+        assert_eq!(value_of(&args, "-vf"), H264_FILTER);
+        assert!(has_pair(&args, "-s", "320x240"));
+        assert!(has_pair(&args, "-r", "30/1"));
+        assert!(has_pair(&args, "-colorspace", "bt709"));
+        assert!(has_pair(&args, "-color_primaries", "bt709"));
+        assert!(has_pair(&args, "-color_trc", "bt709"));
+        assert!(has_pair(&args, "-color_range", "tv"));
+        assert!(has_pair(&args, "-movflags", "+faststart"));
+        assert!(args.contains(&"-an".to_string()));
+        assert!(has_pair(&args, "-pix_fmt", "rgba"));
+        assert_eq!(args.last().unwrap(), "out.mp4");
+    }
+
+    #[test]
+    fn hevc_software_mp4_tags_hvc1() {
+        let args = args(&config(Codec::Hevc, "out.mp4"));
+        assert!(has_pair(&args, "-c:v", "libx265"));
+        assert!(has_pair(&args, "-crf", "18"));
+        assert!(has_pair(&args, "-tag:v", "hvc1"));
+    }
+
+    #[test]
+    fn prores_422_mov() {
+        let args = args(&config(Codec::ProRes422, "out.mov"));
+        assert!(has_pair(&args, "-c:v", "prores_ks"));
+        assert!(has_pair(&args, "-profile:v", "3"));
+        assert!(has_pair(&args, "-pix_fmt", "yuv422p10le"));
+        assert!(has_pair(&args, "-movflags", "+faststart"));
+        assert!(!args.contains(&"-crf".to_string()));
+    }
+
+    #[test]
+    fn prores_4444_keeps_alpha() {
+        let args = args(&config(Codec::ProRes4444, "out.mov"));
+        assert!(has_pair(&args, "-profile:v", "4"));
+        assert!(has_pair(&args, "-pix_fmt", "yuva444p10le"));
+    }
+
+    #[test]
+    fn vp9_webm() {
+        let args = args(&config(Codec::Vp9, "out.webm"));
+        assert!(has_pair(&args, "-c:v", "libvpx-vp9"));
+        assert!(has_pair(&args, "-row-mt", "1"));
+        assert!(has_pair(&args, "-crf", "32"));
+        assert!(has_pair(&args, "-b:v", "0"));
+        assert!(!args.contains(&"-movflags".to_string()));
+    }
+
+    #[test]
+    fn vp9_alpha_uses_yuva420p() {
+        let mut config = config(Codec::Vp9, "out.webm");
+        config.pix_fmt = Some(PixelFormat::Yuva420p);
+        let args = args(&config);
+        assert!(has_pair(&args, "-pix_fmt", "yuva420p"));
+        assert!(
+            value_of(&args, "-vf")
+                .contains("format=yuva420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv")
+        );
+    }
+
+    #[test]
+    fn videotoolbox_uses_bitrate() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let mut config = config(Codec::H264, "out.mp4");
+        config.hardware = Hardware::VideoToolbox;
+        let args = args(&config);
+        assert!(has_pair(&args, "-c:v", "h264_videotoolbox"));
+        assert!(has_pair(&args, "-b:v", "12000000"));
+        assert!(!args.contains(&"-crf".to_string()));
+    }
+
+    #[test]
+    fn videotoolbox_runs_on_non_macos_are_rejected() {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        let mut config = config(Codec::H264, "out.mp4");
+        config.hardware = Hardware::VideoToolbox;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn bitrate_wins_over_crf() {
+        let mut config = config(Codec::H264, "out.mp4");
+        config.bitrate = Some(8_000_000);
+        let args = args(&config);
+        assert!(has_pair(&args, "-b:v", "8000000"));
+        assert!(!args.contains(&"-crf".to_string()));
+    }
+
+    #[test]
+    fn audio_inputs_are_trimmed_delayed_and_mixed() {
+        let mut config = config(Codec::H264, "out.mp4");
+        let mut first = AudioInput::new("/tmp/a.wav");
+        first.start_s = 0.5;
+        first.trim_start_s = 0.25;
+        first.trim_end_s = Some(1.5);
+        first.volume = 0.8;
+        config.audio = vec![first, AudioInput::new("/tmp/b.wav")];
+        let args = args(&config);
+        assert!(has_pair(&args, "-c:a", "aac"));
+        assert!(has_pair(&args, "-b:a", "192k"));
+        assert!(has_pair(&args, "-t", "1.000000"));
+        assert!(has_pair(&args, "-map", "0:v:0"));
+        assert!(has_pair(&args, "-map", "[aout]"));
+        assert!(has_pair(&args, "-i", "/tmp/a.wav"));
+        assert!(has_pair(&args, "-i", "/tmp/b.wav"));
+        let graph = value_of(&args, "-filter_complex");
+        assert!(graph.contains("[1:a]atrim=start=0.250000:end=1.500000"));
+        assert!(graph.contains(",volume=0.800000,adelay=500:all=1[a0]"));
+        assert!(graph.contains("[2:a]atrim=start=0.000000"));
+        assert!(graph.contains("amix=inputs=2:normalize=0:dropout_transition=0[aout]"));
+    }
+
+    #[test]
+    fn webm_audio_uses_opus() {
+        let mut config = config(Codec::Vp9, "out.webm");
+        config.audio = vec![AudioInput::new("/tmp/a.wav")];
+        let args = args(&config);
+        assert!(has_pair(&args, "-c:a", "libopus"));
+        assert!(has_pair(&args, "-b:a", "160k"));
+    }
+
+    #[test]
+    fn rejects_codec_container_mismatch() {
+        assert!(config(Codec::Vp9, "out.mp4").validate().is_err());
+        assert!(config(Codec::ProRes422, "out.mp4").validate().is_err());
+        assert!(config(Codec::H264, "out.webm").validate().is_err());
+        assert!(config(Codec::H264, "out.avi").validate().is_err());
+        assert!(config(Codec::H264, "out").validate().is_err());
+    }
+
+    #[test]
+    fn rejects_odd_dimensions_for_subsampled_formats() {
+        let mut config = config(Codec::H264, "out.mp4");
+        config.size = FrameSize::new(319, 239);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_negative_audio_values() {
+        let mut config = config(Codec::H264, "out.mp4");
+        let mut audio = AudioInput::new("a.wav");
+        audio.volume = -1.0;
+        config.audio = vec![audio];
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn container_infers_from_extension() {
+        assert_eq!(Container::from_path("a.mp4").unwrap(), Container::Mp4);
+        assert_eq!(Container::from_path("a.MOV").unwrap(), Container::Mov);
+        assert_eq!(Container::from_path("a.webm").unwrap(), Container::WebM);
+    }
+
+    #[test]
+    fn prores_422_needs_only_an_even_width() {
+        let mut config = config(Codec::ProRes422, "out.mov");
+        config.size = FrameSize::new(320, 241);
+        config.validate().unwrap();
+        config.size = FrameSize::new(319, 240);
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.code(), crate::code::INVALID_CONFIG);
+        assert!(error.to_string().contains("yuv422p10le (4:2:2) needs an even width"), "{error}");
+    }
+
+    #[test]
+    fn yuv420_needs_even_width_and_height() {
+        let mut config = config(Codec::H264, "out.mp4");
+        config.size = FrameSize::new(320, 241);
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("yuv420p (4:2:0) needs even width and height"), "{error}");
+        config.size = FrameSize::new(319, 240);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn parses_the_encoder_listing() {
+        let listing = b"Encoders:\n V..... = Video\n A..... = Audio\n S..... = Subtitle\n ------\n \
+                        V....D libx264             libx264 H.264 (codec h264)\n \
+                        V....D h264_videotoolbox   VideoToolbox H.264 Encoder (codec h264)\n \
+                        VF...D prores              Apple ProRes\n";
+        let encoders = parse_encoders(listing);
+        assert!(encoders.contains("libx264"));
+        assert!(encoders.contains("h264_videotoolbox"));
+        assert!(encoders.contains("prores"));
+        assert!(!encoders.contains("="));
+        assert!(!encoders.contains("------"));
+    }
+
+    #[test]
+    fn auto_hardware_needs_the_encoder_in_the_listing() {
+        let mut encoders = HashSet::from(["libx264".to_string()]);
+        assert_eq!(choose_auto_hardware(Some("h264_videotoolbox"), Some(&encoders)), Hardware::Software);
+        encoders.insert("h264_videotoolbox".to_string());
+        assert_eq!(choose_auto_hardware(Some("h264_videotoolbox"), Some(&encoders)), Hardware::VideoToolbox);
+        assert_eq!(choose_auto_hardware(None, Some(&encoders)), Hardware::Software);
+        assert_eq!(choose_auto_hardware(Some("h264_videotoolbox"), None), Hardware::Software);
+    }
+
+    #[test]
+    fn stderr_keeps_the_message_after_invalid_utf8() {
+        let text = read_stderr(&b"bad \xff path\nboom"[..]);
+        assert!(text.contains("bad \u{fffd} path"), "{text:?}");
+        assert!(text.contains("boom"), "{text:?}");
+    }
+}

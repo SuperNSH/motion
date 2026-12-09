@@ -1,0 +1,26 @@
+{
+  "source": "import { mount, Text, View } from \"nsh\";\n\n// Records Math.random and the wall clock so two engine starts can be\n// compared field by field.\nconst values = Array.from({ length: 8 }, () => Math.random());\nconst now = Date.now();\nconst perf = performance.now();\n\nmount(() => (\n  <View style={{ width: 1600, height: 200 }}>\n    <Text>{`random=${values.map((v) => v.toFixed(17)).join(\",\")}`}</Text>\n    <Text>{`date=${now} perf=${perf}`}</Text>\n  </View>\n));\n",
+  "prelude": "(() => {\n  let seed = 0x2545f491;\n  const next = () => {\n    seed ^= seed << 13; seed >>>= 0;\n    seed ^= seed >>> 17;\n    seed ^= seed << 5; seed >>>= 0;\n    return seed;\n  };\n  Math.random = () => (next() * 0x200000 + (next() >>> 11)) / 9007199254740992;\n})();",
+  "without_prelude": {
+    "run1": [
+      "random=0.98791215267638277,0.50240650827446709,0.22964461938991065,0.14955937227377869,0.94692169747663768,0.39036719378227747,0.94029421971955429,0.80037502917254910",
+      "date=1700000000000 perf=0"
+    ],
+    "run2": [
+      "random=0.17137361969516207,0.25081280288184704,0.86882475582071717,0.80652568920588452,0.83515329900601065,0.49022305261635934,0.88258816013740216,0.30809798061573201",
+      "date=1700000000000 perf=0"
+    ],
+    "same": false
+  },
+  "with_prelude": {
+    "run1": [
+      "random=0.87946642808274489,0.39406893681743060,0.94796345755352474,0.54132557522321567,0.58726879495126538,0.07743706498668523,0.55492103673010629,0.15054838287313266",
+      "date=1700000000000 perf=0"
+    ],
+    "run2": [
+      "random=0.87946642808274489,0.39406893681743060,0.94796345755352474,0.54132557522321567,0.58726879495126538,0.07743706498668523,0.55492103673010629,0.15054838287313266",
+      "date=1700000000000 perf=0"
+    ],
+    "same": true
+  }
+}

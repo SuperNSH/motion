@@ -1,0 +1,202 @@
+# Motion
+
+Headless video for [Native Shell](https://github.com/SuperNSH/nsh) (NSH) apps, authored in TSX.
+
+```sh
+nsh-motion init demo
+cd demo
+nsh-motion render video.tsx -o out.mp4
+```
+
+A render compiles the TSX to QuickJS bytecode, steps the composition on an NSH engine with a pinned
+clock, paints its view tree with Skia on the CPU, and pipes straight RGBA frames to ffmpeg. The
+worker count never changes a pixel.
+
+Status: **in development**. Everything below was run on this machine; limits are listed at the end.
+
+| verified | result |
+|---|---|
+| `init` → `render` at 1080p30 | 150 frames, H.264 `yuv420p`, BT.709 tags, 5.000 s, 3.4 MB |
+| speed (M3 Max, release, 4 painters) | 0.82–1.01 s for 150 frames = 148–184 fps wall |
+| 1 painter, 1080p30 | 1.62 s = 92.5 fps (software encoder) |
+| determinism, 1 vs 8 painters | identical per-frame RGBA hashes; identical `framemd5` with the software encoder |
+| held frames | 20-frame static clip: 1 painted, 19 held, 20 frames in the file |
+| still | PNG pixels match at known coordinates |
+| audio | `<Audio>` file muxed; `inspect` reports `audio: yes` |
+| images | imported PNG decodes and paints (showcase) |
+| preview | half-scale MP4 (960×540) + `--watch` re-render on edit |
+| errors | stable `ERR_MOTION_*`/`ERR_MEDIA_*` codes, exit 1 |
+
+## Install
+
+```sh
+cargo install --git https://github.com/SuperNSH/motion --bin nsh-motion
+```
+
+`ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point
+`FFMPEG` and `FFPROBE` at the binaries. macOS: `brew install ffmpeg`.
+
+## Commands
+
+### `nsh-motion init [dir] [--force]`
+
+Writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `dir` (default `.`). Existing files
+are refused unless `--force`.
+
+### `nsh-motion render <entry> -o <out>`
+
+| flag | default | meaning |
+|---|---|---|
+| `-o, --out` | required | Output file; `.mp4`, `.mov` or `.webm` picks the container. |
+| `--composition ID` | first | Which `<Composition>` to render. |
+| `--codec` | `h264` | `h264`, `hevc`, `prores`, `prores4444`, `vp9`. |
+| `--crf N` | codec default | Quality for x264/x265/VP9. |
+| `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
+| `--hardware` | `auto` | `auto`, `software`, `videotoolbox`. |
+| `--frames A-B` | whole | Render only these frames (inclusive). |
+| `--concurrency N` | `min(4, cores)` | Painter threads. |
+| `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
+| `--props JSON` | - | A JSON object merged over the composition's `defaultProps`. |
+| `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
+| `--quiet` | - | No progress line. |
+
+The final line is always a summary: frames, painted/held counts, wall time and output fps.
+
+### `nsh-motion still <entry> -o out.png [--frame N] [--scale F]`
+
+Renders one composition frame to a lossless PNG.
+
+### `nsh-motion frames <entry> -o <dir> [--frames A-B] [--scale F]`
+
+Renders a PNG sequence (`frame-00000.png`, zero-padded, named by composition frame).
+
+### `nsh-motion compositions <entry>`
+
+Lists each composition's id, size, fps, duration and seconds.
+
+### `nsh-motion inspect <video>`
+
+Prints ffprobe's codec, size, pixel format, frame rate, decoded frame count, BT.709 tags and whether
+there is audio.
+
+### `nsh-motion preview <entry> [--watch] [--scale F]`
+
+Renders a fast half-scale H.264 preview (VideoToolbox when available) to the system temp directory
+and opens it with `open` (macOS) or `xdg-open` (Linux). `--watch` polls the entry's directory and
+re-renders when a file changes. A native `<Player>` is v2; v1 previews are MP4 files.
+
+### `nsh-motion dev <entry> [--frames N] [--select ID]`
+
+Prints the registered compositions and the texts each frame commits, as JSON. The driver's debug
+view; it does not paint.
+
+## Authoring
+
+A composition is plain NSH TSX:
+
+```tsx
+import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, interpolate, spring, useCurrentFrame, useVideoConfig } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();          // an accessor, not a number
+  const { fps } = useVideoConfig();
+  const enter = () => spring({ frame: frame(), fps, durationInFrames: 30 });
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#05070d", padding: 96 }}>
+      <Text style={{ color: "#f8fafc", fontSize: 96, opacity: enter() }}>
+        {`frame ${frame()}`}
+      </Text>
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: interpolate(frame(), [0, 149], [900, 0], { extrapolateRight: "clamp" }),
+          width: 8,
+          height: 1080,
+          backgroundColor: "#38bdf8",
+        }}
+      />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationInFrames={150} component={Scene} />);
+```
+
+Components are called **untracked** by NSH: read `useCurrentFrame()` inside JSX expressions, never
+once at the top of a component. `<Sequence>` rebases the frame for its children and unmounts them
+outside its range. `<Audio>` muxes a file (path relative to the entry, or an imported asset).
+`<Img>` accepts imported image assets. The full reference, including `interpolate`, `Easing`,
+`spring`, `random`, `noise`, `delayRender`, is in [docs/api.md](docs/api.md).
+
+`examples/hello` is the init template; `examples/showcase` exercises text, a bundled image,
+gradients, borders, shadows, transforms, opacity, a Sequence and audio.
+
+## Determinism
+
+The same input produces byte-identical frames for any worker count:
+
+```sh
+nsh-motion render video.tsx -o a.mp4 --concurrency 1 --hardware software --frame-hashes a.txt
+nsh-motion render video.tsx -o b.mp4 --concurrency 8 --hardware software --frame-hashes b.txt
+cmp a.txt b.txt
+ffmpeg -v error -i a.mp4 -f framemd5 a.md5
+ffmpeg -v error -i b.mp4 -f framemd5 b.md5
+cmp a.md5 b.md5
+```
+
+The RGBA frames are identical at any worker count and with either encoder; `--frame-hashes` proves
+it without touching ffmpeg. The *video bitstream* is bit-stable with the software encoder. VideoToolbox
+is a hardware media engine and its output can vary under CPU/GPU load, so use `--hardware software`
+when you need byte-identical MP4 files.
+
+The engine uses a manual clock, a fixed seed for `Math.random` (`<Composition seed>` overrides it),
+`Date.now()` fixed at `1700000000000`, `en-US`/`UTC`, reduced motion off, light appearance and the
+bundled Inter faces (system fonts are off). Frames are pure functions of the frame index; a
+counter (`n += 1` per frame) is not frame-pure and will differ when a render starts elsewhere.
+
+## How it works
+
+```
+engine (one LocalEngine, manual clock) → nsh-scene display list → N painter threads (Skia CPU)
+     → frame pump (reorder, repeat held frames) → nsh-media OrderedWriter → ffmpeg
+```
+
+A frame is painted on whichever painter is free and written by index, so the worker count cannot
+reorder or alter pixels. A static stretch of frames is painted once and repeated by the writer.
+[docs/architecture.md](docs/architecture.md) has the crate roles, threads and bounded channels.
+
+## Workspace
+
+| crate | role |
+|---|---|
+| `crates/nsh-scene` | Retained view tree, display list, animation evaluation, stable hash |
+| `crates/nsh-render` | Skia text engine and CPU painter |
+| `crates/nsh-media` | PNG stills, ffmpeg encoder, ordered writer, audio, ffprobe |
+| `crates/nsh-motion` | TSX bundling, frame driver, render pipeline, CLI |
+
+## Development
+
+Local builds and tests are allowed in this repo: the output has to be verified locally.
+
+```sh
+just check    # cargo fmt --check + clippy -D warnings
+just test     # cargo test --workspace
+```
+
+The `skia-safe` pin is `=0.157.0` with `textlayout`, `svg` and `webp`. On Apple arm64 that feature
+set has a published prebuilt binary; the Linux CI leg builds Skia from source unless a matching
+asset exists.
+
+## Limits (v1)
+
+- CPU raster only; no GPU or async readback path.
+- One engine per render; N painters. The engine is not parallelized.
+- PNG stills/sequences always paint; held-frame dedupe applies to video only.
+- Audio sources are local files or imported assets; `http(s)` and `data:` audio are rejected.
+- No native `<Player>`; `preview` renders and opens an MP4. No hot reload of a running player.
+- Video renders make a cheap engine-only pre-pass over the whole duration to collect `<Audio>`
+  clips, because ffmpeg's inputs must be known before it starts.
+- Attachments inside text, `maskImage`, `clipPath`, `backdropFilter` and filters other than `blur`
+  are not painted (nsh-scene counts them). Repeating gradients draw once.

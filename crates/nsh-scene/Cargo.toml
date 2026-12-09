@@ -1,0 +1,16 @@
+[package]
+name = "nsh-scene"
+description = "Retained view tree, display list and frame hashing for NSH Motion."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nsh-core.workspace = true
+blake3.workspace = true

@@ -1,0 +1,4 @@
+{
+  "nsh": ">=0.9.0",
+  "exports": { "nsh-motion": "tsx/index.tsx" }
+}

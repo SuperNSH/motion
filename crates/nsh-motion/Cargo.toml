@@ -1,0 +1,33 @@
+[package]
+name = "nsh-motion"
+description = "Headless video for Native Shell (NSH) apps: frame driver, worker pool and CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "nsh-motion"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+nsh-base = "0.9.0"
+nsh-bundler = { workspace = true }
+nsh-core = { workspace = true }
+nsh-engine = { workspace = true }
+nsh-js = { version = "0.9.0" }
+nsh-media = { path = "../nsh-media" }
+nsh-render = { path = "../nsh-render" }
+nsh-scene = { path = "../nsh-scene" }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+png = { workspace = true }

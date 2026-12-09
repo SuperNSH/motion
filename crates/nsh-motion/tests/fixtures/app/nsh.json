@@ -1,0 +1,7 @@
+{
+  "nsh": ">=0.9.0",
+  "entry": "video.tsx",
+  "capabilities": { "network": { "hosts": ["example.com"] } },
+  "resolve": { "alias": { "@lib": "./lib/hello.tsx" } },
+  "theme": "./theme.json"
+}

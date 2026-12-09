@@ -1,0 +1,790 @@
+//! The Skia painter: a display list in, straight RGBA out.
+//!
+//! One [`Painter`] belongs to one thread. It owns its raster surface, FontCollection, paragraph
+//! cache, decoded images and blurred shadow masks, so two painters paint bit-identical frames
+//! regardless of what else runs. Display list coordinates are already device pixels; text is the
+//! only thing measured in points, drawn through its item's `scale` (the pixel ratio).
+
+use std::{collections::HashMap, f32::consts::FRAC_PI_2, path::Path, path::PathBuf, sync::Arc};
+
+use nsh_core::TextAlign;
+use nsh_scene::{
+    DisplayItem, DisplayList,
+    display::{self as scene, BorderStroke, ImageFit, ImageItem, Paint as Fill, Rect as SceneRect, TextItem},
+};
+use skia_safe::{
+    AlphaType, BlendMode, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, Image, ImageInfo, M44,
+    MaskFilter, Matrix as SkMatrix, MipmapMode, Paint as SkPaint, PaintStyle, PathBuilder, PathDirection, PathFillType,
+    Point as SkPoint, RRect, Rect as SkRect, SamplingOptions, Surface, TileMode, Vector,
+    canvas::SaveLayerRec,
+    color_filters,
+    gradient::{Colors as GradientColors, Gradient, Interpolation, shaders},
+    image_filters,
+    surfaces::raster_n32_premul,
+    textlayout::{FontCollection, Paragraph, RectHeightStyle, RectWidthStyle, TypefaceFontProvider},
+};
+
+use crate::{
+    RenderError, fonts,
+    hash::Fnv,
+    text::{ParagraphSpec, SkiaTextLayout, paragraph_from_spec},
+};
+
+const PARAGRAPH_CACHE_LIMIT: usize = 1024;
+const IMAGE_CACHE_LIMIT: usize = 512;
+const MASK_CACHE_LIMIT: usize = 256;
+
+/// Paints display lists with Skia's CPU raster backend.
+pub struct Painter {
+    fonts: FontCollection,
+    provider: TypefaceFontProvider,
+    surface: Option<Surface>,
+    surface_size: (i32, i32),
+    paragraphs: HashMap<u64, Paragraph>,
+    images: HashMap<Arc<str>, Image>,
+    failed_images: HashMap<Arc<str>, String>,
+    masks: HashMap<u64, Image>,
+    asset_root: Option<PathBuf>,
+    skipped: usize,
+}
+
+impl Default for Painter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Painter {
+    /// A painter with its own FontCollection over the bundled Inter faces.
+    pub fn new() -> Self {
+        let provider = fonts::new_provider();
+        let fonts = fonts::collection(&provider);
+        Self {
+            fonts,
+            provider,
+            surface: None,
+            surface_size: (0, 0),
+            paragraphs: HashMap::new(),
+            images: HashMap::new(),
+            failed_images: HashMap::new(),
+            masks: HashMap::new(),
+            asset_root: None,
+            skipped: 0,
+        }
+    }
+
+    /// The directory `asset:/…` keys and relative image paths resolve against. Call it before
+    /// [`preload`](Self::preload); `None` (the default) reads relative keys from the working
+    /// directory. Changing it forgets remembered image failures.
+    pub fn set_asset_root(&mut self, root: Option<PathBuf>) {
+        if self.asset_root != root {
+            self.failed_images.clear();
+        }
+        self.asset_root = root;
+    }
+
+    /// How many items this painter had to skip: undecodable images and degenerate gradients with no
+    /// stops (a transparent fill is a no-op, not a skip).
+    pub fn skipped(&self) -> usize {
+        self.skipped
+    }
+
+    /// Decodes and caches every image the list draws, before the first frame. The driver calls
+    /// this as part of its ready gate: an empty result means painting has all its resources.
+    pub fn preload(&mut self, list: &DisplayList) -> Vec<RenderError> {
+        let mut errors = Vec::new();
+        for item in list.items() {
+            if let DisplayItem::Image(image) = item
+                && let Err(error) = self.ensure_image(&image.key, image.data.as_deref())
+            {
+                errors.push(error);
+            }
+        }
+        errors
+    }
+
+    /// Paints `list` into `out` as straight (unpremultiplied) RGBA8, `width * height * 4` bytes.
+    ///
+    /// The list's save/restore pairs must balance: the surface is reused between frames, so an
+    /// unbalanced list leaks canvas state into the next one.
+    pub fn paint(&mut self, list: &DisplayList, out: &mut [u8]) -> Result<(), RenderError> {
+        let width = list.size().width.round().max(1.0) as i32;
+        let height = list.size().height.round().max(1.0) as i32;
+        let bytes = u64::from(width as u32).checked_mul(u64::from(height as u32)).and_then(|px| px.checked_mul(4));
+        let expected = match bytes.and_then(|bytes| usize::try_from(bytes).ok()) {
+            Some(expected) => expected,
+            None => return Err(RenderError::FrameTooLarge { width: width as u32, height: height as u32 }),
+        };
+        if out.len() != expected {
+            return Err(RenderError::FrameSize { expected, actual: out.len() });
+        }
+        let mut surface = match self.surface.take() {
+            Some(surface) if self.surface_size == (width, height) => surface,
+            _ => {
+                self.surface_size = (width, height);
+                raster_n32_premul((width, height))
+                    .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?
+            }
+        };
+        {
+            let canvas = surface.canvas();
+            canvas.clear(Color4f::from(rgba_color(list.background())));
+            self.draw_items(canvas, list.items());
+        }
+        let info = ImageInfo::new((width, height), ColorType::RGBA8888, AlphaType::Unpremul, None);
+        let read = surface.read_pixels(&info, out, (width * 4) as usize, (0, 0));
+        self.surface = Some(surface);
+        if !read {
+            return Err(RenderError::Readback { width: width as u32, height: height as u32 });
+        }
+        Ok(())
+    }
+
+    fn draw_fill(&mut self, canvas: &Canvas, rect: SceneRect, radii: Option<scene::Radii>, fill: &Fill) {
+        if matches!(fill, Fill::Solid(color) if color.is_transparent()) {
+            return;
+        }
+        let Some(paint) = fill_paint(fill) else {
+            self.skipped += 1;
+            return;
+        };
+        match radii {
+            Some(radii) => canvas.draw_rrect(sk_rrect(rect, radii), &paint),
+            None => canvas.draw_rect(sk_rect(rect), &paint),
+        };
+    }
+
+    fn draw_items(&mut self, canvas: &Canvas, items: &[DisplayItem]) {
+        for item in items {
+            match item {
+                DisplayItem::Save => {
+                    canvas.save();
+                }
+                DisplayItem::Restore => {
+                    canvas.restore();
+                }
+                DisplayItem::Translate { x, y } => {
+                    canvas.translate((*x, *y));
+                }
+                DisplayItem::Concat(matrix) => match matrix.affine() {
+                    Some(affine) => {
+                        let matrix = SkMatrix::new_all(
+                            affine.scale_x,
+                            affine.skew_x,
+                            affine.trans_x,
+                            affine.skew_y,
+                            affine.scale_y,
+                            affine.trans_y,
+                            0.0,
+                            0.0,
+                            1.0,
+                        );
+                        canvas.concat(&matrix);
+                    }
+                    None => {
+                        canvas.concat_44(&M44::col_major(&matrix.0));
+                    }
+                },
+                DisplayItem::ClipRect(rect) => {
+                    canvas.clip_rect(sk_rect(*rect), ClipOp::Intersect, true);
+                }
+                DisplayItem::ClipRRect { rect, radii } => {
+                    clip_rrect(canvas, *rect, *radii);
+                }
+                DisplayItem::SaveLayerAlpha { alpha } => {
+                    let alpha = alpha.clamp(0.0, 1.0);
+                    if alpha >= 1.0 {
+                        canvas.save();
+                    } else {
+                        canvas.save_layer_alpha_f(None, alpha);
+                    }
+                }
+                DisplayItem::SaveLayerBlur { sigma } => {
+                    if *sigma > 0.01 {
+                        let mut paint = SkPaint::default();
+                        paint.set_image_filter(image_filters::blur((*sigma, *sigma), None, None, None));
+                        canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+                    } else {
+                        canvas.save();
+                    }
+                }
+                DisplayItem::FillRect { rect, paint } => self.draw_fill(canvas, *rect, None, paint),
+                DisplayItem::FillRRect { rect, radii, paint } => self.draw_fill(canvas, *rect, Some(*radii), paint),
+                DisplayItem::StrokeRRect { rect, radii, stroke } => stroke_rrect(canvas, *rect, *radii, stroke),
+                DisplayItem::BoxShadow(shadow) => self.draw_shadow(canvas, shadow),
+                DisplayItem::Text(text) => self.draw_text(canvas, text),
+                DisplayItem::Image(image) => self.draw_image(canvas, image),
+            }
+        }
+    }
+
+    fn draw_text(&mut self, canvas: &Canvas, item: &TextItem) {
+        let opacity = item.opacity.clamp(0.0, 1.0);
+        if opacity <= 0.0 || item.text.text.is_empty() {
+            return;
+        }
+        let scale = if item.scale > 0.0 { item.scale } else { 1.0 };
+        let layout = item.layout.downcast::<SkiaTextLayout>();
+        let wrap = layout.map(|layout| layout.wrap_width).unwrap_or_else(|| (item.size.width / scale).max(1.0));
+        let mut spec = ParagraphSpec::from_attributed(&item.text);
+        let override_color = item.color.map(|color| {
+            (u32::from(color.r) << 24) | (u32::from(color.g) << 16) | (u32::from(color.b) << 8) | u32::from(color.a)
+        });
+        if let Some(color) = override_color {
+            for run in &mut spec.runs {
+                run.style.color = color;
+            }
+        }
+        let paragraph = self.paragraph(&spec, wrap, override_color);
+        canvas.save();
+        if opacity < 1.0 {
+            // No bounds: the ink (and a text shadow) can overflow the item's layout box.
+            canvas.save_layer_alpha_f(None, opacity);
+        }
+        canvas.translate((item.origin.x, item.origin.y));
+        canvas.scale((scale, scale));
+        if spec.no_wrap {
+            let factor = align_fraction(spec.align, spec.rtl);
+            if factor > 0.0 {
+                let text_width =
+                    layout.map(|layout| layout.text_width).unwrap_or_else(|| paragraph.max_intrinsic_width());
+                canvas.translate(((item.size.width / scale - text_width).max(0.0) * factor, 0.0));
+            }
+        }
+        draw_text_backgrounds(canvas, paragraph, &spec);
+        paragraph.paint(canvas, (0.0, 0.0));
+        if opacity < 1.0 {
+            canvas.restore();
+        }
+        canvas.restore();
+    }
+
+    fn paragraph(&mut self, spec: &ParagraphSpec, wrap: f32, override_color: Option<u32>) -> &Paragraph {
+        let mut hash = Fnv::new();
+        spec.hash_into(&mut hash);
+        hash.f32(wrap);
+        match override_color {
+            Some(color) => {
+                hash.u8(1);
+                hash.u32(color);
+            }
+            None => hash.u8(0),
+        }
+        let key = hash.finish();
+        if self.paragraphs.contains_key(&key) {
+            return self.paragraphs.get(&key).expect("checked above");
+        }
+        let mut paragraph = paragraph_from_spec(&self.fonts, spec);
+        paragraph.layout(wrap);
+        if self.paragraphs.len() >= PARAGRAPH_CACHE_LIMIT {
+            self.paragraphs.clear();
+        }
+        self.paragraphs.insert(key, paragraph);
+        self.paragraphs.get(&key).expect("just inserted")
+    }
+
+    fn draw_image(&mut self, canvas: &Canvas, item: &ImageItem) {
+        if item.rect.width <= 0.0 || item.rect.height <= 0.0 || item.opacity <= 0.0 {
+            return;
+        }
+        if let Err(_error) = self.ensure_image(&item.key, item.data.as_deref()) {
+            self.skipped += 1;
+            return;
+        }
+        let Some(image) = self.images.get(item.key.as_ref()).cloned() else {
+            self.skipped += 1;
+            return;
+        };
+        let natural = item.natural_size.unwrap_or(scene::Size::new(image.width() as f32, image.height() as f32));
+        let (natural_w, natural_h) = (natural.width.max(0.0001), natural.height.max(0.0001));
+        let (width, height) = match item.fit {
+            ImageFit::Stretch => (item.rect.width, item.rect.height),
+            ImageFit::Cover => {
+                let scale = (item.rect.width / natural_w).max(item.rect.height / natural_h);
+                (natural_w * scale, natural_h * scale)
+            }
+            ImageFit::Contain => {
+                let scale = (item.rect.width / natural_w).min(item.rect.height / natural_h);
+                (natural_w * scale, natural_h * scale)
+            }
+            ImageFit::Center => (natural.width, natural.height),
+            ImageFit::ScaleDown => {
+                let scale = (item.rect.width / natural_w).min(item.rect.height / natural_h).min(1.0);
+                (natural_w * scale, natural_h * scale)
+            }
+        };
+        let x = item.rect.x + item.position_x.resolve(item.rect.width - width);
+        let y = item.rect.y + item.position_y.resolve(item.rect.height - height);
+        let target = SceneRect::new(x, y, width, height);
+        canvas.save();
+        clip_rrect(canvas, item.rect, item.radii);
+        let mut paint = SkPaint::default();
+        paint.set_anti_alias(true);
+        paint.set_alpha_f(item.opacity.clamp(0.0, 1.0));
+        if let Some(tint) = item.tint
+            && let Some(filter) = color_filters::blend(rgba_color(tint), BlendMode::SrcIn)
+        {
+            paint.set_color_filter(filter);
+        }
+        if item.blur > 0.01 {
+            paint.set_image_filter(image_filters::blur((item.blur, item.blur), None, None, None));
+        }
+        canvas.draw_image_rect_with_sampling_options(
+            &image,
+            None,
+            sk_rect(target),
+            SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+            &paint,
+        );
+        canvas.restore();
+    }
+
+    /// Resolves an image key to the file it names: `asset:/…` under the asset root, `file:` URIs,
+    /// absolute paths, and relative paths under the asset root (or the working directory). Other
+    /// schemes are refused.
+    fn image_path(&self, key: &str) -> Result<PathBuf, String> {
+        let path = Path::new(key);
+        if path.is_absolute() {
+            return Ok(path.to_path_buf());
+        }
+        let lower = key.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return Err("http(s) images are not supported in v1: bundle the file and use `asset:/…`".to_string());
+        }
+        if let Some(rest) = scheme_rest(key, "asset:") {
+            let root = self
+                .asset_root
+                .as_deref()
+                .ok_or_else(|| "`asset:/…` needs an asset root: call Painter::set_asset_root".to_string())?;
+            let rest = rest.strip_prefix("//").unwrap_or(rest);
+            return Ok(root.join(rest.trim_start_matches('/')));
+        }
+        if let Some(rest) = scheme_rest(key, "file:") {
+            let rest = rest.strip_prefix("//").unwrap_or(rest);
+            let path = Path::new(rest);
+            return Ok(match self.asset_root.as_deref() {
+                Some(root) if path.is_relative() => root.join(path),
+                _ => path.to_path_buf(),
+            });
+        }
+        if let Some((scheme, _)) = key.split_once(':')
+            && scheme.len() > 1
+            && !scheme.contains('/')
+            && !scheme.contains('\\')
+        {
+            return Err(format!(
+                "`{scheme}:` image keys are not supported in v1: pass the bytes in `data`, or use `asset:/…`, `file:` or a path"
+            ));
+        }
+        Ok(match self.asset_root.as_deref() {
+            Some(root) => root.join(path),
+            None => path.to_path_buf(),
+        })
+    }
+
+    fn ensure_image(&mut self, key: &Arc<str>, data: Option<&[u8]>) -> Result<(), RenderError> {
+        if self.images.contains_key(key.as_ref()) {
+            return Ok(());
+        }
+        if let Some(message) = self.failed_images.get(key.as_ref()) {
+            return Err(RenderError::image_decode(key, message.clone()));
+        }
+        let bytes = match data {
+            Some(bytes) => bytes.to_vec(),
+            None => {
+                let path = match self.image_path(key) {
+                    Ok(path) => path,
+                    Err(message) => {
+                        self.failed_images.insert(key.clone(), message.clone());
+                        return Err(RenderError::image_decode(key, message));
+                    }
+                };
+                match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let message = format!("cannot read {}: {error}", path.display());
+                        self.failed_images.insert(key.clone(), message.clone());
+                        return Err(RenderError::image_decode(key, message));
+                    }
+                }
+            }
+        };
+        match Image::from_encoded(Data::new_copy(&bytes)) {
+            Some(image) => {
+                if self.images.len() >= IMAGE_CACHE_LIMIT {
+                    self.images.clear();
+                }
+                self.images.insert(key.clone(), image);
+                Ok(())
+            }
+            None => {
+                let message = format!("{} bytes are not a decodable image", bytes.len());
+                self.failed_images.insert(key.clone(), message.clone());
+                Err(RenderError::image_decode(key, message))
+            }
+        }
+    }
+
+    fn draw_shadow(&mut self, canvas: &Canvas, shadow: &scene::Shadow) {
+        if shadow.color.a == 0 {
+            return;
+        }
+        let sigma = (shadow.blur * 0.5).max(0.0);
+        if shadow.inset {
+            draw_inset_shadow(canvas, shadow, sigma);
+            return;
+        }
+        let shape = shadow.rect.translated(shadow.offset_x, shadow.offset_y).inset(-shadow.spread);
+        if shape.width <= 0.0 || shape.height <= 0.0 {
+            return;
+        }
+        let pad = mask_pad(sigma);
+        let Some(mask) = self.shadow_mask(shape, shadow.radii, sigma, pad) else {
+            self.skipped += 1;
+            return;
+        };
+        let mut paint = SkPaint::default();
+        paint.set_anti_alias(true);
+        if let Some(filter) = color_filters::blend(rgba_color(shadow.color), BlendMode::SrcIn) {
+            paint.set_color_filter(filter);
+        }
+        let target = SceneRect::new(shape.x - pad, shape.y - pad, mask.width() as f32, mask.height() as f32);
+        canvas.draw_image_rect_with_sampling_options(
+            &mask,
+            None,
+            sk_rect(target),
+            SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+            &paint,
+        );
+    }
+
+    fn shadow_mask(&mut self, shape: SceneRect, radii: scene::Radii, sigma: f32, pad: f32) -> Option<Image> {
+        let width = shape.width.round().max(1.0) as i32;
+        let height = shape.height.round().max(1.0) as i32;
+        let mut hash = Fnv::new();
+        hash.u32(width as u32);
+        hash.u32(height as u32);
+        for radius in [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left] {
+            hash.f32(radius);
+        }
+        hash.f32(sigma);
+        let key = hash.finish();
+        if let Some(mask) = self.masks.get(&key) {
+            return Some(mask.clone());
+        }
+        let pad_px = pad as i32;
+        let mut surface = raster_n32_premul((width + pad_px * 2, height + pad_px * 2))?;
+        {
+            let canvas = surface.canvas();
+            canvas.clear(Color::TRANSPARENT);
+            let mut paint = SkPaint::default();
+            paint.set_anti_alias(true);
+            paint.set_color(Color::WHITE);
+            if sigma > 0.01 {
+                paint.set_mask_filter(MaskFilter::blur(skia_safe::BlurStyle::Normal, sigma, None));
+            }
+            let rect = SkRect::new(pad, pad, pad + width as f32, pad + height as f32);
+            canvas.draw_rrect(rrect(rect, radii), &paint);
+        }
+        let image = surface.image_snapshot();
+        if self.masks.len() >= MASK_CACHE_LIMIT {
+            self.masks.clear();
+        }
+        self.masks.insert(key, image.clone());
+        Some(image)
+    }
+
+    /// Applies a font registered after construction: its internal family name becomes selectable.
+    pub fn register_font(&mut self, data: &[u8]) -> Result<(), String> {
+        let manager = skia_safe::FontMgr::new();
+        let typeface =
+            manager.new_from_bytes(data, None).ok_or_else(|| "not a TrueType or OpenType font".to_string())?;
+        self.provider.register_typeface(typeface, None);
+        self.fonts = fonts::collection(&self.provider);
+        self.paragraphs.clear();
+        Ok(())
+    }
+}
+
+fn draw_inset_shadow(canvas: &Canvas, shadow: &scene::Shadow, sigma: f32) {
+    let rect = shadow.rect;
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    canvas.save();
+    clip_rrect(canvas, rect, shadow.radii);
+    let grow = sigma * 3.0 + shadow.offset_x.abs() + shadow.offset_y.abs() + 32.0;
+    let hole = rect.translated(shadow.offset_x, shadow.offset_y).inset(shadow.spread);
+    let mut shrink = [shadow.spread; 4];
+    shrink[0] += shadow.offset_x.max(0.0) + shadow.offset_y.max(0.0);
+    shrink[1] += (-shadow.offset_x).max(0.0) + shadow.offset_y.max(0.0);
+    shrink[2] += (-shadow.offset_x).max(0.0) + (-shadow.offset_y).max(0.0);
+    shrink[3] += shadow.offset_x.max(0.0) + (-shadow.offset_y).max(0.0);
+    let hole_radii = scene::Radii {
+        top_left: (shadow.radii.top_left - shrink[0]).max(0.0),
+        top_right: (shadow.radii.top_right - shrink[1]).max(0.0),
+        bottom_right: (shadow.radii.bottom_right - shrink[2]).max(0.0),
+        bottom_left: (shadow.radii.bottom_left - shrink[3]).max(0.0),
+    };
+    let mut builder = PathBuilder::new();
+    builder.add_rect(sk_rect(rect.inset(-grow)), None, None);
+    if hole.width > 0.0 && hole.height > 0.0 {
+        builder.add_rrect(rrect(sk_rect(hole), hole_radii), PathDirection::CW, None);
+    }
+    builder.set_fill_type(PathFillType::EvenOdd);
+    let path = builder.detach();
+    let mut paint = SkPaint::default();
+    paint.set_anti_alias(true);
+    paint.set_color(rgba_color(shadow.color));
+    if sigma > 0.01 {
+        paint.set_mask_filter(MaskFilter::blur(skia_safe::BlurStyle::Normal, sigma, None));
+    }
+    canvas.draw_path(&path, &paint);
+    canvas.restore();
+}
+
+fn stroke_rrect(canvas: &Canvas, rect: SceneRect, radii: scene::Radii, stroke: &BorderStroke) {
+    if stroke.is_empty() {
+        return;
+    }
+    if stroke.is_uniform() {
+        let width = stroke.widths[0];
+        if width <= 0.0 {
+            return;
+        }
+        let inset = width * 0.5;
+        let inner = rect.inset(inset);
+        if inner.width <= 0.0 || inner.height <= 0.0 {
+            return;
+        }
+        let mut paint = SkPaint::default();
+        paint.set_anti_alias(true);
+        paint.set_style(PaintStyle::Stroke);
+        paint.set_stroke_width(width);
+        paint.set_color(rgba_color(stroke.colors[0]));
+        apply_border_style(&mut paint, stroke.style, width);
+        canvas.draw_rrect(rrect(sk_rect(inner), shrink_radii(radii, inset)), &paint);
+        return;
+    }
+    let [top, right, bottom, left] = stroke.widths;
+    let inner = rect.inset_edges(stroke.widths);
+    let inner_radii = scene::Radii {
+        top_left: (radii.top_left - top.max(left)).max(0.0),
+        top_right: (radii.top_right - top.max(right)).max(0.0),
+        bottom_right: (radii.bottom_right - bottom.max(right)).max(0.0),
+        bottom_left: (radii.bottom_left - bottom.max(left)).max(0.0),
+    };
+    canvas.save();
+    clip_rrect(canvas, rect, radii);
+    if inner.width > 0.0 && inner.height > 0.0 {
+        canvas.clip_rrect(rrect(sk_rect(inner), inner_radii), ClipOp::Difference, true);
+    }
+    let sides = [
+        (SceneRect::new(rect.x, rect.y, rect.width, top), stroke.colors[0]),
+        (SceneRect::new(rect.x + rect.width - right, rect.y, right, rect.height), stroke.colors[1]),
+        (SceneRect::new(rect.x, rect.y + rect.height - bottom, rect.width, bottom), stroke.colors[2]),
+        (SceneRect::new(rect.x, rect.y, left, rect.height), stroke.colors[3]),
+    ];
+    for (side, color) in sides {
+        if side.width <= 0.0 || side.height <= 0.0 || color.a == 0 {
+            continue;
+        }
+        let mut paint = SkPaint::default();
+        paint.set_anti_alias(true);
+        paint.set_color(rgba_color(color));
+        canvas.draw_rect(sk_rect(side), &paint);
+    }
+    canvas.restore();
+}
+
+fn apply_border_style(paint: &mut SkPaint, style: scene::BorderStyle, width: f32) {
+    use skia_safe::PathEffect;
+    match style {
+        scene::BorderStyle::Solid => {}
+        scene::BorderStyle::Dashed => {
+            paint.set_path_effect(PathEffect::dash(&[width * 3.0, width * 2.0], 0.0));
+        }
+        scene::BorderStyle::Dotted => {
+            paint.set_stroke_cap(skia_safe::PaintCap::Round);
+            paint.set_path_effect(PathEffect::dash(&[0.0, width * 2.0], 0.0));
+        }
+    }
+}
+
+fn fill_paint(fill: &Fill) -> Option<SkPaint> {
+    let mut paint = SkPaint::default();
+    paint.set_anti_alias(true);
+    match fill {
+        Fill::Solid(color) => {
+            if color.a == 0 {
+                return None;
+            }
+            paint.set_color(rgba_color(*color));
+        }
+        Fill::Linear(gradient) => {
+            let dx = gradient.end.x - gradient.start.x;
+            let dy = gradient.end.y - gradient.start.y;
+            if dx.hypot(dy) < 0.001 {
+                // CSS draws a zero-length linear gradient as its last stop.
+                let color = last_stop(&gradient.stops)?;
+                paint.set_color(rgba_color(color));
+                return Some(paint);
+            }
+            let (colors, positions) = gradient_colors(&gradient.stops);
+            let spec = Gradient::new(
+                GradientColors::new(&colors, Some(&positions), TileMode::Clamp, None),
+                Interpolation::default(),
+            );
+            let shader = shaders::linear_gradient((sk_point(gradient.start), sk_point(gradient.end)), &spec, None)?;
+            paint.set_shader(shader);
+        }
+        Fill::Radial(gradient) => {
+            if gradient.radius_x <= 0.0 || gradient.radius_y <= 0.0 {
+                let color = last_stop(&gradient.stops)?;
+                paint.set_color(rgba_color(color));
+                return Some(paint);
+            }
+            let rx = gradient.radius_x;
+            let ry = gradient.radius_y;
+            let (colors, positions) = gradient_colors(&gradient.stops);
+            let spec = Gradient::new(
+                GradientColors::new(&colors, Some(&positions), TileMode::Clamp, None),
+                Interpolation::default(),
+            );
+            // The local matrix maps the shader's unit circle into canvas space.
+            let matrix = SkMatrix::new_all(rx, 0.0, gradient.center.x, 0.0, ry, gradient.center.y, 0.0, 0.0, 1.0);
+            let shader = shaders::radial_gradient((SkPoint::new(0.0, 0.0), 1.0), &spec, Some(&matrix))?;
+            paint.set_shader(shader);
+        }
+        Fill::Conic(gradient) => {
+            let (colors, positions) = gradient_colors(&gradient.stops);
+            let spec = Gradient::new(
+                GradientColors::new(&colors, Some(&positions), TileMode::Clamp, None),
+                Interpolation::default(),
+            );
+            // Sweep angles are degrees clockwise from 3 o'clock; CSS is radians from 12 o'clock.
+            let start = (gradient.start_angle - FRAC_PI_2).to_degrees();
+            let shader = shaders::sweep_gradient(sk_point(gradient.center), (start, start + 360.0), &spec, None)?;
+            paint.set_shader(shader);
+        }
+    }
+    Some(paint)
+}
+
+fn last_stop(stops: &[scene::GradientStop]) -> Option<scene::Rgba> {
+    // CSS paints a degenerate gradient as its last stop, transparent or not.
+    stops.last().map(|stop| stop.color)
+}
+
+fn gradient_colors(stops: &[scene::GradientStop]) -> (Vec<Color4f>, Vec<f32>) {
+    let mut colors: Vec<Color4f> = stops.iter().map(|stop| Color4f::from(rgba_color(stop.color))).collect();
+    let mut positions: Vec<f32> = stops.iter().map(|stop| stop.offset.clamp(0.0, 1.0)).collect();
+    if colors.is_empty() {
+        colors.push(Color4f::from(Color::TRANSPARENT));
+        positions.push(0.0);
+    }
+    if colors.len() == 1 {
+        colors.push(colors[0]);
+        positions.push(1.0);
+    }
+    for index in 1..positions.len() {
+        if positions[index] < positions[index - 1] {
+            positions[index] = positions[index - 1];
+        }
+    }
+    (colors, positions)
+}
+
+fn clip_rrect(canvas: &Canvas, rect: SceneRect, radii: scene::Radii) {
+    if radii.is_zero() {
+        canvas.clip_rect(sk_rect(rect), ClipOp::Intersect, true);
+    } else {
+        canvas.clip_rrect(rrect(sk_rect(rect), radii), ClipOp::Intersect, true);
+    }
+}
+
+fn rrect(rect: SkRect, radii: scene::Radii) -> RRect {
+    let corners = [
+        Vector::new(radii.top_left, radii.top_left),
+        Vector::new(radii.top_right, radii.top_right),
+        Vector::new(radii.bottom_right, radii.bottom_right),
+        Vector::new(radii.bottom_left, radii.bottom_left),
+    ];
+    RRect::new_rect_radii(rect, &corners)
+}
+
+fn sk_rrect(rect: SceneRect, radii: scene::Radii) -> RRect {
+    rrect(sk_rect(rect), radii)
+}
+
+fn shrink_radii(radii: scene::Radii, amount: f32) -> scene::Radii {
+    scene::Radii {
+        top_left: (radii.top_left - amount).max(0.0),
+        top_right: (radii.top_right - amount).max(0.0),
+        bottom_right: (radii.bottom_right - amount).max(0.0),
+        bottom_left: (radii.bottom_left - amount).max(0.0),
+    }
+}
+
+fn sk_rect(rect: SceneRect) -> SkRect {
+    SkRect::new(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height)
+}
+
+fn sk_point(point: scene::Point) -> SkPoint {
+    SkPoint::new(point.x, point.y)
+}
+
+fn rgba_color(color: scene::Rgba) -> Color {
+    Color::from_argb(color.a, color.r, color.g, color.b)
+}
+
+fn mask_pad(sigma: f32) -> f32 {
+    (sigma * 3.0).ceil() + 1.0
+}
+
+/// Where a no-wrap paragraph starts in its item box: 0 start, 0.5 center, 1 end.
+fn align_fraction(align: TextAlign, rtl: bool) -> f32 {
+    match align {
+        TextAlign::Left => 0.0,
+        TextAlign::Center => 0.5,
+        TextAlign::Right => 1.0,
+        TextAlign::Auto | TextAlign::Justify => {
+            if rtl {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// SkParagraph has no span backgrounds; the core hands each run its nested text's background and
+/// the painter fills the run's line boxes behind the glyphs.
+fn draw_text_backgrounds(canvas: &Canvas, paragraph: &Paragraph, spec: &ParagraphSpec) {
+    for run in &spec.runs {
+        let Some(background) = &run.style.background else {
+            continue;
+        };
+        if run.end <= run.start {
+            continue;
+        }
+        let mut paint = SkPaint::default();
+        paint.set_anti_alias(true);
+        paint.set_color(rgba_color(scene::Rgba::from_color(nsh_core::Color(background.color))));
+        let boxes = paragraph.get_rects_for_range(
+            run.start as usize..run.end as usize,
+            RectHeightStyle::Tight,
+            RectWidthStyle::Tight,
+        );
+        for text_box in boxes {
+            let rect = text_box.rect;
+            let rect = SkRect::new(rect.left, rect.top - background.top, rect.right, rect.bottom + background.bottom);
+            canvas.draw_rrect(rrect(rect, scene::Radii::uniform(background.radius)), &paint);
+        }
+    }
+}
+
+fn scheme_rest<'a>(key: &'a str, scheme: &str) -> Option<&'a str> {
+    let prefix = key.get(..scheme.len())?;
+    prefix.eq_ignore_ascii_case(scheme).then(|| &key[scheme.len()..])
+}

@@ -1,0 +1,110 @@
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+use crate::{Frame, MediaError};
+
+/// Writes a lossless PNG with an 8-bit RGBA color type.
+pub fn write_png(path: impl AsRef<Path>, frame: &Frame) -> Result<(), MediaError> {
+    let path = path.as_ref();
+    let file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
+    let size = frame.size();
+    let mut encoder = png::Encoder::new(file, size.width, size.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(MediaError::Png)?;
+    writer.write_image_data(frame.data()).map_err(MediaError::Png)?;
+    writer.finish().map_err(MediaError::Png)
+}
+
+/// Writes a JPEG. Alpha is dropped; `quality` is the usual 1-100 scale.
+pub fn write_jpeg(path: impl AsRef<Path>, frame: &Frame, quality: u8) -> Result<(), MediaError> {
+    let path = path.as_ref();
+    let size = frame.size();
+    let width = u16::try_from(size.width)
+        .map_err(|_| MediaError::invalid_frame(format!("JPEG width {} exceeds 65535", size.width)))?;
+    let height = u16::try_from(size.height)
+        .map_err(|_| MediaError::invalid_frame(format!("JPEG height {} exceeds 65535", size.height)))?;
+    let file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
+    jpeg_encoder::Encoder::new(file, quality)
+        .encode(frame.data(), width, height, jpeg_encoder::ColorType::Rgba)
+        .map_err(MediaError::Jpeg)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StillFormat {
+    Png,
+    Jpeg { quality: u8 },
+}
+
+/// An image sequence directory: `frame-00000.png` (or `.jpg`), zero-padded to five digits.
+#[derive(Clone, Debug)]
+pub struct ImageSequence {
+    dir: PathBuf,
+    format: StillFormat,
+}
+
+impl ImageSequence {
+    pub fn png(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into(), format: StillFormat::Png }
+    }
+
+    pub fn jpeg(dir: impl Into<PathBuf>, quality: u8) -> Self {
+        Self { dir: dir.into(), format: StillFormat::Jpeg { quality } }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The file for `index`, without touching the filesystem.
+    pub fn path_for(&self, index: u64) -> PathBuf {
+        let extension = match self.format {
+            StillFormat::Png => "png",
+            StillFormat::Jpeg { .. } => "jpg",
+        };
+        self.dir.join(format!("frame-{index:05}.{extension}"))
+    }
+
+    /// Writes one frame, creating the directory when needed. Returns the written path.
+    pub fn write(&self, index: u64, frame: &Frame) -> Result<PathBuf, MediaError> {
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|error| MediaError::io(format!("create {}", self.dir.display()), error))?;
+        let path = self.path_for(index);
+        match self.format {
+            StillFormat::Png => write_png(&path, frame)?,
+            StillFormat::Jpeg { quality } => write_jpeg(&path, frame, quality)?,
+        }
+        Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FrameSize;
+
+    #[test]
+    fn path_uses_five_digit_pattern() {
+        let sequence = ImageSequence::png("out/frames");
+        assert_eq!(sequence.path_for(0), Path::new("out/frames/frame-00000.png"));
+        assert_eq!(sequence.path_for(42), Path::new("out/frames/frame-00042.png"));
+    }
+
+    #[test]
+    fn jpeg_path_uses_jpg() {
+        let sequence = ImageSequence::jpeg("out", 90);
+        assert_eq!(sequence.path_for(7), Path::new("out/frame-00007.jpg"));
+    }
+
+    #[test]
+    fn write_creates_directory_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sequence = ImageSequence::png(dir.path().join("frames"));
+        let frame = Frame::filled(FrameSize::new(4, 4), [10, 20, 30, 255]);
+        let path = sequence.write(3, &frame).unwrap();
+        assert_eq!(path, dir.path().join("frames/frame-00003.png"));
+        assert!(path.is_file());
+    }
+}

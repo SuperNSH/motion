@@ -1,0 +1,575 @@
+//! The `nsh-motion` command line.
+
+use std::{
+    io::IsTerminal,
+    path::{Path, PathBuf},
+    process::{Command as Process, ExitCode},
+    time::{Duration, SystemTime},
+};
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use nsh_media::{Codec, Hardware, probe};
+use nsh_motion::{
+    Error, FrameRange, FramesJob, Progress, RenderJob, StillJob, compositions, render, render_frames, render_still,
+    scaffold,
+};
+use serde_json::Value;
+
+#[derive(Parser)]
+#[command(name = "nsh-motion", version, about = "Headless video for Native Shell (NSH) apps, authored in TSX")]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Scaffold a project in DIR (default: the current directory).
+    Init {
+        /// Where to write video.tsx, nsh.json, README.md and .gitignore.
+        dir: Option<PathBuf>,
+        /// Replace files that already exist.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Render a composition to a video file.
+    Render(RenderArgs),
+    /// Render one frame to a PNG.
+    Still(StillArgs),
+    /// Render a frame range to `frame-00000.png` files.
+    Frames(FramesArgs),
+    /// List the compositions an entry registers.
+    Compositions {
+        /// The TSX entry, or an app directory with nsh.json.
+        entry: PathBuf,
+    },
+    /// Print what ffprobe reports about a video.
+    Inspect {
+        /// The video file.
+        video: PathBuf,
+    },
+    /// Render a fast half-scale preview and open it.
+    Preview(PreviewArgs),
+    /// Print the compositions and what the first frames commit.
+    Dev(DevArgs),
+}
+
+#[derive(Args)]
+struct RenderArgs {
+    /// The TSX entry: a file, or an app directory whose nsh.json names one.
+    entry: PathBuf,
+    /// The output video; the container comes from its extension (.mp4, .mov, .webm).
+    #[arg(short = 'o', long = "out")]
+    output: PathBuf,
+    /// The composition id; defaults to the first registered one.
+    #[arg(long)]
+    composition: Option<String>,
+    /// Video codec.
+    #[arg(long, value_enum, default_value = "h264")]
+    codec: CodecArg,
+    /// Quality for x264, x265 and VP9 (lower is better).
+    #[arg(long)]
+    crf: Option<u8>,
+    /// Video bitrate: 12M, 8000k or a raw bits-per-second number.
+    #[arg(long)]
+    bitrate: Option<String>,
+    /// Encoder backend.
+    #[arg(long, value_enum, default_value = "auto")]
+    hardware: HardwareArg,
+    /// Render only these frames, both ends included: 30-59.
+    #[arg(long, value_parser = parse_range)]
+    frames: Option<FrameRange>,
+    /// Painter threads; defaults to min(4, cores).
+    #[arg(long)]
+    concurrency: Option<usize>,
+    /// Device pixels per point: 0.5 renders half resolution.
+    #[arg(long, default_value_t = 1.0)]
+    scale: f32,
+    /// A JSON object merged over the composition's defaultProps.
+    #[arg(long)]
+    props: Option<String>,
+    /// Write a blake3 hash of every frame's RGBA to PATH.
+    #[arg(long)]
+    frame_hashes: Option<PathBuf>,
+    /// Suppress the progress line.
+    #[arg(long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+struct StillArgs {
+    /// The TSX entry: a file, or an app directory whose nsh.json names one.
+    entry: PathBuf,
+    /// The output PNG.
+    #[arg(short = 'o', long = "out")]
+    output: PathBuf,
+    /// The composition frame to render.
+    #[arg(long, default_value_t = 0)]
+    frame: u32,
+    /// The composition id; defaults to the first registered one.
+    #[arg(long)]
+    composition: Option<String>,
+    /// Device pixels per point.
+    #[arg(long, default_value_t = 1.0)]
+    scale: f32,
+    /// A JSON object merged over the composition's defaultProps.
+    #[arg(long)]
+    props: Option<String>,
+}
+
+#[derive(Args)]
+struct FramesArgs {
+    /// The TSX entry: a file, or an app directory whose nsh.json names one.
+    entry: PathBuf,
+    /// The directory that receives the PNGs.
+    #[arg(short = 'o', long = "out")]
+    output: PathBuf,
+    /// Frames to render, both ends included: 0-59.
+    #[arg(long, value_parser = parse_range)]
+    frames: Option<FrameRange>,
+    /// The composition id; defaults to the first registered one.
+    #[arg(long)]
+    composition: Option<String>,
+    /// Painter threads; defaults to min(4, cores).
+    #[arg(long)]
+    concurrency: Option<usize>,
+    /// Device pixels per point.
+    #[arg(long, default_value_t = 1.0)]
+    scale: f32,
+    /// A JSON object merged over the composition's defaultProps.
+    #[arg(long)]
+    props: Option<String>,
+    /// Suppress the progress line.
+    #[arg(long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+struct PreviewArgs {
+    /// The TSX entry: a file, or an app directory whose nsh.json names one.
+    entry: PathBuf,
+    /// The composition id; defaults to the first registered one.
+    #[arg(long)]
+    composition: Option<String>,
+    /// Re-render when a file next to the entry changes.
+    #[arg(long)]
+    watch: bool,
+    /// Device pixels per point.
+    #[arg(long, default_value_t = 0.5)]
+    scale: f32,
+    /// A JSON object merged over the composition's defaultProps.
+    #[arg(long)]
+    props: Option<String>,
+    /// Suppress the progress line.
+    #[arg(long)]
+    quiet: bool,
+}
+
+#[derive(Args)]
+struct DevArgs {
+    /// The TSX entry.
+    entry: PathBuf,
+    /// How many frames to step.
+    #[arg(long, default_value_t = 1)]
+    frames: u32,
+    /// The composition id.
+    #[arg(long)]
+    select: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CodecArg {
+    H264,
+    Hevc,
+    #[value(name = "prores")]
+    ProRes422,
+    #[value(name = "prores4444")]
+    ProRes4444,
+    Vp9,
+}
+
+impl From<CodecArg> for Codec {
+    fn from(value: CodecArg) -> Self {
+        match value {
+            CodecArg::H264 => Self::H264,
+            CodecArg::Hevc => Self::Hevc,
+            CodecArg::ProRes422 => Self::ProRes422,
+            CodecArg::ProRes4444 => Self::ProRes4444,
+            CodecArg::Vp9 => Self::Vp9,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum HardwareArg {
+    #[default]
+    Auto,
+    Software,
+    Videotoolbox,
+}
+
+impl From<HardwareArg> for Hardware {
+    fn from(value: HardwareArg) -> Self {
+        match value {
+            HardwareArg::Auto => Self::Auto,
+            HardwareArg::Software => Self::Software,
+            HardwareArg::Videotoolbox => Self::VideoToolbox,
+        }
+    }
+}
+
+/// Runs the command line; the process exit code.
+pub fn run() -> ExitCode {
+    let cli = Cli::parse();
+    match dispatch(cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("nsh-motion: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch(command: Cmd) -> Result<(), Error> {
+    match command {
+        Cmd::Init { dir, force } => {
+            let dir = dir.unwrap_or_else(|| PathBuf::from("."));
+            let scaffolded = scaffold(&dir, force)?;
+            println!("scaffolded {} in {}", names(&scaffolded.files), dir.display());
+            println!("next: nsh-motion render video.tsx -o out.mp4");
+            Ok(())
+        }
+        Cmd::Render(args) => run_render(args),
+        Cmd::Still(args) => run_still(args),
+        Cmd::Frames(args) => run_frames(args),
+        Cmd::Compositions { entry } => run_compositions(&entry),
+        Cmd::Inspect { video } => run_inspect(&video),
+        Cmd::Preview(args) => run_preview(args),
+        Cmd::Dev(args) => run_dev(args),
+    }
+}
+
+fn run_render(args: RenderArgs) -> Result<(), Error> {
+    let props = parse_props(args.props.as_deref())?;
+    let mut job = RenderJob::new(&args.entry, &args.output);
+    job.composition = args.composition;
+    job.codec = args.codec.into();
+    job.crf = args.crf;
+    job.bitrate = args.bitrate.as_deref().map(parse_bitrate).transpose()?;
+    job.hardware = args.hardware.into();
+    job.frames = args.frames;
+    job.concurrency = args.concurrency;
+    job.scale = args.scale;
+    job.props = props;
+    job.frame_hashes = args.frame_hashes;
+    let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
+    println!(
+        "{} - {} frames ({} painted, {} held) in {:.2}s ({:.1} fps)",
+        summary.output.display(),
+        summary.frames,
+        summary.painted,
+        summary.deduped,
+        summary.elapsed.as_secs_f64(),
+        summary.fps
+    );
+    Ok(())
+}
+
+fn run_still(args: StillArgs) -> Result<(), Error> {
+    let mut job = StillJob::new(&args.entry, &args.output);
+    job.frame = args.frame;
+    job.composition = args.composition;
+    job.scale = args.scale;
+    job.props = parse_props(args.props.as_deref())?;
+    let summary = render_still(&job)?;
+    println!(
+        "{} - frame {}, {}x{}, in {:.2}s",
+        summary.path.display(),
+        summary.frame,
+        summary.width,
+        summary.height,
+        summary.elapsed.as_secs_f64()
+    );
+    Ok(())
+}
+
+fn run_frames(args: FramesArgs) -> Result<(), Error> {
+    let mut job = FramesJob::new(&args.entry, &args.output);
+    job.frames = args.frames;
+    job.composition = args.composition;
+    job.concurrency = args.concurrency;
+    job.scale = args.scale;
+    job.props = parse_props(args.props.as_deref())?;
+    let summary = with_progress(&args.quiet, |progress| render_frames(&job, progress))?;
+    println!("{} - {} PNG frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
+    Ok(())
+}
+
+fn run_compositions(entry: &Path) -> Result<(), Error> {
+    let list = compositions(entry)?;
+    println!("{}:", entry.display());
+    for meta in list {
+        let seconds = f64::from(meta.duration_in_frames) / meta.fps;
+        println!(
+            "  {:<16} {}x{}  {} fps  {} frames  {:.2}s",
+            meta.id,
+            meta.width,
+            meta.height,
+            format_fps(meta.fps),
+            meta.duration_in_frames,
+            seconds
+        );
+    }
+    Ok(())
+}
+
+fn run_inspect(video: &Path) -> Result<(), Error> {
+    let info = probe(video)?;
+    println!("{}", video.display());
+    println!(
+        "  video: {}, {}x{}, {}, {} fps, {} frames, {:.3}s",
+        info.codec,
+        info.width,
+        info.height,
+        info.pix_fmt,
+        info.fps.as_arg(),
+        info.frames,
+        info.duration
+    );
+    let tags = [info.color_space.as_deref(), info.color_primaries.as_deref(), info.color_transfer.as_deref()]
+        .into_iter()
+        .map(|tag| tag.unwrap_or("-"))
+        .collect::<Vec<_>>()
+        .join(" / ");
+    println!("  color: {tags} / {}", info.color_range.as_deref().unwrap_or("-"));
+    println!("  audio: {}", if info.has_audio { "yes" } else { "no" });
+    Ok(())
+}
+
+fn run_preview(args: PreviewArgs) -> Result<(), Error> {
+    let dir = std::env::temp_dir().join("nsh-motion");
+    std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
+    let output = dir.join(format!("preview-{}.mp4", std::process::id()));
+    let props = parse_props(args.props.as_deref())?;
+
+    let render_once = || -> Result<(), Error> {
+        let mut job = RenderJob::new(&args.entry, &output);
+        job.composition = args.composition.clone();
+        job.scale = args.scale;
+        // VideoToolbox on macOS, otherwise the fast software path.
+        job.codec = Codec::H264;
+        job.crf = Some(30);
+        job.hardware = Hardware::Auto;
+        job.props = props.clone();
+        let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
+        println!("preview: {} ({:.1} fps)", summary.output.display(), summary.fps);
+        Ok(())
+    };
+
+    render_once()?;
+    open(&output)?;
+    if !args.watch {
+        return Ok(());
+    }
+    println!("watching {} for changes; Ctrl-C stops", args.entry.display());
+    let mut last = snapshot(&args.entry);
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let next = snapshot(&args.entry);
+        if next != last {
+            last = next;
+            if let Err(error) = render_once() {
+                eprintln!("nsh-motion: {error}");
+            }
+        }
+    }
+}
+
+fn run_dev(args: DevArgs) -> Result<(), Error> {
+    use nsh_core::{ApproxTextEngine, Points, Size};
+    use nsh_motion::{Driver, compile};
+    use serde_json::json;
+
+    let bundle = compile(&args.entry)?;
+    let viewport = Size::new(Points(1920.0), Points(1080.0));
+    let mut driver = Driver::start(&bundle, viewport, 1.0, ApproxTextEngine)?;
+    let list = driver.compositions();
+    let meta = driver.select(args.select.as_deref())?;
+    let mut frames = Vec::new();
+    for frame in 0..args.frames {
+        let output = driver.step(frame)?;
+        frames.push(json!({
+            "frame": output.frame,
+            "time": output.time,
+            "items": output.batches.iter().map(|batch| batch.items.len()).sum::<usize>(),
+            "texts": texts(&output.batches),
+        }));
+    }
+    let report = json!({
+        "entry": bundle.entry().display().to_string(),
+        "assetRoot": bundle.asset_root().display().to_string(),
+        "compositions": list.iter().map(|meta| json!({
+            "id": meta.id,
+            "width": meta.width,
+            "height": meta.height,
+            "fps": meta.fps,
+            "durationInFrames": meta.duration_in_frames,
+            "seed": meta.seed,
+        })).collect::<Vec<_>>(),
+        "selected": meta.id,
+        "frames": frames,
+    });
+    println!("{}", serde_json::to_string_pretty(&report).map_err(|error| Error::engine(error.to_string()))?);
+    Ok(())
+}
+
+fn texts(batches: &[nsh_core::MountBatch]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for batch in batches {
+        for item in &batch.items {
+            if let nsh_core::MountItem::Text { text, .. } = item {
+                out.push(Value::String(text.text.clone()));
+                if out.len() == 8 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn with_progress<T>(
+    quiet: &bool,
+    render: impl FnOnce(Box<dyn FnMut(Progress) + Send>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    if *quiet {
+        return render(Box::new(|_| {}));
+    }
+    let terminal = std::io::stderr().is_terminal();
+    let progress: Box<dyn FnMut(Progress) + Send> = if terminal {
+        Box::new(|progress| {
+            eprint!(
+                "\r\x1b[2Kframe {}/{} - {} painted, {} held",
+                progress.done(),
+                progress.total,
+                progress.painted,
+                progress.deduped
+            );
+        })
+    } else {
+        let mut next = 0;
+        Box::new(move |progress| {
+            if progress.done() >= next {
+                eprintln!("frame {}/{}", progress.done(), progress.total);
+                next = progress.done() + (progress.total / 20).max(1);
+            }
+        })
+    };
+    let result = render(progress);
+    if terminal {
+        eprintln!();
+    }
+    result
+}
+
+fn parse_range(text: &str) -> Result<FrameRange, String> {
+    let (start, end) = text.split_once('-').ok_or_else(|| format!("{text:?} is not a frame range like 30-59"))?;
+    let start: u32 = start.trim().parse().map_err(|_| format!("{text:?}: {start:?} is not a frame number"))?;
+    let end: u32 = end.trim().parse().map_err(|_| format!("{text:?}: {end:?} is not a frame number"))?;
+    FrameRange::new(start, end).map_err(|error| error.to_string())
+}
+
+fn parse_bitrate(text: &str) -> Result<u64, Error> {
+    let text = text.trim();
+    let (number, scale) = match text.strip_suffix(['M', 'm']) {
+        Some(number) => (number, 1_000_000),
+        None => match text.strip_suffix(['k', 'K']) {
+            Some(number) => (number, 1_000),
+            None => (text, 1),
+        },
+    };
+    let value: f64 = number
+        .trim()
+        .parse()
+        .map_err(|_| Error::invalid(format!("{text:?} is not a bitrate: use 12M, 8000k or bps")))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(Error::invalid(format!("bitrate must be positive, got {text:?}")));
+    }
+    Ok((value * f64::from(scale)) as u64)
+}
+
+fn parse_props(text: Option<&str>) -> Result<Option<Value>, Error> {
+    let Some(text) = text else { return Ok(None) };
+    let value: Value =
+        serde_json::from_str(text).map_err(|error| Error::invalid(format!("--props is not JSON: {error}")))?;
+    if !value.is_object() {
+        return Err(Error::invalid("--props must be a JSON object"));
+    }
+    Ok(Some(value))
+}
+
+fn format_fps(fps: f64) -> String {
+    if (fps - fps.round()).abs() < 1e-6 { format!("{}", fps.round() as i64) } else { format!("{fps:.2}") }
+}
+
+fn names(files: &[PathBuf]) -> String {
+    files
+        .iter()
+        .map(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Opens a file with the desktop's default program.
+fn open(path: &Path) -> Result<(), Error> {
+    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else if cfg!(target_os = "windows") {
+        ("cmd", &["/C", "start", ""])
+    } else {
+        ("xdg-open", &[])
+    };
+    let mut command = Process::new(program);
+    command.args(args).arg(path);
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => {
+            eprintln!("nsh-motion: {program} exited with {status}; the preview is at {}", path.display());
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("nsh-motion: could not run {program}: {error}; the preview is at {}", path.display());
+            Ok(())
+        }
+    }
+}
+
+/// Files next to the entry with their mtimes and sizes, for `--watch`.
+fn snapshot(entry: &Path) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
+    let root = entry.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut out = Vec::new();
+    walk(root, 0, &mut out);
+    out.sort();
+    out
+}
+
+fn walk(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, Option<SystemTime>, u64)>) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if matches!(name.as_ref(), "out" | "target" | "node_modules" | ".git") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else { continue };
+        if metadata.is_dir() {
+            walk(&path, depth + 1, out);
+        } else if metadata.is_file() {
+            out.push((path, metadata.modified().ok(), metadata.len()));
+        }
+    }
+}

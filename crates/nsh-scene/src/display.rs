@@ -1,0 +1,1163 @@
+//! The display list: what a painter draws, with no view tree behind it.
+//!
+//! One [`DisplayList`] is a flat sequence of [`DisplayItem`]s in paint order. Items use canvas
+//! save/restore semantics: [`DisplayItem::Save`] and [`DisplayItem::Restore`] bracket a subtree,
+//! [`DisplayItem::Concat`] and [`DisplayItem::Translate`] move the current space, and clipping and
+//! layer items apply until the matching restore.
+//!
+//! # Coordinate space
+//!
+//! Every coordinate is an `f32` in **device pixels**: the scene multiplied the layout's points by
+//! its pixel ratio. The list starts in the surface's space (origin top left, y down). A node's
+//! items are emitted in that node's own device space: the scene wraps them in
+//! `Save`, `Concat(local to parent)`, …, `Restore`, so a painter only has to apply the items it
+//! sees. [`DisplayList::size`] is the surface size in device pixels.
+//!
+//! # Text and images
+//!
+//! [`TextItem`] carries the engine's [`TextLayout`] plus the [`AttributedText`] it came from. The
+//! text engine that measured the text owns the layout payload; the painter downcasts it to its own
+//! type and rebuilds its paragraph from the attributed text. [`TextItem::scale`] is the pixel
+//! ratio the paragraph must be drawn at (the layout was measured in points).
+//!
+//! [`ImageItem`] carries the source's key ([`ImageItem::key`], its URI, which is the cache key) and
+//! its encoded bytes when the core had them in memory, so a painter never has to fetch anything:
+//! it decodes and caches by key itself.
+//!
+//! # Hashing
+//!
+//! [`DisplayList::hash`] returns a blake3 digest over a canonical encoding of the list: item
+//! kinds, geometry, colors, gradient stops, text contents and resolved run styles, image keys.
+//! Node ids are never hashed, so two scenes that draw the same thing hash the same even when the
+//! engine allocated different ids. Layout payloads are opaque (pointer), so a text item hashes its
+//! origin, its resolved size and the attributed text; the rest of the layout is the text engine's
+//! and deterministic in its own right.
+
+use std::sync::Arc;
+
+use nsh_core::{
+    AttributedText, Color, DecorationStyle, EllipsizeMode, FontSmoothing, ResolvedTextStyle, TextAlign, TextDecoration,
+    TextLayout, TextShadow, TextTransform,
+};
+
+/// The version byte of the canonical hash encoding; bump it when the encoding changes.
+const HASH_VERSION: u32 = 2;
+
+/// A straight (non-premultiplied) 8-bit sRGB color.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Rgba {
+    /// Red.
+    pub r: u8,
+    /// Green.
+    pub g: u8,
+    /// Blue.
+    pub b: u8,
+    /// Alpha.
+    pub a: u8,
+}
+
+impl Rgba {
+    /// Fully transparent.
+    pub const TRANSPARENT: Self = Self::new(0, 0, 0, 0);
+    /// Opaque black.
+    pub const BLACK: Self = Self::new(0, 0, 0, 255);
+    /// Opaque white.
+    pub const WHITE: Self = Self::new(255, 255, 255, 255);
+
+    /// The color of four channels.
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// The color of a core [`Color`] (`0xRRGGBBAA`).
+    pub fn from_color(color: Color) -> Self {
+        let c = color.0;
+        Self::new((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
+    }
+
+    /// True when the alpha is zero.
+    pub fn is_transparent(self) -> bool {
+        self.a == 0
+    }
+}
+
+/// A width and height.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Size {
+    /// Width.
+    pub width: f32,
+    /// Height.
+    pub height: f32,
+}
+
+impl Size {
+    /// A size of `width` × `height`.
+    pub const fn new(width: f32, height: f32) -> Self {
+        Self { width, height }
+    }
+}
+
+/// A point.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Point {
+    /// Horizontal position.
+    pub x: f32,
+    /// Vertical position.
+    pub y: f32,
+}
+
+impl Point {
+    /// The point `(x, y)`.
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
+/// An axis-aligned rectangle: an origin and a size.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    /// Left edge.
+    pub x: f32,
+    /// Top edge.
+    pub y: f32,
+    /// Width.
+    pub width: f32,
+    /// Height.
+    pub height: f32,
+}
+
+impl Rect {
+    /// A rectangle at `(x, y)` of `width` × `height`.
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self { x, y, width, height }
+    }
+
+    /// The left edge.
+    pub fn left(self) -> f32 {
+        self.x
+    }
+
+    /// The top edge.
+    pub fn top(self) -> f32 {
+        self.y
+    }
+
+    /// The right edge.
+    pub fn right(self) -> f32 {
+        self.x + self.width
+    }
+
+    /// The bottom edge.
+    pub fn bottom(self) -> f32 {
+        self.y + self.height
+    }
+
+    /// The rectangle shifted by `(dx, dy)`.
+    pub fn translated(self, dx: f32, dy: f32) -> Self {
+        Self::new(self.x + dx, self.y + dy, self.width, self.height)
+    }
+
+    /// The rectangle shrunk by `inset` on every side (negative grows it).
+    pub fn inset(self, inset: f32) -> Self {
+        Self::new(
+            self.x + inset,
+            self.y + inset,
+            (self.width - 2.0 * inset).max(0.0),
+            (self.height - 2.0 * inset).max(0.0),
+        )
+    }
+
+    /// The rectangle with each side moved in by the matching value (`top, right, bottom, left`).
+    pub fn inset_edges(self, edges: [f32; 4]) -> Self {
+        let [top, right, bottom, left] = edges;
+        Self::new(
+            self.x + left,
+            self.y + top,
+            (self.width - left - right).max(0.0),
+            (self.height - top - bottom).max(0.0),
+        )
+    }
+}
+
+/// Per-corner radii, clockwise from the top left, in the current space's units.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Radii {
+    /// Top left.
+    pub top_left: f32,
+    /// Top right.
+    pub top_right: f32,
+    /// Bottom right.
+    pub bottom_right: f32,
+    /// Bottom left.
+    pub bottom_left: f32,
+}
+
+impl Radii {
+    /// The same radius on every corner.
+    pub const fn uniform(radius: f32) -> Self {
+        Self { top_left: radius, top_right: radius, bottom_right: radius, bottom_left: radius }
+    }
+
+    /// True when no corner is rounded.
+    pub fn is_zero(&self) -> bool {
+        self.top_left == 0.0 && self.top_right == 0.0 && self.bottom_right == 0.0 && self.bottom_left == 0.0
+    }
+}
+
+/// A 4×4 matrix in `CATransform3D` layout: `m[0..4]` is the first row and points are row vectors
+/// (`p' = p · M`), the convention of [`nsh_core::Matrix`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Matrix(pub [f32; 16]);
+
+impl Matrix {
+    /// The identity.
+    pub const IDENTITY: Matrix = Matrix([
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0,
+    ]);
+
+    /// `matrix` converted to `f32` (the core evaluates it in `f64`).
+    pub fn from_core(matrix: &nsh_core::Matrix) -> Self {
+        let mut out = [0.0; 16];
+        for (out, v) in out.iter_mut().zip(matrix.0) {
+            *out = v as f32;
+        }
+        Self(out)
+    }
+
+    /// True when every entry is the identity's.
+    pub fn is_identity(&self) -> bool {
+        self.0 == Self::IDENTITY.0
+    }
+
+    /// The affine mapping, when the matrix has no depth or perspective:
+    /// `x' = scale_x * x + skew_x * y + trans_x`, `y' = skew_y * x + scale_y * y + trans_y`.
+    ///
+    /// This is Skia's `SkMatrix` parameter order, so a painter can hand the fields straight to
+    /// `skia_safe::Matrix::new_all` (perspective slots 0).
+    pub fn affine(&self) -> Option<Affine> {
+        let m = &self.0;
+        let zero = |v: f32| v.abs() < 1e-6;
+        let flat = zero(m[2]) && zero(m[3]) && zero(m[6]) && zero(m[7]) && zero(m[8]) && zero(m[9]);
+        let no_depth = (m[10] - 1.0).abs() < 1e-6 && zero(m[11]) && zero(m[14]) && (m[15] - 1.0).abs() < 1e-6;
+        (flat && no_depth).then_some(Affine {
+            scale_x: m[0],
+            skew_x: m[4],
+            trans_x: m[12],
+            skew_y: m[1],
+            scale_y: m[5],
+            trans_y: m[13],
+        })
+    }
+}
+
+impl Default for Matrix {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// A 2D affine transform in Skia's `SkMatrix` terms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Affine {
+    /// `x'`'s coefficient of `x`.
+    pub scale_x: f32,
+    /// `x'`'s coefficient of `y`.
+    pub skew_x: f32,
+    /// `x'`'s constant.
+    pub trans_x: f32,
+    /// `y'`'s coefficient of `x`.
+    pub skew_y: f32,
+    /// `y'`'s coefficient of `y`.
+    pub scale_y: f32,
+    /// `y'`'s constant.
+    pub trans_y: f32,
+}
+
+impl Affine {
+    /// The identity.
+    pub const IDENTITY: Self =
+        Self { scale_x: 1.0, skew_x: 0.0, trans_x: 0.0, skew_y: 0.0, scale_y: 1.0, trans_y: 0.0 };
+}
+
+/// A color stop of a gradient: `offset` is a fraction of the gradient's line (`0..=1`, 1 is its
+/// end; stops may lie outside for repeating kinds).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradientStop {
+    /// Position along the gradient line.
+    pub offset: f32,
+    /// Color there.
+    pub color: Rgba,
+}
+
+impl GradientStop {
+    /// A stop at `offset`.
+    pub const fn new(offset: f32, color: Rgba) -> Self {
+        Self { offset, color }
+    }
+}
+
+/// A linear gradient from `start` to `end`, in the current space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearGradient {
+    /// Where the gradient line starts.
+    pub start: Point,
+    /// Where it ends.
+    pub end: Point,
+    /// At least two stops, by increasing offset.
+    pub stops: Vec<GradientStop>,
+}
+
+/// A radial gradient: an ellipse of `radius_x` × `radius_y` around `center`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RadialGradient {
+    /// Center.
+    pub center: Point,
+    /// Horizontal radius (at least 0).
+    pub radius_x: f32,
+    /// Vertical radius (at least 0).
+    pub radius_y: f32,
+    /// At least two stops, by increasing offset.
+    pub stops: Vec<GradientStop>,
+}
+
+/// A conic gradient around `center`, starting at `start_angle` radians clockwise from up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConicGradient {
+    /// Center.
+    pub center: Point,
+    /// Start angle in radians.
+    pub start_angle: f32,
+    /// At least two stops, by increasing offset (a fraction of a full turn).
+    pub stops: Vec<GradientStop>,
+}
+
+/// What fills a shape.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Paint {
+    /// One color.
+    Solid(Rgba),
+    /// A linear gradient.
+    Linear(LinearGradient),
+    /// A radial gradient.
+    Radial(RadialGradient),
+    /// A conic gradient.
+    Conic(ConicGradient),
+}
+
+impl Paint {
+    /// A solid fill of `color`.
+    pub fn solid(color: Rgba) -> Self {
+        Self::Solid(color)
+    }
+}
+
+/// How a border's lines are drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BorderStyle {
+    /// One solid line.
+    #[default]
+    Solid,
+    /// Dashes.
+    Dashed,
+    /// Dots.
+    Dotted,
+}
+
+/// A border around (inside) a rounded rectangle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BorderStroke {
+    /// Widths in current-space units, `[top, right, bottom, left]`.
+    pub widths: [f32; 4],
+    /// Colors in the same order.
+    pub colors: [Rgba; 4],
+    /// Line style.
+    pub style: BorderStyle,
+}
+
+impl BorderStroke {
+    /// `width` with `color` on every side.
+    pub fn uniform(width: f32, color: Rgba) -> Self {
+        Self { widths: [width; 4], colors: [color; 4], style: BorderStyle::Solid }
+    }
+
+    /// True when every side has the same width and color.
+    pub fn is_uniform(&self) -> bool {
+        let [w, ..] = self.widths;
+        let [c, ..] = self.colors;
+        self.widths.iter().all(|x| *x == w) && self.colors.iter().all(|x| *x == c)
+    }
+
+    /// True when no side draws anything.
+    pub fn is_empty(&self) -> bool {
+        (0..4).all(|i| self.widths[i] <= 0.0 || self.colors[i].is_transparent())
+    }
+}
+
+/// A box shadow (CSS `box-shadow`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    /// The box the shadow is cast from, in the current space.
+    pub rect: Rect,
+    /// Its corner radii.
+    pub radii: Radii,
+    /// Horizontal offset.
+    pub offset_x: f32,
+    /// Vertical offset.
+    pub offset_y: f32,
+    /// CSS blur radius: twice the Gaussian's standard deviation.
+    pub blur: f32,
+    /// How far the shadow's shape grows (negative shrinks).
+    pub spread: f32,
+    /// Color.
+    pub color: Rgba,
+    /// Drawn inside the box, over its background.
+    pub inset: bool,
+}
+
+/// A horizontal `object-position` axis: `free * fraction` (or `points`) from the start edge, or
+/// the same distance back from the end edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AxisOffset {
+    /// A fraction of the free space.
+    Fraction(f32),
+    /// A distance in the current space's units.
+    Points(f32),
+}
+
+/// One axis of an image's `object-position`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxisPosition {
+    /// Measured from the end edge instead of the start one.
+    pub from_end: bool,
+    /// The distance from that edge.
+    pub offset: AxisOffset,
+}
+
+impl AxisPosition {
+    /// The center.
+    pub const CENTER: Self = Self { from_end: false, offset: AxisOffset::Fraction(0.5) };
+
+    /// Where content starts along this axis, from the box's start edge, given the free space (the
+    /// box's size less the content's).
+    pub fn resolve(&self, free: f32) -> f32 {
+        let d = match self.offset {
+            AxisOffset::Fraction(fraction) => fraction * free,
+            AxisOffset::Points(points) => points,
+        };
+        if self.from_end { free - d } else { d }
+    }
+}
+
+/// How an image fits its box (nsh's `ResizeMode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageFit {
+    /// Fill the box, cropping.
+    #[default]
+    Cover,
+    /// Fit inside the box, letterboxing.
+    Contain,
+    /// Stretch to the box.
+    Stretch,
+    /// Center at natural size, cropped where larger.
+    Center,
+    /// Center at natural size, shrunk to fit where larger.
+    ScaleDown,
+}
+
+/// A text run ready to paint.
+#[derive(Clone)]
+pub struct TextItem {
+    /// Top left of the text's layout box, in the current space.
+    pub origin: Point,
+    /// The layout's resolved size.
+    pub size: Size,
+    /// The device-pixel scale the paragraph must be drawn at: the layout was measured in points.
+    pub scale: f32,
+    /// The engine's layout payload; a painter downcasts it to its own type.
+    pub layout: TextLayout,
+    /// The content the layout was made from.
+    pub text: Arc<AttributedText>,
+    /// Overrides every run's color (an animated text color); `None` keeps the runs' colors.
+    pub color: Option<Rgba>,
+    /// Alpha multiplied into every run (and its shadow).
+    pub opacity: f32,
+}
+
+impl std::fmt::Debug for TextItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TextItem")
+            .field("origin", &self.origin)
+            .field("size", &self.size)
+            .field("scale", &self.scale)
+            .field("text", &self.text.text)
+            .field("color", &self.color)
+            .field("opacity", &self.opacity)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An image ready to paint.
+#[derive(Clone)]
+pub struct ImageItem {
+    /// The box the image fills (before fitting), in the current space.
+    pub rect: Rect,
+    /// The box's corner radii; the image is clipped to them.
+    pub radii: Radii,
+    /// The source's key: its URI, also the cache key. Equal keys are equal images.
+    pub key: Arc<str>,
+    /// The encoded bytes (PNG, JPEG, …) when the core held them in memory; `None` means the key
+    /// is a path or URL a painter has to load.
+    pub data: Option<Arc<[u8]>>,
+    /// How the image fits [`Self::rect`].
+    pub fit: ImageFit,
+    /// The image's natural size in the current space's units, when the source declares one.
+    pub natural_size: Option<Size>,
+    /// Where the image sits in the box across, after fitting.
+    pub position_x: AxisPosition,
+    /// Where it sits vertically.
+    pub position_y: AxisPosition,
+    /// Alpha.
+    pub opacity: f32,
+    /// Recolors the image's opaque pixels.
+    pub tint: Option<Rgba>,
+    /// A blur radius (Gaussian sigma) applied to the image.
+    pub blur: f32,
+}
+
+impl std::fmt::Debug for ImageItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageItem")
+            .field("rect", &self.rect)
+            .field("radii", &self.radii)
+            .field("key", &self.key)
+            .field("data_len", &self.data.as_ref().map(|d| d.len()))
+            .field("fit", &self.fit)
+            .field("natural_size", &self.natural_size)
+            .field("position_x", &self.position_x)
+            .field("position_y", &self.position_y)
+            .field("opacity", &self.opacity)
+            .field("tint", &self.tint)
+            .field("blur", &self.blur)
+            .finish()
+    }
+}
+
+/// One painter instruction. Coordinates are device pixels in the current space.
+#[derive(Clone, Debug)]
+pub enum DisplayItem {
+    /// Push the canvas state.
+    Save,
+    /// Pop the canvas state.
+    Restore,
+    /// Translate the current space by `(x, y)`.
+    Translate {
+        /// Horizontal shift.
+        x: f32,
+        /// Vertical shift.
+        y: f32,
+    },
+    /// Concatenate `matrix` (maps the current space into the space before it).
+    Concat(Matrix),
+    /// Intersect the clip with `rect`.
+    ClipRect(Rect),
+    /// Intersect the clip with a rounded rectangle.
+    ClipRRect {
+        /// The rectangle.
+        rect: Rect,
+        /// Its corner radii.
+        radii: Radii,
+    },
+    /// Push a layer whose contents are multiplied by `alpha` (0..=1); pair with `Restore`.
+    SaveLayerAlpha {
+        /// Layer opacity.
+        alpha: f32,
+    },
+    /// Push a layer whose contents are blurred by a Gaussian of `sigma`; pair with `Restore`.
+    SaveLayerBlur {
+        /// Standard deviation in device pixels.
+        sigma: f32,
+    },
+    /// Fill a rectangle.
+    FillRect {
+        /// The rectangle.
+        rect: Rect,
+        /// Its fill.
+        paint: Paint,
+    },
+    /// Fill a rounded rectangle.
+    FillRRect {
+        /// The rectangle.
+        rect: Rect,
+        /// Its corner radii.
+        radii: Radii,
+        /// Its fill.
+        paint: Paint,
+    },
+    /// Stroke a rounded rectangle's border.
+    StrokeRRect {
+        /// The rectangle.
+        rect: Rect,
+        /// Its corner radii.
+        radii: Radii,
+        /// The sides' widths and colors.
+        stroke: BorderStroke,
+    },
+    /// Cast a box shadow.
+    BoxShadow(Shadow),
+    /// Draw a text block.
+    Text(TextItem),
+    /// Draw an image.
+    Image(ImageItem),
+}
+
+/// One frame's worth of drawing.
+#[derive(Clone, Debug)]
+pub struct DisplayList {
+    size: Size,
+    pixel_ratio: f32,
+    background: Rgba,
+    items: Vec<DisplayItem>,
+}
+
+impl DisplayList {
+    /// An empty list for a surface of `size` device pixels.
+    pub fn new(size: Size, pixel_ratio: f32, background: Rgba) -> Self {
+        Self { size, pixel_ratio, background, items: Vec::new() }
+    }
+
+    /// The surface size in device pixels.
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
+    /// The ratio of device pixels to layout points.
+    pub fn pixel_ratio(&self) -> f32 {
+        self.pixel_ratio
+    }
+
+    /// The color the surface is cleared to before the items.
+    pub fn background(&self) -> Rgba {
+        self.background
+    }
+
+    /// Replace the clear color.
+    pub fn set_background(&mut self, background: Rgba) {
+        self.background = background;
+    }
+
+    /// The items, in paint order.
+    pub fn items(&self) -> &[DisplayItem] {
+        &self.items
+    }
+
+    /// Append an item.
+    pub fn push(&mut self, item: DisplayItem) {
+        self.items.push(item);
+    }
+
+    /// The number of items.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// True when nothing is drawn but the background.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// A canonical blake3 digest of everything that affects the pixels.
+    ///
+    /// Equal scenes hash equal regardless of the node ids the engine allocated; a changed color,
+    /// geometry, text or image key changes the digest.
+    pub fn hash(&self) -> [u8; 32] {
+        let mut h = HashWriter(blake3::Hasher::new());
+        h.u32(HASH_VERSION);
+        h.size(self.size);
+        h.f32(self.pixel_ratio);
+        h.rgba(self.background);
+        h.u32(self.items.len() as u32);
+        for item in &self.items {
+            hash_item(&mut h, item);
+        }
+        *h.0.finalize().as_bytes()
+    }
+}
+
+/// A canonical byte writer: fixed-width, little endian, floats by bit pattern.
+struct HashWriter(blake3::Hasher);
+
+impl HashWriter {
+    fn u8(&mut self, v: u8) {
+        self.0.update(&[v]);
+    }
+
+    fn u32(&mut self, v: u32) {
+        self.0.update(&v.to_le_bytes());
+    }
+
+    fn f32(&mut self, v: f32) {
+        self.0.update(&v.to_bits().to_le_bytes());
+    }
+
+    fn bool(&mut self, v: bool) {
+        self.u8(u8::from(v));
+    }
+
+    fn bytes(&mut self, v: &[u8]) {
+        self.u32(v.len() as u32);
+        self.0.update(v);
+    }
+
+    fn str(&mut self, v: &str) {
+        self.bytes(v.as_bytes());
+    }
+
+    fn point(&mut self, v: Point) {
+        self.f32(v.x);
+        self.f32(v.y);
+    }
+
+    fn size(&mut self, v: Size) {
+        self.f32(v.width);
+        self.f32(v.height);
+    }
+
+    fn rect(&mut self, v: Rect) {
+        self.f32(v.x);
+        self.f32(v.y);
+        self.f32(v.width);
+        self.f32(v.height);
+    }
+
+    fn radii(&mut self, v: Radii) {
+        self.f32(v.top_left);
+        self.f32(v.top_right);
+        self.f32(v.bottom_right);
+        self.f32(v.bottom_left);
+    }
+
+    fn rgba(&mut self, v: Rgba) {
+        self.0.update(&[v.r, v.g, v.b, v.a]);
+    }
+
+    fn matrix(&mut self, v: Matrix) {
+        for entry in v.0 {
+            self.f32(entry);
+        }
+    }
+}
+
+fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
+    match item {
+        DisplayItem::Save => h.u8(1),
+        DisplayItem::Restore => h.u8(2),
+        DisplayItem::Translate { x, y } => {
+            h.u8(3);
+            h.f32(*x);
+            h.f32(*y);
+        }
+        DisplayItem::Concat(matrix) => {
+            h.u8(4);
+            h.matrix(*matrix);
+        }
+        DisplayItem::ClipRect(rect) => {
+            h.u8(5);
+            h.rect(*rect);
+        }
+        DisplayItem::ClipRRect { rect, radii } => {
+            h.u8(6);
+            h.rect(*rect);
+            h.radii(*radii);
+        }
+        DisplayItem::SaveLayerAlpha { alpha } => {
+            h.u8(7);
+            h.f32(*alpha);
+        }
+        DisplayItem::SaveLayerBlur { sigma } => {
+            h.u8(8);
+            h.f32(*sigma);
+        }
+        DisplayItem::FillRect { rect, paint } => {
+            h.u8(9);
+            h.rect(*rect);
+            hash_paint(h, paint);
+        }
+        DisplayItem::FillRRect { rect, radii, paint } => {
+            h.u8(10);
+            h.rect(*rect);
+            h.radii(*radii);
+            hash_paint(h, paint);
+        }
+        DisplayItem::StrokeRRect { rect, radii, stroke } => {
+            h.u8(11);
+            h.rect(*rect);
+            h.radii(*radii);
+            for width in stroke.widths {
+                h.f32(width);
+            }
+            for color in stroke.colors {
+                h.rgba(color);
+            }
+            h.u8(match stroke.style {
+                BorderStyle::Solid => 0,
+                BorderStyle::Dashed => 1,
+                BorderStyle::Dotted => 2,
+            });
+        }
+        DisplayItem::BoxShadow(shadow) => {
+            h.u8(12);
+            h.rect(shadow.rect);
+            h.radii(shadow.radii);
+            h.f32(shadow.offset_x);
+            h.f32(shadow.offset_y);
+            h.f32(shadow.blur);
+            h.f32(shadow.spread);
+            h.rgba(shadow.color);
+            h.bool(shadow.inset);
+        }
+        DisplayItem::Text(text) => {
+            h.u8(13);
+            h.point(text.origin);
+            h.size(text.size);
+            h.f32(text.scale);
+            match text.color {
+                Some(color) => {
+                    h.bool(true);
+                    h.rgba(color);
+                }
+                None => h.bool(false),
+            }
+            h.f32(text.opacity);
+            hash_attributed(h, &text.text);
+        }
+        DisplayItem::Image(image) => {
+            h.u8(14);
+            h.rect(image.rect);
+            h.radii(image.radii);
+            h.str(&image.key);
+            h.u8(match image.fit {
+                ImageFit::Cover => 0,
+                ImageFit::Contain => 1,
+                ImageFit::Stretch => 2,
+                ImageFit::Center => 3,
+                ImageFit::ScaleDown => 4,
+            });
+            match image.natural_size {
+                Some(size) => {
+                    h.bool(true);
+                    h.size(size);
+                }
+                None => h.bool(false),
+            }
+            hash_axis(h, image.position_x);
+            hash_axis(h, image.position_y);
+            h.f32(image.opacity);
+            match image.tint {
+                Some(tint) => {
+                    h.bool(true);
+                    h.rgba(tint);
+                }
+                None => h.bool(false),
+            }
+            h.f32(image.blur);
+        }
+    }
+}
+
+fn hash_axis(h: &mut HashWriter, axis: AxisPosition) {
+    h.bool(axis.from_end);
+    match axis.offset {
+        AxisOffset::Fraction(fraction) => {
+            h.u8(0);
+            h.f32(fraction);
+        }
+        AxisOffset::Points(points) => {
+            h.u8(1);
+            h.f32(points);
+        }
+    }
+}
+
+fn hash_paint(h: &mut HashWriter, paint: &Paint) {
+    match paint {
+        Paint::Solid(color) => {
+            h.u8(1);
+            h.rgba(*color);
+        }
+        Paint::Linear(gradient) => {
+            h.u8(2);
+            h.point(gradient.start);
+            h.point(gradient.end);
+            hash_stops(h, &gradient.stops);
+        }
+        Paint::Radial(gradient) => {
+            h.u8(3);
+            h.point(gradient.center);
+            h.f32(gradient.radius_x);
+            h.f32(gradient.radius_y);
+            hash_stops(h, &gradient.stops);
+        }
+        Paint::Conic(gradient) => {
+            h.u8(4);
+            h.point(gradient.center);
+            h.f32(gradient.start_angle);
+            hash_stops(h, &gradient.stops);
+        }
+    }
+}
+
+fn hash_stops(h: &mut HashWriter, stops: &[GradientStop]) {
+    h.u32(stops.len() as u32);
+    for stop in stops {
+        h.f32(stop.offset);
+        h.rgba(stop.color);
+    }
+}
+
+/// Hashes the parts of an attributed text that decide its glyphs: the string, the style runs and
+/// the block-level settings. Link targets, test ids and selection state are left out.
+fn hash_attributed(h: &mut HashWriter, text: &AttributedText) {
+    h.str(&text.text);
+    h.u32(text.spans.len() as u32);
+    for span in &text.spans {
+        h.u32(span.start);
+        h.u32(span.end);
+        hash_style(h, &span.style);
+    }
+    h.u8(match text.align {
+        TextAlign::Auto => 0,
+        TextAlign::Left => 1,
+        TextAlign::Center => 2,
+        TextAlign::Right => 3,
+        TextAlign::Justify => 4,
+    });
+    h.u32(text.max_lines);
+    h.u8(match text.ellipsize {
+        EllipsizeMode::Tail => 0,
+        EllipsizeMode::Head => 1,
+        EllipsizeMode::Middle => 2,
+        EllipsizeMode::Clip => 3,
+    });
+    h.bool(text.no_wrap);
+    h.bool(text.rtl);
+    h.u8(match text.writing_direction {
+        Some(true) => 1,
+        Some(false) => 2,
+        None => 0,
+    });
+    // The locale picks glyph variants (CJK Han), so it changes the pixels.
+    match &text.locale {
+        Some(locale) => {
+            h.bool(true);
+            h.str(locale.as_str());
+        }
+        None => h.bool(false),
+    }
+    match &text.shadow {
+        Some(shadow) => {
+            h.bool(true);
+            hash_shadow(h, shadow);
+        }
+        None => h.bool(false),
+    }
+    match &text.paragraph_strut {
+        Some(strut) => {
+            h.bool(true);
+            hash_style(h, strut);
+        }
+        None => h.bool(false),
+    }
+    h.u32(text.attachments.len() as u32);
+    for attachment in &text.attachments {
+        h.u32(attachment.index);
+        h.f32(attachment.width.0);
+        h.f32(attachment.height.0);
+    }
+}
+
+fn hash_shadow(h: &mut HashWriter, shadow: &TextShadow) {
+    h.u32(shadow.color.0);
+    h.f32(shadow.offset_x.0);
+    h.f32(shadow.offset_y.0);
+    h.f32(shadow.radius.0);
+}
+
+fn hash_style(h: &mut HashWriter, style: &ResolvedTextStyle) {
+    h.u32(style.color.0);
+    h.f32(style.font_size.0);
+    h.u32(u32::from(style.font_weight));
+    h.f32(style.line_height.0);
+    match style.font_family {
+        Some(family) => {
+            h.bool(true);
+            h.str(&family.name());
+        }
+        None => h.bool(false),
+    }
+    h.bool(style.italic);
+    h.f32(style.letter_spacing.0);
+    h.f32(style.line_height_multiple);
+    hash_decoration(h, style.decoration);
+    match style.decoration_color {
+        Some(color) => {
+            h.bool(true);
+            h.u32(color.0);
+        }
+        None => h.bool(false),
+    }
+    h.u8(match style.decoration_style {
+        DecorationStyle::Solid => 0,
+        DecorationStyle::Double => 1,
+        DecorationStyle::Dotted => 2,
+        DecorationStyle::Dashed => 3,
+        DecorationStyle::Wavy => 4,
+    });
+    match style.decoration_thickness {
+        Some(thickness) => {
+            h.bool(true);
+            h.f32(thickness.0);
+        }
+        None => h.bool(false),
+    }
+    match style.underline_offset {
+        Some(offset) => {
+            h.bool(true);
+            h.f32(offset.0);
+        }
+        None => h.bool(false),
+    }
+    h.u8(match style.transform {
+        TextTransform::None => 0,
+        TextTransform::Uppercase => 1,
+        TextTransform::Lowercase => 2,
+        TextTransform::Capitalize => 3,
+    });
+    h.u8(style.font_variant.0);
+    h.str(style.font_feature_settings.css());
+    h.u8(match style.font_smoothing {
+        None => 0,
+        Some(FontSmoothing::Auto) => 1,
+        Some(FontSmoothing::Antialiased) => 2,
+        Some(_) => 3,
+    });
+    match style.background {
+        Some(background) => {
+            h.bool(true);
+            h.u32(background.color.0);
+            h.f32(background.radius.0);
+            h.f32(background.top.0);
+            h.f32(background.bottom.0);
+        }
+        None => h.bool(false),
+    }
+    h.bool(style.hidden);
+}
+
+fn hash_decoration(h: &mut HashWriter, decoration: TextDecoration) {
+    h.bool(decoration.underline);
+    h.bool(decoration.line_through);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_list(color: Rgba) -> DisplayList {
+        let mut list = DisplayList::new(Size::new(1920.0, 1080.0), 1.0, Rgba::BLACK);
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Translate { x: 10.0, y: 20.0 });
+        list.push(DisplayItem::FillRRect {
+            rect: Rect::new(0.0, 0.0, 100.0, 50.0),
+            radii: Radii::uniform(8.0),
+            paint: Paint::solid(color),
+        });
+        list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Restore);
+        list
+    }
+
+    fn text_list(text: &str) -> DisplayList {
+        let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+        list.push(DisplayItem::Text(TextItem {
+            origin: Point::new(1.0, 2.0),
+            size: Size::new(3.0, 4.0),
+            scale: 1.0,
+            layout: TextLayout(Arc::new(text.to_owned())),
+            text: Arc::new(AttributedText { text: text.to_owned(), ..Default::default() }),
+            color: None,
+            opacity: 1.0,
+        }));
+        list
+    }
+
+    #[test]
+    fn equal_lists_hash_equal() {
+        assert_eq!(sample_list(Rgba::WHITE).hash(), sample_list(Rgba::WHITE).hash());
+    }
+
+    #[test]
+    fn a_changed_color_changes_the_hash() {
+        assert_ne!(sample_list(Rgba::WHITE).hash(), sample_list(Rgba::new(1, 2, 3, 255)).hash());
+    }
+
+    #[test]
+    fn text_hashes_its_content_not_its_layout_payload() {
+        assert_eq!(text_list("same").hash(), text_list("same").hash());
+        assert_ne!(text_list("same").hash(), text_list("other").hash());
+    }
+
+    #[test]
+    fn text_hashes_its_locale() {
+        let list = |locale: Option<nsh_core::platform::Locale>| {
+            let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+            list.push(DisplayItem::Text(TextItem {
+                origin: Point::new(0.0, 0.0),
+                size: Size::new(10.0, 10.0),
+                scale: 1.0,
+                layout: TextLayout(Arc::new(locale)),
+                text: Arc::new(AttributedText { text: "漢".to_owned(), locale, ..Default::default() }),
+                color: None,
+                opacity: 1.0,
+            }));
+            list.hash()
+        };
+        let en = nsh_core::platform::Locale::parse("en-US");
+        let ja = nsh_core::platform::Locale::parse("ja-JP");
+        assert!(en.is_some() && ja.is_some());
+        assert_ne!(list(en), list(ja));
+        assert_ne!(list(en), list(None));
+    }
+
+    #[test]
+    fn matrix_affine_maps_row_vector_points() {
+        let mut m = Matrix::IDENTITY.0;
+        m[0] = 2.0;
+        m[4] = 0.5;
+        m[12] = 3.0;
+        m[1] = 0.25;
+        m[5] = 4.0;
+        m[13] = -1.0;
+        let affine = Matrix(m).affine().expect("2d");
+        assert_eq!(
+            affine,
+            Affine { scale_x: 2.0, skew_x: 0.5, trans_x: 3.0, skew_y: 0.25, scale_y: 4.0, trans_y: -1.0 }
+        );
+    }
+
+    #[test]
+    fn perspective_is_not_affine() {
+        let mut m = Matrix::IDENTITY.0;
+        m[11] = -0.001;
+        assert!(Matrix(m).affine().is_none());
+    }
+
+    #[test]
+    fn display_list_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<DisplayList>();
+    }
+}

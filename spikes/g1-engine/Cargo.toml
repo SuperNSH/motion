@@ -1,0 +1,26 @@
+[package]
+name = "g1-engine"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+authors = ["hmziqrs"]
+publish = false
+
+[workspace]
+
+[dependencies]
+blake3 = "1"
+nsh-bundler = { version = "0.9.0", default-features = false, features = ["bundle"] }
+nsh-core = "0.9.0"
+nsh-engine = { version = "0.9.0", features = ["js"] }
+nsh-js = { version = "0.9.0", default-features = false, features = ["zlib", "crypto"] }
+nsh-testing = { version = "0.9.0", features = ["bundle"] }
+serde_json = "1"
+
+[lints.clippy]
+too_many_arguments = "allow"
+
+[profile.release]
+debug = false
+lto = "thin"

@@ -1,0 +1,26 @@
+{
+  "composition": "frame",
+  "baseline_kb": 20768,
+  "samples": [
+    {
+      "engines": 1,
+      "rss_kb": 27136,
+      "delta_kb": 6368
+    },
+    {
+      "engines": 2,
+      "rss_kb": 28208,
+      "delta_kb": 7440
+    },
+    {
+      "engines": 3,
+      "rss_kb": 29248,
+      "delta_kb": 8480
+    },
+    {
+      "engines": 4,
+      "rss_kb": 30176,
+      "delta_kb": 9408
+    }
+  ]
+}

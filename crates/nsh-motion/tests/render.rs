@@ -1,0 +1,354 @@
+//! The render pipeline's contract: every frame lands in the file, stills are
+//! exact pixels, held frames are written without repainting, audio is muxed,
+//! and neither the painter count nor the process changes a pixel.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use nsh_media::{ffmpeg_binary, probe};
+use nsh_motion::{FrameRange, FramesJob, RenderJob, StillJob, render, render_frames, render_still, scaffold};
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render").join(name)
+}
+
+fn scratch(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new().prefix(&format!("nsh-motion-test-{name}-")).tempdir().expect("a temp dir")
+}
+
+fn have_ffmpeg() -> bool {
+    if Command::new(ffmpeg_binary()).arg("-version").output().map(|output| output.status.success()).unwrap_or(false) {
+        true
+    } else {
+        eprintln!("skipping: ffmpeg is not available");
+        false
+    }
+}
+
+fn read_hashes(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path).expect("the hash file").lines().map(str::to_owned).collect()
+}
+
+fn framemd5(path: &Path) -> String {
+    let output = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-f", "framemd5", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(output.status.success(), "framemd5 failed: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).expect("framemd5 is ASCII")
+}
+
+fn decode_png(path: &Path) -> (u32, u32, Vec<u8>) {
+    let file = std::io::BufReader::new(std::fs::File::open(path).expect("the PNG"));
+    let decoder = png::Decoder::new(file);
+    let mut reader = decoder.read_info().expect("a PNG header");
+    let mut buffer = vec![0; reader.output_buffer_size().expect("a buffer size")];
+    let info = reader.next_frame(&mut buffer).expect("PNG pixels");
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+    assert_eq!(info.bit_depth, png::BitDepth::Eight);
+    buffer.truncate(info.buffer_size());
+    (info.width, info.height, buffer)
+}
+
+#[test]
+fn renders_every_frame_as_h264_yuv420p() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("h264");
+    let output = dir.path().join("out.mp4");
+    let mut job = RenderJob::new(fixture("animated.tsx"), &output);
+    job.frames = Some(FrameRange::new(0, 9).unwrap());
+    let summary = render(&job, |_| {}).expect("renders");
+    assert_eq!(summary.frames, 10);
+    assert_eq!(summary.painted, 10);
+    assert_eq!(summary.deduped, 0);
+
+    let info = probe(&output).expect("probes");
+    assert_eq!(info.codec, "h264");
+    assert_eq!((info.width, info.height), (320, 180));
+    assert_eq!(info.pix_fmt, "yuv420p");
+    assert_eq!(info.frames, 10);
+    assert_eq!(info.fps.as_arg(), "30/1");
+    assert_eq!(info.color_space.as_deref(), Some("bt709"));
+    assert!(!info.has_audio);
+}
+
+#[test]
+fn held_frames_are_written_without_repainting() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("held");
+    let output = dir.path().join("static.mp4");
+    let mut job = RenderJob::new(fixture("static.tsx"), &output);
+    job.frames = Some(FrameRange::new(0, 19).unwrap());
+    let summary = render(&job, |_| {}).expect("renders");
+    assert_eq!(summary.frames, 20);
+    assert_eq!(summary.painted, 1, "a static composition paints once");
+    assert_eq!(summary.deduped, 19);
+
+    let info = probe(&output).expect("probes");
+    assert_eq!(info.frames, 20, "every held frame still reaches the file");
+}
+
+#[test]
+fn still_matches_known_pixels() {
+    let dir = scratch("still");
+    let output = dir.path().join("frame.png");
+    let mut job = StillJob::new(fixture("static.tsx"), &output);
+    job.frame = 5;
+    let summary = render_still(&job).expect("renders");
+    assert_eq!((summary.width, summary.height), (320, 180));
+    assert_eq!(summary.frame, 5);
+
+    let (width, height, pixels) = decode_png(&output);
+    assert_eq!((width, height), (320, 180));
+    let pixel = |x: u32, y: u32| -> [u8; 4] {
+        let offset = ((y * width + x) * 4) as usize;
+        pixels[offset..offset + 4].try_into().expect("four bytes")
+    };
+    assert_eq!(pixel(10, 10), [255, 0, 0, 255], "the red column");
+    assert_eq!(pixel(200, 10), [0, 255, 0, 255], "the green quadrant");
+    assert_eq!(pixel(200, 120), [0, 0, 255, 255], "the blue quadrant");
+    assert_eq!(pixel(300, 170), [0, 0, 255, 255], "the last pixel row is painted");
+}
+
+#[test]
+fn a_frame_range_steps_the_engine_from_zero_and_hashes_each_frame() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("range");
+    let output = dir.path().join("range.mp4");
+    let hashes = dir.path().join("hashes.txt");
+    let mut job = RenderJob::new(fixture("animated.tsx"), &output);
+    job.frames = Some(FrameRange::new(5, 7).unwrap());
+    job.frame_hashes = Some(hashes.clone());
+    let summary = render(&job, |_| {}).expect("renders");
+    assert_eq!(summary.frames, 3);
+
+    let info = probe(&output).expect("probes");
+    assert_eq!(info.frames, 3);
+    let lines = read_hashes(&hashes);
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("00005 "), "{}", lines[0]);
+    assert!(lines[1].starts_with("00006 "), "{}", lines[1]);
+    assert!(lines[2].starts_with("00007 "), "{}", lines[2]);
+}
+
+#[test]
+fn the_worker_count_does_not_change_a_pixel() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("workers");
+    let render_at = |workers: usize| -> (PathBuf, PathBuf) {
+        let output = dir.path().join(format!("workers-{workers}.mp4"));
+        let hashes = dir.path().join(format!("workers-{workers}.txt"));
+        let mut job = RenderJob::new(fixture("animated.tsx"), &output);
+        job.concurrency = Some(workers);
+        job.frame_hashes = Some(hashes.clone());
+        // VideoToolbox is not bit-stable under load; the frame pixels still are.
+        job.hardware = nsh_media::Hardware::Software;
+        let summary = render(&job, |_| {}).expect("renders");
+        assert_eq!(summary.frames, 12);
+        (output, hashes)
+    };
+    let (one, one_hashes) = render_at(1);
+    let (four, four_hashes) = render_at(4);
+    assert_eq!(read_hashes(&one_hashes), read_hashes(&four_hashes), "RGBA hashes");
+    assert_eq!(framemd5(&one), framemd5(&four), "decoded video hashes");
+}
+
+#[test]
+fn audio_clips_are_muxed() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("audio");
+    let status = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .args(["-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le"])
+        .arg(dir.path().join("clip.wav"))
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    std::fs::write(
+        dir.path().join("video.tsx"),
+        r##"import { mount, Text } from "nsh";
+import { AbsoluteFill, Audio, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <Text style={{ color: "#ffffff" }}>{`frame ${frame()}`}</Text>
+      <Audio src="clip.wav" volume={0.4} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="audio" width={320} height={180} fps={30} durationInFrames={30} component={Scene} />);
+"##,
+    )
+    .unwrap();
+
+    let output = dir.path().join("audio.mp4");
+    let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
+    job.frames = Some(FrameRange::new(0, 29).unwrap());
+    render(&job, |_| {}).expect("renders");
+    let info = probe(&output).expect("probes");
+    assert!(info.has_audio);
+    assert_eq!(info.frames, 30);
+}
+
+#[test]
+fn init_scaffolds_a_project_that_renders() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("init");
+    let project = dir.path().join("demo");
+    let scaffolded = scaffold(&project, false).expect("scaffolds");
+    for name in ["video.tsx", "nsh.json", "README.md", ".gitignore"] {
+        assert!(project.join(name).is_file(), "{name}");
+    }
+    assert_eq!(scaffolded.files.len(), 4);
+    // A second scaffold refuses to clobber the files without --force.
+    assert!(scaffold(&project, false).is_err());
+    assert!(scaffold(&project, true).is_ok());
+
+    let still = project.join("poster.png");
+    let mut still_job = StillJob::new(project.join("video.tsx"), &still);
+    still_job.frame = 60;
+    still_job.scale = 0.5;
+    let summary = render_still(&still_job).expect("renders");
+    assert_eq!((summary.width, summary.height), (960, 540));
+    let (width, height, _) = decode_png(&still);
+    assert_eq!((width, height), (960, 540));
+
+    let video = project.join("out.mp4");
+    let mut job = RenderJob::new(project.join("video.tsx"), &video);
+    job.frames = Some(FrameRange::new(0, 1).unwrap());
+    job.scale = 0.25;
+    job.concurrency = Some(2);
+    render(&job, |_| {}).expect("renders");
+    let info = probe(&video).expect("probes");
+    assert_eq!((info.width, info.height), (480, 270));
+    assert_eq!(info.frames, 2);
+}
+
+#[test]
+fn frames_write_a_png_sequence() {
+    let dir = scratch("frames");
+    let output = dir.path().join("frames");
+    let mut job = FramesJob::new(fixture("animated.tsx"), &output);
+    job.frames = Some(FrameRange::new(0, 2).unwrap());
+    job.scale = 0.5;
+    job.concurrency = Some(2);
+    let summary = render_frames(&job, |_| {}).expect("renders");
+    assert_eq!(summary.frames, 3);
+    for index in 0..3 {
+        let path = output.join(format!("frame-{index:05}.png"));
+        assert!(path.is_file(), "{}", path.display());
+        assert_eq!(decode_png(&path).0, 160);
+    }
+}
+
+#[test]
+fn props_override_the_composition_defaults() {
+    let dir = scratch("props");
+    std::fs::write(
+        dir.path().join("tone.tsx"),
+        r##"import { mount } from "nsh";
+import { AbsoluteFill, Composition } from "nsh-motion";
+
+function Scene(props: { tone: string; marker: number }) {
+  return (
+    <AbsoluteFill style={{ backgroundColor: props.tone }}>
+      <AbsoluteFill style={{ left: props.marker, top: 0, width: 4, height: 4, backgroundColor: "#ffffff" }} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => (
+  <Composition
+    id="tone"
+    width={64}
+    height={64}
+    fps={30}
+    durationInFrames={2}
+    defaultProps={{ tone: "#ff0000", marker: 0 }}
+    component={Scene}
+  />
+));
+"##,
+    )
+    .unwrap();
+    let output = dir.path().join("tone.png");
+    let mut job = StillJob::new(dir.path().join("tone.tsx"), &output);
+    job.props = Some(serde_json::json!({ "tone": "#00ff00", "marker": 32 }));
+    job.frame = 0;
+    render_still(&job).expect("renders");
+    let (_, _, pixels) = decode_png(&output);
+    let pixel = |x: usize, y: usize| -> [u8; 4] { pixels[(y * 64 + x) * 4..][..4].try_into().unwrap() };
+    assert_eq!(pixel(10, 10), [0, 255, 0, 255], "the override is the background");
+    assert_eq!(pixel(33, 1), [255, 255, 255, 255], "the default is replaced entirely");
+}
+
+#[test]
+fn a_bad_frame_range_names_the_composition_length() {
+    let dir = scratch("bad-range");
+    let output = dir.path().join("out.mp4");
+    let mut job = RenderJob::new(fixture("animated.tsx"), &output);
+    job.frames = Some(FrameRange::new(0, 99).unwrap());
+    let error = render(&job, |_| {}).expect_err("a range past the end fails");
+    assert_eq!(error.code(), "ERR_MOTION_INVALID");
+    assert!(error.to_string().contains("12 frames"), "{error}");
+}
+
+#[test]
+fn frames_render_progress_and_report_it() {
+    let dir = scratch("progress");
+    let output = dir.path().join("progress.mp4");
+    let mut job = RenderJob::new(fixture("static.tsx"), &output);
+    job.frames = Some(FrameRange::new(0, 4).unwrap());
+    let calls = std::sync::Arc::new(AtomicU32::new(0));
+    let counter = calls.clone();
+    render(&job, move |progress| {
+        assert_eq!(progress.total, 5);
+        assert!(progress.done() <= progress.total);
+        counter.fetch_add(1, Ordering::Relaxed);
+    })
+    .expect("renders");
+    assert!(calls.load(Ordering::Relaxed) >= 5);
+}
+
+#[test]
+fn a_range_of_held_frames_is_renumbered_for_the_encoder() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("range-held");
+    let output = dir.path().join("held.mp4");
+    let hashes = dir.path().join("held.txt");
+    let mut job = RenderJob::new(fixture("static.tsx"), &output);
+    job.frames = Some(FrameRange::new(5, 9).unwrap());
+    job.frame_hashes = Some(hashes.clone());
+    let summary = render(&job, |_| {}).expect("renders");
+    assert_eq!((summary.painted, summary.deduped), (1, 4));
+    assert_eq!(probe(&output).expect("probes").frames, 5, "the encoder counts from 0");
+
+    let lines = read_hashes(&hashes);
+    assert_eq!(lines.len(), 5);
+    let indexes: Vec<&str> = lines.iter().map(|line| &line[..5]).collect();
+    assert_eq!(indexes, ["00005", "00006", "00007", "00008", "00009"]);
+    let digest = lines[0].split_whitespace().nth(1).expect("a digest");
+    assert!(lines.iter().all(|line| line.ends_with(digest)), "held frames repeat the pixels");
+}

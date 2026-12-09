@@ -1,0 +1,26 @@
+//! Media for NSH Motion: straight RGBA frames, stills, image sequences, and ffmpeg subprocess
+//! encoding with audio muxing.
+//!
+//! Frames are 8-bit straight (unpremultiplied) RGBA, the layout of a Skia `RGBA8888` /
+//! `Unpremul` readback and of ffmpeg's `rawvideo` input. `ffmpeg` and `ffprobe` are runtime
+//! dependencies, never linked; the `FFMPEG` and `FFPROBE` environment variables override their
+//! binary paths.
+
+mod error;
+mod ffmpeg;
+mod frame;
+mod probe;
+mod still;
+mod time;
+mod util;
+mod writer;
+
+pub use error::{MediaError, code};
+pub use ffmpeg::{
+    AudioInput, Codec, Container, EncodeSummary, EncoderConfig, FfmpegEncoder, Hardware, PixelFormat, ffmpeg_binary,
+};
+pub use frame::Frame;
+pub use probe::{ProbeInfo, ffprobe_binary, probe};
+pub use still::{ImageSequence, write_jpeg, write_png};
+pub use time::{Fps, FrameSize};
+pub use writer::{FrameSender, OrderedWriter};
