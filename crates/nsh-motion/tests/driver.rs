@@ -135,6 +135,24 @@ fn frames_deliver_relative_offsets_and_sequences_mount_and_unmount() {
 }
 
 #[test]
+fn a_sequence_rebases_component_children_but_not_inline_expressions() {
+    let mut driver = start("sequence-inline.tsx");
+    driver.select(None).expect("selects");
+    for frame in 0..30 {
+        let mut texts = step_texts(&mut driver, frame);
+        texts.sort();
+        let mut expected = if (20..30).contains(&frame) {
+            // Only a component that calls the hook in its own body sees the local frame.
+            vec![format!("root {frame}"), format!("child {}", frame - 20), format!("inline {frame}")]
+        } else {
+            vec![format!("root {frame}")]
+        };
+        expected.sort();
+        assert_eq!(texts, expected, "frame {frame}");
+    }
+}
+
+#[test]
 fn math_helpers_are_pure_functions_of_the_frame() {
     let mut driver = start("math.tsx");
     driver.select(None).expect("selects");

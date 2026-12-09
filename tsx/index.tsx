@@ -105,8 +105,10 @@ export type SequenceProps = {
 };
 
 /**
- * Shifts the frame for its descendants and mounts them only while the
- * composition's frame is in `from..from + durationInFrames`.
+ * Mounts its children only while the composition's frame is in
+ * `from..from + durationInFrames`. Components inside it get the rebased frame
+ * from `useCurrentFrame()`; inline JSX expressions are evaluated in the
+ * parent's scope and keep the parent frame, as in Remotion.
  */
 export function Sequence(props: SequenceProps) {
   const parent = FrameContext();
@@ -141,7 +143,11 @@ export function AbsoluteFill(props: AbsoluteFillProps) {
   );
 }
 
-/** The current frame relative to the nearest `<Sequence>` (or composition). */
+/**
+ * The current frame relative to the nearest `<Sequence>` (or composition).
+ * Only a component that calls this hook in its own body sees the rebase; an
+ * inline expression inside `<Sequence>` is the parent's frame.
+ */
 export function useCurrentFrame(): () => number {
   return FrameContext().frame;
 }
@@ -169,7 +175,7 @@ export function continueRender(handle: number): void {
 }
 
 export type AudioProps = {
-  /** The audio file: a path, `asset:/…` URI, or a data URI. */
+  /** The audio file: a path relative to the app directory (nearest `nsh.json`), `asset:/…`, or a data URI. */
   src: string;
   /** First frame of the composition it plays at. */
   from?: number;

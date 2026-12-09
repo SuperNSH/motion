@@ -27,5 +27,7 @@ nsh-motion compositions video.tsx                       # list the compositions
 
 `video.tsx` mounts one `<Composition>`. Read `useCurrentFrame()` only
 inside JSX expressions: NSH calls components untracked, so a value read once at
-the top of a component never updates. `<Sequence>` rebases the frame it hands
-its children and mounts them only while it shows.
+the top of a component never updates. `<Sequence>` mounts its children only
+inside its range and gives components the rebased frame through
+`useCurrentFrame()`; an inline expression in the parent's JSX keeps the parent
+frame (same as Remotion).

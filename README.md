@@ -54,7 +54,7 @@ are refused unless `--force`.
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox`. |
 | `--frames A-B` | whole | Render only these frames (inclusive). |
-| `--concurrency N` | `min(4, cores)` | Painter threads. |
+| `--concurrency N` | `min(4, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
 | `--props JSON` | - | A JSON object merged over the composition's `defaultProps`. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
@@ -125,10 +125,32 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 ```
 
 Components are called **untracked** by NSH: read `useCurrentFrame()` inside JSX expressions, never
-once at the top of a component. `<Sequence>` rebases the frame for its children and unmounts them
-outside its range. `<Audio>` muxes a file (path relative to the entry, or an imported asset).
-`<Img>` accepts imported image assets. The full reference, including `interpolate`, `Easing`,
-`spring`, `random`, `noise`, `delayRender`, is in [docs/api.md](docs/api.md).
+once at the top of a component. `<Sequence>` mounts its children only inside its range and gives
+them a rebased frame through `useCurrentFrame()`. JSX children are evaluated in the parent's scope,
+so an inline expression inside `<Sequence>` still reads the parent frame; put the expression in a
+component to get the local frame (same as Remotion):
+
+```tsx
+function Caption() {
+  const frame = useCurrentFrame();
+  return <Text>{`local ${frame()}`}</Text>; // rebased by the Sequence
+}
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <Sequence from={30}>
+      <Caption />
+      <Text>{`composition ${frame()}`}</Text> {/* parent scope: not rebased */}
+    </Sequence>
+  );
+}
+```
+
+`<Audio>` muxes a file (path relative to the app directory — the entry's nearest `nsh.json` — or
+an imported asset). `<Img>` accepts imported image assets. The full reference, including
+`interpolate`, `Easing`, `spring`, `random`, `noise`, `delayRender`, is in
+[docs/api.md](docs/api.md).
 
 `examples/hello` is the init template; `examples/showcase` exercises text, a bundled image,
 gradients, borders, shadows, transforms, opacity, a Sequence and audio.

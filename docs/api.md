@@ -34,9 +34,9 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 | export | props | behaviour |
 |---|---|---|
 | `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number` | Registers the composition when it mounts and renders `component` only while the driver has selected this `id`. `defaultProps` are merged under the renderer's props (`nsh-motion render --props`, `Driver::set_props`), which win. `seed` reseeds `Math.random`; the last composition with a seed wins. |
-| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `name?: string` | Gives its children a rebased frame and mounts them only while the composition's frame is in `from..from + durationInFrames`. |
+| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `name?: string` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). |
 | `<AbsoluteFill>` | `style?: ViewStyle` | A view covering the whole composition, for stacking layers. |
-| `<Audio>` | `src: string`, `from?: number`, `trimStart?: number`, `trimEnd?: number`, `volume?: number` | Registers one clip for the encoder and renders nothing. `from` is a composition frame shifted by enclosing sequences; `trimStart`/`trimEnd` are seconds in the source; `volume` is `0..1`. `src` is a path relative to the entry's directory, or an imported asset. `trimStart`/`trimEnd` must be finite and not negative, `trimEnd` after `trimStart`, and `volume` finite in `0..1`; a clip that fails is an `ERR_MOTION_COMPOSITION` error at registration. |
+| `<Audio>` | `src: string`, `from?: number`, `trimStart?: number`, `trimEnd?: number`, `volume?: number` | Registers one clip for the encoder and renders nothing. `from` is a composition frame shifted by enclosing sequences; `trimStart`/`trimEnd` are seconds in the source; `volume` is `0..1`. `src` is a path relative to the app directory (the entry's nearest `nsh.json` directory), an `asset:/…` URI, or an imported asset. `trimStart`/`trimEnd` must be finite and not negative, `trimEnd` after `trimStart`, and `volume` finite in `0..1`; a clip that fails is an `ERR_MOTION_COMPOSITION` error at registration. |
 | `<Img>` | `src: string`, `style?: ViewStyle` | NSH's `Image` with the same props; `src` may be an imported image asset. |
 
 `<Composition>` must be mounted: `mount(() => <Composition … />)`. A JSX value that is never mounted
@@ -57,8 +57,31 @@ function Card() {
 
 | hook | returns |
 |---|---|
-| `useCurrentFrame()` | `() => number`: the frame relative to the enclosing `<Sequence>`, else the composition frame. |
+| `useCurrentFrame()` | `() => number`: the frame relative to the nearest `<Sequence>`, else the composition frame. A component inside a sequence gets the rebased frame by calling the hook in its own body; an inline expression in a parent's JSX is the parent's frame. |
 | `useVideoConfig()` | `{ width, height, fps, durationInFrames }` of the selected composition. |
+
+`<Sequence>` mounts its subtree only inside its range and changes the frame context for
+components, but not for expressions the parent already evaluated. The two forms differ:
+
+```tsx
+function Caption() {
+  const frame = useCurrentFrame();
+  return <Text>{`local ${frame()}`}</Text>; // rebased: 0 at sequence frame 0
+}
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <Sequence from={30} durationInFrames={10}>
+      <Caption />
+      <Text>{`composition ${frame()}`}</Text> {/* parent scope: 30, not 0 */}
+    </Sequence>
+  );
+}
+```
+
+That is the same rule as Remotion: children are values built by the parent before `<Sequence>`
+renders, so only a component that reads the hook itself sees the local frame.
 
 ## Timing helpers
 

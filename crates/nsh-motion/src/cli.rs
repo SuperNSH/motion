@@ -79,7 +79,7 @@ struct RenderArgs {
     /// Render only these frames, both ends included: 30-59.
     #[arg(long, value_parser = parse_range)]
     frames: Option<FrameRange>,
-    /// Painter threads; defaults to min(4, cores).
+    /// Painter threads, 1-256; defaults to min(4, cores).
     #[arg(long)]
     concurrency: Option<usize>,
     /// Device pixels per point: 0.5 renders half resolution.
@@ -130,7 +130,7 @@ struct FramesArgs {
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
-    /// Painter threads; defaults to min(4, cores).
+    /// Painter threads, 1-256; defaults to min(4, cores).
     #[arg(long)]
     concurrency: Option<usize>,
     /// Device pixels per point.
@@ -459,7 +459,8 @@ fn with_progress<T>(
     } else {
         let mut next = 0;
         Box::new(move |progress| {
-            if progress.done() >= next {
+            // The first Stepped event reports zero frames done; it is not a frame.
+            if progress.done() > 0 && progress.done() >= next {
                 eprintln!("frame {}/{}", progress.done(), progress.total);
                 next = progress.done() + (progress.total / 20).max(1);
             }

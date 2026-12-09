@@ -43,6 +43,22 @@ fn framemd5(path: &Path) -> String {
     String::from_utf8(output.stdout).expect("framemd5 is ASCII")
 }
 
+fn max_volume(path: &Path) -> f64 {
+    let output = Command::new(ffmpeg_binary())
+        .args(["-hide_banner", "-i"])
+        .arg(path)
+        .args(["-map", "0:a", "-af", "volumedetect", "-f", "null", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(output.status.success(), "volumedetect failed: {}", String::from_utf8_lossy(&output.stderr));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr.lines().find(|line| line.contains("max_volume:")).expect("a max_volume line");
+    line.split("max_volume:")
+        .nth(1)
+        .and_then(|value| value.trim().trim_end_matches(" dB").parse().ok())
+        .expect("a dB value")
+}
+
 fn decode_png(path: &Path) -> (u32, u32, Vec<u8>) {
     let file = std::io::BufReader::new(std::fs::File::open(path).expect("the PNG"));
     let decoder = png::Decoder::new(file);
@@ -258,6 +274,119 @@ fn frames_write_a_png_sequence() {
         let path = output.join(format!("frame-{index:05}.png"));
         assert!(path.is_file(), "{}", path.display());
         assert_eq!(decode_png(&path).0, 160);
+    }
+}
+
+#[test]
+fn a_static_png_sequence_writes_every_frame() {
+    let dir = scratch("frames-static");
+    let output = dir.path().join("frames");
+    let mut job = FramesJob::new(fixture("static.tsx"), &output);
+    job.frames = Some(FrameRange::new(0, 2).unwrap());
+    job.concurrency = Some(2);
+    let summary = render_frames(&job, |_| {}).expect("renders");
+    assert_eq!(summary.frames, 3);
+
+    let mut frames = Vec::new();
+    for index in 0..3 {
+        let path = output.join(format!("frame-{index:05}.png"));
+        assert!(path.is_file(), "{}", path.display());
+        frames.push(decode_png(&path));
+    }
+    assert_eq!(frames[1], frames[0], "a held frame is painted again, not reused");
+    assert_eq!(frames[2], frames[0], "a held frame is painted again, not reused");
+}
+
+#[test]
+fn a_missing_output_parent_returns_a_typed_error_instead_of_hanging() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("missing-parent");
+    let output = dir.path().join("missing").join("out.mp4");
+    // More frames than the engine can enqueue before the painters notice the encoder is gone.
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(
+        &entry,
+        r##"import { mount } from "nsh";
+import { AbsoluteFill, Composition } from "nsh-motion";
+
+mount(() => (
+  <Composition id="main" width={64} height={64} fps={30} durationInFrames={10000} component={() => <AbsoluteFill />} />
+));
+"##,
+    )
+    .unwrap();
+    let mut job = RenderJob::new(&entry, &output);
+    job.hardware = nsh_media::Hardware::Software;
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let code = render(&job, |_| {}).map(|_| ()).map_err(|error| error.code());
+        let _ = sender.send(code);
+    });
+    match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+        Ok(Ok(())) => panic!("a render into a missing directory must fail"),
+        Ok(Err(code)) => assert_eq!(code, "ERR_MEDIA_FFMPEG_FAILED", "ffmpeg's own error is reported"),
+        Err(_) => panic!("the render hung on a missing output directory"),
+    }
+    if worker.is_finished() {
+        worker.join().expect("the render thread finishes");
+    }
+}
+
+#[test]
+fn a_frame_range_muxes_the_audio_inside_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("audio-range");
+    let status = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .args(["-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le"])
+        .arg(dir.path().join("clip.wav"))
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    std::fs::write(
+        dir.path().join("video.tsx"),
+        r##"import { mount, Text } from "nsh";
+import { AbsoluteFill, Audio, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <Text style={{ color: "#ffffff" }}>{`frame ${frame()}`}</Text>
+      <Audio src="clip.wav" from={30} volume={0.8} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="audio" width={320} height={180} fps={30} durationInFrames={60} component={Scene} />);
+"##,
+    )
+    .unwrap();
+
+    let partial = dir.path().join("partial.mp4");
+    let mut job = RenderJob::new(dir.path().join("video.tsx"), &partial);
+    job.frames = Some(FrameRange::new(30, 59).unwrap());
+    job.hardware = nsh_media::Hardware::Software;
+    render(&job, |_| {}).expect("renders");
+    assert_eq!(probe(&partial).expect("probes").frames, 30);
+    let peak = max_volume(&partial);
+    assert!(peak > -40.0, "the tone at frame 30 plays from the start of the range, peak {peak} dB");
+}
+
+#[test]
+fn out_of_range_concurrency_is_rejected() {
+    let dir = scratch("bad-concurrency");
+    for value in [0, 257, usize::MAX] {
+        let mut job = RenderJob::new(fixture("static.tsx"), dir.path().join(format!("out-{value}.mp4")));
+        job.concurrency = Some(value);
+        let error = render(&job, |_| {}).expect_err("out-of-range concurrency fails");
+        assert_eq!(error.code(), "ERR_MOTION_INVALID", "{value}: {error}");
+        assert!(error.to_string().contains("concurrency"), "{value}: {error}");
     }
 }
 

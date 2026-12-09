@@ -28,6 +28,10 @@ use serde_json::Value;
 
 use crate::{Driver, DriverOptions, Error, bundle::Bundle, bundle::compile, driver::CompositionMeta};
 
+/// The largest accepted painter count; beyond this the queue and buffer
+/// allocations dwarf anything a render can use.
+const MAX_CONCURRENCY: usize = 256;
+
 /// A closed range of composition frames: `start` and `end` both render.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameRange {
@@ -308,6 +312,17 @@ enum Event {
     Hash { index: u32, digest: [u8; 32] },
 }
 
+/// The first real failure a paint or pump thread records. The engine's "paint
+/// workers stopped" is a consequence of it, so it gives way when this is set.
+type FailureSlot = Arc<Mutex<Option<Error>>>;
+
+fn record_failure(slot: &FailureSlot, error: Error) {
+    let mut failure = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if failure.is_none() {
+        *failure = Some(error);
+    }
+}
+
 /// One unit of painter work.
 enum Task {
     Paint { index: u32, list: DisplayList },
@@ -410,7 +425,10 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     if !config.scale.is_finite() || config.scale <= 0.0 {
         return Err(Error::invalid(format!("scale must be positive, got {}", config.scale)));
     }
-    let concurrency = config.concurrency.unwrap_or_else(default_concurrency).max(1);
+    let concurrency = config.concurrency.unwrap_or_else(default_concurrency);
+    if !(1..=MAX_CONCURRENCY).contains(&concurrency) {
+        return Err(Error::invalid(format!("concurrency must be between 1 and {MAX_CONCURRENCY}, got {concurrency}")));
+    }
     let video = matches!(config.mode, Mode::Video { .. });
     let output = match &config.mode {
         Mode::Video { output, .. } => output.clone(),
@@ -438,6 +456,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     let height = ((meta.height as f32) * config.scale).round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
 
+    let failures: FailureSlot = Arc::default();
     let mut pump = None;
     let sink = match &config.mode {
         Mode::Video { output, codec, crf, bitrate, hardware } => {
@@ -450,17 +469,24 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 encoder.bitrate = Some(*bitrate);
             }
             encoder.hardware = *hardware;
-            encoder.audio = audio_inputs(&audio, bundle.asset_root())?;
+            let range_start_s = f64::from(range.start) / meta.fps;
+            let range_duration_s = f64::from(range.count()) / meta.fps;
+            encoder.audio = audio_inputs(&audio, bundle.asset_root(), range_start_s, range_duration_s)?;
             encoder.validate().map_err(Error::Media)?;
             let writer = OrderedWriter::new(FfmpegEncoder::spawn(encoder)?, 4)?;
             let (job_sender, jobs) = mpsc::sync_channel(concurrency * 2);
             let pump_events = events.clone();
             let hashes = config.frame_hashes.is_some();
             let first = range.start;
+            let pump_failures = failures.clone();
             pump = Some(
                 thread::Builder::new()
                     .name("nsh-motion-pump".into())
-                    .spawn(move || pump_frames(writer, jobs, hashes, first, pump_events))
+                    .spawn(move || {
+                        if let Err(error) = pump_frames(writer, jobs, hashes, first, pump_events) {
+                            record_failure(&pump_failures, error);
+                        }
+                    })
                     .map_err(|error| Error::io("spawning the frame pump thread", error))?,
             );
             Sink::Pump(job_sender)
@@ -478,12 +504,20 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         let work = work.clone();
         let events = events.clone();
         let root = asset_root.clone();
+        let failures = failures.clone();
         let handle = thread::Builder::new()
             .name(format!("nsh-motion-paint-{index}"))
-            .spawn(move || paint(sink, work, events, root))
+            .spawn(move || {
+                if let Err(error) = paint(sink, work, events, root) {
+                    record_failure(&failures, error);
+                }
+            })
             .map_err(|error| Error::io("spawning a paint thread", error))?;
         painters.push(handle);
     }
+    // The painters own the only receiver; once the last one exits, a send fails
+    // instead of blocking forever on a queue no one drains.
+    drop(work);
 
     // Images arrive as bytes in the mount batch and decode synchronously, so
     // there is nothing asynchronous to wait on; the hook reports whether the
@@ -518,11 +552,14 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 return Err(Error::Render(error));
             }
             let hash = list.hash();
-            let duplicate = last_painted.is_some_and(|(previous, _)| previous == hash);
+            // Every PNG frame is its own file, so only a video can repeat a held frame.
+            let duplicate = video && last_painted.is_some_and(|(previous, _)| previous == hash);
             let task = if duplicate {
                 Task::Duplicate { index: frame }
             } else {
-                last_painted = Some((hash, frame));
+                if video {
+                    last_painted = Some((hash, frame));
+                }
                 Task::Paint { index: frame, list }
             };
             work_sender.send(task).map_err(|_| Error::engine("the paint workers stopped"))?;
@@ -532,22 +569,26 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     })();
 
     drop(work_sender);
-    let mut failure = stepped.err();
     for handle in painters {
-        match handle.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => failure = failure.or(Some(error)),
-            Err(_) => failure = failure.or(Some(Error::engine("a paint thread panicked"))),
+        if handle.join().is_err() {
+            record_failure(&failures, Error::engine("a paint thread panicked"));
         }
     }
     drop(sink);
-    if let Some(pump) = pump {
-        match pump.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => failure = failure.or(Some(error)),
-            Err(_) => failure = failure.or(Some(Error::engine("the frame pump panicked"))),
-        }
+    if let Some(pump) = pump
+        && pump.join().is_err()
+    {
+        record_failure(&failures, Error::engine("the frame pump panicked"));
     }
+    let worker_failure = failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    let failure = match stepped.err() {
+        // The painters stop because a sink or Skia call failed first.
+        Some(Error::Engine(message)) if message == "the paint workers stopped" => {
+            worker_failure.or(Some(Error::Engine(message)))
+        }
+        Some(error) => Some(error),
+        None => worker_failure,
+    };
     if let Some(error) = failure {
         return Err(error);
     }
@@ -592,45 +633,61 @@ fn pump_frames(
     events: Sender<Event>,
 ) -> Result<(), Error> {
     let sender = writer.sender();
-    let mut pending: BTreeMap<u32, FrameKind> = BTreeMap::new();
-    let mut next = first;
-    let mut held: Option<(u32, Frame)> = None;
-    let mut held_pixels: Option<Frame> = None;
-    for job in jobs {
-        pending.insert(job.index, job.kind);
-        while let Some(kind) = pending.remove(&next) {
-            match kind {
-                FrameKind::Paint(frame) => {
-                    if let Some((index, previous)) = held.take() {
-                        write_frame(&sender, hashes, &events, first, index, previous, false)?;
+    let result = (|| -> Result<(), Error> {
+        let mut pending: BTreeMap<u32, FrameKind> = BTreeMap::new();
+        let mut next = first;
+        let mut held: Option<(u32, Frame)> = None;
+        let mut held_pixels: Option<Frame> = None;
+        for job in jobs {
+            pending.insert(job.index, job.kind);
+            while let Some(kind) = pending.remove(&next) {
+                match kind {
+                    FrameKind::Paint(frame) => {
+                        if let Some((index, previous)) = held.take() {
+                            write_frame(&sender, hashes, &events, first, index, previous, false)?;
+                        }
+                        held = Some((next, frame));
+                        held_pixels = None;
                     }
-                    held = Some((next, frame));
-                    held_pixels = None;
-                }
-                FrameKind::Duplicate => {
-                    if let Some((index, frame)) = held.take() {
-                        let copy = frame.clone();
-                        write_frame(&sender, hashes, &events, first, index, frame, false)?;
-                        write_frame(&sender, hashes, &events, first, next, copy.clone(), true)?;
-                        held_pixels = Some(copy);
-                    } else if let Some(pixels) = held_pixels.as_ref() {
-                        write_frame(&sender, hashes, &events, first, next, pixels.clone(), true)?;
-                    } else {
-                        return Err(Error::Media(nsh_media::MediaError::Writer(format!(
-                            "frame {next} is held but no earlier frame was painted"
-                        ))));
+                    FrameKind::Duplicate => {
+                        if let Some((index, frame)) = held.take() {
+                            let copy = frame.clone();
+                            write_frame(&sender, hashes, &events, first, index, frame, false)?;
+                            write_frame(&sender, hashes, &events, first, next, copy.clone(), true)?;
+                            held_pixels = Some(copy);
+                        } else if let Some(pixels) = held_pixels.as_ref() {
+                            write_frame(&sender, hashes, &events, first, next, pixels.clone(), true)?;
+                        } else {
+                            return Err(Error::Media(nsh_media::MediaError::Writer(format!(
+                                "frame {next} is held but no earlier frame was painted"
+                            ))));
+                        }
                     }
                 }
+                next = next.saturating_add(1);
             }
-            next = next.saturating_add(1);
         }
-    }
-    if let Some((index, frame)) = held.take() {
-        write_frame(&sender, hashes, &events, first, index, frame, false)?;
-    }
+        if let Some((index, frame)) = held.take() {
+            write_frame(&sender, hashes, &events, first, index, frame, false)?;
+        }
+        Ok(())
+    })();
     drop(sender);
-    writer.finish().map_err(Error::Media)?;
-    Ok(())
+    // Finish even after an error: when ffmpeg died, its stderr names the cause,
+    // while the pump only sees a closed writer channel.
+    let finished = writer.finish().map_err(Error::Media);
+    match (result, finished) {
+        (Err(error), Err(finish)) if stopped_writer(&error) => Err(finish),
+        (Err(error), _) => Err(error),
+        (Ok(()), finished) => finished.map(|_| ()),
+    }
+}
+
+fn stopped_writer(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Media(nsh_media::MediaError::Writer(message)) if message == "the encoder writer has stopped"
+    )
 }
 
 fn write_frame(
@@ -642,14 +699,15 @@ fn write_frame(
     frame: Frame,
     duplicate: bool,
 ) -> Result<(), Error> {
-    if hashes {
-        let digest = blake3::hash(frame.data());
-        let _ = events.send(Event::Hash { index, digest: *digest.as_bytes() });
+    // The encoder counts output frames from 0; the hash and the events keep the
+    // composition's frame numbers. Report only frames the writer accepted.
+    let digest = hashes.then(|| *blake3::hash(frame.data()).as_bytes());
+    sender.send(u64::from(index - first), frame).map_err(Error::Media)?;
+    if let Some(digest) = digest {
+        let _ = events.send(Event::Hash { index, digest });
     }
     let _ = events.send(Event::Wrote { duplicate });
-    // The encoder counts output frames from 0; the hash and the events keep the
-    // composition's frame numbers.
-    sender.send(u64::from(index - first), frame).map_err(Error::Media)
+    Ok(())
 }
 
 /// The audio pre-pass: registers every `<Audio>` the composition mounts over
@@ -668,22 +726,40 @@ fn collect_audio(bundle: &Bundle, config: &RunConfig) -> Result<Vec<crate::Audio
     Ok(driver.audio_clips())
 }
 
-fn audio_inputs(clips: &[crate::AudioClip], asset_root: &Path) -> Result<Vec<AudioInput>, Error> {
+fn audio_inputs(
+    clips: &[crate::AudioClip],
+    asset_root: &Path,
+    range_start_s: f64,
+    range_duration_s: f64,
+) -> Result<Vec<AudioInput>, Error> {
     let mut inputs = Vec::with_capacity(clips.len());
     for clip in clips {
-        let path = resolve_audio(&clip.src, asset_root)?;
-        let mut input = AudioInput::new(path);
-        input.start_s = clip.start_s.max(0.0);
-        input.trim_start_s = clip.trim_start_s.max(0.0);
-        input.volume = clip.volume.clamp(0.0, 1.0);
-        // The enclosing sequence's end cuts the clip even when it sets no trim.
-        let sequence_seconds = clip.end_s.map(|end| (end - clip.start_s).max(0.0));
-        input.trim_end_s = match (clip.trim_end_s, sequence_seconds) {
-            (Some(trim), Some(seconds)) => Some(trim.min(clip.trim_start_s + seconds)),
+        // Source seconds where this clip stops: its own trim, or its sequence's end.
+        let source_start = clip.trim_start_s.max(0.0);
+        let source_end = match (clip.trim_end_s, clip.end_s) {
+            (Some(trim), Some(end)) => Some(trim.min(source_start + (end - clip.start_s).max(0.0))),
             (Some(trim), None) => Some(trim),
-            (None, Some(seconds)) => Some(clip.trim_start_s + seconds),
+            (None, Some(end)) => Some(source_start + (end - clip.start_s).max(0.0)),
             (None, None) => None,
         };
+        // The output starts at range_start_s, so every clip moves back by it.
+        let mut start_s = clip.start_s - range_start_s;
+        let mut trim_start_s = source_start;
+        if clip.end_s.is_some_and(|end| end <= range_start_s) || start_s >= range_duration_s {
+            continue;
+        }
+        if start_s < 0.0 {
+            trim_start_s -= start_s;
+            start_s = 0.0;
+        }
+        if source_end.is_some_and(|end| end <= trim_start_s) {
+            continue;
+        }
+        let mut input = AudioInput::new(resolve_audio(&clip.src, asset_root)?);
+        input.start_s = start_s;
+        input.trim_start_s = trim_start_s;
+        input.trim_end_s = source_end;
+        input.volume = clip.volume.clamp(0.0, 1.0);
         inputs.push(input);
     }
     Ok(inputs)
@@ -780,6 +856,44 @@ mod tests {
         assert_eq!(fps_from_f64(12.5).unwrap().as_arg(), "12500/1000");
         assert!(fps_from_f64(0.0).is_err());
         assert!(fps_from_f64(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn audio_clips_map_into_the_rendered_range() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tone.wav"), b"not audio").unwrap();
+        let clip = |start_s, end_s, trim_start_s, trim_end_s| crate::AudioClip {
+            src: "tone.wav".into(),
+            start_s,
+            end_s,
+            trim_start_s,
+            trim_end_s,
+            volume: 0.5,
+        };
+
+        // A clip that began before the range starts at once, mid-source.
+        let shifted = audio_inputs(&[clip(1.0, Some(2.0), 0.25, Some(1.25))], dir.path(), 1.5, 1.0).unwrap();
+        assert_eq!(shifted.len(), 1);
+        assert_eq!(shifted[0].start_s, 0.0);
+        assert_eq!(shifted[0].trim_start_s, 0.75);
+        assert_eq!(shifted[0].trim_end_s, Some(1.25));
+
+        // A clip wholly inside the range keeps its trim and shifts its start.
+        let inside = audio_inputs(&[clip(2.0, Some(2.5), 0.25, None)], dir.path(), 1.5, 1.0).unwrap();
+        assert_eq!(inside.len(), 1);
+        assert_eq!(inside[0].start_s, 0.5);
+        assert_eq!(inside[0].trim_start_s, 0.25);
+        assert_eq!(inside[0].trim_end_s, Some(0.75));
+
+        // Clips that end before the range or start after it are not muxed.
+        let outside = audio_inputs(
+            &[clip(0.0, Some(1.0), 0.0, None), clip(3.0, Some(4.0), 0.0, None), clip(4.0, None, 0.0, None)],
+            dir.path(),
+            1.5,
+            1.0,
+        )
+        .unwrap();
+        assert!(outside.is_empty(), "{outside:?}");
     }
 
     #[test]
