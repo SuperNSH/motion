@@ -32,7 +32,7 @@ jobs:
   rust:
     name: rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -54,9 +54,18 @@ jobs:
       - name: Install ffmpeg (macOS)
         if: runner.os == 'macOS'
         run: brew install ffmpeg
-      - name: Install ffmpeg (Linux)
+      # clang/libclang drive bindgen; the rest are what a Skia source build
+      # and link need when the prebuilt binary for the key is unavailable.
+      - name: Install Linux packages
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang llvm libclang-dev pkg-config \
+            libfontconfig1-dev libfreetype-dev \
+            libgl-dev libegl-dev libgles-dev \
+            libwayland-dev libx11-dev libvulkan-dev \
+            libzstd-dev fonts-dejavu ffmpeg
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace

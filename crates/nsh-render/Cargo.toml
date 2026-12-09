@@ -16,5 +16,10 @@ nsh-core.workspace = true
 nsh-scene = { path = "../nsh-scene" }
 skia-safe.workspace = true
 
+# rust-skia publishes no Linux binary for the CPU-only key; ganesh+vulkan is the
+# smallest published set that includes textlayout, svg and webp.
+[target.'cfg(target_os = "linux")'.dependencies]
+skia-safe = { workspace = true, features = ["ganesh", "vulkan"] }
+
 [dev-dependencies]
 nsh-media = { path = "../nsh-media" }
