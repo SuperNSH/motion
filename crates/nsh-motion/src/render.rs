@@ -20,7 +20,7 @@ use std::{
 use nsh_core::{Points, Size};
 use nsh_media::{
     AudioInput, Codec, EncoderConfig, FfmpegEncoder, Fps, Frame, FrameSender, FrameSize, Hardware, ImageSequence,
-    OrderedWriter,
+    OrderedWriter, WRITER_STOPPED,
 };
 use nsh_render::{Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
@@ -31,6 +31,12 @@ use crate::{Driver, DriverOptions, Error, bundle::Bundle, bundle::compile, drive
 /// The largest accepted painter count; beyond this the queue and buffer
 /// allocations dwarf anything a render can use.
 const MAX_CONCURRENCY: usize = 256;
+
+/// The engine error a painter sees when no paint worker is left to take tasks.
+const PAINTERS_STOPPED: &str = "the paint workers stopped";
+
+/// A painter's send into a pump that stopped; the pump itself records the cause.
+const PUMP_STOPPED: &str = "the frame pump stopped";
 
 /// A closed range of composition frames: `start` and `end` both render.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,7 +360,7 @@ impl Sink {
         match self {
             Self::Pump(sender) => sender
                 .send(FrameJob { index, kind: FrameKind::Paint(frame) })
-                .map_err(|_| Error::Media(nsh_media::MediaError::Writer("the frame pump stopped".into()))),
+                .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into()))),
             Self::PngSequence(sequence) => {
                 sequence.write(u64::from(index), &frame)?;
                 let _ = events.send(Event::Wrote { duplicate: false });
@@ -369,12 +375,14 @@ impl Sink {
     }
 
     fn duplicate(&self, index: u32) -> Result<(), Error> {
-        match self {
-            Self::Pump(sender) => sender
-                .send(FrameJob { index, kind: FrameKind::Duplicate })
-                .map_err(|_| Error::Media(nsh_media::MediaError::Writer("the frame pump stopped".into()))),
-            _ => Err(Error::invalid("a still sequence cannot repeat a held frame")),
-        }
+        let Self::Pump(sender) = self else {
+            // Held frames are dispatched only for video renders, and every video
+            // render writes through the pump.
+            unreachable!("a still sink cannot receive a held frame");
+        };
+        sender
+            .send(FrameJob { index, kind: FrameKind::Duplicate })
+            .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into())))
     }
 }
 
@@ -562,7 +570,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 }
                 Task::Paint { index: frame, list }
             };
-            work_sender.send(task).map_err(|_| Error::engine("the paint workers stopped"))?;
+            work_sender.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED))?;
             let _ = events.send(Event::Stepped { frame, total: range.count() });
         }
         Ok(())
@@ -583,9 +591,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     let worker_failure = failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
     let failure = match stepped.err() {
         // The painters stop because a sink or Skia call failed first.
-        Some(Error::Engine(message)) if message == "the paint workers stopped" => {
-            worker_failure.or(Some(Error::Engine(message)))
-        }
+        Some(Error::Engine(message)) if message == PAINTERS_STOPPED => worker_failure.or(Some(Error::Engine(message))),
         Some(error) => Some(error),
         None => worker_failure,
     };
@@ -608,17 +614,22 @@ fn paint(
             let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             receiver.recv()
         };
-        match task {
+        let outcome = match task {
             Ok(Task::Paint { index, list }) => {
                 let width = list.size().width.round().max(1.0) as u32;
                 let height = list.size().height.round().max(1.0) as u32;
                 let mut buffer = vec![0u8; width as usize * height as usize * 4];
                 painter.paint(&list, &mut buffer)?;
                 let frame = Frame::new(FrameSize::new(width, height), buffer)?;
-                sink.store(index, frame, &events)?;
+                sink.store(index, frame, &events)
             }
-            Ok(Task::Duplicate { index }) => sink.duplicate(index)?,
+            Ok(Task::Duplicate { index }) => sink.duplicate(index),
             Err(_) => return Ok(()),
+        };
+        if let Err(error) = outcome {
+            // The pump records its own failure before the render ends; a painter
+            // that sees the closed channel would only report the consequence.
+            return if writer_stopped(&error, PUMP_STOPPED) { Ok(()) } else { Err(error) };
         }
     }
 }
@@ -677,17 +688,15 @@ fn pump_frames(
     // while the pump only sees a closed writer channel.
     let finished = writer.finish().map_err(Error::Media);
     match (result, finished) {
-        (Err(error), Err(finish)) if stopped_writer(&error) => Err(finish),
+        (Err(error), Err(finish)) if writer_stopped(&error, WRITER_STOPPED) => Err(finish),
         (Err(error), _) => Err(error),
         (Ok(()), finished) => finished.map(|_| ()),
     }
 }
 
-fn stopped_writer(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Media(nsh_media::MediaError::Writer(message)) if message == "the encoder writer has stopped"
-    )
+/// True when `error` is the writer's "stopped" message `message`.
+fn writer_stopped(error: &Error, message: &str) -> bool {
+    matches!(error, Error::Media(nsh_media::MediaError::Writer(text)) if text == message)
 }
 
 fn write_frame(
@@ -894,6 +903,18 @@ mod tests {
         )
         .unwrap();
         assert!(outside.is_empty(), "{outside:?}");
+    }
+
+    #[test]
+    fn a_painter_treats_a_stopped_pump_as_a_consequence() {
+        let (pump, jobs) = mpsc::sync_channel(1);
+        drop(jobs);
+        let (work, tasks) = mpsc::sync_channel(1);
+        work.send(Task::Duplicate { index: 3 }).unwrap();
+        drop(work);
+        let (events, _received) = mpsc::channel();
+        let result = paint(Sink::Pump(pump), Arc::new(Mutex::new(tasks)), events, PathBuf::new());
+        assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
 
     #[test]

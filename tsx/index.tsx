@@ -175,7 +175,7 @@ export function continueRender(handle: number): void {
 }
 
 export type AudioProps = {
-  /** The audio file: a path relative to the app directory (nearest `nsh.json`), `asset:/…`, or a data URI. */
+  /** The audio file: a path relative to the app directory (nearest `nsh.json`) or `asset:/…`. */
   src: string;
   /** First frame of the composition it plays at. */
   from?: number;

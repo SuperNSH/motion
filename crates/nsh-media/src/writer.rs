@@ -9,6 +9,9 @@ use std::{
 
 use crate::{EncodeSummary, FfmpegEncoder, Frame, MediaError};
 
+/// The message a [`FrameSender`] reports when its writer has already stopped.
+pub const WRITER_STOPPED: &str = "the encoder writer has stopped";
+
 /// Cloneable producer handle for an [`OrderedWriter`]. Every clone must be dropped before
 /// [`OrderedWriter::finish`] so the writer sees end-of-stream.
 #[derive(Clone, Debug)]
@@ -19,7 +22,7 @@ pub struct FrameSender {
 impl FrameSender {
     /// Queues `frame` at `index`, blocking while the writer is behind.
     pub fn send(&self, index: u64, frame: Frame) -> Result<(), MediaError> {
-        self.tx.send((index, frame)).map_err(|_| MediaError::Writer("the encoder writer has stopped".into()))
+        self.tx.send((index, frame)).map_err(|_| MediaError::Writer(WRITER_STOPPED.into()))
     }
 }
 

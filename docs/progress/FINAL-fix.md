@@ -180,3 +180,60 @@ immediately or reads 200 KB then exits 1 (both by absolute path in `FFMPEG`).
 - No files outside `/Users/hmziq/nsh/motion` were modified. The audit's untracked
   `docs/audits/FINAL-code.md`, `docs/verification.md` and `docs/evidence/e2e-*.png` were left
   untouched. Nothing was committed.
+
+## Residual minors (R1-R4) — recheck findings
+
+Status: **done**. Date: 2026-12-10. Working tree on `7a702ac`, not committed. Source:
+`docs/audits/FINAL-recheck.md` findings R1-R4.
+
+### R1 — audio comment advertised data URIs
+
+`tsx/index.tsx`'s `AudioProps.src` no longer says "or a data URI". The renderer rejects
+data-URI audio with `ERR_MOTION_INVALID` (already stated in `README.md` and `docs/api.md`), so
+the comment now matches. Docs-only change, no test.
+
+### R2 — cross-crate error classification by literal message
+
+- `nsh-media` exports `WRITER_STOPPED` from `writer.rs` (used by `FrameSender::send` and
+  re-exported at the crate root); `render.rs` matches the constant instead of the literal.
+- The renderer's own repeated messages are now `PAINTERS_STOPPED` (the `work_sender.send` error
+  and the `stepped` comparison) and `PUMP_STOPPED` (both sink sends).
+- `stopped_writer` became `writer_stopped(&error, message)`, so the pump and painter checks share
+  one matcher. No behaviour change; the ffmpeg failure tests still assert `ERR_MEDIA_FFMPEG_FAILED`.
+
+### R3 — pump failure could lose to the painters' consequence error
+
+- A painter whose sink send fails because the pump is gone (`Writer("the frame pump stopped")`)
+  now exits cleanly instead of recording that consequence in the first-wins failure slot. The
+  pump thread records its own encoder/writer error before the render reads the slot, so the
+  reported code no longer depends on which thread reaches the slot first.
+- Test: `crates/nsh-motion/src/render.rs::tests::a_painter_treats_a_stopped_pump_as_a_consequence`
+  runs `paint` with a closed pump channel. Pre-fix it failed with
+  `Err(Media(Writer("the frame pump stopped")))`; post-fix it passes.
+- `tests/render.rs::a_missing_output_parent_returns_a_typed_error_instead_of_hanging` and
+  `tests/cli.rs::an_ffmpeg_that_exits_immediately_fails_the_render` still assert
+  `ERR_MEDIA_FFMPEG_FAILED`; run 3 and 5 extra times after the change, all passed.
+
+### R4 — unreachable still-mode duplicate arm
+
+`Sink::duplicate` now accepts only `Sink::Pump`; the still case is an `unreachable!` invariant
+guard with a comment (held frames are dispatched only for video renders, which always pump)
+instead of an error arm that could never run. If the guard ever fires, `run` still turns the
+painter panic into `ERR_MOTION_ENGINE: a paint thread panicked`.
+
+### Gates
+
+```
+cargo fmt --all -- --check                            -> exit 0
+cargo clippy --workspace --all-targets -- -D warnings -> exit 0, no warnings
+cargo test --workspace                                -> 168 passed, 0 failed, 0 ignored
+RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps -> exit 0
+```
+
+Test targets: nsh-media unit 34, nsh-media `ffmpeg_pipeline` 12, nsh-motion unit 10 (one new),
+nsh-motion `src/main.rs` 0, nsh-motion `cli` 4, nsh-motion `driver` 30, nsh-motion `render` 16,
+nsh-render unit 2, nsh-render `painter` 17, nsh-render `text_engine` 6, nsh-scene unit 37,
+doc-tests 0. 167 before this round, 168 after.
+
+Changed files: `crates/nsh-media/src/{lib,writer}.rs`, `crates/nsh-motion/src/render.rs`,
+`tsx/index.tsx`, this section. Nothing committed.
