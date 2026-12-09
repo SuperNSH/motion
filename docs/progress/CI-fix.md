@@ -48,4 +48,8 @@ One local failure, `render::tests::a_painter_treats_a_stopped_pump_as_a_conseque
 came from a stale test binary under `target/debug/build/nsh-motion/`;
 recompiling the crate made it pass and the full suite is green.
 
-CI: (pending first run on master)
+CI (run [48425061154](https://github.com/SuperNSH/motion/actions/runs/48425061154), master `b071672`): green.
+format, rust (ubuntu-latest) and rust (macos-latest) all succeeded.
+The Ubuntu log shows `Compiling skia-bindings v0.157.0` finishing in seconds,
+so the prebuilt archive was installed rather than built; clippy took 21 s and
+every test binary passed (34, 12, 10, 4, 30, 16, 2, 17, 6 and 37 tests).
