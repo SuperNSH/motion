@@ -235,7 +235,7 @@ pub(crate) fn resolve_entry(entry: &Path) -> Result<PathBuf, Error> {
 /// functions granted; empty when the app has none.
 pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Value>, Error> {
     let path = app.join("nsh.json");
-    let mut config = match std::fs::read_to_string(&path) {
+    let mut config = match nsh_bundler::app_dir::read(&path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(map)) => map,
             Ok(_) => return Err(Error::bundle(entry, "nsh.json is not a JSON object")),
