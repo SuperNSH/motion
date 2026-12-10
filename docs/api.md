@@ -274,6 +274,9 @@ composition registers. System fonts are not used unless the render asks for them
   warned about only when no other name in the list resolves.
 - Variable fonts draw their default instance; the requested weight does not set their axes.
 - A TrueType collection registers its first font only.
+- A registered face of a bundled family, such as Inter, comes before the bundled faces: at the same weight
+  and slant it replaces the bundled face. Two registered faces with the same family, weight and slant:
+  the first registered one wins.
 - Engine and painters follow one rule: a frame draws with exactly the fonts registered before it, so a
   frame before a registration keeps the fallback it had.
 - `--system-fonts` on `render`, `still` and `frames` adds the installed system fonts after the
