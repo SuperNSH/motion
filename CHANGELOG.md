@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: `render -o out.gif` writes an animated GIF. `nsh-media`: `Codec::Gif`, `Container::Gif`, `PixelFormat::Pal8`; `RenderSummary::audio_left_out`.
 - `nsh-render`: characters that neither a registered font nor Inter has (emoji, Chinese, Arabic) are drawn with the machine's fonts instead of boxes, with one warning.
 - `nsh-motion`: what an app logs (`console.log`, NSH's warnings such as an image path it cannot load) is printed on stderr.
 - `nsh-motion`: `--props @file.json` reads the props from a file; `still -o` refuses extensions other than `.png`, `.jpg` and `.jpeg`.

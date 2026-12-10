@@ -67,9 +67,9 @@ are refused unless `--force`.
 
 | flag | default | meaning |
 |---|---|---|
-| `-o, --out` | required | Output file; `.mp4`, `.mov` or `.webm` picks the container. |
+| `-o, --out` | required | Output file; `.mp4`, `.mov`, `.webm` or `.gif` picks the container. |
 | `--composition ID` | first | Which `<Composition>` to render. |
-| `--codec` | `h264` | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores`, `prores4444`, `vp9`. |
+| `--codec` | `h264` (`gif` for a `.gif`) | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores`, `prores4444`, `vp9`, `gif`. |
 | `--crf N` | codec default | Quality for x264/x265/VP9. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
@@ -428,6 +428,8 @@ includes the same three features, so CI downloads Skia instead of building it.
 - `--crf` has no effect with VideoToolbox (`h264`, `hevc` and `hevc-alpha` on macOS), which encodes at a fixed bitrate (12 Mbps
   unless `--bitrate` is given). `render` prints a note when that applies; use `--hardware software` for CRF, except for
   `hevc-alpha`, which has no software path and takes `--bitrate` only.
+- A GIF loops forever, has no sound, plays at most 50 fps and needs ffmpeg. `--scale 0.5` keeps it small: up to about 1 GB of
+  raw frames (130 at 1080p) share one palette, and a longer one gets a palette per frame, which makes a much larger file.
 - `--encoder native` has no VP9 on macOS or Windows, no ProRes outside macOS, no HEVC with alpha outside macOS or to `.mp4`, and no Opus audio clips on any platform. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
   (12 Mbit/s at CRF 18, halved for every 6 steps higher). On Linux x264, x265 and VP9 take the CRF, and hardware encoders
   use a default bit rate. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.
