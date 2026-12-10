@@ -193,7 +193,8 @@ let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progre
 
 - `RenderJob`: `entry`, `composition`, `output`, `codec`, `crf`, `bitrate`, `hardware`, `frames`,
   `concurrency`, `scale`, `props`, `frame_hashes`.
-- `RenderSummary`: `frames`, `painted`, `deduped`, `elapsed`, `fps`, `output`.
+- `RenderSummary`: `frames`, `painted`, `deduped`, `elapsed`, `fps`, `output`, `left_out` (native content and
+  style effects the video does not draw, with how often).
 - `StillJob` / `render_still`, `FramesJob` / `render_frames`, `compositions`.
 - `Driver` and `compile` are the lower-level pieces: one `LocalEngine` on a manual clock, stepped
   in order, returning the mount batches each frame. `Driver::set_props` overrides the composition's

@@ -18,7 +18,7 @@ use std::{
 };
 
 use nsh_core::{
-    Edges, MountBatch, Points, Size, TextEngine,
+    Edges, MountBatch, Point, Points, Size, TextEngine,
     animation::{Animator, Finished},
     platform::{ColorScheme, Locale, TimeZone},
     time::Clock,
@@ -363,6 +363,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         self.control.animations_finished(finished);
         self.settle_ready()
+    }
+
+    /// Reports a scroll view's offset and the scrolls applied to it: the engine answers `onScroll` and
+    /// mounts the list cells that come into view. Sent before the next step, in the order given.
+    pub fn report_scroll(&mut self, id: u32, offset: Point<Points>, applied: u32) {
+        self.control.scroll(id, offset, applied);
     }
 
     /// Moves the manual clock to `frame`'s time and runs what that makes due.

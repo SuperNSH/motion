@@ -25,7 +25,7 @@ use nsh_media::{
     ImageSequence, OrderedWriter, WRITER_STOPPED,
 };
 use nsh_render::{Painter, SkiaTextEngine};
-use nsh_scene::{DisplayItem, DisplayList, Scene};
+use nsh_scene::{DisplayItem, DisplayList, Scene, SceneStats};
 use serde_json::Value;
 
 use crate::{Driver, DriverOptions, Error, bundle::Bundle, bundle::compile, driver::CompositionMeta};
@@ -179,6 +179,8 @@ pub struct RenderSummary {
     /// Frames per second of wall time, not the composition's frame rate.
     pub fps: f64,
     pub output: PathBuf,
+    /// Native pieces and style effects the video does not draw, with how often: empty when it draws them all.
+    pub left_out: Vec<(String, u64)>,
 }
 
 /// Frame-stepping and painting progress, delivered on the caller's thread.
@@ -307,6 +309,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         elapsed,
         fps: f64::from(outcome.frames) / elapsed.as_secs_f64().max(f64::EPSILON),
         output: outcome.output,
+        left_out: outcome.left_out,
     })
 }
 
@@ -386,6 +389,21 @@ struct RunOutcome {
     frames: u32,
     width: u32,
     height: u32,
+    left_out: Vec<(String, u64)>,
+}
+
+/// What the scene left out that changes pixels: native content it cannot draw, and style effects it cannot express.
+fn left_out(stats: &SceneStats) -> Vec<(String, u64)> {
+    const NATIVE: [&str; 5] = ["Component", "NativeProps", "GpuView", "Shader", "ShaderTransition"];
+    let mut out: Vec<(String, u64)> = NATIVE
+        .iter()
+        .map(|kind| ((*kind).to_owned(), stats.ignored_count(kind)))
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    if stats.unsupported_effects > 0 {
+        out.push(("unsupported style effects".to_owned(), stats.unsupported_effects));
+    }
+    out
 }
 
 #[derive(Debug)]
@@ -679,6 +697,9 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 scene.apply(batch);
             }
             let finished = scene.tick(meta.time(frame));
+            for event in scene.take_scroll_events() {
+                driver.report_scroll(event.id, event.offset, event.applied);
+            }
             driver.report_finished(finished)?;
             if frame < range.start {
                 continue;
@@ -746,7 +767,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             )
         })?;
     }
-    Ok(RunOutcome { output, frames: range.count(), width, height })
+    Ok(RunOutcome { output, frames: range.count(), width, height, left_out: left_out(scene.stats()) })
 }
 
 fn paint(

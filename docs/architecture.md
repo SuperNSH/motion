@@ -67,6 +67,17 @@ index. A 20-frame static clip paints once and writes 20 frames.
 
 Dedupe only applies to video. PNG stills and sequences always paint, because each file must exist.
 
+## Layout animation, scrolling and inputs
+
+The scene applies the batch's `LayoutAnimation` to the frames, insertions and removals after it, within the
+batch only. A removed view stays in the tree and fades out (a `Live`); when it finishes, `Scene::tick`
+deletes it with its subtree. An id the core deletes is re-keyed, so the core may reuse it at once.
+
+A scroll view clips and offsets its children. An animated `ScrollTo` eases in and out over 300 ms of
+the scene's clock, stepped in `Scene::tick` like any other transition. After each tick the driver
+reports every changed offset to the engine (`Scene::take_scroll_events`, `Driver::report_scroll`), before
+the next frame settles, so `onScroll` and list culling see the frame the scene shows.
+
 ## Audio
 
 ffmpeg's inputs are fixed when it starts, so clips must be known before the first frame is encoded.

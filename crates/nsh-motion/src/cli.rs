@@ -301,6 +301,15 @@ fn dispatch(command: Cmd, cancel: &Cancel) -> Result<(), Error> {
     }
 }
 
+/// One line naming what a render left out, when it left anything out.
+fn report_left_out(left_out: &[(String, u64)]) {
+    if left_out.is_empty() {
+        return;
+    }
+    let parts: Vec<String> = left_out.iter().map(|(kind, count)| format!("{kind} x{count}")).collect();
+    say!("note: not drawn in the video: {}", parts.join(", "));
+}
+
 fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
     let props = parse_props(args.props.as_deref())?;
     // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there.
@@ -323,6 +332,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
     job.props = props;
     job.frame_hashes = args.frame_hashes;
     let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
+    report_left_out(&summary.left_out);
     out!(
         "{} - {} frames ({} painted, {} held) in {:.2}s ({:.1} fps)",
         summary.output.display(),
@@ -425,6 +435,7 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel) -> Result<(), Error> {
         job.hardware = Hardware::Auto;
         job.props = props.clone();
         let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
+        report_left_out(&summary.left_out);
         out!("preview: {} ({:.1} fps)", summary.output.display(), summary.fps);
         Ok(())
     };

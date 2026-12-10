@@ -285,6 +285,10 @@ impl Painter {
         }
         canvas.translate((item.origin.x, item.origin.y));
         canvas.scale((scale, scale));
+        if item.center_y {
+            let free = (item.size.height / scale - paragraph.height()).max(0.0);
+            canvas.translate((0.0, free / 2.0));
+        }
         if spec.no_wrap {
             let factor = align_fraction(spec.align, spec.rtl);
             if factor > 0.0 {

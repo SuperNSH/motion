@@ -42,7 +42,7 @@ use nsh_core::{
 };
 
 /// The version byte of the canonical hash encoding; bump it when the encoding changes.
-const HASH_VERSION: u32 = 4;
+const HASH_VERSION: u32 = 5;
 
 /// A straight (non-premultiplied) 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -494,6 +494,8 @@ pub struct TextItem {
     pub color: Option<Rgba>,
     /// Alpha multiplied into every run (and its shadow).
     pub opacity: f32,
+    /// Centers the block vertically in the item's height (a single input line). A layout places its own lines.
+    pub center_y: bool,
 }
 
 impl std::fmt::Debug for TextItem {
@@ -951,6 +953,7 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
                 None => h.bool(false),
             }
             h.f32(text.opacity);
+            h.bool(text.center_y);
             hash_attributed(h, &text.text);
         }
         DisplayItem::Image(image) => {
@@ -1643,6 +1646,7 @@ mod tests {
             text: Arc::new(AttributedText { text: text.to_owned(), ..Default::default() }),
             color: None,
             opacity: 1.0,
+            center_y: false,
         }));
         list
     }
@@ -1675,6 +1679,7 @@ mod tests {
                 text: Arc::new(AttributedText { text: "漢".to_owned(), locale, ..Default::default() }),
                 color: None,
                 opacity: 1.0,
+                center_y: false,
             }));
             list.hash()
         };
