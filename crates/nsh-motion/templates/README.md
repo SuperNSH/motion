@@ -21,8 +21,9 @@ nsh-motion preview video.tsx --video --watch            # half-scale MP4, re-ren
 nsh-motion compositions video.tsx                       # list the compositions
 ```
 
-`ffmpeg` and `ffprobe` must be on `PATH` (or set `FFMPEG` and
-`FFPROBE`); the preview needs a program that opens .mp4 files.
+`ffmpeg` and `ffprobe` are needed for `inspect`, `<Video>` clips, `--encoder ffmpeg` and Opus audio. They must be on
+`PATH`, or set `FFMPEG` and `FFPROBE`. Without ffmpeg, `render` uses the platform's native encoder when it has one for the
+codec. `preview --video` opens its MP4 with the system's default player.
 
 ## Edit
 

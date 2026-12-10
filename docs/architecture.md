@@ -39,7 +39,7 @@
 | caller | the progress callback | Receives an event per stepped frame and per written frame. |
 
 All handoffs are bounded channels, so a slow encoder back-pressures the painters and the engine
-instead of buffering a whole video in memory. `force`/`--concurrency` only changes how many painters
+instead of buffering a whole video in memory. `--concurrency` only changes how many painters
 exist; it never changes the frame content.
 
 ## Why one engine and N painters
@@ -209,8 +209,8 @@ is read from its source path, and any other path from the app's directory. The r
 | crate | role | depends on |
 |---|---|---|
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
-| `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, straight RGBA) and `Gpu` (shader programs, wgpu) | `nsh-core`, `nsh-scene`, `skia-safe`, `wgpu`, `pollster` |
-| `crates/nsh-media` | PNG stills, ffmpeg encoder subprocess, native encoders (AVFoundation on macOS, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), NV12/BT.709 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`, `symphonia`; on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
+| `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, straight RGBA) and `Gpu` (shader programs, wgpu) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
+| `crates/nsh-media` | PNG stills, ffmpeg encoder subprocess, native encoders (AVFoundation on macOS, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), NV12/BT.709 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`; `symphonia` on Windows and Linux (and in the tests on macOS); on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
 | `crates/nsh-motion` | TSX bundling, frame driver, render pipeline, CLI | all of the above, `nsh-engine`, `clap` |
 
 The authoring module lives in `tsx/` and is embedded into the binary (`include_str!`) and extracted
