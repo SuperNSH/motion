@@ -895,6 +895,85 @@ fn a_moving_box_blurs_across_its_shutter_and_keeps_its_light() {
     assert!((light - 400.0).abs() / 400.0 < 0.02, "linear light {light}");
 }
 
+fn columns_where(width: u32, pixels: &[u8], matches: impl Fn([u8; 4]) -> bool) -> (u32, u32) {
+    let columns: Vec<u32> = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, pixel)| matches(**pixel))
+        .map(|(index, _)| index as u32 % width)
+        .collect();
+    (*columns.iter().min().expect("some pixels match"), *columns.iter().max().expect("some pixels match"))
+}
+
+fn painted_columns(width: u32, pixels: &[u8]) -> Vec<bool> {
+    let mut columns = vec![false; width as usize];
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        if (pixel[0] | pixel[1] | pixel[2]) != 0 {
+            columns[index % width as usize] = true;
+        }
+    }
+    columns
+}
+
+fn word_columns(columns: &[bool]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut start = None;
+    for (x, &lit) in columns.iter().enumerate() {
+        match (lit, start) {
+            (true, None) => start = Some(x),
+            (false, Some(from)) => {
+                runs.push((from, x - 1));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(from) = start {
+        runs.push((from, columns.len() - 1));
+    }
+    runs
+}
+
+fn region_pixels(width: u32, pixels: &[u8], (left, right): (usize, usize)) -> Vec<[u8; 4]> {
+    pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| (left..=right).contains(&(index % width as usize)))
+        .map(|(_, pixel)| *pixel)
+        .collect()
+}
+
+#[test]
+fn the_active_caption_word_takes_its_colour_without_moving_the_row() {
+    let (width, _, first) = still("captions.tsx", "captions", 15, None);
+    let (_, _, second) = still("captions.tsx", "captions", 45, None);
+    let words = word_columns(&painted_columns(width, &first));
+    assert_eq!(words.len(), 2, "ONE and TWO are two runs of columns: {words:?}");
+    assert_eq!(words, word_columns(&painted_columns(width, &second)), "the words keep their columns");
+    let (one, two) = (words[0], words[1]);
+    let mask = |pixels: &[u8], region: (usize, usize)| -> Vec<bool> {
+        region_pixels(width, pixels, region).iter().map(|pixel| (pixel[0] | pixel[1] | pixel[2]) != 0).collect()
+    };
+    assert_eq!(mask(&first, one), mask(&second, one), "ONE paints the same pixels when it is inactive");
+    assert_eq!(mask(&first, two), mask(&second, two), "TWO paints the same pixels when it is inactive");
+    let red = |pixel: &[u8; 4]| pixel[0] > 200 && pixel[1] < 60 && pixel[2] < 60;
+    let reds = |pixels: &[u8], region: (usize, usize)| region_pixels(width, pixels, region).iter().any(red);
+    assert!(reds(&first, one) && !reds(&first, two), "ONE is the active word at frame 15");
+    assert!(!reds(&second, one) && reds(&second, two), "TWO is the active word at frame 45");
+}
+
+#[test]
+fn captions_show_white_words_with_the_yellow_active_word_by_default() {
+    let (width, _, pixels) = still("captions.tsx", "captions-default", 15, None);
+    let yellow = columns_where(width, &pixels, |pixel| pixel[0] > 200 && pixel[1] > 170 && pixel[2] < 90);
+    let white = columns_where(width, &pixels, |pixel| pixel[..3].iter().all(|&channel| channel > 240));
+    assert!(yellow.1 < white.0, "the active word is yellow and left of the white one: {yellow:?} and {white:?}");
+}
+
 #[test]
 fn a_blurred_render_is_identical_for_any_painter_count() {
     let dir = scratch("blur-painters");
