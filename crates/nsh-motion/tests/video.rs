@@ -492,7 +492,7 @@ fn sound_at_another_rate_or_in_a_loop_needs_muted() {
 }
 
 #[test]
-fn a_render_cancelled_in_a_long_video_ends_within_five_seconds_and_leaves_no_decoder() {
+fn a_render_cancelled_in_a_long_video_ends_within_two_seconds_and_leaves_no_decoder() {
     if !have_ffmpeg() {
         return;
     }
@@ -508,9 +508,9 @@ fn a_render_cancelled_in_a_long_video_ends_within_five_seconds_and_leaves_no_dec
     let cancelled_at = Instant::now();
     cancel.cancel();
     let result = worker.join().expect("the render thread ends");
-    // The cancel clock kills a decoder blocked in a read 5 s after the cancel; the render ends with it.
+    // The cancel clock kills a decoder blocked in a read at once; the render ends with it.
     assert!(
-        cancelled_at.elapsed() < Duration::from_millis(6500),
+        cancelled_at.elapsed() < Duration::from_secs(2),
         "the cancelled render ended {:?} after the cancel",
         cancelled_at.elapsed()
     );

@@ -79,13 +79,13 @@ impl VideoFrames {
         self.decoders.end_pass();
     }
 
-    /// Resolves `image` if it is a carrier: its frame, and a key that names that frame. One that cannot be seen (no
-    /// opacity, or an empty box) gets a transparent pixel instead, and its clip is not read.
+    /// Resolves `image` if it is a carrier: its frame, and a key that names that frame. A carrier with an empty box
+    /// cannot be seen: it gets a transparent pixel instead, and its clip is not read.
     fn resolve_image(&mut self, image: &mut ImageItem) -> Result<(), Error> {
         let Some(carrier) = image.key.strip_prefix(CARRIER).map(str::to_owned) else {
             return Ok(());
         };
-        if image.opacity <= 0.0 || image.rect.width <= 0.0 || image.rect.height <= 0.0 {
+        if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
             image.key = Arc::from("nsh-motion-video:unseen");
             image.pixels =
                 Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]), premultiplied: false }));
@@ -214,11 +214,11 @@ mod tests {
         })
     }
 
-    /// The carrier of `name` at `micros`, in a 64 x 48 list, with the given opacity.
-    fn carrier_item_with(name: &str, micros: u64, opacity: f32) -> DisplayItem {
+    /// The carrier of `name` at `micros`, with an empty box: nothing of it can be seen.
+    fn carrier_item_empty(name: &str, micros: u64) -> DisplayItem {
         let mut item = carrier_item(name, micros);
         if let DisplayItem::Image(image) = &mut item {
-            image.opacity = opacity;
+            image.rect = Rect::new(0.0, 0.0, 0.0, 48.0);
         }
         item
     }
@@ -273,7 +273,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
         // The clip does not exist: only a visible item may open it.
-        list.push(carrier_item_with("missing.mov", 0, 0.0));
+        list.push(carrier_item_empty("missing.mov", 0));
         let mut videos =
             VideoFrames::new(AssetResolver::new(dir.path(), &[]).expect("a resolver"), DecoderKill::default());
         videos.resolve(&mut list).expect("an invisible item is not an error");
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!((pixels.width, pixels.height, pixels.rgba.as_slice()), (1, 1, &[0u8, 0, 0, 0][..]));
 
         let mut visible = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
-        visible.push(carrier_item_with("missing.mov", 0, 1.0));
+        visible.push(carrier_item("missing.mov", 0));
         assert!(videos.resolve(&mut visible).is_err(), "a visible item of a missing clip is an error");
     }
 }

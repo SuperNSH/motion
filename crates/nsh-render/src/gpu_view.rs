@@ -5,7 +5,7 @@
 use std::{
     collections::BTreeMap,
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex, PoisonError, mpsc},
+    sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
     time::Duration,
 };
 
@@ -30,8 +30,8 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 /// The GPU views of a render: each one's renderer, and the frame it shows. Owned by one thread, as the device is.
 #[derive(Default)]
 pub struct GpuViews {
-    /// Opened by the first draw that needs it, and only then; `Err` says why no device opened.
-    device: Option<Result<Device, String>>,
+    /// The device the views draw with: shared with every `GpuViews` made from the same [`ViewsDevice`].
+    device: Arc<ViewsDevice>,
     views: BTreeMap<u32, RenderView>,
 }
 
@@ -40,6 +40,18 @@ struct Device {
     device: wgpu::Device,
     queue: wgpu::Queue,
     uncaptured: Arc<Mutex<Option<String>>>,
+}
+
+/// The device GPU views draw with, opened by the first draw that needs it and kept open. An engine that starts again
+/// makes new renderers on it, not a new device. Its `Err` says why no device opened.
+#[derive(Default)]
+pub struct ViewsDevice(OnceLock<Result<Device, String>>);
+
+impl ViewsDevice {
+    /// A device that opens with the first draw.
+    pub fn lazy() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
 }
 
 /// A view's renderer and its frame.
@@ -66,9 +78,14 @@ impl RenderView {
 }
 
 impl GpuViews {
-    /// No views yet, and no device.
+    /// No views yet, and a device of their own.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_device(ViewsDevice::lazy())
+    }
+
+    /// No views yet, drawing on `device`.
+    pub fn with_device(device: Arc<ViewsDevice>) -> Self {
+        Self { device, views: BTreeMap::new() }
     }
 
     /// Applies a scene change. `now` is the composition time in seconds: a new renderer's frame times count from it.
@@ -129,7 +146,7 @@ impl GpuViews {
         if !view.dirty && !view.renderer.animating() {
             return Ok(Vec::new());
         }
-        let device = match self.device.get_or_insert_with(open_views_device) {
+        let device = match self.device.0.get_or_init(open_views_device) {
             Ok(device) => device,
             Err(message) => return Err(RenderError::GpuView { id, message: message.clone() }),
         };
@@ -197,7 +214,7 @@ impl GpuViews {
             return Ok(None);
         };
         if let Some(texture) = view.drawn.take() {
-            let device = match self.device.as_ref() {
+            let device = match self.device.0.get() {
                 Some(Ok(device)) => device,
                 _ => return Err(RenderError::GpuView { id, message: "the frame was drawn with no device".to_owned() }),
             };
