@@ -34,9 +34,9 @@ const ENTITIES: Record<string, string> = {
   amp: "&",
   lt: "<",
   gt: ">",
-  nbsp: " ",
-  lrm: "‎",
-  rlm: "‏",
+  nbsp: "\u00a0",
+  lrm: "\u200e",
+  rlm: "\u200f",
   quot: '"',
   apos: "'",
 };
@@ -44,8 +44,8 @@ const VTT_HEADER = /^WEBVTT([ \t].*)?$/;
 const VTT_NOT_CUE = /^(NOTE|STYLE|REGION)([ \t]|$)/;
 const DIGITS_ONLY = /^\s*\d+\s*$/;
 const SENTENCE_END = /[.!?…。！？]["'”’)\]]*$/;
-const RIGHT_TO_LEFT = /[֐-ࣿיִ-﷿ﹰ-ﻼ]/;
-const DIGIT = /[0-9٠-٩۰-۹]/;
+const RIGHT_TO_LEFT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/;
+const DIGIT = /[0-9\u0660-\u0669\u06f0-\u06f9]/;
 const LETTER = /\p{L}/u;
 
 const ACTIVE_STYLE: ViewStyle = { color: "#facc15" };
@@ -56,13 +56,7 @@ const ROW: ViewStyle = {
   flexWrap: "wrap",
   justifyContent: "center",
   alignItems: "center",
-  columnGap: 16,
-  rowGap: 8,
 };
-
-const ROW_LTR: ViewStyle = { ...ROW, direction: "ltr" };
-
-const ROW_RTL: ViewStyle = { ...ROW, direction: "rtl" };
 
 export function parseSrt(text: string): CaptionWord[] {
   return wordsOfCues(cuesOf(blocksOf(text), "parseSrt"), "parseSrt");
@@ -162,6 +156,9 @@ export function Captions(props: CaptionsProps) {
     ...props.wordStyle,
   };
   const activeWordStyle: ViewStyle = { ...wordStyle, ...ACTIVE_STYLE, ...props.activeStyle };
+  const row: ViewStyle = { ...ROW, columnGap: scaled(20), rowGap: scaled(8) };
+  const leftToRightRow: ViewStyle = { ...row, direction: "ltr" };
+  const rightToLeftRow: ViewStyle = { ...row, direction: "rtl" };
   const pageStyle: ViewStyle = {
     position: "absolute",
     left: 0,
@@ -177,7 +174,7 @@ export function Captions(props: CaptionsProps) {
   };
   return (
     <View style={pageStyle}>
-      <View style={rightToLeft() ? ROW_RTL : ROW_LTR}>
+      <View style={rightToLeft() ? rightToLeftRow : leftToRightRow}>
         <Each of={shown()?.words ?? []} key="index">
           {(word, index) => <Text style={index() === active() ? activeWordStyle : wordStyle}>{word().text}</Text>}
         </Each>
@@ -190,7 +187,7 @@ function blocksOf(text: string): Block[] {
   const blocks: Block[] = [];
   let inBlock = false;
   text
-    .replace(/^﻿/, "")
+    .replace(/^\ufeff/, "")
     .split(/\r\n|\r|\n/)
     .forEach((content, index) => {
       if (content.trim() === "") {

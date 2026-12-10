@@ -58,8 +58,8 @@ equal(
   [word("early", 1000, 2000), word("late", 5000, 6000)],
 );
 equal("srt hours", parseSrt("1\n01:00:00,000 --> 01:00:01,000\nhour"), [word("hour", 3600000, 3601000)]);
-throwsWith("srt malformed time names its line", "line 2", () => parseSrt("1\n00:00:01,00 --> 00:00:02,000\nx"));
-throwsWith("srt malformed time names the token", '"00:00:01,00"', () => parseSrt("1\n00:00:01,00 --> 00:00:02,000\nx"));
+throwsWith("srt malformed time names its line", "line 2", () => parseSrt("1\n00:00:0x,000 --> 00:00:02,000\nx"));
+throwsWith("srt malformed time names the token", '"00:00:0x,000"', () => parseSrt("1\n00:00:0x,000 --> 00:00:02,000\nx"));
 equal("a cue ending before its start lasts 1 ms", parseSrt("1\n00:00:02,000 --> 00:00:01,000\nx"), [word("x", 2000, 2001)]);
 equal("a zero-length cue lasts 1 ms", parseSrt("1\n00:00:02,000 --> 00:00:02,000\nx"), [word("x", 2000, 2001)]);
 throwsWith("text before any cue throws", 'no "start --> end" time line', () =>

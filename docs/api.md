@@ -263,6 +263,27 @@ const items = [
 <Sequence>{transitionSeries(items)}</Sequence>; // the composition's durationInFrames is transitionSeriesDuration(items)
 ```
 
+## Captions
+
+```tsx
+import { Captions, parseSrt } from "nsh-motion";
+
+const words = parseSrt(`1
+00:00:00,500 --> 00:00:02,000
+Every word lights up`);
+
+<Captions words={words} maxWords={4} activeStyle={{ color: "#f472b6" }} />;
+```
+
+- `parseSrt(text)` and `parseVtt(text)` read subtitles into words, `{ text, startMs, endMs }`. A cue's time is shared out
+  by the length of its words; inline WebVTT times (`<00:00:01.500>`) are exact. A subtitle file cannot be imported, so
+  paste its text or pass words with `--props @words.json`.
+- `captionPages(words, { maxWords, maxGapMs })` groups words into pages (4 words and 600 ms unless given).
+- `<Captions>` takes `words`, `maxWords`, `maxGapMs`, `offsetMs` (positive shows the captions later), `style`, `wordStyle`
+  and `activeStyle`. It sits at the bottom, white with the spoken word in yellow, 64 points tall when the shorter side is
+  1080, and counts time from its `<Sequence>`. Arabic and Hebrew pages run right to left. A cue in a script without
+  spaces, such as Chinese, is one word.
+
 ## Shaders
 
 A WGSL program draws a view's box, filters its children, or changes between two pictures. The components come from

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: `<Captions>`, `captionPages`, `parseSrt` and `parseVtt`: captions that highlight each word as it is spoken.
+- `install.sh`, `install.ps1` and a release workflow for prebuilt programs. The release binary is stripped of symbols.
 - `nsh-motion`: `render -o out.gif` writes an animated GIF. `nsh-media`: `Codec::Gif`, `Container::Gif`, `PixelFormat::Pal8`; `RenderSummary::audio_left_out`.
 - `nsh-render`: characters that neither a registered font nor Inter has (emoji, Chinese, Arabic) are drawn with the machine's fonts instead of boxes, with one warning.
 - `nsh-motion`: what an app logs (`console.log`, NSH's warnings such as an image path it cannot load) is printed on stderr.

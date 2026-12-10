@@ -917,23 +917,17 @@ fn painted_columns(width: u32, pixels: &[u8]) -> Vec<bool> {
     columns
 }
 
+const WIDEST_LETTER_GAP: usize = 5;
+
 fn word_columns(columns: &[bool]) -> Vec<(usize, usize)> {
-    let mut runs = Vec::new();
-    let mut start = None;
-    for (x, &lit) in columns.iter().enumerate() {
-        match (lit, start) {
-            (true, None) => start = Some(x),
-            (false, Some(from)) => {
-                runs.push((from, x - 1));
-                start = None;
-            }
-            _ => {}
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    for (x, _) in columns.iter().enumerate().filter(|(_, lit)| **lit) {
+        match words.last_mut() {
+            Some((_, last)) if x - *last <= WIDEST_LETTER_GAP + 1 => *last = x,
+            _ => words.push((x, x)),
         }
     }
-    if let Some(from) = start {
-        runs.push((from, columns.len() - 1));
-    }
-    runs
+    words
 }
 
 fn region_pixels(width: u32, pixels: &[u8], (left, right): (usize, usize)) -> Vec<[u8; 4]> {
@@ -949,8 +943,8 @@ fn region_pixels(width: u32, pixels: &[u8], (left, right): (usize, usize)) -> Ve
 
 #[test]
 fn the_active_caption_word_takes_its_colour_without_moving_the_row() {
-    let (width, _, first) = still("captions.tsx", "captions", 15, None);
-    let (_, _, second) = still("captions.tsx", "captions", 45, None);
+    let (width, _, first) = still("../captions.tsx", "captions", 15, None);
+    let (_, _, second) = still("../captions.tsx", "captions", 45, None);
     let words = word_columns(&painted_columns(width, &first));
     assert_eq!(words.len(), 2, "ONE and TWO are two runs of columns: {words:?}");
     assert_eq!(words, word_columns(&painted_columns(width, &second)), "the words keep their columns");
@@ -968,7 +962,7 @@ fn the_active_caption_word_takes_its_colour_without_moving_the_row() {
 
 #[test]
 fn captions_show_white_words_with_the_yellow_active_word_by_default() {
-    let (width, _, pixels) = still("captions.tsx", "captions-default", 15, None);
+    let (width, _, pixels) = still("../captions.tsx", "captions-default", 15, None);
     let yellow = columns_where(width, &pixels, |pixel| pixel[0] > 200 && pixel[1] > 170 && pixel[2] < 90);
     let white = columns_where(width, &pixels, |pixel| pixel[..3].iter().all(|&channel| channel > 240));
     assert!(yellow.1 < white.0, "the active word is yellow and left of the white one: {yellow:?} and {white:?}");

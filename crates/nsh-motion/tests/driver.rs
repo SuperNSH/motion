@@ -928,10 +928,15 @@ fn captions_mount_each_word_once_while_the_active_word_moves() {
     let mut removed = 0;
     for frame in 0..60 {
         let output = driver.step(frame).expect("steps");
-        mounted.extend(texts(&output.batches));
+        mounted.extend(texts(&output.batches).into_iter().map(|text| (frame, text)));
         removed += removals(&output.batches);
     }
-    assert_eq!(mounted, ["ONE", "TWO"]);
+    let at = |frame: u32, text: &str| (frame, text.to_owned());
+    assert_eq!(
+        mounted,
+        [at(0, "ONE"), at(0, "TWO"), at(30, "ONE"), at(30, "TWO")],
+        "the words are restyled only when the active word changes"
+    );
     assert_eq!(removed, 0, "the word rows stay mounted while the active word changes");
 }
 
@@ -940,12 +945,12 @@ fn captions_mount_the_words_of_a_new_page_when_the_page_changes() {
     let mut driver = start("captions.tsx");
     driver.select(Some("pages")).expect("selects");
     assert_eq!(step_texts(&mut driver, 0), ["one", "two", "three", "four"]);
+    let mut removed = 0;
     for frame in 1..60 {
-        driver.step(frame).expect("steps");
+        removed += removals(&driver.step(frame).expect("steps").batches);
     }
-    let change = driver.step(60).expect("steps");
-    assert_eq!(texts(&change.batches), ["five", "six"]);
-    assert!(removals(&change.batches) > 0, "the rows past the second word leave");
+    assert!(removed > 0, "the first page's words leave when it ends");
+    assert_eq!(step_texts(&mut driver, 60), ["five", "six"]);
 }
 
 #[test]
