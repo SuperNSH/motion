@@ -36,12 +36,12 @@
 use std::sync::Arc;
 
 use nsh_core::{
-    AttributedText, Color, DecorationStyle, EllipsizeMode, FontSmoothing, ResolvedTextStyle, TextAlign, TextDecoration,
-    TextLayout, TextShadow, TextTransform,
+    AttributedText, BlendMode, Color, DecorationStyle, EllipsizeMode, FontSmoothing, ResolvedTextStyle, TextAlign,
+    TextDecoration, TextLayout, TextShadow, TextTransform,
 };
 
 /// The version byte of the canonical hash encoding; bump it when the encoding changes.
-const HASH_VERSION: u32 = 2;
+const HASH_VERSION: u32 = 3;
 
 /// A straight (non-premultiplied) 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -308,6 +308,9 @@ pub struct LinearGradient {
     pub end: Point,
     /// At least two stops, by increasing offset.
     pub stops: Vec<GradientStop>,
+    /// The offsets of the first and last stop of a repeating gradient: the painter repeats the stops
+    /// between them along the line. `None` when it does not repeat.
+    pub repeat: Option<(f32, f32)>,
 }
 
 /// A radial gradient: an ellipse of `radius_x` × `radius_y` around `center`.
@@ -321,6 +324,9 @@ pub struct RadialGradient {
     pub radius_y: f32,
     /// At least two stops, by increasing offset.
     pub stops: Vec<GradientStop>,
+    /// The first and last stop offsets of a repeating gradient, in units of `radius_x`; `None` when it
+    /// does not repeat.
+    pub repeat: Option<(f32, f32)>,
 }
 
 /// A conic gradient around `center`, starting at `start_angle` radians clockwise from up.
@@ -332,6 +338,9 @@ pub struct ConicGradient {
     pub start_angle: f32,
     /// At least two stops, by increasing offset (a fraction of a full turn).
     pub stops: Vec<GradientStop>,
+    /// The first and last stop offsets (fractions of a turn) of a repeating gradient; `None` when it
+    /// does not repeat.
+    pub repeat: Option<(f32, f32)>,
 }
 
 /// What fills a shape.
@@ -545,6 +554,63 @@ impl std::fmt::Debug for ImageItem {
     }
 }
 
+/// One filter of a layer, in device pixels (the CSS filter functions the display list can express).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LayerFilter {
+    /// A Gaussian blur with standard deviation `sigma`.
+    Blur {
+        /// Standard deviation.
+        sigma: f32,
+    },
+    /// A shadow of the layer's content (CSS `drop-shadow`), its blur a standard deviation of `sigma`.
+    DropShadow {
+        /// Horizontal offset.
+        offset_x: f32,
+        /// Vertical offset.
+        offset_y: f32,
+        /// Standard deviation of the shadow's blur.
+        sigma: f32,
+        /// Color.
+        color: Rgba,
+    },
+    /// A 4×5 color matrix, row major, applied to unpremultiplied colors in 0..1 (the fifth column is
+    /// the offsets).
+    ColorMatrix([f32; 20]),
+}
+
+/// How a layer is composited onto what is below it when it is restored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerBlend {
+    /// A CSS blend mode (`mix-blend-mode`).
+    Css(BlendMode),
+    /// Keeps what is below only where the layer is opaque: a mask.
+    DestinationIn,
+}
+
+/// One segment of a path in device pixels; the same segments as `nsh_core::shape::Segment`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClipSegment {
+    /// Starts a contour at a point.
+    Move(Point),
+    /// A straight line to a point.
+    Line(Point),
+    /// A cubic Bézier: two control points, then the end point.
+    Cubic([Point; 3]),
+    /// Closes the contour.
+    Close,
+}
+
+/// A path of segments in device pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipShape {
+    /// The segments, in order.
+    pub segments: Vec<ClipSegment>,
+    /// Fills by the even-odd rule instead of the nonzero one.
+    pub even_odd: bool,
+    /// Antialiases the clip's edge.
+    pub anti_alias: bool,
+}
+
 /// One painter instruction. Coordinates are device pixels in the current space.
 #[derive(Clone, Debug)]
 pub enum DisplayItem {
@@ -575,10 +641,10 @@ pub enum DisplayItem {
         /// Layer opacity.
         alpha: f32,
     },
-    /// Push a layer whose contents are blurred by a Gaussian of `sigma`; pair with `Restore`.
-    SaveLayerBlur {
-        /// Standard deviation in device pixels.
-        sigma: f32,
+    /// Push a layer whose contents are filtered by `filters`, in order; pair with `Restore`.
+    SaveLayerFilter {
+        /// The filters, the first applied first.
+        filters: Vec<LayerFilter>,
     },
     /// Fill a rectangle.
     FillRect {
@@ -611,6 +677,33 @@ pub enum DisplayItem {
     Text(TextItem),
     /// Draw an image.
     Image(ImageItem),
+    /// Push a layer composited with `blend` at `alpha` (0..=1); pair with `Restore`.
+    SaveLayerBlend {
+        /// Layer opacity.
+        alpha: f32,
+        /// How the layer is composited when restored.
+        blend: LayerBlend,
+    },
+    /// Pushes a layer initialised with what is painted behind it, filtered by `filters` (CSS
+    /// `backdrop-filter`), and composited at `alpha`; pair with `Restore`. The enclosing items clip it.
+    BackdropFilter {
+        /// The filters, the first applied first.
+        filters: Vec<LayerFilter>,
+        /// Opacity of the filtered backdrop over the unfiltered one.
+        alpha: f32,
+    },
+    /// Intersects the clip with a path (CSS `clip-path`); the enclosing `Restore` ends it.
+    ClipPath {
+        /// The path.
+        shape: ClipShape,
+    },
+    /// Fills a path.
+    FillPath {
+        /// The path.
+        shape: ClipShape,
+        /// Its fill.
+        paint: Paint,
+    },
 }
 
 /// One frame's worth of drawing.
@@ -776,9 +869,9 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             h.u8(7);
             h.f32(*alpha);
         }
-        DisplayItem::SaveLayerBlur { sigma } => {
+        DisplayItem::SaveLayerFilter { filters } => {
             h.u8(8);
-            h.f32(*sigma);
+            hash_filters(h, filters);
         }
         DisplayItem::FillRect { rect, paint } => {
             h.u8(9);
@@ -864,6 +957,25 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             }
             h.f32(image.blur);
         }
+        DisplayItem::SaveLayerBlend { alpha, blend } => {
+            h.u8(15);
+            h.f32(*alpha);
+            hash_blend(h, *blend);
+        }
+        DisplayItem::BackdropFilter { filters, alpha } => {
+            h.u8(16);
+            hash_filters(h, filters);
+            h.f32(*alpha);
+        }
+        DisplayItem::ClipPath { shape } => {
+            h.u8(17);
+            hash_clip_shape(h, shape);
+        }
+        DisplayItem::FillPath { shape, paint } => {
+            h.u8(18);
+            hash_clip_shape(h, shape);
+            hash_paint(h, paint);
+        }
     }
 }
 
@@ -892,6 +1004,7 @@ fn hash_paint(h: &mut HashWriter, paint: &Paint) {
             h.point(gradient.start);
             h.point(gradient.end);
             hash_stops(h, &gradient.stops);
+            hash_repeat(h, gradient.repeat);
         }
         Paint::Radial(gradient) => {
             h.u8(3);
@@ -899,14 +1012,87 @@ fn hash_paint(h: &mut HashWriter, paint: &Paint) {
             h.f32(gradient.radius_x);
             h.f32(gradient.radius_y);
             hash_stops(h, &gradient.stops);
+            hash_repeat(h, gradient.repeat);
         }
         Paint::Conic(gradient) => {
             h.u8(4);
             h.point(gradient.center);
             h.f32(gradient.start_angle);
             hash_stops(h, &gradient.stops);
+            hash_repeat(h, gradient.repeat);
         }
     }
+}
+
+fn hash_repeat(h: &mut HashWriter, repeat: Option<(f32, f32)>) {
+    match repeat {
+        Some((first, last)) => {
+            h.bool(true);
+            h.f32(first);
+            h.f32(last);
+        }
+        None => h.bool(false),
+    }
+}
+
+fn hash_filters(h: &mut HashWriter, filters: &[LayerFilter]) {
+    h.u32(filters.len() as u32);
+    for filter in filters {
+        match *filter {
+            LayerFilter::Blur { sigma } => {
+                h.u8(1);
+                h.f32(sigma);
+            }
+            LayerFilter::DropShadow { offset_x, offset_y, sigma, color } => {
+                h.u8(2);
+                h.f32(offset_x);
+                h.f32(offset_y);
+                h.f32(sigma);
+                h.rgba(color);
+            }
+            LayerFilter::ColorMatrix(matrix) => {
+                h.u8(3);
+                for entry in matrix {
+                    h.f32(entry);
+                }
+            }
+        }
+    }
+}
+
+fn hash_blend(h: &mut HashWriter, blend: LayerBlend) {
+    match blend {
+        LayerBlend::Css(mode) => {
+            h.u8(1);
+            h.str(mode.name());
+        }
+        LayerBlend::DestinationIn => h.u8(2),
+    }
+}
+
+fn hash_clip_shape(h: &mut HashWriter, shape: &ClipShape) {
+    h.u32(shape.segments.len() as u32);
+    for segment in &shape.segments {
+        match *segment {
+            ClipSegment::Move(p) => {
+                h.u8(1);
+                h.point(p);
+            }
+            ClipSegment::Line(p) => {
+                h.u8(2);
+                h.point(p);
+            }
+            ClipSegment::Cubic(points) => {
+                h.u8(3);
+                for p in points {
+                    h.point(p);
+                }
+            }
+            ClipSegment::Close => h.u8(4),
+        }
+    }
+    h.bool(shape.even_odd);
+    h.bool(shape.anti_alias);
 }
 
 fn hash_stops(h: &mut HashWriter, stops: &[GradientStop]) {
@@ -1153,6 +1339,75 @@ mod tests {
         let mut m = Matrix::IDENTITY.0;
         m[11] = -0.001;
         assert!(Matrix(m).affine().is_none());
+    }
+
+    fn one_item(item: DisplayItem) -> DisplayList {
+        let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+        list.push(item);
+        list
+    }
+
+    #[test]
+    fn layer_items_hash_their_values() {
+        let filter = |f: LayerFilter| one_item(DisplayItem::SaveLayerFilter { filters: vec![f] }).hash();
+        assert_ne!(filter(LayerFilter::Blur { sigma: 1.0 }), filter(LayerFilter::Blur { sigma: 2.0 }));
+        assert_ne!(filter(LayerFilter::Blur { sigma: 1.0 }), filter(LayerFilter::ColorMatrix([0.0; 20])));
+        let shadow = |color| filter(LayerFilter::DropShadow { offset_x: 1.0, offset_y: 0.0, sigma: 1.0, color });
+        assert_ne!(shadow(Rgba::BLACK), shadow(Rgba::WHITE));
+        let mut matrix = [0.0; 20];
+        matrix[18] = 1.0;
+        let mut other = matrix;
+        other[4] = 0.5;
+        assert_ne!(filter(LayerFilter::ColorMatrix(matrix)), filter(LayerFilter::ColorMatrix(other)));
+
+        let blend = |blend| one_item(DisplayItem::SaveLayerBlend { alpha: 1.0, blend }).hash();
+        assert_ne!(blend(LayerBlend::Css(BlendMode::Multiply)), blend(LayerBlend::Css(BlendMode::Screen)));
+        assert_ne!(blend(LayerBlend::DestinationIn), blend(LayerBlend::Css(BlendMode::Normal)));
+        let faded = DisplayItem::SaveLayerBlend { alpha: 0.5, blend: LayerBlend::Css(BlendMode::Normal) };
+        assert_ne!(blend(LayerBlend::Css(BlendMode::Normal)), one_item(faded).hash());
+    }
+
+    #[test]
+    fn backdrop_clip_and_path_items_hash_their_values() {
+        let backdrop = |sigma, alpha| {
+            one_item(DisplayItem::BackdropFilter { filters: vec![LayerFilter::Blur { sigma }], alpha }).hash()
+        };
+        assert_ne!(backdrop(1.0, 1.0), backdrop(2.0, 1.0));
+        assert_ne!(backdrop(1.0, 1.0), backdrop(1.0, 0.5));
+
+        let shape = |x: f32, even_odd: bool| ClipShape {
+            segments: vec![
+                ClipSegment::Move(Point::new(x, 0.0)),
+                ClipSegment::Line(Point::new(5.0, 5.0)),
+                ClipSegment::Close,
+            ],
+            even_odd,
+            anti_alias: true,
+        };
+        let clip = |shape| one_item(DisplayItem::ClipPath { shape }).hash();
+        assert_ne!(clip(shape(0.0, false)), clip(shape(1.0, false)));
+        assert_ne!(clip(shape(0.0, false)), clip(shape(0.0, true)));
+        let fill =
+            |color| one_item(DisplayItem::FillPath { shape: shape(0.0, false), paint: Paint::solid(color) }).hash();
+        assert_ne!(fill(Rgba::BLACK), fill(Rgba::WHITE));
+    }
+
+    #[test]
+    fn repeating_gradients_hash_their_span() {
+        let linear = |repeat| {
+            one_item(DisplayItem::FillRect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                paint: Paint::Linear(LinearGradient {
+                    start: Point::new(0.0, 0.0),
+                    end: Point::new(10.0, 0.0),
+                    stops: vec![GradientStop::new(0.0, Rgba::BLACK), GradientStop::new(1.0, Rgba::WHITE)],
+                    repeat,
+                }),
+            })
+            .hash()
+        };
+        assert_ne!(linear(None), linear(Some((0.0, 0.5))));
+        assert_ne!(linear(Some((0.0, 0.5))), linear(Some((0.0, 0.25))));
     }
 
     #[test]
