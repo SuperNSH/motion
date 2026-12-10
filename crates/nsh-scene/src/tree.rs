@@ -1,13 +1,13 @@
 //! The retained tree: mount items in, a display list out.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use nsh_core::{
     AttributedText, BackdropMaterial, BlendMode, BorderStyle as CoreBorderStyle, Borders, Bounds, ClipInset, ColorStop,
     Command, EdgeInsets, Filter, GlassEffect, Gradient, GradientKind, GradientSize, ImageOptions, ImageSource,
-    InputConfig, LayoutAnimation, LayoutCurve, LayoutTransition, MountBatch, MountItem, Point, Points, PositionAxis,
-    ROOT_ID, ResizeMode, ResolvedTextStyle, Size, StickyCell, TextLayout, TextSpan, TransformKind, ViewKind, ViewStyle,
+    InputConfig, LayoutAnimation, LayoutTransition, MountBatch, MountItem, Point, Points, PositionAxis, ROOT_ID,
+    ResizeMode, ResolvedTextStyle, Size, StickyCell, TextLayout, TextSpan, TransformKind, ViewKind, ViewStyle,
     animation::{AnimValues, AnimationValue, Animator, Finished},
     canvas::Drawing,
     geometry::{Corners, DefiniteLength, REM_SIZE},
@@ -24,7 +24,7 @@ use crate::display::{
 /// Ids of nodes that left the tree start here, above the ids the core hands out: a reused id never meets a leaving node.
 const FIRST_PRIVATE_ID: u32 = u32::MAX / 2 + 1;
 
-/// How long a `ScrollTo` with `animated` takes, in milliseconds, on the layout ease-in-out.
+/// How long a `ScrollTo` with `animated` takes, in milliseconds: the core's ease out over this.
 const SCROLL_ANIMATION_MS: f32 = 300.0;
 
 /// Counters a [`Scene`] keeps for debugging: how much it applied and what it left out.
@@ -44,6 +44,8 @@ pub struct SceneStats {
     /// Styles with something the display list cannot express yet, counted once per style: the
     /// `plus-darker` blend mode (no Skia blend mode) and the native materials.
     pub unsupported_effects: u64,
+    /// The distinct views left out, by kind: native pieces, navigation headers and unsupported style effects.
+    views: BTreeMap<&'static str, BTreeSet<u32>>,
 }
 
 impl SceneStats {
@@ -55,6 +57,17 @@ impl SceneStats {
     /// How many items of `variant` were left out.
     pub fn ignored_count(&self, variant: &str) -> u64 {
         self.ignored.get(variant).copied().unwrap_or(0)
+    }
+
+    /// How many distinct views were left out as `kind`: a native variant's name,
+    /// `"Navigation header"`, or `"unsupported style effects"`.
+    pub fn views_left_out(&self, kind: &str) -> usize {
+        self.views.get(kind).map_or(0, BTreeSet::len)
+    }
+
+    /// Records that view `id` was left out as `kind`; a view counts once per kind.
+    fn note_view(&mut self, kind: &'static str, id: u32) {
+        self.views.entry(kind).or_default().insert(id);
     }
 }
 
@@ -101,6 +114,10 @@ pub struct Scene {
     created: HashSet<u32>,
     /// The id the next node that leaves the tree is re-keyed to.
     next_private: u32,
+    /// The scroll views in the tree, by id: the only ones whose offsets are fed and reported.
+    scroll_ids: BTreeSet<u32>,
+    /// The scroll views whose content changed in the batch being applied.
+    content_changed: Vec<u32>,
 }
 
 struct Node {
@@ -134,10 +151,10 @@ struct ImageRecord {
     data: Option<Arc<[u8]>>,
 }
 
-/// A scroll view: its offset and extent, what the core's `ScrollState` keeps for painting.
+/// A scroll view: the core's `ScrollState` offset and extent, what painting and the engine read.
 #[derive(Default)]
 struct ScrollRecord {
-    /// The offset as last set; [`ScrollRecord::shown`] keeps it within the content.
+    /// The raw offset, as the core keeps it: it includes the content inset. `shown` keeps it within the content.
     offset: Point<Points>,
     content: Size<Points>,
     horizontal: bool,
@@ -145,16 +162,29 @@ struct ScrollRecord {
     mirrored: bool,
     inset: EdgeInsets,
     sticky: Vec<StickyCell>,
-    /// A `ScrollTo` still moving the offset. Its frame is the offset, ease-in-out over the animation's time.
-    moving: Option<Live>,
+    /// An eased move of the offset, from a `ScrollTo` with `animated`.
+    moving: Option<Glide>,
     /// Scroll requests applied (`ScrollBy`, `ScrollTo`).
     applied: u32,
     /// What the engine was last told.
-    reported: Option<ScrollEvent>,
+    told: Option<ScrollEvent>,
+}
+
+/// An eased move of a scroll offset, as the core's `Phase::Animate`: `from` moves to `to` by `ease_out` of
+/// the time since its first step.
+#[derive(Clone, Copy)]
+struct Glide {
+    from: Point<Points>,
+    to: Point<Points>,
+    start: Option<f64>,
+}
+
+fn shifted(p: Point<Points>, dx: f32, dy: f32) -> Point<Points> {
+    Point::new(Points(p.x.0 + dx), Points(p.y.0 + dy))
 }
 
 impl ScrollRecord {
-    /// The offset kept within the content: the main axis between 0 and the overflow, the other at 0.
+    /// The raw offset kept within the content: the main axis between 0 and the overflow, the other at 0.
     fn clamped(&self, at: Point<Points>, viewport: Size<Points>) -> Point<Points> {
         let inset = self.inset;
         let max_x = (self.content.width.0 + inset.left.0 + inset.right.0 - viewport.width.0).max(0.0);
@@ -166,31 +196,30 @@ impl ScrollRecord {
         }
     }
 
-    /// The offset the view shows.
+    /// The raw offset the view shows.
     fn shown(&self, viewport: Size<Points>) -> Point<Points> {
         self.clamped(self.offset, viewport)
     }
 
-    /// Where the children are drawn: the offset less the content inset.
-    fn origin(&self, viewport: Size<Points>) -> (f32, f32) {
+    /// The offset the engine is told and the children are drawn at: UIKit's `contentOffset`, the shown offset
+    /// less the content inset.
+    fn reported(&self, viewport: Size<Points>) -> Point<Points> {
         let shown = self.shown(viewport);
-        (shown.x.0 - self.inset.left.0, shown.y.0 - self.inset.top.0)
+        Point::new(Points(shown.x.0 - self.inset.left.0), Points(shown.y.0 - self.inset.top.0))
     }
 
-    /// A `ScrollTo`: at once, or moving from the offset shown now.
-    fn scroll_to(&mut self, to: Point<Points>, viewport: Size<Points>, animated: bool) {
+    /// A `ScrollTo` to the reported offset `x` / `y`: at once, or eased from the offset shown now.
+    fn scroll_to(&mut self, x: Points, y: Points, viewport: Size<Points>, animated: bool) {
+        let target = if self.horizontal {
+            Point::new(Points(x.0 + self.inset.left.0), Points(0.0))
+        } else {
+            Point::new(Points(0.0), Points(y.0 + self.inset.top.0))
+        };
         let from = self.shown(viewport);
-        let to = self.clamped(to, viewport);
+        let to = self.clamped(target, viewport);
         self.applied += 1;
-        if animated {
-            let mut live = Live::default();
-            let zero = Size::new(Points(0.0), Points(0.0));
-            live.move_frame(
-                Bounds::new(from, zero),
-                Bounds::new(to, zero),
-                LayoutTransition::new(LayoutCurve::EaseInEaseOut, SCROLL_ANIMATION_MS),
-            );
-            self.moving = Some(live);
+        if animated && from != to {
+            self.moving = Some(Glide { from, to, start: None });
             self.offset = from;
         } else {
             self.moving = None;
@@ -198,29 +227,35 @@ impl ScrollRecord {
         }
     }
 
-    /// A `ScrollBy`: the offset moves at once.
-    fn scroll_by(&mut self, dx: Points, dy: Points, viewport: Size<Points>) {
-        let shown = self.shown(viewport);
+    /// A `ScrollBy` along the main axis. Like the core's, it is not clamped, and a move in progress moves with it.
+    fn scroll_by(&mut self, dx: Points, dy: Points) {
+        let (dx, dy) = if self.horizontal { (dx.0, 0.0) } else { (0.0, dy.0) };
         self.applied += 1;
-        self.moving = None;
-        self.offset = Point::new(Points(shown.x.0 + dx.0), Points(shown.y.0 + dy.0));
+        if let Some(glide) = self.moving.as_mut() {
+            glide.from = shifted(glide.from, dx, dy);
+            glide.to = shifted(glide.to, dx, dy);
+        }
+        self.offset = shifted(self.offset, dx, dy);
     }
 
-    /// Steps a moving offset to `now` (ms); true when the offset changed.
+    /// Steps an eased move to `now` (ms); true when the offset changed.
     fn step(&mut self, now: f64) -> bool {
-        let Some(live) = self.moving.as_mut() else {
+        let Some(glide) = self.moving.as_mut() else {
             return false;
         };
-        let zero = Size::new(Points(0.0), Points(0.0));
-        let mut frame = Bounds::new(self.offset, zero);
-        let mut style = Box::<ViewStyle>::default();
-        live.step(now, &mut frame, &mut style);
-        let changed = frame.origin != self.offset;
-        self.offset = frame.origin;
-        if live.idle() {
+        let start = *glide.start.get_or_insert(now);
+        let (from, to) = (glide.from, glide.to);
+        let t = (now - start) / f64::from(SCROLL_ANIMATION_MS);
+        let before = self.offset;
+        if t >= 1.0 {
+            self.offset = to;
             self.moving = None;
+        } else {
+            let e = nsh_core::scroll::ease_out(t);
+            self.offset =
+                Point::new(Points(from.x.0 + (to.x.0 - from.x.0) * e), Points(from.y.0 + (to.y.0 - from.y.0) * e));
         }
-        changed
+        self.offset != before
     }
 
     /// The offset a sticky cell moves to, along the main axis: it sticks `value` further from the start.
@@ -279,6 +314,8 @@ impl Scene {
             layout: None,
             created: HashSet::new(),
             next_private: FIRST_PRIVATE_ID,
+            scroll_ids: BTreeSet::new(),
+            content_changed: Vec::new(),
         }
     }
 
@@ -322,6 +359,20 @@ impl Scene {
         }
         self.layout = None;
         self.created.clear();
+        self.pull_back_content();
+    }
+
+    /// Content that shrank past its offset pulls the offset back, once the batch that shrank it is applied.
+    fn pull_back_content(&mut self) {
+        for id in std::mem::take(&mut self.content_changed) {
+            let Some(node) = self.nodes.get_mut(&id) else {
+                continue;
+            };
+            let viewport = node.frame.size;
+            if let Some(scroll) = node.scroll.as_deref_mut() {
+                scroll.offset = scroll.shown(viewport);
+            }
+        }
     }
 
     /// Advance to `seconds` (from the scene's start) and return the animations that finished since
@@ -334,7 +385,7 @@ impl Scene {
         let now = seconds * 1000.0;
         let mut removed = Vec::new();
         {
-            let Scene { nodes, animator, .. } = self;
+            let Scene { nodes, animator, scroll_ids, .. } = self;
             for (&id, node) in nodes.iter_mut() {
                 if let Some(live) = node.live.as_mut() {
                     if live.step(now, &mut node.frame, &mut node.style).removed {
@@ -344,11 +395,17 @@ impl Scene {
                         node.live = None;
                     }
                 }
+            }
+            // The eased scroll offsets, in id order, so the animator's writes do not depend on the map's order.
+            for &id in scroll_ids.iter() {
+                let Some(node) = nodes.get_mut(&id) else {
+                    continue;
+                };
                 let viewport = node.frame.size;
                 if let Some(scroll) = node.scroll.as_deref_mut()
                     && scroll.step(now)
                 {
-                    animator.scrolled(id, scroll.shown(viewport));
+                    animator.scrolled(id, scroll.reported(viewport));
                 }
             }
         }
@@ -376,11 +433,8 @@ impl Scene {
     /// Each one is reported once per change, for the engine to answer `onScroll` and mount the list
     /// cells that come into view.
     pub fn take_scroll_events(&mut self) -> Vec<ScrollEvent> {
-        let mut ids: Vec<u32> =
-            self.nodes.iter().filter(|(_, node)| node.scroll.is_some()).map(|(id, _)| *id).collect();
-        ids.sort_unstable();
         let mut out = Vec::new();
-        for id in ids {
+        for &id in &self.scroll_ids {
             let Some(node) = self.nodes.get_mut(&id) else {
                 continue;
             };
@@ -390,13 +444,13 @@ impl Scene {
             };
             let event = ScrollEvent {
                 id,
-                offset: scroll.shown(viewport),
+                offset: scroll.reported(viewport),
                 content: scroll.content,
                 viewport,
                 applied: scroll.applied,
             };
-            if scroll.reported != Some(event) {
-                scroll.reported = Some(event);
+            if scroll.told != Some(event) {
+                scroll.told = Some(event);
                 out.push(event);
             }
         }
@@ -469,6 +523,7 @@ impl Scene {
         match item {
             MountItem::Create { id, kind } => {
                 self.stats.created += 1;
+                self.scroll_ids.remove(id);
                 // A duplicate creation replaces the node; its children would otherwise be orphaned.
                 if self.nodes.contains_key(id) {
                     self.detach(*id);
@@ -482,7 +537,10 @@ impl Scene {
                 }
                 let mut node = Node { kind: *kind, ..Node::default() };
                 match kind {
-                    ViewKind::Scroll => node.scroll = Some(Box::default()),
+                    ViewKind::Scroll => {
+                        node.scroll = Some(Box::default());
+                        self.scroll_ids.insert(*id);
+                    }
                     ViewKind::Input => node.input = Some(Box::default()),
                     _ => {}
                 }
@@ -498,12 +556,16 @@ impl Scene {
             MountItem::Delete { id } => self.delete_node(*id),
             MountItem::Frame { id, frame } => {
                 let navigated = self.is_navigated(*id);
-                let update = self.layout.and_then(|layout| layout.update).filter(|_| !navigated);
+                // A view made in this batch is placed where it is: its first frame does not move.
+                let created = self.created.contains(id);
+                let update = self.layout.and_then(|layout| layout.update).filter(|_| !navigated && !created);
                 let Some(node) = self.nodes.get_mut(id) else {
                     self.drop_item(item);
                     return;
                 };
                 match update {
+                    // A move already heading to this frame goes on: it is not restarted.
+                    Some(_) if node.live.as_ref().and_then(Live::frame_target) == Some(*frame) => {}
                     // A view laid out before moves on from the frame it shows now, which may be part way
                     // through an earlier move.
                     Some(transition) if node.frame != Bounds::default() => {
@@ -524,6 +586,7 @@ impl Scene {
                 };
                 if unsupported_style(style) {
                     self.stats.unsupported_effects += 1;
+                    self.stats.note_view("unsupported style effects", *id);
                 }
                 let mut next = style.clone();
                 match transition::restyle(&node.style, &mut next, false) {
@@ -573,13 +636,17 @@ impl Scene {
             MountItem::ScrollConfig { id, horizontal, mirrored, .. } => {
                 if !self.with_scroll(*id, |scroll, _| {
                     scroll.horizontal = *horizontal;
-                    scroll.mirrored = *mirrored;
+                    // Mirroring only applies to a horizontal list, as in the core.
+                    scroll.mirrored = *mirrored && *horizontal;
                 }) {
                     self.drop_item(item);
                 }
             }
             MountItem::ScrollContent { id, size } => {
-                if !self.with_scroll(*id, |scroll, _| scroll.content = *size) {
+                if self.with_scroll(*id, |scroll, _| scroll.content = *size) {
+                    // Content that shrank pulls its offset back once this batch is applied.
+                    self.content_changed.push(*id);
+                } else {
                     self.drop_item(item);
                 }
             }
@@ -589,7 +656,7 @@ impl Scene {
                 }
             }
             MountItem::ScrollBy { id, dx, dy } => {
-                if !self.with_scroll(*id, |scroll, viewport| scroll.scroll_by(*dx, *dy, viewport)) {
+                if !self.with_scroll(*id, |scroll, _| scroll.scroll_by(*dx, *dy)) {
                     self.drop_item(item);
                 }
             }
@@ -615,9 +682,7 @@ impl Scene {
             }
             MountItem::Command { id, command } => match command {
                 Command::ScrollTo { x, y, animated } => {
-                    if !self
-                        .with_scroll(*id, |scroll, viewport| scroll.scroll_to(Point::new(*x, *y), viewport, *animated))
-                    {
+                    if !self.with_scroll(*id, |scroll, viewport| scroll.scroll_to(*x, *y, viewport, *animated)) {
                         self.drop_item(item);
                     }
                 }
@@ -693,6 +758,14 @@ impl Scene {
             },
             // Animated by the animator, which the scene feeds with every batch item.
             MountItem::Animation(_) | MountItem::AnimationBindings { .. } => {}
+            // A screen's header is the platform's: a video shows none, so it counts the headers it would have shown.
+            MountItem::ScreenConfig { id, config } => {
+                // content_background paints the window's own color under the page. A video's surface is already that
+                // color (the clear color), so nothing is drawn for it.
+                if config.header_visible && config.title.is_some() {
+                    self.stats.note_view("Navigation header", *id);
+                }
+            }
             // Nothing a video shows depends on these.
             MountItem::TreeOrder(_)
             | MountItem::TrackStates { .. }
@@ -705,7 +778,6 @@ impl Scene {
             | MountItem::Gestures { .. }
             | MountItem::ViewProps { .. }
             | MountItem::AccessibilityLabel { .. }
-            | MountItem::ScreenConfig { .. }
             | MountItem::ModalConfig { .. }
             | MountItem::NavShader { .. }
             | MountItem::ShaderInput { .. }
@@ -721,7 +793,11 @@ impl Scene {
     }
 
     fn drop_item(&mut self, item: &MountItem) {
-        *self.stats.ignored.entry(variant_name(item)).or_default() += 1;
+        let kind = variant_name(item);
+        *self.stats.ignored.entry(kind).or_default() += 1;
+        if let Some(id) = native_view(item) {
+            self.stats.note_view(kind, id);
+        }
     }
 
     /// Applies `f` to the scroll record of `id` and feeds its offset to the animator; false when `id` is
@@ -735,7 +811,7 @@ impl Scene {
             return false;
         };
         f(scroll, viewport);
-        self.animator.scrolled(id, scroll.shown(viewport));
+        self.animator.scrolled(id, scroll.reported(viewport));
         true
     }
 
@@ -833,6 +909,7 @@ impl Scene {
 
     fn delete(&mut self, id: u32) {
         self.detach(id);
+        self.scroll_ids.remove(&id);
         if let Some(node) = self.nodes.remove(&id) {
             self.stats.deleted += 1;
             self.animated.remove(&id);
@@ -907,6 +984,8 @@ impl Scene {
     fn rekey(&mut self, id: u32, parent: Option<u32>, ancestor_leaves: bool) -> u32 {
         let new = self.next_private;
         self.next_private += 1;
+        // A leaving view is no longer reported: its private id means nothing to the engine.
+        self.scroll_ids.remove(&id);
         let mut node = self.nodes.remove(&id).expect("the caller checked the node");
         if let Some(values) = self.animated.remove(&id) {
             self.animated.insert(new, values);
@@ -1067,7 +1146,7 @@ impl Scene {
             }));
         }
         if let Some(input) = node.input.as_deref()
-            && let Some((clip, item)) = input_text(input, frame.size, pr)
+            && let Some((clip, item)) = input_text(input, frame.size, pr, anim.and_then(|a| a.color))
         {
             list.push(DisplayItem::Save);
             list.push(DisplayItem::ClipRect(clip));
@@ -1120,9 +1199,17 @@ impl Scene {
         list.push(DisplayItem::Restore);
     }
 
-    /// The children of `node`, placed at their frames less the scroll offset. A sticky cell adds its
-    /// shift along the main axis; a mirrored list places each child at the mirror image of its frame.
+    /// The children of `node`, placed at their frames less the scroll offset. A stack shows only its top screen, the
+    /// one that is not leaving. In a scroll view the sticky cells paint after the others, as Windows moves them
+    /// to the front, each shifted along the main axis; a mirrored list places each child at the mirror image
+    /// of its frame.
     fn paint_children(&self, node: &Node, frame: Bounds<Points>, list: &mut DisplayList) {
+        if node.kind == ViewKind::Stack {
+            if let Some(top) = node.children.iter().rev().find(|child| !self.leaving(**child)) {
+                self.paint_node(*top, list, None);
+            }
+            return;
+        }
         let Some(scroll) = node.scroll.as_deref() else {
             for child in &node.children {
                 self.paint_node(*child, list, None);
@@ -1131,7 +1218,10 @@ impl Scene {
         };
         let pr = self.pixel_ratio;
         let viewport = frame.size;
-        let (ox, oy) = scroll.origin(viewport);
+        let reported = scroll.reported(viewport);
+        // Whole device pixels, so that the edges two cells share stay sharp while they scroll.
+        let snap = |offset: Points| (offset.0 * pr).round() / pr;
+        let (ox, oy) = (snap(reported.x), snap(reported.y));
         let main = if scroll.horizontal { ox } else { oy };
         list.push(DisplayItem::Save);
         if scroll.mirrored {
@@ -1140,35 +1230,48 @@ impl Scene {
             list.push(DisplayItem::Translate { x: -ox * pr, y: -oy * pr });
         }
         // A right-to-left horizontal list runs its sticky cells the other way.
-        let flip = if scroll.mirrored && scroll.horizontal { -1.0 } else { 1.0 };
-        for child in &node.children {
-            let Some(child_node) = self.nodes.get(child) else {
-                continue;
-            };
-            let at = if scroll.mirrored {
+        let flip = if scroll.mirrored { -1.0 } else { 1.0 };
+        // One pass without sticky cells; with them, the other children first, then the sticky cells.
+        let passes = if scroll.sticky.is_empty() { 1 } else { 2 };
+        for pass in 0..passes {
+            for child in &node.children {
+                let cell = scroll.sticky.iter().find(|cell| cell.cell == *child);
+                if cell.is_some() != (pass == 1) {
+                    continue;
+                }
+                let Some(child_node) = self.nodes.get(child) else {
+                    continue;
+                };
                 let f = child_node.frame;
-                Bounds::new(
-                    Point::new(Points(viewport.width.0 - f.origin.x.0 - f.size.width.0 + ox), f.origin.y),
-                    f.size,
-                )
-            } else {
-                child_node.frame
-            };
-            let shift = scroll.sticky.iter().find(|cell| cell.cell == *child).map_or(0.0, |cell| {
-                let value = cell.offset.map_or(0.0, |anim_node| self.animator.value(anim_node));
-                ScrollRecord::sticky_shift(cell, main, value)
-            });
-            if shift != 0.0 {
-                let (x, y) = if scroll.horizontal { (shift * pr * flip, 0.0) } else { (0.0, shift * pr) };
-                list.push(DisplayItem::Save);
-                list.push(DisplayItem::Translate { x, y });
-                self.paint_node(*child, list, Some(at));
-                list.push(DisplayItem::Restore);
-            } else {
-                self.paint_node(*child, list, Some(at));
+                let at = if scroll.mirrored {
+                    Bounds::new(
+                        Point::new(Points(viewport.width.0 - f.origin.x.0 - f.size.width.0 + ox), f.origin.y),
+                        f.size,
+                    )
+                } else {
+                    f
+                };
+                let shift = cell.map_or(0.0, |cell| {
+                    let value = cell.offset.map_or(0.0, |anim_node| self.animator.value(anim_node));
+                    ScrollRecord::sticky_shift(cell, main, value)
+                });
+                if shift != 0.0 {
+                    let (x, y) = if scroll.horizontal { (shift * pr * flip, 0.0) } else { (0.0, shift * pr) };
+                    list.push(DisplayItem::Save);
+                    list.push(DisplayItem::Translate { x, y });
+                    self.paint_node(*child, list, Some(at));
+                    list.push(DisplayItem::Restore);
+                } else {
+                    self.paint_node(*child, list, Some(at));
+                }
             }
         }
         list.push(DisplayItem::Restore);
+    }
+
+    /// Whether view `id` is leaving the tree (animating out).
+    fn leaving(&self, id: u32) -> bool {
+        self.nodes.get(&id).and_then(|node| node.live.as_ref()).is_some_and(Live::dying)
     }
 
     fn paint_box(
@@ -1712,16 +1815,23 @@ fn resolve_stops(stops: &[ColorStop], line: f32, pr: f32) -> Vec<GradientStop> {
 /// A text input's text, as the scene draws it: the text in the input's style, bullets when it is
 /// secure, or the placeholder in its color while the text is empty. The text goes into the content box
 /// (the whole view when none was mounted), clipped to it; a single line sits centred in it.
-fn input_text(input: &InputRecord, viewport: Size<Points>, pr: f32) -> Option<(Rect, TextItem)> {
+fn input_text(
+    input: &InputRecord,
+    viewport: Size<Points>,
+    pr: f32,
+    animated: Option<nsh_core::Color>,
+) -> Option<(Rect, TextItem)> {
     let config = input.config.as_deref()?;
     let content = input.content.unwrap_or_else(|| Bounds::new(Point::new(Points(0.0), Points(0.0)), viewport));
+    // The animated text color, when a binding writes one, replaces the style's, as on Windows.
+    let base = animated.unwrap_or(config.style.color);
     let (text, color) = if input.text.is_empty() {
-        let tint = config.style.color.with_alpha(0.5);
+        let tint = base.with_alpha(0.5);
         (config.placeholder.clone(), config.placeholder_color.unwrap_or(tint))
     } else if config.secure {
-        ("\u{2022}".repeat(input.text.chars().count()), config.style.color)
+        ("\u{2022}".repeat(input.text.chars().count()), base)
     } else {
-        (input.text.clone(), config.style.color)
+        (input.text.clone(), base)
     };
     if text.is_empty() {
         return None;
@@ -1756,6 +1866,19 @@ fn input_text(input: &InputRecord, viewport: Size<Points>, pr: f32) -> Option<(R
         center_y: !config.multiline,
     };
     Some((rect, item))
+}
+
+/// The node a native piece names, for the views a render leaves out.
+fn native_view(item: &MountItem) -> Option<u32> {
+    match item {
+        MountItem::Component { id, .. }
+        | MountItem::ComponentProps { id, .. }
+        | MountItem::NativeProps { id, .. }
+        | MountItem::GpuView { id, .. }
+        | MountItem::Shader { id, .. }
+        | MountItem::ShaderTransition { id, .. } => Some(*id),
+        _ => None,
+    }
 }
 
 fn variant_name(item: &MountItem) -> &'static str {
@@ -1811,7 +1934,8 @@ fn variant_name(item: &MountItem) -> &'static str {
 mod tests {
     use super::*;
     use nsh_core::{
-        Color, Edges, Effects, ImageData, PositionAxis, ResolvedTextStyle, ViewKind,
+        Color, Edges, Effects, ImageData, LayoutCurve, PositionAxis, ResolvedTextStyle, ScreenConfig, ScrollBehavior,
+        ViewKind,
         animation::{AnimationOp, AnimationProp, Driver, Easing},
         geometry::px,
     };
@@ -3381,10 +3505,18 @@ mod tests {
     fn without_a_layout_animation_a_frame_jumps() {
         let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
         scene.apply(&batch(view_items(2, 0.0, 0.0, 10.0, 10.0, red())));
-        scene.apply(&batch(vec![MountItem::Frame { id: 2, frame: frame(10.0, 0.0, 10.0, 10.0) }]));
+        scene.apply(&batch(vec![
+            layout_update(linear(1000.0)),
+            MountItem::Frame { id: 2, frame: frame(10.0, 0.0, 10.0, 10.0) },
+        ]));
         scene.tick(0.0);
         scene.tick(0.5);
-        assert_eq!(origin_x(&scene, 2), 10.0);
+        assert!((origin_x(&scene, 2) - 5.0).abs() < 1e-4, "the animation is running");
+        // A frame without a transition is the new frame at once, and it stops the move.
+        scene.apply(&batch(vec![MountItem::Frame { id: 2, frame: frame(20.0, 0.0, 10.0, 10.0) }]));
+        assert_eq!(origin_x(&scene, 2), 20.0, "it jumps");
+        scene.tick(0.75);
+        assert_eq!(origin_x(&scene, 2), 20.0);
         assert!(!scene.is_animating());
     }
 
@@ -3396,9 +3528,13 @@ mod tests {
             layout_update(linear(1000.0)),
             MountItem::Frame { id: 2, frame: frame(10.0, 0.0, 10.0, 10.0) },
         ]));
-        scene.apply(&batch(vec![MountItem::Frame { id: 2, frame: frame(20.0, 0.0, 10.0, 10.0) }]));
         scene.tick(0.0);
         scene.tick(0.5);
+        assert!((origin_x(&scene, 2) - 5.0).abs() < 1e-4, "the first batch's move runs");
+        // The next batch carries no transition: its frame applies at once, and the old move does not carry on.
+        scene.apply(&batch(vec![MountItem::Frame { id: 2, frame: frame(20.0, 0.0, 10.0, 10.0) }]));
+        assert_eq!(origin_x(&scene, 2), 20.0);
+        scene.tick(1.0);
         assert_eq!(origin_x(&scene, 2), 20.0, "the next batch has no animation of its own");
     }
 
@@ -3432,11 +3568,21 @@ mod tests {
     fn a_moved_view_does_not_fade_in() {
         let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
         scene.apply(&batch(view_items(2, 0.0, 0.0, 10.0, 10.0, red())));
+        // A new view appears in the same batch that moves the old one under it.
         scene.apply(&batch(vec![
             layout_create(linear(1000.0)),
-            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Create { id: 3, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 3, before: None },
+            MountItem::Frame { id: 3, frame: frame(0.0, 0.0, 50.0, 50.0) },
+            MountItem::Insert { parent: 3, child: 2, before: None },
         ]));
-        assert!(scene.nodes[&2].live.is_none());
+        assert!(scene.nodes[&2].live.is_none(), "the moved view has no transition of its own");
+        assert!(scene.nodes[&3].live.is_some(), "the new view fades in");
+        scene.tick(0.0);
+        scene.tick(0.5);
+        let list = scene.display_list();
+        assert_eq!(alpha_layers(&list), 1, "only the new view is in an opacity layer");
+        assert_eq!(solid_fills(&list), vec![Rgba::from_color(red())]);
     }
 
     #[test]
@@ -3524,13 +3670,12 @@ mod tests {
         assert!(
             list.items().iter().any(|i| matches!(i, DisplayItem::ClipRect(r) if *r == Rect::new(0.0, 0.0, 50.0, 50.0)))
         );
-        assert!(list.items().iter().any(|i| matches!(i, DisplayItem::Translate { x, y } if *x == 0.0 && *y == -30.0)));
-        assert!(list.items().iter().any(|i| matches!(i, DisplayItem::Translate { x: 5.0, y: 10.0 })));
+        // The child sits at (5, 10) in the content; scrolled down 30, it is drawn at y = -20.
+        assert_eq!(drawn_at(&list, blue()), (5.0, -20.0));
         // Scrolling past the end stops at the content less the viewport.
         scene.apply(&batch(vec![MountItem::ScrollBy { id: 2, dx: px(0.0), dy: px(500.0) }]));
         assert_eq!(scroll_offset(&scene, 2), (0.0, 150.0));
-        let list = scene.display_list();
-        assert!(list.items().iter().any(|i| matches!(i, DisplayItem::Translate { x, y } if *x == 0.0 && *y == -150.0)));
+        assert_eq!(drawn_at(&scene.display_list(), blue()), (5.0, -140.0));
     }
 
     #[test]
@@ -3560,7 +3705,7 @@ mod tests {
     }
 
     #[test]
-    fn an_animated_scroll_to_eases_in_out_over_300_ms() {
+    fn an_animated_scroll_to_eases_out_over_300_ms() {
         let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
         scene.apply(&batch(vec![
             MountItem::Create { id: 2, kind: ViewKind::Scroll },
@@ -3572,12 +3717,9 @@ mod tests {
         scene.tick(0.0);
         assert_eq!(scroll_offset(&scene, 2), (0.0, 0.0));
         assert!(scene.is_animating());
+        // The core's ease out: 1 - (1 - t)^3, so half way in time is 87.5 of the 100 points.
         scene.tick(0.15);
-        assert!(
-            (scroll_offset(&scene, 2).1 - 50.0).abs() < 1e-3,
-            "half way at half time: {:?}",
-            scroll_offset(&scene, 2)
-        );
+        assert!((scroll_offset(&scene, 2).1 - 87.5).abs() < 1e-3, "at half time: {:?}", scroll_offset(&scene, 2));
         scene.tick(0.3);
         assert_eq!(scroll_offset(&scene, 2), (0.0, 100.0));
         assert!(!scene.is_animating());
@@ -3684,7 +3826,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stack_paints_its_screens_in_order_and_a_modal_paints_on_top() {
+    fn a_modal_paints_on_top_of_a_stacks_top_screen() {
         let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
         let style = |color: Color| MountItem::ViewStyle {
             id: 0,
@@ -3718,11 +3860,8 @@ mod tests {
             fill(6, green),
         ]));
         assert_eq!(scene.paint_order(), vec![2, 3, 4, 5, 6]);
-        // The top screen paints over the one below; the header item is the platform's, and not drawn.
-        assert_eq!(
-            solid_fills(&scene.display_list()),
-            vec![Rgba::new(255, 0, 0, 255), Rgba::new(0, 0, 255, 255), Rgba::new(0, 255, 0, 255)]
-        );
+        // Only the top screen of the stack shows; the header item is the platform's, and not drawn.
+        assert_eq!(solid_fills(&scene.display_list()), vec![Rgba::new(0, 0, 255, 255), Rgba::new(0, 255, 0, 255)]);
     }
 
     #[test]
@@ -3748,5 +3887,407 @@ mod tests {
         assert_eq!(stats.ignored_count("Command"), 0);
         assert_eq!(stats.ignored_count("ScrollBehavior"), 0);
         assert_eq!(stats.ignored_count("Refreshing"), 0);
+    }
+
+    /// Where the first solid fill of `color` is drawn: its rectangle's origin moved by every translation
+    /// the list applies around it.
+    fn drawn_at(list: &DisplayList, color: Color) -> (f32, f32) {
+        let want = Rgba::from_color(color);
+        let mut stack = vec![(0.0f32, 0.0f32)];
+        for item in list.items() {
+            let (x, y) = *stack.last().expect("the base state");
+            match item {
+                DisplayItem::Save
+                | DisplayItem::SaveLayerAlpha { .. }
+                | DisplayItem::SaveLayerBlend { .. }
+                | DisplayItem::SaveLayerFilter { .. }
+                | DisplayItem::BackdropFilter { .. } => stack.push((x, y)),
+                DisplayItem::Restore => {
+                    stack.pop();
+                }
+                DisplayItem::Translate { x: dx, y: dy } => {
+                    *stack.last_mut().expect("the base state") = (x + dx, y + dy);
+                }
+                DisplayItem::FillRect { rect, paint: Paint::Solid(c) } if *c == want => {
+                    return (x + rect.x, y + rect.y);
+                }
+                _ => {}
+            }
+        }
+        panic!("no fill of {color:?}")
+    }
+
+    /// How many opacity layers a list holds.
+    fn alpha_layers(list: &DisplayList) -> usize {
+        list.items().iter().filter(|item| matches!(item, DisplayItem::SaveLayerAlpha { .. })).count()
+    }
+
+    /// A scroll view of `size` points at the root, with content of `content` points.
+    fn scroll_view_at(scene: &mut Scene, id: u32, size: (f32, f32), content: (f32, f32)) {
+        scene.apply(&batch(vec![
+            MountItem::Create { id, kind: ViewKind::Scroll },
+            MountItem::Insert { parent: ROOT_ID, child: id, before: None },
+            MountItem::Frame { id, frame: frame(0.0, 0.0, size.0, size.1) },
+            MountItem::ScrollContent { id, size: Size::new(px(content.0), px(content.1)) },
+        ]));
+    }
+
+    fn sticky_cell(cell: u32, start: f32, end: f32) -> StickyCell {
+        let mut out = StickyCell::default();
+        out.cell = cell;
+        out.start = px(start);
+        out.end = px(end);
+        out
+    }
+
+    fn scroll_to(id: u32, x: f32, y: f32, animated: bool) -> MountItem {
+        MountItem::Command { id, command: Command::ScrollTo { x: px(x), y: px(y), animated } }
+    }
+
+    #[test]
+    fn sticky_cells_paint_after_the_cells_around_them() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scroll_view_at(&mut scene, 2, (50.0, 100.0), (50.0, 500.0));
+        let mut items = view_items(3, 0.0, 0.0, 50.0, 20.0, blue());
+        items.push(MountItem::Insert { parent: 2, child: 3, before: None });
+        items.extend(view_items(4, 0.0, 40.0, 50.0, 20.0, red()));
+        items.push(MountItem::Insert { parent: 2, child: 4, before: None });
+        items.push(MountItem::StickyCells { id: 2, cells: vec![sticky_cell(3, 0.0, 300.0)] });
+        items.push(scroll_to(2, 0.0, 50.0, false));
+        scene.apply(&batch(items));
+        // Row 4 comes later but is not pinned: it paints first, and the pinned row 3 covers it.
+        assert_eq!(solid_fills(&scene.display_list()), vec![Rgba::from_color(red()), Rgba::from_color(blue())]);
+    }
+
+    #[test]
+    fn the_offset_reported_to_the_engine_leaves_out_the_content_inset() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scroll_view_at(&mut scene, 2, (50.0, 100.0), (50.0, 500.0));
+        let mut behavior = ScrollBehavior::default();
+        behavior.content_inset.top = px(48.0);
+        scene.apply(&batch(vec![MountItem::ScrollBehavior { id: 2, behavior: Box::new(behavior) }]));
+        let first = scene.take_scroll_events();
+        assert_eq!(first[0].offset.y.0, -48.0, "UIKit's contentOffset: the start of the content is -48");
+        scene.apply(&batch(vec![scroll_to(2, 0.0, 0.0, false)]));
+        let events = scene.take_scroll_events();
+        assert_eq!(events[0].offset.y.0, 0.0);
+        assert_eq!(
+            scene.nodes[&2].scroll.as_deref().expect("a scroll view").offset.y.0,
+            48.0,
+            "the raw offset keeps the inset"
+        );
+    }
+
+    #[test]
+    fn a_scroll_by_during_an_animated_scroll_to_moves_it_along() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scroll_view_at(&mut scene, 2, (50.0, 50.0), (50.0, 200.0));
+        scene.apply(&batch(vec![scroll_to(2, 0.0, 100.0, true)]));
+        scene.tick(0.0);
+        scene.apply(&batch(vec![MountItem::ScrollBy { id: 2, dx: px(0.0), dy: px(10.0) }]));
+        scene.tick(0.15);
+        // The move now runs from 10 to 110: half way in time is 10 + 100 * 0.875.
+        assert!((scroll_offset(&scene, 2).1 - 97.5).abs() < 1e-3, "{:?}", scroll_offset(&scene, 2));
+        scene.tick(0.3);
+        assert_eq!(scroll_offset(&scene, 2), (0.0, 110.0));
+    }
+
+    #[test]
+    fn a_scroll_to_without_animation_ends_an_animated_one() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scroll_view_at(&mut scene, 2, (50.0, 50.0), (50.0, 200.0));
+        scene.apply(&batch(vec![scroll_to(2, 0.0, 100.0, true)]));
+        scene.tick(0.0);
+        scene.apply(&batch(vec![scroll_to(2, 0.0, 20.0, false)]));
+        scene.tick(0.3);
+        assert_eq!(scroll_offset(&scene, 2), (0.0, 20.0));
+        assert!(!scene.is_animating());
+    }
+
+    #[test]
+    fn content_that_shrinks_pulls_the_offset_back_once_the_batch_is_applied() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scroll_view_at(&mut scene, 2, (50.0, 50.0), (50.0, 200.0));
+        scene.apply(&batch(vec![scroll_to(2, 0.0, 150.0, false)]));
+        scene.apply(&batch(vec![MountItem::ScrollContent { id: 2, size: Size::new(px(50.0), px(100.0)) }]));
+        assert_eq!(scene.nodes[&2].scroll.as_deref().expect("a scroll view").offset.y.0, 50.0);
+    }
+
+    #[test]
+    fn mirroring_counts_only_for_a_horizontal_list() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scroll_view_at(&mut scene, 2, (50.0, 50.0), (50.0, 200.0));
+        let config = |horizontal: bool| MountItem::ScrollConfig {
+            id: 2,
+            horizontal,
+            scrollbar_visible: false,
+            replaced: false,
+            scroll_value: None,
+            pull_value: None,
+            keyboard_dismiss: Default::default(),
+            mirrored: true,
+        };
+        scene.apply(&batch(vec![config(false)]));
+        assert!(!scene.nodes[&2].scroll.as_deref().expect("a scroll view").mirrored);
+        scene.apply(&batch(vec![config(true)]));
+        assert!(scene.nodes[&2].scroll.as_deref().expect("a scroll view").mirrored);
+    }
+
+    fn horizontal_scroll(scene: &mut Scene, mirrored: bool) {
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::Scroll },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 100.0, 50.0) },
+            MountItem::ScrollContent { id: 2, size: Size::new(px(200.0), px(50.0)) },
+            MountItem::ScrollConfig {
+                id: 2,
+                horizontal: true,
+                scrollbar_visible: false,
+                replaced: false,
+                scroll_value: None,
+                pull_value: None,
+                keyboard_dismiss: Default::default(),
+                mirrored,
+            },
+            MountItem::Create { id: 3, kind: ViewKind::View },
+            MountItem::Insert { parent: 2, child: 3, before: None },
+            MountItem::Frame { id: 3, frame: frame(0.0, 0.0, 20.0, 20.0) },
+            MountItem::ViewStyle {
+                id: 3,
+                style: Box::new(ViewStyle { background_color: red(), ..Default::default() }),
+            },
+        ]));
+    }
+
+    #[test]
+    fn a_horizontal_list_offsets_its_children_along_x() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        horizontal_scroll(&mut scene, false);
+        scene.apply(&batch(vec![MountItem::ScrollBy { id: 2, dx: px(10.0), dy: px(0.0) }]));
+        assert_eq!(drawn_at(&scene.display_list(), red()), (-10.0, 0.0));
+    }
+
+    #[test]
+    fn a_mirrored_horizontal_list_places_its_children_at_the_mirror_image() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        horizontal_scroll(&mut scene, true);
+        assert_eq!(drawn_at(&scene.display_list(), red()), (80.0, 0.0), "the child at 0 of 100 points, mirrored");
+        scene.apply(&batch(vec![MountItem::ScrollBy { id: 2, dx: px(10.0), dy: px(0.0) }]));
+        assert_eq!(drawn_at(&scene.display_list(), red()), (90.0, 0.0), "scrolled forward, it moves right");
+    }
+
+    #[test]
+    fn nested_scroll_views_offset_their_own_children() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scroll_view_at(&mut scene, 2, (100.0, 100.0), (100.0, 400.0));
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 3, kind: ViewKind::Scroll },
+            MountItem::Insert { parent: 2, child: 3, before: None },
+            MountItem::Frame { id: 3, frame: frame(0.0, 50.0, 100.0, 100.0) },
+            MountItem::ScrollContent { id: 3, size: Size::new(px(100.0), px(300.0)) },
+            MountItem::Create { id: 4, kind: ViewKind::View },
+            MountItem::Insert { parent: 3, child: 4, before: None },
+            MountItem::Frame { id: 4, frame: frame(0.0, 0.0, 10.0, 10.0) },
+            MountItem::ViewStyle {
+                id: 4,
+                style: Box::new(ViewStyle { background_color: red(), ..Default::default() }),
+            },
+            MountItem::ScrollBy { id: 3, dx: px(0.0), dy: px(20.0) },
+        ]));
+        assert_eq!(scroll_offset(&scene, 3), (0.0, 20.0));
+        assert_eq!(scroll_offset(&scene, 2), (0.0, 0.0), "the outer view did not move");
+        assert_eq!(drawn_at(&scene.display_list(), red()), (0.0, 30.0), "50 down the outer, 20 up the inner");
+    }
+
+    #[test]
+    fn a_sticky_cell_shifts_by_its_animated_offset() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scroll_view_at(&mut scene, 2, (50.0, 100.0), (50.0, 500.0));
+        let mut items = view_items(3, 0.0, 0.0, 50.0, 20.0, blue());
+        items.push(MountItem::Insert { parent: 2, child: 3, before: None });
+        let mut cell = sticky_cell(3, 0.0, 300.0);
+        cell.offset = Some(100);
+        items.extend([
+            MountItem::StickyCells { id: 2, cells: vec![cell] },
+            MountItem::Animation(AnimationOp::CreateValue { node: 100, value: 0.0 }),
+            MountItem::Animation(AnimationOp::Start {
+                node: 100,
+                animation: 7,
+                driver: Driver::Timing {
+                    to: 30.0,
+                    duration_ms: 1000.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            }),
+            scroll_to(2, 0.0, 50.0, false),
+        ]);
+        scene.apply(&batch(items));
+        scene.tick(0.0);
+        // The cell sticks 50 + the value (0) from its start: it is drawn at the start of the viewport.
+        assert_eq!(drawn_at(&scene.display_list(), blue()), (0.0, 0.0));
+        scene.tick(0.5);
+        // The value is 15 now, so the cell sticks 15 further: drawn 15 down.
+        assert_eq!(drawn_at(&scene.display_list(), blue()), (0.0, 15.0));
+    }
+
+    #[test]
+    fn a_native_view_is_counted_once_however_often_it_is_updated() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(vec![
+            MountItem::Component { id: 2, name: "com.example.map".into() },
+            MountItem::Component { id: 2, name: "com.example.map".into() },
+        ]));
+        assert_eq!(scene.stats().ignored_count("Component"), 2);
+        assert_eq!(scene.stats().views_left_out("Component"), 1);
+    }
+
+    #[test]
+    fn a_stack_paints_only_its_top_screen_and_counts_its_header() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::Stack },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 100.0, 100.0) },
+            MountItem::Create { id: 3, kind: ViewKind::Screen },
+            MountItem::Insert { parent: 2, child: 3, before: None },
+            MountItem::Frame { id: 3, frame: frame(0.0, 0.0, 100.0, 100.0) },
+            MountItem::ViewStyle {
+                id: 3,
+                style: Box::new(ViewStyle { background_color: red(), ..Default::default() }),
+            },
+            MountItem::Create { id: 4, kind: ViewKind::Screen },
+            MountItem::Insert { parent: 2, child: 4, before: None },
+            MountItem::Frame { id: 4, frame: frame(0.0, 0.0, 100.0, 100.0) },
+            MountItem::ScreenConfig {
+                id: 4,
+                config: Box::new(ScreenConfig {
+                    header_visible: true,
+                    title: Some("Home".into()),
+                    ..Default::default()
+                }),
+            },
+            MountItem::Create { id: 5, kind: ViewKind::View },
+            MountItem::Insert { parent: 4, child: 5, before: None },
+            MountItem::Frame { id: 5, frame: frame(0.0, 0.0, 20.0, 20.0) },
+            MountItem::ViewStyle {
+                id: 5,
+                style: Box::new(ViewStyle { background_color: blue(), ..Default::default() }),
+            },
+        ]));
+        // The top screen has no fill of its own: only its child is drawn, not the screen below.
+        assert_eq!(solid_fills(&scene.display_list()), vec![Rgba::from_color(blue())]);
+        assert_eq!(scene.stats().views_left_out("Navigation header"), 1);
+    }
+
+    #[test]
+    fn a_view_inserted_under_another_parent_moves_without_a_transition() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        let mut items = view_items(2, 0.0, 0.0, 10.0, 10.0, red());
+        items.extend(view_items(3, 0.0, 0.0, 10.0, 10.0, blue()));
+        scene.apply(&batch(items));
+        scene.apply(&batch(vec![
+            layout_create(linear(1000.0)),
+            MountItem::Insert { parent: 3, child: 2, before: None },
+        ]));
+        assert_eq!(scene.paint_order(), vec![3, 2]);
+        assert!(scene.nodes[&2].live.is_none());
+    }
+
+    #[test]
+    fn an_insert_before_a_leaving_sibling_lands_before_it() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        let mut items = view_items(2, 0.0, 0.0, 10.0, 10.0, red());
+        items.extend(view_items(3, 0.0, 0.0, 10.0, 10.0, blue()));
+        scene.apply(&batch(items));
+        scene.apply(&batch(vec![layout_delete(linear(1000.0)), MountItem::Remove { id: 2 }]));
+        let mut items = view_items(4, 0.0, 0.0, 10.0, 10.0, red());
+        items[1] = MountItem::Insert { parent: ROOT_ID, child: 4, before: Some(2) };
+        scene.apply(&batch(items));
+        assert_eq!(scene.paint_order(), vec![4, 2, 3]);
+    }
+
+    #[test]
+    fn a_view_removed_and_inserted_again_in_one_batch_does_not_fade() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(view_items(2, 0.0, 0.0, 10.0, 10.0, red())));
+        scene.apply(&batch(vec![
+            layout_create(linear(1000.0)),
+            MountItem::LayoutAnimation(LayoutAnimation {
+                create: Some(linear(1000.0)),
+                delete: Some(linear(1000.0)),
+                update: None,
+            }),
+            MountItem::Remove { id: 2 },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+        ]));
+        scene.tick(0.0);
+        scene.tick(0.5);
+        assert_eq!(scene.len(), 1);
+        assert_eq!(alpha_layers(&scene.display_list()), 0, "it never left");
+        assert_eq!(solid_fills(&scene.display_list()), vec![Rgba::from_color(red())]);
+    }
+
+    #[test]
+    fn a_child_deleted_with_its_parent_leaves_with_it_in_either_order() {
+        for child_first in [true, false] {
+            let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+            let mut items = view_items(2, 0.0, 0.0, 50.0, 50.0, red());
+            items.extend(view_items(3, 5.0, 5.0, 10.0, 10.0, blue()));
+            items.push(MountItem::Insert { parent: 2, child: 3, before: None });
+            scene.apply(&batch(items));
+            let deletes = if child_first {
+                vec![MountItem::Delete { id: 3 }, MountItem::Delete { id: 2 }]
+            } else {
+                vec![MountItem::Delete { id: 2 }, MountItem::Delete { id: 3 }]
+            };
+            let mut batch_items = vec![layout_delete(linear(1000.0))];
+            batch_items.extend(deletes);
+            scene.apply(&batch(batch_items));
+            assert_eq!(scene.len(), 2, "both stay while the parent leaves (child first: {child_first})");
+            scene.tick(0.0);
+            scene.tick(0.5);
+            let list = scene.display_list();
+            assert_eq!(alpha_layers(&list), 1, "one fade, the parent's");
+            assert_eq!(solid_fills(&list).len(), 2);
+            scene.tick(1.0);
+            assert_eq!(scene.len(), 0, "child first: {child_first}");
+        }
+    }
+
+    #[test]
+    fn a_zero_duration_appears_at_once_and_a_delay_holds_the_fade() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(vec![
+            layout_create(linear(0.0)),
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 10.0, 10.0) },
+            MountItem::ViewStyle {
+                id: 2,
+                style: Box::new(ViewStyle { background_color: red(), ..Default::default() }),
+            },
+        ]));
+        scene.tick(0.0);
+        assert_eq!(alpha_layers(&scene.display_list()), 0, "a zero duration is done at once");
+        assert!(!scene.is_animating());
+
+        let delayed = LayoutTransition { delay_ms: 500.0, ..linear(1000.0) };
+        scene.apply(&batch(vec![
+            layout_create(delayed),
+            MountItem::Create { id: 3, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 3, before: None },
+            MountItem::Frame { id: 3, frame: frame(0.0, 0.0, 10.0, 10.0) },
+            MountItem::ViewStyle {
+                id: 3,
+                style: Box::new(ViewStyle { background_color: blue(), ..Default::default() }),
+            },
+        ]));
+        scene.tick(0.1);
+        scene.tick(0.25);
+        assert_eq!(alpha_layers(&scene.display_list()), 0, "still inside the delay");
+        scene.tick(1.0);
+        assert_eq!(alpha_layers(&scene.display_list()), 1, "half way through the 1000 ms after the 500 ms delay");
     }
 }

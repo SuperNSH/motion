@@ -300,5 +300,5 @@ includes the same three features, so CI downloads Skia instead of building it.
 - Native content is not painted: `<WebView>`, `<Video>`, registered native components, GPU views and
   shaders. `render` prints one note naming what it left out when a video has any.
 - Scroll views paint at their offset, clipped to their box, with no scroll bars or pull-to-refresh spinner.
-  An animated `scrollTo` eases in and out over 300 ms. Text inputs paint their text, placeholder and bullets
+  An animated `scrollTo` eases out over 300 ms, as NSH's scroll does. Text inputs paint their text, placeholder and bullets
   with no caret or selection.

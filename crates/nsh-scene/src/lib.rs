@@ -43,7 +43,7 @@
 //! - `ScrollConfig`, `ScrollContent`, `ScrollBehavior` (the content inset), `ScrollBy`, `StickyCells` and
 //!   `Command::ScrollTo`: a scroll view clips its children to its box and paints them at its offset,
 //!   kept within the content. A sticky cell shifts as its `StickyCell` says. An animated `ScrollTo`
-//!   eases in and out over 300 ms of the scene's clock. There are no scroll bars.
+//!   eases out over 300 ms of the scene's clock, as the core's scroll does. There are no scroll bars.
 //!   [`Scene::take_scroll_events`] reports each offset change to the engine, once.
 //! - `LayoutDirection`: the surface's right-to-left flag. A mirrored scroll view places its children
 //!   mirrored.

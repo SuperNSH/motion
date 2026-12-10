@@ -437,6 +437,14 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.control.scroll(id, offset, applied);
     }
 
+    /// Settles the engine at the current time without moving the clock, and returns the batches it committed:
+    /// its answer to the scroll reports sent since the last step.
+    pub fn settle_batches(&mut self) -> Result<Vec<MountBatch>, Error> {
+        self.settle()?;
+        self.drain()?;
+        Ok(std::mem::take(&mut self.pending))
+    }
+
     /// Moves the manual clock to frame position `position`'s time and runs what that makes due.
     fn advance_to(&mut self, position: f64) -> Result<(), Error> {
         let meta = self.selected.as_ref().expect("selected");
