@@ -26,7 +26,7 @@ use nsh_core::{
 use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, LocalEngine, MountSink};
 use serde_json::{Value, json};
 
-use crate::{bundle::Bundle, error::Error};
+use crate::{assets::AssetResolver, bundle::Bundle, error::Error};
 
 /// The host events the authoring module listens to.
 pub const FRAME_EVENT: &str = "nsh-motion:frame";
@@ -229,10 +229,10 @@ impl<M: TextEngine + 'static> Driver<M> {
         config.viewport = viewport;
         config.clock = clock.clone();
         config.host = host.clone();
-        config.assets = Some(Arc::new(crate::assets::DirectoryAssets::new(bundle.asset_root().to_path_buf())));
+        config.assets = Some(Arc::new(AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?));
         config.content_culling = false;
-        // What nsh run serves: nsh/base's components, matching the build.
-        config.ui_sets = vec![nsh_base::registry()];
+        // The sets the bundle was compiled with, so the engine resolves what the bytecode imports.
+        config.ui_sets = bundle.extensions.ui_sets().to_vec();
         config.environment.window = viewport;
         config.environment.pixel_ratio = pixel_ratio;
         config.environment.color_scheme = ColorScheme::Light;

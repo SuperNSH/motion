@@ -8,6 +8,10 @@
 - `nsh-scene`: `ImageItem::pixels` draws pixels in place of a file; their bytes are an `Arc<Vec<u8>>` shared with the decoder,
   and the frame hash covers only their presence and size (hash version 6). `nsh-media`: `Decoders`, `VideoSource` and
   `probe_source` read frames by their timestamps; `MediaError::NoVideoStream`.
+- `nsh-motion`: apps with Rust crates (`nsh.json` `"rust"`). `render`, `still`, `frames`, `compositions`, `dev` and
+  `preview` build a runner in `<app>/.nsh-motion/runner` with cargo and run the command in it. `Extensions` on
+  `RenderJob`, `StillJob`, `FramesJob` and `CompileOptions` carries an app's UI sets; `nsh_motion::cli::run` takes them
+  for the command line. `ERR_MOTION_RUNNER` reports a runner that cannot be written, built or started.
 - `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,
   ProRes 4444 and VP9 (WebM with a transparent or translucent background).
 - `nsh-motion`: JPEG stills (`still -o out.jpg`) and `frames --format jpeg`, with `--quality` 1-100 (default 90). JPEG and the

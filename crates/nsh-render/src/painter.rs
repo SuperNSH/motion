@@ -5,7 +5,7 @@
 //! regardless of what else runs. Display list coordinates are already device pixels; text is the
 //! only thing measured in points, drawn through its item's `scale` (the pixel ratio).
 
-use std::{collections::HashMap, f32::consts::FRAC_PI_2, path::Path, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, collections::HashMap, f32::consts::FRAC_PI_2, path::Path, path::PathBuf, sync::Arc};
 
 use nsh_core::TextAlign;
 use nsh_scene::{
@@ -52,6 +52,7 @@ pub struct Painter {
     svgs: HashMap<Arc<str>, Arc<SvgImage>>,
     pixel_ratio: f32,
     asset_root: Option<PathBuf>,
+    asset_files: Arc<BTreeMap<String, PathBuf>>,
     skipped: usize,
 }
 
@@ -76,6 +77,7 @@ impl Painter {
             svgs: HashMap::new(),
             pixel_ratio: 1.0,
             asset_root: None,
+            asset_files: Arc::default(),
             skipped: 0,
         }
     }
@@ -96,6 +98,13 @@ impl Painter {
             self.failed_images.clear();
         }
         self.asset_root = root;
+    }
+
+    /// Files that `asset:/…` keys name directly, by their path among the app's assets (`@package/file`); a key
+    /// not in the map resolves under the asset root. Changing them forgets remembered image failures.
+    pub fn set_asset_files(&mut self, files: Arc<BTreeMap<String, PathBuf>>) {
+        self.failed_images.clear();
+        self.asset_files = files;
     }
 
     /// How many items this painter had to skip: undecodable images and degenerate gradients with no
@@ -479,7 +488,11 @@ impl Painter {
                 .as_deref()
                 .ok_or_else(|| "`asset:/…` needs an asset root: call Painter::set_asset_root".to_string())?;
             let rest = rest.strip_prefix("//").unwrap_or(rest);
-            return Ok(root.join(rest.trim_start_matches('/')));
+            let rest = rest.trim_start_matches('/');
+            return Ok(match self.asset_files.get(rest) {
+                Some(file) => file.clone(),
+                None => root.join(rest),
+            });
         }
         if let Some(rest) = scheme_rest(key, "file:") {
             let rest = rest.strip_prefix("//").unwrap_or(rest);

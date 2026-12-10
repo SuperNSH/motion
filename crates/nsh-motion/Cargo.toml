@@ -29,6 +29,10 @@ nsh-render = { path = "../nsh-render" }
 nsh-scene = { path = "../nsh-scene" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+toml = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 png = { workspace = true }

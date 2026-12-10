@@ -17,7 +17,7 @@ use nsh_scene::{
     display::{Pixels, Size},
 };
 
-use crate::{Error, render::resolve_media};
+use crate::{Error, assets::AssetResolver, render::resolve_media};
 
 #[cfg(test)]
 use nsh_scene::display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba};
@@ -37,19 +37,19 @@ struct Probed {
 
 /// The clips of a render: each file is probed once, and its decoders are shared by every `<Video>` that shows it.
 pub(crate) struct VideoFrames {
-    asset_root: PathBuf,
+    assets: AssetResolver,
     decoders: Decoders,
     sources: HashMap<PathBuf, Probed>,
 }
 
 impl VideoFrames {
-    pub(crate) fn new(asset_root: PathBuf, killer: DecoderKill) -> Self {
-        Self { asset_root, decoders: Decoders::new(killer, MAX_DECODERS), sources: HashMap::new() }
+    pub(crate) fn new(assets: AssetResolver, killer: DecoderKill) -> Self {
+        Self { assets, decoders: Decoders::new(killer, MAX_DECODERS), sources: HashMap::new() }
     }
 
     /// Whether the clip `src` has an audio stream.
     pub(crate) fn has_audio(&mut self, src: &str) -> Result<bool, Error> {
-        let path = resolve_media(src, &self.asset_root, "video")?;
+        let path = resolve_media(src, &self.assets, "video")?;
         Ok(probe(&mut self.sources, &mut self.decoders, &path)?.source.info().has_audio)
     }
 
@@ -63,7 +63,7 @@ impl VideoFrames {
                 continue;
             };
             let (micros, src) = parse_carrier(&carrier)?;
-            let path = resolve_media(&src, &self.asset_root, "video")?;
+            let path = resolve_media(&src, &self.assets, "video")?;
             let probed = probe(&mut self.sources, &mut self.decoders, &path)?;
             // A time rounded to the microsecond may sit half a microsecond either side of the instant it was
             // computed for, so the key stands for the middle of its microsecond.
@@ -207,7 +207,7 @@ mod tests {
             })
             .collect();
         let killer = DecoderKill::default();
-        let mut videos = VideoFrames::new(dir.path().to_path_buf(), killer.clone());
+        let mut videos = VideoFrames::new(AssetResolver::new(dir.path(), &[]).expect("a resolver"), killer.clone());
         for frame in 0..4u64 {
             let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
             for name in &names {
