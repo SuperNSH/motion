@@ -38,6 +38,14 @@ export {
   type SpringOptions,
 } from "./math";
 export type { AnimatedNode, FrameInfo, VideoConfig };
+export {
+  transitionSeries,
+  transitionSeriesDuration,
+  type Transition,
+  type TransitionDirection,
+  type TransitionItem,
+  type TransitionStyle,
+} from "./transitions";
 
 /** A composition's static description, registered with the driver at mount. */
 export type CompositionProps<P extends object = Record<string, unknown>> = {
@@ -51,6 +59,16 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
   defaultProps?: P;
   /** Reseeds `Math.random` for the video; the last composition given one wins. */
   seed?: number;
+  /**
+   * What the scene is cleared to: any CSS color, `"transparent"` included. PNG stills and frames, MOV
+   * (ProRes 4444) and WebM (VP9) keep the alpha; H.264, HEVC and ProRes 422 composite over opaque black. Default `"#000000"`.
+   */
+  background?: string;
+  /**
+   * Averages `samples` sub-frames per frame across the shutter: 1 to 64 samples, `shutterAngle` above 0 and
+   * at most 360 (default 180). Off unless set; `--motion-blur` on the command line overrides it.
+   */
+  motionBlur?: { samples: number; shutterAngle?: number };
 };
 
 /** Posting is best-effort: a real app preview has no driver listening. */
@@ -77,6 +95,8 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
     fps: props.fps,
     durationInFrames: props.durationInFrames,
     seed: typeof seed === "number" && Number.isFinite(seed) ? seed : null,
+    background: props.background ?? null,
+    motionBlur: props.motionBlur ?? null,
   });
   if (typeof seed === "number" && Number.isFinite(seed)) seedMathRandom(seed);
   const config: VideoConfig = {
@@ -298,6 +318,8 @@ export function AbsoluteFill(props: AbsoluteFillProps) {
  * The current frame relative to the nearest `<Sequence>` (or composition).
  * Only a component that calls this hook in its own body sees the rebase; an
  * inline expression inside `<Sequence>` is the parent's frame.
+ * With motion blur the frame is fractional: wrap it in `Math.floor` before
+ * showing it as text, as a counter would otherwise read `12.333`.
  */
 export function useCurrentFrame(): () => number {
   return FrameContext().frame;

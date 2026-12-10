@@ -64,6 +64,8 @@ are refused unless `--force`.
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
 | `--props JSON` | - | A JSON object merged over the composition's `defaultProps`. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
+| `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
+| `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
 | `--quiet` | - | No progress line. |
 
 The final line is always a summary: frames, painted/held counts, wall time and output fps.
@@ -79,13 +81,15 @@ A Ctrl-C that arrives after the render has handed its last frame to ffmpeg does 
 finishes and is kept, unless ffmpeg stalls while finishing. A process killed with SIGKILL can leave an
 `out.partial-<pid>.mp4` behind; that file is safe to delete.
 
-### `nsh-motion still <entry> -o out.png [--frame N] [--scale F]`
+### `nsh-motion still <entry> -o out.png|out.jpg [--frame N] [--scale F]`
 
-Renders one composition frame to a lossless PNG.
+Renders one composition frame: a lossless PNG (alpha kept), or a JPEG for a `.jpg` or `.jpeg` output. `--quality 1–100`
+(default 90) sets the JPEG quality and is ignored for PNG. `--motion-blur` and `--shutter` work as they do for `render`.
 
 ### `nsh-motion frames <entry> -o <dir> [--frames A-B] [--scale F]`
 
-Renders a PNG sequence (`frame-00000.png`, zero-padded, named by composition frame).
+Renders a PNG sequence (`frame-00000.png`, zero-padded, named by composition frame). `--format jpeg --quality N`
+writes `frame-00000.jpg` instead, composited over black. `--motion-blur` and `--shutter` work as they do for `render`.
 
 ### `nsh-motion compositions <entry>`
 
@@ -238,8 +242,12 @@ includes the same three features, so CI downloads Skia instead of building it.
 - PNG stills/sequences always paint; held-frame dedupe applies to video only.
 - `--crf` has no effect with VideoToolbox (`h264`/`hevc` on macOS), which encodes at a fixed bitrate (12 Mbps
   unless `--bitrate` is given). `render` prints a note when that applies; use `--hardware software` for CRF.
-- Ctrl-C does not interrupt a `delayRender` that is waiting: the render stops after the wait ends or times out
-  (30 s).
+- A `delayRender` that is never released holds the frame for up to 30 s. Ctrl-C ends that wait and the render
+  stops with `ERR_MOTION_CANCELLED`.
+- H.264, HEVC, ProRes 422 and JPEG have no alpha: each frame is composited over opaque black. A transparent
+  background shows as black, and a translucent one shows its colour at its alpha over black. See [backgrounds and alpha](docs/api.md#backgrounds-and-alpha).
+- Motion blur runs one engine step and one display list per sub-frame. Each distinct sub-frame list is painted
+  once, so a moving scene costs about its sample count in paint time.
 - Audio sources are local files or imported assets; `http(s)` and `data:` audio are rejected.
 - No native `<Player>`; `preview` renders and opens an MP4. No hot reload of a running player.
 - Video renders make a cheap engine-only pre-pass over the whole duration to collect `<Audio>`

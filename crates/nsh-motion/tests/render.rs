@@ -8,8 +8,12 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use nsh_media::{ffmpeg_binary, probe};
-use nsh_motion::{FrameRange, FramesJob, RenderJob, StillJob, render, render_frames, render_still, scaffold};
+use std::time::{Duration, Instant};
+
+use nsh_media::{Codec, ffmpeg_binary, probe};
+use nsh_motion::{
+    FrameRange, FramesJob, ImageFormat, MotionBlur, RenderJob, StillJob, render, render_frames, render_still, scaffold,
+};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render").join(name)
@@ -732,4 +736,393 @@ fn a_canvas_image_that_is_missing_fails_the_render() {
     };
     assert!(matches!(error, nsh_motion::Error::Render(_)), "a render error: {error}");
     assert!(error.to_string().contains("missing.png"), "the error names the image: {error}");
+}
+
+/// One PNG still of composition `id` in `entry` at `frame`, decoded to (width, height, RGBA).
+fn still(entry: &str, id: &str, frame: u32, blur: Option<MotionBlur>) -> (u32, u32, Vec<u8>) {
+    let dir = scratch("still-helper");
+    let output = dir.path().join("frame.png");
+    let mut job = StillJob::new(fixture(entry), &output);
+    job.composition = Some(id.to_owned());
+    job.frame = frame;
+    job.motion_blur = blur;
+    render_still(&job).expect("renders");
+    decode_png(&output)
+}
+
+/// The RGBA of the pixel at (`x`, `y`) in a decoded image `width` pixels wide.
+fn pixel_at(width: u32, pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
+    let offset = ((y * width + x) * 4) as usize;
+    pixels[offset..offset + 4].try_into().expect("four bytes")
+}
+
+/// Asserts each channel of `actual` is within `tolerance` of `expected`.
+fn assert_near(actual: [u8; 4], expected: [u8; 4], tolerance: i32, what: &str) {
+    for channel in 0..4 {
+        let diff = (i32::from(actual[channel]) - i32::from(expected[channel])).abs();
+        assert!(diff <= tolerance, "{what}: {actual:?} is not near {expected:?}");
+    }
+}
+
+/// Decodes one frame of `path` with ffmpeg as raw `pix_fmt` bytes.
+fn decode_frame(path: &Path, pix_fmt: &str) -> Vec<u8> {
+    let output = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", pix_fmt, "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(output.status.success(), "decode failed: {}", String::from_utf8_lossy(&output.stderr));
+    output.stdout
+}
+
+/// sRGB channel to linear light, in 0..=1.
+fn linear(channel: u8) -> f64 {
+    let c = f64::from(channel) / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+#[test]
+fn a_transparent_background_keeps_alpha_in_a_png_still() {
+    let (width, _, pixels) = still("alpha-box.tsx", "alpha", 0, None);
+    assert_eq!(pixel_at(width, &pixels, 5, 5)[3], 0, "nothing is drawn outside the box");
+    let inside = pixel_at(width, &pixels, 80, 80);
+    assert!((120..=136).contains(&inside[3]), "{inside:?}");
+    assert!(inside[0] > 240 && inside[1] < 16 && inside[2] < 16, "{inside:?}");
+}
+
+#[test]
+fn a_jpeg_still_composites_a_transparent_background_over_black() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("jpeg-still");
+    let output = dir.path().join("frame.jpg");
+    let mut job = StillJob::new(fixture("alpha-box.tsx"), &output);
+    job.composition = Some("alpha".to_owned());
+    job.format = ImageFormat::Jpeg { quality: 90 };
+    render_still(&job).expect("renders");
+    let bytes = std::fs::read(&output).expect("the JPEG");
+    assert_eq!(&bytes[..2], &[0xff, 0xd8], "a JPEG starts with its SOI marker");
+    let rgb = decode_frame(&output, "rgb24");
+    let at = |x: usize, y: usize| -> [u8; 3] {
+        let offset = (y * 320 + x) * 3;
+        [rgb[offset], rgb[offset + 1], rgb[offset + 2]]
+    };
+    // Half-covered red over black is red at half strength; the rest is black.
+    let inside = at(80, 80);
+    assert!(inside[0].abs_diff(128) <= 12 && inside[1] <= 12 && inside[2] <= 12, "{inside:?}");
+    assert!(at(5, 5).iter().all(|&channel| channel <= 6), "{:?}", at(5, 5));
+}
+
+#[test]
+fn a_jpeg_quality_outside_one_to_one_hundred_is_rejected() {
+    let dir = scratch("jpeg-quality");
+    let mut job = FramesJob::new(fixture("alpha-box.tsx"), dir.path().join("frames"));
+    job.format = ImageFormat::Jpeg { quality: 0 };
+    let error = render_frames(&job, |_| {}).expect_err("quality 0 is not a JPEG");
+    assert_eq!(error.code(), "ERR_MOTION_INVALID", "{error}");
+}
+
+#[test]
+fn a_prores_4444_render_keeps_a_half_transparent_box_as_alpha() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("prores-alpha");
+    let output = dir.path().join("alpha.mov");
+    let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
+    job.codec = Codec::ProRes4444;
+    job.composition = Some("alpha".to_owned());
+    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    render(&job, |_| {}).expect("renders");
+    // Decoders name ProRes 4444 10 or 12 bits; both keep the alpha plane.
+    assert!(probe(&output).expect("probes").pix_fmt.starts_with("yuva444p"));
+    let rgba = decode_frame(&output, "rgba");
+    let at = |x: usize, y: usize| -> [u8; 4] {
+        let offset = (y * 320 + x) * 4;
+        rgba[offset..offset + 4].try_into().expect("four bytes")
+    };
+    assert!(at(5, 5)[3] <= 4, "{:?}", at(5, 5));
+    let inside = at(80, 80);
+    assert!((120..=136).contains(&inside[3]), "{inside:?}");
+    assert!(inside[0] > 200 && inside[1] < 40 && inside[2] < 40, "{inside:?}");
+}
+
+#[test]
+fn an_h264_render_composites_a_transparent_background_over_black() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("h264-alpha");
+    let output = dir.path().join("alpha.mp4");
+    let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
+    job.composition = Some("alpha".to_owned());
+    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    render(&job, |_| {}).expect("renders");
+    let rgb = decode_frame(&output, "rgb24");
+    let at = |x: usize, y: usize| -> [u8; 3] {
+        let offset = (y * 320 + x) * 3;
+        [rgb[offset], rgb[offset + 1], rgb[offset + 2]]
+    };
+    assert!(at(5, 5).iter().all(|&channel| channel <= 8), "{:?}", at(5, 5));
+    let inside = at(80, 80);
+    assert!(inside[0].abs_diff(128) <= 12 && inside[1] <= 12 && inside[2] <= 12, "{inside:?}");
+}
+
+#[test]
+fn a_static_composition_gives_the_same_pixels_with_motion_blur() {
+    let plain = still("static.tsx", "static", 5, None);
+    let blurred = still("static.tsx", "static", 5, Some(MotionBlur::new(8, 180.0).unwrap()));
+    assert_eq!(plain, blurred);
+}
+
+#[test]
+fn a_moving_box_blurs_across_its_shutter_and_keeps_its_light() {
+    // Four sub-frames put the 20 px box at x = 80, 90, 100 and 110, so a column is lit by the share of
+    // them that covers it: a quarter at x = 85, a half at 95, a quarter at 125.
+    let (width, _, pixels) = still("motion-box.tsx", "box", 2, Some(MotionBlur::new(4, 360.0).unwrap()));
+    let red = |x: u32| pixel_at(width, &pixels, x, 50)[0];
+    assert_eq!(red(60), 0);
+    assert_eq!(red(135), 0);
+    assert!((135..=139).contains(&red(85)), "a quarter lit: {}", red(85));
+    assert!((186..=190).contains(&red(95)), "half lit: {}", red(95));
+    assert!((135..=139).contains(&red(125)), "a quarter lit: {}", red(125));
+    // Each sub-frame's box is 400 px of full light, so the blurred frame keeps 400 units in linear light.
+    let light: f64 = pixels.as_chunks::<4>().0.iter().map(|pixel| linear(pixel[0])).sum();
+    assert!((light - 400.0).abs() / 400.0 < 0.02, "linear light {light}");
+}
+
+#[test]
+fn a_blurred_render_is_identical_for_any_painter_count() {
+    let dir = scratch("blur-painters");
+    let blur = MotionBlur::new(4, 360.0).unwrap();
+    let mut folders = Vec::new();
+    for workers in [1, 4] {
+        let folder = dir.path().join(format!("frames-{workers}"));
+        let mut job = FramesJob::new(fixture("motion-box.tsx"), &folder);
+        job.composition = Some("box".to_owned());
+        job.frames = Some(FrameRange::new(0, 5).unwrap());
+        job.concurrency = Some(workers);
+        job.motion_blur = Some(blur);
+        render_frames(&job, |_| {}).expect("renders");
+        folders.push(folder);
+    }
+    for index in 0..6 {
+        let name = format!("frame-{index:05}.png");
+        let serial = std::fs::read(folders[0].join(&name)).expect("a frame");
+        let parallel = std::fs::read(folders[1].join(&name)).expect("a frame");
+        assert!(serial == parallel, "{name} differs between 1 and 4 painters");
+    }
+}
+
+#[test]
+fn a_static_composition_with_motion_blur_paints_once_and_holds_the_rest() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("blur-held");
+    let output = dir.path().join("static.mp4");
+    let mut job = RenderJob::new(fixture("static.tsx"), &output);
+    job.frames = Some(FrameRange::new(0, 19).unwrap());
+    job.motion_blur = Some(MotionBlur::new(4, 180.0).unwrap());
+    let summary = render(&job, |_| {}).expect("renders");
+    assert_eq!(summary.painted, 1, "every sub-frame of every frame repeats");
+    assert_eq!(summary.deduped, 19);
+}
+
+#[test]
+fn motion_blur_outside_its_bounds_is_an_error() {
+    for (samples, shutter) in [(0, 180.0), (65, 180.0), (4, 0.0), (4, 361.0)] {
+        assert!(MotionBlur::new(samples, shutter).is_err(), "{samples} samples at {shutter} degrees");
+    }
+    let dir = scratch("blur-bounds");
+    let mut job = StillJob::new(fixture("motion-box.tsx"), dir.path().join("frame.png"));
+    job.motion_blur = Some(MotionBlur { samples: 65, shutter_angle: 180.0 });
+    let error = render_still(&job).expect_err("65 samples are refused");
+    assert_eq!(error.code(), "ERR_MOTION_INVALID", "{error}");
+}
+
+#[test]
+fn a_stuck_delay_render_ends_when_the_render_is_cancelled() {
+    let dir = scratch("cancel-hang");
+    let job = StillJob::new(fixture("hang-composition.tsx"), dir.path().join("stuck.png"));
+    let cancel = job.cancel.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        cancel.cancel();
+    });
+    let started = Instant::now();
+    let error = render_still(&job).expect_err("the stuck frame is cancelled");
+    stopper.join().expect("the stopper thread");
+    assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+    assert_eq!(error.code(), "ERR_MOTION_CANCELLED", "{error}");
+}
+
+#[test]
+fn a_fade_is_half_and_half_at_the_midpoint() {
+    let (width, _, pixels) = still("transition-fade.tsx", "fade", 15, None);
+    assert_near(pixel_at(width, &pixels, 160, 90), [64, 0, 128, 255], 3, "fade");
+}
+
+#[test]
+fn a_custom_transition_gets_the_progress_and_the_entering_flag() {
+    let (width, _, pixels) = still("transition-custom.tsx", "custom", 15, None);
+    assert_near(pixel_at(width, &pixels, 160, 90), [64, 0, 128, 255], 3, "custom");
+}
+
+#[test]
+fn a_slide_moves_the_entering_item_in_from_the_left() {
+    let (width, _, pixels) = still("transition-slide.tsx", "slide", 15, None);
+    assert_near(pixel_at(width, &pixels, 80, 90), [0, 0, 255, 255], 3, "the entering item on the left");
+    assert_near(pixel_at(width, &pixels, 240, 90), [255, 0, 0, 255], 3, "the leaving item on the right");
+}
+
+#[test]
+fn a_wipe_reveals_the_entering_item_from_the_top() {
+    let (width, _, pixels) = still("transition-wipe.tsx", "wipe", 15, None);
+    assert_near(pixel_at(width, &pixels, 160, 45), [0, 0, 255, 255], 3, "revealed above the midline");
+    assert_near(pixel_at(width, &pixels, 160, 135), [255, 0, 0, 255], 3, "not yet revealed below it");
+}
+
+#[test]
+fn a_zoom_scales_both_items_at_the_midpoint() {
+    let (width, _, pixels) = still("transition-zoom.tsx", "zoom", 15, None);
+    assert_near(pixel_at(width, &pixels, 160, 90), [64, 0, 128, 255], 3, "the centre");
+    // The leaving item, at 1.25 scale, still covers the corner; the entering one, at 0.75, does not.
+    assert_near(pixel_at(width, &pixels, 2, 2), [128, 0, 0, 255], 3, "the corner");
+}
+
+#[test]
+fn a_translucent_background_is_not_composited_twice() {
+    // The painter clears to (255, 255, 255, 128); flattened once over black that is 128, twice it would be 192.
+    let (width, _, pixels) = still("alpha-translucent.tsx", "translucent", 0, None);
+    assert!(pixel_at(width, &pixels, 160, 90)[3].abs_diff(128) <= 1, "the painted background keeps its alpha");
+    let jpeg_dir = scratch("translucent-jpeg");
+    let jpeg = jpeg_dir.path().join("frame.jpg");
+    let mut job = StillJob::new(fixture("alpha-translucent.tsx"), &jpeg);
+    job.composition = Some("translucent".to_owned());
+    job.format = ImageFormat::Jpeg { quality: 95 };
+    render_still(&job).expect("renders");
+    if have_ffmpeg() {
+        let rgb = decode_frame(&jpeg, "rgb24");
+        let offset = (90 * 320 + 160) * 3;
+        for channel in &rgb[offset..offset + 3] {
+            assert!(channel.abs_diff(128) <= 6, "JPEG centre channel {channel}, not near 128");
+        }
+    }
+}
+
+#[test]
+fn an_h264_frame_of_a_translucent_background_is_not_composited_twice() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("translucent-h264");
+    let output = dir.path().join("translucent.mp4");
+    let mut job = RenderJob::new(fixture("alpha-translucent.tsx"), &output);
+    job.composition = Some("translucent".to_owned());
+    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    render(&job, |_| {}).expect("renders");
+    let rgb = decode_frame(&output, "rgb24");
+    let offset = (90 * 320 + 160) * 3;
+    for channel in &rgb[offset..offset + 3] {
+        assert!(channel.abs_diff(128) <= 6, "H.264 centre channel {channel}, not near 128");
+    }
+}
+
+#[test]
+fn a_blurred_range_renders_the_same_frames_as_the_whole_range() {
+    let dir = scratch("blur-range");
+    let full = dir.path().join("full");
+    let mut job = FramesJob::new(fixture("motion-long.tsx"), &full);
+    job.composition = Some("long".to_owned());
+    job.frames = Some(FrameRange::new(0, 20).unwrap());
+    job.motion_blur = Some(MotionBlur::new(4, 180.0).unwrap());
+    render_frames(&job, |_| {}).expect("renders the whole range");
+    let part = dir.path().join("part");
+    job.output = part.clone();
+    job.frames = Some(FrameRange::new(10, 20).unwrap());
+    render_frames(&job, |_| {}).expect("renders the late range");
+    for index in 10..=20 {
+        let name = format!("frame-{index:05}.png");
+        let whole = std::fs::read(full.join(&name)).expect("a frame of the whole render");
+        let ranged = std::fs::read(part.join(&name)).expect("a frame of the range");
+        assert!(whole == ranged, "{name} differs between the whole render and the range");
+    }
+}
+
+#[test]
+fn a_blurred_render_stops_quickly_when_cancelled() {
+    let dir = scratch("blur-cancel");
+    let mut job = FramesJob::new(fixture("motion-long.tsx"), dir.path().join("frames"));
+    job.composition = Some("long".to_owned());
+    job.motion_blur = Some(MotionBlur::new(64, 360.0).unwrap());
+    let cancel = job.cancel.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        cancel.cancel();
+    });
+    let started = Instant::now();
+    let error = render_frames(&job, |_| {}).expect_err("the render is cancelled");
+    stopper.join().expect("the stopper thread");
+    assert!(started.elapsed() < Duration::from_secs(5), "waited {:?}", started.elapsed());
+    assert_eq!(error.code(), "ERR_MOTION_CANCELLED", "{error}");
+}
+
+#[test]
+fn a_vp9_render_with_a_transparent_background_keeps_its_alpha() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let encoders = Command::new(ffmpeg_binary()).args(["-hide_banner", "-encoders"]).output().expect("ffmpeg runs");
+    if !String::from_utf8_lossy(&encoders.stdout).contains("libvpx-vp9") {
+        eprintln!("skipping: ffmpeg has no libvpx-vp9");
+        return;
+    }
+    let dir = scratch("vp9-alpha");
+    let output = dir.path().join("alpha.webm");
+    let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
+    job.codec = Codec::Vp9;
+    job.composition = Some("alpha".to_owned());
+    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    render(&job, |_| {}).expect("renders");
+    let decoded = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-c:v", "libvpx-vp9", "-i"])
+        .arg(&output)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+    let rgba = decoded.stdout;
+    let alpha = |x: usize, y: usize| rgba[(y * 320 + x) * 4 + 3];
+    assert!(alpha(5, 5) <= 4, "outside the box: {}", alpha(5, 5));
+    assert!((120..=136).contains(&alpha(80, 80)), "half-transparent box: {}", alpha(80, 80));
+}
+
+#[test]
+fn a_fade_switches_from_the_outgoing_item_to_the_entering_one_at_its_edges() {
+    // Ten frames of overlap from frame 10. Before it only the red item shows; after it only the blue one.
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let cases = [(9, red), (10, red), (19, [3, 0, 230, 255]), (20, blue)];
+    for (frame, expected) in cases {
+        let (width, _, pixels) = still("transition-fade.tsx", "fade", frame, None);
+        assert_near(pixel_at(width, &pixels, 160, 90), expected, 6, &format!("fade at frame {frame}"));
+    }
+}
+
+#[test]
+fn a_wipe_reveals_from_the_left_the_right_and_the_bottom_at_the_midpoint() {
+    let blue = [0, 0, 255, 255];
+    let red = [255, 0, 0, 255];
+    let (width, _, pixels) = still("transition-wipe-directions.tsx", "wipe-left", 15, None);
+    assert_near(pixel_at(width, &pixels, 80, 90), blue, 3, "left: revealed on the left");
+    assert_near(pixel_at(width, &pixels, 240, 90), red, 3, "left: not yet on the right");
+    let (width, _, pixels) = still("transition-wipe-directions.tsx", "wipe-right", 15, None);
+    assert_near(pixel_at(width, &pixels, 240, 90), blue, 3, "right: revealed on the right");
+    assert_near(pixel_at(width, &pixels, 80, 90), red, 3, "right: not yet on the left");
+    let (width, _, pixels) = still("transition-wipe-directions.tsx", "wipe-bottom", 15, None);
+    assert_near(pixel_at(width, &pixels, 160, 135), blue, 3, "bottom: revealed below the midline");
+    assert_near(pixel_at(width, &pixels, 160, 45), red, 3, "bottom: not yet above it");
 }

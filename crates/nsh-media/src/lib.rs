@@ -22,6 +22,6 @@ pub use ffmpeg::{
 };
 pub use frame::Frame;
 pub use probe::{ProbeInfo, ffprobe_binary, probe};
-pub use still::{ImageSequence, write_jpeg, write_png};
+pub use still::{ImageSequence, flatten_over_black, write_jpeg, write_png};
 pub use time::{Fps, FrameSize};
 pub use writer::{FrameSender, OrderedWriter, WRITER_STOPPED};
