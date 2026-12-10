@@ -31,7 +31,7 @@ use skia_safe::{
 };
 
 use crate::{
-    painter::{Painter, gradient_colors},
+    painter::{Painter, conic_rotation, gradient_colors},
     text::{ParagraphSpec, RunStyle, ShadowSpec, TextRun, TextStroke, utf16_len},
 };
 
@@ -441,14 +441,37 @@ impl<'a> Replay<'a> {
 
     /// Fills or strokes `shape` in user space, with its shadow first when it has one.
     fn draw(&mut self, shape: Shape, stroke: bool) {
+        // The layer opens even for a transparent paint: a whole-canvas composite clears the clip.
+        let layer = self.whole_canvas_layer();
+        self.in_layer(layer, |this| this.draw_shape(shape, stroke));
+    }
+
+    /// Runs `body` inside `layer` (if any), which the canvas composites once `body` is done.
+    fn in_layer(&mut self, layer: Option<Paint>, body: impl FnOnce(&mut Self)) {
+        if let Some(layer) = &layer {
+            self.canvas.save_layer(&SaveLayerRec::default().paint(layer));
+        }
+        body(self);
+        if layer.is_some() {
+            self.canvas.restore();
+        }
+    }
+
+    /// The layer a composite other than source-over draws into; its content is blended on restore.
+    fn composite_layer(&self) -> Option<Paint> {
+        let composite = self.state.composite;
+        (composite != Composite::SourceOver).then(|| {
+            let mut paint = Paint::default();
+            paint.set_blend_mode(blend_mode(composite));
+            paint
+        })
+    }
+
+    fn draw_shape(&mut self, shape: Shape, stroke: bool) {
         let ink = if stroke { self.state.stroke.clone() } else { self.state.fill.clone() };
         let Some(paint) = self.paint(&ink, stroke) else {
             return;
         };
-        let layer = self.whole_canvas_layer();
-        if let Some(layer) = &layer {
-            self.canvas.save_layer(&SaveLayerRec::default().paint(layer));
-        }
         if let Some(shadow) = self.shadow()
             && let Some(mut shadow_paint) = self.paint(&Ink::Color(shadow.color), stroke)
         {
@@ -461,9 +484,6 @@ impl<'a> Replay<'a> {
         }
         self.enter();
         emit(self.canvas, &shape, &paint);
-        if layer.is_some() {
-            self.canvas.restore();
-        }
     }
 
     /// A layer for a composite that acts on the whole clip, not only on the shape's pixels.
@@ -545,6 +565,13 @@ impl<'a> Replay<'a> {
         if !all_finite(&[x, y]) || text.is_empty() || max_width.is_some_and(|w| !w.is_finite() || w <= 0.0) {
             return;
         }
+        // One layer holds the shadow and the text, so a whole-canvas composite cuts them together.
+        let layer = self.composite_layer();
+        self.in_layer(layer, |this| this.paint_text(text, [x, y], max_width, stroke));
+    }
+
+    /// Draws the text, its shadow first, into the layer `text` opened.
+    fn paint_text(&mut self, text: &str, [x, y]: [f32; 2], max_width: Option<f32>, stroke: bool) {
         let ink = if stroke { self.state.stroke.clone() } else { self.state.fill.clone() };
         let (color, gradient) = match &ink {
             Ink::Color(color) => {
@@ -562,36 +589,43 @@ impl<'a> Replay<'a> {
             spec.stroke = Some(TextStroke { width: self.state.line_width, color: color.0 });
         }
         let shadow = self.shadow();
-        // A gradient's mask is drawn in the layer, so the gradient paint is SrcIn over it.
-        let gradient_paint = gradient.and_then(|gradient| {
-            let mut paint = self.paint(&Ink::Gradient(gradient), stroke)?;
-            paint.set_blend_mode(BlendMode::SrcIn);
-            Some(paint)
-        });
+        // A gradient with no paint (no stops) paints nothing at all.
+        let gradient_paint = match gradient {
+            Some(gradient) => {
+                let Some(mut paint) = self.paint(&Ink::Gradient(gradient), stroke) else {
+                    return;
+                };
+                paint.set_blend_mode(BlendMode::SrcIn);
+                Some(paint)
+            }
+            None => None,
+        };
         let layout = TextPlace {
             align: self.state.align,
             baseline: self.state.baseline,
-            composite: self.state.composite,
             device: self.device(),
             at: (x, y),
             max_width,
             rtl: self.rtl,
         };
-        if gradient_paint.is_some() {
-            // The shadow comes from the mask alone, so the gradient does not color it.
-            if let Some(plan) = &shadow {
-                let filter = shadow_filter(plan, self.state.alpha);
-                draw_text(self.painter, self.canvas, &spec, &layout, None, filter);
+        match gradient_paint {
+            Some(gradient_paint) => {
+                // The shadow comes from the mask alone, so the gradient does not color it.
+                if let Some(plan) = &shadow {
+                    let filter = shadow_filter(plan, self.state.alpha);
+                    draw_text(self.painter, self.canvas, &spec, &layout, None, filter);
+                }
+                draw_text(self.painter, self.canvas, &spec, &layout, Some(gradient_paint), None);
             }
-            draw_text(self.painter, self.canvas, &spec, &layout, gradient_paint, None);
-        } else {
-            spec.shadow = shadow.map(|shadow| ShadowSpec {
-                color: with_alpha(shadow.color, self.state.alpha).0,
-                offset_x: shadow.offset.0,
-                offset_y: shadow.offset.1,
-                sigma: shadow.sigma,
-            });
-            draw_text(self.painter, self.canvas, &spec, &layout, None, None);
+            None => {
+                spec.shadow = shadow.map(|shadow| ShadowSpec {
+                    color: with_alpha(shadow.color, self.state.alpha).0,
+                    offset_x: shadow.offset.0,
+                    offset_y: shadow.offset.1,
+                    sigma: shadow.sigma,
+                });
+                draw_text(self.painter, self.canvas, &spec, &layout, None, None);
+            }
         }
     }
 
@@ -705,7 +739,6 @@ impl<'a> Replay<'a> {
 struct TextPlace {
     align: CanvasTextAlign,
     baseline: CanvasTextBaseline,
-    composite: Composite,
     device: Matrix,
     at: (f32, f32),
     max_width: Option<f32>,
@@ -746,11 +779,6 @@ fn draw_text(
         CanvasTextBaseline::Ideographic | CanvasTextBaseline::Bottom => -(ascent + descent),
     };
     let (x, y) = layout.at;
-    if layout.composite != Composite::SourceOver {
-        let mut paint = Paint::default();
-        paint.set_blend_mode(blend_mode(layout.composite));
-        canvas.save_layer(&SaveLayerRec::default().paint(&paint));
-    }
     canvas.reset_matrix();
     canvas.concat(&layout.device);
     canvas.translate((x, y));
@@ -771,9 +799,6 @@ fn draw_text(
         canvas.restore();
     } else {
         paragraph.paint(canvas, (0.0, 0.0));
-    }
-    if layout.composite != Composite::SourceOver {
-        canvas.restore();
     }
 }
 
@@ -943,13 +968,8 @@ fn set_gradient(paint: &mut Paint, gradient: &CanvasGradient, alpha: f32) -> Opt
                     )
                 }
                 GradientShape::Conic { start_angle, center } => {
-                    let degrees = start_angle.0.to_degrees();
-                    shaders::sweep_gradient(
-                        SkPoint::new(center.x.0, center.y.0),
-                        (degrees, degrees + 360.0),
-                        &spec,
-                        None,
-                    )
+                    let rotation = conic_rotation(center.x.0, center.y.0, start_angle.0.to_degrees());
+                    shaders::sweep_gradient(SkPoint::new(center.x.0, center.y.0), (0.0, 360.0), &spec, Some(&rotation))
                 }
             }?;
             paint.set_shader(shader);
