@@ -480,6 +480,8 @@ pub(crate) fn paragraph_from_spec(fonts: &FontSet, spec: &ParagraphSpec) -> Para
 
 fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
     let mut style = ParagraphStyle::new();
+    // Without this Skia lays out at the width rounded down, and text in a box as wide as it measured wraps.
+    style.set_apply_rounding_hack(false);
     // A no-wrap layout is 1e7 pt wide; aligning inside that would put lines off the box, so the
     // paragraph is laid out flush left and the painter aligns the block to the item.
     style.set_text_align(if spec.no_wrap { SkTextAlign::Left } else { skia_align(spec.align) });

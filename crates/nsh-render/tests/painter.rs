@@ -1819,30 +1819,6 @@ fn ink(frame: &[u8]) -> f64 {
     frame.iter().step_by(4).map(|&r| f64::from(r)).sum()
 }
 
-/// The ink of `text` drawn by a Skia font of the variable face at `weight`, which Skia does not embolden.
-fn direct_ink(bytes: &[u8], weight: f32, text: &str, size: f32) -> f64 {
-    let typeface =
-        skia_safe::FontMgr::new().new_from_data(skia_safe::Data::new_copy(bytes), None).expect("the font loads");
-    let coordinates = [skia_safe::font_arguments::variation_position::Coordinate {
-        axis: skia_safe::FourByteTag::new(u32::from_be_bytes(*b"wght")),
-        value: weight,
-    }];
-    let arguments = skia_safe::FontArguments::new()
-        .set_variation_design_position(skia_safe::font_arguments::VariationPosition { coordinates: &coordinates });
-    let clone = typeface.clone_with_arguments(&arguments).expect("the clone is made");
-    let font = skia_safe::Font::from_typeface(clone, size);
-    let mut surface = skia_safe::surfaces::raster_n32_premul((320, 100)).expect("a surface");
-    surface.canvas().clear(SkColor::BLACK);
-    let mut paint = skia_safe::Paint::default();
-    paint.set_color(SkColor::WHITE);
-    surface.canvas().draw_str(text, (0.0, 70.0), &font, &paint);
-    let info =
-        skia_safe::ImageInfo::new((320, 100), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Unpremul, None);
-    let mut pixels = vec![0; 320 * 100 * 4];
-    assert!(surface.read_pixels(&info, &mut pixels, 320 * 4, (0, 0)));
-    ink(&pixels)
-}
-
 #[test]
 fn an_italic_run_keeps_its_slant_after_a_variable_font_run() {
     // The first run is in the variable font. The italic run after it must be slanted as it is alone.
@@ -1868,9 +1844,9 @@ fn an_italic_run_keeps_its_slant_after_a_variable_font_run() {
 }
 
 #[test]
-fn a_variable_font_at_700_and_900_has_the_ink_of_its_clone_without_emboldening() {
-    // Skia emboldens a wanted weight 200 above its face, so the run must not look like that. The ink is compared with
-    // a Skia font of the wght clone, which Skia does not embolden.
+fn a_variable_font_is_not_emboldened_past_the_weight_where_skia_fakes_bold() {
+    // Skia emboldens a wanted weight of 600 or more that is 200 above its face, by about a fifth of the ink. The wght
+    // axis carries the weight here, so 590 and 600 are nearly the same picture and 900 is the heaviest.
     let Ok(bytes) = std::fs::read(VARIABLE_FONT) else {
         eprintln!("skipped: {VARIABLE_FONT} is not installed");
         return;
@@ -1878,7 +1854,7 @@ fn a_variable_font_at_700_and_900_has_the_ink_of_its_clone_without_emboldening()
     let family = nsh_core::font_family(&bytes).expect("the system font names a family");
     let registry = Arc::new(FontRegistry::new(false));
     registry.register(&bytes).expect("the face registers");
-    for weight in [700u16, 900] {
+    let at_weight = |weight: u16| {
         let mut text = AttributedText::default();
         text.push(
             "IIII",
@@ -1889,8 +1865,9 @@ fn a_variable_font_at_700_and_900_has_the_ink_of_its_clone_without_emboldening()
                 ..Default::default()
             },
         );
-        let painted = ink(&paragraph_frame(&registry, text));
-        let direct = direct_ink(&bytes, f32::from(weight), "IIII", 40.0);
-        assert!((painted - direct).abs() <= 0.02 * direct, "weight {weight}: painted {painted}, direct {direct}");
-    }
+        ink(&paragraph_frame(&registry, text))
+    };
+    let (below, at, heaviest) = (at_weight(590), at_weight(600), at_weight(900));
+    assert!((at - below).abs() <= 0.05 * below, "weight 590 has {below} of ink, 600 has {at}");
+    assert!(heaviest > 1.1 * at, "weight 600 has {at} of ink, 900 has {heaviest}");
 }

@@ -378,9 +378,9 @@ fn a_box_after_a_zero_size_box_keeps_its_index_when_the_last_one_is_cut_off() {
     let engine = SkiaTextEngine::new();
     let style = plain_style(20.0);
     let mut text = AttributedText::default();
-    text.push_attachment(Size::new(px(0.0), px(0.0)), style.clone());
-    text.push_attachment(Size::new(px(10.0), px(10.0)), style.clone());
-    text.push("aaaa bbbb cccc dddd ", style.clone());
+    text.push_attachment(Size::new(px(0.0), px(0.0)), style);
+    text.push_attachment(Size::new(px(10.0), px(10.0)), style);
+    text.push("aaaa bbbb cccc dddd ", style);
     text.push_attachment(Size::new(px(10.0), px(10.0)), style);
     text.max_lines = 1;
     text.ellipsize = nsh_core::EllipsizeMode::Tail;
@@ -397,9 +397,9 @@ fn an_attachment_in_right_to_left_text_sits_after_the_first_run_on_screen() {
     let engine = SkiaTextEngine::new();
     let style = plain_style(20.0);
     let mut text = AttributedText { rtl: true, ..Default::default() };
-    text.push("ii", style.clone());
-    text.push_attachment(Size::new(px(10.0), px(10.0)), style.clone());
-    text.push("ii", style.clone());
+    text.push("ii", style);
+    text.push_attachment(Size::new(px(10.0), px(10.0)), style);
+    text.push("ii", style);
     let mut ii = AttributedText::default();
     ii.push("ii", style);
     let prepared = engine.prepare(&text);
@@ -416,10 +416,26 @@ fn a_centred_box_on_its_own_wrapped_line_is_centred_on_that_line() {
     let engine = SkiaTextEngine::new();
     let style = plain_style(20.0);
     let mut text = AttributedText { align: TextAlign::Center, ..Default::default() };
-    text.push("iiii ", style.clone());
+    text.push("iiii ", style);
     text.push_attachment(Size::new(px(50.0), px(10.0)), style);
     let prepared = engine.prepare(&text);
     let placed = engine.attachments(&engine.layout(&prepared, Size::new(px(60.0), px(200.0))));
     let x = placed[0].expect("the box is placed").x.0;
     assert!((x - 5.0).abs() < 1.0, "the 50-wide box is centred in 60 points: at {x}");
+}
+
+#[test]
+fn text_laid_out_at_its_measured_width_keeps_the_lines_it_was_measured_with() {
+    // Measured widths are fractional, and a box as wide as its text must not wrap it.
+    let engine = SkiaTextEngine::new();
+    for size in [11.0, 13.0, 16.5, 20.0, 33.0] {
+        for words in ["aaaa bbbb", "Headless video.", "one two three four", "ii ii"] {
+            let mut text = AttributedText::default();
+            text.push(words, plain_style(size));
+            let prepared = engine.prepare(&text);
+            let measured = engine.measure(&prepared, None);
+            let lines = engine.lines(&engine.layout(&prepared, measured));
+            assert_eq!(lines.len(), 1, "{words:?} at {size} is {measured:?} wide");
+        }
+    }
 }

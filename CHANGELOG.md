@@ -21,6 +21,7 @@
 - `nsh-motion`: views inside `<Text>` take their width in the line and sit on its baseline (SkParagraph placeholders);
   `verticalAlign` is not applied yet.
 - `nsh-motion`: variable fonts take the requested weight as their `wght` axis.
+- `nsh-render`: text in a box exactly as wide as it measured no longer wraps when that width is a fraction of a point.
 - `nsh-motion`: canvas `drawImage` of an SVG honours its source rectangle and the canvas shadow.
 - `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,
   ProRes 4444 and VP9 (WebM with a transparent or translucent background).
