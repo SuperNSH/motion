@@ -517,11 +517,18 @@ const MAX_SCROLL_ROUNDS: usize = 4;
 
 /// Reports the scroll offsets this sub-frame changed, and settles the engine at the same time, so the list the
 /// sub-frame paints already holds the cells its offsets show. A sub-frame without scroll changes costs nothing.
+///
+/// The batches that `report_finished` parked stay parked, as they do when nothing scrolls: they reach the
+/// next step, so a timing() completion lands in the same frame whether or not a list moved.
 fn report_scrolls(driver: &mut Driver<SkiaTextEngine>, scene: &mut Scene, time: f64) -> Result<(), Error> {
-    for _ in 0..MAX_SCROLL_ROUNDS {
+    let mut parked = Vec::new();
+    for round in 0..MAX_SCROLL_ROUNDS {
         let events = scene.take_scroll_events();
         if events.is_empty() {
             break;
+        }
+        if round == 0 {
+            parked = driver.take_pending();
         }
         for event in events {
             driver.report_scroll(event.id, event.offset, event.applied);
@@ -531,7 +538,9 @@ fn report_scrolls(driver: &mut Driver<SkiaTextEngine>, scene: &mut Scene, time: 
         }
         let finished = scene.tick(time);
         driver.report_finished(finished)?;
+        parked.extend(driver.take_pending());
     }
+    driver.restore_pending(parked);
     Ok(())
 }
 
