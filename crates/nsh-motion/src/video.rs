@@ -21,8 +21,9 @@ use crate::{Error, assets::AssetResolver, render::resolve_media};
 
 #[cfg(test)]
 use nsh_media::HARD_DECODER_CAP;
+use nsh_scene::display::ImageItem;
 #[cfg(test)]
-use nsh_scene::display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba};
+use nsh_scene::display::{AxisPosition, ImageFit, Radii, Rect, Rgba};
 
 /// The URL prefix of a `<Video>` picture; the rest is `<t>/<src>`.
 pub(crate) const CARRIER: &str = "asset:/.nsh-motion-video/";
@@ -55,41 +56,20 @@ impl VideoFrames {
         Ok(probe(&mut self.sources, &mut self.decoders, &path)?.source.info().has_audio)
     }
 
-    /// Replaces the `<Video>` pictures of `list` with the clips' frames. An item that cannot be seen (no opacity,
-    /// or an empty box) gets a 1 x 1 transparent picture instead, and its clip is not read. Other items are left as
-    /// they are.
+    /// Replaces the `<Video>` pictures of `list` with the clips' frames, in the transition pictures nested in it too.
+    /// Other items are left as they are.
     pub(crate) fn resolve(&mut self, list: &mut DisplayList) -> Result<(), Error> {
-        for item in list.items_mut() {
-            let DisplayItem::Image(image) = item else {
-                continue;
-            };
-            let Some(carrier) = image.key.strip_prefix(CARRIER).map(str::to_owned) else {
-                continue;
-            };
-            if image.opacity <= 0.0 || image.rect.width <= 0.0 || image.rect.height <= 0.0 {
-                image.pixels =
-                    Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]), premultiplied: false }));
-                continue;
+        let mut failure = None;
+        list.visit_mut(&mut |item| {
+            if let DisplayItem::Image(image) = item
+                && failure.is_none()
+                && let Err(error) = self.resolve_image(image)
+            {
+                failure = Some(error);
             }
-            let (micros, src) = parse_carrier(&carrier)?;
-            let path = resolve_media(&src, &self.assets, "video")?;
-            let probed = probe(&mut self.sources, &mut self.decoders, &path)?;
-            // A time rounded to the microsecond may sit half a microsecond either side of the instant it was
-            // computed for, so the key stands for the middle of its microsecond.
-            let index = probed.source.frame_index((micros as f64 + 0.5) / 1e6);
-            let picture = self.decoders.frame(&probed.source, index)?;
-            let mtime = probed.mtime.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
-            // The key names the pixels: the file, its frame and the file's state. Equal keys are equal pictures.
-            image.key = Arc::from(format!(
-                "nsh-motion-video:{}#{index}@{}-{}",
-                path.display(),
-                probed.len,
-                mtime.map_or(0, |time| time.as_nanos())
-            ));
-            let (width, height) = (picture.width(), picture.height());
-            image.natural_size = Some(Size::new(width as f32, height as f32));
-            image.pixels =
-                Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()), premultiplied: false }));
+        });
+        if let Some(error) = failure {
+            return Err(error);
         }
         Ok(())
     }
@@ -97,6 +77,39 @@ impl VideoFrames {
     /// Marks the end of a composition frame: the decoders no frame has used for a while are ended.
     pub(crate) fn end_pass(&mut self) {
         self.decoders.end_pass();
+    }
+
+    /// Resolves `image` if it is a carrier: its frame, and a key that names that frame. One that cannot be seen (no
+    /// opacity, or an empty box) gets a transparent pixel instead, and its clip is not read.
+    fn resolve_image(&mut self, image: &mut ImageItem) -> Result<(), Error> {
+        let Some(carrier) = image.key.strip_prefix(CARRIER).map(str::to_owned) else {
+            return Ok(());
+        };
+        if image.opacity <= 0.0 || image.rect.width <= 0.0 || image.rect.height <= 0.0 {
+            image.key = Arc::from("nsh-motion-video:unseen");
+            image.pixels =
+                Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]), premultiplied: false }));
+            return Ok(());
+        }
+        let (micros, src) = parse_carrier(&carrier)?;
+        let path = resolve_media(&src, &self.assets, "video")?;
+        let probed = probe(&mut self.sources, &mut self.decoders, &path)?;
+        // A time rounded to the microsecond may sit half a microsecond either side of the instant it was
+        // computed for, so the key stands for the middle of its microsecond.
+        let index = probed.source.frame_index((micros as f64 + 0.5) / 1e6);
+        let picture = self.decoders.frame(&probed.source, index)?;
+        let mtime = probed.mtime.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
+        // The key names the pixels: the file, its frame and the file's state. Equal keys are equal pictures.
+        image.key = Arc::from(format!(
+            "nsh-motion-video:{}#{index}@{}-{}",
+            path.display(),
+            probed.len,
+            mtime.map_or(0, |time| time.as_nanos())
+        ));
+        let (width, height) = (picture.width(), picture.height());
+        image.natural_size = Some(Size::new(width as f32, height as f32));
+        image.pixels = Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()), premultiplied: false }));
+        Ok(())
     }
 }
 

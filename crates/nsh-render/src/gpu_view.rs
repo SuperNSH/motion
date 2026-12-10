@@ -4,6 +4,7 @@
 
 use std::{
     collections::BTreeMap,
+    panic::AssertUnwindSafe,
     sync::{Arc, Mutex, PoisonError, mpsc},
     time::Duration,
 };
@@ -16,6 +17,12 @@ use crate::{
     RenderError,
     gpu::{MAX_SIDE, open_device},
 };
+
+/// The message a GPU view's frame fails with when this machine has no GPU adapter.
+const NO_GPU_VIEW_ADAPTER: &str = "this composition draws a GPU view, and no GPU adapter was found";
+
+/// A view's frame as a display list shows it: its key and its pixels.
+type ShownFrame = (Arc<str>, Arc<Pixels>);
 
 /// The format a view's frames are drawn in: premultiplied RGBA8, as the painter reads them.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -124,51 +131,60 @@ impl GpuViews {
         }
         let device = match self.device.get_or_insert_with(open_views_device) {
             Ok(device) => device,
-            Err(message) => return Err(RenderError::shader(message.clone())),
+            Err(message) => return Err(RenderError::GpuView { id, message: message.clone() }),
         };
-        if !view.prepared {
-            validated(device, id, || {
-                view.renderer.prepare(&GpuContext::new(&device.device, &device.queue));
-            })?;
-            view.prepared = true;
-        }
         let (width, height) = view.pixels;
         let scale = view.scale;
         let time = Duration::from_secs_f64((now - view.made_at).max(0.0));
-        let (texture, events) = validated(device, id, || {
-            let texture = device.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("nsh GPU view frame"),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let target = texture.create_view(&Default::default());
-            let mut encoder =
-                device.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh GPU view") });
-            let mut events = Vec::new();
-            {
-                let mut frame = GpuFrame::new(GpuFrameParts::new(
-                    &device.device,
-                    &device.queue,
-                    &target,
-                    FORMAT,
-                    (width, height),
-                    scale,
-                    time,
-                    &mut encoder,
-                    &mut events,
-                ));
-                view.renderer.render(&mut frame);
+        let drawn = catch_renderer(|| -> Result<(wgpu::Texture, Vec<GpuEvent>), RenderError> {
+            if !view.prepared {
+                validated(device, id, || view.renderer.prepare(&GpuContext::new(&device.device, &device.queue)))?;
+                view.prepared = true;
             }
-            device.queue.submit([encoder.finish()]);
-            (texture, events)
-        })?;
+            validated(device, id, || {
+                let texture = device.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("nsh GPU view frame"),
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let target = texture.create_view(&Default::default());
+                let mut encoder = device
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh GPU view") });
+                let mut events = Vec::new();
+                {
+                    let mut frame = GpuFrame::new(GpuFrameParts::new(
+                        &device.device,
+                        &device.queue,
+                        &target,
+                        FORMAT,
+                        (width, height),
+                        scale,
+                        time,
+                        &mut encoder,
+                        &mut events,
+                    ));
+                    view.renderer.render(&mut frame);
+                }
+                device.queue.submit([encoder.finish()]);
+                (texture, events)
+            })
+        });
+        let (texture, events) = match drawn {
+            Ok(result) => result?,
+            Err(message) => {
+                // A renderer that panicked is not called again: its state is not known to be sound.
+                self.views.remove(&id);
+                return Err(RenderError::GpuView { id, message: format!("its renderer panicked: {message}") });
+            }
+        };
         view.drawn = Some(texture);
         view.dirty = false;
         Ok(events)
@@ -176,7 +192,7 @@ impl GpuViews {
 
     /// View `id`'s frame: read back from its last draw when that is not read yet, else the frame it showed last.
     /// `None` while it has none. The key names the pixels: equal keys are equal frames.
-    pub fn frame(&mut self, id: u32) -> Result<Option<(Arc<str>, Arc<Pixels>)>, RenderError> {
+    pub fn frame(&mut self, id: u32) -> Result<Option<ShownFrame>, RenderError> {
         let Some(view) = self.views.get_mut(&id) else {
             return Ok(None);
         };
@@ -200,9 +216,20 @@ impl GpuViews {
     }
 }
 
+/// Runs the app's renderer code: a panic in it comes back as its message instead of unwinding through the render.
+fn catch_renderer<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| {
+        payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "no message".to_owned())
+    })
+}
+
 /// Opens the views' device: a high-performance adapter with all of its stable features and limits.
 fn open_views_device() -> Result<Device, String> {
-    let (device, queue) = open_device(|adapter| wgpu::DeviceDescriptor {
+    let (device, queue) = open_device(NO_GPU_VIEW_ADAPTER, |adapter| wgpu::DeviceDescriptor {
         label: Some("nsh GPU views"),
         // Experimental features need an opt-in that wgpu refuses a device without.
         required_features: adapter.features() - wgpu::Features::all_experimental_mask(),

@@ -429,11 +429,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.control.shader_first_frame(id, source_revision);
     }
 
-    /// Reports that the device refused a shader's program: the app's `onError` runs.
-    pub fn report_shader_refused(&self, id: u32, source_revision: u64) {
-        self.control.shader_pipeline_refused(id, source_revision);
-    }
-
     /// Reports a GPU view's event: its `on<Name>` handler runs before the next sub-frame.
     pub fn report_gpu_event(&self, id: u32, name: Arc<str>, data: JsonValue) {
         self.control.dispatch_event(id, EventKind::NativeEvent, EventPayload::Native { name, data });

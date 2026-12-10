@@ -871,6 +871,28 @@ impl DisplayList {
         &mut self.items
     }
 
+    /// Visits every item in paint order, the items of the shader pictures nested in them included (a transition's
+    /// `from` and the lists nested in it), so a pass over the pictures a list draws sees each one.
+    pub fn visit(&self, f: &mut impl FnMut(&DisplayItem)) {
+        for item in &self.items {
+            f(item);
+            if let Some(from) = shader_from(item) {
+                from.visit(f);
+            }
+        }
+    }
+
+    /// The mutable [`DisplayList::visit`]. A nested picture is copied on write (`Arc::make_mut`) only when it is shared,
+    /// so the list that recorded it never sees the changes.
+    pub fn visit_mut(&mut self, f: &mut impl FnMut(&mut DisplayItem)) {
+        for item in &mut self.items {
+            f(item);
+            if let Some(from) = shader_from_mut(item) {
+                Arc::make_mut(from).visit_mut(f);
+            }
+        }
+    }
+
     /// Append an item.
     pub fn push(&mut self, item: DisplayItem) {
         self.items.push(item);
@@ -1150,6 +1172,26 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
                 }
             }
         }
+    }
+}
+
+/// The picture a shader item of `item` reads before the change, if it has one.
+fn shader_from(item: &DisplayItem) -> Option<&Arc<DisplayList>> {
+    match item {
+        DisplayItem::ShaderFill { item, .. }
+        | DisplayItem::SaveLayerShader { item }
+        | DisplayItem::ShaderBackdrop { item } => item.from.as_ref(),
+        _ => None,
+    }
+}
+
+/// The mutable [`shader_from`].
+fn shader_from_mut(item: &mut DisplayItem) -> Option<&mut Arc<DisplayList>> {
+    match item {
+        DisplayItem::ShaderFill { item, .. }
+        | DisplayItem::SaveLayerShader { item }
+        | DisplayItem::ShaderBackdrop { item } => item.from.as_mut(),
+        _ => None,
     }
 }
 

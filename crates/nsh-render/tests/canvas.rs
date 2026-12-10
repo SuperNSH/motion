@@ -1259,3 +1259,20 @@ fn an_svg_shadow_shares_the_layer_of_a_whole_canvas_composite() {
     assert_eq!(pixel(&out, 5, 10), RED, "the copy keeps the image");
     assert_eq!(pixel(&out, 15, 10), GREEN, "the copy keeps the shadow");
 }
+
+#[test]
+fn an_svg_shadow_is_not_cut_at_the_clip_edge() {
+    // The source's red is 5 units wide, so the shadow's clip edge is at x = 30 once offset by 10. Its blur reaches past it.
+    let list = canvas_list(
+        None,
+        drawing(vec![
+            CanvasOp::ShadowColor(Color::rgba(0, 255, 0, 255)),
+            CanvasOp::ShadowOffset(point(Points(10.0), Points(0.0))),
+            CanvasOp::ShadowBlur(Points(8.0)),
+            draw_image("asset:/images/split.svg", svg_source(0.0, 0.0, 5.0, 10.0), [0.0, 0.0, 20.0, 20.0]),
+        ]),
+    );
+    let mut painter = painter_with(assets("svg-shadow-blur-clip"));
+    let out = render(&mut painter, &list);
+    assert!(pixel(&out, 33, 10)[1] > 20, "the blur beyond the clip's edge is green: {:?}", pixel(&out, 33, 10));
+}

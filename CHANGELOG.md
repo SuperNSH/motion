@@ -37,6 +37,7 @@
 - `nsh-motion`: views inside `<Text>` take their width in the line and sit on its baseline (SkParagraph placeholders);
   `verticalAlign` is not applied yet.
 - `nsh-motion`: variable fonts take the requested weight as their `wght` axis.
+- `nsh-render`: text in a box exactly as wide as it measured no longer wraps when that width is a fraction of a point.
 - `nsh-motion`: canvas `drawImage` of an SVG honours its source rectangle and the canvas shadow.
 - `nsh-media`: the native encoder on Windows (Media Foundation: H.264 and HEVC in MP4, with AAC) and on Linux (GStreamer
   through `gst-launch-1.0`: H.264 and HEVC in MP4, VP9 in WebM with Opus). `--encoder native` uses them; `--encoder auto` uses

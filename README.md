@@ -354,6 +354,8 @@ includes the same three features, so CI downloads Skia instead of building it.
 - A composition that uses a shader needs a GPU adapter; without one its render fails with `ERR_RENDER_SHADER` and the
   message `this composition uses a shader, and no GPU adapter was found`. A software adapter (lavapipe, WARP) counts.
   Shader output can differ by a rounding step between GPUs; it does not differ between runs or worker counts.
+- A composition that draws a GPU view needs a GPU adapter too. Without one its render fails with `ERR_RENDER_GPU_VIEW` and
+  the message `this composition draws a GPU view, and no GPU adapter was found`. A renderer that panics fails its render the same way.
 - One engine per render; N painters. The engine is not parallelized.
 - PNG stills/sequences always paint; held-frame dedupe applies to video only.
 - `--crf` has no effect with VideoToolbox (`h264`/`hevc` on macOS), which encodes at a fixed bitrate (12 Mbps

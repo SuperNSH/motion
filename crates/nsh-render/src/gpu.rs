@@ -305,10 +305,11 @@ pub fn shader_limits(adapter: wgpu::Limits) -> wgpu::Limits {
 /// Opens the first device the backends offer, in [`backend_order`], for the adapter `request` asks it on: a
 /// device an adapter refuses passes to the next backend, as NSH's renderer does.
 pub(crate) fn open_device(
+    no_adapter: &str,
     request: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
 ) -> Result<(wgpu::Device, wgpu::Queue), String> {
     let order = backend_order();
-    let mut last = NO_ADAPTER.to_owned();
+    let mut last = no_adapter.to_owned();
     let mut opened = None;
     for (i, &backends) in order.iter().enumerate() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -322,7 +323,7 @@ pub(crate) fn open_device(
         })) {
             Ok(adapter) => adapter,
             Err(e) => {
-                last = format!("{NO_ADAPTER} ({e})");
+                last = format!("{no_adapter} ({e})");
                 continue;
             }
         };
@@ -334,7 +335,7 @@ pub(crate) fn open_device(
                 opened = Some(device);
                 break;
             }
-            Err(e) => last = format!("{NO_ADAPTER} ({e})"),
+            Err(e) => last = format!("{no_adapter} ({e})"),
         }
     }
     opened.ok_or(last)
@@ -342,7 +343,7 @@ pub(crate) fn open_device(
 
 /// The device shader programs draw with.
 fn open_shader_device() -> Result<Device, String> {
-    let (device, queue) = open_device(|adapter| wgpu::DeviceDescriptor {
+    let (device, queue) = open_device(NO_ADAPTER, |adapter| wgpu::DeviceDescriptor {
         label: Some("nsh-render shaders"),
         required_limits: shader_limits(adapter.limits()),
         memory_hints: wgpu::MemoryHints::MemoryUsage,
