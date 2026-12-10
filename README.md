@@ -75,6 +75,9 @@ finished video whose rename fails is kept under the partial name, which the erro
 Ctrl-C stops `render`, `still`, `frames` and `preview` between frames. It removes the partial video, prints
 `interrupted` and exits with status 130; PNGs already written by `frames` stay. SIGTERM and SIGHUP stop a render the
 same way. The first Ctrl-C prints a hint; a second one exits at once.
+A Ctrl-C that arrives after the render has handed its last frame to ffmpeg does not stop it: the video
+finishes and is kept, unless ffmpeg stalls while finishing. A process killed with SIGKILL can leave an
+`out.partial-<pid>.mp4` behind; that file is safe to delete.
 
 ### `nsh-motion still <entry> -o out.png [--frame N] [--scale F]`
 

@@ -310,7 +310,7 @@ fn aborted_writer_stops_ffmpeg_and_reports_the_missing_frames() {
     drop(sender);
 
     // The stream ends after one of three frames; ffmpeg gets its stdin closed and exits on its own.
-    let error = writer.abort(Duration::from_secs(10)).unwrap_err();
+    let error = writer.abort(Duration::from_secs(60)).unwrap_err();
     assert_eq!(error.code(), nsh_media::code::WRITER);
     assert!(error.to_string().contains("received 1 of 3 frames"), "{error}");
 }

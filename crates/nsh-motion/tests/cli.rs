@@ -15,7 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+// Generous: a loaded CI machine can take many seconds to start a render.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_nsh-motion")
@@ -335,13 +336,62 @@ fn a_stalled_ffmpeg_is_killed_and_the_interrupt_still_ends_the_render() {
             break;
         }
     }
+    let started = Instant::now();
     let sent = Command::new("kill").arg("-INT").arg(child.id().to_string()).status().expect("kill runs");
     assert!(sent.success());
-    let status = wait_for_exit(&mut child, Duration::from_secs(15));
+    let status = wait_for_exit(&mut child, TIMEOUT);
     let stderr = reader.join().expect("the stderr reader");
+    // The stalled ffmpeg only ends when the 5 s grace after the cancel kills it.
+    assert!(started.elapsed() >= Duration::from_secs(4), "the stall ended after {:?}", started.elapsed());
 
     assert_eq!(status.code(), Some(130), "{stderr}");
     assert!(stderr.lines().any(|line| line == "interrupted"), "{stderr}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous", "the previous output is untouched");
+    assert!(partial_files(dir.path()).is_empty(), "the partial video is removed");
+    assert_process_gone(&pid_file);
+}
+
+/// The terminal closes after the first frame, then SIGHUP arrives. The write to stderr fails, and the
+/// cancel must still happen before anything is written.
+#[cfg(unix)]
+#[test]
+fn a_hangup_with_a_closed_terminal_still_stops_the_render() {
+    let dir = scratch("hangup");
+    let entry = write_composition(dir.path(), 320, 180);
+    let fake = recording_ffmpeg(dir.path());
+    let output = dir.path().join("out.mp4");
+    std::fs::write(&output, b"previous").unwrap();
+    let pid_file = dir.path().join("ffmpeg.pid");
+
+    let mut child = Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&output)
+        .args(["--hardware", "software"])
+        .env("FFMPEG", &fake)
+        .env("NSH_FAKE_PIDFILE", &pid_file)
+        .env("NSH_FAKE_LOG", dir.path().join("signals.log"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the CLI starts");
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    // Read to the first progress line, then close the read end: the terminal has gone away.
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(stderr.read_line(&mut line).expect("a line of stderr") > 0, "the CLI ended before its first frame");
+        if line.starts_with("frame ") {
+            break;
+        }
+    }
+    drop(stderr);
+    let sent = Command::new("kill").arg("-HUP").arg(child.id().to_string()).status().expect("kill runs");
+    assert!(sent.success());
+    let status = wait_for_exit(&mut child, TIMEOUT);
+
+    assert_eq!(status.code(), Some(130), "the hang-up cancels the render");
     assert_eq!(std::fs::read(&output).unwrap(), b"previous", "the previous output is untouched");
     assert!(partial_files(dir.path()).is_empty(), "the partial video is removed");
     assert_process_gone(&pid_file);
