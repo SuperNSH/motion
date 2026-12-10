@@ -68,23 +68,20 @@ index. A 20-frame static clip paints once and writes 20 frames.
 
 Dedupe only applies to video. PNG stills and sequences always paint, because each file must exist.
 
-## Motion blur
+## Layout animation, scrolling and inputs
 
-With motion blur on, the engine steps each frame `samples` times, at the sub-frame offsets of its shutter, and
-builds one display list per sub-frame. The held-frame key is the blake3 digest of those list hashes in order, so a
-frame repeats only when every sub-frame repeats. A frame whose sub-frames all hash alike is painted from one list,
-as without blur. Otherwise each run of equal consecutive lists is painted once and the painter averages the runs
-(`blend` in `crates/nsh-motion/src/render.rs`): premultiplied, linear-light sums in `u32`, then un-premultiplied and
-encoded with a fixed sRGB table. Each painter owns its accumulator, so memory stays bounded and the output does not
-depend on the painter count.
+The scene applies the batch's `LayoutAnimation` to the frames, insertions and removals after it, within the
+batch only. A removed view stays in the tree and fades out (a `Live`); when it finishes, `Scene::tick`
+deletes it with its subtree. An id the core deletes is re-keyed, so the core may reuse it at once.
 
-## Backgrounds and alpha
+A scroll view clips and offsets its children, and keeps the core's raw offset, which includes its content
+inset; the engine is told the offset without it (UIKit's `contentOffset`). An animated `ScrollTo` eases out
+over 300 ms of the scene's clock, as the core's `ease_out` does, stepped in `Scene::tick`.
 
-The list's background is the scene's clear color and is part of the hash. The painter reads back straight RGBA, so
-a transparent background keeps its alpha. Outputs without alpha (JPEG, H.264, HEVC, ProRes 422) composite each frame
-over opaque black, in `nsh_media::flatten_over_black`, before the frame is written. The painter clears to the
-background, so a translucent background is already in the frame with its alpha: compositing over black yields its
-colour once, not twice.
+The engine hears of a scroll at once. In each sub-frame, after `Scene::tick`, the driver reports the changed
+offsets (`Scene::take_scroll_events`, `Driver::report_scroll`) and settles the engine at the same time
+(`Driver::settle_batches`), so the cells the new offset shows are applied and the sub-frame paints them. This
+repeats while a settle reports new offsets, at most 4 rounds; a sub-frame without a scroll change does nothing extra.
 
 ## Shaders
 
