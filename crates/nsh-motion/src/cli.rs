@@ -115,6 +115,9 @@ struct RenderArgs {
     /// Write a blake3 hash of every frame's RGBA to PATH.
     #[arg(long)]
     frame_hashes: Option<PathBuf>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
@@ -139,6 +142,9 @@ struct StillArgs {
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
 }
 
 #[derive(Args)]
@@ -163,6 +169,9 @@ struct FramesArgs {
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
@@ -322,6 +331,8 @@ fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
     job.scale = args.scale;
     job.props = props;
     job.frame_hashes = args.frame_hashes;
+    job.system_fonts = args.system_fonts;
+    system_fonts_note(args.system_fonts);
     let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
     out!(
         "{} - {} frames ({} painted, {} held) in {:.2}s ({:.1} fps)",
@@ -342,6 +353,8 @@ fn run_still(args: StillArgs, cancel: &Cancel) -> Result<(), Error> {
     job.composition = args.composition;
     job.scale = args.scale;
     job.props = parse_props(args.props.as_deref())?;
+    job.system_fonts = args.system_fonts;
+    system_fonts_note(args.system_fonts);
     let summary = render_still(&job)?;
     out!(
         "{} - frame {}, {}x{}, in {:.2}s",
@@ -362,9 +375,18 @@ fn run_frames(args: FramesArgs, cancel: &Cancel) -> Result<(), Error> {
     job.concurrency = args.concurrency;
     job.scale = args.scale;
     job.props = parse_props(args.props.as_deref())?;
+    job.system_fonts = args.system_fonts;
+    system_fonts_note(args.system_fonts);
     let summary = with_progress(&args.quiet, |progress| render_frames(&job, progress))?;
     out!("{} - {} PNG frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
     Ok(())
+}
+
+/// System fonts make a render depend on the machine it runs on, so the CLI says when they are on.
+fn system_fonts_note(enabled: bool) {
+    if enabled {
+        say!("note: --system-fonts is on; the render depends on the fonts installed on this machine");
+    }
 }
 
 fn run_compositions(entry: &Path) -> Result<(), Error> {

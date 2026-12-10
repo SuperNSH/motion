@@ -445,3 +445,18 @@ fn an_out_of_range_concurrency_is_rejected() {
         assert!(stderr.contains("concurrency"), "{value}: {stderr}");
     }
 }
+
+#[test]
+fn system_fonts_are_opt_in_and_say_so() {
+    let dir = scratch("system-fonts");
+    let entry = write_composition(dir.path(), 320, 180);
+    let still = |name: &str, extra: &[&str]| {
+        run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(dir.path().join(name)).args(extra))
+    };
+    let off = still("off.png", &[]);
+    assert!(off.status.success(), "{}", String::from_utf8_lossy(&off.stderr));
+    assert!(!String::from_utf8_lossy(&off.stderr).contains("--system-fonts"));
+    let on = still("on.png", &["--system-fonts"]);
+    assert!(on.status.success(), "{}", String::from_utf8_lossy(&on.stderr));
+    assert!(String::from_utf8_lossy(&on.stderr).contains("--system-fonts is on"));
+}

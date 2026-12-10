@@ -733,3 +733,46 @@ fn a_canvas_image_that_is_missing_fails_the_render() {
     assert!(matches!(error, nsh_motion::Error::Render(_)), "a render error: {error}");
     assert!(error.to_string().contains("missing.png"), "the error names the image: {error}");
 }
+
+fn font_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fonts").join(name)
+}
+
+/// Renders `job` and returns a digest of each frame's PNG.
+fn frame_digests(job: &FramesJob, frames: u32) -> Vec<String> {
+    render_frames(job, |_| {}).expect("renders");
+    (0..frames)
+        .map(|index| {
+            let png = std::fs::read(job.output.join(format!("frame-{index:05}.png"))).expect("a frame PNG");
+            blake3::hash(&png).to_hex().to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn an_imported_font_draws_the_face_its_family_names() {
+    let dir = scratch("imported-font");
+    let render_named = |name: &str| {
+        let mut job = FramesJob::new(font_fixture(name), dir.path().join(name));
+        job.frames = Some(FrameRange::new(0, 1).unwrap());
+        job.concurrency = Some(1);
+        frame_digests(&job, 2)
+    };
+    assert_eq!(render_named("imported.tsx"), render_named("inter-bold.tsx"));
+}
+
+#[test]
+fn a_font_registered_at_frame_3_changes_frames_from_3_on_and_not_before() {
+    let dir = scratch("late-font");
+    let render_named = |name: &str, workers: usize| {
+        let mut job = FramesJob::new(font_fixture(name), dir.path().join(format!("{name}-{workers}")));
+        job.frames = Some(FrameRange::new(0, 5).unwrap());
+        job.concurrency = Some(workers);
+        frame_digests(&job, 6)
+    };
+    let late = render_named("late.tsx", 1);
+    let unregistered = render_named("unregistered.tsx", 1);
+    assert_eq!(late[..3], unregistered[..3], "frames before the registration keep the fallback");
+    assert_ne!(late[3..], unregistered[3..], "frames from the registration use the font");
+    assert_eq!(late, render_named("late.tsx", 4), "the painter count does not change a frame");
+}

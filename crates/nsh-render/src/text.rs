@@ -18,14 +18,13 @@ use skia_safe::{
     Color, FontStyle, Paint as SkPaint, PaintStyle, Point,
     font_style::{Slant, Weight, Width},
     textlayout::{
-        FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, StrutStyle, TextAlign as SkTextAlign,
+        Paragraph, ParagraphBuilder, ParagraphStyle, StrutStyle, TextAlign as SkTextAlign,
         TextDecoration as SkTextDecoration, TextDecorationStyle, TextDirection, TextShadow as SkTextShadow, TextStyle,
-        TypefaceFontProvider,
     },
 };
 
 use crate::{
-    fonts::{self, DEFAULT_FONT_FAMILY},
+    fonts::{FontRegistry, FontSet},
     hash::Fnv,
 };
 
@@ -45,10 +44,14 @@ impl std::fmt::Debug for SkiaPrepared {
     }
 }
 
-/// The Skia text engine: bundled Inter only, Skia's paragraph cache off, no system fonts.
+/// The Skia text engine. It lays text out with the bundled Inter faces and the fonts in its
+/// [`FontRegistry`]; Skia's paragraph cache is off.
 pub struct SkiaTextEngine {
-    provider: RefCell<TypefaceFontProvider>,
-    fonts: RefCell<FontCollection>,
+    registry: Arc<FontRegistry>,
+    fonts: RefCell<FontSet>,
+    warn: bool,
+    /// The families warned about, so each one is reported once.
+    warned: RefCell<Vec<String>>,
 }
 
 impl Default for SkiaTextEngine {
@@ -58,14 +61,45 @@ impl Default for SkiaTextEngine {
 }
 
 impl SkiaTextEngine {
+    /// An engine over the bundled Inter faces, with no registered fonts and no system fonts.
     pub fn new() -> Self {
-        let provider = fonts::new_provider();
-        let fonts = fonts::collection(&provider);
-        Self { provider: RefCell::new(provider), fonts: RefCell::new(fonts) }
+        Self::with_fonts(Arc::new(FontRegistry::new(false)))
     }
 
-    fn collection(&self) -> FontCollection {
-        self.fonts.borrow().clone()
+    /// An engine that registers into `registry`. Painters that paint its text share the registry, so
+    /// they must be given the same one.
+    pub fn with_fonts(registry: Arc<FontRegistry>) -> Self {
+        let fonts = FontSet::new(registry.system_fonts());
+        Self { registry, fonts: RefCell::new(fonts), warn: true, warned: RefCell::new(Vec::new()) }
+    }
+
+    /// Whether unknown font families are reported on stderr (on by default). Off for an engine whose
+    /// text is never shown.
+    pub fn warnings(mut self, enabled: bool) -> Self {
+        self.warn = enabled;
+        self
+    }
+
+    /// Brings the typefaces up to the registry's current fonts; another engine may have registered some.
+    fn sync_fonts(&self) {
+        self.fonts.borrow_mut().sync(&self.registry, self.registry.version());
+    }
+
+    /// Warns once per unknown family that a run's font list names.
+    fn warn_unknown(&self, spec: &ParagraphSpec, fonts: &FontSet) {
+        if !self.warn {
+            return;
+        }
+        for run in &spec.runs {
+            for name in &fonts.resolved(run.style.family.as_deref()).unknown {
+                let mut warned = self.warned.borrow_mut();
+                if warned.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
+                eprintln!("warning: font family \"{name}\" is not registered; using Inter");
+                warned.push(name.to_string());
+            }
+        }
     }
 }
 
@@ -82,8 +116,11 @@ impl TextEngine for SkiaTextEngine {
         _alignments: &AttachmentAlignments,
         _options: &TextOptions,
     ) -> SkiaPrepared {
+        self.sync_fonts();
+        let fonts = self.fonts.borrow();
         let spec = Arc::new(ParagraphSpec::from_attributed(text));
-        let paragraph = build_paragraph(&self.collection(), &spec);
+        self.warn_unknown(&spec, &fonts);
+        let paragraph = build_paragraph(&fonts, &spec);
         SkiaPrepared { spec, paragraph: RefCell::new(paragraph), measured: Cell::new(None) }
     }
 
@@ -150,12 +187,8 @@ impl TextEngine for SkiaTextEngine {
     }
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
-        let manager = skia_safe::FontMgr::new();
-        let typeface =
-            manager.new_from_bytes(data, None).ok_or_else(|| "not a TrueType or OpenType font".to_string())?;
-        let mut provider = self.provider.borrow_mut();
-        provider.register_typeface(typeface, None);
-        *self.fonts.borrow_mut() = fonts::collection(&provider);
+        self.registry.register(data)?;
+        self.sync_fonts();
         Ok(())
     }
 }
@@ -408,11 +441,11 @@ impl SkiaTextLayout {
 }
 
 /// Rebuilds the Paragraph from a layout summary. The engine's prepare and the painter both call this.
-pub(crate) fn paragraph_from_spec(fonts: &FontCollection, spec: &ParagraphSpec) -> Paragraph {
+pub(crate) fn paragraph_from_spec(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
     build_paragraph(fonts, spec)
 }
 
-fn build_paragraph(fonts: &FontCollection, spec: &ParagraphSpec) -> Paragraph {
+fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
     let mut style = ParagraphStyle::new();
     // A no-wrap layout is 1e7 pt wide; aligning inside that would put lines off the box, so the
     // paragraph is laid out flush left and the painter aligns the block to the item.
@@ -430,17 +463,19 @@ fn build_paragraph(fonts: &FontCollection, spec: &ParagraphSpec) -> Paragraph {
         }
     }
     if let Some(strut) = &spec.strut {
-        style.set_strut_style(strut_style(strut));
+        let resolved = fonts.resolved(strut.family.as_deref());
+        style.set_strut_style(strut_style(strut, &resolved.families));
     }
-    let mut builder = ParagraphBuilder::new(&style, fonts.clone());
+    let mut builder = ParagraphBuilder::new(&style, fonts.collection().clone());
     for run in &spec.runs {
-        builder.push_style(&run_text_style(&run.style, spec));
+        let resolved = fonts.resolved(run.style.family.as_deref());
+        builder.push_style(&run_text_style(&run.style, spec, &resolved.families));
         builder.add_text(utf16_slice(&spec.text, run.start, run.end));
     }
     builder.build()
 }
 
-fn run_text_style(run: &RunStyle, spec: &ParagraphSpec) -> TextStyle {
+fn run_text_style(run: &RunStyle, spec: &ParagraphSpec, families: &[Arc<str>]) -> TextStyle {
     let mut style = TextStyle::new();
     style.set_color(argb(run.color));
     if let Some(stroke) = spec.stroke {
@@ -453,8 +488,7 @@ fn run_text_style(run: &RunStyle, spec: &ParagraphSpec) -> TextStyle {
     }
     style.set_font_size(run.font_size.max(0.0));
     style.set_font_style(font_style(run.font_weight, run.italic));
-    let family = run.family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY);
-    style.set_font_families(&[family]);
+    style.set_font_families(&family_names(families));
     if run.letter_spacing != 0.0 {
         style.set_letter_spacing(run.letter_spacing);
     }
@@ -491,12 +525,16 @@ fn run_text_style(run: &RunStyle, spec: &ParagraphSpec) -> TextStyle {
     style
 }
 
-fn strut_style(run: &RunStyle) -> StrutStyle {
+fn family_names(families: &[Arc<str>]) -> Vec<&str> {
+    families.iter().map(|name| &**name).collect()
+}
+
+fn strut_style(run: &RunStyle, families: &[Arc<str>]) -> StrutStyle {
     let mut style = StrutStyle::new();
     style.set_strut_enabled(true);
     style.set_font_style(font_style(run.font_weight, run.italic));
     style.set_font_size(run.font_size.max(0.0));
-    style.set_font_families(&[run.family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY)]);
+    style.set_font_families(&family_names(families));
     if let Some(height) = line_height(run) {
         style.set_height(height);
         // Skia reads a strut height only under fHeightOverride.
@@ -619,6 +657,51 @@ fn byte_at(text: &str, offset: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_family_is_warned_about_once() {
+        use nsh_core::{FontFamily, TextSpan};
+        let style = ResolvedTextStyle { font_family: Some(FontFamily::new("Nope")), ..Default::default() };
+        let text = AttributedText {
+            text: "a".to_owned(),
+            spans: vec![TextSpan { start: 0, end: 1, style }],
+            ..Default::default()
+        };
+        let engine = SkiaTextEngine::new();
+        engine.prepare(&text);
+        engine.prepare(&text);
+        assert_eq!(engine.warned.borrow().len(), 1);
+    }
+
+    /// How many families warned about when a text names `family` (Custom is registered).
+    fn warnings_for(family: &str) -> usize {
+        use nsh_core::{FontFamily, TextSpan};
+        let registry = Arc::new(FontRegistry::new(false));
+        registry
+            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .expect("Custom is a font");
+        let engine = SkiaTextEngine::with_fonts(registry);
+        let style = ResolvedTextStyle { font_family: Some(FontFamily::new(family)), ..Default::default() };
+        let text = AttributedText {
+            text: "M".to_owned(),
+            spans: vec![TextSpan { start: 0, end: 1, style }],
+            ..Default::default()
+        };
+        engine.prepare(&text);
+        engine.warned.borrow().len()
+    }
+
+    #[test]
+    fn a_font_list_with_an_entry_that_resolves_warns_about_nothing() {
+        assert_eq!(warnings_for("Nope, Custom"), 0);
+        assert_eq!(warnings_for("'Nope, Inc', Custom"), 0);
+        assert_eq!(warnings_for("sans-serif, Nope"), 0);
+    }
+
+    #[test]
+    fn a_font_list_where_nothing_resolves_warns_about_each_name() {
+        assert_eq!(warnings_for("Nope, Nada"), 2);
+    }
 
     #[test]
     fn utf16_slicing_handles_surrogate_pairs() {

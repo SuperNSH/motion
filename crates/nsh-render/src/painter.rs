@@ -24,13 +24,13 @@ use skia_safe::{
     gradient::{Colors as GradientColors, Gradient, Interpolation, shaders},
     image_filters,
     surfaces::raster_n32_premul,
-    textlayout::{FontCollection, Paragraph, RectHeightStyle, RectWidthStyle, TypefaceFontProvider},
+    textlayout::{Paragraph, RectHeightStyle, RectWidthStyle},
 };
 
 use crate::{
     RenderError,
     canvas::{self, SvgImage},
-    fonts,
+    fonts::{FontRegistry, FontSet},
     hash::Fnv,
     text::{ParagraphSpec, SkiaTextLayout, paragraph_from_spec},
 };
@@ -41,8 +41,8 @@ const MASK_CACHE_LIMIT: usize = 256;
 
 /// Paints display lists with Skia's CPU raster backend.
 pub struct Painter {
-    fonts: FontCollection,
-    provider: TypefaceFontProvider,
+    fonts: FontSet,
+    registry: Arc<FontRegistry>,
     surface: Option<Surface>,
     surface_size: (i32, i32),
     paragraphs: HashMap<u64, Paragraph>,
@@ -62,13 +62,11 @@ impl Default for Painter {
 }
 
 impl Painter {
-    /// A painter with its own FontCollection over the bundled Inter faces.
+    /// A painter over the bundled Inter faces, with no registered fonts.
     pub fn new() -> Self {
-        let provider = fonts::new_provider();
-        let fonts = fonts::collection(&provider);
         Self {
-            fonts,
-            provider,
+            fonts: FontSet::new(false),
+            registry: Arc::new(FontRegistry::new(false)),
             surface: None,
             surface_size: (0, 0),
             paragraphs: HashMap::new(),
@@ -80,6 +78,14 @@ impl Painter {
             asset_root: None,
             skipped: 0,
         }
+    }
+
+    /// The registry the text draws from: the engine's, so painted text uses the fonts it was laid out with.
+    /// A list paints with the first `list.fonts()` of it. Changing it forgets the paragraphs.
+    pub fn set_font_registry(&mut self, registry: Arc<FontRegistry>) {
+        self.fonts = FontSet::new(registry.system_fonts());
+        self.registry = registry;
+        self.paragraphs.clear();
     }
 
     /// The directory `asset:/…` keys and relative image paths resolve against. Call it before
@@ -133,6 +139,14 @@ impl Painter {
         };
         if out.len() != expected {
             return Err(RenderError::FrameSize { expected, actual: out.len() });
+        }
+        let version = list.fonts();
+        let registered = self.registry.version();
+        if version > registered {
+            return Err(RenderError::Fonts { version, registered });
+        }
+        if self.fonts.sync(&self.registry, version) {
+            self.paragraphs.clear();
         }
         self.pixel_ratio = list.pixel_ratio();
         let mut surface = match self.surface.take() {
@@ -590,17 +604,6 @@ impl Painter {
         }
         self.masks.insert(key, image.clone());
         Some(image)
-    }
-
-    /// Applies a font registered after construction: its internal family name becomes selectable.
-    pub fn register_font(&mut self, data: &[u8]) -> Result<(), String> {
-        let manager = skia_safe::FontMgr::new();
-        let typeface =
-            manager.new_from_bytes(data, None).ok_or_else(|| "not a TrueType or OpenType font".to_string())?;
-        self.provider.register_typeface(typeface, None);
-        self.fonts = fonts::collection(&self.provider);
-        self.paragraphs.clear();
-        Ok(())
     }
 }
 
