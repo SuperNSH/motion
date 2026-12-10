@@ -390,7 +390,8 @@ fn dispatch(command: Cmd, cancel: &Cancel) -> Result<(), Error> {
 
 fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
     let props = parse_props(args.props.as_deref())?;
-    // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there.
+    // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there. This names only
+    // the ffmpeg path: the native encoder, and the fallback to it, never reach VideoToolbox.
     if args.crf.is_some()
         && args.bitrate.is_none()
         && args.encoder != EncoderArg::Native

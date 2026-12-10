@@ -152,6 +152,16 @@ pub(super) fn prepare(
     Ok(Some(AudioFeed { reader, output, input, pending: None, done: false, marked: false }))
 }
 
+impl Drop for AudioFeed {
+    fn drop(&mut self) {
+        // SAFETY: a read of the reader's state.
+        if unsafe { self.reader.status() } == AVAssetReaderStatus::Reading {
+            // SAFETY: the reader is reading, the state cancelReading requires.
+            unsafe { self.reader.cancelReading() };
+        }
+    }
+}
+
 impl AudioFeed {
     /// Appends samples for as long as the input is ready. Returns whether any was appended. When the reader
     /// runs out, the input is marked finished (once), so the writer never waits on it.
