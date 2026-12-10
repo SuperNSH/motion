@@ -569,7 +569,7 @@ fn nsh_base_components_are_served() {
 fn an_app_directory_resolves_its_entry_and_keeps_its_capabilities() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app");
     let bundle = compile(&dir).expect("compiles the app directory");
-    assert_eq!(bundle.entry(), dir.join("video.tsx").canonicalize().expect("the entry exists"));
+    assert_eq!(bundle.entry(), plain_path(&dir.join("video.tsx")));
 
     let config: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(bundle.scratch_dir().join("nsh.json")).expect("the merged config"),
@@ -1032,6 +1032,12 @@ fn captions_inside_a_sequence_count_from_its_start() {
     assert_eq!(step_texts(&mut driver, 30), ["seq"], "the word starts at the sequence's frame 0");
 }
 
+fn plain_path(path: &Path) -> PathBuf {
+    let path = path.canonicalize().expect("the path exists");
+    let plain = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")).map(PathBuf::from);
+    plain.unwrap_or(path)
+}
+
 /// A temporary app holding the render fixture as its entry, and nothing else.
 fn scratch_app(entry_fixture: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::Builder::new().prefix("nsh-motion-app-").tempdir().expect("a temp dir");
@@ -1054,7 +1060,7 @@ fn the_preview_entry_compiles_in_place_with_an_imported_image() {
     std::fs::copy(fixture("preview-app/orb.png"), dir.path().join("orb.png")).unwrap();
     std::fs::write(dir.path().join("nsh.json"), "{\"nsh\": \">=0.9.0\"}\n").unwrap();
     let prepared = nsh_motion::preview::prepare(&entry).expect("prepares the preview");
-    let root = dir.path().canonicalize().unwrap();
+    let root = plain_path(dir.path());
     assert!(prepared.entry.starts_with(root.join(".nsh-motion")), "{}", prepared.entry.display());
     assert!(prepared.notice.is_some(), "the config gained the aliases");
     assert!(!root.join(".nsh-motion").join("nsh.json").exists(), "no config under .nsh-motion");

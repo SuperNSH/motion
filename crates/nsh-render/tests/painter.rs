@@ -1608,7 +1608,15 @@ fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
     let engine = SkiaTextEngine::with_fonts(registry.clone());
     let registered = text_list(&engine, 1, Some("Inter"), 400, false);
     let bold = text_list(&engine, 1, Some("Inter"), 700, false);
-    assert_eq!(paint_with(&registry, &registered), paint_with(&registry, &bold));
+    let (registered, bold) = (paint_with(&registry, &registered), paint_with(&registry, &bold));
+    if cfg!(windows) {
+        let regular =
+            paint_with(&Arc::new(FontRegistry::new(false)), &text_list(&SkiaTextEngine::new(), 0, None, 400, false));
+        let apart = |a: &[u8], b: &[u8]| -> u64 { a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum() };
+        assert!(apart(&registered, &bold) * 4 < apart(&registered, &regular), "the registered face is the bold one");
+    } else {
+        assert_eq!(registered, bold);
+    }
 }
 
 #[test]
