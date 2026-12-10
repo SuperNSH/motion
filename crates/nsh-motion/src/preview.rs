@@ -62,11 +62,7 @@ pub fn prepare(entry: &Path) -> Result<Prepared, Error> {
     // The config comes first: an invalid one stops the preview before anything else is written.
     let notice = ensure_config(&app.join("nsh.json"))?;
     let state = app.join(STATE_DIR);
-    // Git ignores the preview's files; an existing ignore file the user edited is left alone.
-    let ignore = state.join(".gitignore");
-    if !ignore.exists() {
-        write_text(&ignore, "*\n")?;
-    }
+    ensure_ignore(&state)?;
     let modules = state.join(MODULE_DIR);
     write_files(&modules, bundle::TSX_FILES)?;
     write_files(&modules, bundle::PLAYER_FILES)?;
@@ -419,6 +415,16 @@ fn write_files(dir: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
 }
 
 /// Writes `text` to `path` (creating its directory) unless the file already holds exactly that text.
+/// Writes `state/.gitignore` as `*`, so git ignores the state directory's files. An ignore file that is there is left
+/// alone, even when the user edited it.
+pub(crate) fn ensure_ignore(state: &Path) -> Result<(), Error> {
+    let ignore = state.join(".gitignore");
+    if !ignore.exists() {
+        write_text(&ignore, "*\n")?;
+    }
+    Ok(())
+}
+
 fn write_text(path: &Path, text: &str) -> Result<(), Error> {
     if std::fs::read_to_string(path).is_ok_and(|current| current == text) {
         return Ok(());

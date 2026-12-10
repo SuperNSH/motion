@@ -22,7 +22,7 @@ use nsh_media::{Backend, Codec, Hardware, probe, resolve_hardware};
 use serde_json::Value;
 
 /// The exit status of an interrupted command: the shell convention for SIGINT.
-const INTERRUPTED: u8 = 130;
+pub(crate) const INTERRUPTED: u8 = 130;
 
 // Output that cannot fail the command: a closed terminal must not panic, because a render that is
 // stopping has to reach its cleanup, and the interrupt message is written after the cancel.
@@ -609,6 +609,7 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     let launch = crate::preview::launch(&nsh, &prepared.entry, target, window, args.port)?;
     let mut child = Process::new(&launch.program)
         .args(&launch.args)
+        .env_remove(crate::runner::RUNNER_ENV)
         .spawn()
         .map_err(|error| Error::io(format!("starting {}", nsh.display()), error))?;
     let stop = if target == Some(crate::preview::PreviewTarget::Web) {
@@ -912,7 +913,7 @@ fn open(path: &Path) -> Result<(), Error> {
         ("xdg-open", &[])
     };
     let mut command = Process::new(program);
-    command.args(args).arg(path);
+    command.args(args).arg(path).env_remove(crate::runner::RUNNER_ENV);
     match command.status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => {

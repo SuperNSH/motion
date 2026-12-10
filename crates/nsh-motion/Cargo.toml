@@ -15,6 +15,10 @@ workspace = true
 name = "nsh-motion"
 path = "src/main.rs"
 
+[features]
+# The runner turns this on: nsh-core keeps the source paths of the app's asset files in a release build.
+declarations = ["nsh-core/declarations"]
+
 [dependencies]
 blake3 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
