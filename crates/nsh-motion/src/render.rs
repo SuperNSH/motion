@@ -1872,14 +1872,14 @@ mod tests {
     }
 
     #[test]
-    fn a_clip_a_scroll_mounts_is_in_the_pre_pass() {
+    fn a_clip_that_a_scroll_mounts_is_in_the_pre_pass() {
         let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/scroll-audio.tsx");
         let bundle = crate::bundle::compile(&entry).unwrap();
         let pass = AudioPass { props: None, composition: None, system_fonts: false, motion_blur: None, scale: 1.0 };
         let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("the pre-pass");
         assert_eq!(clips.len(), 1, "the row the scroll at frame 5 brings into view mounts its clip");
-        let start = clips[0].start_s;
-        assert!((5.0 / 30.0..7.0 / 30.0).contains(&start), "the clip starts when the scroll mounts it: {start}");
+        // A clip starts where its <Sequence> does, whenever it mounts.
+        assert_eq!(clips[0].start_s, 0.0);
     }
 
     #[test]

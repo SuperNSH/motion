@@ -19,9 +19,9 @@ function Scene() {
         estimatedItemSize={40}
         style={{ width: 100, height: 200 }}
       >
-        {(row: () => number) =>
-          row() === 60 ? <Audio src="clip.wav" /> : <View style={{ height: 40, backgroundColor: "#202020" }} />
-        }
+        {(row: () => number) => (
+          <View style={{ height: 40, backgroundColor: "#202020" }}>{row() === 60 ? <Audio src="clip.wav" /> : null}</View>
+        )}
       </List>
     </AbsoluteFill>
   );

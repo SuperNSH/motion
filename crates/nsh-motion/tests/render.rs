@@ -1294,7 +1294,7 @@ fn an_fps_override_renders_the_same_frames_at_the_new_rate() {
     }
     let dir = scratch("fps-override");
     let output = dir.path().join("fps.mp4");
-    let mut job = RenderJob::new(fixture("fps-override.tsx"), &output);
+    let mut job = RenderJob::new(fixture("../fps-override.tsx"), &output);
     job.fps = Some(60.0);
     job.hardware = nsh_media::Hardware::Software;
     render(&job, |_| {}).expect("renders");
