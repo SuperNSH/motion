@@ -16,13 +16,14 @@ use nsh_scene::{
     },
 };
 use skia_safe::{
-    AlphaType, BlendMode, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, Image, ImageInfo, M44,
+    AlphaType, BlendMode, Blender, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, Image, ImageInfo, M44,
     MaskFilter, Matrix as SkMatrix, MipmapMode, Paint as SkPaint, PaintStyle, PathBuilder, PathDirection, PathFillType,
-    Point as SkPoint, RRect, Rect as SkRect, SamplingOptions, Surface, TileMode, Vector,
+    Point as SkPoint, RRect, Rect as SkRect, RuntimeEffect, SamplingOptions, Surface, TileMode, Vector,
     canvas::SaveLayerRec,
     color_filters,
     gradient::{Colors as GradientColors, Gradient, Interpolation, shaders},
     image_filters,
+    runtime_effect::ChildPtr,
     surfaces::raster_n32_premul,
     textlayout::{Paragraph, RectHeightStyle, RectWidthStyle},
 };
@@ -41,6 +42,7 @@ const MASK_CACHE_LIMIT: usize = 256;
 
 /// Paints display lists with Skia's CPU raster backend.
 pub struct Painter {
+    plus_darker: Blender,
     fonts: FontSet,
     registry: Arc<FontRegistry>,
     surface: Option<Surface>,
@@ -65,6 +67,7 @@ impl Painter {
     /// A painter over the bundled Inter faces, with no registered fonts.
     pub fn new() -> Self {
         Self {
+            plus_darker: plus_darker_blender(),
             fonts: FontSet::new(false),
             registry: Arc::new(FontRegistry::new(false)),
             surface: None,
@@ -261,7 +264,14 @@ impl Painter {
                 DisplayItem::SaveLayerBlend { alpha, blend } => {
                     let mut paint = SkPaint::default();
                     paint.set_alpha_f(alpha.clamp(0.0, 1.0));
-                    paint.set_blend_mode(sk_blend(*blend));
+                    match blend {
+                        LayerBlend::Css(nsh_core::BlendMode::PlusDarker) => {
+                            paint.set_blender(self.plus_darker.clone());
+                        }
+                        blend => {
+                            paint.set_blend_mode(sk_blend(*blend));
+                        }
+                    }
                     canvas.save_layer(&SaveLayerRec::default().paint(&paint));
                 }
                 DisplayItem::BackdropFilter { filters, alpha } => draw_backdrop(canvas, filters, *alpha),
@@ -833,15 +843,15 @@ fn last_stop(stops: &[scene::GradientStop]) -> Option<scene::Rgba> {
 }
 
 pub(crate) fn gradient_colors(stops: &[scene::GradientStop], repeat: Option<(f32, f32)>) -> (Vec<Color4f>, Vec<f32>) {
-    let mut colors: Vec<Color4f> = stops.iter().map(|stop| Color4f::from(rgba_color(stop.color))).collect();
-    let mut positions: Vec<f32> = stops
-        .iter()
-        .map(|stop| match repeat {
-            // The span between the end stops becomes the unit range that the tile mode repeats.
-            Some((first, last)) => ((stop.offset - first) / (last - first)).clamp(0.0, 1.0),
-            None => stop.offset.clamp(0.0, 1.0),
-        })
-        .collect();
+    let placed: Vec<(f32, scene::Rgba)> = match repeat {
+        // The span between the end stops becomes the unit range that the tile mode repeats.
+        Some((first, last)) => {
+            stops.iter().map(|stop| (((stop.offset - first) / (last - first)).clamp(0.0, 1.0), stop.color)).collect()
+        }
+        None => visible_stops(stops),
+    };
+    let mut colors: Vec<Color4f> = placed.iter().map(|(_, color)| Color4f::from(rgba_color(*color))).collect();
+    let mut positions: Vec<f32> = placed.iter().map(|(offset, _)| *offset).collect();
     if colors.is_empty() {
         colors.push(Color4f::from(Color::TRANSPARENT));
         positions.push(0.0);
@@ -856,6 +866,53 @@ pub(crate) fn gradient_colors(stops: &[scene::GradientStop], repeat: Option<(f32
         }
     }
     (colors, positions)
+}
+
+/// The stops of a gradient that does not repeat, inside [0, 1]. CSS draws the colors at the ends by
+/// interpolating the stops around them, so stops outside the range still shape the visible colors.
+fn visible_stops(stops: &[scene::GradientStop]) -> Vec<(f32, scene::Rgba)> {
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(stops.len() + 2);
+    if first.offset < 0.0 {
+        out.push((0.0, color_at(stops, 0.0)));
+    }
+    out.extend(stops.iter().filter(|stop| (0.0..=1.0).contains(&stop.offset)).map(|stop| (stop.offset, stop.color)));
+    if last.offset > 1.0 && out.last().is_none_or(|&(offset, _)| offset < 1.0) {
+        out.push((1.0, color_at(stops, 1.0)));
+    }
+    out
+}
+
+/// The color at `t` of a gradient whose stops are sorted: the segment's colors interpolated
+/// premultiplied, as CSS does, and the end stops' colors beyond the ends.
+fn color_at(stops: &[scene::GradientStop], t: f32) -> scene::Rgba {
+    match stops.iter().rposition(|stop| stop.offset <= t) {
+        None => stops[0].color,
+        Some(i) if i + 1 == stops.len() => stops[i].color,
+        Some(i) => {
+            let (a, b) = (stops[i], stops[i + 1]);
+            let f = (t - a.offset) / (b.offset - a.offset);
+            let (ca, cb) = (a.color, b.color);
+            let (aa, ab) = (f32::from(ca.a) / 255.0, f32::from(cb.a) / 255.0);
+            let alpha = aa + (ab - aa) * f;
+            let channel = |x: u8, y: u8| {
+                let (px, py) = (f32::from(x) * aa, f32::from(y) * ab);
+                px + (py - px) * f
+            };
+            if alpha <= 0.0 {
+                return scene::Rgba::TRANSPARENT;
+            }
+            let unpremultiply = |p: f32| (p / alpha).round().clamp(0.0, 255.0) as u8;
+            scene::Rgba::new(
+                unpremultiply(channel(ca.r, cb.r)),
+                unpremultiply(channel(ca.g, cb.g)),
+                unpremultiply(channel(ca.b, cb.b)),
+                (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+            )
+        }
+    }
 }
 
 fn tile_mode(repeat: Option<(f32, f32)>) -> TileMode {
@@ -927,6 +984,20 @@ fn shape_path(shape: &scene::ClipShape) -> skia_safe::Path {
     builder.detach()
 }
 
+/// The `plus-darker` blend (Compositing 2) on premultiplied colors: alpha min(1, as + ab) and color
+/// max(0, min(1, as + ab) - ((as - cs) + (ab - cb))). Skia has no blend mode for it.
+const PLUS_DARKER_SKSL: &str = "half4 main(half4 src, half4 dst) {
+    half alpha = min(src.a + dst.a, 1.0);
+    return half4(max(half3(0.0), alpha - ((src.a - src.rgb) + (dst.a - dst.rgb))), alpha);
+}";
+
+fn plus_darker_blender() -> Blender {
+    // The SkSL is fixed and valid for every Skia build, so a failure here is a broken build.
+    let effect = RuntimeEffect::make_for_blender(PLUS_DARKER_SKSL, None).expect("the plus-darker blender compiles");
+    let no_children: Option<&[ChildPtr]> = None;
+    effect.make_blender(Data::new_empty(), no_children).expect("the plus-darker blender is made")
+}
+
 fn sk_blend(blend: LayerBlend) -> BlendMode {
     match blend {
         LayerBlend::DestinationIn => BlendMode::DstIn,
@@ -948,7 +1019,7 @@ fn sk_blend(blend: LayerBlend) -> BlendMode {
             nsh_core::BlendMode::Color => BlendMode::Color,
             nsh_core::BlendMode::Luminosity => BlendMode::Luminosity,
             nsh_core::BlendMode::PlusLighter => BlendMode::Plus,
-            // Linear burn has no Skia blend mode; the scene draws it as normal and counts it.
+            // Drawn with the plus-darker blender in the layer paint instead (see `plus_darker_blender`).
             nsh_core::BlendMode::PlusDarker => BlendMode::SrcOver,
         },
     }

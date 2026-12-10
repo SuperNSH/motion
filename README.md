@@ -294,6 +294,7 @@ includes the same three features, so CI downloads Skia instead of building it.
   (`nsh run`), and a render never imports it.
 - Video renders make a cheap engine-only pre-pass over the whole duration to collect `<Audio>`
   clips, because ffmpeg's inputs must be known before it starts.
-- Attachments inside text are not painted. Not painted (nsh-scene counts them): glass and native
-  backdrop materials, `mixBlendMode: plus-darker`, and `borderCurve: "continuous"` on borders, box shadows
+- Views inside `<Text>` sit on the baseline, with their bottom edge on it. `verticalAlign` and a view's own baseline are
+  not applied: the display list does not hash them, so they cannot move the text. Not painted (nsh-scene counts them):
+  glass and native backdrop materials, and `borderCurve: "continuous"` on borders, box shadows
   and image clips (circular there).

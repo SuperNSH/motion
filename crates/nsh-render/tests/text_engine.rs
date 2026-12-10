@@ -272,3 +272,28 @@ fn a_registered_face_replaces_the_bundled_face_of_its_weight() {
     assert_ne!(bundled_regular, bundled_bold);
     assert_eq!(text(600), bundled_semibold, "a weight the registered face does not match keeps its bundled face");
 }
+
+#[test]
+fn an_inline_attachment_takes_its_width_and_stands_on_the_baseline_between_the_letters() {
+    // "ab", then a 40 x 20 box, then "cd": the line is 40 wider than "abcd", and the box starts where "ab" ends.
+    let engine = SkiaTextEngine::new();
+    let style = ResolvedTextStyle { font_size: px(20.0), ..Default::default() };
+    let mut boxed = AttributedText::default();
+    boxed.push("ab", style.clone());
+    boxed.push_attachment(Size::new(px(40.0), px(20.0)), style.clone());
+    boxed.push("cd", style.clone());
+    let mut plain = AttributedText::default();
+    plain.push("abcd", style.clone());
+    let mut ab = AttributedText::default();
+    ab.push("ab", style);
+    let prepared = engine.prepare(&boxed);
+    let size = engine.measure(&prepared, None);
+    assert!((size.width.0 - (width_of(&engine, &plain) + 40.0)).abs() < 0.5, "the box is 40 wide in the line");
+    let layout = engine.layout(&prepared, size);
+    let placed = engine.attachments(&layout);
+    assert_eq!(placed.len(), 1);
+    let point = placed[0].expect("the box is on a line");
+    assert!((point.x.0 - width_of(&engine, &ab)).abs() < 0.5, "the box starts where \"ab\" ends: {point:?}");
+    let baseline = engine.first_baseline(&prepared, size.width).expect("a baseline");
+    assert!((point.y.0 + 20.0 - baseline.0).abs() < 0.5, "the box stands on the baseline: {point:?}");
+}

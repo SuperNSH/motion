@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: `mixBlendMode: plus-darker` is painted, not drawn as normal. Gradient stops outside 0-100% shape the
+  colors at the ends, and a zero-length repeating gradient paints the average of its stops.
+- `nsh-motion`: views inside `<Text>` take their width in the line and sit on its baseline (SkParagraph placeholders);
+  `verticalAlign` is not applied yet.
+- `nsh-motion`: variable fonts take the requested weight as their `wght` axis.
+- `nsh-motion`: canvas `drawImage` of an SVG honours its source rectangle and the canvas shadow.
 - `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,
   ProRes 4444 and VP9 (WebM with a transparent or translucent background).
 - `nsh-motion`: JPEG stills (`still -o out.jpg`) and `frames --format jpeg`, with `--quality` 1-100 (default 90). JPEG and the

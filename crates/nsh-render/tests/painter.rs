@@ -1478,3 +1478,101 @@ fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
     let bold = text_list(&engine, 1, Some("Inter"), 700, false);
     assert_eq!(paint_with(&registry, &registered), paint_with(&registry, &bold));
 }
+
+#[test]
+fn a_stop_outside_the_range_shapes_the_colors_at_the_ends() {
+    // The stops are red at -0.5 and transparent green at 1.5, so the ends are a quarter and three quarters
+    // of the way between them. CSS interpolates premultiplied: the green adds no green to the red.
+    let mut list = plain(Rgba::BLACK, 100.0);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        paint: Paint::Linear(LinearGradient {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(100.0, 0.0),
+            stops: vec![
+                GradientStop::new(-0.5, Rgba::new(255, 0, 0, 255)),
+                GradientStop::new(1.5, Rgba::new(0, 255, 0, 0)),
+            ],
+            repeat: None,
+        }),
+    });
+    let frame = paint_any(&list);
+    // Alpha 0.75 of red over black at the left edge, 0.25 at the right; no green either way.
+    assert_near(pixel_at(&frame, 100, 0, 50), [191, 0, 0, 255], 4);
+    assert_near(pixel_at(&frame, 100, 99, 50), [64, 0, 0, 255], 4);
+}
+
+/// CSS plus-darker on premultiplied colors, straight in and out: alpha min(1, as + ab), color
+/// max(0, min(1, as + ab) - ((as - cs) + (ab - cb))).
+fn plus_darker_formula(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
+    let (sa, da) = (src[3], dst[3]);
+    let alpha = (sa + da).min(1.0);
+    let premultiplied = |c: usize| (alpha - ((sa - src[c] * sa) + (da - dst[c] * da))).max(0.0);
+    [premultiplied(0) / alpha, premultiplied(1) / alpha, premultiplied(2) / alpha, alpha]
+}
+
+#[test]
+fn plus_darker_blends_as_css_defines_it() {
+    // Opaque colors give max(0, Cs + Cb - 1); the half-transparent cases take the premultiplied form.
+    let cases: [([u8; 4], [u8; 4]); 3] = [
+        ([200, 100, 50, 255], [100, 150, 200, 255]),
+        ([200, 100, 50, 128], [100, 150, 200, 128]),
+        ([200, 100, 50, 255], [100, 150, 200, 128]),
+    ];
+    for (dst, src) in cases {
+        let mut list = plain(Rgba::TRANSPARENT, 100.0);
+        list.push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            paint: Paint::solid(Rgba::new(dst[0], dst[1], dst[2], dst[3])),
+        });
+        list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::Css(nsh_core::BlendMode::PlusDarker) });
+        list.push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            paint: Paint::solid(Rgba::new(src[0], src[1], src[2], src[3])),
+        });
+        list.push(DisplayItem::Restore);
+        let frame = paint_any(&list);
+        let expected = plus_darker_formula(dst.map(|c| f32::from(c) / 255.0), src.map(|c| f32::from(c) / 255.0))
+            .map(|c| (c * 255.0).round() as u8);
+        assert_near(pixel_at(&frame, 100, 50, 50), expected, 3);
+    }
+}
+
+#[test]
+fn a_variable_font_paints_each_weight_it_has() {
+    // The macOS system font has a weight axis. The test reads it where it is installed and skips elsewhere;
+    // its bytes are never copied into the repository.
+    let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") else {
+        eprintln!("skipped: /System/Library/Fonts/SFNS.ttf is not installed");
+        return;
+    };
+    let family = nsh_core::font_family(&bytes).expect("the system font names a family");
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(&bytes).expect("the face registers");
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let at_weight = |weight: u16| paint_with(&registry, &text_list(&engine, 1, Some(&family), weight, false));
+    assert_ne!(at_weight(500), at_weight(700), "weights 500 and 700 are different outlines of the variable font");
+}
+
+#[test]
+fn a_backdrop_filter_in_a_translucent_group_samples_only_the_group() {
+    // An opacity below 1 makes the group the backdrop root (filter-effects-2): its blur sees what is drawn
+    // inside the group, which is nothing here, so the red | blue page behind shows unchanged. Sampling the page
+    // instead would blur its seam into the group.
+    let seam_page = |group: bool| {
+        let mut list = plain(Rgba::BLACK, 100.0);
+        list.push(solid_rect(0.0, 0.0, 50.0, 100.0, Rgba::new(255, 0, 0, 255)));
+        list.push(solid_rect(50.0, 0.0, 50.0, 100.0, Rgba::new(0, 0, 255, 255)));
+        if group {
+            list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
+            list.push(DisplayItem::Save);
+            list.push(DisplayItem::ClipRect(Rect::new(0.0, 0.0, 100.0, 100.0)));
+            list.push(DisplayItem::BackdropFilter { filters: vec![LayerFilter::Blur { sigma: 4.0 }], alpha: 1.0 });
+            list.push(DisplayItem::Restore);
+            list.push(DisplayItem::Restore);
+        }
+        paint_any(&list)
+    };
+    assert_eq!(seam_page(true), seam_page(false), "the group's backdrop is its own, empty, layer");
+    assert_eq!(pixel_at(&seam_page(true), 100, 49, 50), [255, 0, 0, 255], "the seam is not blurred");
+}

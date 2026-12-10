@@ -9,7 +9,7 @@ use std::{
 
 use nsh_core::{FamilyName, for_each_font_family};
 use skia_safe::{
-    Data, FontMgr, FontStyle, Typeface,
+    Data, FontMgr, FontStyle, FourByteTag, Typeface,
     textlayout::{FontCollection, TypefaceFontProvider},
 };
 
@@ -101,6 +101,8 @@ pub(crate) struct FontSet {
     faces: Vec<(Arc<str>, Typeface)>,
     /// The bundled Inter faces, parsed once.
     bundled: Vec<Typeface>,
+    /// The registered families whose face has a `wght` axis: their runs take the run's weight as it.
+    weight_axis: Vec<Arc<str>>,
     /// The system's font manager, when system fonts are on.
     installed: Option<FontMgr>,
     inter: Arc<str>,
@@ -120,6 +122,7 @@ impl FontSet {
             registered: Vec::new(),
             faces: Vec::new(),
             bundled,
+            weight_axis: Vec::new(),
             installed: system.then(FontMgr::new),
             inter: Arc::from(DEFAULT_FONT_FAMILY),
             resolved: RefCell::new(HashMap::new()),
@@ -148,12 +151,20 @@ impl FontSet {
                     font.family.clone()
                 }
             };
+            if typeface.variation_design_parameters().is_some_and(|axes| axes.iter().any(|axis| axis.tag == WGHT)) {
+                self.weight_axis.push(name.clone());
+            }
             self.faces.push((name, typeface));
         }
         self.version = version;
         self.resolved.get_mut().clear();
         self.collection = collection(&provider(&self.faces, &self.bundled), self.system);
         true
+    }
+
+    /// Whether one of `families` is a registered variable font with a weight axis.
+    pub(crate) fn varies_weight(&self, families: &[Arc<str>]) -> bool {
+        self.weight_axis.iter().any(|name| families.contains(name))
     }
 
     /// The families and warnings of the font list `requested`, computed once per list text.
@@ -219,6 +230,9 @@ impl FontSet {
         if family.eq_ignore_ascii_case(name) { Some(Arc::from(family)) } else { None }
     }
 }
+
+/// The OpenType weight axis tag.
+pub(crate) const WGHT: FourByteTag = FourByteTag::new(u32::from_be_bytes(*b"wght"));
 
 fn push_unique(families: &mut Vec<Arc<str>>, family: &Arc<str>) {
     if !families.contains(family) {

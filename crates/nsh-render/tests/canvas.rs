@@ -1101,3 +1101,43 @@ fn a_shadowed_gradient_text_under_destination_in_keeps_the_shadow_too() {
     assert!(text_only > 0, "the text keeps some of the white under it");
     assert!(with_shadow > text_only, "the shadow, past the glyph, is kept too: {with_shadow} vs {text_only}");
 }
+
+#[test]
+fn an_svg_draw_image_takes_its_source_rectangle() {
+    // split.svg is red on its left half. Its left half alone fills the destination red; the whole SVG is black on the right.
+    let list = canvas_list(
+        None,
+        drawing(vec![draw_image(
+            "asset:/images/split.svg",
+            Some(Bounds::new(
+                point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                GSize::new(ScaledPixels(5.0), ScaledPixels(10.0)),
+            )),
+            [0.0, 0.0, 40.0, 40.0],
+        )]),
+    );
+    let mut painter = painter_with(assets("svg-source-rect"));
+    let mut out = vec![0; WIDTH as usize * HEIGHT as usize * 4];
+    painter.paint(&list, &mut out).expect("paint");
+    assert_eq!(painter.skipped(), 0, "a source rectangle of an SVG is drawn, not skipped");
+    assert_eq!(pixel(&out, 30, 20), RED, "the source's red left half fills the destination's right part");
+}
+
+#[test]
+fn an_svg_draw_image_casts_its_shadow() {
+    // The left half of split.svg is red, the right half empty: a green shadow offset by 10 shows where the
+    // empty half is.
+    let list = canvas_list(
+        None,
+        drawing(vec![
+            CanvasOp::ShadowColor(Color::rgba(0, 255, 0, 255)),
+            CanvasOp::ShadowOffset(point(Points(10.0), Points(0.0))),
+            draw_image("asset:/images/split.svg", None, [0.0, 0.0, 20.0, 20.0]),
+        ]),
+    );
+    let mut painter = painter_with(assets("svg-shadow"));
+    let mut out = vec![0; WIDTH as usize * HEIGHT as usize * 4];
+    painter.paint(&list, &mut out).expect("paint");
+    let shadow = pixel(&out, 15, 10);
+    assert!(shadow[1] > 200 && shadow[0] < 60, "the SVG's shadow past its red half: {shadow:?}");
+}
