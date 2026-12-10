@@ -1279,3 +1279,10 @@ fn inputs_show_their_value_or_their_placeholder() {
     assert!((100..=160).contains(&placeholder), "a dimmed placeholder: {placeholder}");
     assert!(value > 240, "a white value: {value}");
 }
+
+#[test]
+fn rows_that_hold_a_delay_render_are_shown_whole_in_the_frame_of_a_jump() {
+    let frames = fixture_frames("delay-rows.tsx", 1, 8);
+    assert_eq!(colour_at(&frames[5], 50, 60), [0, 0, 255], "the row the jump shows is released");
+    assert!((0..200).all(|y| colour_at(&frames[5], 50, y) != [128, 128, 128]), "no row of the jump is still grey");
+}

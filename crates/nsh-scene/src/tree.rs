@@ -134,6 +134,10 @@ struct Node {
     placed: bool,
     scroll: Option<Box<ScrollRecord>>,
     input: Option<Box<InputRecord>>,
+    /// A screen shows a native header (its ScreenConfig's header_visible).
+    header_visible: bool,
+    /// The screen's ScreenConfig has a title.
+    header_titled: bool,
 }
 
 #[derive(Clone)]
@@ -288,6 +292,8 @@ impl Default for Node {
             placed: false,
             scroll: None,
             input: None,
+            header_visible: false,
+            header_titled: false,
         }
     }
 }
@@ -563,9 +569,12 @@ impl Scene {
                     self.drop_item(item);
                     return;
                 };
+                // A move already heading to this frame goes on, with or without a transition in this batch: it is not
+                // restarted (Windows returns here too).
+                if node.live.as_ref().and_then(Live::frame_target) == Some(*frame) {
+                    return;
+                }
                 match update {
-                    // A move already heading to this frame goes on: it is not restarted.
-                    Some(_) if node.live.as_ref().and_then(Live::frame_target) == Some(*frame) => {}
                     // A view laid out before moves on from the frame it shows now, which may be part way
                     // through an earlier move.
                     Some(transition) if node.frame != Bounds::default() => {
@@ -762,9 +771,11 @@ impl Scene {
             MountItem::ScreenConfig { id, config } => {
                 // content_background paints the window's own color under the page. A video's surface is already that
                 // color (the clear color), so nothing is drawn for it.
-                if config.header_visible && config.title.is_some() {
-                    self.stats.note_view("Navigation header", *id);
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.header_visible = config.header_visible;
+                    node.header_titled = config.title.is_some();
                 }
+                self.note_header(*id);
             }
             // Nothing a video shows depends on these.
             MountItem::TreeOrder(_)
@@ -889,7 +900,23 @@ impl Scene {
                 node.live.get_or_insert_with(Live::default).appear(transition);
             }
         }
+        if self.nodes.get(&child).is_some_and(|n| n.kind == ViewKind::HeaderItem) {
+            self.note_header(parent);
+        }
         true
+    }
+
+    /// Counts screen `id` as showing a native header when it shows one with a title or with header items. A
+    /// video draws no native header, so the render names the ones it left out.
+    fn note_header(&mut self, id: u32) {
+        let Some(node) = self.nodes.get(&id) else {
+            return;
+        };
+        let header_items =
+            node.children.iter().any(|c| self.nodes.get(c).is_some_and(|n| n.kind == ViewKind::HeaderItem));
+        if node.header_visible && (node.header_titled || header_items) {
+            self.stats.note_view("Navigation header", id);
+        }
     }
 
     fn detach(&mut self, id: u32) {
@@ -1205,8 +1232,21 @@ impl Scene {
     /// of its frame.
     fn paint_children(&self, node: &Node, frame: Bounds<Points>, list: &mut DisplayList) {
         if node.kind == ViewKind::Stack {
-            if let Some(top) = node.children.iter().rev().find(|child| !self.leaving(**child)) {
+            // The top screen is the last child that is no modal, header item or input accessory, and not leaving.
+            // The modals paint over it, in their order.
+            let screen = |id: u32| {
+                !self.nodes.get(&id).is_some_and(|n| {
+                    matches!(n.kind, ViewKind::Modal | ViewKind::HeaderItem | ViewKind::InputAccessory)
+                })
+            };
+            if let Some(top) = node.children.iter().rev().find(|child| screen(**child) && !self.leaving(**child)) {
                 self.paint_node(*top, list, None);
+            }
+            for child in &node.children {
+                let modal = self.nodes.get(child).is_some_and(|n| n.kind == ViewKind::Modal);
+                if modal && !self.leaving(*child) {
+                    self.paint_node(*child, list, None);
+                }
             }
             return;
         }
@@ -1220,14 +1260,15 @@ impl Scene {
         let viewport = frame.size;
         let reported = scroll.reported(viewport);
         // Whole device pixels, so that the edges two cells share stay sharp while they scroll.
-        let snap = |offset: Points| (offset.0 * pr).round() / pr;
-        let (ox, oy) = (snap(reported.x), snap(reported.y));
+        // The offset in whole device pixels: the translations use these, so the cells stay on pixel edges.
+        let (dx, dy) = ((reported.x.0 * pr).round(), (reported.y.0 * pr).round());
+        let (ox, oy) = (dx / pr, dy / pr);
         let main = if scroll.horizontal { ox } else { oy };
         list.push(DisplayItem::Save);
         if scroll.mirrored {
-            list.push(DisplayItem::Translate { x: 0.0, y: -oy * pr });
+            list.push(DisplayItem::Translate { x: 0.0, y: -dy });
         } else {
-            list.push(DisplayItem::Translate { x: -ox * pr, y: -oy * pr });
+            list.push(DisplayItem::Translate { x: -dx, y: -dy });
         }
         // A right-to-left horizontal list runs its sticky cells the other way.
         let flip = if scroll.mirrored { -1.0 } else { 1.0 };
@@ -4289,5 +4330,97 @@ mod tests {
         assert_eq!(alpha_layers(&scene.display_list()), 0, "still inside the delay");
         scene.tick(1.0);
         assert_eq!(alpha_layers(&scene.display_list()), 1, "half way through the 1000 ms after the 500 ms delay");
+    }
+
+    #[test]
+    fn a_stack_paints_its_top_screen_under_its_modals() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::Stack },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 100.0, 100.0) },
+            MountItem::Create { id: 3, kind: ViewKind::Screen },
+            MountItem::Insert { parent: 2, child: 3, before: None },
+            MountItem::Frame { id: 3, frame: frame(0.0, 0.0, 100.0, 100.0) },
+            MountItem::ViewStyle {
+                id: 3,
+                style: Box::new(ViewStyle { background_color: red(), ..Default::default() }),
+            },
+            MountItem::Create { id: 4, kind: ViewKind::Modal },
+            MountItem::Insert { parent: 2, child: 4, before: None },
+            MountItem::Frame { id: 4, frame: frame(0.0, 0.0, 100.0, 100.0) },
+            MountItem::ViewStyle {
+                id: 4,
+                style: Box::new(ViewStyle { background_color: blue(), ..Default::default() }),
+            },
+        ]));
+        // The modal is not the top screen: the screen paints, and the modal over it.
+        assert_eq!(solid_fills(&scene.display_list()), vec![Rgba::from_color(red()), Rgba::from_color(blue())]);
+        // A screen pushed after the modal is the top screen; the modal still paints over it.
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 5, kind: ViewKind::Screen },
+            MountItem::Insert { parent: 2, child: 5, before: None },
+            MountItem::Frame { id: 5, frame: frame(0.0, 0.0, 100.0, 100.0) },
+            MountItem::ViewStyle {
+                id: 5,
+                style: Box::new(ViewStyle { background_color: Color::rgba(0, 255, 0, 255), ..Default::default() }),
+            },
+        ]));
+        assert_eq!(solid_fills(&scene.display_list()), vec![Rgba::new(0, 255, 0, 255), Rgba::from_color(blue())]);
+    }
+
+    #[test]
+    fn a_frame_equal_to_a_running_moves_target_does_not_restart_it() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(view_items(2, 0.0, 0.0, 10.0, 10.0, red())));
+        scene.apply(&batch(vec![
+            layout_update(linear(1000.0)),
+            MountItem::Frame { id: 2, frame: frame(10.0, 0.0, 10.0, 10.0) },
+        ]));
+        scene.tick(0.0);
+        scene.tick(0.5);
+        assert!((origin_x(&scene, 2) - 5.0).abs() < 1e-4);
+        // Without a transition, the target does not jump the view: the move goes on to it.
+        scene.apply(&batch(vec![MountItem::Frame { id: 2, frame: frame(10.0, 0.0, 10.0, 10.0) }]));
+        assert_eq!(origin_x(&scene, 2), 5.0, "no jump");
+        // With a transition in the batch, the same target does not restart the move (a restart would be at 5 now).
+        scene.apply(&batch(vec![
+            layout_update(linear(1000.0)),
+            MountItem::Frame { id: 2, frame: frame(10.0, 0.0, 10.0, 10.0) },
+        ]));
+        scene.tick(1.0);
+        assert_eq!(origin_x(&scene, 2), 10.0, "the move that was running finishes at its time");
+    }
+
+    #[test]
+    fn a_scroll_offset_is_a_whole_device_pixel_at_any_pixel_ratio() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.5);
+        scroll_view_at(&mut scene, 2, (50.0, 100.0), (50.0, 500.0));
+        let mut items = view_items(3, 0.0, 0.0, 50.0, 20.0, red());
+        items.push(MountItem::Insert { parent: 2, child: 3, before: None });
+        items.push(scroll_to(2, 0.0, 10.4, false));
+        scene.apply(&batch(items));
+        // 10.4 points are 15.6 device pixels: the list is moved by 16, a whole pixel.
+        assert_eq!(drawn_at(&scene.display_list(), red()), (0.0, -16.0));
+    }
+
+    #[test]
+    fn a_visible_header_without_a_title_counts_when_it_has_header_items() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::Screen },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 100.0, 100.0) },
+            MountItem::ScreenConfig {
+                id: 2,
+                config: Box::new(ScreenConfig { header_visible: true, ..Default::default() }),
+            },
+        ]));
+        assert_eq!(scene.stats().views_left_out("Navigation header"), 0, "no title and no header items");
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 3, kind: ViewKind::HeaderItem },
+            MountItem::Insert { parent: 2, child: 3, before: None },
+        ]));
+        assert_eq!(scene.stats().views_left_out("Navigation header"), 1, "its header items are its header");
     }
 }
