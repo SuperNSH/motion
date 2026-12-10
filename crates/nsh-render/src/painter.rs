@@ -806,18 +806,22 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
             );
             // Sweep angles are degrees clockwise from 3 o'clock; CSS is radians from 12 o'clock.
             let start = (gradient.start_angle - FRAC_PI_2).to_degrees();
-            // Skia's sweep has its own seam at 3 o'clock and clamps beyond its angles there. So the sweep runs
-            // from 0 degrees, and a rotation about the center turns that to `from` plus the first stop.
+            // Skia's sweep clamps past its own angles, so `conic_rotation` turns a full sweep to `from`.
             let (first, last) = gradient.repeat.unwrap_or((0.0, 1.0));
-            let (s, c) = (start + first * 360.0).to_radians().sin_cos();
-            let (cx, cy) = (gradient.center.x, gradient.center.y);
-            let rotation = SkMatrix::new_all(c, -s, cx - c * cx + s * cy, s, c, cy - s * cx - c * cy, 0.0, 0.0, 1.0);
+            let rotation = conic_rotation(gradient.center.x, gradient.center.y, start + first * 360.0);
             let sweep = (0.0, (last - first) * 360.0);
             let shader = shaders::sweep_gradient(sk_point(gradient.center), sweep, &spec, Some(&rotation))?;
             paint.set_shader(shader);
         }
     }
     Some(paint)
+}
+
+/// The local matrix of a sweep gradient whose zero sits at `origin` degrees about (`cx`, `cy`). Skia's
+/// sweep clamps past its own angles, so the sweep always runs a full turn from zero and this turns it.
+pub(crate) fn conic_rotation(cx: f32, cy: f32, origin: f32) -> SkMatrix {
+    let (s, c) = origin.to_radians().sin_cos();
+    SkMatrix::new_all(c, -s, cx - c * cx + s * cy, s, c, cy - s * cx - c * cy, 0.0, 0.0, 1.0)
 }
 
 fn last_stop(stops: &[scene::GradientStop]) -> Option<scene::Rgba> {
