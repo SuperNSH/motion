@@ -13,6 +13,7 @@ pub mod error;
 pub mod exact;
 mod gpu_views;
 pub mod init;
+mod kit;
 pub mod preview;
 pub mod render;
 mod runner;

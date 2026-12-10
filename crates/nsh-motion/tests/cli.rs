@@ -1175,6 +1175,44 @@ fn the_skill_api_table_and_types_line_match_the_exports_of_the_index() {
     }
 }
 
+#[test]
+fn every_export_of_a_feature_module_is_in_a_reference_page() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let index = std::fs::read_to_string(root.join("tsx/index.tsx")).unwrap();
+    let pages: String = std::fs::read_dir(root.join("skills/nsh-motion/reference"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    let modules: Vec<&str> =
+        index.lines().filter_map(|line| line.strip_prefix("export * from \"./")?.strip_suffix("\";")).collect();
+    assert!(modules.len() >= 10, "{modules:?}");
+    for module in modules {
+        let file = ["ts", "tsx"]
+            .iter()
+            .map(|extension| root.join(format!("tsx/{module}.{extension}")))
+            .find(|path| path.exists())
+            .unwrap_or_else(|| panic!("tsx/{module} does not exist"));
+        for (name, rest) in feature_exports(&std::fs::read_to_string(file).unwrap()) {
+            assert!(
+                pages.contains(&format!("`{name}`")) || pages.contains(&format!("`<{name}>`")),
+                "tsx/{module} exports `{name}` ({rest}), which no page in skills/nsh-motion/reference names"
+            );
+        }
+    }
+}
+
+fn feature_exports(source: &str) -> Vec<(String, String)> {
+    source
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("export ")?;
+            let rest = rest.strip_prefix("async ").unwrap_or(rest);
+            let named = rest.strip_prefix("function ").or_else(|| rest.strip_prefix("const "))?;
+            Some((identifier(named.trim_start_matches(['*', ' '])), line.to_owned()))
+        })
+        .collect()
+}
+
 fn identifier(text: &str) -> String {
     text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect()
 }
@@ -1185,6 +1223,9 @@ fn exports(source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut lines = source.lines();
     while let Some(line) = lines.next() {
         let Some(rest) = line.trim_start().strip_prefix("export ") else { continue };
+        if rest.starts_with("* from ") {
+            continue;
+        }
         if let Some(rest) = rest.strip_prefix("function ").or_else(|| rest.strip_prefix("const ")) {
             values.insert(identifier(rest));
         } else if let Some(rest) = rest.strip_prefix("type ").filter(|rest| !rest.starts_with('{')) {

@@ -24,6 +24,26 @@ use crate::error::Error;
 pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("index.tsx", include_str!("../../../tsx/index.tsx")),
     ("captions.tsx", include_str!("../../../tsx/captions.tsx")),
+    ("kit.ts", include_str!("../../../tsx/kit.ts")),
+    ("timing.ts", include_str!("../../../tsx/timing.ts")),
+    ("easing.ts", include_str!("../../../tsx/easing.ts")),
+    ("color.ts", include_str!("../../../tsx/color.ts")),
+    ("noise.ts", include_str!("../../../tsx/noise.ts")),
+    ("keyframes.ts", include_str!("../../../tsx/keyframes.ts")),
+    ("animate.tsx", include_str!("../../../tsx/animate.tsx")),
+    ("timeline.ts", include_str!("../../../tsx/timeline.ts")),
+    ("camera.tsx", include_str!("../../../tsx/camera.tsx")),
+    ("caption-io.ts", include_str!("../../../tsx/caption-io.ts")),
+    ("text.tsx", include_str!("../../../tsx/text.tsx")),
+    ("path.ts", include_str!("../../../tsx/path.ts")),
+    ("shapes.tsx", include_str!("../../../tsx/shapes.tsx")),
+    ("audio-data.ts", include_str!("../../../tsx/audio-data.ts")),
+    ("layer.tsx", include_str!("../../../tsx/layer.tsx")),
+    ("effects.tsx", include_str!("../../../tsx/effects.tsx")),
+    ("charts.tsx", include_str!("../../../tsx/charts.tsx")),
+    ("code.tsx", include_str!("../../../tsx/code.tsx")),
+    ("blocks.tsx", include_str!("../../../tsx/blocks.tsx")),
+    ("schema.ts", include_str!("../../../tsx/schema.ts")),
     ("host.ts", include_str!("../../../tsx/host.ts")),
     ("math.ts", include_str!("../../../tsx/math.ts")),
     ("transitions.tsx", include_str!("../../../tsx/transitions.tsx")),
@@ -192,7 +212,8 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
     }
     // The entry imports from these sets: nsh/base's and the app's, as nsh run serves them. The driver's engine
     // serves the same ones.
-    let ui_sets: Vec<SetDescription> = options.extensions.ui_sets().iter().map(SetDescription::from).collect();
+    let ui_sets: Vec<SetDescription> =
+        options.extensions.ui_sets().iter().flat_map(Registry::sets).map(SetDescription::from).collect();
     let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: root,
         minify: options.minify,

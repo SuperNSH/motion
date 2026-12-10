@@ -75,7 +75,7 @@ are refused unless `--force`.
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
 | `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes, and HEVC with alpha to `.mov`; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9). |
 | `--frames A-B` | whole | Render only these frames (inclusive). |
-| `--concurrency N` | `min(4, cores)` | Painter threads, 1–256. |
+| `--concurrency N` | `min(8, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
 | `--fps N` | composition's | Overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N. |
 | `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. |

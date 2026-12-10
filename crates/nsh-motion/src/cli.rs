@@ -117,7 +117,7 @@ struct RenderArgs {
     /// Render only these frames, both ends included: 30-59.
     #[arg(long, value_parser = parse_range)]
     frames: Option<FrameRange>,
-    /// Painter threads, 1-256; defaults to min(4, cores).
+    /// Painter threads, 1-256; defaults to min(8, cores).
     #[arg(long)]
     concurrency: Option<usize>,
     /// Device pixels per point: 0.5 renders half resolution.
@@ -195,7 +195,7 @@ struct FramesArgs {
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
-    /// Painter threads, 1-256; defaults to min(4, cores).
+    /// Painter threads, 1-256; defaults to min(8, cores).
     #[arg(long)]
     concurrency: Option<usize>,
     /// Device pixels per point.
@@ -297,6 +297,9 @@ struct DevArgs {
 
 #[derive(Args)]
 struct SkillArgs {
+    /// A reference page to print instead of the guide: animation, text, effects, charts, …
+    #[arg(conflicts_with_all = ["output", "force"])]
+    area: Option<String>,
     /// Write the guide to this file instead of printing it.
     #[arg(short = 'o', long = "out")]
     output: Option<PathBuf>,
@@ -804,7 +807,8 @@ fn run_skill(args: SkillArgs) -> Result<(), Error> {
             out!("wrote {}", path.display());
         }
         None => {
-            let _ = std::io::stdout().write_all(skill::GUIDE.as_bytes());
+            let page = args.area.as_deref().map_or(Ok(skill::GUIDE), skill::reference)?;
+            let _ = std::io::stdout().write_all(page.as_bytes());
         }
     }
     Ok(())

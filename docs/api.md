@@ -177,6 +177,7 @@ All are pure functions of their arguments: no clock, no global state.
 | `noise` | `(x, seed = 0) => number` | Smooth 1-D value noise in `-1..1`. |
 | `delayRender` | `(label?: string) => number` | Holds the driver's ready gate until `continueRender(handle)`. The default timeout is 30 s and fails the render with the open labels. A wait that only a timer can release advances the video clock to that timer; `continueRender` from a `requestAnimationFrame` callback also works. |
 | `continueRender` | `(handle: number) => void` | Releases one handle. |
+| `cancelRender` | `(message: string) => void` | Ends the render with `message` as its error. |
 
 ### Placing `series()`
 

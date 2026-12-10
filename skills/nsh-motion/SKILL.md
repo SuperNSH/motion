@@ -272,7 +272,8 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 
 ## API
 
-Import these from `"nsh-motion"`.
+Import these from `"nsh-motion"`. This table is the core. More features have their own pages: run
+`nsh-motion skill <page>` with `animation`, `timeline`, `timing`, `video`, `data`, `transitions`, `captions`, `text`, `shapes`, `effects`, `audio`, `charts`, `code`, `blocks`, `output`, `review`.
 
 Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`, `CaptionWord`, `CaptionPage`, `CaptionsProps`.
 
@@ -292,6 +293,9 @@ Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezePr
 | `useVideoConfig` | `() => { width, height, fps, durationInFrames }` | Size, rate and length of the selected composition. |
 | `delayRender` | `(label?: string) => number` | Holds the frame until `continueRender(handle)`. Fails after 30 s. |
 | `continueRender` | `(handle: number) => void` | Releases one `delayRender` handle. |
+| `cancelRender` | `(message: string) => void` | Ends the render with `message` as its error. |
+| `kitCall` | `(name: string, args?: object) => Promise<T>` | Asks the renderer for something native. Prefer the hook of the feature that uses it. |
+| `useKit` | `(name: string, args: object, fallback: T) => () => T` | `kitCall` as an accessor: the frame that asked already has the answer. |
 | `Audio` | `<Audio src from? trimStart? trimEnd? volume? loop? />` | Registers a sound and renders nothing. `trimStart` and `trimEnd` are seconds; `volume` is 0 to 1, or a function of the clip's own frame. `loop` repeats it until its sequence or the composition ends. |
 | `Video` | `<Video src style? trimStart? trimEnd? playbackRate? volume? muted? resizeMode? />` | The frame of an imported video at the composition's time, with its sound. At a `playbackRate` other than 1, or inside `<Loop>`, it throws unless `muted` is set. |
 | `Img` | `<Img src style? />` | An image. `src` is an imported file. |

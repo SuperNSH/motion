@@ -176,7 +176,7 @@ immediately or reads 200 KB then exits 1 (both by absolute path in `FFMPEG`).
 - A clip wholly outside the rendered range is dropped rather than muxed silently; if no clips
   remain, the encoder is configured with no audio and ffmpeg writes a video-only file.
 - `--concurrency` above 256 is rejected rather than clamped so a typo is visible; the default
-  `min(4, cores)` is unchanged.
+  `min(8, cores)` is unchanged.
 - No files outside `/Users/hmziq/nsh/motion` were modified. The audit's untracked
   `docs/audits/FINAL-code.md`, `docs/verification.md` and `docs/evidence/e2e-*.png` were left
   untouched. Nothing was committed.

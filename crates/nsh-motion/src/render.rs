@@ -182,7 +182,7 @@ pub struct RenderJob {
     pub backend: Backend,
     /// Render only these frames; `None` renders the whole composition.
     pub frames: Option<FrameRange>,
-    /// Painter threads; `None` uses `min(4, cores)`.
+    /// Painter threads; `None` uses `min(8, cores)`.
     pub concurrency: Option<usize>,
     /// Device pixels per point: `0.5` renders a half-resolution preview.
     pub scale: f32,
@@ -1331,6 +1331,7 @@ impl Stepper {
             SkiaTextEngine::with_fonts(fonts.clone()).warnings(setup.warnings),
             DriverOptions { track_animations: false, ..DriverOptions::default() },
         )?;
+        driver.set_fonts(fonts.clone());
         driver.set_cancel_check(cancel);
         if let Some(props) = setup.props {
             driver.set_props(props.clone())?;
@@ -1852,7 +1853,7 @@ fn resolve_range(frames: Option<FrameRange>, meta: &CompositionMeta) -> Result<F
 }
 
 fn default_concurrency() -> usize {
-    thread::available_parallelism().map(|cores| cores.get()).unwrap_or(1).clamp(1, 4)
+    thread::available_parallelism().map(|cores| cores.get()).unwrap_or(1).clamp(1, 8)
 }
 
 fn fps_from_f64(fps: f64) -> Result<Fps, Error> {

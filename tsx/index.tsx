@@ -64,6 +64,27 @@ export {
   type CaptionWord,
 } from "./captions";
 
+export * from "./timing";
+export * from "./easing";
+export * from "./color";
+export * from "./noise";
+export * from "./keyframes";
+export * from "./animate";
+export * from "./timeline";
+export * from "./camera";
+export * from "./caption-io";
+export * from "./text";
+export * from "./path";
+export * from "./shapes";
+export * from "./audio-data";
+export * from "./layer";
+export * from "./effects";
+export * from "./charts";
+export * from "./code";
+export * from "./blocks";
+export * from "./schema";
+export { kitCall, useKit } from "./kit";
+
 /** A composition's static description, registered with the driver at mount. */
 export type CompositionProps<P extends object = Record<string, unknown>> = {
   /** The driver selects a composition by this id. */
@@ -404,6 +425,11 @@ export function delayRender(label?: string): number {
 export function continueRender(handle: number): void {
   if (!delays.delete(handle)) return;
   send("nsh-motion:continue-render", { id: handle });
+}
+
+/** Ends the render with `message`, such as when data a scene needs cannot be loaded. */
+export function cancelRender(message: string): void {
+  send("nsh-motion:cancel-render", { message });
 }
 
 export type AudioProps = {

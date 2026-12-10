@@ -42,7 +42,7 @@ pub use ffmpeg::{
 pub use frame::Frame;
 #[cfg(target_os = "linux")]
 pub use gstreamer::GStreamerEncoder;
-pub use probe::{ProbeInfo, ffprobe_binary, probe};
+pub use probe::{MediaInfo, ProbeInfo, ffprobe_binary, media_info, probe};
 pub use still::{ImageSequence, encode_jpeg, encode_png, flatten_over_black, write_jpeg, write_png};
 pub use time::{Fps, FrameSize};
 #[cfg(target_os = "windows")]

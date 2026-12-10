@@ -26,7 +26,7 @@ use nsh_core::{
 use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, LocalEngine, MountSink};
 use serde_json::{Value, json};
 
-use crate::{assets::AssetResolver, bundle::Bundle, error::Error};
+use crate::{assets::AssetResolver, bundle::Bundle, error::Error, kit::Kit};
 
 /// The host events the authoring module listens to.
 pub const FRAME_EVENT: &str = "nsh-motion:frame";
@@ -37,6 +37,7 @@ pub const COMPOSITION_POST: &str = "nsh-motion:composition";
 pub const AUDIO_POST: &str = "nsh-motion:audio";
 pub const DELAY_POST: &str = "nsh-motion:delay-render";
 pub const CONTINUE_POST: &str = "nsh-motion:continue-render";
+pub const CANCEL_POST: &str = "nsh-motion:cancel-render";
 
 /// What a `<Composition>` registered: the static shape of a video.
 #[derive(Debug, Clone, PartialEq)]
@@ -189,6 +190,7 @@ pub struct Driver<M: TextEngine + 'static> {
     clock: Clock,
     epoch: Instant,
     host: HostChannel,
+    kit: Arc<Kit>,
     sink: Sink,
     shared: Arc<Mutex<Shared>>,
     animator: Animator,
@@ -228,12 +230,14 @@ impl<M: TextEngine + 'static> Driver<M> {
         let host = HostChannel::new();
         let shared = Arc::new(Mutex::new(Shared::default()));
         register_handlers(&host, &shared);
+        let assets = Arc::new(AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?);
+        let kit = Kit::register(&host, assets.clone());
 
         let mut config = EngineConfig::new(bundle.engine().clone());
         config.viewport = viewport;
         config.clock = clock.clone();
         config.host = host.clone();
-        config.assets = Some(Arc::new(AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?));
+        config.assets = Some(assets);
         config.content_culling = false;
         // The sets the bundle was compiled with, so the engine resolves what the bytecode imports.
         config.ui_sets = bundle.extensions.ui_sets().to_vec();
@@ -260,6 +264,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             clock,
             epoch,
             host,
+            kit,
             sink,
             shared,
             animator: Animator::default(),
@@ -315,6 +320,11 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// preloads, checked between flushes after the engine goes idle.
     pub fn set_ready_hook(&mut self, hook: impl Fn() -> bool + Send + 'static) {
         self.ready_hook = Some(Box::new(hook));
+    }
+
+    /// Gives `kitCall` the fonts the frames are painted with.
+    pub(crate) fn set_fonts(&self, fonts: Arc<nsh_render::FontRegistry>) {
+        let _ = self.kit.fonts.set(fonts);
     }
 
     /// How long a `delayRender` handle may hold a frame.
@@ -518,6 +528,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 return Err(Error::engine("the engine stopped before it could flush"));
             }
             if idle.load(Ordering::SeqCst) {
+                self.report_errors()?;
                 return Ok(*lock(&due));
             }
             if Instant::now() >= deadline {
@@ -685,6 +696,11 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
         };
         let label = data.get("label").and_then(Value::as_str).unwrap_or("delayRender").to_owned();
         lock(&state).delays.insert(id, label);
+    });
+    let state = shared.clone();
+    host.handle(CANCEL_POST, move |call| {
+        let message = call.data().get("message").and_then(Value::as_str).unwrap_or("cancelRender").to_owned();
+        lock(&state).errors.push(message);
     });
     let state = shared.clone();
     host.handle(CONTINUE_POST, move |call| {

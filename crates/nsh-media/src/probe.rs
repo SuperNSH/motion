@@ -53,6 +53,62 @@ pub fn probe(path: impl AsRef<std::path::Path>) -> Result<ProbeInfo, MediaError>
     parse(&output.stdout)
 }
 
+/// What a file's header says about it; nothing is decoded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaInfo {
+    /// Seconds.
+    pub duration: f64,
+    pub has_audio: bool,
+    pub has_video: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: Option<f64>,
+}
+
+/// Reads a video or sound file's header with ffprobe.
+pub fn media_info(path: impl AsRef<std::path::Path>) -> Result<MediaInfo, MediaError> {
+    let binary = ffprobe_binary();
+    let output = Command::new(&binary)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,width,height,avg_frame_rate,r_frame_rate:format=duration",
+            "-of",
+            "json",
+        ])
+        .arg(path.as_ref())
+        .output()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => MediaError::ffprobe_not_found(&binary),
+            _ => MediaError::io(format!("run {binary}"), error),
+        })?;
+    if !output.status.success() {
+        return Err(MediaError::FfprobeFailed {
+            message: format!("{binary} exited with {}", output.status),
+            stderr_tail: stderr_tail(&String::from_utf8_lossy(&output.stderr)),
+        });
+    }
+    parse_info(&output.stdout)
+}
+
+fn parse_info(json: &[u8]) -> Result<MediaInfo, MediaError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(json).map_err(|error| ffprobe_error(format!("invalid ffprobe JSON: {error}")))?;
+    let streams = value["streams"].as_array().ok_or_else(|| ffprobe_error("ffprobe returned no streams"))?;
+    let of = |kind: &str| streams.iter().find(|stream| stream["codec_type"].as_str() == Some(kind));
+    let video = of("video");
+    Ok(MediaInfo {
+        duration: number_f64(&value["format"], "duration")
+            .ok_or_else(|| ffprobe_error("ffprobe reported no duration"))?,
+        has_audio: of("audio").is_some(),
+        has_video: video.is_some(),
+        width: video.and_then(|stream| number(stream, "width")).unwrap_or(0) as u32,
+        height: video.and_then(|stream| number(stream, "height")).unwrap_or(0) as u32,
+        fps: video.and_then(parse_fps).map(|fps| fps.as_f64()),
+    })
+}
+
 fn parse(json: &[u8]) -> Result<ProbeInfo, MediaError> {
     let value: serde_json::Value =
         serde_json::from_slice(json).map_err(|error| ffprobe_error(format!("invalid ffprobe JSON: {error}")))?;
