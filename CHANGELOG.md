@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: `preview <entry> --exact` serves the composition on 127.0.0.1 and opens a browser page whose frames are
+  painted by the render's own engine, scene and painter. It rebuilds on save and keeps the playhead, and its audio is
+  muxed by ffmpeg once per version. `--port` and `--no-open` go with it. Scrubbing back in a long composition steps
+  through every frame before the one asked for.
+- `nsh-motion`: `preview` without `--video` or `--exact` refuses `--composition`, `--scale` and `--props` with an error
+  message, where it used to exit with a usage error. `--scale` now applies to `--exact` as well.
+- `nsh-media`: `encode_png`, `encode_jpeg` and `encode_audio` (an AAC mix of `<Audio>` clips, without video).
 - `nsh-motion`: `<Video>` shows the frame of a video file (`.mp4`, `.mov`, `.m4v`, `.webm`) at each composition frame, with
   `trimStart`, `trimEnd`, `playbackRate`, `volume`, `muted` and `resizeMode`. Frames are decoded by ffmpeg 5.1 or newer, from keyframes that open GOPs decode from, with cover art skipped,
   which is needed for `<Video>` even with `--encoder native`. Its sound is mixed as `<Audio>`'s is; a file without an audio track renders silently.

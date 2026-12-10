@@ -160,6 +160,19 @@ A render still builds its own scratch app. Its bundle carries no player code and
 only through the `nsh-motion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
 and `index.tsx` gained the registry and the preview branch, which a render never runs.
 
+## Exact preview
+
+`nsh-motion preview <entry> --exact` runs the render's own pipeline behind a small HTTP server on 127.0.0.1
+(`crates/nsh-motion/src/exact.rs`; the page is `exact.html`). Each composition has a stage thread that owns a
+`render::Stepper` (driver, scene, image preloader) and a `FramePainter`. `Stepper::step` is the per-frame loop of
+`render::run`, so a frame in the page is the frame a render writes. The engine only steps forward: a frame behind it
+restarts from frame 0. Of the requests queued behind a stage, the newest is answered and the others get a 503; the page
+asks again. While idle, a stage renders the 30 frames after the last one it answered into an LRU of encoded frames
+(256 MB, keyed by version, composition, frame, scale and format). A save rebuilds on a worker after a 100 ms debounce.
+A successful build starts a new version and retires the stages; a failed one keeps the version and sets the error.
+Frame and audio URLs carry the version, so a stale page gets 410. The audio is one AAC file per version and composition,
+muxed by `nsh_media::encode_audio`.
+
 ## Apps with Rust crates
 
 The binary links nsh/base only, so an entry that imports an app's own crate cannot bundle in it. For an app whose

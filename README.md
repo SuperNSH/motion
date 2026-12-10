@@ -134,6 +134,25 @@ needs that preview first.
 available) to the system temp directory and opens it with `open` (macOS) or `xdg-open` (Linux). `--watch` polls the
 entry's directory and re-renders when a file changes.
 
+`nsh-motion preview <entry> --exact [--port N] [--no-open] [--composition ID] [--scale F] [--props JSON]` serves the
+composition on 127.0.0.1 and opens a player page in the browser. Every frame the page shows is painted by the same
+engine, scene and painter as a render, so it is the video's picture; fonts, shadows and gradients in the native window
+above can differ slightly. It needs no `nsh` binary.
+
+- Saving a source file rebuilds it (after 100 ms without changes) and keeps the playhead. A failed build shows its code
+  and message over the last good frames.
+- The page has the window's controls: play, scrub, steps, in and out points, loop, rates, a composition picker and a
+  scale picker (25, 50, 100 %). The keys are the window's.
+- Frames are JPEG (quality 85), or PNG for a composition with a translucent background. `?format=png` asks for PNG.
+- The server accepts only the Host names `127.0.0.1` and `localhost` on its port, and sends no CORS headers.
+- The engine steps forward only. Scrubbing back in a long composition restarts it from frame 0 and steps through every
+  frame before the one asked for: a 10-minute composition at 30 fps takes 18,000 steps. While the page is idle the server
+  prefetches the 30 frames after the last one.
+- One tab at a time is meant. Two pages on one composition take turns: each one's newest request supersedes the
+  other's, so both can see frames answered with 503 for as long as both are open.
+- Audio is mixed once per version by ffmpeg and played by the page at 1x; other speeds are muted.
+- Ctrl-C stops the server and exits with status 130.
+
 ### `nsh-motion dev <entry> [--frames N] [--select ID]`
 
 Prints the registered compositions and the texts each frame commits, as JSON. The driver's debug
@@ -154,7 +173,8 @@ nsh-motion render my-app/video.tsx -o out.mp4   # builds the runner first, then 
   `CARGO_TARGET_DIR` is set. The first build compiles Skia and takes several minutes.
 - nsh-motion's source is the checkout in `NSH_MOTION_PATH` (a clone of this repository), else the checkout this binary was
   built from. A binary built elsewhere needs `NSH_MOTION_PATH`.
-- `preview` opens its window through the runner too, so an entry that imports the app's crates opens there.
+- `preview` opens its window through the runner too, so an entry that imports the app's crates opens there. `preview --exact`
+  renders its frames through the runner as well.
 
 Not supported:
 

@@ -6,13 +6,16 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
     sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use crate::{
     Cancel, Driver, Error, Extensions, FrameRange, FramesJob, ImageFormat, MotionBlur, Progress, RenderJob, StillJob,
     bundle::{CompileOptions, compile_with},
-    compositions_with, render, render_frames, render_still, runner, scaffold,
+    compositions_with,
+    exact::{ExactOptions, Server},
+    render, render_frames, render_still, runner, scaffold,
+    watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsh_media::{Backend, Codec, Hardware, probe, resolve_hardware};
@@ -74,7 +77,8 @@ enum Cmd {
         /// The video file.
         video: PathBuf,
     },
-    /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it.
+    /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it; with --exact,
+    /// serve the renderer's own frames in the browser.
     Preview(PreviewArgs),
     /// Print the compositions and what the first frames commit.
     Dev(DevArgs),
@@ -215,23 +219,32 @@ struct PreviewArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
     /// Render a half-scale MP4 and open it, instead of the preview window.
-    #[arg(long)]
+    #[arg(long, group = "mode")]
     video: bool,
-    /// The composition id to render (with --video); defaults to the first registered one.
-    #[arg(long, requires = "video")]
+    /// Serve the composition's frames as the renderer paints them, and open them in the browser.
+    #[arg(long, group = "mode")]
+    exact: bool,
+    /// The composition id to show (with --video or --exact); defaults to the first registered one.
+    #[arg(long, requires = "mode")]
     composition: Option<String>,
     /// Re-render when a file next to the entry changes (with --video).
     #[arg(long, requires = "video")]
     watch: bool,
-    /// Device pixels per point (with --video); defaults to 0.5.
-    #[arg(long, requires = "video")]
+    /// Device pixels per point (with --video or --exact); defaults to 0.5.
+    #[arg(long, requires = "mode")]
     scale: Option<f32>,
-    /// A JSON object merged over the composition's defaultProps (with --video).
-    #[arg(long, requires = "video")]
+    /// A JSON object merged over the composition's defaultProps (with --video or --exact).
+    #[arg(long, requires = "mode")]
     props: Option<String>,
     /// Suppress the progress line (with --video).
     #[arg(long, requires = "video")]
     quiet: bool,
+    /// The port on 127.0.0.1 to serve on (with --exact); 0 picks a free one.
+    #[arg(long, requires = "exact")]
+    port: Option<u16>,
+    /// Do not open the browser (with --exact).
+    #[arg(long, requires = "exact")]
+    no_open: bool,
 }
 
 #[derive(Args)]
@@ -333,7 +346,7 @@ pub fn run(extensions: Extensions) -> ExitCode {
     }
     let result = match cli.command {
         // The window's exit status is nsh's, so it is returned as it is.
-        Cmd::Preview(args) if !args.video => match run_player(args, &cancel, &extensions) {
+        Cmd::Preview(args) if !args.video && !args.exact => match run_player(args, &cancel, &extensions) {
             Ok(code) => return ExitCode::from(code),
             Err(error) => Err(error),
         },
@@ -590,7 +603,31 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     }
 }
 
+/// Serves the composition's frames as the renderer paints them, and opens the page, until Ctrl-C.
+fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    let mut options = ExactOptions::new(args.entry.clone());
+    options.composition = args.composition;
+    options.props = parse_props(args.props.as_deref())?;
+    options.scale = args.scale.unwrap_or(0.5);
+    options.port = args.port.unwrap_or(0);
+    options.extensions = extensions.clone();
+    let server = Server::start(options)?;
+    let url = server.url();
+    out!("preview: {url} (Ctrl-C to stop)");
+    if !args.no_open {
+        open(Path::new(&url))?;
+    }
+    while !cancel.is_cancelled() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    server.shutdown();
+    Err(Error::Cancelled)
+}
+
 fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    if args.exact {
+        return run_exact(args, cancel, extensions);
+    }
     let dir = std::env::temp_dir().join("nsh-motion");
     std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
     let output = preview_output();
@@ -631,7 +668,7 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
             last = next;
             let (restart, render) = watch_decision(&changed, in_runner());
             if restart {
-                say!("the app's Rust changed: restart nsh-motion to build it");
+                say!("{RESTART_NOTE}");
             }
             if !render {
                 continue;
@@ -645,10 +682,11 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
     }
 }
 
-type Entry = (PathBuf, Option<SystemTime>, u64);
+/// What a watch says when a Rust app's sources change in the runner: the binary is stale until a restart.
+pub(crate) const RESTART_NOTE: &str = "the app's Rust changed: restart nsh-motion to build it";
 
 /// The paths whose snapshot entry differs between `before` and `after`: changed, added or removed.
-fn changed_paths(before: &[Entry], after: &[Entry]) -> Vec<PathBuf> {
+pub(crate) fn changed_paths(before: &[Entry], after: &[Entry]) -> Vec<PathBuf> {
     let paths: std::collections::BTreeSet<_> = before
         .iter()
         .filter(|entry| !after.contains(entry))
@@ -662,13 +700,13 @@ fn is_rust_source(path: &Path) -> bool {
     path.extension() == Some(OsStr::new("rs")) || path.file_name() == Some(OsStr::new("Cargo.toml"))
 }
 
-fn in_runner() -> bool {
+pub(crate) fn in_runner() -> bool {
     std::env::var_os(crate::runner::RUNNER_ENV).is_some()
 }
 
 /// What a watch does for the files that changed: whether it prints the restart line, and whether it renders. In the
 /// runner a Rust change is not built, so the binary is stale until nsh-motion restarts; other changes still render.
-fn watch_decision(changed: &[PathBuf], in_runner: bool) -> (bool, bool) {
+pub(crate) fn watch_decision(changed: &[PathBuf], in_runner: bool) -> (bool, bool) {
     let rust = in_runner && changed.iter().any(|path| is_rust_source(path));
     let other = changed.iter().any(|path| !is_rust_source(path));
     (rust, !rust || other)
@@ -851,36 +889,6 @@ fn open(path: &Path) -> Result<(), Error> {
         Err(error) => {
             say!("nsh-motion: could not run {program}: {error}; the preview is at {}", path.display());
             Ok(())
-        }
-    }
-}
-
-/// Files next to the entry with their mtimes and sizes, for `--watch`.
-fn snapshot(entry: &Path) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
-    let root = entry.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut out = Vec::new();
-    walk(root, 0, &mut out);
-    out.sort();
-    out
-}
-
-fn walk(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, Option<SystemTime>, u64)>) {
-    if depth > 8 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if matches!(name.as_ref(), "out" | "target" | "node_modules" | ".git") {
-            continue;
-        }
-        let Ok(metadata) = entry.metadata() else { continue };
-        if metadata.is_dir() {
-            walk(&path, depth + 1, out);
-        } else if metadata.is_file() {
-            out.push((path, metadata.modified().ok(), metadata.len()));
         }
     }
 }

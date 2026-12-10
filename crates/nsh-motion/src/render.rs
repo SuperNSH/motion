@@ -812,35 +812,46 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         &config.entry,
         &CompileOptions { extensions: config.extensions.clone(), ..CompileOptions::default() },
     )?;
-    let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
-    let audio = if video { collect_audio(&bundle, &config)? } else { Vec::new() };
+    let audio = if video {
+        collect_audio(
+            &bundle,
+            config.props.as_ref(),
+            config.composition.as_deref(),
+            config.system_fonts,
+            &config.cancel,
+        )?
+        .0
+    } else {
+        Vec::new()
+    };
 
-    let viewport = Size::new(Points(1920.0), Points(1080.0));
-    // The engine registers fonts into this registry and every painter reads it, so text is laid out and
-    // painted with the same fonts.
-    let fonts = Arc::new(FontRegistry::new(config.system_fonts));
-    let mut driver = Driver::start_with(
-        &bundle,
-        viewport,
-        config.scale,
-        SkiaTextEngine::with_fonts(fonts.clone()),
-        DriverOptions { track_animations: false, ..DriverOptions::default() },
-    )?;
+    // One GPU per job: its device opens with the first shader frame, and no other job shares it.
+    let gpu = nsh_render::Gpu::lazy();
+    // The `<Video>` pictures are decoded on the engine thread, in frame order. Their clips are probed here, once,
+    // for the sound too; the cancel clock kills their decoders with the encoder.
+    let decoders_killer = DecoderKill::default();
+    let _ = events.send(Event::Decoders(decoders_killer.clone()));
     let cancel = config.cancel.clone();
-    driver.set_cancel_check(move || cancel.is_cancelled());
-    if let Some(props) = &config.props {
-        driver.set_props(props.clone())?;
-    }
-    let meta = driver.select(config.composition.as_deref())?;
+    let mut stepper = Stepper::start(
+        &bundle,
+        StepSetup {
+            scale: config.scale,
+            props: config.props.as_ref(),
+            composition: config.composition.as_deref(),
+            motion_blur: config.motion_blur,
+            system_fonts: config.system_fonts,
+            decoders: decoders_killer,
+            gpu: gpu.clone(),
+        },
+        move || cancel.is_cancelled(),
+    )?;
+    let assets = stepper.assets();
+    let meta = stepper.meta().clone();
+    let fonts = stepper.fonts();
     let range = resolve_range(config.frames, &meta)?;
     let width = ((meta.width as f32) * config.scale).round().max(1.0) as u32;
     let height = ((meta.height as f32) * config.scale).round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
-    let blur = config.motion_blur.or(meta.motion_blur);
-    let samples = blur.map_or(1, |blur| blur.samples);
-    let shutter = blur.map_or(0.0, |blur| blur.shutter_angle / 360.0);
-    // Sub-frame offsets into the frame: the shutter opens at the frame and stays open for `shutter` of it.
-    let offsets: Vec<f64> = (0..samples).map(|index| f64::from(index) / f64::from(samples) * shutter).collect();
     let background = meta.background.0.to_be_bytes();
     let alpha_background = background[3] < 255;
     // A codec without alpha is flattened over black. VP9 keeps its alpha as yuva420p, set below.
@@ -848,12 +859,6 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         Mode::Video { codec, .. } => alpha_background && !matches!(codec, Codec::ProRes4444 | Codec::Vp9),
         _ => false,
     };
-
-    // The `<Video>` pictures are decoded on the engine thread, in frame order. Their clips are probed here, once,
-    // for the sound too; the cancel clock kills their decoders with the encoder.
-    let decoders_killer = DecoderKill::default();
-    let _ = events.send(Event::Decoders(decoders_killer.clone()));
-    let mut videos = VideoFrames::new(assets.clone(), decoders_killer);
 
     let failures: FailureSlot = Arc::default();
     let mut pump = None;
@@ -880,7 +885,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             encoder.backend = *backend;
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
-            encoder.audio = audio_inputs(&audio, &assets, &mut videos, range_start_s, range_duration_s)?;
+            encoder.audio = audio_inputs(&audio, &assets, stepper.videos(), range_start_s, range_duration_s)?;
             encoder.validate().map_err(Error::Media)?;
             let spawned = Encoder::spawn(encoder)?;
             // The encoder has started on the partial file: a second Ctrl-C may now remove it.
@@ -920,8 +925,6 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
 
     let (work_sender, work) = mpsc::sync_channel::<Task>(concurrency * 2);
     let work = Arc::new(Mutex::new(work));
-    // One GPU per job: its device opens with the first shader frame, and no other job shares it.
-    let gpu = nsh_render::Gpu::lazy();
     let mut painters = Vec::with_capacity(concurrency);
     for index in 0..concurrency {
         let sink = sink.clone();
@@ -945,67 +948,17 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     // instead of blocking forever on a queue no one drains.
     drop(work);
 
-    // Images arrive as bytes in the mount batch and decode synchronously, so
-    // there is nothing asynchronous to wait on; the hook reports whether the
-    // preload of the last list stayed clean, and a broken image fails the render
-    // where the list is built.
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let ready_flag = ready.clone();
-    driver.set_ready_hook(move || ready_flag.load(std::sync::atomic::Ordering::Relaxed));
-
-    let mut scene = Scene::new(meta.size(), config.scale);
-    scene.set_background(meta.background);
-    let mut preloader = Painter::new();
-    configure(&mut preloader, &assets);
-    let mut seen_images: HashSet<Arc<str>> = HashSet::new();
     let mut last_painted: Option<([u8; 32], u32)> = None;
-    let mut gpu_checked = false;
 
     let stepped = (|| -> Result<(), Error> {
         for frame in 0..=range.end {
             if config.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let mut subframes = SubFrames::new();
-            for &offset in &offsets {
-                let output = driver.step_at(frame, offset)?;
-                for batch in &output.batches {
-                    scene.apply(batch);
-                }
-                let finished = scene.tick(output.time);
-                driver.report_finished(finished)?;
-                report_scrolls(&mut driver, &mut scene, output.time)?;
-                report_shaders(&mut driver, &mut scene, &gpu, &mut gpu_checked)?;
-                if frame < range.start {
-                    continue;
-                }
-                let mut list = scene.display_list();
-                if !gpu_checked
-                    && list.items().iter().any(|item| {
-                        matches!(item, DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. })
-                    })
-                {
-                    require_gpu(&gpu, &mut gpu_checked)?;
-                }
-                list.set_fonts(fonts.version());
-                videos.resolve(&mut list)?;
-                if has_new_image(&list, &mut seen_images)
-                    && let Some(error) = preloader.preload(&list).into_iter().next()
-                {
-                    ready.store(false, std::sync::atomic::Ordering::Relaxed);
-                    return Err(Error::Render(error));
-                }
-                let hash = list.hash();
-                subframes.push(list, hash);
-            }
-            // A pass is a composition frame, whatever its sub-frames: decoders are aged once per frame.
-            videos.end_pass();
-            if frame < range.start {
+            // Frames before the range are stepped for their state and never painted.
+            let Some(Stepped { key, mut parts, total }) = stepper.step(frame, frame >= range.start)? else {
                 continue;
-            }
-            // Without blur the key is the one display list's hash, as before. With blur it is the hashes of
-            // the sub-frames in order, so a held frame is one whose every sub-frame repeats.
-            let (key, mut parts) = subframes.finish(samples);
+            };
             // Every PNG frame is its own file, so only a video can repeat a held frame.
             let duplicate = video && last_painted.is_some_and(|(previous, _)| previous == key);
             let task = if duplicate {
@@ -1018,7 +971,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                     let (list, _) = parts.swap_remove(0);
                     Task::Paint { index: frame, list }
                 } else {
-                    Task::Blend { index: frame, parts, total: samples }
+                    Task::Blend { index: frame, parts, total }
                 }
             };
             work_sender.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED))?;
@@ -1071,7 +1024,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         frames: range.count(),
         width,
         height,
-        left_out: left_out(|kind| scene.stats().views_left_out(kind)),
+        left_out: left_out(|kind| stepper.views_left_out(kind)),
     })
 }
 
@@ -1101,12 +1054,7 @@ fn paint(
         };
         let outcome = match task {
             Ok(Task::Paint { index, list }) => {
-                let width = list.size().width.round().max(1.0) as u32;
-                let height = list.size().height.round().max(1.0) as u32;
-                let mut buffer = vec![0u8; width as usize * height as usize * 4];
-                painter.paint(&list, &mut buffer)?;
-                let frame = Frame::new(FrameSize::new(width, height), buffer)?;
-                sink.store(index, frame, &events)
+                paint_list(&mut painter, &list).and_then(|frame| sink.store(index, frame, &events))
             }
             Ok(Task::Blend { index, parts, total }) => {
                 blend(&mut painter, &mut blur, &parts, total).and_then(|frame| sink.store(index, frame, &events))
@@ -1216,6 +1164,205 @@ impl SubFrames {
         let key = if samples == 1 { self.parts[0].1 } else { *self.hasher.finalize().as_bytes() };
         (key, self.parts.into_iter().map(|(list, _, weight)| (list, weight)).collect())
     }
+}
+
+/// One output frame's sub-frame lists, as the stepper builds them.
+pub(crate) struct Stepped {
+    /// Decides a repeat: the list's hash, or the hash of the sub-frame hashes when there is blur.
+    pub(crate) key: [u8; 32],
+    /// Each distinct consecutive list with its weight in the frame.
+    pub(crate) parts: Vec<(DisplayList, u32)>,
+    /// The sub-frames per frame; the weights add up to it.
+    pub(crate) total: u32,
+}
+
+/// What a stepper is started with. `decoders` are the decoders its `<Video>` pictures run on: the caller may
+/// kill them to end a read that is blocked. `gpu` is the device its shaders are prepared on, shared with the painters.
+pub(crate) struct StepSetup<'a> {
+    pub(crate) scale: f32,
+    pub(crate) props: Option<&'a Value>,
+    pub(crate) composition: Option<&'a str>,
+    pub(crate) motion_blur: Option<MotionBlur>,
+    pub(crate) system_fonts: bool,
+    pub(crate) decoders: DecoderKill,
+    pub(crate) gpu: Arc<nsh_render::Gpu>,
+}
+
+/// One composition's engine, stepped frame by frame with its scene, image preloader, video pictures and shaders. A
+/// render and the exact preview both step through it, so they build the same display lists.
+pub(crate) struct Stepper {
+    driver: Driver<SkiaTextEngine>,
+    scene: Scene,
+    fonts: Arc<FontRegistry>,
+    assets: AssetResolver,
+    gpu: Arc<nsh_render::Gpu>,
+    /// Whether the device has been asked about, the first time a shader is needed.
+    gpu_checked: bool,
+    preloader: Painter,
+    videos: VideoFrames,
+    seen_images: HashSet<Arc<str>>,
+    ready: Arc<AtomicBool>,
+    meta: CompositionMeta,
+    /// Sub-frame offsets into a frame: the shutter opens at the frame and stays open for its shutter angle.
+    offsets: Vec<f64>,
+    samples: u32,
+}
+
+impl Stepper {
+    /// Starts the engine at the setup's scale and selects its composition. `cancel` ends a wait inside the engine.
+    pub(crate) fn start(
+        bundle: &Bundle,
+        setup: StepSetup<'_>,
+        cancel: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, Error> {
+        let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
+        let viewport = Size::new(Points(1920.0), Points(1080.0));
+        // The engine registers fonts into this registry and every painter reads it, so text is laid out and
+        // painted with the same fonts.
+        let fonts = Arc::new(FontRegistry::new(setup.system_fonts));
+        let mut driver = Driver::start_with(
+            bundle,
+            viewport,
+            setup.scale,
+            SkiaTextEngine::with_fonts(fonts.clone()),
+            DriverOptions { track_animations: false, ..DriverOptions::default() },
+        )?;
+        driver.set_cancel_check(cancel);
+        if let Some(props) = setup.props {
+            driver.set_props(props.clone())?;
+        }
+        let meta = driver.select(setup.composition)?;
+        let blur = setup.motion_blur.or(meta.motion_blur);
+        let samples = blur.map_or(1, |blur| blur.samples);
+        let shutter = blur.map_or(0.0, |blur| blur.shutter_angle / 360.0);
+        let offsets = (0..samples).map(|index| f64::from(index) / f64::from(samples) * shutter).collect();
+        // Images arrive as bytes in the mount batch and decode synchronously, so there is nothing asynchronous to
+        // wait on; the hook reports whether the preload of the last list stayed clean.
+        let ready = Arc::new(AtomicBool::new(true));
+        let ready_flag = ready.clone();
+        driver.set_ready_hook(move || ready_flag.load(Ordering::Relaxed));
+        let mut scene = Scene::new(meta.size(), setup.scale);
+        scene.set_background(meta.background);
+        let mut preloader = Painter::new();
+        configure(&mut preloader, &assets);
+        let videos = VideoFrames::new(assets.clone(), setup.decoders);
+        Ok(Self {
+            driver,
+            scene,
+            fonts,
+            assets,
+            gpu: setup.gpu,
+            gpu_checked: false,
+            preloader,
+            videos,
+            seen_images: HashSet::new(),
+            ready,
+            meta,
+            offsets,
+            samples,
+        })
+    }
+
+    pub(crate) fn meta(&self) -> &CompositionMeta {
+        &self.meta
+    }
+
+    /// The font registry the engine lays text out with; a painter reads the same one.
+    pub(crate) fn fonts(&self) -> Arc<FontRegistry> {
+        self.fonts.clone()
+    }
+
+    /// The app's assets, which a painter and the audio read.
+    pub(crate) fn assets(&self) -> AssetResolver {
+        self.assets.clone()
+    }
+
+    /// The video pictures of this engine, for the audio that a video's sound adds.
+    pub(crate) fn videos(&mut self) -> &mut VideoFrames {
+        &mut self.videos
+    }
+
+    /// How many views of a kind the scene left out of the picture.
+    pub(crate) fn views_left_out(&self, kind: &str) -> usize {
+        self.scene.stats().views_left_out(kind)
+    }
+
+    /// Steps `frame`, which must be the frame after the last one stepped (the first is 0). With `paint` off the
+    /// engine still moves on, but no list is built. Every sub-frame reports its scroll and shader changes, painted or not.
+    pub(crate) fn step(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
+        let mut subframes = SubFrames::new();
+        for &offset in &self.offsets {
+            let output = self.driver.step_at(frame, offset)?;
+            for batch in &output.batches {
+                self.scene.apply(batch);
+            }
+            let finished = self.scene.tick(output.time);
+            self.driver.report_finished(finished)?;
+            report_scrolls(&mut self.driver, &mut self.scene, output.time)?;
+            report_shaders(&mut self.driver, &mut self.scene, &self.gpu, &mut self.gpu_checked)?;
+            if !paint {
+                continue;
+            }
+            let mut list = self.scene.display_list();
+            if !self.gpu_checked
+                && list
+                    .items()
+                    .iter()
+                    .any(|item| matches!(item, DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. }))
+            {
+                require_gpu(&self.gpu, &mut self.gpu_checked)?;
+            }
+            list.set_fonts(self.fonts.version());
+            self.videos.resolve(&mut list)?;
+            if has_new_image(&list, &mut self.seen_images)
+                && let Some(error) = self.preloader.preload(&list).into_iter().next()
+            {
+                self.ready.store(false, Ordering::Relaxed);
+                return Err(Error::Render(error));
+            }
+            let hash = list.hash();
+            subframes.push(list, hash);
+        }
+        // A pass is a composition frame, whatever its sub-frames: decoders are aged once per frame.
+        self.videos.end_pass();
+        if !paint {
+            return Ok(None);
+        }
+        let (key, parts) = subframes.finish(self.samples);
+        Ok(Some(Stepped { key, parts, total: self.samples }))
+    }
+}
+
+/// Paints stepped frames the way the paint workers do: a single list straight, several averaged.
+pub(crate) struct FramePainter {
+    painter: Painter,
+    blur: BlurBuffers,
+}
+
+impl FramePainter {
+    pub(crate) fn new(assets: &AssetResolver, fonts: Arc<FontRegistry>, gpu: Arc<nsh_render::Gpu>) -> Self {
+        let mut painter = Painter::new();
+        configure(&mut painter, assets);
+        painter.set_font_registry(fonts);
+        painter.set_gpu(gpu);
+        Self { painter, blur: BlurBuffers::default() }
+    }
+
+    pub(crate) fn paint(&mut self, stepped: &Stepped) -> Result<Frame, Error> {
+        match stepped.parts.as_slice() {
+            [(list, _)] => paint_list(&mut self.painter, list),
+            parts => blend(&mut self.painter, &mut self.blur, parts, stepped.total),
+        }
+    }
+}
+
+/// Paints one display list into a fresh straight-RGBA frame of its size.
+fn paint_list(painter: &mut Painter, list: &DisplayList) -> Result<Frame, Error> {
+    let width = list.size().width.round().max(1.0) as u32;
+    let height = list.size().height.round().max(1.0) as u32;
+    let mut buffer = vec![0u8; width as usize * height as usize * 4];
+    painter.paint(list, &mut buffer)?;
+    Ok(Frame::new(FrameSize::new(width, height), buffer)?)
 }
 
 /// Rejects a JPEG quality outside 1 to 100 before anything is rendered.
@@ -1394,26 +1541,58 @@ fn write_frame(
 /// The audio pre-pass: registers every `<Audio>` the composition mounts over
 /// its whole duration, then drops the engine. Audio must be known before ffmpeg
 /// starts, and a clip inside a `<Sequence>` only posts when that sequence shows.
-fn collect_audio(bundle: &Bundle, config: &RunConfig) -> Result<Vec<crate::AudioClip>, Error> {
+fn collect_audio(
+    bundle: &Bundle,
+    props: Option<&Value>,
+    composition: Option<&str>,
+    system_fonts: bool,
+    cancel: &Cancel,
+) -> Result<(Vec<crate::AudioClip>, CompositionMeta), Error> {
     let viewport = Size::new(Points(1920.0), Points(1080.0));
     // Its own registry: the fonts an app registers must not be in place before frame 0, and the
     // pre-pass lays text out without showing it, so it does not repeat the warnings.
-    let fonts = Arc::new(FontRegistry::new(config.system_fonts));
+    let fonts = Arc::new(FontRegistry::new(system_fonts));
     let engine = SkiaTextEngine::with_fonts(fonts).warnings(false);
     let mut driver = Driver::start(bundle, viewport, 1.0, engine)?;
-    let cancel = config.cancel.clone();
-    driver.set_cancel_check(move || cancel.is_cancelled());
-    if let Some(props) = &config.props {
+    let check = cancel.clone();
+    driver.set_cancel_check(move || check.is_cancelled());
+    if let Some(props) = props {
         driver.set_props(props.clone())?;
     }
-    let meta = driver.select(config.composition.as_deref())?;
+    let meta = driver.select(composition)?;
     for frame in 0..meta.duration_in_frames {
-        if config.cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         driver.step(frame)?;
     }
-    Ok(driver.audio_clips())
+    Ok((driver.audio_clips(), meta))
+}
+
+/// Muxes the composition's audio over its whole length into an AAC file at `output`. Returns false, and
+/// writes nothing, when no clip is audible. The exact preview serves the file.
+pub(crate) fn audio_track(
+    bundle: &Bundle,
+    props: Option<&Value>,
+    composition: Option<&str>,
+    system_fonts: bool,
+    cancel: &Cancel,
+    output: &Path,
+) -> Result<bool, Error> {
+    let (clips, meta) = collect_audio(bundle, props, composition, system_fonts, cancel)?;
+    let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
+    let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
+    let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
+    let inputs = audio_inputs(&clips, &assets, &mut videos, 0.0, duration_s)?;
+    if inputs.is_empty() {
+        return Ok(false);
+    }
+    let encoded = nsh_media::encode_audio(output, &inputs, duration_s, || cancel.is_cancelled());
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    encoded?;
+    Ok(true)
 }
 
 fn audio_inputs(

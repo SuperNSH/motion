@@ -9,11 +9,13 @@ pub mod bundle;
 pub mod cli;
 pub mod driver;
 pub mod error;
+pub mod exact;
 pub mod init;
 pub mod preview;
 pub mod render;
 mod runner;
 mod video;
+pub mod watch;
 
 pub use assets::AssetResolver;
 pub use bundle::{Bundle, CompileOptions, DEFAULT_SEED, Extensions, compile, compile_with};

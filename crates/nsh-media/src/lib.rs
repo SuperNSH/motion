@@ -37,13 +37,13 @@ pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
 pub use error::{MediaError, code};
 pub use ffmpeg::{
     AudioInput, Codec, Container, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Hardware, PixelFormat,
-    ffmpeg_binary, resolve_hardware,
+    encode_audio, ffmpeg_binary, resolve_hardware,
 };
 pub use frame::Frame;
 #[cfg(target_os = "linux")]
 pub use gstreamer::GStreamerEncoder;
 pub use probe::{ProbeInfo, ffprobe_binary, probe};
-pub use still::{ImageSequence, flatten_over_black, write_jpeg, write_png};
+pub use still::{ImageSequence, encode_jpeg, encode_png, flatten_over_black, write_jpeg, write_png};
 pub use time::{Fps, FrameSize};
 #[cfg(target_os = "windows")]
 pub use windows::WindowsEncoder;
