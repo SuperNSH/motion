@@ -9,6 +9,10 @@
 - `nsh-motion`: `preview` without `--video` or `--exact` refuses `--composition`, `--scale` and `--props` with an error
   message, where it used to exit with a usage error. `--scale` now applies to `--exact` as well.
 - `nsh-media`: `encode_png`, `encode_jpeg` and `encode_audio` (an AAC mix of `<Audio>` clips, without video).
+- `nsh-motion`: `preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform
+  (`nsh run --target`); `--port N` (with `--target web`) picks the web page's port. `--target` and `--video` cannot be
+  combined. The window's Ctrl-C message says "press Ctrl-C to stop" for the web target.
+- `nsh-motion`: the preview's `Date` reads the playhead's frame time, as a render's does (`tsx/preview.ts`).
 - `nsh-motion`: `<Video>` shows the frame of a video file (`.mp4`, `.mov`, `.m4v`, `.webm`) at each composition frame, with
   `trimStart`, `trimEnd`, `playbackRate`, `volume`, `muted` and `resizeMode`. Frames are decoded by ffmpeg 5.1 or newer, from keyframes that open GOPs decode from, with cover art skipped,
   which is needed for `<Video>` even with `--encoder native`. Its sound is mixed as `<Audio>`'s is; a file without an audio track renders silently.

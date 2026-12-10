@@ -429,17 +429,62 @@ fn write_text(path: &Path, text: &str) -> Result<(), Error> {
     std::fs::write(path, text).map_err(|e| Error::io(format!("writing {}", path.display()), e))
 }
 
-/// The `nsh run` that opens the preview entry `entry` in a window of `window` points, with `nsh` as the program.
-pub fn launch(nsh: &Path, entry: &Path, window: (u32, u32)) -> Launch {
-    Launch {
-        program: nsh.to_path_buf(),
-        args: vec![
-            "run".to_owned(),
-            entry.to_string_lossy().into_owned(),
-            "--window-size".to_owned(),
-            format!("{}x{}", window.0, window.1),
-        ],
+/// The host a preview opens in: the names `nsh run --target` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewTarget {
+    Macos,
+    Linux,
+    Windows,
+    Web,
+}
+
+impl PreviewTarget {
+    /// The name `nsh run --target` takes.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Macos => "macos",
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Web => "web",
+        }
     }
+}
+
+/// Checks the target and port together: `--port` serves the web preview, so it needs `PreviewTarget::Web`.
+pub fn check(target: Option<PreviewTarget>, port: Option<u16>) -> Result<(), Error> {
+    match port {
+        Some(_) if target != Some(PreviewTarget::Web) => {
+            Err(Error::invalid("--port goes with --exact or --target web"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The `nsh run` that opens the preview entry `entry` with `nsh` as the program. Without a target it opens in a
+/// window of `window` points on this desktop; with one, in that host. `--window-size` goes only to a desktop host
+/// (nsh documents it for those), and `port` is passed on for the web host.
+pub fn launch(
+    nsh: &Path,
+    entry: &Path,
+    target: Option<PreviewTarget>,
+    window: (u32, u32),
+    port: Option<u16>,
+) -> Result<Launch, Error> {
+    check(target, port)?;
+    let mut args = vec!["run".to_owned(), entry.to_string_lossy().into_owned()];
+    if let Some(target) = target {
+        args.push("--target".to_owned());
+        args.push(target.name().to_owned());
+    }
+    if target != Some(PreviewTarget::Web) {
+        args.push("--window-size".to_owned());
+        args.push(format!("{}x{}", window.0, window.1));
+    }
+    if let Some(port) = port {
+        args.push("--port".to_owned());
+        args.push(port.to_string());
+    }
+    Ok(Launch { program: nsh.to_path_buf(), args })
 }
 
 /// The window for a `width` x `height` composition: its frame fits `MAX_STAGE` at its aspect ratio, with the
@@ -529,12 +574,46 @@ mod tests {
 
     #[test]
     fn the_launch_runs_nsh_run_on_the_preview_entry_at_the_window_size() {
-        let launch = launch(Path::new("/bin/nsh"), Path::new("/app/.nsh-motion/preview-1a2b3c4d.tsx"), (992, 800));
+        let entry = Path::new("/app/.nsh-motion/preview-1a2b3c4d.tsx");
+        let launch = launch(Path::new("/bin/nsh"), entry, None, (992, 800), None).expect("launches");
         assert_eq!(launch.program, PathBuf::from("/bin/nsh"));
-        assert_eq!(
-            launch.args,
-            ["run", "/app/.nsh-motion/preview-1a2b3c4d.tsx", "--window-size", "992x800"].map(str::to_owned).to_vec()
-        );
+        assert_eq!(launch.args, ["run", "/app/.nsh-motion/preview-1a2b3c4d.tsx", "--window-size", "992x800"]);
+    }
+
+    #[test]
+    fn each_desktop_target_passes_its_name_and_the_window_size() {
+        let entry = Path::new("/app/.nsh-motion/preview-1a2b3c4d.tsx");
+        for (target, name) in
+            [(PreviewTarget::Macos, "macos"), (PreviewTarget::Linux, "linux"), (PreviewTarget::Windows, "windows")]
+        {
+            let launch = launch(Path::new("/bin/nsh"), entry, Some(target), (992, 800), None).expect("launches");
+            assert_eq!(
+                launch.args,
+                ["run", "/app/.nsh-motion/preview-1a2b3c4d.tsx", "--target", name, "--window-size", "992x800"],
+            );
+        }
+    }
+
+    #[test]
+    fn the_web_target_passes_its_port_and_no_window_size() {
+        let entry = Path::new("/app/.nsh-motion/preview-1a2b3c4d.tsx");
+        let plain = launch(Path::new("/bin/nsh"), entry, Some(PreviewTarget::Web), (992, 800), None).expect("launches");
+        assert_eq!(plain.args, ["run", "/app/.nsh-motion/preview-1a2b3c4d.tsx", "--target", "web"]);
+        let ported =
+            launch(Path::new("/bin/nsh"), entry, Some(PreviewTarget::Web), (992, 800), Some(18790)).expect("launches");
+        assert_eq!(ported.args, ["run", "/app/.nsh-motion/preview-1a2b3c4d.tsx", "--target", "web", "--port", "18790"]);
+    }
+
+    #[test]
+    fn a_port_needs_the_web_target() {
+        let entry = Path::new("/app/.nsh-motion/preview-1a2b3c4d.tsx");
+        let message = launch(Path::new("/bin/nsh"), entry, None, (992, 800), Some(18790))
+            .expect_err("a port without the web target")
+            .to_string();
+        assert!(message.contains("--target web"), "{message}");
+        assert!(launch(Path::new("/bin/nsh"), entry, Some(PreviewTarget::Macos), (992, 800), Some(1)).is_err());
+        assert!(check(Some(PreviewTarget::Web), Some(0)).is_ok());
+        assert!(check(None, None).is_ok());
     }
 
     #[test]
