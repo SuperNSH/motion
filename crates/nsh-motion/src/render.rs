@@ -33,6 +33,7 @@ use crate::{
     assets::AssetResolver,
     bundle::{Bundle, CompileOptions, Extensions, compile_with, strip_verbatim},
     driver::CompositionMeta,
+    gpu_views::GpuFrames,
     video::VideoFrames,
 };
 
@@ -506,7 +507,7 @@ struct RunOutcome {
 }
 
 /// The kinds a video can leave out, in the order they are named: native pieces, navigation headers and style
-/// effects it cannot express.
+/// effects it cannot express. A GPU view is drawn when it has a renderer, so only one without counts here.
 const LEFT_OUT: [&str; 6] =
     ["Component", "ComponentProps", "NativeProps", "GpuView", "Navigation header", "unsupported style effects"];
 
@@ -849,6 +850,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     let decoders_killer = DecoderKill::default();
     let _ = events.send(Event::Decoders(decoders_killer.clone()));
     let mut videos = VideoFrames::new(assets.clone(), decoders_killer);
+    let mut gpu_views = GpuFrames::new();
 
     let failures: FailureSlot = Arc::default();
     let mut pump = None;
@@ -971,6 +973,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 driver.report_finished(finished)?;
                 report_scrolls(&mut driver, &mut scene, output.time)?;
                 report_shaders(&mut driver, &mut scene, &gpu, &mut gpu_checked)?;
+                gpu_views.step(&driver, &mut scene, output.time)?;
                 if frame < range.start {
                     continue;
                 }
@@ -984,6 +987,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 }
                 list.set_fonts(fonts.version());
                 videos.resolve(&mut list)?;
+                gpu_views.resolve(&mut list)?;
                 if has_new_image(&list, &mut seen_images)
                     && let Some(error) = preloader.preload(&list).into_iter().next()
                 {

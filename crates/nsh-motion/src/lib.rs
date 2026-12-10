@@ -9,6 +9,7 @@ pub mod bundle;
 pub mod cli;
 pub mod driver;
 pub mod error;
+mod gpu_views;
 pub mod init;
 pub mod preview;
 pub mod render;

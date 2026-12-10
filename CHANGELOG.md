@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: GPU views. A renderer an app's crate registers (`nsh-gpu`'s `GpuRenderer`, by `registry.gpu_renderer`) draws
+  the box of `gpuView("name", { props })` on the GPU, with props and animated props, its events, and its frame time from the
+  composition clock. Its frames are composited under the view's children and clipped to its radius. `nsh-scene`:
+  `Scene::take_gpu_changes`, `Scene::gpu_views`, `Pixels::premultiplied` (hash version 9). `nsh-render`: `GpuViews`,
+  `ERR_RENDER_GPU_VIEW`.
 - `nsh-motion`: `<Video>` shows the frame of a video file (`.mp4`, `.mov`, `.m4v`, `.webm`) at each composition frame, with
   `trimStart`, `trimEnd`, `playbackRate`, `volume`, `muted` and `resizeMode`. Frames are decoded by ffmpeg 5.1 or newer,
   which is needed for `<Video>` even with `--encoder native`. Its sound is mixed as `<Audio>`'s is; a file without an audio track renders silently.

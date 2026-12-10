@@ -79,7 +79,8 @@ impl VideoFrames {
             ));
             let (width, height) = (picture.width(), picture.height());
             image.natural_size = Some(Size::new(width as f32, height as f32));
-            image.pixels = Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()) }));
+            image.pixels =
+                Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()), premultiplied: false }));
         }
         self.decoders.end_pass();
         Ok(())

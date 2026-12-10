@@ -1464,7 +1464,8 @@ fn a_frame_paints_with_the_fonts_registered_before_it() {
 
 /// A 2 x 1 image: a red pixel, then a green one. It is drawn with no file behind its key.
 fn red_green_pixels(key: &str, rect: Rect, fit: ImageFit, radii: Radii) -> DisplayList {
-    let pixels = Pixels { width: 2, height: 1, rgba: Arc::new(vec![255, 0, 0, 255, 0, 255, 0, 255]) };
+    let pixels =
+        Pixels { width: 2, height: 1, rgba: Arc::new(vec![255, 0, 0, 255, 0, 255, 0, 255]), premultiplied: false };
     let mut list = DisplayList::new(ListSize::new(60.0, 60.0), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Image(ImageItem {
         rect,
@@ -1528,7 +1529,12 @@ fn a_fine_pixel_pattern_downscaled_averages_to_its_mean() {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
-        pixels: Some(Arc::new(Pixels { width: size as u32, height: size as u32, rgba: Arc::new(rgba) })),
+        pixels: Some(Arc::new(Pixels {
+            width: size as u32,
+            height: size as u32,
+            rgba: Arc::new(rgba),
+            premultiplied: false,
+        })),
     }));
     let mut frame = vec![0; 100 * 100 * 4];
     Painter::new().paint(&list, &mut frame).unwrap();
@@ -1577,4 +1583,28 @@ fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
     let registered = text_list(&engine, 1, Some("Inter"), 400, false);
     let bold = text_list(&engine, 1, Some("Inter"), 700, false);
     assert_eq!(paint_with(&registry, &registered), paint_with(&registry, &bold));
+}
+
+#[test]
+fn premultiplied_pixels_are_composited_as_premultiplied() {
+    // Half-transparent red, premultiplied, over white: the red is 128 and the white shows through by 127.
+    let pixels = Pixels { width: 1, height: 1, rgba: Arc::new(vec![128, 0, 0, 128]), premultiplied: true };
+    let mut list = plain(Rgba::WHITE, 4.0);
+    list.push(DisplayItem::Image(ImageItem {
+        rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+        radii: Radii::uniform(0.0),
+        key: Arc::from("gpu:premultiplied"),
+        data: None,
+        fit: ImageFit::Stretch,
+        natural_size: None,
+        position_x: AxisPosition::CENTER,
+        position_y: AxisPosition::CENTER,
+        opacity: 1.0,
+        tint: None,
+        blur: 0.0,
+        pixels: Some(Arc::new(pixels)),
+    }));
+    let mut frame = vec![0; 4 * 4 * 4];
+    Painter::new().paint(&list, &mut frame).unwrap();
+    assert_near(pixel_at(&frame, 4, 2, 2), [255, 127, 127, 255], 1);
 }

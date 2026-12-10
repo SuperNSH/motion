@@ -43,7 +43,7 @@ use nsh_core::{
 };
 
 /// The version byte of the canonical hash encoding; bump it when the encoding changes.
-const HASH_VERSION: u32 = 8;
+const HASH_VERSION: u32 = 9;
 
 /// A straight (non-premultiplied) 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -512,16 +512,18 @@ impl std::fmt::Debug for TextItem {
     }
 }
 
-/// Straight RGBA8 pixels a painter draws in place of loading [`ImageItem::key`]. Equal keys must mean equal
-/// pixels: the frame hash reads the key, the size and whether pixels are set, but not the bytes.
+/// RGBA8 pixels a painter draws in place of loading [`ImageItem::key`]. Equal keys must mean equal pixels: the
+/// frame hash reads the key, the size, the alpha type and whether pixels are set, but not the bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Pixels {
     /// Width in pixels.
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
-    /// `width * height * 4` bytes, row by row, unpremultiplied. Shared, so a decoded frame is not copied to draw it.
+    /// `width * height * 4` bytes, row by row. Shared, so a decoded frame is not copied to draw it.
     pub rgba: Arc<Vec<u8>>,
+    /// Whether the bytes are premultiplied by alpha (a GPU view's frame); straight otherwise.
+    pub premultiplied: bool,
 }
 
 impl std::fmt::Debug for Pixels {
@@ -1090,6 +1092,7 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
                     h.bool(true);
                     h.u32(pixels.width);
                     h.u32(pixels.height);
+                    h.bool(pixels.premultiplied);
                 }
                 None => h.bool(false),
             }
@@ -2197,17 +2200,24 @@ mod tests {
 
     #[test]
     fn image_pixels_hash_by_presence_and_size_not_by_their_bytes() {
-        let red = Pixels { width: 2, height: 2, rgba: Arc::new([255, 0, 0, 255].repeat(4)) };
-        let blue = Pixels { width: 2, height: 2, rgba: Arc::new([0, 0, 255, 255].repeat(4)) };
-        let wide = Pixels { width: 4, height: 1, rgba: Arc::new([255, 0, 0, 255].repeat(4)) };
+        let red = Pixels { width: 2, height: 2, rgba: Arc::new([255, 0, 0, 255].repeat(4)), premultiplied: false };
+        let blue = Pixels { width: 2, height: 2, rgba: Arc::new([0, 0, 255, 255].repeat(4)), premultiplied: false };
+        let wide = Pixels { width: 4, height: 1, rgba: Arc::new([255, 0, 0, 255].repeat(4)), premultiplied: false };
         assert_eq!(pixel_list(Some(red.clone())).hash(), pixel_list(Some(blue)).hash());
         assert_ne!(pixel_list(Some(red.clone())).hash(), pixel_list(None).hash());
         assert_ne!(pixel_list(Some(red)).hash(), pixel_list(Some(wide)).hash());
     }
 
     #[test]
+    fn premultiplied_pixels_hash_apart_from_straight_ones() {
+        let straight = Pixels { width: 2, height: 2, rgba: Arc::new([128, 0, 0, 128].repeat(4)), premultiplied: false };
+        let premultiplied = Pixels { premultiplied: true, ..straight.clone() };
+        assert_ne!(pixel_list(Some(straight)).hash(), pixel_list(Some(premultiplied)).hash());
+    }
+
+    #[test]
     fn pixels_debug_shows_the_byte_count_not_the_bytes() {
-        let pixels = Pixels { width: 2, height: 1, rgba: Arc::new(vec![7; 8]) };
+        let pixels = Pixels { width: 2, height: 1, rgba: Arc::new(vec![7; 8]), premultiplied: false };
         let shown = format!("{pixels:?}");
         assert!(shown.contains("8 bytes"), "{shown}");
         assert!(!shown.contains('7'), "{shown}");

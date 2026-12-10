@@ -127,6 +127,47 @@ pub struct Scene {
     scroll_ids: BTreeSet<u32>,
     /// The scroll views whose content changed in the batch being applied.
     content_changed: Vec<u32>,
+    /// GPU view changes since the last `take_gpu_changes`, in the order they were applied.
+    gpu_changes: Vec<GpuChange>,
+}
+
+/// The prefix of the image key a GPU view's box is drawn under; the rest is the view's id. The render replaces
+/// that picture with the frame the view shows.
+pub const GPU_VIEW_PREFIX: &str = "asset:/.nsh-motion-gpu/";
+
+/// A change to a GPU view's renderer, in the order the scene applied it. `id` names the view: the node id its
+/// renderer was set on. A view that leaves the tree keeps that id until it is deleted.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GpuChange {
+    /// The view's renderer (`None`: none, so the view draws nothing).
+    Set { id: u32, source: Option<nsh_core::gpu::GpuSource> },
+    /// Props set, in order (`None` removes one).
+    Props { id: u32, props: Vec<(Arc<str>, Option<nsh_core::JsonValue>)> },
+    /// A prop bound to an animated number, moved to `value`.
+    Number { id: u32, name: Arc<str>, value: f64 },
+    /// A prop bound to an animated color, moved to `color`.
+    Color { id: u32, name: Arc<str>, color: nsh_core::Rgba },
+    /// The view is gone: its renderer goes.
+    Remove { id: u32 },
+}
+
+/// A GPU view's renderer: the id it is keyed by, and its source while one is set.
+struct GpuNode {
+    key: u32,
+    source: Option<nsh_core::gpu::GpuSource>,
+}
+
+/// Merges `props` into `stash`: each name keeps its last value, in the order its name first came.
+fn merge_props(
+    stash: &mut Vec<(Arc<str>, Option<nsh_core::JsonValue>)>,
+    props: &[(Arc<str>, Option<nsh_core::JsonValue>)],
+) {
+    for (name, value) in props {
+        match stash.iter().position(|(known, _)| known == name) {
+            Some(at) => stash[at].1 = value.clone(),
+            None => stash.push((name.clone(), value.clone())),
+        }
+    }
 }
 
 struct Node {
@@ -148,6 +189,10 @@ struct Node {
     header_visible: bool,
     /// The screen's ScreenConfig has a title.
     header_titled: bool,
+    /// A GPU view's renderer, once the core has mounted its `GpuView`.
+    gpu: Option<Box<GpuNode>>,
+    /// Props the node got before its renderer came, by name: the view gets them with its renderer.
+    props_before_gpu: Vec<(Arc<str>, Option<nsh_core::JsonValue>)>,
 }
 
 #[derive(Clone)]
@@ -305,6 +350,8 @@ impl Default for Node {
             input: None,
             header_visible: false,
             header_titled: false,
+            gpu: None,
+            props_before_gpu: Vec::new(),
         }
     }
 }
@@ -336,6 +383,7 @@ impl Scene {
             next_private: FIRST_PRIVATE_ID,
             scroll_ids: BTreeSet::new(),
             content_changed: Vec::new(),
+            gpu_changes: Vec::new(),
         }
     }
 
@@ -436,6 +484,7 @@ impl Scene {
             }
         }
         self.animator.tick(seconds);
+        self.write_component_props();
         removed.sort_unstable();
         for id in removed {
             if self.nodes.contains_key(&id) {
@@ -481,6 +530,126 @@ impl Scene {
             }
         }
         out
+    }
+
+    /// The GPU view changes since the last call, in the order the scene applied them.
+    pub fn take_gpu_changes(&mut self) -> Vec<GpuChange> {
+        std::mem::take(&mut self.gpu_changes)
+    }
+
+    /// The GPU views with a renderer that are in the tree, by id: each one's box in points, and the pixels per point.
+    /// A view that is leaving the tree is listed until it is deleted.
+    pub fn gpu_views(&self) -> Vec<(u32, Size<Points>, f32)> {
+        let mut views: Vec<_> = self
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| {
+                let gpu = node.gpu.as_deref().filter(|gpu| gpu.source.is_some())?;
+                self.attached(*id).then_some((gpu.key, node.frame.size, self.pixel_ratio))
+            })
+            .collect();
+        views.sort_by_key(|(id, _, _)| *id);
+        views
+    }
+
+    /// Queues the removal of a node's GPU view, when it has a renderer.
+    fn unregister_gpu(&mut self, node: &Node) {
+        if let Some(gpu) = node.gpu.as_deref().filter(|gpu| gpu.source.is_some()) {
+            self.gpu_changes.push(GpuChange::Remove { id: gpu.key });
+        }
+    }
+
+    /// A GPU view's renderer (`MountItem::GpuView`). A renderer set on a node's id takes it from a view that is
+    /// leaving the tree under a private id, which lets go of its renderer.
+    fn gpu_view(&mut self, item: &MountItem, id: u32, source: Option<&nsh_core::gpu::GpuSource>) {
+        if !self.nodes.contains_key(&id) {
+            self.drop_item(item);
+            return;
+        }
+        if source.is_some() {
+            let leaving: Vec<u32> = self
+                .nodes
+                .iter()
+                .filter(|(other, node)| {
+                    **other != id && node.gpu.as_deref().is_some_and(|gpu| gpu.key == id && gpu.source.is_some())
+                })
+                .map(|(other, _)| *other)
+                .collect();
+            if !leaving.is_empty() {
+                for other in leaving {
+                    if let Some(gpu) = self.nodes.get_mut(&other).and_then(|node| node.gpu.as_deref_mut()) {
+                        gpu.source = None;
+                    }
+                }
+                self.gpu_changes.push(GpuChange::Remove { id });
+            }
+        }
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        let had_renderer = node.gpu.as_deref().is_some_and(|gpu| gpu.source.is_some());
+        node.gpu = Some(Box::new(GpuNode { key: id, source: source.cloned() }));
+        let props = std::mem::take(&mut node.props_before_gpu);
+        match source {
+            Some(source) => {
+                self.gpu_changes.push(GpuChange::Set { id, source: Some(source.clone()) });
+                if !props.is_empty() {
+                    self.gpu_changes.push(GpuChange::Props { id, props });
+                }
+            }
+            None => {
+                if had_renderer {
+                    self.gpu_changes.push(GpuChange::Remove { id });
+                }
+                self.drop_item(item);
+            }
+        }
+    }
+
+    /// Props of a node (`MountItem::ComponentProps`): a GPU view with a renderer gets them as a `GpuChange::Props`.
+    /// Any other node's are left out and kept, for a renderer that may still come (its `GpuView` item can follow).
+    fn component_props(&mut self, item: &MountItem, id: u32, props: &[(Arc<str>, Option<nsh_core::JsonValue>)]) {
+        let renderer = self
+            .nodes
+            .get(&id)
+            .and_then(|node| node.gpu.as_deref())
+            .filter(|gpu| gpu.source.is_some())
+            .map(|gpu| gpu.key);
+        if let Some(key) = renderer {
+            self.gpu_changes.push(GpuChange::Props { id: key, props: props.to_vec() });
+            return;
+        }
+        if let Some(node) = self.nodes.get_mut(&id) {
+            merge_props(&mut node.props_before_gpu, props);
+        }
+        self.drop_item(item);
+    }
+
+    /// The animated props that changed at this tick: a GPU view's become a `GpuChange::Number` or `Color`, once per
+    /// change. Other nodes' are written and dropped.
+    fn write_component_props(&mut self) {
+        let Scene { nodes, animator, gpu_changes, .. } = self;
+        animator.write_components(
+            |id| nodes.contains_key(&id).then_some(id),
+            |id, name, value| {
+                let Some(gpu) = nodes.get(&id).and_then(|node| node.gpu.as_deref()).filter(|gpu| gpu.source.is_some())
+                else {
+                    return;
+                };
+                let change = match value {
+                    nsh_core::animation::AnimatedPropValue::Number(value) => {
+                        GpuChange::Number { id: gpu.key, name: name.into(), value }
+                    }
+                    nsh_core::animation::AnimatedPropValue::Color(argb) => GpuChange::Color {
+                        id: gpu.key,
+                        name: name.into(),
+                        color: nsh_core::color::rgba(argb.rotate_left(8)),
+                    },
+                    _ => return,
+                };
+                gpu_changes.push(change);
+            },
+        );
     }
 
     /// Whether the surface lays out right to left.
@@ -653,6 +822,7 @@ impl Scene {
                 if self.nodes.contains_key(id) {
                     self.detach(*id);
                     if let Some(old) = self.nodes.remove(id) {
+                        self.unregister_gpu(&old);
                         self.animated.remove(id);
                         self.canvas_values.remove(id);
                         for child in old.children {
@@ -944,11 +1114,10 @@ impl Scene {
             | MountItem::NavShader { .. }
             | MountItem::ShaderInput { .. }
             | MountItem::ComponentPropSlots { .. } => {}
+            MountItem::GpuView { id, source } => self.gpu_view(item, *id, source.as_ref()),
+            MountItem::ComponentProps { id, props } => self.component_props(item, *id, props),
             // Native content a video cannot draw: counted, so the render can say so.
-            MountItem::GpuView { .. }
-            | MountItem::NativeProps { .. }
-            | MountItem::Component { .. }
-            | MountItem::ComponentProps { .. } => self.drop_item(item),
+            MountItem::NativeProps { .. } | MountItem::Component { .. } => self.drop_item(item),
         }
     }
 
@@ -1091,6 +1260,7 @@ impl Scene {
             self.stats.deleted += 1;
             self.animated.remove(&id);
             self.canvas_values.remove(&id);
+            self.unregister_gpu(&node);
             for child in node.children {
                 self.delete(child);
             }
@@ -1216,6 +1386,12 @@ impl Scene {
         if !width.is_finite() || !height.is_finite() {
             return;
         }
+        // A GPU view draws under its children once it has pixels: the render fills the picture with its frame.
+        let gpu = node
+            .gpu
+            .as_deref()
+            .filter(|gpu| gpu.source.is_some() && width.round() >= 1.0 && height.round() >= 1.0)
+            .map(|gpu| gpu.key);
         let anim = self.anim(id);
         let live = node.live.as_ref();
         let opacity = (anim.and_then(|a| a.opacity).unwrap_or(node.style.opacity) * live.map_or(1.0, Live::opacity))
@@ -1238,6 +1414,7 @@ impl Scene {
             && node.canvas.is_none()
             && node.input.is_none()
             && node.children.is_empty()
+            && gpu.is_none()
         {
             return;
         }
@@ -1316,6 +1493,22 @@ impl Scene {
             Some(item) if item.role == ShaderRole::Fill => list.push(DisplayItem::ShaderFill { item, radii }),
             Some(item) if matches!(item.role, ShaderRole::Effect | ShaderRole::Transition) => layer = Some(item),
             _ => {}
+        }
+        if let Some(key) = gpu {
+            list.push(DisplayItem::Image(ImageItem {
+                rect,
+                radii,
+                key: Arc::from(format!("{GPU_VIEW_PREFIX}{key}")),
+                data: None,
+                fit: ImageFit::Stretch,
+                natural_size: None,
+                position_x: AxisPosition::CENTER,
+                position_y: AxisPosition::CENTER,
+                opacity: 1.0,
+                tint: None,
+                blur: 0.0,
+                pixels: None,
+            }));
         }
         let outline = outline_item(&node.style, rect, radii, pr);
         // With an outline or masks, the overflow clip closes before them, so they are not cut by it.
@@ -4598,5 +4791,149 @@ mod tests {
             MountItem::Insert { parent: 2, child: 3, before: None },
         ]));
         assert_eq!(scene.stats().views_left_out("Navigation header"), 1, "its header items are its header");
+    }
+
+    fn gpu_source() -> nsh_core::gpu::GpuSource {
+        nsh_core::gpu::GpuSource::new(1_u8)
+    }
+
+    /// A scene with one view, id 2, at 50 × 50 points.
+    fn gpu_scene() -> Scene {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 50.0, 50.0) },
+        ]));
+        scene
+    }
+
+    fn red_prop(value: f64) -> MountItem {
+        MountItem::ComponentProps { id: 2, props: vec![(Arc::from("red"), Some(nsh_core::JsonValue::from(value)))] }
+    }
+
+    fn has_gpu_picture(scene: &mut Scene) -> bool {
+        scene
+            .display_list()
+            .items()
+            .iter()
+            .any(|item| matches!(item, DisplayItem::Image(image) if image.key.starts_with(GPU_VIEW_PREFIX)))
+    }
+
+    #[test]
+    fn a_gpu_view_queues_its_renderer_then_its_props_in_mount_order() {
+        let mut scene = gpu_scene();
+        scene.apply(&batch(vec![MountItem::GpuView { id: 2, source: Some(gpu_source()) }, red_prop(0.5)]));
+        let changes = scene.take_gpu_changes();
+        assert!(
+            matches!(&changes[..], [GpuChange::Set { id: 2, source: Some(_) }, GpuChange::Props { id: 2, props }] if props.len() == 1)
+        );
+        assert!(scene.take_gpu_changes().is_empty(), "taking the changes empties the queue");
+        assert_eq!(scene.stats().views_left_out("GpuView"), 0, "a view with a renderer is not left out");
+        assert_eq!(scene.stats().ignored_count("ComponentProps"), 0, "its props are applied");
+    }
+
+    #[test]
+    fn props_that_come_before_the_renderer_are_kept_for_it() {
+        let mut scene = gpu_scene();
+        scene.apply(&batch(vec![red_prop(0.25), MountItem::GpuView { id: 2, source: Some(gpu_source()) }]));
+        let changes = scene.take_gpu_changes();
+        assert!(
+            matches!(&changes[..], [GpuChange::Set { id: 2, .. }, GpuChange::Props { id: 2, props }] if &*props[0].0 == "red"),
+            "{changes:?}"
+        );
+    }
+
+    #[test]
+    fn a_deleted_gpu_view_queues_its_removal() {
+        let mut scene = gpu_scene();
+        scene.apply(&batch(vec![MountItem::GpuView { id: 2, source: Some(gpu_source()) }]));
+        scene.take_gpu_changes();
+        scene.apply(&batch(vec![MountItem::Delete { id: 2 }]));
+        assert_eq!(scene.take_gpu_changes(), vec![GpuChange::Remove { id: 2 }]);
+        assert!(scene.gpu_views().is_empty());
+    }
+
+    #[test]
+    fn a_gpu_view_without_a_renderer_is_left_out_and_draws_nothing() {
+        let mut scene = gpu_scene();
+        scene.apply(&batch(vec![MountItem::GpuView { id: 2, source: None }]));
+        assert_eq!(scene.stats().views_left_out("GpuView"), 1);
+        assert!(scene.gpu_views().is_empty());
+        assert!(scene.take_gpu_changes().is_empty());
+        assert!(!has_gpu_picture(&mut scene));
+    }
+
+    #[test]
+    fn an_animated_prop_of_a_gpu_view_is_queued_once_per_change() {
+        let mut scene = gpu_scene();
+        scene.apply(&batch(vec![
+            MountItem::GpuView { id: 2, source: Some(gpu_source()) },
+            MountItem::ComponentPropSlots { id: 2, names: vec![Arc::from("red")] },
+            MountItem::Animation(AnimationOp::CreateValue { node: 100, value: 0.0 }),
+            MountItem::Animation(AnimationOp::Start {
+                node: 100,
+                animation: 7,
+                driver: Driver::Timing {
+                    to: 40.0,
+                    duration_ms: 1000.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            }),
+            MountItem::AnimationBindings { id: 2, bindings: vec![(AnimationProp::ComponentSlot(0), 100)] },
+        ]));
+        scene.take_gpu_changes();
+        scene.tick(0.0);
+        scene.tick(0.5);
+        scene.tick(0.5);
+        let numbers: Vec<f64> = scene
+            .take_gpu_changes()
+            .into_iter()
+            .filter_map(|change| match change {
+                GpuChange::Number { id: 2, name, value } if &*name == "red" => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(numbers, vec![0.0, 20.0], "a value is queued when it changes, not on every tick");
+    }
+
+    #[test]
+    fn a_gpu_view_is_drawn_as_a_picture_of_its_box_under_its_children() {
+        let mut scene = gpu_scene();
+        scene.apply(&batch(vec![
+            MountItem::GpuView { id: 2, source: Some(gpu_source()) },
+            MountItem::Create { id: 3, kind: ViewKind::View },
+            MountItem::Insert { parent: 2, child: 3, before: None },
+            MountItem::Frame { id: 3, frame: frame(0.0, 0.0, 10.0, 10.0) },
+            MountItem::ViewStyle {
+                id: 3,
+                style: Box::new(ViewStyle { background_color: red(), ..Default::default() }),
+            },
+        ]));
+        assert_eq!(scene.gpu_views().len(), 1);
+        let list = scene.display_list();
+        let pictures: Vec<&str> = list
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Image(image) => Some(&*image.key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pictures, vec![format!("{GPU_VIEW_PREFIX}2").as_str()]);
+        assert!(solid_fills(&list).contains(&Rgba::from_color(red())), "the child is still painted");
+    }
+
+    #[test]
+    fn a_gpu_view_with_no_pixels_is_listed_but_not_drawn() {
+        let mut scene = gpu_scene();
+        scene.apply(&batch(vec![
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 0.0, 0.0) },
+            MountItem::GpuView { id: 2, source: Some(gpu_source()) },
+        ]));
+        assert_eq!(scene.gpu_views().len(), 1);
+        assert!(!has_gpu_picture(&mut scene));
     }
 }

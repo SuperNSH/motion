@@ -9,6 +9,7 @@ pub mod code {
     pub const READBACK: &str = "ERR_RENDER_READBACK";
     pub const FONTS: &str = "ERR_RENDER_FONTS";
     pub const SHADER: &str = "ERR_RENDER_SHADER";
+    pub const GPU_VIEW: &str = "ERR_RENDER_GPU_VIEW";
 }
 
 /// What painting can refuse: a frame buffer of the wrong length, an unusable surface, or an image
@@ -62,6 +63,13 @@ pub enum RenderError {
         /// What went wrong, in the program's terms where the GPU gave them.
         message: String,
     },
+    /// A GPU view could not draw its frame: its renderer or the device refused it.
+    GpuView {
+        /// The view's id (its node id).
+        id: u32,
+        /// What went wrong, in wgpu's words where it gave them.
+        message: String,
+    },
 }
 
 impl RenderError {
@@ -75,6 +83,7 @@ impl RenderError {
             Self::Readback { .. } => code::READBACK,
             Self::Fonts { .. } => code::FONTS,
             Self::Shader { .. } => code::SHADER,
+            Self::GpuView { .. } => code::GPU_VIEW,
         }
     }
 
@@ -106,6 +115,7 @@ impl fmt::Display for RenderError {
                 write!(f, "{code}: the list uses {version} registered fonts, the registry holds {registered}")
             }
             Self::Shader { message } => write!(f, "{code}: {message}"),
+            Self::GpuView { id, message } => write!(f, "{code}: GPU view {id}: {message}"),
         }
     }
 }
@@ -127,6 +137,7 @@ mod tests {
             RenderError::Readback { width: 1, height: 1 },
             RenderError::Fonts { version: 1, registered: 0 },
             RenderError::shader("m"),
+            RenderError::GpuView { id: 1, message: "m".to_owned() },
         ];
         let codes: HashSet<&str> = errors.iter().map(RenderError::code).collect();
         assert_eq!(codes.len(), errors.len());

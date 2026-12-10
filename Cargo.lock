@@ -2691,6 +2691,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-gpu"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce228ca7a94a8741277b349ec2f42667b7e2d7a6c27931d946a51a41e8494a05"
+dependencies = [
+ "nsh-core",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
 name = "nsh-i18n"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2767,6 +2778,7 @@ dependencies = [
  "nsh-bundler",
  "nsh-core",
  "nsh-engine",
+ "nsh-gpu",
  "nsh-js",
  "nsh-media",
  "nsh-render",
@@ -2796,7 +2808,9 @@ dependencies = [
 name = "nsh-render"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "nsh-core",
+ "nsh-gpu",
  "nsh-media",
  "nsh-scene",
  "pollster",

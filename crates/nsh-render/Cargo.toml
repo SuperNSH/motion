@@ -17,6 +17,8 @@ nsh-scene = { path = "../nsh-scene" }
 skia-safe.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
+blake3.workspace = true
+nsh-gpu.workspace = true
 
 # rust-skia publishes no Linux or Windows binary for the CPU-only key; ganesh+vulkan is the
 # smallest published set that includes textlayout, svg and webp (x86_64 and aarch64 Windows alike).

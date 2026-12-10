@@ -828,8 +828,8 @@ fn pixel_image(pixels: &Pixels) -> Option<Image> {
     if pixels.width == 0 || pixels.height == 0 || pixels.rgba.len() != row_bytes * pixels.height as usize {
         return None;
     }
-    let info =
-        ImageInfo::new((pixels.width as i32, pixels.height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
+    let alpha = if pixels.premultiplied { AlphaType::Premul } else { AlphaType::Unpremul };
+    let info = ImageInfo::new((pixels.width as i32, pixels.height as i32), ColorType::RGBA8888, alpha, None);
     // Skia keeps the owner for as long as the data lives: the bytes are shared, not copied.
     images::raster_from_data(&info, Data::new_with_owner(SharedBytes(Arc::clone(&pixels.rgba))), row_bytes)
 }
