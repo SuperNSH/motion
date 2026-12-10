@@ -1,0 +1,180 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check the tag against Cargo.toml
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "the tag $GITHUB_REF_NAME does not match the version $version in Cargo.toml: tag v$version, or change the version in Cargo.toml" >&2
+            exit 1
+          fi
+      - name: Create the draft release
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          releases="$(gh release list --limit 1000 --json tagName --jq '.[].tagName')"
+          if grep -qxF "$GITHUB_REF_NAME" <<< "$releases"; then
+            exit 0
+          fi
+          flags=(--draft --verify-tag --generate-notes --title "nsh-motion $GITHUB_REF_NAME")
+          case "$version" in
+            *-*)
+              # why: GitHub's /releases/latest skips prereleases, so a version with a "-" suffix never becomes the latest release
+              flags+=(--prerelease)
+              ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}"
+
+  build:
+    needs: prepare
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            exe: nsh-motion
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            exe: nsh-motion
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: nsh-motion.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.99.1
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang llvm libclang-dev pkg-config \
+            libfontconfig1-dev libfreetype-dev \
+            libgl-dev libegl-dev libgles-dev \
+            libwayland-dev libx11-dev libvulkan-dev \
+            libzstd-dev fonts-dejavu ffmpeg mesa-vulkan-drivers \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+      - name: Install ffmpeg and LLVM (Windows)
+        if: runner.os == 'Windows'
+        run: choco install -y ffmpeg llvm --no-progress
+      - name: Build nsh-motion
+        run: cargo build --release --locked -p nsh-motion
+      - name: Smoke test
+        shell: bash
+        env:
+          EXE: ${{ matrix.exe }}
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/release/$EXE"
+          work="$(mktemp -d)"
+          "$bin" init "$work/demo"
+          "$bin" render "$work/demo/video.tsx" -o "$work/demo/out.mp4" --scale 0.25 --frames 0-9 --quiet
+          test -s "$work/demo/out.mp4"
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
+          # why: bsdtar on macOS adds AppleDouble ._ files to an archive unless COPYFILE_DISABLE is set
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          built="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "$built" != "$TARGET" ]; then
+            echo "this runner builds $built, not $TARGET: the archive would not match its name" >&2
+            exit 1
+          fi
+          version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+          name="nsh-motion-$version-$TARGET"
+          stage="$RUNNER_TEMP/$name"
+          mkdir -p "$stage" dist
+          cp "target/release/$EXE" "$stage/nsh-motion"
+          cp LICENSE NOTICE.md README.md "$stage/"
+          tar -czf "dist/$name.tar.gz" -C "$stage" nsh-motion LICENSE NOTICE.md README.md
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          else
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $built = ((rustc -vV) | Where-Object { $_ -like 'host: *' }) -replace '^host: ', ''
+          if ($built -ne $env:TARGET) {
+            throw "this runner builds $built, not $env:TARGET: the archive would not match its name"
+          }
+          $version = [regex]::Match((Get-Content -Raw Cargo.toml), '(?m)^version = "([^"]*)"').Groups[1].Value
+          $name = "nsh-motion-$version-$env:TARGET"
+          $stage = Join-Path $env:RUNNER_TEMP $name
+          New-Item -ItemType Directory -Force -Path $stage, 'dist' | Out-Null
+          Copy-Item -Path "target/release/$env:EXE" -Destination (Join-Path $stage 'nsh-motion.exe')
+          Copy-Item -Path 'LICENSE', 'NOTICE.md', 'README.md' -Destination $stage
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "dist/$name.zip"
+          $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/$name.zip").Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/$name.zip.sha256"), "$hash  $name.zip" + [char]10)
+      - name: Upload to the draft release
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+
+  publish:
+    needs: [prepare, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false
