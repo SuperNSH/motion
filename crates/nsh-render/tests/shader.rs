@@ -23,14 +23,19 @@ const INVERT_CONTENT: &str =
 const INVERT_BACKDROP: &str = "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0 - sample_backdrop(uv).rgb, 1.0); }";
 const CROSSFADE: &str = "fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv), nsh.progress); }";
 
+/// Whether a missing GPU fails the tests instead of skipping them (`NSH_REQUIRE_GPU`, set and not empty).
+fn require_gpu() -> bool {
+    std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty())
+}
+
 fn gpu() -> Option<Arc<Gpu>> {
     let gpu = Gpu::lazy();
     if gpu.available() {
-        Some(gpu)
-    } else {
-        eprintln!("skipped: no GPU adapter on this machine");
-        None
+        return Some(gpu);
     }
+    assert!(!require_gpu(), "NSH_REQUIRE_GPU is set, and this machine has no GPU adapter");
+    eprintln!("skipped: no GPU adapter on this machine");
+    None
 }
 
 fn painter(gpu: &Arc<Gpu>) -> Painter {
@@ -52,6 +57,7 @@ fn item(layer: ShaderLayer, width: f32, height: f32) -> ShaderItem {
         render_scale: 1.0,
         role: layer.role,
         from: None,
+        clear: Rgba::TRANSPARENT,
     }
 }
 
@@ -241,17 +247,17 @@ fn a_fill_reads_what_is_behind_its_box() {
         rect: Rect::new(0.0, 0.0, 10.0, 10.0),
         paint: Paint::solid(Rgba::new(255, 0, 0, 255)),
     });
-    list.push(DisplayItem::ShaderFill {
-        item: item(layer(INVERT_BACKDROP, ShaderRole::Fill), 10.0, 10.0),
-        radii: Radii::uniform(0.0),
-    });
+    let fill = item(layer(INVERT_BACKDROP, ShaderRole::Fill), 10.0, 10.0);
+    list.push(DisplayItem::ShaderBackdrop { item: fill.clone() });
+    list.push(DisplayItem::ShaderFill { item: fill, radii: Radii::uniform(0.0) });
     let out = paint(&mut painter, &list).expect("paints");
     assert!(near(pixel(&out, 10, 5, 5), [0, 255, 255, 255], 2), "{:?}", pixel(&out, 10, 5, 5));
 }
 
 #[test]
 fn a_program_whose_uniforms_do_not_fit_fails_the_paint() {
-    let Some(gpu) = gpu() else { return };
+    // The words are checked before any device opens, so this runs on a machine without a GPU too.
+    let gpu = Gpu::lazy();
     let mut painter = painter(&gpu);
     let source = "struct Uniforms { color: vec4f }\nfn shade(uv: vec2f) -> vec4f { return uniforms.color; }";
     let mut fill = item(layer(source, ShaderRole::Fill), 8.0, 8.0);
@@ -303,4 +309,80 @@ fn threads_that_paint_at_once_paint_the_same_pixels_as_one() {
             assert!(out == reference, "a painter on another thread painted different pixels");
         }
     }
+}
+
+#[test]
+fn a_backdrop_is_the_picture_before_the_box_draws() {
+    let Some(gpu) = gpu() else { return };
+    let mut painter = painter(&gpu);
+    let mut list = list(10, 10, Rgba::BLACK);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        paint: Paint::solid(Rgba::new(0, 0, 255, 255)),
+    });
+    let fill = item(layer(INVERT_BACKDROP, ShaderRole::Fill), 10.0, 10.0);
+    // The box's own red background draws after the backdrop is taken, so the program reads the blue behind it.
+    list.push(DisplayItem::ShaderBackdrop { item: fill.clone() });
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+        paint: Paint::solid(Rgba::new(255, 0, 0, 255)),
+    });
+    list.push(DisplayItem::ShaderFill { item: fill, radii: Radii::uniform(0.0) });
+    let out = paint(&mut painter, &list).expect("paints");
+    assert!(near(pixel(&out, 10, 5, 5), [255, 255, 0, 255], 2), "{:?}", pixel(&out, 10, 5, 5));
+}
+
+#[test]
+fn a_screen_program_starts_from_the_scene_background() {
+    let Some(gpu) = gpu() else { return };
+    let mut painter = painter(&gpu);
+    let white = Rgba::new(255, 255, 255, 255);
+    let mut list = list(10, 10, white);
+    let mut screen = item(layer(INVERT_CONTENT, ShaderRole::Screen), 10.0, 10.0);
+    screen.clear = white;
+    list.push(DisplayItem::SaveLayerShader { item: screen });
+    list.push(DisplayItem::RestoreLayer);
+    let out = paint(&mut painter, &list).expect("paints");
+    assert!(near(pixel(&out, 10, 5, 5), [0, 0, 0, 255], 2), "{:?}", pixel(&out, 10, 5, 5));
+}
+
+#[test]
+fn a_failed_paint_leaves_no_clip_for_the_next_list() {
+    // No GPU handle: the shader fails the paint after a clip was set and never restored.
+    let mut painter = Painter::new();
+    let mut failing = list(8, 8, Rgba::BLACK);
+    failing.push(DisplayItem::Save);
+    failing.push(DisplayItem::ClipRect(Rect::new(0.0, 0.0, 1.0, 1.0)));
+    failing.push(DisplayItem::ShaderFill {
+        item: item(layer(RED, ShaderRole::Fill), 8.0, 8.0),
+        radii: Radii::uniform(0.0),
+    });
+    assert!(paint(&mut painter, &failing).is_err());
+    let mut plain = list(8, 8, Rgba::BLACK);
+    plain.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+        paint: Paint::solid(Rgba::new(255, 0, 0, 255)),
+    });
+    let out = paint(&mut painter, &plain).expect("paints");
+    assert_eq!(pixel(&out, 8, 7, 7), [255, 0, 0, 255]);
+    assert_eq!(pixel(&out, 8, 4, 4), [255, 0, 0, 255]);
+}
+
+#[test]
+fn an_effect_is_drawn_at_pixel_ratio_two() {
+    let Some(gpu) = gpu() else { return };
+    let mut painter = painter(&gpu);
+    // A 10-point box is 20 device pixels; the child fills it in device pixels.
+    let mut effect = item(layer(INVERT_CONTENT, ShaderRole::Effect), 10.0, 10.0);
+    effect.scale = 2.0;
+    let mut list = DisplayList::new(Size { width: 20.0, height: 20.0 }, 2.0, Rgba::BLACK);
+    list.push(DisplayItem::SaveLayerShader { item: effect });
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+        paint: Paint::solid(Rgba::new(255, 0, 0, 255)),
+    });
+    list.push(DisplayItem::RestoreLayer);
+    let out = paint(&mut painter, &list).expect("paints");
+    assert!(near(pixel(&out, 20, 10, 10), [0, 255, 255, 255], 2), "{:?}", pixel(&out, 20, 10, 10));
+    assert!(near(pixel(&out, 20, 1, 18), [0, 255, 255, 255], 2), "{:?}", pixel(&out, 20, 1, 18));
 }

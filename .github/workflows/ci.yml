@@ -67,13 +67,16 @@ jobs:
             libfontconfig1-dev libfreetype-dev \
             libgl-dev libegl-dev libgles-dev \
             libwayland-dev libx11-dev libvulkan-dev \
-            libzstd-dev fonts-dejavu ffmpeg
+            libzstd-dev fonts-dejavu ffmpeg mesa-vulkan-drivers
       # The Windows image has no ffmpeg or libclang for bindgen; Chocolatey provides both.
       - name: Install ffmpeg and LLVM (Windows)
         if: runner.os == 'Windows'
         run: choco install -y ffmpeg llvm --no-progress
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
+        # Shader tests fail, not skip, without a GPU adapter: macOS has one, Linux has lavapipe.
+        env:
+          NSH_REQUIRE_GPU: ${{ runner.os != 'Windows' && '1' || '' }}
         run: cargo test --workspace
       # Runs after the tests on every OS, with the debug binary they just built. Bash works on all three.
       - name: Render a scaffolded project

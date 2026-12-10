@@ -55,6 +55,8 @@ pub struct Painter {
     asset_root: Option<PathBuf>,
     skipped: usize,
     gpu: Option<Arc<Gpu>>,
+    /// Backdrop pictures taken by `ShaderBackdrop` items, until the fill or layer they belong to draws.
+    backdrops: Vec<Picture>,
 }
 
 impl Default for Painter {
@@ -80,6 +82,7 @@ impl Painter {
             asset_root: None,
             skipped: 0,
             gpu: None,
+            backdrops: Vec::new(),
         }
     }
 
@@ -165,15 +168,20 @@ impl Painter {
                     .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?
             }
         };
+        self.backdrops.clear();
         let drawn = {
             let canvas = surface.canvas();
             canvas.clear(Color4f::from(rgba_color(list.background())));
             self.draw_items(canvas, list.items())
         };
+        if let Err(error) = drawn {
+            // The surface is dropped with the error: its saves and clips are not the next list's.
+            self.backdrops.clear();
+            return Err(error);
+        }
         let info = ImageInfo::new((width, height), ColorType::RGBA8888, AlphaType::Unpremul, None);
         let read = surface.read_pixels(&info, out, (width * 4) as usize, (0, 0));
         self.surface = Some(surface);
-        drawn?;
         if !read {
             return Err(RenderError::Readback { width: width as u32, height: height as u32 });
         }
@@ -216,6 +224,7 @@ impl Painter {
                     self.draw_shader_layer(canvas, item, &after[..end])?;
                     rest = &after[end + 1..];
                 }
+                DisplayItem::ShaderBackdrop { item } => self.push_backdrop(canvas, item)?,
                 DisplayItem::ShaderFill { item, radii } => self.draw_shader_fill(canvas, item, *radii)?,
                 DisplayItem::RestoreLayer => return Err(RenderError::shader("a RestoreLayer closes no shader layer")),
                 DisplayItem::Save => {
@@ -300,14 +309,11 @@ impl Painter {
         item: &scene::ShaderItem,
         radii: scene::Radii,
     ) -> Result<(), RenderError> {
+        let backdrop = self.take_backdrop(item);
         let (width, height) = picture_size(item);
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let backdrop = match item.shader.inputs().contains(ShaderInput::Backdrop) {
-            true => Some(self.snapshot(canvas, item, width, height)?),
-            false => None,
-        };
         let frame = self.frame_of(item, None, None, backdrop.as_ref())?;
         canvas.save();
         clip_rrect(
@@ -320,6 +326,23 @@ impl Painter {
         drawn
     }
 
+    /// Takes the backdrop picture a program reads from the stack its `ShaderBackdrop` pushed. Every fill and
+    /// layer takes its own, collapsed or not, so the stack stays in step with the list.
+    fn take_backdrop(&mut self, item: &scene::ShaderItem) -> Option<Picture> {
+        match item.shader.inputs().contains(ShaderInput::Backdrop) {
+            true => self.backdrops.pop(),
+            false => None,
+        }
+    }
+
+    /// Takes the backdrop of `item`'s box now, before the box draws.
+    fn push_backdrop(&mut self, canvas: &Canvas, item: &scene::ShaderItem) -> Result<(), RenderError> {
+        let (width, height) = picture_size(item);
+        let picture = self.snapshot(canvas, item, width, height)?;
+        self.backdrops.push(picture);
+        Ok(())
+    }
+
     /// Draws the items up to a shader layer's `RestoreLayer` into a picture, and the shader's frame over
     /// them in place of them. A collapsed layer draws its items as they are.
     fn draw_shader_layer(
@@ -328,19 +351,16 @@ impl Painter {
         item: &scene::ShaderItem,
         content: &[DisplayItem],
     ) -> Result<(), RenderError> {
+        let backdrop = self.take_backdrop(item);
         let (width, height) = picture_size(item);
         if width == 0 || height == 0 {
             return self.draw_items(canvas, content);
         }
         let offset = item.overflow * item.scale;
-        let picture = self.picture(content, width, height, offset)?;
+        let picture = self.picture(content, width, height, offset, item.clear)?;
         let from = match &item.from {
-            Some(list) => Some(self.picture(list.items(), width, height, offset)?),
+            Some(list) => Some(self.picture(list.items(), width, height, offset, item.clear)?),
             None => None,
-        };
-        let backdrop = match item.shader.inputs().contains(ShaderInput::Backdrop) {
-            true => Some(self.snapshot(canvas, item, width, height)?),
-            false => None,
         };
         let frame = self.frame_of(item, Some(&picture), from.as_ref(), backdrop.as_ref())?;
         draw_frame(canvas, &frame, item)
@@ -371,13 +391,21 @@ impl Painter {
         gpu.run(item, &inputs).map_err(RenderError::shader)
     }
 
-    /// Paints `items` into a transparent picture of `width` × `height` pixels, their origin `offset` pixels in.
-    fn picture(&mut self, items: &[DisplayItem], width: u32, height: u32, offset: f32) -> Result<Picture, RenderError> {
+    /// Paints `items` into a picture of `width` × `height` pixels that starts as `clear`, their origin `offset`
+    /// pixels in.
+    fn picture(
+        &mut self,
+        items: &[DisplayItem],
+        width: u32,
+        height: u32,
+        offset: f32,
+        clear: scene::Rgba,
+    ) -> Result<Picture, RenderError> {
         let (w, h) = (width as i32, height as i32);
         let mut surface = raster_n32_premul((w, h)).ok_or(RenderError::Surface { width, height })?;
         let drawn = {
             let canvas = surface.canvas();
-            canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+            canvas.clear(Color4f::from(rgba_color(clear)));
             canvas.translate((offset, offset));
             self.draw_items(canvas, items)
         };
@@ -1019,8 +1047,6 @@ fn along(from: scene::Point, to: scene::Point, t: f32) -> scene::Point {
     scene::Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
 }
 
-/// The image filter that applies `filters` in order, each to the result of the one before; `None`
-/// when they change nothing. Blurs take `tile` at their edges (`None`: transparent, Skia's default).
 /// Where the `RestoreLayer` that closes a shader layer starts in `items` (the layer's own items come before it).
 fn layer_end(items: &[DisplayItem]) -> Option<usize> {
     let mut depth = 0usize;
@@ -1068,6 +1094,8 @@ fn draw_frame(canvas: &Canvas, frame: &Picture, item: &scene::ShaderItem) -> Res
     Ok(())
 }
 
+/// The image filter that applies `filters` in order, each to the result of the one before; `None`
+/// when they change nothing. Blurs take `tile` at their edges (`None`: transparent, Skia's default).
 fn filter_chain(filters: &[LayerFilter], tile: Option<TileMode>) -> Option<skia_safe::ImageFilter> {
     let mut image: Option<skia_safe::ImageFilter> = None;
     for filter in filters {

@@ -2673,39 +2673,21 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "519774552341f7d9a400e0d23448dd8af9f888209a1e91c884a80f0550979aa7"
 dependencies = [
- "block2",
  "crossbeam-channel",
  "env_filter",
  "libc",
  "log",
  "nsh-core",
- "nsh-gpu",
  "nsh-js",
  "nsh-package",
  "nsh-updater",
  "objc2",
- "objc2-core-foundation",
  "objc2-io-surface",
- "objc2-metal",
  "oxc_sourcemap",
- "pollster",
  "rustc-hash 2.1.4",
  "serde_json",
  "tokio",
- "wgpu",
- "windows",
  "windows-sys",
-]
-
-[[package]]
-name = "nsh-gpu"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce228ca7a94a8741277b349ec2f42667b7e2d7a6c27931d946a51a41e8494a05"
-dependencies = [
- "nsh-core",
- "serde_json",
- "wgpu",
 ]
 
 [[package]]
@@ -3032,7 +3014,6 @@ dependencies = [
  "block2",
  "objc2",
  "objc2-foundation",
- "objc2-io-surface",
 ]
 
 [[package]]

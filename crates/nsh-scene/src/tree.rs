@@ -11,7 +11,7 @@ use nsh_core::{
     animation::{AnimValues, AnimationValue, Animator, Finished},
     canvas::Drawing,
     geometry::{Corners, DefiniteLength, REM_SIZE},
-    shader::ShaderRole,
+    shader::{ShaderInput, ShaderRole},
     shape::{self, Segment},
     transition::{self, Extra, Live},
 };
@@ -22,7 +22,7 @@ use crate::display::{
     LinearGradient, Matrix, Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba, ShaderItem, Shadow,
     Size as DSize, TextItem,
 };
-use crate::shader::ShaderNode;
+use crate::shader::{MAX_FROM_LEVELS, ShaderNode};
 
 /// Ids of nodes that left the tree start here, above the ids the core hands out: a reused id never meets a leaving node.
 const FIRST_PRIVATE_ID: u32 = u32::MAX / 2 + 1;
@@ -111,8 +111,10 @@ pub struct Scene {
     canvas_values: HashMap<u32, Vec<CanvasValue>>,
     rtl: bool,
     stats: SceneStats,
-    /// The node of the screen effect or transition that draws over the whole surface.
-    screen: Option<u32>,
+    /// The nodes with a screen layer, in mount order: the last one draws over the whole surface.
+    screens: Vec<u32>,
+    /// The (node, source revision) of each fill or effect mounted since the last `take_new_shaders`.
+    new_shaders: Vec<(u32, u64)>,
     /// The scene time of the last tick, in seconds.
     now: f64,
     /// The layout animation the batch being applied runs under.
@@ -320,7 +322,8 @@ impl Scene {
             canvas_values: HashMap::new(),
             rtl: false,
             stats: SceneStats::default(),
-            screen: None,
+            screens: Vec::new(),
+            new_shaders: Vec::new(),
             now: 0.0,
             layout: None,
             created: HashSet::new(),
@@ -541,6 +544,9 @@ impl Scene {
         let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::from_color(self.background));
         match self.screen_item() {
             Some(item) => {
+                if item.shader.inputs().contains(nsh_core::shader::ShaderInput::Backdrop) {
+                    list.push(DisplayItem::ShaderBackdrop { item: item.clone() });
+                }
                 list.push(DisplayItem::SaveLayerShader { item });
                 self.paint_roots(&mut list);
                 list.push(DisplayItem::RestoreLayer);
@@ -550,6 +556,18 @@ impl Scene {
         list
     }
 
+    /// The (node, source revision) of each fill or effect mounted since the last call, sorted by node id.
+    pub fn take_new_shaders(&mut self) -> Vec<(u32, u64)> {
+        let mut shaders = std::mem::take(&mut self.new_shaders);
+        shaders.sort_by_key(|(id, _)| *id);
+        shaders
+    }
+
+    /// The program of node `id`'s shader layer, if it has one.
+    pub fn shader_program(&self, id: u32) -> Option<nsh_core::shader::Shader> {
+        self.nodes.get(&id)?.shader.as_deref()?.program()
+    }
+
     /// The roots, in paint order.
     fn paint_roots(&self, list: &mut DisplayList) {
         for root in &self.roots {
@@ -557,30 +575,67 @@ impl Scene {
         }
     }
 
-    /// The screen layer at this frame: the whole surface is its input, and it draws over all of it.
-    fn screen_item(&self) -> Option<ShaderItem> {
-        let node = self.nodes.get(&self.screen?)?;
+    /// The last screen mounted, with its layer at this frame: it draws over the whole surface.
+    fn screen_layer(&self) -> Option<(ShaderItem, u8)> {
+        let id = *self.screens.last()?;
+        let node = self.nodes.get(&id)?;
         // Points: the surface's size in the layout, as the box of a screen layer.
         let size = DSize::new(self.viewport.width.0, self.viewport.height.0);
-        node.shader.as_deref()?.item(self.now, size, self.pixel_ratio)
+        let (mut item, levels) = node.shader.as_deref()?.layer_item(self.now, size, self.pixel_ratio)?;
+        item.clear = Rgba::from_color(self.background);
+        Some((item, levels))
     }
 
-    /// The whole screen as a list, the picture a screen transition takes before its change.
-    fn record_screen(&self) -> Arc<DisplayList> {
-        let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
-        let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::TRANSPARENT);
-        self.paint_roots(&mut list);
-        Arc::new(list)
+    fn screen_item(&self) -> Option<ShaderItem> {
+        self.screen_layer().map(|(item, _)| item)
     }
 
-    /// A node's children as a list in the node's own space: the picture a transition takes before its change.
-    fn record_children(&self, id: u32) -> Arc<DisplayList> {
+    /// The whole screen as a list, the picture a screen transition takes before its change: as it shows now,
+    /// inside the screen's running transition when there is one.
+    fn record_screen(&self) -> (Arc<DisplayList>, u8) {
         let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
-        let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::TRANSPARENT);
-        if let Some(node) = self.nodes.get(&id) {
-            self.paint_children(node, node.frame, &mut list);
+        let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::from_color(self.background));
+        let running = self.screen_layer().filter(|(item, levels)| item.from.is_some() && *levels < MAX_FROM_LEVELS);
+        match running {
+            Some((item, levels)) => {
+                list.push(DisplayItem::SaveLayerShader { item });
+                self.paint_roots(&mut list);
+                list.push(DisplayItem::RestoreLayer);
+                (Arc::new(list), levels + 1)
+            }
+            None => {
+                self.paint_roots(&mut list);
+                (Arc::new(list), 0)
+            }
         }
-        Arc::new(list)
+    }
+
+    /// A node's children in the node's own space, the picture a transition takes before its change: as they
+    /// show now, inside the node's running transition when there is one.
+    fn record_children(&self, id: u32) -> (Arc<DisplayList>, u8) {
+        let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
+        let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::TRANSPARENT);
+        let Some(node) = self.nodes.get(&id) else {
+            return (Arc::new(list), 0);
+        };
+        let frame = node.frame;
+        let running = node
+            .shader
+            .as_deref()
+            .and_then(|s| s.layer_item(self.now, DSize::new(frame.size.width.0, frame.size.height.0), self.pixel_ratio))
+            .filter(|(item, levels)| item.from.is_some() && *levels < MAX_FROM_LEVELS);
+        match running {
+            Some((item, levels)) => {
+                list.push(DisplayItem::SaveLayerShader { item });
+                self.paint_children(node, frame, &mut list);
+                list.push(DisplayItem::RestoreLayer);
+                (Arc::new(list), levels + 1)
+            }
+            None => {
+                self.paint_children(node, frame, &mut list);
+                (Arc::new(list), 0)
+            }
+        }
     }
 
     fn apply_item(&mut self, item: &MountItem) {
@@ -701,13 +756,16 @@ impl Scene {
                     self.drop_item(item);
                     return;
                 };
-                node.shader.get_or_insert_with(Default::default).set_layer(layer.clone());
+                let fresh = node.shader.get_or_insert_with(Default::default).set_layer(layer.clone());
+                if let Some(revision) = fresh {
+                    self.new_shaders.push((*id, revision));
+                }
                 let screen =
                     layer.as_ref().is_some_and(|l| matches!(l.role, ShaderRole::Screen | ShaderRole::ScreenTransition));
-                if screen {
-                    self.screen = Some(*id);
-                } else if self.screen == Some(*id) {
-                    self.screen = None;
+                match (screen, self.screens.contains(id)) {
+                    (true, false) => self.screens.push(*id),
+                    (false, true) => self.screens.retain(|s| *s != *id),
+                    _ => {}
                 }
             }
             MountItem::ShaderTransition { id, duration } => {
@@ -716,13 +774,13 @@ impl Scene {
                     self.drop_item(item);
                     return;
                 };
-                let from = match role {
+                let (from, levels) = match role {
                     ShaderRole::ScreenTransition => self.record_screen(),
                     _ => self.record_children(*id),
                 };
                 if let Some(node) = self.nodes.get_mut(id) {
                     let shader = node.shader.get_or_insert_with(Default::default);
-                    shader.queue_transition(from, duration.as_secs_f64());
+                    shader.queue_transition(from, duration.as_secs_f64(), levels);
                 }
             }
             MountItem::LayoutAnimation(layout) => self.layout = Some(*layout),
@@ -999,9 +1057,7 @@ impl Scene {
     }
 
     fn delete(&mut self, id: u32) {
-        if self.screen == Some(id) {
-            self.screen = None;
-        }
+        self.screens.retain(|s| *s != id);
         self.detach(id);
         self.scroll_ids.remove(&id);
         if let Some(node) = self.nodes.remove(&id) {
@@ -1216,11 +1272,18 @@ impl Scene {
             list.push(DisplayItem::SaveLayerFilter { filters });
         }
 
-        self.paint_box(node, anim, rect, radii, pr, list);
         let shader = node
             .shader
             .as_deref()
-            .and_then(|s| s.item(self.now, DSize::new(node.frame.size.width.0, node.frame.size.height.0), pr));
+            .and_then(|s| s.item(self.now, DSize::new(frame.size.width.0, frame.size.height.0), pr));
+        // A program that reads what is behind its box takes that picture before the box draws.
+        if let Some(item) = shader.as_ref().filter(|item| {
+            matches!(item.role, ShaderRole::Fill | ShaderRole::Effect)
+                && item.shader.inputs().contains(ShaderInput::Backdrop)
+        }) {
+            list.push(DisplayItem::ShaderBackdrop { item: item.clone() });
+        }
+        self.paint_box(node, anim, rect, radii, pr, list);
         let mut layer = None;
         match shader {
             Some(item) if item.role == ShaderRole::Fill => list.push(DisplayItem::ShaderFill { item, radii }),

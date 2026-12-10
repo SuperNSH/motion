@@ -91,8 +91,8 @@ the painter paints them into a transparent offscreen picture of the box and its 
 replaces them. A screen layer wraps the whole frame. A transition's list keeps the picture of its children from the
 moment it starts (the whole screen, for a screen transition), so painters need no state between frames.
 
-The program runs on one wgpu device per render job (`nsh_render::Gpu`). The device opens with the first shader frame, so a
-composition without shaders never touches the GPU. Painters share it: each one builds its own pictures and waits for
+The program runs on one wgpu device per render job (`nsh_render::Gpu`). The device opens on the engine thread at the first
+shader the job needs, so a composition without shaders never touches the GPU. Painters share it: each one builds its own pictures and waits for
 its own frame, and no lock is held while a frame is waited for. A program's pipeline is compiled once per program and
 kept. Frames are premultiplied RGBA8, read back as the painter's input.
 
@@ -100,6 +100,13 @@ The hash covers each program's hash, its uniform words, its box, scale, progress
 transition's picture, and `nsh.time` only for a program that reads it. A still shader's held frames repeat.
 Determinism holds on one machine for any worker count. Two GPUs may round the same program differently (the output is
 8 bits per channel), so the frames of a render differ between them, not between runs.
+
+Readiness is decided on the engine thread, before the frame is built. When a fill or an effect is mounted with a new
+source revision, the render compiles its pipeline (`Gpu::prepare`) and reports the first frame to the engine right after
+that batch's tick, so `onReady` runs before the next frame. It does not wait for a paint. A program the device refuses
+reports `onError` and fails the render with `ERR_RENDER_SHADER`. A machine without a GPU adapter fails the first render
+that holds a shader, checked once per job on the engine thread, with the same code. `Environment::shaders` stays `true`
+on every machine, so `shadersAvailable()` says `true` there too; the render fails instead.
 
 ## Audio
 

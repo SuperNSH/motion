@@ -506,6 +506,40 @@ fn left_out(views: impl Fn(&str) -> usize) -> Vec<(String, u64)> {
 /// before, mounting the cells the offsets show.
 const MAX_SCROLL_ROUNDS: usize = 4;
 
+/// Reports the first frame of each shader this sub-frame mounted (`onReady`), before the frame is built, so the
+/// app sees it ready before the next frame. A program the device refuses reports `onError` and fails the render.
+fn report_shaders(
+    driver: &mut Driver<SkiaTextEngine>,
+    scene: &mut Scene,
+    gpu: &nsh_render::Gpu,
+    checked: &mut bool,
+) -> Result<(), Error> {
+    for (id, revision) in scene.take_new_shaders() {
+        require_gpu(gpu, checked)?;
+        let Some(shader) = scene.shader_program(id) else {
+            continue;
+        };
+        if let Err(message) = gpu.prepare(&shader) {
+            driver.report_shader_refused(id, revision);
+            return Err(Error::Render(nsh_render::RenderError::Shader { message }));
+        }
+        driver.report_shader_ready(id, revision);
+    }
+    Ok(())
+}
+
+/// Fails the render when this machine has no GPU adapter. Asked once per job, the first time a shader is needed.
+fn require_gpu(gpu: &nsh_render::Gpu, checked: &mut bool) -> Result<(), Error> {
+    if *checked {
+        return Ok(());
+    }
+    if !gpu.available() {
+        return Err(Error::Render(nsh_render::RenderError::Shader { message: nsh_render::NO_ADAPTER.to_owned() }));
+    }
+    *checked = true;
+    Ok(())
+}
+
 /// Reports the scroll offsets this sub-frame changed, and settles the engine at the same time, so the list the
 /// sub-frame paints already holds the cells its offsets show. A sub-frame without scroll changes costs nothing.
 fn report_scrolls(driver: &mut Driver<SkiaTextEngine>, scene: &mut Scene, time: f64) -> Result<(), Error> {
@@ -874,6 +908,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     preloader.set_asset_root(Some(asset_root));
     let mut seen_images: HashSet<Arc<str>> = HashSet::new();
     let mut last_painted: Option<([u8; 32], u32)> = None;
+    let mut gpu_checked = false;
 
     let stepped = (|| -> Result<(), Error> {
         for frame in 0..=range.end {
@@ -889,10 +924,18 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 let finished = scene.tick(output.time);
                 driver.report_finished(finished)?;
                 report_scrolls(&mut driver, &mut scene, output.time)?;
+                report_shaders(&mut driver, &mut scene, &gpu, &mut gpu_checked)?;
                 if frame < range.start {
                     continue;
                 }
                 let mut list = scene.display_list();
+                if !gpu_checked
+                    && list.items().iter().any(|item| {
+                        matches!(item, DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. })
+                    })
+                {
+                    require_gpu(&gpu, &mut gpu_checked)?;
+                }
                 list.set_fonts(fonts.version());
                 if has_new_image(&list, &mut seen_images)
                     && let Some(error) = preloader.preload(&list).into_iter().next()

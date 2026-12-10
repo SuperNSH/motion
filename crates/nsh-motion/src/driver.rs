@@ -422,6 +422,16 @@ impl<M: TextEngine + 'static> Driver<M> {
         Ok(FrameOutput { frame, time, batches })
     }
 
+    /// Reports that a shader's first frame is ready: the app's `onReady` runs before the next frame.
+    pub fn report_shader_ready(&self, id: u32, source_revision: u64) {
+        self.control.shader_first_frame(id, source_revision);
+    }
+
+    /// Reports that the device refused a shader's program: the app's `onError` runs.
+    pub fn report_shader_refused(&self, id: u32, source_revision: u64) {
+        self.control.shader_pipeline_refused(id, source_revision);
+    }
+
     /// Reports animation finishes from a caller-owned Animator, for drivers
     /// started with `track_animations: false`. With the default mirror the
     /// driver reports them inside `step`; calling this again would double-feed.

@@ -43,7 +43,7 @@ use nsh_core::{
 };
 
 /// The version byte of the canonical hash encoding; bump it when the encoding changes.
-const HASH_VERSION: u32 = 7;
+const HASH_VERSION: u32 = 8;
 
 /// A straight (non-premultiplied) 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -663,6 +663,8 @@ pub struct ShaderItem {
     pub role: ShaderRole,
     /// A transition's picture before the change: the children as they were, or the whole screen.
     pub from: Option<Arc<DisplayList>>,
+    /// The colour a picture of this program starts from: transparent, or the scene's background for a screen layer.
+    pub clear: Rgba,
 }
 
 /// One painter instruction. Coordinates are device pixels in the current space.
@@ -767,6 +769,12 @@ pub enum DisplayItem {
         item: ShaderItem,
         /// The box's corner radii in device pixels.
         radii: Radii,
+    },
+    /// The pixels behind a fill or an effect, taken before its own box draws (what its program reads as
+    /// `sample_backdrop`). The painter keeps the picture until the fill or layer it belongs to draws.
+    ShaderBackdrop {
+        /// The program whose box the picture is of.
+        item: ShaderItem,
     },
     /// Push a layer for a shader's input: the items up to the matching `RestoreLayer` draw into it,
     /// and the shader's frame replaces what they drew. Pair with `RestoreLayer`.
@@ -1077,6 +1085,10 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             hash_shader(h, item);
         }
         DisplayItem::RestoreLayer => h.u8(22),
+        DisplayItem::ShaderBackdrop { item } => {
+            h.u8(23);
+            hash_shader(h, item);
+        }
         DisplayItem::Canvas(canvas) => {
             h.u8(19);
             h.bool(canvas.rtl);
@@ -1100,8 +1112,6 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
     }
 }
 
-/// Hashes what a canvas draws. Its `view_paints` and `nodes` are left out: the core resolves the
-/// first before it mounts a drawing, and the painter never reads the second.
 /// What a shader frame draws with. The clock is hashed only by a program that reads `nsh.time`, so the
 /// held frames of a still program repeat.
 fn hash_shader(h: &mut HashWriter, item: &ShaderItem) {
@@ -1111,6 +1121,7 @@ fn hash_shader(h: &mut HashWriter, item: &ShaderItem) {
         h.u32(*word);
     }
     h.size(item.size);
+    h.rgba(item.clear);
     h.f32(item.scale);
     let animated = item.shader.animated();
     h.bool(animated);
@@ -1138,6 +1149,8 @@ fn hash_shader(h: &mut HashWriter, item: &ShaderItem) {
     }
 }
 
+/// Hashes what a canvas draws. Its `view_paints` and `nodes` are left out: the core resolves the
+/// first before it mounts a drawing, and the painter never reads the second.
 fn hash_drawing(h: &mut HashWriter, drawing: &cv::Drawing) {
     h.u32(drawing.ops.len() as u32);
     for op in &drawing.ops {

@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::{
     geometry::{Percentage, Points, Size},
-    shader::{ShaderInput, builtins},
+    shader::{Shader, ShaderInput, builtins},
 };
 use nsh_scene::display::ShaderItem;
 
@@ -49,7 +49,7 @@ struct Device {
     sampler: wgpu::Sampler,
     /// A transparent picture for an input a frame has none of.
     empty: wgpu::TextureView,
-    /// Serializes pipeline creation, so each error scope sees only its own program's errors.
+    /// Serializes compiles: a program is compiled once, and the cache is checked again under this lock.
     compile: Mutex<()>,
     /// The first error the device reported outside a call that waited for it.
     uncaptured: Arc<Mutex<Option<String>>>,
@@ -66,11 +66,23 @@ impl Gpu {
         self.open().is_ok()
     }
 
+    /// Compiles `shader`'s pipeline without drawing, so that a program the device refuses is known before
+    /// its first frame.
+    pub fn prepare(&self, shader: &Shader) -> Result<(), String> {
+        let device = self.open()?;
+        self.pipeline(device, shader).map(|_| ())
+    }
+
     /// Draws `item`'s program over its frame, with `inputs` as its pictures, and reads the frame back.
     /// The frame is [`frame_size`]; its uniforms are `item.words`.
     pub fn run(&self, item: &ShaderItem, inputs: &[(ShaderInput, &Picture)]) -> Result<Picture, String> {
+        // Checked before the device opens: a mismatch is the program's, whatever the machine.
+        let words = item.shader.uniform_size() / 4;
+        if item.words.len() as u32 != words {
+            return Err(format!("the shader's uniforms take {words} words, the layer holds {}", item.words.len()));
+        }
         let device = self.open()?;
-        let index = layout_index(item);
+        let index = layout_index(&item.shader);
         let (width, height) = frame_size(item);
         let limit = device.device.limits().max_texture_dimension_2d;
         if width > limit || height > limit {
@@ -78,12 +90,8 @@ impl Gpu {
                 "a shader frame of {width}x{height} is larger than the device's {limit} pixels a side"
             ));
         }
-        let pipeline = self.pipeline(device, item)?;
+        let pipeline = self.pipeline(device, &item.shader)?;
 
-        let words = item.shader.uniform_size() / 4;
-        if item.words.len() as u32 != words {
-            return Err(format!("the shader's uniforms take {words} words, the layer holds {}", item.words.len()));
-        }
         let builtins_bytes = builtins_bytes(item);
         let builtins_buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nsh shader builtins"),
@@ -218,68 +226,123 @@ impl Gpu {
     }
 
     /// The program's pipeline, compiled once per program.
-    fn pipeline(&self, device: &Device, item: &ShaderItem) -> Result<Arc<wgpu::RenderPipeline>, String> {
-        let key = item.shader.hash();
+    fn pipeline(&self, device: &Device, shader: &Shader) -> Result<Arc<wgpu::RenderPipeline>, String> {
+        let key = shader.hash();
         if let Some(pipeline) = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return Ok(Arc::clone(pipeline));
         }
-        let pipeline = {
-            let _compiling = device.compile.lock().unwrap_or_else(PoisonError::into_inner);
-            let scope = device.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let module = device.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("nsh shader"),
-                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(item.shader.wgsl())),
-            });
-            let pipeline = device.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("nsh shader"),
-                layout: Some(&device.pipeline_layouts[layout_index(item)]),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("nsh_vertex"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("nsh_fragment"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-            match pollster::block_on(scope.pop()) {
-                Some(error) => return Err(format!("the GPU refused the shader: {error}")),
-                None => Arc::new(pipeline),
-            }
+        let _compiling = device.compile.lock().unwrap_or_else(PoisonError::into_inner);
+        // Another thread may have compiled it while this one waited for the lock.
+        if let Some(pipeline) = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return Ok(Arc::clone(pipeline));
+        }
+        // Error scopes are per thread in wgpu 29, so this thread's scope sees only its own program's errors.
+        let scope = device.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nsh shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(shader.wgsl())),
+        });
+        let pipeline = device.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nsh shader"),
+            layout: Some(&device.pipeline_layouts[layout_index(shader)]),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("nsh_vertex"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("nsh_fragment"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let pipeline = match pollster::block_on(scope.pop()) {
+            Some(error) => return Err(format!("the GPU refused the shader: {error}")),
+            None => Arc::new(pipeline),
         };
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(Arc::clone(pipelines.entry(key).or_insert(pipeline)))
+        self.pipelines.lock().unwrap_or_else(PoisonError::into_inner).insert(key, Arc::clone(&pipeline));
+        Ok(pipeline)
     }
 }
 
-/// Opens the first adapter and device there are, with the limits a shader frame needs.
+/// The backends a shader device is looked for on, in order. A software adapter is tried only from the last
+/// entry (see [`takes`]). Linux looks at GL first; the rest at the platform's own backends.
+fn backend_order() -> Vec<wgpu::Backends> {
+    if cfg!(target_os = "linux") {
+        vec![wgpu::Backends::GL, wgpu::Backends::PRIMARY]
+    } else if cfg!(windows) {
+        vec![wgpu::Backends::DX12, wgpu::Backends::PRIMARY | wgpu::Backends::GL]
+    } else {
+        vec![wgpu::Backends::PRIMARY | wgpu::Backends::GL]
+    }
+}
+
+/// Whether an adapter found by an entry of [`backend_order`] is used: a software one only from the last entry,
+/// which offers every backend, so that a hardware adapter of another backend sorts ahead of it.
+fn takes(info: &wgpu::AdapterInfo, last_entry: bool) -> bool {
+    last_entry || info.device_type != wgpu::DeviceType::Cpu
+}
+
+/// The limits a shader device asks for, from the adapter's: downlevel defaults (so that GL without compute
+/// opens it), 65,536 bindings (DX12 allocates a descriptor heap of its default size when the device opens),
+/// and the adapter's own resolution for every limit above them.
+pub fn shader_limits(adapter: wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits { max_non_sampler_bindings: 65_536, ..wgpu::Limits::downlevel_webgl2_defaults() }
+        .using_resolution(adapter)
+}
+
+/// Opens the first adapter and device there are, in [`backend_order`]. A device an adapter refuses passes to
+/// the next backend, as NSH's renderer does.
 fn open_device() -> Result<Device, String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .map_err(|e| format!("{NO_ADAPTER} ({e})"))?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("nsh-render shaders"),
-        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
-        memory_hints: wgpu::MemoryHints::MemoryUsage,
-        ..Default::default()
-    }))
-    .map_err(|e| format!("{NO_ADAPTER} ({e})"))?;
+    let order = backend_order();
+    let mut last = NO_ADAPTER.to_owned();
+    let mut opened = None;
+    for (i, &backends) in order.iter().enumerate() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            flags: wgpu::InstanceFlags::empty().with_env(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                last = format!("{NO_ADAPTER} ({e})");
+                continue;
+            }
+        };
+        if !takes(&adapter.get_info(), i + 1 == order.len()) {
+            continue;
+        }
+        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("nsh-render shaders"),
+            required_limits: shader_limits(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        })) {
+            Ok((device, queue)) => {
+                opened = Some((device, queue));
+                break;
+            }
+            Err(e) => last = format!("{NO_ADAPTER} ({e})"),
+        }
+    }
+    let Some((device, queue)) = opened else {
+        return Err(last);
+    };
     let uncaptured = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&uncaptured);
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
@@ -394,8 +457,8 @@ fn upload(device: &Device, picture: &Picture) -> Result<wgpu::TextureView, Strin
 }
 
 /// Which bind group layout a program takes: uniforms (bit 0) and pictures (bit 1).
-fn layout_index(item: &ShaderItem) -> usize {
-    usize::from(item.shader.uniform_size() > 0) + 2 * usize::from(!item.shader.inputs().is_empty())
+fn layout_index(shader: &Shader) -> usize {
+    usize::from(shader.uniform_size() > 0) + 2 * usize::from(!shader.inputs().is_empty())
 }
 
 /// The frame's size in pixels: the box and its overflow at the item's scale, times its render scale,
@@ -446,4 +509,20 @@ fn builtins_bytes(item: &ShaderItem) -> [u8; 32] {
         *to = word.to_le_bytes();
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_device_asks_for_downlevel_limits_resolved_by_the_adapter() {
+        let adapter = wgpu::Limits { max_texture_dimension_2d: 16_384, ..wgpu::Limits::default() };
+        let limits = shader_limits(adapter);
+        assert_eq!(limits.max_non_sampler_bindings, 65_536);
+        assert_eq!(limits.max_texture_dimension_2d, 16_384, "the adapter's resolution");
+        // The downlevel floor stays where the adapter offers less.
+        let small = shader_limits(wgpu::Limits::downlevel_webgl2_defaults());
+        assert_eq!(small.max_texture_dimension_2d, wgpu::Limits::downlevel_webgl2_defaults().max_texture_dimension_2d);
+    }
 }
