@@ -549,6 +549,7 @@ impl Scene {
                 opacity: 1.0,
                 tint: node.style.tint_color.map(Rgba::from_color),
                 blur: image.options.blur_radius.0 * pr,
+                pixels: None,
             }));
         }
         if let Some(drawing) = &node.canvas {

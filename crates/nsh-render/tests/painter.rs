@@ -10,7 +10,7 @@ use nsh_scene::{
     DisplayItem, DisplayList,
     display::{
         AxisPosition, BorderStroke, ClipSegment, ClipShape, ConicGradient, GradientStop, ImageFit, ImageItem,
-        LayerBlend, LayerFilter, LinearGradient, Paint, Point, RadialGradient, Radii, Rect, Rgba, Shadow,
+        LayerBlend, LayerFilter, LinearGradient, Paint, Pixels, Point, RadialGradient, Radii, Rect, Rgba, Shadow,
         Size as ListSize, TextItem,
     },
 };
@@ -113,6 +113,7 @@ fn image_item(key: &str, rect: Rect) -> ImageItem {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixels: None,
     }
 }
 
@@ -216,6 +217,7 @@ fn sample_list() -> DisplayList {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixels: None,
     }));
     list
 }
@@ -306,6 +308,7 @@ fn preload_reports_undecodable_images() {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixels: None,
     }));
     let mut painter = Painter::new();
     let errors = painter.preload(&list);
@@ -399,6 +402,7 @@ fn image_contain_letterboxes_and_tint_recolors() {
         opacity: 1.0,
         tint: Some(Rgba::new(255, 0, 0, 255)),
         blur: 0.0,
+        pixels: None,
     }));
     let mut frame = vec![0; 120 * 80 * 4];
     let mut painter = Painter::new();
@@ -1452,4 +1456,61 @@ fn a_frame_paints_with_the_fonts_registered_before_it() {
     assert_eq!(frames[1], paint_with(&registry, &v0), "a frame built before the registrations paints as it did");
     assert_eq!(frames[3], frames[0]);
     assert_eq!(frames[4], frames[1]);
+}
+
+/// A 2 x 1 image: a red pixel, then a green one. It is drawn with no file behind its key.
+fn red_green_pixels(key: &str, rect: Rect, fit: ImageFit, radii: Radii) -> DisplayList {
+    let pixels = Pixels { width: 2, height: 1, rgba: vec![255, 0, 0, 255, 0, 255, 0, 255] };
+    let mut list = DisplayList::new(ListSize::new(60.0, 60.0), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Image(ImageItem {
+        rect,
+        radii,
+        key: Arc::from(key),
+        data: None,
+        fit,
+        natural_size: None,
+        position_x: AxisPosition::CENTER,
+        position_y: AxisPosition::CENTER,
+        opacity: 1.0,
+        tint: None,
+        blur: 0.0,
+        pixels: Some(Arc::new(pixels)),
+    }));
+    list
+}
+
+#[test]
+fn pixel_images_stretch_into_their_box_and_keep_the_radius() {
+    let list = red_green_pixels(
+        "nsh-motion-video:stretch",
+        Rect::new(10.0, 10.0, 40.0, 40.0),
+        ImageFit::Stretch,
+        Radii::uniform(8.0),
+    );
+    // Preload skips a pixel image: its key names no file.
+    let mut painter = Painter::new();
+    assert!(painter.preload(&list).is_empty());
+    let mut frame = vec![0; 60 * 60 * 4];
+    painter.paint(&list, &mut frame).unwrap();
+    assert_eq!(painter.skipped(), 0);
+    assert_eq!(pixel_at(&frame, 60, 15, 30), [255, 0, 0, 255], "the left half of the box is the red pixel");
+    assert_eq!(pixel_at(&frame, 60, 45, 30), [0, 255, 0, 255], "the right half is the green pixel");
+    // The corner lies outside the 8 px radius (about 9.9 px from the arc's centre).
+    assert_eq!(pixel_at(&frame, 60, 11, 11), [0, 0, 0, 255], "the radius cuts the corner");
+}
+
+#[test]
+fn pixel_images_contain_and_letterbox_like_any_image() {
+    let list = red_green_pixels(
+        "nsh-motion-video:contain",
+        Rect::new(10.0, 10.0, 40.0, 40.0),
+        ImageFit::Contain,
+        Radii::default(),
+    );
+    let mut frame = vec![0; 60 * 60 * 4];
+    let mut painter = Painter::new();
+    painter.paint(&list, &mut frame).unwrap();
+    // Contain fits 2 x 1 into 40 x 40 as 40 x 20, centered: y 20..40.
+    assert_eq!(pixel_at(&frame, 60, 15, 30), [255, 0, 0, 255], "the fitted image's left half");
+    assert_eq!(pixel_at(&frame, 60, 25, 15), [0, 0, 0, 255], "above the fitted image is letterbox background");
 }

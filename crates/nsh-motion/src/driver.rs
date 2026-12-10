@@ -106,6 +106,8 @@ pub struct AudioClip {
     pub trim_start_s: f64,
     pub trim_end_s: Option<f64>,
     pub volume: f64,
+    /// Posted by a `<Video>`: the render skips the clip when its file has no audio stream.
+    pub from_video: bool,
 }
 
 /// One frame's committed batches, for `nsh-scene` to retain and paint.
@@ -708,6 +710,7 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
         trim_start_s: number("trimStart").unwrap_or(0.0),
         trim_end_s: number("trimEnd"),
         volume: number("volume").unwrap_or(1.0),
+        from_video: data.get("video").and_then(Value::as_bool).unwrap_or(false),
     };
     // The fields `nsh-media` needs to cut and mix the clip: reject what it
     // cannot play here, where the <Audio> that posted it is named.
@@ -739,8 +742,8 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
 
 fn audio_key(clip: &AudioClip) -> String {
     format!(
-        "{}|{}|{:?}|{}|{:?}|{}",
-        clip.src, clip.start_s, clip.end_s, clip.trim_start_s, clip.trim_end_s, clip.volume
+        "{}|{}|{:?}|{}|{:?}|{}|{}",
+        clip.src, clip.start_s, clip.end_s, clip.trim_start_s, clip.trim_end_s, clip.volume, clip.from_video
     )
 }
 

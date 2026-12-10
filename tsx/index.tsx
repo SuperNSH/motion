@@ -7,8 +7,8 @@
 // NSH compiles components untracked, so `useCurrentFrame()` returns an
 // accessor: read it inside a JSX expression, never once at the top of a
 // component.
-import { cleanup, createAnimatedValue, Easing as NshEasing, effect, host, Image, untracked, View } from "nsh";
-import type { AnimatedNode, JSX, ViewStyle } from "nsh";
+import { cleanup, createAnimatedValue, Easing as NshEasing, effect, host, Image, untracked, Video as NshVideo, View } from "nsh";
+import type { AnimatedNode, JSX, VideoRef, ViewStyle } from "nsh";
 
 import {
   type CompositionEntry,
@@ -408,6 +408,37 @@ export type AudioProps = {
 const postedAudio = new Set<string>();
 
 /**
+ * Posts an audio clip to the driver once, at its place on the timeline: `from` frames into the enclosing
+ * sequence. `video` marks the sound of a `<Video>`, which the render skips when its file has no audio track.
+ */
+function postAudio(info: FrameInfo, fps: number, clip: AudioClip): void {
+  const start = info.start + clip.from;
+  const end = info.end === Infinity ? null : info.end;
+  const key = [clip.src, start, end, clip.trimStart, clip.trimEnd, clip.volume, clip.video].join("|");
+  if (postedAudio.has(key)) return;
+  postedAudio.add(key);
+  send("nsh-motion:audio", {
+    src: clip.src,
+    start: start / fps,
+    end: end === null ? null : end / fps,
+    trimStart: clip.trimStart,
+    trimEnd: clip.trimEnd ?? null,
+    volume: clip.volume,
+    video: clip.video,
+  });
+}
+
+/** A clip as `postAudio` takes it: the composition frame it starts at, its trims and gain. */
+type AudioClip = {
+  src: string;
+  from: number;
+  trimStart: number;
+  trimEnd?: number;
+  volume: number;
+  video: boolean;
+};
+
+/**
  * Registers an audio clip with the driver; it renders nothing. Clips play
  * from the composition's frame `from` (shifted by enclosing sequences).
  */
@@ -418,24 +449,105 @@ export function Audio(props: AudioProps) {
   }
   const config = ConfigContext();
   const fps = config.fps > 0 ? config.fps : DEFAULT_CONFIG.fps;
-  const start = info.start + (props.from ?? 0);
-  const end = info.end === Infinity ? null : info.end;
+  postAudio(info, fps, {
+    src: props.src,
+    from: props.from ?? 0,
+    trimStart: props.trimStart ?? 0,
+    trimEnd: props.trimEnd,
+    volume: props.volume ?? 1,
+    video: false,
+  });
+  return null;
+}
+
+export type VideoProps = {
+  /** The clip: an imported video file (`import clip from "./clip.mp4"`) or an `asset:/…` URL. */
+  src: string;
+  style?: ViewStyle;
+  /** Seconds skipped at the clip's start. */
+  trimStart?: number;
+  /** Where the clip ends, in seconds of the clip. */
+  trimEnd?: number;
+  /** 1 is normal speed. Sound needs 1: at any other rate set `muted`. */
+  playbackRate?: number;
+  /** 0..1; 1 unless set. */
+  volume?: number;
+  /** No sound. Required inside a `<Loop>` and at a `playbackRate` other than 1. */
+  muted?: boolean;
+  /** How the picture fits its box, as the `objectFit` style takes it. Videos are contained unless set. */
+  resizeMode?: "fill" | "contain" | "cover" | "none" | "scale-down";
+};
+
+/** The key prefix the renderer resolves into a clip's frame: the rest is the JSON `{ src, t }`. */
+const VIDEO_KEY = "nsh-motion-video:";
+
+/**
+ * The clip's time at local frame `frame`, in whole microseconds. A negative frame shows the first frame, and
+ * the time holds at `trimEnd`.
+ */
+function clipMicros(frame: number, fps: number, rate: number, trimStart: number, trimEnd?: number): number {
+  let seconds = trimStart + (Math.max(frame, 0) / fps) * rate;
+  if (trimEnd !== undefined) seconds = Math.min(seconds, trimEnd);
+  return Math.round(seconds * 1e6);
+}
+
+/**
+ * Shows a frame of a video file at the composition's time. The picture is an `<Image>` whose key names the clip
+ * and the time, so the renderer decodes that frame; its sound is posted like `<Audio>`'s unless `muted`.
+ */
+export function Video(props: VideoProps) {
+  const info = FrameContext();
+  const config = ConfigContext();
+  const fps = config.fps > 0 ? config.fps : DEFAULT_CONFIG.fps;
+  const rate = props.playbackRate ?? 1;
   const trimStart = props.trimStart ?? 0;
   const trimEnd = props.trimEnd;
-  const volume = props.volume ?? 1;
-  const key = [props.src, start, end, trimStart, trimEnd, volume].join("|");
-  if (!postedAudio.has(key)) {
-    postedAudio.add(key);
-    send("nsh-motion:audio", {
+  if (!Number.isFinite(rate) || rate <= 0) throw new Error("<Video>: playbackRate must be a positive number");
+  if (!Number.isFinite(trimStart) || trimStart < 0) throw new Error("<Video>: trimStart must be a finite number, not below 0");
+  if (trimEnd !== undefined && (!Number.isFinite(trimEnd) || trimEnd <= trimStart)) {
+    throw new Error("<Video>: trimEnd must be a finite number after trimStart");
+  }
+  const muted = props.muted ?? false;
+  if (!muted && info.looped) {
+    throw new Error("<Video> inside <Loop> plays no sound: a looped clip has no single place on the timeline; set muted");
+  }
+  if (!muted && rate !== 1) {
+    throw new Error("<Video> at a playbackRate other than 1 plays no sound: set muted");
+  }
+  if (!muted) {
+    postAudio(info, fps, {
       src: props.src,
-      start: start / fps,
-      end: end === null ? null : end / fps,
+      from: 0,
       trimStart,
-      trimEnd: trimEnd ?? null,
-      volume,
+      trimEnd,
+      volume: props.volume ?? 1,
+      video: true,
     });
   }
-  return null;
+  const frame = useCurrentFrame();
+  const time = () => clipMicros(frame(), fps, rate, trimStart, trimEnd);
+  // An image has no size of its own before its frame is decoded: the box fills its parent unless `style` sizes it.
+  const box = { objectFit: props.resizeMode ?? "contain", width: "100%", height: "100%", ...props.style };
+  if (isPreview()) {
+    // The preview window holds NSH's own player paused at the same time; it plays no sound.
+    let player: VideoRef | undefined;
+    effect(() => player?.seek(time() / 1e6));
+    return (
+      <NshVideo
+        src={props.src}
+        ref={(node: VideoRef | null) => {
+          player = node ?? undefined;
+          node?.seek(time() / 1e6);
+        }}
+        paused
+        muted
+        style={box}
+      />
+    );
+  }
+  // The key is read in JSX, so the picture follows the frame.
+  const picture = () => VIDEO_KEY + JSON.stringify({ src: props.src, t: time() });
+  return <Image src={picture()} style={box} />;
 }
 
 export type ImgProps = {

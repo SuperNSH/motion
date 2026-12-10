@@ -42,7 +42,7 @@ use nsh_core::{
 };
 
 /// The version byte of the canonical hash encoding; bump it when the encoding changes.
-const HASH_VERSION: u32 = 5;
+const HASH_VERSION: u32 = 6;
 
 /// A straight (non-premultiplied) 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -509,6 +509,28 @@ impl std::fmt::Debug for TextItem {
     }
 }
 
+/// Straight RGBA8 pixels a painter draws in place of loading [`ImageItem::key`]. Equal keys must mean equal
+/// pixels: the frame hash reads the key, the size and whether pixels are set, but not the bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pixels {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// `width * height * 4` bytes, row by row, unpremultiplied.
+    pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for Pixels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pixels")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("rgba", &format_args!("{} bytes", self.rgba.len()))
+            .finish()
+    }
+}
+
 /// An image ready to paint.
 #[derive(Clone)]
 pub struct ImageItem {
@@ -535,6 +557,8 @@ pub struct ImageItem {
     pub tint: Option<Rgba>,
     /// A blur radius (Gaussian sigma) applied to the image.
     pub blur: f32,
+    /// Pixels the painter draws instead of loading [`Self::key`]; the key names them (see [`Pixels`]).
+    pub pixels: Option<Arc<Pixels>>,
 }
 
 impl std::fmt::Debug for ImageItem {
@@ -551,6 +575,7 @@ impl std::fmt::Debug for ImageItem {
             .field("opacity", &self.opacity)
             .field("tint", &self.tint)
             .field("blur", &self.blur)
+            .field("pixels", &self.pixels)
             .finish()
     }
 }
@@ -786,6 +811,11 @@ impl DisplayList {
         &self.items
     }
 
+    /// The items, mutable: a caller may fill in an image's [`ImageItem::pixels`] before the list is painted.
+    pub fn items_mut(&mut self) -> &mut [DisplayItem] {
+        &mut self.items
+    }
+
     /// Append an item.
     pub fn push(&mut self, item: DisplayItem) {
         self.items.push(item);
@@ -997,6 +1027,14 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
                 None => h.bool(false),
             }
             h.f32(image.blur);
+            match &image.pixels {
+                Some(pixels) => {
+                    h.bool(true);
+                    h.u32(pixels.width);
+                    h.u32(pixels.height);
+                }
+                None => h.bool(false),
+            }
         }
         DisplayItem::SaveLayerBlend { alpha, blend } => {
             h.u8(15);
@@ -1699,6 +1737,7 @@ mod tests {
             opacity: 1.0,
             tint: None,
             blur: 0.0,
+            pixels: None,
         };
         let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
         list.push(DisplayItem::Image(image));
@@ -2023,5 +2062,43 @@ mod tests {
         let blue = CanvasValue::Color(Rgba::new(0, 0, 255, 255));
         assert_ne!(canvas_hash(ops.clone(), vec![red]), canvas_hash(ops.clone(), vec![blue]));
         assert_eq!(canvas_hash(ops.clone(), vec![red]), canvas_hash(ops, vec![red]));
+    }
+
+    fn pixel_list(pixels: Option<Pixels>) -> DisplayList {
+        let image = ImageItem {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            radii: Radii::default(),
+            key: Arc::from("nsh-motion-video:{\"t\":0}"),
+            data: None,
+            fit: ImageFit::default(),
+            natural_size: None,
+            position_x: AxisPosition::CENTER,
+            position_y: AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+            pixels: pixels.map(Arc::new),
+        };
+        let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+        list.push(DisplayItem::Image(image));
+        list
+    }
+
+    #[test]
+    fn image_pixels_hash_by_presence_and_size_not_by_their_bytes() {
+        let red = Pixels { width: 2, height: 2, rgba: [255, 0, 0, 255].repeat(4) };
+        let blue = Pixels { width: 2, height: 2, rgba: [0, 0, 255, 255].repeat(4) };
+        let wide = Pixels { width: 4, height: 1, rgba: [255, 0, 0, 255].repeat(4) };
+        assert_eq!(pixel_list(Some(red.clone())).hash(), pixel_list(Some(blue)).hash());
+        assert_ne!(pixel_list(Some(red.clone())).hash(), pixel_list(None).hash());
+        assert_ne!(pixel_list(Some(red)).hash(), pixel_list(Some(wide)).hash());
+    }
+
+    #[test]
+    fn pixels_debug_shows_the_byte_count_not_the_bytes() {
+        let pixels = Pixels { width: 2, height: 1, rgba: vec![7; 8] };
+        let shown = format!("{pixels:?}");
+        assert!(shown.contains("8 bytes"), "{shown}");
+        assert!(!shown.contains('7'), "{shown}");
     }
 }

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: `<Video>` shows the frame of a video file (`.mp4`, `.mov`, `.m4v`, `.webm`) at each composition frame, with
+  `trimStart`, `trimEnd`, `playbackRate`, `volume`, `muted` and `resizeMode`. Frames are decoded by ffmpeg, which is needed
+  for `<Video>` even with `--encoder native`. Its sound is mixed as `<Audio>`'s is; a file without an audio track renders silently.
+- `nsh-scene`: `ImageItem::pixels` draws pixels in place of a file, and the frame hash covers only their presence and size
+  (hash version 6). `nsh-media`: `VideoSource` and `probe_source` decode frames with ffmpeg, and `MediaError::NoVideoStream`.
 - `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,
   ProRes 4444 and VP9 (WebM with a transparent or translucent background).
 - `nsh-motion`: JPEG stills (`still -o out.jpg`) and `frames --format jpeg`, with `--quality` 1-100 (default 90). JPEG and the

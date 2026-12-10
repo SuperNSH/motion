@@ -78,23 +78,23 @@ fn parse(json: &[u8]) -> Result<ProbeInfo, MediaError> {
     })
 }
 
-fn ffprobe_error(message: impl Into<String>) -> MediaError {
+pub(crate) fn ffprobe_error(message: impl Into<String>) -> MediaError {
     MediaError::FfprobeFailed { message: message.into(), stderr_tail: String::new() }
 }
 
-fn text(value: &serde_json::Value, key: &str) -> Option<String> {
+pub(crate) fn text(value: &serde_json::Value, key: &str) -> Option<String> {
     value[key].as_str().map(str::to_string)
 }
 
-fn number(value: &serde_json::Value, key: &str) -> Option<u64> {
+pub(crate) fn number(value: &serde_json::Value, key: &str) -> Option<u64> {
     value[key].as_u64().or_else(|| value[key].as_str().and_then(|text| text.parse().ok()))
 }
 
-fn number_f64(value: &serde_json::Value, key: &str) -> Option<f64> {
+pub(crate) fn number_f64(value: &serde_json::Value, key: &str) -> Option<f64> {
     value[key].as_f64().or_else(|| value[key].as_str().and_then(|text| text.parse().ok()))
 }
 
-fn parse_fps(stream: &serde_json::Value) -> Option<Fps> {
+pub(crate) fn parse_fps(stream: &serde_json::Value) -> Option<Fps> {
     ["avg_frame_rate", "r_frame_rate"].into_iter().find_map(|key| {
         let (num, den) = stream[key].as_str()?.split_once('/')?;
         let num: u32 = num.parse().ok()?;

@@ -21,8 +21,8 @@ use std::{
 
 use nsh_core::{Points, Size};
 use nsh_media::{
-    AudioInput, Backend, Codec, Encoder, EncoderCancel, EncoderConfig, Fps, Frame, FrameSender, FrameSize, Hardware,
-    ImageSequence, OrderedWriter, PixelFormat, WRITER_STOPPED, flatten_over_black, write_jpeg,
+    AudioInput, Backend, Codec, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame, FrameSender, FrameSize,
+    Hardware, ImageSequence, OrderedWriter, PixelFormat, WRITER_STOPPED, flatten_over_black, probe_source, write_jpeg,
 };
 use nsh_render::{FontRegistry, Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
@@ -32,6 +32,7 @@ use crate::{
     Driver, DriverOptions, Error, MotionBlur,
     bundle::{Bundle, compile, strip_verbatim},
     driver::CompositionMeta,
+    video::VideoFrames,
 };
 
 /// The largest accepted painter count; beyond this the queue and buffer
@@ -485,6 +486,8 @@ struct RunOutcome {
 enum Event {
     /// The encoder's cancel handle, sent once the encoder has started.
     Encoder(EncoderCancel),
+    /// The decoders of `<Video>` pictures, which the cancel clock kills with the encoder.
+    Decoders(DecoderKill),
     Stepped {
         frame: u32,
         total: u32,
@@ -611,6 +614,7 @@ fn spawn(
     // The caller is the one thread that is free while a stalled pipeline holds the others, so it runs
     // the cancel clock: CANCEL_GRACE after a cancel it kills the encoder, which ends a write blocked on it.
     let mut encoder: Option<EncoderCancel> = None;
+    let mut decoders: Option<DecoderKill> = None;
     let mut cancelled_at: Option<Instant> = None;
     loop {
         let event = match received.recv_timeout(CANCEL_POLL) {
@@ -621,6 +625,7 @@ fn spawn(
         let mut changed = false;
         match event {
             Some(Event::Encoder(cancel)) => encoder = Some(cancel),
+            Some(Event::Decoders(kill)) => decoders = Some(kill),
             Some(Event::Stepped { frame, total }) => {
                 state.frame = frame;
                 state.total = total;
@@ -646,10 +651,14 @@ fn spawn(
         if cancelled_at.is_none() && cancel.is_cancelled() {
             cancelled_at = Some(Instant::now());
         }
-        if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_GRACE)
-            && let Some(cancel) = encoder.take()
-        {
-            cancel.kill();
+        if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_GRACE) {
+            if let Some(cancel) = encoder.take() {
+                cancel.kill();
+            }
+            // A decoder started after the cancel is killed on a later pass.
+            if let Some(decoders) = &decoders {
+                decoders.kill_all();
+            }
         }
     }
 
@@ -820,6 +829,11 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     let ready_flag = ready.clone();
     driver.set_ready_hook(move || ready_flag.load(std::sync::atomic::Ordering::Relaxed));
 
+    // The `<Video>` pictures are decoded here, on the engine thread, in frame order.
+    let decoders_killer = DecoderKill::default();
+    let _ = events.send(Event::Decoders(decoders_killer.clone()));
+    let mut videos = VideoFrames::new(bundle.asset_root().to_path_buf(), decoders_killer);
+
     let mut scene = Scene::new(meta.size(), config.scale);
     scene.set_background(meta.background);
     let mut preloader = Painter::new();
@@ -845,6 +859,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 }
                 let mut list = scene.display_list();
                 list.set_fonts(fonts.version());
+                videos.resolve(&mut list)?;
                 if has_new_image(&list, &mut seen_images)
                     && let Some(error) = preloader.preload(&list).into_iter().next()
                 {
@@ -1285,7 +1300,13 @@ fn audio_inputs(
         if source_end.is_some_and(|end| end <= trim_start_s) {
             continue;
         }
-        let mut input = AudioInput::new(resolve_audio(&clip.src, asset_root)?);
+        let what = if clip.from_video { "video" } else { "audio" };
+        let path = resolve_media(&clip.src, asset_root, what)?;
+        // A <Video>'s sound is optional: a file without an audio stream has nothing to mix.
+        if clip.from_video && !probe_source(&path)?.has_audio {
+            continue;
+        }
+        let mut input = AudioInput::new(path);
         input.start_s = start_s;
         input.trim_start_s = trim_start_s;
         input.trim_end_s = source_end;
@@ -1295,12 +1316,15 @@ fn audio_inputs(
     Ok(inputs)
 }
 
-fn resolve_audio(src: &str, asset_root: &Path) -> Result<PathBuf, Error> {
+/// The local file a `<Audio>` or `<Video>` source names: `asset:/` is the app's, a relative path is from it.
+pub(crate) fn resolve_media(src: &str, asset_root: &Path, what: &str) -> Result<PathBuf, Error> {
     if src.starts_with("http://") || src.starts_with("https://") {
-        return Err(Error::invalid(format!("audio {src:?} is a URL: a headless render only muxes local files")));
+        return Err(Error::invalid(format!("{what} {src:?} is a URL: a headless render only reads local files")));
     }
     if src.starts_with("data:") {
-        return Err(Error::invalid("audio data URIs are not supported yet: use a file path or an asset import"));
+        return Err(Error::invalid(format!(
+            "{what} data URIs are not supported yet: use a file path or an asset import"
+        )));
     }
     let path = if let Some(rest) = src.strip_prefix("asset:/") {
         asset_root.join(rest)
@@ -1312,9 +1336,9 @@ fn resolve_audio(src: &str, asset_root: &Path) -> Result<PathBuf, Error> {
     // Bundle paths are canonical, which on Windows means \\?\ prefixed; ffmpeg is handed the plain form.
     let path = strip_verbatim(path);
     let metadata =
-        std::fs::metadata(&path).map_err(|error| Error::io(format!("reading audio {}", path.display()), error))?;
+        std::fs::metadata(&path).map_err(|error| Error::io(format!("reading {what} {}", path.display()), error))?;
     if !metadata.is_file() {
-        return Err(Error::invalid(format!("audio {} is not a file", path.display())));
+        return Err(Error::invalid(format!("{what} {} is not a file", path.display())));
     }
     Ok(path)
 }
@@ -1355,7 +1379,8 @@ fn has_new_image(list: &DisplayList, seen: &mut HashSet<Arc<str>>) -> bool {
     let mut new = false;
     for item in list.items() {
         match item {
-            DisplayItem::Image(image) => new |= seen.insert(image.key.clone()),
+            // A pixel image's key names no file, and each frame's key is new: neither is kept.
+            DisplayItem::Image(image) if image.pixels.is_none() => new |= seen.insert(image.key.clone()),
             DisplayItem::Canvas(canvas) => {
                 for image in canvas.drawing.images() {
                     new |= seen.insert(image.uri.clone());
@@ -1408,6 +1433,7 @@ mod tests {
             trim_start_s,
             trim_end_s,
             volume: 0.5,
+            from_video: false,
         };
 
         // A clip that began before the range starts at once, mid-source.

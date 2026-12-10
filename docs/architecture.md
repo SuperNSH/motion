@@ -95,6 +95,17 @@ much later. Video renders therefore make a cheap engine-only pre-pass over 0..du
 `driver.audio_clips()`; painting then runs a second engine from frame 0. File paths resolve against
 the entry's app directory; `http(s)` and `data:` sources are rejected with a clear error.
 
+## Video clips
+
+`<Video>` renders an `<Image>` whose key is `nsh-motion-video:` and a JSON `{ "src", "t" }`, `t` being the clip's time in
+whole microseconds. The scene keeps the key like any image's. On the engine thread, after `Scene::display_list()`,
+`crates/nsh-motion/src/video.rs` resolves each such item to its frame with `nsh_media::VideoSource`, which runs one ffmpeg
+per read position (up to four per file), and sets `ImageItem::pixels`. Only the paint pass decodes frames: the
+audio pre-pass starts no ffmpeg for pictures. A frame is read forward from the previous one when the next is near,
+and seeked otherwise; both give the same bytes, so the output does not depend on what the decoders read before.
+`DisplayList::hash` covers an image's pixels by their presence and size only, so the key has to name the pixels:
+a `t` in microseconds does. The painter draws pixels in place of a file and does not cache them.
+
 ## Preview window
 
 `nsh-motion preview <entry>` puts its files inside the entry's app: `.nsh-motion/nsh-motion/` holds the authoring

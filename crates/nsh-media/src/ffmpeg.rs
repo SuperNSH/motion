@@ -518,7 +518,7 @@ fn choose_auto_hardware(encoder: Option<&str>, listed: Option<&HashSet<String>>)
 pub struct FfmpegProcess(Arc<Mutex<Child>>);
 
 impl FfmpegProcess {
-    fn new(child: Child) -> Self {
+    pub(crate) fn new(child: Child) -> Self {
         Self(Arc::new(Mutex::new(child)))
     }
 
@@ -533,7 +533,7 @@ impl FfmpegProcess {
 
     /// Waits for ffmpeg to exit and kills it once `limit` has passed. It polls `try_wait`, so the
     /// lock is free for `kill` while the wait runs.
-    fn wait(&self, limit: Option<Duration>) -> std::io::Result<ExitStatus> {
+    pub(crate) fn wait(&self, limit: Option<Duration>) -> std::io::Result<ExitStatus> {
         let deadline = limit.map(|limit| Instant::now() + limit);
         loop {
             let status = self.lock().try_wait()?;
