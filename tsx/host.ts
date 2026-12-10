@@ -95,11 +95,20 @@ export function previewOwner(): string | null {
   return registry()[0]?.id ?? null;
 }
 
-/** Adds a composition, or replaces the one with its id (a reload that changed it, or a duplicate id). */
+// The order each id was first registered in, for the session. A composition that is re-rendered (its old entry
+// removed, a new one added) keeps its place, so the window keeps its owner.
+const firstSeen = new Map<string, number>();
+
+/**
+ * Adds a composition, or replaces the one with its id (a reload that changed it, or a duplicate id). The list is
+ * kept in first-seen order, so the first one is the owner.
+ */
 export function registerComposition(entry: CompositionEntry): void {
-  const list = untracked(() => registry());
-  const at = list.findIndex((item) => item.id === entry.id);
-  registry.set(at < 0 ? [...list, entry] : list.map((item, index) => (index === at ? entry : item)));
+  if (!firstSeen.has(entry.id)) firstSeen.set(entry.id, firstSeen.size);
+  const others = untracked(() => registry()).filter((item) => item.id !== entry.id);
+  const list = [...others, entry];
+  list.sort((a, b) => (firstSeen.get(a.id) ?? 0) - (firstSeen.get(b.id) ?? 0));
+  registry.set(list);
 }
 
 /**
