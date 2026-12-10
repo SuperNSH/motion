@@ -229,8 +229,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         config.host = host.clone();
         config.assets = Some(Arc::new(crate::assets::DirectoryAssets::new(bundle.asset_root().to_path_buf())));
         config.content_culling = false;
-        // What nsh run serves: nsh/base's components, matching the build.
-        config.ui_sets = vec![nsh_base::registry()];
+        // The sets the bundle was compiled with, so the engine resolves what the bytecode imports.
+        config.ui_sets = bundle.extensions.ui_sets().to_vec();
         config.environment.window = viewport;
         config.environment.pixel_ratio = pixel_ratio;
         config.environment.color_scheme = ColorScheme::Light;

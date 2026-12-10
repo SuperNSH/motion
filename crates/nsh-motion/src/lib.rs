@@ -5,18 +5,21 @@
 
 pub mod assets;
 pub mod bundle;
+#[doc(hidden)]
+pub mod cli;
 pub mod driver;
 pub mod error;
 pub mod init;
 pub mod preview;
 pub mod render;
+mod runner;
 
 pub use assets::DirectoryAssets;
-pub use bundle::{Bundle, CompileOptions, DEFAULT_SEED, compile, compile_with};
+pub use bundle::{Bundle, CompileOptions, DEFAULT_SEED, Extensions, compile, compile_with};
 pub use driver::{AudioClip, CompositionMeta, Driver, DriverOptions, FrameOutput, MotionBlur};
 pub use error::Error;
 pub use init::{Scaffold, scaffold};
 pub use render::{
     Cancel, FrameRange, FramesJob, FramesSummary, ImageFormat, Progress, RenderJob, RenderSummary, StillJob,
-    StillSummary, compositions, partial_path, render, render_frames, render_still,
+    StillSummary, compositions, compositions_with, partial_path, render, render_frames, render_still,
 };

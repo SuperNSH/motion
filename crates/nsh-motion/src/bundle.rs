@@ -15,6 +15,7 @@ use std::{
     sync::Arc,
 };
 
+use nsh_core::element::{Registry, description::SetDescription};
 use serde_json::{Map, Value, json};
 
 use crate::error::Error;
@@ -41,6 +42,38 @@ pub const DEFAULT_SEED: u64 = 0x2545_f491;
 /// unless the app's `nsh.json` already grants a name or prefix.
 const HOST_GRANT: &str = "nsh-motion:*";
 
+/// The UI sets a composition may import besides nsh/base's: an app's own Rust crates (`nsh.json` `"rust"`), which
+/// the runner that `nsh-motion` builds for the app passes in. The default is nsh/base alone.
+#[derive(Clone)]
+pub struct Extensions {
+    ui_sets: Vec<Registry>,
+}
+
+impl Extensions {
+    /// Adds a UI set, such as an app crate's `__nsh_native_module()`.
+    pub fn with_ui_set(mut self, set: Registry) -> Self {
+        self.ui_sets.push(set);
+        self
+    }
+
+    /// The UI sets, nsh/base's first. The bundle and its engine both use these.
+    pub fn ui_sets(&self) -> &[Registry] {
+        &self.ui_sets
+    }
+}
+
+impl Default for Extensions {
+    fn default() -> Self {
+        Self { ui_sets: vec![nsh_base::registry()] }
+    }
+}
+
+impl std::fmt::Debug for Extensions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Extensions").field("ui_sets", &self.ui_sets.len()).finish()
+    }
+}
+
 /// How a bundle is built.
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
@@ -51,11 +84,13 @@ pub struct CompileOptions {
     pub minify: bool,
     /// The seed of the `Math.random` prelude (0 is replaced by a non-zero one).
     pub seed: u64,
+    /// The UI sets the entry may import, beyond nsh/base's.
+    pub extensions: Extensions,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
-        Self { development: true, minify: false, seed: DEFAULT_SEED }
+        Self { development: true, minify: false, seed: DEFAULT_SEED, extensions: Extensions::default() }
     }
 }
 
@@ -70,6 +105,8 @@ pub struct Bundle {
     pub(crate) asset_root: PathBuf,
     pub(crate) seed: u64,
     pub(crate) code: String,
+    /// The UI sets the bundle was compiled with; the driver's engine serves the same ones.
+    pub(crate) extensions: Extensions,
 }
 
 impl std::fmt::Debug for Bundle {
@@ -146,9 +183,9 @@ pub fn compile_in_place(entry: &Path) -> Result<Bundle, Error> {
 
 /// Bundles `root` (the wrapper, or the entry itself) and makes the engine that runs it.
 fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &CompileOptions) -> Result<Bundle, Error> {
-    // The UI set nsh run serves: nsh/base's components compile to native
-    // modules, and the driver's engine serves them too.
-    let ui_sets = vec![nsh_base::registry().into()];
+    // The entry imports from these sets: nsh/base's and the app's, as nsh run serves them. The driver's engine
+    // serves the same ones.
+    let ui_sets: Vec<SetDescription> = options.extensions.ui_sets().iter().map(SetDescription::from).collect();
     let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
         entry: root,
         minify: options.minify,
@@ -179,7 +216,7 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
         engine = engine.with_source_map(Arc::<str>::from(map));
     }
     let asset_root = bundled.asset_root.clone();
-    Ok(Bundle { engine, scratch, entry, asset_root, seed: options.seed, code })
+    Ok(Bundle { engine, scratch, entry, asset_root, seed: options.seed, code, extensions: options.extensions.clone() })
 }
 
 /// An app directory's entry from its `nsh.json`, else `App.tsx`.

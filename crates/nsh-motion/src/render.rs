@@ -30,7 +30,7 @@ use serde_json::Value;
 
 use crate::{
     Driver, DriverOptions, Error, MotionBlur,
-    bundle::{Bundle, compile, strip_verbatim},
+    bundle::{Bundle, CompileOptions, Extensions, compile_with, strip_verbatim},
     driver::CompositionMeta,
 };
 
@@ -194,6 +194,8 @@ pub struct RenderJob {
     pub system_fonts: bool,
     /// Stops the render between frames; a cancelled video render leaves no output file.
     pub cancel: Cancel,
+    /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
+    pub extensions: Extensions,
 }
 
 impl RenderJob {
@@ -216,6 +218,7 @@ impl RenderJob {
             motion_blur: None,
             system_fonts: false,
             cancel: Cancel::new(),
+            extensions: Extensions::default(),
         }
     }
 }
@@ -283,6 +286,8 @@ pub struct StillJob {
     pub system_fonts: bool,
     /// Stops the render between frames.
     pub cancel: Cancel,
+    /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
+    pub extensions: Extensions,
 }
 
 impl StillJob {
@@ -298,6 +303,7 @@ impl StillJob {
             props: None,
             system_fonts: false,
             cancel: Cancel::new(),
+            extensions: Extensions::default(),
         }
     }
 }
@@ -332,6 +338,8 @@ pub struct FramesJob {
     pub system_fonts: bool,
     /// Stops the render between frames; frames already written are kept.
     pub cancel: Cancel,
+    /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
+    pub extensions: Extensions,
 }
 
 impl FramesJob {
@@ -348,6 +356,7 @@ impl FramesJob {
             props: None,
             system_fonts: false,
             cancel: Cancel::new(),
+            extensions: Extensions::default(),
         }
     }
 }
@@ -376,6 +385,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         motion_blur: job.motion_blur,
         system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
+        extensions: job.extensions.clone(),
         mode: Mode::Video {
             output: job.output.clone(),
             codec: job.codec,
@@ -411,6 +421,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         motion_blur: job.motion_blur,
         system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
+        extensions: job.extensions.clone(),
         mode: Mode::Still { path: job.output.clone(), format: job.format },
     };
     let (outcome, _, _) = spawn(config, |_| {})?;
@@ -438,6 +449,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         motion_blur: job.motion_blur,
         system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
+        extensions: job.extensions.clone(),
         mode: Mode::Sequence { dir: job.output.clone(), format: job.format },
     };
     let (outcome, _, _) = spawn(config, progress)?;
@@ -446,7 +458,12 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
 
 /// The compositions a TSX entry registers, without selecting one.
 pub fn compositions(entry: &Path) -> Result<Vec<CompositionMeta>, Error> {
-    let bundle = compile(entry)?;
+    compositions_with(entry, &Extensions::default())
+}
+
+/// [`compositions`] for an entry that imports beyond nsh/base's UI sets.
+pub fn compositions_with(entry: &Path, extensions: &Extensions) -> Result<Vec<CompositionMeta>, Error> {
+    let bundle = compile_with(entry, &CompileOptions { extensions: extensions.clone(), ..CompileOptions::default() })?;
     let viewport = Size::new(Points(1920.0), Points(1080.0));
     let driver = Driver::start(&bundle, viewport, 1.0, nsh_core::ApproxTextEngine)?;
     Ok(driver.compositions())
@@ -464,6 +481,7 @@ struct RunConfig {
     motion_blur: Option<MotionBlur>,
     system_fonts: bool,
     cancel: Cancel,
+    extensions: Extensions,
     mode: Mode,
 }
 
@@ -687,7 +705,10 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         Mode::Still { path, .. } => path.clone(),
     };
 
-    let bundle = compile(&config.entry)?;
+    let bundle = compile_with(
+        &config.entry,
+        &CompileOptions { extensions: config.extensions.clone(), ..CompileOptions::default() },
+    )?;
     let audio = if video { collect_audio(&bundle, &config)? } else { Vec::new() };
 
     let viewport = Size::new(Points(1920.0), Points(1080.0));

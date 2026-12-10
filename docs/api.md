@@ -318,6 +318,9 @@ let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progre
 
 - `RenderJob`: `entry`, `composition`, `output`, `codec`, `crf`, `bitrate`, `hardware`, `frames`,
   `concurrency`, `scale`, `props`, `frame_hashes`, `motion_blur` (`None` uses the composition's setting).
+- `Extensions` (`Extensions::default()` is nsh/base; `with_ui_set` adds an app crate's `__nsh_native_module()`) on
+  `RenderJob::extensions`, `StillJob::extensions`, `FramesJob::extensions` and `CompileOptions::extensions`: the UI sets an
+  entry may import beyond nsh/base's.
 - `ImageFormat` (`Png` or `Jpeg { quality }`) on `StillJob::format` and `FramesJob::format`; `MotionBlur` (`samples`,
   `shutter_angle`) with `MotionBlur::new` for the bounds.
 - `RenderSummary`: `frames`, `painted`, `deduped`, `elapsed`, `fps`, `output`.

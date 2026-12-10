@@ -134,6 +134,25 @@ entry's directory and re-renders when a file changes.
 Prints the registered compositions and the texts each frame commits, as JSON. The driver's debug
 view; it does not paint.
 
+## Apps with Rust crates
+
+An app whose `nsh.json` lists Rust crates (`"rust": "native"`, or a list of paths) can import their native components
+and modules in a composition, as `nsh run` does. The binary knows only nsh/base, so for such an app `nsh-motion` builds a
+runner: a small cargo project in `<app>/.nsh-motion/runner` that links nsh-motion as a library with the app's crates.
+The command runs in the runner with the same arguments, and its exit status is the command's.
+
+```sh
+nsh-motion render my-app/video.tsx -o out.mp4   # builds the runner first, then renders
+```
+
+- `cargo` must be on PATH. The runner is built in release mode into `<app>/.nsh-motion/runner/target`, unless
+  `CARGO_TARGET_DIR` is set. The first build compiles Skia and takes several minutes.
+- nsh-motion's source is the checkout in `NSH_MOTION_PATH` (a clone of this repository), else the checkout this binary was
+  built from. A binary built elsewhere needs `NSH_MOTION_PATH`.
+- `preview` without `--video` opens `nsh run` and still reads the composition list with nsh/base alone, so it cannot open
+  an entry that imports the app's crates yet. `preview --video` and the other commands work.
+- The example `examples/rust-badge` has a `Badge` component in a crate: `nsh-motion render examples/rust-badge/video.tsx -o badge.mp4`.
+
 ## Authoring
 
 A composition is plain NSH TSX:

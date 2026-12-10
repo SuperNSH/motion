@@ -111,6 +111,20 @@ A render still builds its own scratch app. Its bundle carries no player code and
 only through the `nsh-motion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
 and `index.tsx` gained the registry and the preview branch, which a render never runs.
 
+## Apps with Rust crates
+
+The binary links nsh/base only, so an entry that imports an app's own crate cannot bundle in it. For an app whose
+`nsh.json` has `"rust"`, `runner.rs` writes `<app>/.nsh-motion/runner`: a package with its own `[workspace]`, the app's
+crates as path dependencies named `app_<package>`, and nsh-motion by path. Its `main.rs` calls `nsh_motion::cli::run` with
+`Extensions::default()` and each crate's `__nsh_native_module()`, the UI set `#[native_module]` makes at the crate root.
+A command on such an entry builds that runner with `cargo build --release` (cargo's JSON messages name the binary), then
+runs the binary with the same arguments and `NSH_MOTION_RUNNER=1`, which stops it from building again. The runner's files
+are rewritten only when their text changes, so cargo's fingerprints hold.
+
+The UI sets reach the bundle (`CompileOptions::extensions`: the bytecode and the bundler's `ui_sets`) and the engine from
+the same `Bundle`, so the engine serves the sets the entry was compiled against. Ctrl-C reaches the runner from the
+terminal, and the parent waits for it and passes its status on. A signal sent to the parent alone is not forwarded.
+
 ## Crates
 
 | crate | role | depends on |
