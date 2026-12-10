@@ -1102,3 +1102,160 @@ fn a_shadowed_gradient_text_under_destination_in_keeps_the_shadow_too() {
     assert!(text_only > 0, "the text keeps some of the white under it");
     assert!(with_shadow > text_only, "the shadow, past the glyph, is kept too: {with_shadow} vs {text_only}");
 }
+
+#[test]
+fn an_svg_draw_image_takes_its_source_rectangle() {
+    // split.svg is red on its left half. Its left two units alone fill the destination red; past it is the background.
+    let list = canvas_list(
+        None,
+        drawing(vec![draw_image("asset:/images/split.svg", svg_source(0.0, 0.0, 2.0, 10.0), [0.0, 0.0, 40.0, 40.0])]),
+    );
+    let mut painter = painter_with(assets("svg-source-rect"));
+    let mut out = vec![0; WIDTH as usize * HEIGHT as usize * 4];
+    painter.paint(&list, &mut out).expect("paint");
+    assert_eq!(painter.skipped(), 0, "a source rectangle of an SVG is drawn, not skipped");
+    assert_eq!(pixel(&out, 30, 20), RED, "the source's red fills the destination");
+    assert_eq!(pixel(&out, 60, 20), BLACK, "past the destination is the background");
+}
+
+#[test]
+fn an_svg_draw_image_casts_its_shadow() {
+    // The left half of split.svg is red, the right half empty: a green shadow offset by 10 shows where the
+    // empty half is.
+    let list = canvas_list(
+        None,
+        drawing(vec![
+            CanvasOp::ShadowColor(Color::rgba(0, 255, 0, 255)),
+            CanvasOp::ShadowOffset(point(Points(10.0), Points(0.0))),
+            draw_image("asset:/images/split.svg", None, [0.0, 0.0, 20.0, 20.0]),
+        ]),
+    );
+    let mut painter = painter_with(assets("svg-shadow"));
+    let mut out = vec![0; WIDTH as usize * HEIGHT as usize * 4];
+    painter.paint(&list, &mut out).expect("paint");
+    let shadow = pixel(&out, 15, 10);
+    assert!(shadow[1] > 200 && shadow[0] < 60, "the SVG's shadow past its red half: {shadow:?}");
+}
+
+/// The source rectangle of an SVG draw, in the SVG's units.
+fn svg_source(x: f32, y: f32, w: f32, h: f32) -> Option<Bounds<ScaledPixels>> {
+    Some(Bounds::new(point(ScaledPixels(x), ScaledPixels(y)), GSize::new(ScaledPixels(w), ScaledPixels(h))))
+}
+
+fn render(painter: &mut Painter, list: &DisplayList) -> Vec<u8> {
+    let mut out = vec![0; WIDTH as usize * HEIGHT as usize * 4];
+    painter.paint(list, &mut out).expect("paint");
+    out
+}
+
+#[test]
+fn an_svg_source_with_negative_sizes_is_normalised_as_a_bitmap_source_is() {
+    let dest = [0.0, 0.0, 40.0, 40.0];
+    let plain =
+        canvas_list(None, drawing(vec![draw_image("asset:/images/split.svg", svg_source(0.0, 0.0, 5.0, 10.0), dest)]));
+    let flipped = canvas_list(
+        None,
+        drawing(vec![draw_image("asset:/images/split.svg", svg_source(5.0, 10.0, -5.0, -10.0), dest)]),
+    );
+    let mut painter = painter_with(assets("svg-source-flip"));
+    assert_eq!(render(&mut painter, &plain), render(&mut painter, &flipped));
+}
+
+#[test]
+fn an_svg_source_with_a_nan_is_refused() {
+    let list = canvas_list(
+        None,
+        drawing(vec![draw_image(
+            "asset:/images/split.svg",
+            svg_source(f32::NAN, 0.0, 5.0, 10.0),
+            [0.0, 0.0, 40.0, 40.0],
+        )]),
+    );
+    let mut painter = painter_with(assets("svg-source-nan"));
+    let out = render(&mut painter, &list);
+    assert_eq!(pixel(&out, 10, 10), BLACK, "a NaN source draws nothing");
+}
+
+#[test]
+fn an_svg_source_outside_the_image_draws_only_the_part_inside() {
+    // The source starts 5 units left of the SVG: its red half lands at the right half of the destination.
+    let list = canvas_list(
+        None,
+        drawing(vec![draw_image("asset:/images/split.svg", svg_source(-5.0, 0.0, 10.0, 10.0), [0.0, 0.0, 40.0, 40.0])]),
+    );
+    let mut painter = painter_with(assets("svg-source-outside"));
+    let out = render(&mut painter, &list);
+    assert_eq!(pixel(&out, 10, 20), BLACK, "the SVG's left edge is at x = 20");
+    assert_eq!(pixel(&out, 30, 20), RED, "the SVG's red half is drawn from x = 20");
+}
+
+#[test]
+fn an_svg_shadow_is_clipped_by_its_own_source_rectangle() {
+    // The red left 5 units are the source; the 10-unit offset moves the shadow to x in [10, 30), past the drawing.
+    let list = canvas_list(
+        None,
+        drawing(vec![
+            CanvasOp::ShadowColor(Color::rgba(0, 255, 0, 255)),
+            CanvasOp::ShadowOffset(point(Points(10.0), Points(0.0))),
+            draw_image("asset:/images/split.svg", svg_source(0.0, 0.0, 5.0, 10.0), [0.0, 0.0, 20.0, 20.0]),
+        ]),
+    );
+    let mut painter = painter_with(assets("svg-shadow-source"));
+    let out = render(&mut painter, &list);
+    let shadow = pixel(&out, 25, 10);
+    assert!(shadow[1] > 200 && shadow[0] < 60, "the shadow of the source, past the drawing: {shadow:?}");
+}
+
+/// The green pixels on the middle row of an SVG's shadow, blurred 8 points, drawn at `pixel_ratio`.
+fn svg_shadow_green(pixel_ratio: f32) -> usize {
+    let side = (100.0 * pixel_ratio).round() as u32;
+    let mut list = DisplayList::new(ListSize::new(side as f32, side as f32), pixel_ratio, Rgba::BLACK);
+    list.push(DisplayItem::Canvas(item(
+        100.0,
+        pixel_ratio,
+        false,
+        drawing(vec![
+            CanvasOp::ShadowColor(Color::rgba(0, 255, 0, 255)),
+            CanvasOp::ShadowOffset(point(Points(10.0), Points(0.0))),
+            CanvasOp::ShadowBlur(Points(8.0)),
+            draw_image("asset:/images/split.svg", None, [0.0, 0.0, 20.0, 20.0]),
+        ]),
+    )));
+    let mut painter = painter_with(assets("svg-shadow-ratio"));
+    assert!(painter.preload(&list).is_empty());
+    let out = render_sized(&mut painter, &list, side);
+    let row = (10.0 * pixel_ratio) as u32;
+    (0..side).filter(|&x| out[((row * side + x) * 4 + 1) as usize] > 8).count()
+}
+
+fn render_sized(painter: &mut Painter, list: &DisplayList, side: u32) -> Vec<u8> {
+    let mut out = vec![0; (side * side * 4) as usize];
+    painter.paint(list, &mut out).expect("paint");
+    out
+}
+
+#[test]
+fn an_svg_shadow_blur_is_read_in_device_pixels_at_any_pixel_ratio() {
+    // A blur of 8 points is 8 device pixels at ratio 1 and 16 at ratio 2, so the shadow's extent doubles with it.
+    let one = svg_shadow_green(1.0);
+    let two = svg_shadow_green(2.0);
+    assert!(two.abs_diff(2 * one) <= 4 + one / 5, "ratio 2 shows {two} green pixels, ratio 1 shows {one}");
+}
+
+#[test]
+fn an_svg_shadow_shares_the_layer_of_a_whole_canvas_composite() {
+    let list = canvas_list(
+        None,
+        drawing(vec![
+            CanvasOp::ShadowColor(Color::rgba(0, 255, 0, 255)),
+            CanvasOp::ShadowOffset(point(Points(10.0), Points(0.0))),
+            CanvasOp::Composite(Composite::Copy),
+            draw_image("asset:/images/split.svg", None, [0.0, 0.0, 20.0, 20.0]),
+        ]),
+    );
+    let mut painter = painter_with(assets("svg-shadow-copy"));
+    let out = render(&mut painter, &list);
+    // The SVG's left half is red, at x 0..10 here, so its shadow is at 10..20.
+    assert_eq!(pixel(&out, 5, 10), RED, "the copy keeps the image");
+    assert_eq!(pixel(&out, 15, 10), GREEN, "the copy keeps the shadow");
+}

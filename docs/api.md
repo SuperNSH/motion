@@ -332,7 +332,8 @@ composition registers. System fonts are not used unless the render asks for them
   are used in list order (a generic family stands for Inter where it sits), then the registered families,
   then Inter; a character no family has draws the missing-glyph box. A name that resolves to nothing is
   warned about only when no other name in the list resolves.
-- Variable fonts draw their default instance; the requested weight does not set their axes.
+- A variable font takes the requested weight as its `wght` axis, so 500 and 700 draw different outlines. Its
+  `opsz` and `slnt` axes keep their defaults.
 - A TrueType collection registers its first font only.
 - A registered face of a bundled family, such as Inter, comes before the bundled faces: at the same weight
   and slant it replaces the bundled face. Two registered faces with the same family, weight and slant:

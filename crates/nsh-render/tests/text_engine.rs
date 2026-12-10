@@ -272,3 +272,103 @@ fn a_registered_face_replaces_the_bundled_face_of_its_weight() {
     assert_ne!(bundled_regular, bundled_bold);
     assert_eq!(text(600), bundled_semibold, "a weight the registered face does not match keeps its bundled face");
 }
+
+#[test]
+fn an_inline_attachment_takes_its_width_and_stands_on_the_baseline_between_the_letters() {
+    // "ab", then a 40 x 20 box, then "cd": the line is 40 wider than "abcd", and the box starts where "ab" ends.
+    let engine = SkiaTextEngine::new();
+    let style = ResolvedTextStyle { font_size: px(20.0), ..Default::default() };
+    let mut boxed = AttributedText::default();
+    boxed.push("ab", style);
+    boxed.push_attachment(Size::new(px(40.0), px(20.0)), style);
+    boxed.push("cd", style);
+    let mut plain = AttributedText::default();
+    plain.push("abcd", style);
+    let mut ab = AttributedText::default();
+    ab.push("ab", style);
+    let prepared = engine.prepare(&boxed);
+    let size = engine.measure(&prepared, None);
+    assert!((size.width.0 - (width_of(&engine, &plain) + 40.0)).abs() < 0.5, "the box is 40 wide in the line");
+    let layout = engine.layout(&prepared, size);
+    let placed = engine.attachments(&layout);
+    assert_eq!(placed.len(), 1);
+    let point = placed[0].expect("the box is on a line");
+    assert!((point.x.0 - width_of(&engine, &ab)).abs() < 0.5, "the box starts where \"ab\" ends: {point:?}");
+    let baseline = engine.first_baseline(&prepared, size.width).expect("a baseline");
+    assert!((point.y.0 + 20.0 - baseline.0).abs() < 0.5, "the box stands on the baseline: {point:?}");
+}
+
+fn plain_style(size: f32) -> ResolvedTextStyle {
+    ResolvedTextStyle { font_size: px(size), ..Default::default() }
+}
+
+#[test]
+fn a_centred_no_wrap_attachment_moves_with_its_text() {
+    // The painter centres a no-wrap paragraph in its box, so the box must move by the same amount.
+    let engine = SkiaTextEngine::new();
+    let style = plain_style(20.0);
+    let mut text = AttributedText { no_wrap: true, align: TextAlign::Center, ..Default::default() };
+    text.push("ab", style);
+    text.push_attachment(Size::new(px(10.0), px(10.0)), style);
+    text.push("cd", style);
+    let mut ab = AttributedText::default();
+    ab.push("ab", style);
+    let prepared = engine.prepare(&text);
+    let natural = engine.measure(&prepared, None).width.0;
+    let layout = engine.layout(&prepared, Size::new(px(300.0), px(30.0)));
+    let x = engine.attachments(&layout)[0].expect("the box is placed").x.0;
+    let expected = (300.0 - natural) / 2.0 + width_of(&engine, &ab);
+    assert!((x - expected).abs() < 0.5, "the box is at {x}, expected {expected}");
+}
+
+#[test]
+fn a_zero_width_attachment_does_not_move_the_ones_after_it() {
+    let engine = SkiaTextEngine::new();
+    let style = plain_style(20.0);
+    let mut text = AttributedText::default();
+    text.push_attachment(Size::new(px(10.0), px(10.0)), style);
+    text.push_attachment(Size::new(px(0.0), px(10.0)), style);
+    text.push_attachment(Size::new(px(20.0), px(10.0)), style);
+    let prepared = engine.prepare(&text);
+    let size = engine.measure(&prepared, None);
+    let placed = engine.attachments(&engine.layout(&prepared, size));
+    assert_eq!(placed.len(), 3);
+    let first = placed[0].expect("the first box is placed");
+    let last = placed[2].expect("the last box is placed");
+    assert!(first.x.0.abs() < 0.5, "the first box starts the line: {first:?}");
+    assert!((last.x.0 - 10.0).abs() < 0.5, "the zero-width box adds nothing: {last:?}");
+}
+
+#[test]
+fn an_attachment_past_the_last_visible_line_has_no_box() {
+    let engine = SkiaTextEngine::new();
+    let style = plain_style(20.0);
+    let mut text = AttributedText::default();
+    text.push_attachment(Size::new(px(10.0), px(10.0)), style);
+    text.push("aaaa bbbb cccc dddd ", style);
+    text.push_attachment(Size::new(px(10.0), px(10.0)), style);
+    text.max_lines = 1;
+    text.ellipsize = nsh_core::EllipsizeMode::Tail;
+    let prepared = engine.prepare(&text);
+    let placed = engine.attachments(&engine.layout(&prepared, Size::new(px(90.0), px(60.0))));
+    assert!(placed[0].is_some(), "the leading box is on the visible line");
+    assert!(placed[1].is_none(), "the box past the one visible line is cut off");
+}
+
+#[test]
+fn an_attachment_on_a_wrapped_line_sits_below_the_first_line() {
+    let engine = SkiaTextEngine::new();
+    let style = plain_style(20.0);
+    let build = |wrapped: bool| {
+        let mut text = AttributedText::default();
+        text.push("aaaa bbbb cccc ", style);
+        text.push_attachment(Size::new(px(10.0), px(10.0)), style);
+        let prepared = engine.prepare(&text);
+        let width = if wrapped { 90.0 } else { 1000.0 };
+        let placed = engine.attachments(&engine.layout(&prepared, Size::new(px(width), px(200.0))));
+        placed[0].expect("the box is placed")
+    };
+    let single = build(false);
+    let wrapped = build(true);
+    assert!(wrapped.y.0 > single.y.0 + 10.0, "wrapped box at {wrapped:?}, single line at {single:?}");
+}

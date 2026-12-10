@@ -44,8 +44,7 @@ pub struct SceneStats {
     /// Items left out, by variant name: variants this scene does not apply, and items naming a
     /// node it does not know.
     pub ignored: BTreeMap<&'static str, u64>,
-    /// Styles with something the display list cannot express yet, counted once per style: the
-    /// `plus-darker` blend mode (no Skia blend mode) and the native materials.
+    /// Styles with something the display list cannot express yet, counted once per style: the native materials.
     pub unsupported_effects: u64,
     /// The distinct views left out, by kind: native pieces, navigation headers and unsupported style effects.
     views: BTreeMap<&'static str, BTreeSet<u32>>,
@@ -1280,12 +1279,8 @@ impl Scene {
             list.push(DisplayItem::Restore);
             list.push(DisplayItem::Restore);
         }
-        // Not a Skia blend mode: drawn as normal, and counted as unsupported.
-        let blend = match node.style.blend_mode {
-            BlendMode::PlusDarker => BlendMode::Normal,
-            mode => mode,
-        };
         // One layer carries the opacity, the blend mode and the mask, in CSS's order.
+        let blend = node.style.blend_mode;
         let group = blend != BlendMode::Normal || !masks.is_empty();
         let alpha_layer = group || opacity < 1.0;
         if group {
@@ -1568,11 +1563,9 @@ fn effective_borders(style: &ViewStyle, anim: Option<&AnimValues>) -> Borders {
     borders
 }
 
-/// What the display list cannot draw: the `plus-darker` blend mode, which Skia has no blend mode for,
-/// and the native materials, which exist only on their own platform.
+/// What the display list cannot draw: the native materials, which exist only on their own platform.
 fn unsupported_style(style: &ViewStyle) -> bool {
-    style.blend_mode == BlendMode::PlusDarker
-        || style.glass_effect != GlassEffect::None
+    style.glass_effect != GlassEffect::None
         || style.glass_tint_color.is_some()
         || style.backdrop_material != BackdropMaterial::default()
         || style.macos_backdrop.is_some()
@@ -1937,17 +1930,35 @@ fn gradient_paint(gradient: &Gradient, rect: Rect, pr: f32) -> Option<Paint> {
 }
 
 /// The first and last stop offsets a repeating gradient repeats, or `None` when it does not repeat.
-/// A zero-length span is an `Err` with the last stop's color: CSS paints the average of the stops
-/// there, and a degenerate gradient gets the last stop instead.
+/// A zero-length span is an `Err` with the average color of the stops: css-images-3 paints it as that solid color.
 fn repeat_span(repeating: bool, stops: &[GradientStop]) -> Result<Option<(f32, f32)>, Rgba> {
     if !repeating {
         return Ok(None);
     }
     let (first, last) = (stops[0].offset, stops[stops.len() - 1].offset);
     if last - first <= 1e-4 {
-        return Err(stops[stops.len() - 1].color);
+        return Err(average_color(stops));
     }
     Ok(Some((first, last)))
+}
+
+/// The premultiplied average of the stops' colors, each stop weighted equally: with every stop at
+/// one position there is no distance to weight them by.
+fn average_color(stops: &[GradientStop]) -> Rgba {
+    let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for stop in stops {
+        let alpha = f32::from(stop.color.a) / 255.0;
+        r += f32::from(stop.color.r) * alpha;
+        g += f32::from(stop.color.g) * alpha;
+        b += f32::from(stop.color.b) * alpha;
+        a += alpha;
+    }
+    if a <= 0.0 {
+        return Rgba::TRANSPARENT;
+    }
+    let channel = |sum: f32| (sum / a).round().clamp(0.0, 255.0) as u8;
+    let alpha = (a / stops.len() as f32 * 255.0).round().clamp(0.0, 255.0) as u8;
+    Rgba::new(channel(r), channel(g), channel(b), alpha)
 }
 
 fn radial_radii(circle: bool, size: GradientSize, cx: f32, cy: f32, width: f32, height: f32) -> (f32, f32) {
@@ -2735,7 +2746,6 @@ mod tests {
         scene.apply(&batch(style(ViewStyle::default())));
         assert_eq!(scene.stats().unsupported_effects, 0);
         let unsupported = [
-            ViewStyle { blend_mode: BlendMode::PlusDarker, ..Default::default() },
             ViewStyle { glass_effect: GlassEffect::Regular, ..Default::default() },
             ViewStyle { backdrop_material: BackdropMaterial::Regular, ..Default::default() },
         ];
@@ -2743,6 +2753,35 @@ mod tests {
             scene.apply(&batch(vec![MountItem::ViewStyle { id: 2, style: Box::new(style) }]));
             assert_eq!(scene.stats().unsupported_effects, count as u64 + 1);
         }
+    }
+
+    #[test]
+    fn plus_darker_is_a_layer_with_its_own_blend_and_is_not_counted() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 50.0, 50.0) },
+            MountItem::ViewStyle {
+                id: 2,
+                style: Box::new(ViewStyle {
+                    background_color: Color::rgba(255, 255, 255, 255),
+                    blend_mode: BlendMode::PlusDarker,
+                    ..Default::default()
+                }),
+            },
+        ]));
+        let blends: Vec<LayerBlend> = scene
+            .display_list()
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::SaveLayerBlend { blend, .. } => Some(*blend),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blends, vec![LayerBlend::Css(BlendMode::PlusDarker)]);
+        assert_eq!(scene.stats().unsupported_effects, 0);
     }
 
     #[test]
@@ -2835,7 +2874,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_length_repeating_gradient_paints_its_last_stop() {
+    fn a_zero_length_repeating_gradient_paints_the_average_of_its_stops() {
         let stop = |color: Color| ColorStop {
             color,
             position: Some(DefiniteLength::Fraction(nsh_core::geometry::percentage(0.5))),
@@ -2847,7 +2886,8 @@ mod tests {
         };
         let effects = Arc::new(Effects { background_images: vec![gradient], ..Default::default() });
         let list = styled_list(ViewStyle { effects: Some(effects), ..Default::default() }, 1.0);
-        assert_eq!(fill_color(&list), Rgba::new(0, 0, 255, 255));
+        // Red and blue, equally weighted: css-images-3 paints the average, not the last stop.
+        assert_eq!(fill_color(&list), Rgba::new(128, 0, 128, 255));
     }
 
     fn styled_list(style: ViewStyle, pixel_ratio: f32) -> DisplayList {

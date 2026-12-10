@@ -1578,3 +1578,217 @@ fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
     let bold = text_list(&engine, 1, Some("Inter"), 700, false);
     assert_eq!(paint_with(&registry, &registered), paint_with(&registry, &bold));
 }
+
+#[test]
+fn a_stop_outside_the_range_shapes_the_colors_at_the_ends() {
+    // The stops are red at -0.5 and transparent green at 1.5, so the ends are a quarter and three quarters
+    // of the way between them. CSS interpolates premultiplied: the green adds no green to the red.
+    let mut list = plain(Rgba::BLACK, 100.0);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        paint: Paint::Linear(LinearGradient {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(100.0, 0.0),
+            stops: vec![
+                GradientStop::new(-0.5, Rgba::new(255, 0, 0, 255)),
+                GradientStop::new(1.5, Rgba::new(0, 255, 0, 0)),
+            ],
+            repeat: None,
+        }),
+    });
+    let frame = paint_any(&list);
+    // Alpha 0.75 of red over black at the left edge, 0.25 at the right; no green either way.
+    assert_near(pixel_at(&frame, 100, 0, 50), [191, 0, 0, 255], 4);
+    assert_near(pixel_at(&frame, 100, 99, 50), [64, 0, 0, 255], 4);
+}
+
+/// CSS plus-darker on premultiplied colors, straight in and out: alpha min(1, as + ab), color
+/// max(0, min(1, as + ab) - ((as - cs) + (ab - cb))).
+fn plus_darker_formula(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
+    let (sa, da) = (src[3], dst[3]);
+    let alpha = (sa + da).min(1.0);
+    let premultiplied = |c: usize| (alpha - ((sa - src[c] * sa) + (da - dst[c] * da))).max(0.0);
+    [premultiplied(0) / alpha, premultiplied(1) / alpha, premultiplied(2) / alpha, alpha]
+}
+
+#[test]
+fn plus_darker_blends_as_css_defines_it() {
+    // Opaque colors give max(0, Cs + Cb - 1); the half-transparent cases take the premultiplied form.
+    let cases: [([u8; 4], [u8; 4]); 3] = [
+        ([200, 100, 50, 255], [100, 150, 200, 255]),
+        ([200, 100, 50, 128], [100, 150, 200, 128]),
+        ([200, 100, 50, 255], [100, 150, 200, 128]),
+    ];
+    for (dst, src) in cases {
+        let mut list = plain(Rgba::TRANSPARENT, 100.0);
+        list.push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            paint: Paint::solid(Rgba::new(dst[0], dst[1], dst[2], dst[3])),
+        });
+        list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::Css(nsh_core::BlendMode::PlusDarker) });
+        list.push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            paint: Paint::solid(Rgba::new(src[0], src[1], src[2], src[3])),
+        });
+        list.push(DisplayItem::Restore);
+        let frame = paint_any(&list);
+        let expected = plus_darker_formula(dst.map(|c| f32::from(c) / 255.0), src.map(|c| f32::from(c) / 255.0))
+            .map(|c| (c * 255.0).round() as u8);
+        assert_near(pixel_at(&frame, 100, 50, 50), expected, 3);
+    }
+}
+
+#[test]
+fn a_variable_font_paints_each_weight_it_has() {
+    // The macOS system font has a weight axis. The test reads it where it is installed and skips elsewhere;
+    // its bytes are never copied into the repository.
+    let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") else {
+        eprintln!("skipped: /System/Library/Fonts/SFNS.ttf is not installed");
+        return;
+    };
+    let family = nsh_core::font_family(&bytes).expect("the system font names a family");
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(&bytes).expect("the face registers");
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    // 300 and 500 are both under the weight where Skia emboldens a face itself, so only the wght axis differs.
+    let at_weight = |weight: u16| paint_with(&registry, &text_list(&engine, 1, Some(&family), weight, false));
+    assert_ne!(at_weight(300), at_weight(500), "weights 300 and 500 are different outlines of the variable font");
+}
+
+#[test]
+fn a_backdrop_filter_in_a_translucent_group_samples_only_the_group() {
+    // An opacity below 1 makes the group the backdrop root (filter-effects-2): its blur sees what is drawn
+    // inside the group, which is nothing here, so the red | blue page behind shows unchanged. Sampling the page
+    // instead would blur its seam into the group.
+    let seam_page = |group: bool| {
+        let mut list = plain(Rgba::BLACK, 100.0);
+        list.push(solid_rect(0.0, 0.0, 50.0, 100.0, Rgba::new(255, 0, 0, 255)));
+        list.push(solid_rect(50.0, 0.0, 50.0, 100.0, Rgba::new(0, 0, 255, 255)));
+        if group {
+            list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
+            list.push(DisplayItem::Save);
+            list.push(DisplayItem::ClipRect(Rect::new(0.0, 0.0, 100.0, 100.0)));
+            list.push(DisplayItem::BackdropFilter { filters: vec![LayerFilter::Blur { sigma: 4.0 }], alpha: 1.0 });
+            list.push(DisplayItem::Restore);
+            list.push(DisplayItem::Restore);
+        }
+        paint_any(&list)
+    };
+    assert_eq!(seam_page(true), seam_page(false), "the group's backdrop is its own, empty, layer");
+    assert_eq!(pixel_at(&seam_page(true), 100, 49, 50), [255, 0, 0, 255], "the seam is not blurred");
+}
+
+#[test]
+fn a_registered_variable_font_leaves_inter_text_unchanged() {
+    // Inter is the first family of this text, so the variable font must not change how it is laid out or drawn.
+    let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") else {
+        eprintln!("skipped: /System/Library/Fonts/SFNS.ttf is not installed");
+        return;
+    };
+    let plain_registry = Arc::new(FontRegistry::new(false));
+    let plain = text_list(&SkiaTextEngine::new(), 0, None, 400, false);
+    let with_registry = Arc::new(FontRegistry::new(false));
+    with_registry.register(&bytes).expect("the face registers");
+    let with_engine = SkiaTextEngine::with_fonts(with_registry.clone());
+    let with = text_list(&with_engine, 1, None, 400, false);
+    assert_eq!(paint_with(&plain_registry, &plain), paint_with(&with_registry, &with));
+}
+
+/// The pixels of a 100 x 100 list: a linear gradient from x = 0 to x = 100 over black.
+fn linear_across(stops: Vec<GradientStop>) -> Vec<u8> {
+    let mut list = plain(Rgba::BLACK, 100.0);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        paint: Paint::Linear(LinearGradient {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(100.0, 0.0),
+            stops,
+            repeat: None,
+        }),
+    });
+    paint_any(&list)
+}
+
+#[test]
+fn a_css_gradient_interpolates_premultiplied() {
+    // Red to transparent over white: premultiplied, the middle is half red over white, which is (255, 128, 128).
+    let mut list = plain(Rgba::WHITE, 100.0);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        paint: Paint::Linear(LinearGradient {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(100.0, 0.0),
+            stops: vec![GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)), GradientStop::new(1.0, Rgba::TRANSPARENT)],
+            repeat: None,
+        }),
+    });
+    assert_near(pixel_at(&paint_any(&list), 100, 50, 50), [255, 128, 128, 255], 3);
+}
+
+#[test]
+fn a_gradient_with_every_stop_below_zero_shows_its_last_color() {
+    let frame = linear_across(vec![
+        GradientStop::new(-0.5, Rgba::new(255, 0, 0, 255)),
+        GradientStop::new(-0.2, Rgba::new(0, 0, 255, 255)),
+    ]);
+    assert_near(pixel_at(&frame, 100, 50, 50), [0, 0, 255, 255], 3);
+}
+
+#[test]
+fn a_gradient_with_every_stop_above_one_shows_its_first_color() {
+    let frame = linear_across(vec![
+        GradientStop::new(1.2, Rgba::new(255, 0, 0, 255)),
+        GradientStop::new(1.5, Rgba::new(0, 0, 255, 255)),
+    ]);
+    assert_near(pixel_at(&frame, 100, 50, 50), [255, 0, 0, 255], 3);
+}
+
+#[test]
+fn a_gradient_with_one_stop_is_that_color_everywhere() {
+    let frame = linear_across(vec![GradientStop::new(0.5, Rgba::new(0, 255, 0, 255))]);
+    assert_near(pixel_at(&frame, 100, 10, 50), [0, 255, 0, 255], 3);
+    assert_near(pixel_at(&frame, 100, 90, 50), [0, 255, 0, 255], 3);
+}
+
+#[test]
+fn stops_at_exactly_zero_and_one_are_the_two_ends() {
+    let frame = linear_across(vec![
+        GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)),
+        GradientStop::new(1.0, Rgba::new(0, 0, 255, 255)),
+    ]);
+    assert_near(pixel_at(&frame, 100, 0, 50), [255, 0, 0, 255], 3);
+    assert_near(pixel_at(&frame, 100, 99, 50), [0, 0, 255, 255], 3);
+}
+
+#[test]
+fn a_run_after_an_attachment_keeps_its_own_color() {
+    // Red "a", a 10 x 10 attachment, then blue "b": no red may sit to the right of the blue.
+    let engine = SkiaTextEngine::new();
+    let red = ResolvedTextStyle { font_size: px(40.0), color: Color::rgba(255, 0, 0, 255), ..Default::default() };
+    let blue = ResolvedTextStyle { color: Color::rgba(0, 0, 255, 255), ..red };
+    let mut text = AttributedText::default();
+    text.push("a", red);
+    text.push_attachment(Size::new(px(10.0), px(10.0)), blue);
+    text.push("b", blue);
+    let prepared = engine.prepare(&text);
+    let layout = engine.layout(&prepared, Size::new(px(200.0), px(60.0)));
+    let mut list = DisplayList::new(ListSize::new(200.0, 60.0), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Text(TextItem {
+        origin: Point::new(0.0, 0.0),
+        size: ListSize::new(200.0, 60.0),
+        scale: 1.0,
+        layout,
+        text: Arc::new(text),
+        color: None,
+        opacity: 1.0,
+        center_y: false,
+    }));
+    let frame = paint_any(&list);
+    let columns = |is_color: fn([u8; 4]) -> bool| -> Vec<u32> {
+        (0..200).filter(|&x| (0..60).any(|y| is_color(pixel_at(&frame, 200, x, y)))).collect()
+    };
+    let reds = columns(|p| p[0] > 200 && p[2] < 60);
+    let blues = columns(|p| p[2] > 200 && p[0] < 60);
+    assert!(!reds.is_empty() && !blues.is_empty(), "both runs are drawn");
+    assert!(reds.last() < blues.first(), "red {reds:?} must stay left of blue {blues:?}");
+}
