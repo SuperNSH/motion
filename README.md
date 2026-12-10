@@ -39,6 +39,10 @@ release does not change this build until the pin is moved on purpose.
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point
 `FFMPEG` and `FFPROBE` at the binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`.
 
+On macOS, H.264, HEVC and ProRes also render without ffmpeg: `--encoder native` writes through AVFoundation, which
+drives the system's encoders, and includes AAC audio. `--encoder auto` (the default) uses it when ffmpeg is not
+installed. VP9 and Ogg/Opus audio still need ffmpeg. `inspect` needs ffprobe whichever encoder wrote the file.
+
 CI builds and renders on Linux, macOS and Windows. The Windows leg has not had a green run yet, so Windows support
 is unverified until it does.
 
@@ -58,7 +62,8 @@ are refused unless `--force`.
 | `--codec` | `h264` | `h264`, `hevc`, `prores`, `prores4444`, `vp9`. |
 | `--crf N` | codec default | Quality for x264/x265/VP9. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
-| `--hardware` | `auto` | `auto`, `software`, `videotoolbox`. |
+| `--hardware` | `auto` | ffmpeg only: `auto`, `software`, `videotoolbox`. |
+| `--encoder` | `auto` | `auto` (ffmpeg when installed, else native on macOS), `ffmpeg`, `native` (macOS: H.264, HEVC, ProRes). |
 | `--frames A-B` | whole | Render only these frames (inclusive). |
 | `--concurrency N` | `min(4, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
@@ -255,6 +260,8 @@ includes the same three features, so CI downloads Skia instead of building it.
 - PNG stills/sequences always paint; held-frame dedupe applies to video only.
 - `--crf` has no effect with VideoToolbox (`h264`/`hevc` on macOS), which encodes at a fixed bitrate (12 Mbps
   unless `--bitrate` is given). `render` prints a note when that applies; use `--hardware software` for CRF.
+- `--encoder native` has no VP9 and no Ogg/Opus audio. Its CRF maps to a quality setting that only Apple silicon
+  honours. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.
 - A `delayRender` that is never released holds the frame for up to 30 s. Ctrl-C ends that wait and the render
   stops with `ERR_MOTION_CANCELLED`.
 - H.264, HEVC, ProRes 422 and JPEG have no alpha: each frame is composited over opaque black. A transparent

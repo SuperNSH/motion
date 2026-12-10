@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{EncodeSummary, FfmpegEncoder, FfmpegProcess, Frame, MediaError};
+use crate::{EncodeSummary, Encoder, EncoderCancel, Frame, MediaError};
 
 /// The message a [`FrameSender`] reports when its writer has already stopped.
 pub const WRITER_STOPPED: &str = "the encoder writer has stopped";
@@ -34,18 +34,20 @@ impl FrameSender {
 pub struct OrderedWriter {
     sender: FrameSender,
     thread: JoinHandle<Result<EncodeSummary, MediaError>>,
-    process: FfmpegProcess,
+    cancel: EncoderCancel,
 }
 
 impl OrderedWriter {
-    pub fn new(encoder: FfmpegEncoder, capacity: usize) -> Result<Self, MediaError> {
+    /// Starts the writer thread. Accepts an ffmpeg encoder or any [`Encoder`].
+    pub fn new(encoder: impl Into<Encoder>, capacity: usize) -> Result<Self, MediaError> {
+        let encoder = encoder.into();
         let (tx, rx) = mpsc::sync_channel(capacity.max(1));
-        let process = encoder.process();
+        let cancel = encoder.cancel_handle();
         let thread = thread::Builder::new()
             .name("nsh-media-writer".into())
             .spawn(move || write_in_order(encoder, rx))
             .map_err(|error| MediaError::io("spawn the encoder writer thread", error))?;
-        Ok(Self { sender: FrameSender { tx: Arc::new(tx) }, thread, process })
+        Ok(Self { sender: FrameSender { tx: Arc::new(tx) }, thread, cancel })
     }
 
     pub fn sender(&self) -> FrameSender {
@@ -63,14 +65,14 @@ impl OrderedWriter {
     /// running `grace` later. A writer stuck in a write to a stalled ffmpeg ends that way: the
     /// killed child closes the pipe, so the write fails. Frames already queued are still written.
     pub fn abort(self, grace: Duration) -> Result<EncodeSummary, MediaError> {
-        let Self { sender, thread, process } = self;
+        let Self { sender, thread, cancel } = self;
         drop(sender);
         let started = Instant::now();
         while !thread.is_finished() && started.elapsed() < grace {
             thread::sleep(Duration::from_millis(10));
         }
         if !thread.is_finished() {
-            process.kill();
+            cancel.kill();
         }
         join(thread)
     }
@@ -83,7 +85,7 @@ fn join(thread: JoinHandle<Result<EncodeSummary, MediaError>>) -> Result<EncodeS
     }
 }
 
-fn write_in_order(mut encoder: FfmpegEncoder, rx: Receiver<(u64, Frame)>) -> Result<EncodeSummary, MediaError> {
+fn write_in_order(mut encoder: Encoder, rx: Receiver<(u64, Frame)>) -> Result<EncodeSummary, MediaError> {
     let expected = encoder.config().frames;
     let mut pending = BTreeMap::new();
     let mut next = 0u64;

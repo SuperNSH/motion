@@ -21,7 +21,7 @@ use std::{
 
 use nsh_core::{Points, Size};
 use nsh_media::{
-    AudioInput, Codec, EncoderConfig, FfmpegEncoder, FfmpegProcess, Fps, Frame, FrameSender, FrameSize, Hardware,
+    AudioInput, Backend, Codec, Encoder, EncoderCancel, EncoderConfig, Fps, Frame, FrameSender, FrameSize, Hardware,
     ImageSequence, OrderedWriter, PixelFormat, WRITER_STOPPED, flatten_over_black, write_jpeg,
 };
 use nsh_render::{FontRegistry, Painter, SkiaTextEngine};
@@ -171,6 +171,8 @@ pub struct RenderJob {
     /// Video bitrate in bits per second; wins over `crf`.
     pub bitrate: Option<u64>,
     pub hardware: Hardware,
+    /// The video encoder: ffmpeg, or the native AVFoundation encoder on macOS.
+    pub backend: Backend,
     /// Render only these frames; `None` renders the whole composition.
     pub frames: Option<FrameRange>,
     /// Painter threads; `None` uses `min(4, cores)`.
@@ -201,6 +203,7 @@ impl RenderJob {
             crf: None,
             bitrate: None,
             hardware: Hardware::Auto,
+            backend: Backend::Auto,
             frames: None,
             concurrency: None,
             scale: 1.0,
@@ -356,6 +359,7 @@ pub struct FramesSummary {
 /// Renders a composition to a video file. The callback runs on the calling
 /// thread, once per stepped or written frame.
 pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<RenderSummary, Error> {
+    check_job(job)?;
     let started = Instant::now();
     let config = RunConfig {
         entry: job.entry.clone(),
@@ -374,6 +378,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
             crf: job.crf,
             bitrate: job.bitrate,
             hardware: job.hardware,
+            backend: job.backend,
         },
     };
     let (outcome, painted, deduped) = spawn(config, progress)?;
@@ -460,7 +465,7 @@ struct RunConfig {
 
 #[derive(Clone, Debug)]
 enum Mode {
-    Video { output: PathBuf, codec: Codec, crf: Option<u8>, bitrate: Option<u64>, hardware: Hardware },
+    Video { output: PathBuf, codec: Codec, crf: Option<u8>, bitrate: Option<u64>, hardware: Hardware, backend: Backend },
     Sequence { dir: PathBuf, format: ImageFormat },
     Still { path: PathBuf, format: ImageFormat },
 }
@@ -474,8 +479,8 @@ struct RunOutcome {
 
 #[derive(Debug)]
 enum Event {
-    /// The encoder's kill handle, sent once ffmpeg has started.
-    Ffmpeg(FfmpegProcess),
+    /// The encoder's cancel handle, sent once the encoder has started.
+    Encoder(EncoderCancel),
     Stepped {
         frame: u32,
         total: u32,
@@ -574,6 +579,17 @@ impl Sink {
     }
 }
 
+/// Refuses options that the chosen encoder cannot honour, before the engine starts.
+fn check_job(job: &RenderJob) -> Result<(), Error> {
+    nsh_media::check_backend(job.backend, job.codec).map_err(Error::Media)?;
+    if job.backend == Backend::Native && job.hardware != Hardware::Auto {
+        return Err(Error::invalid(
+            "--hardware selects the ffmpeg encoder's VideoToolbox or software path; drop it with --encoder native",
+        ));
+    }
+    Ok(())
+}
+
 fn spawn(
     config: RunConfig,
     mut progress: impl FnMut(Progress) + Send + 'static,
@@ -589,8 +605,8 @@ fn spawn(
     let mut state = Progress::default();
     let mut hashes: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
     // The caller is the one thread that is free while a stalled pipeline holds the others, so it runs
-    // the cancel clock: CANCEL_GRACE after a cancel it kills ffmpeg, which ends a write blocked on it.
-    let mut ffmpeg: Option<FfmpegProcess> = None;
+    // the cancel clock: CANCEL_GRACE after a cancel it kills the encoder, which ends a write blocked on it.
+    let mut encoder: Option<EncoderCancel> = None;
     let mut cancelled_at: Option<Instant> = None;
     loop {
         let event = match received.recv_timeout(CANCEL_POLL) {
@@ -600,7 +616,7 @@ fn spawn(
         };
         let mut changed = false;
         match event {
-            Some(Event::Ffmpeg(process)) => ffmpeg = Some(process),
+            Some(Event::Encoder(cancel)) => encoder = Some(cancel),
             Some(Event::Stepped { frame, total }) => {
                 state.frame = frame;
                 state.total = total;
@@ -627,9 +643,9 @@ fn spawn(
             cancelled_at = Some(Instant::now());
         }
         if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_GRACE)
-            && let Some(process) = ffmpeg.take()
+            && let Some(cancel) = encoder.take()
         {
-            process.kill();
+            cancel.kill();
         }
     }
 
@@ -708,7 +724,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     let mut pump = None;
     let mut partial: Option<PartialVideo> = None;
     let sink = match &config.mode {
-        Mode::Video { output, codec, crf, bitrate, hardware } => {
+        Mode::Video { output, codec, crf, bitrate, hardware, backend } => {
             let fps = fps_from_f64(meta.fps)?;
             check_output(output)?;
             // Reserved before the encoder is configured, so any later failure removes the reserved file.
@@ -726,14 +742,15 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             if *codec == Codec::Vp9 && alpha_background {
                 encoder.pix_fmt = Some(PixelFormat::Yuva420p);
             }
+            encoder.backend = *backend;
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
             encoder.audio = audio_inputs(&audio, bundle.asset_root(), range_start_s, range_duration_s)?;
             encoder.validate().map_err(Error::Media)?;
-            let spawned = FfmpegEncoder::spawn(encoder)?;
-            // ffmpeg has started on the partial file: a second Ctrl-C may now remove it.
+            let spawned = Encoder::spawn(encoder)?;
+            // The encoder has started on the partial file: a second Ctrl-C may now remove it.
             config.cancel.open_partial(temp);
-            let _ = events.send(Event::Ffmpeg(spawned.process()));
+            let _ = events.send(Event::Encoder(spawned.cancel_handle()));
             let writer = OrderedWriter::new(spawned, 4)?;
             let (job_sender, jobs) = mpsc::sync_channel(concurrency * 2);
             let pump_events = events.clone();

@@ -12,6 +12,7 @@ pub mod code {
     pub const WRITER: &str = "ERR_MEDIA_WRITER";
     pub const PNG: &str = "ERR_MEDIA_PNG";
     pub const JPEG: &str = "ERR_MEDIA_JPEG";
+    pub const NATIVE: &str = "ERR_MEDIA_NATIVE";
 }
 
 /// Everything that can go wrong while writing stills, encoding video or probing a file.
@@ -27,6 +28,7 @@ pub enum MediaError {
     Writer(String),
     Png(png::EncodingError),
     Jpeg(jpeg_encoder::EncodingError),
+    Native { message: String },
 }
 
 impl MediaError {
@@ -43,16 +45,12 @@ impl MediaError {
             Self::Writer(_) => code::WRITER,
             Self::Png(_) => code::PNG,
             Self::Jpeg(_) => code::JPEG,
+            Self::Native { .. } => code::NATIVE,
         }
     }
 
     pub(crate) fn ffmpeg_not_found(binary: &str) -> Self {
-        Self::FfmpegNotFound {
-            binary: binary.to_string(),
-            hint: "install ffmpeg (macOS: brew install ffmpeg; Debian/Ubuntu: sudo apt-get install ffmpeg) \
-                   or set FFMPEG to the binary path"
-                .to_string(),
-        }
+        Self::FfmpegNotFound { binary: binary.to_string(), hint: ffmpeg_hint() }
     }
 
     pub(crate) fn ffprobe_not_found(binary: &str) -> Self {
@@ -75,6 +73,17 @@ impl MediaError {
 
     pub(crate) fn io(context: impl Into<String>, source: std::io::Error) -> Self {
         Self::Io { context: context.into(), source }
+    }
+}
+
+/// The hint for a missing ffmpeg. It names the native encoder only on macOS, where it exists.
+fn ffmpeg_hint() -> String {
+    let base = "install ffmpeg (macOS: brew install ffmpeg; Debian/Ubuntu: sudo apt-get install ffmpeg) \
+                or set FFMPEG to the binary path";
+    if cfg!(target_os = "macos") {
+        format!("{base}; H.264, HEVC and ProRes also encode without ffmpeg with --encoder native")
+    } else {
+        base.to_string()
     }
 }
 
@@ -105,6 +114,7 @@ impl fmt::Display for MediaError {
             Self::Writer(message) => write!(f, "{code}: {message}"),
             Self::Png(error) => write!(f, "{code}: {error}"),
             Self::Jpeg(error) => write!(f, "{code}: {error}"),
+            Self::Native { message } => write!(f, "{code}: {message}"),
         }
     }
 }
