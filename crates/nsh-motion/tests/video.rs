@@ -524,13 +524,14 @@ fn a_render_cancelled_in_a_long_video_ends_within_five_seconds_and_leaves_no_dec
 /// shows the clip's colour, not an empty box.
 #[test]
 fn a_transition_over_a_clip_starts_from_the_clip_picture() {
-    if !have_ffmpeg() {
+    let gpu = nsh_render::Gpu::lazy().available() || std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|v| !v.is_empty());
+    if !have_ffmpeg() || !gpu {
         return;
     }
     let dir = scratch("transition");
     lossless_clip(dir.path(), "clip.mov", 30, 30);
-    let source = r#"import { mount, ShaderTransition, Video } from "nsh";
-import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+    let source = r#"import { mount, ShaderTransition } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame, Video } from "nsh-motion";
 import clip from "./clip.mov";
 
 const CROSSFADE = `fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv), nsh.progress); }`;
