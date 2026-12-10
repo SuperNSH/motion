@@ -285,6 +285,9 @@ includes the same three features, so CI downloads Skia instead of building it.
   Windows or Linux. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
   (12 Mbit/s at CRF 18, halved for every 6 steps higher). On Linux x264, x265 and VP9 take the CRF, and hardware encoders
   use a default bit rate. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.
+- The native encoder (macOS) fails with `ERR_MEDIA_NATIVE` when neither input accepts data for 120 s, which a loaded
+  machine or a slow disk can reach with 8K or ProRes. A cancel during its final write waits up to 3 s for AVFoundation,
+  then returns; the output is removed when AVFoundation finishes.
 - A `delayRender` that is never released holds the frame for up to 30 s. Ctrl-C ends that wait and the render
   stops with `ERR_MOTION_CANCELLED`.
 - H.264, HEVC, ProRes 422 and JPEG have no alpha: each frame is composited over opaque black. A transparent
@@ -299,3 +302,8 @@ includes the same three features, so CI downloads Skia instead of building it.
 - Attachments inside text are not painted. Not painted (nsh-scene counts them): glass and native
   backdrop materials, `mixBlendMode: plus-darker`, and `borderCurve: "continuous"` on borders, box shadows
   and image clips (circular there).
+- Native content is not painted: `<WebView>`, `<Video>`, registered native components, GPU views and
+  shaders. `render` prints one note naming what it left out when a video has any.
+- Scroll views paint at their offset, clipped to their box, with no scroll bars or pull-to-refresh spinner.
+  An animated `scrollTo` eases out over 300 ms, as NSH's scroll does. Text inputs paint their text, placeholder and bullets
+  with no caret or selection.

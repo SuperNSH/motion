@@ -7,7 +7,7 @@ use crate::apple::{AppleCancel, AppleEncoder};
 use crate::gstreamer::GStreamerEncoder;
 #[cfg(target_os = "windows")]
 use crate::windows::WindowsEncoder;
-use crate::{Codec, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Frame, MediaError};
+use crate::{Codec, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Frame, Hardware, MediaError};
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -51,7 +51,13 @@ impl Encoder {
                 match FfmpegEncoder::spawn(config) {
                     Ok(encoder) => Ok(Self::Ffmpeg(encoder)),
                     Err(MediaError::FfmpegNotFound { .. }) if native_supported && ffmpeg_path_unset() => {
-                        native(fallback)
+                        if fallback.hardware == Hardware::Auto {
+                            native(fallback)
+                        } else {
+                            Err(MediaError::invalid_config(
+                                "--hardware needs ffmpeg, which is not installed; install ffmpeg, or drop --hardware to use the native encoder",
+                            ))
+                        }
                     }
                     Err(error) => Err(error),
                 }

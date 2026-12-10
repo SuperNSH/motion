@@ -1028,3 +1028,106 @@ fn the_preview_window_shows_the_scene_and_its_controls() {
         assert!(shown.iter().any(|item| item == text), "{text}: {shown:?}");
     }
 }
+
+const PLAIN_CONFIG: &str = "{\n  \"nsh\": \">=0.9.0\"\n}\n";
+
+/// The bytes of `text` as UTF-16LE, with the byte order mark Windows editors write.
+fn utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(text.encode_utf16().flat_map(|unit| unit.to_le_bytes()));
+    bytes
+}
+
+/// Checks that `nsh.json` in `dir` was written back as plain UTF-8 with the preview aliases.
+fn assert_plain_config_with_aliases(dir: &Path) {
+    let text = std::fs::read_to_string(dir.join("nsh.json")).expect("plain UTF-8, no byte order mark");
+    assert!(!text.starts_with('\u{feff}'), "{text:?}");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(value["nsh"], ">=0.9.0");
+    assert_eq!(value["resolve"]["alias"]["nsh-motion"], "./.nsh-motion/nsh-motion/index.tsx");
+    assert_eq!(value["resolve"]["alias"]["nsh-motion/player"], "./.nsh-motion/nsh-motion/player.tsx");
+}
+
+#[test]
+fn a_bom_config_gains_the_aliases_and_is_written_as_plain_utf8() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(PLAIN_CONFIG.as_bytes());
+    std::fs::write(dir.path().join("nsh.json"), bytes).unwrap();
+    let prepared = nsh_motion::preview::prepare(&entry).expect("prepares");
+    assert!(prepared.notice.is_some());
+    assert_plain_config_with_aliases(dir.path());
+}
+
+#[test]
+fn a_utf16_config_gains_the_aliases_and_is_written_as_plain_utf8() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    std::fs::write(dir.path().join("nsh.json"), utf16le_with_bom(PLAIN_CONFIG)).unwrap();
+    let prepared = nsh_motion::preview::prepare(&entry).expect("prepares");
+    assert!(prepared.notice.is_some());
+    assert_plain_config_with_aliases(dir.path());
+}
+
+#[test]
+fn a_render_reads_a_bom_config() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(PLAIN_CONFIG.as_bytes());
+    std::fs::write(dir.path().join("nsh.json"), bytes).unwrap();
+    let bundle = compile(&entry).expect("a render reads the BOM config");
+    assert!(bundle.code().contains("preview scene"));
+}
+
+#[test]
+fn the_preview_directory_ignores_itself_in_git() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    nsh_motion::preview::prepare(&entry).expect("prepares");
+    let ignore = std::fs::read_to_string(dir.path().join(".nsh-motion").join(".gitignore")).expect("the ignore file");
+    assert_eq!(ignore, "*\n");
+}
+
+#[test]
+fn an_ignore_file_the_user_wrote_is_kept() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    std::fs::create_dir_all(dir.path().join(".nsh-motion")).unwrap();
+    std::fs::write(dir.path().join(".nsh-motion").join(".gitignore"), "custom\n").unwrap();
+    nsh_motion::preview::prepare(&entry).expect("prepares");
+    let ignore = std::fs::read_to_string(dir.path().join(".nsh-motion").join(".gitignore")).unwrap();
+    assert_eq!(ignore, "custom\n");
+}
+
+#[test]
+fn the_config_is_replaced_without_a_temporary_file_left_behind() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    std::fs::write(dir.path().join("nsh.json"), PLAIN_CONFIG).unwrap();
+    nsh_motion::preview::prepare(&entry).expect("prepares");
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|item| item.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert_plain_config_with_aliases(dir.path());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_config_that_is_a_symlink_is_edited_where_it_points() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    std::fs::write(dir.path().join("real.json"), PLAIN_CONFIG).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("real.json"), dir.path().join("nsh.json")).unwrap();
+    nsh_motion::preview::prepare(&entry).expect("prepares");
+    assert!(std::fs::symlink_metadata(dir.path().join("nsh.json")).unwrap().file_type().is_symlink());
+    assert_plain_config_with_aliases(dir.path());
+}
+
+#[test]
+fn an_invalid_config_is_named_and_left_as_it_was() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    let broken = "{ \"nsh\": ";
+    std::fs::write(dir.path().join("nsh.json"), broken).unwrap();
+    let message = nsh_motion::preview::prepare(&entry).expect_err("invalid JSON").to_string();
+    assert!(message.contains("nsh.json") && message.contains("not valid JSON"), "{message}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("nsh.json")).unwrap(), broken);
+    assert!(!dir.path().join(".nsh-motion").exists());
+}

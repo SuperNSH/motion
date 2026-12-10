@@ -49,6 +49,7 @@ fn text_item(origin: Point) -> TextItem {
         text: Arc::new(text),
         color: None,
         opacity: 1.0,
+        center_y: false,
     }
 }
 
@@ -97,6 +98,7 @@ fn text_item_in(content: &str, font_size: f32, layout: Layout, width: f32, heigh
         text: Arc::new(text),
         color: None,
         opacity: 1.0,
+        center_y: false,
     }
 }
 
@@ -614,6 +616,7 @@ fn nested_text_background_is_painted_behind_the_glyphs() {
         text: Arc::new(text),
         color: None,
         opacity: 1.0,
+        center_y: false,
     };
     let mut list = DisplayList::new(ListSize::new(220.0, 90.0), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Text(item));
@@ -1326,6 +1329,7 @@ fn text_list(engine: &SkiaTextEngine, version: u32, family: Option<&str>, weight
     let mut list = DisplayList::new(ListSize::new(320.0, 100.0), 1.0, Rgba::BLACK);
     list.set_fonts(version);
     list.push(DisplayItem::Text(TextItem {
+        center_y: false,
         origin: Point::new(10.0, 10.0),
         size: ListSize::new(300.0, 80.0),
         scale: 1.0,
@@ -1452,4 +1456,29 @@ fn a_frame_paints_with_the_fonts_registered_before_it() {
     assert_eq!(frames[1], paint_with(&registry, &v0), "a frame built before the registrations paints as it did");
     assert_eq!(frames[3], frames[0]);
     assert_eq!(frames[4], frames[1]);
+}
+
+#[test]
+fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
+    let mut bold_as_regular = include_bytes!("../fonts/Inter-Bold.ttf").to_vec();
+    // The same edit as the text engine test: OS/2 weight class 400, head bold bit cleared.
+    let tables = u16::from_be_bytes([bold_as_regular[4], bold_as_regular[5]]) as usize;
+    let table = |tag: &[u8; 4]| {
+        (0..tables)
+            .map(|index| 12 + index * 16)
+            .find(|&record| &bold_as_regular[record..record + 4] == tag)
+            .map(|record| u32::from_be_bytes(bold_as_regular[record + 8..record + 12].try_into().unwrap()) as usize)
+            .expect("the table is present")
+    };
+    let (os2, head) = (table(b"OS/2"), table(b"head"));
+    bold_as_regular[os2 + 4..os2 + 6].copy_from_slice(&400u16.to_be_bytes());
+    let style = u16::from_be_bytes([bold_as_regular[head + 44], bold_as_regular[head + 45]]) & !1;
+    bold_as_regular[head + 44..head + 46].copy_from_slice(&style.to_be_bytes());
+
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(&bold_as_regular).expect("the face registers");
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let registered = text_list(&engine, 1, Some("Inter"), 400, false);
+    let bold = text_list(&engine, 1, Some("Inter"), 700, false);
+    assert_eq!(paint_with(&registry, &registered), paint_with(&registry, &bold));
 }

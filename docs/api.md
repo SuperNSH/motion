@@ -274,6 +274,9 @@ composition registers. System fonts are not used unless the render asks for them
   warned about only when no other name in the list resolves.
 - Variable fonts draw their default instance; the requested weight does not set their axes.
 - A TrueType collection registers its first font only.
+- A registered face of a bundled family, such as Inter, comes before the bundled faces: at the same weight
+  and slant it replaces the bundled face. Two registered faces with the same family, weight and slant:
+  the first registered one wins.
 - Engine and painters follow one rule: a frame draws with exactly the fonts registered before it, so a
   frame before a registration keeps the fallback it had.
 - `--system-fonts` on `render`, `still` and `frames` adds the installed system fonts after the
@@ -320,7 +323,8 @@ let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progre
   `concurrency`, `scale`, `props`, `frame_hashes`, `motion_blur` (`None` uses the composition's setting).
 - `ImageFormat` (`Png` or `Jpeg { quality }`) on `StillJob::format` and `FramesJob::format`; `MotionBlur` (`samples`,
   `shutter_angle`) with `MotionBlur::new` for the bounds.
-- `RenderSummary`: `frames`, `painted`, `deduped`, `elapsed`, `fps`, `output`.
+- `RenderSummary`: `frames`, `painted`, `deduped`, `elapsed`, `fps`, `output`, `left_out` (native content and
+  style effects the video does not draw, with how often).
 - `StillJob` / `render_still`, `FramesJob` / `render_frames`, `compositions`.
 - `Driver` and `compile` are the lower-level pieces: one `LocalEngine` on a manual clock, stepped
   in order, returning the mount batches each frame. `Driver::set_props` overrides the composition's

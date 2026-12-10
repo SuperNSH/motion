@@ -232,6 +232,8 @@ pub struct RenderSummary {
     /// Frames per second of wall time, not the composition's frame rate.
     pub fps: f64,
     pub output: PathBuf,
+    /// Native pieces and style effects the video does not draw, with how often: empty when it draws them all.
+    pub left_out: Vec<(String, u64)>,
 }
 
 /// Frame-stepping and painting progress, delivered on the caller's thread.
@@ -394,6 +396,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         elapsed,
         fps: f64::from(outcome.frames) / elapsed.as_secs_f64().max(f64::EPSILON),
         output: outcome.output,
+        left_out: outcome.left_out,
     })
 }
 
@@ -479,6 +482,56 @@ struct RunOutcome {
     frames: u32,
     width: u32,
     height: u32,
+    left_out: Vec<(String, u64)>,
+}
+
+/// The kinds a video can leave out, in the order they are named: native pieces, navigation headers and style
+/// effects it cannot express.
+const LEFT_OUT: [&str; 8] = [
+    "Component",
+    "ComponentProps",
+    "NativeProps",
+    "GpuView",
+    "Shader",
+    "ShaderTransition",
+    "Navigation header",
+    "unsupported style effects",
+];
+
+/// What a render left out, by kind, for the kinds it left views out of; `views` counts the distinct
+/// views of a kind.
+fn left_out(views: impl Fn(&str) -> usize) -> Vec<(String, u64)> {
+    LEFT_OUT
+        .iter()
+        .filter_map(|kind| {
+            let count = views(kind);
+            (count > 0).then(|| ((*kind).to_owned(), count as u64))
+        })
+        .collect()
+}
+
+/// How many settle rounds one sub-frame spends on scroll reports: each round lets the engine answer the one
+/// before, mounting the cells the offsets show.
+const MAX_SCROLL_ROUNDS: usize = 4;
+
+/// Reports the scroll offsets this sub-frame changed, and settles the engine at the same time, so the list the
+/// sub-frame paints already holds the cells its offsets show. A sub-frame without scroll changes costs nothing.
+fn report_scrolls(driver: &mut Driver<SkiaTextEngine>, scene: &mut Scene, time: f64) -> Result<(), Error> {
+    for _ in 0..MAX_SCROLL_ROUNDS {
+        let events = scene.take_scroll_events();
+        if events.is_empty() {
+            break;
+        }
+        for event in events {
+            driver.report_scroll(event.id, event.offset, event.applied);
+        }
+        for batch in driver.settle_batches()? {
+            scene.apply(&batch);
+        }
+        let finished = scene.tick(time);
+        driver.report_finished(finished)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -841,6 +894,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 }
                 let finished = scene.tick(output.time);
                 driver.report_finished(finished)?;
+                report_scrolls(&mut driver, &mut scene, output.time)?;
                 if frame < range.start {
                     continue;
                 }
@@ -921,7 +975,13 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             )
         })?;
     }
-    Ok(RunOutcome { output, frames: range.count(), width, height })
+    Ok(RunOutcome {
+        output,
+        frames: range.count(),
+        width,
+        height,
+        left_out: left_out(|kind| scene.stats().views_left_out(kind)),
+    })
 }
 
 fn paint(
@@ -1513,5 +1573,21 @@ mod tests {
         for level in 0..=255usize {
             assert_eq!(usize::from(LINEAR_TO_SRGB[usize::from(SRGB_TO_LINEAR[level])]), level);
         }
+    }
+
+    #[test]
+    fn a_render_that_leaves_nothing_out_names_nothing() {
+        assert!(left_out(|_| 0).is_empty());
+    }
+
+    #[test]
+    fn what_a_render_leaves_out_is_named_in_the_fixed_order() {
+        let out = left_out(|kind| match kind {
+            "Shader" => 2,
+            "Component" => 1,
+            "Navigation header" => 0,
+            _ => 0,
+        });
+        assert_eq!(out, vec![("Component".to_owned(), 1), ("Shader".to_owned(), 2)]);
     }
 }
