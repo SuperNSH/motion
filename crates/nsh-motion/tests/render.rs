@@ -10,7 +10,9 @@ use std::{
 
 use std::time::{Duration, Instant};
 
-use nsh_media::{Backend, Codec, ffmpeg_binary, probe};
+#[cfg(target_os = "macos")]
+use nsh_media::Backend;
+use nsh_media::{Codec, ffmpeg_binary, probe};
 use nsh_motion::{
     FrameRange, FramesJob, ImageFormat, MotionBlur, RenderJob, StillJob, render, render_frames, render_still, scaffold,
 };

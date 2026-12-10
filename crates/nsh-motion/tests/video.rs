@@ -6,12 +6,15 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+};
+#[cfg(unix)]
+use std::{
     thread,
     time::{Duration, Instant},
 };
 
 use nsh_media::{Hardware, ffmpeg_binary, probe};
-use nsh_motion::{Cancel, FrameRange, FramesJob, MotionBlur, RenderJob, render, render_frames};
+use nsh_motion::{FrameRange, FramesJob, MotionBlur, RenderJob, render, render_frames};
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 48;
@@ -504,7 +507,7 @@ fn a_render_cancelled_in_a_long_video_ends_within_two_seconds_and_leaves_no_deco
     let entry = entry(dir.path(), &name, 30, 3000, &plain_video(""));
     let mut job = RenderJob::new(&entry, dir.path().join("out.mov"));
     job.hardware = Hardware::Software;
-    let cancel: Cancel = job.cancel.clone();
+    let cancel = job.cancel.clone();
     let worker = thread::spawn(move || render(&job, |_| {}));
     thread::sleep(Duration::from_millis(800));
     let cancelled_at = Instant::now();
