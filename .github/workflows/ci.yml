@@ -74,6 +74,15 @@ jobs:
       - name: Install ffmpeg and LLVM (Windows)
         if: runner.os == 'Windows'
         run: choco install -y ffmpeg llvm --no-progress
+      # The native Windows encoder loads Media Foundation by name; this log shows whether the runner has it.
+      - name: Report Media Foundation (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($dll in 'mfplat.dll', 'mfreadwrite.dll') {
+            $path = Join-Path $env:SystemRoot "System32\$dll"
+            if (Test-Path $path) { "$dll present" } else { "$dll MISSING" }
+          }
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace

@@ -63,10 +63,7 @@ fn read_moov(file: &mut File) -> Option<Vec<u8>> {
 }
 
 fn audio_edit_in_moov(moov: &[u8]) -> Option<AudioEdit> {
-    boxes(moov)
-        .into_iter()
-        .filter(|(kind, _)| kind == b"trak")
-        .find_map(|(_, trak)| audio_trak_edit(trak))
+    boxes(moov).into_iter().filter(|(kind, _)| kind == b"trak").find_map(|(_, trak)| audio_trak_edit(trak))
 }
 
 /// The edit of one track, when it is an audio track (its handler is `soun`).
@@ -83,9 +80,8 @@ fn audio_trak_edit(trak: &[u8]) -> Option<AudioEdit> {
         1 => be_u32(mdhd, 20)?,
         _ => be_u32(mdhd, 12)?,
     };
-    let media_time = body_of(&trak_boxes, b"edts")
-        .and_then(|edts| body_of(&boxes(edts), b"elst"))
-        .and_then(first_media_time);
+    let media_time =
+        body_of(&trak_boxes, b"edts").and_then(|edts| body_of(&boxes(edts), b"elst")).and_then(first_media_time);
     Some(AudioEdit { media_time, timescale })
 }
 

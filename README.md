@@ -44,7 +44,8 @@ AVFoundation (H.264, HEVC and ProRes). On Windows it is Media Foundation (H.264 
 GStreamer through `gst-launch-1.0` (H.264 and HEVC in MP4; VP9 in WebM with Opus audio); it needs
 `gstreamer1.0-tools`, `-plugins-good`, `-plugins-bad`, `-plugins-ugly` and `gstreamer1.0-libav`. On Windows and Linux the
 audio is decoded and mixed in Rust at 48 kHz. `--encoder auto` (the default) uses the native encoder when ffmpeg is not
-installed. Opus audio clips need ffmpeg everywhere, and Ogg clips need it on macOS. `inspect` needs ffprobe whichever encoder wrote the file.
+installed. Opus audio clips need ffmpeg everywhere, and on macOS Ogg clips do too. Windows and Linux read Ogg Vorbis.
+The Windows and Linux native encoders have not yet been run on real machines; CI is their first run. `inspect` needs ffprobe whichever encoder wrote the file.
 
 CI builds and renders on Linux, macOS and Windows. The Windows leg has not had a green run yet, so Windows support
 is unverified until it does.
@@ -281,8 +282,7 @@ includes the same three features, so CI downloads Skia instead of building it.
 - PNG stills/sequences always paint; held-frame dedupe applies to video only.
 - `--crf` has no effect with VideoToolbox (`h264`/`hevc` on macOS), which encodes at a fixed bitrate (12 Mbps
   unless `--bitrate` is given). `render` prints a note when that applies; use `--hardware software` for CRF.
-- `--encoder native` has no VP9 on macOS or Windows, no ProRes outside macOS, and no Opus or Ogg audio clips on
-  Windows or Linux. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
+- `--encoder native` has no VP9 on macOS or Windows, no ProRes outside macOS, and no Opus audio clips on any platform. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
   (12 Mbit/s at CRF 18, halved for every 6 steps higher). On Linux x264, x265 and VP9 take the CRF, and hardware encoders
   use a default bit rate. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.
 - The native encoder (macOS) fails with `ERR_MEDIA_NATIVE` when neither input accepts data for 120 s, which a loaded

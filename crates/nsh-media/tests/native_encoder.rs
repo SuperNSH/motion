@@ -1,6 +1,5 @@
-//! Native encoder tests for the platform's own encoder: AVFoundation on macOS, Media Foundation on Windows and
-//! GStreamer on Linux. Each test skips with a note when ffmpeg or ffprobe is missing or the encoder cannot write the
-//! codec here, and runs under a watchdog.
+//! Native encoder tests for AVFoundation, Media Foundation and GStreamer. Each test skips with a printed reason
+//! when the tools or the codec are missing, and runs under a watchdog.
 
 mod common;
 
@@ -62,19 +61,21 @@ fn first_frame_colours_survive_the_round_trip() {
             ("white", [255, 255, 255, 255]),
             ("grey", [128, 128, 128, 255]),
         ];
-        for (name, rgba) in colours {
-            let output = dir.path().join(format!("{name}.mp4"));
-            let config = native_config(&output, size, Fps::new(30, 1), 1, Codec::H264);
-            encode(config, [Frame::filled(size, rgba)]).unwrap();
-            let pixels = first_frame_rgba(&output, size);
-            let centre = (32 * 64 + 32) * 4;
-            for channel in 0..3 {
-                let got = pixels[centre + channel];
-                assert!(
-                    got.abs_diff(rgba[channel]) <= 4,
-                    "{name}: channel {channel} is {got}, expected {}",
-                    rgba[channel]
-                );
+        for codec in [Codec::H264, Codec::Hevc] {
+            for (name, rgba) in colours {
+                let output = dir.path().join(format!("{name}-{codec}.mp4"));
+                let config = native_config(&output, size, Fps::new(30, 1), 1, codec);
+                encode(config, [Frame::filled(size, rgba)]).unwrap();
+                let pixels = first_frame_rgba(&output, size);
+                let centre = (32 * 64 + 32) * 4;
+                for channel in 0..3 {
+                    let got = pixels[centre + channel];
+                    assert!(
+                        got.abs_diff(rgba[channel]) <= 4,
+                        "{codec} {name}: channel {channel} is {got}, expected {}",
+                        rgba[channel]
+                    );
+                }
             }
         }
     });
@@ -332,5 +333,33 @@ fn codecs_the_platform_cannot_take_are_refused_before_a_file_is_made() {
             }
             assert!(!output.exists(), "{codec} left a file behind");
         }
+    });
+}
+
+/// Twenty seconds of 640x360 at 30 fps with two clips that overlap: the audio and the video are written together, so
+/// neither stream may stall the other or lose its timing.
+#[test]
+fn a_long_video_with_overlapping_audio_is_interleaved() {
+    if !can_run("a_long_video_with_overlapping_audio_is_interleaved", Codec::H264) {
+        return;
+    }
+    watchdog(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first.wav"), dir.path().join("second.wav"));
+        sine_wav(&first, 440, 15);
+        sine_wav(&second, 880, 10);
+        let size = FrameSize::new(640, 360);
+        let output = dir.path().join("long.mp4");
+        let mut config = native_config(&output, size, Fps::new(30, 1), 600, Codec::H264);
+        config.audio = vec![audio_clip(&first, 0.0, 1.0), audio_clip(&second, 5.0, 0.5)];
+        let summary = encode(config, (0..600).map(|index| gradient(size, index))).unwrap();
+        assert_eq!(summary.frames, 600);
+        let info = probe(&output).unwrap();
+        assert!(info.has_audio);
+        assert_eq!(info.frames, 600);
+        assert!((info.duration - 20.0).abs() < 0.1, "video duration {}", info.duration);
+        // The first clip runs 15 s, the second from 5 s to 15 s: the mix ends at 15 s.
+        let audio = audio_duration(&output);
+        assert!((audio - 15.0).abs() < 0.2, "audio duration {audio}");
     });
 }

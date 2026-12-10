@@ -1,7 +1,5 @@
-//! The audio mixer for the native Windows and Linux encoders. Each clip is decoded with symphonia, resampled to
-//! 48 kHz, downmixed to stereo and summed at its volume, then clamped to -1..1. The levels match ffmpeg's
-//! `aformat=channel_layouts=stereo` followed by `amix normalize=0`. A clip is opened when it starts and dropped
-//! when it ends, so only the clips that play are open.
+//! The audio mixer of the native Windows and Linux encoders: symphonia decodes each clip, which is resampled to 48 kHz,
+//! downmixed and summed (levels as ffmpeg's stereo conversion and `amix normalize=0`). Clips open only while they play.
 
 use std::{
     collections::VecDeque,
@@ -223,7 +221,12 @@ impl Source {
         // Gapless playback: the decoders that trim (MP3, Vorbis) apply the packet trims the demuxer sets.
         let options = FormatOptions { enable_gapless: true, ..Default::default() };
         let probed = get_probe()
-            .format(&hint, MediaSourceStream::new(Box::new(file), Default::default()), &options, &MetadataOptions::default())
+            .format(
+                &hint,
+                MediaSourceStream::new(Box::new(file), Default::default()),
+                &options,
+                &MetadataOptions::default(),
+            )
             .map_err(|error| audio_failure(path, &error.to_string()))?;
         let reader = probed.format;
         // The first track with an audio sample rate: a video-first file has a video track before its audio.
@@ -235,7 +238,10 @@ impl Source {
                 .ok_or_else(|| audio_failure(path, "the file has no audio track"))?;
             (track.id, track.codec_params.clone())
         };
-        let rate = params.sample_rate.filter(|rate| *rate > 0).ok_or_else(|| audio_failure(path, "the sample rate is unknown"))?;
+        let rate = params
+            .sample_rate
+            .filter(|rate| *rate > 0)
+            .ok_or_else(|| audio_failure(path, "the sample rate is unknown"))?;
         let channels = params.channels.ok_or_else(|| audio_failure(path, "the channel layout is unknown"))?;
         let mix = downmix_weights(channels)
             .ok_or_else(|| audio_failure(path, "the channel layout cannot be mixed to stereo"))?;
@@ -427,9 +433,8 @@ fn push_silence(window: &mut VecDeque<[f32; 2]>, skip: &mut u64, frames: u64) ->
     kept
 }
 
-/// Stereo weights of each channel in the order the decoder interleaves them. Mono goes to both sides at 1/sqrt(2),
-/// as ffmpeg's stereo conversion gives it (-3 dB). A centre or surround channel goes to its sides at 1/sqrt(2) with
-/// no normalisation. `None` for a layout that has no front left and right.
+/// Stereo weights per decoded channel. Mono, centre and surround go to their sides at 1/sqrt(2), as ffmpeg's
+/// stereo conversion does; there is no normalisation. `None` without front left and right.
 fn downmix_weights(channels: Channels) -> Option<Vec<(f32, f32)>> {
     match channels.count() {
         1 => return Some(vec![(SQRT_HALF, SQRT_HALF)]),
@@ -462,9 +467,8 @@ fn downmix_weights(channels: Channels) -> Option<Vec<(f32, f32)>> {
     )
 }
 
-/// A windowed-sinc resampling kernel for one source rate, with a Kaiser window. `PHASES + 1` rows of `2 * half`
-/// taps; the row for phase p is the kernel at fraction p / PHASES, and each row sums to 1. The passband edge is
-/// `PASSBAND` times the lower of the two Nyquist frequencies.
+/// A Kaiser-windowed sinc kernel for one source rate: `PHASES + 1` rows of `2 * half` taps, each summing to 1.
+/// The passband edge is `PASSBAND` times the lower Nyquist frequency.
 struct Kernel {
     half: u64,
     taps: usize,
@@ -606,7 +610,7 @@ mod tests {
 
     /// Decodes the first audio stream of `path` with ffmpeg to interleaved stereo at 48 kHz, or `None` without ffmpeg.
     fn ffmpeg_decode(path: &Path) -> Option<Vec<f32>> {
-        let output = Command::new(nsh_media::ffmpeg_binary())
+        let output = Command::new(crate::ffmpeg_binary())
             .args(["-hide_banner", "-loglevel", "error", "-i"])
             .arg(path)
             .args(["-map", "0:a:0", "-f", "f32le", "-ac", "2", "-ar", "48000", "-"])
@@ -641,7 +645,7 @@ mod tests {
 
     /// Encodes `input` with ffmpeg's `args` to `output`. False when ffmpeg cannot do it.
     fn ffmpeg_encode(input: &Path, output: &Path, args: &[&str]) -> bool {
-        Command::new(nsh_media::ffmpeg_binary())
+        Command::new(crate::ffmpeg_binary())
             .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
             .arg(input)
             .args(args)
@@ -859,7 +863,11 @@ mod tests {
             };
             let ours = mix_all(&[clip(&encoded)], 1.0);
             assert_eq!(ours.len(), 2 * 48_000, "{name}: the mix has the video's length");
-            assert!((theirs.len() as i64 / 2 - 48_000).abs() <= 2, "{name}: ffmpeg decoded {} frames", theirs.len() / 2);
+            assert!(
+                (theirs.len() as i64 / 2 - 48_000).abs() <= 2,
+                "{name}: ffmpeg decoded {} frames",
+                theirs.len() / 2
+            );
             let (ours_at, theirs_at) = (onset(&ours).unwrap(), onset(&theirs).unwrap());
             assert!(ours_at.abs_diff(theirs_at) <= 2, "{name}: the click starts at {ours_at}, ffmpeg has {theirs_at}");
         }
@@ -872,8 +880,18 @@ mod tests {
         let wav = dir.path().join("click.wav");
         click_wav(&wav);
         let output = dir.path().join("video_first.mp4");
-        let made = Command::new(nsh_media::ffmpeg_binary())
-            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=1", "-i"])
+        let made = Command::new(crate::ffmpeg_binary())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x64:rate=25:duration=1",
+                "-i",
+            ])
             .arg(&wav)
             .args(["-c:v", "mpeg4", "-c:a", "aac", "-shortest"])
             .arg(&output)

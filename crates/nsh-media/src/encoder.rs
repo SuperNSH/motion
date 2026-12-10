@@ -123,12 +123,8 @@ impl From<FfmpegEncoder> for Encoder {
     }
 }
 
-/// Stops a running encode from another thread.
-///
-/// For ffmpeg and the GStreamer encoder this kills the process. For AVFoundation the writer thread notices within a
-/// millisecond, cancels AVAssetWriter and returns an error from the write or finish in progress. For Media Foundation
-/// a flag is set, which is checked before each sample is written; a write already blocked in Media Foundation is not
-/// interrupted.
+/// Stops a running encode from another thread. ffmpeg and GStreamer are killed; AVFoundation and Media Foundation
+/// check a flag, so a write already blocked in the OS is only interrupted on the AVFoundation side.
 #[derive(Clone, Debug)]
 pub enum EncoderCancel {
     Ffmpeg(FfmpegProcess),

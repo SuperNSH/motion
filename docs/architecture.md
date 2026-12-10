@@ -94,9 +94,8 @@ much later. Video renders therefore make a cheap engine-only pre-pass over 0..du
 `driver.audio_clips()`; painting then runs a second engine from frame 0.
 
 The Windows and Linux native encoders mix the clips in Rust (`crates/nsh-media/src/mix.rs`). Each clip is decoded with symphonia
-(gapless, so encoder delay is trimmed), resampled to 48 kHz with a windowed-sinc kernel, downmixed to stereo and summed at its
-volume, then clamped to -1..1, as ffmpeg's `amix` with `normalize=0` sums them. Only the clips that are playing are open. Media
-Foundation receives the mix in blocks, written half a second ahead of each video frame; GStreamer reads a WAV file that holds
+(the MP3 and Vorbis decoders trim their own encoder delay; MP4 edit lists are read by `mp4.rs`), resampled to 48 kHz with a Kaiser-windowed sinc kernel, downmixed to stereo and summed at its
+volume, then clamped to -1..1, as ffmpeg's `amix` with `normalize=0` sums them. Only the clips that are playing are open. Media Foundation's audio runs on its own thread, which writes the mix as fast as the writer accepts it; GStreamer reads a WAV file that holds
 the whole mix, written before the pipeline starts. File paths resolve against
 the entry's app directory; `http(s)` and `data:` sources are rejected with a clear error.
 

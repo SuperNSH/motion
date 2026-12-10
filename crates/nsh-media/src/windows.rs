@@ -1,6 +1,5 @@
-//! The native Windows encoder: Media Foundation's sink writer, with H.264 or HEVC video and AAC audio in an MP4.
-//! The video is NV12 from `yuv.rs`; the audio is mixed by `mix.rs` on its own thread, so that neither stream waits
-//! for the other under throttling. Media Foundation is loaded by name (`api`), so a machine without it still starts.
+//! The native Windows encoder: Media Foundation's sink writer, with H.264 or HEVC and AAC in an MP4. The audio is
+//! mixed on its own thread, so throttling on one stream never stalls the other.
 
 use std::{
     ffi::c_void,
@@ -25,15 +24,15 @@ use windows::{
             MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
             MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
             MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-            MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-            MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_ALL_STREAMS,
-            MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
-            MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER,
-            MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-            MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+            MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+            MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_ALL_STREAMS, MF_SINK_WRITER_DISABLE_THROTTLING,
+            MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFMediaType_Audio, MFMediaType_Video,
+            MFNominalRange_16_235, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_REGISTER_TYPE_INFO,
+            MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+            MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
         },
         System::{
-            Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED},
+            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
             LibraryLoader::{GetProcAddress, LoadLibraryW},
         },
     },
@@ -543,7 +542,8 @@ fn add_audio_stream(writer: &IMFSinkWriter) -> Result<u32, MediaError> {
     set_u32(&output, &MF_MT_AAC_PAYLOAD_TYPE, 0)?;
     set_u32(&output, &MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, AAC_PROFILE_LEVEL)?;
     // SAFETY: the output type is complete; AddStream copies what it needs.
-    let stream = unsafe { writer.AddStream(&output) }.map_err(|error| mf_error("adding the audio stream", &error, Some("AAC")))?;
+    let stream = unsafe { writer.AddStream(&output) }
+        .map_err(|error| mf_error("adding the audio stream", &error, Some("AAC")))?;
     let input = media_type()?;
     set_guid(&input, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
     set_guid(&input, &MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;

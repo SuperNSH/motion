@@ -63,32 +63,36 @@ pub fn extension(codec: Codec) -> &'static str {
     }
 }
 
-/// Whether the native encoder can write `codec` here, checked by encoding one frame.
-pub fn native_available(codec: Codec) -> bool {
+/// Encodes one frame with `codec`. `Err` carries the reason the native encoder cannot write it here.
+pub fn native_available(codec: Codec) -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
     let size = FrameSize::new(64, 64);
     let output = dir.path().join(format!("probe.{}", extension(codec)));
     let config = native_config(&output, size, Fps::new(30, 1), 1, codec);
-    match Encoder::spawn(config) {
-        Ok(mut encoder) => {
-            encoder.write_frame(&Frame::filled(size, [0, 0, 0, 255])).is_ok() && encoder.finish().is_ok()
-        }
-        Err(_) => false,
-    }
+    let mut encoder = Encoder::spawn(config).map_err(|error| error.to_string())?;
+    encoder.write_frame(&Frame::filled(size, [0, 0, 0, 255])).map_err(|error| error.to_string())?;
+    encoder.finish().map(|_| ()).map_err(|error| error.to_string())
 }
 
-/// Whether `test` can run for `codec`. Prints a note and returns false when it must skip: no ffmpeg or ffprobe to
-/// check the result, or the native encoder cannot write this codec on this machine.
+/// Whether `test` can run for `codec`; prints why when it cannot. Under CI, a missing H.264 encoder on Linux or
+/// Windows panics instead, since the runners must have it.
 pub fn can_run(test: &str, codec: Codec) -> bool {
     if !tools_available() {
         eprintln!("note: skipping {test}: ffmpeg or ffprobe is not on PATH");
         return false;
     }
-    if !native_available(codec) {
-        eprintln!("note: skipping {test}: the native encoder cannot write {codec} here");
-        return false;
+    match native_available(codec) {
+        Ok(()) => true,
+        Err(why) => {
+            let ci = std::env::var_os("CI").is_some();
+            let expected = codec == Codec::H264 && (cfg!(target_os = "linux") || cfg!(target_os = "windows"));
+            if ci && expected {
+                panic!("{test}: the native H.264 encoder is missing on this CI runner: {why}");
+            }
+            eprintln!("note: skipping {test}: the native encoder cannot write {codec} here: {why}");
+            false
+        }
     }
-    true
 }
 
 pub fn native_config(output: &Path, size: FrameSize, fps: Fps, frames: u64, codec: Codec) -> EncoderConfig {

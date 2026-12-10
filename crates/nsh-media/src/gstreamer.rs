@@ -1,12 +1,7 @@
-//! The native Linux encoder: one `gst-launch-1.0` process builds the GStreamer pipeline. NV12 frames arrive on its
-//! stdin through `fdsrc`; the audio mix is written to a WAV file first and read with `filesrc`. The pipeline is built
-//! by pure functions, so the tests run on every platform; only the process handling is Linux-only.
+//! The native Linux encoder: `gst-launch-1.0` builds the pipeline; NV12 frames come in on its stdin, and the audio
+//! mix is read from a WAV file written first. The pipeline is pure code, so its tests run everywhere.
 
-use std::{
-    fs::File,
-    io::Write,
-    path::Path,
-};
+use std::{fs::File, io::Write, path::Path};
 
 #[cfg(target_os = "linux")]
 use std::{
@@ -16,11 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(target_os = "linux")]
-use crate::{EncodeSummary, EncoderConfig, Frame, FfmpegProcess, PixelFormat, ffmpeg::read_stderr, util::stderr_tail, yuv};
 use crate::{
     AudioInput, Codec, Container, Fps, FrameSize, Hardware, MediaError,
     mix::{MIX_RATE, Mixer, to_i16},
+};
+#[cfg(target_os = "linux")]
+use crate::{
+    EncodeSummary, EncoderConfig, FfmpegProcess, Frame, PixelFormat, ffmpeg::read_stderr, util::stderr_tail, yuv,
 };
 
 const H264_SOFTWARE: &[&str] = &["x264enc", "openh264enc"];
@@ -65,13 +62,8 @@ pub(crate) fn choose_element(candidates: &[&'static str], exists: impl Fn(&str) 
     candidates.iter().copied().find(|name| exists(name))
 }
 
-/// A video encoder element with the properties for its rate control. The CRF is the encoder's quality setting, where
-/// it has one. Hardware encoders and openh264enc take a bit rate only, so a CRF does not apply to them.
-///
-/// - x264enc: CRF `pass=qual quantizer=CRF`; bit rate `pass=cbr bitrate=KBPS`.
-/// - x265enc: CRF `option-string="crf=CRF"`; bit rate `bitrate=KBPS`.
-/// - vp9enc: CRF `end-usage=cq cq-level=CRF` with a high ceiling; bit rate `end-usage=vbr target-bitrate=BPS`.
-/// - row-mt is a documented vp9enc property; cpu-used and deadline are not set.
+/// A video encoder element with its rate control: a CRF where the encoder has one, else a bit rate. Hardware
+/// encoders and openh264enc take a bit rate only, and the CRF does not apply to them.
 pub(crate) fn video_element(element: &str, crf: Option<u8>, bitrate: Option<u64>) -> String {
     let crf = crf.unwrap_or(18);
     let kilobits = bitrate.unwrap_or(DEFAULT_BITS_PER_SECOND).div_ceil(1000);
@@ -86,9 +78,9 @@ pub(crate) fn video_element(element: &str, crf: Option<u8>, bitrate: Option<u64>
         },
         "vp9enc" => match bitrate {
             Some(bits) => format!("vp9enc end-usage=vbr target-bitrate={bits} row-mt=true"),
-            None => format!(
-                "vp9enc end-usage=cq cq-level={crf} target-bitrate={VP9_CEILING_BITS_PER_SECOND} row-mt=true"
-            ),
+            None => {
+                format!("vp9enc end-usage=cq cq-level={crf} target-bitrate={VP9_CEILING_BITS_PER_SECOND} row-mt=true")
+            }
         },
         "openh264enc" => format!("openh264enc bitrate={}", bitrate.unwrap_or(DEFAULT_BITS_PER_SECOND)),
         other => format!("{other} bitrate={kilobits}"),
@@ -427,13 +419,17 @@ impl GStreamerEncoder {
         drop(self.stdin.take());
         let remaining = FINISH_LIMIT.saturating_sub(self.last_progress.elapsed());
         let started = Instant::now();
-        let status = self.process.wait(Some(remaining)).map_err(|error| MediaError::io("wait for gst-launch-1.0", error))?;
+        let status =
+            self.process.wait(Some(remaining)).map_err(|error| MediaError::io("wait for gst-launch-1.0", error))?;
         let stderr = self.take_stderr();
         self.finished = true;
         if !status.success() {
             if started.elapsed() >= remaining {
                 return Err(MediaError::Native {
-                    message: format!("gst-launch-1.0 did not finish within {} s of the last frame", FINISH_LIMIT.as_secs()),
+                    message: format!(
+                        "gst-launch-1.0 did not finish within {} s of the last frame",
+                        FINISH_LIMIT.as_secs()
+                    ),
                 });
             }
             return Err(pipeline_failure(&status.to_string(), &stderr));
@@ -584,7 +580,13 @@ mod tests {
 
     #[test]
     fn every_argument_is_one_element_or_one_link() {
-        let tokens = tokens_with_audio("/tmp/out put.mp4", Codec::H264, Container::Mp4, "x264enc pass=qual quantizer=18", "avenc_aac bitrate=192000");
+        let tokens = tokens_with_audio(
+            "/tmp/out put.mp4",
+            Codec::H264,
+            Container::Mp4,
+            "x264enc pass=qual quantizer=18",
+            "avenc_aac bitrate=192000",
+        );
         assert!(tokens.iter().all(|token| token != "!" || token.len() == 1));
         assert!(tokens.iter().all(|token| !token.contains(" ! ")), "{tokens:?}");
         assert!(tokens.iter().all(|token| !token.contains(' ') || token.starts_with("location=\"")), "{tokens:?}");
@@ -611,7 +613,8 @@ mod tests {
 
     #[test]
     fn videoconvert_sits_between_the_queue_and_the_encoder() {
-        let tokens = tokens_with_audio("out.mp4", Codec::H264, Container::Mp4, "x264enc pass=qual quantizer=18", "avenc_aac");
+        let tokens =
+            tokens_with_audio("out.mp4", Codec::H264, Container::Mp4, "x264enc pass=qual quantizer=18", "avenc_aac");
         let at = |word: &str| tokens.iter().position(|token| token == word).unwrap();
         assert!(at("queue") < at("videoconvert"));
         assert!(at("videoconvert") < at("x264enc"));
@@ -658,7 +661,10 @@ mod tests {
 
     #[test]
     fn candidates_put_software_first() {
-        assert_eq!(video_candidates(Codec::H264, Hardware::Auto), ["x264enc", "openh264enc", "vah264enc", "vaapih264enc", "nvh264enc"]);
+        assert_eq!(
+            video_candidates(Codec::H264, Hardware::Auto),
+            ["x264enc", "openh264enc", "vah264enc", "vaapih264enc", "nvh264enc"]
+        );
         assert_eq!(video_candidates(Codec::H264, Hardware::Software), ["x264enc", "openh264enc"]);
         assert_eq!(video_candidates(Codec::Hevc, Hardware::Auto), ["x265enc", "vah265enc", "nvh265enc"]);
         assert!(video_candidates(Codec::ProRes422, Hardware::Auto).is_empty());
@@ -668,14 +674,20 @@ mod tests {
     fn the_first_existing_candidate_wins() {
         let present = ["vaapih264enc", "x264enc"];
         assert_eq!(choose_element(&["x264enc", "vaapih264enc"], |name| present.contains(&name)), Some("x264enc"));
-        assert_eq!(choose_element(&["vah264enc", "vaapih264enc"], |name| present.contains(&name)), Some("vaapih264enc"));
+        assert_eq!(
+            choose_element(&["vah264enc", "vaapih264enc"], |name| present.contains(&name)),
+            Some("vaapih264enc")
+        );
         assert_eq!(choose_element(&["x264enc"], |_| false), None);
     }
 
     #[test]
     fn x264_maps_crf_and_bitrate_to_its_rate_control() {
         assert_eq!(video_element("x264enc", Some(18), None), "x264enc pass=qual quantizer=18 speed-preset=veryfast");
-        assert_eq!(video_element("x264enc", Some(18), Some(8_000_000)), "x264enc pass=cbr bitrate=8000 speed-preset=veryfast");
+        assert_eq!(
+            video_element("x264enc", Some(18), Some(8_000_000)),
+            "x264enc pass=cbr bitrate=8000 speed-preset=veryfast"
+        );
     }
 
     #[test]
@@ -690,7 +702,10 @@ mod tests {
             video_element("vp9enc", Some(32), None),
             "vp9enc end-usage=cq cq-level=32 target-bitrate=50000000 row-mt=true"
         );
-        assert_eq!(video_element("vp9enc", None, Some(4_000_000)), "vp9enc end-usage=vbr target-bitrate=4000000 row-mt=true");
+        assert_eq!(
+            video_element("vp9enc", None, Some(4_000_000)),
+            "vp9enc end-usage=vbr target-bitrate=4000000 row-mt=true"
+        );
         assert_eq!(video_element("openh264enc", None, None), "openh264enc bitrate=12000000");
     }
 

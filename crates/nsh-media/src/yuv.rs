@@ -19,7 +19,9 @@ pub(crate) fn nv12(frame: &Frame, stride: usize) -> Result<Vec<u8>, MediaError> 
     let size = frame.size();
     let (width, height) = (size.width as usize, size.height as usize);
     if stride < width {
-        return Err(MediaError::invalid_config(format!("NV12 stride {stride} is shorter than the {width} pixels of a row")));
+        return Err(MediaError::invalid_config(format!(
+            "NV12 stride {stride} is shorter than the {width} pixels of a row"
+        )));
     }
     let planes = planes(frame)?;
     let mut out = Vec::with_capacity(stride * height * 3 / 2);
