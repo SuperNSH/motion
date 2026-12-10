@@ -207,6 +207,7 @@ included. Alpha is kept where the output format can hold it:
 |---|---|
 | PNG stills, PNG sequences | kept |
 | `.mov` with `prores4444` | kept (`yuva444p10le`) |
+| `.mov` or `.mp4` with `hevc-alpha` (macOS) | kept, colour premultiplied |
 | `.webm` with `vp9`, transparent or translucent background | kept (`yuva420p`) |
 | JPEG, H.264, HEVC, ProRes 422 | dropped: the frame is composited over opaque black |
 

@@ -69,7 +69,7 @@ are refused unless `--force`.
 |---|---|---|
 | `-o, --out` | required | Output file; `.mp4`, `.mov` or `.webm` picks the container. |
 | `--composition ID` | first | Which `<Composition>` to render. |
-| `--codec` | `h264` | `h264`, `hevc`, `prores`, `prores4444`, `vp9`. |
+| `--codec` | `h264` | `h264`, `hevc`, `hevc-alpha` (macOS: HEVC with alpha, keeps transparency), `prores`, `prores4444`, `vp9`. |
 | `--crf N` | codec default | Quality for x264/x265/VP9. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). The native Windows and Linux encoders take `auto` and `software`. |

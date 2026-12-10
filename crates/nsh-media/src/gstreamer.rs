@@ -52,7 +52,7 @@ pub(crate) fn video_candidates(codec: Codec, hardware: Hardware) -> Vec<&'static
         Codec::H264 => (H264_SOFTWARE, H264_HARDWARE),
         Codec::Hevc => (HEVC_SOFTWARE, HEVC_HARDWARE),
         Codec::Vp9 => (VP9_SOFTWARE, &[]),
-        Codec::ProRes422 | Codec::ProRes4444 => (&[], &[]),
+        Codec::ProRes422 | Codec::ProRes4444 | Codec::HevcAlpha => (&[], &[]),
     };
     match hardware {
         Hardware::Software => software.to_vec(),
@@ -290,6 +290,11 @@ impl GStreamerEncoder {
         let (wanted, use_container) = match config.codec {
             Codec::Vp9 => (Container::WebM, ".webm"),
             Codec::H264 | Codec::Hevc => (Container::Mp4, ".mp4"),
+            Codec::HevcAlpha => {
+                return Err(MediaError::invalid_config(
+                    "HEVC with alpha needs macOS; use prores4444 for alpha elsewhere",
+                ));
+            }
             _ => (container, ".mp4"),
         };
         if container != wanted {

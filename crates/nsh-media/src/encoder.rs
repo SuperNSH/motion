@@ -165,7 +165,7 @@ const NATIVE_PLATFORM: bool = cfg!(any(target_os = "macos", target_os = "windows
 fn native_codec_supported(codec: Codec) -> bool {
     match codec {
         Codec::H264 | Codec::Hevc => NATIVE_PLATFORM,
-        Codec::ProRes422 | Codec::ProRes4444 => cfg!(target_os = "macos"),
+        Codec::HevcAlpha | Codec::ProRes422 | Codec::ProRes4444 => cfg!(target_os = "macos"),
         Codec::Vp9 => cfg!(target_os = "linux"),
     }
 }
@@ -173,6 +173,10 @@ fn native_codec_supported(codec: Codec) -> bool {
 /// Refuses a backend that cannot encode `codec` on this platform. It starts nothing, so a render can fail
 /// before the engine runs.
 pub fn check_backend(backend: Backend, codec: Codec) -> Result<(), MediaError> {
+    // Apple's HEVC with alpha is VideoToolbox's alone, so this refusal does not depend on the backend.
+    if codec == Codec::HevcAlpha && !cfg!(target_os = "macos") {
+        return Err(MediaError::invalid_config("HEVC with alpha needs macOS; use prores4444 for alpha elsewhere"));
+    }
     if backend != Backend::Native {
         return Ok(());
     }

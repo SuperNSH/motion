@@ -61,6 +61,8 @@ fn parse_encoders(listing: &[u8]) -> HashSet<String> {
 pub enum Codec {
     H264,
     Hevc,
+    /// Apple's HEVC with an alpha layer. Only VideoToolbox encodes it, so it needs macOS.
+    HevcAlpha,
     ProRes422,
     ProRes4444,
     Vp9,
@@ -70,6 +72,7 @@ impl Codec {
     pub fn default_pix_fmt(self) -> PixelFormat {
         match self {
             Self::H264 | Self::Hevc | Self::Vp9 => PixelFormat::Yuv420p,
+            Self::HevcAlpha => PixelFormat::Ayuv,
             Self::ProRes422 => PixelFormat::Yuv422p10le,
             Self::ProRes4444 => PixelFormat::Yuva444p10le,
         }
@@ -79,13 +82,13 @@ impl Codec {
         match self {
             Self::H264 | Self::Hevc => Some(18),
             Self::Vp9 => Some(32),
-            Self::ProRes422 | Self::ProRes4444 => None,
+            Self::ProRes422 | Self::ProRes4444 | Self::HevcAlpha => None,
         }
     }
 
     fn accepts(self, container: Container) -> bool {
         match self {
-            Self::H264 | Self::Hevc => matches!(container, Container::Mp4 | Container::Mov),
+            Self::H264 | Self::Hevc | Self::HevcAlpha => matches!(container, Container::Mp4 | Container::Mov),
             Self::ProRes422 | Self::ProRes4444 => container == Container::Mov,
             Self::Vp9 => container == Container::WebM,
         }
@@ -93,7 +96,7 @@ impl Codec {
 
     fn containers(self) -> &'static str {
         match self {
-            Self::H264 | Self::Hevc => ".mp4 or .mov",
+            Self::H264 | Self::Hevc | Self::HevcAlpha => ".mp4 or .mov",
             Self::ProRes422 | Self::ProRes4444 => ".mov",
             Self::Vp9 => ".webm",
         }
@@ -105,6 +108,7 @@ impl fmt::Display for Codec {
         f.write_str(match self {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
+            Self::HevcAlpha => "HEVC with alpha",
             Self::ProRes422 => "ProRes 422",
             Self::ProRes4444 => "ProRes 4444",
             Self::Vp9 => "VP9",
@@ -119,6 +123,8 @@ pub enum PixelFormat {
     Yuva420p,
     Yuv422p10le,
     Yuva444p10le,
+    /// The HEVC with alpha input: 4:2:0 colour in the encoder, with a full-size alpha layer.
+    Ayuv,
 }
 
 impl PixelFormat {
@@ -128,13 +134,14 @@ impl PixelFormat {
             Self::Yuva420p => "yuva420p",
             Self::Yuv422p10le => "yuv422p10le",
             Self::Yuva444p10le => "yuva444p10le",
+            Self::Ayuv => "ayuv",
         }
     }
 
     /// Which dimensions chroma subsampling needs to be even: width first, then height.
     fn even_dimensions(self) -> (bool, bool) {
         match self {
-            Self::Yuv420p | Self::Yuva420p => (true, true),
+            Self::Yuv420p | Self::Yuva420p | Self::Ayuv => (true, true),
             Self::Yuv422p10le => (true, false),
             Self::Yuva444p10le => (false, false),
         }
@@ -143,6 +150,7 @@ impl PixelFormat {
     fn subsampling(self) -> &'static str {
         match self {
             Self::Yuv420p | Self::Yuva420p => "4:2:0",
+            Self::Ayuv => "4:2:0 colour",
             Self::Yuv422p10le => "4:2:2",
             Self::Yuva444p10le => "4:4:4",
         }
@@ -373,7 +381,7 @@ impl EncoderConfig {
             flag(&mut args, "-an");
         }
 
-        pair(&mut args, "-vf", video_filter(pix_fmt));
+        pair(&mut args, "-vf", video_filter(self.codec, pix_fmt));
         self.push_codec_args(&mut args, hardware);
         pair(&mut args, "-pix_fmt", pix_fmt.as_str());
         pair(&mut args, "-colorspace", "bt709");
@@ -430,6 +438,12 @@ impl EncoderConfig {
                 self.push_rate_args(args);
                 pair(args, "-tag:v", "hvc1");
             }
+            Codec::HevcAlpha => {
+                pair(args, "-c:v", "hevc_videotoolbox");
+                pair(args, "-alpha_quality", "1");
+                pair(args, "-b:v", self.videotoolbox_bitrate());
+                pair(args, "-tag:v", "hvc1");
+            }
             Codec::ProRes422 => {
                 pair(args, "-c:v", "prores_ks");
                 pair(args, "-profile:v", "3");
@@ -466,6 +480,16 @@ impl EncoderConfig {
 
 /// The hardware a request names, before checking that this ffmpeg build has the encoder.
 fn requested_hardware(codec: Codec, hardware: Hardware) -> Result<Hardware, MediaError> {
+    // Apple's HEVC with alpha exists only in VideoToolbox, so there is no software path to fall back to.
+    if codec == Codec::HevcAlpha {
+        if !cfg!(target_os = "macos") {
+            return Err(MediaError::invalid_config("HEVC with alpha needs macOS"));
+        }
+        if hardware == Hardware::Software {
+            return Err(MediaError::invalid_config("HEVC with alpha needs VideoToolbox; software cannot encode it"));
+        }
+        return Ok(Hardware::VideoToolbox);
+    }
     match hardware {
         Hardware::Software => Ok(Hardware::Software),
         Hardware::VideoToolbox => {
@@ -494,13 +518,23 @@ pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, M
     if requested != Hardware::Auto || hardware != Hardware::VideoToolbox {
         return Ok(hardware);
     }
-    Ok(choose_auto_hardware(videotoolbox_encoder(codec), ffmpeg_encoders()))
+    let encoders = ffmpeg_encoders();
+    // Without ffmpeg the spawn reports that, and Backend::Auto then takes the native encoder.
+    if codec == Codec::HevcAlpha {
+        return match encoders {
+            Some(listed) if !listed.contains("hevc_videotoolbox") => Err(MediaError::invalid_config(
+                "this ffmpeg has no hevc_videotoolbox encoder, which HEVC with alpha needs; use a newer ffmpeg or --encoder native",
+            )),
+            _ => Ok(Hardware::VideoToolbox),
+        };
+    }
+    Ok(choose_auto_hardware(videotoolbox_encoder(codec), encoders))
 }
 
 fn videotoolbox_encoder(codec: Codec) -> Option<&'static str> {
     match codec {
         Codec::H264 => Some("h264_videotoolbox"),
-        Codec::Hevc => Some("hevc_videotoolbox"),
+        Codec::Hevc | Codec::HevcAlpha => Some("hevc_videotoolbox"),
         Codec::ProRes422 | Codec::ProRes4444 | Codec::Vp9 => None,
     }
 }
@@ -730,11 +764,17 @@ fn seconds(value: f64) -> String {
     format!("{value:.6}")
 }
 
-fn video_filter(pix_fmt: PixelFormat) -> String {
-    format!(
+/// The filter chain from straight RGBA to the encoder's YUV. HEVC with alpha premultiplies first, as Apple's alpha
+/// layer holds premultiplied colour.
+fn video_filter(codec: Codec, pix_fmt: PixelFormat) -> String {
+    let chain = format!(
         "scale=out_color_matrix=bt709:out_range=tv,format={},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
         pix_fmt.as_str()
-    )
+    );
+    if codec == Codec::HevcAlpha {
+        return format!("premultiply=inplace=1,{chain}");
+    }
+    chain
 }
 
 /// The filter chains that mix `audio`. Its inputs are numbered from `first_input`: 1 after the video pipe.
@@ -1067,6 +1107,41 @@ mod tests {
         assert!(encoders.contains("prores"));
         assert!(!encoders.contains("="));
         assert!(!encoders.contains("------"));
+    }
+
+    #[test]
+    fn hevc_alpha_software_is_refused_everywhere() {
+        let mut config = EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::HevcAlpha);
+        config.hardware = Hardware::Software;
+        let error = config.arguments().unwrap_err();
+        assert!(error.to_string().contains("HEVC with alpha needs"), "{error}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hevc_alpha_premultiplies_before_the_yuv_conversion() {
+        let mut config = EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::HevcAlpha);
+        config.hardware = Hardware::VideoToolbox;
+        let args = args(&config);
+        assert!(has_pair(&args, "-c:v", "hevc_videotoolbox"));
+        assert!(has_pair(&args, "-alpha_quality", "1"));
+        assert!(has_pair(&args, "-b:v", "12000000"));
+        assert!(has_pair(&args, "-tag:v", "hvc1"));
+        assert!(has_pair(&args, "-pix_fmt", "ayuv"));
+        assert!(!args.contains(&"-crf".to_string()));
+        assert_eq!(
+            value_of(&args, "-vf"),
+            "premultiply=inplace=1,scale=out_color_matrix=bt709:out_range=tv,format=ayuv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn hevc_alpha_needs_even_width_and_height() {
+        let mut config = EncoderConfig::new("out.mov", FrameSize::new(319, 240), Fps::new(30, 1), 30, Codec::HevcAlpha);
+        config.hardware = Hardware::VideoToolbox;
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("ayuv (4:2:0 colour) needs even width and height"), "{error}");
     }
 
     #[test]

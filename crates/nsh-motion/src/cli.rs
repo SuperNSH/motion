@@ -295,6 +295,8 @@ struct DevArgs {
 enum CodecArg {
     H264,
     Hevc,
+    #[value(name = "hevc-alpha")]
+    HevcAlpha,
     #[value(name = "prores")]
     ProRes422,
     #[value(name = "prores4444")]
@@ -307,6 +309,7 @@ impl From<CodecArg> for Codec {
         match value {
             CodecArg::H264 => Self::H264,
             CodecArg::Hevc => Self::Hevc,
+            CodecArg::HevcAlpha => Self::HevcAlpha,
             CodecArg::ProRes422 => Self::ProRes422,
             CodecArg::ProRes4444 => Self::ProRes4444,
             CodecArg::Vp9 => Self::Vp9,
