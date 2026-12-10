@@ -9,7 +9,7 @@ use std::{
 
 use nsh_core::{FamilyName, for_each_font_family};
 use skia_safe::{
-    Data, FontMgr, FontStyle,
+    Data, FontMgr, FontStyle, Typeface,
     textlayout::{FontCollection, TypefaceFontProvider},
 };
 
@@ -93,11 +93,14 @@ enum Entry {
 /// One thread's FontCollection: the bundled faces plus the first `version` registered fonts.
 pub(crate) struct FontSet {
     system: bool,
-    provider: TypefaceFontProvider,
     collection: FontCollection,
     version: u32,
     /// Registered family names in registration order, each spelled as first registered.
     registered: Vec<Arc<str>>,
+    /// The registered faces with the family each registers under, in registration order.
+    faces: Vec<(Arc<str>, Typeface)>,
+    /// The bundled Inter faces, parsed once.
+    bundled: Vec<Typeface>,
     /// The system's font manager, when system fonts are on.
     installed: Option<FontMgr>,
     inter: Arc<str>,
@@ -108,14 +111,15 @@ pub(crate) struct FontSet {
 impl FontSet {
     /// The bundled faces only.
     pub(crate) fn new(system: bool) -> Self {
-        let provider = bundled_provider();
-        let collection = collection(&provider, system);
+        let bundled = bundled_faces();
+        let collection = collection(&provider(&[], &bundled), system);
         Self {
             system,
-            provider,
             collection,
             version: 0,
             registered: Vec::new(),
+            faces: Vec::new(),
+            bundled,
             installed: system.then(FontMgr::new),
             inter: Arc::from(DEFAULT_FONT_FAMILY),
             resolved: RefCell::new(HashMap::new()),
@@ -144,11 +148,11 @@ impl FontSet {
                     font.family.clone()
                 }
             };
-            self.provider.register_typeface(typeface, Some(&*name));
+            self.faces.push((name, typeface));
         }
         self.version = version;
         self.resolved.get_mut().clear();
-        self.collection = collection(&self.provider, self.system);
+        self.collection = collection(&provider(&self.faces, &self.bundled), self.system);
         true
     }
 
@@ -222,12 +226,23 @@ fn push_unique(families: &mut Vec<Arc<str>>, family: &Arc<str>) {
     }
 }
 
-fn bundled_provider() -> TypefaceFontProvider {
+fn bundled_faces() -> Vec<Typeface> {
     let manager = FontMgr::new();
+    [INTER_REGULAR, INTER_SEMIBOLD, INTER_BOLD]
+        .into_iter()
+        .map(|bytes| manager.new_from_bytes(bytes, None).expect("bundled Inter face is a valid font"))
+        .collect()
+}
+
+/// Skia keeps the first face among equal matches, so registered faces come first: they replace bundled
+/// faces of the same weight and slant, and the first registered face wins among themselves.
+fn provider(faces: &[(Arc<str>, Typeface)], bundled: &[Typeface]) -> TypefaceFontProvider {
     let mut provider = TypefaceFontProvider::new();
-    for bytes in [INTER_REGULAR, INTER_SEMIBOLD, INTER_BOLD] {
-        let typeface = manager.new_from_bytes(bytes, None).expect("bundled Inter face is a valid font");
-        provider.register_typeface(typeface, Some(DEFAULT_FONT_FAMILY));
+    for (family, typeface) in faces {
+        provider.register_typeface(typeface.clone(), Some(&**family));
+    }
+    for typeface in bundled {
+        provider.register_typeface(typeface.clone(), Some(DEFAULT_FONT_FAMILY));
     }
     provider
 }

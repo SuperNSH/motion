@@ -1169,3 +1169,24 @@ fn a_font_registered_at_frame_3_changes_frames_from_3_on_and_not_before() {
     assert_ne!(late[3..], unregistered[3..], "frames from the registration use the font");
     assert_eq!(late, render_named("late.tsx", 4), "the painter count does not change a frame");
 }
+
+#[test]
+fn a_font_registered_at_frame_3_under_motion_blur_keeps_the_frames_before_it() {
+    let dir = scratch("late-font-blur");
+    let blur = MotionBlur::new(5, 360.0).unwrap();
+    let render_named = |name: &str, workers: usize, motion: Option<MotionBlur>| {
+        let folder = dir.path().join(format!("{name}-{workers}-{}", motion.is_some()));
+        let mut job = FramesJob::new(font_fixture(name), folder);
+        job.frames = Some(FrameRange::new(0, 5).unwrap());
+        job.concurrency = Some(workers);
+        job.motion_blur = motion;
+        frame_digests(&job, 6)
+    };
+    let fallback = render_named("unregistered.tsx", 1, None);
+    let late = render_named("late.tsx", 1, Some(blur));
+    assert_eq!(late[..3], fallback[..3], "frames before the registration keep the fallback");
+    for index in 3..6 {
+        assert_ne!(late[index], fallback[index], "frame {index} draws with the registered font");
+    }
+    assert_eq!(late, render_named("late.tsx", 4, Some(blur)), "the painter count does not change a frame");
+}
