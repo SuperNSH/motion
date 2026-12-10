@@ -12,7 +12,8 @@ A render compiles the TSX to QuickJS bytecode, steps the composition on an NSH e
 clock, paints its view tree with Skia on the CPU, and pipes straight RGBA frames to ffmpeg. The
 worker count never changes a pixel.
 
-Status: **in development**. Everything below was run on this machine; limits are listed at the end.
+Status: **in development**. The table below was run on macOS (M3 Max). The Windows and Linux native encoders and the
+Windows and Linux CI legs have not been verified yet; limits are listed at the end.
 
 | verified | result |
 |---|---|
@@ -26,7 +27,7 @@ Status: **in development**. Everything below was run on this machine; limits are
 | video | `<Video>` clips: the clip's frame at each composition frame, with its sound (mp4, mov, m4v, webm) |
 | images | imported PNG decodes and paints (showcase) |
 | preview `--video` | half-scale MP4 (960×540) + `--watch` re-render on edit |
-| errors | stable `ERR_MOTION_*`/`ERR_MEDIA_*` codes, exit 1 |
+| errors | stable codes, listed under [Errors](#errors); exit 1 |
 
 ## Install
 
@@ -37,16 +38,20 @@ cargo install --locked --git https://github.com/SuperNSH/motion nsh-motion
 `--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to exactly `0.9.0`, so a newer NSH
 release does not change this build until the pin is moved on purpose.
 
-`ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point
-`FFMPEG` and `FFPROBE` at the binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`.
+`ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point `FFMPEG` and `FFPROBE` at the
+binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`. They are needed for:
 
-Without ffmpeg, `--encoder native` writes with the platform's own encoder and includes AAC audio. On macOS that is
-AVFoundation (H.264, HEVC and ProRes). On Windows it is Media Foundation (H.264 and HEVC, MP4 only). On Linux it is
-GStreamer through `gst-launch-1.0` (H.264 and HEVC in MP4; VP9 in WebM with Opus audio); it needs
-`gstreamer1.0-tools`, `-plugins-good`, `-plugins-bad`, `-plugins-ugly` and `gstreamer1.0-libav`. On Windows and Linux the
-audio is decoded and mixed in Rust at 48 kHz. `--encoder auto` (the default) uses the native encoder when ffmpeg is not
-installed. Opus audio clips need ffmpeg everywhere, and on macOS Ogg clips do too. Windows and Linux read Ogg Vorbis.
-The Windows and Linux native encoders have not yet been run on real machines; CI is their first run. `inspect` needs ffprobe whichever encoder wrote the file.
+- `inspect` (ffprobe);
+- `<Video>` clips, which are decoded with ffmpeg and ffprobe whichever encoder writes the video;
+- `--encoder ffmpeg`, and `--encoder auto` while ffmpeg is installed;
+- Opus audio clips on every platform, and Ogg audio clips on macOS;
+- the audio of `preview --exact`, which ffmpeg muxes.
+
+Without ffmpeg, `--encoder auto` writes with the platform's own encoder when it takes the codec: AVFoundation on macOS
+(H.264, HEVC and ProRes, with AAC audio), Media Foundation on Windows (H.264 and HEVC, MP4 only), or GStreamer on Linux
+(H.264 and HEVC in MP4, VP9 in WebM with Opus audio, through `gst-launch-1.0`; it needs `gstreamer1.0-tools`,
+`-plugins-good`, `-plugins-bad`, `-plugins-ugly` and `gstreamer1.0-libav`). On Windows and Linux the audio is decoded and
+mixed in Rust at 48 kHz. Windows and Linux read Ogg Vorbis.
 
 CI builds and renders on Linux, macOS and Windows. The Windows leg has not had a green run yet, so Windows support
 is unverified until it does.
@@ -68,10 +73,11 @@ are refused unless `--force`.
 | `--crf N` | codec default | Quality for x264/x265/VP9. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). The native Windows and Linux encoders take `auto` and `software`. |
-| `--encoder` | `auto` | `auto` (ffmpeg when installed, else native), `ffmpeg`, `native` (macOS: H.264, HEVC, ProRes; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9). |
+| `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9). |
 | `--frames A-B` | whole | Render only these frames (inclusive). |
 | `--concurrency N` | `min(4, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
+| `--fps N` | composition's | Overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N. |
 | `--props JSON` | - | A JSON object merged over the composition's `defaultProps`. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
@@ -95,12 +101,14 @@ finishes and is kept, unless ffmpeg stalls while finishing. A process killed wit
 ### `nsh-motion still <entry> -o out.png|out.jpg [--frame N] [--scale F]`
 
 Renders one composition frame: a lossless PNG (alpha kept), or a JPEG for a `.jpg` or `.jpeg` output. `--quality 1–100`
-(default 90) sets the JPEG quality and is ignored for PNG. `--motion-blur` and `--shutter` work as they do for `render`.
+(default 90) sets the JPEG quality and is ignored for PNG. `--motion-blur` and `--shutter` work as they do for `render`,
+and so do `--composition`, `--props`, `--fps` and `--system-fonts`.
 
 ### `nsh-motion frames <entry> -o <dir> [--frames A-B] [--scale F]`
 
 Renders a PNG sequence (`frame-00000.png`, zero-padded, named by composition frame). `--format jpeg --quality N`
-writes `frame-00000.jpg` instead, composited over black. `--motion-blur` and `--shutter` work as they do for `render`.
+writes `frame-00000.jpg` instead, composited over black. `--motion-blur` and `--shutter` work as they do for `render`,
+and so do `--composition`, `--props`, `--fps` and `--system-fonts`.
 
 ### `nsh-motion compositions <entry>`
 
@@ -122,24 +130,26 @@ Opens the composition in a native window that plays it live, through `nsh run`. 
   and out points; `l` toggles loop.
 - Saving a file reloads the window and keeps the playhead. The preview lives inside your app: `.nsh-motion/` holds
   its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
-  time (or is created). Add `.nsh-motion/` to `.gitignore`; the template does.
-- Audio is not played in the preview. The window is at most 1200×800 points.
+  time (or is created). The preview writes a `.gitignore` into `.nsh-motion/`, so git ignores that directory; `init` also
+  lists it in the project's `.gitignore`.
+- Audio is not played in the preview. The stage is at most 960×540 points, so the window is at most 992×800.
 
 `nsh-motion preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform (`nsh run
 --target`) instead of a window on this desktop; without `--target` nothing changes. `--window-size` goes to the desktop
 targets only. `--target web` serves the preview as a page, at the address nsh prints; `--port N` picks its port (`0`
 picks a free one). The page is reachable from the local network while it runs, not only from this machine, since nsh
 prints a network address as well. The first run installs NSH's web component, which nsh does itself. `--target` cannot
-be combined with `--video`, and `--port` needs `--target web`. Ctrl-C stops it, and saving a file reloads the page.
+be combined with `--video`, and `--port` goes with `--target web` or `--exact`. Ctrl-C stops it, and saving a file
+reloads the page.
 
 `nsh-motion/player` resolves through those aliases (`.nsh-motion/nsh-motion/player.tsx`) or, in an app that installs
 the `nsh-motion` package, through its `exports`. A project from `nsh-motion init` names module files that exist only
 after the first `nsh-motion preview`: renders are unaffected (they use their own copies), but `nsh run` on the entry
 needs that preview first.
 
-`nsh-motion preview <entry> --video [--watch] [--scale F]` renders a half-scale H.264 MP4 instead (VideoToolbox when
-available) to the system temp directory and opens it with `open` (macOS) or `xdg-open` (Linux). `--watch` polls the
-entry's directory and re-renders when a file changes.
+`nsh-motion preview <entry> --video [--watch] [--scale F] [--composition ID] [--props JSON] [--quiet]` renders a
+half-scale H.264 MP4 instead (VideoToolbox when available) to the system temp directory and opens it with `open` (macOS),
+`xdg-open` (Linux) or `start` (Windows). `--watch` polls the entry's directory and re-renders when a file changes.
 
 `nsh-motion preview <entry> --exact [--port N] [--no-open] [--composition ID] [--scale F] [--props JSON]` serves the
 composition on 127.0.0.1 and opens a player page in the browser. Every frame the page shows is painted by the same
@@ -165,6 +175,61 @@ above can differ slightly. It needs no `nsh` binary.
 Prints the registered compositions and the texts each frame commits, as JSON. The driver's debug
 view; it does not paint.
 
+## Errors
+
+A failed command prints `nsh-motion:` and the error's code and message, such as `ERR_MOTION_INVALID: ...`. A flag the command
+does not take is a usage error (exit 2). Other failures exit 1, and an interrupt exits 130.
+
+| code | when |
+|---|---|
+| `ERR_MOTION_BUNDLE` | the TSX entry does not bundle or compile |
+| `ERR_MOTION_ENGINE` | the engine fails to start, step or settle, or the app reports an error |
+| `ERR_MOTION_COMPOSITION` | no composition, a duplicate or unknown id, or an invalid composition prop (a bad `background`, an `<Audio>` clip that fails) |
+| `ERR_MOTION_FRAME_ORDER` | frames are stepped out of order instead of from 0 |
+| `ERR_MOTION_DELAY_RENDER` | a `delayRender` handle, or the ready hook, is still open after 30 s |
+| `ERR_MOTION_IO` | reading or writing a file failed |
+| `ERR_MOTION_INVALID` | a render job cannot run as given: a bad scale, frame range or audio source |
+| `ERR_MOTION_CANCELLED` | the render was stopped (Ctrl-C, SIGTERM, SIGHUP or a cancel handle) |
+| `ERR_MOTION_RUNNER` | an app's Rust runner cannot be written, built or started |
+| `ERR_MEDIA_FFMPEG_NOT_FOUND` | ffmpeg is not found; set `FFMPEG` or put it on `PATH` |
+| `ERR_MEDIA_FFMPEG_FAILED` | ffmpeg exited with an error; the message carries its status and the end of its stderr |
+| `ERR_MEDIA_FFPROBE_NOT_FOUND` | ffprobe is not found; set `FFPROBE` or put it on `PATH` |
+| `ERR_MEDIA_FFPROBE_FAILED` | ffprobe failed on a file |
+| `ERR_MEDIA_INVALID_CONFIG` | the encoder configuration cannot run, such as a codec the native encoder lacks |
+| `ERR_MEDIA_INVALID_FRAME` | a frame does not match the encoder's size |
+| `ERR_MEDIA_IO` | a file or pipe of the encoder failed |
+| `ERR_MEDIA_WRITER` | the frame writer was given a frame out of order, or it stopped |
+| `ERR_MEDIA_PNG` | a PNG could not be encoded |
+| `ERR_MEDIA_JPEG` | a JPEG could not be encoded |
+| `ERR_MEDIA_NATIVE` | the platform's native encoder failed or stalled (on macOS, no input for 120 s) |
+| `ERR_MEDIA_NO_VIDEO_STREAM` | a `<Video>` file has no video stream |
+| `ERR_MEDIA_AUDIO` | an audio clip cannot be read; the message names the file |
+| `ERR_RENDER_IMAGE_DECODE` | an image could not be read or decoded |
+| `ERR_RENDER_FRAME_SIZE` | a frame buffer does not match the display list's size |
+| `ERR_RENDER_FRAME_TOO_LARGE` | a frame is too large for this machine's memory |
+| `ERR_RENDER_SURFACE` | Skia could not create a surface of that size |
+| `ERR_RENDER_READBACK` | Skia could not copy the painted frame out |
+| `ERR_RENDER_FONTS` | the display list uses more fonts than the painter has registered |
+| `ERR_RENDER_SHADER` | a shader could not draw: no GPU adapter, or the GPU refused the program |
+| `ERR_RENDER_GPU_VIEW` | a GPU view could not draw: no GPU adapter, or its renderer refused or panicked |
+
+`preview --exact` answers a failed request with these codes in its body:
+
+| code | status | when |
+|---|---|---|
+| `ERR_EXACT_BAD_REQUEST` | 400 | a malformed request, a request body, or a `format` other than png or jpeg |
+| `ERR_EXACT_METHOD` | 405 | a method other than GET |
+| `ERR_EXACT_FORBIDDEN_HOST` | 403 | the Host header is not `127.0.0.1` or `localhost` |
+| `ERR_EXACT_FORBIDDEN_SITE` | 403 | the request comes from another site |
+| `ERR_EXACT_NOT_FOUND` | 404 | no route, composition or version |
+| `ERR_EXACT_FRAME_RANGE` | 404 | the frame is outside the composition |
+| `ERR_EXACT_NO_AUDIO` | 404 | the composition has no audio |
+| `ERR_EXACT_RANGE` | 416 | the requested audio range cannot be served |
+| `ERR_EXACT_STALE_VERSION` | 410 | the version is no longer current |
+| `ERR_EXACT_SUPERSEDED` | 503 | a newer frame was asked for |
+| `ERR_EXACT_UNAVAILABLE` | 503 or 500 | the stage stopped, no build has succeeded, too many connections, or a read or start failed |
+| `ERR_EXACT_HEAD_TOO_LARGE` | 431 | the request head is larger than 8 KB |
+
 ## Apps with Rust crates
 
 An app whose `nsh.json` lists Rust crates (`"rust": "native"`, or a list of paths) can import their native components
@@ -183,7 +248,8 @@ nsh-motion render my-app/video.tsx -o out.mp4   # builds the runner first, then 
 - `preview` opens its window through the runner too, so an entry that imports the app's crates opens there. `preview --exact`
   renders its frames through the runner as well.
 
-- The example `examples/rust-badge` has a `Badge` component in a crate: `nsh-motion render examples/rust-badge/video.tsx -o badge.mp4`.
+- The example `examples/rust-badge` has a `Badge` component and a GPU view (`Quad`), both from one crate:
+  `nsh-motion render examples/rust-badge/video.tsx -o badge.mp4`.
 - A `rust-toolchain.toml` in the app's directory, or in a parent of it, applies to the runner's build: cargo runs in
   `.nsh-motion/runner` below the app, and rustup looks for the file from there upwards.
 
@@ -266,7 +332,7 @@ Text uses the bundled Inter faces and the fonts the composition registers. An im
 (`import Brand from "./fonts/Brand.ttf"`) evaluates to its family name, and `registerFont(url)` registers
 one while the composition runs; a frame sees exactly the fonts registered before it. Family names match
 case-insensitively. Generic names (`sans-serif`, `serif`, `monospace`, `system-ui`) and unset families
-draw Inter, and an unknown family draws Inter with one warning on stderr. A character the family lacks
+draw Inter. An unknown family also draws Inter, with one warning per family on stderr. A character the family lacks
 comes from the next registered family, then Inter. A weight with no face takes the nearest one.
 
 `--system-fonts` on `render`, `still` and `frames` adds the installed system fonts as the last fallback.
@@ -310,8 +376,8 @@ is a hardware media engine and its output can vary under CPU/GPU load, so use `-
 when you need byte-identical MP4 files.
 
 The engine uses a manual clock, a fixed seed for `Math.random` (`<Composition seed>` overrides it),
-`Date.now()` fixed at `1700000000000`, `en-US`/`UTC`, reduced motion off, light appearance and the
-bundled Inter faces and the fonts the composition registers (system fonts are off unless
+`Date.now()` starts at `1700000000000` and follows the video's clock, `en-US`/`UTC`, reduced motion off,
+light appearance and the bundled Inter faces and the fonts the composition registers (system fonts are off unless
 `--system-fonts` is given). Frames are pure functions of the frame index; a
 counter (`n += 1` per frame) is not frame-pure and will differ when a render starts elsewhere.
 
@@ -388,8 +454,9 @@ includes the same three features, so CI downloads Skia instead of building it.
   not applied: the display list does not hash them, so they cannot move the text. Not painted (nsh-scene counts them):
   glass and native backdrop materials, and `borderCurve: "continuous"` on borders, box shadows
   and image clips (circular there).
-- Native content is not painted: `<WebView>`, `<Video>`, registered native components, and a GPU view without a
-  renderer. Shaders and GPU views with a renderer are painted (see [Shaders](#shaders) and [GPU views](#gpu-views)). `render` prints one note naming what it left out when a video has any.
+- Native content is not painted: `<WebView>`, NSH's own `Video` from `nsh` (nsh-motion's `<Video>` is painted),
+  registered native components, and a GPU view without a renderer. Shaders and GPU views with a renderer are painted
+  (see [Shaders](#shaders) and [GPU views](#gpu-views)). `render` prints one note naming what it left out when a video has any.
 - Scroll views paint at their offset, clipped to their box, with no scroll bars or pull-to-refresh spinner.
   An animated `scrollTo` eases out over 300 ms, as NSH's scroll does. Text inputs paint their text, placeholder and bullets
   with no caret or selection.

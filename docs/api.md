@@ -36,7 +36,7 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 | `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number`, `background?: string`, `motionBlur?: { samples: number; shutterAngle?: number }` | Registers the composition when it mounts and renders `component` only while the driver has selected this `id`. `defaultProps` are merged under the renderer's props (`nsh-motion render --props`, `Driver::set_props`), which win. `seed` reseeds `Math.random`; the last composition with a seed wins. `background` is what the scene is cleared to (default `"#000000"`; see [backgrounds and alpha](#backgrounds-and-alpha)). `motionBlur` averages sub-frames across the shutter (see [motion blur](#motion-blur)). |
 | `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `name?: string`, `children: JSX \| (frame: () => number) => JSX` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). A function child is called inside the sequence, untracked, with its frame accessor (read `frame()` inside JSX), so `{(frame) => <Text>{`${frame()}`}</Text>}` reads the local frame. |
 | `<AbsoluteFill>` | `style?: ViewStyle` | A view covering the whole composition, for stacking layers. |
-| `<Still>` | `id`, `width`, `height`, `component`, `defaultProps?`, `seed?` | A `<Composition>` of one frame at 30 fps (`durationInFrames={1}`), for a poster or a thumbnail. `nsh-motion still` renders it and `compositions` lists it. |
+| `<Still>` | `id`, `width`, `height`, `component`, `defaultProps?`, `seed?`, `background?`, `motionBlur?` | A `<Composition>` of one frame at 30 fps (`durationInFrames={1}`), for a poster or a thumbnail. `nsh-motion still` renders it and `compositions` lists it. |
 | `<Loop>` | `durationInFrames: number`, `times?: number`, `children` | Plays its children `times` passes (unset: for the whole enclosing range). Each pass has a local frame from 0 that wraps at `durationInFrames`; `useCurrentFrame()` and `useAnimatedFrame()` wrap with it. `durationInFrames` and `times` (when set) are positive integers. `<Audio>` inside a loop throws, since a looped clip has no single place on the timeline. |
 | `<Freeze>` | `frame: number`, `children` | Its children see `frame` (in the enclosing frame's terms) at every frame; `frame` is read from the prop on each use, so `frame={Math.min(frame(), 3)}` follows the frame. It does not change when they mount: wrap it in a `<Sequence>` to limit the range. A `frame` below 0 or not finite throws. |
 | `<Audio>` | `src: string`, `from?: number`, `trimStart?: number`, `trimEnd?: number`, `volume?: number` | Registers one clip for the encoder and renders nothing. `from` is a composition frame shifted by enclosing sequences; `trimStart`/`trimEnd` are seconds in the source; `volume` is `0..1`. `src` is a path relative to the app directory (the entry's nearest `nsh.json` directory), an `asset:/…` URI, or an imported asset. `trimStart`/`trimEnd` must be finite and not negative, `trimEnd` after `trimStart`, and `volume` finite in `0..1`; a clip that fails is an `ERR_MOTION_COMPOSITION` error at registration. |
@@ -195,7 +195,8 @@ const parts = series(items);
 Types are exported for every prop and option: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`,
 `FreezeProps`, `AudioProps`, `VideoProps`, `ImgProps`, `AbsoluteFillProps`, `SeriesItem`, `VideoConfig`, `FrameInfo`,
 `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, and
-`AnimatedNode` (the type of `useAnimatedFrame()`).
+`AnimatedNode` (the type of `useAnimatedFrame()`), `Transition`, `TransitionItem`, `TransitionDirection` and
+`TransitionStyle` (the transition types). `PlayerProps` is exported from `nsh-motion/player`.
 
 ## Backgrounds and alpha
 
@@ -259,6 +260,7 @@ const items = [
   { durationInFrames: 40, transition: { type: "slide", durationInFrames: 12, direction: "top" }, component: () => <Body /> },
 ];
 <Sequence>{transitionSeries(items)}</Sequence>; // the composition's durationInFrames is transitionSeriesDuration(items)
+```
 
 ## Shaders
 
@@ -326,7 +328,7 @@ composition registers. System fonts are not used unless the render asks for them
 
 - `import Brand from "./fonts/Brand.ttf"` evaluates to the family name in the file. The font is
   registered before the first frame. `.ttf`, `.otf`, `.woff` and `.woff2` files are accepted.
-- `registerFont(url)` registers a font while the composition runs (`url` is an `asset:/` file of the
+- `registerFont(url)`, from `nsh`, registers a font while the composition runs (`url` is an `asset:/` file of the
   app). Frames from the frame that mounts the call use the font.
 - A family usually ships as several files. Files registered under one family name are its faces: the
   weight and the style pick one, and a weight with no face takes the nearest one. Bundled Inter has
@@ -362,6 +364,8 @@ import "./fonts/Brand-Bold.ttf";
 - `Math.random` is replaced by a seeded xorshift32 before the bundle runs; `<Composition seed>`
   reseeds it. `Date.now()` starts at `2023-11-14T22:13:20Z` (`1700000000000`) and follows the manual
   video clock, and locale/time zone are pinned to `en-US`/`UTC`.
+- `crypto.getRandomValues` and `crypto.randomUUID` are not deterministic: the render does not seed them, so a frame that
+  uses them differs from run to run. Use `random(seed)` for repeatable values.
 - A frame must be a function of the frame index. Imperative JS state that advances per rAF (`n += 1`)
   is not frame-pure and will differ from a re-render at a different frame.
 - Reading `useCurrentFrame()` outside a JSX expression silently freezes at frame 0.
@@ -386,8 +390,9 @@ job.frames = Some(nsh_motion::FrameRange::new(0, 59)?);
 let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progress.total))?;
 ```
 
-- `RenderJob`: `entry`, `composition`, `output`, `codec`, `crf`, `bitrate`, `hardware`, `frames`,
-  `concurrency`, `scale`, `props`, `frame_hashes`, `motion_blur` (`None` uses the composition's setting).
+- `RenderJob`: `entry`, `composition`, `output`, `codec`, `crf`, `bitrate`, `hardware`, `backend`, `frames`,
+  `concurrency`, `scale`, `props`, `frame_hashes`, `motion_blur` (`None` uses the composition's setting),
+  `system_fonts`, `cancel` (a `Cancel` handle) and `extensions`.
 - `Extensions` (`Extensions::default()` is nsh/base; `with_ui_set` adds an app crate's `__nsh_native_module()`) on
   `RenderJob::extensions`, `StillJob::extensions`, `FramesJob::extensions` and `CompileOptions::extensions`: the UI sets an
   entry may import beyond nsh/base's.
@@ -403,4 +408,4 @@ let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progre
   `report_finished` with its own `Animator`'s finished list.
 
 `render` returns `nsh_motion::Error`, whose `code()` is a stable `ERR_MOTION_*` (or the inner
-`ERR_MEDIA_*` / `ERR_RENDER_*`).
+`ERR_MEDIA_*` / `ERR_RENDER_*`); the codes are listed in [Errors](../README.md#errors).
