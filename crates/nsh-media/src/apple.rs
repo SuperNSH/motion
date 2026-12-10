@@ -1,4 +1,4 @@
-//! The native macOS encoder. AVAssetWriter drives VideoToolbox for H.264 and HEVC, and its ProRes
+//! The native macOS encoder. AVAssetWriter drives VideoToolbox for H.264, HEVC and HEVC with alpha, and its ProRes
 //! encoders for ProRes; audio goes through an AAC input.
 //!
 //! Frames are written into pixel buffers from the adaptor's pool and appended with exact presentation
@@ -95,8 +95,9 @@ impl AppleCancel {
 
 /// A video encode through AVAssetWriter, with an optional AAC audio input.
 ///
-/// Available on macOS only. Frames are straight RGBA like the ffmpeg path. Colour is composited over
-/// black, and the codec's own YCbCr conversion is tagged BT.709.
+/// Available on macOS only. Frames are straight RGBA like the ffmpeg path. H.264, HEVC and ProRes 422 composite over
+/// black, ProRes 4444 keeps straight colour, and HEVC with alpha keeps alpha with premultiplied colour. The YCbCr
+/// conversion is tagged BT.709.
 pub struct AppleEncoder {
     config: EncoderConfig,
     writer: Retained<AVAssetWriter>,
@@ -458,6 +459,11 @@ fn check_stall(quiet_since: Instant, waiting_for: &str) -> Result<(), MediaError
 
 /// Checks what AVFoundation cannot encode, before anything is created.
 fn check_support(config: &EncoderConfig) -> Result<(), MediaError> {
+    if config.codec == Codec::HevcAlpha && config.container()? == Container::Mp4 {
+        return Err(MediaError::invalid_config(
+            "the native encoder writes HEVC with alpha to .mov only; use .mov or --encoder ffmpeg",
+        ));
+    }
     if config.codec == Codec::Vp9 {
         return Err(MediaError::invalid_config("VP9 is not supported by the native encoder; use --encoder ffmpeg"));
     }
@@ -698,14 +704,24 @@ fn fill(lock: &PixelLock<'_>, frame: &Frame, alpha: Alpha) -> Result<(), MediaEr
 /// Converts one row of straight RGBA to BGRA. Colour is multiplied by alpha, so `Opaque` composites over black
 /// and `Premultiplied` is what the codec expects; `Straight` keeps colour. The alpha byte is 255 only for `Opaque`.
 fn convert_row(source: &[u8], target: &mut [u8], alpha: Alpha) {
-    for (pixel, out) in source.as_chunks::<4>().0.iter().zip(target.as_chunks_mut::<4>().0.iter_mut()) {
-        let [red, green, blue, pixel_alpha] = *pixel;
-        let colour = |channel: u8| match alpha {
-            Alpha::Straight => channel,
-            Alpha::Opaque | Alpha::Premultiplied => premultiply(channel, pixel_alpha),
-        };
-        let out_alpha = if alpha == Alpha::Opaque { 255 } else { pixel_alpha };
-        *out = [colour(blue), colour(green), colour(red), out_alpha];
+    let source = source.as_chunks::<4>().0;
+    let target = target.as_chunks_mut::<4>().0;
+    match alpha {
+        // An opaque row without a transparent pixel needs no multiply: every pixel is swizzled with alpha 255.
+        Alpha::Opaque if source.iter().all(|pixel| pixel[3] == 255) => {
+            swizzle(source, target, |channel, _| channel, |_| 255);
+        }
+        Alpha::Opaque => swizzle(source, target, premultiply, |_| 255),
+        Alpha::Straight => swizzle(source, target, |channel, _| channel, |alpha| alpha),
+        Alpha::Premultiplied => swizzle(source, target, premultiply, |alpha| alpha),
+    }
+}
+
+/// Writes RGBA pixels as BGRA. `colour` maps each colour channel with its pixel's alpha, and `out_alpha` maps the alpha.
+fn swizzle(source: &[[u8; 4]], target: &mut [[u8; 4]], colour: impl Fn(u8, u8) -> u8, out_alpha: impl Fn(u8) -> u8) {
+    for (pixel, out) in source.iter().zip(target.iter_mut()) {
+        let [red, green, blue, alpha] = *pixel;
+        *out = [colour(blue, alpha), colour(green, alpha), colour(red, alpha), out_alpha(alpha)];
     }
 }
 
@@ -766,6 +782,13 @@ mod tests {
         let mut target = [0u8; 4];
         convert_row(&[255, 0, 128, 128], &mut target, Alpha::Straight);
         assert_eq!(target, [128, 0, 255, 128]);
+    }
+
+    #[test]
+    fn opaque_row_mixing_alpha_255_and_128_is_composited_per_pixel() {
+        let mut target = [0u8; 8];
+        convert_row(&[1, 2, 3, 255, 255, 0, 128, 128], &mut target, Alpha::Opaque);
+        assert_eq!(target, [3, 2, 1, 255, 64, 0, 128, 255]);
     }
 
     #[test]

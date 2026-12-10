@@ -1341,20 +1341,21 @@ fn hevc_alpha_gap(backend: Backend) -> Option<String> {
     None
 }
 
-/// The alpha box through both backends. HEVC with alpha keeps the box's alpha, and its colour is premultiplied.
+/// The alpha box through both backends, and through ffmpeg into .mp4. HEVC with alpha keeps the box's alpha, and its
+/// colour is premultiplied.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_hevc_alpha_render_keeps_a_half_transparent_box_as_premultiplied_alpha() {
     if !have_ffmpeg() {
         return;
     }
-    for backend in [Backend::Native, Backend::Ffmpeg] {
+    for (backend, extension) in [(Backend::Native, "mov"), (Backend::Ffmpeg, "mov"), (Backend::Ffmpeg, "mp4")] {
         if let Some(why) = hevc_alpha_gap(backend) {
-            eprintln!("skipping {backend:?} HEVC with alpha: {why}");
+            eprintln!("skipping {backend:?} .{extension} HEVC with alpha: {why}");
             continue;
         }
-        let dir = scratch(&format!("hevc-alpha-{backend:?}"));
-        let output = dir.path().join("alpha.mov");
+        let dir = scratch(&format!("hevc-alpha-{backend:?}-{extension}"));
+        let output = dir.path().join(format!("alpha.{extension}"));
         let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
         job.codec = Codec::HevcAlpha;
         job.backend = backend;

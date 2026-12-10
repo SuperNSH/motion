@@ -103,11 +103,13 @@ struct RenderArgs {
     /// Video bitrate: 12M, 8000k or a raw bits-per-second number.
     #[arg(long)]
     bitrate: Option<String>,
-    /// Hardware: auto, software or videotoolbox (ffmpeg on macOS). The native encoders take auto and software.
+    /// Hardware: auto, software or videotoolbox (ffmpeg on macOS). The native encoders take auto and software;
+    /// hevc-alpha takes auto or videotoolbox only.
     #[arg(long, value_enum, default_value = "auto")]
     hardware: HardwareArg,
     /// Encoder: auto uses ffmpeg when it is installed. native is the platform's own encoder: AVFoundation on macOS
-    /// (H.264, HEVC, ProRes), Media Foundation on Windows (H.264, HEVC) or GStreamer on Linux (H.264, HEVC, VP9).
+    /// (H.264, HEVC, HEVC with alpha to .mov, ProRes), Media Foundation on Windows (H.264, HEVC) or GStreamer on Linux
+    /// (H.264, HEVC, VP9).
     #[arg(long, value_enum, default_value = "auto")]
     encoder: EncoderArg,
     /// Render only these frames, both ends included: 30-59.
@@ -475,7 +477,10 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
         && args.encoder != EncoderArg::Native
         && matches!(resolve_hardware(args.codec.into(), args.hardware.into()), Ok(Hardware::VideoToolbox))
     {
-        say!("note: --crf is ignored by VideoToolbox (fixed bitrate); use --bitrate or --hardware software");
+        // hevc-alpha has no software encoder, so the bit rate is its only rate control.
+        let fix =
+            if args.codec == CodecArg::HevcAlpha { "use --bitrate" } else { "use --bitrate or --hardware software" };
+        say!("note: --crf is ignored by VideoToolbox (fixed bitrate); {}", fix);
     }
     let mut job = RenderJob::new(&args.entry, &args.output);
     job.cancel = cancel.clone();

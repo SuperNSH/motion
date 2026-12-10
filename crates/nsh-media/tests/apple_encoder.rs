@@ -198,3 +198,14 @@ fn hevc_alpha_keeps_premultiplied_alpha() {
         }
     });
 }
+
+#[test]
+fn hevc_alpha_to_mp4_is_refused_by_the_native_encoder() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("alpha.mp4");
+    let config = native_config(&output, FrameSize::new(64, 64), Fps::new(30, 1), 1, Codec::HevcAlpha);
+    let error = Encoder::spawn(config).err().expect("the native encoder refuses .mp4 for HEVC with alpha");
+    assert_eq!(error.code(), code::INVALID_CONFIG, "{error}");
+    assert!(error.to_string().contains(".mov"), "{error}");
+    assert!(!output.exists(), "a refused encode left a file behind");
+}

@@ -207,9 +207,9 @@ included. Alpha is kept where the output format can hold it:
 |---|---|
 | PNG stills, PNG sequences | kept |
 | `.mov` with `prores4444` | kept (`yuva444p10le`) |
-| `.mov` or `.mp4` with `hevc-alpha` (macOS) | kept, colour premultiplied |
+| `.mov` with `hevc-alpha` (macOS, either encoder); `.mp4` with `hevc-alpha` (macOS, `--encoder ffmpeg` only) | kept, colour premultiplied |
 | `.webm` with `vp9`, transparent or translucent background | kept (`yuva420p`) |
-| JPEG, H.264, HEVC, ProRes 422 | dropped: the frame is composited over opaque black |
+| JPEG, H.264, plain HEVC (`hevc`), ProRes 422 | dropped: the frame is composited over opaque black |
 
 The painter clears to the background, so it is already in the frame: a translucent background shows over black at its alpha, once. A bad color fails the composition
 with `ERR_MOTION_COMPOSITION`.

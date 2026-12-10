@@ -20,7 +20,7 @@ pub enum Backend {
     Auto,
     /// The ffmpeg subprocess only.
     Ffmpeg,
-    /// The platform's own encoder: AVFoundation on macOS (H.264, HEVC, ProRes), Media Foundation on Windows
+    /// The platform's own encoder: AVFoundation on macOS (H.264, HEVC, HEVC with alpha to .mov, ProRes), Media Foundation on Windows
     /// (H.264, HEVC) and GStreamer on Linux (H.264, HEVC, VP9). It writes AAC or Opus audio.
     Native,
 }

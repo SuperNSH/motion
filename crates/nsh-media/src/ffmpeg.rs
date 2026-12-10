@@ -261,7 +261,7 @@ pub struct EncoderConfig {
     pub bitrate: Option<u64>,
     /// The ffmpeg VideoToolbox and software paths only; the native encoder ignores it.
     pub hardware: Hardware,
-    /// Output pixel format. `None` uses ProRes 4444 alpha, and opaque YUV 4:2:0 for the others;
+    /// Output pixel format. `None` uses ProRes 4444's YUVA, HEVC with alpha's AYUV, and opaque YUV 4:2:0 for the others;
     /// set `Yuva420p` to carry alpha in VP9. The native encoder accepts only the codec default.
     pub pix_fmt: Option<PixelFormat>,
     pub audio: Vec<AudioInput>,
@@ -322,6 +322,12 @@ impl EncoderConfig {
         let (even_width, even_height) = pix_fmt.even_dimensions();
         let odd = |value: u32| !value.is_multiple_of(2);
         if (even_width && odd(self.size.width)) || (even_height && odd(self.size.height)) {
+            if self.codec == Codec::HevcAlpha {
+                return Err(MediaError::invalid_config(format!(
+                    "HEVC with alpha needs an even width and height, got {}",
+                    self.size
+                )));
+            }
             let requirement = if even_height { "even width and height" } else { "an even width" };
             return Err(MediaError::invalid_config(format!(
                 "{pix_fmt} ({}) needs {requirement}, got {}",
@@ -515,20 +521,20 @@ fn requested_hardware(codec: Codec, hardware: Hardware) -> Result<Hardware, Medi
 /// list once per process, so the answer is the one `EncoderConfig::arguments` acts on.
 pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, MediaError> {
     let hardware = requested_hardware(codec, requested)?;
-    if requested != Hardware::Auto || hardware != Hardware::VideoToolbox {
-        return Ok(hardware);
-    }
-    let encoders = ffmpeg_encoders();
-    // Without ffmpeg the spawn reports that, and Backend::Auto then takes the native encoder.
+    // HEVC with alpha needs ffmpeg's VideoToolbox encoder for an explicit request too. Without ffmpeg the spawn
+    // reports that, and Backend::Auto then takes the native encoder.
     if codec == Codec::HevcAlpha {
-        return match encoders {
+        return match ffmpeg_encoders() {
             Some(listed) if !listed.contains("hevc_videotoolbox") => Err(MediaError::invalid_config(
                 "this ffmpeg has no hevc_videotoolbox encoder, which HEVC with alpha needs; use a newer ffmpeg or --encoder native",
             )),
-            _ => Ok(Hardware::VideoToolbox),
+            _ => Ok(hardware),
         };
     }
-    Ok(choose_auto_hardware(videotoolbox_encoder(codec), encoders))
+    if requested != Hardware::Auto || hardware != Hardware::VideoToolbox {
+        return Ok(hardware);
+    }
+    Ok(choose_auto_hardware(videotoolbox_encoder(codec), ffmpeg_encoders()))
 }
 
 fn videotoolbox_encoder(codec: Codec) -> Option<&'static str> {
@@ -1141,7 +1147,7 @@ mod tests {
         let mut config = EncoderConfig::new("out.mov", FrameSize::new(319, 240), Fps::new(30, 1), 30, Codec::HevcAlpha);
         config.hardware = Hardware::VideoToolbox;
         let error = config.validate().unwrap_err();
-        assert!(error.to_string().contains("ayuv (4:2:0 colour) needs even width and height"), "{error}");
+        assert!(error.to_string().contains("HEVC with alpha needs an even width and height, got 319x240"), "{error}");
     }
 
     #[test]

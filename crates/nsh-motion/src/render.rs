@@ -729,6 +729,15 @@ fn check_job(job: &RenderJob) -> Result<(), Error> {
     if job.codec == Codec::HevcAlpha && job.hardware == Hardware::Software {
         return Err(Error::invalid("HEVC with alpha needs VideoToolbox; use --hardware auto"));
     }
+    // AVAssetWriter writes HEVC with alpha to .mov only, so the native backend refuses .mp4 before the engine starts.
+    if job.codec == Codec::HevcAlpha
+        && job.backend == Backend::Native
+        && matches!(nsh_media::Container::from_path(&job.output), Ok(nsh_media::Container::Mp4))
+    {
+        return Err(Error::invalid(
+            "the native encoder writes HEVC with alpha to .mov only; use .mov or --encoder ffmpeg",
+        ));
+    }
     // VideoToolbox exists only on macOS; the native backend would otherwise take it as auto on Windows and Linux.
     if job.backend == Backend::Native && job.hardware == Hardware::VideoToolbox && !cfg!(target_os = "macos") {
         return Err(Error::invalid("--hardware videotoolbox is only available on macOS"));

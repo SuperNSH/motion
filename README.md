@@ -48,7 +48,7 @@ binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`. They ar
 - the audio of `preview --exact`, which ffmpeg muxes.
 
 Without ffmpeg, `--encoder auto` writes with the platform's own encoder when it takes the codec: AVFoundation on macOS
-(H.264, HEVC and ProRes, with AAC audio), Media Foundation on Windows (H.264 and HEVC, MP4 only), or GStreamer on Linux
+(H.264, HEVC, HEVC with alpha to `.mov` only, and ProRes, with AAC audio), Media Foundation on Windows (H.264 and HEVC, MP4 only), or GStreamer on Linux
 (H.264 and HEVC in MP4, VP9 in WebM with Opus audio, through `gst-launch-1.0`; it needs `gstreamer1.0-tools`,
 `-plugins-good`, `-plugins-bad`, `-plugins-ugly` and `gstreamer1.0-libav`). On Windows and Linux the audio is decoded and
 mixed in Rust at 48 kHz. Windows and Linux read Ogg Vorbis.
@@ -69,11 +69,11 @@ are refused unless `--force`.
 |---|---|---|
 | `-o, --out` | required | Output file; `.mp4`, `.mov` or `.webm` picks the container. |
 | `--composition ID` | first | Which `<Composition>` to render. |
-| `--codec` | `h264` | `h264`, `hevc`, `hevc-alpha` (macOS: HEVC with alpha, keeps transparency), `prores`, `prores4444`, `vp9`. |
+| `--codec` | `h264` | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores`, `prores4444`, `vp9`. |
 | `--crf N` | codec default | Quality for x264/x265/VP9. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
-| `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). The native Windows and Linux encoders take `auto` and `software`. |
-| `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9). |
+| `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
+| `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes, and HEVC with alpha to `.mov`; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9). |
 | `--frames A-B` | whole | Render only these frames (inclusive). |
 | `--concurrency N` | `min(4, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
@@ -424,9 +424,10 @@ includes the same three features, so CI downloads Skia instead of building it.
   the message `this composition draws a GPU view, and no GPU adapter was found`. A renderer that panics fails its render the same way.
 - One engine per render; N painters. The engine is not parallelized.
 - PNG stills/sequences always paint; held-frame dedupe applies to video only.
-- `--crf` has no effect with VideoToolbox (`h264`/`hevc` on macOS), which encodes at a fixed bitrate (12 Mbps
-  unless `--bitrate` is given). `render` prints a note when that applies; use `--hardware software` for CRF.
-- `--encoder native` has no VP9 on macOS or Windows, no ProRes outside macOS, and no Opus audio clips on any platform. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
+- `--crf` has no effect with VideoToolbox (`h264`, `hevc` and `hevc-alpha` on macOS), which encodes at a fixed bitrate (12 Mbps
+  unless `--bitrate` is given). `render` prints a note when that applies; use `--hardware software` for CRF, except for
+  `hevc-alpha`, which has no software path and takes `--bitrate` only.
+- `--encoder native` has no VP9 on macOS or Windows, no ProRes outside macOS, no HEVC with alpha outside macOS or to `.mp4`, and no Opus audio clips on any platform. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
   (12 Mbit/s at CRF 18, halved for every 6 steps higher). On Linux x264, x265 and VP9 take the CRF, and hardware encoders
   use a default bit rate. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.
 - The native encoder (macOS) fails with `ERR_MEDIA_NATIVE` when neither input accepts data for 120 s, which a loaded
@@ -434,7 +435,7 @@ includes the same three features, so CI downloads Skia instead of building it.
   then returns; the output is removed when AVFoundation finishes.
 - A `delayRender` that is never released holds the frame for up to 30 s. Ctrl-C ends that wait and the render
   stops with `ERR_MOTION_CANCELLED`.
-- H.264, HEVC, ProRes 422 and JPEG have no alpha: each frame is composited over opaque black. A transparent
+- H.264, plain HEVC (`hevc`), ProRes 422 and JPEG have no alpha: each frame is composited over opaque black. A transparent
   background shows as black, and a translucent one shows its colour at its alpha over black. See [backgrounds and alpha](docs/api.md#backgrounds-and-alpha).
 - Motion blur runs one engine step and one display list per sub-frame. Each distinct sub-frame list is painted
   once, so a moving scene costs about its sample count in paint time.
