@@ -1,19 +1,27 @@
-//! The encoder a render writes through: the ffmpeg subprocess everywhere, and AVFoundation on macOS.
+//! The encoder a render writes through: the ffmpeg subprocess everywhere, and the platform's own encoder with
+//! `Backend::Native`: AVFoundation on macOS, Media Foundation on Windows and GStreamer on Linux.
 
 #[cfg(target_os = "macos")]
 use crate::apple::{AppleCancel, AppleEncoder};
+#[cfg(target_os = "linux")]
+use crate::gstreamer::GStreamerEncoder;
+#[cfg(target_os = "windows")]
+use crate::windows::WindowsEncoder;
 use crate::{Codec, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Frame, MediaError};
+#[cfg(target_os = "windows")]
+use std::sync::{Arc, atomic::AtomicBool};
 
 /// Which encoder writes the video.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Backend {
-    /// ffmpeg when it is installed. Without ffmpeg and with `FFMPEG` unset, the native encoder on macOS when it
-    /// supports the codec.
+    /// ffmpeg when it is installed. Without ffmpeg and with `FFMPEG` unset, the platform's native encoder when
+    /// it supports the codec.
     #[default]
     Auto,
     /// The ffmpeg subprocess only.
     Ffmpeg,
-    /// AVFoundation only. macOS only; H.264, HEVC and ProRes, with audio.
+    /// The platform's own encoder: AVFoundation on macOS (H.264, HEVC, ProRes), Media Foundation on Windows
+    /// (H.264, HEVC) and GStreamer on Linux (H.264, HEVC, VP9). It writes AAC or Opus audio.
     Native,
 }
 
@@ -22,6 +30,10 @@ pub enum Encoder {
     Ffmpeg(FfmpegEncoder),
     #[cfg(target_os = "macos")]
     Apple(AppleEncoder),
+    #[cfg(target_os = "windows")]
+    Windows(WindowsEncoder),
+    #[cfg(target_os = "linux")]
+    GStreamer(GStreamerEncoder),
 }
 
 impl Encoder {
@@ -34,7 +46,7 @@ impl Encoder {
             Backend::Ffmpeg => FfmpegEncoder::spawn(config).map(Self::Ffmpeg),
             Backend::Native => native(config),
             Backend::Auto => {
-                let native_supported = native_supports(&config);
+                let native_supported = native_codec_supported(config.codec);
                 let fallback = config.clone();
                 match FfmpegEncoder::spawn(config) {
                     Ok(encoder) => Ok(Self::Ffmpeg(encoder)),
@@ -52,6 +64,10 @@ impl Encoder {
             Self::Ffmpeg(encoder) => encoder.config(),
             #[cfg(target_os = "macos")]
             Self::Apple(encoder) => encoder.config(),
+            #[cfg(target_os = "windows")]
+            Self::Windows(encoder) => encoder.config(),
+            #[cfg(target_os = "linux")]
+            Self::GStreamer(encoder) => encoder.config(),
         }
     }
 
@@ -61,6 +77,10 @@ impl Encoder {
             Self::Ffmpeg(encoder) => encoder.write_frame(frame),
             #[cfg(target_os = "macos")]
             Self::Apple(encoder) => encoder.write_frame(frame),
+            #[cfg(target_os = "windows")]
+            Self::Windows(encoder) => encoder.write_frame(frame),
+            #[cfg(target_os = "linux")]
+            Self::GStreamer(encoder) => encoder.write_frame(frame),
         }
     }
 
@@ -70,6 +90,10 @@ impl Encoder {
             Self::Ffmpeg(encoder) => encoder.finish(),
             #[cfg(target_os = "macos")]
             Self::Apple(encoder) => encoder.finish(),
+            #[cfg(target_os = "windows")]
+            Self::Windows(encoder) => encoder.finish(),
+            #[cfg(target_os = "linux")]
+            Self::GStreamer(encoder) => encoder.finish(),
         }
     }
 
@@ -79,6 +103,10 @@ impl Encoder {
             Self::Ffmpeg(encoder) => EncoderCancel::Ffmpeg(encoder.process()),
             #[cfg(target_os = "macos")]
             Self::Apple(encoder) => EncoderCancel::Apple(encoder.cancel_handle()),
+            #[cfg(target_os = "windows")]
+            Self::Windows(encoder) => EncoderCancel::Windows(encoder.cancel_flag()),
+            #[cfg(target_os = "linux")]
+            Self::GStreamer(encoder) => EncoderCancel::GStreamer(encoder.process()),
         }
     }
 }
@@ -91,13 +119,19 @@ impl From<FfmpegEncoder> for Encoder {
 
 /// Stops a running encode from another thread.
 ///
-/// For ffmpeg this kills the process. For the native encoder the writer thread notices within a
-/// millisecond, cancels AVAssetWriter and returns an error from the write or finish in progress.
+/// For ffmpeg and the GStreamer encoder this kills the process. For AVFoundation the writer thread notices within a
+/// millisecond, cancels AVAssetWriter and returns an error from the write or finish in progress. For Media Foundation
+/// a flag is set, which is checked before each sample is written; a write already blocked in Media Foundation is not
+/// interrupted.
 #[derive(Clone, Debug)]
 pub enum EncoderCancel {
     Ffmpeg(FfmpegProcess),
     #[cfg(target_os = "macos")]
     Apple(AppleCancel),
+    #[cfg(target_os = "windows")]
+    Windows(Arc<AtomicBool>),
+    #[cfg(target_os = "linux")]
+    GStreamer(FfmpegProcess),
 }
 
 impl EncoderCancel {
@@ -107,6 +141,10 @@ impl EncoderCancel {
             Self::Ffmpeg(process) => process.kill(),
             #[cfg(target_os = "macos")]
             Self::Apple(cancel) => cancel.kill(),
+            #[cfg(target_os = "windows")]
+            Self::Windows(flag) => flag.store(true, std::sync::atomic::Ordering::Release),
+            #[cfg(target_os = "linux")]
+            Self::GStreamer(process) => process.kill(),
         }
     }
 }
@@ -117,26 +155,38 @@ fn ffmpeg_path_unset() -> bool {
     std::env::var_os("FFMPEG").is_none_or(|value| value.is_empty())
 }
 
+/// Whether this build has a native encoder at all.
+const NATIVE_PLATFORM: bool = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
+
+/// Whether this platform's native encoder takes `codec`. The container and the rest of the configuration are
+/// checked when the encoder starts.
+fn native_codec_supported(codec: Codec) -> bool {
+    match codec {
+        Codec::H264 | Codec::Hevc => NATIVE_PLATFORM,
+        Codec::ProRes422 | Codec::ProRes4444 => cfg!(target_os = "macos"),
+        Codec::Vp9 => cfg!(target_os = "linux"),
+    }
+}
+
 /// Refuses a backend that cannot encode `codec` on this platform. It starts nothing, so a render can fail
 /// before the engine runs.
 pub fn check_backend(backend: Backend, codec: Codec) -> Result<(), MediaError> {
     if backend != Backend::Native {
         return Ok(());
     }
-    if !cfg!(target_os = "macos") {
-        return Err(MediaError::invalid_config("the native encoder is only available on macOS; use --encoder ffmpeg"));
+    if !NATIVE_PLATFORM {
+        return Err(MediaError::invalid_config(
+            "the native encoder needs macOS, Windows or Linux; use --encoder ffmpeg",
+        ));
     }
-    if codec == Codec::Vp9 {
-        return Err(MediaError::invalid_config("VP9 is not supported by the native encoder; use --encoder ffmpeg"));
+    if native_codec_supported(codec) {
+        return Ok(());
     }
-    Ok(())
-}
-
-/// Whether the native encoder can take this codec on this platform. The container and the rest of
-/// the configuration are checked when it starts.
-fn native_supports(config: &EncoderConfig) -> bool {
-    cfg!(target_os = "macos")
-        && matches!(config.codec, Codec::H264 | Codec::Hevc | Codec::ProRes422 | Codec::ProRes4444)
+    let platform = match codec {
+        Codec::Vp9 => "VP9 is only supported by the native encoder on Linux",
+        _ => "ProRes is only supported by the native encoder on macOS",
+    };
+    Err(MediaError::invalid_config(format!("{platform}; use --encoder ffmpeg")))
 }
 
 #[cfg(target_os = "macos")]
@@ -144,7 +194,17 @@ fn native(config: EncoderConfig) -> Result<Encoder, MediaError> {
     AppleEncoder::new(config).map(Encoder::Apple)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn native(config: EncoderConfig) -> Result<Encoder, MediaError> {
+    WindowsEncoder::new(config).map(Encoder::Windows)
+}
+
+#[cfg(target_os = "linux")]
+fn native(config: EncoderConfig) -> Result<Encoder, MediaError> {
+    GStreamerEncoder::new(config).map(Encoder::GStreamer)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn native(_config: EncoderConfig) -> Result<Encoder, MediaError> {
-    Err(MediaError::invalid_config("the native encoder is only available on macOS; use --encoder ffmpeg"))
+    Err(MediaError::invalid_config("the native encoder needs macOS, Windows or Linux; use --encoder ffmpeg"))
 }

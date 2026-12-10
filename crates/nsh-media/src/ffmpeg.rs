@@ -518,7 +518,8 @@ fn choose_auto_hardware(encoder: Option<&str>, listed: Option<&HashSet<String>>)
 pub struct FfmpegProcess(Arc<Mutex<Child>>);
 
 impl FfmpegProcess {
-    fn new(child: Child) -> Self {
+    /// Wraps a running child. The GStreamer encoder shares this process type.
+    pub(crate) fn new(child: Child) -> Self {
         Self(Arc::new(Mutex::new(child)))
     }
 
@@ -533,7 +534,7 @@ impl FfmpegProcess {
 
     /// Waits for ffmpeg to exit and kills it once `limit` has passed. It polls `try_wait`, so the
     /// lock is free for `kill` while the wait runs.
-    fn wait(&self, limit: Option<Duration>) -> std::io::Result<ExitStatus> {
+    pub(crate) fn wait(&self, limit: Option<Duration>) -> std::io::Result<ExitStatus> {
         let deadline = limit.map(|limit| Instant::now() + limit);
         loop {
             let status = self.lock().try_wait()?;
@@ -701,7 +702,7 @@ impl Drop for FfmpegEncoder {
 }
 
 /// ffmpeg messages can contain non-UTF-8 bytes (typically in paths); a lossy read keeps them.
-fn read_stderr(mut pipe: impl Read) -> String {
+pub(crate) fn read_stderr(mut pipe: impl Read) -> String {
     let mut bytes = Vec::new();
     let _ = pipe.read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).into_owned()

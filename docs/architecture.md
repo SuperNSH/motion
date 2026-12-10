@@ -24,6 +24,8 @@
                           ▼
                         ffmpeg ── rawvideo RGBA → H.264/HEVC/ProRes/VP9 + AAC/Opus
                         AVFoundation (macOS) ── BGRA buffers → H.264/HEVC/ProRes + AAC
+                        Media Foundation (Windows) ── NV12 buffers → H.264/HEVC + AAC, MP4
+                        GStreamer (Linux) ── NV12 on stdin → gst-launch-1.0 → H.264/HEVC/VP9 + AAC/Opus
 ```
 
 ## Threads
@@ -32,8 +34,8 @@
 |---|---|---|
 | engine (`nsh-motion-engine`) | `LocalEngine`, `nsh_scene::Scene`, `SkiaTextEngine`, a preload-only `Painter` | Steps frames **in order from 0**, applies batches, ticks the scene at `k / fps`, builds the display list and sends it to the paint queue. Image decodes are checked here before painting. |
 | painters (`nsh-motion-paint-N`) | one `nsh_render::Painter` each, and one blend accumulator | Dequeue lists, paint straight RGBA into a fresh buffer (or average a frame's sub-frame lists), hand it to the sink. A `Painter` owns Skia objects and is created inside the thread. |
-| pump (`nsh-motion-pump`) | `OrderedWriter` | Writes frames to the encoder (ffmpeg, or AVFoundation on macOS) strictly by output index. A frame whose display-list hash equals the previous painted frame's is not repainted: the pump repeats the previous pixels. |
-| writer (`nsh-media-writer`) | ffmpeg's stdin, or the AVAssetWriter | Owned by `OrderedWriter`; drains ffmpeg's stderr on its own thread. The native encoder runs on this thread too and interleaves audio with video. |
+| pump (`nsh-motion-pump`) | `OrderedWriter` | Writes frames to the encoder (ffmpeg, or the platform's native encoder) strictly by output index. A frame whose display-list hash equals the previous painted frame's is not repainted: the pump repeats the previous pixels. |
+| writer (`nsh-media-writer`) | ffmpeg's stdin, or the native encoder | Owned by `OrderedWriter`; drains ffmpeg's stderr on its own thread. The native encoder runs on this thread too and interleaves audio with video. Media Foundation starts COM and Media Foundation on this thread, with the first frame. |
 | caller | the progress callback | Receives an event per stepped frame and per written frame. |
 
 All handoffs are bounded channels, so a slow encoder back-pressures the painters and the engine
@@ -92,7 +94,13 @@ ffmpeg's inputs are fixed when it starts, so clips must be known before the firs
 encoder builds its audio composition at the same point.
 `<Audio>` registers a clip when the component mounts, which can be inside a `<Sequence>` that shows
 much later. Video renders therefore make a cheap engine-only pre-pass over 0..duration-1 to collect
-`driver.audio_clips()`; painting then runs a second engine from frame 0. File paths resolve against
+`driver.audio_clips()`; painting then runs a second engine from frame 0.
+
+The Windows and Linux native encoders mix the clips in Rust (`crates/nsh-media/src/mix.rs`). Each clip is decoded with symphonia
+(gapless, so encoder delay is trimmed), resampled to 48 kHz with a windowed-sinc kernel, downmixed to stereo and summed at its
+volume, then clamped to -1..1, as ffmpeg's `amix` with `normalize=0` sums them. Only the clips that are playing are open. Media
+Foundation receives the mix in blocks, written half a second ahead of each video frame; GStreamer reads a WAV file that holds
+the whole mix, written before the pipeline starts. File paths resolve against
 the entry's app directory; `http(s)` and `data:` sources are rejected with a clear error.
 
 ## Preview window
@@ -117,7 +125,7 @@ and `index.tsx` gained the registry and the preview branch, which a render never
 |---|---|---|
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
 | `crates/nsh-render` | `SkiaTextEngine` (measurement/layout) and `Painter` (CPU raster, straight RGBA) | `nsh-core`, `nsh-scene`, `skia-safe` |
-| `crates/nsh-media` | PNG stills, ffmpeg encoder subprocess, native AVFoundation encoder (macOS), ordered writer, audio muxing, ffprobe | `png`, `jpeg-encoder`, `serde_json`; on macOS the `objc2` family and `block2` |
+| `crates/nsh-media` | PNG stills, ffmpeg encoder subprocess, native encoders (AVFoundation on macOS, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), NV12/BT.709 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`, `symphonia`; on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
 | `crates/nsh-motion` | TSX bundling, frame driver, render pipeline, CLI | all of the above, `nsh-engine`, `clap` |
 
 The authoring module lives in `tsx/` and is embedded into the binary (`include_str!`) and extracted

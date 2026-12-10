@@ -98,10 +98,11 @@ struct RenderArgs {
     /// Video bitrate: 12M, 8000k or a raw bits-per-second number.
     #[arg(long)]
     bitrate: Option<String>,
-    /// Hardware for the ffmpeg encoder: auto, software or videotoolbox.
+    /// Hardware: auto, software or videotoolbox (ffmpeg on macOS). The native encoders take auto and software.
     #[arg(long, value_enum, default_value = "auto")]
     hardware: HardwareArg,
-    /// Encoder: auto uses ffmpeg when it is installed; native is AVFoundation (macOS, H.264, HEVC and ProRes).
+    /// Encoder: auto uses ffmpeg when it is installed. native is the platform's own encoder: AVFoundation on macOS
+    /// (H.264, HEVC, ProRes), Media Foundation on Windows (H.264, HEVC) or GStreamer on Linux (H.264, HEVC, VP9).
     #[arg(long, value_enum, default_value = "auto")]
     encoder: EncoderArg,
     /// Render only these frames, both ends included: 30-59.
