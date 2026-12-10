@@ -212,6 +212,7 @@ struct FramesArgs {
 }
 
 #[derive(Args)]
+#[group(id = "mode", args = ["video", "exact"])]
 struct PreviewArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
@@ -222,16 +223,16 @@ struct PreviewArgs {
     #[arg(long, conflicts_with = "video")]
     exact: bool,
     /// The composition id to show (with --video or --exact); defaults to the first registered one.
-    #[arg(long)]
+    #[arg(long, requires = "mode")]
     composition: Option<String>,
     /// Re-render when a file next to the entry changes (with --video).
     #[arg(long, requires = "video")]
     watch: bool,
     /// Device pixels per point (with --video or --exact); defaults to 0.5.
-    #[arg(long)]
+    #[arg(long, requires = "mode")]
     scale: Option<f32>,
     /// A JSON object merged over the composition's defaultProps (with --video or --exact).
-    #[arg(long)]
+    #[arg(long, requires = "mode")]
     props: Option<String>,
     /// Suppress the progress line (with --video).
     #[arg(long, requires = "video")]
@@ -526,7 +527,6 @@ fn run_inspect(video: &Path) -> Result<(), Error> {
 /// Runs `nsh run` on the entry's preview app until its window closes or the command is interrupted. Returns
 /// nsh's exit status.
 fn run_player(args: PreviewArgs, cancel: &Cancel) -> Result<u8, Error> {
-    refuse_rendered_flags(&args)?;
     let nsh = nsh_motion::preview::nsh_binary(std::env::var_os("NSH").as_deref(), std::env::var_os("PATH").as_deref())?;
     let (width, height) = compositions(&args.entry)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
     let prepared = nsh_motion::preview::prepare(&args.entry)?;
@@ -554,14 +554,6 @@ fn run_player(args: PreviewArgs, cancel: &Cancel) -> Result<u8, Error> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-}
-
-/// The options that only the rendered and exact previews read: the window takes none of them.
-fn refuse_rendered_flags(args: &PreviewArgs) -> Result<(), Error> {
-    if args.composition.is_some() || args.scale.is_some() || args.props.is_some() {
-        return Err(Error::invalid("--composition, --scale and --props need --video or --exact"));
-    }
-    Ok(())
 }
 
 /// Serves the composition's frames as the renderer paints them, and opens the page, until Ctrl-C.

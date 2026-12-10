@@ -1378,7 +1378,11 @@ pub(crate) fn audio_track(
     if inputs.is_empty() {
         return Ok(false);
     }
-    nsh_media::encode_audio(output, &inputs, duration_s)?;
+    let encoded = nsh_media::encode_audio(output, &inputs, duration_s, || cancel.is_cancelled());
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    encoded?;
     Ok(true)
 }
 

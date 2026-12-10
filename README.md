@@ -143,6 +143,8 @@ above can differ slightly. It needs no `nsh` binary.
 - The engine steps forward only. Scrubbing back in a long composition restarts it from frame 0 and steps through every
   frame before the one asked for: a 10-minute composition at 30 fps takes 18,000 steps. While the page is idle the server
   prefetches the 30 frames after the last one.
+- One tab at a time is meant. Two pages on one composition take turns: each one's newest request supersedes the
+  other's, so both can see frames answered with 503 for as long as both are open.
 - Audio is mixed once per version by ffmpeg and played by the page at 1x; other speeds are muted.
 - Ctrl-C stops the server and exits with status 130.
 

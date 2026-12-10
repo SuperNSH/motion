@@ -382,7 +382,7 @@ impl EncoderConfig {
         pair(&mut args, "-color_range", "tv");
 
         if !self.audio.is_empty() {
-            let (graph, label) = audio_graph(&self.audio);
+            let (graph, label) = audio_graph(&self.audio, 1);
             pair(&mut args, "-filter_complex", graph);
             pair(&mut args, "-map", "0:v:0");
             pair(&mut args, "-map", format!("[{label}]"));
@@ -730,10 +730,11 @@ fn video_filter(pix_fmt: PixelFormat) -> String {
     )
 }
 
-fn audio_graph(audio: &[AudioInput]) -> (String, String) {
+/// The filter chains that mix `audio`. Its inputs are numbered from `first_input`: 1 after the video pipe.
+fn audio_graph(audio: &[AudioInput], first_input: usize) -> (String, String) {
     let mut chains = Vec::with_capacity(audio.len() + 1);
     for (index, input) in audio.iter().enumerate() {
-        let mut chain = format!("[{}:a]atrim=start={}", index + 1, seconds(input.trim_start_s));
+        let mut chain = format!("[{}:a]atrim=start={}", first_input + index, seconds(input.trim_start_s));
         if let Some(end) = input.trim_end_s {
             chain.push_str(&format!(":end={}", seconds(end)));
         }
@@ -749,23 +750,57 @@ fn audio_graph(audio: &[AudioInput]) -> (String, String) {
     (chains.join(";"), "aout".to_string())
 }
 
-/// Mixes `audio` into an AAC file at `output` (an `.m4a`), `duration_s` long. The caller checks the clips
-/// exist first: with none, the mix is silence and there is nothing to write.
-pub fn encode_audio(output: impl AsRef<Path>, audio: &[AudioInput], duration_s: f64) -> Result<(), MediaError> {
+/// Mixes `audio` into an AAC file at `output` (an `.m4a`), `duration_s` long. The caller checks the clips exist first.
+/// ffmpeg is killed and reaped when `cancelled` returns true; the caller removes the partial file.
+pub fn encode_audio(
+    output: impl AsRef<Path>,
+    audio: &[AudioInput],
+    duration_s: f64,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), MediaError> {
     let binary = ffmpeg_binary();
     let args = audio_only_arguments(output.as_ref(), audio, duration_s);
-    let run = Command::new(&binary).args(&args).stdin(Stdio::null()).output().map_err(|error| {
+    let mut command = Command::new(&binary);
+    command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    // As the encoder does: a terminal Ctrl-C reaches the caller, not ffmpeg.
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             MediaError::ffmpeg_not_found(&binary)
         } else {
             MediaError::io(format!("spawn {binary}"), error)
         }
     })?;
-    if run.status.success() {
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| MediaError::io("ffmpeg stderr", std::io::Error::other("stderr was not piped")))?;
+    let stderr = thread::Builder::new()
+        .name("nsh-media-ffmpeg-audio".into())
+        .spawn(move || read_stderr(stderr_pipe))
+        .map_err(|error| MediaError::io("spawn the ffmpeg stderr thread", error))?;
+    let process = FfmpegProcess::new(child);
+    let status = loop {
+        if cancelled() {
+            process.kill();
+            let _ = process.wait(None);
+            let _ = stderr.join();
+            return Err(MediaError::FfmpegFailed { status: "cancelled".into(), stderr_tail: String::new() });
+        }
+        let polled = process.lock().try_wait().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
+        if let Some(status) = polled {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = stderr.join().unwrap_or_default();
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
-    Err(MediaError::FfmpegFailed { status: run.status.to_string(), stderr_tail: stderr_tail(&stderr) })
+    Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) })
 }
 
 /// The ffmpeg arguments of `encode_audio`: the clips mixed as `audio_graph` mixes them, no video, AAC, `duration_s` long.
@@ -777,7 +812,7 @@ fn audio_only_arguments(output: &Path, audio: &[AudioInput], duration_s: f64) ->
     for input in audio {
         pair(&mut args, "-i", input.path.as_os_str());
     }
-    let (graph, label) = audio_graph(audio);
+    let (graph, label) = audio_graph(audio, 0);
     pair(&mut args, "-filter_complex", graph);
     pair(&mut args, "-map", format!("[{label}]"));
     flag(&mut args, "-vn");

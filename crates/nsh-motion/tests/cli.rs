@@ -718,3 +718,26 @@ fn hardware_without_ffmpeg_is_an_error_not_ignored() {
     assert!(stderr.contains("--hardware needs ffmpeg"), "{stderr}");
     assert!(!output.exists());
 }
+
+#[test]
+fn preview_flags_need_video_or_exact() {
+    let dir = scratch("preview-mode");
+    let entry = dir.path().join("video.tsx");
+    let cases: [&[&str]; 3] = [&["--composition", "main"], &["--scale", "1"], &["--props", "{}"]];
+    for flags in cases {
+        let output = run(Command::new(binary()).arg("preview").arg(&entry).args(flags).env("PATH", dir.path()));
+        assert_eq!(output.status.code(), Some(2), "{flags:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+#[test]
+fn preview_exact_conflicts_with_video_and_port_and_no_open_need_exact() {
+    let dir = scratch("preview-exact-flags");
+    let entry = dir.path().join("video.tsx");
+    let both = run(Command::new(binary()).args(["preview", "--exact", "--video"]).arg(&entry).env("PATH", dir.path()));
+    assert_eq!(both.status.code(), Some(2), "{}", String::from_utf8_lossy(&both.stderr));
+    let port = run(Command::new(binary()).arg("preview").arg(&entry).args(["--port", "1"]).env("PATH", dir.path()));
+    assert_eq!(port.status.code(), Some(2), "{}", String::from_utf8_lossy(&port.stderr));
+    let no_open = run(Command::new(binary()).arg("preview").arg(&entry).arg("--no-open").env("PATH", dir.path()));
+    assert_eq!(no_open.status.code(), Some(2), "{}", String::from_utf8_lossy(&no_open.stderr));
+}

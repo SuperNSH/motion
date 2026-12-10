@@ -1,11 +1,12 @@
 //! The exact preview's contract over HTTP: the page, the state, frames that are the renderer's own pictures, the
-//! Host check, version and range errors, rebuilds on save and the shutdown. Every socket read has a timeout.
+//! request checks, versions, rebuilds on save, audio, supersession and the shutdown. Every socket read has a timeout.
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::{Path, PathBuf},
     process::Command,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -17,8 +18,10 @@ use nsh_motion::{
 };
 use serde_json::Value;
 
+const COMPOSITION: &str = "animated";
+
 fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 fn scratch(name: &str) -> tempfile::TempDir {
@@ -28,12 +31,31 @@ fn scratch(name: &str) -> tempfile::TempDir {
 /// The animated fixture copied into a directory the test can change.
 fn entry_in(dir: &Path) -> PathBuf {
     let entry = dir.join("video.tsx");
-    std::fs::copy(fixture("animated.tsx"), &entry).expect("copies the fixture");
+    std::fs::copy(fixture("render/animated.tsx"), &entry).expect("copies the fixture");
     entry
 }
 
-fn start(entry: &Path) -> Server {
-    Server::start(ExactOptions::new(entry)).expect("the server starts")
+/// Starts a server and waits until its first build has a composition or an error. Returns the server and its version.
+fn start(entry: &Path) -> (Server, u64) {
+    let server = Server::start(ExactOptions::new(entry)).expect("the server starts");
+    let state = wait_for(server.port(), |state| {
+        state["compositions"].as_array().is_some_and(|list| !list.is_empty()) || !state["error"].is_null()
+    });
+    let version = state["version"].as_u64().expect("a version");
+    (server, version)
+}
+
+/// Polls /api/state until 'ready' holds. Panics after a minute.
+fn wait_for(port: u16, ready: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        let state = get(port, "/api/state").json();
+        if ready(&state) {
+            return state;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the state did not reach the expected form within a minute");
 }
 
 struct Reply {
@@ -52,18 +74,7 @@ impl Reply {
     }
 }
 
-/// One request with `Connection: close`, read to the end of the response.
-fn request(port: u16, host: &str, path: &str, extra: &[(&str, &str)]) -> Reply {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
-    stream.set_read_timeout(Some(Duration::from_secs(20))).expect("a read timeout");
-    let mut text = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
-    for (name, value) in extra {
-        text.push_str(&format!("{name}: {value}\r\n"));
-    }
-    text.push_str("\r\n");
-    stream.write_all(text.as_bytes()).expect("writes the request");
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).expect("the server closes the response");
+fn parse_reply(raw: &[u8]) -> Reply {
     let split = raw.windows(4).position(|window| window == b"\r\n\r\n").expect("a response head");
     let head = String::from_utf8_lossy(&raw[..split]).into_owned();
     let mut lines = head.split("\r\n");
@@ -74,6 +85,26 @@ fn request(port: u16, host: &str, path: &str, extra: &[(&str, &str)]) -> Reply {
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
         .collect();
     Reply { status, headers, body: raw[split + 4..].to_vec() }
+}
+
+/// Sends exactly 'text' and reads the response to its end. The socket read has a timeout.
+fn raw(port: u16, text: &str) -> Reply {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+    stream.set_read_timeout(Some(Duration::from_secs(20))).expect("a read timeout");
+    stream.write_all(text.as_bytes()).expect("writes the request");
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).expect("the server closes the response");
+    parse_reply(&bytes)
+}
+
+/// One request with 'Connection: close'.
+fn request(port: u16, host: &str, path: &str, extra: &[(&str, &str)]) -> Reply {
+    let mut text = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    for (name, value) in extra {
+        text.push_str(&format!("{name}: {value}\r\n"));
+    }
+    text.push_str("\r\n");
+    raw(port, &text)
 }
 
 fn get(port: u16, path: &str) -> Reply {
@@ -89,7 +120,7 @@ fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     (info.width, info.height, buffer)
 }
 
-/// The picture `render_still` paints for `frame` at `scale`, as decoded pixels.
+/// The picture 'render_still' paints for 'frame' at 'scale', as decoded pixels.
 fn still(entry: &Path, frame: u32, scale: f32) -> (u32, u32, Vec<u8>) {
     let dir = scratch("still");
     let output = dir.path().join("still.png");
@@ -100,11 +131,21 @@ fn still(entry: &Path, frame: u32, scale: f32) -> (u32, u32, Vec<u8>) {
     decode_png(&std::fs::read(&output).expect("the still"))
 }
 
+/// Asks for each frame in order from one server, and checks every answer against the render's still.
+fn assert_frames_match_stills(port: u16, version: u64, comp: &str, entry: &Path, frames: &[u32]) {
+    for &frame in frames {
+        let reply = get(port, &format!("/frame/{version}/{comp}/{frame}.png?scale=0.5"));
+        assert_eq!(reply.status, 200, "frame {frame}: {}", String::from_utf8_lossy(&reply.body));
+        assert_eq!(decode_png(&reply.body), still(entry, frame, 0.5), "frame {frame} is the render's picture");
+    }
+}
+
 #[test]
 fn serves_the_page_and_the_state_with_the_security_headers() {
     let dir = scratch("page");
-    let server = start(&entry_in(dir.path()));
+    let (server, version) = start(&entry_in(dir.path()));
     let port = server.port();
+    assert!(version > 1_000_000_000, "the first version is the start-up time in seconds, got {version}");
 
     let page = get(port, "/");
     assert_eq!(page.status, 200);
@@ -112,14 +153,16 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     assert!(String::from_utf8_lossy(&page.body).contains("<!doctype html>"));
     assert_eq!(page.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(page.header("cache-control"), Some("no-store"));
+    assert_eq!(page.header("cross-origin-resource-policy"), Some("same-origin"));
+    assert_eq!(page.header("content-security-policy"), Some("frame-ancestors 'none'"));
     assert!(page.header("access-control-allow-origin").is_none(), "no CORS headers");
 
     let state = get(port, "/api/state").json();
-    assert_eq!(state["version"], 1);
-    assert_eq!(state["selected"], "animated");
+    assert_eq!(state["version"], version);
+    assert_eq!(state["selected"], COMPOSITION);
     assert!(state["error"].is_null());
     let composition = &state["compositions"][0];
-    assert_eq!(composition["id"], "animated");
+    assert_eq!(composition["id"], COMPOSITION);
     assert_eq!(composition["width"], 320);
     assert_eq!(composition["height"], 180);
     assert_eq!(composition["durationInFrames"], 12);
@@ -131,10 +174,10 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
 fn frame_five_is_the_render_still_of_frame_five() {
     let dir = scratch("frame");
     let entry = entry_in(dir.path());
-    let server = start(&entry);
+    let (server, version) = start(&entry);
     let port = server.port();
 
-    let reply = get(port, "/frame/1/animated/5.png?scale=0.5");
+    let reply = get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=0.5"));
     assert_eq!(reply.status, 200);
     assert_eq!(reply.header("content-type"), Some("image/png"));
     assert_eq!(reply.header("cache-control"), Some("max-age=3600, immutable"));
@@ -142,47 +185,74 @@ fn frame_five_is_the_render_still_of_frame_five() {
     assert_eq!((width, height), (160, 90));
     assert_eq!((width, height, pixels.clone()), still(&entry, 5, 0.5), "the frame is the render's picture");
 
-    let first = decode_png(&get(port, "/frame/1/animated/0.png?scale=0.5").body);
+    let first = decode_png(&get(port, &format!("/frame/{version}/{COMPOSITION}/0.png?scale=0.5")).body);
     assert_ne!(first.2, pixels, "the picture moves: frame 0 and frame 5 differ");
     server.shutdown();
 }
 
 #[test]
-fn a_frame_behind_the_engine_restarts_it_and_still_matches() {
-    let dir = scratch("back");
+fn consecutive_frames_and_a_frame_behind_the_engine_match_the_stills() {
+    let dir = scratch("sequence");
     let entry = entry_in(dir.path());
-    let server = start(&entry);
-    let port = server.port();
-    let _ahead = get(port, "/frame/1/animated/7.png?scale=0.5");
-    let back = get(port, "/frame/1/animated/2.png?scale=0.5");
-    assert_eq!(back.status, 200);
-    assert_eq!(decode_png(&back.body), still(&entry, 2, 0.5));
+    let (server, version) = start(&entry);
+    assert_frames_match_stills(server.port(), version, COMPOSITION, &entry, &[3, 4, 8, 2]);
     server.shutdown();
 }
 
 #[test]
-fn jpeg_frames_and_the_format_parameter_are_served() {
-    let dir = scratch("jpeg");
-    let server = start(&entry_in(dir.path()));
-    let port = server.port();
-    let jpeg = get(port, "/frame/1/animated/3.jpg?scale=0.5");
-    assert_eq!(jpeg.status, 200);
-    assert_eq!(jpeg.header("content-type"), Some("image/jpeg"));
-    assert_eq!(&jpeg.body[..2], &[0xff, 0xd8], "a JPEG starts with SOI");
-    let forced = get(port, "/frame/1/animated/3.jpg?scale=0.5&format=png");
-    assert_eq!(forced.header("content-type"), Some("image/png"));
+fn motion_blur_frames_match_the_stills() {
+    let dir = scratch("blur");
+    let entry = dir.path().join("video.tsx");
+    let source = std::fs::read_to_string(fixture("render/motion-box.tsx")).expect("the fixture");
+    let blurred =
+        source.replace("durationInFrames={8}", "durationInFrames={8} motionBlur={{ samples: 4, shutterAngle: 180 }}");
+    assert_ne!(blurred, source, "the fixture has a composition to blur");
+    std::fs::write(&entry, blurred).expect("writes the blurred composition");
+    let (server, version) = start(&entry);
+    assert_frames_match_stills(server.port(), version, "box", &entry, &[3, 4, 6, 2]);
     server.shutdown();
+}
+
+#[test]
+fn a_registered_font_is_painted_the_same_as_the_still() {
+    let dir = scratch("font");
+    let root = dir.path().join("app");
+    copy_dir(&fixture("fonts"), &root);
+    let entry = root.join("late.tsx");
+    let (server, version) = start(&entry);
+    let comp = std::fs::read_to_string(&entry)
+        .expect("the entry")
+        .split("id=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("a composition id")
+        .to_owned();
+    assert_frames_match_stills(server.port(), version, &comp, &entry, &[3, 4]);
+    server.shutdown();
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("a directory");
+    for entry in std::fs::read_dir(from).expect("the fixture directory") {
+        let entry = entry.expect("an entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("a file type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).expect("copies a fixture file");
+        }
+    }
 }
 
 #[test]
 fn frames_out_of_range_and_unknown_compositions_are_not_found() {
     let dir = scratch("range");
-    let server = start(&entry_in(dir.path()));
+    let (server, version) = start(&entry_in(dir.path()));
     let port = server.port();
-    let past = get(port, "/frame/1/animated/12.png?scale=0.5");
+    let past = get(port, &format!("/frame/{version}/{COMPOSITION}/12.png?scale=0.5"));
     assert_eq!(past.status, 404);
     assert_eq!(past.json()["error"]["code"], "ERR_EXACT_FRAME_RANGE");
-    let unknown = get(port, "/frame/1/nope/1.png?scale=0.5");
+    let unknown = get(port, &format!("/frame/{version}/nope/1.png?scale=0.5"));
     assert_eq!(unknown.status, 404);
     assert_eq!(unknown.json()["error"]["code"], "ERR_EXACT_NOT_FOUND");
     assert_eq!(get(port, "/nope").status, 404);
@@ -192,55 +262,92 @@ fn frames_out_of_range_and_unknown_compositions_are_not_found() {
 #[test]
 fn a_foreign_host_is_refused_and_the_loopback_names_are_allowed() {
     let dir = scratch("host");
-    let server = start(&entry_in(dir.path()));
+    let (server, _) = start(&entry_in(dir.path()));
     let port = server.port();
-    let foreign = request(port, "evil.example", "/api/state", &[]);
-    assert_eq!(foreign.status, 403);
-    let other_port = request(port, &format!("127.0.0.1:{}", port.wrapping_add(1)), "/api/state", &[]);
-    assert_eq!(other_port.status, 403);
+    assert_eq!(request(port, "evil.example", "/api/state", &[]).status, 403);
+    assert_eq!(request(port, &format!("127.0.0.1:{}", port.wrapping_add(1)), "/api/state", &[]).status, 403);
     assert_eq!(request(port, &format!("localhost:{port}"), "/api/state", &[]).status, 200);
     server.shutdown();
 }
 
 #[test]
-fn a_bad_method_and_an_oversized_head_are_refused() {
-    let dir = scratch("methods");
-    let server = start(&entry_in(dir.path()));
+fn a_missing_host_is_forbidden_and_two_hosts_are_a_bad_request() {
+    let dir = scratch("hosts");
+    let (server, _) = start(&entry_in(dir.path()));
     let port = server.port();
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
-    stream.set_read_timeout(Some(Duration::from_secs(20))).expect("a read timeout");
-    stream
-        .write_all(
-            format!("POST /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
-        )
-        .expect("writes");
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).expect("the response");
-    assert!(raw.starts_with("HTTP/1.1 405"), "{raw}");
+    let missing = raw(port, "GET /api/state HTTP/1.1\r\nConnection: close\r\n\r\n");
+    assert_eq!(missing.status, 403);
+    let two = raw(
+        port,
+        &format!(
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert_eq!(two.status, 400);
+    server.shutdown();
+}
 
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
-    stream.set_read_timeout(Some(Duration::from_secs(20))).expect("a read timeout");
+#[test]
+fn cross_site_requests_are_refused_and_same_origin_passes() {
+    let dir = scratch("site");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let host = format!("127.0.0.1:{port}");
+    assert_eq!(request(port, &host, "/api/state", &[("Sec-Fetch-Site", "cross-site")]).status, 403);
+    assert_eq!(request(port, &host, "/api/state", &[("Sec-Fetch-Site", "same-site")]).status, 403);
+    assert_eq!(request(port, &host, "/api/state", &[("Sec-Fetch-Site", "same-origin")]).status, 200);
+    assert_eq!(request(port, &host, "/api/state", &[("Sec-Fetch-Site", "none")]).status, 200);
+    server.shutdown();
+}
+
+#[test]
+fn scales_that_are_not_numbers_or_too_large_are_refused() {
+    let dir = scratch("scale");
+    let (server, version) = start(&entry_in(dir.path()));
+    let port = server.port();
+    for scale in ["NaN", "1e9", "0", "-1"] {
+        let reply = get(port, &format!("/frame/{version}/{COMPOSITION}/1.png?scale={scale}"));
+        assert_eq!(reply.status, 400, "scale {scale}");
+    }
+    server.shutdown();
+}
+
+#[test]
+fn a_request_body_and_a_bad_method_and_an_oversized_head_are_refused() {
+    let dir = scratch("refused");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let host = format!("127.0.0.1:{port}");
+    let body = raw(
+        port,
+        &format!("POST /api/state HTTP/1.1\r\nHost: {host}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"),
+    );
+    assert_eq!(body.status, 400);
+    let chunked = raw(
+        port,
+        &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(chunked.status, 400);
+    let method = raw(port, &format!("POST /api/state HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"));
+    assert_eq!(method.status, 405);
+    // The refused head is longer than the server reads, so the leftovers must be drained for the answer to arrive.
     let padding = "a".repeat(9000);
-    stream
-        .write_all(format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pad: {padding}\r\n\r\n").as_bytes())
-        .expect("writes");
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).expect("the response");
-    assert!(raw.starts_with("HTTP/1.1 431"), "{raw}");
+    let oversized = raw(port, &format!("GET / HTTP/1.1\r\nHost: {host}\r\nX-Pad: {padding}\r\n\r\n"));
+    assert_eq!(oversized.status, 431);
     server.shutdown();
 }
 
 #[test]
 fn a_frame_of_an_old_version_is_gone() {
     let dir = scratch("gone");
-    let server = start(&entry_in(dir.path()));
-    let reply = get(server.port(), "/frame/0/animated/1.png?scale=0.5");
+    let (server, version) = start(&entry_in(dir.path()));
+    let reply = get(server.port(), &format!("/frame/{}/{COMPOSITION}/1.png?scale=0.5", version - 1));
     assert_eq!(reply.status, 410);
     assert_eq!(reply.json()["error"]["code"], "ERR_EXACT_STALE_VERSION");
     server.shutdown();
 }
 
-/// Reads the event stream until a message satisfies `wanted`, or the deadline passes.
+/// Reads the event stream until a message satisfies 'wanted', or the deadline passes.
 fn next_event(reader: &mut BufReader<TcpStream>, wanted: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut line = String::new();
@@ -271,7 +378,7 @@ fn next_event(reader: &mut BufReader<TcpStream>, wanted: impl Fn(&Value) -> bool
 fn a_saved_source_rebuilds_at_once_and_a_broken_one_keeps_the_frames() {
     let dir = scratch("rebuild");
     let entry = entry_in(dir.path());
-    let server = start(&entry);
+    let (server, version) = start(&entry);
     let port = server.port();
 
     let mut events = TcpStream::connect(("127.0.0.1", port)).expect("connects");
@@ -288,16 +395,21 @@ fn a_saved_source_rebuilds_at_once_and_a_broken_one_keeps_the_frames() {
         }
     }
     assert!(headers.contains("text/event-stream"), "{headers}");
-    let initial = next_event(&mut reader, |value| value["version"] == 1);
+    let initial = next_event(&mut reader, |value| value["version"] == version);
     assert!(initial["error"].is_null());
 
     let source = std::fs::read_to_string(&entry).expect("the fixture");
     std::fs::write(&entry, format!("{source}\n// saved\n")).expect("saves the source");
-    let rebuilt = next_event(&mut reader, |value| value["version"] == 2);
+    let rebuilt_version = version + 1;
+    let rebuilt = next_event(&mut reader, |value| value["version"] == rebuilt_version);
     assert!(rebuilt["error"].is_null());
-    assert_eq!(get(port, "/api/state").json()["version"], 2);
-    assert_eq!(get(port, "/frame/1/animated/5.png?scale=0.5").status, 410, "version 1 is gone");
-    let rebuilt_frame = get(port, "/frame/2/animated/5.png?scale=0.5");
+    assert_eq!(get(port, "/api/state").json()["version"], rebuilt_version);
+    assert_eq!(
+        get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=0.5")).status,
+        410,
+        "the old version is gone"
+    );
+    let rebuilt_frame = get(port, &format!("/frame/{rebuilt_version}/{COMPOSITION}/5.png?scale=0.5"));
     assert_eq!(rebuilt_frame.status, 200);
     assert_eq!(decode_png(&rebuilt_frame.body), still(&entry, 5, 0.5));
 
@@ -307,12 +419,16 @@ fn a_saved_source_rebuilds_at_once_and_a_broken_one_keeps_the_frames() {
     )
     .expect("saves the broken source");
     let failed = next_event(&mut reader, |value| !value["error"].is_null());
-    assert_eq!(failed["version"], 2, "a failed build keeps the version");
+    assert_eq!(failed["version"], rebuilt_version, "a failed build keeps the version");
     assert!(failed["error"]["code"].as_str().is_some_and(|code| code.starts_with("ERR_MOTION")));
     let state = get(port, "/api/state").json();
-    assert_eq!(state["version"], 2);
+    assert_eq!(state["version"], rebuilt_version);
     assert!(!state["error"].is_null(), "the page shows the error");
-    assert_eq!(get(port, "/frame/2/animated/5.png?scale=0.5").status, 200, "the old frames stay on screen");
+    assert_eq!(
+        get(port, &format!("/frame/{rebuilt_version}/{COMPOSITION}/5.png?scale=0.5")).status,
+        200,
+        "the old frames stay on screen"
+    );
     server.shutdown();
 }
 
@@ -340,7 +456,14 @@ function Scene() {
   );
 }
 
-mount(() => <Composition id="tone" width={320} height={180} fps={30} durationInFrames={30} component={Scene} />);
+function Silent() {
+  return <AbsoluteFill style={{ backgroundColor: "#101820" }} />;
+}
+
+mount(() => [
+  <Composition id="tone" width={320} height={180} fps={30} durationInFrames={30} component={Scene} />,
+  <Composition id="silent" width={320} height={180} fps={30} durationInFrames={30} component={Silent} />,
+]);
 "##,
     )
     .expect("writes the composition");
@@ -351,32 +474,94 @@ mount(() => <Composition id="tone" width={320} height={180} fps={30} durationInF
         .expect("ffmpeg runs");
     assert!(status.success());
 
-    let server = start(&entry);
+    let (server, version) = start(&entry);
     let port = server.port();
-    let whole = get(port, "/audio/1/tone.m4a");
-    assert_eq!(whole.status, 200);
+    let whole = get(port, &format!("/audio/{version}/tone.m4a"));
+    assert_eq!(whole.status, 200, "{}", String::from_utf8_lossy(&whole.body));
     assert_eq!(whole.header("content-type"), Some("audio/mp4"));
     assert_eq!(&whole.body[4..8], b"ftyp");
     let length = whole.body.len();
-    let ranged = request(port, &format!("127.0.0.1:{port}"), "/audio/1/tone.m4a", &[("Range", "bytes=0-9")]);
+    let ranged =
+        request(port, &format!("127.0.0.1:{port}"), &format!("/audio/{version}/tone.m4a"), &[("Range", "bytes=0-9")]);
     assert_eq!(ranged.status, 206);
     assert_eq!(ranged.body, whole.body[..10]);
     assert_eq!(ranged.header("content-range"), Some(format!("bytes 0-9/{length}").as_str()));
-    let unsatisfiable =
-        request(port, &format!("127.0.0.1:{port}"), "/audio/1/tone.m4a", &[("Range", "bytes=999999999-")]);
+    let unsatisfiable = request(
+        port,
+        &format!("127.0.0.1:{port}"),
+        &format!("/audio/{version}/tone.m4a"),
+        &[("Range", "bytes=999999999-")],
+    );
     assert_eq!(unsatisfiable.status, 416);
-    assert_eq!(get(port, "/audio/1/animated.m4a").status, 404, "a composition without audio has none");
+    assert_eq!(unsatisfiable.header("content-range"), Some(format!("bytes */{length}").as_str()));
+    let silent = get(port, &format!("/audio/{version}/silent.m4a"));
+    assert_eq!(silent.status, 404);
+    assert_eq!(silent.json()["error"]["code"], "ERR_EXACT_NO_AUDIO");
     server.shutdown();
+}
+
+#[test]
+fn a_newer_frame_supersedes_a_long_seek_and_both_end_quickly() {
+    let dir = scratch("seek");
+    let entry = long_composition(dir.path(), 3000);
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let started = Instant::now();
+    let far = thread::spawn(move || get(port, &format!("/frame/{version}/{COMPOSITION}/2900.png?scale=0.5")));
+    // The far seek is under way when the near frame arrives: the seek is 2900 steps, far more than this delay covers.
+    thread::sleep(Duration::from_millis(200));
+    let near = get(port, &format!("/frame/{version}/{COMPOSITION}/3.png?scale=0.5"));
+    assert_eq!(near.status, 200, "{}", String::from_utf8_lossy(&near.body));
+    let far = far.join().expect("the far request thread");
+    assert_eq!(far.status, 503);
+    assert_eq!(far.json()["error"]["code"], "ERR_EXACT_SUPERSEDED");
+    assert!(started.elapsed() < Duration::from_secs(5), "both ended in {:?}", started.elapsed());
+    server.shutdown();
+}
+
+#[test]
+fn shutdown_in_the_middle_of_a_long_seek_ends_quickly() {
+    let dir = scratch("stop-seek");
+    let entry = long_composition(dir.path(), 3000);
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let seek = thread::spawn(move || get(port, &format!("/frame/{version}/{COMPOSITION}/2999.png?scale=0.5")));
+    thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    server.shutdown();
+    assert!(started.elapsed() < Duration::from_secs(2), "shutdown took {:?}", started.elapsed());
+    let answer = seek.join().expect("the seek's request thread");
+    assert_eq!(answer.status, 503, "the stopped seek is answered, not left open");
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the listener is closed");
+}
+
+/// The animated composition with 'frames' frames, in a directory of its own.
+fn long_composition(dir: &Path, frames: u32) -> PathBuf {
+    let entry = dir.join("video.tsx");
+    let source = std::fs::read_to_string(fixture("render/animated.tsx")).expect("the fixture");
+    std::fs::write(&entry, source.replace("durationInFrames={12}", &format!("durationInFrames={{{frames}}}")))
+        .expect("writes the long composition");
+    entry
 }
 
 #[test]
 fn shutdown_ends_the_threads_quickly() {
     let dir = scratch("shutdown");
-    let server = start(&entry_in(dir.path()));
+    let (server, version) = start(&entry_in(dir.path()));
     let port = server.port();
-    assert_eq!(get(port, "/frame/1/animated/11.png?scale=0.5").status, 200);
+    assert_eq!(get(port, &format!("/frame/{version}/{COMPOSITION}/11.png?scale=0.5")).status, 200);
     let started = Instant::now();
     server.shutdown();
     assert!(started.elapsed() < Duration::from_secs(2), "shutdown took {:?}", started.elapsed());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the listener is closed");
+}
+
+#[test]
+fn shutdown_removes_the_audio_directory() {
+    let dir = scratch("tmp");
+    let (server, _) = start(&entry_in(dir.path()));
+    let audio = server.audio_dir().to_path_buf();
+    assert!(audio.is_dir(), "the audio directory exists while serving");
+    server.shutdown();
+    assert!(!audio.exists(), "the audio directory is gone after shutdown");
 }

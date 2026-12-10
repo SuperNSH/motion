@@ -41,7 +41,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
 </head>
 <body>
 <header>
-  <h1 id="title">nsh-motion exact preview</h1>
+  <h1>nsh-motion exact preview</h1>
   <div class="picker" id="pickers" role="group" aria-label="Compositions"></div>
   <label>Scale <select id="scale" aria-label="Preview scale"></select></label>
 </header>
@@ -77,13 +77,17 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
   </div>
   <p class="hint">Space play or pause · Left and Right: a frame, Shift for ten · Home and End · I and O: in and out points · L loop</p>
 </main>
-<audio id="audio" preload="auto" hidden></audio>
+<audio id="audio" preload="none" hidden></audio>
 <script>
 "use strict";
 // A port of tsx/playback.ts and tsx/preview.ts: the same arithmetic, labels and keys.
 var RATES = [0.25, 0.5, 1, 2];
 var SCALES = [0.25, 0.5, 1];
 var GAP_MS = 1000;
+var ABORT_FRAMES = 10;
+var SUPERSEDED_MS = 50;
+var UNAVAILABLE_MS = 100;
+var FAILED_MS = 500;
 
 function $(id) { return document.getElementById(id); }
 
@@ -123,17 +127,16 @@ function timecode(frame, fps) {
 function playheadLabel(frame, fps, duration) { return timecode(frame, fps) + " | " + frame + " / " + duration; }
 
 var state = {
-  version: null, compositions: [], selected: null, scale: 0.5, frame: 0,
+  version: null, compositions: [], selected: null, scale: 0.5, scaleBuilt: false, frame: 0,
   playing: false, loop: false, inPoint: null, outPoint: null, rate: 1,
   anchorFrame: 0, anchorTime: 0, lastTick: 0, schedule: 0,
-  inFlight: null, shownKey: null, retryAt: 0, stateError: null, frameError: null,
-  audioKey: null, hasAudio: false, scrubResumes: false, pickerKey: null
+  inFlight: null, shownKey: null, retryAt: 0, retryTimer: null, stateError: null, frameError: null,
+  audioWanted: false, audioLoaded: null, hasAudio: false, scrubResumes: false, pickerKey: null
 };
 
 function current() {
-  var id = state.selected;
   for (var i = 0; i < state.compositions.length; i++) {
-    if (state.compositions[i].id === id) return state.compositions[i];
+    if (state.compositions[i].id === state.selected) return state.compositions[i];
   }
   return state.compositions[0] || null;
 }
@@ -150,64 +153,101 @@ function frameUrl(frame) {
   var c = current();
   return "/frame/" + state.version + "/" + encodeURIComponent(c.id) + "/" + frame + "." + (c.alpha ? "png" : "jpg") + "?scale=" + state.scale;
 }
+// A flight is still wanted when it is for the same version, composition and scale that are shown now.
+function isCurrent(flight) {
+  return flight.version === state.version && flight.selected === state.selected && flight.scale === state.scale;
+}
 
-// Frames: one request in flight at a time. The wanted frame is requested when nothing is in flight; a frame that
-// arrives is shown, so slow painting drops frames and the clock never waits.
+// Frames: one request in flight at a time. The wanted frame is requested when nothing is in flight. A request for a
+// frame far from the wanted one is aborted, so a seek does not wait for the frames it leaves behind.
 function ensureFrame() {
-  if (state.inFlight || !current() || state.version === null) return;
-  if (Date.now() < state.retryAt) return;
+  if (!current() || state.version === null) return;
   var frame = state.frame;
-  if (state.shownKey === keyFor(frame)) return;
+  var key = keyFor(frame);
+  if (state.shownKey === key) return;
+  if (Date.now() < state.retryAt) { scheduleRetry(); return; }
+  var flight = state.inFlight;
+  if (flight) {
+    if (flight.key === key) return;
+    if (isCurrent(flight) && Math.abs(flight.frame - frame) <= ABORT_FRAMES) return;
+    if (!flight.aborted) {
+      flight.aborted = true;
+      flight.controller.abort();
+    }
+    return;
+  }
   requestFrame(frame);
 }
 
+function scheduleRetry() {
+  if (state.retryTimer !== null) return;
+  state.retryTimer = setTimeout(function () {
+    state.retryTimer = null;
+    ensureFrame();
+  }, Math.max(0, state.retryAt - Date.now()));
+}
+
 function requestFrame(frame) {
-  var token = {};
-  var key = keyFor(frame);
-  var version = state.version;
-  var selected = state.selected;
-  var scale = state.scale;
-  state.inFlight = token;
+  var controller = new AbortController();
+  var flight = {
+    frame: frame, key: keyFor(frame), version: state.version, selected: state.selected, scale: state.scale,
+    controller: controller, aborted: false
+  };
+  state.inFlight = flight;
   var spinner = setTimeout(function () { $("spinner").hidden = false; }, 150);
-  fetch(frameUrl(frame), { cache: "no-store" }).then(function (response) {
-    if (response.status === 410) return refreshState();
+  fetch(frameUrl(frame), { cache: "no-store", signal: controller.signal }).then(function (response) {
+    if (response.status === 410) {
+      refreshState();
+      return;
+    }
     if (!response.ok) {
-      return response.json().then(function (body) {
-        var error = body && body.error ? body.error : { code: "HTTP " + response.status, message: response.statusText };
-        if (error.code === "ERR_EXACT_SUPERSEDED") return;
-        state.frameError = error;
-        state.retryAt = Date.now() + 500;
-        renderError();
-      }, function () {
-        state.frameError = { code: "HTTP " + response.status, message: response.statusText };
-        state.retryAt = Date.now() + 500;
-        renderError();
+      return response.json().catch(function () { return null; }).then(function (body) {
+        frameFailed(flight, body && body.error ? body.error : { code: "HTTP " + response.status, message: response.statusText });
       });
     }
     return response.blob().then(function (blob) {
-      if (state.version !== version || state.selected !== selected || state.scale !== scale) return;
-      var image = $("frame");
-      var previous = image.getAttribute("data-url");
-      var url = URL.createObjectURL(blob);
-      image.src = url;
-      image.hidden = false;
-      image.setAttribute("data-url", url);
-      if (previous) URL.revokeObjectURL(previous);
-      state.shownKey = key;
-      state.frameError = null;
-      renderError();
+      if (isCurrent(flight)) showFrame(blob, flight.key);
     });
   }).catch(function (error) {
-    state.frameError = { code: "NETWORK", message: String(error) };
-    state.retryAt = Date.now() + 500;
-    renderError();
+    if (flight.aborted) return;
+    frameFailed(flight, { code: "NETWORK", message: String(error) });
   }).then(function () {
     clearTimeout(spinner);
     $("spinner").hidden = true;
-    if (state.inFlight === token) state.inFlight = null;
+    if (state.inFlight === flight) state.inFlight = null;
     updateView();
     ensureFrame();
   });
+}
+
+// An answer for a version, composition or scale that is no longer shown is ignored. A superseded frame and an
+// unavailable stage are retried quietly; any other error is shown until a frame arrives.
+function frameFailed(flight, error) {
+  if (!isCurrent(flight)) return;
+  if (error.code === "ERR_EXACT_SUPERSEDED") {
+    state.retryAt = Date.now() + SUPERSEDED_MS;
+    return;
+  }
+  if (error.code === "ERR_EXACT_UNAVAILABLE") {
+    state.retryAt = Date.now() + UNAVAILABLE_MS;
+    return;
+  }
+  state.frameError = error;
+  state.retryAt = Date.now() + FAILED_MS;
+  renderError();
+}
+
+function showFrame(blob, key) {
+  var image = $("frame");
+  var previous = image.getAttribute("data-url");
+  var url = URL.createObjectURL(blob);
+  image.src = url;
+  image.hidden = false;
+  image.setAttribute("data-url", url);
+  if (previous) URL.revokeObjectURL(previous);
+  state.shownKey = key;
+  state.frameError = null;
+  renderError();
 }
 
 function renderError() {
@@ -243,6 +283,7 @@ function setPlaying(on) {
 }
 function play() {
   if (state.playing || duration() < 1) return;
+  state.audioWanted = true;
   var range = span();
   var at = state.frame;
   if (at < range.first || at > range.last || (!state.loop && at >= range.last)) state.frame = range.first;
@@ -285,21 +326,23 @@ function markOut() {
 }
 function clearMarks() { state.inPoint = null; state.outPoint = null; updateView(); }
 
-// The audio is one element at 1x. Other speeds play it muted and keep it on the playhead.
-function loadAudio() {
+// The audio is one element at 1x. It is pointed at the file on the first Play, not when the page opens. Other
+// speeds play it muted, kept on the playhead.
+function audioKeyNow() {
   var c = current();
-  var key = c ? state.version + "|" + c.id : null;
-  if (key === state.audioKey) return;
-  state.audioKey = key;
-  var audio = $("audio");
-  state.hasAudio = false;
-  if (!c) { audio.removeAttribute("src"); return; }
+  return c ? state.version + "|" + c.id : null;
+}
+function ensureAudio() {
+  var key = audioKeyNow();
+  if (!state.audioWanted || key === null || key === state.audioLoaded) return;
+  state.audioLoaded = key;
   state.hasAudio = true;
-  audio.src = "/audio/" + state.version + "/" + encodeURIComponent(c.id) + ".m4a";
+  $("audio").src = "/audio/" + state.version + "/" + encodeURIComponent(current().id) + ".m4a";
 }
 function syncAudio() {
-  var audio = $("audio");
+  ensureAudio();
   if (!state.hasAudio) return;
+  var audio = $("audio");
   var seconds = state.frame / fps();
   audio.muted = state.rate !== 1;
   if (state.playing) {
@@ -315,24 +358,24 @@ function syncAudio() {
 function updateView() {
   var total = duration();
   var frame = state.frame;
+  var c = current();
   var scrub = $("scrub");
   scrub.max = Math.max(0, total - 1);
   scrub.value = frame;
-  $("readout").textContent = playheadLabel(frame, fps(), total);
-  $("frame").alt = current() ? "Frame " + frame + " of " + current().id : "";
+  $("readout").textContent = c ? playheadLabel(frame, fps(), total) : (state.stateError ? "" : "building the composition");
+  $("frame").alt = c ? "Frame " + frame + " of " + c.id : "";
   var play = $("play");
   play.textContent = state.playing ? "Pause" : "Play";
   play.setAttribute("aria-label", state.playing ? "Pause" : "Play");
   $("loop").setAttribute("aria-pressed", String(state.loop));
-  var buttons = document.querySelectorAll("[data-rate]");
-  for (var i = 0; i < buttons.length; i++) {
-    buttons[i].setAttribute("aria-pressed", String(Number(buttons[i].getAttribute("data-rate")) === state.rate));
+  var rates = document.querySelectorAll("[data-rate]");
+  for (var i = 0; i < rates.length; i++) {
+    rates[i].setAttribute("aria-pressed", String(Number(rates[i].getAttribute("data-rate")) === state.rate));
   }
-  var stage = $("stage");
-  stage.className = current() && current().alpha ? "stage alpha" : "stage";
+  $("stage").className = c && c.alpha ? "stage alpha" : "stage";
   var pickers = document.querySelectorAll("[data-composition]");
   for (var j = 0; j < pickers.length; j++) {
-    pickers[j].setAttribute("aria-pressed", String(pickers[j].getAttribute("data-composition") === (current() ? current().id : "")));
+    pickers[j].setAttribute("aria-pressed", String(pickers[j].getAttribute("data-composition") === (c ? c.id : "")));
   }
 }
 
@@ -354,11 +397,27 @@ function buildPickers() {
   });
 }
 
+// The scale picker lists the three usual scales and the one the server opened at, whatever its value.
+function buildScales() {
+  var select = $("scale");
+  select.textContent = "";
+  var scales = SCALES.slice();
+  if (scales.indexOf(state.scale) < 0) scales.push(state.scale);
+  scales.sort(function (a, b) { return a - b; });
+  scales.forEach(function (value) {
+    var option = document.createElement("option");
+    option.value = String(value);
+    option.textContent = Math.round(value * 100) + " %";
+    select.appendChild(option);
+  });
+  select.value = String(state.scale);
+}
+
 function selectComposition(id) {
   state.selected = id;
   applyComposition();
   updateView();
-  loadAudio();
+  syncAudio();
   ensureFrame();
 }
 
@@ -373,19 +432,23 @@ function applyComposition() {
 }
 
 function applyState(next) {
-  var changed = next.version !== state.version;
   if (state.version === null) state.scale = next.scale;
+  var changed = next.version !== state.version;
   state.version = next.version;
   state.compositions = next.compositions || [];
   state.stateError = next.error || null;
-  if (!next.compositions.some(function (c) { return c.id === state.selected; })) state.selected = next.selected;
+  if (!state.compositions.some(function (c) { return c.id === state.selected; })) state.selected = next.selected;
   if (changed) {
     state.frameError = null;
     state.retryAt = 0;
   }
+  if (!state.scaleBuilt) {
+    buildScales();
+    state.scaleBuilt = true;
+  }
   buildPickers();
   applyComposition();
-  loadAudio();
+  syncAudio();
   updateView();
   renderError();
   ensureFrame();
@@ -408,16 +471,6 @@ function connect() {
 
 function setupControls() {
   var select = $("scale");
-  var scales = SCALES.slice();
-  if (scales.indexOf(state.scale) < 0) scales.push(state.scale);
-  scales.sort(function (a, b) { return a - b; });
-  scales.forEach(function (value) {
-    var option = document.createElement("option");
-    option.value = String(value);
-    option.textContent = Math.round(value * 100) + " %";
-    select.appendChild(option);
-  });
-  select.value = String(state.scale);
   select.addEventListener("change", function () {
     state.scale = Number(select.value);
     ensureFrame();
