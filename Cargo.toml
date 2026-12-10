@@ -22,6 +22,7 @@ nsh-gpu = "=0.9.0"
 nsh-js = "=0.9.0"
 blake3 = "1"
 ctrlc = { version = "3", features = ["termination"] }
+log = "0.4"
 # Signals a runner's parent sends its child (nsh-motion's unix interrupt path); the version the lock has.
 libc = "0.2"
 toml = "0.8"

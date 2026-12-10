@@ -2,14 +2,14 @@
 //! order a font list falls back through them. The engine registers into one shared `FontRegistry`.
 
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
 };
 
 use nsh_core::{FamilyName, for_each_font_family};
 use skia_safe::{
-    Data, FontMgr, FontStyle, FourByteTag, Typeface,
+    Data, FontMgr, FontStyle, FourByteTag, Typeface, Unichar,
     font_style::Weight,
     textlayout::{FontCollection, TypefaceFontProvider},
 };
@@ -110,6 +110,10 @@ pub(crate) struct FontSet {
     inter: Arc<str>,
     /// Resolved font lists by their text; cleared when the fonts change.
     resolved: RefCell<HashMap<String, Arc<Resolved>>>,
+    // why: Skia's FontMgr is neither Send nor Sync, so each FontSet makes its own system manager.
+    system_fallback: OnceCell<FontMgr>,
+    fallback: OnceCell<FontCollection>,
+    covered: RefCell<HashMap<char, bool>>,
 }
 
 impl FontSet {
@@ -132,11 +136,48 @@ impl FontSet {
             installed,
             inter: Arc::from(DEFAULT_FONT_FAMILY),
             resolved: RefCell::new(HashMap::new()),
+            system_fallback: OnceCell::new(),
+            fallback: OnceCell::new(),
+            covered: RefCell::new(HashMap::new()),
         }
     }
 
     pub(crate) fn collection(&self) -> &FontCollection {
         &self.collection
+    }
+
+    pub(crate) fn fallback_collection(&self) -> &FontCollection {
+        self.fallback.get_or_init(|| {
+            let system = self.system_fallback.get_or_init(FontMgr::new);
+            collection(&provider(&self.faces, &self.bundled), Some(system))
+        })
+    }
+
+    pub(crate) fn uncovered_char(&self, text: &str) -> Option<char> {
+        if self.installed.is_some() || text.is_ascii() {
+            return None;
+        }
+        text.chars().find(|&c| !is_ignorable(c) && !self.covers(c))
+    }
+
+    pub(crate) fn system_draws(&self, c: char) -> bool {
+        let system = self.system_fallback.get_or_init(FontMgr::new);
+        system.match_family_style_character(DEFAULT_FONT_FAMILY, FontStyle::normal(), &[], c as Unichar).is_some()
+    }
+
+    fn covers(&self, c: char) -> bool {
+        let cached = self.covered.borrow().get(&c).copied();
+        if let Some(covers) = cached {
+            return covers;
+        }
+        let covers = self
+            .faces
+            .iter()
+            .map(|(_, face)| face)
+            .chain(&self.bundled)
+            .any(|face| face.unichar_to_glyph(c as Unichar) != 0);
+        self.covered.borrow_mut().insert(c, covers);
+        covers
     }
 
     /// Brings the set to the registry's first `version` fonts. True when that changed it.
@@ -163,6 +204,8 @@ impl FontSet {
         }
         self.version = version;
         self.resolved.get_mut().clear();
+        self.fallback.take();
+        self.covered.get_mut().clear();
         self.collection = collection(&provider(&self.faces, &self.bundled), self.installed.as_ref());
         true
     }
@@ -239,6 +282,20 @@ impl FontSet {
 
 /// The OpenType weight axis tag.
 pub(crate) const WGHT: FourByteTag = FourByteTag::new(u32::from_be_bytes(*b"wght"));
+
+fn is_ignorable(c: char) -> bool {
+    c.is_control() || is_invisible(c) || c == OBJECT_REPLACEMENT
+}
+
+const OBJECT_REPLACEMENT: char = '\u{FFFC}';
+
+// why: Unicode's Default_Ignorable_Code_Point characters and line separators draw nothing, so fonts rarely have them.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
+        | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}'
+        | '\u{E0000}'..='\u{E0FFF}')
+}
 
 fn push_unique(families: &mut Vec<Arc<str>>, family: &Arc<str>) {
     if !families.contains(family) {
@@ -327,5 +384,56 @@ mod tests {
         set.sync(&registry, 1);
         assert_eq!(set.faces.len(), 1);
         assert!(set.installed.is_some());
+    }
+
+    #[test]
+    fn latin_text_builds_no_fallback_collection() {
+        use crate::text::{ParagraphSpec, paragraph_from_spec};
+        use nsh_core::{AttributedText, ResolvedTextStyle};
+        let registry = FontRegistry::new(false);
+        let mut set = FontSet::new(false);
+        set.sync(&registry, 0);
+        let mut text = AttributedText::default();
+        text.push("Café – naïve", ResolvedTextStyle::default());
+        assert_eq!(set.uncovered_char("Café – naïve"), None);
+        let _paragraph = paragraph_from_spec(&set, &ParagraphSpec::from_attributed(&text));
+        assert!(set.fallback.get().is_none());
+        assert!(set.system_fallback.get().is_none());
+    }
+
+    #[test]
+    fn the_first_character_no_face_draws_is_named_and_joiners_are_not() {
+        let registry = FontRegistry::new(false);
+        let mut set = FontSet::new(false);
+        set.sync(&registry, 0);
+        assert_eq!(set.uncovered_char("ok 漢 😀"), Some('漢'));
+        assert_eq!(set.uncovered_char("a\u{200D}\u{FE0F}\u{FFFC}é"), None);
+        assert_eq!(set.uncovered_char("co\u{AD}operate\u{200E}\u{2028}\u{2060}"), None);
+    }
+
+    #[test]
+    fn system_fonts_never_need_the_fallback() {
+        assert_eq!(FontSet::new(true).uncovered_char("漢"), None);
+    }
+
+    #[test]
+    fn a_registered_font_that_draws_a_character_stops_its_fallback() {
+        use crate::text::{ParagraphSpec, paragraph_from_spec};
+        use nsh_core::{AttributedText, ResolvedTextStyle};
+        let registry = FontRegistry::new(false);
+        let mut set = FontSet::new(false);
+        set.sync(&registry, 0);
+        let mut text = AttributedText::default();
+        text.push("漢", ResolvedTextStyle::default());
+        let spec = ParagraphSpec::from_attributed(&text);
+        let _paragraph = paragraph_from_spec(&set, &spec);
+        assert!(set.fallback.get().is_some(), "Inter draws none of it, so the fallback is built");
+        registry
+            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .expect("Custom is a font");
+        set.sync(&registry, 1);
+        assert_eq!(set.uncovered_char("漢"), None);
+        let _paragraph = paragraph_from_spec(&set, &spec);
+        assert!(set.fallback.get().is_none(), "Custom draws it, so no fallback is built");
     }
 }

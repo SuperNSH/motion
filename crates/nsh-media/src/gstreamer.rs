@@ -52,7 +52,7 @@ pub(crate) fn video_candidates(codec: Codec, hardware: Hardware) -> Vec<&'static
         Codec::H264 => (H264_SOFTWARE, H264_HARDWARE),
         Codec::Hevc => (HEVC_SOFTWARE, HEVC_HARDWARE),
         Codec::Vp9 => (VP9_SOFTWARE, &[]),
-        Codec::ProRes422 | Codec::ProRes4444 | Codec::HevcAlpha => (&[], &[]),
+        Codec::ProRes422 | Codec::ProRes4444 | Codec::HevcAlpha | Codec::Gif => (&[], &[]),
     };
     match hardware {
         Hardware::Software => software.to_vec(),
@@ -154,6 +154,9 @@ pub(crate) fn description(
         Container::Mp4 => "mp4mux name=mux faststart=true",
         Container::WebM => "webmmux name=mux",
         Container::Mov => return Err(MediaError::invalid_config("GStreamer does not write .mov here; use .mp4")),
+        Container::Gif => {
+            return Err(MediaError::invalid_config("GStreamer does not write .gif; use --encoder ffmpeg"));
+        }
     };
     let mut tokens = Tokens::default();
     tokens.stage(muxer);
@@ -290,6 +293,11 @@ impl GStreamerEncoder {
         let (wanted, use_container) = match config.codec {
             Codec::Vp9 => (Container::WebM, ".webm"),
             Codec::H264 | Codec::Hevc => (Container::Mp4, ".mp4"),
+            Codec::Gif => {
+                return Err(MediaError::invalid_config(
+                    "GIF is not supported by the native encoder; use --encoder ffmpeg",
+                ));
+            }
             _ => (container, ".mp4"),
         };
         if container != wanted {

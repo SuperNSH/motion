@@ -1103,6 +1103,77 @@ fn a_vp9_render_with_a_transparent_background_keeps_its_alpha() {
 }
 
 #[test]
+fn renders_an_animated_gif_with_every_frame_and_no_sound() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("gif");
+    let status = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .args(["-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le"])
+        .arg(dir.path().join("clip.wav"))
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    std::fs::write(
+        dir.path().join("video.tsx"),
+        r##"import { mount, Text } from "nsh";
+import { AbsoluteFill, Audio, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <Text style={{ color: "#ffffff" }}>{`frame ${frame()}`}</Text>
+      <Audio src="clip.wav" volume={0.4} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="gif" width={320} height={180} fps={30} durationInFrames={30} component={Scene} />);
+"##,
+    )
+    .unwrap();
+
+    let output = dir.path().join("animated.gif");
+    let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
+    job.codec = Codec::Gif;
+    job.frames = Some(FrameRange::new(0, 29).unwrap());
+    let summary = render(&job, |_| {}).expect("renders");
+    assert!(summary.audio_left_out, "the clip is the sound a GIF leaves out");
+    let info = probe(&output).expect("probes");
+    assert_eq!(info.codec, "gif");
+    assert_eq!((info.width, info.height), (320, 180));
+    assert_eq!(info.frames, 30);
+    assert!(!info.has_audio);
+    assert!(partial_files(dir.path()).is_empty(), "the partial video is renamed into place");
+}
+
+#[test]
+fn a_gif_render_keeps_a_transparent_background() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("gif-alpha");
+    let output = dir.path().join("alpha.gif");
+    let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
+    job.codec = Codec::Gif;
+    job.composition = Some("alpha".to_owned());
+    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    render(&job, |_| {}).expect("renders");
+    let decoded = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-i"])
+        .arg(&output)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+    let rgba = decoded.stdout;
+    let alpha = |x: usize, y: usize| rgba[(y * 320 + x) * 4 + 3];
+    assert!(alpha(5, 5) <= 4, "outside the box: {}", alpha(5, 5));
+}
+
+#[test]
 fn a_fade_switches_from_the_outgoing_item_to_the_entering_one_at_its_edges() {
     // Ten frames of overlap from frame 10. Before it only the red item shows; after it only the blue one.
     let red = [255, 0, 0, 255];

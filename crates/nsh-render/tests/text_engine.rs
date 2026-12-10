@@ -72,6 +72,18 @@ fn two_engines_on_two_threads_measure_and_lay_out_identically() {
 }
 
 #[test]
+fn two_engines_on_two_threads_measure_fallback_text_identically() {
+    fn run() -> u32 {
+        let engine = SkiaTextEngine::new();
+        let prepared = engine.prepare(&text("汉字 mixed with Latin, 😀", 23.0));
+        engine.measure(&prepared, Some(px(180.0))).width.0.to_bits()
+    }
+    let first = std::thread::spawn(run).join().unwrap();
+    let second = std::thread::spawn(run).join().unwrap();
+    assert_eq!(first, second);
+}
+
+#[test]
 fn layout_payload_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<SkiaTextLayout>();

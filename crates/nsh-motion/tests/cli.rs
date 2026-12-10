@@ -517,6 +517,236 @@ fn still_writes_a_jpeg_for_an_upper_case_jpg_extension() {
     assert_eq!(&bytes[..2], &[0xff, 0xd8], "a JPEG starts with its SOI marker");
 }
 
+/// A composition whose text is its `label` prop, so the props it is given show in the frame.
+fn write_label_composition(dir: &Path) -> PathBuf {
+    let entry = dir.join("label.tsx");
+    std::fs::write(
+        &entry,
+        r##"import { mount, Text } from "nsh";
+import { AbsoluteFill, Composition } from "nsh-motion";
+
+function Scene(props: { label: string }) {
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#101820" }}>
+      <Text style={{ color: "#ffffff" }}>{props.label}</Text>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => (
+  <Composition id="main" width={320} height={180} fps={30} durationInFrames={10} defaultProps={{ label: "default" }} component={Scene} />
+));
+"##,
+    )
+    .unwrap();
+    entry
+}
+
+/// A composition whose one image is the `<Image>` line `image`.
+fn write_image_composition(dir: &Path, image: &str) -> PathBuf {
+    let entry = dir.join("image.tsx");
+    std::fs::write(
+        &entry,
+        format!(
+            r##"import {{ mount, Image }} from "nsh";
+import {{ AbsoluteFill, Composition }} from "nsh-motion";
+
+function Scene() {{
+  return (
+    <AbsoluteFill style={{{{ backgroundColor: "#101820" }}}}>
+      {image}
+    </AbsoluteFill>
+  );
+}}
+
+mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durationInFrames={{10}} component={{Scene}} />);
+"##
+        ),
+    )
+    .unwrap();
+    entry
+}
+
+#[test]
+fn still_refuses_an_extension_it_cannot_write_and_writes_no_file() {
+    let dir = scratch("still-refused");
+    let entry = write_composition(dir.path(), 320, 180);
+    for name in ["poster.webp", "poster"] {
+        let out = dir.path().join(name);
+        let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&out));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
+        assert!(
+            stderr.contains(&format!("a still is written as .png, .jpg or .jpeg; got {}", out.display())),
+            "{stderr}"
+        );
+        assert!(!out.exists(), "{name}");
+    }
+}
+
+#[test]
+fn still_takes_png_and_jpeg_in_any_letter_case() {
+    let dir = scratch("still-case");
+    let entry = write_composition(dir.path(), 320, 180);
+    let png = dir.path().join("poster.PNG");
+    let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&png));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(&std::fs::read(&png).expect("the still")[..4], &[0x89, b'P', b'N', b'G']);
+    let jpeg = dir.path().join("poster.JPEG");
+    let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&jpeg));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(&std::fs::read(&jpeg).expect("the still")[..2], &[0xff, 0xd8]);
+}
+
+#[test]
+fn props_from_a_file_render_as_the_same_props_inline() {
+    let dir = scratch("props-file");
+    let entry = write_label_composition(dir.path());
+    std::fs::write(dir.path().join("props.json"), r#"{"label": "from file"}"#).unwrap();
+    let from_file = dir.path().join("file.png");
+    let output = run(Command::new(binary())
+        .current_dir(dir.path())
+        .arg("still")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&from_file)
+        .args(["--props", "@props.json"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let inline = dir.path().join("inline.png");
+    let output = run(Command::new(binary())
+        .arg("still")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&inline)
+        .args(["--props", r#"{"label": "from file"}"#]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let defaults = dir.path().join("defaults.png");
+    let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&defaults));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let file_bytes = std::fs::read(&from_file).expect("the still from the file");
+    assert_eq!(file_bytes, std::fs::read(&inline).expect("the inline still"), "the file's props are the inline ones");
+    assert_ne!(file_bytes, std::fs::read(&defaults).expect("the default still"), "the props are merged over defaults");
+}
+
+#[test]
+fn frames_take_props_from_a_file() {
+    let dir = scratch("frames-props-file");
+    let entry = write_label_composition(dir.path());
+    std::fs::write(dir.path().join("props.json"), r#"{"label": "frames"}"#).unwrap();
+    let out = dir.path().join("frames");
+    let output = run(Command::new(binary())
+        .current_dir(dir.path())
+        .arg("frames")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&out)
+        .args(["--frames", "0-0", "--props", "@props.json", "--quiet"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(out.join("frame-00000.png").is_file());
+}
+
+#[test]
+fn props_files_that_cannot_be_read_or_parsed_fail_naming_the_file() {
+    let dir = scratch("props-bad");
+    let entry = write_label_composition(dir.path());
+    let cases: [(&str, Option<&str>, &str); 3] = [
+        ("missing.json", None, "reading the --props file missing.json"),
+        ("broken.json", Some("{ label"), "broken.json is not JSON"),
+        ("list.json", Some("[1, 2]"), "list.json must be a JSON object"),
+    ];
+    for (name, contents, expected) in cases {
+        if let Some(contents) = contents {
+            std::fs::write(dir.path().join(name), contents).unwrap();
+        }
+        let out = dir.path().join("out.png");
+        let output = run(Command::new(binary())
+            .current_dir(dir.path())
+            .arg("still")
+            .arg(&entry)
+            .arg("-o")
+            .arg(&out)
+            .arg("--props")
+            .arg(format!("@{name}")));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
+        assert!(stderr.contains(expected), "{name}: {stderr}");
+        assert!(!out.exists(), "{name}");
+    }
+}
+
+#[test]
+fn every_command_that_takes_props_says_it_reads_a_file() {
+    for command in ["render", "still", "frames", "preview"] {
+        let output = run(Command::new(binary()).args([command, "--help"]));
+        let help = String::from_utf8_lossy(&output.stdout);
+        assert!(help.contains("@file.json"), "{command}: {help}");
+    }
+}
+
+#[test]
+fn an_asset_image_that_is_missing_fails_the_render_naming_it() {
+    let dir = scratch("image-missing-asset");
+    let entry =
+        write_image_composition(dir.path(), r#"<Image src="asset:/nope.png" style={{ width: 100, height: 100 }} />"#);
+    let out = dir.path().join("frame.png");
+    let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&out));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("ERR_RENDER_IMAGE_DECODE") && stderr.contains("asset:/nope.png"), "{stderr}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn an_image_with_an_empty_src_draws_nothing_and_renders() {
+    let dir = scratch("image-empty");
+    let entry = write_image_composition(dir.path(), r#"<Image src="" style={{ width: 100, height: 100 }} />"#);
+    let out = dir.path().join("frame.png");
+    let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&out));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(out.is_file());
+}
+
+#[test]
+fn a_props_file_with_a_byte_order_mark_is_read_and_an_empty_name_is_refused() {
+    let dir = scratch("props-bom");
+    let entry = write_composition(dir.path(), 320, 180);
+    std::fs::write(dir.path().join("props.json"), "\u{feff}{}").expect("writes the props");
+    let still = |props: &str| {
+        run(Command::new(binary())
+            .current_dir(dir.path())
+            .arg("still")
+            .arg(&entry)
+            .args(["-o", "out.png", "--props", props]))
+    };
+    let marked = still("@props.json");
+    assert!(marked.status.success(), "{}", String::from_utf8_lossy(&marked.stderr));
+    let unnamed = still("@");
+    assert_eq!(unnamed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unnamed.stderr).contains("needs a file name"));
+}
+
+#[test]
+fn what_the_app_logs_reaches_the_terminal() {
+    let dir = scratch("app-log");
+    let entry = dir.path().join("log.tsx");
+    std::fs::write(
+        &entry,
+        r#"import { Image, mount } from "nsh";
+import { Composition } from "nsh-motion";
+function Scene() {
+  console.log("hello from the app");
+  return <Image src="./nope.png" style={{ width: 10, height: 10 }} />;
+}
+mount(() => <Composition id="a" component={Scene} width={64} height={36} fps={30} durationInFrames={1} />);
+"#,
+    )
+    .expect("writes the entry");
+    let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(dir.path().join("out.png")));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.lines().any(|line| line == "hello from the app"), "{stderr}");
+    assert!(stderr.contains("warning: the image ./nope.png"), "{stderr}");
+}
+
 #[test]
 fn system_fonts_are_opt_in_and_say_so() {
     let dir = scratch("system-fonts");
@@ -569,6 +799,58 @@ fn the_video_flags_need_video() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("--video"), "{stderr}");
+}
+
+#[test]
+fn a_gif_output_needs_no_codec_flag() {
+    let dir = scratch("gif-codec");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.gif"))
+        .args(["--encoder", "native"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("GIF is only written by ffmpeg"), "{stderr}");
+}
+
+#[test]
+fn a_gif_without_ffmpeg_says_gif_needs_ffmpeg() {
+    let dir = scratch("gif-no-ffmpeg");
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(
+        &entry,
+        r##"import { mount, Text } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <Text style={{ color: "#ffffff" }}>{`frame ${frame()}`}</Text>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="main" width={320} height={180} fps={30} durationInFrames={30} component={Scene} />);
+"##,
+    )
+    .unwrap();
+    let empty = dir.path().join("empty-bin");
+    std::fs::create_dir_all(&empty).unwrap();
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.gif"))
+        .env("PATH", &empty)
+        .env_remove("FFMPEG"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("GIF needs ffmpeg"), "{stderr}");
+    assert!(!dir.path().join("out.gif").exists());
 }
 
 /// A 30-frame composition at 320x180, with an optional audio clip (`tone.wav`) next to it.
