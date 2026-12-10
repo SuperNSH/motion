@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,
+  ProRes 4444 and VP9 (WebM with a transparent or translucent background).
+- `nsh-motion`: JPEG stills (`still -o out.jpg`) and `frames --format jpeg`, with `--quality` 1-100 (default 90). JPEG and the
+  codecs without alpha composite each frame over opaque black; the background is already in the frame.
+- `nsh-motion`: motion blur. `<Composition motionBlur={{ samples, shutterAngle }}>` and `render|still|frames --motion-blur N
+  [--shutter DEG]` average `N` sub-frames per frame across the shutter, in linear light. Off by default.
+  `useCurrentFrame()` is fractional under motion blur.
+- `nsh-motion`: `transitionSeries` and `transitionSeriesDuration` (`nsh-motion`, `tsx/transitions.tsx`) with fade, slide,
+  wipe, zoom and custom transitions.
+- `nsh-motion`: Ctrl-C ends a `delayRender` that is never released, with `ERR_MOTION_CANCELLED`; `Driver::set_cancel_check`
+  is the hook. A stuck wait used to hold the render for up to 30 s.
 - Workspace with `nsh-scene`, `nsh-render`, `nsh-media` and `nsh-motion`.
 - `nsh-media`: straight RGBA frames, PNG/JPEG stills, image sequences, an ffmpeg subprocess encoder
   (H.264, HEVC, ProRes 422/4444, VP9) with BT.709 tags and audio muxing, and ffprobe inspection.
@@ -13,6 +24,15 @@
   render is still blocked 5 s later, ffmpeg is killed, which ends the write it is blocked in.
 - `nsh-motion`: video renders are written to `<name>.partial-<pid>.<ext>` and renamed on success, so a failed render no
   longer leaves a file under the output name.
+- `nsh-media`: a native AVFoundation encoder on macOS (`--encoder native`): H.264, HEVC and ProRes 422/4444 through
+  AVAssetWriter, with AAC audio. `--encoder auto` uses it when ffmpeg is not installed, so macOS renders need no ffmpeg
+  for those codecs.
+- `nsh-motion`: `preview <entry>` opens a live preview window (`nsh run`): play, scrub, frame steps, in and out points,
+  loop, rates and a composition picker, reloading on save. A `<Player>` component is exported from `nsh-motion/player`.
+- Breaking: `preview` without `--video` opens the window. `--watch`, `--composition`, `--props`, `--quiet` and
+  `--scale` now apply only with `--video`, which keeps the half-scale MP4. Before, `preview <entry> --watch` rendered.
+- `nsh-motion init` writes `nsh-motion` and `nsh-motion/player` aliases into `nsh.json`; the first `preview` of an app
+  without them adds them, keeping the rest of the file.
 - `nsh-motion`: `render` prints a note when `--crf` is ignored because VideoToolbox encodes at a fixed bitrate.
 - Dependencies: NSH crates are pinned exactly (`=0.9.0`) in the workspace; `ctrlc` 3 handles Ctrl-C.
 - CI: Windows joins the Rust matrix (ffmpeg and LLVM from Chocolatey), the Rust job renders a scaffolded project on each OS after the tests, and a nightly job checks against longbridge/nsh main.

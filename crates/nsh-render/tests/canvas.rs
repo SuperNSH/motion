@@ -318,7 +318,8 @@ fn a_conic_gradient_with_a_start_angle_starts_there() {
             CanvasOp::FillRect([n(0.0), n(0.0), n(100.0), n(100.0)]),
         ]),
     ));
-    let start = pixel(&frame, 50, 82);
+    // Just clockwise of straight down; the pixel on the other side of that line shows the last color.
+    let start = pixel(&frame, 49, 82);
     assert!(start[0] > 200 && start[2] < 60, "red below the center, where the start angle is: {start:?}");
     let half = pixel(&frame, 50, 18);
     assert!(half[2] > 200 && half[0] < 60, "blue above it, half a turn on: {half:?}");
@@ -955,4 +956,148 @@ fn an_arc_radius_of_zero_is_a_point_not_a_crash() {
         ]),
     ));
     assert_eq!(pixel(&frame, 50, 50), BLACK, "nothing is filled");
+}
+
+fn conic_frame(start: f32) -> Vec<u8> {
+    let mut gradient = CanvasGradient::conic(Radians(start), point(Points(50.0), Points(50.0)));
+    gradient.stops =
+        vec![(Percentage(0.0), Color::rgba(255, 0, 0, 255)), (Percentage(1.0), Color::rgba(0, 0, 255, 255))];
+    paint(&canvas_list(
+        None,
+        drawing(vec![
+            CanvasOp::FillStyle(CanvasPaint::Gradient(Arc::new(gradient))),
+            CanvasOp::FillRect([n(0.0), n(0.0), n(100.0), n(100.0)]),
+        ]),
+    ))
+}
+
+/// The pixel `degrees` around the circle of radius 40 about the center (clockwise from 3 o'clock).
+fn around(frame: &[u8], degrees: f32) -> [u8; 4] {
+    let a = degrees.to_radians();
+    pixel(frame, (50.0 + 40.0 * a.cos()) as u32, (50.0 + 40.0 * a.sin()) as u32)
+}
+
+#[test]
+fn a_conic_gradient_with_a_negative_quarter_turn_starts_there() {
+    let frame = conic_frame(-FRAC_PI_2);
+    let after_start = around(&frame, -80.0);
+    assert!(after_start[0] > 235 && after_start[2] < 20, "red 10 degrees past the start: {after_start:?}");
+    let opposite = around(&frame, 90.0);
+    assert!(
+        opposite[0] > 90 && opposite[0] < 170 && (opposite[0] as i32 - opposite[2] as i32).abs() < 40,
+        "halfway at the opposite side: {opposite:?}"
+    );
+    let before_end = around(&frame, -100.0);
+    assert!(before_end[2] > 235 && before_end[0] < 20, "blue 10 degrees before the end: {before_end:?}");
+}
+
+#[test]
+fn a_conic_gradient_with_a_quarter_turn_starts_there() {
+    let frame = conic_frame(FRAC_PI_2);
+    let after_start = around(&frame, 100.0);
+    assert!(after_start[0] > 235 && after_start[2] < 20, "red 10 degrees past the start: {after_start:?}");
+    let opposite = around(&frame, -90.0);
+    assert!(
+        opposite[0] > 90 && opposite[0] < 170 && (opposite[0] as i32 - opposite[2] as i32).abs() < 40,
+        "halfway at the opposite side: {opposite:?}"
+    );
+    let before_end = around(&frame, 80.0);
+    assert!(before_end[2] > 235 && before_end[0] < 20, "blue 10 degrees before the end: {before_end:?}");
+}
+
+/// A whole canvas painted white, then `ops` under a composite: the background behind is green.
+fn cleared_by(ops: Vec<CanvasOp>) -> Vec<u8> {
+    let mut all = vec![CanvasOp::FillStyle(white()), CanvasOp::FillRect([n(0.0), n(0.0), n(100.0), n(100.0)])];
+    all.extend(ops);
+    paint(&canvas_list(Some(Rgba::new(0, 255, 0, 255)), drawing(all)))
+}
+
+#[test]
+fn copy_with_a_transparent_fill_clears_the_whole_clip() {
+    let frame = cleared_by(vec![
+        CanvasOp::Composite(Composite::Copy),
+        CanvasOp::FillStyle(CanvasPaint::Color(Color::rgba(0, 0, 0, 0))),
+        CanvasOp::FillRect([n(0.0), n(0.0), n(10.0), n(10.0)]),
+    ]);
+    assert_eq!(pixel(&frame, 50, 50), GREEN, "copy with nothing to copy clears the rest of the canvas");
+    assert_eq!(pixel(&frame, 5, 5), GREEN, "and the rectangle it was asked to fill");
+}
+
+#[test]
+fn destination_in_with_a_transparent_fill_clears_the_whole_clip() {
+    let frame = cleared_by(vec![
+        CanvasOp::Composite(Composite::DestinationIn),
+        CanvasOp::FillStyle(CanvasPaint::Color(Color::rgba(0, 0, 0, 0))),
+        CanvasOp::FillRect([n(0.0), n(0.0), n(10.0), n(10.0)]),
+    ]);
+    assert_eq!(pixel(&frame, 50, 50), GREEN, "destination-in keeps only what the source covers");
+}
+
+#[test]
+fn copy_with_transparent_text_clears_the_whole_clip() {
+    let frame = cleared_by(vec![
+        CanvasOp::Font(CanvasFont { size: Points(40.0), ..Default::default() }),
+        CanvasOp::Composite(Composite::Copy),
+        CanvasOp::FillStyle(CanvasPaint::Color(Color::rgba(0, 0, 0, 0))),
+        CanvasOp::FillText { text: Arc::from("I"), x: n(50.0), y: n(70.0), max_width: None },
+    ]);
+    assert_eq!(pixel(&frame, 50, 50), GREEN, "copy of transparent text clears the canvas");
+    assert_eq!(pixel(&frame, 5, 5), GREEN, "the rest of the canvas too");
+}
+
+#[test]
+fn copy_with_a_gradient_without_stops_clears_the_whole_clip() {
+    let gradient = CanvasGradient::linear(point(Points(0.0), Points(0.0)), point(Points(10.0), Points(0.0)));
+    let frame = cleared_by(vec![
+        CanvasOp::Composite(Composite::Copy),
+        CanvasOp::FillStyle(CanvasPaint::Gradient(Arc::new(gradient))),
+        CanvasOp::FillRect([n(0.0), n(0.0), n(10.0), n(10.0)]),
+    ]);
+    assert_eq!(pixel(&frame, 50, 50), GREEN, "a gradient that paints nothing still copies nothing");
+}
+
+#[test]
+fn source_over_with_a_transparent_paint_changes_nothing() {
+    let frame = cleared_by(vec![
+        CanvasOp::FillStyle(CanvasPaint::Color(Color::rgba(0, 0, 0, 0))),
+        CanvasOp::FillRect([n(0.0), n(0.0), n(10.0), n(10.0)]),
+        CanvasOp::FillText { text: Arc::from("I"), x: n(50.0), y: n(70.0), max_width: None },
+    ]);
+    assert_eq!(pixel(&frame, 5, 5), WHITE, "a transparent fill under source-over leaves the canvas as it was");
+    assert_eq!(pixel(&frame, 50, 50), WHITE, "so does transparent text");
+}
+
+#[test]
+fn a_shadowed_gradient_text_under_destination_in_keeps_the_shadow_too() {
+    let text = |shadow: bool| {
+        let mut ops = vec![
+            CanvasOp::FillStyle(white()),
+            CanvasOp::FillRect([n(0.0), n(0.0), n(100.0), n(100.0)]),
+            CanvasOp::Composite(Composite::DestinationIn),
+            CanvasOp::Font(CanvasFont { size: Points(40.0), ..Default::default() }),
+        ];
+        let mut gradient = CanvasGradient::linear(point(Points(0.0), Points(0.0)), point(Points(100.0), Points(0.0)));
+        gradient.stops =
+            vec![(Percentage(0.0), Color::rgba(255, 0, 0, 255)), (Percentage(1.0), Color::rgba(0, 0, 255, 255))];
+        if shadow {
+            ops.push(CanvasOp::ShadowColor(Color::rgba(0, 255, 0, 255)));
+            ops.push(CanvasOp::ShadowOffset(point(Points(8.0), Points(0.0))));
+        }
+        ops.push(CanvasOp::FillStyle(CanvasPaint::Gradient(Arc::new(gradient))));
+        ops.push(CanvasOp::FillText { text: Arc::from("I"), x: n(50.0), y: n(70.0), max_width: None });
+        paint(&canvas_list(None, drawing(ops)))
+    };
+    let white_count = |frame: &[u8]| {
+        (0..WIDTH)
+            .flat_map(|x| (0..HEIGHT).map(move |y| (x, y)))
+            .filter(|&(x, y)| {
+                let p = pixel(frame, x, y);
+                p[0] > 200 && p[1] > 200 && p[2] > 200
+            })
+            .count()
+    };
+    let text_only = white_count(&text(false));
+    let with_shadow = white_count(&text(true));
+    assert!(text_only > 0, "the text keeps some of the white under it");
+    assert!(with_shadow > text_only, "the shadow, past the glyph, is kept too: {with_shadow} vs {text_only}");
 }

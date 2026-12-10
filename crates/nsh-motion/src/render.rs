@@ -21,14 +21,18 @@ use std::{
 
 use nsh_core::{Points, Size};
 use nsh_media::{
-    AudioInput, Codec, EncoderConfig, FfmpegEncoder, FfmpegProcess, Fps, Frame, FrameSender, FrameSize, Hardware,
-    ImageSequence, OrderedWriter, WRITER_STOPPED,
+    AudioInput, Backend, Codec, Encoder, EncoderCancel, EncoderConfig, Fps, Frame, FrameSender, FrameSize, Hardware,
+    ImageSequence, OrderedWriter, PixelFormat, WRITER_STOPPED, flatten_over_black, write_jpeg,
 };
-use nsh_render::{Painter, SkiaTextEngine};
+use nsh_render::{FontRegistry, Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene, SceneStats};
 use serde_json::Value;
 
-use crate::{Driver, DriverOptions, Error, bundle::Bundle, bundle::compile, driver::CompositionMeta};
+use crate::{
+    Driver, DriverOptions, Error, MotionBlur,
+    bundle::{Bundle, compile, strip_verbatim},
+    driver::CompositionMeta,
+};
 
 /// The largest accepted painter count; beyond this the queue and buffer
 /// allocations dwarf anything a render can use.
@@ -39,6 +43,45 @@ const PAINTERS_STOPPED: &str = "the paint workers stopped";
 
 /// A painter's send into a pump that stopped; the pump itself records the cause.
 const PUMP_STOPPED: &str = "the frame pump stopped";
+
+/// The sRGB transfer curve as 16-bit linear light: each of the 256 8-bit levels, rounded to 1/65535.
+/// Fixed values, so every machine averages the same numbers.
+const SRGB_TO_LINEAR: [u16; 256] = [
+    0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219, 241, 264, 288, 313, 340, 367, 396, 427, 458, 491, 526, 562,
+    599, 637, 677, 718, 761, 805, 851, 898, 947, 997, 1048, 1101, 1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651,
+    1720, 1790, 1863, 1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866, 2961, 3058, 3157, 3258,
+    3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129, 4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124, 5257, 5392, 5530,
+    5669, 5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500, 7666, 7834, 8004, 8177, 8352, 8528,
+    8708, 8889, 9072, 9258, 9445, 9635, 9828, 10022, 10219, 10417, 10619, 10822, 11028, 11235, 11446, 11658, 11873,
+    12090, 12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909, 14146, 14387, 14629, 14874, 15122, 15371, 15623,
+    15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001, 18277, 18556, 18837, 19121, 19407, 19696, 19987,
+    20281, 20577, 20876, 21177, 21481, 21787, 22096, 22407, 22721, 23038, 23357, 23678, 24002, 24329, 24658, 24990,
+    25325, 25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094, 28452, 28813, 29176, 29542, 29911, 30282, 30656,
+    31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143, 34544, 34948, 35355, 35764, 36176, 36591, 37008,
+    37429, 37852, 38278, 38706, 39138, 39572, 40009, 40449, 40891, 41337, 41785, 42236, 42690, 43147, 43606, 44069,
+    44534, 45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359, 48850, 49344, 49841, 50341, 50844, 51349, 51858,
+    52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567, 57105, 57646, 58190, 58737, 59287, 59840, 60396,
+    60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535,
+];
+
+/// The inverse of `SRGB_TO_LINEAR` over 16-bit linear light: a value maps to the nearest level, split at the
+/// midpoints between levels. Built at compile time from integers only.
+static LINEAR_TO_SRGB: [u8; 65536] = linear_to_srgb();
+
+const fn linear_to_srgb() -> [u8; 65536] {
+    let mut table = [0u8; 65536];
+    let mut level = 0usize;
+    let mut value = 0usize;
+    while value < table.len() {
+        while level < 255 && value >= (SRGB_TO_LINEAR[level] as usize + SRGB_TO_LINEAR[level + 1] as usize).div_ceil(2)
+        {
+            level += 1;
+        }
+        table[value] = level as u8;
+        value += 1;
+    }
+    table
+}
 
 /// How long ffmpeg may take to exit after its stdin closes on a cancelled render before it is killed.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
@@ -132,6 +175,8 @@ pub struct RenderJob {
     /// Video bitrate in bits per second; wins over `crf`.
     pub bitrate: Option<u64>,
     pub hardware: Hardware,
+    /// The video encoder: ffmpeg, or the native AVFoundation encoder on macOS.
+    pub backend: Backend,
     /// Render only these frames; `None` renders the whole composition.
     pub frames: Option<FrameRange>,
     /// Painter threads; `None` uses `min(4, cores)`.
@@ -142,6 +187,11 @@ pub struct RenderJob {
     pub props: Option<Value>,
     /// Write a blake3 hash of every frame's RGBA to this file.
     pub frame_hashes: Option<PathBuf>,
+    /// Motion blur; `None` uses the composition's setting, and the composition's default is off.
+    pub motion_blur: Option<MotionBlur>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
+    /// depend on the fonts of the machine they run on.
+    pub system_fonts: bool,
     /// Stops the render between frames; a cancelled video render leaves no output file.
     pub cancel: Cancel,
 }
@@ -157,11 +207,14 @@ impl RenderJob {
             crf: None,
             bitrate: None,
             hardware: Hardware::Auto,
+            backend: Backend::Auto,
             frames: None,
             concurrency: None,
             scale: 1.0,
             props: None,
             frame_hashes: None,
+            motion_blur: None,
+            system_fonts: false,
             cancel: Cancel::new(),
         }
     }
@@ -203,7 +256,17 @@ impl Progress {
     }
 }
 
-/// One frame to PNG.
+/// The format a still or a frame sequence is written in. PNG keeps alpha. JPEG has none, so a frame is
+/// composited over opaque black first. The frame already holds its background, so black is all that goes under it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageFormat {
+    #[default]
+    Png,
+    /// `quality` is 1 to 100.
+    Jpeg { quality: u8 },
+}
+
+/// One frame to PNG, or to JPEG.
 #[derive(Clone, Debug)]
 pub struct StillJob {
     pub entry: PathBuf,
@@ -213,6 +276,13 @@ pub struct StillJob {
     pub frame: u32,
     pub scale: f32,
     pub props: Option<Value>,
+    /// The encoding; the CLI picks it from the output extension.
+    pub format: ImageFormat,
+    /// Motion blur; `None` uses the composition's setting.
+    pub motion_blur: Option<MotionBlur>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
+    /// depend on the fonts of the machine they run on.
+    pub system_fonts: bool,
     /// Stops the render between frames.
     pub cancel: Cancel,
 }
@@ -224,8 +294,11 @@ impl StillJob {
             composition: None,
             output: output.into(),
             frame: 0,
+            format: ImageFormat::Png,
+            motion_blur: None,
             scale: 1.0,
             props: None,
+            system_fonts: false,
             cancel: Cancel::new(),
         }
     }
@@ -252,7 +325,14 @@ pub struct FramesJob {
     pub concurrency: Option<usize>,
     pub scale: f32,
     pub props: Option<Value>,
-    /// Stops the render between frames; PNGs already written are kept.
+    /// The encoding of every frame.
+    pub format: ImageFormat,
+    /// Motion blur; `None` uses the composition's setting.
+    pub motion_blur: Option<MotionBlur>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
+    /// depend on the fonts of the machine they run on.
+    pub system_fonts: bool,
+    /// Stops the render between frames; frames already written are kept.
     pub cancel: Cancel,
 }
 
@@ -262,10 +342,13 @@ impl FramesJob {
             entry: entry.into(),
             composition: None,
             output: output.into(),
+            format: ImageFormat::Png,
+            motion_blur: None,
             frames: None,
             concurrency: None,
             scale: 1.0,
             props: None,
+            system_fonts: false,
             cancel: Cancel::new(),
         }
     }
@@ -282,6 +365,7 @@ pub struct FramesSummary {
 /// Renders a composition to a video file. The callback runs on the calling
 /// thread, once per stepped or written frame.
 pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<RenderSummary, Error> {
+    check_job(job)?;
     let started = Instant::now();
     let config = RunConfig {
         entry: job.entry.clone(),
@@ -291,6 +375,8 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         frames: job.frames,
         concurrency: job.concurrency,
         frame_hashes: job.frame_hashes.clone(),
+        motion_blur: job.motion_blur,
+        system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
         mode: Mode::Video {
             output: job.output.clone(),
@@ -298,6 +384,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
             crf: job.crf,
             bitrate: job.bitrate,
             hardware: job.hardware,
+            backend: job.backend,
         },
     };
     let (outcome, painted, deduped) = spawn(config, progress)?;
@@ -324,8 +411,10 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         frames: Some(FrameRange { start: job.frame, end: job.frame }),
         concurrency: Some(1),
         frame_hashes: None,
+        motion_blur: job.motion_blur,
+        system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
-        mode: Mode::Png { path: job.output.clone() },
+        mode: Mode::Still { path: job.output.clone(), format: job.format },
     };
     let (outcome, _, _) = spawn(config, |_| {})?;
     Ok(StillSummary {
@@ -349,8 +438,10 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         frames: job.frames,
         concurrency: job.concurrency,
         frame_hashes: None,
+        motion_blur: job.motion_blur,
+        system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
-        mode: Mode::PngSequence { dir: job.output.clone() },
+        mode: Mode::Sequence { dir: job.output.clone(), format: job.format },
     };
     let (outcome, _, _) = spawn(config, progress)?;
     Ok(FramesSummary { frames: outcome.frames, dir: job.output.clone(), elapsed: started.elapsed() })
@@ -373,15 +464,17 @@ struct RunConfig {
     frames: Option<FrameRange>,
     concurrency: Option<usize>,
     frame_hashes: Option<PathBuf>,
+    motion_blur: Option<MotionBlur>,
+    system_fonts: bool,
     cancel: Cancel,
     mode: Mode,
 }
 
 #[derive(Clone, Debug)]
 enum Mode {
-    Video { output: PathBuf, codec: Codec, crf: Option<u8>, bitrate: Option<u64>, hardware: Hardware },
-    PngSequence { dir: PathBuf },
-    Png { path: PathBuf },
+    Video { output: PathBuf, codec: Codec, crf: Option<u8>, bitrate: Option<u64>, hardware: Hardware, backend: Backend },
+    Sequence { dir: PathBuf, format: ImageFormat },
+    Still { path: PathBuf, format: ImageFormat },
 }
 
 struct RunOutcome {
@@ -408,8 +501,8 @@ fn left_out(stats: &SceneStats) -> Vec<(String, u64)> {
 
 #[derive(Debug)]
 enum Event {
-    /// The encoder's kill handle, sent once ffmpeg has started.
-    Ffmpeg(FfmpegProcess),
+    /// The encoder's cancel handle, sent once the encoder has started.
+    Encoder(EncoderCancel),
     Stepped {
         frame: u32,
         total: u32,
@@ -436,8 +529,19 @@ fn record_failure(slot: &FailureSlot, error: Error) {
 
 /// One unit of painter work.
 enum Task {
-    Paint { index: u32, list: DisplayList },
-    Duplicate { index: u32 },
+    Paint {
+        index: u32,
+        list: DisplayList,
+    },
+    /// The sub-frames of one output frame: each distinct list with the number of sub-frames it covers.
+    Blend {
+        index: u32,
+        parts: Vec<(DisplayList, u32)>,
+        total: u32,
+    },
+    Duplicate {
+        index: u32,
+    },
 }
 
 struct FrameJob {
@@ -454,10 +558,10 @@ enum FrameKind {
 enum Sink {
     /// Hand the frame to the pump, which writes it to ffmpeg in order.
     Pump(SyncSender<FrameJob>),
-    /// Write `frame-00000.png` and so on.
-    PngSequence(ImageSequence),
-    /// Write one PNG.
-    Png(PathBuf),
+    /// Write `frame-00000.png` (or `.jpg`) and so on. `flatten` is set for JPEG, which has no alpha.
+    Sequence { sequence: ImageSequence, flatten: bool },
+    /// Write one PNG or JPEG.
+    Still { path: PathBuf, format: ImageFormat },
 }
 
 impl Sink {
@@ -466,13 +570,19 @@ impl Sink {
             Self::Pump(sender) => sender
                 .send(FrameJob { index, kind: FrameKind::Paint(frame) })
                 .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into()))),
-            Self::PngSequence(sequence) => {
+            Self::Sequence { sequence, flatten } => {
+                let frame = if *flatten { flatten_over_black(&frame)? } else { frame };
                 sequence.write(u64::from(index), &frame)?;
                 let _ = events.send(Event::Wrote { duplicate: false });
                 Ok(())
             }
-            Self::Png(path) => {
-                nsh_media::write_png(path, &frame)?;
+            Self::Still { path, format } => {
+                match format {
+                    ImageFormat::Png => nsh_media::write_png(path, &frame)?,
+                    ImageFormat::Jpeg { quality } => {
+                        write_jpeg(path, &flatten_over_black(&frame)?, *quality)?;
+                    }
+                }
                 let _ = events.send(Event::Wrote { duplicate: false });
                 Ok(())
             }
@@ -491,6 +601,17 @@ impl Sink {
     }
 }
 
+/// Refuses options that the chosen encoder cannot honour, before the engine starts.
+fn check_job(job: &RenderJob) -> Result<(), Error> {
+    nsh_media::check_backend(job.backend, job.codec).map_err(Error::Media)?;
+    if job.backend == Backend::Native && job.hardware != Hardware::Auto {
+        return Err(Error::invalid(
+            "--hardware selects the ffmpeg encoder's VideoToolbox or software path; drop it with --encoder native",
+        ));
+    }
+    Ok(())
+}
+
 fn spawn(
     config: RunConfig,
     mut progress: impl FnMut(Progress) + Send + 'static,
@@ -506,8 +627,8 @@ fn spawn(
     let mut state = Progress::default();
     let mut hashes: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
     // The caller is the one thread that is free while a stalled pipeline holds the others, so it runs
-    // the cancel clock: CANCEL_GRACE after a cancel it kills ffmpeg, which ends a write blocked on it.
-    let mut ffmpeg: Option<FfmpegProcess> = None;
+    // the cancel clock: CANCEL_GRACE after a cancel it kills the encoder, which ends a write blocked on it.
+    let mut encoder: Option<EncoderCancel> = None;
     let mut cancelled_at: Option<Instant> = None;
     loop {
         let event = match received.recv_timeout(CANCEL_POLL) {
@@ -517,7 +638,7 @@ fn spawn(
         };
         let mut changed = false;
         match event {
-            Some(Event::Ffmpeg(process)) => ffmpeg = Some(process),
+            Some(Event::Encoder(cancel)) => encoder = Some(cancel),
             Some(Event::Stepped { frame, total }) => {
                 state.frame = frame;
                 state.total = total;
@@ -544,9 +665,9 @@ fn spawn(
             cancelled_at = Some(Instant::now());
         }
         if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_GRACE)
-            && let Some(process) = ffmpeg.take()
+            && let Some(cancel) = encoder.take()
         {
-            process.kill();
+            cancel.kill();
         }
     }
 
@@ -571,24 +692,35 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     if !(1..=MAX_CONCURRENCY).contains(&concurrency) {
         return Err(Error::invalid(format!("concurrency must be between 1 and {MAX_CONCURRENCY}, got {concurrency}")));
     }
+    if let Some(blur) = config.motion_blur {
+        MotionBlur::new(blur.samples, blur.shutter_angle)?;
+    }
+    if let Mode::Sequence { format, .. } | Mode::Still { format, .. } = &config.mode {
+        check_format(*format)?;
+    }
     let video = matches!(config.mode, Mode::Video { .. });
     let output = match &config.mode {
         Mode::Video { output, .. } => output.clone(),
-        Mode::PngSequence { dir } => dir.clone(),
-        Mode::Png { path } => path.clone(),
+        Mode::Sequence { dir, .. } => dir.clone(),
+        Mode::Still { path, .. } => path.clone(),
     };
 
     let bundle = compile(&config.entry)?;
     let audio = if video { collect_audio(&bundle, &config)? } else { Vec::new() };
 
     let viewport = Size::new(Points(1920.0), Points(1080.0));
+    // The engine registers fonts into this registry and every painter reads it, so text is laid out and
+    // painted with the same fonts.
+    let fonts = Arc::new(FontRegistry::new(config.system_fonts));
     let mut driver = Driver::start_with(
         &bundle,
         viewport,
         config.scale,
-        SkiaTextEngine::new(),
+        SkiaTextEngine::with_fonts(fonts.clone()),
         DriverOptions { track_animations: false, ..DriverOptions::default() },
     )?;
+    let cancel = config.cancel.clone();
+    driver.set_cancel_check(move || cancel.is_cancelled());
     if let Some(props) = &config.props {
         driver.set_props(props.clone())?;
     }
@@ -597,12 +729,24 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     let width = ((meta.width as f32) * config.scale).round().max(1.0) as u32;
     let height = ((meta.height as f32) * config.scale).round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
+    let blur = config.motion_blur.or(meta.motion_blur);
+    let samples = blur.map_or(1, |blur| blur.samples);
+    let shutter = blur.map_or(0.0, |blur| blur.shutter_angle / 360.0);
+    // Sub-frame offsets into the frame: the shutter opens at the frame and stays open for `shutter` of it.
+    let offsets: Vec<f64> = (0..samples).map(|index| f64::from(index) / f64::from(samples) * shutter).collect();
+    let background = meta.background.0.to_be_bytes();
+    let alpha_background = background[3] < 255;
+    // A codec without alpha is flattened over black. VP9 keeps its alpha as yuva420p, set below.
+    let video_flatten = match &config.mode {
+        Mode::Video { codec, .. } => alpha_background && !matches!(codec, Codec::ProRes4444 | Codec::Vp9),
+        _ => false,
+    };
 
     let failures: FailureSlot = Arc::default();
     let mut pump = None;
     let mut partial: Option<PartialVideo> = None;
     let sink = match &config.mode {
-        Mode::Video { output, codec, crf, bitrate, hardware } => {
+        Mode::Video { output, codec, crf, bitrate, hardware, backend } => {
             let fps = fps_from_f64(meta.fps)?;
             check_output(output)?;
             // Reserved before the encoder is configured, so any later failure removes the reserved file.
@@ -617,14 +761,18 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 encoder.bitrate = Some(*bitrate);
             }
             encoder.hardware = *hardware;
+            if *codec == Codec::Vp9 && alpha_background {
+                encoder.pix_fmt = Some(PixelFormat::Yuva420p);
+            }
+            encoder.backend = *backend;
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
             encoder.audio = audio_inputs(&audio, bundle.asset_root(), range_start_s, range_duration_s)?;
             encoder.validate().map_err(Error::Media)?;
-            let spawned = FfmpegEncoder::spawn(encoder)?;
-            // ffmpeg has started on the partial file: a second Ctrl-C may now remove it.
+            let spawned = Encoder::spawn(encoder)?;
+            // The encoder has started on the partial file: a second Ctrl-C may now remove it.
             config.cancel.open_partial(temp);
-            let _ = events.send(Event::Ffmpeg(spawned.process()));
+            let _ = events.send(Event::Encoder(spawned.cancel_handle()));
             let writer = OrderedWriter::new(spawned, 4)?;
             let (job_sender, jobs) = mpsc::sync_channel(concurrency * 2);
             let pump_events = events.clone();
@@ -637,7 +785,9 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 thread::Builder::new()
                     .name("nsh-motion-pump".into())
                     .spawn(move || {
-                        if let Err(error) = pump_frames(writer, jobs, hashes, first, total, pump_events, pump_cancel) {
+                        if let Err(error) =
+                            pump_frames(writer, jobs, hashes, first, total, pump_events, pump_cancel, video_flatten)
+                        {
                             record_failure(&pump_failures, error);
                         }
                     })
@@ -645,8 +795,14 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             );
             Sink::Pump(job_sender)
         }
-        Mode::PngSequence { dir } => Sink::PngSequence(ImageSequence::png(dir.clone())),
-        Mode::Png { path } => Sink::Png(path.clone()),
+        Mode::Sequence { dir, format } => Sink::Sequence {
+            sequence: match format {
+                ImageFormat::Png => ImageSequence::png(dir.clone()),
+                ImageFormat::Jpeg { quality } => ImageSequence::jpeg(dir.clone(), *quality),
+            },
+            flatten: matches!(format, ImageFormat::Jpeg { .. }),
+        },
+        Mode::Still { path, format } => Sink::Still { path: path.clone(), format: *format },
     };
 
     let (work_sender, work) = mpsc::sync_channel::<Task>(concurrency * 2);
@@ -658,11 +814,12 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         let work = work.clone();
         let events = events.clone();
         let root = asset_root.clone();
+        let painter_fonts = fonts.clone();
         let failures = failures.clone();
         let handle = thread::Builder::new()
             .name(format!("nsh-motion-paint-{index}"))
             .spawn(move || {
-                if let Err(error) = paint(sink, work, events, root) {
+                if let Err(error) = paint(sink, work, events, root, painter_fonts) {
                     record_failure(&failures, error);
                 }
             })
@@ -682,6 +839,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     driver.set_ready_hook(move || ready_flag.load(std::sync::atomic::Ordering::Relaxed));
 
     let mut scene = Scene::new(meta.size(), config.scale);
+    scene.set_background(meta.background);
     let mut preloader = Painter::new();
     preloader.set_asset_root(Some(asset_root));
     let mut seen_images: HashSet<Arc<str>> = HashSet::new();
@@ -692,35 +850,51 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             if config.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let output = driver.step(frame)?;
-            for batch in &output.batches {
-                scene.apply(batch);
+            let mut subframes = SubFrames::new();
+            for &offset in &offsets {
+                let output = driver.step_at(frame, offset)?;
+                for batch in &output.batches {
+                    scene.apply(batch);
+                }
+                let finished = scene.tick(output.time);
+                for event in scene.take_scroll_events() {
+                    driver.report_scroll(event.id, event.offset, event.applied);
+                }
+                driver.report_finished(finished)?;
+                if frame < range.start {
+                    continue;
+                }
+                let mut list = scene.display_list();
+                list.set_fonts(fonts.version());
+                if has_new_image(&list, &mut seen_images)
+                    && let Some(error) = preloader.preload(&list).into_iter().next()
+                {
+                    ready.store(false, std::sync::atomic::Ordering::Relaxed);
+                    return Err(Error::Render(error));
+                }
+                let hash = list.hash();
+                subframes.push(list, hash);
             }
-            let finished = scene.tick(meta.time(frame));
-            for event in scene.take_scroll_events() {
-                driver.report_scroll(event.id, event.offset, event.applied);
-            }
-            driver.report_finished(finished)?;
             if frame < range.start {
                 continue;
             }
-            let list = scene.display_list();
-            if has_new_image(&list, &mut seen_images)
-                && let Some(error) = preloader.preload(&list).into_iter().next()
-            {
-                ready.store(false, std::sync::atomic::Ordering::Relaxed);
-                return Err(Error::Render(error));
-            }
-            let hash = list.hash();
+            // Without blur the key is the one display list's hash, as before. With blur it is the hashes of
+            // the sub-frames in order, so a held frame is one whose every sub-frame repeats.
+            let (key, mut parts) = subframes.finish(samples);
             // Every PNG frame is its own file, so only a video can repeat a held frame.
-            let duplicate = video && last_painted.is_some_and(|(previous, _)| previous == hash);
+            let duplicate = video && last_painted.is_some_and(|(previous, _)| previous == key);
             let task = if duplicate {
                 Task::Duplicate { index: frame }
             } else {
                 if video {
-                    last_painted = Some((hash, frame));
+                    last_painted = Some((key, frame));
                 }
-                Task::Paint { index: frame, list }
+                if parts.len() == 1 {
+                    let (list, _) = parts.swap_remove(0);
+                    Task::Paint { index: frame, list }
+                } else {
+                    Task::Blend { index: frame, parts, total: samples }
+                }
             };
             work_sender.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED))?;
             let _ = events.send(Event::Stepped { frame, total: range.count() });
@@ -775,9 +949,12 @@ fn paint(
     work: Arc<Mutex<Receiver<Task>>>,
     events: Sender<Event>,
     asset_root: PathBuf,
+    fonts: Arc<FontRegistry>,
 ) -> Result<(), Error> {
     let mut painter = Painter::new();
     painter.set_asset_root(Some(asset_root));
+    let mut blur = BlurBuffers::default();
+    painter.set_font_registry(fonts);
     loop {
         let task = {
             let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -792,6 +969,9 @@ fn paint(
                 let frame = Frame::new(FrameSize::new(width, height), buffer)?;
                 sink.store(index, frame, &events)
             }
+            Ok(Task::Blend { index, parts, total }) => {
+                blend(&mut painter, &mut blur, &parts, total).and_then(|frame| sink.store(index, frame, &events))
+            }
             Ok(Task::Duplicate { index }) => sink.duplicate(index),
             Err(_) => return Ok(()),
         };
@@ -799,6 +979,113 @@ fn paint(
             // The pump records its own failure before the render ends; a painter
             // that sees the closed channel would only report the consequence.
             return if writer_stopped(&error, PUMP_STOPPED) { Ok(()) } else { Err(error) };
+        }
+    }
+}
+
+/// One painter's averaging buffers, reused from frame to frame.
+#[derive(Default)]
+struct BlurBuffers {
+    /// Per pixel: red, green and blue in linear light, premultiplied by alpha and weighted, then alpha.
+    sums: Vec<u32>,
+    /// The straight RGBA of the sub-frame being painted.
+    scratch: Vec<u8>,
+}
+
+/// Averages one output frame's sub-frames. Each part is painted once and counts `weight` of `total`.
+fn blend(
+    painter: &mut Painter,
+    buffers: &mut BlurBuffers,
+    parts: &[(DisplayList, u32)],
+    total: u32,
+) -> Result<Frame, Error> {
+    let Some((first, _)) = parts.first() else {
+        return Err(Error::engine("a blended frame has no sub-frames"));
+    };
+    let width = first.size().width.round().max(1.0) as u32;
+    let height = first.size().height.round().max(1.0) as u32;
+    let len = width as usize * height as usize * 4;
+    buffers.sums.clear();
+    buffers.sums.resize(len, 0);
+    buffers.scratch.resize(len, 0);
+    for (list, weight) in parts {
+        painter.paint(list, &mut buffers.scratch)?;
+        accumulate(&buffers.scratch, *weight, &mut buffers.sums);
+    }
+    let mut out = vec![0u8; len];
+    resolve(&buffers.sums, total, &mut out);
+    Frame::new(FrameSize::new(width, height), out).map_err(Error::Media)
+}
+
+/// Adds `weight` copies of straight RGBA `pixels` to `sums`: colour premultiplied in linear light, alpha linear.
+fn accumulate(pixels: &[u8], weight: u32, sums: &mut [u32]) {
+    for (pixel, sum) in pixels.as_chunks::<4>().0.iter().zip(sums.as_chunks_mut::<4>().0.iter_mut()) {
+        let alpha = u32::from(pixel[3]);
+        for channel in 0..3 {
+            let linear = u32::from(SRGB_TO_LINEAR[usize::from(pixel[channel])]);
+            sum[channel] += weight * ((linear * alpha + 127) / 255);
+        }
+        sum[3] += weight * alpha;
+    }
+}
+
+/// Turns the sums back into straight 8-bit RGBA: averages over `total`, un-premultiplies and encodes sRGB.
+fn resolve(sums: &[u32], total: u32, out: &mut [u8]) {
+    let half = total / 2;
+    for (sum, pixel) in sums.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
+        let alpha = (sum[3] + half) / total;
+        if alpha == 0 {
+            *pixel = [0, 0, 0, 0];
+            continue;
+        }
+        let mut straight = [0u8; 4];
+        for channel in 0..3 {
+            let premultiplied = (sum[channel] + half) / total;
+            let linear = ((premultiplied * 255 + alpha / 2) / alpha).min(65535);
+            straight[channel] = LINEAR_TO_SRGB[linear as usize];
+        }
+        straight[3] = alpha as u8;
+        *pixel = straight;
+    }
+}
+
+/// The sub-frames of one output frame, as they are stepped. A run of equal consecutive hashes keeps a single list
+/// and a weight, so a frame holds one list per change in the scene, not one per sub-frame.
+struct SubFrames {
+    /// Each distinct consecutive list with its hash and weight.
+    parts: Vec<(DisplayList, [u8; 32], u32)>,
+    /// Every sub-frame hash in order: the identity of a frame made of several sub-frames.
+    hasher: blake3::Hasher,
+}
+
+impl SubFrames {
+    fn new() -> Self {
+        Self { parts: Vec::new(), hasher: blake3::Hasher::new() }
+    }
+
+    fn push(&mut self, list: DisplayList, hash: [u8; 32]) {
+        self.hasher.update(&hash);
+        match self.parts.last_mut() {
+            Some((_, previous, weight)) if *previous == hash => *weight += 1,
+            _ => self.parts.push((list, hash, 1)),
+        }
+    }
+
+    /// The frame's key and its lists with their weights. With one sub-frame the key is that list's hash, as
+    /// it was before motion blur.
+    fn finish(self, samples: u32) -> ([u8; 32], Vec<(DisplayList, u32)>) {
+        let key = if samples == 1 { self.parts[0].1 } else { *self.hasher.finalize().as_bytes() };
+        (key, self.parts.into_iter().map(|(list, _, weight)| (list, weight)).collect())
+    }
+}
+
+/// Rejects a JPEG quality outside 1 to 100 before anything is rendered.
+fn check_format(format: ImageFormat) -> Result<(), Error> {
+    match format {
+        ImageFormat::Png => Ok(()),
+        ImageFormat::Jpeg { quality } if (1..=100).contains(&quality) => Ok(()),
+        ImageFormat::Jpeg { quality } => {
+            Err(Error::invalid(format!("JPEG quality must be between 1 and 100, got {quality}")))
         }
     }
 }
@@ -875,6 +1162,7 @@ fn pump_frames(
     total: u32,
     events: Sender<Event>,
     cancel: Cancel,
+    flatten: bool,
 ) -> Result<(), Error> {
     let sender = writer.sender();
     // Ok(true) when every frame of the range was written.
@@ -892,6 +1180,7 @@ fn pump_frames(
             while let Some(kind) = pending.remove(&next) {
                 match kind {
                     FrameKind::Paint(frame) => {
+                        let frame = if flatten { flatten_over_black(&frame)? } else { frame };
                         if let Some((index, previous)) = held.take() {
                             write_frame(&sender, hashes, &events, first, index, previous, false)?;
                         }
@@ -968,7 +1257,13 @@ fn write_frame(
 /// starts, and a clip inside a `<Sequence>` only posts when that sequence shows.
 fn collect_audio(bundle: &Bundle, config: &RunConfig) -> Result<Vec<crate::AudioClip>, Error> {
     let viewport = Size::new(Points(1920.0), Points(1080.0));
-    let mut driver = Driver::start(bundle, viewport, 1.0, SkiaTextEngine::new())?;
+    // Its own registry: the fonts an app registers must not be in place before frame 0, and the
+    // pre-pass lays text out without showing it, so it does not repeat the warnings.
+    let fonts = Arc::new(FontRegistry::new(config.system_fonts));
+    let engine = SkiaTextEngine::with_fonts(fonts).warnings(false);
+    let mut driver = Driver::start(bundle, viewport, 1.0, engine)?;
+    let cancel = config.cancel.clone();
+    driver.set_cancel_check(move || cancel.is_cancelled());
     if let Some(props) = &config.props {
         driver.set_props(props.clone())?;
     }
@@ -1045,21 +1340,6 @@ fn resolve_audio(src: &str, asset_root: &Path) -> Result<PathBuf, Error> {
     Ok(path)
 }
 
-/// The path without the \\?\ prefix that `std::fs::canonicalize` adds on Windows.
-fn strip_verbatim(path: PathBuf) -> PathBuf {
-    match path.to_str().and_then(verbatim_text) {
-        Some(text) => PathBuf::from(text),
-        None => path,
-    }
-}
-
-fn verbatim_text(text: &str) -> Option<String> {
-    match text.strip_prefix(r"\\?\UNC\") {
-        Some(unc) => Some(format!(r"\\{unc}")),
-        None => text.strip_prefix(r"\\?\").map(str::to_owned),
-    }
-}
-
 fn resolve_range(frames: Option<FrameRange>, meta: &CompositionMeta) -> Result<FrameRange, Error> {
     let range = frames.unwrap_or(FrameRange { start: 0, end: meta.duration_in_frames.saturating_sub(1) });
     if range.end >= meta.duration_in_frames {
@@ -1126,6 +1406,7 @@ fn write_hashes(path: &Path, hashes: &BTreeMap<u32, [u8; 32]>) -> Result<(), Err
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundle::verbatim_text;
 
     #[test]
     fn frame_rates_become_exact_rationals() {
@@ -1183,7 +1464,8 @@ mod tests {
         work.send(Task::Duplicate { index: 3 }).unwrap();
         drop(work);
         let (events, _received) = mpsc::channel();
-        let result = paint(Sink::Pump(pump), Arc::new(Mutex::new(tasks)), events, PathBuf::new());
+        let fonts = Arc::new(FontRegistry::new(false));
+        let result = paint(Sink::Pump(pump), Arc::new(Mutex::new(tasks)), events, PathBuf::new(), fonts);
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
 
@@ -1210,5 +1492,46 @@ mod tests {
         assert!(FrameRange::new(5, 4).is_err());
         assert_eq!(FrameRange::new(5, 5).unwrap().count(), 1);
         assert_eq!(FrameRange::new(0, 9).unwrap().count(), 10);
+    }
+
+    #[test]
+    fn a_blend_of_one_level_returns_that_level() {
+        for level in 0..=255u8 {
+            let mut sums = vec![0u32; 4];
+            accumulate(&[level, level, level, 255], 3, &mut sums);
+            let mut out = [0u8; 4];
+            resolve(&sums, 3, &mut out);
+            assert_eq!(out, [level, level, level, 255], "level {level}");
+        }
+    }
+
+    #[test]
+    fn a_blend_of_black_and_white_averages_in_linear_light() {
+        // Half of linear light is about 188 in sRGB; averaging the 8-bit levels would give 128.
+        let mut sums = vec![0u32; 4];
+        accumulate(&[0, 0, 0, 255], 1, &mut sums);
+        accumulate(&[255, 255, 255, 255], 1, &mut sums);
+        let mut out = [0u8; 4];
+        resolve(&sums, 2, &mut out);
+        assert!((187..=188).contains(&out[0]), "{out:?}");
+        assert_eq!(out[3], 255);
+    }
+
+    #[test]
+    fn a_clear_sub_frame_only_lowers_the_alpha() {
+        let mut sums = vec![0u32; 4];
+        accumulate(&[255, 0, 0, 255], 1, &mut sums);
+        accumulate(&[0, 0, 0, 0], 1, &mut sums);
+        let mut out = [0u8; 4];
+        resolve(&sums, 2, &mut out);
+        assert!(out[0] >= 253 && out[1] == 0 && out[2] == 0, "{out:?}");
+        assert_eq!(out[3], 128);
+    }
+
+    #[test]
+    fn the_srgb_tables_invert_each_other_on_every_level() {
+        for level in 0..=255usize {
+            assert_eq!(usize::from(LINEAR_TO_SRGB[usize::from(SRGB_TO_LINEAR[level])]), level);
+        }
     }
 }

@@ -12,10 +12,10 @@ use std::{
 };
 
 use nsh_core::{
-    ApproxTextEngine, MountBatch, MountItem, Points, Size,
+    ApproxTextEngine, Color, MountBatch, MountItem, Points, Size,
     animation::{AnimationOp, Animator},
 };
-use nsh_motion::{DEFAULT_SEED, Driver, DriverOptions, Error, compile};
+use nsh_motion::{DEFAULT_SEED, Driver, DriverOptions, Error, MotionBlur, compile};
 use serde_json::json;
 
 const WIDTH: f32 = 640.0;
@@ -762,4 +762,269 @@ fn a_composition_without_a_duration_fails_with_its_code() {
         Err(error) => error,
     };
     assert_eq!(error.code(), "ERR_MOTION_COMPOSITION", "{error}");
+}
+
+#[test]
+fn sub_frames_step_after_their_frame_in_increasing_offset() {
+    let mut driver = start("sub-frame.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["frame 0"]);
+    let whole = driver.step_at(1, 0.0).expect("a frame's whole step");
+    assert_eq!(texts(&whole.batches), ["frame 1"]);
+    let half = driver.step_at(1, 0.5).expect("a sub-frame follows its frame's step");
+    assert_eq!(texts(&half.batches), ["frame 1.5"], "the app sees the fractional frame");
+    assert!((half.time - 1.5 / 30.0).abs() < 1e-12, "{}", half.time);
+    assert!(matches!(driver.step_at(1, 0.25), Err(Error::Invalid(_))), "offsets must increase");
+    assert!(matches!(driver.step_at(1, 1.0), Err(Error::Invalid(_))), "offsets stay below 1");
+    assert!(matches!(driver.step_at(2, 0.5), Err(Error::Invalid(_))), "a sub-frame needs its frame's step");
+    assert!(matches!(driver.step(1), Err(Error::FrameOrder { expected: 2, got: 1 })));
+    assert_eq!(step_texts(&mut driver, 2), ["frame 2"]);
+}
+
+#[test]
+fn background_and_motion_blur_are_registered_with_the_composition() {
+    let driver = start("blur-meta.tsx");
+    let compositions = driver.compositions();
+    let blurred = compositions.iter().find(|meta| meta.id == "blurred").expect("registered");
+    assert_eq!(blurred.background, Color::TRANSPARENT);
+    assert_eq!(blurred.motion_blur, Some(MotionBlur { samples: 8, shutter_angle: 180.0 }));
+    let plain = compositions.iter().find(|meta| meta.id == "plain").expect("registered");
+    assert_eq!(plain.background, Color::BLACK, "black unless the composition set one");
+    assert_eq!(plain.motion_blur, None, "motion blur is off unless the composition sets it");
+}
+
+#[test]
+fn a_bad_background_or_motion_blur_fails_with_the_composition_code() {
+    for name in ["bad-background.tsx", "bad-motion-blur.tsx"] {
+        let bundle = compile(&fixture(name)).expect("compiles");
+        let error = match Driver::start(&bundle, Size::new(Points(WIDTH), Points(HEIGHT)), 1.0, ApproxTextEngine) {
+            Ok(mut driver) => driver.select(None).expect_err("the composition is rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), "ERR_MOTION_COMPOSITION", "{name}: {error}");
+    }
+}
+
+#[test]
+fn a_transition_series_overlaps_its_items_by_the_transition_length() {
+    let mut driver = start("transitions-text.tsx");
+    let meta = driver.select(Some("series")).expect("selects");
+    // Ten frames, then ten more entering over it for four, then ten more for four: 30 - 8 frames.
+    assert_eq!(meta.duration_in_frames, 22);
+    // B mounts at frame 6 and A leaves at 10; C mounts at 12 and B leaves at 16.
+    let mounts = [(0, "A"), (6, "B"), (12, "C")];
+    let removes = [10, 16];
+    for frame in 0..22 {
+        let output = driver.step(frame).expect("steps");
+        let expected: Vec<&str> = mounts.iter().filter(|(at, _)| *at == frame).map(|(_, text)| *text).collect();
+        assert_eq!(texts(&output.batches), expected, "frame {frame}");
+        assert_eq!(removals(&output.batches) > 0, removes.contains(&frame), "frame {frame}");
+    }
+}
+
+#[test]
+fn a_transition_longer_than_a_neighbour_fails_the_composition() {
+    let mut driver = start("transition-too-long.tsx");
+    let error = match driver.select(None) {
+        Ok(_) => driver.step(0).expect_err("the series throws"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("longer than a neighbour"), "{error}");
+}
+
+#[test]
+fn a_series_item_counts_its_frame_from_its_own_start() {
+    let mut driver = start("transition-frame.tsx");
+    driver.select(Some("local")).expect("selects");
+    for frame in 0..30u32 {
+        let output = driver.step(frame).expect("steps");
+        let committed = texts(&output.batches);
+        if frame < 10 {
+            assert!(!committed.iter().any(|text| text.starts_with("local ")), "frame {frame}: {committed:?}");
+        } else {
+            let expected = format!("local {}", frame - 10);
+            assert!(committed.contains(&expected), "frame {frame}: {committed:?}");
+        }
+    }
+}
+
+#[test]
+fn a_freeze_follows_a_frame_expression() {
+    let mut driver = start("freeze-follow.tsx");
+    driver.select(None).expect("selects");
+    let mut animator = Animator::default();
+    // The clock is the first animated value the bundle creates; the Freeze's is the second.
+    let mut created = Vec::new();
+    let mut shown: Option<String> = None;
+    for frame in 0..=10u32 {
+        let output = driver.step(frame).expect("steps");
+        for batch in &output.batches {
+            for item in &batch.items {
+                if let MountItem::Animation(AnimationOp::CreateValue { node, .. }) = item {
+                    created.push(*node);
+                }
+                animator.apply(item);
+            }
+        }
+        animator.tick(output.time);
+        if let Some(text) = texts(&output.batches).into_iter().rfind(|text| text.starts_with("in ")) {
+            shown = Some(text);
+        }
+        let expected = frame.min(3);
+        assert_eq!(shown, Some(format!("in {expected}")), "the text at frame {frame}");
+        let value = f64::from(animator.value(created[1]));
+        assert!((value - f64::from(expected)).abs() < 1e-3, "useAnimatedFrame at frame {frame}: {value}");
+    }
+}
+
+#[test]
+fn a_function_child_that_reads_its_frame_outside_jsx_is_not_rebuilt() {
+    let mut driver = start("sequence-read.tsx");
+    driver.select(None).expect("selects");
+    for frame in 0..=5 {
+        let output = driver.step(frame).expect("steps");
+        // Frame 0 mounts the child. A rebuild on a later frame would remove and create it again.
+        let structural = output
+            .batches
+            .iter()
+            .flat_map(|batch| batch.items.iter())
+            .filter(|item| {
+                matches!(
+                    item,
+                    MountItem::Create { .. }
+                        | MountItem::Insert { .. }
+                        | MountItem::Remove { .. }
+                        | MountItem::Delete { .. }
+                )
+            })
+            .count();
+        if frame > 0 {
+            assert!(structural == 0, "frame {frame} rebuilt the function child: {structural} structural items");
+        }
+    }
+}
+
+#[test]
+fn playback_helpers_pass_their_own_checks() {
+    let mut driver = start("playback-check.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["ok"]);
+}
+
+/// A temporary app holding the render fixture as its entry, and nothing else.
+fn scratch_app(entry_fixture: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::Builder::new().prefix("nsh-motion-app-").tempdir().expect("a temp dir");
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(&entry, std::fs::read_to_string(fixture(entry_fixture)).expect("the fixture")).unwrap();
+    (dir, entry)
+}
+
+#[test]
+fn the_registry_keeps_an_owner_and_drops_what_unregisters() {
+    let mut driver = start("registry-check.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["ok"]);
+}
+
+#[test]
+fn the_preview_entry_compiles_in_place_with_an_imported_image() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    std::fs::write(&entry, std::fs::read_to_string(fixture("preview-app/video.tsx")).unwrap()).unwrap();
+    std::fs::copy(fixture("preview-app/orb.png"), dir.path().join("orb.png")).unwrap();
+    std::fs::write(dir.path().join("nsh.json"), "{\"nsh\": \">=0.9.0\"}\n").unwrap();
+    let prepared = nsh_motion::preview::prepare(&entry).expect("prepares the preview");
+    let root = dir.path().canonicalize().unwrap();
+    assert!(prepared.entry.starts_with(root.join(".nsh-motion")), "{}", prepared.entry.display());
+    assert!(prepared.notice.is_some(), "the config gained the aliases");
+    assert!(!root.join(".nsh-motion").join("nsh.json").exists(), "no config under .nsh-motion");
+    // In place, as nsh run builds it: the image is inside the app, so the import resolves.
+    let bundle = nsh_motion::bundle::compile_in_place(&prepared.entry).expect("the preview entry compiles");
+    assert!(bundle.code().contains("Scrub the playhead"), "the preview window is in the bundle");
+}
+
+#[test]
+fn the_preview_app_is_prepared_once_and_then_leaves_its_files_alone() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    let first = nsh_motion::preview::prepare(&entry).expect("prepares");
+    assert!(first.notice.is_some(), "a new app gets its config created");
+    let config = std::fs::read_to_string(dir.path().join("nsh.json")).expect("the created config");
+    assert!(config.contains("./.nsh-motion/nsh-motion/index.tsx"), "{config}");
+    let second = nsh_motion::preview::prepare(&entry).expect("prepares again");
+    assert_eq!(second.entry, first.entry);
+    assert_eq!(second.notice, None);
+}
+
+#[test]
+fn the_preview_entry_imports_the_preview_module_before_the_entry() {
+    let (_dir, entry) = scratch_app("preview-entry.tsx");
+    let prepared = nsh_motion::preview::prepare(&entry).expect("prepares");
+    let wrapper = std::fs::read_to_string(&prepared.entry).expect("the preview entry");
+    let preview_at = wrapper.find("\"./nsh-motion/preview\"").expect("the preview import");
+    let entry_at = wrapper.find("video.tsx").expect("the entry import");
+    assert!(preview_at < entry_at, "{wrapper}");
+    assert!(prepared.entry.parent().unwrap().join("nsh-motion/index.tsx").is_file());
+    assert!(prepared.entry.parent().unwrap().join("nsh-motion/player.tsx").is_file());
+}
+
+#[test]
+fn a_render_works_with_the_preview_aliases_when_no_preview_was_made() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    std::fs::write(
+        dir.path().join("nsh.json"),
+        r#"{"nsh": ">=0.9.0", "resolve": {"alias": {"nsh-motion": "./.nsh-motion/nsh-motion/index.tsx", "nsh-motion/player": "./.nsh-motion/nsh-motion/player.tsx"}}}"#,
+    )
+    .unwrap();
+    assert!(!dir.path().join(".nsh-motion").exists());
+    let bundle = compile(&entry).expect("compiles");
+    let mut driver =
+        Driver::start(&bundle, Size::new(Points(640.0), Points(360.0)), 1.0, ApproxTextEngine).expect("starts");
+    assert!(step_texts(&mut driver, 0).iter().any(|text| text == "preview scene"));
+}
+
+#[test]
+fn a_render_bundle_has_no_player_code() {
+    let (_dir, entry) = scratch_app("preview-entry.tsx");
+    let bundle = compile(&entry).expect("compiles");
+    assert!(!bundle.code().contains("Scrub the playhead"), "the player is in a render");
+    assert!(bundle.code().contains("preview scene"));
+}
+
+#[test]
+fn a_render_has_no_preview_window() {
+    let (_dir, entry) = scratch_app("preview-entry.tsx");
+    let mut driver = Driver::start(
+        &compile(&entry).expect("compiles"),
+        Size::new(Points(640.0), Points(360.0)),
+        1.0,
+        ApproxTextEngine,
+    )
+    .expect("starts");
+    let shown = step_texts(&mut driver, 0);
+    assert!(shown.iter().any(|text| text == "preview scene"), "{shown:?}");
+    assert!(!shown.iter().any(|text| text == "Play" || text.contains(" | ")), "{shown:?}");
+}
+
+#[test]
+fn the_preview_window_shows_the_scene_and_its_controls() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    std::fs::write(&entry, std::fs::read_to_string(fixture("preview-app/video.tsx")).unwrap()).unwrap();
+    std::fs::copy(fixture("preview-app/orb.png"), dir.path().join("orb.png")).unwrap();
+    std::fs::write(dir.path().join("nsh.json"), "{\"capabilities\": {\"host\": [\"nsh-motion:*\"]}}\n").unwrap();
+    let prepared = nsh_motion::preview::prepare(&entry).expect("prepares the preview");
+    // The preview registers nothing with the driver, so this test registers a composition for it.
+    let name = prepared.entry.file_name().unwrap().to_string_lossy().into_owned();
+    let test_entry = prepared.entry.with_file_name("test.tsx");
+    let post = "{ id: \"test\", width: 640, height: 360, fps: 30, durationInFrames: 10, seed: null }";
+    let source = format!(
+        "import {{ host }} from \"nsh\";\nimport \"./{name}\";\nhost.post(\"nsh-motion:composition\", {post});\n"
+    );
+    std::fs::write(&test_entry, source).unwrap();
+    let bundle = nsh_motion::bundle::compile_in_place(&test_entry).expect("compiles");
+    let mut driver =
+        Driver::start(&bundle, Size::new(Points(1000.0), Points(800.0)), 1.0, ApproxTextEngine).expect("starts");
+    driver.select(None).expect("selects");
+    let shown = step_texts(&mut driver, 0);
+    for text in ["preview scene", "00:00.00 | 0 / 10", "Play"] {
+        assert!(shown.iter().any(|item| item == text), "{text}: {shown:?}");
+    }
 }

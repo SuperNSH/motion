@@ -7,6 +7,7 @@ pub mod code {
     pub const FRAME_TOO_LARGE: &str = "ERR_RENDER_FRAME_TOO_LARGE";
     pub const SURFACE: &str = "ERR_RENDER_SURFACE";
     pub const READBACK: &str = "ERR_RENDER_READBACK";
+    pub const FONTS: &str = "ERR_RENDER_FONTS";
 }
 
 /// What painting can refuse: a frame buffer of the wrong length, an unusable surface, or an image
@@ -48,6 +49,13 @@ pub enum RenderError {
         /// Height in pixels.
         height: u32,
     },
+    /// The display list was built with more registered fonts than the painter's registry holds.
+    Fonts {
+        /// The registry version the list was built with.
+        version: u32,
+        /// The fonts the registry holds.
+        registered: u32,
+    },
 }
 
 impl RenderError {
@@ -59,6 +67,7 @@ impl RenderError {
             Self::FrameTooLarge { .. } => code::FRAME_TOO_LARGE,
             Self::Surface { .. } => code::SURFACE,
             Self::Readback { .. } => code::READBACK,
+            Self::Fonts { .. } => code::FONTS,
         }
     }
 
@@ -82,6 +91,9 @@ impl fmt::Display for RenderError {
             Self::Readback { width, height } => {
                 write!(f, "{code}: cannot read a {width}x{height} raster surface into the frame buffer")
             }
+            Self::Fonts { version, registered } => {
+                write!(f, "{code}: the list uses {version} registered fonts, the registry holds {registered}")
+            }
         }
     }
 }
@@ -101,6 +113,7 @@ mod tests {
             RenderError::FrameTooLarge { width: 1, height: 1 },
             RenderError::Surface { width: 1, height: 1 },
             RenderError::Readback { width: 1, height: 1 },
+            RenderError::Fonts { version: 1, registered: 0 },
         ];
         let codes: HashSet<&str> = errors.iter().map(RenderError::code).collect();
         assert_eq!(codes.len(), errors.len());

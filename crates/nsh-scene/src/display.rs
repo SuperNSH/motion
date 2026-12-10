@@ -42,7 +42,7 @@ use nsh_core::{
 };
 
 /// The version byte of the canonical hash encoding; bump it when the encoding changes.
-const HASH_VERSION: u32 = 5;
+const HASH_VERSION: u32 = 6;
 
 /// A straight (non-premultiplied) 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -742,12 +742,25 @@ pub struct DisplayList {
     pixel_ratio: f32,
     background: Rgba,
     items: Vec<DisplayItem>,
+    fonts: u32,
 }
 
 impl DisplayList {
     /// An empty list for a surface of `size` device pixels.
     pub fn new(size: Size, pixel_ratio: f32, background: Rgba) -> Self {
-        Self { size, pixel_ratio, background, items: Vec::new() }
+        Self { size, pixel_ratio, background, items: Vec::new(), fonts: 0 }
+    }
+
+    /// The font registry version the list's text is laid out and painted with: the number of fonts
+    /// registered when it was built. Zero means the bundled faces only.
+    pub fn fonts(&self) -> u32 {
+        self.fonts
+    }
+
+    /// Records the font registry version the list was built with; it is part of the hash, so a
+    /// registration repaints the frames whose text or SVG text can use it.
+    pub fn set_fonts(&mut self, version: u32) {
+        self.fonts = version;
     }
 
     /// The surface size in device pixels.
@@ -804,6 +817,7 @@ impl DisplayList {
         for item in &self.items {
             hash_item(&mut h, item);
         }
+        h.u32(self.fonts);
         *h.0.finalize().as_bytes()
     }
 }
@@ -1665,6 +1679,45 @@ mod tests {
     fn text_hashes_its_content_not_its_layout_payload() {
         assert_eq!(text_list("same").hash(), text_list("same").hash());
         assert_ne!(text_list("same").hash(), text_list("other").hash());
+    }
+
+    #[test]
+    fn a_font_registration_changes_the_hash_of_a_list_with_text() {
+        let mut list = text_list("same");
+        let before = list.hash();
+        list.set_fonts(1);
+        assert_ne!(before, list.hash());
+    }
+
+    #[test]
+    fn a_font_registration_changes_the_hash_of_an_svg_image() {
+        let image = ImageItem {
+            rect: Rect::default(),
+            radii: Radii::default(),
+            key: Arc::from("text.svg"),
+            data: Some(Arc::from(&b"<svg xmlns=\"http://www.w3.org/2000/svg\"><text>Hi</text></svg>"[..])),
+            fit: ImageFit::default(),
+            natural_size: None,
+            position_x: AxisPosition::CENTER,
+            position_y: AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+        };
+        let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+        list.push(DisplayItem::Image(image));
+        let before = list.hash();
+        list.set_fonts(1);
+        assert_ne!(before, list.hash());
+    }
+
+    #[test]
+    fn a_font_registration_changes_the_hash_of_any_list() {
+        let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+        let before = list.hash();
+        list.set_fonts(1);
+        assert_ne!(before, list.hash(), "an SVG image's text can draw with a registered font too");
+        assert_eq!(list.fonts(), 1);
     }
 
     #[test]

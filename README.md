@@ -24,7 +24,7 @@ Status: **in development**. Everything below was run on this machine; limits are
 | still | PNG pixels match at known coordinates |
 | audio | `<Audio>` file muxed; `inspect` reports `audio: yes` |
 | images | imported PNG decodes and paints (showcase) |
-| preview | half-scale MP4 (960×540) + `--watch` re-render on edit |
+| preview `--video` | half-scale MP4 (960×540) + `--watch` re-render on edit |
 | errors | stable `ERR_MOTION_*`/`ERR_MEDIA_*` codes, exit 1 |
 
 ## Install
@@ -38,6 +38,10 @@ release does not change this build until the pin is moved on purpose.
 
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point
 `FFMPEG` and `FFPROBE` at the binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`.
+
+On macOS, H.264, HEVC and ProRes also render without ffmpeg: `--encoder native` writes through AVFoundation, which
+drives the system's encoders, and includes AAC audio. `--encoder auto` (the default) uses it when ffmpeg is not
+installed. VP9 and Ogg/Opus audio still need ffmpeg. `inspect` needs ffprobe whichever encoder wrote the file.
 
 CI builds and renders on Linux, macOS and Windows. The Windows leg has not had a green run yet, so Windows support
 is unverified until it does.
@@ -58,12 +62,15 @@ are refused unless `--force`.
 | `--codec` | `h264` | `h264`, `hevc`, `prores`, `prores4444`, `vp9`. |
 | `--crf N` | codec default | Quality for x264/x265/VP9. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
-| `--hardware` | `auto` | `auto`, `software`, `videotoolbox`. |
+| `--hardware` | `auto` | ffmpeg only: `auto`, `software`, `videotoolbox`. |
+| `--encoder` | `auto` | `auto` (ffmpeg when installed, else native on macOS), `ffmpeg`, `native` (macOS: H.264, HEVC, ProRes). |
 | `--frames A-B` | whole | Render only these frames (inclusive). |
 | `--concurrency N` | `min(4, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
 | `--props JSON` | - | A JSON object merged over the composition's `defaultProps`. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
+| `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
+| `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
 | `--quiet` | - | No progress line. |
 
 The final line is always a summary: frames, painted/held counts, wall time and output fps.
@@ -72,20 +79,23 @@ Video renders are written to `out.partial-<pid>.mp4` (the process id keeps two r
 `-o` only when the render completes, so a failed or interrupted render leaves an existing file untouched. A
 finished video whose rename fails is kept under the partial name, which the error names.
 
-Ctrl-C stops `render`, `still`, `frames` and `preview` between frames. It removes the partial video, prints
+Ctrl-C stops `render`, `still`, `frames` and `preview --video` between frames. It removes the partial video, prints
 `interrupted` and exits with status 130; PNGs already written by `frames` stay. SIGTERM and SIGHUP stop a render the
-same way. The first Ctrl-C prints a hint; a second one exits at once.
+same way. The first Ctrl-C prints a hint; a second one exits at once. Ctrl-C in the terminal running `preview` (no
+`--video`) also closes the preview window.
 A Ctrl-C that arrives after the render has handed its last frame to ffmpeg does not stop it: the video
 finishes and is kept, unless ffmpeg stalls while finishing. A process killed with SIGKILL can leave an
 `out.partial-<pid>.mp4` behind; that file is safe to delete.
 
-### `nsh-motion still <entry> -o out.png [--frame N] [--scale F]`
+### `nsh-motion still <entry> -o out.png|out.jpg [--frame N] [--scale F]`
 
-Renders one composition frame to a lossless PNG.
+Renders one composition frame: a lossless PNG (alpha kept), or a JPEG for a `.jpg` or `.jpeg` output. `--quality 1–100`
+(default 90) sets the JPEG quality and is ignored for PNG. `--motion-blur` and `--shutter` work as they do for `render`.
 
 ### `nsh-motion frames <entry> -o <dir> [--frames A-B] [--scale F]`
 
-Renders a PNG sequence (`frame-00000.png`, zero-padded, named by composition frame).
+Renders a PNG sequence (`frame-00000.png`, zero-padded, named by composition frame). `--format jpeg --quality N`
+writes `frame-00000.jpg` instead, composited over black. `--motion-blur` and `--shutter` work as they do for `render`.
 
 ### `nsh-motion compositions <entry>`
 
@@ -96,11 +106,28 @@ Lists each composition's id, size, fps, duration and seconds.
 Prints ffprobe's codec, size, pixel format, frame rate, decoded frame count, BT.709 tags and whether
 there is audio.
 
-### `nsh-motion preview <entry> [--watch] [--scale F]`
+### `nsh-motion preview <entry>`
 
-Renders a fast half-scale H.264 preview (VideoToolbox when available) to the system temp directory
-and opens it with `open` (macOS) or `xdg-open` (Linux). `--watch` polls the entry's directory and
-re-renders when a file changes. A native `<Player>` is v2; v1 previews are MP4 files.
+Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command comes from the
+`NSH` variable or the search path; without it the command stops and prints the install line.
+
+- Play, pause, scrub, previous and next frame, jump to start and end, in and out points, loop, rates of 0.25, 0.5,
+  1 and 2, and a composition picker when the entry has more than one.
+- Keys: Space plays or pauses; Left and Right step a frame, Shift with them ten; Home and End; `i` and `o` set the in
+  and out points; `l` toggles loop.
+- Saving a file reloads the window and keeps the playhead. The preview lives inside your app: `.nsh-motion/` holds
+  its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
+  time (or is created). Add `.nsh-motion/` to `.gitignore`; the template does.
+- Audio is not played in the preview. The window is at most 1200×800 points.
+
+`nsh-motion/player` resolves through those aliases (`.nsh-motion/nsh-motion/player.tsx`) or, in an app that installs
+the `nsh-motion` package, through its `exports`. A project from `nsh-motion init` names module files that exist only
+after the first `nsh-motion preview`: renders are unaffected (they use their own copies), but `nsh run` on the entry
+needs that preview first.
+
+`nsh-motion preview <entry> --video [--watch] [--scale F]` renders a half-scale H.264 MP4 instead (VideoToolbox when
+available) to the system temp directory and opens it with `open` (macOS) or `xdg-open` (Linux). `--watch` polls the
+entry's directory and re-renders when a file changes.
 
 ### `nsh-motion dev <entry> [--frames N] [--select ID]`
 
@@ -175,6 +202,18 @@ so a frame costs no JS. Text that shows the frame number still reads `useCurrent
 `examples/hello` is the init template; `examples/showcase` exercises text, a bundled image,
 gradients, borders, shadows, transforms, opacity, a Sequence and audio.
 
+## Fonts
+
+Text uses the bundled Inter faces and the fonts the composition registers. An imported font file
+(`import Brand from "./fonts/Brand.ttf"`) evaluates to its family name, and `registerFont(url)` registers
+one while the composition runs; a frame sees exactly the fonts registered before it. Family names match
+case-insensitively. Generic names (`sans-serif`, `serif`, `monospace`, `system-ui`) and unset families
+draw Inter, and an unknown family draws Inter with one warning on stderr. A character the family lacks
+comes from the next registered family, then Inter. A weight with no face takes the nearest one.
+
+`--system-fonts` on `render`, `still` and `frames` adds the installed system fonts as the last fallback.
+It makes renders depend on the machine, so it is off by default.
+
 ## Determinism
 
 The same input produces byte-identical frames for any worker count:
@@ -195,7 +234,8 @@ when you need byte-identical MP4 files.
 
 The engine uses a manual clock, a fixed seed for `Math.random` (`<Composition seed>` overrides it),
 `Date.now()` fixed at `1700000000000`, `en-US`/`UTC`, reduced motion off, light appearance and the
-bundled Inter faces (system fonts are off). Frames are pure functions of the frame index; a
+bundled Inter faces and the fonts the composition registers (system fonts are off unless
+`--system-fonts` is given). Frames are pure functions of the frame index; a
 counter (`n += 1` per frame) is not frame-pure and will differ when a render starts elsewhere.
 
 ## How it works
@@ -238,10 +278,20 @@ includes the same three features, so CI downloads Skia instead of building it.
 - PNG stills/sequences always paint; held-frame dedupe applies to video only.
 - `--crf` has no effect with VideoToolbox (`h264`/`hevc` on macOS), which encodes at a fixed bitrate (12 Mbps
   unless `--bitrate` is given). `render` prints a note when that applies; use `--hardware software` for CRF.
-- Ctrl-C does not interrupt a `delayRender` that is waiting: the render stops after the wait ends or times out
-  (30 s).
+- `--encoder native` has no VP9 and no Ogg/Opus audio. Its CRF maps to a quality setting that only Apple silicon
+  honours. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.
+- The native encoder (macOS) fails with `ERR_MEDIA_NATIVE` when neither input accepts data for 120 s, which a loaded
+  machine or a slow disk can reach with 8K or ProRes. A cancel during its final write waits up to 3 s for AVFoundation,
+  then returns; the output is removed when AVFoundation finishes.
+- A `delayRender` that is never released holds the frame for up to 30 s. Ctrl-C ends that wait and the render
+  stops with `ERR_MOTION_CANCELLED`.
+- H.264, HEVC, ProRes 422 and JPEG have no alpha: each frame is composited over opaque black. A transparent
+  background shows as black, and a translucent one shows its colour at its alpha over black. See [backgrounds and alpha](docs/api.md#backgrounds-and-alpha).
+- Motion blur runs one engine step and one display list per sub-frame. Each distinct sub-frame list is painted
+  once, so a moving scene costs about its sample count in paint time.
 - Audio sources are local files or imported assets; `http(s)` and `data:` audio are rejected.
-- No native `<Player>`; `preview` renders and opens an MP4. No hot reload of a running player.
+- The preview window and `<Player>` play no audio: `<Audio>` renders nothing there. `<Player>` runs inside an NSH app
+  (`nsh run`), and a render never imports it.
 - Video renders make a cheap engine-only pre-pass over the whole duration to collect `<Audio>`
   clips, because ffmpeg's inputs must be known before it starts.
 - Attachments inside text are not painted. Not painted (nsh-scene counts them): glass and native

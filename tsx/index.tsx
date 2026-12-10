@@ -7,17 +7,23 @@
 // NSH compiles components untracked, so `useCurrentFrame()` returns an
 // accessor: read it inside a JSX expression, never once at the top of a
 // component.
-import { createAnimatedValue, Easing as NshEasing, host, Image, untracked, View } from "nsh";
+import { cleanup, createAnimatedValue, Easing as NshEasing, effect, host, Image, untracked, View } from "nsh";
 import type { AnimatedNode, JSX, ViewStyle } from "nsh";
 
 import {
+  type CompositionEntry,
   ConfigContext,
   DEFAULT_CONFIG,
   FrameContext,
+  isPreview,
+  previewOwner,
+  previewWindowView,
   propsOverride,
+  registerComposition,
   rootFrame,
   selectedComposition,
   type FrameInfo,
+  unregisterComposition,
   type VideoConfig,
 } from "./host";
 import { seedMathRandom } from "./math";
@@ -38,6 +44,14 @@ export {
   type SpringOptions,
 } from "./math";
 export type { AnimatedNode, FrameInfo, VideoConfig };
+export {
+  transitionSeries,
+  transitionSeriesDuration,
+  type Transition,
+  type TransitionDirection,
+  type TransitionItem,
+  type TransitionStyle,
+} from "./transitions";
 
 /** A composition's static description, registered with the driver at mount. */
 export type CompositionProps<P extends object = Record<string, unknown>> = {
@@ -51,10 +65,22 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
   defaultProps?: P;
   /** Reseeds `Math.random` for the video; the last composition given one wins. */
   seed?: number;
+  /**
+   * What the scene is cleared to: any CSS color, `"transparent"` included. PNG stills and frames, MOV
+   * (ProRes 4444) and WebM (VP9) keep the alpha; H.264, HEVC and ProRes 422 composite over opaque black. Default `"#000000"`.
+   */
+  background?: string;
+  /**
+   * Averages `samples` sub-frames per frame across the shutter: 1 to 64 samples, `shutterAngle` above 0 and
+   * at most 360 (default 180). Off unless set; `--motion-blur` on the command line overrides it.
+   */
+  motionBlur?: { samples: number; shutterAngle?: number };
 };
 
 /** Posting is best-effort: a real app preview has no driver listening. */
 function send(name: string, data: unknown): void {
+  // The preview has no driver: it posts nothing, so an app that only previews needs no host capability.
+  if (isPreview()) return;
   try {
     host.post(name, data);
   } catch {
@@ -77,8 +103,26 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
     fps: props.fps,
     durationInFrames: props.durationInFrames,
     seed: typeof seed === "number" && Number.isFinite(seed) ? seed : null,
+    background: props.background ?? null,
+    motionBlur: props.motionBlur ?? null,
   });
   if (typeof seed === "number" && Number.isFinite(seed)) seedMathRandom(seed);
+  if (isPreview()) {
+    const entry: CompositionEntry = {
+      id,
+      width: props.width,
+      height: props.height,
+      fps: props.fps,
+      durationInFrames: props.durationInFrames,
+      background: props.background,
+      component: props.component as unknown as CompositionEntry["component"],
+      defaultProps: (props.defaultProps ?? {}) as Record<string, unknown>,
+    };
+    registerComposition(entry);
+    cleanup(() => unregisterComposition(entry));
+    // The first registered composition shows the window; when it goes away, the next one shows it.
+    return <If when={previewOwner() === id}>{() => previewWindowView()}</If>;
+  }
   const config: VideoConfig = {
     width: props.width,
     height: props.height,
@@ -230,13 +274,20 @@ export type FreezeProps = {
  */
 export function Freeze(props: FreezeProps) {
   const parent = FrameContext();
-  const frame = props.frame;
-  if (!Number.isFinite(frame) || frame < 0) throw new Error("Freeze: frame must be a finite number, not below 0");
+  // Read on every use, not once here: `frame` may be an expression of the frame.
+  const frame = () => {
+    const value = props.frame;
+    if (!Number.isFinite(value) || value < 0) throw new Error("Freeze: frame must be a finite number, not below 0");
+    return value;
+  };
+  // The effect runs during the frame's settle, so the value is set in the same frame's batches.
+  const animated = createAnimatedValue(0);
+  effect(() => animated.set(frame()));
   const info: FrameInfo = {
-    frame: () => frame,
+    frame,
     start: parent.start,
     end: parent.end,
-    animated: createAnimatedValue(frame),
+    animated,
     looped: parent.looped,
   };
   return <FrameContext.Provider value={info}>{props.children}</FrameContext.Provider>;
@@ -298,6 +349,8 @@ export function AbsoluteFill(props: AbsoluteFillProps) {
  * The current frame relative to the nearest `<Sequence>` (or composition).
  * Only a component that calls this hook in its own body sees the rebase; an
  * inline expression inside `<Sequence>` is the parent's frame.
+ * With motion blur the frame is fractional: wrap it in `Math.floor` before
+ * showing it as text, as a counter would otherwise read `12.333`.
  */
 export function useCurrentFrame(): () => number {
   return FrameContext().frame;

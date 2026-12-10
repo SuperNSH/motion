@@ -32,6 +32,20 @@ pub fn write_jpeg(path: impl AsRef<Path>, frame: &Frame, quality: u8) -> Result<
         .map_err(MediaError::Jpeg)
 }
 
+/// Composites straight RGBA over opaque black into an opaque frame. The frame already holds its background (the
+/// painter clears to it), so only black is added underneath. Outputs without alpha store the result.
+pub fn flatten_over_black(frame: &Frame) -> Result<Frame, MediaError> {
+    let mut data = frame.data().to_vec();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        for channel in &mut pixel[..3] {
+            *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+        }
+        pixel[3] = 255;
+    }
+    Frame::new(frame.size(), data)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StillFormat {
     Png,
@@ -96,6 +110,15 @@ mod tests {
     fn jpeg_path_uses_jpg() {
         let sequence = ImageSequence::jpeg("out", 90);
         assert_eq!(sequence.path_for(7), Path::new("out/frame-00007.jpg"));
+    }
+
+    #[test]
+    fn flatten_over_black_composites_straight_alpha_over_black() {
+        // The painter's translucent white arrives as [255, 255, 255, 128]: half of it over black.
+        let size = FrameSize::new(3, 1);
+        let frame = Frame::new(size, vec![255, 255, 255, 128, 255, 0, 0, 255, 0, 0, 0, 0]).unwrap();
+        let flat = flatten_over_black(&frame).unwrap();
+        assert_eq!(flat.data(), &[128, 128, 128, 255, 255, 0, 0, 255, 0, 0, 0, 255]);
     }
 
     #[test]

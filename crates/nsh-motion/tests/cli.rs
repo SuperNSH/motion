@@ -445,3 +445,276 @@ fn an_out_of_range_concurrency_is_rejected() {
         assert!(stderr.contains("concurrency"), "{value}: {stderr}");
     }
 }
+
+#[test]
+fn frames_jpeg_prints_the_jpeg_format_and_writes_jpg_files() {
+    let dir = scratch("frames-jpeg");
+    let entry = write_composition(dir.path(), 320, 180);
+    let out = dir.path().join("frames");
+    let output = run(Command::new(binary())
+        .arg("frames")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&out)
+        .args(["--format", "jpeg", "--frames", "0-1", "--quiet"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("2 JPEG frames"), "{stdout}");
+    assert!(out.join("frame-00000.jpg").is_file() && out.join("frame-00001.jpg").is_file());
+    assert!(!out.join("frame-00000.png").exists());
+}
+
+#[test]
+fn shutter_without_motion_blur_is_a_usage_error() {
+    let dir = scratch("usage-shutter");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.mp4"))
+        .args(["--shutter", "90"]));
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--motion-blur"));
+}
+
+#[test]
+fn motion_blur_above_64_samples_is_a_usage_error() {
+    let dir = scratch("usage-blur");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.mp4"))
+        .args(["--motion-blur", "65"]));
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("1..=64"));
+}
+
+#[test]
+fn a_jpeg_quality_of_zero_is_a_usage_error() {
+    let dir = scratch("usage-quality");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary()).arg("frames").arg(&entry).arg("-o").arg(dir.path().join("frames")).args([
+        "--format",
+        "jpeg",
+        "--quality",
+        "0",
+    ]));
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("1..=100"));
+}
+
+#[test]
+fn still_writes_a_jpeg_for_an_upper_case_jpg_extension() {
+    let dir = scratch("still-upper");
+    let entry = write_composition(dir.path(), 320, 180);
+    let out = dir.path().join("poster.JPG");
+    let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&out));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let bytes = std::fs::read(&out).expect("the still");
+    assert_eq!(&bytes[..2], &[0xff, 0xd8], "a JPEG starts with its SOI marker");
+}
+
+#[test]
+fn system_fonts_are_opt_in_and_say_so() {
+    let dir = scratch("system-fonts");
+    let entry = write_composition(dir.path(), 320, 180);
+    let still = |name: &str, extra: &[&str]| {
+        run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(dir.path().join(name)).args(extra))
+    };
+    let off = still("off.png", &[]);
+    assert!(off.status.success(), "{}", String::from_utf8_lossy(&off.stderr));
+    assert!(!String::from_utf8_lossy(&off.stderr).contains("--system-fonts"));
+    let on = still("on.png", &["--system-fonts"]);
+    assert!(on.status.success(), "{}", String::from_utf8_lossy(&on.stderr));
+    assert!(String::from_utf8_lossy(&on.stderr).contains("--system-fonts is on"));
+}
+
+#[test]
+fn preview_without_nsh_names_the_install_command_and_the_video_alternative() {
+    let dir = scratch("preview-no-nsh");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary()).arg("preview").arg(&entry).env_remove("NSH").env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not on PATH"), "{stderr}");
+    assert!(stderr.contains("curl -fsSL https://nsh.dev/install.sh"), "{stderr}");
+    assert!(stderr.contains("preview --video"), "{stderr}");
+    // The check runs before anything is written.
+    assert!(!dir.path().join(".nsh-motion").exists());
+}
+
+#[test]
+fn preview_video_does_not_need_nsh() {
+    let dir = scratch("preview-video");
+    let missing = dir.path().join("missing.tsx");
+    let output = run(Command::new(binary())
+        .args(["preview", "--video"])
+        .arg(&missing)
+        .env_remove("NSH")
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("not on PATH"), "{stderr}");
+    assert!(stderr.contains("missing.tsx"), "{stderr}");
+}
+
+#[test]
+fn the_video_flags_need_video() {
+    let dir = scratch("preview-flags");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary()).arg("preview").arg(&entry).arg("--watch").env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--video"), "{stderr}");
+}
+
+/// A 30-frame composition at 320x180, with an optional audio clip (`tone.wav`) next to it.
+#[cfg(target_os = "macos")]
+fn short_composition(dir: &Path, with_audio: bool) -> PathBuf {
+    let audio = if with_audio { r#"<Audio src="tone.wav" volume={0.5} />"# } else { "" };
+    let entry = dir.join("video.tsx");
+    std::fs::write(
+        &entry,
+        format!(
+            r##"import {{ mount, Text }} from "nsh";
+import {{ AbsoluteFill, Audio, Composition, useCurrentFrame }} from "nsh-motion";
+
+function Scene() {{
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{{{ backgroundColor: "#000000" }}}}>
+      <Text style={{{{ color: "#ffffff" }}}}>{{`frame ${{frame()}}`}}</Text>
+      {audio}
+    </AbsoluteFill>
+  );
+}}
+
+mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durationInFrames={{30}} component={{Scene}} />);
+"##
+        ),
+    )
+    .unwrap();
+    entry
+}
+
+/// A mono 16-bit 44.1 kHz sine, written directly so the test needs no ffmpeg.
+#[cfg(target_os = "macos")]
+fn write_sine_wav(path: &Path, seconds: u32) {
+    let rate = 44_100u32;
+    let data_len = rate * seconds * 2;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for index in 0..rate * seconds {
+        let phase = 2.0 * std::f64::consts::PI * 440.0 * f64::from(index) / f64::from(rate);
+        wav.extend_from_slice(&((phase.sin() * 8000.0) as i16).to_le_bytes());
+    }
+    std::fs::write(path, wav).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn ffprobe_on_path() -> bool {
+    Command::new("ffprobe").arg("-version").output().is_ok_and(|output| output.status.success())
+}
+
+/// Renders with an empty PATH and FFMPEG unset: the native encoder is the only one that can run.
+#[cfg(target_os = "macos")]
+fn render_without_ffmpeg(dir: &Path, entry: &Path, output: &Path, extra: &[&str]) -> Output {
+    let empty = dir.join("empty-bin");
+    std::fs::create_dir_all(&empty).unwrap();
+    Command::new(binary())
+        .arg("render")
+        .arg(entry)
+        .arg("-o")
+        .arg(output)
+        .args(extra)
+        .env("PATH", &empty)
+        .env_remove("FFMPEG")
+        .output()
+        .expect("the CLI starts")
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn render_falls_back_to_native_without_ffmpeg_or_ffprobe() {
+    let dir = scratch("native-fallback");
+    let entry = short_composition(dir.path(), false);
+    let output = dir.path().join("out.mp4");
+    let result = render_without_ffmpeg(dir.path(), &entry, &output, &["--codec", "h264"]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    // The fixed-bitrate note is for the ffmpeg VideoToolbox path, which is not in use here.
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("fixed bitrate"), "{stderr}");
+    assert!(partial_files(dir.path()).is_empty(), "a partial video was left behind");
+    assert!(output.exists());
+    if ffprobe_on_path() {
+        let info = nsh_media::probe(&output).expect("probes");
+        assert_eq!(info.frames, 30);
+        assert!(!info.has_audio);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn render_with_an_audio_clip_falls_back_to_native_without_ffprobe() {
+    let dir = scratch("native-audio");
+    let entry = short_composition(dir.path(), true);
+    write_sine_wav(&dir.path().join("tone.wav"), 1);
+    let output = dir.path().join("audio.mp4");
+    let result = render_without_ffmpeg(dir.path(), &entry, &output, &[]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(partial_files(dir.path()).is_empty(), "a partial video was left behind");
+    if ffprobe_on_path() {
+        let info = nsh_media::probe(&output).expect("probes");
+        assert_eq!(info.frames, 30);
+        assert!(info.has_audio);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_set_ffmpeg_path_that_is_missing_fails_without_falling_back() {
+    let dir = scratch("ffmpeg-missing");
+    let entry = short_composition(dir.path(), false);
+    let output = dir.path().join("out.mp4");
+    let result = Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&output)
+        .env("FFMPEG", "/nonexistent/ffmpeg")
+        .output()
+        .expect("the CLI starts");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains("ERR_MEDIA_FFMPEG_NOT_FOUND"), "{stderr}");
+    assert!(!output.exists());
+    assert!(partial_files(dir.path()).is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn hardware_without_ffmpeg_is_an_error_not_ignored() {
+    let dir = scratch("hardware-fallback");
+    let entry = short_composition(dir.path(), false);
+    let output = dir.path().join("out.mp4");
+    let result = render_without_ffmpeg(dir.path(), &entry, &output, &["--hardware", "software"]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains("--hardware needs ffmpeg"), "{stderr}");
+    assert!(!output.exists());
+}

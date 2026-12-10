@@ -1044,8 +1044,7 @@ impl Scene {
 
         self.paint_box(node, anim, rect, radii, pr, list);
         let outline = outline_item(&node.style, rect, radii, pr);
-        // The outline is drawn over the children and is not cut by the element's own overflow clip.
-        // Closed before the outline and the masks, which must not be cut by the element's own overflow clip.
+        // With an outline or masks, the overflow clip closes before them, so they are not cut by it.
         let scoped = clips && (outline.is_some() || !masks.is_empty());
         if clips {
             if scoped {

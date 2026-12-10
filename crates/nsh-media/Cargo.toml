@@ -16,5 +16,34 @@ jpeg-encoder.workspace = true
 png.workspace = true
 serde_json.workspace = true
 
+# The native macOS encoder: AVFoundation through objc2 (see src/apple).
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true, features = ["alloc"] }
+objc2.workspace = true
+objc2-avf-audio = { workspace = true, features = ["AVAudioSettings"] }
+objc2-av-foundation = { workspace = true, features = [
+    "std",
+    "AVAsset",
+    "AVAssetReader",
+    "AVAssetReaderOutput",
+    "AVAssetTrack",
+    "AVAssetWriter",
+    "AVAssetWriterInput",
+    "AVAudioMix",
+    "AVAudioSettings",
+    "AVComposition",
+    "AVCompositionTrack",
+    "AVMediaFormat",
+    "AVVideoSettings",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-media",
+    "objc2-core-video",
+] }
+objc2-core-foundation = { workspace = true, features = ["std", "CFBase", "CFDictionary", "CFString"] }
+objc2-core-media = { workspace = true, features = ["std", "CMBase", "CMFormatDescription", "CMSampleBuffer", "CMTime", "CMTimeRange", "objc2"] }
+objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn", "objc2"] }
+objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }
+
 [dev-dependencies]
 tempfile.workspace = true

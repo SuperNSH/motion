@@ -15,7 +15,7 @@ use std::{
 };
 
 use crate::{
-    Fps, Frame, FrameSize, MediaError,
+    Backend, Fps, Frame, FrameSize, MediaError,
     util::{env_binary, stderr_tail},
 };
 
@@ -251,11 +251,14 @@ pub struct EncoderConfig {
     pub crf: Option<u8>,
     /// Target video bitrate in bits per second. Wins over `crf`; VideoToolbox always uses a bitrate.
     pub bitrate: Option<u64>,
+    /// The ffmpeg VideoToolbox and software paths only; the native encoder ignores it.
     pub hardware: Hardware,
     /// Output pixel format. `None` uses ProRes 4444 alpha, and opaque YUV 4:2:0 for the others;
-    /// set `Yuva420p` to carry alpha in VP9.
+    /// set `Yuva420p` to carry alpha in VP9. The native encoder accepts only the codec default.
     pub pix_fmt: Option<PixelFormat>,
     pub audio: Vec<AudioInput>,
+    /// Which encoder writes the video. `Auto` uses ffmpeg when it is installed.
+    pub backend: Backend,
 }
 
 impl EncoderConfig {
@@ -271,6 +274,7 @@ impl EncoderConfig {
             hardware: Hardware::default(),
             pix_fmt: None,
             audio: Vec::new(),
+            backend: Backend::Auto,
         }
     }
 

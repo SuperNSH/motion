@@ -1,6 +1,7 @@
 //! The `nsh-motion` command line.
 
 use std::{
+    ffi::OsStr,
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
@@ -9,10 +10,10 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use nsh_media::{Codec, Hardware, probe, resolve_hardware};
+use nsh_media::{Backend, Codec, Hardware, probe, resolve_hardware};
 use nsh_motion::{
-    Cancel, Error, FrameRange, FramesJob, Progress, RenderJob, StillJob, compositions, render, render_frames,
-    render_still, scaffold,
+    Cancel, Error, FrameRange, FramesJob, ImageFormat, MotionBlur, Progress, RenderJob, StillJob, compositions, render,
+    render_frames, render_still, scaffold,
 };
 use serde_json::Value;
 
@@ -72,7 +73,7 @@ enum Cmd {
         /// The video file.
         video: PathBuf,
     },
-    /// Render a fast half-scale preview and open it.
+    /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it.
     Preview(PreviewArgs),
     /// Print the compositions and what the first frames commit.
     Dev(DevArgs),
@@ -97,9 +98,12 @@ struct RenderArgs {
     /// Video bitrate: 12M, 8000k or a raw bits-per-second number.
     #[arg(long)]
     bitrate: Option<String>,
-    /// Encoder backend.
+    /// Hardware for the ffmpeg encoder: auto, software or videotoolbox.
     #[arg(long, value_enum, default_value = "auto")]
     hardware: HardwareArg,
+    /// Encoder: auto uses ffmpeg when it is installed; native is AVFoundation (macOS, H.264, HEVC and ProRes).
+    #[arg(long, value_enum, default_value = "auto")]
+    encoder: EncoderArg,
     /// Render only these frames, both ends included: 30-59.
     #[arg(long, value_parser = parse_range)]
     frames: Option<FrameRange>,
@@ -115,6 +119,15 @@ struct RenderArgs {
     /// Write a blake3 hash of every frame's RGBA to PATH.
     #[arg(long)]
     frame_hashes: Option<PathBuf>,
+    /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    motion_blur: Option<u32>,
+    /// Shutter angle in degrees, above 0 and at most 360; needs --motion-blur.
+    #[arg(long, requires = "motion_blur")]
+    shutter: Option<f64>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
@@ -139,6 +152,18 @@ struct StillArgs {
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    /// JPEG quality, 1-100; a .png output ignores it.
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
+    quality: u8,
+    /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    motion_blur: Option<u32>,
+    /// Shutter angle in degrees, above 0 and at most 360; needs --motion-blur.
+    #[arg(long, requires = "motion_blur")]
+    shutter: Option<f64>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
 }
 
 #[derive(Args)]
@@ -163,6 +188,21 @@ struct FramesArgs {
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    /// The image format: png keeps alpha, jpeg composites over opaque black.
+    #[arg(long, value_enum, default_value = "png")]
+    format: FormatArg,
+    /// JPEG quality, 1-100.
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
+    quality: u8,
+    /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    motion_blur: Option<u32>,
+    /// Shutter angle in degrees, above 0 and at most 360; needs --motion-blur.
+    #[arg(long, requires = "motion_blur")]
+    shutter: Option<f64>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
@@ -172,20 +212,23 @@ struct FramesArgs {
 struct PreviewArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
-    /// The composition id; defaults to the first registered one.
+    /// Render a half-scale MP4 and open it, instead of the preview window.
     #[arg(long)]
+    video: bool,
+    /// The composition id to render (with --video); defaults to the first registered one.
+    #[arg(long, requires = "video")]
     composition: Option<String>,
-    /// Re-render when a file next to the entry changes.
-    #[arg(long)]
+    /// Re-render when a file next to the entry changes (with --video).
+    #[arg(long, requires = "video")]
     watch: bool,
-    /// Device pixels per point.
-    #[arg(long, default_value_t = 0.5)]
-    scale: f32,
-    /// A JSON object merged over the composition's defaultProps.
-    #[arg(long)]
+    /// Device pixels per point (with --video); defaults to 0.5.
+    #[arg(long, requires = "video")]
+    scale: Option<f32>,
+    /// A JSON object merged over the composition's defaultProps (with --video).
+    #[arg(long, requires = "video")]
     props: Option<String>,
-    /// Suppress the progress line.
-    #[arg(long)]
+    /// Suppress the progress line (with --video).
+    #[arg(long, requires = "video")]
     quiet: bool,
 }
 
@@ -224,12 +267,36 @@ impl From<CodecArg> for Codec {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum FormatArg {
+    Png,
+    Jpeg,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum HardwareArg {
     #[default]
     Auto,
     Software,
     Videotoolbox,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum EncoderArg {
+    #[default]
+    Auto,
+    Ffmpeg,
+    Native,
+}
+
+impl From<EncoderArg> for Backend {
+    fn from(value: EncoderArg) -> Self {
+        match value {
+            EncoderArg::Auto => Self::Auto,
+            EncoderArg::Ffmpeg => Self::Ffmpeg,
+            EncoderArg::Native => Self::Native,
+        }
+    }
 }
 
 impl From<HardwareArg> for Hardware {
@@ -251,7 +318,15 @@ pub fn run() -> ExitCode {
         say!("nsh-motion: {error}");
         return ExitCode::FAILURE;
     }
-    match dispatch(cli.command, &cancel) {
+    let result = match cli.command {
+        // The window's exit status is nsh's, so it is returned as it is.
+        Cmd::Preview(args) if !args.video => match run_player(args, &cancel) {
+            Ok(code) => return ExitCode::from(code),
+            Err(error) => Err(error),
+        },
+        command => dispatch(command, &cancel),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Cancelled) => {
             say!("interrupted");
@@ -312,9 +387,11 @@ fn report_left_out(left_out: &[(String, u64)]) {
 
 fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
     let props = parse_props(args.props.as_deref())?;
-    // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there.
+    // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there. This names only
+    // the ffmpeg path: the native encoder, and the fallback to it, never reach VideoToolbox.
     if args.crf.is_some()
         && args.bitrate.is_none()
+        && args.encoder != EncoderArg::Native
         && matches!(resolve_hardware(args.codec.into(), args.hardware.into()), Ok(Hardware::VideoToolbox))
     {
         say!("note: --crf is ignored by VideoToolbox (fixed bitrate); use --bitrate or --hardware software");
@@ -326,11 +403,15 @@ fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
     job.crf = args.crf;
     job.bitrate = args.bitrate.as_deref().map(parse_bitrate).transpose()?;
     job.hardware = args.hardware.into();
+    job.backend = args.encoder.into();
     job.frames = args.frames;
     job.concurrency = args.concurrency;
     job.scale = args.scale;
     job.props = props;
     job.frame_hashes = args.frame_hashes;
+    job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
+    job.system_fonts = args.system_fonts;
+    system_fonts_note(args.system_fonts);
     let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
     report_left_out(&summary.left_out);
     out!(
@@ -352,6 +433,10 @@ fn run_still(args: StillArgs, cancel: &Cancel) -> Result<(), Error> {
     job.composition = args.composition;
     job.scale = args.scale;
     job.props = parse_props(args.props.as_deref())?;
+    job.format = still_format(&args.output, args.quality);
+    job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
+    job.system_fonts = args.system_fonts;
+    system_fonts_note(args.system_fonts);
     let summary = render_still(&job)?;
     out!(
         "{} - frame {}, {}x{}, in {:.2}s",
@@ -372,9 +457,27 @@ fn run_frames(args: FramesArgs, cancel: &Cancel) -> Result<(), Error> {
     job.concurrency = args.concurrency;
     job.scale = args.scale;
     job.props = parse_props(args.props.as_deref())?;
+    job.format = match args.format {
+        FormatArg::Png => ImageFormat::Png,
+        FormatArg::Jpeg => ImageFormat::Jpeg { quality: args.quality },
+    };
+    job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
+    job.system_fonts = args.system_fonts;
+    system_fonts_note(args.system_fonts);
     let summary = with_progress(&args.quiet, |progress| render_frames(&job, progress))?;
-    out!("{} - {} PNG frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
+    let kind = match args.format {
+        FormatArg::Png => "PNG",
+        FormatArg::Jpeg => "JPEG",
+    };
+    out!("{} - {} {kind} frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
     Ok(())
+}
+
+/// System fonts make a render depend on the machine it runs on, so the CLI says when they are on.
+fn system_fonts_note(enabled: bool) {
+    if enabled {
+        say!("note: --system-fonts is on; the render depends on the fonts installed on this machine");
+    }
 }
 
 fn run_compositions(entry: &Path) -> Result<(), Error> {
@@ -418,6 +521,38 @@ fn run_inspect(video: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Runs `nsh run` on the entry's preview app until its window closes or the command is interrupted. Returns
+/// nsh's exit status.
+fn run_player(args: PreviewArgs, cancel: &Cancel) -> Result<u8, Error> {
+    let nsh = nsh_motion::preview::nsh_binary(std::env::var_os("NSH").as_deref(), std::env::var_os("PATH").as_deref())?;
+    let (width, height) = compositions(&args.entry)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
+    let prepared = nsh_motion::preview::prepare(&args.entry)?;
+    if let Some(notice) = &prepared.notice {
+        say!("{notice}");
+    }
+    let launch = nsh_motion::preview::launch(&nsh, &prepared.entry, nsh_motion::preview::window_size(width, height));
+    let mut child = Process::new(&launch.program)
+        .args(&launch.args)
+        .spawn()
+        .map_err(|error| Error::io(format!("starting {}", nsh.display()), error))?;
+    out!("preview: {} (close the window or press Ctrl-C to stop)", prepared.entry.display());
+    loop {
+        // The terminal's Ctrl-C reaches nsh too, so its exit ends this loop; the cancel handle ends nsh here.
+        if let Some(status) = child.try_wait().map_err(|error| Error::io("waiting for nsh", error))? {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            return Ok(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1));
+        }
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn run_preview(args: PreviewArgs, cancel: &Cancel) -> Result<(), Error> {
     let dir = std::env::temp_dir().join("nsh-motion");
     std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
@@ -428,7 +563,7 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel) -> Result<(), Error> {
         let mut job = RenderJob::new(&args.entry, &output);
         job.cancel = cancel.clone();
         job.composition = args.composition.clone();
-        job.scale = args.scale;
+        job.scale = args.scale.unwrap_or(0.5);
         // VideoToolbox on macOS, otherwise the fast software path.
         job.codec = Codec::H264;
         job.crf = Some(30);
@@ -581,6 +716,22 @@ fn parse_bitrate(text: &str) -> Result<u64, Error> {
         return Err(Error::invalid(format!("bitrate must be positive, got {text:?}")));
     }
     Ok((value * f64::from(scale)) as u64)
+}
+
+/// The motion blur a `--motion-blur` (and optional `--shutter`) names; `None` leaves the composition's setting.
+fn motion_blur(samples: Option<u32>, shutter: Option<f64>) -> Result<Option<MotionBlur>, Error> {
+    match samples {
+        Some(samples) => Ok(Some(MotionBlur::new(samples, shutter.unwrap_or(180.0))?)),
+        None => Ok(None),
+    }
+}
+
+/// The format `still -o` writes: JPEG for a `.jpg` or `.jpeg` output, PNG for anything else.
+fn still_format(output: &Path, quality: u8) -> ImageFormat {
+    match output.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
+        Some("jpg" | "jpeg") => ImageFormat::Jpeg { quality },
+        _ => ImageFormat::Png,
+    }
 }
 
 fn parse_props(text: Option<&str>) -> Result<Option<Value>, Error> {

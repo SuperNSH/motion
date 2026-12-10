@@ -1,11 +1,11 @@
 use std::{path::PathBuf, sync::Arc};
 
 use nsh_core::{
-    AttributedText, Color, ResolvedTextStyle, TextAlign, TextBackground, TextEngine, TextSpan,
+    AttributedText, Color, FontFamily, ResolvedTextStyle, TextAlign, TextBackground, TextEngine, TextSpan,
     geometry::{Points, Size, px},
 };
 use nsh_media::{Frame, FrameSize, write_png};
-use nsh_render::{Painter, RenderError, SkiaTextEngine, SkiaTextLayout, code};
+use nsh_render::{FontRegistry, Painter, RenderError, SkiaTextEngine, SkiaTextLayout, code};
 use nsh_scene::{
     DisplayItem, DisplayList,
     display::{
@@ -1301,4 +1301,184 @@ fn a_masked_overflow_clip_cuts_a_box_shadow_outside_the_box() {
     assert!(kept[0] > 240 && kept[1] < 120 && kept[2] < 120, "the masked content stays mostly red: {kept:?}");
     assert_eq!(pixel_at(&frame, 100, 60, 30), [255, 255, 255, 255], "transparent mask shows the page");
     assert_eq!(pixel_at(&frame, 100, 30, 53), [255, 255, 255, 255], "the shadow outside the box is masked");
+}
+
+/// Inter Bold, registered under another family name by the registered-font tests.
+const CUSTOM_FONT: &[u8] = include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf");
+/// A second, different font file: its family is Inter, so it adds a face to the bundled family.
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.ttf");
+
+/// A 320x100 list with one line of text, laid out by `engine` now and built with `version` fonts.
+fn text_list(engine: &SkiaTextEngine, version: u32, family: Option<&str>, weight: u16, italic: bool) -> DisplayList {
+    let content = "Hello, motion";
+    let style = ResolvedTextStyle {
+        font_size: px(40.0),
+        font_weight: weight,
+        italic,
+        font_family: family.map(FontFamily::new),
+        color: Color::rgba(255, 255, 255, 255),
+        ..Default::default()
+    };
+    let text = AttributedText {
+        text: content.to_owned(),
+        spans: vec![TextSpan { start: 0, end: utf16_len(content), style }],
+        ..Default::default()
+    };
+    let prepared = engine.prepare(&text);
+    let layout = engine.layout(&prepared, Size::new(px(300.0), px(80.0)));
+    let mut list = DisplayList::new(ListSize::new(320.0, 100.0), 1.0, Rgba::BLACK);
+    list.set_fonts(version);
+    list.push(DisplayItem::Text(TextItem {
+        center_y: false,
+        origin: Point::new(10.0, 10.0),
+        size: ListSize::new(300.0, 80.0),
+        scale: 1.0,
+        layout,
+        text: Arc::new(text),
+        color: None,
+        opacity: 1.0,
+    }));
+    list
+}
+
+fn paint_on(painter: &mut Painter, list: &DisplayList) -> Vec<u8> {
+    let mut frame = vec![0; 320 * 100 * 4];
+    painter.paint(list, &mut frame).expect("paint");
+    frame
+}
+
+fn paint_with(registry: &Arc<FontRegistry>, list: &DisplayList) -> Vec<u8> {
+    let mut painter = Painter::new();
+    painter.set_font_registry(registry.clone());
+    paint_on(&mut painter, list)
+}
+
+#[test]
+fn a_registered_family_paints_the_face_it_names() {
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(CUSTOM_FONT).expect("a font");
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let custom = paint_with(&registry, &text_list(&engine, 1, Some("custom"), 400, false));
+    let bold = paint_with(&registry, &text_list(&engine, 1, Some("Inter"), 700, false));
+    assert_eq!(custom, bold, "a family of Inter Bold paints Inter Bold's outlines");
+    assert!(custom.chunks(4).any(|pixel| pixel[0] > 200), "the text is painted");
+}
+
+#[test]
+fn a_frame_paints_with_the_fonts_it_was_built_with() {
+    let registry = Arc::new(FontRegistry::new(false));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let before = text_list(&engine, 0, Some("Custom"), 400, false);
+    engine.register_font(CUSTOM_FONT).expect("the font registers");
+    let after = text_list(&engine, 1, Some("Custom"), 400, false);
+
+    // One painter for all four paints: the cache and the font set are shared across the registration.
+    let mut painter = Painter::new();
+    painter.set_font_registry(registry.clone());
+    let first_after = paint_on(&mut painter, &after);
+    let late_before = paint_on(&mut painter, &before);
+    let again_after = paint_on(&mut painter, &after);
+    assert_ne!(first_after, late_before, "the registration changes the text");
+    assert_eq!(late_before, paint_with(&registry, &before), "a frame built before it paints as it did");
+    assert_eq!(again_after, first_after, "a frame built after it keeps its fonts");
+}
+
+#[test]
+fn a_list_built_with_fonts_its_painter_lacks_is_refused() {
+    let mut list = DisplayList::new(ListSize::new(8.0, 8.0), 1.0, Rgba::BLACK);
+    list.set_fonts(2);
+    let mut frame = vec![0; 8 * 8 * 4];
+    let error = Painter::new().paint(&list, &mut frame).expect_err("the registry is empty");
+    assert_eq!(error, RenderError::Fonts { version: 2, registered: 0 });
+    assert_eq!(error.code(), code::FONTS);
+}
+
+#[test]
+fn an_uninstalled_family_draws_inter_with_system_fonts_on() {
+    let registry = Arc::new(FontRegistry::new(true));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let missing = text_list(&engine, 0, Some("NoSuchFamilyForNshTests"), 400, false);
+    let inter = text_list(&engine, 0, None, 400, false);
+    assert_eq!(paint_with(&registry, &missing), paint_with(&registry, &inter));
+}
+
+#[test]
+fn bundled_weights_and_italic_paint_the_nearest_face_and_a_slant() {
+    let registry = Arc::new(FontRegistry::new(false));
+    let engine = SkiaTextEngine::new();
+    let paint =
+        |weight: u16, italic: bool| paint_with(&registry, &text_list(&engine, 0, Some("Inter"), weight, italic));
+    assert_eq!(paint(800, false), paint(700, false), "800 takes Bold");
+    let (medium, regular, semibold) = (paint(500, false), paint(400, false), paint(600, false));
+    assert!(medium == regular || medium == semibold, "500 takes Regular or SemiBold");
+    assert_ne!(paint(400, true), paint(400, false), "italic slants the upright face");
+}
+
+#[test]
+fn a_character_inter_lacks_comes_from_a_registered_font() {
+    let registry = Arc::new(FontRegistry::new(false));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let line = |content: &str, family: Option<&str>| {
+        let style =
+            ResolvedTextStyle { font_size: px(40.0), font_family: family.map(FontFamily::new), ..Default::default() };
+        let text = AttributedText {
+            text: content.to_owned(),
+            spans: vec![TextSpan { start: 0, end: content.encode_utf16().count() as u32, style }],
+            ..Default::default()
+        };
+        let prepared = engine.prepare(&text);
+        engine.measure(&prepared, None).width.0
+    };
+    let missing = line("漢", None);
+    engine.register_font(CUSTOM_FONT).expect("the font registers");
+    let fallback = line("漢", None);
+    assert_eq!(fallback, line("M", Some("Custom")), "the registered font's glyph is drawn");
+    assert_ne!(fallback, missing, "Inter alone has no glyph for it");
+    assert_ne!(line("M", None), fallback, "a character Inter has stays Inter's");
+}
+
+#[test]
+fn a_frame_paints_with_the_fonts_registered_before_it() {
+    let registry = Arc::new(FontRegistry::new(false));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let v0 = text_list(&engine, 0, Some("Custom"), 400, false);
+    engine.register_font(CUSTOM_FONT).expect("Custom registers");
+    let v1 = text_list(&engine, 1, Some("Custom"), 400, false);
+    engine.register_font(INTER_SEMIBOLD).expect("SemiBold registers");
+    let v2 = text_list(&engine, 2, Some("Custom"), 400, false);
+
+    // One painter moves between versions 2, 0, 1, 2 and 0: each frame paints with the fonts it names.
+    let mut painter = Painter::new();
+    painter.set_font_registry(registry.clone());
+    let frames = [&v2, &v0, &v1, &v2, &v0].map(|list| paint_on(&mut painter, list));
+    assert_ne!(frames[0], frames[1], "the registered Custom changes the text");
+    assert_eq!(frames[0], frames[2], "a font of another family leaves Custom as it was");
+    assert_eq!(frames[1], paint_with(&registry, &v0), "a frame built before the registrations paints as it did");
+    assert_eq!(frames[3], frames[0]);
+    assert_eq!(frames[4], frames[1]);
+}
+
+#[test]
+fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
+    let mut bold_as_regular = include_bytes!("../fonts/Inter-Bold.ttf").to_vec();
+    // The same edit as the text engine test: OS/2 weight class 400, head bold bit cleared.
+    let tables = u16::from_be_bytes([bold_as_regular[4], bold_as_regular[5]]) as usize;
+    let table = |tag: &[u8; 4]| {
+        (0..tables)
+            .map(|index| 12 + index * 16)
+            .find(|&record| &bold_as_regular[record..record + 4] == tag)
+            .map(|record| u32::from_be_bytes(bold_as_regular[record + 8..record + 12].try_into().unwrap()) as usize)
+            .expect("the table is present")
+    };
+    let (os2, head) = (table(b"OS/2"), table(b"head"));
+    bold_as_regular[os2 + 4..os2 + 6].copy_from_slice(&400u16.to_be_bytes());
+    let style = u16::from_be_bytes([bold_as_regular[head + 44], bold_as_regular[head + 45]]) & !1;
+    bold_as_regular[head + 44..head + 46].copy_from_slice(&style.to_be_bytes());
+
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(&bold_as_regular).expect("the face registers");
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let registered = text_list(&engine, 1, Some("Inter"), 400, false);
+    let bold = text_list(&engine, 1, Some("Inter"), 700, false);
+    assert_eq!(paint_with(&registry, &registered), paint_with(&registry, &bold));
 }

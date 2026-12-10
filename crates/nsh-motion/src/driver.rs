@@ -18,7 +18,7 @@ use std::{
 };
 
 use nsh_core::{
-    Edges, MountBatch, Point, Points, Size, TextEngine,
+    Color, Edges, MountBatch, Point, Points, Size, TextEngine,
     animation::{Animator, Finished},
     platform::{ColorScheme, Locale, TimeZone},
     time::Clock,
@@ -50,6 +50,10 @@ pub struct CompositionMeta {
     /// Reseeds `Math.random` when the composition mounts; `None` keeps the
     /// bundle's seed.
     pub seed: Option<u64>,
+    /// What the scene is cleared to: black unless the composition set one.
+    pub background: Color,
+    /// Motion blur the composition asked for; `None` leaves frames sharp.
+    pub motion_blur: Option<MotionBlur>,
 }
 
 impl CompositionMeta {
@@ -62,6 +66,33 @@ impl CompositionMeta {
     pub fn time(&self, frame: u32) -> f64 {
         f64::from(frame) / self.fps
     }
+}
+
+/// Motion blur: each output frame averages `samples` sub-frames spread over the shutter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotionBlur {
+    /// Sub-frames per output frame, from 1 to 64; 1 leaves frames sharp.
+    pub samples: u32,
+    /// How much of a frame the shutter is open, in degrees: above 0 and at most 360.
+    pub shutter_angle: f64,
+}
+
+impl MotionBlur {
+    /// Checks the bounds: `samples` from 1 to 64, `shutter_angle` above 0 and at most 360.
+    pub fn new(samples: u32, shutter_angle: f64) -> Result<Self, Error> {
+        check_motion_blur(f64::from(samples), shutter_angle).map_err(Error::invalid)
+    }
+}
+
+/// Checks motion blur from a composition's JSON or a render option. The message names no error code.
+fn check_motion_blur(samples: f64, shutter_angle: f64) -> Result<MotionBlur, String> {
+    if !samples.is_finite() || samples.fract() != 0.0 || !(1.0..=64.0).contains(&samples) {
+        return Err(format!("motion blur needs an integer sample count from 1 to 64, got {samples}"));
+    }
+    if !shutter_angle.is_finite() || shutter_angle <= 0.0 || shutter_angle > 360.0 {
+        return Err(format!("motion blur needs a shutter angle above 0 and at most 360 degrees, got {shutter_angle}"));
+    }
+    Ok(MotionBlur { samples: samples as u32, shutter_angle })
 }
 
 /// An `<Audio>` clip, in the composition's timeline. Seconds throughout.
@@ -81,7 +112,7 @@ pub struct AudioClip {
 #[derive(Debug)]
 pub struct FrameOutput {
     pub frame: u32,
-    /// `frame / fps`.
+    /// The frame's time, or the sub-frame's: `(frame + offset) / fps`.
     pub time: f64,
     pub batches: Vec<MountBatch>,
 }
@@ -158,12 +189,16 @@ pub struct Driver<M: TextEngine + 'static> {
     pending: Vec<MountBatch>,
     options: DriverOptions,
     ready_hook: Option<Box<dyn Fn() -> bool + Send + 'static>>,
+    cancelled: Option<Box<dyn Fn() -> bool + Send + 'static>>,
     viewport: Size<Points>,
     selected: Option<CompositionMeta>,
-    /// The frame whose time the clock stands at, for re-anchoring the epoch
-    /// after a wait moved the clock.
-    frame_now: u32,
+    /// The frame position (whole frame plus sub-frame offset) the clock stands
+    /// at, for re-anchoring the epoch after a wait moved the clock.
+    frame_now: f64,
+    /// The next whole frame `step` expects.
     next_frame: u32,
+    /// The offset of the last step taken within frame `next_frame - 1`.
+    sub_offset: f64,
     steps: u32,
 }
 
@@ -223,10 +258,12 @@ impl<M: TextEngine + 'static> Driver<M> {
             pending: Vec::new(),
             options,
             ready_hook: None,
+            cancelled: None,
             viewport,
             selected: None,
-            frame_now: 0,
+            frame_now: 0.0,
             next_frame: 0,
+            sub_offset: 0.0,
             steps: 0,
         };
         // The engine submitted its first frame before start returned.
@@ -277,6 +314,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.options.delay_timeout = timeout;
     }
 
+    /// Ends a wait (a `delayRender` handle, the ready hook) with `Error::Cancelled` once `cancelled` returns true.
+    pub fn set_cancel_check(&mut self, cancelled: impl Fn() -> bool + Send + 'static) {
+        self.cancelled = Some(Box::new(cancelled));
+    }
+
     /// Sets the props the composition's `defaultProps` are merged with. Send
     /// them before `select`; the authoring module applies them when it mounts.
     pub fn set_props(&mut self, props: Value) -> Result<(), Error> {
@@ -318,8 +360,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         self.host.send(SELECT_EVENT, Value::String(meta.id.clone())).map_err(Error::engine)?;
         self.selected = Some(meta.clone());
-        self.frame_now = 0;
+        self.frame_now = 0.0;
         self.next_frame = 0;
+        self.sub_offset = 0.0;
         self.settle_ready()?;
         // The first tick fixes every mounted animation's start at t = 0.
         self.tick(0.0)?;
@@ -330,26 +373,49 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// Frames go in order from 0; the first call selects the first
     /// composition when none was selected.
     pub fn step(&mut self, frame: u32) -> Result<FrameOutput, Error> {
+        self.step_at(frame, 0.0)
+    }
+
+    /// Advances to the sub-frame `frame + offset`, where `offset` is at least 0
+    /// and below 1. A frame's whole step (offset 0) comes first, then its
+    /// sub-frames in increasing offset, and the next frame follows. The app
+    /// sees the fractional frame, which motion blur samples with.
+    pub fn step_at(&mut self, frame: u32, offset: f64) -> Result<FrameOutput, Error> {
         if self.selected.is_none() {
             self.select(None)?;
         }
-        if frame != self.next_frame {
-            return Err(Error::FrameOrder { expected: self.next_frame, got: frame });
+        if !(0.0..1.0).contains(&offset) {
+            return Err(Error::invalid(format!("a sub-frame offset must be at least 0 and below 1, got {offset}")));
         }
-        let meta = self.selected.as_ref().expect("selected");
-        let time = meta.time(frame);
-        self.frame_now = frame;
-        if frame > 0 {
-            self.advance_to(frame)?;
+        if offset == 0.0 {
+            if frame != self.next_frame {
+                return Err(Error::FrameOrder { expected: self.next_frame, got: frame });
+            }
+        } else if self.next_frame == 0 || frame.saturating_add(1) != self.next_frame || offset <= self.sub_offset {
+            return Err(Error::invalid(format!(
+                "sub-frame {offset} of frame {frame} must follow the frame's own step, in increasing offset"
+            )));
         }
-        self.host.send(FRAME_EVENT, json!(frame)).map_err(Error::engine)?;
+        let fps = self.selected.as_ref().expect("selected").fps;
+        let position = f64::from(frame) + offset;
+        let time = position / fps;
+        self.frame_now = position;
+        if position > 0.0 {
+            self.advance_to(position)?;
+        }
+        // Whole frames send the integer they always did.
+        let event = if offset == 0.0 { json!(frame) } else { json!(position) };
+        self.host.send(FRAME_EVENT, event).map_err(Error::engine)?;
         self.control.frame();
         self.sink.frame_wanted.store(false, Ordering::Relaxed);
         self.engine.pump();
         self.settle_ready()?;
         self.tick(time)?;
         let batches = std::mem::take(&mut self.pending);
-        self.next_frame = frame + 1;
+        self.sub_offset = offset;
+        if offset == 0.0 {
+            self.next_frame = frame + 1;
+        }
         self.steps += 1;
         Ok(FrameOutput { frame, time, batches })
     }
@@ -371,10 +437,10 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.control.scroll(id, offset, applied);
     }
 
-    /// Moves the manual clock to `frame`'s time and runs what that makes due.
-    fn advance_to(&mut self, frame: u32) -> Result<(), Error> {
+    /// Moves the manual clock to frame position `position`'s time and runs what that makes due.
+    fn advance_to(&mut self, position: f64) -> Result<(), Error> {
         let meta = self.selected.as_ref().expect("selected");
-        let target = self.epoch + frame_duration(frame, meta.fps);
+        let target = self.epoch + frame_duration(position, meta.fps);
         let by = target.saturating_duration_since(self.clock.now());
         self.advance_clock(by)
     }
@@ -397,6 +463,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn settle(&mut self) -> Result<Option<Instant>, Error> {
         let deadline = Instant::now() + self.options.delay_timeout.max(Duration::from_secs(1));
         loop {
+            self.check_cancel()?;
             self.report_errors()?;
             let idle = Arc::new(AtomicBool::new(false));
             let answered = Arc::new(AtomicBool::new(false));
@@ -433,6 +500,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn settle_ready(&mut self) -> Result<(), Error> {
         let started = Instant::now();
         loop {
+            self.check_cancel()?;
             let due = self.settle()?;
             self.drain()?;
             let busy = !lock(&self.shared).delays.is_empty();
@@ -476,6 +544,14 @@ impl<M: TextEngine + 'static> Driver<M> {
         };
         let now = self.clock.now();
         self.epoch = now.checked_sub(frame_duration(self.frame_now, meta.fps)).unwrap_or(now);
+    }
+
+    /// Fails with `Error::Cancelled` once the cancel check set by `set_cancel_check` says so.
+    fn check_cancel(&self) -> Result<(), Error> {
+        match &self.cancelled {
+            Some(cancelled) if cancelled() => Err(Error::Cancelled),
+            _ => Ok(()),
+        }
     }
 
     /// Takes the sink's batches into `pending`, applying them to the Animator
@@ -534,9 +610,10 @@ impl<M: TextEngine + 'static> Driver<M> {
 /// of `timing()` calls resolves that many promises in one frame.
 const MAX_FINISH_ROUNDS: usize = 64;
 
-/// The duration of frame `frame` at `fps`, in nanoseconds from the epoch.
-fn frame_duration(frame: u32, fps: f64) -> Duration {
-    Duration::from_nanos(((f64::from(frame) / fps) * 1_000_000_000.0).round() as u64)
+/// The time frame position `position` (a whole frame plus its sub-frame offset) takes at `fps`, in
+/// nanoseconds from the epoch.
+fn frame_duration(position: f64, fps: f64) -> Duration {
+    Duration::from_nanos(((position / fps) * 1_000_000_000.0).round() as u64)
 }
 
 fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
@@ -587,6 +664,24 @@ fn parse_composition(data: &Value) -> Result<CompositionMeta, String> {
         .filter(|id| !id.is_empty())
         .ok_or_else(|| "a <Composition> registered no id".to_owned())?
         .to_owned();
+    let background = match data.get("background") {
+        None | Some(Value::Null) => Color::BLACK,
+        Some(Value::String(text)) => {
+            Color::parse(text).ok_or_else(|| format!("a composition's background {text:?} is not a CSS color"))?
+        }
+        Some(other) => return Err(format!("a composition's background must be a color string, got {other}")),
+    };
+    let motion_blur = match data.get("motionBlur") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let samples = value
+                .get("samples")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "a composition's motionBlur needs a numeric `samples`".to_owned())?;
+            let shutter = value.get("shutterAngle").and_then(Value::as_f64).unwrap_or(180.0);
+            Some(check_motion_blur(samples, shutter).map_err(|message| format!("a composition's {message}"))?)
+        }
+    };
     Ok(CompositionMeta {
         id,
         width: positive_u32(data, "width")?,
@@ -599,6 +694,8 @@ fn parse_composition(data: &Value) -> Result<CompositionMeta, String> {
                 Some(seed.as_u64().ok_or_else(|| "a composition's seed must be a non-negative integer".to_owned())?)
             }
         },
+        background,
+        motion_blur,
     })
 }
 
