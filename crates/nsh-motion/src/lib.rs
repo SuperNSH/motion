@@ -10,6 +10,7 @@ pub mod error;
 pub mod init;
 pub mod preview;
 pub mod render;
+mod video;
 
 pub use assets::DirectoryAssets;
 pub use bundle::{Bundle, CompileOptions, DEFAULT_SEED, compile, compile_with};

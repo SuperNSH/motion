@@ -13,6 +13,7 @@ pub mod code {
     pub const PNG: &str = "ERR_MEDIA_PNG";
     pub const JPEG: &str = "ERR_MEDIA_JPEG";
     pub const NATIVE: &str = "ERR_MEDIA_NATIVE";
+    pub const NO_VIDEO_STREAM: &str = "ERR_MEDIA_NO_VIDEO_STREAM";
 }
 
 /// Everything that can go wrong while writing stills, encoding video or probing a file.
@@ -29,6 +30,7 @@ pub enum MediaError {
     Png(png::EncodingError),
     Jpeg(jpeg_encoder::EncodingError),
     Native { message: String },
+    NoVideoStream { path: String },
 }
 
 impl MediaError {
@@ -46,6 +48,7 @@ impl MediaError {
             Self::Png(_) => code::PNG,
             Self::Jpeg(_) => code::JPEG,
             Self::Native { .. } => code::NATIVE,
+            Self::NoVideoStream { .. } => code::NO_VIDEO_STREAM,
         }
     }
 
@@ -115,6 +118,7 @@ impl fmt::Display for MediaError {
             Self::Png(error) => write!(f, "{code}: {error}"),
             Self::Jpeg(error) => write!(f, "{code}: {error}"),
             Self::Native { message } => write!(f, "{code}: {message}"),
+            Self::NoVideoStream { path } => write!(f, "{code}: {path} has no video stream"),
         }
     }
 }

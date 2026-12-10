@@ -23,6 +23,7 @@ Status: **in development**. Everything below was run on this machine; limits are
 | held frames | 20-frame static clip: 1 painted, 19 held, 20 frames in the file |
 | still | PNG pixels match at known coordinates |
 | audio | `<Audio>` file muxed; `inspect` reports `audio: yes` |
+| video | `<Video>` clips: the clip's frame at each composition frame, with its sound (mp4, mov, m4v, webm) |
 | images | imported PNG decodes and paints (showcase) |
 | preview `--video` | half-scale MP4 (960×540) + `--watch` re-render on edit |
 | errors | stable `ERR_MOTION_*`/`ERR_MEDIA_*` codes, exit 1 |
@@ -290,6 +291,12 @@ includes the same three features, so CI downloads Skia instead of building it.
 - Motion blur runs one engine step and one display list per sub-frame. Each distinct sub-frame list is painted
   once, so a moving scene costs about its sample count in paint time.
 - Audio sources are local files or imported assets; `http(s)` and `data:` audio are rejected.
+- `<Video>` decodes with ffmpeg and ffprobe, also when the output is written with `--encoder native`: the native encoder
+  needs no ffmpeg, decoding does. A clip is decoded at its own size, so a 4K clip in a small box is scaled by the painter
+  at full decode cost.
+- `<Video>` sound: a clip without an audio track is silent; `playbackRate` other than 1 and `<Loop>` need `muted`.
+- `<Video>` converts HDR and full-range sources to 8-bit sRGB with ffmpeg's default conversion, with no tone mapping.
+- `<Video>` needs ffmpeg 5.1 or newer (it passes `-fps_mode`). Each clip is probed once for the times of its frames.
 - The preview window and `<Player>` play no audio: `<Audio>` renders nothing there. `<Player>` runs inside an NSH app
   (`nsh run`), and a render never imports it.
 - Video renders make a cheap engine-only pre-pass over the whole duration to collect `<Audio>`

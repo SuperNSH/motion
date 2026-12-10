@@ -11,8 +11,8 @@ use nsh_core::TextAlign;
 use nsh_scene::{
     DisplayItem, DisplayList,
     display::{
-        self as scene, BorderStroke, ImageFit, ImageItem, LayerBlend, LayerFilter, Paint as Fill, Rect as SceneRect,
-        TextItem,
+        self as scene, BorderStroke, ImageFit, ImageItem, LayerBlend, LayerFilter, Paint as Fill, Pixels,
+        Rect as SceneRect, TextItem,
     },
 };
 use skia_safe::{
@@ -22,7 +22,7 @@ use skia_safe::{
     canvas::SaveLayerRec,
     color_filters,
     gradient::{Colors as GradientColors, Gradient, Interpolation, shaders},
-    image_filters,
+    image_filters, images,
     surfaces::raster_n32_premul,
     textlayout::{Paragraph, RectHeightStyle, RectWidthStyle},
 };
@@ -109,7 +109,9 @@ impl Painter {
     pub fn preload(&mut self, list: &DisplayList) -> Vec<RenderError> {
         let mut errors = Vec::new();
         for item in list.items() {
+            // Pixel images have no file behind their key: their pixels are drawn as they are.
             if let DisplayItem::Image(image) = item
+                && image.pixels.is_none()
                 && let Err(error) = self.ensure_image(&image.key, image.data.as_deref())
             {
                 errors.push(error);
@@ -347,20 +349,39 @@ impl Painter {
         if item.rect.width <= 0.0 || item.rect.height <= 0.0 || item.opacity <= 0.0 {
             return;
         }
-        if let Err(_error) = self.ensure_image(&item.key, item.data.as_deref()) {
-            self.skipped += 1;
-            return;
-        }
-        if let Some(svg) = self.svgs.get(item.key.as_ref()).cloned() {
-            self.draw_svg(canvas, item, &svg);
-            return;
-        }
-        let Some(image) = self.images.get(item.key.as_ref()).cloned() else {
-            self.skipped += 1;
-            return;
+        let image = match &item.pixels {
+            Some(pixels) => match pixel_image(pixels) {
+                Some(image) => image,
+                None => {
+                    self.skipped += 1;
+                    return;
+                }
+            },
+            None => {
+                if let Err(_error) = self.ensure_image(&item.key, item.data.as_deref()) {
+                    self.skipped += 1;
+                    return;
+                }
+                if let Some(svg) = self.svgs.get(item.key.as_ref()).cloned() {
+                    self.draw_svg(canvas, item, &svg);
+                    return;
+                }
+                let Some(image) = self.images.get(item.key.as_ref()).cloned() else {
+                    self.skipped += 1;
+                    return;
+                };
+                image
+            }
         };
         let natural = item.natural_size.unwrap_or(scene::Size::new(image.width() as f32, image.height() as f32));
         let target = fitted(item, natural);
+        // A pixel image drawn smaller than it is gets mipmaps, so that a fine pattern averages instead of aliasing.
+        let minified = target.width < image.width() as f32 || target.height < image.height() as f32;
+        let (image, mipmap) = match (item.pixels.is_some() && minified).then(|| image.with_default_mipmaps()).flatten()
+        {
+            Some(mipped) => (mipped, MipmapMode::Linear),
+            None => (image, MipmapMode::None),
+        };
         canvas.save();
         clip_rrect(canvas, item.rect, item.radii);
         let mut paint = SkPaint::default();
@@ -378,7 +399,7 @@ impl Painter {
             &image,
             None,
             sk_rect(target),
-            SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+            SamplingOptions::new(FilterMode::Linear, mipmap),
             &paint,
         );
         canvas.restore();
@@ -608,6 +629,28 @@ impl Painter {
         }
         self.masks.insert(key, image.clone());
         Some(image)
+    }
+}
+
+/// An image over `pixels`, copied into Skia. A frame's pixels are new every frame, so the copy is not cached;
+/// `None` when the byte count does not match the size.
+fn pixel_image(pixels: &Pixels) -> Option<Image> {
+    let row_bytes = pixels.width as usize * 4;
+    if pixels.width == 0 || pixels.height == 0 || pixels.rgba.len() != row_bytes * pixels.height as usize {
+        return None;
+    }
+    let info =
+        ImageInfo::new((pixels.width as i32, pixels.height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
+    // Skia keeps the owner for as long as the data lives: the bytes are shared, not copied.
+    images::raster_from_data(&info, Data::new_with_owner(SharedBytes(Arc::clone(&pixels.rgba))), row_bytes)
+}
+
+/// The bytes of a pixel image, as Skia's data owner.
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
     }
 }
 
