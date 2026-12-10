@@ -84,15 +84,40 @@ pub fn can_run(test: &str, codec: Codec) -> bool {
     match native_available(codec) {
         Ok(()) => true,
         Err(why) => {
-            let ci = std::env::var_os("CI").is_some();
-            let expected = codec == Codec::H264 && (cfg!(target_os = "linux") || cfg!(target_os = "windows"));
-            if ci && expected {
-                panic!("{test}: the native H.264 encoder is missing on this CI runner: {why}");
+            if ci_must_have(codec) {
+                panic!("{test}: the native {codec} encoder is missing on this CI runner: {why}");
             }
             eprintln!("note: skipping {test}: the native encoder cannot write {codec} here: {why}");
             false
         }
     }
+}
+
+/// Under CI, whether a missing encoder for `codec` fails the test. H.264 must exist on Linux and Windows. On Linux,
+/// HEVC and VP9 may be absent only when `gst-inspect-1.0 --exists` says their element is not installed.
+fn ci_must_have(codec: Codec) -> bool {
+    if std::env::var_os("CI").is_none() {
+        return false;
+    }
+    match codec {
+        Codec::H264 => cfg!(target_os = "linux") || cfg!(target_os = "windows"),
+        Codec::Hevc | Codec::Vp9 if cfg!(target_os = "linux") => {
+            let element = if codec == Codec::Hevc { "x265enc" } else { "vp9enc" };
+            gst_element_installed(element) != Some(false)
+        }
+        _ => false,
+    }
+}
+
+/// Whether GStreamer has `element`. None when gst-inspect-1.0 cannot run at all.
+fn gst_element_installed(element: &str) -> Option<bool> {
+    Command::new("gst-inspect-1.0")
+        .args(["--exists", element])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()
+        .map(|status| status.success())
 }
 
 pub fn native_config(output: &Path, size: FrameSize, fps: Fps, frames: u64, codec: Codec) -> EncoderConfig {

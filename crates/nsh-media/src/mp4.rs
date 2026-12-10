@@ -20,10 +20,24 @@ pub(crate) struct AudioEdit {
 
 /// The first audio track's edit of the MP4 file at `path`. `None` when the file is not readable MP4 or has no audio
 /// track. Malformed boxes end the search; nothing here panics.
-pub(crate) fn audio_edit(path: &Path) -> Option<AudioEdit> {
+/// Whether the file starts with an `ftyp` box. The container is judged by its content, not its name.
+pub(crate) fn is_mp4(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).is_ok() && &header[4..8] == b"ftyp"
+}
+
+/// The edit of the `ordinal`th audio track of the MP4 file at `path` (0 is the first). `None` when the file is not
+/// MP4, has no such track, or is malformed.
+pub(crate) fn audio_edit(path: &Path, ordinal: usize) -> Option<AudioEdit> {
+    if !is_mp4(path) {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let moov = read_moov(&mut file)?;
-    audio_edit_in_moov(&moov)
+    audio_edit_in_moov(&moov, ordinal)
 }
 
 /// Finds the `moov` box at the top level and returns its body. Other top-level boxes are skipped by their sizes.
@@ -62,8 +76,12 @@ fn read_moov(file: &mut File) -> Option<Vec<u8>> {
     None
 }
 
-fn audio_edit_in_moov(moov: &[u8]) -> Option<AudioEdit> {
-    boxes(moov).into_iter().filter(|(kind, _)| kind == b"trak").find_map(|(_, trak)| audio_trak_edit(trak))
+fn audio_edit_in_moov(moov: &[u8], ordinal: usize) -> Option<AudioEdit> {
+    boxes(moov)
+        .into_iter()
+        .filter(|(kind, _)| kind == b"trak")
+        .filter_map(|(_, trak)| audio_trak_edit(trak))
+        .nth(ordinal)
 }
 
 /// The edit of one track, when it is an audio track (its handler is `soun`).
@@ -174,7 +192,7 @@ mod tests {
     #[test]
     fn reads_the_first_audio_edit() {
         let moov = boxed(b"moov", &boxed(b"trak", &audio_trak(1024)));
-        let edit = audio_edit_in_moov(&moov[8..]).unwrap();
+        let edit = audio_edit_in_moov(&moov[8..], 0).unwrap();
         assert_eq!(edit, AudioEdit { media_time: Some(1024), timescale: 48_000 });
     }
 
@@ -197,11 +215,20 @@ mod tests {
     }
 
     #[test]
+    fn a_file_without_an_ftyp_box_is_not_mp4() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-mp4.m4a");
+        std::fs::write(&path, b"moov\0\0\0\x08moov\0\0\0\0").unwrap();
+        assert!(!is_mp4(&path));
+        assert_eq!(audio_edit(&path, 0), None);
+    }
+
+    #[test]
     fn malformed_sizes_end_the_search_without_panicking() {
-        assert!(audio_edit_in_moov(&[0, 0, 0, 2, b't', b'r', b'a', b'k']).is_none());
-        assert!(audio_edit_in_moov(&[0, 0, 0, 200, b't', b'r', b'a', b'k']).is_none());
+        assert!(audio_edit_in_moov(&[0, 0, 0, 2, b't', b'r', b'a', b'k'], 0).is_none());
+        assert!(audio_edit_in_moov(&[0, 0, 0, 200, b't', b'r', b'a', b'k'], 0).is_none());
         assert!(boxes(&[0, 0, 0, 1, b'x', b'x', b'x', b'x']).is_empty());
-        assert!(audio_edit_in_moov(&[]).is_none());
+        assert!(audio_edit_in_moov(&[], 0).is_none());
     }
 
     #[test]

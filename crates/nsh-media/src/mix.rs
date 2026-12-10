@@ -2,7 +2,6 @@
 //! downmixed and summed (levels as ffmpeg's stereo conversion and `amix normalize=0`). Clips open only while they play.
 
 use std::{
-    collections::VecDeque,
     f64::consts::{FRAC_1_SQRT_2, PI},
     ffi::OsStr,
     fs::File,
@@ -48,6 +47,9 @@ const AAC_PRIMING_FRAMES: u64 = 1024;
 
 /// The most frames one undecodable packet is replaced with. A damaged duration must not allocate without bound.
 const MAX_SILENCE_FRAMES: u64 = 1 << 16;
+
+/// Dropped frames are removed from the window in bulk once this many accumulate in front of it.
+const COMPACT_AT: usize = 4096;
 
 /// The stereo gain of mono, centre and surround channels: 1/sqrt(2), as ffmpeg's stereo conversion uses.
 const SQRT_HALF: f32 = FRAC_1_SQRT_2 as f32;
@@ -197,8 +199,9 @@ struct Source {
     /// The stereo weight of each source channel, as (left, right).
     mix: Vec<(f32, f32)>,
     buffer: Option<SampleBuffer<f32>>,
-    /// Source frames at the source rate, from index `window_start` up to `decoded`.
-    window: VecDeque<[f32; 2]>,
+    /// Source frames at the source rate. The live part starts at `head`, the frame at index `window_start`.
+    window: Vec<[f32; 2]>,
+    head: usize,
     window_start: u64,
     decoded: u64,
     ended: bool,
@@ -248,7 +251,13 @@ impl Source {
         let decoder = get_codecs()
             .make(&params, &DecoderOptions::default())
             .map_err(|error| audio_failure(path, &format!("no decoder for this codec: {error}")))?;
-        let skip = lead_in_frames(path, params.codec == CODEC_TYPE_AAC, rate);
+        let ordinal = reader
+            .tracks()
+            .iter()
+            .filter(|track| track.codec_params.codec != CODEC_TYPE_NULL && track.codec_params.sample_rate.is_some())
+            .position(|track| track.id == track_id)
+            .unwrap_or(0);
+        let skip = lead_in_frames(path, params.codec == CODEC_TYPE_AAC, rate, ordinal);
         Ok(Self {
             path: path.to_path_buf(),
             reader,
@@ -256,7 +265,8 @@ impl Source {
             track_id,
             mix,
             buffer: None,
-            window: VecDeque::new(),
+            window: Vec::new(),
+            head: 0,
             window_start: 0,
             decoded: 0,
             ended: false,
@@ -320,7 +330,7 @@ impl Source {
     fn frame_at(&self, index: i64) -> [f32; 2] {
         match u64::try_from(index) {
             Ok(index) if (self.window_start..self.decoded).contains(&index) => {
-                self.window[(index - self.window_start) as usize]
+                self.window[self.head + (index - self.window_start) as usize]
             }
             _ => [0.0; 2],
         }
@@ -329,9 +339,13 @@ impl Source {
     /// Drops source frames before `index`. Later requests never look back past this point.
     fn forget_before(&mut self, index: u64) {
         let target = index.min(self.decoded);
-        while self.window_start < target {
-            self.window.pop_front();
-            self.window_start += 1;
+        if target > self.window_start {
+            self.head += (target - self.window_start) as usize;
+            self.window_start = target;
+        }
+        if self.head > COMPACT_AT && self.head * 2 > self.window.len() {
+            self.window.drain(..self.head);
+            self.head = 0;
         }
     }
 
@@ -356,7 +370,10 @@ impl Source {
             Err(SymphoniaError::DecodeError(_)) => {
                 self.decoded += push_silence(&mut self.window, &mut self.skip, packet.dur());
             }
-            Err(SymphoniaError::ResetRequired) => self.decoder.reset(),
+            Err(SymphoniaError::ResetRequired) => {
+                self.decoder.reset();
+                self.decoded += push_silence(&mut self.window, &mut self.skip, packet.dur());
+            }
             Err(error) => return Err(audio_error(&self.path, error)),
         }
         self.forget_before(self.keep_from);
@@ -366,16 +383,12 @@ impl Source {
 
 /// The frames an MP4 audio track starts late by: the edit list's media time, or the AAC priming when the file has no
 /// edit list. Other files have none. Returned in source frames at `rate`.
-fn lead_in_frames(path: &Path, is_aac: bool, rate: u32) -> u64 {
-    let is_mp4 = path
-        .extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "mp4" | "m4a" | "m4b" | "mov"));
-    if !is_mp4 {
+fn lead_in_frames(path: &Path, is_aac: bool, rate: u32, ordinal: usize) -> u64 {
+    if !mp4::is_mp4(path) {
         return 0;
     }
     let default = if is_aac { AAC_PRIMING_FRAMES } else { 0 };
-    match mp4::audio_edit(path) {
+    match mp4::audio_edit(path, ordinal) {
         Some(mp4::AudioEdit { media_time: Some(media_time), timescale }) if timescale > 0 => {
             (u128::from(media_time) * u128::from(rate) / u128::from(timescale)) as u64
         }
@@ -387,7 +400,7 @@ fn lead_in_frames(path: &Path, is_aac: bool, rate: u32) -> u64 {
 /// trimming is the decoder's job: the MP3 and Vorbis decoders apply the packet trims themselves.
 fn push_frames(
     buffer: &mut Option<SampleBuffer<f32>>,
-    window: &mut VecDeque<[f32; 2]>,
+    window: &mut Vec<[f32; 2]>,
     mix: &[(f32, f32)],
     skip: &mut u64,
     decoded: AudioBufferRef<'_>,
@@ -413,21 +426,21 @@ fn push_frames(
             left += sample * weight_left;
             right += sample * weight_right;
         }
-        window.push_back([left, right]);
+        window.push([left, right]);
         kept += 1;
     }
     kept
 }
 
 /// Appends `frames` frames of silence, dropping `skip` leading frames, and returns how many were kept.
-fn push_silence(window: &mut VecDeque<[f32; 2]>, skip: &mut u64, frames: u64) -> u64 {
+fn push_silence(window: &mut Vec<[f32; 2]>, skip: &mut u64, frames: u64) -> u64 {
     let mut kept = 0;
     for _ in 0..frames.min(MAX_SILENCE_FRAMES) {
         if *skip > 0 {
             *skip -= 1;
             continue;
         }
-        window.push_back([0.0; 2]);
+        window.push([0.0; 2]);
         kept += 1;
     }
     kept
@@ -458,6 +471,8 @@ fn downmix_weights(channels: Channels) -> Option<Vec<(f32, f32)>> {
                     (SQRT_HALF, 0.0)
                 } else if channel.contains(Channels::REAR_RIGHT) || channel.contains(Channels::SIDE_RIGHT) {
                     (0.0, SQRT_HALF)
+                } else if channel.contains(Channels::REAR_CENTRE) {
+                    (0.5, 0.5)
                 } else {
                     // The LFE channel and any position this downmix does not place.
                     (0.0, 0.0)
@@ -807,6 +822,10 @@ mod tests {
         assert_eq!(weights[1], (0.0, 1.0));
         assert!((weights[2].0 - MONO).abs() < 1e-6 && (weights[2].1 - MONO).abs() < 1e-6, "centre");
         assert_eq!(weights[3], (0.0, 0.0), "LFE is dropped");
+        assert_eq!(
+            downmix_weights(Channels::FRONT_LEFT | Channels::FRONT_RIGHT | Channels::REAR_CENTRE).unwrap()[2],
+            (0.5, 0.5)
+        );
         assert!((weights[4].0 - MONO).abs() < 1e-6 && weights[4].1 == 0.0, "rear left");
         assert!(weights[5].0 == 0.0 && (weights[5].1 - MONO).abs() < 1e-6, "rear right");
         // Without front left and right there is no stereo to mix to.

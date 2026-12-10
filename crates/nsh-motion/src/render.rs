@@ -639,6 +639,10 @@ impl Sink {
 /// Refuses options that the chosen encoder cannot honour, before the engine starts.
 fn check_job(job: &RenderJob) -> Result<(), Error> {
     nsh_media::check_backend(job.backend, job.codec).map_err(Error::Media)?;
+    // VideoToolbox exists only on macOS; the native backend would otherwise take it as auto on Windows and Linux.
+    if job.backend == Backend::Native && job.hardware == Hardware::VideoToolbox && !cfg!(target_os = "macos") {
+        return Err(Error::invalid("--hardware videotoolbox is only available on macOS"));
+    }
     // The native Windows and Linux encoders honour the software and auto choices; AVFoundation ignores the option.
     if job.backend == Backend::Native && job.hardware != Hardware::Auto && cfg!(target_os = "macos") {
         return Err(Error::invalid(

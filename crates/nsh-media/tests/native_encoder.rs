@@ -363,3 +363,46 @@ fn a_long_video_with_overlapping_audio_is_interleaved() {
         assert!((audio - 15.0).abs() < 0.2, "audio duration {audio}");
     });
 }
+
+/// A WAV whose header claims `seconds` of 16-bit stereo 48 kHz audio, with `actual` bytes of samples after it.
+fn truncated_wav(path: &std::path::Path, seconds: u32, actual: usize) {
+    let claimed = seconds * 48_000 * 4;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + claimed).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&48_000u32.to_le_bytes());
+    bytes.extend_from_slice(&192_000u32.to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&claimed.to_le_bytes());
+    bytes.extend(std::iter::repeat_n(0x40u8, actual));
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A WAV cut off in the middle of its data chunk ends the audio where the file ends. The encode either finishes or
+/// fails with a typed error; it must never hang.
+#[test]
+fn a_wav_cut_off_in_its_data_chunk_never_hangs_the_encode() {
+    if !can_run("a_wav_cut_off_in_its_data_chunk_never_hangs_the_encode", Codec::H264) {
+        return;
+    }
+    watchdog(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("cut.wav");
+        truncated_wav(&wav, 2, 48_000 * 4 * 3 / 10);
+        let size = FrameSize::new(320, 180);
+        let output = dir.path().join("cut.mp4");
+        let config = av_config(&output, 60, vec![audio_clip(&wav, 0.0, 1.0)]);
+        match encode(config, (0..60).map(|index| gradient(size, index))) {
+            Ok(summary) => assert_eq!(summary.frames, 60),
+            Err(error) => {
+                assert!([code::AUDIO, code::IO, code::NATIVE, code::WRITER].contains(&error.code()), "{error}")
+            }
+        }
+    });
+}

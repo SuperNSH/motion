@@ -527,6 +527,12 @@ impl FfmpegProcess {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The exit status once the process has ended, without waiting or killing it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_status(&self) -> std::io::Result<Option<ExitStatus>> {
+        self.lock().try_wait()
+    }
+
     /// Kills ffmpeg if it is still running. Safe from any thread, at any time.
     pub fn kill(&self) {
         let _ = self.lock().kill();

@@ -6,9 +6,9 @@ use std::{fs::File, io::Write, path::Path};
 #[cfg(target_os = "linux")]
 use std::{
     path::PathBuf,
-    process::{ChildStdin, Command, Stdio},
+    process::{ChildStdin, Command, ExitStatus, Stdio},
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
@@ -38,9 +38,12 @@ const VP9_CEILING_BITS_PER_SECOND: u64 = 50_000_000;
 const AAC_BITS_PER_SECOND: u64 = 192_000;
 #[cfg(target_os = "linux")]
 const OPUS_BITS_PER_SECOND: u64 = 160_000;
-/// How long the encode may run after its last frame before `gst-launch-1.0` is killed.
+/// How long the pipeline may go without a change to the output file before `gst-launch-1.0` is killed.
 #[cfg(target_os = "linux")]
 const FINISH_LIMIT: Duration = Duration::from_secs(120);
+/// How often finish looks at the pipeline and the output file.
+#[cfg(target_os = "linux")]
+const FINISH_POLL: Duration = Duration::from_millis(50);
 
 /// The video encoder candidates for `codec`. Software encoders come first, so a hardware one is taken only when no
 /// software one is installed; `Software` leaves hardware encoders out.
@@ -275,8 +278,6 @@ pub struct GStreamerEncoder {
     audio_file: Option<PathBuf>,
     stride: usize,
     frames_written: u64,
-    /// When the last frame was written; the finish waits at most `FINISH_LIMIT` after it.
-    last_progress: Instant,
     finished: bool,
 }
 
@@ -374,7 +375,6 @@ impl GStreamerEncoder {
             audio_file: wav,
             stride,
             frames_written: 0,
-            last_progress: Instant::now(),
             finished: false,
         })
     }
@@ -406,7 +406,6 @@ impl GStreamerEncoder {
         match stdin.write_all(&bytes) {
             Ok(()) => {
                 self.frames_written += 1;
-                self.last_progress = Instant::now();
                 Ok(())
             }
             Err(error) => Err(self.stop_after(error)),
@@ -417,21 +416,10 @@ impl GStreamerEncoder {
     /// frame. Then it checks the exit status and the frame count.
     pub fn finish(mut self) -> Result<EncodeSummary, MediaError> {
         drop(self.stdin.take());
-        let remaining = FINISH_LIMIT.saturating_sub(self.last_progress.elapsed());
-        let started = Instant::now();
-        let status =
-            self.process.wait(Some(remaining)).map_err(|error| MediaError::io("wait for gst-launch-1.0", error))?;
+        let status = self.wait_for_pipeline()?;
         let stderr = self.take_stderr();
         self.finished = true;
         if !status.success() {
-            if started.elapsed() >= remaining {
-                return Err(MediaError::Native {
-                    message: format!(
-                        "gst-launch-1.0 did not finish within {} s of the last frame",
-                        FINISH_LIMIT.as_secs()
-                    ),
-                });
-            }
             return Err(pipeline_failure(&status.to_string(), &stderr));
         }
         if self.frames_written != self.config.frames {
@@ -452,6 +440,36 @@ impl GStreamerEncoder {
             duration_s: self.config.duration_s(),
             bytes,
         })
+    }
+
+    /// Waits for the pipeline to exit. The limit counts from the last change to the output file, which is progress:
+    /// faststart rewrites the file after the last frame.
+    fn wait_for_pipeline(&self) -> Result<ExitStatus, MediaError> {
+        let mut signal = output_signal(&self.config.output);
+        let mut changed = Instant::now();
+        loop {
+            if let Some(status) =
+                self.process.try_status().map_err(|error| MediaError::io("wait for gst-launch-1.0", error))?
+            {
+                return Ok(status);
+            }
+            let now = output_signal(&self.config.output);
+            if now != signal {
+                signal = now;
+                changed = Instant::now();
+            }
+            if changed.elapsed() > FINISH_LIMIT {
+                self.process.kill();
+                let _ = self.process.wait(None);
+                return Err(MediaError::Native {
+                    message: format!(
+                        "gst-launch-1.0 showed no progress for {} s and was stopped",
+                        FINISH_LIMIT.as_secs()
+                    ),
+                });
+            }
+            std::thread::sleep(FINISH_POLL);
+        }
     }
 
     /// Reports a failed write: the pipeline's exit status and stderr name the cause when it died.
@@ -487,6 +505,13 @@ impl Drop for GStreamerEncoder {
             let _ = std::fs::remove_file(wav);
         }
     }
+}
+
+/// The output file's size and modification time: a change in either is progress.
+#[cfg(target_os = "linux")]
+fn output_signal(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()))
 }
 
 #[cfg(target_os = "linux")]
