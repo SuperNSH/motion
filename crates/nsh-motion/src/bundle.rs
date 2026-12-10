@@ -24,6 +24,7 @@ const TSX_FILES: &[(&str, &str)] = &[
     ("index.tsx", include_str!("../../../tsx/index.tsx")),
     ("host.ts", include_str!("../../../tsx/host.ts")),
     ("math.ts", include_str!("../../../tsx/math.ts")),
+    ("transitions.tsx", include_str!("../../../tsx/transitions.tsx")),
 ];
 
 /// The default seed for `Math.random`; the one G1's probe used.

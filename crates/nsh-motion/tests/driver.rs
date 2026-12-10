@@ -12,10 +12,10 @@ use std::{
 };
 
 use nsh_core::{
-    ApproxTextEngine, MountBatch, MountItem, Points, Size,
+    ApproxTextEngine, Color, MountBatch, MountItem, Points, Size,
     animation::{AnimationOp, Animator},
 };
-use nsh_motion::{DEFAULT_SEED, Driver, DriverOptions, Error, compile};
+use nsh_motion::{DEFAULT_SEED, Driver, DriverOptions, Error, MotionBlur, compile};
 use serde_json::json;
 
 const WIDTH: f32 = 640.0;
@@ -762,4 +762,88 @@ fn a_composition_without_a_duration_fails_with_its_code() {
         Err(error) => error,
     };
     assert_eq!(error.code(), "ERR_MOTION_COMPOSITION", "{error}");
+}
+
+#[test]
+fn sub_frames_step_after_their_frame_in_increasing_offset() {
+    let mut driver = start("sub-frame.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["frame 0"]);
+    let whole = driver.step_at(1, 0.0).expect("a frame's whole step");
+    assert_eq!(texts(&whole.batches), ["frame 1"]);
+    let half = driver.step_at(1, 0.5).expect("a sub-frame follows its frame's step");
+    assert_eq!(texts(&half.batches), ["frame 1.5"], "the app sees the fractional frame");
+    assert!((half.time - 1.5 / 30.0).abs() < 1e-12, "{}", half.time);
+    assert!(matches!(driver.step_at(1, 0.25), Err(Error::Invalid(_))), "offsets must increase");
+    assert!(matches!(driver.step_at(1, 1.0), Err(Error::Invalid(_))), "offsets stay below 1");
+    assert!(matches!(driver.step_at(2, 0.5), Err(Error::Invalid(_))), "a sub-frame needs its frame's step");
+    assert!(matches!(driver.step(1), Err(Error::FrameOrder { expected: 2, got: 1 })));
+    assert_eq!(step_texts(&mut driver, 2), ["frame 2"]);
+}
+
+#[test]
+fn background_and_motion_blur_are_registered_with_the_composition() {
+    let driver = start("blur-meta.tsx");
+    let compositions = driver.compositions();
+    let blurred = compositions.iter().find(|meta| meta.id == "blurred").expect("registered");
+    assert_eq!(blurred.background, Color::TRANSPARENT);
+    assert_eq!(blurred.motion_blur, Some(MotionBlur { samples: 8, shutter_angle: 180.0 }));
+    let plain = compositions.iter().find(|meta| meta.id == "plain").expect("registered");
+    assert_eq!(plain.background, Color::BLACK, "black unless the composition set one");
+    assert_eq!(plain.motion_blur, None, "motion blur is off unless the composition sets it");
+}
+
+#[test]
+fn a_bad_background_or_motion_blur_fails_with_the_composition_code() {
+    for name in ["bad-background.tsx", "bad-motion-blur.tsx"] {
+        let bundle = compile(&fixture(name)).expect("compiles");
+        let error = match Driver::start(&bundle, Size::new(Points(WIDTH), Points(HEIGHT)), 1.0, ApproxTextEngine) {
+            Ok(mut driver) => driver.select(None).expect_err("the composition is rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), "ERR_MOTION_COMPOSITION", "{name}: {error}");
+    }
+}
+
+#[test]
+fn a_transition_series_overlaps_its_items_by_the_transition_length() {
+    let mut driver = start("transitions-text.tsx");
+    let meta = driver.select(Some("series")).expect("selects");
+    // Ten frames, then ten more entering over it for four, then ten more for four: 30 - 8 frames.
+    assert_eq!(meta.duration_in_frames, 22);
+    // B mounts at frame 6 and A leaves at 10; C mounts at 12 and B leaves at 16.
+    let mounts = [(0, "A"), (6, "B"), (12, "C")];
+    let removes = [10, 16];
+    for frame in 0..22 {
+        let output = driver.step(frame).expect("steps");
+        let expected: Vec<&str> = mounts.iter().filter(|(at, _)| *at == frame).map(|(_, text)| *text).collect();
+        assert_eq!(texts(&output.batches), expected, "frame {frame}");
+        assert_eq!(removals(&output.batches) > 0, removes.contains(&frame), "frame {frame}");
+    }
+}
+
+#[test]
+fn a_transition_longer_than_a_neighbour_fails_the_composition() {
+    let mut driver = start("transition-too-long.tsx");
+    let error = match driver.select(None) {
+        Ok(_) => driver.step(0).expect_err("the series throws"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("longer than a neighbour"), "{error}");
+}
+
+#[test]
+fn a_series_item_counts_its_frame_from_its_own_start() {
+    let mut driver = start("transition-frame.tsx");
+    driver.select(Some("local")).expect("selects");
+    for frame in 0..30u32 {
+        let output = driver.step(frame).expect("steps");
+        let committed = texts(&output.batches);
+        if frame < 10 {
+            assert!(!committed.iter().any(|text| text.starts_with("local ")), "frame {frame}: {committed:?}");
+        } else {
+            let expected = format!("local {}", frame - 10);
+            assert!(committed.contains(&expected), "frame {frame}: {committed:?}");
+        }
+    }
 }

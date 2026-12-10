@@ -30,7 +30,7 @@
 | thread | owns | notes |
 |---|---|---|
 | engine (`nsh-motion-engine`) | `LocalEngine`, `nsh_scene::Scene`, `SkiaTextEngine`, a preload-only `Painter` | Steps frames **in order from 0**, applies batches, ticks the scene at `k / fps`, builds the display list and sends it to the paint queue. Image decodes are checked here before painting. |
-| painters (`nsh-motion-paint-N`) | one `nsh_render::Painter` each | Dequeue lists, paint straight RGBA into a fresh buffer, hand it to the sink. A `Painter` owns Skia objects and is created inside the thread. |
+| painters (`nsh-motion-paint-N`) | one `nsh_render::Painter` each, and one blend accumulator | Dequeue lists, paint straight RGBA into a fresh buffer (or average a frame's sub-frame lists), hand it to the sink. A `Painter` owns Skia objects and is created inside the thread. |
 | pump (`nsh-motion-pump`) | `OrderedWriter` | Writes frames to ffmpeg strictly by output index. A frame whose display-list hash equals the previous painted frame's is not repainted: the pump repeats the previous pixels. |
 | writer (`nsh-media-writer`) | ffmpeg's stdin | Owned by `OrderedWriter`; drains ffmpeg's stderr on its own thread. |
 | caller | the progress callback | Receives an event per stepped frame and per written frame. |
@@ -66,6 +66,24 @@ held frame instead of a paint task. The pump writes the previous frame's pixels 
 index. A 20-frame static clip paints once and writes 20 frames.
 
 Dedupe only applies to video. PNG stills and sequences always paint, because each file must exist.
+
+## Motion blur
+
+With motion blur on, the engine steps each frame `samples` times, at the sub-frame offsets of its shutter, and
+builds one display list per sub-frame. The held-frame key is the blake3 digest of those list hashes in order, so a
+frame repeats only when every sub-frame repeats. A frame whose sub-frames all hash alike is painted from one list,
+as without blur. Otherwise each run of equal consecutive lists is painted once and the painter averages the runs
+(`blend` in `crates/nsh-motion/src/render.rs`): premultiplied, linear-light sums in `u32`, then un-premultiplied and
+encoded with a fixed sRGB table. Each painter owns its accumulator, so memory stays bounded and the output does not
+depend on the painter count.
+
+## Backgrounds and alpha
+
+The list's background is the scene's clear color and is part of the hash. The painter reads back straight RGBA, so
+a transparent background keeps its alpha. Outputs without alpha (JPEG, H.264, HEVC, ProRes 422) composite each frame
+over opaque black, in `nsh_media::flatten_over_black`, before the frame is written. The painter clears to the
+background, so a translucent background is already in the frame with its alpha: compositing over black yields its
+colour once, not twice.
 
 ## Audio
 

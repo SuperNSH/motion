@@ -1,6 +1,7 @@
 //! The `nsh-motion` command line.
 
 use std::{
+    ffi::OsStr,
     io::{IsTerminal, Write},
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
@@ -11,8 +12,8 @@ use std::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsh_media::{Codec, Hardware, probe, resolve_hardware};
 use nsh_motion::{
-    Cancel, Error, FrameRange, FramesJob, Progress, RenderJob, StillJob, compositions, render, render_frames,
-    render_still, scaffold,
+    Cancel, Error, FrameRange, FramesJob, ImageFormat, MotionBlur, Progress, RenderJob, StillJob, compositions, render,
+    render_frames, render_still, scaffold,
 };
 use serde_json::Value;
 
@@ -115,6 +116,12 @@ struct RenderArgs {
     /// Write a blake3 hash of every frame's RGBA to PATH.
     #[arg(long)]
     frame_hashes: Option<PathBuf>,
+    /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    motion_blur: Option<u32>,
+    /// Shutter angle in degrees, above 0 and at most 360; needs --motion-blur.
+    #[arg(long, requires = "motion_blur")]
+    shutter: Option<f64>,
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
@@ -139,6 +146,15 @@ struct StillArgs {
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    /// JPEG quality, 1-100; a .png output ignores it.
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
+    quality: u8,
+    /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    motion_blur: Option<u32>,
+    /// Shutter angle in degrees, above 0 and at most 360; needs --motion-blur.
+    #[arg(long, requires = "motion_blur")]
+    shutter: Option<f64>,
 }
 
 #[derive(Args)]
@@ -163,6 +179,18 @@ struct FramesArgs {
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    /// The image format: png keeps alpha, jpeg composites over opaque black.
+    #[arg(long, value_enum, default_value = "png")]
+    format: FormatArg,
+    /// JPEG quality, 1-100.
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
+    quality: u8,
+    /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    motion_blur: Option<u32>,
+    /// Shutter angle in degrees, above 0 and at most 360; needs --motion-blur.
+    #[arg(long, requires = "motion_blur")]
+    shutter: Option<f64>,
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
@@ -222,6 +250,12 @@ impl From<CodecArg> for Codec {
             CodecArg::Vp9 => Self::Vp9,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum FormatArg {
+    Png,
+    Jpeg,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -322,6 +356,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
     job.scale = args.scale;
     job.props = props;
     job.frame_hashes = args.frame_hashes;
+    job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
     out!(
         "{} - {} frames ({} painted, {} held) in {:.2}s ({:.1} fps)",
@@ -342,6 +377,8 @@ fn run_still(args: StillArgs, cancel: &Cancel) -> Result<(), Error> {
     job.composition = args.composition;
     job.scale = args.scale;
     job.props = parse_props(args.props.as_deref())?;
+    job.format = still_format(&args.output, args.quality);
+    job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     let summary = render_still(&job)?;
     out!(
         "{} - frame {}, {}x{}, in {:.2}s",
@@ -362,8 +399,17 @@ fn run_frames(args: FramesArgs, cancel: &Cancel) -> Result<(), Error> {
     job.concurrency = args.concurrency;
     job.scale = args.scale;
     job.props = parse_props(args.props.as_deref())?;
+    job.format = match args.format {
+        FormatArg::Png => ImageFormat::Png,
+        FormatArg::Jpeg => ImageFormat::Jpeg { quality: args.quality },
+    };
+    job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     let summary = with_progress(&args.quiet, |progress| render_frames(&job, progress))?;
-    out!("{} - {} PNG frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
+    let kind = match args.format {
+        FormatArg::Png => "PNG",
+        FormatArg::Jpeg => "JPEG",
+    };
+    out!("{} - {} {kind} frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
     Ok(())
 }
 
@@ -570,6 +616,22 @@ fn parse_bitrate(text: &str) -> Result<u64, Error> {
         return Err(Error::invalid(format!("bitrate must be positive, got {text:?}")));
     }
     Ok((value * f64::from(scale)) as u64)
+}
+
+/// The motion blur a `--motion-blur` (and optional `--shutter`) names; `None` leaves the composition's setting.
+fn motion_blur(samples: Option<u32>, shutter: Option<f64>) -> Result<Option<MotionBlur>, Error> {
+    match samples {
+        Some(samples) => Ok(Some(MotionBlur::new(samples, shutter.unwrap_or(180.0))?)),
+        None => Ok(None),
+    }
+}
+
+/// The format `still -o` writes: JPEG for a `.jpg` or `.jpeg` output, PNG for anything else.
+fn still_format(output: &Path, quality: u8) -> ImageFormat {
+    match output.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
+        Some("jpg" | "jpeg") => ImageFormat::Jpeg { quality },
+        _ => ImageFormat::Png,
+    }
 }
 
 fn parse_props(text: Option<&str>) -> Result<Option<Value>, Error> {

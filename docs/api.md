@@ -33,7 +33,7 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 
 | export | props | behaviour |
 |---|---|---|
-| `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number` | Registers the composition when it mounts and renders `component` only while the driver has selected this `id`. `defaultProps` are merged under the renderer's props (`nsh-motion render --props`, `Driver::set_props`), which win. `seed` reseeds `Math.random`; the last composition with a seed wins. |
+| `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number`, `background?: string`, `motionBlur?: { samples: number; shutterAngle?: number }` | Registers the composition when it mounts and renders `component` only while the driver has selected this `id`. `defaultProps` are merged under the renderer's props (`nsh-motion render --props`, `Driver::set_props`), which win. `seed` reseeds `Math.random`; the last composition with a seed wins. `background` is what the scene is cleared to (default `"#000000"`; see [backgrounds and alpha](#backgrounds-and-alpha)). `motionBlur` averages sub-frames across the shutter (see [motion blur](#motion-blur)). |
 | `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `name?: string`, `children: JSX \| (frame: () => number) => JSX` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). A function child is called inside the sequence, untracked, with its frame accessor (read `frame()` inside JSX), so `{(frame) => <Text>{`${frame()}`}</Text>}` reads the local frame. |
 | `<AbsoluteFill>` | `style?: ViewStyle` | A view covering the whole composition, for stacking layers. |
 | `<Still>` | `id`, `width`, `height`, `component`, `defaultProps?`, `seed?` | A `<Composition>` of one frame at 30 fps (`durationInFrames={1}`), for a poster or a thumbnail. `nsh-motion still` renders it and `compositions` lists it. |
@@ -60,7 +60,7 @@ function Card() {
 
 | hook | returns |
 |---|---|
-| `useCurrentFrame()` | `() => number`: the frame relative to the nearest `<Sequence>`, else the composition frame. A component inside a sequence gets the rebased frame by calling the hook in its own body; an inline expression in a parent's JSX is the parent's frame. |
+| `useCurrentFrame()` | `() => number`: the frame relative to the nearest `<Sequence>`, else the composition frame. Fractional under motion blur (see [motion blur](#motion-blur)). A component inside a sequence gets the rebased frame by calling the hook in its own body; an inline expression in a parent's JSX is the parent's frame. |
 | `useAnimatedFrame()` | `AnimatedNode`: the same frame as an animated value, local to the nearest `<Sequence>` or `<Loop>`. See [Animated frames](#animated-frames). |
 | `useVideoConfig()` | `{ width, height, fps, durationInFrames }` of the selected composition. |
 
@@ -163,6 +163,70 @@ Types are exported for every prop and option: `CompositionProps`, `StillProps`, 
 `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, and
 `AnimatedNode` (the type of `useAnimatedFrame()`).
 
+## Backgrounds and alpha
+
+`background` is the color the scene is cleared to before anything draws. It takes any CSS color, `"transparent"`
+included. Alpha is kept where the output format can hold it:
+
+| output | alpha |
+|---|---|
+| PNG stills, PNG sequences | kept |
+| `.mov` with `prores4444` | kept (`yuva444p10le`) |
+| `.webm` with `vp9`, transparent or translucent background | kept (`yuva420p`) |
+| JPEG, H.264, HEVC, ProRes 422 | dropped: the frame is composited over opaque black |
+
+The painter clears to the background, so it is already in the frame: a translucent background shows over black at its alpha, once. A bad color fails the composition
+with `ERR_MOTION_COMPOSITION`.
+
+## Motion blur
+
+```tsx
+<Composition motionBlur={{ samples: 8, shutterAngle: 180 }} ... />
+```
+
+Frame `k` is the average of `samples` sub-frames at the times `(k + i / samples * shutterAngle / 360) / fps`, for
+`i` from 0 to `samples - 1`: the shutter opens at the frame. `samples` is an integer from 1 to 64 and
+`shutterAngle` is above 0 and at most 360 (default 180). It is off unless set. `nsh-motion render --motion-blur N
+[--shutter DEG]` overrides the composition's setting, and `still` and `frames` take the same flags.
+
+The average is taken in linear light with premultiplied alpha, using fixed integer tables, so the frames do not
+depend on the painter count.
+
+The app sees the fractional frame. `useCurrentFrame()` returns `k + fraction`, `useAnimatedFrame()` follows it,
+and native animations are evaluated at each sub-frame time. A counter shown as text needs `Math.floor(frame())`,
+or it shows values such as `12.333`. `<Sequence>` ranges apply to the sub-frame times: a sub-frame is inside a
+sequence when its time is inside the sequence's range.
+
+`requestAnimationFrame` callbacks run once per sub-frame, so an animation driven by them advances at the sub-frame
+rate. A render that starts late (`--frames 100-`) still steps frames 0 to 99 with every sub-frame before it paints,
+so its frames equal those of a full render.
+
+## Transitions
+
+`transitionSeries(items)` lays items out as `series()` does, except that an item may enter over the one before it.
+Its `transition` overlaps the two items by the transition's `durationInFrames`. `transitionSeriesDuration(items)`
+returns the total length: the item durations less each overlap.
+
+| `transition.type` | entering item | leaving item |
+|---|---|---|
+| `"fade"` | opacity rises | opacity falls |
+| `"slide"` | moves in from `direction` | moves out the other way |
+| `"wipe"` | revealed from `direction` by a clip box that grows | stays in place |
+| `"zoom"` | scales from 0.5 up to 1 while fading in | scales from 1 up to 1.5 while fading out |
+| a function `(progress, entering) => ViewStyle` | its style | its style |
+
+`direction` is `"left"` (the default), `"right"`, `"top"` or `"bottom"`. `easing` maps progress from 0 to 1. A
+transition may not be longer than either neighbour, and the two transitions on one item may not overlap. The first
+item has no transition. Progress depends only on the frame, so a sub-frame of motion blur gives its own position.
+
+```tsx
+const items = [
+  { durationInFrames: 40, component: () => <Intro /> },
+  { durationInFrames: 40, transition: { type: "slide", durationInFrames: 12, direction: "top" }, component: () => <Body /> },
+];
+<Sequence>{transitionSeries(items)}</Sequence>; // the composition's durationInFrames is transitionSeriesDuration(items)
+```
+
 ## Determinism
 
 - `Math.random` is replaced by a seeded xorshift32 before the bundle runs; `<Composition seed>`
@@ -192,7 +256,9 @@ let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progre
 ```
 
 - `RenderJob`: `entry`, `composition`, `output`, `codec`, `crf`, `bitrate`, `hardware`, `frames`,
-  `concurrency`, `scale`, `props`, `frame_hashes`.
+  `concurrency`, `scale`, `props`, `frame_hashes`, `motion_blur` (`None` uses the composition's setting).
+- `ImageFormat` (`Png` or `Jpeg { quality }`) on `StillJob::format` and `FramesJob::format`; `MotionBlur` (`samples`,
+  `shutter_angle`) with `MotionBlur::new` for the bounds.
 - `RenderSummary`: `frames`, `painted`, `deduped`, `elapsed`, `fps`, `output`.
 - `StillJob` / `render_still`, `FramesJob` / `render_frames`, `compositions`.
 - `Driver` and `compile` are the lower-level pieces: one `LocalEngine` on a manual clock, stepped

@@ -445,3 +445,74 @@ fn an_out_of_range_concurrency_is_rejected() {
         assert!(stderr.contains("concurrency"), "{value}: {stderr}");
     }
 }
+
+#[test]
+fn frames_jpeg_prints_the_jpeg_format_and_writes_jpg_files() {
+    let dir = scratch("frames-jpeg");
+    let entry = write_composition(dir.path(), 320, 180);
+    let out = dir.path().join("frames");
+    let output = run(Command::new(binary())
+        .arg("frames")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&out)
+        .args(["--format", "jpeg", "--frames", "0-1", "--quiet"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("2 JPEG frames"), "{stdout}");
+    assert!(out.join("frame-00000.jpg").is_file() && out.join("frame-00001.jpg").is_file());
+    assert!(!out.join("frame-00000.png").exists());
+}
+
+#[test]
+fn shutter_without_motion_blur_is_a_usage_error() {
+    let dir = scratch("usage-shutter");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.mp4"))
+        .args(["--shutter", "90"]));
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--motion-blur"));
+}
+
+#[test]
+fn motion_blur_above_64_samples_is_a_usage_error() {
+    let dir = scratch("usage-blur");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.mp4"))
+        .args(["--motion-blur", "65"]));
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("1..=64"));
+}
+
+#[test]
+fn a_jpeg_quality_of_zero_is_a_usage_error() {
+    let dir = scratch("usage-quality");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary()).arg("frames").arg(&entry).arg("-o").arg(dir.path().join("frames")).args([
+        "--format",
+        "jpeg",
+        "--quality",
+        "0",
+    ]));
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("1..=100"));
+}
+
+#[test]
+fn still_writes_a_jpeg_for_an_upper_case_jpg_extension() {
+    let dir = scratch("still-upper");
+    let entry = write_composition(dir.path(), 320, 180);
+    let out = dir.path().join("poster.JPG");
+    let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&out));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let bytes = std::fs::read(&out).expect("the still");
+    assert_eq!(&bytes[..2], &[0xff, 0xd8], "a JPEG starts with its SOI marker");
+}
