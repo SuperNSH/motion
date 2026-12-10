@@ -1304,6 +1304,7 @@ fn an_fps_override_renders_the_same_frames_at_the_new_rate() {
 }
 
 /// The first frame of a HEVC with alpha file as RGBA: the alpha layer is decoded and the colour uses BT.709.
+#[cfg(target_os = "macos")]
 fn decode_hevc_alpha_frame(path: &Path) -> Vec<u8> {
     let output = Command::new(ffmpeg_binary())
         .args(["-v", "error", "-i"])
@@ -1317,6 +1318,7 @@ fn decode_hevc_alpha_frame(path: &Path) -> Vec<u8> {
 
 /// Why HEVC with alpha cannot be checked with `backend` here, or `None`. ffmpeg 8 and later decode the alpha
 /// layer, and the ffmpeg backend needs its hevc_videotoolbox encoder.
+#[cfg(target_os = "macos")]
 fn hevc_alpha_gap(backend: Backend) -> Option<String> {
     let listing = |args: &[&str]| -> String {
         Command::new(ffmpeg_binary())

@@ -83,7 +83,7 @@ jobs:
             $path = Join-Path $env:SystemRoot "System32\$dll"
             if (Test-Path $path) { "$dll present" } else { "$dll MISSING" }
           }
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
       - name: Test
         # Shader tests fail, not skip, without a GPU adapter: macOS has one, Linux has lavapipe.
         env:

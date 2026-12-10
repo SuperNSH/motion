@@ -314,14 +314,9 @@ fn unreadable_audio_is_a_typed_error() {
 fn codecs_the_platform_cannot_take_are_refused_before_a_file_is_made() {
     watchdog(|| {
         let dir = tempfile::tempdir().unwrap();
-        // The codecs each platform's native encoder takes, beyond `platform_codecs` (ProRes on macOS).
-        let takes = |codec: Codec| match codec {
-            Codec::Vp9 => cfg!(target_os = "linux"),
-            Codec::ProRes422 => cfg!(target_os = "macos"),
-            _ => true,
-        };
-        let refused: Vec<Codec> = [Codec::Vp9, Codec::ProRes422].into_iter().filter(|codec| !takes(*codec)).collect();
-        for codec in refused {
+        // The codecs one platform's native encoder alone takes, and whether this is that platform.
+        let codecs = [(Codec::Vp9, cfg!(target_os = "linux")), (Codec::ProRes422, cfg!(target_os = "macos"))];
+        for codec in codecs.into_iter().filter(|(_, takes)| !takes).map(|(codec, _)| codec) {
             let output = dir.path().join(format!("refused.{}", extension(codec)));
             let size = FrameSize::new(320, 180);
             match Encoder::spawn(native_config(&output, size, Fps::new(30, 1), 30, codec)) {
