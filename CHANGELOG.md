@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: WGSL shaders in compositions. `<Shader>`, `<ShaderEffect>`, `<ShaderTransition>`, `<ScreenEffect>` and
+  `<ScreenTransition>` render offscreen on the GPU (wgpu), with `nsh.time`, `nsh.progress`, uniforms, sampled children,
+  backdrops and transitions between pictures. A composition with a shader needs a GPU adapter (`ERR_RENDER_SHADER`
+  otherwise). `NavShader` (page and dialog transitions) is not drawn.
 - `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,
   ProRes 4444 and VP9 (WebM with a transparent or translucent background).
 - `nsh-motion`: JPEG stills (`still -o out.jpg`) and `frames --format jpeg`, with `--quality` 1-100 (default 90). JPEG and the

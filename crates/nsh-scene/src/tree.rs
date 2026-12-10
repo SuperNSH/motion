@@ -10,6 +10,7 @@ use nsh_core::{
     animation::{AnimValues, AnimationValue, Animator, Finished},
     canvas::Drawing,
     geometry::{Corners, DefiniteLength, REM_SIZE},
+    shader::ShaderRole,
     shape::{self, Segment},
     transition::{self, Extra, Live},
 };
@@ -17,8 +18,10 @@ use nsh_core::{
 use crate::display::{
     AxisOffset, AxisPosition, BorderStroke, BorderStyle as DisplayBorderStyle, CanvasItem, CanvasValue, ClipSegment,
     ClipShape, ConicGradient, DisplayItem, DisplayList, GradientStop, ImageFit, ImageItem, LayerBlend, LayerFilter,
-    LinearGradient, Matrix, Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba, Shadow, Size as DSize, TextItem,
+    LinearGradient, Matrix, Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba, ShaderItem, Shadow,
+    Size as DSize, TextItem,
 };
+use crate::shader::ShaderNode;
 
 /// Counters a [`Scene`] keeps for debugging: how much it applied and what it left out.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -70,6 +73,10 @@ pub struct Scene {
     canvas_values: HashMap<u32, Vec<CanvasValue>>,
     rtl: bool,
     stats: SceneStats,
+    /// The node of the screen effect or transition that draws over the whole surface.
+    screen: Option<u32>,
+    /// The scene time of the last tick, in seconds.
+    now: f64,
 }
 
 struct Node {
@@ -81,6 +88,7 @@ struct Node {
     text: Option<TextRecord>,
     image: Option<ImageRecord>,
     canvas: Option<Arc<Drawing>>,
+    shader: Option<Box<ShaderNode>>,
 }
 
 #[derive(Clone)]
@@ -109,6 +117,7 @@ impl Default for Node {
             text: None,
             image: None,
             canvas: None,
+            shader: None,
         }
     }
 }
@@ -132,6 +141,8 @@ impl Scene {
             canvas_values: HashMap::new(),
             rtl: false,
             stats: SceneStats::default(),
+            screen: None,
+            now: 0.0,
         }
     }
 
@@ -179,6 +190,12 @@ impl Scene {
     /// Each node's style transition and keyframe animation is stepped through its
     /// [`Live`], which takes milliseconds, at `seconds * 1000`; then the animation graph ticks.
     pub fn tick(&mut self, seconds: f64) -> Vec<Finished> {
+        self.now = seconds;
+        for node in self.nodes.values_mut() {
+            if let Some(shader) = node.shader.as_deref_mut() {
+                shader.tick(seconds);
+            }
+        }
         let now = seconds * 1000.0;
         for node in self.nodes.values_mut() {
             let Some(live) = node.live.as_mut() else {
@@ -240,6 +257,7 @@ impl Scene {
     ///
     /// Evaluates every animation binding first, so the list reflects the last [`Scene::tick`].
     pub fn display_list(&mut self) -> DisplayList {
+        let mut shader_writes = Vec::new();
         {
             let Scene { nodes, animated, animator, canvas_values, .. } = self;
             animator.write(
@@ -249,15 +267,63 @@ impl Scene {
                     if let Some(drawing) = nodes.get(&id).and_then(|node| node.canvas.as_ref()) {
                         canvas_values.insert(id, canvas_slot_values(drawing.slots.len(), canvas));
                     }
+                    if !canvas.is_empty() && nodes.get(&id).is_some_and(|node| node.shader.is_some()) {
+                        shader_writes.push((id, canvas.to_vec()));
+                    }
                 },
             );
         }
+        for (id, writes) in shader_writes {
+            if let Some(shader) = self.nodes.get_mut(&id).and_then(|node| node.shader.as_deref_mut()) {
+                shader.write(&writes);
+            }
+        }
         let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
         let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::from_color(self.background));
-        for root in &self.roots {
-            self.paint_node(*root, &mut list);
+        match self.screen_item() {
+            Some(item) => {
+                list.push(DisplayItem::SaveLayerShader { item });
+                self.paint_roots(&mut list);
+                list.push(DisplayItem::RestoreLayer);
+            }
+            None => self.paint_roots(&mut list),
         }
         list
+    }
+
+    /// The roots, in paint order.
+    fn paint_roots(&self, list: &mut DisplayList) {
+        for root in &self.roots {
+            self.paint_node(*root, list);
+        }
+    }
+
+    /// The screen layer at this frame: the whole surface is its input, and it draws over all of it.
+    fn screen_item(&self) -> Option<ShaderItem> {
+        let node = self.nodes.get(&self.screen?)?;
+        // Points: the surface's size in the layout, as the box of a screen layer.
+        let size = DSize::new(self.viewport.width.0, self.viewport.height.0);
+        node.shader.as_deref()?.item(self.now, size, self.pixel_ratio)
+    }
+
+    /// The whole screen as a list, the picture a screen transition takes before its change.
+    fn record_screen(&self) -> Arc<DisplayList> {
+        let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
+        let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::TRANSPARENT);
+        self.paint_roots(&mut list);
+        Arc::new(list)
+    }
+
+    /// A node's children as a list in the node's own space: the picture a transition takes before its change.
+    fn record_children(&self, id: u32) -> Arc<DisplayList> {
+        let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
+        let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::TRANSPARENT);
+        if let Some(node) = self.nodes.get(&id) {
+            for child in &node.children {
+                self.paint_node(*child, &mut list);
+            }
+        }
+        Arc::new(list)
     }
 
     fn apply_item(&mut self, item: &MountItem) {
@@ -337,6 +403,35 @@ impl Scene {
                 };
                 node.canvas = Some(Arc::clone(drawing));
             }
+            MountItem::Shader { id, layer } => {
+                let Some(node) = self.nodes.get_mut(id) else {
+                    self.drop_item(item);
+                    return;
+                };
+                node.shader.get_or_insert_with(Default::default).set_layer(layer.clone());
+                let screen =
+                    layer.as_ref().is_some_and(|l| matches!(l.role, ShaderRole::Screen | ShaderRole::ScreenTransition));
+                if screen {
+                    self.screen = Some(*id);
+                } else if self.screen == Some(*id) {
+                    self.screen = None;
+                }
+            }
+            MountItem::ShaderTransition { id, duration } => {
+                let role = self.nodes.get(id).and_then(|node| node.shader.as_deref()).and_then(ShaderNode::role);
+                let Some(role) = role else {
+                    self.drop_item(item);
+                    return;
+                };
+                let from = match role {
+                    ShaderRole::ScreenTransition => self.record_screen(),
+                    _ => self.record_children(*id),
+                };
+                if let Some(node) = self.nodes.get_mut(id) {
+                    let shader = node.shader.get_or_insert_with(Default::default);
+                    shader.queue_transition(from, duration.as_secs_f64());
+                }
+            }
             other => self.drop_item(other),
         }
     }
@@ -395,6 +490,9 @@ impl Scene {
     }
 
     fn delete(&mut self, id: u32) {
+        if self.screen == Some(id) {
+            self.screen = None;
+        }
         self.detach(id);
         if let Some(node) = self.nodes.remove(&id) {
             self.stats.deleted += 1;
@@ -447,6 +545,7 @@ impl Scene {
                 !e.box_shadows.is_empty() || !e.background_images.is_empty() || !e.backdrop_filters.is_empty()
             });
         if !draws_box
+            && !node.shader.as_deref().is_some_and(ShaderNode::draws)
             && node.text.is_none()
             && node.image.is_none()
             && node.canvas.is_none()
@@ -511,6 +610,16 @@ impl Scene {
         }
 
         self.paint_box(node, anim, rect, radii, pr, list);
+        let shader = node
+            .shader
+            .as_deref()
+            .and_then(|s| s.item(self.now, DSize::new(node.frame.size.width.0, node.frame.size.height.0), pr));
+        let mut layer = None;
+        match shader {
+            Some(item) if item.role == ShaderRole::Fill => list.push(DisplayItem::ShaderFill { item, radii }),
+            Some(item) if matches!(item.role, ShaderRole::Effect | ShaderRole::Transition) => layer = Some(item),
+            _ => {}
+        }
         let outline = outline_item(&node.style, rect, radii, pr);
         // With an outline or masks, the overflow clip closes before them, so they are not cut by it.
         let scoped = node.style.overflow_hidden && (outline.is_some() || !masks.is_empty());
@@ -560,8 +669,15 @@ impl Scene {
                 rtl: self.rtl,
             }));
         }
+        let layered = layer.is_some();
+        if let Some(item) = layer {
+            list.push(DisplayItem::SaveLayerShader { item });
+        }
         for child in &node.children {
             self.paint_node(*child, list);
+        }
+        if layered {
+            list.push(DisplayItem::RestoreLayer);
         }
         if scoped {
             list.push(DisplayItem::Restore);

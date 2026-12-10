@@ -32,13 +32,17 @@
 //!   children, clipped to its box. Its animated slots are read from the animator when the list is
 //!   built, so the list holds their values. An SVG image is a vector drawing too: text and `<image>`
 //!   elements inside it are not drawn, and its `currentColor` is black.
+//! - `Shader` (a fill, an effect, a screen layer) and `ShaderTransition`: the shader's program, its
+//!   clock (`nsh.time`, kept while paused) and its animated uniforms, which the animator writes; a
+//!   transition keeps the picture of its children (the whole surface, for a screen) from before its
+//!   change. The painter draws them: [`DisplayItem::ShaderFill`], [`DisplayItem::SaveLayerShader`].
 //! - `LayoutDirection`: the surface's right-to-left flag.
 //!
 //! Items naming a node the scene does not know are ignored. Everything else is ignored and counted
 //! in [`SceneStats::ignored`] (by variant name): `TreeOrder`, `TrackStates`, `ProjectStates`,
 //! `Overflow`, `Events`, `ScrollConfig`, `ScrollContent`, `ScrollBy`, `Appearance`, `Keymap`,
-//! `StickyCells`, `ScrollBehavior`, `Refreshing`, `Shader`, `GpuView`,
-//! `ShaderTransition`, `NavShader`, `ShaderInput`, `AnimationBindings` and `Animation` (both still
+//! `StickyCells`, `ScrollBehavior`, `Refreshing`, `GpuView`,
+//! `NavShader`, `ShaderInput`, `AnimationBindings` and `Animation` (both still
 //! reach the animator), `Gestures`, `ViewProps`, `AccessibilityLabel`, `LayoutAnimation`,
 //! `Input`, `InputValue`, `InputContent`, `ScreenConfig`, `NativeProps`, `ModalConfig`,
 //! `Component`, `ComponentPropSlots`, `ComponentProps`, `Command`.
@@ -61,6 +65,7 @@
 //! makes no layer, so its children blend through it.
 
 pub mod display;
+mod shader;
 mod tree;
 
 pub use display::{DisplayItem, DisplayList};

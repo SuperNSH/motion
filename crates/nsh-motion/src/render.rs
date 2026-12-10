@@ -789,6 +789,8 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
 
     let (work_sender, work) = mpsc::sync_channel::<Task>(concurrency * 2);
     let work = Arc::new(Mutex::new(work));
+    // One GPU per job: its device opens with the first shader frame, and no other job shares it.
+    let gpu = nsh_render::Gpu::lazy();
     let asset_root = bundle.asset_root().to_path_buf();
     let mut painters = Vec::with_capacity(concurrency);
     for index in 0..concurrency {
@@ -797,11 +799,12 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         let events = events.clone();
         let root = asset_root.clone();
         let painter_fonts = fonts.clone();
+        let painter_gpu = gpu.clone();
         let failures = failures.clone();
         let handle = thread::Builder::new()
             .name(format!("nsh-motion-paint-{index}"))
             .spawn(move || {
-                if let Err(error) = paint(sink, work, events, root, painter_fonts) {
+                if let Err(error) = paint(sink, work, events, root, painter_fonts, painter_gpu) {
                     record_failure(&failures, error);
                 }
             })
@@ -929,11 +932,13 @@ fn paint(
     events: Sender<Event>,
     asset_root: PathBuf,
     fonts: Arc<FontRegistry>,
+    gpu: Arc<nsh_render::Gpu>,
 ) -> Result<(), Error> {
     let mut painter = Painter::new();
     painter.set_asset_root(Some(asset_root));
     let mut blur = BlurBuffers::default();
     painter.set_font_registry(fonts);
+    painter.set_gpu(gpu);
     loop {
         let task = {
             let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1444,7 +1449,14 @@ mod tests {
         drop(work);
         let (events, _received) = mpsc::channel();
         let fonts = Arc::new(FontRegistry::new(false));
-        let result = paint(Sink::Pump(pump), Arc::new(Mutex::new(tasks)), events, PathBuf::new(), fonts);
+        let result = paint(
+            Sink::Pump(pump),
+            Arc::new(Mutex::new(tasks)),
+            events,
+            PathBuf::new(),
+            fonts,
+            nsh_render::Gpu::lazy(),
+        );
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
 

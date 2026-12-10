@@ -36,13 +36,14 @@
 use std::sync::Arc;
 
 use nsh_core::canvas as cv;
+use nsh_core::shader::{Shader, ShaderRole};
 use nsh_core::{
     AttributedText, BlendMode, Color, DecorationStyle, EllipsizeMode, FontSmoothing, ResolvedTextStyle, TextAlign,
     TextDecoration, TextLayout, TextShadow, TextTransform,
 };
 
 /// The version byte of the canonical hash encoding; bump it when the encoding changes.
-const HASH_VERSION: u32 = 5;
+const HASH_VERSION: u32 = 6;
 
 /// A straight (non-premultiplied) 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -636,6 +637,32 @@ pub struct CanvasItem {
     pub rtl: bool,
 }
 
+/// A shader a painter draws: the program and its uniform words, the box, the clock and what the
+/// layer gives at this frame. Lengths are in points; the painter scales them by `scale`.
+#[derive(Clone, Debug)]
+pub struct ShaderItem {
+    /// The program.
+    pub shader: Shader,
+    /// The uniform words (`struct Uniforms`), with the animated slots' values written in.
+    pub words: Arc<[u32]>,
+    /// The box's size in points.
+    pub size: Size,
+    /// Device pixels per point.
+    pub scale: f32,
+    /// `nsh.time`: seconds the clock has run (stopped while paused).
+    pub time_s: f32,
+    /// `nsh.progress`: a transition's elapsed share, or the layer's own (an animated value may move it).
+    pub progress: f32,
+    /// How far beyond the box the program draws and its pictures reach, in points.
+    pub overflow: f32,
+    /// The share of the device pixels per point the frame is rendered at (a fill's `renderScale`).
+    pub render_scale: f32,
+    /// What it draws.
+    pub role: ShaderRole,
+    /// A transition's picture before the change: the children as they were, or the whole screen.
+    pub from: Option<Arc<DisplayList>>,
+}
+
 /// One painter instruction. Coordinates are device pixels in the current space.
 #[derive(Clone, Debug)]
 pub enum DisplayItem {
@@ -731,6 +758,22 @@ pub enum DisplayItem {
     },
     /// Draw a canvas's recorded drawing, clipped to its box.
     Canvas(CanvasItem),
+    /// Draw a fill's shader over the box at the origin of the current space, clipped to its rounded
+    /// corners.
+    ShaderFill {
+        /// The program and its clock.
+        item: ShaderItem,
+        /// The box's corner radii in device pixels.
+        radii: Radii,
+    },
+    /// Push a layer for a shader's input: the items up to the matching `RestoreLayer` draw into it,
+    /// and the shader's frame replaces what they drew. Pair with `RestoreLayer`.
+    SaveLayerShader {
+        /// The program; its box is the layer's, and its overflow beyond it.
+        item: ShaderItem,
+    },
+    /// Ends a `SaveLayerShader` layer.
+    RestoreLayer,
 }
 
 /// One frame's worth of drawing.
@@ -829,6 +872,10 @@ impl HashWriter {
     }
 
     fn u32(&mut self, v: u32) {
+        self.0.update(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
         self.0.update(&v.to_le_bytes());
     }
 
@@ -1017,6 +1064,16 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             hash_clip_shape(h, shape);
             hash_paint(h, paint);
         }
+        DisplayItem::ShaderFill { item, radii } => {
+            h.u8(20);
+            hash_shader(h, item);
+            h.radii(*radii);
+        }
+        DisplayItem::SaveLayerShader { item } => {
+            h.u8(21);
+            hash_shader(h, item);
+        }
+        DisplayItem::RestoreLayer => h.u8(22),
         DisplayItem::Canvas(canvas) => {
             h.u8(19);
             h.bool(canvas.rtl);
@@ -1042,6 +1099,42 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
 
 /// Hashes what a canvas draws. Its `view_paints` and `nodes` are left out: the core resolves the
 /// first before it mounts a drawing, and the painter never reads the second.
+/// What a shader frame draws with. The clock is hashed only by a program that reads `nsh.time`, so the
+/// held frames of a still program repeat.
+fn hash_shader(h: &mut HashWriter, item: &ShaderItem) {
+    h.u64(item.shader.hash());
+    h.u32(item.words.len() as u32);
+    for word in item.words.iter() {
+        h.u32(*word);
+    }
+    h.size(item.size);
+    h.f32(item.scale);
+    let animated = item.shader.animated();
+    h.bool(animated);
+    if animated {
+        h.f32(item.time_s);
+    }
+    h.f32(item.progress);
+    h.f32(item.overflow);
+    h.f32(item.render_scale);
+    h.u8(match item.role {
+        ShaderRole::Fill => 0,
+        ShaderRole::Effect => 1,
+        ShaderRole::Transition => 2,
+        ShaderRole::Screen => 3,
+        ShaderRole::ScreenTransition => 4,
+        // A role nsh-core adds later hashes as this one until it gets a tag here.
+        _ => 0xff,
+    });
+    match &item.from {
+        Some(from) => {
+            h.bool(true);
+            h.bytes(&from.hash());
+        }
+        None => h.bool(false),
+    }
+}
+
 fn hash_drawing(h: &mut HashWriter, drawing: &cv::Drawing) {
     h.u32(drawing.ops.len() as u32);
     for op in &drawing.ops {

@@ -235,6 +235,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         config.environment.pixel_ratio = pixel_ratio;
         config.environment.color_scheme = ColorScheme::Light;
         config.environment.reduce_motion = false;
+        // Shader views draw on the GPU when this machine has one; without one a frame with a shader fails.
+        config.environment.shaders = true;
         let mut pinned = EnvironmentPins::default();
         pinned.locale = Some(Locale::EN_US);
         pinned.time_zone = Some(TimeZone::UTC);

@@ -7,7 +7,7 @@
 
 use std::{collections::HashMap, f32::consts::FRAC_PI_2, path::Path, path::PathBuf, sync::Arc};
 
-use nsh_core::TextAlign;
+use nsh_core::{TextAlign, shader::ShaderInput};
 use nsh_scene::{
     DisplayItem, DisplayList,
     display::{
@@ -22,7 +22,7 @@ use skia_safe::{
     canvas::SaveLayerRec,
     color_filters,
     gradient::{Colors as GradientColors, Gradient, Interpolation, shaders},
-    image_filters,
+    image_filters, images,
     surfaces::raster_n32_premul,
     textlayout::{Paragraph, RectHeightStyle, RectWidthStyle},
 };
@@ -31,6 +31,7 @@ use crate::{
     RenderError,
     canvas::{self, SvgImage},
     fonts::{FontRegistry, FontSet},
+    gpu::{Gpu, NO_ADAPTER, Picture, picture_size},
     hash::Fnv,
     text::{ParagraphSpec, SkiaTextLayout, paragraph_from_spec},
 };
@@ -53,6 +54,7 @@ pub struct Painter {
     pixel_ratio: f32,
     asset_root: Option<PathBuf>,
     skipped: usize,
+    gpu: Option<Arc<Gpu>>,
 }
 
 impl Default for Painter {
@@ -77,6 +79,7 @@ impl Painter {
             pixel_ratio: 1.0,
             asset_root: None,
             skipped: 0,
+            gpu: None,
         }
     }
 
@@ -96,6 +99,11 @@ impl Painter {
             self.failed_images.clear();
         }
         self.asset_root = root;
+    }
+
+    /// The GPU shader programs draw on. Without one, a list with a shader fails to paint.
+    pub fn set_gpu(&mut self, gpu: Arc<Gpu>) {
+        self.gpu = Some(gpu);
     }
 
     /// How many items this painter had to skip: undecodable images and degenerate gradients with no
@@ -157,14 +165,15 @@ impl Painter {
                     .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?
             }
         };
-        {
+        let drawn = {
             let canvas = surface.canvas();
             canvas.clear(Color4f::from(rgba_color(list.background())));
-            self.draw_items(canvas, list.items());
-        }
+            self.draw_items(canvas, list.items())
+        };
         let info = ImageInfo::new((width, height), ColorType::RGBA8888, AlphaType::Unpremul, None);
         let read = surface.read_pixels(&info, out, (width * 4) as usize, (0, 0));
         self.surface = Some(surface);
+        drawn?;
         if !read {
             return Err(RenderError::Readback { width: width as u32, height: height as u32 });
         }
@@ -197,9 +206,18 @@ impl Painter {
         canvas.draw_path(&shape_path(shape), &paint);
     }
 
-    fn draw_items(&mut self, canvas: &Canvas, items: &[DisplayItem]) {
-        for item in items {
+    fn draw_items(&mut self, canvas: &Canvas, items: &[DisplayItem]) -> Result<(), RenderError> {
+        let mut rest = items;
+        while let Some((item, after)) = rest.split_first() {
+            rest = after;
             match item {
+                DisplayItem::SaveLayerShader { item } => {
+                    let end = layer_end(after).ok_or_else(|| RenderError::shader("a shader layer is never closed"))?;
+                    self.draw_shader_layer(canvas, item, &after[..end])?;
+                    rest = &after[end + 1..];
+                }
+                DisplayItem::ShaderFill { item, radii } => self.draw_shader_fill(canvas, item, *radii)?,
+                DisplayItem::RestoreLayer => return Err(RenderError::shader("a RestoreLayer closes no shader layer")),
                 DisplayItem::Save => {
                     canvas.save();
                 }
@@ -272,6 +290,136 @@ impl Painter {
                 DisplayItem::Canvas(canvas_item) => canvas::draw_canvas(self, canvas, canvas_item),
             }
         }
+        Ok(())
+    }
+
+    /// Draws a fill's program over its box, clipped to the box's rounded corners. A collapsed box draws nothing.
+    fn draw_shader_fill(
+        &mut self,
+        canvas: &Canvas,
+        item: &scene::ShaderItem,
+        radii: scene::Radii,
+    ) -> Result<(), RenderError> {
+        let (width, height) = picture_size(item);
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let backdrop = match item.shader.inputs().contains(ShaderInput::Backdrop) {
+            true => Some(self.snapshot(canvas, item, width, height)?),
+            false => None,
+        };
+        let frame = self.frame_of(item, None, None, backdrop.as_ref())?;
+        canvas.save();
+        clip_rrect(
+            canvas,
+            SceneRect::new(0.0, 0.0, item.size.width * item.scale, item.size.height * item.scale),
+            radii,
+        );
+        let drawn = draw_frame(canvas, &frame, item);
+        canvas.restore();
+        drawn
+    }
+
+    /// Draws the items up to a shader layer's `RestoreLayer` into a picture, and the shader's frame over
+    /// them in place of them. A collapsed layer draws its items as they are.
+    fn draw_shader_layer(
+        &mut self,
+        canvas: &Canvas,
+        item: &scene::ShaderItem,
+        content: &[DisplayItem],
+    ) -> Result<(), RenderError> {
+        let (width, height) = picture_size(item);
+        if width == 0 || height == 0 {
+            return self.draw_items(canvas, content);
+        }
+        let offset = item.overflow * item.scale;
+        let picture = self.picture(content, width, height, offset)?;
+        let from = match &item.from {
+            Some(list) => Some(self.picture(list.items(), width, height, offset)?),
+            None => None,
+        };
+        let backdrop = match item.shader.inputs().contains(ShaderInput::Backdrop) {
+            true => Some(self.snapshot(canvas, item, width, height)?),
+            false => None,
+        };
+        let frame = self.frame_of(item, Some(&picture), from.as_ref(), backdrop.as_ref())?;
+        draw_frame(canvas, &frame, item)
+    }
+
+    /// The frame of `item`'s program with the pictures it reads: `content` is its children (an effect's,
+    /// a transition's `sample_to`), `from` the transition's picture before, `backdrop` what is behind it.
+    fn frame_of(
+        &self,
+        item: &scene::ShaderItem,
+        content: Option<&Picture>,
+        from: Option<&Picture>,
+        backdrop: Option<&Picture>,
+    ) -> Result<Picture, RenderError> {
+        let gpu = self.gpu.as_ref().ok_or_else(|| RenderError::shader(NO_ADAPTER))?;
+        let mut inputs: Vec<(ShaderInput, &Picture)> = Vec::new();
+        for input in item.shader.inputs().iter() {
+            let picture = match input {
+                ShaderInput::Content | ShaderInput::To => content,
+                ShaderInput::From => from,
+                ShaderInput::Backdrop => backdrop,
+                _ => None,
+            };
+            if let Some(picture) = picture {
+                inputs.push((input, picture));
+            }
+        }
+        gpu.run(item, &inputs).map_err(RenderError::shader)
+    }
+
+    /// Paints `items` into a transparent picture of `width` × `height` pixels, their origin `offset` pixels in.
+    fn picture(&mut self, items: &[DisplayItem], width: u32, height: u32, offset: f32) -> Result<Picture, RenderError> {
+        let (w, h) = (width as i32, height as i32);
+        let mut surface = raster_n32_premul((w, h)).ok_or(RenderError::Surface { width, height })?;
+        let drawn = {
+            let canvas = surface.canvas();
+            canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+            canvas.translate((offset, offset));
+            self.draw_items(canvas, items)
+        };
+        drawn?;
+        let info = ImageInfo::new((w, h), ColorType::RGBA8888, AlphaType::Premul, None);
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        if !surface.read_pixels(&info, &mut pixels, width as usize * 4, (0, 0)) {
+            return Err(RenderError::Readback { width, height });
+        }
+        Ok(Picture { width, height, pixels })
+    }
+
+    /// What the canvas holds where a picture of `item`'s box and overflow goes, read before the box draws.
+    /// Only the surface's own pixels: what an enclosing layer still holds is not in them. A transformed
+    /// canvas reads the axis-aligned rectangle its box's corner maps to.
+    fn snapshot(
+        &self,
+        canvas: &Canvas,
+        item: &scene::ShaderItem,
+        width: u32,
+        height: u32,
+    ) -> Result<Picture, RenderError> {
+        let offset = item.overflow * item.scale;
+        let corner = canvas.local_to_device_as_3x3().map_point((-offset, -offset));
+        let (x0, y0) = (corner.x.round() as i32, corner.y.round() as i32);
+        let base = canvas.base_layer_size();
+        let (left, top) = (x0.max(0), y0.max(0));
+        let (right, bottom) = ((x0 + width as i32).min(base.width), (y0 + height as i32).min(base.height));
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        if right > left && bottom > top {
+            let (w, h) = ((right - left) as usize, (bottom - top) as usize);
+            let mut part = vec![0u8; w * h * 4];
+            let info = ImageInfo::new((w as i32, h as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+            if !canvas.read_pixels(&info, &mut part, w * 4, (left, top)) {
+                return Err(RenderError::Readback { width: w as u32, height: h as u32 });
+            }
+            for row in 0..h {
+                let to = (top - y0 + row as i32) as usize * width as usize * 4 + (left - x0) as usize * 4;
+                pixels[to..to + w * 4].copy_from_slice(&part[row * w * 4..(row + 1) * w * 4]);
+            }
+        }
+        Ok(Picture { width, height, pixels })
     }
 
     fn draw_text(&mut self, canvas: &Canvas, item: &TextItem) {
@@ -869,6 +1017,53 @@ fn along(from: scene::Point, to: scene::Point, t: f32) -> scene::Point {
 
 /// The image filter that applies `filters` in order, each to the result of the one before; `None`
 /// when they change nothing. Blurs take `tile` at their edges (`None`: transparent, Skia's default).
+/// Where the `RestoreLayer` that closes a shader layer starts in `items` (the layer's own items come before it).
+fn layer_end(items: &[DisplayItem]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            DisplayItem::Save
+            | DisplayItem::SaveLayerAlpha { .. }
+            | DisplayItem::SaveLayerFilter { .. }
+            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::BackdropFilter { .. }
+            | DisplayItem::SaveLayerShader { .. } => depth += 1,
+            DisplayItem::Restore => depth = depth.checked_sub(1)?,
+            DisplayItem::RestoreLayer => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Draws a shader's frame over its box and overflow at the origin of the current space, as the picture's
+/// pixels are premultiplied.
+fn draw_frame(canvas: &Canvas, frame: &Picture, item: &scene::ShaderItem) -> Result<(), RenderError> {
+    let info = ImageInfo::new((frame.width as i32, frame.height as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+    let image = images::raster_from_data(&info, Data::new_copy(&frame.pixels), frame.width as usize * 4)
+        .ok_or_else(|| RenderError::shader("the GPU's frame does not wrap as an image"))?;
+    let overflow = item.overflow * item.scale;
+    let dst = sk_rect(SceneRect::new(
+        -overflow,
+        -overflow,
+        (item.size.width + 2.0 * item.overflow) * item.scale,
+        (item.size.height + 2.0 * item.overflow) * item.scale,
+    ));
+    canvas.draw_image_rect_with_sampling_options(
+        &image,
+        None,
+        dst,
+        SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+        &SkPaint::default(),
+    );
+    Ok(())
+}
+
 fn filter_chain(filters: &[LayerFilter], tile: Option<TileMode>) -> Option<skia_safe::ImageFilter> {
     let mut image: Option<skia_safe::ImageFilter> = None;
     for filter in filters {

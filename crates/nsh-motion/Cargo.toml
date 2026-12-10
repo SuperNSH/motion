@@ -22,7 +22,7 @@ ctrlc = { workspace = true }
 nsh-base = { workspace = true }
 nsh-bundler = { workspace = true }
 nsh-core = { workspace = true }
-nsh-engine = { workspace = true }
+nsh-engine = { workspace = true, features = ["shader"] }
 nsh-js = { workspace = true }
 nsh-media = { path = "../nsh-media" }
 nsh-render = { path = "../nsh-render" }

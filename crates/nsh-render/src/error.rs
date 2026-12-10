@@ -8,6 +8,7 @@ pub mod code {
     pub const SURFACE: &str = "ERR_RENDER_SURFACE";
     pub const READBACK: &str = "ERR_RENDER_READBACK";
     pub const FONTS: &str = "ERR_RENDER_FONTS";
+    pub const SHADER: &str = "ERR_RENDER_SHADER";
 }
 
 /// What painting can refuse: a frame buffer of the wrong length, an unusable surface, or an image
@@ -56,6 +57,11 @@ pub enum RenderError {
         /// The fonts the registry holds.
         registered: u32,
     },
+    /// A shader could not draw: the GPU refused its program, or it failed on the device.
+    Shader {
+        /// What went wrong, in the program's terms where the GPU gave them.
+        message: String,
+    },
 }
 
 impl RenderError {
@@ -68,11 +74,16 @@ impl RenderError {
             Self::Surface { .. } => code::SURFACE,
             Self::Readback { .. } => code::READBACK,
             Self::Fonts { .. } => code::FONTS,
+            Self::Shader { .. } => code::SHADER,
         }
     }
 
     pub(crate) fn image_decode(key: &str, message: impl Into<String>) -> Self {
         Self::ImageDecode { key: key.to_string(), message: message.into() }
+    }
+
+    pub(crate) fn shader(message: impl Into<String>) -> Self {
+        Self::Shader { message: message.into() }
     }
 }
 
@@ -94,6 +105,7 @@ impl fmt::Display for RenderError {
             Self::Fonts { version, registered } => {
                 write!(f, "{code}: the list uses {version} registered fonts, the registry holds {registered}")
             }
+            Self::Shader { message } => write!(f, "{code}: {message}"),
         }
     }
 }
@@ -114,6 +126,7 @@ mod tests {
             RenderError::Surface { width: 1, height: 1 },
             RenderError::Readback { width: 1, height: 1 },
             RenderError::Fonts { version: 1, registered: 0 },
+            RenderError::shader("m"),
         ];
         let codes: HashSet<&str> = errors.iter().map(RenderError::code).collect();
         assert_eq!(codes.len(), errors.len());

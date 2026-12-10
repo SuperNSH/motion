@@ -214,6 +214,16 @@ comes from the next registered family, then Inter. A weight with no face takes t
 `--system-fonts` on `render`, `still` and `frames` adds the installed system fonts as the last fallback.
 It makes renders depend on the machine, so it is off by default.
 
+## Shaders
+
+`<Shader>`, `<ShaderEffect>`, `<ShaderTransition>`, `<ScreenEffect>` and `<ScreenTransition>` (from `nsh`) draw WGSL
+programs: a box's fill, what its children look like through a filter, a change between two pictures, and the same
+for the whole frame. The programs are the NSH shader language (`fn shade(uv: vec2f) -> vec4f`, `nsh.time`,
+`nsh.progress`, `struct Uniforms`). Rendering is offscreen with wgpu and takes the GPU of the machine it runs on.
+
+Not drawn: `NavShader` (page and dialog transitions), and the `ShaderInput` items the engine sends. See
+[the shader API](docs/api.md#shaders) for the components and an example.
+
 ## Determinism
 
 The same input produces byte-identical frames for any worker count:
@@ -254,7 +264,7 @@ reorder or alter pixels. A static stretch of frames is painted once and repeated
 | crate | role |
 |---|---|
 | `crates/nsh-scene` | Retained view tree, display list, animation evaluation, stable hash |
-| `crates/nsh-render` | Skia text engine and CPU painter |
+| `crates/nsh-render` | Skia text engine and painter; wgpu for shader programs |
 | `crates/nsh-media` | PNG stills, ffmpeg encoder, ordered writer, audio, ffprobe |
 | `crates/nsh-motion` | TSX bundling, frame driver, render pipeline, CLI |
 
@@ -273,7 +283,10 @@ includes the same three features, so CI downloads Skia instead of building it.
 
 ## Limits (v1)
 
-- CPU raster only; no GPU or async readback path.
+- Painting is CPU Skia. Shader programs run on the GPU (wgpu) and their frames are read back before the paint returns.
+- A composition that uses a shader needs a GPU adapter; without one its render fails with `ERR_RENDER_SHADER` and the
+  message `this composition uses a shader, and no GPU adapter was found`. A software adapter (lavapipe, WARP) counts.
+  Shader output can differ by a rounding step between GPUs; it does not differ between runs or worker counts.
 - One engine per render; N painters. The engine is not parallelized.
 - PNG stills/sequences always paint; held-frame dedupe applies to video only.
 - `--crf` has no effect with VideoToolbox (`h264`/`hevc` on macOS), which encodes at a fixed bitrate (12 Mbps
