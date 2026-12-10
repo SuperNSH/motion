@@ -49,3 +49,6 @@ tempfile = "3"
 [workspace.lints.clippy]
 too_many_arguments = "allow"
 new_without_default = "allow"
+
+[profile.release]
+strip = "symbols"
