@@ -763,3 +763,59 @@ fn a_composition_without_a_duration_fails_with_its_code() {
     };
     assert_eq!(error.code(), "ERR_MOTION_COMPOSITION", "{error}");
 }
+
+#[test]
+fn a_freeze_follows_a_frame_expression() {
+    let mut driver = start("freeze-follow.tsx");
+    driver.select(None).expect("selects");
+    let mut animator = Animator::default();
+    // The clock is the first animated value the bundle creates; the Freeze's is the second.
+    let mut created = Vec::new();
+    let mut shown: Option<String> = None;
+    for frame in 0..=10u32 {
+        let output = driver.step(frame).expect("steps");
+        for batch in &output.batches {
+            for item in &batch.items {
+                if let MountItem::Animation(AnimationOp::CreateValue { node, .. }) = item {
+                    created.push(*node);
+                }
+                animator.apply(item);
+            }
+        }
+        animator.tick(output.time);
+        if let Some(text) = texts(&output.batches).into_iter().rfind(|text| text.starts_with("in ")) {
+            shown = Some(text);
+        }
+        let expected = frame.min(3);
+        assert_eq!(shown, Some(format!("in {expected}")), "the text at frame {frame}");
+        let value = f64::from(animator.value(created[1]));
+        assert!((value - f64::from(expected)).abs() < 1e-3, "useAnimatedFrame at frame {frame}: {value}");
+    }
+}
+
+#[test]
+fn a_function_child_that_reads_its_frame_outside_jsx_is_not_rebuilt() {
+    let mut driver = start("sequence-read.tsx");
+    driver.select(None).expect("selects");
+    for frame in 0..=5 {
+        let output = driver.step(frame).expect("steps");
+        // Frame 0 mounts the child. A rebuild on a later frame would remove and create it again.
+        let structural = output
+            .batches
+            .iter()
+            .flat_map(|batch| batch.items.iter())
+            .filter(|item| {
+                matches!(
+                    item,
+                    MountItem::Create { .. }
+                        | MountItem::Insert { .. }
+                        | MountItem::Remove { .. }
+                        | MountItem::Delete { .. }
+                )
+            })
+            .count();
+        if frame > 0 {
+            assert!(structural == 0, "frame {frame} rebuilt the function child: {structural} structural items");
+        }
+    }
+}
