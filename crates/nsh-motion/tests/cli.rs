@@ -531,3 +531,42 @@ fn system_fonts_are_opt_in_and_say_so() {
     assert!(on.status.success(), "{}", String::from_utf8_lossy(&on.stderr));
     assert!(String::from_utf8_lossy(&on.stderr).contains("--system-fonts is on"));
 }
+
+#[test]
+fn preview_without_nsh_names_the_install_command_and_the_video_alternative() {
+    let dir = scratch("preview-no-nsh");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary()).arg("preview").arg(&entry).env_remove("NSH").env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not on PATH"), "{stderr}");
+    assert!(stderr.contains("curl -fsSL https://nsh.dev/install.sh"), "{stderr}");
+    assert!(stderr.contains("preview --video"), "{stderr}");
+    // The check runs before anything is written.
+    assert!(!dir.path().join(".nsh-motion").exists());
+}
+
+#[test]
+fn preview_video_does_not_need_nsh() {
+    let dir = scratch("preview-video");
+    let missing = dir.path().join("missing.tsx");
+    let output = run(Command::new(binary())
+        .args(["preview", "--video"])
+        .arg(&missing)
+        .env_remove("NSH")
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("not on PATH"), "{stderr}");
+    assert!(stderr.contains("missing.tsx"), "{stderr}");
+}
+
+#[test]
+fn the_video_flags_need_video() {
+    let dir = scratch("preview-flags");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary()).arg("preview").arg(&entry).arg("--watch").env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--video"), "{stderr}");
+}

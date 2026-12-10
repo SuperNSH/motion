@@ -73,7 +73,7 @@ enum Cmd {
         /// The video file.
         video: PathBuf,
     },
-    /// Render a fast half-scale preview and open it.
+    /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it.
     Preview(PreviewArgs),
     /// Print the compositions and what the first frames commit.
     Dev(DevArgs),
@@ -212,20 +212,23 @@ struct FramesArgs {
 struct PreviewArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
-    /// The composition id; defaults to the first registered one.
+    /// Render a half-scale MP4 and open it, instead of the preview window.
     #[arg(long)]
+    video: bool,
+    /// The composition id to render (with --video); defaults to the first registered one.
+    #[arg(long, requires = "video")]
     composition: Option<String>,
-    /// Re-render when a file next to the entry changes.
-    #[arg(long)]
+    /// Re-render when a file next to the entry changes (with --video).
+    #[arg(long, requires = "video")]
     watch: bool,
-    /// Device pixels per point.
-    #[arg(long, default_value_t = 0.5)]
-    scale: f32,
-    /// A JSON object merged over the composition's defaultProps.
-    #[arg(long)]
+    /// Device pixels per point (with --video); defaults to 0.5.
+    #[arg(long, requires = "video")]
+    scale: Option<f32>,
+    /// A JSON object merged over the composition's defaultProps (with --video).
+    #[arg(long, requires = "video")]
     props: Option<String>,
-    /// Suppress the progress line.
-    #[arg(long)]
+    /// Suppress the progress line (with --video).
+    #[arg(long, requires = "video")]
     quiet: bool,
 }
 
@@ -315,7 +318,15 @@ pub fn run() -> ExitCode {
         say!("nsh-motion: {error}");
         return ExitCode::FAILURE;
     }
-    match dispatch(cli.command, &cancel) {
+    let result = match cli.command {
+        // The window's exit status is nsh's, so it is returned as it is.
+        Cmd::Preview(args) if !args.video => match run_player(args, &cancel) {
+            Ok(code) => return ExitCode::from(code),
+            Err(error) => Err(error),
+        },
+        command => dispatch(command, &cancel),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Cancelled) => {
             say!("interrupted");
@@ -499,6 +510,38 @@ fn run_inspect(video: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Runs `nsh run` on the entry's preview app until its window closes or the command is interrupted. Returns
+/// nsh's exit status.
+fn run_player(args: PreviewArgs, cancel: &Cancel) -> Result<u8, Error> {
+    let nsh = nsh_motion::preview::nsh_binary(std::env::var_os("NSH").as_deref(), std::env::var_os("PATH").as_deref())?;
+    let (width, height) = compositions(&args.entry)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
+    let prepared = nsh_motion::preview::prepare(&args.entry)?;
+    if let Some(notice) = &prepared.notice {
+        say!("{notice}");
+    }
+    let launch = nsh_motion::preview::launch(&nsh, &prepared.entry, nsh_motion::preview::window_size(width, height));
+    let mut child = Process::new(&launch.program)
+        .args(&launch.args)
+        .spawn()
+        .map_err(|error| Error::io(format!("starting {}", nsh.display()), error))?;
+    out!("preview: {} (close the window or press Ctrl-C to stop)", prepared.entry.display());
+    loop {
+        // The terminal's Ctrl-C reaches nsh too, so its exit ends this loop; the cancel handle ends nsh here.
+        if let Some(status) = child.try_wait().map_err(|error| Error::io("waiting for nsh", error))? {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            return Ok(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1));
+        }
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn run_preview(args: PreviewArgs, cancel: &Cancel) -> Result<(), Error> {
     let dir = std::env::temp_dir().join("nsh-motion");
     std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
@@ -509,7 +552,7 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel) -> Result<(), Error> {
         let mut job = RenderJob::new(&args.entry, &output);
         job.cancel = cancel.clone();
         job.composition = args.composition.clone();
-        job.scale = args.scale;
+        job.scale = args.scale.unwrap_or(0.5);
         // VideoToolbox on macOS, otherwise the fast software path.
         job.codec = Codec::H264;
         job.crf = Some(30);

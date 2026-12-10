@@ -28,7 +28,11 @@ use nsh_render::{FontRegistry, Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
 use serde_json::Value;
 
-use crate::{Driver, DriverOptions, Error, MotionBlur, bundle::Bundle, bundle::compile, driver::CompositionMeta};
+use crate::{
+    Driver, DriverOptions, Error, MotionBlur,
+    bundle::{Bundle, compile, strip_verbatim},
+    driver::CompositionMeta,
+};
 
 /// The largest accepted painter count; beyond this the queue and buffer
 /// allocations dwarf anything a render can use.
@@ -1315,21 +1319,6 @@ fn resolve_audio(src: &str, asset_root: &Path) -> Result<PathBuf, Error> {
     Ok(path)
 }
 
-/// The path without the \\?\ prefix that `std::fs::canonicalize` adds on Windows.
-fn strip_verbatim(path: PathBuf) -> PathBuf {
-    match path.to_str().and_then(verbatim_text) {
-        Some(text) => PathBuf::from(text),
-        None => path,
-    }
-}
-
-fn verbatim_text(text: &str) -> Option<String> {
-    match text.strip_prefix(r"\\?\UNC\") {
-        Some(unc) => Some(format!(r"\\{unc}")),
-        None => text.strip_prefix(r"\\?\").map(str::to_owned),
-    }
-}
-
 fn resolve_range(frames: Option<FrameRange>, meta: &CompositionMeta) -> Result<FrameRange, Error> {
     let range = frames.unwrap_or(FrameRange { start: 0, end: meta.duration_in_frames.saturating_sub(1) });
     if range.end >= meta.duration_in_frames {
@@ -1396,6 +1385,7 @@ fn write_hashes(path: &Path, hashes: &BTreeMap<u32, [u8; 32]>) -> Result<(), Err
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundle::verbatim_text;
 
     #[test]
     fn frame_rates_become_exact_rationals() {

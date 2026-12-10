@@ -8,6 +8,7 @@ pub mod bundle;
 pub mod driver;
 pub mod error;
 pub mod init;
+pub mod preview;
 pub mod render;
 
 pub use assets::DirectoryAssets;

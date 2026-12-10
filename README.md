@@ -24,7 +24,7 @@ Status: **in development**. Everything below was run on this machine; limits are
 | still | PNG pixels match at known coordinates |
 | audio | `<Audio>` file muxed; `inspect` reports `audio: yes` |
 | images | imported PNG decodes and paints (showcase) |
-| preview | half-scale MP4 (960×540) + `--watch` re-render on edit |
+| preview `--video` | half-scale MP4 (960×540) + `--watch` re-render on edit |
 | errors | stable `ERR_MOTION_*`/`ERR_MEDIA_*` codes, exit 1 |
 
 ## Install
@@ -79,9 +79,10 @@ Video renders are written to `out.partial-<pid>.mp4` (the process id keeps two r
 `-o` only when the render completes, so a failed or interrupted render leaves an existing file untouched. A
 finished video whose rename fails is kept under the partial name, which the error names.
 
-Ctrl-C stops `render`, `still`, `frames` and `preview` between frames. It removes the partial video, prints
+Ctrl-C stops `render`, `still`, `frames` and `preview --video` between frames. It removes the partial video, prints
 `interrupted` and exits with status 130; PNGs already written by `frames` stay. SIGTERM and SIGHUP stop a render the
-same way. The first Ctrl-C prints a hint; a second one exits at once.
+same way. The first Ctrl-C prints a hint; a second one exits at once. Ctrl-C in the terminal running `preview` (no
+`--video`) also closes the preview window.
 A Ctrl-C that arrives after the render has handed its last frame to ffmpeg does not stop it: the video
 finishes and is kept, unless ffmpeg stalls while finishing. A process killed with SIGKILL can leave an
 `out.partial-<pid>.mp4` behind; that file is safe to delete.
@@ -105,11 +106,28 @@ Lists each composition's id, size, fps, duration and seconds.
 Prints ffprobe's codec, size, pixel format, frame rate, decoded frame count, BT.709 tags and whether
 there is audio.
 
-### `nsh-motion preview <entry> [--watch] [--scale F]`
+### `nsh-motion preview <entry>`
 
-Renders a fast half-scale H.264 preview (VideoToolbox when available) to the system temp directory
-and opens it with `open` (macOS) or `xdg-open` (Linux). `--watch` polls the entry's directory and
-re-renders when a file changes. A native `<Player>` is v2; v1 previews are MP4 files.
+Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command comes from the
+`NSH` variable or the search path; without it the command stops and prints the install line.
+
+- Play, pause, scrub, previous and next frame, jump to start and end, in and out points, loop, rates of 0.25, 0.5,
+  1 and 2, and a composition picker when the entry has more than one.
+- Keys: Space plays or pauses; Left and Right step a frame, Shift with them ten; Home and End; `i` and `o` set the in
+  and out points; `l` toggles loop.
+- Saving a file reloads the window and keeps the playhead. The preview lives inside your app: `.nsh-motion/` holds
+  its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
+  time (or is created). Add `.nsh-motion/` to `.gitignore`; the template does.
+- Audio is not played in the preview. The window is at most 1200×800 points.
+
+`nsh-motion/player` resolves through those aliases (`.nsh-motion/nsh-motion/player.tsx`) or, in an app that installs
+the `nsh-motion` package, through its `exports`. A project from `nsh-motion init` names module files that exist only
+after the first `nsh-motion preview`: renders are unaffected (they use their own copies), but `nsh run` on the entry
+needs that preview first.
+
+`nsh-motion preview <entry> --video [--watch] [--scale F]` renders a half-scale H.264 MP4 instead (VideoToolbox when
+available) to the system temp directory and opens it with `open` (macOS) or `xdg-open` (Linux). `--watch` polls the
+entry's directory and re-renders when a file changes.
 
 ### `nsh-motion dev <entry> [--frames N] [--select ID]`
 
@@ -269,7 +287,8 @@ includes the same three features, so CI downloads Skia instead of building it.
 - Motion blur runs one engine step and one display list per sub-frame. Each distinct sub-frame list is painted
   once, so a moving scene costs about its sample count in paint time.
 - Audio sources are local files or imported assets; `http(s)` and `data:` audio are rejected.
-- No native `<Player>`; `preview` renders and opens an MP4. No hot reload of a running player.
+- The preview window and `<Player>` play no audio: `<Audio>` renders nothing there. `<Player>` runs inside an NSH app
+  (`nsh run`), and a render never imports it.
 - Video renders make a cheap engine-only pre-pass over the whole duration to collect `<Audio>`
   clips, because ffmpeg's inputs must be known before it starts.
 - Attachments inside text are not painted. Not painted (nsh-scene counts them): glass and native

@@ -1,6 +1,6 @@
 // Shared state between the authoring API and the driver: the current frame,
 // the selected composition, and the messages posted to the host.
-import { context, host, signal, type AnimatedNode } from "nsh";
+import { context, host, signal, untracked, type AnimatedNode } from "nsh";
 
 /** Where a subtree sits on the composition's timeline, in frames. */
 export type FrameInfo = {
@@ -48,3 +48,65 @@ export const propsOverride = driverProps;
 export const rootFrame: FrameInfo = { frame: () => currentFrame(), start: 0, end: Infinity, looped: false };
 export const FrameContext = context<FrameInfo>(rootFrame);
 export const ConfigContext = context<VideoConfig>(DEFAULT_CONFIG);
+
+/** A composition as the preview lists it: what its `<Composition>` gave, with its component. */
+export type CompositionEntry = {
+  id: string;
+  width: number;
+  height: number;
+  fps: number;
+  durationInFrames: number;
+  /** What the stage is cleared to; black unless the composition sets one. */
+  background?: string;
+  /** The component the composition renders, and the props it takes when none are given. */
+  component: (props: Record<string, unknown>) => unknown;
+  defaultProps: Record<string, unknown>;
+};
+
+let previewing = false;
+let previewView: (() => unknown) | null = null;
+const registry = signal<CompositionEntry[]>([]);
+
+/** Called by preview.ts before the entry runs: from then on compositions register, and nothing is posted to a host. */
+export function enablePreview(): void {
+  previewing = true;
+}
+
+/** Whether this app is the preview window, which `enablePreview` made so. */
+export function isPreview(): boolean {
+  return previewing;
+}
+
+/** Sets the view the preview window shows, which the owning composition renders. */
+export function setPreviewView(view: () => unknown): void {
+  previewView = view;
+}
+
+/** The preview window's view, or nothing before preview.ts sets it. */
+export function previewWindowView(): unknown {
+  return previewView === null ? null : previewView();
+}
+
+/** The compositions the preview has registered, in the order they mounted, with their latest settings. */
+export const previewCompositions = registry;
+
+/** The id of the composition that shows the preview window: the first one registered, so it moves on when that one goes. */
+export function previewOwner(): string | null {
+  return registry()[0]?.id ?? null;
+}
+
+/** Adds a composition, or replaces the one with its id (a reload that changed it, or a duplicate id). */
+export function registerComposition(entry: CompositionEntry): void {
+  const list = untracked(() => registry());
+  const at = list.findIndex((item) => item.id === entry.id);
+  registry.set(at < 0 ? [...list, entry] : list.map((item, index) => (index === at ? entry : item)));
+}
+
+/**
+ * Removes `entry` if it is still the registered object. A composition that was replaced or renamed unregisters
+ * its old object, which then does nothing to the one that took its place.
+ */
+export function unregisterComposition(entry: CompositionEntry): void {
+  const list = untracked(() => registry());
+  if (list.includes(entry)) registry.set(list.filter((item) => item !== entry));
+}

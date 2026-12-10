@@ -27,6 +27,12 @@
 - `nsh-media`: a native AVFoundation encoder on macOS (`--encoder native`): H.264, HEVC and ProRes 422/4444 through
   AVAssetWriter, with AAC audio. `--encoder auto` uses it when ffmpeg is not installed, so macOS renders need no ffmpeg
   for those codecs.
+- `nsh-motion`: `preview <entry>` opens a live preview window (`nsh run`): play, scrub, frame steps, in and out points,
+  loop, rates and a composition picker, reloading on save. A `<Player>` component is exported from `nsh-motion/player`.
+- Breaking: `preview` without `--video` opens the window. `--watch`, `--composition`, `--props`, `--quiet` and
+  `--scale` now apply only with `--video`, which keeps the half-scale MP4. Before, `preview <entry> --watch` rendered.
+- `nsh-motion init` writes `nsh-motion` and `nsh-motion/player` aliases into `nsh.json`; the first `preview` of an app
+  without them adds them, keeping the rest of the file.
 - `nsh-motion`: `render` prints a note when `--crf` is ignored because VideoToolbox encodes at a fixed bitrate.
 - Dependencies: NSH crates are pinned exactly (`=0.9.0`) in the workspace; `ctrlc` 3 handles Ctrl-C.
 - CI: Windows joins the Rust matrix (ffmpeg and LLVM from Chocolatey), the Rust job renders a scaffolded project on each OS after the tests, and a nightly job checks against longbridge/nsh main.
