@@ -810,3 +810,17 @@ fn preview_web_target_looks_for_nsh_like_the_window_does() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("not on PATH"), "{stderr}");
 }
+
+#[test]
+fn preview_target_web_and_exact_cannot_be_combined() {
+    let dir = scratch("preview-target-exact");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary())
+        .arg("preview")
+        .arg(&entry)
+        .args(["--exact", "--target", "web"])
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+}

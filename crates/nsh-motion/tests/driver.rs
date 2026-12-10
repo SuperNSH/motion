@@ -1172,3 +1172,35 @@ fn the_entry_does_not_compile_without_its_ui_set() {
         .expect_err("nothing serves test/native by default");
     assert!(error.to_string().contains("test/native"), "{error}");
 }
+
+#[test]
+fn an_fps_override_replaces_the_composition_rate_everywhere() {
+    let options = nsh_motion::CompileOptions { fps: Some(60.0), ..CompileOptions::default() };
+    let bundle = nsh_motion::compile_with(&fixture("fps-override.tsx"), &options).expect("compiles");
+    let mut driver =
+        Driver::start(&bundle, Size::new(Points(320.0), Points(180.0)), 1.0, ApproxTextEngine).expect("starts");
+    let registered = driver.compositions();
+    assert_eq!(registered.len(), 1);
+    assert_eq!(registered[0].fps, 60.0, "the registration carries the override");
+    assert_eq!(registered[0].duration_in_frames, 30, "the frame count stays");
+    driver.select(None).expect("selects");
+    let shown = step_texts(&mut driver, 0);
+    assert!(shown.iter().any(|text| text == "fps 60"), "useVideoConfig().fps is the override: {shown:?}");
+}
+
+#[test]
+fn a_non_positive_fps_override_is_refused_as_a_composition_fps_is() {
+    for fps in [0.0, -30.0, f64::NAN] {
+        let options = nsh_motion::CompileOptions { fps: Some(fps), ..CompileOptions::default() };
+        let error = nsh_motion::compile_with(&fixture("fps-override.tsx"), &options).expect_err("refused");
+        assert_eq!(error.code(), "ERR_MOTION_COMPOSITION", "{fps}: {error}");
+        assert!(error.to_string().contains("positive `fps`"), "{error}");
+    }
+}
+
+#[test]
+fn importing_the_player_makes_the_app_live_but_not_a_preview() {
+    let mut driver = start("live-check.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["ok"]);
+}

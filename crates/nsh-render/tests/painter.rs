@@ -321,16 +321,34 @@ fn preload_reports_undecodable_images() {
     assert_eq!(painter.skipped(), 1);
 }
 
+/// Writes `rgba` as `name` into the directory `$NSH_RENDER_EVIDENCE` names, for the rendered evidence in the docs.
+/// A test run without the variable writes nothing, so the source tree stays as it was.
+fn write_evidence(name: &str, width: u32, height: u32, rgba: Vec<u8>) {
+    let Some(dir) = std::env::var_os("NSH_RENDER_EVIDENCE") else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    let frame = Frame::new(FrameSize::new(width, height), rgba).unwrap();
+    write_png(&path, &frame).unwrap();
+    println!("wrote {}", path.display());
+}
+
+/// Each channel of `actual` is within `tolerance` of `expected`.
+fn assert_close(actual: [u8; 4], expected: [u8; 4], tolerance: i32, what: &str) {
+    for (a, e) in actual.iter().zip(expected) {
+        assert!((i32::from(*a) - i32::from(e)).abs() <= tolerance, "{what}: {actual:?} is not {expected:?}");
+    }
+}
+
 #[test]
 fn writes_the_evidence_still() {
-    let list = sample_list();
-    let frame = paint(&list);
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/evidence/render-basic.png");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let frame = Frame::new(FrameSize::new(WIDTH, HEIGHT), frame).unwrap();
-    write_png(&path, &frame).unwrap();
-    assert!(path.is_file());
-    println!("wrote {}", path.display());
+    let frame = paint(&sample_list());
+    // The red box is solid, and the corner is the list's background.
+    assert_eq!(pixel_at(&frame, WIDTH, 20, 20), [255, 0, 0, 255], "the red box");
+    assert_eq!(pixel_at(&frame, WIDTH, 5, 5), [18, 18, 22, 255], "the background");
+    write_evidence("render-basic.png", WIDTH, HEIGHT, frame);
 }
 
 #[test]
@@ -677,12 +695,10 @@ fn writes_the_gradients_evidence() {
     heading.origin = Point::new(20.0, 192.0);
     list.push(DisplayItem::Text(heading));
     let frame = paint_any(&list);
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/evidence/render-gradients.png");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let frame = Frame::new(FrameSize::new(480, 240), frame).unwrap();
-    write_png(&path, &frame).unwrap();
-    assert!(path.is_file());
-    println!("wrote {}", path.display());
+    // The radial gradient's centre is its first stop, and the corner is the background.
+    assert_close(pixel_at(&frame, 480, 120, 100), [255, 64, 64, 255], 16, "the radial centre");
+    assert_eq!(pixel_at(&frame, 480, 5, 5), [16, 16, 20, 255], "the background");
+    write_evidence("render-gradients.png", 480, 240, frame);
 }
 
 fn plain(background: Rgba, size: f32) -> DisplayList {

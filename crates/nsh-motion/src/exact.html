@@ -91,6 +91,7 @@ var FAILED_MS = 500;
 
 function $(id) { return document.getElementById(id); }
 
+// A copy of tsx/playback.ts's frameAt, playbackFrame and timecode: change both together.
 function frameAt(startFrame, elapsedMs, fps, rate) { return startFrame + Math.floor((elapsedMs * fps * rate) / 1000); }
 function mod(value, length) { return ((value % length) + length) % length; }
 function playbackFrame(startFrame, elapsedMs, fps, rate, range, loop) {

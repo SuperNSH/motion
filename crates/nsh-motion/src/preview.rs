@@ -414,7 +414,6 @@ fn write_files(dir: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Writes `text` to `path` (creating its directory) unless the file already holds exactly that text.
 /// Writes `state/.gitignore` as `*`, so git ignores the state directory's files. An ignore file that is there is left
 /// alone, even when the user edited it.
 pub(crate) fn ensure_ignore(state: &Path) -> Result<(), Error> {
@@ -425,6 +424,7 @@ pub(crate) fn ensure_ignore(state: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+/// Writes `text` to `path` (creating its directory) unless the file already holds exactly that text.
 fn write_text(path: &Path, text: &str) -> Result<(), Error> {
     if std::fs::read_to_string(path).is_ok_and(|current| current == text) {
         return Ok(());

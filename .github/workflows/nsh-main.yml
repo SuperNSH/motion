@@ -56,12 +56,18 @@ jobs:
             exit 1
           fi
           echo "NSH main is $version"
-          # The exact pins follow the checkout's version, so the patch matches the requirement.
-          sed -i -E "s/^(nsh-[a-z]+ = )\"=0\\.9\\.0\"/\1\"=$version\"/" Cargo.toml
+          # The exact pins follow the checkout's version, so the patch matches the requirement. Both forms are pins:
+          # `nsh-x = "=0.9.0"` and an inline table with `version = "=0.9.0"`. Only those are patched, not the path crates.
+          crates="$(grep -E '^nsh-[a-z-]+ = .*"=0\.9\.0"' Cargo.toml | sed -E 's/^(nsh-[a-z-]+) .*/\1/' | sort -u)"
+          if [ -z "$crates" ]; then
+            echo "no NSH pins found in Cargo.toml" >&2
+            exit 1
+          fi
+          sed -i -E "/^nsh-[a-z-]+ = .*\"=0\\.9\\.0\"/s/\"=0\\.9\\.0\"/\"=$version\"/" Cargo.toml
           {
             echo ""
             echo "[patch.crates-io]"
-            for crate in nsh-base nsh-bundler nsh-core nsh-engine nsh-i18n nsh-js nsh-macros nsh-package nsh-updater; do
+            for crate in $crates; do
               if [ ! -f "../nsh/crates/$crate/Cargo.toml" ]; then
                 echo "$crate is missing from the NSH checkout" >&2
                 exit 1
