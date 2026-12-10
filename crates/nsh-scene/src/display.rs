@@ -517,8 +517,8 @@ pub struct Pixels {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
-    /// `width * height * 4` bytes, row by row, unpremultiplied.
-    pub rgba: Vec<u8>,
+    /// `width * height * 4` bytes, row by row, unpremultiplied. Shared, so a decoded frame is not copied to draw it.
+    pub rgba: Arc<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Pixels {
@@ -2086,9 +2086,9 @@ mod tests {
 
     #[test]
     fn image_pixels_hash_by_presence_and_size_not_by_their_bytes() {
-        let red = Pixels { width: 2, height: 2, rgba: [255, 0, 0, 255].repeat(4) };
-        let blue = Pixels { width: 2, height: 2, rgba: [0, 0, 255, 255].repeat(4) };
-        let wide = Pixels { width: 4, height: 1, rgba: [255, 0, 0, 255].repeat(4) };
+        let red = Pixels { width: 2, height: 2, rgba: Arc::new([255, 0, 0, 255].repeat(4)) };
+        let blue = Pixels { width: 2, height: 2, rgba: Arc::new([0, 0, 255, 255].repeat(4)) };
+        let wide = Pixels { width: 4, height: 1, rgba: Arc::new([255, 0, 0, 255].repeat(4)) };
         assert_eq!(pixel_list(Some(red.clone())).hash(), pixel_list(Some(blue)).hash());
         assert_ne!(pixel_list(Some(red.clone())).hash(), pixel_list(None).hash());
         assert_ne!(pixel_list(Some(red)).hash(), pixel_list(Some(wide)).hash());
@@ -2096,7 +2096,7 @@ mod tests {
 
     #[test]
     fn pixels_debug_shows_the_byte_count_not_the_bytes() {
-        let pixels = Pixels { width: 2, height: 1, rgba: vec![7; 8] };
+        let pixels = Pixels { width: 2, height: 1, rgba: Arc::new(vec![7; 8]) };
         let shown = format!("{pixels:?}");
         assert!(shown.contains("8 bytes"), "{shown}");
         assert!(!shown.contains('7'), "{shown}");

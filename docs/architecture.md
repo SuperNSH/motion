@@ -97,14 +97,20 @@ the entry's app directory; `http(s)` and `data:` sources are rejected with a cle
 
 ## Video clips
 
-`<Video>` renders an `<Image>` whose key is `nsh-motion-video:` and a JSON `{ "src", "t" }`, `t` being the clip's time in
-whole microseconds. The scene keeps the key like any image's. On the engine thread, after `Scene::display_list()`,
-`crates/nsh-motion/src/video.rs` resolves each such item to its frame with `nsh_media::VideoSource`, which runs one ffmpeg
-per read position (up to four per file), and sets `ImageItem::pixels`. Only the paint pass decodes frames: the
-audio pre-pass starts no ffmpeg for pictures. A frame is read forward from the previous one when the next is near,
-and seeked otherwise; both give the same bytes, so the output does not depend on what the decoders read before.
-`DisplayList::hash` covers an image's pixels by their presence and size only, so the key has to name the pixels:
-a `t` in microseconds does. The painter draws pixels in place of a file and does not cache them.
+`<Video>` renders an `<Image>` from an `asset:/` URL that the access check accepts: `asset:/.nsh-motion-video/<t>/<src>`,
+`t` in whole microseconds and `src` the clip's source escaped into one path segment. On the engine thread,
+`crates/nsh-motion/src/video.rs` resolves each such item after `Scene::display_list()`: it finds the frame of the file
+at that time, sets `ImageItem::pixels` and `natural_size`, and renames the key to the file and frame
+(`nsh-motion-video:<path>#<frame>@<len>-<mtime>`). Equal keys are equal pictures, so a composition frame that shows the same
+source frame hashes alike and repeats as a held frame.
+
+`nsh_media::Decoders` reads the frames. Each file is probed once: ffprobe lists the presentation time of every frame,
+and frame `k` is the `k`-th of them, so the file's own timeline is kept. A frame is read forward from the last one
+decoded when it is near, and otherwise seeked to the midpoint before it, minus the file's start time. Both give the
+same bytes. The pool runs at most six ffmpeg processes over all clips and ends one that no pass has used for 30 passes.
+Only the paint pass decodes frames: the audio pre-pass starts no ffmpeg for pictures. `DisplayList::hash` covers an
+image's pixels by presence and size only, which is why the key names them. The painter shares the pixel bytes with
+Skia and draws a pixel image smaller than it is with mipmaps.
 
 ## Preview window
 

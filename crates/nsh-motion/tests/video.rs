@@ -1,15 +1,17 @@
 //! `<Video>`: the picture at each composition frame is the clip's frame at its time; sound is posted like
-//! `<Audio>`'s, and a clip without an audio track renders without sound. The clips are lossless, so a pixel
-//! names the clip frame it came from.
+//! `<Audio>`'s, and a clip without an audio track renders without sound. The clips are lossless, so a pixel names
+//! the clip frame it came from.
 
 use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 use nsh_media::{Hardware, ffmpeg_binary, probe};
-use nsh_motion::{FrameRange, FramesJob, RenderJob, render, render_frames};
+use nsh_motion::{Cancel, FrameRange, FramesJob, MotionBlur, RenderJob, render, render_frames};
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 48;
@@ -53,6 +55,32 @@ fn lossless_clip(dir: &Path, name: &str, rate: u32, count: u32) -> PathBuf {
     let output = child.wait_with_output().expect("ffmpeg ends");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     path
+}
+
+/// The colour of source frame `index` of `variable_rate_clip`, which is the lavfi `geq` of its frame counter.
+fn geq_colour(index: u32) -> [u8; 4] {
+    [((index * 2) % 256) as u8, 255 - ((index * 2) % 256) as u8, ((index * 5) % 256) as u8, 255]
+}
+
+/// A 64 x 48 clip of 3 s at 30 fps where every seventh frame from the fourth is dropped and the others keep their
+/// own times. Frame `n` of the source has the colour `geq_colour(n)`.
+fn variable_rate_clip(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    let filter = "geq=r='mod(N*2\\,256)':g='255-mod(N*2\\,256)':b='mod(N*5\\,256)',select='not(eq(mod(n\\,7)\\,3))'";
+    let status = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("color=c=black:s={WIDTH}x{HEIGHT}:r=30:d=3,format=rgb24,{filter}"))
+        .args(["-fps_mode", "passthrough", "-c:v", "qtrle"])
+        .arg(&path)
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    path
+}
+
+/// The source frames `variable_rate_clip` keeps, in order.
+fn kept_by_variable_rate_clip() -> Vec<u32> {
+    (0..90).filter(|index| index % 7 != 3).collect()
 }
 
 /// Writes a two second MP4 at 30 fps: H.264 video, and an AAC tone when `with_audio`.
@@ -143,8 +171,7 @@ fn a_video_shows_the_clip_frame_at_each_composition_frame() {
         return;
     }
     let dir = scratch("same-rate");
-    let clip = lossless_clip(dir.path(), "clip.mov", 30, 60);
-    assert!(clip.is_file());
+    lossless_clip(dir.path(), "clip.mov", 30, 60);
     let entry = entry(dir.path(), "clip.mov", 30, 30, &plain_video(""));
     let pixels = centre_pixels(&entry, &dir.path().join("frames"), 30);
     for (frame, pixel) in pixels.iter().enumerate() {
@@ -169,6 +196,44 @@ fn a_24_fps_clip_in_a_30_fps_composition_shows_the_frame_at_its_time() {
 }
 
 #[test]
+fn a_variable_rate_clip_shows_the_last_frame_that_has_started() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("vfr");
+    let clip = variable_rate_clip(dir.path(), "vfr.mov");
+    assert!(clip.is_file());
+    let entry = entry(dir.path(), "vfr.mov", 30, 30, &plain_video(""));
+    let kept = kept_by_variable_rate_clip();
+    let pixels = centre_pixels(&entry, &dir.path().join("frames"), 30);
+    for (frame, pixel) in pixels.iter().enumerate() {
+        // Source frame f shows from f / 30 s; the frames dropped from the source have no time of their own.
+        let shown = *kept.iter().rev().find(|index| **index <= frame as u32).expect("a kept frame");
+        assert_eq!(*pixel, geq_colour(shown), "composition frame {frame}");
+    }
+}
+
+#[test]
+fn a_frame_range_of_a_variable_rate_clip_paints_the_frames_of_the_whole_render() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("vfr-range");
+    variable_rate_clip(dir.path(), "vfr.mov");
+    let entry = entry(dir.path(), "vfr.mov", 30, 30, &plain_video(""));
+    let whole = dir.path().join("whole");
+    render_frames(&FramesJob::new(&entry, &whole), |_| {}).expect("renders the whole");
+    let part = dir.path().join("part");
+    let mut job = FramesJob::new(&entry, &part);
+    job.frames = Some(FrameRange::new(20, 29).expect("a range"));
+    render_frames(&job, |_| {}).expect("renders the range");
+    for frame in 20..30 {
+        let name = format!("frame-{frame:05}.png");
+        assert_eq!(decode_png(&whole.join(&name)), decode_png(&part.join(&name)), "{name}");
+    }
+}
+
+#[test]
 fn trim_start_and_trim_end_pick_the_clip_span() {
     if !have_ffmpeg() {
         return;
@@ -179,8 +244,9 @@ fn trim_start_and_trim_end_pick_the_clip_span() {
     let entry = entry(dir.path(), "clip.mov", 30, 30, &scene);
     let pixels = centre_pixels(&entry, &dir.path().join("frames"), 30);
     for (frame, pixel) in pixels.iter().enumerate() {
-        // The clip starts at its frame 30 and ends at its frame 45, where the picture holds.
-        let index = (30 + frame as u32).min(45);
+        // The clip starts at its frame 30. It ends at 1.5 s, and the picture holds on the frame before that
+        // instant, which is frame 44: the audio ends there too.
+        let index = (30 + frame as u32).min(44);
         assert_eq!(*pixel, colour(index), "composition frame {frame}");
     }
 }
@@ -257,11 +323,92 @@ fn the_last_clip_frame_is_held_past_the_end() {
 }
 
 #[test]
-fn one_and_four_workers_give_equal_frame_hashes_for_a_video() {
+fn a_fifteen_fps_clip_in_a_thirty_fps_composition_repeats_each_frame_and_its_hashes_pair() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("pairs");
+    lossless_clip(dir.path(), "clip.mov", 15, 15);
+    let entry = entry(dir.path(), "clip.mov", 30, 20, &plain_video(""));
+    let hashes = dir.path().join("hashes.txt");
+    let mut job = RenderJob::new(&entry, dir.path().join("out.mov"));
+    job.frame_hashes = Some(hashes.clone());
+    job.hardware = Hardware::Software;
+    render(&job, |_| {}).expect("renders");
+    let digests: Vec<String> = std::fs::read_to_string(&hashes)
+        .expect("the hash file")
+        .lines()
+        .map(|line| line.split_whitespace().nth(1).expect("a digest").to_owned())
+        .collect();
+    assert_eq!(digests.len(), 20);
+    for pair in digests.chunks(2) {
+        assert_eq!(pair[0], pair[1], "a clip frame held for two composition frames hashes alike");
+    }
+    assert_ne!(digests[0], digests[2], "the next clip frame is a new picture");
+}
+
+#[test]
+fn one_and_four_workers_give_equal_pictures_for_a_video() {
     if !have_ffmpeg() {
         return;
     }
     let dir = scratch("workers");
+    variable_rate_clip(dir.path(), "vfr.mov");
+    let entry = entry(dir.path(), "vfr.mov", 30, 30, &plain_video(""));
+    let frames_at = |workers: usize| -> Vec<Vec<u8>> {
+        let output = dir.path().join(format!("workers-{workers}"));
+        let mut job = FramesJob::new(&entry, &output);
+        job.concurrency = Some(workers);
+        render_frames(&job, |_| {}).expect("renders");
+        (0..30).map(|frame| std::fs::read(output.join(format!("frame-{frame:05}.png"))).expect("a frame")).collect()
+    };
+    assert!(frames_at(1) == frames_at(4), "the PNG bytes differ between one and four workers");
+}
+
+#[test]
+fn a_cover_fit_fills_its_box_where_contain_letterboxes() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("cover");
+    lossless_clip(dir.path(), "clip.mov", 30, 30);
+    // A 96 x 48 box: the 64 x 48 clip is letterboxed by contain, and fills the box by cover.
+    let wide =
+        |fit: &str| format!(r#"<Video src={{clip}} muted resizeMode="{fit}" style={{{{ width: 96, height: 48 }}}} />"#);
+    let cover = entry(dir.path(), "clip.mov", 30, 1, &wide("cover"));
+    let pixels = centre_pixels(&cover, &dir.path().join("cover"), 1);
+    assert_eq!(pixels[0], colour(0), "the centre is the clip");
+    let (_, _, cover_frame) = decode_png(&dir.path().join("cover/frame-00000.png"));
+    assert_ne!(&cover_frame[0..4], &BLACK, "cover fills the left edge");
+    let contain = entry(dir.path(), "clip.mov", 30, 1, &wide("contain"));
+    render_frames(&FramesJob::new(&contain, dir.path().join("contain")), |_| {}).expect("renders");
+    let (_, _, contain_frame) = decode_png(&dir.path().join("contain/frame-00000.png"));
+    assert_eq!(&contain_frame[0..4], &BLACK, "contain leaves the left edge letterboxed");
+}
+
+#[test]
+fn a_video_under_motion_blur_is_the_same_picture_at_every_sub_frame() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("blur");
+    lossless_clip(dir.path(), "clip.mov", 30, 60);
+    let entry = entry(dir.path(), "clip.mov", 30, 20, &plain_video(""));
+    let mut job = FramesJob::new(&entry, dir.path().join("frames"));
+    job.motion_blur = Some(MotionBlur::new(2, 180.0).expect("a blur"));
+    render_frames(&job, |_| {}).expect("renders");
+    for frame in 0..20u32 {
+        let pixel = pixel_of(&dir.path().join(format!("frames/frame-{frame:05}.png")));
+        assert_eq!(pixel, colour(frame), "composition frame {frame}");
+    }
+}
+
+#[test]
+fn one_and_four_workers_give_equal_frame_hashes_for_a_video() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("hashes");
     lossless_clip(dir.path(), "clip.mov", 24, 48);
     let entry = entry(dir.path(), "clip.mov", 30, 30, &plain_video(""));
     let hashes_at = |workers: usize| -> Vec<u8> {
@@ -275,26 +422,6 @@ fn one_and_four_workers_give_equal_frame_hashes_for_a_video() {
         std::fs::read(hashes).expect("the hash file")
     };
     assert_eq!(hashes_at(1), hashes_at(4));
-}
-
-#[test]
-fn a_frame_range_paints_the_same_frames_as_the_whole_render() {
-    if !have_ffmpeg() {
-        return;
-    }
-    let dir = scratch("range");
-    lossless_clip(dir.path(), "clip.mov", 24, 48);
-    let entry = entry(dir.path(), "clip.mov", 30, 30, &plain_video(""));
-    let whole = dir.path().join("whole");
-    render_frames(&FramesJob::new(&entry, &whole), |_| {}).expect("renders the whole");
-    let part = dir.path().join("part");
-    let mut job = FramesJob::new(&entry, &part);
-    job.frames = Some(FrameRange::new(20, 29).expect("a range"));
-    render_frames(&job, |_| {}).expect("renders the range");
-    for frame in 20..30 {
-        let name = format!("frame-{frame:05}.png");
-        assert_eq!(decode_png(&whole.join(&name)), decode_png(&part.join(&name)), "{name}");
-    }
 }
 
 #[test]
@@ -362,4 +489,33 @@ fn sound_at_another_rate_or_in_a_loop_needs_muted() {
     );
     let error = render(&RenderJob::new(&looped, dir.path().join("loop.mov")), |_| {}).unwrap_err();
     assert!(error.to_string().contains("<Loop>"), "{error}");
+}
+
+#[test]
+fn a_render_cancelled_in_a_long_video_ends_within_five_seconds_and_leaves_no_decoder() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("cancel");
+    let name = format!("cancel-{}.mov", std::process::id());
+    variable_rate_clip(dir.path(), &name);
+    let entry = entry(dir.path(), &name, 30, 3000, &plain_video(""));
+    let mut job = RenderJob::new(&entry, dir.path().join("out.mov"));
+    job.hardware = Hardware::Software;
+    let cancel: Cancel = job.cancel.clone();
+    let worker = thread::spawn(move || render(&job, |_| {}));
+    thread::sleep(Duration::from_millis(800));
+    let cancelled_at = Instant::now();
+    cancel.cancel();
+    let result = worker.join().expect("the render thread ends");
+    // The cancel clock kills a decoder blocked in a read 5 s after the cancel; the render ends with it.
+    assert!(
+        cancelled_at.elapsed() < Duration::from_millis(6500),
+        "the cancelled render ended {:?} after the cancel",
+        cancelled_at.elapsed()
+    );
+    assert!(result.is_err(), "a cancelled render is an error");
+    thread::sleep(Duration::from_millis(200));
+    let left = Command::new("pgrep").arg("-f").arg(&name).output().expect("pgrep runs");
+    assert!(!left.status.success(), "a decoder for {name} survives: {}", String::from_utf8_lossy(&left.stdout));
 }

@@ -22,7 +22,7 @@ use std::{
 use nsh_core::{Points, Size};
 use nsh_media::{
     AudioInput, Backend, Codec, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame, FrameSender, FrameSize,
-    Hardware, ImageSequence, OrderedWriter, PixelFormat, WRITER_STOPPED, flatten_over_black, probe_source, write_jpeg,
+    Hardware, ImageSequence, OrderedWriter, PixelFormat, WRITER_STOPPED, flatten_over_black, write_jpeg,
 };
 use nsh_render::{FontRegistry, Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
@@ -733,6 +733,12 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         _ => false,
     };
 
+    // The `<Video>` pictures are decoded on the engine thread, in frame order. Their clips are probed here, once,
+    // for the sound too; the cancel clock kills their decoders with the encoder.
+    let decoders_killer = DecoderKill::default();
+    let _ = events.send(Event::Decoders(decoders_killer.clone()));
+    let mut videos = VideoFrames::new(bundle.asset_root().to_path_buf(), decoders_killer);
+
     let failures: FailureSlot = Arc::default();
     let mut pump = None;
     let mut partial: Option<PartialVideo> = None;
@@ -758,7 +764,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             encoder.backend = *backend;
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
-            encoder.audio = audio_inputs(&audio, bundle.asset_root(), range_start_s, range_duration_s)?;
+            encoder.audio = audio_inputs(&audio, bundle.asset_root(), &mut videos, range_start_s, range_duration_s)?;
             encoder.validate().map_err(Error::Media)?;
             let spawned = Encoder::spawn(encoder)?;
             // The encoder has started on the partial file: a second Ctrl-C may now remove it.
@@ -828,11 +834,6 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let ready_flag = ready.clone();
     driver.set_ready_hook(move || ready_flag.load(std::sync::atomic::Ordering::Relaxed));
-
-    // The `<Video>` pictures are decoded here, on the engine thread, in frame order.
-    let decoders_killer = DecoderKill::default();
-    let _ = events.send(Event::Decoders(decoders_killer.clone()));
-    let mut videos = VideoFrames::new(bundle.asset_root().to_path_buf(), decoders_killer);
 
     let mut scene = Scene::new(meta.size(), config.scale);
     scene.set_background(meta.background);
@@ -1274,6 +1275,7 @@ fn collect_audio(bundle: &Bundle, config: &RunConfig) -> Result<Vec<crate::Audio
 fn audio_inputs(
     clips: &[crate::AudioClip],
     asset_root: &Path,
+    videos: &mut VideoFrames,
     range_start_s: f64,
     range_duration_s: f64,
 ) -> Result<Vec<AudioInput>, Error> {
@@ -1303,7 +1305,7 @@ fn audio_inputs(
         let what = if clip.from_video { "video" } else { "audio" };
         let path = resolve_media(&clip.src, asset_root, what)?;
         // A <Video>'s sound is optional: a file without an audio stream has nothing to mix.
-        if clip.from_video && !probe_source(&path)?.has_audio {
+        if clip.from_video && !videos.has_audio(&clip.src)? {
             continue;
         }
         let mut input = AudioInput::new(path);
@@ -1422,6 +1424,10 @@ mod tests {
         assert!(fps_from_f64(f64::NAN).is_err());
     }
 
+    fn videos(dir: &Path) -> VideoFrames {
+        VideoFrames::new(dir.to_path_buf(), DecoderKill::default())
+    }
+
     #[test]
     fn audio_clips_map_into_the_rendered_range() {
         let dir = tempfile::tempdir().unwrap();
@@ -1437,14 +1443,17 @@ mod tests {
         };
 
         // A clip that began before the range starts at once, mid-source.
-        let shifted = audio_inputs(&[clip(1.0, Some(2.0), 0.25, Some(1.25))], dir.path(), 1.5, 1.0).unwrap();
+        let shifted =
+            audio_inputs(&[clip(1.0, Some(2.0), 0.25, Some(1.25))], dir.path(), &mut videos(dir.path()), 1.5, 1.0)
+                .unwrap();
         assert_eq!(shifted.len(), 1);
         assert_eq!(shifted[0].start_s, 0.0);
         assert_eq!(shifted[0].trim_start_s, 0.75);
         assert_eq!(shifted[0].trim_end_s, Some(1.25));
 
         // A clip wholly inside the range keeps its trim and shifts its start.
-        let inside = audio_inputs(&[clip(2.0, Some(2.5), 0.25, None)], dir.path(), 1.5, 1.0).unwrap();
+        let inside =
+            audio_inputs(&[clip(2.0, Some(2.5), 0.25, None)], dir.path(), &mut videos(dir.path()), 1.5, 1.0).unwrap();
         assert_eq!(inside.len(), 1);
         assert_eq!(inside[0].start_s, 0.5);
         assert_eq!(inside[0].trim_start_s, 0.25);
@@ -1454,6 +1463,7 @@ mod tests {
         let outside = audio_inputs(
             &[clip(0.0, Some(1.0), 0.0, None), clip(3.0, Some(4.0), 0.0, None), clip(4.0, None, 0.0, None)],
             dir.path(),
+            &mut videos(dir.path()),
             1.5,
             1.0,
         )

@@ -478,17 +478,28 @@ export type VideoProps = {
   resizeMode?: "fill" | "contain" | "cover" | "none" | "scale-down";
 };
 
-/** The key prefix the renderer resolves into a clip's frame: the rest is the JSON `{ src, t }`. */
-const VIDEO_KEY = "nsh-motion-video:";
+/**
+ * The URL prefix of a clip's picture. It is an `asset:/` URL, which the access check accepts; the renderer
+ * resolves it into the clip's frame. The rest is `<microseconds>/<escaped source>`.
+ */
+const VIDEO_URL = "asset:/.nsh-motion-video/";
 
 /**
- * The clip's time at local frame `frame`, in whole microseconds. A negative frame shows the first frame, and
- * the time holds at `trimEnd`.
+ * The clip's source as one URL path segment, so that the access check sees no `%` or separator in it: the
+ * percent-encoding with `~` written for `%`. The renderer reverses it.
+ */
+function escapeSource(src: string): string {
+  return encodeURIComponent(src).replace(/~/g, "%7E").replace(/%/g, "~");
+}
+
+/**
+ * The clip's time at local frame `frame`, in whole microseconds. A negative frame shows the first frame. The time
+ * holds one microsecond before `trimEnd`, so the picture is the last frame before the end, as the audio ends there.
  */
 function clipMicros(frame: number, fps: number, rate: number, trimStart: number, trimEnd?: number): number {
-  let seconds = trimStart + (Math.max(frame, 0) / fps) * rate;
-  if (trimEnd !== undefined) seconds = Math.min(seconds, trimEnd);
-  return Math.round(seconds * 1e6);
+  let micros = Math.round((trimStart + (Math.max(frame, 0) / fps) * rate) * 1e6);
+  if (trimEnd !== undefined) micros = Math.min(micros, Math.round(trimEnd * 1e6) - 1);
+  return micros;
 }
 
 /**
@@ -531,7 +542,10 @@ export function Video(props: VideoProps) {
   if (isPreview()) {
     // The preview window holds NSH's own player paused at the same time; it plays no sound.
     let player: VideoRef | undefined;
-    effect(() => player?.seek(time() / 1e6));
+    effect(() => {
+      const seconds = time() / 1e6;
+      player?.seek(seconds);
+    });
     return (
       <NshVideo
         src={props.src}
@@ -546,7 +560,7 @@ export function Video(props: VideoProps) {
     );
   }
   // The key is read in JSX, so the picture follows the frame.
-  const picture = () => VIDEO_KEY + JSON.stringify({ src: props.src, t: time() });
+  const picture = () => `${VIDEO_URL}${time()}/${escapeSource(props.src)}`;
   return <Image src={picture()} style={box} />;
 }
 

@@ -1460,7 +1460,7 @@ fn a_frame_paints_with_the_fonts_registered_before_it() {
 
 /// A 2 x 1 image: a red pixel, then a green one. It is drawn with no file behind its key.
 fn red_green_pixels(key: &str, rect: Rect, fit: ImageFit, radii: Radii) -> DisplayList {
-    let pixels = Pixels { width: 2, height: 1, rgba: vec![255, 0, 0, 255, 0, 255, 0, 255] };
+    let pixels = Pixels { width: 2, height: 1, rgba: Arc::new(vec![255, 0, 0, 255, 0, 255, 0, 255]) };
     let mut list = DisplayList::new(ListSize::new(60.0, 60.0), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Image(ImageItem {
         rect,
@@ -1497,6 +1497,41 @@ fn pixel_images_stretch_into_their_box_and_keep_the_radius() {
     assert_eq!(pixel_at(&frame, 60, 45, 30), [0, 255, 0, 255], "the right half is the green pixel");
     // The corner lies outside the 8 px radius (about 9.9 px from the arc's centre).
     assert_eq!(pixel_at(&frame, 60, 11, 11), [0, 0, 0, 255], "the radius cuts the corner");
+}
+
+#[test]
+fn a_fine_pixel_pattern_downscaled_averages_to_its_mean() {
+    // A 400 x 400 checkerboard of 1 px squares, black and white, drawn into a 100 px box: each box pixel covers
+    // about 4 x 4 source pixels, so the picture is mid-gray instead of the aliased black or white of a nearest sample.
+    let size = 400usize;
+    let mut rgba = Vec::with_capacity(size * size * 4);
+    for y in 0..size {
+        for x in 0..size {
+            let value = if (x + y) % 2 == 0 { 255 } else { 0 };
+            rgba.extend_from_slice(&[value, value, value, 255]);
+        }
+    }
+    let mut list = DisplayList::new(ListSize::new(100.0, 100.0), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Image(ImageItem {
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        radii: Radii::default(),
+        key: Arc::from("nsh-motion-video:checker"),
+        data: None,
+        fit: ImageFit::Stretch,
+        natural_size: None,
+        position_x: AxisPosition::CENTER,
+        position_y: AxisPosition::CENTER,
+        opacity: 1.0,
+        tint: None,
+        blur: 0.0,
+        pixels: Some(Arc::new(Pixels { width: size as u32, height: size as u32, rgba: Arc::new(rgba) })),
+    }));
+    let mut frame = vec![0; 100 * 100 * 4];
+    Painter::new().paint(&list, &mut frame).unwrap();
+    for (x, y) in [(20, 20), (50, 50), (75, 30)] {
+        let value = pixel_at(&frame, 100, x, y)[0];
+        assert!((96..=160).contains(&value), "({x}, {y}) is {value}, not the mean of the checkerboard");
+    }
 }
 
 #[test]

@@ -371,6 +371,13 @@ impl Painter {
         };
         let natural = item.natural_size.unwrap_or(scene::Size::new(image.width() as f32, image.height() as f32));
         let target = fitted(item, natural);
+        // A pixel image drawn smaller than it is gets mipmaps, so that a fine pattern averages instead of aliasing.
+        let minified = target.width < image.width() as f32 || target.height < image.height() as f32;
+        let (image, mipmap) = match (item.pixels.is_some() && minified).then(|| image.with_default_mipmaps()).flatten()
+        {
+            Some(mipped) => (mipped, MipmapMode::Linear),
+            None => (image, MipmapMode::None),
+        };
         canvas.save();
         clip_rrect(canvas, item.rect, item.radii);
         let mut paint = SkPaint::default();
@@ -388,7 +395,7 @@ impl Painter {
             &image,
             None,
             sk_rect(target),
-            SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+            SamplingOptions::new(FilterMode::Linear, mipmap),
             &paint,
         );
         canvas.restore();
@@ -630,7 +637,17 @@ fn pixel_image(pixels: &Pixels) -> Option<Image> {
     }
     let info =
         ImageInfo::new((pixels.width as i32, pixels.height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
-    images::raster_from_data(&info, Data::new_copy(&pixels.rgba), row_bytes)
+    // Skia keeps the owner for as long as the data lives: the bytes are shared, not copied.
+    images::raster_from_data(&info, Data::new_with_owner(SharedBytes(Arc::clone(&pixels.rgba))), row_bytes)
+}
+
+/// The bytes of a pixel image, as Skia's data owner.
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
 }
 
 /// Where an image of `natural` size lands in its box: fitted by its resize mode, then positioned.
