@@ -114,6 +114,11 @@ and so do `--composition`, `--props`, `--fps` and `--system-fonts`.
 
 Lists each composition's id, size, fps, duration and seconds.
 
+### `nsh-motion skill [-o SKILL.md] [--force]`
+
+Prints the guide that teaches an AI coding agent to make videos, or writes it to a file, such as
+`.claude/skills/nsh-motion/SKILL.md` in your project.
+
 ### `nsh-motion inspect <video>`
 
 Prints ffprobe's codec, size, pixel format, frame rate, decoded frame count, BT.709 tags and whether

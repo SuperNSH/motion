@@ -169,16 +169,18 @@ function SlowZoom() {
   return <Img src={orb} style={{ width: 720, height: 720, borderRadius: 40, scale: [zoom(), zoom()] }} />;
 }
 ```
-**Background music and a sound effect.** Use `<Soundtrack />`, with the files in `assets/`. `from` is a frame number. Check that `inspect` reports `audio: yes`.
+**Background music that loops and fades, and a sound effect.** Use `<Soundtrack />`, with the files in `assets/`. `from` is a frame number. Check that `inspect` reports `audio: yes`.
 ```tsx
 import { Text, View } from "nsh";
-import { Audio } from "nsh-motion";
+import { Audio, interpolate, useVideoConfig } from "nsh-motion";
 
 function Soundtrack() {
+  const { durationInFrames: end } = useVideoConfig();
+  const music = (frame: number) => interpolate(frame, [0, 30, end - 30, end - 1], [0, 0.3, 0.3, 0]);
   return (
     <View style={{ alignItems: "center", gap: 24 }}>
       <Text style={{ color: "#f8fafc", fontSize: 72, fontWeight: 700 }}>Sound on</Text>
-      <Audio src="assets/tone.wav" volume={0.3} />
+      <Audio src="assets/tone.wav" loop volume={music} />
       <Audio src="assets/tone.wav" from={30} volume={0.8} />
     </View>
   );
@@ -290,7 +292,7 @@ Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezePr
 | `useVideoConfig` | `() => { width, height, fps, durationInFrames }` | Size, rate and length of the selected composition. |
 | `delayRender` | `(label?: string) => number` | Holds the frame until `continueRender(handle)`. Fails after 30 s. |
 | `continueRender` | `(handle: number) => void` | Releases one `delayRender` handle. |
-| `Audio` | `<Audio src from? trimStart? trimEnd? volume? />` | Registers a sound and renders nothing. `trimStart` and `trimEnd` are seconds; `volume` is 0 to 1. |
+| `Audio` | `<Audio src from? trimStart? trimEnd? volume? loop? />` | Registers a sound and renders nothing. `trimStart` and `trimEnd` are seconds; `volume` is 0 to 1, or a function of the clip's own frame. `loop` repeats it until its sequence or the composition ends. |
 | `Video` | `<Video src style? trimStart? trimEnd? playbackRate? volume? muted? resizeMode? />` | The frame of an imported video at the composition's time, with its sound. At a `playbackRate` other than 1, or inside `<Loop>`, it throws unless `muted` is set. |
 | `Img` | `<Img src style? />` | An image. `src` is an imported file. |
 | `Easing` | `linear, quad, cubic, sin, exp, circle, bezier(x1, y1, x2, y2), in(e), out(e), inOut(e)` | Curves: functions from progress 0 to 1. |

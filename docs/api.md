@@ -277,7 +277,7 @@ Every word lights up`);
 
 - `parseSrt(text)` and `parseVtt(text)` read subtitles into words, `{ text, startMs, endMs }`. A cue's time is shared out
   by the length of its words; inline WebVTT times (`<00:00:01.500>`) are exact. A subtitle file cannot be imported, so
-  paste its text or pass words with `--props @words.json`.
+  paste its text, or pass the words in a `--props @data.json` object.
 - `captionPages(words, { maxWords, maxGapMs })` groups words into pages (4 words and 600 ms unless given).
 - `<Captions>` takes `words`, `maxWords`, `maxGapMs`, `offsetMs` (positive shows the captions later), `style`, `wordStyle`
   and `activeStyle`. It sits at the bottom, white with the spoken word in yellow, 64 points tall when the shorter side is

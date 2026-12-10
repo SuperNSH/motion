@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `nsh-motion skill` prints a guide that teaches AI coding agents to make videos; `skills/nsh-motion/` holds it.
 - `nsh-motion`: `volume` on `<Audio>` and `<Video>` takes a function of the frame, for fades and ducking, and `<Audio loop>` repeats a clip.
 - `nsh-media`: `AudioInput` has `envelope`, `looped`, `loop_length_s` and `loop_offset_s`.
 - `nsh-motion`: `<Captions>`, `captionPages`, `parseSrt` and `parseVtt`: captions that highlight each word as it is spoken.
