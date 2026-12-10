@@ -78,7 +78,7 @@ are refused unless `--force`.
 | `--concurrency N` | `min(4, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
 | `--fps N` | composition's | Overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N. |
-| `--props JSON` | - | A JSON object merged over the composition's `defaultProps`. |
+| `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
@@ -100,7 +100,7 @@ finishes and is kept, unless ffmpeg stalls while finishing. A process killed wit
 
 ### `nsh-motion still <entry> -o out.png|out.jpg [--frame N] [--scale F]`
 
-Renders one composition frame: a lossless PNG (alpha kept), or a JPEG for a `.jpg` or `.jpeg` output. `--quality 1–100`
+Renders one composition frame: a lossless PNG (alpha kept), or a JPEG for a `.jpg` or `.jpeg` output; other extensions are refused. `--quality 1–100`
 (default 90) sets the JPEG quality and is ignored for PNG. `--motion-blur` and `--shutter` work as they do for `render`,
 and so do `--composition`, `--props`, `--fps` and `--system-fonts`.
 
@@ -333,10 +333,11 @@ Text uses the bundled Inter faces and the fonts the composition registers. An im
 one while the composition runs; a frame sees exactly the fonts registered before it. Family names match
 case-insensitively. Generic names (`sans-serif`, `serif`, `monospace`, `system-ui`) and unset families
 draw Inter. An unknown family also draws Inter, with one warning per family on stderr. A character the family lacks
-comes from the next registered family, then Inter. A weight with no face takes the nearest one.
+comes from the next registered family, then Inter, then the machine's own fonts. A weight with no face takes the nearest one.
 
-`--system-fonts` on `render`, `still` and `frames` adds the installed system fonts as the last fallback.
-It makes renders depend on the machine, so it is off by default.
+That last step is how emoji, Chinese or Arabic show without any setup. Those characters depend on the machine, so the
+first one prints a warning; register a font that has them to get the same video everywhere. `--system-fonts` on `render`,
+`still` and `frames` also lets `fontFamily` name an installed font.
 
 ## Shaders
 
@@ -377,8 +378,8 @@ when you need byte-identical MP4 files.
 
 The engine uses a manual clock, a fixed seed for `Math.random` (`<Composition seed>` overrides it),
 `Date.now()` starts at `1700000000000` and follows the video's clock, `en-US`/`UTC`, reduced motion off,
-light appearance and the bundled Inter faces and the fonts the composition registers (system fonts are off unless
-`--system-fonts` is given). Frames are pure functions of the frame index; a
+light appearance and the bundled Inter faces and the fonts the composition registers (the machine's fonts draw only the
+characters those lack, unless `--system-fonts` is given). Frames are pure functions of the frame index; a
 counter (`n += 1` per frame) is not frame-pure and will differ when a render starts elsewhere.
 
 ## How it works

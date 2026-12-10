@@ -1330,7 +1330,17 @@ const INTER_SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.ttf");
 
 /// A 320x100 list with one line of text, laid out by `engine` now and built with `version` fonts.
 fn text_list(engine: &SkiaTextEngine, version: u32, family: Option<&str>, weight: u16, italic: bool) -> DisplayList {
-    let content = "Hello, motion";
+    styled_list(engine, "Hello, motion", version, family, weight, italic)
+}
+
+fn styled_list(
+    engine: &SkiaTextEngine,
+    content: &str,
+    version: u32,
+    family: Option<&str>,
+    weight: u16,
+    italic: bool,
+) -> DisplayList {
     let style = ResolvedTextStyle {
         font_size: px(40.0),
         font_weight: weight,
@@ -1966,6 +1976,45 @@ fn painters_on_many_threads_draw_shared_fonts_identically() {
             .collect();
         for handle in handles {
             assert!(handle.join().expect("painter thread") == expected, "a thread drew the fonts differently");
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_character_no_registered_font_has_is_drawn_by_a_system_font() {
+    let registry = Arc::new(FontRegistry::new(false));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let han = paint_with(&registry, &styled_list(&engine, "漢", 0, None, 400, false));
+    let box_only = paint_with(&registry, &styled_list(&engine, "\u{10FFFE}", 0, None, 400, false));
+    assert!(han.chunks(4).any(|pixel| pixel[0] > 200), "the character is painted");
+    assert_ne!(han, box_only, "a system font draws it; U+10FFFE, which no font has, stays a box");
+}
+
+#[test]
+fn painters_on_many_threads_draw_system_fallback_text_identically() {
+    let registry = Arc::new(FontRegistry::new(false));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let list = styled_list(&engine, "漢字 text", 0, None, 400, false);
+    let mut painter = Painter::new();
+    painter.set_font_registry(registry.clone());
+    let expected = paint_on(&mut painter, &list);
+
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (registry, barrier, list) = (registry.clone(), &barrier, list.clone());
+                scope.spawn(move || {
+                    let mut painter = Painter::new();
+                    painter.set_font_registry(registry);
+                    barrier.wait();
+                    paint_on(&mut painter, &list)
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().expect("painter thread") == expected, "a thread drew the fallback text differently");
         }
     });
 }
