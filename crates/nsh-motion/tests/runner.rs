@@ -180,11 +180,12 @@ fn a_rust_app_builds_its_runner_and_the_command_runs_in_it() {
 
     let manifest = std::fs::read_to_string(runner.join("Cargo.toml")).unwrap();
     assert!(
-        manifest.contains("app_native_crate = { package = \"native-crate\", path = \"../../native\" }"),
+        manifest.contains("\"app_native_crate\" = { package = \"native-crate\", path = \"../../native\" }"),
         "{manifest}"
     );
     assert!(manifest.contains("nsh-motion = { path = \""), "{manifest}");
-    assert!(manifest.contains("nsh-core = { version = \"=0.9.0\", features = [\"declarations\"] }"), "{manifest}");
+    assert!(manifest.contains("features = [\"declarations\"] }"), "{manifest}");
+    assert!(!manifest.contains("nsh-core"), "{manifest}");
     let main = std::fs::read_to_string(runner.join("src").join("main.rs")).unwrap();
     assert!(main.contains(".with_ui_set(app_native_crate::__nsh_native_module())"), "{main}");
 
@@ -316,7 +317,10 @@ fn the_window_starts_nsh_on_the_entry_in_the_runner() {
     let dir = scratch("window");
     let entry = app(dir.path(), "{}\n");
     let nsh = dir.path().join("nsh");
-    script(&nsh, "echo \"args: $*\" > \"$NSH_FAKE_NSH_LOG\"\n");
+    script(
+        &nsh,
+        "echo \"args: $*\" > \"$NSH_FAKE_NSH_LOG\"\necho \"runner: ${NSH_MOTION_RUNNER-unset}\" >> \"$NSH_FAKE_NSH_LOG\"\n",
+    );
     let output = Command::new(binary())
         .arg("preview")
         .arg(&entry)
@@ -329,6 +333,8 @@ fn the_window_starts_nsh_on_the_entry_in_the_runner() {
     let log = std::fs::read_to_string(dir.path().join("nsh.log")).unwrap();
     assert!(log.starts_with("args: run "), "{log}");
     assert!(log.contains("--window-size"), "{log}");
+    // The window is nsh's, not the runner's: the runner's marker does not reach it.
+    assert!(log.contains("runner: unset"), "{log}");
 }
 
 #[test]
@@ -337,14 +343,14 @@ fn a_sigterm_to_the_parent_ends_a_runner_that_traps_int() {
     let entry = app(dir.path(), "{\"rust\": \"native\"}\n");
     let bin = signalled_runner(
         dir.path(),
-        "trap 'echo got-int > \"$NSH_FAKE_INT\"; exit 0' INT\necho started > \"$NSH_FAKE_RUNNER_LOG\"\nwhile :; do sleep 0.1; done\n",
+        "trap 'echo got-int > \"$NSH_FAKE_INT\"; exit 7' INT\necho started > \"$NSH_FAKE_RUNNER_LOG\"\nwhile :; do sleep 0.1; done\n",
     );
     let mut child = spawn_cli(dir.path(), &bin, &["compositions", entry.to_str().unwrap()]);
     wait_for(&dir.path().join("runner.log"), Duration::from_secs(20));
     terminate(&child);
     let status = wait_exit(&mut child, Duration::from_secs(15));
-    assert_eq!(status.code(), Some(130));
-    // The runner got SIGINT after its grace period and ended by its own trap.
+    // The runner got SIGINT after its grace period, and its own exit status is the command's.
+    assert_eq!(status.code(), Some(7));
     assert!(dir.path().join("int.log").exists());
 }
 
@@ -376,4 +382,28 @@ fn a_sigterm_during_the_build_ends_cargo_and_exits_130() {
     let status = wait_exit(&mut child, Duration::from_secs(30));
     assert_eq!(status.code(), Some(130));
     assert!(!dir.path().join("runner.log").exists());
+}
+
+#[test]
+fn the_state_directory_is_git_ignored_as_a_whole() {
+    let dir = scratch("gitignore");
+    let entry = app(dir.path(), "{\"rust\": \"native\"}\n");
+    let bin = fake_toolchain(dir.path());
+    let output = compositions(&entry, &bin, dir.path()).output().expect("the CLI runs");
+    assert!(output.status.success(), "{}", text(&output));
+    let ignore = dir.path().join("app").join(".nsh-motion").join(".gitignore");
+    assert_eq!(std::fs::read_to_string(ignore).unwrap(), "*\n");
+}
+
+#[test]
+fn an_ignore_file_the_user_wrote_is_kept() {
+    let dir = scratch("gitignore-kept");
+    let entry = app(dir.path(), "{\"rust\": \"native\"}\n");
+    let state = dir.path().join("app").join(".nsh-motion");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join(".gitignore"), "custom\n").unwrap();
+    let bin = fake_toolchain(dir.path());
+    let output = compositions(&entry, &bin, dir.path()).output().expect("the CLI runs");
+    assert!(output.status.success(), "{}", text(&output));
+    assert_eq!(std::fs::read_to_string(state.join(".gitignore")).unwrap(), "custom\n");
 }
