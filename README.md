@@ -280,6 +280,9 @@ includes the same three features, so CI downloads Skia instead of building it.
   unless `--bitrate` is given). `render` prints a note when that applies; use `--hardware software` for CRF.
 - `--encoder native` has no VP9 and no Ogg/Opus audio. Its CRF maps to a quality setting that only Apple silicon
   honours. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.
+- The native encoder (macOS) fails with `ERR_MEDIA_NATIVE` when neither input accepts data for 120 s, which a loaded
+  machine or a slow disk can reach with 8K or ProRes. A cancel during its final write waits up to 3 s for AVFoundation,
+  then returns; the output is removed when AVFoundation finishes.
 - A `delayRender` that is never released holds the frame for up to 30 s. Ctrl-C ends that wait and the render
   stops with `ERR_MOTION_CANCELLED`.
 - H.264, HEVC, ProRes 422 and JPEG have no alpha: each frame is composited over opaque black. A transparent

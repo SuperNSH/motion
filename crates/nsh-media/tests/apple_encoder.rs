@@ -198,19 +198,21 @@ fn first_frame_colours_survive_the_round_trip() {
             ("white", [255, 255, 255, 255]),
             ("grey", [128, 128, 128, 255]),
         ];
-        for (name, rgba) in colours {
-            let output = dir.path().join(format!("{name}.mp4"));
-            let config = native_config(&output, size, Fps::new(30, 1), 1, Codec::H264);
-            encode(config, [Frame::filled(size, rgba)]).unwrap();
-            let pixels = first_frame_rgba(&output, size);
-            let centre = (32 * 64 + 32) * 4;
-            for channel in 0..3 {
-                let got = pixels[centre + channel];
-                assert!(
-                    got.abs_diff(rgba[channel]) <= 4,
-                    "{name}: channel {channel} is {got}, expected {}",
-                    rgba[channel]
-                );
+        for (codec, extension) in [(Codec::H264, "mp4"), (Codec::Hevc, "mp4"), (Codec::ProRes422, "mov")] {
+            for (name, rgba) in colours {
+                let output = dir.path().join(format!("{name}-{codec}.{extension}"));
+                let config = native_config(&output, size, Fps::new(30, 1), 1, codec);
+                encode(config, [Frame::filled(size, rgba)]).unwrap();
+                let pixels = first_frame_rgba(&output, size);
+                let centre = (32 * 64 + 32) * 4;
+                for channel in 0..3 {
+                    let got = pixels[centre + channel];
+                    assert!(
+                        got.abs_diff(rgba[channel]) <= 4,
+                        "{codec} {name}: channel {channel} is {got}, expected {}",
+                        rgba[channel]
+                    );
+                }
             }
         }
     });
@@ -496,5 +498,50 @@ fn mono_44_1_khz_source_is_mixed() {
         assert!(info.has_audio);
         let audio = audio_duration(&output);
         assert!((audio - 2.0).abs() < 0.15, "audio duration {audio}");
+    });
+}
+
+#[test]
+fn a_cancel_during_finish_waits_for_the_writer_and_leaves_no_file() {
+    require_native!("a_cancel_during_finish_waits_for_the_writer_and_leaves_no_file");
+    watchdog(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let size = FrameSize::new(1280, 720);
+        let output = dir.path().join("finishing.mov");
+        let config = native_config(&output, size, Fps::new(30, 1), 120, Codec::ProRes422);
+        let mut encoder = Encoder::spawn(config).unwrap();
+        for index in 0..120 {
+            encoder.write_frame(&gradient(size, index)).unwrap();
+        }
+        let cancel = encoder.cancel_handle();
+        let finishing = thread::spawn(move || encoder.finish());
+        cancel.kill();
+        let killed = Instant::now();
+        let result = finishing.join().expect("the finish thread does not panic");
+        // Finishing faster than the cancel is also fine: then the result is Ok.
+        assert!(killed.elapsed() < Duration::from_secs(5), "the cancelled finish took {:?}", killed.elapsed());
+        if let Err(error) = &result {
+            assert!(matches!(error, MediaError::Writer(_)), "{error}");
+        }
+        // The render removes its partial file after a cancel; a write that finishes later would re-create it.
+        let _ = std::fs::remove_file(&output);
+        thread::sleep(Duration::from_secs(2));
+        assert!(!output.exists(), "the output was written again after the cancel");
+    });
+}
+
+#[test]
+fn a_missing_output_directory_is_a_typed_error() {
+    require_native!("a_missing_output_directory_is_a_typed_error");
+    watchdog(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("no-such-dir").join("out.mp4");
+        let size = FrameSize::new(64, 64);
+        let config = native_config(&output, size, Fps::new(30, 1), 1, Codec::H264);
+        match encode(config, [Frame::filled(size, [0, 0, 0, 255])]) {
+            Ok(_) => panic!("a video was written into a directory that does not exist"),
+            Err(error) => assert_eq!(error.code(), code::NATIVE, "{error}"),
+        }
+        assert!(!output.exists());
     });
 }
