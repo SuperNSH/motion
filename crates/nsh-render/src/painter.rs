@@ -25,7 +25,9 @@ use skia_safe::{
 };
 
 use crate::{
-    RenderError, fonts,
+    RenderError,
+    canvas::{self, SvgImage},
+    fonts,
     hash::Fnv,
     text::{ParagraphSpec, SkiaTextLayout, paragraph_from_spec},
 };
@@ -44,6 +46,8 @@ pub struct Painter {
     images: HashMap<Arc<str>, Image>,
     failed_images: HashMap<Arc<str>, String>,
     masks: HashMap<u64, Image>,
+    svgs: HashMap<Arc<str>, Arc<SvgImage>>,
+    pixel_ratio: f32,
     asset_root: Option<PathBuf>,
     skipped: usize,
 }
@@ -68,6 +72,8 @@ impl Painter {
             images: HashMap::new(),
             failed_images: HashMap::new(),
             masks: HashMap::new(),
+            svgs: HashMap::new(),
+            pixel_ratio: 1.0,
             asset_root: None,
             skipped: 0,
         }
@@ -99,6 +105,13 @@ impl Painter {
             {
                 errors.push(error);
             }
+            if let DisplayItem::Canvas(canvas_item) = item {
+                for image in canvas_item.drawing.images() {
+                    if let Err(error) = self.ensure_image(&image.uri, None) {
+                        errors.push(error);
+                    }
+                }
+            }
         }
         errors
     }
@@ -118,6 +131,7 @@ impl Painter {
         if out.len() != expected {
             return Err(RenderError::FrameSize { expected, actual: out.len() });
         }
+        self.pixel_ratio = list.pixel_ratio();
         let mut surface = match self.surface.take() {
             Some(surface) if self.surface_size == (width, height) => surface,
             _ => {
@@ -214,6 +228,7 @@ impl Painter {
                 DisplayItem::BoxShadow(shadow) => self.draw_shadow(canvas, shadow),
                 DisplayItem::Text(text) => self.draw_text(canvas, text),
                 DisplayItem::Image(image) => self.draw_image(canvas, image),
+                DisplayItem::Canvas(canvas_item) => canvas::draw_canvas(self, canvas, canvas_item),
             }
         }
     }
@@ -259,7 +274,7 @@ impl Painter {
         canvas.restore();
     }
 
-    fn paragraph(&mut self, spec: &ParagraphSpec, wrap: f32, override_color: Option<u32>) -> &Paragraph {
+    pub(crate) fn paragraph(&mut self, spec: &ParagraphSpec, wrap: f32, override_color: Option<u32>) -> &Paragraph {
         let mut hash = Fnv::new();
         spec.hash_into(&mut hash);
         hash.f32(wrap);
@@ -291,31 +306,16 @@ impl Painter {
             self.skipped += 1;
             return;
         }
+        if let Some(svg) = self.svgs.get(item.key.as_ref()).cloned() {
+            self.draw_svg(canvas, item, &svg);
+            return;
+        }
         let Some(image) = self.images.get(item.key.as_ref()).cloned() else {
             self.skipped += 1;
             return;
         };
         let natural = item.natural_size.unwrap_or(scene::Size::new(image.width() as f32, image.height() as f32));
-        let (natural_w, natural_h) = (natural.width.max(0.0001), natural.height.max(0.0001));
-        let (width, height) = match item.fit {
-            ImageFit::Stretch => (item.rect.width, item.rect.height),
-            ImageFit::Cover => {
-                let scale = (item.rect.width / natural_w).max(item.rect.height / natural_h);
-                (natural_w * scale, natural_h * scale)
-            }
-            ImageFit::Contain => {
-                let scale = (item.rect.width / natural_w).min(item.rect.height / natural_h);
-                (natural_w * scale, natural_h * scale)
-            }
-            ImageFit::Center => (natural.width, natural.height),
-            ImageFit::ScaleDown => {
-                let scale = (item.rect.width / natural_w).min(item.rect.height / natural_h).min(1.0);
-                (natural_w * scale, natural_h * scale)
-            }
-        };
-        let x = item.rect.x + item.position_x.resolve(item.rect.width - width);
-        let y = item.rect.y + item.position_y.resolve(item.rect.height - height);
-        let target = SceneRect::new(x, y, width, height);
+        let target = fitted(item, natural);
         canvas.save();
         clip_rrect(canvas, item.rect, item.radii);
         let mut paint = SkPaint::default();
@@ -337,6 +337,62 @@ impl Painter {
             &paint,
         );
         canvas.restore();
+    }
+
+    /// Draws an SVG image as vectors at the size its box gives it, under the clip, opacity, tint and
+    /// blur a raster image gets. Its natural size is the image's, else its points at the pixel ratio.
+    fn draw_svg(&mut self, canvas: &Canvas, item: &ImageItem, svg: &SvgImage) {
+        let natural =
+            item.natural_size.unwrap_or(scene::Size::new(svg.width * self.pixel_ratio, svg.height * self.pixel_ratio));
+        let target = fitted(item, natural);
+        let base = SkMatrix::new_all(
+            target.width / svg.width,
+            0.0,
+            target.x,
+            0.0,
+            target.height / svg.height,
+            target.y,
+            0.0,
+            0.0,
+            1.0,
+        );
+        let root = canvas.local_to_device_as_3x3();
+        canvas.save();
+        clip_rrect(canvas, item.rect, item.radii);
+        let mut paint = SkPaint::default();
+        paint.set_alpha_f(item.opacity.clamp(0.0, 1.0));
+        if let Some(tint) = item.tint
+            && let Some(filter) = color_filters::blend(rgba_color(tint), BlendMode::SrcIn)
+        {
+            paint.set_color_filter(filter);
+        }
+        if item.blur > 0.01 {
+            paint.set_image_filter(image_filters::blur((item.blur, item.blur), None, None, None));
+        }
+        let layered = item.opacity < 1.0 || item.tint.is_some() || item.blur > 0.01;
+        if layered {
+            canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+        }
+        canvas::replay(self, canvas, &svg.drawing, &[], root, base, self.pixel_ratio, false);
+        if layered {
+            canvas.restore();
+        }
+        canvas.restore();
+    }
+
+    /// The decoded raster under `key`, as [`Painter::ensure_image`] loaded it.
+    pub(crate) fn raster(&self, key: &str) -> Option<Image> {
+        self.images.get(key).cloned()
+    }
+
+    /// The SVG under `key`, as [`Painter::ensure_image`] parsed it.
+    pub(crate) fn svg(&self, key: &str) -> Option<Arc<SvgImage>> {
+        self.svgs.get(key).cloned()
+    }
+
+    /// Counts an item the painter could not draw.
+    pub(crate) fn skip(&mut self) {
+        self.skipped += 1;
     }
 
     /// Resolves an image key to the file it names: `asset:/…` under the asset root, `file:` URIs,
@@ -382,8 +438,8 @@ impl Painter {
         })
     }
 
-    fn ensure_image(&mut self, key: &Arc<str>, data: Option<&[u8]>) -> Result<(), RenderError> {
-        if self.images.contains_key(key.as_ref()) {
+    pub(crate) fn ensure_image(&mut self, key: &Arc<str>, data: Option<&[u8]>) -> Result<(), RenderError> {
+        if self.images.contains_key(key.as_ref()) || self.svgs.contains_key(key.as_ref()) {
             return Ok(());
         }
         if let Some(message) = self.failed_images.get(key.as_ref()) {
@@ -409,6 +465,21 @@ impl Painter {
                 }
             }
         };
+        if nsh_core::svg::sniff(&bytes) {
+            return match canvas::svg_image(&bytes) {
+                Ok(svg) => {
+                    if self.svgs.len() >= IMAGE_CACHE_LIMIT {
+                        self.svgs.clear();
+                    }
+                    self.svgs.insert(key.clone(), Arc::new(svg));
+                    Ok(())
+                }
+                Err(message) => {
+                    self.failed_images.insert(key.clone(), message.clone());
+                    Err(RenderError::image_decode(key, message))
+                }
+            };
+        }
         match Image::from_encoded(Data::new_copy(&bytes)) {
             Some(image) => {
                 if self.images.len() >= IMAGE_CACHE_LIMIT {
@@ -504,6 +575,30 @@ impl Painter {
         self.paragraphs.clear();
         Ok(())
     }
+}
+
+/// Where an image of `natural` size lands in its box: fitted by its resize mode, then positioned.
+fn fitted(item: &ImageItem, natural: scene::Size) -> SceneRect {
+    let (natural_w, natural_h) = (natural.width.max(0.0001), natural.height.max(0.0001));
+    let (width, height) = match item.fit {
+        ImageFit::Stretch => (item.rect.width, item.rect.height),
+        ImageFit::Cover => {
+            let scale = (item.rect.width / natural_w).max(item.rect.height / natural_h);
+            (natural_w * scale, natural_h * scale)
+        }
+        ImageFit::Contain => {
+            let scale = (item.rect.width / natural_w).min(item.rect.height / natural_h);
+            (natural_w * scale, natural_h * scale)
+        }
+        ImageFit::Center => (natural.width, natural.height),
+        ImageFit::ScaleDown => {
+            let scale = (item.rect.width / natural_w).min(item.rect.height / natural_h).min(1.0);
+            (natural_w * scale, natural_h * scale)
+        }
+    };
+    let x = item.rect.x + item.position_x.resolve(item.rect.width - width);
+    let y = item.rect.y + item.position_y.resolve(item.rect.height - height);
+    SceneRect::new(x, y, width, height)
 }
 
 fn draw_inset_shadow(canvas: &Canvas, shadow: &scene::Shadow, sigma: f32) {
@@ -676,7 +771,7 @@ fn last_stop(stops: &[scene::GradientStop]) -> Option<scene::Rgba> {
     stops.last().map(|stop| stop.color)
 }
 
-fn gradient_colors(stops: &[scene::GradientStop]) -> (Vec<Color4f>, Vec<f32>) {
+pub(crate) fn gradient_colors(stops: &[scene::GradientStop]) -> (Vec<Color4f>, Vec<f32>) {
     let mut colors: Vec<Color4f> = stops.iter().map(|stop| Color4f::from(rgba_color(stop.color))).collect();
     let mut positions: Vec<f32> = stops.iter().map(|stop| stop.offset.clamp(0.0, 1.0)).collect();
     if colors.is_empty() {
@@ -695,7 +790,7 @@ fn gradient_colors(stops: &[scene::GradientStop]) -> (Vec<Color4f>, Vec<f32>) {
     (colors, positions)
 }
 
-fn clip_rrect(canvas: &Canvas, rect: SceneRect, radii: scene::Radii) {
+pub(crate) fn clip_rrect(canvas: &Canvas, rect: SceneRect, radii: scene::Radii) {
     if radii.is_zero() {
         canvas.clip_rect(sk_rect(rect), ClipOp::Intersect, true);
     } else {

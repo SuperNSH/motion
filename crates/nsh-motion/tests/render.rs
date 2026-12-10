@@ -481,3 +481,15 @@ fn a_range_of_held_frames_is_renumbered_for_the_encoder() {
     let digest = lines[0].split_whitespace().nth(1).expect("a digest");
     assert!(lines.iter().all(|line| line.ends_with(digest)), "held frames repeat the pixels");
 }
+
+#[test]
+fn a_canvas_image_that_is_missing_fails_the_render() {
+    let dir = scratch("canvas-missing");
+    let output = dir.path().join("frame.png");
+    let job = StillJob::new(fixture("canvas-missing.tsx"), &output);
+    let Err(error) = render_still(&job) else {
+        panic!("a canvas that draws a missing image must fail the render");
+    };
+    assert!(matches!(error, nsh_motion::Error::Render(_)), "a render error: {error}");
+    assert!(error.to_string().contains("missing.png"), "the error names the image: {error}");
+}

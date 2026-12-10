@@ -25,12 +25,16 @@
 //!   opacity and extra transform.
 //! - `Text`: the layout into the node's content box, plus its attributed content and color.
 //! - `Image`: source, bytes, fit, object position, tint and blur.
+//! - `Canvas`: the recorded drawing, painted above the view's background and border and below its
+//!   children, clipped to its box. Its animated slots are read from the animator when the list is
+//!   built, so the list holds their values. An SVG image is a vector drawing too: text and `<image>`
+//!   elements inside it are not drawn, and its `currentColor` is black.
 //! - `LayoutDirection`: the surface's right-to-left flag.
 //!
 //! Items naming a node the scene does not know are ignored. Everything else is ignored and counted
 //! in [`SceneStats::ignored`] (by variant name): `TreeOrder`, `TrackStates`, `ProjectStates`,
 //! `Overflow`, `Events`, `ScrollConfig`, `ScrollContent`, `ScrollBy`, `Appearance`, `Keymap`,
-//! `StickyCells`, `ScrollBehavior`, `Refreshing`, `Canvas`, `Shader`, `GpuView`,
+//! `StickyCells`, `ScrollBehavior`, `Refreshing`, `Shader`, `GpuView`,
 //! `ShaderTransition`, `NavShader`, `ShaderInput`, `AnimationBindings` and `Animation` (both still
 //! reach the animator), `Gestures`, `ViewProps`, `AccessibilityLabel`, `LayoutAnimation`,
 //! `Input`, `InputValue`, `InputContent`, `ScreenConfig`, `NativeProps`, `ModalConfig`,

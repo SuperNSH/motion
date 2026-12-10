@@ -15,7 +15,7 @@ use nsh_core::{
     TextEngine, TextLayout, TextLine, TextOptions, geometry::px, platform::Locale,
 };
 use skia_safe::{
-    Color, FontStyle, Point,
+    Color, FontStyle, Paint as SkPaint, PaintStyle, Point,
     font_style::{Slant, Weight, Width},
     textlayout::{
         FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, StrutStyle, TextAlign as SkTextAlign,
@@ -173,6 +173,15 @@ pub(crate) struct ParagraphSpec {
     pub(crate) locale: Option<Locale>,
     pub(crate) shadow: Option<ShadowSpec>,
     pub(crate) strut: Option<RunStyle>,
+    /// Outlines the glyphs instead of filling them (canvas `strokeText`).
+    pub(crate) stroke: Option<TextStroke>,
+}
+
+/// A glyph outline's stroke: its width in points and its color (`0xRRGGBBAA`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TextStroke {
+    pub(crate) width: f32,
+    pub(crate) color: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +264,7 @@ impl ParagraphSpec {
                 sigma: shadow.radius.0 * 0.5,
             }),
             strut: text.paragraph_strut.as_ref().map(RunStyle::from_resolved),
+            stroke: None,
         }
     }
 
@@ -289,6 +299,14 @@ impl ParagraphSpec {
             Some(strut) => {
                 hash.u8(1);
                 strut.hash_into(hash);
+            }
+            None => hash.u8(0),
+        }
+        match self.stroke {
+            Some(stroke) => {
+                hash.u8(1);
+                hash.f32(stroke.width);
+                hash.u32(stroke.color);
             }
             None => hash.u8(0),
         }
@@ -425,6 +443,14 @@ fn build_paragraph(fonts: &FontCollection, spec: &ParagraphSpec) -> Paragraph {
 fn run_text_style(run: &RunStyle, spec: &ParagraphSpec) -> TextStyle {
     let mut style = TextStyle::new();
     style.set_color(argb(run.color));
+    if let Some(stroke) = spec.stroke {
+        let mut paint = SkPaint::default();
+        paint.set_anti_alias(true);
+        paint.set_style(PaintStyle::Stroke);
+        paint.set_stroke_width(stroke.width);
+        paint.set_color(argb(stroke.color));
+        style.set_foreground_paint(&paint);
+    }
     style.set_font_size(run.font_size.max(0.0));
     style.set_font_style(font_style(run.font_weight, run.italic));
     let family = run.family.as_deref().unwrap_or(DEFAULT_FONT_FAMILY);

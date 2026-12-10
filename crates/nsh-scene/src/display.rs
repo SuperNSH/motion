@@ -35,13 +35,14 @@
 
 use std::sync::Arc;
 
+use nsh_core::canvas as cv;
 use nsh_core::{
     AttributedText, Color, DecorationStyle, EllipsizeMode, FontSmoothing, ResolvedTextStyle, TextAlign, TextDecoration,
     TextLayout, TextShadow, TextTransform,
 };
 
 /// The version byte of the canonical hash encoding; bump it when the encoding changes.
-const HASH_VERSION: u32 = 2;
+const HASH_VERSION: u32 = 4;
 
 /// A straight (non-premultiplied) 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -545,6 +546,30 @@ impl std::fmt::Debug for ImageItem {
     }
 }
 
+/// The value of one animated slot of a canvas, resolved when the list is built.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CanvasValue {
+    /// A number.
+    Number(f32),
+    /// A color.
+    Color(Rgba),
+}
+
+/// A canvas ready to paint: its recorded drawing and the values of its animated slots.
+#[derive(Clone, Debug)]
+pub struct CanvasItem {
+    /// The canvas's box in device pixels; the drawing is clipped to it.
+    pub size: Size,
+    /// Device pixels per point: the drawing's coordinates are in points.
+    pub pixel_ratio: f32,
+    /// The drawing, with the view paints already resolved by the core.
+    pub drawing: Arc<cv::Drawing>,
+    /// The values of the drawing's slots, by index ([`cv::Drawing::slots`]).
+    pub slots: Vec<CanvasValue>,
+    /// Whether the surface is right to left: `start` and `end` align text to the other side.
+    pub rtl: bool,
+}
+
 /// One painter instruction. Coordinates are device pixels in the current space.
 #[derive(Clone, Debug)]
 pub enum DisplayItem {
@@ -611,6 +636,8 @@ pub enum DisplayItem {
     Text(TextItem),
     /// Draw an image.
     Image(ImageItem),
+    /// Draw a canvas's recorded drawing, clipped to its box.
+    Canvas(CanvasItem),
 }
 
 /// One frame's worth of drawing.
@@ -864,6 +891,346 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             }
             h.f32(image.blur);
         }
+        DisplayItem::Canvas(canvas) => {
+            h.u8(19);
+            h.bool(canvas.rtl);
+            h.size(canvas.size);
+            h.f32(canvas.pixel_ratio);
+            hash_drawing(h, &canvas.drawing);
+            h.u32(canvas.slots.len() as u32);
+            for value in &canvas.slots {
+                match *value {
+                    CanvasValue::Number(number) => {
+                        h.u8(0);
+                        h.f32(number);
+                    }
+                    CanvasValue::Color(color) => {
+                        h.u8(1);
+                        h.rgba(color);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Hashes what a canvas draws. Its `view_paints` and `nodes` are left out: the core resolves the
+/// first before it mounts a drawing, and the painter never reads the second.
+fn hash_drawing(h: &mut HashWriter, drawing: &cv::Drawing) {
+    h.u32(drawing.ops.len() as u32);
+    for op in &drawing.ops {
+        hash_canvas_op(h, op);
+    }
+}
+
+/// Hashes one canvas operation with every argument. The matches have no catch-all arm, so a new
+/// operation fails to build until it is hashed here.
+fn hash_canvas_op(h: &mut HashWriter, op: &cv::CanvasOp) {
+    use cv::CanvasOp as Op;
+    match op {
+        Op::Save => h.u8(1),
+        Op::Restore => h.u8(2),
+        Op::Translate(x, y) => {
+            h.u8(3);
+            hash_nums(h, &[*x, *y]);
+        }
+        Op::Scale(x, y) => {
+            h.u8(4);
+            hash_nums(h, &[*x, *y]);
+        }
+        Op::Rotate(angle) => {
+            h.u8(5);
+            hash_num(h, *angle);
+        }
+        Op::Transform(matrix) => {
+            h.u8(6);
+            hash_nums(h, matrix);
+        }
+        Op::SetTransform(matrix) => {
+            h.u8(7);
+            hash_nums(h, matrix);
+        }
+        Op::BeginPath => h.u8(8),
+        Op::Path(path) => {
+            h.u8(9);
+            hash_path_op(h, path);
+        }
+        Op::Fill(path, rule) => {
+            h.u8(10);
+            hash_opt_path(h, path);
+            h.u8(*rule as u8);
+        }
+        Op::Stroke(path) => {
+            h.u8(11);
+            hash_opt_path(h, path);
+        }
+        Op::Clip(path, rule) => {
+            h.u8(12);
+            hash_opt_path(h, path);
+            h.u8(*rule as u8);
+        }
+        Op::FillRect(rect) => {
+            h.u8(13);
+            hash_nums(h, rect);
+        }
+        Op::StrokeRect(rect) => {
+            h.u8(14);
+            hash_nums(h, rect);
+        }
+        Op::ClearRect(rect) => {
+            h.u8(15);
+            hash_nums(h, rect);
+        }
+        Op::FillStyle(paint) => {
+            h.u8(16);
+            hash_canvas_paint(h, paint);
+        }
+        Op::StrokeStyle(paint) => {
+            h.u8(17);
+            hash_canvas_paint(h, paint);
+        }
+        Op::LineWidth(width) => {
+            h.u8(18);
+            hash_num(h, *width);
+        }
+        Op::LineCap(cap) => {
+            h.u8(19);
+            h.u8(*cap as u8);
+        }
+        Op::LineJoin(join) => {
+            h.u8(20);
+            h.u8(*join as u8);
+        }
+        Op::MiterLimit(limit) => {
+            h.u8(21);
+            h.f32(*limit);
+        }
+        Op::LineDash(segments) => {
+            h.u8(22);
+            h.u32(segments.len() as u32);
+            for segment in segments.iter() {
+                h.f32(segment.0);
+            }
+        }
+        Op::LineDashOffset(offset) => {
+            h.u8(23);
+            hash_num(h, *offset);
+        }
+        Op::GlobalAlpha(alpha) => {
+            h.u8(24);
+            hash_num(h, *alpha);
+        }
+        Op::Composite(composite) => {
+            h.u8(25);
+            h.u8(*composite as u8);
+        }
+        Op::ShadowColor(color) => {
+            h.u8(26);
+            h.u32(color.0);
+        }
+        Op::ShadowBlur(blur) => {
+            h.u8(27);
+            h.f32(blur.0);
+        }
+        Op::ShadowOffset(offset) => {
+            h.u8(28);
+            h.f32(offset.x.0);
+            h.f32(offset.y.0);
+        }
+        Op::Font(font) => {
+            h.u8(29);
+            hash_canvas_font(h, font);
+        }
+        Op::FontVariantNumeric(numeric) => {
+            h.u8(30);
+            h.u8(numeric.0);
+        }
+        Op::TextAlign(align) => {
+            h.u8(31);
+            h.u8(*align as u8);
+        }
+        Op::TextBaseline(baseline) => {
+            h.u8(32);
+            h.u8(*baseline as u8);
+        }
+        Op::FillText { text, x, y, max_width } => {
+            h.u8(33);
+            hash_text(h, text, *x, *y, *max_width);
+        }
+        Op::StrokeText { text, x, y, max_width } => {
+            h.u8(34);
+            hash_text(h, text, *x, *y, *max_width);
+        }
+        Op::DrawImage { image, source, dest } => {
+            h.u8(35);
+            h.str(&image.uri);
+            match source {
+                Some(source) => {
+                    h.bool(true);
+                    h.f32(source.origin.x.0);
+                    h.f32(source.origin.y.0);
+                    h.f32(source.size.width.0);
+                    h.f32(source.size.height.0);
+                }
+                None => h.bool(false),
+            }
+            hash_nums(h, dest);
+        }
+    }
+}
+
+fn hash_num(h: &mut HashWriter, num: cv::Num) {
+    match num {
+        cv::Num::Const(value) => {
+            h.u8(0);
+            h.f32(value);
+        }
+        cv::Num::Slot(slot) => {
+            h.u8(1);
+            h.u32(u32::from(slot));
+        }
+    }
+}
+
+fn hash_nums(h: &mut HashWriter, nums: &[cv::Num]) {
+    for num in nums {
+        hash_num(h, *num);
+    }
+}
+
+fn hash_text(h: &mut HashWriter, text: &str, x: cv::Num, y: cv::Num, max_width: Option<nsh_core::geometry::Points>) {
+    h.str(text);
+    hash_num(h, x);
+    hash_num(h, y);
+    match max_width {
+        Some(width) => {
+            h.bool(true);
+            h.f32(width.0);
+        }
+        None => h.bool(false),
+    }
+}
+
+fn hash_canvas_font(h: &mut HashWriter, font: &cv::CanvasFont) {
+    h.f32(font.size.0);
+    h.u32(u32::from(font.weight));
+    h.bool(font.italic);
+    match &font.family {
+        Some(family) => {
+            h.bool(true);
+            h.str(family);
+        }
+        None => h.bool(false),
+    }
+    h.u8(font.variant.0);
+}
+
+fn hash_opt_path(h: &mut HashWriter, path: &Option<cv::Path>) {
+    match path {
+        Some(path) => {
+            h.bool(true);
+            h.u32(path.len() as u32);
+            for op in path.iter() {
+                hash_path_op(h, op);
+            }
+        }
+        None => h.bool(false),
+    }
+}
+
+/// Hashes one path operation; the same match shape as [`hash_canvas_op`].
+fn hash_path_op(h: &mut HashWriter, op: &cv::PathOp) {
+    match op {
+        cv::PathOp::MoveTo(x, y) => {
+            h.u8(1);
+            hash_nums(h, &[*x, *y]);
+        }
+        cv::PathOp::LineTo(x, y) => {
+            h.u8(2);
+            hash_nums(h, &[*x, *y]);
+        }
+        cv::PathOp::QuadTo(values) => {
+            h.u8(3);
+            hash_nums(h, values);
+        }
+        cv::PathOp::CubicTo(values) => {
+            h.u8(4);
+            hash_nums(h, values);
+        }
+        cv::PathOp::Arc { x, y, radius, start, end, ccw } => {
+            h.u8(5);
+            hash_nums(h, &[*x, *y, *radius, *start, *end]);
+            h.bool(*ccw);
+        }
+        cv::PathOp::ArcTo(values) => {
+            h.u8(6);
+            hash_nums(h, values);
+        }
+        cv::PathOp::Ellipse { geometry, start, end, ccw } => {
+            h.u8(7);
+            hash_nums(h, geometry);
+            hash_nums(h, &[*start, *end]);
+            h.bool(*ccw);
+        }
+        cv::PathOp::Rect(values) => {
+            h.u8(8);
+            hash_nums(h, values);
+        }
+        cv::PathOp::RoundRect(corners, radii) => {
+            h.u8(9);
+            hash_nums(h, corners);
+            hash_nums(h, radii);
+        }
+        cv::PathOp::Close => h.u8(10),
+    }
+}
+
+fn hash_canvas_paint(h: &mut HashWriter, paint: &cv::Paint) {
+    match paint {
+        cv::Paint::Color(color) => {
+            h.u8(0);
+            h.u32(color.0);
+        }
+        cv::Paint::Slot(slot) => {
+            h.u8(1);
+            h.u32(u32::from(*slot));
+        }
+        cv::Paint::Gradient(gradient) => {
+            h.u8(2);
+            hash_canvas_gradient(h, gradient);
+        }
+    }
+}
+
+fn hash_canvas_gradient(h: &mut HashWriter, gradient: &cv::CanvasGradient) {
+    match gradient.shape {
+        cv::GradientShape::Linear { start, end } => {
+            h.u8(0);
+            h.f32(start.x.0);
+            h.f32(start.y.0);
+            h.f32(end.x.0);
+            h.f32(end.y.0);
+        }
+        cv::GradientShape::Radial { start, start_radius, end, end_radius } => {
+            h.u8(1);
+            h.f32(start.x.0);
+            h.f32(start.y.0);
+            h.f32(start_radius.0);
+            h.f32(end.x.0);
+            h.f32(end.y.0);
+            h.f32(end_radius.0);
+        }
+        cv::GradientShape::Conic { start_angle, center } => {
+            h.u8(2);
+            h.f32(start_angle.0);
+            h.f32(center.x.0);
+            h.f32(center.y.0);
+        }
+    }
+    h.u32(gradient.stops.len() as u32);
+    for (offset, color) in &gradient.stops {
+        h.f32(offset.0);
+        h.u32(color.0);
     }
 }
 
@@ -1159,5 +1526,194 @@ mod tests {
     fn display_list_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<DisplayList>();
+    }
+
+    fn canvas_hash(ops: Vec<cv::CanvasOp>, slots: Vec<CanvasValue>) -> [u8; 32] {
+        let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+        list.push(DisplayItem::Canvas(CanvasItem {
+            size: Size::new(10.0, 10.0),
+            pixel_ratio: 1.0,
+            drawing: Arc::new(cv::Drawing { ops, ..Default::default() }),
+            slots,
+            rtl: false,
+        }));
+        list.hash()
+    }
+
+    #[test]
+    fn every_canvas_and_path_operation_hashes_each_argument() {
+        use cv::{
+            CanvasFont, CanvasGradient, CanvasImage, CanvasOp as Op, CanvasTextAlign, CanvasTextBaseline, Composite,
+            FillRule, LineCap, LineJoin, Num, Paint as CPaint, PathOp as P,
+        };
+        use nsh_core::{
+            FontVariant,
+            geometry::{Bounds, Percentage, Points, ScaledPixels, Size as GSize, point},
+        };
+        let c = Num::Const;
+        let s = Num::Slot;
+        let p = Points;
+        let red = Color::rgba(255, 0, 0, 255);
+        let blue = Color::rgba(0, 0, 255, 255);
+        let grad = |end: f32, stop: Color| {
+            let mut g = CanvasGradient::linear(point(Points(0.0), Points(0.0)), point(Points(end), Points(0.0)));
+            g.stops = vec![(Percentage(0.0), stop)];
+            CPaint::Gradient(Arc::new(g))
+        };
+        let path = |ops: Vec<P>| -> Option<cv::Path> { Some(Arc::from(ops)) };
+        let rect = |x: f32| [c(x), c(0.0), c(1.0), c(1.0)];
+        let source = |x: f32| {
+            Some(Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(0.0)),
+                GSize::new(ScaledPixels(1.0), ScaledPixels(1.0)),
+            ))
+        };
+        let font = |size: f32| CanvasFont { size: p(size), ..Default::default() };
+        let text = |text: &str, x: f32, max: Option<f32>| Op::FillText {
+            text: Arc::from(text),
+            x: c(x),
+            y: c(0.0),
+            max_width: max.map(p),
+        };
+        let mut pairs: Vec<(Op, Op)> = vec![
+            (Op::Save, Op::Restore),
+            (Op::Translate(c(1.0), c(2.0)), Op::Translate(c(1.0), c(3.0))),
+            (Op::Scale(c(1.0), c(2.0)), Op::Scale(c(1.0), c(3.0))),
+            (Op::Rotate(c(1.0)), Op::Rotate(c(2.0))),
+            (
+                Op::Transform([c(1.0), c(0.0), c(0.0), c(1.0), c(0.0), c(0.0)]),
+                Op::Transform([c(1.0), c(0.0), c(0.0), c(1.0), c(0.0), c(1.0)]),
+            ),
+            (
+                Op::SetTransform([c(1.0), c(0.0), c(0.0), c(1.0), c(0.0), c(0.0)]),
+                Op::SetTransform([c(1.0), c(0.0), c(0.0), c(1.0), c(0.0), c(1.0)]),
+            ),
+            (Op::BeginPath, Op::Restore),
+            (Op::Fill(None, FillRule::NonZero), Op::Fill(None, FillRule::EvenOdd)),
+            (Op::Fill(path(vec![P::Close]), FillRule::NonZero), Op::Fill(None, FillRule::NonZero)),
+            (Op::Stroke(None), Op::Stroke(path(vec![P::Close]))),
+            (Op::Clip(None, FillRule::NonZero), Op::Clip(None, FillRule::EvenOdd)),
+            (Op::FillRect(rect(0.0)), Op::FillRect(rect(1.0))),
+            (Op::StrokeRect(rect(0.0)), Op::StrokeRect(rect(1.0))),
+            (Op::ClearRect(rect(0.0)), Op::ClearRect(rect(1.0))),
+            (Op::FillStyle(CPaint::Color(red)), Op::FillStyle(CPaint::Color(blue))),
+            (Op::FillStyle(CPaint::Slot(0)), Op::FillStyle(CPaint::Slot(1))),
+            (Op::FillStyle(grad(1.0, red)), Op::FillStyle(grad(2.0, red))),
+            (Op::FillStyle(grad(1.0, red)), Op::FillStyle(grad(1.0, blue))),
+            (Op::StrokeStyle(CPaint::Color(red)), Op::StrokeStyle(CPaint::Color(blue))),
+            (Op::LineWidth(c(1.0)), Op::LineWidth(s(0))),
+            (Op::LineCap(LineCap::Butt), Op::LineCap(LineCap::Round)),
+            (Op::LineJoin(LineJoin::Miter), Op::LineJoin(LineJoin::Bevel)),
+            (Op::MiterLimit(1.0), Op::MiterLimit(2.0)),
+            (Op::LineDash(Arc::from(vec![p(1.0), p(2.0)])), Op::LineDash(Arc::from(vec![p(1.0), p(2.0), p(3.0)]))),
+            (Op::LineDash(Arc::from(vec![p(1.0), p(2.0)])), Op::LineDash(Arc::from(vec![p(1.0), p(3.0)]))),
+            (Op::LineDashOffset(c(1.0)), Op::LineDashOffset(c(2.0))),
+            (Op::GlobalAlpha(c(0.5)), Op::GlobalAlpha(c(0.6))),
+            (Op::Composite(Composite::SourceOver), Op::Composite(Composite::Multiply)),
+            (Op::ShadowColor(red), Op::ShadowColor(blue)),
+            (Op::ShadowBlur(p(1.0)), Op::ShadowBlur(p(2.0))),
+            (Op::ShadowOffset(point(p(1.0), p(0.0))), Op::ShadowOffset(point(p(2.0), p(0.0)))),
+            (Op::Font(font(10.0)), Op::Font(font(11.0))),
+            (Op::Font(font(10.0)), Op::Font(CanvasFont { family: Some(Arc::from("Inter")), ..font(10.0) })),
+            (Op::Font(font(10.0)), Op::Font(CanvasFont { weight: 700, ..font(10.0) })),
+            (Op::Font(font(10.0)), Op::Font(CanvasFont { italic: true, ..font(10.0) })),
+            (Op::Font(font(10.0)), Op::Font(CanvasFont { variant: FontVariant(1), ..font(10.0) })),
+            (Op::FontVariantNumeric(FontVariant(0)), Op::FontVariantNumeric(FontVariant(1))),
+            (Op::TextAlign(CanvasTextAlign::Start), Op::TextAlign(CanvasTextAlign::Center)),
+            (Op::TextBaseline(CanvasTextBaseline::Alphabetic), Op::TextBaseline(CanvasTextBaseline::Top)),
+            (text("a", 0.0, None), text("b", 0.0, None)),
+            (text("a", 0.0, None), text("a", 1.0, None)),
+            (text("a", 0.0, None), text("a", 0.0, Some(5.0))),
+            (
+                Op::StrokeText { text: Arc::from("a"), x: c(0.0), y: c(0.0), max_width: None },
+                Op::StrokeText { text: Arc::from("a"), x: c(0.0), y: c(0.0), max_width: Some(p(5.0)) },
+            ),
+            (
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: None, dest: rect(0.0) },
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("b.png") }, source: None, dest: rect(0.0) },
+            ),
+            (
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: None, dest: rect(0.0) },
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: source(0.0), dest: rect(0.0) },
+            ),
+            (
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: source(0.0), dest: rect(0.0) },
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: source(1.0), dest: rect(0.0) },
+            ),
+            (
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: None, dest: rect(0.0) },
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: None, dest: rect(1.0) },
+            ),
+        ];
+        let path_ops: Vec<(P, P)> = vec![
+            (P::MoveTo(c(1.0), c(2.0)), P::MoveTo(c(1.0), c(3.0))),
+            (P::LineTo(c(1.0), c(2.0)), P::LineTo(c(1.0), c(3.0))),
+            (P::QuadTo([c(1.0), c(2.0), c(3.0), c(4.0)]), P::QuadTo([c(1.0), c(2.0), c(3.0), c(5.0)])),
+            (
+                P::CubicTo([c(1.0), c(2.0), c(3.0), c(4.0), c(5.0), c(6.0)]),
+                P::CubicTo([c(1.0), c(2.0), c(3.0), c(4.0), c(5.0), c(7.0)]),
+            ),
+            (
+                P::Arc { x: c(0.0), y: c(0.0), radius: c(1.0), start: c(0.0), end: c(1.0), ccw: false },
+                P::Arc { x: c(0.0), y: c(0.0), radius: c(1.0), start: c(0.0), end: c(1.0), ccw: true },
+            ),
+            (P::ArcTo([c(1.0), c(2.0), c(3.0), c(4.0), c(5.0)]), P::ArcTo([c(1.0), c(2.0), c(3.0), c(4.0), c(6.0)])),
+            (
+                P::Ellipse {
+                    geometry: [c(0.0), c(0.0), c(1.0), c(2.0), c(0.0)],
+                    start: c(0.0),
+                    end: c(1.0),
+                    ccw: false,
+                },
+                P::Ellipse {
+                    geometry: [c(0.0), c(0.0), c(1.0), c(3.0), c(0.0)],
+                    start: c(0.0),
+                    end: c(1.0),
+                    ccw: false,
+                },
+            ),
+            (
+                P::Ellipse {
+                    geometry: [c(0.0), c(0.0), c(1.0), c(2.0), c(0.0)],
+                    start: c(0.0),
+                    end: c(1.0),
+                    ccw: false,
+                },
+                P::Ellipse {
+                    geometry: [c(0.0), c(0.0), c(1.0), c(2.0), c(0.0)],
+                    start: c(0.0),
+                    end: c(1.0),
+                    ccw: true,
+                },
+            ),
+            (P::Rect([c(0.0), c(0.0), c(1.0), c(1.0)]), P::Rect([c(0.0), c(0.0), c(1.0), c(2.0)])),
+            (
+                P::RoundRect([c(0.0), c(0.0), c(1.0), c(1.0)], [c(1.0); 4]),
+                P::RoundRect([c(0.0), c(0.0), c(1.0), c(1.0)], [c(2.0); 4]),
+            ),
+            (P::Close, P::MoveTo(c(0.0), c(0.0))),
+        ];
+        pairs.extend(path_ops.into_iter().map(|(a, b)| (Op::Path(a), Op::Path(b))));
+        for (a, b) in &pairs {
+            assert_ne!(
+                canvas_hash(vec![a.clone()], vec![]),
+                canvas_hash(vec![b.clone()], vec![]),
+                "{a:?} and {b:?} hash alike"
+            );
+            assert_eq!(
+                canvas_hash(vec![a.clone()], vec![]),
+                canvas_hash(vec![a.clone()], vec![]),
+                "{a:?} hashes unequal to itself"
+            );
+        }
+    }
+
+    #[test]
+    fn a_color_slot_value_changes_the_hash() {
+        let ops = vec![cv::CanvasOp::FillStyle(cv::Paint::Slot(0))];
+        let red = CanvasValue::Color(Rgba::new(255, 0, 0, 255));
+        let blue = CanvasValue::Color(Rgba::new(0, 0, 255, 255));
+        assert_ne!(canvas_hash(ops.clone(), vec![red]), canvas_hash(ops.clone(), vec![blue]));
+        assert_eq!(canvas_hash(ops.clone(), vec![red]), canvas_hash(ops, vec![red]));
     }
 }
