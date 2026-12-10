@@ -84,8 +84,8 @@ fn assert_same_as_forward(path: &Path) {
     let source = source(path);
     let forward = read_forward(&source);
     assert_eq!(forward.len(), source.info().frames());
-    for k in 0..forward.len() {
-        assert!(seek_to(&source, k) == forward[k], "frame {k} of {} differs between a seek and a read", path.display());
+    for (k, read) in forward.iter().enumerate() {
+        assert!(seek_to(&source, k) == *read, "frame {k} of {} differs between a seek and a read", path.display());
     }
 }
 

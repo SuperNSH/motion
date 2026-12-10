@@ -494,11 +494,11 @@ function escapeSource(src: string): string {
 
 /**
  * The clip's time at local frame `frame`, in whole microseconds. A negative frame shows the first frame. The time
- * holds one microsecond before `trimEnd`, so the picture is the last frame before the end, as the audio ends there.
+ * holds ten microseconds before `trimEnd` (more than the renderer's rounding), so the picture is the last frame before the end, as the audio ends there.
  */
 function clipMicros(frame: number, fps: number, rate: number, trimStart: number, trimEnd?: number): number {
   let micros = Math.round((trimStart + (Math.max(frame, 0) / fps) * rate) * 1e6);
-  if (trimEnd !== undefined) micros = Math.min(micros, Math.round(trimEnd * 1e6) - 1);
+  if (trimEnd !== undefined) micros = Math.min(micros, Math.round(trimEnd * 1e6) - 10);
   return micros;
 }
 
