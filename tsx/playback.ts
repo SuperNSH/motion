@@ -11,6 +11,7 @@ export type FrameRange = { first: number; last: number };
 export type PlaybackStep = { frame: number; playing: boolean };
 
 /** The frame `elapsedMs` after playback started at `startFrame`: start + floor(elapsed * fps * rate). */
+// Mirrored in crates/nsh-motion/src/exact.html (its copy of these functions): change both together.
 export function frameAt(startFrame: number, elapsedMs: number, fps: number, rate: number): number {
   return startFrame + Math.floor((elapsedMs * fps * rate) / 1000);
 }
@@ -23,6 +24,7 @@ function mod(value: number, length: number): number {
  * The playhead `elapsedMs` after playback started at `startFrame`, inside `range`: it wraps to the
  * range's first frame when `loop` is on, and holds at the last frame, stopped, otherwise.
  */
+// Mirrored in crates/nsh-motion/src/exact.html: change both together.
 export function playbackFrame(
   startFrame: number,
   elapsedMs: number,
@@ -71,6 +73,7 @@ function pad(value: number): string {
 }
 
 /** `mm:ss.ff` for `frame` at `fps` frames a second: `ff` counts the frames within the second. */
+// Mirrored in crates/nsh-motion/src/exact.html: change both together.
 export function timecode(frame: number, fps: number): string {
   const rate = Math.max(1, Math.round(fps));
   const count = Math.max(0, Math.floor(frame));

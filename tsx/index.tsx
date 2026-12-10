@@ -11,6 +11,8 @@ import { cleanup, createAnimatedValue, Easing as NshEasing, effect, host, Image,
 import type { AnimatedNode, JSX, VideoRef, ViewStyle } from "nsh";
 
 import {
+  fpsOverride,
+  isLive,
   type CompositionEntry,
   ConfigContext,
   DEFAULT_CONFIG,
@@ -80,7 +82,7 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
 /** Posting is best-effort: a real app preview has no driver listening. */
 function send(name: string, data: unknown): void {
   // The preview has no driver: it posts nothing, so an app that only previews needs no host capability.
-  if (isPreview()) return;
+  if (isLive()) return;
   try {
     host.post(name, data);
   } catch {
@@ -95,12 +97,14 @@ function send(name: string, data: unknown): void {
 export function Composition<P extends object>(props: CompositionProps<P>) {
   const id = props.id;
   const seed = props.seed;
+  // `--fps` overrides the composition's own frame rate everywhere below: the registration, the window, the clock.
+  const fps = fpsOverride ?? props.fps;
   // Every mount registers; the driver rejects two compositions with one id.
   send("nsh-motion:composition", {
     id,
     width: props.width,
     height: props.height,
-    fps: props.fps,
+    fps,
     durationInFrames: props.durationInFrames,
     seed: typeof seed === "number" && Number.isFinite(seed) ? seed : null,
     background: props.background ?? null,
@@ -112,7 +116,7 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
       id,
       width: props.width,
       height: props.height,
-      fps: props.fps,
+      fps,
       durationInFrames: props.durationInFrames,
       background: props.background,
       component: props.component as unknown as CompositionEntry["component"],
@@ -126,16 +130,16 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
   const config: VideoConfig = {
     width: props.width,
     height: props.height,
-    fps: props.fps,
+    fps,
     durationInFrames: props.durationInFrames,
   };
   // The composition's clock: its value is the frame, so styles read it without JS. It is started
   // at mount, before the driver's first tick at t = 0, and holds its last value after the end.
   const clock = createAnimatedValue(0);
   // A bad duration or fps is left to the driver, which reports it as its own error.
-  if (props.durationInFrames > 0 && Number.isFinite(props.durationInFrames) && props.fps > 0 && Number.isFinite(props.fps)) {
+  if (props.durationInFrames > 0 && Number.isFinite(props.durationInFrames) && fps > 0 && Number.isFinite(fps)) {
     clock.timing(props.durationInFrames, {
-      duration: (props.durationInFrames / props.fps) * 1000,
+      duration: (props.durationInFrames / fps) * 1000,
       easing: NshEasing.linear,
     });
   }
@@ -539,8 +543,8 @@ export function Video(props: VideoProps) {
   const time = () => clipMicros(frame(), fps, rate, trimStart, trimEnd);
   // An image has no size of its own before its frame is decoded: the box fills its parent unless `style` sizes it.
   const box = { objectFit: props.resizeMode ?? "contain", width: "100%", height: "100%", ...props.style };
-  if (isPreview()) {
-    // The preview window holds NSH's own player paused at the same time; it plays no sound.
+  if (isLive()) {
+    // A live app (the preview, or a Player) holds NSH's own player paused at the frame; it plays no sound.
     let player: VideoRef | undefined;
     effect(() => {
       const seconds = time() / 1e6;

@@ -491,6 +491,8 @@ fn sound_at_another_rate_or_in_a_loop_needs_muted() {
     assert!(error.to_string().contains("<Loop>"), "{error}");
 }
 
+// pgrep is Unix-only, so the leak check runs there.
+#[cfg(unix)]
 #[test]
 fn a_render_cancelled_in_a_long_video_ends_within_five_seconds_and_leaves_no_decoder() {
     if !have_ffmpeg() {

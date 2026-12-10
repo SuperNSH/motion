@@ -1286,3 +1286,19 @@ fn rows_that_hold_a_delay_render_are_shown_whole_in_the_frame_of_a_jump() {
     assert_eq!(colour_at(&frames[5], 50, 60), [0, 0, 255], "the row the jump shows is released");
     assert!((0..200).all(|y| colour_at(&frames[5], 50, y) != [128, 128, 128]), "no row of the jump is still grey");
 }
+
+#[test]
+fn an_fps_override_renders_the_same_frames_at_the_new_rate() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("fps-override");
+    let output = dir.path().join("fps.mp4");
+    let mut job = RenderJob::new(fixture("fps-override.tsx"), &output);
+    job.fps = Some(60.0);
+    job.hardware = nsh_media::Hardware::Software;
+    render(&job, |_| {}).expect("renders");
+    let info = probe(&output).expect("probes");
+    assert_eq!(info.frames, 30, "the frame count stays");
+    assert_eq!(info.fps.as_arg(), "60/1");
+}

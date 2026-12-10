@@ -119,6 +119,9 @@ struct RenderArgs {
     /// Device pixels per point: 0.5 renders half resolution.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
+    /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
+    #[arg(long, value_name = "FPS")]
+    fps: Option<f64>,
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
@@ -155,6 +158,9 @@ struct StillArgs {
     /// Device pixels per point.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
+    /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
+    #[arg(long, value_name = "FPS")]
+    fps: Option<f64>,
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
@@ -191,6 +197,9 @@ struct FramesArgs {
     /// Device pixels per point.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
+    /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
+    #[arg(long, value_name = "FPS")]
+    fps: Option<f64>,
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
@@ -477,6 +486,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.frames = args.frames;
     job.concurrency = args.concurrency;
     job.scale = args.scale;
+    job.fps = args.fps;
     job.props = props;
     job.frame_hashes = args.frame_hashes;
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
@@ -503,6 +513,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
     job.frame = args.frame;
     job.composition = args.composition;
     job.scale = args.scale;
+    job.fps = args.fps;
     job.props = parse_props(args.props.as_deref())?;
     job.format = still_format(&args.output, args.quality);
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
@@ -528,6 +539,7 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.composition = args.composition;
     job.concurrency = args.concurrency;
     job.scale = args.scale;
+    job.fps = args.fps;
     job.props = parse_props(args.props.as_deref())?;
     job.format = match args.format {
         FormatArg::Png => ImageFormat::Png,

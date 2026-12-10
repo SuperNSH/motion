@@ -192,6 +192,8 @@ pub struct RenderJob {
     pub frame_hashes: Option<PathBuf>,
     /// Motion blur; `None` uses the composition's setting, and the composition's default is off.
     pub motion_blur: Option<MotionBlur>,
+    /// The composition's frame rate, replacing its own (`--fps`); `None` keeps it.
+    pub fps: Option<f64>,
     /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
     /// depend on the fonts of the machine they run on.
     pub system_fonts: bool,
@@ -207,6 +209,7 @@ impl RenderJob {
         Self {
             entry: entry.into(),
             composition: None,
+            fps: None,
             output: output.into(),
             codec: Codec::H264,
             crf: None,
@@ -286,6 +289,8 @@ pub struct StillJob {
     pub format: ImageFormat,
     /// Motion blur; `None` uses the composition's setting.
     pub motion_blur: Option<MotionBlur>,
+    /// The composition's frame rate, replacing its own (`--fps`); `None` keeps it.
+    pub fps: Option<f64>,
     /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
     /// depend on the fonts of the machine they run on.
     pub system_fonts: bool,
@@ -300,6 +305,7 @@ impl StillJob {
         Self {
             entry: entry.into(),
             composition: None,
+            fps: None,
             output: output.into(),
             frame: 0,
             format: ImageFormat::Png,
@@ -338,6 +344,8 @@ pub struct FramesJob {
     pub format: ImageFormat,
     /// Motion blur; `None` uses the composition's setting.
     pub motion_blur: Option<MotionBlur>,
+    /// The composition's frame rate, replacing its own (`--fps`); `None` keeps it.
+    pub fps: Option<f64>,
     /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
     /// depend on the fonts of the machine they run on.
     pub system_fonts: bool,
@@ -352,6 +360,7 @@ impl FramesJob {
         Self {
             entry: entry.into(),
             composition: None,
+            fps: None,
             output: output.into(),
             format: ImageFormat::Png,
             motion_blur: None,
@@ -383,6 +392,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         entry: job.entry.clone(),
         composition: job.composition.clone(),
         scale: job.scale,
+        fps: job.fps,
         props: job.props.clone(),
         frames: job.frames,
         concurrency: job.concurrency,
@@ -420,6 +430,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         entry: job.entry.clone(),
         composition: job.composition.clone(),
         scale: job.scale,
+        fps: job.fps,
         props: job.props.clone(),
         frames: Some(FrameRange { start: job.frame, end: job.frame }),
         concurrency: Some(1),
@@ -448,6 +459,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         entry: job.entry.clone(),
         composition: job.composition.clone(),
         scale: job.scale,
+        fps: job.fps,
         props: job.props.clone(),
         frames: job.frames,
         concurrency: job.concurrency,
@@ -480,6 +492,7 @@ struct RunConfig {
     entry: PathBuf,
     composition: Option<String>,
     scale: f32,
+    fps: Option<f64>,
     props: Option<Value>,
     frames: Option<FrameRange>,
     concurrency: Option<usize>,
@@ -810,7 +823,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
 
     let bundle = compile_with(
         &config.entry,
-        &CompileOptions { extensions: config.extensions.clone(), ..CompileOptions::default() },
+        &CompileOptions { extensions: config.extensions.clone(), fps: config.fps, ..CompileOptions::default() },
     )?;
     let audio = if video {
         collect_audio(

@@ -86,11 +86,14 @@ pub struct CompileOptions {
     pub seed: u64,
     /// The UI sets the entry may import, beyond nsh/base's.
     pub extensions: Extensions,
+    /// The frame rate that replaces the composition's own (`--fps`), in frames per second. Every frame count and
+    /// time is then at this rate; `None` keeps the composition's.
+    pub fps: Option<f64>,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
-        Self { development: true, minify: false, seed: DEFAULT_SEED, extensions: Extensions::default() }
+        Self { development: true, minify: false, seed: DEFAULT_SEED, extensions: Extensions::default(), fps: None }
     }
 }
 
@@ -183,6 +186,9 @@ pub fn compile_in_place(entry: &Path) -> Result<Bundle, Error> {
 
 /// Bundles `root` (the wrapper, or the entry itself) and makes the engine that runs it.
 fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &CompileOptions) -> Result<Bundle, Error> {
+    if let Some(fps) = options.fps {
+        checked_fps(fps)?;
+    }
     // The entry imports from these sets: nsh/base's and the app's, as nsh run serves them. The driver's engine
     // serves the same ones.
     let ui_sets: Vec<SetDescription> = options.extensions.ui_sets().iter().map(SetDescription::from).collect();
@@ -198,7 +204,11 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
     })
     .map_err(|e| Error::bundle(&entry, e))?;
 
-    let prelude = prelude(options.seed);
+    let mut prelude = prelude(options.seed);
+    if let Some(fps) = options.fps {
+        // Read by host.ts before any composition registers: the composition's fps is this one everywhere.
+        prelude.push_str(&format!("\nglobalThis.__nshMotionFps = {fps:?};"));
+    }
     let code = format!("{prelude}\n{}", bundled.code);
     // The map is for `bundled.code`; the bytecode starts after the prelude,
     // so its lines move down by however many the prelude has.
@@ -217,6 +227,14 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
     }
     let asset_root = bundled.asset_root.clone();
     Ok(Bundle { engine, scratch, entry, asset_root, seed: options.seed, code, extensions: options.extensions.clone() })
+}
+
+/// A frame rate that `--fps` may give: finite and positive, with the error a composition's own fps gets.
+fn checked_fps(fps: f64) -> Result<f64, Error> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err(Error::composition(format!("a <Composition> needs a positive `fps`, got {fps}")));
+    }
+    Ok(fps)
 }
 
 /// An app directory's entry from its `nsh.json`, else `App.tsx`.

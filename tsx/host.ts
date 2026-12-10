@@ -64,12 +64,27 @@ export type CompositionEntry = {
 };
 
 let previewing = false;
+let live = false;
 let previewView: (() => unknown) | null = null;
 const registry = signal<CompositionEntry[]>([]);
+
+/** The frame rate `--fps` gives a render: the bundle's prelude sets it before any module runs. Undefined otherwise. */
+export const fpsOverride: number | undefined = (globalThis as { __nshMotionFps?: number }).__nshMotionFps;
 
 /** Called by preview.ts before the entry runs: from then on compositions register, and nothing is posted to a host. */
 export function enablePreview(): void {
   previewing = true;
+  live = true;
+}
+
+/** Marks the app as live (the preview, or an app that imports nsh-motion/player): nothing is posted, and `<Video>` shows NSH's own player. */
+export function enableLive(): void {
+  live = true;
+}
+
+/** Whether the app runs live rather than being rendered: a preview, or an app with a `<Player>`. */
+export function isLive(): boolean {
+  return live;
 }
 
 /** Whether this app is the preview window, which `enablePreview` made so. */

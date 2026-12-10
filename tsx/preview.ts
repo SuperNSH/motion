@@ -21,16 +21,17 @@ const frameTimeMs = (): number => {
   return RENDER_START_MS + Math.floor(nanoseconds / 1e6);
 };
 const WallDate = Date;
-class FrameDate extends WallDate {
-  constructor(...args: unknown[]) {
-    if (args.length === 0) super(frameTimeMs());
-    else super(...(args as [number]));
-  }
-  static now(): number {
-    return frameTimeMs();
-  }
+// A function, not a subclass: Date() without new is still the string it is, and dates made before the override keep
+// their instanceof Date.
+function FrameDate(...args: unknown[]): unknown {
+  if (!new.target) return new WallDate(frameTimeMs()).toString();
+  return Reflect.construct(WallDate, args.length > 0 ? args : [frameTimeMs()], new.target);
 }
-globalThis.Date = FrameDate as DateConstructor;
+FrameDate.prototype = WallDate.prototype;
+FrameDate.now = (): number => frameTimeMs();
+FrameDate.parse = WallDate.parse;
+FrameDate.UTC = WallDate.UTC;
+globalThis.Date = FrameDate as unknown as DateConstructor;
 
 keymap.bind("space", () => previewState.toggle());
 keymap.bind("left", () => previewState.step(-1));

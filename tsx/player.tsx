@@ -3,8 +3,12 @@
 import { cleanup, createAnimatedValue, effect, signal, Text, token, untracked, View, type JSX, type Signal, type ViewStyle } from "nsh";
 import { Button, Slider } from "nsh/base";
 
-import { type CompositionEntry, ConfigContext, FrameContext, type FrameInfo } from "./host";
+import { type CompositionEntry, ConfigContext, enableLive, FrameContext, type FrameInfo } from "./host";
 import { clampFrame, clampMarks, fitStage, PLAYBACK_RATES, playbackFrame, playheadLabel, playRange } from "./playback";
+
+// Importing the player makes the app live: a Player is NSH's own player, so nothing is posted to a host and <Video>
+// shows the player. A render never imports this module (bundle.rs keeps it out of the render's imports).
+enableLive();
 
 /** What a player plays and how it starts. */
 export type PlayerOptions = {
