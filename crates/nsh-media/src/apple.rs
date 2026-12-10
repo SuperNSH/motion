@@ -131,6 +131,11 @@ impl AppleEncoder {
             Container::Mp4 => constant!(AVFileTypeMPEG4),
             Container::Mov => constant!(AVFileTypeQuickTimeMovie),
             Container::WebM => return Err(MediaError::invalid_config("WebM is not supported by the native encoder")),
+            Container::Gif => {
+                return Err(MediaError::invalid_config(
+                    "GIF is not supported by the native encoder; use --encoder ffmpeg",
+                ));
+            }
         };
         let file_type: &AVFileType = file_type;
         reserve_output(&config.output)?;
@@ -511,6 +516,9 @@ fn video_settings(config: &EncoderConfig) -> Result<(Retained<NSDictionary<NSStr
         Codec::ProRes422 => (constant!(AVVideoCodecTypeAppleProRes422HQ), Alpha::Opaque),
         Codec::ProRes4444 => (constant!(AVVideoCodecTypeAppleProRes4444), Alpha::Straight),
         Codec::Vp9 => return Err(MediaError::invalid_config("VP9 is not supported by the native encoder")),
+        Codec::Gif => {
+            return Err(MediaError::invalid_config("GIF is not supported by the native encoder; use --encoder ffmpeg"));
+        }
     };
     let colour = dictionary(vec![
         (constant!(AVVideoColorPrimariesKey), object(constant!(AVVideoColorPrimaries_ITU_R_709_2))),

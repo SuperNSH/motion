@@ -67,9 +67,9 @@ are refused unless `--force`.
 
 | flag | default | meaning |
 |---|---|---|
-| `-o, --out` | required | Output file; `.mp4`, `.mov` or `.webm` picks the container. |
+| `-o, --out` | required | Output file; `.mp4`, `.mov`, `.webm` or `.gif` picks the container. |
 | `--composition ID` | first | Which `<Composition>` to render. |
-| `--codec` | `h264` | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores`, `prores4444`, `vp9`. |
+| `--codec` | `h264` (`gif` for a `.gif`) | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores`, `prores4444`, `vp9`, `gif`. |
 | `--crf N` | codec default | Quality for x264/x265/VP9. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
@@ -78,7 +78,7 @@ are refused unless `--force`.
 | `--concurrency N` | `min(4, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
 | `--fps N` | composition's | Overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N. |
-| `--props JSON` | - | A JSON object merged over the composition's `defaultProps`. |
+| `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
@@ -100,7 +100,7 @@ finishes and is kept, unless ffmpeg stalls while finishing. A process killed wit
 
 ### `nsh-motion still <entry> -o out.png|out.jpg [--frame N] [--scale F]`
 
-Renders one composition frame: a lossless PNG (alpha kept), or a JPEG for a `.jpg` or `.jpeg` output. `--quality 1–100`
+Renders one composition frame: a lossless PNG (alpha kept), or a JPEG for a `.jpg` or `.jpeg` output; other extensions are refused. `--quality 1–100`
 (default 90) sets the JPEG quality and is ignored for PNG. `--motion-blur` and `--shutter` work as they do for `render`,
 and so do `--composition`, `--props`, `--fps` and `--system-fonts`.
 
@@ -333,10 +333,11 @@ Text uses the bundled Inter faces and the fonts the composition registers. An im
 one while the composition runs; a frame sees exactly the fonts registered before it. Family names match
 case-insensitively. Generic names (`sans-serif`, `serif`, `monospace`, `system-ui`) and unset families
 draw Inter. An unknown family also draws Inter, with one warning per family on stderr. A character the family lacks
-comes from the next registered family, then Inter. A weight with no face takes the nearest one.
+comes from the next registered family, then Inter, then the machine's own fonts. A weight with no face takes the nearest one.
 
-`--system-fonts` on `render`, `still` and `frames` adds the installed system fonts as the last fallback.
-It makes renders depend on the machine, so it is off by default.
+That last step is how emoji, Chinese or Arabic show without any setup. Those characters depend on the machine, so the
+first one prints a warning; register a font that has them to get the same video everywhere. `--system-fonts` on `render`,
+`still` and `frames` also lets `fontFamily` name an installed font.
 
 ## Shaders
 
@@ -377,8 +378,8 @@ when you need byte-identical MP4 files.
 
 The engine uses a manual clock, a fixed seed for `Math.random` (`<Composition seed>` overrides it),
 `Date.now()` starts at `1700000000000` and follows the video's clock, `en-US`/`UTC`, reduced motion off,
-light appearance and the bundled Inter faces and the fonts the composition registers (system fonts are off unless
-`--system-fonts` is given). Frames are pure functions of the frame index; a
+light appearance and the bundled Inter faces and the fonts the composition registers (the machine's fonts draw only the
+characters those lack, unless `--system-fonts` is given). Frames are pure functions of the frame index; a
 counter (`n += 1` per frame) is not frame-pure and will differ when a render starts elsewhere.
 
 ## How it works
@@ -427,6 +428,8 @@ includes the same three features, so CI downloads Skia instead of building it.
 - `--crf` has no effect with VideoToolbox (`h264`, `hevc` and `hevc-alpha` on macOS), which encodes at a fixed bitrate (12 Mbps
   unless `--bitrate` is given). `render` prints a note when that applies; use `--hardware software` for CRF, except for
   `hevc-alpha`, which has no software path and takes `--bitrate` only.
+- A GIF loops forever, has no sound, plays at most 50 fps and needs ffmpeg. `--scale 0.5` keeps it small: up to about 1 GB of
+  raw frames (130 at 1080p) share one palette, and a longer one gets a palette per frame, which makes a much larger file.
 - `--encoder native` has no VP9 on macOS or Windows, no ProRes outside macOS, no HEVC with alpha outside macOS or to `.mp4`, and no Opus audio clips on any platform. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
   (12 Mbit/s at CRF 18, halved for every 6 steps higher). On Linux x264, x265 and VP9 take the CRF, and hardware encoders
   use a default bit rate. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.

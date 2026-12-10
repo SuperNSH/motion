@@ -243,6 +243,8 @@ pub struct RenderSummary {
     pub output: PathBuf,
     /// Native pieces and style effects the video does not draw, with how often: empty when it draws them all.
     pub left_out: Vec<(String, u64)>,
+    /// True when a GIF, which has no sound, dropped the composition's audio.
+    pub audio_left_out: bool,
 }
 
 /// Frame-stepping and painting progress, delivered on the caller's thread.
@@ -420,6 +422,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         fps: f64::from(outcome.frames) / elapsed.as_secs_f64().max(f64::EPSILON),
         output: outcome.output,
         left_out: outcome.left_out,
+        audio_left_out: outcome.audio_left_out,
     })
 }
 
@@ -517,6 +520,7 @@ struct RunOutcome {
     width: u32,
     height: u32,
     left_out: Vec<(String, u64)>,
+    audio_left_out: bool,
 }
 
 /// The kinds a video can leave out, in the order they are named: native pieces, navigation headers and style
@@ -920,11 +924,13 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     // A codec without alpha is flattened over black. VP9 keeps its alpha as yuva420p, set below.
     let video_flatten = match &config.mode {
         Mode::Video { codec, .. } => {
-            alpha_background && !matches!(codec, Codec::HevcAlpha | Codec::ProRes4444 | Codec::Vp9)
+            alpha_background && !matches!(codec, Codec::HevcAlpha | Codec::ProRes4444 | Codec::Vp9 | Codec::Gif)
         }
         _ => false,
     };
 
+    let gif = matches!(config.mode, Mode::Video { codec: Codec::Gif, .. });
+    let audio_left_out = gif && !audio.is_empty();
     let failures: FailureSlot = Arc::default();
     let mut pump = None;
     let mut partial: Option<PartialVideo> = None;
@@ -950,7 +956,11 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             encoder.backend = *backend;
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
-            encoder.audio = audio_inputs(&audio, &assets, stepper.videos(), range_start_s, range_duration_s)?;
+            encoder.audio = if gif {
+                Vec::new()
+            } else {
+                audio_inputs(&audio, &assets, stepper.videos(), range_start_s, range_duration_s)?
+            };
             encoder.validate().map_err(Error::Media)?;
             let spawned = Encoder::spawn(encoder)?;
             // The encoder has started on the partial file: a second Ctrl-C may now remove it.
@@ -1094,6 +1104,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
         width,
         height,
         left_out: left_out(|kind| stepper.views_left_out(kind)),
+        audio_left_out,
     })
 }
 

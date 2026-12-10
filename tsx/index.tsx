@@ -54,6 +54,15 @@ export {
   type TransitionItem,
   type TransitionStyle,
 } from "./transitions";
+export {
+  Captions,
+  captionPages,
+  parseSrt,
+  parseVtt,
+  type CaptionPage,
+  type CaptionsProps,
+  type CaptionWord,
+} from "./captions";
 
 /** A composition's static description, registered with the driver at mount. */
 export type CompositionProps<P extends object = Record<string, unknown>> = {

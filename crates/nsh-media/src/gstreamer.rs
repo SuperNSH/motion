@@ -25,6 +25,7 @@ const H264_HARDWARE: &[&str] = &["vah264enc", "vaapih264enc", "nvh264enc"];
 const HEVC_SOFTWARE: &[&str] = &["x265enc"];
 const HEVC_HARDWARE: &[&str] = &["vah265enc", "nvh265enc"];
 const VP9_SOFTWARE: &[&str] = &["vp9enc"];
+const SOFTWARE_ENCODERS: &[&str] = &["x264enc", "openh264enc", "x265enc", "vp9enc"];
 #[cfg(target_os = "linux")]
 const AAC_ENCODERS: &[&str] = &["fdkaacenc", "avenc_aac", "voaacenc", "faac"];
 #[cfg(target_os = "linux")]
@@ -52,7 +53,7 @@ pub(crate) fn video_candidates(codec: Codec, hardware: Hardware) -> Vec<&'static
         Codec::H264 => (H264_SOFTWARE, H264_HARDWARE),
         Codec::Hevc => (HEVC_SOFTWARE, HEVC_HARDWARE),
         Codec::Vp9 => (VP9_SOFTWARE, &[]),
-        Codec::ProRes422 | Codec::ProRes4444 | Codec::HevcAlpha => (&[], &[]),
+        Codec::ProRes422 | Codec::ProRes4444 | Codec::HevcAlpha | Codec::Gif => (&[], &[]),
     };
     match hardware {
         Hardware::Software => software.to_vec(),
@@ -154,6 +155,9 @@ pub(crate) fn description(
         Container::Mp4 => "mp4mux name=mux faststart=true",
         Container::WebM => "webmmux name=mux",
         Container::Mov => return Err(MediaError::invalid_config("GStreamer does not write .mov here; use .mp4")),
+        Container::Gif => {
+            return Err(MediaError::invalid_config("GStreamer does not write .gif; use --encoder ffmpeg"));
+        }
     };
     let mut tokens = Tokens::default();
     tokens.stage(muxer);
@@ -174,6 +178,11 @@ pub(crate) fn description(
     tokens.link();
     tokens.stage("videoconvert");
     tokens.link();
+    if SOFTWARE_ENCODERS.contains(&video.split_whitespace().next().unwrap_or_default()) {
+        // why: x265enc otherwise negotiates 4:4:4, which most players cannot decode.
+        tokens.stage("video/x-raw,format=I420");
+        tokens.link();
+    }
     tokens.stage(video);
     match codec {
         Codec::H264 => {
@@ -290,6 +299,11 @@ impl GStreamerEncoder {
         let (wanted, use_container) = match config.codec {
             Codec::Vp9 => (Container::WebM, ".webm"),
             Codec::H264 | Codec::Hevc => (Container::Mp4, ".mp4"),
+            Codec::Gif => {
+                return Err(MediaError::invalid_config(
+                    "GIF is not supported by the native encoder; use --encoder ffmpeg",
+                ));
+            }
             _ => (container, ".mp4"),
         };
         if container != wanted {
@@ -645,6 +659,17 @@ mod tests {
         assert!(at("queue") < at("videoconvert"));
         assert!(at("videoconvert") < at("x264enc"));
         assert!(at("x264enc") < at("h264parse"));
+    }
+
+    #[test]
+    fn software_encoders_get_4_2_0_and_hardware_ones_choose() {
+        let caps = "video/x-raw,format=I420".to_string();
+        for element in ["x264enc", "x265enc speed-preset=veryfast", "vp9enc", "openh264enc"] {
+            let tokens = tokens_with_audio("out.mp4", Codec::H264, Container::Mp4, element, "avenc_aac");
+            assert!(tokens.contains(&caps), "{element}: {tokens:?}");
+        }
+        let hardware = tokens_with_audio("out.mp4", Codec::H264, Container::Mp4, "vah264enc", "avenc_aac");
+        assert!(!hardware.contains(&caps), "{hardware:?}");
     }
 
     #[test]
