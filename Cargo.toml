@@ -13,10 +13,14 @@ repository = "https://github.com/SuperNSH/motion"
 
 [workspace.dependencies]
 skia-safe = { version = "=0.157.0", features = ["textlayout", "svg", "webp"] }
-nsh-core = "0.9.0"
-nsh-engine = "0.9.0"
-nsh-bundler = "0.9.0"
+# Exact pins: nsh-core's MountItem is not non_exhaustive, so a new 0.9.x release can break the build.
+nsh-base = "=0.9.0"
+nsh-bundler = "=0.9.0"
+nsh-core = "=0.9.0"
+nsh-engine = "=0.9.0"
+nsh-js = "=0.9.0"
 blake3 = "1"
+ctrlc = { version = "3", features = ["termination"] }
 png = "0.18"
 jpeg-encoder = "0.7"
 serde_json = "1"

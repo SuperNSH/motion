@@ -2,6 +2,7 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     thread,
+    time::Duration,
 };
 
 use nsh_media::{
@@ -292,6 +293,26 @@ fn auto_hardware_encodes_with_the_available_encoder() {
     let info = probe(&output).unwrap();
     assert_eq!(info.codec, "h264");
     assert_eq!(info.frames, 6);
+}
+
+#[test]
+fn aborted_writer_stops_ffmpeg_and_reports_the_missing_frames() {
+    if !ffmpeg_available() {
+        note_skip("aborted_writer_stops_ffmpeg_and_reports_the_missing_frames");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.mp4");
+    let size = FrameSize::new(64, 64);
+    let writer = OrderedWriter::new(FfmpegEncoder::spawn(h264_config(&output, size, 3)).unwrap(), 2).unwrap();
+    let sender = writer.sender();
+    sender.send(0, synthetic_frame(size, 0)).unwrap();
+    drop(sender);
+
+    // The stream ends after one of three frames; ffmpeg gets its stdin closed and exits on its own.
+    let error = writer.abort(Duration::from_secs(10)).unwrap_err();
+    assert_eq!(error.code(), nsh_media::code::WRITER);
+    assert!(error.to_string().contains("received 1 of 3 frames"), "{error}");
 }
 
 #[test]

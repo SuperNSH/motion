@@ -1,12 +1,17 @@
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
     fmt,
     io::{Read, Write},
     path::PathBuf,
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::OnceLock,
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -388,39 +393,14 @@ impl EncoderConfig {
         Ok(args)
     }
 
-    /// The requested hardware, before checking that this ffmpeg build can honour it.
+    /// The requested hardware, checked against what this codec and platform can encode with.
     fn effective_hardware(&self) -> Result<Hardware, MediaError> {
-        match self.hardware {
-            Hardware::Software => Ok(Hardware::Software),
-            Hardware::VideoToolbox => {
-                if !cfg!(target_os = "macos") {
-                    return Err(MediaError::invalid_config("VideoToolbox is only available on macOS"));
-                }
-                if !matches!(self.codec, Codec::H264 | Codec::Hevc) {
-                    return Err(MediaError::invalid_config(format!(
-                        "VideoToolbox cannot encode {}; use software",
-                        self.codec
-                    )));
-                }
-                Ok(Hardware::VideoToolbox)
-            }
-            Hardware::Auto => {
-                if cfg!(target_os = "macos") && matches!(self.codec, Codec::H264 | Codec::Hevc) {
-                    Ok(Hardware::VideoToolbox)
-                } else {
-                    Ok(Hardware::Software)
-                }
-            }
-        }
+        requested_hardware(self.codec, self.hardware)
     }
 
-    /// `Auto` falls back to software when this ffmpeg build has no VideoToolbox encoder.
+    /// The backend `arguments` uses: `Auto` resolves to VideoToolbox only when ffmpeg lists it.
     fn resolved_hardware(&self) -> Result<Hardware, MediaError> {
-        let hardware = self.effective_hardware()?;
-        if self.hardware != Hardware::Auto || hardware != Hardware::VideoToolbox {
-            return Ok(hardware);
-        }
-        Ok(choose_auto_hardware(videotoolbox_encoder(self.codec), ffmpeg_encoders()))
+        resolve_hardware(self.codec, self.hardware)
     }
 
     fn push_codec_args(&self, args: &mut Vec<OsString>, hardware: Hardware) {
@@ -480,6 +460,39 @@ impl EncoderConfig {
     }
 }
 
+/// The hardware a request names, before checking that this ffmpeg build has the encoder.
+fn requested_hardware(codec: Codec, hardware: Hardware) -> Result<Hardware, MediaError> {
+    match hardware {
+        Hardware::Software => Ok(Hardware::Software),
+        Hardware::VideoToolbox => {
+            if !cfg!(target_os = "macos") {
+                return Err(MediaError::invalid_config("VideoToolbox is only available on macOS"));
+            }
+            if !matches!(codec, Codec::H264 | Codec::Hevc) {
+                return Err(MediaError::invalid_config(format!("VideoToolbox cannot encode {codec}; use software")));
+            }
+            Ok(Hardware::VideoToolbox)
+        }
+        Hardware::Auto => {
+            if cfg!(target_os = "macos") && matches!(codec, Codec::H264 | Codec::Hevc) {
+                Ok(Hardware::VideoToolbox)
+            } else {
+                Ok(Hardware::Software)
+            }
+        }
+    }
+}
+
+/// The encoder backend an encode with `codec` and `requested` uses. `Auto` probes ffmpeg's encoder
+/// list once per process, so the answer is the one `EncoderConfig::arguments` acts on.
+pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, MediaError> {
+    let hardware = requested_hardware(codec, requested)?;
+    if requested != Hardware::Auto || hardware != Hardware::VideoToolbox {
+        return Ok(hardware);
+    }
+    Ok(choose_auto_hardware(videotoolbox_encoder(codec), ffmpeg_encoders()))
+}
+
 fn videotoolbox_encoder(codec: Codec) -> Option<&'static str> {
     match codec {
         Codec::H264 => Some("h264_videotoolbox"),
@@ -495,10 +508,47 @@ fn choose_auto_hardware(encoder: Option<&str>, listed: Option<&HashSet<String>>)
     }
 }
 
+/// The ffmpeg child, shared so that another thread can kill it. The lock is held only for `try_wait`
+/// and `kill`, never across a write or a blocking wait.
+#[derive(Clone, Debug)]
+pub struct FfmpegProcess(Arc<Mutex<Child>>);
+
+impl FfmpegProcess {
+    fn new(child: Child) -> Self {
+        Self(Arc::new(Mutex::new(child)))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Child> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Kills ffmpeg if it is still running. Safe from any thread, at any time.
+    pub fn kill(&self) {
+        let _ = self.lock().kill();
+    }
+
+    /// Waits for ffmpeg to exit and kills it once `limit` has passed. It polls `try_wait`, so the
+    /// lock is free for `kill` while the wait runs.
+    fn wait(&self, limit: Option<Duration>) -> std::io::Result<ExitStatus> {
+        let deadline = limit.map(|limit| Instant::now() + limit);
+        loop {
+            let status = self.lock().try_wait()?;
+            if let Some(status) = status {
+                return Ok(status);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                self.kill();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 /// A running ffmpeg process fed straight RGBA frames on stdin.
 pub struct FfmpegEncoder {
     config: EncoderConfig,
-    child: Child,
+    process: FfmpegProcess,
+    /// Kept outside the process lock, so a blocked write never holds it.
     stdin: Option<ChildStdin>,
     stderr: Option<JoinHandle<String>>,
     frames_written: u64,
@@ -520,6 +570,11 @@ impl FfmpegEncoder {
         let binary = ffmpeg_binary();
         let mut command = Command::new(&binary);
         command.args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        // A terminal Ctrl-C must reach nsh-motion only: ffmpeg is stopped by closing its stdin.
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
         let mut child = command.spawn().map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
                 MediaError::ffmpeg_not_found(&binary)
@@ -535,21 +590,27 @@ impl FfmpegEncoder {
             .stderr
             .take()
             .ok_or_else(|| MediaError::io("ffmpeg stderr", std::io::Error::other("stderr was not piped")))?;
+        let process = FfmpegProcess::new(child);
         let stderr =
             match thread::Builder::new().name("nsh-media-ffmpeg-stderr".into()).spawn(move || read_stderr(stderr_pipe))
             {
                 Ok(handle) => handle,
                 Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    process.kill();
+                    let _ = process.wait(None);
                     return Err(MediaError::io("spawn the ffmpeg stderr thread", error));
                 }
             };
-        Ok(Self { config, child, stdin: Some(stdin), stderr: Some(stderr), frames_written: 0, finished: false })
+        Ok(Self { config, process, stdin: Some(stdin), stderr: Some(stderr), frames_written: 0, finished: false })
     }
 
     pub fn config(&self) -> &EncoderConfig {
         &self.config
+    }
+
+    /// The child's kill handle, for another thread to stop ffmpeg when the stream stalls.
+    pub fn process(&self) -> FfmpegProcess {
+        self.process.clone()
     }
 
     /// Writes one frame. Blocks while ffmpeg's pipe is full.
@@ -571,15 +632,16 @@ impl FfmpegEncoder {
                 self.frames_written += 1;
                 Ok(())
             }
-            Err(error) => Err(self.abort(error)),
+            Err(error) => Err(self.stop_after(error)),
         }
     }
 
     /// Closes stdin, waits for ffmpeg and checks the frame count and exit status.
     pub fn finish(mut self) -> Result<EncodeSummary, MediaError> {
         drop(self.stdin.take());
+        let status = self.process.wait(None).map_err(|error| MediaError::io("wait for ffmpeg", error))?;
+        // Joined after the wait: the reader ends when ffmpeg closes its stderr.
         let stderr = self.take_stderr();
-        let status = self.child.wait().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
         self.finished = true;
         if !status.success() {
             return Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) });
@@ -601,11 +663,13 @@ impl FfmpegEncoder {
         })
     }
 
-    fn abort(&mut self, error: std::io::Error) -> MediaError {
+    /// Reports a failed write: ffmpeg's exit status and stderr name the cause when it died.
+    fn stop_after(&mut self, error: std::io::Error) -> MediaError {
         self.finished = true;
         drop(self.stdin.take());
+        let status = self.process.wait(None);
         let stderr = self.take_stderr();
-        match self.child.wait() {
+        match status {
             Ok(status) if !status.success() => {
                 MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) }
             }
@@ -624,8 +688,8 @@ impl Drop for FfmpegEncoder {
             return;
         }
         drop(self.stdin.take());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.process.kill();
+        let _ = self.process.wait(None);
         if let Some(handle) = self.stderr.take() {
             let _ = handle.join();
         }
@@ -638,6 +702,9 @@ fn read_stderr(mut pipe: impl Read) -> String {
     let _ = pipe.read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).into_owned()
 }
+
+#[cfg(windows)]
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 fn flag(args: &mut Vec<OsString>, name: &str) {
     args.push(OsString::from(name));
@@ -908,6 +975,26 @@ mod tests {
         assert_eq!(choose_auto_hardware(Some("h264_videotoolbox"), Some(&encoders)), Hardware::VideoToolbox);
         assert_eq!(choose_auto_hardware(None, Some(&encoders)), Hardware::Software);
         assert_eq!(choose_auto_hardware(Some("h264_videotoolbox"), None), Hardware::Software);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_past_its_limit_is_killed() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let started = Instant::now();
+        let status = FfmpegProcess::new(child).wait(Some(Duration::from_millis(50))).unwrap();
+        assert!(!status.success());
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_child_past_its_limit_is_killed() {
+        let child = Command::new("cmd").args(["/C", "ping -n 30 127.0.0.1 > nul"]).spawn().unwrap();
+        let started = Instant::now();
+        let status = FfmpegProcess::new(child).wait(Some(Duration::from_millis(50))).unwrap();
+        assert!(!status.success());
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
     }
 
     #[test]

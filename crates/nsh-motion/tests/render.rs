@@ -93,6 +93,7 @@ fn renders_every_frame_as_h264_yuv420p() {
     assert_eq!(info.fps.as_arg(), "30/1");
     assert_eq!(info.color_space.as_deref(), Some("bt709"));
     assert!(!info.has_audio);
+    assert!(partial_files(dir.path()).is_empty(), "the partial video is renamed into place");
 }
 
 #[test]
@@ -480,4 +481,136 @@ fn a_range_of_held_frames_is_renumbered_for_the_encoder() {
     assert_eq!(indexes, ["00005", "00006", "00007", "00008", "00009"]);
     let digest = lines[0].split_whitespace().nth(1).expect("a digest");
     assert!(lines.iter().all(|line| line.ends_with(digest)), "held frames repeat the pixels");
+}
+
+/// Files in `dir` whose name marks them as a partial video.
+fn partial_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().contains(".partial")))
+        .collect()
+}
+
+/// A composition far longer than any test renders, so a cancel always lands mid-render.
+fn long_composition(dir: &Path) -> PathBuf {
+    let entry = dir.join("long.tsx");
+    std::fs::write(
+        &entry,
+        r##"import { mount, Text } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#101820" }}>
+      <Text style={{ color: "#ffffff" }}>{`frame ${frame()}`}</Text>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="long" width={320} height={180} fps={30} durationInFrames={10000} component={Scene} />);
+"##,
+    )
+    .unwrap();
+    entry
+}
+
+#[test]
+fn a_cancelled_render_removes_its_partial_video_and_keeps_the_previous_one() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("cancelled");
+    let entry = long_composition(dir.path());
+    let output = dir.path().join("out.mp4");
+    std::fs::write(&output, b"previous").unwrap();
+    let mut job = RenderJob::new(&entry, &output);
+    job.hardware = nsh_media::Hardware::Software;
+    let cancel = job.cancel.clone();
+    let started = std::time::Instant::now();
+    let error = render(&job, move |progress| {
+        if progress.done() >= 3 {
+            cancel.cancel();
+        }
+    })
+    .expect_err("a cancelled render fails");
+    assert_eq!(error.code(), "ERR_MOTION_CANCELLED", "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous", "the previous output is untouched");
+    assert!(partial_files(dir.path()).is_empty(), "the partial video is removed");
+}
+
+#[test]
+fn a_render_cancelled_before_it_starts_writes_nothing() {
+    let dir = scratch("cancel-first");
+    let entry = long_composition(dir.path());
+    let output = dir.path().join("out.mp4");
+    let job = RenderJob::new(&entry, &output);
+    job.cancel.cancel();
+    let error = render(&job, |_| {}).expect_err("a render cancelled before it starts fails");
+    assert_eq!(error.code(), "ERR_MOTION_CANCELLED", "{error}");
+    assert!(!output.exists());
+    assert!(partial_files(dir.path()).is_empty());
+}
+
+#[test]
+fn a_cancelled_png_sequence_keeps_the_frames_it_wrote() {
+    let dir = scratch("cancel-frames");
+    let entry = long_composition(dir.path());
+    let output = dir.path().join("frames");
+    let mut job = FramesJob::new(&entry, &output);
+    job.concurrency = Some(2);
+    let cancel = job.cancel.clone();
+    let error = render_frames(&job, move |progress| {
+        if progress.done() >= 3 {
+            cancel.cancel();
+        }
+    })
+    .expect_err("a cancelled sequence fails");
+    assert_eq!(error.code(), "ERR_MOTION_CANCELLED", "{error}");
+    let written: Vec<PathBuf> = std::fs::read_dir(&output).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert!(written.len() >= 3, "the frames written before the cancel stay: {written:?}");
+    for path in &written {
+        // Every file is a whole PNG: the painters never stop in the middle of one.
+        decode_png(path);
+    }
+}
+
+#[test]
+fn a_cancelled_render_leaves_an_unrelated_partial_file_alone() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("unrelated");
+    let entry = long_composition(dir.path());
+    let output = dir.path().join("demo.mp4");
+    let unrelated = dir.path().join("demo.partial.mp4");
+    std::fs::write(&unrelated, b"mine").unwrap();
+    let mut job = RenderJob::new(&entry, &output);
+    job.hardware = nsh_media::Hardware::Software;
+    let cancel = job.cancel.clone();
+    let error = render(&job, move |progress| {
+        if progress.done() >= 3 {
+            cancel.cancel();
+        }
+    })
+    .expect_err("a cancelled render fails");
+    assert_eq!(error.code(), "ERR_MOTION_CANCELLED", "{error}");
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"mine", "a file the render did not start is never removed");
+    assert!(!output.exists());
+}
+
+#[test]
+fn an_output_that_is_a_directory_fails_before_anything_is_written() {
+    let dir = scratch("output-dir");
+    let entry = long_composition(dir.path());
+    let output = dir.path().join("taken");
+    std::fs::create_dir(&output).unwrap();
+    std::fs::write(output.join("keep.txt"), b"keep").unwrap();
+    let started = std::time::Instant::now();
+    let error = render(&RenderJob::new(&entry, &output), |_| {}).expect_err("a directory is not an output");
+    assert_eq!(error.code(), "ERR_MOTION_INVALID", "{error}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
+    assert_eq!(std::fs::read(output.join("keep.txt")).unwrap(), b"keep", "nothing in the directory is removed");
 }

@@ -8,10 +8,12 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        mpsc::{self, Receiver, Sender, SyncSender},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -19,8 +21,8 @@ use std::{
 
 use nsh_core::{Points, Size};
 use nsh_media::{
-    AudioInput, Codec, EncoderConfig, FfmpegEncoder, Fps, Frame, FrameSender, FrameSize, Hardware, ImageSequence,
-    OrderedWriter, WRITER_STOPPED,
+    AudioInput, Codec, EncoderConfig, FfmpegEncoder, FfmpegProcess, Fps, Frame, FrameSender, FrameSize, Hardware,
+    ImageSequence, OrderedWriter, WRITER_STOPPED,
 };
 use nsh_render::{Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
@@ -37,6 +39,61 @@ const PAINTERS_STOPPED: &str = "the paint workers stopped";
 
 /// A painter's send into a pump that stopped; the pump itself records the cause.
 const PUMP_STOPPED: &str = "the frame pump stopped";
+
+/// How long ffmpeg may take to exit after its stdin closes on a cancelled render before it is killed.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// How often the caller checks for a cancel while the pipeline is quiet.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// Stops a render between frames. Clones share the state; a new handle is not cancelled.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    /// The partial video this process has opened. Only this file may be removed by a second Ctrl-C.
+    partial: Mutex<Option<PathBuf>>,
+}
+
+impl Cancel {
+    /// A handle that is not cancelled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks the render holding this handle to stop; it has no effect once the render has ended.
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::Release);
+    }
+
+    /// True once any clone of this handle was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Removes the partial video that a render has open right now, if there is one.
+    pub fn discard_partial(&self) {
+        let path = self.partial_slot().take();
+        if let Some(path) = path {
+            // Best effort: the file may be gone already.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn partial_slot(&self) -> MutexGuard<'_, Option<PathBuf>> {
+        self.0.partial.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn open_partial(&self, path: PathBuf) {
+        *self.partial_slot() = Some(path);
+    }
+
+    fn close_partial(&self) {
+        *self.partial_slot() = None;
+    }
+}
 
 /// A closed range of composition frames: `start` and `end` both render.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +142,8 @@ pub struct RenderJob {
     pub props: Option<Value>,
     /// Write a blake3 hash of every frame's RGBA to this file.
     pub frame_hashes: Option<PathBuf>,
+    /// Stops the render between frames; a cancelled video render leaves no output file.
+    pub cancel: Cancel,
 }
 
 impl RenderJob {
@@ -103,6 +162,7 @@ impl RenderJob {
             scale: 1.0,
             props: None,
             frame_hashes: None,
+            cancel: Cancel::new(),
         }
     }
 }
@@ -151,11 +211,21 @@ pub struct StillJob {
     pub frame: u32,
     pub scale: f32,
     pub props: Option<Value>,
+    /// Stops the render between frames.
+    pub cancel: Cancel,
 }
 
 impl StillJob {
     pub fn new(entry: impl Into<PathBuf>, output: impl Into<PathBuf>) -> Self {
-        Self { entry: entry.into(), composition: None, output: output.into(), frame: 0, scale: 1.0, props: None }
+        Self {
+            entry: entry.into(),
+            composition: None,
+            output: output.into(),
+            frame: 0,
+            scale: 1.0,
+            props: None,
+            cancel: Cancel::new(),
+        }
     }
 }
 
@@ -180,6 +250,8 @@ pub struct FramesJob {
     pub concurrency: Option<usize>,
     pub scale: f32,
     pub props: Option<Value>,
+    /// Stops the render between frames; PNGs already written are kept.
+    pub cancel: Cancel,
 }
 
 impl FramesJob {
@@ -192,6 +264,7 @@ impl FramesJob {
             concurrency: None,
             scale: 1.0,
             props: None,
+            cancel: Cancel::new(),
         }
     }
 }
@@ -216,6 +289,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         frames: job.frames,
         concurrency: job.concurrency,
         frame_hashes: job.frame_hashes.clone(),
+        cancel: job.cancel.clone(),
         mode: Mode::Video {
             output: job.output.clone(),
             codec: job.codec,
@@ -247,6 +321,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         frames: Some(FrameRange { start: job.frame, end: job.frame }),
         concurrency: Some(1),
         frame_hashes: None,
+        cancel: job.cancel.clone(),
         mode: Mode::Png { path: job.output.clone() },
     };
     let (outcome, _, _) = spawn(config, |_| {})?;
@@ -271,6 +346,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         frames: job.frames,
         concurrency: job.concurrency,
         frame_hashes: None,
+        cancel: job.cancel.clone(),
         mode: Mode::PngSequence { dir: job.output.clone() },
     };
     let (outcome, _, _) = spawn(config, progress)?;
@@ -294,6 +370,7 @@ struct RunConfig {
     frames: Option<FrameRange>,
     concurrency: Option<usize>,
     frame_hashes: Option<PathBuf>,
+    cancel: Cancel,
     mode: Mode,
 }
 
@@ -313,9 +390,19 @@ struct RunOutcome {
 
 #[derive(Debug)]
 enum Event {
-    Stepped { frame: u32, total: u32 },
-    Wrote { duplicate: bool },
-    Hash { index: u32, digest: [u8; 32] },
+    /// The encoder's kill handle, sent once ffmpeg has started.
+    Ffmpeg(FfmpegProcess),
+    Stepped {
+        frame: u32,
+        total: u32,
+    },
+    Wrote {
+        duplicate: bool,
+    },
+    Hash {
+        index: u32,
+        digest: [u8; 32],
+    },
 }
 
 /// The first real failure a paint or pump thread records. The engine's "paint
@@ -391,6 +478,7 @@ fn spawn(
     mut progress: impl FnMut(Progress) + Send + 'static,
 ) -> Result<(RunOutcome, u32, u32), Error> {
     let hash_path = config.frame_hashes.clone();
+    let cancel = config.cancel.clone();
     let (events, received) = mpsc::channel();
     let handle = thread::Builder::new()
         .name("nsh-motion-engine".into())
@@ -399,24 +487,49 @@ fn spawn(
 
     let mut state = Progress::default();
     let mut hashes: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
-    for event in received {
+    // The caller is the one thread that is free while a stalled pipeline holds the others, so it runs
+    // the cancel clock: CANCEL_GRACE after a cancel it kills ffmpeg, which ends a write blocked on it.
+    let mut ffmpeg: Option<FfmpegProcess> = None;
+    let mut cancelled_at: Option<Instant> = None;
+    loop {
+        let event = match received.recv_timeout(CANCEL_POLL) {
+            Ok(event) => Some(event),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let mut changed = false;
         match event {
-            Event::Stepped { frame, total } => {
+            Some(Event::Ffmpeg(process)) => ffmpeg = Some(process),
+            Some(Event::Stepped { frame, total }) => {
                 state.frame = frame;
                 state.total = total;
+                changed = true;
             }
-            Event::Wrote { duplicate } => {
+            Some(Event::Wrote { duplicate }) => {
                 if duplicate {
                     state.deduped += 1;
                 } else {
                     state.painted += 1;
                 }
+                changed = true;
             }
-            Event::Hash { index, digest } => {
+            Some(Event::Hash { index, digest }) => {
                 hashes.insert(index, digest);
+                changed = true;
             }
+            None => {}
         }
-        progress(state);
+        if changed {
+            progress(state);
+        }
+        if cancelled_at.is_none() && cancel.is_cancelled() {
+            cancelled_at = Some(Instant::now());
+        }
+        if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_GRACE)
+            && let Some(process) = ffmpeg.take()
+        {
+            process.kill();
+        }
     }
 
     let outcome = match handle.join() {
@@ -430,6 +543,9 @@ fn spawn(
 }
 
 fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
+    if config.cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     if !config.scale.is_finite() || config.scale <= 0.0 {
         return Err(Error::invalid(format!("scale must be positive, got {}", config.scale)));
     }
@@ -466,10 +582,13 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
 
     let failures: FailureSlot = Arc::default();
     let mut pump = None;
+    let mut partial: Option<PartialVideo> = None;
     let sink = match &config.mode {
         Mode::Video { output, codec, crf, bitrate, hardware } => {
             let fps = fps_from_f64(meta.fps)?;
-            let mut encoder = EncoderConfig::new(output.clone(), size, fps, u64::from(range.count()), *codec);
+            check_output(output)?;
+            let temp = partial_path(output);
+            let mut encoder = EncoderConfig::new(temp.clone(), size, fps, u64::from(range.count()), *codec);
             if let Some(crf) = crf {
                 encoder.crf = Some(*crf);
             }
@@ -481,17 +600,24 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             let range_duration_s = f64::from(range.count()) / meta.fps;
             encoder.audio = audio_inputs(&audio, bundle.asset_root(), range_start_s, range_duration_s)?;
             encoder.validate().map_err(Error::Media)?;
-            let writer = OrderedWriter::new(FfmpegEncoder::spawn(encoder)?, 4)?;
+            let spawned = FfmpegEncoder::spawn(encoder)?;
+            // ffmpeg has started on the partial file, so from here on the file is this render's to remove.
+            config.cancel.open_partial(temp.clone());
+            partial = Some(PartialVideo { path: temp, cancel: config.cancel.clone(), keep: false });
+            let _ = events.send(Event::Ffmpeg(spawned.process()));
+            let writer = OrderedWriter::new(spawned, 4)?;
             let (job_sender, jobs) = mpsc::sync_channel(concurrency * 2);
             let pump_events = events.clone();
             let hashes = config.frame_hashes.is_some();
             let first = range.start;
+            let total = range.count();
+            let pump_cancel = config.cancel.clone();
             let pump_failures = failures.clone();
             pump = Some(
                 thread::Builder::new()
                     .name("nsh-motion-pump".into())
                     .spawn(move || {
-                        if let Err(error) = pump_frames(writer, jobs, hashes, first, pump_events) {
+                        if let Err(error) = pump_frames(writer, jobs, hashes, first, total, pump_events, pump_cancel) {
                             record_failure(&pump_failures, error);
                         }
                     })
@@ -543,6 +669,9 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
 
     let stepped = (|| -> Result<(), Error> {
         for frame in 0..=range.end {
+            if config.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             let output = driver.step(frame)?;
             for batch in &output.batches {
                 scene.apply(batch);
@@ -590,13 +719,30 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     }
     let worker_failure = failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
     let failure = match stepped.err() {
+        // A cancel stops the pipeline on purpose, so what the workers report afterwards is a consequence.
+        Some(Error::Cancelled) => Some(Error::Cancelled),
         // The painters stop because a sink or Skia call failed first.
         Some(Error::Engine(message)) if message == PAINTERS_STOPPED => worker_failure.or(Some(Error::Engine(message))),
         Some(error) => Some(error),
         None => worker_failure,
     };
     if let Some(error) = failure {
-        return Err(error);
+        // A cancelled render reports the cancel; the errors its stages raise while stopping are its consequence.
+        return Err(if config.cancel.is_cancelled() { Error::Cancelled } else { error });
+    }
+    if let Some(mut guard) = partial.take() {
+        // Once the rename has been attempted the file is never removed by the guard: a finished video is kept.
+        guard.keep = true;
+        std::fs::rename(&guard.path, &output).map_err(|error| {
+            Error::io(
+                format!(
+                    "moving the finished video to {}; the render is kept at {}",
+                    output.display(),
+                    guard.path.display()
+                ),
+                error,
+            )
+        })?;
     }
     Ok(RunOutcome { output, frames: range.count(), width, height })
 }
@@ -634,22 +780,88 @@ fn paint(
     }
 }
 
+/// The video file a render is writing. It is removed unless the render renamed it into place.
+struct PartialVideo {
+    path: PathBuf,
+    cancel: Cancel,
+    keep: bool,
+}
+
+impl Drop for PartialVideo {
+    fn drop(&mut self) {
+        if !self.keep {
+            // Best effort: the file may be gone already, or Windows may still hold it.
+            let _ = std::fs::remove_file(&self.path);
+        }
+        self.cancel.close_partial();
+    }
+}
+
+/// The file a video is written to before it is renamed onto `output`. The process id keeps two renders,
+/// or an unrelated file, from sharing the name, and a counter skips a name that already exists. The name
+/// keeps the extension so that ffmpeg picks the container.
+pub fn partial_path(output: &Path) -> PathBuf {
+    let stem = output.file_stem().unwrap_or_default().to_os_string();
+    let extension = output.extension().map(OsStr::to_os_string);
+    let named = |suffix: &str| {
+        let mut name = stem.clone();
+        name.push(format!(".partial-{}{suffix}", std::process::id()));
+        if let Some(extension) = &extension {
+            name.push(".");
+            name.push(extension);
+        }
+        output.with_file_name(name)
+    };
+    let mut candidate = named("");
+    let mut counter = 1;
+    while candidate.exists() {
+        candidate = named(&format!("-{counter}"));
+        counter += 1;
+    }
+    candidate
+}
+
+/// Refuses an output that cannot be written before ffmpeg starts: a directory, or a missing parent.
+fn check_output(output: &Path) -> Result<(), Error> {
+    if output.is_dir() {
+        return Err(Error::invalid(format!("{} is a directory; name the video file", output.display())));
+    }
+    if let Some(parent) = output.parent().filter(|parent| !parent.as_os_str().is_empty())
+        && !parent.is_dir()
+    {
+        // The code ffmpeg gives when it cannot open the file, so a missing directory has one error code.
+        return Err(Error::Media(nsh_media::MediaError::FfmpegFailed {
+            status: format!("the output directory {} does not exist", parent.display()),
+            stderr_tail: String::new(),
+        }));
+    }
+    Ok(())
+}
+
 /// Reorders painted frames, keeps the pixels of a frame that held ones repeat,
-/// and writes every index to the ordered writer exactly once.
+/// and writes every index to the ordered writer exactly once. After a cancel it
+/// writes nothing more and stops ffmpeg with a bounded wait.
 fn pump_frames(
     writer: OrderedWriter,
     jobs: Receiver<FrameJob>,
     hashes: bool,
     first: u32,
+    total: u32,
     events: Sender<Event>,
+    cancel: Cancel,
 ) -> Result<(), Error> {
     let sender = writer.sender();
-    let result = (|| -> Result<(), Error> {
+    // Ok(true) when every frame of the range was written.
+    let result = (|| -> Result<bool, Error> {
         let mut pending: BTreeMap<u32, FrameKind> = BTreeMap::new();
         let mut next = first;
         let mut held: Option<(u32, Frame)> = None;
         let mut held_pixels: Option<Frame> = None;
         for job in jobs {
+            // Keep receiving so the painters can finish, but write nothing after the cancel.
+            if cancel.is_cancelled() {
+                continue;
+            }
             pending.insert(job.index, job.kind);
             while let Some(kind) = pending.remove(&next) {
                 match kind {
@@ -678,19 +890,25 @@ fn pump_frames(
                 next = next.saturating_add(1);
             }
         }
-        if let Some((index, frame)) = held.take() {
+        // A cancelled render writes nothing more, the held frame included.
+        if let Some((index, frame)) = held.take().filter(|_| !cancel.is_cancelled()) {
             write_frame(&sender, hashes, &events, first, index, frame, false)?;
         }
-        Ok(())
+        Ok(next.saturating_sub(first) == total)
     })();
     drop(sender);
+    if matches!(result, Ok(false)) && cancel.is_cancelled() {
+        // The stop is the cause; ffmpeg's exit status after a cut stream is not an error to report.
+        let _ = writer.abort(CANCEL_GRACE);
+        return Err(Error::Cancelled);
+    }
     // Finish even after an error: when ffmpeg died, its stderr names the cause,
     // while the pump only sees a closed writer channel.
     let finished = writer.finish().map_err(Error::Media);
     match (result, finished) {
         (Err(error), Err(finish)) if writer_stopped(&error, WRITER_STOPPED) => Err(finish),
         (Err(error), _) => Err(error),
-        (Ok(()), finished) => finished.map(|_| ()),
+        (Ok(_), finished) => finished.map(|_| ()),
     }
 }
 
@@ -730,6 +948,9 @@ fn collect_audio(bundle: &Bundle, config: &RunConfig) -> Result<Vec<crate::Audio
     }
     let meta = driver.select(config.composition.as_deref())?;
     for frame in 0..meta.duration_in_frames {
+        if config.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         driver.step(frame)?;
     }
     Ok(driver.audio_clips())
@@ -788,12 +1009,29 @@ fn resolve_audio(src: &str, asset_root: &Path) -> Result<PathBuf, Error> {
     } else {
         asset_root.join(src)
     };
+    // Bundle paths are canonical, which on Windows means \\?\ prefixed; ffmpeg is handed the plain form.
+    let path = strip_verbatim(path);
     let metadata =
         std::fs::metadata(&path).map_err(|error| Error::io(format!("reading audio {}", path.display()), error))?;
     if !metadata.is_file() {
         return Err(Error::invalid(format!("audio {} is not a file", path.display())));
     }
     Ok(path)
+}
+
+/// The path without the \\?\ prefix that `std::fs::canonicalize` adds on Windows.
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(verbatim_text) {
+        Some(text) => PathBuf::from(text),
+        None => path,
+    }
+}
+
+fn verbatim_text(text: &str) -> Option<String> {
+    match text.strip_prefix(r"\\?\UNC\") {
+        Some(unc) => Some(format!(r"\\{unc}")),
+        None => text.strip_prefix(r"\\?\").map(str::to_owned),
+    }
 }
 
 fn resolve_range(frames: Option<FrameRange>, meta: &CompositionMeta) -> Result<FrameRange, Error> {
@@ -915,6 +1153,24 @@ mod tests {
         let (events, _received) = mpsc::channel();
         let result = paint(Sink::Pump(pump), Arc::new(Mutex::new(tasks)), events, PathBuf::new());
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_dropped_for_ffmpeg() {
+        assert_eq!(verbatim_text(r"\\?\C:\clips\a.wav").as_deref(), Some(r"C:\clips\a.wav"));
+        assert_eq!(verbatim_text(r"\\?\UNC\server\share\a.wav").as_deref(), Some(r"\\server\share\a.wav"));
+        assert_eq!(verbatim_text(r"C:\clips\a.wav"), None);
+    }
+
+    #[test]
+    fn the_partial_video_is_named_for_this_process_and_skips_taken_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("demo.mp4");
+        let pid = std::process::id();
+        let first = partial_path(&output);
+        assert_eq!(first, dir.path().join(format!("demo.partial-{pid}.mp4")));
+        std::fs::write(&first, b"someone else's").unwrap();
+        assert_eq!(partial_path(&output), dir.path().join(format!("demo.partial-{pid}-1.mp4")));
     }
 
     #[test]

@@ -30,11 +30,17 @@ Status: **in development**. Everything below was run on this machine; limits are
 ## Install
 
 ```sh
-cargo install --git https://github.com/SuperNSH/motion --bin nsh-motion
+cargo install --locked --git https://github.com/SuperNSH/motion nsh-motion
 ```
 
+`--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to exactly `0.9.0`, so a newer NSH
+release does not change this build until the pin is moved on purpose.
+
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point
-`FFMPEG` and `FFPROBE` at the binaries. macOS: `brew install ffmpeg`.
+`FFMPEG` and `FFPROBE` at the binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`.
+
+CI builds and renders on Linux, macOS and Windows. The Windows leg has not had a green run yet, so Windows support
+is unverified until it does.
 
 ## Commands
 
@@ -50,7 +56,7 @@ are refused unless `--force`.
 | `-o, --out` | required | Output file; `.mp4`, `.mov` or `.webm` picks the container. |
 | `--composition ID` | first | Which `<Composition>` to render. |
 | `--codec` | `h264` | `h264`, `hevc`, `prores`, `prores4444`, `vp9`. |
-| `--crf N` | codec default | Quality for x264/x265/VP9. |
+| `--crf N` | codec default | Quality for x264/x265/VP9. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox`. |
 | `--frames A-B` | whole | Render only these frames (inclusive). |
@@ -61,6 +67,14 @@ are refused unless `--force`.
 | `--quiet` | - | No progress line. |
 
 The final line is always a summary: frames, painted/held counts, wall time and output fps.
+
+Video renders are written to `out.partial-<pid>.mp4` (the process id keeps two renders apart) and renamed to
+`-o` only when the render completes, so a failed or interrupted render leaves an existing file untouched. A
+finished video whose rename fails is kept under the partial name, which the error names.
+
+Ctrl-C stops `render`, `still`, `frames` and `preview` between frames. It removes the partial video, prints
+`interrupted` and exits with status 130; PNGs already written by `frames` stay. SIGTERM and SIGHUP stop a render the
+same way. The first Ctrl-C prints a hint; a second one exits at once.
 
 ### `nsh-motion still <entry> -o out.png [--frame N] [--scale F]`
 
@@ -208,14 +222,18 @@ just test     # cargo test --workspace
 ```
 
 The `skia-safe` pin is `=0.157.0` with `textlayout`, `svg` and `webp`. On Apple arm64 that feature
-set has a published prebuilt binary; the Linux CI leg builds Skia from source unless a matching
-asset exists.
+set has a published prebuilt binary. Linux and Windows use the published `ganesh` + `vulkan` binary, which
+includes the same three features, so CI downloads Skia instead of building it.
 
 ## Limits (v1)
 
 - CPU raster only; no GPU or async readback path.
 - One engine per render; N painters. The engine is not parallelized.
 - PNG stills/sequences always paint; held-frame dedupe applies to video only.
+- `--crf` has no effect with VideoToolbox (`h264`/`hevc` on macOS), which encodes at a fixed bitrate (12 Mbps
+  unless `--bitrate` is given). `render` prints a note when that applies; use `--hardware software` for CRF.
+- Ctrl-C does not interrupt a `delayRender` that is waiting: the render stops after the wait ends or times out
+  (30 s).
 - Audio sources are local files or imported assets; `http(s)` and `data:` audio are rejected.
 - No native `<Player>`; `preview` renders and opens an MP4. No hot reload of a running player.
 - Video renders make a cheap engine-only pre-pass over the whole duration to collect `<Audio>`

@@ -4,16 +4,20 @@ use std::{
     io::IsTerminal,
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, SystemTime},
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use nsh_media::{Codec, Hardware, probe};
+use nsh_media::{Codec, Hardware, probe, resolve_hardware};
 use nsh_motion::{
-    Error, FrameRange, FramesJob, Progress, RenderJob, StillJob, compositions, render, render_frames, render_still,
-    scaffold,
+    Cancel, Error, FrameRange, FramesJob, Progress, RenderJob, StillJob, compositions, render, render_frames,
+    render_still, scaffold,
 };
 use serde_json::Value;
+
+/// The exit status of an interrupted command: the shell convention for SIGINT.
+const INTERRUPTED: u8 = 130;
 
 #[derive(Parser)]
 #[command(name = "nsh-motion", version, about = "Headless video for Native Shell (NSH) apps, authored in TSX")]
@@ -221,8 +225,18 @@ impl From<HardwareArg> for Hardware {
 /// Runs the command line; the process exit code.
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
-    match dispatch(cli.command) {
+    let cancel = Cancel::new();
+    let interruptible = matches!(cli.command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_));
+    if interruptible && let Err(error) = install_interrupt(cancel.clone()) {
+        eprintln!("nsh-motion: {error}");
+        return ExitCode::FAILURE;
+    }
+    match dispatch(cli.command, &cancel) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(Error::Cancelled) => {
+            eprintln!("interrupted");
+            ExitCode::from(INTERRUPTED)
+        }
         Err(error) => {
             eprintln!("nsh-motion: {error}");
             ExitCode::FAILURE
@@ -230,7 +244,24 @@ pub fn run() -> ExitCode {
     }
 }
 
-fn dispatch(command: Cmd) -> Result<(), Error> {
+/// The first Ctrl-C cancels the render between frames. A second one exits at once, after removing the
+/// partial video this process has open: the render never gets to clean up after it.
+fn install_interrupt(cancel: Cancel) -> Result<(), Error> {
+    let presses = AtomicUsize::new(0);
+    ctrlc::set_handler(move || {
+        if presses.fetch_add(1, Ordering::SeqCst) == 0 {
+            eprintln!("interrupting (press Ctrl-C again to exit now)");
+            cancel.cancel();
+            return;
+        }
+        cancel.discard_partial();
+        eprintln!("interrupted");
+        std::process::exit(i32::from(INTERRUPTED));
+    })
+    .map_err(|error| Error::io("installing the Ctrl-C handler", std::io::Error::other(error.to_string())))
+}
+
+fn dispatch(command: Cmd, cancel: &Cancel) -> Result<(), Error> {
     match command {
         Cmd::Init { dir, force } => {
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
@@ -239,19 +270,27 @@ fn dispatch(command: Cmd) -> Result<(), Error> {
             println!("next: nsh-motion render video.tsx -o out.mp4");
             Ok(())
         }
-        Cmd::Render(args) => run_render(args),
-        Cmd::Still(args) => run_still(args),
-        Cmd::Frames(args) => run_frames(args),
+        Cmd::Render(args) => run_render(args, cancel),
+        Cmd::Still(args) => run_still(args, cancel),
+        Cmd::Frames(args) => run_frames(args, cancel),
         Cmd::Compositions { entry } => run_compositions(&entry),
         Cmd::Inspect { video } => run_inspect(&video),
-        Cmd::Preview(args) => run_preview(args),
+        Cmd::Preview(args) => run_preview(args, cancel),
         Cmd::Dev(args) => run_dev(args),
     }
 }
 
-fn run_render(args: RenderArgs) -> Result<(), Error> {
+fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
     let props = parse_props(args.props.as_deref())?;
+    // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there.
+    if args.crf.is_some()
+        && args.bitrate.is_none()
+        && matches!(resolve_hardware(args.codec.into(), args.hardware.into()), Ok(Hardware::VideoToolbox))
+    {
+        eprintln!("note: --crf is ignored by VideoToolbox (fixed bitrate); use --bitrate or --hardware software");
+    }
     let mut job = RenderJob::new(&args.entry, &args.output);
+    job.cancel = cancel.clone();
     job.composition = args.composition;
     job.codec = args.codec.into();
     job.crf = args.crf;
@@ -275,8 +314,9 @@ fn run_render(args: RenderArgs) -> Result<(), Error> {
     Ok(())
 }
 
-fn run_still(args: StillArgs) -> Result<(), Error> {
+fn run_still(args: StillArgs, cancel: &Cancel) -> Result<(), Error> {
     let mut job = StillJob::new(&args.entry, &args.output);
+    job.cancel = cancel.clone();
     job.frame = args.frame;
     job.composition = args.composition;
     job.scale = args.scale;
@@ -293,8 +333,9 @@ fn run_still(args: StillArgs) -> Result<(), Error> {
     Ok(())
 }
 
-fn run_frames(args: FramesArgs) -> Result<(), Error> {
+fn run_frames(args: FramesArgs, cancel: &Cancel) -> Result<(), Error> {
     let mut job = FramesJob::new(&args.entry, &args.output);
+    job.cancel = cancel.clone();
     job.frames = args.frames;
     job.composition = args.composition;
     job.concurrency = args.concurrency;
@@ -346,14 +387,15 @@ fn run_inspect(video: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn run_preview(args: PreviewArgs) -> Result<(), Error> {
+fn run_preview(args: PreviewArgs, cancel: &Cancel) -> Result<(), Error> {
     let dir = std::env::temp_dir().join("nsh-motion");
     std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
-    let output = dir.join(format!("preview-{}.mp4", std::process::id()));
+    let output = preview_output();
     let props = parse_props(args.props.as_deref())?;
 
     let render_once = || -> Result<(), Error> {
         let mut job = RenderJob::new(&args.entry, &output);
+        job.cancel = cancel.clone();
         job.composition = args.composition.clone();
         job.scale = args.scale;
         // VideoToolbox on macOS, otherwise the fast software path.
@@ -375,14 +417,24 @@ fn run_preview(args: PreviewArgs) -> Result<(), Error> {
     let mut last = snapshot(&args.entry);
     loop {
         std::thread::sleep(Duration::from_millis(500));
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let next = snapshot(&args.entry);
         if next != last {
             last = next;
-            if let Err(error) = render_once() {
-                eprintln!("nsh-motion: {error}");
+            match render_once() {
+                Ok(()) => {}
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => eprintln!("nsh-motion: {error}"),
             }
         }
     }
+}
+
+/// Where `preview` writes its half-scale video: one file per process, in the temp directory.
+fn preview_output() -> PathBuf {
+    std::env::temp_dir().join("nsh-motion").join(format!("preview-{}.mp4", std::process::id()))
 }
 
 fn run_dev(args: DevArgs) -> Result<(), Error> {

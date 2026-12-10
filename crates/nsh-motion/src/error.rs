@@ -9,6 +9,7 @@ pub mod code {
     pub const DELAY_RENDER: &str = "ERR_MOTION_DELAY_RENDER";
     pub const IO: &str = "ERR_MOTION_IO";
     pub const INVALID: &str = "ERR_MOTION_INVALID";
+    pub const CANCELLED: &str = "ERR_MOTION_CANCELLED";
 }
 
 /// Everything that can go wrong compiling a composition or driving its frames.
@@ -44,6 +45,8 @@ pub enum Error {
     Media(nsh_media::MediaError),
     /// Skia could not paint or decode an image.
     Render(nsh_render::RenderError),
+    /// The render was stopped through its [`Cancel`](crate::Cancel) handle; no output was kept.
+    Cancelled,
 }
 
 impl Error {
@@ -59,6 +62,7 @@ impl Error {
             Self::Invalid(_) => code::INVALID,
             Self::Media(error) => error.code(),
             Self::Render(error) => error.code(),
+            Self::Cancelled => code::CANCELLED,
         }
     }
 
@@ -122,6 +126,7 @@ impl fmt::Display for Error {
             // The inner error's Display already starts with its own code.
             Self::Media(error) => write!(f, "{error}"),
             Self::Render(error) => write!(f, "{error}"),
+            Self::Cancelled => write!(f, "{code}: the render was cancelled"),
         }
     }
 }

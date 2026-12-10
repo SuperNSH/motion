@@ -5,9 +5,10 @@ use std::{
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
-use crate::{EncodeSummary, FfmpegEncoder, Frame, MediaError};
+use crate::{EncodeSummary, FfmpegEncoder, FfmpegProcess, Frame, MediaError};
 
 /// The message a [`FrameSender`] reports when its writer has already stopped.
 pub const WRITER_STOPPED: &str = "the encoder writer has stopped";
@@ -33,16 +34,18 @@ impl FrameSender {
 pub struct OrderedWriter {
     sender: FrameSender,
     thread: JoinHandle<Result<EncodeSummary, MediaError>>,
+    process: FfmpegProcess,
 }
 
 impl OrderedWriter {
     pub fn new(encoder: FfmpegEncoder, capacity: usize) -> Result<Self, MediaError> {
         let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+        let process = encoder.process();
         let thread = thread::Builder::new()
             .name("nsh-media-writer".into())
             .spawn(move || write_in_order(encoder, rx))
             .map_err(|error| MediaError::io("spawn the encoder writer thread", error))?;
-        Ok(Self { sender: FrameSender { tx: Arc::new(tx) }, thread })
+        Ok(Self { sender: FrameSender { tx: Arc::new(tx) }, thread, process })
     }
 
     pub fn sender(&self) -> FrameSender {
@@ -53,10 +56,30 @@ impl OrderedWriter {
     /// exited non-zero; the error carries the tail of ffmpeg's stderr.
     pub fn finish(self) -> Result<EncodeSummary, MediaError> {
         drop(self.sender);
-        match self.thread.join() {
-            Ok(result) => result,
-            Err(_) => Err(MediaError::Writer("the encoder writer thread panicked".into())),
+        join(self.thread)
+    }
+
+    /// Ends the stream like [`OrderedWriter::finish`], but kills ffmpeg when the writer is still
+    /// running `grace` later. A writer stuck in a write to a stalled ffmpeg ends that way: the
+    /// killed child closes the pipe, so the write fails. Frames already queued are still written.
+    pub fn abort(self, grace: Duration) -> Result<EncodeSummary, MediaError> {
+        let Self { sender, thread, process } = self;
+        drop(sender);
+        let started = Instant::now();
+        while !thread.is_finished() && started.elapsed() < grace {
+            thread::sleep(Duration::from_millis(10));
         }
+        if !thread.is_finished() {
+            process.kill();
+        }
+        join(thread)
+    }
+}
+
+fn join(thread: JoinHandle<Result<EncodeSummary, MediaError>>) -> Result<EncodeSummary, MediaError> {
+    match thread.join() {
+        Ok(result) => result,
+        Err(_) => Err(MediaError::Writer("the encoder writer thread panicked".into())),
     }
 }
 

@@ -17,7 +17,8 @@ mod writer;
 
 pub use error::{MediaError, code};
 pub use ffmpeg::{
-    AudioInput, Codec, Container, EncodeSummary, EncoderConfig, FfmpegEncoder, Hardware, PixelFormat, ffmpeg_binary,
+    AudioInput, Codec, Container, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Hardware, PixelFormat,
+    ffmpeg_binary, resolve_hardware,
 };
 pub use frame::Frame;
 pub use probe::{ProbeInfo, ffprobe_binary, probe};
