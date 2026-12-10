@@ -7,7 +7,10 @@
 
 use std::{
     cell::{Cell, RefCell},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nsh_core::{
@@ -32,6 +35,8 @@ use crate::{
 
 /// A width wide enough that no line wraps: Skia wants a finite layout width.
 const NATURAL_WIDTH: f32 = 1.0e7;
+
+static FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Typesetting state for one text, reused at every width the layout engine measures.
 pub struct SkiaPrepared {
@@ -103,6 +108,18 @@ impl SkiaTextEngine {
             }
         }
     }
+
+    fn warn_fallback(&self, spec: &ParagraphSpec, fonts: &FontSet) {
+        if !self.warn || FALLBACK_WARNED.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(first) = fonts.uncovered_char(&spec.text) else {
+            return;
+        };
+        if let Some(line) = fallback_warning(self.warn, &FALLBACK_WARNED, first, || fonts.system_draws(first)) {
+            eprintln!("{line}");
+        }
+    }
 }
 
 impl TextEngine for SkiaTextEngine {
@@ -122,6 +139,7 @@ impl TextEngine for SkiaTextEngine {
         let fonts = self.fonts.borrow();
         let spec = Arc::new(ParagraphSpec::from_attributed(text));
         self.warn_unknown(&spec, &fonts);
+        self.warn_fallback(&spec, &fonts);
         let paragraph = build_paragraph(&fonts, &spec);
         SkiaPrepared { spec, paragraph: RefCell::new(paragraph), measured: Cell::new(None) }
     }
@@ -478,6 +496,28 @@ pub(crate) fn paragraph_from_spec(fonts: &FontSet, spec: &ParagraphSpec) -> Para
     build_paragraph(fonts, spec)
 }
 
+fn fallback_warning(
+    enabled: bool,
+    once: &AtomicBool,
+    first: char,
+    system_draws: impl FnOnce() -> bool,
+) -> Option<String> {
+    if !enabled || once.swap(true, Ordering::Relaxed) {
+        return None;
+    }
+    let line = if system_draws() {
+        format!(
+            "warning: some text uses characters no registered font has (first: \"{first}\"); drawing them with this machine's fonts. Register a font to get the same result on every machine."
+        )
+    } else {
+        format!(
+            "warning: no font on this machine has the character \"{first}\" (U+{:04X}); it is drawn as a box. Register a font that has it.",
+            u32::from(first)
+        )
+    };
+    Some(line)
+}
+
 fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
     let mut style = ParagraphStyle::new();
     // Without this Skia lays out at the width rounded down, and text in a box as wide as it measured wraps.
@@ -501,7 +541,9 @@ fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
         let resolved = fonts.resolved(strut.family.as_deref());
         style.set_strut_style(strut_style(strut, &resolved.families));
     }
-    let mut builder = ParagraphBuilder::new(&style, fonts.collection().clone());
+    let collection =
+        if fonts.uncovered_char(&spec.text).is_some() { fonts.fallback_collection() } else { fonts.collection() };
+    let mut builder = ParagraphBuilder::new(&style, collection.clone());
     let mut placeholders = spec.placeholders.iter().peekable();
     for run in &spec.runs {
         let resolved = fonts.resolved(run.style.family.as_deref());
@@ -824,5 +866,42 @@ mod tests {
         assert_eq!(utf16_slice(text, 1, 3), "\u{1F600}");
         assert_eq!(utf16_slice(text, 3, 4), "b");
         assert_eq!(utf16_slice(text, 3, 99), "b");
+    }
+
+    fn plain_text(content: &str) -> AttributedText {
+        use nsh_core::TextSpan;
+        let style = ResolvedTextStyle { font_size: px(20.0), ..Default::default() };
+        AttributedText {
+            text: content.to_owned(),
+            spans: vec![TextSpan { start: 0, end: utf16_len(content), style }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_fallback_warning_is_printed_once_and_never_by_a_silenced_engine() {
+        let once = AtomicBool::new(false);
+        assert!(fallback_warning(false, &once, '漢', || true).is_none());
+        assert!(!once.load(Ordering::Relaxed), "a silenced engine leaves the line to the next engine");
+        let line = fallback_warning(true, &once, '漢', || true).expect("the first line is printed");
+        assert!(line.contains("drawing them with this machine's fonts"), "{line}");
+        assert!(fallback_warning(true, &once, '\u{1F600}', || true).is_none(), "one line per process");
+    }
+
+    #[test]
+    fn the_fallback_warning_says_when_no_font_on_this_machine_has_the_character() {
+        let line = fallback_warning(true, &AtomicBool::new(false), '\u{10FFFE}', || false).expect("a line");
+        assert!(line.starts_with("warning: no font on this machine has the character"), "{line}");
+        assert!(line.contains("U+10FFFE"), "{line}");
+    }
+
+    #[test]
+    fn a_fallback_paragraph_measures_at_the_width_a_painter_draws_it() {
+        let engine = SkiaTextEngine::new();
+        let text = plain_text("中文 text");
+        let measured = engine.measure(&engine.prepare(&text), None).width.0;
+        let mut paragraph = paragraph_from_spec(&FontSet::new(false), &ParagraphSpec::from_attributed(&text));
+        paragraph.layout(NATURAL_WIDTH);
+        assert_eq!(paragraph.max_intrinsic_width(), measured);
     }
 }

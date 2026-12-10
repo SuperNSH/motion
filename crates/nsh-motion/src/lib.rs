@@ -3,6 +3,7 @@
 //! `nsh-engine` `LocalEngine` with a manual clock, and the render pipeline that
 //! paints display lists with Skia and encodes them with ffmpeg.
 
+mod app_log;
 pub mod assets;
 pub mod bundle;
 #[doc(hidden)]

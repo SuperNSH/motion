@@ -82,6 +82,10 @@ impl MediaError {
         Self::FfmpegNotFound { binary: binary.to_string(), hint: ffmpeg_hint() }
     }
 
+    pub(crate) fn gif_needs_ffmpeg(binary: &str) -> Self {
+        Self::FfmpegNotFound { binary: binary.to_string(), hint: format!("GIF needs ffmpeg; {FFMPEG_INSTALL}") }
+    }
+
     pub(crate) fn ffprobe_not_found(binary: &str) -> Self {
         Self::FfprobeNotFound {
             binary: binary.to_string(),
@@ -105,10 +109,12 @@ impl MediaError {
     }
 }
 
+const FFMPEG_INSTALL: &str = "install ffmpeg (macOS: brew install ffmpeg; Debian/Ubuntu: sudo apt-get install ffmpeg) \
+                              or set FFMPEG to the binary path";
+
 /// The hint for a missing ffmpeg. It names the native encoder of this platform, where there is one.
 fn ffmpeg_hint() -> String {
-    let base = "install ffmpeg (macOS: brew install ffmpeg; Debian/Ubuntu: sudo apt-get install ffmpeg) \
-                or set FFMPEG to the binary path";
+    let base = FFMPEG_INSTALL;
     if cfg!(target_os = "macos") {
         format!("{base}; H.264, HEVC and ProRes also encode without ffmpeg with --encoder native")
     } else if cfg!(target_os = "windows") {

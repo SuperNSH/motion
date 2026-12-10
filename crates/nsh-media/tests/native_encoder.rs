@@ -314,8 +314,12 @@ fn unreadable_audio_is_a_typed_error() {
 fn codecs_the_platform_cannot_take_are_refused_before_a_file_is_made() {
     watchdog(|| {
         let dir = tempfile::tempdir().unwrap();
-        // The codecs one platform's native encoder alone takes, and whether this is that platform.
-        let codecs = [(Codec::Vp9, cfg!(target_os = "linux")), (Codec::ProRes422, cfg!(target_os = "macos"))];
+        // The codecs the native encoders take only on one platform, and GIF, which no native encoder writes.
+        let codecs = [
+            (Codec::Vp9, cfg!(target_os = "linux")),
+            (Codec::ProRes422, cfg!(target_os = "macos")),
+            (Codec::Gif, false),
+        ];
         for codec in codecs.into_iter().filter(|(_, takes)| !takes).map(|(codec, _)| codec) {
             let output = dir.path().join(format!("refused.{}", extension(codec)));
             let size = FrameSize::new(320, 180);
