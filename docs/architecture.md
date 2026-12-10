@@ -23,6 +23,7 @@
                  nsh_media::OrderedWriter
                           ▼
                         ffmpeg ── rawvideo RGBA → H.264/HEVC/ProRes/VP9 + AAC/Opus
+                        AVFoundation (macOS) ── BGRA buffers → H.264/HEVC/ProRes + AAC
 ```
 
 ## Threads
@@ -31,8 +32,8 @@
 |---|---|---|
 | engine (`nsh-motion-engine`) | `LocalEngine`, `nsh_scene::Scene`, `SkiaTextEngine`, a preload-only `Painter` | Steps frames **in order from 0**, applies batches, ticks the scene at `k / fps`, builds the display list and sends it to the paint queue. Image decodes are checked here before painting. |
 | painters (`nsh-motion-paint-N`) | one `nsh_render::Painter` each | Dequeue lists, paint straight RGBA into a fresh buffer, hand it to the sink. A `Painter` owns Skia objects and is created inside the thread. |
-| pump (`nsh-motion-pump`) | `OrderedWriter` | Writes frames to ffmpeg strictly by output index. A frame whose display-list hash equals the previous painted frame's is not repainted: the pump repeats the previous pixels. |
-| writer (`nsh-media-writer`) | ffmpeg's stdin | Owned by `OrderedWriter`; drains ffmpeg's stderr on its own thread. |
+| pump (`nsh-motion-pump`) | `OrderedWriter` | Writes frames to the encoder (ffmpeg, or AVFoundation on macOS) strictly by output index. A frame whose display-list hash equals the previous painted frame's is not repainted: the pump repeats the previous pixels. |
+| writer (`nsh-media-writer`) | ffmpeg's stdin, or the AVAssetWriter | Owned by `OrderedWriter`; drains ffmpeg's stderr on its own thread. The native encoder runs on this thread too and interleaves audio with video. |
 | caller | the progress callback | Receives an event per stepped frame and per written frame. |
 
 All handoffs are bounded channels, so a slow encoder back-pressures the painters and the engine
@@ -69,7 +70,8 @@ Dedupe only applies to video. PNG stills and sequences always paint, because eac
 
 ## Audio
 
-ffmpeg's inputs are fixed when it starts, so clips must be known before the first frame is encoded.
+ffmpeg's inputs are fixed when it starts, so clips must be known before the first frame is encoded. The native
+encoder builds its audio composition at the same point.
 `<Audio>` registers a clip when the component mounts, which can be inside a `<Sequence>` that shows
 much later. Video renders therefore make a cheap engine-only pre-pass over 0..duration-1 to collect
 `driver.audio_clips()`; painting then runs a second engine from frame 0. File paths resolve against
@@ -81,7 +83,7 @@ the entry's app directory; `http(s)` and `data:` sources are rejected with a cle
 |---|---|---|
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
 | `crates/nsh-render` | `SkiaTextEngine` (measurement/layout) and `Painter` (CPU raster, straight RGBA) | `nsh-core`, `nsh-scene`, `skia-safe` |
-| `crates/nsh-media` | PNG stills, ffmpeg encoder subprocess, ordered writer, audio muxing, ffprobe | `png`, `jpeg-encoder`, `serde_json` |
+| `crates/nsh-media` | PNG stills, ffmpeg encoder subprocess, native AVFoundation encoder (macOS), ordered writer, audio muxing, ffprobe | `png`, `jpeg-encoder`, `serde_json`; on macOS the `objc2` family and `block2` |
 | `crates/nsh-motion` | TSX bundling, frame driver, render pipeline, CLI | all of the above, `nsh-engine`, `clap` |
 
 The authoring module lives in `tsx/` and is embedded into the binary (`include_str!`) and extracted

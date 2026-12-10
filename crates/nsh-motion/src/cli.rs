@@ -9,7 +9,7 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use nsh_media::{Codec, Hardware, probe, resolve_hardware};
+use nsh_media::{Backend, Codec, Hardware, probe, resolve_hardware};
 use nsh_motion::{
     Cancel, Error, FrameRange, FramesJob, Progress, RenderJob, StillJob, compositions, render, render_frames,
     render_still, scaffold,
@@ -97,9 +97,12 @@ struct RenderArgs {
     /// Video bitrate: 12M, 8000k or a raw bits-per-second number.
     #[arg(long)]
     bitrate: Option<String>,
-    /// Encoder backend.
+    /// Hardware for the ffmpeg encoder: auto, software or videotoolbox.
     #[arg(long, value_enum, default_value = "auto")]
     hardware: HardwareArg,
+    /// Encoder: auto uses ffmpeg when it is installed; native is AVFoundation (macOS, H.264, HEVC and ProRes).
+    #[arg(long, value_enum, default_value = "auto")]
+    encoder: EncoderArg,
     /// Render only these frames, both ends included: 30-59.
     #[arg(long, value_parser = parse_range)]
     frames: Option<FrameRange>,
@@ -232,6 +235,24 @@ enum HardwareArg {
     Videotoolbox,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum EncoderArg {
+    #[default]
+    Auto,
+    Ffmpeg,
+    Native,
+}
+
+impl From<EncoderArg> for Backend {
+    fn from(value: EncoderArg) -> Self {
+        match value {
+            EncoderArg::Auto => Self::Auto,
+            EncoderArg::Ffmpeg => Self::Ffmpeg,
+            EncoderArg::Native => Self::Native,
+        }
+    }
+}
+
 impl From<HardwareArg> for Hardware {
     fn from(value: HardwareArg) -> Self {
         match value {
@@ -306,6 +327,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
     // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there.
     if args.crf.is_some()
         && args.bitrate.is_none()
+        && args.encoder != EncoderArg::Native
         && matches!(resolve_hardware(args.codec.into(), args.hardware.into()), Ok(Hardware::VideoToolbox))
     {
         say!("note: --crf is ignored by VideoToolbox (fixed bitrate); use --bitrate or --hardware software");
@@ -317,6 +339,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
     job.crf = args.crf;
     job.bitrate = args.bitrate.as_deref().map(parse_bitrate).transpose()?;
     job.hardware = args.hardware.into();
+    job.backend = args.encoder.into();
     job.frames = args.frames;
     job.concurrency = args.concurrency;
     job.scale = args.scale;

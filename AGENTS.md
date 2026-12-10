@@ -4,7 +4,7 @@ Hard rules for humans and coding agents in this repo.
 
 Goal: headless video creation for Native Shell (NSH) apps, authored in TSX. A TSX composition runs on an NSH
 engine with a pinned clock; `nsh-scene` turns mount batches into a display list; `nsh-render` paints it with
-Skia; `nsh-media` encodes the frames with ffmpeg.
+Skia; `nsh-media` encodes the frames with ffmpeg, or with AVFoundation on macOS (`--encoder native`).
 
 - The main branch is `master`.
 - Never change `longbridge/nsh`. NSH crates come from crates.io at 0.9.0; there are no upstream patches.
