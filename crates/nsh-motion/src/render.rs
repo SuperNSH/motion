@@ -24,7 +24,7 @@ use nsh_media::{
     AudioInput, Codec, EncoderConfig, FfmpegEncoder, FfmpegProcess, Fps, Frame, FrameSender, FrameSize, Hardware,
     ImageSequence, OrderedWriter, PixelFormat, WRITER_STOPPED, flatten_over_black, write_jpeg,
 };
-use nsh_render::{Painter, SkiaTextEngine};
+use nsh_render::{FontRegistry, Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
 use serde_json::Value;
 
@@ -183,6 +183,9 @@ pub struct RenderJob {
     pub frame_hashes: Option<PathBuf>,
     /// Motion blur; `None` uses the composition's setting, and the composition's default is off.
     pub motion_blur: Option<MotionBlur>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
+    /// depend on the fonts of the machine they run on.
+    pub system_fonts: bool,
     /// Stops the render between frames; a cancelled video render leaves no output file.
     pub cancel: Cancel,
 }
@@ -204,6 +207,7 @@ impl RenderJob {
             props: None,
             frame_hashes: None,
             motion_blur: None,
+            system_fonts: false,
             cancel: Cancel::new(),
         }
     }
@@ -267,6 +271,9 @@ pub struct StillJob {
     pub format: ImageFormat,
     /// Motion blur; `None` uses the composition's setting.
     pub motion_blur: Option<MotionBlur>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
+    /// depend on the fonts of the machine they run on.
+    pub system_fonts: bool,
     /// Stops the render between frames.
     pub cancel: Cancel,
 }
@@ -282,6 +289,7 @@ impl StillJob {
             motion_blur: None,
             scale: 1.0,
             props: None,
+            system_fonts: false,
             cancel: Cancel::new(),
         }
     }
@@ -312,6 +320,9 @@ pub struct FramesJob {
     pub format: ImageFormat,
     /// Motion blur; `None` uses the composition's setting.
     pub motion_blur: Option<MotionBlur>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
+    /// depend on the fonts of the machine they run on.
+    pub system_fonts: bool,
     /// Stops the render between frames; frames already written are kept.
     pub cancel: Cancel,
 }
@@ -328,6 +339,7 @@ impl FramesJob {
             concurrency: None,
             scale: 1.0,
             props: None,
+            system_fonts: false,
             cancel: Cancel::new(),
         }
     }
@@ -354,6 +366,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         concurrency: job.concurrency,
         frame_hashes: job.frame_hashes.clone(),
         motion_blur: job.motion_blur,
+        system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
         mode: Mode::Video {
             output: job.output.clone(),
@@ -387,6 +400,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         concurrency: Some(1),
         frame_hashes: None,
         motion_blur: job.motion_blur,
+        system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
         mode: Mode::Still { path: job.output.clone(), format: job.format },
     };
@@ -413,6 +427,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         concurrency: job.concurrency,
         frame_hashes: None,
         motion_blur: job.motion_blur,
+        system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
         mode: Mode::Sequence { dir: job.output.clone(), format: job.format },
     };
@@ -438,6 +453,7 @@ struct RunConfig {
     concurrency: Option<usize>,
     frame_hashes: Option<PathBuf>,
     motion_blur: Option<MotionBlur>,
+    system_fonts: bool,
     cancel: Cancel,
     mode: Mode,
 }
@@ -655,11 +671,14 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     let audio = if video { collect_audio(&bundle, &config)? } else { Vec::new() };
 
     let viewport = Size::new(Points(1920.0), Points(1080.0));
+    // The engine registers fonts into this registry and every painter reads it, so text is laid out and
+    // painted with the same fonts.
+    let fonts = Arc::new(FontRegistry::new(config.system_fonts));
     let mut driver = Driver::start_with(
         &bundle,
         viewport,
         config.scale,
-        SkiaTextEngine::new(),
+        SkiaTextEngine::with_fonts(fonts.clone()),
         DriverOptions { track_animations: false, ..DriverOptions::default() },
     )?;
     let cancel = config.cancel.clone();
@@ -756,11 +775,12 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         let work = work.clone();
         let events = events.clone();
         let root = asset_root.clone();
+        let painter_fonts = fonts.clone();
         let failures = failures.clone();
         let handle = thread::Builder::new()
             .name(format!("nsh-motion-paint-{index}"))
             .spawn(move || {
-                if let Err(error) = paint(sink, work, events, root) {
+                if let Err(error) = paint(sink, work, events, root, painter_fonts) {
                     record_failure(&failures, error);
                 }
             })
@@ -802,7 +822,8 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 if frame < range.start {
                     continue;
                 }
-                let list = scene.display_list();
+                let mut list = scene.display_list();
+                list.set_fonts(fonts.version());
                 if has_new_image(&list, &mut seen_images)
                     && let Some(error) = preloader.preload(&list).into_iter().next()
                 {
@@ -886,10 +907,12 @@ fn paint(
     work: Arc<Mutex<Receiver<Task>>>,
     events: Sender<Event>,
     asset_root: PathBuf,
+    fonts: Arc<FontRegistry>,
 ) -> Result<(), Error> {
     let mut painter = Painter::new();
     painter.set_asset_root(Some(asset_root));
     let mut blur = BlurBuffers::default();
+    painter.set_font_registry(fonts);
     loop {
         let task = {
             let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1192,7 +1215,11 @@ fn write_frame(
 /// starts, and a clip inside a `<Sequence>` only posts when that sequence shows.
 fn collect_audio(bundle: &Bundle, config: &RunConfig) -> Result<Vec<crate::AudioClip>, Error> {
     let viewport = Size::new(Points(1920.0), Points(1080.0));
-    let mut driver = Driver::start(bundle, viewport, 1.0, SkiaTextEngine::new())?;
+    // Its own registry: the fonts an app registers must not be in place before frame 0, and the
+    // pre-pass lays text out without showing it, so it does not repeat the warnings.
+    let fonts = Arc::new(FontRegistry::new(config.system_fonts));
+    let engine = SkiaTextEngine::with_fonts(fonts).warnings(false);
+    let mut driver = Driver::start(bundle, viewport, 1.0, engine)?;
     let cancel = config.cancel.clone();
     driver.set_cancel_check(move || cancel.is_cancelled());
     if let Some(props) = &config.props {
@@ -1409,7 +1436,8 @@ mod tests {
         work.send(Task::Duplicate { index: 3 }).unwrap();
         drop(work);
         let (events, _received) = mpsc::channel();
-        let result = paint(Sink::Pump(pump), Arc::new(Mutex::new(tasks)), events, PathBuf::new());
+        let fonts = Arc::new(FontRegistry::new(false));
+        let result = paint(Sink::Pump(pump), Arc::new(Mutex::new(tasks)), events, PathBuf::new(), fonts);
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
 

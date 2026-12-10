@@ -105,7 +105,7 @@ the entry's app directory; `http(s)` and `data:` sources are rejected with a cle
 The authoring module lives in `tsx/` and is embedded into the binary (`include_str!`) and extracted
 into a scratch app for every build, so a bare `import … from "nsh-motion"` resolves without a
 package install. Fonts are bundled in `crates/nsh-render/fonts` (Inter, SIL OFL); system fonts are
-off.
+off unless `--system-fonts`.
 
 ## Threading and safety invariants
 

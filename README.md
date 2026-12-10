@@ -179,6 +179,18 @@ so a frame costs no JS. Text that shows the frame number still reads `useCurrent
 `examples/hello` is the init template; `examples/showcase` exercises text, a bundled image,
 gradients, borders, shadows, transforms, opacity, a Sequence and audio.
 
+## Fonts
+
+Text uses the bundled Inter faces and the fonts the composition registers. An imported font file
+(`import Brand from "./fonts/Brand.ttf"`) evaluates to its family name, and `registerFont(url)` registers
+one while the composition runs; a frame sees exactly the fonts registered before it. Family names match
+case-insensitively. Generic names (`sans-serif`, `serif`, `monospace`, `system-ui`) and unset families
+draw Inter, and an unknown family draws Inter with one warning on stderr. A character the family lacks
+comes from the next registered family, then Inter. A weight with no face takes the nearest one.
+
+`--system-fonts` on `render`, `still` and `frames` adds the installed system fonts as the last fallback.
+It makes renders depend on the machine, so it is off by default.
+
 ## Determinism
 
 The same input produces byte-identical frames for any worker count:
@@ -199,7 +211,8 @@ when you need byte-identical MP4 files.
 
 The engine uses a manual clock, a fixed seed for `Math.random` (`<Composition seed>` overrides it),
 `Date.now()` fixed at `1700000000000`, `en-US`/`UTC`, reduced motion off, light appearance and the
-bundled Inter faces (system fonts are off). Frames are pure functions of the frame index; a
+bundled Inter faces and the fonts the composition registers (system fonts are off unless
+`--system-fonts` is given). Frames are pure functions of the frame index; a
 counter (`n += 1` per frame) is not frame-pure and will differ when a render starts elsewhere.
 
 ## How it works

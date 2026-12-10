@@ -225,6 +225,39 @@ const items = [
   { durationInFrames: 40, transition: { type: "slide", durationInFrames: 12, direction: "top" }, component: () => <Body /> },
 ];
 <Sequence>{transitionSeries(items)}</Sequence>; // the composition's durationInFrames is transitionSeriesDuration(items)
+
+## Fonts
+
+Text is drawn with the bundled Inter faces (Regular, SemiBold and Bold) and with the fonts the
+composition registers. System fonts are not used unless the render asks for them.
+
+- `import Brand from "./fonts/Brand.ttf"` evaluates to the family name in the file. The font is
+  registered before the first frame. `.ttf`, `.otf`, `.woff` and `.woff2` files are accepted.
+- `registerFont(url)` registers a font while the composition runs (`url` is an `asset:/` file of the
+  app). Frames from the frame that mounts the call use the font.
+- A family usually ships as several files. Files registered under one family name are its faces: the
+  weight and the style pick one, and a weight with no face takes the nearest one. Bundled Inter has
+  400, 600 and 700, so 500 takes 400 or 600, 800 takes 700, and `italic` slants the upright face.
+- Family names match case-insensitively. `sans-serif`, `system-ui`, `serif`, `monospace` and an unset
+  family draw Inter; there is no bundled serif or monospace face. An unknown family draws Inter and
+  prints one warning per family on stderr.
+- `fontFamily` takes a CSS list, such as `"Brand, 'Noto Sans SC', sans-serif"`. The names that resolve
+  are used in list order (a generic family stands for Inter where it sits), then the registered families,
+  then Inter; a character no family has draws the missing-glyph box. A name that resolves to nothing is
+  warned about only when no other name in the list resolves.
+- Variable fonts draw their default instance; the requested weight does not set their axes.
+- A TrueType collection registers its first font only.
+- Engine and painters follow one rule: a frame draws with exactly the fonts registered before it, so a
+  frame before a registration keeps the fallback it had.
+- `--system-fonts` on `render`, `still` and `frames` adds the installed system fonts after the
+  registered and bundled ones, for unknown families and for characters none of them has. Renders then
+  depend on the machine they run on, so the CLI prints a note when it is on.
+
+```tsx
+import Brand from "./fonts/Brand.ttf";
+import "./fonts/Brand-Bold.ttf";
+
+<Text style={{ fontFamily: Brand, fontWeight: "700", fontSize: 48 }}>Brand</Text>;
 ```
 
 ## Determinism
@@ -235,7 +268,8 @@ const items = [
 - A frame must be a function of the frame index. Imperative JS state that advances per rAF (`n += 1`)
   is not frame-pure and will differ from a re-render at a different frame.
 - Reading `useCurrentFrame()` outside a JSX expression silently freezes at frame 0.
-- Texture and layout depend only on the bundled Inter faces; system fonts are not used.
+- Text depends only on the bundled Inter faces and the fonts the composition has registered by that
+  frame; system fonts are used only with `--system-fonts`.
 - The painter count never changes pixels. The same input produces byte-identical frames at any
   `--concurrency`.
 - `performance.now()` and `Date.now()` follow the video clock. A `delayRender` released by a timer

@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use nsh_core::{
-    AttributedText, ResolvedTextStyle, TextAlign, TextEngine, TextSpan,
+    AttributedText, FontFamily, ResolvedTextStyle, TextAlign, TextEngine, TextSpan,
     geometry::{Points, Size, px},
 };
-use nsh_render::{SkiaTextEngine, SkiaTextLayout};
+use nsh_render::{FontRegistry, SkiaTextEngine, SkiaTextLayout};
 
 fn utf16_len(text: &str) -> u32 {
     text.chars().map(|c| c.len_utf16() as u32).sum()
@@ -118,4 +120,122 @@ fn paragraph_strut_keeps_the_root_line_height() {
     let second_baseline = second.y.0 + second.ascender.0;
     let baseline_gap = second_baseline - layout.baseline();
     assert!((baseline_gap - 40.0).abs() < 0.5, "second line baseline is 40 pt down ({baseline_gap})");
+}
+
+/// Inter Bold's ASCII under the family name Custom, with its M also drawn for 漢, which Inter lacks.
+const CUSTOM_FONT: &[u8] = include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf");
+
+fn styled(content: &str, family: Option<&str>, weight: u16) -> AttributedText {
+    let style = ResolvedTextStyle {
+        font_size: px(20.0),
+        font_weight: weight,
+        font_family: family.map(FontFamily::new),
+        ..Default::default()
+    };
+    AttributedText {
+        text: content.to_owned(),
+        spans: vec![TextSpan { start: 0, end: utf16_len(content), style }],
+        ..Default::default()
+    }
+}
+
+fn width_of(engine: &SkiaTextEngine, text: &AttributedText) -> f32 {
+    let prepared = engine.prepare(text);
+    engine.measure(&prepared, None).width.0
+}
+
+#[test]
+fn a_registered_family_measures_with_the_faces_it_names() {
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(CUSTOM_FONT).expect("a font");
+    let engine = SkiaTextEngine::with_fonts(registry);
+    let custom = width_of(&engine, &styled("Hello, motion", Some("Custom"), 400));
+    let bold = width_of(&engine, &styled("Hello, motion", Some("Inter"), 700));
+    let regular = width_of(&engine, &styled("Hello, motion", Some("Inter"), 400));
+    assert_eq!(custom, bold, "Custom is Inter Bold");
+    assert_ne!(custom, regular, "Custom is not the bundled regular");
+}
+
+#[test]
+fn a_registration_is_visible_to_every_engine_on_its_registry() {
+    let registry = Arc::new(FontRegistry::new(false));
+    let writer = SkiaTextEngine::with_fonts(registry.clone());
+    let reader = SkiaTextEngine::with_fonts(registry);
+    writer.register_font(CUSTOM_FONT).expect("the font registers");
+    let custom = width_of(&reader, &styled("Hello, motion", Some("Custom"), 400));
+    assert_eq!(custom, width_of(&writer, &styled("Hello, motion", Some("Inter"), 700)));
+}
+
+#[test]
+fn bad_bytes_are_refused_and_register_nothing() {
+    let registry = Arc::new(FontRegistry::new(false));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let error = engine.register_font(b"not a font").expect_err("not a font");
+    assert!(error.contains("TrueType or OpenType"), "{error}");
+    assert_eq!(registry.version(), 0);
+}
+
+#[test]
+fn registering_the_same_bytes_twice_is_harmless() {
+    let registry = Arc::new(FontRegistry::new(false));
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    engine.register_font(CUSTOM_FONT).expect("first registration");
+    engine.register_font(CUSTOM_FONT).expect("second registration");
+    assert_eq!(registry.version(), 1);
+}
+
+#[test]
+fn family_names_match_case_insensitively() {
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(CUSTOM_FONT).expect("a font");
+    let engine = SkiaTextEngine::with_fonts(registry);
+    let spelled = width_of(&engine, &styled("Hello, motion", Some("Custom"), 400));
+    for name in ["custom", "CUSTOM"] {
+        assert_eq!(width_of(&engine, &styled("Hello, motion", Some(name), 400)), spelled, "{name}");
+    }
+}
+
+#[test]
+fn an_unknown_or_generic_family_measures_as_inter() {
+    let engine = SkiaTextEngine::new();
+    let inter = width_of(&engine, &styled("Hello, motion", Some("Inter"), 400));
+    assert_eq!(width_of(&engine, &styled("Hello, motion", Some("Nope"), 400)), inter);
+    assert_eq!(width_of(&engine, &styled("Hello, motion", None, 400)), inter);
+    for generic in ["sans-serif", "system-ui", "serif", "monospace"] {
+        assert_eq!(width_of(&engine, &styled("Hello, motion", Some(generic), 400)), inter, "{generic}");
+    }
+}
+
+#[test]
+fn bundled_weights_take_the_nearest_face() {
+    let engine = SkiaTextEngine::new();
+    let width = |weight: u16| width_of(&engine, &styled("Hello, motion", Some("Inter"), weight));
+    assert_eq!(width(800), width(700), "800 takes Bold: no face is heavier");
+    let (medium, regular, semibold) = (width(500), width(400), width(600));
+    assert!(medium == regular || medium == semibold, "500 takes Regular or SemiBold");
+}
+
+fn custom_engine() -> SkiaTextEngine {
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(CUSTOM_FONT).expect("a font");
+    SkiaTextEngine::with_fonts(registry)
+}
+
+#[test]
+fn a_font_list_draws_with_the_first_entry_that_resolves() {
+    let engine = custom_engine();
+    let m = |family: &str| width_of(&engine, &styled("M", Some(family), 400));
+    let custom = m("Custom");
+    assert_eq!(m("Custom, sans-serif"), custom);
+    assert_eq!(m("Nope, Custom"), custom);
+    assert_eq!(m("'Nope, Inc', Custom"), custom);
+}
+
+#[test]
+fn a_generic_entry_before_a_registered_family_draws_inter() {
+    let engine = custom_engine();
+    let m = |family: &str| width_of(&engine, &styled("M", Some(family), 400));
+    let inter = width_of(&SkiaTextEngine::new(), &styled("M", Some("Inter"), 400));
+    assert_eq!(m("sans-serif, Custom"), inter);
+    assert_ne!(inter, m("Custom"), "the two differ, so the list's order is what is measured");
 }
