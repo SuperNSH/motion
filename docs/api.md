@@ -4,8 +4,8 @@ A composition is a normal NSH TSX module: import `mount` from `nsh`, mount one `
 render it with `nsh-motion render video.tsx -o out.mp4`.
 
 ```tsx
-import { mount, Text } from "nsh";
-import { AbsoluteFill, Composition, View, interpolate, useCurrentFrame } from "nsh-motion";
+import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, interpolate, useCurrentFrame } from "nsh-motion";
 
 function Scene() {
   const frame = useCurrentFrame();
@@ -34,8 +34,11 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 | export | props | behaviour |
 |---|---|---|
 | `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number` | Registers the composition when it mounts and renders `component` only while the driver has selected this `id`. `defaultProps` are merged under the renderer's props (`nsh-motion render --props`, `Driver::set_props`), which win. `seed` reseeds `Math.random`; the last composition with a seed wins. |
-| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `name?: string` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). |
+| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `name?: string`, `children: JSX \| (frame: () => number) => JSX` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). A function child is called inside the sequence, untracked, with its frame accessor (read `frame()` inside JSX), so `{(frame) => <Text>{`${frame()}`}</Text>}` reads the local frame. |
 | `<AbsoluteFill>` | `style?: ViewStyle` | A view covering the whole composition, for stacking layers. |
+| `<Still>` | `id`, `width`, `height`, `component`, `defaultProps?`, `seed?` | A `<Composition>` of one frame at 30 fps (`durationInFrames={1}`), for a poster or a thumbnail. `nsh-motion still` renders it and `compositions` lists it. |
+| `<Loop>` | `durationInFrames: number`, `times?: number`, `children` | Plays its children `times` passes (unset: for the whole enclosing range). Each pass has a local frame from 0 that wraps at `durationInFrames`; `useCurrentFrame()` and `useAnimatedFrame()` wrap with it. `durationInFrames` and `times` (when set) are positive integers. `<Audio>` inside a loop throws, since a looped clip has no single place on the timeline. |
+| `<Freeze>` | `frame: number`, `children` | Its children see `frame` (in the enclosing frame's terms) at every frame. It does not change when they mount: wrap it in a `<Sequence>` to limit the range. A `frame` below 0 or not finite throws. |
 | `<Audio>` | `src: string`, `from?: number`, `trimStart?: number`, `trimEnd?: number`, `volume?: number` | Registers one clip for the encoder and renders nothing. `from` is a composition frame shifted by enclosing sequences; `trimStart`/`trimEnd` are seconds in the source; `volume` is `0..1`. `src` is a path relative to the app directory (the entry's nearest `nsh.json` directory), an `asset:/…` URI, or an imported asset. `trimStart`/`trimEnd` must be finite and not negative, `trimEnd` after `trimStart`, and `volume` finite in `0..1`; a clip that fails is an `ERR_MOTION_COMPOSITION` error at registration. |
 | `<Img>` | `src: string`, `style?: ViewStyle` | NSH's `Image` with the same props; `src` may be an imported image asset. |
 
@@ -58,6 +61,7 @@ function Card() {
 | hook | returns |
 |---|---|
 | `useCurrentFrame()` | `() => number`: the frame relative to the nearest `<Sequence>`, else the composition frame. A component inside a sequence gets the rebased frame by calling the hook in its own body; an inline expression in a parent's JSX is the parent's frame. |
+| `useAnimatedFrame()` | `AnimatedNode`: the same frame as an animated value, local to the nearest `<Sequence>` or `<Loop>`. See [Animated frames](#animated-frames). |
 | `useVideoConfig()` | `{ width, height, fps, durationInFrames }` of the selected composition. |
 
 `<Sequence>` mounts its subtree only inside its range and changes the frame context for
@@ -81,7 +85,46 @@ function Scene() {
 ```
 
 That is the same rule as Remotion: children are values built by the parent before `<Sequence>`
-renders, so only a component that reads the hook itself sees the local frame.
+renders, so only a component that reads the hook itself sees the local frame. A function child is the
+other way to read it, without a component:
+
+```tsx
+<Sequence from={30} durationInFrames={10}>
+  {(frame) => <Text>{`local ${frame()}`}</Text>}
+</Sequence>
+```
+
+## Animated frames
+
+`useAnimatedFrame()` is for continuous styles: opacity, `translate`, `rotate`, `scale`, colors. The value is
+an NSH animated node, so the style reads it on the native side and a frame costs no JS: after the mount,
+frames set no styles.
+
+```tsx
+function Fade() {
+  const frame = useAnimatedFrame();
+  return (
+    <View
+      style={{
+        width: 200,
+        height: 200,
+        opacity: frame.interpolate({ inputRange: [0, 30], outputRange: [0, 1], extrapolate: "clamp" }),
+        translate: [frame.mul(4), 0],
+      }}
+    />
+  );
+}
+```
+
+Each composition has one clock, animated linearly from 0 to `durationInFrames` over `durationInFrames / fps`
+seconds and started at mount. At frame `k` its value is `k` up to a tiny error that grows with `k`: a few thousandths after 20 minutes
+at 30 fps. Never compare it for equality. A `<Sequence>` derives its own value (the clock minus the sequence's `from`) and a `<Loop>`
+wraps it; neither starts a new animation. The value holds after the last frame. Text is set from JS, so a
+counter that shows the number reads `useCurrentFrame()` instead.
+
+`interpolate` and the arithmetic are NSH's node methods, not `nsh-motion`'s. `add`, `sub`, `mul`, `div` and `mod`
+take a number or a node. `interpolate({ inputRange, outputRange, extrapolate?, extrapolateLeft?, extrapolateRight?,
+easing? })` takes numbers or colors as `outputRange`, and clamps by default.
 
 ## Timing helpers
 
@@ -90,6 +133,9 @@ All are pure functions of their arguments: no clock, no global state.
 | export | signature | notes |
 |---|---|---|
 | `interpolate` | `(input, inputRange, outputRange, options?) => number` | Remotion-compatible segments. Defaults `extrapolateLeft`/`extrapolateRight` to `"extend"`; `"clamp"` and `"identity"` are supported. Input and range values must be finite, ranges the same length and strictly increasing. |
+| `interpolateColors` | `(input, inputRange, colors: string[], options?) => string` | Interpolates CSS colors (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `transparent`) and returns `rgba(r, g, b, a)`: channels rounded to integers, alpha to four decimals. Channels are interpolated premultiplied by alpha, so a fade from `transparent` keeps the hue. Takes the options of `interpolate`. Named colors, percentages and `extrapolateLeft`/`extrapolateRight` `"identity"` throw; an unknown color's error lists the supported syntax. |
+| `measureSpring` | `({ fps, config?, threshold? }) => number` | The frame from which `spring()` with the same config stays within `threshold` (default 0.001) of its target, rounded up to a whole frame. A spring that does not settle within 60 s (no damping, say) throws. It uses the settle time `spring({ durationInFrames })` stretches to. |
+| `series` | `(items: SeriesItem[]) => JSX.Element[]` | Lays `{ durationInFrames, offset?, component }` items end to end: each starts at the previous end plus its `offset` (negative overlaps). Returns one `<Sequence>` per item, to render where the series goes. A function rather than a `<Series>` tag, because a tag cannot read the props of its children. |
 | `Easing` | `linear`, `quad`, `cubic`, `sin`, `exp`, `circle`, `bezier(x1,y1,x2,y2)`, `in(e)`, `out(e)`, `inOut(e)` | Each takes a progress in `0..1`. `bezier` solves with fixed iteration counts; `x1` and `x2` must be in `0..1` (the solver inverts a monotone x) and the `y`s finite. |
 | `spring` | `({ frame, fps, config?, from?, to?, durationInFrames? }) => number` | Closed-form damped spring. Defaults: mass 1, stiffness 100, damping 10. `durationInFrames` scales time to the spring's settle time and reaches `to` exactly from that frame on; `config.overshootClamping` holds the peak at `to`. Non-finite frame/fps/from/to/duration/configuration values throw. |
 | `stagger` | `(index, step = 1) => number` | `index * step`, for delayed entrances. |
@@ -98,9 +144,24 @@ All are pure functions of their arguments: no clock, no global state.
 | `delayRender` | `(label?: string) => number` | Holds the driver's ready gate until `continueRender(handle)`. The default timeout is 30 s and fails the render with the open labels. A wait that only a timer can release advances the video clock to that timer; `continueRender` from a `requestAnimationFrame` callback also works. |
 | `continueRender` | `(handle: number) => void` | Releases one handle. |
 
-Types are exported for every prop and option: `CompositionProps`, `SequenceProps`, `AudioProps`,
-`ImgProps`, `AbsoluteFillProps`, `VideoConfig`, `FrameInfo`, `InterpolateOptions`, `Extrapolate`,
-`SpringConfig`, `SpringOptions`.
+### Placing `series()`
+
+Call `series()` where its result renders. Each item's `<Sequence>` reads the frame of the place it is made:
+
+```tsx
+// Right: called inline, inside the JSX where the series renders.
+<Sequence from={30}>{series(items)}</Sequence>
+
+// Wrong: called at the top of the component, then placed in a <Sequence>.
+// The items' offsets count from this component's frame, not from the <Sequence>'s.
+const parts = series(items);
+<Sequence from={30}>{parts}</Sequence>
+```
+
+Types are exported for every prop and option: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`,
+`FreezeProps`, `AudioProps`, `ImgProps`, `AbsoluteFillProps`, `SeriesItem`, `VideoConfig`, `FrameInfo`,
+`InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, and
+`AnimatedNode` (the type of `useAnimatedFrame()`).
 
 ## Determinism
 

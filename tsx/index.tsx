@@ -7,14 +7,15 @@
 // NSH compiles components untracked, so `useCurrentFrame()` returns an
 // accessor: read it inside a JSX expression, never once at the top of a
 // component.
-import { host, Image, View } from "nsh";
-import type { ViewStyle } from "nsh";
+import { createAnimatedValue, Easing as NshEasing, host, Image, untracked, View } from "nsh";
+import type { AnimatedNode, JSX, ViewStyle } from "nsh";
 
 import {
   ConfigContext,
   DEFAULT_CONFIG,
   FrameContext,
   propsOverride,
+  rootFrame,
   selectedComposition,
   type FrameInfo,
   type VideoConfig,
@@ -24,16 +25,19 @@ import { seedMathRandom } from "./math";
 export {
   Easing,
   interpolate,
+  interpolateColors,
+  measureSpring,
   noise,
   random,
   spring,
   stagger,
   type Extrapolate,
   type InterpolateOptions,
+  type MeasureSpringOptions,
   type SpringConfig,
   type SpringOptions,
 } from "./math";
-export type { FrameInfo, VideoConfig };
+export type { AnimatedNode, FrameInfo, VideoConfig };
 
 /** A composition's static description, registered with the driver at mount. */
 export type CompositionProps<P extends object = Record<string, unknown>> = {
@@ -81,6 +85,16 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
     fps: props.fps,
     durationInFrames: props.durationInFrames,
   };
+  // The composition's clock: its value is the frame, so styles read it without JS. It is started
+  // at mount, before the driver's first tick at t = 0, and holds its last value after the end.
+  const clock = createAnimatedValue(0);
+  // A bad duration or fps is left to the driver, which reports it as its own error.
+  if (props.durationInFrames > 0 && Number.isFinite(props.durationInFrames) && props.fps > 0 && Number.isFinite(props.fps)) {
+    clock.timing(props.durationInFrames, {
+      duration: (props.durationInFrames / props.fps) * 1000,
+      easing: NshEasing.linear,
+    });
+  }
   const Component = props.component;
   const defaults = (props.defaultProps ?? {}) as P;
   const current = () => selectedComposition() === id;
@@ -89,9 +103,22 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
   const merged = () => ({ ...defaults, ...(propsOverride() ?? {}) }) as P;
   return (
     <ConfigContext.Provider value={config}>
-      <If when={current()}>{() => <Component {...merged()} />}</If>
+      <FrameContext.Provider value={{ ...rootFrame, animated: clock }}>
+        <If when={current()}>{() => <Component {...merged()} />}</If>
+      </FrameContext.Provider>
     </ConfigContext.Provider>
   );
+}
+
+/** The props of `Still`: `Composition`'s, without the frame rate and length that it fixes. */
+export type StillProps<P extends object = Record<string, unknown>> = Omit<
+  CompositionProps<P>,
+  "fps" | "durationInFrames"
+>;
+
+/** A one-frame composition at 30 fps: a poster or a thumbnail. Takes the same props as `Composition`. */
+export function Still<P extends object>(props: StillProps<P>) {
+  return <Composition {...props} fps={30} durationInFrames={1} />;
 }
 
 export type SequenceProps = {
@@ -101,7 +128,12 @@ export type SequenceProps = {
   durationInFrames?: number;
   /** A label for the author; the driver does not use it. */
   name?: string;
-  children?: unknown;
+  /**
+   * The children, or a function called inside the sequence with its frame accessor:
+   * `{(frame) => <Text>{`${frame()}`}</Text>}` reads the local frame. Read `frame()` inside JSX:
+   * the function runs untracked, so a read outside JSX is taken once and never updates.
+   */
+  children?: JSX.Element | ((frame: () => number) => JSX.Element);
 };
 
 /**
@@ -116,8 +148,65 @@ export function Sequence(props: SequenceProps) {
   const duration = props.durationInFrames;
   const start = parent.start + offset;
   const end = duration === undefined ? parent.end : Math.min(parent.end, start + duration);
-  const info: FrameInfo = { frame: () => parent.frame() - offset, start, end };
+  const info: FrameInfo = {
+    frame: () => parent.frame() - offset,
+    start,
+    end,
+    animated: parent.animated?.sub(offset),
+    looped: parent.looped,
+  };
   const shown = () => parent.frame() >= offset && parent.start + parent.frame() < end;
+  // A function child runs here, inside the provider, so its frame is the sequence's. It runs
+  // untracked, as a component does, so a frame read in its body does not rebuild the subtree.
+  const body = () => {
+    const children = props.children;
+    return typeof children === "function" ? untracked(() => children(info.frame)) : children;
+  };
+  return (
+    <FrameContext.Provider value={info}>
+      <If when={shown()}>
+        {() => (
+          <View style={{ position: "absolute", left: 0, top: 0, width: "100%", height: "100%" }}>{body()}</View>
+        )}
+      </If>
+    </FrameContext.Provider>
+  );
+}
+
+export type LoopProps = {
+  /** Frames in one pass; the local frame wraps at this length. */
+  durationInFrames: number;
+  /** Passes to play; unset: for as long as the enclosing frame range. */
+  times?: number;
+  children?: JSX.Element;
+};
+
+/**
+ * Added to the clock before a loop wraps it: a clock a few ulps under an integer would otherwise wrap to
+ * the loop's last frame. The clock's error stays below this for about 2^17 frames (over an hour at 30 fps).
+ */
+const WRAP_EPSILON = 1 / 64;
+
+/**
+ * Plays its children `times` passes of `durationInFrames`, each pass with a local
+ * frame from 0. `useAnimatedFrame()` wraps with it. Audio is not supported inside a loop.
+ */
+export function Loop(props: LoopProps) {
+  const parent = FrameContext();
+  const length = props.durationInFrames;
+  const times = props.times ?? Infinity;
+  if (!Number.isInteger(length) || length < 1) throw new Error("Loop: durationInFrames must be a positive integer");
+  if (times !== Infinity && !(Number.isInteger(times) && times >= 1)) {
+    throw new Error("Loop: times must be a positive integer");
+  }
+  const info: FrameInfo = {
+    frame: () => parent.frame() % length,
+    start: parent.start,
+    end: parent.end,
+    animated: parent.animated?.add(WRAP_EPSILON).mod(length).sub(WRAP_EPSILON),
+    looped: true,
+  };
+  const shown = () => parent.frame() < times * length;
   return (
     <FrameContext.Provider value={info}>
       <If when={shown()}>
@@ -127,6 +216,68 @@ export function Sequence(props: SequenceProps) {
       </If>
     </FrameContext.Provider>
   );
+}
+
+export type FreezeProps = {
+  /** The frame the children see, in the enclosing frame's terms. */
+  frame: number;
+  children?: JSX.Element;
+};
+
+/**
+ * Its children see `frame` at every frame. It does not change when they mount:
+ * wrap it in a `<Sequence>` to limit the range.
+ */
+export function Freeze(props: FreezeProps) {
+  const parent = FrameContext();
+  const frame = props.frame;
+  if (!Number.isFinite(frame) || frame < 0) throw new Error("Freeze: frame must be a finite number, not below 0");
+  const info: FrameInfo = {
+    frame: () => frame,
+    start: parent.start,
+    end: parent.end,
+    animated: createAnimatedValue(frame),
+    looped: parent.looped,
+  };
+  return <FrameContext.Provider value={info}>{props.children}</FrameContext.Provider>;
+}
+
+export type SeriesItem = {
+  /** Frames this item plays. */
+  durationInFrames: number;
+  /** Frames added to where the item would start; negative overlaps the item before. */
+  offset?: number;
+  /** The item's content. */
+  component: () => JSX.Element;
+};
+
+/**
+ * Lays the items end to end: each starts where the one before it ended, plus its
+ * `offset`. Returns one `<Sequence>` per item, to render where the series goes.
+ * A plain function, because a `<Series>` tag cannot read the props of its children.
+ * Call it inline, in the JSX where the series renders: each item's `<Sequence>` reads the frame of the
+ * place it is made. Called at the top of a component and placed inside a `<Sequence>` elsewhere, the
+ * offsets count from the wrong frame.
+ */
+export function series(items: SeriesItem[]): JSX.Element[] {
+  let cursor = 0;
+  return items.map((item, index) => {
+    const length = item.durationInFrames;
+    const offset = item.offset ?? 0;
+    if (!Number.isInteger(length) || length < 1) {
+      throw new Error(`series: item ${index} needs a positive durationInFrames`);
+    }
+    if (!Number.isInteger(offset)) throw new Error(`series: item ${index} needs an integer offset`);
+    const from = cursor + offset;
+    if (from < 0) throw new Error(`series: item ${index} would start before frame 0`);
+    cursor = from + length;
+    const Item = item.component;
+    return (
+      <Sequence from={from} durationInFrames={length}>
+        <Item />
+      </Sequence>
+    );
+  });
 }
 
 export type AbsoluteFillProps = {
@@ -150,6 +301,20 @@ export function AbsoluteFill(props: AbsoluteFillProps) {
  */
 export function useCurrentFrame(): () => number {
   return FrameContext().frame;
+}
+
+/**
+ * The current frame as an animated value, local to the nearest `<Sequence>` like
+ * `useCurrentFrame()`. Styles read it natively, so a frame costs no JS:
+ * `opacity: frame.interpolate({ inputRange: [0, 30], outputRange: [0, 1], extrapolate: "clamp" })`.
+ * Its value at frame `k` is `k` up to a tiny error that grows with `k` (a few thousandths after 20 minutes
+ * at 30 fps): use it for continuous styles, never compare it for equality, and use `useCurrentFrame()`
+ * for text that shows the frame number.
+ */
+export function useAnimatedFrame(): AnimatedNode {
+  const animated = FrameContext().animated;
+  if (animated === undefined) throw new Error("useAnimatedFrame() must be called inside a <Composition>");
+  return animated;
 }
 
 /** The selected composition's width, height, fps and duration. */
@@ -195,6 +360,9 @@ const postedAudio = new Set<string>();
  */
 export function Audio(props: AudioProps) {
   const info = FrameContext();
+  if (info.looped) {
+    throw new Error("<Audio> inside <Loop> is not supported: a looped clip has no single place on the timeline");
+  }
   const config = ConfigContext();
   const fps = config.fps > 0 ? config.fps : DEFAULT_CONFIG.fps;
   const start = info.start + (props.from ?? 0);

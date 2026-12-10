@@ -11,7 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsh_core::{ApproxTextEngine, MountBatch, MountItem, Points, Size, animation::Animator};
+use nsh_core::{
+    ApproxTextEngine, MountBatch, MountItem, Points, Size,
+    animation::{AnimationOp, Animator},
+};
 use nsh_motion::{DEFAULT_SEED, Driver, DriverOptions, Error, compile};
 use serde_json::json;
 
@@ -537,4 +540,226 @@ fn an_app_directory_resolves_its_entry_and_keeps_its_capabilities() {
 fn a_missing_entry_is_an_io_error() {
     let error = compile(&fixture("missing.tsx")).expect_err("no such file");
     assert_eq!(error.code(), "ERR_MOTION_IO");
+}
+
+fn view_styles(batches: &[MountBatch]) -> usize {
+    batches
+        .iter()
+        .flat_map(|batch| batch.items.iter())
+        .filter(|item| matches!(item, MountItem::ViewStyle { .. }))
+        .count()
+}
+
+/// The removals a frame's batches commit: nodes that left the tree.
+fn removals(batches: &[MountBatch]) -> usize {
+    batches
+        .iter()
+        .flat_map(|batch| batch.items.iter())
+        .filter(|item| matches!(item, MountItem::Remove { .. } | MountItem::Delete { .. }))
+        .count()
+}
+
+#[test]
+fn still_is_a_one_frame_composition_at_30_fps() {
+    let mut driver = start("still.tsx");
+    let compositions = driver.compositions();
+    assert_eq!(compositions.len(), 1);
+    let meta = &compositions[0];
+    assert_eq!(meta.id, "poster");
+    assert_eq!((meta.width, meta.height), (320, 180));
+    assert_eq!(meta.fps, 30.0);
+    assert_eq!(meta.duration_in_frames, 1);
+    driver.select(Some("poster")).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["poster 0"]);
+}
+
+#[test]
+fn a_sequence_takes_a_render_function_child() {
+    let mut driver = start("sequence-render.tsx");
+    driver.select(None).expect("selects");
+    for frame in 0..30 {
+        let output = driver.step(frame).expect("steps");
+        let mut committed = texts(&output.batches);
+        committed.sort();
+        // A text is committed when it mounts or changes: the static one shows at its mount frame only.
+        let mut expected = vec![format!("root {frame}")];
+        if (20..25).contains(&frame) {
+            expected.push(format!("local {}", frame - 20));
+        }
+        if frame == 10 {
+            expected.push("plain".to_owned());
+        }
+        expected.sort();
+        assert_eq!(committed, expected, "frame {frame}");
+        // The sequences end at 13 (plain) and 25 (the function child): their nodes leave the tree then.
+        let removed = removals(&output.batches);
+        assert_eq!(removed > 0, frame == 13 || frame == 25, "removals at frame {frame}: {removed}");
+    }
+}
+
+#[test]
+fn an_animated_frame_sets_no_styles_after_mount() {
+    let mut driver = start("animated-frame.tsx");
+    driver.select(None).expect("selects");
+    let first = driver.step(0).expect("steps");
+    assert!(view_styles(&first.batches) > 0, "the mount sets the box's style");
+    // Frames past the composition's end hold the value, and set nothing either.
+    for frame in 1..=12 {
+        let output = driver.step(frame).expect("steps");
+        assert_eq!(view_styles(&output.batches), 0, "frame {frame} set a style");
+    }
+}
+
+#[test]
+fn a_loop_repeats_its_children_with_a_wrapping_frame() {
+    let mut driver = start("loop.tsx");
+    driver.select(None).expect("selects");
+    for frame in 0..10 {
+        let texts = step_texts(&mut driver, frame);
+        assert!(texts.contains(&format!("root {frame}")), "frame {frame}: {texts:?}");
+        let pass = texts.iter().find(|text| text.starts_with("pass ")).cloned();
+        let expected = (frame < 6).then(|| format!("pass {}", frame % 3));
+        assert_eq!(pass, expected, "frame {frame}");
+    }
+}
+
+#[test]
+fn audio_inside_a_loop_is_rejected() {
+    let mut driver = start("loop-audio.tsx");
+    let error = match driver.select(None) {
+        Ok(_) => driver.step(0).expect_err("the clip throws"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("<Audio> inside <Loop>"), "{error}");
+}
+
+#[test]
+fn freeze_holds_the_frame_its_children_see() {
+    let mut driver = start("freeze.tsx");
+    driver.select(None).expect("selects");
+    for frame in 0..8 {
+        let output = driver.step(frame).expect("steps");
+        let committed = texts(&output.batches);
+        assert!(committed.contains(&format!("root {frame}")), "frame {frame}: {committed:?}");
+        // "frozen 7" mounts at frame 4 and never changes. Had it followed the frame, frames 5 and 6
+        // would commit "frozen 5" and "frozen 6" instead of nothing.
+        let frozen = committed.iter().find(|text| text.starts_with("frozen ")).cloned();
+        assert_eq!(frozen, (frame == 4).then(|| "frozen 7".to_owned()), "frame {frame}");
+        // The sequence ends at frame 7, so its children leave the tree then.
+        let removed = removals(&output.batches);
+        assert_eq!(removed > 0, frame == 7, "removals at frame {frame}: {removed}");
+    }
+}
+
+#[test]
+fn series_lays_items_end_to_end_with_offsets() {
+    let mut driver = start("series.tsx");
+    driver.select(None).expect("selects");
+    let expected = [
+        Some("intro 0"),
+        Some("intro 1"),
+        Some("intro 2"),
+        None,
+        Some("body 0"),
+        Some("body 1"),
+        Some("outro 0"),
+        Some("outro 1"),
+        None,
+        None,
+    ];
+    for (frame, expected) in expected.iter().enumerate() {
+        let texts = step_texts(&mut driver, frame as u32);
+        let found = texts
+            .iter()
+            .find(|text| text.starts_with("intro ") || text.starts_with("body ") || text.starts_with("outro "))
+            .map(String::as_str);
+        assert_eq!(found, *expected, "frame {frame}: {texts:?}");
+        if frame == 0 {
+            assert!(
+                texts.contains(
+                    &"series: item 0 needs a positive durationInFrames; series: item 0 would start before frame 0"
+                        .to_owned()
+                ),
+                "{texts:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_composition_clock_reads_the_frame_and_holds_after_the_end() {
+    let mut driver = start("animated-frame.tsx");
+    driver.select(None).expect("selects");
+    let mut animator = Animator::default();
+    let mut clock = None;
+    for frame in 0..13 {
+        let output = driver.step(frame).expect("steps");
+        for batch in &output.batches {
+            for item in &batch.items {
+                if clock.is_none()
+                    && let MountItem::Animation(AnimationOp::CreateValue { node, .. }) = item
+                {
+                    clock = Some(*node);
+                }
+                animator.apply(item);
+            }
+        }
+        animator.tick(output.time);
+        let node = clock.expect("the composition creates its clock at mount");
+        let value = f64::from(animator.value(node));
+        // Frame k reads k; the clock is 10 frames long, so it holds 10 after the end.
+        let expected = f64::from(frame.min(10));
+        assert!((value - expected).abs() < 1e-3, "frame {frame}: {value}");
+    }
+}
+
+/// Steps `id` and checks the one `in N` text against `shown(frame)` at every frame.
+fn probe_locals(id: &str, frames: u32, shown: impl Fn(u32) -> Option<u32>) {
+    let mut driver = start("loop-sequence.tsx");
+    driver.select(Some(id)).expect("selects");
+    for frame in 0..frames {
+        let committed = step_texts(&mut driver, frame);
+        let found = committed.iter().find(|text| text.starts_with("in ")).cloned();
+        assert_eq!(found, shown(frame).map(|local| format!("in {local}")), "{id} frame {frame}");
+    }
+}
+
+#[test]
+fn a_sequence_inside_a_loop_wraps_with_the_loop() {
+    // Shown at 2..=4 of each 10-frame pass, with the local frame counted from 2.
+    probe_locals("inner", 25, |frame| (2..=4).contains(&(frame % 10)).then(|| frame % 10 - 2));
+}
+
+#[test]
+fn a_loop_inside_a_sequence_wraps_from_the_sequence_start() {
+    probe_locals("outer", 30, |frame| {
+        let inside = (5..25).contains(&frame) && (2..=4).contains(&((frame - 5) % 10));
+        inside.then(|| (frame - 5) % 10 - 2)
+    });
+}
+
+#[test]
+fn a_freeze_keeps_a_sequence_mounted() {
+    let mut driver = start("freeze-sequence.tsx");
+    driver.select(Some("freeze-sequence")).expect("selects");
+    for frame in 0..8 {
+        let output = driver.step(frame).expect("steps");
+        let committed = texts(&output.batches);
+        assert!(committed.contains(&format!("root {frame}")), "frame {frame}: {committed:?}");
+        // The sequence starts at 4 and the freeze holds 5 inside it: shown at every frame, so the
+        // probe commits once, at the frame it mounts, and nothing leaves the tree.
+        let probe = committed.iter().find(|text| text.starts_with("in ")).cloned();
+        assert_eq!(probe, (frame == 0).then(|| "in 1".to_owned()), "frame {frame}");
+        assert_eq!(removals(&output.batches), 0, "frame {frame}");
+    }
+}
+
+#[test]
+fn a_composition_without_a_duration_fails_with_its_code() {
+    let bundle = compile(&fixture("composition-no-duration.tsx")).expect("compiles");
+    let error = match Driver::start(&bundle, Size::new(Points(WIDTH), Points(HEIGHT)), 1.0, ApproxTextEngine) {
+        Ok(mut driver) => driver.select(None).expect_err("the composition has no duration"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), "ERR_MOTION_COMPOSITION", "{error}");
 }
