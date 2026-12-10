@@ -205,20 +205,9 @@ fn a_hd_clip_without_tags_is_decoded_with_bt709_as_players_do() {
     }
     let dir = tempfile::tempdir().unwrap();
     // The colour 224,48,32 in BT.709 limited-range YUV, written as raw planes so that no colour tag reaches the encoder.
-    ffmpeg(
-        dir.path(),
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=0xE03020:s=1280x720:r=30:d=0.2",
-            "-vf",
-            "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
-            "-f",
-            "rawvideo",
-            "hd709.yuv",
-        ],
-    );
+    let (luma, chroma) = (1280 * 720, 640 * 360);
+    let frame = [vec![88u8; luma], vec![103; chroma], vec![206; chroma]].concat();
+    std::fs::write(dir.path().join("hd709.yuv"), frame.repeat(6)).expect("writes the planes");
     ffmpeg(
         dir.path(),
         &[

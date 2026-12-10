@@ -44,7 +44,10 @@ impl Encoder {
     pub fn spawn(config: EncoderConfig) -> Result<Self, MediaError> {
         match config.backend {
             Backend::Ffmpeg => FfmpegEncoder::spawn(config).map(Self::Ffmpeg),
-            Backend::Native => native(config),
+            Backend::Native => {
+                check_backend(Backend::Native, config.codec)?;
+                native(config)
+            }
             Backend::Auto => {
                 let native_supported = native_codec_supported(config.codec);
                 let fallback = config.clone();
