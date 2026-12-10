@@ -7,17 +7,23 @@
 // NSH compiles components untracked, so `useCurrentFrame()` returns an
 // accessor: read it inside a JSX expression, never once at the top of a
 // component.
-import { createAnimatedValue, Easing as NshEasing, host, Image, untracked, View } from "nsh";
+import { cleanup, createAnimatedValue, Easing as NshEasing, host, Image, untracked, View } from "nsh";
 import type { AnimatedNode, JSX, ViewStyle } from "nsh";
 
 import {
+  type CompositionEntry,
   ConfigContext,
   DEFAULT_CONFIG,
   FrameContext,
+  isPreview,
+  previewOwner,
+  previewWindowView,
   propsOverride,
+  registerComposition,
   rootFrame,
   selectedComposition,
   type FrameInfo,
+  unregisterComposition,
   type VideoConfig,
 } from "./host";
 import { seedMathRandom } from "./math";
@@ -55,6 +61,8 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
 
 /** Posting is best-effort: a real app preview has no driver listening. */
 function send(name: string, data: unknown): void {
+  // The preview has no driver: it posts nothing, so an app that only previews needs no host capability.
+  if (isPreview()) return;
   try {
     host.post(name, data);
   } catch {
@@ -79,6 +87,21 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
     seed: typeof seed === "number" && Number.isFinite(seed) ? seed : null,
   });
   if (typeof seed === "number" && Number.isFinite(seed)) seedMathRandom(seed);
+  if (isPreview()) {
+    const entry: CompositionEntry = {
+      id,
+      width: props.width,
+      height: props.height,
+      fps: props.fps,
+      durationInFrames: props.durationInFrames,
+      component: props.component as unknown as CompositionEntry["component"],
+      defaultProps: (props.defaultProps ?? {}) as Record<string, unknown>,
+    };
+    registerComposition(entry);
+    cleanup(() => unregisterComposition(entry));
+    // The first registered composition shows the window; when it goes away, the next one shows it.
+    return <If when={previewOwner() === id}>{() => previewWindowView()}</If>;
+  }
   const config: VideoConfig = {
     width: props.width,
     height: props.height,

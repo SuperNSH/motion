@@ -763,3 +763,128 @@ fn a_composition_without_a_duration_fails_with_its_code() {
     };
     assert_eq!(error.code(), "ERR_MOTION_COMPOSITION", "{error}");
 }
+
+#[test]
+fn playback_helpers_pass_their_own_checks() {
+    let mut driver = start("playback-check.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["ok"]);
+}
+
+/// A temporary app holding the render fixture as its entry, and nothing else.
+fn scratch_app(entry_fixture: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::Builder::new().prefix("nsh-motion-app-").tempdir().expect("a temp dir");
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(&entry, std::fs::read_to_string(fixture(entry_fixture)).expect("the fixture")).unwrap();
+    (dir, entry)
+}
+
+#[test]
+fn the_registry_keeps_an_owner_and_drops_what_unregisters() {
+    let mut driver = start("registry-check.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["ok"]);
+}
+
+#[test]
+fn the_preview_entry_compiles_in_place_with_an_imported_image() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    std::fs::write(&entry, std::fs::read_to_string(fixture("preview-app/video.tsx")).unwrap()).unwrap();
+    std::fs::copy(fixture("preview-app/orb.png"), dir.path().join("orb.png")).unwrap();
+    std::fs::write(dir.path().join("nsh.json"), "{\"nsh\": \">=0.9.0\"}\n").unwrap();
+    let prepared = nsh_motion::preview::prepare(&entry).expect("prepares the preview");
+    let root = dir.path().canonicalize().unwrap();
+    assert!(prepared.entry.starts_with(root.join(".nsh-motion")), "{}", prepared.entry.display());
+    assert!(prepared.notice.is_some(), "the config gained the aliases");
+    assert!(!root.join(".nsh-motion").join("nsh.json").exists(), "no config under .nsh-motion");
+    // In place, as nsh run builds it: the image is inside the app, so the import resolves.
+    let bundle = nsh_motion::bundle::compile_in_place(&prepared.entry).expect("the preview entry compiles");
+    assert!(bundle.code().contains("Scrub the playhead"), "the preview window is in the bundle");
+}
+
+#[test]
+fn the_preview_app_is_prepared_once_and_then_leaves_its_files_alone() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    let first = nsh_motion::preview::prepare(&entry).expect("prepares");
+    assert!(first.notice.is_some(), "a new app gets its config created");
+    let config = std::fs::read_to_string(dir.path().join("nsh.json")).expect("the created config");
+    assert!(config.contains("./.nsh-motion/nsh-motion/index.tsx"), "{config}");
+    let second = nsh_motion::preview::prepare(&entry).expect("prepares again");
+    assert_eq!(second.entry, first.entry);
+    assert_eq!(second.notice, None);
+}
+
+#[test]
+fn the_preview_entry_imports_the_preview_module_before_the_entry() {
+    let (_dir, entry) = scratch_app("preview-entry.tsx");
+    let prepared = nsh_motion::preview::prepare(&entry).expect("prepares");
+    let wrapper = std::fs::read_to_string(&prepared.entry).expect("the preview entry");
+    let preview_at = wrapper.find("\"./nsh-motion/preview\"").expect("the preview import");
+    let entry_at = wrapper.find("video.tsx").expect("the entry import");
+    assert!(preview_at < entry_at, "{wrapper}");
+    assert!(prepared.entry.parent().unwrap().join("nsh-motion/index.tsx").is_file());
+    assert!(prepared.entry.parent().unwrap().join("nsh-motion/player.tsx").is_file());
+}
+
+#[test]
+fn a_render_works_with_the_preview_aliases_when_no_preview_was_made() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    std::fs::write(
+        dir.path().join("nsh.json"),
+        r#"{"nsh": ">=0.9.0", "resolve": {"alias": {"nsh-motion": "./.nsh-motion/nsh-motion/index.tsx", "nsh-motion/player": "./.nsh-motion/nsh-motion/player.tsx"}}}"#,
+    )
+    .unwrap();
+    assert!(!dir.path().join(".nsh-motion").exists());
+    let bundle = compile(&entry).expect("compiles");
+    let mut driver =
+        Driver::start(&bundle, Size::new(Points(640.0), Points(360.0)), 1.0, ApproxTextEngine).expect("starts");
+    assert!(step_texts(&mut driver, 0).iter().any(|text| text == "preview scene"));
+}
+
+#[test]
+fn a_render_bundle_has_no_player_code() {
+    let (_dir, entry) = scratch_app("preview-entry.tsx");
+    let bundle = compile(&entry).expect("compiles");
+    assert!(!bundle.code().contains("Scrub the playhead"), "the player is in a render");
+    assert!(bundle.code().contains("preview scene"));
+}
+
+#[test]
+fn a_render_has_no_preview_window() {
+    let (_dir, entry) = scratch_app("preview-entry.tsx");
+    let mut driver = Driver::start(
+        &compile(&entry).expect("compiles"),
+        Size::new(Points(640.0), Points(360.0)),
+        1.0,
+        ApproxTextEngine,
+    )
+    .expect("starts");
+    let shown = step_texts(&mut driver, 0);
+    assert!(shown.iter().any(|text| text == "preview scene"), "{shown:?}");
+    assert!(!shown.iter().any(|text| text == "Play" || text.contains(" | ")), "{shown:?}");
+}
+
+#[test]
+fn the_preview_window_shows_the_scene_and_its_controls() {
+    let (dir, entry) = scratch_app("preview-entry.tsx");
+    std::fs::write(&entry, std::fs::read_to_string(fixture("preview-app/video.tsx")).unwrap()).unwrap();
+    std::fs::copy(fixture("preview-app/orb.png"), dir.path().join("orb.png")).unwrap();
+    std::fs::write(dir.path().join("nsh.json"), "{\"capabilities\": {\"host\": [\"nsh-motion:*\"]}}\n").unwrap();
+    let prepared = nsh_motion::preview::prepare(&entry).expect("prepares the preview");
+    // The preview registers nothing with the driver, so this test registers a composition for it.
+    let name = prepared.entry.file_name().unwrap().to_string_lossy().into_owned();
+    let test_entry = prepared.entry.with_file_name("test.tsx");
+    let post = "{ id: \"test\", width: 640, height: 360, fps: 30, durationInFrames: 10, seed: null }";
+    let source = format!(
+        "import {{ host }} from \"nsh\";\nimport \"./{name}\";\nhost.post(\"nsh-motion:composition\", {post});\n"
+    );
+    std::fs::write(&test_entry, source).unwrap();
+    let bundle = nsh_motion::bundle::compile_in_place(&test_entry).expect("compiles");
+    let mut driver =
+        Driver::start(&bundle, Size::new(Points(1000.0), Points(800.0)), 1.0, ApproxTextEngine).expect("starts");
+    driver.select(None).expect("selects");
+    let shown = step_texts(&mut driver, 0);
+    for text in ["preview scene", "00:00.00 | 0 / 10", "Play"] {
+        assert!(shown.iter().any(|item| item == text), "{text}: {shown:?}");
+    }
+}

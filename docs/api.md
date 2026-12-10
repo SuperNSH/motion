@@ -45,6 +45,33 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 `<Composition>` must be mounted: `mount(() => <Composition … />)`. A JSX value that is never mounted
 registers nothing.
 
+## Player
+
+`import { Player } from "nsh-motion/player"` plays a composition inside an NSH app: the stage scales the frame to fit
+with its aspect ratio kept, with a scrub bar and transport controls below it. Each `<Player>` has its own state.
+
+| prop | type | behaviour |
+|---|---|---|
+| `component` | `(props: P) => JSX` | The component to play. `useCurrentFrame()`, `useAnimatedFrame()`, `<Sequence>`, `<Loop>` and `<Freeze>` work as in a render. |
+| `width`, `height` | `number` | The frame size in points. |
+| `fps`, `durationInFrames` | `number` | Frame rate and length; `durationInFrames` is at least 1. |
+| `inputProps?` | `P` | The component's props. |
+| `autoPlay?` | `boolean` | Starts playing when shown. Default `false`. |
+| `loop?` | `boolean` | Wraps at the end instead of stopping. Read when the player is made. |
+| `controls?` | `boolean` | Shows the scrub bar and the transport. Default `true`. |
+| `initialFrame?` | `number` | The frame it starts at. |
+| `style?` | `ViewStyle` | The outer view. |
+| `onFrame?` | `(frame: number) => void` | Called with the frame as it changes, and with the starting frame. |
+
+Playback runs on `requestAnimationFrame` and computes the frame from the start time: the start frame plus the elapsed
+time times the frame rate and the rate, so a slow frame skips frames and does not slow the clock. Nothing runs while it
+is paused. Seeking backwards is exact only for code whose output is a function of the frame: a component's own timers and
+signals keep their state when the playhead moves back. `<Audio>` renders nothing in a player, so no sound plays there.
+
+`nsh-motion/player` resolves through the package's `exports`, or, in a project that ran `nsh-motion preview`, through the
+`nsh.json` aliases that preview adds. `nsh-motion preview` shows the entry's
+compositions in a window built from this component.
+
 ## Hooks
 
 **Read the frame only inside JSX expressions.** NSH calls components untracked: a value read once at

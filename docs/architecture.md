@@ -75,6 +75,22 @@ much later. Video renders therefore make a cheap engine-only pre-pass over 0..du
 `driver.audio_clips()`; painting then runs a second engine from frame 0. File paths resolve against
 the entry's app directory; `http(s)` and `data:` sources are rejected with a clear error.
 
+## Preview window
+
+`nsh-motion preview <entry>` puts its files inside the entry's app: `.nsh-motion/nsh-motion/` holds the authoring
+modules, the player and `preview.ts`, and `.nsh-motion/preview-<hash>.tsx` imports the preview module and then the
+entry. The app's `nsh.json` gets two aliases, `nsh-motion` and `nsh-motion/player`, which point at those modules; nsh
+takes the user's directory as the app, so assets, theme, locales, packages and hot reload work as they do for it. The
+window's `<Composition>`s register instead of mounting: the first one registered shows the window (`previewOwner` in
+`tsx/host.ts`), and a composition that unmounts removes itself. The playhead is a top-level signal in `tsx/preview.ts`,
+so a reload of the composition keeps it. The stage renders the selected composition with its clock set from the
+playhead, so `<Sequence>`, `<Loop>` and `<Freeze>` run unchanged. The preview posts nothing to a host. The playhead
+arithmetic is pure (`tsx/playback.ts`).
+
+A render still builds its own scratch app. Its bundle carries no player code and no `nsh/base`: the player is reached
+only through the `nsh-motion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
+and `index.tsx` gained the registry and the preview branch, which a render never runs.
+
 ## Crates
 
 | crate | role | depends on |
