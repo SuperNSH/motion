@@ -339,7 +339,7 @@ composition registers. System fonts are not used unless the render asks for them
   prints one warning per family on stderr.
 - `fontFamily` takes a CSS list, such as `"Brand, 'Noto Sans SC', sans-serif"`. The names that resolve
   are used in list order (a generic family stands for Inter where it sits), then the registered families,
-  then Inter; a character no family has draws the missing-glyph box. A name that resolves to nothing is
+  then Inter; a character none of them has is drawn with the machine's fonts, and one warning names the first. A name that resolves to nothing is
   warned about only when no other name in the list resolves.
 - A variable font takes the requested weight as its `wght` axis, so 500 and 700 draw different outlines. Its
   `opsz` and `slnt` axes keep their defaults.
@@ -371,7 +371,7 @@ import "./fonts/Brand-Bold.ttf";
   is not frame-pure and will differ from a re-render at a different frame.
 - Reading `useCurrentFrame()` outside a JSX expression silently freezes at frame 0.
 - Text depends only on the bundled Inter faces and the fonts the composition has registered by that
-  frame; system fonts are used only with `--system-fonts`.
+  frame. Characters none of those have are drawn with the machine's fonts, after a warning.
 - The painter count never changes pixels. The same input produces byte-identical frames at any
   `--concurrency`.
 - `performance.now()` and `Date.now()` follow the video clock. A `delayRender` released by a timer
