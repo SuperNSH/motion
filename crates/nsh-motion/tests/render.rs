@@ -10,7 +10,7 @@ use std::{
 
 use std::time::{Duration, Instant};
 
-use nsh_media::{Codec, ffmpeg_binary, probe};
+use nsh_media::{Backend, Codec, ffmpeg_binary, probe};
 use nsh_motion::{
     FrameRange, FramesJob, ImageFormat, MotionBlur, RenderJob, StillJob, render, render_frames, render_still, scaffold,
 };
@@ -1168,4 +1168,30 @@ fn a_font_registered_at_frame_3_changes_frames_from_3_on_and_not_before() {
     assert_eq!(late[..3], unregistered[..3], "frames before the registration keep the fallback");
     assert_ne!(late[3..], unregistered[3..], "frames from the registration use the font");
     assert_eq!(late, render_named("late.tsx", 4), "the painter count does not change a frame");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_native_prores_4444_render_keeps_a_half_transparent_box_as_alpha() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("native-prores-alpha");
+    let output = dir.path().join("alpha.mov");
+    let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
+    job.codec = Codec::ProRes4444;
+    job.backend = Backend::Native;
+    job.composition = Some("alpha".to_owned());
+    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    render(&job, |_| {}).expect("renders");
+    assert!(probe(&output).expect("probes").pix_fmt.starts_with("yuva444p"));
+    let rgba = decode_frame(&output, "rgba");
+    let at = |x: usize, y: usize| -> [u8; 4] {
+        let offset = (y * 320 + x) * 4;
+        rgba[offset..offset + 4].try_into().expect("four bytes")
+    };
+    assert!(at(5, 5)[3] <= 4, "{:?}", at(5, 5));
+    let inside = at(80, 80);
+    assert!((120..=136).contains(&inside[3]), "{inside:?}");
+    assert!(inside[0] > 200 && inside[1] < 40 && inside[2] < 40, "{inside:?}");
 }

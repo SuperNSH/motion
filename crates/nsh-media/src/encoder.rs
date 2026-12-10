@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "macos")]
 use crate::apple::{AppleCancel, AppleEncoder};
-use crate::{Codec, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Frame, MediaError};
+use crate::{Codec, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Frame, Hardware, MediaError};
 
 /// Which encoder writes the video.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,7 +39,13 @@ impl Encoder {
                 match FfmpegEncoder::spawn(config) {
                     Ok(encoder) => Ok(Self::Ffmpeg(encoder)),
                     Err(MediaError::FfmpegNotFound { .. }) if native_supported && ffmpeg_path_unset() => {
-                        native(fallback)
+                        if fallback.hardware == Hardware::Auto {
+                            native(fallback)
+                        } else {
+                            Err(MediaError::invalid_config(
+                                "--hardware needs ffmpeg, which is not installed; install ffmpeg, or drop --hardware to use the native encoder",
+                            ))
+                        }
                     }
                     Err(error) => Err(error),
                 }
