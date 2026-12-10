@@ -18,8 +18,8 @@ Windows and Linux CI legs have not been verified yet; limits are listed at the e
 | verified | result |
 |---|---|
 | `init` → `render` at 1080p30 | 150 frames, H.264 `yuv420p`, BT.709 tags, 5.000 s, 3.4 MB |
-| speed (M3 Max, release, default painters) | 0.98–1.02 s for 150 frames = 147–153 fps (software encoder) |
-| 1 painter, 1080p30 | 2.26 s = 66 fps (software encoder) |
+| speed (M3 Max, release, default painters) | 0.56–0.57 s for 150 frames = 262–266 fps (software encoder) |
+| 1 painter, 1080p30 | 1.57–1.59 s = 95 fps (software encoder) |
 | determinism, 1 vs 8 painters | identical per-frame RGBA hashes; identical `framemd5` with the software encoder |
 | held frames | 20-frame static clip: 1 painted, 19 held, 20 frames in the file |
 | still | PNG pixels match at known coordinates |
