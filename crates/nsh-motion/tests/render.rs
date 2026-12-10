@@ -721,3 +721,15 @@ fn two_renders_to_one_output_do_not_share_a_partial_file() {
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
 }
+
+#[test]
+fn a_canvas_image_that_is_missing_fails_the_render() {
+    let dir = scratch("canvas-missing");
+    let output = dir.path().join("frame.png");
+    let job = StillJob::new(fixture("canvas-missing.tsx"), &output);
+    let Err(error) = render_still(&job) else {
+        panic!("a canvas that draws a missing image must fail the render");
+    };
+    assert!(matches!(error, nsh_motion::Error::Render(_)), "a render error: {error}");
+    assert!(error.to_string().contains("missing.png"), "the error names the image: {error}");
+}

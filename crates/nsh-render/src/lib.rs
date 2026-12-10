@@ -1,5 +1,6 @@
 //! Skia painter and text engine for NSH Motion display lists.
 
+mod canvas;
 mod error;
 mod fonts;
 mod hash;

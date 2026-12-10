@@ -1074,8 +1074,14 @@ fn fps_from_f64(fps: f64) -> Result<Fps, Error> {
 fn has_new_image(list: &DisplayList, seen: &mut HashSet<Arc<str>>) -> bool {
     let mut new = false;
     for item in list.items() {
-        if let DisplayItem::Image(image) = item {
-            new |= seen.insert(image.key.clone());
+        match item {
+            DisplayItem::Image(image) => new |= seen.insert(image.key.clone()),
+            DisplayItem::Canvas(canvas) => {
+                for image in canvas.drawing.images() {
+                    new |= seen.insert(image.uri.clone());
+                }
+            }
+            _ => {}
         }
     }
     new

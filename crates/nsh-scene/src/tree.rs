@@ -7,16 +7,17 @@ use nsh_core::{
     AttributedText, BackdropMaterial, BlendMode, BorderStyle as CoreBorderStyle, Borders, Bounds, ClipInset, ColorStop,
     Filter, GlassEffect, Gradient, GradientKind, GradientSize, ImageOptions, ImageSource, MountBatch, MountItem, Point,
     Points, PositionAxis, ROOT_ID, ResizeMode, Size, TextLayout, TransformKind, ViewStyle,
-    animation::{AnimValues, Animator, Finished},
+    animation::{AnimValues, AnimationValue, Animator, Finished},
+    canvas::Drawing,
     geometry::{Corners, DefiniteLength, REM_SIZE},
     shape::{self, Segment},
     transition::{self, Extra, Live},
 };
 
 use crate::display::{
-    AxisOffset, AxisPosition, BorderStroke, BorderStyle as DisplayBorderStyle, ClipSegment, ClipShape, ConicGradient,
-    DisplayItem, DisplayList, GradientStop, ImageFit, ImageItem, LayerBlend, LayerFilter, LinearGradient, Matrix,
-    Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba, Shadow, Size as DSize, TextItem,
+    AxisOffset, AxisPosition, BorderStroke, BorderStyle as DisplayBorderStyle, CanvasItem, CanvasValue, ClipSegment,
+    ClipShape, ConicGradient, DisplayItem, DisplayList, GradientStop, ImageFit, ImageItem, LayerBlend, LayerFilter,
+    LinearGradient, Matrix, Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba, Shadow, Size as DSize, TextItem,
 };
 
 /// Counters a [`Scene`] keeps for debugging: how much it applied and what it left out.
@@ -66,6 +67,7 @@ pub struct Scene {
     roots: Vec<u32>,
     animator: Animator,
     animated: HashMap<u32, AnimValues>,
+    canvas_values: HashMap<u32, Vec<CanvasValue>>,
     rtl: bool,
     stats: SceneStats,
 }
@@ -78,6 +80,7 @@ struct Node {
     live: Option<Live>,
     text: Option<TextRecord>,
     image: Option<ImageRecord>,
+    canvas: Option<Arc<Drawing>>,
 }
 
 #[derive(Clone)]
@@ -105,6 +108,7 @@ impl Default for Node {
             live: None,
             text: None,
             image: None,
+            canvas: None,
         }
     }
 }
@@ -125,6 +129,7 @@ impl Scene {
             roots: Vec::new(),
             animator: Animator::default(),
             animated: HashMap::new(),
+            canvas_values: HashMap::new(),
             rtl: false,
             stats: SceneStats::default(),
         }
@@ -236,11 +241,14 @@ impl Scene {
     /// Evaluates every animation binding first, so the list reflects the last [`Scene::tick`].
     pub fn display_list(&mut self) -> DisplayList {
         {
-            let Scene { nodes, animated, animator, .. } = self;
+            let Scene { nodes, animated, animator, canvas_values, .. } = self;
             animator.write(
                 |id| nodes.contains_key(&id).then_some(id),
-                |id, values, _| {
+                |id, values, canvas| {
                     animated.insert(id, values);
+                    if let Some(drawing) = nodes.get(&id).and_then(|node| node.canvas.as_ref()) {
+                        canvas_values.insert(id, canvas_slot_values(drawing.slots.len(), canvas));
+                    }
                 },
             );
         }
@@ -259,6 +267,7 @@ impl Scene {
                 // A duplicate creation replaces the node; its children would otherwise be orphaned.
                 if let Some(old) = self.nodes.remove(id) {
                     self.animated.remove(id);
+                    self.canvas_values.remove(id);
                     for child in old.children {
                         self.delete(child);
                     }
@@ -321,6 +330,13 @@ impl Scene {
                 node.image = Some(ImageRecord { source, resize_mode: *resize_mode, options: options.clone(), data });
             }
             MountItem::LayoutDirection { rtl } => self.rtl = *rtl,
+            MountItem::Canvas { id, drawing } => {
+                let Some(node) = self.nodes.get_mut(id) else {
+                    self.drop_item(item);
+                    return;
+                };
+                node.canvas = Some(Arc::clone(drawing));
+            }
             other => self.drop_item(other),
         }
     }
@@ -383,9 +399,18 @@ impl Scene {
         if let Some(node) = self.nodes.remove(&id) {
             self.stats.deleted += 1;
             self.animated.remove(&id);
+            self.canvas_values.remove(&id);
             for child in node.children {
                 self.delete(child);
             }
+        }
+    }
+
+    /// The resolved slot values of canvas `id`: zero for a slot no binding has written yet.
+    fn canvas_slots(&self, id: u32, count: usize) -> Vec<CanvasValue> {
+        match self.canvas_values.get(&id) {
+            Some(values) => values.clone(),
+            None => vec![CanvasValue::Number(0.0); count],
         }
     }
 
@@ -421,7 +446,12 @@ impl Scene {
             || effects.is_some_and(|e| {
                 !e.box_shadows.is_empty() || !e.background_images.is_empty() || !e.backdrop_filters.is_empty()
             });
-        if !draws_box && node.text.is_none() && node.image.is_none() && node.children.is_empty() {
+        if !draws_box
+            && node.text.is_none()
+            && node.image.is_none()
+            && node.canvas.is_none()
+            && node.children.is_empty()
+        {
             return;
         }
 
@@ -522,6 +552,15 @@ impl Scene {
                 blur: image.options.blur_radius.0 * pr,
             }));
         }
+        if let Some(drawing) = &node.canvas {
+            list.push(DisplayItem::Canvas(CanvasItem {
+                size: DSize::new(width, height),
+                pixel_ratio: pr,
+                drawing: Arc::clone(drawing),
+                slots: self.canvas_slots(id, drawing.slots.len()),
+                rtl: self.rtl,
+            }));
+        }
         for child in &node.children {
             self.paint_node(*child, list);
         }
@@ -594,6 +633,21 @@ impl Scene {
             });
         }
     }
+}
+
+/// The slot values a canvas's animated bindings wrote this frame, by slot index. A slot no binding
+/// wrote paints at zero, as the native backends paint it.
+fn canvas_slot_values(count: usize, written: &[(u16, AnimationValue)]) -> Vec<CanvasValue> {
+    let mut values = vec![CanvasValue::Number(0.0); count];
+    for &(slot, value) in written {
+        if let Some(out) = values.get_mut(usize::from(slot)) {
+            *out = match value {
+                AnimationValue::Color(color) => CanvasValue::Color(Rgba::from_color(nsh_core::Color(color))),
+                other => CanvasValue::Number(other.number()),
+            };
+        }
+    }
+    values
 }
 
 /// The style's borders with an animated color applied to every side, as the native backends do.
@@ -2502,5 +2556,81 @@ mod tests {
         assert_eq!(gradient.radius_x, 25.0);
         assert_eq!(gradient.radius_y, 50.0);
         assert!((gradient.stops[1].offset - 0.4).abs() < 1e-5, "{:?}", gradient.stops[1].offset);
+    }
+
+    fn canvas_item(list: &DisplayList) -> &CanvasItem {
+        list.items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Canvas(canvas) => Some(canvas),
+                _ => None,
+            })
+            .expect("a canvas item")
+    }
+
+    #[test]
+    fn a_canvas_reaches_the_list_and_its_arguments_reach_the_hash() {
+        use nsh_core::canvas::{CanvasOp, Drawing, Num};
+        let drawing = |width: f32| Drawing {
+            ops: vec![CanvasOp::FillRect([Num::Const(0.0), Num::Const(0.0), Num::Const(width), Num::Const(10.0)])],
+            ..Default::default()
+        };
+        let list_of = |drawing: Drawing| {
+            let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 2.0);
+            scene.apply(&batch(vec![
+                MountItem::Create { id: 2, kind: ViewKind::View },
+                MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+                MountItem::Frame { id: 2, frame: frame(10.0, 10.0, 40.0, 30.0) },
+                MountItem::Canvas { id: 2, drawing: Arc::new(drawing) },
+            ]));
+            (scene.display_list(), scene.stats().ignored_count("Canvas"))
+        };
+        let (list, ignored) = list_of(drawing(20.0));
+        assert_eq!(ignored, 0, "a canvas is applied, not ignored");
+        let canvas = canvas_item(&list);
+        assert_eq!((canvas.size.width, canvas.size.height), (80.0, 60.0), "device pixels");
+        assert_eq!(canvas.pixel_ratio, 2.0);
+        assert_eq!(canvas.drawing.ops.len(), 1);
+        let (other, _) = list_of(drawing(21.0));
+        assert_ne!(list.hash(), other.hash(), "a changed argument changes the frame hash");
+    }
+
+    #[test]
+    fn an_animated_canvas_slot_reaches_the_list_each_tick() {
+        use nsh_core::canvas::{CanvasOp, Drawing, Num};
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 50.0, 50.0) },
+            MountItem::Canvas {
+                id: 2,
+                drawing: Arc::new(Drawing {
+                    ops: vec![CanvasOp::FillRect([Num::Const(0.0), Num::Const(0.0), Num::Slot(0), Num::Const(10.0)])],
+                    slots: vec![100],
+                    ..Default::default()
+                }),
+            },
+            MountItem::Animation(AnimationOp::CreateValue { node: 100, value: 0.0 }),
+            MountItem::Animation(AnimationOp::Start {
+                node: 100,
+                animation: 7,
+                driver: Driver::Timing {
+                    to: 40.0,
+                    duration_ms: 1000.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            }),
+            MountItem::AnimationBindings { id: 2, bindings: vec![(AnimationProp::CanvasArg(0), 100)] },
+        ]));
+        scene.tick(0.0);
+        let first = scene.display_list();
+        scene.tick(0.5);
+        let second = scene.display_list();
+        assert_eq!(canvas_item(&first).slots, vec![CanvasValue::Number(0.0)]);
+        assert_eq!(canvas_item(&second).slots, vec![CanvasValue::Number(20.0)]);
+        assert_ne!(first.hash(), second.hash(), "a slot that moved changes the frame hash");
     }
 }
