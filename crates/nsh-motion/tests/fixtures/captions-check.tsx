@@ -57,6 +57,16 @@ equal(
   parseSrt("2\n00:00:05,000 --> 00:00:06,000\nlate\n\n1\n00:00:01,000 --> 00:00:02,000\nearly"),
   [word("early", 1000, 2000), word("late", 5000, 6000)],
 );
+equal(
+  "cues with no blank line between them",
+  parseSrt("1\n00:00:01,000 --> 00:00:02,000\nhi\n2\n00:00:03,000 --> 00:00:04,000\nyou"),
+  [word("hi", 1000, 2000), word("you", 3000, 4000)],
+);
+equal(
+  "cues with no blank line and no number between them",
+  parseVtt("WEBVTT\n\n00:01.000 --> 00:02.000\nhi\n00:03.000 --> 00:04.000\nyou"),
+  [word("hi", 1000, 2000), word("you", 3000, 4000)],
+);
 equal("srt hours", parseSrt("1\n01:00:00,000 --> 01:00:01,000\nhour"), [word("hour", 3600000, 3601000)]);
 throwsWith("srt malformed time names its line", "line 2", () => parseSrt("1\n00:00:0x,000 --> 00:00:02,000\nx"));
 throwsWith("srt malformed time names the token", '"00:00:0x,000"', () => parseSrt("1\n00:00:0x,000 --> 00:00:02,000\nx"));

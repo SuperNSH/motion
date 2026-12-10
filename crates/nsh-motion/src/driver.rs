@@ -106,6 +106,10 @@ pub struct AudioClip {
     pub trim_start_s: f64,
     pub trim_end_s: Option<f64>,
     pub volume: f64,
+    /// Gain over the clip's time: (seconds from `start_s`, gain) points joined by straight lines; empty keeps `volume`.
+    pub envelope: Vec<(f64, f64)>,
+    /// Repeats `trim_start_s..trim_end_s` until the clip's sequence or the composition ends.
+    pub looped: bool,
     /// Posted by a `<Video>`: the render skips the clip when its file has no audio stream.
     pub from_video: bool,
 }
@@ -747,6 +751,8 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
         trim_start_s: number("trimStart").unwrap_or(0.0),
         trim_end_s: number("trimEnd"),
         volume: number("volume").unwrap_or(1.0),
+        envelope: parse_envelope(data.get("envelope"))?,
+        looped: data.get("loop").and_then(Value::as_bool).unwrap_or(false),
         from_video: data.get("video").and_then(Value::as_bool).unwrap_or(false),
     };
     // The fields `nsh-media` needs to cut and mix the clip: reject what it
@@ -777,12 +783,61 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
     Ok((clip, key))
 }
 
+fn parse_envelope(value: Option<&Value>) -> Result<Vec<(f64, f64)>, String> {
+    let points = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(points)) => points,
+        Some(other) => return Err(format!("an <Audio> envelope must be a list of [seconds, gain] pairs, got {other}")),
+    };
+    if points.len() > MAX_ENVELOPE_POINTS {
+        return Err(format!(
+            "an <Audio> envelope has {} points: at most {MAX_ENVELOPE_POINTS} are allowed",
+            points.len()
+        ));
+    }
+    let mut envelope: Vec<(f64, f64)> = Vec::with_capacity(points.len());
+    for point in points {
+        let pair = match point.as_array().map(Vec::as_slice) {
+            Some([time, gain]) => time.as_f64().zip(gain.as_f64()),
+            _ => None,
+        };
+        let (time, gain) =
+            pair.ok_or_else(|| format!("an <Audio> envelope point is {point}: each point is [seconds, gain]"))?;
+        envelope.push((time, gain));
+    }
+    if envelope.first().is_some_and(|&(time, _)| time != 0.0) {
+        return Err(format!("an <Audio> envelope must start at time 0, got {} s", envelope[0].0));
+    }
+    for pair in envelope.windows(2) {
+        if pair[1].0 <= pair[0].0 {
+            return Err(format!(
+                "an <Audio> envelope times must increase: {} s comes after {} s",
+                pair[1].0, pair[0].0
+            ));
+        }
+    }
+    if let Some(&(_, gain)) = envelope.iter().find(|(_, gain)| !(0.0..=1.0).contains(gain)) {
+        return Err(format!("an <Audio> envelope has gain {gain}: gains must be between 0 and 1"));
+    }
+    Ok(envelope)
+}
+
 fn audio_key(clip: &AudioClip) -> String {
     format!(
-        "{}|{}|{:?}|{}|{:?}|{}|{}",
-        clip.src, clip.start_s, clip.end_s, clip.trim_start_s, clip.trim_end_s, clip.volume, clip.from_video
+        "{}|{}|{:?}|{}|{:?}|{}|{:?}|{}|{}",
+        clip.src,
+        clip.start_s,
+        clip.end_s,
+        clip.trim_start_s,
+        clip.trim_end_s,
+        clip.volume,
+        clip.envelope,
+        clip.looped,
+        clip.from_video
     )
 }
+
+const MAX_ENVELOPE_POINTS: usize = 64;
 
 fn positive_u32(data: &Value, key: &str) -> Result<u32, String> {
     let value =
@@ -882,6 +937,36 @@ mod tests {
             let error = audio(patch.clone()).expect_err("a clip nsh-media cannot play is rejected");
             let key = patch.as_object().expect("an object").keys().next().expect("a field");
             assert!(error.contains(key), "{patch}: {error}");
+        }
+    }
+
+    #[test]
+    fn audio_envelopes_and_loops_are_parsed_and_checked() {
+        let audio = |patch: Value| -> Result<AudioClip, String> {
+            let mut data = json!({ "src": "clip.wav", "start": 0.5, "volume": 1.0 });
+            for (key, value) in patch.as_object().expect("an object") {
+                data[key] = value.clone();
+            }
+            parse_audio(&data).map(|(clip, _)| clip)
+        };
+        let clip = audio(json!({ "envelope": [[0, 0], [1.5, 1]], "loop": true })).expect("a playable envelope");
+        assert_eq!(clip.envelope, [(0.0, 0.0), (1.5, 1.0)]);
+        assert!(clip.looped);
+        let many: Vec<Value> = (0..65).map(|index| json!([f64::from(index) / 100.0, 0.5])).collect();
+        let error = audio(json!({ "envelope": many })).expect_err("65 points are rejected");
+        assert!(error.contains("at most 64"), "{error}");
+        let plain = audio(json!({ "envelope": null })).expect("no envelope");
+        assert!(plain.envelope.is_empty() && !plain.looped);
+
+        for (patch, needle) in [
+            (json!({ "envelope": [[0.5, 1]] }), "start at time 0"),
+            (json!({ "envelope": [[0, 1], [0, 0.5]] }), "must increase"),
+            (json!({ "envelope": [[0, 1.5]] }), "between 0 and 1"),
+            (json!({ "envelope": [[0]] }), "[seconds, gain]"),
+            (json!({ "envelope": 3 }), "envelope"),
+        ] {
+            let error = audio(patch.clone()).expect_err("a bad envelope is rejected");
+            assert!(error.contains(needle), "{patch}: {error}");
         }
     }
 }

@@ -51,6 +51,8 @@ const MAX_SILENCE_FRAMES: u64 = 1 << 16;
 /// Dropped frames are removed from the window in bulk once this many accumulate in front of it.
 const COMPACT_AT: usize = 4096;
 
+const REPLAY_FRAMES: usize = 60 * MIX_RATE as usize;
+
 /// The stereo gain of mono, centre and surround channels: 1/sqrt(2), as ffmpeg's stereo conversion uses.
 const SQRT_HALF: f32 = FRAC_1_SQRT_2 as f32;
 
@@ -75,22 +77,34 @@ impl Mixer {
             Source::open(&clip.path)?;
             let first = frames_at(clip.trim_start_s);
             let start = frames_at(clip.start_s);
-            let end = match clip.trim_end_s {
+            let span = match clip.trim_end_s {
                 Some(trim_end) => {
                     let span = frames_at(trim_end).saturating_sub(first);
                     if span == 0 {
                         continue;
                     }
-                    Some(start + span)
+                    Some(span)
                 }
                 None => None,
+            };
+            let end = if clip.looped {
+                clip.loop_length_s.map(|length| start + frames_at(length))
+            } else {
+                span.map(|span| start + span)
             };
             mixed.push(Clip {
                 path: clip.path.clone(),
                 start,
                 first,
                 end,
+                looped: clip.looped,
+                offset: if clip.looped { frames_at(clip.loop_offset_s) } else { 0 },
                 volume: clip.volume as f32,
+                envelope: Envelope { points: clip.envelope.clone(), cursor: 0 },
+                pass: 0,
+                pass_len: if clip.looped { span } else { None },
+                recording: clip.looped.then(Vec::new),
+                replay: None,
                 state: State::Waiting,
             });
         }
@@ -140,6 +154,28 @@ enum State {
     Done,
 }
 
+struct Envelope {
+    points: Vec<(f64, f64)>,
+    cursor: usize,
+}
+
+impl Envelope {
+    fn gain_at(&mut self, seconds: f64) -> f64 {
+        let points = &self.points;
+        if points.is_empty() {
+            return 1.0;
+        }
+        while self.cursor + 1 < points.len() && points[self.cursor + 1].0 <= seconds {
+            self.cursor += 1;
+        }
+        let (time, gain) = points[self.cursor];
+        match points.get(self.cursor + 1) {
+            Some(&(next_time, next_gain)) => gain + (next_gain - gain) * (seconds - time) / (next_time - time),
+            None => gain,
+        }
+    }
+}
+
 /// One clip on the timeline. `start` and `end` are timeline frames; `first` is the 48 kHz frame of the source
 /// where playback starts, so the clip's frame k plays source frame `first + k`.
 struct Clip {
@@ -147,12 +183,18 @@ struct Clip {
     start: u64,
     first: u64,
     end: Option<u64>,
+    looped: bool,
+    offset: u64,
     volume: f32,
+    envelope: Envelope,
+    pass: u64,
+    pass_len: Option<u64>,
+    recording: Option<Vec<[f32; 2]>>,
+    replay: Option<Vec<[f32; 2]>>,
     state: State,
 }
 
 impl Clip {
-    /// Adds this clip's samples for the timeline frames `block_start..block_end` into `out`.
     fn mix_into(&mut self, block_start: u64, block_end: u64, out: &mut [f32]) -> Result<(), MediaError> {
         if matches!(self.state, State::Done) || self.start >= block_end {
             return Ok(());
@@ -163,30 +205,107 @@ impl Clip {
             return Ok(());
         }
         if matches!(self.state, State::Waiting) {
-            self.state = State::Playing(Box::new(Source::open(&self.path)?));
+            self.reopen()?;
+            self.skip_offset()?;
         }
-        let (start, first, volume) = (self.start, self.first, self.volume);
-        let (from, to) = (start.max(block_start), block_end.min(stop));
+        let (from, to) = (self.start.max(block_start), block_end.min(stop));
         let mut exhausted = false;
-        if let State::Playing(source) = &mut self.state {
+        if self.envelope.points.is_empty() {
+            let volume = self.volume;
             for timeline in from..to {
-                match source.frame(first + (timeline - start))? {
-                    Some([left, right]) => {
-                        let offset = (timeline - block_start) as usize * 2;
-                        out[offset] += left * volume;
-                        out[offset + 1] += right * volume;
-                    }
-                    None => {
-                        exhausted = true;
-                        break;
-                    }
-                }
+                let Some([left, right]) = self.next_frame()? else {
+                    exhausted = true;
+                    break;
+                };
+                let offset = (timeline - block_start) as usize * 2;
+                out[offset] += left * volume;
+                out[offset + 1] += right * volume;
+            }
+        } else {
+            for timeline in from..to {
+                let Some([left, right]) = self.next_frame()? else {
+                    exhausted = true;
+                    break;
+                };
+                let seconds = (timeline - self.start) as f64 / f64::from(MIX_RATE);
+                let gain = self.volume * self.envelope.gain_at(seconds) as f32;
+                let offset = (timeline - block_start) as usize * 2;
+                out[offset] += left * gain;
+                out[offset + 1] += right * gain;
             }
         }
         if exhausted || to == stop {
             self.state = State::Done;
         }
         Ok(())
+    }
+
+    fn reopen(&mut self) -> Result<(), MediaError> {
+        self.state = State::Playing(Box::new(Source::open(&self.path)?));
+        Ok(())
+    }
+
+    fn skip_offset(&mut self) -> Result<(), MediaError> {
+        let mut remaining = self.offset;
+        while remaining > 0 {
+            if let Some(len) = self.pass_len {
+                if len == 0 {
+                    return Ok(());
+                }
+                remaining %= len;
+            }
+            if remaining == 0 || self.next_frame()?.is_none() {
+                return Ok(());
+            }
+            remaining -= 1;
+        }
+        Ok(())
+    }
+
+    fn end_pass(&mut self) -> Result<(), MediaError> {
+        self.pass = 0;
+        match self.recording.take() {
+            Some(recorded) => self.replay = Some(recorded),
+            None if self.replay.is_none() => self.reopen()?,
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn next_frame(&mut self) -> Result<Option<[f32; 2]>, MediaError> {
+        loop {
+            if self.looped && self.pass_len.is_some_and(|len| self.pass >= len) {
+                self.end_pass()?;
+            }
+            if let Some(replay) = &self.replay {
+                let frame = replay.get(self.pass as usize).copied();
+                if frame.is_some() {
+                    self.pass += 1;
+                }
+                return Ok(frame);
+            }
+            let State::Playing(source) = &mut self.state else {
+                return Ok(None);
+            };
+            match source.frame(self.first + self.pass)? {
+                Some(frame) => {
+                    self.pass += 1;
+                    let full = self.recording.as_mut().is_some_and(|recorded| {
+                        recorded.push(frame);
+                        recorded.len() > REPLAY_FRAMES
+                    });
+                    if full {
+                        self.recording = None;
+                    }
+                    return Ok(Some(frame));
+                }
+                None if self.looped && self.pass > 0 => {
+                    self.pass_len = Some(self.pass);
+                    self.end_pass()?;
+                }
+                None => return Ok(None),
+            }
+        }
     }
 }
 
@@ -963,6 +1082,135 @@ mod tests {
         assert_eq!(ours.len(), 2 * 48_000);
         let (ours_at, theirs_at) = (onset(&ours).unwrap(), onset(&theirs).unwrap());
         assert!(ours_at.abs_diff(theirs_at) <= 2, "the click starts at {ours_at}, ffmpeg has {theirs_at}");
+    }
+
+    #[test]
+    fn an_envelope_ramps_the_gain_between_its_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("level.wav");
+        write_wav(&path, 48_000, 1, &vec![16_384; 48_000]);
+        let mut input = clip(&path);
+        input.envelope = vec![(0.0, 0.0), (1.0, 1.0)];
+        let mixed = mix_all(&[input], 1.0);
+        assert_eq!(mixed[0], 0.0, "an envelope that starts at 0 is silent from the first sample");
+        for (frame, gain) in [(12_000, 0.25), (24_000, 0.5), (36_000, 0.75)] {
+            let expected = 0.5 * gain * MONO;
+            assert!((mixed[2 * frame] - expected).abs() < 1e-6, "frame {frame}: {}", mixed[2 * frame]);
+        }
+    }
+
+    #[test]
+    fn an_envelope_holds_its_last_gain_after_the_last_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("level.wav");
+        write_wav(&path, 48_000, 1, &vec![16_384; 48_000]);
+        let mut input = clip(&path);
+        input.envelope = vec![(0.0, 1.0), (0.5, 0.5)];
+        let mixed = mix_all(&[input], 1.0);
+        assert!((mixed[2 * 47_000] - 0.5 * 0.5 * MONO).abs() < 1e-6, "{}", mixed[2 * 47_000]);
+    }
+
+    fn impulse_wav(path: &Path) {
+        let mut samples = vec![0i16; 48_000];
+        samples[24_000] = 16_384;
+        write_wav(path, 48_000, 1, &samples);
+    }
+
+    fn impulses(mixed: &[f32]) -> Vec<usize> {
+        mixed
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame[0] != 0.0)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    #[test]
+    fn a_loop_repeats_its_trim_at_exact_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("impulse.wav");
+        impulse_wav(&path);
+        let mut input = clip(&path);
+        input.trim_start_s = 0.4;
+        input.trim_end_s = Some(0.6);
+        input.looped = true;
+        let mixed = mix_all(&[input], 1.0);
+        assert_eq!(impulses(&mixed), [4_800, 14_400, 24_000, 33_600, 43_200]);
+    }
+
+    #[test]
+    fn a_loop_offset_starts_part_way_through_the_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("impulse.wav");
+        impulse_wav(&path);
+        let mut input = clip(&path);
+        input.trim_start_s = 0.4;
+        input.trim_end_s = Some(0.6);
+        input.looped = true;
+        input.loop_offset_s = 0.1;
+        let mixed = mix_all(&[input], 1.0);
+        assert_eq!(impulses(&mixed), [0, 9_600, 19_200, 28_800, 38_400]);
+    }
+
+    #[test]
+    fn a_loop_without_a_trim_end_repeats_the_source_until_its_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("click.wav");
+        let mut samples = vec![0i16; 4_800];
+        samples[0] = 16_384;
+        write_wav(&path, 48_000, 1, &samples);
+        let mut input = clip(&path);
+        input.looped = true;
+        input.loop_length_s = Some(0.5);
+        let mixed = mix_all(&[input], 0.5);
+        assert_eq!(impulses(&mixed), [0, 4_800, 9_600, 14_400, 19_200]);
+    }
+
+    #[test]
+    fn a_loop_past_the_end_of_its_source_ends_instead_of_looping() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("impulse.wav");
+        impulse_wav(&path);
+        let mut input = clip(&path);
+        input.trim_start_s = 5.0;
+        input.trim_end_s = Some(6.0);
+        input.looped = true;
+        let mixed = mix_all(&[input], 0.5);
+        assert_eq!(mixed.len(), 2 * 24_000);
+        assert!(mixed.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn a_range_cut_shifts_the_envelope_and_the_loop_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("impulse.wav");
+        impulse_wav(&path);
+        let looped = |offset: f64| {
+            let mut input = clip(&path);
+            input.trim_start_s = 0.4;
+            input.trim_end_s = Some(0.6);
+            input.looped = true;
+            input.loop_offset_s = offset;
+            input
+        };
+        let whole = impulses(&mix_all(&[looped(0.0)], 1.0));
+        let cut = impulses(&mix_all(&[looped(0.25)], 0.75));
+        let shifted: Vec<usize> = whole.iter().filter(|&&frame| frame >= 12_000).map(|frame| frame - 12_000).collect();
+        assert_eq!(cut, shifted);
+
+        let ramp = |points: Vec<(f64, f64)>, duration: f64| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("level.wav");
+            write_wav(&path, 48_000, 1, &vec![16_384; 48_000]);
+            let mut input = clip(&path);
+            input.envelope = points;
+            mix_all(&[input], duration)
+        };
+        let uncut = ramp(vec![(0.0, 0.0), (1.0, 1.0)], 1.0);
+        let cut = ramp(vec![(0.0, 0.25), (0.75, 1.0)], 0.75);
+        assert!(cut.iter().zip(&uncut[2 * 12_000..]).all(|(cut, uncut)| (cut - uncut).abs() < 1e-6));
     }
 
     #[test]

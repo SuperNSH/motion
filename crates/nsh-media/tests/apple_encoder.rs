@@ -5,15 +5,34 @@
 mod common;
 
 use std::{
+    path::Path,
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
 
 use common::{
-    can_run, encode, first_frame_rgba, first_frame_rgba_hevc_alpha, gradient, hevc_alpha_decode_gap, native_config,
-    watchdog,
+    audio_clip, audio_duration, can_run, encode, first_frame_rgba, first_frame_rgba_hevc_alpha, gradient,
+    hevc_alpha_decode_gap, native_config, sine_wav, watchdog,
 };
 use nsh_media::{AudioInput, Codec, Encoder, Fps, Frame, FrameSize, MediaError, code, probe};
+
+fn peak_db_from(path: &Path, from: f64) -> f64 {
+    let output = Command::new(nsh_media::ffmpeg_binary())
+        .args(["-hide_banner", "-i"])
+        .arg(path)
+        .args(["-map", "0:a", "-af"])
+        .arg(format!("atrim=start={from},volumedetect"))
+        .args(["-f", "null", "-"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr
+        .lines()
+        .find_map(|line| line.split("max_volume:").nth(1))
+        .and_then(|value| value.trim().trim_end_matches(" dB").parse().ok())
+        .expect("a max_volume line")
+}
 
 #[test]
 fn prores_422_encodes_sixty_frames() {
@@ -151,6 +170,55 @@ fn a_missing_output_directory_is_a_typed_error() {
             Err(error) => assert_eq!(error.code(), code::NATIVE, "{error}"),
         }
         assert!(!output.exists());
+    });
+}
+
+#[test]
+fn a_30_point_envelope_at_29_97_fps_encodes() {
+    if !can_run("a_30_point_envelope_at_29_97_fps_encodes", Codec::H264) {
+        return;
+    }
+    watchdog(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let tone = dir.path().join("tone.wav");
+        sine_wav(&tone, 440, 2);
+        let size = FrameSize::new(320, 180);
+        let fps = Fps::new(30000, 1001);
+        let mut clip = audio_clip(&tone, 0.0, 1.0);
+        clip.envelope = (0..30).map(|index| (f64::from(index) * 1001.0 / 30000.0, f64::from(index) / 29.0)).collect();
+        let output = dir.path().join("ramp.mp4");
+        let mut config = native_config(&output, size, fps, 30, Codec::H264);
+        config.audio = vec![clip];
+        let summary = encode(config, (0..30).map(|index| gradient(size, index))).unwrap();
+        assert_eq!(summary.frames, 30);
+        let info = probe(&output).unwrap();
+        assert!(info.has_audio);
+        assert_eq!(info.frames, 30);
+    });
+}
+
+#[test]
+fn a_looped_clip_is_audible_near_the_end_of_the_file() {
+    if !can_run("a_looped_clip_is_audible_near_the_end_of_the_file", Codec::H264) {
+        return;
+    }
+    watchdog(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let tone = dir.path().join("tone.wav");
+        sine_wav(&tone, 440, 1);
+        let mut clip = audio_clip(&tone, 0.0, 1.0);
+        clip.trim_end_s = Some(0.5);
+        clip.looped = true;
+        clip.loop_length_s = Some(3.0);
+        let size = FrameSize::new(320, 180);
+        let output = dir.path().join("loop.mp4");
+        let mut config = native_config(&output, size, Fps::new(30, 1), 90, Codec::H264);
+        config.audio = vec![clip];
+        encode(config, (0..90).map(|index| gradient(size, index))).unwrap();
+        let audio = audio_duration(&output);
+        assert!((audio - 3.0).abs() < 0.1, "audio duration {audio}");
+        let peak = peak_db_from(&output, 2.5);
+        assert!(peak > -40.0, "the loop is silent at 2.5 s, peak {peak} dB");
     });
 }
 

@@ -212,7 +212,7 @@ fn interrupt_render(signal: &str, group: bool) -> Interrupted {
         }
     }
     let target = if group { format!("-{}", child.id()) } else { child.id().to_string() };
-    let sent = Command::new("kill").arg(format!("-{signal}")).arg(target).status().expect("kill runs");
+    let sent = Command::new("kill").arg(format!("-{signal}")).arg("--").arg(target).status().expect("kill runs");
     assert!(sent.success());
     let status = wait_for_exit(&mut child, TIMEOUT);
     let stderr = reader.join().expect("the stderr reader");

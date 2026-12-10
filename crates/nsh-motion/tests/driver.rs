@@ -16,7 +16,8 @@ use nsh_core::{
     animation::{AnimationOp, Animator},
 };
 use nsh_motion::{
-    CompileOptions, DEFAULT_SEED, Driver, DriverOptions, Error, Extensions, MotionBlur, compile, compile_with,
+    AudioClip, CompileOptions, DEFAULT_SEED, Driver, DriverOptions, Error, Extensions, MotionBlur, compile,
+    compile_with,
 };
 use serde_json::json;
 
@@ -451,6 +452,74 @@ fn an_audio_clip_nsh_media_cannot_play_fails_at_registration() {
         assert!(matches!(error, Error::Composition(_)), "{patch}: {error}");
         assert!(error.to_string().contains(needle), "{patch}: {error}");
     }
+}
+
+fn volume_clip(mode: &str, looped: bool) -> AudioClip {
+    let mut driver = start("audio-volume.tsx");
+    driver.set_props(json!({ "mode": mode, "loop": looped })).expect("sets props");
+    driver.select(None).expect("selects");
+    driver.step(0).expect("steps");
+    let mut clips = driver.audio_clips();
+    assert_eq!(clips.len(), 1, "{clips:?}");
+    clips.remove(0)
+}
+
+#[test]
+fn a_linear_volume_function_posts_its_two_end_points() {
+    let clip = volume_clip("fade", false);
+    assert_eq!(clip.volume, 1.0);
+    assert_eq!(clip.envelope.len(), 2, "{:?}", clip.envelope);
+    assert_eq!(clip.envelope[0], (0.0, 0.0));
+    let (time, gain) = clip.envelope[1];
+    assert!((time - 999.0 / 30.0).abs() < 1e-9 && gain == 1.0, "{:?}", clip.envelope);
+    assert!(!clip.looped);
+}
+
+#[test]
+fn a_constant_volume_function_posts_a_plain_number() {
+    let clip = volume_clip("constant", false);
+    assert_eq!(clip.volume, 0.5);
+    assert!(clip.envelope.is_empty(), "{:?}", clip.envelope);
+}
+
+#[test]
+fn a_wild_volume_function_posts_between_30_and_64_points_and_a_loop() {
+    let clip = volume_clip("wild", true);
+    assert!(clip.looped);
+    assert!((31..=64).contains(&clip.envelope.len()), "{}", clip.envelope.len());
+    assert_eq!(clip.envelope[0].0, 0.0);
+    assert!(clip.envelope.windows(2).all(|pair| pair[0].0 < pair[1].0), "{:?}", clip.envelope);
+}
+
+#[test]
+fn a_sine_ducking_curve_is_followed_within_0_05_at_every_frame() {
+    let clip = volume_clip("sine", false);
+    assert!(clip.envelope.len() <= 64, "{}", clip.envelope.len());
+    for frame in 0..900 {
+        let time = frame as f64 / 30.0;
+        let index = clip.envelope.iter().rposition(|&(point, _)| point <= time).expect("a point at or before");
+        let gain = match clip.envelope.get(index + 1) {
+            None => clip.envelope[index].1,
+            Some(&(next_time, next_gain)) => {
+                let (point_time, point_gain) = clip.envelope[index];
+                point_gain + (next_gain - point_gain) * (time - point_time) / (next_time - point_time)
+            }
+        };
+        let expected = 0.5 + 0.5 * (frame as f64 / 30.0).sin();
+        assert!((gain - expected).abs() <= 0.05, "frame {frame}: {gain} against {expected}");
+    }
+}
+
+#[test]
+fn a_volume_function_that_returns_outside_zero_to_one_throws_with_its_frame() {
+    let mut driver = start("audio-volume.tsx");
+    driver.set_props(json!({ "mode": "bad", "loop": false })).expect("sets props");
+    let error = match driver.select(None) {
+        Ok(_) => driver.step(0).expect_err("the function throws"),
+        Err(error) => error,
+    };
+    let text = error.to_string();
+    assert!(text.contains("volume") && text.contains("frame 3") && text.contains("1.5"), "{text}");
 }
 
 #[test]

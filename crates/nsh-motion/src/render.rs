@@ -1739,6 +1739,7 @@ fn audio_inputs(
         // Source seconds where this clip stops: its own trim, or its sequence's end.
         let source_start = clip.trim_start_s.max(0.0);
         let source_end = match (clip.trim_end_s, clip.end_s) {
+            _ if clip.looped => clip.trim_end_s,
             (Some(trim), Some(end)) => Some(trim.min(source_start + (end - clip.start_s).max(0.0))),
             (Some(trim), None) => Some(trim),
             (None, Some(end)) => Some(source_start + (end - clip.start_s).max(0.0)),
@@ -1750,9 +1751,12 @@ fn audio_inputs(
         if clip.end_s.is_some_and(|end| end <= range_start_s) || start_s >= range_duration_s {
             continue;
         }
+        let cut = (-start_s).max(0.0);
         if start_s < 0.0 {
-            trim_start_s -= start_s;
             start_s = 0.0;
+            if !clip.looped {
+                trim_start_s += cut;
+            }
         }
         if source_end.is_some_and(|end| end <= trim_start_s) {
             continue;
@@ -1768,9 +1772,45 @@ fn audio_inputs(
         input.trim_start_s = trim_start_s;
         input.trim_end_s = source_end;
         input.volume = clip.volume.clamp(0.0, 1.0);
+        input.envelope = envelope_from(&clip.envelope, cut);
+        input.looped = clip.looped;
+        if clip.looped {
+            input.loop_length_s = clip.end_s.map(|end| end - range_start_s - start_s);
+            input.loop_offset_s = cut;
+        }
         inputs.push(input);
     }
     Ok(inputs)
+}
+
+fn envelope_from(points: &[(f64, f64)], offset: f64) -> Vec<(f64, f64)> {
+    if offset <= 0.0 || points.is_empty() {
+        return points.to_vec();
+    }
+    let mut shifted = vec![(0.0, envelope_gain(points, offset))];
+    for &(time, gain) in points {
+        let shifted_time = time - offset;
+        if shifted_time >= shifted[shifted.len() - 1].0 + ENVELOPE_SPACING {
+            shifted.push((shifted_time, gain));
+        }
+    }
+    shifted
+}
+
+const ENVELOPE_SPACING: f64 = 1e-4;
+
+fn envelope_gain(points: &[(f64, f64)], time: f64) -> f64 {
+    match points.iter().position(|&(point, _)| point > time) {
+        None => points.last().map_or(1.0, |&(_, gain)| gain),
+        Some(0) => points[0].1,
+        Some(next) => {
+            let ((from, from_gain), (to, to_gain)) = (points[next - 1], points[next]);
+            if to - time < ENVELOPE_SPACING {
+                return to_gain;
+            }
+            from_gain + (to_gain - from_gain) * (time - from) / (to - from)
+        }
+    }
 }
 
 /// The local file a `<Audio>` or `<Video>` source names: `asset:/` is the app's, a relative path is from it.
@@ -1933,6 +1973,8 @@ mod tests {
             trim_start_s,
             trim_end_s,
             volume: 0.5,
+            envelope: Vec::new(),
+            looped: false,
             from_video: false,
         };
 
@@ -1964,6 +2006,29 @@ mod tests {
         assert_eq!(inside[0].trim_start_s, 0.25);
         assert_eq!(inside[0].trim_end_s, Some(0.75));
 
+        let faded = crate::AudioClip { envelope: vec![(0.0, 0.0), (2.0, 1.0)], ..clip(1.0, Some(3.0), 0.0, None) };
+        let cut = audio_inputs(&[faded], &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 1.0).unwrap();
+        assert_eq!(cut[0].start_s, 0.0);
+        assert_eq!(cut[0].trim_start_s, 0.5);
+        assert_eq!(cut[0].envelope, [(0.0, 0.25), (1.5, 1.0)]);
+        assert!(!cut[0].looped);
+
+        let looped = crate::AudioClip { looped: true, ..clip(1.0, Some(3.0), 0.25, Some(0.75)) };
+        let cut = audio_inputs(&[looped], &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 1.0).unwrap();
+        assert_eq!(cut[0].start_s, 0.0);
+        assert_eq!(cut[0].trim_start_s, 0.25, "a loop keeps its trim: the cut is an offset into the loop");
+        assert_eq!(cut[0].trim_end_s, Some(0.75));
+        assert_eq!(cut[0].loop_offset_s, 0.5);
+        assert_eq!(cut[0].loop_length_s, Some(1.5));
+        assert!(cut[0].looped);
+
+        let open = crate::AudioClip { looped: true, ..clip(2.0, Some(2.5), 0.25, None) };
+        let inside = audio_inputs(&[open], &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 1.0).unwrap();
+        assert_eq!(inside[0].start_s, 0.5);
+        assert_eq!(inside[0].loop_offset_s, 0.0);
+        assert_eq!(inside[0].loop_length_s, Some(0.5));
+        assert_eq!(inside[0].trim_end_s, None);
+
         // Clips that end before the range or start after it are not muxed.
         let outside = audio_inputs(
             &[clip(0.0, Some(1.0), 0.0, None), clip(3.0, Some(4.0), 0.0, None), clip(4.0, None, 0.0, None)],
@@ -1974,6 +2039,49 @@ mod tests {
         )
         .unwrap();
         assert!(outside.is_empty(), "{outside:?}");
+    }
+
+    #[test]
+    fn an_envelope_starts_where_the_range_does() {
+        let points = [(0.0, 0.0), (2.0, 1.0), (3.0, 0.0)];
+        assert_eq!(envelope_from(&points, 0.0), points);
+        assert_eq!(envelope_from(&points, 1.0), [(0.0, 0.5), (1.0, 1.0), (2.0, 0.0)]);
+        assert_eq!(envelope_from(&points, 2.5), [(0.0, 0.5), (0.5, 0.0)]);
+        assert_eq!(envelope_from(&points, 4.0), [(0.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_cut_envelope_has_no_point_closer_than_a_tenth_of_a_millisecond() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tone.wav"), b"not audio").unwrap();
+        let envelope: Vec<(f64, f64)> =
+            (0..48).map(|frame| (f64::from(frame) / 24.0, f64::from(frame % 7) / 6.0)).collect();
+        for range_frame in [8, 11, 13, 26, 29, 32] {
+            let clip = crate::AudioClip {
+                src: "tone.wav".into(),
+                start_s: 1.0 / 24.0,
+                end_s: None,
+                trim_start_s: 0.0,
+                trim_end_s: None,
+                volume: 1.0,
+                envelope: envelope.clone(),
+                looped: false,
+                from_video: false,
+            };
+            let inputs = audio_inputs(
+                &[clip],
+                &assets_at(dir.path()),
+                &mut videos(dir.path()),
+                f64::from(range_frame) / 24.0,
+                10.0,
+            )
+            .unwrap();
+            let points = &inputs[0].envelope;
+            assert_eq!(points[0].0, 0.0, "range {range_frame}: {points:?}");
+            for pair in points.windows(2) {
+                assert!(pair[1].0 - pair[0].0 >= 1e-4, "range {range_frame}: {points:?}");
+            }
+        }
     }
 
     #[test]

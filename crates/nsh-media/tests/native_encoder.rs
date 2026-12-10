@@ -11,6 +11,12 @@ use common::{
 };
 use nsh_media::{AudioInput, Codec, Encoder, Fps, Frame, FrameSize, code, probe};
 
+fn assert_audio_ends(audio: f64, mix_end: f64, video_end: f64) {
+    // why: AVFoundation ends the audio track with the mix; the other encoders write silence up to the video's end.
+    let end = if cfg!(target_os = "macos") { mix_end } else { video_end };
+    assert!((audio - end).abs() < 0.15, "the audio ends at {audio}, not {end}");
+}
+
 #[test]
 fn encodes_sixty_frames_with_each_codec() {
     watchdog(|| {
@@ -125,7 +131,7 @@ fn two_audio_clips_at_different_starts_mix_without_stalling() {
         assert!((info.duration - 5.0).abs() < 0.1, "video duration {}", info.duration);
         // The second clip ends at 1.5 s + 2 s; the mix ends there.
         let audio = audio_duration(&output);
-        assert!((audio - 3.5).abs() < 0.1, "audio duration {audio}");
+        assert_audio_ends(audio, 3.5, 5.0);
     });
 }
 
@@ -196,7 +202,7 @@ fn audio_with_a_gap_keeps_its_timing() {
         assert!((info.duration - 10.0).abs() < 0.1, "video duration {}", info.duration);
         // The second clip ends at 8 s, so the mix ends there.
         let audio = audio_duration(&output);
-        assert!((audio - 8.0).abs() < 0.15, "audio duration {audio}");
+        assert_audio_ends(audio, 8.0, 10.0);
     });
 }
 
@@ -359,7 +365,7 @@ fn a_long_video_with_overlapping_audio_is_interleaved() {
         assert!((info.duration - 20.0).abs() < 0.1, "video duration {}", info.duration);
         // The first clip runs 15 s, the second from 5 s to 15 s: the mix ends at 15 s.
         let audio = audio_duration(&output);
-        assert!((audio - 15.0).abs() < 0.2, "audio duration {audio}");
+        assert_audio_ends(audio, 15.0, 20.0);
     });
 }
 

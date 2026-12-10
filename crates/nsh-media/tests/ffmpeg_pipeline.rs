@@ -133,6 +133,37 @@ fn muxes_shorter_audio_without_truncating_the_video() {
 }
 
 #[test]
+fn an_envelope_of_64_points_mixes_with_ffmpeg() {
+    if !ffmpeg_available() || !tool_available(&nsh_media::ffprobe_binary()) {
+        note_skip("an_envelope_of_64_points_mixes_with_ffmpeg");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("tone.wav");
+    let generated = Command::new(nsh_media::ffmpeg_binary())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .args(["-c:a", "pcm_s16le"])
+        .arg(&wav)
+        .status()
+        .unwrap();
+    assert!(generated.success(), "failed to generate the sine wav");
+
+    let output = dir.path().join("out.mp4");
+    let size = FrameSize::new(320, 240);
+    let mut config = h264_config(&output, size, 30);
+    let mut clip = AudioInput::new(&wav);
+    clip.envelope = (0..64).map(|index| (f64::from(index) / 63.0, f64::from(index % 9) / 8.0)).collect();
+    config.audio = vec![clip];
+    let mut encoder = FfmpegEncoder::spawn(config).unwrap();
+    for index in 0..30 {
+        encoder.write_frame(&synthetic_frame(size, index)).unwrap();
+    }
+    let summary = encoder.finish().unwrap();
+    assert_eq!(summary.frames, 30);
+    assert!(probe(&output).unwrap().has_audio);
+}
+
+#[test]
 fn png_round_trip_is_lossless() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("still.png");

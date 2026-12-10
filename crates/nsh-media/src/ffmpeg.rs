@@ -249,11 +249,32 @@ pub struct AudioInput {
     pub trim_end_s: Option<f64>,
     /// Linear gain; `1.0` is unchanged.
     pub volume: f64,
+    /// Gain over the clip's time from `start_s`: (seconds, gain) points joined by straight lines, times `volume`.
+    pub envelope: Vec<(f64, f64)>,
+    /// Repeats `trim_start_s..trim_end_s` (to the source's end when unset) until `loop_length_s` runs out.
+    pub looped: bool,
+    /// Seconds after `start_s` where a looped clip stops; `None` runs to the end of the output.
+    pub loop_length_s: Option<f64>,
+    /// Seconds into the loop where a looped clip starts playing; a render that begins mid-loop sets it.
+    pub loop_offset_s: f64,
 }
+
+/// The most envelope points one clip may have: ffmpeg's expression parser runs out of memory on longer sums.
+const MAX_ENVELOPE_POINTS: usize = 64;
 
 impl AudioInput {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), start_s: 0.0, trim_start_s: 0.0, trim_end_s: None, volume: 1.0 }
+        Self {
+            path: path.into(),
+            start_s: 0.0,
+            trim_start_s: 0.0,
+            trim_end_s: None,
+            volume: 1.0,
+            envelope: Vec::new(),
+            looped: false,
+            loop_length_s: None,
+            loop_offset_s: 0.0,
+        }
     }
 }
 
@@ -376,6 +397,38 @@ impl EncoderConfig {
             }
             if !audio.volume.is_finite() || audio.volume < 0.0 {
                 return reject("volume", audio.volume);
+            }
+            if audio.envelope.len() > MAX_ENVELOPE_POINTS {
+                return Err(MediaError::invalid_config(format!(
+                    "audio input {index}: the envelope has {} points: at most {MAX_ENVELOPE_POINTS} are allowed",
+                    audio.envelope.len()
+                )));
+            }
+            if audio.envelope.first().is_some_and(|&(time, _)| time != 0.0) {
+                return Err(MediaError::invalid_config(format!(
+                    "audio input {index}: the envelope must start at time 0, got {}",
+                    audio.envelope[0].0
+                )));
+            }
+            let mut previous: Option<f64> = None;
+            for &(time, gain) in &audio.envelope {
+                if !time.is_finite() || time < 0.0 || previous.is_some_and(|last| time <= last) {
+                    return Err(MediaError::invalid_config(format!(
+                        "audio input {index}: envelope times must be finite, non-negative and increasing, got {time}"
+                    )));
+                }
+                if !gain.is_finite() || gain < 0.0 {
+                    return reject("envelope gain", gain);
+                }
+                previous = Some(time);
+            }
+            if !audio.loop_offset_s.is_finite() || audio.loop_offset_s < 0.0 {
+                return reject("loop_offset_s", audio.loop_offset_s);
+            }
+            if let Some(length) = audio.loop_length_s
+                && (!length.is_finite() || length < 0.0)
+            {
+                return reject("loop_length_s", length);
             }
             if let Some(end) = audio.trim_end_s
                 && (!end.is_finite() || end <= audio.trim_start_s)
@@ -843,16 +896,63 @@ fn audio_graph(audio: &[AudioInput], first_input: usize) -> (String, String) {
         if let Some(end) = input.trim_end_s {
             chain.push_str(&format!(":end={}", seconds(end)));
         }
-        chain.push_str(&format!(
-            ",asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,volume={},adelay={}:all=1[a{index}]",
-            seconds(input.volume),
-            (input.start_s * 1000.0).round() as u64
-        ));
+        chain.push_str(",asetpts=PTS-STARTPTS");
+        if input.looped {
+            chain.push_str(&loop_filters(input));
+        }
+        chain.push_str(",aformat=sample_rates=48000:channel_layouts=stereo");
+        if input.envelope.is_empty() {
+            chain.push_str(&format!(",volume={}", seconds(input.volume)));
+        } else {
+            chain.push_str(&format!(
+                ",asetnsamples=n=256:p=0,volume='{}':eval=frame",
+                gain_expression(&input.envelope, input.volume)
+            ));
+        }
+        chain.push_str(&format!(",adelay={}:all=1[a{index}]", (input.start_s * 1000.0).round() as u64));
         chains.push(chain);
     }
     let inputs: String = (0..audio.len()).map(|index| format!("[a{index}]")).collect();
     chains.push(format!("{inputs}amix=inputs={}:normalize=0:dropout_transition=0[aout]", audio.len()));
     (chains.join(";"), "aout".to_string())
+}
+
+fn loop_filters(input: &AudioInput) -> String {
+    let mut filters = String::from(",aformat=sample_rates=48000,aloop=loop=-1:size=2147483647,asetpts=N/SR/TB");
+    let offset = input.loop_offset_s;
+    match (offset > 0.0, input.loop_length_s) {
+        (false, Some(length)) => filters.push_str(&format!(",atrim=end={}", seconds(length))),
+        (false, None) => {}
+        (true, Some(length)) => filters.push_str(&format!(
+            ",atrim=start={}:end={},asetpts=PTS-STARTPTS",
+            seconds(offset),
+            seconds(offset + length)
+        )),
+        (true, None) => filters.push_str(&format!(",atrim=start={},asetpts=PTS-STARTPTS", seconds(offset))),
+    }
+    filters
+}
+
+fn gain_expression(points: &[(f64, f64)], volume: f64) -> String {
+    let mut terms: Vec<String> = points
+        .windows(2)
+        .map(|pair| {
+            let ((start, from), (end, to)) = (pair[0], pair[1]);
+            let (from, to) = (from * volume, to * volume);
+            format!(
+                "gte(t,{})*lt(t,{})*({from:.6}+({:.6})*(t-{})/({}))",
+                seconds(start),
+                seconds(end),
+                to - from,
+                seconds(start),
+                seconds(end - start)
+            )
+        })
+        .collect();
+    if let Some(&(time, gain)) = points.last() {
+        terms.push(format!("gte(t,{})*{:.6}", seconds(time), gain * volume));
+    }
+    terms.chunks(16).map(|group| format!("({})", group.join("+"))).collect::<Vec<_>>().join("+")
 }
 
 /// Mixes `audio` into an AAC file at `output` (an `.m4a`), `duration_s` long. The caller checks the clips exist first.
@@ -1203,6 +1303,109 @@ mod tests {
         audio.volume = -1.0;
         config.audio = vec![audio];
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_envelopes_and_loop_values_the_filters_cannot_play() {
+        let with = |edit: fn(&mut AudioInput)| {
+            let mut config = config(Codec::H264, "out.mp4");
+            let mut audio = AudioInput::new("a.wav");
+            edit(&mut audio);
+            config.audio = vec![audio];
+            config.validate()
+        };
+        assert!(with(|audio| audio.envelope = vec![(0.5, 1.0)]).is_err(), "an envelope starts at time 0");
+        assert!(with(|audio| audio.envelope = vec![(0.0, 1.0), (0.0, 0.5)]).is_err(), "times increase");
+        assert!(with(|audio| audio.envelope = vec![(0.0, f64::NAN)]).is_err(), "gains are finite");
+        assert!(with(|audio| audio.envelope = vec![(0.0, -0.5)]).is_err(), "gains are not negative");
+        assert!(with(|audio| audio.envelope = (0..65).map(|i| (f64::from(i), 0.5)).collect()).is_err(), "at most 64");
+        assert!(with(|audio| audio.loop_offset_s = -1.0).is_err(), "an offset is not negative");
+        assert!(with(|audio| audio.loop_length_s = Some(f64::INFINITY)).is_err(), "a loop length is finite");
+        assert!(with(|audio| audio.envelope = vec![(0.0, 0.0), (1.0, 1.5)]).is_ok());
+    }
+
+    #[test]
+    fn a_fade_is_one_flat_sum_of_segments() {
+        let mut config = config(Codec::H264, "out.mp4");
+        let mut fade = AudioInput::new("/tmp/a.wav");
+        fade.envelope = vec![(0.0, 0.0), (1.0, 1.0)];
+        config.audio = vec![fade];
+        let args = args(&config);
+        let graph = value_of(&args, "-filter_complex");
+        assert_eq!(
+            graph,
+            "[1:a]atrim=start=0.000000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,\
+             asetnsamples=n=256:p=0,volume='(gte(t,0.000000)*lt(t,1.000000)*(0.000000+(1.000000)*(t-0.000000)/(1.000000))\
+             +gte(t,1.000000)*1.000000)':eval=frame,adelay=0:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
+        );
+    }
+
+    #[test]
+    fn a_loop_repeats_its_trim_for_the_length_of_the_clip() {
+        let mut config = config(Codec::H264, "out.mp4");
+        let mut click = AudioInput::new("/tmp/a.wav");
+        click.trim_start_s = 0.25;
+        click.trim_end_s = Some(0.5);
+        click.looped = true;
+        click.loop_length_s = Some(2.0);
+        config.audio = vec![click];
+        let args = args(&config);
+        assert_eq!(
+            value_of(&args, "-filter_complex"),
+            "[1:a]atrim=start=0.250000:end=0.500000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
+             aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=end=2.000000,aformat=sample_rates=48000:channel_layouts=stereo,\
+             volume=1.000000,adelay=0:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
+        );
+    }
+
+    #[test]
+    fn a_loop_that_starts_mid_loop_skips_its_offset_after_the_repeat() {
+        let mut clip = AudioInput::new("/tmp/a.wav");
+        clip.trim_start_s = 0.25;
+        clip.looped = true;
+        clip.loop_offset_s = 0.1;
+        let (graph, _) = audio_graph(&[clip], 1);
+        assert_eq!(
+            graph,
+            "[1:a]atrim=start=0.250000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
+             aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=start=0.100000,asetpts=PTS-STARTPTS,\
+             aformat=sample_rates=48000:channel_layouts=stereo,volume=1.000000,adelay=0:all=1[a0];\
+             [a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
+        );
+    }
+
+    #[test]
+    fn a_loop_with_an_envelope_and_an_offset_keeps_the_envelope_on_the_clip_time() {
+        let mut clip = AudioInput::new("/tmp/a.wav");
+        clip.looped = true;
+        clip.loop_length_s = Some(1.0);
+        clip.loop_offset_s = 0.5;
+        clip.envelope = vec![(0.0, 1.0), (1.0, 0.0)];
+        let (graph, _) = audio_graph(&[clip], 1);
+        assert_eq!(
+            graph,
+            "[1:a]atrim=start=0.000000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
+             aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=start=0.500000:end=1.500000,asetpts=PTS-STARTPTS,\
+             aformat=sample_rates=48000:channel_layouts=stereo,asetnsamples=n=256:p=0,\
+             volume='(gte(t,0.000000)*lt(t,1.000000)*(1.000000+(-1.000000)*(t-0.000000)/(1.000000))\
+             +gte(t,1.000000)*0.000000)':eval=frame,adelay=0:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
+        );
+    }
+
+    #[test]
+    fn a_64_point_envelope_is_a_sum_of_groups_of_16_terms() {
+        let mut clip = AudioInput::new("/tmp/a.wav");
+        clip.envelope = (0..64).map(|index| (f64::from(index) * 0.1, f64::from(index) / 63.0)).collect();
+        let (graph, _) = audio_graph(&[clip], 1);
+        let start = graph.find("volume='").expect("a volume expression") + "volume='".len();
+        let expression = &graph[start..];
+        let expression = &expression[..expression.find("':eval=frame").expect("the end of the expression")];
+        let groups: Vec<&str> = expression.split(")+(").collect();
+        assert_eq!(groups.len(), 4, "{expression}");
+        assert!(expression.starts_with('(') && expression.ends_with(')'), "{expression}");
+        for group in groups {
+            assert_eq!(group.matches("gte(").count(), 16, "{group}");
+        }
     }
 
     #[test]

@@ -203,7 +203,7 @@ function blocksOf(text: string): Block[] {
 
 function cuesOf(blocks: Block[], format: string): Cue[] {
   const cues: Cue[] = [];
-  for (const block of blocks) {
+  for (const block of blocks.flatMap(splitCues)) {
     const timing = block.lines.findIndex((line) => line.text.includes("-->"));
     if (timing < 0) {
       const previous = cues[cues.length - 1];
@@ -232,6 +232,23 @@ function cuesOf(blocks: Block[], format: string): Cue[] {
     });
   }
   return cues;
+}
+
+function isTimeLine(text: string): boolean {
+  const match = TIME_LINE.exec(text);
+  return match !== null && TIME.test(match[1]) && TIME.test(match[2]);
+}
+
+function splitCues(block: Block): Block[] {
+  const { lines } = block;
+  const starts: number[] = [];
+  lines.forEach((line, index) => {
+    if (!isTimeLine(line.text)) return;
+    const numbered = index > 0 && DIGITS_ONLY.test(lines[index - 1].text);
+    starts.push(numbered ? index - 1 : index);
+  });
+  if (starts.length < 2) return [block];
+  return starts.map((start, index) => ({ lines: lines.slice(index === 0 ? 0 : start, starts[index + 1]) }));
 }
 
 function wordsOfCues(cues: Cue[], format: string): CaptionWord[] {
