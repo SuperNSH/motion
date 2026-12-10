@@ -921,11 +921,9 @@ mod tests {
             };
             let ours = mix_all(&[clip(&encoded)], 1.0);
             assert_eq!(ours.len(), 2 * 48_000, "{name}: the mix has the video's length");
-            assert!(
-                (theirs.len() as i64 / 2 - 48_000).abs() <= 2,
-                "{name}: ffmpeg decoded {} frames",
-                theirs.len() / 2
-            );
+            // why: some ffmpeg releases keep the padding of an AAC file's last packet, which holds 1024 frames.
+            let extra_frames = theirs.len() as i64 / 2 - 48_000;
+            assert!((-2..=1024).contains(&extra_frames), "{name}: ffmpeg decoded {extra_frames} frames beyond 48000");
             let (ours_at, theirs_at) = (onset(&ours).unwrap(), onset(&theirs).unwrap());
             assert!(ours_at.abs_diff(theirs_at) <= 2, "{name}: the click starts at {ours_at}, ffmpeg has {theirs_at}");
         }

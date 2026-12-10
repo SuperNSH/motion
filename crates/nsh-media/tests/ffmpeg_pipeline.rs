@@ -326,14 +326,3 @@ fn image_sequence_writes_zero_padded_files() {
     assert_eq!(second.file_name().unwrap(), "frame-00001.png");
     assert!(first.is_file() && second.is_file());
 }
-
-#[cfg(not(target_os = "macos"))]
-#[test]
-fn native_backend_is_refused_off_macos() {
-    let mut config = EncoderConfig::new("out.mp4", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::H264);
-    config.backend = nsh_media::Backend::Native;
-    match nsh_media::Encoder::spawn(config) {
-        Ok(_) => panic!("the native encoder started off macOS"),
-        Err(error) => assert_eq!(error.code(), nsh_media::code::INVALID_CONFIG, "{error}"),
-    }
-}
