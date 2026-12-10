@@ -212,15 +212,14 @@ struct FramesArgs {
 }
 
 #[derive(Args)]
-#[group(id = "mode", args = ["video", "exact"])]
 struct PreviewArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
     /// Render a half-scale MP4 and open it, instead of the preview window.
-    #[arg(long, conflicts_with = "exact")]
+    #[arg(long, group = "mode")]
     video: bool,
     /// Serve the composition's frames as the renderer paints them, and open them in the browser.
-    #[arg(long, conflicts_with = "video")]
+    #[arg(long, group = "mode")]
     exact: bool,
     /// The composition id to show (with --video or --exact); defaults to the first registered one.
     #[arg(long, requires = "mode")]
