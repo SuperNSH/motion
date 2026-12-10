@@ -671,7 +671,6 @@ impl<'a> Replay<'a> {
                 let offset = affine(1.0, 0.0, 0.0, 1.0, shadow.offset.0, shadow.offset.1);
                 let shifted = Matrix::concat(&self.state.transform, &Matrix::concat(&offset, &fit));
                 self.canvas.save();
-                self.svg_clip(clip, &shifted);
                 // The blur is in device pixels, so it is read under the device matrix, as a raster's is.
                 self.enter();
                 let c = shadow.color.0;
@@ -683,7 +682,9 @@ impl<'a> Replay<'a> {
                 if shadow.sigma > 0.0 {
                     layer.set_image_filter(image_filters::blur((shadow.sigma, shadow.sigma), None, None, None));
                 }
+                // The layer is opened before the clip, so the blur is not cut at the clip's edge.
                 self.canvas.save_layer(&SaveLayerRec::default().paint(&layer));
+                self.svg_clip(clip, &shifted);
                 replay(self.painter, self.canvas, &svg.drawing, &[], self.root, shifted, self.pixel_ratio, false);
                 self.canvas.restore();
                 self.canvas.restore();

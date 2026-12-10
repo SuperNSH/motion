@@ -10,6 +10,7 @@ use std::{
 use nsh_core::{FamilyName, for_each_font_family};
 use skia_safe::{
     Data, FontMgr, FontStyle, FourByteTag, Typeface,
+    font_style::Weight,
     textlayout::{FontCollection, TypefaceFontProvider},
 };
 
@@ -101,8 +102,8 @@ pub(crate) struct FontSet {
     faces: Vec<(Arc<str>, Typeface)>,
     /// The bundled Inter faces, parsed once.
     bundled: Vec<Typeface>,
-    /// The registered families whose face has a `wght` axis: their runs take the run's weight as it.
-    weight_axis: Vec<Arc<str>>,
+    /// The registered families whose face has a `wght` axis, with the face's own weight.
+    weight_axis: Vec<(Arc<str>, Weight)>,
     /// The system's font manager, when system fonts are on.
     installed: Option<FontMgr>,
     inter: Arc<str>,
@@ -152,7 +153,7 @@ impl FontSet {
                 }
             };
             if typeface.variation_design_parameters().is_some_and(|axes| axes.iter().any(|axis| axis.tag == WGHT)) {
-                self.weight_axis.push(name.clone());
+                self.weight_axis.push((name.clone(), typeface.font_style().weight()));
             }
             self.faces.push((name, typeface));
         }
@@ -162,9 +163,10 @@ impl FontSet {
         true
     }
 
-    /// Whether the first of `families`, the one a run draws with, is a registered variable font with a weight axis.
-    pub(crate) fn first_family_varies(&self, families: &[Arc<str>]) -> bool {
-        families.first().is_some_and(|family| self.weight_axis.contains(family))
+    /// The face's own weight when the first of `families`, the one a run draws with, is a registered variable font.
+    pub(crate) fn variable_face_weight(&self, families: &[Arc<str>]) -> Option<Weight> {
+        let first = families.first()?;
+        self.weight_axis.iter().find(|(name, _)| name == first).map(|(_, weight)| *weight)
     }
 
     /// The families and warnings of the font list `requested`, computed once per list text.

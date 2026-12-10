@@ -19,9 +19,9 @@ use skia_safe::{
     font_arguments::{VariationPosition, variation_position},
     font_style::{Slant, Weight, Width},
     textlayout::{
-        Paragraph, ParagraphBuilder, ParagraphStyle, PlaceholderAlignment, PlaceholderStyle, RectHeightStyle,
-        RectWidthStyle, StrutStyle, TextAlign as SkTextAlign, TextBaseline, TextDecoration as SkTextDecoration,
-        TextDecorationStyle, TextDirection, TextShadow as SkTextShadow, TextStyle,
+        Paragraph, ParagraphBuilder, ParagraphStyle, PlaceholderAlignment, PlaceholderStyle, StrutStyle,
+        TextAlign as SkTextAlign, TextBaseline, TextDecoration as SkTextDecoration, TextDecorationStyle, TextDirection,
+        TextShadow as SkTextShadow, TextStyle,
     },
 };
 
@@ -479,18 +479,15 @@ pub(crate) fn paragraph_from_spec(fonts: &FontSet, spec: &ParagraphSpec) -> Para
 }
 
 fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
-    // A variable font's weight is its wght axis, so Skia must not also embolden it: the flag is paragraph-wide.
-    let variable = spec.runs.first().is_some_and(|run| {
-        let resolved = fonts.resolved(run.style.family.as_deref());
-        fonts.first_family_varies(&resolved.families)
-    });
     let mut style = ParagraphStyle::new();
+    // Without this Skia lays out at the width rounded down, and text in a box as wide as it measured wraps.
+    style.set_apply_rounding_hack(false);
     // A no-wrap layout is 1e7 pt wide; aligning inside that would put lines off the box, so the
     // paragraph is laid out flush left and the painter aligns the block to the item.
     style.set_text_align(if spec.no_wrap { SkTextAlign::Left } else { skia_align(spec.align) });
     style.set_text_direction(if spec.rtl { TextDirection::RTL } else { TextDirection::LTR });
     // The bundled family has real weights but no italic face; let Skia slant it rather than drop it.
-    style.set_fake_missing_font_styles(!variable);
+    style.set_fake_missing_font_styles(true);
     // NSH's letter spacing is CSS's, which keeps no trailing space past the last glyph.
     style.set_letter_spacing_by_css_spec(true);
     if spec.max_lines > 0 {
@@ -509,12 +506,15 @@ fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
     for run in &spec.runs {
         let resolved = fonts.resolved(run.style.family.as_deref());
         let mut text_style = run_text_style(&run.style, spec, &resolved.families);
-        if fonts.first_family_varies(&resolved.families) {
-            // A variable font's weight is its wght axis, so each weight draws its own outline.
+        if let Some(face) = fonts.variable_face_weight(&resolved.families) {
+            // The wght axis carries the run's weight. The face is matched at its own weight, so Skia's rule (a wanted
+            // weight of 600 or more, 200 above the face, is emboldened) never applies; the slant stays synthesised.
             let coordinates = [variation_position::Coordinate { axis: WGHT, value: f32::from(run.style.font_weight) }];
             let arguments =
                 FontArguments::new().set_variation_design_position(VariationPosition { coordinates: &coordinates });
             text_style.set_font_arguments(&arguments);
+            let slant = if run.style.italic { Slant::Italic } else { Slant::Upright };
+            text_style.set_font_style(FontStyle::new(face, Width::NORMAL, slant));
         }
         builder.push_style(&text_style);
         // A placeholder takes the place of its U+FFFC character, which is not text for the paragraph.
@@ -546,8 +546,8 @@ fn placeholder_style(placeholder: &Placeholder) -> PlaceholderStyle {
     )
 }
 
-/// The top left of each placeholder's box, in order, moved right by `shift`. Skia lists the boxes of the
-/// placeholders it shows, in text order; when some are missing, each placeholder's own range says which are shown.
+/// The top left of each placeholder's box, in order, moved right by `shift`. Skia lists the boxes of the placeholders
+/// it shows, in text order; the last line's end says which those are.
 fn placeholder_points(
     paragraph: &Paragraph,
     placeholders: &[Placeholder],
@@ -560,15 +560,16 @@ fn placeholder_points(
     if boxes.len() == placeholders.len() {
         return boxes.iter().map(to_point).collect();
     }
+    // Lines past max_lines are cut off, so the last line's text ends where the visible placeholders do.
+    let visible_end = paragraph.get_line_metrics().last().map_or(0, |line| line.end_index);
     let mut boxes = boxes.iter();
     placeholders
         .iter()
-        .map(|placeholder| {
-            let at = placeholder.index as usize;
-            let range = at..at + 1;
-            let shown = !paragraph.get_rects_for_range(range, RectHeightStyle::Tight, RectWidthStyle::Tight).is_empty();
-            if shown { boxes.next().and_then(to_point) } else { None }
-        })
+        .map(
+            |placeholder| {
+                if (placeholder.index as usize) < visible_end { boxes.next().and_then(to_point) } else { None }
+            },
+        )
         .collect()
 }
 
