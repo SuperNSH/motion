@@ -21,7 +21,7 @@ clap = { version = "4", features = ["derive"] }
 ctrlc = { workspace = true }
 nsh-base = { workspace = true }
 nsh-bundler = { workspace = true }
-nsh-core = { workspace = true }
+nsh-core = { workspace = true, features = ["shader"] }
 nsh-engine = { workspace = true }
 nsh-js = { workspace = true }
 nsh-media = { path = "../nsh-media" }

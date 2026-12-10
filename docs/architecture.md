@@ -83,6 +83,31 @@ offsets (`Scene::take_scroll_events`, `Driver::report_scroll`) and settles the e
 (`Driver::settle_batches`), so the cells the new offset shows are applied and the sub-frame paints them. This
 repeats while a settle reports new offsets, at most 4 rounds; a sub-frame without a scroll change does nothing extra.
 
+## Shaders
+
+A shader view is a display item, not a platform view. `ShaderFill` draws the program over the box, under the children,
+clipped to the rounded box. A `SaveLayerShader` … `RestoreLayer` pair holds the children of an effect or a transition:
+the painter paints them into a transparent offscreen picture of the box and its overflow, and the program's frame
+replaces them. A screen layer wraps the whole frame. A transition's list keeps the picture of its children from the
+moment it starts (the whole screen, for a screen transition), so painters need no state between frames.
+
+The program runs on one wgpu device per render job (`nsh_render::Gpu`). The device opens on the engine thread at the first
+shader the job needs, so a composition without shaders never touches the GPU. Painters share it: each one builds its own pictures and waits for
+its own frame, and no lock is held while a frame is waited for. A program's pipeline is compiled once per program and
+kept. Frames are premultiplied RGBA8, read back as the painter's input.
+
+The hash covers each program's hash, its uniform words, its box, scale, progress, overflow and render scale, its
+transition's picture, and `nsh.time` only for a program that reads it. A still shader's held frames repeat.
+Determinism holds on one machine for any worker count. Two GPUs may round the same program differently (the output is
+8 bits per channel), so the frames of a render differ between them, not between runs.
+
+Readiness is decided on the engine thread, before the frame is built. When a fill or an effect is mounted with a new
+source revision, the render compiles its pipeline (`Gpu::prepare`) and reports the first frame to the engine right after
+that batch's tick, so `onReady` runs before the next frame. It does not wait for a paint. A program the device refuses
+reports `onError` and fails the render with `ERR_RENDER_SHADER`. A machine without a GPU adapter fails the first render
+that holds a shader, checked once per job on the engine thread, with the same code. `Environment::shaders` stays `true`
+on every machine, so `shadersAvailable()` says `true` there too; the render fails instead.
+
 ## Audio
 
 ffmpeg's inputs are fixed when it starts, so clips must be known before the first frame is encoded. The native
@@ -149,7 +174,7 @@ is read from its source path, and any other path from the app's directory. The r
 | crate | role | depends on |
 |---|---|---|
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
-| `crates/nsh-render` | `SkiaTextEngine` (measurement/layout) and `Painter` (CPU raster, straight RGBA) | `nsh-core`, `nsh-scene`, `skia-safe` |
+| `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, straight RGBA) and `Gpu` (shader programs, wgpu) | `nsh-core`, `nsh-scene`, `skia-safe`, `wgpu`, `pollster` |
 | `crates/nsh-media` | PNG stills, ffmpeg encoder subprocess, native AVFoundation encoder (macOS), ordered writer, audio muxing, ffprobe | `png`, `jpeg-encoder`, `serde_json`; on macOS the `objc2` family and `block2` |
 | `crates/nsh-motion` | TSX bundling, frame driver, render pipeline, CLI | all of the above, `nsh-engine`, `clap` |
 

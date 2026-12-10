@@ -507,16 +507,8 @@ struct RunOutcome {
 
 /// The kinds a video can leave out, in the order they are named: native pieces, navigation headers and style
 /// effects it cannot express.
-const LEFT_OUT: [&str; 8] = [
-    "Component",
-    "ComponentProps",
-    "NativeProps",
-    "GpuView",
-    "Shader",
-    "ShaderTransition",
-    "Navigation header",
-    "unsupported style effects",
-];
+const LEFT_OUT: [&str; 6] =
+    ["Component", "ComponentProps", "NativeProps", "GpuView", "Navigation header", "unsupported style effects"];
 
 /// What a render left out, by kind, for the kinds it left views out of; `views` counts the distinct
 /// views of a kind.
@@ -533,6 +525,40 @@ fn left_out(views: impl Fn(&str) -> usize) -> Vec<(String, u64)> {
 /// How many settle rounds one sub-frame spends on scroll reports: each round lets the engine answer the one
 /// before, mounting the cells the offsets show.
 const MAX_SCROLL_ROUNDS: usize = 4;
+
+/// Reports the first frame of each shader this sub-frame mounted (`onReady`), before the frame is built, so the
+/// app sees it ready before the next frame. A program the device refuses reports `onError` and fails the render.
+fn report_shaders(
+    driver: &mut Driver<SkiaTextEngine>,
+    scene: &mut Scene,
+    gpu: &nsh_render::Gpu,
+    checked: &mut bool,
+) -> Result<(), Error> {
+    for (id, revision) in scene.take_new_shaders() {
+        require_gpu(gpu, checked)?;
+        let Some(shader) = scene.shader_program(id) else {
+            continue;
+        };
+        if let Err(message) = gpu.prepare(&shader) {
+            driver.report_shader_refused(id, revision);
+            return Err(Error::Render(nsh_render::RenderError::Shader { message }));
+        }
+        driver.report_shader_ready(id, revision);
+    }
+    Ok(())
+}
+
+/// Fails the render when this machine has no GPU adapter. Asked once per job, the first time a shader is needed.
+fn require_gpu(gpu: &nsh_render::Gpu, checked: &mut bool) -> Result<(), Error> {
+    if *checked {
+        return Ok(());
+    }
+    if !gpu.available() {
+        return Err(Error::Render(nsh_render::RenderError::Shader { message: nsh_render::NO_ADAPTER.to_owned() }));
+    }
+    *checked = true;
+    Ok(())
+}
 
 /// Reports the scroll offsets this sub-frame changed, and settles the engine at the same time, so the list the
 /// sub-frame paints already holds the cells its offsets show. A sub-frame without scroll changes costs nothing.
@@ -889,6 +915,8 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
 
     let (work_sender, work) = mpsc::sync_channel::<Task>(concurrency * 2);
     let work = Arc::new(Mutex::new(work));
+    // One GPU per job: its device opens with the first shader frame, and no other job shares it.
+    let gpu = nsh_render::Gpu::lazy();
     let mut painters = Vec::with_capacity(concurrency);
     for index in 0..concurrency {
         let sink = sink.clone();
@@ -896,11 +924,12 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         let events = events.clone();
         let painter_assets = assets.clone();
         let painter_fonts = fonts.clone();
+        let painter_gpu = gpu.clone();
         let failures = failures.clone();
         let handle = thread::Builder::new()
             .name(format!("nsh-motion-paint-{index}"))
             .spawn(move || {
-                if let Err(error) = paint(sink, work, events, painter_assets, painter_fonts) {
+                if let Err(error) = paint(sink, work, events, painter_assets, painter_fonts, painter_gpu) {
                     record_failure(&failures, error);
                 }
             })
@@ -925,6 +954,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     configure(&mut preloader, &assets);
     let mut seen_images: HashSet<Arc<str>> = HashSet::new();
     let mut last_painted: Option<([u8; 32], u32)> = None;
+    let mut gpu_checked = false;
 
     let stepped = (|| -> Result<(), Error> {
         for frame in 0..=range.end {
@@ -940,10 +970,18 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 let finished = scene.tick(output.time);
                 driver.report_finished(finished)?;
                 report_scrolls(&mut driver, &mut scene, output.time)?;
+                report_shaders(&mut driver, &mut scene, &gpu, &mut gpu_checked)?;
                 if frame < range.start {
                     continue;
                 }
                 let mut list = scene.display_list();
+                if !gpu_checked
+                    && list.items().iter().any(|item| {
+                        matches!(item, DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. })
+                    })
+                {
+                    require_gpu(&gpu, &mut gpu_checked)?;
+                }
                 list.set_fonts(fonts.version());
                 videos.resolve(&mut list)?;
                 if has_new_image(&list, &mut seen_images)
@@ -1042,11 +1080,13 @@ fn paint(
     events: Sender<Event>,
     assets: AssetResolver,
     fonts: Arc<FontRegistry>,
+    gpu: Arc<nsh_render::Gpu>,
 ) -> Result<(), Error> {
     let mut painter = Painter::new();
     configure(&mut painter, &assets);
     let mut blur = BlurBuffers::default();
     painter.set_font_registry(fonts);
+    painter.set_gpu(gpu);
     loop {
         let task = {
             let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1592,7 +1632,14 @@ mod tests {
         drop(work);
         let (events, _received) = mpsc::channel();
         let fonts = Arc::new(FontRegistry::new(false));
-        let result = paint(Sink::Pump(pump), Arc::new(Mutex::new(tasks)), events, assets_at(&PathBuf::new()), fonts);
+        let result = paint(
+            Sink::Pump(pump),
+            Arc::new(Mutex::new(tasks)),
+            events,
+            assets_at(&PathBuf::new()),
+            fonts,
+            nsh_render::Gpu::lazy(),
+        );
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
 
@@ -1670,11 +1717,11 @@ mod tests {
     #[test]
     fn what_a_render_leaves_out_is_named_in_the_fixed_order() {
         let out = left_out(|kind| match kind {
-            "Shader" => 2,
+            "GpuView" => 2,
             "Component" => 1,
             "Navigation header" => 0,
             _ => 0,
         });
-        assert_eq!(out, vec![("Component".to_owned(), 1), ("Shader".to_owned(), 2)]);
+        assert_eq!(out, vec![("Component".to_owned(), 1), ("GpuView".to_owned(), 2)]);
     }
 }
