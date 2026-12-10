@@ -23,6 +23,7 @@ use crate::error::Error;
 /// The authoring module compiled into every bundle, by path in the scratch app.
 pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("index.tsx", include_str!("../../../tsx/index.tsx")),
+    ("captions.tsx", include_str!("../../../tsx/captions.tsx")),
     ("host.ts", include_str!("../../../tsx/host.ts")),
     ("math.ts", include_str!("../../../tsx/math.ts")),
     ("transitions.tsx", include_str!("../../../tsx/transitions.tsx")),

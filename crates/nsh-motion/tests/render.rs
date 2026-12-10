@@ -895,6 +895,79 @@ fn a_moving_box_blurs_across_its_shutter_and_keeps_its_light() {
     assert!((light - 400.0).abs() / 400.0 < 0.02, "linear light {light}");
 }
 
+fn columns_where(width: u32, pixels: &[u8], matches: impl Fn([u8; 4]) -> bool) -> (u32, u32) {
+    let columns: Vec<u32> = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, pixel)| matches(**pixel))
+        .map(|(index, _)| index as u32 % width)
+        .collect();
+    (*columns.iter().min().expect("some pixels match"), *columns.iter().max().expect("some pixels match"))
+}
+
+fn painted_columns(width: u32, pixels: &[u8]) -> Vec<bool> {
+    let mut columns = vec![false; width as usize];
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        if (pixel[0] | pixel[1] | pixel[2]) != 0 {
+            columns[index % width as usize] = true;
+        }
+    }
+    columns
+}
+
+const WIDEST_LETTER_GAP: usize = 5;
+
+fn word_columns(columns: &[bool]) -> Vec<(usize, usize)> {
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    for (x, _) in columns.iter().enumerate().filter(|(_, lit)| **lit) {
+        match words.last_mut() {
+            Some((_, last)) if x - *last <= WIDEST_LETTER_GAP + 1 => *last = x,
+            _ => words.push((x, x)),
+        }
+    }
+    words
+}
+
+fn region_pixels(width: u32, pixels: &[u8], (left, right): (usize, usize)) -> Vec<[u8; 4]> {
+    pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| (left..=right).contains(&(index % width as usize)))
+        .map(|(_, pixel)| *pixel)
+        .collect()
+}
+
+#[test]
+fn the_active_caption_word_takes_its_colour_without_moving_the_row() {
+    let (width, _, first) = still("../captions.tsx", "captions", 15, None);
+    let (_, _, second) = still("../captions.tsx", "captions", 45, None);
+    let words = word_columns(&painted_columns(width, &first));
+    assert_eq!(words.len(), 2, "ONE and TWO are two runs of columns: {words:?}");
+    assert_eq!(words, word_columns(&painted_columns(width, &second)), "the words keep their columns");
+    let (one, two) = (words[0], words[1]);
+    let mask = |pixels: &[u8], region: (usize, usize)| -> Vec<bool> {
+        region_pixels(width, pixels, region).iter().map(|pixel| (pixel[0] | pixel[1] | pixel[2]) != 0).collect()
+    };
+    assert_eq!(mask(&first, one), mask(&second, one), "ONE paints the same pixels when it is inactive");
+    assert_eq!(mask(&first, two), mask(&second, two), "TWO paints the same pixels when it is inactive");
+    let red = |pixel: &[u8; 4]| pixel[0] > 200 && pixel[1] < 60 && pixel[2] < 60;
+    let reds = |pixels: &[u8], region: (usize, usize)| region_pixels(width, pixels, region).iter().any(red);
+    assert!(reds(&first, one) && !reds(&first, two), "ONE is the active word at frame 15");
+    assert!(!reds(&second, one) && reds(&second, two), "TWO is the active word at frame 45");
+}
+
+#[test]
+fn captions_show_white_words_with_the_yellow_active_word_by_default() {
+    let (width, _, pixels) = still("../captions.tsx", "captions-default", 15, None);
+    let yellow = columns_where(width, &pixels, |pixel| pixel[0] > 200 && pixel[1] > 170 && pixel[2] < 90);
+    let white = columns_where(width, &pixels, |pixel| pixel[..3].iter().all(|&channel| channel > 240));
+    assert!(yellow.1 < white.0, "the active word is yellow and left of the white one: {yellow:?} and {white:?}");
+}
+
 #[test]
 fn a_blurred_render_is_identical_for_any_painter_count() {
     let dir = scratch("blur-painters");
@@ -1100,6 +1173,77 @@ fn a_vp9_render_with_a_transparent_background_keeps_its_alpha() {
     let alpha = |x: usize, y: usize| rgba[(y * 320 + x) * 4 + 3];
     assert!(alpha(5, 5) <= 4, "outside the box: {}", alpha(5, 5));
     assert!((120..=136).contains(&alpha(80, 80)), "half-transparent box: {}", alpha(80, 80));
+}
+
+#[test]
+fn renders_an_animated_gif_with_every_frame_and_no_sound() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("gif");
+    let status = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .args(["-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le"])
+        .arg(dir.path().join("clip.wav"))
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    std::fs::write(
+        dir.path().join("video.tsx"),
+        r##"import { mount, Text } from "nsh";
+import { AbsoluteFill, Audio, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <Text style={{ color: "#ffffff" }}>{`frame ${frame()}`}</Text>
+      <Audio src="clip.wav" volume={0.4} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="gif" width={320} height={180} fps={30} durationInFrames={30} component={Scene} />);
+"##,
+    )
+    .unwrap();
+
+    let output = dir.path().join("animated.gif");
+    let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
+    job.codec = Codec::Gif;
+    job.frames = Some(FrameRange::new(0, 29).unwrap());
+    let summary = render(&job, |_| {}).expect("renders");
+    assert!(summary.audio_left_out, "the clip is the sound a GIF leaves out");
+    let info = probe(&output).expect("probes");
+    assert_eq!(info.codec, "gif");
+    assert_eq!((info.width, info.height), (320, 180));
+    assert_eq!(info.frames, 30);
+    assert!(!info.has_audio);
+    assert!(partial_files(dir.path()).is_empty(), "the partial video is renamed into place");
+}
+
+#[test]
+fn a_gif_render_keeps_a_transparent_background() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("gif-alpha");
+    let output = dir.path().join("alpha.gif");
+    let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
+    job.codec = Codec::Gif;
+    job.composition = Some("alpha".to_owned());
+    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    render(&job, |_| {}).expect("renders");
+    let decoded = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-i"])
+        .arg(&output)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+    let rgba = decoded.stdout;
+    let alpha = |x: usize, y: usize| rgba[(y * 320 + x) * 4 + 3];
+    assert!(alpha(5, 5) <= 4, "outside the box: {}", alpha(5, 5));
 }
 
 #[test]

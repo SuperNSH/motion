@@ -18,7 +18,7 @@ use crate::{
     watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use nsh_media::{Backend, Codec, Hardware, probe, resolve_hardware};
+use nsh_media::{Backend, Codec, Container, Hardware, probe, resolve_hardware};
 use serde_json::Value;
 
 /// The exit status of an interrupted command: the shell convention for SIGINT.
@@ -90,15 +90,15 @@ enum Cmd {
 struct RenderArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
-    /// The output video; the container comes from its extension (.mp4, .mov, .webm).
+    /// The output video; the container comes from its extension (.mp4, .mov, .webm, .gif).
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
-    /// Video codec.
-    #[arg(long, value_enum, default_value = "h264")]
-    codec: CodecArg,
+    /// Video codec: h264, or gif for a .gif file.
+    #[arg(long, value_enum)]
+    codec: Option<CodecArg>,
     /// Quality for x264, x265 and VP9 (lower is better).
     #[arg(long)]
     crf: Option<u8>,
@@ -126,7 +126,7 @@ struct RenderArgs {
     /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
     #[arg(long, value_name = "FPS")]
     fps: Option<f64>,
-    /// A JSON object merged over the composition's defaultProps.
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
     /// Write a blake3 hash of every frame's RGBA to PATH.
@@ -150,7 +150,7 @@ struct RenderArgs {
 struct StillArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
-    /// The output PNG.
+    /// The output image: .png, .jpg or .jpeg.
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
     /// The composition frame to render.
@@ -165,7 +165,7 @@ struct StillArgs {
     /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
     #[arg(long, value_name = "FPS")]
     fps: Option<f64>,
-    /// A JSON object merged over the composition's defaultProps.
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
     /// JPEG quality, 1-100; a .png output ignores it.
@@ -204,7 +204,7 @@ struct FramesArgs {
     /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
     #[arg(long, value_name = "FPS")]
     fps: Option<f64>,
-    /// A JSON object merged over the composition's defaultProps.
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
     /// The image format: png keeps alpha, jpeg composites over opaque black.
@@ -269,7 +269,7 @@ struct PreviewArgs {
     /// Device pixels per point (with --video or --exact); defaults to 0.5.
     #[arg(long, requires = "mode")]
     scale: Option<f32>,
-    /// A JSON object merged over the composition's defaultProps (with --video or --exact).
+    /// A JSON object, or @file.json, merged over the composition's defaultProps (with --video or --exact).
     #[arg(long, requires = "mode")]
     props: Option<String>,
     /// Suppress the progress line (with --video).
@@ -316,6 +316,7 @@ enum CodecArg {
     #[value(name = "prores4444")]
     ProRes4444,
     Vp9,
+    Gif,
 }
 
 impl From<CodecArg> for Codec {
@@ -327,6 +328,7 @@ impl From<CodecArg> for Codec {
             CodecArg::ProRes422 => Self::ProRes422,
             CodecArg::ProRes4444 => Self::ProRes4444,
             CodecArg::Vp9 => Self::Vp9,
+            CodecArg::Gif => Self::Gif,
         }
     }
 }
@@ -387,6 +389,7 @@ pub fn run(extensions: Extensions) -> ExitCode {
         Ok(None) => {}
         Err(error) => return failed(error),
     }
+    crate::app_log::print_to_stderr();
     let cancel = Cancel::new();
     let interruptible = matches!(cli.command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_));
     if interruptible && let Err(error) = install_interrupt(cancel.clone()) {
@@ -481,25 +484,32 @@ fn report_left_out(left_out: &[(String, u64)]) {
     say!("note: not drawn in the video: {}", parts.join(", "));
 }
 
+fn default_codec(output: &Path) -> Codec {
+    match Container::from_path(output) {
+        Ok(Container::Gif) => Codec::Gif,
+        _ => Codec::H264,
+    }
+}
+
 fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let props = parse_props(args.props.as_deref())?;
+    let codec = args.codec.map_or_else(|| default_codec(&args.output), Codec::from);
     // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there. This names only
     // the ffmpeg path: the native encoder, and the fallback to it, never reach VideoToolbox.
     if args.crf.is_some()
         && args.bitrate.is_none()
         && args.encoder != EncoderArg::Native
-        && matches!(resolve_hardware(args.codec.into(), args.hardware.into()), Ok(Hardware::VideoToolbox))
+        && matches!(resolve_hardware(codec, args.hardware.into()), Ok(Hardware::VideoToolbox))
     {
         // hevc-alpha has no software encoder, so the bit rate is its only rate control.
-        let fix =
-            if args.codec == CodecArg::HevcAlpha { "use --bitrate" } else { "use --bitrate or --hardware software" };
+        let fix = if codec == Codec::HevcAlpha { "use --bitrate" } else { "use --bitrate or --hardware software" };
         say!("note: --crf is ignored by VideoToolbox (fixed bitrate); {}", fix);
     }
     let mut job = RenderJob::new(&args.entry, &args.output);
     job.cancel = cancel.clone();
     job.extensions = extensions.clone();
     job.composition = args.composition;
-    job.codec = args.codec.into();
+    job.codec = codec;
     job.crf = args.crf;
     job.bitrate = args.bitrate.as_deref().map(parse_bitrate).transpose()?;
     job.hardware = args.hardware.into();
@@ -515,6 +525,9 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     system_fonts_note(args.system_fonts);
     let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
     report_left_out(&summary.left_out);
+    if summary.audio_left_out {
+        say!("note: a GIF has no sound; the audio is left out");
+    }
     out!(
         "{} - {} frames ({} painted, {} held) in {:.2}s ({:.1} fps)",
         summary.output.display(),
@@ -536,7 +549,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
     job.scale = args.scale;
     job.fps = args.fps;
     job.props = parse_props(args.props.as_deref())?;
-    job.format = still_format(&args.output, args.quality);
+    job.format = still_format(&args.output, args.quality)?;
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     system_fonts_note(args.system_fonts);
@@ -919,20 +932,31 @@ fn motion_blur(samples: Option<u32>, shutter: Option<f64>) -> Result<Option<Moti
     }
 }
 
-/// The format `still -o` writes: JPEG for a `.jpg` or `.jpeg` output, PNG for anything else.
-fn still_format(output: &Path, quality: u8) -> ImageFormat {
+/// The format `still -o` writes: PNG for a `.png` output, JPEG for a `.jpg` or `.jpeg` one. Any other name is refused
+/// before a frame renders, so no file is written under the wrong extension.
+fn still_format(output: &Path, quality: u8) -> Result<ImageFormat, Error> {
     match output.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
-        Some("jpg" | "jpeg") => ImageFormat::Jpeg { quality },
-        _ => ImageFormat::Png,
+        Some("png") => Ok(ImageFormat::Png),
+        Some("jpg" | "jpeg") => Ok(ImageFormat::Jpeg { quality }),
+        _ => Err(Error::invalid(format!("a still is written as .png, .jpg or .jpeg; got {}", output.display()))),
     }
 }
 
 fn parse_props(text: Option<&str>) -> Result<Option<Value>, Error> {
     let Some(text) = text else { return Ok(None) };
+    let (source, json) = match text.strip_prefix('@') {
+        Some("") => return Err(Error::invalid("--props @ needs a file name, as in --props @props.json")),
+        Some(path) => {
+            let json = std::fs::read_to_string(path)
+                .map_err(|error| Error::io(format!("reading the --props file {path}"), error))?;
+            (path, json.trim_start_matches('\u{feff}').to_owned())
+        }
+        None => ("--props", text.to_owned()),
+    };
     let value: Value =
-        serde_json::from_str(text).map_err(|error| Error::invalid(format!("--props is not JSON: {error}")))?;
+        serde_json::from_str(&json).map_err(|error| Error::invalid(format!("{source} is not JSON: {error}")))?;
     if !value.is_object() {
-        return Err(Error::invalid("--props must be a JSON object"));
+        return Err(Error::invalid(format!("{source} must be a JSON object")));
     }
     Ok(Some(value))
 }

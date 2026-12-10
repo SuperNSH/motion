@@ -913,6 +913,56 @@ fn playback_helpers_pass_their_own_checks() {
     assert_eq!(step_texts(&mut driver, 0), ["ok"]);
 }
 
+#[test]
+fn caption_helpers_pass_their_own_checks() {
+    let mut driver = start("captions-check.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["ok"]);
+}
+
+#[test]
+fn captions_mount_each_word_once_while_the_active_word_moves() {
+    let mut driver = start("captions.tsx");
+    driver.select(Some("captions")).expect("selects");
+    let mut mounted = Vec::new();
+    let mut removed = 0;
+    for frame in 0..60 {
+        let output = driver.step(frame).expect("steps");
+        mounted.extend(texts(&output.batches).into_iter().map(|text| (frame, text)));
+        removed += removals(&output.batches);
+    }
+    let at = |frame: u32, text: &str| (frame, text.to_owned());
+    assert_eq!(
+        mounted,
+        [at(0, "ONE"), at(0, "TWO"), at(30, "ONE"), at(30, "TWO")],
+        "the words are restyled only when the active word changes"
+    );
+    assert_eq!(removed, 0, "the word rows stay mounted while the active word changes");
+}
+
+#[test]
+fn captions_mount_the_words_of_a_new_page_when_the_page_changes() {
+    let mut driver = start("captions.tsx");
+    driver.select(Some("pages")).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["one", "two", "three", "four"]);
+    let mut removed = 0;
+    for frame in 1..60 {
+        removed += removals(&driver.step(frame).expect("steps").batches);
+    }
+    assert!(removed > 0, "the first page's words leave when it ends");
+    assert_eq!(step_texts(&mut driver, 60), ["five", "six"]);
+}
+
+#[test]
+fn captions_inside_a_sequence_count_from_its_start() {
+    let mut driver = start("captions.tsx");
+    driver.select(Some("sequence")).expect("selects");
+    for frame in 0..30 {
+        assert!(step_texts(&mut driver, frame).is_empty(), "frame {frame} is before the sequence");
+    }
+    assert_eq!(step_texts(&mut driver, 30), ["seq"], "the word starts at the sequence's frame 0");
+}
+
 /// A temporary app holding the render fixture as its entry, and nothing else.
 fn scratch_app(entry_fixture: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::Builder::new().prefix("nsh-motion-app-").tempdir().expect("a temp dir");

@@ -23,6 +23,7 @@ declarations = ["nsh-core/declarations"]
 blake3 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { workspace = true }
+log = { workspace = true }
 nsh-base = { workspace = true }
 nsh-bundler = { workspace = true }
 nsh-core = { workspace = true, features = ["shader"] }

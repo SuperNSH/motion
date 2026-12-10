@@ -263,6 +263,27 @@ const items = [
 <Sequence>{transitionSeries(items)}</Sequence>; // the composition's durationInFrames is transitionSeriesDuration(items)
 ```
 
+## Captions
+
+```tsx
+import { Captions, parseSrt } from "nsh-motion";
+
+const words = parseSrt(`1
+00:00:00,500 --> 00:00:02,000
+Every word lights up`);
+
+<Captions words={words} maxWords={4} activeStyle={{ color: "#f472b6" }} />;
+```
+
+- `parseSrt(text)` and `parseVtt(text)` read subtitles into words, `{ text, startMs, endMs }`. A cue's time is shared out
+  by the length of its words; inline WebVTT times (`<00:00:01.500>`) are exact. A subtitle file cannot be imported, so
+  paste its text or pass words with `--props @words.json`.
+- `captionPages(words, { maxWords, maxGapMs })` groups words into pages (4 words and 600 ms unless given).
+- `<Captions>` takes `words`, `maxWords`, `maxGapMs`, `offsetMs` (positive shows the captions later), `style`, `wordStyle`
+  and `activeStyle`. It sits at the bottom, white with the spoken word in yellow, 64 points tall when the shorter side is
+  1080, and counts time from its `<Sequence>`. Arabic and Hebrew pages run right to left. A cue in a script without
+  spaces, such as Chinese, is one word.
+
 ## Shaders
 
 A WGSL program draws a view's box, filters its children, or changes between two pictures. The components come from
@@ -339,7 +360,7 @@ composition registers. System fonts are not used unless the render asks for them
   prints one warning per family on stderr.
 - `fontFamily` takes a CSS list, such as `"Brand, 'Noto Sans SC', sans-serif"`. The names that resolve
   are used in list order (a generic family stands for Inter where it sits), then the registered families,
-  then Inter; a character no family has draws the missing-glyph box. A name that resolves to nothing is
+  then Inter; a character none of them has is drawn with the machine's fonts, and one warning names the first. A name that resolves to nothing is
   warned about only when no other name in the list resolves.
 - A variable font takes the requested weight as its `wght` axis, so 500 and 700 draw different outlines. Its
   `opsz` and `slnt` axes keep their defaults.
@@ -371,7 +392,7 @@ import "./fonts/Brand-Bold.ttf";
   is not frame-pure and will differ from a re-render at a different frame.
 - Reading `useCurrentFrame()` outside a JSX expression silently freezes at frame 0.
 - Text depends only on the bundled Inter faces and the fonts the composition has registered by that
-  frame; system fonts are used only with `--system-fonts`.
+  frame. Characters none of those have are drawn with the machine's fonts, after a warning.
 - The painter count never changes pixels. The same input produces byte-identical frames at any
   `--concurrency`.
 - `performance.now()` and `Date.now()` follow the video clock. A `delayRender` released by a timer

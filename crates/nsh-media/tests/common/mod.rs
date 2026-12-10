@@ -60,6 +60,7 @@ pub fn extension(codec: Codec) -> &'static str {
         Codec::Vp9 => "webm",
         Codec::ProRes422 | Codec::ProRes4444 | Codec::HevcAlpha => "mov",
         Codec::H264 | Codec::Hevc => "mp4",
+        Codec::Gif => "gif",
     }
 }
 

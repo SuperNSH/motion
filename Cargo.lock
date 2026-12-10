@@ -2782,6 +2782,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "libc",
+ "log",
  "nsh-base",
  "nsh-bundler",
  "nsh-core",

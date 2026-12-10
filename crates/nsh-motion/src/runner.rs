@@ -205,7 +205,7 @@ fn motion_source(checkout: Option<&OsStr>, built_from: &Path) -> Result<PathBuf,
         return canonical(built_from).map_err(|error| Error::io(format!("finding {}", built_from.display()), error));
     }
     Err(Error::runner(format!(
-        "nsh-motion's source is not at {}, the checkout this binary was built from: set {SOURCE_ENV} to a checkout of nsh-motion",
+        "this app has Rust crates (nsh.json \"rust\"), which need Rust and a checkout of nsh-motion. nsh-motion's source is not at {}, where this binary was built. Run `git clone https://github.com/SuperNSH/motion` in the directory you are in, then `export {SOURCE_ENV}=$PWD/motion` (PowerShell: `$env:{SOURCE_ENV} = \"$PWD\\motion\"`) and run this command again",
         built_from.display()
     )))
 }
@@ -498,6 +498,15 @@ mod tests {
         assert!(motion_source(Some(built.path().as_os_str()), built.path()).is_err());
         let gone = temp("gone").path().join("missing");
         assert!(motion_source(None, &gone).is_err());
+    }
+
+    #[test]
+    fn a_missing_checkout_names_the_rust_crates_and_the_clone() {
+        let gone = temp("gone-message").path().join("missing");
+        let error = motion_source(None, &gone).unwrap_err().to_string();
+        assert!(error.contains("this app has Rust crates"), "{error}");
+        assert!(error.contains("git clone https://github.com/SuperNSH/motion"), "{error}");
+        assert!(error.contains("NSH_MOTION_PATH=$PWD/motion"), "{error}");
     }
 
     #[test]
