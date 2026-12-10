@@ -90,15 +90,17 @@ pub(super) fn prepare(
         // SAFETY: a new track on a composition that this function owns; 0 asks AVFoundation for an id.
         let track = unsafe { composition.addMutableTrackWithMediaType_preferredTrackID(media_type, 0) }
             .ok_or_else(|| MediaError::Native { message: "AVMutableComposition refused an audio track".into() })?;
-        // SAFETY: the source range lies inside the asset, and the start time is on the composition's timeline.
-        let range = unsafe { CMTimeRange::new(time(clip.trim_start_s), time(span)) };
-        unsafe { track.insertTimeRange_ofTrack_atTime_error(range, &source, time(clip.start_s)) }
-            .map_err(|error| native_error(&format!("placing {} on the timeline", clip.path.display()), &error))?;
+        for (source_frame, count, at) in pieces(clip, span, duration_s) {
+            // SAFETY: the source range lies inside the asset, and the start time is on the composition's timeline.
+            let range = unsafe { CMTimeRange::new(frame_time(source_frame), frame_time(count)) };
+            // SAFETY: the range was built above; the track belongs to the composition this function owns.
+            unsafe { track.insertTimeRange_ofTrack_atTime_error(range, &source, frame_time(at)) }
+                .map_err(|error| native_error(&format!("placing {} on the timeline", clip.path.display()), &error))?;
+        }
         let track_ref: &AVAssetTrack = &track;
         // SAFETY: the track is part of the composition, which outlives the parameters.
         let params = unsafe { AVMutableAudioMixInputParameters::audioMixInputParametersWithTrack(Some(track_ref)) };
-        // SAFETY: a volume at time zero; the clip's volume was checked to lie in 0.0..=1.0.
-        unsafe { params.setVolume_atTime(clip.volume as f32, time(0.0)) };
+        set_gain(&params, clip);
         parameters.push(params.into_super());
     }
     if parameters.is_empty() {
@@ -244,6 +246,60 @@ fn check_clip(clip: &AudioInput) -> Result<(), MediaError> {
     Ok(())
 }
 
+fn pieces(clip: &AudioInput, span: f64, duration_s: f64) -> Vec<(i64, i64, i64)> {
+    let trim = frames(clip.trim_start_s);
+    let start = frames(clip.start_s);
+    let length = frames(span);
+    if !clip.looped {
+        return vec![(trim, length, start)];
+    }
+    let length = length.max(1);
+    let stop = clip
+        .loop_length_s
+        .map_or(frames(duration_s), |loop_length| (start + frames(loop_length)).min(frames(duration_s)));
+    let skip = frames(clip.loop_offset_s) % length;
+    let mut pieces = Vec::new();
+    let (mut at, mut source, mut left) = (start, trim + skip, length - skip);
+    while at < stop {
+        pieces.push((source, left.min(stop - at), at));
+        at += left;
+        source = trim;
+        left = length;
+    }
+    pieces
+}
+
+fn set_gain(params: &AVMutableAudioMixInputParameters, clip: &AudioInput) {
+    if clip.envelope.is_empty() {
+        // SAFETY: a volume at time zero; the clip's volume was checked to lie in 0.0..=1.0.
+        unsafe { params.setVolume_atTime(clip.volume as f32, time(0.0)) };
+        return;
+    }
+    let gain = |value: f64| (value * clip.volume) as f32;
+    for (&(from, from_gain), &(to, to_gain)) in clip.envelope.iter().zip(clip.envelope.iter().skip(1)) {
+        let (begin, end) = (frames(clip.start_s + from), frames(clip.start_s + to));
+        if end <= begin {
+            continue;
+        }
+        // SAFETY: a volume ramp on the parameters this function was given; the range is on the composition's timeline.
+        unsafe {
+            params.setVolumeRampFromStartVolume_toEndVolume_timeRange(
+                gain(from_gain),
+                gain(to_gain),
+                CMTimeRange::new(frame_time(begin), frame_time(end - begin)),
+            )
+        };
+    }
+    if let Some(&(last, last_gain)) = clip.envelope.last() {
+        // SAFETY: a volume set at the last point, which holds after it; the parameters outlive the call.
+        unsafe { params.setVolume_atTime(gain(last_gain), time(clip.start_s + last)) };
+    }
+}
+
+fn frames(seconds: f64) -> i64 {
+    (seconds * f64::from(TIMESCALE)).round() as i64
+}
+
 /// Linear PCM, 48 kHz, stereo, 16-bit interleaved: what the AAC input is fed.
 fn pcm_settings() -> Result<Retained<NSDictionary<NSString, AnyObject>>, MediaError> {
     Ok(dictionary(vec![
@@ -277,8 +333,12 @@ fn reader_failure(reader: &AVAssetReader) -> MediaError {
 
 /// A time on the 48 kHz grid.
 fn time(seconds: f64) -> CMTime {
+    frame_time(frames(seconds))
+}
+
+fn frame_time(frames: i64) -> CMTime {
     // SAFETY: CMTimeMake only builds a value.
-    unsafe { CMTime::new((seconds * f64::from(TIMESCALE)).round() as i64, TIMESCALE) }
+    unsafe { CMTime::new(frames, TIMESCALE) }
 }
 
 /// The seconds a CMTime stands for; NaN when it is invalid.

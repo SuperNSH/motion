@@ -407,19 +407,91 @@ export type AudioProps = {
   /** Seconds into the source where playback ends. */
   trimEnd?: number;
   /** 0..1; 1 unless set. */
-  volume?: number;
+  volume?: number | ((frame: number) => number);
+  loop?: boolean;
 };
 
 const postedAudio = new Set<string>();
+
+const ENVELOPE_POINTS = 64;
+const ENVELOPE_TOLERANCE = 0.002;
+
+type Gain = { volume: number; envelope: [number, number][] | null };
+
+function sampleGain(volume: (frame: number) => number, frames: number): number[] {
+  const samples: number[] = [];
+  for (let frame = 0; frame < frames; frame++) {
+    const value = untracked(() => volume(frame));
+    if (!Number.isFinite(value) || value < 0 || value > 1) {
+      throw new Error(
+        `volume function returned ${value} at frame ${frame} of its clip: it must return a number from 0 to 1`,
+      );
+    }
+    samples.push(value);
+  }
+  return samples;
+}
+
+function envelopePoints(samples: number[]): [number, number][] {
+  const last = samples.length - 1;
+  const indices = [0, last];
+  const spans: { from: number; to: number; worst: number; deviation: number }[] = [];
+  const addSpan = (from: number, to: number): void => {
+    let worst = -1;
+    let deviation = 0;
+    for (let index = from + 1; index < to; index++) {
+      const line = samples[from] + ((samples[to] - samples[from]) * (index - from)) / (to - from);
+      const distance = Math.abs(samples[index] - line);
+      if (distance > deviation) {
+        worst = index;
+        deviation = distance;
+      }
+    }
+    if (worst >= 0) spans.push({ from, to, worst, deviation });
+  };
+  addSpan(0, last);
+  while (indices.length < ENVELOPE_POINTS) {
+    let widest = -1;
+    for (let index = 0; index < spans.length; index++) {
+      if (widest < 0 || spans[index].deviation > spans[widest].deviation) widest = index;
+    }
+    if (widest < 0 || spans[widest].deviation <= ENVELOPE_TOLERANCE) break;
+    const [span] = spans.splice(widest, 1);
+    indices.push(span.worst);
+    addSpan(span.from, span.worst);
+    addSpan(span.worst, span.to);
+  }
+  indices.sort((a, b) => a - b);
+  return indices.map((frame): [number, number] => [frame, samples[frame]]);
+}
+
+function gainOf(volume: number | ((frame: number) => number), frames: number, fps: number): Gain {
+  if (typeof volume === "number") return { volume, envelope: null };
+  const samples = sampleGain(volume, frames);
+  if (samples.every((value) => value === samples[0])) return { volume: samples[0], envelope: null };
+  const points = envelopePoints(samples).map(([frame, value]): [number, number] => [frame / fps, value]);
+  return { volume: 1, envelope: points };
+}
 
 /**
  * Posts an audio clip to the driver once, at its place on the timeline: `from` frames into the enclosing
  * sequence. `video` marks the sound of a `<Video>`, which the render skips when its file has no audio track.
  */
-function postAudio(info: FrameInfo, fps: number, clip: AudioClip): void {
+function postAudio(info: FrameInfo, fps: number, durationInFrames: number, clip: AudioClip): void {
   const start = info.start + clip.from;
   const end = info.end === Infinity ? null : info.end;
-  const key = [clip.src, start, end, clip.trimStart, clip.trimEnd, clip.volume, clip.video].join("|");
+  const gain = gainOf(clip.volume, Math.max(1, Math.min(info.end, durationInFrames) - start), fps);
+  const key = [
+    clip.src,
+    start,
+    end,
+    clip.trimStart,
+    clip.trimEnd,
+    gain.volume,
+    JSON.stringify(gain.envelope),
+    clip.loop,
+    clip.video,
+  ].join("|");
   if (postedAudio.has(key)) return;
   postedAudio.add(key);
   send("nsh-motion:audio", {
@@ -428,7 +500,9 @@ function postAudio(info: FrameInfo, fps: number, clip: AudioClip): void {
     end: end === null ? null : end / fps,
     trimStart: clip.trimStart,
     trimEnd: clip.trimEnd ?? null,
-    volume: clip.volume,
+    volume: gain.volume,
+    envelope: gain.envelope,
+    loop: clip.loop,
     video: clip.video,
   });
 }
@@ -439,7 +513,8 @@ type AudioClip = {
   from: number;
   trimStart: number;
   trimEnd?: number;
-  volume: number;
+  volume: number | ((frame: number) => number);
+  loop: boolean;
   video: boolean;
 };
 
@@ -454,12 +529,13 @@ export function Audio(props: AudioProps) {
   }
   const config = ConfigContext();
   const fps = config.fps > 0 ? config.fps : DEFAULT_CONFIG.fps;
-  postAudio(info, fps, {
+  postAudio(info, fps, config.durationInFrames, {
     src: props.src,
     from: props.from ?? 0,
     trimStart: props.trimStart ?? 0,
     trimEnd: props.trimEnd,
     volume: props.volume ?? 1,
+    loop: props.loop ?? false,
     video: false,
   });
   return null;
@@ -476,7 +552,7 @@ export type VideoProps = {
   /** 1 is normal speed. Sound needs 1: at any other rate set `muted`. */
   playbackRate?: number;
   /** 0..1; 1 unless set. */
-  volume?: number;
+  volume?: number | ((frame: number) => number);
   /** No sound. Required inside a `<Loop>` and at a `playbackRate` other than 1. */
   muted?: boolean;
   /** How the picture fits its box, as the `objectFit` style takes it. Videos are contained unless set. */
@@ -531,12 +607,13 @@ export function Video(props: VideoProps) {
     throw new Error("<Video> at a playbackRate other than 1 plays no sound: set muted");
   }
   if (!muted) {
-    postAudio(info, fps, {
+    postAudio(info, fps, config.durationInFrames, {
       src: props.src,
       from: 0,
       trimStart,
       trimEnd,
       volume: props.volume ?? 1,
+      loop: false,
       video: true,
     });
   }

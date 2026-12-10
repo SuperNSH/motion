@@ -49,11 +49,13 @@ fn framemd5(path: &Path) -> String {
     String::from_utf8(output.stdout).expect("framemd5 is ASCII")
 }
 
-fn max_volume(path: &Path) -> f64 {
+fn max_volume(path: &Path, window: &str) -> f64 {
     let output = Command::new(ffmpeg_binary())
         .args(["-hide_banner", "-i"])
         .arg(path)
-        .args(["-map", "0:a", "-af", "volumedetect", "-f", "null", "-"])
+        .args(["-map", "0:a", "-af"])
+        .arg(format!("{window},volumedetect"))
+        .args(["-f", "null", "-"])
         .output()
         .expect("ffmpeg runs");
     assert!(output.status.success(), "volumedetect failed: {}", String::from_utf8_lossy(&output.stderr));
@@ -381,8 +383,50 @@ mount(() => <Composition id="audio" width={320} height={180} fps={30} durationIn
     job.hardware = nsh_media::Hardware::Software;
     render(&job, |_| {}).expect("renders");
     assert_eq!(probe(&partial).expect("probes").frames, 30);
-    let peak = max_volume(&partial);
+    let peak = max_volume(&partial, "anull");
     assert!(peak > -40.0, "the tone at frame 30 plays from the start of the range, peak {peak} dB");
+}
+
+#[test]
+fn a_volume_function_fades_the_sound_out() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("audio-fade");
+    let status = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .args(["-ac", "1", "-ar", "22050", "-c:a", "pcm_s16le"])
+        .arg(dir.path().join("clip.wav"))
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    std::fs::write(
+        dir.path().join("video.tsx"),
+        r##"import { mount, Text } from "nsh";
+import { AbsoluteFill, Audio, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <Text style={{ color: "#ffffff" }}>{`frame ${frame()}`}</Text>
+      <Audio src="clip.wav" volume={(f) => 1 - f / 29} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="audio" width={320} height={180} fps={30} durationInFrames={30} component={Scene} />);
+"##,
+    )
+    .unwrap();
+
+    let output = dir.path().join("fade.mp4");
+    let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
+    job.hardware = nsh_media::Hardware::Software;
+    render(&job, |_| {}).expect("renders");
+    let start = max_volume(&output, "atrim=end=0.25");
+    let end = max_volume(&output, "atrim=start=0.75");
+    assert!(end < start - 6.0, "the sound ends at {end} dB, after starting at {start} dB");
 }
 
 #[test]
