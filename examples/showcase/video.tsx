@@ -5,7 +5,7 @@
 //
 // Read the frame only inside JSX expressions: NSH calls components untracked.
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Audio, Composition, Easing, Img, Sequence, interpolate, spring, useCurrentFrame, useVideoConfig } from "nsh-motion";
+import { AbsoluteFill, Audio, Composition, Easing, Img, Sequence, interpolate, spring, useAnimatedFrame, useCurrentFrame, useVideoConfig } from "nsh-motion";
 import orb from "./assets/orb.png";
 
 const WIDTH = 1920;
@@ -114,11 +114,12 @@ function Chip(props: { index: number; value: string; label: string; color: strin
 
 function LowerThird() {
   const frame = useCurrentFrame();
-  const fade = () => interpolate(frame(), [0, 10], [0, 1], { extrapolateRight: "clamp" });
+  const animated = useAnimatedFrame();
+  const fade = animated.interpolate({ inputRange: [0, 10], outputRange: [0, 1], extrapolate: "clamp" });
   const rise = () =>
     interpolate(frame(), [0, 14], [60, 0], { easing: Easing.out(Easing.cubic), extrapolateRight: "clamp" });
   return (
-    <AbsoluteFill style={{ backgroundColor: "#020617b3", opacity: fade() }}>
+    <AbsoluteFill style={{ backgroundColor: "#020617b3", opacity: fade }}>
       <View
         style={{
           position: "absolute",

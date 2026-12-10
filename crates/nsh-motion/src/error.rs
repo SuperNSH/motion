@@ -9,6 +9,8 @@ pub mod code {
     pub const DELAY_RENDER: &str = "ERR_MOTION_DELAY_RENDER";
     pub const IO: &str = "ERR_MOTION_IO";
     pub const INVALID: &str = "ERR_MOTION_INVALID";
+    pub const CANCELLED: &str = "ERR_MOTION_CANCELLED";
+    pub const RUNNER: &str = "ERR_MOTION_RUNNER";
 }
 
 /// Everything that can go wrong compiling a composition or driving its frames.
@@ -40,10 +42,14 @@ pub enum Error {
     },
     /// A render job is inconsistent: a bad scale, frame range or audio source.
     Invalid(String),
+    /// An app's Rust runner could not be written, built or started.
+    Runner(String),
     /// ffmpeg/ffprobe, a still writer or the frame writer failed.
     Media(nsh_media::MediaError),
     /// Skia could not paint or decode an image.
     Render(nsh_render::RenderError),
+    /// The render was stopped through its [`Cancel`](crate::Cancel) handle; no output was kept.
+    Cancelled,
 }
 
 impl Error {
@@ -57,8 +63,10 @@ impl Error {
             Self::DelayRenderTimeout { .. } => code::DELAY_RENDER,
             Self::Io { .. } => code::IO,
             Self::Invalid(_) => code::INVALID,
+            Self::Runner(_) => code::RUNNER,
             Self::Media(error) => error.code(),
             Self::Render(error) => error.code(),
+            Self::Cancelled => code::CANCELLED,
         }
     }
 
@@ -83,6 +91,10 @@ impl Error {
     /// A render job or command line that cannot be run as given.
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::Invalid(message.into())
+    }
+
+    pub(crate) fn runner(message: impl Into<String>) -> Self {
+        Self::Runner(message.into())
     }
 }
 
@@ -118,10 +130,11 @@ impl fmt::Display for Error {
             ),
             Self::Io { context, source } if context.is_empty() => write!(f, "{code}: {source}"),
             Self::Io { context, source } => write!(f, "{code}: {context}: {source}"),
-            Self::Invalid(message) => write!(f, "{code}: {message}"),
+            Self::Invalid(message) | Self::Runner(message) => write!(f, "{code}: {message}"),
             // The inner error's Display already starts with its own code.
             Self::Media(error) => write!(f, "{error}"),
             Self::Render(error) => write!(f, "{error}"),
+            Self::Cancelled => write!(f, "{code}: the render was cancelled"),
         }
     }
 }

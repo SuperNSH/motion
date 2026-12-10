@@ -1,0 +1,81 @@
+name: NSH main
+
+# Nightly: does this repository still build against the current NSH main? Not a required check.
+# NSH's crates are patched to a checkout of longbridge/nsh in this run only; the exact pins in
+# Cargo.toml are rewritten to the version that checkout declares, so [patch] applies.
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: nsh-main
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: check against longbridge/nsh main
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: motion
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: longbridge/nsh
+          ref: main
+          path: nsh
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.99.1
+      - name: Install Linux packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang llvm libclang-dev pkg-config \
+            libfontconfig1-dev libfreetype-dev \
+            libgl-dev libegl-dev libgles-dev \
+            libwayland-dev libx11-dev libvulkan-dev \
+            libzstd-dev fonts-dejavu ffmpeg
+      - name: Patch NSH crates to the checkout (this run only)
+        working-directory: motion
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' ../nsh/Cargo.toml | head -1)"
+          if [ -z "$version" ]; then
+            echo "could not read the NSH workspace version" >&2
+            exit 1
+          fi
+          echo "NSH main is $version"
+          # The exact pins follow the checkout's version, so the patch matches the requirement. Both forms are pins:
+          # `nsh-x = "=0.9.0"` and an inline table with `version = "=0.9.0"`. Only those are patched, not the path crates.
+          crates="$(grep -E '^nsh-[a-z-]+ = .*"=0\.9\.0"' Cargo.toml | sed -E 's/^(nsh-[a-z-]+) .*/\1/' | sort -u)"
+          if [ -z "$crates" ]; then
+            echo "no NSH pins found in Cargo.toml" >&2
+            exit 1
+          fi
+          sed -i -E "/^nsh-[a-z-]+ = .*\"=0\\.9\\.0\"/s/\"=0\\.9\\.0\"/\"=$version\"/" Cargo.toml
+          {
+            echo ""
+            echo "[patch.crates-io]"
+            for crate in $crates; do
+              if [ ! -f "../nsh/crates/$crate/Cargo.toml" ]; then
+                echo "$crate is missing from the NSH checkout" >&2
+                exit 1
+              fi
+              echo "$crate = { path = \"../nsh/crates/$crate\" }"
+            done
+          } >> Cargo.toml
+          grep '^nsh-' Cargo.toml
+      - name: Check the workspace
+        working-directory: motion
+        run: cargo check --workspace --all-targets

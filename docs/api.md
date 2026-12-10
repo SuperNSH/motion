@@ -4,8 +4,8 @@ A composition is a normal NSH TSX module: import `mount` from `nsh`, mount one `
 render it with `nsh-motion render video.tsx -o out.mp4`.
 
 ```tsx
-import { mount, Text } from "nsh";
-import { AbsoluteFill, Composition, View, interpolate, useCurrentFrame } from "nsh-motion";
+import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, interpolate, useCurrentFrame } from "nsh-motion";
 
 function Scene() {
   const frame = useCurrentFrame();
@@ -33,14 +33,51 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 
 | export | props | behaviour |
 |---|---|---|
-| `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number` | Registers the composition when it mounts and renders `component` only while the driver has selected this `id`. `defaultProps` are merged under the renderer's props (`nsh-motion render --props`, `Driver::set_props`), which win. `seed` reseeds `Math.random`; the last composition with a seed wins. |
-| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `name?: string` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). |
+| `<Composition>` | `id: string`, `width: number`, `height: number`, `fps: number`, `durationInFrames: number`, `component: (props) => JSX`, `defaultProps?: object`, `seed?: number`, `background?: string`, `motionBlur?: { samples: number; shutterAngle?: number }` | Registers the composition when it mounts and renders `component` only while the driver has selected this `id`. `defaultProps` are merged under the renderer's props (`nsh-motion render --props`, `Driver::set_props`), which win. `seed` reseeds `Math.random`; the last composition with a seed wins. `background` is what the scene is cleared to (default `"#000000"`; see [backgrounds and alpha](#backgrounds-and-alpha)). `motionBlur` averages sub-frames across the shutter (see [motion blur](#motion-blur)). |
+| `<Sequence>` | `from?: number` (default 0), `durationInFrames?: number`, `name?: string`, `children: JSX \| (frame: () => number) => JSX` | Mounts its children only while the composition's frame is in `from..from + durationInFrames`. Components inside it see the rebased frame when they call `useCurrentFrame()`; JSX children are evaluated in the parent's scope, so an inline expression still reads the parent frame (same as Remotion). A function child is called inside the sequence, untracked, with its frame accessor (read `frame()` inside JSX), so `{(frame) => <Text>{`${frame()}`}</Text>}` reads the local frame. |
 | `<AbsoluteFill>` | `style?: ViewStyle` | A view covering the whole composition, for stacking layers. |
+| `<Still>` | `id`, `width`, `height`, `component`, `defaultProps?`, `seed?`, `background?`, `motionBlur?` | A `<Composition>` of one frame at 30 fps (`durationInFrames={1}`), for a poster or a thumbnail. `nsh-motion still` renders it and `compositions` lists it. |
+| `<Loop>` | `durationInFrames: number`, `times?: number`, `children` | Plays its children `times` passes (unset: for the whole enclosing range). Each pass has a local frame from 0 that wraps at `durationInFrames`; `useCurrentFrame()` and `useAnimatedFrame()` wrap with it. `durationInFrames` and `times` (when set) are positive integers. `<Audio>` inside a loop throws, since a looped clip has no single place on the timeline. |
+| `<Freeze>` | `frame: number`, `children` | Its children see `frame` (in the enclosing frame's terms) at every frame; `frame` is read from the prop on each use, so `frame={Math.min(frame(), 3)}` follows the frame. It does not change when they mount: wrap it in a `<Sequence>` to limit the range. A `frame` below 0 or not finite throws. |
 | `<Audio>` | `src: string`, `from?: number`, `trimStart?: number`, `trimEnd?: number`, `volume?: number` | Registers one clip for the encoder and renders nothing. `from` is a composition frame shifted by enclosing sequences; `trimStart`/`trimEnd` are seconds in the source; `volume` is `0..1`. `src` is a path relative to the app directory (the entry's nearest `nsh.json` directory), an `asset:/…` URI, or an imported asset. `trimStart`/`trimEnd` must be finite and not negative, `trimEnd` after `trimStart`, and `volume` finite in `0..1`; a clip that fails is an `ERR_MOTION_COMPOSITION` error at registration. |
+| `<Video>` | `src: string`, `style?: ViewStyle`, `trimStart?: number`, `trimEnd?: number`, `playbackRate?: number`, `volume?: number`, `muted?: boolean`, `resizeMode?: "fill" \| "contain" \| "cover" \| "none" \| "scale-down"` | Shows the clip's frame at the composition's time: `trimStart + frame / fps * playbackRate` seconds into the clip. It holds the frame before `trimEnd` and the clip's last frame, and shows the first frame before the composition's frame 0. The picture is the last frame of the clip that has started by that time, on the file's own timeline, so a variable frame rate keeps its timing and a late first frame holds the picture before it. `src` is an imported video (`import clip from "./clip.mp4"`, which takes `.mp4`, `.mov`, `.m4v` or `.webm`) or an `asset:/…` URI. Sound is posted as `<Audio>`'s is (its `trimStart`, `trimEnd` and `volume`), unless `muted`; a file without an audio track is silent. Sound needs `playbackRate` 1 and no `<Loop>`: anywhere else it throws unless `muted` is set. `<Freeze>` holds the picture only; the sound keeps the clip's timing. `resizeMode` takes the `objectFit` values, `contain` unless set. Without a `style` size the picture fills its parent's box. In the preview window the frame is NSH's `Video`, paused and seeked to that time, with no sound. |
 | `<Img>` | `src: string`, `style?: ViewStyle` | NSH's `Image` with the same props; `src` may be an imported image asset. |
 
 `<Composition>` must be mounted: `mount(() => <Composition … />)`. A JSX value that is never mounted
 registers nothing.
+
+## Player
+
+`import { Player } from "nsh-motion/player"` plays a composition inside an NSH app: the stage scales the frame to fit
+with its aspect ratio kept, with a scrub bar and transport controls below it. Each `<Player>` has its own state.
+
+| prop | type | behaviour |
+|---|---|---|
+| `component` | `(props: P) => JSX` | The component to play. `useCurrentFrame()`, `useAnimatedFrame()`, `<Sequence>`, `<Loop>` and `<Freeze>` work as in a render. |
+| `width`, `height` | `number` | The frame size in points. |
+| `fps`, `durationInFrames` | `number` | Frame rate and length; `durationInFrames` is at least 1. |
+| `inputProps?` | `P` | The component's props. |
+| `autoPlay?` | `boolean` | Starts playing when shown. Default `false`. |
+| `loop?` | `boolean` | Wraps at the end instead of stopping. Read when the player is made. |
+| `controls?` | `boolean` | Shows the scrub bar and the transport. Default `true`. |
+| `initialFrame?` | `number` | The frame it starts at. |
+| `style?` | `ViewStyle` | The outer view. |
+| `onFrame?` | `(frame: number) => void` | Called with the frame as it changes, and with the starting frame. |
+
+Playback runs on `requestAnimationFrame` and computes the frame from the start time: the start frame plus the elapsed
+time times the frame rate and the rate, so a slow frame skips frames and does not slow the clock. Nothing runs while it
+is paused. Seeking backwards is exact only for code whose output is a function of the frame: a component's own timers and
+signals keep their state when the playhead moves back. `<Audio>` renders nothing in a player, so no sound plays there.
+
+In a preview (the window, or `--target web`) a composition's `Date` reads the playhead's frame time, as it does in a
+render; `performance.now()` and timers keep the wall clock, which the player plays on. `Math.random` is not the render's
+sequence: the preview does not seed it the way a render does, and its values follow the order the frames are shown in, so
+the same frame can differ from a render, and from one preview to the next. A composition that needs the same numbers in
+both computes them from the frame.
+
+`nsh-motion/player` resolves through the package's `exports`, or, in a project that ran `nsh-motion preview`, through the
+`nsh.json` aliases that preview adds. `nsh-motion preview` shows the entry's
+compositions in a window built from this component.
 
 ## Hooks
 
@@ -57,7 +94,8 @@ function Card() {
 
 | hook | returns |
 |---|---|
-| `useCurrentFrame()` | `() => number`: the frame relative to the nearest `<Sequence>`, else the composition frame. A component inside a sequence gets the rebased frame by calling the hook in its own body; an inline expression in a parent's JSX is the parent's frame. |
+| `useCurrentFrame()` | `() => number`: the frame relative to the nearest `<Sequence>`, else the composition frame. Fractional under motion blur (see [motion blur](#motion-blur)). A component inside a sequence gets the rebased frame by calling the hook in its own body; an inline expression in a parent's JSX is the parent's frame. |
+| `useAnimatedFrame()` | `AnimatedNode`: the same frame as an animated value, local to the nearest `<Sequence>` or `<Loop>`. See [Animated frames](#animated-frames). |
 | `useVideoConfig()` | `{ width, height, fps, durationInFrames }` of the selected composition. |
 
 `<Sequence>` mounts its subtree only inside its range and changes the frame context for
@@ -81,7 +119,46 @@ function Scene() {
 ```
 
 That is the same rule as Remotion: children are values built by the parent before `<Sequence>`
-renders, so only a component that reads the hook itself sees the local frame.
+renders, so only a component that reads the hook itself sees the local frame. A function child is the
+other way to read it, without a component:
+
+```tsx
+<Sequence from={30} durationInFrames={10}>
+  {(frame) => <Text>{`local ${frame()}`}</Text>}
+</Sequence>
+```
+
+## Animated frames
+
+`useAnimatedFrame()` is for continuous styles: opacity, `translate`, `rotate`, `scale`, colors. The value is
+an NSH animated node, so the style reads it on the native side and a frame costs no JS: after the mount,
+frames set no styles.
+
+```tsx
+function Fade() {
+  const frame = useAnimatedFrame();
+  return (
+    <View
+      style={{
+        width: 200,
+        height: 200,
+        opacity: frame.interpolate({ inputRange: [0, 30], outputRange: [0, 1], extrapolate: "clamp" }),
+        translate: [frame.mul(4), 0],
+      }}
+    />
+  );
+}
+```
+
+Each composition has one clock, animated linearly from 0 to `durationInFrames` over `durationInFrames / fps`
+seconds and started at mount. At frame `k` its value is `k` up to a tiny error that grows with `k`: a few thousandths after 20 minutes
+at 30 fps. Never compare it for equality. A `<Sequence>` derives its own value (the clock minus the sequence's `from`) and a `<Loop>`
+wraps it; neither starts a new animation. The value holds after the last frame. Text is set from JS, so a
+counter that shows the number reads `useCurrentFrame()` instead.
+
+`interpolate` and the arithmetic are NSH's node methods, not `nsh-motion`'s. `add`, `sub`, `mul`, `div` and `mod`
+take a number or a node. `interpolate({ inputRange, outputRange, extrapolate?, extrapolateLeft?, extrapolateRight?,
+easing? })` takes numbers or colors as `outputRange`, and clamps by default.
 
 ## Timing helpers
 
@@ -90,6 +167,9 @@ All are pure functions of their arguments: no clock, no global state.
 | export | signature | notes |
 |---|---|---|
 | `interpolate` | `(input, inputRange, outputRange, options?) => number` | Remotion-compatible segments. Defaults `extrapolateLeft`/`extrapolateRight` to `"extend"`; `"clamp"` and `"identity"` are supported. Input and range values must be finite, ranges the same length and strictly increasing. |
+| `interpolateColors` | `(input, inputRange, colors: string[], options?) => string` | Interpolates CSS colors (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `transparent`) and returns `rgba(r, g, b, a)`: channels rounded to integers, alpha to four decimals. Channels are interpolated premultiplied by alpha, so a fade from `transparent` keeps the hue. Takes the options of `interpolate`. Named colors, percentages and `extrapolateLeft`/`extrapolateRight` `"identity"` throw; an unknown color's error lists the supported syntax. |
+| `measureSpring` | `({ fps, config?, threshold? }) => number` | The frame from which `spring()` with the same config stays within `threshold` (default 0.001) of its target, rounded up to a whole frame. A spring that does not settle within 60 s (no damping, say) throws. It uses the settle time `spring({ durationInFrames })` stretches to. |
+| `series` | `(items: SeriesItem[]) => JSX.Element[]` | Lays `{ durationInFrames, offset?, component }` items end to end: each starts at the previous end plus its `offset` (negative overlaps). Returns one `<Sequence>` per item, to render where the series goes. A function rather than a `<Series>` tag, because a tag cannot read the props of its children. |
 | `Easing` | `linear`, `quad`, `cubic`, `sin`, `exp`, `circle`, `bezier(x1,y1,x2,y2)`, `in(e)`, `out(e)`, `inOut(e)` | Each takes a progress in `0..1`. `bezier` solves with fixed iteration counts; `x1` and `x2` must be in `0..1` (the solver inverts a monotone x) and the `y`s finite. |
 | `spring` | `({ frame, fps, config?, from?, to?, durationInFrames? }) => number` | Closed-form damped spring. Defaults: mass 1, stiffness 100, damping 10. `durationInFrames` scales time to the spring's settle time and reaches `to` exactly from that frame on; `config.overshootClamping` holds the peak at `to`. Non-finite frame/fps/from/to/duration/configuration values throw. |
 | `stagger` | `(index, step = 1) => number` | `index * step`, for delayed entrances. |
@@ -98,19 +178,200 @@ All are pure functions of their arguments: no clock, no global state.
 | `delayRender` | `(label?: string) => number` | Holds the driver's ready gate until `continueRender(handle)`. The default timeout is 30 s and fails the render with the open labels. A wait that only a timer can release advances the video clock to that timer; `continueRender` from a `requestAnimationFrame` callback also works. |
 | `continueRender` | `(handle: number) => void` | Releases one handle. |
 
-Types are exported for every prop and option: `CompositionProps`, `SequenceProps`, `AudioProps`,
-`ImgProps`, `AbsoluteFillProps`, `VideoConfig`, `FrameInfo`, `InterpolateOptions`, `Extrapolate`,
-`SpringConfig`, `SpringOptions`.
+### Placing `series()`
+
+Call `series()` where its result renders. Each item's `<Sequence>` reads the frame of the place it is made:
+
+```tsx
+// Right: called inline, inside the JSX where the series renders.
+<Sequence from={30}>{series(items)}</Sequence>
+
+// Wrong: called at the top of the component, then placed in a <Sequence>.
+// The items' offsets count from this component's frame, not from the <Sequence>'s.
+const parts = series(items);
+<Sequence from={30}>{parts}</Sequence>
+```
+
+Types are exported for every prop and option: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`,
+`FreezeProps`, `AudioProps`, `VideoProps`, `ImgProps`, `AbsoluteFillProps`, `SeriesItem`, `VideoConfig`, `FrameInfo`,
+`InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, and
+`AnimatedNode` (the type of `useAnimatedFrame()`), `Transition`, `TransitionItem`, `TransitionDirection` and
+`TransitionStyle` (the transition types). `PlayerProps` is exported from `nsh-motion/player`.
+
+## Backgrounds and alpha
+
+`background` is the color the scene is cleared to before anything draws. It takes any CSS color, `"transparent"`
+included. Alpha is kept where the output format can hold it:
+
+| output | alpha |
+|---|---|
+| PNG stills, PNG sequences | kept |
+| `.mov` with `prores4444` | kept (`yuva444p10le`) |
+| `.mov` with `hevc-alpha` (macOS, either encoder); `.mp4` with `hevc-alpha` (macOS, `--encoder ffmpeg` only) | kept, colour premultiplied |
+| `.webm` with `vp9`, transparent or translucent background | kept (`yuva420p`) |
+| JPEG, H.264, plain HEVC (`hevc`), ProRes 422 | dropped: the frame is composited over opaque black |
+
+The painter clears to the background, so it is already in the frame: a translucent background shows over black at its alpha, once. A bad color fails the composition
+with `ERR_MOTION_COMPOSITION`.
+
+## Motion blur
+
+```tsx
+<Composition motionBlur={{ samples: 8, shutterAngle: 180 }} ... />
+```
+
+Frame `k` is the average of `samples` sub-frames at the times `(k + i / samples * shutterAngle / 360) / fps`, for
+`i` from 0 to `samples - 1`: the shutter opens at the frame. `samples` is an integer from 1 to 64 and
+`shutterAngle` is above 0 and at most 360 (default 180). It is off unless set. `nsh-motion render --motion-blur N
+[--shutter DEG]` overrides the composition's setting, and `still` and `frames` take the same flags.
+
+The average is taken in linear light with premultiplied alpha, using fixed integer tables, so the frames do not
+depend on the painter count.
+
+The app sees the fractional frame. `useCurrentFrame()` returns `k + fraction`, `useAnimatedFrame()` follows it,
+and native animations are evaluated at each sub-frame time. A counter shown as text needs `Math.floor(frame())`,
+or it shows values such as `12.333`. `<Sequence>` ranges apply to the sub-frame times: a sub-frame is inside a
+sequence when its time is inside the sequence's range.
+
+`requestAnimationFrame` callbacks run once per sub-frame, so an animation driven by them advances at the sub-frame
+rate. A render that starts late (`--frames 100-`) still steps frames 0 to 99 with every sub-frame before it paints,
+so its frames equal those of a full render.
+
+## Transitions
+
+`transitionSeries(items)` lays items out as `series()` does, except that an item may enter over the one before it.
+Its `transition` overlaps the two items by the transition's `durationInFrames`. `transitionSeriesDuration(items)`
+returns the total length: the item durations less each overlap.
+
+| `transition.type` | entering item | leaving item |
+|---|---|---|
+| `"fade"` | opacity rises | opacity falls |
+| `"slide"` | moves in from `direction` | moves out the other way |
+| `"wipe"` | revealed from `direction` by a clip box that grows | stays in place |
+| `"zoom"` | scales from 0.5 up to 1 while fading in | scales from 1 up to 1.5 while fading out |
+| a function `(progress, entering) => ViewStyle` | its style | its style |
+
+`direction` is `"left"` (the default), `"right"`, `"top"` or `"bottom"`. `easing` maps progress from 0 to 1. A
+transition may not be longer than either neighbour, and the two transitions on one item may not overlap. The first
+item has no transition. Progress depends only on the frame, so a sub-frame of motion blur gives its own position.
+
+```tsx
+const items = [
+  { durationInFrames: 40, component: () => <Intro /> },
+  { durationInFrames: 40, transition: { type: "slide", durationInFrames: 12, direction: "top" }, component: () => <Body /> },
+];
+<Sequence>{transitionSeries(items)}</Sequence>; // the composition's durationInFrames is transitionSeriesDuration(items)
+```
+
+## Shaders
+
+A WGSL program draws a view's box, filters its children, or changes between two pictures. The components come from
+`nsh`, and the program is the NSH shader language (`fn shade(uv: vec2f) -> vec4f`; `nsh.size`, `nsh.time`,
+`nsh.scale`, `nsh.progress`, `nsh.overflow`; `struct Uniforms` set by name through `uniforms`).
+
+| Component | Draws | Reads |
+|---|---|---|
+| `Shader` | the box, under its children | the built-ins and uniforms |
+| `ShaderEffect` | its children, through the program | `sample_content(uv)`, `sample_backdrop(uv)` |
+| `ShaderTransition` | its children change when `value` changes, for `duration` ms (300) | `sample_from(uv)`, `sample_to(uv)`, `nsh.progress` |
+| `ScreenEffect` | the whole frame, over everything | `sample_content(uv)` |
+| `ScreenTransition` | the whole frame changes when `value` changes | `sample_from(uv)`, `sample_to(uv)` |
+
+`nsh.time` is seconds since the program mounted (stopped while `paused`); a program that does not read it is still and
+its frames are not drawn again. `nsh.progress` is `progress` (a number, or an animated value) for an effect. An effect
+draws `maxSampleOffset` points beyond its box, and so does its picture. A fill is clipped to its box.
+
+```tsx
+import { mount, Shader, ShaderEffect, View } from "nsh";
+import { AbsoluteFill, Composition } from "nsh-motion";
+
+const WAVE = `
+struct Uniforms { color: vec4f }
+fn shade(uv: vec2f) -> vec4f {
+  let wave = 0.5 + 0.5 * sin(uv.x * 12.0 + nsh.time * 4.0);
+  return uniforms.color * wave;
+}`;
+
+const INVERT = `fn shade(uv: vec2f) -> vec4f { let c = sample_content(uv); return vec4f(1.0 - c.rgb, c.a); }`;
+
+function Scene() {
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <Shader source={WAVE} uniforms={{ color: "#3366ff" }} style={{ position: "absolute", left: 0, top: 0, width: 640, height: 120 }} />
+      <ShaderEffect source={INVERT} style={{ position: "absolute", left: 0, top: 160, width: 640, height: 120 }}>
+        <View style={{ width: 640, height: 120, backgroundColor: "#ff8800" }} />
+      </ShaderEffect>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="shaders" width={640} height={320} fps={30} durationInFrames={60} component={Scene} />);
+```
+
+Behaviour:
+
+- Each frame is rendered at the composition's pixel scale (`--scale` multiplies it). A frame larger than 4096 pixels a side
+  is rendered at a lower scale and stretched over the box.
+- `ShaderEffect` and `ScreenEffect` read their children (or the whole frame) as premultiplied pixels. Their output replaces
+  the children; the box's own background stays underneath.
+- `sample_backdrop` reads the pixels of the surface behind the box before the box draws. It does not see content
+  inside an enclosing opacity or filter layer, and under a rotated or scaled box it reads the axis-aligned rectangle
+  the box's corner maps to.
+- `onReady` fires once per source, before the next frame is built; a change it makes shows from that frame on. A program
+  the GPU refuses fails the render.
+- A program that does not compile is reported as a warning and its view shows its children; a program the GPU refuses,
+  or uniforms that do not fit the program, fail the render with `ERR_RENDER_SHADER`.
+
+## Fonts
+
+Text is drawn with the bundled Inter faces (Regular, SemiBold and Bold) and with the fonts the
+composition registers. System fonts are not used unless the render asks for them.
+
+- `import Brand from "./fonts/Brand.ttf"` evaluates to the family name in the file. The font is
+  registered before the first frame. `.ttf`, `.otf`, `.woff` and `.woff2` files are accepted.
+- `registerFont(url)`, from `nsh`, registers a font while the composition runs (`url` is an `asset:/` file of the
+  app). Frames from the frame that mounts the call use the font.
+- A family usually ships as several files. Files registered under one family name are its faces: the
+  weight and the style pick one, and a weight with no face takes the nearest one. Bundled Inter has
+  400, 600 and 700, so 500 takes 400 or 600, 800 takes 700, and `italic` slants the upright face.
+- Family names match case-insensitively. `sans-serif`, `system-ui`, `serif`, `monospace` and an unset
+  family draw Inter; there is no bundled serif or monospace face. An unknown family draws Inter and
+  prints one warning per family on stderr.
+- `fontFamily` takes a CSS list, such as `"Brand, 'Noto Sans SC', sans-serif"`. The names that resolve
+  are used in list order (a generic family stands for Inter where it sits), then the registered families,
+  then Inter; a character no family has draws the missing-glyph box. A name that resolves to nothing is
+  warned about only when no other name in the list resolves.
+- A variable font takes the requested weight as its `wght` axis, so 500 and 700 draw different outlines. Its
+  `opsz` and `slnt` axes keep their defaults.
+- A TrueType collection registers its first font only.
+- A registered face of a bundled family, such as Inter, comes before the bundled faces: at the same weight
+  and slant it replaces the bundled face. Two registered faces with the same family, weight and slant:
+  the first registered one wins.
+- Engine and painters follow one rule: a frame draws with exactly the fonts registered before it, so a
+  frame before a registration keeps the fallback it had.
+- `--system-fonts` on `render`, `still` and `frames` adds the installed system fonts after the
+  registered and bundled ones, for unknown families and for characters none of them has. Renders then
+  depend on the machine they run on, so the CLI prints a note when it is on.
+
+```tsx
+import Brand from "./fonts/Brand.ttf";
+import "./fonts/Brand-Bold.ttf";
+
+<Text style={{ fontFamily: Brand, fontWeight: "700", fontSize: 48 }}>Brand</Text>;
+```
 
 ## Determinism
 
 - `Math.random` is replaced by a seeded xorshift32 before the bundle runs; `<Composition seed>`
   reseeds it. `Date.now()` starts at `2023-11-14T22:13:20Z` (`1700000000000`) and follows the manual
   video clock, and locale/time zone are pinned to `en-US`/`UTC`.
+- `crypto.getRandomValues` and `crypto.randomUUID` are not deterministic: the render does not seed them, so a frame that
+  uses them differs from run to run. Use `random(seed)` for repeatable values.
 - A frame must be a function of the frame index. Imperative JS state that advances per rAF (`n += 1`)
   is not frame-pure and will differ from a re-render at a different frame.
 - Reading `useCurrentFrame()` outside a JSX expression silently freezes at frame 0.
-- Texture and layout depend only on the bundled Inter faces; system fonts are not used.
+- Text depends only on the bundled Inter faces and the fonts the composition has registered by that
+  frame; system fonts are used only with `--system-fonts`.
 - The painter count never changes pixels. The same input produces byte-identical frames at any
   `--concurrency`.
 - `performance.now()` and `Date.now()` follow the video clock. A `delayRender` released by a timer
@@ -130,9 +391,16 @@ job.frames = Some(nsh_motion::FrameRange::new(0, 59)?);
 let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progress.total))?;
 ```
 
-- `RenderJob`: `entry`, `composition`, `output`, `codec`, `crf`, `bitrate`, `hardware`, `frames`,
-  `concurrency`, `scale`, `props`, `frame_hashes`.
-- `RenderSummary`: `frames`, `painted`, `deduped`, `elapsed`, `fps`, `output`.
+- `RenderJob`: `entry`, `composition`, `output`, `codec`, `crf`, `bitrate`, `hardware`, `backend`, `frames`,
+  `concurrency`, `scale`, `props`, `frame_hashes`, `motion_blur` (`None` uses the composition's setting),
+  `system_fonts`, `fps` (overrides the composition's), `cancel` (a `Cancel` handle) and `extensions`.
+- `Extensions` (`Extensions::default()` is nsh/base; `with_ui_set` adds an app crate's `__nsh_native_module()`) on
+  `RenderJob::extensions`, `StillJob::extensions`, `FramesJob::extensions` and `CompileOptions::extensions`: the UI sets an
+  entry may import beyond nsh/base's.
+- `ImageFormat` (`Png` or `Jpeg { quality }`) on `StillJob::format` and `FramesJob::format`; `MotionBlur` (`samples`,
+  `shutter_angle`) with `MotionBlur::new` for the bounds.
+- `RenderSummary`: `frames`, `painted`, `deduped`, `elapsed`, `fps`, `output`, `left_out` (native content and
+  style effects the video does not draw, with how often).
 - `StillJob` / `render_still`, `FramesJob` / `render_frames`, `compositions`.
 - `Driver` and `compile` are the lower-level pieces: one `LocalEngine` on a manual clock, stepped
   in order, returning the mount batches each frame. `Driver::set_props` overrides the composition's
@@ -141,4 +409,4 @@ let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progre
   `report_finished` with its own `Animator`'s finished list.
 
 `render` returns `nsh_motion::Error`, whose `code()` is a stable `ERR_MOTION_*` (or the inner
-`ERR_MEDIA_*` / `ERR_RENDER_*`).
+`ERR_MEDIA_*` / `ERR_RENDER_*`); the codes are listed in [Errors](../README.md#errors).

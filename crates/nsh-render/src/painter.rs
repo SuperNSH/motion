@@ -5,29 +5,36 @@
 //! regardless of what else runs. Display list coordinates are already device pixels; text is the
 //! only thing measured in points, drawn through its item's `scale` (the pixel ratio).
 
-use std::{collections::HashMap, f32::consts::FRAC_PI_2, path::Path, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, collections::HashMap, f32::consts::FRAC_PI_2, path::Path, path::PathBuf, sync::Arc};
 
-use nsh_core::TextAlign;
+use nsh_core::shader::ShaderInput;
 use nsh_scene::{
     DisplayItem, DisplayList,
-    display::{self as scene, BorderStroke, ImageFit, ImageItem, Paint as Fill, Rect as SceneRect, TextItem},
+    display::{
+        self as scene, BorderStroke, ImageFit, ImageItem, LayerBlend, LayerFilter, Paint as Fill, Pixels,
+        Rect as SceneRect, TextItem,
+    },
 };
 use skia_safe::{
-    AlphaType, BlendMode, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, Image, ImageInfo, M44,
+    AlphaType, BlendMode, Blender, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, Image, ImageInfo, M44,
     MaskFilter, Matrix as SkMatrix, MipmapMode, Paint as SkPaint, PaintStyle, PathBuilder, PathDirection, PathFillType,
-    Point as SkPoint, RRect, Rect as SkRect, SamplingOptions, Surface, TileMode, Vector,
+    Point as SkPoint, RRect, Rect as SkRect, RuntimeEffect, SamplingOptions, Surface, TileMode, Vector,
     canvas::SaveLayerRec,
     color_filters,
-    gradient::{Colors as GradientColors, Gradient, Interpolation, shaders},
-    image_filters,
+    gradient::{Colors as GradientColors, Gradient, Interpolation, interpolation::InPremul, shaders},
+    image_filters, images,
+    runtime_effect::ChildPtr,
     surfaces::raster_n32_premul,
-    textlayout::{FontCollection, Paragraph, RectHeightStyle, RectWidthStyle, TypefaceFontProvider},
+    textlayout::{Paragraph, RectHeightStyle, RectWidthStyle},
 };
 
 use crate::{
-    RenderError, fonts,
+    RenderError,
+    canvas::{self, SvgImage},
+    fonts::{FontRegistry, FontSet},
+    gpu::{Gpu, NO_ADAPTER, Picture, picture_size},
     hash::Fnv,
-    text::{ParagraphSpec, SkiaTextLayout, paragraph_from_spec},
+    text::{ParagraphSpec, SkiaTextLayout, align_fraction, paragraph_from_spec},
 };
 
 const PARAGRAPH_CACHE_LIMIT: usize = 1024;
@@ -36,16 +43,23 @@ const MASK_CACHE_LIMIT: usize = 256;
 
 /// Paints display lists with Skia's CPU raster backend.
 pub struct Painter {
-    fonts: FontCollection,
-    provider: TypefaceFontProvider,
+    plus_darker: Blender,
+    fonts: FontSet,
+    registry: Arc<FontRegistry>,
     surface: Option<Surface>,
     surface_size: (i32, i32),
     paragraphs: HashMap<u64, Paragraph>,
     images: HashMap<Arc<str>, Image>,
     failed_images: HashMap<Arc<str>, String>,
     masks: HashMap<u64, Image>,
+    svgs: HashMap<Arc<str>, Arc<SvgImage>>,
+    pixel_ratio: f32,
     asset_root: Option<PathBuf>,
+    asset_files: Arc<BTreeMap<String, PathBuf>>,
     skipped: usize,
+    gpu: Option<Arc<Gpu>>,
+    /// Backdrop pictures taken by `ShaderBackdrop` items, until the fill or layer they belong to draws.
+    backdrops: Vec<Picture>,
 }
 
 impl Default for Painter {
@@ -55,22 +69,34 @@ impl Default for Painter {
 }
 
 impl Painter {
-    /// A painter with its own FontCollection over the bundled Inter faces.
+    /// A painter over the bundled Inter faces, with no registered fonts.
     pub fn new() -> Self {
-        let provider = fonts::new_provider();
-        let fonts = fonts::collection(&provider);
         Self {
-            fonts,
-            provider,
+            plus_darker: plus_darker_blender(),
+            fonts: FontSet::new(false),
+            registry: Arc::new(FontRegistry::new(false)),
             surface: None,
             surface_size: (0, 0),
             paragraphs: HashMap::new(),
             images: HashMap::new(),
             failed_images: HashMap::new(),
             masks: HashMap::new(),
+            svgs: HashMap::new(),
+            pixel_ratio: 1.0,
             asset_root: None,
+            asset_files: Arc::default(),
             skipped: 0,
+            gpu: None,
+            backdrops: Vec::new(),
         }
+    }
+
+    /// The registry the text draws from: the engine's, so painted text uses the fonts it was laid out with.
+    /// A list paints with the first `list.fonts()` of it. Changing it forgets the paragraphs.
+    pub fn set_font_registry(&mut self, registry: Arc<FontRegistry>) {
+        self.fonts = FontSet::new(registry.system_fonts());
+        self.registry = registry;
+        self.paragraphs.clear();
     }
 
     /// The directory `asset:/…` keys and relative image paths resolve against. Call it before
@@ -83,6 +109,18 @@ impl Painter {
         self.asset_root = root;
     }
 
+    /// Files that `asset:/…` keys name directly, by their path among the app's assets (`@package/file`); a key
+    /// not in the map resolves under the asset root. Changing them forgets remembered image failures.
+    pub fn set_asset_files(&mut self, files: Arc<BTreeMap<String, PathBuf>>) {
+        self.failed_images.clear();
+        self.asset_files = files;
+    }
+
+    /// The GPU shader programs draw on. Without one, a list with a shader fails to paint.
+    pub fn set_gpu(&mut self, gpu: Arc<Gpu>) {
+        self.gpu = Some(gpu);
+    }
+
     /// How many items this painter had to skip: undecodable images and degenerate gradients with no
     /// stops (a transparent fill is a no-op, not a skip).
     pub fn skipped(&self) -> usize {
@@ -93,13 +131,23 @@ impl Painter {
     /// this as part of its ready gate: an empty result means painting has all its resources.
     pub fn preload(&mut self, list: &DisplayList) -> Vec<RenderError> {
         let mut errors = Vec::new();
-        for item in list.items() {
+        // Visits the images of transition pictures too (see `DisplayList::visit`).
+        list.visit(&mut |item| {
+            // Pixel images have no file behind their key: their pixels are drawn as they are.
             if let DisplayItem::Image(image) = item
+                && image.pixels.is_none()
                 && let Err(error) = self.ensure_image(&image.key, image.data.as_deref())
             {
                 errors.push(error);
             }
-        }
+            if let DisplayItem::Canvas(canvas_item) = item {
+                for image in canvas_item.drawing.images() {
+                    if let Err(error) = self.ensure_image(&image.uri, None) {
+                        errors.push(error);
+                    }
+                }
+            }
+        });
         errors
     }
 
@@ -118,6 +166,15 @@ impl Painter {
         if out.len() != expected {
             return Err(RenderError::FrameSize { expected, actual: out.len() });
         }
+        let version = list.fonts();
+        let registered = self.registry.version();
+        if version > registered {
+            return Err(RenderError::Fonts { version, registered });
+        }
+        if self.fonts.sync(&self.registry, version) {
+            self.paragraphs.clear();
+        }
+        self.pixel_ratio = list.pixel_ratio();
         let mut surface = match self.surface.take() {
             Some(surface) if self.surface_size == (width, height) => surface,
             _ => {
@@ -126,10 +183,16 @@ impl Painter {
                     .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?
             }
         };
-        {
+        self.backdrops.clear();
+        let drawn = {
             let canvas = surface.canvas();
             canvas.clear(Color4f::from(rgba_color(list.background())));
-            self.draw_items(canvas, list.items());
+            self.draw_items(canvas, list.items())
+        };
+        if let Err(error) = drawn {
+            // The surface is dropped with the error: its saves and clips are not the next list's.
+            self.backdrops.clear();
+            return Err(error);
         }
         let info = ImageInfo::new((width, height), ColorType::RGBA8888, AlphaType::Unpremul, None);
         let read = surface.read_pixels(&info, out, (width * 4) as usize, (0, 0));
@@ -154,9 +217,31 @@ impl Painter {
         };
     }
 
-    fn draw_items(&mut self, canvas: &Canvas, items: &[DisplayItem]) {
-        for item in items {
+    fn draw_fill_path(&mut self, canvas: &Canvas, shape: &scene::ClipShape, fill: &Fill) {
+        if matches!(fill, Fill::Solid(color) if color.is_transparent()) {
+            return;
+        }
+        let Some(mut paint) = fill_paint(fill) else {
+            self.skipped += 1;
+            return;
+        };
+        paint.set_anti_alias(shape.anti_alias);
+        canvas.draw_path(&shape_path(shape), &paint);
+    }
+
+    fn draw_items(&mut self, canvas: &Canvas, items: &[DisplayItem]) -> Result<(), RenderError> {
+        let mut rest = items;
+        while let Some((item, after)) = rest.split_first() {
+            rest = after;
             match item {
+                DisplayItem::SaveLayerShader { item } => {
+                    let end = layer_end(after).ok_or_else(|| RenderError::shader("a shader layer is never closed"))?;
+                    self.draw_shader_layer(canvas, item, &after[..end])?;
+                    rest = &after[end + 1..];
+                }
+                DisplayItem::ShaderBackdrop { item } => self.push_backdrop(canvas, item)?,
+                DisplayItem::ShaderFill { item, radii } => self.draw_shader_fill(canvas, item, *radii)?,
+                DisplayItem::RestoreLayer => return Err(RenderError::shader("a RestoreLayer closes no shader layer")),
                 DisplayItem::Save => {
                     canvas.save();
                 }
@@ -199,23 +284,192 @@ impl Painter {
                         canvas.save_layer_alpha_f(None, alpha);
                     }
                 }
-                DisplayItem::SaveLayerBlur { sigma } => {
-                    if *sigma > 0.01 {
+                DisplayItem::SaveLayerFilter { filters } => match filter_chain(filters, None) {
+                    Some(filter) => {
                         let mut paint = SkPaint::default();
-                        paint.set_image_filter(image_filters::blur((*sigma, *sigma), None, None, None));
+                        paint.set_image_filter(filter);
                         canvas.save_layer(&SaveLayerRec::default().paint(&paint));
-                    } else {
+                    }
+                    None => {
                         canvas.save();
                     }
-                }
+                },
                 DisplayItem::FillRect { rect, paint } => self.draw_fill(canvas, *rect, None, paint),
                 DisplayItem::FillRRect { rect, radii, paint } => self.draw_fill(canvas, *rect, Some(*radii), paint),
                 DisplayItem::StrokeRRect { rect, radii, stroke } => stroke_rrect(canvas, *rect, *radii, stroke),
                 DisplayItem::BoxShadow(shadow) => self.draw_shadow(canvas, shadow),
                 DisplayItem::Text(text) => self.draw_text(canvas, text),
                 DisplayItem::Image(image) => self.draw_image(canvas, image),
+                DisplayItem::SaveLayerBlend { alpha, blend } => {
+                    let mut paint = SkPaint::default();
+                    paint.set_alpha_f(alpha.clamp(0.0, 1.0));
+                    match blend {
+                        LayerBlend::Css(nsh_core::BlendMode::PlusDarker) => {
+                            paint.set_blender(self.plus_darker.clone());
+                        }
+                        blend => {
+                            paint.set_blend_mode(sk_blend(*blend));
+                        }
+                    }
+                    canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+                }
+                DisplayItem::BackdropFilter { filters, alpha } => draw_backdrop(canvas, filters, *alpha),
+                DisplayItem::ClipPath { shape } => {
+                    canvas.clip_path(&shape_path(shape), ClipOp::Intersect, shape.anti_alias);
+                }
+                DisplayItem::FillPath { shape, paint } => self.draw_fill_path(canvas, shape, paint),
+                DisplayItem::Canvas(canvas_item) => canvas::draw_canvas(self, canvas, canvas_item),
             }
         }
+        Ok(())
+    }
+
+    /// Draws a fill's program over its box, clipped to the box's rounded corners. A collapsed box draws nothing.
+    fn draw_shader_fill(
+        &mut self,
+        canvas: &Canvas,
+        item: &scene::ShaderItem,
+        radii: scene::Radii,
+    ) -> Result<(), RenderError> {
+        let backdrop = self.take_backdrop(item);
+        let (width, height) = picture_size(item);
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let frame = self.frame_of(item, None, None, backdrop.as_ref())?;
+        canvas.save();
+        clip_rrect(
+            canvas,
+            SceneRect::new(0.0, 0.0, item.size.width * item.scale, item.size.height * item.scale),
+            radii,
+        );
+        let drawn = draw_frame(canvas, &frame, item);
+        canvas.restore();
+        drawn
+    }
+
+    /// Takes the backdrop picture a program reads from the stack its `ShaderBackdrop` pushed. Every fill and
+    /// layer takes its own, collapsed or not, so the stack stays in step with the list.
+    fn take_backdrop(&mut self, item: &scene::ShaderItem) -> Option<Picture> {
+        match item.shader.inputs().contains(ShaderInput::Backdrop) {
+            true => self.backdrops.pop(),
+            false => None,
+        }
+    }
+
+    /// Takes the backdrop of `item`'s box now, before the box draws.
+    fn push_backdrop(&mut self, canvas: &Canvas, item: &scene::ShaderItem) -> Result<(), RenderError> {
+        let (width, height) = picture_size(item);
+        let picture = self.snapshot(canvas, item, width, height)?;
+        self.backdrops.push(picture);
+        Ok(())
+    }
+
+    /// Draws the items up to a shader layer's `RestoreLayer` into a picture, and the shader's frame over
+    /// them in place of them. A collapsed layer draws its items as they are.
+    fn draw_shader_layer(
+        &mut self,
+        canvas: &Canvas,
+        item: &scene::ShaderItem,
+        content: &[DisplayItem],
+    ) -> Result<(), RenderError> {
+        let backdrop = self.take_backdrop(item);
+        let (width, height) = picture_size(item);
+        if width == 0 || height == 0 {
+            return self.draw_items(canvas, content);
+        }
+        let offset = item.overflow * item.scale;
+        let picture = self.picture(content, width, height, offset, item.clear)?;
+        let from = match &item.from {
+            Some(list) => Some(self.picture(list.items(), width, height, offset, item.clear)?),
+            None => None,
+        };
+        let frame = self.frame_of(item, Some(&picture), from.as_ref(), backdrop.as_ref())?;
+        draw_frame(canvas, &frame, item)
+    }
+
+    /// The frame of `item`'s program with the pictures it reads: `content` is its children (an effect's,
+    /// a transition's `sample_to`), `from` the transition's picture before, `backdrop` what is behind it.
+    fn frame_of(
+        &self,
+        item: &scene::ShaderItem,
+        content: Option<&Picture>,
+        from: Option<&Picture>,
+        backdrop: Option<&Picture>,
+    ) -> Result<Picture, RenderError> {
+        let gpu = self.gpu.as_ref().ok_or_else(|| RenderError::shader(NO_ADAPTER))?;
+        let mut inputs: Vec<(ShaderInput, &Picture)> = Vec::new();
+        for input in item.shader.inputs().iter() {
+            let picture = match input {
+                ShaderInput::Content | ShaderInput::To => content,
+                ShaderInput::From => from,
+                ShaderInput::Backdrop => backdrop,
+                _ => None,
+            };
+            if let Some(picture) = picture {
+                inputs.push((input, picture));
+            }
+        }
+        gpu.run(item, &inputs).map_err(RenderError::shader)
+    }
+
+    /// Paints `items` into a picture of `width` × `height` pixels that starts as `clear`, their origin `offset`
+    /// pixels in.
+    fn picture(
+        &mut self,
+        items: &[DisplayItem],
+        width: u32,
+        height: u32,
+        offset: f32,
+        clear: scene::Rgba,
+    ) -> Result<Picture, RenderError> {
+        let (w, h) = (width as i32, height as i32);
+        let mut surface = raster_n32_premul((w, h)).ok_or(RenderError::Surface { width, height })?;
+        let drawn = {
+            let canvas = surface.canvas();
+            canvas.clear(Color4f::from(rgba_color(clear)));
+            canvas.translate((offset, offset));
+            self.draw_items(canvas, items)
+        };
+        drawn?;
+        let info = ImageInfo::new((w, h), ColorType::RGBA8888, AlphaType::Premul, None);
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        if !surface.read_pixels(&info, &mut pixels, width as usize * 4, (0, 0)) {
+            return Err(RenderError::Readback { width, height });
+        }
+        Ok(Picture { width, height, pixels })
+    }
+
+    /// What the canvas holds where a picture of `item`'s box and overflow goes, read before the box draws.
+    /// Only the surface's own pixels: what an enclosing layer still holds is not in them. A transformed
+    /// canvas reads the axis-aligned rectangle its box's corner maps to.
+    fn snapshot(
+        &self,
+        canvas: &Canvas,
+        item: &scene::ShaderItem,
+        width: u32,
+        height: u32,
+    ) -> Result<Picture, RenderError> {
+        let offset = item.overflow * item.scale;
+        let corner = canvas.local_to_device_as_3x3().map_point((-offset, -offset));
+        let (x0, y0) = (corner.x.round() as i32, corner.y.round() as i32);
+        let base = canvas.base_layer_size();
+        let (left, top) = (x0.max(0), y0.max(0));
+        let (right, bottom) = ((x0 + width as i32).min(base.width), (y0 + height as i32).min(base.height));
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        if right > left && bottom > top {
+            let (w, h) = ((right - left) as usize, (bottom - top) as usize);
+            let mut part = vec![0u8; w * h * 4];
+            let info = ImageInfo::new((w as i32, h as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+            if !canvas.read_pixels(&info, &mut part, w * 4, (left, top)) {
+                return Err(RenderError::Readback { width: w as u32, height: h as u32 });
+            }
+            for row in 0..h {
+                let to = (top - y0 + row as i32) as usize * width as usize * 4 + (left - x0) as usize * 4;
+                pixels[to..to + w * 4].copy_from_slice(&part[row * w * 4..(row + 1) * w * 4]);
+            }
+        }
+        Ok(Picture { width, height, pixels })
     }
 
     fn draw_text(&mut self, canvas: &Canvas, item: &TextItem) {
@@ -243,6 +497,11 @@ impl Painter {
         }
         canvas.translate((item.origin.x, item.origin.y));
         canvas.scale((scale, scale));
+        // Only input text centres vertically, and an input holds no attachments, so no attachment needs this shift.
+        if item.center_y {
+            let free = (item.size.height / scale - paragraph.height()).max(0.0);
+            canvas.translate((0.0, free / 2.0));
+        }
         if spec.no_wrap {
             let factor = align_fraction(spec.align, spec.rtl);
             if factor > 0.0 {
@@ -259,7 +518,7 @@ impl Painter {
         canvas.restore();
     }
 
-    fn paragraph(&mut self, spec: &ParagraphSpec, wrap: f32, override_color: Option<u32>) -> &Paragraph {
+    pub(crate) fn paragraph(&mut self, spec: &ParagraphSpec, wrap: f32, override_color: Option<u32>) -> &Paragraph {
         let mut hash = Fnv::new();
         spec.hash_into(&mut hash);
         hash.f32(wrap);
@@ -287,35 +546,39 @@ impl Painter {
         if item.rect.width <= 0.0 || item.rect.height <= 0.0 || item.opacity <= 0.0 {
             return;
         }
-        if let Err(_error) = self.ensure_image(&item.key, item.data.as_deref()) {
-            self.skipped += 1;
-            return;
-        }
-        let Some(image) = self.images.get(item.key.as_ref()).cloned() else {
-            self.skipped += 1;
-            return;
+        let image = match &item.pixels {
+            Some(pixels) => match pixel_image(pixels) {
+                Some(image) => image,
+                None => {
+                    self.skipped += 1;
+                    return;
+                }
+            },
+            None => {
+                if let Err(_error) = self.ensure_image(&item.key, item.data.as_deref()) {
+                    self.skipped += 1;
+                    return;
+                }
+                if let Some(svg) = self.svgs.get(item.key.as_ref()).cloned() {
+                    self.draw_svg(canvas, item, &svg);
+                    return;
+                }
+                let Some(image) = self.images.get(item.key.as_ref()).cloned() else {
+                    self.skipped += 1;
+                    return;
+                };
+                image
+            }
         };
         let natural = item.natural_size.unwrap_or(scene::Size::new(image.width() as f32, image.height() as f32));
-        let (natural_w, natural_h) = (natural.width.max(0.0001), natural.height.max(0.0001));
-        let (width, height) = match item.fit {
-            ImageFit::Stretch => (item.rect.width, item.rect.height),
-            ImageFit::Cover => {
-                let scale = (item.rect.width / natural_w).max(item.rect.height / natural_h);
-                (natural_w * scale, natural_h * scale)
-            }
-            ImageFit::Contain => {
-                let scale = (item.rect.width / natural_w).min(item.rect.height / natural_h);
-                (natural_w * scale, natural_h * scale)
-            }
-            ImageFit::Center => (natural.width, natural.height),
-            ImageFit::ScaleDown => {
-                let scale = (item.rect.width / natural_w).min(item.rect.height / natural_h).min(1.0);
-                (natural_w * scale, natural_h * scale)
-            }
+        let target = fitted(item, natural);
+        // A pixel image drawn smaller than it is gets mipmaps, so that a fine pattern averages instead of aliasing.
+        let minified = target.width < image.width() as f32 || target.height < image.height() as f32;
+        let (image, mipmap) = match (item.pixels.is_some() && minified).then(|| image.with_default_mipmaps()).flatten()
+        {
+            Some(mipped) => (mipped, MipmapMode::Linear),
+            None => (image, MipmapMode::None),
         };
-        let x = item.rect.x + item.position_x.resolve(item.rect.width - width);
-        let y = item.rect.y + item.position_y.resolve(item.rect.height - height);
-        let target = SceneRect::new(x, y, width, height);
         canvas.save();
         clip_rrect(canvas, item.rect, item.radii);
         let mut paint = SkPaint::default();
@@ -333,10 +596,66 @@ impl Painter {
             &image,
             None,
             sk_rect(target),
-            SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+            SamplingOptions::new(FilterMode::Linear, mipmap),
             &paint,
         );
         canvas.restore();
+    }
+
+    /// Draws an SVG image as vectors at the size its box gives it, under the clip, opacity, tint and
+    /// blur a raster image gets. Its natural size is the image's, else its points at the pixel ratio.
+    fn draw_svg(&mut self, canvas: &Canvas, item: &ImageItem, svg: &SvgImage) {
+        let natural =
+            item.natural_size.unwrap_or(scene::Size::new(svg.width * self.pixel_ratio, svg.height * self.pixel_ratio));
+        let target = fitted(item, natural);
+        let base = SkMatrix::new_all(
+            target.width / svg.width,
+            0.0,
+            target.x,
+            0.0,
+            target.height / svg.height,
+            target.y,
+            0.0,
+            0.0,
+            1.0,
+        );
+        let root = canvas.local_to_device_as_3x3();
+        canvas.save();
+        clip_rrect(canvas, item.rect, item.radii);
+        let mut paint = SkPaint::default();
+        paint.set_alpha_f(item.opacity.clamp(0.0, 1.0));
+        if let Some(tint) = item.tint
+            && let Some(filter) = color_filters::blend(rgba_color(tint), BlendMode::SrcIn)
+        {
+            paint.set_color_filter(filter);
+        }
+        if item.blur > 0.01 {
+            paint.set_image_filter(image_filters::blur((item.blur, item.blur), None, None, None));
+        }
+        let layered = item.opacity < 1.0 || item.tint.is_some() || item.blur > 0.01;
+        if layered {
+            canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+        }
+        canvas::replay(self, canvas, &svg.drawing, &[], root, base, self.pixel_ratio, false);
+        if layered {
+            canvas.restore();
+        }
+        canvas.restore();
+    }
+
+    /// The decoded raster under `key`, as [`Painter::ensure_image`] loaded it.
+    pub(crate) fn raster(&self, key: &str) -> Option<Image> {
+        self.images.get(key).cloned()
+    }
+
+    /// The SVG under `key`, as [`Painter::ensure_image`] parsed it.
+    pub(crate) fn svg(&self, key: &str) -> Option<Arc<SvgImage>> {
+        self.svgs.get(key).cloned()
+    }
+
+    /// Counts an item the painter could not draw.
+    pub(crate) fn skip(&mut self) {
+        self.skipped += 1;
     }
 
     /// Resolves an image key to the file it names: `asset:/…` under the asset root, `file:` URIs,
@@ -357,7 +676,11 @@ impl Painter {
                 .as_deref()
                 .ok_or_else(|| "`asset:/…` needs an asset root: call Painter::set_asset_root".to_string())?;
             let rest = rest.strip_prefix("//").unwrap_or(rest);
-            return Ok(root.join(rest.trim_start_matches('/')));
+            let rest = rest.trim_start_matches('/');
+            return Ok(match self.asset_files.get(rest) {
+                Some(file) => file.clone(),
+                None => root.join(rest),
+            });
         }
         if let Some(rest) = scheme_rest(key, "file:") {
             let rest = rest.strip_prefix("//").unwrap_or(rest);
@@ -382,8 +705,8 @@ impl Painter {
         })
     }
 
-    fn ensure_image(&mut self, key: &Arc<str>, data: Option<&[u8]>) -> Result<(), RenderError> {
-        if self.images.contains_key(key.as_ref()) {
+    pub(crate) fn ensure_image(&mut self, key: &Arc<str>, data: Option<&[u8]>) -> Result<(), RenderError> {
+        if self.images.contains_key(key.as_ref()) || self.svgs.contains_key(key.as_ref()) {
             return Ok(());
         }
         if let Some(message) = self.failed_images.get(key.as_ref()) {
@@ -409,6 +732,21 @@ impl Painter {
                 }
             }
         };
+        if nsh_core::svg::sniff(&bytes) {
+            return match canvas::svg_image(&bytes) {
+                Ok(svg) => {
+                    if self.svgs.len() >= IMAGE_CACHE_LIMIT {
+                        self.svgs.clear();
+                    }
+                    self.svgs.insert(key.clone(), Arc::new(svg));
+                    Ok(())
+                }
+                Err(message) => {
+                    self.failed_images.insert(key.clone(), message.clone());
+                    Err(RenderError::image_decode(key, message))
+                }
+            };
+        }
         match Image::from_encoded(Data::new_copy(&bytes)) {
             Some(image) => {
                 if self.images.len() >= IMAGE_CACHE_LIMIT {
@@ -493,17 +831,52 @@ impl Painter {
         self.masks.insert(key, image.clone());
         Some(image)
     }
+}
 
-    /// Applies a font registered after construction: its internal family name becomes selectable.
-    pub fn register_font(&mut self, data: &[u8]) -> Result<(), String> {
-        let manager = skia_safe::FontMgr::new();
-        let typeface =
-            manager.new_from_bytes(data, None).ok_or_else(|| "not a TrueType or OpenType font".to_string())?;
-        self.provider.register_typeface(typeface, None);
-        self.fonts = fonts::collection(&self.provider);
-        self.paragraphs.clear();
-        Ok(())
+/// An image over `pixels`, copied into Skia. A frame's pixels are new every frame, so the copy is not cached;
+/// `None` when the byte count does not match the size.
+fn pixel_image(pixels: &Pixels) -> Option<Image> {
+    let row_bytes = pixels.width as usize * 4;
+    if pixels.width == 0 || pixels.height == 0 || pixels.rgba.len() != row_bytes * pixels.height as usize {
+        return None;
     }
+    let alpha = if pixels.premultiplied { AlphaType::Premul } else { AlphaType::Unpremul };
+    let info = ImageInfo::new((pixels.width as i32, pixels.height as i32), ColorType::RGBA8888, alpha, None);
+    // Skia keeps the owner for as long as the data lives: the bytes are shared, not copied.
+    images::raster_from_data(&info, Data::new_with_owner(SharedBytes(Arc::clone(&pixels.rgba))), row_bytes)
+}
+
+/// The bytes of a pixel image, as Skia's data owner.
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// Where an image of `natural` size lands in its box: fitted by its resize mode, then positioned.
+fn fitted(item: &ImageItem, natural: scene::Size) -> SceneRect {
+    let (natural_w, natural_h) = (natural.width.max(0.0001), natural.height.max(0.0001));
+    let (width, height) = match item.fit {
+        ImageFit::Stretch => (item.rect.width, item.rect.height),
+        ImageFit::Cover => {
+            let scale = (item.rect.width / natural_w).max(item.rect.height / natural_h);
+            (natural_w * scale, natural_h * scale)
+        }
+        ImageFit::Contain => {
+            let scale = (item.rect.width / natural_w).min(item.rect.height / natural_h);
+            (natural_w * scale, natural_h * scale)
+        }
+        ImageFit::Center => (natural.width, natural.height),
+        ImageFit::ScaleDown => {
+            let scale = (item.rect.width / natural_w).min(item.rect.height / natural_h).min(1.0);
+            (natural_w * scale, natural_h * scale)
+        }
+    };
+    let x = item.rect.x + item.position_x.resolve(item.rect.width - width);
+    let y = item.rect.y + item.position_y.resolve(item.rect.height - height);
+    SceneRect::new(x, y, width, height)
 }
 
 fn draw_inset_shadow(canvas: &Canvas, shadow: &scene::Shadow, sigma: f32) {
@@ -630,12 +1003,18 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
                 paint.set_color(rgba_color(color));
                 return Some(paint);
             }
-            let (colors, positions) = gradient_colors(&gradient.stops);
+            let (colors, positions) = gradient_colors(&gradient.stops, gradient.repeat);
             let spec = Gradient::new(
-                GradientColors::new(&colors, Some(&positions), TileMode::Clamp, None),
-                Interpolation::default(),
+                GradientColors::new(&colors, Some(&positions), tile_mode(gradient.repeat), None),
+                css_interpolation(),
             );
-            let shader = shaders::linear_gradient((sk_point(gradient.start), sk_point(gradient.end)), &spec, None)?;
+            let (start, end) = match gradient.repeat {
+                Some((first, last)) => {
+                    (along(gradient.start, gradient.end, first), along(gradient.start, gradient.end, last))
+                }
+                None => (gradient.start, gradient.end),
+            };
+            let shader = shaders::linear_gradient((sk_point(start), sk_point(end)), &spec, None)?;
             paint.set_shader(shader);
         }
         Fill::Radial(gradient) => {
@@ -646,29 +1025,54 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
             }
             let rx = gradient.radius_x;
             let ry = gradient.radius_y;
-            let (colors, positions) = gradient_colors(&gradient.stops);
+            let (colors, positions) = gradient_colors(&gradient.stops, gradient.repeat);
             let spec = Gradient::new(
-                GradientColors::new(&colors, Some(&positions), TileMode::Clamp, None),
-                Interpolation::default(),
+                GradientColors::new(&colors, Some(&positions), tile_mode(gradient.repeat), None),
+                css_interpolation(),
             );
             // The local matrix maps the shader's unit circle into canvas space.
             let matrix = SkMatrix::new_all(rx, 0.0, gradient.center.x, 0.0, ry, gradient.center.y, 0.0, 0.0, 1.0);
-            let shader = shaders::radial_gradient((SkPoint::new(0.0, 0.0), 1.0), &spec, Some(&matrix))?;
+            let shader = match gradient.repeat {
+                Some((first, last)) => {
+                    // Concentric circles at the first and last stops. A circle's radius cannot be negative, so
+                    // the span moves up by whole periods: the pattern repeats, so the colors are the same.
+                    let period = last - first;
+                    let shift = (-first / period).ceil().max(0.0) * period;
+                    shaders::two_point_conical_gradient(
+                        (SkPoint::new(0.0, 0.0), first + shift),
+                        (SkPoint::new(0.0, 0.0), last + shift),
+                        &spec,
+                        Some(&matrix),
+                    )?
+                }
+                None => shaders::radial_gradient((SkPoint::new(0.0, 0.0), 1.0), &spec, Some(&matrix))?,
+            };
             paint.set_shader(shader);
         }
         Fill::Conic(gradient) => {
-            let (colors, positions) = gradient_colors(&gradient.stops);
+            let (colors, positions) = gradient_colors(&gradient.stops, gradient.repeat);
             let spec = Gradient::new(
-                GradientColors::new(&colors, Some(&positions), TileMode::Clamp, None),
-                Interpolation::default(),
+                GradientColors::new(&colors, Some(&positions), tile_mode(gradient.repeat), None),
+                css_interpolation(),
             );
             // Sweep angles are degrees clockwise from 3 o'clock; CSS is radians from 12 o'clock.
             let start = (gradient.start_angle - FRAC_PI_2).to_degrees();
-            let shader = shaders::sweep_gradient(sk_point(gradient.center), (start, start + 360.0), &spec, None)?;
+            // Skia's sweep clamps past its own angles, so `conic_rotation` turns a full sweep to `from`.
+            let (first, last) = gradient.repeat.unwrap_or((0.0, 1.0));
+            let rotation = conic_rotation(gradient.center.x, gradient.center.y, start + first * 360.0);
+            let sweep = (0.0, (last - first) * 360.0);
+            let shader = shaders::sweep_gradient(sk_point(gradient.center), sweep, &spec, Some(&rotation))?;
             paint.set_shader(shader);
         }
     }
     Some(paint)
+}
+
+/// The local matrix of a sweep gradient whose zero sits at `origin` degrees about (`cx`, `cy`). Skia's
+/// sweep clamps past its own angles, so the sweep always runs a full turn from zero and this turns it.
+pub(crate) fn conic_rotation(cx: f32, cy: f32, origin: f32) -> SkMatrix {
+    let (s, c) = origin.to_radians().sin_cos();
+    SkMatrix::new_all(c, -s, cx - c * cx + s * cy, s, c, cy - s * cx - c * cy, 0.0, 0.0, 1.0)
 }
 
 fn last_stop(stops: &[scene::GradientStop]) -> Option<scene::Rgba> {
@@ -676,9 +1080,16 @@ fn last_stop(stops: &[scene::GradientStop]) -> Option<scene::Rgba> {
     stops.last().map(|stop| stop.color)
 }
 
-fn gradient_colors(stops: &[scene::GradientStop]) -> (Vec<Color4f>, Vec<f32>) {
-    let mut colors: Vec<Color4f> = stops.iter().map(|stop| Color4f::from(rgba_color(stop.color))).collect();
-    let mut positions: Vec<f32> = stops.iter().map(|stop| stop.offset.clamp(0.0, 1.0)).collect();
+pub(crate) fn gradient_colors(stops: &[scene::GradientStop], repeat: Option<(f32, f32)>) -> (Vec<Color4f>, Vec<f32>) {
+    let placed: Vec<(f32, scene::Rgba)> = match repeat {
+        // The span between the end stops becomes the unit range that the tile mode repeats.
+        Some((first, last)) => {
+            stops.iter().map(|stop| (((stop.offset - first) / (last - first)).clamp(0.0, 1.0), stop.color)).collect()
+        }
+        None => visible_stops(stops),
+    };
+    let mut colors: Vec<Color4f> = placed.iter().map(|(_, color)| Color4f::from(rgba_color(*color))).collect();
+    let mut positions: Vec<f32> = placed.iter().map(|(offset, _)| *offset).collect();
     if colors.is_empty() {
         colors.push(Color4f::from(Color::TRANSPARENT));
         positions.push(0.0);
@@ -695,7 +1106,216 @@ fn gradient_colors(stops: &[scene::GradientStop]) -> (Vec<Color4f>, Vec<f32>) {
     (colors, positions)
 }
 
-fn clip_rrect(canvas: &Canvas, rect: SceneRect, radii: scene::Radii) {
+/// The stops of a gradient that does not repeat, inside [0, 1]. CSS draws the colors at the ends by
+/// interpolating the stops around them, so stops outside the range still shape the visible colors.
+fn visible_stops(stops: &[scene::GradientStop]) -> Vec<(f32, scene::Rgba)> {
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(stops.len() + 2);
+    if first.offset < 0.0 {
+        out.push((0.0, color_at(stops, 0.0)));
+    }
+    out.extend(stops.iter().filter(|stop| (0.0..=1.0).contains(&stop.offset)).map(|stop| (stop.offset, stop.color)));
+    if last.offset > 1.0 && out.last().is_none_or(|&(offset, _)| offset < 1.0) {
+        out.push((1.0, color_at(stops, 1.0)));
+    }
+    out
+}
+
+/// The color at `t` of a gradient whose stops are sorted: the segment's colors interpolated
+/// premultiplied, as CSS does, and the end stops' colors beyond the ends.
+fn color_at(stops: &[scene::GradientStop], t: f32) -> scene::Rgba {
+    match stops.iter().rposition(|stop| stop.offset <= t) {
+        None => stops[0].color,
+        Some(i) if i + 1 == stops.len() => stops[i].color,
+        Some(i) => {
+            let (a, b) = (stops[i], stops[i + 1]);
+            let f = (t - a.offset) / (b.offset - a.offset);
+            let (ca, cb) = (a.color, b.color);
+            let (aa, ab) = (f32::from(ca.a) / 255.0, f32::from(cb.a) / 255.0);
+            let alpha = aa + (ab - aa) * f;
+            let channel = |x: u8, y: u8| {
+                let (px, py) = (f32::from(x) * aa, f32::from(y) * ab);
+                px + (py - px) * f
+            };
+            if alpha <= 0.0 {
+                return scene::Rgba::TRANSPARENT;
+            }
+            let unpremultiply = |p: f32| (p / alpha).round().clamp(0.0, 255.0) as u8;
+            scene::Rgba::new(
+                unpremultiply(channel(ca.r, cb.r)),
+                unpremultiply(channel(ca.g, cb.g)),
+                unpremultiply(channel(ca.b, cb.b)),
+                (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+            )
+        }
+    }
+}
+
+fn tile_mode(repeat: Option<(f32, f32)>) -> TileMode {
+    if repeat.is_some() { TileMode::Repeat } else { TileMode::Clamp }
+}
+
+/// The point `t` of the way from `from` to `to`.
+fn along(from: scene::Point, to: scene::Point, t: f32) -> scene::Point {
+    scene::Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
+}
+
+/// Where the `RestoreLayer` that closes a shader layer starts in `items` (the layer's own items come before it).
+fn layer_end(items: &[DisplayItem]) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            DisplayItem::Save
+            | DisplayItem::SaveLayerAlpha { .. }
+            | DisplayItem::SaveLayerFilter { .. }
+            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::BackdropFilter { .. }
+            | DisplayItem::SaveLayerShader { .. } => depth += 1,
+            DisplayItem::Restore => depth = depth.checked_sub(1)?,
+            DisplayItem::RestoreLayer => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Draws a shader's frame over its box and overflow at the origin of the current space, as the picture's
+/// pixels are premultiplied.
+fn draw_frame(canvas: &Canvas, frame: &Picture, item: &scene::ShaderItem) -> Result<(), RenderError> {
+    let info = ImageInfo::new((frame.width as i32, frame.height as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+    let image = images::raster_from_data(&info, Data::new_copy(&frame.pixels), frame.width as usize * 4)
+        .ok_or_else(|| RenderError::shader("the GPU's frame does not wrap as an image"))?;
+    let overflow = item.overflow * item.scale;
+    let dst = sk_rect(SceneRect::new(
+        -overflow,
+        -overflow,
+        (item.size.width + 2.0 * item.overflow) * item.scale,
+        (item.size.height + 2.0 * item.overflow) * item.scale,
+    ));
+    canvas.draw_image_rect_with_sampling_options(
+        &image,
+        None,
+        dst,
+        SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+        &SkPaint::default(),
+    );
+    Ok(())
+}
+
+/// The image filter that applies `filters` in order, each to the result of the one before; `None`
+/// when they change nothing. Blurs take `tile` at their edges (`None`: transparent, Skia's default).
+fn filter_chain(filters: &[LayerFilter], tile: Option<TileMode>) -> Option<skia_safe::ImageFilter> {
+    let mut image: Option<skia_safe::ImageFilter> = None;
+    for filter in filters {
+        image = match *filter {
+            LayerFilter::Blur { sigma } if sigma > 0.01 => image_filters::blur((sigma, sigma), tile, image, None),
+            LayerFilter::Blur { .. } => image,
+            LayerFilter::DropShadow { offset_x, offset_y, sigma, color } => image_filters::drop_shadow(
+                Vector::new(offset_x, offset_y),
+                (sigma, sigma),
+                Color4f::from(rgba_color(color)),
+                None,
+                image,
+                None,
+            ),
+            LayerFilter::ColorMatrix(matrix) => {
+                image_filters::color_filter(color_filters::matrix_row_major(&matrix, None), image, None)
+            }
+        };
+    }
+    image
+}
+
+/// Opens a layer initialised with the filtered backdrop, composited at `alpha`. The blur takes
+/// clamped edges, so the edges of the backdrop do not darken. Without a filter the layer stays
+/// transparent and changes nothing.
+fn draw_backdrop(canvas: &Canvas, filters: &[LayerFilter], alpha: f32) {
+    let filter = filter_chain(filters, Some(TileMode::Clamp));
+    let mut paint = SkPaint::default();
+    paint.set_alpha_f(alpha.clamp(0.0, 1.0));
+    let mut rec = SaveLayerRec::default().paint(&paint).backdrop_tile_mode(TileMode::Clamp);
+    if let Some(filter) = &filter {
+        rec = rec.backdrop(filter);
+    }
+    canvas.save_layer(&rec);
+}
+
+fn shape_path(shape: &scene::ClipShape) -> skia_safe::Path {
+    let fill_type = if shape.even_odd { PathFillType::EvenOdd } else { PathFillType::Winding };
+    let mut builder = PathBuilder::new_with_fill_type(fill_type);
+    for segment in &shape.segments {
+        match *segment {
+            scene::ClipSegment::Move(p) => {
+                builder.move_to(sk_point(p));
+            }
+            scene::ClipSegment::Line(p) => {
+                builder.line_to(sk_point(p));
+            }
+            scene::ClipSegment::Cubic([a, b, c]) => {
+                builder.cubic_to(sk_point(a), sk_point(b), sk_point(c));
+            }
+            scene::ClipSegment::Close => {
+                builder.close();
+            }
+        }
+    }
+    builder.detach()
+}
+
+/// The `plus-darker` blend of Compositing 2 on premultiplied colors: alpha min(1, as + ab) and color
+/// max(0, min(1, as + ab) - ((as - cs) + (ab - cb))). For opaque colors that is max(0, Cs + Cb - 1).
+const PLUS_DARKER_SKSL: &str = "half4 main(half4 src, half4 dst) {
+    half alpha = min(src.a + dst.a, 1.0);
+    return half4(max(half3(0.0), alpha - ((src.a - src.rgb) + (dst.a - dst.rgb))), alpha);
+}";
+
+/// CSS gradients interpolate premultiplied (css-images-3); Skia's default interpolates straight colors.
+fn css_interpolation() -> Interpolation {
+    Interpolation { in_premul: InPremul::Yes, ..Default::default() }
+}
+
+fn plus_darker_blender() -> Blender {
+    // The SkSL is fixed and valid for every Skia build, so a failure here is a broken build.
+    let effect = RuntimeEffect::make_for_blender(PLUS_DARKER_SKSL, None).expect("the plus-darker blender compiles");
+    let no_children: Option<&[ChildPtr]> = None;
+    effect.make_blender(Data::new_empty(), no_children).expect("the plus-darker blender is made")
+}
+
+fn sk_blend(blend: LayerBlend) -> BlendMode {
+    match blend {
+        LayerBlend::DestinationIn => BlendMode::DstIn,
+        LayerBlend::Css(mode) => match mode {
+            nsh_core::BlendMode::Normal => BlendMode::SrcOver,
+            nsh_core::BlendMode::Multiply => BlendMode::Multiply,
+            nsh_core::BlendMode::Screen => BlendMode::Screen,
+            nsh_core::BlendMode::Overlay => BlendMode::Overlay,
+            nsh_core::BlendMode::Darken => BlendMode::Darken,
+            nsh_core::BlendMode::Lighten => BlendMode::Lighten,
+            nsh_core::BlendMode::ColorDodge => BlendMode::ColorDodge,
+            nsh_core::BlendMode::ColorBurn => BlendMode::ColorBurn,
+            nsh_core::BlendMode::HardLight => BlendMode::HardLight,
+            nsh_core::BlendMode::SoftLight => BlendMode::SoftLight,
+            nsh_core::BlendMode::Difference => BlendMode::Difference,
+            nsh_core::BlendMode::Exclusion => BlendMode::Exclusion,
+            nsh_core::BlendMode::Hue => BlendMode::Hue,
+            nsh_core::BlendMode::Saturation => BlendMode::Saturation,
+            nsh_core::BlendMode::Color => BlendMode::Color,
+            nsh_core::BlendMode::Luminosity => BlendMode::Luminosity,
+            nsh_core::BlendMode::PlusLighter => BlendMode::Plus,
+            // Drawn with the plus-darker blender in the layer paint instead (see `plus_darker_blender`).
+            nsh_core::BlendMode::PlusDarker => BlendMode::SrcOver,
+        },
+    }
+}
+
+pub(crate) fn clip_rrect(canvas: &Canvas, rect: SceneRect, radii: scene::Radii) {
     if radii.is_zero() {
         canvas.clip_rect(sk_rect(rect), ClipOp::Intersect, true);
     } else {
@@ -740,22 +1360,6 @@ fn rgba_color(color: scene::Rgba) -> Color {
 
 fn mask_pad(sigma: f32) -> f32 {
     (sigma * 3.0).ceil() + 1.0
-}
-
-/// Where a no-wrap paragraph starts in its item box: 0 start, 0.5 center, 1 end.
-fn align_fraction(align: TextAlign, rtl: bool) -> f32 {
-    match align {
-        TextAlign::Left => 0.0,
-        TextAlign::Center => 0.5,
-        TextAlign::Right => 1.0,
-        TextAlign::Auto | TextAlign::Justify => {
-            if rtl {
-                1.0
-            } else {
-                0.0
-            }
-        }
-    }
 }
 
 /// SkParagraph has no span backgrounds; the core hands each run its nested text's background and

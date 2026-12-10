@@ -35,13 +35,15 @@
 
 use std::sync::Arc;
 
+use nsh_core::canvas as cv;
+use nsh_core::shader::{Shader, ShaderRole};
 use nsh_core::{
-    AttributedText, Color, DecorationStyle, EllipsizeMode, FontSmoothing, ResolvedTextStyle, TextAlign, TextDecoration,
-    TextLayout, TextShadow, TextTransform,
+    AttributedText, BlendMode, Color, DecorationStyle, EllipsizeMode, FontSmoothing, ResolvedTextStyle, TextAlign,
+    TextDecoration, TextLayout, TextShadow, TextTransform,
 };
 
 /// The version byte of the canonical hash encoding; bump it when the encoding changes.
-const HASH_VERSION: u32 = 2;
+const HASH_VERSION: u32 = 10;
 
 /// A straight (non-premultiplied) 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -308,6 +310,9 @@ pub struct LinearGradient {
     pub end: Point,
     /// At least two stops, by increasing offset.
     pub stops: Vec<GradientStop>,
+    /// The offsets of the first and last stop of a repeating gradient: the painter repeats the stops
+    /// between them along the line. `None` when it does not repeat.
+    pub repeat: Option<(f32, f32)>,
 }
 
 /// A radial gradient: an ellipse of `radius_x` × `radius_y` around `center`.
@@ -321,6 +326,9 @@ pub struct RadialGradient {
     pub radius_y: f32,
     /// At least two stops, by increasing offset.
     pub stops: Vec<GradientStop>,
+    /// The first and last stop offsets of a repeating gradient, in units of `radius_x`; `None` when it
+    /// does not repeat.
+    pub repeat: Option<(f32, f32)>,
 }
 
 /// A conic gradient around `center`, starting at `start_angle` radians clockwise from up.
@@ -332,6 +340,9 @@ pub struct ConicGradient {
     pub start_angle: f32,
     /// At least two stops, by increasing offset (a fraction of a full turn).
     pub stops: Vec<GradientStop>,
+    /// The first and last stop offsets (fractions of a turn) of a repeating gradient; `None` when it
+    /// does not repeat.
+    pub repeat: Option<(f32, f32)>,
 }
 
 /// What fills a shape.
@@ -484,6 +495,8 @@ pub struct TextItem {
     pub color: Option<Rgba>,
     /// Alpha multiplied into every run (and its shadow).
     pub opacity: f32,
+    /// Centers the block vertically in the item's height (a single input line). A layout places its own lines.
+    pub center_y: bool,
 }
 
 impl std::fmt::Debug for TextItem {
@@ -496,6 +509,30 @@ impl std::fmt::Debug for TextItem {
             .field("color", &self.color)
             .field("opacity", &self.opacity)
             .finish_non_exhaustive()
+    }
+}
+
+/// RGBA8 pixels a painter draws in place of loading [`ImageItem::key`]. Equal keys must mean equal pixels: the
+/// frame hash reads the key, the size, the alpha type and whether pixels are set, but not the bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pixels {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// `width * height * 4` bytes, row by row. Shared, so a decoded frame is not copied to draw it.
+    pub rgba: Arc<Vec<u8>>,
+    /// Whether the bytes are premultiplied by alpha (a GPU view's frame); straight otherwise.
+    pub premultiplied: bool,
+}
+
+impl std::fmt::Debug for Pixels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pixels")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("rgba", &format_args!("{} bytes", self.rgba.len()))
+            .finish()
     }
 }
 
@@ -525,6 +562,8 @@ pub struct ImageItem {
     pub tint: Option<Rgba>,
     /// A blur radius (Gaussian sigma) applied to the image.
     pub blur: f32,
+    /// Pixels the painter draws instead of loading [`Self::key`]; the key names them (see [`Pixels`]).
+    pub pixels: Option<Arc<Pixels>>,
 }
 
 impl std::fmt::Debug for ImageItem {
@@ -541,8 +580,118 @@ impl std::fmt::Debug for ImageItem {
             .field("opacity", &self.opacity)
             .field("tint", &self.tint)
             .field("blur", &self.blur)
+            .field("pixels", &self.pixels)
             .finish()
     }
+}
+
+/// One filter of a layer, in device pixels (the CSS filter functions the display list can express).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LayerFilter {
+    /// A Gaussian blur with standard deviation `sigma`.
+    Blur {
+        /// Standard deviation.
+        sigma: f32,
+    },
+    /// A shadow of the layer's content (CSS `drop-shadow`), its blur a standard deviation of `sigma`.
+    DropShadow {
+        /// Horizontal offset.
+        offset_x: f32,
+        /// Vertical offset.
+        offset_y: f32,
+        /// Standard deviation of the shadow's blur.
+        sigma: f32,
+        /// Color.
+        color: Rgba,
+    },
+    /// A 4×5 color matrix, row major, applied to unpremultiplied colors in 0..1 (the fifth column is
+    /// the offsets).
+    ColorMatrix([f32; 20]),
+}
+
+/// How a layer is composited onto what is below it when it is restored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerBlend {
+    /// A CSS blend mode (`mix-blend-mode`).
+    Css(BlendMode),
+    /// Keeps what is below only where the layer is opaque: a mask.
+    DestinationIn,
+}
+
+/// One segment of a path in device pixels; the same segments as `nsh_core::shape::Segment`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClipSegment {
+    /// Starts a contour at a point.
+    Move(Point),
+    /// A straight line to a point.
+    Line(Point),
+    /// A cubic Bézier: two control points, then the end point.
+    Cubic([Point; 3]),
+    /// Closes the contour.
+    Close,
+}
+
+/// A path of segments in device pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipShape {
+    /// The segments, in order.
+    pub segments: Vec<ClipSegment>,
+    /// Fills by the even-odd rule instead of the nonzero one.
+    pub even_odd: bool,
+    /// Antialiases the clip's edge.
+    pub anti_alias: bool,
+}
+
+/// The value of one animated slot of a canvas, resolved when the list is built.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CanvasValue {
+    /// A number.
+    Number(f32),
+    /// A color.
+    Color(Rgba),
+}
+
+/// A canvas ready to paint: its recorded drawing and the values of its animated slots.
+#[derive(Clone, Debug)]
+pub struct CanvasItem {
+    /// The canvas's box in device pixels; the drawing is clipped to it.
+    pub size: Size,
+    /// Device pixels per point: the drawing's coordinates are in points.
+    pub pixel_ratio: f32,
+    /// The drawing, with the view paints already resolved by the core.
+    pub drawing: Arc<cv::Drawing>,
+    /// The values of the drawing's slots, by index ([`cv::Drawing::slots`]).
+    pub slots: Vec<CanvasValue>,
+    /// Whether the surface is right to left: `start` and `end` align text to the other side.
+    pub rtl: bool,
+}
+
+/// A shader a painter draws: the program and its uniform words, the box, the clock and what the
+/// layer gives at this frame. Lengths are in points; the painter scales them by `scale`.
+#[derive(Clone, Debug)]
+pub struct ShaderItem {
+    /// The program.
+    pub shader: Shader,
+    /// The uniform words (`struct Uniforms`), with the animated slots' values written in.
+    pub words: Arc<[u32]>,
+    /// The box's size in points.
+    pub size: Size,
+    /// Device pixels per point.
+    pub scale: f32,
+    /// `nsh.time`: seconds the clock has run (stopped while paused).
+    pub time_s: f32,
+    /// `nsh.progress`: a transition's elapsed share, or the layer's own (an animated value may move it).
+    pub progress: f32,
+    /// How far beyond the box the program draws and its pictures reach, in points.
+    pub overflow: f32,
+    /// The share of the device pixels per point the frame is rendered at (a fill's `renderScale`).
+    pub render_scale: f32,
+    /// What it draws.
+    pub role: ShaderRole,
+    /// A transition's picture before the change: the children as they were, or the whole screen.
+    pub from: Option<Arc<DisplayList>>,
+    /// The colour a picture of this program starts from: transparent, or the scene's background for a screen layer.
+    pub clear: Rgba,
 }
 
 /// One painter instruction. Coordinates are device pixels in the current space.
@@ -575,10 +724,10 @@ pub enum DisplayItem {
         /// Layer opacity.
         alpha: f32,
     },
-    /// Push a layer whose contents are blurred by a Gaussian of `sigma`; pair with `Restore`.
-    SaveLayerBlur {
-        /// Standard deviation in device pixels.
-        sigma: f32,
+    /// Push a layer whose contents are filtered by `filters`, in order; pair with `Restore`.
+    SaveLayerFilter {
+        /// The filters, the first applied first.
+        filters: Vec<LayerFilter>,
     },
     /// Fill a rectangle.
     FillRect {
@@ -611,6 +760,57 @@ pub enum DisplayItem {
     Text(TextItem),
     /// Draw an image.
     Image(ImageItem),
+    /// Push a layer composited with `blend` at `alpha` (0..=1); pair with `Restore`.
+    SaveLayerBlend {
+        /// Layer opacity.
+        alpha: f32,
+        /// How the layer is composited when restored.
+        blend: LayerBlend,
+    },
+    /// Pushes a layer initialised with what is painted behind it, filtered by `filters` (CSS
+    /// `backdrop-filter`), and composited at `alpha`; pair with `Restore`. The enclosing items clip it.
+    BackdropFilter {
+        /// The filters, the first applied first.
+        filters: Vec<LayerFilter>,
+        /// Opacity of the filtered backdrop over the unfiltered one.
+        alpha: f32,
+    },
+    /// Intersects the clip with a path (CSS `clip-path`); the enclosing `Restore` ends it.
+    ClipPath {
+        /// The path.
+        shape: ClipShape,
+    },
+    /// Fills a path.
+    FillPath {
+        /// The path.
+        shape: ClipShape,
+        /// Its fill.
+        paint: Paint,
+    },
+    /// Draw a canvas's recorded drawing, clipped to its box.
+    Canvas(CanvasItem),
+    /// Draw a fill's shader over the box at the origin of the current space, clipped to its rounded
+    /// corners.
+    ShaderFill {
+        /// The program and its clock.
+        item: ShaderItem,
+        /// The box's corner radii in device pixels.
+        radii: Radii,
+    },
+    /// The pixels behind a fill or an effect, taken before its own box draws (what its program reads as
+    /// `sample_backdrop`). The painter keeps the picture until the fill or layer it belongs to draws.
+    ShaderBackdrop {
+        /// The program whose box the picture is of.
+        item: ShaderItem,
+    },
+    /// Push a layer for a shader's input: the items up to the matching `RestoreLayer` draw into it,
+    /// and the shader's frame replaces what they drew. Pair with `RestoreLayer`.
+    SaveLayerShader {
+        /// The program; its box is the layer's, and its overflow beyond it.
+        item: ShaderItem,
+    },
+    /// Ends a `SaveLayerShader` layer.
+    RestoreLayer,
 }
 
 /// One frame's worth of drawing.
@@ -620,12 +820,25 @@ pub struct DisplayList {
     pixel_ratio: f32,
     background: Rgba,
     items: Vec<DisplayItem>,
+    fonts: u32,
 }
 
 impl DisplayList {
     /// An empty list for a surface of `size` device pixels.
     pub fn new(size: Size, pixel_ratio: f32, background: Rgba) -> Self {
-        Self { size, pixel_ratio, background, items: Vec::new() }
+        Self { size, pixel_ratio, background, items: Vec::new(), fonts: 0 }
+    }
+
+    /// The font registry version the list's text is laid out and painted with: the number of fonts
+    /// registered when it was built. Zero means the bundled faces only.
+    pub fn fonts(&self) -> u32 {
+        self.fonts
+    }
+
+    /// Records the font registry version the list was built with; it is part of the hash, so a
+    /// registration repaints the frames whose text or SVG text can use it.
+    pub fn set_fonts(&mut self, version: u32) {
+        self.fonts = version;
     }
 
     /// The surface size in device pixels.
@@ -651,6 +864,33 @@ impl DisplayList {
     /// The items, in paint order.
     pub fn items(&self) -> &[DisplayItem] {
         &self.items
+    }
+
+    /// The items, mutable: a caller may fill in an image's [`ImageItem::pixels`] before the list is painted.
+    pub fn items_mut(&mut self) -> &mut [DisplayItem] {
+        &mut self.items
+    }
+
+    /// Visits every item in paint order, the items of the shader pictures nested in them included (a transition's
+    /// `from` and the lists nested in it), so a pass over the pictures a list draws sees each one.
+    pub fn visit(&self, f: &mut impl FnMut(&DisplayItem)) {
+        for item in &self.items {
+            f(item);
+            if let Some(from) = shader_from(item) {
+                from.visit(f);
+            }
+        }
+    }
+
+    /// The mutable [`DisplayList::visit`]. A nested picture is copied on write (`Arc::make_mut`) only when it is shared,
+    /// so the list that recorded it never sees the changes.
+    pub fn visit_mut(&mut self, f: &mut impl FnMut(&mut DisplayItem)) {
+        for item in &mut self.items {
+            f(item);
+            if let Some(from) = shader_from_mut(item) {
+                Arc::make_mut(from).visit_mut(f);
+            }
+        }
     }
 
     /// Append an item.
@@ -682,6 +922,7 @@ impl DisplayList {
         for item in &self.items {
             hash_item(&mut h, item);
         }
+        h.u32(self.fonts);
         *h.0.finalize().as_bytes()
     }
 }
@@ -695,6 +936,10 @@ impl HashWriter {
     }
 
     fn u32(&mut self, v: u32) {
+        self.0.update(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, v: u64) {
         self.0.update(&v.to_le_bytes());
     }
 
@@ -776,9 +1021,9 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
             h.u8(7);
             h.f32(*alpha);
         }
-        DisplayItem::SaveLayerBlur { sigma } => {
+        DisplayItem::SaveLayerFilter { filters } => {
             h.u8(8);
-            h.f32(*sigma);
+            hash_filters(h, filters);
         }
         DisplayItem::FillRect { rect, paint } => {
             h.u8(9);
@@ -831,6 +1076,7 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
                 None => h.bool(false),
             }
             h.f32(text.opacity);
+            h.bool(text.center_y);
             hash_attributed(h, &text.text);
         }
         DisplayItem::Image(image) => {
@@ -863,7 +1109,446 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
                 None => h.bool(false),
             }
             h.f32(image.blur);
+            match &image.pixels {
+                Some(pixels) => {
+                    h.bool(true);
+                    h.u32(pixels.width);
+                    h.u32(pixels.height);
+                    h.bool(pixels.premultiplied);
+                }
+                None => h.bool(false),
+            }
         }
+        DisplayItem::SaveLayerBlend { alpha, blend } => {
+            h.u8(15);
+            h.f32(*alpha);
+            hash_blend(h, *blend);
+        }
+        DisplayItem::BackdropFilter { filters, alpha } => {
+            h.u8(16);
+            hash_filters(h, filters);
+            h.f32(*alpha);
+        }
+        DisplayItem::ClipPath { shape } => {
+            h.u8(17);
+            hash_clip_shape(h, shape);
+        }
+        DisplayItem::FillPath { shape, paint } => {
+            h.u8(18);
+            hash_clip_shape(h, shape);
+            hash_paint(h, paint);
+        }
+        DisplayItem::ShaderFill { item, radii } => {
+            h.u8(20);
+            hash_shader(h, item);
+            h.radii(*radii);
+        }
+        DisplayItem::SaveLayerShader { item } => {
+            h.u8(21);
+            hash_shader(h, item);
+        }
+        DisplayItem::RestoreLayer => h.u8(22),
+        DisplayItem::ShaderBackdrop { item } => {
+            h.u8(23);
+            hash_shader(h, item);
+        }
+        DisplayItem::Canvas(canvas) => {
+            h.u8(19);
+            h.bool(canvas.rtl);
+            h.size(canvas.size);
+            h.f32(canvas.pixel_ratio);
+            hash_drawing(h, &canvas.drawing);
+            h.u32(canvas.slots.len() as u32);
+            for value in &canvas.slots {
+                match *value {
+                    CanvasValue::Number(number) => {
+                        h.u8(0);
+                        h.f32(number);
+                    }
+                    CanvasValue::Color(color) => {
+                        h.u8(1);
+                        h.rgba(color);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The picture a shader item of `item` reads before the change, if it has one.
+fn shader_from(item: &DisplayItem) -> Option<&Arc<DisplayList>> {
+    match item {
+        DisplayItem::ShaderFill { item, .. }
+        | DisplayItem::SaveLayerShader { item }
+        | DisplayItem::ShaderBackdrop { item } => item.from.as_ref(),
+        _ => None,
+    }
+}
+
+/// The mutable [`shader_from`].
+fn shader_from_mut(item: &mut DisplayItem) -> Option<&mut Arc<DisplayList>> {
+    match item {
+        DisplayItem::ShaderFill { item, .. }
+        | DisplayItem::SaveLayerShader { item }
+        | DisplayItem::ShaderBackdrop { item } => item.from.as_mut(),
+        _ => None,
+    }
+}
+
+/// What a shader frame draws with. The clock is hashed only by a program that reads `nsh.time`, so the
+/// held frames of a still program repeat.
+fn hash_shader(h: &mut HashWriter, item: &ShaderItem) {
+    h.u64(item.shader.hash());
+    h.u32(item.words.len() as u32);
+    for word in item.words.iter() {
+        h.u32(*word);
+    }
+    h.size(item.size);
+    h.rgba(item.clear);
+    h.f32(item.scale);
+    let animated = item.shader.animated();
+    h.bool(animated);
+    if animated {
+        h.f32(item.time_s);
+    }
+    h.f32(item.progress);
+    h.f32(item.overflow);
+    h.f32(item.render_scale);
+    h.u8(match item.role {
+        ShaderRole::Fill => 0,
+        ShaderRole::Effect => 1,
+        ShaderRole::Transition => 2,
+        ShaderRole::Screen => 3,
+        ShaderRole::ScreenTransition => 4,
+        // A role nsh-core adds later hashes as this one until it gets a tag here.
+        _ => 0xff,
+    });
+    match &item.from {
+        Some(from) => {
+            h.bool(true);
+            h.bytes(&from.hash());
+        }
+        None => h.bool(false),
+    }
+}
+
+/// Hashes what a canvas draws. Its `view_paints` and `nodes` are left out: the core resolves the
+/// first before it mounts a drawing, and the painter never reads the second.
+fn hash_drawing(h: &mut HashWriter, drawing: &cv::Drawing) {
+    h.u32(drawing.ops.len() as u32);
+    for op in &drawing.ops {
+        hash_canvas_op(h, op);
+    }
+}
+
+/// Hashes one canvas operation with every argument. The matches have no catch-all arm, so a new
+/// operation fails to build until it is hashed here.
+fn hash_canvas_op(h: &mut HashWriter, op: &cv::CanvasOp) {
+    use cv::CanvasOp as Op;
+    match op {
+        Op::Save => h.u8(1),
+        Op::Restore => h.u8(2),
+        Op::Translate(x, y) => {
+            h.u8(3);
+            hash_nums(h, &[*x, *y]);
+        }
+        Op::Scale(x, y) => {
+            h.u8(4);
+            hash_nums(h, &[*x, *y]);
+        }
+        Op::Rotate(angle) => {
+            h.u8(5);
+            hash_num(h, *angle);
+        }
+        Op::Transform(matrix) => {
+            h.u8(6);
+            hash_nums(h, matrix);
+        }
+        Op::SetTransform(matrix) => {
+            h.u8(7);
+            hash_nums(h, matrix);
+        }
+        Op::BeginPath => h.u8(8),
+        Op::Path(path) => {
+            h.u8(9);
+            hash_path_op(h, path);
+        }
+        Op::Fill(path, rule) => {
+            h.u8(10);
+            hash_opt_path(h, path);
+            h.u8(*rule as u8);
+        }
+        Op::Stroke(path) => {
+            h.u8(11);
+            hash_opt_path(h, path);
+        }
+        Op::Clip(path, rule) => {
+            h.u8(12);
+            hash_opt_path(h, path);
+            h.u8(*rule as u8);
+        }
+        Op::FillRect(rect) => {
+            h.u8(13);
+            hash_nums(h, rect);
+        }
+        Op::StrokeRect(rect) => {
+            h.u8(14);
+            hash_nums(h, rect);
+        }
+        Op::ClearRect(rect) => {
+            h.u8(15);
+            hash_nums(h, rect);
+        }
+        Op::FillStyle(paint) => {
+            h.u8(16);
+            hash_canvas_paint(h, paint);
+        }
+        Op::StrokeStyle(paint) => {
+            h.u8(17);
+            hash_canvas_paint(h, paint);
+        }
+        Op::LineWidth(width) => {
+            h.u8(18);
+            hash_num(h, *width);
+        }
+        Op::LineCap(cap) => {
+            h.u8(19);
+            h.u8(*cap as u8);
+        }
+        Op::LineJoin(join) => {
+            h.u8(20);
+            h.u8(*join as u8);
+        }
+        Op::MiterLimit(limit) => {
+            h.u8(21);
+            h.f32(*limit);
+        }
+        Op::LineDash(segments) => {
+            h.u8(22);
+            h.u32(segments.len() as u32);
+            for segment in segments.iter() {
+                h.f32(segment.0);
+            }
+        }
+        Op::LineDashOffset(offset) => {
+            h.u8(23);
+            hash_num(h, *offset);
+        }
+        Op::GlobalAlpha(alpha) => {
+            h.u8(24);
+            hash_num(h, *alpha);
+        }
+        Op::Composite(composite) => {
+            h.u8(25);
+            h.u8(*composite as u8);
+        }
+        Op::ShadowColor(color) => {
+            h.u8(26);
+            h.u32(color.0);
+        }
+        Op::ShadowBlur(blur) => {
+            h.u8(27);
+            h.f32(blur.0);
+        }
+        Op::ShadowOffset(offset) => {
+            h.u8(28);
+            h.f32(offset.x.0);
+            h.f32(offset.y.0);
+        }
+        Op::Font(font) => {
+            h.u8(29);
+            hash_canvas_font(h, font);
+        }
+        Op::FontVariantNumeric(numeric) => {
+            h.u8(30);
+            h.u8(numeric.0);
+        }
+        Op::TextAlign(align) => {
+            h.u8(31);
+            h.u8(*align as u8);
+        }
+        Op::TextBaseline(baseline) => {
+            h.u8(32);
+            h.u8(*baseline as u8);
+        }
+        Op::FillText { text, x, y, max_width } => {
+            h.u8(33);
+            hash_text(h, text, *x, *y, *max_width);
+        }
+        Op::StrokeText { text, x, y, max_width } => {
+            h.u8(34);
+            hash_text(h, text, *x, *y, *max_width);
+        }
+        Op::DrawImage { image, source, dest } => {
+            h.u8(35);
+            h.str(&image.uri);
+            match source {
+                Some(source) => {
+                    h.bool(true);
+                    h.f32(source.origin.x.0);
+                    h.f32(source.origin.y.0);
+                    h.f32(source.size.width.0);
+                    h.f32(source.size.height.0);
+                }
+                None => h.bool(false),
+            }
+            hash_nums(h, dest);
+        }
+    }
+}
+
+fn hash_num(h: &mut HashWriter, num: cv::Num) {
+    match num {
+        cv::Num::Const(value) => {
+            h.u8(0);
+            h.f32(value);
+        }
+        cv::Num::Slot(slot) => {
+            h.u8(1);
+            h.u32(u32::from(slot));
+        }
+    }
+}
+
+fn hash_nums(h: &mut HashWriter, nums: &[cv::Num]) {
+    for num in nums {
+        hash_num(h, *num);
+    }
+}
+
+fn hash_text(h: &mut HashWriter, text: &str, x: cv::Num, y: cv::Num, max_width: Option<nsh_core::geometry::Points>) {
+    h.str(text);
+    hash_num(h, x);
+    hash_num(h, y);
+    match max_width {
+        Some(width) => {
+            h.bool(true);
+            h.f32(width.0);
+        }
+        None => h.bool(false),
+    }
+}
+
+fn hash_canvas_font(h: &mut HashWriter, font: &cv::CanvasFont) {
+    h.f32(font.size.0);
+    h.u32(u32::from(font.weight));
+    h.bool(font.italic);
+    match &font.family {
+        Some(family) => {
+            h.bool(true);
+            h.str(family);
+        }
+        None => h.bool(false),
+    }
+    h.u8(font.variant.0);
+}
+
+fn hash_opt_path(h: &mut HashWriter, path: &Option<cv::Path>) {
+    match path {
+        Some(path) => {
+            h.bool(true);
+            h.u32(path.len() as u32);
+            for op in path.iter() {
+                hash_path_op(h, op);
+            }
+        }
+        None => h.bool(false),
+    }
+}
+
+/// Hashes one path operation; the same match shape as [`hash_canvas_op`].
+fn hash_path_op(h: &mut HashWriter, op: &cv::PathOp) {
+    match op {
+        cv::PathOp::MoveTo(x, y) => {
+            h.u8(1);
+            hash_nums(h, &[*x, *y]);
+        }
+        cv::PathOp::LineTo(x, y) => {
+            h.u8(2);
+            hash_nums(h, &[*x, *y]);
+        }
+        cv::PathOp::QuadTo(values) => {
+            h.u8(3);
+            hash_nums(h, values);
+        }
+        cv::PathOp::CubicTo(values) => {
+            h.u8(4);
+            hash_nums(h, values);
+        }
+        cv::PathOp::Arc { x, y, radius, start, end, ccw } => {
+            h.u8(5);
+            hash_nums(h, &[*x, *y, *radius, *start, *end]);
+            h.bool(*ccw);
+        }
+        cv::PathOp::ArcTo(values) => {
+            h.u8(6);
+            hash_nums(h, values);
+        }
+        cv::PathOp::Ellipse { geometry, start, end, ccw } => {
+            h.u8(7);
+            hash_nums(h, geometry);
+            hash_nums(h, &[*start, *end]);
+            h.bool(*ccw);
+        }
+        cv::PathOp::Rect(values) => {
+            h.u8(8);
+            hash_nums(h, values);
+        }
+        cv::PathOp::RoundRect(corners, radii) => {
+            h.u8(9);
+            hash_nums(h, corners);
+            hash_nums(h, radii);
+        }
+        cv::PathOp::Close => h.u8(10),
+    }
+}
+
+fn hash_canvas_paint(h: &mut HashWriter, paint: &cv::Paint) {
+    match paint {
+        cv::Paint::Color(color) => {
+            h.u8(0);
+            h.u32(color.0);
+        }
+        cv::Paint::Slot(slot) => {
+            h.u8(1);
+            h.u32(u32::from(*slot));
+        }
+        cv::Paint::Gradient(gradient) => {
+            h.u8(2);
+            hash_canvas_gradient(h, gradient);
+        }
+    }
+}
+
+fn hash_canvas_gradient(h: &mut HashWriter, gradient: &cv::CanvasGradient) {
+    match gradient.shape {
+        cv::GradientShape::Linear { start, end } => {
+            h.u8(0);
+            h.f32(start.x.0);
+            h.f32(start.y.0);
+            h.f32(end.x.0);
+            h.f32(end.y.0);
+        }
+        cv::GradientShape::Radial { start, start_radius, end, end_radius } => {
+            h.u8(1);
+            h.f32(start.x.0);
+            h.f32(start.y.0);
+            h.f32(start_radius.0);
+            h.f32(end.x.0);
+            h.f32(end.y.0);
+            h.f32(end_radius.0);
+        }
+        cv::GradientShape::Conic { start_angle, center } => {
+            h.u8(2);
+            h.f32(start_angle.0);
+            h.f32(center.x.0);
+            h.f32(center.y.0);
+        }
+    }
+    h.u32(gradient.stops.len() as u32);
+    for (offset, color) in &gradient.stops {
+        h.f32(offset.0);
+        h.u32(color.0);
     }
 }
 
@@ -892,6 +1577,7 @@ fn hash_paint(h: &mut HashWriter, paint: &Paint) {
             h.point(gradient.start);
             h.point(gradient.end);
             hash_stops(h, &gradient.stops);
+            hash_repeat(h, gradient.repeat);
         }
         Paint::Radial(gradient) => {
             h.u8(3);
@@ -899,14 +1585,87 @@ fn hash_paint(h: &mut HashWriter, paint: &Paint) {
             h.f32(gradient.radius_x);
             h.f32(gradient.radius_y);
             hash_stops(h, &gradient.stops);
+            hash_repeat(h, gradient.repeat);
         }
         Paint::Conic(gradient) => {
             h.u8(4);
             h.point(gradient.center);
             h.f32(gradient.start_angle);
             hash_stops(h, &gradient.stops);
+            hash_repeat(h, gradient.repeat);
         }
     }
+}
+
+fn hash_repeat(h: &mut HashWriter, repeat: Option<(f32, f32)>) {
+    match repeat {
+        Some((first, last)) => {
+            h.bool(true);
+            h.f32(first);
+            h.f32(last);
+        }
+        None => h.bool(false),
+    }
+}
+
+fn hash_filters(h: &mut HashWriter, filters: &[LayerFilter]) {
+    h.u32(filters.len() as u32);
+    for filter in filters {
+        match *filter {
+            LayerFilter::Blur { sigma } => {
+                h.u8(1);
+                h.f32(sigma);
+            }
+            LayerFilter::DropShadow { offset_x, offset_y, sigma, color } => {
+                h.u8(2);
+                h.f32(offset_x);
+                h.f32(offset_y);
+                h.f32(sigma);
+                h.rgba(color);
+            }
+            LayerFilter::ColorMatrix(matrix) => {
+                h.u8(3);
+                for entry in matrix {
+                    h.f32(entry);
+                }
+            }
+        }
+    }
+}
+
+fn hash_blend(h: &mut HashWriter, blend: LayerBlend) {
+    match blend {
+        LayerBlend::Css(mode) => {
+            h.u8(1);
+            h.str(mode.name());
+        }
+        LayerBlend::DestinationIn => h.u8(2),
+    }
+}
+
+fn hash_clip_shape(h: &mut HashWriter, shape: &ClipShape) {
+    h.u32(shape.segments.len() as u32);
+    for segment in &shape.segments {
+        match *segment {
+            ClipSegment::Move(p) => {
+                h.u8(1);
+                h.point(p);
+            }
+            ClipSegment::Line(p) => {
+                h.u8(2);
+                h.point(p);
+            }
+            ClipSegment::Cubic(points) => {
+                h.u8(3);
+                for p in points {
+                    h.point(p);
+                }
+            }
+            ClipSegment::Close => h.u8(4),
+        }
+    }
+    h.bool(shape.even_odd);
+    h.bool(shape.anti_alias);
 }
 
 fn hash_stops(h: &mut HashWriter, stops: &[GradientStop]) {
@@ -1090,6 +1849,7 @@ mod tests {
             text: Arc::new(AttributedText { text: text.to_owned(), ..Default::default() }),
             color: None,
             opacity: 1.0,
+            center_y: false,
         }));
         list
     }
@@ -1111,6 +1871,46 @@ mod tests {
     }
 
     #[test]
+    fn a_font_registration_changes_the_hash_of_a_list_with_text() {
+        let mut list = text_list("same");
+        let before = list.hash();
+        list.set_fonts(1);
+        assert_ne!(before, list.hash());
+    }
+
+    #[test]
+    fn a_font_registration_changes_the_hash_of_an_svg_image() {
+        let image = ImageItem {
+            rect: Rect::default(),
+            radii: Radii::default(),
+            key: Arc::from("text.svg"),
+            data: Some(Arc::from(&b"<svg xmlns=\"http://www.w3.org/2000/svg\"><text>Hi</text></svg>"[..])),
+            fit: ImageFit::default(),
+            natural_size: None,
+            position_x: AxisPosition::CENTER,
+            position_y: AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+            pixels: None,
+        };
+        let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+        list.push(DisplayItem::Image(image));
+        let before = list.hash();
+        list.set_fonts(1);
+        assert_ne!(before, list.hash());
+    }
+
+    #[test]
+    fn a_font_registration_changes_the_hash_of_any_list() {
+        let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+        let before = list.hash();
+        list.set_fonts(1);
+        assert_ne!(before, list.hash(), "an SVG image's text can draw with a registered font too");
+        assert_eq!(list.fonts(), 1);
+    }
+
+    #[test]
     fn text_hashes_its_locale() {
         let list = |locale: Option<nsh_core::platform::Locale>| {
             let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
@@ -1122,6 +1922,7 @@ mod tests {
                 text: Arc::new(AttributedText { text: "漢".to_owned(), locale, ..Default::default() }),
                 color: None,
                 opacity: 1.0,
+                center_y: false,
             }));
             list.hash()
         };
@@ -1155,9 +1956,312 @@ mod tests {
         assert!(Matrix(m).affine().is_none());
     }
 
+    fn one_item(item: DisplayItem) -> DisplayList {
+        let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+        list.push(item);
+        list
+    }
+
+    #[test]
+    fn layer_items_hash_their_values() {
+        let filter = |f: LayerFilter| one_item(DisplayItem::SaveLayerFilter { filters: vec![f] }).hash();
+        assert_ne!(filter(LayerFilter::Blur { sigma: 1.0 }), filter(LayerFilter::Blur { sigma: 2.0 }));
+        assert_ne!(filter(LayerFilter::Blur { sigma: 1.0 }), filter(LayerFilter::ColorMatrix([0.0; 20])));
+        let shadow = |color| filter(LayerFilter::DropShadow { offset_x: 1.0, offset_y: 0.0, sigma: 1.0, color });
+        assert_ne!(shadow(Rgba::BLACK), shadow(Rgba::WHITE));
+        let mut matrix = [0.0; 20];
+        matrix[18] = 1.0;
+        let mut other = matrix;
+        other[4] = 0.5;
+        assert_ne!(filter(LayerFilter::ColorMatrix(matrix)), filter(LayerFilter::ColorMatrix(other)));
+
+        let blend = |blend| one_item(DisplayItem::SaveLayerBlend { alpha: 1.0, blend }).hash();
+        assert_ne!(blend(LayerBlend::Css(BlendMode::Multiply)), blend(LayerBlend::Css(BlendMode::Screen)));
+        assert_ne!(blend(LayerBlend::DestinationIn), blend(LayerBlend::Css(BlendMode::Normal)));
+        let faded = DisplayItem::SaveLayerBlend { alpha: 0.5, blend: LayerBlend::Css(BlendMode::Normal) };
+        assert_ne!(blend(LayerBlend::Css(BlendMode::Normal)), one_item(faded).hash());
+    }
+
+    #[test]
+    fn backdrop_clip_and_path_items_hash_their_values() {
+        let backdrop = |sigma, alpha| {
+            one_item(DisplayItem::BackdropFilter { filters: vec![LayerFilter::Blur { sigma }], alpha }).hash()
+        };
+        assert_ne!(backdrop(1.0, 1.0), backdrop(2.0, 1.0));
+        assert_ne!(backdrop(1.0, 1.0), backdrop(1.0, 0.5));
+
+        let shape = |x: f32, even_odd: bool| ClipShape {
+            segments: vec![
+                ClipSegment::Move(Point::new(x, 0.0)),
+                ClipSegment::Line(Point::new(5.0, 5.0)),
+                ClipSegment::Close,
+            ],
+            even_odd,
+            anti_alias: true,
+        };
+        let clip = |shape| one_item(DisplayItem::ClipPath { shape }).hash();
+        assert_ne!(clip(shape(0.0, false)), clip(shape(1.0, false)));
+        assert_ne!(clip(shape(0.0, false)), clip(shape(0.0, true)));
+        let fill =
+            |color| one_item(DisplayItem::FillPath { shape: shape(0.0, false), paint: Paint::solid(color) }).hash();
+        assert_ne!(fill(Rgba::BLACK), fill(Rgba::WHITE));
+    }
+
+    #[test]
+    fn repeating_gradients_hash_their_span() {
+        let linear = |repeat| {
+            one_item(DisplayItem::FillRect {
+                rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+                paint: Paint::Linear(LinearGradient {
+                    start: Point::new(0.0, 0.0),
+                    end: Point::new(10.0, 0.0),
+                    stops: vec![GradientStop::new(0.0, Rgba::BLACK), GradientStop::new(1.0, Rgba::WHITE)],
+                    repeat,
+                }),
+            })
+            .hash()
+        };
+        assert_ne!(linear(None), linear(Some((0.0, 0.5))));
+        assert_ne!(linear(Some((0.0, 0.5))), linear(Some((0.0, 0.25))));
+    }
+
     #[test]
     fn display_list_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<DisplayList>();
+    }
+
+    fn canvas_hash(ops: Vec<cv::CanvasOp>, slots: Vec<CanvasValue>) -> [u8; 32] {
+        let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+        list.push(DisplayItem::Canvas(CanvasItem {
+            size: Size::new(10.0, 10.0),
+            pixel_ratio: 1.0,
+            drawing: Arc::new(cv::Drawing { ops, ..Default::default() }),
+            slots,
+            rtl: false,
+        }));
+        list.hash()
+    }
+
+    #[test]
+    fn every_canvas_and_path_operation_hashes_each_argument() {
+        use cv::{
+            CanvasFont, CanvasGradient, CanvasImage, CanvasOp as Op, CanvasTextAlign, CanvasTextBaseline, Composite,
+            FillRule, LineCap, LineJoin, Num, Paint as CPaint, PathOp as P,
+        };
+        use nsh_core::{
+            FontVariant,
+            geometry::{Bounds, Percentage, Points, ScaledPixels, Size as GSize, point},
+        };
+        let c = Num::Const;
+        let s = Num::Slot;
+        let p = Points;
+        let red = Color::rgba(255, 0, 0, 255);
+        let blue = Color::rgba(0, 0, 255, 255);
+        let grad = |end: f32, stop: Color| {
+            let mut g = CanvasGradient::linear(point(Points(0.0), Points(0.0)), point(Points(end), Points(0.0)));
+            g.stops = vec![(Percentage(0.0), stop)];
+            CPaint::Gradient(Arc::new(g))
+        };
+        let path = |ops: Vec<P>| -> Option<cv::Path> { Some(Arc::from(ops)) };
+        let rect = |x: f32| [c(x), c(0.0), c(1.0), c(1.0)];
+        let source = |x: f32| {
+            Some(Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(0.0)),
+                GSize::new(ScaledPixels(1.0), ScaledPixels(1.0)),
+            ))
+        };
+        let font = |size: f32| CanvasFont { size: p(size), ..Default::default() };
+        let text = |text: &str, x: f32, max: Option<f32>| Op::FillText {
+            text: Arc::from(text),
+            x: c(x),
+            y: c(0.0),
+            max_width: max.map(p),
+        };
+        let mut pairs: Vec<(Op, Op)> = vec![
+            (Op::Save, Op::Restore),
+            (Op::Translate(c(1.0), c(2.0)), Op::Translate(c(1.0), c(3.0))),
+            (Op::Scale(c(1.0), c(2.0)), Op::Scale(c(1.0), c(3.0))),
+            (Op::Rotate(c(1.0)), Op::Rotate(c(2.0))),
+            (
+                Op::Transform([c(1.0), c(0.0), c(0.0), c(1.0), c(0.0), c(0.0)]),
+                Op::Transform([c(1.0), c(0.0), c(0.0), c(1.0), c(0.0), c(1.0)]),
+            ),
+            (
+                Op::SetTransform([c(1.0), c(0.0), c(0.0), c(1.0), c(0.0), c(0.0)]),
+                Op::SetTransform([c(1.0), c(0.0), c(0.0), c(1.0), c(0.0), c(1.0)]),
+            ),
+            (Op::BeginPath, Op::Restore),
+            (Op::Fill(None, FillRule::NonZero), Op::Fill(None, FillRule::EvenOdd)),
+            (Op::Fill(path(vec![P::Close]), FillRule::NonZero), Op::Fill(None, FillRule::NonZero)),
+            (Op::Stroke(None), Op::Stroke(path(vec![P::Close]))),
+            (Op::Clip(None, FillRule::NonZero), Op::Clip(None, FillRule::EvenOdd)),
+            (Op::FillRect(rect(0.0)), Op::FillRect(rect(1.0))),
+            (Op::StrokeRect(rect(0.0)), Op::StrokeRect(rect(1.0))),
+            (Op::ClearRect(rect(0.0)), Op::ClearRect(rect(1.0))),
+            (Op::FillStyle(CPaint::Color(red)), Op::FillStyle(CPaint::Color(blue))),
+            (Op::FillStyle(CPaint::Slot(0)), Op::FillStyle(CPaint::Slot(1))),
+            (Op::FillStyle(grad(1.0, red)), Op::FillStyle(grad(2.0, red))),
+            (Op::FillStyle(grad(1.0, red)), Op::FillStyle(grad(1.0, blue))),
+            (Op::StrokeStyle(CPaint::Color(red)), Op::StrokeStyle(CPaint::Color(blue))),
+            (Op::LineWidth(c(1.0)), Op::LineWidth(s(0))),
+            (Op::LineCap(LineCap::Butt), Op::LineCap(LineCap::Round)),
+            (Op::LineJoin(LineJoin::Miter), Op::LineJoin(LineJoin::Bevel)),
+            (Op::MiterLimit(1.0), Op::MiterLimit(2.0)),
+            (Op::LineDash(Arc::from(vec![p(1.0), p(2.0)])), Op::LineDash(Arc::from(vec![p(1.0), p(2.0), p(3.0)]))),
+            (Op::LineDash(Arc::from(vec![p(1.0), p(2.0)])), Op::LineDash(Arc::from(vec![p(1.0), p(3.0)]))),
+            (Op::LineDashOffset(c(1.0)), Op::LineDashOffset(c(2.0))),
+            (Op::GlobalAlpha(c(0.5)), Op::GlobalAlpha(c(0.6))),
+            (Op::Composite(Composite::SourceOver), Op::Composite(Composite::Multiply)),
+            (Op::ShadowColor(red), Op::ShadowColor(blue)),
+            (Op::ShadowBlur(p(1.0)), Op::ShadowBlur(p(2.0))),
+            (Op::ShadowOffset(point(p(1.0), p(0.0))), Op::ShadowOffset(point(p(2.0), p(0.0)))),
+            (Op::Font(font(10.0)), Op::Font(font(11.0))),
+            (Op::Font(font(10.0)), Op::Font(CanvasFont { family: Some(Arc::from("Inter")), ..font(10.0) })),
+            (Op::Font(font(10.0)), Op::Font(CanvasFont { weight: 700, ..font(10.0) })),
+            (Op::Font(font(10.0)), Op::Font(CanvasFont { italic: true, ..font(10.0) })),
+            (Op::Font(font(10.0)), Op::Font(CanvasFont { variant: FontVariant(1), ..font(10.0) })),
+            (Op::FontVariantNumeric(FontVariant(0)), Op::FontVariantNumeric(FontVariant(1))),
+            (Op::TextAlign(CanvasTextAlign::Start), Op::TextAlign(CanvasTextAlign::Center)),
+            (Op::TextBaseline(CanvasTextBaseline::Alphabetic), Op::TextBaseline(CanvasTextBaseline::Top)),
+            (text("a", 0.0, None), text("b", 0.0, None)),
+            (text("a", 0.0, None), text("a", 1.0, None)),
+            (text("a", 0.0, None), text("a", 0.0, Some(5.0))),
+            (
+                Op::StrokeText { text: Arc::from("a"), x: c(0.0), y: c(0.0), max_width: None },
+                Op::StrokeText { text: Arc::from("a"), x: c(0.0), y: c(0.0), max_width: Some(p(5.0)) },
+            ),
+            (
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: None, dest: rect(0.0) },
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("b.png") }, source: None, dest: rect(0.0) },
+            ),
+            (
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: None, dest: rect(0.0) },
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: source(0.0), dest: rect(0.0) },
+            ),
+            (
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: source(0.0), dest: rect(0.0) },
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: source(1.0), dest: rect(0.0) },
+            ),
+            (
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: None, dest: rect(0.0) },
+                Op::DrawImage { image: CanvasImage { uri: Arc::from("a.png") }, source: None, dest: rect(1.0) },
+            ),
+        ];
+        let path_ops: Vec<(P, P)> = vec![
+            (P::MoveTo(c(1.0), c(2.0)), P::MoveTo(c(1.0), c(3.0))),
+            (P::LineTo(c(1.0), c(2.0)), P::LineTo(c(1.0), c(3.0))),
+            (P::QuadTo([c(1.0), c(2.0), c(3.0), c(4.0)]), P::QuadTo([c(1.0), c(2.0), c(3.0), c(5.0)])),
+            (
+                P::CubicTo([c(1.0), c(2.0), c(3.0), c(4.0), c(5.0), c(6.0)]),
+                P::CubicTo([c(1.0), c(2.0), c(3.0), c(4.0), c(5.0), c(7.0)]),
+            ),
+            (
+                P::Arc { x: c(0.0), y: c(0.0), radius: c(1.0), start: c(0.0), end: c(1.0), ccw: false },
+                P::Arc { x: c(0.0), y: c(0.0), radius: c(1.0), start: c(0.0), end: c(1.0), ccw: true },
+            ),
+            (P::ArcTo([c(1.0), c(2.0), c(3.0), c(4.0), c(5.0)]), P::ArcTo([c(1.0), c(2.0), c(3.0), c(4.0), c(6.0)])),
+            (
+                P::Ellipse {
+                    geometry: [c(0.0), c(0.0), c(1.0), c(2.0), c(0.0)],
+                    start: c(0.0),
+                    end: c(1.0),
+                    ccw: false,
+                },
+                P::Ellipse {
+                    geometry: [c(0.0), c(0.0), c(1.0), c(3.0), c(0.0)],
+                    start: c(0.0),
+                    end: c(1.0),
+                    ccw: false,
+                },
+            ),
+            (
+                P::Ellipse {
+                    geometry: [c(0.0), c(0.0), c(1.0), c(2.0), c(0.0)],
+                    start: c(0.0),
+                    end: c(1.0),
+                    ccw: false,
+                },
+                P::Ellipse {
+                    geometry: [c(0.0), c(0.0), c(1.0), c(2.0), c(0.0)],
+                    start: c(0.0),
+                    end: c(1.0),
+                    ccw: true,
+                },
+            ),
+            (P::Rect([c(0.0), c(0.0), c(1.0), c(1.0)]), P::Rect([c(0.0), c(0.0), c(1.0), c(2.0)])),
+            (
+                P::RoundRect([c(0.0), c(0.0), c(1.0), c(1.0)], [c(1.0); 4]),
+                P::RoundRect([c(0.0), c(0.0), c(1.0), c(1.0)], [c(2.0); 4]),
+            ),
+            (P::Close, P::MoveTo(c(0.0), c(0.0))),
+        ];
+        pairs.extend(path_ops.into_iter().map(|(a, b)| (Op::Path(a), Op::Path(b))));
+        for (a, b) in &pairs {
+            assert_ne!(
+                canvas_hash(vec![a.clone()], vec![]),
+                canvas_hash(vec![b.clone()], vec![]),
+                "{a:?} and {b:?} hash alike"
+            );
+            assert_eq!(
+                canvas_hash(vec![a.clone()], vec![]),
+                canvas_hash(vec![a.clone()], vec![]),
+                "{a:?} hashes unequal to itself"
+            );
+        }
+    }
+
+    #[test]
+    fn a_color_slot_value_changes_the_hash() {
+        let ops = vec![cv::CanvasOp::FillStyle(cv::Paint::Slot(0))];
+        let red = CanvasValue::Color(Rgba::new(255, 0, 0, 255));
+        let blue = CanvasValue::Color(Rgba::new(0, 0, 255, 255));
+        assert_ne!(canvas_hash(ops.clone(), vec![red]), canvas_hash(ops.clone(), vec![blue]));
+        assert_eq!(canvas_hash(ops.clone(), vec![red]), canvas_hash(ops, vec![red]));
+    }
+
+    fn pixel_list(pixels: Option<Pixels>) -> DisplayList {
+        let image = ImageItem {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0),
+            radii: Radii::default(),
+            key: Arc::from("nsh-motion-video:{\"t\":0}"),
+            data: None,
+            fit: ImageFit::default(),
+            natural_size: None,
+            position_x: AxisPosition::CENTER,
+            position_y: AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+            pixels: pixels.map(Arc::new),
+        };
+        let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
+        list.push(DisplayItem::Image(image));
+        list
+    }
+
+    #[test]
+    fn image_pixels_hash_by_presence_and_size_not_by_their_bytes() {
+        let red = Pixels { width: 2, height: 2, rgba: Arc::new([255, 0, 0, 255].repeat(4)), premultiplied: false };
+        let blue = Pixels { width: 2, height: 2, rgba: Arc::new([0, 0, 255, 255].repeat(4)), premultiplied: false };
+        let wide = Pixels { width: 4, height: 1, rgba: Arc::new([255, 0, 0, 255].repeat(4)), premultiplied: false };
+        assert_eq!(pixel_list(Some(red.clone())).hash(), pixel_list(Some(blue)).hash());
+        assert_ne!(pixel_list(Some(red.clone())).hash(), pixel_list(None).hash());
+        assert_ne!(pixel_list(Some(red)).hash(), pixel_list(Some(wide)).hash());
+    }
+
+    #[test]
+    fn premultiplied_pixels_hash_apart_from_straight_ones() {
+        let straight = Pixels { width: 2, height: 2, rgba: Arc::new([128, 0, 0, 128].repeat(4)), premultiplied: false };
+        let premultiplied = Pixels { premultiplied: true, ..straight.clone() };
+        assert_ne!(pixel_list(Some(straight)).hash(), pixel_list(Some(premultiplied)).hash());
+    }
+
+    #[test]
+    fn pixels_debug_shows_the_byte_count_not_the_bytes() {
+        let pixels = Pixels { width: 2, height: 1, rgba: Arc::new(vec![7; 8]), premultiplied: false };
+        let shown = format!("{pixels:?}");
+        assert!(shown.contains("8 bytes"), "{shown}");
+        assert!(!shown.contains('7'), "{shown}");
     }
 }

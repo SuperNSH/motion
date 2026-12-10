@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>nsh-motion exact preview</title>
+<style>
+:root { --bg: #111215; --panel: #181a1f; --line: #2b2e36; --text: #e8eaef; --muted: #9aa1ad; --accent: #7aa2ff; --error: #ff9a8f; }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+header h1 { margin: 0 auto 0 0; font-size: 13px; font-weight: 600; color: var(--muted); }
+main { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; padding: 16px; }
+.stage { position: relative; flex: 1; min-height: 160px; background: #0a0b0d; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.stage.alpha { background-color: #d9dbe0; background-image: linear-gradient(45deg, #b9bcc4 25%, transparent 25%), linear-gradient(-45deg, #b9bcc4 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #b9bcc4 75%), linear-gradient(-45deg, transparent 75%, #b9bcc4 75%); background-size: 20px 20px; background-position: 0 0, 0 10px, 10px -10px, -10px 0; }
+#frame { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+#frame[hidden] { display: none; }
+#spinner { position: absolute; right: 12px; top: 12px; width: 16px; height: 16px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
+#spinner[hidden] { display: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
+#error { position: absolute; left: 16px; right: 16px; top: 16px; padding: 12px 14px; background: #2a1c1b; border: 1px solid #5a3430; border-radius: 8px; color: var(--error); }
+#error[hidden] { display: none; }
+#error p { margin: 0; }
+#error-code { font-weight: 600; font-variant-numeric: tabular-nums; }
+#error-message { color: #e9c9c4; white-space: pre-wrap; word-break: break-word; margin-top: 4px; }
+.scrub { display: flex; align-items: center; gap: 12px; }
+.scrub input { flex: 1; accent-color: var(--accent); }
+#readout { min-width: 230px; text-align: right; font-variant-numeric: tabular-nums; }
+.transport { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.spacer { width: 12px; }
+.picker { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+button, select { font: inherit; color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: 8px; height: 30px; min-width: 34px; padding: 0 10px; cursor: pointer; }
+select { background: var(--panel); }
+button:hover, select:hover { border-color: #434a57; }
+button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #0c1122; }
+button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.hint { margin: 0; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>nsh-motion exact preview</h1>
+  <div class="picker" id="pickers" role="group" aria-label="Compositions"></div>
+  <label>Scale <select id="scale" aria-label="Preview scale"></select></label>
+</header>
+<main>
+  <div class="stage" id="stage">
+    <img id="frame" alt="" hidden>
+    <div id="spinner" hidden aria-hidden="true"></div>
+    <div id="error" role="alert" hidden>
+      <p id="error-code"></p>
+      <p id="error-message"></p>
+    </div>
+  </div>
+  <div class="scrub">
+    <input id="scrub" type="range" min="0" max="0" value="0" step="1" aria-label="Scrub the playhead">
+    <span id="readout"></span>
+  </div>
+  <div class="transport">
+    <button type="button" id="start" aria-label="Jump to start">Start</button>
+    <button type="button" id="prev" aria-label="Previous frame">Prev</button>
+    <button type="button" id="play" aria-label="Play">Play</button>
+    <button type="button" id="next" aria-label="Next frame">Next</button>
+    <button type="button" id="end" aria-label="Jump to end">End</button>
+    <span class="spacer"></span>
+    <button type="button" id="loop" aria-label="Loop playback" aria-pressed="false">Loop</button>
+    <button type="button" id="in" aria-label="Set in point at the playhead">In</button>
+    <button type="button" id="out" aria-label="Set out point at the playhead">Out</button>
+    <button type="button" id="clear" aria-label="Clear in and out points">Clear</button>
+    <span class="spacer"></span>
+    <button type="button" data-rate="0.25" aria-label="Playback speed 0.25x" aria-pressed="false">0.25x</button>
+    <button type="button" data-rate="0.5" aria-label="Playback speed 0.5x" aria-pressed="false">0.5x</button>
+    <button type="button" data-rate="1" aria-label="Playback speed 1x" aria-pressed="true">1x</button>
+    <button type="button" data-rate="2" aria-label="Playback speed 2x" aria-pressed="false">2x</button>
+  </div>
+  <p class="hint">Space play or pause · Left and Right: a frame, Shift for ten · Home and End · I and O: in and out points · L loop</p>
+</main>
+<audio id="audio" preload="none" hidden></audio>
+<script>
+"use strict";
+// A port of tsx/playback.ts and tsx/preview.ts: the same arithmetic, labels and keys.
+var RATES = [0.25, 0.5, 1, 2];
+var SCALES = [0.25, 0.5, 1];
+var GAP_MS = 1000;
+var UNAVAILABLE_BANNER_MS = 3000;
+var SUPERSEDED_MS = 50;
+var UNAVAILABLE_MS = 100;
+var FAILED_MS = 500;
+
+function $(id) { return document.getElementById(id); }
+
+// A copy of tsx/playback.ts's frameAt, playbackFrame and timecode: change both together.
+function frameAt(startFrame, elapsedMs, fps, rate) { return startFrame + Math.floor((elapsedMs * fps * rate) / 1000); }
+function mod(value, length) { return ((value % length) + length) % length; }
+function playbackFrame(startFrame, elapsedMs, fps, rate, range, loop) {
+  var length = range.last - range.first + 1;
+  if (!(length >= 1)) return { frame: range.first, playing: false };
+  var raw = frameAt(startFrame, elapsedMs, fps, rate);
+  if (loop) return { frame: range.first + mod(raw - range.first, length), playing: true };
+  if (raw > range.last) return { frame: range.last, playing: false };
+  return { frame: Math.max(range.first, raw), playing: true };
+}
+function clampFrame(frame, duration) {
+  var last = Math.floor(duration) - 1;
+  if (!(last >= 0) || Number.isNaN(frame)) return 0;
+  return Math.min(last, Math.max(0, Math.round(frame)));
+}
+function clampMarks(inPoint, outPoint, duration) {
+  var start = inPoint === null ? null : clampFrame(inPoint, duration);
+  var end = outPoint === null ? null : clampFrame(outPoint, duration);
+  if (start !== null && end !== null && end < start) end = start;
+  return { inPoint: start, outPoint: end };
+}
+function playRange(inPoint, outPoint, duration) {
+  var first = inPoint === null ? 0 : clampFrame(inPoint, duration);
+  var last = outPoint === null ? clampFrame(Infinity, duration) : clampFrame(outPoint, duration);
+  return { first: first, last: Math.max(first, last) };
+}
+function pad(value) { return value < 10 ? "0" + value : "" + value; }
+function timecode(frame, fps) {
+  var rate = Math.max(1, Math.round(fps));
+  var count = Math.max(0, Math.floor(frame));
+  var seconds = Math.floor(count / rate);
+  return pad(Math.floor(seconds / 60)) + ":" + pad(seconds % 60) + "." + pad(count % rate);
+}
+function playheadLabel(frame, fps, duration) { return timecode(frame, fps) + " | " + frame + " / " + duration; }
+
+var state = {
+  version: null, compositions: [], selected: null, scale: 0.5, scaleBuilt: false, frame: 0,
+  playing: false, loop: false, inPoint: null, outPoint: null, rate: 1,
+  anchorFrame: 0, anchorTime: 0, lastTick: 0, schedule: 0,
+  inFlight: null, shownKey: null, retryAt: 0, retryTimer: null, stateError: null, frameError: null,
+  epoch: 0, unavailableSince: 0,
+  audioWanted: false, audioLoaded: null, hasAudio: false, scrubResumes: false, pickerKey: null
+};
+
+function current() {
+  for (var i = 0; i < state.compositions.length; i++) {
+    if (state.compositions[i].id === state.selected) return state.compositions[i];
+  }
+  return state.compositions[0] || null;
+}
+function duration() { var c = current(); return c ? c.durationInFrames : 0; }
+function fps() { var c = current(); return c ? c.fps : 30; }
+function span() { return playRange(state.inPoint, state.outPoint, duration()); }
+function atEnd() { return !state.loop && state.frame >= span().last; }
+
+function keyFor(frame) {
+  var c = current();
+  return state.version + "|" + (c ? c.id : "") + "|" + state.scale + "|" + frame;
+}
+function frameUrl(frame) {
+  var c = current();
+  return "/frame/" + state.version + "/" + encodeURIComponent(c.id) + "/" + frame + "." + (c.alpha ? "png" : "jpg") + "?scale=" + state.scale;
+}
+// A flight is still wanted when it is for the same version, composition and scale that are shown now.
+function isCurrent(flight) {
+  return flight.version === state.version && flight.selected === state.selected && flight.scale === state.scale;
+}
+
+// Frames: one request in flight at a time. The wanted frame is requested when nothing is in flight. A request is
+// aborted when a seek or a change moves the wanted frame on, so the seek does not wait for the frames it leaves behind.
+function ensureFrame() {
+  if (!current() || state.version === null) return;
+  var frame = state.frame;
+  var key = keyFor(frame);
+  if (state.shownKey === key) return;
+  if (Date.now() < state.retryAt) { scheduleRetry(); return; }
+  var flight = state.inFlight;
+  if (flight) {
+    if (flight.key === key) return;
+    // A flight is waited for unless a seek or a change of version, composition or scale has moved on since it began.
+    if (!flight.aborted && (!isCurrent(flight) || flight.epoch !== state.epoch)) {
+      flight.aborted = true;
+      flight.controller.abort();
+    }
+    return;
+  }
+  requestFrame(frame);
+}
+
+function scheduleRetry() {
+  if (state.retryTimer !== null) return;
+  state.retryTimer = setTimeout(function () {
+    state.retryTimer = null;
+    ensureFrame();
+  }, Math.max(0, state.retryAt - Date.now()));
+}
+
+function requestFrame(frame) {
+  var controller = new AbortController();
+  var flight = {
+    frame: frame, key: keyFor(frame), version: state.version, selected: state.selected, scale: state.scale, epoch: state.epoch,
+    controller: controller, aborted: false
+  };
+  state.inFlight = flight;
+  var spinner = setTimeout(function () { $("spinner").hidden = false; }, 150);
+  fetch(frameUrl(frame), { cache: "no-store", signal: controller.signal }).then(function (response) {
+    if (response.status === 410) {
+      refreshState();
+      return;
+    }
+    if (!response.ok) {
+      return response.json().catch(function () { return null; }).then(function (body) {
+        frameFailed(flight, body && body.error ? body.error : { code: "HTTP " + response.status, message: response.statusText });
+      });
+    }
+    return response.blob().then(function (blob) {
+      if (isCurrent(flight)) showFrame(blob, flight.key);
+    });
+  }).catch(function (error) {
+    if (flight.aborted) return;
+    frameFailed(flight, { code: "NETWORK", message: String(error) });
+  }).then(function () {
+    clearTimeout(spinner);
+    $("spinner").hidden = true;
+    if (state.inFlight === flight) state.inFlight = null;
+    updateView();
+    ensureFrame();
+  });
+}
+
+// An answer for a version, composition or scale that is no longer shown is ignored. A superseded frame and an
+// unavailable stage are retried quietly; any other error is shown until a frame arrives.
+function frameFailed(flight, error) {
+  if (!isCurrent(flight)) return;
+  if (error.code === "ERR_EXACT_SUPERSEDED") {
+    state.retryAt = Date.now() + SUPERSEDED_MS;
+    return;
+  }
+  if (error.code === "ERR_EXACT_UNAVAILABLE") {
+    var now = Date.now();
+    if (!state.unavailableSince) state.unavailableSince = now;
+    state.retryAt = now + UNAVAILABLE_MS;
+    // The retries go on in silence; a stage that stays unavailable for a while is shown.
+    if (now - state.unavailableSince >= UNAVAILABLE_BANNER_MS) {
+      state.frameError = error;
+      renderError();
+    }
+    return;
+  }
+  state.frameError = error;
+  state.retryAt = Date.now() + FAILED_MS;
+  renderError();
+}
+
+function showFrame(blob, key) {
+  var image = $("frame");
+  var previous = image.getAttribute("data-url");
+  var url = URL.createObjectURL(blob);
+  image.src = url;
+  image.hidden = false;
+  image.setAttribute("data-url", url);
+  if (previous) URL.revokeObjectURL(previous);
+  state.shownKey = key;
+  state.frameError = null;
+  state.unavailableSince = 0;
+  renderError();
+}
+
+function renderError() {
+  var error = state.stateError || state.frameError;
+  $("error").hidden = !error;
+  $("error-code").textContent = error ? error.code : "";
+  $("error-message").textContent = error ? error.message : "";
+}
+
+// The playhead.
+function anchor() { state.anchorFrame = state.frame; state.anchorTime = performance.now(); }
+function setFrame(frame) {
+  state.frame = frame;
+  updateView();
+  syncAudio();
+  ensureFrame();
+}
+function tick(id) {
+  if (id !== state.schedule || !state.playing) return;
+  var now = performance.now();
+  if (now - state.lastTick > GAP_MS) { state.anchorFrame = state.frame; state.anchorTime = now; }
+  state.lastTick = now;
+  var next = playbackFrame(state.anchorFrame, now - state.anchorTime, fps(), state.rate, span(), state.loop);
+  setFrame(next.frame);
+  if (!next.playing) { setPlaying(false); return; }
+  requestAnimationFrame(function () { tick(id); });
+}
+function setPlaying(on) {
+  state.playing = on;
+  if (!on) state.schedule++;
+  syncAudio();
+  updateView();
+}
+function play() {
+  if (state.playing || duration() < 1) return;
+  state.audioWanted = true;
+  var range = span();
+  var at = state.frame;
+  if (at < range.first || at > range.last || (!state.loop && at >= range.last)) state.frame = range.first;
+  anchor();
+  state.lastTick = performance.now();
+  setPlaying(true);
+  var id = ++state.schedule;
+  requestAnimationFrame(function () { tick(id); });
+}
+function pause() { setPlaying(false); }
+function toggle() { if (state.playing) pause(); else play(); }
+function seek(to) {
+  state.epoch++;
+  setFrame(clampFrame(to, duration()));
+  if (state.playing) anchor();
+}
+function step(by) { pause(); seek(state.frame + by); }
+function toEnd() { pause(); seek(Infinity); }
+function setRate(value) {
+  if (state.playing) anchor();
+  state.rate = value;
+  syncAudio();
+  updateView();
+}
+function setLoop(on) {
+  if (state.playing) anchor();
+  state.loop = on;
+  updateView();
+}
+function markIn() {
+  var at = state.frame;
+  state.inPoint = at;
+  if (state.outPoint !== null && state.outPoint < at) state.outPoint = at;
+  updateView();
+}
+function markOut() {
+  var at = state.frame;
+  state.outPoint = at;
+  if (state.inPoint !== null && state.inPoint > at) state.inPoint = at;
+  updateView();
+}
+function clearMarks() { state.inPoint = null; state.outPoint = null; updateView(); }
+
+// The audio is one element at 1x. It is pointed at the file on the first Play, not when the page opens. Other
+// speeds play it muted, kept on the playhead.
+function audioKeyNow() {
+  var c = current();
+  return c ? state.version + "|" + c.id : null;
+}
+function ensureAudio() {
+  var key = audioKeyNow();
+  if (!state.audioWanted || key === null || key === state.audioLoaded) return;
+  state.audioLoaded = key;
+  state.hasAudio = true;
+  $("audio").src = "/audio/" + state.version + "/" + encodeURIComponent(current().id) + ".m4a";
+}
+function syncAudio() {
+  ensureAudio();
+  if (!state.hasAudio) return;
+  var audio = $("audio");
+  var seconds = state.frame / fps();
+  audio.muted = state.rate !== 1;
+  if (state.playing) {
+    if (Math.abs(audio.currentTime - seconds) > 0.25) audio.currentTime = seconds;
+    if (audio.paused) audio.play().catch(function () {});
+  } else {
+    if (!audio.paused) audio.pause();
+    if (Math.abs(audio.currentTime - seconds) > 0.01) audio.currentTime = seconds;
+  }
+}
+
+// The controls.
+function updateView() {
+  var total = duration();
+  var frame = state.frame;
+  var c = current();
+  var scrub = $("scrub");
+  scrub.max = Math.max(0, total - 1);
+  scrub.value = frame;
+  $("readout").textContent = c ? playheadLabel(frame, fps(), total) : (state.stateError ? "" : "building the composition");
+  $("frame").alt = c ? "Frame " + frame + " of " + c.id : "";
+  var play = $("play");
+  play.textContent = state.playing ? "Pause" : "Play";
+  play.setAttribute("aria-label", state.playing ? "Pause" : "Play");
+  $("loop").setAttribute("aria-pressed", String(state.loop));
+  var rates = document.querySelectorAll("[data-rate]");
+  for (var i = 0; i < rates.length; i++) {
+    rates[i].setAttribute("aria-pressed", String(Number(rates[i].getAttribute("data-rate")) === state.rate));
+  }
+  $("stage").className = c && c.alpha ? "stage alpha" : "stage";
+  var pickers = document.querySelectorAll("[data-composition]");
+  for (var j = 0; j < pickers.length; j++) {
+    pickers[j].setAttribute("aria-pressed", String(pickers[j].getAttribute("data-composition") === (c ? c.id : "")));
+  }
+}
+
+function buildPickers() {
+  var key = state.compositions.map(function (c) { return c.id; }).join("\n");
+  if (key === state.pickerKey) return;
+  state.pickerKey = key;
+  var group = $("pickers");
+  group.textContent = "";
+  if (state.compositions.length < 2) return;
+  state.compositions.forEach(function (c) {
+    var button = document.createElement("button");
+    button.type = "button";
+    button.textContent = c.id;
+    button.setAttribute("aria-label", "Show composition " + c.id);
+    button.setAttribute("data-composition", c.id);
+    button.addEventListener("click", function () { selectComposition(c.id); });
+    group.appendChild(button);
+  });
+}
+
+// The scale picker lists the three usual scales and the one the server opened at, whatever its value.
+function buildScales() {
+  var select = $("scale");
+  select.textContent = "";
+  var scales = SCALES.slice();
+  if (scales.indexOf(state.scale) < 0) scales.push(state.scale);
+  scales.sort(function (a, b) { return a - b; });
+  scales.forEach(function (value) {
+    var option = document.createElement("option");
+    option.value = String(value);
+    option.textContent = Math.round(value * 100) + " %";
+    select.appendChild(option);
+  });
+  select.value = String(state.scale);
+}
+
+function selectComposition(id) {
+  state.epoch++;
+  state.selected = id;
+  applyComposition();
+  updateView();
+  syncAudio();
+  ensureFrame();
+}
+
+// Keeps the playhead and the marks inside the composition, and re-anchors a running playback.
+function applyComposition() {
+  var length = duration();
+  state.frame = clampFrame(state.frame, length);
+  var marks = clampMarks(state.inPoint, state.outPoint, length);
+  state.inPoint = marks.inPoint;
+  state.outPoint = marks.outPoint;
+  if (state.playing) anchor();
+}
+
+function applyState(next) {
+  if (state.version === null) state.scale = next.scale;
+  var changed = next.version !== state.version;
+  state.version = next.version;
+  state.compositions = next.compositions || [];
+  state.stateError = next.error || null;
+  if (!state.compositions.some(function (c) { return c.id === state.selected; })) {
+    state.epoch++;
+    state.selected = next.selected;
+  }
+  if (changed) {
+    state.epoch++;
+    state.frameError = null;
+    state.retryAt = 0;
+  }
+  if (!state.scaleBuilt) {
+    buildScales();
+    state.scaleBuilt = true;
+  }
+  buildPickers();
+  applyComposition();
+  syncAudio();
+  updateView();
+  renderError();
+  ensureFrame();
+}
+
+function refreshState() {
+  return fetch("/api/state", { cache: "no-store" }).then(function (response) {
+    return response.json();
+  }).then(applyState, function (error) {
+    state.stateError = { code: "NETWORK", message: String(error) };
+    renderError();
+  });
+}
+
+function connect() {
+  var events = new EventSource("/api/events");
+  // A message is a version change or a new error: fetch the state and keep the playhead where it is.
+  events.onmessage = function () { refreshState(); };
+}
+
+function setupControls() {
+  var select = $("scale");
+  select.addEventListener("change", function () {
+    state.epoch++;
+    state.scale = Number(select.value);
+    ensureFrame();
+    updateView();
+  });
+  $("start").addEventListener("click", function () { seek(0); });
+  $("prev").addEventListener("click", function () { step(-1); });
+  $("play").addEventListener("click", toggle);
+  $("next").addEventListener("click", function () { step(1); });
+  $("end").addEventListener("click", toEnd);
+  $("loop").addEventListener("click", function () { setLoop(!state.loop); });
+  $("in").addEventListener("click", markIn);
+  $("out").addEventListener("click", markOut);
+  $("clear").addEventListener("click", clearMarks);
+  var rates = document.querySelectorAll("[data-rate]");
+  for (var i = 0; i < rates.length; i++) {
+    rates[i].addEventListener("click", function (event) {
+      setRate(Number(event.currentTarget.getAttribute("data-rate")));
+    });
+  }
+  var scrub = $("scrub");
+  scrub.addEventListener("input", function () {
+    if (!state.scrubResumes && state.playing) { state.scrubResumes = true; pause(); }
+    seek(Number(scrub.value));
+  });
+  scrub.addEventListener("change", function () {
+    if (state.scrubResumes) {
+      state.scrubResumes = false;
+      // A scrub that ended at the last frame leaves the playhead there: only an earlier frame resumes.
+      if (!atEnd()) play();
+    }
+  });
+  $("audio").addEventListener("error", function () { state.hasAudio = false; });
+}
+
+document.addEventListener("keydown", function (event) {
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  var target = event.target;
+  if (target instanceof HTMLSelectElement) return;
+  if (target instanceof HTMLInputElement && target.type !== "range") return;
+  var jump = event.shiftKey ? 10 : 1;
+  switch (event.key) {
+    case " ":
+      // A focused button answers space with its own click.
+      if (target instanceof HTMLButtonElement) return;
+      event.preventDefault();
+      toggle();
+      break;
+    case "ArrowLeft":
+      if (target instanceof HTMLInputElement) return;
+      event.preventDefault();
+      step(-jump);
+      break;
+    case "ArrowRight":
+      if (target instanceof HTMLInputElement) return;
+      event.preventDefault();
+      step(jump);
+      break;
+    case "Home": event.preventDefault(); seek(0); break;
+    case "End": event.preventDefault(); toEnd(); break;
+    case "i": case "I": markIn(); break;
+    case "o": case "O": markOut(); break;
+    case "l": case "L": setLoop(!state.loop); break;
+    default: break;
+  }
+});
+
+setupControls();
+refreshState().then(connect, connect);
+</script>
+</body>
+</html>

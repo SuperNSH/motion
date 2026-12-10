@@ -22,7 +22,10 @@
                           ▼
                  nsh_media::OrderedWriter
                           ▼
-                        ffmpeg ── rawvideo RGBA → H.264/HEVC/ProRes/VP9 + AAC/Opus
+                        ffmpeg ── rawvideo RGBA → H.264/HEVC/HEVC with alpha/ProRes/VP9 + AAC/Opus
+                        AVFoundation (macOS) ── BGRA buffers → H.264/HEVC/HEVC with alpha (.mov)/ProRes + AAC
+                        Media Foundation (Windows) ── NV12 buffers → H.264/HEVC + AAC, MP4
+                        GStreamer (Linux) ── NV12 on stdin → gst-launch-1.0 → H.264/HEVC/VP9 + AAC/Opus
 ```
 
 ## Threads
@@ -30,13 +33,13 @@
 | thread | owns | notes |
 |---|---|---|
 | engine (`nsh-motion-engine`) | `LocalEngine`, `nsh_scene::Scene`, `SkiaTextEngine`, a preload-only `Painter` | Steps frames **in order from 0**, applies batches, ticks the scene at `k / fps`, builds the display list and sends it to the paint queue. Image decodes are checked here before painting. |
-| painters (`nsh-motion-paint-N`) | one `nsh_render::Painter` each | Dequeue lists, paint straight RGBA into a fresh buffer, hand it to the sink. A `Painter` owns Skia objects and is created inside the thread. |
-| pump (`nsh-motion-pump`) | `OrderedWriter` | Writes frames to ffmpeg strictly by output index. A frame whose display-list hash equals the previous painted frame's is not repainted: the pump repeats the previous pixels. |
-| writer (`nsh-media-writer`) | ffmpeg's stdin | Owned by `OrderedWriter`; drains ffmpeg's stderr on its own thread. |
+| painters (`nsh-motion-paint-N`) | one `nsh_render::Painter` each, and one blend accumulator | Dequeue lists, paint straight RGBA into a fresh buffer (or average a frame's sub-frame lists), hand it to the sink. A `Painter` owns Skia objects and is created inside the thread. |
+| pump (`nsh-motion-pump`) | `OrderedWriter` | Writes frames to the encoder (ffmpeg, or the platform's native encoder) strictly by output index. A frame whose display-list hash equals the previous painted frame's is not repainted: the pump repeats the previous pixels. |
+| writer (`nsh-media-writer`) | ffmpeg's stdin, or the native encoder | Owned by `OrderedWriter`; drains ffmpeg's stderr on its own thread. The native encoder runs on this thread too and interleaves audio with video. Media Foundation starts COM and Media Foundation on this thread, with the first frame. |
 | caller | the progress callback | Receives an event per stepped frame and per written frame. |
 
 All handoffs are bounded channels, so a slow encoder back-pressures the painters and the engine
-instead of buffering a whole video in memory. `force`/`--concurrency` only changes how many painters
+instead of buffering a whole video in memory. `--concurrency` only changes how many painters
 exist; it never changes the frame content.
 
 ## Why one engine and N painters
@@ -67,27 +70,153 @@ index. A 20-frame static clip paints once and writes 20 frames.
 
 Dedupe only applies to video. PNG stills and sequences always paint, because each file must exist.
 
+## Layout animation, scrolling and inputs
+
+The scene applies the batch's `LayoutAnimation` to the frames, insertions and removals after it, within the
+batch only. A removed view stays in the tree and fades out (a `Live`); when it finishes, `Scene::tick`
+deletes it with its subtree. An id the core deletes is re-keyed, so the core may reuse it at once.
+
+A scroll view clips and offsets its children, and keeps the core's raw offset, which includes its content
+inset; the engine is told the offset without it (UIKit's `contentOffset`). An animated `ScrollTo` eases out
+over 300 ms of the scene's clock, as the core's `ease_out` does, stepped in `Scene::tick`.
+
+The engine hears of a scroll at once. In each sub-frame, after `Scene::tick`, the driver reports the changed
+offsets (`Scene::take_scroll_events`, `Driver::report_scroll`) and settles the engine at the same time
+(`Driver::settle_batches`), so the cells the new offset shows are applied and the sub-frame paints them. This
+repeats while a settle reports new offsets, at most 4 rounds; a sub-frame without a scroll change does nothing extra.
+
+## Shaders
+
+A shader view is a display item, not a platform view. `ShaderFill` draws the program over the box, under the children,
+clipped to the rounded box. A `SaveLayerShader` … `RestoreLayer` pair holds the children of an effect or a transition:
+the painter paints them into a transparent offscreen picture of the box and its overflow, and the program's frame
+replaces them. A screen layer wraps the whole frame. A transition's list keeps the picture of its children from the
+moment it starts (the whole screen, for a screen transition), so painters need no state between frames.
+
+The program runs on one wgpu device per render job (`nsh_render::Gpu`). The device opens on the engine thread at the first
+shader the job needs, so a composition without shaders never touches the GPU. Painters share it: each one builds its own pictures and waits for
+its own frame, and no lock is held while a frame is waited for. A program's pipeline is compiled once per program and
+kept. Frames are premultiplied RGBA8, read back as the painter's input.
+
+The hash covers each program's hash, its uniform words, its box, scale, progress, overflow and render scale, its
+transition's picture, and `nsh.time` only for a program that reads it. A still shader's held frames repeat.
+Determinism holds on one machine for any worker count. Two GPUs may round the same program differently (the output is
+8 bits per channel), so the frames of a render differ between them, not between runs.
+
+Readiness is decided on the engine thread, before the frame is built. When a fill or an effect is mounted with a new
+source revision, the render compiles its pipeline (`Gpu::prepare`) and reports the first frame to the engine right after
+that batch's tick, so `onReady` runs before the next frame. It does not wait for a paint. A program the device refuses
+fails the render with `ERR_RENDER_SHADER`. A machine without a GPU adapter fails the first render
+that holds a shader, checked once per job on the engine thread, with the same code. `Environment::shaders` stays `true`
+on every machine, so `shadersAvailable()` says `true` there too; the render fails instead.
+
+## GPU views
+
+A GPU view is an app's `GpuRenderer` (`nsh-gpu`). `nsh-scene` keeps the source of each view's renderer and queues the
+changes in mount order (`Scene::take_gpu_changes`: `Set`, `Props`, `Number`, `Color`, `Remove`); an animated prop is queued
+when its value changes at a tick. The scene paints a `DisplayItem::Image` keyed `asset:/.nsh-motion-gpu/<id>` under the view's
+children. `crates/nsh-motion/src/gpu_views.rs` runs on the engine thread for every sub-frame, painted or not: it applies the
+changes, draws the due views with `nsh_render::GpuViews` (the frame time is the composition time since the renderer was set),
+reports their events to the engine, and replaces each picture with the frame read back. The frame is premultiplied RGBA8,
+keyed `gpu:<blake3>`, so the display-list hash covers its bytes. The device opens at the first view drawn, and a composition
+without views never opens one.
+
 ## Audio
 
-ffmpeg's inputs are fixed when it starts, so clips must be known before the first frame is encoded.
+ffmpeg's inputs are fixed when it starts, so clips must be known before the first frame is encoded. The native
+encoder builds its audio composition at the same point.
 `<Audio>` registers a clip when the component mounts, which can be inside a `<Sequence>` that shows
 much later. Video renders therefore make a cheap engine-only pre-pass over 0..duration-1 to collect
-`driver.audio_clips()`; painting then runs a second engine from frame 0. File paths resolve against
+`driver.audio_clips()`; painting then runs a second engine from frame 0.
+
+The Windows and Linux native encoders mix the clips in Rust (`crates/nsh-media/src/mix.rs`). Each clip is decoded with symphonia
+(the MP3 and Vorbis decoders trim their own encoder delay; MP4 edit lists are read by `mp4.rs`), resampled to 48 kHz with a Kaiser-windowed sinc kernel, downmixed to stereo and summed at its
+volume, then clamped to -1..1, as ffmpeg's `amix` with `normalize=0` sums them. Only the clips that are playing are open. Media Foundation's audio runs on its own thread, which writes the mix as fast as the writer accepts it; GStreamer reads a WAV file that holds
+the whole mix, written before the pipeline starts. File paths resolve against
 the entry's app directory; `http(s)` and `data:` sources are rejected with a clear error.
+
+## Video clips
+
+`<Video>` renders an `<Image>` from an `asset:/` URL that the access check accepts: `asset:/.nsh-motion-video/<t>/<src>`,
+`t` in whole microseconds and `src` the clip's source escaped into one path segment. On the engine thread,
+`crates/nsh-motion/src/video.rs` resolves each such item after `Scene::display_list()`: it finds the frame of the file
+at that time, sets `ImageItem::pixels` and `natural_size`, and renames the key to the file and frame
+(`nsh-motion-video:<path>#<frame>@<len>-<mtime>`). Equal keys are equal pictures, so a composition frame that shows the same
+source frame hashes alike and repeats as a held frame.
+
+`nsh_media::Decoders` reads the frames. Each file is probed once: ffprobe lists the presentation time of every frame,
+and frame `k` is the `k`-th of them, so the file's own timeline is kept. A frame is read forward from the last one
+decoded when it is near. Otherwise the decoder starts at the keyframe before the last keyframe at or before the frame
+(seeking to the midpoint before that keyframe, minus the file's start time) and reads on; that keyframe order is what
+open GOPs need. Both give the same bytes. The pool runs six ffmpeg processes over all clips; a frame that needs more
+may open up to 24, and a decoder no pass has used for 30 passes ends. Cover art (`attached_pic`) is not a video stream.
+A file whose packets carry no times is timed by the decoder at probe time, which decodes the file once.
+Only the paint pass decodes frames: the audio pre-pass starts no ffmpeg for pictures. `DisplayList::hash` covers an
+image's pixels by presence and size only, which is why the key names them. The painter shares the pixel bytes with
+Skia and draws a pixel image smaller than it is with mipmaps.
+
+## Preview window
+
+`nsh-motion preview <entry>` puts its files inside the entry's app: `.nsh-motion/nsh-motion/` holds the authoring
+modules, the player and `preview.ts`, and `.nsh-motion/preview-<hash>.tsx` imports the preview module and then the
+entry. The app's `nsh.json` gets two aliases, `nsh-motion` and `nsh-motion/player`, which point at those modules; nsh
+takes the user's directory as the app, so assets, theme, locales, packages and hot reload work as they do for it. The
+window's `<Composition>`s register instead of mounting: the first one registered shows the window (`previewOwner` in
+`tsx/host.ts`), and a composition that unmounts removes itself. The playhead is a top-level signal in `tsx/preview.ts`,
+so a reload of the composition keeps it. The stage renders the selected composition with its clock set from the
+playhead, so `<Sequence>`, `<Loop>` and `<Freeze>` run unchanged. The preview posts nothing to a host. The playhead
+arithmetic is pure (`tsx/playback.ts`).
+
+A render still builds its own scratch app. Its bundle carries no player code and no `nsh/base`: the player is reached
+only through the `nsh-motion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
+and `index.tsx` gained the registry and the preview branch, which a render never runs.
+
+## Exact preview
+
+`nsh-motion preview <entry> --exact` runs the render's own pipeline behind a small HTTP server on 127.0.0.1
+(`crates/nsh-motion/src/exact.rs`; the page is `exact.html`). Each composition has a stage thread that owns a
+`render::Stepper` (driver, scene, image preloader) and a `FramePainter`. `Stepper::step` is the per-frame loop of
+`render::run`, so a frame in the page is the frame a render writes. The engine only steps forward: a frame behind it
+restarts from frame 0. Of the requests queued behind a stage, the newest is answered and the others get a 503; the page
+asks again. While idle, a stage renders the 30 frames after the last one it answered into an LRU of encoded frames
+(256 MB, keyed by version, composition, frame, scale and format). A save rebuilds on a worker after a 100 ms debounce.
+A successful build starts a new version and retires the stages; a failed one keeps the version and sets the error.
+Frame and audio URLs carry the version, so a stale page gets 410. The audio is one AAC file per version and composition,
+muxed by `nsh_media::encode_audio`.
+
+## Apps with Rust crates
+
+The binary links nsh/base only, so an entry that imports an app's own crate cannot bundle in it. For an app whose
+`nsh.json` has `"rust"`, `runner.rs` writes `<app>/.nsh-motion/runner`: a package with its own `[workspace]`, the app's
+crates as path dependencies named `app_<package>`, and nsh-motion by path. Its `main.rs` calls `nsh_motion::cli::run` with
+`Extensions::default()` and each crate's `__nsh_native_module()`, the UI set `#[native_module]` makes at the crate root.
+A command on such an entry builds that runner with `cargo build --release` (cargo's JSON messages name the binary), then
+runs the binary with the same arguments and `NSH_MOTION_RUNNER=1`, which stops it from building again. The runner's files
+are rewritten only when their text changes, so cargo's fingerprints hold.
+
+The UI sets reach the bundle (`CompileOptions::extensions`: the bytecode and the bundler's `ui_sets`) and the engine from
+the same `Bundle`, so the engine serves the sets the entry was compiled against. Ctrl-C reaches the runner from the
+terminal, and the parent waits for it and passes its status on. After an interrupt the child gets 5 s to end, then SIGINT,
+then 5 s more before it is killed; cargo is handled the same way during the build. The parent always reaps the child. The command ends with the child's own status; a child that a signal ended gives 130
+after an interrupt, and 1 otherwise.
+
+`AssetResolver` (`assets.rs`) resolves `asset:/` paths for the engine, the painter and the audio mixer: a UI set's file
+is read from its source path, and any other path from the app's directory. The runner links nsh-core with its
+`declarations` feature, which keeps those source paths in a release build.
 
 ## Crates
 
 | crate | role | depends on |
 |---|---|---|
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
-| `crates/nsh-render` | `SkiaTextEngine` (measurement/layout) and `Painter` (CPU raster, straight RGBA) | `nsh-core`, `nsh-scene`, `skia-safe` |
-| `crates/nsh-media` | PNG stills, ffmpeg encoder subprocess, ordered writer, audio muxing, ffprobe | `png`, `jpeg-encoder`, `serde_json` |
+| `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, straight RGBA) and `Gpu` (shader programs, wgpu) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
+| `crates/nsh-media` | PNG stills, ffmpeg encoder subprocess, native encoders (AVFoundation on macOS, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), NV12/BT.709 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`; `symphonia` on Windows and Linux (and in the tests on macOS); on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
 | `crates/nsh-motion` | TSX bundling, frame driver, render pipeline, CLI | all of the above, `nsh-engine`, `clap` |
 
 The authoring module lives in `tsx/` and is embedded into the binary (`include_str!`) and extracted
 into a scratch app for every build, so a bare `import … from "nsh-motion"` resolves without a
 package install. Fonts are bundled in `crates/nsh-render/fonts` (Inter, SIL OFL); system fonts are
-off.
+off unless `--system-fonts`.
 
 ## Threading and safety invariants
 

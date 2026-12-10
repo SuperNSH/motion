@@ -1,3 +1,9 @@
 {
-  "nsh": ">=0.9.0"
+  "nsh": ">=0.9.0",
+  "resolve": {
+    "alias": {
+      "nsh-motion": "./.nsh-motion/nsh-motion/index.tsx",
+      "nsh-motion/player": "./.nsh-motion/nsh-motion/player.tsx"
+    }
+  }
 }

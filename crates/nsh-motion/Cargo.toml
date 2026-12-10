@@ -15,19 +15,29 @@ workspace = true
 name = "nsh-motion"
 path = "src/main.rs"
 
+[features]
+# The runner turns this on: nsh-core keeps the source paths of the app's asset files in a release build.
+declarations = ["nsh-core/declarations"]
+
 [dependencies]
 blake3 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
-nsh-base = "0.9.0"
+ctrlc = { workspace = true }
+nsh-base = { workspace = true }
 nsh-bundler = { workspace = true }
-nsh-core = { workspace = true }
+nsh-core = { workspace = true, features = ["shader"] }
 nsh-engine = { workspace = true }
-nsh-js = { version = "0.9.0" }
+nsh-js = { workspace = true }
 nsh-media = { path = "../nsh-media" }
 nsh-render = { path = "../nsh-render" }
 nsh-scene = { path = "../nsh-scene" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+toml = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
+nsh-gpu = { workspace = true }
 png = { workspace = true }

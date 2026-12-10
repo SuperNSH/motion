@@ -8,10 +8,12 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
-        mpsc::{self, Receiver, Sender, SyncSender},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -19,14 +21,21 @@ use std::{
 
 use nsh_core::{Points, Size};
 use nsh_media::{
-    AudioInput, Codec, EncoderConfig, FfmpegEncoder, Fps, Frame, FrameSender, FrameSize, Hardware, ImageSequence,
-    OrderedWriter, WRITER_STOPPED,
+    AudioInput, Backend, Codec, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame, FrameSender, FrameSize,
+    Hardware, ImageSequence, OrderedWriter, PixelFormat, WRITER_STOPPED, flatten_over_black, write_jpeg,
 };
-use nsh_render::{Painter, SkiaTextEngine};
+use nsh_render::{FontRegistry, Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
 use serde_json::Value;
 
-use crate::{Driver, DriverOptions, Error, bundle::Bundle, bundle::compile, driver::CompositionMeta};
+use crate::{
+    Driver, DriverOptions, Error, MotionBlur,
+    assets::AssetResolver,
+    bundle::{Bundle, CompileOptions, Extensions, compile_with, strip_verbatim},
+    driver::CompositionMeta,
+    gpu_views::GpuFrames,
+    video::VideoFrames,
+};
 
 /// The largest accepted painter count; beyond this the queue and buffer
 /// allocations dwarf anything a render can use.
@@ -37,6 +46,100 @@ const PAINTERS_STOPPED: &str = "the paint workers stopped";
 
 /// A painter's send into a pump that stopped; the pump itself records the cause.
 const PUMP_STOPPED: &str = "the frame pump stopped";
+
+/// The sRGB transfer curve as 16-bit linear light: each of the 256 8-bit levels, rounded to 1/65535.
+/// Fixed values, so every machine averages the same numbers.
+const SRGB_TO_LINEAR: [u16; 256] = [
+    0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219, 241, 264, 288, 313, 340, 367, 396, 427, 458, 491, 526, 562,
+    599, 637, 677, 718, 761, 805, 851, 898, 947, 997, 1048, 1101, 1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651,
+    1720, 1790, 1863, 1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866, 2961, 3058, 3157, 3258,
+    3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129, 4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124, 5257, 5392, 5530,
+    5669, 5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500, 7666, 7834, 8004, 8177, 8352, 8528,
+    8708, 8889, 9072, 9258, 9445, 9635, 9828, 10022, 10219, 10417, 10619, 10822, 11028, 11235, 11446, 11658, 11873,
+    12090, 12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909, 14146, 14387, 14629, 14874, 15122, 15371, 15623,
+    15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001, 18277, 18556, 18837, 19121, 19407, 19696, 19987,
+    20281, 20577, 20876, 21177, 21481, 21787, 22096, 22407, 22721, 23038, 23357, 23678, 24002, 24329, 24658, 24990,
+    25325, 25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094, 28452, 28813, 29176, 29542, 29911, 30282, 30656,
+    31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143, 34544, 34948, 35355, 35764, 36176, 36591, 37008,
+    37429, 37852, 38278, 38706, 39138, 39572, 40009, 40449, 40891, 41337, 41785, 42236, 42690, 43147, 43606, 44069,
+    44534, 45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359, 48850, 49344, 49841, 50341, 50844, 51349, 51858,
+    52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567, 57105, 57646, 58190, 58737, 59287, 59840, 60396,
+    60955, 61517, 62082, 62650, 63221, 63795, 64372, 64952, 65535,
+];
+
+/// The inverse of `SRGB_TO_LINEAR` over 16-bit linear light: a value maps to the nearest level, split at the
+/// midpoints between levels. Built at compile time from integers only.
+static LINEAR_TO_SRGB: [u8; 65536] = linear_to_srgb();
+
+const fn linear_to_srgb() -> [u8; 65536] {
+    let mut table = [0u8; 65536];
+    let mut level = 0usize;
+    let mut value = 0usize;
+    while value < table.len() {
+        while level < 255 && value >= (SRGB_TO_LINEAR[level] as usize + SRGB_TO_LINEAR[level + 1] as usize).div_ceil(2)
+        {
+            level += 1;
+        }
+        table[value] = level as u8;
+        value += 1;
+    }
+    table
+}
+
+/// How long ffmpeg may take to exit after its stdin closes on a cancelled render before it is killed.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+
+/// How often the caller checks for a cancel while the pipeline is quiet.
+const CANCEL_POLL: Duration = Duration::from_millis(20);
+
+/// Stops a render between frames. Clones share the state; a new handle is not cancelled.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    /// The partial video this process has opened. Only this file may be removed by a second Ctrl-C.
+    partial: Mutex<Option<PathBuf>>,
+}
+
+impl Cancel {
+    /// A handle that is not cancelled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks the render holding this handle to stop; it has no effect once the render has ended.
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::Release);
+    }
+
+    /// True once any clone of this handle was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Removes the partial video that a render has open right now, if there is one.
+    pub fn discard_partial(&self) {
+        let path = self.partial_slot().take();
+        if let Some(path) = path {
+            // Best effort: the file may be gone already.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn partial_slot(&self) -> MutexGuard<'_, Option<PathBuf>> {
+        self.0.partial.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn open_partial(&self, path: PathBuf) {
+        *self.partial_slot() = Some(path);
+    }
+
+    fn close_partial(&self) {
+        *self.partial_slot() = None;
+    }
+}
 
 /// A closed range of composition frames: `start` and `end` both render.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +178,8 @@ pub struct RenderJob {
     /// Video bitrate in bits per second; wins over `crf`.
     pub bitrate: Option<u64>,
     pub hardware: Hardware,
+    /// The video encoder: ffmpeg, or the platform's native encoder (AVFoundation, Media Foundation or GStreamer).
+    pub backend: Backend,
     /// Render only these frames; `None` renders the whole composition.
     pub frames: Option<FrameRange>,
     /// Painter threads; `None` uses `min(4, cores)`.
@@ -85,6 +190,17 @@ pub struct RenderJob {
     pub props: Option<Value>,
     /// Write a blake3 hash of every frame's RGBA to this file.
     pub frame_hashes: Option<PathBuf>,
+    /// Motion blur; `None` uses the composition's setting, and the composition's default is off.
+    pub motion_blur: Option<MotionBlur>,
+    /// The composition's frame rate, replacing its own (`--fps`); `None` keeps it.
+    pub fps: Option<f64>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
+    /// depend on the fonts of the machine they run on.
+    pub system_fonts: bool,
+    /// Stops the render between frames; a cancelled video render leaves no output file.
+    pub cancel: Cancel,
+    /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
+    pub extensions: Extensions,
 }
 
 impl RenderJob {
@@ -93,16 +209,22 @@ impl RenderJob {
         Self {
             entry: entry.into(),
             composition: None,
+            fps: None,
             output: output.into(),
             codec: Codec::H264,
             crf: None,
             bitrate: None,
             hardware: Hardware::Auto,
+            backend: Backend::Auto,
             frames: None,
             concurrency: None,
             scale: 1.0,
             props: None,
             frame_hashes: None,
+            motion_blur: None,
+            system_fonts: false,
+            cancel: Cancel::new(),
+            extensions: Extensions::default(),
         }
     }
 }
@@ -119,6 +241,8 @@ pub struct RenderSummary {
     /// Frames per second of wall time, not the composition's frame rate.
     pub fps: f64,
     pub output: PathBuf,
+    /// Native pieces and style effects the video does not draw, with how often: empty when it draws them all.
+    pub left_out: Vec<(String, u64)>,
 }
 
 /// Frame-stepping and painting progress, delivered on the caller's thread.
@@ -141,7 +265,17 @@ impl Progress {
     }
 }
 
-/// One frame to PNG.
+/// The format a still or a frame sequence is written in. PNG keeps alpha. JPEG has none, so a frame is
+/// composited over opaque black first. The frame already holds its background, so black is all that goes under it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageFormat {
+    #[default]
+    Png,
+    /// `quality` is 1 to 100.
+    Jpeg { quality: u8 },
+}
+
+/// One frame to PNG, or to JPEG.
 #[derive(Clone, Debug)]
 pub struct StillJob {
     pub entry: PathBuf,
@@ -151,11 +285,37 @@ pub struct StillJob {
     pub frame: u32,
     pub scale: f32,
     pub props: Option<Value>,
+    /// The encoding; the CLI picks it from the output extension.
+    pub format: ImageFormat,
+    /// Motion blur; `None` uses the composition's setting.
+    pub motion_blur: Option<MotionBlur>,
+    /// The composition's frame rate, replacing its own (`--fps`); `None` keeps it.
+    pub fps: Option<f64>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
+    /// depend on the fonts of the machine they run on.
+    pub system_fonts: bool,
+    /// Stops the render between frames.
+    pub cancel: Cancel,
+    /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
+    pub extensions: Extensions,
 }
 
 impl StillJob {
     pub fn new(entry: impl Into<PathBuf>, output: impl Into<PathBuf>) -> Self {
-        Self { entry: entry.into(), composition: None, output: output.into(), frame: 0, scale: 1.0, props: None }
+        Self {
+            entry: entry.into(),
+            composition: None,
+            fps: None,
+            output: output.into(),
+            frame: 0,
+            format: ImageFormat::Png,
+            motion_blur: None,
+            scale: 1.0,
+            props: None,
+            system_fonts: false,
+            cancel: Cancel::new(),
+            extensions: Extensions::default(),
+        }
     }
 }
 
@@ -180,6 +340,19 @@ pub struct FramesJob {
     pub concurrency: Option<usize>,
     pub scale: f32,
     pub props: Option<Value>,
+    /// The encoding of every frame.
+    pub format: ImageFormat,
+    /// Motion blur; `None` uses the composition's setting.
+    pub motion_blur: Option<MotionBlur>,
+    /// The composition's frame rate, replacing its own (`--fps`); `None` keeps it.
+    pub fps: Option<f64>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones. Renders then
+    /// depend on the fonts of the machine they run on.
+    pub system_fonts: bool,
+    /// Stops the render between frames; frames already written are kept.
+    pub cancel: Cancel,
+    /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
+    pub extensions: Extensions,
 }
 
 impl FramesJob {
@@ -187,11 +360,17 @@ impl FramesJob {
         Self {
             entry: entry.into(),
             composition: None,
+            fps: None,
             output: output.into(),
+            format: ImageFormat::Png,
+            motion_blur: None,
             frames: None,
             concurrency: None,
             scale: 1.0,
             props: None,
+            system_fonts: false,
+            cancel: Cancel::new(),
+            extensions: Extensions::default(),
         }
     }
 }
@@ -207,21 +386,28 @@ pub struct FramesSummary {
 /// Renders a composition to a video file. The callback runs on the calling
 /// thread, once per stepped or written frame.
 pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<RenderSummary, Error> {
+    check_job(job)?;
     let started = Instant::now();
     let config = RunConfig {
         entry: job.entry.clone(),
         composition: job.composition.clone(),
         scale: job.scale,
+        fps: job.fps,
         props: job.props.clone(),
         frames: job.frames,
         concurrency: job.concurrency,
         frame_hashes: job.frame_hashes.clone(),
+        motion_blur: job.motion_blur,
+        system_fonts: job.system_fonts,
+        cancel: job.cancel.clone(),
+        extensions: job.extensions.clone(),
         mode: Mode::Video {
             output: job.output.clone(),
             codec: job.codec,
             crf: job.crf,
             bitrate: job.bitrate,
             hardware: job.hardware,
+            backend: job.backend,
         },
     };
     let (outcome, painted, deduped) = spawn(config, progress)?;
@@ -233,6 +419,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         elapsed,
         fps: f64::from(outcome.frames) / elapsed.as_secs_f64().max(f64::EPSILON),
         output: outcome.output,
+        left_out: outcome.left_out,
     })
 }
 
@@ -243,11 +430,16 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         entry: job.entry.clone(),
         composition: job.composition.clone(),
         scale: job.scale,
+        fps: job.fps,
         props: job.props.clone(),
         frames: Some(FrameRange { start: job.frame, end: job.frame }),
         concurrency: Some(1),
         frame_hashes: None,
-        mode: Mode::Png { path: job.output.clone() },
+        motion_blur: job.motion_blur,
+        system_fonts: job.system_fonts,
+        cancel: job.cancel.clone(),
+        extensions: job.extensions.clone(),
+        mode: Mode::Still { path: job.output.clone(), format: job.format },
     };
     let (outcome, _, _) = spawn(config, |_| {})?;
     Ok(StillSummary {
@@ -267,11 +459,16 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         entry: job.entry.clone(),
         composition: job.composition.clone(),
         scale: job.scale,
+        fps: job.fps,
         props: job.props.clone(),
         frames: job.frames,
         concurrency: job.concurrency,
         frame_hashes: None,
-        mode: Mode::PngSequence { dir: job.output.clone() },
+        motion_blur: job.motion_blur,
+        system_fonts: job.system_fonts,
+        cancel: job.cancel.clone(),
+        extensions: job.extensions.clone(),
+        mode: Mode::Sequence { dir: job.output.clone(), format: job.format },
     };
     let (outcome, _, _) = spawn(config, progress)?;
     Ok(FramesSummary { frames: outcome.frames, dir: job.output.clone(), elapsed: started.elapsed() })
@@ -279,7 +476,12 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
 
 /// The compositions a TSX entry registers, without selecting one.
 pub fn compositions(entry: &Path) -> Result<Vec<CompositionMeta>, Error> {
-    let bundle = compile(entry)?;
+    compositions_with(entry, &Extensions::default())
+}
+
+/// [`compositions`] for an entry that imports beyond nsh/base's UI sets.
+pub fn compositions_with(entry: &Path, extensions: &Extensions) -> Result<Vec<CompositionMeta>, Error> {
+    let bundle = compile_with(entry, &CompileOptions { extensions: extensions.clone(), ..CompileOptions::default() })?;
     let viewport = Size::new(Points(1920.0), Points(1080.0));
     let driver = Driver::start(&bundle, viewport, 1.0, nsh_core::ApproxTextEngine)?;
     Ok(driver.compositions())
@@ -290,18 +492,23 @@ struct RunConfig {
     entry: PathBuf,
     composition: Option<String>,
     scale: f32,
+    fps: Option<f64>,
     props: Option<Value>,
     frames: Option<FrameRange>,
     concurrency: Option<usize>,
     frame_hashes: Option<PathBuf>,
+    motion_blur: Option<MotionBlur>,
+    system_fonts: bool,
+    cancel: Cancel,
+    extensions: Extensions,
     mode: Mode,
 }
 
 #[derive(Clone, Debug)]
 enum Mode {
-    Video { output: PathBuf, codec: Codec, crf: Option<u8>, bitrate: Option<u64>, hardware: Hardware },
-    PngSequence { dir: PathBuf },
-    Png { path: PathBuf },
+    Video { output: PathBuf, codec: Codec, crf: Option<u8>, bitrate: Option<u64>, hardware: Hardware, backend: Backend },
+    Sequence { dir: PathBuf, format: ImageFormat },
+    Still { path: PathBuf, format: ImageFormat },
 }
 
 struct RunOutcome {
@@ -309,30 +516,153 @@ struct RunOutcome {
     frames: u32,
     width: u32,
     height: u32,
+    left_out: Vec<(String, u64)>,
+}
+
+/// The kinds a video can leave out, in the order they are named: native pieces, navigation headers and style
+/// effects it cannot express. A GPU view is drawn when it has a renderer, so only one without counts here.
+const LEFT_OUT: [&str; 6] =
+    ["Component", "ComponentProps", "NativeProps", "GpuView", "Navigation header", "unsupported style effects"];
+
+/// What a render left out, by kind, for the kinds it left views out of; `views` counts the distinct
+/// views of a kind.
+fn left_out(views: impl Fn(&str) -> usize) -> Vec<(String, u64)> {
+    LEFT_OUT
+        .iter()
+        .filter_map(|kind| {
+            let count = views(kind);
+            (count > 0).then(|| ((*kind).to_owned(), count as u64))
+        })
+        .collect()
+}
+
+/// How many settle rounds one sub-frame spends on scroll reports: each round lets the engine answer the one
+/// before, mounting the cells the offsets show.
+const MAX_SCROLL_ROUNDS: usize = 4;
+
+/// Reports the first frame of each shader this sub-frame mounted (`onReady`), before the frame is built, so the
+/// app sees it ready before the next frame. A program the device refuses fails the render.
+fn report_shaders(
+    driver: &mut Driver<SkiaTextEngine>,
+    scene: &mut Scene,
+    gpu: Option<&nsh_render::Gpu>,
+    checked: &mut bool,
+) -> Result<(), Error> {
+    for (id, revision) in scene.take_new_shaders() {
+        // Without a device (the audio pre-pass) a shader is reported ready and nothing is prepared: a render with no
+        // device fails at its first painted shader, as before.
+        let Some(gpu) = gpu else {
+            driver.report_shader_ready(id, revision);
+            continue;
+        };
+        require_gpu(gpu, checked)?;
+        let Some(shader) = scene.shader_program(id) else {
+            continue;
+        };
+        if let Err(message) = gpu.prepare(&shader) {
+            return Err(Error::Render(nsh_render::RenderError::Shader { message }));
+        }
+        driver.report_shader_ready(id, revision);
+    }
+    Ok(())
+}
+
+/// Fails the render when this machine has no GPU adapter. Asked once per job, the first time a shader is needed.
+fn require_gpu(gpu: &nsh_render::Gpu, checked: &mut bool) -> Result<(), Error> {
+    if *checked {
+        return Ok(());
+    }
+    if !gpu.available() {
+        return Err(Error::Render(nsh_render::RenderError::Shader { message: nsh_render::NO_ADAPTER.to_owned() }));
+    }
+    *checked = true;
+    Ok(())
+}
+
+/// Reports the scroll offsets this sub-frame changed, and settles the engine at the same time, so the list the
+/// sub-frame paints already holds the cells its offsets show. A sub-frame without scroll changes costs nothing.
+///
+/// The batches that `report_finished` parked stay parked, as they do when nothing scrolls: they reach the
+/// next step, so a timing() completion lands in the same frame whether or not a list moved.
+fn report_scrolls(driver: &mut Driver<SkiaTextEngine>, scene: &mut Scene, time: f64) -> Result<(), Error> {
+    let mut parked = Vec::new();
+    for round in 0..MAX_SCROLL_ROUNDS {
+        let events = scene.take_scroll_events();
+        if events.is_empty() {
+            break;
+        }
+        if round == 0 {
+            parked = driver.take_pending();
+        }
+        for event in events {
+            driver.report_scroll(event.id, event.offset, event.applied);
+        }
+        for batch in driver.settle_batches()? {
+            scene.apply(&batch);
+        }
+        let finished = scene.tick(time);
+        driver.report_finished(finished)?;
+        parked.extend(driver.take_pending());
+    }
+    driver.restore_pending(parked);
+    Ok(())
 }
 
 #[derive(Debug)]
 enum Event {
-    Stepped { frame: u32, total: u32 },
-    Wrote { duplicate: bool },
-    Hash { index: u32, digest: [u8; 32] },
+    /// The encoder's cancel handle, sent once the encoder has started.
+    Encoder(EncoderCancel),
+    /// The decoders of `<Video>` pictures, which the cancel clock kills with the encoder.
+    Decoders(DecoderKill),
+    Stepped {
+        frame: u32,
+        total: u32,
+    },
+    Wrote {
+        duplicate: bool,
+    },
+    Hash {
+        index: u32,
+        digest: [u8; 32],
+    },
 }
 
-/// The first real failure a paint or pump thread records. The engine's "paint
-/// workers stopped" is a consequence of it, so it gives way when this is set.
-type FailureSlot = Arc<Mutex<Option<Error>>>;
+/// The failures of a render's paint and pump threads. `first` is the first real failure recorded: the engine's
+/// "paint workers stopped" is a consequence of it, so it gives way when this is set. `failed` is set as soon as a
+/// failure is recorded, so the stepping loop ends at its next frame instead of feeding threads that will not finish.
+#[derive(Default)]
+struct Failures {
+    first: Mutex<Option<Error>>,
+    failed: AtomicBool,
+}
+
+type FailureSlot = Arc<Failures>;
 
 fn record_failure(slot: &FailureSlot, error: Error) {
-    let mut failure = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if failure.is_none() {
-        *failure = Some(error);
+    {
+        let mut failure = slot.first.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if failure.is_none() {
+            *failure = Some(error);
+        }
     }
+    slot.failed.store(true, Ordering::Release);
 }
 
 /// One unit of painter work.
 enum Task {
-    Paint { index: u32, list: DisplayList },
-    Duplicate { index: u32 },
+    Paint {
+        index: u32,
+        list: DisplayList,
+    },
+    /// The sub-frames of one output frame: each distinct list with the number of sub-frames it covers.
+    Blend {
+        index: u32,
+        parts: Vec<(DisplayList, u32)>,
+        total: u32,
+    },
+    Duplicate {
+        index: u32,
+    },
 }
 
 struct FrameJob {
@@ -349,10 +679,10 @@ enum FrameKind {
 enum Sink {
     /// Hand the frame to the pump, which writes it to ffmpeg in order.
     Pump(SyncSender<FrameJob>),
-    /// Write `frame-00000.png` and so on.
-    PngSequence(ImageSequence),
-    /// Write one PNG.
-    Png(PathBuf),
+    /// Write `frame-00000.png` (or `.jpg`) and so on. `flatten` is set for JPEG, which has no alpha.
+    Sequence { sequence: ImageSequence, flatten: bool },
+    /// Write one PNG or JPEG.
+    Still { path: PathBuf, format: ImageFormat },
 }
 
 impl Sink {
@@ -361,13 +691,19 @@ impl Sink {
             Self::Pump(sender) => sender
                 .send(FrameJob { index, kind: FrameKind::Paint(frame) })
                 .map_err(|_| Error::Media(nsh_media::MediaError::Writer(PUMP_STOPPED.into()))),
-            Self::PngSequence(sequence) => {
+            Self::Sequence { sequence, flatten } => {
+                let frame = if *flatten { flatten_over_black(&frame)? } else { frame };
                 sequence.write(u64::from(index), &frame)?;
                 let _ = events.send(Event::Wrote { duplicate: false });
                 Ok(())
             }
-            Self::Png(path) => {
-                nsh_media::write_png(path, &frame)?;
+            Self::Still { path, format } => {
+                match format {
+                    ImageFormat::Png => nsh_media::write_png(path, &frame)?,
+                    ImageFormat::Jpeg { quality } => {
+                        write_jpeg(path, &flatten_over_black(&frame)?, *quality)?;
+                    }
+                }
                 let _ = events.send(Event::Wrote { duplicate: false });
                 Ok(())
             }
@@ -386,11 +722,41 @@ impl Sink {
     }
 }
 
+/// Refuses options that the chosen encoder cannot honour, before the engine starts.
+fn check_job(job: &RenderJob) -> Result<(), Error> {
+    nsh_media::check_backend(job.backend, job.codec).map_err(Error::Media)?;
+    // HEVC with alpha has no software encoder, so this is refused before the engine starts, not by the encoder.
+    if job.codec == Codec::HevcAlpha && job.hardware == Hardware::Software {
+        return Err(Error::invalid("HEVC with alpha needs VideoToolbox; use --hardware auto"));
+    }
+    // AVAssetWriter writes HEVC with alpha to .mov only, so the native backend refuses .mp4 before the engine starts.
+    if job.codec == Codec::HevcAlpha
+        && job.backend == Backend::Native
+        && matches!(nsh_media::Container::from_path(&job.output), Ok(nsh_media::Container::Mp4))
+    {
+        return Err(Error::invalid(
+            "the native encoder writes HEVC with alpha to .mov only; use .mov or --encoder ffmpeg",
+        ));
+    }
+    // VideoToolbox exists only on macOS; the native backend would otherwise take it as auto on Windows and Linux.
+    if job.backend == Backend::Native && job.hardware == Hardware::VideoToolbox && !cfg!(target_os = "macos") {
+        return Err(Error::invalid("--hardware videotoolbox is only available on macOS"));
+    }
+    // The native Windows and Linux encoders honour the software and auto choices; AVFoundation ignores the option.
+    if job.backend == Backend::Native && job.hardware != Hardware::Auto && cfg!(target_os = "macos") {
+        return Err(Error::invalid(
+            "--hardware selects the ffmpeg encoder's VideoToolbox or software path; drop it with --encoder native",
+        ));
+    }
+    Ok(())
+}
+
 fn spawn(
     config: RunConfig,
     mut progress: impl FnMut(Progress) + Send + 'static,
 ) -> Result<(RunOutcome, u32, u32), Error> {
     let hash_path = config.frame_hashes.clone();
+    let cancel = config.cancel.clone();
     let (events, received) = mpsc::channel();
     let handle = thread::Builder::new()
         .name("nsh-motion-engine".into())
@@ -399,24 +765,59 @@ fn spawn(
 
     let mut state = Progress::default();
     let mut hashes: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
-    for event in received {
+    // The caller is the one thread that is free while a stalled pipeline holds the others, so it runs
+    // the cancel clock: at once after a cancel it kills the decoders, and CANCEL_GRACE after it the encoder, which
+    // ends a write blocked on it.
+    let mut encoder: Option<EncoderCancel> = None;
+    let mut decoders: Option<DecoderKill> = None;
+    let mut cancelled_at: Option<Instant> = None;
+    loop {
+        let event = match received.recv_timeout(CANCEL_POLL) {
+            Ok(event) => Some(event),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let mut changed = false;
         match event {
-            Event::Stepped { frame, total } => {
+            Some(Event::Encoder(cancel)) => encoder = Some(cancel),
+            Some(Event::Decoders(kill)) => decoders = Some(kill),
+            Some(Event::Stepped { frame, total }) => {
                 state.frame = frame;
                 state.total = total;
+                changed = true;
             }
-            Event::Wrote { duplicate } => {
+            Some(Event::Wrote { duplicate }) => {
                 if duplicate {
                     state.deduped += 1;
                 } else {
                     state.painted += 1;
                 }
+                changed = true;
             }
-            Event::Hash { index, digest } => {
+            Some(Event::Hash { index, digest }) => {
                 hashes.insert(index, digest);
+                changed = true;
             }
+            None => {}
         }
-        progress(state);
+        if changed {
+            progress(state);
+        }
+        if cancelled_at.is_none() && cancel.is_cancelled() {
+            cancelled_at = Some(Instant::now());
+        }
+        // A read blocked on a decoder ends now, not after the encoder's grace. A decoder started after the cancel is
+        // killed on a later pass.
+        if cancelled_at.is_some()
+            && let Some(decoders) = &decoders
+        {
+            decoders.kill_all();
+        }
+        if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_GRACE)
+            && let Some(cancel) = encoder.take()
+        {
+            cancel.kill();
+        }
     }
 
     let outcome = match handle.join() {
@@ -429,7 +830,20 @@ fn spawn(
     Ok((outcome, state.painted, state.deduped))
 }
 
+/// The engine thread. Once the render is cancelled, what it ends with is the cancel: a decoder the cancel clock killed
+/// fails its read, and that failure is a consequence of the cancel.
 fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
+    let cancel = config.cancel.clone();
+    match run_pass(config, events) {
+        Err(error) if cancel.is_cancelled() && !matches!(error, Error::Cancelled) => Err(Error::Cancelled),
+        result => result,
+    }
+}
+
+fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
+    if config.cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
     if !config.scale.is_finite() || config.scale <= 0.0 {
         return Err(Error::invalid(format!("scale must be positive, got {}", config.scale)));
     }
@@ -437,39 +851,92 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     if !(1..=MAX_CONCURRENCY).contains(&concurrency) {
         return Err(Error::invalid(format!("concurrency must be between 1 and {MAX_CONCURRENCY}, got {concurrency}")));
     }
+    if let Some(blur) = config.motion_blur {
+        MotionBlur::new(blur.samples, blur.shutter_angle)?;
+    }
+    if let Mode::Sequence { format, .. } | Mode::Still { format, .. } = &config.mode {
+        check_format(*format)?;
+    }
     let video = matches!(config.mode, Mode::Video { .. });
     let output = match &config.mode {
         Mode::Video { output, .. } => output.clone(),
-        Mode::PngSequence { dir } => dir.clone(),
-        Mode::Png { path } => path.clone(),
+        Mode::Sequence { dir, .. } => dir.clone(),
+        Mode::Still { path, .. } => path.clone(),
     };
 
-    let bundle = compile(&config.entry)?;
-    let audio = if video { collect_audio(&bundle, &config)? } else { Vec::new() };
-
-    let viewport = Size::new(Points(1920.0), Points(1080.0));
-    let mut driver = Driver::start_with(
-        &bundle,
-        viewport,
-        config.scale,
-        SkiaTextEngine::new(),
-        DriverOptions { track_animations: false, ..DriverOptions::default() },
+    let bundle = compile_with(
+        &config.entry,
+        &CompileOptions { extensions: config.extensions.clone(), fps: config.fps, ..CompileOptions::default() },
     )?;
-    if let Some(props) = &config.props {
-        driver.set_props(props.clone())?;
-    }
-    let meta = driver.select(config.composition.as_deref())?;
+    let audio = if video {
+        collect_audio(
+            &bundle,
+            AudioPass {
+                props: config.props.as_ref(),
+                composition: config.composition.as_deref(),
+                system_fonts: config.system_fonts,
+                motion_blur: config.motion_blur,
+                scale: config.scale,
+            },
+            &config.cancel,
+        )?
+        .0
+    } else {
+        Vec::new()
+    };
+
+    // One GPU per job: its device opens with the first shader frame, and no other job shares it.
+    let gpu = nsh_render::Gpu::lazy();
+    let views = nsh_render::ViewsDevice::lazy();
+    // The `<Video>` pictures are decoded on the engine thread, in frame order. Their clips are probed here, once,
+    // for the sound too; the cancel clock kills their decoders with the encoder.
+    let decoders_killer = DecoderKill::default();
+    let _ = events.send(Event::Decoders(decoders_killer.clone()));
+    let cancel = config.cancel.clone();
+    let mut stepper = Stepper::start(
+        &bundle,
+        StepSetup {
+            scale: config.scale,
+            props: config.props.as_ref(),
+            composition: config.composition.as_deref(),
+            motion_blur: config.motion_blur,
+            system_fonts: config.system_fonts,
+            decoders: decoders_killer,
+            gpu: Some(gpu.clone()),
+            views: Some(views.clone()),
+            warnings: true,
+        },
+        move || cancel.is_cancelled(),
+    )?;
+    let assets = stepper.assets();
+    let meta = stepper.meta().clone();
+    let fonts = stepper.fonts();
     let range = resolve_range(config.frames, &meta)?;
     let width = ((meta.width as f32) * config.scale).round().max(1.0) as u32;
     let height = ((meta.height as f32) * config.scale).round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
+    let background = meta.background.0.to_be_bytes();
+    let alpha_background = background[3] < 255;
+    // A codec without alpha is flattened over black. VP9 keeps its alpha as yuva420p, set below.
+    let video_flatten = match &config.mode {
+        Mode::Video { codec, .. } => {
+            alpha_background && !matches!(codec, Codec::HevcAlpha | Codec::ProRes4444 | Codec::Vp9)
+        }
+        _ => false,
+    };
 
     let failures: FailureSlot = Arc::default();
     let mut pump = None;
+    let mut partial: Option<PartialVideo> = None;
     let sink = match &config.mode {
-        Mode::Video { output, codec, crf, bitrate, hardware } => {
+        Mode::Video { output, codec, crf, bitrate, hardware, backend } => {
             let fps = fps_from_f64(meta.fps)?;
-            let mut encoder = EncoderConfig::new(output.clone(), size, fps, u64::from(range.count()), *codec);
+            check_output(output)?;
+            // Reserved before the encoder is configured, so any later failure removes the reserved file.
+            let temp = partial_path(output)
+                .map_err(|error| Error::io(format!("reserving a partial video next to {}", output.display()), error))?;
+            partial = Some(PartialVideo { path: temp.clone(), cancel: config.cancel.clone(), keep: false });
+            let mut encoder = EncoderConfig::new(temp.clone(), size, fps, u64::from(range.count()), *codec);
             if let Some(crf) = crf {
                 encoder.crf = Some(*crf);
             }
@@ -477,21 +944,33 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 encoder.bitrate = Some(*bitrate);
             }
             encoder.hardware = *hardware;
+            if *codec == Codec::Vp9 && alpha_background {
+                encoder.pix_fmt = Some(PixelFormat::Yuva420p);
+            }
+            encoder.backend = *backend;
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
-            encoder.audio = audio_inputs(&audio, bundle.asset_root(), range_start_s, range_duration_s)?;
+            encoder.audio = audio_inputs(&audio, &assets, stepper.videos(), range_start_s, range_duration_s)?;
             encoder.validate().map_err(Error::Media)?;
-            let writer = OrderedWriter::new(FfmpegEncoder::spawn(encoder)?, 4)?;
+            let spawned = Encoder::spawn(encoder)?;
+            // The encoder has started on the partial file: a second Ctrl-C may now remove it.
+            config.cancel.open_partial(temp);
+            let _ = events.send(Event::Encoder(spawned.cancel_handle()));
+            let writer = OrderedWriter::new(spawned, 4)?;
             let (job_sender, jobs) = mpsc::sync_channel(concurrency * 2);
             let pump_events = events.clone();
             let hashes = config.frame_hashes.is_some();
             let first = range.start;
+            let total = range.count();
+            let pump_cancel = config.cancel.clone();
             let pump_failures = failures.clone();
             pump = Some(
                 thread::Builder::new()
                     .name("nsh-motion-pump".into())
                     .spawn(move || {
-                        if let Err(error) = pump_frames(writer, jobs, hashes, first, pump_events) {
+                        if let Err(error) =
+                            pump_frames(writer, jobs, hashes, first, total, pump_events, pump_cancel, video_flatten)
+                        {
                             record_failure(&pump_failures, error);
                         }
                     })
@@ -499,24 +978,31 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             );
             Sink::Pump(job_sender)
         }
-        Mode::PngSequence { dir } => Sink::PngSequence(ImageSequence::png(dir.clone())),
-        Mode::Png { path } => Sink::Png(path.clone()),
+        Mode::Sequence { dir, format } => Sink::Sequence {
+            sequence: match format {
+                ImageFormat::Png => ImageSequence::png(dir.clone()),
+                ImageFormat::Jpeg { quality } => ImageSequence::jpeg(dir.clone(), *quality),
+            },
+            flatten: matches!(format, ImageFormat::Jpeg { .. }),
+        },
+        Mode::Still { path, format } => Sink::Still { path: path.clone(), format: *format },
     };
 
     let (work_sender, work) = mpsc::sync_channel::<Task>(concurrency * 2);
     let work = Arc::new(Mutex::new(work));
-    let asset_root = bundle.asset_root().to_path_buf();
     let mut painters = Vec::with_capacity(concurrency);
     for index in 0..concurrency {
         let sink = sink.clone();
         let work = work.clone();
         let events = events.clone();
-        let root = asset_root.clone();
+        let painter_assets = assets.clone();
+        let painter_fonts = fonts.clone();
+        let painter_gpu = gpu.clone();
         let failures = failures.clone();
         let handle = thread::Builder::new()
             .name(format!("nsh-motion-paint-{index}"))
             .spawn(move || {
-                if let Err(error) = paint(sink, work, events, root) {
+                if let Err(error) = paint(sink, work, events, painter_assets, painter_fonts, painter_gpu) {
                     record_failure(&failures, error);
                 }
             })
@@ -527,48 +1013,35 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     // instead of blocking forever on a queue no one drains.
     drop(work);
 
-    // Images arrive as bytes in the mount batch and decode synchronously, so
-    // there is nothing asynchronous to wait on; the hook reports whether the
-    // preload of the last list stayed clean, and a broken image fails the render
-    // where the list is built.
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let ready_flag = ready.clone();
-    driver.set_ready_hook(move || ready_flag.load(std::sync::atomic::Ordering::Relaxed));
-
-    let mut scene = Scene::new(meta.size(), config.scale);
-    let mut preloader = Painter::new();
-    preloader.set_asset_root(Some(asset_root));
-    let mut seen_images: HashSet<Arc<str>> = HashSet::new();
     let mut last_painted: Option<([u8; 32], u32)> = None;
 
     let stepped = (|| -> Result<(), Error> {
         for frame in 0..=range.end {
-            let output = driver.step(frame)?;
-            for batch in &output.batches {
-                scene.apply(batch);
+            if config.cancel.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            let finished = scene.tick(meta.time(frame));
-            driver.report_finished(finished)?;
-            if frame < range.start {
+            // A painter or the pump failed: the failure is reported, and no more frames are stepped for it.
+            if failures.failed.load(Ordering::Acquire) {
+                return Err(Error::engine(PAINTERS_STOPPED));
+            }
+            // Frames before the range are stepped for their state and never painted.
+            let Some(Stepped { key, mut parts, total }) = stepper.step(frame, frame >= range.start)? else {
                 continue;
-            }
-            let list = scene.display_list();
-            if has_new_image(&list, &mut seen_images)
-                && let Some(error) = preloader.preload(&list).into_iter().next()
-            {
-                ready.store(false, std::sync::atomic::Ordering::Relaxed);
-                return Err(Error::Render(error));
-            }
-            let hash = list.hash();
+            };
             // Every PNG frame is its own file, so only a video can repeat a held frame.
-            let duplicate = video && last_painted.is_some_and(|(previous, _)| previous == hash);
+            let duplicate = video && last_painted.is_some_and(|(previous, _)| previous == key);
             let task = if duplicate {
                 Task::Duplicate { index: frame }
             } else {
                 if video {
-                    last_painted = Some((hash, frame));
+                    last_painted = Some((key, frame));
                 }
-                Task::Paint { index: frame, list }
+                if parts.len() == 1 {
+                    let (list, _) = parts.swap_remove(0);
+                    Task::Paint { index: frame, list }
+                } else {
+                    Task::Blend { index: frame, parts, total }
+                }
             };
             work_sender.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED))?;
             let _ = events.send(Event::Stepped { frame, total: range.count() });
@@ -588,27 +1061,78 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     {
         record_failure(&failures, Error::engine("the frame pump panicked"));
     }
-    let worker_failure = failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    let worker_failure = failures.first.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
     let failure = match stepped.err() {
+        // A cancel stops the pipeline on purpose, so what the workers report afterwards is a consequence.
+        Some(Error::Cancelled) => Some(Error::Cancelled),
         // The painters stop because a sink or Skia call failed first.
         Some(Error::Engine(message)) if message == PAINTERS_STOPPED => worker_failure.or(Some(Error::Engine(message))),
         Some(error) => Some(error),
         None => worker_failure,
     };
     if let Some(error) = failure {
-        return Err(error);
+        // A cancelled render reports the cancel; the errors its stages raise while stopping are its consequence.
+        return Err(if config.cancel.is_cancelled() { Error::Cancelled } else { error });
     }
-    Ok(RunOutcome { output, frames: range.count(), width, height })
+    if let Some(mut guard) = partial.take() {
+        // Once the rename has been attempted the file is never removed by the guard: a finished video is kept.
+        guard.keep = true;
+        std::fs::rename(&guard.path, &output).map_err(|error| {
+            Error::io(
+                format!(
+                    "moving the finished video to {}; the render is kept at {}",
+                    output.display(),
+                    guard.path.display()
+                ),
+                error,
+            )
+        })?;
+    }
+    Ok(RunOutcome {
+        output,
+        frames: range.count(),
+        width,
+        height,
+        left_out: left_out(|kind| stepper.views_left_out(kind)),
+    })
+}
+
+/// Points a painter at the app's assets: `asset:/` keys resolve through the UI sets' files, then the app's directory.
+fn configure(painter: &mut Painter, assets: &AssetResolver) {
+    painter.set_asset_root(Some(assets.root().to_path_buf()));
+    painter.set_asset_files(assets.files());
+}
+
+/// The test hook of a painter failure: the frame whose paint fails. It is only ever set by a test.
+#[cfg(test)]
+static INJECTED_PAINT_FAILURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Fails a paint of frame `index` when a test asked for that.
+fn injected_failure(index: u32) -> Result<(), Error> {
+    #[cfg(test)]
+    {
+        if index == INJECTED_PAINT_FAILURE.load(Ordering::SeqCst) {
+            return Err(Error::engine("an injected paint failure"));
+        }
+    }
+    #[cfg(not(test))]
+    let _ = index;
+    Ok(())
 }
 
 fn paint(
     sink: Sink,
     work: Arc<Mutex<Receiver<Task>>>,
     events: Sender<Event>,
-    asset_root: PathBuf,
+    assets: AssetResolver,
+    fonts: Arc<FontRegistry>,
+    gpu: Arc<nsh_render::Gpu>,
 ) -> Result<(), Error> {
     let mut painter = Painter::new();
-    painter.set_asset_root(Some(asset_root));
+    configure(&mut painter, &assets);
+    let mut blur = BlurBuffers::default();
+    painter.set_font_registry(fonts);
+    painter.set_gpu(gpu);
     loop {
         let task = {
             let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -616,12 +1140,11 @@ fn paint(
         };
         let outcome = match task {
             Ok(Task::Paint { index, list }) => {
-                let width = list.size().width.round().max(1.0) as u32;
-                let height = list.size().height.round().max(1.0) as u32;
-                let mut buffer = vec![0u8; width as usize * height as usize * 4];
-                painter.paint(&list, &mut buffer)?;
-                let frame = Frame::new(FrameSize::new(width, height), buffer)?;
-                sink.store(index, frame, &events)
+                injected_failure(index)?;
+                paint_list(&mut painter, &list).and_then(|frame| sink.store(index, frame, &events))
+            }
+            Ok(Task::Blend { index, parts, total }) => {
+                blend(&mut painter, &mut blur, &parts, total).and_then(|frame| sink.store(index, frame, &events))
             }
             Ok(Task::Duplicate { index }) => sink.duplicate(index),
             Err(_) => return Ok(()),
@@ -634,26 +1157,422 @@ fn paint(
     }
 }
 
+/// One painter's averaging buffers, reused from frame to frame.
+#[derive(Default)]
+struct BlurBuffers {
+    /// Per pixel: red, green and blue in linear light, premultiplied by alpha and weighted, then alpha.
+    sums: Vec<u32>,
+    /// The straight RGBA of the sub-frame being painted.
+    scratch: Vec<u8>,
+}
+
+/// Averages one output frame's sub-frames. Each part is painted once and counts `weight` of `total`.
+fn blend(
+    painter: &mut Painter,
+    buffers: &mut BlurBuffers,
+    parts: &[(DisplayList, u32)],
+    total: u32,
+) -> Result<Frame, Error> {
+    let Some((first, _)) = parts.first() else {
+        return Err(Error::engine("a blended frame has no sub-frames"));
+    };
+    let width = first.size().width.round().max(1.0) as u32;
+    let height = first.size().height.round().max(1.0) as u32;
+    let len = width as usize * height as usize * 4;
+    buffers.sums.clear();
+    buffers.sums.resize(len, 0);
+    buffers.scratch.resize(len, 0);
+    for (list, weight) in parts {
+        painter.paint(list, &mut buffers.scratch)?;
+        accumulate(&buffers.scratch, *weight, &mut buffers.sums);
+    }
+    let mut out = vec![0u8; len];
+    resolve(&buffers.sums, total, &mut out);
+    Frame::new(FrameSize::new(width, height), out).map_err(Error::Media)
+}
+
+/// Adds `weight` copies of straight RGBA `pixels` to `sums`: colour premultiplied in linear light, alpha linear.
+fn accumulate(pixels: &[u8], weight: u32, sums: &mut [u32]) {
+    for (pixel, sum) in pixels.as_chunks::<4>().0.iter().zip(sums.as_chunks_mut::<4>().0.iter_mut()) {
+        let alpha = u32::from(pixel[3]);
+        for channel in 0..3 {
+            let linear = u32::from(SRGB_TO_LINEAR[usize::from(pixel[channel])]);
+            sum[channel] += weight * ((linear * alpha + 127) / 255);
+        }
+        sum[3] += weight * alpha;
+    }
+}
+
+/// Turns the sums back into straight 8-bit RGBA: averages over `total`, un-premultiplies and encodes sRGB.
+fn resolve(sums: &[u32], total: u32, out: &mut [u8]) {
+    let half = total / 2;
+    for (sum, pixel) in sums.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
+        let alpha = (sum[3] + half) / total;
+        if alpha == 0 {
+            *pixel = [0, 0, 0, 0];
+            continue;
+        }
+        let mut straight = [0u8; 4];
+        for channel in 0..3 {
+            let premultiplied = (sum[channel] + half) / total;
+            let linear = ((premultiplied * 255 + alpha / 2) / alpha).min(65535);
+            straight[channel] = LINEAR_TO_SRGB[linear as usize];
+        }
+        straight[3] = alpha as u8;
+        *pixel = straight;
+    }
+}
+
+/// The sub-frames of one output frame, as they are stepped. A run of equal consecutive hashes keeps a single list
+/// and a weight, so a frame holds one list per change in the scene, not one per sub-frame.
+struct SubFrames {
+    /// Each distinct consecutive list with its hash and weight.
+    parts: Vec<(DisplayList, [u8; 32], u32)>,
+    /// Every sub-frame hash in order: the identity of a frame made of several sub-frames.
+    hasher: blake3::Hasher,
+}
+
+impl SubFrames {
+    fn new() -> Self {
+        Self { parts: Vec::new(), hasher: blake3::Hasher::new() }
+    }
+
+    fn push(&mut self, list: DisplayList, hash: [u8; 32]) {
+        self.hasher.update(&hash);
+        match self.parts.last_mut() {
+            Some((_, previous, weight)) if *previous == hash => *weight += 1,
+            _ => self.parts.push((list, hash, 1)),
+        }
+    }
+
+    /// The frame's key and its lists with their weights. With one sub-frame the key is that list's hash, as
+    /// it was before motion blur.
+    fn finish(self, samples: u32) -> ([u8; 32], Vec<(DisplayList, u32)>) {
+        let key = if samples == 1 { self.parts[0].1 } else { *self.hasher.finalize().as_bytes() };
+        (key, self.parts.into_iter().map(|(list, _, weight)| (list, weight)).collect())
+    }
+}
+
+/// One output frame's sub-frame lists, as the stepper builds them.
+pub(crate) struct Stepped {
+    /// Decides a repeat: the list's hash, or the hash of the sub-frame hashes when there is blur.
+    pub(crate) key: [u8; 32],
+    /// Each distinct consecutive list with its weight in the frame.
+    pub(crate) parts: Vec<(DisplayList, u32)>,
+    /// The sub-frames per frame; the weights add up to it.
+    pub(crate) total: u32,
+}
+
+/// What a stepper is started with. `decoders` are the decoders its `<Video>` pictures run on: the caller may
+/// kill them to end a read that is blocked. `gpu` is the device its shaders are prepared on, shared with the painters.
+pub(crate) struct StepSetup<'a> {
+    pub(crate) scale: f32,
+    pub(crate) props: Option<&'a Value>,
+    pub(crate) composition: Option<&'a str>,
+    pub(crate) motion_blur: Option<MotionBlur>,
+    pub(crate) system_fonts: bool,
+    pub(crate) decoders: DecoderKill,
+    /// The device the shaders are prepared on; `None` for a pass that paints nothing.
+    pub(crate) gpu: Option<Arc<nsh_render::Gpu>>,
+    /// The device the GPU views draw on, shared across engines; `None` where no view is drawn.
+    pub(crate) views: Option<Arc<nsh_render::ViewsDevice>>,
+    /// Whether text layout reports its warnings.
+    pub(crate) warnings: bool,
+}
+
+/// One composition's engine, stepped frame by frame with its scene, image preloader, video pictures and shaders. A
+/// render and the exact preview both step through it, so they build the same display lists.
+pub(crate) struct Stepper {
+    driver: Driver<SkiaTextEngine>,
+    scene: Scene,
+    fonts: Arc<FontRegistry>,
+    assets: AssetResolver,
+    gpu: Option<Arc<nsh_render::Gpu>>,
+    /// Whether the device has been asked about, the first time a shader is needed.
+    gpu_checked: bool,
+    preloader: Painter,
+    videos: VideoFrames,
+    gpu_views: Option<GpuFrames>,
+    seen_images: HashSet<Arc<str>>,
+    ready: Arc<AtomicBool>,
+    meta: CompositionMeta,
+    /// Sub-frame offsets into a frame: the shutter opens at the frame and stays open for its shutter angle.
+    offsets: Vec<f64>,
+    samples: u32,
+}
+
+impl Stepper {
+    /// Starts the engine at the setup's scale and selects its composition. `cancel` ends a wait inside the engine.
+    pub(crate) fn start(
+        bundle: &Bundle,
+        setup: StepSetup<'_>,
+        cancel: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, Error> {
+        let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
+        let viewport = Size::new(Points(1920.0), Points(1080.0));
+        // The engine registers fonts into this registry and every painter reads it, so text is laid out and
+        // painted with the same fonts.
+        let fonts = Arc::new(FontRegistry::new(setup.system_fonts));
+        let mut driver = Driver::start_with(
+            bundle,
+            viewport,
+            setup.scale,
+            SkiaTextEngine::with_fonts(fonts.clone()).warnings(setup.warnings),
+            DriverOptions { track_animations: false, ..DriverOptions::default() },
+        )?;
+        driver.set_cancel_check(cancel);
+        if let Some(props) = setup.props {
+            driver.set_props(props.clone())?;
+        }
+        let meta = driver.select(setup.composition)?;
+        let blur = setup.motion_blur.or(meta.motion_blur);
+        let samples = blur.map_or(1, |blur| blur.samples);
+        let shutter = blur.map_or(0.0, |blur| blur.shutter_angle / 360.0);
+        let offsets = (0..samples).map(|index| f64::from(index) / f64::from(samples) * shutter).collect();
+        // Images arrive as bytes in the mount batch and decode synchronously, so there is nothing asynchronous to
+        // wait on; the hook reports whether the preload of the last list stayed clean.
+        let ready = Arc::new(AtomicBool::new(true));
+        let ready_flag = ready.clone();
+        driver.set_ready_hook(move || ready_flag.load(Ordering::Relaxed));
+        let mut scene = Scene::new(meta.size(), setup.scale);
+        scene.set_background(meta.background);
+        let mut preloader = Painter::new();
+        configure(&mut preloader, &assets);
+        let videos = VideoFrames::new(assets.clone(), setup.decoders);
+        Ok(Self {
+            driver,
+            scene,
+            fonts,
+            assets,
+            gpu: setup.gpu,
+            gpu_checked: false,
+            preloader,
+            videos,
+            gpu_views: setup.views.map(GpuFrames::new),
+            seen_images: HashSet::new(),
+            ready,
+            meta,
+            offsets,
+            samples,
+        })
+    }
+
+    pub(crate) fn meta(&self) -> &CompositionMeta {
+        &self.meta
+    }
+
+    /// The audio clips the composition has registered so far.
+    pub(crate) fn audio_clips(&self) -> Vec<crate::AudioClip> {
+        self.driver.audio_clips()
+    }
+
+    /// The font registry the engine lays text out with; a painter reads the same one.
+    pub(crate) fn fonts(&self) -> Arc<FontRegistry> {
+        self.fonts.clone()
+    }
+
+    /// The app's assets, which a painter and the audio read.
+    pub(crate) fn assets(&self) -> AssetResolver {
+        self.assets.clone()
+    }
+
+    /// The video pictures of this engine, for the audio that a video's sound adds.
+    pub(crate) fn videos(&mut self) -> &mut VideoFrames {
+        &mut self.videos
+    }
+
+    /// How many views of a kind the scene left out of the picture.
+    pub(crate) fn views_left_out(&self, kind: &str) -> usize {
+        self.scene.stats().views_left_out(kind)
+    }
+
+    /// Steps `frame`, which must be the frame after the last one stepped (the first is 0). With `paint` off the
+    /// engine still moves on, but no list is built. Every sub-frame reports its scroll and shader changes, painted or not.
+    pub(crate) fn step(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
+        let mut subframes = SubFrames::new();
+        for &offset in &self.offsets {
+            let output = self.driver.step_at(frame, offset)?;
+            for batch in &output.batches {
+                self.scene.apply(batch);
+            }
+            let finished = self.scene.tick(output.time);
+            self.driver.report_finished(finished)?;
+            report_scrolls(&mut self.driver, &mut self.scene, output.time)?;
+            report_shaders(&mut self.driver, &mut self.scene, self.gpu.as_deref(), &mut self.gpu_checked)?;
+            if let Some(views) = self.gpu_views.as_mut() {
+                views.step(&self.driver, &mut self.scene, output.time)?;
+            }
+            if !paint {
+                continue;
+            }
+            let mut list = self.scene.display_list();
+            if let Some(gpu) = self.gpu.as_deref()
+                && !self.gpu_checked
+                && list
+                    .items()
+                    .iter()
+                    .any(|item| matches!(item, DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. }))
+            {
+                require_gpu(gpu, &mut self.gpu_checked)?;
+            }
+            list.set_fonts(self.fonts.version());
+            self.videos.resolve(&mut list)?;
+            if let Some(views) = self.gpu_views.as_mut() {
+                views.resolve(&mut list)?;
+            }
+            if has_new_image(&list, &mut self.seen_images)
+                && let Some(error) = self.preloader.preload(&list).into_iter().next()
+            {
+                self.ready.store(false, Ordering::Relaxed);
+                return Err(Error::Render(error));
+            }
+            let hash = list.hash();
+            subframes.push(list, hash);
+        }
+        // A pass is a composition frame, whatever its sub-frames: decoders are aged once per frame.
+        self.videos.end_pass();
+        if !paint {
+            return Ok(None);
+        }
+        let (key, parts) = subframes.finish(self.samples);
+        Ok(Some(Stepped { key, parts, total: self.samples }))
+    }
+}
+
+/// Paints stepped frames the way the paint workers do: a single list straight, several averaged.
+pub(crate) struct FramePainter {
+    painter: Painter,
+    blur: BlurBuffers,
+}
+
+impl FramePainter {
+    pub(crate) fn new(assets: &AssetResolver, fonts: Arc<FontRegistry>, gpu: Arc<nsh_render::Gpu>) -> Self {
+        let mut painter = Painter::new();
+        configure(&mut painter, assets);
+        painter.set_font_registry(fonts);
+        painter.set_gpu(gpu);
+        Self { painter, blur: BlurBuffers::default() }
+    }
+
+    pub(crate) fn paint(&mut self, stepped: &Stepped) -> Result<Frame, Error> {
+        match stepped.parts.as_slice() {
+            [(list, _)] => paint_list(&mut self.painter, list),
+            parts => blend(&mut self.painter, &mut self.blur, parts, stepped.total),
+        }
+    }
+}
+
+/// Paints one display list into a fresh straight-RGBA frame of its size.
+fn paint_list(painter: &mut Painter, list: &DisplayList) -> Result<Frame, Error> {
+    let width = list.size().width.round().max(1.0) as u32;
+    let height = list.size().height.round().max(1.0) as u32;
+    let mut buffer = vec![0u8; width as usize * height as usize * 4];
+    painter.paint(list, &mut buffer)?;
+    Ok(Frame::new(FrameSize::new(width, height), buffer)?)
+}
+
+/// Rejects a JPEG quality outside 1 to 100 before anything is rendered.
+fn check_format(format: ImageFormat) -> Result<(), Error> {
+    match format {
+        ImageFormat::Png => Ok(()),
+        ImageFormat::Jpeg { quality } if (1..=100).contains(&quality) => Ok(()),
+        ImageFormat::Jpeg { quality } => {
+            Err(Error::invalid(format!("JPEG quality must be between 1 and 100, got {quality}")))
+        }
+    }
+}
+
+/// The video file a render is writing. It is removed unless the render renamed it into place.
+struct PartialVideo {
+    path: PathBuf,
+    cancel: Cancel,
+    keep: bool,
+}
+
+impl Drop for PartialVideo {
+    fn drop(&mut self) {
+        if !self.keep {
+            // Best effort: the file may be gone already, or Windows may still hold it.
+            let _ = std::fs::remove_file(&self.path);
+        }
+        self.cancel.close_partial();
+    }
+}
+
+/// Reserves the file a video is written to before it is renamed onto `output`: an empty file, created
+/// exclusively, so two renders cannot pick the same name. The process id keeps other processes apart and a
+/// counter moves past names already taken. The name keeps the extension so that ffmpeg picks the container.
+pub fn partial_path(output: &Path) -> std::io::Result<PathBuf> {
+    let stem = output.file_stem().unwrap_or_default().to_os_string();
+    let extension = output.extension().map(OsStr::to_os_string);
+    let named = |suffix: &str| {
+        let mut name = stem.clone();
+        name.push(format!(".partial-{}{suffix}", std::process::id()));
+        if let Some(extension) = &extension {
+            name.push(".");
+            name.push(extension);
+        }
+        output.with_file_name(name)
+    };
+    let mut counter = 0;
+    loop {
+        let suffix = if counter == 0 { String::new() } else { format!("-{counter}") };
+        let candidate = named(&suffix);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => counter += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Refuses an output that cannot be written before ffmpeg starts: a directory, or a missing parent.
+fn check_output(output: &Path) -> Result<(), Error> {
+    if output.is_dir() {
+        return Err(Error::invalid(format!("{} is a directory; name the video file", output.display())));
+    }
+    if let Some(parent) = output.parent().filter(|parent| !parent.as_os_str().is_empty())
+        && !parent.is_dir()
+    {
+        // The code ffmpeg gives when it cannot open the file, so a missing directory has one error code.
+        return Err(Error::Media(nsh_media::MediaError::FfmpegFailed {
+            status: format!("the output directory {} does not exist", parent.display()),
+            stderr_tail: String::new(),
+        }));
+    }
+    Ok(())
+}
+
 /// Reorders painted frames, keeps the pixels of a frame that held ones repeat,
-/// and writes every index to the ordered writer exactly once.
+/// and writes every index to the ordered writer exactly once. After a cancel it
+/// writes nothing more and stops ffmpeg with a bounded wait.
 fn pump_frames(
     writer: OrderedWriter,
     jobs: Receiver<FrameJob>,
     hashes: bool,
     first: u32,
+    total: u32,
     events: Sender<Event>,
+    cancel: Cancel,
+    flatten: bool,
 ) -> Result<(), Error> {
     let sender = writer.sender();
-    let result = (|| -> Result<(), Error> {
+    // Ok(true) when every frame of the range was written.
+    let result = (|| -> Result<bool, Error> {
         let mut pending: BTreeMap<u32, FrameKind> = BTreeMap::new();
         let mut next = first;
         let mut held: Option<(u32, Frame)> = None;
         let mut held_pixels: Option<Frame> = None;
         for job in jobs {
+            // Keep receiving so the painters can finish, but write nothing after the cancel.
+            if cancel.is_cancelled() {
+                continue;
+            }
             pending.insert(job.index, job.kind);
             while let Some(kind) = pending.remove(&next) {
                 match kind {
                     FrameKind::Paint(frame) => {
+                        let frame = if flatten { flatten_over_black(&frame)? } else { frame };
                         if let Some((index, previous)) = held.take() {
                             write_frame(&sender, hashes, &events, first, index, previous, false)?;
                         }
@@ -678,19 +1597,25 @@ fn pump_frames(
                 next = next.saturating_add(1);
             }
         }
-        if let Some((index, frame)) = held.take() {
+        // A cancelled render writes nothing more, the held frame included.
+        if let Some((index, frame)) = held.take().filter(|_| !cancel.is_cancelled()) {
             write_frame(&sender, hashes, &events, first, index, frame, false)?;
         }
-        Ok(())
+        Ok(next.saturating_sub(first) == total)
     })();
     drop(sender);
+    if matches!(result, Ok(false)) && cancel.is_cancelled() {
+        // The stop is the cause; ffmpeg's exit status after a cut stream is not an error to report.
+        let _ = writer.abort(CANCEL_GRACE);
+        return Err(Error::Cancelled);
+    }
     // Finish even after an error: when ffmpeg died, its stderr names the cause,
     // while the pump only sees a closed writer channel.
     let finished = writer.finish().map_err(Error::Media);
     match (result, finished) {
         (Err(error), Err(finish)) if writer_stopped(&error, WRITER_STOPPED) => Err(finish),
         (Err(error), _) => Err(error),
-        (Ok(()), finished) => finished.map(|_| ()),
+        (Ok(_), finished) => finished.map(|_| ()),
     }
 }
 
@@ -719,25 +1644,82 @@ fn write_frame(
     Ok(())
 }
 
-/// The audio pre-pass: registers every `<Audio>` the composition mounts over
-/// its whole duration, then drops the engine. Audio must be known before ffmpeg
-/// starts, and a clip inside a `<Sequence>` only posts when that sequence shows.
-fn collect_audio(bundle: &Bundle, config: &RunConfig) -> Result<Vec<crate::AudioClip>, Error> {
-    let viewport = Size::new(Points(1920.0), Points(1080.0));
-    let mut driver = Driver::start(bundle, viewport, 1.0, SkiaTextEngine::new())?;
-    if let Some(props) = &config.props {
-        driver.set_props(props.clone())?;
-    }
-    let meta = driver.select(config.composition.as_deref())?;
+/// What the audio pre-pass steps the composition with: the render's own settings, so the clips it finds are the render's.
+struct AudioPass<'a> {
+    props: Option<&'a Value>,
+    composition: Option<&'a str>,
+    system_fonts: bool,
+    motion_blur: Option<MotionBlur>,
+    scale: f32,
+}
+
+/// The audio pre-pass: registers every `<Audio>` the composition mounts over its whole duration, then drops the
+/// engine. Audio must be known before ffmpeg starts, and a clip inside a `<Sequence>` or a list row only posts when
+/// it mounts. The pre-pass feeds the engine what a render feeds it, sub-frame by sub-frame: the scroll reports, the
+/// shader readiness and the cancel check. It does not paint: no display list, no image preload, no video decode.
+/// GPU views are not drawn here, so the events a view emits are the one thing the pre-pass does not see.
+fn collect_audio(
+    bundle: &Bundle,
+    pass: AudioPass<'_>,
+    cancel: &Cancel,
+) -> Result<(Vec<crate::AudioClip>, CompositionMeta), Error> {
+    let check = cancel.clone();
+    let mut stepper = Stepper::start(
+        bundle,
+        StepSetup {
+            scale: pass.scale,
+            props: pass.props,
+            composition: pass.composition,
+            motion_blur: pass.motion_blur,
+            system_fonts: pass.system_fonts,
+            decoders: DecoderKill::default(),
+            gpu: None,
+            views: None,
+            warnings: false,
+        },
+        move || check.is_cancelled(),
+    )?;
+    let meta = stepper.meta().clone();
     for frame in 0..meta.duration_in_frames {
-        driver.step(frame)?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        stepper.step(frame, false)?;
     }
-    Ok(driver.audio_clips())
+    Ok((stepper.audio_clips(), meta))
+}
+
+/// Muxes the composition's audio over its whole length into an AAC file at `output`. Returns false, and
+/// writes nothing, when no clip is audible. The exact preview serves the file.
+pub(crate) fn audio_track(
+    bundle: &Bundle,
+    props: Option<&Value>,
+    composition: Option<&str>,
+    system_fonts: bool,
+    cancel: &Cancel,
+    output: &Path,
+) -> Result<bool, Error> {
+    let pass = AudioPass { props, composition, system_fonts, motion_blur: None, scale: 1.0 };
+    let (clips, meta) = collect_audio(bundle, pass, cancel)?;
+    let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
+    let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
+    let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
+    let inputs = audio_inputs(&clips, &assets, &mut videos, 0.0, duration_s)?;
+    if inputs.is_empty() {
+        return Ok(false);
+    }
+    let encoded = nsh_media::encode_audio(output, &inputs, duration_s, || cancel.is_cancelled());
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    encoded?;
+    Ok(true)
 }
 
 fn audio_inputs(
     clips: &[crate::AudioClip],
-    asset_root: &Path,
+    assets: &AssetResolver,
+    videos: &mut VideoFrames,
     range_start_s: f64,
     range_duration_s: f64,
 ) -> Result<Vec<AudioInput>, Error> {
@@ -764,7 +1746,13 @@ fn audio_inputs(
         if source_end.is_some_and(|end| end <= trim_start_s) {
             continue;
         }
-        let mut input = AudioInput::new(resolve_audio(&clip.src, asset_root)?);
+        let what = if clip.from_video { "video" } else { "audio" };
+        let path = resolve_media(&clip.src, assets, what)?;
+        // A <Video>'s sound is optional: a file without an audio stream has nothing to mix.
+        if clip.from_video && !videos.has_audio(&clip.src)? {
+            continue;
+        }
+        let mut input = AudioInput::new(path);
         input.start_s = start_s;
         input.trim_start_s = trim_start_s;
         input.trim_end_s = source_end;
@@ -774,24 +1762,29 @@ fn audio_inputs(
     Ok(inputs)
 }
 
-fn resolve_audio(src: &str, asset_root: &Path) -> Result<PathBuf, Error> {
+/// The local file a `<Audio>` or `<Video>` source names: `asset:/` is the app's, a relative path is from it.
+pub(crate) fn resolve_media(src: &str, assets: &AssetResolver, what: &str) -> Result<PathBuf, Error> {
     if src.starts_with("http://") || src.starts_with("https://") {
-        return Err(Error::invalid(format!("audio {src:?} is a URL: a headless render only muxes local files")));
+        return Err(Error::invalid(format!("{what} {src:?} is a URL: a headless render only reads local files")));
     }
     if src.starts_with("data:") {
-        return Err(Error::invalid("audio data URIs are not supported yet: use a file path or an asset import"));
+        return Err(Error::invalid(format!(
+            "{what} data URIs are not supported yet: use a file path or an asset import"
+        )));
     }
     let path = if let Some(rest) = src.strip_prefix("asset:/") {
-        asset_root.join(rest)
+        assets.file(rest)
     } else if Path::new(src).is_absolute() {
         PathBuf::from(src)
     } else {
-        asset_root.join(src)
+        assets.root().join(src)
     };
+    // Bundle paths are canonical, which on Windows means \\?\ prefixed; ffmpeg is handed the plain form.
+    let path = strip_verbatim(path);
     let metadata =
-        std::fs::metadata(&path).map_err(|error| Error::io(format!("reading audio {}", path.display()), error))?;
+        std::fs::metadata(&path).map_err(|error| Error::io(format!("reading {what} {}", path.display()), error))?;
     if !metadata.is_file() {
-        return Err(Error::invalid(format!("audio {} is not a file", path.display())));
+        return Err(Error::invalid(format!("{what} {} is not a file", path.display())));
     }
     Ok(path)
 }
@@ -830,11 +1823,17 @@ fn fps_from_f64(fps: f64) -> Result<Fps, Error> {
 /// True when the list draws an image key the render has not seen yet.
 fn has_new_image(list: &DisplayList, seen: &mut HashSet<Arc<str>>) -> bool {
     let mut new = false;
-    for item in list.items() {
-        if let DisplayItem::Image(image) = item {
-            new |= seen.insert(image.key.clone());
+    // Visits the pictures nested in transitions too: a clip shown only in a `from` picture still needs its frame.
+    list.visit(&mut |item| match item {
+        // A pixel image's key names no file, and each frame's key is new: neither is kept.
+        DisplayItem::Image(image) if image.pixels.is_none() => new |= seen.insert(image.key.clone()),
+        DisplayItem::Canvas(canvas) => {
+            for image in canvas.drawing.images() {
+                new |= seen.insert(image.uri.clone());
+            }
         }
-    }
+        _ => {}
+    });
     new
 }
 
@@ -855,7 +1854,48 @@ fn write_hashes(path: &Path, hashes: &BTreeMap<u32, [u8; 32]>) -> Result<(), Err
 
 #[cfg(test)]
 mod tests {
+    fn assets_at(dir: &Path) -> AssetResolver {
+        AssetResolver::new(dir, &[]).expect("resolves")
+    }
+
     use super::*;
+    use crate::bundle::verbatim_text;
+
+    #[test]
+    fn a_paint_failure_on_one_frame_ends_the_render_with_that_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/animated.tsx"),
+        )
+        .unwrap();
+        let entry = dir.path().join("video.tsx");
+        std::fs::write(&entry, source.replace("durationInFrames={12}", "durationInFrames={400}")).unwrap();
+        let mut job = FramesJob::new(&entry, dir.path().join("frames"));
+        job.concurrency = Some(4);
+        let stepped = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = stepped.clone();
+        // No other test of this binary paints this many frames, so none meets the failure.
+        INJECTED_PAINT_FAILURE.store(120, Ordering::SeqCst);
+        let result = render_frames(&job, move |progress| {
+            seen.fetch_max(progress.frame, Ordering::SeqCst);
+        });
+        INJECTED_PAINT_FAILURE.store(u32::MAX, Ordering::SeqCst);
+        let error = result.expect_err("the render fails with the painter's error");
+        assert!(error.to_string().contains("an injected paint failure"), "{error}");
+        let last = stepped.load(Ordering::SeqCst);
+        assert!(last < 300, "stepping stopped at frame {last} of 400, not at the end");
+    }
+
+    #[test]
+    fn a_clip_that_a_scroll_mounts_is_in_the_pre_pass() {
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/scroll-audio.tsx");
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass { props: None, composition: None, system_fonts: false, motion_blur: None, scale: 1.0 };
+        let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(clips.len(), 1, "the row the scroll at frame 5 brings into view mounts its clip");
+        // A clip starts where its <Sequence> does, whenever it mounts.
+        assert_eq!(clips[0].start_s, 0.0);
+    }
 
     #[test]
     fn frame_rates_become_exact_rationals() {
@@ -865,6 +1905,10 @@ mod tests {
         assert_eq!(fps_from_f64(12.5).unwrap().as_arg(), "12500/1000");
         assert!(fps_from_f64(0.0).is_err());
         assert!(fps_from_f64(f64::NAN).is_err());
+    }
+
+    fn videos(dir: &Path) -> VideoFrames {
+        VideoFrames::new(assets_at(dir), DecoderKill::default())
     }
 
     #[test]
@@ -878,17 +1922,32 @@ mod tests {
             trim_start_s,
             trim_end_s,
             volume: 0.5,
+            from_video: false,
         };
 
         // A clip that began before the range starts at once, mid-source.
-        let shifted = audio_inputs(&[clip(1.0, Some(2.0), 0.25, Some(1.25))], dir.path(), 1.5, 1.0).unwrap();
+        let shifted = audio_inputs(
+            &[clip(1.0, Some(2.0), 0.25, Some(1.25))],
+            &assets_at(dir.path()),
+            &mut videos(dir.path()),
+            1.5,
+            1.0,
+        )
+        .unwrap();
         assert_eq!(shifted.len(), 1);
         assert_eq!(shifted[0].start_s, 0.0);
         assert_eq!(shifted[0].trim_start_s, 0.75);
         assert_eq!(shifted[0].trim_end_s, Some(1.25));
 
         // A clip wholly inside the range keeps its trim and shifts its start.
-        let inside = audio_inputs(&[clip(2.0, Some(2.5), 0.25, None)], dir.path(), 1.5, 1.0).unwrap();
+        let inside = audio_inputs(
+            &[clip(2.0, Some(2.5), 0.25, None)],
+            &assets_at(dir.path()),
+            &mut videos(dir.path()),
+            1.5,
+            1.0,
+        )
+        .unwrap();
         assert_eq!(inside.len(), 1);
         assert_eq!(inside[0].start_s, 0.5);
         assert_eq!(inside[0].trim_start_s, 0.25);
@@ -897,7 +1956,8 @@ mod tests {
         // Clips that end before the range or start after it are not muxed.
         let outside = audio_inputs(
             &[clip(0.0, Some(1.0), 0.0, None), clip(3.0, Some(4.0), 0.0, None), clip(4.0, None, 0.0, None)],
-            dir.path(),
+            &assets_at(dir.path()),
+            &mut videos(dir.path()),
             1.5,
             1.0,
         )
@@ -913,8 +1973,34 @@ mod tests {
         work.send(Task::Duplicate { index: 3 }).unwrap();
         drop(work);
         let (events, _received) = mpsc::channel();
-        let result = paint(Sink::Pump(pump), Arc::new(Mutex::new(tasks)), events, PathBuf::new());
+        let fonts = Arc::new(FontRegistry::new(false));
+        let result = paint(
+            Sink::Pump(pump),
+            Arc::new(Mutex::new(tasks)),
+            events,
+            assets_at(&PathBuf::new()),
+            fonts,
+            nsh_render::Gpu::lazy(),
+        );
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_dropped_for_ffmpeg() {
+        assert_eq!(verbatim_text(r"\\?\C:\clips\a.wav").as_deref(), Some(r"C:\clips\a.wav"));
+        assert_eq!(verbatim_text(r"\\?\UNC\server\share\a.wav").as_deref(), Some(r"\\server\share\a.wav"));
+        assert_eq!(verbatim_text(r"C:\clips\a.wav"), None);
+    }
+
+    #[test]
+    fn the_partial_video_is_named_for_this_process_and_skips_taken_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("demo.mp4");
+        let pid = std::process::id();
+        let first = partial_path(&output).unwrap();
+        assert_eq!(first, dir.path().join(format!("demo.partial-{pid}.mp4")));
+        assert!(first.is_file(), "the name is reserved on disk");
+        assert_eq!(partial_path(&output).unwrap(), dir.path().join(format!("demo.partial-{pid}-1.mp4")));
     }
 
     #[test]
@@ -922,5 +2008,104 @@ mod tests {
         assert!(FrameRange::new(5, 4).is_err());
         assert_eq!(FrameRange::new(5, 5).unwrap().count(), 1);
         assert_eq!(FrameRange::new(0, 9).unwrap().count(), 10);
+    }
+
+    #[test]
+    fn a_blend_of_one_level_returns_that_level() {
+        for level in 0..=255u8 {
+            let mut sums = vec![0u32; 4];
+            accumulate(&[level, level, level, 255], 3, &mut sums);
+            let mut out = [0u8; 4];
+            resolve(&sums, 3, &mut out);
+            assert_eq!(out, [level, level, level, 255], "level {level}");
+        }
+    }
+
+    #[test]
+    fn a_blend_of_black_and_white_averages_in_linear_light() {
+        // Half of linear light is about 188 in sRGB; averaging the 8-bit levels would give 128.
+        let mut sums = vec![0u32; 4];
+        accumulate(&[0, 0, 0, 255], 1, &mut sums);
+        accumulate(&[255, 255, 255, 255], 1, &mut sums);
+        let mut out = [0u8; 4];
+        resolve(&sums, 2, &mut out);
+        assert!((187..=188).contains(&out[0]), "{out:?}");
+        assert_eq!(out[3], 255);
+    }
+
+    #[test]
+    fn a_clear_sub_frame_only_lowers_the_alpha() {
+        let mut sums = vec![0u32; 4];
+        accumulate(&[255, 0, 0, 255], 1, &mut sums);
+        accumulate(&[0, 0, 0, 0], 1, &mut sums);
+        let mut out = [0u8; 4];
+        resolve(&sums, 2, &mut out);
+        assert!(out[0] >= 253 && out[1] == 0 && out[2] == 0, "{out:?}");
+        assert_eq!(out[3], 128);
+    }
+
+    #[test]
+    fn the_srgb_tables_invert_each_other_on_every_level() {
+        for level in 0..=255usize {
+            assert_eq!(usize::from(LINEAR_TO_SRGB[usize::from(SRGB_TO_LINEAR[level])]), level);
+        }
+    }
+
+    #[test]
+    fn a_render_that_leaves_nothing_out_names_nothing() {
+        assert!(left_out(|_| 0).is_empty());
+    }
+
+    #[test]
+    fn what_a_render_leaves_out_is_named_in_the_fixed_order() {
+        let out = left_out(|kind| match kind {
+            "GpuView" => 2,
+            "Component" => 1,
+            "Navigation header" => 0,
+            _ => 0,
+        });
+        assert_eq!(out, vec![("Component".to_owned(), 1), ("GpuView".to_owned(), 2)]);
+    }
+
+    #[test]
+    fn has_new_image_sees_an_image_nested_in_a_transition_picture() {
+        use nsh_core::shader::Shader;
+        use nsh_scene::display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba, ShaderItem, Size};
+        use std::collections::HashSet;
+        let image = DisplayItem::Image(ImageItem {
+            rect: Rect::new(0.0, 0.0, 64.0, 48.0),
+            radii: Radii::uniform(0.0),
+            key: Arc::from("picture-key"),
+            data: None,
+            fit: ImageFit::Contain,
+            natural_size: None,
+            position_x: AxisPosition::CENTER,
+            position_y: AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+            pixels: None,
+        });
+        let mut before = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::TRANSPARENT);
+        before.push(image);
+        let item = ShaderItem {
+            shader: Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }").expect("compiles"),
+            words: Arc::from(Vec::new()),
+            size: Size::new(64.0, 48.0),
+            scale: 1.0,
+            time_s: 0.0,
+            progress: 0.5,
+            overflow: 0.0,
+            render_scale: 1.0,
+            role: nsh_core::shader::ShaderRole::Transition,
+            from: Some(Arc::new(before)),
+            clear: Rgba::TRANSPARENT,
+        };
+        let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::TRANSPARENT);
+        list.push(DisplayItem::SaveLayerShader { item });
+        list.push(DisplayItem::RestoreLayer);
+        let mut seen = HashSet::new();
+        assert!(has_new_image(&list, &mut seen), "the clip in the 'from' picture is new");
+        assert!(!has_new_image(&list, &mut seen), "its key is kept after the first frame");
     }
 }

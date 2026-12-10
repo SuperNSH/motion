@@ -1,14 +1,22 @@
-//! The CLI's failure contract: a dead encoder or an unwritable output path
-//! fails fast with a typed code instead of hanging the pipeline. Every run has
-//! a hard timeout so a regression fails the test rather than blocking forever.
+//! The CLI's failure contract: a dead or stalled encoder, or an unwritable output path, fails with a typed
+//! code instead of hanging, and an interrupt stops a render with status 130 and no partial video. Every run
+//! has a hard timeout so a regression fails the test rather than blocking forever.
 
+#[cfg(unix)]
+use std::{
+    io::{BufRead, BufReader},
+    os::unix::process::CommandExt,
+    process::{Child, ExitStatus},
+    sync::mpsc,
+};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
-const TIMEOUT: Duration = Duration::from_secs(10);
+// Generous: a loaded CI machine can take many seconds to start a render.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_nsh-motion")
@@ -18,27 +26,82 @@ fn scratch(name: &str) -> tempfile::TempDir {
     tempfile::Builder::new().prefix(&format!("nsh-motion-cli-{name}-")).tempdir().expect("a temp dir")
 }
 
-fn write_composition(dir: &Path) -> PathBuf {
+/// A short composition; `size` is the frame size, so a 1920x1080 one fills a pipe quickly.
+fn write_composition(dir: &Path, width: u32, height: u32) -> PathBuf {
     let entry = dir.join("video.tsx");
     std::fs::write(
         &entry,
-        r##"import { mount, Text } from "nsh";
-import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+        format!(
+            r##"import {{ mount, Text }} from "nsh";
+import {{ AbsoluteFill, Composition, useCurrentFrame }} from "nsh-motion";
 
-function Scene() {
+function Scene() {{
   const frame = useCurrentFrame();
   return (
-    <AbsoluteFill style={{ backgroundColor: "#101820" }}>
-      <Text style={{ color: "#ffffff" }}>{`frame ${frame()}`}</Text>
+    <AbsoluteFill style={{{{ backgroundColor: "#101820" }}}}>
+      <Text style={{{{ color: "#ffffff" }}}}>{{`frame ${{frame()}}`}}</Text>
     </AbsoluteFill>
   );
-}
+}}
 
-mount(() => <Composition id="main" width={320} height={180} fps={30} durationInFrames={10000} component={Scene} />);
-"##,
+mount(() => <Composition id="main" width={{{width}}} height={{{height}}} fps={{30}} durationInFrames={{10000}} component={{Scene}} />);
+"##
+        ),
     )
     .unwrap();
     entry
+}
+
+/// A fake ffmpeg that exits with status 1 without reading its input.
+#[cfg(unix)]
+fn exiting_ffmpeg(dir: &Path) -> PathBuf {
+    let fake = dir.join("false-ffmpeg");
+    std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+    make_executable(&fake);
+    fake
+}
+
+/// A fake ffmpeg that exits with status 1 without reading its input.
+#[cfg(windows)]
+fn exiting_ffmpeg(dir: &Path) -> PathBuf {
+    let fake = dir.join("false-ffmpeg.bat");
+    std::fs::write(&fake, "@exit /b 1\r\n").unwrap();
+    fake
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
+/// A fake ffmpeg that records its pid in `$NSH_FAKE_PIDFILE`, creates its output like ffmpeg does, logs
+/// any SIGINT in `$NSH_FAKE_LOG`, and drains stdin until it closes.
+#[cfg(unix)]
+fn recording_ffmpeg(dir: &Path) -> PathBuf {
+    let fake = dir.join("recording-ffmpeg");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\ntrap 'echo got-int >> \"$NSH_FAKE_LOG\"' INT\necho $$ > \"$NSH_FAKE_PIDFILE\"\nfor last; do :; done\n: > \"$last\"\ncat > /dev/null\n",
+    )
+    .unwrap();
+    make_executable(&fake);
+    fake
+}
+
+/// A fake ffmpeg that creates its output, then sleeps without reading stdin: a stalled encoder. `exec`
+/// makes the sleep the script's own process, so the pid file names the process that holds the pipe.
+#[cfg(unix)]
+fn stalled_ffmpeg(dir: &Path) -> PathBuf {
+    let fake = dir.join("stalled-ffmpeg");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho $$ > \"$NSH_FAKE_PIDFILE\"\nfor last; do :; done\n: > \"$last\"\nexec sleep 100\n",
+    )
+    .unwrap();
+    make_executable(&fake);
+    fake
 }
 
 fn run(command: &mut Command) -> Output {
@@ -57,15 +120,118 @@ fn run(command: &mut Command) -> Output {
     }
 }
 
+#[cfg(unix)]
+fn wait_for_exit(child: &mut Child, within: Duration) -> ExitStatus {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().expect("the CLI is waited on") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("the CLI did not exit within {within:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Files in `dir` whose name marks them as a partial video.
+#[cfg(unix)]
+fn partial_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().contains(".partial")))
+        .collect()
+}
+
+#[cfg(unix)]
+fn assert_process_gone(pid_file: &Path) {
+    let pid = std::fs::read_to_string(pid_file).expect("ffmpeg started").trim().to_owned();
+    let alive = Command::new("kill").args(["-0", &pid]).status().expect("kill runs");
+    assert!(!alive.success(), "ffmpeg {pid} outlived the CLI");
+}
+
+/// One render stopped by a signal, with what was left behind.
+#[cfg(unix)]
+struct Interrupted {
+    status: ExitStatus,
+    stderr: String,
+    dir: tempfile::TempDir,
+    output: PathBuf,
+    pid_file: PathBuf,
+    signal_log: PathBuf,
+}
+
+/// Starts a render into a fake ffmpeg, waits for the first progress line, then sends `signal` to the CLI,
+/// or to its whole process group when `group` is set, as a terminal does.
+#[cfg(unix)]
+fn interrupt_render(signal: &str, group: bool) -> Interrupted {
+    let dir = scratch("interrupt");
+    let entry = write_composition(dir.path(), 320, 180);
+    let fake = recording_ffmpeg(dir.path());
+    let output = dir.path().join("out.mp4");
+    std::fs::write(&output, b"previous").unwrap();
+    let pid_file = dir.path().join("ffmpeg.pid");
+    let signal_log = dir.path().join("signals.log");
+
+    let mut command = Command::new(binary());
+    command
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&output)
+        .args(["--hardware", "software"])
+        .env("FFMPEG", &fake)
+        .env("NSH_FAKE_PIDFILE", &pid_file)
+        .env("NSH_FAKE_LOG", &signal_log)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if group {
+        // The test's own group stays out of the signal.
+        command.process_group(0);
+    }
+    let mut child = command.spawn().expect("the CLI starts");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (lines_sender, lines) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            all.push_str(&line);
+            all.push('\n');
+            let _ = lines_sender.send(line);
+        }
+        all
+    });
+    // The first progress line means frames are flowing, so the signal lands mid-render.
+    loop {
+        let line = lines.recv_timeout(TIMEOUT).expect("a progress line before the timeout");
+        if line.starts_with("frame ") {
+            break;
+        }
+    }
+    let target = if group { format!("-{}", child.id()) } else { child.id().to_string() };
+    let sent = Command::new("kill").arg(format!("-{signal}")).arg(target).status().expect("kill runs");
+    assert!(sent.success());
+    let status = wait_for_exit(&mut child, TIMEOUT);
+    let stderr = reader.join().expect("the stderr reader");
+    Interrupted { status, stderr, dir, output, pid_file, signal_log }
+}
+
+#[cfg(unix)]
+fn assert_stopped_cleanly(run: &Interrupted) {
+    assert_eq!(run.status.code(), Some(130), "{}", run.stderr);
+    assert!(run.stderr.lines().any(|line| line == "interrupted"), "{}", run.stderr);
+    assert_eq!(std::fs::read(&run.output).unwrap(), b"previous", "the previous output is untouched");
+    assert!(partial_files(run.dir.path()).is_empty(), "the partial video is removed");
+    assert_process_gone(&run.pid_file);
+}
+
 #[test]
 fn an_ffmpeg_that_exits_immediately_fails_the_render() {
     let dir = scratch("ffmpeg-exits");
-    let entry = write_composition(dir.path());
-    let fake = dir.path().join("false-ffmpeg");
-    std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
-    let mut permissions = std::fs::metadata(&fake).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&fake, permissions).unwrap();
+    let entry = write_composition(dir.path(), 320, 180);
+    let fake = exiting_ffmpeg(dir.path());
 
     let output = run(Command::new(binary())
         .arg("render")
@@ -79,10 +245,162 @@ fn an_ffmpeg_that_exits_immediately_fails_the_render() {
     assert!(stderr.contains("ERR_MEDIA_FFMPEG_FAILED"), "{stderr}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_failing_encoder_leaves_no_partial_video() {
+    let dir = scratch("failing-encoder");
+    let entry = write_composition(dir.path(), 320, 180);
+    // Creates its output like ffmpeg does, then fails after the first frame arrives.
+    let fake = dir.path().join("failing-ffmpeg");
+    std::fs::write(&fake, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\nexit 1\n").unwrap();
+    make_executable(&fake);
+    let output_path = dir.path().join("out.mp4");
+
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&output_path)
+        .args(["--hardware", "software"])
+        .env("FFMPEG", &fake));
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("ERR_MEDIA_FFMPEG_FAILED"), "{stderr}");
+    assert!(!output_path.exists(), "no video under the final name");
+    assert!(partial_files(dir.path()).is_empty(), "the partial video is removed");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interrupt_stops_the_render_and_removes_the_partial_video() {
+    let run = interrupt_render("INT", false);
+    assert_stopped_cleanly(&run);
+    assert!(run.stderr.contains("interrupting (press Ctrl-C again to exit now)"), "{}", run.stderr);
+    assert!(!run.signal_log.exists(), "only the CLI was signalled");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sigterm_stops_the_render_the_same_way() {
+    let run = interrupt_render("TERM", false);
+    assert_stopped_cleanly(&run);
+}
+
+/// A terminal's Ctrl-C reaches every process in the foreground group. The fake ffmpeg traps SIGINT, so
+/// if it were in that group the log would show it; the render must stop it by closing stdin instead.
+#[cfg(unix)]
+#[test]
+fn an_interrupt_to_the_whole_group_does_not_reach_ffmpeg() {
+    let run = interrupt_render("INT", true);
+    assert_stopped_cleanly(&run);
+    assert!(!run.signal_log.exists(), "ffmpeg received the group's SIGINT");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stalled_ffmpeg_is_killed_and_the_interrupt_still_ends_the_render() {
+    let dir = scratch("stalled");
+    let entry = write_composition(dir.path(), 1920, 1080);
+    let fake = stalled_ffmpeg(dir.path());
+    let pid_file = dir.path().join("ffmpeg.pid");
+    let output = dir.path().join("out.mp4");
+    std::fs::write(&output, b"previous").unwrap();
+
+    let mut child = Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&output)
+        .args(["--hardware", "software"])
+        .env("FFMPEG", &fake)
+        .env("NSH_FAKE_PIDFILE", &pid_file)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the CLI starts");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (lines_sender, lines) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            all.push_str(&line);
+            all.push('\n');
+            let _ = lines_sender.send(line);
+        }
+        all
+    });
+    // A few frames reach the pipe before the writer blocks on the stalled ffmpeg.
+    loop {
+        let line = lines.recv_timeout(TIMEOUT).expect("a progress line before the timeout");
+        if line.starts_with("frame ") {
+            break;
+        }
+    }
+    let started = Instant::now();
+    let sent = Command::new("kill").arg("-INT").arg(child.id().to_string()).status().expect("kill runs");
+    assert!(sent.success());
+    let status = wait_for_exit(&mut child, TIMEOUT);
+    let stderr = reader.join().expect("the stderr reader");
+    // The stalled ffmpeg only ends when the 5 s grace after the cancel kills it.
+    assert!(started.elapsed() >= Duration::from_secs(4), "the stall ended after {:?}", started.elapsed());
+
+    assert_eq!(status.code(), Some(130), "{stderr}");
+    assert!(stderr.lines().any(|line| line == "interrupted"), "{stderr}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous", "the previous output is untouched");
+    assert!(partial_files(dir.path()).is_empty(), "the partial video is removed");
+    assert_process_gone(&pid_file);
+}
+
+/// The terminal closes after the first frame, then SIGHUP arrives. The write to stderr fails, and the
+/// cancel must still happen before anything is written.
+#[cfg(unix)]
+#[test]
+fn a_hangup_with_a_closed_terminal_still_stops_the_render() {
+    let dir = scratch("hangup");
+    let entry = write_composition(dir.path(), 320, 180);
+    let fake = recording_ffmpeg(dir.path());
+    let output = dir.path().join("out.mp4");
+    std::fs::write(&output, b"previous").unwrap();
+    let pid_file = dir.path().join("ffmpeg.pid");
+
+    let mut child = Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&output)
+        .args(["--hardware", "software"])
+        .env("FFMPEG", &fake)
+        .env("NSH_FAKE_PIDFILE", &pid_file)
+        .env("NSH_FAKE_LOG", dir.path().join("signals.log"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the CLI starts");
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    // Read to the first progress line, then close the read end: the terminal has gone away.
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(stderr.read_line(&mut line).expect("a line of stderr") > 0, "the CLI ended before its first frame");
+        if line.starts_with("frame ") {
+            break;
+        }
+    }
+    drop(stderr);
+    let sent = Command::new("kill").arg("-HUP").arg(child.id().to_string()).status().expect("kill runs");
+    assert!(sent.success());
+    let status = wait_for_exit(&mut child, TIMEOUT);
+
+    assert_eq!(status.code(), Some(130), "the hang-up cancels the render");
+    assert_eq!(std::fs::read(&output).unwrap(), b"previous", "the previous output is untouched");
+    assert!(partial_files(dir.path()).is_empty(), "the partial video is removed");
+    assert_process_gone(&pid_file);
+}
+
 #[test]
 fn a_missing_output_parent_fails_instead_of_hanging() {
     let dir = scratch("missing-parent");
-    let entry = write_composition(dir.path());
+    let entry = write_composition(dir.path(), 320, 180);
     let output = run(Command::new(binary())
         .arg("render")
         .arg(&entry)
@@ -97,7 +415,7 @@ fn a_missing_output_parent_fails_instead_of_hanging() {
 #[test]
 fn progress_prints_one_line_per_written_frame() {
     let dir = scratch("progress");
-    let entry = write_composition(dir.path());
+    let entry = write_composition(dir.path(), 320, 180);
     let output = run(Command::new(binary())
         .arg("frames")
         .arg(&entry)
@@ -113,7 +431,7 @@ fn progress_prints_one_line_per_written_frame() {
 #[test]
 fn an_out_of_range_concurrency_is_rejected() {
     let dir = scratch("concurrency");
-    let entry = write_composition(dir.path());
+    let entry = write_composition(dir.path(), 320, 180);
     for value in ["0", "257", "18446744073709551615"] {
         let output = run(Command::new(binary())
             .arg("render")
@@ -126,4 +444,383 @@ fn an_out_of_range_concurrency_is_rejected() {
         assert!(stderr.contains("ERR_MOTION_INVALID"), "{value}: {stderr}");
         assert!(stderr.contains("concurrency"), "{value}: {stderr}");
     }
+}
+
+#[test]
+fn frames_jpeg_prints_the_jpeg_format_and_writes_jpg_files() {
+    let dir = scratch("frames-jpeg");
+    let entry = write_composition(dir.path(), 320, 180);
+    let out = dir.path().join("frames");
+    let output = run(Command::new(binary())
+        .arg("frames")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&out)
+        .args(["--format", "jpeg", "--frames", "0-1", "--quiet"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("2 JPEG frames"), "{stdout}");
+    assert!(out.join("frame-00000.jpg").is_file() && out.join("frame-00001.jpg").is_file());
+    assert!(!out.join("frame-00000.png").exists());
+}
+
+#[test]
+fn shutter_without_motion_blur_is_a_usage_error() {
+    let dir = scratch("usage-shutter");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.mp4"))
+        .args(["--shutter", "90"]));
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--motion-blur"));
+}
+
+#[test]
+fn motion_blur_above_64_samples_is_a_usage_error() {
+    let dir = scratch("usage-blur");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.mp4"))
+        .args(["--motion-blur", "65"]));
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("1..=64"));
+}
+
+#[test]
+fn a_jpeg_quality_of_zero_is_a_usage_error() {
+    let dir = scratch("usage-quality");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary()).arg("frames").arg(&entry).arg("-o").arg(dir.path().join("frames")).args([
+        "--format",
+        "jpeg",
+        "--quality",
+        "0",
+    ]));
+    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("1..=100"));
+}
+
+#[test]
+fn still_writes_a_jpeg_for_an_upper_case_jpg_extension() {
+    let dir = scratch("still-upper");
+    let entry = write_composition(dir.path(), 320, 180);
+    let out = dir.path().join("poster.JPG");
+    let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&out));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let bytes = std::fs::read(&out).expect("the still");
+    assert_eq!(&bytes[..2], &[0xff, 0xd8], "a JPEG starts with its SOI marker");
+}
+
+#[test]
+fn system_fonts_are_opt_in_and_say_so() {
+    let dir = scratch("system-fonts");
+    let entry = write_composition(dir.path(), 320, 180);
+    let still = |name: &str, extra: &[&str]| {
+        run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(dir.path().join(name)).args(extra))
+    };
+    let off = still("off.png", &[]);
+    assert!(off.status.success(), "{}", String::from_utf8_lossy(&off.stderr));
+    assert!(!String::from_utf8_lossy(&off.stderr).contains("--system-fonts"));
+    let on = still("on.png", &["--system-fonts"]);
+    assert!(on.status.success(), "{}", String::from_utf8_lossy(&on.stderr));
+    assert!(String::from_utf8_lossy(&on.stderr).contains("--system-fonts is on"));
+}
+
+#[test]
+fn preview_without_nsh_names_the_install_command_and_the_video_alternative() {
+    let dir = scratch("preview-no-nsh");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary()).arg("preview").arg(&entry).env_remove("NSH").env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not on PATH"), "{stderr}");
+    assert!(stderr.contains("curl -fsSL https://nsh.dev/install.sh"), "{stderr}");
+    assert!(stderr.contains("preview --video"), "{stderr}");
+    // The check runs before anything is written.
+    assert!(!dir.path().join(".nsh-motion").exists());
+}
+
+#[test]
+fn preview_video_does_not_need_nsh() {
+    let dir = scratch("preview-video");
+    let missing = dir.path().join("missing.tsx");
+    let output = run(Command::new(binary())
+        .args(["preview", "--video"])
+        .arg(&missing)
+        .env_remove("NSH")
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("not on PATH"), "{stderr}");
+    assert!(stderr.contains("missing.tsx"), "{stderr}");
+}
+
+#[test]
+fn the_video_flags_need_video() {
+    let dir = scratch("preview-flags");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary()).arg("preview").arg(&entry).arg("--watch").env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--video"), "{stderr}");
+}
+
+/// A 30-frame composition at 320x180, with an optional audio clip (`tone.wav`) next to it.
+#[cfg(target_os = "macos")]
+fn short_composition(dir: &Path, with_audio: bool) -> PathBuf {
+    let audio = if with_audio { r#"<Audio src="tone.wav" volume={0.5} />"# } else { "" };
+    let entry = dir.join("video.tsx");
+    std::fs::write(
+        &entry,
+        format!(
+            r##"import {{ mount, Text }} from "nsh";
+import {{ AbsoluteFill, Audio, Composition, useCurrentFrame }} from "nsh-motion";
+
+function Scene() {{
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{{{ backgroundColor: "#000000" }}}}>
+      <Text style={{{{ color: "#ffffff" }}}}>{{`frame ${{frame()}}`}}</Text>
+      {audio}
+    </AbsoluteFill>
+  );
+}}
+
+mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durationInFrames={{30}} component={{Scene}} />);
+"##
+        ),
+    )
+    .unwrap();
+    entry
+}
+
+/// A mono 16-bit 44.1 kHz sine, written directly so the test needs no ffmpeg.
+#[cfg(target_os = "macos")]
+fn write_sine_wav(path: &Path, seconds: u32) {
+    let rate = 44_100u32;
+    let data_len = rate * seconds * 2;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for index in 0..rate * seconds {
+        let phase = 2.0 * std::f64::consts::PI * 440.0 * f64::from(index) / f64::from(rate);
+        wav.extend_from_slice(&((phase.sin() * 8000.0) as i16).to_le_bytes());
+    }
+    std::fs::write(path, wav).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn ffprobe_on_path() -> bool {
+    Command::new("ffprobe").arg("-version").output().is_ok_and(|output| output.status.success())
+}
+
+/// Renders with an empty PATH and FFMPEG unset: the native encoder is the only one that can run.
+#[cfg(target_os = "macos")]
+fn render_without_ffmpeg(dir: &Path, entry: &Path, output: &Path, extra: &[&str]) -> Output {
+    let empty = dir.join("empty-bin");
+    std::fs::create_dir_all(&empty).unwrap();
+    Command::new(binary())
+        .arg("render")
+        .arg(entry)
+        .arg("-o")
+        .arg(output)
+        .args(extra)
+        .env("PATH", &empty)
+        .env_remove("FFMPEG")
+        .output()
+        .expect("the CLI starts")
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn render_falls_back_to_native_without_ffmpeg_or_ffprobe() {
+    let dir = scratch("native-fallback");
+    let entry = short_composition(dir.path(), false);
+    let output = dir.path().join("out.mp4");
+    let result = render_without_ffmpeg(dir.path(), &entry, &output, &["--codec", "h264"]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    // The fixed-bitrate note is for the ffmpeg VideoToolbox path, which is not in use here.
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("fixed bitrate"), "{stderr}");
+    assert!(partial_files(dir.path()).is_empty(), "a partial video was left behind");
+    assert!(output.exists());
+    if ffprobe_on_path() {
+        let info = nsh_media::probe(&output).expect("probes");
+        assert_eq!(info.frames, 30);
+        assert!(!info.has_audio);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn render_with_an_audio_clip_falls_back_to_native_without_ffprobe() {
+    let dir = scratch("native-audio");
+    let entry = short_composition(dir.path(), true);
+    write_sine_wav(&dir.path().join("tone.wav"), 1);
+    let output = dir.path().join("audio.mp4");
+    let result = render_without_ffmpeg(dir.path(), &entry, &output, &[]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(partial_files(dir.path()).is_empty(), "a partial video was left behind");
+    if ffprobe_on_path() {
+        let info = nsh_media::probe(&output).expect("probes");
+        assert_eq!(info.frames, 30);
+        assert!(info.has_audio);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_set_ffmpeg_path_that_is_missing_fails_without_falling_back() {
+    let dir = scratch("ffmpeg-missing");
+    let entry = short_composition(dir.path(), false);
+    let output = dir.path().join("out.mp4");
+    let result = Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&output)
+        .env("FFMPEG", "/nonexistent/ffmpeg")
+        .output()
+        .expect("the CLI starts");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains("ERR_MEDIA_FFMPEG_NOT_FOUND"), "{stderr}");
+    assert!(!output.exists());
+    assert!(partial_files(dir.path()).is_empty());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn hardware_without_ffmpeg_is_an_error_not_ignored() {
+    let dir = scratch("hardware-fallback");
+    let entry = short_composition(dir.path(), false);
+    let output = dir.path().join("out.mp4");
+    let result = render_without_ffmpeg(dir.path(), &entry, &output, &["--hardware", "software"]);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(stderr.contains("--hardware needs ffmpeg"), "{stderr}");
+    assert!(!output.exists());
+}
+
+#[test]
+fn preview_flags_need_video_or_exact() {
+    let dir = scratch("preview-mode");
+    let entry = dir.path().join("video.tsx");
+    let cases: [&[&str]; 3] = [&["--composition", "main"], &["--scale", "1"], &["--props", "{}"]];
+    for flags in cases {
+        let output = run(Command::new(binary()).arg("preview").arg(&entry).args(flags).env("PATH", dir.path()));
+        assert_eq!(output.status.code(), Some(2), "{flags:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+#[test]
+fn preview_exact_conflicts_with_video_and_no_open_needs_exact() {
+    let dir = scratch("preview-exact-flags");
+    let entry = dir.path().join("video.tsx");
+    let both = run(Command::new(binary()).args(["preview", "--exact", "--video"]).arg(&entry).env("PATH", dir.path()));
+    assert_eq!(both.status.code(), Some(2), "{}", String::from_utf8_lossy(&both.stderr));
+    let no_open = run(Command::new(binary()).arg("preview").arg(&entry).arg("--no-open").env("PATH", dir.path()));
+    assert_eq!(no_open.status.code(), Some(2), "{}", String::from_utf8_lossy(&no_open.stderr));
+}
+
+#[test]
+fn preview_target_and_video_cannot_be_combined() {
+    let dir = scratch("preview-target-video");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary())
+        .arg("preview")
+        .arg(&entry)
+        .args(["--video", "--target", "web"])
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[test]
+fn preview_port_without_the_web_target_is_refused_before_nsh_is_looked_for() {
+    let dir = scratch("preview-port-no-web");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary())
+        .arg("preview")
+        .arg(&entry)
+        .args(["--port", "18790"])
+        .env_remove("NSH")
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--target web"), "{stderr}");
+    assert!(!stderr.contains("not on PATH"), "{stderr}");
+    assert!(!dir.path().join(".nsh-motion").exists());
+}
+
+#[test]
+fn preview_port_with_video_is_refused() {
+    let dir = scratch("preview-port-video");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary())
+        .args(["preview", "--video"])
+        .arg(&entry)
+        .args(["--port", "1"])
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--target web"), "{stderr}");
+}
+
+#[test]
+fn preview_rejects_an_unknown_target() {
+    let dir = scratch("preview-target-unknown");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output =
+        run(Command::new(binary()).arg("preview").arg(&entry).args(["--target", "ios"]).env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("web"), "the possible values are listed: {stderr}");
+}
+
+#[test]
+fn preview_web_target_looks_for_nsh_like_the_window_does() {
+    let dir = scratch("preview-target-web");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary())
+        .arg("preview")
+        .arg(&entry)
+        .args(["--target", "web"])
+        .env_remove("NSH")
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not on PATH"), "{stderr}");
+}
+
+#[test]
+fn preview_target_web_and_exact_cannot_be_combined() {
+    let dir = scratch("preview-target-exact");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary())
+        .arg("preview")
+        .arg(&entry)
+        .args(["--exact", "--target", "web"])
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
 }

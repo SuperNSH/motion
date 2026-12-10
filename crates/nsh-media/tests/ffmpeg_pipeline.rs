@@ -2,6 +2,7 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     thread,
+    time::Duration,
 };
 
 use nsh_media::{
@@ -295,6 +296,26 @@ fn auto_hardware_encodes_with_the_available_encoder() {
 }
 
 #[test]
+fn aborted_writer_stops_ffmpeg_and_reports_the_missing_frames() {
+    if !ffmpeg_available() {
+        note_skip("aborted_writer_stops_ffmpeg_and_reports_the_missing_frames");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.mp4");
+    let size = FrameSize::new(64, 64);
+    let writer = OrderedWriter::new(FfmpegEncoder::spawn(h264_config(&output, size, 3)).unwrap(), 2).unwrap();
+    let sender = writer.sender();
+    sender.send(0, synthetic_frame(size, 0)).unwrap();
+    drop(sender);
+
+    // The stream ends after one of three frames; ffmpeg gets its stdin closed and exits on its own.
+    let error = writer.abort(Duration::from_secs(60)).unwrap_err();
+    assert_eq!(error.code(), nsh_media::code::WRITER);
+    assert!(error.to_string().contains("received 1 of 3 frames"), "{error}");
+}
+
+#[test]
 fn image_sequence_writes_zero_padded_files() {
     let dir = tempfile::tempdir().unwrap();
     let sequence = ImageSequence::png(dir.path().join("frames"));
@@ -304,4 +325,15 @@ fn image_sequence_writes_zero_padded_files() {
     assert_eq!(first.file_name().unwrap(), "frame-00000.png");
     assert_eq!(second.file_name().unwrap(), "frame-00001.png");
     assert!(first.is_file() && second.is_file());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn native_backend_is_refused_off_macos() {
+    let mut config = EncoderConfig::new("out.mp4", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::H264);
+    config.backend = nsh_media::Backend::Native;
+    match nsh_media::Encoder::spawn(config) {
+        Ok(_) => panic!("the native encoder started off macOS"),
+        Err(error) => assert_eq!(error.code(), nsh_media::code::INVALID_CONFIG, "{error}"),
+    }
 }

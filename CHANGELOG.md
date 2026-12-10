@@ -2,6 +2,87 @@
 
 ## [Unreleased]
 
+- `nsh-render`: renders start faster: the bundled fonts are parsed once per process, so without `--system-fonts` no painter thread reads the system's font list.
+- `nsh-motion`: `--codec hevc-alpha` writes Apple's HEVC with alpha (macOS only: `.mov` with either encoder, `.mp4` with ffmpeg) and keeps the background's transparency; other platforms refuse it. `nsh-media`: `Codec::HevcAlpha`.
+- `nsh-motion`: a frame that fails to paint ends the render at once; Ctrl-C ends a `<Video>` decode at once; sound mounted by a scroll is in the mix.
+- `nsh-motion`: `--fps N` on `render`, `still` and `frames` overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N.
+- `nsh-motion`: `<Still>` (a one-frame composition), `<Loop>`, `<Freeze>`, `series`, `useAnimatedFrame()`, `interpolateColors` and `measureSpring`.
+- `nsh-motion`: `registerFont(url)` and font files imported from the app (`.ttf`, `.otf`, `.woff`, `.woff2`). `--system-fonts` on `render`, `still` and `frames` adds the installed fonts as the last fallback.
+- `nsh-motion`: scroll views and lists paint at their offset, clipped to their box; an animated `scrollTo` eases out over 300 ms.
+- `nsh-scene`: layout animations apply to the frames, insertions and removals after them; a removed view fades out.
+- `nsh-motion`: text inputs paint their text, placeholder and bullets, with no caret or selection.
+- `nsh-scene`: stacks, screens and modals paint as the views they are; a stack shows only its top screen.
+- `nsh-motion`: GPU views. A renderer an app's crate registers (`nsh-gpu`'s `GpuRenderer`, by `registry.gpu_renderer`) draws
+  the box of `gpuView("name", { props })` on the GPU, with props and animated props, its events, and its frame time from the
+  composition clock. Its frames are composited under the view's children and clipped to its radius. `nsh-scene`:
+  `Scene::take_gpu_changes`, `Scene::gpu_views`, `Pixels::premultiplied` (hash version 10). `nsh-render`: `GpuViews`,
+  `ERR_RENDER_GPU_VIEW`.
+- `nsh-motion`: `preview <entry> --exact` serves the composition on 127.0.0.1 and opens a browser page whose frames are
+  painted by the render's own engine, scene and painter. It rebuilds on save and keeps the playhead, and its audio is
+  muxed by ffmpeg once per version. `--port` and `--no-open` go with it. Scrubbing back in a long composition steps
+  through every frame before the one asked for.
+- `nsh-motion`: `preview` takes `--composition`, `--scale` and `--props` only with `--video` or `--exact`, and `--watch`
+  and `--quiet` only with `--video`. Other uses are a usage error (exit 2). `--scale` now applies to `--exact` as well.
+- `nsh-media`: `encode_png`, `encode_jpeg` and `encode_audio` (an AAC mix of `<Audio>` clips, without video).
+- `nsh-motion`: `preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform
+  (`nsh run --target`); `--port N` (with `--target web`) picks the web page's port. `--target` and `--video` cannot be
+  combined. The window's Ctrl-C message says "press Ctrl-C to stop" for the web target.
+- `nsh-motion`: the preview's `Date` reads the playhead's frame time, as a render's does (`tsx/preview.ts`).
+- `nsh-motion`: `<Video>` shows the frame of a video file (`.mp4`, `.mov`, `.m4v`, `.webm`) at each composition frame, with
+  `trimStart`, `trimEnd`, `playbackRate`, `volume`, `muted` and `resizeMode`. Frames are decoded by ffmpeg 5.1 or newer, from keyframes that open GOPs decode from, with cover art skipped,
+  which is needed for `<Video>` even with `--encoder native`. Its sound is mixed as `<Audio>`'s is; a file without an audio track renders silently.
+- `nsh-scene`: `ImageItem::pixels` draws pixels in place of a file; their bytes are an `Arc<Vec<u8>>` shared with the decoder,
+  and the frame hash covers only their presence and size. `nsh-media`: `Decoders`, `VideoSource` and
+  `probe_source` read frames by their timestamps; `MediaError::NoVideoStream`.
+- `nsh-motion`: apps with Rust crates (`nsh.json` `"rust"`). `render`, `still`, `frames`, `compositions`, `dev` and
+  `preview` build a runner in `<app>/.nsh-motion/runner` with cargo and run the command in it. `Extensions` on
+  `RenderJob`, `StillJob`, `FramesJob` and `CompileOptions` carries an app's UI sets; `nsh_motion::cli::run` takes them
+  for the command line. `ERR_MOTION_RUNNER` reports a runner that cannot be written, built or started.
+- `nsh-motion`: WGSL shaders in compositions. `<Shader>`, `<ShaderEffect>`, `<ShaderTransition>`, `<ScreenEffect>` and
+  `<ScreenTransition>` render offscreen on the GPU (wgpu), with `nsh.time`, `nsh.progress`, uniforms, sampled children,
+  backdrops and transitions between pictures. A composition with a shader needs a GPU adapter (`ERR_RENDER_SHADER`
+  otherwise). `NavShader` (page and dialog transitions) is not drawn.
+- `nsh-motion`: `mixBlendMode: plus-darker` is painted, not drawn as normal. Gradient stops outside 0-100% shape the
+  colors at the ends, and a zero-length repeating gradient paints the average of its stops.
+- `nsh-motion`: views inside `<Text>` take their width in the line and sit on its baseline (SkParagraph placeholders);
+  `verticalAlign` is not applied yet.
+- `nsh-motion`: variable fonts take the requested weight as their `wght` axis.
+- `nsh-render`: text in a box exactly as wide as it measured no longer wraps when that width is a fraction of a point.
+- `nsh-motion`: canvas `drawImage` of an SVG honours its source rectangle and the canvas shadow.
+- `nsh-media`: the native encoder on Windows (Media Foundation: H.264 and HEVC in MP4, with AAC) and on Linux (GStreamer
+  through `gst-launch-1.0`: H.264 and HEVC in MP4, VP9 in WebM with Opus). `--encoder native` uses them; `--encoder auto` uses
+  them when ffmpeg is not installed. Windows and Linux mix the audio clips in Rust (48 kHz, symphonia decoding).
+- `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,
+  ProRes 4444 and VP9 (WebM with a transparent or translucent background).
+- `nsh-motion`: JPEG stills (`still -o out.jpg`) and `frames --format jpeg`, with `--quality` 1-100 (default 90). JPEG and the
+  codecs without alpha composite each frame over opaque black; the background is already in the frame.
+- `nsh-motion`: motion blur. `<Composition motionBlur={{ samples, shutterAngle }}>` and `render|still|frames --motion-blur N
+  [--shutter DEG]` average `N` sub-frames per frame across the shutter, in linear light. Off by default.
+  `useCurrentFrame()` is fractional under motion blur.
+- `nsh-motion`: `transitionSeries` and `transitionSeriesDuration` (`nsh-motion`, `tsx/transitions.tsx`) with fade, slide,
+  wipe, zoom and custom transitions.
+- `nsh-motion`: Ctrl-C ends a `delayRender` that is never released, with `ERR_MOTION_CANCELLED`; `Driver::set_cancel_check`
+  is the hook. A stuck wait used to hold the render for up to 30 s.
 - Workspace with `nsh-scene`, `nsh-render`, `nsh-media` and `nsh-motion`.
 - `nsh-media`: straight RGBA frames, PNG/JPEG stills, image sequences, an ffmpeg subprocess encoder
   (H.264, HEVC, ProRes 422/4444, VP9) with BT.709 tags and audio muxing, and ffprobe inspection.
+- `nsh-motion`: `Cancel` handle on `RenderJob`, `StillJob` and `FramesJob`, and `ERR_MOTION_CANCELLED`. A cancelled
+  render stops between frames and returns that error; `partial_path` names the file a video is written to first.
+  `Cancel::discard_partial` removes the open partial video; a second Ctrl-C uses it.
+- `nsh-motion`: Ctrl-C (and SIGTERM, SIGHUP) stops `render`, `still`, `frames` and `preview` with status 130 and
+  removes the partial video. A second Ctrl-C exits at once. ffmpeg runs in its own process group. If a cancelled
+  render is still blocked 5 s later, ffmpeg is killed, which ends the write it is blocked in.
+- `nsh-motion`: video renders are written to `<name>.partial-<pid>.<ext>` and renamed on success, so a failed render no
+  longer leaves a file under the output name.
+- `nsh-media`: a native AVFoundation encoder on macOS (`--encoder native`): H.264, HEVC and ProRes 422/4444 through
+  AVAssetWriter, with AAC audio. `--encoder auto` uses it when ffmpeg is not installed, so macOS renders need no ffmpeg
+  for those codecs.
+- `nsh-motion`: `preview <entry>` opens a live preview window (`nsh run`): play, scrub, frame steps, in and out points,
+  loop, rates and a composition picker, reloading on save. A `<Player>` component is exported from `nsh-motion/player`.
+- Breaking: `preview` without `--video` or `--exact` opens the window. `--watch` and `--quiet` now apply only with `--video`, and `--composition`, `--props` and `--scale` with `--video` or
+  `--exact`. The half-scale MP4 stays behind `--video`. Before, `preview <entry> --watch` rendered.
+- `nsh-motion init` writes `nsh-motion` and `nsh-motion/player` aliases into `nsh.json`; the first `preview` of an app
+  without them adds them, keeping the rest of the file.
+- `nsh-motion`: `render` prints a note when `--crf` is ignored because VideoToolbox encodes at a fixed bitrate.
+- Dependencies: NSH crates are pinned exactly (`=0.9.0`) in the workspace; `ctrlc` 3 handles Ctrl-C.
+- CI: Windows joins the Rust matrix (ffmpeg and LLVM from Chocolatey), the Rust job renders a scaffolded project on each OS after the tests, and a nightly job checks against longbridge/nsh main.

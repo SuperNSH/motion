@@ -90,6 +90,60 @@ export function interpolate(
   return outputRange[i] + (outputRange[i + 1] - outputRange[i]) * (easing ? easing(progress) : progress);
 }
 
+/** An sRGB color: channels in 0..255, alpha in 0..1. */
+type Rgba = [number, number, number, number];
+
+const HEX_COLOR = /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/;
+const FUNCTION_COLOR = /^rgba?\((.*)\)$/;
+const NUMBER_TEXT = /^[+-]?(\d+\.?\d*|\.\d+)$/;
+
+function parseColor(text: string): Rgba {
+  const value = text.trim().toLowerCase();
+  if (value === "transparent") return [0, 0, 0, 0];
+  const hex = HEX_COLOR.exec(value);
+  if (hex) {
+    const digits = hex[1].length <= 4 ? [...hex[1]].map((digit) => digit + digit).join("") : hex[1];
+    const byte = (at: number) => parseInt(digits.slice(at, at + 2), 16);
+    return [byte(0), byte(2), byte(4), digits.length === 8 ? byte(6) / 255 : 1];
+  }
+  const functional = FUNCTION_COLOR.exec(value);
+  if (functional) {
+    const parts = functional[1].split(",").map((part) => part.trim());
+    if ((parts.length === 3 || parts.length === 4) && parts.every((part) => NUMBER_TEXT.test(part))) {
+      const [r, g, b] = parts.slice(0, 3).map(Number);
+      const a = parts.length === 4 ? Number(parts[3]) : 1;
+      if ([r, g, b].every((channel) => channel >= 0 && channel <= 255) && a >= 0 && a <= 1) return [r, g, b, a];
+    }
+  }
+  return fail('interpolateColors: unknown color "' + text + '"; supported: #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(r, g, b), rgba(r, g, b, a), transparent');
+}
+
+/**
+ * Interpolates CSS colors (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `transparent`)
+ * and returns an `rgba()` string. Channels are interpolated premultiplied by alpha, so a fade from
+ * `transparent` keeps the hue instead of passing through black.
+ */
+export function interpolateColors(
+  input: number,
+  inputRange: number[],
+  colors: string[],
+  options: InterpolateOptions = {},
+): string {
+  if (options.extrapolateLeft === "identity" || options.extrapolateRight === "identity") {
+    fail('interpolateColors: extrapolate "identity" is not supported: it would return the input as a color channel');
+  }
+  const parsed = colors.map(parseColor);
+  const along = (pick: (color: Rgba) => number) => interpolate(input, inputRange, parsed.map(pick), options);
+  const alpha = Math.min(1, Math.max(0, along((color) => color[3])));
+  const channel = (index: 0 | 1 | 2) => {
+    if (alpha === 0) return 0;
+    const premultiplied = along((color) => color[index] * color[3]);
+    return Math.min(255, Math.max(0, premultiplied / alpha));
+  };
+  const [r, g, b] = [channel(0), channel(1), channel(2)].map(Math.round);
+  return `rgba(${r}, ${g}, ${b}, ${Math.round(alpha * 10000) / 10000})`;
+}
+
 type Ease = (progress: number) => number;
 
 function bezier(x1: number, y1: number, x2: number, y2: number): Ease {
@@ -160,24 +214,42 @@ function springValue(zeta: number, omega: number, seconds: number): number {
   if (zeta === 1) {
     return 1 - Math.exp(-omega * seconds) * (1 + omega * seconds);
   }
-  const damped = omega * Math.sqrt(zeta * zeta - 1);
-  return 1 - Math.exp(-zeta * omega * seconds) * (Math.cosh(damped * seconds) + ((zeta * omega) / damped) * Math.sinh(damped * seconds));
+  // Two negative real roots with r1 * r2 = omega^2. r1 comes from r2: subtracting in r1 cancels for large zeta.
+  const root = omega * Math.sqrt(zeta * zeta - 1);
+  const r2 = -zeta * omega - root;
+  const r1 = (omega * omega) / r2;
+  return 1 - (r2 * Math.exp(r1 * seconds) - r1 * Math.exp(r2 * seconds)) / (r2 - r1);
 }
 
+const SETTLE_THRESHOLD = 0.001;
+const SETTLE_LIMIT_SECONDS = 60;
+const SETTLE_STEP = 1 / 240;
 const settleCache = new Map<string, number>();
 
-/** The time after which the spring stays within 0.001 of its target. */
-function springSettleSeconds(omega: number, zeta: number): number {
-  const key = omega + ":" + zeta;
+/** The time after which the spring stays within `threshold` of its target (sampled every 1/240 s). */
+function springSettleSeconds(omega: number, zeta: number, threshold: number): number {
+  const key = omega + ":" + zeta + ":" + threshold;
   const hit = settleCache.get(key);
   if (hit !== undefined) return hit;
-  const step = 1 / 240;
+  const step = SETTLE_STEP;
   let settle = 0;
-  for (let t = 0; t < 60; t += step) {
-    if (Math.abs(1 - springValue(zeta, omega, t)) > 0.001) settle = t + step;
+  for (let t = 0; t < SETTLE_LIMIT_SECONDS; t += step) {
+    // NaN counts as unsettled: a NaN comparison is false, so it must not read as "within".
+    if (!(Math.abs(1 - springValue(zeta, omega, t)) <= threshold)) settle = t + step;
   }
   settleCache.set(key, settle);
   return settle;
+}
+
+/** The natural frequency and damping ratio of a spring config, checked. */
+function springRate(config: SpringConfig): { omega: number; zeta: number } {
+  const mass = config.mass ?? 1;
+  const stiffness = config.stiffness ?? 100;
+  const damping = config.damping ?? 10;
+  if (!Number.isFinite(mass) || mass <= 0) fail("spring: config.mass must be finite and positive");
+  if (!Number.isFinite(stiffness) || stiffness <= 0) fail("spring: config.stiffness must be finite and positive");
+  if (!Number.isFinite(damping) || damping < 0) fail("spring: config.damping must be finite and not negative");
+  return { omega: Math.sqrt(stiffness / mass), zeta: damping / (2 * Math.sqrt(stiffness * mass)) };
 }
 
 /**
@@ -195,18 +267,11 @@ export function spring(options: SpringOptions): number {
     fail("spring: durationInFrames must be finite and positive");
   }
   const config = options.config ?? {};
-  const mass = config.mass ?? 1;
-  const stiffness = config.stiffness ?? 100;
-  const damping = config.damping ?? 10;
-  if (!Number.isFinite(mass) || mass <= 0) fail("spring: config.mass must be finite and positive");
-  if (!Number.isFinite(stiffness) || stiffness <= 0) fail("spring: config.stiffness must be finite and positive");
-  if (!Number.isFinite(damping) || damping < 0) fail("spring: config.damping must be finite and not negative");
+  const { omega, zeta } = springRate(config);
   const fps = options.fps;
   const frame = Math.max(0, options.frame);
-  const omega = Math.sqrt(stiffness / mass);
-  const zeta = damping / (2 * Math.sqrt(stiffness * mass));
   let seconds = frame / fps;
-  if (duration !== undefined) seconds = (frame / duration) * springSettleSeconds(omega, zeta);
+  if (duration !== undefined) seconds = (frame / duration) * springSettleSeconds(omega, zeta, SETTLE_THRESHOLD);
   // The stretched spring is over at the end: the target exactly, not within
   // the settle tolerance.
   let value = duration !== undefined && frame >= duration ? 1 : springValue(zeta, omega, seconds);
@@ -215,6 +280,29 @@ export function spring(options: SpringOptions): number {
   // has decayed long before it, so the spring is at rest.
   if (!Number.isFinite(value)) value = 1;
   return from + (to - from) * value;
+}
+
+export type MeasureSpringOptions = {
+  fps: number;
+  config?: SpringConfig;
+  /** How close to the target counts as settled; 0.001 unless set. */
+  threshold?: number;
+};
+
+/**
+ * The frame from which `spring()` (with the same config) stays within `threshold` of its target.
+ * Throws for a spring that does not settle within 60 s, such as one with no damping.
+ */
+export function measureSpring(options: MeasureSpringOptions): number {
+  if (!Number.isFinite(options.fps) || options.fps <= 0) fail("measureSpring: fps must be finite and positive");
+  const threshold = options.threshold ?? SETTLE_THRESHOLD;
+  if (!Number.isFinite(threshold) || threshold <= 0 || threshold >= 1) {
+    fail("measureSpring: threshold must be between 0 and 1");
+  }
+  const { omega, zeta } = springRate(options.config ?? {});
+  const seconds = springSettleSeconds(omega, zeta, threshold);
+  if (seconds >= SETTLE_LIMIT_SECONDS - SETTLE_STEP / 2) fail("measureSpring: the spring does not settle within 60 s");
+  return Math.ceil(seconds * options.fps);
 }
 
 /** The start frame of a staggered item: `index * step`. */

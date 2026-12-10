@@ -13,13 +13,36 @@ repository = "https://github.com/SuperNSH/motion"
 
 [workspace.dependencies]
 skia-safe = { version = "=0.157.0", features = ["textlayout", "svg", "webp"] }
-nsh-core = "0.9.0"
-nsh-engine = "0.9.0"
-nsh-bundler = "0.9.0"
+# Exact pins: nsh-core's MountItem is not non_exhaustive, so a new 0.9.x release can break the build.
+nsh-base = "=0.9.0"
+nsh-bundler = "=0.9.0"
+nsh-core = { version = "=0.9.0", features = ["svg"] }
+nsh-engine = "=0.9.0"
+nsh-gpu = "=0.9.0"
+nsh-js = "=0.9.0"
 blake3 = "1"
+ctrlc = { version = "3", features = ["termination"] }
+# Signals a runner's parent sends its child (nsh-motion's unix interrupt path); the version the lock has.
+libc = "0.2"
+toml = "0.8"
 png = "0.18"
+pollster = "0.4"
+wgpu = { version = "29", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 jpeg-encoder = "0.7"
+# macOS native encoder (nsh-media). Features are enabled per crate; defaults stay off.
+block2 = { version = "0.6", default-features = false }
+objc2 = "0.6"
+objc2-av-foundation = { version = "0.3", default-features = false }
+objc2-avf-audio = { version = "0.3", default-features = false }
+objc2-core-foundation = { version = "0.3", default-features = false }
+objc2-core-media = { version = "0.3", default-features = false }
+objc2-core-video = { version = "0.3", default-features = false }
+objc2-foundation = { version = "0.3", default-features = false }
 serde_json = "1"
+# Audio decoding for the native Windows and Linux encoders (nsh-media's mixer). MPL-2.0.
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm", "adpcm", "alac"] }
+# Media Foundation and COM for the native Windows encoder (nsh-media); the version nsh-engine already uses.
+windows = "0.62"
 tempfile = "3"
 
 [workspace.lints.clippy]

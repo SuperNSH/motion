@@ -36,14 +36,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: 1.99.1
           components: clippy
+      # The shared build cache is not enabled on Windows yet; that leg builds from a cold cache.
       - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed
+        if: runner.os != 'Windows'
         with:
           version: v2.1.1
           cache-dir: ${{ runner.temp }}/kache
@@ -65,7 +67,50 @@ jobs:
             libfontconfig1-dev libfreetype-dev \
             libgl-dev libegl-dev libgles-dev \
             libwayland-dev libx11-dev libvulkan-dev \
-            libzstd-dev fonts-dejavu ffmpeg
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+            libzstd-dev fonts-dejavu ffmpeg mesa-vulkan-drivers \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+      # The Windows image has no ffmpeg or libclang for bindgen; Chocolatey provides both.
+      - name: Install ffmpeg and LLVM (Windows)
+        if: runner.os == 'Windows'
+        run: choco install -y ffmpeg llvm --no-progress
+      # The native Windows encoder loads Media Foundation by name; this log shows whether the runner has it.
+      - name: Report Media Foundation (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($dll in 'mfplat.dll', 'mfreadwrite.dll') {
+            $path = Join-Path $env:SystemRoot "System32\$dll"
+            if (Test-Path $path) { "$dll present" } else { "$dll MISSING" }
+          }
+      - run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
       - name: Test
+        # Shader tests fail, not skip, without a GPU adapter: macOS has one, Linux has lavapipe.
+        env:
+          NSH_REQUIRE_GPU: ${{ runner.os != 'Windows' && '1' || '' }}
         run: cargo test --workspace
+      # Runs after the tests on every OS, with the debug binary they just built. Bash works on all three.
+      - name: Render a scaffolded project
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/debug/nsh-motion"
+          if [ -f "$bin.exe" ]; then bin="$bin.exe"; fi
+          work="$(mktemp -d)"
+
+          "$bin" init "$work/demo"
+          "$bin" render "$work/demo/video.tsx" -o "$work/demo/out.mp4" --scale 0.5 --quiet
+          report="$("$bin" inspect "$work/demo/out.mp4")"
+          echo "$report"
+          frames="$(printf '%s\n' "$report" | sed -n 's/.*, \([0-9][0-9]*\) frames,.*/\1/p')"
+          if [ "$frames" != "150" ]; then
+            echo "expected 150 frames, inspect reported '${frames:-none}'" >&2
+            exit 1
+          fi
+
+          # The RGBA hashes must not depend on the painter count.
+          "$bin" render "$work/demo/video.tsx" -o "$work/one.mp4" --scale 0.5 --concurrency 1 \
+            --frame-hashes "$work/one.txt" --quiet
+          "$bin" render "$work/demo/video.tsx" -o "$work/four.mp4" --scale 0.5 --concurrency 4 \
+            --frame-hashes "$work/four.txt" --quiet
+          cmp "$work/one.txt" "$work/four.txt"

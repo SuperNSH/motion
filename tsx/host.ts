@@ -1,6 +1,6 @@
 // Shared state between the authoring API and the driver: the current frame,
 // the selected composition, and the messages posted to the host.
-import { context, host, signal } from "nsh";
+import { context, host, signal, untracked, type AnimatedNode } from "nsh";
 
 /** Where a subtree sits on the composition's timeline, in frames. */
 export type FrameInfo = {
@@ -10,6 +10,10 @@ export type FrameInfo = {
   start: number;
   /** Absolute frame where it ends (exclusive); `Infinity` without a duration. */
   end: number;
+  /** The same frame as an animated value, read by styles without JS; absent outside a composition. */
+  animated?: AnimatedNode;
+  /** Inside a `<Loop>`: the frame wraps, so the subtree has no single place on the timeline. */
+  looped: boolean;
 };
 
 /** What `useVideoConfig` returns: the selected composition's settings. */
@@ -41,6 +45,92 @@ export const selectedComposition = selected;
 /** Props the renderer overrides the composition's defaults with. */
 export const propsOverride = driverProps;
 /** The frame context outside any composition: absolute frames. */
-export const rootFrame: FrameInfo = { frame: () => currentFrame(), start: 0, end: Infinity };
+export const rootFrame: FrameInfo = { frame: () => currentFrame(), start: 0, end: Infinity, looped: false };
 export const FrameContext = context<FrameInfo>(rootFrame);
 export const ConfigContext = context<VideoConfig>(DEFAULT_CONFIG);
+
+/** A composition as the preview lists it: what its `<Composition>` gave, with its component. */
+export type CompositionEntry = {
+  id: string;
+  width: number;
+  height: number;
+  fps: number;
+  durationInFrames: number;
+  /** What the stage is cleared to; black unless the composition sets one. */
+  background?: string;
+  /** The component the composition renders, and the props it takes when none are given. */
+  component: (props: Record<string, unknown>) => unknown;
+  defaultProps: Record<string, unknown>;
+};
+
+let previewing = false;
+let live = false;
+let previewView: (() => unknown) | null = null;
+const registry = signal<CompositionEntry[]>([]);
+
+/** The frame rate `--fps` gives a render: the bundle's prelude sets it before any module runs. Undefined otherwise. */
+export const fpsOverride: number | undefined = (globalThis as { __nshMotionFps?: number }).__nshMotionFps;
+
+/** Called by preview.ts before the entry runs: from then on compositions register, and nothing is posted to a host. */
+export function enablePreview(): void {
+  previewing = true;
+  live = true;
+}
+
+/** Marks the app as live (the preview, or an app that imports nsh-motion/player): nothing is posted, and `<Video>` shows NSH's own player. */
+export function enableLive(): void {
+  live = true;
+}
+
+/** Whether the app runs live rather than being rendered: a preview, or an app with a `<Player>`. */
+export function isLive(): boolean {
+  return live;
+}
+
+/** Whether this app is the preview window, which `enablePreview` made so. */
+export function isPreview(): boolean {
+  return previewing;
+}
+
+/** Sets the view the preview window shows, which the owning composition renders. */
+export function setPreviewView(view: () => unknown): void {
+  previewView = view;
+}
+
+/** The preview window's view, or nothing before preview.ts sets it. */
+export function previewWindowView(): unknown {
+  return previewView === null ? null : previewView();
+}
+
+/** The compositions the preview has registered, in the order they mounted, with their latest settings. */
+export const previewCompositions = registry;
+
+/** The id of the composition that shows the preview window: the first one registered, so it moves on when that one goes. */
+export function previewOwner(): string | null {
+  return registry()[0]?.id ?? null;
+}
+
+// The order each id was first registered in, for the session. A composition that is re-rendered (its old entry
+// removed, a new one added) keeps its place, so the window keeps its owner.
+const firstSeen = new Map<string, number>();
+
+/**
+ * Adds a composition, or replaces the one with its id (a reload that changed it, or a duplicate id). The list is
+ * kept in first-seen order, so the first one is the owner.
+ */
+export function registerComposition(entry: CompositionEntry): void {
+  if (!firstSeen.has(entry.id)) firstSeen.set(entry.id, firstSeen.size);
+  const others = untracked(() => registry()).filter((item) => item.id !== entry.id);
+  const list = [...others, entry];
+  list.sort((a, b) => (firstSeen.get(a.id) ?? 0) - (firstSeen.get(b.id) ?? 0));
+  registry.set(list);
+}
+
+/**
+ * Removes `entry` if it is still the registered object. A composition that was replaced or renamed unregisters
+ * its old object, which then does nothing to the one that took its place.
+ */
+export function unregisterComposition(entry: CompositionEntry): void {
+  const list = untracked(() => registry());
+  if (list.includes(entry)) registry.set(list.filter((item) => item !== entry));
+}

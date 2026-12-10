@@ -1,19 +1,48 @@
 //! The `nsh-motion` command line.
 
 use std::{
-    io::IsTerminal,
+    ffi::OsStr,
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
-    time::{Duration, SystemTime},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use nsh_media::{Codec, Hardware, probe};
-use nsh_motion::{
-    Error, FrameRange, FramesJob, Progress, RenderJob, StillJob, compositions, render, render_frames, render_still,
-    scaffold,
+use crate::{
+    Cancel, Driver, Error, Extensions, FrameRange, FramesJob, ImageFormat, MotionBlur, Progress, RenderJob, StillJob,
+    bundle::{CompileOptions, compile_with},
+    compositions_with,
+    exact::{ExactOptions, Server},
+    render, render_frames, render_still, runner, scaffold,
+    watch::{Entry, snapshot},
 };
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use nsh_media::{Backend, Codec, Hardware, probe, resolve_hardware};
 use serde_json::Value;
+
+/// The exit status of an interrupted command: the shell convention for SIGINT.
+pub(crate) const INTERRUPTED: u8 = 130;
+
+// Output that cannot fail the command: a closed terminal must not panic, because a render that is
+// stopping has to reach its cleanup, and the interrupt message is written after the cancel.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+macro_rules! say_inline {
+    ($($arg:tt)*) => {{
+        let _ = write!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
 
 #[derive(Parser)]
 #[command(name = "nsh-motion", version, about = "Headless video for Native Shell (NSH) apps, authored in TSX")]
@@ -48,7 +77,8 @@ enum Cmd {
         /// The video file.
         video: PathBuf,
     },
-    /// Render a fast half-scale preview and open it.
+    /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it; with --exact,
+    /// serve the renderer's own frames in the browser.
     Preview(PreviewArgs),
     /// Print the compositions and what the first frames commit.
     Dev(DevArgs),
@@ -73,9 +103,15 @@ struct RenderArgs {
     /// Video bitrate: 12M, 8000k or a raw bits-per-second number.
     #[arg(long)]
     bitrate: Option<String>,
-    /// Encoder backend.
+    /// Hardware: auto, software or videotoolbox (ffmpeg on macOS). The native encoders take auto and software;
+    /// hevc-alpha takes auto or videotoolbox only.
     #[arg(long, value_enum, default_value = "auto")]
     hardware: HardwareArg,
+    /// Encoder: auto uses ffmpeg when it is installed. native is the platform's own encoder: AVFoundation on macOS
+    /// (H.264, HEVC, HEVC with alpha to .mov, ProRes), Media Foundation on Windows (H.264, HEVC) or GStreamer on Linux
+    /// (H.264, HEVC, VP9).
+    #[arg(long, value_enum, default_value = "auto")]
+    encoder: EncoderArg,
     /// Render only these frames, both ends included: 30-59.
     #[arg(long, value_parser = parse_range)]
     frames: Option<FrameRange>,
@@ -85,12 +121,24 @@ struct RenderArgs {
     /// Device pixels per point: 0.5 renders half resolution.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
+    /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
+    #[arg(long, value_name = "FPS")]
+    fps: Option<f64>,
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
     /// Write a blake3 hash of every frame's RGBA to PATH.
     #[arg(long)]
     frame_hashes: Option<PathBuf>,
+    /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    motion_blur: Option<u32>,
+    /// Shutter angle in degrees, above 0 and at most 360; needs --motion-blur.
+    #[arg(long, requires = "motion_blur")]
+    shutter: Option<f64>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
@@ -112,9 +160,24 @@ struct StillArgs {
     /// Device pixels per point.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
+    /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
+    #[arg(long, value_name = "FPS")]
+    fps: Option<f64>,
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    /// JPEG quality, 1-100; a .png output ignores it.
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
+    quality: u8,
+    /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    motion_blur: Option<u32>,
+    /// Shutter angle in degrees, above 0 and at most 360; needs --motion-blur.
+    #[arg(long, requires = "motion_blur")]
+    shutter: Option<f64>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
 }
 
 #[derive(Args)]
@@ -136,33 +199,86 @@ struct FramesArgs {
     /// Device pixels per point.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
+    /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
+    #[arg(long, value_name = "FPS")]
+    fps: Option<f64>,
     /// A JSON object merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    /// The image format: png keeps alpha, jpeg composites over opaque black.
+    #[arg(long, value_enum, default_value = "png")]
+    format: FormatArg,
+    /// JPEG quality, 1-100.
+    #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
+    quality: u8,
+    /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    motion_blur: Option<u32>,
+    /// Shutter angle in degrees, above 0 and at most 360; needs --motion-blur.
+    #[arg(long, requires = "motion_blur")]
+    shutter: Option<f64>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
+}
+
+/// The hosts `preview --target` opens the preview in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum PreviewTargetArg {
+    Macos,
+    Linux,
+    Windows,
+    Web,
+}
+
+impl From<PreviewTargetArg> for crate::preview::PreviewTarget {
+    fn from(value: PreviewTargetArg) -> Self {
+        match value {
+            PreviewTargetArg::Macos => Self::Macos,
+            PreviewTargetArg::Linux => Self::Linux,
+            PreviewTargetArg::Windows => Self::Windows,
+            PreviewTargetArg::Web => Self::Web,
+        }
+    }
 }
 
 #[derive(Args)]
 struct PreviewArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
-    /// The composition id; defaults to the first registered one.
-    #[arg(long)]
+    /// Render a half-scale MP4 and open it, instead of the preview window.
+    #[arg(long, group = "mode")]
+    video: bool,
+    /// Serve the composition's frames as the renderer paints them, and open them in the browser.
+    #[arg(long, group = "mode")]
+    exact: bool,
+    /// Open the preview in NSH's host for this platform (nsh run --target) instead of a window here.
+    #[arg(long, value_enum, conflicts_with_all = ["video", "exact"])]
+    target: Option<PreviewTargetArg>,
+    /// The composition id to show (with --video or --exact); defaults to the first registered one.
+    #[arg(long, requires = "mode")]
     composition: Option<String>,
-    /// Re-render when a file next to the entry changes.
-    #[arg(long)]
+    /// Re-render when a file next to the entry changes (with --video).
+    #[arg(long, requires = "video")]
     watch: bool,
-    /// Device pixels per point.
-    #[arg(long, default_value_t = 0.5)]
-    scale: f32,
-    /// A JSON object merged over the composition's defaultProps.
-    #[arg(long)]
+    /// Device pixels per point (with --video or --exact); defaults to 0.5.
+    #[arg(long, requires = "mode")]
+    scale: Option<f32>,
+    /// A JSON object merged over the composition's defaultProps (with --video or --exact).
+    #[arg(long, requires = "mode")]
     props: Option<String>,
-    /// Suppress the progress line.
-    #[arg(long)]
+    /// Suppress the progress line (with --video).
+    #[arg(long, requires = "video")]
     quiet: bool,
+    /// The port to serve on (with --exact or --target web); with --exact, 0 picks a free one.
+    #[arg(long)]
+    port: Option<u16>,
+    /// Do not open the browser (with --exact).
+    #[arg(long, requires = "exact")]
+    no_open: bool,
 }
 
 #[derive(Args)]
@@ -181,6 +297,8 @@ struct DevArgs {
 enum CodecArg {
     H264,
     Hevc,
+    #[value(name = "hevc-alpha")]
+    HevcAlpha,
     #[value(name = "prores")]
     ProRes422,
     #[value(name = "prores4444")]
@@ -193,11 +311,18 @@ impl From<CodecArg> for Codec {
         match value {
             CodecArg::H264 => Self::H264,
             CodecArg::Hevc => Self::Hevc,
+            CodecArg::HevcAlpha => Self::HevcAlpha,
             CodecArg::ProRes422 => Self::ProRes422,
             CodecArg::ProRes4444 => Self::ProRes4444,
             CodecArg::Vp9 => Self::Vp9,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum FormatArg {
+    Png,
+    Jpeg,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -206,6 +331,24 @@ enum HardwareArg {
     Auto,
     Software,
     Videotoolbox,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum EncoderArg {
+    #[default]
+    Auto,
+    Ffmpeg,
+    Native,
+}
+
+impl From<EncoderArg> for Backend {
+    fn from(value: EncoderArg) -> Self {
+        match value {
+            EncoderArg::Auto => Self::Auto,
+            EncoderArg::Ffmpeg => Self::Ffmpeg,
+            EncoderArg::Native => Self::Native,
+        }
+    }
 }
 
 impl From<HardwareArg> for Hardware {
@@ -218,52 +361,148 @@ impl From<HardwareArg> for Hardware {
     }
 }
 
-/// Runs the command line; the process exit code.
-pub fn run() -> ExitCode {
+/// Runs the command line; the process exit code. `extensions` are the UI sets an entry may import beyond nsh/base's:
+/// the runner of an app with Rust crates passes its own, and the plain binary passes none.
+pub fn run(extensions: Extensions) -> ExitCode {
     let cli = Cli::parse();
-    match dispatch(cli.command) {
+    // An app with Rust crates runs its command in the runner built for it, which links those crates in.
+    let delegated = match entry_of(&cli.command) {
+        Some(entry) => runner::delegate(entry),
+        None => Ok(None),
+    };
+    match delegated {
+        Ok(Some(code)) => return ExitCode::from(code),
+        Ok(None) => {}
+        Err(error) => return failed(error),
+    }
+    let cancel = Cancel::new();
+    let interruptible = matches!(cli.command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_));
+    if interruptible && let Err(error) = install_interrupt(cancel.clone()) {
+        say!("nsh-motion: {error}");
+        return ExitCode::FAILURE;
+    }
+    let result = match cli.command {
+        // The window's exit status is nsh's, so it is returned as it is.
+        Cmd::Preview(args) if !args.video && !args.exact => match run_player(args, &cancel, &extensions) {
+            Ok(code) => return ExitCode::from(code),
+            Err(error) => Err(error),
+        },
+        command => dispatch(command, &cancel, &extensions),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("nsh-motion: {error}");
+        Err(error) => failed(error),
+    }
+}
+
+/// The TSX entry a command compiles, if it compiles one.
+fn entry_of(command: &Cmd) -> Option<&Path> {
+    match command {
+        Cmd::Render(args) => Some(&args.entry),
+        Cmd::Still(args) => Some(&args.entry),
+        Cmd::Frames(args) => Some(&args.entry),
+        Cmd::Compositions { entry } => Some(entry),
+        Cmd::Dev(args) => Some(&args.entry),
+        Cmd::Preview(args) => Some(&args.entry),
+        Cmd::Init { .. } | Cmd::Inspect { .. } => None,
+    }
+}
+
+/// Reports a command that failed: an interrupt exits with 130, any other error with 1.
+fn failed(error: Error) -> ExitCode {
+    match error {
+        Error::Cancelled => {
+            say!("interrupted");
+            ExitCode::from(INTERRUPTED)
+        }
+        error => {
+            say!("nsh-motion: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn dispatch(command: Cmd) -> Result<(), Error> {
+/// The first Ctrl-C cancels the render between frames. A second one exits at once, after removing the
+/// partial video this process has open: the render never gets to clean up after it.
+fn install_interrupt(cancel: Cancel) -> Result<(), Error> {
+    let presses = AtomicUsize::new(0);
+    ctrlc::set_handler(move || {
+        // Cancel before anything is written: the terminal may be gone, and the render must still stop.
+        if presses.fetch_add(1, Ordering::SeqCst) == 0 {
+            cancel.cancel();
+            say!("interrupting (press Ctrl-C again to exit now)");
+            return;
+        }
+        cancel.discard_partial();
+        say!("interrupted");
+        std::process::exit(i32::from(INTERRUPTED));
+    })
+    .map_err(|error| Error::io("installing the Ctrl-C handler", std::io::Error::other(error.to_string())))
+}
+
+fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     match command {
         Cmd::Init { dir, force } => {
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
             let scaffolded = scaffold(&dir, force)?;
-            println!("scaffolded {} in {}", names(&scaffolded.files), dir.display());
-            println!("next: nsh-motion render video.tsx -o out.mp4");
+            out!("scaffolded {} in {}", names(&scaffolded.files), dir.display());
+            out!("next: nsh-motion render video.tsx -o out.mp4");
             Ok(())
         }
-        Cmd::Render(args) => run_render(args),
-        Cmd::Still(args) => run_still(args),
-        Cmd::Frames(args) => run_frames(args),
-        Cmd::Compositions { entry } => run_compositions(&entry),
+        Cmd::Render(args) => run_render(args, cancel, extensions),
+        Cmd::Still(args) => run_still(args, cancel, extensions),
+        Cmd::Frames(args) => run_frames(args, cancel, extensions),
+        Cmd::Compositions { entry } => run_compositions(&entry, extensions),
         Cmd::Inspect { video } => run_inspect(&video),
-        Cmd::Preview(args) => run_preview(args),
-        Cmd::Dev(args) => run_dev(args),
+        Cmd::Preview(args) => run_preview(args, cancel, extensions),
+        Cmd::Dev(args) => run_dev(args, extensions),
     }
 }
 
-fn run_render(args: RenderArgs) -> Result<(), Error> {
+/// One line naming what a render left out, when it left anything out.
+fn report_left_out(left_out: &[(String, u64)]) {
+    if left_out.is_empty() {
+        return;
+    }
+    let parts: Vec<String> = left_out.iter().map(|(kind, count)| format!("{kind} x{count}")).collect();
+    say!("note: not drawn in the video: {}", parts.join(", "));
+}
+
+fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let props = parse_props(args.props.as_deref())?;
+    // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there. This names only
+    // the ffmpeg path: the native encoder, and the fallback to it, never reach VideoToolbox.
+    if args.crf.is_some()
+        && args.bitrate.is_none()
+        && args.encoder != EncoderArg::Native
+        && matches!(resolve_hardware(args.codec.into(), args.hardware.into()), Ok(Hardware::VideoToolbox))
+    {
+        // hevc-alpha has no software encoder, so the bit rate is its only rate control.
+        let fix =
+            if args.codec == CodecArg::HevcAlpha { "use --bitrate" } else { "use --bitrate or --hardware software" };
+        say!("note: --crf is ignored by VideoToolbox (fixed bitrate); {}", fix);
+    }
     let mut job = RenderJob::new(&args.entry, &args.output);
+    job.cancel = cancel.clone();
+    job.extensions = extensions.clone();
     job.composition = args.composition;
     job.codec = args.codec.into();
     job.crf = args.crf;
     job.bitrate = args.bitrate.as_deref().map(parse_bitrate).transpose()?;
     job.hardware = args.hardware.into();
+    job.backend = args.encoder.into();
     job.frames = args.frames;
     job.concurrency = args.concurrency;
     job.scale = args.scale;
+    job.fps = args.fps;
     job.props = props;
     job.frame_hashes = args.frame_hashes;
+    job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
+    job.system_fonts = args.system_fonts;
+    system_fonts_note(args.system_fonts);
     let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
-    println!(
+    report_left_out(&summary.left_out);
+    out!(
         "{} - {} frames ({} painted, {} held) in {:.2}s ({:.1} fps)",
         summary.output.display(),
         summary.frames,
@@ -275,14 +514,21 @@ fn run_render(args: RenderArgs) -> Result<(), Error> {
     Ok(())
 }
 
-fn run_still(args: StillArgs) -> Result<(), Error> {
+fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let mut job = StillJob::new(&args.entry, &args.output);
+    job.cancel = cancel.clone();
+    job.extensions = extensions.clone();
     job.frame = args.frame;
     job.composition = args.composition;
     job.scale = args.scale;
+    job.fps = args.fps;
     job.props = parse_props(args.props.as_deref())?;
+    job.format = still_format(&args.output, args.quality);
+    job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
+    job.system_fonts = args.system_fonts;
+    system_fonts_note(args.system_fonts);
     let summary = render_still(&job)?;
-    println!(
+    out!(
         "{} - frame {}, {}x{}, in {:.2}s",
         summary.path.display(),
         summary.frame,
@@ -293,24 +539,45 @@ fn run_still(args: StillArgs) -> Result<(), Error> {
     Ok(())
 }
 
-fn run_frames(args: FramesArgs) -> Result<(), Error> {
+fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let mut job = FramesJob::new(&args.entry, &args.output);
+    job.cancel = cancel.clone();
+    job.extensions = extensions.clone();
     job.frames = args.frames;
     job.composition = args.composition;
     job.concurrency = args.concurrency;
     job.scale = args.scale;
+    job.fps = args.fps;
     job.props = parse_props(args.props.as_deref())?;
+    job.format = match args.format {
+        FormatArg::Png => ImageFormat::Png,
+        FormatArg::Jpeg => ImageFormat::Jpeg { quality: args.quality },
+    };
+    job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
+    job.system_fonts = args.system_fonts;
+    system_fonts_note(args.system_fonts);
     let summary = with_progress(&args.quiet, |progress| render_frames(&job, progress))?;
-    println!("{} - {} PNG frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
+    let kind = match args.format {
+        FormatArg::Png => "PNG",
+        FormatArg::Jpeg => "JPEG",
+    };
+    out!("{} - {} {kind} frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
     Ok(())
 }
 
-fn run_compositions(entry: &Path) -> Result<(), Error> {
-    let list = compositions(entry)?;
-    println!("{}:", entry.display());
+/// System fonts make a render depend on the machine it runs on, so the CLI says when they are on.
+fn system_fonts_note(enabled: bool) {
+    if enabled {
+        say!("note: --system-fonts is on; the render depends on the fonts installed on this machine");
+    }
+}
+
+fn run_compositions(entry: &Path, extensions: &Extensions) -> Result<(), Error> {
+    let list = compositions_with(entry, extensions)?;
+    out!("{}:", entry.display());
     for meta in list {
         let seconds = f64::from(meta.duration_in_frames) / meta.fps;
-        println!(
+        out!(
             "  {:<16} {}x{}  {} fps  {} frames  {:.2}s",
             meta.id,
             meta.width,
@@ -325,8 +592,8 @@ fn run_compositions(entry: &Path) -> Result<(), Error> {
 
 fn run_inspect(video: &Path) -> Result<(), Error> {
     let info = probe(video)?;
-    println!("{}", video.display());
-    println!(
+    out!("{}", video.display());
+    out!(
         "  video: {}, {}x{}, {}, {} fps, {} frames, {:.3}s",
         info.codec,
         info.width,
@@ -341,28 +608,99 @@ fn run_inspect(video: &Path) -> Result<(), Error> {
         .map(|tag| tag.unwrap_or("-"))
         .collect::<Vec<_>>()
         .join(" / ");
-    println!("  color: {tags} / {}", info.color_range.as_deref().unwrap_or("-"));
-    println!("  audio: {}", if info.has_audio { "yes" } else { "no" });
+    out!("  color: {tags} / {}", info.color_range.as_deref().unwrap_or("-"));
+    out!("  audio: {}", if info.has_audio { "yes" } else { "no" });
     Ok(())
 }
 
-fn run_preview(args: PreviewArgs) -> Result<(), Error> {
+/// Runs `nsh run` on the entry's preview app until its window closes or the command is interrupted. Returns
+/// nsh's exit status.
+fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<u8, Error> {
+    let target = args.target.map(crate::preview::PreviewTarget::from);
+    crate::preview::check(target, args.port)?;
+    let nsh = crate::preview::nsh_binary(std::env::var_os("NSH").as_deref(), std::env::var_os("PATH").as_deref())?;
+    let (width, height) =
+        compositions_with(&args.entry, extensions)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
+    let prepared = crate::preview::prepare(&args.entry)?;
+    if let Some(notice) = &prepared.notice {
+        say!("{notice}");
+    }
+    let window = crate::preview::window_size(width, height);
+    let launch = crate::preview::launch(&nsh, &prepared.entry, target, window, args.port)?;
+    let mut child = Process::new(&launch.program)
+        .args(&launch.args)
+        .env_remove(crate::runner::RUNNER_ENV)
+        .spawn()
+        .map_err(|error| Error::io(format!("starting {}", nsh.display()), error))?;
+    let stop = if target == Some(crate::preview::PreviewTarget::Web) {
+        "press Ctrl-C to stop"
+    } else {
+        "close the window or press Ctrl-C to stop"
+    };
+    out!("preview: {} ({stop})", prepared.entry.display());
+    loop {
+        // The terminal's Ctrl-C reaches nsh too, so its exit ends this loop; the cancel handle ends nsh here.
+        if let Some(status) = child.try_wait().map_err(|error| Error::io("waiting for nsh", error))? {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            return Ok(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1));
+        }
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Cancelled);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Serves the composition's frames as the renderer paints them, and opens the page, until Ctrl-C.
+fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    let mut options = ExactOptions::new(args.entry.clone());
+    options.composition = args.composition;
+    options.props = parse_props(args.props.as_deref())?;
+    options.scale = args.scale.unwrap_or(0.5);
+    options.port = args.port.unwrap_or(0);
+    options.extensions = extensions.clone();
+    let server = Server::start(options)?;
+    let url = server.url();
+    out!("preview: {url} (Ctrl-C to stop)");
+    if !args.no_open {
+        open(Path::new(&url))?;
+    }
+    while !cancel.is_cancelled() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    server.shutdown();
+    Err(Error::Cancelled)
+}
+
+fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    if args.exact {
+        return run_exact(args, cancel, extensions);
+    }
+    // --port belongs to the web preview, which --video is not.
+    crate::preview::check(None, args.port)?;
     let dir = std::env::temp_dir().join("nsh-motion");
     std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
-    let output = dir.join(format!("preview-{}.mp4", std::process::id()));
+    let output = preview_output();
     let props = parse_props(args.props.as_deref())?;
 
     let render_once = || -> Result<(), Error> {
         let mut job = RenderJob::new(&args.entry, &output);
+        job.cancel = cancel.clone();
+        job.extensions = extensions.clone();
         job.composition = args.composition.clone();
-        job.scale = args.scale;
+        job.scale = args.scale.unwrap_or(0.5);
         // VideoToolbox on macOS, otherwise the fast software path.
         job.codec = Codec::H264;
         job.crf = Some(30);
         job.hardware = Hardware::Auto;
         job.props = props.clone();
         let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
-        println!("preview: {} ({:.1} fps)", summary.output.display(), summary.fps);
+        report_left_out(&summary.left_out);
+        out!("preview: {} ({:.1} fps)", summary.output.display(), summary.fps);
         Ok(())
     };
 
@@ -371,26 +709,74 @@ fn run_preview(args: PreviewArgs) -> Result<(), Error> {
     if !args.watch {
         return Ok(());
     }
-    println!("watching {} for changes; Ctrl-C stops", args.entry.display());
+    out!("watching {} for changes; Ctrl-C stops", args.entry.display());
     let mut last = snapshot(&args.entry);
     loop {
         std::thread::sleep(Duration::from_millis(500));
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let next = snapshot(&args.entry);
         if next != last {
+            let changed = changed_paths(&last, &next);
             last = next;
-            if let Err(error) = render_once() {
-                eprintln!("nsh-motion: {error}");
+            let (restart, render) = watch_decision(&changed, in_runner());
+            if restart {
+                say!("{RESTART_NOTE}");
+            }
+            if !render {
+                continue;
+            }
+            match render_once() {
+                Ok(()) => {}
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                Err(error) => say!("nsh-motion: {error}"),
             }
         }
     }
 }
 
-fn run_dev(args: DevArgs) -> Result<(), Error> {
+/// What a watch says when a Rust app's sources change in the runner: the binary is stale until a restart.
+pub(crate) const RESTART_NOTE: &str = "the app's Rust changed: restart nsh-motion to build it";
+
+/// The paths whose snapshot entry differs between `before` and `after`: changed, added or removed.
+pub(crate) fn changed_paths(before: &[Entry], after: &[Entry]) -> Vec<PathBuf> {
+    let paths: std::collections::BTreeSet<_> = before
+        .iter()
+        .filter(|entry| !after.contains(entry))
+        .chain(after.iter().filter(|entry| !before.contains(entry)))
+        .map(|(path, _, _)| path.clone())
+        .collect();
+    paths.into_iter().collect()
+}
+
+fn is_rust_source(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("rs")) || path.file_name() == Some(OsStr::new("Cargo.toml"))
+}
+
+pub(crate) fn in_runner() -> bool {
+    std::env::var_os(crate::runner::RUNNER_ENV).is_some()
+}
+
+/// What a watch does for the files that changed: whether it prints the restart line, and whether it renders. In the
+/// runner a Rust change is not built, so the binary is stale until nsh-motion restarts; other changes still render.
+pub(crate) fn watch_decision(changed: &[PathBuf], in_runner: bool) -> (bool, bool) {
+    let rust = in_runner && changed.iter().any(|path| is_rust_source(path));
+    let other = changed.iter().any(|path| !is_rust_source(path));
+    (rust, !rust || other)
+}
+
+/// Where `preview` writes its half-scale video: one file per process, in the temp directory.
+fn preview_output() -> PathBuf {
+    std::env::temp_dir().join("nsh-motion").join(format!("preview-{}.mp4", std::process::id()))
+}
+
+fn run_dev(args: DevArgs, extensions: &Extensions) -> Result<(), Error> {
     use nsh_core::{ApproxTextEngine, Points, Size};
-    use nsh_motion::{Driver, compile};
     use serde_json::json;
 
-    let bundle = compile(&args.entry)?;
+    let options = CompileOptions { extensions: extensions.clone(), ..CompileOptions::default() };
+    let bundle = compile_with(&args.entry, &options)?;
     let viewport = Size::new(Points(1920.0), Points(1080.0));
     let mut driver = Driver::start(&bundle, viewport, 1.0, ApproxTextEngine)?;
     let list = driver.compositions();
@@ -419,7 +805,7 @@ fn run_dev(args: DevArgs) -> Result<(), Error> {
         "selected": meta.id,
         "frames": frames,
     });
-    println!("{}", serde_json::to_string_pretty(&report).map_err(|error| Error::engine(error.to_string()))?);
+    out!("{}", serde_json::to_string_pretty(&report).map_err(|error| Error::engine(error.to_string()))?);
     Ok(())
 }
 
@@ -448,7 +834,7 @@ fn with_progress<T>(
     let terminal = std::io::stderr().is_terminal();
     let progress: Box<dyn FnMut(Progress) + Send> = if terminal {
         Box::new(|progress| {
-            eprint!(
+            say_inline!(
                 "\r\x1b[2Kframe {}/{} - {} painted, {} held",
                 progress.done(),
                 progress.total,
@@ -461,14 +847,14 @@ fn with_progress<T>(
         Box::new(move |progress| {
             // The first Stepped event reports zero frames done; it is not a frame.
             if progress.done() > 0 && progress.done() >= next {
-                eprintln!("frame {}/{}", progress.done(), progress.total);
+                say!("frame {}/{}", progress.done(), progress.total);
                 next = progress.done() + (progress.total / 20).max(1);
             }
         })
     };
     let result = render(progress);
     if terminal {
-        eprintln!();
+        say!();
     }
     result
 }
@@ -497,6 +883,22 @@ fn parse_bitrate(text: &str) -> Result<u64, Error> {
         return Err(Error::invalid(format!("bitrate must be positive, got {text:?}")));
     }
     Ok((value * f64::from(scale)) as u64)
+}
+
+/// The motion blur a `--motion-blur` (and optional `--shutter`) names; `None` leaves the composition's setting.
+fn motion_blur(samples: Option<u32>, shutter: Option<f64>) -> Result<Option<MotionBlur>, Error> {
+    match samples {
+        Some(samples) => Ok(Some(MotionBlur::new(samples, shutter.unwrap_or(180.0))?)),
+        None => Ok(None),
+    }
+}
+
+/// The format `still -o` writes: JPEG for a `.jpg` or `.jpeg` output, PNG for anything else.
+fn still_format(output: &Path, quality: u8) -> ImageFormat {
+    match output.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
+        Some("jpg" | "jpeg") => ImageFormat::Jpeg { quality },
+        _ => ImageFormat::Png,
+    }
 }
 
 fn parse_props(text: Option<&str>) -> Result<Option<Value>, Error> {
@@ -531,46 +933,52 @@ fn open(path: &Path) -> Result<(), Error> {
         ("xdg-open", &[])
     };
     let mut command = Process::new(program);
-    command.args(args).arg(path);
+    command.args(args).arg(path).env_remove(crate::runner::RUNNER_ENV);
     match command.status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => {
-            eprintln!("nsh-motion: {program} exited with {status}; the preview is at {}", path.display());
+            say!("nsh-motion: {program} exited with {status}; the preview is at {}", path.display());
             Ok(())
         }
         Err(error) => {
-            eprintln!("nsh-motion: could not run {program}: {error}; the preview is at {}", path.display());
+            say!("nsh-motion: could not run {program}: {error}; the preview is at {}", path.display());
             Ok(())
         }
     }
 }
 
-/// Files next to the entry with their mtimes and sizes, for `--watch`.
-fn snapshot(entry: &Path) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
-    let root = entry.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut out = Vec::new();
-    walk(root, 0, &mut out);
-    out.sort();
-    out
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, Option<SystemTime>, u64)>) {
-    if depth > 8 {
-        return;
+    fn entry(path: &str, size: u64) -> Entry {
+        (PathBuf::from(path), None, size)
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if matches!(name.as_ref(), "out" | "target" | "node_modules" | ".git") {
-            continue;
-        }
-        let Ok(metadata) = entry.metadata() else { continue };
-        if metadata.is_dir() {
-            walk(&path, depth + 1, out);
-        } else if metadata.is_file() {
-            out.push((path, metadata.modified().ok(), metadata.len()));
-        }
+
+    #[test]
+    fn changed_paths_are_the_entries_that_differ() {
+        let before = [entry("a.tsx", 1), entry("b.rs", 2), entry("gone.tsx", 3)];
+        let after = [entry("a.tsx", 1), entry("b.rs", 5), entry("new.rs", 4)];
+        let changed = changed_paths(&before, &after);
+        assert_eq!(changed, [PathBuf::from("b.rs"), PathBuf::from("gone.tsx"), PathBuf::from("new.rs")]);
+    }
+
+    #[test]
+    fn rust_sources_are_rs_files_and_manifests() {
+        assert!(is_rust_source(Path::new("native/src/lib.rs")));
+        assert!(is_rust_source(Path::new("native/Cargo.toml")));
+        assert!(!is_rust_source(Path::new("video.tsx")));
+        assert!(!is_rust_source(Path::new("native/Cargo.lock")));
+    }
+
+    #[test]
+    fn a_rust_change_restarts_the_runner_without_a_render_only_there() {
+        let rust = [PathBuf::from("native/src/lib.rs")];
+        let both = [PathBuf::from("native/src/lib.rs"), PathBuf::from("video.tsx")];
+        let tsx = [PathBuf::from("video.tsx")];
+        assert_eq!(watch_decision(&rust, true), (true, false));
+        assert_eq!(watch_decision(&both, true), (true, true));
+        assert_eq!(watch_decision(&rust, false), (false, true));
+        assert_eq!(watch_decision(&tsx, true), (false, true));
     }
 }
