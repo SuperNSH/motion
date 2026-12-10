@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: a frame that fails to paint ends the render at once; Ctrl-C ends a `<Video>` decode at once; sound mounted by a scroll is in the mix.
 - `nsh-motion`: `--fps N` on `render`, `still` and `frames` overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N.
 - `nsh-motion`: `<Still>` (a one-frame composition), `<Loop>`, `<Freeze>`, `series`, `useAnimatedFrame()`, `interpolateColors` and `measureSpring`.
 - `nsh-motion`: `registerFont(url)` and font files imported from the app (`.ttf`, `.otf`, `.woff`, `.woff2`). `--system-fonts` on `render`, `still` and `frames` adds the installed fonts as the last fallback.
@@ -12,7 +13,7 @@
 - `nsh-motion`: GPU views. A renderer an app's crate registers (`nsh-gpu`'s `GpuRenderer`, by `registry.gpu_renderer`) draws
   the box of `gpuView("name", { props })` on the GPU, with props and animated props, its events, and its frame time from the
   composition clock. Its frames are composited under the view's children and clipped to its radius. `nsh-scene`:
-  `Scene::take_gpu_changes`, `Scene::gpu_views`, `Pixels::premultiplied` (hash version 9). `nsh-render`: `GpuViews`,
+  `Scene::take_gpu_changes`, `Scene::gpu_views`, `Pixels::premultiplied` (hash version 10). `nsh-render`: `GpuViews`,
   `ERR_RENDER_GPU_VIEW`.
 - `nsh-motion`: `preview <entry> --exact` serves the composition on 127.0.0.1 and opens a browser page whose frames are
   painted by the render's own engine, scene and painter. It rebuilds on save and keeps the playhead, and its audio is
@@ -76,7 +77,7 @@
   for those codecs.
 - `nsh-motion`: `preview <entry>` opens a live preview window (`nsh run`): play, scrub, frame steps, in and out points,
   loop, rates and a composition picker, reloading on save. A `<Player>` component is exported from `nsh-motion/player`.
-- Breaking: `preview` without `--video` opens the window. `--watch` and `--quiet` now apply only with `--video`, and `--composition`, `--props` and `--scale` with `--video` or
+- Breaking: `preview` without `--video` or `--exact` opens the window. `--watch` and `--quiet` now apply only with `--video`, and `--composition`, `--props` and `--scale` with `--video` or
   `--exact`. The half-scale MP4 stays behind `--video`. Before, `preview <entry> --watch` rendered.
 - `nsh-motion init` writes `nsh-motion` and `nsh-motion/player` aliases into `nsh.json`; the first `preview` of an app
   without them adds them, keeping the rest of the file.
