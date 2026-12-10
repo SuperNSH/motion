@@ -78,7 +78,7 @@ are refused unless `--force`.
 | `--concurrency N` | `min(4, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
 | `--fps N` | composition's | Overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N. |
-| `--props JSON` | - | A JSON object merged over the composition's `defaultProps`. |
+| `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
@@ -100,7 +100,7 @@ finishes and is kept, unless ffmpeg stalls while finishing. A process killed wit
 
 ### `nsh-motion still <entry> -o out.png|out.jpg [--frame N] [--scale F]`
 
-Renders one composition frame: a lossless PNG (alpha kept), or a JPEG for a `.jpg` or `.jpeg` output. `--quality 1–100`
+Renders one composition frame: a lossless PNG (alpha kept), or a JPEG for a `.jpg` or `.jpeg` output; other extensions are refused. `--quality 1–100`
 (default 90) sets the JPEG quality and is ignored for PNG. `--motion-blur` and `--shutter` work as they do for `render`,
 and so do `--composition`, `--props`, `--fps` and `--system-fonts`.
 
