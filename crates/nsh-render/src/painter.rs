@@ -496,6 +496,7 @@ impl Painter {
         }
         canvas.translate((item.origin.x, item.origin.y));
         canvas.scale((scale, scale));
+        // Only input text centres vertically, and an input holds no attachments, so no attachment needs this shift.
         if item.center_y {
             let free = (item.size.height / scale - paragraph.height()).max(0.0);
             canvas.translate((0.0, free / 2.0));

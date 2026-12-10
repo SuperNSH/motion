@@ -372,3 +372,54 @@ fn an_attachment_on_a_wrapped_line_sits_below_the_first_line() {
     let wrapped = build(true);
     assert!(wrapped.y.0 > single.y.0 + 10.0, "wrapped box at {wrapped:?}, single line at {single:?}");
 }
+
+#[test]
+fn a_box_after_a_zero_size_box_keeps_its_index_when_the_last_one_is_cut_off() {
+    let engine = SkiaTextEngine::new();
+    let style = plain_style(20.0);
+    let mut text = AttributedText::default();
+    text.push_attachment(Size::new(px(0.0), px(0.0)), style.clone());
+    text.push_attachment(Size::new(px(10.0), px(10.0)), style.clone());
+    text.push("aaaa bbbb cccc dddd ", style.clone());
+    text.push_attachment(Size::new(px(10.0), px(10.0)), style);
+    text.max_lines = 1;
+    text.ellipsize = nsh_core::EllipsizeMode::Tail;
+    let prepared = engine.prepare(&text);
+    let placed = engine.attachments(&engine.layout(&prepared, Size::new(px(90.0), px(60.0))));
+    assert_eq!(placed.len(), 3);
+    assert!(placed[1].is_some(), "the box after the zero-size one is on the visible line");
+    assert!(placed[2].is_none(), "the last box is cut off");
+}
+
+#[test]
+fn an_attachment_in_right_to_left_text_sits_after_the_first_run_on_screen() {
+    // Right to left, the first "ii" is on the right: the box is left of it, after the second "ii".
+    let engine = SkiaTextEngine::new();
+    let style = plain_style(20.0);
+    let mut text = AttributedText { rtl: true, ..Default::default() };
+    text.push("ii", style.clone());
+    text.push_attachment(Size::new(px(10.0), px(10.0)), style.clone());
+    text.push("ii", style.clone());
+    let mut ii = AttributedText::default();
+    ii.push("ii", style);
+    let prepared = engine.prepare(&text);
+    let size = engine.measure(&prepared, None);
+    let placed = engine.attachments(&engine.layout(&prepared, size));
+    let x = placed[0].expect("the box is placed").x.0;
+    let expected = width_of(&engine, &ii);
+    assert!((x - expected).abs() < 0.5, "the box is at {x}, expected {expected}");
+}
+
+#[test]
+fn a_centred_box_on_its_own_wrapped_line_is_centred_on_that_line() {
+    // "iiii " keeps its line; the 50-wide box does not fit after it in 60 points, so it wraps alone and is centred.
+    let engine = SkiaTextEngine::new();
+    let style = plain_style(20.0);
+    let mut text = AttributedText { align: TextAlign::Center, ..Default::default() };
+    text.push("iiii ", style.clone());
+    text.push_attachment(Size::new(px(50.0), px(10.0)), style);
+    let prepared = engine.prepare(&text);
+    let placed = engine.attachments(&engine.layout(&prepared, Size::new(px(60.0), px(200.0))));
+    let x = placed[0].expect("the box is placed").x.0;
+    assert!((x - 5.0).abs() < 1.0, "the 50-wide box is centred in 60 points: at {x}");
+}

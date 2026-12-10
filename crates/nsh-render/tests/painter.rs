@@ -1792,3 +1792,105 @@ fn a_run_after_an_attachment_keeps_its_own_color() {
     assert!(!reds.is_empty() && !blues.is_empty(), "both runs are drawn");
     assert!(reds.last() < blues.first(), "red {reds:?} must stay left of blue {blues:?}");
 }
+
+const VARIABLE_FONT: &str = "/System/Library/Fonts/SFNS.ttf";
+
+/// The frame of `text` painted white over black, laid out with the fonts of `registry`.
+fn paragraph_frame(registry: &Arc<FontRegistry>, text: AttributedText) -> Vec<u8> {
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let prepared = engine.prepare(&text);
+    let layout = engine.layout(&prepared, Size::new(px(320.0), px(100.0)));
+    let mut list = DisplayList::new(ListSize::new(320.0, 100.0), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Text(TextItem {
+        origin: Point::new(0.0, 0.0),
+        size: ListSize::new(320.0, 100.0),
+        scale: 1.0,
+        layout,
+        text: Arc::new(text),
+        color: Some(Rgba::WHITE),
+        opacity: 1.0,
+        center_y: false,
+    }));
+    paint_with(registry, &list)
+}
+
+/// The red channel summed over a frame: for white ink on black, the total coverage.
+fn ink(frame: &[u8]) -> f64 {
+    frame.iter().step_by(4).map(|&r| f64::from(r)).sum()
+}
+
+/// The ink of `text` drawn by a Skia font of the variable face at `weight`, which Skia does not embolden.
+fn direct_ink(bytes: &[u8], weight: f32, text: &str, size: f32) -> f64 {
+    let typeface =
+        skia_safe::FontMgr::new().new_from_data(skia_safe::Data::new_copy(bytes), None).expect("the font loads");
+    let coordinates = [skia_safe::font_arguments::variation_position::Coordinate {
+        axis: skia_safe::FourByteTag::new(u32::from_be_bytes(*b"wght")),
+        value: weight,
+    }];
+    let arguments = skia_safe::FontArguments::new()
+        .set_variation_design_position(skia_safe::font_arguments::VariationPosition { coordinates: &coordinates });
+    let clone = typeface.clone_with_arguments(&arguments).expect("the clone is made");
+    let font = skia_safe::Font::from_typeface(clone, size);
+    let mut surface = skia_safe::surfaces::raster_n32_premul((320, 100)).expect("a surface");
+    surface.canvas().clear(SkColor::BLACK);
+    let mut paint = skia_safe::Paint::default();
+    paint.set_color(SkColor::WHITE);
+    surface.canvas().draw_str(text, (0.0, 70.0), &font, &paint);
+    let info =
+        skia_safe::ImageInfo::new((320, 100), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Unpremul, None);
+    let mut pixels = vec![0; 320 * 100 * 4];
+    assert!(surface.read_pixels(&info, &mut pixels, 320 * 4, (0, 0)));
+    ink(&pixels)
+}
+
+#[test]
+fn an_italic_run_keeps_its_slant_after_a_variable_font_run() {
+    // The first run is in the variable font. The italic run after it must be slanted as it is alone.
+    let Ok(bytes) = std::fs::read(VARIABLE_FONT) else {
+        eprintln!("skipped: {VARIABLE_FONT} is not installed");
+        return;
+    };
+    let family = nsh_core::font_family(&bytes).expect("the system font names a family");
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(&bytes).expect("the face registers");
+    let style = |family: Option<&str>, italic: bool| ResolvedTextStyle {
+        font_size: px(40.0),
+        italic,
+        font_family: family.map(FontFamily::new),
+        ..Default::default()
+    };
+    let mut plain = AttributedText::default();
+    plain.push("world", style(None, true));
+    let mut mixed = AttributedText::default();
+    mixed.push("\u{200B}", style(Some(family.as_str()), false));
+    mixed.push("world", style(None, true));
+    assert_eq!(paragraph_frame(&registry, mixed), paragraph_frame(&registry, plain));
+}
+
+#[test]
+fn a_variable_font_at_700_and_900_has_the_ink_of_its_clone_without_emboldening() {
+    // Skia emboldens a wanted weight 200 above its face, so the run must not look like that. The ink is compared with
+    // a Skia font of the wght clone, which Skia does not embolden.
+    let Ok(bytes) = std::fs::read(VARIABLE_FONT) else {
+        eprintln!("skipped: {VARIABLE_FONT} is not installed");
+        return;
+    };
+    let family = nsh_core::font_family(&bytes).expect("the system font names a family");
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(&bytes).expect("the face registers");
+    for weight in [700u16, 900] {
+        let mut text = AttributedText::default();
+        text.push(
+            "IIII",
+            ResolvedTextStyle {
+                font_size: px(40.0),
+                font_weight: weight,
+                font_family: Some(FontFamily::new(family.as_str())),
+                ..Default::default()
+            },
+        );
+        let painted = ink(&paragraph_frame(&registry, text));
+        let direct = direct_ink(&bytes, f32::from(weight), "IIII", 40.0);
+        assert!((painted - direct).abs() <= 0.02 * direct, "weight {weight}: painted {painted}, direct {direct}");
+    }
+}
