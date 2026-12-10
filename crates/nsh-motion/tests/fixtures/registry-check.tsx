@@ -41,6 +41,20 @@ unregisterComposition(c2);
 equal("nothing is left", ids(), []);
 equal("no owner when nothing is registered", previewOwner(), null);
 
+// A composition that re-renders (its entry removed, then added again) keeps its place as the owner.
+const x = entry("x");
+const y = entry("y");
+registerComposition(x);
+registerComposition(y);
+unregisterComposition(x);
+const x2 = entry("x");
+registerComposition(x2);
+equal("a re-rendered owner keeps its place", previewOwner(), "x");
+equal("and the order holds", ids(), ["x", "y"]);
+unregisterComposition(x2);
+unregisterComposition(y);
+equal("the re-rendered ids leave nothing behind", ids(), []);
+
 function Scene() {
   return (
     <AbsoluteFill>

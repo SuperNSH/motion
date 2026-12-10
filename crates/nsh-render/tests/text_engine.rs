@@ -239,3 +239,36 @@ fn a_generic_entry_before_a_registered_family_draws_inter() {
     assert_eq!(m("sans-serif, Custom"), inter);
     assert_ne!(inter, m("Custom"), "the two differ, so the list's order is what is measured");
 }
+
+/// Inter Bold with its OS/2 weight class set to 400 and its head bold bit cleared: a Regular-weight face
+/// of the family Inter, drawn with Bold's outlines.
+fn inter_bold_as_regular() -> Vec<u8> {
+    let mut bytes = include_bytes!("../fonts/Inter-Bold.ttf").to_vec();
+    let tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let offset_of = |bytes: &[u8], tag: &[u8; 4]| -> usize {
+        (0..tables)
+            .map(|index| 12 + index * 16)
+            .find(|&record| &bytes[record..record + 4] == tag)
+            .map(|record| u32::from_be_bytes(bytes[record + 8..record + 12].try_into().expect("four bytes")) as usize)
+            .expect("the table is present")
+    };
+    let os2 = offset_of(&bytes, b"OS/2");
+    bytes[os2 + 4..os2 + 6].copy_from_slice(&400u16.to_be_bytes());
+    // head.macStyle sits at byte 44 of the head table; bit 0 is bold.
+    let head = offset_of(&bytes, b"head");
+    let style = u16::from_be_bytes([bytes[head + 44], bytes[head + 45]]) & !1;
+    bytes[head + 44..head + 46].copy_from_slice(&style.to_be_bytes());
+    bytes
+}
+
+#[test]
+fn a_registered_face_replaces_the_bundled_face_of_its_weight() {
+    let registry = Arc::new(FontRegistry::new(false));
+    let engine = SkiaTextEngine::with_fonts(registry);
+    let text = |weight: u16| width_of(&engine, &styled("Hello, motion", Some("Inter"), weight));
+    let (bundled_regular, bundled_semibold, bundled_bold) = (text(400), text(600), text(700));
+    engine.register_font(&inter_bold_as_regular()).expect("the face registers");
+    assert_eq!(text(400), bundled_bold, "the registered face is Bold's outlines at weight 400");
+    assert_ne!(bundled_regular, bundled_bold);
+    assert_eq!(text(600), bundled_semibold, "a weight the registered face does not match keeps its bundled face");
+}

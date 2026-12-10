@@ -70,7 +70,11 @@ const POLL: Duration = Duration::from_millis(1);
 const FINISH_POLL: Duration = Duration::from_millis(10);
 
 /// How long the writer may wait with no input accepting data before the encode fails as stalled.
-const STALL_LIMIT: Duration = Duration::from_secs(30);
+const STALL_LIMIT: Duration = Duration::from_secs(120);
+
+/// How long a cancelled finish waits for AVFoundation's completion handler before it returns. The render
+/// removes its partial file after a cancel; the handler removes the output if AVFoundation writes it after that.
+const CANCEL_FINISH_WAIT: Duration = Duration::from_secs(3);
 
 /// Cancels an [`AppleEncoder`] from another thread. See [`EncoderCancel`](crate::EncoderCancel).
 #[derive(Clone, Debug, Default)]
@@ -345,11 +349,22 @@ impl AppleEncoder {
         }
     }
 
-    /// Calls finishWriting and waits for its completion handler. Checks the cancel flag while waiting.
+    /// Calls finishWriting and waits for its completion handler. A cancel makes the wait end after
+    /// `CANCEL_FINISH_WAIT`. The handler keeps the writer alive and, once cancelled, removes the output.
     fn finish_writing(&mut self) -> Result<(), MediaError> {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let abandoned = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&done);
+        let gave_up = Arc::clone(&abandoned);
+        let writer = self.writer.clone();
+        let output = self.config.output.clone();
         let handler = RcBlock::new(move || {
+            // Holding the writer here keeps it alive until AVFoundation has called this handler.
+            let _writer: &AVAssetWriter = &writer;
+            if gave_up.load(Ordering::Acquire) {
+                // Best effort: the file may be gone already.
+                let _ = std::fs::remove_file(&output);
+            }
             let (flag, changed) = &*signal;
             *lock(flag) = true;
             changed.notify_all();
@@ -359,14 +374,24 @@ impl AppleEncoder {
         unsafe { self.writer.finishWritingWithCompletionHandler(&handler) };
         let (flag, changed) = &*done;
         let mut complete = lock(flag);
+        let mut cancelled_at: Option<Instant> = None;
         while !*complete {
-            if self.cancel.is_cancelled() {
+            if cancelled_at.is_none() && self.cancel.is_cancelled() {
+                cancelled_at = Some(Instant::now());
+                abandoned.store(true, Ordering::Release);
+            }
+            if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_FINISH_WAIT) {
+                // AVFoundation is still writing; the handler removes the output when it has finished.
                 return Err(MediaError::Writer("the encode was cancelled while the file was finishing".into()));
             }
             let (guard, _) = changed.wait_timeout(complete, FINISH_POLL).unwrap_or_else(PoisonError::into_inner);
             complete = guard;
         }
         drop(complete);
+        if cancelled_at.is_some() {
+            // The handler ran within the wait and removed the output.
+            return Err(MediaError::Writer("the encode was cancelled while the file was finishing".into()));
+        }
         // SAFETY: a read of the writer's final state, after its completion handler has run.
         if unsafe { self.writer.status() } == AVAssetWriterStatus::Completed {
             Ok(())

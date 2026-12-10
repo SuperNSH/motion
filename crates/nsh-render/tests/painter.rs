@@ -1514,3 +1514,28 @@ fn pixel_images_contain_and_letterbox_like_any_image() {
     assert_eq!(pixel_at(&frame, 60, 15, 30), [255, 0, 0, 255], "the fitted image's left half");
     assert_eq!(pixel_at(&frame, 60, 25, 15), [0, 0, 0, 255], "above the fitted image is letterbox background");
 }
+
+#[test]
+fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
+    let mut bold_as_regular = include_bytes!("../fonts/Inter-Bold.ttf").to_vec();
+    // The same edit as the text engine test: OS/2 weight class 400, head bold bit cleared.
+    let tables = u16::from_be_bytes([bold_as_regular[4], bold_as_regular[5]]) as usize;
+    let table = |tag: &[u8; 4]| {
+        (0..tables)
+            .map(|index| 12 + index * 16)
+            .find(|&record| &bold_as_regular[record..record + 4] == tag)
+            .map(|record| u32::from_be_bytes(bold_as_regular[record + 8..record + 12].try_into().unwrap()) as usize)
+            .expect("the table is present")
+    };
+    let (os2, head) = (table(b"OS/2"), table(b"head"));
+    bold_as_regular[os2 + 4..os2 + 6].copy_from_slice(&400u16.to_be_bytes());
+    let style = u16::from_be_bytes([bold_as_regular[head + 44], bold_as_regular[head + 45]]) & !1;
+    bold_as_regular[head + 44..head + 46].copy_from_slice(&style.to_be_bytes());
+
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(&bold_as_regular).expect("the face registers");
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let registered = text_list(&engine, 1, Some("Inter"), 400, false);
+    let bold = text_list(&engine, 1, Some("Inter"), 700, false);
+    assert_eq!(paint_with(&registry, &registered), paint_with(&registry, &bold));
+}
