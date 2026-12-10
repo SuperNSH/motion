@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: `volume` on `<Audio>` and `<Video>` takes a function of the frame, for fades and ducking, and `<Audio loop>` repeats a clip.
+- `nsh-media`: `AudioInput` has `envelope`, `looped`, `loop_length_s` and `loop_offset_s`.
 - `nsh-motion`: `<Captions>`, `captionPages`, `parseSrt` and `parseVtt`: captions that highlight each word as it is spoken.
 - `install.sh`, `install.ps1` and a release workflow for prebuilt programs. The release binary is stripped of symbols.
 - `nsh-motion`: `render -o out.gif` writes an animated GIF. `nsh-media`: `Codec::Gif`, `Container::Gif`, `PixelFormat::Pal8`; `RenderSummary::audio_left_out`.
