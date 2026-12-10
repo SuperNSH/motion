@@ -571,6 +571,58 @@ fn the_video_flags_need_video() {
     assert!(stderr.contains("--video"), "{stderr}");
 }
 
+#[test]
+fn a_gif_output_needs_no_codec_flag() {
+    let dir = scratch("gif-codec");
+    let entry = write_composition(dir.path(), 320, 180);
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.gif"))
+        .args(["--encoder", "native"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("GIF is only written by ffmpeg"), "{stderr}");
+}
+
+#[test]
+fn a_gif_without_ffmpeg_says_gif_needs_ffmpeg() {
+    let dir = scratch("gif-no-ffmpeg");
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(
+        &entry,
+        r##"import { mount, Text } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <Text style={{ color: "#ffffff" }}>{`frame ${frame()}`}</Text>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="main" width={320} height={180} fps={30} durationInFrames={30} component={Scene} />);
+"##,
+    )
+    .unwrap();
+    let empty = dir.path().join("empty-bin");
+    std::fs::create_dir_all(&empty).unwrap();
+    let output = run(Command::new(binary())
+        .arg("render")
+        .arg(&entry)
+        .arg("-o")
+        .arg(dir.path().join("out.gif"))
+        .env("PATH", &empty)
+        .env_remove("FFMPEG"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("GIF needs ffmpeg"), "{stderr}");
+    assert!(!dir.path().join("out.gif").exists());
+}
+
 /// A 30-frame composition at 320x180, with an optional audio clip (`tone.wav`) next to it.
 #[cfg(target_os = "macos")]
 fn short_composition(dir: &Path, with_audio: bool) -> PathBuf {

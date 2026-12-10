@@ -66,6 +66,7 @@ pub enum Codec {
     ProRes422,
     ProRes4444,
     Vp9,
+    Gif,
 }
 
 impl Codec {
@@ -75,6 +76,7 @@ impl Codec {
             Self::HevcAlpha => PixelFormat::Ayuv,
             Self::ProRes422 => PixelFormat::Yuv422p10le,
             Self::ProRes4444 => PixelFormat::Yuva444p10le,
+            Self::Gif => PixelFormat::Pal8,
         }
     }
 
@@ -82,7 +84,7 @@ impl Codec {
         match self {
             Self::H264 | Self::Hevc => Some(18),
             Self::Vp9 => Some(32),
-            Self::ProRes422 | Self::ProRes4444 | Self::HevcAlpha => None,
+            Self::ProRes422 | Self::ProRes4444 | Self::HevcAlpha | Self::Gif => None,
         }
     }
 
@@ -91,6 +93,7 @@ impl Codec {
             Self::H264 | Self::Hevc | Self::HevcAlpha => matches!(container, Container::Mp4 | Container::Mov),
             Self::ProRes422 | Self::ProRes4444 => container == Container::Mov,
             Self::Vp9 => container == Container::WebM,
+            Self::Gif => container == Container::Gif,
         }
     }
 
@@ -99,6 +102,7 @@ impl Codec {
             Self::H264 | Self::Hevc | Self::HevcAlpha => ".mp4 or .mov",
             Self::ProRes422 | Self::ProRes4444 => ".mov",
             Self::Vp9 => ".webm",
+            Self::Gif => ".gif",
         }
     }
 }
@@ -112,6 +116,7 @@ impl fmt::Display for Codec {
             Self::ProRes422 => "ProRes 422",
             Self::ProRes4444 => "ProRes 4444",
             Self::Vp9 => "VP9",
+            Self::Gif => "GIF",
         })
     }
 }
@@ -125,6 +130,7 @@ pub enum PixelFormat {
     Yuva444p10le,
     /// The HEVC with alpha input: 4:2:0 colour in the encoder, with a full-size alpha layer.
     Ayuv,
+    Pal8,
 }
 
 impl PixelFormat {
@@ -135,6 +141,7 @@ impl PixelFormat {
             Self::Yuv422p10le => "yuv422p10le",
             Self::Yuva444p10le => "yuva444p10le",
             Self::Ayuv => "ayuv",
+            Self::Pal8 => "pal8",
         }
     }
 
@@ -144,6 +151,7 @@ impl PixelFormat {
             Self::Yuv420p | Self::Yuva420p | Self::Ayuv => (true, true),
             Self::Yuv422p10le => (true, false),
             Self::Yuva444p10le => (false, false),
+            Self::Pal8 => (false, false),
         }
     }
 
@@ -152,6 +160,7 @@ impl PixelFormat {
             Self::Yuv420p | Self::Yuva420p => "4:2:0",
             Self::Ayuv => "4:2:0 colour",
             Self::Yuv422p10le => "4:2:2",
+            Self::Pal8 => "palette",
             Self::Yuva444p10le => "4:4:4",
         }
     }
@@ -169,6 +178,7 @@ pub enum Container {
     Mp4,
     Mov,
     WebM,
+    Gif,
 }
 
 impl Container {
@@ -179,10 +189,11 @@ impl Container {
             Some("mp4") => Ok(Self::Mp4),
             Some("mov") => Ok(Self::Mov),
             Some("webm") => Ok(Self::WebM),
+            Some("gif") => Ok(Self::Gif),
             Some(other) => Err(MediaError::invalid_config(format!(
-                "unsupported output extension .{other}; use .mp4, .mov or .webm"
+                "unsupported output extension .{other}; use .mp4, .mov, .webm or .gif"
             ))),
-            None => Err(MediaError::invalid_config("output path has no extension; use .mp4, .mov or .webm")),
+            None => Err(MediaError::invalid_config("output path has no extension; use .mp4, .mov, .webm or .gif")),
         }
     }
 
@@ -191,25 +202,26 @@ impl Container {
             Self::Mp4 => "mp4",
             Self::Mov => "mov",
             Self::WebM => "webm",
+            Self::Gif => "gif",
         }
     }
 
     pub fn audio_codec(self) -> &'static str {
         match self {
             Self::WebM => "libopus",
-            Self::Mp4 | Self::Mov => "aac",
+            Self::Mp4 | Self::Mov | Self::Gif => "aac",
         }
     }
 
     pub fn audio_bitrate(self) -> &'static str {
         match self {
             Self::WebM => "160k",
-            Self::Mp4 | Self::Mov => "192k",
+            Self::Mp4 | Self::Mov | Self::Gif => "192k",
         }
     }
 
     fn supports_faststart(self) -> bool {
-        !matches!(self, Self::WebM)
+        !matches!(self, Self::WebM | Self::Gif)
     }
 }
 
@@ -318,6 +330,21 @@ impl EncoderConfig {
                 self.codec.containers()
             )));
         }
+        if self.codec == Codec::Gif {
+            // why: GIF stores each frame's delay in hundredths of a second, so players slow the animation above 50 fps.
+            if u64::from(self.fps.num()) > 50 * u64::from(self.fps.den()) {
+                return Err(MediaError::invalid_config(format!(
+                    "GIF cannot play faster than 50 fps, got {}; pass --fps 50 or lower. --fps keeps the frame count, so the video's length changes with it",
+                    self.fps.as_arg()
+                )));
+            }
+            if self.pix_fmt.is_some() {
+                return Err(MediaError::invalid_config("GIF chooses its own palette; leave pix_fmt unset"));
+            }
+            if !self.audio.is_empty() {
+                return Err(MediaError::invalid_config("GIF has no sound; remove the audio inputs or write an .mp4"));
+            }
+        }
         let pix_fmt = self.resolved_pix_fmt();
         let (even_width, even_height) = pix_fmt.even_dimensions();
         let odd = |value: u32| !value.is_multiple_of(2);
@@ -387,13 +414,18 @@ impl EncoderConfig {
             flag(&mut args, "-an");
         }
 
-        pair(&mut args, "-vf", video_filter(self.codec, pix_fmt));
-        self.push_codec_args(&mut args, hardware);
-        pair(&mut args, "-pix_fmt", pix_fmt.as_str());
-        pair(&mut args, "-colorspace", "bt709");
-        pair(&mut args, "-color_primaries", "bt709");
-        pair(&mut args, "-color_trc", "bt709");
-        pair(&mut args, "-color_range", "tv");
+        if self.codec == Codec::Gif {
+            pair(&mut args, "-filter_complex", gif_palette_graph(self.size, self.frames));
+            self.push_codec_args(&mut args, hardware);
+        } else {
+            pair(&mut args, "-vf", video_filter(self.codec, pix_fmt));
+            self.push_codec_args(&mut args, hardware);
+            pair(&mut args, "-pix_fmt", pix_fmt.as_str());
+            pair(&mut args, "-colorspace", "bt709");
+            pair(&mut args, "-color_primaries", "bt709");
+            pair(&mut args, "-color_trc", "bt709");
+            pair(&mut args, "-color_range", "tv");
+        }
 
         if !self.audio.is_empty() {
             let (graph, label) = audio_graph(&self.audio, 1);
@@ -462,6 +494,10 @@ impl EncoderConfig {
                 pair(args, "-c:v", "libvpx-vp9");
                 pair(args, "-row-mt", "1");
                 self.push_rate_args(args);
+            }
+            Codec::Gif => {
+                pair(args, "-c:v", "gif");
+                pair(args, "-loop", "0");
             }
         }
     }
@@ -541,7 +577,7 @@ fn videotoolbox_encoder(codec: Codec) -> Option<&'static str> {
     match codec {
         Codec::H264 => Some("h264_videotoolbox"),
         Codec::Hevc | Codec::HevcAlpha => Some("hevc_videotoolbox"),
-        Codec::ProRes422 | Codec::ProRes4444 | Codec::Vp9 => None,
+        Codec::ProRes422 | Codec::ProRes4444 | Codec::Vp9 | Codec::Gif => None,
     }
 }
 
@@ -628,7 +664,11 @@ impl FfmpegEncoder {
         command.creation_flags(CREATE_NEW_PROCESS_GROUP);
         let mut child = command.spawn().map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
-                MediaError::ffmpeg_not_found(&binary)
+                if config.codec == Codec::Gif {
+                    MediaError::gif_needs_ffmpeg(&binary)
+                } else {
+                    MediaError::ffmpeg_not_found(&binary)
+                }
             } else {
                 MediaError::io(format!("spawn {binary}"), error)
             }
@@ -768,6 +808,18 @@ fn pair(args: &mut Vec<OsString>, name: &str, value: impl Into<OsString>) {
 
 fn seconds(value: f64) -> String {
     format!("{value:.6}")
+}
+
+const GIF_SHARED_PALETTE: &str =
+    "split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle";
+const GIF_PALETTE_PER_FRAME: &str =
+    "split[a][b];[a]palettegen=stats_mode=single[p];[b][p]paletteuse=new=1:dither=bayer:bayer_scale=3";
+const GIF_BUFFER_LIMIT_BYTES: u64 = 1 << 30;
+
+// why: ffmpeg holds every RGBA frame in memory until a shared palette is ready, but that file is far smaller.
+fn gif_palette_graph(size: FrameSize, frames: u64) -> &'static str {
+    let buffered = size.rgba_len() as u64 * frames;
+    if buffered <= GIF_BUFFER_LIMIT_BYTES { GIF_SHARED_PALETTE } else { GIF_PALETTE_PER_FRAME }
 }
 
 /// The filter chain from straight RGBA to the encoder's YUV. HEVC with alpha premultiplies first, as Apple's alpha
@@ -953,6 +1005,86 @@ mod tests {
         assert!(has_pair(&args, "-crf", "32"));
         assert!(has_pair(&args, "-b:v", "0"));
         assert!(!args.contains(&"-movflags".to_string()));
+    }
+
+    #[test]
+    fn gif_loops_forever_with_a_palette_made_from_the_whole_file() {
+        let args = args(&config(Codec::Gif, "out.gif"));
+        assert_eq!(
+            args,
+            [
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s",
+                "320x240",
+                "-r",
+                "30/1",
+                "-i",
+                "pipe:0",
+                "-an",
+                "-filter_complex",
+                "split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
+                "-c:v",
+                "gif",
+                "-loop",
+                "0",
+                "out.gif",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_gif_too_long_to_hold_in_memory_gets_a_palette_per_frame() {
+        let full_hd = FrameSize::new(1920, 1080);
+        assert_eq!(gif_palette_graph(full_hd, 129), GIF_SHARED_PALETTE);
+        assert_eq!(gif_palette_graph(full_hd, 130), GIF_PALETTE_PER_FRAME);
+    }
+
+    #[test]
+    fn gif_accepts_odd_sizes() {
+        let mut config = config(Codec::Gif, "out.gif");
+        config.size = FrameSize::new(319, 239);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn gif_above_50_fps_is_rejected() {
+        let mut config = config(Codec::Gif, "out.gif");
+        config.fps = Fps::new(60, 1);
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("pass --fps 50 or lower"), "{error}");
+        assert!(error.to_string().contains("the video's length changes"), "{error}");
+        config.fps = Fps::new(50, 1);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn gif_pairs_only_with_the_gif_container() {
+        assert!(config(Codec::Gif, "out.mp4").validate().is_err());
+        assert!(config(Codec::H264, "out.gif").validate().is_err());
+        config(Codec::Gif, "out.gif").validate().unwrap();
+        assert_eq!(Container::from_path("a.GIF").unwrap(), Container::Gif);
+    }
+
+    #[test]
+    fn gif_refuses_sound_a_pixel_format_and_videotoolbox() {
+        let mut with_sound = config(Codec::Gif, "out.gif");
+        with_sound.audio = vec![AudioInput::new("a.wav")];
+        let error = with_sound.validate().unwrap_err();
+        assert!(error.to_string().contains("GIF has no sound"), "{error}");
+        let mut with_pix_fmt = config(Codec::Gif, "out.gif");
+        with_pix_fmt.pix_fmt = Some(PixelFormat::Yuv420p);
+        let error = with_pix_fmt.validate().unwrap_err();
+        assert!(error.to_string().contains("pix_fmt"), "{error}");
+        let mut toolbox = config(Codec::Gif, "out.gif");
+        toolbox.hardware = Hardware::VideoToolbox;
+        assert!(toolbox.validate().is_err());
     }
 
     #[test]

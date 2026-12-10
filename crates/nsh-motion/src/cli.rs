@@ -18,7 +18,7 @@ use crate::{
     watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use nsh_media::{Backend, Codec, Hardware, probe, resolve_hardware};
+use nsh_media::{Backend, Codec, Container, Hardware, probe, resolve_hardware};
 use serde_json::Value;
 
 /// The exit status of an interrupted command: the shell convention for SIGINT.
@@ -88,15 +88,15 @@ enum Cmd {
 struct RenderArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
-    /// The output video; the container comes from its extension (.mp4, .mov, .webm).
+    /// The output video; the container comes from its extension (.mp4, .mov, .webm, .gif).
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
-    /// Video codec.
-    #[arg(long, value_enum, default_value = "h264")]
-    codec: CodecArg,
+    /// Video codec: h264, or gif for a .gif file.
+    #[arg(long, value_enum)]
+    codec: Option<CodecArg>,
     /// Quality for x264, x265 and VP9 (lower is better).
     #[arg(long)]
     crf: Option<u8>,
@@ -304,6 +304,7 @@ enum CodecArg {
     #[value(name = "prores4444")]
     ProRes4444,
     Vp9,
+    Gif,
 }
 
 impl From<CodecArg> for Codec {
@@ -315,6 +316,7 @@ impl From<CodecArg> for Codec {
             CodecArg::ProRes422 => Self::ProRes422,
             CodecArg::ProRes4444 => Self::ProRes4444,
             CodecArg::Vp9 => Self::Vp9,
+            CodecArg::Gif => Self::Gif,
         }
     }
 }
@@ -468,25 +470,32 @@ fn report_left_out(left_out: &[(String, u64)]) {
     say!("note: not drawn in the video: {}", parts.join(", "));
 }
 
+fn default_codec(output: &Path) -> Codec {
+    match Container::from_path(output) {
+        Ok(Container::Gif) => Codec::Gif,
+        _ => Codec::H264,
+    }
+}
+
 fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let props = parse_props(args.props.as_deref())?;
+    let codec = args.codec.map_or_else(|| default_codec(&args.output), Codec::from);
     // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there. This names only
     // the ffmpeg path: the native encoder, and the fallback to it, never reach VideoToolbox.
     if args.crf.is_some()
         && args.bitrate.is_none()
         && args.encoder != EncoderArg::Native
-        && matches!(resolve_hardware(args.codec.into(), args.hardware.into()), Ok(Hardware::VideoToolbox))
+        && matches!(resolve_hardware(codec, args.hardware.into()), Ok(Hardware::VideoToolbox))
     {
         // hevc-alpha has no software encoder, so the bit rate is its only rate control.
-        let fix =
-            if args.codec == CodecArg::HevcAlpha { "use --bitrate" } else { "use --bitrate or --hardware software" };
+        let fix = if codec == Codec::HevcAlpha { "use --bitrate" } else { "use --bitrate or --hardware software" };
         say!("note: --crf is ignored by VideoToolbox (fixed bitrate); {}", fix);
     }
     let mut job = RenderJob::new(&args.entry, &args.output);
     job.cancel = cancel.clone();
     job.extensions = extensions.clone();
     job.composition = args.composition;
-    job.codec = args.codec.into();
+    job.codec = codec;
     job.crf = args.crf;
     job.bitrate = args.bitrate.as_deref().map(parse_bitrate).transpose()?;
     job.hardware = args.hardware.into();
@@ -502,6 +511,9 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     system_fonts_note(args.system_fonts);
     let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
     report_left_out(&summary.left_out);
+    if summary.audio_left_out {
+        say!("note: a GIF has no sound; the audio is left out");
+    }
     out!(
         "{} - {} frames ({} painted, {} held) in {:.2}s ({:.1} fps)",
         summary.output.display(),

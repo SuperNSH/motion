@@ -167,6 +167,7 @@ fn native_codec_supported(codec: Codec) -> bool {
         Codec::H264 | Codec::Hevc => NATIVE_PLATFORM,
         Codec::HevcAlpha | Codec::ProRes422 | Codec::ProRes4444 => cfg!(target_os = "macos"),
         Codec::Vp9 => cfg!(target_os = "linux"),
+        Codec::Gif => false,
     }
 }
 
@@ -190,6 +191,7 @@ pub fn check_backend(backend: Backend, codec: Codec) -> Result<(), MediaError> {
     }
     let platform = match codec {
         Codec::Vp9 => "VP9 is only supported by the native encoder on Linux",
+        Codec::Gif => "GIF is only written by ffmpeg",
         _ => "ProRes is only supported by the native encoder on macOS",
     };
     Err(MediaError::invalid_config(format!("{platform}; use --encoder ffmpeg")))
