@@ -1,36 +1,43 @@
 //! The native Windows encoder: Media Foundation's sink writer, with H.264 or HEVC video and AAC audio in an MP4.
-//! Frames are converted to NV12 (BT.709, limited range) in `yuv.rs`, and the audio comes from `mix.rs`.
-//!
-//! COM and Media Foundation start on the writer thread, with the first frame, and shut down when the encoder is
-//! dropped there. `spawn` creates no Media Foundation object, so the encoder moves to that thread empty.
+//! The video is NV12 from `yuv.rs`; the audio is mixed by `mix.rs` on its own thread, so that neither stream waits
+//! for the other under throttling. Media Foundation is loaded by name (`api`), so a machine without it still starts.
 
 use std::{
+    ffi::c_void,
     iter::once,
     os::windows::ffi::OsStrExt,
     path::Path,
+    ptr,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use windows::{
     Win32::{
+        Foundation::HMODULE,
         Media::MediaFoundation::{
-            IMFAttributes, IMFByteStream, IMFMediaType, IMFSample, IMFSinkWriter, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+            IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
+            MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
             MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-            MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-            MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-            MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
-            MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION, MFAudioFormat_AAC,
-            MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-            MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL,
-            MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+            MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+            MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+            MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+            MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_ALL_STREAMS,
+            MF_SINK_WRITER_DISABLE_THROTTLING, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
+            MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
             MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
         },
-        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+        System::{
+            Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED},
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
+        },
     },
-    core::{GUID, PCWSTR},
+    core::{GUID, HRESULT, Interface, PCSTR, PCWSTR},
 };
 
 use crate::{
@@ -41,27 +48,42 @@ use crate::{
 
 /// AAC at 192 kbit/s, the rate of the other paths.
 const AAC_BYTES_PER_SECOND: u32 = 24_000;
+/// The AAC-LC profile level indicator that Media Foundation's AAC encoder expects.
+const AAC_PROFILE_LEVEL: u32 = 0x29;
 /// The H.264 High profile (eAVEncH264VProfile_High).
 const H264_PROFILE_HIGH: u32 = 100;
-/// The audio is written this far ahead of each video frame, so that the file's streams stay interleaved.
-const AUDIO_LEAD_FRAMES: u64 = MIX_RATE as u64 / 2;
+/// MF_E_TOPO_CODEC_NOT_FOUND and MF_E_INVALIDMEDIATYPE: what Media Foundation returns when no encoder can take the type.
+const CODEC_NOT_FOUND: i32 = 0xC00D_5212_u32 as i32;
+const INVALID_MEDIA_TYPE: i32 = 0xC00D_36B4_u32 as i32;
+/// MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER: the software encoders.
+const ENUM_SOFTWARE: u32 = 0x1 | 0x40;
+/// MFT_ENUM_FLAG_ALL: software and hardware encoders.
+const ENUM_ALL: u32 = 0x3F;
+/// How long a stop waits for the audio thread, after it has asked the writer to flush.
+const STOP_LIMIT: Duration = Duration::from_secs(3);
+const POLL: Duration = Duration::from_millis(10);
 
-/// A video encode through Media Foundation's sink writer. See the module comment for threads.
+/// A video encode through Media Foundation's sink writer. See the module comment.
 pub struct WindowsEncoder {
     config: EncoderConfig,
-    cancel: Arc<AtomicBool>,
-    /// Created by the first `write_frame`, on the thread that writes the file.
+    /// Checked by `new`; moved to the audio thread when the sink opens.
+    mixer: Option<Mixer>,
+    /// Set by a cancel, by a failed audio write, or by Drop. Both threads check it before each sample.
+    stop: Arc<AtomicBool>,
+    /// The audio thread's first error, reported by the next call on the writer thread.
+    audio_error: Arc<Mutex<Option<MediaError>>>,
+    /// Created by the first `write_frame`, on the writer thread.
     sink: Option<Sink>,
     frames_written: u64,
     finished: bool,
 }
 
-// SAFETY: `spawn` creates no Media Foundation or COM object. The sink is created by the first `write_frame`,
-// on the writer thread that owns the encoder from then on, so no COM object crosses a thread.
+// SAFETY: `new` creates no COM object. The sink is created by the first `write_frame`, on the writer thread, which
+// owns the encoder from then on; the mixer and the flags are plain Rust values.
 unsafe impl Send for WindowsEncoder {}
 
 impl WindowsEncoder {
-    /// Checks what Media Foundation is not asked for at start-up: the codec, the container and the pixel format.
+    /// Checks what can be checked without Media Foundation, then probes that an encoder for the codec is installed.
     pub(crate) fn new(config: EncoderConfig) -> Result<Self, MediaError> {
         config.validate()?;
         if !matches!(config.codec, Codec::H264 | Codec::Hevc) {
@@ -81,19 +103,34 @@ impl WindowsEncoder {
                 config.codec
             )));
         }
-        Ok(Self { config, cancel: Arc::new(AtomicBool::new(false)), sink: None, frames_written: 0, finished: false })
+        let mixer = if config.audio.is_empty() { None } else { Some(Mixer::new(&config.audio, config.duration_s())?) };
+        if !encoder_installed(config.codec, config.hardware)? {
+            return Err(MediaError::invalid_config(format!(
+                "no {} encoder is installed on this Windows; use --encoder ffmpeg",
+                codec_label(config.codec)
+            )));
+        }
+        Ok(Self {
+            config,
+            mixer,
+            stop: Arc::new(AtomicBool::new(false)),
+            audio_error: Arc::new(Mutex::new(None)),
+            sink: None,
+            frames_written: 0,
+            finished: false,
+        })
     }
 
     pub(crate) fn config(&self) -> &EncoderConfig {
         &self.config
     }
 
-    /// The flag that cancels this encode; set from another thread.
+    /// The flag that stops this encode; set from another thread.
     pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
+        Arc::clone(&self.stop)
     }
 
-    /// Writes one frame. Audio up to half a second past the frame's time is written first.
+    /// Writes one video frame. The audio is written by its own thread.
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         if self.finished {
             return Err(MediaError::Writer("the encoder is already finishing".into()));
@@ -107,22 +144,24 @@ impl WindowsEncoder {
         if frame.size() != self.config.size {
             return Err(MediaError::invalid_frame(format!("frame is {}, expected {}", frame.size(), self.config.size)));
         }
-        if self.cancel.load(Ordering::Acquire) {
-            return Err(MediaError::Writer("the encode was cancelled".into()));
+        if self.stop.load(Ordering::Acquire) {
+            return Err(self.stopped());
         }
-        let index = self.frames_written;
         if self.sink.is_none() {
-            self.sink = Some(Sink::open(&self.config, Arc::clone(&self.cancel))?);
+            let mixer = self.mixer.take();
+            self.sink = Some(Sink::open(&self.config, mixer, Arc::clone(&self.stop), Arc::clone(&self.audio_error))?);
         }
-        let sink = self.sink.as_mut().ok_or_else(|| MediaError::Writer("the sink is missing".into()))?;
-        let fps = self.config.fps;
-        sink.write_audio_to(audio_target(index, fps))?;
-        sink.write_video(index, frame, fps)?;
+        let Some(sink) = self.sink.as_ref() else {
+            return Err(MediaError::Writer("the sink is missing".into()));
+        };
+        if let Err(error) = sink.write_video(self.frames_written, frame, self.config.fps) {
+            return Err(if self.stop.load(Ordering::Acquire) { self.stopped() } else { error });
+        }
         self.frames_written += 1;
         Ok(())
     }
 
-    /// Writes the rest of the audio, finalises the file and reports it.
+    /// Ends the video, waits for the audio thread, and finalises the file.
     pub fn finish(mut self) -> Result<EncodeSummary, MediaError> {
         self.finished = true;
         if self.frames_written != self.config.frames {
@@ -131,13 +170,10 @@ impl WindowsEncoder {
                 self.frames_written, self.config.frames
             )));
         }
-        let Some(mut sink) = self.sink.take() else {
+        let Some(sink) = self.sink.take() else {
             return Err(MediaError::Writer("the encoder received no frames".into()));
         };
-        sink.write_audio_to(u64::MAX)?;
-        // SAFETY: every sample has been written and the writer is not used after this call.
-        unsafe { sink.writer.Finalize() }.map_err(|error| native("finishing the file", error))?;
-        drop(sink);
+        sink.finish()?;
         let bytes = std::fs::metadata(&self.config.output)
             .map_err(|error| MediaError::io(format!("stat {}", self.config.output.display()), error))?
             .len();
@@ -148,117 +184,324 @@ impl WindowsEncoder {
             bytes,
         })
     }
+
+    /// The error that ended the encode: the audio thread's, if it failed, else a cancel.
+    fn stopped(&self) -> MediaError {
+        lock(&self.audio_error).take().unwrap_or_else(|| MediaError::Writer("the encode was cancelled".into()))
+    }
 }
 
-/// The writer and its streams. Field order matters: the writer is released before `startup` shuts Media Foundation
-/// and COM down.
+impl Drop for WindowsEncoder {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.stop.store(true, Ordering::Release);
+        if let Some(sink) = self.sink.take() {
+            sink.abandon();
+        }
+    }
+}
+
+/// The sink writer, shared with the audio thread. Each thread calls it for its own stream, which Media Foundation
+/// allows, and both threads are initialised as multithreaded (MTA) COM.
+#[derive(Clone)]
+struct SharedWriter(IMFSinkWriter);
+
+// SAFETY: the sink writer is an MTA object. The audio thread and the writer thread call it for different streams, and
+// the clone lives in the audio thread only.
+unsafe impl Send for SharedWriter {}
+
+/// The writer and its threads. Field order matters: the writer is released before `_startup` shuts Media Foundation
+/// and COM down on the writer thread.
 struct Sink {
-    writer: IMFSinkWriter,
+    writer: SharedWriter,
     video_stream: u32,
-    audio: Option<AudioOut>,
-    cancel: Arc<AtomicBool>,
+    audio: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    audio_error: Arc<Mutex<Option<MediaError>>>,
     _startup: Startup,
 }
 
-struct AudioOut {
-    stream: u32,
-    mixer: Mixer,
-    /// Frames written so far, at 48 kHz.
-    written: u64,
-    block: Vec<f32>,
-}
-
 impl Sink {
-    fn open(config: &EncoderConfig, cancel: Arc<AtomicBool>) -> Result<Self, MediaError> {
+    /// Opens the file and its streams, and starts the audio thread with the mixer.
+    fn open(
+        config: &EncoderConfig,
+        mixer: Option<Mixer>,
+        stop: Arc<AtomicBool>,
+        audio_error: Arc<Mutex<Option<MediaError>>>,
+    ) -> Result<Self, MediaError> {
+        let api = api()?;
         remove_reserved(&config.output)?;
-        // The mixer checks every audio file first, so a bad clip fails before the file is created.
-        let mixer = if config.audio.is_empty() { None } else { Some(Mixer::new(&config.audio, config.duration_s())?) };
-        let startup = Startup::new()?;
-        let attributes = sink_attributes(config)?;
+        let startup = Startup::new(api)?;
+        let attributes = sink_attributes(api, config)?;
         let url: Vec<u16> = config.output.as_os_str().encode_wide().chain(once(0)).collect();
-        // SAFETY: the URL is a NUL-terminated UTF-16 string that lives for the call; no byte stream is given.
-        let writer = unsafe { MFCreateSinkWriterFromURL(PCWSTR(url.as_ptr()), None::<&IMFByteStream>, &attributes) }
-            .map_err(|error| native("creating the sink writer", error))?;
-        let video_stream = add_video_streams(&writer, config)?;
-        let audio = match mixer {
-            Some(mixer) => Some(AudioOut { stream: add_audio_streams(&writer)?, mixer, written: 0, block: Vec::new() }),
-            None => None,
-        };
+        let mut raw: *mut c_void = ptr::null_mut();
+        // SAFETY: the URL is NUL-terminated and lives for the call; no byte stream is given; the attributes are live.
+        check(
+            unsafe { (api.create_sink_writer)(PCWSTR(url.as_ptr()), ptr::null_mut(), attributes.as_raw(), &mut raw) },
+            "creating the sink writer",
+            None,
+        )?;
+        // SAFETY: a successful call returns an owned reference, which from_raw takes over.
+        let writer = SharedWriter(unsafe { IMFSinkWriter::from_raw(raw) });
+        let video_stream = add_video_stream(&writer.0, config)?;
+        let audio_stream = mixer.as_ref().map(|_| add_audio_stream(&writer.0)).transpose()?;
         // SAFETY: every stream is set up and no sample has been written.
-        unsafe { writer.BeginWriting() }.map_err(|error| native("starting the writer", error))?;
-        Ok(Self { writer, video_stream, audio, cancel, _startup: startup })
-    }
-
-    /// Writes the audio blocks that start before `target` (48 kHz frames) and have not been written yet.
-    fn write_audio_to(&mut self, target: u64) -> Result<(), MediaError> {
-        let Some(audio) = self.audio.as_mut() else {
-            return Ok(());
-        };
-        while audio.written < target {
-            let frames = audio.mixer.next_block(&mut audio.block)?;
-            if frames == 0 {
-                break;
+        unsafe { writer.0.BeginWriting() }.map_err(|error| mf_error("starting the writer", &error, None))?;
+        let audio = match (mixer, audio_stream) {
+            (Some(mixer), Some(stream)) => {
+                let shared = writer.clone();
+                let thread_stop = Arc::clone(&stop);
+                let thread_error = Arc::clone(&audio_error);
+                let handle = thread::Builder::new()
+                    .name("nsh-media-audio".into())
+                    .spawn(move || {
+                        if let Err(error) = write_audio(&shared, mixer, stream, &thread_stop) {
+                            *lock(&thread_error) = Some(error);
+                            thread_stop.store(true, Ordering::Release);
+                        }
+                    })
+                    .map_err(|error| MediaError::io("spawn the audio thread", error))?;
+                Some(handle)
             }
-            let bytes: Vec<u8> = audio.block.iter().flat_map(|sample| to_i16(*sample).to_le_bytes()).collect();
-            let start = audio_time(audio.written);
-            let end = audio_time(audio.written + frames as u64);
-            let sample = sample_from(&bytes, start, end - start)?;
-            write_sample(&self.writer, audio.stream, &sample, &self.cancel)?;
-            audio.written += frames as u64;
-        }
-        Ok(())
+            _ => None,
+        };
+        Ok(Self { writer, video_stream, audio, stop, audio_error, _startup: startup })
     }
 
-    fn write_video(&mut self, index: u64, frame: &Frame, fps: Fps) -> Result<(), MediaError> {
+    fn write_video(&self, index: u64, frame: &Frame, fps: Fps) -> Result<(), MediaError> {
+        let width = frame.size().width as usize;
+        let bytes = yuv::nv12(frame, width)?;
         let start = video_time(index, fps);
-        let end = video_time(index + 1, fps);
-        let sample = sample_from(&yuv::nv12(frame)?, start, end - start)?;
-        write_sample(&self.writer, self.video_stream, &sample, &self.cancel)
+        let sample = sample_from(&bytes, start, video_time(index + 1, fps) - start)?;
+        write_sample(&self.writer.0, self.video_stream, &sample, &self.stop)
+    }
+
+    /// Ends the video stream, waits for the audio thread, and finalises the file.
+    fn finish(mut self) -> Result<(), MediaError> {
+        // SAFETY: NotifyEndOfSegment marks the end of the video stream; no video sample follows it.
+        unsafe { self.writer.0.NotifyEndOfSegment(self.video_stream) }
+            .map_err(|error| mf_error("ending the video", &error, None))?;
+        let joined = match self.audio.take() {
+            Some(audio) => join_audio(audio, &self.writer.0, &self.stop),
+            None => Ok(()),
+        };
+        if let Some(error) = lock(&self.audio_error).take() {
+            return Err(error);
+        }
+        joined?;
+        if self.stop.load(Ordering::Acquire) {
+            return Err(MediaError::Writer("the encode was cancelled".into()));
+        }
+        // SAFETY: every stream has ended, and the writer is not used after this call.
+        unsafe { self.writer.0.Finalize() }.map_err(|error| mf_error("finishing the file", &error, None))
+    }
+
+    /// Releases the writer after an encode that did not finish. The stop flag is already set.
+    fn abandon(mut self) {
+        if let Some(audio) = self.audio.take() {
+            let _ = join_audio(audio, &self.writer.0, &self.stop);
+        }
     }
 }
 
-/// COM and Media Foundation for the thread that writes the file. Each start-up is undone by the matching shutdown.
-struct Startup {
-    com: bool,
-    media_foundation: bool,
+/// Waits for the audio thread. After a stop it asks the writer to flush, which ends a write that is blocked, and waits
+/// `STOP_LIMIT` more. Then the thread is left running: its handle is dropped.
+fn join_audio(audio: JoinHandle<()>, writer: &IMFSinkWriter, stop: &AtomicBool) -> Result<(), MediaError> {
+    let mut stopped_at: Option<Instant> = None;
+    loop {
+        if audio.is_finished() {
+            return audio.join().map_err(|_| MediaError::Writer("the audio thread panicked".into()));
+        }
+        if stop.load(Ordering::Acquire) {
+            match stopped_at {
+                None => {
+                    // The flush only unblocks a write; if it fails, the wait below still ends at the limit.
+                    // SAFETY: flushing every stream is allowed at any time on a live writer.
+                    let _ = unsafe { writer.Flush(MF_SINK_WRITER_ALL_STREAMS.0) };
+                    stopped_at = Some(Instant::now());
+                }
+                Some(since) if since.elapsed() > STOP_LIMIT => {
+                    return Err(MediaError::Writer("the audio thread did not stop; it is left running".into()));
+                }
+                Some(_) => {}
+            }
+        }
+        thread::sleep(POLL);
+    }
 }
 
-impl Startup {
+/// Writes the mix to the audio stream, as fast as the writer takes it, then ends the stream.
+fn write_audio(writer: &SharedWriter, mut mixer: Mixer, stream: u32, stop: &AtomicBool) -> Result<(), MediaError> {
+    let _com = Com::new()?;
+    let mut block = Vec::new();
+    let mut written = 0u64;
+    loop {
+        let frames = mixer.next_block(&mut block)?;
+        if frames == 0 {
+            break;
+        }
+        let bytes: Vec<u8> = block.iter().flat_map(|sample| to_i16(*sample).to_le_bytes()).collect();
+        let start = audio_time(written);
+        let sample = sample_from(&bytes, start, audio_time(written + frames as u64) - start)?;
+        write_sample(&writer.0, stream, &sample, stop)?;
+        written += frames as u64;
+    }
+    // SAFETY: NotifyEndOfSegment marks the end of this stream; no sample of it follows.
+    unsafe { writer.0.NotifyEndOfSegment(stream) }.map_err(|error| mf_error("ending the audio", &error, None))
+}
+
+/// COM on the current thread, as a multithreaded apartment. Undone by Drop on the same thread.
+struct Com;
+
+impl Com {
     fn new() -> Result<Self, MediaError> {
-        let mut startup = Self { com: false, media_foundation: false };
         // SAFETY: initialises COM on this thread; Drop undoes it on the same thread.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
-            .map_err(|error| native("initialising COM", error))?;
-        startup.com = true;
-        // SAFETY: paired with MFShutdown in Drop.
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|error| native("starting Media Foundation", error))?;
-        startup.media_foundation = true;
-        Ok(startup)
+            .map_err(|error| mf_error("initialising COM", &error, None))?;
+        Ok(Self)
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: balances the successful CoInitializeEx on this thread.
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// Media Foundation for the process, started on the writer thread. Drop shuts it down, then COM is undone.
+struct Startup {
+    api: &'static Api,
+    _com: Com,
+}
+
+impl Startup {
+    fn new(api: &'static Api) -> Result<Self, MediaError> {
+        let com = Com::new()?;
+        // SAFETY: paired with the MFShutdown in Drop.
+        check(unsafe { (api.startup)(MF_VERSION, MFSTARTUP_FULL) }, "starting Media Foundation", None)?;
+        Ok(Self { api, _com: com })
     }
 }
 
 impl Drop for Startup {
     fn drop(&mut self) {
-        if self.media_foundation {
-            // SAFETY: balances the MFStartup in Startup::new; a failed shutdown has nothing left to undo.
-            let _ = unsafe { MFShutdown() };
-        }
-        if self.com {
-            // SAFETY: balances the successful CoInitializeEx in Startup::new, on the same thread.
-            unsafe { CoUninitialize() };
-        }
+        // SAFETY: balances the MFStartup in Startup::new. A failed shutdown has nothing left to undo.
+        let _ = unsafe { (self.api.shutdown)() };
     }
 }
 
+/// The Media Foundation entry points this encoder calls, resolved by name from mfplat.dll and mfreadwrite.dll. A
+/// static import would stop the executable from starting on a machine without them.
+struct Api {
+    startup: unsafe extern "system" fn(u32, u32) -> HRESULT,
+    shutdown: unsafe extern "system" fn() -> HRESULT,
+    create_attributes: unsafe extern "system" fn(*mut *mut c_void, u32) -> HRESULT,
+    create_media_type: unsafe extern "system" fn(*mut *mut c_void) -> HRESULT,
+    create_memory_buffer: unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT,
+    create_sample: unsafe extern "system" fn(*mut *mut c_void) -> HRESULT,
+    create_sink_writer: unsafe extern "system" fn(PCWSTR, *mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT,
+    enum_encoders: unsafe extern "system" fn(
+        GUID,
+        u32,
+        *const MFT_REGISTER_TYPE_INFO,
+        *const MFT_REGISTER_TYPE_INFO,
+        *mut *mut *mut c_void,
+        *mut u32,
+    ) -> HRESULT,
+}
+
+static API: OnceLock<Result<Api, String>> = OnceLock::new();
+
+/// The Media Foundation entry points, loaded on first use. Missing ones are a typed error.
+fn api() -> Result<&'static Api, MediaError> {
+    API.get_or_init(load_api).as_ref().map_err(|message| MediaError::Native { message: message.clone() })
+}
+
+fn load_api() -> Result<Api, String> {
+    let mfplat = module("mfplat.dll")?;
+    let mfreadwrite = module("mfreadwrite.dll")?;
+    Ok(Api {
+        startup: symbol(mfplat, "MFStartup")?,
+        shutdown: symbol(mfplat, "MFShutdown")?,
+        create_attributes: symbol(mfplat, "MFCreateAttributes")?,
+        create_media_type: symbol(mfplat, "MFCreateMediaType")?,
+        create_memory_buffer: symbol(mfplat, "MFCreateMemoryBuffer")?,
+        create_sample: symbol(mfplat, "MFCreateSample")?,
+        create_sink_writer: symbol(mfreadwrite, "MFCreateSinkWriterFromURL")?,
+        enum_encoders: symbol(mfplat, "MFTEnumEx")?,
+    })
+}
+
+fn module(name: &str) -> Result<HMODULE, String> {
+    let wide: Vec<u16> = name.encode_utf16().chain(once(0)).collect();
+    // SAFETY: the name is NUL-terminated and lives for the call.
+    unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
+        .map_err(|error| format!("Media Foundation is not installed: {name} could not be loaded ({error})"))
+}
+
+fn symbol<T: Copy>(module: HMODULE, name: &str) -> Result<T, String> {
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.push(0);
+    // SAFETY: the name is NUL-terminated and lives for the call; the module stays loaded for the process.
+    let address = unsafe { GetProcAddress(module, PCSTR(bytes.as_ptr())) }
+        .ok_or_else(|| format!("Media Foundation has no {name}"))?;
+    // SAFETY: T is a function-pointer type of Api, the size of a pointer, and the export has that signature.
+    Ok(unsafe { std::mem::transmute_copy::<unsafe extern "system" fn() -> isize, T>(&address) })
+}
+
+/// Whether an encoder for `codec` is installed: a software one only under the Software option. The probe runs on its
+/// own thread, which starts and stops Media Foundation itself.
+fn encoder_installed(codec: Codec, hardware: Hardware) -> Result<bool, MediaError> {
+    let api = api()?;
+    let subtype = match codec {
+        Codec::Hevc => MFVideoFormat_HEVC,
+        _ => MFVideoFormat_H264,
+    };
+    let flags = if hardware == Hardware::Software { ENUM_SOFTWARE } else { ENUM_ALL };
+    thread::scope(|scope| {
+        scope
+            .spawn(move || -> Result<bool, MediaError> {
+                let _startup = Startup::new(api)?;
+                let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
+                let mut activates: *mut *mut c_void = ptr::null_mut();
+                let mut count = 0u32;
+                // SAFETY: the output type lives for the call; the array and its items are released below.
+                check(
+                    unsafe {
+                        (api.enum_encoders)(
+                            MFT_CATEGORY_VIDEO_ENCODER,
+                            flags,
+                            ptr::null(),
+                            &output,
+                            &mut activates,
+                            &mut count,
+                        )
+                    },
+                    "looking for an encoder",
+                    None,
+                )?;
+                for index in 0..count as usize {
+                    // SAFETY: MFTEnumEx returns `count` owned IMFActivate references in its array.
+                    drop(unsafe { IMFActivate::from_raw(*activates.add(index)) });
+                }
+                if !activates.is_null() {
+                    // SAFETY: the array was allocated by MFTEnumEx with CoTaskMemAlloc.
+                    unsafe { CoTaskMemFree(Some(activates.cast_const().cast())) };
+                }
+                Ok(count > 0)
+            })
+            .join()
+            .unwrap_or_else(|_| Err(MediaError::Writer("the encoder probe thread panicked".into())))
+    })
+}
+
 /// The sink writer's attributes: hardware transforms as the Hardware option asks, and throttling on.
-fn sink_attributes(config: &EncoderConfig) -> Result<IMFAttributes, MediaError> {
-    let mut attributes: Option<IMFAttributes> = None;
-    // SAFETY: the out pointer is valid for one write of an optional object.
-    unsafe { MFCreateAttributes(&mut attributes, 2) }
-        .map_err(|error| native("creating the writer attributes", error))?;
-    let attributes =
-        attributes.ok_or_else(|| MediaError::Native { message: "MFCreateAttributes returned no object".into() })?;
+fn sink_attributes(api: &Api, config: &EncoderConfig) -> Result<IMFAttributes, MediaError> {
+    let attributes = attributes(api, 2)?;
     set_u32(&attributes, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, u32::from(config.hardware != Hardware::Software))?;
     // Throttling stays on: WriteSample waits while the encoder is behind, so frames are never queued without bound.
     set_u32(&attributes, &MF_SINK_WRITER_DISABLE_THROTTLING, 0)?;
@@ -266,7 +509,8 @@ fn sink_attributes(config: &EncoderConfig) -> Result<IMFAttributes, MediaError> 
 }
 
 /// Adds the H.264 or HEVC output stream and sets the NV12 input for it. Returns the stream index.
-fn add_video_streams(writer: &IMFSinkWriter, config: &EncoderConfig) -> Result<u32, MediaError> {
+fn add_video_stream(writer: &IMFSinkWriter, config: &EncoderConfig) -> Result<u32, MediaError> {
+    let label = codec_label(config.codec);
     let (subtype, profile) = match config.codec {
         Codec::H264 => (MFVideoFormat_H264, Some(H264_PROFILE_HIGH)),
         Codec::Hevc => (MFVideoFormat_HEVC, None),
@@ -278,42 +522,44 @@ fn add_video_streams(writer: &IMFSinkWriter, config: &EncoderConfig) -> Result<u
         set_u32(&output, &MF_MT_MPEG2_PROFILE, profile)?;
     }
     // SAFETY: the output type is complete; AddStream copies what it needs.
-    let stream = unsafe { writer.AddStream(&output) }.map_err(|error| native("adding the video stream", error))?;
+    let stream = unsafe { writer.AddStream(&output) }
+        .map_err(|error| mf_error("adding the video stream", &error, Some(label)))?;
     let input = video_type(config, &MFVideoFormat_NV12)?;
+    set_u32(&input, &MF_MT_DEFAULT_STRIDE, config.size.width)?;
     // SAFETY: the input type matches the NV12 frames that `write_video` writes.
     unsafe { writer.SetInputMediaType(stream, &input, None::<&IMFAttributes>) }
-        .map_err(|error| native("setting the NV12 input", error))?;
+        .map_err(|error| mf_error("setting the NV12 input", &error, Some(label)))?;
     Ok(stream)
 }
 
 /// Adds the AAC output stream and sets 16-bit stereo 48 kHz PCM input for it. Returns the stream index.
-fn add_audio_streams(writer: &IMFSinkWriter) -> Result<u32, MediaError> {
+fn add_audio_stream(writer: &IMFSinkWriter) -> Result<u32, MediaError> {
     let output = media_type()?;
     set_guid(&output, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
     set_guid(&output, &MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-    set_audio_common(&output, 0)?;
+    set_audio_common(&output)?;
     set_u32(&output, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AAC_BYTES_PER_SECOND)?;
+    set_u32(&output, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 1)?;
+    set_u32(&output, &MF_MT_AAC_PAYLOAD_TYPE, 0)?;
+    set_u32(&output, &MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, AAC_PROFILE_LEVEL)?;
     // SAFETY: the output type is complete; AddStream copies what it needs.
-    let stream = unsafe { writer.AddStream(&output) }.map_err(|error| native("adding the audio stream", error))?;
+    let stream = unsafe { writer.AddStream(&output) }.map_err(|error| mf_error("adding the audio stream", &error, Some("AAC")))?;
     let input = media_type()?;
     set_guid(&input, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
     set_guid(&input, &MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-    set_audio_common(&input, 4)?;
+    set_audio_common(&input)?;
     set_u32(&input, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MIX_RATE * 4)?;
-    // SAFETY: the input type matches the PCM blocks that `write_audio_to` writes.
+    set_u32(&input, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+    // SAFETY: the input type matches the PCM blocks that `write_audio` writes.
     unsafe { writer.SetInputMediaType(stream, &input, None::<&IMFAttributes>) }
-        .map_err(|error| native("setting the PCM input", error))?;
+        .map_err(|error| mf_error("setting the PCM input", &error, Some("AAC")))?;
     Ok(stream)
 }
 
-fn set_audio_common(media: &IMFMediaType, block_alignment: u32) -> Result<(), MediaError> {
+fn set_audio_common(media: &IMFMediaType) -> Result<(), MediaError> {
     set_u32(media, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
     set_u32(media, &MF_MT_AUDIO_SAMPLES_PER_SECOND, MIX_RATE)?;
-    set_u32(media, &MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-    if block_alignment > 0 {
-        set_u32(media, &MF_MT_AUDIO_BLOCK_ALIGNMENT, block_alignment)?;
-    }
-    Ok(())
+    set_u32(media, &MF_MT_AUDIO_NUM_CHANNELS, 2)
 }
 
 /// A video media type with the frame geometry and the BT.709 tags, for the output or the NV12 input.
@@ -353,72 +599,86 @@ fn audio_time(index: u64) -> i64 {
     (u128::from(index) * 10_000_000 / u128::from(MIX_RATE)) as i64
 }
 
-/// The 48 kHz frame to write audio up to before video frame `index`: the frame's time plus the lead.
-fn audio_target(index: u64, fps: Fps) -> u64 {
-    (u128::from(index) * u128::from(fps.den()) * u128::from(MIX_RATE) / u128::from(fps.num())) as u64
-        + AUDIO_LEAD_FRAMES
-}
-
 fn pack(high: u32, low: u32) -> u64 {
     (u64::from(high) << 32) | u64::from(low)
 }
 
+fn codec_label(codec: Codec) -> &'static str {
+    match codec {
+        Codec::Hevc => "HEVC",
+        _ => "H.264",
+    }
+}
+
 /// A sample holding `bytes`, at `time` for `duration` (100 ns units).
 fn sample_from(bytes: &[u8], time: i64, duration: i64) -> Result<IMFSample, MediaError> {
-    // SAFETY: a new buffer of the length of `bytes`.
-    let buffer = unsafe { MFCreateMemoryBuffer(bytes.len() as u32) }
-        .map_err(|error| native("creating a media buffer", error))?;
-    let mut destination: *mut u8 = std::ptr::null_mut();
+    let api = api()?;
+    let mut buffer_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: the out pointer is valid for one write.
+    check(unsafe { (api.create_memory_buffer)(bytes.len() as u32, &mut buffer_raw) }, "creating a media buffer", None)?;
+    // SAFETY: a successful call returns an owned reference, which from_raw takes over.
+    let buffer = unsafe { IMFMediaBuffer::from_raw(buffer_raw) };
+    let mut destination: *mut u8 = ptr::null_mut();
     // SAFETY: Lock gives a pointer to `bytes.len()` writable bytes until Unlock; the copy stays inside them.
     unsafe {
-        buffer.Lock(&mut destination, None, None).map_err(|error| native("locking a media buffer", error))?;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), destination, bytes.len());
-        buffer.Unlock().map_err(|error| native("unlocking a media buffer", error))?;
-        buffer.SetCurrentLength(bytes.len() as u32).map_err(|error| native("sizing a media buffer", error))?;
+        buffer.Lock(&mut destination, None, None).map_err(|error| mf_error("locking a media buffer", &error, None))?;
+        ptr::copy_nonoverlapping(bytes.as_ptr(), destination, bytes.len());
+        buffer.Unlock().map_err(|error| mf_error("unlocking a media buffer", &error, None))?;
+        buffer.SetCurrentLength(bytes.len() as u32).map_err(|error| mf_error("sizing a media buffer", &error, None))?;
     }
-    // SAFETY: a new sample; it keeps a reference to the buffer it is given.
-    let sample = unsafe { MFCreateSample() }.map_err(|error| native("creating a sample", error))?;
+    let mut sample_raw: *mut c_void = ptr::null_mut();
+    // SAFETY: the out pointer is valid for one write.
+    check(unsafe { (api.create_sample)(&mut sample_raw) }, "creating a sample", None)?;
+    // SAFETY: a successful call returns an owned reference, which from_raw takes over.
+    let sample = unsafe { IMFSample::from_raw(sample_raw) };
     // SAFETY: the sample and the buffer are live; the times are in 100 ns units.
     unsafe {
-        sample.AddBuffer(&buffer).map_err(|error| native("adding a buffer to a sample", error))?;
-        sample.SetSampleTime(time).map_err(|error| native("setting a sample time", error))?;
-        sample.SetSampleDuration(duration).map_err(|error| native("setting a sample duration", error))?;
+        sample.AddBuffer(&buffer).map_err(|error| mf_error("adding a buffer to a sample", &error, None))?;
+        sample.SetSampleTime(time).map_err(|error| mf_error("setting a sample time", &error, None))?;
+        sample.SetSampleDuration(duration).map_err(|error| mf_error("setting a sample duration", &error, None))?;
     }
     Ok(sample)
 }
 
-fn write_sample(
-    writer: &IMFSinkWriter,
-    stream: u32,
-    sample: &IMFSample,
-    cancel: &AtomicBool,
-) -> Result<(), MediaError> {
-    if cancel.load(Ordering::Acquire) {
+fn write_sample(writer: &IMFSinkWriter, stream: u32, sample: &IMFSample, stop: &AtomicBool) -> Result<(), MediaError> {
+    if stop.load(Ordering::Acquire) {
         return Err(MediaError::Writer("the encode was cancelled".into()));
     }
     // SAFETY: the writer is writing and the sample matches the stream's input type. With throttling on, this waits
     // while the encoder is behind.
-    unsafe { writer.WriteSample(stream, sample) }.map_err(|error| native("writing a sample", error))
+    unsafe { writer.WriteSample(stream, sample) }.map_err(|error| mf_error("writing a sample", &error, None))
+}
+
+fn attributes(api: &Api, count: u32) -> Result<IMFAttributes, MediaError> {
+    let mut raw: *mut c_void = ptr::null_mut();
+    // SAFETY: the out pointer is valid for one write.
+    check(unsafe { (api.create_attributes)(&mut raw, count) }, "creating the writer attributes", None)?;
+    // SAFETY: a successful call returns an owned reference, which from_raw takes over.
+    Ok(unsafe { IMFAttributes::from_raw(raw) })
 }
 
 fn media_type() -> Result<IMFMediaType, MediaError> {
-    // SAFETY: creates a new media type with no arguments.
-    unsafe { MFCreateMediaType() }.map_err(|error| native("creating a media type", error))
+    let api = api()?;
+    let mut raw: *mut c_void = ptr::null_mut();
+    // SAFETY: the out pointer is valid for one write.
+    check(unsafe { (api.create_media_type)(&mut raw) }, "creating a media type", None)?;
+    // SAFETY: a successful call returns an owned reference, which from_raw takes over.
+    Ok(unsafe { IMFMediaType::from_raw(raw) })
 }
 
 fn set_u32(attributes: &IMFAttributes, key: &GUID, value: u32) -> Result<(), MediaError> {
     // SAFETY: the key is a live GUID for the duration of the call.
-    unsafe { attributes.SetUINT32(key, value) }.map_err(|error| native("setting a media attribute", error))
+    unsafe { attributes.SetUINT32(key, value) }.map_err(|error| mf_error("setting a media attribute", &error, None))
 }
 
 fn set_u64(attributes: &IMFAttributes, key: &GUID, value: u64) -> Result<(), MediaError> {
     // SAFETY: the key is a live GUID for the duration of the call.
-    unsafe { attributes.SetUINT64(key, value) }.map_err(|error| native("setting a media attribute", error))
+    unsafe { attributes.SetUINT64(key, value) }.map_err(|error| mf_error("setting a media attribute", &error, None))
 }
 
 fn set_guid(attributes: &IMFAttributes, key: &GUID, value: &GUID) -> Result<(), MediaError> {
     // SAFETY: both GUIDs are live for the duration of the call.
-    unsafe { attributes.SetGUID(key, value) }.map_err(|error| native("setting a media attribute", error))
+    unsafe { attributes.SetGUID(key, value) }.map_err(|error| mf_error("setting a media attribute", &error, None))
 }
 
 /// Removes the empty file the render reserved for the output. A file with content is kept, and the encode fails.
@@ -432,14 +692,32 @@ fn remove_reserved(output: &Path) -> Result<(), MediaError> {
     }
 }
 
-/// A Media Foundation or COM failure with its context and the HRESULT.
-fn native(context: &str, error: windows::core::Error) -> MediaError {
-    MediaError::Native { message: format!("{context}: {error} (HRESULT 0x{:08X})", error.code().0 as u32) }
+fn check(result: HRESULT, context: &str, codec: Option<&str>) -> Result<(), MediaError> {
+    result.ok().map_err(|error| mf_error(context, &error, codec))
+}
+
+/// A Media Foundation failure with its context and HRESULT. When `codec` is given and the failure means the encoder
+/// is missing, the error says so.
+fn mf_error(context: &str, error: &windows::core::Error, codec: Option<&str>) -> MediaError {
+    let code = error.code().0;
+    if let Some(codec) = codec
+        && (code == CODEC_NOT_FOUND || code == INVALID_MEDIA_TYPE)
+    {
+        return MediaError::invalid_config(format!(
+            "no {codec} encoder is installed on this Windows; use --encoder ffmpeg"
+        ));
+    }
+    MediaError::Native { message: format!("{context}: {error} (HRESULT 0x{:08X})", code as u32) }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FrameSize;
 
     #[test]
     fn ntsc_frame_times_are_exact_and_do_not_drift() {
@@ -451,20 +729,27 @@ mod tests {
     }
 
     #[test]
-    fn audio_leads_the_video_by_half_a_second() {
-        let fps = Fps::new(30, 1);
-        assert_eq!(audio_target(0, fps), 24_000);
-        assert_eq!(audio_target(30, fps), 48_000 + 24_000);
+    fn audio_times_follow_the_48_khz_frames() {
         assert_eq!(audio_time(48_000), 10_000_000);
+        assert_eq!(audio_time(1), 208);
     }
 
     #[test]
     fn bit_rate_from_crf_halves_every_six_steps() {
-        let mut config = EncoderConfig::new("out.mp4", crate::FrameSize::new(2, 2), Fps::new(30, 1), 1, Codec::H264);
+        let mut config = EncoderConfig::new("out.mp4", FrameSize::new(2, 2), Fps::new(30, 1), 1, Codec::H264);
         assert_eq!(video_bitrate(&config).unwrap(), 12_000_000);
         config.crf = Some(24);
         assert_eq!(video_bitrate(&config).unwrap(), 6_000_000);
         config.bitrate = Some(8_000_000);
         assert_eq!(video_bitrate(&config).unwrap(), 8_000_000);
+    }
+
+    #[test]
+    fn the_missing_codec_hresults_name_the_encoder() {
+        let error = windows::core::Error::from(HRESULT(CODEC_NOT_FOUND));
+        let message = mf_error("adding the video stream", &error, Some("H.264")).to_string();
+        assert!(message.contains("no H.264 encoder is installed"), "{message}");
+        let other = mf_error("adding the video stream", &windows::core::Error::from(HRESULT(-1)), Some("H.264"));
+        assert!(other.to_string().contains("HRESULT 0xFFFFFFFF"), "{other}");
     }
 }

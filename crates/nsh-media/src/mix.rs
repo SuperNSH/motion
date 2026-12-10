@@ -1,10 +1,11 @@
 //! The audio mixer for the native Windows and Linux encoders. Each clip is decoded with symphonia, resampled to
-//! 48 kHz, downmixed to stereo and summed at its volume, then clamped to -1..1, as ffmpeg's amix with normalize=0
-//! sums them. A clip is opened when it starts and dropped when it ends, so only the clips that play are open.
+//! 48 kHz, downmixed to stereo and summed at its volume, then clamped to -1..1. The levels match ffmpeg's
+//! `aformat=channel_layouts=stereo` followed by `amix normalize=0`. A clip is opened when it starts and dropped
+//! when it ends, so only the clips that play are open.
 
 use std::{
     collections::VecDeque,
-    f64::consts::PI,
+    f64::consts::{FRAC_1_SQRT_2, PI},
     ffi::OsStr,
     fs::File,
     io::ErrorKind,
@@ -14,7 +15,7 @@ use std::{
 use symphonia::{
     core::{
         audio::{AudioBufferRef, Channels, SampleBuffer, SignalSpec},
-        codecs::{CODEC_TYPE_NULL, Decoder, DecoderOptions},
+        codecs::{CODEC_TYPE_AAC, CODEC_TYPE_NULL, Decoder, DecoderOptions},
         errors::Error as SymphoniaError,
         formats::{FormatOptions, FormatReader},
         io::MediaSourceStream,
@@ -24,20 +25,34 @@ use symphonia::{
     default::{get_codecs, get_probe},
 };
 
-use crate::{AudioInput, MediaError};
+use crate::{AudioInput, MediaError, mp4};
 
 /// The sample rate of the mix, which is the rate of the AAC input.
 pub(crate) const MIX_RATE: u32 = 48_000;
 
-/// Frames per block from [`Mixer::next_block`], except the last one.
+/// Frames per block from `Mixer::next_block`, except the last one.
 const BLOCK_FRAMES: usize = 1024;
 
-/// Fractional positions the resampling kernel is tabulated at. A source frame's position is rounded down to this
-/// grid, which moves a sample by at most 1/256 of a source period.
+/// Fractional positions the kernel is tabulated at. Linear interpolation runs between neighbouring rows.
 const PHASES: usize = 256;
 
-/// Half the kernel width in samples of the lower of the two rates.
-const KERNEL_HALF_WIDTH: f64 = 16.0;
+/// Half the kernel width in samples at the lower of the two rates.
+const KERNEL_HALF_WIDTH: f64 = 32.0;
+
+/// The passband edge as a fraction of the lower Nyquist frequency.
+const PASSBAND: f64 = 0.95;
+
+/// The Kaiser window's shape: about 80 dB of stopband rejection.
+const KAISER_BETA: f64 = 9.0;
+
+/// The AAC encoder delay that MP4 files without an edit list leave in front of the audio.
+const AAC_PRIMING_FRAMES: u64 = 1024;
+
+/// The most frames one undecodable packet is replaced with. A damaged duration must not allocate without bound.
+const MAX_SILENCE_FRAMES: u64 = 1 << 16;
+
+/// The stereo gain of mono, centre and surround channels: 1/sqrt(2), as ffmpeg's stereo conversion uses.
+const SQRT_HALF: f32 = FRAC_1_SQRT_2 as f32;
 
 /// Stereo audio for a video of a fixed length, pulled one block at a time.
 pub(crate) struct Mixer {
@@ -175,7 +190,7 @@ impl Clip {
     }
 }
 
-/// One clip's decoder at its own rate, and the 48 kHz frames it yields. Frames are asked for in increasing order.
+/// One clip's decoder, and the 48 kHz frames it yields. Frames are asked for in increasing order.
 struct Source {
     path: PathBuf,
     reader: Box<dyn FormatReader>,
@@ -194,6 +209,8 @@ struct Source {
     rate: u32,
     /// Frames below this index are dropped as they are decoded, so a long trim does not fill the window.
     keep_from: u64,
+    /// Leading decoded frames still to drop: the MP4 edit list's lead-in.
+    skip: u64,
 }
 
 impl Source {
@@ -203,34 +220,29 @@ impl Source {
         if let Some(extension) = path.extension().and_then(OsStr::to_str) {
             hint.with_extension(extension);
         }
-        // Gapless playback: the decoder reports the encoder delay and padding of each packet to trim.
+        // Gapless playback: the decoders that trim (MP3, Vorbis) apply the packet trims the demuxer sets.
         let options = FormatOptions { enable_gapless: true, ..Default::default() };
         let probed = get_probe()
-            .format(
-                &hint,
-                MediaSourceStream::new(Box::new(file), Default::default()),
-                &options,
-                &MetadataOptions::default(),
-            )
+            .format(&hint, MediaSourceStream::new(Box::new(file), Default::default()), &options, &MetadataOptions::default())
             .map_err(|error| audio_failure(path, &error.to_string()))?;
         let reader = probed.format;
+        // The first track with an audio sample rate: a video-first file has a video track before its audio.
         let (track_id, params) = {
             let track = reader
-                .default_track()
-                .filter(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+                .tracks()
+                .iter()
+                .find(|track| track.codec_params.codec != CODEC_TYPE_NULL && track.codec_params.sample_rate.is_some())
                 .ok_or_else(|| audio_failure(path, "the file has no audio track"))?;
             (track.id, track.codec_params.clone())
         };
-        let rate = params
-            .sample_rate
-            .filter(|rate| *rate > 0)
-            .ok_or_else(|| audio_failure(path, "the sample rate is unknown"))?;
+        let rate = params.sample_rate.filter(|rate| *rate > 0).ok_or_else(|| audio_failure(path, "the sample rate is unknown"))?;
         let channels = params.channels.ok_or_else(|| audio_failure(path, "the channel layout is unknown"))?;
         let mix = downmix_weights(channels)
             .ok_or_else(|| audio_failure(path, "the channel layout cannot be mixed to stereo"))?;
         let decoder = get_codecs()
             .make(&params, &DecoderOptions::default())
             .map_err(|error| audio_failure(path, &format!("no decoder for this codec: {error}")))?;
+        let skip = lead_in_frames(path, params.codec == CODEC_TYPE_AAC, rate);
         Ok(Self {
             path: path.to_path_buf(),
             reader,
@@ -245,12 +257,13 @@ impl Source {
             kernel: (rate != MIX_RATE).then(|| Kernel::new(rate)),
             rate,
             keep_from: 0,
+            skip,
         })
     }
 
     /// The stereo frame at 48 kHz index `index`, or `None` once the source has run out.
     fn frame(&mut self, index: u64) -> Result<Option<[f32; 2]>, MediaError> {
-        let Some(kernel_half) = self.kernel.as_ref().map(|kernel| kernel.half) else {
+        let Some(kernel) = self.kernel.as_ref() else {
             self.keep_from = index;
             self.ensure(index)?;
             if index >= self.decoded {
@@ -260,25 +273,32 @@ impl Source {
             self.forget_before(index);
             return Ok(Some(frame));
         };
-        // The output time is `position / MIX_RATE` source frames: `whole` plus a fraction on the phase grid.
+        let half = kernel.half;
+        // The output time is `position` / MIX_RATE source frames: `whole` plus a fraction in 1/MIX_RATE units.
         let position = u128::from(index) * u128::from(self.rate);
-        let whole = (position / u128::from(MIX_RATE)) as u64;
-        let phase = ((position % u128::from(MIX_RATE)) * PHASES as u128 / u128::from(MIX_RATE)) as usize;
-        self.keep_from = (whole + 1).saturating_sub(kernel_half);
-        self.ensure(whole + kernel_half)?;
+        let mix_rate = u128::from(MIX_RATE);
+        let whole = (position / mix_rate) as u64;
+        let scaled = (position % mix_rate) * PHASES as u128;
+        let phase = (scaled / mix_rate) as usize;
+        let blend = (scaled % mix_rate) as f32 / MIX_RATE as f32;
+        self.keep_from = (whole + 1).saturating_sub(half);
+        self.ensure(whole + half)?;
         if self.ended && whole >= self.decoded {
             return Ok(None);
         }
+        let Some(kernel) = self.kernel.as_ref() else {
+            return Ok(None);
+        };
+        let (low, high) = (kernel.row(phase), kernel.row(phase + 1));
         let mut out = [0.0f32; 2];
-        if let Some(kernel) = self.kernel.as_ref() {
-            for (tap, weight) in kernel.row(phase).iter().enumerate() {
-                let source = whole as i64 + tap as i64 - (kernel_half as i64 - 1);
-                let [left, right] = self.frame_at(source);
-                out[0] += weight * left;
-                out[1] += weight * right;
-            }
+        for (tap, (&weight_low, &weight_high)) in low.iter().zip(high).enumerate() {
+            let weight = weight_low + (weight_high - weight_low) * blend;
+            let source = whole as i64 + tap as i64 - (half as i64 - 1);
+            let [left, right] = self.frame_at(source);
+            out[0] += weight * left;
+            out[1] += weight * right;
         }
-        self.forget_before((whole + 1).saturating_sub(kernel_half));
+        self.forget_before((whole + 1).saturating_sub(half));
         Ok(Some(out))
     }
 
@@ -311,48 +331,59 @@ impl Source {
 
     /// Decodes one packet of the audio track, or sets `ended` at the end of the stream.
     fn decode_packet(&mut self) -> Result<(), MediaError> {
-        loop {
-            let packet = match self.reader.next_packet() {
-                Ok(packet) => packet,
-                Err(SymphoniaError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
-                    self.ended = true;
-                    return Ok(());
-                }
-                Err(error) => return Err(audio_error(&self.path, error)),
-            };
-            if packet.track_id() != self.track_id {
-                continue;
+        let packet = match self.reader.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
+                self.ended = true;
+                return Ok(());
             }
-            match self.decoder.decode(&packet) {
-                Ok(decoded) => {
-                    let pushed = push_frames(
-                        &mut self.buffer,
-                        &mut self.window,
-                        &self.mix,
-                        packet.trim_start,
-                        packet.trim_end,
-                        decoded,
-                    );
-                    self.decoded += pushed;
-                    self.forget_before(self.keep_from);
-                    return Ok(());
-                }
-                // A damaged packet is skipped rather than ending the clip.
-                Err(SymphoniaError::DecodeError(_)) => continue,
-                Err(SymphoniaError::ResetRequired) => self.decoder.reset(),
-                Err(error) => return Err(audio_error(&self.path, error)),
-            }
+            Err(error) => return Err(audio_error(&self.path, error)),
+        };
+        if packet.track_id() != self.track_id {
+            return Ok(());
         }
+        match self.decoder.decode(&packet) {
+            Ok(decoded) => {
+                self.decoded += push_frames(&mut self.buffer, &mut self.window, &self.mix, &mut self.skip, decoded);
+            }
+            // A packet that does not decode is replaced by silence of its length, so later audio stays in place.
+            Err(SymphoniaError::DecodeError(_)) => {
+                self.decoded += push_silence(&mut self.window, &mut self.skip, packet.dur());
+            }
+            Err(SymphoniaError::ResetRequired) => self.decoder.reset(),
+            Err(error) => return Err(audio_error(&self.path, error)),
+        }
+        self.forget_before(self.keep_from);
+        Ok(())
     }
 }
 
-/// Appends the frames of `decoded` that gapless trimming keeps, as stereo, and returns how many there are.
+/// The frames an MP4 audio track starts late by: the edit list's media time, or the AAC priming when the file has no
+/// edit list. Other files have none. Returned in source frames at `rate`.
+fn lead_in_frames(path: &Path, is_aac: bool, rate: u32) -> u64 {
+    let is_mp4 = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "mp4" | "m4a" | "m4b" | "mov"));
+    if !is_mp4 {
+        return 0;
+    }
+    let default = if is_aac { AAC_PRIMING_FRAMES } else { 0 };
+    match mp4::audio_edit(path) {
+        Some(mp4::AudioEdit { media_time: Some(media_time), timescale }) if timescale > 0 => {
+            (u128::from(media_time) * u128::from(rate) / u128::from(timescale)) as u64
+        }
+        _ => default,
+    }
+}
+
+/// Appends the decoded frames as stereo, dropping `skip` leading frames, and returns how many were kept. Gapless
+/// trimming is the decoder's job: the MP3 and Vorbis decoders apply the packet trims themselves.
 fn push_frames(
     buffer: &mut Option<SampleBuffer<f32>>,
     window: &mut VecDeque<[f32; 2]>,
     mix: &[(f32, f32)],
-    trim_start: u32,
-    trim_end: u32,
+    skip: &mut u64,
     decoded: AudioBufferRef<'_>,
 ) -> u64 {
     let spec = SignalSpec::new(decoded.spec().rate, decoded.spec().channels);
@@ -365,63 +396,75 @@ fn push_frames(
     };
     buffer.copy_interleaved_ref(decoded);
     let samples = buffer.samples();
-    let skip = (trim_start as usize).min(frames);
-    let end = frames - (trim_end as usize).min(frames - skip);
-    for frame in skip..end {
+    let mut kept = 0;
+    for frame in 0..frames {
+        if *skip > 0 {
+            *skip -= 1;
+            continue;
+        }
         let (mut left, mut right) = (0.0f32, 0.0f32);
         for (sample, (weight_left, weight_right)) in samples[frame * channels..(frame + 1) * channels].iter().zip(mix) {
             left += sample * weight_left;
             right += sample * weight_right;
         }
         window.push_back([left, right]);
+        kept += 1;
     }
-    (end - skip) as u64
+    kept
 }
 
-/// Stereo weights of each channel in the order the decoder interleaves them. A centre or surround channel goes to
-/// both sides at 1/sqrt(2). When a side's weights add up above 1 they are scaled down, as swresample does, so that
-/// full-scale input does not clip. `None` for a layout that has no front left and right.
+/// Appends `frames` frames of silence, dropping `skip` leading frames, and returns how many were kept.
+fn push_silence(window: &mut VecDeque<[f32; 2]>, skip: &mut u64, frames: u64) -> u64 {
+    let mut kept = 0;
+    for _ in 0..frames.min(MAX_SILENCE_FRAMES) {
+        if *skip > 0 {
+            *skip -= 1;
+            continue;
+        }
+        window.push_back([0.0; 2]);
+        kept += 1;
+    }
+    kept
+}
+
+/// Stereo weights of each channel in the order the decoder interleaves them. Mono goes to both sides at 1/sqrt(2),
+/// as ffmpeg's stereo conversion gives it (-3 dB). A centre or surround channel goes to its sides at 1/sqrt(2) with
+/// no normalisation. `None` for a layout that has no front left and right.
 fn downmix_weights(channels: Channels) -> Option<Vec<(f32, f32)>> {
-    const CENTRE: f32 = std::f32::consts::FRAC_1_SQRT_2;
     match channels.count() {
-        1 => return Some(vec![(1.0, 1.0)]),
+        1 => return Some(vec![(SQRT_HALF, SQRT_HALF)]),
         2 => return Some(vec![(1.0, 0.0), (0.0, 1.0)]),
         _ => {}
     }
     if !channels.contains(Channels::FRONT_LEFT) || !channels.contains(Channels::FRONT_RIGHT) {
         return None;
     }
-    let mut weights: Vec<(f32, f32)> = channels
-        .iter()
-        .map(|channel| {
-            if channel.contains(Channels::FRONT_LEFT) {
-                (1.0, 0.0)
-            } else if channel.contains(Channels::FRONT_RIGHT) {
-                (0.0, 1.0)
-            } else if channel.contains(Channels::FRONT_CENTRE) {
-                (CENTRE, CENTRE)
-            } else if channel.contains(Channels::REAR_LEFT) || channel.contains(Channels::SIDE_LEFT) {
-                (CENTRE, 0.0)
-            } else if channel.contains(Channels::REAR_RIGHT) || channel.contains(Channels::SIDE_RIGHT) {
-                (0.0, CENTRE)
-            } else {
-                // The LFE channel and any position this downmix does not place.
-                (0.0, 0.0)
-            }
-        })
-        .collect();
-    let left: f32 = weights.iter().map(|weight| weight.0).sum();
-    let right: f32 = weights.iter().map(|weight| weight.1).sum();
-    let scale = 1.0 / left.max(right).max(1.0);
-    for weight in &mut weights {
-        weight.0 *= scale;
-        weight.1 *= scale;
-    }
-    Some(weights)
+    Some(
+        channels
+            .iter()
+            .map(|channel| {
+                if channel.contains(Channels::FRONT_LEFT) {
+                    (1.0, 0.0)
+                } else if channel.contains(Channels::FRONT_RIGHT) {
+                    (0.0, 1.0)
+                } else if channel.contains(Channels::FRONT_CENTRE) {
+                    (SQRT_HALF, SQRT_HALF)
+                } else if channel.contains(Channels::REAR_LEFT) || channel.contains(Channels::SIDE_LEFT) {
+                    (SQRT_HALF, 0.0)
+                } else if channel.contains(Channels::REAR_RIGHT) || channel.contains(Channels::SIDE_RIGHT) {
+                    (0.0, SQRT_HALF)
+                } else {
+                    // The LFE channel and any position this downmix does not place.
+                    (0.0, 0.0)
+                }
+            })
+            .collect(),
+    )
 }
 
-/// A windowed-sinc resampling kernel for one source rate: `PHASES` rows of `2 * half` taps, each row summing to 1.
-/// The cutoff is the lower of the two Nyquist frequencies, and the window is Blackman.
+/// A windowed-sinc resampling kernel for one source rate, with a Kaiser window. `PHASES + 1` rows of `2 * half`
+/// taps; the row for phase p is the kernel at fraction p / PHASES, and each row sums to 1. The passband edge is
+/// `PASSBAND` times the lower of the two Nyquist frequencies.
 struct Kernel {
     half: u64,
     taps: usize,
@@ -430,11 +473,13 @@ struct Kernel {
 
 impl Kernel {
     fn new(rate: u32) -> Self {
-        let cutoff = (f64::from(MIX_RATE) / f64::from(rate)).min(1.0);
-        let half = (KERNEL_HALF_WIDTH / cutoff).ceil() as usize;
+        let ratio = (f64::from(MIX_RATE) / f64::from(rate)).min(1.0);
+        let cutoff = PASSBAND * ratio;
+        let half = (KERNEL_HALF_WIDTH / ratio).ceil() as usize;
         let taps = 2 * half;
-        let mut table = Vec::with_capacity(PHASES * taps);
-        for phase in 0..PHASES {
+        let norm = bessel_i0(KAISER_BETA);
+        let mut table = Vec::with_capacity((PHASES + 1) * taps);
+        for phase in 0..=PHASES {
             let fraction = phase as f64 / PHASES as f64;
             let row: Vec<f64> = (0..taps)
                 .map(|tap| {
@@ -444,7 +489,7 @@ impl Kernel {
                         return 0.0;
                     }
                     let x = distance / half as f64;
-                    let window = 0.42 + 0.5 * (PI * x).cos() + 0.08 * (2.0 * PI * x).cos();
+                    let window = bessel_i0(KAISER_BETA * (1.0 - x * x).max(0.0).sqrt()) / norm;
                     cutoff * sinc(cutoff * distance) * window
                 })
                 .collect();
@@ -463,6 +508,21 @@ fn sinc(x: f64) -> f64 {
     if x == 0.0 { 1.0 } else { (PI * x).sin() / (PI * x) }
 }
 
+/// The modified Bessel function of the first kind, order 0, by its power series (for the Kaiser window).
+fn bessel_i0(x: f64) -> f64 {
+    let quarter_square = x * x / 4.0;
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    for k in 1..=60 {
+        term *= quarter_square / f64::from(k * k);
+        sum += term;
+        if term < sum * 1e-17 {
+            break;
+        }
+    }
+    sum
+}
+
 fn audio_error(path: &Path, error: SymphoniaError) -> MediaError {
     match error {
         SymphoniaError::IoError(error) => MediaError::io(format!("read audio {}", path.display()), error),
@@ -478,7 +538,10 @@ fn audio_failure(path: &Path, message: &str) -> MediaError {
 mod tests {
     use super::*;
     use crate::code;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
+
+    /// The gain of a mono source in the stereo mix.
+    const MONO: f32 = SQRT_HALF;
 
     /// Writes a 16-bit PCM WAV file with `samples` (interleaved) at `rate`.
     fn write_wav(path: &Path, rate: u32, channels: u16, samples: &[i16]) {
@@ -502,6 +565,17 @@ mod tests {
         std::fs::write(path, bytes).unwrap();
     }
 
+    /// A mono WAV of a sine at `frequency` Hz and amplitude `amplitude`, `seconds` long.
+    fn sine_wav(path: &Path, rate: u32, frequency: f64, amplitude: f64, seconds: f64) {
+        let samples: Vec<i16> = (0..(f64::from(rate) * seconds) as usize)
+            .map(|index| {
+                let value = amplitude * (2.0 * PI * frequency * index as f64 / f64::from(rate)).sin();
+                (value * 32_768.0).round() as i16
+            })
+            .collect();
+        write_wav(path, rate, 1, &samples);
+    }
+
     /// Mixes the whole video of `duration_s` into one buffer of interleaved stereo.
     fn mix_all(clips: &[AudioInput], duration_s: f64) -> Vec<f32> {
         let mut mixer = Mixer::new(clips, duration_s).unwrap();
@@ -518,7 +592,7 @@ mod tests {
     /// The amplitude of a sine at `frequency` Hz in the stereo left channel, by a DFT over the whole buffer.
     fn amplitude_at(mixed: &[f32], frequency: f64) -> f64 {
         let (mut cos_sum, mut sin_sum) = (0.0f64, 0.0f64);
-        for (index, frame) in mixed.chunks_exact(2).enumerate() {
+        for (index, frame) in mixed.as_chunks::<2>().0.iter().enumerate() {
             let phase = 2.0 * PI * frequency * index as f64 / f64::from(MIX_RATE);
             cos_sum += f64::from(frame[0]) * phase.cos();
             sin_sum += f64::from(frame[0]) * phase.sin();
@@ -530,6 +604,53 @@ mod tests {
         AudioInput::new(path)
     }
 
+    /// Decodes the first audio stream of `path` with ffmpeg to interleaved stereo at 48 kHz, or `None` without ffmpeg.
+    fn ffmpeg_decode(path: &Path) -> Option<Vec<f32>> {
+        let output = Command::new(nsh_media::ffmpeg_binary())
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(path)
+            .args(["-map", "0:a:0", "-f", "f32le", "-ac", "2", "-ar", "48000", "-"])
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(output.stdout.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes)).collect())
+    }
+
+    /// The first frame whose left sample is over a tenth of the peak: where a click starts.
+    fn onset(stereo: &[f32]) -> Option<usize> {
+        let peak = stereo.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        if peak == 0.0 {
+            return None;
+        }
+        stereo.as_chunks::<2>().0.iter().position(|frame| frame[0].abs() > 0.1 * peak)
+    }
+
+    /// A 1 s stereo WAV at 48 kHz: silence with a 2 ms 4 kHz burst starting at 0.5 s.
+    fn click_wav(path: &Path) {
+        let mut samples = vec![0i16; 48_000 * 2];
+        for frame in 24_000..24_096 {
+            let value = 0.5 * (2.0 * PI * 4000.0 * (frame - 24_000) as f64 / 48_000.0).sin();
+            samples[frame * 2] = (value * 32_768.0).round() as i16;
+            samples[frame * 2 + 1] = samples[frame * 2];
+        }
+        write_wav(path, 48_000, 2, &samples);
+    }
+
+    /// Encodes `input` with ffmpeg's `args` to `output`. False when ffmpeg cannot do it.
+    fn ffmpeg_encode(input: &Path, output: &Path, args: &[&str]) -> bool {
+        Command::new(nsh_media::ffmpeg_binary())
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(input)
+            .args(args)
+            .arg(output)
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
     #[test]
     fn silence_without_clips() {
         assert_eq!(Mixer::new(&[], 0.5).unwrap().total_frames(), 24_000);
@@ -539,16 +660,17 @@ mod tests {
     }
 
     #[test]
-    fn one_clip_at_volume_half() {
+    fn one_mono_clip_at_volume_half_is_three_decibels_down_on_both_sides() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("half.wav");
         write_wav(&path, 48_000, 1, &vec![16_384; 48_000]);
         let mut input = clip(&path);
         input.volume = 0.5;
         let mixed = mix_all(&[input], 1.0);
-        // 0.5 in the file, at half volume, on both channels of a mono source.
-        assert!((mixed[0] - 0.25).abs() < 1e-6 && (mixed[1] - 0.25).abs() < 1e-6, "{:?}", &mixed[..4]);
-        assert!((mixed[mixed.len() - 1] - 0.25).abs() < 1e-6);
+        // 0.5 in the file, at half volume, times the mono gain of 1/sqrt(2).
+        let expected = 0.25 * MONO;
+        assert!((mixed[0] - expected).abs() < 1e-6 && (mixed[1] - expected).abs() < 1e-6, "{:?}", &mixed[..4]);
+        assert!((mixed[mixed.len() - 1] - expected).abs() < 1e-6);
     }
 
     #[test]
@@ -571,7 +693,7 @@ mod tests {
         let mixed = mix_all(&[input], 1.0);
         assert_eq!(mixed[12_000 * 2 - 2], 0.0, "frame 11999 must be silent");
         assert_eq!(mixed[12_000 * 2 - 1], 0.0, "frame 11999 must be silent on the right too");
-        assert!((mixed[12_000 * 2] - 0.5).abs() < 1e-6, "frame 12000 starts the clip");
+        assert!((mixed[12_000 * 2] - 0.5 * MONO).abs() < 1e-6, "frame 12000 starts the clip");
     }
 
     #[test]
@@ -587,7 +709,7 @@ mod tests {
         let mixed = mix_all(&[input], 0.3);
         assert_eq!(mixed.len(), 2 * 14_400);
         for frame in 0..4_800 {
-            let expected = f32::from(samples[4_800 + frame]) / 32_768.0;
+            let expected = f32::from(samples[4_800 + frame]) / 32_768.0 * MONO;
             assert!((mixed[2 * frame] - expected).abs() < 1e-6, "frame {frame}");
         }
         assert!(mixed[2 * 4_800..].iter().all(|sample| *sample == 0.0), "the trimmed clip ends at 0.1 s");
@@ -602,8 +724,8 @@ mod tests {
         let mut late = clip(&second);
         late.start_s = 0.5;
         let mixed = mix_all(&[clip(&first), late], 1.0);
-        assert!((mixed[2 * 100] - 0.25).abs() < 1e-6);
-        assert!((mixed[2 * 30_000] - 0.75).abs() < 1e-6);
+        assert!((mixed[2 * 100] - 0.25 * MONO).abs() < 1e-6);
+        assert!((mixed[2 * 30_000] - 0.75 * MONO).abs() < 1e-6);
     }
 
     #[test]
@@ -613,7 +735,8 @@ mod tests {
         write_wav(&first, 48_000, 1, &vec![29_491; 48_000]);
         write_wav(&second, 48_000, 1, &vec![29_491; 48_000]);
         let mixed = mix_all(&[clip(&first), clip(&second)], 0.1);
-        assert!(mixed.iter().all(|sample| *sample == 1.0), "0.9 + 0.9 clamps to 1.0");
+        // 0.9 * 0.7071 * 2 = 1.27, clamped.
+        assert!(mixed.iter().all(|sample| *sample == 1.0));
     }
 
     #[test]
@@ -630,27 +753,45 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sine44k.wav");
         let amplitude = 0.5f64;
-        let samples: Vec<i16> = (0..44_100)
-            .map(|index| {
-                let value = amplitude * (2.0 * PI * 1000.0 * index as f64 / 44_100.0).sin();
-                (value * 32_768.0).round() as i16
-            })
-            .collect();
-        write_wav(&path, 44_100, 1, &samples);
+        sine_wav(&path, 44_100, 1000.0, amplitude, 1.0);
         let mixed = mix_all(&[clip(&path)], 1.0);
         let level = amplitude_at(&mixed, 1000.0);
-        assert!((level - amplitude).abs() / amplitude < 0.01, "level {level}");
+        let expected = amplitude * f64::from(MONO);
+        assert!((level - expected).abs() / expected < 0.01, "level {level}");
         // The first peak is a quarter period in: 12 frames at 48 kHz.
         let peak = (0..48).max_by(|a, b| mixed[2 * a].total_cmp(&mixed[2 * b])).unwrap();
         assert_eq!(peak, 12);
         for frame in 100..47_800 {
-            let ideal = amplitude * (2.0 * PI * 1000.0 * frame as f64 / 48_000.0).sin();
-            assert!((f64::from(mixed[2 * frame]) - ideal).abs() < 0.005, "frame {frame}");
+            let ideal = expected * (2.0 * PI * 1000.0 * frame as f64 / 48_000.0).sin();
+            assert!((f64::from(mixed[2 * frame]) - ideal).abs() < 0.01 * expected, "frame {frame}");
         }
     }
 
     #[test]
-    fn surround_downmix_is_normalised_so_full_scale_does_not_clip() {
+    fn a_96_khz_tone_keeps_its_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sine96k.wav");
+        sine_wav(&path, 96_000, 1000.0, 0.5, 1.0);
+        let mixed = mix_all(&[clip(&path)], 1.0);
+        let level = amplitude_at(&mixed, 1000.0);
+        let expected = 0.5 * f64::from(MONO);
+        assert!((level - expected).abs() / expected < 0.01, "level {level}");
+    }
+
+    #[test]
+    fn a_tone_above_the_output_nyquist_is_filtered_not_aliased() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone30k.wav");
+        // 30 kHz at 96 kHz is above the 24 kHz Nyquist of the mix; without a filter it aliases to 18 kHz.
+        sine_wav(&path, 96_000, 30_000.0, 0.5, 1.0);
+        let mixed = mix_all(&[clip(&path)], 1.0);
+        let alias = amplitude_at(&mixed, 18_000.0);
+        // Less than -60 dB against the tone's own level.
+        assert!(alias < 0.5 * f64::from(MONO) * 1e-3, "alias level {alias}");
+    }
+
+    #[test]
+    fn surround_downmix_uses_the_fixed_gains_without_normalising() {
         let channels = Channels::FRONT_LEFT
             | Channels::FRONT_RIGHT
             | Channels::FRONT_CENTRE
@@ -658,12 +799,26 @@ mod tests {
             | Channels::REAR_LEFT
             | Channels::REAR_RIGHT;
         let weights = downmix_weights(channels).unwrap();
-        // Left: 1 + 0.7071 + 0.7071 = 2.414, scaled to 1.
-        let scale = 1.0 / 2.414_213_6;
-        assert!((weights[0].0 - scale).abs() < 1e-5 && weights[0].1 == 0.0);
-        assert!((weights[2].0 - 0.707_106_8 * scale).abs() < 1e-5 && (weights[2].1 - 0.707_106_8 * scale).abs() < 1e-5);
+        assert_eq!(weights[0], (1.0, 0.0));
+        assert_eq!(weights[1], (0.0, 1.0));
+        assert!((weights[2].0 - MONO).abs() < 1e-6 && (weights[2].1 - MONO).abs() < 1e-6, "centre");
         assert_eq!(weights[3], (0.0, 0.0), "LFE is dropped");
-        assert!(downmix_weights(Channels::FRONT_CENTRE).is_none());
+        assert!((weights[4].0 - MONO).abs() < 1e-6 && weights[4].1 == 0.0, "rear left");
+        assert!(weights[5].0 == 0.0 && (weights[5].1 - MONO).abs() < 1e-6, "rear right");
+        // Without front left and right there is no stereo to mix to.
+        assert!(downmix_weights(Channels::FRONT_CENTRE | Channels::LFE1 | Channels::REAR_LEFT).is_none());
+    }
+
+    #[test]
+    fn two_renders_of_one_mix_are_equal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        sine_wav(&path, 44_100, 440.0, 0.3, 1.0);
+        let mut late = clip(&path);
+        late.start_s = 0.2;
+        let first = mix_all(&[late.clone()], 1.5);
+        let second = mix_all(&[late], 1.5);
+        assert_eq!(first, second);
     }
 
     #[test]
@@ -683,42 +838,57 @@ mod tests {
         assert!(error.to_string().contains("notes.wav"), "{error}");
     }
 
-    /// An mp3 and an m4a that ffmpeg made from the same 1 kHz sine decode to that sine: level within 1 % and the first
-    /// peak within 1 ms (48 frames) of where it is in the source.
+    /// An mp3 and an m4a that ffmpeg made from a click start where ffmpeg's own decode starts them, within 2 frames,
+    /// and the mix has the video's length.
     #[test]
-    fn ffmpeg_made_mp3_and_m4a_decode_in_time() {
-        let ffmpeg_present = Command::new(nsh_media::ffmpeg_binary())
-            .arg("-version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !ffmpeg_present {
-            eprintln!("note: skipping ffmpeg_made_mp3_and_m4a_decode_in_time: ffmpeg is not on PATH");
-            return;
-        }
+    fn ffmpeg_made_mp3_and_m4a_click_matches_ffmpeg() {
         let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("click.wav");
+        click_wav(&wav);
         let encodings: [(&str, &[&str]); 2] =
-            [("sine.mp3", &["-c:a", "libmp3lame", "-b:a", "192k"]), ("sine.m4a", &["-c:a", "aac", "-b:a", "192k"])];
-        for (name, codec_args) in encodings {
-            let path = dir.path().join(name);
-            let status = Command::new(nsh_media::ffmpeg_binary())
-                .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
-                .arg("aevalsrc=0.5*sin(2*PI*1000*t):s=44100:d=1")
-                .args(codec_args)
-                .arg(&path)
-                .status()
-                .unwrap();
-            if !status.success() {
+            [("click.mp3", &["-c:a", "libmp3lame", "-b:a", "192k"]), ("click.m4a", &["-c:a", "aac", "-b:a", "192k"])];
+        for (name, args) in encodings {
+            let encoded = dir.path().join(name);
+            if !ffmpeg_encode(&wav, &encoded, args) {
                 eprintln!("note: skipping {name}: this ffmpeg cannot encode it");
                 continue;
             }
-            let mixed = mix_all(&[clip(&path)], 1.0);
-            let level = amplitude_at(&mixed, 1000.0);
-            assert!((level - 0.5).abs() / 0.5 < 0.01, "{name}: level {level}");
-            let peak = (0..96).max_by(|a, b| mixed[2 * a].total_cmp(&mixed[2 * b])).unwrap();
-            assert!(peak.abs_diff(12) <= 48, "{name}: the first peak is at frame {peak}, expected 12");
+            let Some(theirs) = ffmpeg_decode(&encoded) else {
+                eprintln!("note: skipping {name}: ffmpeg cannot decode it");
+                continue;
+            };
+            let ours = mix_all(&[clip(&encoded)], 1.0);
+            assert_eq!(ours.len(), 2 * 48_000, "{name}: the mix has the video's length");
+            assert!((theirs.len() as i64 / 2 - 48_000).abs() <= 2, "{name}: ffmpeg decoded {} frames", theirs.len() / 2);
+            let (ours_at, theirs_at) = (onset(&ours).unwrap(), onset(&theirs).unwrap());
+            assert!(ours_at.abs_diff(theirs_at) <= 2, "{name}: the click starts at {ours_at}, ffmpeg has {theirs_at}");
         }
+    }
+
+    /// A video-first MP4 mixes its audio, which is the second track.
+    #[test]
+    fn a_video_first_mp4_mixes_its_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("click.wav");
+        click_wav(&wav);
+        let output = dir.path().join("video_first.mp4");
+        let made = Command::new(nsh_media::ffmpeg_binary())
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x64:rate=25:duration=1", "-i"])
+            .arg(&wav)
+            .args(["-c:v", "mpeg4", "-c:a", "aac", "-shortest"])
+            .arg(&output)
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !made {
+            eprintln!("note: skipping a_video_first_mp4_mixes_its_audio: this ffmpeg cannot write the file");
+            return;
+        }
+        let ours = mix_all(&[clip(&output)], 1.0);
+        let theirs = ffmpeg_decode(&output).unwrap();
+        assert_eq!(ours.len(), 2 * 48_000);
+        let (ours_at, theirs_at) = (onset(&ours).unwrap(), onset(&theirs).unwrap());
+        assert!(ours_at.abs_diff(theirs_at) <= 2, "the click starts at {ours_at}, ffmpeg has {theirs_at}");
     }
 
     #[test]

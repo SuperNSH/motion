@@ -17,6 +17,8 @@ mod frame;
 mod gstreamer;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod mix;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+mod mp4;
 mod probe;
 mod still;
 mod time;
