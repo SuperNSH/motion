@@ -18,7 +18,7 @@ use std::{
 };
 
 use nsh_core::{
-    Color, Edges, MountBatch, Points, Size, TextEngine,
+    Color, Edges, MountBatch, Point, Points, Size, TextEngine,
     animation::{Animator, Finished},
     platform::{ColorScheme, Locale, TimeZone},
     time::Clock,
@@ -429,6 +429,20 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         self.control.animations_finished(finished);
         self.settle_ready()
+    }
+
+    /// Reports a scroll view's offset and the scrolls applied to it: the engine answers `onScroll` and
+    /// mounts the list cells that come into view. Sent before the next step, in the order given.
+    pub fn report_scroll(&mut self, id: u32, offset: Point<Points>, applied: u32) {
+        self.control.scroll(id, offset, applied);
+    }
+
+    /// Settles the engine at the current time without moving the clock, and returns the batches it committed:
+    /// its answer to the scroll reports sent since the last step.
+    pub fn settle_batches(&mut self) -> Result<Vec<MountBatch>, Error> {
+        self.settle()?;
+        self.drain()?;
+        Ok(std::mem::take(&mut self.pending))
     }
 
     /// Moves the manual clock to frame position `position`'s time and runs what that makes due.

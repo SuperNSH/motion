@@ -49,6 +49,7 @@ fn text_item(origin: Point) -> TextItem {
         text: Arc::new(text),
         color: None,
         opacity: 1.0,
+        center_y: false,
     }
 }
 
@@ -97,6 +98,7 @@ fn text_item_in(content: &str, font_size: f32, layout: Layout, width: f32, heigh
         text: Arc::new(text),
         color: None,
         opacity: 1.0,
+        center_y: false,
     }
 }
 
@@ -614,6 +616,7 @@ fn nested_text_background_is_painted_behind_the_glyphs() {
         text: Arc::new(text),
         color: None,
         opacity: 1.0,
+        center_y: false,
     };
     let mut list = DisplayList::new(ListSize::new(220.0, 90.0), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Text(item));
@@ -1326,6 +1329,7 @@ fn text_list(engine: &SkiaTextEngine, version: u32, family: Option<&str>, weight
     let mut list = DisplayList::new(ListSize::new(320.0, 100.0), 1.0, Rgba::BLACK);
     list.set_fonts(version);
     list.push(DisplayItem::Text(TextItem {
+        center_y: false,
         origin: Point::new(10.0, 10.0),
         size: ListSize::new(300.0, 80.0),
         scale: 1.0,

@@ -298,3 +298,8 @@ includes the same three features, so CI downloads Skia instead of building it.
   not applied: the display list does not hash them, so they cannot move the text. Not painted (nsh-scene counts them):
   glass and native backdrop materials, and `borderCurve: "continuous"` on borders, box shadows
   and image clips (circular there).
+- Native content is not painted: `<WebView>`, `<Video>`, registered native components, GPU views and
+  shaders. `render` prints one note naming what it left out when a video has any.
+- Scroll views paint at their offset, clipped to their box, with no scroll bars or pull-to-refresh spinner.
+  An animated `scrollTo` eases out over 300 ms, as NSH's scroll does. Text inputs paint their text, placeholder and bullets
+  with no caret or selection.
