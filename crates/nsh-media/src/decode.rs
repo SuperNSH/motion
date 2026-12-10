@@ -173,17 +173,12 @@ fn frame_times(
         } else {
             let listing = ffprobe(
                 path,
-                &[
-                    "-select_streams",
-                    &select,
-                    "-show_entries",
-                    "frame=best_effort_timestamp_time,key_frame",
-                    "-of",
-                    "csv=p=0",
-                ],
+                &["-select_streams", &select, "-show_entries", "frame=best_effort_timestamp_time", "-of", "csv=p=0"],
                 killer,
             )?;
-            parse_frame_rows(&String::from_utf8_lossy(&listing), step)
+            // Seeks in such a file are not exact, so its one keyframe is the first: every read starts there.
+            let times = parse_frame_rows(&String::from_utf8_lossy(&listing), step);
+            times.into_iter().enumerate().map(|(index, time)| (time, index == 0)).collect()
         }
     };
     frames.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -208,14 +203,12 @@ fn parse_packet_rows(text: &str) -> Vec<(Option<f64>, bool)> {
         .collect()
 }
 
-/// The `key_frame,best_effort_timestamp_time` rows (ffprobe's order) of decoded frames. A frame without a time takes the previous
-/// frame's time plus one frame.
-fn parse_frame_rows(text: &str, step: f64) -> Vec<(f64, bool)> {
+/// The `best_effort_timestamp_time` rows of decoded frames. A frame without a time takes the one before plus a step.
+fn parse_frame_rows(text: &str, step: f64) -> Vec<f64> {
     let mut previous: Option<f64> = None;
     let mut rows = Vec::new();
     for line in text.lines() {
-        let mut fields = line.split(',');
-        let (Some(key), Some(time)) = (fields.next(), fields.next()) else {
+        let Some(time) = line.split(',').next().filter(|time| !time.trim().is_empty()) else {
             continue;
         };
         let time = match time.trim().parse::<f64>().ok().filter(|time| time.is_finite()) {
@@ -223,7 +216,7 @@ fn parse_frame_rows(text: &str, step: f64) -> Vec<(f64, bool)> {
             None => previous.map_or(0.0, |previous| previous + step),
         };
         previous = Some(time);
-        rows.push((time, key.trim() == "1"));
+        rows.push(time);
     }
     rows
 }
@@ -721,7 +714,8 @@ impl Decoders {
             || reader.source.path() != source.path()
             || match &reader.held {
                 None => true,
-                Some((at, _)) => k < *at || pts[k] - pts[*at] > AHEAD_LIMIT_S,
+                // A jump ahead restarts only when the start lies past what has been read.
+                Some((at, _)) => k < *at || (pts[k] - pts[*at] > AHEAD_LIMIT_S && source.info().decode_start(k) > *at),
             }
     }
 
@@ -806,9 +800,9 @@ mod tests {
 
     #[test]
     fn frames_without_a_time_take_the_frame_before_plus_one_step() {
-        let rows = parse_frame_rows("1,N/A\n0,0.033333\n0,N/A\n", 0.033333);
-        assert_eq!(rows[0], (0.0, true));
-        assert!((rows[2].0 - 0.066666).abs() < 1e-9, "{rows:?}");
+        let rows = parse_frame_rows("N/A\n0.033333,\n\nN/A\n", 0.033333);
+        assert_eq!((rows.len(), rows[0]), (3, 0.0));
+        assert!((rows[2] - 0.066666).abs() < 1e-9, "{rows:?}");
     }
 
     fn source(pts: Vec<f64>, keys: Vec<usize>, start_time: f64) -> VideoSource {
