@@ -4,18 +4,19 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use nsh_core::{
-    AttributedText, BackdropMaterial, BlendMode, BorderStyle as CoreBorderStyle, Borders, Bounds, ColorStop, Effects,
+    AttributedText, BackdropMaterial, BlendMode, BorderStyle as CoreBorderStyle, Borders, Bounds, ClipInset, ColorStop,
     Filter, GlassEffect, Gradient, GradientKind, GradientSize, ImageOptions, ImageSource, MountBatch, MountItem, Point,
     Points, PositionAxis, ROOT_ID, ResizeMode, Size, TextLayout, TransformKind, ViewStyle,
     animation::{AnimValues, Animator, Finished},
-    geometry::{DefiniteLength, REM_SIZE},
+    geometry::{Corners, DefiniteLength, REM_SIZE},
+    shape::{self, Segment},
     transition::{self, Extra, Live},
 };
 
 use crate::display::{
-    AxisOffset, AxisPosition, BorderStroke, BorderStyle as DisplayBorderStyle, ConicGradient, DisplayItem, DisplayList,
-    GradientStop, ImageFit, ImageItem, LinearGradient, Matrix, Paint, Point as DPoint, RadialGradient, Radii, Rect,
-    Rgba, Shadow, Size as DSize, TextItem,
+    AxisOffset, AxisPosition, BorderStroke, BorderStyle as DisplayBorderStyle, ClipSegment, ClipShape, ConicGradient,
+    DisplayItem, DisplayList, GradientStop, ImageFit, ImageItem, LayerBlend, LayerFilter, LinearGradient, Matrix,
+    Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba, Shadow, Size as DSize, TextItem,
 };
 
 /// Counters a [`Scene`] keeps for debugging: how much it applied and what it left out.
@@ -32,9 +33,8 @@ pub struct SceneStats {
     /// Items left out, by variant name: variants this scene does not apply, and items naming a
     /// node it does not know.
     pub ignored: BTreeMap<&'static str, u64>,
-    /// Styles with something the display list cannot express yet, counted once per style: masks,
-    /// clip paths, backdrop filters, filters other than `blur`, repeating gradients, blend modes,
-    /// outlines, elevation, continuous corners, backface culling and native materials.
+    /// Styles with something the display list cannot express yet, counted once per style: the
+    /// `plus-darker` blend mode (no Skia blend mode) and the native materials.
     pub unsupported_effects: u64,
 }
 
@@ -417,12 +417,18 @@ impl Scene {
         let background = anim.and_then(|a| a.background).unwrap_or(node.style.background_color);
         let draws_box = !background.is_transparent()
             || effective_borders(&node.style, anim).is_visible()
-            || effects.is_some_and(|e| !e.box_shadows.is_empty() || !e.background_images.is_empty());
+            || node.style.outline.is_visible()
+            || effects.is_some_and(|e| {
+                !e.box_shadows.is_empty() || !e.background_images.is_empty() || !e.backdrop_filters.is_empty()
+            });
         if !draws_box && node.text.is_none() && node.image.is_none() && node.children.is_empty() {
             return;
         }
 
         let local = local_matrix(node, anim, live.and_then(Live::extra), pr);
+        if node.style.backface_hidden && faces_away(&local, width, height) {
+            return;
+        }
         let rect = Rect::new(0.0, 0.0, width, height);
         let radii = resolved_radii(&node.style, width, height, pr);
 
@@ -435,25 +441,56 @@ impl Scene {
         } else {
             list.push(DisplayItem::Concat(local));
         }
-        let mut layers = 0;
-        if opacity < 1.0 {
-            list.push(DisplayItem::SaveLayerAlpha { alpha: opacity });
-            layers += 1;
+        // Set before the layers, so their composites are cut by it; a blur still runs on the clipped content.
+        if let Some(clip) = effects.and_then(|e| e.clip_path.as_ref()) {
+            list.push(DisplayItem::ClipPath { shape: inset_shape(clip, width, height, pr) });
         }
-        let blur = blur_sigma(&node.style, pr);
-        if blur > 0.0 {
-            list.push(DisplayItem::SaveLayerBlur { sigma: blur });
-            layers += 1;
+        let masks: Vec<Paint> = effects
+            .map(|e| e.mask_images.iter().filter_map(|gradient| gradient_paint(gradient, rect, pr)).collect())
+            .unwrap_or_default();
+        // The backdrop is what is behind the element, so it is drawn outside the opacity layer; the
+        // element's opacity and masks apply to it inside its own layer.
+        let backdrop = effects.map_or_else(Vec::new, |e| layer_filters(&e.backdrop_filters, pr));
+        if !backdrop.is_empty() {
+            list.push(DisplayItem::Save);
+            push_clip(list, rect, radii, node.style.continuous_corners);
+            list.push(DisplayItem::BackdropFilter { filters: backdrop, alpha: opacity });
+            if !masks.is_empty() {
+                push_mask(list, rect, masks.clone());
+            }
+            list.push(DisplayItem::Restore);
+            list.push(DisplayItem::Restore);
+        }
+        // Not a Skia blend mode: drawn as normal, and counted as unsupported.
+        let blend = match node.style.blend_mode {
+            BlendMode::PlusDarker => BlendMode::Normal,
+            mode => mode,
+        };
+        // One layer carries the opacity, the blend mode and the mask, in CSS's order.
+        let group = blend != BlendMode::Normal || !masks.is_empty();
+        let alpha_layer = group || opacity < 1.0;
+        if group {
+            list.push(DisplayItem::SaveLayerBlend { alpha: opacity, blend: LayerBlend::Css(blend) });
+        } else if alpha_layer {
+            list.push(DisplayItem::SaveLayerAlpha { alpha: opacity });
+        }
+        let filters = effects.map_or_else(Vec::new, |e| layer_filters(&e.filters, pr));
+        let filtered = !filters.is_empty();
+        if filtered {
+            list.push(DisplayItem::SaveLayerFilter { filters });
         }
 
         self.paint_box(node, anim, rect, radii, pr, list);
-        // CSS clips the element's content, not its own background, border or shadow.
+        let outline = outline_item(&node.style, rect, radii, pr);
+        // The outline is drawn over the children and is not cut by the element's own overflow clip.
+        // Closed before the outline and the masks, which must not be cut by the element's own overflow clip.
+        let scoped = node.style.overflow_hidden && (outline.is_some() || !masks.is_empty());
         if node.style.overflow_hidden {
-            if radii.is_zero() {
-                list.push(DisplayItem::ClipRect(rect));
-            } else {
-                list.push(DisplayItem::ClipRRect { rect, radii });
+            if scoped {
+                list.push(DisplayItem::Save);
             }
+            // CSS clips the element's content, not its own background, border or shadow.
+            push_clip(list, rect, radii, node.style.continuous_corners);
         }
         if let Some(text) = &node.text {
             let color = anim.and_then(|a| a.color).or_else(|| live.and_then(Live::text_color)).map(Rgba::from_color);
@@ -488,7 +525,19 @@ impl Scene {
         for child in &node.children {
             self.paint_node(*child, list);
         }
-        for _ in 0..layers {
+        if scoped {
+            list.push(DisplayItem::Restore);
+        }
+        if let Some(outline) = outline {
+            list.push(outline);
+        }
+        if filtered {
+            list.push(DisplayItem::Restore);
+        }
+        if !masks.is_empty() {
+            push_mask(list, rect, masks);
+        }
+        if alpha_layer {
             list.push(DisplayItem::Restore);
         }
         list.push(DisplayItem::Restore);
@@ -514,12 +563,12 @@ impl Scene {
 
         let background = anim.and_then(|a| a.background).unwrap_or(node.style.background_color);
         if !background.is_transparent() {
-            push_fill(list, rect, radii, Paint::solid(Rgba::from_color(background)));
+            push_fill(list, rect, radii, node.style.continuous_corners, Paint::solid(Rgba::from_color(background)));
         }
         if let Some(effects) = effects {
             for gradient in effects.background_images.iter().rev() {
                 if let Some(paint) = gradient_paint(gradient, rect, pr) {
-                    push_fill(list, rect, radii, paint);
+                    push_fill(list, rect, radii, node.style.continuous_corners, paint);
                 }
             }
             for shadow in effects.box_shadows.iter().rev().filter(|s| s.inset) {
@@ -556,34 +605,121 @@ fn effective_borders(style: &ViewStyle, anim: Option<&AnimValues>) -> Borders {
     borders
 }
 
+/// What the display list cannot draw: the `plus-darker` blend mode, which Skia has no blend mode for,
+/// and the native materials, which exist only on their own platform.
 fn unsupported_style(style: &ViewStyle) -> bool {
-    style.blend_mode != BlendMode::Normal
-        || style.outline.is_visible()
-        || style.elevation.0 > 0.0
-        || style.continuous_corners
-        || style.backface_hidden
+    style.blend_mode == BlendMode::PlusDarker
         || style.glass_effect != GlassEffect::None
         || style.glass_tint_color.is_some()
         || style.backdrop_material != BackdropMaterial::default()
         || style.macos_backdrop.is_some()
         || style.windows_backdrop.is_some()
-        || style.effects.as_deref().is_some_and(unsupported_effects)
 }
 
-fn unsupported_effects(effects: &Effects) -> bool {
-    !effects.mask_images.is_empty()
-        || effects.clip_path.is_some()
-        || !effects.backdrop_filters.is_empty()
-        || effects.filters.iter().any(|filter| !matches!(filter, Filter::Blur(_)))
-        || effects.background_images.iter().any(|gradient| gradient.repeating)
-}
-
-fn push_fill(list: &mut DisplayList, rect: Rect, radii: Radii, paint: Paint) {
+fn push_fill(list: &mut DisplayList, rect: Rect, radii: Radii, continuous: bool, paint: Paint) {
     if radii.is_zero() {
         list.push(DisplayItem::FillRect { rect, paint });
+    } else if continuous {
+        list.push(DisplayItem::FillPath { shape: rounded_shape(rect, radii, true), paint });
     } else {
         list.push(DisplayItem::FillRRect { rect, radii, paint });
     }
+}
+
+/// The overflow clip of a box: its rectangle, its rounded rectangle, or Apple's continuous corners.
+fn push_clip(list: &mut DisplayList, rect: Rect, radii: Radii, continuous: bool) {
+    if radii.is_zero() {
+        list.push(DisplayItem::ClipRect(rect));
+    } else if continuous {
+        list.push(DisplayItem::ClipPath { shape: rounded_shape(rect, radii, true) });
+    } else {
+        list.push(DisplayItem::ClipRRect { rect, radii });
+    }
+}
+
+/// Keeps what the layer holds only where the mask gradients are opaque. The gradients are drawn with
+/// source-over into one mask layer, so overlapping masks add up as CSS's `mask-composite: add` does.
+fn push_mask(list: &mut DisplayList, rect: Rect, masks: Vec<Paint>) {
+    list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::DestinationIn });
+    for paint in masks {
+        list.push(DisplayItem::FillRect { rect, paint });
+    }
+    list.push(DisplayItem::Restore);
+}
+
+/// A `clipPath: inset(...)` as a path of a `width` × `height` device-pixel box. The inset's offsets
+/// and radii are in points, so they are scaled to device pixels first.
+fn inset_shape(clip: &ClipInset, width: f32, height: f32, pr: f32) -> ClipShape {
+    let mut scaled = *clip;
+    for edge in
+        [&mut scaled.offsets.top, &mut scaled.offsets.right, &mut scaled.offsets.bottom, &mut scaled.offsets.left]
+    {
+        edge.0 *= pr;
+    }
+    for radius in [
+        &mut scaled.radii.top_left,
+        &mut scaled.radii.top_right,
+        &mut scaled.radii.bottom_right,
+        &mut scaled.radii.bottom_left,
+    ] {
+        radius.0 *= pr;
+    }
+    let mut segments = Vec::new();
+    scaled.outline(Size::new(Points(width), Points(height)), &mut |segment| segments.push(clip_segment(segment)));
+    ClipShape { segments, even_odd: false, anti_alias: true }
+}
+
+/// The outline of a rounded box in device pixels: circular corners, or Apple's continuous ones.
+fn rounded_shape(rect: Rect, radii: Radii, continuous: bool) -> ClipShape {
+    let bounds =
+        Bounds::new(Point::new(Points(rect.x), Points(rect.y)), Size::new(Points(rect.width), Points(rect.height)));
+    let corner = |radius: f32| Size::new(Points(radius), Points(radius));
+    let corners = Corners {
+        top_left: corner(radii.top_left),
+        top_right: corner(radii.top_right),
+        bottom_right: corner(radii.bottom_right),
+        bottom_left: corner(radii.bottom_left),
+    };
+    let mut segments = Vec::new();
+    shape::rounded_rect(bounds, corners, continuous, false, &mut |segment| segments.push(clip_segment(segment)));
+    ClipShape { segments, even_odd: false, anti_alias: true }
+}
+
+fn clip_segment(segment: Segment) -> ClipSegment {
+    let point = |p: Point<Points>| DPoint::new(p.x.0, p.y.0);
+    match segment {
+        Segment::Move(p) => ClipSegment::Move(point(p)),
+        Segment::Line(p) => ClipSegment::Line(point(p)),
+        Segment::Cubic([a, b, c]) => ClipSegment::Cubic([point(a), point(b), point(c)]),
+        Segment::Close => ClipSegment::Close,
+    }
+}
+
+/// The outline as a stroke. Its band starts `offset` beyond the border box and is `width` wide, so
+/// its corners grow by both; a square corner stays square.
+fn outline_item(style: &ViewStyle, rect: Rect, radii: Radii, pr: f32) -> Option<DisplayItem> {
+    let outline = style.outline;
+    if !outline.is_visible() {
+        return None;
+    }
+    let width = outline.width.0 * pr;
+    // A stroke lies inside its rectangle, so the rectangle's edge is the band's outer edge.
+    let reach = (outline.offset.0 + outline.width.0) * pr;
+    let grow = |radius: f32| if radius > 0.0 { (radius + reach).max(0.0) } else { 0.0 };
+    Some(DisplayItem::StrokeRRect {
+        rect: rect.inset(-reach),
+        radii: Radii {
+            top_left: grow(radii.top_left),
+            top_right: grow(radii.top_right),
+            bottom_right: grow(radii.bottom_right),
+            bottom_left: grow(radii.bottom_left),
+        },
+        stroke: BorderStroke {
+            widths: [width; 4],
+            colors: [Rgba::from_color(outline.color); 4],
+            style: border_style(outline.style),
+        },
+    })
 }
 
 fn values_are_default(values: &AnimValues) -> bool {
@@ -656,6 +792,20 @@ fn translation(x: f64, y: f64, z: f64) -> nsh_core::Matrix {
     nsh_core::Matrix(m)
 }
 
+/// True when the box's local transform turns its front face away from the viewer. The signed area of
+/// its projected corners is positive facing front and negative past 90 degrees; a flip such as
+/// `scaleX(-1)` turns it too, as CSS's normal does. An edge-on box (zero area) is still shown.
+fn faces_away(matrix: &Matrix, width: f32, height: f32) -> bool {
+    let v = &matrix.0;
+    let project = |x: f32, y: f32| {
+        let w = x * v[3] + y * v[7] + v[15];
+        ((x * v[0] + y * v[4] + v[12]) / w, (x * v[1] + y * v[5] + v[13]) / w)
+    };
+    let (p0, p1, p2) = (project(0.0, 0.0), project(width, 0.0), project(0.0, height));
+    let area = (p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0);
+    area < -1e-6 * (width * height).max(1.0)
+}
+
 fn resolved_radii(style: &ViewStyle, width: f32, height: f32, pr: f32) -> Radii {
     let base = style.border_radius.0;
     let corner = |radius: Option<Points>| radius.map_or(base, |p| p.0) * pr;
@@ -680,20 +830,52 @@ fn clamp_radii(r: [f32; 4], width: f32, height: f32) -> Radii {
     Radii { top_left: r[0] * factor, top_right: r[1] * factor, bottom_right: r[2] * factor, bottom_left: r[3] * factor }
 }
 
-fn blur_sigma(style: &ViewStyle, pr: f32) -> f32 {
-    let Some(effects) = style.effects.as_deref() else {
-        return 0.0;
-    };
-    let mut sum = 0.0f32;
-    for filter in &effects.filters {
-        if let Filter::Blur(radius) = filter {
-            let sigma = radius.0 * pr;
-            if sigma > 0.0 {
-                sum += sigma * sigma;
+/// The filters of an effects list in device pixels. Blurs next to each other are one blur of the
+/// root of the sum of their squares; a filter that changes nothing is left out.
+fn layer_filters(filters: &[Filter], pr: f32) -> Vec<LayerFilter> {
+    let mut out = Vec::new();
+    let mut blur_sq = 0.0f32;
+    for filter in filters {
+        match *filter {
+            Filter::Blur(radius) => {
+                let sigma = radius.0 * pr;
+                if sigma > 0.0 {
+                    blur_sq += sigma * sigma;
+                }
+            }
+            Filter::DropShadow { offset_x, offset_y, blur, color } => {
+                push_blur(&mut out, &mut blur_sq);
+                if !color.is_transparent() {
+                    out.push(LayerFilter::DropShadow {
+                        offset_x: offset_x.0 * pr,
+                        offset_y: offset_y.0 * pr,
+                        // CSS's blur radius is twice the standard deviation, as for box shadows.
+                        sigma: blur.0.max(0.0) * pr / 2.0,
+                        color: Rgba::from_color(color),
+                    });
+                }
+            }
+            other => {
+                push_blur(&mut out, &mut blur_sq);
+                if let Some(matrix) = other.color_matrix().filter(|m| !is_identity_matrix(m)) {
+                    out.push(LayerFilter::ColorMatrix(matrix));
+                }
             }
         }
     }
-    sum.sqrt()
+    push_blur(&mut out, &mut blur_sq);
+    out
+}
+
+fn push_blur(out: &mut Vec<LayerFilter>, blur_sq: &mut f32) {
+    if *blur_sq > 0.0 {
+        out.push(LayerFilter::Blur { sigma: blur_sq.sqrt() });
+        *blur_sq = 0.0;
+    }
+}
+
+fn is_identity_matrix(matrix: &[f32; 20]) -> bool {
+    matrix.iter().enumerate().all(|(i, v)| (v - if i % 5 == i / 5 { 1.0 } else { 0.0 }).abs() < 1e-6)
 }
 
 fn border_style(style: CoreBorderStyle) -> DisplayBorderStyle {
@@ -751,26 +933,53 @@ fn gradient_paint(gradient: &Gradient, rect: Rect, pr: f32) -> Option<Paint> {
             let (dx, dy) = (sin, -cos);
             let start = DPoint::new(cx - dx * length / 2.0, cy - dy * length / 2.0);
             let end = DPoint::new(cx + dx * length / 2.0, cy + dy * length / 2.0);
-            Some(Paint::Linear(LinearGradient { start, end, stops: resolve_stops(&gradient.stops, length, pr) }))
+            let stops = resolve_stops(&gradient.stops, length, pr);
+            let repeat = match repeat_span(gradient.repeating, &stops) {
+                Ok(repeat) => repeat,
+                Err(color) => return Some(Paint::solid(color)),
+            };
+            Some(Paint::Linear(LinearGradient { start, end, stops, repeat }))
         }
         GradientKind::Radial { circle, size, x, y } => {
             let (cx, cy) = (x.0 * width, y.0 * height);
             let (radius_x, radius_y) = radial_radii(circle, size, cx, cy, width, height);
             // nsh-core measures length stops along the ray to the right, like CSS.
             let line = radius_x.max(f32::EPSILON);
-            Some(Paint::Radial(RadialGradient {
-                center: DPoint::new(cx, cy),
-                radius_x,
-                radius_y,
-                stops: resolve_stops(&gradient.stops, line, pr),
+            let stops = resolve_stops(&gradient.stops, line, pr);
+            let repeat = match repeat_span(gradient.repeating, &stops) {
+                Ok(repeat) => repeat,
+                Err(color) => return Some(Paint::solid(color)),
+            };
+            Some(Paint::Radial(RadialGradient { center: DPoint::new(cx, cy), radius_x, radius_y, stops, repeat }))
+        }
+        GradientKind::Conic { from, x, y } => {
+            let stops = resolve_stops(&gradient.stops, 1.0, pr);
+            let repeat = match repeat_span(gradient.repeating, &stops) {
+                Ok(repeat) => repeat,
+                Err(color) => return Some(Paint::solid(color)),
+            };
+            Some(Paint::Conic(ConicGradient {
+                center: DPoint::new(x.0 * width, y.0 * height),
+                start_angle: from.0,
+                stops,
+                repeat,
             }))
         }
-        GradientKind::Conic { from, x, y } => Some(Paint::Conic(ConicGradient {
-            center: DPoint::new(x.0 * width, y.0 * height),
-            start_angle: from.0,
-            stops: resolve_stops(&gradient.stops, 1.0, pr),
-        })),
     }
+}
+
+/// The first and last stop offsets a repeating gradient repeats, or `None` when it does not repeat.
+/// A zero-length span is an `Err` with the last stop's color: CSS paints the average of the stops
+/// there, and a degenerate gradient gets the last stop instead.
+fn repeat_span(repeating: bool, stops: &[GradientStop]) -> Result<Option<(f32, f32)>, Rgba> {
+    if !repeating {
+        return Ok(None);
+    }
+    let (first, last) = (stops[0].offset, stops[stops.len() - 1].offset);
+    if last - first <= 1e-4 {
+        return Err(stops[stops.len() - 1].color);
+    }
+    Ok(Some((first, last)))
 }
 
 fn radial_radii(circle: bool, size: GradientSize, cx: f32, cy: f32, width: f32, height: f32) -> (f32, f32) {
@@ -1483,6 +1692,29 @@ mod tests {
         scene.apply(&batch(style(ViewStyle::default())));
         assert_eq!(scene.stats().unsupported_effects, 0);
         let unsupported = [
+            ViewStyle { blend_mode: BlendMode::PlusDarker, ..Default::default() },
+            ViewStyle { glass_effect: GlassEffect::Regular, ..Default::default() },
+            ViewStyle { backdrop_material: BackdropMaterial::Regular, ..Default::default() },
+        ];
+        for (count, style) in unsupported.into_iter().enumerate() {
+            scene.apply(&batch(vec![MountItem::ViewStyle { id: 2, style: Box::new(style) }]));
+            assert_eq!(scene.stats().unsupported_effects, count as u64 + 1);
+        }
+    }
+
+    #[test]
+    fn the_effects_the_display_list_draws_are_not_counted() {
+        let gradient = |repeating: bool| Gradient {
+            kind: GradientKind::Linear { angle: nsh_core::geometry::deg(90.0) },
+            stops: vec![
+                ColorStop { color: Color::rgba(255, 0, 0, 255), position: None },
+                ColorStop { color: Color::rgba(0, 0, 255, 255), position: None },
+            ],
+            repeating,
+        };
+        let mut clip = ClipInset::new();
+        clip.offsets.top = px(2.0);
+        let styles = [
             ViewStyle { blend_mode: BlendMode::Multiply, ..Default::default() },
             ViewStyle {
                 outline: nsh_core::Outline {
@@ -1495,17 +1727,52 @@ mod tests {
             ViewStyle { elevation: px(4.0), ..Default::default() },
             ViewStyle { continuous_corners: true, ..Default::default() },
             ViewStyle { backface_hidden: true, ..Default::default() },
-            ViewStyle { glass_effect: GlassEffect::Regular, ..Default::default() },
-            ViewStyle { backdrop_material: BackdropMaterial::Regular, ..Default::default() },
+            ViewStyle {
+                effects: Some(Arc::new(Effects {
+                    filters: vec![Filter::DropShadow {
+                        offset_x: px(1.0),
+                        offset_y: px(1.0),
+                        blur: px(2.0),
+                        color: Color::BLACK,
+                    }],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            ViewStyle {
+                effects: Some(Arc::new(Effects { clip_path: Some(clip), ..Default::default() })),
+                ..Default::default()
+            },
+            ViewStyle {
+                effects: Some(Arc::new(Effects { mask_images: vec![gradient(false)], ..Default::default() })),
+                ..Default::default()
+            },
+            ViewStyle {
+                effects: Some(Arc::new(Effects {
+                    backdrop_filters: vec![Filter::Blur(px(4.0))],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            ViewStyle {
+                effects: Some(Arc::new(Effects { background_images: vec![gradient(true)], ..Default::default() })),
+                ..Default::default()
+            },
         ];
-        for (count, style) in unsupported.into_iter().enumerate() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 50.0, 50.0) },
+        ]));
+        for style in styles {
             scene.apply(&batch(vec![MountItem::ViewStyle { id: 2, style: Box::new(style) }]));
-            assert_eq!(scene.stats().unsupported_effects, count as u64 + 1);
         }
+        assert_eq!(scene.stats().unsupported_effects, 0);
     }
 
     #[test]
-    fn a_repeating_gradient_draws_one_pass_and_is_counted() {
+    fn a_repeating_gradient_repeats_the_span_between_its_end_stops() {
         let gradient = Gradient {
             kind: GradientKind::Linear { angle: nsh_core::geometry::deg(0.0) },
             stops: vec![
@@ -1515,21 +1782,461 @@ mod tests {
             repeating: true,
         };
         let effects = Arc::new(Effects { background_images: vec![gradient], ..Default::default() });
-        let mut scene = Scene::new(Size::new(px(100.0), px(50.0)), 1.0);
+        let list = styled_list(ViewStyle { effects: Some(effects), ..Default::default() }, 1.0);
+        let Some(DisplayItem::FillRect { paint: Paint::Linear(gradient), .. }) =
+            list.items().iter().find(|i| matches!(i, DisplayItem::FillRect { .. }))
+        else {
+            panic!("expected a linear gradient");
+        };
+        assert_eq!(gradient.repeat, Some((0.0, 1.0)));
+    }
+
+    #[test]
+    fn a_zero_length_repeating_gradient_paints_its_last_stop() {
+        let stop = |color: Color| ColorStop {
+            color,
+            position: Some(DefiniteLength::Fraction(nsh_core::geometry::percentage(0.5))),
+        };
+        let gradient = Gradient {
+            kind: GradientKind::Linear { angle: nsh_core::geometry::deg(0.0) },
+            stops: vec![stop(Color::rgba(255, 0, 0, 255)), stop(Color::rgba(0, 0, 255, 255))],
+            repeating: true,
+        };
+        let effects = Arc::new(Effects { background_images: vec![gradient], ..Default::default() });
+        let list = styled_list(ViewStyle { effects: Some(effects), ..Default::default() }, 1.0);
+        assert_eq!(fill_color(&list), Rgba::new(0, 0, 255, 255));
+    }
+
+    fn styled_list(style: ViewStyle, pixel_ratio: f32) -> DisplayList {
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), pixel_ratio);
         scene.apply(&batch(vec![
             MountItem::Create { id: 2, kind: ViewKind::View },
             MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
-            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 100.0, 50.0) },
-            MountItem::ViewStyle { id: 2, style: Box::new(ViewStyle { effects: Some(effects), ..Default::default() }) },
+            MountItem::Frame { id: 2, frame: frame(10.0, 10.0, 40.0, 20.0) },
+            MountItem::ViewStyle { id: 2, style: Box::new(style) },
         ]));
-        assert_eq!(scene.stats().unsupported_effects, 1);
-        assert!(
-            scene
-                .display_list()
-                .items()
-                .iter()
-                .any(|item| matches!(item, DisplayItem::FillRect { paint: Paint::Linear(_), .. }))
+        scene.display_list()
+    }
+
+    fn filter_layer(list: &DisplayList) -> Option<&[LayerFilter]> {
+        list.items().iter().find_map(|item| match item {
+            DisplayItem::SaveLayerFilter { filters } => Some(filters.as_slice()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn blurs_next_to_each_other_are_one_blur_of_the_root_of_their_squares() {
+        let effects =
+            Arc::new(Effects { filters: vec![Filter::Blur(px(3.0)), Filter::Blur(px(4.0))], ..Default::default() });
+        let list = styled_list(
+            ViewStyle {
+                background_color: Color::rgba(255, 255, 255, 255),
+                effects: Some(effects),
+                ..Default::default()
+            },
+            1.0,
         );
+        assert_eq!(filter_layer(&list), Some(&[LayerFilter::Blur { sigma: 5.0 }][..]));
+    }
+
+    #[test]
+    fn filters_keep_their_order_and_are_in_device_pixels() {
+        let effects = Arc::new(Effects {
+            filters: vec![
+                Filter::Invert(1.0),
+                Filter::DropShadow { offset_x: px(2.0), offset_y: px(3.0), blur: px(8.0), color: Color::BLACK },
+                Filter::Blur(px(2.0)),
+            ],
+            ..Default::default()
+        });
+        let list = styled_list(
+            ViewStyle {
+                background_color: Color::rgba(255, 255, 255, 255),
+                effects: Some(effects),
+                ..Default::default()
+            },
+            2.0,
+        );
+        assert_eq!(
+            filter_layer(&list),
+            Some(
+                &[
+                    LayerFilter::ColorMatrix(Filter::Invert(1.0).color_matrix().unwrap()),
+                    // CSS's blur radius is twice the standard deviation: 8 px at 2x is sigma 8.
+                    LayerFilter::DropShadow { offset_x: 4.0, offset_y: 6.0, sigma: 8.0, color: Rgba::BLACK },
+                    LayerFilter::Blur { sigma: 4.0 },
+                ][..]
+            )
+        );
+    }
+
+    #[test]
+    fn a_blend_mode_is_one_layer_that_also_carries_the_opacity() {
+        let list = styled_list(
+            ViewStyle {
+                background_color: Color::rgba(255, 255, 255, 255),
+                blend_mode: BlendMode::Multiply,
+                opacity: 0.5,
+                ..Default::default()
+            },
+            1.0,
+        );
+        let layers: Vec<_> = list
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::SaveLayerBlend { alpha, blend } => Some((*alpha, *blend)),
+                DisplayItem::SaveLayerAlpha { .. } => panic!("opacity must not add a second layer"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(layers, vec![(0.5, LayerBlend::Css(BlendMode::Multiply))]);
+    }
+
+    #[test]
+    fn a_mask_is_applied_to_the_content_with_destination_in() {
+        let gradient = Gradient {
+            kind: GradientKind::Linear { angle: nsh_core::geometry::deg(90.0) },
+            stops: vec![
+                ColorStop { color: Color::rgba(0, 0, 0, 255), position: None },
+                ColorStop { color: Color::rgba(0, 0, 0, 0), position: None },
+            ],
+            repeating: false,
+        };
+        let effects = Arc::new(Effects { mask_images: vec![gradient], ..Default::default() });
+        let list = styled_list(
+            ViewStyle {
+                background_color: Color::rgba(255, 255, 255, 255),
+                effects: Some(effects),
+                ..Default::default()
+            },
+            1.0,
+        );
+        let items = list.items();
+        let content =
+            items.iter().position(|i| matches!(i, DisplayItem::FillRect { paint: Paint::Solid(_), .. })).unwrap();
+        let mask = items
+            .iter()
+            .position(|i| matches!(i, DisplayItem::SaveLayerBlend { blend: LayerBlend::DestinationIn, .. }))
+            .expect("a destination-in layer");
+        assert!(content < mask, "the mask is applied after the content is drawn");
+        assert!(matches!(items[mask + 1], DisplayItem::FillRect { paint: Paint::Linear(_), .. }));
+    }
+
+    #[test]
+    fn two_masks_are_drawn_into_one_mask_layer() {
+        let gradient = Gradient {
+            kind: GradientKind::Linear { angle: nsh_core::geometry::deg(90.0) },
+            stops: vec![
+                ColorStop { color: Color::rgba(0, 0, 0, 255), position: None },
+                ColorStop { color: Color::rgba(0, 0, 0, 0), position: None },
+            ],
+            repeating: false,
+        };
+        let effects = Arc::new(Effects { mask_images: vec![gradient.clone(), gradient], ..Default::default() });
+        let list = styled_list(
+            ViewStyle {
+                background_color: Color::rgba(255, 255, 255, 255),
+                effects: Some(effects),
+                ..Default::default()
+            },
+            1.0,
+        );
+        let masks = list
+            .items()
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::SaveLayerBlend { blend: LayerBlend::DestinationIn, .. }))
+            .count();
+        assert_eq!(masks, 1, "both masks share one destination-in layer");
+        let mask_gradients =
+            list.items().iter().filter(|i| matches!(i, DisplayItem::FillRect { paint: Paint::Linear(_), .. })).count();
+        assert_eq!(mask_gradients, 2);
+    }
+
+    #[test]
+    fn a_backdrop_filter_on_a_box_with_nothing_else_is_painted() {
+        let effects = Arc::new(Effects { backdrop_filters: vec![Filter::Blur(px(4.0))], ..Default::default() });
+        let list = styled_list(ViewStyle { effects: Some(effects), ..Default::default() }, 1.0);
+        assert!(list.items().iter().any(|i| matches!(i, DisplayItem::BackdropFilter { .. })));
+    }
+
+    #[test]
+    fn an_outline_alone_is_painted() {
+        let outline =
+            nsh_core::Outline { width: px(2.0), color: Color::rgba(255, 255, 255, 255), ..Default::default() };
+        let list = styled_list(ViewStyle { outline, ..Default::default() }, 1.0);
+        assert!(list.items().iter().any(|i| matches!(i, DisplayItem::StrokeRRect { .. })));
+    }
+
+    #[test]
+    fn a_backdrop_filter_carries_the_opacity_and_sits_outside_the_opacity_layer() {
+        let effects = Arc::new(Effects { backdrop_filters: vec![Filter::Blur(px(4.0))], ..Default::default() });
+        let list = styled_list(
+            ViewStyle {
+                opacity: 0.5,
+                background_color: Color::rgba(255, 255, 255, 255),
+                effects: Some(effects),
+                ..Default::default()
+            },
+            1.0,
+        );
+        let backdrop_at =
+            list.items().iter().position(|i| matches!(i, DisplayItem::BackdropFilter { .. })).expect("backdrop");
+        let alpha_at =
+            list.items().iter().position(|i| matches!(i, DisplayItem::SaveLayerAlpha { .. })).expect("opacity layer");
+        assert!(backdrop_at < alpha_at);
+        let DisplayItem::BackdropFilter { alpha, .. } = &list.items()[backdrop_at] else { unreachable!() };
+        assert_eq!(*alpha, 0.5);
+    }
+
+    /// A view with effects chosen by the bits of `bits` (bit 0 opacity, 1 blend, 2 filters, 3 backdrop,
+    /// 4 two masks, 5 clip path, 6 overflow, 7 outline, 8 radius, 9 box shadow), and a child.
+    fn every_effect(bits: u32) -> DisplayList {
+        let on = |bit: u32| bits & (1 << bit) != 0;
+        let opaque_to_clear = Gradient {
+            kind: GradientKind::Linear { angle: nsh_core::geometry::deg(90.0) },
+            stops: vec![
+                ColorStop { color: Color::rgba(0, 0, 0, 255), position: None },
+                ColorStop { color: Color::rgba(0, 0, 0, 0), position: None },
+            ],
+            repeating: false,
+        };
+        let mut effects = Effects::default();
+        if on(2) {
+            effects.filters = vec![
+                Filter::Blur(px(2.0)),
+                Filter::DropShadow { offset_x: px(2.0), offset_y: px(2.0), blur: px(4.0), color: Color::BLACK },
+            ];
+        }
+        if on(3) {
+            effects.backdrop_filters = vec![Filter::Blur(px(3.0))];
+        }
+        if on(4) {
+            effects.mask_images = vec![opaque_to_clear.clone(), opaque_to_clear];
+        }
+        if on(5) {
+            let mut clip = ClipInset::new();
+            clip.offsets.top = px(2.0);
+            effects.clip_path = Some(clip);
+        }
+        if on(9) {
+            effects.box_shadows = vec![nsh_core::BoxShadow {
+                offset_x: px(2.0),
+                offset_y: px(3.0),
+                blur: px(4.0),
+                spread: px(0.0),
+                color: Color::BLACK,
+                inset: false,
+            }];
+        }
+        let style = ViewStyle {
+            background_color: Color::rgba(255, 0, 0, 255),
+            opacity: if on(0) { 0.5 } else { 1.0 },
+            blend_mode: if on(1) { BlendMode::Multiply } else { BlendMode::Normal },
+            overflow_hidden: on(6),
+            outline: if on(7) {
+                nsh_core::Outline { width: px(2.0), color: Color::rgba(255, 255, 255, 255), ..Default::default() }
+            } else {
+                nsh_core::Outline::NONE
+            },
+            border_radius: if on(8) { px(6.0) } else { px(0.0) },
+            effects: Some(Arc::new(effects)),
+            ..Default::default()
+        };
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(10.0, 10.0, 60.0, 40.0) },
+            MountItem::ViewStyle { id: 2, style: Box::new(style) },
+            MountItem::Create { id: 3, kind: ViewKind::View },
+            MountItem::Insert { parent: 2, child: 3, before: None },
+            MountItem::Frame { id: 3, frame: frame(5.0, 5.0, 20.0, 10.0) },
+            MountItem::ViewStyle {
+                id: 3,
+                style: Box::new(ViewStyle { background_color: Color::rgba(0, 0, 255, 255), ..Default::default() }),
+            },
+        ]));
+        scene.display_list()
+    }
+
+    #[test]
+    fn every_combination_of_effects_pushes_and_restores_in_pairs() {
+        for bits in 0..1024u32 {
+            let list = every_effect(bits);
+            let mut depth = 0i32;
+            for item in list.items() {
+                match item {
+                    DisplayItem::Save
+                    | DisplayItem::SaveLayerAlpha { .. }
+                    | DisplayItem::SaveLayerBlend { .. }
+                    | DisplayItem::SaveLayerFilter { .. }
+                    | DisplayItem::BackdropFilter { .. } => depth += 1,
+                    DisplayItem::Restore => {
+                        depth -= 1;
+                        assert!(depth >= 0, "effects {bits:#b}: a restore without a push");
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(depth, 0, "effects {bits:#b}: unbalanced layers");
+        }
+    }
+
+    #[test]
+    fn an_animated_rotation_past_ninety_degrees_hides_a_backface_hidden_view() {
+        let mut transform = nsh_core::Transform::IDENTITY;
+        transform.push(TransformKind::RotateY, 0.0);
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 40.0, 20.0) },
+            MountItem::ViewStyle {
+                id: 2,
+                style: Box::new(ViewStyle { transform, backface_hidden: true, ..Default::default() }),
+            },
+            MountItem::Create { id: 3, kind: ViewKind::View },
+            MountItem::Insert { parent: 2, child: 3, before: None },
+            MountItem::Frame { id: 3, frame: frame(0.0, 0.0, 10.0, 10.0) },
+            MountItem::ViewStyle {
+                id: 3,
+                style: Box::new(ViewStyle { background_color: Color::rgba(255, 0, 0, 255), ..Default::default() }),
+            },
+            MountItem::Animation(AnimationOp::CreateValue { node: 100, value: 0.0 }),
+            MountItem::Animation(AnimationOp::Start {
+                node: 100,
+                animation: 7,
+                driver: Driver::Timing {
+                    to: 180.0,
+                    duration_ms: 1000.0,
+                    easing: Easing::Linear,
+                    delay_ms: 0.0,
+                    frame_rate: None,
+                },
+            }),
+            MountItem::AnimationBindings { id: 2, bindings: vec![(AnimationProp::Transform(0), 100)] },
+        ]));
+        let red_drawn = |scene: &mut Scene| {
+            scene.display_list().items().iter().any(|item| {
+                matches!(item, DisplayItem::FillRect { paint: Paint::Solid(c), .. } if *c == Rgba::new(255, 0, 0, 255))
+            })
+        };
+        scene.tick(0.0);
+        assert!(red_drawn(&mut scene), "at 0 degrees the front face shows");
+        scene.tick(0.25);
+        assert!(red_drawn(&mut scene), "at 45 degrees the front face still shows");
+        scene.tick(0.75);
+        assert!(!red_drawn(&mut scene), "at 135 degrees the back face is skipped");
+    }
+
+    #[test]
+    fn an_outline_is_a_stroke_outside_the_box_over_the_children() {
+        let outline = nsh_core::Outline {
+            width: px(4.0),
+            offset: px(2.0),
+            color: Color::rgba(255, 255, 255, 255),
+            ..Default::default()
+        };
+        let list = styled_list(ViewStyle { outline, border_radius: px(10.0), ..Default::default() }, 1.0);
+        let Some(DisplayItem::StrokeRRect { rect, radii, stroke }) =
+            list.items().iter().find(|i| matches!(i, DisplayItem::StrokeRRect { .. }))
+        else {
+            panic!("expected an outline stroke");
+        };
+        // The band runs from 2 px to 6 px beyond the 40 × 20 box: the stroke's rectangle is its outer edge.
+        assert_eq!(*rect, Rect::new(-6.0, -6.0, 52.0, 32.0));
+        assert_eq!(*radii, Radii::uniform(16.0));
+        assert_eq!(stroke.widths, [4.0; 4]);
+        assert_eq!(stroke.colors, [Rgba::WHITE; 4]);
+    }
+
+    #[test]
+    fn a_square_outline_corner_stays_square() {
+        let outline = nsh_core::Outline {
+            width: px(4.0),
+            offset: px(2.0),
+            color: Color::rgba(255, 255, 255, 255),
+            ..Default::default()
+        };
+        let list = styled_list(ViewStyle { outline, ..Default::default() }, 1.0);
+        let radii = list.items().iter().find_map(|item| match item {
+            DisplayItem::StrokeRRect { radii, .. } => Some(*radii),
+            _ => None,
+        });
+        assert_eq!(radii, Some(Radii::default()));
+    }
+
+    #[test]
+    fn a_clip_path_is_an_inset_path_set_before_the_box_is_painted() {
+        let mut clip = ClipInset::new();
+        clip.offsets.top = px(5.0);
+        let effects = Arc::new(Effects { clip_path: Some(clip), ..Default::default() });
+        let list = styled_list(
+            ViewStyle {
+                background_color: Color::rgba(255, 255, 255, 255),
+                effects: Some(effects),
+                ..Default::default()
+            },
+            1.0,
+        );
+        let clip_at = list.items().iter().position(|i| matches!(i, DisplayItem::ClipPath { .. })).expect("clip path");
+        let fill_at = list.items().iter().position(|i| matches!(i, DisplayItem::FillRect { .. })).expect("fill");
+        assert!(clip_at < fill_at);
+        let DisplayItem::ClipPath { shape } = &list.items()[clip_at] else { unreachable!() };
+        // The inset starts 5 px down the 40 × 20 box.
+        assert_eq!(shape.segments[0], ClipSegment::Move(DPoint::new(0.0, 5.0)));
+        assert!(!shape.even_odd && shape.anti_alias);
+    }
+
+    #[test]
+    fn continuous_corners_fill_and_clip_with_a_smooth_outline() {
+        let style = |continuous_corners: bool| ViewStyle {
+            background_color: Color::rgba(255, 255, 255, 255),
+            border_radius: px(10.0),
+            overflow_hidden: true,
+            continuous_corners,
+            ..Default::default()
+        };
+        let smooth = styled_list(style(true), 1.0);
+        assert!(smooth.items().iter().any(|i| matches!(i, DisplayItem::FillPath { .. })));
+        assert!(smooth.items().iter().any(|i| matches!(i, DisplayItem::ClipPath { .. })));
+        assert!(
+            !smooth.items().iter().any(|i| matches!(i, DisplayItem::FillRRect { .. } | DisplayItem::ClipRRect { .. }))
+        );
+        let circular = styled_list(style(false), 1.0);
+        assert!(circular.items().iter().any(|i| matches!(i, DisplayItem::FillRRect { .. })));
+        assert!(circular.items().iter().any(|i| matches!(i, DisplayItem::ClipRRect { .. })));
+    }
+
+    #[test]
+    fn backface_hidden_hides_a_view_turned_past_ninety_degrees() {
+        for (angle, visible) in [(0.0, true), (89.0, true), (91.0, false), (180.0, false), (270.0, true)] {
+            let mut transform = nsh_core::Transform::IDENTITY;
+            transform.push(TransformKind::RotateY, angle);
+            let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+            scene.apply(&batch(vec![
+                MountItem::Create { id: 2, kind: ViewKind::View },
+                MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+                MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 40.0, 20.0) },
+                MountItem::ViewStyle {
+                    id: 2,
+                    style: Box::new(ViewStyle { transform, backface_hidden: true, ..Default::default() }),
+                },
+                MountItem::Create { id: 3, kind: ViewKind::View },
+                MountItem::Insert { parent: 2, child: 3, before: None },
+                MountItem::Frame { id: 3, frame: frame(0.0, 0.0, 10.0, 10.0) },
+                MountItem::ViewStyle {
+                    id: 3,
+                    style: Box::new(ViewStyle { background_color: Color::rgba(255, 0, 0, 255), ..Default::default() }),
+                },
+            ]));
+            let drawn = scene.display_list().items().iter().any(|item| {
+                matches!(item, DisplayItem::FillRect { paint: Paint::Solid(c), .. } if *c == Rgba::new(255, 0, 0, 255))
+            });
+            assert_eq!(drawn, visible, "rotateY({angle})");
+        }
     }
 
     #[test]

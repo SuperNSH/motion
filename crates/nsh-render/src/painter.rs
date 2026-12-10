@@ -10,7 +10,10 @@ use std::{collections::HashMap, f32::consts::FRAC_PI_2, path::Path, path::PathBu
 use nsh_core::TextAlign;
 use nsh_scene::{
     DisplayItem, DisplayList,
-    display::{self as scene, BorderStroke, ImageFit, ImageItem, Paint as Fill, Rect as SceneRect, TextItem},
+    display::{
+        self as scene, BorderStroke, ImageFit, ImageItem, LayerBlend, LayerFilter, Paint as Fill, Rect as SceneRect,
+        TextItem,
+    },
 };
 use skia_safe::{
     AlphaType, BlendMode, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, Image, ImageInfo, M44,
@@ -154,6 +157,18 @@ impl Painter {
         };
     }
 
+    fn draw_fill_path(&mut self, canvas: &Canvas, shape: &scene::ClipShape, fill: &Fill) {
+        if matches!(fill, Fill::Solid(color) if color.is_transparent()) {
+            return;
+        }
+        let Some(mut paint) = fill_paint(fill) else {
+            self.skipped += 1;
+            return;
+        };
+        paint.set_anti_alias(shape.anti_alias);
+        canvas.draw_path(&shape_path(shape), &paint);
+    }
+
     fn draw_items(&mut self, canvas: &Canvas, items: &[DisplayItem]) {
         for item in items {
             match item {
@@ -199,21 +214,33 @@ impl Painter {
                         canvas.save_layer_alpha_f(None, alpha);
                     }
                 }
-                DisplayItem::SaveLayerBlur { sigma } => {
-                    if *sigma > 0.01 {
+                DisplayItem::SaveLayerFilter { filters } => match filter_chain(filters, None) {
+                    Some(filter) => {
                         let mut paint = SkPaint::default();
-                        paint.set_image_filter(image_filters::blur((*sigma, *sigma), None, None, None));
+                        paint.set_image_filter(filter);
                         canvas.save_layer(&SaveLayerRec::default().paint(&paint));
-                    } else {
+                    }
+                    None => {
                         canvas.save();
                     }
-                }
+                },
                 DisplayItem::FillRect { rect, paint } => self.draw_fill(canvas, *rect, None, paint),
                 DisplayItem::FillRRect { rect, radii, paint } => self.draw_fill(canvas, *rect, Some(*radii), paint),
                 DisplayItem::StrokeRRect { rect, radii, stroke } => stroke_rrect(canvas, *rect, *radii, stroke),
                 DisplayItem::BoxShadow(shadow) => self.draw_shadow(canvas, shadow),
                 DisplayItem::Text(text) => self.draw_text(canvas, text),
                 DisplayItem::Image(image) => self.draw_image(canvas, image),
+                DisplayItem::SaveLayerBlend { alpha, blend } => {
+                    let mut paint = SkPaint::default();
+                    paint.set_alpha_f(alpha.clamp(0.0, 1.0));
+                    paint.set_blend_mode(sk_blend(*blend));
+                    canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+                }
+                DisplayItem::BackdropFilter { filters, alpha } => draw_backdrop(canvas, filters, *alpha),
+                DisplayItem::ClipPath { shape } => {
+                    canvas.clip_path(&shape_path(shape), ClipOp::Intersect, shape.anti_alias);
+                }
+                DisplayItem::FillPath { shape, paint } => self.draw_fill_path(canvas, shape, paint),
             }
         }
     }
@@ -630,12 +657,18 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
                 paint.set_color(rgba_color(color));
                 return Some(paint);
             }
-            let (colors, positions) = gradient_colors(&gradient.stops);
+            let (colors, positions) = gradient_colors(&gradient.stops, gradient.repeat);
             let spec = Gradient::new(
-                GradientColors::new(&colors, Some(&positions), TileMode::Clamp, None),
+                GradientColors::new(&colors, Some(&positions), tile_mode(gradient.repeat), None),
                 Interpolation::default(),
             );
-            let shader = shaders::linear_gradient((sk_point(gradient.start), sk_point(gradient.end)), &spec, None)?;
+            let (start, end) = match gradient.repeat {
+                Some((first, last)) => {
+                    (along(gradient.start, gradient.end, first), along(gradient.start, gradient.end, last))
+                }
+                None => (gradient.start, gradient.end),
+            };
+            let shader = shaders::linear_gradient((sk_point(start), sk_point(end)), &spec, None)?;
             paint.set_shader(shader);
         }
         Fill::Radial(gradient) => {
@@ -646,25 +679,46 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
             }
             let rx = gradient.radius_x;
             let ry = gradient.radius_y;
-            let (colors, positions) = gradient_colors(&gradient.stops);
+            let (colors, positions) = gradient_colors(&gradient.stops, gradient.repeat);
             let spec = Gradient::new(
-                GradientColors::new(&colors, Some(&positions), TileMode::Clamp, None),
+                GradientColors::new(&colors, Some(&positions), tile_mode(gradient.repeat), None),
                 Interpolation::default(),
             );
             // The local matrix maps the shader's unit circle into canvas space.
             let matrix = SkMatrix::new_all(rx, 0.0, gradient.center.x, 0.0, ry, gradient.center.y, 0.0, 0.0, 1.0);
-            let shader = shaders::radial_gradient((SkPoint::new(0.0, 0.0), 1.0), &spec, Some(&matrix))?;
+            let shader = match gradient.repeat {
+                Some((first, last)) => {
+                    // Concentric circles at the first and last stops. A circle's radius cannot be negative, so
+                    // the span moves up by whole periods: the pattern repeats, so the colors are the same.
+                    let period = last - first;
+                    let shift = (-first / period).ceil().max(0.0) * period;
+                    shaders::two_point_conical_gradient(
+                        (SkPoint::new(0.0, 0.0), first + shift),
+                        (SkPoint::new(0.0, 0.0), last + shift),
+                        &spec,
+                        Some(&matrix),
+                    )?
+                }
+                None => shaders::radial_gradient((SkPoint::new(0.0, 0.0), 1.0), &spec, Some(&matrix))?,
+            };
             paint.set_shader(shader);
         }
         Fill::Conic(gradient) => {
-            let (colors, positions) = gradient_colors(&gradient.stops);
+            let (colors, positions) = gradient_colors(&gradient.stops, gradient.repeat);
             let spec = Gradient::new(
-                GradientColors::new(&colors, Some(&positions), TileMode::Clamp, None),
+                GradientColors::new(&colors, Some(&positions), tile_mode(gradient.repeat), None),
                 Interpolation::default(),
             );
             // Sweep angles are degrees clockwise from 3 o'clock; CSS is radians from 12 o'clock.
             let start = (gradient.start_angle - FRAC_PI_2).to_degrees();
-            let shader = shaders::sweep_gradient(sk_point(gradient.center), (start, start + 360.0), &spec, None)?;
+            // Skia's sweep has its own seam at 3 o'clock and clamps beyond its angles there. So the sweep runs
+            // from 0 degrees, and a rotation about the center turns that to `from` plus the first stop.
+            let (first, last) = gradient.repeat.unwrap_or((0.0, 1.0));
+            let (s, c) = (start + first * 360.0).to_radians().sin_cos();
+            let (cx, cy) = (gradient.center.x, gradient.center.y);
+            let rotation = SkMatrix::new_all(c, -s, cx - c * cx + s * cy, s, c, cy - s * cx - c * cy, 0.0, 0.0, 1.0);
+            let sweep = (0.0, (last - first) * 360.0);
+            let shader = shaders::sweep_gradient(sk_point(gradient.center), sweep, &spec, Some(&rotation))?;
             paint.set_shader(shader);
         }
     }
@@ -676,9 +730,16 @@ fn last_stop(stops: &[scene::GradientStop]) -> Option<scene::Rgba> {
     stops.last().map(|stop| stop.color)
 }
 
-fn gradient_colors(stops: &[scene::GradientStop]) -> (Vec<Color4f>, Vec<f32>) {
+fn gradient_colors(stops: &[scene::GradientStop], repeat: Option<(f32, f32)>) -> (Vec<Color4f>, Vec<f32>) {
     let mut colors: Vec<Color4f> = stops.iter().map(|stop| Color4f::from(rgba_color(stop.color))).collect();
-    let mut positions: Vec<f32> = stops.iter().map(|stop| stop.offset.clamp(0.0, 1.0)).collect();
+    let mut positions: Vec<f32> = stops
+        .iter()
+        .map(|stop| match repeat {
+            // The span between the end stops becomes the unit range that the tile mode repeats.
+            Some((first, last)) => ((stop.offset - first) / (last - first)).clamp(0.0, 1.0),
+            None => stop.offset.clamp(0.0, 1.0),
+        })
+        .collect();
     if colors.is_empty() {
         colors.push(Color4f::from(Color::TRANSPARENT));
         positions.push(0.0);
@@ -693,6 +754,102 @@ fn gradient_colors(stops: &[scene::GradientStop]) -> (Vec<Color4f>, Vec<f32>) {
         }
     }
     (colors, positions)
+}
+
+fn tile_mode(repeat: Option<(f32, f32)>) -> TileMode {
+    if repeat.is_some() { TileMode::Repeat } else { TileMode::Clamp }
+}
+
+/// The point `t` of the way from `from` to `to`.
+fn along(from: scene::Point, to: scene::Point, t: f32) -> scene::Point {
+    scene::Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
+}
+
+/// The image filter that applies `filters` in order, each to the result of the one before; `None`
+/// when they change nothing. Blurs take `tile` at their edges (`None`: transparent, Skia's default).
+fn filter_chain(filters: &[LayerFilter], tile: Option<TileMode>) -> Option<skia_safe::ImageFilter> {
+    let mut image: Option<skia_safe::ImageFilter> = None;
+    for filter in filters {
+        image = match *filter {
+            LayerFilter::Blur { sigma } if sigma > 0.01 => image_filters::blur((sigma, sigma), tile, image, None),
+            LayerFilter::Blur { .. } => image,
+            LayerFilter::DropShadow { offset_x, offset_y, sigma, color } => image_filters::drop_shadow(
+                Vector::new(offset_x, offset_y),
+                (sigma, sigma),
+                Color4f::from(rgba_color(color)),
+                None,
+                image,
+                None,
+            ),
+            LayerFilter::ColorMatrix(matrix) => {
+                image_filters::color_filter(color_filters::matrix_row_major(&matrix, None), image, None)
+            }
+        };
+    }
+    image
+}
+
+/// Opens a layer initialised with the filtered backdrop, composited at `alpha`. The blur takes
+/// clamped edges, so the edges of the backdrop do not darken. Without a filter the layer stays
+/// transparent and changes nothing.
+fn draw_backdrop(canvas: &Canvas, filters: &[LayerFilter], alpha: f32) {
+    let filter = filter_chain(filters, Some(TileMode::Clamp));
+    let mut paint = SkPaint::default();
+    paint.set_alpha_f(alpha.clamp(0.0, 1.0));
+    let mut rec = SaveLayerRec::default().paint(&paint).backdrop_tile_mode(TileMode::Clamp);
+    if let Some(filter) = &filter {
+        rec = rec.backdrop(filter);
+    }
+    canvas.save_layer(&rec);
+}
+
+fn shape_path(shape: &scene::ClipShape) -> skia_safe::Path {
+    let fill_type = if shape.even_odd { PathFillType::EvenOdd } else { PathFillType::Winding };
+    let mut builder = PathBuilder::new_with_fill_type(fill_type);
+    for segment in &shape.segments {
+        match *segment {
+            scene::ClipSegment::Move(p) => {
+                builder.move_to(sk_point(p));
+            }
+            scene::ClipSegment::Line(p) => {
+                builder.line_to(sk_point(p));
+            }
+            scene::ClipSegment::Cubic([a, b, c]) => {
+                builder.cubic_to(sk_point(a), sk_point(b), sk_point(c));
+            }
+            scene::ClipSegment::Close => {
+                builder.close();
+            }
+        }
+    }
+    builder.detach()
+}
+
+fn sk_blend(blend: LayerBlend) -> BlendMode {
+    match blend {
+        LayerBlend::DestinationIn => BlendMode::DstIn,
+        LayerBlend::Css(mode) => match mode {
+            nsh_core::BlendMode::Normal => BlendMode::SrcOver,
+            nsh_core::BlendMode::Multiply => BlendMode::Multiply,
+            nsh_core::BlendMode::Screen => BlendMode::Screen,
+            nsh_core::BlendMode::Overlay => BlendMode::Overlay,
+            nsh_core::BlendMode::Darken => BlendMode::Darken,
+            nsh_core::BlendMode::Lighten => BlendMode::Lighten,
+            nsh_core::BlendMode::ColorDodge => BlendMode::ColorDodge,
+            nsh_core::BlendMode::ColorBurn => BlendMode::ColorBurn,
+            nsh_core::BlendMode::HardLight => BlendMode::HardLight,
+            nsh_core::BlendMode::SoftLight => BlendMode::SoftLight,
+            nsh_core::BlendMode::Difference => BlendMode::Difference,
+            nsh_core::BlendMode::Exclusion => BlendMode::Exclusion,
+            nsh_core::BlendMode::Hue => BlendMode::Hue,
+            nsh_core::BlendMode::Saturation => BlendMode::Saturation,
+            nsh_core::BlendMode::Color => BlendMode::Color,
+            nsh_core::BlendMode::Luminosity => BlendMode::Luminosity,
+            nsh_core::BlendMode::PlusLighter => BlendMode::Plus,
+            // Linear burn has no Skia blend mode; the scene draws it as normal and counts it.
+            nsh_core::BlendMode::PlusDarker => BlendMode::SrcOver,
+        },
+    }
 }
 
 fn clip_rrect(canvas: &Canvas, rect: SceneRect, radii: scene::Radii) {

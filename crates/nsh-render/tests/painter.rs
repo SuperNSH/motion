@@ -9,8 +9,9 @@ use nsh_render::{Painter, RenderError, SkiaTextEngine, SkiaTextLayout, code};
 use nsh_scene::{
     DisplayItem, DisplayList,
     display::{
-        AxisPosition, BorderStroke, ConicGradient, GradientStop, ImageFit, ImageItem, LinearGradient, Paint, Point,
-        RadialGradient, Radii, Rect, Rgba, Shadow, Size as ListSize, TextItem,
+        AxisPosition, BorderStroke, ClipSegment, ClipShape, ConicGradient, GradientStop, ImageFit, ImageItem,
+        LayerBlend, LayerFilter, LinearGradient, Paint, Point, RadialGradient, Radii, Rect, Rgba, Shadow,
+        Size as ListSize, TextItem,
     },
 };
 use skia_safe::{Color as SkColor, EncodedImageFormat};
@@ -181,6 +182,7 @@ fn sample_list() -> DisplayList {
                 GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)),
                 GradientStop::new(1.0, Rgba::new(0, 0, 255, 255)),
             ],
+            repeat: None,
         }),
     });
     list.push(DisplayItem::BoxShadow(Shadow {
@@ -420,6 +422,7 @@ fn radial_gradient_paints_its_center_and_edge() {
                 GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)),
                 GradientStop::new(1.0, Rgba::new(0, 0, 255, 255)),
             ],
+            repeat: None,
         }),
     });
     let mut frame = vec![0; 400 * 240 * 4];
@@ -447,6 +450,7 @@ fn conic_gradient_paints_a_full_turn() {
                 GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)),
                 GradientStop::new(1.0, Rgba::new(0, 0, 255, 255)),
             ],
+            repeat: None,
         }),
     });
     let mut frame = vec![0; 400 * 240 * 4];
@@ -514,6 +518,7 @@ fn transparent_fills_and_closed_gradients_are_not_skipped() {
             start: Point::new(40.0, 40.0),
             end: Point::new(40.0, 40.0),
             stops: vec![GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)), GradientStop::new(1.0, Rgba::TRANSPARENT)],
+            repeat: None,
         }),
     });
     let mut frame = vec![0; 80 * 80 * 4];
@@ -643,6 +648,7 @@ fn writes_the_gradients_evidence() {
                 GradientStop::new(0.55, Rgba::new(180, 32, 160, 255)),
                 GradientStop::new(1.0, Rgba::new(32, 40, 220, 255)),
             ],
+            repeat: None,
         }),
     });
     list.push(DisplayItem::FillRect {
@@ -657,6 +663,7 @@ fn writes_the_gradients_evidence() {
                 GradientStop::new(0.75, Rgba::new(255, 208, 48, 255)),
                 GradientStop::new(1.0, Rgba::new(255, 64, 64, 255)),
             ],
+            repeat: None,
         }),
     });
     let mut heading = text_item_in("Centered nowrap heading", 28.0, Layout::nowrap(TextAlign::Center), 440.0, 40.0);
@@ -669,4 +676,626 @@ fn writes_the_gradients_evidence() {
     write_png(&path, &frame).unwrap();
     assert!(path.is_file());
     println!("wrote {}", path.display());
+}
+
+fn plain(background: Rgba, size: f32) -> DisplayList {
+    DisplayList::new(ListSize::new(size, size), 1.0, background)
+}
+
+fn solid_rect(x: f32, y: f32, width: f32, height: f32, color: Rgba) -> DisplayItem {
+    DisplayItem::FillRect { rect: Rect::new(x, y, width, height), paint: Paint::solid(color) }
+}
+
+#[test]
+fn a_plain_layer_and_fill_keep_their_hand_computed_pixels() {
+    let mut list = plain(Rgba::BLACK, 100.0);
+    list.push(solid_rect(0.0, 0.0, 50.0, 100.0, Rgba::new(255, 0, 0, 255)));
+    list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
+    list.push(solid_rect(50.0, 0.0, 50.0, 100.0, Rgba::WHITE));
+    list.push(DisplayItem::Restore);
+    let frame = paint_any(&list);
+    assert_eq!(pixel_at(&frame, 100, 10, 10), [255, 0, 0, 255], "red fill");
+    assert_near(pixel_at(&frame, 100, 75, 10), [128, 128, 128, 255], 2);
+}
+
+#[test]
+fn a_color_matrix_filter_inverts_the_layer() {
+    let mut list = plain(Rgba::BLACK, 100.0);
+    let invert = nsh_core::Filter::Invert(1.0).color_matrix().expect("a color matrix");
+    list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::ColorMatrix(invert)] });
+    list.push(solid_rect(0.0, 0.0, 50.0, 50.0, Rgba::new(255, 0, 0, 255)));
+    list.push(DisplayItem::Restore);
+    let frame = paint_any(&list);
+    assert_near(pixel_at(&frame, 100, 10, 10), [0, 255, 255, 255], 2);
+}
+
+#[test]
+fn a_drop_shadow_is_a_blurred_copy_offset_under_the_content() {
+    let mut list = plain(Rgba::WHITE, 100.0);
+    let shadow = LayerFilter::DropShadow { offset_x: 10.0, offset_y: 0.0, sigma: 0.5, color: Rgba::BLACK };
+    list.push(DisplayItem::SaveLayerFilter { filters: vec![shadow] });
+    list.push(solid_rect(20.0, 20.0, 10.0, 10.0, Rgba::new(255, 0, 0, 255)));
+    list.push(DisplayItem::Restore);
+    let frame = paint_any(&list);
+    assert_eq!(pixel_at(&frame, 100, 25, 25), [255, 0, 0, 255], "the content");
+    assert_near(pixel_at(&frame, 100, 35, 25), [0, 0, 0, 255], 2);
+    assert_near(pixel_at(&frame, 100, 45, 25), [255, 255, 255, 255], 2);
+}
+
+#[test]
+fn multiply_darkens_what_is_behind_and_honors_the_opacity() {
+    let mut list = plain(Rgba::BLACK, 100.0);
+    list.push(solid_rect(0.0, 0.0, 100.0, 100.0, Rgba::new(255, 0, 0, 255)));
+    list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::Css(nsh_core::BlendMode::Multiply) });
+    list.push(solid_rect(0.0, 0.0, 50.0, 100.0, Rgba::new(0, 0, 255, 255)));
+    list.push(DisplayItem::Restore);
+    list.push(DisplayItem::SaveLayerBlend { alpha: 0.5, blend: LayerBlend::Css(nsh_core::BlendMode::Multiply) });
+    list.push(solid_rect(50.0, 0.0, 50.0, 100.0, Rgba::new(0, 0, 255, 255)));
+    list.push(DisplayItem::Restore);
+    let frame = paint_any(&list);
+    assert_eq!(pixel_at(&frame, 100, 10, 10), [0, 0, 0, 255], "red times blue");
+    assert_near(pixel_at(&frame, 100, 90, 10), [128, 0, 0, 255], 3);
+}
+
+#[test]
+fn a_clip_path_with_even_odd_leaves_the_inner_square_out() {
+    let square = |a: f32, b: f32| {
+        vec![
+            ClipSegment::Move(Point::new(a, a)),
+            ClipSegment::Line(Point::new(b, a)),
+            ClipSegment::Line(Point::new(b, b)),
+            ClipSegment::Line(Point::new(a, b)),
+            ClipSegment::Close,
+        ]
+    };
+    let mut segments = square(10.0, 90.0);
+    segments.extend(square(30.0, 70.0));
+    let shape = ClipShape { segments, even_odd: true, anti_alias: false };
+    let mut list = plain(Rgba::BLACK, 100.0);
+    list.push(DisplayItem::Save);
+    list.push(DisplayItem::ClipPath { shape });
+    list.push(solid_rect(0.0, 0.0, 100.0, 100.0, Rgba::new(0, 255, 0, 255)));
+    list.push(DisplayItem::Restore);
+    let frame = paint_any(&list);
+    assert_eq!(pixel_at(&frame, 100, 20, 20), [0, 255, 0, 255], "inside the outer square");
+    assert_eq!(pixel_at(&frame, 100, 50, 50), [0, 0, 0, 255], "the even-odd hole");
+    assert_eq!(pixel_at(&frame, 100, 5, 5), [0, 0, 0, 255], "outside the clip");
+}
+
+#[test]
+fn a_mask_keeps_the_content_where_the_gradient_is_opaque() {
+    let mut list = plain(Rgba::WHITE, 100.0);
+    list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::Css(nsh_core::BlendMode::Normal) });
+    list.push(solid_rect(0.0, 0.0, 100.0, 100.0, Rgba::new(255, 0, 0, 255)));
+    list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::DestinationIn });
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        paint: Paint::Linear(LinearGradient {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(100.0, 0.0),
+            stops: vec![GradientStop::new(0.0, Rgba::BLACK), GradientStop::new(1.0, Rgba::TRANSPARENT)],
+            repeat: None,
+        }),
+    });
+    list.push(DisplayItem::Restore);
+    list.push(DisplayItem::Restore);
+    let frame = paint_any(&list);
+    let left = pixel_at(&frame, 100, 2, 50);
+    let right = pixel_at(&frame, 100, 97, 50);
+    assert!(left[1] < 20 && left[2] < 20, "opaque mask keeps the red: {left:?}");
+    assert!(right[1] > 235 && right[2] > 235, "transparent mask shows the white behind: {right:?}");
+}
+
+#[test]
+fn two_overlapping_half_masks_add_source_over_to_three_quarters() {
+    // Two 50% black masks over white content: 1 - 0.5 * 0.5 = 0.75 of the white shows, 191 of 255.
+    let mut list = plain(Rgba::BLACK, 100.0);
+    list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::Css(nsh_core::BlendMode::Normal) });
+    list.push(solid_rect(0.0, 0.0, 100.0, 100.0, Rgba::WHITE));
+    list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::DestinationIn });
+    let half = Rgba::new(0, 0, 0, 128);
+    list.push(solid_rect(0.0, 0.0, 100.0, 100.0, half));
+    list.push(solid_rect(0.0, 0.0, 100.0, 100.0, half));
+    list.push(DisplayItem::Restore);
+    list.push(DisplayItem::Restore);
+    let frame = paint_any(&list);
+    assert_near(pixel_at(&frame, 100, 50, 50), [191, 191, 191, 255], 2);
+}
+
+#[test]
+fn a_backdrop_filter_blurs_what_is_behind_with_clamped_edges() {
+    let mut list = plain(Rgba::BLACK, 100.0);
+    list.push(solid_rect(0.0, 0.0, 50.0, 100.0, Rgba::new(255, 0, 0, 255)));
+    list.push(solid_rect(50.0, 0.0, 50.0, 100.0, Rgba::new(0, 0, 255, 255)));
+    list.push(DisplayItem::Save);
+    list.push(DisplayItem::ClipRect(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    list.push(DisplayItem::BackdropFilter { filters: vec![LayerFilter::Blur { sigma: 4.0 }], alpha: 1.0 });
+    list.push(DisplayItem::Restore);
+    list.push(DisplayItem::Restore);
+    let frame = paint_any(&list);
+    let edge = pixel_at(&frame, 100, 0, 50);
+    assert!(edge[0] >= 250 && edge[2] < 5, "the clamped edge keeps its red: {edge:?}");
+    let seam = pixel_at(&frame, 100, 49, 50);
+    assert!(seam[0] > 60 && seam[0] < 200 && seam[2] > 60 && seam[2] < 200, "the seam is blended: {seam:?}");
+    assert!(pixel_at(&frame, 100, 10, 50)[0] >= 250, "far from the seam stays red");
+}
+
+/// A red | blue seam with a backdrop blur at `alpha` on its right half, in a `Save`/`Restore` clip.
+fn seam_backdrop(alpha: f32, masked: bool) -> Vec<u8> {
+    let mut list = plain(Rgba::BLACK, 100.0);
+    list.push(solid_rect(0.0, 0.0, 50.0, 100.0, Rgba::new(255, 0, 0, 255)));
+    list.push(solid_rect(50.0, 0.0, 50.0, 100.0, Rgba::new(0, 0, 255, 255)));
+    list.push(DisplayItem::Save);
+    list.push(DisplayItem::ClipRect(Rect::new(0.0, 0.0, 100.0, 100.0)));
+    list.push(DisplayItem::BackdropFilter { filters: vec![LayerFilter::Blur { sigma: 4.0 }], alpha });
+    if masked {
+        let stops = vec![
+            GradientStop::new(0.0, Rgba::BLACK),
+            GradientStop::new(0.5, Rgba::BLACK),
+            GradientStop::new(0.5, Rgba::TRANSPARENT),
+            GradientStop::new(1.0, Rgba::TRANSPARENT),
+        ];
+        list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::DestinationIn });
+        list.push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            paint: Paint::Linear(LinearGradient {
+                start: Point::new(0.0, 0.0),
+                end: Point::new(100.0, 0.0),
+                stops,
+                repeat: None,
+            }),
+        });
+        list.push(DisplayItem::Restore);
+    }
+    list.push(DisplayItem::Restore);
+    list.push(DisplayItem::Restore);
+    paint_any(&list)
+}
+
+#[test]
+fn a_backdrop_filter_at_half_opacity_is_halfway_between_filtered_and_plain() {
+    let plain_seam = seam_backdrop(0.0, false);
+    let blurred = seam_backdrop(1.0, false);
+    let half = seam_backdrop(0.5, false);
+    assert_eq!(pixel_at(&plain_seam, 100, 49, 50), [255, 0, 0, 255], "alpha 0 is the unfiltered backdrop");
+    let (p, b, h) = (pixel_at(&plain_seam, 100, 49, 50), pixel_at(&blurred, 100, 49, 50), pixel_at(&half, 100, 49, 50));
+    for channel in 0..3 {
+        let halfway = (i32::from(p[channel]) + i32::from(b[channel])) / 2;
+        assert!(
+            (i32::from(h[channel]) - halfway).abs() <= 3,
+            "channel {channel}: {h:?} is not halfway between {p:?} and {b:?}"
+        );
+    }
+}
+
+#[test]
+fn a_masked_backdrop_is_unfiltered_where_the_mask_is_transparent() {
+    let frame = seam_backdrop(1.0, true);
+    assert_eq!(pixel_at(&frame, 100, 50, 50), [0, 0, 255, 255], "transparent mask: the plain blue backdrop");
+    let seam = pixel_at(&frame, 100, 49, 50);
+    assert!(seam[0] > 60 && seam[0] < 200 && seam[2] > 60 && seam[2] < 200, "opaque mask: blurred: {seam:?}");
+}
+
+#[test]
+fn a_repeating_linear_gradient_repeats_its_span() {
+    let stops =
+        vec![GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)), GradientStop::new(0.25, Rgba::new(0, 0, 255, 255))];
+    let gradient = |repeat| {
+        let mut list = plain(Rgba::BLACK, 100.0);
+        list.push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+            paint: Paint::Linear(LinearGradient {
+                start: Point::new(0.0, 0.0),
+                end: Point::new(100.0, 0.0),
+                stops: stops.clone(),
+                repeat,
+            }),
+        });
+        paint_any(&list)
+    };
+    let repeating = gradient(Some((0.0, 0.25)));
+    assert_near(pixel_at(&repeating, 100, 35, 50), pixel_at(&repeating, 100, 10, 50), 3);
+    assert!(pixel_at(&gradient(None), 100, 35, 50)[2] > 240, "without repeat the last stop holds");
+}
+
+#[test]
+fn a_repeating_radial_gradient_repeats_its_span_from_the_first_stop() {
+    let mut list = plain(Rgba::BLACK, 200.0);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+        paint: Paint::Radial(RadialGradient {
+            center: Point::new(100.0, 100.0),
+            radius_x: 100.0,
+            radius_y: 100.0,
+            stops: vec![
+                GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)),
+                GradientStop::new(0.5, Rgba::new(0, 0, 255, 255)),
+            ],
+            repeat: Some((0.0, 0.5)),
+        }),
+    });
+    // 75.5 px from the center is 0.755 of the radius: 0.51 of the second period.
+    let p = pixel_at(&paint_any(&list), 200, 175, 99);
+    assert!(p[0] > 100 && p[0] < 155 && p[2] > 100 && p[2] < 155, "mid-period color {p:?}");
+}
+
+#[test]
+fn a_repeating_conic_gradient_repeats_its_span_from_the_top() {
+    let mut list = plain(Rgba::BLACK, 200.0);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+        paint: Paint::Conic(ConicGradient {
+            center: Point::new(100.0, 100.0),
+            start_angle: 0.0,
+            stops: vec![
+                GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)),
+                GradientStop::new(0.25, Rgba::new(0, 0, 255, 255)),
+            ],
+            repeat: Some((0.0, 0.25)),
+        }),
+    });
+    // 135 degrees clockwise from the top is 0.375 of a turn: 0.5 of the second quarter-turn period.
+    let p = pixel_at(&paint_any(&list), 200, 135, 135);
+    assert!(p[0] > 100 && p[0] < 155 && p[2] > 100 && p[2] < 155, "mid-period color {p:?}");
+}
+
+#[test]
+fn an_outline_band_sits_beyond_the_box_with_a_gap() {
+    // A 40 × 40 box at (20, 20) with a 4 px outline 2 px out: the band is x 14..18.
+    let mut list = plain(Rgba::BLACK, 100.0);
+    list.push(solid_rect(20.0, 20.0, 40.0, 40.0, Rgba::WHITE));
+    list.push(DisplayItem::StrokeRRect {
+        rect: Rect::new(14.0, 14.0, 52.0, 52.0),
+        radii: Radii::default(),
+        stroke: BorderStroke::uniform(4.0, Rgba::new(0, 255, 0, 255)),
+    });
+    let frame = paint_any(&list);
+    assert_eq!(pixel_at(&frame, 100, 25, 30), [255, 255, 255, 255], "the box");
+    assert_eq!(pixel_at(&frame, 100, 15, 30), [0, 255, 0, 255], "the outline band");
+    assert_eq!(pixel_at(&frame, 100, 19, 30), [0, 0, 0, 255], "the gap between box and outline");
+    assert_eq!(pixel_at(&frame, 100, 12, 30), [0, 0, 0, 255], "outside the band");
+}
+
+fn continuous_or_circular(continuous: bool) -> ClipShape {
+    use nsh_core::geometry::{Bounds, Corners, Point as CorePoint, Points, Size as CoreSize};
+    use nsh_core::shape::{Segment, rounded_rect};
+    let corner = CoreSize::new(Points(20.0), Points(20.0));
+    let rect = Bounds::new(CorePoint::new(Points(0.0), Points(0.0)), CoreSize::new(Points(100.0), Points(100.0)));
+    let corners = Corners { top_left: corner, top_right: corner, bottom_right: corner, bottom_left: corner };
+    let mut segments = Vec::new();
+    rounded_rect(rect, corners, continuous, false, &mut |segment| {
+        let p = |q: CorePoint<Points>| Point::new(q.x.0, q.y.0);
+        segments.push(match segment {
+            Segment::Move(a) => ClipSegment::Move(p(a)),
+            Segment::Line(a) => ClipSegment::Line(p(a)),
+            Segment::Cubic([a, b, c]) => ClipSegment::Cubic([p(a), p(b), p(c)]),
+            Segment::Close => ClipSegment::Close,
+        });
+    });
+    ClipShape { segments, even_odd: false, anti_alias: true }
+}
+
+#[test]
+fn continuous_corners_start_their_straight_edge_further_from_the_corner() {
+    // Apple's corner leaves the straight edge at 1.6 radii instead of 1, so it cuts a little more off.
+    let covered = |continuous: bool| {
+        let mut list = plain(Rgba::BLACK, 100.0);
+        list.push(DisplayItem::FillPath {
+            shape: continuous_or_circular(continuous),
+            paint: Paint::solid(Rgba::WHITE),
+        });
+        let frame = paint_any(&list);
+        (0..32u32)
+            .flat_map(|y| (0..32u32).map(move |x| (x, y)))
+            .map(|(x, y)| u32::from(pixel_at(&frame, 100, x, y)[0]))
+            .sum::<u32>()
+    };
+    let (continuous, circular) = (covered(true), covered(false));
+    assert!(continuous < circular, "continuous {continuous} covers less of the corner than circular {circular}");
+}
+
+#[test]
+fn a_conic_repeat_restarts_at_twelve_oclock_not_three() {
+    // Span 0.6 turn: red 0-0.3, blue 0.3-0.6. Skia's own seam is at 3 o'clock, which would restart
+    // the pattern there; CSS restarts it at 12 o'clock.
+    let mut list = plain(Rgba::BLACK, 200.0);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+        paint: Paint::Conic(ConicGradient {
+            center: Point::new(100.0, 100.0),
+            start_angle: 0.0,
+            stops: vec![
+                GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)),
+                GradientStop::new(0.3, Rgba::new(255, 0, 0, 255)),
+                GradientStop::new(0.3, Rgba::new(0, 0, 255, 255)),
+                GradientStop::new(0.6, Rgba::new(0, 0, 255, 255)),
+            ],
+            repeat: Some((0.0, 0.6)),
+        }),
+    });
+    let frame = paint_any(&list);
+    // One degree clockwise of 12 o'clock is 1/216 of the span: red.
+    let after = pixel_at(&frame, 200, 101, 20);
+    assert!(after[0] > 200 && after[2] < 60, "1 degree clockwise of 12 is red: {after:?}");
+    // One degree counter-clockwise is 359 degrees, 0.997 of a turn. 0.997 mod 0.6 is 0.397 of a turn,
+    // which is 0.66 of the span: blue.
+    let before = pixel_at(&frame, 200, 98, 20);
+    assert!(before[2] > 200 && before[0] < 60, "1 degree counter-clockwise of 12 is blue: {before:?}");
+}
+
+#[test]
+fn a_conic_without_repeat_blends_between_twelve_and_three_oclock() {
+    let mut list = plain(Rgba::BLACK, 200.0);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+        paint: Paint::Conic(ConicGradient {
+            center: Point::new(100.0, 100.0),
+            start_angle: 0.0,
+            stops: vec![
+                GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)),
+                GradientStop::new(0.25, Rgba::new(0, 0, 255, 255)),
+            ],
+            repeat: None,
+        }),
+    });
+    // 45 degrees clockwise of 12 o'clock is 0.125 turn: halfway from red to blue.
+    let p = pixel_at(&paint_any(&list), 200, 156, 43);
+    assert!(p[0] > 110 && p[0] < 145 && p[2] > 110 && p[2] < 145, "halfway at 1:30: {p:?}");
+}
+
+#[test]
+fn a_radial_repeat_with_a_negative_first_stop_draws_its_periods() {
+    // Stops at -0.1 (red) and 0.1 (blue) of the radius: the span 0.2 repeats. The circles' radii are
+    // shifted up by whole periods so none is negative; at 0.755 of the radius the span is 0.275 in.
+    let mut list = plain(Rgba::BLACK, 200.0);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+        paint: Paint::Radial(RadialGradient {
+            center: Point::new(100.0, 100.0),
+            radius_x: 100.0,
+            radius_y: 100.0,
+            stops: vec![
+                GradientStop::new(-0.1, Rgba::new(255, 0, 0, 255)),
+                GradientStop::new(0.1, Rgba::new(0, 0, 255, 255)),
+            ],
+            repeat: Some((-0.1, 0.1)),
+        }),
+    });
+    let p = pixel_at(&paint_any(&list), 200, 175, 99);
+    assert!(p[0] > 165 && p[0] < 205 && p[2] > 55 && p[2] < 85, "period position 0.275: {p:?}");
+}
+
+fn rect_shape(x0: f32, y0: f32, x1: f32, y1: f32) -> ClipShape {
+    ClipShape {
+        segments: vec![
+            ClipSegment::Move(Point::new(x0, y0)),
+            ClipSegment::Line(Point::new(x1, y0)),
+            ClipSegment::Line(Point::new(x1, y1)),
+            ClipSegment::Line(Point::new(x0, y1)),
+            ClipSegment::Close,
+        ],
+        even_odd: false,
+        anti_alias: true,
+    }
+}
+
+/// A white 100 × 100 box on black, blurred by 8 px, inside a clip inset `inset` px from its edges.
+fn clipped_blur(inset: f32) -> Vec<u8> {
+    let mut list = plain(Rgba::BLACK, 200.0);
+    list.push(DisplayItem::Save);
+    list.push(DisplayItem::ClipPath { shape: rect_shape(50.0 + inset, 50.0 + inset, 150.0 - inset, 150.0 - inset) });
+    list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 8.0 }] });
+    list.push(solid_rect(50.0, 50.0, 100.0, 100.0, Rgba::WHITE));
+    list.push(DisplayItem::Restore);
+    list.push(DisplayItem::Restore);
+    paint_any(&list)
+}
+
+#[test]
+fn a_clip_inset_zero_cuts_a_blurred_box_at_its_edge() {
+    let frame = clipped_blur(0.0);
+    let inside = pixel_at(&frame, 200, 51, 100)[0];
+    assert!(inside > 100 && inside < 155, "1 px inside the edge is about half of the blurred edge: {inside}");
+    assert_eq!(pixel_at(&frame, 200, 48, 100), [0, 0, 0, 255], "2 px outside is the background");
+}
+
+#[test]
+fn a_clip_inset_twenty_cuts_a_blurred_box_inside_its_edge() {
+    let frame = clipped_blur(20.0);
+    let inside = pixel_at(&frame, 200, 72, 100);
+    assert!(inside[0] > 235, "2 px inside the clip is still the box: {inside:?}");
+    assert_eq!(pixel_at(&frame, 200, 68, 100), [0, 0, 0, 255], "2 px outside the clip is the background");
+}
+
+#[test]
+fn a_flipped_view_is_skipped_with_its_subtree() {
+    use nsh_core::geometry::px;
+    use nsh_core::{Color, MountBatch, MountItem, ROOT_ID, Transform, TransformKind, ViewKind, ViewStyle};
+    use nsh_scene::Scene;
+    let paint_flipped = |angle: f32| {
+        let mut transform = Transform::IDENTITY;
+        transform.push(TransformKind::RotateY, angle);
+        let mut scene = Scene::new(nsh_core::geometry::Size::new(px(100.0), px(100.0)), 1.0);
+        scene.apply(&MountBatch {
+            items: vec![
+                MountItem::Create { id: 2, kind: ViewKind::View },
+                MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+                MountItem::Frame {
+                    id: 2,
+                    frame: nsh_core::geometry::Bounds::new(
+                        nsh_core::geometry::Point::new(px(0.0), px(0.0)),
+                        nsh_core::geometry::Size::new(px(100.0), px(100.0)),
+                    ),
+                },
+                MountItem::ViewStyle {
+                    id: 2,
+                    style: Box::new(ViewStyle {
+                        transform,
+                        backface_hidden: true,
+                        background_color: Color::rgba(255, 0, 0, 255),
+                        ..Default::default()
+                    }),
+                },
+            ],
+        });
+        paint_any(&scene.display_list())
+    };
+    assert_eq!(pixel_at(&paint_flipped(0.0), 100, 50, 50), [255, 0, 0, 255], "front face");
+    assert_eq!(pixel_at(&paint_flipped(180.0), 100, 50, 50), [0, 0, 0, 255], "back face is skipped");
+}
+
+fn frame_bounds(x: f32, y: f32, width: f32, height: f32) -> nsh_core::geometry::Bounds<Points> {
+    use nsh_core::geometry::{Bounds, Point as CorePoint, Size as CoreSize};
+    Bounds::new(CorePoint::new(px(x), px(y)), CoreSize::new(px(width), px(height)))
+}
+
+/// A 100 × 100 scene with a view (its effects picked by the bits of `bits`, as in the scene tests) and
+/// a child.
+fn effects_scene(bits: u32) -> DisplayList {
+    use nsh_core::geometry::deg;
+    use nsh_core::{
+        BlendMode, ClipInset, ColorStop, Effects, Filter, Gradient, GradientKind, MountBatch, MountItem, Outline,
+        ROOT_ID, ViewKind, ViewStyle,
+    };
+    let on = |bit: u32| bits & (1 << bit) != 0;
+    let mask = Gradient {
+        kind: GradientKind::Linear { angle: deg(90.0) },
+        stops: vec![
+            ColorStop { color: Color::rgba(0, 0, 0, 255), position: None },
+            ColorStop { color: Color::rgba(0, 0, 0, 0), position: None },
+        ],
+        repeating: false,
+    };
+    let mut effects = Effects::default();
+    if on(2) {
+        effects.filters = vec![
+            Filter::Blur(px(2.0)),
+            Filter::DropShadow { offset_x: px(2.0), offset_y: px(2.0), blur: px(4.0), color: Color::BLACK },
+        ];
+    }
+    if on(3) {
+        effects.backdrop_filters = vec![Filter::Blur(px(3.0))];
+    }
+    if on(4) {
+        effects.mask_images = vec![mask.clone(), mask];
+    }
+    if on(5) {
+        let mut clip = ClipInset::new();
+        clip.offsets.top = px(2.0);
+        effects.clip_path = Some(clip);
+    }
+    if on(9) {
+        effects.box_shadows = vec![nsh_core::BoxShadow {
+            offset_x: px(2.0),
+            offset_y: px(3.0),
+            blur: px(4.0),
+            spread: px(0.0),
+            color: Color::BLACK,
+            inset: false,
+        }];
+    }
+    let style = ViewStyle {
+        background_color: Color::rgba(255, 0, 0, 255),
+        opacity: if on(0) { 0.5 } else { 1.0 },
+        blend_mode: if on(1) { BlendMode::Multiply } else { BlendMode::Normal },
+        overflow_hidden: on(6),
+        outline: if on(7) {
+            Outline { width: px(2.0), color: Color::rgba(255, 255, 255, 255), ..Default::default() }
+        } else {
+            Outline::NONE
+        },
+        border_radius: if on(8) { px(6.0) } else { px(0.0) },
+        effects: Some(std::sync::Arc::new(effects)),
+        ..Default::default()
+    };
+    let mut scene = nsh_scene::Scene::new(nsh_core::geometry::Size::new(px(100.0), px(100.0)), 1.0);
+    scene.apply(&MountBatch {
+        items: vec![
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame_bounds(10.0, 10.0, 60.0, 40.0) },
+            MountItem::ViewStyle { id: 2, style: Box::new(style) },
+            MountItem::Create { id: 3, kind: ViewKind::View },
+            MountItem::Insert { parent: 2, child: 3, before: None },
+            MountItem::Frame { id: 3, frame: frame_bounds(5.0, 5.0, 20.0, 10.0) },
+            MountItem::ViewStyle {
+                id: 3,
+                style: Box::new(ViewStyle { background_color: Color::rgba(0, 0, 255, 255), ..Default::default() }),
+            },
+        ],
+    });
+    scene.display_list()
+}
+
+#[test]
+fn a_painter_reused_after_every_effect_paints_like_a_fresh_one() {
+    let busy = effects_scene(0b11_1111_1111);
+    let next = effects_scene(0b00_0000_1000);
+    let mut reused = Painter::new();
+    let mut scratch = vec![0; 100 * 100 * 4];
+    reused.paint(&busy, &mut scratch).expect("paint");
+    let mut second = vec![0; 100 * 100 * 4];
+    reused.paint(&next, &mut second).expect("paint");
+    let mut fresh = vec![0; 100 * 100 * 4];
+    Painter::new().paint(&next, &mut fresh).expect("paint");
+    assert_eq!(second, fresh);
+}
+
+#[test]
+fn a_masked_overflow_clip_cuts_a_box_shadow_outside_the_box() {
+    // The shadow falls 6 px below the box, outside its rounded overflow clip. The mask is transparent
+    // there (and outside the border box), so the shadow must vanish; the masked content stays red
+    // on the left and shows the white page on the right.
+    use nsh_core::{
+        BoxShadow, ColorStop, Effects, Gradient, GradientKind, MountBatch, MountItem, ROOT_ID, ViewKind, ViewStyle,
+    };
+    let mask = Gradient {
+        kind: GradientKind::Linear { angle: nsh_core::geometry::deg(90.0) },
+        stops: vec![
+            ColorStop {
+                color: Color::rgba(0, 0, 0, 255),
+                position: Some(nsh_core::geometry::DefiniteLength::Fraction(nsh_core::geometry::percentage(0.0))),
+            },
+            ColorStop {
+                color: Color::rgba(0, 0, 0, 0),
+                position: Some(nsh_core::geometry::DefiniteLength::Fraction(nsh_core::geometry::percentage(0.5))),
+            },
+        ],
+        repeating: false,
+    };
+    let effects = Effects {
+        mask_images: vec![mask],
+        box_shadows: vec![BoxShadow {
+            offset_x: px(0.0),
+            offset_y: px(6.0),
+            blur: px(0.0),
+            spread: px(0.0),
+            color: Color::rgba(0, 0, 0, 255),
+            inset: false,
+        }],
+        ..Default::default()
+    };
+    let style = ViewStyle {
+        background_color: Color::rgba(255, 0, 0, 255),
+        border_radius: px(8.0),
+        overflow_hidden: true,
+        effects: Some(std::sync::Arc::new(effects)),
+        ..Default::default()
+    };
+    let mut scene = nsh_scene::Scene::new(nsh_core::geometry::Size::new(px(100.0), px(100.0)), 1.0);
+    scene.set_background(Color::rgba(255, 255, 255, 255));
+    scene.apply(&MountBatch {
+        items: vec![
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Frame { id: 2, frame: frame_bounds(10.0, 10.0, 60.0, 40.0) },
+            MountItem::ViewStyle { id: 2, style: Box::new(style) },
+        ],
+    });
+    let list = scene.display_list();
+    let frame = paint_any(&list);
+    let kept = pixel_at(&frame, 100, 20, 30);
+    assert!(kept[0] > 240 && kept[1] < 120 && kept[2] < 120, "the masked content stays mostly red: {kept:?}");
+    assert_eq!(pixel_at(&frame, 100, 60, 30), [255, 255, 255, 255], "transparent mask shows the page");
+    assert_eq!(pixel_at(&frame, 100, 30, 53), [255, 255, 255, 255], "the shadow outside the box is masked");
 }

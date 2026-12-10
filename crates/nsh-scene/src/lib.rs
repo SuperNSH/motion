@@ -14,8 +14,11 @@
 //! - `Frame`: each node's frame, relative to its parent.
 //! - `ViewStyle`: background color, gradient backgrounds, borders (widths, colors, style), corner
 //!   radii, opacity, static transform (about `transformOrigin`), box shadows (outer and inset),
-//!   `blur` filters, `overflow: hidden` (clipping the node's content, not its own background,
-//!   border or shadow), and the animated overrides the `Animator` writes back (opacity,
+//!   `overflow: hidden` (clipping the node's content, not its own background, border or shadow),
+//!   and the effects: `filter` (blur, drop shadow, color matrices), `backdropFilter`, `clipPath`
+//!   (inset), `maskImage` (gradients), `mixBlendMode`, `outline`, repeating gradients,
+//!   `borderCurve: "continuous"` (fills and overflow clips), and `backfaceVisibility: hidden`
+//!   (a view turned past 90 degrees is skipped with its subtree). Also the animated overrides the `Animator` writes back (opacity,
 //!   background, border color, text color, transform slots).
 //! - `ViewStyle::transition` and `ViewStyle::animation`: stepped by a per-node
 //!   [`nsh_core::transition::Live`] in [`Scene::tick`], which takes seconds and gives `Live`
@@ -41,11 +44,17 @@
 //! A style with any of these is counted once in [`SceneStats::unsupported_effects`]; the rest of
 //! the style still applies.
 //!
-//! - Effects: `maskImage`, `clipPath`, `backdropFilter`, filters other than `blur` (drop shadows
-//!   and color matrices), and repeating gradients, which draw as one pass of their stops.
-//! - Style fields: `blend_mode`, `outline`, `elevation`, `continuous_corners`,
-//!   `backface_hidden`, `glass_effect`, `glass_tint_color`, `backdrop_material`,
-//!   `macos_backdrop` and `windows_backdrop`.
+//! - `mixBlendMode: plus-darker`: Skia has no linear burn, so the layer draws as normal.
+//! - `glassEffect`, `glassTintColor`, `backdropMaterial`, `macOsBackdrop` and `windowsBackdrop`:
+//!   operating system materials that do not exist offscreen.
+//!
+//! Not counted and not drawn: `elevation`, Android's material shadow. Windows, Linux, macOS, iOS
+//!   and the web ignore it as well, so the display list does too.
+//! `borderCurve: "continuous"` draws circular corners on borders, box shadows and image clips.
+//!
+//! A view's children blend with what is behind the view unless the view has an opacity, a filter, a
+//! mask or a blend mode of its own: those make a layer that isolates them. A `clipPath` or a transform
+//! makes no layer, so its children blend through it.
 
 pub mod display;
 mod tree;

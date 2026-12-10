@@ -220,5 +220,6 @@ asset exists.
 - No native `<Player>`; `preview` renders and opens an MP4. No hot reload of a running player.
 - Video renders make a cheap engine-only pre-pass over the whole duration to collect `<Audio>`
   clips, because ffmpeg's inputs must be known before it starts.
-- Attachments inside text, `maskImage`, `clipPath`, `backdropFilter` and filters other than `blur`
-  are not painted (nsh-scene counts them). Repeating gradients draw once.
+- Attachments inside text are not painted. Not painted (nsh-scene counts them): glass and native
+  backdrop materials, `mixBlendMode: plus-darker`, and `borderCurve: "continuous"` on borders, box shadows
+  and image clips (circular there).
