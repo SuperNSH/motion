@@ -208,13 +208,14 @@ fn parse_packet_rows(text: &str) -> Vec<(Option<f64>, bool)> {
         .collect()
 }
 
-/// The `best_effort_timestamp_time,key_frame` rows of decoded frames. A frame without a time takes the previous
+/// The `key_frame,best_effort_timestamp_time` rows (ffprobe's order) of decoded frames. A frame without a time takes the previous
 /// frame's time plus one frame.
 fn parse_frame_rows(text: &str, step: f64) -> Vec<(f64, bool)> {
     let mut previous: Option<f64> = None;
     let mut rows = Vec::new();
     for line in text.lines() {
-        let Some((time, key)) = line.split_once(',') else {
+        let mut fields = line.split(',');
+        let (Some(key), Some(time)) = (fields.next(), fields.next()) else {
             continue;
         };
         let time = match time.trim().parse::<f64>().ok().filter(|time| time.is_finite()) {
@@ -805,7 +806,7 @@ mod tests {
 
     #[test]
     fn frames_without_a_time_take_the_frame_before_plus_one_step() {
-        let rows = parse_frame_rows("N/A,1\n0.033333,0\nN/A,0\n", 0.033333);
+        let rows = parse_frame_rows("1,N/A\n0,0.033333\n0,N/A\n", 0.033333);
         assert_eq!(rows[0], (0.0, true));
         assert!((rows[2].0 - 0.066666).abs() < 1e-9, "{rows:?}");
     }
