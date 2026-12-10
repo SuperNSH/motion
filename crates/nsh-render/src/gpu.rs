@@ -222,7 +222,7 @@ impl Gpu {
 
     /// The open device, opening it on the first call. Its failure is kept: the next call says the same.
     fn open(&self) -> Result<&Device, String> {
-        self.device.get_or_init(open_device).as_ref().map_err(Clone::clone)
+        self.device.get_or_init(open_shader_device).as_ref().map_err(Clone::clone)
     }
 
     /// The program's pipeline, compiled once per program.
@@ -302,11 +302,14 @@ pub fn shader_limits(adapter: wgpu::Limits) -> wgpu::Limits {
         .using_resolution(adapter)
 }
 
-/// Opens the first adapter and device there are, in [`backend_order`]. A device an adapter refuses passes to
-/// the next backend, as NSH's renderer does.
-fn open_device() -> Result<Device, String> {
+/// Opens the first device the backends offer, in [`backend_order`], for the adapter `request` asks it on: a
+/// device an adapter refuses passes to the next backend, as NSH's renderer does.
+pub(crate) fn open_device(
+    no_adapter: &str,
+    request: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+) -> Result<(wgpu::Device, wgpu::Queue), String> {
     let order = backend_order();
-    let mut last = NO_ADAPTER.to_owned();
+    let mut last = no_adapter.to_owned();
     let mut opened = None;
     for (i, &backends) in order.iter().enumerate() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -320,29 +323,32 @@ fn open_device() -> Result<Device, String> {
         })) {
             Ok(adapter) => adapter,
             Err(e) => {
-                last = format!("{NO_ADAPTER} ({e})");
+                last = format!("{no_adapter} ({e})");
                 continue;
             }
         };
         if !takes(&adapter.get_info(), i + 1 == order.len()) {
             continue;
         }
-        match pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("nsh-render shaders"),
-            required_limits: shader_limits(adapter.limits()),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        })) {
-            Ok((device, queue)) => {
-                opened = Some((device, queue));
+        match pollster::block_on(adapter.request_device(&request(&adapter))) {
+            Ok(device) => {
+                opened = Some(device);
                 break;
             }
-            Err(e) => last = format!("{NO_ADAPTER} ({e})"),
+            Err(e) => last = format!("{no_adapter} ({e})"),
         }
     }
-    let Some((device, queue)) = opened else {
-        return Err(last);
-    };
+    opened.ok_or(last)
+}
+
+/// The device shader programs draw with.
+fn open_shader_device() -> Result<Device, String> {
+    let (device, queue) = open_device(NO_ADAPTER, |adapter| wgpu::DeviceDescriptor {
+        label: Some("nsh-render shaders"),
+        required_limits: shader_limits(adapter.limits()),
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        ..Default::default()
+    })?;
     let uncaptured = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&uncaptured);
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {

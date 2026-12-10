@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: GPU views. A renderer an app's crate registers (`nsh-gpu`'s `GpuRenderer`, by `registry.gpu_renderer`) draws
+  the box of `gpuView("name", { props })` on the GPU, with props and animated props, its events, and its frame time from the
+  composition clock. Its frames are composited under the view's children and clipped to its radius. `nsh-scene`:
+  `Scene::take_gpu_changes`, `Scene::gpu_views`, `Pixels::premultiplied` (hash version 9). `nsh-render`: `GpuViews`,
+  `ERR_RENDER_GPU_VIEW`.
 - `nsh-motion`: `preview <entry> --exact` serves the composition on 127.0.0.1 and opens a browser page whose frames are
   painted by the render's own engine, scene and painter. It rebuilds on save and keeps the playhead, and its audio is
   muxed by ffmpeg once per version. `--port` and `--no-open` go with it. Scrubbing back in a long composition steps

@@ -39,4 +39,5 @@ toml = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+nsh-gpu = { workspace = true }
 png = { workspace = true }

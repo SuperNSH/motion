@@ -49,6 +49,9 @@
 //!   kept within the content. A sticky cell shifts as its `StickyCell` says. An animated `ScrollTo`
 //!   eases out over 300 ms of the scene's clock, as the core's scroll does. There are no scroll bars.
 //!   [`Scene::take_scroll_events`] reports each offset change to the engine, once.
+//! - `GpuView`, `ComponentProps` and the animated component props: a GPU view with a renderer is drawn under its
+//!   children, as a `DisplayItem::Image` keyed by [`GPU_VIEW_PREFIX`] that the render fills with the frame. Its
+//!   renderer and props go out as [`GpuChange`]s in the order they were applied; [`Scene::gpu_views`] lists the views.
 //! - `LayoutDirection`: the surface's right-to-left flag. A mirrored scroll view places its children
 //!   mirrored.
 //! - Stacks, screens and modals paint as the views they are: the children of a stack paint in order, so
@@ -56,8 +59,8 @@
 //!   `HeaderItem` and `InputAccessory` views are the platform's and are not painted.
 //!
 //! Items naming a node the scene does not know are ignored. Native content a video cannot draw is
-//! ignored and counted in [`SceneStats::ignored`] (by variant name): `Component`, `ComponentProps`,
-//! `NativeProps` and `GpuView`. Items that change nothing in a video are
+//! ignored and counted in [`SceneStats::ignored`] (by variant name): `Component`, `NativeProps`, the props of a
+//! node with no GPU renderer, and a `GpuView` without a source. Items that change nothing in a video are
 //! applied as no-ops and not counted: `TreeOrder`, `TrackStates`, `ProjectStates`, `Overflow`, `Events`,
 //! `Appearance`, `Keymap`, `Refreshing`, `Gestures`, `ViewProps`, `AccessibilityLabel`, `ScreenConfig`,
 //! `ModalConfig`, `NavShader`, `ShaderInput`, `ComponentPropSlots`, and the commands other than
@@ -84,4 +87,4 @@ mod shader;
 mod tree;
 
 pub use display::{DisplayItem, DisplayList};
-pub use tree::{Scene, SceneStats, ScrollEvent};
+pub use tree::{GPU_VIEW_PREFIX, GpuChange, Scene, SceneStats, ScrollEvent};

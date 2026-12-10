@@ -282,6 +282,15 @@ for the whole frame. The programs are the NSH shader language (`fn shade(uv: vec
 Not drawn: `NavShader` (page and dialog transitions), and the `ShaderInput` items the engine sends. See
 [the shader API](docs/api.md#shaders) for the components and an example.
 
+## GPU views
+
+An app's Rust crate can register a renderer written with wgpu (`nsh-gpu`'s `GpuRenderer`), and a composition shows it
+with `gpuView("name", { props: [...] })` from `nsh`. The renderer draws the view's box on the GPU when a prop, the size or
+the scale changed, and on every frame while its `animating()` says so. Props bound to animated values reach it without
+JavaScript. Its frames are read back and composited under the view's children, clipped to its corner radii. A frame's
+time counts from the composition's clock, so the same composition draws the same pixels for any worker count or range.
+A view without a renderer draws nothing, and the render names it as left out.
+
 ## Determinism
 
 The same input produces byte-identical frames for any worker count:
@@ -341,10 +350,12 @@ includes the same three features, so CI downloads Skia instead of building it.
 
 ## Limits (v1)
 
-- Painting is CPU Skia. Shader programs run on the GPU (wgpu) and their frames are read back before the paint returns.
+- Painting is CPU Skia. Shader programs and GPU views run on the GPU (wgpu) and their frames are read back before the paint returns.
 - A composition that uses a shader needs a GPU adapter; without one its render fails with `ERR_RENDER_SHADER` and the
   message `this composition uses a shader, and no GPU adapter was found`. A software adapter (lavapipe, WARP) counts.
   Shader output can differ by a rounding step between GPUs; it does not differ between runs or worker counts.
+- A composition that draws a GPU view needs a GPU adapter too. Without one its render fails with `ERR_RENDER_GPU_VIEW` and
+  the message `this composition draws a GPU view, and no GPU adapter was found`. A renderer that panics fails its render the same way.
 - One engine per render; N painters. The engine is not parallelized.
 - PNG stills/sequences always paint; held-frame dedupe applies to video only.
 - `--crf` has no effect with VideoToolbox (`h264`/`hevc` on macOS), which encodes at a fixed bitrate (12 Mbps
@@ -377,8 +388,8 @@ includes the same three features, so CI downloads Skia instead of building it.
   not applied: the display list does not hash them, so they cannot move the text. Not painted (nsh-scene counts them):
   glass and native backdrop materials, and `borderCurve: "continuous"` on borders, box shadows
   and image clips (circular there).
-- Native content is not painted: `<WebView>`, `<Video>`, registered native components and GPU views. Shaders are
-  painted (see [Shaders](#shaders)). `render` prints one note naming what it left out when a video has any.
+- Native content is not painted: `<WebView>`, `<Video>`, registered native components, and a GPU view without a
+  renderer. Shaders and GPU views with a renderer are painted (see [Shaders](#shaders) and [GPU views](#gpu-views)). `render` prints one note naming what it left out when a video has any.
 - Scroll views paint at their offset, clipped to their box, with no scroll bars or pull-to-refresh spinner.
   An animated `scrollTo` eases out over 300 ms, as NSH's scroll does. Text inputs paint their text, placeholder and bullets
   with no caret or selection.

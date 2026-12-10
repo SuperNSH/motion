@@ -87,7 +87,8 @@ impl VideoFrames {
         };
         if image.opacity <= 0.0 || image.rect.width <= 0.0 || image.rect.height <= 0.0 {
             image.key = Arc::from("nsh-motion-video:unseen");
-            image.pixels = Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]) }));
+            image.pixels =
+                Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]), premultiplied: false }));
             return Ok(());
         }
         let (micros, src) = parse_carrier(&carrier)?;
@@ -107,7 +108,7 @@ impl VideoFrames {
         ));
         let (width, height) = (picture.width(), picture.height());
         image.natural_size = Some(Size::new(width as f32, height as f32));
-        image.pixels = Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()) }));
+        image.pixels = Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()), premultiplied: false }));
         Ok(())
     }
 }

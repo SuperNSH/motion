@@ -10,6 +10,7 @@ pub mod cli;
 pub mod driver;
 pub mod error;
 pub mod exact;
+mod gpu_views;
 pub mod init;
 pub mod preview;
 pub mod render;

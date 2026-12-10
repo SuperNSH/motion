@@ -110,6 +110,17 @@ fails the render with `ERR_RENDER_SHADER`. A machine without a GPU adapter fails
 that holds a shader, checked once per job on the engine thread, with the same code. `Environment::shaders` stays `true`
 on every machine, so `shadersAvailable()` says `true` there too; the render fails instead.
 
+## GPU views
+
+A GPU view is an app's `GpuRenderer` (`nsh-gpu`). `nsh-scene` keeps the source of each view's renderer and queues the
+changes in mount order (`Scene::take_gpu_changes`: `Set`, `Props`, `Number`, `Color`, `Remove`); an animated prop is queued
+when its value changes at a tick. The scene paints a `DisplayItem::Image` keyed `asset:/.nsh-motion-gpu/<id>` under the view's
+children. `crates/nsh-motion/src/gpu_views.rs` runs on the engine thread for every sub-frame, painted or not: it applies the
+changes, draws the due views with `nsh_render::GpuViews` (the frame time is the composition time since the renderer was set),
+reports their events to the engine, and replaces each picture with the frame read back. The frame is premultiplied RGBA8,
+keyed `gpu:<blake3>`, so the display-list hash covers its bytes. The device opens at the first view drawn, and a composition
+without views never opens one.
+
 ## Audio
 
 ffmpeg's inputs are fixed when it starts, so clips must be known before the first frame is encoded. The native

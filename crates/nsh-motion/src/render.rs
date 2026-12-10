@@ -33,6 +33,7 @@ use crate::{
     assets::AssetResolver,
     bundle::{Bundle, CompileOptions, Extensions, compile_with, strip_verbatim},
     driver::CompositionMeta,
+    gpu_views::GpuFrames,
     video::VideoFrames,
 };
 
@@ -506,7 +507,7 @@ struct RunOutcome {
 }
 
 /// The kinds a video can leave out, in the order they are named: native pieces, navigation headers and style
-/// effects it cannot express.
+/// effects it cannot express. A GPU view is drawn when it has a renderer, so only one without counts here.
 const LEFT_OUT: [&str; 6] =
     ["Component", "ComponentProps", "NativeProps", "GpuView", "Navigation header", "unsupported style effects"];
 
@@ -1199,6 +1200,7 @@ pub(crate) struct Stepper {
     gpu_checked: bool,
     preloader: Painter,
     videos: VideoFrames,
+    gpu_views: GpuFrames,
     seen_images: HashSet<Arc<str>>,
     ready: Arc<AtomicBool>,
     meta: CompositionMeta,
@@ -1254,6 +1256,7 @@ impl Stepper {
             gpu_checked: false,
             preloader,
             videos,
+            gpu_views: GpuFrames::new(),
             seen_images: HashSet::new(),
             ready,
             meta,
@@ -1299,6 +1302,7 @@ impl Stepper {
             self.driver.report_finished(finished)?;
             report_scrolls(&mut self.driver, &mut self.scene, output.time)?;
             report_shaders(&mut self.driver, &mut self.scene, &self.gpu, &mut self.gpu_checked)?;
+            self.gpu_views.step(&self.driver, &mut self.scene, output.time)?;
             if !paint {
                 continue;
             }
@@ -1313,6 +1317,7 @@ impl Stepper {
             }
             list.set_fonts(self.fonts.version());
             self.videos.resolve(&mut list)?;
+            self.gpu_views.resolve(&mut list)?;
             if has_new_image(&list, &mut self.seen_images)
                 && let Some(error) = self.preloader.preload(&list).into_iter().next()
             {

@@ -18,7 +18,7 @@ use std::{
 };
 
 use nsh_core::{
-    Color, Edges, MountBatch, Point, Points, Size, TextEngine,
+    Color, Edges, EventKind, EventPayload, JsonValue, MountBatch, Point, Points, Size, TextEngine,
     animation::{Animator, Finished},
     platform::{ColorScheme, Locale, TimeZone},
     time::Clock,
@@ -427,6 +427,11 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// Reports that a shader's first frame is ready: the app's `onReady` runs before the next frame.
     pub fn report_shader_ready(&self, id: u32, source_revision: u64) {
         self.control.shader_first_frame(id, source_revision);
+    }
+
+    /// Reports a GPU view's event: its `on<Name>` handler runs before the next sub-frame.
+    pub fn report_gpu_event(&self, id: u32, name: Arc<str>, data: JsonValue) {
+        self.control.dispatch_event(id, EventKind::NativeEvent, EventPayload::Native { name, data });
     }
 
     /// Reports animation finishes from a caller-owned Animator, for drivers
