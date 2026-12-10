@@ -1917,3 +1917,55 @@ fn a_variable_font_is_not_emboldened_past_the_weight_where_skia_fakes_bold() {
     assert!((at - below).abs() <= 0.05 * below, "weight 590 has {below} of ink, 600 has {at}");
     assert!(heaviest > 1.1 * at, "weight 600 has {at} of ink, 900 has {heaviest}");
 }
+
+/// One list with Custom text and Inter Bold text, so a painter must draw both registered and bundled faces.
+fn shared_font_list(engine: &SkiaTextEngine) -> DisplayList {
+    let mut list = DisplayList::new(ListSize::new(320.0, 160.0), 1.0, Rgba::BLACK);
+    list.set_fonts(1);
+    for (family, weight, y) in [(Some("custom"), 400, 10.0), (Some("Inter"), 700, 80.0)] {
+        let mut text = text_list(engine, 1, family, weight, false);
+        let DisplayItem::Text(item) = &mut text.items_mut()[0] else { unreachable!("text_list pushes text") };
+        item.origin = Point::new(10.0, y);
+        list.push(text.items()[0].clone());
+    }
+    list
+}
+
+/// Paints `list` into a 320x160 frame, as the tests of shared fonts do.
+fn paint_shared(painter: &mut Painter, list: &DisplayList) -> Vec<u8> {
+    let mut frame = vec![0; 320 * 160 * 4];
+    painter.paint(list, &mut frame).expect("paint");
+    frame
+}
+
+#[test]
+fn painters_on_many_threads_draw_shared_fonts_identically() {
+    let registry = Arc::new(FontRegistry::new(false));
+    registry.register(CUSTOM_FONT).expect("a font");
+    let engine = SkiaTextEngine::with_fonts(registry.clone());
+    let list = shared_font_list(&engine);
+    let mut painter = Painter::new();
+    painter.set_font_registry(registry.clone());
+    let expected = paint_shared(&mut painter, &list);
+    assert!(expected.chunks(4).any(|pixel| pixel[0] > 200), "the text is painted");
+    assert!(expected.chunks(4).any(|pixel| pixel != &expected[..4]), "the picture is not one flat colour");
+
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (registry, barrier, list) = (registry.clone(), &barrier, list.clone());
+                scope.spawn(move || {
+                    // Painter is not Send: each thread makes its own, then they all paint at once.
+                    let mut painter = Painter::new();
+                    painter.set_font_registry(registry);
+                    barrier.wait();
+                    paint_shared(&mut painter, &list)
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(handle.join().expect("painter thread") == expected, "a thread drew the fonts differently");
+        }
+    });
+}

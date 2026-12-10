@@ -246,8 +246,8 @@ fn push_unique(families: &mut Vec<Arc<str>>, family: &Arc<str>) {
     }
 }
 
-/// Parsing asks the system font daemon, so the faces are parsed once per process. A parsed typeface is
-/// immutable and thread-safe, so every painter shares these.
+/// The bundled faces, parsed once per process: making the font manager that parses them is slow.
+/// Typefaces are thread-safe, so every painter shares these.
 fn bundled_faces() -> Vec<Typeface> {
     static FACES: std::sync::OnceLock<Vec<Typeface>> = std::sync::OnceLock::new();
     FACES
@@ -310,5 +310,22 @@ mod tests {
         first.sync(&registry, 1);
         second.sync(&registry, 1);
         assert_eq!(first.faces[0].1.unique_id(), second.faces[0].1.unique_id());
+    }
+
+    #[test]
+    fn a_font_set_taken_back_to_an_earlier_version_keeps_its_system_fonts() {
+        let registry = FontRegistry::new(true);
+        registry
+            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .expect("Custom is a font");
+        let mut set = FontSet::new(true);
+        set.sync(&registry, 1);
+        set.sync(&registry, 0);
+        assert!(set.faces.is_empty());
+        assert!(set.registered.is_empty());
+        assert!(set.installed.is_some());
+        set.sync(&registry, 1);
+        assert_eq!(set.faces.len(), 1);
+        assert!(set.installed.is_some());
     }
 }

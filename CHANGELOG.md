@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- `nsh-render`: renders start faster, because the system's font list is no longer read on every painter thread.
+- `nsh-render`: renders start faster: the bundled fonts are parsed once per process, so without `--system-fonts` no painter thread reads the system's font list.
 - `nsh-motion`: a frame that fails to paint ends the render at once; Ctrl-C ends a `<Video>` decode at once; sound mounted by a scroll is in the mix.
 - `nsh-motion`: `--fps N` on `render`, `still` and `frames` overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N.
 - `nsh-motion`: `<Still>` (a one-frame composition), `<Loop>`, `<Freeze>`, `series`, `useAnimatedFrame()`, `interpolateColors` and `measureSpring`.
