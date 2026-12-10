@@ -587,7 +587,10 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         Mode::Video { output, codec, crf, bitrate, hardware } => {
             let fps = fps_from_f64(meta.fps)?;
             check_output(output)?;
-            let temp = partial_path(output);
+            // Reserved before the encoder is configured, so any later failure removes the reserved file.
+            let temp = partial_path(output)
+                .map_err(|error| Error::io(format!("reserving a partial video next to {}", output.display()), error))?;
+            partial = Some(PartialVideo { path: temp.clone(), cancel: config.cancel.clone(), keep: false });
             let mut encoder = EncoderConfig::new(temp.clone(), size, fps, u64::from(range.count()), *codec);
             if let Some(crf) = crf {
                 encoder.crf = Some(*crf);
@@ -601,9 +604,8 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             encoder.audio = audio_inputs(&audio, bundle.asset_root(), range_start_s, range_duration_s)?;
             encoder.validate().map_err(Error::Media)?;
             let spawned = FfmpegEncoder::spawn(encoder)?;
-            // ffmpeg has started on the partial file, so from here on the file is this render's to remove.
-            config.cancel.open_partial(temp.clone());
-            partial = Some(PartialVideo { path: temp, cancel: config.cancel.clone(), keep: false });
+            // ffmpeg has started on the partial file: a second Ctrl-C may now remove it.
+            config.cancel.open_partial(temp);
             let _ = events.send(Event::Ffmpeg(spawned.process()));
             let writer = OrderedWriter::new(spawned, 4)?;
             let (job_sender, jobs) = mpsc::sync_channel(concurrency * 2);
@@ -797,10 +799,10 @@ impl Drop for PartialVideo {
     }
 }
 
-/// The file a video is written to before it is renamed onto `output`. The process id keeps two renders,
-/// or an unrelated file, from sharing the name, and a counter skips a name that already exists. The name
-/// keeps the extension so that ffmpeg picks the container.
-pub fn partial_path(output: &Path) -> PathBuf {
+/// Reserves the file a video is written to before it is renamed onto `output`: an empty file, created
+/// exclusively, so two renders cannot pick the same name. The process id keeps other processes apart and a
+/// counter moves past names already taken. The name keeps the extension so that ffmpeg picks the container.
+pub fn partial_path(output: &Path) -> std::io::Result<PathBuf> {
     let stem = output.file_stem().unwrap_or_default().to_os_string();
     let extension = output.extension().map(OsStr::to_os_string);
     let named = |suffix: &str| {
@@ -812,13 +814,16 @@ pub fn partial_path(output: &Path) -> PathBuf {
         }
         output.with_file_name(name)
     };
-    let mut candidate = named("");
-    let mut counter = 1;
-    while candidate.exists() {
-        candidate = named(&format!("-{counter}"));
-        counter += 1;
+    let mut counter = 0;
+    loop {
+        let suffix = if counter == 0 { String::new() } else { format!("-{counter}") };
+        let candidate = named(&suffix);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => counter += 1,
+            Err(error) => return Err(error),
+        }
     }
-    candidate
 }
 
 /// Refuses an output that cannot be written before ffmpeg starts: a directory, or a missing parent.
@@ -1167,10 +1172,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("demo.mp4");
         let pid = std::process::id();
-        let first = partial_path(&output);
+        let first = partial_path(&output).unwrap();
         assert_eq!(first, dir.path().join(format!("demo.partial-{pid}.mp4")));
-        std::fs::write(&first, b"someone else's").unwrap();
-        assert_eq!(partial_path(&output), dir.path().join(format!("demo.partial-{pid}-1.mp4")));
+        assert!(first.is_file(), "the name is reserved on disk");
+        assert_eq!(partial_path(&output).unwrap(), dir.path().join(format!("demo.partial-{pid}-1.mp4")));
     }
 
     #[test]

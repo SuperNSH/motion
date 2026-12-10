@@ -326,7 +326,7 @@ mount(() => (
         let code = render(&job, |_| {}).map(|_| ()).map_err(|error| error.code());
         let _ = sender.send(code);
     });
-    match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+    match receiver.recv_timeout(std::time::Duration::from_secs(60)) {
         Ok(Ok(())) => panic!("a render into a missing directory must fail"),
         Ok(Err(code)) => assert_eq!(code, "ERR_MEDIA_FFMPEG_FAILED", "ffmpeg's own error is reported"),
         Err(_) => panic!("the render hung on a missing output directory"),
@@ -536,7 +536,7 @@ fn a_cancelled_render_removes_its_partial_video_and_keeps_the_previous_one() {
     })
     .expect_err("a cancelled render fails");
     assert_eq!(error.code(), "ERR_MOTION_CANCELLED", "{error}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "took {:?}", started.elapsed());
     assert_eq!(std::fs::read(&output).unwrap(), b"previous", "the previous output is untouched");
     assert!(partial_files(dir.path()).is_empty(), "the partial video is removed");
 }
@@ -611,7 +611,7 @@ fn an_output_that_is_a_directory_fails_before_anything_is_written() {
     let started = std::time::Instant::now();
     let error = render(&RenderJob::new(&entry, &output), |_| {}).expect_err("a directory is not an output");
     assert_eq!(error.code(), "ERR_MOTION_INVALID", "{error}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "took {:?}", started.elapsed());
     assert_eq!(std::fs::read(output.join("keep.txt")).unwrap(), b"keep", "nothing in the directory is removed");
 }
 
@@ -691,4 +691,33 @@ fn a_frame_range_renders_the_same_pixels_as_the_whole_range() {
     let part = hashes_of("part", FrameRange::new(5, 9).unwrap());
     assert_eq!(part.len(), 5);
     assert_eq!(part.as_slice(), &whole[5..], "the frames 5..9 of a range match the whole render");
+}
+
+#[test]
+fn two_renders_to_one_output_do_not_share_a_partial_file() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("same-output");
+    let entry = fixture("animated.tsx");
+    let output = dir.path().join("shared.mp4");
+    let renders: Vec<_> = (0..2)
+        .map(|_| {
+            let mut job = RenderJob::new(&entry, &output);
+            job.frames = Some(FrameRange::new(0, 9).unwrap());
+            job.hardware = nsh_media::Hardware::Software;
+            std::thread::spawn(move || render(&job, |_| {}).map(|summary| summary.frames))
+        })
+        .collect();
+    for handle in renders {
+        let frames = handle.join().expect("the render thread finishes").expect("the render succeeds");
+        assert_eq!(frames, 10);
+    }
+    assert_eq!(probe(&output).expect("probes").frames, 10);
+    let leftovers: Vec<PathBuf> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains(".partial"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }

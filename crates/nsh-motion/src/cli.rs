@@ -1,7 +1,7 @@
 //! The `nsh-motion` command line.
 
 use std::{
-    io::IsTerminal,
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
     sync::atomic::{AtomicUsize, Ordering},
@@ -18,6 +18,26 @@ use serde_json::Value;
 
 /// The exit status of an interrupted command: the shell convention for SIGINT.
 const INTERRUPTED: u8 = 130;
+
+// Output that cannot fail the command: a closed terminal must not panic, because a render that is
+// stopping has to reach its cleanup, and the interrupt message is written after the cancel.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+macro_rules! say_inline {
+    ($($arg:tt)*) => {{
+        let _ = write!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
 
 #[derive(Parser)]
 #[command(name = "nsh-motion", version, about = "Headless video for Native Shell (NSH) apps, authored in TSX")]
@@ -228,17 +248,17 @@ pub fn run() -> ExitCode {
     let cancel = Cancel::new();
     let interruptible = matches!(cli.command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_));
     if interruptible && let Err(error) = install_interrupt(cancel.clone()) {
-        eprintln!("nsh-motion: {error}");
+        say!("nsh-motion: {error}");
         return ExitCode::FAILURE;
     }
     match dispatch(cli.command, &cancel) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Cancelled) => {
-            eprintln!("interrupted");
+            say!("interrupted");
             ExitCode::from(INTERRUPTED)
         }
         Err(error) => {
-            eprintln!("nsh-motion: {error}");
+            say!("nsh-motion: {error}");
             ExitCode::FAILURE
         }
     }
@@ -249,13 +269,14 @@ pub fn run() -> ExitCode {
 fn install_interrupt(cancel: Cancel) -> Result<(), Error> {
     let presses = AtomicUsize::new(0);
     ctrlc::set_handler(move || {
+        // Cancel before anything is written: the terminal may be gone, and the render must still stop.
         if presses.fetch_add(1, Ordering::SeqCst) == 0 {
-            eprintln!("interrupting (press Ctrl-C again to exit now)");
             cancel.cancel();
+            say!("interrupting (press Ctrl-C again to exit now)");
             return;
         }
         cancel.discard_partial();
-        eprintln!("interrupted");
+        say!("interrupted");
         std::process::exit(i32::from(INTERRUPTED));
     })
     .map_err(|error| Error::io("installing the Ctrl-C handler", std::io::Error::other(error.to_string())))
@@ -266,8 +287,8 @@ fn dispatch(command: Cmd, cancel: &Cancel) -> Result<(), Error> {
         Cmd::Init { dir, force } => {
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
             let scaffolded = scaffold(&dir, force)?;
-            println!("scaffolded {} in {}", names(&scaffolded.files), dir.display());
-            println!("next: nsh-motion render video.tsx -o out.mp4");
+            out!("scaffolded {} in {}", names(&scaffolded.files), dir.display());
+            out!("next: nsh-motion render video.tsx -o out.mp4");
             Ok(())
         }
         Cmd::Render(args) => run_render(args, cancel),
@@ -287,7 +308,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
         && args.bitrate.is_none()
         && matches!(resolve_hardware(args.codec.into(), args.hardware.into()), Ok(Hardware::VideoToolbox))
     {
-        eprintln!("note: --crf is ignored by VideoToolbox (fixed bitrate); use --bitrate or --hardware software");
+        say!("note: --crf is ignored by VideoToolbox (fixed bitrate); use --bitrate or --hardware software");
     }
     let mut job = RenderJob::new(&args.entry, &args.output);
     job.cancel = cancel.clone();
@@ -302,7 +323,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel) -> Result<(), Error> {
     job.props = props;
     job.frame_hashes = args.frame_hashes;
     let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
-    println!(
+    out!(
         "{} - {} frames ({} painted, {} held) in {:.2}s ({:.1} fps)",
         summary.output.display(),
         summary.frames,
@@ -322,7 +343,7 @@ fn run_still(args: StillArgs, cancel: &Cancel) -> Result<(), Error> {
     job.scale = args.scale;
     job.props = parse_props(args.props.as_deref())?;
     let summary = render_still(&job)?;
-    println!(
+    out!(
         "{} - frame {}, {}x{}, in {:.2}s",
         summary.path.display(),
         summary.frame,
@@ -342,16 +363,16 @@ fn run_frames(args: FramesArgs, cancel: &Cancel) -> Result<(), Error> {
     job.scale = args.scale;
     job.props = parse_props(args.props.as_deref())?;
     let summary = with_progress(&args.quiet, |progress| render_frames(&job, progress))?;
-    println!("{} - {} PNG frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
+    out!("{} - {} PNG frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
     Ok(())
 }
 
 fn run_compositions(entry: &Path) -> Result<(), Error> {
     let list = compositions(entry)?;
-    println!("{}:", entry.display());
+    out!("{}:", entry.display());
     for meta in list {
         let seconds = f64::from(meta.duration_in_frames) / meta.fps;
-        println!(
+        out!(
             "  {:<16} {}x{}  {} fps  {} frames  {:.2}s",
             meta.id,
             meta.width,
@@ -366,8 +387,8 @@ fn run_compositions(entry: &Path) -> Result<(), Error> {
 
 fn run_inspect(video: &Path) -> Result<(), Error> {
     let info = probe(video)?;
-    println!("{}", video.display());
-    println!(
+    out!("{}", video.display());
+    out!(
         "  video: {}, {}x{}, {}, {} fps, {} frames, {:.3}s",
         info.codec,
         info.width,
@@ -382,8 +403,8 @@ fn run_inspect(video: &Path) -> Result<(), Error> {
         .map(|tag| tag.unwrap_or("-"))
         .collect::<Vec<_>>()
         .join(" / ");
-    println!("  color: {tags} / {}", info.color_range.as_deref().unwrap_or("-"));
-    println!("  audio: {}", if info.has_audio { "yes" } else { "no" });
+    out!("  color: {tags} / {}", info.color_range.as_deref().unwrap_or("-"));
+    out!("  audio: {}", if info.has_audio { "yes" } else { "no" });
     Ok(())
 }
 
@@ -404,7 +425,7 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel) -> Result<(), Error> {
         job.hardware = Hardware::Auto;
         job.props = props.clone();
         let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
-        println!("preview: {} ({:.1} fps)", summary.output.display(), summary.fps);
+        out!("preview: {} ({:.1} fps)", summary.output.display(), summary.fps);
         Ok(())
     };
 
@@ -413,7 +434,7 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel) -> Result<(), Error> {
     if !args.watch {
         return Ok(());
     }
-    println!("watching {} for changes; Ctrl-C stops", args.entry.display());
+    out!("watching {} for changes; Ctrl-C stops", args.entry.display());
     let mut last = snapshot(&args.entry);
     loop {
         std::thread::sleep(Duration::from_millis(500));
@@ -426,7 +447,7 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel) -> Result<(), Error> {
             match render_once() {
                 Ok(()) => {}
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(error) => eprintln!("nsh-motion: {error}"),
+                Err(error) => say!("nsh-motion: {error}"),
             }
         }
     }
@@ -471,7 +492,7 @@ fn run_dev(args: DevArgs) -> Result<(), Error> {
         "selected": meta.id,
         "frames": frames,
     });
-    println!("{}", serde_json::to_string_pretty(&report).map_err(|error| Error::engine(error.to_string()))?);
+    out!("{}", serde_json::to_string_pretty(&report).map_err(|error| Error::engine(error.to_string()))?);
     Ok(())
 }
 
@@ -500,7 +521,7 @@ fn with_progress<T>(
     let terminal = std::io::stderr().is_terminal();
     let progress: Box<dyn FnMut(Progress) + Send> = if terminal {
         Box::new(|progress| {
-            eprint!(
+            say_inline!(
                 "\r\x1b[2Kframe {}/{} - {} painted, {} held",
                 progress.done(),
                 progress.total,
@@ -513,14 +534,14 @@ fn with_progress<T>(
         Box::new(move |progress| {
             // The first Stepped event reports zero frames done; it is not a frame.
             if progress.done() > 0 && progress.done() >= next {
-                eprintln!("frame {}/{}", progress.done(), progress.total);
+                say!("frame {}/{}", progress.done(), progress.total);
                 next = progress.done() + (progress.total / 20).max(1);
             }
         })
     };
     let result = render(progress);
     if terminal {
-        eprintln!();
+        say!();
     }
     result
 }
@@ -587,11 +608,11 @@ fn open(path: &Path) -> Result<(), Error> {
     match command.status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => {
-            eprintln!("nsh-motion: {program} exited with {status}; the preview is at {}", path.display());
+            say!("nsh-motion: {program} exited with {status}; the preview is at {}", path.display());
             Ok(())
         }
         Err(error) => {
-            eprintln!("nsh-motion: could not run {program}: {error}; the preview is at {}", path.display());
+            say!("nsh-motion: could not run {program}: {error}; the preview is at {}", path.display());
             Ok(())
         }
     }

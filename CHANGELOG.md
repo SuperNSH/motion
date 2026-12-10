@@ -15,5 +15,4 @@
   longer leaves a file under the output name.
 - `nsh-motion`: `render` prints a note when `--crf` is ignored because VideoToolbox encodes at a fixed bitrate.
 - Dependencies: NSH crates are pinned exactly (`=0.9.0`) in the workspace; `ctrlc` 3 handles Ctrl-C.
-- CI: Windows joins the Rust matrix (ffmpeg and LLVM from Chocolatey), a render job checks a scaffolded project on
-  each OS, and a nightly job checks against longbridge/nsh main.
+- CI: Windows joins the Rust matrix (ffmpeg and LLVM from Chocolatey), the Rust job renders a scaffolded project on each OS after the tests, and a nightly job checks against longbridge/nsh main.
