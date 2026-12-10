@@ -69,6 +69,12 @@ time times the frame rate and the rate, so a slow frame skips frames and does no
 is paused. Seeking backwards is exact only for code whose output is a function of the frame: a component's own timers and
 signals keep their state when the playhead moves back. `<Audio>` renders nothing in a player, so no sound plays there.
 
+In a preview (the window, or `--target web`) a composition's `Date` reads the playhead's frame time, as it does in a
+render; `performance.now()` and timers keep the wall clock, which the player plays on. `Math.random` is not the render's
+sequence: the preview does not seed it the way a render does, and its values follow the order the frames are shown in, so
+the same frame can differ from a render, and from one preview to the next. A composition that needs the same numbers in
+both computes them from the frame.
+
 `nsh-motion/player` resolves through the package's `exports`, or, in a project that ran `nsh-motion preview`, through the
 `nsh.json` aliases that preview adds. `nsh-motion preview` shows the entry's
 compositions in a window built from this component.

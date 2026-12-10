@@ -718,3 +718,74 @@ fn hardware_without_ffmpeg_is_an_error_not_ignored() {
     assert!(stderr.contains("--hardware needs ffmpeg"), "{stderr}");
     assert!(!output.exists());
 }
+
+#[test]
+fn preview_target_and_video_cannot_be_combined() {
+    let dir = scratch("preview-target-video");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary())
+        .arg("preview")
+        .arg(&entry)
+        .args(["--video", "--target", "web"])
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[test]
+fn preview_port_without_the_web_target_is_refused_before_nsh_is_looked_for() {
+    let dir = scratch("preview-port-no-web");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary())
+        .arg("preview")
+        .arg(&entry)
+        .args(["--port", "18790"])
+        .env_remove("NSH")
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--target web"), "{stderr}");
+    assert!(!stderr.contains("not on PATH"), "{stderr}");
+    assert!(!dir.path().join(".nsh-motion").exists());
+}
+
+#[test]
+fn preview_port_with_video_is_refused() {
+    let dir = scratch("preview-port-video");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary())
+        .args(["preview", "--video"])
+        .arg(&entry)
+        .args(["--port", "1"])
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--target web"), "{stderr}");
+}
+
+#[test]
+fn preview_rejects_an_unknown_target() {
+    let dir = scratch("preview-target-unknown");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output =
+        run(Command::new(binary()).arg("preview").arg(&entry).args(["--target", "ios"]).env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("web"), "the possible values are listed: {stderr}");
+}
+
+#[test]
+fn preview_web_target_looks_for_nsh_like_the_window_does() {
+    let dir = scratch("preview-target-web");
+    let entry = write_composition(dir.path(), 640, 360);
+    let output = run(Command::new(binary())
+        .arg("preview")
+        .arg(&entry)
+        .args(["--target", "web"])
+        .env_remove("NSH")
+        .env("PATH", dir.path()));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not on PATH"), "{stderr}");
+}

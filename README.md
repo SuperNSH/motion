@@ -121,6 +121,13 @@ Opens the composition in a native window that plays it live, through `nsh run`. 
   time (or is created). Add `.nsh-motion/` to `.gitignore`; the template does.
 - Audio is not played in the preview. The window is at most 1200×800 points.
 
+`nsh-motion preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform (`nsh run
+--target`) instead of a window on this desktop; without `--target` nothing changes. `--window-size` goes to the desktop
+targets only. `--target web` serves the preview as a page, at the address nsh prints; `--port N` picks its port (`0`
+picks a free one). The page is reachable from the local network while it runs, not only from this machine, since nsh
+prints a network address as well. The first run installs NSH's web component, which nsh does itself. `--target` cannot
+be combined with `--video`, and `--port` needs `--target web`. Ctrl-C stops it, and saving a file reloads the page.
+
 `nsh-motion/player` resolves through those aliases (`.nsh-motion/nsh-motion/player.tsx`) or, in an app that installs
 the `nsh-motion` package, through its `exports`. A project from `nsh-motion init` names module files that exist only
 after the first `nsh-motion preview`: renders are unaffected (they use their own copies), but `nsh run` on the entry

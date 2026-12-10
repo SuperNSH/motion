@@ -209,13 +209,39 @@ struct FramesArgs {
     quiet: bool,
 }
 
+/// The hosts `preview --target` opens the preview in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum PreviewTargetArg {
+    Macos,
+    Linux,
+    Windows,
+    Web,
+}
+
+impl From<PreviewTargetArg> for crate::preview::PreviewTarget {
+    fn from(value: PreviewTargetArg) -> Self {
+        match value {
+            PreviewTargetArg::Macos => Self::Macos,
+            PreviewTargetArg::Linux => Self::Linux,
+            PreviewTargetArg::Windows => Self::Windows,
+            PreviewTargetArg::Web => Self::Web,
+        }
+    }
+}
+
 #[derive(Args)]
 struct PreviewArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
     /// Render a half-scale MP4 and open it, instead of the preview window.
-    #[arg(long)]
+    #[arg(long, group = "mode")]
     video: bool,
+    /// Open the preview in NSH's host for this platform (nsh run --target) instead of a window here.
+    #[arg(long, value_enum, group = "mode")]
+    target: Option<PreviewTargetArg>,
+    /// The port the web preview serves on (with --target web); 0 picks a free one.
+    #[arg(long)]
+    port: Option<u16>,
     /// The composition id to render (with --video); defaults to the first registered one.
     #[arg(long, requires = "video")]
     composition: Option<String>,
@@ -559,6 +585,8 @@ fn run_inspect(video: &Path) -> Result<(), Error> {
 /// Runs `nsh run` on the entry's preview app until its window closes or the command is interrupted. Returns
 /// nsh's exit status.
 fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<u8, Error> {
+    let target = args.target.map(crate::preview::PreviewTarget::from);
+    crate::preview::check(target, args.port)?;
     let nsh = crate::preview::nsh_binary(std::env::var_os("NSH").as_deref(), std::env::var_os("PATH").as_deref())?;
     let (width, height) =
         compositions_with(&args.entry, extensions)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
@@ -566,12 +594,18 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     if let Some(notice) = &prepared.notice {
         say!("{notice}");
     }
-    let launch = crate::preview::launch(&nsh, &prepared.entry, crate::preview::window_size(width, height));
+    let window = crate::preview::window_size(width, height);
+    let launch = crate::preview::launch(&nsh, &prepared.entry, target, window, args.port)?;
     let mut child = Process::new(&launch.program)
         .args(&launch.args)
         .spawn()
         .map_err(|error| Error::io(format!("starting {}", nsh.display()), error))?;
-    out!("preview: {} (close the window or press Ctrl-C to stop)", prepared.entry.display());
+    let stop = if target == Some(crate::preview::PreviewTarget::Web) {
+        "press Ctrl-C to stop"
+    } else {
+        "close the window or press Ctrl-C to stop"
+    };
+    out!("preview: {} ({stop})", prepared.entry.display());
     loop {
         // The terminal's Ctrl-C reaches nsh too, so its exit ends this loop; the cancel handle ends nsh here.
         if let Some(status) = child.try_wait().map_err(|error| Error::io("waiting for nsh", error))? {
@@ -590,6 +624,8 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
 }
 
 fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    // --port belongs to the web preview, which --video is not.
+    crate::preview::check(None, args.port)?;
     let dir = std::env::temp_dir().join("nsh-motion");
     std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
     let output = preview_output();
