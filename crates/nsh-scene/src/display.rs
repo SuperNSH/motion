@@ -43,7 +43,7 @@ use nsh_core::{
 };
 
 /// The version byte of the canonical hash encoding; bump it when the encoding changes.
-const HASH_VERSION: u32 = 9;
+const HASH_VERSION: u32 = 10;
 
 /// A straight (non-premultiplied) 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

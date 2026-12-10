@@ -170,6 +170,7 @@ impl Server {
             audio_ready: Condvar::new(),
             audio_serial: AtomicU64::new(0),
             gpu: nsh_render::Gpu::lazy(),
+            views: nsh_render::ViewsDevice::lazy(),
             stage_serial: AtomicU64::new(0),
             audio_path: audio_dir.path().to_path_buf(),
             subscribers: Mutex::new(Vec::new()),
@@ -274,6 +275,8 @@ struct Shared {
     audio_serial: AtomicU64,
     /// The GPU every engine of this server prepares its shaders on: one per server, as one per render job.
     gpu: Arc<nsh_render::Gpu>,
+    /// The device the GPU views draw on: one per server, shared by the engines it restarts.
+    views: Arc<nsh_render::ViewsDevice>,
     stage_serial: AtomicU64,
     /// Where audio files are written; the directory belongs to the server.
     audio_path: PathBuf,
@@ -1253,6 +1256,7 @@ fn stage_for(
         cache: shared.cache.clone(),
         requests: queue,
         gpu: shared.gpu.clone(),
+        views: shared.views.clone(),
         decoders: decoders.clone(),
     };
     let handle = thread::Builder::new()
@@ -1353,6 +1357,7 @@ struct StageJob {
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
     requests: Receiver<Request>,
     gpu: Arc<nsh_render::Gpu>,
+    views: Arc<nsh_render::ViewsDevice>,
     decoders: DecoderKill,
 }
 
@@ -1362,7 +1367,20 @@ const IDLE_WAIT: Duration = Duration::from_millis(50);
 /// The stage thread: answers the newest request, prefetches while idle, and ends when the server stops or the
 /// stage is retired.
 fn run_stage(job: StageJob) {
-    let StageJob { bundle, composition, props, version, duration, stop, retired, cache, requests, gpu, decoders } = job;
+    let StageJob {
+        bundle,
+        composition,
+        props,
+        version,
+        duration,
+        stop,
+        retired,
+        cache,
+        requests,
+        gpu,
+        views,
+        decoders,
+    } = job;
     let mut worker = Worker {
         bundle,
         composition,
@@ -1373,6 +1391,7 @@ fn run_stage(job: StageJob) {
         retired,
         cache,
         gpu,
+        views,
         decoders,
         engine: None,
         last: None,
@@ -1443,7 +1462,9 @@ impl Engine {
                 motion_blur: None,
                 system_fonts: false,
                 decoders: worker.decoders.clone(),
-                gpu: worker.gpu.clone(),
+                gpu: Some(worker.gpu.clone()),
+                views: Some(worker.views.clone()),
+                warnings: true,
             },
             move || stop.is_cancelled() || retired.is_cancelled(),
         )?;
@@ -1488,6 +1509,7 @@ struct Worker {
     retired: Cancel,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
     gpu: Arc<nsh_render::Gpu>,
+    views: Arc<nsh_render::ViewsDevice>,
     /// The killer of this stage's decoders, shared by every engine it starts.
     decoders: DecoderKill,
     engine: Option<Engine>,

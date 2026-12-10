@@ -545,10 +545,16 @@ const MAX_SCROLL_ROUNDS: usize = 4;
 fn report_shaders(
     driver: &mut Driver<SkiaTextEngine>,
     scene: &mut Scene,
-    gpu: &nsh_render::Gpu,
+    gpu: Option<&nsh_render::Gpu>,
     checked: &mut bool,
 ) -> Result<(), Error> {
     for (id, revision) in scene.take_new_shaders() {
+        // Without a device (the audio pre-pass) a shader is reported ready and nothing is prepared: a render with no
+        // device fails at its first painted shader, as before.
+        let Some(gpu) = gpu else {
+            driver.report_shader_ready(id, revision);
+            continue;
+        };
         require_gpu(gpu, checked)?;
         let Some(shader) = scene.shader_program(id) else {
             continue;
@@ -621,15 +627,25 @@ enum Event {
     },
 }
 
-/// The first real failure a paint or pump thread records. The engine's "paint
-/// workers stopped" is a consequence of it, so it gives way when this is set.
-type FailureSlot = Arc<Mutex<Option<Error>>>;
+/// The failures of a render's paint and pump threads. `first` is the first real failure recorded: the engine's
+/// "paint workers stopped" is a consequence of it, so it gives way when this is set. `failed` is set as soon as a
+/// failure is recorded, so the stepping loop ends at its next frame instead of feeding threads that will not finish.
+#[derive(Default)]
+struct Failures {
+    first: Mutex<Option<Error>>,
+    failed: AtomicBool,
+}
+
+type FailureSlot = Arc<Failures>;
 
 fn record_failure(slot: &FailureSlot, error: Error) {
-    let mut failure = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if failure.is_none() {
-        *failure = Some(error);
+    {
+        let mut failure = slot.first.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if failure.is_none() {
+            *failure = Some(error);
+        }
     }
+    slot.failed.store(true, Ordering::Release);
 }
 
 /// One unit of painter work.
@@ -737,7 +753,8 @@ fn spawn(
     let mut state = Progress::default();
     let mut hashes: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
     // The caller is the one thread that is free while a stalled pipeline holds the others, so it runs
-    // the cancel clock: CANCEL_GRACE after a cancel it kills the encoder, which ends a write blocked on it.
+    // the cancel clock: at once after a cancel it kills the decoders, and CANCEL_GRACE after it the encoder, which
+    // ends a write blocked on it.
     let mut encoder: Option<EncoderCancel> = None;
     let mut decoders: Option<DecoderKill> = None;
     let mut cancelled_at: Option<Instant> = None;
@@ -776,14 +793,17 @@ fn spawn(
         if cancelled_at.is_none() && cancel.is_cancelled() {
             cancelled_at = Some(Instant::now());
         }
-        if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_GRACE) {
-            if let Some(cancel) = encoder.take() {
-                cancel.kill();
-            }
-            // A decoder started after the cancel is killed on a later pass.
-            if let Some(decoders) = &decoders {
-                decoders.kill_all();
-            }
+        // A read blocked on a decoder ends now, not after the encoder's grace. A decoder started after the cancel is
+        // killed on a later pass.
+        if cancelled_at.is_some()
+            && let Some(decoders) = &decoders
+        {
+            decoders.kill_all();
+        }
+        if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_GRACE)
+            && let Some(cancel) = encoder.take()
+        {
+            cancel.kill();
         }
     }
 
@@ -797,7 +817,17 @@ fn spawn(
     Ok((outcome, state.painted, state.deduped))
 }
 
+/// The engine thread. Once the render is cancelled, what it ends with is the cancel: a decoder the cancel clock killed
+/// fails its read, and that failure is a consequence of the cancel.
 fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
+    let cancel = config.cancel.clone();
+    match run_pass(config, events) {
+        Err(error) if cancel.is_cancelled() && !matches!(error, Error::Cancelled) => Err(Error::Cancelled),
+        result => result,
+    }
+}
+
+fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     if config.cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -828,9 +858,13 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     let audio = if video {
         collect_audio(
             &bundle,
-            config.props.as_ref(),
-            config.composition.as_deref(),
-            config.system_fonts,
+            AudioPass {
+                props: config.props.as_ref(),
+                composition: config.composition.as_deref(),
+                system_fonts: config.system_fonts,
+                motion_blur: config.motion_blur,
+                scale: config.scale,
+            },
             &config.cancel,
         )?
         .0
@@ -840,6 +874,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
 
     // One GPU per job: its device opens with the first shader frame, and no other job shares it.
     let gpu = nsh_render::Gpu::lazy();
+    let views = nsh_render::ViewsDevice::lazy();
     // The `<Video>` pictures are decoded on the engine thread, in frame order. Their clips are probed here, once,
     // for the sound too; the cancel clock kills their decoders with the encoder.
     let decoders_killer = DecoderKill::default();
@@ -854,7 +889,9 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             motion_blur: config.motion_blur,
             system_fonts: config.system_fonts,
             decoders: decoders_killer,
-            gpu: gpu.clone(),
+            gpu: Some(gpu.clone()),
+            views: Some(views.clone()),
+            warnings: true,
         },
         move || cancel.is_cancelled(),
     )?;
@@ -968,6 +1005,10 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             if config.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
+            // A painter or the pump failed: the failure is reported, and no more frames are stepped for it.
+            if failures.failed.load(Ordering::Acquire) {
+                return Err(Error::engine(PAINTERS_STOPPED));
+            }
             // Frames before the range are stepped for their state and never painted.
             let Some(Stepped { key, mut parts, total }) = stepper.step(frame, frame >= range.start)? else {
                 continue;
@@ -1005,7 +1046,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     {
         record_failure(&failures, Error::engine("the frame pump panicked"));
     }
-    let worker_failure = failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    let worker_failure = failures.first.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
     let failure = match stepped.err() {
         // A cancel stops the pipeline on purpose, so what the workers report afterwards is a consequence.
         Some(Error::Cancelled) => Some(Error::Cancelled),
@@ -1047,6 +1088,23 @@ fn configure(painter: &mut Painter, assets: &AssetResolver) {
     painter.set_asset_files(assets.files());
 }
 
+/// The test hook of a painter failure: the frame whose paint fails. It is only ever set by a test.
+#[cfg(test)]
+static INJECTED_PAINT_FAILURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Fails a paint of frame `index` when a test asked for that.
+fn injected_failure(index: u32) -> Result<(), Error> {
+    #[cfg(test)]
+    {
+        if index == INJECTED_PAINT_FAILURE.load(Ordering::SeqCst) {
+            return Err(Error::engine("an injected paint failure"));
+        }
+    }
+    #[cfg(not(test))]
+    let _ = index;
+    Ok(())
+}
+
 fn paint(
     sink: Sink,
     work: Arc<Mutex<Receiver<Task>>>,
@@ -1067,6 +1125,7 @@ fn paint(
         };
         let outcome = match task {
             Ok(Task::Paint { index, list }) => {
+                injected_failure(index)?;
                 paint_list(&mut painter, &list).and_then(|frame| sink.store(index, frame, &events))
             }
             Ok(Task::Blend { index, parts, total }) => {
@@ -1198,7 +1257,12 @@ pub(crate) struct StepSetup<'a> {
     pub(crate) motion_blur: Option<MotionBlur>,
     pub(crate) system_fonts: bool,
     pub(crate) decoders: DecoderKill,
-    pub(crate) gpu: Arc<nsh_render::Gpu>,
+    /// The device the shaders are prepared on; `None` for a pass that paints nothing.
+    pub(crate) gpu: Option<Arc<nsh_render::Gpu>>,
+    /// The device the GPU views draw on, shared across engines; `None` where no view is drawn.
+    pub(crate) views: Option<Arc<nsh_render::ViewsDevice>>,
+    /// Whether text layout reports its warnings.
+    pub(crate) warnings: bool,
 }
 
 /// One composition's engine, stepped frame by frame with its scene, image preloader, video pictures and shaders. A
@@ -1208,12 +1272,12 @@ pub(crate) struct Stepper {
     scene: Scene,
     fonts: Arc<FontRegistry>,
     assets: AssetResolver,
-    gpu: Arc<nsh_render::Gpu>,
+    gpu: Option<Arc<nsh_render::Gpu>>,
     /// Whether the device has been asked about, the first time a shader is needed.
     gpu_checked: bool,
     preloader: Painter,
     videos: VideoFrames,
-    gpu_views: GpuFrames,
+    gpu_views: Option<GpuFrames>,
     seen_images: HashSet<Arc<str>>,
     ready: Arc<AtomicBool>,
     meta: CompositionMeta,
@@ -1238,7 +1302,7 @@ impl Stepper {
             bundle,
             viewport,
             setup.scale,
-            SkiaTextEngine::with_fonts(fonts.clone()),
+            SkiaTextEngine::with_fonts(fonts.clone()).warnings(setup.warnings),
             DriverOptions { track_animations: false, ..DriverOptions::default() },
         )?;
         driver.set_cancel_check(cancel);
@@ -1269,7 +1333,7 @@ impl Stepper {
             gpu_checked: false,
             preloader,
             videos,
-            gpu_views: GpuFrames::new(),
+            gpu_views: setup.views.map(GpuFrames::new),
             seen_images: HashSet::new(),
             ready,
             meta,
@@ -1280,6 +1344,11 @@ impl Stepper {
 
     pub(crate) fn meta(&self) -> &CompositionMeta {
         &self.meta
+    }
+
+    /// The audio clips the composition has registered so far.
+    pub(crate) fn audio_clips(&self) -> Vec<crate::AudioClip> {
+        self.driver.audio_clips()
     }
 
     /// The font registry the engine lays text out with; a painter reads the same one.
@@ -1314,23 +1383,28 @@ impl Stepper {
             let finished = self.scene.tick(output.time);
             self.driver.report_finished(finished)?;
             report_scrolls(&mut self.driver, &mut self.scene, output.time)?;
-            report_shaders(&mut self.driver, &mut self.scene, &self.gpu, &mut self.gpu_checked)?;
-            self.gpu_views.step(&self.driver, &mut self.scene, output.time)?;
+            report_shaders(&mut self.driver, &mut self.scene, self.gpu.as_deref(), &mut self.gpu_checked)?;
+            if let Some(views) = self.gpu_views.as_mut() {
+                views.step(&self.driver, &mut self.scene, output.time)?;
+            }
             if !paint {
                 continue;
             }
             let mut list = self.scene.display_list();
-            if !self.gpu_checked
+            if let Some(gpu) = self.gpu.as_deref()
+                && !self.gpu_checked
                 && list
                     .items()
                     .iter()
                     .any(|item| matches!(item, DisplayItem::ShaderFill { .. } | DisplayItem::SaveLayerShader { .. }))
             {
-                require_gpu(&self.gpu, &mut self.gpu_checked)?;
+                require_gpu(gpu, &mut self.gpu_checked)?;
             }
             list.set_fonts(self.fonts.version());
             self.videos.resolve(&mut list)?;
-            self.gpu_views.resolve(&mut list)?;
+            if let Some(views) = self.gpu_views.as_mut() {
+                views.resolve(&mut list)?;
+            }
             if has_new_image(&list, &mut self.seen_images)
                 && let Some(error) = self.preloader.preload(&list).into_iter().next()
             {
@@ -1555,35 +1629,49 @@ fn write_frame(
     Ok(())
 }
 
-/// The audio pre-pass: registers every `<Audio>` the composition mounts over
-/// its whole duration, then drops the engine. Audio must be known before ffmpeg
-/// starts, and a clip inside a `<Sequence>` only posts when that sequence shows.
+/// What the audio pre-pass steps the composition with: the render's own settings, so the clips it finds are the render's.
+struct AudioPass<'a> {
+    props: Option<&'a Value>,
+    composition: Option<&'a str>,
+    system_fonts: bool,
+    motion_blur: Option<MotionBlur>,
+    scale: f32,
+}
+
+/// The audio pre-pass: registers every `<Audio>` the composition mounts over its whole duration, then drops the
+/// engine. Audio must be known before ffmpeg starts, and a clip inside a `<Sequence>` or a list row only posts when
+/// it mounts. The pre-pass feeds the engine what a render feeds it, sub-frame by sub-frame: the scroll reports, the
+/// shader readiness and the cancel check. It does not paint: no display list, no image preload, no video decode.
+/// GPU views are not drawn here, so the events a view emits are the one thing the pre-pass does not see.
 fn collect_audio(
     bundle: &Bundle,
-    props: Option<&Value>,
-    composition: Option<&str>,
-    system_fonts: bool,
+    pass: AudioPass<'_>,
     cancel: &Cancel,
 ) -> Result<(Vec<crate::AudioClip>, CompositionMeta), Error> {
-    let viewport = Size::new(Points(1920.0), Points(1080.0));
-    // Its own registry: the fonts an app registers must not be in place before frame 0, and the
-    // pre-pass lays text out without showing it, so it does not repeat the warnings.
-    let fonts = Arc::new(FontRegistry::new(system_fonts));
-    let engine = SkiaTextEngine::with_fonts(fonts).warnings(false);
-    let mut driver = Driver::start(bundle, viewport, 1.0, engine)?;
     let check = cancel.clone();
-    driver.set_cancel_check(move || check.is_cancelled());
-    if let Some(props) = props {
-        driver.set_props(props.clone())?;
-    }
-    let meta = driver.select(composition)?;
+    let mut stepper = Stepper::start(
+        bundle,
+        StepSetup {
+            scale: pass.scale,
+            props: pass.props,
+            composition: pass.composition,
+            motion_blur: pass.motion_blur,
+            system_fonts: pass.system_fonts,
+            decoders: DecoderKill::default(),
+            gpu: None,
+            views: None,
+            warnings: false,
+        },
+        move || check.is_cancelled(),
+    )?;
+    let meta = stepper.meta().clone();
     for frame in 0..meta.duration_in_frames {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        driver.step(frame)?;
+        stepper.step(frame, false)?;
     }
-    Ok((driver.audio_clips(), meta))
+    Ok((stepper.audio_clips(), meta))
 }
 
 /// Muxes the composition's audio over its whole length into an AAC file at `output`. Returns false, and
@@ -1596,7 +1684,8 @@ pub(crate) fn audio_track(
     cancel: &Cancel,
     output: &Path,
 ) -> Result<bool, Error> {
-    let (clips, meta) = collect_audio(bundle, props, composition, system_fonts, cancel)?;
+    let pass = AudioPass { props, composition, system_fonts, motion_blur: None, scale: 1.0 };
+    let (clips, meta) = collect_audio(bundle, pass, cancel)?;
     let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
@@ -1756,6 +1845,42 @@ mod tests {
 
     use super::*;
     use crate::bundle::verbatim_text;
+
+    #[test]
+    fn a_paint_failure_on_one_frame_ends_the_render_with_that_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/animated.tsx"),
+        )
+        .unwrap();
+        let entry = dir.path().join("video.tsx");
+        std::fs::write(&entry, source.replace("durationInFrames={12}", "durationInFrames={400}")).unwrap();
+        let mut job = FramesJob::new(&entry, dir.path().join("frames"));
+        job.concurrency = Some(4);
+        let stepped = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = stepped.clone();
+        // No other test of this binary paints this many frames, so none meets the failure.
+        INJECTED_PAINT_FAILURE.store(120, Ordering::SeqCst);
+        let result = render_frames(&job, move |progress| {
+            seen.fetch_max(progress.frame, Ordering::SeqCst);
+        });
+        INJECTED_PAINT_FAILURE.store(u32::MAX, Ordering::SeqCst);
+        let error = result.expect_err("the render fails with the painter's error");
+        assert!(error.to_string().contains("an injected paint failure"), "{error}");
+        let last = stepped.load(Ordering::SeqCst);
+        assert!(last < 300, "stepping stopped at frame {last} of 400, not at the end");
+    }
+
+    #[test]
+    fn a_clip_a_scroll_mounts_is_in_the_pre_pass() {
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/scroll-audio.tsx");
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass { props: None, composition: None, system_fonts: false, motion_blur: None, scale: 1.0 };
+        let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(clips.len(), 1, "the row the scroll at frame 5 brings into view mounts its clip");
+        let start = clips[0].start_s;
+        assert!((5.0 / 30.0..7.0 / 30.0).contains(&start), "the clip starts when the scroll mounts it: {start}");
+    }
 
     #[test]
     fn frame_rates_become_exact_rationals() {

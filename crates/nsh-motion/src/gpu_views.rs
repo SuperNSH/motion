@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use nsh_render::{GpuViews, SkiaTextEngine};
+use nsh_render::{GpuViews, SkiaTextEngine, ViewsDevice};
 use nsh_scene::{
     DisplayItem, DisplayList, GPU_VIEW_PREFIX, Scene,
     display::{ImageItem, Pixels, Size},
@@ -21,8 +21,9 @@ pub(crate) struct GpuFrames {
 }
 
 impl GpuFrames {
-    pub(crate) fn new() -> Self {
-        Self { views: GpuViews::new() }
+    /// No renderers yet: each engine makes its own, on the device the views share.
+    pub(crate) fn new(device: Arc<ViewsDevice>) -> Self {
+        Self { views: GpuViews::with_device(device) }
     }
 
     /// Applies the scene's renderer changes and draws the views due at composition time `time` (seconds), then reports
