@@ -177,7 +177,7 @@ pub struct RenderJob {
     /// Video bitrate in bits per second; wins over `crf`.
     pub bitrate: Option<u64>,
     pub hardware: Hardware,
-    /// The video encoder: ffmpeg, or the native AVFoundation encoder on macOS.
+    /// The video encoder: ffmpeg, or the platform's native encoder (AVFoundation, Media Foundation or GStreamer).
     pub backend: Backend,
     /// Render only these frames; `None` renders the whole composition.
     pub frames: Option<FrameRange>,
@@ -696,7 +696,12 @@ impl Sink {
 /// Refuses options that the chosen encoder cannot honour, before the engine starts.
 fn check_job(job: &RenderJob) -> Result<(), Error> {
     nsh_media::check_backend(job.backend, job.codec).map_err(Error::Media)?;
-    if job.backend == Backend::Native && job.hardware != Hardware::Auto {
+    // VideoToolbox exists only on macOS; the native backend would otherwise take it as auto on Windows and Linux.
+    if job.backend == Backend::Native && job.hardware == Hardware::VideoToolbox && !cfg!(target_os = "macos") {
+        return Err(Error::invalid("--hardware videotoolbox is only available on macOS"));
+    }
+    // The native Windows and Linux encoders honour the software and auto choices; AVFoundation ignores the option.
+    if job.backend == Backend::Native && job.hardware != Hardware::Auto && cfg!(target_os = "macos") {
         return Err(Error::invalid(
             "--hardware selects the ffmpeg encoder's VideoToolbox or software path; drop it with --encoder native",
         ));

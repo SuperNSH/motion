@@ -67,11 +67,22 @@ jobs:
             libfontconfig1-dev libfreetype-dev \
             libgl-dev libegl-dev libgles-dev \
             libwayland-dev libx11-dev libvulkan-dev \
-            libzstd-dev fonts-dejavu ffmpeg mesa-vulkan-drivers
+            libzstd-dev fonts-dejavu ffmpeg mesa-vulkan-drivers \
+            gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
       # The Windows image has no ffmpeg or libclang for bindgen; Chocolatey provides both.
       - name: Install ffmpeg and LLVM (Windows)
         if: runner.os == 'Windows'
         run: choco install -y ffmpeg llvm --no-progress
+      # The native Windows encoder loads Media Foundation by name; this log shows whether the runner has it.
+      - name: Report Media Foundation (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($dll in 'mfplat.dll', 'mfreadwrite.dll') {
+            $path = Join-Path $env:SystemRoot "System32\$dll"
+            if (Test-Path $path) { "$dll present" } else { "$dll MISSING" }
+          }
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         # Shader tests fail, not skip, without a GPU adapter: macOS has one, Linux has lavapipe.

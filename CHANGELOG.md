@@ -22,6 +22,9 @@
   `verticalAlign` is not applied yet.
 - `nsh-motion`: variable fonts take the requested weight as their `wght` axis.
 - `nsh-motion`: canvas `drawImage` of an SVG honours its source rectangle and the canvas shadow.
+- `nsh-media`: the native encoder on Windows (Media Foundation: H.264 and HEVC in MP4, with AAC) and on Linux (GStreamer
+  through `gst-launch-1.0`: H.264 and HEVC in MP4, VP9 in WebM with Opus). `--encoder native` uses them; `--encoder auto` uses
+  them when ffmpeg is not installed. Windows and Linux mix the audio clips in Rust (48 kHz, symphonia decoding).
 - `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,
   ProRes 4444 and VP9 (WebM with a transparent or translucent background).
 - `nsh-motion`: JPEG stills (`still -o out.jpg`) and `frames --format jpeg`, with `--quality` 1-100 (default 90). JPEG and the
