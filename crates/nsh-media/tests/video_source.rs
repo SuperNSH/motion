@@ -8,7 +8,12 @@ use std::{
     process::Command,
 };
 
-use nsh_media::{DecoderKill, Decoders, FrameSize, VideoSource, code, ffmpeg_binary, probe_source};
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
+
+use nsh_media::{DecoderKill, Decoders, FrameSize, HARD_DECODER_CAP, VideoSource, code, ffmpeg_binary, probe_source};
 
 fn have_ffmpeg() -> bool {
     let available = Command::new(ffmpeg_binary()).arg("-version").output().is_ok_and(|output| output.status.success());
@@ -61,7 +66,7 @@ fn kept_indices() -> Vec<u32> {
 }
 
 fn source(path: &Path) -> VideoSource {
-    VideoSource::open(path).expect("the clip opens")
+    VideoSource::open(path, &DecoderKill::default()).expect("the clip opens")
 }
 
 /// Every frame of `source`, read forward through one pool.
@@ -300,7 +305,7 @@ fn a_file_without_video_is_a_typed_error_that_names_it() {
     }
     let dir = tempfile::tempdir().unwrap();
     ffmpeg(dir.path(), &["-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "0.1", "voice.wav"]);
-    let error = probe_source(&dir.path().join("voice.wav")).unwrap_err();
+    let error = probe_source(&dir.path().join("voice.wav"), &DecoderKill::default()).unwrap_err();
     assert_eq!(error.code(), code::NO_VIDEO_STREAM);
     assert!(error.to_string().contains("voice.wav has no video stream"), "{error}");
 }
@@ -308,12 +313,12 @@ fn a_file_without_video_is_a_typed_error_that_names_it() {
 #[test]
 fn a_missing_file_is_an_io_error() {
     let dir = tempfile::tempdir().unwrap();
-    let error = probe_source(&dir.path().join("absent.mov")).unwrap_err();
+    let error = probe_source(&dir.path().join("absent.mov"), &DecoderKill::default()).unwrap_err();
     assert_eq!(error.code(), code::IO);
 }
 
 #[test]
-fn the_pool_runs_no_more_decoders_than_its_limit_and_ends_them_when_idle() {
+fn the_pool_grows_past_its_limit_only_for_clips_one_frame_needs_and_ends_idle_ones() {
     if !have_ffmpeg() {
         return;
     }
@@ -331,7 +336,7 @@ fn the_pool_runs_no_more_decoders_than_its_limit_and_ends_them_when_idle() {
     for k in 0..6 {
         for source in &sources {
             pool.frame(source, k).unwrap();
-            assert!(killer.running() <= 2, "{} decoders run", killer.running());
+            assert!(killer.running() <= HARD_DECODER_CAP, "{} decoders run", killer.running());
         }
     }
     for _ in 0..40 {
@@ -354,4 +359,198 @@ fn dropping_the_pool_stops_and_unregisters_its_decoders() {
     assert_eq!(killer.running(), 1, "a read starts one decoder");
     drop(pool);
     assert_eq!(killer.running(), 0, "dropping the pool ends its decoders");
+}
+
+#[test]
+fn b_frames_without_presentation_times_are_read_on_the_decoder_timeline() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    ffmpeg(
+        dir.path(),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x48:rate=30:duration=3",
+            "-c:v",
+            "mpeg4",
+            "-bf",
+            "2",
+            "-q:v",
+            "3",
+            "bframes.avi",
+        ],
+    );
+    let clip = dir.path().join("bframes.avi");
+    let source = source(&clip);
+    let pts = source.info().pts.clone();
+    assert_eq!(pts.len(), 90, "the packets without a time do not shorten the list");
+    assert!(pts.windows(2).all(|pair| pair[0] < pair[1]), "times increase");
+    for (k, time) in pts.iter().enumerate() {
+        assert_eq!(source.frame_index(*time), k, "frame {k} is shown at its own time");
+    }
+    assert_same_as_forward(&clip);
+}
+
+#[test]
+fn open_gop_seeks_decode_from_the_keyframe_before_the_last_one() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    ffmpeg(
+        dir.path(),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x48:rate=30:duration=3",
+            "-c:v",
+            "libx264",
+            "-qp",
+            "0",
+            "-x264-params",
+            "open-gop=1:keyint=12:bframes=3",
+            "-pix_fmt",
+            "yuv420p",
+            "open_gop.mp4",
+        ],
+    );
+    let clip = dir.path().join("open_gop.mp4");
+    let source = source(&clip);
+    assert_eq!(source.info().keys, vec![0, 12, 24, 36, 48, 60, 72, 84], "a keyframe every 12 frames");
+    assert_same_as_forward(&clip);
+}
+
+#[test]
+fn attached_cover_art_is_not_the_video() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // The cover is video stream 1, flagged attached_pic; the picture is stream 0.
+    ffmpeg(
+        dir.path(),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x48:rate=30:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x3060c0:s=32x32:d=1",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c:v:0",
+            "libx264",
+            "-qp",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v:1",
+            "png",
+            "-disposition:v:1",
+            "attached_pic",
+            "cover.mp4",
+        ],
+    );
+    let source = source(&dir.path().join("cover.mp4"));
+    assert_eq!(source.info().stream, 0, "the picture, not the cover");
+    assert_eq!((source.info().width, source.info().frames()), (64, 30));
+    assert_same_as_forward(&dir.path().join("cover.mp4"));
+
+    ffmpeg(
+        dir.path(),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x3060c0:s=32x32",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "png",
+            "-disposition:v",
+            "attached_pic",
+            "only_cover.mp4",
+        ],
+    );
+    let error = probe_source(&dir.path().join("only_cover.mp4"), &DecoderKill::default()).unwrap_err();
+    assert_eq!(error.code(), code::NO_VIDEO_STREAM, "a file with only cover art has no video");
+}
+
+#[test]
+fn a_probe_is_listed_while_it_runs_and_a_cancel_ends_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // No packet has a time in an AVI with B-frames, so the probe lists the decoder's frames: slow enough to observe.
+    ffmpeg(
+        dir.path(),
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x360:rate=30:duration=120",
+            "-c:v",
+            "mpeg4",
+            "-bf",
+            "2",
+            "-q:v",
+            "3",
+            "long.avi",
+        ],
+    );
+    let clip = dir.path().join("long.avi");
+    let killer = DecoderKill::default();
+    let worker = {
+        let killer = killer.clone();
+        thread::spawn(move || probe_source(&clip, &killer))
+    };
+    let started = Instant::now();
+    while killer.running() == 0 && !worker.is_finished() && started.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    let listed = killer.running() > 0;
+    killer.kill_all();
+    let result = worker.join().expect("the probe thread ends");
+    assert!(listed, "ffprobe was not listed while it ran");
+    assert!(result.is_err(), "a killed probe is an error");
+    assert_eq!(killer.running(), 0, "the killed ffprobe is unlisted");
+}
+
+#[test]
+fn eight_clips_on_each_of_six_frames_start_eight_decoders_and_idle_ones_end() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let clip = variable_rate_clip(dir.path());
+    let sources: Vec<VideoSource> = (0..8)
+        .map(|index| {
+            let copy = dir.path().join(format!("copy-{index}.mov"));
+            std::fs::copy(&clip, &copy).unwrap();
+            source(&copy)
+        })
+        .collect();
+    let killer = DecoderKill::default();
+    let mut pool = Decoders::new(killer.clone(), 6);
+    for k in 0..6 {
+        for clip in &sources {
+            pool.frame(clip, k).unwrap();
+        }
+        pool.end_pass();
+    }
+    assert_eq!(pool.starts(), 8, "every clip keeps its decoder through the frames");
+    assert_eq!(killer.running(), 8, "eight decoders run for eight clips in one frame");
+    for _ in 0..31 {
+        pool.end_pass();
+    }
+    assert_eq!(killer.running(), 0, "decoders no frame used for 30 passes are ended");
 }

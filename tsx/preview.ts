@@ -11,6 +11,27 @@ enablePreview();
 export const previewState = createPlayer({ entries: () => previewCompositions() });
 setPreviewView(previewWindow(previewState));
 
+// A composition's Date reads the playhead's time, as it does in a render, where the renderer's clock starts at
+// 1700000000 seconds and advances one frame at a time. Timers and performance.now() keep the wall clock: the
+// player plays on performance.now(). Math.random is not replaced (see docs/api.md).
+const RENDER_START_MS = 1_700_000_000_000;
+const frameTimeMs = (): number => {
+  // The renderer's frame time is rounded to nanoseconds and Date.now() takes whole milliseconds of it.
+  const nanoseconds = Math.round((previewState.frame() / previewState.fps()) * 1e9);
+  return RENDER_START_MS + Math.floor(nanoseconds / 1e6);
+};
+const WallDate = Date;
+class FrameDate extends WallDate {
+  constructor(...args: unknown[]) {
+    if (args.length === 0) super(frameTimeMs());
+    else super(...(args as [number]));
+  }
+  static now(): number {
+    return frameTimeMs();
+  }
+}
+globalThis.Date = FrameDate as DateConstructor;
+
 keymap.bind("space", () => previewState.toggle());
 keymap.bind("left", () => previewState.step(-1));
 keymap.bind("right", () => previewState.step(1));

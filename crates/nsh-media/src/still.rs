@@ -1,5 +1,6 @@
 use std::{
     fs::File,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -9,8 +10,19 @@ use crate::{Frame, MediaError};
 pub fn write_png(path: impl AsRef<Path>, frame: &Frame) -> Result<(), MediaError> {
     let path = path.as_ref();
     let file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
+    png_into(file, frame)
+}
+
+/// The PNG bytes `write_png` would write.
+pub fn encode_png(frame: &Frame) -> Result<Vec<u8>, MediaError> {
+    let mut bytes = Vec::new();
+    png_into(&mut bytes, frame)?;
+    Ok(bytes)
+}
+
+fn png_into(writer: impl Write, frame: &Frame) -> Result<(), MediaError> {
     let size = frame.size();
-    let mut encoder = png::Encoder::new(file, size.width, size.height);
+    let mut encoder = png::Encoder::new(writer, size.width, size.height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().map_err(MediaError::Png)?;
@@ -21,15 +33,33 @@ pub fn write_png(path: impl AsRef<Path>, frame: &Frame) -> Result<(), MediaError
 /// Writes a JPEG. Alpha is dropped; `quality` is the usual 1-100 scale.
 pub fn write_jpeg(path: impl AsRef<Path>, frame: &Frame, quality: u8) -> Result<(), MediaError> {
     let path = path.as_ref();
+    jpeg_dimensions(frame)?;
+    let file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
+    jpeg_into(file, frame, quality)
+}
+
+/// The JPEG bytes `write_jpeg` would write.
+pub fn encode_jpeg(frame: &Frame, quality: u8) -> Result<Vec<u8>, MediaError> {
+    let mut bytes = Vec::new();
+    jpeg_into(&mut bytes, frame, quality)?;
+    Ok(bytes)
+}
+
+fn jpeg_into(writer: impl jpeg_encoder::JfifWrite, frame: &Frame, quality: u8) -> Result<(), MediaError> {
+    let (width, height) = jpeg_dimensions(frame)?;
+    jpeg_encoder::Encoder::new(writer, quality)
+        .encode(frame.data(), width, height, jpeg_encoder::ColorType::Rgba)
+        .map_err(MediaError::Jpeg)
+}
+
+/// The frame's size as JPEG's 16-bit dimensions, or an error when a side does not fit.
+fn jpeg_dimensions(frame: &Frame) -> Result<(u16, u16), MediaError> {
     let size = frame.size();
     let width = u16::try_from(size.width)
         .map_err(|_| MediaError::invalid_frame(format!("JPEG width {} exceeds 65535", size.width)))?;
     let height = u16::try_from(size.height)
         .map_err(|_| MediaError::invalid_frame(format!("JPEG height {} exceeds 65535", size.height)))?;
-    let file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
-    jpeg_encoder::Encoder::new(file, quality)
-        .encode(frame.data(), width, height, jpeg_encoder::ColorType::Rgba)
-        .map_err(MediaError::Jpeg)
+    Ok((width, height))
 }
 
 /// Composites straight RGBA over opaque black into an opaque frame. The frame already holds its background (the

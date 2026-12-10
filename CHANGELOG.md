@@ -7,8 +7,19 @@
   composition clock. Its frames are composited under the view's children and clipped to its radius. `nsh-scene`:
   `Scene::take_gpu_changes`, `Scene::gpu_views`, `Pixels::premultiplied` (hash version 9). `nsh-render`: `GpuViews`,
   `ERR_RENDER_GPU_VIEW`.
+- `nsh-motion`: `preview <entry> --exact` serves the composition on 127.0.0.1 and opens a browser page whose frames are
+  painted by the render's own engine, scene and painter. It rebuilds on save and keeps the playhead, and its audio is
+  muxed by ffmpeg once per version. `--port` and `--no-open` go with it. Scrubbing back in a long composition steps
+  through every frame before the one asked for.
+- `nsh-motion`: `preview` without `--video` or `--exact` refuses `--composition`, `--scale` and `--props` with an error
+  message, where it used to exit with a usage error. `--scale` now applies to `--exact` as well.
+- `nsh-media`: `encode_png`, `encode_jpeg` and `encode_audio` (an AAC mix of `<Audio>` clips, without video).
+- `nsh-motion`: `preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform
+  (`nsh run --target`); `--port N` (with `--target web`) picks the web page's port. `--target` and `--video` cannot be
+  combined. The window's Ctrl-C message says "press Ctrl-C to stop" for the web target.
+- `nsh-motion`: the preview's `Date` reads the playhead's frame time, as a render's does (`tsx/preview.ts`).
 - `nsh-motion`: `<Video>` shows the frame of a video file (`.mp4`, `.mov`, `.m4v`, `.webm`) at each composition frame, with
-  `trimStart`, `trimEnd`, `playbackRate`, `volume`, `muted` and `resizeMode`. Frames are decoded by ffmpeg 5.1 or newer,
+  `trimStart`, `trimEnd`, `playbackRate`, `volume`, `muted` and `resizeMode`. Frames are decoded by ffmpeg 5.1 or newer, from keyframes that open GOPs decode from, with cover art skipped,
   which is needed for `<Video>` even with `--encoder native`. Its sound is mixed as `<Audio>`'s is; a file without an audio track renders silently.
 - `nsh-scene`: `ImageItem::pixels` draws pixels in place of a file; their bytes are an `Arc<Vec<u8>>` shared with the decoder,
   and the frame hash covers only their presence and size (hash version 6). `nsh-media`: `Decoders`, `VideoSource` and
@@ -21,6 +32,15 @@
   `<ScreenTransition>` render offscreen on the GPU (wgpu), with `nsh.time`, `nsh.progress`, uniforms, sampled children,
   backdrops and transitions between pictures. A composition with a shader needs a GPU adapter (`ERR_RENDER_SHADER`
   otherwise). `NavShader` (page and dialog transitions) is not drawn.
+- `nsh-motion`: `mixBlendMode: plus-darker` is painted, not drawn as normal. Gradient stops outside 0-100% shape the
+  colors at the ends, and a zero-length repeating gradient paints the average of its stops.
+- `nsh-motion`: views inside `<Text>` take their width in the line and sit on its baseline (SkParagraph placeholders);
+  `verticalAlign` is not applied yet.
+- `nsh-motion`: variable fonts take the requested weight as their `wght` axis.
+- `nsh-motion`: canvas `drawImage` of an SVG honours its source rectangle and the canvas shadow.
+- `nsh-media`: the native encoder on Windows (Media Foundation: H.264 and HEVC in MP4, with AAC) and on Linux (GStreamer
+  through `gst-launch-1.0`: H.264 and HEVC in MP4, VP9 in WebM with Opus). `--encoder native` uses them; `--encoder auto` uses
+  them when ffmpeg is not installed. Windows and Linux mix the audio clips in Rust (48 kHz, symphonia decoding).
 - `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,
   ProRes 4444 and VP9 (WebM with a transparent or translucent background).
 - `nsh-motion`: JPEG stills (`still -o out.jpg`) and `frames --format jpeg`, with `--quality` 1-100 (default 90). JPEG and the

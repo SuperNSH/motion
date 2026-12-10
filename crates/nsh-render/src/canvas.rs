@@ -641,21 +641,57 @@ impl<'a> Replay<'a> {
             return;
         }
         if let Some(svg) = self.painter.svg(&image.uri) {
-            // An SVG draws whole: its own size is its source.
-            if source.is_some() {
-                self.painter.skip();
+            // The source is in the SVG's own units, as a raster's source is in its pixels. It is normalised as a
+            // raster's is, and the drawing is clipped to the part of it that the SVG has.
+            let src = source.unwrap_or([0.0, 0.0, svg.width, svg.height]);
+            if !src.iter().all(|v| v.is_finite()) || src[2] == 0.0 || src[3] == 0.0 {
                 return;
             }
-            let (w, h) = (or_default(dw, svg.width / density), or_default(dh, svg.height / density));
-            if w == 0.0 || h == 0.0 || w.is_nan() || h.is_nan() {
+            let r = normalized(src[0], src[1], src[2], src[3]);
+            let (x0, y0) = (r.left.max(0.0), r.top.max(0.0));
+            let (x1, y1) = (r.right.min(svg.width), r.bottom.min(svg.height));
+            if x1 <= x0 || y1 <= y0 {
                 return;
             }
-            let base = Matrix::concat(&self.state.transform, &affine(w / svg.width, 0.0, 0.0, h / svg.height, dx, dy));
+            let clip = source.is_some().then(|| normalized(x0, y0, x1 - x0, y1 - y0));
+            let dest = normalized(dx, dy, or_default(dw, r.width() / density), or_default(dh, r.height() / density));
+            if dest.width() == 0.0 || dest.height() == 0.0 {
+                return;
+            }
+            let (kx, ky) = (dest.width() / r.width(), dest.height() / r.height());
+            let fit = affine(kx, 0.0, 0.0, ky, dest.left - kx * r.left, dest.top - ky * r.top);
+            let base = Matrix::concat(&self.state.transform, &fit);
+            // Alpha and the composite apply to the shadow and the drawing together, in one layer.
             let layered = self.state.alpha < 1.0 || self.state.composite != Composite::SourceOver;
             if layered {
                 self.canvas.save_layer(&SaveLayerRec::default().paint(&self.layer_paint()));
             }
+            if let Some(shadow) = self.shadow() {
+                // The shadow is the drawing's alpha in the shadow color, blurred and offset as a raster's is.
+                let offset = affine(1.0, 0.0, 0.0, 1.0, shadow.offset.0, shadow.offset.1);
+                let shifted = Matrix::concat(&self.state.transform, &Matrix::concat(&offset, &fit));
+                self.canvas.save();
+                self.svg_clip(clip, &shifted);
+                // The blur is in device pixels, so it is read under the device matrix, as a raster's is.
+                self.enter();
+                let c = shadow.color.0;
+                let color = SkColor::from_argb(c as u8, (c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8);
+                let mut layer = Paint::default();
+                if let Some(filter) = color_filters::blend(color, BlendMode::SrcIn) {
+                    layer.set_color_filter(filter);
+                }
+                if shadow.sigma > 0.0 {
+                    layer.set_image_filter(image_filters::blur((shadow.sigma, shadow.sigma), None, None, None));
+                }
+                self.canvas.save_layer(&SaveLayerRec::default().paint(&layer));
+                replay(self.painter, self.canvas, &svg.drawing, &[], self.root, shifted, self.pixel_ratio, false);
+                self.canvas.restore();
+                self.canvas.restore();
+            }
+            self.canvas.save();
+            self.svg_clip(clip, &base);
             replay(self.painter, self.canvas, &svg.drawing, &[], self.root, base, self.pixel_ratio, false);
+            self.canvas.restore();
             if layered {
                 self.canvas.restore();
             }
@@ -705,6 +741,15 @@ impl<'a> Replay<'a> {
         );
         if layer.is_some() {
             self.canvas.restore();
+        }
+    }
+
+    /// Clips the next SVG drawing to `clip` (in the drawing's units) under `matrix`: the device clip is set here.
+    fn svg_clip(&self, clip: Option<SkRect>, matrix: &Matrix) {
+        if let Some(clip) = clip {
+            self.canvas.reset_matrix();
+            self.canvas.concat(&Matrix::concat(&self.root, matrix));
+            self.canvas.clip_rect(clip, ClipOp::Intersect, true);
         }
     }
 
@@ -983,6 +1028,7 @@ fn text_spec(text: &str, font: &CanvasFont, color: u32) -> ParagraphSpec {
     let mut style = RunStyle::from_resolved(&font.text_style());
     style.color = color;
     ParagraphSpec {
+        placeholders: Vec::new(),
         text: text.to_owned(),
         runs: vec![TextRun { start: 0, end: utf16_len(text), style }],
         align: TextAlign::Left,

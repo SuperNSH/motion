@@ -14,23 +14,48 @@ pub mod code {
     pub const JPEG: &str = "ERR_MEDIA_JPEG";
     pub const NATIVE: &str = "ERR_MEDIA_NATIVE";
     pub const NO_VIDEO_STREAM: &str = "ERR_MEDIA_NO_VIDEO_STREAM";
+    pub const AUDIO: &str = "ERR_MEDIA_AUDIO";
 }
 
 /// Everything that can go wrong while writing stills, encoding video or probing a file.
 #[derive(Debug)]
 pub enum MediaError {
-    FfmpegNotFound { binary: String, hint: String },
-    FfmpegFailed { status: String, stderr_tail: String },
-    FfprobeNotFound { binary: String, hint: String },
-    FfprobeFailed { message: String, stderr_tail: String },
+    FfmpegNotFound {
+        binary: String,
+        hint: String,
+    },
+    FfmpegFailed {
+        status: String,
+        stderr_tail: String,
+    },
+    FfprobeNotFound {
+        binary: String,
+        hint: String,
+    },
+    FfprobeFailed {
+        message: String,
+        stderr_tail: String,
+    },
     InvalidConfig(String),
     InvalidFrame(String),
-    Io { context: String, source: std::io::Error },
+    Io {
+        context: String,
+        source: std::io::Error,
+    },
     Writer(String),
     Png(png::EncodingError),
     Jpeg(jpeg_encoder::EncodingError),
-    Native { message: String },
-    NoVideoStream { path: String },
+    Native {
+        message: String,
+    },
+    NoVideoStream {
+        path: String,
+    },
+    /// An audio clip the mixer cannot read; `path` names the file.
+    Audio {
+        path: String,
+        message: String,
+    },
 }
 
 impl MediaError {
@@ -49,6 +74,7 @@ impl MediaError {
             Self::Jpeg(_) => code::JPEG,
             Self::Native { .. } => code::NATIVE,
             Self::NoVideoStream { .. } => code::NO_VIDEO_STREAM,
+            Self::Audio { .. } => code::AUDIO,
         }
     }
 
@@ -79,12 +105,19 @@ impl MediaError {
     }
 }
 
-/// The hint for a missing ffmpeg. It names the native encoder only on macOS, where it exists.
+/// The hint for a missing ffmpeg. It names the native encoder of this platform, where there is one.
 fn ffmpeg_hint() -> String {
     let base = "install ffmpeg (macOS: brew install ffmpeg; Debian/Ubuntu: sudo apt-get install ffmpeg) \
                 or set FFMPEG to the binary path";
     if cfg!(target_os = "macos") {
         format!("{base}; H.264, HEVC and ProRes also encode without ffmpeg with --encoder native")
+    } else if cfg!(target_os = "windows") {
+        format!("{base}; H.264 and HEVC also encode without ffmpeg with --encoder native (Media Foundation)")
+    } else if cfg!(target_os = "linux") {
+        format!(
+            "{base}; H.264, HEVC and VP9 also encode without ffmpeg with --encoder native (GStreamer, \
+             gstreamer1.0-tools and the plugin packages)"
+        )
     } else {
         base.to_string()
     }
@@ -119,6 +152,7 @@ impl fmt::Display for MediaError {
             Self::Jpeg(error) => write!(f, "{code}: {error}"),
             Self::Native { message } => write!(f, "{code}: {message}"),
             Self::NoVideoStream { path } => write!(f, "{code}: {path} has no video stream"),
+            Self::Audio { path, message } => write!(f, "{code}: {path}: {message}"),
         }
     }
 }

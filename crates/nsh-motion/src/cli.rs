@@ -6,20 +6,23 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
     sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use crate::{
     Cancel, Driver, Error, Extensions, FrameRange, FramesJob, ImageFormat, MotionBlur, Progress, RenderJob, StillJob,
     bundle::{CompileOptions, compile_with},
-    compositions_with, render, render_frames, render_still, runner, scaffold,
+    compositions_with,
+    exact::{ExactOptions, Server},
+    render, render_frames, render_still, runner, scaffold,
+    watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsh_media::{Backend, Codec, Hardware, probe, resolve_hardware};
 use serde_json::Value;
 
 /// The exit status of an interrupted command: the shell convention for SIGINT.
-const INTERRUPTED: u8 = 130;
+pub(crate) const INTERRUPTED: u8 = 130;
 
 // Output that cannot fail the command: a closed terminal must not panic, because a render that is
 // stopping has to reach its cleanup, and the interrupt message is written after the cancel.
@@ -74,7 +77,8 @@ enum Cmd {
         /// The video file.
         video: PathBuf,
     },
-    /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it.
+    /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it; with --exact,
+    /// serve the renderer's own frames in the browser.
     Preview(PreviewArgs),
     /// Print the compositions and what the first frames commit.
     Dev(DevArgs),
@@ -99,10 +103,11 @@ struct RenderArgs {
     /// Video bitrate: 12M, 8000k or a raw bits-per-second number.
     #[arg(long)]
     bitrate: Option<String>,
-    /// Hardware for the ffmpeg encoder: auto, software or videotoolbox.
+    /// Hardware: auto, software or videotoolbox (ffmpeg on macOS). The native encoders take auto and software.
     #[arg(long, value_enum, default_value = "auto")]
     hardware: HardwareArg,
-    /// Encoder: auto uses ffmpeg when it is installed; native is AVFoundation (macOS, H.264, HEVC and ProRes).
+    /// Encoder: auto uses ffmpeg when it is installed. native is the platform's own encoder: AVFoundation on macOS
+    /// (H.264, HEVC, ProRes), Media Foundation on Windows (H.264, HEVC) or GStreamer on Linux (H.264, HEVC, VP9).
     #[arg(long, value_enum, default_value = "auto")]
     encoder: EncoderArg,
     /// Render only these frames, both ends included: 30-59.
@@ -209,28 +214,60 @@ struct FramesArgs {
     quiet: bool,
 }
 
+/// The hosts `preview --target` opens the preview in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum PreviewTargetArg {
+    Macos,
+    Linux,
+    Windows,
+    Web,
+}
+
+impl From<PreviewTargetArg> for crate::preview::PreviewTarget {
+    fn from(value: PreviewTargetArg) -> Self {
+        match value {
+            PreviewTargetArg::Macos => Self::Macos,
+            PreviewTargetArg::Linux => Self::Linux,
+            PreviewTargetArg::Windows => Self::Windows,
+            PreviewTargetArg::Web => Self::Web,
+        }
+    }
+}
+
 #[derive(Args)]
 struct PreviewArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
     /// Render a half-scale MP4 and open it, instead of the preview window.
-    #[arg(long)]
+    #[arg(long, group = "mode")]
     video: bool,
-    /// The composition id to render (with --video); defaults to the first registered one.
-    #[arg(long, requires = "video")]
+    /// Serve the composition's frames as the renderer paints them, and open them in the browser.
+    #[arg(long, group = "mode")]
+    exact: bool,
+    /// Open the preview in NSH's host for this platform (nsh run --target) instead of a window here.
+    #[arg(long, value_enum, conflicts_with_all = ["video", "exact"])]
+    target: Option<PreviewTargetArg>,
+    /// The composition id to show (with --video or --exact); defaults to the first registered one.
+    #[arg(long, requires = "mode")]
     composition: Option<String>,
     /// Re-render when a file next to the entry changes (with --video).
     #[arg(long, requires = "video")]
     watch: bool,
-    /// Device pixels per point (with --video); defaults to 0.5.
-    #[arg(long, requires = "video")]
+    /// Device pixels per point (with --video or --exact); defaults to 0.5.
+    #[arg(long, requires = "mode")]
     scale: Option<f32>,
-    /// A JSON object merged over the composition's defaultProps (with --video).
-    #[arg(long, requires = "video")]
+    /// A JSON object merged over the composition's defaultProps (with --video or --exact).
+    #[arg(long, requires = "mode")]
     props: Option<String>,
     /// Suppress the progress line (with --video).
     #[arg(long, requires = "video")]
     quiet: bool,
+    /// The port to serve on (with --exact or --target web); with --exact, 0 picks a free one.
+    #[arg(long)]
+    port: Option<u16>,
+    /// Do not open the browser (with --exact).
+    #[arg(long, requires = "exact")]
+    no_open: bool,
 }
 
 #[derive(Args)]
@@ -332,7 +369,7 @@ pub fn run(extensions: Extensions) -> ExitCode {
     }
     let result = match cli.command {
         // The window's exit status is nsh's, so it is returned as it is.
-        Cmd::Preview(args) if !args.video => match run_player(args, &cancel, &extensions) {
+        Cmd::Preview(args) if !args.video && !args.exact => match run_player(args, &cancel, &extensions) {
             Ok(code) => return ExitCode::from(code),
             Err(error) => Err(error),
         },
@@ -559,6 +596,8 @@ fn run_inspect(video: &Path) -> Result<(), Error> {
 /// Runs `nsh run` on the entry's preview app until its window closes or the command is interrupted. Returns
 /// nsh's exit status.
 fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<u8, Error> {
+    let target = args.target.map(crate::preview::PreviewTarget::from);
+    crate::preview::check(target, args.port)?;
     let nsh = crate::preview::nsh_binary(std::env::var_os("NSH").as_deref(), std::env::var_os("PATH").as_deref())?;
     let (width, height) =
         compositions_with(&args.entry, extensions)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
@@ -566,12 +605,19 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     if let Some(notice) = &prepared.notice {
         say!("{notice}");
     }
-    let launch = crate::preview::launch(&nsh, &prepared.entry, crate::preview::window_size(width, height));
+    let window = crate::preview::window_size(width, height);
+    let launch = crate::preview::launch(&nsh, &prepared.entry, target, window, args.port)?;
     let mut child = Process::new(&launch.program)
         .args(&launch.args)
+        .env_remove(crate::runner::RUNNER_ENV)
         .spawn()
         .map_err(|error| Error::io(format!("starting {}", nsh.display()), error))?;
-    out!("preview: {} (close the window or press Ctrl-C to stop)", prepared.entry.display());
+    let stop = if target == Some(crate::preview::PreviewTarget::Web) {
+        "press Ctrl-C to stop"
+    } else {
+        "close the window or press Ctrl-C to stop"
+    };
+    out!("preview: {} ({stop})", prepared.entry.display());
     loop {
         // The terminal's Ctrl-C reaches nsh too, so its exit ends this loop; the cancel handle ends nsh here.
         if let Some(status) = child.try_wait().map_err(|error| Error::io("waiting for nsh", error))? {
@@ -589,7 +635,33 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     }
 }
 
+/// Serves the composition's frames as the renderer paints them, and opens the page, until Ctrl-C.
+fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    let mut options = ExactOptions::new(args.entry.clone());
+    options.composition = args.composition;
+    options.props = parse_props(args.props.as_deref())?;
+    options.scale = args.scale.unwrap_or(0.5);
+    options.port = args.port.unwrap_or(0);
+    options.extensions = extensions.clone();
+    let server = Server::start(options)?;
+    let url = server.url();
+    out!("preview: {url} (Ctrl-C to stop)");
+    if !args.no_open {
+        open(Path::new(&url))?;
+    }
+    while !cancel.is_cancelled() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    server.shutdown();
+    Err(Error::Cancelled)
+}
+
 fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    if args.exact {
+        return run_exact(args, cancel, extensions);
+    }
+    // --port belongs to the web preview, which --video is not.
+    crate::preview::check(None, args.port)?;
     let dir = std::env::temp_dir().join("nsh-motion");
     std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
     let output = preview_output();
@@ -630,7 +702,7 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
             last = next;
             let (restart, render) = watch_decision(&changed, in_runner());
             if restart {
-                say!("the app's Rust changed: restart nsh-motion to build it");
+                say!("{RESTART_NOTE}");
             }
             if !render {
                 continue;
@@ -644,10 +716,11 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
     }
 }
 
-type Entry = (PathBuf, Option<SystemTime>, u64);
+/// What a watch says when a Rust app's sources change in the runner: the binary is stale until a restart.
+pub(crate) const RESTART_NOTE: &str = "the app's Rust changed: restart nsh-motion to build it";
 
 /// The paths whose snapshot entry differs between `before` and `after`: changed, added or removed.
-fn changed_paths(before: &[Entry], after: &[Entry]) -> Vec<PathBuf> {
+pub(crate) fn changed_paths(before: &[Entry], after: &[Entry]) -> Vec<PathBuf> {
     let paths: std::collections::BTreeSet<_> = before
         .iter()
         .filter(|entry| !after.contains(entry))
@@ -661,13 +734,13 @@ fn is_rust_source(path: &Path) -> bool {
     path.extension() == Some(OsStr::new("rs")) || path.file_name() == Some(OsStr::new("Cargo.toml"))
 }
 
-fn in_runner() -> bool {
+pub(crate) fn in_runner() -> bool {
     std::env::var_os(crate::runner::RUNNER_ENV).is_some()
 }
 
 /// What a watch does for the files that changed: whether it prints the restart line, and whether it renders. In the
 /// runner a Rust change is not built, so the binary is stale until nsh-motion restarts; other changes still render.
-fn watch_decision(changed: &[PathBuf], in_runner: bool) -> (bool, bool) {
+pub(crate) fn watch_decision(changed: &[PathBuf], in_runner: bool) -> (bool, bool) {
     let rust = in_runner && changed.iter().any(|path| is_rust_source(path));
     let other = changed.iter().any(|path| !is_rust_source(path));
     (rust, !rust || other)
@@ -840,7 +913,7 @@ fn open(path: &Path) -> Result<(), Error> {
         ("xdg-open", &[])
     };
     let mut command = Process::new(program);
-    command.args(args).arg(path);
+    command.args(args).arg(path).env_remove(crate::runner::RUNNER_ENV);
     match command.status() {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => {
@@ -850,36 +923,6 @@ fn open(path: &Path) -> Result<(), Error> {
         Err(error) => {
             say!("nsh-motion: could not run {program}: {error}; the preview is at {}", path.display());
             Ok(())
-        }
-    }
-}
-
-/// Files next to the entry with their mtimes and sizes, for `--watch`.
-fn snapshot(entry: &Path) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
-    let root = entry.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut out = Vec::new();
-    walk(root, 0, &mut out);
-    out.sort();
-    out
-}
-
-fn walk(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, Option<SystemTime>, u64)>) {
-    if depth > 8 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if matches!(name.as_ref(), "out" | "target" | "node_modules" | ".git") {
-            continue;
-        }
-        let Ok(metadata) = entry.metadata() else { continue };
-        if metadata.is_dir() {
-            walk(&path, depth + 1, out);
-        } else if metadata.is_file() {
-            out.push((path, metadata.modified().ok(), metadata.len()));
         }
     }
 }

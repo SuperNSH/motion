@@ -15,16 +15,18 @@ use nsh_core::{
     TextEngine, TextLayout, TextLine, TextOptions, geometry::px, platform::Locale,
 };
 use skia_safe::{
-    Color, FontStyle, Paint as SkPaint, PaintStyle, Point,
+    Color, FontArguments, FontStyle, Paint as SkPaint, PaintStyle, Point,
+    font_arguments::{VariationPosition, variation_position},
     font_style::{Slant, Weight, Width},
     textlayout::{
-        Paragraph, ParagraphBuilder, ParagraphStyle, StrutStyle, TextAlign as SkTextAlign,
-        TextDecoration as SkTextDecoration, TextDecorationStyle, TextDirection, TextShadow as SkTextShadow, TextStyle,
+        Paragraph, ParagraphBuilder, ParagraphStyle, PlaceholderAlignment, PlaceholderStyle, RectHeightStyle,
+        RectWidthStyle, StrutStyle, TextAlign as SkTextAlign, TextBaseline, TextDecoration as SkTextDecoration,
+        TextDecorationStyle, TextDirection, TextShadow as SkTextShadow, TextStyle,
     },
 };
 
 use crate::{
-    fonts::{FontRegistry, FontSet},
+    fonts::{FontRegistry, FontSet, WGHT},
     hash::Fnv,
 };
 
@@ -170,6 +172,13 @@ impl TextEngine for SkiaTextEngine {
         let wrap = if spec.no_wrap { NATURAL_WIDTH } else { size.width.0.max(1.0) };
         paragraph.layout(wrap);
         let lines = collect_lines(&spec.text, &paragraph);
+        // The painter aligns a no-wrap paragraph in its box; the attachments move with the text.
+        let shift = if spec.no_wrap {
+            let text_width = paragraph.max_intrinsic_width();
+            (size.width.0 - text_width).max(0.0) * align_fraction(spec.align, spec.rtl)
+        } else {
+            0.0
+        };
         let text_width =
             if spec.no_wrap { paragraph.max_intrinsic_width() } else { paragraph.max_intrinsic_width().min(wrap) };
         let layout = SkiaTextLayout {
@@ -178,6 +187,7 @@ impl TextEngine for SkiaTextEngine {
             text_height: paragraph.height(),
             baseline: paragraph.alphabetic_baseline(),
             lines,
+            attachments: placeholder_points(&paragraph, &spec.placeholders, shift),
         };
         TextLayout(Arc::new(layout))
     }
@@ -186,11 +196,23 @@ impl TextEngine for SkiaTextEngine {
         layout.downcast::<SkiaTextLayout>().map(|layout| layout.lines.clone()).unwrap_or_default()
     }
 
+    fn attachments(&self, layout: &TextLayout) -> Vec<Option<nsh_core::geometry::Point<Points>>> {
+        layout.downcast::<SkiaTextLayout>().map(|layout| layout.attachments.clone()).unwrap_or_default()
+    }
+
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
         self.registry.register(data)?;
         self.sync_fonts();
         Ok(())
     }
+}
+
+/// An inline attachment's placeholder: its UTF-16 index and size, placed on the baseline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Placeholder {
+    pub(crate) index: u32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
 }
 
 /// Everything typesetting depends on, in Send form: text, styled runs and block options.
@@ -208,6 +230,8 @@ pub(crate) struct ParagraphSpec {
     pub(crate) strut: Option<RunStyle>,
     /// Outlines the glyphs instead of filling them (canvas `strokeText`).
     pub(crate) stroke: Option<TextStroke>,
+    /// The inline attachments, in text order.
+    pub(crate) placeholders: Vec<Placeholder>,
 }
 
 /// A glyph outline's stroke: its width in points and its color (`0xRRGGBBAA`).
@@ -281,6 +305,7 @@ impl ParagraphSpec {
             push_default_run(&mut runs, at, total);
         }
         Self {
+            placeholders: placeholders_of(text),
             text: text.text.clone(),
             runs,
             align: text.align,
@@ -314,6 +339,12 @@ impl ParagraphSpec {
         hash.u8(self.ellipsize as u8);
         hash.u8(u8::from(self.no_wrap));
         hash.u8(u8::from(self.rtl));
+        hash.u32(self.placeholders.len() as u32);
+        for placeholder in &self.placeholders {
+            hash.u32(placeholder.index);
+            hash.f32(placeholder.width);
+            hash.f32(placeholder.height);
+        }
         match self.locale {
             Some(locale) => hash.str(locale.as_str()),
             None => hash.str(""),
@@ -417,6 +448,8 @@ pub struct SkiaTextLayout {
     pub(crate) text_height: f32,
     pub(crate) baseline: f32,
     pub(crate) lines: Vec<TextLine>,
+    /// Where each placeholder's box is, in order; `None` where Skia shows no box.
+    pub(crate) attachments: Vec<Option<nsh_core::geometry::Point<Points>>>,
 }
 
 impl SkiaTextLayout {
@@ -446,13 +479,18 @@ pub(crate) fn paragraph_from_spec(fonts: &FontSet, spec: &ParagraphSpec) -> Para
 }
 
 fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
+    // A variable font's weight is its wght axis, so Skia must not also embolden it: the flag is paragraph-wide.
+    let variable = spec.runs.first().is_some_and(|run| {
+        let resolved = fonts.resolved(run.style.family.as_deref());
+        fonts.first_family_varies(&resolved.families)
+    });
     let mut style = ParagraphStyle::new();
     // A no-wrap layout is 1e7 pt wide; aligning inside that would put lines off the box, so the
     // paragraph is laid out flush left and the painter aligns the block to the item.
     style.set_text_align(if spec.no_wrap { SkTextAlign::Left } else { skia_align(spec.align) });
     style.set_text_direction(if spec.rtl { TextDirection::RTL } else { TextDirection::LTR });
     // The bundled family has real weights but no italic face; let Skia slant it rather than drop it.
-    style.set_fake_missing_font_styles(true);
+    style.set_fake_missing_font_styles(!variable);
     // NSH's letter spacing is CSS's, which keeps no trailing space past the last glyph.
     style.set_letter_spacing_by_css_spec(true);
     if spec.max_lines > 0 {
@@ -467,12 +505,87 @@ fn build_paragraph(fonts: &FontSet, spec: &ParagraphSpec) -> Paragraph {
         style.set_strut_style(strut_style(strut, &resolved.families));
     }
     let mut builder = ParagraphBuilder::new(&style, fonts.collection().clone());
+    let mut placeholders = spec.placeholders.iter().peekable();
     for run in &spec.runs {
         let resolved = fonts.resolved(run.style.family.as_deref());
-        builder.push_style(&run_text_style(&run.style, spec, &resolved.families));
-        builder.add_text(utf16_slice(&spec.text, run.start, run.end));
+        let mut text_style = run_text_style(&run.style, spec, &resolved.families);
+        if fonts.first_family_varies(&resolved.families) {
+            // A variable font's weight is its wght axis, so each weight draws its own outline.
+            let coordinates = [variation_position::Coordinate { axis: WGHT, value: f32::from(run.style.font_weight) }];
+            let arguments =
+                FontArguments::new().set_variation_design_position(VariationPosition { coordinates: &coordinates });
+            text_style.set_font_arguments(&arguments);
+        }
+        builder.push_style(&text_style);
+        // A placeholder takes the place of its U+FFFC character, which is not text for the paragraph.
+        let mut at = run.start;
+        while let Some(placeholder) = placeholders.next_if(|p| p.index < run.end) {
+            builder.add_text(utf16_slice(&spec.text, at, placeholder.index));
+            builder.add_placeholder(&placeholder_style(placeholder));
+            at = placeholder.index + 1;
+        }
+        builder.add_text(utf16_slice(&spec.text, at, run.end));
     }
     builder.build()
+}
+
+/// The placeholders of `text`'s attachments. They all sit on the baseline: `verticalAlign` and a view's own
+/// baseline are not hashed by the display list, so they cannot change the layout.
+fn placeholders_of(text: &AttributedText) -> Vec<Placeholder> {
+    text.attachments.iter().map(|a| Placeholder { index: a.index, width: a.width.0, height: a.height.0 }).collect()
+}
+
+fn placeholder_style(placeholder: &Placeholder) -> PlaceholderStyle {
+    // The bottom edge rests on the baseline (AboveBaseline) and the baseline offset is the height, as SkParagraph reads it.
+    PlaceholderStyle::new(
+        placeholder.width,
+        placeholder.height,
+        PlaceholderAlignment::AboveBaseline,
+        TextBaseline::Alphabetic,
+        placeholder.height,
+    )
+}
+
+/// The top left of each placeholder's box, in order, moved right by `shift`. Skia lists the boxes of the
+/// placeholders it shows, in text order; when some are missing, each placeholder's own range says which are shown.
+fn placeholder_points(
+    paragraph: &Paragraph,
+    placeholders: &[Placeholder],
+    shift: f32,
+) -> Vec<Option<nsh_core::geometry::Point<Points>>> {
+    let to_point = |b: &skia_safe::textlayout::TextBox| {
+        Some(nsh_core::geometry::Point::new(Points(b.rect.left + shift), Points(b.rect.top)))
+    };
+    let boxes = paragraph.get_rects_for_placeholders();
+    if boxes.len() == placeholders.len() {
+        return boxes.iter().map(to_point).collect();
+    }
+    let mut boxes = boxes.iter();
+    placeholders
+        .iter()
+        .map(|placeholder| {
+            let at = placeholder.index as usize;
+            let range = at..at + 1;
+            let shown = !paragraph.get_rects_for_range(range, RectHeightStyle::Tight, RectWidthStyle::Tight).is_empty();
+            if shown { boxes.next().and_then(to_point) } else { None }
+        })
+        .collect()
+}
+
+/// Where a no-wrap paragraph starts in its item box: 0 start, 0.5 center, 1 end.
+pub(crate) fn align_fraction(align: TextAlign, rtl: bool) -> f32 {
+    match align {
+        TextAlign::Left => 0.0,
+        TextAlign::Center => 0.5,
+        TextAlign::Right => 1.0,
+        TextAlign::Auto | TextAlign::Justify => {
+            if rtl {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
 }
 
 fn run_text_style(run: &RunStyle, spec: &ParagraphSpec, families: &[Arc<str>]) -> TextStyle {

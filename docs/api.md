@@ -69,6 +69,12 @@ time times the frame rate and the rate, so a slow frame skips frames and does no
 is paused. Seeking backwards is exact only for code whose output is a function of the frame: a component's own timers and
 signals keep their state when the playhead moves back. `<Audio>` renders nothing in a player, so no sound plays there.
 
+In a preview (the window, or `--target web`) a composition's `Date` reads the playhead's frame time, as it does in a
+render; `performance.now()` and timers keep the wall clock, which the player plays on. `Math.random` is not the render's
+sequence: the preview does not seed it the way a render does, and its values follow the order the frames are shown in, so
+the same frame can differ from a render, and from one preview to the next. A composition that needs the same numbers in
+both computes them from the frame.
+
 `nsh-motion/player` resolves through the package's `exports`, or, in a project that ran `nsh-motion preview`, through the
 `nsh.json` aliases that preview adds. `nsh-motion preview` shows the entry's
 compositions in a window built from this component.
@@ -332,7 +338,8 @@ composition registers. System fonts are not used unless the render asks for them
   are used in list order (a generic family stands for Inter where it sits), then the registered families,
   then Inter; a character no family has draws the missing-glyph box. A name that resolves to nothing is
   warned about only when no other name in the list resolves.
-- Variable fonts draw their default instance; the requested weight does not set their axes.
+- A variable font takes the requested weight as its `wght` axis, so 500 and 700 draw different outlines. Its
+  `opsz` and `slnt` axes keep their defaults.
 - A TrueType collection registers its first font only.
 - A registered face of a bundled family, such as Inter, comes before the bundled faces: at the same weight
   and slant it replaces the bundled face. Two registered faces with the same family, weight and slant:

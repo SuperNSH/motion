@@ -71,7 +71,6 @@
 //! A style with any of these is counted once in [`SceneStats::unsupported_effects`]; the rest of
 //! the style still applies.
 //!
-//! - `mixBlendMode: plus-darker`: Skia has no linear burn, so the layer draws as normal.
 //! - `glassEffect`, `glassTintColor`, `backdropMaterial`, `macOsBackdrop` and `windowsBackdrop`:
 //!   operating system materials that do not exist offscreen.
 //!
