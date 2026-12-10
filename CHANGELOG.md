@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: what an app logs (`console.log`, NSH's warnings such as an image path it cannot load) is printed on stderr.
+- `nsh-motion`: `--props @file.json` reads the props from a file; `still -o` refuses extensions other than `.png`, `.jpg` and `.jpeg`.
 - `nsh-render`: renders start faster: the bundled fonts are parsed once per process, so without `--system-fonts` no painter thread reads the system's font list.
 - `nsh-motion`: `--codec hevc-alpha` writes Apple's HEVC with alpha (macOS only: `.mov` with either encoder, `.mp4` with ffmpeg) and keeps the background's transparency; other platforms refuse it. `nsh-media`: `Codec::HevcAlpha`.
 - `nsh-motion`: a frame that fails to paint ends the render at once; Ctrl-C ends a `<Video>` decode at once; sound mounted by a scroll is in the mix.

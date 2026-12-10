@@ -124,7 +124,7 @@ struct RenderArgs {
     /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
     #[arg(long, value_name = "FPS")]
     fps: Option<f64>,
-    /// A JSON object merged over the composition's defaultProps.
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
     /// Write a blake3 hash of every frame's RGBA to PATH.
@@ -148,7 +148,7 @@ struct RenderArgs {
 struct StillArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
-    /// The output PNG.
+    /// The output image: .png, .jpg or .jpeg.
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
     /// The composition frame to render.
@@ -163,7 +163,7 @@ struct StillArgs {
     /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
     #[arg(long, value_name = "FPS")]
     fps: Option<f64>,
-    /// A JSON object merged over the composition's defaultProps.
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
     /// JPEG quality, 1-100; a .png output ignores it.
@@ -202,7 +202,7 @@ struct FramesArgs {
     /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
     #[arg(long, value_name = "FPS")]
     fps: Option<f64>,
-    /// A JSON object merged over the composition's defaultProps.
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
     /// The image format: png keeps alpha, jpeg composites over opaque black.
@@ -267,7 +267,7 @@ struct PreviewArgs {
     /// Device pixels per point (with --video or --exact); defaults to 0.5.
     #[arg(long, requires = "mode")]
     scale: Option<f32>,
-    /// A JSON object merged over the composition's defaultProps (with --video or --exact).
+    /// A JSON object, or @file.json, merged over the composition's defaultProps (with --video or --exact).
     #[arg(long, requires = "mode")]
     props: Option<String>,
     /// Suppress the progress line (with --video).
@@ -375,6 +375,7 @@ pub fn run(extensions: Extensions) -> ExitCode {
         Ok(None) => {}
         Err(error) => return failed(error),
     }
+    crate::app_log::print_to_stderr();
     let cancel = Cancel::new();
     let interruptible = matches!(cli.command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_));
     if interruptible && let Err(error) = install_interrupt(cancel.clone()) {
@@ -523,7 +524,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
     job.scale = args.scale;
     job.fps = args.fps;
     job.props = parse_props(args.props.as_deref())?;
-    job.format = still_format(&args.output, args.quality);
+    job.format = still_format(&args.output, args.quality)?;
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     system_fonts_note(args.system_fonts);
@@ -893,20 +894,31 @@ fn motion_blur(samples: Option<u32>, shutter: Option<f64>) -> Result<Option<Moti
     }
 }
 
-/// The format `still -o` writes: JPEG for a `.jpg` or `.jpeg` output, PNG for anything else.
-fn still_format(output: &Path, quality: u8) -> ImageFormat {
+/// The format `still -o` writes: PNG for a `.png` output, JPEG for a `.jpg` or `.jpeg` one. Any other name is refused
+/// before a frame renders, so no file is written under the wrong extension.
+fn still_format(output: &Path, quality: u8) -> Result<ImageFormat, Error> {
     match output.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
-        Some("jpg" | "jpeg") => ImageFormat::Jpeg { quality },
-        _ => ImageFormat::Png,
+        Some("png") => Ok(ImageFormat::Png),
+        Some("jpg" | "jpeg") => Ok(ImageFormat::Jpeg { quality }),
+        _ => Err(Error::invalid(format!("a still is written as .png, .jpg or .jpeg; got {}", output.display()))),
     }
 }
 
 fn parse_props(text: Option<&str>) -> Result<Option<Value>, Error> {
     let Some(text) = text else { return Ok(None) };
+    let (source, json) = match text.strip_prefix('@') {
+        Some("") => return Err(Error::invalid("--props @ needs a file name, as in --props @props.json")),
+        Some(path) => {
+            let json = std::fs::read_to_string(path)
+                .map_err(|error| Error::io(format!("reading the --props file {path}"), error))?;
+            (path, json.trim_start_matches('\u{feff}').to_owned())
+        }
+        None => ("--props", text.to_owned()),
+    };
     let value: Value =
-        serde_json::from_str(text).map_err(|error| Error::invalid(format!("--props is not JSON: {error}")))?;
+        serde_json::from_str(&json).map_err(|error| Error::invalid(format!("{source} is not JSON: {error}")))?;
     if !value.is_object() {
-        return Err(Error::invalid("--props must be a JSON object"));
+        return Err(Error::invalid(format!("{source} must be a JSON object")));
     }
     Ok(Some(value))
 }
