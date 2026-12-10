@@ -21,11 +21,13 @@ const INTER_REGULAR: &[u8] = include_bytes!("../fonts/Inter-Regular.ttf");
 const INTER_SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.ttf");
 const INTER_BOLD: &[u8] = include_bytes!("../fonts/Inter-Bold.ttf");
 
-/// One registered font file: the family its name table gives, and its bytes, shared by every painter.
+/// One registered font file: the family its name table gives, its bytes (for the duplicate check), and the
+/// typeface parsed from them, which every painter shares.
 #[derive(Clone)]
 pub(crate) struct RegisteredFont {
     pub(crate) family: Arc<str>,
     pub(crate) data: Data,
+    pub(crate) typeface: Typeface,
 }
 
 /// The fonts an app registers, shared by the engine (the only writer) and every painter.
@@ -60,11 +62,11 @@ impl FontRegistry {
             return Ok(());
         }
         let shared = Data::new_copy(data);
-        if FontMgr::new().new_from_data(shared.clone(), None).is_none() {
+        let Some(typeface) = FontMgr::new().new_from_data(shared.clone(), None) else {
             return Err("not a TrueType or OpenType font".to_owned());
-        }
+        };
         let family = nsh_core::font_family(data)?;
-        self.lock().push(RegisteredFont { family: family.into(), data: shared });
+        self.lock().push(RegisteredFont { family: family.into(), data: shared, typeface });
         Ok(())
     }
 
@@ -93,7 +95,6 @@ enum Entry {
 
 /// One thread's FontCollection: the bundled faces plus the first `version` registered fonts.
 pub(crate) struct FontSet {
-    system: bool,
     collection: FontCollection,
     version: u32,
     /// Registered family names in registration order, each spelled as first registered.
@@ -112,19 +113,23 @@ pub(crate) struct FontSet {
 }
 
 impl FontSet {
-    /// The bundled faces only.
+    /// The bundled faces, and the system's installed families when `system` is set.
     pub(crate) fn new(system: bool) -> Self {
+        Self::with_installed(system.then(FontMgr::new))
+    }
+
+    /// The bundled faces, with the system font manager that answers the families they lack, if any.
+    fn with_installed(installed: Option<FontMgr>) -> Self {
         let bundled = bundled_faces();
-        let collection = collection(&provider(&[], &bundled), system);
+        let collection = collection(&provider(&[], &bundled), installed.as_ref());
         Self {
-            system,
             collection,
             version: 0,
             registered: Vec::new(),
             faces: Vec::new(),
             bundled,
             weight_axis: Vec::new(),
-            installed: system.then(FontMgr::new),
+            installed,
             inter: Arc::from(DEFAULT_FONT_FAMILY),
             resolved: RefCell::new(HashMap::new()),
         }
@@ -140,11 +145,10 @@ impl FontSet {
             return false;
         }
         if version < self.version {
-            *self = Self::new(self.system);
+            *self = Self::with_installed(self.installed.clone());
         }
-        let manager = FontMgr::new();
         for font in registry.range(self.version as usize, version as usize) {
-            let typeface = manager.new_from_data(font.data.clone(), None).expect("registered fonts were validated");
+            let typeface = font.typeface;
             let name = match self.registered.iter().find(|name| name.eq_ignore_ascii_case(&font.family)) {
                 Some(name) => name.clone(),
                 None => {
@@ -159,7 +163,7 @@ impl FontSet {
         }
         self.version = version;
         self.resolved.get_mut().clear();
-        self.collection = collection(&provider(&self.faces, &self.bundled), self.system);
+        self.collection = collection(&provider(&self.faces, &self.bundled), self.installed.as_ref());
         true
     }
 
@@ -242,12 +246,19 @@ fn push_unique(families: &mut Vec<Arc<str>>, family: &Arc<str>) {
     }
 }
 
+/// The bundled faces, parsed once per process: making the font manager that parses them is slow.
+/// Typefaces are thread-safe, so every painter shares these.
 fn bundled_faces() -> Vec<Typeface> {
-    let manager = FontMgr::new();
-    [INTER_REGULAR, INTER_SEMIBOLD, INTER_BOLD]
-        .into_iter()
-        .map(|bytes| manager.new_from_bytes(bytes, None).expect("bundled Inter face is a valid font"))
-        .collect()
+    static FACES: std::sync::OnceLock<Vec<Typeface>> = std::sync::OnceLock::new();
+    FACES
+        .get_or_init(|| {
+            let manager = FontMgr::new();
+            [INTER_REGULAR, INTER_SEMIBOLD, INTER_BOLD]
+                .into_iter()
+                .map(|bytes| manager.new_from_bytes(bytes, None).expect("bundled Inter face is a valid font"))
+                .collect()
+        })
+        .clone()
 }
 
 /// Skia keeps the first face among equal matches, so registered faces come first: they replace bundled
@@ -263,17 +274,58 @@ fn provider(faces: &[(Arc<str>, Typeface)], bundled: &[Typeface]) -> TypefaceFon
     provider
 }
 
-fn collection(provider: &TypefaceFontProvider, system: bool) -> FontCollection {
+fn collection(provider: &TypefaceFontProvider, installed: Option<&FontMgr>) -> FontCollection {
     let mut fonts = FontCollection::new();
-    if system {
+    if let Some(installed) = installed {
         // Registered and bundled families are matched first; the system manager answers the names they
         // lack and the characters no family of a run has.
         fonts.set_asset_font_manager(FontMgr::from(provider.clone()));
-        fonts.set_default_font_manager(FontMgr::new(), Some(DEFAULT_FONT_FAMILY));
+        fonts.set_default_font_manager(installed.clone(), Some(DEFAULT_FONT_FAMILY));
     } else {
         fonts.set_default_font_manager(FontMgr::from(provider.clone()), Some(DEFAULT_FONT_FAMILY));
     }
     // Paragraphs are unique per animated frame; Skia's cache would only thrash. We cache by hash.
     fonts.paragraph_cache_mut().turn_on(false);
     fonts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_faces_are_parsed_once_and_shared() {
+        let ids = |faces: Vec<Typeface>| faces.iter().map(Typeface::unique_id).collect::<Vec<_>>();
+        assert_eq!(ids(bundled_faces()), ids(bundled_faces()));
+    }
+
+    #[test]
+    fn font_sets_synced_to_one_registry_share_its_registered_typeface() {
+        let registry = FontRegistry::new(false);
+        registry
+            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .expect("Custom is a font");
+        let mut first = FontSet::new(false);
+        let mut second = FontSet::new(false);
+        first.sync(&registry, 1);
+        second.sync(&registry, 1);
+        assert_eq!(first.faces[0].1.unique_id(), second.faces[0].1.unique_id());
+    }
+
+    #[test]
+    fn a_font_set_taken_back_to_an_earlier_version_keeps_its_system_fonts() {
+        let registry = FontRegistry::new(true);
+        registry
+            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .expect("Custom is a font");
+        let mut set = FontSet::new(true);
+        set.sync(&registry, 1);
+        set.sync(&registry, 0);
+        assert!(set.faces.is_empty());
+        assert!(set.registered.is_empty());
+        assert!(set.installed.is_some());
+        set.sync(&registry, 1);
+        assert_eq!(set.faces.len(), 1);
+        assert!(set.installed.is_some());
+    }
 }
