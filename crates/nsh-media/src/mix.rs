@@ -12,7 +12,7 @@ use std::{
 use symphonia::{
     core::{
         audio::{AudioBufferRef, Channels, SampleBuffer, SignalSpec},
-        codecs::{CODEC_TYPE_AAC, CODEC_TYPE_NULL, Decoder, DecoderOptions},
+        codecs::{CODEC_TYPE_AAC, CODEC_TYPE_NULL, CodecParameters, Decoder, DecoderOptions},
         errors::Error as SymphoniaError,
         formats::{FormatOptions, FormatReader},
         io::MediaSourceStream,
@@ -136,7 +136,7 @@ fn frames_at(seconds: f64) -> u64 {
 
 enum State {
     Waiting,
-    Playing(Source),
+    Playing(Box<Source>),
     Done,
 }
 
@@ -163,7 +163,7 @@ impl Clip {
             return Ok(());
         }
         if matches!(self.state, State::Waiting) {
-            self.state = State::Playing(Source::open(&self.path)?);
+            self.state = State::Playing(Box::new(Source::open(&self.path)?));
         }
         let (start, first, volume) = (self.start, self.first, self.volume);
         let (from, to) = (start.max(block_start), block_end.min(stop));
@@ -208,6 +208,8 @@ struct Source {
     /// Present when the source rate is not 48 kHz.
     kernel: Option<Kernel>,
     rate: u32,
+    /// The sample rate and channel layout of the decoded audio, known once the first buffer is decoded.
+    format: Option<(u32, Channels)>,
     /// Frames below this index are dropped as they are decoded, so a long trim does not fill the window.
     keep_from: u64,
     /// Leading decoded frames still to drop: the MP4 edit list's lead-in.
@@ -232,53 +234,62 @@ impl Source {
             )
             .map_err(|error| audio_failure(path, &error.to_string()))?;
         let reader = probed.format;
-        // The first track with an audio sample rate: a video-first file has a video track before its audio.
         let (track_id, params) = {
             let track = reader
                 .tracks()
                 .iter()
-                .find(|track| track.codec_params.codec != CODEC_TYPE_NULL && track.codec_params.sample_rate.is_some())
+                .find(|track| is_audio_track(&track.codec_params))
                 .ok_or_else(|| audio_failure(path, "the file has no audio track"))?;
             (track.id, track.codec_params.clone())
         };
-        let rate = params
-            .sample_rate
-            .filter(|rate| *rate > 0)
-            .ok_or_else(|| audio_failure(path, "the sample rate is unknown"))?;
-        let channels = params.channels.ok_or_else(|| audio_failure(path, "the channel layout is unknown"))?;
-        let mix = downmix_weights(channels)
-            .ok_or_else(|| audio_failure(path, "the channel layout cannot be mixed to stereo"))?;
-        let decoder = get_codecs()
-            .make(&params, &DecoderOptions::default())
-            .map_err(|error| audio_failure(path, &format!("no decoder for this codec: {error}")))?;
         let ordinal = reader
             .tracks()
             .iter()
-            .filter(|track| track.codec_params.codec != CODEC_TYPE_NULL && track.codec_params.sample_rate.is_some())
+            .filter(|track| is_audio_track(&track.codec_params))
             .position(|track| track.id == track_id)
             .unwrap_or(0);
-        let skip = lead_in_frames(path, params.codec == CODEC_TYPE_AAC, rate, ordinal);
-        Ok(Self {
+        let decoder = get_codecs()
+            .make(&params, &DecoderOptions::default())
+            .map_err(|error| audio_failure(path, &format!("no decoder for this codec: {error}")))?;
+        let mut source = Self {
             path: path.to_path_buf(),
             reader,
             decoder,
             track_id,
-            mix,
+            mix: Vec::new(),
             buffer: None,
             window: Vec::new(),
             head: 0,
             window_start: 0,
             decoded: 0,
             ended: false,
-            kernel: (rate != MIX_RATE).then(|| Kernel::new(rate)),
-            rate,
+            kernel: None,
+            rate: 0,
+            format: None,
             keep_from: 0,
-            skip,
-        })
+            skip: 0,
+        };
+        // The first decoded buffer gives the rate and the layout, which the container does not always state. Its frames
+        // are kept, so the packet that gives the format is not lost.
+        while source.format.is_none() && !source.ended {
+            source.decode_packet()?;
+        }
+        // The lead-in is counted in the decoded rate. Frames already kept are dropped first; the rest is skipped later.
+        let lead = lead_in_frames(path, params.codec == CODEC_TYPE_AAC, source.rate, ordinal);
+        let dropped = usize::try_from(lead).unwrap_or(usize::MAX).min(source.window.len());
+        source.window.drain(..dropped);
+        source.skip = lead - dropped as u64;
+        source.decoded = source.window.len() as u64;
+        source.window_start = 0;
+        source.head = 0;
+        Ok(source)
     }
 
     /// The stereo frame at 48 kHz index `index`, or `None` once the source has run out.
     fn frame(&mut self, index: u64) -> Result<Option<[f32; 2]>, MediaError> {
+        if self.format.is_none() {
+            return Ok(None);
+        }
         let Some(kernel) = self.kernel.as_ref() else {
             self.keep_from = index;
             self.ensure(index)?;
@@ -364,21 +375,49 @@ impl Source {
         }
         match self.decoder.decode(&packet) {
             Ok(decoded) => {
+                let spec = (decoded.spec().rate, decoded.spec().channels);
+                match self.format {
+                    None => {
+                        let mix = downmix_weights(spec.1)
+                            .ok_or_else(|| audio_failure(&self.path, "the channel layout cannot be mixed to stereo"))?;
+                        self.mix = mix;
+                        self.rate = spec.0;
+                        self.kernel = (spec.0 != MIX_RATE).then(|| Kernel::new(spec.0));
+                        self.format = Some(spec);
+                    }
+                    Some(known) if known != spec => {
+                        return Err(audio_failure(
+                            &self.path,
+                            "the sample rate or channel layout changes in the middle of the file",
+                        ));
+                    }
+                    Some(_) => {}
+                }
                 self.decoded += push_frames(&mut self.buffer, &mut self.window, &self.mix, &mut self.skip, decoded);
             }
-            // A packet that does not decode is replaced by silence of its length, so later audio stays in place.
+            // A packet that does not decode is replaced by silence of its length, so later audio stays in place. Before
+            // the format is known there is no length to use, so the packet is skipped.
             Err(SymphoniaError::DecodeError(_)) => {
-                self.decoded += push_silence(&mut self.window, &mut self.skip, packet.dur());
+                if self.format.is_some() {
+                    self.decoded += push_silence(&mut self.window, &mut self.skip, packet.dur());
+                }
             }
             Err(SymphoniaError::ResetRequired) => {
                 self.decoder.reset();
-                self.decoded += push_silence(&mut self.window, &mut self.skip, packet.dur());
+                if self.format.is_some() {
+                    self.decoded += push_silence(&mut self.window, &mut self.skip, packet.dur());
+                }
             }
             Err(error) => return Err(audio_error(&self.path, error)),
         }
         self.forget_before(self.keep_from);
         Ok(())
     }
+}
+
+/// Whether a track is audio: it has a codec and an audio sample rate or channel layout. Video tracks have neither.
+fn is_audio_track(params: &CodecParameters) -> bool {
+    params.codec != CODEC_TYPE_NULL && (params.sample_rate.is_some() || params.channels.is_some())
 }
 
 /// The frames an MP4 audio track starts late by: the edit list's media time, or the AAC priming when the file has no

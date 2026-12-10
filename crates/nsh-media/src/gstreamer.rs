@@ -612,12 +612,13 @@ mod tests {
             "x264enc pass=qual quantizer=18",
             "avenc_aac bitrate=192000",
         );
-        assert!(tokens.iter().all(|token| token != "!" || token.len() == 1));
-        assert!(tokens.iter().all(|token| !token.contains(" ! ")), "{tokens:?}");
-        assert!(tokens.iter().all(|token| !token.contains(' ') || token.starts_with("location=\"")), "{tokens:?}");
+        // A location token is one quoted value, so it may hold spaces and `!`; every other token is a word or a link.
+        let words: Vec<&String> = tokens.iter().filter(|token| !token.starts_with("location=")).collect();
+        assert!(words.iter().all(|token| !token.contains(' ')), "{tokens:?}");
         assert_eq!(tokens[0], "mp4mux");
         assert_eq!(tokens[1], "name=mux");
         assert!(tokens.contains(&"location=\"/tmp/out put.mp4\"".to_string()), "{tokens:?}");
+        assert!(tokens.contains(&"location=\"/tmp/mix ! 1.wav\"".to_string()), "{tokens:?}");
     }
 
     #[test]
