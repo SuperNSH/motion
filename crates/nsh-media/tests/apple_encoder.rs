@@ -9,7 +9,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{can_run, encode, first_frame_rgba, gradient, native_config, watchdog};
+use common::{
+    can_run, encode, first_frame_rgba, first_frame_rgba_hevc_alpha, gradient, hevc_alpha_decode_gap, native_config,
+    watchdog,
+};
 use nsh_media::{AudioInput, Codec, Encoder, Fps, Frame, FrameSize, MediaError, code, probe};
 
 #[test]
@@ -168,4 +171,41 @@ fn ogg_audio_is_refused_with_a_hint() {
             }
         }
     });
+}
+
+#[test]
+fn hevc_alpha_keeps_premultiplied_alpha() {
+    if !can_run("hevc_alpha_keeps_premultiplied_alpha", Codec::HevcAlpha) {
+        return;
+    }
+    if let Some(why) = hevc_alpha_decode_gap() {
+        eprintln!("note: skipping hevc_alpha_keeps_premultiplied_alpha: {why}");
+        return;
+    }
+    watchdog(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let size = FrameSize::new(64, 64);
+        let output = dir.path().join("alpha.mov");
+        let config = native_config(&output, size, Fps::new(30, 1), 1, Codec::HevcAlpha);
+        // Straight red at alpha 128 is stored premultiplied, so the red reads back as about 128.
+        encode(config, [Frame::filled(size, [255, 0, 0, 128])]).unwrap();
+        assert_eq!(probe(&output).unwrap().codec, "hevc");
+        let pixels = first_frame_rgba_hevc_alpha(&output, size);
+        let centre = (32 * 64 + 32) * 4;
+        for (channel, expected) in [(0, 128u8), (1, 0), (2, 0), (3, 128)] {
+            let got = pixels[centre + channel];
+            assert!(got.abs_diff(expected) <= 8, "channel {channel} is {got}, expected {expected}");
+        }
+    });
+}
+
+#[test]
+fn hevc_alpha_to_mp4_is_refused_by_the_native_encoder() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("alpha.mp4");
+    let config = native_config(&output, FrameSize::new(64, 64), Fps::new(30, 1), 1, Codec::HevcAlpha);
+    let error = Encoder::spawn(config).err().expect("the native encoder refuses .mp4 for HEVC with alpha");
+    assert_eq!(error.code(), code::INVALID_CONFIG, "{error}");
+    assert!(error.to_string().contains(".mov"), "{error}");
+    assert!(!output.exists(), "a refused encode left a file behind");
 }

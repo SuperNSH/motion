@@ -406,3 +406,20 @@ fn a_wav_cut_off_in_its_data_chunk_never_hangs_the_encode() {
         }
     });
 }
+
+/// HEVC with alpha is Apple's VideoToolbox format, so no other platform or backend may start it.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn hevc_alpha_is_refused_off_macos_whatever_the_backend() {
+    use nsh_media::Backend;
+    let dir = tempfile::tempdir().unwrap();
+    for backend in [Backend::Auto, Backend::Ffmpeg, Backend::Native] {
+        let error = nsh_media::check_backend(backend, Codec::HevcAlpha).expect_err("HEVC with alpha is refused");
+        assert_eq!(error.code(), code::INVALID_CONFIG, "{backend:?}: {error}");
+    }
+    let output = dir.path().join("refused.mov");
+    let config = native_config(&output, FrameSize::new(320, 180), Fps::new(30, 1), 30, Codec::HevcAlpha);
+    let error = Encoder::spawn(config).err().expect("the encoder refuses HEVC with alpha");
+    assert_eq!(error.code(), code::INVALID_CONFIG, "{error}");
+    assert!(!output.exists(), "a refused encode left a file behind");
+}

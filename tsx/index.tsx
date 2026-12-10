@@ -69,7 +69,8 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
   seed?: number;
   /**
    * What the scene is cleared to: any CSS color, `"transparent"` included. PNG stills and frames, MOV
-   * (ProRes 4444) and WebM (VP9) keep the alpha; H.264, HEVC and ProRes 422 composite over opaque black. Default `"#000000"`.
+   * (ProRes 4444 and HEVC with alpha) and WebM (VP9) keep the alpha; H.264, HEVC and ProRes 422 composite over opaque
+   * black. Default `"#000000"`.
    */
   background?: string;
   /**

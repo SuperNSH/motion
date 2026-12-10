@@ -58,7 +58,7 @@ pub fn platform_codecs() -> Vec<Codec> {
 pub fn extension(codec: Codec) -> &'static str {
     match codec {
         Codec::Vp9 => "webm",
-        Codec::ProRes422 | Codec::ProRes4444 => "mov",
+        Codec::ProRes422 | Codec::ProRes4444 | Codec::HevcAlpha => "mov",
         Codec::H264 | Codec::Hevc => "mp4",
     }
 }
@@ -163,6 +163,36 @@ pub fn first_frame_rgba(path: &Path, size: FrameSize) -> Vec<u8> {
         .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "ffmpeg could not decode {}", path.display());
+    assert_eq!(output.stdout.len(), size.rgba_len(), "decoded frame size");
+    output.stdout
+}
+
+/// Why HEVC with alpha cannot be checked here, or `None`. ffmpeg decodes the alpha layer from version 8; older
+/// versions drop it, so a check on the alpha would fail for the wrong reason.
+pub fn hevc_alpha_decode_gap() -> Option<String> {
+    let version = Command::new(nsh_media::ffmpeg_binary()).arg("-version").output().ok().and_then(|output| {
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.split_whitespace().nth(2)?.split('.').next()?.parse::<u32>().ok()
+    });
+    match version {
+        Some(major) if major >= 8 => None,
+        Some(major) => {
+            Some(format!("ffmpeg {major} drops the alpha layer of HEVC with alpha; ffmpeg 8 or later keeps it"))
+        }
+        None => Some("ffmpeg's version is not a release number, so its HEVC with alpha decoding is unknown".into()),
+    }
+}
+
+/// The first frame of a HEVC with alpha file as straight RGBA: the alpha layer is decoded and the colour uses
+/// BT.709, as the file is tagged.
+pub fn first_frame_rgba_hevc_alpha(path: &Path, size: FrameSize) -> Vec<u8> {
+    let output = Command::new(nsh_media::ffmpeg_binary())
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", "scale=in_color_matrix=bt709:in_range=tv,format=rgba", "-f", "rawvideo", "-"])
         .output()
         .unwrap();
     assert!(output.status.success(), "ffmpeg could not decode {}", path.display());

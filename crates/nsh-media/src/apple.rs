@@ -1,4 +1,4 @@
-//! The native macOS encoder. AVAssetWriter drives VideoToolbox for H.264 and HEVC, and its ProRes
+//! The native macOS encoder. AVAssetWriter drives VideoToolbox for H.264, HEVC and HEVC with alpha, and its ProRes
 //! encoders for ProRes; audio goes through an AAC input.
 //!
 //! Frames are written into pixel buffers from the adaptor's pool and appended with exact presentation
@@ -25,18 +25,20 @@ use objc2_av_foundation::{
     AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterStatus, AVFileType,
     AVFileTypeMPEG4, AVFileTypeQuickTimeMovie, AVMediaTypeVideo, AVVideoAllowFrameReorderingKey,
     AVVideoAverageBitRateKey, AVVideoCodecKey, AVVideoCodecType, AVVideoCodecTypeAppleProRes422HQ,
-    AVVideoCodecTypeAppleProRes4444, AVVideoCodecTypeH264, AVVideoCodecTypeHEVC, AVVideoColorPrimaries_ITU_R_709_2,
-    AVVideoColorPrimariesKey, AVVideoColorPropertiesKey, AVVideoCompressionPropertiesKey,
-    AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey, AVVideoProfileLevelH264HighAutoLevel, AVVideoProfileLevelKey,
-    AVVideoQualityKey, AVVideoTransferFunction_ITU_R_709_2, AVVideoTransferFunctionKey, AVVideoWidthKey,
-    AVVideoYCbCrMatrix_ITU_R_709_2, AVVideoYCbCrMatrixKey,
+    AVVideoCodecTypeAppleProRes4444, AVVideoCodecTypeH264, AVVideoCodecTypeHEVC, AVVideoCodecTypeHEVCWithAlpha,
+    AVVideoColorPrimaries_ITU_R_709_2, AVVideoColorPrimariesKey, AVVideoColorPropertiesKey,
+    AVVideoCompressionPropertiesKey, AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey,
+    AVVideoProfileLevelH264HighAutoLevel, AVVideoProfileLevelKey, AVVideoQualityKey,
+    AVVideoTransferFunction_ITU_R_709_2, AVVideoTransferFunctionKey, AVVideoWidthKey, AVVideoYCbCrMatrix_ITU_R_709_2,
+    AVVideoYCbCrMatrixKey,
 };
 use objc2_core_foundation::{CFRetained, CFString, CFType};
 use objc2_core_media::CMTime;
 use objc2_core_video::{
     CVAttachmentMode, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
     CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
-    CVPixelBufferUnlockBaseAddress, kCVImageBufferAlphaChannelMode_StraightAlpha, kCVImageBufferAlphaChannelModeKey,
+    CVPixelBufferUnlockBaseAddress, kCVImageBufferAlphaChannelMode_PremultipliedAlpha,
+    kCVImageBufferAlphaChannelMode_StraightAlpha, kCVImageBufferAlphaChannelModeKey,
     kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey,
     kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferTransferFunctionKey,
     kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrixKey, kCVPixelBufferHeightKey,
@@ -93,16 +95,17 @@ impl AppleCancel {
 
 /// A video encode through AVAssetWriter, with an optional AAC audio input.
 ///
-/// Available on macOS only. Frames are straight RGBA like the ffmpeg path. Colour is composited over
-/// black, and the codec's own YCbCr conversion is tagged BT.709.
+/// Available on macOS only. Frames are straight RGBA like the ffmpeg path. H.264, HEVC and ProRes 422 composite over
+/// black, ProRes 4444 keeps straight colour, and HEVC with alpha keeps alpha with premultiplied colour. The YCbCr
+/// conversion is tagged BT.709.
 pub struct AppleEncoder {
     config: EncoderConfig,
     writer: Retained<AVAssetWriter>,
     video: Retained<AVAssetWriterInput>,
     adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
     audio: Option<audio::AudioFeed>,
-    /// ProRes 4444 keeps alpha; the other codecs write opaque pixels.
-    keep_alpha: bool,
+    /// How the frame's alpha reaches the codec; see `Alpha`.
+    alpha: Alpha,
     /// The media time scale of the video and the movie; see `media_timescale`.
     timescale: i32,
     cancel: AppleCancel,
@@ -141,7 +144,7 @@ impl AppleEncoder {
         unsafe { writer.setShouldOptimizeForNetworkUse(true) };
         unsafe { writer.setMovieTimeScale(timescale) };
 
-        let (settings, keep_alpha) = video_settings(&config)?;
+        let (settings, alpha) = video_settings(&config)?;
         let video_type = constant!(AVMediaTypeVideo);
         // SAFETY: canApply is asked first, so a rejected setting is an error, not an exception.
         if !unsafe { writer.canApplyOutputSettings_forMediaType(Some(&settings), video_type) } {
@@ -185,7 +188,7 @@ impl AppleEncoder {
             video,
             adaptor,
             audio,
-            keep_alpha,
+            alpha,
             timescale,
             cancel: AppleCancel::default(),
             frames_written: 0,
@@ -409,9 +412,9 @@ impl AppleEncoder {
         let buffer = new_pixel_buffer(&pool)?;
         {
             let lock = PixelLock::new(&buffer)?;
-            fill(&lock, frame, self.keep_alpha)?;
+            fill(&lock, frame, self.alpha)?;
         }
-        attach_tags(&buffer, self.keep_alpha);
+        attach_tags(&buffer, self.alpha);
         // SAFETY: the writer is writing and the input is ready; the adaptor retains the buffer.
         if unsafe { self.adaptor.appendPixelBuffer_withPresentationTime(&buffer, time) } {
             Ok(())
@@ -456,6 +459,11 @@ fn check_stall(quiet_since: Instant, waiting_for: &str) -> Result<(), MediaError
 
 /// Checks what AVFoundation cannot encode, before anything is created.
 fn check_support(config: &EncoderConfig) -> Result<(), MediaError> {
+    if config.codec == Codec::HevcAlpha && config.container()? == Container::Mp4 {
+        return Err(MediaError::invalid_config(
+            "the native encoder writes HEVC with alpha to .mov only; use .mov or --encoder ffmpeg",
+        ));
+    }
     if config.codec == Codec::Vp9 {
         return Err(MediaError::invalid_config("VP9 is not supported by the native encoder; use --encoder ffmpeg"));
     }
@@ -483,13 +491,25 @@ fn reserve_output(output: &std::path::Path) -> Result<(), MediaError> {
     }
 }
 
+/// How a frame's alpha reaches the codec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Alpha {
+    /// No alpha: colour is composited over black and the alpha byte is 255.
+    Opaque,
+    /// Straight colour and alpha, as ProRes 4444 takes them.
+    Straight,
+    /// Colour multiplied by alpha, with the alpha kept: Apple's HEVC with alpha.
+    Premultiplied,
+}
+
 /// The video output settings: codec, size, colour tags and the rate settings the codec accepts.
-fn video_settings(config: &EncoderConfig) -> Result<(Retained<NSDictionary<NSString, AnyObject>>, bool), MediaError> {
-    let (codec_type, keep_alpha): (&AVVideoCodecType, bool) = match config.codec {
-        Codec::H264 => (constant!(AVVideoCodecTypeH264), false),
-        Codec::Hevc => (constant!(AVVideoCodecTypeHEVC), false),
-        Codec::ProRes422 => (constant!(AVVideoCodecTypeAppleProRes422HQ), false),
-        Codec::ProRes4444 => (constant!(AVVideoCodecTypeAppleProRes4444), true),
+fn video_settings(config: &EncoderConfig) -> Result<(Retained<NSDictionary<NSString, AnyObject>>, Alpha), MediaError> {
+    let (codec_type, alpha): (&AVVideoCodecType, Alpha) = match config.codec {
+        Codec::H264 => (constant!(AVVideoCodecTypeH264), Alpha::Opaque),
+        Codec::Hevc => (constant!(AVVideoCodecTypeHEVC), Alpha::Opaque),
+        Codec::HevcAlpha => (constant!(AVVideoCodecTypeHEVCWithAlpha), Alpha::Premultiplied),
+        Codec::ProRes422 => (constant!(AVVideoCodecTypeAppleProRes422HQ), Alpha::Opaque),
+        Codec::ProRes4444 => (constant!(AVVideoCodecTypeAppleProRes4444), Alpha::Straight),
         Codec::Vp9 => return Err(MediaError::invalid_config("VP9 is not supported by the native encoder")),
     };
     let colour = dictionary(vec![
@@ -508,7 +528,7 @@ fn video_settings(config: &EncoderConfig) -> Result<(Retained<NSDictionary<NSStr
         let compression = compression_properties(config)?;
         entries.push((constant!(AVVideoCompressionPropertiesKey), object(&*compression)));
     }
-    Ok((dictionary(entries), keep_alpha))
+    Ok((dictionary(entries), alpha))
 }
 
 /// Rate control for H.264 and HEVC. A bit rate is an average; a CRF maps to AVVideoQualityKey, which the
@@ -659,7 +679,7 @@ impl Drop for PixelLock<'_> {
 }
 
 /// Writes straight RGBA into a locked BGRA buffer, row by row, honouring the buffer's row stride.
-fn fill(lock: &PixelLock<'_>, frame: &Frame, keep_alpha: bool) -> Result<(), MediaError> {
+fn fill(lock: &PixelLock<'_>, frame: &Frame, alpha: Alpha) -> Result<(), MediaError> {
     let buffer = lock.buffer;
     let size = frame.size();
     let width = CVPixelBufferGetWidth(buffer);
@@ -676,20 +696,32 @@ fn fill(lock: &PixelLock<'_>, frame: &Frame, keep_alpha: bool) -> Result<(), Med
         // SAFETY: the buffer is locked, so `base` is valid for `height` rows of `stride` bytes. This row lies
         // inside those rows, and nothing else references the buffer while the loop runs.
         let target = unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>().add(y * stride), row) };
-        convert_row(source, target, keep_alpha);
+        convert_row(source, target, alpha);
     }
     Ok(())
 }
 
-/// Converts one row of straight RGBA to BGRA. Colour is composited over black, so a pixel with alpha
-/// `a` is written as `c * a / 255`. Opaque pixels are copied unchanged. The alpha byte is kept only
-/// for ProRes 4444; the other codecs write 255.
-fn convert_row(source: &[u8], target: &mut [u8], keep_alpha: bool) {
-    for (pixel, out) in source.as_chunks::<4>().0.iter().zip(target.as_chunks_mut::<4>().0.iter_mut()) {
+/// Converts one row of straight RGBA to BGRA. Colour is multiplied by alpha, so `Opaque` composites over black
+/// and `Premultiplied` is what the codec expects; `Straight` keeps colour. The alpha byte is 255 only for `Opaque`.
+fn convert_row(source: &[u8], target: &mut [u8], alpha: Alpha) {
+    let source = source.as_chunks::<4>().0;
+    let target = target.as_chunks_mut::<4>().0;
+    match alpha {
+        // An opaque row without a transparent pixel needs no multiply: every pixel is swizzled with alpha 255.
+        Alpha::Opaque if source.iter().all(|pixel| pixel[3] == 255) => {
+            swizzle(source, target, |channel, _| channel, |_| 255);
+        }
+        Alpha::Opaque => swizzle(source, target, premultiply, |_| 255),
+        Alpha::Straight => swizzle(source, target, |channel, _| channel, |alpha| alpha),
+        Alpha::Premultiplied => swizzle(source, target, premultiply, |alpha| alpha),
+    }
+}
+
+/// Writes RGBA pixels as BGRA. `colour` maps each colour channel with its pixel's alpha, and `out_alpha` maps the alpha.
+fn swizzle(source: &[[u8; 4]], target: &mut [[u8; 4]], colour: impl Fn(u8, u8) -> u8, out_alpha: impl Fn(u8) -> u8) {
+    for (pixel, out) in source.iter().zip(target.iter_mut()) {
         let [red, green, blue, alpha] = *pixel;
-        // ProRes 4444 keeps straight colour; the other codecs composite over black.
-        let colour = |channel: u8| if keep_alpha || alpha == 255 { channel } else { premultiply(channel, alpha) };
-        *out = [colour(blue), colour(green), colour(red), if keep_alpha { alpha } else { 255 }];
+        *out = [colour(blue, alpha), colour(green, alpha), colour(red, alpha), out_alpha(alpha)];
     }
 }
 
@@ -699,7 +731,7 @@ fn premultiply(channel: u8, alpha: u8) -> u8 {
 }
 
 /// Tags a buffer as BT.709 so the YCbCr conversion uses the same primaries, transfer and matrix as the output.
-fn attach_tags(buffer: &CVPixelBuffer, straight_alpha: bool) {
+fn attach_tags(buffer: &CVPixelBuffer, alpha: Alpha) {
     // SAFETY: the keys and values are CoreVideo's constant strings; ShouldPropagate keeps the tags with the buffer.
     unsafe {
         let primaries: &CFType = kCVImageBufferColorPrimaries_ITU_R_709_2.as_ref();
@@ -708,8 +740,13 @@ fn attach_tags(buffer: &CVPixelBuffer, straight_alpha: bool) {
         buffer.set_attachment(kCVImageBufferTransferFunctionKey, transfer, CVAttachmentMode::ShouldPropagate);
         let matrix: &CFType = kCVImageBufferYCbCrMatrix_ITU_R_709_2.as_ref();
         buffer.set_attachment(kCVImageBufferYCbCrMatrixKey, matrix, CVAttachmentMode::ShouldPropagate);
-        if straight_alpha {
-            let mode: &CFType = kCVImageBufferAlphaChannelMode_StraightAlpha.as_ref();
+        let mode = match alpha {
+            Alpha::Opaque => None,
+            Alpha::Straight => Some(kCVImageBufferAlphaChannelMode_StraightAlpha),
+            Alpha::Premultiplied => Some(kCVImageBufferAlphaChannelMode_PremultipliedAlpha),
+        };
+        if let Some(mode) = mode {
+            let mode: &CFType = mode.as_ref();
             buffer.set_attachment(kCVImageBufferAlphaChannelModeKey, mode, CVAttachmentMode::ShouldPropagate);
         }
     }
@@ -722,29 +759,43 @@ mod tests {
     #[test]
     fn opaque_pixels_are_copied_as_bgra_with_alpha_255() {
         let mut target = [0u8; 8];
-        convert_row(&[1, 2, 3, 255, 4, 5, 6, 255], &mut target, false);
+        convert_row(&[1, 2, 3, 255, 4, 5, 6, 255], &mut target, Alpha::Opaque);
         assert_eq!(target, [3, 2, 1, 255, 6, 5, 4, 255]);
     }
 
     #[test]
     fn transparent_pixels_composite_to_black() {
         let mut target = [9u8; 4];
-        convert_row(&[200, 100, 50, 0], &mut target, false);
+        convert_row(&[200, 100, 50, 0], &mut target, Alpha::Opaque);
         assert_eq!(target, [0, 0, 0, 255]);
     }
 
     #[test]
     fn half_alpha_is_composited_for_opaque_codecs() {
         let mut target = [0u8; 4];
-        convert_row(&[255, 0, 128, 128], &mut target, false);
+        convert_row(&[255, 0, 128, 128], &mut target, Alpha::Opaque);
         assert_eq!(target, [64, 0, 128, 255]);
     }
 
     #[test]
     fn prores_4444_keeps_straight_colour_and_alpha() {
         let mut target = [0u8; 4];
-        convert_row(&[255, 0, 128, 128], &mut target, true);
+        convert_row(&[255, 0, 128, 128], &mut target, Alpha::Straight);
         assert_eq!(target, [128, 0, 255, 128]);
+    }
+
+    #[test]
+    fn opaque_row_mixing_alpha_255_and_128_is_composited_per_pixel() {
+        let mut target = [0u8; 8];
+        convert_row(&[1, 2, 3, 255, 255, 0, 128, 128], &mut target, Alpha::Opaque);
+        assert_eq!(target, [3, 2, 1, 255, 64, 0, 128, 255]);
+    }
+
+    #[test]
+    fn hevc_alpha_premultiplies_colour_and_keeps_alpha() {
+        let mut target = [0u8; 4];
+        convert_row(&[255, 0, 0, 128], &mut target, Alpha::Premultiplied);
+        assert_eq!(target, [0, 0, 128, 128]);
     }
 
     #[test]

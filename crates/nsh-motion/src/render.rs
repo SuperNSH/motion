@@ -725,6 +725,19 @@ impl Sink {
 /// Refuses options that the chosen encoder cannot honour, before the engine starts.
 fn check_job(job: &RenderJob) -> Result<(), Error> {
     nsh_media::check_backend(job.backend, job.codec).map_err(Error::Media)?;
+    // HEVC with alpha has no software encoder, so this is refused before the engine starts, not by the encoder.
+    if job.codec == Codec::HevcAlpha && job.hardware == Hardware::Software {
+        return Err(Error::invalid("HEVC with alpha needs VideoToolbox; use --hardware auto"));
+    }
+    // AVAssetWriter writes HEVC with alpha to .mov only, so the native backend refuses .mp4 before the engine starts.
+    if job.codec == Codec::HevcAlpha
+        && job.backend == Backend::Native
+        && matches!(nsh_media::Container::from_path(&job.output), Ok(nsh_media::Container::Mp4))
+    {
+        return Err(Error::invalid(
+            "the native encoder writes HEVC with alpha to .mov only; use .mov or --encoder ffmpeg",
+        ));
+    }
     // VideoToolbox exists only on macOS; the native backend would otherwise take it as auto on Windows and Linux.
     if job.backend == Backend::Native && job.hardware == Hardware::VideoToolbox && !cfg!(target_os = "macos") {
         return Err(Error::invalid("--hardware videotoolbox is only available on macOS"));
@@ -906,7 +919,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     let alpha_background = background[3] < 255;
     // A codec without alpha is flattened over black. VP9 keeps its alpha as yuva420p, set below.
     let video_flatten = match &config.mode {
-        Mode::Video { codec, .. } => alpha_background && !matches!(codec, Codec::ProRes4444 | Codec::Vp9),
+        Mode::Video { codec, .. } => {
+            alpha_background && !matches!(codec, Codec::HevcAlpha | Codec::ProRes4444 | Codec::Vp9)
+        }
         _ => false,
     };
 

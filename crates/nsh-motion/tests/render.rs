@@ -1302,3 +1302,75 @@ fn an_fps_override_renders_the_same_frames_at_the_new_rate() {
     assert_eq!(info.frames, 30, "the frame count stays");
     assert_eq!(info.fps.as_arg(), "60/1");
 }
+
+/// The first frame of a HEVC with alpha file as RGBA: the alpha layer is decoded and the colour uses BT.709.
+fn decode_hevc_alpha_frame(path: &Path) -> Vec<u8> {
+    let output = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf", "scale=in_color_matrix=bt709:in_range=tv,format=rgba", "-f", "rawvideo", "-"])
+        .output()
+        .expect("ffmpeg runs");
+    assert!(output.status.success(), "decode failed: {}", String::from_utf8_lossy(&output.stderr));
+    output.stdout
+}
+
+/// Why HEVC with alpha cannot be checked with `backend` here, or `None`. ffmpeg 8 and later decode the alpha
+/// layer, and the ffmpeg backend needs its hevc_videotoolbox encoder.
+fn hevc_alpha_gap(backend: Backend) -> Option<String> {
+    let listing = |args: &[&str]| -> String {
+        Command::new(ffmpeg_binary())
+            .args(args)
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let major = listing(&["-version"])
+        .split_whitespace()
+        .nth(2)
+        .and_then(|version| version.split('.').next())
+        .and_then(|major| major.parse::<u32>().ok());
+    match major {
+        Some(major) if major >= 8 => {}
+        Some(major) => return Some(format!("ffmpeg {major} drops the alpha layer of HEVC with alpha")),
+        None => return Some("ffmpeg's version is not a release number".into()),
+    }
+    if backend == Backend::Ffmpeg && !listing(&["-hide_banner", "-encoders"]).contains("hevc_videotoolbox") {
+        return Some("ffmpeg has no hevc_videotoolbox encoder".into());
+    }
+    None
+}
+
+/// The alpha box through both backends, and through ffmpeg into .mp4. HEVC with alpha keeps the box's alpha, and its
+/// colour is premultiplied.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_hevc_alpha_render_keeps_a_half_transparent_box_as_premultiplied_alpha() {
+    if !have_ffmpeg() {
+        return;
+    }
+    for (backend, extension) in [(Backend::Native, "mov"), (Backend::Ffmpeg, "mov"), (Backend::Ffmpeg, "mp4")] {
+        if let Some(why) = hevc_alpha_gap(backend) {
+            eprintln!("skipping {backend:?} .{extension} HEVC with alpha: {why}");
+            continue;
+        }
+        let dir = scratch(&format!("hevc-alpha-{backend:?}-{extension}"));
+        let output = dir.path().join(format!("alpha.{extension}"));
+        let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
+        job.codec = Codec::HevcAlpha;
+        job.backend = backend;
+        job.composition = Some("alpha".to_owned());
+        job.frames = Some(FrameRange::new(0, 0).unwrap());
+        render(&job, |_| {}).expect("renders");
+        let rgba = decode_hevc_alpha_frame(&output);
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            let offset = (y * 320 + x) * 4;
+            rgba[offset..offset + 4].try_into().expect("four bytes")
+        };
+        assert!(at(5, 5)[3] <= 4, "{backend:?}: {:?}", at(5, 5));
+        let inside = at(80, 80);
+        assert!((120..=136).contains(&inside[3]), "{backend:?}: {inside:?}");
+        // Premultiplied: the red of a pure red box is its alpha, and green and blue stay at zero.
+        assert!(inside[0].abs_diff(inside[3]) <= 12 && inside[1] <= 12 && inside[2] <= 12, "{backend:?}: {inside:?}");
+    }
+}

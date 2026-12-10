@@ -22,8 +22,8 @@
                           ▼
                  nsh_media::OrderedWriter
                           ▼
-                        ffmpeg ── rawvideo RGBA → H.264/HEVC/ProRes/VP9 + AAC/Opus
-                        AVFoundation (macOS) ── BGRA buffers → H.264/HEVC/ProRes + AAC
+                        ffmpeg ── rawvideo RGBA → H.264/HEVC/HEVC with alpha/ProRes/VP9 + AAC/Opus
+                        AVFoundation (macOS) ── BGRA buffers → H.264/HEVC/HEVC with alpha (.mov)/ProRes + AAC
                         Media Foundation (Windows) ── NV12 buffers → H.264/HEVC + AAC, MP4
                         GStreamer (Linux) ── NV12 on stdin → gst-launch-1.0 → H.264/HEVC/VP9 + AAC/Opus
 ```
