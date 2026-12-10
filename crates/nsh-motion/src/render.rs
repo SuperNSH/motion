@@ -955,6 +955,8 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                 let hash = list.hash();
                 subframes.push(list, hash);
             }
+            // A pass is a composition frame, whatever its sub-frames: decoders are aged once per frame.
+            videos.end_pass();
             if frame < range.start {
                 continue;
             }

@@ -20,12 +20,14 @@ use nsh_scene::{
 use crate::{Error, assets::AssetResolver, render::resolve_media};
 
 #[cfg(test)]
+use nsh_media::HARD_DECODER_CAP;
+#[cfg(test)]
 use nsh_scene::display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba};
 
 /// The URL prefix of a `<Video>` picture; the rest is `<t>/<src>`.
 pub(crate) const CARRIER: &str = "asset:/.nsh-motion-video/";
 
-/// Decoders a render runs at once, over every clip.
+/// The decoders a render runs at once, over every clip. A frame may need more than this: see `Decoders`.
 pub(crate) const MAX_DECODERS: usize = 6;
 
 /// A clip as probed, and the file state it was probed under.
@@ -53,7 +55,9 @@ impl VideoFrames {
         Ok(probe(&mut self.sources, &mut self.decoders, &path)?.source.info().has_audio)
     }
 
-    /// Replaces the `<Video>` pictures of `list` with the clips' frames. Other items are left as they are.
+    /// Replaces the `<Video>` pictures of `list` with the clips' frames. An item that cannot be seen (no opacity,
+    /// or an empty box) gets a 1 x 1 transparent picture instead, and its clip is not read. Other items are left as
+    /// they are.
     pub(crate) fn resolve(&mut self, list: &mut DisplayList) -> Result<(), Error> {
         for item in list.items_mut() {
             let DisplayItem::Image(image) = item else {
@@ -62,6 +66,10 @@ impl VideoFrames {
             let Some(carrier) = image.key.strip_prefix(CARRIER).map(str::to_owned) else {
                 continue;
             };
+            if image.opacity <= 0.0 || image.rect.width <= 0.0 || image.rect.height <= 0.0 {
+                image.pixels = Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]) }));
+                continue;
+            }
             let (micros, src) = parse_carrier(&carrier)?;
             let path = resolve_media(&src, &self.assets, "video")?;
             let probed = probe(&mut self.sources, &mut self.decoders, &path)?;
@@ -81,8 +89,12 @@ impl VideoFrames {
             image.natural_size = Some(Size::new(width as f32, height as f32));
             image.pixels = Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()) }));
         }
-        self.decoders.end_pass();
         Ok(())
+    }
+
+    /// Marks the end of a composition frame: the decoders no frame has used for a while are ended.
+    pub(crate) fn end_pass(&mut self) {
+        self.decoders.end_pass();
     }
 }
 
@@ -99,7 +111,7 @@ fn probe<'a>(
     let current = sources.get(path).is_some_and(|probed| probed.len == len && probed.mtime == mtime);
     if !current {
         decoders.forget(path);
-        let source = VideoSource::open(path)?;
+        let source = VideoSource::open(path, &decoders.killer())?;
         sources.insert(path.to_path_buf(), Probed { source, len, mtime });
     }
     Ok(&sources[path])
@@ -187,39 +199,77 @@ mod tests {
         })
     }
 
-    #[test]
-    fn a_series_of_clips_never_runs_more_than_six_decoders() {
-        let dir = tempfile::tempdir().unwrap();
-        let clip = dir.path().join("clip.mov");
+    /// The carrier of `name` at `micros`, in a 64 x 48 list, with the given opacity.
+    fn carrier_item_with(name: &str, micros: u64, opacity: f32) -> DisplayItem {
+        let mut item = carrier_item(name, micros);
+        if let DisplayItem::Image(image) = &mut item {
+            image.opacity = opacity;
+        }
+        item
+    }
+
+    fn clip_copies(dir: &Path, count: usize) -> Option<Vec<String>> {
+        let clip = dir.join("clip.mov");
         let status = std::process::Command::new(nsh_media::ffmpeg_binary())
             .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x48:rate=30:duration=1", "-c:v", "qtrle"])
             .arg(&clip)
             .status();
         if !status.is_ok_and(|status| status.success()) {
             eprintln!("skipping: ffmpeg is not available");
-            return;
+            return None;
         }
-        let names: Vec<String> = (0..12)
-            .map(|index| {
-                let name = format!("copy-{index}.mov");
-                std::fs::copy(&clip, dir.path().join(&name)).unwrap();
-                name
-            })
-            .collect();
+        Some(
+            (0..count)
+                .map(|index| {
+                    let name = format!("copy-{index}.mov");
+                    std::fs::copy(&clip, dir.join(&name)).unwrap();
+                    name
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn clips_of_one_frame_keep_their_decoders_up_to_the_hard_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(names) = clip_copies(dir.path(), 30) else {
+            return;
+        };
         let killer = DecoderKill::default();
         let mut videos = VideoFrames::new(AssetResolver::new(dir.path(), &[]).expect("a resolver"), killer.clone());
-        for frame in 0..4u64 {
+        for frame in 0..2u64 {
             let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
             for name in &names {
                 list.push(carrier_item(name, frame * 33_333));
             }
             videos.resolve(&mut list).unwrap();
-            assert!(killer.running() <= MAX_DECODERS, "{} decoders run", killer.running());
+            videos.end_pass();
+            assert!(killer.running() <= HARD_DECODER_CAP, "{} decoders run", killer.running());
             let shown =
                 list.items().iter().filter(|item| matches!(item, DisplayItem::Image(i) if i.pixels.is_some())).count();
-            assert_eq!(shown, 12, "every clip shows its frame");
+            assert_eq!(shown, 30, "every clip shows its frame");
         }
         drop(videos);
         assert_eq!(killer.running(), 0, "no decoder outlives the render");
+    }
+
+    #[test]
+    fn an_invisible_item_gets_a_transparent_picture_and_its_clip_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+        // The clip does not exist: only a visible item may open it.
+        list.push(carrier_item_with("missing.mov", 0, 0.0));
+        let mut videos =
+            VideoFrames::new(AssetResolver::new(dir.path(), &[]).expect("a resolver"), DecoderKill::default());
+        videos.resolve(&mut list).expect("an invisible item is not an error");
+        let DisplayItem::Image(image) = &list.items()[0] else {
+            panic!("an image");
+        };
+        let pixels = image.pixels.as_ref().expect("a picture");
+        assert_eq!((pixels.width, pixels.height, pixels.rgba.as_slice()), (1, 1, &[0u8, 0, 0, 0][..]));
+
+        let mut visible = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+        visible.push(carrier_item_with("missing.mov", 0, 1.0));
+        assert!(videos.resolve(&mut visible).is_err(), "a visible item of a missing clip is an error");
     }
 }

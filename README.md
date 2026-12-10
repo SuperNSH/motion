@@ -319,7 +319,8 @@ includes the same three features, so CI downloads Skia instead of building it.
   at full decode cost.
 - `<Video>` sound: a clip without an audio track is silent; `playbackRate` other than 1 and `<Loop>` need `muted`.
 - `<Video>` converts HDR and full-range sources to 8-bit sRGB with ffmpeg's default conversion, with no tone mapping.
-- `<Video>` needs ffmpeg 5.1 or newer (it passes `-fps_mode`). Each clip is probed once for the times of its frames.
+- `<Video>` needs ffmpeg 5.1 or newer (it passes `-fps_mode`). Each clip is probed once for the times of its frames. A
+  clip whose packets carry no times is timed by decoding it once, which takes as long as a decode of the clip.
 - The preview window and `<Player>` play no audio: `<Audio>` renders nothing there. `<Player>` runs inside an NSH app
   (`nsh run`), and a render never imports it.
 - Video renders make a cheap engine-only pre-pass over the whole duration to collect `<Audio>`

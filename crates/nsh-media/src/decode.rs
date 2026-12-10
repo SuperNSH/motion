@@ -1,7 +1,7 @@
-//! Frame-accurate reads from a video file. ffprobe lists the presentation time of every frame, and frame `k` is
+//! Frame-accurate reads from a video file. The presentation time of every frame comes from ffprobe, and frame `k` is
 //! the `k`-th of them: the file's own timeline, as a player plays it, so a variable frame rate keeps its timing.
-//! ffmpeg seeks to the midpoint before frame `k`, reads on until `k` and no further. Seeking and reading forward
-//! give the same picture, so the output never depends on which decoder read a frame before.
+//! A decoder starts at a keyframe before frame `k` (see `SourceInfo::decode_start`) and reads on to `k`. Seeking and
+//! reading forward give the same picture, so the output never depends on which decoder read a frame before.
 
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -21,7 +21,7 @@ use serde_json::Value;
 use crate::{
     FrameSize, MediaError,
     ffmpeg::{FfmpegProcess, ffmpeg_binary},
-    probe::{ffprobe_binary, ffprobe_error, number, number_f64, text},
+    probe::{ffprobe_binary, ffprobe_error, number, number_f64, parse_fps, text},
     util::stderr_tail,
 };
 
@@ -29,8 +29,13 @@ use crate::{
 const AHEAD_LIMIT_S: f64 = 2.0;
 /// A decoder no pass has used for this many passes is ended.
 const IDLE_PASSES: u64 = 30;
-/// The stderr a decoder keeps: its last 64 KiB, where ffmpeg's error is.
+/// The stderr a process keeps: its last 64 KiB, where the error is.
 const STDERR_LIMIT: usize = 64 * 1024;
+/// How many frames a decoder may read past a keyframe to reach a frame, before it starts at the nearer keyframe.
+const MAX_LEAD_FRAMES: usize = 600;
+/// The most decoders a pool runs when every one of them was used in the current pass: beyond the pool's limit, a
+/// frame that is needed now is not evicted.
+pub const HARD_DECODER_CAP: usize = 24;
 
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -44,9 +49,13 @@ pub struct SourceInfo {
     pub width: u32,
     /// The picture's height as ffmpeg outputs it.
     pub height: u32,
+    /// The stream's index in the file: ffmpeg maps it as `0:<stream>`.
+    pub stream: u64,
     /// The presentation time of each frame, in seconds on the file's timeline, in order. Frame `k` shows until
     /// `pts[k + 1]`. Packets flagged as discarded (an edit list's pre-roll) are left out.
     pub pts: Vec<f64>,
+    /// The indices of the keyframes, in order.
+    pub keys: Vec<usize>,
     /// Where the file's timeline starts. ffmpeg's `-ss` counts from here.
     pub start_time: f64,
     /// Whether the file has an audio stream.
@@ -71,19 +80,40 @@ impl SourceInfo {
         let at = seconds + 1e-6;
         self.pts.partition_point(|pts| *pts <= at).saturating_sub(1)
     }
+
+    /// The frame a decoder starts at to show frame `k`. Its leading frames (B-frames shown before a keyframe but
+    /// coded after it, with references in the GOP before) decode correctly only from the keyframe before the last
+    /// keyframe at or before `k`, so that is the start, unless it is more than `MAX_LEAD_FRAMES` frames behind `k`:
+    /// then the last keyframe is. A file with no keyframe flags, or where every frame is a keyframe, starts at `k`.
+    pub fn decode_start(&self, k: usize) -> usize {
+        if self.keys.is_empty() || self.keys.len() == self.frames() {
+            return k;
+        }
+        let at_or_before = self.keys.partition_point(|key| *key <= k);
+        let Some(last) = at_or_before.checked_sub(1).map(|index| self.keys[index]) else {
+            return 0;
+        };
+        let before = at_or_before.checked_sub(2).map_or(0, |index| self.keys[index]);
+        if k - before > MAX_LEAD_FRAMES { last } else { before }
+    }
 }
 
-/// Describes a video file with ffprobe: its size, its audio, and the time of every frame.
-pub fn probe_source(path: &Path) -> Result<SourceInfo, MediaError> {
+/// Describes a video file: its size, its audio, and the time and kind of every frame. ffprobe runs as a child that
+/// `killer` lists, so a cancel ends a probe that reads a whole file.
+pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, MediaError> {
     std::fs::metadata(path).map_err(|error| MediaError::io(format!("reading {}", path.display()), error))?;
-    let json = ffprobe(path, &["-show_streams", "-show_format", "-of", "json"])?;
+    let json = ffprobe(path, &["-show_streams", "-show_format", "-of", "json"], killer)?;
     let value: Value =
         serde_json::from_slice(&json).map_err(|error| ffprobe_error(format!("invalid ffprobe JSON: {error}")))?;
     let streams = value["streams"].as_array().ok_or_else(|| ffprobe_error("ffprobe returned no streams"))?;
+    // Cover art is a video stream with `attached_pic`: it is no moving picture.
     let video = streams
         .iter()
-        .find(|stream| stream["codec_type"].as_str() == Some("video"))
+        .find(|stream| {
+            stream["codec_type"].as_str() == Some("video") && stream["disposition"]["attached_pic"].as_i64() != Some(1)
+        })
         .ok_or_else(|| MediaError::NoVideoStream { path: path.display().to_string() })?;
+    let stream = number(video, "index").ok_or_else(|| ffprobe_error("ffprobe gave a video stream no index"))?;
     let (stored_width, stored_height) =
         (number(video, "width").unwrap_or(0) as u32, number(video, "height").unwrap_or(0) as u32);
     if stored_width == 0 || stored_height == 0 {
@@ -100,14 +130,17 @@ pub fn probe_source(path: &Path) -> Result<SourceInfo, MediaError> {
         (false, None) => (stored_width, stored_height),
     };
     let untagged = matches!(video["color_space"].as_str(), None | Some("unknown") | Some("unspecified"));
-    let times = frame_times(path)?;
+    let step = parse_fps(video).map_or(0.0, |fps| 1.0 / fps.as_f64());
+    let (times, keys) = frame_times(path, stream, step, killer)?;
     let codec = text(video, "codec_name").unwrap_or_default();
     let vp9_alpha = codec == "vp9" && tag(video, "alpha_mode").as_deref() == Some("1");
     Ok(SourceInfo {
         codec,
         width,
         height,
+        stream,
         pts: times,
+        keys,
         start_time: number_f64(&value["format"], "start_time").filter(|start| start.is_finite()).unwrap_or(0.0),
         has_audio: streams.iter().any(|stream| stream["codec_type"].as_str() == Some("audio")),
         vp9_alpha,
@@ -116,44 +149,158 @@ pub fn probe_source(path: &Path) -> Result<SourceInfo, MediaError> {
     })
 }
 
-/// The presentation time of every video packet, in order. Packets without a time, and those flagged as discarded,
-/// are not frames a player shows.
-fn frame_times(path: &Path) -> Result<Vec<f64>, MediaError> {
-    let listing =
-        ffprobe(path, &["-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"])?;
-    let mut times: Vec<f64> = String::from_utf8_lossy(&listing)
-        .lines()
+/// The presentation time and keyframe flag of every frame of `stream`, in presentation order.
+///
+/// Packets carry a presentation time in the containers that have one. When any packet lacks it, the times come from
+/// the decoder instead (`best_effort_timestamp_time`): decode times (dts) are the decode order, which is not the
+/// presentation timeline when there are B-frames, so they would place the frames one or more frames off.
+fn frame_times(
+    path: &Path,
+    stream: u64,
+    step: f64,
+    killer: &DecoderKill,
+) -> Result<(Vec<f64>, Vec<usize>), MediaError> {
+    let select = stream.to_string();
+    let packets = ffprobe(
+        path,
+        &["-select_streams", &select, "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"],
+        killer,
+    )?;
+    let mut frames: Vec<(f64, bool)> = {
+        let rows = parse_packet_rows(&String::from_utf8_lossy(&packets));
+        if rows.iter().all(|(pts, _)| pts.is_some()) {
+            rows.into_iter().filter_map(|(pts, key)| pts.map(|pts| (pts, key))).collect()
+        } else {
+            let listing = ffprobe(
+                path,
+                &[
+                    "-select_streams",
+                    &select,
+                    "-show_entries",
+                    "frame=best_effort_timestamp_time,key_frame",
+                    "-of",
+                    "csv=p=0",
+                ],
+                killer,
+            )?;
+            parse_frame_rows(&String::from_utf8_lossy(&listing), step)
+        }
+    };
+    frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if frames.is_empty() {
+        return Err(ffprobe_error(format!("{} has no frame times", path.display())));
+    }
+    let keys = frames.iter().enumerate().filter(|(_, (_, key))| *key).map(|(index, _)| index).collect();
+    Ok((frames.into_iter().map(|(time, _)| time).collect(), keys))
+}
+
+/// The `pts_time,flags` rows of packets, without the discarded ones: each row is a time (if any) and a keyframe.
+fn parse_packet_rows(text: &str) -> Vec<(Option<f64>, bool)> {
+    text.lines()
         .filter_map(|line| {
             let (pts, flags) = line.split_once(',')?;
             if flags.contains('D') {
                 return None;
             }
-            pts.trim().parse::<f64>().ok().filter(|time| time.is_finite())
+            let time = pts.trim().parse::<f64>().ok().filter(|time| time.is_finite());
+            Some((time, flags.contains('K')))
         })
-        .collect();
-    times.sort_by(f64::total_cmp);
-    if times.is_empty() {
-        return Err(ffprobe_error(format!("{} has no frame times", path.display())));
-    }
-    Ok(times)
+        .collect()
 }
 
-fn ffprobe(path: &Path, args: &[&str]) -> Result<Vec<u8>, MediaError> {
+/// The `best_effort_timestamp_time,key_frame` rows of decoded frames. A frame without a time takes the previous
+/// frame's time plus one frame.
+fn parse_frame_rows(text: &str, step: f64) -> Vec<(f64, bool)> {
+    let mut previous: Option<f64> = None;
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let Some((time, key)) = line.split_once(',') else {
+            continue;
+        };
+        let time = match time.trim().parse::<f64>().ok().filter(|time| time.is_finite()) {
+            Some(time) => time,
+            None => previous.map_or(0.0, |previous| previous + step),
+        };
+        previous = Some(time);
+        rows.push((time, key.trim() == "1"));
+    }
+    rows
+}
+
+/// Runs ffprobe with `args` on `path` and returns its stdout. The child is listed by `killer` while it runs.
+fn ffprobe(path: &Path, args: &[&str], killer: &DecoderKill) -> Result<Vec<u8>, MediaError> {
     let binary = ffprobe_binary();
-    let output = Command::new(&binary).args(["-v", "error"]).args(args).arg(path).output().map_err(|error| {
+    let mut command = Command::new(&binary);
+    command
+        .args(["-v", "error"])
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    let mut child = command.spawn().map_err(|error| {
         if error.kind() == ErrorKind::NotFound {
             MediaError::ffprobe_not_found(&binary)
         } else {
             MediaError::io(format!("run {binary}"), error)
         }
     })?;
-    if !output.status.success() {
+    let (Some(mut stdout), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(MediaError::io("ffprobe pipes", std::io::Error::other("ffprobe's pipes were not created")));
+    };
+    let process = FfmpegProcess::new(child);
+    let id = killer.register(process.clone());
+    let stderr = match drain_capped(&binary, stderr_pipe) {
+        Ok(handle) => handle,
+        Err(error) => {
+            process.kill();
+            let _ = process.wait(None);
+            killer.unregister(id);
+            return Err(error);
+        }
+    };
+    let mut output = Vec::new();
+    let read = stdout.read_to_end(&mut output);
+    let status = process.wait(None);
+    killer.unregister(id);
+    let stderr = stderr.join().unwrap_or_default();
+    let status = status.map_err(|error| MediaError::io("wait for ffprobe", error))?;
+    if read.is_err() || !status.success() {
         return Err(MediaError::FfprobeFailed {
-            message: format!("{binary} exited with {}", output.status),
-            stderr_tail: stderr_tail(&String::from_utf8_lossy(&output.stderr)),
+            message: format!("{binary} exited with {status}"),
+            stderr_tail: stderr_tail(&stderr),
         });
     }
-    Ok(output.stdout)
+    Ok(output)
+}
+
+/// Reads a child's stderr on its own thread, keeping its last `STDERR_LIMIT` bytes: the child never blocks on a full
+/// pipe, and the error it ends with is there.
+fn drain_capped(name: &str, pipe: impl Read + Send + 'static) -> Result<JoinHandle<String>, MediaError> {
+    thread::Builder::new()
+        .name(format!("nsh-media-{name}-stderr"))
+        .spawn(move || {
+            let mut pipe = pipe;
+            let mut kept = Vec::new();
+            let mut chunk = [0u8; 8192];
+            while let Ok(read) = pipe.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                kept.extend_from_slice(&chunk[..read]);
+                if kept.len() > STDERR_LIMIT {
+                    kept.drain(..kept.len() - STDERR_LIMIT);
+                }
+            }
+            String::from_utf8_lossy(&kept).into_owned()
+        })
+        .map_err(|error| MediaError::io("spawn the stderr thread", error))
 }
 
 /// Whether the picture is turned a quarter turn, which swaps its width and height. Read from the display
@@ -188,9 +335,9 @@ pub struct VideoSource {
 }
 
 impl VideoSource {
-    /// Probes `path`. No decoder starts until a frame is read.
-    pub fn open(path: &Path) -> Result<Self, MediaError> {
-        Ok(Self { path: path.to_path_buf(), info: Arc::new(probe_source(path)?) })
+    /// Probes `path`, with ffprobe listed by `killer`. No decoder starts until a frame is read.
+    pub fn open(path: &Path, killer: &DecoderKill) -> Result<Self, MediaError> {
+        Ok(Self { path: path.to_path_buf(), info: Arc::new(probe_source(path, killer)?) })
     }
 
     /// The file this source reads.
@@ -259,7 +406,7 @@ impl Picture {
     }
 }
 
-/// The decoders a render has running. The thread that runs the cancel clock kills them, which ends any read
+/// The ffmpeg processes of a render. The thread that runs the cancel clock kills them, which ends any read
 /// blocked on one.
 #[derive(Clone, Debug, Default)]
 pub struct DecoderKill(Arc<Mutex<Running>>);
@@ -271,14 +418,14 @@ struct Running {
 }
 
 impl DecoderKill {
-    /// Kills every decoder running now. Safe from any thread; a decoder started afterwards needs another call.
+    /// Kills every process running now. Safe from any thread; a process started afterwards needs another call.
     pub fn kill_all(&self) {
         for (_, process) in &lock(&self.0).processes {
             process.kill();
         }
     }
 
-    /// How many decoders are running.
+    /// How many processes are running.
     pub fn running(&self) -> usize {
         lock(&self.0).processes.len()
     }
@@ -310,11 +457,12 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn open(source: &VideoSource, k: usize, killer: &DecoderKill) -> Result<Self, MediaError> {
+    /// Starts ffmpeg at frame `start`, which is seeked to; the frames it outputs begin there.
+    fn open(source: &VideoSource, start: usize, killer: &DecoderKill) -> Result<Self, MediaError> {
         let binary = ffmpeg_binary();
         let mut command = Command::new(&binary);
         command
-            .args(decode_arguments(source, source.seek_for(k)))
+            .args(decode_arguments(source, source.seek_for(start)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -336,28 +484,12 @@ impl Decoder {
             return Err(MediaError::io("ffmpeg pipes", std::io::Error::other("ffmpeg's pipes were not created")));
         };
         let process = FfmpegProcess::new(child);
-        // Drained on its own thread, so ffmpeg never blocks on a full stderr pipe. Only the end is kept.
-        let stderr = thread::Builder::new().name("nsh-media-decode-stderr".into()).spawn(move || {
-            let mut pipe = stderr_pipe;
-            let mut kept = Vec::new();
-            let mut chunk = [0u8; 8192];
-            while let Ok(read) = pipe.read(&mut chunk) {
-                if read == 0 {
-                    break;
-                }
-                kept.extend_from_slice(&chunk[..read]);
-                if kept.len() > STDERR_LIMIT {
-                    kept.drain(..kept.len() - STDERR_LIMIT);
-                }
-            }
-            String::from_utf8_lossy(&kept).into_owned()
-        });
-        let stderr = match stderr {
+        let stderr = match drain_capped("decode", stderr_pipe) {
             Ok(handle) => handle,
             Err(error) => {
                 process.kill();
                 let _ = process.wait(None);
-                return Err(MediaError::io("spawn the ffmpeg stderr thread", error));
+                return Err(error);
             }
         };
         let id = killer.register(process.clone());
@@ -417,7 +549,9 @@ fn decode_arguments(source: &VideoSource, start: Option<f64>) -> Vec<OsString> {
     }
     args.push("-i".into());
     args.push(source.path().as_os_str().to_owned());
-    args.extend(["-map", "0:v:0", "-fps_mode", "passthrough"].map(OsString::from));
+    args.push("-map".into());
+    args.push(format!("0:{}", info.stream).into());
+    args.extend(["-fps_mode", "passthrough"].map(OsString::from));
     if let Some(filter) = source.filter() {
         args.push("-vf".into());
         args.push(filter.into());
@@ -441,25 +575,33 @@ struct Reader {
     stamp: u64,
 }
 
-/// The decoders of a render: at most `limit` ffmpeg processes at once, over all files. A frame is read from the
-/// reader whose last frame is nearest before it, and a reader is replaced by the least recently used one.
+/// The decoders of a render. A frame is read from the reader whose last frame is nearest before it. Otherwise a
+/// reader is started below `limit`; beyond it, a reader no frame of the current pass used is replaced, and when
+/// every reader was used in this pass the pool grows to `HARD_DECODER_CAP`.
 pub struct Decoders {
     killer: DecoderKill,
     limit: usize,
     readers: Vec<Reader>,
     stamp: u64,
     pass: u64,
+    starts: u64,
 }
 
 impl Decoders {
-    /// A pool that runs at most `limit` decoders; `killer` lists them for the render's cancel.
+    /// A pool that runs at most `limit` decoders, beyond which the cap of `HARD_DECODER_CAP` applies to readers
+    /// that frames of the current pass still need; `killer` lists the processes for the render's cancel.
     pub fn new(killer: DecoderKill, limit: usize) -> Self {
-        Self { killer, limit: limit.max(1), readers: Vec::new(), stamp: 0, pass: 0 }
+        Self { killer, limit: limit.max(1), readers: Vec::new(), stamp: 0, pass: 0, starts: 0 }
     }
 
-    /// The list of running decoders the render's cancel kills.
+    /// The list of running processes the render's cancel kills.
     pub fn killer(&self) -> DecoderKill {
         self.killer.clone()
+    }
+
+    /// How many ffmpeg decoders this pool has started.
+    pub fn starts(&self) -> u64 {
+        self.starts
     }
 
     /// Frame `k` of `source`. Past the last frame it is the last frame.
@@ -495,7 +637,8 @@ impl Decoders {
         self.readers.retain(|reader| reader.source.path() != path);
     }
 
-    /// Marks the end of a pass (one frame of the composition). Decoders no pass has used for `IDLE_PASSES` are ended.
+    /// Marks the end of a pass: one composition frame, however many sub-frames it has. Decoders no pass has used
+    /// for `IDLE_PASSES` passes are ended.
     pub fn end_pass(&mut self) {
         self.pass += 1;
         let pass = self.pass;
@@ -506,8 +649,26 @@ impl Decoders {
         self.readers.iter().filter(|reader| reader.decoder.is_some()).count()
     }
 
+    /// A reader slot for a new decoder: one that has no decoder, else a new one.
+    fn free_slot(&mut self, source: &VideoSource) -> usize {
+        if let Some(slot) = self.readers.iter().position(|reader| reader.decoder.is_none()) {
+            return slot;
+        }
+        self.readers.push(Reader {
+            source: source.clone(),
+            decoder: None,
+            next: 0,
+            held: None,
+            scratch: Vec::new(),
+            pass: self.pass,
+            stamp: 0,
+        });
+        self.readers.len() - 1
+    }
+
     /// The reader for frame `k`: the one whose last frame is nearest before it, within the ahead limit; else the
-    /// one a backward move (a loop's wrap) left; else a reader below the limit; else the least recently used.
+    /// one a backward move (a loop's wrap) left; else a reader below the limit; else one that no frame of this pass
+    /// used, the least recently used of them; else a new reader up to the hard cap; else the least recently used.
     fn slot_for(&mut self, source: &VideoSource, k: usize) -> usize {
         let pts = &source.info().pts;
         let near = self
@@ -534,19 +695,20 @@ impl Decoders {
             return slot;
         }
         if self.live() < self.limit {
-            if let Some(slot) = self.readers.iter().position(|reader| reader.decoder.is_none()) {
-                return slot;
-            }
-            self.readers.push(Reader {
-                source: source.clone(),
-                decoder: None,
-                next: 0,
-                held: None,
-                scratch: Vec::new(),
-                pass: self.pass,
-                stamp: 0,
-            });
-            return self.readers.len() - 1;
+            return self.free_slot(source);
+        }
+        let idle = self
+            .readers
+            .iter()
+            .enumerate()
+            .filter(|(_, reader)| reader.pass < self.pass)
+            .min_by_key(|(_, reader)| reader.stamp)
+            .map(|(slot, _)| slot);
+        if let Some(slot) = idle {
+            return slot;
+        }
+        if self.live() < HARD_DECODER_CAP {
+            return self.free_slot(source);
         }
         self.readers.iter().enumerate().min_by_key(|(_, reader)| reader.stamp).map_or(0, |(slot, _)| slot)
     }
@@ -562,19 +724,21 @@ impl Decoders {
             }
     }
 
-    /// Starts the reader's decoder at frame `k`. The decoder it replaces is killed and reaped first.
+    /// Starts the reader's decoder at the keyframe that frame `k` decodes from, and reads on from there. The
+    /// decoder it replaces is killed and reaped first.
     fn restart(&mut self, slot: usize, source: &VideoSource, k: usize) -> Result<(), MediaError> {
+        let start = source.info().decode_start(k);
         let reader = &mut self.readers[slot];
         reader.decoder = None;
         reader.held = None;
         reader.source = source.clone();
-        // Without a seek the decoder starts at frame 0 and reads on to `k`.
-        reader.next = if source.seek_for(k).is_some() { k } else { 0 };
-        reader.decoder = Some(Decoder::open(source, k, &self.killer)?);
+        reader.next = start;
+        reader.decoder = Some(Decoder::open(source, start, &self.killer)?);
+        self.starts += 1;
         Ok(())
     }
 
-    /// Reads the reader forward to frame `target`. `None` when ffmpeg ends first.
+    /// Reads the reader forward to frame `target`, keeping only that frame. `None` when ffmpeg ends first.
     fn advance(&mut self, slot: usize, target: usize) -> Result<Option<Picture>, MediaError> {
         let reader = &mut self.readers[slot];
         let (width, height) = (reader.source.info().width, reader.source.info().height);
@@ -632,14 +796,30 @@ mod tests {
         assert_eq!(sample_aspect_ratio(&unknown), 1.0);
     }
 
-    fn source(pts: Vec<f64>, start_time: f64) -> VideoSource {
+    #[test]
+    fn packets_without_a_time_are_not_mixed_with_the_ones_that_have_one() {
+        let rows = parse_packet_rows("N/A,K__\n0.033333,___\n0.066667,___\n0.100000,K_D\n");
+        assert_eq!(rows.len(), 3, "the discarded packet is left out");
+        assert!(rows.iter().any(|(time, _)| time.is_none()), "a packet without a time stays a row");
+    }
+
+    #[test]
+    fn frames_without_a_time_take_the_frame_before_plus_one_step() {
+        let rows = parse_frame_rows("N/A,1\n0.033333,0\nN/A,0\n", 0.033333);
+        assert_eq!(rows[0], (0.0, true));
+        assert!((rows[2].0 - 0.066666).abs() < 1e-9, "{rows:?}");
+    }
+
+    fn source(pts: Vec<f64>, keys: Vec<usize>, start_time: f64) -> VideoSource {
         VideoSource {
             path: PathBuf::from("clip.mov"),
             info: Arc::new(SourceInfo {
                 codec: "qtrle".into(),
                 width: 2,
                 height: 2,
+                stream: 0,
                 pts,
+                keys,
                 start_time,
                 has_audio: false,
                 vp9_alpha: false,
@@ -652,8 +832,8 @@ mod tests {
     #[test]
     fn the_frame_shown_at_a_time_is_the_last_one_that_has_started() {
         // Frame 1 comes late, so frame 0 is held over the gap.
-        let source = source(vec![0.0, 0.5, 0.6, 1.0], 0.0);
-        let info = source.info();
+        let clip = source(vec![0.0, 0.5, 0.6, 1.0], vec![0], 0.0);
+        let info = clip.info();
         assert_eq!(info.frame_index(-3.0), 0, "a time before the first frame shows the first");
         assert_eq!(info.frame_index(0.4), 0);
         assert_eq!(info.frame_index(0.5), 1, "a frame shows from its own time on");
@@ -663,22 +843,42 @@ mod tests {
 
     #[test]
     fn a_seek_is_the_midpoint_before_the_frame_on_the_file_timeline() {
-        let clip = source(vec![0.5, 0.6, 0.7, 0.9], 0.5);
+        let clip = source(vec![0.5, 0.6, 0.7, 0.9], vec![0], 0.5);
         assert_eq!(clip.seek_for(0), None, "frame 0 needs no seek");
         // The midpoint of 0.6 and 0.7 is 0.65 on the file's timeline, and -ss counts from 0.5.
         assert!((clip.seek_for(2).unwrap() - 0.15).abs() < 1e-9);
-        let early = source(vec![0.0, 0.1], 0.5);
+        let early = source(vec![0.0, 0.1], vec![0], 0.5);
         assert_eq!(early.seek_for(1), None, "a midpoint before the start reads from the start");
     }
 
     #[test]
+    fn a_decoder_starts_at_the_keyframe_before_the_last_one() {
+        // Keyframes 0, 12 and 24; frames 10 and 11 lead into keyframe 12 and need the GOP before it.
+        let info = source((0..30).map(f64::from).collect(), vec![0, 12, 24], 0.0).info().clone();
+        assert_eq!(info.decode_start(10), 0, "the keyframe before the last at or before 10 is none: the start");
+        assert_eq!(info.decode_start(22), 0);
+        assert_eq!(info.decode_start(23), 0);
+        assert_eq!(info.decode_start(26), 12, "after keyframe 24 the one before it is 12");
+        let long = SourceInfo { pts: (0..1500).map(f64::from).collect(), keys: vec![0, 1000], ..info };
+        assert_eq!(long.decode_start(1500), 1000, "more than 600 frames past the keyframe before, the nearer one");
+    }
+
+    #[test]
+    fn a_file_where_every_frame_is_a_keyframe_or_has_none_seeks_to_the_frame() {
+        let all = source(vec![0.0, 1.0, 2.0], vec![0, 1, 2], 0.0).info().clone();
+        assert_eq!(all.decode_start(2), 2);
+        let none = source(vec![0.0, 1.0, 2.0], vec![], 0.0).info().clone();
+        assert_eq!(none.decode_start(2), 2);
+    }
+
+    #[test]
     fn untagged_hd_adds_the_bt709_matrix_and_sar_stretches_the_width() {
-        let mut source = source(vec![0.0], 0.0);
-        assert_eq!(source.filter(), None);
-        let info = Arc::make_mut(&mut source.info);
+        let mut clip = source(vec![0.0], vec![0], 0.0);
+        assert_eq!(clip.filter(), None);
+        let info = Arc::make_mut(&mut clip.info);
         info.untagged_hd = true;
         info.stretched_width = Some(4);
-        let filter = source.filter().unwrap();
+        let filter = clip.filter().unwrap();
         assert!(filter.starts_with("scale=in_color_matrix=bt709:in_range=tv"), "{filter}");
         assert!(filter.ends_with("scale=4:2"), "{filter}");
     }
