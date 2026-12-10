@@ -614,3 +614,81 @@ fn an_output_that_is_a_directory_fails_before_anything_is_written() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "took {:?}", started.elapsed());
     assert_eq!(std::fs::read(output.join("keep.txt")).unwrap(), b"keep", "nothing in the directory is removed");
 }
+
+fn red_left_edge(pixels: &[u8], width: u32, row: u32) -> Option<u32> {
+    (0..width).find(|&x| {
+        let at = ((row * width + x) * 4) as usize;
+        pixels[at] > 200 && pixels[at + 1] < 60 && pixels[at + 2] < 60
+    })
+}
+
+#[test]
+fn an_animated_frame_moves_a_box_by_the_frame_without_js() {
+    let dir = scratch("animated-frame");
+    let plain = dir.path().join("plain");
+    let mut job = FramesJob::new(fixture("animated-frame.tsx"), &plain);
+    job.composition = Some("box".to_owned());
+    job.frames = Some(FrameRange::new(0, 9).unwrap());
+    render_frames(&job, |_| {}).expect("renders");
+    for frame in [0u32, 3, 7, 9] {
+        let (width, _, pixels) = decode_png(&plain.join(format!("frame-{frame:05}.png")));
+        assert_eq!(red_left_edge(&pixels, width, 5), Some(10 * frame), "the box at frame {frame}");
+    }
+
+    let nested = dir.path().join("nested");
+    job.composition = Some("nested".to_owned());
+    job.output = nested.clone();
+    render_frames(&job, |_| {}).expect("renders");
+    for frame in 0..10u32 {
+        let (width, _, pixels) = decode_png(&nested.join(format!("frame-{frame:05}.png")));
+        let expected = (frame >= 4).then(|| 10 * (frame - 4));
+        assert_eq!(red_left_edge(&pixels, width, 5), expected, "the box in a sequence at frame {frame}");
+    }
+}
+
+#[test]
+fn a_loop_wraps_the_animated_frame_without_a_flash() {
+    let dir = scratch("loop-animated");
+    let check = |composition: &str, first: u32| {
+        let output = dir.path().join(composition);
+        let mut job = FramesJob::new(fixture("loop-animated.tsx"), &output);
+        job.composition = Some(composition.to_owned());
+        job.frames = Some(FrameRange::new(0, 119).unwrap());
+        render_frames(&job, |_| {}).expect("renders");
+        for frame in first..120 {
+            let (width, _, pixels) = decode_png(&output.join(format!("frame-{frame:05}.png")));
+            // The loop starts at the composition's frame 0, or at the sequence's from 30.
+            let expected = 10 * ((frame - first) % 10);
+            let left = red_left_edge(&pixels, width, 5);
+            assert!(
+                left.is_some_and(|x| x.abs_diff(expected) <= 1),
+                "{composition} at frame {frame}: {left:?}, expected {expected}"
+            );
+        }
+    };
+    check("loop", 0);
+    check("sequence", 30);
+}
+
+#[test]
+fn a_frame_range_renders_the_same_pixels_as_the_whole_range() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("range-pixels");
+    let hashes_of = |name: &str, range: FrameRange| -> Vec<String> {
+        let output = dir.path().join(format!("{name}.mp4"));
+        let hashes = dir.path().join(format!("{name}.txt"));
+        let mut job = RenderJob::new(fixture("animated-frame.tsx"), &output);
+        job.composition = Some("box".to_owned());
+        job.frames = Some(range);
+        job.frame_hashes = Some(hashes.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        render(&job, |_| {}).expect("renders");
+        read_hashes(&hashes)
+    };
+    let whole = hashes_of("whole", FrameRange::new(0, 9).unwrap());
+    let part = hashes_of("part", FrameRange::new(5, 9).unwrap());
+    assert_eq!(part.len(), 5);
+    assert_eq!(part.as_slice(), &whole[5..], "the frames 5..9 of a range match the whole render");
+}

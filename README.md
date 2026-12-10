@@ -166,6 +166,9 @@ an imported asset). `<Img>` accepts imported image assets. The full reference, i
 `interpolate`, `Easing`, `spring`, `random`, `noise`, `delayRender`, is in
 [docs/api.md](docs/api.md).
 
+For continuous styles, use `useAnimatedFrame()`: `frame.interpolate({ ... })` in a style is evaluated natively,
+so a frame costs no JS. Text that shows the frame number still reads `useCurrentFrame()`.
+
 `examples/hello` is the init template; `examples/showcase` exercises text, a bundled image,
 gradients, borders, shadows, transforms, opacity, a Sequence and audio.
 

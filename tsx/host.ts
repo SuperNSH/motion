@@ -1,6 +1,6 @@
 // Shared state between the authoring API and the driver: the current frame,
 // the selected composition, and the messages posted to the host.
-import { context, host, signal } from "nsh";
+import { context, host, signal, type AnimatedNode } from "nsh";
 
 /** Where a subtree sits on the composition's timeline, in frames. */
 export type FrameInfo = {
@@ -10,6 +10,10 @@ export type FrameInfo = {
   start: number;
   /** Absolute frame where it ends (exclusive); `Infinity` without a duration. */
   end: number;
+  /** The same frame as an animated value, read by styles without JS; absent outside a composition. */
+  animated?: AnimatedNode;
+  /** Inside a `<Loop>`: the frame wraps, so the subtree has no single place on the timeline. */
+  looped: boolean;
 };
 
 /** What `useVideoConfig` returns: the selected composition's settings. */
@@ -41,6 +45,6 @@ export const selectedComposition = selected;
 /** Props the renderer overrides the composition's defaults with. */
 export const propsOverride = driverProps;
 /** The frame context outside any composition: absolute frames. */
-export const rootFrame: FrameInfo = { frame: () => currentFrame(), start: 0, end: Infinity };
+export const rootFrame: FrameInfo = { frame: () => currentFrame(), start: 0, end: Infinity, looped: false };
 export const FrameContext = context<FrameInfo>(rootFrame);
 export const ConfigContext = context<VideoConfig>(DEFAULT_CONFIG);

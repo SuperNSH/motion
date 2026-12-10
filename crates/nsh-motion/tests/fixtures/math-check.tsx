@@ -1,5 +1,5 @@
 import { mount, Text } from "nsh";
-import { AbsoluteFill, Composition, Easing, interpolate, noise, random, spring, stagger } from "nsh-motion";
+import { AbsoluteFill, Composition, Easing, interpolate, interpolateColors, measureSpring, noise, random, spring, stagger } from "nsh-motion";
 
 const failures: string[] = [];
 const close = (name: string, actual: number, expected: number, tolerance = 1e-9) => {
@@ -63,6 +63,36 @@ ok("noise in range", noiseInRange);
 close("noise continuous", noise(2.9999), noise(3), 0.01);
 ok("noise repeat", noise(1.5, 7) === noise(1.5, 7));
 ok("stagger", stagger(4, 2) === 8);
+
+ok("colors fade from transparent", interpolateColors(0.5, [0, 1], ["transparent", "#ff0000"]) === "rgba(255, 0, 0, 0.5)");
+ok("colors midpoint", interpolateColors(0.5, [0, 1], ["#000", "#fff"]) === "rgba(128, 128, 128, 1)");
+ok("colors rgba input", interpolateColors(1, [0, 1], ["rgba(0, 0, 255, 0.2)", "rgb(0, 0, 255)"]) === "rgba(0, 0, 255, 1)");
+ok("colors eight digit", interpolateColors(0, [0, 1], ["#ff000080", "#ff0000"]) === "rgba(255, 0, 0, 0.502)");
+ok("colors clamp", interpolateColors(5, [0, 1], ["#000", "#fff"], { extrapolateRight: "clamp" }) === "rgba(255, 255, 255, 1)");
+rejects("colors named", () => interpolateColors(0, [0, 1], ["red", "#000"]));
+rejects("colors percent", () => interpolateColors(0, [0, 1], ["rgb(100%, 0%, 0%)", "#000"]));
+
+const settled = measureSpring({ fps: 30 });
+ok("measureSpring whole frames", Number.isInteger(settled) && settled > 0);
+ok("measureSpring settles", Math.abs(1 - spring({ frame: settled, fps: 30 })) < 0.0015);
+ok("measureSpring damping", measureSpring({ fps: 30, config: { damping: 20 } }) < settled);
+ok("measureSpring threshold", measureSpring({ fps: 30, threshold: 0.01 }) < settled);
+rejects("measureSpring undamped", () => measureSpring({ fps: 30, config: { damping: 0 } }));
+rejects("measureSpring threshold range", () => measureSpring({ fps: 30, threshold: 1 }));
+rejects("colors identity", () => interpolateColors(0, [0, 1], ["#000", "#fff"], { extrapolateLeft: "identity" }));
+
+const overdamped = spring({ frame: 300, fps: 30, config: { damping: 200 } });
+ok("spring overdamped value", Number.isFinite(overdamped) && overdamped > 0.99 && overdamped < 1);
+ok("spring overdamped far", Number.isFinite(spring({ frame: 100000, fps: 30, config: { damping: 600 } })));
+ok("measureSpring overdamped", measureSpring({ fps: 30, config: { damping: 200 } }) > 400);
+for (const config of [{}, { damping: 20 }, { damping: 200 }]) {
+  const frame = measureSpring({ fps: 30, config });
+  const off = (at: number) => Math.abs(1 - spring({ frame: at, fps: 30, config }));
+  ok("measureSpring settles " + JSON.stringify(config), off(frame) < 0.0015);
+  // A bouncy spring crosses its target while it settles, so one earlier frame can look settled.
+  const before = Array.from({ length: 10 }, (_, i) => off(frame - 1 - i));
+  ok("measureSpring is first " + JSON.stringify(config), Math.max(...before) > 0.001);
+}
 
 function Scene() {
   return <AbsoluteFill><Text>{failures.length === 0 ? "ok" : failures.join("\n")}</Text></AbsoluteFill>;
