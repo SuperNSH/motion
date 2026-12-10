@@ -13,7 +13,7 @@ use crate::display::{DisplayList, Rgba, ShaderItem, Size};
 
 /// How many nested "from" pictures a recorded list may hold. A transition that starts while another runs
 /// records the running one around its children; past this many levels the children alone are recorded.
-pub(crate) const MAX_FROM_LEVELS: u8 = 2;
+pub(crate) const MAX_FROM_LEVELS: u8 = 4;
 
 /// A transition running on a node: its picture before the change, when it started (scene seconds), and the
 /// levels of `from` nesting that picture holds.
@@ -493,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn a_transition_that_starts_while_one_runs_nests_it_up_to_two_levels() {
+    fn a_transition_that_starts_while_one_runs_nests_it_up_to_four_levels() {
         let mut scene = scene();
         let mut items = view(2, 0.0, 0.0, 50.0, 50.0, Color::TRANSPARENT);
         items.push(MountItem::Shader { id: 2, layer: Some(layer(CROSSFADE, &[], ShaderRole::Transition)) });
@@ -501,7 +501,7 @@ mod tests {
         scene.apply(&batch(items));
         scene.tick(0.0);
         let mut levels = Vec::new();
-        for step in 1..=4 {
+        for step in 1..=6 {
             let now = f64::from(step);
             // Each transition starts while the previous one still runs (0.3 s long, ticked 0.1 s apart).
             scene.apply(&batch(vec![MountItem::ShaderTransition { id: 2, duration: Duration::from_millis(300) }]));
@@ -511,7 +511,7 @@ mod tests {
             levels.push(from_levels(&from));
             scene.tick(now + 0.1);
         }
-        assert_eq!(levels, [0, 1, 2, 0], "two levels, then the children alone");
+        assert_eq!(levels, [0, 1, 2, 3, 4, 0], "four levels, then the children alone");
     }
 
     #[test]
@@ -543,5 +543,35 @@ mod tests {
         scene.tick(0.0);
         let list = scene.display_list();
         assert_eq!(shaders(&list)[0].clear, Rgba::new(255, 255, 255, 255));
+    }
+
+    #[test]
+    fn a_transition_that_reads_the_backdrop_takes_it_before_its_box_draws() {
+        const BACKDROP_CROSSFADE: &str = "fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv) + 0.0 * sample_backdrop(uv), nsh.progress); }";
+        let mut scene = scene();
+        let mut items = view(2, 0.0, 0.0, 50.0, 50.0, Color::rgba(255, 0, 0, 255));
+        items.push(MountItem::Shader { id: 2, layer: Some(layer(BACKDROP_CROSSFADE, &[], ShaderRole::Transition)) });
+        items.extend(view_in(2, 3, 0.0, 0.0, 5.0, 5.0, Color::rgba(0, 0, 255, 255)));
+        scene.apply(&batch(items));
+        scene.tick(0.0);
+        scene.apply(&batch(vec![MountItem::ShaderTransition { id: 2, duration: Duration::from_millis(300) }]));
+        scene.tick(0.1);
+        let list = scene.display_list();
+        let backdrop = list
+            .items()
+            .iter()
+            .position(|item| matches!(item, DisplayItem::ShaderBackdrop { .. }))
+            .expect("the backdrop of the running transition");
+        let layer_at = list
+            .items()
+            .iter()
+            .position(|item| matches!(item, DisplayItem::SaveLayerShader { .. }))
+            .expect("the transition's layer");
+        assert!(backdrop < layer_at, "the backdrop is taken before the box draws");
+        let DisplayItem::ShaderBackdrop { item } = &list.items()[backdrop] else { unreachable!() };
+        assert!(item.from.is_none(), "the backdrop carries no copy of the picture before the change");
+        // Once the transition ends it takes no backdrop.
+        scene.tick(0.5);
+        assert!(!scene.display_list().items().iter().any(|item| matches!(item, DisplayItem::ShaderBackdrop { .. })));
     }
 }

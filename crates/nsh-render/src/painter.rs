@@ -131,7 +131,8 @@ impl Painter {
     /// this as part of its ready gate: an empty result means painting has all its resources.
     pub fn preload(&mut self, list: &DisplayList) -> Vec<RenderError> {
         let mut errors = Vec::new();
-        for item in list.items() {
+        // Visits the images of transition pictures too (see `DisplayList::visit`).
+        list.visit(&mut |item| {
             // Pixel images have no file behind their key: their pixels are drawn as they are.
             if let DisplayItem::Image(image) = item
                 && image.pixels.is_none()
@@ -146,7 +147,7 @@ impl Painter {
                     }
                 }
             }
-        }
+        });
         errors
     }
 

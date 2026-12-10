@@ -527,7 +527,7 @@ fn left_out(views: impl Fn(&str) -> usize) -> Vec<(String, u64)> {
 const MAX_SCROLL_ROUNDS: usize = 4;
 
 /// Reports the first frame of each shader this sub-frame mounted (`onReady`), before the frame is built, so the
-/// app sees it ready before the next frame. A program the device refuses reports `onError` and fails the render.
+/// app sees it ready before the next frame. A program the device refuses fails the render.
 fn report_shaders(
     driver: &mut Driver<SkiaTextEngine>,
     scene: &mut Scene,
@@ -540,7 +540,6 @@ fn report_shaders(
             continue;
         };
         if let Err(message) = gpu.prepare(&shader) {
-            driver.report_shader_refused(id, revision);
             return Err(Error::Render(nsh_render::RenderError::Shader { message }));
         }
         driver.report_shader_ready(id, revision);
@@ -1702,18 +1701,17 @@ fn fps_from_f64(fps: f64) -> Result<Fps, Error> {
 /// True when the list draws an image key the render has not seen yet.
 fn has_new_image(list: &DisplayList, seen: &mut HashSet<Arc<str>>) -> bool {
     let mut new = false;
-    for item in list.items() {
-        match item {
-            // A pixel image's key names no file, and each frame's key is new: neither is kept.
-            DisplayItem::Image(image) if image.pixels.is_none() => new |= seen.insert(image.key.clone()),
-            DisplayItem::Canvas(canvas) => {
-                for image in canvas.drawing.images() {
-                    new |= seen.insert(image.uri.clone());
-                }
+    // Visits the pictures nested in transitions too: a clip shown only in a `from` picture still needs its frame.
+    list.visit(&mut |item| match item {
+        // A pixel image's key names no file, and each frame's key is new: neither is kept.
+        DisplayItem::Image(image) if image.pixels.is_none() => new |= seen.insert(image.key.clone()),
+        DisplayItem::Canvas(canvas) => {
+            for image in canvas.drawing.images() {
+                new |= seen.insert(image.uri.clone());
             }
-            _ => {}
         }
-    }
+        _ => {}
+    });
     new
 }
 
@@ -1909,5 +1907,47 @@ mod tests {
             _ => 0,
         });
         assert_eq!(out, vec![("Component".to_owned(), 1), ("GpuView".to_owned(), 2)]);
+    }
+
+    #[test]
+    fn has_new_image_sees_an_image_nested_in_a_transition_picture() {
+        use nsh_core::shader::Shader;
+        use nsh_scene::display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba, ShaderItem, Size};
+        use std::collections::HashSet;
+        let image = DisplayItem::Image(ImageItem {
+            rect: Rect::new(0.0, 0.0, 64.0, 48.0),
+            radii: Radii::uniform(0.0),
+            key: Arc::from("picture-key"),
+            data: None,
+            fit: ImageFit::Contain,
+            natural_size: None,
+            position_x: AxisPosition::CENTER,
+            position_y: AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+            pixels: None,
+        });
+        let mut before = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::TRANSPARENT);
+        before.push(image);
+        let item = ShaderItem {
+            shader: Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }").expect("compiles"),
+            words: Arc::from(Vec::new()),
+            size: Size::new(64.0, 48.0),
+            scale: 1.0,
+            time_s: 0.0,
+            progress: 0.5,
+            overflow: 0.0,
+            render_scale: 1.0,
+            role: nsh_core::shader::ShaderRole::Transition,
+            from: Some(Arc::new(before)),
+            clear: Rgba::TRANSPARENT,
+        };
+        let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::TRANSPARENT);
+        list.push(DisplayItem::SaveLayerShader { item });
+        list.push(DisplayItem::RestoreLayer);
+        let mut seen = HashSet::new();
+        assert!(has_new_image(&list, &mut seen), "the clip in the 'from' picture is new");
+        assert!(!has_new_image(&list, &mut seen), "its key is kept after the first frame");
     }
 }
