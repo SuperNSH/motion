@@ -128,8 +128,11 @@ source frame hashes alike and repeats as a held frame.
 
 `nsh_media::Decoders` reads the frames. Each file is probed once: ffprobe lists the presentation time of every frame,
 and frame `k` is the `k`-th of them, so the file's own timeline is kept. A frame is read forward from the last one
-decoded when it is near, and otherwise seeked to the midpoint before it, minus the file's start time. Both give the
-same bytes. The pool runs at most six ffmpeg processes over all clips and ends one that no pass has used for 30 passes.
+decoded when it is near. Otherwise the decoder starts at the keyframe before the last keyframe at or before the frame
+(seeking to the midpoint before that keyframe, minus the file's start time) and reads on; that keyframe order is what
+open GOPs need. Both give the same bytes. The pool runs six ffmpeg processes over all clips; a frame that needs more
+may open up to 24, and a decoder no pass has used for 30 passes ends. Cover art (`attached_pic`) is not a video stream.
+A file whose packets carry no times is timed by the decoder at probe time, which decodes the file once.
 Only the paint pass decodes frames: the audio pre-pass starts no ffmpeg for pictures. `DisplayList::hash` covers an
 image's pixels by presence and size only, which is why the key names them. The painter shares the pixel bytes with
 Skia and draws a pixel image smaller than it is with mipmaps.

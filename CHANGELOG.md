@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 - `nsh-motion`: `<Video>` shows the frame of a video file (`.mp4`, `.mov`, `.m4v`, `.webm`) at each composition frame, with
-  `trimStart`, `trimEnd`, `playbackRate`, `volume`, `muted` and `resizeMode`. Frames are decoded by ffmpeg 5.1 or newer,
+  `trimStart`, `trimEnd`, `playbackRate`, `volume`, `muted` and `resizeMode`. Frames are decoded by ffmpeg 5.1 or newer, from keyframes that open GOPs decode from, with cover art skipped,
   which is needed for `<Video>` even with `--encoder native`. Its sound is mixed as `<Audio>`'s is; a file without an audio track renders silently.
 - `nsh-scene`: `ImageItem::pixels` draws pixels in place of a file; their bytes are an `Arc<Vec<u8>>` shared with the decoder,
   and the frame hash covers only their presence and size (hash version 6). `nsh-media`: `Decoders`, `VideoSource` and
