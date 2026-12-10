@@ -14,7 +14,7 @@ pub mod preview;
 pub mod render;
 mod runner;
 
-pub use assets::DirectoryAssets;
+pub use assets::AssetResolver;
 pub use bundle::{Bundle, CompileOptions, DEFAULT_SEED, Extensions, compile, compile_with};
 pub use driver::{AudioClip, CompositionMeta, Driver, DriverOptions, FrameOutput, MotionBlur};
 pub use error::Error;

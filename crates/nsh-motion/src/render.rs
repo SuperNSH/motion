@@ -30,6 +30,7 @@ use serde_json::Value;
 
 use crate::{
     Driver, DriverOptions, Error, MotionBlur,
+    assets::AssetResolver,
     bundle::{Bundle, CompileOptions, Extensions, compile_with, strip_verbatim},
     driver::CompositionMeta,
 };
@@ -709,6 +710,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
         &config.entry,
         &CompileOptions { extensions: config.extensions.clone(), ..CompileOptions::default() },
     )?;
+    let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let audio = if video { collect_audio(&bundle, &config)? } else { Vec::new() };
 
     let viewport = Size::new(Points(1920.0), Points(1080.0));
@@ -770,7 +772,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             encoder.backend = *backend;
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
-            encoder.audio = audio_inputs(&audio, bundle.asset_root(), range_start_s, range_duration_s)?;
+            encoder.audio = audio_inputs(&audio, &assets, range_start_s, range_duration_s)?;
             encoder.validate().map_err(Error::Media)?;
             let spawned = Encoder::spawn(encoder)?;
             // The encoder has started on the partial file: a second Ctrl-C may now remove it.
@@ -810,19 +812,18 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
 
     let (work_sender, work) = mpsc::sync_channel::<Task>(concurrency * 2);
     let work = Arc::new(Mutex::new(work));
-    let asset_root = bundle.asset_root().to_path_buf();
     let mut painters = Vec::with_capacity(concurrency);
     for index in 0..concurrency {
         let sink = sink.clone();
         let work = work.clone();
         let events = events.clone();
-        let root = asset_root.clone();
+        let painter_assets = assets.clone();
         let painter_fonts = fonts.clone();
         let failures = failures.clone();
         let handle = thread::Builder::new()
             .name(format!("nsh-motion-paint-{index}"))
             .spawn(move || {
-                if let Err(error) = paint(sink, work, events, root, painter_fonts) {
+                if let Err(error) = paint(sink, work, events, painter_assets, painter_fonts) {
                     record_failure(&failures, error);
                 }
             })
@@ -844,7 +845,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     let mut scene = Scene::new(meta.size(), config.scale);
     scene.set_background(meta.background);
     let mut preloader = Painter::new();
-    preloader.set_asset_root(Some(asset_root));
+    configure(&mut preloader, &assets);
     let mut seen_images: HashSet<Arc<str>> = HashSet::new();
     let mut last_painted: Option<([u8; 32], u32)> = None;
 
@@ -944,15 +945,21 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     Ok(RunOutcome { output, frames: range.count(), width, height })
 }
 
+/// Points a painter at the app's assets: `asset:/` keys resolve through the UI sets' files, then the app's directory.
+fn configure(painter: &mut Painter, assets: &AssetResolver) {
+    painter.set_asset_root(Some(assets.root().to_path_buf()));
+    painter.set_asset_files(assets.files());
+}
+
 fn paint(
     sink: Sink,
     work: Arc<Mutex<Receiver<Task>>>,
     events: Sender<Event>,
-    asset_root: PathBuf,
+    assets: AssetResolver,
     fonts: Arc<FontRegistry>,
 ) -> Result<(), Error> {
     let mut painter = Painter::new();
-    painter.set_asset_root(Some(asset_root));
+    configure(&mut painter, &assets);
     let mut blur = BlurBuffers::default();
     painter.set_font_registry(fonts);
     loop {
@@ -1279,7 +1286,7 @@ fn collect_audio(bundle: &Bundle, config: &RunConfig) -> Result<Vec<crate::Audio
 
 fn audio_inputs(
     clips: &[crate::AudioClip],
-    asset_root: &Path,
+    assets: &AssetResolver,
     range_start_s: f64,
     range_duration_s: f64,
 ) -> Result<Vec<AudioInput>, Error> {
@@ -1306,7 +1313,7 @@ fn audio_inputs(
         if source_end.is_some_and(|end| end <= trim_start_s) {
             continue;
         }
-        let mut input = AudioInput::new(resolve_audio(&clip.src, asset_root)?);
+        let mut input = AudioInput::new(resolve_audio(&clip.src, assets)?);
         input.start_s = start_s;
         input.trim_start_s = trim_start_s;
         input.trim_end_s = source_end;
@@ -1316,7 +1323,7 @@ fn audio_inputs(
     Ok(inputs)
 }
 
-fn resolve_audio(src: &str, asset_root: &Path) -> Result<PathBuf, Error> {
+fn resolve_audio(src: &str, assets: &AssetResolver) -> Result<PathBuf, Error> {
     if src.starts_with("http://") || src.starts_with("https://") {
         return Err(Error::invalid(format!("audio {src:?} is a URL: a headless render only muxes local files")));
     }
@@ -1324,11 +1331,11 @@ fn resolve_audio(src: &str, asset_root: &Path) -> Result<PathBuf, Error> {
         return Err(Error::invalid("audio data URIs are not supported yet: use a file path or an asset import"));
     }
     let path = if let Some(rest) = src.strip_prefix("asset:/") {
-        asset_root.join(rest)
+        assets.file(rest)
     } else if Path::new(src).is_absolute() {
         PathBuf::from(src)
     } else {
-        asset_root.join(src)
+        assets.root().join(src)
     };
     // Bundle paths are canonical, which on Windows means \\?\ prefixed; ffmpeg is handed the plain form.
     let path = strip_verbatim(path);
@@ -1405,6 +1412,10 @@ fn write_hashes(path: &Path, hashes: &BTreeMap<u32, [u8; 32]>) -> Result<(), Err
 
 #[cfg(test)]
 mod tests {
+    fn assets_at(dir: &Path) -> AssetResolver {
+        AssetResolver::new(dir, &[]).expect("resolves")
+    }
+
     use super::*;
     use crate::bundle::verbatim_text;
 
@@ -1432,14 +1443,15 @@ mod tests {
         };
 
         // A clip that began before the range starts at once, mid-source.
-        let shifted = audio_inputs(&[clip(1.0, Some(2.0), 0.25, Some(1.25))], dir.path(), 1.5, 1.0).unwrap();
+        let shifted =
+            audio_inputs(&[clip(1.0, Some(2.0), 0.25, Some(1.25))], &assets_at(dir.path()), 1.5, 1.0).unwrap();
         assert_eq!(shifted.len(), 1);
         assert_eq!(shifted[0].start_s, 0.0);
         assert_eq!(shifted[0].trim_start_s, 0.75);
         assert_eq!(shifted[0].trim_end_s, Some(1.25));
 
         // A clip wholly inside the range keeps its trim and shifts its start.
-        let inside = audio_inputs(&[clip(2.0, Some(2.5), 0.25, None)], dir.path(), 1.5, 1.0).unwrap();
+        let inside = audio_inputs(&[clip(2.0, Some(2.5), 0.25, None)], &assets_at(dir.path()), 1.5, 1.0).unwrap();
         assert_eq!(inside.len(), 1);
         assert_eq!(inside[0].start_s, 0.5);
         assert_eq!(inside[0].trim_start_s, 0.25);
@@ -1448,7 +1460,7 @@ mod tests {
         // Clips that end before the range or start after it are not muxed.
         let outside = audio_inputs(
             &[clip(0.0, Some(1.0), 0.0, None), clip(3.0, Some(4.0), 0.0, None), clip(4.0, None, 0.0, None)],
-            dir.path(),
+            &assets_at(dir.path()),
             1.5,
             1.0,
         )
@@ -1465,7 +1477,7 @@ mod tests {
         drop(work);
         let (events, _received) = mpsc::channel();
         let fonts = Arc::new(FontRegistry::new(false));
-        let result = paint(Sink::Pump(pump), Arc::new(Mutex::new(tasks)), events, PathBuf::new(), fonts);
+        let result = paint(Sink::Pump(pump), Arc::new(Mutex::new(tasks)), events, assets_at(&PathBuf::new()), fonts);
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
 

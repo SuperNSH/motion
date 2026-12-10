@@ -3,7 +3,7 @@
 ## [Unreleased]
 
 - `nsh-motion`: apps with Rust crates (`nsh.json` `"rust"`). `render`, `still`, `frames`, `compositions`, `dev` and
-  `preview --video` build a runner in `<app>/.nsh-motion/runner` with cargo and run the command in it. `Extensions` on
+  `preview` build a runner in `<app>/.nsh-motion/runner` with cargo and run the command in it. `Extensions` on
   `RenderJob`, `StillJob`, `FramesJob` and `CompileOptions` carries an app's UI sets; `nsh_motion::cli::run` takes them
   for the command line. `ERR_MOTION_RUNNER` reports a runner that cannot be written, built or started.
 - `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,

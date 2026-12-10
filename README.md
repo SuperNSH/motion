@@ -149,8 +149,12 @@ nsh-motion render my-app/video.tsx -o out.mp4   # builds the runner first, then 
   `CARGO_TARGET_DIR` is set. The first build compiles Skia and takes several minutes.
 - nsh-motion's source is the checkout in `NSH_MOTION_PATH` (a clone of this repository), else the checkout this binary was
   built from. A binary built elsewhere needs `NSH_MOTION_PATH`.
-- `preview` without `--video` opens `nsh run` and still reads the composition list with nsh/base alone, so it cannot open
-  an entry that imports the app's crates yet. `preview --video` and the other commands work.
+- `preview` opens its window through the runner too, so an entry that imports the app's crates opens there.
+
+Not supported:
+
+- Packages with Rust that come through `nsh.json` `"dependencies"`: only the crates listed in `"rust"` are linked.
+- Crates that use another nsh-core than the exact pin nsh-motion builds with: they must use nsh-core 0.9.0 from crates.io.
 - The example `examples/rust-badge` has a `Badge` component in a crate: `nsh-motion render examples/rust-badge/video.tsx -o badge.mp4`.
 
 ## Authoring

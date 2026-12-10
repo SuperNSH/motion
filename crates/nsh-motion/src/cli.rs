@@ -12,7 +12,7 @@ use std::{
 use crate::{
     Cancel, Driver, Error, Extensions, FrameRange, FramesJob, ImageFormat, MotionBlur, Progress, RenderJob, StillJob,
     bundle::{CompileOptions, compile_with},
-    compositions, compositions_with, render, render_frames, render_still, runner, scaffold,
+    compositions_with, render, render_frames, render_still, runner, scaffold,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsh_media::{Backend, Codec, Hardware, probe, resolve_hardware};
@@ -332,7 +332,7 @@ pub fn run(extensions: Extensions) -> ExitCode {
     }
     let result = match cli.command {
         // The window's exit status is nsh's, so it is returned as it is.
-        Cmd::Preview(args) if !args.video => match run_player(args, &cancel) {
+        Cmd::Preview(args) if !args.video => match run_player(args, &cancel, &extensions) {
             Ok(code) => return ExitCode::from(code),
             Err(error) => Err(error),
         },
@@ -352,8 +352,8 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Frames(args) => Some(&args.entry),
         Cmd::Compositions { entry } => Some(entry),
         Cmd::Dev(args) => Some(&args.entry),
-        Cmd::Preview(args) if args.video => Some(&args.entry),
-        Cmd::Init { .. } | Cmd::Inspect { .. } | Cmd::Preview(_) => None,
+        Cmd::Preview(args) => Some(&args.entry),
+        Cmd::Init { .. } | Cmd::Inspect { .. } => None,
     }
 }
 
@@ -548,9 +548,10 @@ fn run_inspect(video: &Path) -> Result<(), Error> {
 
 /// Runs `nsh run` on the entry's preview app until its window closes or the command is interrupted. Returns
 /// nsh's exit status.
-fn run_player(args: PreviewArgs, cancel: &Cancel) -> Result<u8, Error> {
+fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<u8, Error> {
     let nsh = crate::preview::nsh_binary(std::env::var_os("NSH").as_deref(), std::env::var_os("PATH").as_deref())?;
-    let (width, height) = compositions(&args.entry)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
+    let (width, height) =
+        compositions_with(&args.entry, extensions)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
     let prepared = crate::preview::prepare(&args.entry)?;
     if let Some(notice) = &prepared.notice {
         say!("{notice}");
@@ -614,7 +615,15 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
         }
         let next = snapshot(&args.entry);
         if next != last {
+            let changed = changed_paths(&last, &next);
             last = next;
+            let (restart, render) = watch_decision(&changed, in_runner());
+            if restart {
+                say!("the app's Rust changed: restart nsh-motion to build it");
+            }
+            if !render {
+                continue;
+            }
             match render_once() {
                 Ok(()) => {}
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
@@ -622,6 +631,35 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
             }
         }
     }
+}
+
+type Entry = (PathBuf, Option<SystemTime>, u64);
+
+/// The paths whose snapshot entry differs between `before` and `after`: changed, added or removed.
+fn changed_paths(before: &[Entry], after: &[Entry]) -> Vec<PathBuf> {
+    let paths: std::collections::BTreeSet<_> = before
+        .iter()
+        .filter(|entry| !after.contains(entry))
+        .chain(after.iter().filter(|entry| !before.contains(entry)))
+        .map(|(path, _, _)| path.clone())
+        .collect();
+    paths.into_iter().collect()
+}
+
+fn is_rust_source(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("rs")) || path.file_name() == Some(OsStr::new("Cargo.toml"))
+}
+
+fn in_runner() -> bool {
+    std::env::var_os(crate::runner::RUNNER_ENV).is_some()
+}
+
+/// What a watch does for the files that changed: whether it prints the restart line, and whether it renders. In the
+/// runner a Rust change is not built, so the binary is stale until nsh-motion restarts; other changes still render.
+fn watch_decision(changed: &[PathBuf], in_runner: bool) -> (bool, bool) {
+    let rust = in_runner && changed.iter().any(|path| is_rust_source(path));
+    let other = changed.iter().any(|path| !is_rust_source(path));
+    (rust, !rust || other)
 }
 
 /// Where `preview` writes its half-scale video: one file per process, in the temp directory.
@@ -832,5 +870,41 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, Option<SystemTime>, u6
         } else if metadata.is_file() {
             out.push((path, metadata.modified().ok(), metadata.len()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str, size: u64) -> Entry {
+        (PathBuf::from(path), None, size)
+    }
+
+    #[test]
+    fn changed_paths_are_the_entries_that_differ() {
+        let before = [entry("a.tsx", 1), entry("b.rs", 2), entry("gone.tsx", 3)];
+        let after = [entry("a.tsx", 1), entry("b.rs", 5), entry("new.rs", 4)];
+        let changed = changed_paths(&before, &after);
+        assert_eq!(changed, [PathBuf::from("b.rs"), PathBuf::from("gone.tsx"), PathBuf::from("new.rs")]);
+    }
+
+    #[test]
+    fn rust_sources_are_rs_files_and_manifests() {
+        assert!(is_rust_source(Path::new("native/src/lib.rs")));
+        assert!(is_rust_source(Path::new("native/Cargo.toml")));
+        assert!(!is_rust_source(Path::new("video.tsx")));
+        assert!(!is_rust_source(Path::new("native/Cargo.lock")));
+    }
+
+    #[test]
+    fn a_rust_change_restarts_the_runner_without_a_render_only_there() {
+        let rust = [PathBuf::from("native/src/lib.rs")];
+        let both = [PathBuf::from("native/src/lib.rs"), PathBuf::from("video.tsx")];
+        let tsx = [PathBuf::from("video.tsx")];
+        assert_eq!(watch_decision(&rust, true), (true, false));
+        assert_eq!(watch_decision(&both, true), (true, true));
+        assert_eq!(watch_decision(&rust, false), (false, true));
+        assert_eq!(watch_decision(&tsx, true), (false, true));
     }
 }

@@ -2545,6 +2545,7 @@ dependencies = [
  "blake3",
  "clap",
  "ctrlc",
+ "libc",
  "nsh-base",
  "nsh-bundler",
  "nsh-core",
@@ -2556,6 +2557,7 @@ dependencies = [
  "png",
  "serde_json",
  "tempfile",
+ "toml 0.8.23",
 ]
 
 [[package]]

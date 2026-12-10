@@ -123,7 +123,12 @@ are rewritten only when their text changes, so cargo's fingerprints hold.
 
 The UI sets reach the bundle (`CompileOptions::extensions`: the bytecode and the bundler's `ui_sets`) and the engine from
 the same `Bundle`, so the engine serves the sets the entry was compiled against. Ctrl-C reaches the runner from the
-terminal, and the parent waits for it and passes its status on. A signal sent to the parent alone is not forwarded.
+terminal, and the parent waits for it and passes its status on. After an interrupt the child gets 5 s to end, then SIGINT,
+then 5 s more before it is killed; cargo is handled the same way during the build. The parent always reaps the child.
+
+`AssetResolver` (`assets.rs`) resolves `asset:/` paths for the engine, the painter and the audio mixer: a UI set's file
+is read from its source path, and any other path from the app's directory. The runner links nsh-core with its
+`declarations` feature, which keeps those source paths in a release build.
 
 ## Crates
 

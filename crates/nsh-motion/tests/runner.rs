@@ -5,9 +5,11 @@
 #![cfg(unix)]
 
 use std::{
+    fs::File,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, Command, ExitStatus, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 const COMPOSITION: &str = r##"import { mount } from "nsh";
@@ -76,12 +78,10 @@ fn app(dir: &Path, nsh_json: &str) -> PathBuf {
     entry
 }
 
-/// Runs `nsh-motion compositions <entry>` with the fake toolchain first on PATH.
-fn compositions(entry: &Path, bin: &Path, dir: &Path) -> Command {
+/// The CLI with the fake toolchain first on PATH and the fakes' logs in \`dir\`.
+fn cli(dir: &Path, bin: &Path) -> Command {
     let mut command = Command::new(binary());
     command
-        .arg("compositions")
-        .arg(entry)
         .env("PATH", bin)
         .env("NSH_FAKE_CARGO_LOG", dir.join("cargo.log"))
         .env("NSH_FAKE_RUNNER_LOG", dir.join("runner.log"))
@@ -89,6 +89,62 @@ fn compositions(entry: &Path, bin: &Path, dir: &Path) -> Command {
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("NSH_MOTION_PATH");
     command
+}
+
+/// Runs \`nsh-motion compositions <entry>\` through [\`cli\`].
+fn compositions(entry: &Path, bin: &Path, dir: &Path) -> Command {
+    let mut command = cli(dir, bin);
+    command.arg("compositions").arg(entry);
+    command
+}
+
+/// The fake toolchain, with a runner whose body is \`body\`: the body logs its start itself, after any trap it sets.
+fn signalled_runner(dir: &Path, body: &str) -> PathBuf {
+    let bin = fake_toolchain(dir);
+    script(&dir.join("runner"), body);
+    bin
+}
+
+/// The CLI started with \`args\`, its stdout dropped and its stderr in \`dir/stderr.log\`. The system's tools stay on
+/// PATH after the fakes, for the fakes' \`sleep\`.
+fn spawn_cli(dir: &Path, bin: &Path, args: &[&str]) -> Child {
+    let mut command = cli(dir, bin);
+    command
+        .args(args)
+        .env("PATH", format!("{}:/bin:/usr/bin", bin.display()))
+        .env("NSH_FAKE_INT", dir.join("int.log"))
+        .stdout(Stdio::null())
+        .stderr(File::create(dir.join("stderr.log")).expect("a log file"));
+    command.spawn().expect("the CLI starts")
+}
+
+fn wait_for(path: &Path, within: Duration) {
+    let deadline = Instant::now() + within;
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "{} never appeared", path.display());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_exit(child: &mut Child, within: Duration) -> ExitStatus {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().expect("the CLI is waited on") {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the CLI did not exit within {within:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// SIGTERM to the CLI alone, as a supervisor sends it: nothing else gets a signal.
+fn terminate(child: &Child) {
+    let status = Command::new("kill").args(["-TERM", &child.id().to_string()]).status().expect("kill runs");
+    assert!(status.success());
 }
 
 fn text(output: &Output) -> String {
@@ -128,6 +184,7 @@ fn a_rust_app_builds_its_runner_and_the_command_runs_in_it() {
         "{manifest}"
     );
     assert!(manifest.contains("nsh-motion = { path = \""), "{manifest}");
+    assert!(manifest.contains("nsh-core = { version = \"=0.9.0\", features = [\"declarations\"] }"), "{manifest}");
     let main = std::fs::read_to_string(runner.join("src").join("main.rs")).unwrap();
     assert!(main.contains(".with_ui_set(app_native_crate::__nsh_native_module())"), "{main}");
 
@@ -198,4 +255,125 @@ fn a_set_nsh_motion_path_that_is_no_checkout_fails_before_cargo() {
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
     assert!(text(&output).contains("NSH_MOTION_PATH is"), "{}", text(&output));
     assert!(!dir.path().join("cargo.log").exists());
+}
+
+#[test]
+fn a_byte_order_mark_or_utf16_in_nsh_json_still_names_the_crates() {
+    let json = "{\"rust\": \"native\"}\n";
+    let utf16: Vec<u8> = json.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encodings = [
+        ("utf8-bom", [&[0xEF, 0xBB, 0xBF][..], json.as_bytes()].concat()),
+        ("utf16", [&[0xFF, 0xFE][..], &utf16[..]].concat()),
+    ];
+    for (label, bytes) in encodings {
+        let dir = scratch(label);
+        let entry = app(dir.path(), "{}\n");
+        std::fs::write(dir.path().join("app").join("nsh.json"), bytes).unwrap();
+        let bin = fake_toolchain(dir.path());
+        let output = compositions(&entry, &bin, dir.path()).env("NSH_FAKE_EXIT", "3").output().expect("the CLI runs");
+        assert_eq!(output.status.code(), Some(3), "{label}: {}", text(&output));
+        assert!(dir.path().join("runner.log").exists(), "{label}");
+    }
+}
+
+#[test]
+fn the_same_crate_listed_twice_is_reported_before_cargo_runs() {
+    let dir = scratch("twice");
+    let entry = app(dir.path(), "{\"rust\": [\"native\", \"./native\"]}\n");
+    let bin = fake_toolchain(dir.path());
+    let output = compositions(&entry, &bin, dir.path()).output().expect("the CLI runs");
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(text(&output).contains("lists the crate"), "{}", text(&output));
+    assert!(text(&output).contains("twice"), "{}", text(&output));
+    assert!(!dir.path().join("cargo.log").exists());
+}
+
+#[test]
+fn a_new_runner_starts_with_the_checkouts_lock() {
+    let dir = scratch("lock");
+    let entry = app(dir.path(), "{\"rust\": \"native\"}\n");
+    let bin = fake_toolchain(dir.path());
+    let output = compositions(&entry, &bin, dir.path()).output().expect("the CLI runs");
+    assert!(output.status.success(), "{}", text(&output));
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("Cargo.lock");
+    let runner = std::fs::canonicalize(dir.path().join("app")).unwrap().join(".nsh-motion").join("runner");
+    assert_eq!(std::fs::read(runner.join("Cargo.lock")).unwrap(), std::fs::read(checkout).unwrap());
+}
+
+#[test]
+fn the_preview_window_of_a_rust_app_runs_in_the_runner() {
+    let dir = scratch("preview-runner");
+    let entry = app(dir.path(), "{\"rust\": \"native\"}\n");
+    let bin = fake_toolchain(dir.path());
+    let output = cli(dir.path(), &bin).arg("preview").arg(&entry).output().expect("the CLI runs");
+    assert!(output.status.success(), "{}", text(&output));
+    let log = std::fs::read_to_string(dir.path().join("runner.log")).unwrap();
+    assert_eq!(log, format!("args: preview {}\nrunner: 1\n", entry.display()));
+}
+
+#[test]
+fn the_window_starts_nsh_on_the_entry_in_the_runner() {
+    let dir = scratch("window");
+    let entry = app(dir.path(), "{}\n");
+    let nsh = dir.path().join("nsh");
+    script(&nsh, "echo \"args: $*\" > \"$NSH_FAKE_NSH_LOG\"\n");
+    let output = Command::new(binary())
+        .arg("preview")
+        .arg(&entry)
+        .env("NSH", &nsh)
+        .env("NSH_FAKE_NSH_LOG", dir.path().join("nsh.log"))
+        .env("NSH_MOTION_RUNNER", "1")
+        .output()
+        .expect("the CLI runs");
+    assert!(output.status.success(), "{}", text(&output));
+    let log = std::fs::read_to_string(dir.path().join("nsh.log")).unwrap();
+    assert!(log.starts_with("args: run "), "{log}");
+    assert!(log.contains("--window-size"), "{log}");
+}
+
+#[test]
+fn a_sigterm_to_the_parent_ends_a_runner_that_traps_int() {
+    let dir = scratch("sigterm-trap");
+    let entry = app(dir.path(), "{\"rust\": \"native\"}\n");
+    let bin = signalled_runner(
+        dir.path(),
+        "trap 'echo got-int > \"$NSH_FAKE_INT\"; exit 0' INT\necho started > \"$NSH_FAKE_RUNNER_LOG\"\nwhile :; do sleep 0.1; done\n",
+    );
+    let mut child = spawn_cli(dir.path(), &bin, &["compositions", entry.to_str().unwrap()]);
+    wait_for(&dir.path().join("runner.log"), Duration::from_secs(20));
+    terminate(&child);
+    let status = wait_exit(&mut child, Duration::from_secs(15));
+    assert_eq!(status.code(), Some(130));
+    // The runner got SIGINT after its grace period and ended by its own trap.
+    assert!(dir.path().join("int.log").exists());
+}
+
+#[test]
+fn a_runner_that_ignores_int_is_killed_after_the_grace_periods() {
+    let dir = scratch("sigterm-ignore");
+    let entry = app(dir.path(), "{\"rust\": \"native\"}\n");
+    let bin = signalled_runner(
+        dir.path(),
+        "trap '' INT\necho started > \"$NSH_FAKE_RUNNER_LOG\"\nwhile :; do sleep 0.1; done\n",
+    );
+    let mut child = spawn_cli(dir.path(), &bin, &["compositions", entry.to_str().unwrap()]);
+    wait_for(&dir.path().join("runner.log"), Duration::from_secs(20));
+    terminate(&child);
+    let status = wait_exit(&mut child, Duration::from_secs(30));
+    assert_eq!(status.code(), Some(130));
+}
+
+#[test]
+fn a_sigterm_during_the_build_ends_cargo_and_exits_130() {
+    let dir = scratch("sigterm-build");
+    let entry = app(dir.path(), "{\"rust\": \"native\"}\n");
+    let bin = fake_toolchain(dir.path());
+    // cargo ignores SIGINT and becomes sleep, so only the kill after the grace periods ends it.
+    script(&bin.join("cargo"), "trap '' INT\necho started > \"$NSH_FAKE_CARGO_LOG\"\nexec sleep 100\n");
+    let mut child = spawn_cli(dir.path(), &bin, &["compositions", entry.to_str().unwrap()]);
+    wait_for(&dir.path().join("cargo.log"), Duration::from_secs(20));
+    terminate(&child);
+    let status = wait_exit(&mut child, Duration::from_secs(30));
+    assert_eq!(status.code(), Some(130));
+    assert!(!dir.path().join("runner.log").exists());
 }

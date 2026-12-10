@@ -6,11 +6,12 @@ use std::{
     ffi::OsStr,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -21,7 +22,7 @@ use crate::{
 };
 
 /// Set in the runner's environment: its commands use the sets it links, and build no runner of their own.
-const RUNNER_ENV: &str = "NSH_MOTION_RUNNER";
+pub(crate) const RUNNER_ENV: &str = "NSH_MOTION_RUNNER";
 /// The checkout that holds nsh-motion (its `crates/nsh-motion`), for a binary whose own checkout is gone.
 const SOURCE_ENV: &str = "NSH_MOTION_PATH";
 /// cargo's target directory variable; the runner's default is inside the app, unless the user set one.
@@ -30,6 +31,14 @@ const TARGET_DIR_ENV: &str = "CARGO_TARGET_DIR";
 const PACKAGE: &str = "nsh-motion-runner";
 /// The exit status of an interrupted command: the shell convention for SIGINT.
 const INTERRUPTED: u8 = 130;
+/// nsh-core's pin, which nsh-motion compiles against. The `declarations` feature keeps the paths of the app's asset
+/// files (`AssetFile::source`), which a release build would otherwise drop; it has no dependencies of its own.
+const NSH_CORE: &str = r#"nsh-core = { version = "=0.9.0", features = ["declarations"] }"#;
+/// How long a child gets to end by itself after an interrupt, then how long after SIGINT before it is killed.
+const GRACE: Duration = Duration::from_secs(5);
+const FORCE: Duration = Duration::from_secs(5);
+/// How often a child is polled while nsh-motion waits for it.
+const POLL: Duration = Duration::from_millis(50);
 
 /// The app's crate paths from `nsh.json` `"rust"`: one path, or a list. `None` when the config has none.
 pub(crate) fn listed_crates(config: &Value) -> Result<Option<Vec<String>>, Error> {
@@ -61,7 +70,7 @@ fn plan(entry: &Path) -> Result<Option<Plan>, Error> {
     let entry = resolve_entry(entry)?;
     let app = nsh_bundler::app_dir::app_dir(entry.parent().unwrap_or(Path::new(".")));
     let config_path = app.join("nsh.json");
-    let text = match std::fs::read_to_string(&config_path) {
+    let text = match nsh_bundler::app_dir::read(&config_path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Error::io(format!("reading {}", config_path.display()), error)),
@@ -88,17 +97,35 @@ pub(crate) fn delegate(entry: &Path) -> Result<Option<u8>, Error> {
     let dependencies = dependencies(&plan.crates, &runner)?;
     let interrupted = interrupt_flag()?;
     write_runner(&runner, &dependencies, &specifier(&runner, &motion))?;
+    if let Some(checkout) = motion.parent().and_then(Path::parent) {
+        seed_lock(&runner, checkout)?;
+    }
     let executable = build(&runner, &interrupted)?;
     if interrupted.load(Ordering::SeqCst) {
         return Err(Error::Cancelled);
     }
-    // The runner gets the terminal's Ctrl-C too; this process waits for it and passes its status on.
-    let status = Command::new(&executable)
+    // The runner gets the terminal's Ctrl-C too. This process waits for it, and passes its status on.
+    let mut child = Command::new(&executable)
         .args(std::env::args_os().skip(1))
         .env(RUNNER_ENV, "1")
-        .status()
+        .spawn()
         .map_err(|error| Error::io(format!("starting {}", executable.display()), error))?;
-    Ok(Some(exit_code(status, interrupted.load(Ordering::SeqCst))))
+    let status = wait_child(&mut child, &interrupted).map_err(|error| Error::io("waiting for the runner", error))?;
+    if interrupted.load(Ordering::SeqCst) {
+        return Ok(Some(INTERRUPTED));
+    }
+    Ok(Some(exit_code(status)))
+}
+
+/// Copies the checkout's `Cargo.lock` into a runner that has none, so the runner's dependencies are the versions
+/// nsh-motion is tested with. cargo adds what the runner needs and keeps the rest.
+fn seed_lock(runner: &Path, checkout: &Path) -> Result<(), Error> {
+    let lock = runner.join("Cargo.lock");
+    let source = checkout.join("Cargo.lock");
+    if lock.exists() || !source.is_file() {
+        return Ok(());
+    }
+    std::fs::copy(&source, &lock).map(|_| ()).map_err(|error| Error::io(format!("copying {}", source.display()), error))
 }
 
 /// `<app>/.nsh-motion/runner`: where the runner's sources and target directory are. `.nsh-motion/` is gitignored.
@@ -117,7 +144,10 @@ struct Dependency {
 /// The app's crates as dependencies, in order. Two that share an import name would make one of them unreachable.
 fn dependencies(crates: &[PathBuf], runner: &Path) -> Result<Vec<Dependency>, Error> {
     let mut out: Vec<Dependency> = Vec::new();
-    for dir in crates {
+    for (index, dir) in crates.iter().enumerate() {
+        if crates[..index].contains(dir) {
+            return Err(Error::invalid(format!("nsh.json: \"rust\" lists the crate {} twice", dir.display())));
+        }
         let package = package_name(&dir.join("Cargo.toml"))?;
         let key = format!("app_{}", package.replace('-', "_"));
         if out.iter().any(|dependency| dependency.key == key) {
@@ -134,18 +164,14 @@ fn dependencies(crates: &[PathBuf], runner: &Path) -> Result<Vec<Dependency>, Er
 fn package_name(manifest: &Path) -> Result<String, Error> {
     let text = std::fs::read_to_string(manifest)
         .map_err(|error| Error::io(format!("reading {}", manifest.display()), error))?;
-    let mut in_package = false;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_package = line == "[package]";
-        } else if in_package
-            && let Some(value) = line.strip_prefix("name").and_then(|rest| rest.trim_start().strip_prefix('='))
-            && let Some(name) = value.trim().strip_prefix('"').and_then(|value| value.strip_suffix('"'))
-        {
-            return Ok(name.to_owned());
-        }
-    }
-    Err(Error::runner(format!("{}: no name in its [package] table", manifest.display())))
+    let table: toml::Table =
+        toml::from_str(&text).map_err(|error| Error::runner(format!("{}: {error}", manifest.display())))?;
+    table
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| Error::runner(format!("{}: no name in its [package] table", manifest.display())))
 }
 
 /// `to` as a path from `from`: relative when the two share a root, else absolute; always with forward slashes.
@@ -187,7 +213,7 @@ fn cargo_toml(dependencies: &[Dependency], motion: &str) -> String {
     format!(
         "# Generated by nsh-motion for the app's Rust crates; rewritten on every run.\n\
          [package]\nname = \"{PACKAGE}\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
-         [workspace]\n\n[dependencies]\n{crates}nsh-motion = {{ path = \"{motion}\" }}\n"
+         [workspace]\n\n[dependencies]\n{crates}{NSH_CORE}\nnsh-motion = {{ path = \"{motion}\" }}\n"
     )
 }
 
@@ -220,7 +246,7 @@ fn write_if_changed(path: &Path, text: &str) -> Result<(), Error> {
 }
 
 /// Builds the runner in release mode and returns its binary. cargo's own output goes to stderr; its JSON messages
-/// name the binary.
+/// name the binary. An interrupt ends the wait for cargo, as it does for the runner.
 fn build(runner: &Path, interrupted: &AtomicBool) -> Result<PathBuf, Error> {
     let _ = writeln!(std::io::stderr(), "building the app's Rust crates ...");
     let mut command = Command::new("cargo");
@@ -237,20 +263,27 @@ fn build(runner: &Path, interrupted: &AtomicBool) -> Result<PathBuf, Error> {
         }
         _ => Error::io("starting cargo", error),
     })?;
-    let mut executable = None;
-    let stdout = BufReader::new(child.stdout.take().expect("cargo's stdout is piped"));
-    for line in stdout.lines() {
-        let line = line.map_err(|error| Error::io("reading cargo's output", error))?;
-        if let Ok(message) = serde_json::from_str::<Value>(&line)
-            && let Some(path) = runner_artifact(&message)
-        {
-            executable = Some(path);
+    let stdout = child.stdout.take().expect("cargo's stdout is piped");
+    // Read on a thread: an interrupt must not wait for the end of cargo's output.
+    let reader = std::thread::spawn(move || -> std::io::Result<Option<PathBuf>> {
+        let mut executable = None;
+        for line in BufReader::new(stdout).lines() {
+            if let Ok(message) = serde_json::from_str::<Value>(&line?)
+                && let Some(path) = runner_artifact(&message)
+            {
+                executable = Some(path);
+            }
         }
-    }
-    let status = child.wait().map_err(|error| Error::io("waiting for cargo", error))?;
+        Ok(executable)
+    });
+    let status = wait_child(&mut child, interrupted).map_err(|error| Error::io("waiting for cargo", error))?;
     if interrupted.load(Ordering::SeqCst) {
         return Err(Error::Cancelled);
     }
+    let executable = reader
+        .join()
+        .map_err(|_| Error::runner("reading cargo's output failed"))?
+        .map_err(|error| Error::io("reading cargo's output", error))?;
     if !status.success() {
         return Err(Error::runner(format!(
             "building the app's Rust crates failed ({status}); cargo's output is above"
@@ -281,13 +314,47 @@ fn interrupt_flag() -> Result<Arc<AtomicBool>, Error> {
     Ok(flag)
 }
 
-/// The status this process ends with: the runner's code, or 130 when an interrupt ended it without one.
-fn exit_code(status: ExitStatus, interrupted: bool) -> u8 {
-    match status.code() {
-        Some(code) => u8::try_from(code).unwrap_or(1),
-        None if interrupted => INTERRUPTED,
-        None => 1,
+/// Waits for `child` and returns its status. After an interrupt it gets `GRACE` to end by itself (a terminal's Ctrl-C
+/// reached it too), then SIGINT, then `FORCE` more before it is killed. The child is always reaped.
+fn wait_child(child: &mut Child, interrupted: &AtomicBool) -> std::io::Result<ExitStatus> {
+    let mut since: Option<Instant> = None;
+    let mut sent = false;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if interrupted.load(Ordering::SeqCst) {
+            let waited = since.get_or_insert_with(Instant::now).elapsed();
+            if waited >= GRACE + FORCE {
+                // kill fails only once the child has ended; wait reports how it ended.
+                let _ = child.kill();
+                return child.wait();
+            }
+            if waited >= GRACE && !sent {
+                interrupt_child(child);
+                sent = true;
+            }
+        }
+        std::thread::sleep(POLL);
     }
+}
+
+/// Sends SIGINT to `child`. Off unix there is no such signal, so the child is only killed.
+#[cfg(unix)]
+fn interrupt_child(child: &Child) {
+    // A pid that does not fit is not sent to: pid -1 would signal every process of the user.
+    let Ok(pid) = libc::pid_t::try_from(child.id()) else { return };
+    // SAFETY: the child is not reaped (`try_wait` saw it running), so the pid is still its own. A child that has
+    // ended makes the call fail, which the wait then reports.
+    unsafe { libc::kill(pid, libc::SIGINT) };
+}
+
+#[cfg(not(unix))]
+fn interrupt_child(_child: &Child) {}
+
+/// The status a child that ended by itself passes on: its code, or 1 when a signal ended it.
+fn exit_code(status: ExitStatus) -> u8 {
+    status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1)
 }
 
 #[cfg(test)]
@@ -358,6 +425,7 @@ mod tests {
              [package]\nname = \"nsh-motion-runner\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
              [workspace]\n\n[dependencies]\n\
              app_native = { package = \"native-crate\", path = \"../../native\" }\n\
+             nsh-core = { version = \"=0.9.0\", features = [\"declarations\"] }\n\
              nsh-motion = { path = \"../../../../crates/nsh-motion\" }\n"
         );
         assert_eq!(
@@ -417,5 +485,58 @@ mod tests {
         });
         assert_eq!(runner_artifact(&library), None);
         assert_eq!(runner_artifact(&json!({ "reason": "build-finished", "success": true })), None);
+    }
+
+    #[test]
+    fn the_package_name_comes_from_the_manifest_in_any_toml_form() {
+        let dir = temp("names");
+        let cases = [
+            ("comments", "# a crate\n[package]\n# its name\nname = 'single'  # trailing\n", "single"),
+            ("dotted", "package.name = \"dotted\"\n[dependencies]\nname = \"not-this\"\n", "dotted"),
+            ("later", "[dependencies]\nserde = \"1\"\n\n[package]\nversion = \"0.1.0\"\nname = \"later\"\n", "later"),
+        ];
+        for (label, text, name) in cases {
+            let manifest = dir.path().join(format!("{label}.toml"));
+            std::fs::write(&manifest, text).unwrap();
+            assert_eq!(package_name(&manifest).unwrap(), name, "{label}");
+        }
+        let missing = dir.path().join("missing.toml");
+        std::fs::write(&missing, "[dependencies]\nname = \"not-a-package\"\n").unwrap();
+        assert!(package_name(&missing).is_err());
+        let broken = dir.path().join("broken.toml");
+        std::fs::write(&broken, "[package\nname = \"x\"\n").unwrap();
+        assert!(package_name(&broken).is_err());
+    }
+
+    #[test]
+    fn the_same_crate_listed_twice_is_named_as_such() {
+        let dir = temp("twice");
+        let krate = dir.path().join("native");
+        std::fs::create_dir_all(&krate).unwrap();
+        std::fs::write(krate.join("Cargo.toml"), "[package]\nname = \"native\"\n").unwrap();
+        let crates = [krate.clone(), krate.clone()];
+        let error = dependencies(&crates, &dir.path().join("runner")).unwrap_err();
+        assert!(error.to_string().contains("lists the crate"), "{error}");
+        assert!(error.to_string().contains("twice"), "{error}");
+    }
+
+    #[test]
+    fn a_runner_without_a_lock_takes_the_checkouts_once() {
+        let checkout = temp("lock-source");
+        std::fs::write(checkout.path().join("Cargo.lock"), "the checkout's lock\n").unwrap();
+        let runner_root = temp("lock-runner");
+        let runner = runner_root.path().join("runner");
+        std::fs::create_dir_all(&runner).unwrap();
+        seed_lock(&runner, checkout.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(runner.join("Cargo.lock")).unwrap(), "the checkout's lock\n");
+        // A lock the runner already has is cargo's now, and is kept.
+        std::fs::write(runner.join("Cargo.lock"), "the runner's own\n").unwrap();
+        seed_lock(&runner, checkout.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(runner.join("Cargo.lock")).unwrap(), "the runner's own\n");
+        // A checkout without a lock seeds nothing.
+        let bare = temp("bare-checkout");
+        let fresh = temp("fresh-runner");
+        seed_lock(fresh.path(), bare.path()).unwrap();
+        assert!(!fresh.path().join("Cargo.lock").exists());
     }
 }
