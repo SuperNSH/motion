@@ -2,17 +2,18 @@
 //! code instead of hanging, and an interrupt stops a render with status 130 and no partial video. Every run
 //! has a hard timeout so a regression fails the test rather than blocking forever.
 
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
 #[cfg(unix)]
 use std::{
     io::{BufRead, BufReader},
     os::unix::process::CommandExt,
     process::{Child, ExitStatus},
     sync::mpsc,
-};
-use std::{
-    path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
-    time::{Duration, Instant},
 };
 
 // Generous: a loaded CI machine can take many seconds to start a render.
@@ -823,4 +824,105 @@ fn preview_target_web_and_exact_cannot_be_combined() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[test]
+fn skill_prints_the_guide_to_stdout() {
+    let output = run(Command::new(binary()).arg("skill"));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("---"), "{stdout}");
+    assert!(stdout.contains("nsh-motion render"), "{stdout}");
+}
+
+#[test]
+fn skill_out_writes_the_guide_and_refuses_to_overwrite_without_force() {
+    let dir = scratch("skill");
+    let path = dir.path().join("skills").join("nsh-motion").join("SKILL.md");
+    let printed = run(Command::new(binary()).arg("skill")).stdout;
+
+    let written = run(Command::new(binary()).arg("skill").arg("-o").arg(&path));
+    assert!(written.status.success(), "{}", String::from_utf8_lossy(&written.stderr));
+    assert_eq!(std::fs::read(&path).unwrap(), printed);
+
+    std::fs::write(&path, "edited by hand").unwrap();
+    let refused = run(Command::new(binary()).arg("skill").arg("-o").arg(&path));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--force"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited by hand");
+
+    let forced = run(Command::new(binary()).arg("skill").arg("-o").arg(&path).arg("--force"));
+    assert!(forced.status.success(), "{}", String::from_utf8_lossy(&forced.stderr));
+    assert_eq!(std::fs::read(&path).unwrap(), printed);
+}
+
+#[test]
+fn the_skill_api_table_names_exactly_the_value_exports_of_the_index() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let index = std::fs::read_to_string(root.join("tsx/index.tsx")).unwrap();
+    let guide = std::fs::read_to_string(root.join("skills/nsh-motion/SKILL.md")).unwrap();
+    let (values, types) = exports(&index);
+    let table = api_table(&guide);
+    assert!(table.len() >= 20, "the API table names {} exports: {table:?}", table.len());
+    for name in &table {
+        assert!(
+            values.contains(name) || types.contains(name),
+            "the skill's API table names `{name}`, which tsx/index.tsx does not export"
+        );
+    }
+    for name in &values {
+        assert!(
+            table.contains(name),
+            "tsx/index.tsx exports the value `{name}`, which the skill's API table does not name"
+        );
+    }
+}
+
+fn identifier(text: &str) -> String {
+    text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect()
+}
+
+fn exports(source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut values = BTreeSet::new();
+    let mut types = BTreeSet::new();
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.trim_start().strip_prefix("export ") else { continue };
+        if let Some(rest) = rest.strip_prefix("function ").or_else(|| rest.strip_prefix("const ")) {
+            values.insert(identifier(rest));
+        } else if let Some(rest) = rest.strip_prefix("type ").filter(|rest| !rest.starts_with('{')) {
+            types.insert(identifier(rest));
+        } else if rest.starts_with('{') || rest.starts_with("type {") {
+            let mut block = rest.to_owned();
+            while !block.contains('}') {
+                block.push(' ');
+                block.push_str(lines.next().expect("the export block closes"));
+            }
+            let open = block.find('{').expect("the export block opens") + 1;
+            let close = block.find('}').expect("the export block closes");
+            let is_type_block = rest.starts_with("type");
+            for entry in block[open..close].split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
+                match entry.strip_prefix("type ") {
+                    Some(name) => types.insert(name.trim().to_owned()),
+                    None if is_type_block => types.insert(entry.to_owned()),
+                    None => values.insert(entry.to_owned()),
+                };
+            }
+        }
+    }
+    (values, types)
+}
+
+fn api_table(guide: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut in_table = false;
+    for line in guide.lines() {
+        if line.starts_with("## ") {
+            in_table = line == "## API";
+        } else if in_table && line.starts_with("| `") {
+            names.insert(identifier(line.trim_start_matches("| `")));
+        }
+    }
+    names
 }

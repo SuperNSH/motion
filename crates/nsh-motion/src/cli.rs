@@ -14,7 +14,7 @@ use crate::{
     bundle::{CompileOptions, compile_with},
     compositions_with,
     exact::{ExactOptions, Server},
-    render, render_frames, render_still, runner, scaffold,
+    render, render_frames, render_still, runner, scaffold, skill,
     watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -82,6 +82,8 @@ enum Cmd {
     Preview(PreviewArgs),
     /// Print the compositions and what the first frames commit.
     Dev(DevArgs),
+    /// Print the guide that teaches an AI coding agent to make videos.
+    Skill(SkillArgs),
 }
 
 #[derive(Args)]
@@ -293,6 +295,16 @@ struct DevArgs {
     select: Option<String>,
 }
 
+#[derive(Args)]
+struct SkillArgs {
+    /// Write the guide to this file instead of printing it.
+    #[arg(short = 'o', long = "out")]
+    output: Option<PathBuf>,
+    /// Replace the file if it exists (with --out).
+    #[arg(long, requires = "output")]
+    force: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum CodecArg {
     H264,
@@ -404,7 +416,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Compositions { entry } => Some(entry),
         Cmd::Dev(args) => Some(&args.entry),
         Cmd::Preview(args) => Some(&args.entry),
-        Cmd::Init { .. } | Cmd::Inspect { .. } => None,
+        Cmd::Init { .. } | Cmd::Inspect { .. } | Cmd::Skill(_) => None,
     }
 }
 
@@ -456,6 +468,7 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<()
         Cmd::Inspect { video } => run_inspect(&video),
         Cmd::Preview(args) => run_preview(args, cancel, extensions),
         Cmd::Dev(args) => run_dev(args, extensions),
+        Cmd::Skill(args) => run_skill(args),
     }
 }
 
@@ -769,6 +782,19 @@ pub(crate) fn watch_decision(changed: &[PathBuf], in_runner: bool) -> (bool, boo
 /// Where `preview` writes its half-scale video: one file per process, in the temp directory.
 fn preview_output() -> PathBuf {
     std::env::temp_dir().join("nsh-motion").join(format!("preview-{}.mp4", std::process::id()))
+}
+
+fn run_skill(args: SkillArgs) -> Result<(), Error> {
+    match args.output {
+        Some(path) => {
+            skill::write(&path, args.force)?;
+            out!("wrote {}", path.display());
+        }
+        None => {
+            let _ = std::io::stdout().write_all(skill::GUIDE.as_bytes());
+        }
+    }
+    Ok(())
 }
 
 fn run_dev(args: DevArgs, extensions: &Extensions) -> Result<(), Error> {

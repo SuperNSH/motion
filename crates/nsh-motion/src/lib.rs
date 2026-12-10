@@ -15,6 +15,7 @@ pub mod init;
 pub mod preview;
 pub mod render;
 mod runner;
+mod skill;
 mod video;
 pub mod watch;
 
