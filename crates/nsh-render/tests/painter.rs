@@ -1554,8 +1554,9 @@ fn a_variable_font_paints_each_weight_it_has() {
     let registry = Arc::new(FontRegistry::new(false));
     registry.register(&bytes).expect("the face registers");
     let engine = SkiaTextEngine::with_fonts(registry.clone());
+    // 300 and 500 are both under the weight where Skia emboldens a face itself, so only the wght axis differs.
     let at_weight = |weight: u16| paint_with(&registry, &text_list(&engine, 1, Some(&family), weight, false));
-    assert_ne!(at_weight(500), at_weight(700), "weights 500 and 700 are different outlines of the variable font");
+    assert_ne!(at_weight(300), at_weight(500), "weights 300 and 500 are different outlines of the variable font");
 }
 
 #[test]
@@ -1579,4 +1580,119 @@ fn a_backdrop_filter_in_a_translucent_group_samples_only_the_group() {
     };
     assert_eq!(seam_page(true), seam_page(false), "the group's backdrop is its own, empty, layer");
     assert_eq!(pixel_at(&seam_page(true), 100, 49, 50), [255, 0, 0, 255], "the seam is not blurred");
+}
+
+#[test]
+fn a_registered_variable_font_leaves_inter_text_unchanged() {
+    // Inter is the first family of this text, so the variable font must not change how it is laid out or drawn.
+    let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") else {
+        eprintln!("skipped: /System/Library/Fonts/SFNS.ttf is not installed");
+        return;
+    };
+    let plain_registry = Arc::new(FontRegistry::new(false));
+    let plain = text_list(&SkiaTextEngine::new(), 0, None, 400, false);
+    let with_registry = Arc::new(FontRegistry::new(false));
+    with_registry.register(&bytes).expect("the face registers");
+    let with_engine = SkiaTextEngine::with_fonts(with_registry.clone());
+    let with = text_list(&with_engine, 1, None, 400, false);
+    assert_eq!(paint_with(&plain_registry, &plain), paint_with(&with_registry, &with));
+}
+
+/// The pixels of a 100 x 100 list: a linear gradient from x = 0 to x = 100 over black.
+fn linear_across(stops: Vec<GradientStop>) -> Vec<u8> {
+    let mut list = plain(Rgba::BLACK, 100.0);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        paint: Paint::Linear(LinearGradient {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(100.0, 0.0),
+            stops,
+            repeat: None,
+        }),
+    });
+    paint_any(&list)
+}
+
+#[test]
+fn a_css_gradient_interpolates_premultiplied() {
+    // Red to transparent over white: premultiplied, the middle is half red over white, which is (255, 128, 128).
+    let mut list = plain(Rgba::WHITE, 100.0);
+    list.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        paint: Paint::Linear(LinearGradient {
+            start: Point::new(0.0, 0.0),
+            end: Point::new(100.0, 0.0),
+            stops: vec![GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)), GradientStop::new(1.0, Rgba::TRANSPARENT)],
+            repeat: None,
+        }),
+    });
+    assert_near(pixel_at(&paint_any(&list), 100, 50, 50), [255, 128, 128, 255], 3);
+}
+
+#[test]
+fn a_gradient_with_every_stop_below_zero_shows_its_last_color() {
+    let frame = linear_across(vec![
+        GradientStop::new(-0.5, Rgba::new(255, 0, 0, 255)),
+        GradientStop::new(-0.2, Rgba::new(0, 0, 255, 255)),
+    ]);
+    assert_near(pixel_at(&frame, 100, 50, 50), [0, 0, 255, 255], 3);
+}
+
+#[test]
+fn a_gradient_with_every_stop_above_one_shows_its_first_color() {
+    let frame = linear_across(vec![
+        GradientStop::new(1.2, Rgba::new(255, 0, 0, 255)),
+        GradientStop::new(1.5, Rgba::new(0, 0, 255, 255)),
+    ]);
+    assert_near(pixel_at(&frame, 100, 50, 50), [255, 0, 0, 255], 3);
+}
+
+#[test]
+fn a_gradient_with_one_stop_is_that_color_everywhere() {
+    let frame = linear_across(vec![GradientStop::new(0.5, Rgba::new(0, 255, 0, 255))]);
+    assert_near(pixel_at(&frame, 100, 10, 50), [0, 255, 0, 255], 3);
+    assert_near(pixel_at(&frame, 100, 90, 50), [0, 255, 0, 255], 3);
+}
+
+#[test]
+fn stops_at_exactly_zero_and_one_are_the_two_ends() {
+    let frame = linear_across(vec![
+        GradientStop::new(0.0, Rgba::new(255, 0, 0, 255)),
+        GradientStop::new(1.0, Rgba::new(0, 0, 255, 255)),
+    ]);
+    assert_near(pixel_at(&frame, 100, 0, 50), [255, 0, 0, 255], 3);
+    assert_near(pixel_at(&frame, 100, 99, 50), [0, 0, 255, 255], 3);
+}
+
+#[test]
+fn a_run_after_an_attachment_keeps_its_own_color() {
+    // Red "a", a 10 x 10 attachment, then blue "b": no red may sit to the right of the blue.
+    let engine = SkiaTextEngine::new();
+    let red = ResolvedTextStyle { font_size: px(40.0), color: Color::rgba(255, 0, 0, 255), ..Default::default() };
+    let blue = ResolvedTextStyle { color: Color::rgba(0, 0, 255, 255), ..red };
+    let mut text = AttributedText::default();
+    text.push("a", red);
+    text.push_attachment(Size::new(px(10.0), px(10.0)), blue);
+    text.push("b", blue);
+    let prepared = engine.prepare(&text);
+    let layout = engine.layout(&prepared, Size::new(px(200.0), px(60.0)));
+    let mut list = DisplayList::new(ListSize::new(200.0, 60.0), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Text(TextItem {
+        origin: Point::new(0.0, 0.0),
+        size: ListSize::new(200.0, 60.0),
+        scale: 1.0,
+        layout,
+        text: Arc::new(text),
+        color: None,
+        opacity: 1.0,
+        center_y: false,
+    }));
+    let frame = paint_any(&list);
+    let columns = |is_color: fn([u8; 4]) -> bool| -> Vec<u32> {
+        (0..200).filter(|&x| (0..60).any(|y| is_color(pixel_at(&frame, 200, x, y)))).collect()
+    };
+    let reds = columns(|p| p[0] > 200 && p[2] < 60);
+    let blues = columns(|p| p[2] > 200 && p[0] < 60);
+    assert!(!reds.is_empty() && !blues.is_empty(), "both runs are drawn");
+    assert!(reds.last() < blues.first(), "red {reds:?} must stay left of blue {blues:?}");
 }

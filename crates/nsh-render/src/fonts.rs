@@ -162,9 +162,9 @@ impl FontSet {
         true
     }
 
-    /// Whether one of `families` is a registered variable font with a weight axis.
-    pub(crate) fn varies_weight(&self, families: &[Arc<str>]) -> bool {
-        self.weight_axis.iter().any(|name| families.contains(name))
+    /// Whether the first of `families`, the one a run draws with, is a registered variable font with a weight axis.
+    pub(crate) fn first_family_varies(&self, families: &[Arc<str>]) -> bool {
+        families.first().is_some_and(|family| self.weight_axis.contains(family))
     }
 
     /// The families and warnings of the font list `requested`, computed once per list text.

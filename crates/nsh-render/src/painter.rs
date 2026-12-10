@@ -7,7 +7,6 @@
 
 use std::{collections::HashMap, f32::consts::FRAC_PI_2, path::Path, path::PathBuf, sync::Arc};
 
-use nsh_core::TextAlign;
 use nsh_scene::{
     DisplayItem, DisplayList,
     display::{
@@ -21,7 +20,7 @@ use skia_safe::{
     Point as SkPoint, RRect, Rect as SkRect, RuntimeEffect, SamplingOptions, Surface, TileMode, Vector,
     canvas::SaveLayerRec,
     color_filters,
-    gradient::{Colors as GradientColors, Gradient, Interpolation, shaders},
+    gradient::{Colors as GradientColors, Gradient, Interpolation, interpolation::InPremul, shaders},
     image_filters,
     runtime_effect::ChildPtr,
     surfaces::raster_n32_premul,
@@ -33,7 +32,7 @@ use crate::{
     canvas::{self, SvgImage},
     fonts::{FontRegistry, FontSet},
     hash::Fnv,
-    text::{ParagraphSpec, SkiaTextLayout, paragraph_from_spec},
+    text::{ParagraphSpec, SkiaTextLayout, align_fraction, paragraph_from_spec},
 };
 
 const PARAGRAPH_CACHE_LIMIT: usize = 1024;
@@ -772,7 +771,7 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
             let (colors, positions) = gradient_colors(&gradient.stops, gradient.repeat);
             let spec = Gradient::new(
                 GradientColors::new(&colors, Some(&positions), tile_mode(gradient.repeat), None),
-                Interpolation::default(),
+                css_interpolation(),
             );
             let (start, end) = match gradient.repeat {
                 Some((first, last)) => {
@@ -794,7 +793,7 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
             let (colors, positions) = gradient_colors(&gradient.stops, gradient.repeat);
             let spec = Gradient::new(
                 GradientColors::new(&colors, Some(&positions), tile_mode(gradient.repeat), None),
-                Interpolation::default(),
+                css_interpolation(),
             );
             // The local matrix maps the shader's unit circle into canvas space.
             let matrix = SkMatrix::new_all(rx, 0.0, gradient.center.x, 0.0, ry, gradient.center.y, 0.0, 0.0, 1.0);
@@ -819,7 +818,7 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
             let (colors, positions) = gradient_colors(&gradient.stops, gradient.repeat);
             let spec = Gradient::new(
                 GradientColors::new(&colors, Some(&positions), tile_mode(gradient.repeat), None),
-                Interpolation::default(),
+                css_interpolation(),
             );
             // Sweep angles are degrees clockwise from 3 o'clock; CSS is radians from 12 o'clock.
             let start = (gradient.start_angle - FRAC_PI_2).to_degrees();
@@ -988,12 +987,17 @@ fn shape_path(shape: &scene::ClipShape) -> skia_safe::Path {
     builder.detach()
 }
 
-/// The `plus-darker` blend (Compositing 2) on premultiplied colors: alpha min(1, as + ab) and color
-/// max(0, min(1, as + ab) - ((as - cs) + (ab - cb))). Skia has no blend mode for it.
+/// The `plus-darker` blend of Compositing 2 on premultiplied colors: alpha min(1, as + ab) and color
+/// max(0, min(1, as + ab) - ((as - cs) + (ab - cb))). For opaque colors that is max(0, Cs + Cb - 1).
 const PLUS_DARKER_SKSL: &str = "half4 main(half4 src, half4 dst) {
     half alpha = min(src.a + dst.a, 1.0);
     return half4(max(half3(0.0), alpha - ((src.a - src.rgb) + (dst.a - dst.rgb))), alpha);
 }";
+
+/// CSS gradients interpolate premultiplied (css-images-3); Skia's default interpolates straight colors.
+fn css_interpolation() -> Interpolation {
+    Interpolation { in_premul: InPremul::Yes, ..Default::default() }
+}
 
 fn plus_darker_blender() -> Blender {
     // The SkSL is fixed and valid for every Skia build, so a failure here is a broken build.
@@ -1074,22 +1078,6 @@ fn rgba_color(color: scene::Rgba) -> Color {
 
 fn mask_pad(sigma: f32) -> f32 {
     (sigma * 3.0).ceil() + 1.0
-}
-
-/// Where a no-wrap paragraph starts in its item box: 0 start, 0.5 center, 1 end.
-fn align_fraction(align: TextAlign, rtl: bool) -> f32 {
-    match align {
-        TextAlign::Left => 0.0,
-        TextAlign::Center => 0.5,
-        TextAlign::Right => 1.0,
-        TextAlign::Auto | TextAlign::Justify => {
-            if rtl {
-                1.0
-            } else {
-                0.0
-            }
-        }
-    }
 }
 
 /// SkParagraph has no span backgrounds; the core hands each run its nested text's background and

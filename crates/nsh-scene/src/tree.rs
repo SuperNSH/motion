@@ -41,8 +41,7 @@ pub struct SceneStats {
     /// Items left out, by variant name: variants this scene does not apply, and items naming a
     /// node it does not know.
     pub ignored: BTreeMap<&'static str, u64>,
-    /// Styles with something the display list cannot express yet, counted once per style: the
-    /// `plus-darker` blend mode (no Skia blend mode) and the native materials.
+    /// Styles with something the display list cannot express yet, counted once per style: the native materials.
     pub unsupported_effects: u64,
     /// The distinct views left out, by kind: native pieces, navigation headers and unsupported style effects.
     views: BTreeMap<&'static str, BTreeSet<u32>>,
@@ -2548,7 +2547,11 @@ mod tests {
             MountItem::Frame { id: 2, frame: frame(0.0, 0.0, 50.0, 50.0) },
             MountItem::ViewStyle {
                 id: 2,
-                style: Box::new(ViewStyle { blend_mode: BlendMode::PlusDarker, ..Default::default() }),
+                style: Box::new(ViewStyle {
+                    background_color: Color::rgba(255, 255, 255, 255),
+                    blend_mode: BlendMode::PlusDarker,
+                    ..Default::default()
+                }),
             },
         ]));
         let blends: Vec<LayerBlend> = scene
