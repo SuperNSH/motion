@@ -23,6 +23,7 @@ Status: **in development**. Everything below was run on this machine; limits are
 | held frames | 20-frame static clip: 1 painted, 19 held, 20 frames in the file |
 | still | PNG pixels match at known coordinates |
 | audio | `<Audio>` file muxed; `inspect` reports `audio: yes` |
+| video | `<Video>` clips: the clip's frame at each composition frame, with its sound (mp4, mov, m4v, webm) |
 | images | imported PNG decodes and paints (showcase) |
 | preview `--video` | half-scale MP4 (960×540) + `--watch` re-render on edit |
 | errors | stable `ERR_MOTION_*`/`ERR_MEDIA_*` codes, exit 1 |
@@ -152,6 +153,30 @@ above can differ slightly. It needs no `nsh` binary.
 
 Prints the registered compositions and the texts each frame commits, as JSON. The driver's debug
 view; it does not paint.
+
+## Apps with Rust crates
+
+An app whose `nsh.json` lists Rust crates (`"rust": "native"`, or a list of paths) can import their native components
+and modules in a composition, as `nsh run` does. The binary knows only nsh/base, so for such an app `nsh-motion` builds a
+runner: a small cargo project in `<app>/.nsh-motion/runner` that links nsh-motion as a library with the app's crates.
+The command runs in the runner with the same arguments, and its exit status is the command's.
+
+```sh
+nsh-motion render my-app/video.tsx -o out.mp4   # builds the runner first, then renders
+```
+
+- `cargo` must be on PATH. The runner is built in release mode into `<app>/.nsh-motion/runner/target`, unless
+  `CARGO_TARGET_DIR` is set. The first build compiles Skia and takes several minutes.
+- nsh-motion's source is the checkout in `NSH_MOTION_PATH` (a clone of this repository), else the checkout this binary was
+  built from. A binary built elsewhere needs `NSH_MOTION_PATH`.
+- `preview` opens its window through the runner too, so an entry that imports the app's crates opens there. `preview --exact`
+  renders its frames through the runner as well.
+
+Not supported:
+
+- Packages with Rust that come through `nsh.json` `"dependencies"`: only the crates listed in `"rust"` are linked.
+- Crates that use another nsh-core than the exact pin nsh-motion builds with: they must use nsh-core 0.9.0 from crates.io.
+- The example `examples/rust-badge` has a `Badge` component in a crate: `nsh-motion render examples/rust-badge/video.tsx -o badge.mp4`.
 
 ## Authoring
 
@@ -309,6 +334,12 @@ includes the same three features, so CI downloads Skia instead of building it.
 - Motion blur runs one engine step and one display list per sub-frame. Each distinct sub-frame list is painted
   once, so a moving scene costs about its sample count in paint time.
 - Audio sources are local files or imported assets; `http(s)` and `data:` audio are rejected.
+- `<Video>` decodes with ffmpeg and ffprobe, also when the output is written with `--encoder native`: the native encoder
+  needs no ffmpeg, decoding does. A clip is decoded at its own size, so a 4K clip in a small box is scaled by the painter
+  at full decode cost.
+- `<Video>` sound: a clip without an audio track is silent; `playbackRate` other than 1 and `<Loop>` need `muted`.
+- `<Video>` converts HDR and full-range sources to 8-bit sRGB with ffmpeg's default conversion, with no tone mapping.
+- `<Video>` needs ffmpeg 5.1 or newer (it passes `-fps_mode`). Each clip is probed once for the times of its frames.
 - The preview window and `<Player>` play no audio: `<Audio>` renders nothing there. `<Player>` runs inside an NSH app
   (`nsh run`), and a render never imports it.
 - Video renders make a cheap engine-only pre-pass over the whole duration to collect `<Audio>`
@@ -316,3 +347,8 @@ includes the same three features, so CI downloads Skia instead of building it.
 - Attachments inside text are not painted. Not painted (nsh-scene counts them): glass and native
   backdrop materials, `mixBlendMode: plus-darker`, and `borderCurve: "continuous"` on borders, box shadows
   and image clips (circular there).
+- Native content is not painted: `<WebView>`, `<Video>`, registered native components, GPU views and
+  shaders. `render` prints one note naming what it left out when a video has any.
+- Scroll views paint at their offset, clipped to their box, with no scroll bars or pull-to-refresh spinner.
+  An animated `scrollTo` eases out over 300 ms, as NSH's scroll does. Text inputs paint their text, placeholder and bullets
+  with no caret or selection.

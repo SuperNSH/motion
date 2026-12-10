@@ -8,6 +8,7 @@
 
 #[cfg(target_os = "macos")]
 mod apple;
+mod decode;
 mod encoder;
 mod error;
 mod ffmpeg;
@@ -20,6 +21,7 @@ mod writer;
 
 #[cfg(target_os = "macos")]
 pub use apple::{AppleCancel, AppleEncoder};
+pub use decode::{DecoderKill, Decoders, Picture, SourceInfo, VideoSource, probe_source};
 pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
 pub use error::{MediaError, code};
 pub use ffmpeg::{

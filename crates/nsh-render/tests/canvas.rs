@@ -843,6 +843,7 @@ fn an_svg_image_fits_by_cover_and_by_center() {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixels: None,
     };
     let frame_of = |fit: ImageFit| {
         let mut list = DisplayList::new(ListSize::new(20.0, 40.0), 1.0, Rgba::BLACK);

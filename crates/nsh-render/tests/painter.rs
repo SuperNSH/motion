@@ -10,7 +10,7 @@ use nsh_scene::{
     DisplayItem, DisplayList,
     display::{
         AxisPosition, BorderStroke, ClipSegment, ClipShape, ConicGradient, GradientStop, ImageFit, ImageItem,
-        LayerBlend, LayerFilter, LinearGradient, Paint, Point, RadialGradient, Radii, Rect, Rgba, Shadow,
+        LayerBlend, LayerFilter, LinearGradient, Paint, Pixels, Point, RadialGradient, Radii, Rect, Rgba, Shadow,
         Size as ListSize, TextItem,
     },
 };
@@ -49,6 +49,7 @@ fn text_item(origin: Point) -> TextItem {
         text: Arc::new(text),
         color: None,
         opacity: 1.0,
+        center_y: false,
     }
 }
 
@@ -97,6 +98,7 @@ fn text_item_in(content: &str, font_size: f32, layout: Layout, width: f32, heigh
         text: Arc::new(text),
         color: None,
         opacity: 1.0,
+        center_y: false,
     }
 }
 
@@ -113,6 +115,7 @@ fn image_item(key: &str, rect: Rect) -> ImageItem {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixels: None,
     }
 }
 
@@ -216,6 +219,7 @@ fn sample_list() -> DisplayList {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixels: None,
     }));
     list
 }
@@ -306,6 +310,7 @@ fn preload_reports_undecodable_images() {
         opacity: 1.0,
         tint: None,
         blur: 0.0,
+        pixels: None,
     }));
     let mut painter = Painter::new();
     let errors = painter.preload(&list);
@@ -399,6 +404,7 @@ fn image_contain_letterboxes_and_tint_recolors() {
         opacity: 1.0,
         tint: Some(Rgba::new(255, 0, 0, 255)),
         blur: 0.0,
+        pixels: None,
     }));
     let mut frame = vec![0; 120 * 80 * 4];
     let mut painter = Painter::new();
@@ -614,6 +620,7 @@ fn nested_text_background_is_painted_behind_the_glyphs() {
         text: Arc::new(text),
         color: None,
         opacity: 1.0,
+        center_y: false,
     };
     let mut list = DisplayList::new(ListSize::new(220.0, 90.0), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Text(item));
@@ -1326,6 +1333,7 @@ fn text_list(engine: &SkiaTextEngine, version: u32, family: Option<&str>, weight
     let mut list = DisplayList::new(ListSize::new(320.0, 100.0), 1.0, Rgba::BLACK);
     list.set_fonts(version);
     list.push(DisplayItem::Text(TextItem {
+        center_y: false,
         origin: Point::new(10.0, 10.0),
         size: ListSize::new(300.0, 80.0),
         scale: 1.0,
@@ -1452,6 +1460,98 @@ fn a_frame_paints_with_the_fonts_registered_before_it() {
     assert_eq!(frames[1], paint_with(&registry, &v0), "a frame built before the registrations paints as it did");
     assert_eq!(frames[3], frames[0]);
     assert_eq!(frames[4], frames[1]);
+}
+
+/// A 2 x 1 image: a red pixel, then a green one. It is drawn with no file behind its key.
+fn red_green_pixels(key: &str, rect: Rect, fit: ImageFit, radii: Radii) -> DisplayList {
+    let pixels = Pixels { width: 2, height: 1, rgba: Arc::new(vec![255, 0, 0, 255, 0, 255, 0, 255]) };
+    let mut list = DisplayList::new(ListSize::new(60.0, 60.0), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Image(ImageItem {
+        rect,
+        radii,
+        key: Arc::from(key),
+        data: None,
+        fit,
+        natural_size: None,
+        position_x: AxisPosition::CENTER,
+        position_y: AxisPosition::CENTER,
+        opacity: 1.0,
+        tint: None,
+        blur: 0.0,
+        pixels: Some(Arc::new(pixels)),
+    }));
+    list
+}
+
+#[test]
+fn pixel_images_stretch_into_their_box_and_keep_the_radius() {
+    let list = red_green_pixels(
+        "nsh-motion-video:stretch",
+        Rect::new(10.0, 10.0, 40.0, 40.0),
+        ImageFit::Stretch,
+        Radii::uniform(8.0),
+    );
+    // Preload skips a pixel image: its key names no file.
+    let mut painter = Painter::new();
+    assert!(painter.preload(&list).is_empty());
+    let mut frame = vec![0; 60 * 60 * 4];
+    painter.paint(&list, &mut frame).unwrap();
+    assert_eq!(painter.skipped(), 0);
+    assert_eq!(pixel_at(&frame, 60, 15, 30), [255, 0, 0, 255], "the left half of the box is the red pixel");
+    assert_eq!(pixel_at(&frame, 60, 45, 30), [0, 255, 0, 255], "the right half is the green pixel");
+    // The corner lies outside the 8 px radius (about 9.9 px from the arc's centre).
+    assert_eq!(pixel_at(&frame, 60, 11, 11), [0, 0, 0, 255], "the radius cuts the corner");
+}
+
+#[test]
+fn a_fine_pixel_pattern_downscaled_averages_to_its_mean() {
+    // A 400 x 400 checkerboard of 1 px squares, black and white, drawn into a 100 px box: each box pixel covers
+    // about 4 x 4 source pixels, so the picture is mid-gray instead of the aliased black or white of a nearest sample.
+    let size = 400usize;
+    let mut rgba = Vec::with_capacity(size * size * 4);
+    for y in 0..size {
+        for x in 0..size {
+            let value = if (x + y) % 2 == 0 { 255 } else { 0 };
+            rgba.extend_from_slice(&[value, value, value, 255]);
+        }
+    }
+    let mut list = DisplayList::new(ListSize::new(100.0, 100.0), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Image(ImageItem {
+        rect: Rect::new(0.0, 0.0, 100.0, 100.0),
+        radii: Radii::default(),
+        key: Arc::from("nsh-motion-video:checker"),
+        data: None,
+        fit: ImageFit::Stretch,
+        natural_size: None,
+        position_x: AxisPosition::CENTER,
+        position_y: AxisPosition::CENTER,
+        opacity: 1.0,
+        tint: None,
+        blur: 0.0,
+        pixels: Some(Arc::new(Pixels { width: size as u32, height: size as u32, rgba: Arc::new(rgba) })),
+    }));
+    let mut frame = vec![0; 100 * 100 * 4];
+    Painter::new().paint(&list, &mut frame).unwrap();
+    for (x, y) in [(20, 20), (50, 50), (75, 30)] {
+        let value = pixel_at(&frame, 100, x, y)[0];
+        assert!((96..=160).contains(&value), "({x}, {y}) is {value}, not the mean of the checkerboard");
+    }
+}
+
+#[test]
+fn pixel_images_contain_and_letterbox_like_any_image() {
+    let list = red_green_pixels(
+        "nsh-motion-video:contain",
+        Rect::new(10.0, 10.0, 40.0, 40.0),
+        ImageFit::Contain,
+        Radii::default(),
+    );
+    let mut frame = vec![0; 60 * 60 * 4];
+    let mut painter = Painter::new();
+    painter.paint(&list, &mut frame).unwrap();
+    // Contain fits 2 x 1 into 40 x 40 as 40 x 20, centered: y 20..40.
+    assert_eq!(pixel_at(&frame, 60, 15, 30), [255, 0, 0, 255], "the fitted image's left half");
+    assert_eq!(pixel_at(&frame, 60, 25, 15), [0, 0, 0, 255], "above the fitted image is letterbox background");
 }
 
 #[test]

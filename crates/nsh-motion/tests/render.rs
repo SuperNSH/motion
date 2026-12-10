@@ -1216,3 +1216,73 @@ fn a_native_prores_4444_render_keeps_a_half_transparent_box_as_alpha() {
     assert!((120..=136).contains(&inside[3]), "{inside:?}");
     assert!(inside[0] > 200 && inside[1] < 40 && inside[2] < 40, "{inside:?}");
 }
+
+/// The PNG frames of a fixture, decoded, rendered by `workers` painters.
+fn fixture_frames(name: &str, workers: usize, count: u32) -> Vec<(u32, u32, Vec<u8>)> {
+    let dir = scratch("fixture-frames");
+    let mut job = FramesJob::new(fixture(name), dir.path());
+    job.concurrency = Some(workers);
+    render_frames(&job, |_| {}).expect("renders");
+    (0..count).map(|index| decode_png(&dir.path().join(format!("frame-{index:05}.png")))).collect()
+}
+
+/// The colour at (`x`, `y`) of a decoded frame.
+fn colour_at(frame: &(u32, u32, Vec<u8>), x: u32, y: u32) -> [u8; 3] {
+    let at = ((y * frame.0 + x) * 4) as usize;
+    [frame.2[at], frame.2[at + 1], frame.2[at + 2]]
+}
+
+#[test]
+fn a_list_that_jumps_shows_its_new_rows_in_the_same_frame() {
+    let frames = fixture_frames("scroll-list.tsx", 1, 40);
+    // Row i is [2 * i, 0, 255]; the sticky row 0 is green and covers the first 40 points.
+    assert_eq!(colour_at(&frames[4], 50, 60), [2, 0, 255], "row 1 before the jump");
+    assert_eq!(colour_at(&frames[5], 50, 60), [122, 0, 255], "row 61 in the frame of the jump");
+    for (index, frame) in frames.iter().enumerate() {
+        assert_eq!(colour_at(frame, 50, 20), [0, 255, 0], "the sticky row stays on top in frame {index}");
+    }
+    // Rows share sharp edges while they scroll: no colour but the rows' own.
+    let moving = &frames[16];
+    for y in 40..200 {
+        let [red, green, blue] = colour_at(moving, 50, y);
+        assert!(green == 0 && blue == 255 && red.is_multiple_of(2), "a seam at {y}: {red},{green},{blue}");
+    }
+    let top = |index: usize| colour_at(&frames[index], 50, 60)[0];
+    assert!(top(16) < top(15) && top(18) < top(16), "the list moves up: {} {} {}", top(15), top(16), top(18));
+    assert!(top(15) - top(17) > top(19) - top(21), "it eases out");
+    assert_eq!(colour_at(&frames[39], 50, 60), [12, 0, 255], "row 6 at the end");
+    assert!(frames == fixture_frames("scroll-list.tsx", 4, 40), "the painter count does not change a frame");
+}
+
+#[test]
+fn a_layout_animation_moves_and_fades_views_between_two_layouts() {
+    let frames = fixture_frames("layout-animation.tsx", 1, 30);
+    // The first row of the column that is not red.
+    let red_height = |index: usize| (0..100).find(|y| colour_at(&frames[index], 50, *y)[0] < 128).unwrap_or(100);
+    assert_eq!(red_height(5), 20);
+    assert_eq!(red_height(29), 60);
+    let half = red_height(11);
+    assert!((35..=45).contains(&half), "half of the way at frame 11: {half}");
+    let blue = |index: usize| colour_at(&frames[index], 50, 90)[2];
+    assert_eq!((blue(5), blue(29)), (0, 255));
+    assert!((90..=165).contains(&blue(11)), "half faded in at frame 11: {}", blue(11));
+    assert!(frames == fixture_frames("layout-animation.tsx", 4, 30), "the painter count does not change a frame");
+}
+
+#[test]
+fn inputs_show_their_value_or_their_placeholder() {
+    let frames = fixture_frames("inputs.tsx", 1, 1);
+    let brightest = |from: u32, to: u32| {
+        (from..to).flat_map(|y| (0..200).map(move |x| (x, y))).map(|(x, y)| colour_at(&frames[0], x, y)[0]).max()
+    };
+    let (placeholder, value) = (brightest(0, 40).unwrap(), brightest(50, 90).unwrap());
+    assert!((100..=160).contains(&placeholder), "a dimmed placeholder: {placeholder}");
+    assert!(value > 240, "a white value: {value}");
+}
+
+#[test]
+fn rows_that_hold_a_delay_render_are_shown_whole_in_the_frame_of_a_jump() {
+    let frames = fixture_frames("delay-rows.tsx", 1, 8);
+    assert_eq!(colour_at(&frames[5], 50, 60), [0, 0, 255], "the row the jump shows is released");
+    assert!((0..200).all(|y| colour_at(&frames[5], 50, y) != [128, 128, 128]), "no row of the jump is still grey");
+}

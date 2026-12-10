@@ -565,3 +565,14 @@ fn shutdown_removes_the_audio_directory() {
     server.shutdown();
     assert!(!audio.exists(), "the audio directory is gone after shutdown");
 }
+
+#[test]
+fn a_scrolled_list_frame_is_the_still() {
+    let dir = scratch("scroll");
+    let entry = dir.path().join("video.tsx");
+    std::fs::copy(fixture("render/scroll-list.tsx"), &entry).expect("copies the fixture");
+    let (server, version) = start(&entry);
+    let comp = "scroll-list";
+    assert_frames_match_stills(server.port(), version, comp, &entry, &[5]);
+    server.shutdown();
+}

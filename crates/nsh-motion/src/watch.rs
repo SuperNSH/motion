@@ -5,8 +5,11 @@ use std::{
     time::SystemTime,
 };
 
-/// The files next to an entry, sorted, with their modification times and sizes.
-pub type Snapshot = Vec<(PathBuf, Option<SystemTime>, u64)>;
+/// One file in a snapshot: its path, modification time and size.
+pub type Entry = (PathBuf, Option<SystemTime>, u64);
+
+/// The files next to an entry, sorted.
+pub type Snapshot = Vec<Entry>;
 
 /// The files next to the entry, the way `preview --video --watch` and the exact preview see them. Build output
 /// (`out`, `target`, `node_modules`, `.git`) and directories deeper than eight levels are skipped.

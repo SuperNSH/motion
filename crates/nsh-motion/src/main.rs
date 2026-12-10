@@ -1,7 +1,7 @@
 //! `nsh-motion`: render TSX compositions to video, stills and PNG sequences.
 
-mod cli;
+use std::process::ExitCode;
 
-fn main() -> std::process::ExitCode {
-    cli::run()
+fn main() -> ExitCode {
+    nsh_motion::cli::run(nsh_motion::Extensions::default())
 }

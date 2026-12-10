@@ -21,14 +21,14 @@ use std::{
 };
 
 use nsh_core::{ApproxTextEngine, Points, Size};
-use nsh_media::Frame;
+use nsh_media::{DecoderKill, Frame};
 use serde_json::{Value, json};
 
 use crate::{
     Cancel, Driver, Error,
-    bundle::{Bundle, compile},
+    bundle::{Bundle, CompileOptions, Extensions, compile_with},
     driver::CompositionMeta,
-    render::{self, FramePainter, Stepper},
+    render::{self, FramePainter, StepSetup, Stepper},
     watch::snapshot,
 };
 
@@ -106,12 +106,21 @@ pub struct ExactOptions {
     pub port: u16,
     /// The scale the page opens at: 0.5 is half resolution.
     pub scale: f32,
+    /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
+    pub extensions: Extensions,
 }
 
 impl ExactOptions {
     /// Options for `entry`: a free port, the first composition, half scale.
     pub fn new(entry: impl Into<PathBuf>) -> Self {
-        Self { entry: entry.into(), composition: None, props: None, port: 0, scale: 0.5 }
+        Self {
+            entry: entry.into(),
+            composition: None,
+            props: None,
+            port: 0,
+            scale: 0.5,
+            extensions: Extensions::default(),
+        }
     }
 }
 
@@ -147,6 +156,7 @@ impl Server {
             composition: options.composition,
             props: options.props,
             scale: options.scale,
+            extensions: options.extensions,
             port: addr.port(),
             stop: Cancel::new(),
             state: Mutex::new(State { version: start_version(), ..State::default() }),
@@ -246,6 +256,7 @@ struct Shared {
     composition: Option<String>,
     props: Option<Value>,
     scale: f32,
+    extensions: Extensions,
     port: u16,
     stop: Cancel,
     state: Mutex<State>,
@@ -304,8 +315,13 @@ struct Built {
 }
 
 /// Compiles the entry and registers its compositions, with the props they are merged with.
-fn build(entry: &Path, props: Option<&Value>, composition: Option<&str>) -> Result<Built, Error> {
-    let bundle = compile(entry)?;
+fn build(
+    entry: &Path,
+    props: Option<&Value>,
+    composition: Option<&str>,
+    extensions: &Extensions,
+) -> Result<Built, Error> {
+    let bundle = compile_with(entry, &CompileOptions { extensions: extensions.clone(), ..CompileOptions::default() })?;
     let viewport = Size::new(Points(1920.0), Points(1080.0));
     let mut driver = Driver::start(&bundle, viewport, 1.0, ApproxTextEngine)?;
     if let Some(props) = props {
@@ -415,7 +431,9 @@ fn stage_stopped() -> Failure {
 fn watch_loop(shared: &Shared) {
     // The baseline comes before the first build, so a save during that build still triggers a rebuild.
     let mut last = snapshot(&shared.entry);
-    publish(shared, build(&shared.entry, shared.props.as_ref(), shared.composition.as_deref()));
+    publish(shared, build(&shared.entry, shared.props.as_ref(), shared.composition.as_deref(), &shared.extensions));
+    // The paths changed since the last build, and when the last change was seen.
+    let mut changed: Vec<PathBuf> = Vec::new();
     let mut changed_at: Option<Instant> = None;
     while !shared.stop.is_cancelled() {
         thread::sleep(WATCH_POLL);
@@ -424,11 +442,23 @@ fn watch_loop(shared: &Shared) {
         }
         let now = snapshot(&shared.entry);
         if now != last {
+            changed.extend(crate::cli::changed_paths(&last, &now));
             last = now;
             changed_at = Some(Instant::now());
         } else if changed_at.is_some_and(|at| at.elapsed() >= DEBOUNCE) {
             changed_at = None;
-            publish(shared, build(&shared.entry, shared.props.as_ref(), shared.composition.as_deref()));
+            let paths = std::mem::take(&mut changed);
+            // In the runner a Rust change cannot be built here: the restart line says so, and nothing is rebuilt.
+            let (restart, render) = crate::cli::watch_decision(&paths, crate::cli::in_runner());
+            if restart {
+                let _ = writeln!(std::io::stderr(), "{}", crate::cli::RESTART_NOTE);
+            }
+            if render {
+                publish(
+                    shared,
+                    build(&shared.entry, shared.props.as_ref(), shared.composition.as_deref(), &shared.extensions),
+                );
+            }
         }
     }
 }
@@ -1304,6 +1334,14 @@ struct Engine {
     painter: FramePainter,
     /// The next frame the engine steps.
     next: u32,
+    /// The decoders of the engine's video pictures: killed when the engine goes, so a blocked read ends.
+    decoders: DecoderKill,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.decoders.kill_all();
+    }
 }
 
 impl Engine {
@@ -1315,11 +1353,21 @@ impl Engine {
         stop: Cancel,
         retired: Cancel,
     ) -> Result<Self, Error> {
-        let stepper = Stepper::start(bundle, scale, props, Some(composition), None, false, move || {
-            stop.is_cancelled() || retired.is_cancelled()
-        })?;
-        let painter = FramePainter::new(bundle.asset_root(), stepper.fonts());
-        Ok(Self { scale_bits: scale.to_bits(), stepper, painter, next: 0 })
+        let decoders = DecoderKill::default();
+        let stepper = Stepper::start(
+            bundle,
+            StepSetup {
+                scale,
+                props,
+                composition: Some(composition),
+                motion_blur: None,
+                system_fonts: false,
+                decoders: decoders.clone(),
+            },
+            move || stop.is_cancelled() || retired.is_cancelled(),
+        )?;
+        let painter = FramePainter::new(&stepper.assets(), stepper.fonts());
+        Ok(Self { scale_bits: scale.to_bits(), stepper, painter, next: 0, decoders })
     }
 
     /// Steps one frame without building its lists.

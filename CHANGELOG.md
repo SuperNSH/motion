@@ -9,6 +9,16 @@
 - `nsh-motion`: `preview` without `--video` or `--exact` refuses `--composition`, `--scale` and `--props` with an error
   message, where it used to exit with a usage error. `--scale` now applies to `--exact` as well.
 - `nsh-media`: `encode_png`, `encode_jpeg` and `encode_audio` (an AAC mix of `<Audio>` clips, without video).
+- `nsh-motion`: `<Video>` shows the frame of a video file (`.mp4`, `.mov`, `.m4v`, `.webm`) at each composition frame, with
+  `trimStart`, `trimEnd`, `playbackRate`, `volume`, `muted` and `resizeMode`. Frames are decoded by ffmpeg 5.1 or newer,
+  which is needed for `<Video>` even with `--encoder native`. Its sound is mixed as `<Audio>`'s is; a file without an audio track renders silently.
+- `nsh-scene`: `ImageItem::pixels` draws pixels in place of a file; their bytes are an `Arc<Vec<u8>>` shared with the decoder,
+  and the frame hash covers only their presence and size (hash version 6). `nsh-media`: `Decoders`, `VideoSource` and
+  `probe_source` read frames by their timestamps; `MediaError::NoVideoStream`.
+- `nsh-motion`: apps with Rust crates (`nsh.json` `"rust"`). `render`, `still`, `frames`, `compositions`, `dev` and
+  `preview` build a runner in `<app>/.nsh-motion/runner` with cargo and run the command in it. `Extensions` on
+  `RenderJob`, `StillJob`, `FramesJob` and `CompileOptions` carries an app's UI sets; `nsh_motion::cli::run` takes them
+  for the command line. `ERR_MOTION_RUNNER` reports a runner that cannot be written, built or started.
 - `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,
   ProRes 4444 and VP9 (WebM with a transparent or translucent background).
 - `nsh-motion`: JPEG stills (`still -o out.jpg`) and `frames --format jpeg`, with `--quality` 1-100 (default 90). JPEG and the

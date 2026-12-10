@@ -18,7 +18,7 @@ use std::{
 };
 
 use nsh_core::{
-    Color, Edges, MountBatch, Points, Size, TextEngine,
+    Color, Edges, MountBatch, Point, Points, Size, TextEngine,
     animation::{Animator, Finished},
     platform::{ColorScheme, Locale, TimeZone},
     time::Clock,
@@ -26,7 +26,7 @@ use nsh_core::{
 use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, LocalEngine, MountSink};
 use serde_json::{Value, json};
 
-use crate::{bundle::Bundle, error::Error};
+use crate::{assets::AssetResolver, bundle::Bundle, error::Error};
 
 /// The host events the authoring module listens to.
 pub const FRAME_EVENT: &str = "nsh-motion:frame";
@@ -106,6 +106,8 @@ pub struct AudioClip {
     pub trim_start_s: f64,
     pub trim_end_s: Option<f64>,
     pub volume: f64,
+    /// Posted by a `<Video>`: the render skips the clip when its file has no audio stream.
+    pub from_video: bool,
 }
 
 /// One frame's committed batches, for `nsh-scene` to retain and paint.
@@ -227,10 +229,10 @@ impl<M: TextEngine + 'static> Driver<M> {
         config.viewport = viewport;
         config.clock = clock.clone();
         config.host = host.clone();
-        config.assets = Some(Arc::new(crate::assets::DirectoryAssets::new(bundle.asset_root().to_path_buf())));
+        config.assets = Some(Arc::new(AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?));
         config.content_culling = false;
-        // What nsh run serves: nsh/base's components, matching the build.
-        config.ui_sets = vec![nsh_base::registry()];
+        // The sets the bundle was compiled with, so the engine resolves what the bytecode imports.
+        config.ui_sets = bundle.extensions.ui_sets().to_vec();
         config.environment.window = viewport;
         config.environment.pixel_ratio = pixel_ratio;
         config.environment.color_scheme = ColorScheme::Light;
@@ -429,6 +431,31 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         self.control.animations_finished(finished);
         self.settle_ready()
+    }
+
+    /// Reports a scroll view's offset and the scrolls applied to it: the engine answers `onScroll` and
+    /// mounts the list cells that come into view. Sent before the next step, in the order given.
+    pub fn report_scroll(&mut self, id: u32, offset: Point<Points>, applied: u32) {
+        self.control.scroll(id, offset, applied);
+    }
+
+    /// Settles the engine at the current time and returns the batches it committed: its answer to the scroll
+    /// reports sent since the last step. As at a step, a `delayRender` handle holds the settle until it is released
+    /// (the clock moves only while a handle is open), so a row that waits for one is committed whole.
+    pub fn settle_batches(&mut self) -> Result<Vec<MountBatch>, Error> {
+        self.settle_ready()?;
+        Ok(std::mem::take(&mut self.pending))
+    }
+
+    /// Takes the batches parked in the driver: what `report_finished` committed, which the next step applies.
+    pub fn take_pending(&mut self) -> Vec<MountBatch> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Parks batches again, ahead of any already parked, for the next step to apply.
+    pub fn restore_pending(&mut self, mut batches: Vec<MountBatch>) {
+        batches.append(&mut self.pending);
+        self.pending = batches;
     }
 
     /// Moves the manual clock to frame position `position`'s time and runs what that makes due.
@@ -708,6 +735,7 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
         trim_start_s: number("trimStart").unwrap_or(0.0),
         trim_end_s: number("trimEnd"),
         volume: number("volume").unwrap_or(1.0),
+        from_video: data.get("video").and_then(Value::as_bool).unwrap_or(false),
     };
     // The fields `nsh-media` needs to cut and mix the clip: reject what it
     // cannot play here, where the <Audio> that posted it is named.
@@ -739,8 +767,8 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
 
 fn audio_key(clip: &AudioClip) -> String {
     format!(
-        "{}|{}|{:?}|{}|{:?}|{}",
-        clip.src, clip.start_s, clip.end_s, clip.trim_start_s, clip.trim_end_s, clip.volume
+        "{}|{}|{:?}|{}|{:?}|{}|{}",
+        clip.src, clip.start_s, clip.end_s, clip.trim_start_s, clip.trim_end_s, clip.volume, clip.from_video
     )
 }
 

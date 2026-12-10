@@ -15,7 +15,9 @@ use nsh_core::{
     ApproxTextEngine, Color, MountBatch, MountItem, Points, Size,
     animation::{AnimationOp, Animator},
 };
-use nsh_motion::{DEFAULT_SEED, Driver, DriverOptions, Error, MotionBlur, compile};
+use nsh_motion::{
+    CompileOptions, DEFAULT_SEED, Driver, DriverOptions, Error, Extensions, MotionBlur, compile, compile_with,
+};
 use serde_json::json;
 
 const WIDTH: f32 = 640.0;
@@ -1130,4 +1132,43 @@ fn an_invalid_config_is_named_and_left_as_it_was() {
     assert!(message.contains("nsh.json") && message.contains("not valid JSON"), "{message}");
     assert_eq!(std::fs::read_to_string(dir.path().join("nsh.json")).unwrap(), broken);
     assert!(!dir.path().join(".nsh-motion").exists());
+}
+
+/// A UI set the way an app's crate registers one: a component that shows its \`label\` prop as text.
+mod native {
+    use nsh_core::prelude::*;
+
+    #[derive(Debug, Clone, PartialEq, Props)]
+    pub struct GreetingProps {
+        pub label: Prop<SharedString>,
+    }
+
+    #[component]
+    pub fn Greeting(props: GreetingProps) -> impl IntoElement {
+        text(move || props.label.get())
+    }
+
+    pub fn set() -> Registry {
+        let mut registry = Registry::ui_set("test/native");
+        registry.register::<Greeting>();
+        registry
+    }
+}
+
+#[test]
+fn a_ui_set_the_entry_imports_reaches_the_bundler_and_the_engine() {
+    let options =
+        CompileOptions { extensions: Extensions::default().with_ui_set(native::set()), ..CompileOptions::default() };
+    let bundle = compile_with(&fixture("native-import.tsx"), &options).expect("compiles with the set");
+    let mut driver = Driver::start(&bundle, Size::new(Points(WIDTH), Points(HEIGHT)), 1.0, ApproxTextEngine)
+        .expect("starts with the set");
+    // The text the component mounted with is the prop the entry passed it.
+    assert!(step_texts(&mut driver, 0).contains(&"from the crate".to_owned()));
+}
+
+#[test]
+fn the_entry_does_not_compile_without_its_ui_set() {
+    let error = compile_with(&fixture("native-import.tsx"), &CompileOptions::default())
+        .expect_err("nothing serves test/native by default");
+    assert!(error.to_string().contains("test/native"), "{error}");
 }

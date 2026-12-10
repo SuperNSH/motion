@@ -21,6 +21,9 @@ nsh-engine = "=0.9.0"
 nsh-js = "=0.9.0"
 blake3 = "1"
 ctrlc = { version = "3", features = ["termination"] }
+# Signals a runner's parent sends its child (nsh-motion's unix interrupt path); the version the lock has.
+libc = "0.2"
+toml = "0.8"
 png = "0.18"
 jpeg-encoder = "0.7"
 # macOS native encoder (nsh-media). Features are enabled per crate; defaults stay off.

@@ -68,23 +68,20 @@ index. A 20-frame static clip paints once and writes 20 frames.
 
 Dedupe only applies to video. PNG stills and sequences always paint, because each file must exist.
 
-## Motion blur
+## Layout animation, scrolling and inputs
 
-With motion blur on, the engine steps each frame `samples` times, at the sub-frame offsets of its shutter, and
-builds one display list per sub-frame. The held-frame key is the blake3 digest of those list hashes in order, so a
-frame repeats only when every sub-frame repeats. A frame whose sub-frames all hash alike is painted from one list,
-as without blur. Otherwise each run of equal consecutive lists is painted once and the painter averages the runs
-(`blend` in `crates/nsh-motion/src/render.rs`): premultiplied, linear-light sums in `u32`, then un-premultiplied and
-encoded with a fixed sRGB table. Each painter owns its accumulator, so memory stays bounded and the output does not
-depend on the painter count.
+The scene applies the batch's `LayoutAnimation` to the frames, insertions and removals after it, within the
+batch only. A removed view stays in the tree and fades out (a `Live`); when it finishes, `Scene::tick`
+deletes it with its subtree. An id the core deletes is re-keyed, so the core may reuse it at once.
 
-## Backgrounds and alpha
+A scroll view clips and offsets its children, and keeps the core's raw offset, which includes its content
+inset; the engine is told the offset without it (UIKit's `contentOffset`). An animated `ScrollTo` eases out
+over 300 ms of the scene's clock, as the core's `ease_out` does, stepped in `Scene::tick`.
 
-The list's background is the scene's clear color and is part of the hash. The painter reads back straight RGBA, so
-a transparent background keeps its alpha. Outputs without alpha (JPEG, H.264, HEVC, ProRes 422) composite each frame
-over opaque black, in `nsh_media::flatten_over_black`, before the frame is written. The painter clears to the
-background, so a translucent background is already in the frame with its alpha: compositing over black yields its
-colour once, not twice.
+The engine hears of a scroll at once. In each sub-frame, after `Scene::tick`, the driver reports the changed
+offsets (`Scene::take_scroll_events`, `Driver::report_scroll`) and settles the engine at the same time
+(`Driver::settle_batches`), so the cells the new offset shows are applied and the sub-frame paints them. This
+repeats while a settle reports new offsets, at most 4 rounds; a sub-frame without a scroll change does nothing extra.
 
 ## Audio
 
@@ -94,6 +91,23 @@ encoder builds its audio composition at the same point.
 much later. Video renders therefore make a cheap engine-only pre-pass over 0..duration-1 to collect
 `driver.audio_clips()`; painting then runs a second engine from frame 0. File paths resolve against
 the entry's app directory; `http(s)` and `data:` sources are rejected with a clear error.
+
+## Video clips
+
+`<Video>` renders an `<Image>` from an `asset:/` URL that the access check accepts: `asset:/.nsh-motion-video/<t>/<src>`,
+`t` in whole microseconds and `src` the clip's source escaped into one path segment. On the engine thread,
+`crates/nsh-motion/src/video.rs` resolves each such item after `Scene::display_list()`: it finds the frame of the file
+at that time, sets `ImageItem::pixels` and `natural_size`, and renames the key to the file and frame
+(`nsh-motion-video:<path>#<frame>@<len>-<mtime>`). Equal keys are equal pictures, so a composition frame that shows the same
+source frame hashes alike and repeats as a held frame.
+
+`nsh_media::Decoders` reads the frames. Each file is probed once: ffprobe lists the presentation time of every frame,
+and frame `k` is the `k`-th of them, so the file's own timeline is kept. A frame is read forward from the last one
+decoded when it is near, and otherwise seeked to the midpoint before it, minus the file's start time. Both give the
+same bytes. The pool runs at most six ffmpeg processes over all clips and ends one that no pass has used for 30 passes.
+Only the paint pass decodes frames: the audio pre-pass starts no ffmpeg for pictures. `DisplayList::hash` covers an
+image's pixels by presence and size only, which is why the key names them. The painter shares the pixel bytes with
+Skia and draws a pixel image smaller than it is with mipmaps.
 
 ## Preview window
 
@@ -123,6 +137,25 @@ asks again. While idle, a stage renders the 30 frames after the last one it answ
 A successful build starts a new version and retires the stages; a failed one keeps the version and sets the error.
 Frame and audio URLs carry the version, so a stale page gets 410. The audio is one AAC file per version and composition,
 muxed by `nsh_media::encode_audio`.
+
+## Apps with Rust crates
+
+The binary links nsh/base only, so an entry that imports an app's own crate cannot bundle in it. For an app whose
+`nsh.json` has `"rust"`, `runner.rs` writes `<app>/.nsh-motion/runner`: a package with its own `[workspace]`, the app's
+crates as path dependencies named `app_<package>`, and nsh-motion by path. Its `main.rs` calls `nsh_motion::cli::run` with
+`Extensions::default()` and each crate's `__nsh_native_module()`, the UI set `#[native_module]` makes at the crate root.
+A command on such an entry builds that runner with `cargo build --release` (cargo's JSON messages name the binary), then
+runs the binary with the same arguments and `NSH_MOTION_RUNNER=1`, which stops it from building again. The runner's files
+are rewritten only when their text changes, so cargo's fingerprints hold.
+
+The UI sets reach the bundle (`CompileOptions::extensions`: the bytecode and the bundler's `ui_sets`) and the engine from
+the same `Bundle`, so the engine serves the sets the entry was compiled against. Ctrl-C reaches the runner from the
+terminal, and the parent waits for it and passes its status on. After an interrupt the child gets 5 s to end, then SIGINT,
+then 5 s more before it is killed; cargo is handled the same way during the build. The parent always reaps the child.
+
+`AssetResolver` (`assets.rs`) resolves `asset:/` paths for the engine, the painter and the audio mixer: a UI set's file
+is read from its source path, and any other path from the app's directory. The runner links nsh-core with its
+`declarations` feature, which keeps those source paths in a release build.
 
 ## Crates
 
