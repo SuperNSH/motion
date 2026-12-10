@@ -85,8 +85,11 @@ const ERR_FORBIDDEN_SITE: &str = "ERR_EXACT_FORBIDDEN_SITE";
 const SECURITY_HEADERS: &str =
     "Cross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
 
-/// How long a stopped server gives the watcher to end a build before it is left to end with the process.
-const STOP_WAIT: Duration = Duration::from_millis(1500);
+/// How long the stage threads get to end when the server stops: their decoders are killed until they have ended.
+const STAGE_WAIT: Duration = Duration::from_millis(1500);
+
+/// How long a stopped server gives the watcher to end a build; a build still running then ends with the process.
+const WATCHER_WAIT: Duration = Duration::from_millis(500);
 
 /// How long, and how many bytes, a refused request's leftovers are read for before the connection closes.
 const DRAIN: Duration = Duration::from_millis(200);
@@ -124,7 +127,7 @@ impl ExactOptions {
     }
 }
 
-/// A running exact preview. Dropping it stops the server and waits for its engine threads, as [`Server::shutdown` does.
+/// A running exact preview. Dropping it stops the server and waits for its engine threads, as [`Server::shutdown`] does.
 pub struct Server {
     shared: Arc<Shared>,
     addr: SocketAddr,
@@ -166,6 +169,8 @@ impl Server {
             audio: Mutex::new(BTreeMap::new()),
             audio_ready: Condvar::new(),
             audio_serial: AtomicU64::new(0),
+            gpu: nsh_render::Gpu::lazy(),
+            stage_serial: AtomicU64::new(0),
             audio_path: audio_dir.path().to_path_buf(),
             subscribers: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
@@ -219,13 +224,12 @@ impl Server {
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
+        // Dropping the stages retires them and kills their decoders; the threads are then ended by end_stages.
         lock(&self.shared.stages).clear();
-        let threads: Vec<JoinHandle<()>> = lock(&self.shared.stage_threads).drain(..).collect();
-        for thread in threads {
-            let _ = thread.join();
-        }
+        let threads: Vec<StageThread> = lock(&self.shared.stage_threads).drain(..).collect();
+        end_stages(threads);
         if let Some(watcher) = self.watcher.take() {
-            join_within(watcher, STOP_WAIT);
+            join_within(watcher, WATCHER_WAIT);
         }
         // Nothing reads the bundle or the audio now: they go before the audio directory does.
         {
@@ -261,13 +265,16 @@ struct Shared {
     stop: Cancel,
     state: Mutex<State>,
     stages: Mutex<BTreeMap<String, Stage>>,
-    stage_threads: Mutex<Vec<JoinHandle<()>>>,
+    stage_threads: Mutex<Vec<StageThread>>,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
     /// One slot per version and composition: being made, or made (a file, or none for a silent composition).
     audio: Mutex<BTreeMap<(u64, String), AudioSlot>>,
     /// Woken when an audio slot stops being pending.
     audio_ready: Condvar,
     audio_serial: AtomicU64,
+    /// The GPU every engine of this server prepares its shaders on: one per server, as one per render job.
+    gpu: Arc<nsh_render::Gpu>,
+    stage_serial: AtomicU64,
     /// Where audio files are written; the directory belongs to the server.
     audio_path: PathBuf,
     subscribers: Mutex<Vec<Sender<String>>>,
@@ -297,16 +304,26 @@ enum AudioSlot {
     Done(Option<PathBuf>),
 }
 
-/// A composition's stage as the server holds it: its queue, and the flag that retires its thread.
+/// A composition's stage as the server holds it: its queue, the flag that retires its thread, and the killer of its
+/// video decoders, which all of the stage's engines share.
 struct Stage {
+    id: u64,
     requests: Sender<Request>,
     retired: Cancel,
+    decoders: DecoderKill,
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
         self.retired.cancel();
+        self.decoders.kill_all();
     }
+}
+
+/// A stage's thread with the killer of its decoders, which ends a read blocked on one when the server stops.
+struct StageThread {
+    handle: JoinHandle<()>,
+    decoders: DecoderKill,
 }
 
 struct Built {
@@ -381,14 +398,35 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
 
 /// Joins the stage threads that have ended, such as one that panicked, so they do not pile up.
 fn join_finished_stages(shared: &Shared) {
-    let finished: Vec<JoinHandle<()>> = {
+    let finished: Vec<StageThread> = {
         let mut threads = lock(&shared.stage_threads);
-        let (finished, running): (Vec<_>, Vec<_>) = threads.drain(..).partition(JoinHandle::is_finished);
+        let (finished, running): (Vec<_>, Vec<_>) = threads.drain(..).partition(|thread| thread.handle.is_finished());
         *threads = running;
         finished
     };
     for thread in finished {
-        let _ = thread.join();
+        let _ = thread.handle.join();
+    }
+}
+
+/// Ends the stage threads: until each has finished, its decoders are killed every 50 ms, which ends a read blocked
+/// on one. A thread still running after STAGE_WAIT is left to end with the process.
+fn end_stages(mut running: Vec<StageThread>) {
+    let deadline = Instant::now() + STAGE_WAIT;
+    loop {
+        let (finished, still): (Vec<StageThread>, Vec<StageThread>) =
+            running.into_iter().partition(|thread| thread.handle.is_finished());
+        for thread in finished {
+            let _ = thread.handle.join();
+        }
+        running = still;
+        if running.is_empty() || Instant::now() >= deadline {
+            return;
+        }
+        for thread in &running {
+            thread.decoders.kill_all();
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -1064,6 +1102,8 @@ fn audio_file(
     let path = shared.audio_path.join(format!("audio-{version}-{serial}.m4a"));
     drop(audio);
 
+    // Until the pass ends, the slot is this request's: a panic in the pass must not leave it pending for ever.
+    let mut pending = PendingAudio { slots: &shared.audio, ready: &shared.audio_ready, key: key.clone(), done: false };
     let made = render::audio_track(bundle, shared.props.as_ref(), Some(composition), false, cancel, &path);
     let mut audio = lock(&shared.audio);
     let current = is_current(shared, version);
@@ -1082,12 +1122,38 @@ fn audio_file(
             Err(if current { Failure::from(error) } else { stale(version) })
         }
     };
+    pending.done = true;
+    drop(audio);
     if result.is_err() || matches!(result, Ok(None)) {
         // A file from a failed or superseded pass must not be served later.
         let _ = std::fs::remove_file(&path);
     }
     shared.audio_ready.notify_all();
     result
+}
+
+/// Removes a slot that is still pending when its owner ends without a result, and wakes the waiters. The owner sets
+/// 'done' once it has replaced the slot itself.
+struct PendingAudio<'a> {
+    slots: &'a Mutex<BTreeMap<(u64, String), AudioSlot>>,
+    ready: &'a Condvar,
+    key: (u64, String),
+    done: bool,
+}
+
+impl Drop for PendingAudio<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        {
+            let mut slots = lock(self.slots);
+            if matches!(slots.get(&self.key), Some(AudioSlot::Pending)) {
+                slots.remove(&self.key);
+            }
+        }
+        self.ready.notify_all();
+    }
 }
 
 /// One frame a request asks for.
@@ -1135,11 +1201,11 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
     let mut attempt = 0;
     loop {
         let (reply, answer) = mpsc::sync_channel(1);
-        let queue = stage_for(shared, request.version, &request.composition, bundle.clone(), duration)?;
+        let (queue, id) = stage_for(shared, request.version, &request.composition, bundle.clone(), duration)?;
         match queue.send(Request { frame: request.frame, scale: request.scale, format: request.format, reply }) {
             Ok(()) => return answer.recv().map_err(|_| stage_stopped())?,
             Err(_) if attempt == 0 => {
-                lock(&shared.stages).remove(&request.composition);
+                remove_stage(shared, &request.composition, id);
                 attempt += 1;
             }
             Err(_) => return Err(stage_stopped()),
@@ -1147,23 +1213,35 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
     }
 }
 
-/// The queue of a composition's stage, starting the stage when this is the first frame asked of it in the version.
+/// Removes the stage with this id, if it is still the one in the map: a request must not remove the replacement
+/// another request started.
+fn remove_stage(shared: &Shared, composition: &str, id: u64) {
+    let mut stages = lock(&shared.stages);
+    if stages.get(composition).is_some_and(|stage| stage.id == id) {
+        stages.remove(composition);
+    }
+}
+
+/// The queue and the id of a composition's stage, starting the stage when this is the first frame asked of it in the
+/// version.
 fn stage_for(
     shared: &Shared,
     version: u64,
     composition: &str,
     bundle: Arc<Bundle>,
     duration: u32,
-) -> Result<Sender<Request>, Failure> {
+) -> Result<(Sender<Request>, u64), Failure> {
     let mut stages = lock(&shared.stages);
     if let Some(stage) = stages.get(composition) {
-        return Ok(stage.requests.clone());
+        return Ok((stage.requests.clone(), stage.id));
     }
     if lock(&shared.state).version != version {
         return Err(Failure::new(410, ERR_STALE, format!("version {version} is no longer current")));
     }
     let (requests, queue) = mpsc::channel();
     let retired = Cancel::new();
+    let decoders = DecoderKill::default();
+    let id = shared.stage_serial.fetch_add(1, Ordering::SeqCst);
     let job = StageJob {
         bundle,
         composition: composition.to_owned(),
@@ -1174,14 +1252,16 @@ fn stage_for(
         retired: retired.clone(),
         cache: shared.cache.clone(),
         requests: queue,
+        gpu: shared.gpu.clone(),
+        decoders: decoders.clone(),
     };
     let handle = thread::Builder::new()
         .name(format!("nsh-motion-exact-stage-{composition}"))
         .spawn(move || run_stage(job))
         .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("starting a stage: {error}")))?;
-    lock(&shared.stage_threads).push(handle);
-    stages.insert(composition.to_owned(), Stage { requests: requests.clone(), retired });
-    Ok(requests)
+    lock(&shared.stage_threads).push(StageThread { handle, decoders: decoders.clone() });
+    stages.insert(composition.to_owned(), Stage { id, requests: requests.clone(), retired, decoders });
+    Ok((requests, id))
 }
 
 /// The key of a cached frame.
@@ -1272,6 +1352,8 @@ struct StageJob {
     retired: Cancel,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
     requests: Receiver<Request>,
+    gpu: Arc<nsh_render::Gpu>,
+    decoders: DecoderKill,
 }
 
 /// How long an idle stage waits for a request before it checks for a stop.
@@ -1280,7 +1362,7 @@ const IDLE_WAIT: Duration = Duration::from_millis(50);
 /// The stage thread: answers the newest request, prefetches while idle, and ends when the server stops or the
 /// stage is retired.
 fn run_stage(job: StageJob) {
-    let StageJob { bundle, composition, props, version, duration, stop, retired, cache, requests } = job;
+    let StageJob { bundle, composition, props, version, duration, stop, retired, cache, requests, gpu, decoders } = job;
     let mut worker = Worker {
         bundle,
         composition,
@@ -1290,6 +1372,8 @@ fn run_stage(job: StageJob) {
         stop,
         retired,
         cache,
+        gpu,
+        decoders,
         engine: None,
         last: None,
         prefetch_next: 0,
@@ -1345,29 +1429,26 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    fn start(
-        bundle: &Bundle,
-        scale: f32,
-        props: Option<&Value>,
-        composition: &str,
-        stop: Cancel,
-        retired: Cancel,
-    ) -> Result<Self, Error> {
-        let decoders = DecoderKill::default();
+    /// Starts an engine for the worker's composition at 'scale'. The stage's decoder killer and GPU are shared by all
+    /// of its engines.
+    fn start(worker: &Worker, scale: f32) -> Result<Self, Error> {
+        let stop = worker.stop.clone();
+        let retired = worker.retired.clone();
         let stepper = Stepper::start(
-            bundle,
+            &worker.bundle,
             StepSetup {
                 scale,
-                props,
-                composition: Some(composition),
+                props: worker.props.as_ref(),
+                composition: Some(&worker.composition),
                 motion_blur: None,
                 system_fonts: false,
-                decoders: decoders.clone(),
+                decoders: worker.decoders.clone(),
+                gpu: worker.gpu.clone(),
             },
             move || stop.is_cancelled() || retired.is_cancelled(),
         )?;
-        let painter = FramePainter::new(&stepper.assets(), stepper.fonts());
-        Ok(Self { scale_bits: scale.to_bits(), stepper, painter, next: 0, decoders })
+        let painter = FramePainter::new(&stepper.assets(), stepper.fonts(), worker.gpu.clone());
+        Ok(Self { scale_bits: scale.to_bits(), stepper, painter, next: 0, decoders: worker.decoders.clone() })
     }
 
     /// Steps one frame without building its lists.
@@ -1406,6 +1487,9 @@ struct Worker {
     stop: Cancel,
     retired: Cancel,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
+    gpu: Arc<nsh_render::Gpu>,
+    /// The killer of this stage's decoders, shared by every engine it starts.
+    decoders: DecoderKill,
     engine: Option<Engine>,
     last: Option<Wanted>,
     /// The next frame the idle prefetch renders.
@@ -1457,14 +1541,7 @@ impl Worker {
         let mut engine =
             match self.engine.take().filter(|engine| engine.scale_bits == scale_bits && engine.next <= frame) {
                 Some(engine) => engine,
-                None => Engine::start(
-                    &self.bundle,
-                    scale,
-                    self.props.as_ref(),
-                    &self.composition,
-                    self.stop.clone(),
-                    self.retired.clone(),
-                )?,
+                None => Engine::start(self, scale)?,
             };
         while engine.next < frame {
             queue.extend(requests.try_iter());
@@ -1659,6 +1736,42 @@ mod tests {
         let first = take_head(&mut pending).unwrap().unwrap();
         assert_eq!(first.target, "/api/state");
         assert_eq!(pending, b"GET / HTTP/1.1\r\n");
+    }
+
+    #[test]
+    fn a_pending_audio_slot_is_removed_when_its_pass_panics() {
+        let slots = Mutex::new(BTreeMap::new());
+        let ready = Condvar::new();
+        let key = (1u64, "tone".to_owned());
+        lock(&slots).insert(key.clone(), AudioSlot::Pending);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _pending = PendingAudio { slots: &slots, ready: &ready, key: key.clone(), done: false };
+            panic!("the audio pass panicked");
+        }));
+        assert!(outcome.is_err());
+        assert!(lock(&slots).get(&key).is_none(), "the pending slot is removed, so waiters are not kept for ever");
+    }
+
+    #[test]
+    fn dropping_a_stage_retires_its_thread_and_kills_its_decoders() {
+        let (requests, _queue) = mpsc::channel();
+        let retired = Cancel::new();
+        let stage = Stage { id: 0, requests, retired: retired.clone(), decoders: DecoderKill::default() };
+        assert!(!retired.is_cancelled());
+        drop(stage);
+        assert!(retired.is_cancelled(), "the stage's thread sees the retirement and ends");
+    }
+
+    #[test]
+    fn a_finished_audio_slot_is_kept_when_its_owner_ends() {
+        let slots = Mutex::new(BTreeMap::new());
+        let ready = Condvar::new();
+        let key = (1u64, "tone".to_owned());
+        lock(&slots).insert(key.clone(), AudioSlot::Done(None));
+        {
+            let _pending = PendingAudio { slots: &slots, ready: &ready, key: key.clone(), done: true };
+        }
+        assert!(matches!(lock(&slots).get(&key), Some(AudioSlot::Done(None))));
     }
 
     #[test]

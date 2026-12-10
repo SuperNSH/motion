@@ -40,6 +40,10 @@
 //!   children, clipped to its box. Its animated slots are read from the animator when the list is
 //!   built, so the list holds their values. An SVG image is a vector drawing too: text and `<image>`
 //!   elements inside it are not drawn, and its `currentColor` is black.
+//! - `Shader` (a fill, an effect, a screen layer) and `ShaderTransition`: the shader's program, its
+//!   clock (`nsh.time`, kept while paused) and its animated uniforms, which the animator writes; a
+//!   transition keeps the picture of its children (the whole surface, for a screen) from before its
+//!   change. The painter draws them: [`DisplayItem::ShaderFill`], [`DisplayItem::SaveLayerShader`].
 //! - `ScrollConfig`, `ScrollContent`, `ScrollBehavior` (the content inset), `ScrollBy`, `StickyCells` and
 //!   `Command::ScrollTo`: a scroll view clips its children to its box and paints them at its offset,
 //!   kept within the content. A sticky cell shifts as its `StickyCell` says. An animated `ScrollTo`
@@ -53,7 +57,7 @@
 //!
 //! Items naming a node the scene does not know are ignored. Native content a video cannot draw is
 //! ignored and counted in [`SceneStats::ignored`] (by variant name): `Component`, `ComponentProps`,
-//! `NativeProps`, `GpuView`, `Shader` and `ShaderTransition`. Items that change nothing in a video are
+//! `NativeProps` and `GpuView`. Items that change nothing in a video are
 //! applied as no-ops and not counted: `TreeOrder`, `TrackStates`, `ProjectStates`, `Overflow`, `Events`,
 //! `Appearance`, `Keymap`, `Refreshing`, `Gestures`, `ViewProps`, `AccessibilityLabel`, `ScreenConfig`,
 //! `ModalConfig`, `NavShader`, `ShaderInput`, `ComponentPropSlots`, and the commands other than
@@ -77,6 +81,7 @@
 //! makes no layer, so its children blend through it.
 
 pub mod display;
+mod shader;
 mod tree;
 
 pub use display::{DisplayItem, DisplayList};

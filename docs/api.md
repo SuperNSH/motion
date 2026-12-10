@@ -254,6 +254,65 @@ const items = [
 ];
 <Sequence>{transitionSeries(items)}</Sequence>; // the composition's durationInFrames is transitionSeriesDuration(items)
 
+## Shaders
+
+A WGSL program draws a view's box, filters its children, or changes between two pictures. The components come from
+`nsh`, and the program is the NSH shader language (`fn shade(uv: vec2f) -> vec4f`; `nsh.size`, `nsh.time`,
+`nsh.scale`, `nsh.progress`, `nsh.overflow`; `struct Uniforms` set by name through `uniforms`).
+
+| Component | Draws | Reads |
+|---|---|---|
+| `Shader` | the box, under its children | the built-ins and uniforms |
+| `ShaderEffect` | its children, through the program | `sample_content(uv)`, `sample_backdrop(uv)` |
+| `ShaderTransition` | its children change when `value` changes, for `duration` ms (300) | `sample_from(uv)`, `sample_to(uv)`, `nsh.progress` |
+| `ScreenEffect` | the whole frame, over everything | `sample_content(uv)` |
+| `ScreenTransition` | the whole frame changes when `value` changes | `sample_from(uv)`, `sample_to(uv)` |
+
+`nsh.time` is seconds since the program mounted (stopped while `paused`); a program that does not read it is still and
+its frames are not drawn again. `nsh.progress` is `progress` (a number, or an animated value) for an effect. An effect
+draws `maxSampleOffset` points beyond its box, and so does its picture. A fill is clipped to its box.
+
+```tsx
+import { mount, Shader, ShaderEffect, View } from "nsh";
+import { AbsoluteFill, Composition } from "nsh-motion";
+
+const WAVE = `
+struct Uniforms { color: vec4f }
+fn shade(uv: vec2f) -> vec4f {
+  let wave = 0.5 + 0.5 * sin(uv.x * 12.0 + nsh.time * 4.0);
+  return uniforms.color * wave;
+}`;
+
+const INVERT = `fn shade(uv: vec2f) -> vec4f { let c = sample_content(uv); return vec4f(1.0 - c.rgb, c.a); }`;
+
+function Scene() {
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <Shader source={WAVE} uniforms={{ color: "#3366ff" }} style={{ position: "absolute", left: 0, top: 0, width: 640, height: 120 }} />
+      <ShaderEffect source={INVERT} style={{ position: "absolute", left: 0, top: 160, width: 640, height: 120 }}>
+        <View style={{ width: 640, height: 120, backgroundColor: "#ff8800" }} />
+      </ShaderEffect>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="shaders" width={640} height={320} fps={30} durationInFrames={60} component={Scene} />);
+```
+
+Behaviour:
+
+- Each frame is rendered at the composition's pixel scale (`--scale` multiplies it). A frame larger than 4096 pixels a side
+  is rendered at a lower scale and stretched over the box.
+- `ShaderEffect` and `ScreenEffect` read their children (or the whole frame) as premultiplied pixels. Their output replaces
+  the children; the box's own background stays underneath.
+- `sample_backdrop` reads the pixels of the surface behind the box before the box draws. It does not see content
+  inside an enclosing opacity or filter layer, and under a rotated or scaled box it reads the axis-aligned rectangle
+  the box's corner maps to.
+- `onReady` fires once per source, before the next frame is built; a change it makes shows from that frame on. A program
+  the GPU refuses fires `onError` and the render fails.
+- A program that does not compile is reported as a warning and its view shows its children; a program the GPU refuses,
+  or uniforms that do not fit the program, fail the render with `ERR_RENDER_SHADER`.
+
 ## Fonts
 
 Text is drawn with the bundled Inter faces (Regular, SemiBold and Bold) and with the fonts the

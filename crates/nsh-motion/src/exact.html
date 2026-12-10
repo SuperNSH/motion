@@ -84,7 +84,7 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
 var RATES = [0.25, 0.5, 1, 2];
 var SCALES = [0.25, 0.5, 1];
 var GAP_MS = 1000;
-var ABORT_FRAMES = 10;
+var UNAVAILABLE_BANNER_MS = 3000;
 var SUPERSEDED_MS = 50;
 var UNAVAILABLE_MS = 100;
 var FAILED_MS = 500;
@@ -131,6 +131,7 @@ var state = {
   playing: false, loop: false, inPoint: null, outPoint: null, rate: 1,
   anchorFrame: 0, anchorTime: 0, lastTick: 0, schedule: 0,
   inFlight: null, shownKey: null, retryAt: 0, retryTimer: null, stateError: null, frameError: null,
+  epoch: 0, unavailableSince: 0,
   audioWanted: false, audioLoaded: null, hasAudio: false, scrubResumes: false, pickerKey: null
 };
 
@@ -158,8 +159,8 @@ function isCurrent(flight) {
   return flight.version === state.version && flight.selected === state.selected && flight.scale === state.scale;
 }
 
-// Frames: one request in flight at a time. The wanted frame is requested when nothing is in flight. A request for a
-// frame far from the wanted one is aborted, so a seek does not wait for the frames it leaves behind.
+// Frames: one request in flight at a time. The wanted frame is requested when nothing is in flight. A request is
+// aborted when a seek or a change moves the wanted frame on, so the seek does not wait for the frames it leaves behind.
 function ensureFrame() {
   if (!current() || state.version === null) return;
   var frame = state.frame;
@@ -169,8 +170,8 @@ function ensureFrame() {
   var flight = state.inFlight;
   if (flight) {
     if (flight.key === key) return;
-    if (isCurrent(flight) && Math.abs(flight.frame - frame) <= ABORT_FRAMES) return;
-    if (!flight.aborted) {
+    // A flight is waited for unless a seek or a change of version, composition or scale has moved on since it began.
+    if (!flight.aborted && (!isCurrent(flight) || flight.epoch !== state.epoch)) {
       flight.aborted = true;
       flight.controller.abort();
     }
@@ -190,7 +191,7 @@ function scheduleRetry() {
 function requestFrame(frame) {
   var controller = new AbortController();
   var flight = {
-    frame: frame, key: keyFor(frame), version: state.version, selected: state.selected, scale: state.scale,
+    frame: frame, key: keyFor(frame), version: state.version, selected: state.selected, scale: state.scale, epoch: state.epoch,
     controller: controller, aborted: false
   };
   state.inFlight = flight;
@@ -229,7 +230,14 @@ function frameFailed(flight, error) {
     return;
   }
   if (error.code === "ERR_EXACT_UNAVAILABLE") {
-    state.retryAt = Date.now() + UNAVAILABLE_MS;
+    var now = Date.now();
+    if (!state.unavailableSince) state.unavailableSince = now;
+    state.retryAt = now + UNAVAILABLE_MS;
+    // The retries go on in silence; a stage that stays unavailable for a while is shown.
+    if (now - state.unavailableSince >= UNAVAILABLE_BANNER_MS) {
+      state.frameError = error;
+      renderError();
+    }
     return;
   }
   state.frameError = error;
@@ -247,6 +255,7 @@ function showFrame(blob, key) {
   if (previous) URL.revokeObjectURL(previous);
   state.shownKey = key;
   state.frameError = null;
+  state.unavailableSince = 0;
   renderError();
 }
 
@@ -296,6 +305,7 @@ function play() {
 function pause() { setPlaying(false); }
 function toggle() { if (state.playing) pause(); else play(); }
 function seek(to) {
+  state.epoch++;
   setFrame(clampFrame(to, duration()));
   if (state.playing) anchor();
 }
@@ -414,6 +424,7 @@ function buildScales() {
 }
 
 function selectComposition(id) {
+  state.epoch++;
   state.selected = id;
   applyComposition();
   updateView();
@@ -437,8 +448,12 @@ function applyState(next) {
   state.version = next.version;
   state.compositions = next.compositions || [];
   state.stateError = next.error || null;
-  if (!state.compositions.some(function (c) { return c.id === state.selected; })) state.selected = next.selected;
+  if (!state.compositions.some(function (c) { return c.id === state.selected; })) {
+    state.epoch++;
+    state.selected = next.selected;
+  }
   if (changed) {
+    state.epoch++;
     state.frameError = null;
     state.retryAt = 0;
   }
@@ -472,6 +487,7 @@ function connect() {
 function setupControls() {
   var select = $("scale");
   select.addEventListener("change", function () {
+    state.epoch++;
     state.scale = Number(select.value);
     ensureFrame();
     updateView();

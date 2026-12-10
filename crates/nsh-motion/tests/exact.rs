@@ -503,12 +503,12 @@ mount(() => [
 #[test]
 fn a_newer_frame_supersedes_a_long_seek_and_both_end_quickly() {
     let dir = scratch("seek");
-    let entry = long_composition(dir.path(), 3000);
+    let entry = long_composition(dir.path(), 30000);
     let (server, version) = start(&entry);
     let port = server.port();
     let started = Instant::now();
-    let far = thread::spawn(move || get(port, &format!("/frame/{version}/{COMPOSITION}/2900.png?scale=0.5")));
-    // The far seek is under way when the near frame arrives: the seek is 2900 steps, far more than this delay covers.
+    let far = thread::spawn(move || get(port, &format!("/frame/{version}/{COMPOSITION}/29000.png?scale=0.5")));
+    // The far seek is under way when the near frame arrives: the seek is 29000 steps, far more than this delay covers.
     thread::sleep(Duration::from_millis(200));
     let near = get(port, &format!("/frame/{version}/{COMPOSITION}/3.png?scale=0.5"));
     assert_eq!(near.status, 200, "{}", String::from_utf8_lossy(&near.body));
@@ -522,14 +522,14 @@ fn a_newer_frame_supersedes_a_long_seek_and_both_end_quickly() {
 #[test]
 fn shutdown_in_the_middle_of_a_long_seek_ends_quickly() {
     let dir = scratch("stop-seek");
-    let entry = long_composition(dir.path(), 3000);
+    let entry = long_composition(dir.path(), 30000);
     let (server, version) = start(&entry);
     let port = server.port();
-    let seek = thread::spawn(move || get(port, &format!("/frame/{version}/{COMPOSITION}/2999.png?scale=0.5")));
+    let seek = thread::spawn(move || get(port, &format!("/frame/{version}/{COMPOSITION}/29999.png?scale=0.5")));
     thread::sleep(Duration::from_millis(200));
     let started = Instant::now();
     server.shutdown();
-    assert!(started.elapsed() < Duration::from_secs(2), "shutdown took {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(3), "shutdown took {:?}", started.elapsed());
     let answer = seek.join().expect("the seek's request thread");
     assert_eq!(answer.status, 503, "the stopped seek is answered, not left open");
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the listener is closed");
@@ -552,7 +552,7 @@ fn shutdown_ends_the_threads_quickly() {
     assert_eq!(get(port, &format!("/frame/{version}/{COMPOSITION}/11.png?scale=0.5")).status, 200);
     let started = Instant::now();
     server.shutdown();
-    assert!(started.elapsed() < Duration::from_secs(2), "shutdown took {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(3), "shutdown took {:?}", started.elapsed());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the listener is closed");
 }
 

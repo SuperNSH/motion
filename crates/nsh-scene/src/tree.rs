@@ -11,6 +11,7 @@ use nsh_core::{
     animation::{AnimValues, AnimationValue, Animator, Finished},
     canvas::Drawing,
     geometry::{Corners, DefiniteLength, REM_SIZE},
+    shader::{ShaderInput, ShaderRole},
     shape::{self, Segment},
     transition::{self, Extra, Live},
 };
@@ -18,8 +19,10 @@ use nsh_core::{
 use crate::display::{
     AxisOffset, AxisPosition, BorderStroke, BorderStyle as DisplayBorderStyle, CanvasItem, CanvasValue, ClipSegment,
     ClipShape, ConicGradient, DisplayItem, DisplayList, GradientStop, ImageFit, ImageItem, LayerBlend, LayerFilter,
-    LinearGradient, Matrix, Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba, Shadow, Size as DSize, TextItem,
+    LinearGradient, Matrix, Paint, Point as DPoint, RadialGradient, Radii, Rect, Rgba, ShaderItem, Shadow,
+    Size as DSize, TextItem,
 };
+use crate::shader::{MAX_FROM_LEVELS, ShaderNode};
 
 /// Ids of nodes that left the tree start here, above the ids the core hands out: a reused id never meets a leaving node.
 const FIRST_PRIVATE_ID: u32 = u32::MAX / 2 + 1;
@@ -108,6 +111,12 @@ pub struct Scene {
     canvas_values: HashMap<u32, Vec<CanvasValue>>,
     rtl: bool,
     stats: SceneStats,
+    /// The nodes with a screen layer, in mount order: the last one draws over the whole surface.
+    screens: Vec<u32>,
+    /// The (node, source revision) of each fill or effect mounted since the last `take_new_shaders`.
+    new_shaders: Vec<(u32, u64)>,
+    /// The scene time of the last tick, in seconds.
+    now: f64,
     /// The layout animation the batch being applied runs under.
     layout: Option<LayoutAnimation>,
     /// The nodes created by the batch being applied.
@@ -129,6 +138,7 @@ struct Node {
     text: Option<TextRecord>,
     image: Option<ImageRecord>,
     canvas: Option<Arc<Drawing>>,
+    shader: Option<Box<ShaderNode>>,
     kind: ViewKind,
     /// Inserted at least once: a later insertion moves the view rather than making it appear.
     placed: bool,
@@ -288,6 +298,7 @@ impl Default for Node {
             text: None,
             image: None,
             canvas: None,
+            shader: None,
             kind: ViewKind::View,
             placed: false,
             scroll: None,
@@ -317,6 +328,9 @@ impl Scene {
             canvas_values: HashMap::new(),
             rtl: false,
             stats: SceneStats::default(),
+            screens: Vec::new(),
+            new_shaders: Vec::new(),
+            now: 0.0,
             layout: None,
             created: HashSet::new(),
             next_private: FIRST_PRIVATE_ID,
@@ -388,6 +402,12 @@ impl Scene {
     /// [`Live`], which takes milliseconds, at `seconds * 1000`; then the animation graph ticks. A node
     /// that finished leaving is deleted here, with its subtree.
     pub fn tick(&mut self, seconds: f64) -> Vec<Finished> {
+        self.now = seconds;
+        for node in self.nodes.values_mut() {
+            if let Some(shader) = node.shader.as_deref_mut() {
+                shader.tick(seconds);
+            }
+        }
         let now = seconds * 1000.0;
         let mut removed = Vec::new();
         {
@@ -505,6 +525,7 @@ impl Scene {
     ///
     /// Evaluates every animation binding first, so the list reflects the last [`Scene::tick`].
     pub fn display_list(&mut self) -> DisplayList {
+        let mut shader_writes = Vec::new();
         {
             let Scene { nodes, animated, animator, canvas_values, .. } = self;
             animator.write(
@@ -514,15 +535,113 @@ impl Scene {
                     if let Some(drawing) = nodes.get(&id).and_then(|node| node.canvas.as_ref()) {
                         canvas_values.insert(id, canvas_slot_values(drawing.slots.len(), canvas));
                     }
+                    if !canvas.is_empty() && nodes.get(&id).is_some_and(|node| node.shader.is_some()) {
+                        shader_writes.push((id, canvas.to_vec()));
+                    }
                 },
             );
         }
+        for (id, writes) in shader_writes {
+            if let Some(shader) = self.nodes.get_mut(&id).and_then(|node| node.shader.as_deref_mut()) {
+                shader.write(&writes);
+            }
+        }
         let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
         let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::from_color(self.background));
-        for root in &self.roots {
-            self.paint_node(*root, &mut list, None);
+        match self.screen_item() {
+            Some(item) => {
+                if item.shader.inputs().contains(nsh_core::shader::ShaderInput::Backdrop) {
+                    list.push(DisplayItem::ShaderBackdrop { item: item.clone() });
+                }
+                list.push(DisplayItem::SaveLayerShader { item });
+                self.paint_roots(&mut list);
+                list.push(DisplayItem::RestoreLayer);
+            }
+            None => self.paint_roots(&mut list),
         }
         list
+    }
+
+    /// The (node, source revision) of each fill or effect mounted since the last call, sorted by node id.
+    pub fn take_new_shaders(&mut self) -> Vec<(u32, u64)> {
+        let mut shaders = std::mem::take(&mut self.new_shaders);
+        shaders.sort_by_key(|(id, _)| *id);
+        shaders
+    }
+
+    /// The program of node `id`'s shader layer, if it has one.
+    pub fn shader_program(&self, id: u32) -> Option<nsh_core::shader::Shader> {
+        self.nodes.get(&id)?.shader.as_deref()?.program()
+    }
+
+    /// The roots, in paint order.
+    fn paint_roots(&self, list: &mut DisplayList) {
+        for root in &self.roots {
+            self.paint_node(*root, list, None);
+        }
+    }
+
+    /// The last screen mounted, with its layer at this frame: it draws over the whole surface.
+    fn screen_layer(&self) -> Option<(ShaderItem, u8)> {
+        let id = *self.screens.last()?;
+        let node = self.nodes.get(&id)?;
+        // Points: the surface's size in the layout, as the box of a screen layer.
+        let size = DSize::new(self.viewport.width.0, self.viewport.height.0);
+        let (mut item, levels) = node.shader.as_deref()?.layer_item(self.now, size, self.pixel_ratio)?;
+        item.clear = Rgba::from_color(self.background);
+        Some((item, levels))
+    }
+
+    fn screen_item(&self) -> Option<ShaderItem> {
+        self.screen_layer().map(|(item, _)| item)
+    }
+
+    /// The whole screen as a list, the picture a screen transition takes before its change: as it shows now,
+    /// inside the screen's running transition when there is one.
+    fn record_screen(&self) -> (Arc<DisplayList>, u8) {
+        let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
+        let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::from_color(self.background));
+        let running = self.screen_layer().filter(|(item, levels)| item.from.is_some() && *levels < MAX_FROM_LEVELS);
+        match running {
+            Some((item, levels)) => {
+                list.push(DisplayItem::SaveLayerShader { item });
+                self.paint_roots(&mut list);
+                list.push(DisplayItem::RestoreLayer);
+                (Arc::new(list), levels + 1)
+            }
+            None => {
+                self.paint_roots(&mut list);
+                (Arc::new(list), 0)
+            }
+        }
+    }
+
+    /// A node's children in the node's own space, the picture a transition takes before its change: as they
+    /// show now, inside the node's running transition when there is one.
+    fn record_children(&self, id: u32) -> (Arc<DisplayList>, u8) {
+        let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
+        let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::TRANSPARENT);
+        let Some(node) = self.nodes.get(&id) else {
+            return (Arc::new(list), 0);
+        };
+        let frame = node.frame;
+        let running = node
+            .shader
+            .as_deref()
+            .and_then(|s| s.layer_item(self.now, DSize::new(frame.size.width.0, frame.size.height.0), self.pixel_ratio))
+            .filter(|(item, levels)| item.from.is_some() && *levels < MAX_FROM_LEVELS);
+        match running {
+            Some((item, levels)) => {
+                list.push(DisplayItem::SaveLayerShader { item });
+                self.paint_children(node, frame, &mut list);
+                list.push(DisplayItem::RestoreLayer);
+                (Arc::new(list), levels + 1)
+            }
+            None => {
+                self.paint_children(node, frame, &mut list);
+                (Arc::new(list), 0)
+            }
+        }
     }
 
     fn apply_item(&mut self, item: &MountItem) {
@@ -640,6 +759,38 @@ impl Scene {
                     return;
                 };
                 node.canvas = Some(Arc::clone(drawing));
+            }
+            MountItem::Shader { id, layer } => {
+                let Some(node) = self.nodes.get_mut(id) else {
+                    self.drop_item(item);
+                    return;
+                };
+                let fresh = node.shader.get_or_insert_with(Default::default).set_layer(layer.clone());
+                if let Some(revision) = fresh {
+                    self.new_shaders.push((*id, revision));
+                }
+                let screen =
+                    layer.as_ref().is_some_and(|l| matches!(l.role, ShaderRole::Screen | ShaderRole::ScreenTransition));
+                match (screen, self.screens.contains(id)) {
+                    (true, false) => self.screens.push(*id),
+                    (false, true) => self.screens.retain(|s| *s != *id),
+                    _ => {}
+                }
+            }
+            MountItem::ShaderTransition { id, duration } => {
+                let role = self.nodes.get(id).and_then(|node| node.shader.as_deref()).and_then(ShaderNode::role);
+                let Some(role) = role else {
+                    self.drop_item(item);
+                    return;
+                };
+                let (from, levels) = match role {
+                    ShaderRole::ScreenTransition => self.record_screen(),
+                    _ => self.record_children(*id),
+                };
+                if let Some(node) = self.nodes.get_mut(id) {
+                    let shader = node.shader.get_or_insert_with(Default::default);
+                    shader.queue_transition(from, duration.as_secs_f64(), levels);
+                }
             }
             MountItem::LayoutAnimation(layout) => self.layout = Some(*layout),
             MountItem::ScrollConfig { id, horizontal, mirrored, .. } => {
@@ -794,9 +945,7 @@ impl Scene {
             | MountItem::ShaderInput { .. }
             | MountItem::ComponentPropSlots { .. } => {}
             // Native content a video cannot draw: counted, so the render can say so.
-            MountItem::Shader { .. }
-            | MountItem::GpuView { .. }
-            | MountItem::ShaderTransition { .. }
+            MountItem::GpuView { .. }
             | MountItem::NativeProps { .. }
             | MountItem::Component { .. }
             | MountItem::ComponentProps { .. } => self.drop_item(item),
@@ -935,6 +1084,7 @@ impl Scene {
     }
 
     fn delete(&mut self, id: u32) {
+        self.screens.retain(|s| *s != id);
         self.detach(id);
         self.scroll_ids.remove(&id);
         if let Some(node) = self.nodes.remove(&id) {
@@ -1082,6 +1232,7 @@ impl Scene {
                 !e.box_shadows.is_empty() || !e.background_images.is_empty() || !e.backdrop_filters.is_empty()
             });
         if !draws_box
+            && !node.shader.as_deref().is_some_and(ShaderNode::draws)
             && node.text.is_none()
             && node.image.is_none()
             && node.canvas.is_none()
@@ -1148,7 +1299,24 @@ impl Scene {
             list.push(DisplayItem::SaveLayerFilter { filters });
         }
 
+        let shader = node
+            .shader
+            .as_deref()
+            .and_then(|s| s.item(self.now, DSize::new(frame.size.width.0, frame.size.height.0), pr));
+        // A program that reads what is behind its box takes that picture before the box draws.
+        if let Some(item) = shader.as_ref().filter(|item| {
+            matches!(item.role, ShaderRole::Fill | ShaderRole::Effect)
+                && item.shader.inputs().contains(ShaderInput::Backdrop)
+        }) {
+            list.push(DisplayItem::ShaderBackdrop { item: item.clone() });
+        }
         self.paint_box(node, anim, rect, radii, pr, list);
+        let mut layer = None;
+        match shader {
+            Some(item) if item.role == ShaderRole::Fill => list.push(DisplayItem::ShaderFill { item, radii }),
+            Some(item) if matches!(item.role, ShaderRole::Effect | ShaderRole::Transition) => layer = Some(item),
+            _ => {}
+        }
         let outline = outline_item(&node.style, rect, radii, pr);
         // With an outline or masks, the overflow clip closes before them, so they are not cut by it.
         let scoped = clips && (outline.is_some() || !masks.is_empty());
@@ -1208,7 +1376,14 @@ impl Scene {
                 rtl: self.rtl,
             }));
         }
+        let layered = layer.is_some();
+        if let Some(item) = layer {
+            list.push(DisplayItem::SaveLayerShader { item });
+        }
         self.paint_children(node, frame, list);
+        if layered {
+            list.push(DisplayItem::RestoreLayer);
+        }
         if scoped {
             list.push(DisplayItem::Restore);
         }
