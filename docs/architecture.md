@@ -104,7 +104,7 @@ Determinism holds on one machine for any worker count. Two GPUs may round the sa
 Readiness is decided on the engine thread, before the frame is built. When a fill or an effect is mounted with a new
 source revision, the render compiles its pipeline (`Gpu::prepare`) and reports the first frame to the engine right after
 that batch's tick, so `onReady` runs before the next frame. It does not wait for a paint. A program the device refuses
-reports `onError` and fails the render with `ERR_RENDER_SHADER`. A machine without a GPU adapter fails the first render
+fails the render with `ERR_RENDER_SHADER`. A machine without a GPU adapter fails the first render
 that holds a shader, checked once per job on the engine thread, with the same code. `Environment::shaders` stays `true`
 on every machine, so `shadersAvailable()` says `true` there too; the render fails instead.
 

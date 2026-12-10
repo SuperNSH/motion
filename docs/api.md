@@ -309,7 +309,7 @@ Behaviour:
   inside an enclosing opacity or filter layer, and under a rotated or scaled box it reads the axis-aligned rectangle
   the box's corner maps to.
 - `onReady` fires once per source, before the next frame is built; a change it makes shows from that frame on. A program
-  the GPU refuses fires `onError` and the render fails.
+  the GPU refuses fails the render.
 - A program that does not compile is reported as a warning and its view shows its children; a program the GPU refuses,
   or uniforms that do not fit the program, fail the render with `ERR_RENDER_SHADER`.
 

@@ -19,8 +19,9 @@ use nsh_scene::{
 
 use crate::{Error, assets::AssetResolver, render::resolve_media};
 
+use nsh_scene::display::ImageItem;
 #[cfg(test)]
-use nsh_scene::display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba};
+use nsh_scene::display::{AxisPosition, ImageFit, Radii, Rect, Rgba};
 
 /// The URL prefix of a `<Video>` picture; the rest is `<t>/<src>`.
 pub(crate) const CARRIER: &str = "asset:/.nsh-motion-video/";
@@ -53,35 +54,48 @@ impl VideoFrames {
         Ok(probe(&mut self.sources, &mut self.decoders, &path)?.source.info().has_audio)
     }
 
-    /// Replaces the `<Video>` pictures of `list` with the clips' frames. Other items are left as they are.
+    /// Replaces the `<Video>` pictures of `list` with the clips' frames, in the transition pictures nested in it too.
+    /// Other items are left as they are.
     pub(crate) fn resolve(&mut self, list: &mut DisplayList) -> Result<(), Error> {
-        for item in list.items_mut() {
-            let DisplayItem::Image(image) = item else {
-                continue;
-            };
-            let Some(carrier) = image.key.strip_prefix(CARRIER).map(str::to_owned) else {
-                continue;
-            };
-            let (micros, src) = parse_carrier(&carrier)?;
-            let path = resolve_media(&src, &self.assets, "video")?;
-            let probed = probe(&mut self.sources, &mut self.decoders, &path)?;
-            // A time rounded to the microsecond may sit half a microsecond either side of the instant it was
-            // computed for, so the key stands for the middle of its microsecond.
-            let index = probed.source.frame_index((micros as f64 + 0.5) / 1e6);
-            let picture = self.decoders.frame(&probed.source, index)?;
-            let mtime = probed.mtime.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
-            // The key names the pixels: the file, its frame and the file's state. Equal keys are equal pictures.
-            image.key = Arc::from(format!(
-                "nsh-motion-video:{}#{index}@{}-{}",
-                path.display(),
-                probed.len,
-                mtime.map_or(0, |time| time.as_nanos())
-            ));
-            let (width, height) = (picture.width(), picture.height());
-            image.natural_size = Some(Size::new(width as f32, height as f32));
-            image.pixels = Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()) }));
+        let mut failure = None;
+        list.visit_mut(&mut |item| {
+            if let DisplayItem::Image(image) = item
+                && failure.is_none()
+                && let Err(error) = self.resolve_image(image)
+            {
+                failure = Some(error);
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
         }
         self.decoders.end_pass();
+        Ok(())
+    }
+
+    /// Resolves `image` if it is a carrier: its frame, and a key that names that frame.
+    fn resolve_image(&mut self, image: &mut ImageItem) -> Result<(), Error> {
+        let Some(carrier) = image.key.strip_prefix(CARRIER).map(str::to_owned) else {
+            return Ok(());
+        };
+        let (micros, src) = parse_carrier(&carrier)?;
+        let path = resolve_media(&src, &self.assets, "video")?;
+        let probed = probe(&mut self.sources, &mut self.decoders, &path)?;
+        // A time rounded to the microsecond may sit half a microsecond either side of the instant it was
+        // computed for, so the key stands for the middle of its microsecond.
+        let index = probed.source.frame_index((micros as f64 + 0.5) / 1e6);
+        let picture = self.decoders.frame(&probed.source, index)?;
+        let mtime = probed.mtime.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
+        // The key names the pixels: the file, its frame and the file's state. Equal keys are equal pictures.
+        image.key = Arc::from(format!(
+            "nsh-motion-video:{}#{index}@{}-{}",
+            path.display(),
+            probed.len,
+            mtime.map_or(0, |time| time.as_nanos())
+        ));
+        let (width, height) = (picture.width(), picture.height());
+        image.natural_size = Some(Size::new(width as f32, height as f32));
+        image.pixels = Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()) }));
         Ok(())
     }
 }

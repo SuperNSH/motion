@@ -550,7 +550,7 @@ impl Scene {
         match self.screen_item() {
             Some(item) => {
                 if item.shader.inputs().contains(nsh_core::shader::ShaderInput::Backdrop) {
-                    list.push(DisplayItem::ShaderBackdrop { item: item.clone() });
+                    list.push(DisplayItem::ShaderBackdrop { item: without_from(&item) });
                 }
                 list.push(DisplayItem::SaveLayerShader { item });
                 self.paint_roots(&mut list);
@@ -580,9 +580,10 @@ impl Scene {
         }
     }
 
-    /// The last screen mounted, with its layer at this frame: it draws over the whole surface.
+    /// The last screen mounted whose node is still in the tree, with its layer at this frame: it draws over the whole
+    /// surface. An id a leave animation left behind does not hide the screen before it.
     fn screen_layer(&self) -> Option<(ShaderItem, u8)> {
-        let id = *self.screens.last()?;
+        let id = *self.screens.iter().rev().find(|id| self.nodes.contains_key(id))?;
         let node = self.nodes.get(&id)?;
         // Points: the surface's size in the layout, as the box of a screen layer.
         let size = DSize::new(self.viewport.width.0, self.viewport.height.0);
@@ -1300,10 +1301,10 @@ impl Scene {
             .and_then(|s| s.item(self.now, DSize::new(frame.size.width.0, frame.size.height.0), pr));
         // A program that reads what is behind its box takes that picture before the box draws.
         if let Some(item) = shader.as_ref().filter(|item| {
-            matches!(item.role, ShaderRole::Fill | ShaderRole::Effect)
+            matches!(item.role, ShaderRole::Fill | ShaderRole::Effect | ShaderRole::Transition)
                 && item.shader.inputs().contains(ShaderInput::Backdrop)
         }) {
-            list.push(DisplayItem::ShaderBackdrop { item: item.clone() });
+            list.push(DisplayItem::ShaderBackdrop { item: without_from(item) });
         }
         self.paint_box(node, anim, rect, radii, pr, list);
         let mut layer = None;
@@ -2156,6 +2157,12 @@ fn variant_name(item: &MountItem) -> &'static str {
         MountItem::ComponentProps { .. } => "ComponentProps",
         MountItem::Command { .. } => "Command",
     }
+}
+
+/// The item a backdrop takes: the program's box, without the picture it reads before the change (the list
+/// records that picture once, in the transition item).
+fn without_from(item: &ShaderItem) -> ShaderItem {
+    ShaderItem { from: None, ..item.clone() }
 }
 
 #[cfg(test)]
@@ -4638,5 +4645,26 @@ mod tests {
             MountItem::Insert { parent: 2, child: 3, before: None },
         ]));
         assert_eq!(scene.stats().views_left_out("Navigation header"), 1, "its header items are its header");
+    }
+
+    #[test]
+    fn a_screen_id_that_left_the_tree_does_not_hide_the_screen_before_it() {
+        use nsh_core::shader::{Shader, ShaderLayer, ShaderRole};
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        let program = Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }").expect("compiles");
+        let layer = Arc::new(ShaderLayer::new(program.clone(), &[], &mut Vec::new()).with_role(ShaderRole::Screen));
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Shader { id: 2, layer: Some(layer) },
+        ]));
+        // The id of a node a leave animation re-keyed: the screen list still names it.
+        scene.screens.push(99);
+        scene.tick(0.0);
+        let list = scene.display_list();
+        assert!(
+            matches!(list.items().first(), Some(DisplayItem::SaveLayerShader { item }) if item.shader == program),
+            "the screen before it draws"
+        );
     }
 }

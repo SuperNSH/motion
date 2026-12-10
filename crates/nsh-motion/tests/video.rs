@@ -519,3 +519,40 @@ fn a_render_cancelled_in_a_long_video_ends_within_five_seconds_and_leaves_no_dec
     let left = Command::new("pgrep").arg("-f").arg(&name).output().expect("pgrep runs");
     assert!(!left.status.success(), "a decoder for {name} survives: {}", String::from_utf8_lossy(&left.stdout));
 }
+
+/// A transition that starts over a clip keeps the clip's picture from before it: the first frame of the transition
+/// shows the clip's colour, not an empty box.
+#[test]
+fn a_transition_over_a_clip_starts_from_the_clip_picture() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("transition");
+    lossless_clip(dir.path(), "clip.mov", 30, 30);
+    let source = r#"import { mount, ShaderTransition, Video } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+import clip from "./clip.mov";
+
+const CROSSFADE = `fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv), nsh.progress); }`;
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill>
+      <ShaderTransition value={frame() >= 5 ? 1 : 0} source={CROSSFADE} duration={400} style={{ width: 64, height: 48 }}>
+        <Video src={clip} muted style={{ width: 64, height: 48 }} />
+      </ShaderTransition>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="video" width={64} height={48} fps={30} durationInFrames={12} component={Scene} />);
+"#;
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(&entry, source).expect("the entry is written");
+    let pixels = centre_pixels(&entry, &dir.path().join("frames"), 7);
+    assert_eq!(pixels[3], colour(3), "before the change the clip shows as it is");
+    // The transition starts at frame 5 with its picture from before: the clip's frame 4, or 5 when the clip's
+    // time is read from the frame it starts in.
+    assert!(pixels[5] == colour(4) || pixels[5] == colour(5), "the transition's first frame: {:?}", pixels[5]);
+}
