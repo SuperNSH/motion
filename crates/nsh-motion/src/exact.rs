@@ -1,0 +1,1497 @@
+//! The exact preview: a local server that shows a composition's frames as the renderer paints them.
+//!
+//! A frame comes from the same stepper, display list and painter as a render, so the picture is the video's.
+//! Each composition has a stage thread that owns one engine. The engine only steps forward; a frame behind it
+//! restarts the engine from 0. The server listens on 127.0.0.1 and checks the Host header, so a page on another
+//! site cannot read it.
+
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use nsh_core::{ApproxTextEngine, Points, Size};
+use nsh_media::Frame;
+use serde_json::{Value, json};
+
+use crate::{
+    Cancel, Driver, Error,
+    bundle::{Bundle, compile},
+    driver::CompositionMeta,
+    render::{self, FramePainter, Stepper},
+    watch::{Snapshot, snapshot},
+};
+
+/// The player page: one HTML file, with no external requests.
+const PAGE: &str = include_str!("exact.html");
+
+/// Connections served at once; the next one gets a 503.
+const MAX_CONNECTIONS: usize = 32;
+
+/// The largest request head accepted, in bytes.
+const MAX_HEAD: usize = 8 * 1024;
+
+/// How long a connection may sit idle between requests.
+const IDLE: Duration = Duration::from_secs(30);
+
+/// How often a blocked read or wait checks for a stop.
+const POLL: Duration = Duration::from_millis(100);
+
+/// How often an event stream sends a comment so the connection stays open.
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+/// How often the watcher lists the entry's files.
+const WATCH_POLL: Duration = Duration::from_millis(100);
+
+/// How long the sources must stay unchanged before a rebuild starts.
+const DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// The frames a stage prefetches after the last one it was asked for, while it is idle.
+const PREFETCH: u32 = 30;
+
+/// The encoded frames kept in memory.
+const CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+/// The JPEG quality of a frame without alpha.
+const JPEG_QUALITY: u8 = 85;
+
+/// The largest scale a frame may be requested at.
+const MAX_SCALE: f32 = 4.0;
+
+const ERR_BAD_REQUEST: &str = "ERR_EXACT_BAD_REQUEST";
+const ERR_FORBIDDEN_HOST: &str = "ERR_EXACT_FORBIDDEN_HOST";
+const ERR_METHOD: &str = "ERR_EXACT_METHOD";
+const ERR_NOT_FOUND: &str = "ERR_EXACT_NOT_FOUND";
+const ERR_FRAME_RANGE: &str = "ERR_EXACT_FRAME_RANGE";
+const ERR_NO_AUDIO: &str = "ERR_EXACT_NO_AUDIO";
+const ERR_RANGE: &str = "ERR_EXACT_RANGE";
+const ERR_STALE: &str = "ERR_EXACT_STALE_VERSION";
+const ERR_SUPERSEDED: &str = "ERR_EXACT_SUPERSEDED";
+const ERR_UNAVAILABLE: &str = "ERR_EXACT_UNAVAILABLE";
+const ERR_HEAD_TOO_LARGE: &str = "ERR_EXACT_HEAD_TOO_LARGE";
+
+/// What an exact preview shows and where it listens.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct ExactOptions {
+    /// The TSX entry: a file, or an app directory whose `nsh.json` names one.
+    pub entry: PathBuf,
+    /// The composition the page opens on; `None` opens the first registered one.
+    pub composition: Option<String>,
+    /// A JSON object merged over the composition's `defaultProps`.
+    pub props: Option<Value>,
+    /// The port on 127.0.0.1; 0 picks a free one.
+    pub port: u16,
+    /// The scale the page opens at: 0.5 is half resolution.
+    pub scale: f32,
+}
+
+impl ExactOptions {
+    /// Options for `entry`: a free port, the first composition, half scale.
+    pub fn new(entry: impl Into<PathBuf>) -> Self {
+        Self { entry: entry.into(), composition: None, props: None, port: 0, scale: 0.5 }
+    }
+}
+
+/// A running exact preview. Dropping it stops the server and waits for its engine threads, as [`Server::shutdown`] does.
+pub struct Server {
+    shared: Arc<Shared>,
+    addr: SocketAddr,
+    accept: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    /// Binds 127.0.0.1, builds the entry and starts serving. A build that fails is not an error here: the page shows
+    /// it, and a later save that builds replaces it.
+    pub fn start(options: ExactOptions) -> Result<Self, Error> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port))
+            .map_err(|error| Error::io(format!("listening on 127.0.0.1:{}", options.port), error))?;
+        let addr = listener.local_addr().map_err(|error| Error::io("reading the listening address", error))?;
+        let audio_dir = tempfile::Builder::new()
+            .prefix("nsh-motion-exact-")
+            .tempdir()
+            .map_err(|error| Error::io("creating the audio directory", error))?;
+        let shared = Arc::new(Shared {
+            entry: options.entry,
+            composition: options.composition,
+            props: options.props,
+            scale: options.scale,
+            port: addr.port(),
+            stop: Cancel::new(),
+            state: Mutex::new(State::default()),
+            stages: Mutex::new(BTreeMap::new()),
+            stage_threads: Mutex::new(Vec::new()),
+            cache: Arc::new(Mutex::new(FrameCache::new(CACHE_BYTES))),
+            audio: Mutex::new(BTreeMap::new()),
+            audio_dir,
+            subscribers: Mutex::new(Vec::new()),
+            active: AtomicUsize::new(0),
+        });
+        // The baseline is taken before the first build, so a save during that build still triggers a rebuild.
+        let baseline = snapshot(&shared.entry);
+        publish(&shared, build(&shared.entry, shared.props.as_ref()));
+        if let Some(id) = &shared.composition {
+            let state = lock(&shared.state);
+            if state.error.is_none() && state.compositions.iter().all(|meta| &meta.id != id) {
+                return Err(Error::composition(format!("no composition `{id}` in {}", shared.entry.display())));
+            }
+        }
+        let accept = {
+            let shared = shared.clone();
+            thread::Builder::new()
+                .name("nsh-motion-exact-accept".into())
+                .spawn(move || accept_loop(listener, &shared))
+                .map_err(|error| Error::io("starting the preview server", error))?
+        };
+        {
+            let shared = shared.clone();
+            thread::Builder::new()
+                .name("nsh-motion-exact-watch".into())
+                .spawn(move || watch_loop(&shared, baseline))
+                .map_err(|error| Error::io("starting the source watcher", error))?;
+        }
+        Ok(Self { shared, addr, accept: Some(accept) })
+    }
+
+    /// The address of the page, as the browser opens it.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.addr.port())
+    }
+
+    /// The port the server listens on.
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    /// Stops accepting, ends the stages and waits for them. A frame being rendered stops at its next step.
+    pub fn shutdown(self) {
+        drop(self);
+    }
+
+    fn stop(&mut self) {
+        self.shared.stop.cancel();
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+        lock(&self.shared.stages).clear();
+        let threads: Vec<JoinHandle<()>> = lock(&self.shared.stage_threads).drain(..).collect();
+        for thread in threads {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The state the server shares between its threads. Lock order: `stages`, then `state`; `audio` is taken alone or
+/// before `state`.
+struct Shared {
+    entry: PathBuf,
+    composition: Option<String>,
+    props: Option<Value>,
+    scale: f32,
+    port: u16,
+    stop: Cancel,
+    state: Mutex<State>,
+    stages: Mutex<BTreeMap<String, Stage>>,
+    stage_threads: Mutex<Vec<JoinHandle<()>>>,
+    cache: Arc<Mutex<FrameCache<FrameKey>>>,
+    audio: Mutex<BTreeMap<(u64, String), Option<PathBuf>>>,
+    audio_dir: tempfile::TempDir,
+    subscribers: Mutex<Vec<Sender<String>>>,
+    active: AtomicUsize,
+}
+
+#[derive(Default)]
+struct State {
+    /// Bumped by each successful build. Frames and audio are named by it.
+    version: u64,
+    bundle: Option<Arc<Bundle>>,
+    compositions: Vec<CompositionMeta>,
+    error: Option<ErrorInfo>,
+}
+
+struct ErrorInfo {
+    code: &'static str,
+    message: String,
+}
+
+/// A composition's stage as the server holds it: its queue, and the flag that retires its thread.
+struct Stage {
+    requests: Sender<Request>,
+    retired: Cancel,
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.retired.cancel();
+    }
+}
+
+struct Built {
+    bundle: Bundle,
+    compositions: Vec<CompositionMeta>,
+}
+
+/// Compiles the entry and registers its compositions, with the props they are merged with.
+fn build(entry: &Path, props: Option<&Value>) -> Result<Built, Error> {
+    let bundle = compile(entry)?;
+    let viewport = Size::new(Points(1920.0), Points(1080.0));
+    let mut driver = Driver::start(&bundle, viewport, 1.0, ApproxTextEngine)?;
+    if let Some(props) = props {
+        driver.set_props(props.clone())?;
+    }
+    let compositions = driver.compositions();
+    if compositions.is_empty() {
+        return Err(Error::composition("the bundle registered no <Composition>"));
+    }
+    Ok(Built { bundle, compositions })
+}
+
+/// Stores a build's result: a success is a new version, and a failure keeps the version and sets the error. Every
+/// subscriber gets the new state.
+fn publish(shared: &Shared, built: Result<Built, Error>) {
+    let succeeded = built.is_ok();
+    let message = {
+        let mut stages = lock(&shared.stages);
+        let mut state = lock(&shared.state);
+        match built {
+            Ok(built) => {
+                state.version += 1;
+                state.bundle = Some(Arc::new(built.bundle));
+                state.compositions = built.compositions;
+                state.error = None;
+                // The old stages hold the old bundle: they retire now and their threads end at their next step.
+                stages.clear();
+            }
+            Err(error) => state.error = Some(ErrorInfo { code: error.code(), message: error.to_string() }),
+        }
+        version_message(&state).to_string()
+    };
+    if succeeded {
+        let mut audio = lock(&shared.audio);
+        for path in audio.values().flatten() {
+            let _ = std::fs::remove_file(path);
+        }
+        audio.clear();
+    }
+    notify(shared, message);
+}
+
+fn notify(shared: &Shared, message: String) {
+    lock(&shared.subscribers).retain(|subscriber| subscriber.send(message.clone()).is_ok());
+}
+
+fn version_message(state: &State) -> Value {
+    json!({ "version": state.version, "error": state.error.as_ref().map(error_json) })
+}
+
+fn error_json(error: &ErrorInfo) -> Value {
+    json!({ "code": error.code, "message": error.message })
+}
+
+fn watch_loop(shared: &Shared, mut last: Snapshot) {
+    let mut changed_at: Option<Instant> = None;
+    while !shared.stop.is_cancelled() {
+        thread::sleep(WATCH_POLL);
+        if shared.stop.is_cancelled() {
+            return;
+        }
+        let now = snapshot(&shared.entry);
+        if now != last {
+            last = now;
+            changed_at = Some(Instant::now());
+        } else if changed_at.is_some_and(|at| at.elapsed() >= DEBOUNCE) {
+            changed_at = None;
+            let built = build(&shared.entry, shared.props.as_ref());
+            if !shared.stop.is_cancelled() {
+                publish(shared, built);
+            }
+        }
+    }
+}
+
+fn accept_loop(listener: TcpListener, shared: &Arc<Shared>) {
+    if listener.set_nonblocking(true).is_err() {
+        return;
+    }
+    while !shared.stop.is_cancelled() {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if shared.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    shared.active.fetch_sub(1, Ordering::SeqCst);
+                    refuse(stream);
+                    continue;
+                }
+                let slot = Slot(shared.clone());
+                let _ = thread::Builder::new().name("nsh-motion-exact-connection".into()).spawn(move || {
+                    let slot = slot;
+                    serve_connection(stream, &slot.0);
+                });
+            }
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// One open connection in the count of `Shared::active`.
+struct Slot(Arc<Shared>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn refuse(mut stream: TcpStream) {
+    if stream.set_nonblocking(false).is_ok() {
+        let failure = Failure::new(503, ERR_UNAVAILABLE, "too many connections");
+        let _ = send_failure(&mut stream, false, &failure);
+    }
+}
+
+fn serve_connection(mut stream: TcpStream, shared: &Shared) {
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(Some(POLL)).is_err()
+        || stream.set_write_timeout(Some(IDLE)).is_err()
+    {
+        return;
+    }
+    let _ = stream.set_nodelay(true);
+    let mut pending = Vec::new();
+    let mut idle_since = Instant::now();
+    loop {
+        let head = match read_head(&mut stream, &mut pending, shared, idle_since) {
+            Ok(Some(head)) => head,
+            Ok(None) => return,
+            Err(failure) => {
+                let _ = send_failure(&mut stream, false, &failure);
+                return;
+            }
+        };
+        let keep = match respond(&mut stream, &head, shared) {
+            Ok(keep) => keep,
+            Err(_) => return,
+        };
+        if !keep || shared.stop.is_cancelled() {
+            return;
+        }
+        idle_since = Instant::now();
+    }
+}
+
+/// Reads until one request head is complete. Ok(None): the peer closed, sat idle, or the server stops.
+fn read_head(
+    stream: &mut impl Read,
+    pending: &mut Vec<u8>,
+    shared: &Shared,
+    idle_since: Instant,
+) -> Result<Option<Head>, Failure> {
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(head) = take_head(pending)? {
+            return Ok(Some(head));
+        }
+        if shared.stop.is_cancelled() || idle_since.elapsed() >= IDLE {
+            return Ok(None);
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(None),
+            Ok(read) => pending.extend_from_slice(&chunk[..read]),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
+/// Removes one complete head from `pending` and parses it. Ok(None): the head is not complete yet.
+fn take_head(pending: &mut Vec<u8>) -> Result<Option<Head>, Failure> {
+    let Some(end) = pending.windows(4).position(|window| window == b"\r\n\r\n").map(|at| at + 4) else {
+        if pending.len() >= MAX_HEAD {
+            return Err(Failure::new(431, ERR_HEAD_TOO_LARGE, "the request head is larger than 8 KB"));
+        }
+        return Ok(None);
+    };
+    if end > MAX_HEAD {
+        return Err(Failure::new(431, ERR_HEAD_TOO_LARGE, "the request head is larger than 8 KB"));
+    }
+    let head = parse_head(&pending[..end]).map_err(|_| Failure::new(400, ERR_BAD_REQUEST, "malformed request head"))?;
+    pending.drain(..end);
+    Ok(Some(head))
+}
+
+/// The parts of a request head the server reads.
+#[derive(Debug, PartialEq, Eq)]
+struct Head {
+    method: String,
+    target: String,
+    host: Option<String>,
+    range: Option<String>,
+    keep_alive: bool,
+}
+
+/// Parses a request head. `bytes` ends with the blank line. A method other than GET parses: the route refuses it.
+fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    let mut lines = text.split("\r\n");
+    let request = lines.next().ok_or(())?;
+    let mut parts = request.split(' ');
+    let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(());
+    };
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0")
+        || !target.starts_with('/')
+        || target.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(());
+    }
+    let mut head = Head {
+        method: method.to_owned(),
+        target: target.to_owned(),
+        host: None,
+        range: None,
+        keep_alive: version == "HTTP/1.1",
+    };
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').ok_or(())?;
+        let value = value.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "host" => {
+                if head.host.replace(value.to_owned()).is_some() {
+                    return Err(());
+                }
+            }
+            "range" => head.range = Some(value.to_owned()),
+            "connection" => {
+                for token in value.split(',') {
+                    match token.trim().to_ascii_lowercase().as_str() {
+                        "close" => head.keep_alive = false,
+                        "keep-alive" => head.keep_alive = true,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(head)
+}
+
+/// True when a Host header names this server on 127.0.0.1 or localhost. Anything else is a page that found the
+/// server through DNS or another origin.
+fn host_allowed(host: Option<&str>, port: u16) -> bool {
+    host.is_some_and(|host| {
+        let host = host.to_ascii_lowercase();
+        host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
+    })
+}
+
+/// The format a frame is encoded in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Format {
+    Png,
+    Jpeg,
+}
+
+/// A parsed request target.
+#[derive(Debug, PartialEq)]
+enum Target {
+    Page,
+    State,
+    Events,
+    Frame { version: u64, composition: String, frame: u32, scale: f32, format: Format },
+    Audio { version: u64, composition: String },
+}
+
+fn parse_target(target: &str) -> Result<Target, Failure> {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    match path {
+        "/" => return Ok(Target::Page),
+        "/api/state" => return Ok(Target::State),
+        "/api/events" => return Ok(Target::Events),
+        _ => {}
+    }
+    let not_found = || Failure::new(404, ERR_NOT_FOUND, format!("no route for {path}"));
+    let segments: Vec<&str> = path.split('/').collect();
+    match segments.as_slice() {
+        ["", "frame", version, composition, file] => {
+            let (number, extension) = file.rsplit_once('.').ok_or_else(not_found)?;
+            if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(not_found());
+            }
+            // A frame past u32 cannot be in any composition: it is a frame out of range.
+            let frame = number
+                .parse::<u32>()
+                .map_err(|_| Failure::new(404, ERR_FRAME_RANGE, format!("frame {number} is out of range")))?;
+            let default_format = match extension {
+                "png" => Format::Png,
+                "jpg" => Format::Jpeg,
+                _ => return Err(not_found()),
+            };
+            let scale = match query_value(query, "scale") {
+                Some(text) => parse_scale(text)?,
+                None => 1.0,
+            };
+            let format = match query_value(query, "format") {
+                None => default_format,
+                Some("png") => Format::Png,
+                Some("jpeg") => Format::Jpeg,
+                Some(other) => {
+                    return Err(Failure::new(400, ERR_BAD_REQUEST, format!("format must be png or jpeg, not {other}")));
+                }
+            };
+            Ok(Target::Frame {
+                version: parse_version(version)?,
+                composition: decode_segment(composition)?,
+                frame,
+                scale,
+                format,
+            })
+        }
+        ["", "audio", version, file] => {
+            let id = file.strip_suffix(".m4a").ok_or_else(not_found)?;
+            Ok(Target::Audio { version: parse_version(version)?, composition: decode_segment(id)? })
+        }
+        _ => Err(not_found()),
+    }
+}
+
+fn parse_version(text: &str) -> Result<u64, Failure> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(Failure::new(404, ERR_NOT_FOUND, format!("no version {text}")));
+    }
+    text.parse().map_err(|_| Failure::new(404, ERR_NOT_FOUND, format!("no version {text}")))
+}
+
+fn parse_scale(text: &str) -> Result<f32, Failure> {
+    match text.parse::<f32>() {
+        Ok(scale) if scale.is_finite() && scale > 0.0 && scale <= MAX_SCALE => Ok(scale),
+        _ => Err(Failure::new(
+            400,
+            ERR_BAD_REQUEST,
+            format!("scale must be above 0 and at most {MAX_SCALE}, got {text}"),
+        )),
+    }
+}
+
+fn decode_segment(segment: &str) -> Result<String, Failure> {
+    percent_decode(segment)
+        .ok_or_else(|| Failure::new(400, ERR_BAD_REQUEST, "a path segment is not valid UTF-8 percent-encoding"))
+}
+
+/// The value of `name` in a query string: the first occurrence, not decoded (the server's own parameters are plain).
+fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name).map(|(_, value)| value))
+}
+
+/// Decodes `%XX` escapes. None for an escape that is not two hex digits, or bytes that are not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = bytes.get(at + 1..at + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let digits = std::str::from_utf8(hex).ok()?;
+            out.push(u8::from_str_radix(digits, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The response body and headers a route produces.
+struct Body {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    data: Arc<Vec<u8>>,
+}
+
+/// Answers one request. Ok(true) when the connection may serve another request.
+fn respond(stream: &mut TcpStream, head: &Head, shared: &Shared) -> io::Result<bool> {
+    let keep = head.keep_alive;
+    if !host_allowed(head.host.as_deref(), shared.port) {
+        let failure = Failure::new(403, ERR_FORBIDDEN_HOST, "the Host header must name 127.0.0.1 or localhost");
+        send_failure(stream, keep, &failure)?;
+        return Ok(keep);
+    }
+    if head.method != "GET" {
+        send_failure(stream, keep, &Failure::new(405, ERR_METHOD, "only GET is served"))?;
+        return Ok(keep);
+    }
+    let target = match parse_target(&head.target) {
+        Ok(target) => target,
+        Err(failure) => {
+            send_failure(stream, keep, &failure)?;
+            return Ok(keep);
+        }
+    };
+    if let Target::Events = target {
+        // A stream stays open until it fails or the server stops; the connection is not reused.
+        serve_events(stream, shared)?;
+        return Ok(false);
+    }
+    match body_for(target, head.range.as_deref(), shared) {
+        Ok(body) => {
+            let headers: Vec<(&str, &str)> = body.headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            send(stream, keep, body.status, &headers, &body.data)?;
+        }
+        Err(failure) => send_failure(stream, keep, &failure)?,
+    }
+    Ok(keep)
+}
+
+fn body_for(target: Target, range: Option<&str>, shared: &Shared) -> Result<Body, Failure> {
+    match target {
+        Target::Page => Ok(text_body("text/html; charset=utf-8", PAGE.as_bytes().to_vec())),
+        Target::State => Ok(text_body("application/json", state_json(shared).to_string().into_bytes())),
+        Target::Events => Err(Failure::new(500, ERR_UNAVAILABLE, "an event stream is not a body")),
+        Target::Frame { version, composition, frame, scale, format } => {
+            let data = frame_bytes(shared, &FrameRequest { version, composition, frame, scale, format })?;
+            let content_type = match format {
+                Format::Png => "image/png",
+                Format::Jpeg => "image/jpeg",
+            };
+            Ok(Body {
+                status: 200,
+                headers: vec![
+                    ("Content-Type", content_type.into()),
+                    ("Cache-Control", "max-age=3600, immutable".into()),
+                ],
+                data,
+            })
+        }
+        Target::Audio { version, composition } => audio_body(shared, version, &composition, range),
+    }
+}
+
+fn text_body(content_type: &str, data: Vec<u8>) -> Body {
+    Body {
+        status: 200,
+        headers: vec![("Content-Type", content_type.into()), ("Cache-Control", "no-store".into())],
+        data: Arc::new(data),
+    }
+}
+
+fn state_json(shared: &Shared) -> Value {
+    let state = lock(&shared.state);
+    let compositions: Vec<Value> = state
+        .compositions
+        .iter()
+        .map(|meta| {
+            json!({
+                "id": meta.id,
+                "width": meta.width,
+                "height": meta.height,
+                "fps": meta.fps,
+                "durationInFrames": meta.duration_in_frames,
+                "alpha": has_alpha(meta),
+            })
+        })
+        .collect();
+    let selected = match &shared.composition {
+        Some(id) if state.compositions.iter().any(|meta| &meta.id == id) => Some(id.clone()),
+        _ => state.compositions.first().map(|meta| meta.id.clone()),
+    };
+    json!({
+        "version": state.version,
+        "entry": shared.entry.display().to_string(),
+        "scale": shared.scale,
+        "compositions": compositions,
+        "selected": selected,
+        "error": state.error.as_ref().map(error_json),
+    })
+}
+
+/// True when the composition's background is see-through, so its frames need PNG to keep it.
+fn has_alpha(meta: &CompositionMeta) -> bool {
+    meta.background.0.to_be_bytes()[3] < 255
+}
+
+/// Keeps an event stream open: a message for each version change, and a comment every 15 seconds.
+fn serve_events(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
+    let (subscriber, messages) = mpsc::channel::<String>();
+    lock(&shared.subscribers).push(subscriber);
+    stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+    )?;
+    // The current version first, so a change between the page's state fetch and this connection is not missed.
+    let current = version_message(&lock(&shared.state)).to_string();
+    stream.write_all(format!("data: {current}\n\n").as_bytes())?;
+    stream.flush()?;
+    let mut last_write = Instant::now();
+    while !shared.stop.is_cancelled() {
+        match messages.recv_timeout(POLL) {
+            Ok(message) => {
+                stream.write_all(format!("data: {message}\n\n").as_bytes())?;
+                last_write = Instant::now();
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if last_write.elapsed() >= KEEP_ALIVE {
+                    stream.write_all(b": keep-alive\n\n")?;
+                    last_write = Instant::now();
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+        stream.flush()?;
+    }
+    Ok(())
+}
+
+/// The audio of a composition in one version: made once, then served from disk. Ranges are served as asked.
+fn audio_body(shared: &Shared, version: u64, composition: &str, range: Option<&str>) -> Result<Body, Failure> {
+    let bundle = current_bundle(shared, version, composition)?;
+    let path = audio_file(shared, version, composition, &bundle)?
+        .ok_or_else(|| Failure::new(404, ERR_NO_AUDIO, format!("composition {composition} has no audio")))?;
+    let mut file = File::open(&path).map_err(|error| Failure::new(500, ERR_UNAVAILABLE, error.to_string()))?;
+    let len = file.metadata().map_err(|error| Failure::new(500, ERR_UNAVAILABLE, error.to_string()))?.len();
+    let (status, start, end) = match parse_range(range, len) {
+        Err(()) => return Err(Failure::new(416, ERR_RANGE, format!("the audio is {len} bytes"))),
+        Ok(None) => (200, 0, len.saturating_sub(1)),
+        Ok(Some((start, end))) => (206, start, end),
+    };
+    let mut data = vec![0u8; if len == 0 { 0 } else { (end - start + 1) as usize }];
+    file.seek(SeekFrom::Start(start))
+        .and_then(|_| file.read_exact(&mut data))
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("reading the audio: {error}")))?;
+    let mut headers = vec![
+        ("Content-Type", "audio/mp4".into()),
+        ("Accept-Ranges", "bytes".into()),
+        ("Cache-Control", "no-store".into()),
+    ];
+    if status == 206 {
+        headers.push(("Content-Range", format!("bytes {start}-{end}/{len}")));
+    }
+    Ok(Body { status, headers, data: Arc::new(data) })
+}
+
+/// The inclusive byte range a `Range` header asks for in a body of `len` bytes. Ok(None): serve the whole body, which
+/// is what a missing, malformed or multi-range header gets. Err: the range is outside the body.
+fn parse_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(spec) = header.and_then(|header| header.trim().strip_prefix("bytes=")) else { return Ok(None) };
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let Some((first, last)) = spec.split_once('-') else { return Ok(None) };
+    if len == 0 {
+        return Err(());
+    }
+    let last_byte = len - 1;
+    match (first.is_empty(), last.is_empty()) {
+        (true, true) => Ok(None),
+        (true, false) => {
+            let Ok(suffix) = last.parse::<u64>() else { return Ok(None) };
+            if suffix == 0 {
+                return Err(());
+            }
+            Ok(Some((len.saturating_sub(suffix), last_byte)))
+        }
+        (false, true) => {
+            let Ok(start) = first.parse::<u64>() else { return Ok(None) };
+            if start > last_byte {
+                return Err(());
+            }
+            Ok(Some((start, last_byte)))
+        }
+        (false, false) => {
+            let (Ok(start), Ok(end)) = (first.parse::<u64>(), last.parse::<u64>()) else { return Ok(None) };
+            if start > end || start > last_byte {
+                return Err(());
+            }
+            Ok(Some((start, end.min(last_byte))))
+        }
+    }
+}
+
+/// The bundle of `version`, when that version is the current one and the composition is registered.
+fn current_bundle(shared: &Shared, version: u64, composition: &str) -> Result<Arc<Bundle>, Failure> {
+    let state = lock(&shared.state);
+    if version != state.version {
+        return Err(Failure::new(410, ERR_STALE, format!("version {version} is no longer current")));
+    }
+    if !state.compositions.iter().any(|meta| meta.id == composition) {
+        return Err(Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")));
+    }
+    state.bundle.clone().ok_or_else(|| Failure::new(503, ERR_UNAVAILABLE, "no build has succeeded yet"))
+}
+
+/// The audio file of a composition in a version, made on first use. None when the composition has no audible clip.
+fn audio_file(shared: &Shared, version: u64, composition: &str, bundle: &Bundle) -> Result<Option<PathBuf>, Failure> {
+    let mut audio = lock(&shared.audio);
+    let key = (version, composition.to_owned());
+    if let Some(path) = audio.get(&key) {
+        return Ok(path.clone());
+    }
+    let path = shared.audio_dir.path().join(format!("audio-{version}-{}.m4a", audio.len()));
+    let made = match render::audio_track(bundle, shared.props.as_ref(), Some(composition), false, &shared.stop, &path) {
+        Ok(made) => made,
+        Err(error) => {
+            // A partial file from a failed encode must not be served later.
+            let _ = std::fs::remove_file(&path);
+            return Err(Failure::from(error));
+        }
+    };
+    let file = made.then_some(path);
+    audio.insert(key, file.clone());
+    Ok(file)
+}
+
+/// One frame a request asks for.
+struct FrameRequest {
+    version: u64,
+    composition: String,
+    frame: u32,
+    scale: f32,
+    format: Format,
+}
+
+fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, Failure> {
+    let (bundle, duration) = {
+        let state = lock(&shared.state);
+        if request.version != state.version {
+            return Err(Failure::new(410, ERR_STALE, format!("version {} is no longer current", request.version)));
+        }
+        let meta = state
+            .compositions
+            .iter()
+            .find(|meta| meta.id == request.composition)
+            .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {}", request.composition)))?;
+        if request.frame >= meta.duration_in_frames {
+            return Err(Failure::new(
+                404,
+                ERR_FRAME_RANGE,
+                format!("frame {} is outside the {} frames of {}", request.frame, meta.duration_in_frames, meta.id),
+            ));
+        }
+        let bundle =
+            state.bundle.clone().ok_or_else(|| Failure::new(503, ERR_UNAVAILABLE, "no build has succeeded yet"))?;
+        (bundle, meta.duration_in_frames)
+    };
+    let key = FrameKey {
+        version: request.version,
+        composition: request.composition.clone(),
+        frame: request.frame,
+        scale: request.scale.to_bits(),
+        format: request.format,
+    };
+    if let Some(bytes) = lock(&shared.cache).get(&key) {
+        return Ok(bytes);
+    }
+    let (reply, answer) = mpsc::sync_channel(1);
+    // The stage drops a request whose client is gone: the client's handle is the only strong reference to this.
+    let client = Arc::new(());
+    let queue = stage_for(shared, request.version, &request.composition, bundle, duration)?;
+    queue
+        .send(Request {
+            frame: request.frame,
+            scale: request.scale,
+            format: request.format,
+            client: Arc::downgrade(&client),
+            reply,
+        })
+        .map_err(|_| Failure::new(503, ERR_UNAVAILABLE, "the stage stopped"))?;
+    let result = answer.recv().map_err(|_| Failure::new(503, ERR_UNAVAILABLE, "the stage stopped"));
+    drop(client);
+    result?
+}
+
+/// The queue of a composition's stage, starting the stage when this is the first frame asked of it in the version.
+fn stage_for(
+    shared: &Shared,
+    version: u64,
+    composition: &str,
+    bundle: Arc<Bundle>,
+    duration: u32,
+) -> Result<Sender<Request>, Failure> {
+    let mut stages = lock(&shared.stages);
+    if let Some(stage) = stages.get(composition) {
+        return Ok(stage.requests.clone());
+    }
+    if lock(&shared.state).version != version {
+        return Err(Failure::new(410, ERR_STALE, format!("version {version} is no longer current")));
+    }
+    let (requests, queue) = mpsc::channel();
+    let retired = Cancel::new();
+    let job = StageJob {
+        bundle,
+        composition: composition.to_owned(),
+        props: shared.props.clone(),
+        version,
+        duration,
+        stop: shared.stop.clone(),
+        retired: retired.clone(),
+        cache: shared.cache.clone(),
+        requests: queue,
+    };
+    let handle = thread::Builder::new()
+        .name(format!("nsh-motion-exact-stage-{composition}"))
+        .spawn(move || run_stage(job))
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("starting a stage: {error}")))?;
+    lock(&shared.stage_threads).push(handle);
+    stages.insert(composition.to_owned(), Stage { requests: requests.clone(), retired });
+    Ok(requests)
+}
+
+/// The key of a cached frame.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FrameKey {
+    version: u64,
+    composition: String,
+    frame: u32,
+    scale: u32,
+    format: Format,
+}
+
+/// Encoded frames, least recently used out first, within a byte budget.
+struct FrameCache<K: Ord + Clone> {
+    budget: usize,
+    used: usize,
+    clock: u64,
+    entries: BTreeMap<K, (Arc<Vec<u8>>, u64)>,
+    by_age: BTreeMap<u64, K>,
+}
+
+impl<K: Ord + Clone> FrameCache<K> {
+    fn new(budget: usize) -> Self {
+        Self { budget, used: 0, clock: 0, entries: BTreeMap::new(), by_age: BTreeMap::new() }
+    }
+
+    /// The bytes under `key`; a hit becomes the most recently used.
+    fn get(&mut self, key: &K) -> Option<Arc<Vec<u8>>> {
+        let (bytes, age) = self.entries.get_mut(key)?;
+        let old = *age;
+        self.clock += 1;
+        *age = self.clock;
+        let bytes = bytes.clone();
+        self.by_age.remove(&old);
+        self.by_age.insert(self.clock, key.clone());
+        Some(bytes)
+    }
+
+    /// Stores `bytes` under `key`, evicting the oldest entries that do not fit. Returns the stored bytes; a value
+    /// larger than the budget is returned but not kept.
+    fn insert(&mut self, key: K, bytes: Vec<u8>) -> Arc<Vec<u8>> {
+        let bytes = Arc::new(bytes);
+        if let Some((old, age)) = self.entries.remove(&key) {
+            self.used -= old.len();
+            self.by_age.remove(&age);
+        }
+        if bytes.len() > self.budget {
+            return bytes;
+        }
+        while self.used + bytes.len() > self.budget {
+            let Some((_, oldest)) = self.by_age.pop_first() else { break };
+            if let Some((old, _)) = self.entries.remove(&oldest) {
+                self.used -= old.len();
+            }
+        }
+        self.clock += 1;
+        self.used += bytes.len();
+        self.entries.insert(key.clone(), (bytes.clone(), self.clock));
+        self.by_age.insert(self.clock, key);
+        bytes
+    }
+
+    fn contains(&self, key: &K) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used
+    }
+}
+
+/// A frame request waiting for its stage. The stage answers on `reply`.
+struct Request {
+    frame: u32,
+    scale: f32,
+    format: Format,
+    /// Upgrades while the connection still waits for the answer.
+    client: Weak<()>,
+    reply: SyncSender<Result<Arc<Vec<u8>>, Failure>>,
+}
+
+struct StageJob {
+    bundle: Arc<Bundle>,
+    composition: String,
+    props: Option<Value>,
+    version: u64,
+    duration: u32,
+    stop: Cancel,
+    retired: Cancel,
+    cache: Arc<Mutex<FrameCache<FrameKey>>>,
+    requests: Receiver<Request>,
+}
+
+/// How long an idle stage waits for a request before it checks for a stop.
+const IDLE_WAIT: Duration = Duration::from_millis(50);
+
+/// The stage thread: answers the newest request, prefetches while idle, and ends when the server stops or the
+/// stage is retired.
+fn run_stage(job: StageJob) {
+    let StageJob { bundle, composition, props, version, duration, stop, retired, cache, requests } = job;
+    let mut worker = Worker {
+        bundle,
+        composition,
+        props,
+        version,
+        duration,
+        stop,
+        retired,
+        cache,
+        engine: None,
+        last: None,
+        prefetch_next: 0,
+    };
+    let mut queue: Vec<Request> = Vec::new();
+    while !worker.halted() {
+        queue.extend(requests.try_iter());
+        if let Some(request) = queue.pop() {
+            // The others would each restart the engine or wait behind this frame, so they are superseded: the
+            // page asks again if it still wants them.
+            for older in queue.drain(..) {
+                let _ = older.reply.send(Err(Failure::new(503, ERR_SUPERSEDED, "a newer frame was asked for")));
+            }
+            if request.client.strong_count() == 0 {
+                continue;
+            }
+            let answer = worker.answer(&request);
+            let _ = request.reply.send(answer);
+            continue;
+        }
+        if worker.prefetch_due() {
+            worker.prefetch_one(&requests, &mut queue);
+            continue;
+        }
+        match requests.recv_timeout(IDLE_WAIT) {
+            Ok(request) => queue.push(request),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// The frame the stage was last asked for, and how it was encoded.
+#[derive(Clone, Copy)]
+struct Wanted {
+    frame: u32,
+    scale: f32,
+    format: Format,
+}
+
+/// One engine: a stepper on one scale, and the frame it has stepped to.
+struct Engine {
+    scale_bits: u32,
+    stepper: Stepper,
+    painter: FramePainter,
+    /// The next frame the engine steps.
+    next: u32,
+}
+
+impl Engine {
+    fn start(
+        bundle: &Bundle,
+        scale: f32,
+        props: Option<&Value>,
+        composition: &str,
+        stop: Cancel,
+        retired: Cancel,
+    ) -> Result<Self, Error> {
+        let stepper = Stepper::start(bundle, scale, props, Some(composition), None, false, move || {
+            stop.is_cancelled() || retired.is_cancelled()
+        })?;
+        let painter = FramePainter::new(bundle.asset_root(), stepper.fonts());
+        Ok(Self { scale_bits: scale.to_bits(), stepper, painter, next: 0 })
+    }
+
+    /// Steps one frame without building its lists.
+    fn skip(&mut self) -> Result<(), Error> {
+        self.stepper.step(self.next, false)?;
+        self.next += 1;
+        Ok(())
+    }
+
+    /// Steps and paints the next frame, encoded as `format`.
+    fn paint(&mut self, format: Format) -> Result<Vec<u8>, Error> {
+        let stepped = self
+            .stepper
+            .step(self.next, true)?
+            .ok_or_else(|| Error::engine("the stepper built no lists for a frame it painted"))?;
+        let frame = self.painter.paint(&stepped)?;
+        self.next += 1;
+        encode(&frame, format)
+    }
+}
+
+fn encode(frame: &Frame, format: Format) -> Result<Vec<u8>, Error> {
+    Ok(match format {
+        Format::Png => nsh_media::encode_png(frame)?,
+        Format::Jpeg => nsh_media::encode_jpeg(&nsh_media::flatten_over_black(frame)?, JPEG_QUALITY)?,
+    })
+}
+
+/// A stage's state: its composition on one bundle, its engine and the prefetch cursor.
+struct Worker {
+    bundle: Arc<Bundle>,
+    composition: String,
+    props: Option<Value>,
+    version: u64,
+    duration: u32,
+    stop: Cancel,
+    retired: Cancel,
+    cache: Arc<Mutex<FrameCache<FrameKey>>>,
+    engine: Option<Engine>,
+    last: Option<Wanted>,
+    /// The next frame the idle prefetch renders.
+    prefetch_next: u32,
+}
+
+impl Worker {
+    fn halted(&self) -> bool {
+        self.stop.is_cancelled() || self.retired.is_cancelled()
+    }
+
+    fn key(&self, frame: u32, scale: f32, format: Format) -> FrameKey {
+        FrameKey { version: self.version, composition: self.composition.clone(), frame, scale: scale.to_bits(), format }
+    }
+
+    /// The frame a request asks for: from the cache, or rendered now. It becomes the prefetch's base.
+    fn answer(&mut self, request: &Request) -> Result<Arc<Vec<u8>>, Failure> {
+        let key = self.key(request.frame, request.scale, request.format);
+        let cached = lock(&self.cache).get(&key);
+        let bytes = match cached {
+            Some(bytes) => bytes,
+            None => {
+                let encoded = self.render(request.frame, request.scale, request.format)?;
+                lock(&self.cache).insert(key, encoded)
+            }
+        };
+        self.last = Some(Wanted { frame: request.frame, scale: request.scale, format: request.format });
+        self.prefetch_next = request.frame + 1;
+        Ok(bytes)
+    }
+
+    /// Steps the engine to `frame` and paints it, restarting the engine when it is behind or on another scale.
+    fn render(&mut self, frame: u32, scale: f32, format: Format) -> Result<Vec<u8>, Failure> {
+        let scale_bits = scale.to_bits();
+        let mut engine =
+            match self.engine.take().filter(|engine| engine.scale_bits == scale_bits && engine.next <= frame) {
+                Some(engine) => engine,
+                None => Engine::start(
+                    &self.bundle,
+                    scale,
+                    self.props.as_ref(),
+                    &self.composition,
+                    self.stop.clone(),
+                    self.retired.clone(),
+                )?,
+            };
+        while engine.next < frame {
+            if self.halted() {
+                return Err(Failure::new(503, ERR_UNAVAILABLE, "the preview stopped"));
+            }
+            engine.skip()?;
+        }
+        let bytes = engine.paint(format)?;
+        self.engine = Some(engine);
+        Ok(bytes)
+    }
+
+    fn prefetch_due(&self) -> bool {
+        self.last.is_some_and(|last| self.prefetch_next <= last.frame + PREFETCH && self.prefetch_next < self.duration)
+    }
+
+    /// Renders the next prefetch frame into the cache, if the engine can reach it without a restart. It gives up as soon
+    /// as a request arrives, leaving the engine where it stands.
+    fn prefetch_one(&mut self, requests: &Receiver<Request>, queue: &mut Vec<Request>) {
+        let Some(last) = self.last else { return };
+        let frame = self.prefetch_next;
+        self.prefetch_next += 1;
+        let key = self.key(frame, last.scale, last.format);
+        if lock(&self.cache).contains(&key) {
+            return;
+        }
+        let Some(mut engine) = self.engine.take() else { return };
+        if engine.scale_bits != last.scale.to_bits() || engine.next > frame {
+            self.engine = Some(engine);
+            return;
+        }
+        while engine.next < frame {
+            queue.extend(requests.try_iter());
+            if !queue.is_empty() || self.halted() {
+                self.engine = Some(engine);
+                return;
+            }
+            if engine.skip().is_err() {
+                // The engine's state is unknown now: it is dropped, and no prefetch runs until the next request.
+                self.last = None;
+                return;
+            }
+        }
+        queue.extend(requests.try_iter());
+        if !queue.is_empty() || self.halted() {
+            self.engine = Some(engine);
+            return;
+        }
+        match engine.paint(last.format) {
+            Ok(bytes) => {
+                lock(&self.cache).insert(key, bytes);
+                self.engine = Some(engine);
+            }
+            Err(_) => self.last = None,
+        }
+    }
+}
+
+/// A failed request: its HTTP status, a stable code and the message the page shows.
+#[derive(Debug)]
+struct Failure {
+    status: u16,
+    code: &'static str,
+    message: String,
+}
+
+impl Failure {
+    fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        Self { status, code, message: message.into() }
+    }
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        let status = if matches!(error, Error::Cancelled) { 503 } else { 500 };
+        Self { status, code: error.code(), message: error.to_string() }
+    }
+}
+
+fn send_failure(stream: &mut impl Write, keep: bool, failure: &Failure) -> io::Result<()> {
+    let body = json!({ "error": { "code": failure.code, "message": failure.message } }).to_string();
+    send(
+        stream,
+        keep,
+        failure.status,
+        &[("Content-Type", "application/json"), ("Cache-Control", "no-store")],
+        body.as_bytes(),
+    )
+}
+
+/// Writes one response with its headers and body.
+fn send(stream: &mut impl Write, keep: bool, status: u16, headers: &[(&str, &str)], body: &[u8]) -> io::Result<()> {
+    let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: {}\r\n\r\n",
+        body.len(),
+        if keep { "keep-alive" } else { "close" }
+    ));
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        410 => "Gone",
+        416 => "Range Not Satisfiable",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        _ => "Service Unavailable",
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(text: &str) -> Result<Head, ()> {
+        parse_head(text.as_bytes())
+    }
+
+    #[test]
+    fn parses_a_get_with_host_range_and_connection_fields() {
+        let parsed = head("GET /frame/1/x/5.png?scale=0.5 HTTP/1.1\r\nHost: 127.0.0.1:9\r\nRange: bytes=0-9\r\nConnection: close\r\n\r\n").unwrap();
+        assert_eq!(parsed.method, "GET");
+        assert_eq!(parsed.target, "/frame/1/x/5.png?scale=0.5");
+        assert_eq!(parsed.host.as_deref(), Some("127.0.0.1:9"));
+        assert_eq!(parsed.range.as_deref(), Some("bytes=0-9"));
+        assert!(!parsed.keep_alive);
+    }
+
+    #[test]
+    fn http_1_0_closes_unless_asked_to_keep_alive() {
+        assert!(!head("GET / HTTP/1.0\r\n\r\n").unwrap().keep_alive);
+        assert!(head("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n").unwrap().keep_alive);
+        assert!(head("GET / HTTP/1.1\r\n\r\n").unwrap().keep_alive);
+    }
+
+    #[test]
+    fn rejects_malformed_request_lines_and_headers() {
+        assert!(head("GET HTTP/1.1\r\n\r\n").is_err());
+        assert!(head("GET / HTTP/2\r\n\r\n").is_err());
+        assert!(head("GET relative HTTP/1.1\r\n\r\n").is_err());
+        assert!(head("GET / HTTP/1.1\r\nno colon here\r\n\r\n").is_err());
+        assert!(head("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").is_err());
+    }
+
+    #[test]
+    fn a_bad_method_parses_and_the_route_refuses_it() {
+        let parsed = head("POST / HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n").unwrap();
+        assert_eq!(parsed.method, "POST");
+    }
+
+    #[test]
+    fn a_head_over_eight_kilobytes_is_refused() {
+        let mut long = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        long.extend(std::iter::repeat_n(b'a', MAX_HEAD));
+        assert_eq!(take_head(&mut long).unwrap_err().status, 431);
+
+        let mut unfinished = vec![b'a'; MAX_HEAD];
+        assert_eq!(take_head(&mut unfinished).unwrap_err().status, 431);
+
+        let mut partial = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\n".to_vec();
+        assert!(take_head(&mut partial).unwrap().is_none());
+        partial.extend_from_slice(b"\r\n");
+        assert!(take_head(&mut partial).unwrap().is_some());
+        assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn a_pipelined_second_head_stays_buffered() {
+        let mut pending = b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\nGET / HTTP/1.1\r\n".to_vec();
+        let first = take_head(&mut pending).unwrap().unwrap();
+        assert_eq!(first.target, "/api/state");
+        assert_eq!(pending, b"GET / HTTP/1.1\r\n");
+    }
+
+    #[test]
+    fn the_host_must_name_this_server() {
+        assert!(host_allowed(Some("127.0.0.1:8080"), 8080));
+        assert!(host_allowed(Some("LOCALHOST:8080"), 8080));
+        assert!(!host_allowed(Some("127.0.0.1:8081"), 8080));
+        assert!(!host_allowed(Some("evil.example:8080"), 8080));
+        assert!(!host_allowed(Some("127.0.0.1"), 8080));
+        assert!(!host_allowed(None, 8080));
+    }
+
+    #[test]
+    fn percent_decoding_handles_escapes_and_rejects_bad_ones() {
+        assert_eq!(percent_decode("Main%20Scene").as_deref(), Some("Main Scene"));
+        assert_eq!(percent_decode("a%2Fb").as_deref(), Some("a/b"));
+        assert_eq!(percent_decode("plain+plus").as_deref(), Some("plain+plus"));
+        assert_eq!(percent_decode("%zz"), None);
+        assert_eq!(percent_decode("%+1"), None);
+        assert_eq!(percent_decode("%2"), None);
+        assert_eq!(percent_decode("%ff"), None);
+    }
+
+    #[test]
+    fn routes_map_to_their_parts() {
+        assert_eq!(parse_target("/").unwrap(), Target::Page);
+        assert_eq!(parse_target("/api/state").unwrap(), Target::State);
+        assert_eq!(
+            parse_target("/frame/3/Main%20Scene/5.jpg?scale=0.25").unwrap(),
+            Target::Frame { version: 3, composition: "Main Scene".into(), frame: 5, scale: 0.25, format: Format::Jpeg }
+        );
+        assert_eq!(
+            parse_target("/frame/3/a%2Fb/5.png").unwrap(),
+            Target::Frame { version: 3, composition: "a/b".into(), frame: 5, scale: 1.0, format: Format::Png }
+        );
+        assert_eq!(
+            parse_target("/frame/3/a/5.jpg?format=png").unwrap(),
+            Target::Frame { version: 3, composition: "a".into(), frame: 5, scale: 1.0, format: Format::Png }
+        );
+        assert_eq!(parse_target("/audio/3/a.m4a").unwrap(), Target::Audio { version: 3, composition: "a".into() });
+    }
+
+    #[test]
+    fn unknown_or_out_of_shape_routes_are_not_found() {
+        assert_eq!(parse_target("/nope").unwrap_err().status, 404);
+        assert_eq!(parse_target("/frame/3/a/x.jpg").unwrap_err().status, 404);
+        assert_eq!(parse_target("/frame/3/a/5.gif").unwrap_err().status, 404);
+        assert_eq!(parse_target("/frame/three/a/5.png").unwrap_err().status, 404);
+        assert_eq!(parse_target("/audio/3/a.wav").unwrap_err().status, 404);
+        assert_eq!(parse_target("/frame/3/a/99999999999.png").unwrap_err().status, 404);
+        assert_eq!(parse_target("/frame/3/a/5.png?scale=0").unwrap_err().status, 400);
+        assert_eq!(parse_target("/frame/3/a/5.png?scale=9").unwrap_err().status, 400);
+        assert_eq!(parse_target("/frame/3/a/5.png?format=gif").unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn ranges_are_parsed_and_checked_against_the_length() {
+        assert_eq!(parse_range(Some("bytes=0-99"), 1000), Ok(Some((0, 99))));
+        assert_eq!(parse_range(Some("bytes=990-"), 1000), Ok(Some((990, 999))));
+        assert_eq!(parse_range(Some("bytes=-100"), 1000), Ok(Some((900, 999))));
+        assert_eq!(parse_range(Some("bytes=0-5000"), 1000), Ok(Some((0, 999))));
+        assert_eq!(parse_range(Some("bytes=2000-"), 1000), Err(()));
+        assert_eq!(parse_range(Some("bytes=5-2"), 1000), Err(()));
+        assert_eq!(parse_range(Some("bytes=-0"), 1000), Err(()));
+        assert_eq!(parse_range(Some("bytes=0-1"), 0), Err(()));
+        assert_eq!(parse_range(Some("bytes=0-5,7-8"), 1000), Ok(None));
+        assert_eq!(parse_range(Some("items=0-5"), 1000), Ok(None));
+        assert_eq!(parse_range(Some("bytes=x-y"), 1000), Ok(None));
+        assert_eq!(parse_range(None, 1000), Ok(None));
+    }
+
+    #[test]
+    fn the_frame_cache_evicts_the_least_recently_used() {
+        let mut cache = FrameCache::new(10);
+        cache.insert("a", vec![0; 4]);
+        cache.insert("b", vec![0; 4]);
+        assert!(cache.get(&"a").is_some());
+        cache.insert("c", vec![0; 4]);
+        assert!(cache.contains(&"a"));
+        assert!(!cache.contains(&"b"), "b was the oldest");
+        assert!(cache.contains(&"c"));
+        assert_eq!(cache.used(), 8);
+    }
+
+    #[test]
+    fn the_frame_cache_keeps_nothing_over_its_budget_and_replaces_in_place() {
+        let mut cache = FrameCache::new(10);
+        let big = cache.insert("big", vec![0; 11]);
+        assert_eq!(big.len(), 11, "the caller still gets the bytes");
+        assert!(!cache.contains(&"big"));
+        cache.insert("a", vec![0; 6]);
+        cache.insert("a", vec![0; 3]);
+        assert_eq!(cache.used(), 3);
+    }
+}

@@ -7,7 +7,7 @@ use std::{
     ffi::{OsStr, OsString},
     fmt,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
     thread::{self, JoinHandle},
@@ -749,6 +749,46 @@ fn audio_graph(audio: &[AudioInput]) -> (String, String) {
     (chains.join(";"), "aout".to_string())
 }
 
+/// Mixes `audio` into an AAC file at `output` (an `.m4a`), `duration_s` long. The caller checks the clips
+/// exist first: with none, the mix is silence and there is nothing to write.
+pub fn encode_audio(output: impl AsRef<Path>, audio: &[AudioInput], duration_s: f64) -> Result<(), MediaError> {
+    let binary = ffmpeg_binary();
+    let args = audio_only_arguments(output.as_ref(), audio, duration_s);
+    let run = Command::new(&binary).args(&args).stdin(Stdio::null()).output().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            MediaError::ffmpeg_not_found(&binary)
+        } else {
+            MediaError::io(format!("spawn {binary}"), error)
+        }
+    })?;
+    if run.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    Err(MediaError::FfmpegFailed { status: run.status.to_string(), stderr_tail: stderr_tail(&stderr) })
+}
+
+/// The ffmpeg arguments of `encode_audio`: the clips mixed as `audio_graph` mixes them, no video, AAC, `duration_s` long.
+fn audio_only_arguments(output: &Path, audio: &[AudioInput], duration_s: f64) -> Vec<OsString> {
+    let mut args = Vec::new();
+    for name in ["-hide_banner", "-loglevel", "error", "-y"] {
+        flag(&mut args, name);
+    }
+    for input in audio {
+        pair(&mut args, "-i", input.path.as_os_str());
+    }
+    let (graph, label) = audio_graph(audio);
+    pair(&mut args, "-filter_complex", graph);
+    pair(&mut args, "-map", format!("[{label}]"));
+    flag(&mut args, "-vn");
+    pair(&mut args, "-c:a", Container::Mp4.audio_codec());
+    pair(&mut args, "-b:a", Container::Mp4.audio_bitrate());
+    pair(&mut args, "-t", seconds(duration_s));
+    pair(&mut args, "-movflags", "+faststart");
+    args.push(output.as_os_str().to_owned());
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -869,6 +909,22 @@ mod tests {
         let args = args(&config);
         assert!(has_pair(&args, "-b:v", "8000000"));
         assert!(!args.contains(&"-crf".to_string()));
+    }
+
+    #[test]
+    fn audio_only_mix_is_aac_without_video() {
+        let mut clip = AudioInput::new("tone.wav");
+        clip.start_s = 0.25;
+        let args: Vec<String> = audio_only_arguments(Path::new("out.m4a"), &[clip], 2.0)
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "-vn"));
+        assert!(has_pair(&args, "-i", "tone.wav"));
+        assert!(has_pair(&args, "-map", "[aout]"));
+        assert!(has_pair(&args, "-c:a", "aac"));
+        assert!(has_pair(&args, "-t", "2.000000"));
+        assert_eq!(args.last().map(String::as_str), Some("out.m4a"));
     }
 
     #[test]

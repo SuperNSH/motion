@@ -688,34 +688,35 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     };
 
     let bundle = compile(&config.entry)?;
-    let audio = if video { collect_audio(&bundle, &config)? } else { Vec::new() };
+    let audio = if video {
+        collect_audio(
+            &bundle,
+            config.props.as_ref(),
+            config.composition.as_deref(),
+            config.system_fonts,
+            &config.cancel,
+        )?
+        .0
+    } else {
+        Vec::new()
+    };
 
-    let viewport = Size::new(Points(1920.0), Points(1080.0));
-    // The engine registers fonts into this registry and every painter reads it, so text is laid out and
-    // painted with the same fonts.
-    let fonts = Arc::new(FontRegistry::new(config.system_fonts));
-    let mut driver = Driver::start_with(
-        &bundle,
-        viewport,
-        config.scale,
-        SkiaTextEngine::with_fonts(fonts.clone()),
-        DriverOptions { track_animations: false, ..DriverOptions::default() },
-    )?;
     let cancel = config.cancel.clone();
-    driver.set_cancel_check(move || cancel.is_cancelled());
-    if let Some(props) = &config.props {
-        driver.set_props(props.clone())?;
-    }
-    let meta = driver.select(config.composition.as_deref())?;
+    let mut stepper = Stepper::start(
+        &bundle,
+        config.scale,
+        config.props.as_ref(),
+        config.composition.as_deref(),
+        config.motion_blur,
+        config.system_fonts,
+        move || cancel.is_cancelled(),
+    )?;
+    let meta = stepper.meta().clone();
+    let fonts = stepper.fonts();
     let range = resolve_range(config.frames, &meta)?;
     let width = ((meta.width as f32) * config.scale).round().max(1.0) as u32;
     let height = ((meta.height as f32) * config.scale).round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
-    let blur = config.motion_blur.or(meta.motion_blur);
-    let samples = blur.map_or(1, |blur| blur.samples);
-    let shutter = blur.map_or(0.0, |blur| blur.shutter_angle / 360.0);
-    // Sub-frame offsets into the frame: the shutter opens at the frame and stays open for `shutter` of it.
-    let offsets: Vec<f64> = (0..samples).map(|index| f64::from(index) / f64::from(samples) * shutter).collect();
     let background = meta.background.0.to_be_bytes();
     let alpha_background = background[3] < 255;
     // A codec without alpha is flattened over black. VP9 keeps its alpha as yuva420p, set below.
@@ -812,19 +813,6 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
     // instead of blocking forever on a queue no one drains.
     drop(work);
 
-    // Images arrive as bytes in the mount batch and decode synchronously, so
-    // there is nothing asynchronous to wait on; the hook reports whether the
-    // preload of the last list stayed clean, and a broken image fails the render
-    // where the list is built.
-    let ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let ready_flag = ready.clone();
-    driver.set_ready_hook(move || ready_flag.load(std::sync::atomic::Ordering::Relaxed));
-
-    let mut scene = Scene::new(meta.size(), config.scale);
-    scene.set_background(meta.background);
-    let mut preloader = Painter::new();
-    preloader.set_asset_root(Some(asset_root));
-    let mut seen_images: HashSet<Arc<str>> = HashSet::new();
     let mut last_painted: Option<([u8; 32], u32)> = None;
 
     let stepped = (|| -> Result<(), Error> {
@@ -832,34 +820,10 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
             if config.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let mut subframes = SubFrames::new();
-            for &offset in &offsets {
-                let output = driver.step_at(frame, offset)?;
-                for batch in &output.batches {
-                    scene.apply(batch);
-                }
-                let finished = scene.tick(output.time);
-                driver.report_finished(finished)?;
-                if frame < range.start {
-                    continue;
-                }
-                let mut list = scene.display_list();
-                list.set_fonts(fonts.version());
-                if has_new_image(&list, &mut seen_images)
-                    && let Some(error) = preloader.preload(&list).into_iter().next()
-                {
-                    ready.store(false, std::sync::atomic::Ordering::Relaxed);
-                    return Err(Error::Render(error));
-                }
-                let hash = list.hash();
-                subframes.push(list, hash);
-            }
-            if frame < range.start {
+            // Frames before the range are stepped for their state and never painted.
+            let Some(Stepped { key, mut parts, total }) = stepper.step(frame, frame >= range.start)? else {
                 continue;
-            }
-            // Without blur the key is the one display list's hash, as before. With blur it is the hashes of
-            // the sub-frames in order, so a held frame is one whose every sub-frame repeats.
-            let (key, mut parts) = subframes.finish(samples);
+            };
             // Every PNG frame is its own file, so only a video can repeat a held frame.
             let duplicate = video && last_painted.is_some_and(|(previous, _)| previous == key);
             let task = if duplicate {
@@ -872,7 +836,7 @@ fn run(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Error> {
                     let (list, _) = parts.swap_remove(0);
                     Task::Paint { index: frame, list }
                 } else {
-                    Task::Blend { index: frame, parts, total: samples }
+                    Task::Blend { index: frame, parts, total }
                 }
             };
             work_sender.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED))?;
@@ -941,12 +905,7 @@ fn paint(
         };
         let outcome = match task {
             Ok(Task::Paint { index, list }) => {
-                let width = list.size().width.round().max(1.0) as u32;
-                let height = list.size().height.round().max(1.0) as u32;
-                let mut buffer = vec![0u8; width as usize * height as usize * 4];
-                painter.paint(&list, &mut buffer)?;
-                let frame = Frame::new(FrameSize::new(width, height), buffer)?;
-                sink.store(index, frame, &events)
+                paint_list(&mut painter, &list).and_then(|frame| sink.store(index, frame, &events))
             }
             Ok(Task::Blend { index, parts, total }) => {
                 blend(&mut painter, &mut blur, &parts, total).and_then(|frame| sink.store(index, frame, &events))
@@ -1056,6 +1015,147 @@ impl SubFrames {
         let key = if samples == 1 { self.parts[0].1 } else { *self.hasher.finalize().as_bytes() };
         (key, self.parts.into_iter().map(|(list, _, weight)| (list, weight)).collect())
     }
+}
+
+/// One output frame's sub-frame lists, as the stepper builds them.
+pub(crate) struct Stepped {
+    /// Decides a repeat: the list's hash, or the hash of the sub-frame hashes when there is blur.
+    pub(crate) key: [u8; 32],
+    /// Each distinct consecutive list with its weight in the frame.
+    pub(crate) parts: Vec<(DisplayList, u32)>,
+    /// The sub-frames per frame; the weights add up to it.
+    pub(crate) total: u32,
+}
+
+/// One composition's engine, stepped frame by frame with its scene and image preloader. A render and the exact
+/// preview both step through it, so they build the same display lists.
+pub(crate) struct Stepper {
+    driver: Driver<SkiaTextEngine>,
+    scene: Scene,
+    fonts: Arc<FontRegistry>,
+    preloader: Painter,
+    seen_images: HashSet<Arc<str>>,
+    ready: Arc<AtomicBool>,
+    meta: CompositionMeta,
+    /// Sub-frame offsets into a frame: the shutter opens at the frame and stays open for its shutter angle.
+    offsets: Vec<f64>,
+    samples: u32,
+}
+
+impl Stepper {
+    /// Starts the engine at `scale` and selects `composition`. `cancel` ends a wait inside the engine.
+    pub(crate) fn start(
+        bundle: &Bundle,
+        scale: f32,
+        props: Option<&Value>,
+        composition: Option<&str>,
+        motion_blur: Option<MotionBlur>,
+        system_fonts: bool,
+        cancel: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, Error> {
+        let viewport = Size::new(Points(1920.0), Points(1080.0));
+        // The engine registers fonts into this registry and every painter reads it, so text is laid out and
+        // painted with the same fonts.
+        let fonts = Arc::new(FontRegistry::new(system_fonts));
+        let mut driver = Driver::start_with(
+            bundle,
+            viewport,
+            scale,
+            SkiaTextEngine::with_fonts(fonts.clone()),
+            DriverOptions { track_animations: false, ..DriverOptions::default() },
+        )?;
+        driver.set_cancel_check(cancel);
+        if let Some(props) = props {
+            driver.set_props(props.clone())?;
+        }
+        let meta = driver.select(composition)?;
+        let blur = motion_blur.or(meta.motion_blur);
+        let samples = blur.map_or(1, |blur| blur.samples);
+        let shutter = blur.map_or(0.0, |blur| blur.shutter_angle / 360.0);
+        let offsets = (0..samples).map(|index| f64::from(index) / f64::from(samples) * shutter).collect();
+        // Images arrive as bytes in the mount batch and decode synchronously, so there is nothing asynchronous to
+        // wait on; the hook reports whether the preload of the last list stayed clean.
+        let ready = Arc::new(AtomicBool::new(true));
+        let ready_flag = ready.clone();
+        driver.set_ready_hook(move || ready_flag.load(Ordering::Relaxed));
+        let mut scene = Scene::new(meta.size(), scale);
+        scene.set_background(meta.background);
+        let mut preloader = Painter::new();
+        preloader.set_asset_root(Some(bundle.asset_root().to_path_buf()));
+        Ok(Self { driver, scene, fonts, preloader, seen_images: HashSet::new(), ready, meta, offsets, samples })
+    }
+
+    pub(crate) fn meta(&self) -> &CompositionMeta {
+        &self.meta
+    }
+
+    /// The font registry the engine lays text out with; a painter reads the same one.
+    pub(crate) fn fonts(&self) -> Arc<FontRegistry> {
+        self.fonts.clone()
+    }
+
+    /// Steps `frame`, which must be the frame after the last one stepped (the first is 0). With `paint` off the
+    /// engine still moves on, but no list is built.
+    pub(crate) fn step(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
+        let mut subframes = SubFrames::new();
+        for &offset in &self.offsets {
+            let output = self.driver.step_at(frame, offset)?;
+            for batch in &output.batches {
+                self.scene.apply(batch);
+            }
+            let finished = self.scene.tick(output.time);
+            self.driver.report_finished(finished)?;
+            if !paint {
+                continue;
+            }
+            let mut list = self.scene.display_list();
+            list.set_fonts(self.fonts.version());
+            if has_new_image(&list, &mut self.seen_images)
+                && let Some(error) = self.preloader.preload(&list).into_iter().next()
+            {
+                self.ready.store(false, Ordering::Relaxed);
+                return Err(Error::Render(error));
+            }
+            let hash = list.hash();
+            subframes.push(list, hash);
+        }
+        if !paint {
+            return Ok(None);
+        }
+        let (key, parts) = subframes.finish(self.samples);
+        Ok(Some(Stepped { key, parts, total: self.samples }))
+    }
+}
+
+/// Paints stepped frames the way the paint workers do: a single list straight, several averaged.
+pub(crate) struct FramePainter {
+    painter: Painter,
+    blur: BlurBuffers,
+}
+
+impl FramePainter {
+    pub(crate) fn new(asset_root: &Path, fonts: Arc<FontRegistry>) -> Self {
+        let mut painter = Painter::new();
+        painter.set_asset_root(Some(asset_root.to_path_buf()));
+        painter.set_font_registry(fonts);
+        Self { painter, blur: BlurBuffers::default() }
+    }
+
+    pub(crate) fn paint(&mut self, stepped: &Stepped) -> Result<Frame, Error> {
+        match stepped.parts.as_slice() {
+            [(list, _)] => paint_list(&mut self.painter, list),
+            parts => blend(&mut self.painter, &mut self.blur, parts, stepped.total),
+        }
+    }
+}
+
+/// Paints one display list into a fresh straight-RGBA frame of its size.
+fn paint_list(painter: &mut Painter, list: &DisplayList) -> Result<Frame, Error> {
+    let width = list.size().width.round().max(1.0) as u32;
+    let height = list.size().height.round().max(1.0) as u32;
+    let mut buffer = vec![0u8; width as usize * height as usize * 4];
+    painter.paint(list, &mut buffer)?;
+    Ok(Frame::new(FrameSize::new(width, height), buffer)?)
 }
 
 /// Rejects a JPEG quality outside 1 to 100 before anything is rendered.
@@ -1234,26 +1334,52 @@ fn write_frame(
 /// The audio pre-pass: registers every `<Audio>` the composition mounts over
 /// its whole duration, then drops the engine. Audio must be known before ffmpeg
 /// starts, and a clip inside a `<Sequence>` only posts when that sequence shows.
-fn collect_audio(bundle: &Bundle, config: &RunConfig) -> Result<Vec<crate::AudioClip>, Error> {
+fn collect_audio(
+    bundle: &Bundle,
+    props: Option<&Value>,
+    composition: Option<&str>,
+    system_fonts: bool,
+    cancel: &Cancel,
+) -> Result<(Vec<crate::AudioClip>, CompositionMeta), Error> {
     let viewport = Size::new(Points(1920.0), Points(1080.0));
     // Its own registry: the fonts an app registers must not be in place before frame 0, and the
     // pre-pass lays text out without showing it, so it does not repeat the warnings.
-    let fonts = Arc::new(FontRegistry::new(config.system_fonts));
+    let fonts = Arc::new(FontRegistry::new(system_fonts));
     let engine = SkiaTextEngine::with_fonts(fonts).warnings(false);
     let mut driver = Driver::start(bundle, viewport, 1.0, engine)?;
-    let cancel = config.cancel.clone();
-    driver.set_cancel_check(move || cancel.is_cancelled());
-    if let Some(props) = &config.props {
+    let check = cancel.clone();
+    driver.set_cancel_check(move || check.is_cancelled());
+    if let Some(props) = props {
         driver.set_props(props.clone())?;
     }
-    let meta = driver.select(config.composition.as_deref())?;
+    let meta = driver.select(composition)?;
     for frame in 0..meta.duration_in_frames {
-        if config.cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         driver.step(frame)?;
     }
-    Ok(driver.audio_clips())
+    Ok((driver.audio_clips(), meta))
+}
+
+/// Muxes the composition's audio over its whole length into an AAC file at `output`. Returns false, and writes
+/// nothing, when no clip is audible. The exact preview serves the file.
+pub(crate) fn audio_track(
+    bundle: &Bundle,
+    props: Option<&Value>,
+    composition: Option<&str>,
+    system_fonts: bool,
+    cancel: &Cancel,
+    output: &Path,
+) -> Result<bool, Error> {
+    let (clips, meta) = collect_audio(bundle, props, composition, system_fonts, cancel)?;
+    let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
+    let inputs = audio_inputs(&clips, bundle.asset_root(), 0.0, duration_s)?;
+    if inputs.is_empty() {
+        return Ok(false);
+    }
+    nsh_media::encode_audio(output, &inputs, duration_s)?;
+    Ok(true)
 }
 
 fn audio_inputs(

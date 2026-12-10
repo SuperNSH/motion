@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: `preview <entry> --exact` serves the composition on 127.0.0.1 and opens a browser page whose frames are
+  painted by the render's own engine, scene and painter. It rebuilds on save and keeps the playhead, and its audio is
+  muxed by ffmpeg once per version. `--port` and `--no-open` go with it. Scrubbing back in a long composition steps
+  through every frame before the one asked for.
+- `nsh-motion`: `preview` without `--video` or `--exact` refuses `--composition`, `--scale` and `--props` with an error
+  message, where it used to exit with a usage error. `--scale` now applies to `--exact` as well.
+- `nsh-media`: `encode_png`, `encode_jpeg` and `encode_audio` (an AAC mix of `<Audio>` clips, without video).
 - `nsh-motion`: `<Composition background>` sets the scene's clear color to any CSS color. `"transparent"` keeps alpha in PNG,
   ProRes 4444 and VP9 (WebM with a transparent or translucent background).
 - `nsh-motion`: JPEG stills (`still -o out.jpg`) and `frames --format jpeg`, with `--quality` 1-100 (default 90). JPEG and the

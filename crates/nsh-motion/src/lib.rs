@@ -7,9 +7,11 @@ pub mod assets;
 pub mod bundle;
 pub mod driver;
 pub mod error;
+pub mod exact;
 pub mod init;
 pub mod preview;
 pub mod render;
+pub mod watch;
 
 pub use assets::DirectoryAssets;
 pub use bundle::{Bundle, CompileOptions, DEFAULT_SEED, compile, compile_with};

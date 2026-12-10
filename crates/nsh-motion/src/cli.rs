@@ -6,14 +6,16 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as Process, ExitCode},
     sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsh_media::{Backend, Codec, Hardware, probe, resolve_hardware};
 use nsh_motion::{
-    Cancel, Error, FrameRange, FramesJob, ImageFormat, MotionBlur, Progress, RenderJob, StillJob, compositions, render,
-    render_frames, render_still, scaffold,
+    Cancel, Error, FrameRange, FramesJob, ImageFormat, MotionBlur, Progress, RenderJob, StillJob, compositions,
+    exact::{ExactOptions, Server},
+    render, render_frames, render_still, scaffold,
+    watch::snapshot,
 };
 use serde_json::Value;
 
@@ -73,7 +75,8 @@ enum Cmd {
         /// The video file.
         video: PathBuf,
     },
-    /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it.
+    /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it; with --exact,
+    /// serve the renderer's own frames in the browser.
     Preview(PreviewArgs),
     /// Print the compositions and what the first frames commit.
     Dev(DevArgs),
@@ -213,23 +216,32 @@ struct PreviewArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
     /// Render a half-scale MP4 and open it, instead of the preview window.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "exact")]
     video: bool,
-    /// The composition id to render (with --video); defaults to the first registered one.
-    #[arg(long, requires = "video")]
+    /// Serve the composition's frames as the renderer paints them, and open them in the browser.
+    #[arg(long, conflicts_with = "video")]
+    exact: bool,
+    /// The composition id to show (with --video or --exact); defaults to the first registered one.
+    #[arg(long)]
     composition: Option<String>,
     /// Re-render when a file next to the entry changes (with --video).
     #[arg(long, requires = "video")]
     watch: bool,
-    /// Device pixels per point (with --video); defaults to 0.5.
-    #[arg(long, requires = "video")]
+    /// Device pixels per point (with --video or --exact); defaults to 0.5.
+    #[arg(long)]
     scale: Option<f32>,
-    /// A JSON object merged over the composition's defaultProps (with --video).
-    #[arg(long, requires = "video")]
+    /// A JSON object merged over the composition's defaultProps (with --video or --exact).
+    #[arg(long)]
     props: Option<String>,
     /// Suppress the progress line (with --video).
     #[arg(long, requires = "video")]
     quiet: bool,
+    /// The port on 127.0.0.1 to serve on (with --exact); 0 picks a free one.
+    #[arg(long, requires = "exact")]
+    port: Option<u16>,
+    /// Do not open the browser (with --exact).
+    #[arg(long, requires = "exact")]
+    no_open: bool,
 }
 
 #[derive(Args)]
@@ -320,7 +332,7 @@ pub fn run() -> ExitCode {
     }
     let result = match cli.command {
         // The window's exit status is nsh's, so it is returned as it is.
-        Cmd::Preview(args) if !args.video => match run_player(args, &cancel) {
+        Cmd::Preview(args) if !args.video && !args.exact => match run_player(args, &cancel) {
             Ok(code) => return ExitCode::from(code),
             Err(error) => Err(error),
         },
@@ -513,6 +525,7 @@ fn run_inspect(video: &Path) -> Result<(), Error> {
 /// Runs `nsh run` on the entry's preview app until its window closes or the command is interrupted. Returns
 /// nsh's exit status.
 fn run_player(args: PreviewArgs, cancel: &Cancel) -> Result<u8, Error> {
+    refuse_rendered_flags(&args)?;
     let nsh = nsh_motion::preview::nsh_binary(std::env::var_os("NSH").as_deref(), std::env::var_os("PATH").as_deref())?;
     let (width, height) = compositions(&args.entry)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
     let prepared = nsh_motion::preview::prepare(&args.entry)?;
@@ -542,7 +555,38 @@ fn run_player(args: PreviewArgs, cancel: &Cancel) -> Result<u8, Error> {
     }
 }
 
+/// The options that only the rendered and exact previews read: the window takes none of them.
+fn refuse_rendered_flags(args: &PreviewArgs) -> Result<(), Error> {
+    if args.composition.is_some() || args.scale.is_some() || args.props.is_some() {
+        return Err(Error::invalid("--composition, --scale and --props need --video or --exact"));
+    }
+    Ok(())
+}
+
+/// Serves the composition's frames as the renderer paints them, and opens the page, until Ctrl-C.
+fn run_exact(args: PreviewArgs, cancel: &Cancel) -> Result<(), Error> {
+    let mut options = ExactOptions::new(args.entry.clone());
+    options.composition = args.composition;
+    options.props = parse_props(args.props.as_deref())?;
+    options.scale = args.scale.unwrap_or(0.5);
+    options.port = args.port.unwrap_or(0);
+    let server = Server::start(options)?;
+    let url = server.url();
+    out!("preview: {url} (Ctrl-C to stop)");
+    if !args.no_open {
+        open(Path::new(&url))?;
+    }
+    while !cancel.is_cancelled() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    server.shutdown();
+    Err(Error::Cancelled)
+}
+
 fn run_preview(args: PreviewArgs, cancel: &Cancel) -> Result<(), Error> {
+    if args.exact {
+        return run_exact(args, cancel);
+    }
     let dir = std::env::temp_dir().join("nsh-motion");
     std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
     let output = preview_output();
@@ -764,36 +808,6 @@ fn open(path: &Path) -> Result<(), Error> {
         Err(error) => {
             say!("nsh-motion: could not run {program}: {error}; the preview is at {}", path.display());
             Ok(())
-        }
-    }
-}
-
-/// Files next to the entry with their mtimes and sizes, for `--watch`.
-fn snapshot(entry: &Path) -> Vec<(PathBuf, Option<SystemTime>, u64)> {
-    let root = entry.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut out = Vec::new();
-    walk(root, 0, &mut out);
-    out.sort();
-    out
-}
-
-fn walk(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, Option<SystemTime>, u64)>) {
-    if depth > 8 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if matches!(name.as_ref(), "out" | "target" | "node_modules" | ".git") {
-            continue;
-        }
-        let Ok(metadata) = entry.metadata() else { continue };
-        if metadata.is_dir() {
-            walk(&path, depth + 1, out);
-        } else if metadata.is_file() {
-            out.push((path, metadata.modified().ok(), metadata.len()));
         }
     }
 }
