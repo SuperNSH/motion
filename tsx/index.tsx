@@ -7,7 +7,7 @@
 // NSH compiles components untracked, so `useCurrentFrame()` returns an
 // accessor: read it inside a JSX expression, never once at the top of a
 // component.
-import { createAnimatedValue, Easing as NshEasing, host, Image, untracked, View } from "nsh";
+import { createAnimatedValue, Easing as NshEasing, effect, host, Image, untracked, View } from "nsh";
 import type { AnimatedNode, JSX, ViewStyle } from "nsh";
 
 import {
@@ -250,13 +250,20 @@ export type FreezeProps = {
  */
 export function Freeze(props: FreezeProps) {
   const parent = FrameContext();
-  const frame = props.frame;
-  if (!Number.isFinite(frame) || frame < 0) throw new Error("Freeze: frame must be a finite number, not below 0");
+  // Read on every use, not once here: `frame` may be an expression of the frame.
+  const frame = () => {
+    const value = props.frame;
+    if (!Number.isFinite(value) || value < 0) throw new Error("Freeze: frame must be a finite number, not below 0");
+    return value;
+  };
+  // The effect runs during the frame's settle, so the value is set in the same frame's batches.
+  const animated = createAnimatedValue(0);
+  effect(() => animated.set(frame()));
   const info: FrameInfo = {
-    frame: () => frame,
+    frame,
     start: parent.start,
     end: parent.end,
-    animated: createAnimatedValue(frame),
+    animated,
     looped: parent.looped,
   };
   return <FrameContext.Provider value={info}>{props.children}</FrameContext.Provider>;
