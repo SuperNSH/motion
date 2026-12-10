@@ -1,36 +1,30 @@
 ---
 name: nsh-motion
-description: Makes, edits and renders videos, GIFs and motion graphics from code with nsh-motion, a headless renderer for TSX compositions. Use when asked to make, change or render a video, GIF or motion graphic, or to add captions, charts, transitions or music to one.
+description: Makes, edits and renders launch, promo and explainer videos, social videos, animated charts, intros, lower thirds, captions or subtitles, GIFs and motion graphics from TSX with nsh-motion, a Remotion-style renderer, including vertical 9:16 clips for Reels, TikTok and Shorts. Use when asked for any of these, or when a project has a video.tsx that imports nsh-motion.
 ---
 
 # nsh-motion
 
-nsh-motion turns a TSX file into a video. Every frame is computed from its frame number alone, so the same file always gives the same pixels. It encodes MP4, MOV and WebM with ffmpeg, and writes PNG or JPEG stills and frame sequences. It has no GIF output: convert a frame sequence with ffmpeg (see the loop). Run `nsh-motion skill` to print this guide.
+nsh-motion turns a TSX file into a video. Every frame is computed from its frame number alone, so the same file always gives the same pixels. It writes MP4, MOV, WebM and GIF video, and PNG or JPEG stills and frame sequences. Run `nsh-motion skill` to print this guide.
 
 ## The loop
 
-Commands that encode need `ffmpeg` and `ffprobe` on PATH, or set the `FFMPEG` and `FFPROBE` environment variables.
+A plain render (MP4 or MOV) needs no ffmpeg. GIF, `inspect`, `<Video>` and Opus audio need `ffmpeg` and `ffprobe` on PATH, or set `FFMPEG` and `FFPROBE`.
 
 1. Scaffold: `nsh-motion init my-video` writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `my-video/`. It refuses to replace existing files unless you pass `--force`.
 2. Write the composition in `my-video/video.tsx`: one `mount(() => <Composition ... />)` per file.
 3. Check that it registers: `nsh-motion compositions my-video/video.tsx` must print your id. If it prints only the file name, nothing is mounted. This command does not run components, so runtime errors appear in step 4.
-4. Render 3 to 6 key stills: `mkdir -p my-video/out`, then `nsh-motion still my-video/video.tsx --frame 45 -o my-video/out/f45.png`. Use frame 0, the last frame (`durationInFrames - 1`) and a frame in each beat or transition. `--props '{"title":"Launch"}'` changes the content; `--scale 0.5` renders faster.
-5. Look at every PNG (in Claude Code, read the file). Check that text is inside the margins, not cut off or overlapping, and that each beat is on screen when you expect. Fix the code and render the same frames again.
-6. Render the video: `nsh-motion render my-video/video.tsx -o my-video/out/video.mp4`. Options that matter: `--codec hevc`; `--codec prores4444 -o out/x.mov` and `--codec vp9 -o out/x.webm` keep alpha when the background is transparent; `--crf 18 --hardware software` sets H.264 quality (VideoToolbox, the macOS default, ignores `--crf`); `--quiet` hides the progress line.
+4. Render 3 to 6 key stills. Run `mkdir -p my-video/out`, then `nsh-motion still my-video/video.tsx --frame 45 -o my-video/out/f45.png`. Always include frame 0, the last frame (`durationInFrames - 1`) and a frame in each beat or transition. `--props '{"title":"Launch"}'` changes the content; `--scale 0.5` renders faster.
+5. Look at every PNG (in Claude Code, read the file), the last frame included. Check that text is inside the margins, not cut off or overlapping, and that each beat shows when you expect. Fix the code and render the same frames again. `console.log` output goes to stderr during a render.
+6. Render: run `mkdir -p my-video/out` first, since a render does not create folders. Then `nsh-motion render my-video/video.tsx -o my-video/out/video.mp4`. Other options: `--codec hevc`; `--codec prores4444 -o out/x.mov` and `--codec vp9 -o out/x.webm` keep alpha when the background is transparent; `--crf 18 --hardware software` sets H.264 quality (VideoToolbox, the macOS default, ignores `--crf`); `--quiet` hides the progress line.
+   For a GIF, use `nsh-motion render my-video/video.tsx -o my-video/out/anim.gif --scale 0.5`. `--scale 0.5` or `0.25` keeps it small. A GIF plays at 50 fps at most; `--fps 50` lowers the rate, and the frame count stays, so the length changes.
 7. Inspect: `nsh-motion inspect my-video/out/video.mp4`. Check the frame count, fps, size, and `audio: yes` when the video should have sound.
-
-For a GIF, render frames and convert them:
-
-```sh
-nsh-motion frames my-video/video.tsx -o my-video/out/frames --frames 0-29
-ffmpeg -loglevel error -y -framerate 30 -i my-video/out/frames/frame-%05d.png -vf fps=15,scale=640:-1:flags=lanczos my-video/out/anim.gif
-```
 
 ## Five rules
 
 1. **The component runs once.** `useCurrentFrame()` returns an accessor, not a number. Call `frame()` inside JSX, or in a function that JSX calls. A `const f = frame()` at the top of a component is read once and never changes.
 2. **Every frame is a pure function of its frame number.** Drive motion from `frame()`, `useAnimatedFrame()`, `spring()` and `interpolate()`. Timers, `requestAnimationFrame`, `Date`, `crypto` and counters that change on each call are not frame numbers. `Math.random` is seeded, but its values depend on call order: use `random("seed")`.
-3. **Files are imported, not fetched.** `import photo from "./assets/photo.png"` for an image or a clip. `<Audio src="assets/tone.wav" />` is relative to the folder that holds `nsh.json`. A plain string in `<Img src="./photo.png" />` draws nothing and reports no error.
+3. **Files are imported, not fetched.** `import photo from "./assets/photo.png"` for an image or a clip. `<Audio src="assets/tone.wav" />` is relative to the folder that holds `nsh.json`. A plain string in `<Img src="./photo.png" />` draws nothing; the render prints a warning and continues.
 4. **Remote URLs are refused.** An `http://` or `https://` image fails with `ERR_RENDER_IMAGE_DECODE`; an audio URL fails with `ERR_MOTION_INVALID`. Download the file into the project first.
 5. **Lengths are numbers in points.** The `width` and `height` of `<Composition>` are the frame size: 1920 by 1080 is full HD. `--scale 0.5` renders half the pixels without changing the layout. Percentages are strings, such as `"50%"`.
 
@@ -82,7 +76,6 @@ function Title(props: { text: string }) {
   return <Text style={{ color: "#f8fafc", fontSize: 120, fontWeight: 700, opacity: Math.min(1, enter()), translate: [0, (1 - enter()) * 60] }}>{props.text}</Text>;
 }
 ```
-
 **Staggered list.** Use `<List />`. Each item starts 6 frames after the one before it.
 ```tsx
 import { Text, View } from "nsh";
@@ -107,11 +100,10 @@ function List() {
   );
 }
 ```
-
-**Scene changes.** Use `<Scenes />` in a composition with `durationInFrames={105}`. The slide runs over frames 30 to 44 and the fade over frames 60 to 74.
+**Scene changes.** Use `<Scenes />` in a composition whose `durationInFrames` is `transitionSeriesDuration(items)` (105 here). Overlaps shorten the total, and a longer composition shows the background after the last item, with no error. The series needs no `<Sequence>` wrapper. The slide runs over frames 30 to 44 and the fade over frames 60 to 74.
 ```tsx
 import { Text } from "nsh";
-import { AbsoluteFill, Sequence, transitionSeries } from "nsh-motion";
+import { AbsoluteFill, transitionSeries } from "nsh-motion";
 
 const slide = (color: string, label: string) => () => (
   <AbsoluteFill style={{ backgroundColor: color, justifyContent: "center", alignItems: "center" }}>
@@ -121,17 +113,16 @@ const slide = (color: string, label: string) => () => (
 
 function Scenes() {
   return (
-    <Sequence>
+    <AbsoluteFill>
       {transitionSeries([
         { durationInFrames: 45, component: slide("#1e3a8a", "One") },
         { durationInFrames: 45, transition: { type: "slide", durationInFrames: 15, direction: "left" }, component: slide("#7c2d12", "Two") },
         { durationInFrames: 45, transition: { type: "fade", durationInFrames: 15 }, component: slide("#14532d", "Three") },
       ])}
-    </Sequence>
+    </AbsoluteFill>
   );
 }
 ```
-
 **Number that counts up.** Use `<Counter to={1280} />`. It counts over the first 60 frames.
 ```tsx
 import { Text } from "nsh";
@@ -141,27 +132,6 @@ function Counter(props: { to: number }) {
   const frame = useCurrentFrame();
   const value = () => Math.round(interpolate(frame(), [0, 60], [0, props.to], { extrapolateRight: "clamp" }));
   return <Text style={{ color: "#f8fafc", fontSize: 220, fontWeight: 700 }}>{String(value())}</Text>;
-}
-```
-
-**Bar chart from an array.** Use `<BarChart />`. Each bar grows over the first 30 frames.
-```tsx
-import { View } from "nsh";
-import { interpolate, useCurrentFrame } from "nsh-motion";
-
-const DATA = [42, 67, 35, 80, 58];
-
-function BarChart() {
-  const frame = useCurrentFrame();
-  const grow = () => interpolate(frame(), [0, 30], [0, 1], { extrapolateRight: "clamp" });
-  const max = Math.max(...DATA);
-  return (
-    <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 40, height: 600 }}>
-      {DATA.map((value) => (
-        <View style={{ width: 120, height: (value / max) * 600 * grow(), borderRadius: 16, backgroundColor: "#38bdf8" }} />
-      ))}
-    </View>
-  );
 }
 ```
 
@@ -188,7 +158,6 @@ function DrawnLine() {
   );
 }
 ```
-
 **Image with a slow zoom.** Use `<SlowZoom />`. `scale` takes an `[x, y]` pair.
 ```tsx
 import orb from "./assets/orb.png";
@@ -200,7 +169,6 @@ function SlowZoom() {
   return <Img src={orb} style={{ width: 720, height: 720, borderRadius: 40, scale: [zoom(), zoom()] }} />;
 }
 ```
-
 **Background music and a sound effect.** Use `<Soundtrack />`, with the files in `assets/`. `from` is a frame number. Check that `inspect` reports `audio: yes`.
 ```tsx
 import { Text, View } from "nsh";
@@ -216,7 +184,6 @@ function Soundtrack() {
   );
 }
 ```
-
 **Video clip with a caption.** Use `<ClipWithCaption />`. The clip is imported. A `<Video>` without a `style` fills its parent.
 ```tsx
 import clip from "./assets/clip.mp4";
@@ -234,7 +201,6 @@ function ClipWithCaption() {
   );
 }
 ```
-
 **Transparent overlay for a video editor.** Use `<LowerThird name="Ada Lovelace" role="Analyst" />` in a scene mounted with `background="transparent"`. Render with `--codec prores4444 -o out/overlay.mov`; `inspect` then reports a pixel format with alpha (`yuva444p12le`).
 ```tsx
 import { Text, View } from "nsh";
@@ -251,38 +217,69 @@ function LowerThird(props: { name: string; role: string }) {
   );
 }
 ```
-
 **Vertical 9:16.** Mount the composition with `width={1080} height={1920}` and keep text at least 96 points from the sides and 250 points from the top and bottom.
 
-**Driving the content with --props.** The whole file. `--props` merges over `defaultProps`: `nsh-motion still my-video/video.tsx --frame 30 --props '{"title":"Launch day","color":"#f472b6"}' -o out/props.png`.
+**Bar chart from an array, driven by --props.** The whole file. `--props @data.json` takes a JSON object, so the array sits under a key: `{"bars":[{"label":"Mon","v":42},{"label":"Tue","v":67}]}`. Run `nsh-motion still my-video/video.tsx --props @data.json --frame 30 -o out/chart.png`.
 ```tsx
 import { mount, Text, View } from "nsh";
 import { AbsoluteFill, Composition, interpolate, useCurrentFrame } from "nsh-motion";
 
-function Scene(props: { title: string; color: string }) {
+function Chart(props: { bars: { label: string; v: number }[] }) {
   const frame = useCurrentFrame();
-  const width = () => interpolate(frame(), [0, 60], [0, 1600], { extrapolateRight: "clamp" });
+  const grow = () => interpolate(frame(), [0, 30], [0, 1], { extrapolateRight: "clamp" });
+  const max = Math.max(...props.bars.map((bar) => bar.v));
   return (
-    <AbsoluteFill style={{ backgroundColor: "#05070d", justifyContent: "center", padding: 120, gap: 40 }}>
-      <Text style={{ color: props.color, fontSize: 110, fontWeight: 700 }}>{props.title}</Text>
-      <View style={{ width: width(), height: 16, borderRadius: 8, backgroundColor: props.color }} />
+    <AbsoluteFill style={{ backgroundColor: "#05070d", justifyContent: "center", alignItems: "center" }}>
+      <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 40, height: 600 }}>
+        {props.bars.map((bar) => (
+          <View style={{ alignItems: "center", gap: 12 }}>
+            <View style={{ width: 120, height: (bar.v / max) * 600 * grow(), borderRadius: 16, backgroundColor: "#38bdf8" }} />
+            <Text style={{ color: "#ffffff", fontSize: 36 }}>{bar.label}</Text>
+          </View>
+        ))}
+      </View>
     </AbsoluteFill>
   );
 }
 
-mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationInFrames={90} component={Scene} defaultProps={{ title: "Default", color: "#38bdf8" }} />);
+mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationInFrames={60} component={Chart} defaultProps={{ bars: [{ label: "Mon", v: 1 }] }} />);
+```
+**Captions.** The whole file. `parseSrt` and `parseVtt` read subtitle text into words, cues separated by a blank line; `captionPages` groups them. A subtitle file cannot be imported, so paste its text.
+```tsx
+import { mount } from "nsh";
+import { AbsoluteFill, Captions, Composition, parseSrt } from "nsh-motion";
+
+const WORDS = parseSrt(`1
+00:00:00,500 --> 00:00:02,000
+Every word lights up
+
+2
+00:00:02,200 --> 00:00:04,000
+in time with the voice`);
+
+function Scene() {
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0b1220" }}>
+      <Captions words={WORDS} maxWords={4} activeStyle={{ color: "#f472b6" }} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationInFrames={150} component={Scene} />);
 ```
 
 ## API
 
-Import these from `"nsh-motion"`. Types, which are not listed: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`.
+Import these from `"nsh-motion"`.
+
+Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`, `CaptionWord`, `CaptionPage`, `CaptionsProps`.
 
 | Export | Signature | Notes |
 |---|---|---|
 | `Composition` | `<Composition id width height fps durationInFrames component defaultProps? seed? background? motionBlur? />` | Registers one video inside `mount()`. `background` defaults to `"#000000"`; `"transparent"` keeps alpha. |
 | `Still` | `<Still id width height component />` | A one-frame composition at 30 fps. |
 | `Sequence` | `<Sequence from? durationInFrames? name? children />` | Mounts children only inside its frame range. `children` may be `(frame) => JSX`. |
-| `Loop` | `<Loop durationInFrames times? children />` | Plays children `times` passes; the local frame wraps. No `<Audio>` inside. |
+| `Loop` | `<Loop durationInFrames times? children />` | Plays children `times` passes; the local frame wraps. |
 | `Freeze` | `<Freeze frame children />` | Children see `frame` at every frame. |
 | `AbsoluteFill` | `<AbsoluteFill style? children />` | A layer covering the whole frame. |
 | `series` | `series(items: SeriesItem[]): JSX.Element[]` | Items `{ durationInFrames, offset?, component }` run end to end. Call it inline in JSX. |
@@ -294,7 +291,7 @@ Import these from `"nsh-motion"`. Types, which are not listed: `CompositionProps
 | `delayRender` | `(label?: string) => number` | Holds the frame until `continueRender(handle)`. Fails after 30 s. |
 | `continueRender` | `(handle: number) => void` | Releases one `delayRender` handle. |
 | `Audio` | `<Audio src from? trimStart? trimEnd? volume? />` | Registers a sound and renders nothing. `trimStart` and `trimEnd` are seconds; `volume` is 0 to 1. |
-| `Video` | `<Video src style? trimStart? trimEnd? playbackRate? volume? muted? resizeMode? />` | The frame of an imported video at the composition's time, with its sound. Sound needs `playbackRate={1}` and no `<Loop>`. |
+| `Video` | `<Video src style? trimStart? trimEnd? playbackRate? volume? muted? resizeMode? />` | The frame of an imported video at the composition's time, with its sound. At a `playbackRate` other than 1, or inside `<Loop>`, it throws unless `muted` is set. |
 | `Img` | `<Img src style? />` | An image. `src` is an imported file. |
 | `Easing` | `linear, quad, cubic, sin, exp, circle, bezier(x1, y1, x2, y2), in(e), out(e), inOut(e)` | Curves: functions from progress 0 to 1. |
 | `interpolate` | `(input, inputRange, outputRange, options?) => number` | Maps a value across ranges. Options: `easing`, `extrapolateLeft`, `extrapolateRight` (`extend`, `clamp`, `identity`). |
@@ -304,43 +301,44 @@ Import these from `"nsh-motion"`. Types, which are not listed: `CompositionProps
 | `random` | `(seed: string \| number) => number` | A repeatable value from 0 to 1 for a seed. |
 | `spring` | `({ frame, fps, config?, from?, to?, durationInFrames? }) => number` | Damped spring from 0 to 1. `config`: `mass` 1, `stiffness` 100, `damping` 10, `overshootClamping`. |
 | `stagger` | `(index: number, step?: number) => number` | `index * step`; `step` defaults to 1. |
+| `Captions` | `<Captions words maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? />` | Shows the caption pages at the bottom, the spoken word in `activeStyle`. Counts time from its `Sequence`. |
+| `captionPages` | `(words: CaptionWord[], options?: { maxWords?, maxGapMs? }) => CaptionPage[]` | Groups words into pages: 4 words and a 600 ms gap by default. |
+| `parseSrt` | `(text: string) => CaptionWord[]` | Reads SRT cues into words `{ text, startMs, endMs }`. |
+| `parseVtt` | `(text: string) => CaptionWord[]` | Reads WebVTT; the first line must be `WEBVTT`. Inline times are exact. |
 
 ## If you know Remotion
 
 | Topic | In nsh-motion |
 |---|---|
-| Frame | `useCurrentFrame()` returns an accessor. Read it as `frame()` in JSX. |
-| Sequences | `series()` and `transitionSeries()` are functions called inline, not tags. |
-| Elements | `View` and `Text` from `nsh` instead of `div` and `span`. Lowercase tags fail to bundle. |
-| Styles and units | A `style` object, and `class` for Tailwind classes. No CSS files. Numbers are points; a string is for percentages. |
-| Video and audio | `trimStart` and `trimEnd` are seconds. `<Audio>` renders nothing and registers a clip, with `from` in frames. |
-| Composition | Adds `background`, `motionBlur` and `seed`. Props come from `defaultProps` and `--props`. |
+| Frame and sequences | `useCurrentFrame()` returns an accessor, read as `frame()` in JSX. `series()` and `transitionSeries()` are inline functions, not tags. |
+| Elements and styles | `View` and `Text` from `nsh`, not `div` and `span`; lowercase tags fail to bundle. A `style` object and `class` for Tailwind; no CSS files. Numbers are points. |
+| Video and audio | `trimStart` and `trimEnd` are seconds. `<Audio>` renders nothing; its `from` is a frame. |
+| Props and config | `defaultProps` and `--props` supply props. `<Composition>` adds `background`, `motionBlur` and `seed`. |
 
-These do not exist in nsh-motion: `staticFile()`, `<Series>`, `<TransitionSeries>`, `<OffthreadVideo>`, `<Gif>`, `<Lottie>`, `getInputProps()`, `calculateMetadata`, `div`, `span` and `className`. Use an import, `defaultProps` with `--props`, `<Video>` or PNG frames. The player is `nsh-motion/player`.
+These do not exist in nsh-motion: `staticFile()`, `<Series>`, `<TransitionSeries>`, `<OffthreadVideo>`, `<Gif>`, `<Lottie>`, `getInputProps()`, `calculateMetadata`, `div`, `span` and `className`. The player is `nsh-motion/player`.
 
 ## Errors
 
 | Message (code) | Cause | Fix |
 |---|---|---|
-| `ERR_MOTION_COMPOSITION: the bundle registered no <Composition>` | Nothing is mounted. | Call `mount(() => <Composition ... />)`. |
-| `ERR_MOTION_COMPOSITION: two compositions registered the id` | Two `<Composition>` elements share an `id`. | Give each one its own id. |
-| `ERR_MOTION_COMPOSITION: no composition` | `--composition` names an id that is not registered. The message lists the ids. | Use a listed id. |
-| `ERR_MOTION_BUNDLE:` with `Unexpected token` or `lowercase tag` | A TSX syntax error, or an HTML tag such as `<div>`. The message shows the line. | Fix that line; use `View`, `Text` or `Img`. |
-| `ERR_MOTION_ENGINE: the app failed: Error:` | A component threw while a frame rendered, such as `Loop: durationInFrames must be a positive integer`. `compositions` does not run components; `still` and `render` do. | Fix the throw. |
-| `ERR_RENDER_IMAGE_DECODE:` with `http(s) images are not supported` | A remote image. | Download it and import it. |
-| `ERR_MOTION_INVALID:` with `is a URL` | A remote audio source. | Download it and use a local file. |
-| `ERR_MOTION_IO: reading audio` | The `<Audio src>` path is wrong. It is relative to the folder with `nsh.json`. | Fix the path. |
-| `ERR_MOTION_IO: finding` with `App.tsx` | A folder was passed, and it has no `App.tsx` or `nsh.json` entry. | Pass `my-video/video.tsx`. |
-| `ERR_MEDIA_IO: create` | The output folder does not exist. | `mkdir -p` the folder. |
-| `ERR_MOTION_INVALID: --props` | `--props` is not one JSON object. | Pass one JSON object in single quotes. |
-| `ERR_MEDIA_FFMPEG_NOT_FOUND` | ffmpeg is not on PATH. | Install ffmpeg or set `FFMPEG`. |
-| `ERR_MOTION_DELAY_RENDER` | A `delayRender` handle stayed open for 30 s. | Call `continueRender(handle)`. |
+| `ERR_MOTION_COMPOSITION: the bundle registered no <Composition>`, or `two compositions registered the id` | Nothing is mounted, or two `<Composition>` elements share an `id`. | Call `mount(() => <Composition ... />)` once, with a unique `id`. |
+| `ERR_MOTION_BUNDLE:` with `Unexpected token`, `Expected` or `names nothing in scope` | A TSX syntax error, a lowercase tag such as `<div>`, or a name without an import. The message shows the line. | Fix that line; use `View`, `Text` or `Img`. |
+| `ERR_MOTION_ENGINE: the app failed: Error:` | A component threw while a frame rendered: a `<Video>` at a `playbackRate` other than 1 or inside `<Loop>` without `muted`, or a bad `Loop` length. `compositions` does not run components; `still` and `render` do. | Fix the throw; set `muted` on the `<Video>`. |
+| `ERR_MEDIA_IO: create` (still), `ERR_MEDIA_FFMPEG_FAILED` (render) | The output folder does not exist. | Run `mkdir -p` on it first. |
+| `ERR_MEDIA_INVALID_CONFIG: GIF cannot play faster than 50 fps` | `--fps` above 50 for a GIF. | Use `--fps 50` or lower. |
+| `ERR_MEDIA_INVALID_CONFIG:` with `Ogg/Opus` | Opus audio with the native encoder. | Add `--encoder ffmpeg`. |
+| `ERR_MOTION_INVALID: a still is written as .png, .jpg or .jpeg` | `still -o` got another extension. | Use one of the three. |
+| `ERR_RENDER_IMAGE_DECODE` or `ERR_MOTION_INVALID` with a URL | An `http://` or `https://` image or audio source. | Download the file and import it. |
+| `ERR_MOTION_IO: reading audio`, `ERR_MOTION_IO: finding` with `App.tsx` | A wrong `<Audio src>` path (relative to the folder with `nsh.json`), or a folder passed without an entry. | Fix the path, or pass `my-video/video.tsx`. |
+| `ERR_MOTION_INVALID: --props` | `--props` is not one JSON object, or its `@file` is not. | Pass one JSON object. |
+| `ERR_MEDIA_FFMPEG_NOT_FOUND` | GIF, `inspect`, `<Video>` or Opus needs ffmpeg, and it is not on PATH. | Install ffmpeg or set `FFMPEG`. |
+
+A plain image path that cannot load is not an error: the render prints `warning: the image ... is not granted` and draws nothing.
 
 ## Layout and design
 
-- Keep content at least 96 points from every edge of a 1920 by 1080 frame (a padded `AbsoluteFill`). In a 1080 by 1920 frame, keep text 250 points from the top and bottom, where phone interface covers it.
+- Keep content at least 96 points from every edge of a 1920 by 1080 frame. In a 1080 by 1920 frame, keep text 250 points from the top and bottom, where phone interface covers it.
 - Body text at 1920 by 1080 is 36 points or more, captions at least 28, titles 96 or more. Hold text at least 2 seconds, plus about 0.3 seconds per word.
-- Enter with `spring()` (damping 16 to 20) or `Easing.out(Easing.cubic)`. Leave faster than you entered. Do not use linear motion for anything visible.
-- Move one thing at a time. A list can stagger, but do not start the title, the list and a chart in the same 10 frames.
-- Check every still for clipped text and boxes that are too small. Give long text a width and `numberOfLines`, or shorten it.
-- Use light text on a dark background, or the reverse, with a contrast of at least 4.5 to 1. Hold each scene at least 1.5 seconds; transitions take 12 to 20 frames.
+- Enter with `spring()` (damping 16 to 20) or `Easing.out(Easing.cubic)`, and leave faster than you entered. Do not use linear motion for anything visible. Move one thing at a time.
+- Check every still for clipped text and boxes that are too small. Give long text a width and `numberOfLines`, or shorten it. Hold each scene at least 1.5 seconds; transitions take 12 to 20 frames.
+- Emoji, Chinese and Arabic draw with the machine's fonts and print a warning. Import a font (`import Brand from "./fonts/Brand.ttf"`) for the same result on every machine.

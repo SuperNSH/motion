@@ -1140,7 +1140,7 @@ fn skill_out_writes_the_guide_and_refuses_to_overwrite_without_force() {
 }
 
 #[test]
-fn the_skill_api_table_names_exactly_the_value_exports_of_the_index() {
+fn the_skill_api_table_and_types_line_match_the_exports_of_the_index() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let index = std::fs::read_to_string(root.join("tsx/index.tsx")).unwrap();
     let guide = std::fs::read_to_string(root.join("skills/nsh-motion/SKILL.md")).unwrap();
@@ -1157,6 +1157,20 @@ fn the_skill_api_table_names_exactly_the_value_exports_of_the_index() {
         assert!(
             table.contains(name),
             "tsx/index.tsx exports the value `{name}`, which the skill's API table does not name"
+        );
+    }
+    let named = types_line(&guide);
+    assert!(!named.is_empty(), "the skill's API section has no `Types:` line");
+    for name in &named {
+        assert!(
+            types.contains(name),
+            "the skill's types line names `{name}`, which tsx/index.tsx does not export as a type"
+        );
+    }
+    for name in &types {
+        assert!(
+            named.contains(name),
+            "tsx/index.tsx exports the type `{name}`, which the skill's types line does not name"
         );
     }
 }
@@ -1176,21 +1190,31 @@ fn exports(source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
         } else if let Some(rest) = rest.strip_prefix("type ").filter(|rest| !rest.starts_with('{')) {
             types.insert(identifier(rest));
         } else if rest.starts_with('{') || rest.starts_with("type {") {
+            let is_type_block = rest.starts_with("type");
             let mut block = rest.to_owned();
             while !block.contains('}') {
                 block.push(' ');
-                block.push_str(lines.next().expect("the export block closes"));
+                block.push_str(lines.next().unwrap_or_else(|| panic!("an export block in tsx/index.tsx never closes")));
             }
-            let open = block.find('{').expect("the export block opens") + 1;
-            let close = block.find('}').expect("the export block closes");
-            let is_type_block = rest.starts_with("type");
+            let open = block.find('{').expect("an export block has a '{'") + 1;
+            let close = block.find('}').expect("an export block has a '}'");
             for entry in block[open..close].split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
-                match entry.strip_prefix("type ") {
-                    Some(name) => types.insert(name.trim().to_owned()),
-                    None if is_type_block => types.insert(entry.to_owned()),
-                    None => values.insert(entry.to_owned()),
+                let (is_type, name) = match entry.strip_prefix("type ") {
+                    Some(name) => (true, name),
+                    None => (is_type_block, entry),
                 };
+                assert!(
+                    !name.contains(" as "),
+                    "the skill test does not read the export alias `{entry}` in tsx/index.tsx"
+                );
+                if is_type {
+                    types.insert(name.to_owned());
+                } else {
+                    values.insert(name.to_owned());
+                }
             }
+        } else {
+            panic!("the skill test does not read this export in tsx/index.tsx: `{}`", line.trim());
         }
     }
     (values, types)
@@ -1198,12 +1222,25 @@ fn exports(source: &str) -> (BTreeSet<String>, BTreeSet<String>) {
 
 fn api_table(guide: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    let mut in_table = false;
+    let mut in_api = false;
     for line in guide.lines() {
         if line.starts_with("## ") {
-            in_table = line == "## API";
-        } else if in_table && line.starts_with("| `") {
+            in_api = line == "## API";
+        } else if in_api && line.starts_with("| `") {
             names.insert(identifier(line.trim_start_matches("| `")));
+        }
+    }
+    names
+}
+
+fn types_line(guide: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut in_api = false;
+    for line in guide.lines() {
+        if line.starts_with("## ") {
+            in_api = line == "## API";
+        } else if in_api && line.starts_with("Types: ") {
+            names.extend(line.split('`').skip(1).step_by(2).map(str::to_owned));
         }
     }
     names
