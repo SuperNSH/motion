@@ -41,6 +41,7 @@ use crate::{
     canvas::{self, SvgImage},
     fonts::{FontRegistry, FontSet},
     gpu::{Gpu, NO_ADAPTER, Picture, picture_size},
+    gpu_lane::GpuLane,
     hash::Fnv,
     images::{Asset, ImageStore, Key},
     text::{ParagraphSpec, SkiaTextLayout, align_fraction, paragraph_from_spec},
@@ -102,6 +103,7 @@ pub struct Painter {
     prev_list: Option<PrevDisplayList>,
     prefix_hits: usize,
     prefix_snapshots: usize,
+    lane: Option<GpuLane>,
 }
 
 impl Default for Painter {
@@ -134,7 +136,16 @@ impl Painter {
             prev_list: None,
             prefix_hits: 0,
             prefix_snapshots: 0,
+            lane: None,
         }
+    }
+
+    pub fn with_gpu() -> Result<Self, RenderError> {
+        Ok(Self { lane: Some(GpuLane::open()?), ..Self::new() })
+    }
+
+    pub fn is_gpu(&self) -> bool {
+        self.lane.is_some()
     }
 
     fn invalidate_prefix_cache(&mut self) {
@@ -235,17 +246,61 @@ impl Painter {
         self.paint_as(list, out, AlphaType::Premul)
     }
 
+    pub fn paint_blended(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        out: &mut [u8],
+    ) -> Result<(), RenderError> {
+        let Some(shared) = self.lane.as_ref().map(GpuLane::shared) else {
+            return Err(RenderError::GpuRenderer { message: "a CPU painter blends on the CPU".to_owned() });
+        };
+        let Some((first, _)) = parts.first() else {
+            return Ok(());
+        };
+        let (width, height) = frame_bytes(first, out)?;
+        let _queue = shared.lock_queue();
+        self.lane_mut().clear_accumulator((width, height))?;
+        for (list, weight) in parts {
+            let mut surface = self.draw_list(list, false)?;
+            let added = self.lane_mut().accumulate(&mut surface, *weight as f32 / total.max(1) as f32);
+            self.surface = Some(surface);
+            self.lane_mut().end_frame();
+            if !added {
+                self.invalidate_prefix_cache();
+                return Err(RenderError::Readback { width: width as u32, height: height as u32 });
+            }
+        }
+        if !self.lane_mut().read_accumulator(out) {
+            return Err(RenderError::Readback { width: width as u32, height: height as u32 });
+        }
+        Ok(())
+    }
+
+    fn lane_mut(&mut self) -> &mut GpuLane {
+        self.lane.as_mut().expect("a GPU painter's lane")
+    }
+
     fn paint_as(&mut self, list: &DisplayList, out: &mut [u8], alpha: AlphaType) -> Result<(), RenderError> {
+        let (width, height) = frame_bytes(list, out)?;
+        let _queue = self.lane.as_ref().map(|lane| lane.shared().lock_queue());
+        let mut surface = self.draw_list(list, alpha == AlphaType::Premul)?;
+        let info = ImageInfo::new((width, height), ColorType::RGBA8888, alpha, None);
+        let read = surface.read_pixels(&info, out, (width * 4) as usize, (0, 0));
+        self.surface = Some(surface);
+        if let Some(lane) = &mut self.lane {
+            lane.end_frame();
+        }
+        if !read {
+            self.invalidate_prefix_cache();
+            return Err(RenderError::Readback { width: width as u32, height: height as u32 });
+        }
+        Ok(())
+    }
+
+    fn draw_list(&mut self, list: &DisplayList, alpha_premul: bool) -> Result<Surface, RenderError> {
         let width = list.size().width.round().max(1.0) as i32;
         let height = list.size().height.round().max(1.0) as i32;
-        let bytes = u64::from(width as u32).checked_mul(u64::from(height as u32)).and_then(|px| px.checked_mul(4));
-        let expected = match bytes.and_then(|bytes| usize::try_from(bytes).ok()) {
-            Some(expected) => expected,
-            None => return Err(RenderError::FrameTooLarge { width: width as u32, height: height as u32 }),
-        };
-        if out.len() != expected {
-            return Err(RenderError::FrameSize { expected, actual: out.len() });
-        }
         let version = list.fonts();
         let registered = self.registry.version();
         if version > registered {
@@ -260,13 +315,15 @@ impl Painter {
             Some(surface) if self.surface_size == (width, height) => surface,
             _ => {
                 self.surface_size = (width, height);
-                raster_n32_premul((width, height))
-                    .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?
+                let made = match &mut self.lane {
+                    Some(lane) => lane.surface((width, height)),
+                    None => raster_n32_premul((width, height)),
+                };
+                made.ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?
             }
         };
         self.backdrops.clear();
 
-        let alpha_premul = alpha == AlphaType::Premul;
         let pixel_ratio_bits = list.pixel_ratio().to_bits();
         let background = list.background();
         let items = list.items();
@@ -347,13 +404,6 @@ impl Painter {
             self.prev_list = None;
             return Err(error);
         }
-        let info = ImageInfo::new((width, height), ColorType::RGBA8888, alpha, None);
-        let read = surface.read_pixels(&info, out, (width * 4) as usize, (0, 0));
-        self.surface = Some(surface);
-        if !read {
-            self.prev_list = None;
-            return Err(RenderError::Readback { width: width as u32, height: height as u32 });
-        }
         self.prefix_hits += hit_count_inc;
         if let Some((prefix_len, image, skipped)) = new_snapshot {
             let prefix_items = items[..prefix_len].to_vec();
@@ -384,7 +434,7 @@ impl Painter {
             font_version: version,
             items: items.to_vec(),
         });
-        Ok(())
+        Ok(surface)
     }
 
     fn draw_fill(&mut self, canvas: &Canvas, rect: SceneRect, radii: Option<scene::Radii>, fill: &Fill) {
@@ -759,10 +809,18 @@ impl Painter {
         let target = fitted(item, natural);
         // A pixel image drawn smaller than it is gets mipmaps, so that a fine pattern averages instead of aliasing.
         let minified = target.width < image.width() as f32 || target.height < image.height() as f32;
-        let (image, mipmap) = match (item.pixels.is_some() && minified).then(|| image.with_default_mipmaps()).flatten()
-        {
-            Some(mipped) => (mipped, MipmapMode::Linear),
-            None => (image, MipmapMode::None),
+        let (image, mipmap) = match (&item.pixels, &mut self.lane) {
+            (Some(pixels), Some(lane)) => match lane.texture(pixels, minified, || Some(image)) {
+                Some(texture) => (texture, if minified { MipmapMode::Linear } else { MipmapMode::None }),
+                None => {
+                    self.skipped += 1;
+                    return;
+                }
+            },
+            _ => match (item.pixels.is_some() && minified).then(|| image.with_default_mipmaps()).flatten() {
+                Some(mipped) => (mipped, MipmapMode::Linear),
+                None => (image, MipmapMode::None),
+            },
         };
         canvas.save();
         clip_rrect(canvas, item.rect, item.radii);
@@ -989,6 +1047,20 @@ fn shadow_mask_image(width: i32, height: i32, radii: scene::Radii, sigma: f32, p
         canvas.draw_rrect(rrect(rect, radii), &paint);
     }
     Some(surface.image_snapshot())
+}
+
+fn frame_bytes(list: &DisplayList, out: &[u8]) -> Result<(i32, i32), RenderError> {
+    let width = list.size().width.round().max(1.0) as i32;
+    let height = list.size().height.round().max(1.0) as i32;
+    let bytes = u64::from(width as u32).checked_mul(u64::from(height as u32)).and_then(|px| px.checked_mul(4));
+    let expected = match bytes.and_then(|bytes| usize::try_from(bytes).ok()) {
+        Some(expected) => expected,
+        None => return Err(RenderError::FrameTooLarge { width: width as u32, height: height as u32 }),
+    };
+    if out.len() != expected {
+        return Err(RenderError::FrameSize { expected, actual: out.len() });
+    }
+    Ok((width, height))
 }
 
 fn save_layer(canvas: &Canvas, paint: &SkPaint, bounds: Option<SkRect>) {
@@ -2144,5 +2216,137 @@ mod tests {
         px_painter.paint(&p2, &mut px_out).expect("p2");
         assert_eq!(px_painter.prefix_hits, 1);
         assert_eq!(px_out, paint_fresh(&p2, false));
+    }
+
+    fn gpu_painter() -> Option<Painter> {
+        match Painter::with_gpu() {
+            Ok(painter) => Some(painter),
+            Err(error) => {
+                if cfg!(target_os = "macos") {
+                    panic!("a Mac has a Metal device: {error}");
+                }
+                None
+            }
+        }
+    }
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let squared: f64 = a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum();
+        let mse = squared / a.len() as f64;
+        if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() }
+    }
+
+    fn ssim(a: &[u8], b: &[u8], width: usize, height: usize) -> f64 {
+        let luma = |p: &[u8]| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+        let (c1, c2) = ((0.01f64 * 255.0).powi(2), (0.03f64 * 255.0).powi(2));
+        let mut total = 0.0;
+        let mut windows = 0.0;
+        for wy in (0..height.saturating_sub(7)).step_by(8) {
+            for wx in (0..width.saturating_sub(7)).step_by(8) {
+                let mut xs = [0.0; 64];
+                let mut ys = [0.0; 64];
+                for i in 0..64 {
+                    let at = ((wy + i / 8) * width + wx + i % 8) * 4;
+                    xs[i] = luma(&a[at..at + 4]);
+                    ys[i] = luma(&b[at..at + 4]);
+                }
+                let (mx, my) = (xs.iter().sum::<f64>() / 64.0, ys.iter().sum::<f64>() / 64.0);
+                let (mut vx, mut vy, mut cov) = (0.0, 0.0, 0.0);
+                for i in 0..64 {
+                    vx += (xs[i] - mx).powi(2) / 63.0;
+                    vy += (ys[i] - my).powi(2) / 63.0;
+                    cov += (xs[i] - mx) * (ys[i] - my) / 63.0;
+                }
+                total += ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2));
+                windows += 1.0;
+            }
+        }
+        total / windows
+    }
+
+    fn filtered_scene(frame: u32) -> DisplayList {
+        let mut list = DisplayList::new(SceneSize::new(160.0, 120.0), 1.0, Rgba::new(12, 16, 24, 255));
+        list.push(DisplayItem::BoxShadow(Shadow {
+            rect: SceneRect::new(20.0, 20.0, 60.0, 40.0),
+            radii: Radii::uniform(10.0),
+            offset_x: 4.0,
+            offset_y: 6.0,
+            blur: 24.0,
+            spread: 2.0,
+            color: Rgba::new(0, 0, 0, 160),
+            inset: false,
+        }));
+        list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 6.0 }] });
+        list.push(DisplayItem::FillRRect {
+            rect: SceneRect::new(20.0 + frame as f32 * 6.0, 20.0, 60.0, 40.0),
+            radii: Radii::uniform(10.0),
+            paint: Fill::solid(Rgba::new(240, 120, 40, 255)),
+        });
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::Css(nsh_core::BlendMode::Normal) });
+        list.push(DisplayItem::FillRect {
+            rect: SceneRect::new(90.0, 60.0, 50.0, 40.0),
+            paint: Fill::solid(Rgba::new(255, 255, 255, 90)),
+        });
+        list.push(DisplayItem::BackdropFilter { filters: vec![LayerFilter::Blur { sigma: 4.0 }], alpha: 1.0 });
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Restore);
+        list
+    }
+
+    #[test]
+    fn the_gpu_painter_matches_the_cpu_painter_within_psnr_and_ssim() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let engine = SkiaTextEngine::new();
+        let mut out = vec![0u8; 160 * 120 * 4];
+        for frame in 0..3 {
+            for list in [animated_scene(&engine, frame, Rgba::BLACK), filtered_scene(frame)] {
+                gpu.paint(&list, &mut out).expect("a GPU paint");
+                let cpu = paint_fresh(&list, false);
+                let (db, similar) = (psnr(&out, &cpu), ssim(&out, &cpu, 160, 120));
+                assert!(db >= 40.0 && similar >= 0.995, "frame {frame}: {db:.2} dB, SSIM {similar:.5}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gpu_painter_with_its_prefix_cache_paints_the_bytes_a_fresh_one_does() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let engine = SkiaTextEngine::new();
+        let mut out = vec![0u8; 160 * 120 * 4];
+        let mut fresh = vec![0u8; 160 * 120 * 4];
+        for frame in 0..5 {
+            let list = animated_scene(&engine, frame, Rgba::new(10, 12, 16, 255));
+            gpu.paint(&list, &mut out).expect("a GPU paint");
+            gpu_painter().expect("a second GPU painter").paint(&list, &mut fresh).expect("a fresh GPU paint");
+            assert_eq!(out, fresh, "frame {frame}");
+        }
+        assert_eq!(gpu.prefix_hits, 3);
+    }
+
+    #[test]
+    fn a_gpu_blend_of_one_sub_frame_is_that_frame() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let list = filtered_scene(1);
+        let mut painted = vec![0u8; 160 * 120 * 4];
+        let mut blended = vec![0u8; 160 * 120 * 4];
+        gpu.paint(&list, &mut painted).expect("a GPU paint");
+        gpu.paint_blended(&[(list, 4)], 4, &mut blended).expect("a GPU blend");
+        let worst = painted.iter().zip(&blended).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 1, "the blend differs by up to {worst}");
+    }
+
+    #[test]
+    fn a_cpu_painter_does_not_blend() {
+        let list = filtered_scene(0);
+        let mut out = vec![0u8; 160 * 120 * 4];
+        let error = Painter::new().paint_blended(&[(list, 1)], 1, &mut out).expect_err("a CPU painter refuses");
+        assert_eq!(error.code(), crate::code::GPU_RENDERER);
     }
 }

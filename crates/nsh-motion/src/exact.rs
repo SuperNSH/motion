@@ -30,7 +30,7 @@ use crate::{
     assets::AssetResolver,
     bundle::{Bundle, CompileOptions, Extensions, compile_with},
     driver::{CompositionMeta, StudioInfo},
-    render::{self, FramePainter, StepSetup, Stepped, Stepper},
+    render::{self, FramePainter, Renderer, StepSetup, Stepped, Stepper},
     watch::snapshot,
 };
 
@@ -122,6 +122,7 @@ pub struct ExactOptions {
     pub scale: f32,
     /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
     pub extensions: Extensions,
+    pub renderer: Renderer,
 }
 
 impl ExactOptions {
@@ -134,6 +135,7 @@ impl ExactOptions {
             port: 0,
             scale: 0.5,
             extensions: Extensions::default(),
+            renderer: Renderer::Auto,
         }
     }
 }
@@ -183,6 +185,7 @@ impl Server {
             audio_serial: AtomicU64::new(0),
             gpu: nsh_render::Gpu::lazy(),
             views: nsh_render::ViewsDevice::lazy(),
+            renderer: options.renderer,
             stage_serial: AtomicU64::new(0),
             audio_path: audio_dir.path().to_path_buf(),
             subscribers: Mutex::new(Vec::new()),
@@ -292,6 +295,7 @@ struct Shared {
     gpu: Arc<nsh_render::Gpu>,
     /// The device the GPU views draw on: one per server, shared by the engines it restarts.
     views: Arc<nsh_render::ViewsDevice>,
+    renderer: Renderer,
     stage_serial: AtomicU64,
     /// Where audio files are written; the directory belongs to the server.
     audio_path: PathBuf,
@@ -1627,6 +1631,7 @@ fn stage_for(
         requests: queue,
         gpu: shared.gpu.clone(),
         views: shared.views.clone(),
+        renderer: shared.renderer,
         decoders: decoders.clone(),
     };
     let handle = thread::Builder::new()
@@ -1821,6 +1826,7 @@ struct StageJob {
     requests: Receiver<Request>,
     gpu: Arc<nsh_render::Gpu>,
     views: Arc<nsh_render::ViewsDevice>,
+    renderer: Renderer,
     decoders: DecoderGroup,
 }
 
@@ -1913,7 +1919,13 @@ impl Engine {
             },
             move || stop.is_cancelled() || retired.is_cancelled(),
         )?;
-        let painter = FramePainter::new(&stepper.assets(), stepper.fonts(), worker.gpu.clone(), worker.images.clone());
+        let painter = FramePainter::new(
+            &stepper.assets(),
+            stepper.fonts(),
+            worker.gpu.clone(),
+            worker.images.clone(),
+            worker.renderer,
+        );
         Ok(Self {
             scale_bits: scale.to_bits(),
             stepper,
@@ -1977,6 +1989,7 @@ struct Worker {
     requests: Option<Receiver<Request>>,
     gpu: Arc<nsh_render::Gpu>,
     views: Arc<nsh_render::ViewsDevice>,
+    renderer: Renderer,
     /// The decoded images and SVGs, shared by every engine this stage starts.
     images: nsh_render::ImageStore,
     decoders: DecoderGroup,
@@ -2006,6 +2019,7 @@ impl Worker {
             requests: Some(job.requests),
             gpu: job.gpu,
             views: job.views,
+            renderer: job.renderer,
             images: nsh_render::ImageStore::default(),
             decoders: job.decoders,
             assets: None,
@@ -2128,7 +2142,13 @@ impl Worker {
         let painter = match &mut self.cached_painter {
             Some((fonts, painter)) if Arc::ptr_eq(fonts, &cached.fonts) => painter,
             slot => {
-                let painter = FramePainter::new(&assets, cached.fonts.clone(), self.gpu.clone(), self.images.clone());
+                let painter = FramePainter::new(
+                    &assets,
+                    cached.fonts.clone(),
+                    self.gpu.clone(),
+                    self.images.clone(),
+                    self.renderer,
+                );
                 &mut slot.insert((cached.fonts.clone(), painter)).1
             }
         };
@@ -2861,6 +2881,7 @@ mod tests {
             requests: rx,
             gpu: nsh_render::Gpu::lazy(),
             views: nsh_render::ViewsDevice::lazy(),
+            renderer: Renderer::Auto,
             decoders: DecoderGroup::default(),
         };
         let mut worker = Worker::new(job);

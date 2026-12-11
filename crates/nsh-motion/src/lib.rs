@@ -36,6 +36,6 @@ pub use error::Error;
 pub use init::{Scaffold, scaffold};
 pub use render::{
     AudioSummary, Cancel, Crop, Encoding, FrameBound, FrameRange, FrameSpan, FramesJob, FramesSummary, ImageFormat,
-    Progress, RenderJob, RenderSummary, Segments, StillJob, StillSummary, compositions, compositions_with,
+    Progress, RenderJob, RenderSummary, Renderer, Segments, StillJob, StillSummary, compositions, compositions_with,
     partial_path, render, render_audio, render_frames, render_still, scale_to,
 };

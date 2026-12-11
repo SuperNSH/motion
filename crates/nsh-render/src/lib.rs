@@ -6,6 +6,7 @@ mod error;
 mod fonts;
 mod gpu;
 mod gpu_context;
+mod gpu_lane;
 mod gpu_view;
 mod hash;
 mod images;

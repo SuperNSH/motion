@@ -260,8 +260,6 @@ fn open_views_device() -> Result<Device, String> {
     Ok(Device { device, queue, uncaptured })
 }
 
-/// Opens a views device on nsh-gpu's wgpu, trying the platform's backends in the shader device's order; a software
-/// adapter only from the last entry.
 fn open_device_v29(
     request: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
 ) -> Result<(wgpu::Device, wgpu::Queue), String> {
