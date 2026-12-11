@@ -50,6 +50,13 @@ impl FontRegistry {
         self.system_fonts
     }
 
+    pub fn draws(&self, c: char) -> bool {
+        is_ignorable(c)
+            || self.system_fonts
+            || self.lock().iter().any(|font| font.typeface.unichar_to_glyph(c as Unichar) != 0)
+            || bundled_faces().iter().any(|face| face.unichar_to_glyph(c as Unichar) != 0)
+    }
+
     /// How many fonts are registered: the version a display list is built with.
     pub fn version(&self) -> u32 {
         self.lock().len() as u32

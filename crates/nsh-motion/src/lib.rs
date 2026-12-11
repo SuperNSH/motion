@@ -16,6 +16,7 @@ pub mod init;
 mod kit;
 pub mod preview;
 pub mod render;
+pub mod review;
 mod runner;
 mod skill;
 mod video;

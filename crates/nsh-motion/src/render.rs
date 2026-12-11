@@ -39,7 +39,7 @@ use crate::{
 
 /// The largest accepted painter count; beyond this the queue and buffer
 /// allocations dwarf anything a render can use.
-const MAX_CONCURRENCY: usize = 256;
+pub(crate) const MAX_CONCURRENCY: usize = 256;
 
 /// The engine error a painter sees when no paint worker is left to take tasks.
 const PAINTERS_STOPPED: &str = "the paint workers stopped";
