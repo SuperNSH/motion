@@ -18,7 +18,7 @@ use std::{
 use tempfile::TempPath;
 
 use crate::{
-    Backend, Fps, Frame, FrameSize, MediaError,
+    Backend, Fps, Frame, FrameLayout, FrameSize, MediaError,
     util::{env_binary, stderr_tail},
 };
 
@@ -479,6 +479,7 @@ pub struct EncoderConfig {
     /// Output pixel format. `None` uses ProRes 4444's YUVA, HEVC with alpha's AYUV, and opaque YUV 4:2:0 for the others;
     /// set `Yuva420p` to carry alpha in VP9. The native encoder accepts only the codec default.
     pub pix_fmt: Option<PixelFormat>,
+    pub input: FrameLayout,
     pub audio: Vec<AudioInput>,
     pub loudness: Option<f64>,
     /// Which encoder writes the video. `Auto` uses ffmpeg when it is installed.
@@ -507,6 +508,7 @@ impl EncoderConfig {
             bitrate: None,
             hardware: Hardware::default(),
             pix_fmt: None,
+            input: FrameLayout::Rgba,
             audio: Vec::new(),
             loudness: None,
             backend: Backend::Auto,
@@ -598,6 +600,25 @@ impl EncoderConfig {
                 "{} cannot be encoded as {format}; leave --pixel-format unset or pick one the codec takes",
                 self.codec
             )));
+        }
+        if self.input == FrameLayout::Nv12 {
+            if !matches!(self.codec, Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Av1) {
+                return Err(MediaError::invalid_config(format!(
+                    "NV12 frames are for H.264, HEVC, VP9 and AV1, not {}",
+                    self.codec
+                )));
+            }
+            if self.resolved_pix_fmt() != PixelFormat::Yuv420p {
+                return Err(MediaError::invalid_config(
+                    "NV12 frames are 8-bit 4:2:0, so the pixel format must be yuv420p",
+                ));
+            }
+            if !(self.size.width.is_multiple_of(2) && self.size.height.is_multiple_of(2)) {
+                return Err(MediaError::invalid_config(format!(
+                    "NV12 frames need an even width and height, got {}",
+                    self.size
+                )));
+            }
         }
         if let Some(preset) = self.preset
             && !matches!(self.codec, Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Av1)
@@ -787,7 +808,7 @@ impl EncoderConfig {
             flag(&mut args, name);
         }
         pair(&mut args, "-f", "rawvideo");
-        pair(&mut args, "-pix_fmt", "rgba");
+        pair(&mut args, "-pix_fmt", self.input.as_str());
         pair(&mut args, "-s", self.size.to_string());
         pair(&mut args, "-r", self.fps.as_arg());
         pair(&mut args, "-i", "pipe:0");
@@ -806,7 +827,7 @@ impl EncoderConfig {
                 pair(&mut args, "-pix_fmt", pix_fmt.as_str());
             }
             _ => {
-                pair(&mut args, "-vf", video_filter(self.codec, pix_fmt));
+                pair(&mut args, "-vf", video_filter(self.codec, pix_fmt, self.input));
                 self.push_codec_args(&mut args, hardware);
                 pair(&mut args, "-pix_fmt", pix_fmt.as_str());
                 pair(&mut args, "-colorspace", "bt709");
@@ -816,6 +837,36 @@ impl EncoderConfig {
             }
         }
 
+        if let Some(filter) = filter {
+            filter.push(&mut args);
+            pair(&mut args, "-map", "0:v:0");
+            pair(&mut args, "-map", "[aout]");
+            pair(&mut args, "-c:a", container.audio_codec());
+            pair(
+                &mut args,
+                "-b:a",
+                self.audio_bitrate.map_or_else(|| container.audio_bitrate().to_owned(), |rate| rate.to_string()),
+            );
+            pair(&mut args, "-t", seconds(self.duration_s()));
+        }
+        if container.supports_faststart() {
+            pair(&mut args, "-movflags", "+faststart");
+        }
+        args.push(self.output.as_os_str().to_owned());
+        Ok(args)
+    }
+
+    fn join_arguments(&self, list: &Path, filter: Option<&AudioFilter>) -> Result<Vec<OsString>, MediaError> {
+        let container = self.container()?;
+        let mut args = Vec::new();
+        for name in ["-hide_banner", "-loglevel", "error", "-y"] {
+            flag(&mut args, name);
+        }
+        pair(&mut args, "-f", "concat");
+        pair(&mut args, "-safe", "0");
+        pair(&mut args, "-i", list.as_os_str().to_owned());
+        push_audio_inputs(&mut args, &self.audio);
+        pair(&mut args, "-c:v", "copy");
         if let Some(filter) = filter {
             filter.push(&mut args);
             pair(&mut args, "-map", "0:v:0");
@@ -1232,6 +1283,13 @@ impl FfmpegEncoder {
         if frame.size() != self.config.size {
             return Err(MediaError::invalid_frame(format!("frame is {}, expected {}", frame.size(), self.config.size)));
         }
+        if frame.layout() != self.config.input {
+            return Err(MediaError::invalid_frame(format!(
+                "frame is {} and the encoder takes {}",
+                frame.layout().as_str(),
+                self.config.input.as_str()
+            )));
+        }
         let Some(stdin) = self.stdin.as_mut() else {
             return Err(MediaError::Writer("the encoder is already finishing".into()));
         };
@@ -1347,9 +1405,52 @@ fn gif_palette_graph(size: FrameSize, frames: u64) -> &'static str {
     if buffered <= GIF_BUFFER_LIMIT_BYTES { GIF_SHARED_PALETTE } else { GIF_PALETTE_PER_FRAME }
 }
 
+pub fn join_segments(config: &EncoderConfig, segments: &[PathBuf], list: &Path) -> Result<(), MediaError> {
+    config.validate()?;
+    let mut text = String::new();
+    for segment in segments {
+        let quoted = segment.to_string_lossy().replace('\'', "'\\''");
+        text.push_str(&format!("file '{quoted}'\n"));
+    }
+    std::fs::write(list, text).map_err(|error| MediaError::io(format!("writing {}", list.display()), error))?;
+    let measured = match config.loudness {
+        Some(target) if !config.audio.is_empty() => Some(measure_loudness(&config.audio, config.duration_s(), target)?),
+        _ => None,
+    };
+    let filter = config.filtergraph(measured)?.map(AudioFilter::new).transpose()?;
+    let args = config.join_arguments(list, filter.as_ref())?;
+    let binary = ffmpeg_binary();
+    let output = Command::new(&binary)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                MediaError::ffmpeg_not_found(&binary)
+            } else {
+                MediaError::io(format!("spawn {binary}"), error)
+            }
+        })?;
+    if !output.status.success() {
+        return Err(MediaError::FfmpegFailed {
+            status: output.status.to_string(),
+            stderr_tail: stderr_tail(&String::from_utf8_lossy(&output.stderr)),
+        });
+    }
+    Ok(())
+}
+
 /// The filter chain from straight RGBA to the encoder's YUV. HEVC with alpha premultiplies first, as Apple's alpha
 /// layer holds premultiplied colour.
-fn video_filter(codec: Codec, pix_fmt: PixelFormat) -> String {
+fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout) -> String {
+    if input == FrameLayout::Nv12 {
+        return format!(
+            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,format={}",
+            pix_fmt.as_str()
+        );
+    }
     let chain = format!(
         "scale=out_color_matrix=bt709:out_range=tv,format={},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
         pix_fmt.as_str()
@@ -2696,5 +2797,186 @@ mod tests {
         assert_eq!(Container::from_path("a.mp3").unwrap(), Container::Mp3);
         assert_eq!(Container::from_path("a.m4a").unwrap(), Container::M4a);
         assert!(Container::Wav.is_audio_only() && !Container::Mp4.is_audio_only());
+    }
+}
+
+#[cfg(test)]
+mod nv12_and_segment_tests {
+    use std::path::Path;
+
+    use super::{AudioFilter, audio_graph};
+    use crate::{
+        AudioInput, Backend, Codec, EncoderConfig, FfmpegEncoder, Fps, Frame, FrameLayout, FrameSize, Hardware,
+        PixelFormat, ffmpeg_binary, nv12_from_straight,
+    };
+
+    fn h264(output: &str) -> EncoderConfig {
+        let mut config = EncoderConfig::new(output, FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::H264);
+        config.hardware = Hardware::Software;
+        config
+    }
+
+    fn strings(args: Vec<std::ffi::OsString>) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    }
+
+    fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+        args.windows(2).any(|pair| pair[0] == flag && pair[1] == value)
+    }
+
+    fn ffmpeg_has(name: &str) -> bool {
+        std::process::Command::new(ffmpeg_binary())
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).split_whitespace().any(|word| word == name))
+    }
+
+    fn fixture(size: FrameSize, shift: usize) -> Frame {
+        let (width, height) = (size.width as usize, size.height as usize);
+        let mut data = Vec::with_capacity(size.rgba_len());
+        for y in 0..height {
+            for x in 0..width {
+                let grey = ((x + shift * 3) * 255 / (width - 1)) as u8;
+                let ink = (8..40).contains(&y) && (6..58).contains(&x) && (x / 3 + y / 4 + shift) % 5 != 0;
+                let value = if ink { 16 } else { grey };
+                data.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+        Frame::new(size, data).expect("a fixture frame")
+    }
+
+    fn colour_fixture(size: FrameSize, shift: usize) -> Frame {
+        let (width, height) = (size.width as usize, size.height as usize);
+        let mut data = Vec::with_capacity(size.rgba_len());
+        for y in 0..height {
+            for x in 0..width {
+                let red = (x * 255 / (width - 1)) as u8;
+                let green = (y * 255 / (height - 1)) as u8;
+                let blue = ((x + shift * 3) * 255 / (width - 1) + 128) as u8;
+                let ink = (8..40).contains(&y) && (6..58).contains(&x) && (x / 3 + y / 4 + shift) % 5 != 0;
+                let (red, green, blue) = if ink { (235, 235, 235) } else { (red, green, blue) };
+                data.extend_from_slice(&[red, green, blue, 255]);
+            }
+        }
+        Frame::new(size, data).expect("a fixture frame")
+    }
+
+    fn worst_nv12_difference(size: FrameSize, fixture_frame: fn(FrameSize, usize) -> Frame) -> i32 {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (width, height) = (size.width as usize, size.height as usize);
+        let rgba: Vec<Frame> = (0..3).map(|shift| fixture_frame(size, shift)).collect();
+        let planar: Vec<Frame> = rgba
+            .iter()
+            .map(|frame| {
+                let mut data = vec![0; size.pixel_count() * 3 / 2];
+                nv12_from_straight(frame.data(), width, height, &mut data).expect("a conversion");
+                Frame::nv12(size, data).expect("an NV12 frame")
+            })
+            .collect();
+        let mut straight = EncoderConfig::new(dir.path().join("rgba.mp4"), size, Fps::new(30, 1), 3, Codec::H264);
+        straight.hardware = Hardware::Software;
+        straight.backend = Backend::Ffmpeg;
+        straight.crf = Some(0);
+        let mut nv12 = EncoderConfig::new(dir.path().join("nv12.mp4"), size, Fps::new(30, 1), 3, Codec::H264);
+        nv12.hardware = Hardware::Software;
+        nv12.backend = Backend::Ffmpeg;
+        nv12.crf = Some(0);
+        nv12.input = FrameLayout::Nv12;
+        let (straight_path, nv12_path) = (straight.output.clone(), nv12.output.clone());
+        encode(straight, &rgba);
+        encode(nv12, &planar);
+        let (from_rgba, from_nv12) = (decode(&straight_path), decode(&nv12_path));
+        assert_eq!(from_rgba.len(), from_nv12.len());
+        from_rgba.iter().zip(&from_nv12).map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs()).max().unwrap_or(0)
+    }
+
+    fn encode(config: EncoderConfig, frames: &[Frame]) {
+        let mut encoder = FfmpegEncoder::spawn(config).expect("ffmpeg starts");
+        for frame in frames {
+            encoder.write_frame(frame).expect("a frame is written");
+        }
+        encoder.finish().expect("the encode finishes");
+    }
+
+    fn decode(path: &Path) -> Vec<u8> {
+        let output = std::process::Command::new(ffmpeg_binary())
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .output()
+            .expect("ffmpeg runs");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    }
+
+    #[test]
+    fn nv12_input_is_declared_to_ffmpeg_and_only_tagged() {
+        let mut planar = h264("out.mp4");
+        planar.input = FrameLayout::Nv12;
+        let args = strings(planar.arguments().expect("arguments"));
+        assert!(has_pair(&args, "-pix_fmt", "nv12"));
+        let filter = args.iter().skip_while(|arg| arg.as_str() != "-vf").nth(1).cloned().unwrap_or_default();
+        assert_eq!(filter, "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,format=yuv420p");
+        assert!(has_pair(&args, "-colorspace", "bt709"));
+        assert!(has_pair(&args, "-color_range", "tv"));
+    }
+
+    #[test]
+    fn nv12_frames_need_a_4_2_0_software_codec_and_even_sizes() {
+        let mut prores = EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::ProRes422);
+        prores.input = FrameLayout::Nv12;
+        assert!(prores.validate().is_err());
+        let mut ten_bit = h264("out.mp4");
+        ten_bit.input = FrameLayout::Nv12;
+        ten_bit.pix_fmt = Some(PixelFormat::Yuv420p10le);
+        assert!(ten_bit.validate().is_err());
+        let mut odd = h264("out.mp4");
+        odd.input = FrameLayout::Nv12;
+        odd.size = FrameSize::new(321, 240);
+        assert!(odd.validate().is_err());
+        let mut plain = h264("out.mp4");
+        plain.input = FrameLayout::Nv12;
+        assert!(plain.validate().is_ok());
+    }
+
+    #[test]
+    fn a_segment_join_copies_the_video_and_muxes_the_sound_once() {
+        let mut joined = h264("out.mp4");
+        joined.audio = vec![AudioInput::new("a.wav")];
+        let graph = joined.filtergraph(None).expect("a graph").expect("audio is mixed");
+        let filter = AudioFilter::new(graph).expect("a filter");
+        let args = strings(joined.join_arguments(Path::new("segments.txt"), Some(&filter)).expect("arguments"));
+        assert!(has_pair(&args, "-f", "concat"));
+        assert!(has_pair(&args, "-i", "segments.txt"));
+        assert!(has_pair(&args, "-c:v", "copy"));
+        assert!(has_pair(&args, "-map", "[aout]"));
+        assert!(has_pair(&args, "-t", "1.000000"));
+        assert_eq!(args.iter().filter(|arg| arg.as_str() == "-c:v").count(), 1);
+        assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
+        assert!(audio_graph(&joined.audio, 1, None).contains("[1:a]"));
+    }
+
+    #[test]
+    fn nv12_frames_decode_within_two_levels_of_the_rgba_path() {
+        if !ffmpeg_has("libx264") {
+            eprintln!("skipping: this ffmpeg has no libx264");
+            return;
+        }
+        let worst = worst_nv12_difference(FrameSize::new(64, 48), fixture);
+        assert!(worst <= 2, "the NV12 path is {worst} levels from the RGBA path on grey");
+    }
+
+    #[test]
+    fn nv12_frames_of_a_colour_gradient_stay_within_the_measured_tolerance() {
+        if !ffmpeg_has("libx264") {
+            eprintln!("skipping: this ffmpeg has no libx264");
+            return;
+        }
+        let worst = worst_nv12_difference(FrameSize::new(64, 48), colour_fixture);
+        assert!(
+            worst <= 16,
+            "the NV12 path is {worst} levels from the RGBA path on a colour gradient; the 2x2 chroma average \
+             differs from swscale's chroma filter at colour edges, and this fixture measures 13"
+        );
     }
 }

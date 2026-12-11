@@ -22,7 +22,7 @@
                           ▼
                  nsh_media::OrderedWriter
                           ▼
-                        ffmpeg ── rawvideo RGBA → H.264/HEVC/HEVC with alpha/ProRes/VP9 + AAC/Opus
+                        ffmpeg ── rawvideo RGBA or NV12 → H.264/HEVC/HEVC with alpha/ProRes/VP9 + AAC/Opus
                         AVFoundation (macOS) ── BGRA buffers → H.264/HEVC/HEVC with alpha (.mov)/ProRes + AAC
                         Media Foundation (Windows) ── NV12 buffers → H.264/HEVC + AAC, MP4
                         GStreamer (Linux) ── NV12 on stdin → gst-launch-1.0 → H.264/HEVC/VP9 + AAC/Opus
@@ -33,14 +33,15 @@
 | thread | owns | notes |
 |---|---|---|
 | engine (`nsh-motion-engine`) | `LocalEngine`, `nsh_scene::Scene`, `SkiaTextEngine`, a preload-only `Painter` | Steps frames **in order from 0**, applies batches, ticks the scene at `k / fps`, builds the display list and sends it to the paint queue. Image decodes are checked here before painting. |
-| painters (`nsh-motion-paint-N`) | one `nsh_render::Painter` each, and one blend accumulator | Dequeue lists, paint straight RGBA into a fresh buffer (or average a frame's sub-frame lists), hand it to the sink. A `Painter` owns Skia objects and is created inside the thread. |
+| painters (`nsh-motion-paint-N`) | one `nsh_render::Painter` each, and one blend accumulator | Dequeue lists from the queue every segment shares, paint into a pooled buffer (straight RGBA, or NV12 for opaque 4:2:0 video), or average a frame's sub-frame lists, and hand it to the sink. A repeated display list reuses the last 64 painted frames (up to 512 MB). A `Painter` owns Skia objects and is created inside the thread. |
 | pump (`nsh-motion-pump`) | `OrderedWriter` | Writes frames to the encoder (ffmpeg, or the platform's native encoder) strictly by output index. A frame whose display-list hash equals the previous painted frame's is not repainted: the pump repeats the previous pixels. |
 | writer (`nsh-media-writer`) | ffmpeg's stdin, or the native encoder | Owned by `OrderedWriter`; drains ffmpeg's stderr on its own thread. The native encoder runs on this thread too and interleaves audio with video. Media Foundation starts COM and Media Foundation on this thread, with the first frame. |
 | caller | the progress callback | Receives an event per stepped frame and per written frame. |
 
 All handoffs are bounded channels, so a slow encoder back-pressures the painters and the engine
-instead of buffering a whole video in memory. `--concurrency` only changes how many painters
-exist; it never changes the frame content.
+instead of buffering a whole video in memory. With `--segments` the segments share the painter queue,
+the engine routes each frame to the encoder that owns it, and at most N encoders run at once.
+`--concurrency` only changes how many painters exist; it never changes the frame content.
 
 ## Why one engine and N painters
 

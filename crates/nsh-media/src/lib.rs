@@ -28,7 +28,6 @@ mod util;
 #[cfg(target_os = "windows")]
 mod windows;
 mod writer;
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod yuv;
 
 #[cfg(target_os = "macos")]
@@ -38,9 +37,9 @@ pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
 pub use error::{MediaError, code};
 pub use ffmpeg::{
     AudioInput, Codec, Container, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Hardware, PixelFormat,
-    Preset, Tune, encode_audio, encode_webp, ffmpeg_binary, resolve_hardware,
+    Preset, Tune, encode_audio, encode_webp, ffmpeg_binary, join_segments, resolve_hardware,
 };
-pub use frame::Frame;
+pub use frame::{BufferPool, Frame, FrameLayout};
 #[cfg(target_os = "linux")]
 pub use gstreamer::GStreamerEncoder;
 pub use pcm::{MAX_DECODE_SECONDS, Pcm, decode_mono};
@@ -50,3 +49,4 @@ pub use time::{Fps, FrameSize};
 #[cfg(target_os = "windows")]
 pub use windows::WindowsEncoder;
 pub use writer::{FrameSender, OrderedWriter, WRITER_STOPPED};
+pub use yuv::{nv12_from_premultiplied, nv12_from_straight};

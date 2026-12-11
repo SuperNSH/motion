@@ -13,7 +13,7 @@ use crate::remote::{self, RemoteAccess};
 use crate::render::draft_scale;
 use crate::{
     Cancel, Crop, Driver, Encoding, Error, Extensions, FrameSpan, FramesJob, ImageFormat, MotionBlur, Progress,
-    RenderJob, StillJob,
+    RenderJob, Segments, StillJob,
     batch::{self, BatchJob},
     bundle::{CompileOptions, compile_with},
     compositions_with, doctor,
@@ -219,6 +219,13 @@ struct RenderArgs {
     /// Writes no sound, even when the composition has audio.
     #[arg(long)]
     muted: bool,
+    #[arg(
+        long,
+        value_name = "N|auto",
+        value_parser = parse_segments,
+        help = "Encodes N segments at once, each by its own ffmpeg, then joins them with a stream copy: 1 is off; auto cuts segments of at least two seconds, at most 128, and runs --concurrency at a time. Software H.264, HEVC, VP9 and AV1 only"
+    )]
+    segments: Option<Segments>,
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
@@ -1114,6 +1121,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     job.encoding = encoding;
+    job.segments = args.segments.unwrap_or_default();
     system_fonts_note(args.system_fonts);
     if audio_only {
         let summary = render_audio(&job)?;
@@ -1958,6 +1966,7 @@ fn video_only_flag(args: &RenderArgs) -> Option<&'static str> {
         (args.frames.is_some(), "--frames"),
         (args.motion_blur.is_some(), "--motion-blur"),
         (args.frame_hashes.is_some(), "--frame-hashes"),
+        (args.segments.is_some(), "--segments"),
     ]
     .into_iter()
     .find_map(|(given, flag)| given.then_some(flag))
@@ -1975,6 +1984,17 @@ fn encoding_of(args: &RenderArgs) -> Result<Encoding, Error> {
         draft: args.draft,
         muted: args.muted,
     })
+}
+
+fn parse_segments(text: &str) -> Result<Segments, String> {
+    if text == "auto" {
+        return Ok(Segments::Auto);
+    }
+    match text.parse::<u32>() {
+        Ok(1) => Ok(Segments::Off),
+        Ok(count) if (2..=128).contains(&count) => Ok(Segments::Count(count)),
+        _ => Err(format!("expected auto or a count from 1 to 128, got `{text}`")),
+    }
 }
 
 /// The motion blur a `--motion-blur` (and optional `--shutter`) names; `None` leaves the composition's setting.

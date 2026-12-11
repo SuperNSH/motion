@@ -1,25 +1,93 @@
-use std::fmt;
+use std::{
+    fmt,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use crate::{FrameSize, MediaError};
 
-/// An 8-bit RGBA frame with straight (unpremultiplied) alpha.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameLayout {
+    Rgba,
+    Nv12,
+}
+
+impl FrameLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rgba => "rgba",
+            Self::Nv12 => "nv12",
+        }
+    }
+
+    fn byte_len(self, size: FrameSize) -> usize {
+        match self {
+            Self::Rgba => size.rgba_len(),
+            Self::Nv12 => size.pixel_count() * 3 / 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BufferPool {
+    idle: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+const POOL_IDLE_BUFFERS: usize = 16;
+
+impl BufferPool {
+    pub fn take(&self, len: usize) -> Vec<u8> {
+        let mut buffer = self.lock().pop().unwrap_or_default();
+        buffer.resize(len, 0);
+        buffer
+    }
+
+    fn give(&self, buffer: Vec<u8>) {
+        let mut idle = self.lock();
+        if idle.len() < POOL_IDLE_BUFFERS {
+            idle.push(buffer);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<Vec<u8>>> {
+        self.idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+struct Pixels {
+    data: Vec<u8>,
+    pool: Option<BufferPool>,
+}
+
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take()
+            && self.data.capacity() > 0
+        {
+            pool.give(std::mem::take(&mut self.data));
+        }
+    }
+}
+
+/// An 8-bit frame with straight (unpremultiplied) alpha in RGBA, or NV12.
+#[derive(Clone)]
 pub struct Frame {
     size: FrameSize,
-    data: Vec<u8>,
+    layout: FrameLayout,
+    pixels: Arc<Pixels>,
 }
 
 impl Frame {
     /// Wraps an existing buffer. Its length must be exactly `width * height * 4`.
     pub fn new(size: FrameSize, data: Vec<u8>) -> Result<Self, MediaError> {
-        let expected = size.rgba_len();
-        if data.len() != expected {
-            return Err(MediaError::invalid_frame(format!(
-                "frame is {} bytes, expected {expected} for {size}",
-                data.len()
-            )));
-        }
-        Ok(Self { size, data })
+        Self::wrap(size, FrameLayout::Rgba, data, None)
+    }
+
+    pub fn nv12(size: FrameSize, data: Vec<u8>) -> Result<Self, MediaError> {
+        Self::wrap(size, FrameLayout::Nv12, data, None)
+    }
+
+    pub fn pooled(size: FrameSize, layout: FrameLayout, data: Vec<u8>, pool: &BufferPool) -> Result<Self, MediaError> {
+        Self::wrap(size, layout, data, Some(pool.clone()))
     }
 
     /// A frame filled with one straight RGBA pixel value.
@@ -28,25 +96,58 @@ impl Frame {
         for pixel in data.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&rgba);
         }
-        Self { size, data }
+        Self { size, layout: FrameLayout::Rgba, pixels: Arc::new(Pixels { data, pool: None }) }
+    }
+
+    fn wrap(size: FrameSize, layout: FrameLayout, data: Vec<u8>, pool: Option<BufferPool>) -> Result<Self, MediaError> {
+        if layout == FrameLayout::Nv12 && !(size.width.is_multiple_of(2) && size.height.is_multiple_of(2)) {
+            return Err(MediaError::invalid_frame(format!("NV12 needs an even width and height, got {size}")));
+        }
+        let expected = layout.byte_len(size);
+        if data.len() != expected {
+            return Err(MediaError::invalid_frame(format!(
+                "frame is {} bytes, expected {expected} for {size}",
+                data.len()
+            )));
+        }
+        Ok(Self { size, layout, pixels: Arc::new(Pixels { data, pool }) })
     }
 
     pub fn size(&self) -> FrameSize {
         self.size
     }
 
+    pub fn layout(&self) -> FrameLayout {
+        self.layout
+    }
+
     pub fn data(&self) -> &[u8] {
-        &self.data
+        &self.pixels.data
     }
 
     pub fn into_data(self) -> Vec<u8> {
-        self.data
+        match Arc::try_unwrap(self.pixels) {
+            Ok(mut pixels) => std::mem::take(&mut pixels.data),
+            Err(shared) => shared.data.clone(),
+        }
     }
 }
 
+impl PartialEq for Frame {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size && self.layout == other.layout && self.data() == other.data()
+    }
+}
+
+impl Eq for Frame {}
+
 impl fmt::Debug for Frame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Frame").field("size", &self.size).field("bytes", &self.data.len()).finish()
+        f.debug_struct("Frame")
+            .field("size", &self.size)
+            .field("layout", &self.layout)
+            .field("bytes", &self.pixels.data.len())
+            .finish()
     }
 }
 
@@ -64,5 +165,44 @@ mod tests {
     fn filled_frame_has_every_pixel() {
         let frame = Frame::filled(FrameSize::new(2, 1), [1, 2, 3, 4]);
         assert_eq!(frame.data(), &[1, 2, 3, 4, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn nv12_frames_are_three_halves_of_a_byte_a_pixel_and_need_even_sizes() {
+        let frame = Frame::nv12(FrameSize::new(4, 2), vec![0; 12]).unwrap();
+        assert_eq!(frame.layout(), FrameLayout::Nv12);
+        assert_eq!(Frame::nv12(FrameSize::new(3, 2), vec![0; 9]).unwrap_err().code(), crate::code::INVALID_FRAME);
+    }
+
+    #[test]
+    fn clones_share_one_buffer() {
+        let frame = Frame::filled(FrameSize::new(2, 2), [9, 9, 9, 255]);
+        let copy = frame.clone();
+        assert!(Arc::ptr_eq(&frame.pixels, &copy.pixels));
+        assert_eq!(copy, frame);
+    }
+
+    #[test]
+    fn a_dropped_frame_returns_its_buffer_to_the_pool_once_the_last_clone_is_gone() {
+        let pool = BufferPool::default();
+        let size = FrameSize::new(2, 2);
+        let frame = Frame::pooled(size, FrameLayout::Rgba, pool.take(16), &pool).unwrap();
+        let address = frame.data().as_ptr();
+        let copy = frame.clone();
+        drop(frame);
+        let fresh = pool.take(16);
+        assert_ne!(fresh.as_ptr(), address, "a live clone keeps the buffer");
+        drop(fresh);
+        drop(copy);
+        let reused = pool.take(16);
+        assert_eq!(reused.as_ptr(), address, "the last drop gives the buffer back");
+    }
+
+    #[test]
+    fn into_data_copies_only_a_shared_buffer() {
+        let frame = Frame::filled(FrameSize::new(1, 1), [1, 2, 3, 4]);
+        let copy = frame.clone();
+        assert_eq!(frame.into_data(), vec![1, 2, 3, 4]);
+        assert_eq!(copy.into_data(), vec![1, 2, 3, 4]);
     }
 }

@@ -8,6 +8,7 @@ The flags are on `nsh-motion render`, `still` and `frames`; the Rust fields are 
 | Export | Signature | Purpose |
 |---|---|---|
 | `render` | `render(job: &RenderJob, progress) -> Result<RenderSummary, Error>` | Writes a video. Refuses an audio-only output: use `render_audio`. |
+| `Segments` | `Segments::Off`, `Segments::Count(n)` (2 to 128), `Segments::Auto` | How a video render is split into segments, on `RenderJob.segments`. |
 | `render_audio` | `render_audio(job: &RenderJob) -> Result<AudioSummary, Error>` | Writes the mixed sound to `.wav`, `.mp3` or `.m4a`. Nothing is painted. |
 | `render_still` | `render_still(job: &StillJob) -> Result<StillSummary, Error>` | One frame as PNG, JPEG or WebP, optionally cropped. |
 | `render_frames` | `render_frames(job: &FramesJob, progress) -> Result<FramesSummary, Error>` | A sequence: every Nth frame, a file pattern, PNG, JPEG or WebP. |
@@ -34,6 +35,7 @@ The flags are on `nsh-motion render`, `still` and `frames`; the Rust fields are 
 | `--audio-bitrate` | render | `192k`, bits per second | AAC, Opus and MP3. WAV is uncompressed and refuses it. |
 | `--loop-count` | render | 0 to 65535 | GIF, animated WebP and APNG. It counts plays: 1 plays once, 0 loops forever (the default). A GIF gets its loop count from the play count, so 1 writes no loop block. |
 | `--muted` | render | | No sound track, even when the composition has audio. |
+| `--segments` | render | `N` from 2 to 128, or `auto`; `1` is off | Encodes the video as N segments of equal length (the first ones one frame longer when N does not divide the frames; fewer when the video has fewer frames than N). Up to N segments are encoded at once, each by its own ffmpeg, and joined with a stream copy: the frames are those of one render and the sound is mixed once over the join. `auto` cuts segments of at least two seconds, at most 128, and encodes `--concurrency` at a time. Needs software H.264, HEVC, VP9 or AV1 through ffmpeg: `--encoder native`, `--hardware videotoolbox`, an `auto` that resolves to VideoToolbox (use `--hardware software`), ProRes, GIF and the other codecs are refused before anything is written. |
 | `--draft` | render, still, frames | | Half size. Video sides are rounded to even pixels so 4:2:0 encodes. A software video also gets the fastest preset unless `--preset` is given. |
 | `--size` | render, still, frames | `720p` (1280x720), `1080p`, `4k` (3840x2160), `WxH` | Keeps the composition's proportions and is refused otherwise. Conflicts with `--scale`. |
 | `--every` | frames | 1 or more | Writes the frames whose index is a multiple of N, counting from frame 0. Each file is named by its composition frame: `frame-00000.png`, `frame-00003.png`, and so on. A `--frames` range with no multiple of N is an error. |
@@ -45,6 +47,8 @@ A `.mkv` output takes H.264, HEVC, VP9 and AV1. `.webp` and `.apng` outputs are 
 
 A `.wav`, `.mp3` or `.m4a` output is sound only. `render` refuses the video flags (`--codec`, `--preset`, `--size`, `--frames`, `--loop-count` and the rest) for it, and `--muted`, which would leave nothing to write.
 
+Opaque 8-bit 4:2:0 H.264, HEVC, VP9 and AV1 video takes NV12 from the painter threads, so ffmpeg gets 1.5 bytes a pixel instead of 4. The chroma is a 2x2 box average and the colour conversion is BT.709 limited range; the converter matches a scalar reference exactly. On grey and white content the decoded video stays within 2 levels per channel of the RGBA path's at lossless quality. On coloured content the box average differs from the RGBA path's swscale chroma filter at colour edges: a 64x48 colour gradient with text differs by up to 13 levels, and an ffmpeg testsrc2 colour-bars frame at 320x180 by up to 33, so the 2-level bound does not hold there. At the default crf 18 the two paths differ more, up to 42 levels on the grey fixture, because each encode quantises its own input. `--frame-hashes` keeps the RGBA path, so the hashes stay those of RGBA pixels.
+
 Alpha: a transparent background (`background="transparent"`) keeps its alpha in VP9 (`yuva420p`), animated WebP and APNG, `hevc-alpha` and ProRes 4444. GIF keeps only a 1-bit transparency. Other codecs composite the frame over opaque black. `--pixel-format` that drops the alpha of a transparent composition in VP9 is refused.
 
 ## Limits
@@ -54,6 +58,7 @@ Alpha: a transparent background (`background="transparent"`) keeps its alpha in 
 - Named sizes are 16:9 landscape. A portrait or square composition takes `WxH`.
 - Each needs an ffmpeg encoder: AV1 libsvtav1 or libaom-av1, animated WebP libwebp_anim, APNG apng, MP3 libmp3lame, WebP stills libwebp. A missing one is named in the error.
 - Animated GIF, WebP and APNG have no sound; GIF stays at 50 fps or below.
+- `--segments` steps the composition once, in order, on one thread. Every segment shares one painter pool, and the queue between the engine and the painters holds two tasks a painter, so stepping waits for painting and the display lists held in memory stay bounded however long the video is. Each frame goes to the segment encoder that owns it.
 - VP9 always runs with 4 threads, so its bytes match across machines. A different thread count gives different bytes for the same render.
 - WebP frames and stills start one ffmpeg per image. They are much slower than PNG.
 - NVENC, QSV, VAAPI and AMF are not added. The Windows and Linux native encoders were not run for these options.
