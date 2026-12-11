@@ -31,7 +31,7 @@ export type CursorPoint = { frame: number; x: number; y: number };
 
 export type ConnectorPoint = { x: number; y: number };
 
-export type TimelineItem = { label: string; detail?: string; time?: string };
+export type MilestoneItem = { label: string; detail?: string; time?: string };
 
 export type ChatMessage = { from: "me" | "them"; text: string };
 
@@ -1520,30 +1520,30 @@ export function Badge(props: BadgeProps) {
   );
 }
 
-export type TimelineProps = BlockBase & {
-  items: TimelineItem[];
+export type MilestonesProps = BlockBase & {
+  items: MilestoneItem[];
   orientation?: "vertical" | "horizontal";
   stagger?: number;
 };
 
-export function Timeline(props: TimelineProps) {
+export function Milestones(props: MilestonesProps) {
   const parent = FrameContext();
   const config = ConfigContext();
   const px = unitOf(config);
-  const theme = resolveTheme("Timeline", props.theme);
-  const items = listOf("Timeline", "items", props.items).map((item, index) => ({
-    label: textOf("Timeline", `items[${index}].label`, item.label),
-    detail: item.detail === undefined ? undefined : textOf("Timeline", `items[${index}].detail`, item.detail),
-    time: item.time === undefined ? undefined : textOf("Timeline", `items[${index}].time`, item.time),
+  const theme = resolveTheme("Milestones", props.theme);
+  const items = listOf("Milestones", "items", props.items).map((item, index) => ({
+    label: textOf("Milestones", `items[${index}].label`, item.label),
+    detail: item.detail === undefined ? undefined : textOf("Milestones", `items[${index}].detail`, item.detail),
+    time: item.time === undefined ? undefined : textOf("Milestones", `items[${index}].time`, item.time),
   }));
-  const stagger = numberOf("Timeline", "stagger", props.stagger ?? 14, 0, Infinity);
-  const duration = durationOf("Timeline", props.durationInFrames);
+  const stagger = numberOf("Milestones", "stagger", props.stagger ?? 14, 0, Infinity);
+  const duration = durationOf("Milestones", props.durationInFrames);
   const node = px(30);
   const gap = px(44);
   const count = items.length;
   const horizontal = props.orientation === "horizontal";
   if (count > (horizontal ? 6 : 5)) {
-    fail("Timeline", `${horizontal ? "horizontal" : "vertical"} timelines take at most ${horizontal ? 6 : 5} items; got ${count}`);
+    fail("Milestones", `${horizontal ? "horizontal" : "vertical"} milestone lists take at most ${horizontal ? 6 : 5} items; got ${count}`);
   }
   if (horizontal) {
     const reach = 100 / (2 * count);

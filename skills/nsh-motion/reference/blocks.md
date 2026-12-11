@@ -33,7 +33,7 @@ Ready-made components from `nsh-motion` for the parts a video keeps reusing: tit
 | `Watermark` | `text?` or `src?`, `corner?`, `opacity?` | A small text or image mark in a corner. |
 | `SafeArea` | `format` (`reels`, `landscape`, `square`), `guides?`, `children?` | Positions its children inside the platform's safe margins; `guides` draws the edge. |
 | `Badge` | `label`, `tone?` (`accent`, `neutral`, `success`, `warning`) | A pill label. |
-| `Timeline` | `items` (`TimelineItem[]`), `orientation?`, `stagger?` | Dated steps in a row (6 at most) or a column (5 at most); `stagger` frames apart (default 14). |
+| `Milestones` | `items` (`MilestoneItem[]`), `orientation?`, `stagger?` | Dated steps in a row (6 at most) or a column (5 at most); `stagger` frames apart (default 14). |
 | `Comparison` | `before`, `after`, `labels?`, `split?` | Two elements with a wipe handle; `split` is the fraction shown on the left. |
 | `StatCard` | `value`, `label`, `prefix?`, `suffix?`, `decimals?`, `countFrames?` | A number that counts up over `countFrames` frames (default 48). |
 | `Testimonial` | `quote`, `name`, `role?`, `avatar?`, `rating?` | A review card with stars and an avatar. |
@@ -48,13 +48,13 @@ Ready-made components from `nsh-motion` for the parts a video keeps reusing: tit
 | `Spotlight` | `x`, `y`, `radius`, `dim?`, `feather?`, `children?` | Dims everything except a soft circle at `x`, `y` (frame pixels). `radius` and `feather` are points. |
 | `QrCode` | `value`, `ecc?` (`L`, `M`, `Q`, `H`), `size?`, `foreground?`, `background?`, `quietZone?` | A QR code of `value` (UTF-8) with a quiet zone of `quietZone` modules (default 4); `size` gives at least one pixel per module. |
 
-Types: `BlockBase`, `BlockTheme`, `Animatable`, `QrEcc`, `CursorPoint`, `ConnectorPoint`, `TimelineItem`, `ChatMessage`, `SafeAreaFormat`. Each component also has a `<Name>Props` type.
+Types: `BlockBase`, `BlockTheme`, `Animatable`, `QrEcc`, `CursorPoint`, `ConnectorPoint`, `MilestoneItem`, `ChatMessage`, `SafeAreaFormat`. Each component also has a `<Name>Props` type.
 
 ## Limits
 
 - `Icon` takes `path` or `svg`, exactly one. No icon set is bundled: pass the path data or markup yourself.
 - `QrCode` encodes byte mode in versions 1 to 10. A value that needs more throws.
-- `ListReveal` takes 7 items at most, `Timeline` 5 in a column and 6 in a row, and `Countdown` 99 seconds at most. Longer lists run off the frame, so the block throws instead; split them across scenes.
+- `ListReveal` takes 7 items at most, `Milestones` 5 in a column and 6 in a row, and `Countdown` 99 seconds at most. Longer lists run off the frame, so the block throws instead; split them across scenes.
 - `Cursor` and `Connector` take points in their parent's box, which they fill. Place them in the same parent as the elements they point at.
 - Easings and spring settings are fixed. Shape timing with `durationInFrames`, `delay`, `stagger`, `countFrames`, `interval`, `typing` and `drawFrames`.
 

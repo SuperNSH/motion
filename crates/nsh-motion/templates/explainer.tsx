@@ -7,7 +7,7 @@ import {
   EndScreen,
   ProgressBar,
   Sequence,
-  Timeline,
+  Milestones,
   TitleCard,
   Watermark,
   useVideoConfig,
@@ -37,7 +37,7 @@ function Video() {
       </Sequence>
       <Sequence from={90} durationInFrames={120}>
         <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", padding: 120 * unit }}>
-          <Timeline items={STEPS} orientation={portrait ? "vertical" : "horizontal"} durationInFrames={120} />
+          <Milestones items={STEPS} orientation={portrait ? "vertical" : "horizontal"} durationInFrames={120} />
         </AbsoluteFill>
       </Sequence>
       <Sequence from={210} durationInFrames={120}>

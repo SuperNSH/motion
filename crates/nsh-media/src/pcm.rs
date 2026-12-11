@@ -30,9 +30,10 @@ struct Cached {
 }
 
 type Slot = Arc<Mutex<Option<Cached>>>;
+type Entries = Vec<((PathBuf, u32), Slot)>;
 
-fn cache() -> &'static Mutex<Vec<((PathBuf, u32), Slot)>> {
-    static CACHE: OnceLock<Mutex<Vec<((PathBuf, u32), Slot)>>> = OnceLock::new();
+fn cache() -> &'static Mutex<Entries> {
+    static CACHE: OnceLock<Mutex<Entries>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -108,8 +109,7 @@ fn run_ffmpeg(path: &Path, sample_rate: u32, max_seconds: u32) -> Result<Pcm, Me
     if !status.success() {
         return Err(rejected(format!("could not be decoded: {}", stderr_tail(&stderr))));
     }
-    let samples =
-        bytes.chunks_exact(4).map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])).collect();
+    let samples = bytes.as_chunks::<4>().0.iter().map(|chunk| f32::from_le_bytes(*chunk)).collect();
     Ok(Pcm { sample_rate, samples })
 }
 

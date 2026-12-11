@@ -31,7 +31,7 @@ import {
   StatCard,
   Testimonial,
   TitleCard,
-  Timeline,
+  Milestones,
   Watermark,
   useCurrentFrame,
 } from "nsh-motion";
@@ -132,8 +132,8 @@ function StatAct() {
 function TimelineAct() {
   return (
     <AbsoluteFill style={{ alignItems: "center", justifyContent: "center", gap: 120 }}>
-      <ActLabel number={4} text="Timeline · Marquee" length={ACT} />
-      <Timeline
+      <ActLabel number={4} text="Milestones · Marquee" length={ACT} />
+      <Milestones
         orientation="horizontal"
         items={[
           { label: "Plan", detail: "Scope the story", time: "Week 1" },
