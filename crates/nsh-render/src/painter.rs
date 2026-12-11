@@ -180,6 +180,14 @@ impl Painter {
     /// The list's save/restore pairs must balance: the surface is reused between frames, so an
     /// unbalanced list leaks canvas state into the next one.
     pub fn paint(&mut self, list: &DisplayList, out: &mut [u8]) -> Result<(), RenderError> {
+        self.paint_as(list, out, AlphaType::Unpremul)
+    }
+
+    pub fn paint_premultiplied(&mut self, list: &DisplayList, out: &mut [u8]) -> Result<(), RenderError> {
+        self.paint_as(list, out, AlphaType::Premul)
+    }
+
+    fn paint_as(&mut self, list: &DisplayList, out: &mut [u8], alpha: AlphaType) -> Result<(), RenderError> {
         let width = list.size().width.round().max(1.0) as i32;
         let height = list.size().height.round().max(1.0) as i32;
         let bytes = u64::from(width as u32).checked_mul(u64::from(height as u32)).and_then(|px| px.checked_mul(4));
@@ -218,7 +226,7 @@ impl Painter {
             self.backdrops.clear();
             return Err(error);
         }
-        let info = ImageInfo::new((width, height), ColorType::RGBA8888, AlphaType::Unpremul, None);
+        let info = ImageInfo::new((width, height), ColorType::RGBA8888, alpha, None);
         let read = surface.read_pixels(&info, out, (width * 4) as usize, (0, 0));
         self.surface = Some(surface);
         if !read {

@@ -7,7 +7,7 @@
 //! a pixel: a frame is a pure function of its display list.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
@@ -21,9 +21,10 @@ use std::{
 
 use nsh_core::{Points, Size};
 use nsh_media::{
-    AudioInput, Backend, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame, FrameSender,
-    FrameSize, Hardware, ImageSequence, OrderedWriter, PixelFormat, Preset, Tune, WRITER_STOPPED, encode_webp,
-    flatten_over_black, write_jpeg,
+    AudioInput, Backend, BufferPool, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame,
+    FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, OrderedWriter, PixelFormat, Preset, Tune,
+    WRITER_STOPPED, encode_webp, flatten_over_black, join_segments, nv12_from_premultiplied, nv12_from_straight,
+    write_jpeg,
 };
 use nsh_render::{FontRegistry, ImageStore, Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
@@ -100,8 +101,8 @@ pub struct Cancel(Arc<CancelState>);
 #[derive(Debug, Default)]
 struct CancelState {
     cancelled: AtomicBool,
-    /// The partial video this process has opened. Only this file may be removed by a second Ctrl-C.
-    partial: Mutex<Option<PathBuf>>,
+    /// The partial files and segment directories this process has open. Only these may be removed by a second Ctrl-C.
+    partials: Mutex<Vec<PathBuf>>,
 }
 
 impl Cancel {
@@ -120,25 +121,25 @@ impl Cancel {
         self.0.cancelled.load(Ordering::Acquire)
     }
 
-    /// Removes the partial video that a render has open right now, if there is one.
+    /// Removes the partial files and segment directories that a render has open right now.
     pub fn discard_partial(&self) {
-        let path = self.partial_slot().take();
-        if let Some(path) = path {
+        let paths = std::mem::take(&mut *self.partial_slot());
+        for path in paths {
             // Best effort: the file may be gone already.
-            let _ = std::fs::remove_file(path);
+            let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
         }
     }
 
-    fn partial_slot(&self) -> MutexGuard<'_, Option<PathBuf>> {
-        self.0.partial.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn partial_slot(&self) -> MutexGuard<'_, Vec<PathBuf>> {
+        self.0.partials.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn open_partial(&self, path: PathBuf) {
-        *self.partial_slot() = Some(path);
+        self.partial_slot().push(path);
     }
 
-    fn close_partial(&self) {
-        *self.partial_slot() = None;
+    fn close_partial(&self, path: &Path) {
+        self.partial_slot().retain(|open| open != path);
     }
 }
 
@@ -277,6 +278,17 @@ pub struct Encoding {
     pub muted: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Segments {
+    #[default]
+    Off,
+    Count(u32),
+    Auto,
+}
+
+const MAX_SEGMENTS: u32 = 128;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Crop {
@@ -340,6 +352,7 @@ pub struct RenderJob {
     /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
     pub extensions: Extensions,
     pub encoding: Encoding,
+    pub segments: Segments,
 }
 
 impl RenderJob {
@@ -366,6 +379,7 @@ impl RenderJob {
             delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
             encoding: Encoding::default(),
+            segments: Segments::Off,
         }
     }
 }
@@ -563,6 +577,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
         extensions: job.extensions.clone(),
+        segments: job.segments,
         mode: Mode::Video {
             output: job.output.clone(),
             codec: job.codec,
@@ -604,6 +619,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
         extensions: job.extensions.clone(),
+        segments: Segments::Off,
         mode: Mode::Still { path: job.output.clone(), format: job.format, crop: job.crop },
     };
     let (outcome, _, _) = spawn(config, |_| {})?;
@@ -634,6 +650,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
         extensions: job.extensions.clone(),
+        segments: Segments::Off,
         mode: Mode::Sequence {
             dir: job.output.clone(),
             format: job.format,
@@ -674,6 +691,7 @@ struct RunConfig {
     system_fonts: bool,
     cancel: Cancel,
     extensions: Extensions,
+    segments: Segments,
     mode: Mode,
 }
 
@@ -801,8 +819,8 @@ fn report_scrolls(driver: &mut Driver<SkiaTextEngine>, scene: &mut Scene, time: 
 
 #[derive(Debug)]
 enum Event {
-    /// The encoder's cancel handle, sent once the encoder has started.
-    Encoder(EncoderCancel),
+    /// The encoders' cancel handles, sent once each encoder has started.
+    Encoders(Vec<EncoderCancel>),
     /// The decoders of `<Video>` pictures, which the cancel clock kills with the encoder.
     Decoders(DecoderKill),
     Stepped {
@@ -842,16 +860,21 @@ fn record_failure(slot: &FailureSlot, error: Error) {
 /// One unit of painter work.
 enum Task {
     Paint {
+        sink: Arc<Sink>,
         index: u32,
+        key: [u8; 32],
         list: DisplayList,
     },
     /// The sub-frames of one output frame: each distinct list with the number of sub-frames it covers.
     Blend {
+        sink: Arc<Sink>,
         index: u32,
+        key: [u8; 32],
         parts: Vec<(DisplayList, u32)>,
         total: u32,
     },
     Duplicate {
+        sink: Arc<Sink>,
         index: u32,
     },
 }
@@ -974,8 +997,8 @@ fn spawn(
     // The caller is the one thread that is free while a stalled pipeline holds the others, so it runs
     // the cancel clock: at once after a cancel it kills the decoders, and CANCEL_GRACE after it the encoder, which
     // ends a write blocked on it.
-    let mut encoder: Option<EncoderCancel> = None;
-    let mut decoders: Option<DecoderKill> = None;
+    let mut encoders: Vec<EncoderCancel> = Vec::new();
+    let mut decoders: Vec<DecoderKill> = Vec::new();
     let mut cancelled_at: Option<Instant> = None;
     loop {
         let event = match received.recv_timeout(CANCEL_POLL) {
@@ -985,8 +1008,8 @@ fn spawn(
         };
         let mut changed = false;
         match event {
-            Some(Event::Encoder(cancel)) => encoder = Some(cancel),
-            Some(Event::Decoders(kill)) => decoders = Some(kill),
+            Some(Event::Encoders(cancels)) => encoders.extend(cancels),
+            Some(Event::Decoders(kill)) => decoders.push(kill),
             Some(Event::Stepped { frame, total }) => {
                 state.frame = frame;
                 state.total = total;
@@ -1014,15 +1037,15 @@ fn spawn(
         }
         // A read blocked on a decoder ends now, not after the encoder's grace. A decoder started after the cancel is
         // killed on a later pass.
-        if cancelled_at.is_some()
-            && let Some(decoders) = &decoders
-        {
-            decoders.kill_all();
+        if cancelled_at.is_some() {
+            for decoders in &decoders {
+                decoders.kill_all();
+            }
         }
-        if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_GRACE)
-            && let Some(cancel) = encoder.take()
-        {
-            cancel.kill();
+        if cancelled_at.is_some_and(|at| at.elapsed() >= CANCEL_GRACE) {
+            for cancel in encoders.drain(..) {
+                cancel.kill();
+            }
         }
     }
 
@@ -1162,10 +1185,32 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
 
     let silent = matches!(config.mode, Mode::Video { codec: Codec::Gif | Codec::WebpAnim | Codec::Apng, .. });
     let audio_left_out = silent && !audio.is_empty();
+    let counts = match &config.mode {
+        Mode::Video { codec, backend, hardware, .. } => {
+            let counts = segment_frame_counts(config.segments, range.count(), meta.fps)?;
+            if !matches!(config.segments, Segments::Off) {
+                check_segmenting(*codec, *backend, *hardware)?;
+            }
+            counts
+        }
+        Mode::Sequence { .. } | Mode::Still { .. } => vec![range.count()],
+    };
+    let planar_wanted = !alpha_background
+        && config.frame_hashes.is_none()
+        && size.width.is_multiple_of(2)
+        && size.height.is_multiple_of(2)
+        && matches!(
+            &config.mode,
+            Mode::Video { codec: Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Av1, backend, encoding, .. }
+                if *backend != Backend::Native
+                    && encoding.pixel_format.is_none_or(|format| format == PixelFormat::Yuv420p)
+        );
+    let layout = if planar_wanted { FrameLayout::Nv12 } else { FrameLayout::Rgba };
     let failures: FailureSlot = Arc::default();
-    let mut pump = None;
     let mut partial: Option<PartialVideo> = None;
-    let sink = match &config.mode {
+    let mut segment_dir: Option<PartialVideo> = None;
+    let mut join: Option<JoinPlan> = None;
+    let target = match &config.mode {
         Mode::Video { output, codec, crf, bitrate, hardware, backend, encoding } => {
             let fps = fps_from_f64(meta.fps)?;
             check_output(output)?;
@@ -1182,105 +1227,102 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             let temp = partial_path(output)
                 .map_err(|error| Error::io(format!("reserving a partial video next to {}", output.display()), error))?;
             partial = Some(PartialVideo { path: temp.clone(), cancel: config.cancel.clone(), keep: false });
-            let mut encoder = EncoderConfig::new(temp.clone(), size, fps, u64::from(range.count()), *codec);
-            if let Some(crf) = crf {
-                encoder.crf = Some(*crf);
+            config.cancel.open_partial(temp.clone());
+            let segmented = counts.len() > 1;
+            let (files, directory): (Vec<PathBuf>, Option<PathBuf>) = if segmented {
+                let parent = output.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                let directory = tempfile::Builder::new()
+                    .prefix(".nsh-segments-")
+                    .tempdir_in(parent)
+                    .map_err(|error| Error::io("creating the segment directory", error))?
+                    .keep();
+                segment_dir =
+                    Some(PartialVideo { path: directory.clone(), cancel: config.cancel.clone(), keep: false });
+                config.cancel.open_partial(directory.clone());
+                let extension = output.extension().and_then(OsStr::to_str).unwrap_or_default();
+                let files =
+                    (0..counts.len()).map(|index| directory.join(format!("segment-{index:03}.{extension}"))).collect();
+                (files, Some(directory))
+            } else {
+                (vec![temp.clone()], None)
+            };
+            let settings = VideoSettings {
+                codec: *codec,
+                crf: *crf,
+                bitrate: *bitrate,
+                hardware: *hardware,
+                backend: *backend,
+                encoding: encoding.clone(),
+                size,
+                fps,
+                alpha_background,
+                layout,
+                loudness: meta.loudness,
+            };
+            for (file, &count) in files.iter().zip(&counts) {
+                settings.encoder(file, count, segmented).validate().map_err(Error::Media)?;
             }
-            if let Some(bitrate) = bitrate {
-                encoder.bitrate = Some(*bitrate);
-            }
-            encoder.hardware = *hardware;
-            if *codec == Codec::Vp9 && alpha_background {
-                encoder.pix_fmt = Some(PixelFormat::Yuva420p);
-            }
-            encoder.backend = *backend;
-            encoder.preset = encoding.preset;
-            encoder.tune = encoding.tune;
-            encoder.gop = encoding.gop;
-            encoder.max_rate = encoding.max_rate;
-            encoder.audio_bitrate = encoding.audio_bitrate;
-            encoder.loop_count = encoding.loop_count;
-            encoder.draft = encoding.draft;
-            if let Some(format) = encoding.pixel_format {
-                encoder.pix_fmt = Some(format);
-            }
-            encoder.loudness = meta.loudness;
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
-            encoder.audio = if silent {
+            let inputs = if silent {
                 Vec::new()
             } else {
                 audio_inputs(&audio, &assets, stepper.videos(), range_start_s, range_duration_s)?
             };
-            encoder.validate().map_err(Error::Media)?;
-            let spawned = Encoder::spawn(encoder)?;
-            // The encoder has started on the partial file: a second Ctrl-C may now remove it.
-            config.cancel.open_partial(temp);
-            let _ = events.send(Event::Encoder(spawned.cancel_handle()));
-            let writer = OrderedWriter::new(spawned, 4)?;
-            let (job_sender, jobs) = mpsc::sync_channel(concurrency * 2);
-            let pump_events = events.clone();
-            let hashes = config.frame_hashes.is_some();
-            let first = range.start;
-            let total = range.count();
-            let pump_cancel = config.cancel.clone();
-            let pump_failures = failures.clone();
-            pump = Some(
-                thread::Builder::new()
-                    .name("nsh-motion-pump".into())
-                    .spawn(move || {
-                        if let Err(error) =
-                            pump_frames(writer, jobs, hashes, first, total, pump_events, pump_cancel, video_flatten)
-                        {
-                            record_failure(&pump_failures, error);
-                        }
-                    })
-                    .map_err(|error| Error::io("spawning the frame pump thread", error))?,
-            );
-            Sink::Pump(job_sender)
+            if let Some(directory) = directory {
+                let mut joined = settings.encoder(&temp, range.count(), true);
+                joined.audio = inputs.clone();
+                joined.loudness = meta.loudness;
+                join = Some(JoinPlan { config: joined, files: files.clone(), list: directory.join("segments.txt") });
+            }
+            LaneTarget::Video { settings, files, inputs, segmented }
         }
-        Mode::Sequence { dir, format, pattern, .. } => Sink::Sequence {
-            sequence: sequence_for(dir, *format, pattern.as_deref())?,
-            flatten: matches!(format, ImageFormat::Jpeg { .. }),
+        Mode::Sequence { dir, format, pattern, .. } => LaneTarget::Frames {
+            sink: Sink::Sequence {
+                sequence: sequence_for(dir, *format, pattern.as_deref())?,
+                flatten: matches!(format, ImageFormat::Jpeg { .. }),
+            },
         },
-        Mode::Still { path, format, crop } => Sink::Still { path: path.clone(), format: *format, crop: *crop },
+        Mode::Still { path, format, crop } => {
+            LaneTarget::Frames { sink: Sink::Still { path: path.clone(), format: *format, crop: *crop } }
+        }
     };
-
-    let (work_sender, work) = mpsc::sync_channel::<Task>(concurrency * 2);
-    let work = Arc::new(Mutex::new(work));
-    let mut painters = Vec::with_capacity(concurrency);
-    for index in 0..concurrency {
-        let sink = sink.clone();
-        let work = work.clone();
-        let events = events.clone();
-        let painter_assets = assets.clone();
-        let painter_fonts = fonts.clone();
-        let painter_gpu = gpu.clone();
-        let painter_images = images.clone();
-        let failures = failures.clone();
-        let handle = thread::Builder::new()
-            .name(format!("nsh-motion-paint-{index}"))
-            .spawn(move || {
-                if let Err(error) =
-                    paint(sink, work, events, painter_assets, painter_fonts, painter_gpu, painter_images)
-                {
-                    record_failure(&failures, error);
-                }
-            })
-            .map_err(|error| Error::io("spawning a paint thread", error))?;
-        painters.push(handle);
-    }
-    // The painters own the only receiver; once the last one exits, a send fails
-    // instead of blocking forever on a queue no one drains.
-    drop(work);
 
     let every = match &config.mode {
         Mode::Sequence { every, .. } => *every,
         Mode::Video { .. } | Mode::Still { .. } => 1,
     };
-    let mut last_painted: Option<([u8; 32], u32)> = None;
+    let window = match config.segments {
+        Segments::Off => 1,
+        Segments::Count(count) => count as usize,
+        Segments::Auto => concurrency,
+    };
+    let mut first = Vec::with_capacity(counts.len());
+    let mut next_first = range.start;
+    for &count in &counts {
+        first.push(next_first);
+        next_first += count;
+    }
+    let shared = LaneShared {
+        events: events.clone(),
+        failures: failures.clone(),
+        assets: assets.clone(),
+        fonts: fonts.clone(),
+        gpu: gpu.clone(),
+        images: images.clone(),
+        layout,
+        pool: BufferPool::default(),
+        cache: video.then(|| Arc::new(Mutex::new(FrameCache::default()))),
+        cancel: config.cancel.clone(),
+        hashes: config.frame_hashes.is_some(),
+        flatten: video_flatten,
+        opaque: !alpha_background,
+    };
+    let mut lanes = Lanes::start(concurrency, window, first, counts, target, shared)?;
 
+    let mut last_painted: Option<([u8; 32], u32)> = None;
     let stepped = (|| -> Result<(), Error> {
+        lanes.open(0, &failures, &config.cancel)?;
         for frame in 0..=range.end {
             if config.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -1295,39 +1337,34 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             else {
                 continue;
             };
+            let lane = lanes.lane_of(frame);
+            let opening = !lanes.is_open(lane);
+            if opening {
+                lanes.open(lane, &failures, &config.cancel)?;
+            }
             // Every PNG frame is its own file, so only a video can repeat a held frame.
-            let duplicate = video && last_painted.is_some_and(|(previous, _)| previous == key);
+            let duplicate = video && !opening && last_painted.is_some_and(|(previous, _)| previous == key);
+            let sink = lanes.sink(lane)?;
             let task = if duplicate {
-                Task::Duplicate { index: frame }
+                Task::Duplicate { sink, index: frame }
             } else {
                 if video {
                     last_painted = Some((key, frame));
                 }
                 if parts.len() == 1 {
                     let (list, _) = parts.swap_remove(0);
-                    Task::Paint { index: frame, list }
+                    Task::Paint { sink, index: frame, key, list }
                 } else {
-                    Task::Blend { index: frame, parts, total }
+                    Task::Blend { sink, index: frame, key, parts, total }
                 }
             };
-            work_sender.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED))?;
+            lanes.dispatch(task)?;
             let _ = events.send(Event::Stepped { frame, total: painted_frames(range, every) });
         }
         Ok(())
     })();
+    lanes.finish(&failures);
 
-    drop(work_sender);
-    for handle in painters {
-        if handle.join().is_err() {
-            record_failure(&failures, Error::engine("a paint thread panicked"));
-        }
-    }
-    drop(sink);
-    if let Some(pump) = pump
-        && pump.join().is_err()
-    {
-        record_failure(&failures, Error::engine("the frame pump panicked"));
-    }
     let worker_failure = failures.first.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
     let failure = match stepped.err() {
         // A cancel stops the pipeline on purpose, so what the workers report afterwards is a consequence.
@@ -1342,6 +1379,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
         return Err(if config.cancel.is_cancelled() { Error::Cancelled } else { error });
     }
     if let Some(mut guard) = partial.take() {
+        if let Some(plan) = join.take() {
+            join_segments(&plan.config, &plan.files, &plan.list).map_err(Error::Media)?;
+        }
         // Once the rename has been attempted the file is never removed by the guard: a finished video is kept.
         guard.keep = true;
         std::fs::rename(&guard.path, &output).map_err(|error| {
@@ -1355,6 +1395,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             )
         })?;
     }
+    drop(segment_dir);
     Ok(RunOutcome {
         output,
         frames: painted_frames(range, every),
@@ -1388,36 +1429,42 @@ fn injected_failure(index: u32) -> Result<(), Error> {
     Ok(())
 }
 
-fn paint(
-    sink: Sink,
-    work: Arc<Mutex<Receiver<Task>>>,
-    events: Sender<Event>,
-    assets: AssetResolver,
-    fonts: Arc<FontRegistry>,
-    gpu: Arc<nsh_render::Gpu>,
-    images: ImageStore,
-) -> Result<(), Error> {
+fn paint(work: Arc<Mutex<Receiver<Task>>>, shared: LaneShared) -> Result<(), Error> {
+    let output = FrameOutput {
+        layout: shared.layout,
+        pool: shared.pool.clone(),
+        cache: shared.cache.clone(),
+        opaque: shared.opaque,
+    };
     let mut painter = Painter::new();
-    configure(&mut painter, &assets);
+    configure(&mut painter, &shared.assets);
     let mut blur = BlurBuffers::default();
-    painter.set_font_registry(fonts);
-    painter.set_gpu(gpu);
-    painter.set_image_store(images);
+    let mut scratch = Vec::new();
+    painter.set_font_registry(shared.fonts.clone());
+    painter.set_gpu(shared.gpu.clone());
+    painter.set_image_store(shared.images.clone());
     loop {
         let task = {
             let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             receiver.recv()
         };
+        let Ok(task) = task else {
+            return Ok(());
+        };
+        if shared.cancel.is_cancelled() || shared.failures.failed.load(Ordering::Acquire) {
+            continue;
+        }
         let outcome = match task {
-            Ok(Task::Paint { index, list }) => {
+            Task::Paint { sink, index, key, list } => {
                 injected_failure(index)?;
-                paint_list(&mut painter, &list).and_then(|frame| sink.store(index, frame, &events))
+                cached_frame(&output, key, || paint_list(&mut painter, &list, &output, &mut scratch))
+                    .and_then(|frame| sink.store(index, frame, &shared.events))
             }
-            Ok(Task::Blend { index, parts, total }) => {
-                blend(&mut painter, &mut blur, &parts, total).and_then(|frame| sink.store(index, frame, &events))
+            Task::Blend { sink, index, key, parts, total } => {
+                cached_frame(&output, key, || blend(&mut painter, &mut blur, &parts, total, &output))
+                    .and_then(|frame| sink.store(index, frame, &shared.events))
             }
-            Ok(Task::Duplicate { index }) => sink.duplicate(index),
-            Err(_) => return Ok(()),
+            Task::Duplicate { sink, index } => sink.duplicate(index),
         };
         if let Err(error) = outcome {
             // The pump records its own failure before the render ends; a painter
@@ -1425,6 +1472,390 @@ fn paint(
             return if writer_stopped(&error, PUMP_STOPPED) { Ok(()) } else { Err(error) };
         }
     }
+}
+
+#[derive(Clone)]
+struct FrameOutput {
+    layout: FrameLayout,
+    pool: BufferPool,
+    cache: Option<Arc<Mutex<FrameCache>>>,
+    opaque: bool,
+}
+
+impl FrameOutput {
+    fn rgba() -> Self {
+        Self { layout: FrameLayout::Rgba, pool: BufferPool::default(), cache: None, opaque: false }
+    }
+}
+
+struct FrameCache {
+    frames: VecDeque<([u8; 32], Frame)>,
+    bytes: usize,
+    max_frames: usize,
+    max_bytes: usize,
+}
+
+const FRAME_CACHE_FRAMES: usize = 64;
+const FRAME_CACHE_BYTES: usize = 512 << 20;
+
+impl Default for FrameCache {
+    fn default() -> Self {
+        Self::with_limits(FRAME_CACHE_FRAMES, FRAME_CACHE_BYTES)
+    }
+}
+
+impl FrameCache {
+    fn with_limits(max_frames: usize, max_bytes: usize) -> Self {
+        Self { frames: VecDeque::new(), bytes: 0, max_frames, max_bytes }
+    }
+
+    fn get(&mut self, key: &[u8; 32]) -> Option<Frame> {
+        let position = self.frames.iter().position(|(hash, _)| hash == key)?;
+        let entry = self.frames.remove(position)?;
+        let frame = entry.1.clone();
+        self.frames.push_back(entry);
+        Some(frame)
+    }
+
+    fn insert(&mut self, key: [u8; 32], frame: Frame) {
+        let bytes = frame.data().len();
+        if bytes > self.max_bytes || self.frames.iter().any(|(hash, _)| hash == &key) {
+            return;
+        }
+        self.bytes += bytes;
+        self.frames.push_back((key, frame));
+        while self.frames.len() > self.max_frames || self.bytes > self.max_bytes {
+            let Some((_, evicted)) = self.frames.pop_front() else {
+                break;
+            };
+            self.bytes -= evicted.data().len();
+        }
+    }
+}
+
+fn cached_frame(
+    output: &FrameOutput,
+    key: [u8; 32],
+    paint: impl FnOnce() -> Result<Frame, Error>,
+) -> Result<Frame, Error> {
+    let Some(cache) = &output.cache else {
+        return paint();
+    };
+    if let Some(frame) = lock_cache(cache).get(&key) {
+        return Ok(frame);
+    }
+    let frame = paint()?;
+    lock_cache(cache).insert(key, frame.clone());
+    Ok(frame)
+}
+
+fn lock_cache(cache: &Mutex<FrameCache>) -> MutexGuard<'_, FrameCache> {
+    cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn paint_list(
+    painter: &mut Painter,
+    list: &DisplayList,
+    output: &FrameOutput,
+    scratch: &mut Vec<u8>,
+) -> Result<Frame, Error> {
+    let width = list.size().width.round().max(1.0) as u32;
+    let height = list.size().height.round().max(1.0) as u32;
+    let size = FrameSize::new(width, height);
+    match output.layout {
+        FrameLayout::Rgba => {
+            let mut buffer = output.pool.take(size.rgba_len());
+            painter.paint(list, &mut buffer)?;
+            Ok(Frame::pooled(size, FrameLayout::Rgba, buffer, &output.pool)?)
+        }
+        FrameLayout::Nv12 => {
+            scratch.resize(size.rgba_len(), 0);
+            painter.paint_premultiplied(list, scratch)?;
+            let mut buffer = output.pool.take(size.pixel_count() * 3 / 2);
+            nv12_from_premultiplied(scratch.as_slice(), width as usize, height as usize, &mut buffer)?;
+            Ok(Frame::pooled(size, FrameLayout::Nv12, buffer, &output.pool)?)
+        }
+    }
+}
+
+struct VideoSettings {
+    codec: Codec,
+    crf: Option<u8>,
+    bitrate: Option<u64>,
+    hardware: Hardware,
+    backend: Backend,
+    encoding: Encoding,
+    size: FrameSize,
+    fps: Fps,
+    alpha_background: bool,
+    layout: FrameLayout,
+    loudness: Option<f64>,
+}
+
+impl VideoSettings {
+    fn encoder(&self, file: &Path, frames: u32, segment: bool) -> EncoderConfig {
+        let mut config = EncoderConfig::new(file, self.size, self.fps, u64::from(frames), self.codec);
+        config.crf = self.crf;
+        config.bitrate = self.bitrate;
+        config.hardware = if segment { Hardware::Software } else { self.hardware };
+        config.backend = if segment { Backend::Ffmpeg } else { self.backend };
+        if self.codec == Codec::Vp9 && self.alpha_background {
+            config.pix_fmt = Some(PixelFormat::Yuva420p);
+        }
+        config.preset = self.encoding.preset;
+        config.tune = self.encoding.tune;
+        config.gop = self.encoding.gop;
+        config.max_rate = self.encoding.max_rate;
+        config.audio_bitrate = self.encoding.audio_bitrate;
+        config.loop_count = self.encoding.loop_count;
+        config.draft = self.encoding.draft;
+        if let Some(format) = self.encoding.pixel_format {
+            config.pix_fmt = Some(format);
+        }
+        config.input = self.layout;
+        config.loudness = if segment { None } else { self.loudness };
+        config
+    }
+}
+
+struct JoinPlan {
+    config: EncoderConfig,
+    files: Vec<PathBuf>,
+    list: PathBuf,
+}
+
+enum LaneTarget {
+    Video { settings: VideoSettings, files: Vec<PathBuf>, inputs: Vec<AudioInput>, segmented: bool },
+    Frames { sink: Sink },
+}
+
+#[derive(Clone)]
+struct LaneShared {
+    events: Sender<Event>,
+    failures: FailureSlot,
+    assets: AssetResolver,
+    fonts: Arc<FontRegistry>,
+    gpu: Arc<nsh_render::Gpu>,
+    images: ImageStore,
+    layout: FrameLayout,
+    pool: BufferPool,
+    cache: Option<Arc<Mutex<FrameCache>>>,
+    cancel: Cancel,
+    hashes: bool,
+    flatten: bool,
+    opaque: bool,
+}
+
+struct Lane {
+    sink: Option<Arc<Sink>>,
+    pump: Option<thread::JoinHandle<()>>,
+}
+
+struct LaneDone {
+    lane: usize,
+    sender: Sender<usize>,
+}
+
+impl Drop for LaneDone {
+    fn drop(&mut self) {
+        let _ = self.sender.send(self.lane);
+    }
+}
+
+struct Lanes {
+    first: Vec<u32>,
+    total: Vec<u32>,
+    open: Vec<Option<Lane>>,
+    finished: Vec<bool>,
+    done_sender: Sender<usize>,
+    done_receiver: Receiver<usize>,
+    window: usize,
+    target: LaneTarget,
+    shared: LaneShared,
+    queue: Option<SyncSender<Task>>,
+    painters: Vec<thread::JoinHandle<()>>,
+}
+
+impl Lanes {
+    fn start(
+        threads: usize,
+        window: usize,
+        first: Vec<u32>,
+        total: Vec<u32>,
+        target: LaneTarget,
+        shared: LaneShared,
+    ) -> Result<Self, Error> {
+        let (done_sender, done_receiver) = mpsc::channel();
+        let (queue, work) = mpsc::sync_channel::<Task>(threads * 2);
+        let work = Arc::new(Mutex::new(work));
+        let mut painters = Vec::with_capacity(threads);
+        for index in 0..threads {
+            let work = work.clone();
+            let shared = shared.clone();
+            let handle = thread::Builder::new()
+                .name(format!("nsh-motion-paint-{index}"))
+                .spawn(move || {
+                    let failures = shared.failures.clone();
+                    if let Err(error) = paint(work, shared) {
+                        record_failure(&failures, error);
+                    }
+                })
+                .map_err(|error| Error::io("spawning a paint thread", error))?;
+            painters.push(handle);
+        }
+        Ok(Self {
+            open: (0..first.len()).map(|_| None).collect(),
+            finished: vec![false; first.len()],
+            first,
+            total,
+            done_sender,
+            done_receiver,
+            window,
+            target,
+            shared,
+            queue: Some(queue),
+            painters,
+        })
+    }
+
+    fn lane_of(&self, frame: u32) -> usize {
+        self.first.partition_point(|&first| first <= frame).saturating_sub(1)
+    }
+
+    fn is_open(&self, lane: usize) -> bool {
+        self.open[lane].is_some()
+    }
+
+    fn open(&mut self, lane: usize, failures: &FailureSlot, cancel: &Cancel) -> Result<(), Error> {
+        for earlier in self.open[..lane].iter_mut().flatten() {
+            earlier.sink = None;
+        }
+        if lane >= self.window {
+            self.wait_finished(lane - self.window, failures, cancel)?;
+        }
+        let opened = self.spawn(lane)?;
+        self.open[lane] = Some(opened);
+        Ok(())
+    }
+
+    fn wait_finished(&mut self, lane: usize, failures: &FailureSlot, cancel: &Cancel) -> Result<(), Error> {
+        while !self.finished[lane] && self.open[lane].is_some() {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if failures.failed.load(Ordering::Acquire) {
+                return Err(Error::engine(PAINTERS_STOPPED));
+            }
+            match self.done_receiver.recv_timeout(CANCEL_POLL) {
+                Ok(index) => self.finished[index] = true,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn(&mut self, lane: usize) -> Result<Lane, Error> {
+        let (first, total) = (self.first[lane], self.total[lane]);
+        let (sink, pump) = match &mut self.target {
+            LaneTarget::Video { settings, files, inputs, segmented } => {
+                let segmented = *segmented;
+                let mut encoder = settings.encoder(&files[lane], total, segmented);
+                if !segmented {
+                    encoder.audio = std::mem::take(inputs);
+                }
+                encoder.validate().map_err(Error::Media)?;
+                let spawned = Encoder::spawn(encoder)?;
+                let _ = self.shared.events.send(Event::Encoders(vec![spawned.cancel_handle()]));
+                let writer = OrderedWriter::new(spawned, 4)?;
+                let (job_sender, jobs) = mpsc::sync_channel::<FrameJob>(self.painters.len() * 2);
+                let done = LaneDone { lane, sender: self.done_sender.clone() };
+                let events = self.shared.events.clone();
+                let cancel = self.shared.cancel.clone();
+                let failures = self.shared.failures.clone();
+                let (hashes, flatten) = (self.shared.hashes, self.shared.flatten);
+                let pump = thread::Builder::new()
+                    .name(format!("nsh-motion-pump-{lane}"))
+                    .spawn(move || {
+                        let _done = done;
+                        if let Err(error) = pump_frames(writer, jobs, hashes, first, total, events, cancel, flatten) {
+                            record_failure(&failures, error);
+                        }
+                    })
+                    .map_err(|error| Error::io("spawning the frame pump thread", error))?;
+                (Sink::Pump(job_sender), Some(pump))
+            }
+            LaneTarget::Frames { sink } => (sink.clone(), None),
+        };
+        Ok(Lane { sink: Some(Arc::new(sink)), pump })
+    }
+
+    fn sink(&self, lane: usize) -> Result<Arc<Sink>, Error> {
+        self.open[lane].as_ref().and_then(|opened| opened.sink.clone()).ok_or_else(|| Error::engine(PAINTERS_STOPPED))
+    }
+
+    fn dispatch(&self, task: Task) -> Result<(), Error> {
+        let queue = self.queue.as_ref().ok_or_else(|| Error::engine(PAINTERS_STOPPED))?;
+        queue.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED))
+    }
+
+    fn finish(&mut self, failures: &FailureSlot) {
+        self.queue = None;
+        for handle in self.painters.drain(..) {
+            if handle.join().is_err() {
+                record_failure(failures, Error::engine("a paint thread panicked"));
+            }
+        }
+        for opened in self.open.iter_mut().flatten() {
+            opened.sink = None;
+        }
+        for opened in self.open.iter_mut().flatten() {
+            if let Some(pump) = opened.pump.take()
+                && pump.join().is_err()
+            {
+                record_failure(failures, Error::engine("the frame pump panicked"));
+            }
+        }
+    }
+}
+
+fn segment_frame_counts(segments: Segments, total: u32, fps: f64) -> Result<Vec<u32>, Error> {
+    let counts = match segments {
+        Segments::Off => vec![total],
+        Segments::Count(count) => {
+            if !(1..=MAX_SEGMENTS).contains(&count) {
+                return Err(Error::invalid(format!("--segments must be between 1 and {MAX_SEGMENTS}, got {count}")));
+            }
+            let count = count.min(total.max(1));
+            let (each, extra) = (total / count, total % count);
+            (0..count).map(|index| each + u32::from(index < extra)).collect()
+        }
+        Segments::Auto => {
+            let length = ((2.0 * fps).ceil() as u32).max(total.div_ceil(MAX_SEGMENTS)).clamp(1, total.max(1));
+            let mut counts = Vec::new();
+            let mut left = total;
+            while left > 0 {
+                let frames = left.min(length);
+                counts.push(frames);
+                left -= frames;
+            }
+            counts
+        }
+    };
+    Ok(counts)
+}
+
+fn check_segmenting(codec: Codec, backend: Backend, hardware: Hardware) -> Result<(), Error> {
+    if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Av1) {
+        return Err(Error::invalid(format!("--segments writes H.264, HEVC, VP9 or AV1, not {codec}")));
+    }
+    if backend == Backend::Native {
+        return Err(Error::invalid("--segments needs the ffmpeg encoder; use --encoder ffmpeg or drop --segments"));
+    }
+    if nsh_media::resolve_hardware(codec, hardware).map_err(Error::Media)? == Hardware::VideoToolbox {
+        return Err(Error::invalid("--segments needs a software encoder; use --hardware software or drop --segments"));
+    }
+    Ok(())
 }
 
 /// One painter's averaging buffers, reused from frame to frame.
@@ -1442,28 +1873,57 @@ fn blend(
     buffers: &mut BlurBuffers,
     parts: &[(DisplayList, u32)],
     total: u32,
+    output: &FrameOutput,
 ) -> Result<Frame, Error> {
     let Some((first, _)) = parts.first() else {
         return Err(Error::engine("a blended frame has no sub-frames"));
     };
     let width = first.size().width.round().max(1.0) as u32;
     let height = first.size().height.round().max(1.0) as u32;
-    let len = width as usize * height as usize * 4;
+    let size = FrameSize::new(width, height);
+    let len = size.rgba_len();
     buffers.sums.clear();
     buffers.sums.resize(len, 0);
     buffers.scratch.resize(len, 0);
     for (list, weight) in parts {
         painter.paint(list, &mut buffers.scratch)?;
-        accumulate(&buffers.scratch, *weight, &mut buffers.sums);
+        accumulate(&buffers.scratch, *weight, &mut buffers.sums, output.opaque);
     }
-    let mut out = vec![0u8; len];
-    resolve(&buffers.sums, total, &mut out);
-    Frame::new(FrameSize::new(width, height), out).map_err(Error::Media)
+    let mut straight = output.pool.take(len);
+    resolve(&buffers.sums, total, &mut straight);
+    let straight = Frame::pooled(size, FrameLayout::Rgba, straight, &output.pool)?;
+    match output.layout {
+        FrameLayout::Rgba => Ok(straight),
+        FrameLayout::Nv12 => {
+            let mut buffer = output.pool.take(size.pixel_count() * 3 / 2);
+            nv12_from_straight(straight.data(), width as usize, height as usize, &mut buffer)?;
+            Ok(Frame::pooled(size, FrameLayout::Nv12, buffer, &output.pool)?)
+        }
+    }
 }
 
 /// Adds `weight` copies of straight RGBA `pixels` to `sums`: colour premultiplied in linear light, alpha linear.
-fn accumulate(pixels: &[u8], weight: u32, sums: &mut [u32]) {
-    for (pixel, sum) in pixels.as_chunks::<4>().0.iter().zip(sums.as_chunks_mut::<4>().0.iter_mut()) {
+fn accumulate(pixels: &[u8], weight: u32, sums: &mut [u32], opaque: bool) {
+    let pixels = pixels.as_chunks::<4>().0;
+    let sums = sums.as_chunks_mut::<4>().0;
+    if opaque {
+        accumulate_opaque(pixels, weight, sums);
+    } else {
+        accumulate_general(pixels, weight, sums);
+    }
+}
+
+fn accumulate_opaque(pixels: &[[u8; 4]], weight: u32, sums: &mut [[u32; 4]]) {
+    for (pixel, sum) in pixels.iter().zip(sums.iter_mut()) {
+        for channel in 0..3 {
+            sum[channel] += weight * u32::from(SRGB_TO_LINEAR[usize::from(pixel[channel])]);
+        }
+        sum[3] += weight * u32::from(u8::MAX);
+    }
+}
+
+fn accumulate_general(pixels: &[[u8; 4]], weight: u32, sums: &mut [[u32; 4]]) {
+    for (pixel, sum) in pixels.iter().zip(sums.iter_mut()) {
         let alpha = u32::from(pixel[3]);
         for channel in 0..3 {
             let linear = u32::from(SRGB_TO_LINEAR[usize::from(pixel[channel])]);
@@ -1717,6 +2177,7 @@ impl Stepper {
 pub(crate) struct FramePainter {
     painter: Painter,
     blur: BlurBuffers,
+    output: FrameOutput,
 }
 
 impl FramePainter {
@@ -1731,24 +2192,15 @@ impl FramePainter {
         painter.set_font_registry(fonts);
         painter.set_gpu(gpu);
         painter.set_image_store(images);
-        Self { painter, blur: BlurBuffers::default() }
+        Self { painter, blur: BlurBuffers::default(), output: FrameOutput::rgba() }
     }
 
     pub(crate) fn paint(&mut self, stepped: &Stepped) -> Result<Frame, Error> {
         match stepped.parts.as_slice() {
-            [(list, _)] => paint_list(&mut self.painter, list),
-            parts => blend(&mut self.painter, &mut self.blur, parts, stepped.total),
+            [(list, _)] => paint_list(&mut self.painter, list, &self.output, &mut Vec::new()),
+            parts => blend(&mut self.painter, &mut self.blur, parts, stepped.total, &self.output),
         }
     }
-}
-
-/// Paints one display list into a fresh straight-RGBA frame of its size.
-fn paint_list(painter: &mut Painter, list: &DisplayList) -> Result<Frame, Error> {
-    let width = list.size().width.round().max(1.0) as u32;
-    let height = list.size().height.round().max(1.0) as u32;
-    let mut buffer = vec![0u8; width as usize * height as usize * 4];
-    painter.paint(list, &mut buffer)?;
-    Ok(Frame::new(FrameSize::new(width, height), buffer)?)
 }
 
 /// Rejects a JPEG quality outside 1 to 100 before anything is rendered.
@@ -1766,7 +2218,7 @@ fn check_format(format: ImageFormat) -> Result<(), Error> {
     }
 }
 
-/// The video file a render is writing. It is removed unless the render renamed it into place.
+/// The video file, or the segment directory, a render is writing. It is removed unless the render renamed the video into place.
 struct PartialVideo {
     path: PathBuf,
     cancel: Cancel,
@@ -1777,9 +2229,10 @@ impl Drop for PartialVideo {
     fn drop(&mut self) {
         if !self.keep {
             // Best effort: the file may be gone already, or Windows may still hold it.
-            let _ = std::fs::remove_file(&self.path);
+            let _ =
+                if self.path.is_dir() { std::fs::remove_dir_all(&self.path) } else { std::fs::remove_file(&self.path) };
         }
-        self.cancel.close_partial();
+        self.cancel.close_partial(&self.path);
     }
 }
 
@@ -2321,6 +2774,15 @@ fn write_hashes(path: &Path, hashes: &BTreeMap<u32, [u8; 32]>) -> Result<(), Err
 
 #[cfg(test)]
 mod tests {
+    static INJECTION: Mutex<()> = Mutex::new(());
+
+    fn ffmpeg_present() -> bool {
+        std::process::Command::new(nsh_media::ffmpeg_binary())
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
     fn assets_at(dir: &Path) -> AssetResolver {
         AssetResolver::new(dir, &[]).expect("resolves")
     }
@@ -2341,6 +2803,7 @@ mod tests {
         job.concurrency = Some(4);
         let stepped = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let seen = stepped.clone();
+        let _serial = INJECTION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         // No other test of this binary paints this many frames, so none meets the failure.
         INJECTED_PAINT_FAILURE.store(120, Ordering::SeqCst);
         let result = render_frames(&job, move |progress| {
@@ -2351,6 +2814,37 @@ mod tests {
         assert!(error.to_string().contains("an injected paint failure"), "{error}");
         let last = stepped.load(Ordering::SeqCst);
         assert!(last < 300, "stepping stopped at frame {last} of 400, not at the end");
+    }
+
+    #[test]
+    fn a_segment_that_fails_removes_the_segment_directory_and_the_partial_video() {
+        if !ffmpeg_present() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let source = std::fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/animated.tsx"),
+        )
+        .unwrap();
+        let entry = dir.path().join("video.tsx");
+        std::fs::write(&entry, source.replace("durationInFrames={12}", "durationInFrames={400}")).unwrap();
+        let output = dir.path().join("out.mp4");
+        let mut job = RenderJob::new(&entry, &output);
+        job.hardware = Hardware::Software;
+        job.segments = Segments::Count(3);
+        let _serial = INJECTION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        INJECTED_PAINT_FAILURE.store(120, Ordering::SeqCst);
+        let result = render(&job, |_| {});
+        INJECTED_PAINT_FAILURE.store(u32::MAX, Ordering::SeqCst);
+        let error = result.expect_err("the segmented render fails with the painter's error");
+        assert!(error.to_string().contains("an injected paint failure"), "{error}");
+        assert!(!output.exists());
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".nsh-segments-") || name.contains(".partial-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]
@@ -2556,19 +3050,25 @@ mod tests {
         let (pump, jobs) = mpsc::sync_channel(1);
         drop(jobs);
         let (work, tasks) = mpsc::sync_channel(1);
-        work.send(Task::Duplicate { index: 3 }).unwrap();
+        work.send(Task::Duplicate { sink: Arc::new(Sink::Pump(pump)), index: 3 }).unwrap();
         drop(work);
         let (events, _received) = mpsc::channel();
-        let fonts = Arc::new(FontRegistry::new(false));
-        let result = paint(
-            Sink::Pump(pump),
-            Arc::new(Mutex::new(tasks)),
+        let shared = LaneShared {
             events,
-            assets_at(&PathBuf::new()),
-            fonts,
-            nsh_render::Gpu::lazy(),
-            ImageStore::default(),
-        );
+            failures: FailureSlot::default(),
+            assets: assets_at(&PathBuf::new()),
+            fonts: Arc::new(FontRegistry::new(false)),
+            gpu: nsh_render::Gpu::lazy(),
+            images: ImageStore::default(),
+            layout: FrameLayout::Rgba,
+            pool: BufferPool::default(),
+            cache: None,
+            cancel: Cancel::new(),
+            hashes: false,
+            flatten: false,
+            opaque: false,
+        };
+        let result = paint(Arc::new(Mutex::new(tasks)), shared);
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
 
@@ -2601,7 +3101,7 @@ mod tests {
     fn a_blend_of_one_level_returns_that_level() {
         for level in 0..=255u8 {
             let mut sums = vec![0u32; 4];
-            accumulate(&[level, level, level, 255], 3, &mut sums);
+            accumulate(&[level, level, level, 255], 3, &mut sums, true);
             let mut out = [0u8; 4];
             resolve(&sums, 3, &mut out);
             assert_eq!(out, [level, level, level, 255], "level {level}");
@@ -2612,8 +3112,8 @@ mod tests {
     fn a_blend_of_black_and_white_averages_in_linear_light() {
         // Half of linear light is about 188 in sRGB; averaging the 8-bit levels would give 128.
         let mut sums = vec![0u32; 4];
-        accumulate(&[0, 0, 0, 255], 1, &mut sums);
-        accumulate(&[255, 255, 255, 255], 1, &mut sums);
+        accumulate(&[0, 0, 0, 255], 1, &mut sums, true);
+        accumulate(&[255, 255, 255, 255], 1, &mut sums, true);
         let mut out = [0u8; 4];
         resolve(&sums, 2, &mut out);
         assert!((187..=188).contains(&out[0]), "{out:?}");
@@ -2623,8 +3123,8 @@ mod tests {
     #[test]
     fn a_clear_sub_frame_only_lowers_the_alpha() {
         let mut sums = vec![0u32; 4];
-        accumulate(&[255, 0, 0, 255], 1, &mut sums);
-        accumulate(&[0, 0, 0, 0], 1, &mut sums);
+        accumulate(&[255, 0, 0, 255], 1, &mut sums, true);
+        accumulate(&[0, 0, 0, 0], 1, &mut sums, false);
         let mut out = [0u8; 4];
         resolve(&sums, 2, &mut out);
         assert!(out[0] >= 253 && out[1] == 0 && out[2] == 0, "{out:?}");
@@ -2745,5 +3245,126 @@ mod frame_span_tests {
         assert!(range("10s..").is_err(), "a time past the end");
         assert!("5-4".parse::<FrameSpan>().is_err(), "a range that ends before it starts");
         assert!("9..3".parse::<FrameSpan>().is_err(), "a range that ends before it starts");
+    }
+}
+
+#[cfg(test)]
+mod plane_tests {
+    use super::*;
+
+    fn noise(seed: u32) -> impl FnMut() -> u8 {
+        let mut state = seed;
+        move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        }
+    }
+
+    #[test]
+    fn accumulate_gives_the_general_sums_for_mixed_and_for_opaque_pixels() {
+        let mut next = noise(99);
+        let mut mixed = Vec::new();
+        for index in 0..256 {
+            let alpha = if index % 3 == 0 { 255 } else { next() };
+            mixed.extend_from_slice(&[next(), next(), next(), alpha]);
+        }
+        let mut opaque = Vec::new();
+        for _ in 0..256 {
+            opaque.extend_from_slice(&[next(), next(), next(), 255]);
+        }
+        for (pixels, is_opaque) in [(&mixed, false), (&opaque, true)] {
+            let mut fast = vec![0u32; pixels.len()];
+            let mut general = vec![0u32; pixels.len()];
+            accumulate(pixels, 3, &mut fast, is_opaque);
+            let (pixel_chunks, sum_chunks) = (pixels.as_chunks::<4>().0, general.as_chunks_mut::<4>().0);
+            accumulate_general(pixel_chunks, 3, sum_chunks);
+            assert_eq!(fast, general);
+        }
+    }
+
+    #[test]
+    fn discard_partial_removes_every_open_partial_and_segment_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("video.partial-1.mp4");
+        let segments = dir.path().join(".nsh-segments-x");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::create_dir(&segments).unwrap();
+        std::fs::write(segments.join("segment-000.mp4"), b"x").unwrap();
+        let cancel = Cancel::new();
+        cancel.open_partial(file.clone());
+        cancel.open_partial(segments.clone());
+        cancel.discard_partial();
+        assert!(!file.exists());
+        assert!(!segments.exists());
+    }
+
+    #[test]
+    fn a_repeated_key_is_painted_once_and_shares_the_frame() {
+        let output = FrameOutput {
+            layout: FrameLayout::Rgba,
+            pool: BufferPool::default(),
+            cache: Some(Arc::new(Mutex::new(FrameCache::default()))),
+            opaque: false,
+        };
+        let key = [7u8; 32];
+        let mut paints = 0;
+        let mut paint = || -> Result<Frame, Error> {
+            paints += 1;
+            Ok(Frame::filled(FrameSize::new(2, 2), [1, 2, 3, 255]))
+        };
+        let first = cached_frame(&output, key, &mut paint).unwrap();
+        let second = cached_frame(&output, key, &mut paint).unwrap();
+        assert_eq!(paints, 1);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn segments_cut_at_lengths_that_depend_on_the_frame_count_only() {
+        assert_eq!(segment_frame_counts(Segments::Off, 10, 30.0).unwrap(), vec![10]);
+        assert_eq!(segment_frame_counts(Segments::Count(3), 10, 30.0).unwrap(), vec![4, 3, 3]);
+        assert_eq!(segment_frame_counts(Segments::Count(4), 10, 30.0).unwrap(), vec![3, 3, 2, 2]);
+        assert_eq!(segment_frame_counts(Segments::Count(3), 2, 30.0).unwrap(), vec![1, 1]);
+        assert_eq!(segment_frame_counts(Segments::Count(3), 1, 30.0).unwrap(), vec![1]);
+        assert_eq!(segment_frame_counts(Segments::Auto, 1800, 30.0).unwrap().len(), 30);
+        assert_eq!(segment_frame_counts(Segments::Auto, 60, 30.0).unwrap(), vec![60]);
+        assert_eq!(segment_frame_counts(Segments::Auto, 18_000, 30.0).unwrap().len(), 128);
+        assert!(segment_frame_counts(Segments::Count(0), 10, 30.0).is_err());
+        assert!(segment_frame_counts(Segments::Count(129), 1000, 30.0).is_err());
+    }
+
+    #[test]
+    fn segments_need_a_software_h264_hevc_vp9_or_av1_encoder_from_ffmpeg() {
+        assert!(check_segmenting(Codec::H264, Backend::Auto, Hardware::Software).is_ok());
+        assert!(check_segmenting(Codec::Av1, Backend::Ffmpeg, Hardware::Auto).is_ok());
+        assert!(check_segmenting(Codec::ProRes422, Backend::Auto, Hardware::Software).is_err());
+        assert!(check_segmenting(Codec::Gif, Backend::Auto, Hardware::Software).is_err());
+        assert!(check_segmenting(Codec::H264, Backend::Native, Hardware::Software).is_err());
+        assert!(check_segmenting(Codec::H264, Backend::Auto, Hardware::VideoToolbox).is_err());
+    }
+
+    #[test]
+    fn the_cache_evicts_the_least_recently_used_frame_past_its_frame_limit() {
+        let frame = |value: u8| Frame::filled(FrameSize::new(1, 1), [value, 0, 0, 255]);
+        let mut cache = FrameCache::with_limits(2, 1 << 20);
+        cache.insert([1; 32], frame(1));
+        cache.insert([2; 32], frame(2));
+        assert!(cache.get(&[1; 32]).is_some());
+        cache.insert([3; 32], frame(3));
+        assert!(cache.get(&[2; 32]).is_none(), "the least recently used frame goes first");
+        assert!(cache.get(&[1; 32]).is_some());
+        assert!(cache.get(&[3; 32]).is_some());
+    }
+
+    #[test]
+    fn the_cache_holds_no_more_pixel_bytes_than_its_limit() {
+        let frame = Frame::filled(FrameSize::new(2, 2), [1, 2, 3, 4]);
+        let mut cache = FrameCache::with_limits(64, 40);
+        cache.insert([1; 32], frame.clone());
+        cache.insert([2; 32], frame.clone());
+        cache.insert([3; 32], frame.clone());
+        assert!(cache.get(&[1; 32]).is_none());
+        assert!(cache.get(&[2; 32]).is_some());
+        assert!(cache.get(&[3; 32]).is_some());
+        assert!(cache.bytes <= 40);
     }
 }

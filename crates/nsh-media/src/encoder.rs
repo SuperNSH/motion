@@ -7,7 +7,9 @@ use crate::apple::{AppleCancel, AppleEncoder};
 use crate::gstreamer::GStreamerEncoder;
 #[cfg(target_os = "windows")]
 use crate::windows::WindowsEncoder;
-use crate::{Codec, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Frame, Hardware, MediaError};
+use crate::{
+    Codec, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Frame, FrameLayout, Hardware, MediaError,
+};
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -52,7 +54,8 @@ impl Encoder {
             }
             Backend::Auto => {
                 let native_supported = native_codec_supported(config.codec);
-                let fallback = config.clone();
+                let mut fallback = config.clone();
+                fallback.input = FrameLayout::Rgba;
                 match FfmpegEncoder::spawn(config) {
                     Ok(encoder) => Ok(Self::Ffmpeg(encoder)),
                     Err(MediaError::FfmpegNotFound { .. }) if native_supported && ffmpeg_path_unset() => {
@@ -88,6 +91,9 @@ impl Encoder {
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         match self {
             Self::Ffmpeg(encoder) => encoder.write_frame(frame),
+            _ if frame.layout() != FrameLayout::Rgba => {
+                Err(MediaError::invalid_frame("the native encoders take straight RGBA frames"))
+            }
             #[cfg(target_os = "macos")]
             Self::Apple(encoder) => encoder.write_frame(frame),
             #[cfg(target_os = "windows")]
@@ -159,6 +165,9 @@ impl EncoderCancel {
 }
 
 fn reject_ffmpeg_only(config: &EncoderConfig) -> Result<(), MediaError> {
+    if config.input != FrameLayout::Rgba {
+        return Err(MediaError::invalid_config("NV12 frames need the ffmpeg encoder; use --encoder ffmpeg"));
+    }
     match config.ffmpeg_only_option() {
         Some(flag) => Err(MediaError::invalid_config(format!("{flag} needs ffmpeg; use --encoder ffmpeg"))),
         None => Ok(()),

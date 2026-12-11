@@ -478,7 +478,7 @@ let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progre
 
 - `RenderJob`: `entry`, `composition`, `output`, `codec`, `crf`, `bitrate`, `hardware`, `backend`, `frames`,
   `concurrency`, `scale`, `props`, `frame_hashes`, `motion_blur` (`None` uses the composition's setting),
-  `system_fonts`, `fps` (overrides the composition's), `cancel` (a `Cancel` handle) and `extensions`.
+  `system_fonts`, `fps` (overrides the composition's), `cancel` (a `Cancel` handle), `extensions` and `segments` (`Segments::Off` by default, `Segments::Count(n)` or `Segments::Auto`; the flag is described in the output reference).
 - `Extensions` (`Extensions::default()` is nsh/base; `with_ui_set` adds an app crate's `__nsh_native_module()`) on
   `RenderJob::extensions`, `StillJob::extensions`, `FramesJob::extensions` and `CompileOptions::extensions`: the UI sets an
   entry may import beyond nsh/base's.
