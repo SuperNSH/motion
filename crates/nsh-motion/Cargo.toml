@@ -20,6 +20,7 @@ path = "src/main.rs"
 declarations = ["nsh-core/declarations"]
 
 [dependencies]
+base64 = { workspace = true }
 blake3 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { workspace = true }
