@@ -40,6 +40,8 @@ const MAX_LEAD_FRAMES: usize = 600;
 const READ_AHEAD: usize = 6;
 const READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
 const WINDOW_BYTES: usize = 32 * 1024 * 1024;
+const BACKWARD_WINDOW_BYTES: usize = 256 * 1024 * 1024;
+const BACKWARD_STEP: usize = 2;
 const MIN_WINDOW: usize = 1;
 const MAX_WINDOW: usize = 256;
 /// The most decoders a pool runs when every one of them was used in the current pass: beyond the pool's limit, a
@@ -729,14 +731,19 @@ impl Decoders {
     pub fn frame(&mut self, source: &VideoSource, k: usize) -> Result<Picture, MediaError> {
         let k = k.min(source.info().frames().saturating_sub(1));
         self.stamp += 1;
-        let slot = self.slot_for(source, k);
-        self.readers[slot].stamp = self.stamp;
-        self.readers[slot].pass = self.pass;
-        if let Some(picture) = self.readers[slot].get(source, k) {
-            return Ok(picture);
+        let (stamp, pass) = (self.stamp, self.pass);
+        for reader in &mut self.readers {
+            if let Some(picture) = reader.get(source, k) {
+                (reader.stamp, reader.pass) = (stamp, pass);
+                return Ok(picture);
+            }
         }
+        let backward = self.backward_slot(source, k);
+        let slot = backward.unwrap_or_else(|| self.slot_for(source, k));
+        (self.readers[slot].stamp, self.readers[slot].pass) = (stamp, pass);
         if self.needs_restart(slot, source, k) {
-            self.restart(slot, source, k)?;
+            let window = if backward.is_some() { BACKWARD_WINDOW_BYTES } else { WINDOW_BYTES };
+            self.restart(slot, source, k, window)?;
         }
         if let Some(picture) = self.advance(slot, k)? {
             return Ok(picture);
@@ -764,6 +771,13 @@ impl Decoders {
         self.readers.retain(|reader| pass.saturating_sub(reader.pass) <= IDLE_PASSES);
     }
 
+    fn backward_slot(&self, source: &VideoSource, k: usize) -> Option<usize> {
+        self.readers.iter().position(|reader| {
+            reader.source.path() == source.path()
+                && reader.window.front().is_some_and(|(first, _)| *first > k && first - k <= BACKWARD_STEP)
+        })
+    }
+
     fn live(&self) -> usize {
         self.readers.iter().filter(|reader| reader.feed.is_some()).count()
     }
@@ -784,9 +798,9 @@ impl Decoders {
         self.readers.len() - 1
     }
 
-    /// The reader for frame `k`: the one whose last frame is nearest before it, within the ahead limit; else the
-    /// one a backward move (a loop's wrap) left; else a reader below the limit; else one that no frame of this pass
-    /// used, the least recently used of them; else a new reader up to the hard cap; else the least recently used.
+    /// The reader for frame `k`: the one whose last frame is nearest before it, within the ahead limit; else one of
+    /// this file that neither this pass nor the last used; else a reader below the limit; else one of any file that
+    /// neither pass used; else a new reader up to the hard cap; else the least recently used.
     fn slot_for(&mut self, source: &VideoSource, k: usize) -> usize {
         let pts = &source.info().pts;
         let near = self
@@ -800,29 +814,28 @@ impl Decoders {
         if let Some((_, slot)) = near {
             return slot;
         }
-        let last_used = self
+        let idle = |reader: &Reader| reader.pass + 1 < self.pass;
+        let left = self
             .readers
             .iter()
             .enumerate()
-            .filter(|(_, reader)| reader.source.path() == source.path())
+            .filter(|(_, reader)| idle(reader) && reader.source.path() == source.path())
             .max_by_key(|(_, reader)| reader.stamp)
-            .map(|(slot, reader)| (slot, reader.held().map(|(at, _)| *at)));
-        if let Some((slot, Some(at))) = last_used
-            && at > k
-        {
+            .map(|(slot, _)| slot);
+        if let Some(slot) = left {
             return slot;
         }
         if self.live() < self.limit {
             return self.free_slot(source);
         }
-        let idle = self
+        let unused = self
             .readers
             .iter()
             .enumerate()
-            .filter(|(_, reader)| reader.pass < self.pass)
+            .filter(|(_, reader)| idle(reader))
             .min_by_key(|(_, reader)| reader.stamp)
             .map(|(slot, _)| slot);
-        if let Some(slot) = idle {
+        if let Some(slot) = unused {
             return slot;
         }
         if self.live() < HARD_DECODER_CAP {
@@ -848,7 +861,7 @@ impl Decoders {
 
     /// Starts the reader's decoder at the keyframe that frame `k` decodes from, and reads on from there. The
     /// decoder it replaces is killed and reaped first.
-    fn restart(&mut self, slot: usize, source: &VideoSource, k: usize) -> Result<(), MediaError> {
+    fn restart(&mut self, slot: usize, source: &VideoSource, k: usize, window: usize) -> Result<(), MediaError> {
         let start = source.info().decode_start(k);
         let frame_len = FrameSize::new(source.info().width, source.info().height).rgba_len();
         let ahead = self.read_ahead_frames(slot, frame_len);
@@ -856,7 +869,7 @@ impl Decoders {
         reader.feed = None;
         reader.window.clear();
         reader.source = source.clone();
-        reader.window_len = (WINDOW_BYTES / frame_len.max(1)).clamp(MIN_WINDOW, MAX_WINDOW);
+        reader.window_len = (window / frame_len.max(1)).clamp(MIN_WINDOW, MAX_WINDOW);
         reader.feed = Some(Feed::open(source, start, &self.killer, ahead)?);
         self.starts += 1;
         Ok(())

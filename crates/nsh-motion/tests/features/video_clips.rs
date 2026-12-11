@@ -405,7 +405,7 @@ fn idle_clips_give_way_when_a_pass_needs_other_clips() {
             assert_eq!(picture.rgba().as_slice()[..4], tagged(pass as u32, clip as u32), "clip {clip} at pass {pass}");
         }
         decoders.end_pass();
-        assert!(killer.running() <= limit, "pass {pass}: {} decoders run", killer.running());
+        assert!(killer.running() <= 2 * limit, "pass {pass}: {} decoders run", killer.running());
     }
     assert!(decoders.starts() >= 20, "the pool restarted {} decoders", decoders.starts());
     drop(decoders);
@@ -543,4 +543,24 @@ fn an_animated_image_wraps_after_its_last_frame_is_held_for_its_own_delay() {
     for (frame, pixel) in shown.iter().enumerate() {
         assert_eq!(colour_name(*pixel), held_colour(frame as f64 / 30.0), "composition frame {frame}");
     }
+}
+
+#[test]
+fn clips_of_one_file_at_different_times_keep_their_own_decoders() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("apart");
+    let killer = DecoderKill::default();
+    let path = lossless_clip(dir.path(), "clip.mov", 30, 240);
+    let source = VideoSource::open(&path, &killer).expect("the clip probes");
+    let mut decoders = Decoders::new(killer, 4);
+    for pass in 0..60usize {
+        for index in [100 + pass, pass, 239 - pass] {
+            let picture = decoders.frame(&source, index).expect("a frame");
+            assert_eq!(clip_index(picture.rgba().as_slice()[..4].try_into().expect("a pixel")), index as u32);
+        }
+        decoders.end_pass();
+    }
+    assert!(decoders.starts() <= 5, "the pool started {} decoders", decoders.starts());
 }

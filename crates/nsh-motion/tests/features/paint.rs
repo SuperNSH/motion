@@ -91,7 +91,7 @@ fn a_repeated_photo_paints_the_same_pixels_each_time() {
 
 #[test]
 fn the_reel_shows_its_progress_bar_up_to_the_frame() {
-    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/features/p20.tsx");
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/features/paint.tsx");
     let (width, pixels) = render(&example, 290, Some("paint"));
     assert_eq!(width, 1920);
     assert!(at(width, &pixels, 1700, 980)[2] > 200, "the bar is filled at x = 1700");
