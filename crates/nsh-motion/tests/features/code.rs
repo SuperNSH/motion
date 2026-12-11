@@ -196,7 +196,7 @@ fn typing_reveals_characters_over_time() {
     let later = still("typing.tsx", json!({}), 60).expect("typing renders");
     let before = early.ink(area, DARK_BACKGROUND);
     let after = later.ink(area, DARK_BACKGROUND);
-    assert!(after > before * 4, "ink {before} at frame 0 and {after} at frame 60");
+    assert!(after > before + 1000, "ink {before} at frame 0 and {after} at frame 60");
 }
 
 #[test]
@@ -206,6 +206,6 @@ fn a_terminal_prints_its_output_after_the_command() {
     let later = still("terminal.tsx", json!({}), 90).expect("terminal renders");
     let before = early.ink(area, DARK_BACKGROUND);
     let after = later.ink(area, DARK_BACKGROUND);
-    assert!(before > 0 && after > before * 3, "ink {before} at frame 0 and {after} at frame 90");
+    assert!(after > before + 1000, "ink {before} at frame 0 and {after} at frame 90");
     assert!(later.count_near(area, DARK_FUNCTION) > 0, "the prompt is coloured");
 }

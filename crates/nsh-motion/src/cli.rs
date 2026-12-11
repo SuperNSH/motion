@@ -774,7 +774,14 @@ fn command_json(command: &Cmd) -> bool {
         Cmd::Batch(args) => args.json,
         Cmd::Doctor(args) => args.json,
         Cmd::Check(args) => args.json,
-        Cmd::Strip(_) | Cmd::Diff(_) | Cmd::Bench(_) | Cmd::Init { .. } | Cmd::Preview(_) | Cmd::Dev(_) | Cmd::Skill(_) | Cmd::Mcp => false,
+        Cmd::Strip(_)
+        | Cmd::Diff(_)
+        | Cmd::Bench(_)
+        | Cmd::Init { .. }
+        | Cmd::Preview(_)
+        | Cmd::Dev(_)
+        | Cmd::Skill(_)
+        | Cmd::Mcp => false,
     }
 }
 

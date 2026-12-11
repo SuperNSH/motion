@@ -190,6 +190,7 @@ function entriesOf(lines: unknown): TerminalEntry[] {
 
 function columnOf(character: string): number {
   const code = character.codePointAt(0) ?? 0;
+  if (code < WIDE_RANGES[0][0]) return 1;
   return WIDE_RANGES.some(([first, last]) => code >= first && code <= last) ? 2 : 1;
 }
 

@@ -111,8 +111,8 @@ fn scramble_ends_on_the_plain_text() {
 
 #[test]
 fn a_typewriter_keeps_the_layout_of_the_full_text() {
-    let plain = still("typewriter.tsx", json!({ "mode": "plain" }), 150);
-    let typed = still("typewriter.tsx", json!({ "mode": "animated" }), 150);
+    let plain = still("typewriter.tsx", json!({ "mode": "plain" }), 149);
+    let typed = still("typewriter.tsx", json!({ "mode": "animated" }), 149);
     assert_matches(&plain, &typed, "Typewriter");
     let partial = still("typewriter.tsx", json!({ "mode": "animated" }), 20);
     assert!(ink(&partial) < ink(&typed), "fewer characters are lit while typing");

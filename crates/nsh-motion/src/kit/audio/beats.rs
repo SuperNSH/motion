@@ -103,10 +103,10 @@ fn tempo_period(onsets: &[f32], frame_rate: f64) -> Option<f64> {
     let half = ((min_lag + best) as f64 / 2.0 + 0.5).floor() as usize;
     if (min_lag..=max_lag).contains(&half) {
         let faster = half.saturating_sub(1).max(min_lag)..=(half + 1).min(max_lag);
-        if let Some(fast) = faster.max_by(|&a, &b| raw[a - min_lag].total_cmp(&raw[b - min_lag])) {
-            if raw[fast - min_lag] >= OCTAVE_RATIO * raw[best] {
-                best = fast - min_lag;
-            }
+        if let Some(fast) = faster.max_by(|&a, &b| raw[a - min_lag].total_cmp(&raw[b - min_lag]))
+            && raw[fast - min_lag] >= OCTAVE_RATIO * raw[best]
+        {
+            best = fast - min_lag;
         }
     }
     let mut lag = (min_lag + best) as f64;
