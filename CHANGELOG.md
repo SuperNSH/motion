@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: transitions gain push, slide-fade, blur, iris, circle-reveal, clock-wipe, blinds, barn-door, diagonal-wipe, flip, cube, none, dip-to-color, glitch and the shader transitions dissolve, ripple, swirl, burn and pixelate; eight directions; `linearTiming`, `springTiming`, `useTransitionProgress` and an item's `overlay`. A camera with `Camera`, `CameraLayer`, `cameraPath`, `shake`, `KenBurns`, `Trail` and `MotionBlurTrail`.
 - `nsh-motion skill` prints a guide that teaches AI coding agents to make videos; `skills/nsh-motion/` holds it.
 - `nsh-motion`: `volume` on `<Audio>` and `<Video>` takes a function of the frame, for fades and ducking, and `<Audio loop>` repeats a clip.
 - `nsh-media`: `AudioInput` has `envelope`, `looped`, `loop_length_s` and `loop_offset_s`.

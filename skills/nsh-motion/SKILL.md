@@ -275,7 +275,7 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 Import these from `"nsh-motion"`. This table is the core. More features have their own pages: run
 `nsh-motion skill <page>` with `animation`, `timeline`, `timing`, `video`, `data`, `transitions`, `captions`, `text`, `shapes`, `effects`, `audio`, `charts`, `code`, `blocks`, `output`, `review`.
 
-Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`, `CaptionWord`, `CaptionPage`, `CaptionsProps`.
+Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`, `TransitionType`, `TransitionTiming`, `LinearTiming`, `SpringTiming`, `CaptionWord`, `CaptionPage`, `CaptionsProps`.
 
 | Export | Signature | Notes |
 |---|---|---|
@@ -286,8 +286,11 @@ Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezePr
 | `Freeze` | `<Freeze frame children />` | Children see `frame` at every frame. |
 | `AbsoluteFill` | `<AbsoluteFill style? children />` | A layer covering the whole frame. |
 | `series` | `series(items: SeriesItem[]): JSX.Element[]` | Items `{ durationInFrames, offset?, component }` run end to end. Call it inline in JSX. |
-| `transitionSeries` | `transitionSeries(items: TransitionItem[]): JSX.Element[]` | As `series`; an item may set `transition: { type, durationInFrames, direction?, easing? }`. |
-| `transitionSeriesDuration` | `(items: TransitionItem[]) => number` | Total frames of a transition series. |
+| `transitionSeries` | `transitionSeries(items: TransitionItem[]): JSX.Element[]` | As `series`; an item may set `transition: { type, durationInFrames \| timing, direction?, overlay? }`. |
+| `transitionSeriesDuration` | `(items: TransitionItem[], fps?: number) => number` | Total frames of a transition series; `fps` is needed for a spring timing. |
+| `linearTiming` | `linearTiming({ durationInFrames, easing? }): TransitionTiming` | A transition of fixed length. |
+| `springTiming` | `springTiming({ config? }): TransitionTiming` | A transition whose length is the spring's settle time. |
+| `useTransitionProgress` | `() => () => number` | The eased progress of the transition the calling item is in. Call the result in JSX. |
 | `useCurrentFrame` | `() => () => number` | The frame, local to the nearest `Sequence`. Call the result in JSX. |
 | `useAnimatedFrame` | `() => AnimatedNode` | The frame as a native value for `opacity`, `translate` and similar styles. |
 | `useVideoConfig` | `() => { width, height, fps, durationInFrames }` | Size, rate and length of the selected composition. |
