@@ -1627,7 +1627,7 @@ fn parse_loudness(stderr: &str) -> Result<Option<LoudnessMeasure>, MediaError> {
     let block = stderr
         .rfind('{')
         .and_then(|open| stderr[open..].find('}').map(|close| &stderr[open..=open + close]))
-        .ok_or_else(&unreadable)?;
+        .ok_or_else(unreadable)?;
     let json: serde_json::Value = serde_json::from_str(block).map_err(|_| unreadable())?;
     // why: loudnorm reports -inf when no 400 ms gating block clears the gate: silence, or a span under 0.4 s.
     if json.get("input_i").and_then(serde_json::Value::as_str) == Some("-inf") {
@@ -1638,7 +1638,7 @@ fn parse_loudness(stderr: &str) -> Result<Option<LoudnessMeasure>, MediaError> {
             .and_then(serde_json::Value::as_str)
             .and_then(|text| text.parse::<f64>().ok())
             .filter(|value| value.is_finite())
-            .ok_or_else(&unreadable)
+            .ok_or_else(unreadable)
     };
     Ok(Some(LoudnessMeasure {
         integrated_lufs: field("input_i")?,
