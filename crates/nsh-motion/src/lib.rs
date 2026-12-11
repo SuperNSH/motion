@@ -18,12 +18,14 @@ pub mod init;
 mod kit;
 mod mcp;
 pub mod preview;
+mod remote;
 pub mod render;
 mod report;
 pub mod review;
 mod runner;
 mod skill;
 mod video;
+mod voice;
 pub mod watch;
 
 pub use assets::AssetResolver;

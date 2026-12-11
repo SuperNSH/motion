@@ -11,8 +11,12 @@ use crate::assets::AssetResolver;
 
 mod audio;
 mod code;
+mod fonts;
+mod lottie;
 mod media;
+mod tex;
 mod text;
+mod three;
 
 const KIT_CALL: &str = "nsh-motion:kit";
 
@@ -36,7 +40,7 @@ impl Kit {
     }
 
     fn run(&self, name: &str, args: &Value) -> Result<Value, String> {
-        [text::run, audio::run, code::run, media::run]
+        [text::run, audio::run, code::run, media::run, fonts::run, lottie::run, tex::run, three::run]
             .iter()
             .find_map(|module| module(name, args, self))
             .unwrap_or_else(|| Err(format!("nsh-motion has no `{name}`")))

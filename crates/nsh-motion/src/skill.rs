@@ -21,6 +21,15 @@ const REFERENCE: &[(&str, &str)] = &[
     ("blocks", include_str!("../../../skills/nsh-motion/reference/blocks.md")),
     ("output", include_str!("../../../skills/nsh-motion/reference/output.md")),
     ("review", include_str!("../../../skills/nsh-motion/reference/review.md")),
+    ("lottie", include_str!("../../../skills/nsh-motion/reference/lottie.md")),
+    ("three", include_str!("../../../skills/nsh-motion/reference/three.md")),
+    ("morph", include_str!("../../../skills/nsh-motion/reference/morph.md")),
+    ("tex", include_str!("../../../skills/nsh-motion/reference/tex.md")),
+    ("geo", include_str!("../../../skills/nsh-motion/reference/geo.md")),
+    ("fonts", include_str!("../../../skills/nsh-motion/reference/fonts.md")),
+    ("voice", include_str!("../../../skills/nsh-motion/reference/voice.md")),
+    ("templates", include_str!("../../../skills/nsh-motion/reference/templates.md")),
+    ("studio", include_str!("../../../skills/nsh-motion/reference/studio.md")),
 ];
 
 /// The reference page of `area`, such as `effects`.

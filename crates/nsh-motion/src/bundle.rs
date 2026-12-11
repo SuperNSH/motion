@@ -51,6 +51,13 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("transitions.tsx", include_str!("../../../tsx/transitions.tsx")),
     ("video.tsx", include_str!("../../../tsx/video.tsx")),
     ("gain.ts", include_str!("../../../tsx/gain.ts")),
+    ("lottie.tsx", include_str!("../../../tsx/lottie.tsx")),
+    ("three.tsx", include_str!("../../../tsx/three.tsx")),
+    ("morph.tsx", include_str!("../../../tsx/morph.tsx")),
+    ("tex.tsx", include_str!("../../../tsx/tex.tsx")),
+    ("geo.tsx", include_str!("../../../tsx/geo.tsx")),
+    ("fonts.ts", include_str!("../../../tsx/fonts.ts")),
+    ("narration.tsx", include_str!("../../../tsx/narration.tsx")),
 ];
 
 /// The player's modules, written beside the authoring module: a render imports them only through the
