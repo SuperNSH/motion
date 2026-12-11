@@ -6,6 +6,12 @@ The files `crates/nsh-render/fonts/Inter-Regular.ttf`, `Inter-SemiBold.ttf` and 
 Inter 4.1 by Rasmus Andersson, licensed under the SIL Open Font License, Version 1.1. The license
 text is `crates/nsh-render/fonts/Inter-OFL.txt`.
 
+## Natural Earth
+
+The country outlines in `tsx/geo-data.ts` are the Natural Earth 1:110m admin-0 countries
+(`ne_110m_admin_0_countries`), which are in the public domain. Natural Earth asks for no attribution; the source is
+https://www.naturalearthdata.com. `scripts/geo_data.py` converts the GeoJSON file into the data module.
+
 ## symphonia
 
 The audio decoding of the native Windows and Linux encoders uses symphonia 0.5 by Philip Deljanov and contributors,
