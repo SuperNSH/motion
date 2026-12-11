@@ -1,11 +1,14 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use nsh_motion_3d::{Assets, ModelPart, Texture};
 use nsh_scene::{
     DisplayItem, DisplayList,
-    display::{ImageItem, Pixels, Size},
+    display::{ImageItem, PixelBytes, Pixels, Size},
 };
 
 use crate::{Error, assets::AssetResolver, render::resolve_media};
@@ -20,6 +23,7 @@ const MAX_RENDERED: usize = 8;
 pub(crate) struct ThreeScenes {
     assets: Arc<AssetResolver>,
     state: Mutex<State>,
+    rendering: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -34,7 +38,7 @@ struct State {
 
 impl ThreeScenes {
     pub(crate) fn new(assets: Arc<AssetResolver>) -> Self {
-        Self { assets, state: Mutex::new(State::default()) }
+        Self { assets, state: Mutex::new(State::default()), rendering: Arc::default() }
     }
 
     pub(crate) fn store(&self, scene: &str) -> Result<String, Error> {
@@ -83,7 +87,7 @@ impl ThreeScenes {
             }
             image.key = Arc::from("nsh-motion-3d:unseen");
             image.pixels =
-                Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]), premultiplied: false }));
+                Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]).into(), premultiplied: false }));
             return Ok(());
         }
         let rest = image.key.strip_prefix(CARRIER).unwrap_or_default().to_owned();
@@ -118,8 +122,15 @@ impl ThreeScenes {
         let mut loader = Loader { assets: &self.assets, models: &mut state.models, textures: &mut state.textures };
         let scene =
             nsh_motion_3d::parse_scene(&description, &mut loader).map_err(|error| Error::invalid(error.message()))?;
-        let image = nsh_motion_3d::render(&scene, width, height, 0).map_err(|error| Error::invalid(error.message()))?;
-        let pixels = Arc::new(Pixels { width, height, rgba: Arc::new(image.rgba), premultiplied: false });
+        let rendering = self.rendering.clone();
+        let rgba = PixelBytes::lazy(move || {
+            let busy = rendering.fetch_add(1, Ordering::Relaxed) + 1;
+            let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+            let image = nsh_motion_3d::render(&scene, width, height, (cores / busy).max(1));
+            rendering.fetch_sub(1, Ordering::Relaxed);
+            image.map(|image| image.rgba).map_err(|error| error.message().to_owned())
+        });
+        let pixels = Arc::new(Pixels { width, height, rgba, premultiplied: false });
         state.rendered.push_back((key, pixels.clone()));
         while state.rendered.len() > MAX_RENDERED {
             state.rendered.pop_front();

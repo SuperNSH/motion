@@ -206,6 +206,7 @@ impl Painter {
         if self.fonts.sync(&self.registry, version) {
             self.paragraphs.clear();
         }
+        load_pixels(list)?;
         self.pixel_ratio = list.pixel_ratio();
         let mut surface = match self.surface.take() {
             Some(surface) if self.surface_size == (width, height) => surface,
@@ -853,17 +854,32 @@ fn raise_cache_limits() {
     });
 }
 
+fn load_pixels(list: &DisplayList) -> Result<(), RenderError> {
+    let mut failure = None;
+    list.visit(&mut |item| {
+        if let DisplayItem::Image(image) = item
+            && let Some(pixels) = &image.pixels
+            && failure.is_none()
+            && let Err(message) = pixels.rgba.load()
+        {
+            failure = Some(RenderError::ImageDecode { key: image.key.to_string(), message: message.to_owned() });
+        }
+    });
+    failure.map_or(Ok(()), Err)
+}
+
 /// An image over `pixels`, copied into Skia. A frame's pixels are new every frame, so the copy is not cached;
 /// `None` when the byte count does not match the size.
 fn pixel_image(pixels: &Pixels) -> Option<Image> {
     let row_bytes = pixels.width as usize * 4;
-    if pixels.width == 0 || pixels.height == 0 || pixels.rgba.len() != row_bytes * pixels.height as usize {
+    let bytes = pixels.rgba.load().ok()?;
+    if pixels.width == 0 || pixels.height == 0 || bytes.len() != row_bytes * pixels.height as usize {
         return None;
     }
     let alpha = if pixels.premultiplied { AlphaType::Premul } else { AlphaType::Unpremul };
     let info = ImageInfo::new((pixels.width as i32, pixels.height as i32), ColorType::RGBA8888, alpha, None);
     // Skia keeps the owner for as long as the data lives: the bytes are shared, not copied.
-    images::raster_from_data(&info, Data::new_with_owner(SharedBytes(Arc::clone(&pixels.rgba))), row_bytes)
+    images::raster_from_data(&info, Data::new_with_owner(SharedBytes(Arc::clone(bytes))), row_bytes)
 }
 
 /// The bytes of a pixel image, as Skia's data owner.

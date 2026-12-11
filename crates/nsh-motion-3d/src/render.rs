@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
@@ -27,6 +30,8 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     if !matches!(scene.antialias, 1 | 2 | 4) {
         return Err(Error::new(format!("Scene3D: antialias must be 1, 2 or 4, not {}", scene.antialias)));
     }
+    let threads =
+        if threads == 0 { std::thread::available_parallelism().map_or(1, |count| count.get()) } else { threads };
     let camera = scene.camera;
     let view = Mat4::look_at_rh(camera.position, camera.target, camera_up(&camera));
     let aspect = width as f32 / height as f32;
@@ -40,7 +45,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     for object in &scene.objects {
         ingest(object, camera.position, &mut materials, &mut triangles)?;
     }
-    let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles) } else { None };
+    let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, threads) } else { None };
     let lighting = Lighting::new(&scene.lights, scene.environment, shadow);
     let mut screen = raster::project(&triangles, &materials, view_projection, camera.position, (width, height));
     raster::order(&mut screen);
@@ -176,7 +181,7 @@ fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     (b - a).cross(c - a).normalize_or(Vec3::Y)
 }
 
-fn shadow_map(lights: &[Light], triangles: &[WTri]) -> Option<ShadowMap> {
+fn shadow_map(lights: &[Light], triangles: &[WTri], threads: usize) -> Option<ShadowMap> {
     let light = lights.iter().find(|light| light.kind == LightKind::Directional)?;
     let casters: Vec<[Vec3; 3]> =
         triangles.iter().filter(|tri| tri.casts_shadow).map(|tri| tri.vertices.map(|vertex| vertex.world)).collect();
@@ -190,7 +195,7 @@ fn shadow_map(lights: &[Light], triangles: &[WTri]) -> Option<ShadowMap> {
     let center = (low + high) / 2.0;
     let radius = casters.iter().flatten().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
     let to_light = (light.position - light.target).normalize_or(Vec3::Y);
-    Some(ShadowMap::build(&casters, to_light, center, radius))
+    Some(ShadowMap::build(&casters, to_light, center, radius, threads))
 }
 
 fn paint(
@@ -202,9 +207,7 @@ fn paint(
     background: Option<Vec4>,
 ) -> Vec<Vec<[u8; 4]>> {
     let tile_count = bins.len();
-    let workers =
-        if threads == 0 { std::thread::available_parallelism().map_or(1, |count| count.get()) } else { threads };
-    let workers = workers.clamp(1, tile_count);
+    let workers = threads.clamp(1, tile_count);
     let next = AtomicUsize::new(0);
     let samples = drawing.samples as usize;
     let mut tiles: Vec<Vec<[u8; 4]>> = vec![Vec::new(); tile_count];
@@ -251,6 +254,7 @@ fn encode_tile(tile: Tile, color: &[[f32; 4]], samples: usize, background: Optio
     let stride = tile.width as usize * samples;
     let weight = 1.0 / (samples * samples) as f32;
     let mut pixels = Vec::with_capacity((tile.width * tile.height) as usize);
+    let empty = encode_pixel(Vec3::ZERO, 0.0, background);
     for py in 0..tile.height as usize {
         for px in 0..tile.width as usize {
             let mut sum = [0.0f32; 4];
@@ -262,11 +266,24 @@ fn encode_tile(tile: Tile, color: &[[f32; 4]], samples: usize, background: Optio
                     }
                 }
             }
+            if sum[3] <= 0.0 {
+                pixels.push(empty);
+                continue;
+            }
             let [red, green, blue, alpha] = sum.map(|channel| channel * weight);
             pixels.push(encode_pixel(Vec3::new(red, green, blue), alpha, background));
         }
     }
     pixels
+}
+
+const SRGB_STEPS: usize = 1 << 15;
+
+fn srgb_curve() -> &'static [u8] {
+    static CURVE: OnceLock<Vec<u8>> = OnceLock::new();
+    CURVE.get_or_init(|| {
+        (0..=SRGB_STEPS).map(|step| (linear_to_srgb(step as f32 / SRGB_STEPS as f32) * 255.0).round() as u8).collect()
+    })
 }
 
 fn encode_pixel(premultiplied: Vec3, alpha: f32, background: Option<Vec4>) -> [u8; 4] {
@@ -279,7 +296,8 @@ fn encode_pixel(premultiplied: Vec3, alpha: f32, background: Option<Vec4>) -> [u
         None => (scene, alpha),
     };
     let straight = if alpha > 0.0 { rgb / alpha } else { Vec3::ZERO };
-    let encode = |channel: f32| (linear_to_srgb(channel.clamp(0.0, 1.0)) * 255.0).round() as u8;
+    let curve = srgb_curve();
+    let encode = |channel: f32| curve[(channel.clamp(0.0, 1.0) * SRGB_STEPS as f32 + 0.5) as usize];
     [encode(straight.x), encode(straight.y), encode(straight.z), (alpha.clamp(0.0, 1.0) * 255.0).round() as u8]
 }
 

@@ -49,7 +49,7 @@ pub(crate) struct ScreenTri {
     pub(crate) material: u32,
     pub(crate) back: bool,
     pub(crate) transparent: bool,
-    area: f32,
+    inv_area: f32,
     heights: [f32; 3],
     pub(crate) bounds: [u32; 4],
     key: f32,
@@ -58,8 +58,8 @@ pub(crate) struct ScreenTri {
 impl ScreenTri {
     fn barycentric(&self, point: Vec2) -> [f32; 3] {
         let [p0, p1, p2] = self.pixels;
-        let w0 = cross2(p2 - p1, point - p1) / self.area;
-        let w1 = cross2(p0 - p2, point - p2) / self.area;
+        let w0 = cross2(p2 - p1, point - p1) * self.inv_area;
+        let w1 = cross2(p0 - p2, point - p2) * self.inv_area;
         [w0, w1, 1.0 - w0 - w1]
     }
 
@@ -144,7 +144,7 @@ pub(crate) fn project(
                 material: tri.material,
                 back: area > 0.0,
                 transparent: material.is_transparent(),
-                area,
+                inv_area: 1.0 / area,
                 heights,
                 bounds: [min_x as u32, min_y as u32, max_x as u32, max_y as u32],
                 key,

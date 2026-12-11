@@ -226,7 +226,7 @@ impl GpuViews {
             hasher.update(&height.to_le_bytes());
             hasher.update(&rgba);
             let key: Arc<str> = format!("gpu:{}", hasher.finalize().to_hex()).into();
-            let pixels = Pixels { width, height, rgba: Arc::new(rgba), premultiplied: true };
+            let pixels = Pixels { width, height, rgba: Arc::new(rgba).into(), premultiplied: true };
             view.frame = Some((key, Arc::new(pixels)));
         }
         Ok(view.frame.clone())

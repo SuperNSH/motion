@@ -69,7 +69,7 @@ impl GpuFrames {
             Some(shown) => shown,
             None => (
                 Arc::from(NO_FRAME_KEY),
-                Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]), premultiplied: true }),
+                Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]).into(), premultiplied: true }),
             ),
         };
         image.natural_size = Some(Size::new(pixels.width as f32, pixels.height as f32));

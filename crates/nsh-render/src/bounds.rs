@@ -438,7 +438,7 @@ mod tests {
             pixels: Some(Arc::new(Pixels {
                 width: 1,
                 height: 1,
-                rgba: Arc::new(vec![0, 0, 0, 255]),
+                rgba: Arc::new(vec![0, 0, 0, 255]).into(),
                 premultiplied: false,
             })),
         };
@@ -594,7 +594,7 @@ mod tests {
                 opacity: self.span(0.3, 1.0),
                 tint: (self.below(4) == 0).then(|| self.color()),
                 blur: if self.below(3) == 0 { self.span(0.02, 3.0) } else { 0.0 },
-                pixels: Some(Arc::new(Pixels { width, height, rgba: Arc::new(rgba), premultiplied: false })),
+                pixels: Some(Arc::new(Pixels { width, height, rgba: Arc::new(rgba).into(), premultiplied: false })),
             }
         }
 

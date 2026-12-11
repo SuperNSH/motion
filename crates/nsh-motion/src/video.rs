@@ -88,7 +88,7 @@ impl VideoFrames {
         if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
             image.key = Arc::from("nsh-motion-video:unseen");
             image.pixels =
-                Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]), premultiplied: false }));
+                Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]).into(), premultiplied: false }));
             return Ok(());
         }
         let (micros, src) = parse_carrier(&carrier)?;
@@ -108,7 +108,8 @@ impl VideoFrames {
         ));
         let (width, height) = (picture.width(), picture.height());
         image.natural_size = Some(Size::new(width as f32, height as f32));
-        image.pixels = Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()), premultiplied: false }));
+        image.pixels =
+            Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()).into(), premultiplied: false }));
         Ok(())
     }
 }
@@ -281,7 +282,10 @@ mod tests {
             panic!("an image");
         };
         let pixels = image.pixels.as_ref().expect("a picture");
-        assert_eq!((pixels.width, pixels.height, pixels.rgba.as_slice()), (1, 1, &[0u8, 0, 0, 0][..]));
+        assert_eq!(
+            (pixels.width, pixels.height, pixels.rgba.load().expect("bytes").as_slice()),
+            (1, 1, &[0u8, 0, 0, 0][..])
+        );
 
         let mut visible = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
         visible.push(carrier_item("missing.mov", 0));

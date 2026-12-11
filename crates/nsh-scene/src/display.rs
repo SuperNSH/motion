@@ -33,7 +33,7 @@
 //! origin, its resolved size and the attributed text; the rest of the layout is the text engine's
 //! and deterministic in its own right.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use nsh_core::canvas as cv;
 use nsh_core::shader::{Shader, ShaderRole};
@@ -521,7 +521,7 @@ pub struct Pixels {
     /// Height in pixels.
     pub height: u32,
     /// `width * height * 4` bytes, row by row. Shared, so a decoded frame is not copied to draw it.
-    pub rgba: Arc<Vec<u8>>,
+    pub rgba: PixelBytes,
     /// Whether the bytes are premultiplied by alpha (a GPU view's frame); straight otherwise.
     pub premultiplied: bool,
 }
@@ -531,8 +531,77 @@ impl std::fmt::Debug for Pixels {
         f.debug_struct("Pixels")
             .field("width", &self.width)
             .field("height", &self.height)
-            .field("rgba", &format_args!("{} bytes", self.rgba.len()))
+            .field("rgba", &self.rgba)
             .finish()
+    }
+}
+
+type MakePixels = Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>;
+
+struct LazyBytes {
+    make: Mutex<Option<MakePixels>>,
+    made: OnceLock<Result<Arc<Vec<u8>>, String>>,
+}
+
+#[derive(Clone)]
+pub struct PixelBytes(PixelSource);
+
+#[derive(Clone)]
+enum PixelSource {
+    Ready(Arc<Vec<u8>>),
+    Lazy(Arc<LazyBytes>),
+}
+
+impl PixelBytes {
+    pub fn lazy(make: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static) -> Self {
+        Self(PixelSource::Lazy(Arc::new(LazyBytes { make: Mutex::new(Some(Box::new(make))), made: OnceLock::new() })))
+    }
+
+    pub fn load(&self) -> Result<&Arc<Vec<u8>>, &str> {
+        match &self.0 {
+            PixelSource::Ready(bytes) => Ok(bytes),
+            PixelSource::Lazy(lazy) => lazy
+                .made
+                .get_or_init(|| {
+                    let make = lazy.make.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    make.map_or_else(|| Err("the pixels were not made".to_owned()), |make| make().map(Arc::new))
+                })
+                .as_ref()
+                .map_err(String::as_str),
+        }
+    }
+}
+
+impl From<Arc<Vec<u8>>> for PixelBytes {
+    fn from(bytes: Arc<Vec<u8>>) -> Self {
+        Self(PixelSource::Ready(bytes))
+    }
+}
+
+impl From<Vec<u8>> for PixelBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Arc::new(bytes).into()
+    }
+}
+
+impl PartialEq for PixelBytes {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (PixelSource::Ready(a), PixelSource::Ready(b)) => a == b,
+            (PixelSource::Lazy(a), PixelSource::Lazy(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PixelBytes {}
+
+impl std::fmt::Debug for PixelBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            PixelSource::Ready(bytes) => write!(f, "{} bytes", bytes.len()),
+            PixelSource::Lazy(_) => f.write_str("lazy bytes"),
+        }
     }
 }
 
@@ -2242,9 +2311,12 @@ mod tests {
 
     #[test]
     fn image_pixels_hash_by_presence_and_size_not_by_their_bytes() {
-        let red = Pixels { width: 2, height: 2, rgba: Arc::new([255, 0, 0, 255].repeat(4)), premultiplied: false };
-        let blue = Pixels { width: 2, height: 2, rgba: Arc::new([0, 0, 255, 255].repeat(4)), premultiplied: false };
-        let wide = Pixels { width: 4, height: 1, rgba: Arc::new([255, 0, 0, 255].repeat(4)), premultiplied: false };
+        let red =
+            Pixels { width: 2, height: 2, rgba: Arc::new([255, 0, 0, 255].repeat(4)).into(), premultiplied: false };
+        let blue =
+            Pixels { width: 2, height: 2, rgba: Arc::new([0, 0, 255, 255].repeat(4)).into(), premultiplied: false };
+        let wide =
+            Pixels { width: 4, height: 1, rgba: Arc::new([255, 0, 0, 255].repeat(4)).into(), premultiplied: false };
         assert_eq!(pixel_list(Some(red.clone())).hash(), pixel_list(Some(blue)).hash());
         assert_ne!(pixel_list(Some(red.clone())).hash(), pixel_list(None).hash());
         assert_ne!(pixel_list(Some(red)).hash(), pixel_list(Some(wide)).hash());
@@ -2252,14 +2324,15 @@ mod tests {
 
     #[test]
     fn premultiplied_pixels_hash_apart_from_straight_ones() {
-        let straight = Pixels { width: 2, height: 2, rgba: Arc::new([128, 0, 0, 128].repeat(4)), premultiplied: false };
+        let straight =
+            Pixels { width: 2, height: 2, rgba: Arc::new([128, 0, 0, 128].repeat(4)).into(), premultiplied: false };
         let premultiplied = Pixels { premultiplied: true, ..straight.clone() };
         assert_ne!(pixel_list(Some(straight)).hash(), pixel_list(Some(premultiplied)).hash());
     }
 
     #[test]
     fn pixels_debug_shows_the_byte_count_not_the_bytes() {
-        let pixels = Pixels { width: 2, height: 1, rgba: Arc::new(vec![7; 8]), premultiplied: false };
+        let pixels = Pixels { width: 2, height: 1, rgba: Arc::new(vec![7; 8]).into(), premultiplied: false };
         let shown = format!("{pixels:?}");
         assert!(shown.contains("8 bytes"), "{shown}");
         assert!(!shown.contains('7'), "{shown}");

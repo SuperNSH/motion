@@ -10,7 +10,7 @@ pub(crate) struct ShadowMap {
 }
 
 impl ShadowMap {
-    pub(crate) fn build(triangles: &[[Vec3; 3]], to_light: Vec3, center: Vec3, radius: f32) -> Self {
+    pub(crate) fn build(triangles: &[[Vec3; 3]], to_light: Vec3, center: Vec3, radius: f32, threads: usize) -> Self {
         let up = if to_light.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         let eye = center + to_light * radius * 2.0;
         let view = Mat4::look_at_rh(eye, center, up);
@@ -18,13 +18,22 @@ impl ShadowMap {
         let view_projection = projection * view;
         let mut depth = vec![f32::INFINITY; SIZE * SIZE];
         let size = SIZE as f32;
-        for tri in triangles {
-            let screen = tri.map(|point| {
-                let clip = view_projection * point.extend(1.0);
-                Vec3::new((clip.x * 0.5 + 0.5) * size, (0.5 - clip.y * 0.5) * size, clip.z)
-            });
-            rasterize(&mut depth, screen);
-        }
+        let screen: Vec<[Vec3; 3]> = triangles
+            .iter()
+            .map(|tri| {
+                tri.map(|point| {
+                    let clip = view_projection * point.extend(1.0);
+                    Vec3::new((clip.x * 0.5 + 0.5) * size, (0.5 - clip.y * 0.5) * size, clip.z)
+                })
+            })
+            .collect();
+        let rows = SIZE.div_ceil(threads.clamp(1, SIZE));
+        std::thread::scope(|scope| {
+            for (index, band) in depth.chunks_mut(rows * SIZE).enumerate() {
+                let screen = &screen;
+                scope.spawn(move || screen.iter().for_each(|tri| rasterize(band, index * rows, *tri)));
+            }
+        });
         Self { view_projection, depth, texel: 2.0 * radius / size }
     }
 
@@ -52,30 +61,34 @@ impl ShadowMap {
     }
 }
 
-fn rasterize(depth: &mut [f32], tri: [Vec3; 3]) {
-    let (a, b, c) = (tri[0], tri[1], tri[2]);
+fn rasterize(band: &mut [f32], first_row: usize, [a, b, c]: [Vec3; 3]) {
     let area = cross2(b - a, c - a);
     if area.abs() < 1e-12 {
         return;
     }
-    let min_x = a.x.min(b.x).min(c.x).floor().max(0.0) as usize;
-    let min_y = a.y.min(b.y).min(c.y).floor().max(0.0) as usize;
-    let max_x = (a.x.max(b.x).max(c.x).ceil().max(0.0) as usize).min(SIZE - 1);
-    let max_y = (a.y.max(b.y).max(c.y).ceil().max(0.0) as usize).min(SIZE - 1);
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let p = Vec3::new(x as f32 + 0.5, y as f32 + 0.5, 0.0);
-            let w0 = cross2(c - b, p - b) / area;
-            let w1 = cross2(a - c, p - c) / area;
+    let side = |value: f32| (value.max(0.0) as usize).min(SIZE);
+    let min_x = side(a.x.min(b.x).min(c.x).floor());
+    let max_x = side(a.x.max(b.x).max(c.x).ceil() + 1.0);
+    let min_y = side(a.y.min(b.y).min(c.y).floor()).max(first_row);
+    let max_y = side(a.y.max(b.y).max(c.y).ceil() + 1.0).min(first_row + band.len() / SIZE);
+    if min_x >= max_x {
+        return;
+    }
+    let scale = 1.0 / area;
+    let (edge0, edge1) = (c - b, a - c);
+    for y in min_y..max_y {
+        let py = y as f32 + 0.5;
+        let (row0, row1) = (edge0.x * (py - b.y), edge1.x * (py - c.y));
+        let start = (y - first_row) * SIZE;
+        let cells = &mut band[start + min_x..start + max_x];
+        for (x, cell) in (min_x as u32..).zip(cells) {
+            let px = x as f32 + 0.5;
+            let w0 = (row0 - edge0.y * (px - b.x)) * scale;
+            let w1 = (row1 - edge1.y * (px - c.x)) * scale;
             let w2 = 1.0 - w0 - w1;
-            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                continue;
-            }
             let z = w0 * a.z + w1 * b.z + w2 * c.z;
-            let cell = &mut depth[y * SIZE + x];
-            if z < *cell {
-                *cell = z;
-            }
+            let nearer = (w0 >= 0.0) & (w1 >= 0.0) & (w2 >= 0.0) & (z < *cell);
+            *cell = if nearer { z } else { *cell };
         }
     }
 }

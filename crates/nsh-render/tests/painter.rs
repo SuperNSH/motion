@@ -1490,8 +1490,12 @@ fn a_frame_paints_with_the_fonts_registered_before_it() {
 
 /// A 2 x 1 image: a red pixel, then a green one. It is drawn with no file behind its key.
 fn red_green_pixels(key: &str, rect: Rect, fit: ImageFit, radii: Radii) -> DisplayList {
-    let pixels =
-        Pixels { width: 2, height: 1, rgba: Arc::new(vec![255, 0, 0, 255, 0, 255, 0, 255]), premultiplied: false };
+    let pixels = Pixels {
+        width: 2,
+        height: 1,
+        rgba: Arc::new(vec![255, 0, 0, 255, 0, 255, 0, 255]).into(),
+        premultiplied: false,
+    };
     let mut list = DisplayList::new(ListSize::new(60.0, 60.0), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Image(ImageItem {
         rect,
@@ -1558,7 +1562,7 @@ fn a_fine_pixel_pattern_downscaled_averages_to_its_mean() {
         pixels: Some(Arc::new(Pixels {
             width: size as u32,
             height: size as u32,
-            rgba: Arc::new(rgba),
+            rgba: Arc::new(rgba).into(),
             premultiplied: false,
         })),
     }));
@@ -1617,7 +1621,7 @@ fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
 #[test]
 fn premultiplied_pixels_are_composited_as_premultiplied() {
     // Half-transparent red, premultiplied, over white: the red is 128 and the white shows through by 127.
-    let pixels = Pixels { width: 1, height: 1, rgba: Arc::new(vec![128, 0, 0, 128]), premultiplied: true };
+    let pixels = Pixels { width: 1, height: 1, rgba: Arc::new(vec![128, 0, 0, 128]).into(), premultiplied: true };
     let mut list = plain(Rgba::WHITE, 4.0);
     list.push(DisplayItem::Image(ImageItem {
         rect: Rect::new(0.0, 0.0, 4.0, 4.0),
