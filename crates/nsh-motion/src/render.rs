@@ -88,8 +88,9 @@ const fn linear_to_srgb() -> [u8; 65536] {
     table
 }
 
-/// How long ffmpeg may take to exit after its stdin closes on a cancelled render before it is killed.
 pub(crate) const ENGINE_STACK_BYTES: usize = 16 << 20;
+
+/// How long ffmpeg may take to exit after its stdin closes on a cancelled render before it is killed.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// How often the caller checks for a cancel while the pipeline is quiet.
