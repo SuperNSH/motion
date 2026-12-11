@@ -83,7 +83,7 @@ fn the_composition_length_is_the_timeline_duration() {
 
 #[test]
 fn a_fractional_frame_count_fails_the_render() {
-    let error = still("bad-frames.tsx", 0).err().expect("2.5 frames is not a whole number of frames");
+    let error = still("bad-frames.tsx", 0).expect_err("2.5 frames is not a whole number of frames");
     assert!(error.to_string().contains("whole number of frames"), "{error}");
 }
 
@@ -275,25 +275,25 @@ fn a_loop_for_longer_than_one_hundred_thousand_steps_renders() {
 
 #[test]
 fn an_easing_that_returns_nan_fails_the_render() {
-    let error = still("bad-easing.tsx", 3).err().expect("NaN is not a finite easing value");
+    let error = still("bad-easing.tsx", 3).expect_err("NaN is not a finite easing value");
     assert!(error.to_string().contains("finite number"), "{error}");
 }
 
 #[test]
 fn a_track_without_initial_values_fails_the_render() {
-    let error = still("bad-initial.tsx", 0).err().expect("a track needs an object of initial values");
+    let error = still("bad-initial.tsx", 0).expect_err("a track needs an object of initial values");
     assert!(error.to_string().contains("takes an object of initial values"), "{error}");
 }
 
 #[test]
 fn a_marker_that_is_not_declared_fails_the_render() {
-    let error = still("bad-marker.tsx", 0).err().expect("the marker nope is not declared");
+    let error = still("bad-marker.tsx", 0).expect_err("the marker nope is not declared");
     assert!(error.to_string().contains("names no marker"), "{error}");
 }
 
 #[test]
 fn a_loop_that_takes_no_time_fails_instead_of_hanging() {
-    let error = still("zero-time.tsx", 0).err().expect("200000 passes at frame 0 exceed the per-frame budget");
+    let error = still("zero-time.tsx", 0).expect_err("200000 passes at frame 0 exceed the per-frame budget");
     assert!(error.to_string().contains("without time passing"), "{error}");
 }
 
@@ -322,12 +322,12 @@ fn a_cancel_stops_the_tasks_that_a_finished_task_spawned() {
 
 #[test]
 fn a_bare_yield_of_a_step_fails_the_render() {
-    let error = still("bad-yield.tsx", 0).err().expect("a step needs yield*");
+    let error = still("bad-yield.tsx", 0).expect_err("a step needs yield*");
     assert!(error.to_string().contains("use yield*"), "{error}");
 }
 
 #[test]
 fn a_spawn_chain_that_takes_no_time_fails_instead_of_overflowing() {
-    let error = still("spawn-chain.tsx", 0).err().expect("a task that spawns itself at frame 0 never ends");
+    let error = still("spawn-chain.tsx", 0).expect_err("a task that spawns itself at frame 0 never ends");
     assert!(error.to_string().contains("without time passing"), "{error}");
 }

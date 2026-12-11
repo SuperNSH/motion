@@ -2626,7 +2626,14 @@ mod tests {
         video.audio.push(AudioInput::new("tone.wav"));
         assert!(has_pair(&args(&video), "-b:a", "128000"));
         let clip = AudioInput::new("tone.wav");
-        let wav = strings(audio_only_arguments(Path::new("out.wav"), &[clip], 2.0, Container::Wav, None));
+        let wav = strings(audio_only_arguments(
+            Path::new("out.wav"),
+            &[clip],
+            2.0,
+            Container::Wav,
+            None,
+            &AudioFilter::Inline("[0:a]anull[aout]".into()),
+        ));
         assert!(!wav.iter().any(|arg| arg == "-b:a"));
         assert!(wav.iter().any(|arg| arg == "pcm_s16le"));
     }
@@ -2634,10 +2641,24 @@ mod tests {
     #[test]
     fn audio_only_outputs_pick_their_codecs() {
         let clip = || AudioInput::new("tone.wav");
-        let mp3 = strings(audio_only_arguments(Path::new("out.mp3"), &[clip()], 2.0, Container::Mp3, Some(96_000)));
+        let mp3 = strings(audio_only_arguments(
+            Path::new("out.mp3"),
+            &[clip()],
+            2.0,
+            Container::Mp3,
+            Some(96_000),
+            &AudioFilter::Inline("[0:a]anull[aout]".into()),
+        ));
         assert!(mp3.iter().any(|arg| arg == "libmp3lame"));
         assert!(mp3.iter().any(|arg| arg == "96000"));
-        let m4a = strings(audio_only_arguments(Path::new("out.m4a"), &[clip()], 2.0, Container::M4a, None));
+        let m4a = strings(audio_only_arguments(
+            Path::new("out.m4a"),
+            &[clip()],
+            2.0,
+            Container::M4a,
+            None,
+            &AudioFilter::Inline("[0:a]anull[aout]".into()),
+        ));
         assert!(m4a.iter().any(|arg| arg == "aac"));
     }
 

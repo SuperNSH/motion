@@ -113,6 +113,7 @@ export * from "./charts";
 export * from "./code";
 export * from "./blocks";
 export * from "./schema";
+export { AnimatedImage, useMediaInfo, Video, type AnimatedImageProps, type MediaInfo, type VideoProps, type VideoSource } from "./video";
 export { kitCall, useKit } from "./kit";
 export type { SoundProps } from "./gain";
 

@@ -95,7 +95,7 @@ fn highlight_changes_only_the_highlighted_line() {
     let changed: Vec<usize> =
         (0..plain.height).filter(|&y| (0..plain.width).any(|x| plain.at(x, y) != marked.at(x, y))).collect();
     assert!(!changed.is_empty());
-    assert!(changed.iter().all(|&y| y >= PAD + 2 * LINE_HEIGHT && y < PAD + 3 * LINE_HEIGHT), "rows {changed:?}");
+    assert!(changed.iter().all(|y| (PAD + 2 * LINE_HEIGHT..PAD + 3 * LINE_HEIGHT).contains(y)), "rows {changed:?}");
 }
 
 #[test]

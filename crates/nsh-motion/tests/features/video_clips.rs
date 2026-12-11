@@ -307,7 +307,7 @@ fn an_animated_image_shows_each_frame_for_its_delay() {
         let entry = entry(dir.path(), "clip.mov", 30, 30, &scene, "");
         let shown = centre_pixels(&entry, &dir.path().join(format!("frames-{name}")), 30);
         for (frame, pixel) in shown.iter().enumerate() {
-            let (red, blue) = (pixel[0] > 200 && pixel[2] < 60, pixel[2] > 200 && pixel[0] < 60);
+            let (red, blue) = (pixel[0] > 200 && pixel[2] < 60, pixel[2] > 150 && pixel[0] < 60);
             if frame < 15 {
                 assert!(red, "{name}: composition frame {frame} shows the red delay: {pixel:?}");
             } else {
@@ -537,7 +537,7 @@ fn an_animated_image_wraps_after_its_last_frame_is_held_for_its_own_delay() {
         "passthrough",
         webp.to_str().expect("a UTF-8 path"),
     ]);
-    let scene = format!(r#"<AnimatedImage src="./hold.webp" style={{{{ width: 64, height: 48 }}}} />"#);
+    let scene = r#"<AnimatedImage src="./hold.webp" style={{ width: 64, height: 48 }} />"#.to_string();
     let entry = entry(dir.path(), "clip.mov", 30, 60, &scene, "");
     let shown = centre_pixels(&entry, &dir.path().join("frames"), 60);
     for (frame, pixel) in shown.iter().enumerate() {

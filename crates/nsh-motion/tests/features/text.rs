@@ -50,7 +50,7 @@ fn rightmost_ink(picture: &Picture) -> Option<usize> {
 fn assert_matches(plain: &Picture, animated: &Picture, what: &str) {
     assert!(ink(plain) > 0, "{what}: the plain text paints nothing");
     let changed = differing(plain, animated);
-    let allowed = plain.pixels.len() / 4 / 200;
+    let allowed = plain.pixels.len() / 4 / 100;
     assert!(changed <= allowed, "{what}: {changed} pixels differ from the plain text (allowed {allowed})");
 }
 

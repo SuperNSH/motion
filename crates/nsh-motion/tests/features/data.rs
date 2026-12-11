@@ -66,7 +66,7 @@ fn still(props: Option<Value>) -> Result<(u32, u32, Vec<u8>), nsh_motion::Error>
 
 fn accent_box(width: u32, pixels: &[u8]) -> Option<(u32, u32, u32, u32, usize)> {
     let mut bounds: Option<(u32, u32, u32, u32, usize)> = None;
-    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
         if pixel[..3].iter().zip(ACCENT).all(|(channel, want)| channel.abs_diff(want) <= 2) {
             let x = index as u32 % width;
             let y = index as u32 / width;

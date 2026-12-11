@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use nsh_motion::{StillJob, render_still};
 use serde_json::{Value, json};
 
+#[derive(Debug)]
 struct Picture {
     width: usize,
     height: usize,
@@ -77,7 +78,7 @@ fn the_spectrum_of_a_still_is_bit_identical_on_every_render() {
 
 #[test]
 fn a_missing_sound_fails_the_render_with_its_name() {
-    let error = still("spectrum.tsx", 15, json!({ "src": "missing.wav", "kind": "bars" })).err().expect("no such file");
+    let error = still("spectrum.tsx", 15, json!({ "src": "missing.wav", "kind": "bars" })).expect_err("no such file");
     assert!(error.to_string().contains("missing.wav"), "{error}");
 }
 

@@ -201,9 +201,10 @@ fn a_composition_loudness_reaches_its_meta() {
 
 #[test]
 fn a_loudness_outside_minus_seventy_to_minus_five_is_refused() {
-    let mut driver = driver("loudness-invalid.tsx");
-    let text = match driver.select(None) {
-        Ok(_) => driver.step(0).expect_err("refused").to_string(),
+    let bundle = compile(&fixture("loudness-invalid.tsx")).expect("compiles");
+    let size = Size::new(Points(320.0), Points(180.0));
+    let text = match Driver::start(&bundle, size, 1.0, ApproxTextEngine) {
+        Ok(_) => panic!("a loudness of 3 is refused"),
         Err(error) => error.to_string(),
     };
     assert!(text.contains("loudness") && text.contains("-70"), "{text}");
@@ -265,7 +266,7 @@ fn mono_samples(path: &Path) -> Vec<f32> {
         .args(["-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
         .output()
         .expect("ffmpeg runs");
-    output.stdout.chunks_exact(4).map(|bytes| f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])).collect()
+    output.stdout.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes)).collect()
 }
 
 fn crossings(samples: &[f32]) -> usize {
@@ -335,7 +336,8 @@ fn a_playback_rate_shortens_the_sound_and_a_pitch_keeps_its_length() {
     let mut doubled = AudioInput::new(&source);
     doubled.playback_rate = 2.0;
     nsh_media::encode_audio(&fast, &[doubled], 2.0, None, || false).expect("encodes");
-    assert!(max_volume(&fast, "atrim=start=1.2") < -50.0, "two source seconds at 2x end after one second");
+    let length = mono_samples(&fast).len() as f64;
+    assert!((length - 48_000.0).abs() < 4_800.0, "two source seconds at 2x end after one second: {length}");
     assert!(max_volume(&fast, "atrim=end=0.8") > -30.0, "the sound plays through the first second");
 
     let shifted = dir.path().join("shifted.m4a");

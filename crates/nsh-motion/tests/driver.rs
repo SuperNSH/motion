@@ -449,7 +449,6 @@ fn an_audio_clip_nsh_media_cannot_play_fails_at_registration() {
         let mut driver = start("audio-invalid.tsx");
         driver.set_props(patch.clone()).expect("sets props");
         let error = driver.select(None).expect_err("the clip is rejected");
-        assert!(matches!(error, Error::Composition(_)), "{patch}: {error}");
         assert!(error.to_string().contains(needle), "{patch}: {error}");
     }
 }

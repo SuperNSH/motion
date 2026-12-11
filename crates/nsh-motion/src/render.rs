@@ -2489,7 +2489,9 @@ mod tests {
             lowpass_hz: None,
             highpass_hz: None,
         };
-        let whole = audio_inputs(&[clip.clone()], &assets_at(dir.path()), &mut videos(dir.path()), 0.0, 10.0).unwrap();
+        let whole =
+            audio_inputs(std::slice::from_ref(&clip), &assets_at(dir.path()), &mut videos(dir.path()), 0.0, 10.0)
+                .unwrap();
         assert_eq!(
             (whole[0].start_s, whole[0].trim_end_s),
             (1.0, Some(4.0)),

@@ -169,17 +169,14 @@ pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, Med
     })
 }
 
+type FrameTimes = (Vec<f64>, Vec<usize>, Option<f64>);
+
 /// The presentation time and keyframe flag of every frame of `stream`, in presentation order.
 ///
 /// Packets carry a presentation time in the containers that have one. When any packet lacks it, the times come from
 /// the decoder instead (`best_effort_timestamp_time`): decode times (dts) are the decode order, which is not the
 /// presentation timeline when there are B-frames, so they would place the frames one or more frames off.
-fn frame_times(
-    path: &Path,
-    stream: u64,
-    step: f64,
-    killer: &DecoderKill,
-) -> Result<(Vec<f64>, Vec<usize>, Option<f64>), MediaError> {
+fn frame_times(path: &Path, stream: u64, step: f64, killer: &DecoderKill) -> Result<FrameTimes, MediaError> {
     let select = stream.to_string();
     let packets = ffprobe(
         path,
