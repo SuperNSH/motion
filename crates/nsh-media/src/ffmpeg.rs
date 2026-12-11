@@ -2837,7 +2837,7 @@ mod nv12_and_segment_tests {
         for y in 0..height {
             for x in 0..width {
                 let grey = ((x + shift * 3) * 255 / (width - 1)) as u8;
-                let ink = (8..40).contains(&y) && (6..58).contains(&x) && (x / 3 + y / 4 + shift) % 5 != 0;
+                let ink = (8..40).contains(&y) && (6..58).contains(&x) && !(x / 3 + y / 4 + shift).is_multiple_of(5);
                 let value = if ink { 16 } else { grey };
                 data.extend_from_slice(&[value, value, value, 255]);
             }
@@ -2853,7 +2853,7 @@ mod nv12_and_segment_tests {
                 let red = (x * 255 / (width - 1)) as u8;
                 let green = (y * 255 / (height - 1)) as u8;
                 let blue = ((x + shift * 3) * 255 / (width - 1) + 128) as u8;
-                let ink = (8..40).contains(&y) && (6..58).contains(&x) && (x / 3 + y / 4 + shift) % 5 != 0;
+                let ink = (8..40).contains(&y) && (6..58).contains(&x) && !(x / 3 + y / 4 + shift).is_multiple_of(5);
                 let (red, green, blue) = if ink { (235, 235, 235) } else { (red, green, blue) };
                 data.extend_from_slice(&[red, green, blue, 255]);
             }

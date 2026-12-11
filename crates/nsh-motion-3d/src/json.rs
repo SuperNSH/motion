@@ -252,20 +252,20 @@ fn outlines(value: Option<&Value>, what: &str) -> Result<Vec<Vec<Vec2>>> {
         .iter()
         .map(|contour| {
             let values = numbers(Some(contour), what)?;
-            if values.len() % 2 != 0 {
+            if !values.len().is_multiple_of(2) {
                 return Err(Error::new(format!("{what} need two numbers per point, not {}", values.len())));
             }
-            Ok(values.chunks_exact(2).map(|pair| Vec2::new(pair[0], pair[1])).collect())
+            Ok(values.as_chunks::<2>().0.iter().map(|pair| Vec2::new(pair[0], pair[1])).collect())
         })
         .collect()
 }
 
 fn points(value: Option<&Value>, what: &str) -> Result<Vec<Vec3>> {
     let values = numbers(value, what)?;
-    if values.len() % 3 != 0 {
+    if !values.len().is_multiple_of(3) {
         return Err(Error::new(format!("{what} need three numbers per point, not {}", values.len())));
     }
-    Ok(values.chunks_exact(3).map(|chunk| Vec3::new(chunk[0], chunk[1], chunk[2])).collect())
+    Ok(values.as_chunks::<3>().0.iter().map(|chunk| Vec3::new(chunk[0], chunk[1], chunk[2])).collect())
 }
 
 fn numbers(value: Option<&Value>, what: &str) -> Result<Vec<f32>> {

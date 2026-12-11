@@ -41,13 +41,64 @@ const PACKED_FONTS: [FontId; 19] = [
     FontId::TypewriterRegular,
 ];
 const TINTABLE_COMMANDS: &[&str] = &[
-    "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta", "eta", "theta", "vartheta", "iota", "kappa",
-    "lambda", "mu", "nu", "xi", "omicron", "pi", "varpi", "rho", "varrho", "sigma", "varsigma", "tau", "upsilon",
-    "phi", "varphi", "chi", "psi", "omega", "Gamma", "Delta", "Theta", "Lambda", "Xi", "Pi", "Sigma", "Upsilon",
-    "Phi", "Psi", "Omega", "infty", "partial", "nabla", "hbar", "ell", "emptyset",
+    "alpha",
+    "beta",
+    "gamma",
+    "delta",
+    "epsilon",
+    "varepsilon",
+    "zeta",
+    "eta",
+    "theta",
+    "vartheta",
+    "iota",
+    "kappa",
+    "lambda",
+    "mu",
+    "nu",
+    "xi",
+    "omicron",
+    "pi",
+    "varpi",
+    "rho",
+    "varrho",
+    "sigma",
+    "varsigma",
+    "tau",
+    "upsilon",
+    "phi",
+    "varphi",
+    "chi",
+    "psi",
+    "omega",
+    "Gamma",
+    "Delta",
+    "Theta",
+    "Lambda",
+    "Xi",
+    "Pi",
+    "Sigma",
+    "Upsilon",
+    "Phi",
+    "Psi",
+    "Omega",
+    "infty",
+    "partial",
+    "nabla",
+    "hbar",
+    "ell",
+    "emptyset",
 ];
 const VERBATIM_COMMANDS: &[&str] = &[
-    "\\text", "\\textrm", "\\textbf", "\\textit", "\\mbox", "\\operatorname", "\\begin", "\\end", "\\color",
+    "\\text",
+    "\\textrm",
+    "\\textbf",
+    "\\textit",
+    "\\mbox",
+    "\\operatorname",
+    "\\begin",
+    "\\end",
+    "\\color",
     "\\textcolor",
 ];
 
@@ -87,11 +138,8 @@ struct Request {
 
 impl Request {
     fn parse(args: &Value) -> Result<Self, String> {
-        let source = args
-            .get("source")
-            .and_then(Value::as_str)
-            .ok_or("tex-layout: the source must be a string")?
-            .to_owned();
+        let source =
+            args.get("source").and_then(Value::as_str).ok_or("tex-layout: the source must be a string")?.to_owned();
         let display = args.get("display").and_then(Value::as_bool).unwrap_or(true);
         let color_name = args.get("color").and_then(Value::as_str).unwrap_or("#ffffff");
         let color = Color::parse(color_name).ok_or_else(|| {
@@ -272,15 +320,9 @@ fn commands_d(commands: &[PathCommand]) -> String {
             PathCommand::QuadTo { x1, y1, x, y } => {
                 format!("Q{} {} {} {}", number(x1), number(y1), number(x), number(y))
             }
-            PathCommand::CubicTo { x1, y1, x2, y2, x, y } => format!(
-                "C{} {} {} {} {} {}",
-                number(x1),
-                number(y1),
-                number(x2),
-                number(y2),
-                number(x),
-                number(y)
-            ),
+            PathCommand::CubicTo { x1, y1, x2, y2, x, y } => {
+                format!("C{} {} {} {} {} {}", number(x1), number(y1), number(x2), number(y2), number(x), number(y))
+            }
             PathCommand::Close => "Z".to_owned(),
         };
         d.push_str(&segment);
@@ -375,9 +417,8 @@ fn unpack() -> Result<HashMap<FontId, Face>, String> {
     let mut rest: &'static [u8] = Vec::leak(bytes);
     let mut faces = HashMap::new();
     for id in PACKED_FONTS {
-        let (length, tail) = rest
-            .split_first_chunk::<4>()
-            .ok_or_else(|| "tex: the KaTeX pack ends before its last font".to_owned())?;
+        let (length, tail) =
+            rest.split_first_chunk::<4>().ok_or_else(|| "tex: the KaTeX pack ends before its last font".to_owned())?;
         let length = u32::from_le_bytes(*length) as usize;
         if length > tail.len() {
             return Err("tex: the KaTeX pack ends before its last font".to_owned());
@@ -472,9 +513,10 @@ mod tests {
         let value = formula("\\sqrt{x}");
         let content = sorted_by(glyphs(&value), |path| bounds(path)[0]).pop().expect("the content");
         let content = bounds(content);
-        let rule = rules(&value).into_iter().map(bounds).find(|rule| {
-            rule[0] <= content[0] + 0.01 && rule[2] >= content[2] - 0.01 && rule[3] <= content[1]
-        });
+        let rule = rules(&value)
+            .into_iter()
+            .map(bounds)
+            .find(|rule| rule[0] <= content[0] + 0.01 && rule[2] >= content[2] - 0.01 && rule[3] <= content[1]);
         assert!(rule.is_some(), "a rule above the content spans it: {content:?}");
     }
 

@@ -115,7 +115,7 @@ fn push_quad(mesh: &mut Mesh, a: u32, b: u32, c: u32, d: u32) {
 }
 
 fn finish(mut mesh: Mesh) -> Mesh {
-    let front = mesh.indices.chunks_exact(3).find_map(|tri| {
+    let front = mesh.indices.as_chunks::<3>().0.iter().find_map(|tri| {
         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         let cross = (mesh.positions[b] - mesh.positions[a]).cross(mesh.positions[c] - mesh.positions[a]);
         (cross.length_squared() > 1e-20).then(|| {
@@ -124,7 +124,7 @@ fn finish(mut mesh: Mesh) -> Mesh {
         })
     });
     if front == Some(false) {
-        for tri in mesh.indices.chunks_exact_mut(3) {
+        for tri in mesh.indices.as_chunks_mut::<3>().0 {
             tri.swap(1, 2);
         }
     }
@@ -487,7 +487,7 @@ mod tests {
         ];
         for (name, args) in shapes {
             let mesh = primitive(name, args).expect("a primitive");
-            for tri in mesh.indices.chunks_exact(3) {
+            for tri in mesh.indices.as_chunks::<3>().0 {
                 let [a, b, c] = [tri[0], tri[1], tri[2]].map(|index| mesh.positions[index as usize]);
                 let face = (b - a).cross(c - a);
                 if face.length_squared() < 1e-12 {

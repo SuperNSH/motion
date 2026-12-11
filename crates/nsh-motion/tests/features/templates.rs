@@ -28,7 +28,9 @@ fn decode_png(path: &Path) -> (u32, u32, Vec<u8>) {
 fn paints_something(pixels: &[u8]) -> bool {
     let corner = &pixels[..4];
     let differing = pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|pixel| pixel.iter().zip(corner).any(|(value, base)| value.abs_diff(*base) > 8))
         .count();
     differing * 100 >= pixels.len() / 4

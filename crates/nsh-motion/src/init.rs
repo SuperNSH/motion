@@ -197,7 +197,7 @@ pub fn listing() -> String {
 }
 
 fn length(frames: u32) -> String {
-    if frames % FRAME_RATE == 0 {
+    if frames.is_multiple_of(FRAME_RATE) {
         format!("{} s", frames / FRAME_RATE)
     } else {
         format!("{:.1} s", f64::from(frames) / f64::from(FRAME_RATE))

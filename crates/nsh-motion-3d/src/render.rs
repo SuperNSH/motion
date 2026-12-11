@@ -95,7 +95,7 @@ fn ingest(object: &Object, eye: Vec3, materials: &mut Vec<Material>, triangles: 
                     color: mesh.colors.get(index).copied().unwrap_or(Vec4::ONE),
                 })
                 .collect();
-            for face in mesh.indices.chunks_exact(3) {
+            for face in mesh.indices.as_chunks::<3>().0 {
                 let order = if mirrored { [face[0], face[2], face[1]] } else { [face[0], face[1], face[2]] };
                 let mut vertices = order.map(|index| world[index as usize]);
                 if material.flat_shading {

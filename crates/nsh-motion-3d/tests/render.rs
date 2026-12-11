@@ -95,7 +95,7 @@ fn one_thread_and_eight_threads_give_identical_pixels() -> Result<()> {
     let one = render(&scene, 96, 80, 1)?;
     let eight = render(&scene, 96, 80, 8)?;
     assert_eq!(one.rgba, eight.rgba);
-    assert!(one.rgba.chunks_exact(4).any(|texel| texel[3] == 255), "the scene paints something");
+    assert!(one.rgba.as_chunks::<4>().0.iter().any(|texel| texel[3] == 255), "the scene paints something");
     Ok(())
 }
 

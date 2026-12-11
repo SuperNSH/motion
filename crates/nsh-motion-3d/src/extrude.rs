@@ -109,7 +109,7 @@ fn cover(loops: &[Vec<Vec2>]) -> Vec<[Vec2; 3]> {
             .map(|&(a, b)| (x_at(a, b, middle), Vec2::new(x_at(a, b, low), low), Vec2::new(x_at(a, b, high), high)))
             .collect();
         crossings.sort_by(|left, right| left.0.total_cmp(&right.0));
-        for pair in crossings.chunks_exact(2) {
+        for pair in crossings.as_chunks::<2>().0 {
             let (left, right) = (pair[0], pair[1]);
             triangles.push([left.1, right.1, right.2]);
             triangles.push([left.1, right.2, left.2]);
@@ -153,7 +153,9 @@ mod tests {
 
     fn cap_area(mesh: &Mesh, z: f32) -> f32 {
         mesh.indices
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .filter(|tri| tri.iter().all(|&index| mesh.positions[index as usize].z == z))
             .map(|tri| {
                 let [a, b, c] = [tri[0], tri[1], tri[2]].map(|index| mesh.positions[index as usize]);
@@ -206,7 +208,9 @@ mod tests {
         let mesh = extrusion(&[square(0.0, 4.0), square(1.0, 3.0)], 0.5).expect("a ring extrudes");
         let wall_normals = |x: f32| -> Vec<f32> {
             mesh.indices
-                .chunks_exact(3)
+                .as_chunks::<3>()
+                .0
+                .iter()
                 .filter(|tri| tri.iter().all(|&index| mesh.positions[index as usize].x == x))
                 .flat_map(|tri| tri.iter().map(|&index| mesh.normals[index as usize].x).collect::<Vec<_>>())
                 .collect()

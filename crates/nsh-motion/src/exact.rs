@@ -1071,7 +1071,7 @@ fn answer(stream: &mut TcpStream, keep: bool, shared: &Shared, result: Result<Bo
         }
         Err(failure) => {
             let frame = if failure.status >= 500 { code_frame(&shared.entry, &failure.message) } else { None };
-            send_failure(stream, keep, &Failure { frame, ..failure })?;
+            send_failure(stream, keep, &Failure { frame: frame.map(Box::new), ..failure })?;
         }
     }
     Ok(keep)
@@ -1965,7 +1965,7 @@ struct Failure {
     message: String,
     /// The Content-Range of a 416.
     content_range: Option<String>,
-    frame: Option<Value>,
+    frame: Option<Box<Value>>,
 }
 
 impl Failure {
@@ -1983,7 +1983,7 @@ impl From<Error> for Failure {
 
 fn send_failure(stream: &mut impl Write, keep: bool, failure: &Failure) -> io::Result<()> {
     let body = json!({
-        "error": { "code": failure.code, "message": failure.message, "frame": failure.frame.clone().unwrap_or(Value::Null) }
+        "error": { "code": failure.code, "message": failure.message, "frame": failure.frame.as_deref().unwrap_or(&Value::Null) }
     })
     .to_string();
     let mut headers = vec![("Content-Type", "application/json"), ("Cache-Control", "no-store")];

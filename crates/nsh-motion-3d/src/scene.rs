@@ -89,7 +89,7 @@ impl Mesh {
         if !self.colors.is_empty() && self.colors.len() != count {
             return Err(Error::new(format!("a mesh has {count} positions and {} colors", self.colors.len())));
         }
-        if self.indices.len() % 3 != 0 {
+        if !self.indices.len().is_multiple_of(3) {
             return Err(Error::new("a mesh has an index count that is not a multiple of three"));
         }
         if let Some(index) = self.indices.iter().find(|index| **index as usize >= count) {
@@ -120,7 +120,9 @@ impl Texture {
         }
         let mut has_alpha = false;
         let texels = rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|texel| {
                 has_alpha |= texel[3] < 255;
                 Vec4::new(

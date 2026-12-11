@@ -78,11 +78,11 @@ fn primitive_material(primitive: &gltf::Primitive) -> Material {
 }
 
 fn flat_shaded(source: &Mesh) -> Result<Mesh> {
-    if source.indices.len() % 3 != 0 {
+    if !source.indices.len().is_multiple_of(3) {
         return Err(Error::new("a model primitive has an index count that is not a multiple of three"));
     }
     let mut mesh = Mesh::default();
-    for tri in source.indices.chunks_exact(3) {
+    for tri in source.indices.as_chunks::<3>().0 {
         let corners = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
         let [a, b, c] = corners.map(|corner| source.positions[corner]);
         let normal = (b - a).cross(c - a).normalize_or(Vec3::Y);
