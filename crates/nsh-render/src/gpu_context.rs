@@ -1,6 +1,3 @@
-//! The process's one GPU: a wgpu device and queue shared by shader programs and Skia's Ganesh painters, opened on
-//! first use and kept open. Ganesh draws on the same native device and queue through wgpu's HAL handles.
-
 use std::{
     cell::Cell,
     sync::{Mutex, MutexGuard, OnceLock, PoisonError},
@@ -10,10 +7,8 @@ use skia_safe::gpu::DirectContext;
 
 use crate::gpu::{NO_ADAPTER, open_device, shader_limits};
 
-/// The message a GPU painter fails with when the shared device's backend has no Ganesh context.
 pub const NO_GANESH: &str = "the GPU renderer needs a Metal or Vulkan device";
 
-/// One wgpu adapter, device and queue, and the native handles Ganesh contexts are made on.
 pub struct SharedGpuContext {
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -27,7 +22,6 @@ thread_local! {
     static HOLDS_QUEUE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Holds the shared queue for submits on a backend whose queue is not thread-safe; nested holds on one thread pass.
 pub struct QueueGuard<'a> {
     lock: Option<MutexGuard<'a, ()>>,
 }
@@ -41,7 +35,6 @@ impl Drop for QueueGuard<'_> {
 }
 
 impl SharedGpuContext {
-    /// The process's shared GPU, opened by the first call. A failure is kept: every later call returns it.
     pub fn get() -> Result<&'static SharedGpuContext, String> {
         static SHARED: OnceLock<Result<SharedGpuContext, String>> = OnceLock::new();
         SHARED.get_or_init(Self::open).as_ref().map_err(Clone::clone)
@@ -75,19 +68,17 @@ impl SharedGpuContext {
         self.backend
     }
 
-    /// Whether Ganesh contexts can be made on this device, tried once per process.
     pub fn ganesh_available(&self) -> Result<(), String> {
         static PROBE: OnceLock<Result<(), String>> = OnceLock::new();
         PROBE.get_or_init(|| self.direct_context().map(drop)).clone()
     }
 
-    /// A new Ganesh context on the shared device and queue, for the calling thread alone.
     pub fn direct_context(&self) -> Result<DirectContext, String> {
         let native = self.native.as_ref().ok_or_else(|| format!("{NO_GANESH}, not {:?}", self.backend))?;
         native.direct_context()
     }
 
-    /// Serializes submits to the native queue where its API requires it (Vulkan); Metal queues need no lock.
+    // why: vkQueueSubmit needs external synchronization, and Skia and wgpu submit to the same VkQueue.
     pub fn lock_queue(&self) -> QueueGuard<'_> {
         if self.backend != wgpu::Backend::Vulkan || HOLDS_QUEUE.get() {
             return QueueGuard { lock: None };
