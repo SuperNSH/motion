@@ -32,10 +32,9 @@ pub struct Picture {
     pub pixels: Vec<u8>,
 }
 
-/// A process's GPU for shader programs. The device opens with the first frame drawn and stays open;
-/// `Gpu::lazy` costs nothing until then.
+/// A process's GPU for shader programs. Every `Gpu` shares one device, which opens with the first frame drawn and
+/// stays open; `Gpu::lazy` costs nothing until then.
 pub struct Gpu {
-    device: OnceLock<Result<Device, String>>,
     pipelines: Mutex<HashMap<u64, Arc<wgpu::RenderPipeline>>>,
 }
 
@@ -58,7 +57,7 @@ struct Device {
 impl Gpu {
     /// A GPU that opens its device on the first frame drawn.
     pub fn lazy() -> Arc<Gpu> {
-        Arc::new(Gpu { device: OnceLock::new(), pipelines: Mutex::new(HashMap::new()) })
+        Arc::new(Gpu { pipelines: Mutex::new(HashMap::new()) })
     }
 
     /// Whether this machine has a usable GPU (opens the device if it is not open yet).
@@ -222,7 +221,8 @@ impl Gpu {
 
     /// The open device, opening it on the first call. Its failure is kept: the next call says the same.
     fn open(&self) -> Result<&Device, String> {
-        self.device.get_or_init(open_shader_device).as_ref().map_err(Clone::clone)
+        static DEVICE: OnceLock<Result<Device, String>> = OnceLock::new();
+        DEVICE.get_or_init(open_shader_device).as_ref().map_err(Clone::clone)
     }
 
     /// The program's pipeline, compiled once per program.

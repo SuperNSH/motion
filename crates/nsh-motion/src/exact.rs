@@ -526,7 +526,7 @@ fn code_frame(entry: &Path, message: &str) -> Option<Value> {
         let rows: Vec<Value> = (first..=last)
             .map(|number| json!({ "number": number, "text": lines[number - 1], "current": number == line }))
             .collect();
-        Some(json!({ "file": relative.to_string_lossy(), "line": line, "column": column, "lines": rows }))
+        Some(json!({ "file": relative.to_string_lossy().replace('\\', "/"), "line": line, "column": column, "lines": rows }))
     })
 }
 
