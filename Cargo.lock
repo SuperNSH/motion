@@ -2794,8 +2794,10 @@ dependencies = [
  "nsh-scene",
  "png",
  "serde_json",
+ "syntect",
  "tempfile",
  "toml 0.8.23",
+ "two-face",
 ]
 
 [[package]]
