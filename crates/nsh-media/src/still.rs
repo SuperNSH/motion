@@ -4,27 +4,31 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{Frame, MediaError};
+use crate::{Frame, FrameSize, MediaError};
 
 /// Writes a lossless PNG with an 8-bit RGBA color type.
 pub fn write_png(path: impl AsRef<Path>, frame: &Frame) -> Result<(), MediaError> {
-    let path = path.as_ref();
-    let file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
-    png_into(file, frame)
+    png_file(path.as_ref(), frame, png::Compression::default())
 }
 
 /// The PNG bytes `write_png` would write.
 pub fn encode_png(frame: &Frame) -> Result<Vec<u8>, MediaError> {
     let mut bytes = Vec::new();
-    png_into(&mut bytes, frame)?;
+    png_into(&mut bytes, frame, png::Compression::default())?;
     Ok(bytes)
 }
 
-fn png_into(writer: impl Write, frame: &Frame) -> Result<(), MediaError> {
+fn png_file(path: &Path, frame: &Frame, compression: png::Compression) -> Result<(), MediaError> {
+    let file = File::create(path).map_err(|error| MediaError::io(format!("create {}", path.display()), error))?;
+    png_into(file, frame, compression)
+}
+
+fn png_into(writer: impl Write, frame: &Frame, compression: png::Compression) -> Result<(), MediaError> {
     let size = frame.size();
     let mut encoder = png::Encoder::new(writer, size.width, size.height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(compression);
     let mut writer = encoder.write_header().map_err(MediaError::Png)?;
     writer.write_image_data(frame.data()).map_err(MediaError::Png)?;
     writer.finish().map_err(MediaError::Png)
@@ -76,10 +80,73 @@ pub fn flatten_over_black(frame: &Frame) -> Result<Frame, MediaError> {
     Frame::new(frame.size(), data)
 }
 
+pub fn crop(frame: &Frame, x: u32, y: u32, width: u32, height: u32) -> Result<Frame, MediaError> {
+    let size = frame.size();
+    let inside = width > 0
+        && height > 0
+        && x.checked_add(width).is_some_and(|right| right <= size.width)
+        && y.checked_add(height).is_some_and(|bottom| bottom <= size.height);
+    if !inside {
+        return Err(MediaError::invalid_frame(format!(
+            "crop {x},{y},{width},{height} does not fit in the {size} frame"
+        )));
+    }
+    let row_bytes = width as usize * 4;
+    let mut data = Vec::with_capacity(row_bytes * height as usize);
+    for row in y..y + height {
+        let start = (row as usize * size.width as usize + x as usize) * 4;
+        data.extend_from_slice(&frame.data()[start..start + row_bytes]);
+    }
+    Frame::new(FrameSize::new(width, height), data)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StillFormat {
     Png,
     Jpeg { quality: u8 },
+    WebP { quality: u8 },
+}
+
+impl StillFormat {
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Png => &["png"],
+            Self::Jpeg { .. } => &["jpg", "jpeg"],
+            Self::WebP { .. } => &["webp"],
+        }
+    }
+
+    fn default_extension(self) -> &'static str {
+        self.extensions()[0]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FramePattern {
+    prefix: String,
+    width: usize,
+    suffix: String,
+}
+
+impl FramePattern {
+    fn parse(pattern: &str) -> Option<Self> {
+        let start = pattern.find('%')?;
+        let rest = &pattern[start + 1..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let suffix = rest[digits..].strip_prefix('d')?;
+        if suffix.contains('%') {
+            return None;
+        }
+        let width = if digits == 0 { 0 } else { rest[..digits].parse().ok()? };
+        if width > 12 {
+            return None;
+        }
+        Some(Self { prefix: pattern[..start].to_owned(), width, suffix: suffix.to_owned() })
+    }
+
+    fn name(&self, index: u64) -> String {
+        format!("{}{index:0>width$}{}", self.prefix, self.suffix, width = self.width)
+    }
 }
 
 /// An image sequence directory: `frame-00000.png` (or `.jpg`), zero-padded to five digits.
@@ -87,15 +154,43 @@ enum StillFormat {
 pub struct ImageSequence {
     dir: PathBuf,
     format: StillFormat,
+    pattern: Option<FramePattern>,
 }
 
 impl ImageSequence {
     pub fn png(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), format: StillFormat::Png }
+        Self { dir: dir.into(), format: StillFormat::Png, pattern: None }
     }
 
     pub fn jpeg(dir: impl Into<PathBuf>, quality: u8) -> Self {
-        Self { dir: dir.into(), format: StillFormat::Jpeg { quality } }
+        Self { dir: dir.into(), format: StillFormat::Jpeg { quality }, pattern: None }
+    }
+
+    pub fn webp(dir: impl Into<PathBuf>, quality: u8) -> Self {
+        Self { dir: dir.into(), format: StillFormat::WebP { quality }, pattern: None }
+    }
+
+    pub fn with_pattern(mut self, pattern: &str) -> Result<Self, MediaError> {
+        let parsed = FramePattern::parse(pattern).ok_or_else(|| {
+            MediaError::invalid_config(format!(
+                "frame pattern {pattern:?} needs one placeholder such as frame-%05d.{}",
+                self.format.default_extension()
+            ))
+        })?;
+        if pattern.contains(['/', '\\']) {
+            return Err(MediaError::invalid_config(format!(
+                "frame pattern {pattern:?} must be a file name, not a path"
+            )));
+        }
+        let extension = parsed.suffix.strip_prefix('.').unwrap_or_default();
+        if !self.format.extensions().contains(&extension) {
+            return Err(MediaError::invalid_config(format!(
+                "frame pattern {pattern:?} must end in .{}",
+                self.format.extensions().join(" or .")
+            )));
+        }
+        self.pattern = Some(parsed);
+        Ok(self)
     }
 
     pub fn dir(&self) -> &Path {
@@ -104,11 +199,11 @@ impl ImageSequence {
 
     /// The file for `index`, without touching the filesystem.
     pub fn path_for(&self, index: u64) -> PathBuf {
-        let extension = match self.format {
-            StillFormat::Png => "png",
-            StillFormat::Jpeg { .. } => "jpg",
+        let name = match &self.pattern {
+            Some(pattern) => pattern.name(index),
+            None => format!("frame-{index:05}.{}", self.format.default_extension()),
         };
-        self.dir.join(format!("frame-{index:05}.{extension}"))
+        self.dir.join(name)
     }
 
     /// Writes one frame, creating the directory when needed. Returns the written path.
@@ -117,8 +212,13 @@ impl ImageSequence {
             .map_err(|error| MediaError::io(format!("create {}", self.dir.display()), error))?;
         let path = self.path_for(index);
         match self.format {
-            StillFormat::Png => write_png(&path, frame)?,
+            StillFormat::Png => png_file(&path, frame, png::Compression::Fast)?,
             StillFormat::Jpeg { quality } => write_jpeg(&path, frame, quality)?,
+            StillFormat::WebP { quality } => {
+                let bytes = crate::encode_webp(frame, quality)?;
+                std::fs::write(&path, bytes)
+                    .map_err(|error| MediaError::io(format!("write {}", path.display()), error))?;
+            }
         }
         Ok(path)
     }
@@ -159,5 +259,39 @@ mod tests {
         let path = sequence.write(3, &frame).unwrap();
         assert_eq!(path, dir.path().join("frames/frame-00003.png"));
         assert!(path.is_file());
+    }
+
+    #[test]
+    fn a_frame_pattern_names_each_file() {
+        let sequence = ImageSequence::png("out").with_pattern("shot-%04d.png").unwrap();
+        assert_eq!(sequence.path_for(7), Path::new("out/shot-0007.png"));
+        let plain = ImageSequence::jpeg("out", 90).with_pattern("x-%d.jpeg").unwrap();
+        assert_eq!(plain.path_for(12), Path::new("out/x-12.jpeg"));
+    }
+
+    #[test]
+    fn a_frame_pattern_needs_one_placeholder_a_file_name_and_the_format_extension() {
+        assert!(ImageSequence::png("out").with_pattern("frame.png").is_err());
+        assert!(ImageSequence::png("out").with_pattern("%d-%d.png").is_err());
+        assert!(ImageSequence::png("out").with_pattern("sub/%d.png").is_err());
+        assert!(ImageSequence::png("out").with_pattern("%d.jpg").is_err());
+        assert!(ImageSequence::webp("out", 90).with_pattern("%d").is_err());
+    }
+
+    #[test]
+    fn crop_keeps_the_region_row_by_row() {
+        let data: Vec<u8> = (0..12u8).flat_map(|index| [index, index, index, 255]).collect();
+        let frame = Frame::new(FrameSize::new(4, 3), data).unwrap();
+        let cropped = crop(&frame, 1, 1, 2, 2).unwrap();
+        assert_eq!((cropped.size().width, cropped.size().height), (2, 2));
+        assert_eq!(cropped.data(), &[5, 5, 5, 255, 6, 6, 6, 255, 9, 9, 9, 255, 10, 10, 10, 255]);
+    }
+
+    #[test]
+    fn crop_outside_the_frame_is_refused() {
+        let frame = Frame::filled(FrameSize::new(4, 3), [0, 0, 0, 255]);
+        assert!(crop(&frame, 3, 0, 2, 1).is_err());
+        assert!(crop(&frame, 0, 0, 0, 1).is_err());
+        assert!(crop(&frame, u32::MAX, 0, 2, 1).is_err());
     }
 }

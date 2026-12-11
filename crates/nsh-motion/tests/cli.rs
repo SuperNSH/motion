@@ -572,13 +572,13 @@ mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durat
 fn still_refuses_an_extension_it_cannot_write_and_writes_no_file() {
     let dir = scratch("still-refused");
     let entry = write_composition(dir.path(), 320, 180);
-    for name in ["poster.webp", "poster"] {
+    for name in ["poster.bmp", "poster"] {
         let out = dir.path().join(name);
         let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&out));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
         assert!(
-            stderr.contains(&format!("a still is written as .png, .jpg or .jpeg; got {}", out.display())),
+            stderr.contains(&format!("a still is written as .png, .jpg, .jpeg or .webp; got {}", out.display())),
             "{stderr}"
         );
         assert!(!out.exists(), "{name}");
@@ -597,6 +597,38 @@ fn still_takes_png_and_jpeg_in_any_letter_case() {
     let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&jpeg));
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(&std::fs::read(&jpeg).expect("the still")[..2], &[0xff, 0xd8]);
+}
+
+#[test]
+fn still_writes_a_webp_when_ffmpeg_has_libwebp() {
+    let listed = Command::new(nsh_media::ffmpeg_binary())
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).split_whitespace().any(|word| word == "libwebp"));
+    if !listed {
+        eprintln!("skipping: this ffmpeg has no libwebp encoder");
+        return;
+    }
+    let dir = scratch("still-webp");
+    let entry = write_composition(dir.path(), 320, 180);
+    let out = dir.path().join("poster.webp");
+    let output = run(Command::new(binary()).arg("still").arg(&entry).arg("-o").arg(&out));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let bytes = std::fs::read(&out).expect("the still");
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WEBP");
+}
+
+#[test]
+fn an_audio_output_refuses_video_flags_before_compiling() {
+    let dir = scratch("audio-flags");
+    let entry = write_composition(dir.path(), 320, 180);
+    let out = dir.path().join("sound.wav");
+    let output = run(Command::new(binary()).arg("render").arg(&entry).arg("-o").arg(&out).args(["--codec", "h264"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--codec applies to video"), "{stderr}");
+    assert!(!out.exists());
 }
 
 #[test]

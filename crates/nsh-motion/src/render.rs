@@ -21,8 +21,9 @@ use std::{
 
 use nsh_core::{Points, Size};
 use nsh_media::{
-    AudioInput, Backend, Codec, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame, FrameSender, FrameSize,
-    Hardware, ImageSequence, OrderedWriter, PixelFormat, WRITER_STOPPED, flatten_over_black, write_jpeg,
+    AudioInput, Backend, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame, FrameSender,
+    FrameSize, Hardware, ImageSequence, OrderedWriter, PixelFormat, Preset, Tune, WRITER_STOPPED, encode_webp,
+    flatten_over_black, write_jpeg,
 };
 use nsh_render::{FontRegistry, Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
@@ -163,6 +164,43 @@ impl FrameRange {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Encoding {
+    pub preset: Option<Preset>,
+    pub tune: Option<Tune>,
+    pub gop: Option<u32>,
+    pub max_rate: Option<u64>,
+    pub pixel_format: Option<PixelFormat>,
+    pub audio_bitrate: Option<u64>,
+    pub loop_count: Option<u16>,
+    pub draft: bool,
+    pub muted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Crop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Crop {
+    pub fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self { x, y, width, height }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct AudioSummary {
+    pub output: PathBuf,
+    pub duration_s: f64,
+    pub elapsed: Duration,
+}
+
 /// Everything a video render needs.
 #[derive(Clone, Debug)]
 pub struct RenderJob {
@@ -201,6 +239,7 @@ pub struct RenderJob {
     pub cancel: Cancel,
     /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
     pub extensions: Extensions,
+    pub encoding: Encoding,
 }
 
 impl RenderJob {
@@ -225,6 +264,7 @@ impl RenderJob {
             system_fonts: false,
             cancel: Cancel::new(),
             extensions: Extensions::default(),
+            encoding: Encoding::default(),
         }
     }
 }
@@ -274,7 +314,12 @@ pub enum ImageFormat {
     #[default]
     Png,
     /// `quality` is 1 to 100.
-    Jpeg { quality: u8 },
+    Jpeg {
+        quality: u8,
+    },
+    WebP {
+        quality: u8,
+    },
 }
 
 /// One frame to PNG, or to JPEG.
@@ -298,6 +343,7 @@ pub struct StillJob {
     pub system_fonts: bool,
     /// Stops the render between frames.
     pub cancel: Cancel,
+    pub crop: Option<Crop>,
     /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
     pub extensions: Extensions,
 }
@@ -310,6 +356,7 @@ impl StillJob {
             fps: None,
             output: output.into(),
             frame: 0,
+            crop: None,
             format: ImageFormat::Png,
             motion_blur: None,
             scale: 1.0,
@@ -344,6 +391,8 @@ pub struct FramesJob {
     pub props: Option<Value>,
     /// The encoding of every frame.
     pub format: ImageFormat,
+    pub every: u32,
+    pub frame_pattern: Option<String>,
     /// Motion blur; `None` uses the composition's setting.
     pub motion_blur: Option<MotionBlur>,
     /// The composition's frame rate, replacing its own (`--fps`); `None` keeps it.
@@ -365,6 +414,8 @@ impl FramesJob {
             fps: None,
             output: output.into(),
             format: ImageFormat::Png,
+            every: 1,
+            frame_pattern: None,
             motion_blur: None,
             frames: None,
             concurrency: None,
@@ -388,6 +439,9 @@ pub struct FramesSummary {
 /// Renders a composition to a video file. The callback runs on the calling
 /// thread, once per stepped or written frame.
 pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) -> Result<RenderSummary, Error> {
+    if Container::from_path(&job.output).is_ok_and(Container::is_audio_only) {
+        return Err(Error::invalid(format!("{} is an audio file; render it with render_audio", job.output.display())));
+    }
     check_job(job)?;
     let started = Instant::now();
     let config = RunConfig {
@@ -410,6 +464,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
             bitrate: job.bitrate,
             hardware: job.hardware,
             backend: job.backend,
+            encoding: job.encoding.clone(),
         },
     };
     let (outcome, painted, deduped) = spawn(config, progress)?;
@@ -442,7 +497,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
         extensions: job.extensions.clone(),
-        mode: Mode::Still { path: job.output.clone(), format: job.format },
+        mode: Mode::Still { path: job.output.clone(), format: job.format, crop: job.crop },
     };
     let (outcome, _, _) = spawn(config, |_| {})?;
     Ok(StillSummary {
@@ -471,7 +526,12 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         system_fonts: job.system_fonts,
         cancel: job.cancel.clone(),
         extensions: job.extensions.clone(),
-        mode: Mode::Sequence { dir: job.output.clone(), format: job.format },
+        mode: Mode::Sequence {
+            dir: job.output.clone(),
+            format: job.format,
+            every: job.every,
+            pattern: job.frame_pattern.clone(),
+        },
     };
     let (outcome, _, _) = spawn(config, progress)?;
     Ok(FramesSummary { frames: outcome.frames, dir: job.output.clone(), elapsed: started.elapsed() })
@@ -509,9 +569,26 @@ struct RunConfig {
 
 #[derive(Clone, Debug)]
 enum Mode {
-    Video { output: PathBuf, codec: Codec, crf: Option<u8>, bitrate: Option<u64>, hardware: Hardware, backend: Backend },
-    Sequence { dir: PathBuf, format: ImageFormat },
-    Still { path: PathBuf, format: ImageFormat },
+    Video {
+        output: PathBuf,
+        codec: Codec,
+        crf: Option<u8>,
+        bitrate: Option<u64>,
+        hardware: Hardware,
+        backend: Backend,
+        encoding: Encoding,
+    },
+    Sequence {
+        dir: PathBuf,
+        format: ImageFormat,
+        every: u32,
+        pattern: Option<String>,
+    },
+    Still {
+        path: PathBuf,
+        format: ImageFormat,
+        crop: Option<Crop>,
+    },
 }
 
 struct RunOutcome {
@@ -684,9 +761,15 @@ enum Sink {
     /// Hand the frame to the pump, which writes it to ffmpeg in order.
     Pump(SyncSender<FrameJob>),
     /// Write `frame-00000.png` (or `.jpg`) and so on. `flatten` is set for JPEG, which has no alpha.
-    Sequence { sequence: ImageSequence, flatten: bool },
-    /// Write one PNG or JPEG.
-    Still { path: PathBuf, format: ImageFormat },
+    Sequence {
+        sequence: ImageSequence,
+        flatten: bool,
+    },
+    Still {
+        path: PathBuf,
+        format: ImageFormat,
+        crop: Option<Crop>,
+    },
 }
 
 impl Sink {
@@ -701,11 +784,20 @@ impl Sink {
                 let _ = events.send(Event::Wrote { duplicate: false });
                 Ok(())
             }
-            Self::Still { path, format } => {
+            Self::Still { path, format, crop } => {
+                let frame = match crop {
+                    Some(crop) => nsh_media::crop(&frame, crop.x, crop.y, crop.width, crop.height)?,
+                    None => frame,
+                };
                 match format {
                     ImageFormat::Png => nsh_media::write_png(path, &frame)?,
                     ImageFormat::Jpeg { quality } => {
                         write_jpeg(path, &flatten_over_black(&frame)?, *quality)?;
+                    }
+                    ImageFormat::WebP { quality } => {
+                        let bytes = encode_webp(&frame, *quality)?;
+                        std::fs::write(path, bytes)
+                            .map_err(|error| Error::io(format!("writing {}", path.display()), error))?;
                     }
                 }
                 let _ = events.send(Event::Wrote { duplicate: false });
@@ -861,6 +953,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     if let Mode::Sequence { format, .. } | Mode::Still { format, .. } = &config.mode {
         check_format(*format)?;
     }
+    if let Mode::Sequence { every: 0, .. } = &config.mode {
+        return Err(Error::invalid("--every must be at least 1"));
+    }
     let video = matches!(config.mode, Mode::Video { .. });
     let output = match &config.mode {
         Mode::Video { output, .. } => output.clone(),
@@ -872,7 +967,8 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
         &config.entry,
         &CompileOptions { extensions: config.extensions.clone(), fps: config.fps, ..CompileOptions::default() },
     )?;
-    let audio = if video {
+    let muted = matches!(&config.mode, Mode::Video { encoding, .. } if encoding.muted);
+    let audio = if video && !muted {
         collect_audio(
             &bundle,
             AudioPass {
@@ -916,28 +1012,52 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     let meta = stepper.meta().clone();
     let fonts = stepper.fonts();
     let range = resolve_range(config.frames, &meta)?;
+    if let Mode::Sequence { every, .. } = &config.mode
+        && painted_frames(range, *every) == 0
+    {
+        return Err(Error::invalid(format!(
+            "--every {every} selects no frame of the range {}-{}",
+            range.start, range.end
+        )));
+    }
     let width = ((meta.width as f32) * config.scale).round().max(1.0) as u32;
     let height = ((meta.height as f32) * config.scale).round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
+    if let Mode::Still { crop: Some(crop), .. } = &config.mode {
+        check_crop(*crop, size)?;
+    }
     let background = meta.background.0.to_be_bytes();
     let alpha_background = background[3] < 255;
     // A codec without alpha is flattened over black. VP9 keeps its alpha as yuva420p, set below.
     let video_flatten = match &config.mode {
         Mode::Video { codec, .. } => {
-            alpha_background && !matches!(codec, Codec::HevcAlpha | Codec::ProRes4444 | Codec::Vp9 | Codec::Gif)
+            alpha_background
+                && !matches!(
+                    codec,
+                    Codec::HevcAlpha | Codec::ProRes4444 | Codec::Vp9 | Codec::Gif | Codec::WebpAnim | Codec::Apng
+                )
         }
         _ => false,
     };
 
-    let gif = matches!(config.mode, Mode::Video { codec: Codec::Gif, .. });
-    let audio_left_out = gif && !audio.is_empty();
+    let silent = matches!(config.mode, Mode::Video { codec: Codec::Gif | Codec::WebpAnim | Codec::Apng, .. });
+    let audio_left_out = silent && !audio.is_empty();
     let failures: FailureSlot = Arc::default();
     let mut pump = None;
     let mut partial: Option<PartialVideo> = None;
     let sink = match &config.mode {
-        Mode::Video { output, codec, crf, bitrate, hardware, backend } => {
+        Mode::Video { output, codec, crf, bitrate, hardware, backend, encoding } => {
             let fps = fps_from_f64(meta.fps)?;
             check_output(output)?;
+            if let Some(format) = encoding.pixel_format
+                && *codec == Codec::Vp9
+                && alpha_background
+                && format != PixelFormat::Yuva420p
+            {
+                return Err(Error::invalid(format!(
+                    "--pixel-format {format} would drop the alpha of this transparent composition, which VP9 keeps as yuva420p; leave --pixel-format unset or make the background opaque"
+                )));
+            }
             // Reserved before the encoder is configured, so any later failure removes the reserved file.
             let temp = partial_path(output)
                 .map_err(|error| Error::io(format!("reserving a partial video next to {}", output.display()), error))?;
@@ -954,9 +1074,19 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 encoder.pix_fmt = Some(PixelFormat::Yuva420p);
             }
             encoder.backend = *backend;
+            encoder.preset = encoding.preset;
+            encoder.tune = encoding.tune;
+            encoder.gop = encoding.gop;
+            encoder.max_rate = encoding.max_rate;
+            encoder.audio_bitrate = encoding.audio_bitrate;
+            encoder.loop_count = encoding.loop_count;
+            encoder.draft = encoding.draft;
+            if let Some(format) = encoding.pixel_format {
+                encoder.pix_fmt = Some(format);
+            }
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
-            encoder.audio = if gif {
+            encoder.audio = if silent {
                 Vec::new()
             } else {
                 audio_inputs(&audio, &assets, stepper.videos(), range_start_s, range_duration_s)?
@@ -988,14 +1118,11 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             );
             Sink::Pump(job_sender)
         }
-        Mode::Sequence { dir, format } => Sink::Sequence {
-            sequence: match format {
-                ImageFormat::Png => ImageSequence::png(dir.clone()),
-                ImageFormat::Jpeg { quality } => ImageSequence::jpeg(dir.clone(), *quality),
-            },
+        Mode::Sequence { dir, format, pattern, .. } => Sink::Sequence {
+            sequence: sequence_for(dir, *format, pattern.as_deref())?,
             flatten: matches!(format, ImageFormat::Jpeg { .. }),
         },
-        Mode::Still { path, format } => Sink::Still { path: path.clone(), format: *format },
+        Mode::Still { path, format, crop } => Sink::Still { path: path.clone(), format: *format, crop: *crop },
     };
 
     let (work_sender, work) = mpsc::sync_channel::<Task>(concurrency * 2);
@@ -1023,6 +1150,10 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     // instead of blocking forever on a queue no one drains.
     drop(work);
 
+    let every = match &config.mode {
+        Mode::Sequence { every, .. } => *every,
+        Mode::Video { .. } | Mode::Still { .. } => 1,
+    };
     let mut last_painted: Option<([u8; 32], u32)> = None;
 
     let stepped = (|| -> Result<(), Error> {
@@ -1035,7 +1166,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 return Err(Error::engine(PAINTERS_STOPPED));
             }
             // Frames before the range are stepped for their state and never painted.
-            let Some(Stepped { key, mut parts, total }) = stepper.step(frame, frame >= range.start)? else {
+            let Some(Stepped { key, mut parts, total }) =
+                stepper.step(frame, frame >= range.start && frame % every == 0)?
+            else {
                 continue;
             };
             // Every PNG frame is its own file, so only a video can repeat a held frame.
@@ -1054,7 +1187,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 }
             };
             work_sender.send(task).map_err(|_| Error::engine(PAINTERS_STOPPED))?;
-            let _ = events.send(Event::Stepped { frame, total: range.count() });
+            let _ = events.send(Event::Stepped { frame, total: painted_frames(range, every) });
         }
         Ok(())
     })();
@@ -1100,7 +1233,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     }
     Ok(RunOutcome {
         output,
-        frames: range.count(),
+        frames: painted_frames(range, every),
         width,
         height,
         left_out: left_out(|kind| stepper.views_left_out(kind)),
@@ -1488,8 +1621,12 @@ fn check_format(format: ImageFormat) -> Result<(), Error> {
     match format {
         ImageFormat::Png => Ok(()),
         ImageFormat::Jpeg { quality } if (1..=100).contains(&quality) => Ok(()),
+        ImageFormat::WebP { quality } if (1..=100).contains(&quality) => Ok(()),
         ImageFormat::Jpeg { quality } => {
             Err(Error::invalid(format!("JPEG quality must be between 1 and 100, got {quality}")))
+        }
+        ImageFormat::WebP { quality } => {
+            Err(Error::invalid(format!("WebP quality must be between 1 and 100, got {quality}")))
         }
     }
 }
@@ -1711,6 +1848,18 @@ pub(crate) fn audio_track(
     cancel: &Cancel,
     output: &Path,
 ) -> Result<bool, Error> {
+    write_audio(bundle, props, composition, system_fonts, cancel, output, None).map(|duration| duration.is_some())
+}
+
+fn write_audio(
+    bundle: &Bundle,
+    props: Option<&Value>,
+    composition: Option<&str>,
+    system_fonts: bool,
+    cancel: &Cancel,
+    output: &Path,
+    bitrate: Option<u64>,
+) -> Result<Option<f64>, Error> {
     let pass = AudioPass { props, composition, system_fonts, motion_blur: None, scale: 1.0 };
     let (clips, meta) = collect_audio(bundle, pass, cancel)?;
     let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
@@ -1718,14 +1867,134 @@ pub(crate) fn audio_track(
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
     let inputs = audio_inputs(&clips, &assets, &mut videos, 0.0, duration_s)?;
     if inputs.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
-    let encoded = nsh_media::encode_audio(output, &inputs, duration_s, || cancel.is_cancelled());
+    let encoded = nsh_media::encode_audio(output, &inputs, duration_s, bitrate, || cancel.is_cancelled());
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
     encoded?;
-    Ok(true)
+    Ok(Some(duration_s))
+}
+
+pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
+    let started = Instant::now();
+    let container = Container::from_path(&job.output).map_err(Error::Media)?;
+    if !container.is_audio_only() {
+        return Err(Error::invalid(format!("{} is not an audio file; write .wav, .mp3 or .m4a", job.output.display())));
+    }
+    if job.encoding.muted {
+        return Err(Error::invalid("--muted leaves an audio file with nothing in it; drop --muted or write a video"));
+    }
+    check_output(&job.output)?;
+    let temp = partial_path(&job.output).map_err(|error| {
+        Error::io(format!("reserving a partial audio file next to {}", job.output.display()), error)
+    })?;
+    let mut partial = PartialVideo { path: temp.clone(), cancel: job.cancel.clone(), keep: false };
+    let bundle = compile_with(
+        &job.entry,
+        &CompileOptions { extensions: job.extensions.clone(), fps: job.fps, ..CompileOptions::default() },
+    )?;
+    let Some(duration_s) = write_audio(
+        &bundle,
+        job.props.as_ref(),
+        job.composition.as_deref(),
+        job.system_fonts,
+        &job.cancel,
+        &temp,
+        job.encoding.audio_bitrate,
+    )?
+    else {
+        return Err(Error::invalid(format!("the composition has no sound to write to {}", job.output.display())));
+    };
+    std::fs::rename(&temp, &job.output)
+        .map_err(|error| Error::io(format!("moving the audio file to {}", job.output.display()), error))?;
+    partial.keep = true;
+    Ok(AudioSummary { output: job.output.clone(), duration_s, elapsed: started.elapsed() })
+}
+
+pub fn scale_to(
+    entry: &Path,
+    composition: Option<&str>,
+    extensions: &Extensions,
+    width: u32,
+    height: u32,
+) -> Result<f32, Error> {
+    let metas = compositions_with(entry, extensions)?;
+    let meta = find_composition(&metas, entry, composition)?;
+    if u64::from(width) * u64::from(meta.height) != u64::from(height) * u64::from(meta.width) {
+        return Err(Error::invalid(format!(
+            "--size {width}x{height} has different proportions from the composition's {}x{}; give a size with the same proportions, or use --scale",
+            meta.width, meta.height
+        )));
+    }
+    Ok(width as f32 / meta.width as f32)
+}
+
+pub(crate) fn draft_scale(
+    entry: &Path,
+    composition: Option<&str>,
+    extensions: &Extensions,
+    scale: f32,
+) -> Result<f32, Error> {
+    let metas = compositions_with(entry, extensions)?;
+    let meta = find_composition(&metas, entry, composition)?;
+    Ok(even_scale(meta.width, meta.height, scale))
+}
+
+fn find_composition<'a>(
+    metas: &'a [CompositionMeta],
+    entry: &Path,
+    composition: Option<&str>,
+) -> Result<&'a CompositionMeta, Error> {
+    metas.iter().find(|meta| composition.is_none_or(|id| meta.id == id)).ok_or_else(|| match composition {
+        Some(id) => Error::invalid(format!("{} registers no composition {id:?}", entry.display())),
+        None => Error::invalid(format!("{} registers no composition", entry.display())),
+    })
+}
+
+fn even_scale(width: u32, height: u32, scale: f32) -> f32 {
+    let window = |pixels: u32| {
+        let even = (pixels as f32 * scale / 2.0).round().max(1.0) * 2.0;
+        ((even - 0.5) / pixels as f32, (even + 0.5) / pixels as f32)
+    };
+    let (width_low, width_high) = window(width);
+    let (height_low, height_high) = window(height);
+    let low = width_low.max(height_low);
+    let high = width_high.min(height_high);
+    if low < high { (low + high) / 2.0 } else { scale }
+}
+
+fn sequence_for(dir: &Path, format: ImageFormat, pattern: Option<&str>) -> Result<ImageSequence, Error> {
+    let sequence = match format {
+        ImageFormat::Png => ImageSequence::png(dir),
+        ImageFormat::Jpeg { quality } => ImageSequence::jpeg(dir, quality),
+        ImageFormat::WebP { quality } => ImageSequence::webp(dir, quality),
+    };
+    match pattern {
+        Some(pattern) => sequence.with_pattern(pattern).map_err(Error::Media),
+        None => Ok(sequence),
+    }
+}
+
+fn painted_frames(range: FrameRange, every: u32) -> u32 {
+    let first = range.start.div_ceil(every) * every;
+    if first > range.end { 0 } else { (range.end - first) / every + 1 }
+}
+
+fn check_crop(crop: Crop, size: FrameSize) -> Result<(), Error> {
+    let inside = crop.width > 0
+        && crop.height > 0
+        && crop.x.checked_add(crop.width).is_some_and(|right| right <= size.width)
+        && crop.y.checked_add(crop.height).is_some_and(|bottom| bottom <= size.height);
+    if inside {
+        Ok(())
+    } else {
+        Err(Error::invalid(format!(
+            "--crop {},{},{},{} does not fit in the {size} frame",
+            crop.x, crop.y, crop.width, crop.height
+        )))
+    }
 }
 
 fn audio_inputs(
@@ -2227,5 +2496,32 @@ mod tests {
         let mut seen = HashSet::new();
         assert!(has_new_image(&list, &mut seen), "the clip in the 'from' picture is new");
         assert!(!has_new_image(&list, &mut seen), "its key is kept after the first frame");
+    }
+
+    #[test]
+    fn a_sequence_writes_the_frames_whose_index_is_a_multiple_of_every() {
+        let range = FrameRange::new(30, 59).expect("a range");
+        assert_eq!(painted_frames(range, 1), 30);
+        assert_eq!(painted_frames(range, 10), 3);
+        assert_eq!(painted_frames(FrameRange::new(31, 39).expect("a range"), 10), 0);
+        assert_eq!(painted_frames(FrameRange::new(31, 40).expect("a range"), 10), 1);
+    }
+
+    #[test]
+    fn a_draft_scale_keeps_both_sides_even() {
+        for (width, height) in [(1080, 1350), (1920, 1080), (1280, 720), (1080, 1920)] {
+            let scale = even_scale(width, height, 0.5);
+            assert_eq!((width as f32 * scale).round() as u32 % 2, 0, "{width}x{height}");
+            assert_eq!((height as f32 * scale).round() as u32 % 2, 0, "{width}x{height}");
+            assert!((scale - 0.5).abs() < 0.01, "{width}x{height}: {scale}");
+        }
+    }
+
+    #[test]
+    fn a_crop_must_fit_inside_the_frame() {
+        let size = FrameSize::new(64, 36);
+        assert!(check_crop(Crop::new(0, 0, 64, 36), size).is_ok());
+        assert!(check_crop(Crop::new(60, 0, 5, 1), size).is_err());
+        assert!(check_crop(Crop::new(0, 0, 0, 1), size).is_err());
     }
 }

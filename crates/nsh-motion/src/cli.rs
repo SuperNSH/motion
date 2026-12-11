@@ -9,16 +9,18 @@ use std::{
     time::Duration,
 };
 
+use crate::render::draft_scale;
 use crate::{
-    Cancel, Driver, Error, Extensions, FrameRange, FramesJob, ImageFormat, MotionBlur, Progress, RenderJob, StillJob,
+    Cancel, Crop, Driver, Encoding, Error, Extensions, FrameRange, FramesJob, ImageFormat, MotionBlur, Progress,
+    RenderJob, StillJob,
     bundle::{CompileOptions, compile_with},
     compositions_with,
     exact::{ExactOptions, Server},
-    render, render_frames, render_still, runner, scaffold, skill,
+    render, render_audio, render_frames, render_still, runner, scaffold, scale_to, skill,
     watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use nsh_media::{Backend, Codec, Container, Hardware, probe, resolve_hardware};
+use nsh_media::{Backend, Codec, Container, Hardware, PixelFormat, Preset, Tune, probe, resolve_hardware};
 use serde_json::Value;
 
 /// The exit status of an interrupted command: the shell convention for SIGINT.
@@ -63,9 +65,9 @@ enum Cmd {
     },
     /// Render a composition to a video file.
     Render(RenderArgs),
-    /// Render one frame to a PNG.
+    /// Render one frame to a PNG, JPEG or WebP.
     Still(StillArgs),
-    /// Render a frame range to `frame-00000.png` files.
+    /// Render a frame range to image files, each named by its composition frame (`frame-00000.png`).
     Frames(FramesArgs),
     /// List the compositions an entry registers.
     Compositions {
@@ -90,16 +92,18 @@ enum Cmd {
 struct RenderArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
-    /// The output video; the container comes from its extension (.mp4, .mov, .webm, .gif).
+    /// The output file; the container comes from its extension: .mp4, .mov, .mkv, .webm, .gif, .webp, .apng, or
+    /// .wav, .mp3 or .m4a for the sound alone.
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
-    /// Video codec: h264, or gif for a .gif file.
+    /// Video codec: h264, hevc, hevc-alpha, prores, prores4444, prores-422, prores-lt, prores-proxy, vp9, av1, webp,
+    /// apng or gif. The extension picks the default.
     #[arg(long, value_enum)]
     codec: Option<CodecArg>,
-    /// Quality for x264, x265 and VP9 (lower is better).
+    /// Quality for x264, x265, VP9 and AV1 (lower is better).
     #[arg(long)]
     crf: Option<u8>,
     /// Video bitrate: 12M, 8000k or a raw bits-per-second number.
@@ -110,7 +114,7 @@ struct RenderArgs {
     #[arg(long, value_enum, default_value = "auto")]
     hardware: HardwareArg,
     /// Encoder: auto uses ffmpeg when it is installed. native is the platform's own encoder: AVFoundation on macOS
-    /// (H.264, HEVC, HEVC with alpha to .mov, ProRes), Media Foundation on Windows (H.264, HEVC) or GStreamer on Linux
+    /// (H.264, HEVC, HEVC with alpha to .mov, ProRes 422 HQ and 4444), Media Foundation on Windows (H.264, HEVC) or GStreamer on Linux
     /// (H.264, HEVC, VP9).
     #[arg(long, value_enum, default_value = "auto")]
     encoder: EncoderArg,
@@ -141,6 +145,36 @@ struct RenderArgs {
     /// Fall back to the system's installed fonts after the registered and bundled ones.
     #[arg(long)]
     system_fonts: bool,
+    /// Preset of the software encoders, from ultrafast to veryslow: x264 names for H.264 and HEVC, speed settings for VP9 and AV1.
+    #[arg(long, value_enum)]
+    preset: Option<PresetArg>,
+    /// Tune for x264 or x265: film, animation, grain, stillimage, fastdecode or zerolatency (HEVC takes no film or stillimage).
+    #[arg(long, value_enum)]
+    tune: Option<TuneArg>,
+    /// Frames between keyframes, at least 1.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    gop: Option<u32>,
+    /// Peak video bitrate for H.264 and HEVC: 12M, 8000k or a raw bits-per-second number.
+    #[arg(long)]
+    max_rate: Option<String>,
+    /// Output pixel format for the software encoders: yuv420p, yuv420p10, yuv422p10 or yuv444p.
+    #[arg(long, value_enum)]
+    pixel_format: Option<PixelFormatArg>,
+    /// Audio bitrate for AAC, Opus and MP3: 192k, 128000. WAV is uncompressed and takes none.
+    #[arg(long)]
+    audio_bitrate: Option<String>,
+    /// How many times an animated GIF, WebP or APNG plays: 1 plays once, 0 loops forever.
+    #[arg(long, value_parser = clap::value_parser!(u16))]
+    loop_count: Option<u16>,
+    /// The size to write: 720p, 1080p, 4k (16:9) or WxH such as 1280x720. It keeps the composition's proportions.
+    #[arg(long, value_parser = parse_size, conflicts_with = "scale")]
+    size: Option<(u32, u32)>,
+    /// Half size, with video sides rounded to even pixels, and the fastest encoder settings, for a quick look.
+    #[arg(long)]
+    draft: bool,
+    /// Writes no sound, even when the composition has audio.
+    #[arg(long)]
+    muted: bool,
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
@@ -150,12 +184,21 @@ struct RenderArgs {
 struct StillArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
-    /// The output image: .png, .jpg or .jpeg.
+    /// The output image: .png, .jpg, .jpeg or .webp.
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
     /// The composition frame to render.
     #[arg(long, default_value_t = 0)]
     frame: u32,
+    /// The size to write: 720p, 1080p, 4k (16:9) or WxH. It keeps the composition's proportions.
+    #[arg(long, value_parser = parse_size, conflicts_with = "scale")]
+    size: Option<(u32, u32)>,
+    /// Half size, for a quick look.
+    #[arg(long)]
+    draft: bool,
+    /// Keep only this part of the frame: x,y,w,h in pixels, such as 0,0,1280,720.
+    #[arg(long, value_parser = parse_crop)]
+    crop: Option<Crop>,
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
@@ -186,7 +229,7 @@ struct StillArgs {
 struct FramesArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
-    /// The directory that receives the PNGs.
+    /// The directory that receives the frames.
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
     /// Frames to render, both ends included: 0-59.
@@ -207,10 +250,22 @@ struct FramesArgs {
     /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
-    /// The image format: png keeps alpha, jpeg composites over opaque black.
-    #[arg(long, value_enum, default_value = "png")]
+    /// The image format: png keeps alpha, jpeg and webp are lossy at --quality (jpeg composites over opaque black).
+    #[arg(long = "image-format", alias = "format", value_enum, default_value = "png")]
     format: FormatArg,
-    /// JPEG quality, 1-100.
+    /// Write every Nth frame, counting from frame 0; each file is named by its composition frame.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    every: u32,
+    /// The file name of each frame, with one placeholder such as shot-%04d.png (the extension must match the format).
+    #[arg(long)]
+    frame_pattern: Option<String>,
+    /// The size to write: 720p, 1080p, 4k (16:9) or WxH. It keeps the composition's proportions.
+    #[arg(long, value_parser = parse_size, conflicts_with = "scale")]
+    size: Option<(u32, u32)>,
+    /// Half size, for a quick look.
+    #[arg(long)]
+    draft: bool,
+    /// JPEG and WebP quality, 1-100.
     #[arg(long, default_value_t = 90, value_parser = clap::value_parser!(u8).range(1..=100))]
     quality: u8,
     /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
@@ -314,11 +369,20 @@ enum CodecArg {
     Hevc,
     #[value(name = "hevc-alpha")]
     HevcAlpha,
-    #[value(name = "prores")]
+    #[value(name = "prores", alias = "prores-hq")]
     ProRes422,
-    #[value(name = "prores4444")]
+    #[value(name = "prores4444", alias = "prores-4444")]
     ProRes4444,
+    #[value(name = "prores-422")]
+    ProRes422Standard,
+    #[value(name = "prores-lt")]
+    ProResLt,
+    #[value(name = "prores-proxy")]
+    ProResProxy,
     Vp9,
+    Av1,
+    Webp,
+    Apng,
     Gif,
 }
 
@@ -330,7 +394,13 @@ impl From<CodecArg> for Codec {
             CodecArg::HevcAlpha => Self::HevcAlpha,
             CodecArg::ProRes422 => Self::ProRes422,
             CodecArg::ProRes4444 => Self::ProRes4444,
+            CodecArg::ProRes422Standard => Self::ProRes422Standard,
+            CodecArg::ProResLt => Self::ProResLt,
+            CodecArg::ProResProxy => Self::ProResProxy,
             CodecArg::Vp9 => Self::Vp9,
+            CodecArg::Av1 => Self::Av1,
+            CodecArg::Webp => Self::WebpAnim,
+            CodecArg::Apng => Self::Apng,
             CodecArg::Gif => Self::Gif,
         }
     }
@@ -340,6 +410,81 @@ impl From<CodecArg> for Codec {
 enum FormatArg {
     Png,
     Jpeg,
+    Webp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lower")]
+enum PresetArg {
+    UltraFast,
+    SuperFast,
+    VeryFast,
+    Faster,
+    Fast,
+    Medium,
+    Slow,
+    Slower,
+    VerySlow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lower")]
+enum TuneArg {
+    Film,
+    Animation,
+    Grain,
+    StillImage,
+    FastDecode,
+    ZeroLatency,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lower")]
+enum PixelFormatArg {
+    Yuv420p,
+    Yuv420p10,
+    Yuv422p10,
+    Yuv444p,
+}
+
+impl From<PresetArg> for Preset {
+    fn from(value: PresetArg) -> Self {
+        match value {
+            PresetArg::UltraFast => Self::UltraFast,
+            PresetArg::SuperFast => Self::SuperFast,
+            PresetArg::VeryFast => Self::VeryFast,
+            PresetArg::Faster => Self::Faster,
+            PresetArg::Fast => Self::Fast,
+            PresetArg::Medium => Self::Medium,
+            PresetArg::Slow => Self::Slow,
+            PresetArg::Slower => Self::Slower,
+            PresetArg::VerySlow => Self::VerySlow,
+        }
+    }
+}
+
+impl From<TuneArg> for Tune {
+    fn from(value: TuneArg) -> Self {
+        match value {
+            TuneArg::Film => Self::Film,
+            TuneArg::Animation => Self::Animation,
+            TuneArg::Grain => Self::Grain,
+            TuneArg::StillImage => Self::StillImage,
+            TuneArg::FastDecode => Self::FastDecode,
+            TuneArg::ZeroLatency => Self::ZeroLatency,
+        }
+    }
+}
+
+impl From<PixelFormatArg> for PixelFormat {
+    fn from(value: PixelFormatArg) -> Self {
+        match value {
+            PixelFormatArg::Yuv420p => Self::Yuv420p,
+            PixelFormatArg::Yuv420p10 => Self::Yuv420p10le,
+            PixelFormatArg::Yuv422p10 => Self::Yuv422p10le,
+            PixelFormatArg::Yuv444p => Self::Yuv444p,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -490,6 +635,8 @@ fn report_left_out(left_out: &[(String, u64)]) {
 fn default_codec(output: &Path) -> Codec {
     match Container::from_path(output) {
         Ok(Container::Gif) => Codec::Gif,
+        Ok(Container::WebP) => Codec::WebpAnim,
+        Ok(Container::APng) => Codec::Apng,
         _ => Codec::H264,
     }
 }
@@ -497,9 +644,17 @@ fn default_codec(output: &Path) -> Codec {
 fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let props = parse_props(args.props.as_deref())?;
     let codec = args.codec.map_or_else(|| default_codec(&args.output), Codec::from);
+    let audio_only = Container::from_path(&args.output).is_ok_and(Container::is_audio_only);
+    if audio_only && let Some(flag) = video_only_flag(&args) {
+        return Err(Error::invalid(format!(
+            "{flag} applies to video, and {} is audio only; write a video file or drop {flag}",
+            args.output.display()
+        )));
+    }
     // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there. This names only
     // the ffmpeg path: the native encoder, and the fallback to it, never reach VideoToolbox.
-    if args.crf.is_some()
+    if !audio_only
+        && args.crf.is_some()
         && args.bitrate.is_none()
         && args.encoder != EncoderArg::Native
         && matches!(resolve_hardware(codec, args.hardware.into()), Ok(Hardware::VideoToolbox))
@@ -508,6 +663,8 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
         let fix = if codec == Codec::HevcAlpha { "use --bitrate" } else { "use --bitrate or --hardware software" };
         say!("note: --crf is ignored by VideoToolbox (fixed bitrate); {}", fix);
     }
+    let scale = scale_of(&args.entry, args.composition.as_deref(), extensions, args.size, args.scale, args.draft)?;
+    let encoding = encoding_of(&args)?;
     let mut job = RenderJob::new(&args.entry, &args.output);
     job.cancel = cancel.clone();
     job.extensions = extensions.clone();
@@ -519,17 +676,28 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.backend = args.encoder.into();
     job.frames = args.frames;
     job.concurrency = args.concurrency;
-    job.scale = args.scale;
+    job.scale = scale;
     job.fps = args.fps;
     job.props = props;
     job.frame_hashes = args.frame_hashes;
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
+    job.encoding = encoding;
     system_fonts_note(args.system_fonts);
+    if audio_only {
+        let summary = render_audio(&job)?;
+        out!(
+            "{} - {:.2}s of audio in {:.2}s",
+            summary.output.display(),
+            summary.duration_s,
+            summary.elapsed.as_secs_f64()
+        );
+        return Ok(());
+    }
     let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
     report_left_out(&summary.left_out);
     if summary.audio_left_out {
-        say!("note: a GIF has no sound; the audio is left out");
+        say!("note: {codec} has no sound; the audio is left out");
     }
     out!(
         "{} - {} frames ({} painted, {} held) in {:.2}s ({:.1} fps)",
@@ -544,17 +712,19 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
 }
 
 fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    let scale = scale_of(&args.entry, args.composition.as_deref(), extensions, args.size, args.scale, args.draft)?;
     let mut job = StillJob::new(&args.entry, &args.output);
     job.cancel = cancel.clone();
     job.extensions = extensions.clone();
     job.frame = args.frame;
     job.composition = args.composition;
-    job.scale = args.scale;
+    job.scale = scale;
     job.fps = args.fps;
     job.props = parse_props(args.props.as_deref())?;
     job.format = still_format(&args.output, args.quality)?;
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
+    job.crop = args.crop;
     system_fonts_note(args.system_fonts);
     let summary = render_still(&job)?;
     out!(
@@ -569,19 +739,23 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
 }
 
 fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    let scale = scale_of(&args.entry, args.composition.as_deref(), extensions, args.size, args.scale, args.draft)?;
     let mut job = FramesJob::new(&args.entry, &args.output);
     job.cancel = cancel.clone();
     job.extensions = extensions.clone();
     job.frames = args.frames;
     job.composition = args.composition;
     job.concurrency = args.concurrency;
-    job.scale = args.scale;
+    job.scale = scale;
     job.fps = args.fps;
     job.props = parse_props(args.props.as_deref())?;
     job.format = match args.format {
         FormatArg::Png => ImageFormat::Png,
         FormatArg::Jpeg => ImageFormat::Jpeg { quality: args.quality },
+        FormatArg::Webp => ImageFormat::WebP { quality: args.quality },
     };
+    job.every = args.every;
+    job.frame_pattern = args.frame_pattern;
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     system_fonts_note(args.system_fonts);
@@ -589,6 +763,7 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     let kind = match args.format {
         FormatArg::Png => "PNG",
         FormatArg::Jpeg => "JPEG",
+        FormatArg::Webp => "WebP",
     };
     out!("{} - {} {kind} frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
     Ok(())
@@ -928,6 +1103,80 @@ fn parse_bitrate(text: &str) -> Result<u64, Error> {
     Ok((value * f64::from(scale)) as u64)
 }
 
+fn parse_size(text: &str) -> Result<(u32, u32), String> {
+    match text {
+        "720p" => return Ok((1280, 720)),
+        "1080p" => return Ok((1920, 1080)),
+        "4k" => return Ok((3840, 2160)),
+        _ => {}
+    }
+    let invalid = || format!("{text:?} is not a size: use 720p, 1080p, 4k or WxH such as 1280x720");
+    let (width, height) = text.split_once(['x', 'X']).ok_or_else(invalid)?;
+    let dimension = |value: &str| value.trim().parse::<u32>().ok().filter(|value| *value > 0).ok_or_else(invalid);
+    Ok((dimension(width)?, dimension(height)?))
+}
+
+fn parse_crop(text: &str) -> Result<Crop, String> {
+    let invalid =
+        || format!("{text:?} is not a crop: use x,y,w,h in pixels with w and h above 0, such as 0,0,1280,720");
+    let values: Vec<u32> =
+        text.split(',').map(|value| value.trim().parse::<u32>().map_err(|_| invalid())).collect::<Result<_, _>>()?;
+    match values.as_slice() {
+        [x, y, width, height] if *width > 0 && *height > 0 => Ok(Crop::new(*x, *y, *width, *height)),
+        _ => Err(invalid()),
+    }
+}
+
+fn scale_of(
+    entry: &Path,
+    composition: Option<&str>,
+    extensions: &Extensions,
+    size: Option<(u32, u32)>,
+    scale: f32,
+    draft: bool,
+) -> Result<f32, Error> {
+    let base = match size {
+        Some((width, height)) => scale_to(entry, composition, extensions, width, height)?,
+        None => scale,
+    };
+    if draft { draft_scale(entry, composition, extensions, base * 0.5) } else { Ok(base) }
+}
+
+fn video_only_flag(args: &RenderArgs) -> Option<&'static str> {
+    [
+        (args.codec.is_some(), "--codec"),
+        (args.bitrate.is_some(), "--bitrate"),
+        (args.crf.is_some(), "--crf"),
+        (args.preset.is_some(), "--preset"),
+        (args.tune.is_some(), "--tune"),
+        (args.gop.is_some(), "--gop"),
+        (args.max_rate.is_some(), "--max-rate"),
+        (args.pixel_format.is_some(), "--pixel-format"),
+        (args.loop_count.is_some(), "--loop-count"),
+        (args.size.is_some(), "--size"),
+        (args.draft, "--draft"),
+        (args.frames.is_some(), "--frames"),
+        (args.motion_blur.is_some(), "--motion-blur"),
+        (args.frame_hashes.is_some(), "--frame-hashes"),
+    ]
+    .into_iter()
+    .find_map(|(given, flag)| given.then_some(flag))
+}
+
+fn encoding_of(args: &RenderArgs) -> Result<Encoding, Error> {
+    Ok(Encoding {
+        preset: args.preset.map(Preset::from),
+        tune: args.tune.map(Tune::from),
+        gop: args.gop,
+        max_rate: args.max_rate.as_deref().map(parse_bitrate).transpose()?,
+        pixel_format: args.pixel_format.map(PixelFormat::from),
+        audio_bitrate: args.audio_bitrate.as_deref().map(parse_bitrate).transpose()?,
+        loop_count: args.loop_count,
+        draft: args.draft,
+        muted: args.muted,
+    })
+}
+
 /// The motion blur a `--motion-blur` (and optional `--shutter`) names; `None` leaves the composition's setting.
 fn motion_blur(samples: Option<u32>, shutter: Option<f64>) -> Result<Option<MotionBlur>, Error> {
     match samples {
@@ -942,7 +1191,8 @@ fn still_format(output: &Path, quality: u8) -> Result<ImageFormat, Error> {
     match output.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
         Some("png") => Ok(ImageFormat::Png),
         Some("jpg" | "jpeg") => Ok(ImageFormat::Jpeg { quality }),
-        _ => Err(Error::invalid(format!("a still is written as .png, .jpg or .jpeg; got {}", output.display()))),
+        Some("webp") => Ok(ImageFormat::WebP { quality }),
+        _ => Err(Error::invalid(format!("a still is written as .png, .jpg, .jpeg or .webp; got {}", output.display()))),
     }
 }
 

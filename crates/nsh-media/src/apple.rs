@@ -136,6 +136,16 @@ impl AppleEncoder {
                     "GIF is not supported by the native encoder; use --encoder ffmpeg",
                 ));
             }
+            Container::Matroska
+            | Container::WebP
+            | Container::APng
+            | Container::Wav
+            | Container::Mp3
+            | Container::M4a => {
+                return Err(MediaError::invalid_config(
+                    "the native encoder writes .mp4 and .mov only; use --encoder ffmpeg",
+                ));
+            }
         };
         let file_type: &AVFileType = file_type;
         reserve_output(&config.output)?;
@@ -518,6 +528,17 @@ fn video_settings(config: &EncoderConfig) -> Result<(Retained<NSDictionary<NSStr
         Codec::Vp9 => return Err(MediaError::invalid_config("VP9 is not supported by the native encoder")),
         Codec::Gif => {
             return Err(MediaError::invalid_config("GIF is not supported by the native encoder; use --encoder ffmpeg"));
+        }
+        Codec::ProResProxy
+        | Codec::ProResLt
+        | Codec::ProRes422Standard
+        | Codec::Av1
+        | Codec::WebpAnim
+        | Codec::Apng => {
+            return Err(MediaError::invalid_config(format!(
+                "{} is not supported by the native encoder; use --encoder ffmpeg",
+                config.codec
+            )));
         }
     };
     let colour = dictionary(vec![

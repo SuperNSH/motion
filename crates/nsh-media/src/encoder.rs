@@ -46,6 +46,7 @@ impl Encoder {
             Backend::Ffmpeg => FfmpegEncoder::spawn(config).map(Self::Ffmpeg),
             Backend::Native => {
                 check_backend(Backend::Native, config.codec)?;
+                reject_ffmpeg_only(&config)?;
                 native(config)
             }
             Backend::Auto => {
@@ -55,6 +56,7 @@ impl Encoder {
                     Ok(encoder) => Ok(Self::Ffmpeg(encoder)),
                     Err(MediaError::FfmpegNotFound { .. }) if native_supported && ffmpeg_path_unset() => {
                         if fallback.hardware == Hardware::Auto {
+                            reject_ffmpeg_only(&fallback)?;
                             native(fallback)
                         } else {
                             Err(MediaError::invalid_config(
@@ -154,6 +156,13 @@ impl EncoderCancel {
     }
 }
 
+fn reject_ffmpeg_only(config: &EncoderConfig) -> Result<(), MediaError> {
+    match config.ffmpeg_only_option() {
+        Some(flag) => Err(MediaError::invalid_config(format!("{flag} needs ffmpeg; use --encoder ffmpeg"))),
+        None => Ok(()),
+    }
+}
+
 /// Whether `FFMPEG` is unset or empty. A set path that does not work stays an error, so that a typo is not
 /// silently routed to the native encoder.
 fn ffmpeg_path_unset() -> bool {
@@ -170,7 +179,13 @@ fn native_codec_supported(codec: Codec) -> bool {
         Codec::H264 | Codec::Hevc => NATIVE_PLATFORM,
         Codec::HevcAlpha | Codec::ProRes422 | Codec::ProRes4444 => cfg!(target_os = "macos"),
         Codec::Vp9 => cfg!(target_os = "linux"),
-        Codec::Gif => false,
+        Codec::ProResProxy
+        | Codec::ProResLt
+        | Codec::ProRes422Standard
+        | Codec::Av1
+        | Codec::WebpAnim
+        | Codec::Apng
+        | Codec::Gif => false,
     }
 }
 
@@ -193,9 +208,11 @@ pub fn check_backend(backend: Backend, codec: Codec) -> Result<(), MediaError> {
         return Ok(());
     }
     let platform = match codec {
-        Codec::Vp9 => "VP9 is only supported by the native encoder on Linux",
-        Codec::Gif => "GIF is only written by ffmpeg",
-        _ => "ProRes is only supported by the native encoder on macOS",
+        Codec::Vp9 => "VP9 is only supported by the native encoder on Linux".to_owned(),
+        Codec::ProRes422 | Codec::ProRes4444 => {
+            "ProRes 422 HQ and 4444 are only supported by the native encoder on macOS".to_owned()
+        }
+        other => format!("{other} is only written by ffmpeg"),
     };
     Err(MediaError::invalid_config(format!("{platform}; use --encoder ffmpeg")))
 }
