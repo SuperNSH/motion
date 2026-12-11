@@ -20,6 +20,7 @@ mod gstreamer;
 mod mix;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod mp4;
+mod pcm;
 mod probe;
 mod still;
 mod time;
@@ -42,6 +43,7 @@ pub use ffmpeg::{
 pub use frame::Frame;
 #[cfg(target_os = "linux")]
 pub use gstreamer::GStreamerEncoder;
+pub use pcm::{MAX_DECODE_SECONDS, Pcm, decode_mono};
 pub use probe::{MediaInfo, ProbeInfo, ffprobe_binary, media_info, probe};
 pub use still::{ImageSequence, encode_jpeg, encode_png, flatten_over_black, write_jpeg, write_png};
 pub use time::{Fps, FrameSize};

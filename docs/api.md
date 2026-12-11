@@ -285,6 +285,23 @@ Every word lights up`);
   1080, and counts time from its `<Sequence>`. Arabic and Hebrew pages run right to left. A cue in a script without
   spaces, such as Chinese, is one word.
 
+## Audio analysis
+
+```tsx
+import { BeatPulse } from "nsh-motion";
+
+<BeatPulse src="assets/groove.m4a" size={160} style={{ position: "absolute", left: 96, top: 80 }} />;
+```
+
+- `useAudioData(src, { bands? })` returns an accessor of `AudioData`; `at(frame)` gives the frame's `volume` (RMS),
+  `peak` and `bands`, each 0 to 1. `bands` is 1 to 64 (default 32).
+- `useBeats(src)` gives `bpm`, `beats` (seconds), `beatAt(frame)` and `pulse(frame, decay?)`. `useSilences(src,
+  { threshold?, minSeconds? })` returns the quiet spans as an accessor.
+- `<Spectrum>` (`kind`: `bars`, `line`, `circle` or `mirror`), `<Waveform>`, `<VolumeMeter>` and `<BeatPulse>`
+  draw them; `style` sets the canvas size and, on `<BeatPulse>`, its position.
+- Decoding needs `ffmpeg`. Sounds longer than 20 minutes fail the render. The limits and the beat tracking are in
+  `skills/nsh-motion/reference/audio.md`.
+
 ## Shaders
 
 A WGSL program draws a view's box, filters its children, or changes between two pictures. The components come from
