@@ -36,11 +36,11 @@ import { kitCall } from "./kit";
 export {
   Easing,
   interpolate,
-  interpolateColors,
   measureSpring,
   noise,
   random,
   spring,
+  springPresets,
   stagger,
   type Extrapolate,
   type InterpolateOptions,
@@ -48,6 +48,7 @@ export {
   type SpringConfig,
   type SpringOptions,
 } from "./math";
+export { interpolateColors } from "./color";
 export type { AnimatedNode, FrameInfo, VideoConfig };
 export {
   transitionSeries,
