@@ -9,7 +9,7 @@ nsh-motion turns a TSX file into a video. Every frame is computed from its frame
 
 ## The loop
 
-A plain render (MP4 or MOV) needs no ffmpeg. GIF, `inspect`, `<Video>` and Opus audio need `ffmpeg` and `ffprobe` on PATH, or set `FFMPEG` and `FFPROBE`.
+A plain render (MP4 or MOV) needs no ffmpeg. GIF, `inspect`, `<Video>` and Opus audio need `ffmpeg` and `ffprobe` on PATH, or set `FFMPEG` and `FFPROBE`. The audio analysis hooks and components (`useAudioData`, `useBeats`, `Spectrum`, `BeatPulse` and the rest) need `ffmpeg` too.
 
 1. Scaffold: `nsh-motion init my-video` writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `my-video/`. It refuses to replace existing files unless you pass `--force`.
 2. Write the composition in `my-video/video.tsx`: one `mount(() => <Composition ... />)` per file.
