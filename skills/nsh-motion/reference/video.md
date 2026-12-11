@@ -42,11 +42,11 @@ Limits:
 - `loop`, `reverse` and a `playbackRate` function need a sequence with a finite length.
 - `trimEnd` past the file's length fails the render with `loop` or `reverse`: the span would never wrap.
 - In the live preview the length is not read: `loop` does not wrap, and `reverse` without `trimEnd` plays forward.
-- `AnimatedImage` accepts only `.gif`, `.webp` and `.apng` sources. Other files throw. An animated file with no container
+- `AnimatedImage` accepts only `.gif`, `.webp` and `.apng` sources, checked on the path before any `?` or `#`. Other files throw. An animated file with no container
   duration (WebP and APNG often have none) is as long as its last frame time plus that frame's delay. A file with one frame and
   no delay has no length and throws.
 - `.apng` is not an importable asset: pass it as a path string, such as `src="./anim.apng"`.
-- Only local files are read: a `src` is an imported file, a path or an `asset:/` URL. An `http(s)` URL is not fetched.
+- A `src` is an imported file, a path, an `asset:/` URL or an `http(s)` URL. An `http(s)` URL downloads only with `--allow-network` (see `nsh-motion skill fonts`, Remote sources).
 
 Snippet: a clip looped with sound, its length read by `useMediaInfo`. Rendered as a complete entry.
 

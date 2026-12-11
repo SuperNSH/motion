@@ -85,6 +85,8 @@ are refused unless `--force`. `--template` picks the starting composition: `blan
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
+| `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview` and `batch`. See `skills/nsh-motion/reference/fonts.md`. |
+| `--allow-private-network` | off | Lets remote sources reach private, loopback and link-local addresses. Needs `--allow-network`. |
 | `--quiet` | - | No progress line. |
 
 The final line is always a summary: frames, painted/held counts, wall time and output fps.
@@ -129,6 +131,14 @@ leaves out a row whose video exists. Exit status is 0 when every row rendered or
 
 Checks ffmpeg and ffprobe, the encoders the renders use, the platform's native encoder, the fonts, a GPU adapter and the
 painter count. A failed check exits 1; a warning does not.
+
+### `nsh-motion fonts list [dir]` and `nsh-motion fonts add <family>`
+
+`fonts list` prints each font file's family and path in `fonts/` (or `dir`). `fonts add <family> [--weights 400,700] [--italic] [--dir fonts]` downloads a Google Font's TrueType files into `fonts/` and prints the page that shows its licence; `--italic` also downloads the italic faces. See `skills/nsh-motion/reference/fonts.md`.
+
+### `nsh-motion cache info` and `nsh-motion cache clear`
+
+The content cache holds the downloaded remote files, in `.nsh-motion/cache/media` (or the folder `NSH_MOTION_CACHE` names). `info` prints its folder, file count and size; `clear` deletes the downloaded files.
 
 ### `nsh-motion mcp`
 
@@ -474,7 +484,8 @@ includes the same three features, so CI downloads Skia instead of building it.
   background shows as black, and a translucent one shows its colour at its alpha over black. See [backgrounds and alpha](docs/api.md#backgrounds-and-alpha).
 - Motion blur runs one engine step and one display list per sub-frame. Each distinct sub-frame list is painted
   once, so a moving scene costs about its sample count in paint time.
-- Audio sources are local files or imported assets; `http(s)` and `data:` audio are rejected.
+- Audio sources are local files or imported assets; `data:` audio is rejected, and `http(s)` audio downloads only with `--allow-network`.
+- Remote downloads ignore proxy variables (`HTTPS_PROXY`, `ALL_PROXY` and the like): the address check must see the address the connection uses.
 - `<Video>` decodes with ffmpeg and ffprobe, also when the output is written with `--encoder native`: the native encoder
   needs no ffmpeg, decoding does. A clip is decoded at its own size, so a 4K clip in a small box is scaled by the painter
   at full decode cost.

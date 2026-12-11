@@ -6,6 +6,11 @@ The files `crates/nsh-render/fonts/Inter-Regular.ttf`, `Inter-SemiBold.ttf` and 
 Inter 4.1 by Rasmus Andersson, licensed under the SIL Open Font License, Version 1.1. The license
 text is `crates/nsh-render/fonts/Inter-OFL.txt`.
 
+## Inter in the examples
+
+The files `examples/features/fonts/Inter-Regular.ttf`, `Inter-SemiBold.ttf` and `Inter-Bold.ttf` are the same files as the
+Inter 4.1 faces above, under the same licence. The license text is `examples/features/fonts/Inter-OFL.txt`.
+
 ## symphonia
 
 The audio decoding of the native Windows and Linux encoders uses symphonia 0.5 by Philip Deljanov and contributors,
