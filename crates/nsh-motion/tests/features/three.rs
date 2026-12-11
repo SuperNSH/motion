@@ -1,1 +1,158 @@
+use std::path::PathBuf;
 
+use nsh_motion::{StillJob, render_still};
+use serde_json::json;
+
+fn still_of(name: &str, props: Option<serde_json::Value>, frame: u32) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("three.png");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(name);
+    let mut job = StillJob::new(entry, &out);
+    job.props = props;
+    job.frame = frame;
+    render_still(&job)?;
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(out).expect("the still")));
+    let mut reader = decoder.read_info().expect("a PNG");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+    let info = reader.next_frame(&mut pixels).expect("pixels");
+    Ok((info.width as usize, pixels))
+}
+
+fn still(props: Option<serde_json::Value>) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
+    still_of("cube.tsx", props, 0)
+}
+
+fn centre_pixel(width: usize, pixels: &[u8]) -> [u8; 4] {
+    let height = pixels.len() / (width * 4);
+    pixel_at(width, pixels, width / 2, height / 2)
+}
+
+fn pixel_at(width: usize, pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
+    let offset = (y * width + x) * 4;
+    [pixels[offset], pixels[offset + 1], pixels[offset + 2], pixels[offset + 3]]
+}
+
+#[test]
+fn a_scene_paints_its_mesh_at_the_centre() {
+    let (width, pixels) = still(None).expect("renders");
+    let centre = centre_pixel(width, &pixels);
+    assert!(centre[0] > centre[1] + 40 && centre[3] == 255, "the red box covers the centre: {centre:?}");
+}
+
+#[test]
+fn the_same_scene_renders_the_same_bytes_twice() {
+    let first = still(None).expect("renders").1;
+    let second = still(None).expect("renders").1;
+    assert_eq!(first, second, "a 3D still is a pure function of its scene");
+}
+
+#[test]
+fn an_unknown_geometry_fails_the_render_naming_mesh() {
+    let error = still(Some(json!({ "geometry": "blob" }))).expect_err("blob is not a geometry");
+    let message = error.to_string();
+    assert!(message.contains("Mesh") && message.contains("blob"), "{message}");
+}
+
+#[test]
+fn a_nan_position_fails_the_render_naming_mesh() {
+    let error = still_of("mesh.tsx", Some(json!({ "x": "nope" })), 0).expect_err("NaN is not a position");
+    let message = error.to_string();
+    assert!(message.contains("Mesh") && message.contains("NaN"), "{message}");
+}
+
+#[test]
+fn a_missing_model_fails_the_render_naming_mesh() {
+    let error = still_of("mesh.tsx", Some(json!({ "src": "missing.glb" })), 0).expect_err("there is no such model");
+    let message = error.to_string();
+    assert!(message.contains("Mesh") && message.contains("missing.glb"), "{message}");
+}
+
+#[test]
+fn text3d_stands_its_glyph_up_from_the_origin() {
+    let (width, pixels) = still_of("text.tsx", None, 0).expect("renders");
+    let stem = pixel_at(width, &pixels, 140, 80);
+    let foot = pixel_at(width, &pixels, 170, 114);
+    let top_right = pixel_at(width, &pixels, 180, 60);
+    assert!(stem[0] > 150 && stem[1] < 40, "the L stem stands above the origin: {stem:?}");
+    assert!(foot[0] > 150 && foot[1] < 40, "the L foot sits on the origin's line: {foot:?}");
+    assert!(
+        top_right[0] < 20 && top_right[1] < 20 && top_right[2] < 20,
+        "the top right of an L is empty: {top_right:?}"
+    );
+}
+
+#[test]
+fn a_child_that_starts_late_or_ends_is_in_the_picture_only_while_mounted() {
+    let (width, early) = still_of("lifecycle.tsx", None, 1).expect("renders");
+    let (_, late) = still_of("lifecycle.tsx", None, 5).expect("renders");
+    let sphere = (78, 120);
+    assert!(pixel_at(width, &early, sphere.0, sphere.1)[1] > 150, "the sphere shows before it ends");
+    assert!(pixel_at(width, &early, 160, 120)[0] < 20, "the box has not started yet");
+    assert!(pixel_at(width, &late, sphere.0, sphere.1)[1] < 20, "the sphere is gone after its sequence ends");
+    assert!(pixel_at(width, &late, 160, 120)[0] > 150, "the box starts at frame 3 and covers the centre");
+}
+
+#[test]
+fn a_camera_straight_above_the_scene_still_renders() {
+    let (width, pixels) = still_of("topdown.tsx", None, 0).expect("renders");
+    let centre = pixel_at(width, &pixels, 160, 120);
+    assert!(centre[0] > 150 && centre[3] == 255, "the box under a top-down camera covers the centre: {centre:?}");
+}
+
+#[test]
+fn text3d_names_a_font_it_cannot_find() {
+    let error = still_of("text.tsx", Some(json!({ "font": "Nope" })), 0).expect_err("there is no such font");
+    let message = error.to_string();
+    assert!(message.contains("Text3D") && message.contains("Nope"), "{message}");
+}
+
+#[test]
+fn a_group_moves_its_children_by_its_position() {
+    let (width, pixels) = still_of("group.tsx", None, 0).expect("renders");
+    assert!(pixel_at(width, &pixels, 242, 120)[0] > 150, "the box sits one unit right of the centre");
+    assert!(pixel_at(width, &pixels, 60, 120)[0] < 20, "the left side has no box");
+}
+
+#[test]
+fn project_to_screen_puts_a_point_where_the_camera_sees_it() {
+    let (width, pixels) = still_of("project.tsx", None, 0).expect("renders");
+    let greens: Vec<usize> = (0..width)
+        .filter(|&x| {
+            let pixel = pixel_at(width, &pixels, x, 120);
+            pixel[1] > 200 && pixel[0] < 60
+        })
+        .collect();
+    let (first, last) = (greens.first().copied().expect("the marker is drawn"), greens[greens.len() - 1]);
+    let centre = (first + last + 1) as f32 / 2.0;
+    assert!((centre - 201.2).abs() < 1.5, "(0.5, 0, 0) projects to x 201.2 for this camera, the marker is at {centre}");
+}
+
+#[test]
+fn a_turntable_camera_follows_the_frame() {
+    let start = still_of("turntable.tsx", None, 0).expect("renders").1;
+    let again = still_of("turntable.tsx", None, 0).expect("renders").1;
+    let quarter = still_of("turntable.tsx", None, 15).expect("renders").1;
+    assert_eq!(start, again, "the same frame is the same picture");
+    assert_ne!(start, quarter, "a quarter turn shows the box from another side");
+}
+
+#[test]
+fn a_nan_material_value_fails_the_render_naming_mesh() {
+    let error = still_of("material.tsx", None, 0).expect_err("NaN is not a metalness");
+    let message = error.to_string();
+    assert!(message.contains("Mesh") && message.contains("metalness") && message.contains("NaN"), "{message}");
+}
+
+#[test]
+fn text3d_children_must_be_one_string() {
+    let error = still_of("children.tsx", None, 0).expect_err("mixed children are not one string");
+    let message = error.to_string();
+    assert!(message.contains("Text3D") && message.contains("one string"), "{message}");
+}
+
+#[test]
+fn text3d_names_a_character_the_font_lacks() {
+    let error = still_of("glyph.tsx", None, 0).expect_err("the bundled font has no CJK glyph");
+    let message = error.to_string();
+    assert!(message.contains("Text3D") && message.contains("no glyph"), "{message}");
+}

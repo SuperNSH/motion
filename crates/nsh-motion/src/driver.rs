@@ -398,6 +398,10 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.ready_hook = Some(Box::new(hook));
     }
 
+    pub(crate) fn three_scenes(&self) -> Arc<crate::three::ThreeScenes> {
+        self.kit.three.clone()
+    }
+
     /// Gives `kitCall` the fonts the frames are painted with.
     pub(crate) fn set_fonts(&self, fonts: Arc<nsh_render::FontRegistry>) {
         let _ = self.kit.fonts.set(fonts);

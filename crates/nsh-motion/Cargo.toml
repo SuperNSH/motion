@@ -30,6 +30,7 @@ nsh-bundler = { workspace = true }
 nsh-core = { workspace = true, features = ["shader"] }
 nsh-engine = { workspace = true }
 nsh-js = { workspace = true }
+nsh-motion-3d = { path = "../nsh-motion-3d" }
 nsh-media = { path = "../nsh-media" }
 nsh-render = { path = "../nsh-render" }
 nsh-scene = { path = "../nsh-scene" }

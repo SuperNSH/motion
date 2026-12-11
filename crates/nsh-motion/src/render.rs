@@ -1564,6 +1564,7 @@ pub(crate) struct Stepper {
     gpu_checked: bool,
     preloader: Painter,
     videos: VideoFrames,
+    three: Arc<crate::three::ThreeScenes>,
     gpu_views: Option<GpuFrames>,
     seen_images: HashSet<Arc<str>>,
     ready: Arc<AtomicBool>,
@@ -1613,6 +1614,7 @@ impl Stepper {
         configure(&mut preloader, &assets);
         preloader.set_image_store(setup.images.clone());
         let videos = VideoFrames::new(assets.clone(), setup.decoders);
+        let three = driver.three_scenes();
         Ok(Self {
             driver,
             scene,
@@ -1622,6 +1624,7 @@ impl Stepper {
             gpu_checked: false,
             preloader,
             videos,
+            three,
             gpu_views: setup.views.map(GpuFrames::new),
             seen_images: HashSet::new(),
             ready,
@@ -1691,6 +1694,7 @@ impl Stepper {
             }
             list.set_fonts(self.fonts.version());
             self.videos.resolve(&mut list)?;
+            self.three.resolve(&mut list)?;
             if let Some(views) = self.gpu_views.as_mut() {
                 views.resolve(&mut list)?;
             }

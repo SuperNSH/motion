@@ -12,7 +12,7 @@ mod painter;
 mod text;
 
 pub use error::{RenderError, code};
-pub use fonts::{DEFAULT_FONT_FAMILY, FontRegistry};
+pub use fonts::{DEFAULT_FONT_FAMILY, FontRegistry, TextOutline};
 pub use gpu::{Gpu, NO_ADAPTER, Picture};
 pub use gpu_view::{GpuViews, ViewsDevice};
 pub use images::ImageStore;

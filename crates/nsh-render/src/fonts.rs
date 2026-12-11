@@ -9,7 +9,7 @@ use std::{
 
 use nsh_core::{FamilyName, for_each_font_family};
 use skia_safe::{
-    Data, FontMgr, FontStyle, FourByteTag, Typeface, Unichar,
+    Data, Font, FontMgr, FontStyle, FourByteTag, Path, PathVerb, Point, Typeface, Unichar,
     font_style::Weight,
     textlayout::{FontCollection, TypefaceFontProvider},
 };
@@ -85,6 +85,120 @@ impl FontRegistry {
     fn lock(&self) -> MutexGuard<'_, Vec<RegisteredFont>> {
         self.fonts.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct TextOutline {
+    pub contours: Vec<Vec<[f32; 2]>>,
+    pub advance: f32,
+}
+
+const CURVE_STEPS: u32 = 8;
+const OUTLINE_EM: f32 = 1000.0;
+
+impl FontRegistry {
+    pub fn text_outline(&self, text: &str, family: &str, weight: u16, size: f32) -> Result<TextOutline, String> {
+        let font = Font::from_typeface(self.outline_face(family, weight)?, OUTLINE_EM);
+        let scale = size / OUTLINE_EM;
+        let mut outline = TextOutline { contours: Vec::new(), advance: 0.0 };
+        for character in text.chars() {
+            let glyph = font.unichar_to_glyph(character as Unichar);
+            if glyph == 0 {
+                return Err(format!("no glyph for {character:?} in {family}: the font must have every character"));
+            }
+            let mut width = [0.0f32];
+            font.get_widths(&[glyph], &mut width);
+            if let Some(path) = font.get_path(glyph) {
+                flatten(&path, outline.advance, scale, &mut outline.contours);
+            }
+            outline.advance += width[0] * scale;
+        }
+        Ok(outline)
+    }
+
+    fn outline_face(&self, family: &str, weight: u16) -> Result<Typeface, String> {
+        let registered =
+            self.lock().iter().find(|font| font.family.eq_ignore_ascii_case(family)).map(|font| font.typeface.clone());
+        if let Some(typeface) = registered {
+            return Ok(typeface);
+        }
+        if family.eq_ignore_ascii_case(DEFAULT_FONT_FAMILY) {
+            let face = match weight {
+                0..600 => 0,
+                600..700 => 1,
+                _ => 2,
+            };
+            return Ok(bundled_faces().swap_remove(face));
+        }
+        Err(format!("no font named {family}: register it, or use {DEFAULT_FONT_FAMILY}"))
+    }
+}
+
+fn flatten(path: &Path, pen: f32, scale: f32, contours: &mut Vec<Vec<[f32; 2]>>) {
+    let mut current: Vec<[f32; 2]> = Vec::new();
+    let mut start = [0.0f32; 2];
+    let mut last = [0.0f32; 2];
+    for record in path.iter() {
+        let points = record.points();
+        match record.verb() {
+            PathVerb::Move => {
+                finish_contour(&mut current, contours);
+                start = place(points[0], pen, scale);
+                last = start;
+                current.push(start);
+            }
+            PathVerb::Line => {
+                last = place(points[1], pen, scale);
+                current.push(last);
+            }
+            PathVerb::Quad | PathVerb::Conic => {
+                let (control, end) = (place(points[1], pen, scale), place(points[2], pen, scale));
+                for step in 1..=CURVE_STEPS {
+                    let t = step as f32 / CURVE_STEPS as f32;
+                    let u = 1.0 - t;
+                    current.push(blend(&[(u * u, last), (2.0 * u * t, control), (t * t, end)]));
+                }
+                last = end;
+            }
+            PathVerb::Cubic => {
+                let (first, second, end) =
+                    (place(points[1], pen, scale), place(points[2], pen, scale), place(points[3], pen, scale));
+                for step in 1..=CURVE_STEPS {
+                    let t = step as f32 / CURVE_STEPS as f32;
+                    let u = 1.0 - t;
+                    current.push(blend(&[
+                        (u * u * u, last),
+                        (3.0 * u * u * t, first),
+                        (3.0 * u * t * t, second),
+                        (t * t * t, end),
+                    ]));
+                }
+                last = end;
+            }
+            PathVerb::Close => {
+                finish_contour(&mut current, contours);
+                last = start;
+            }
+        }
+    }
+    finish_contour(&mut current, contours);
+}
+
+fn finish_contour(current: &mut Vec<[f32; 2]>, contours: &mut Vec<Vec<[f32; 2]>>) {
+    if current.len() >= 2 {
+        contours.push(std::mem::take(current));
+    } else {
+        current.clear();
+    }
+}
+
+fn place(point: Point, pen: f32, scale: f32) -> [f32; 2] {
+    [point.x * scale + pen, -point.y * scale]
+}
+
+fn blend(terms: &[(f32, [f32; 2])]) -> [f32; 2] {
+    terms.iter().fold([0.0f32; 2], |sum, (weight, point)| [sum[0] + weight * point[0], sum[1] + weight * point[1]])
 }
 
 /// What a `fontFamily` value resolves to.

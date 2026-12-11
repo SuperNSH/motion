@@ -1,0 +1,363 @@
+use std::sync::Arc;
+
+use glam::{Mat4, Vec2, Vec3, Vec4};
+use serde_json::{Map, Value};
+
+use crate::error::{Error, Result};
+use crate::extrude;
+use crate::geometry;
+use crate::scene::{
+    Camera, Environment, Light, LightKind, Material, Mesh, Object, Scene, Texture, check_transform, srgb_color,
+};
+
+pub struct ModelPart {
+    pub mesh: Arc<Mesh>,
+    pub material: Material,
+    pub matrix: Mat4,
+}
+
+pub trait Assets {
+    fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>>;
+    fn texture(&mut self, src: &str) -> Result<Arc<Texture>>;
+}
+
+pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
+    let root: Value =
+        serde_json::from_str(json).map_err(|error| Error::new(format!("a scene is not JSON: {error}")))?;
+    let root = object(&root, "scene").map_err(scene_error)?;
+    let mut scene = Scene {
+        camera: field(root, "camera", "scene").and_then(camera).map_err(scene_error)?,
+        background: background(root.get("background")).map_err(scene_error)?,
+        environment: environment(root.get("environment")).map_err(scene_error)?,
+        shadows: flag(root.get("shadows"), "shadows", false).map_err(scene_error)?,
+        antialias: antialias(root.get("antialias")).map_err(scene_error)?,
+        ..Scene::default()
+    };
+    if let Some(lights) = root.get("lights").and_then(Value::as_array) {
+        scene.lights = lights
+            .iter()
+            .map(|value| light(value).map_err(|error| Error::new(format!("Light: {}", error.message()))))
+            .collect::<Result<_>>()?;
+    }
+    if let Some(objects) = root.get("objects").and_then(Value::as_array) {
+        for (index, value) in objects.iter().enumerate() {
+            scene.objects.extend(drawables(value, index, assets)?);
+        }
+    }
+    Ok(scene)
+}
+
+fn scene_error(error: Error) -> Error {
+    Error::new(format!("Scene3D: {}", error.message()))
+}
+
+fn drawables(value: &Value, index: usize, assets: &mut dyn Assets) -> Result<Vec<Object>> {
+    let fields = object(value, "object")?;
+    let component = text(fields.get("component"), "object component")?.to_owned();
+    let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
+    let matrix = matrix(fields.get("matrix")).map_err(fail)?;
+    check_transform(&matrix).map_err(fail)?;
+    match text(fields.get("kind"), "object kind").map_err(fail)? {
+        "mesh" => {
+            let geometry_name = text(fields.get("geometry"), "geometry").map_err(fail)?;
+            let args = match fields.get("args") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(_) => numbers(fields.get("args"), "geometry args").map_err(fail)?,
+            };
+            let mesh = geometry::primitive(geometry_name, &args).map_err(fail)?;
+            Ok(vec![Object::Mesh {
+                mesh: Arc::new(mesh),
+                matrix,
+                material: material(fields.get("material"), assets).map_err(fail)?,
+            }])
+        }
+        "model" => {
+            let src = text(fields.get("src"), "model src").map_err(fail)?;
+            let parts = assets.model(src).map_err(fail)?;
+            let override_material = match fields.get("material") {
+                None | Some(Value::Null) => None,
+                Some(_) => Some(material(fields.get("material"), assets).map_err(fail)?),
+            };
+            Ok(parts
+                .iter()
+                .map(|part| Object::Mesh {
+                    mesh: part.mesh.clone(),
+                    matrix: matrix * part.matrix,
+                    material: override_material.clone().unwrap_or_else(|| part.material.clone()),
+                })
+                .collect())
+        }
+        "extrude" => {
+            let contours = outlines(fields.get("contours"), "extrude contours").map_err(fail)?;
+            let depth = positive(fields.get("depth"), "extrude depth").map_err(fail)?;
+            let mesh = extrude::extrusion(&contours, depth).map_err(fail)?;
+            let material = material(fields.get("material"), assets).map_err(fail)?;
+            Ok(vec![Object::Mesh { mesh: Arc::new(mesh), matrix, material }])
+        }
+        "surface" => {
+            let columns = count(fields.get("columns"), "surface columns").map_err(fail)?;
+            let rows = count(fields.get("rows"), "surface rows").map_err(fail)?;
+            let points = points(fields.get("points"), "surface points").map_err(fail)?;
+            let colors = match text(fields.get("colorBy"), "colorBy").map_err(fail)? {
+                "none" => None,
+                "height" => Some(height_colors(&points)),
+                other => {
+                    return Err(fail(Error::new(format!("colorBy must be \"none\" or \"height\", not \"{other}\""))));
+                }
+            };
+            let mut material = material(fields.get("material"), assets).map_err(fail)?;
+            material.double_sided = true;
+            let mesh = geometry::surface(columns, rows, &points, colors).map_err(fail)?;
+            Ok(vec![Object::Mesh { mesh: Arc::new(mesh), matrix, material }])
+        }
+        "line" => {
+            let points = points(fields.get("points"), "line points").map_err(fail)?;
+            if points.len() < 2 {
+                return Err(fail(Error::new("line points need at least two points")));
+            }
+            let width = positive(fields.get("width"), "line width").map_err(fail)?;
+            let color = color4(fields.get("color"), "line color").map_err(fail)?;
+            Ok(vec![Object::Line { points, width, color, matrix }])
+        }
+        other => Err(fail(Error::new(format!("unknown object kind \"{other}\" at object {index}")))),
+    }
+}
+
+fn height_colors(points: &[Vec3]) -> Vec<Vec4> {
+    let (low, high) =
+        points.iter().fold((f32::MAX, f32::MIN), |(low, high), point| (low.min(point.y), high.max(point.y)));
+    let span = (high - low).max(1e-6);
+    let stops = [srgb_color(0.10, 0.16, 0.42), srgb_color(0.20, 0.66, 0.92), srgb_color(1.0, 0.88, 0.55)];
+    points
+        .iter()
+        .map(|point| {
+            let scaled = ((point.y - low) / span).clamp(0.0, 1.0) * 2.0;
+            let (from, to, local) =
+                if scaled < 1.0 { (stops[0], stops[1], scaled) } else { (stops[1], stops[2], scaled - 1.0) };
+            from.lerp(to, local).extend(1.0)
+        })
+        .collect()
+}
+
+fn camera(value: &Value) -> Result<Camera> {
+    let fields = object(value, "camera")?;
+    let camera = Camera {
+        position: vec3(fields.get("position"), "camera position")?,
+        target: vec3(fields.get("target"), "camera target")?,
+        up: vec3(fields.get("up"), "camera up")?,
+        fov_y_degrees: number(fields.get("fov"), "camera fov")?,
+        near: positive(fields.get("near"), "camera near")?,
+        far: positive(fields.get("far"), "camera far")?,
+    };
+    if !(camera.fov_y_degrees > 0.0 && camera.fov_y_degrees < 180.0) {
+        return Err(Error::new(format!("camera fov must be between 0 and 180 degrees, not {}", camera.fov_y_degrees)));
+    }
+    if camera.far <= camera.near {
+        return Err(Error::new(format!("camera far {} must be past its near {}", camera.far, camera.near)));
+    }
+    if camera.up.length_squared() <= 0.0 || (camera.target - camera.position).length_squared() <= 0.0 {
+        return Err(Error::new("camera position, target and up must not coincide"));
+    }
+    Ok(camera)
+}
+
+fn light(value: &Value) -> Result<Light> {
+    let fields = object(value, "light")?;
+    let kind = match text(fields.get("type"), "light type")? {
+        "directional" => LightKind::Directional,
+        "point" => LightKind::Point,
+        "spot" => LightKind::Spot { cone_degrees: number(fields.get("cone"), "light cone")?.clamp(1.0, 89.0) },
+        "ambient" => LightKind::Ambient,
+        other => return Err(Error::new(format!("unknown light type \"{other}\""))),
+    };
+    let color = color3(fields.get("color"), "light color")?;
+    let intensity = positive_or_zero(fields.get("intensity"), "light intensity")?;
+    Ok(Light {
+        kind,
+        color,
+        intensity,
+        position: vec3(fields.get("position"), "light position")?,
+        target: vec3(fields.get("target"), "light target")?,
+    })
+}
+
+fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> {
+    let mut material = Material::default();
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(material);
+    };
+    let fields = object(value, "material")?;
+    let base = match fields.get("color") {
+        None | Some(Value::Null) => Vec4::ONE,
+        Some(_) => color4(fields.get("color"), "material color")?,
+    };
+    let opacity = match fields.get("opacity") {
+        None | Some(Value::Null) => 1.0,
+        Some(_) => unit(fields.get("opacity"), "material opacity")?,
+    };
+    material.color = Vec4::new(base.x, base.y, base.z, base.w * opacity);
+    material.metalness = unit_or(fields.get("metalness"), "material metalness", 0.0)?;
+    material.roughness = unit_or(fields.get("roughness"), "material roughness", 0.5)?.max(0.04);
+    material.emissive = match fields.get("emissive") {
+        None | Some(Value::Null) => Vec3::ZERO,
+        Some(_) => color3(fields.get("emissive"), "material emissive")?,
+    };
+    material.wireframe = flag(fields.get("wireframe"), "material wireframe", false)?;
+    material.flat_shading = flag(fields.get("flatShading"), "material flatShading", false)?;
+    material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", false)?;
+    if let Some(src) = fields.get("map").and_then(Value::as_str) {
+        material.texture = Some(assets.texture(src)?);
+    }
+    Ok(material)
+}
+
+fn background(value: Option<&Value>) -> Result<Option<Vec4>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => color4(value, "background").map(Some),
+    }
+}
+
+fn environment(value: Option<&Value>) -> Result<Environment> {
+    match value.and_then(Value::as_str).unwrap_or("studio") {
+        "studio" => Ok(Environment::Studio),
+        "sunset" => Ok(Environment::Sunset),
+        "night" => Ok(Environment::Night),
+        "none" => Ok(Environment::None),
+        other => Err(Error::new(format!("environment must be studio, sunset, night or none, not \"{other}\""))),
+    }
+}
+
+fn antialias(value: Option<&Value>) -> Result<u32> {
+    match value.and_then(Value::as_u64).unwrap_or(2) {
+        samples @ (1 | 2 | 4) => Ok(samples as u32),
+        other => Err(Error::new(format!("antialias must be 1, 2 or 4, not {other}"))),
+    }
+}
+
+fn matrix(value: Option<&Value>) -> Result<Mat4> {
+    let values = numbers(value, "matrix")?;
+    if values.len() != 16 {
+        return Err(Error::new(format!("a matrix needs 16 numbers, not {}", values.len())));
+    }
+    let mut columns = [0.0f32; 16];
+    columns.copy_from_slice(&values);
+    Ok(Mat4::from_cols_array(&columns))
+}
+
+fn outlines(value: Option<&Value>, what: &str) -> Result<Vec<Vec<Vec2>>> {
+    let contours =
+        value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array of contours")))?;
+    contours
+        .iter()
+        .map(|contour| {
+            let values = numbers(Some(contour), what)?;
+            if values.len() % 2 != 0 {
+                return Err(Error::new(format!("{what} need two numbers per point, not {}", values.len())));
+            }
+            Ok(values.chunks_exact(2).map(|pair| Vec2::new(pair[0], pair[1])).collect())
+        })
+        .collect()
+}
+
+fn points(value: Option<&Value>, what: &str) -> Result<Vec<Vec3>> {
+    let values = numbers(value, what)?;
+    if values.len() % 3 != 0 {
+        return Err(Error::new(format!("{what} need three numbers per point, not {}", values.len())));
+    }
+    Ok(values.chunks_exact(3).map(|chunk| Vec3::new(chunk[0], chunk[1], chunk[2])).collect())
+}
+
+fn numbers(value: Option<&Value>, what: &str) -> Result<Vec<f32>> {
+    let array =
+        value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array of numbers")))?;
+    array.iter().map(|item| number(Some(item), what)).collect()
+}
+
+fn vec3(value: Option<&Value>, what: &str) -> Result<Vec3> {
+    let values = numbers(value, what)?;
+    match values.as_slice() {
+        [x, y, z] => Ok(Vec3::new(*x, *y, *z)),
+        _ => Err(Error::new(format!("{what} needs three numbers, not {}", values.len()))),
+    }
+}
+
+fn color3(value: Option<&Value>, what: &str) -> Result<Vec3> {
+    let values = numbers(value, what)?;
+    match values.as_slice() {
+        [r, g, b] => Ok(srgb_color(*r, *g, *b)),
+        _ => Err(Error::new(format!("{what} needs three sRGB numbers, not {}", values.len()))),
+    }
+}
+
+fn color4(value: Option<&Value>, what: &str) -> Result<Vec4> {
+    let values = numbers(value, what)?;
+    match values.as_slice() {
+        [r, g, b] => Ok(srgb_color(*r, *g, *b).extend(1.0)),
+        [r, g, b, a] => Ok(srgb_color(*r, *g, *b).extend(*a)),
+        _ => Err(Error::new(format!("{what} needs three or four sRGB numbers, not {}", values.len()))),
+    }
+}
+
+fn number(value: Option<&Value>, what: &str) -> Result<f32> {
+    match value.and_then(Value::as_f64) {
+        Some(number) if number.is_finite() => Ok(number as f32),
+        _ => Err(Error::new(format!(
+            "{what} must be a finite number, not {}",
+            value.map_or("nothing".to_owned(), Value::to_string)
+        ))),
+    }
+}
+
+fn positive(value: Option<&Value>, what: &str) -> Result<f32> {
+    let number = number(value, what)?;
+    if number > 0.0 { Ok(number) } else { Err(Error::new(format!("{what} must be above 0, not {number}"))) }
+}
+
+fn positive_or_zero(value: Option<&Value>, what: &str) -> Result<f32> {
+    let number = number(value, what)?;
+    if number >= 0.0 { Ok(number) } else { Err(Error::new(format!("{what} must be 0 or more, not {number}"))) }
+}
+
+fn unit(value: Option<&Value>, what: &str) -> Result<f32> {
+    let number = number(value, what)?;
+    if (0.0..=1.0).contains(&number) {
+        Ok(number)
+    } else {
+        Err(Error::new(format!("{what} must be from 0 to 1, not {number}")))
+    }
+}
+
+fn unit_or(value: Option<&Value>, what: &str, default: f32) -> Result<f32> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(_) => unit(value, what),
+    }
+}
+
+fn count(value: Option<&Value>, what: &str) -> Result<u32> {
+    match value.and_then(Value::as_u64) {
+        Some(count @ 2..=4096) => Ok(count as u32),
+        _ => Err(Error::new(format!("{what} must be a whole number from 2 to 4096"))),
+    }
+}
+
+fn flag(value: Option<&Value>, what: &str, default: bool) -> Result<bool> {
+    match value {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(other) => Err(Error::new(format!("{what} must be true or false, not {other}"))),
+    }
+}
+
+fn text<'a>(value: Option<&'a Value>, what: &str) -> Result<&'a str> {
+    value.and_then(Value::as_str).ok_or_else(|| Error::new(format!("{what} must be a string")))
+}
+
+fn object<'a>(value: &'a Value, what: &str) -> Result<&'a Map<String, Value>> {
+    value.as_object().ok_or_else(|| Error::new(format!("{what} must be an object")))
+}
+
+fn field<'a>(fields: &'a Map<String, Value>, key: &str, what: &str) -> Result<&'a Value> {
+    fields.get(key).ok_or_else(|| Error::new(format!("{what} needs {key}")))
+}

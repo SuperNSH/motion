@@ -23,12 +23,14 @@ const KIT_CALL: &str = "nsh-motion:kit";
 /// What the functions work with: the app's files, and the fonts its frames are painted with.
 pub(crate) struct Kit {
     pub(crate) assets: Arc<AssetResolver>,
+    pub(crate) three: Arc<crate::three::ThreeScenes>,
     pub(crate) fonts: OnceLock<Arc<FontRegistry>>,
 }
 
 impl Kit {
     pub(crate) fn register(host: &HostChannel, assets: Arc<AssetResolver>) -> Arc<Self> {
-        let kit = Arc::new(Self { assets, fonts: OnceLock::new() });
+        let three = Arc::new(crate::three::ThreeScenes::new(assets.clone()));
+        let kit = Arc::new(Self { assets, fonts: OnceLock::new(), three });
         let state = kit.clone();
         host.handle(KIT_CALL, move |mut call| {
             let data = call.take_data();
