@@ -2,7 +2,7 @@
 // the two overlap by the transition's length, and each item's frame counts from its own start.
 import { View, type JSX, type ViewStyle } from "nsh";
 
-import { ConfigContext, FrameContext, type FrameInfo } from "./host";
+import { ConfigContext, FrameContext, type FrameInfo, narrowLoop } from "./host";
 
 /** The edge a slide or a wipe comes from: the entering item comes in from it. */
 export type TransitionDirection = "left" | "right" | "top" | "bottom";
@@ -127,6 +127,7 @@ function Window(props: WindowProps) {
     toAbsolute: (localFrame: number) => parent.toAbsolute(localFrame + start),
     animated: parent.animated?.sub(start),
     looped: parent.looped,
+    loop: narrowLoop(parent.loop, parent.start + start, props.length),
   };
   const shown = () => parent.frame() >= start && parent.toAbsolute(parent.frame()) < info.end;
   return (

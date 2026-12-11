@@ -1,6 +1,7 @@
 import type { AnimatedNode } from "nsh";
 import { FrameContext, type FrameInfo } from "./host";
-import { Easing, interpolateColors } from "./math";
+import { interpolateColors } from "./color";
+import { Easing } from "./math";
 
 export type TimelineValue = number | string;
 

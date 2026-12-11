@@ -265,7 +265,7 @@ fn the_frames_are_the_same_at_any_painter_count() {
         let output = dir.path().join(format!("painters-{painters}"));
         let mut job = FramesJob::new(fixture("bars.tsx"), &output);
         job.props = Some(json!({ "values": [4, -2, 7], "progress": null }));
-        job.frames = Some(FrameRange::new(0, 5).expect("a range"));
+        job.frames = Some(FrameRange::new(0, 5).expect("a range").into());
         job.concurrency = Some(painters);
         render_frames(&job, |_| {}).expect("renders");
         let mut paths: Vec<PathBuf> =

@@ -2,7 +2,7 @@ import { Canvas, type CanvasRenderingContext2D, type JSX, type ViewStyle } from 
 
 import { useKit } from "./kit";
 import { ConfigContext, FrameContext } from "./host";
-import { interpolateColors } from "./math";
+import { interpolateColors } from "./color";
 
 const BYTE = 255;
 const MAX_BANDS = 64;

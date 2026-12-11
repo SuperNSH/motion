@@ -468,30 +468,38 @@ fn a_clip_without_an_audio_track_renders_without_sound() {
 }
 
 #[test]
-fn sound_at_another_rate_or_in_a_loop_needs_muted() {
+fn a_clips_sound_plays_at_another_rate_and_inside_a_loop() {
     if !have_ffmpeg() {
         return;
     }
-    let dir = scratch("needs-muted");
-    lossless_clip(dir.path(), "clip.mov", 30, 60);
-    let fast = entry(
+    let dir = scratch("sound-rate-loop");
+    mp4_clip(dir.path(), "clip.mp4", true);
+    let fast = dir.path().join("fast.mp4");
+    let entry_fast = entry(
         dir.path(),
-        "clip.mov",
+        "clip.mp4",
         30,
         30,
         r#"<Video src={clip} playbackRate={2} style={{ width: 64, height: 48 }} />"#,
     );
-    let error = render(&RenderJob::new(&fast, dir.path().join("fast.mov")), |_| {}).unwrap_err();
-    assert!(error.to_string().contains("playbackRate"), "{error}");
-    let looped = entry(
+    let mut job = RenderJob::new(&entry_fast, &fast);
+    job.hardware = Hardware::Software;
+    render(&job, |_| {}).expect("renders the sound at two times the speed");
+    assert!(probe(&fast).expect("probes").has_audio);
+    assert!(max_volume(&fast) > -30.0, "the sound is audible at two times the speed");
+
+    let looped = dir.path().join("looped.mp4");
+    let entry_looped = entry(
         dir.path(),
-        "clip.mov",
+        "clip.mp4",
         30,
         30,
         r#"<Loop durationInFrames={10}><Video src={clip} style={{ width: 64, height: 48 }} /></Loop>"#,
     );
-    let error = render(&RenderJob::new(&looped, dir.path().join("loop.mov")), |_| {}).unwrap_err();
-    assert!(error.to_string().contains("<Loop>"), "{error}");
+    let mut job = RenderJob::new(&entry_looped, &looped);
+    job.hardware = Hardware::Software;
+    render(&job, |_| {}).expect("renders the sound once per loop pass");
+    assert!(max_volume(&looped) > -30.0, "the sound is audible in the loop");
 }
 
 // pgrep is Unix-only, so the leak check runs there.

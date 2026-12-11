@@ -46,6 +46,7 @@ impl Encoder {
             Backend::Ffmpeg => FfmpegEncoder::spawn(config).map(Self::Ffmpeg),
             Backend::Native => {
                 check_backend(Backend::Native, config.codec)?;
+                check_native_audio(&config)?;
                 native(config)
             }
             Backend::Auto => {
@@ -55,6 +56,7 @@ impl Encoder {
                     Ok(encoder) => Ok(Self::Ffmpeg(encoder)),
                     Err(MediaError::FfmpegNotFound { .. }) if native_supported && ffmpeg_path_unset() => {
                         if fallback.hardware == Hardware::Auto {
+                            check_native_audio(&fallback)?;
                             native(fallback)
                         } else {
                             Err(MediaError::invalid_config(
@@ -174,6 +176,20 @@ fn native_codec_supported(codec: Codec) -> bool {
     }
 }
 
+fn check_native_audio(config: &EncoderConfig) -> Result<(), MediaError> {
+    for (index, clip) in config.audio.iter().enumerate() {
+        if clip.changes_speed() || clip.lowpass_hz.is_some() || clip.highpass_hz.is_some() {
+            return Err(MediaError::invalid_config(format!(
+                "audio input {index} uses a playbackRate, pitch or filter, which only ffmpeg mixes; use --encoder ffmpeg"
+            )));
+        }
+    }
+    if config.loudness.is_some() && !config.audio.is_empty() {
+        return Err(MediaError::invalid_config("loudness normalization is only mixed by ffmpeg; use --encoder ffmpeg"));
+    }
+    Ok(())
+}
+
 /// Refuses a backend that cannot encode `codec` on this platform. It starts nothing, so a render can fail
 /// before the engine runs.
 pub fn check_backend(backend: Backend, codec: Codec) -> Result<(), MediaError> {
@@ -218,4 +234,26 @@ fn native(config: EncoderConfig) -> Result<Encoder, MediaError> {
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn native(_config: EncoderConfig) -> Result<Encoder, MediaError> {
     Err(MediaError::invalid_config("the native encoder needs macOS, Windows or Linux; use --encoder ffmpeg"))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{AudioInput, Codec, EncoderConfig, Fps, FrameSize};
+
+    use super::check_native_audio;
+
+    #[test]
+    fn native_encoders_refuse_speed_pitch_filters_and_loudness_but_mix_plain_audio() {
+        let mut config = EncoderConfig::new("out.mp4", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::H264);
+        config.audio = vec![AudioInput::new("a.wav")];
+        assert!(check_native_audio(&config).is_ok());
+        config.audio[0].playback_rate = 2.0;
+        assert!(check_native_audio(&config).unwrap_err().to_string().contains("--encoder ffmpeg"));
+        config.audio[0].playback_rate = 1.0;
+        config.audio[0].lowpass_hz = Some(8000.0);
+        assert!(check_native_audio(&config).is_err());
+        config.audio[0].lowpass_hz = None;
+        config.loudness = Some(-14.0);
+        assert!(check_native_audio(&config).is_err());
+    }
 }
