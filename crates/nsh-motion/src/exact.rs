@@ -1586,6 +1586,7 @@ fn stage_for(
     };
     let handle = thread::Builder::new()
         .name(format!("nsh-motion-exact-stage-{composition}"))
+        .stack_size(crate::render::ENGINE_STACK_BYTES)
         .spawn(move || run_stage(job))
         .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("starting a stage: {error}")))?;
     lock(&shared.stage_threads).push(StageThread { handle, decoders: decoders.clone() });

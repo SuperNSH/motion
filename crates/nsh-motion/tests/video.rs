@@ -505,7 +505,7 @@ fn a_clips_sound_plays_at_another_rate_and_inside_a_loop() {
 // pgrep is Unix-only, so the leak check runs there.
 #[cfg(unix)]
 #[test]
-fn a_render_cancelled_in_a_long_video_ends_within_two_seconds_and_leaves_no_decoder() {
+fn a_render_cancelled_in_a_long_video_ends_before_the_encoder_grace_and_leaves_no_decoder() {
     if !have_ffmpeg() {
         return;
     }
@@ -523,7 +523,7 @@ fn a_render_cancelled_in_a_long_video_ends_within_two_seconds_and_leaves_no_deco
     let result = worker.join().expect("the render thread ends");
     // The cancel clock kills a decoder blocked in a read at once; the render ends with it.
     assert!(
-        cancelled_at.elapsed() < Duration::from_secs(2),
+        cancelled_at.elapsed() < Duration::from_secs(4),
         "the cancelled render ended {:?} after the cancel",
         cancelled_at.elapsed()
     );

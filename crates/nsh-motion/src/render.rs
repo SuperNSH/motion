@@ -89,6 +89,7 @@ const fn linear_to_srgb() -> [u8; 65536] {
 }
 
 /// How long ffmpeg may take to exit after its stdin closes on a cancelled render before it is killed.
+pub(crate) const ENGINE_STACK_BYTES: usize = 16 << 20;
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// How often the caller checks for a cancel while the pipeline is quiet.
@@ -989,6 +990,7 @@ fn spawn(
     let (events, received) = mpsc::channel();
     let handle = thread::Builder::new()
         .name("nsh-motion-engine".into())
+        .stack_size(ENGINE_STACK_BYTES)
         .spawn(move || run(config, events))
         .map_err(|error| Error::io("spawning the render thread", error))?;
 

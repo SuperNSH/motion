@@ -895,6 +895,20 @@ impl From<HardwareArg> for Hardware {
 /// Runs the command line; the process exit code. `extensions` are the UI sets an entry may import beyond nsh/base's:
 /// the runner of an app with Rust crates passes its own, and the plain binary passes none.
 pub fn run(extensions: Extensions) -> ExitCode {
+    let command = std::thread::Builder::new()
+        .name("nsh-motion-command".into())
+        .stack_size(crate::render::ENGINE_STACK_BYTES)
+        .spawn(move || run_command(extensions));
+    match command {
+        Ok(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(error) => {
+            say!("nsh-motion: {}", Error::io("starting the command", error));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_command(extensions: Extensions) -> ExitCode {
     let cli = Cli::parse();
     let json = command_json(&cli.command);
     // An app with Rust crates runs its command in the runner built for it, which links those crates in.
