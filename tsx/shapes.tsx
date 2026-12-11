@@ -686,6 +686,10 @@ export function RoughCircle(props: CircleOptions & ShapePaint & RoughOptions) {
   return <Outline data={sketched(makeCircle(props), props)} paint={props} />;
 }
 
+export function RoughEllipse(props: EllipseOptions & ShapePaint & RoughOptions) {
+  return <Outline data={sketched(makeEllipse(props), props)} paint={props} />;
+}
+
 export function RoughUnderline(props: { x: number; y: number; width: number } & ShapePaint & RoughOptions) {
   const width = positiveOf("RoughUnderline", "width", props.width);
   const seed = props.seed ?? 1;

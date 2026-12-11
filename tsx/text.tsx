@@ -351,6 +351,10 @@ function geometry(font: Font, text: string, by: TextBy, options: { maxWidth?: nu
   return useKit<TextLayout>("text-units", kitArgs(font, text, { by, ...options }), estimateLayout(font, text, by));
 }
 
+export function measureTextUnits(component: string, font: TextFont, text: string, by: TextBy): () => TextLayout {
+  return geometry(resolveFont(component, font), text, by, {});
+}
+
 function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }

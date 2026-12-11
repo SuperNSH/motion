@@ -407,6 +407,10 @@ pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
 
 The builders, their options and the WGSL details are in [effects.md](../skills/nsh-motion/reference/effects.md).
 
+## Morph
+
+`import { MagicMove, TextMorph, CrossMorph, Flip, CountFlip, Ticker, Marker, ZoomTo, FocusBox, Scrolly, Parallax, LogoGrid, DeviceShowcase } from "nsh-motion"`: motion between the states you give. Boxes, glyphs and cards move between explicit states, and every export is a pure function of the frame. Props, defaults and limits are in [morph.md](../skills/nsh-motion/reference/morph.md).
+
 ## Fonts
 
 Text is drawn with the bundled Inter faces (Regular, SemiBold and Bold) and with the fonts the
