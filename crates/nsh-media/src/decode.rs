@@ -138,7 +138,11 @@ pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, Med
     let (stored_width, stored_height) =
         (number(video, "width").unwrap_or(0) as u32, number(video, "height").unwrap_or(0) as u32);
     if stored_width == 0 || stored_height == 0 {
-        return Err(ffprobe_error(format!("ffprobe reported no picture size for {}", path.display())));
+        let hint = match path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("webp")) {
+            true => "; an animated WebP needs an ffmpeg with the webp_anim decoder",
+            false => "",
+        };
+        return Err(ffprobe_error(format!("ffprobe reported no picture size for {}{hint}", path.display())));
     }
     let rotated = quarter_turn(video);
     let sar = sample_aspect_ratio(video);

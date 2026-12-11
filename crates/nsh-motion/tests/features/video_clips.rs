@@ -11,6 +11,16 @@ const WIDTH: u32 = 64;
 const HEIGHT: u32 = 48;
 const SCENE: &str = include_str!("../fixtures/video_clips/scene.tsx");
 
+fn makes_animated_webp() -> bool {
+    let lists = |table: &str, name: &str| {
+        Command::new(ffmpeg_binary())
+            .args(["-hide_banner", table])
+            .output()
+            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).split_whitespace().any(|word| word == name))
+    };
+    lists("-decoders", "webp_anim") && lists("-encoders", "libwebp")
+}
+
 fn have_ffmpeg() -> bool {
     let available = Command::new(ffmpeg_binary()).arg("-version").output().is_ok_and(|output| output.status.success());
     if !available {
@@ -302,6 +312,9 @@ fn an_animated_image_shows_each_frame_for_its_delay() {
         ("anim.apng", &["-f", "apng"]),
     ];
     for (name, codec) in formats {
+        if name == "anim.webp" && !makes_animated_webp() {
+            continue;
+        }
         animation(dir.path(), name, codec);
         let scene = format!(r#"<AnimatedImage src="./{name}" style={{{{ width: 64, height: 48 }}}} />"#);
         let entry = entry(dir.path(), "clip.mov", 30, 30, &scene, "");
@@ -502,7 +515,7 @@ fn colour_name(pixel: [u8; 4]) -> &'static str {
 
 #[test]
 fn an_animated_image_wraps_after_its_last_frame_is_held_for_its_own_delay() {
-    if !have_ffmpeg() {
+    if !have_ffmpeg() || !makes_animated_webp() {
         return;
     }
     let dir = scratch("held-last-frame");

@@ -67,7 +67,7 @@ jobs:
             libfontconfig1-dev libfreetype-dev \
             libgl-dev libegl-dev libgles-dev \
             libwayland-dev libx11-dev libvulkan-dev \
-            libzstd-dev fonts-dejavu ffmpeg mesa-vulkan-drivers \
+            libzstd-dev fonts-dejavu fonts-noto-cjk ffmpeg mesa-vulkan-drivers \
             gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
       # The Windows image has no ffmpeg or libclang for bindgen; Chocolatey provides both.

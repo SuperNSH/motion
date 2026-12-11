@@ -17,6 +17,13 @@ fn scratch(name: &str) -> tempfile::TempDir {
     tempfile::Builder::new().prefix(&format!("nsh-motion-output-{name}-")).tempdir().expect("a temp dir")
 }
 
+fn reads_animated_webp() -> bool {
+    Command::new(ffmpeg_binary())
+        .args(["-hide_banner", "-decoders"])
+        .output()
+        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).split_whitespace().any(|word| word == "webp_anim"))
+}
+
 fn ffmpeg_lists(name: &str) -> bool {
     let Ok(output) = Command::new(ffmpeg_binary()).args(["-hide_banner", "-encoders"]).output() else {
         eprintln!("skipping: ffmpeg is not available");
@@ -254,6 +261,7 @@ fn av1_writes_an_mkv_that_probes_as_av1() {
     let out = dir.path().join("clip.mkv");
     let mut job = RenderJob::new(fixture("clip.tsx"), &out);
     job.codec = Codec::Av1;
+    job.scale = 2.0;
     job.encoding.preset = Some(Preset::UltraFast);
     render(&job, |_| {}).expect("renders");
     let info = probe(&out).expect("probes");
@@ -268,6 +276,9 @@ fn animated_webp_and_apng_keep_every_frame() {
     }
     let dir = scratch("animated");
     for (codec, name) in [(Codec::WebpAnim, "clip.webp"), (Codec::Apng, "clip.apng")] {
+        if codec == Codec::WebpAnim && !reads_animated_webp() {
+            continue;
+        }
         let out = dir.path().join(name);
         let mut job = RenderJob::new(fixture("clip.tsx"), &out);
         job.codec = codec;
