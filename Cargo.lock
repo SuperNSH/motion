@@ -2998,12 +2998,15 @@ dependencies = [
 name = "nsh-render"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "blake3",
  "nsh-core",
  "nsh-gpu",
  "nsh-media",
  "nsh-scene",
  "nsh-skia-safe",
+ "objc2",
+ "objc2-metal",
  "pollster",
  "wgpu 30.0.2",
 ]

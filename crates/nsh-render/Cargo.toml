@@ -24,9 +24,12 @@ nsh-gpu.workspace = true
 # smallest published set that includes textlayout, svg and webp (x86_64 and aarch64 Windows alike).
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 skia-safe = { workspace = true, features = ["ganesh", "vulkan"] }
+ash.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 skia-safe = { workspace = true, features = ["ganesh", "metal"] }
+objc2.workspace = true
+objc2-metal = { workspace = true, features = ["std", "MTLDevice", "MTLCommandQueue"] }
 
 [dev-dependencies]
 nsh-core = { workspace = true, features = ["shader"] }
