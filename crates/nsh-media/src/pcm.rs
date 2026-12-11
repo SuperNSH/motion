@@ -92,6 +92,8 @@ fn run_ffmpeg(path: &Path, sample_rate: u32, max_seconds: u32) -> Result<Pcm, Me
     };
     let limit = max_seconds as usize * sample_rate as usize * std::mem::size_of::<f32>();
     let read = read_capped(&mut stdout, limit);
+    // why: Chocolatey's ffmpeg.exe is a shim, so killing it leaves the real ffmpeg running until its pipe closes.
+    drop(stdout);
     if !matches!(read, Ok(Some(_))) {
         let _ = child.kill();
     }

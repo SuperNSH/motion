@@ -85,6 +85,7 @@ jobs:
           }
       - run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
       - name: Test
+        timeout-minutes: 90
         # Shader tests fail, not skip, without a GPU adapter: macOS has one, Linux has lavapipe.
         env:
           NSH_REQUIRE_GPU: ${{ runner.os != 'Windows' && '1' || '' }}
