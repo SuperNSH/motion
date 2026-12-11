@@ -275,7 +275,7 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 Import these from `"nsh-motion"`. This table is the core. More features have their own pages: run
 `nsh-motion skill <page>` with `animation`, `timeline`, `timing`, `video`, `data`, `transitions`, `captions`, `text`, `shapes`, `effects`, `audio`, `charts`, `code`, `blocks`, `output`, `review`.
 
-Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`, `CaptionWord`, `CaptionPage`, `CaptionsProps`.
+Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`, `CaptionWord`, `CaptionCue`, `CaptionPage`, `CaptionsProps`, `CaptionMode`, `CaptionPreset`, `CaptionPlacement`, `CaptionWordState`, `ChunkCaptionsOptions`.
 
 | Export | Signature | Notes |
 |---|---|---|
@@ -307,10 +307,16 @@ Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezePr
 | `random` | `(seed: string \| number) => number` | A repeatable value from 0 to 1 for a seed. |
 | `spring` | `({ frame, fps, config?, from?, to?, durationInFrames? }) => number` | Damped spring from 0 to 1. `config`: `mass` 1, `stiffness` 100, `damping` 10, `overshootClamping`. |
 | `stagger` | `(index: number, step?: number) => number` | `index * step`; `step` defaults to 1. |
-| `Captions` | `<Captions words maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? />` | Shows the caption pages at the bottom, the spoken word in `activeStyle`. Counts time from its `Sequence`. |
-| `captionPages` | `(words: CaptionWord[], options?: { maxWords?, maxGapMs? }) => CaptionPage[]` | Groups words into pages: 4 words and a 600 ms gap by default. |
+| `Captions` | `<Captions words mode? preset? placement? safeArea? maxLines? maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? spokenStyle? upcomingStyle? renderWord? />` | Shows caption pages. `mode`: `page` (default), `word`, `highlight`, `karaoke`, `reveal`, `pop`, `pill`; `preset`: `bold` (default), `clean`, `news`, `neon`, `tiktok`. Counts time from its `Sequence`. See `reference/captions.md`. |
+| `captionPages` | `(words: CaptionWord[], options?: { maxWords?, maxGapMs?, maxEm? }) => CaptionPage[]` | Groups words into pages: 4 words and a 600 ms gap by default. |
 | `parseSrt` | `(text: string) => CaptionWord[]` | Reads SRT cues into words `{ text, startMs, endMs }`. |
 | `parseVtt` | `(text: string) => CaptionWord[]` | Reads WebVTT; the first line must be `WEBVTT`. Inline times are exact. |
+| `chunkCaptions` | `(words: CaptionWord[], options?: { maxChars?, maxMs?, gapMs? }) => CaptionCue[]` | Groups words into cues: 42 characters, 4000 ms and an 800 ms gap by default. |
+| `serializeSrt` | `(cues: CaptionCue[]) => string` | Writes SRT text. |
+| `serializeVtt` | `(cues: CaptionCue[]) => string` | Writes WebVTT text. |
+| `captionsFromWhisper` | `(json: unknown) => CaptionWord[]` | Reads Whisper JSON word or segment times, in seconds. |
+| `captionsFromOpenAi` | `(json: unknown) => CaptionWord[]` | Reads an OpenAI transcription `verbose_json` with `words`, or its segments. |
+| `captionsFromElevenLabs` | `(json: unknown) => CaptionWord[]` | Reads ElevenLabs speech-to-text words; spacing and audio events are dropped. |
 
 ## If you know Remotion
 
