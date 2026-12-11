@@ -1,10 +1,3 @@
-// A nsh-motion composition: a title, six cards, a progress bar and an
-// overlay scene, all a pure function of the frame. Render it with:
-//
-//   nsh-motion render video.tsx -o out.mp4
-//
-// Read the frame only inside JSX expressions: NSH calls components untracked,
-// so a value read once at the top of a component never updates.
 import { mount, Text, View } from "nsh";
 import {
   AbsoluteFill,
