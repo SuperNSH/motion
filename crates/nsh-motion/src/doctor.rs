@@ -8,6 +8,8 @@ use std::{
 use nsh_media::{ffmpeg_binary, ffprobe_binary};
 use nsh_render::Gpu;
 
+use crate::voice;
+
 const ENCODERS: [&str; 5] = ["libx264", "libx265", "libvpx-vp9", "prores_ks", "gif"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +67,8 @@ pub(crate) fn run() -> Vec<Check> {
         fonts_check(),
         gpu_check(),
         painters_check(),
+        speech_check(),
+        transcribe_check(),
     ]
 }
 
@@ -169,6 +173,32 @@ fn gpu_check() -> Check {
     }
 }
 
+fn speech_check() -> Check {
+    let found = voice::speech_engines();
+    if found.is_empty() {
+        Check::new(
+            "speech",
+            Status::Warn,
+            "no speech engine: install say (macOS) or espeak-ng; voice also takes --engine command",
+        )
+    } else {
+        Check::new("speech", Status::Ok, found.join(", "))
+    }
+}
+
+fn transcribe_check() -> Check {
+    let found = voice::transcribers();
+    if found.is_empty() {
+        Check::new(
+            "transcribe",
+            Status::Warn,
+            "no transcriber: install whisper.cpp (whisper-cli) or openai whisper; transcribe also takes --engine command",
+        )
+    } else {
+        Check::new("transcribe", Status::Ok, found.join(", "))
+    }
+}
+
 fn painters_check() -> Check {
     let cores = thread::available_parallelism().map_or(1, usize::from);
     Check::new(
@@ -192,6 +222,9 @@ mod tests {
     #[test]
     fn the_checks_name_each_part_of_the_pipeline() {
         let names: Vec<&str> = run().iter().map(|check| check.name).collect();
-        assert_eq!(names, ["ffmpeg", "ffprobe", "encoders", "native", "fonts", "gpu", "painters"]);
+        assert_eq!(
+            names,
+            ["ffmpeg", "ffprobe", "encoders", "native", "fonts", "gpu", "painters", "speech", "transcribe"]
+        );
     }
 }

@@ -1,0 +1,62 @@
+{
+  "duration": 3.02,
+  "scenes": [
+    {
+      "end": 1.184,
+      "id": "intro",
+      "start": 0.0,
+      "text": "Timed by the audio.",
+      "words": [
+        {
+          "endMs": 296,
+          "startMs": 0,
+          "text": "Timed"
+        },
+        {
+          "endMs": 444,
+          "startMs": 296,
+          "text": "by"
+        },
+        {
+          "endMs": 592,
+          "startMs": 444,
+          "text": "the"
+        },
+        {
+          "endMs": 1184,
+          "startMs": 592,
+          "text": "audio."
+        }
+      ]
+    },
+    {
+      "end": 3.02,
+      "id": "captions",
+      "start": 1.534,
+      "text": "Captions follow the words.",
+      "words": [
+        {
+          "endMs": 1905,
+          "startMs": 1534,
+          "text": "Captions"
+        },
+        {
+          "endMs": 2277,
+          "startMs": 1905,
+          "text": "follow"
+        },
+        {
+          "endMs": 2463,
+          "startMs": 2277,
+          "text": "the"
+        },
+        {
+          "endMs": 3020,
+          "startMs": 2463,
+          "text": "words."
+        }
+      ]
+    }
+  ],
+  "wordTiming": "estimated"
+}

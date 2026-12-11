@@ -217,7 +217,7 @@ fn doctor_json_names_each_check_then_a_result() {
     let lines = json_lines(&output);
     let names: Vec<&str> =
         lines.iter().filter(|line| line["type"] == "check").filter_map(|line| line["name"].as_str()).collect();
-    assert_eq!(names, ["ffmpeg", "ffprobe", "encoders", "native", "fonts", "gpu", "painters"]);
+    assert_eq!(names, ["ffmpeg", "ffprobe", "encoders", "native", "fonts", "gpu", "painters", "speech", "transcribe"]);
     let result = lines.iter().find(|line| line["type"] == "result").expect("a result line");
     assert_eq!(result["command"], "doctor");
     let last = lines.last().expect("the output ends");

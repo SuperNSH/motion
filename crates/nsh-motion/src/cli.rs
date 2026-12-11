@@ -18,7 +18,7 @@ use crate::{
     compositions_with, doctor,
     exact::{ExactOptions, Server},
     init::{Aspect, Template, listing, scaffold_with},
-    mcp, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
+    mcp, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill, voice,
     watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -105,6 +105,12 @@ enum Cmd {
     Batch(BatchArgs),
     #[command(about = "Check ffmpeg, its encoders, the fonts and the GPU.")]
     Doctor(DoctorArgs),
+    #[command(about = "Synthesise a script into one voice-over WAV and the timings that `<Narration>` reads.")]
+    Voice(VoiceArgs),
+    #[command(about = "List the voices of the speech engines found on this machine.")]
+    Voices,
+    #[command(about = "Write word-timed captions for an audio file: JSON words, SRT or WebVTT.")]
+    Transcribe(TranscribeArgs),
     #[command(about = "Serve the commands as MCP tools over stdio: JSON-RPC, one message per line.")]
     Mcp,
 }
@@ -444,6 +450,51 @@ struct BatchArgs {
 struct DoctorArgs {
     #[arg(long, help = "Print one JSON object per check, then a result.")]
     json: bool,
+}
+
+#[derive(Args)]
+struct VoiceArgs {
+    #[arg(
+        help = "The script: a .txt or .md file with paragraphs separated by blank lines, or a .json array of {id, text, voice?, pauseAfter?}."
+    )]
+    script: PathBuf,
+    #[arg(short = 'o', long, help = "The WAV to write: 48 kHz, mono, 16-bit PCM.")]
+    output: PathBuf,
+    #[arg(long, help = "The engine's voice name; for piper, the path to its .onnx model.")]
+    voice: Option<String>,
+    #[arg(long, help = "Words per minute, from 50 to 600. Unset: the engine's own rate.")]
+    rate: Option<u32>,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "auto",
+        help = "The speech engine: auto, say, espeak, piper, powershell or command."
+    )]
+    engine: voice::VoiceEngine,
+    #[arg(
+        long,
+        help = "With --engine command: the command, run without a shell, with {text}, {out}, {voice} and {rate} filled in."
+    )]
+    command: Option<String>,
+    #[arg(long, help = "The timings JSON to write. Unset: the output's name with a .json extension.")]
+    timings: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct TranscribeArgs {
+    #[arg(help = "The audio file: any format ffmpeg reads.")]
+    audio: PathBuf,
+    #[arg(short = 'o', long, help = "The captions to write: .json (words), .srt or .vtt.")]
+    output: PathBuf,
+    #[arg(long, value_enum, default_value = "auto", help = "The transcriber: auto, whisper-cpp, whisper or command.")]
+    engine: voice::TranscribeEngine,
+    #[arg(long, help = "The model: a ggml model file for whisper-cli, or a model name for whisper (base by default).")]
+    model: Option<String>,
+    #[arg(
+        long,
+        help = "With --engine command: the command, run without a shell, with {audio} and {out} filled in; it writes whisper JSON to {out}."
+    )]
+    command: Option<String>,
 }
 
 /// The hosts `preview --target` opens the preview in.
@@ -812,6 +863,9 @@ fn command_json(command: &Cmd) -> bool {
         | Cmd::Preview(_)
         | Cmd::Dev(_)
         | Cmd::Skill(_)
+        | Cmd::Voice(_)
+        | Cmd::Voices
+        | Cmd::Transcribe(_)
         | Cmd::Mcp => false,
     }
 }
@@ -829,7 +883,15 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Batch(args) => Some(&args.entry),
         Cmd::Dev(args) => Some(&args.entry),
         Cmd::Preview(args) => Some(&args.entry),
-        Cmd::Init { .. } | Cmd::Inspect(_) | Cmd::Diff(_) | Cmd::Skill(_) | Cmd::Doctor(_) | Cmd::Mcp => None,
+        Cmd::Init { .. }
+        | Cmd::Inspect(_)
+        | Cmd::Diff(_)
+        | Cmd::Skill(_)
+        | Cmd::Doctor(_)
+        | Cmd::Voice(_)
+        | Cmd::Voices
+        | Cmd::Transcribe(_)
+        | Cmd::Mcp => None,
     }
 }
 
@@ -895,6 +957,9 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Skill(args) => run_skill(args).map(|()| ExitCode::SUCCESS),
         Cmd::Batch(args) => run_batch(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Doctor(args) => run_doctor(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Voice(args) => run_voice(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Voices => run_voices().map(|()| ExitCode::SUCCESS),
+        Cmd::Transcribe(args) => run_transcribe(args).map(|()| ExitCode::SUCCESS),
         Cmd::Mcp => run_mcp(extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Strip(args) => run_strip(args, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Check(args) => run_check(args, extensions),
@@ -1323,6 +1388,50 @@ fn run_doctor(args: DoctorArgs) -> Result<(), Error> {
     if failed > 0 {
         return Err(Error::invalid(format!("{failed} doctor check(s) failed")));
     }
+    Ok(())
+}
+
+fn run_voice(args: VoiceArgs) -> Result<(), Error> {
+    let timings = args.timings.unwrap_or_else(|| args.output.with_extension("json"));
+    let output = args.output.clone();
+    let summary = voice::synthesize(&voice::Synthesis {
+        script: args.script,
+        output: args.output,
+        timings: timings.clone(),
+        voice: args.voice,
+        rate: args.rate,
+        engine: args.engine,
+        command: args.command,
+    })?;
+    out!(
+        "wrote {} ({:.2} s, {} scene(s), {} from the cache, engine {}) and {}",
+        output.display(),
+        summary.duration,
+        summary.scenes,
+        summary.cached,
+        summary.engine,
+        timings.display()
+    );
+    Ok(())
+}
+
+fn run_voices() -> Result<(), Error> {
+    for line in voice::listed_voices()? {
+        out!("{line}");
+    }
+    Ok(())
+}
+
+fn run_transcribe(args: TranscribeArgs) -> Result<(), Error> {
+    let output = args.output.clone();
+    let summary = voice::transcribe(&voice::Transcription {
+        audio: args.audio,
+        output: args.output,
+        engine: args.engine,
+        model: args.model,
+        command: args.command,
+    })?;
+    out!("wrote {} word(s) to {} (engine {})", summary.words, output.display(), summary.engine);
     Ok(())
 }
 

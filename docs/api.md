@@ -300,6 +300,21 @@ Every word lights up`);
   write them, and `captionsFromWhisper`, `captionsFromOpenAi` and `captionsFromElevenLabs` read speech-to-text JSON. See
   `skills/nsh-motion/reference/captions.md`.
 
+## Voice
+
+Narration reads the WAV and timings that `nsh-motion voice` writes (see [voice](../skills/nsh-motion/reference/voice.md)).
+
+| export | signature | behaviour |
+|---|---|---|
+| `<Narration>` | `timings: VoiceTimings`, `src: string`, `volume?`, `fadeIn?`, `fadeOut?`, `pan?`, `pitch?`, `lowpass?`, `highpass?`, `children` | Plays the WAV once from the frame it is placed at and gives `children` the scenes. `playbackRate` throws: the scene windows are timed at 1x. |
+| `<NarrationScene>` | `id: string`, `children` | Mounts its children only in the window of scene `id`, as a `<Sequence>`. Needs a `<Narration>` above it. |
+| `useScene` | `(id: string) => { from: number; durationInFrames: number }` | The scene's window in frames, inside a `<Narration>`. |
+| `sceneSequence` | `(timings, fps, { pad? }) => { id, durationInFrames, offset }[]` | One series item per scene; `pad` adds frames to each. Pass the items to `series()`. |
+| `narrationDuration` | `(timings, fps) => number` | Whole frames, rounded up; returned from `calculateMetadata`. |
+| `narrationWords` | `(timings) => CaptionWord[]` | The words for `<Captions words={...}>` in the same composition. |
+
+Types: `VoiceTimings`, `VoiceSceneTiming`, `SceneWindow`, `SceneSlot`, `NarrationProps` and `NarrationSceneProps`.
+
 ## Audio analysis
 
 ```tsx

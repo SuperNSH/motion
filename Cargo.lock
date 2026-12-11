@@ -2898,6 +2898,7 @@ dependencies = [
  "ratex-layout",
  "ratex-parser",
  "ratex-types",
+ "same-file",
  "serde_json",
  "skrifa",
  "syntect",

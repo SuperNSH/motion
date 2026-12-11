@@ -39,6 +39,7 @@ ratex-font = { workspace = true }
 ratex-layout = { workspace = true }
 ratex-parser = { workspace = true }
 ratex-types = { workspace = true }
+same-file = { workspace = true }
 serde_json = { workspace = true }
 skrifa = { workspace = true }
 syntect = { workspace = true }
