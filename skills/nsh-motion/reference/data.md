@@ -99,7 +99,7 @@ run prints its `result` line, then the `error` line last. Other messages go to s
 ## Doctor
 
 `nsh-motion doctor [--json]` checks `ffmpeg` and `ffprobe`, the encoders `libx264`, `libx265`, `libvpx-vp9`,
-`prores_ks` and `gif`, the platform's native encoder, the fonts, a GPU adapter and the painter count. A failed check
+`prores_ks` and `gif`, the platform's native encoder, the fonts, a GPU adapter, the painter count, the speech engines (`speech`) and the transcribers (`transcribe`). A failed check
 exits 1. A missing GPU adapter is a warning: CPU compositions still render. The native encoder is listed by platform,
 not probed; on Linux the GStreamer plugins are not probed.
 

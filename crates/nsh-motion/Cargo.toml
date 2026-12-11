@@ -33,6 +33,7 @@ nsh-media = { path = "../nsh-media" }
 nsh-render = { path = "../nsh-render" }
 nsh-scene = { path = "../nsh-scene" }
 png = { workspace = true }
+same-file = { workspace = true }
 serde_json = { workspace = true }
 syntect = { workspace = true }
 tempfile = { workspace = true }

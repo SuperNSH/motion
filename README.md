@@ -127,8 +127,20 @@ leaves out a row whose video exists. Exit status is 0 when every row rendered or
 
 ### `nsh-motion doctor [--json]`
 
-Checks ffmpeg and ffprobe, the encoders the renders use, the platform's native encoder, the fonts, a GPU adapter and the
-painter count. A failed check exits 1; a warning does not.
+Checks ffmpeg and ffprobe, the encoders the renders use, the platform's native encoder, the fonts, a GPU adapter, the
+painter count, the speech engines and the transcribers. A failed check exits 1; a warning does not.
+
+### `nsh-motion voice SCRIPT -o voice.wav`
+
+Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV and the timings JSON that `<Narration>` reads. Options: `--voice NAME`, `--rate WPM`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"` (run without a shell) and `--timings voice.json`. Each scene uses the platform's tool (`say` on macOS, `espeak-ng`, PowerShell on Windows) and is cached in `.nsh/voice-cache`. The word times are estimates. The skill page `reference/voice.md` has the details.
+
+### `nsh-motion voices`
+
+Lists the voices of each speech engine found on this machine.
+
+### `nsh-motion transcribe AUDIO -o captions.json|.srt|.vtt`
+
+Writes word-timed captions from an audio file with whisper.cpp (`whisper-cli`, with `--model PATH` to a ggml model), openai `whisper`, or `--command "tool {audio} {out}"`, which writes whisper-style JSON to `{out}`. `.json` keeps the words; `.srt` and `.vtt` write cues.
 
 ### `nsh-motion mcp`
 

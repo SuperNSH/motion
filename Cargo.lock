@@ -2793,6 +2793,7 @@ dependencies = [
  "nsh-render",
  "nsh-scene",
  "png",
+ "same-file",
  "serde_json",
  "syntect",
  "tempfile",

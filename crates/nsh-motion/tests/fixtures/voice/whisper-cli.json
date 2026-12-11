@@ -1,0 +1,61 @@
+{
+  "systeminfo": "AVX = 1 | NEON = 1 | METAL = 1",
+  "model": {
+    "type": "base.en",
+    "multilingual": false
+  },
+  "params": {
+    "model": "ggml-base.en.bin",
+    "language": "en",
+    "translate": false
+  },
+  "result": {
+    "language": "en"
+  },
+  "transcription": [
+    {
+      "timestamps": {
+        "from": "00:00:00,120",
+        "to": "00:00:00,540"
+      },
+      "offsets": {
+        "from": 120,
+        "to": 540
+      },
+      "text": " Hello"
+    },
+    {
+      "timestamps": {
+        "from": "00:00:00,540",
+        "to": "00:00:01,100"
+      },
+      "offsets": {
+        "from": 540,
+        "to": 1100
+      },
+      "text": " world,"
+    },
+    {
+      "timestamps": {
+        "from": "00:00:01,100",
+        "to": "00:00:01,600"
+      },
+      "offsets": {
+        "from": 1100,
+        "to": 1600
+      },
+      "text": " [_BEG_]"
+    },
+    {
+      "timestamps": {
+        "from": "00:00:02,000",
+        "to": "00:00:02,600"
+      },
+      "offsets": {
+        "from": 2000,
+        "to": 2600
+      },
+      "text": " again."
+    }
+  ]
+}
