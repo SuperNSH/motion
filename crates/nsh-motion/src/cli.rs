@@ -17,7 +17,7 @@ use crate::{
     bundle::{CompileOptions, compile_with},
     compositions_with, doctor,
     exact::{ExactOptions, Server},
-    init::{Aspect, Template, scaffold_with},
+    init::{Aspect, Template, listing, scaffold_with},
     mcp, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
     watch::{Entry, snapshot},
 };
@@ -64,12 +64,15 @@ enum Cmd {
         /// Replace files that already exist.
         #[arg(long)]
         force: bool,
-        /// The starting composition: blank, captions, explainer, chart, social or product.
+        /// The starting composition; `--list` names them all.
         #[arg(long, value_enum, default_value = "blank")]
         template: InitTemplate,
         /// The frame shape of the composition: 16:9, 9:16 or 1:1.
         #[arg(long, value_enum, default_value = "16:9")]
         format: InitFormat,
+        /// Print each template's name, length and description, and write nothing.
+        #[arg(long)]
+        list: bool,
     },
     /// Render a composition to a video file.
     Render(RenderArgs),
@@ -575,6 +578,20 @@ enum InitTemplate {
     Chart,
     Social,
     Product,
+    Podcast,
+    Quote,
+    Countdown,
+    Listicle,
+    News,
+    Quiz,
+    Code,
+    Changelog,
+    Stats,
+    BarRace,
+    Lyrics,
+    Event,
+    Pitch,
+    Showreel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -596,6 +613,20 @@ impl From<InitTemplate> for Template {
             InitTemplate::Chart => Self::Chart,
             InitTemplate::Social => Self::Social,
             InitTemplate::Product => Self::Product,
+            InitTemplate::Podcast => Self::Podcast,
+            InitTemplate::Quote => Self::Quote,
+            InitTemplate::Countdown => Self::Countdown,
+            InitTemplate::Listicle => Self::Listicle,
+            InitTemplate::News => Self::News,
+            InitTemplate::Quiz => Self::Quiz,
+            InitTemplate::Code => Self::Code,
+            InitTemplate::Changelog => Self::Changelog,
+            InitTemplate::Stats => Self::Stats,
+            InitTemplate::BarRace => Self::BarRace,
+            InitTemplate::Lyrics => Self::Lyrics,
+            InitTemplate::Event => Self::Event,
+            InitTemplate::Pitch => Self::Pitch,
+            InitTemplate::Showreel => Self::Showreel,
         }
     }
 }
@@ -843,7 +874,11 @@ fn install_interrupt(cancel: Cancel) -> Result<(), Error> {
 
 fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<ExitCode, Error> {
     match command {
-        Cmd::Init { dir, force, template, format } => {
+        Cmd::Init { dir, force, template, format, list } => {
+            if list {
+                out!("{}", listing());
+                return Ok(ExitCode::SUCCESS);
+            }
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
             let scaffolded = scaffold_with(&dir, force, template.into(), format.into())?;
             out!("scaffolded {} in {}", names(&scaffolded.files), dir.display());

@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: fourteen more starter templates for `init --template` (podcast, quote, countdown, listicle, news, quiz, code, changelog, stats, bar-race, lyrics, event, pitch, showreel), each rendering at 16:9, 9:16 and 1:1; `init --list` prints every template's name, length and description.
 - `nsh-motion`: motion blocks (`TitleCard`, `LowerThird`, `StatCard`, `Spotlight`, `QrCode`, device frames, chat and more) from `nsh-motion`, documented in the `blocks` skill page; `init --template` picks a starting composition and `init --format 16:9|9:16|1:1` sets the frame.
 - `nsh-motion`: transitions gain push, slide-fade, blur, iris, circle-reveal, clock-wipe, blinds, barn-door, diagonal-wipe, flip, cube, none, dip-to-color, glitch and the shader transitions dissolve, ripple, swirl, burn and pixelate; eight directions; `linearTiming`, `springTiming`, `useTransitionProgress` and an item's `overlay`. A camera with `Camera`, `CameraLayer`, `cameraPath`, `shake`, `KenBurns`, `Trail` and `MotionBlurTrail`.
 - `nsh-motion`: `<Audio>` and `<Video>` sound takes `fadeIn` and `fadeOut` (frames), `volume` up to 4, `pan`, `playbackRate` (0.5 to 2), `pitch` (semitones), `lowpass` and `highpass` (Hz); `duck` and `crossfade` return volume curves; `<Composition audio={{ loudness }}>` normalizes the mix with ffmpeg; `<Audio>` and `<Video>` inside `<Loop>` post one clip per pass, at most 1000.

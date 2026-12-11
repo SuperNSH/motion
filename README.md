@@ -58,12 +58,37 @@ is unverified until it does.
 
 ## Commands
 
-### `nsh-motion init [dir] [--force] [--template NAME] [--format FRAME]`
+### `nsh-motion init [dir] [--force] [--template NAME] [--format FRAME] [--list]`
 
 Writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `dir` (default `.`). Existing files
-are refused unless `--force`. `--template` picks the starting composition: `blank` (default), `captions`, `explainer`,
-`chart`, `social` or `product`. `--format` sets the frame: `16:9` (default, 1920 by 1080), `9:16` (1080 by 1920) or `1:1`
+are refused unless `--force`. `--template` picks the starting composition: `blank` (default) or one of 19 more, which
+[docs/templates.md](docs/templates.md) describes. `--list` prints each name with its length and a line on what it shows, and writes nothing. `--format` sets the frame: `16:9` (default, 1920 by 1080), `9:16` (1080 by 1920) or `1:1`
 (1080 by 1080).
+
+The starting compositions, as `nsh-motion init --list` prints them:
+
+| Template | Length | What it shows |
+|---|---|---|
+| `blank` | 5 s | A title, six cards, a progress bar and an overlay scene |
+| `captions` | 11 s | Timed captions read from an SRT script |
+| `explainer` | 14 s | A title, a three-step timeline, a browser with a click and an end screen |
+| `chart` | 12 s | Bars that grow in turn, with a stat and an end screen |
+| `social` | 14 s | A post, a chat, a notification and a testimonial in the safe margins |
+| `product` | 13 s | A logo, a device with a click, a quote and an end screen |
+| `podcast` | 16 s | An audiogram from src, or a procedural wave, with karaoke captions |
+| `quote` | 7 s | A pull quote that rises word by word, with its author |
+| `countdown` | 8 s | A launch countdown ring that turns into a live title |
+| `listicle` | 18 s | A top-five list whose rows reveal and fill in turn |
+| `news` | 16 s | A channel bug, lower thirds for three stories and a ticker |
+| `quiz` | 15 s | A question with a draining timer, then the answer and why |
+| `code` | 16 s | A code walkthrough: a morphing listing, a terminal and an outro |
+| `changelog` | 14 s | Release notes: a version, dated changes and a call to action |
+| `stats` | 14 s | A year in review: three counting numbers and a closing line |
+| `bar-race` | 10 s | A race chart whose leaders re-rank as their values cross |
+| `lyrics` | 12 s | Kinetic type: lines on hard colour cuts, each with its own motion |
+| `event` | 12 s | An invitation with the name, date, place and a QR code |
+| `pitch` | 18 s | A five-slide startup deck with push transitions |
+| `showreel` | 15.4 s | Fifteen cuts, each with its own transition and backdrop |
 
 ### `nsh-motion render <entry> -o <out>`
 
