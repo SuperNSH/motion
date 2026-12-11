@@ -1,0 +1,8 @@
+import { mount } from "nsh";
+import { Composition, WorldMap } from "nsh-motion";
+
+function Scene() {
+  return <WorldMap width={960} height={540} values={{ XX: 3 }} />;
+}
+
+mount(() => <Composition id="unknown" width={960} height={540} fps={30} durationInFrames={30} component={Scene} />);
