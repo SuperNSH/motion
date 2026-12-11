@@ -8,7 +8,7 @@ function volumeOf(mode: string): (frame: number) => number {
   if (mode === "constant") return () => 0.5;
   if (mode === "sine") return (frame) => 0.5 + 0.5 * Math.sin(frame / 30);
   if (mode === "wild") return (frame) => Math.abs(Math.sin(frame * 12.9898) * 43758.5453) % 1;
-  return (frame) => (frame === 3 ? 1.5 : 0.5);
+  return (frame) => (frame === 3 ? 4.5 : 0.5);
 }
 
 function Scene(props: Props) {

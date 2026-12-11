@@ -444,7 +444,7 @@ fn an_audio_clip_nsh_media_cannot_play_fails_at_registration() {
         (json!({ "trimStart": -1 }), "trimStart"),
         (json!({ "trimEnd": 0 }), "trimEnd"),
         (json!({ "trimEnd": 0.5, "trimStart": 1 }), "trimEnd"),
-        (json!({ "volume": 2 }), "volume"),
+        (json!({ "volume": 5 }), "volume"),
     ] {
         let mut driver = start("audio-invalid.tsx");
         driver.set_props(patch.clone()).expect("sets props");
@@ -519,7 +519,7 @@ fn a_volume_function_that_returns_outside_zero_to_one_throws_with_its_frame() {
         Err(error) => error,
     };
     let text = error.to_string();
-    assert!(text.contains("volume") && text.contains("frame 3") && text.contains("1.5"), "{text}");
+    assert!(text.contains("volume") && text.contains("frame 3") && text.contains("4.5"), "{text}");
 }
 
 #[test]
@@ -695,13 +695,13 @@ fn a_loop_repeats_its_children_with_a_wrapping_frame() {
 }
 
 #[test]
-fn audio_inside_a_loop_is_rejected() {
-    let mut driver = start("loop-audio.tsx");
+fn a_sound_inside_a_loop_nested_in_another_loop_is_rejected() {
+    let mut driver = start("loop-nested-audio.tsx");
     let error = match driver.select(None) {
         Ok(_) => driver.step(0).expect_err("the clip throws"),
         Err(error) => error,
     };
-    assert!(error.to_string().contains("<Audio> inside <Loop>"), "{error}");
+    assert!(error.to_string().contains("nested in another <Loop>"), "{error}");
 }
 
 #[test]

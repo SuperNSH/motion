@@ -55,6 +55,7 @@ pub struct CompositionMeta {
     pub background: Color,
     /// Motion blur the composition asked for; `None` leaves frames sharp.
     pub motion_blur: Option<MotionBlur>,
+    pub loudness: Option<f64>,
 }
 
 impl CompositionMeta {
@@ -113,6 +114,11 @@ pub struct AudioClip {
     pub looped: bool,
     /// Posted by a `<Video>`: the render skips the clip when its file has no audio stream.
     pub from_video: bool,
+    pub pan: f64,
+    pub playback_rate: f64,
+    pub pitch_semitones: f64,
+    pub lowpass_hz: Option<f64>,
+    pub highpass_hz: Option<f64>,
 }
 
 /// One frame's committed batches, for `nsh-scene` to retain and paint.
@@ -749,7 +755,24 @@ fn parse_composition(data: &Value) -> Result<CompositionMeta, String> {
         },
         background,
         motion_blur,
+        loudness: parse_loudness(data)?,
     })
+}
+
+fn parse_loudness(data: &Value) -> Result<Option<f64>, String> {
+    let audio = match data.get("audio") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(audio @ Value::Object(_)) => audio,
+        Some(other) => return Err(format!("a composition's audio must be an object, got {other}")),
+    };
+    match audio.get("loudness") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|lufs| (-70.0..=-5.0).contains(lufs))
+            .map(Some)
+            .ok_or_else(|| format!("a composition's audio.loudness must be from -70 to -5 LUFS, got {value}")),
+    }
 }
 
 fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
@@ -770,6 +793,11 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
         envelope: parse_envelope(data.get("envelope"))?,
         looped: data.get("loop").and_then(Value::as_bool).unwrap_or(false),
         from_video: data.get("video").and_then(Value::as_bool).unwrap_or(false),
+        pan: number("pan").unwrap_or(0.0),
+        playback_rate: number("playbackRate").unwrap_or(1.0),
+        pitch_semitones: number("pitch").unwrap_or(0.0),
+        lowpass_hz: number("lowpass"),
+        highpass_hz: number("highpass"),
     };
     // The fields `nsh-media` needs to cut and mix the clip: reject what it
     // cannot play here, where the <Audio> that posted it is named.
@@ -792,8 +820,30 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
     {
         return Err(format!("an <Audio> trims to {end} s: trimEnd must be after trimStart at {} s", clip.trim_start_s));
     }
-    if !clip.volume.is_finite() || !(0.0..=1.0).contains(&clip.volume) {
-        return Err(format!("an <Audio> has volume {}: volume must be finite and between 0 and 1", clip.volume));
+    if !clip.volume.is_finite() || !(0.0..=4.0).contains(&clip.volume) {
+        return Err(format!("an <Audio> has volume {}: volume must be finite and between 0 and 4", clip.volume));
+    }
+    if !(-1.0..=1.0).contains(&clip.pan) {
+        return Err(format!("an <Audio> has pan {}: pan must be between -1 and 1", clip.pan));
+    }
+    if !(0.5..=2.0).contains(&clip.playback_rate) {
+        return Err(format!(
+            "an <Audio> has playbackRate {}: playbackRate must be between 0.5 and 2",
+            clip.playback_rate
+        ));
+    }
+    if !(-12.0..=12.0).contains(&clip.pitch_semitones) {
+        return Err(format!(
+            "an <Audio> has pitch {}: pitch must be between -12 and 12 semitones",
+            clip.pitch_semitones
+        ));
+    }
+    for (name, cutoff) in [("lowpass", clip.lowpass_hz), ("highpass", clip.highpass_hz)] {
+        if let Some(hz) = cutoff
+            && !(hz > 0.0 && hz < 24_000.0)
+        {
+            return Err(format!("an <Audio> has {name} {hz}: {name} must be above 0 and below 24000 Hz"));
+        }
     }
     let key = audio_key(&clip);
     Ok((clip, key))
@@ -832,15 +882,15 @@ fn parse_envelope(value: Option<&Value>) -> Result<Vec<(f64, f64)>, String> {
             ));
         }
     }
-    if let Some(&(_, gain)) = envelope.iter().find(|(_, gain)| !(0.0..=1.0).contains(gain)) {
-        return Err(format!("an <Audio> envelope has gain {gain}: gains must be between 0 and 1"));
+    if let Some(&(_, gain)) = envelope.iter().find(|(_, gain)| !(0.0..=4.0).contains(gain)) {
+        return Err(format!("an <Audio> envelope has gain {gain}: gains must be between 0 and 4"));
     }
     Ok(envelope)
 }
 
 fn audio_key(clip: &AudioClip) -> String {
     format!(
-        "{}|{}|{:?}|{}|{:?}|{}|{:?}|{}|{}",
+        "{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
         clip.src,
         clip.start_s,
         clip.end_s,
@@ -849,7 +899,12 @@ fn audio_key(clip: &AudioClip) -> String {
         clip.volume,
         clip.envelope,
         clip.looped,
-        clip.from_video
+        clip.from_video,
+        clip.pan,
+        clip.playback_rate,
+        clip.pitch_semitones,
+        clip.lowpass_hz,
+        clip.highpass_hz
     )
 }
 
@@ -947,13 +1002,39 @@ mod tests {
             json!({ "end": 0.25 }),
             json!({ "trimStart": -1.0 }),
             json!({ "trimEnd": 0.5 }),
-            json!({ "volume": 2.0 }),
+            json!({ "volume": 4.5 }),
             json!({ "volume": -0.5 }),
+            json!({ "pan": 1.5 }),
+            json!({ "playbackRate": 3.0 }),
+            json!({ "pitch": -13.0 }),
+            json!({ "lowpass": 0.0 }),
         ] {
             let error = audio(patch.clone()).expect_err("a clip nsh-media cannot play is rejected");
             let key = patch.as_object().expect("an object").keys().next().expect("a field");
             assert!(error.contains(key), "{patch}: {error}");
         }
+    }
+
+    #[test]
+    fn audio_processing_fields_default_to_unchanged_sound() {
+        let data = json!({ "src": "clip.wav", "start": 0.0, "volume": 4.0 });
+        let (clip, _) = parse_audio(&data).expect("a plain clip");
+        assert_eq!((clip.volume, clip.pan, clip.playback_rate, clip.pitch_semitones), (4.0, 0.0, 1.0, 0.0));
+        assert_eq!((clip.lowpass_hz, clip.highpass_hz), (None, None));
+        let data = json!({ "src": "clip.wav", "pan": -0.5, "playbackRate": 0.5, "pitch": 12, "lowpass": 8000, "highpass": 120 });
+        let (clip, key) = parse_audio(&data).expect("a processed clip");
+        assert_eq!((clip.pan, clip.playback_rate, clip.pitch_semitones), (-0.5, 0.5, 12.0));
+        assert_eq!((clip.lowpass_hz, clip.highpass_hz), (Some(8000.0), Some(120.0)));
+        assert!(key.contains("8000.0"), "{key}");
+    }
+
+    #[test]
+    fn composition_loudness_is_parsed_and_checked() {
+        assert_eq!(parse_loudness(&json!({})).expect("unset"), None);
+        assert_eq!(parse_loudness(&json!({ "audio": { "loudness": -14 } })).expect("a target"), Some(-14.0));
+        assert_eq!(parse_loudness(&json!({ "audio": {} })).expect("no target"), None);
+        assert!(parse_loudness(&json!({ "audio": { "loudness": 3 } })).is_err());
+        assert!(parse_loudness(&json!({ "audio": 3 })).is_err());
     }
 
     #[test]
@@ -977,7 +1058,7 @@ mod tests {
         for (patch, needle) in [
             (json!({ "envelope": [[0.5, 1]] }), "start at time 0"),
             (json!({ "envelope": [[0, 1], [0, 0.5]] }), "must increase"),
-            (json!({ "envelope": [[0, 1.5]] }), "between 0 and 1"),
+            (json!({ "envelope": [[0, 4.5]] }), "between 0 and 4"),
             (json!({ "envelope": [[0]] }), "[seconds, gain]"),
             (json!({ "envelope": 3 }), "envelope"),
         ] {

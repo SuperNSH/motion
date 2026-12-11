@@ -15,6 +15,7 @@ workspace = true
 jpeg-encoder.workspace = true
 png.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 # The audio mixer of the native Windows and Linux encoders (see src/mix.rs).
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 symphonia.workspace = true
@@ -62,5 +63,3 @@ objc2-core-media = { workspace = true, features = ["std", "CMBase", "CMFormatDes
 objc2-core-video = { workspace = true, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn", "objc2"] }
 objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDictionary", "NSError", "NSString", "NSURL", "NSValue"] }
 
-[dev-dependencies]
-tempfile.workspace = true

@@ -435,6 +435,7 @@ includes the same three features, so CI downloads Skia instead of building it.
   `hevc-alpha`, which has no software path and takes `--bitrate` only.
 - A GIF loops forever, has no sound, plays at most 50 fps and needs ffmpeg. `--scale 0.5` keeps it small: up to about 1 GB of
   raw frames (130 at 1080p) share one palette, and a longer one gets a palette per frame, which makes a much larger file.
+- Sound with `playbackRate`, `pitch`, `lowpass`, `highpass` or a composition `audio.loudness` needs ffmpeg: every native encoder refuses it with an error that names `--encoder ffmpeg`. The macOS native encoder also refuses `pan` and a gain above 1 (`volume`, or a fade, duck or volume curve that reaches above 1), with the same hint.
 - `--encoder native` has no VP9 on macOS or Windows, no ProRes outside macOS, no HEVC with alpha outside macOS or to `.mp4`, and no Opus audio clips on any platform. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
   (12 Mbit/s at CRF 18, halved for every 6 steps higher). On Linux x264, x265 and VP9 take the CRF, and hardware encoders
   use a default bit rate. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.
@@ -451,7 +452,7 @@ includes the same three features, so CI downloads Skia instead of building it.
 - `<Video>` decodes with ffmpeg and ffprobe, also when the output is written with `--encoder native`: the native encoder
   needs no ffmpeg, decoding does. A clip is decoded at its own size, so a 4K clip in a small box is scaled by the painter
   at full decode cost.
-- `<Video>` sound: a clip without an audio track is silent; `playbackRate` other than 1 and `<Loop>` need `muted`.
+- `<Video>` sound: a clip without an audio track is silent. Sound at a `playbackRate` other than 1, with `pitch`, `lowpass`, `highpass` or a composition `loudness`, needs ffmpeg (see the encoder limits).
 - `<Video>` converts HDR and full-range sources to 8-bit sRGB with ffmpeg's default conversion, with no tone mapping.
 - `<Video>` needs ffmpeg 5.1 or newer (it passes `-fps_mode`). Each clip is probed once for the times of its frames. A
   clip whose packets carry no times is timed by decoding it once, which takes as long as a decode of the clip.

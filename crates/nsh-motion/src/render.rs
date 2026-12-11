@@ -954,6 +954,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 encoder.pix_fmt = Some(PixelFormat::Yuva420p);
             }
             encoder.backend = *backend;
+            encoder.loudness = meta.loudness;
             let range_start_s = f64::from(range.start) / meta.fps;
             let range_duration_s = f64::from(range.count()) / meta.fps;
             encoder.audio = if gif {
@@ -1741,9 +1742,11 @@ fn audio_inputs(
         let source_start = clip.trim_start_s.max(0.0);
         let source_end = match (clip.trim_end_s, clip.end_s) {
             _ if clip.looped => clip.trim_end_s,
-            (Some(trim), Some(end)) => Some(trim.min(source_start + (end - clip.start_s).max(0.0))),
+            (Some(trim), Some(end)) => {
+                Some(trim.min(source_start + (end - clip.start_s).max(0.0) * clip.playback_rate))
+            }
             (Some(trim), None) => Some(trim),
-            (None, Some(end)) => Some(source_start + (end - clip.start_s).max(0.0)),
+            (None, Some(end)) => Some(source_start + (end - clip.start_s).max(0.0) * clip.playback_rate),
             (None, None) => None,
         };
         // The output starts at range_start_s, so every clip moves back by it.
@@ -1756,7 +1759,7 @@ fn audio_inputs(
         if start_s < 0.0 {
             start_s = 0.0;
             if !clip.looped {
-                trim_start_s += cut;
+                trim_start_s += cut * clip.playback_rate;
             }
         }
         if source_end.is_some_and(|end| end <= trim_start_s) {
@@ -1772,7 +1775,12 @@ fn audio_inputs(
         input.start_s = start_s;
         input.trim_start_s = trim_start_s;
         input.trim_end_s = source_end;
-        input.volume = clip.volume.clamp(0.0, 1.0);
+        input.volume = clip.volume.clamp(0.0, MAX_AUDIO_VOLUME);
+        input.pan = clip.pan;
+        input.playback_rate = clip.playback_rate;
+        input.pitch_semitones = clip.pitch_semitones;
+        input.lowpass_hz = clip.lowpass_hz;
+        input.highpass_hz = clip.highpass_hz;
         input.envelope = envelope_from(&clip.envelope, cut);
         input.looped = clip.looped;
         if clip.looped {
@@ -1799,6 +1807,8 @@ fn envelope_from(points: &[(f64, f64)], offset: f64) -> Vec<(f64, f64)> {
 }
 
 const ENVELOPE_SPACING: f64 = 1e-4;
+
+const MAX_AUDIO_VOLUME: f64 = 4.0;
 
 fn envelope_gain(points: &[(f64, f64)], time: f64) -> f64 {
     match points.iter().position(|&(point, _)| point > time) {
@@ -1977,6 +1987,11 @@ mod tests {
             envelope: Vec::new(),
             looped: false,
             from_video: false,
+            pan: 0.0,
+            playback_rate: 1.0,
+            pitch_semitones: 0.0,
+            lowpass_hz: None,
+            highpass_hz: None,
         };
 
         // A clip that began before the range starts at once, mid-source.
@@ -2043,6 +2058,38 @@ mod tests {
     }
 
     #[test]
+    fn a_playback_rate_stretches_the_source_span_it_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tone.wav"), b"not audio").unwrap();
+        let clip = crate::AudioClip {
+            src: "tone.wav".into(),
+            start_s: 1.0,
+            end_s: Some(3.0),
+            trim_start_s: 0.0,
+            trim_end_s: None,
+            volume: 1.0,
+            envelope: Vec::new(),
+            looped: false,
+            from_video: false,
+            pan: 0.0,
+            playback_rate: 2.0,
+            pitch_semitones: 0.0,
+            lowpass_hz: None,
+            highpass_hz: None,
+        };
+        let whole = audio_inputs(&[clip.clone()], &assets_at(dir.path()), &mut videos(dir.path()), 0.0, 10.0).unwrap();
+        assert_eq!(
+            (whole[0].start_s, whole[0].trim_end_s),
+            (1.0, Some(4.0)),
+            "two timeline seconds are four source seconds"
+        );
+        assert_eq!(whole[0].playback_rate, 2.0);
+        let cut = audio_inputs(&[clip], &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 10.0).unwrap();
+        assert_eq!((cut[0].start_s, cut[0].trim_start_s), (0.0, 1.0), "half a timeline second is one source second");
+        assert_eq!(cut[0].trim_end_s, Some(4.0));
+    }
+
+    #[test]
     fn an_envelope_starts_where_the_range_does() {
         let points = [(0.0, 0.0), (2.0, 1.0), (3.0, 0.0)];
         assert_eq!(envelope_from(&points, 0.0), points);
@@ -2068,6 +2115,11 @@ mod tests {
                 envelope: envelope.clone(),
                 looped: false,
                 from_video: false,
+                pan: 0.0,
+                playback_rate: 1.0,
+                pitch_semitones: 0.0,
+                lowpass_hz: None,
+                highpass_hz: None,
             };
             let inputs = audio_inputs(
                 &[clip],

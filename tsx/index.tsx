@@ -11,6 +11,7 @@ import { cleanup, createAnimatedValue, Easing as NshEasing, effect, host, Image,
 import type { AnimatedNode, JSX, VideoRef, ViewStyle } from "nsh";
 
 import {
+  checkRange,
   fpsOverride,
   isLive,
   type CompositionEntry,
@@ -18,6 +19,7 @@ import {
   DEFAULT_CONFIG,
   FrameContext,
   isPreview,
+  narrowLoop,
   previewOwner,
   previewWindowView,
   propsOverride,
@@ -77,6 +79,7 @@ export * from "./text";
 export * from "./path";
 export * from "./shapes";
 export * from "./audio-data";
+export * from "./audio-mix";
 export * from "./layer";
 export * from "./effects";
 export * from "./charts";
@@ -108,6 +111,7 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
    * at most 360 (default 180). Off unless set; `--motion-blur` on the command line overrides it.
    */
   motionBlur?: { samples: number; shutterAngle?: number };
+  audio?: { loudness?: number };
 };
 
 /** Posting is best-effort: a real app preview has no driver listening. */
@@ -140,6 +144,7 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
     seed: typeof seed === "number" && Number.isFinite(seed) ? seed : null,
     background: props.background ?? null,
     motionBlur: props.motionBlur ?? null,
+    audio: props.audio ?? null,
   });
   if (typeof seed === "number" && Number.isFinite(seed)) seedMathRandom(seed);
   if (isPreview()) {
@@ -233,6 +238,7 @@ export function Sequence(props: SequenceProps) {
     end,
     animated: parent.animated?.sub(offset),
     looped: parent.looped,
+    loop: narrowLoop(parent.loop, start, duration),
   };
   const shown = () => parent.frame() >= offset && parent.start + parent.frame() < end;
   // A function child runs here, inside the provider, so its frame is the sequence's. It runs
@@ -268,7 +274,7 @@ const WRAP_EPSILON = 1 / 64;
 
 /**
  * Plays its children `times` passes of `durationInFrames`, each pass with a local
- * frame from 0. `useAnimatedFrame()` wraps with it. Audio is not supported inside a loop.
+ * frame from 0. `useAnimatedFrame()` wraps with it. Sound inside a loop plays once per pass, at most 1000 passes.
  */
 export function Loop(props: LoopProps) {
   const parent = FrameContext();
@@ -284,6 +290,7 @@ export function Loop(props: LoopProps) {
     end: parent.end,
     animated: parent.animated?.add(WRAP_EPSILON).mod(length).sub(WRAP_EPSILON),
     looped: true,
+    loop: parent.looped ? undefined : { length, times, start: parent.start, end: parent.end, to: length },
   };
   const shown = () => parent.frame() < times * length;
   return (
@@ -324,6 +331,7 @@ export function Freeze(props: FreezeProps) {
     end: parent.end,
     animated,
     looped: parent.looped,
+    loop: parent.loop,
   };
   return <FrameContext.Provider value={info}>{props.children}</FrameContext.Provider>;
 }
@@ -432,17 +440,28 @@ export function cancelRender(message: string): void {
   send("nsh-motion:cancel-render", { message });
 }
 
-export type AudioProps = {
+export type SoundProps = {
+  /** 0 to 4, or a function of the clip's frame returning that range; 1 unless set. */
+  volume?: number | ((frame: number) => number);
+  fadeIn?: number;
+  fadeOut?: number;
+  pan?: number;
+  /** 1 is normal speed. Sound takes 0.5 to 2 with its pitch kept (ffmpeg only); `<Video>` plays its picture at this rate too. */
+  playbackRate?: number;
+  pitch?: number;
+  lowpass?: number;
+  highpass?: number;
+};
+
+export type AudioProps = SoundProps & {
   /** The audio file: a path relative to the app directory (nearest `nsh.json`) or `asset:/…`. */
   src: string;
-  /** First frame of the composition it plays at. */
+  /** First frame of the enclosing sequence or composition it plays at. */
   from?: number;
   /** Seconds into the source where playback starts. */
   trimStart?: number;
   /** Seconds into the source where playback ends. */
   trimEnd?: number;
-  /** 0..1; 1 unless set. */
-  volume?: number | ((frame: number) => number);
   loop?: boolean;
 };
 
@@ -450,16 +469,44 @@ const postedAudio = new Set<string>();
 
 const ENVELOPE_POINTS = 64;
 const ENVELOPE_TOLERANCE = 0.002;
+const MAX_LOOP_CLIPS = 1000;
+const MAX_VOLUME = 4;
+
+type Sound = {
+  volume: number | ((frame: number) => number);
+  fadeIn: number;
+  fadeOut: number;
+  pan: number;
+  playbackRate: number;
+  pitch: number;
+  lowpass: number | null;
+  highpass: number | null;
+};
 
 type Gain = { volume: number; envelope: [number, number][] | null };
+
+function soundOf(component: string, props: SoundProps): Sound {
+  const volume = props.volume ?? 1;
+  if (typeof volume !== "function") checkRange(component, "volume", volume, 0, MAX_VOLUME);
+  return {
+    volume,
+    fadeIn: checkRange(component, "fadeIn", props.fadeIn ?? 0, 0, Number.MAX_SAFE_INTEGER),
+    fadeOut: checkRange(component, "fadeOut", props.fadeOut ?? 0, 0, Number.MAX_SAFE_INTEGER),
+    pan: checkRange(component, "pan", props.pan ?? 0, -1, 1),
+    playbackRate: checkRange(component, "playbackRate", props.playbackRate ?? 1, 0.5, 2),
+    pitch: checkRange(component, "pitch", props.pitch ?? 0, -12, 12),
+    lowpass: props.lowpass === undefined ? null : checkRange(component, "lowpass", props.lowpass, 1, 23999),
+    highpass: props.highpass === undefined ? null : checkRange(component, "highpass", props.highpass, 1, 23999),
+  };
+}
 
 function sampleGain(volume: (frame: number) => number, frames: number): number[] {
   const samples: number[] = [];
   for (let frame = 0; frame < frames; frame++) {
     const value = untracked(() => volume(frame));
-    if (!Number.isFinite(value) || value < 0 || value > 1) {
+    if (!Number.isFinite(value) || value < 0 || value > MAX_VOLUME) {
       throw new Error(
-        `volume function returned ${value} at frame ${frame} of its clip: it must return a number from 0 to 1`,
+        `volume function returned ${value} at frame ${frame} of its clip: it must return a number from 0 to ${MAX_VOLUME}`,
       );
     }
     samples.push(value);
@@ -500,22 +547,85 @@ function envelopePoints(samples: number[]): [number, number][] {
   return indices.map((frame): [number, number] => [frame, samples[frame]]);
 }
 
-function gainOf(volume: number | ((frame: number) => number), frames: number, fps: number): Gain {
-  if (typeof volume === "number") return { volume, envelope: null };
-  const samples = sampleGain(volume, frames);
+function fadeGain(frame: number, frames: number, fadeIn: number, fadeOut: number): number {
+  let gain = 1;
+  if (fadeIn > 0 && frame < fadeIn) gain *= raisedCosine(frame / fadeIn);
+  const remaining = frames - 1 - frame;
+  if (fadeOut > 0 && remaining < fadeOut) gain *= raisedCosine(remaining / fadeOut);
+  return gain;
+}
+
+function raisedCosine(progress: number): number {
+  const t = Math.min(1, Math.max(0, progress));
+  return 0.5 - 0.5 * Math.cos(Math.PI * t);
+}
+
+function gainOf(sound: Sound, frames: number, fps: number): Gain {
+  const fades = sound.fadeIn > 0 || sound.fadeOut > 0;
+  if (typeof sound.volume === "number" && !fades) return { volume: sound.volume, envelope: null };
+  const level = typeof sound.volume === "number" ? constantLevel(sound.volume) : sound.volume;
+  const samples = sampleGain(level, frames).map(
+    (value, frame) => value * fadeGain(frame, frames, sound.fadeIn, sound.fadeOut),
+  );
   if (samples.every((value) => value === samples[0])) return { volume: samples[0], envelope: null };
   const points = envelopePoints(samples).map(([frame, value]): [number, number] => [frame / fps, value]);
   return { volume: 1, envelope: points };
 }
 
-/**
- * Posts an audio clip to the driver once, at its place on the timeline: `from` frames into the enclosing
- * sequence. `video` marks the sound of a `<Video>`, which the render skips when its file has no audio track.
- */
-function postAudio(info: FrameInfo, fps: number, durationInFrames: number, clip: AudioClip): void {
-  const start = info.start + clip.from;
-  const end = info.end === Infinity ? null : info.end;
-  const gain = gainOf(clip.volume, Math.max(1, Math.min(info.end, durationInFrames) - start), fps);
+function constantLevel(level: number): (frame: number) => number {
+  return () => level;
+}
+
+type ClipWindow = { start: number; end: number | null };
+
+function clipWindows(component: string, info: FrameInfo, from: number, durationInFrames: number): ClipWindow[] {
+  if (!info.looped) {
+    return [{ start: info.start + from, end: Number.isFinite(info.end) ? info.end : null }];
+  }
+  const loop = info.loop;
+  if (loop === undefined) {
+    throw new Error(
+      `${component}: a sound inside a <Loop> nested in another <Loop> is not supported: a clip there has no single place on the timeline`,
+    );
+  }
+  const first = info.start - loop.start + from;
+  if (first >= loop.length) {
+    throw new Error(`${component}: a sound inside a <Loop> starts at its frame ${first}, but a pass is ${loop.length} frames long`);
+  }
+  const bound = Math.min(loop.end, durationInFrames);
+  const fit = Math.max(0, Math.ceil((bound - loop.start) / loop.length));
+  const passes = Math.min(loop.times, fit);
+  if (passes > MAX_LOOP_CLIPS) {
+    throw new Error(
+      `${component}: a sound inside a <Loop> needs ${passes} clips: at most ${MAX_LOOP_CLIPS} are allowed; give the loop fewer passes`,
+    );
+  }
+  const windows: ClipWindow[] = [];
+  for (let pass = 0; pass < passes; pass++) {
+    const passStart = loop.start + pass * loop.length;
+    const start = passStart + first;
+    const end = Math.min(passStart + loop.to, bound);
+    if (start < end) windows.push({ start, end });
+  }
+  return windows;
+}
+type AudioClip = {
+  src: string;
+  trimStart: number;
+  trimEnd: number | undefined;
+  sound: Sound;
+  loop: boolean;
+  video: boolean;
+};
+
+function postClip(clip: AudioClip, window: ClipWindow, fps: number, durationInFrames: number): void {
+  const { start, end } = window;
+  const { sound } = clip;
+  const playable =
+    clip.trimEnd === undefined ? Infinity : ((clip.trimEnd - clip.trimStart) / sound.playbackRate) * fps;
+  const fadeOutEnd = sound.fadeOut > 0 && !clip.loop ? start + playable : Infinity;
+  const frames = Math.max(1, Math.min(end ?? Infinity, durationInFrames, fadeOutEnd) - start);
+  const gain = gainOf(sound, frames, fps);
   const key = [
     clip.src,
     start,
@@ -526,6 +636,11 @@ function postAudio(info: FrameInfo, fps: number, durationInFrames: number, clip:
     JSON.stringify(gain.envelope),
     clip.loop,
     clip.video,
+    sound.pan,
+    sound.playbackRate,
+    sound.pitch,
+    sound.lowpass,
+    sound.highpass,
   ].join("|");
   if (postedAudio.has(key)) return;
   postedAudio.add(key);
@@ -539,44 +654,44 @@ function postAudio(info: FrameInfo, fps: number, durationInFrames: number, clip:
     envelope: gain.envelope,
     loop: clip.loop,
     video: clip.video,
+    pan: sound.pan,
+    playbackRate: sound.playbackRate,
+    pitch: sound.pitch,
+    lowpass: sound.lowpass,
+    highpass: sound.highpass,
   });
 }
 
-/** A clip as `postAudio` takes it: the composition frame it starts at, its trims and gain. */
-type AudioClip = {
-  src: string;
-  from: number;
-  trimStart: number;
-  trimEnd?: number;
-  volume: number | ((frame: number) => number);
-  loop: boolean;
-  video: boolean;
-};
-
 /**
- * Registers an audio clip with the driver; it renders nothing. Clips play
- * from the composition's frame `from` (shifted by enclosing sequences).
+ * Registers an audio clip with the driver; it renders nothing. The clip plays at its place on the timeline, once per pass inside a `<Loop>`.
  */
 export function Audio(props: AudioProps) {
   const info = FrameContext();
-  if (info.looped) {
-    throw new Error("<Audio> inside <Loop> is not supported: a looped clip has no single place on the timeline");
-  }
   const config = ConfigContext();
   const fps = config.fps > 0 ? config.fps : DEFAULT_CONFIG.fps;
-  postAudio(info, fps, config.durationInFrames, {
+  const from = props.from ?? 0;
+  const trimStart = props.trimStart ?? 0;
+  const trimEnd = props.trimEnd;
+  if (!Number.isFinite(from) || from < 0) throw new Error("<Audio>: from must be a finite number, not below 0");
+  if (!Number.isFinite(trimStart) || trimStart < 0) throw new Error("<Audio>: trimStart must be a finite number, not below 0");
+  if (trimEnd !== undefined && (!Number.isFinite(trimEnd) || trimEnd <= trimStart)) {
+    throw new Error("<Audio>: trimEnd must be a finite number after trimStart");
+  }
+  const clip: AudioClip = {
     src: props.src,
-    from: props.from ?? 0,
-    trimStart: props.trimStart ?? 0,
-    trimEnd: props.trimEnd,
-    volume: props.volume ?? 1,
+    trimStart,
+    trimEnd,
+    sound: soundOf("<Audio>", props),
     loop: props.loop ?? false,
     video: false,
-  });
+  };
+  for (const window of clipWindows("<Audio>", info, from, config.durationInFrames)) {
+    postClip(clip, window, fps, config.durationInFrames);
+  }
   return null;
 }
 
-export type VideoProps = {
+export type VideoProps = SoundProps & {
   /** The clip: an imported video file (`import clip from "./clip.mp4"`) or an `asset:/…` URL. */
   src: string;
   style?: ViewStyle;
@@ -584,11 +699,7 @@ export type VideoProps = {
   trimStart?: number;
   /** Where the clip ends, in seconds of the clip. */
   trimEnd?: number;
-  /** 1 is normal speed. Sound needs 1: at any other rate set `muted`. */
-  playbackRate?: number;
-  /** 0..1; 1 unless set. */
-  volume?: number | ((frame: number) => number);
-  /** No sound. Required inside a `<Loop>` and at a `playbackRate` other than 1. */
+  /** No sound. */
   muted?: boolean;
   /** How the picture fits its box, as the `objectFit` style takes it. Videos are contained unless set. */
   resizeMode?: "fill" | "contain" | "cover" | "none" | "scale-down";
@@ -634,23 +745,18 @@ export function Video(props: VideoProps) {
   if (trimEnd !== undefined && (!Number.isFinite(trimEnd) || trimEnd <= trimStart)) {
     throw new Error("<Video>: trimEnd must be a finite number after trimStart");
   }
-  const muted = props.muted ?? false;
-  if (!muted && info.looped) {
-    throw new Error("<Video> inside <Loop> plays no sound: a looped clip has no single place on the timeline; set muted");
-  }
-  if (!muted && rate !== 1) {
-    throw new Error("<Video> at a playbackRate other than 1 plays no sound: set muted");
-  }
-  if (!muted) {
-    postAudio(info, fps, config.durationInFrames, {
+  if (!(props.muted ?? false)) {
+    const clip: AudioClip = {
       src: props.src,
-      from: 0,
       trimStart,
       trimEnd,
-      volume: props.volume ?? 1,
+      sound: soundOf("<Video>", props),
       loop: false,
       video: true,
-    });
+    };
+    for (const window of clipWindows("<Video>", info, 0, config.durationInFrames)) {
+      postClip(clip, window, fps, config.durationInFrames);
+    }
   }
   const frame = useCurrentFrame();
   const time = () => clipMicros(frame(), fps, rate, trimStart, trimEnd);

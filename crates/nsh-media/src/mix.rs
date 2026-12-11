@@ -100,6 +100,7 @@ impl Mixer {
                 looped: clip.looped,
                 offset: if clip.looped { frames_at(clip.loop_offset_s) } else { 0 },
                 volume: clip.volume as f32,
+                pan: crate::ffmpeg::pan_gains(clip.pan).map(|gain| gain as f32),
                 envelope: Envelope { points: clip.envelope.clone(), cursor: 0 },
                 pass: 0,
                 pass_len: if clip.looped { span } else { None },
@@ -186,6 +187,7 @@ struct Clip {
     looped: bool,
     offset: u64,
     volume: f32,
+    pan: [f32; 2],
     envelope: Envelope,
     pass: u64,
     pass_len: Option<u64>,
@@ -211,15 +213,15 @@ impl Clip {
         let (from, to) = (self.start.max(block_start), block_end.min(stop));
         let mut exhausted = false;
         if self.envelope.points.is_empty() {
-            let volume = self.volume;
+            let gains = [self.volume * self.pan[0], self.volume * self.pan[1]];
             for timeline in from..to {
                 let Some([left, right]) = self.next_frame()? else {
                     exhausted = true;
                     break;
                 };
                 let offset = (timeline - block_start) as usize * 2;
-                out[offset] += left * volume;
-                out[offset + 1] += right * volume;
+                out[offset] += left * gains[0];
+                out[offset + 1] += right * gains[1];
             }
         } else {
             for timeline in from..to {
@@ -230,8 +232,8 @@ impl Clip {
                 let seconds = (timeline - self.start) as f64 / f64::from(MIX_RATE);
                 let gain = self.volume * self.envelope.gain_at(seconds) as f32;
                 let offset = (timeline - block_start) as usize * 2;
-                out[offset] += left * gain;
-                out[offset + 1] += right * gain;
+                out[offset] += left * gain * self.pan[0];
+                out[offset + 1] += right * gain * self.pan[1];
             }
         }
         if exhausted || to == stop {
@@ -1108,6 +1110,35 @@ mod tests {
         input.envelope = vec![(0.0, 1.0), (0.5, 0.5)];
         let mixed = mix_all(&[input], 1.0);
         assert!((mixed[2 * 47_000] - 0.5 * 0.5 * MONO).abs() < 1e-6, "{}", mixed[2 * 47_000]);
+    }
+
+    #[test]
+    fn a_hard_left_pan_silences_the_right_channel_and_lifts_the_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        sine_wav(&path, MIX_RATE, 440.0, 0.5, 0.5);
+        let peak = |samples: &[f32]| samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        let centre = mix_all(&[clip(&path)], 0.5);
+        let mut panned = clip(&path);
+        panned.pan = -1.0;
+        let mixed = mix_all(&[panned], 0.5);
+        let left: Vec<f32> = mixed.iter().step_by(2).copied().collect();
+        let right: Vec<f32> = mixed.iter().skip(1).step_by(2).copied().collect();
+        assert_eq!(peak(&right), 0.0);
+        assert!(peak(&left) > peak(&centre) * 1.3, "{} {}", peak(&left), peak(&centre));
+    }
+
+    #[test]
+    fn a_volume_of_four_quadruples_the_mix_below_full_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        sine_wav(&path, MIX_RATE, 440.0, 0.1, 0.5);
+        let peak = |samples: &[f32]| samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        let unit = peak(&mix_all(&[clip(&path)], 0.5));
+        let mut loud = clip(&path);
+        loud.volume = 4.0;
+        let four = peak(&mix_all(&[loud], 0.5));
+        assert!((four / unit - 4.0).abs() < 0.01, "{four} {unit}");
     }
 
     fn impulse_wav(path: &Path) {

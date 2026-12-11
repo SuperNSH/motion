@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: `<Audio>` and `<Video>` sound takes `fadeIn` and `fadeOut` (frames), `volume` up to 4, `pan`, `playbackRate` (0.5 to 2), `pitch` (semitones), `lowpass` and `highpass` (Hz); `duck` and `crossfade` return volume curves; `<Composition audio={{ loudness }}>` normalizes the mix with ffmpeg; `<Audio>` and `<Video>` inside `<Loop>` post one clip per pass, at most 1000.
+- `nsh-media`: `AudioInput` has `pan`, `playback_rate`, `pitch_semitones`, `lowpass_hz` and `highpass_hz`; `EncoderConfig` has `loudness`; a mix whose filtergraph is too long for one argument is passed to ffmpeg with `-/filter_complex`.
 - `nsh-motion skill` prints a guide that teaches AI coding agents to make videos; `skills/nsh-motion/` holds it.
 - `nsh-motion`: `volume` on `<Audio>` and `<Video>` takes a function of the frame, for fades and ducking, and `<Audio loop>` repeats a clip.
 - `nsh-media`: `AudioInput` has `envelope`, `looped`, `loop_length_s` and `loop_offset_s`.
