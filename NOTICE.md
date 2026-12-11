@@ -11,6 +11,10 @@ text is `crates/nsh-render/fonts/Inter-OFL.txt`.
 The country outlines in `tsx/geo-data.ts` are the Natural Earth 1:110m admin-0 countries
 (`ne_110m_admin_0_countries`), which are in the public domain. Natural Earth asks for no attribution; the source is
 https://www.naturalearthdata.com. `scripts/geo_data.py` converts the GeoJSON file into the data module.
+## Inter in the examples
+
+The files `examples/features/fonts/Inter-Regular.ttf`, `Inter-SemiBold.ttf` and `Inter-Bold.ttf` are the same files as the
+Inter 4.1 faces above, under the same licence. The license text is `examples/features/fonts/Inter-OFL.txt`.
 
 ## symphonia
 

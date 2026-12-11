@@ -18,7 +18,7 @@ pub mod init;
 mod kit;
 mod mcp;
 pub mod preview;
-mod remote;
+pub mod remote;
 pub mod render;
 mod report;
 pub mod review;

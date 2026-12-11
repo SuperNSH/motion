@@ -1697,6 +1697,7 @@ impl Stepper {
                 require_gpu(gpu, &mut self.gpu_checked)?;
             }
             list.set_fonts(self.fonts.version());
+            crate::remote::resolve_images(&mut list)?;
             self.videos.resolve(&mut list)?;
             self.three.resolve(&mut list)?;
             if let Some(views) = self.gpu_views.as_mut() {
@@ -2243,8 +2244,8 @@ fn envelope_gain(points: &[(f64, f64)], time: f64) -> f64 {
 
 /// The local file a `<Audio>` or `<Video>` source names: `asset:/` is the app's, a relative path is from it.
 pub(crate) fn resolve_media(src: &str, assets: &AssetResolver, what: &str) -> Result<PathBuf, Error> {
-    if src.starts_with("http://") || src.starts_with("https://") {
-        return Err(Error::invalid(format!("{what} {src:?} is a URL: a headless render only reads local files")));
+    if crate::remote::is_remote(src) {
+        return crate::remote::fetch(src);
     }
     if src.starts_with("data:") {
         return Err(Error::invalid(format!(

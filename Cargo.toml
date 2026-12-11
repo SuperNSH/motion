@@ -27,6 +27,8 @@ log = "0.4"
 # Signals a runner's parent sends its child (nsh-motion's unix interrupt path); the version the lock has.
 libc = "0.2"
 toml = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 png = "0.18"
 same-file = "1"
 pollster = "0.4"

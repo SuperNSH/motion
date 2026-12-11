@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use crate::remote::{self, RemoteAccess};
 use crate::render::draft_scale;
 use crate::{
     Cancel, Crop, Driver, Encoding, Error, Extensions, FrameSpan, FramesJob, ImageFormat, MotionBlur, Progress,
@@ -111,6 +112,16 @@ enum Cmd {
     Voices,
     #[command(about = "Write word-timed captions for an audio file: JSON words, SRT or WebVTT.")]
     Transcribe(TranscribeArgs),
+    #[command(about = "List the fonts in a folder, or add a Google Font to it.")]
+    Fonts {
+        #[command(subcommand)]
+        command: FontsCmd,
+    },
+    #[command(about = "Show or clear the content cache of downloaded media and fonts.")]
+    Cache {
+        #[command(subcommand)]
+        command: CacheCmd,
+    },
     #[command(about = "Serve the commands as MCP tools over stdio: JSON-RPC, one message per line.")]
     Mcp,
 }
@@ -119,6 +130,8 @@ enum Cmd {
 struct RenderArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     /// The output file; the container comes from its extension: .mp4, .mov, .mkv, .webm, .gif, .webp, .apng, or
     /// .wav, .mp3 or .m4a for the sound alone.
     #[arg(short = 'o', long = "out")]
@@ -214,9 +227,60 @@ struct RenderArgs {
 }
 
 #[derive(Args)]
+struct RemoteArgs {
+    #[arg(
+        long,
+        help = "Download remote http(s) media and Google Fonts into the content cache (.nsh-motion/cache, or NSH_MOTION_CACHE)."
+    )]
+    allow_network: bool,
+    #[arg(
+        long,
+        requires = "allow_network",
+        help = "Let remote sources reach private, loopback and link-local addresses."
+    )]
+    allow_private_network: bool,
+}
+
+impl RemoteArgs {
+    fn access(&self) -> RemoteAccess {
+        RemoteAccess::new(self.allow_network, self.allow_private_network)
+    }
+}
+
+#[derive(Subcommand)]
+enum FontsCmd {
+    #[command(about = "List the families of the font files in a folder.")]
+    List {
+        #[arg(default_value = "fonts", help = "The folder of font files.")]
+        dir: PathBuf,
+    },
+    #[command(about = "Download a Google Font's TrueType files into a folder, and print where its licence is shown.")]
+    Add {
+        #[arg(help = "The family name as Google Fonts spells it, such as Poppins.")]
+        family: String,
+        #[arg(long, value_delimiter = ',', default_value = "400", help = "The weights to download, comma separated.")]
+        weights: Vec<u16>,
+        #[arg(long, help = "Also download the italic faces next to the upright ones.")]
+        italic: bool,
+        #[arg(long, default_value = "fonts", help = "The folder to write the files to.")]
+        dir: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum CacheCmd {
+    #[command(about = "Print the content cache's media folder, its file count and its size.")]
+    Info,
+    #[command(about = "Delete every downloaded file in the content cache.")]
+    Clear,
+}
+
+#[derive(Args)]
 struct StripArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     /// The contact sheet to write, as a .png.
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
@@ -244,6 +308,8 @@ struct StripArgs {
 struct CheckArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     /// Print one JSON object instead of one line per finding.
     #[arg(long)]
     json: bool,
@@ -276,6 +342,8 @@ struct DiffArgs {
 struct BenchArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     /// Painter counts to time, comma separated: 1,2,4,8 by default.
     #[arg(long, value_delimiter = ',')]
     concurrency: Option<Vec<usize>>,
@@ -297,6 +365,8 @@ struct StillArgs {
     timeout: Option<Duration>,
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     /// The output image: .png, .jpg, .jpeg or .webp.
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
@@ -344,6 +414,8 @@ struct StillArgs {
 struct FramesArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     /// The directory that receives the frames.
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
@@ -423,6 +495,8 @@ struct InspectArgs {
 struct BatchArgs {
     #[arg(help = "The TSX entry: a file, or an app directory whose nsh.json names one.")]
     entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     #[arg(
         long,
         help = "The rows: a .jsonl, .json (an array) or .csv file. Each row's fields are the props of one video."
@@ -521,6 +595,8 @@ impl From<PreviewTargetArg> for crate::preview::PreviewTarget {
 struct PreviewArgs {
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     /// Render a half-scale MP4 and open it, instead of the preview window.
     #[arg(long, group = "mode")]
     video: bool,
@@ -866,6 +942,8 @@ fn command_json(command: &Cmd) -> bool {
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
+        | Cmd::Fonts { .. }
+        | Cmd::Cache { .. }
         | Cmd::Mcp => false,
     }
 }
@@ -891,6 +969,8 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
+        | Cmd::Fonts { .. }
+        | Cmd::Cache { .. }
         | Cmd::Mcp => None,
     }
 }
@@ -935,6 +1015,9 @@ fn install_interrupt(cancel: Cancel) -> Result<(), Error> {
 }
 
 fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<ExitCode, Error> {
+    if let Some(access) = remote_access(&command, cancel) {
+        remote::install(access);
+    }
     match command {
         Cmd::Init { dir, force, template, format, list } => {
             if list {
@@ -960,6 +1043,8 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Voice(args) => run_voice(args).map(|()| ExitCode::SUCCESS),
         Cmd::Voices => run_voices().map(|()| ExitCode::SUCCESS),
         Cmd::Transcribe(args) => run_transcribe(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Fonts { command } => run_fonts(command).map(|()| ExitCode::SUCCESS),
+        Cmd::Cache { command } => run_cache(command).map(|()| ExitCode::SUCCESS),
         Cmd::Mcp => run_mcp(extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Strip(args) => run_strip(args, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Check(args) => run_check(args, extensions),
@@ -1433,6 +1518,64 @@ fn run_transcribe(args: TranscribeArgs) -> Result<(), Error> {
     })?;
     out!("wrote {} word(s) to {} (engine {})", summary.words, output.display(), summary.engine);
     Ok(())
+}
+
+fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
+    let access = match command {
+        Cmd::Render(args) => args.remote.access(),
+        Cmd::Still(args) => args.remote.access(),
+        Cmd::Frames(args) => args.remote.access(),
+        Cmd::Strip(args) => args.remote.access(),
+        Cmd::Check(args) => args.remote.access(),
+        Cmd::Bench(args) => args.remote.access(),
+        Cmd::Batch(args) => args.remote.access(),
+        Cmd::Preview(args) => args.remote.access(),
+        Cmd::Fonts { command: FontsCmd::Add { .. } } => RemoteAccess::new(true, false),
+        _ => return None,
+    };
+    Some(access.with_cancel(cancel.clone()))
+}
+
+fn run_fonts(command: FontsCmd) -> Result<(), Error> {
+    match command {
+        FontsCmd::List { dir } => {
+            for font in remote::local_fonts(&dir)? {
+                println!("{}\t{}", font.family, font.path.display());
+            }
+            Ok(())
+        }
+        FontsCmd::Add { family, weights, italic, dir } => {
+            let files = remote::google_font_files(&family, &weights, italic)?;
+            std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
+            for file in &files {
+                let cached = remote::fetch(&file.url)?;
+                let style = if file.italic { "-Italic" } else { "" };
+                let target = dir.join(format!("{}-{}{style}.ttf", family.replace(' ', ""), file.weight));
+                std::fs::copy(&cached, &target)
+                    .map_err(|error| Error::io(format!("writing {}", target.display()), error))?;
+                println!("{}", target.display());
+            }
+            println!("licence: https://fonts.google.com/specimen/{}", family.replace(' ', "+"));
+            Ok(())
+        }
+    }
+}
+
+fn run_cache(command: CacheCmd) -> Result<(), Error> {
+    let cache = remote::cache_root();
+    match command {
+        CacheCmd::Info => {
+            let info = remote::cache_info(&cache)?;
+            println!("{}", info.directory.display());
+            println!("{} files, {} bytes", info.files, info.bytes);
+            Ok(())
+        }
+        CacheCmd::Clear => {
+            let removed = remote::clear_cache(&cache)?;
+            println!("removed {removed} files from {}", cache.join("media").display());
+            Ok(())
+        }
+    }
 }
 
 fn run_mcp(extensions: &Extensions) -> Result<(), Error> {

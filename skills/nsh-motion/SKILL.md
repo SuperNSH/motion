@@ -25,7 +25,7 @@ A plain render (MP4 or MOV) needs no ffmpeg. GIF, `inspect`, `<Video>` and Opus 
 1. **The component runs once.** `useCurrentFrame()` returns an accessor, not a number. Call `frame()` inside JSX, or in a function that JSX calls. A `const f = frame()` at the top of a component is read once and never changes.
 2. **Every frame is a pure function of its frame number.** Drive motion from `frame()`, `useAnimatedFrame()`, `spring()` and `interpolate()`. Timers, `requestAnimationFrame`, `Date`, `crypto` and counters that change on each call are not frame numbers. `Math.random` is seeded, but its values depend on call order: use `random("seed")`.
 3. **Files are imported, not fetched.** `import photo from "./assets/photo.png"` for an image or a clip. `<Audio src="assets/tone.wav" />` is relative to the folder that holds `nsh.json`. A plain string in `<Img src="./photo.png" />` draws nothing; the render prints a warning and continues.
-4. **Remote URLs are refused.** An `http://` or `https://` image fails with `ERR_RENDER_IMAGE_DECODE`; an audio URL fails with `ERR_MOTION_INVALID`. Download the file into the project first.
+4. **Remote URLs need `--allow-network`.** Without it an `http://` or `https://` source fails with `remote media needs --allow-network: <url>`. With it, each URL downloads once into `.nsh-motion/cache` (see `reference/fonts.md`). Importing the file is the portable choice.
 5. **Lengths are numbers in points.** The `width` and `height` of `<Composition>` are the frame size: 1920 by 1080 is full HD. `--scale 0.5` renders half the pixels without changing the layout. Percentages are strings, such as `"50%"`.
 
 ## Starter
@@ -273,7 +273,7 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 ## API
 
 Import these from `"nsh-motion"`. This table is the core. More features have their own pages: run
-`nsh-motion skill <page>` with `animation`, `timeline`, `timing`, `video`, `data`, `transitions`, `captions`, `text`, `shapes`, `effects`, `audio`, `voice`, `charts`, `code`, `blocks`, `output`, `review`.
+`nsh-motion skill <page>` with `animation`, `timeline`, `timing`, `video`, `data`, `transitions`, `morph`, `captions`, `text`, `tex`, `shapes`, `effects`, `lottie`, `three`, `geo`, `fonts`, `audio`, `voice`, `charts`, `code`, `blocks`, `templates`, `output`, `studio`, `review`.
 
 Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`, `TransitionType`, `TransitionTiming`, `LinearTiming`, `SpringTiming`, `CaptionWord`, `CaptionCue`, `CaptionPage`, `CaptionsProps`, `CaptionMode`, `CaptionPreset`, `CaptionPlacement`, `CaptionWordState`, `ChunkCaptionsOptions`, `AnimatedImageProps`, `VideoSource`, `MediaInfo`, `SoundProps`.
 
@@ -302,6 +302,9 @@ Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `Seq
 | `Audio` | `<Audio src from? trimStart? trimEnd? volume? loop? />` | Registers a sound and renders nothing. `trimStart` and `trimEnd` are seconds; `volume` is 0 to 4, or a function of the clip's own frame. Fades, `pan`, `playbackRate`, `pitch` and filters are in the audio reference. `loop` repeats it until its sequence or the composition ends. |
 | `Video` | `<Video src style? trimStart? trimEnd? playbackRate? volume? muted? loop? reverse? freezeAt? resizeMode? />` | The frame of a video at the composition's time, with its sound. `playbackRate` may be a function of the frame; `loop` repeats the span, `reverse` plays it backwards, `freezeAt` holds the picture. The sound follows a constant `playbackRate` times the enclosing `<Sequence>` rates (the product 0.5 to 2, ffmpeg; another product throws unless `muted`) and plays once per loop pass; `muted`, `reverse` and `freezeAt` silence it, and a `playbackRate` function needs `muted`. See the video and audio references. |
 | `AnimatedImage` | `<AnimatedImage src style? loop? ... />` | Plays a `.gif`, `.webp` or `.apng` file with its frame delays, muted. |
+| `loadFont` | `loadFont(family, { weights?, italic? }) => string` | Registers a family by name before the first frame, from `fonts/`, the installed fonts or Google Fonts (with `--allow-network`). Returns the name for `fontFamily`. See `reference/fonts.md`. |
+| `useFont` | `useFont(family, { weights?, italic? }) => () => string` | The same registration as an accessor, read inside JSX. |
+| `loadFontFile` | `loadFontFile(src) => () => string` | Registers a font file (an app path, an `asset:/` URL or an `http(s)` URL) and returns an accessor of its family name. |
 | `useMediaInfo` | `(src: string) => () => MediaInfo \| null` | A file's length and streams. |
 | `Img` | `<Img src style? />` | An image. `src` is an imported file. |
 | `Easing` | `linear, quad, cubic, sin, exp, circle, bezier(x1, y1, x2, y2), in(e), out(e), inOut(e)` | Curves: functions from progress 0 to 1. `Ease` adds `quart, quint, expo, bounce, back, elastic, steps`. |
@@ -349,7 +352,7 @@ These do not exist in nsh-motion: `staticFile()`, `<Series>`, `<TransitionSeries
 | `ERR_MEDIA_INVALID_CONFIG: GIF cannot play faster than 50 fps` | `--fps` above 50 for a GIF. | Use `--fps 50` or lower. |
 | `ERR_MEDIA_INVALID_CONFIG:` with `Ogg/Opus` | Opus audio with the native encoder. | Add `--encoder ffmpeg`. |
 | `ERR_MOTION_INVALID: a still is written as .png, .jpg, .jpeg or .webp` | `still -o` got another extension. | Use one of the four. |
-| `ERR_RENDER_IMAGE_DECODE` or `ERR_MOTION_INVALID` with a URL | An `http://` or `https://` image or audio source. | Download the file and import it. |
+| `remote media needs --allow-network: <url>` | An `http://` or `https://` source (an image, a clip, a sound, an animated image, a font) without the flag. | Pass `--allow-network` to `render`, `still`, `frames`, `strip`, `check`, `bench` or `preview`, or import the file. See `reference/fonts.md`. |
 | `ERR_MOTION_IO: reading audio`, `ERR_MOTION_IO: finding` with `App.tsx` | A wrong `<Audio src>` path (relative to the folder with `nsh.json`), or a folder passed without an entry. | Fix the path, or pass `my-video/video.tsx`. |
 | `ERR_MOTION_INVALID: --props` | `--props` is not one JSON object, or its `@file` is not. | Pass one JSON object. |
 | `ERR_MEDIA_FFMPEG_NOT_FOUND` | GIF, `inspect`, `<Video>` or Opus needs ffmpeg, and it is not on PATH. | Install ffmpeg or set `FFMPEG`. |

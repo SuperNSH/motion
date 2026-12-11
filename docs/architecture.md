@@ -133,7 +133,7 @@ The Windows and Linux native encoders mix the clips in Rust (`crates/nsh-media/s
 (the MP3 and Vorbis decoders trim their own encoder delay; MP4 edit lists are read by `mp4.rs`), resampled to 48 kHz with a Kaiser-windowed sinc kernel, downmixed to stereo and summed at its
 volume, then clamped to -1..1, as ffmpeg's `amix` with `normalize=0` sums them. Only the clips that are playing are open. Media Foundation's audio runs on its own thread, which writes the mix as fast as the writer accepts it; GStreamer reads a WAV file that holds
 the whole mix, written before the pipeline starts. File paths resolve against
-the entry's app directory; `http(s)` and `data:` sources are rejected with a clear error.
+the entry's app directory; `data:` sources are rejected with a clear error, and `http(s)` sources download into the content cache only with `--allow-network`.
 
 ## Video clips
 

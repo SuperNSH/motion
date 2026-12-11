@@ -44,6 +44,7 @@ const REVERSE_INSET_SECONDS = 0.0005;
 const TOLERANCE = 1e-9;
 const MAX_PASSES = 1000;
 const ANIMATED_IMAGE = /\.(gif|webp|apng)$/i;
+const REMOTE_SOURCE = /^https?:\/\//i;
 
 function sourceOf(source: VideoSource, component: string): string {
   const url = typeof source === "string" ? source : source.url;
@@ -51,6 +52,10 @@ function sourceOf(source: VideoSource, component: string): string {
     throw new Error(`${component}: src must be a file path, an asset URL or an imported asset, not ${JSON.stringify(url)}`);
   }
   return url;
+}
+
+function animatedPath(src: string): string {
+  return REMOTE_SOURCE.test(src) ? src.replace(/[?#].*$/, "") : src;
 }
 
 function escapeSource(src: string): string {
@@ -244,7 +249,7 @@ export function Video(props: VideoProps) {
 
 export function AnimatedImage(props: AnimatedImageProps) {
   const src = sourceOf(props.src, "<AnimatedImage>");
-  if (!ANIMATED_IMAGE.test(src)) {
+  if (!ANIMATED_IMAGE.test(animatedPath(src))) {
     throw new Error(`<AnimatedImage>: src ${JSON.stringify(src)} must be a .gif, .webp or .apng file`);
   }
   return Video({ ...props, muted: true, loop: props.loop ?? true });

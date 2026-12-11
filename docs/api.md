@@ -442,6 +442,7 @@ composition registers. System fonts are not used unless the render asks for them
   registered before the first frame. `.ttf`, `.otf`, `.woff` and `.woff2` files are accepted.
 - `registerFont(url)`, from `nsh`, registers a font while the composition runs (`url` is an `asset:/` file of the
   app). Frames from the frame that mounts the call use the font.
+- `loadFont(family, { weights?, italic? })`, `useFont` and `loadFontFile(src)`, from `nsh-motion`, register a font by name: the app's `fonts/` folder, then the installed fonts, then Google Fonts with `--allow-network`. The render stops with the family and the places it looked when none has it. See [fonts.md](../skills/nsh-motion/reference/fonts.md).
 - A family usually ships as several files. Files registered under one family name are its faces: the
   weight and the style pick one, and a weight with no face takes the nearest one. Bundled Inter has
   400, 600 and 700, so 500 takes 400 or 600, 800 takes 700, and `italic` slants the upright face.
