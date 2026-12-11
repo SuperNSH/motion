@@ -58,8 +58,16 @@ pub fn platform_codecs() -> Vec<Codec> {
 pub fn extension(codec: Codec) -> &'static str {
     match codec {
         Codec::Vp9 => "webm",
-        Codec::ProRes422 | Codec::ProRes4444 | Codec::HevcAlpha => "mov",
+        Codec::ProRes422
+        | Codec::ProRes422Standard
+        | Codec::ProResLt
+        | Codec::ProResProxy
+        | Codec::ProRes4444
+        | Codec::HevcAlpha => "mov",
         Codec::H264 | Codec::Hevc => "mp4",
+        Codec::Av1 => "mkv",
+        Codec::WebpAnim => "webp",
+        Codec::Apng => "apng",
         Codec::Gif => "gif",
     }
 }

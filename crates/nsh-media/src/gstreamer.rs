@@ -53,7 +53,16 @@ pub(crate) fn video_candidates(codec: Codec, hardware: Hardware) -> Vec<&'static
         Codec::H264 => (H264_SOFTWARE, H264_HARDWARE),
         Codec::Hevc => (HEVC_SOFTWARE, HEVC_HARDWARE),
         Codec::Vp9 => (VP9_SOFTWARE, &[]),
-        Codec::ProRes422 | Codec::ProRes4444 | Codec::HevcAlpha | Codec::Gif => (&[], &[]),
+        Codec::ProRes422
+        | Codec::ProRes422Standard
+        | Codec::ProResLt
+        | Codec::ProResProxy
+        | Codec::ProRes4444
+        | Codec::HevcAlpha
+        | Codec::Av1
+        | Codec::WebpAnim
+        | Codec::Apng
+        | Codec::Gif => (&[], &[]),
     };
     match hardware {
         Hardware::Software => software.to_vec(),
@@ -157,6 +166,9 @@ pub(crate) fn description(
         Container::Mov => return Err(MediaError::invalid_config("GStreamer does not write .mov here; use .mp4")),
         Container::Gif => {
             return Err(MediaError::invalid_config("GStreamer does not write .gif; use --encoder ffmpeg"));
+        }
+        Container::Matroska | Container::WebP | Container::APng | Container::Wav | Container::Mp3 | Container::M4a => {
+            return Err(MediaError::invalid_config("GStreamer writes .mp4 and .webm here; use --encoder ffmpeg"));
         }
     };
     let mut tokens = Tokens::default();

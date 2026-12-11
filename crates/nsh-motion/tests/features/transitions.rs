@@ -60,7 +60,7 @@ fn frames_at_concurrency(entry: &str, id: &str, first: u32, last: u32, concurren
     let output = dir.path().join("frames");
     let mut job = FramesJob::new(fixture(entry), &output);
     job.composition = Some(id.to_owned());
-    job.frames = Some(FrameRange::new(first, last).expect("an ordered frame range"));
+    job.frames = Some(FrameRange::new(first, last).expect("an ordered frame range").into());
     job.concurrency = Some(concurrency);
     render_frames(&job, |_| {}).expect("the frames render");
     (first..=last)

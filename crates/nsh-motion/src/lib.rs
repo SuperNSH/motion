@@ -27,7 +27,7 @@ pub use driver::{AudioClip, CompositionMeta, Driver, DriverOptions, FrameOutput,
 pub use error::Error;
 pub use init::{Scaffold, scaffold};
 pub use render::{
-    Cancel, FrameBound, FrameRange, FrameSpan, FramesJob, FramesSummary, ImageFormat, Progress, RenderJob,
-    RenderSummary, StillJob, StillSummary, compositions, compositions_with, partial_path, render, render_frames,
-    render_still,
+    AudioSummary, Cancel, Crop, Encoding, FrameBound, FrameRange, FrameSpan, FramesJob, FramesSummary, ImageFormat,
+    Progress, RenderJob, RenderSummary, StillJob, StillSummary, compositions, compositions_with, partial_path, render,
+    render_audio, render_frames, render_still, scale_to,
 };

@@ -345,7 +345,7 @@ These do not exist in nsh-motion: `staticFile()`, `<Series>`, `<TransitionSeries
 | `ERR_MEDIA_IO: create` (still), `ERR_MEDIA_FFMPEG_FAILED` (render) | The output folder does not exist. | Run `mkdir -p` on it first. |
 | `ERR_MEDIA_INVALID_CONFIG: GIF cannot play faster than 50 fps` | `--fps` above 50 for a GIF. | Use `--fps 50` or lower. |
 | `ERR_MEDIA_INVALID_CONFIG:` with `Ogg/Opus` | Opus audio with the native encoder. | Add `--encoder ffmpeg`. |
-| `ERR_MOTION_INVALID: a still is written as .png, .jpg or .jpeg` | `still -o` got another extension. | Use one of the three. |
+| `ERR_MOTION_INVALID: a still is written as .png, .jpg, .jpeg or .webp` | `still -o` got another extension. | Use one of the four. |
 | `ERR_RENDER_IMAGE_DECODE` or `ERR_MOTION_INVALID` with a URL | An `http://` or `https://` image or audio source. | Download the file and import it. |
 | `ERR_MOTION_IO: reading audio`, `ERR_MOTION_IO: finding` with `App.tsx` | A wrong `<Audio src>` path (relative to the folder with `nsh.json`), or a folder passed without an entry. | Fix the path, or pass `my-video/video.tsx`. |
 | `ERR_MOTION_INVALID: --props` | `--props` is not one JSON object, or its `@file` is not. | Pass one JSON object. |

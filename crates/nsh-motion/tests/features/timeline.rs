@@ -92,7 +92,7 @@ fn frames_are_the_same_at_any_painter_count() {
     let dirs: Vec<tempfile::TempDir> = (0..2).map(|_| tempfile::tempdir().expect("a temp dir")).collect();
     for (dir, concurrency) in dirs.iter().zip([1usize, 4]) {
         let mut job = FramesJob::new(fixture("bars.tsx"), dir.path());
-        job.frames = Some(FrameRange::new(18, 22).expect("a range"));
+        job.frames = Some(FrameRange::new(18, 22).expect("a range").into());
         job.concurrency = Some(concurrency);
         render_frames(&job, |_| {}).expect("the frames render");
     }
@@ -242,7 +242,7 @@ fn a_timeline_in_a_late_sequence_starts_at_its_own_frame_zero() {
 fn a_frame_rendered_in_a_range_matches_the_same_frame_rendered_alone() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut job = FramesJob::new(fixture("late.tsx"), dir.path());
-    job.frames = Some(FrameRange::new(28, 32).expect("a range"));
+    job.frames = Some(FrameRange::new(28, 32).expect("a range").into());
     job.concurrency = Some(1);
     render_frames(&job, |_| {}).expect("the frames render");
     let in_range = picture_of(&dir.path().join("frame-00030.png"));
