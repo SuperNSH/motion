@@ -19,6 +19,7 @@ Text that is measured and split by the renderer's own shaping, so an animated wo
 | `HighlightText` | `<HighlightText highlight delay stagger duration>` (`HighlightTextProps`) | Sweeps a highlight behind each word, one after another. |
 | `UnderlineText` | `<UnderlineText lineColor thickness offset delay stagger duration>` (`UnderlineTextProps`) | Draws an underline under each word, from left to right. |
 | `RollingText` | `<RollingText from to delay stagger duration>` (`RollingTextProps`) | Rolls each character of `from` up and out, and `to` up and in, one character after another. Characters pair by grapheme; a `from` longer than `to` rolls its extra characters out where they stand. |
+| `measureTextUnits` | `measureTextUnits(component, font, text, by) => () => TextLayout` | The renderer's layout of `text` by `"line"`, `"word"` or `"char"`, as an accessor. `component` names the caller in errors. |
 | `TextPath` | `<TextPath points width height progress offset>` (`TextPathProps`) | Sets characters along a polyline of `points`, rotated to its direction. `progress` (0 to 1) reveals them along the path; to animate it, pass an accessor (`progress={progressAt}`), since a component runs once. |
 
 Types: `TextBy`, `TextPreset`, `TextFont`, `TextMeasure`, `TextUnit`, `MeasureOptions`, `FitTextProps`, `AnimatedTextProps`, `TypewriterProps`, `CounterProps`, `NumberWheelProps`, `ScrambleProps`, `OutlineTextProps`, `GradientTextProps`, `HighlightTextProps`, `UnderlineTextProps`, `RollingTextProps`, `TextPathProps`.

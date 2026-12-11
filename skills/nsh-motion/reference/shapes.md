@@ -50,6 +50,7 @@ Components (`shapes.tsx`). Paint props are `stroke`, `fill`, `strokeWidth`, `dra
 | `Checkmark` | `(props: CheckmarkOptions & ShapePaint)` | A tick in the box `x`, `y`, `width`, `height`. |
 | `RoughRect` | `(props: RectOptions & ShapePaint & RoughOptions)` | `Rect` drawn twice, each pass jittered by `roughness` points (default 2) from `seed`. |
 | `RoughCircle` | `(props: CircleOptions & ShapePaint & RoughOptions)` | `Circle`, two jittered passes. |
+| `RoughEllipse` | `(props: EllipseOptions & ShapePaint & RoughOptions)` | `Ellipse`, two jittered passes. |
 | `RoughUnderline` | `(props: { x, y, width } & ShapePaint & RoughOptions)` | A wavy underline of five jittered points, smoothed. |
 | `makeRect` | `(options: RectOptions) => PathData` | The path behind `Rect`. |
 | `makeCircle` | `(options: CircleOptions) => PathData` | The path behind `Circle`. |

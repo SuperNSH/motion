@@ -180,7 +180,7 @@ fn the_frames_and_the_pixels_do_not_depend_on_the_painter_count() {
 fn composition_in(dir: &Path, durations: u32) -> PathBuf {
     let source = std::fs::read_to_string(fixture("sound.tsx")).expect("the composition");
     let entry = dir.join("sound.tsx");
-    std::fs::write(&entry, source.replace("durationInFrames={45}", &format!("durationInFrames={durations}")))
+    std::fs::write(&entry, source.replace("durationInFrames={45}", &format!("durationInFrames={{{durations}}}")))
         .expect("the composition is written");
     write_tone(&dir.join("tone.wav"));
     entry

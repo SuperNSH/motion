@@ -216,7 +216,7 @@ mount(() => (
       height={180}
       fps={30}
       durationInFrames={120}
-      component={() => <Loop durationInFrames={120}><Magic /></Loop>}
+      component={() => <Loop durationInFrames={60}><Magic /></Loop>}
     />
     <Composition
       id="magic-freeze"

@@ -37,7 +37,7 @@ pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
 pub use error::{MediaError, code};
 pub use ffmpeg::{
     AudioInput, Codec, Container, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Hardware, PixelFormat,
-    Preset, Tune, encode_audio, encode_webp, ffmpeg_binary, join_segments, resolve_hardware,
+    Preset, Tune, encode_audio, encode_webp, ffmpeg_binary, ffmpeg_installed, join_segments, resolve_hardware,
 };
 pub use frame::{BufferPool, Frame, FrameLayout};
 #[cfg(target_os = "linux")]

@@ -23,8 +23,8 @@ use nsh_core::{Points, Size};
 use nsh_media::{
     AudioInput, Backend, BufferPool, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame,
     FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, OrderedWriter, PixelFormat, Preset, Tune,
-    WRITER_STOPPED, encode_webp, flatten_over_black, join_segments, nv12_from_premultiplied, nv12_from_straight,
-    write_jpeg,
+    WRITER_STOPPED, encode_webp, ffmpeg_installed, flatten_over_black, join_segments, nv12_from_premultiplied,
+    nv12_from_straight, write_jpeg,
 };
 use nsh_render::{FontRegistry, ImageStore, Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
@@ -1202,7 +1202,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
         && matches!(
             &config.mode,
             Mode::Video { codec: Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Av1, backend, encoding, .. }
-                if *backend != Backend::Native
+                if (*backend == Backend::Ffmpeg || *backend == Backend::Auto && ffmpeg_installed())
                     && encoding.pixel_format.is_none_or(|format| format == PixelFormat::Yuv420p)
         );
     let layout = if planar_wanted { FrameLayout::Nv12 } else { FrameLayout::Rgba };

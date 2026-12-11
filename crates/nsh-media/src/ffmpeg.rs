@@ -27,6 +27,15 @@ pub fn ffmpeg_binary() -> String {
     env_binary("FFMPEG", "ffmpeg")
 }
 
+pub fn ffmpeg_installed() -> bool {
+    let binary = PathBuf::from(ffmpeg_binary());
+    if binary.components().count() > 1 {
+        return binary.is_file();
+    }
+    let name = binary.with_extension(std::env::consts::EXE_EXTENSION);
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&name).is_file()))
+}
+
 /// Encoder names from `ffmpeg -hide_banner -encoders`, probed once per process.
 ///
 /// `FFMPEG` is read on the first probe; changing it later does not refresh this list.

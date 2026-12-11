@@ -355,7 +355,7 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
   return (
     <Scene3DContext.Provider value={root}>
       {props.children}
-      <Image src={() => source()} style={style} />
+      <Image src={source()} style={style} />
     </Scene3DContext.Provider>
   );
 }

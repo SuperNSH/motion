@@ -74,13 +74,13 @@ fn write_data_uri(uri: &str, src: &str, root: &Path) -> Result<String, String> {
         .decode(payload)
         .map_err(|error| format!("Lottie {src:?} has an embedded image that is not valid base64: {error}"))?;
     let name = format!("{}.{extension}", blake3::hash(&bytes).to_hex());
-    let dir = root.join(".nsh").join("motion").join("lottie");
+    let dir = root.join(".nsh-motion").join("lottie");
     std::fs::create_dir_all(&dir).map_err(|error| format!("Lottie {src:?}: creating {}: {error}", dir.display()))?;
     let path = dir.join(&name);
     if !path.is_file() {
         write_staged(&path, &bytes).map_err(|error| format!("Lottie {src:?}: saving {}: {error}", path.display()))?;
     }
-    Ok(format!("asset:/.nsh/motion/lottie/{name}"))
+    Ok(format!("asset:/.nsh-motion/lottie/{name}"))
 }
 
 fn write_staged(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -147,9 +147,9 @@ mod tests {
         let mut animation = read_animation("pic.json", &path).expect("an animation");
         embed_images(&mut animation, "pic.json", dir.path()).expect("the image is written");
         let asset = animation["assets"][0]["p"].as_str().expect("an asset path").to_owned();
-        let name = asset.strip_prefix("asset:/.nsh/motion/lottie/").expect("an asset under .nsh/motion/lottie");
+        let name = asset.strip_prefix("asset:/.nsh-motion/lottie/").expect("an asset under .nsh-motion/lottie");
         assert!(name.ends_with(".png"), "{asset}");
-        let written = dir.path().join(".nsh/motion/lottie").join(name);
+        let written = dir.path().join(".nsh-motion/lottie").join(name);
         assert_eq!(std::fs::read(&written).expect("the image"), b"\x89PNG\r\n\x1a\n");
         assert_eq!(animation["assets"][0]["u"].as_str(), Some(""));
     }
