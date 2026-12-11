@@ -31,6 +31,7 @@ use skia_safe::{
 };
 
 use crate::{
+    images::Asset,
     painter::{Painter, conic_rotation, gradient_colors},
     text::{ParagraphSpec, RunStyle, ShadowSpec, TextRun, TextStroke, utf16_len},
 };
@@ -46,6 +47,7 @@ pub(crate) struct SvgImage {
     pub(crate) drawing: Drawing,
     pub(crate) width: f32,
     pub(crate) height: f32,
+    pub(crate) encoded: usize,
 }
 
 /// Parses SVG bytes into a drawing an image is painted with.
@@ -58,7 +60,7 @@ pub(crate) fn svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
     let natural = drawing.fit().ok_or_else(|| "an SVG without a size".to_string())?.size;
     // An image has no text color to inherit, so `currentColor` is black.
     let drawing = drawing.painted(&PaintStyle::default(), Color::BLACK, Color::TRANSPARENT, &[], natural);
-    Ok(SvgImage { drawing, width: natural.width.0, height: natural.height.0 })
+    Ok(SvgImage { drawing, width: natural.width.0, height: natural.height.0, encoded: bytes.len() })
 }
 
 /// Paints a canvas item: its drawing, clipped to its box, at its pixel ratio.
@@ -636,11 +638,14 @@ impl<'a> Replay<'a> {
             return;
         }
         // Decoding comes first: the SVG or the raster is cached only once it has loaded.
-        if self.painter.ensure_image(&image.uri, None).is_err() {
-            self.painter.skip();
-            return;
-        }
-        if let Some(svg) = self.painter.svg(&image.uri) {
+        let asset = match self.painter.image_asset(&image.uri, None) {
+            Ok(asset) => asset,
+            Err(_error) => {
+                self.painter.skip();
+                return;
+            }
+        };
+        if let Asset::Svg(svg) = &asset {
             // The source is in the SVG's own units, as a raster's source is in its pixels. It is normalised as a
             // raster's is, and the drawing is clipped to the part of it that the SVG has.
             let src = source.unwrap_or([0.0, 0.0, svg.width, svg.height]);
@@ -698,7 +703,7 @@ impl<'a> Replay<'a> {
             }
             return;
         }
-        let Some(raster) = self.painter.raster(&image.uri) else {
+        let Asset::Raster(raster) = asset else {
             self.painter.skip();
             return;
         };

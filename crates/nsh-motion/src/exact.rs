@@ -1394,6 +1394,7 @@ fn run_stage(job: StageJob) {
         gpu,
         views,
         decoders,
+        images: nsh_render::ImageStore::default(),
         engine: None,
         last: None,
         prefetch_next: 0,
@@ -1467,10 +1468,11 @@ impl Engine {
                 views: Some(worker.views.clone()),
                 warnings: true,
                 delay_timeout: crate::DriverOptions::default().delay_timeout,
+                images: worker.images.clone(),
             },
             move || stop.is_cancelled() || retired.is_cancelled(),
         )?;
-        let painter = FramePainter::new(&stepper.assets(), stepper.fonts(), worker.gpu.clone());
+        let painter = FramePainter::new(&stepper.assets(), stepper.fonts(), worker.gpu.clone(), worker.images.clone());
         Ok(Self { scale_bits: scale.to_bits(), stepper, painter, next: 0, decoders: worker.decoders.clone() })
     }
 
@@ -1512,6 +1514,8 @@ struct Worker {
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
     gpu: Arc<nsh_render::Gpu>,
     views: Arc<nsh_render::ViewsDevice>,
+    /// The decoded images and SVGs, shared by every engine this stage starts.
+    images: nsh_render::ImageStore,
     /// The killer of this stage's decoders, shared by every engine it starts.
     decoders: DecoderKill,
     engine: Option<Engine>,
