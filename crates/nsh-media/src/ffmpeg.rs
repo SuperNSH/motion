@@ -408,8 +408,8 @@ impl Tune {
 
 /// Encoder family.
 ///
-/// `Auto` picks VideoToolbox for H.264/HEVC on macOS when the ffmpeg build lists that encoder,
-/// and software otherwise (or on other platforms).
+/// `Auto` picks VideoToolbox on macOS for HEVC, and for H.264 below 8 cores, when the ffmpeg build lists that
+/// encoder, and software otherwise (or on other platforms).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Hardware {
     #[default]
@@ -1104,6 +1104,8 @@ fn requested_hardware(codec: Codec, hardware: Hardware) -> Result<Hardware, Medi
     }
 }
 
+const X264_OUTRUNS_HARDWARE_CORES: usize = 8;
+
 /// The encoder backend an encode with `codec` and `requested` uses. `Auto` probes ffmpeg's encoder
 /// list once per process, so the answer is the one `EncoderConfig::arguments` acts on.
 pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, MediaError> {
@@ -1120,6 +1122,10 @@ pub fn resolve_hardware(codec: Codec, requested: Hardware) -> Result<Hardware, M
     }
     if requested != Hardware::Auto || hardware != Hardware::VideoToolbox {
         return Ok(hardware);
+    }
+    let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    if codec == Codec::H264 && cores >= X264_OUTRUNS_HARDWARE_CORES {
+        return Ok(Hardware::Software);
     }
     Ok(choose_auto_hardware(videotoolbox_encoder(codec), ffmpeg_encoders()))
 }

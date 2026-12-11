@@ -263,12 +263,11 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     let mut normal = Vec3::ZERO;
     let mut uv = Vec2::ZERO;
     let mut vertex_color = Vec4::ZERO;
-    for k in 0..3 {
-        let vertex = tri.vertices[k];
-        world += vertex.world * lambda[k];
-        normal += vertex.normal * lambda[k];
-        uv += vertex.uv * lambda[k];
-        vertex_color += vertex.color * lambda[k];
+    for (vertex, weight) in tri.vertices.iter().zip(lambda) {
+        world += vertex.world * weight;
+        normal += vertex.normal * weight;
+        uv += vertex.uv * weight;
+        vertex_color += vertex.color * weight;
     }
     let mut albedo = material.color.truncate() * vertex_color.truncate();
     let mut alpha = material.color.w * vertex_color.w;

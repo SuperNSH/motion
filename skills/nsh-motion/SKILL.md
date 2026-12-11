@@ -315,6 +315,13 @@ Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `Seq
 | `spring` | `({ frame, fps, config?, from?, to?, durationInFrames?, delay?, velocity? }) => number` | Damped spring from 0 to 1, optionally delayed or started with a velocity. `config`: `mass` 1, `stiffness` 100, `damping` 10, `overshootClamping`. |
 | `stagger` | `(index: number, step?: number) => number` | `index * step`; `step` defaults to 1. |
 | Morph | `<MagicMove>`, `<TextMorph>`, `<CrossMorph>`, `<Flip>`, `<CountFlip>`, `<Ticker>`, `<Marker>`, `<ZoomTo>`, `<FocusBox>`, `<Scrolly>`, `<Parallax>`, `<LogoGrid>`, `<DeviceShowcase>` | Shared-element and text morphs, card flips, split-flap counters, camera pushes, focus boxes, scrolls and hand-drawn marks. Props, defaults and limits: see `reference/morph.md`. |
+| Text and shapes | `<AnimatedText>`, `<FitText>`, `<RollingText>`, `<TextPath>`, `<Code>`, `<Terminal>`, `<Rect>`, `<Path>` | see `reference/text.md`, `reference/code.md` and `reference/shapes.md`. |
+| 3D | `<Scene3D>`, `<Mesh>`, `<Group3D>`, `<Light>`, `<Surface3D>`, `<Line3D>`, `<Text3D>`, `materials`, `orbit`, `turntable`, `projectToScreen` | Lit 3D scenes, models (glTF) and extruded text. See `reference/three.md`. |
+| Lottie | `<Lottie>`, `getLottieInfo`, `useLottieInfo` | Plays Lottie JSON on the composition clock. See `reference/lottie.md`. |
+| Maths | `<Tex>`, `<TexWrite>`, `<TexMorph>`, `texLayout` | TeX formulas, written on or morphed. See `reference/tex.md`. |
+| Maps and diagrams | `<WorldMap>`, `<Globe>`, `<MapRoute>`, `<MapPin>`, `<MapZoom>`, `<FlowChart>`, `<OrgChart>`, `<MindMap>`, `<Sankey>`, `<NetworkGraph>`, `<Gantt>`, `<VennDiagram>`, `<Pyramid>`, `<CycleDiagram>`, `<Isometric>` | See `reference/geo.md`. |
+| Voice-over | `<Narration>`, `<NarrationScene>`, `useScene`, `narrationWords` | Scenes timed by a voice track from `nsh-motion voice`. See `reference/voice.md`. |
+| Fonts | `loadFont`, `useFont`, `loadFontFile` | Fonts by name, from `fonts/`, the machine or Google Fonts. See `reference/fonts.md`. |
 | `Captions` | `<Captions words mode? preset? placement? safeArea? maxLines? maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? spokenStyle? upcomingStyle? renderWord? />` | Shows caption pages. `mode`: `page` (default), `word`, `highlight`, `karaoke`, `reveal`, `pop`, `pill`; `preset`: `bold` (default), `clean`, `news`, `neon`, `tiktok`. Counts time from its `Sequence`. See `reference/captions.md`. |
 | `captionPages` | `(words: CaptionWord[], options?: { maxWords?, maxGapMs?, maxEm? }) => CaptionPage[]` | Groups words into pages: 4 words and a 600 ms gap by default. |
 | `parseSrt` | `(text: string) => CaptionWord[]` | Reads SRT cues into words `{ text, startMs, endMs }`. |
@@ -335,7 +342,7 @@ Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `Seq
 | Video and audio | `trimStart` and `trimEnd` are seconds. `<Audio>` renders nothing; its `from` is a frame. |
 | Props and config | `defaultProps` and `--props` supply props. `<Composition>` adds `background`, `motionBlur` and `seed`. |
 
-These do not exist in nsh-motion: `staticFile()`, `<Series>`, `<TransitionSeries>`, `<OffthreadVideo>`, `<Gif>`, `<Lottie>`, `getInputProps()`, `div`, `span` and `className`. The player is `nsh-motion/player`: `createPlayerController()` plays, pauses, seeks and sets the rate of a player, and `<Thumbnail>` paints one frame. `reference/studio.md` describes the preview studio. For a composition whose length or size comes from its media, use `calculateMetadata` (see `reference/timing.md`).
+These do not exist in nsh-motion: `staticFile()`, `<Series>`, `<TransitionSeries>`, `<OffthreadVideo>`, `<Gif>`, `getInputProps()`, `div`, `span` and `className`. The player is `nsh-motion/player`: `createPlayerController()` plays, pauses, seeks and sets the rate of a player, and `<Thumbnail>` paints one frame. `reference/studio.md` describes the preview studio. For a composition whose length or size comes from its media, use `calculateMetadata` (see `reference/timing.md`).
 
 ## Errors
 

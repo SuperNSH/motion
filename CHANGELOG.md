@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- `nsh-media`: `--hardware auto` takes x264 for H.264 on 8 or more cores, where it outruns VideoToolbox; `--hardware videotoolbox` keeps the old path.
+- `nsh-motion`: 3D scenes render in the painters and build their shadows on every core, about three times as fast; `nsh-scene`: `Pixels::rgba` is a `PixelBytes`, which can be made on first use.
+- `nsh-media`: reading a sound longer than the limit no longer hangs on Windows when ffmpeg is a Chocolatey shim.
 - `nsh-motion`: maps and diagrams from `tsx/geo.tsx`: `WorldMap` (equirectangular, mercator, robinson, orthographic), `Globe`, `MapRoute`, `MapPin`, `MapLabel`, `MapZoom`, `project`, `greatCircle`, `countryCodes` and `countryName`; and `FlowChart`, `OrgChart`, `MindMap`, `Sankey`, `NetworkGraph`, `Gantt`, `VennDiagram`, `Pyramid`, `CycleDiagram` and `Isometric`. The reference is `skills/nsh-motion/reference/geo.md`.
 - `nsh-motion`: morph components (`MagicMove`, `TextMorph`, `CrossMorph`, `Flip`, `CountFlip`, `Ticker`, `Marker`, `ZoomTo`, `FocusBox`, `Scrolly`, `Parallax`, `LogoGrid` and `DeviceShowcase`) from `nsh-motion`, documented in the `morph` reference page.
 - `nsh-motion`: fourteen more starter templates for `init --template` (podcast, quote, countdown, listicle, news, quiz, code, changelog, stats, bar-race, lyrics, event, pitch, showreel), each rendering at 16:9, 9:16 and 1:1; `init --list` prints every template's name, length and description.

@@ -12,22 +12,36 @@ A render compiles the TSX to QuickJS bytecode, steps the composition on an NSH e
 clock, paints its view tree with Skia on the CPU, and pipes straight RGBA frames to ffmpeg. The
 worker count never changes a pixel.
 
-Status: **in development**. The table below was run on macOS (M3 Max). The Windows and Linux native encoders and the
-Windows and Linux CI legs have not been verified yet; limits are listed at the end.
+Status: **in development**, with no release yet. It is tested on macOS; the Linux and Windows builds are tested by CI only.
 
-| verified | result |
+## What it does
+
+Each area has a page in [skills/nsh-motion/reference](skills/nsh-motion/reference).
+
+| area | what is in it |
 |---|---|
-| `init` → `render` at 1080p30 | 150 frames, H.264 `yuv420p`, BT.709 tags, 5.000 s, 3.4 MB |
-| speed (M3 Max, release, default painters) | 0.56–0.57 s for 150 frames = 262–266 fps (software encoder) |
-| 1 painter, 1080p30 | 1.57–1.59 s = 95 fps (software encoder) |
-| determinism, 1 vs 8 painters | identical per-frame RGBA hashes; identical `framemd5` with the software encoder |
-| held frames | 20-frame static clip: 1 painted, 19 held, 20 frames in the file |
-| still | PNG pixels match at known coordinates |
-| audio | `<Audio>` file muxed; `inspect` reports `audio: yes` |
-| video | `<Video>` clips: the clip's frame at each composition frame, with its sound (mp4, mov, m4v, webm) |
-| images | imported PNG decodes and paints (showcase) |
-| preview `--video` | half-scale MP4 (960×540) + `--watch` re-render on edit |
-| errors | stable codes, listed under [Errors](#errors); exit 1 |
+| Animation | springs, keyframes, easing, seeded noise, colour spaces, a generator timeline, motion blur ([animation](skills/nsh-motion/reference/animation.md), [timeline](skills/nsh-motion/reference/timeline.md)) |
+| Text | split and kinetic text, fit to a box, text on a path, highlighted code and terminals ([text](skills/nsh-motion/reference/text.md), [code](skills/nsh-motion/reference/code.md)) |
+| Captions and voice | seven caption modes, SRT, VTT, Whisper and ElevenLabs input, speech synthesis and transcription with local tools ([captions](skills/nsh-motion/reference/captions.md), [voice](skills/nsh-motion/reference/voice.md)) |
+| Shapes and morphs | SVG paths, hand-drawn marks, shared-element and text morphs ([shapes](skills/nsh-motion/reference/shapes.md), [morph](skills/nsh-motion/reference/morph.md)) |
+| Charts, maps and diagrams | animated charts, a world map and globe, flow, org, Sankey and Gantt diagrams ([charts](skills/nsh-motion/reference/charts.md), [geo](skills/nsh-motion/reference/geo.md)) |
+| 3D, Lottie and maths | lit 3D scenes with glTF models and extruded text, Lottie files, TeX formulas ([three](skills/nsh-motion/reference/three.md), [lottie](skills/nsh-motion/reference/lottie.md), [tex](skills/nsh-motion/reference/tex.md)) |
+| Effects and transitions | filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/nsh-motion/reference/effects.md), [transitions](skills/nsh-motion/reference/transitions.md)) |
+| Media | video clips with speed, reverse and loop, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/nsh-motion/reference/video.md), [audio](skills/nsh-motion/reference/audio.md), [fonts](skills/nsh-motion/reference/fonts.md)) |
+| Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/nsh-motion/reference/output.md)) |
+| Workflow | 20 templates, a browser studio with a timeline and a props form, one video per data row, layout checks, visual diffs, an MCP server ([studio](skills/nsh-motion/reference/studio.md), [data](skills/nsh-motion/reference/data.md), [review](skills/nsh-motion/reference/review.md)) |
+
+## Speed
+
+600 frames at 1920×1080, the time of the whole command, on a 16-core M3 Max with the default settings:
+
+| composition | nsh-motion | Remotion 4 |
+|---|---|---|
+| a few moving boxes and a title | 1.1 s | 11.8 s |
+| kinetic type, many moving parts | 2.2 s | 7.1 s |
+
+The same two scenes were written for each tool; a different scene or machine gives a different ratio. A 3D scene with
+shadows renders at about 50 fps. The painter count never changes a frame: CI compares the hashes of 1 and 4 painters.
 
 ## Install
 
@@ -53,8 +67,7 @@ Without ffmpeg, `--encoder auto` writes with the platform's own encoder when it 
 `-plugins-good`, `-plugins-bad`, `-plugins-ugly` and `gstreamer1.0-libav`). On Windows and Linux the audio is decoded and
 mixed in Rust at 48 kHz. Windows and Linux read Ogg Vorbis.
 
-CI builds and renders on Linux, macOS and Windows. The Windows leg has not had a green run yet, so Windows support
-is unverified until it does.
+CI builds, tests and renders on Linux, macOS and Windows.
 
 ## Commands
 
@@ -99,7 +112,7 @@ The starting compositions, as `nsh-motion init --list` prints them:
 | `--codec` | `h264` (`gif` for a `.gif`) | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores`, `prores4444`, `vp9`, `gif`. |
 | `--crf N` | codec default | Quality for x264/x265/VP9. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
-| `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
+| `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). `auto` takes x264 for H.264 on 8 or more cores, where it is faster, and VideoToolbox for HEVC and on smaller Macs. The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
 | `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes, and HEVC with alpha to `.mov`; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9). |
 | `--frames SPAN` | whole | Render only these frames, both ends included: `A-B` (frames), `1.5s..4s` (seconds), `10%..50%` (percent), `90..` (to the end) or `..end` (from the start). See `skills/nsh-motion/reference/timing.md`. |
 | `--timeout SECONDS` | `30` | How long a `delayRender` may hold a frame, and a `calculateMetadata` may take to resolve, before the render fails. |
