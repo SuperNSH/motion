@@ -456,7 +456,8 @@ includes the same three features, so CI downloads Skia instead of building it.
 - `<Video>` decodes with ffmpeg and ffprobe, also when the output is written with `--encoder native`: the native encoder
   needs no ffmpeg, decoding does. A clip is decoded at its own size, so a 4K clip in a small box is scaled by the painter
   at full decode cost.
-- `<Video>` sound: a clip without an audio track is silent. Sound at a `playbackRate` other than 1, with `pitch`, `lowpass`, `highpass` or a composition `loudness`, needs ffmpeg (see the encoder limits).
+- `<Video>` sound: a clip without an audio track is silent; `reverse`, `freezeAt` and `muted` have no sound, and a `playbackRate` function needs `muted`. Sound at a `playbackRate` other than 1, with `pitch`, `lowpass`, `highpass` or a composition `loudness`, needs ffmpeg (see the encoder limits).
+- `<AnimatedImage>` plays GIF, WebP and APNG files with their frame delays; pass `.apng` as a path string, since the bundler does not import it.
 - `<Video>` converts HDR and full-range sources to 8-bit sRGB with ffmpeg's default conversion, with no tone mapping.
 - `<Video>` needs ffmpeg 5.1 or newer (it passes `-fps_mode`). Each clip is probed once for the times of its frames. A
   clip whose packets carry no times is timed by decoding it once, which takes as long as a decode of the clip.

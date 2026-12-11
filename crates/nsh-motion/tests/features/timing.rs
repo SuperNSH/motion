@@ -263,6 +263,13 @@ fn a_sound_whose_rate_times_the_sequence_rate_leaves_half_to_two_is_refused() {
 }
 
 #[test]
+fn a_video_playback_rate_function_plays_no_sound_unless_muted_is_set() {
+    let mut driver = started("video-function-rate.tsx");
+    let error = driver.select(None).and_then(|_| driver.step(0)).expect_err("a function rate has no sound");
+    assert!(error.to_string().contains("set muted"), "{error}");
+}
+
+#[test]
 fn a_window_in_a_rate_sequence_switches_at_its_own_frame() {
     let before = still("window-rate.tsx", 14, None).expect("renders");
     assert_eq!(before.row_count(20, red), before.width);
