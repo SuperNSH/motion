@@ -347,6 +347,7 @@ fn build(
     if let Some(props) = props {
         driver.set_props(props.clone())?;
     }
+    driver.resolve_compositions(None)?;
     let compositions = driver.compositions();
     if compositions.is_empty() {
         return Err(Error::composition("the bundle registered no <Composition>"));
@@ -1465,6 +1466,7 @@ impl Engine {
                 gpu: Some(worker.gpu.clone()),
                 views: Some(worker.views.clone()),
                 warnings: true,
+                delay_timeout: crate::DriverOptions::default().delay_timeout,
             },
             move || stop.is_cancelled() || retired.is_cancelled(),
         )?;

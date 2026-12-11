@@ -87,7 +87,7 @@ fn renders_every_frame_as_h264_yuv420p() {
     let dir = scratch("h264");
     let output = dir.path().join("out.mp4");
     let mut job = RenderJob::new(fixture("animated.tsx"), &output);
-    job.frames = Some(FrameRange::new(0, 9).unwrap());
+    job.frames = Some(FrameRange::new(0, 9).unwrap().into());
     let summary = render(&job, |_| {}).expect("renders");
     assert_eq!(summary.frames, 10);
     assert_eq!(summary.painted, 10);
@@ -112,7 +112,7 @@ fn held_frames_are_written_without_repainting() {
     let dir = scratch("held");
     let output = dir.path().join("static.mp4");
     let mut job = RenderJob::new(fixture("static.tsx"), &output);
-    job.frames = Some(FrameRange::new(0, 19).unwrap());
+    job.frames = Some(FrameRange::new(0, 19).unwrap().into());
     let summary = render(&job, |_| {}).expect("renders");
     assert_eq!(summary.frames, 20);
     assert_eq!(summary.painted, 1, "a static composition paints once");
@@ -153,7 +153,7 @@ fn a_frame_range_steps_the_engine_from_zero_and_hashes_each_frame() {
     let output = dir.path().join("range.mp4");
     let hashes = dir.path().join("hashes.txt");
     let mut job = RenderJob::new(fixture("animated.tsx"), &output);
-    job.frames = Some(FrameRange::new(5, 7).unwrap());
+    job.frames = Some(FrameRange::new(5, 7).unwrap().into());
     job.frame_hashes = Some(hashes.clone());
     let summary = render(&job, |_| {}).expect("renders");
     assert_eq!(summary.frames, 3);
@@ -226,7 +226,7 @@ mount(() => <Composition id="audio" width={320} height={180} fps={30} durationIn
 
     let output = dir.path().join("audio.mp4");
     let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
-    job.frames = Some(FrameRange::new(0, 29).unwrap());
+    job.frames = Some(FrameRange::new(0, 29).unwrap().into());
     render(&job, |_| {}).expect("renders");
     let info = probe(&output).expect("probes");
     assert!(info.has_audio);
@@ -260,7 +260,7 @@ fn init_scaffolds_a_project_that_renders() {
 
     let video = project.join("out.mp4");
     let mut job = RenderJob::new(project.join("video.tsx"), &video);
-    job.frames = Some(FrameRange::new(0, 1).unwrap());
+    job.frames = Some(FrameRange::new(0, 1).unwrap().into());
     job.scale = 0.25;
     job.concurrency = Some(2);
     render(&job, |_| {}).expect("renders");
@@ -274,7 +274,7 @@ fn frames_write_a_png_sequence() {
     let dir = scratch("frames");
     let output = dir.path().join("frames");
     let mut job = FramesJob::new(fixture("animated.tsx"), &output);
-    job.frames = Some(FrameRange::new(0, 2).unwrap());
+    job.frames = Some(FrameRange::new(0, 2).unwrap().into());
     job.scale = 0.5;
     job.concurrency = Some(2);
     let summary = render_frames(&job, |_| {}).expect("renders");
@@ -291,7 +291,7 @@ fn a_static_png_sequence_writes_every_frame() {
     let dir = scratch("frames-static");
     let output = dir.path().join("frames");
     let mut job = FramesJob::new(fixture("static.tsx"), &output);
-    job.frames = Some(FrameRange::new(0, 2).unwrap());
+    job.frames = Some(FrameRange::new(0, 2).unwrap().into());
     job.concurrency = Some(2);
     let summary = render_frames(&job, |_| {}).expect("renders");
     assert_eq!(summary.frames, 3);
@@ -379,7 +379,7 @@ mount(() => <Composition id="audio" width={320} height={180} fps={30} durationIn
 
     let partial = dir.path().join("partial.mp4");
     let mut job = RenderJob::new(dir.path().join("video.tsx"), &partial);
-    job.frames = Some(FrameRange::new(30, 59).unwrap());
+    job.frames = Some(FrameRange::new(30, 59).unwrap().into());
     job.hardware = nsh_media::Hardware::Software;
     render(&job, |_| {}).expect("renders");
     assert_eq!(probe(&partial).expect("probes").frames, 30);
@@ -487,7 +487,7 @@ fn a_bad_frame_range_names_the_composition_length() {
     let dir = scratch("bad-range");
     let output = dir.path().join("out.mp4");
     let mut job = RenderJob::new(fixture("animated.tsx"), &output);
-    job.frames = Some(FrameRange::new(0, 99).unwrap());
+    job.frames = Some(FrameRange::new(0, 99).unwrap().into());
     let error = render(&job, |_| {}).expect_err("a range past the end fails");
     assert_eq!(error.code(), "ERR_MOTION_INVALID");
     assert!(error.to_string().contains("12 frames"), "{error}");
@@ -498,7 +498,7 @@ fn frames_render_progress_and_report_it() {
     let dir = scratch("progress");
     let output = dir.path().join("progress.mp4");
     let mut job = RenderJob::new(fixture("static.tsx"), &output);
-    job.frames = Some(FrameRange::new(0, 4).unwrap());
+    job.frames = Some(FrameRange::new(0, 4).unwrap().into());
     let calls = std::sync::Arc::new(AtomicU32::new(0));
     let counter = calls.clone();
     render(&job, move |progress| {
@@ -519,7 +519,7 @@ fn a_range_of_held_frames_is_renumbered_for_the_encoder() {
     let output = dir.path().join("held.mp4");
     let hashes = dir.path().join("held.txt");
     let mut job = RenderJob::new(fixture("static.tsx"), &output);
-    job.frames = Some(FrameRange::new(5, 9).unwrap());
+    job.frames = Some(FrameRange::new(5, 9).unwrap().into());
     job.frame_hashes = Some(hashes.clone());
     let summary = render(&job, |_| {}).expect("renders");
     assert_eq!((summary.painted, summary.deduped), (1, 4));
@@ -678,7 +678,7 @@ fn an_animated_frame_moves_a_box_by_the_frame_without_js() {
     let plain = dir.path().join("plain");
     let mut job = FramesJob::new(fixture("animated-frame.tsx"), &plain);
     job.composition = Some("box".to_owned());
-    job.frames = Some(FrameRange::new(0, 9).unwrap());
+    job.frames = Some(FrameRange::new(0, 9).unwrap().into());
     render_frames(&job, |_| {}).expect("renders");
     for frame in [0u32, 3, 7, 9] {
         let (width, _, pixels) = decode_png(&plain.join(format!("frame-{frame:05}.png")));
@@ -703,7 +703,7 @@ fn a_loop_wraps_the_animated_frame_without_a_flash() {
         let output = dir.path().join(composition);
         let mut job = FramesJob::new(fixture("loop-animated.tsx"), &output);
         job.composition = Some(composition.to_owned());
-        job.frames = Some(FrameRange::new(0, 119).unwrap());
+        job.frames = Some(FrameRange::new(0, 119).unwrap().into());
         render_frames(&job, |_| {}).expect("renders");
         for frame in first..120 {
             let (width, _, pixels) = decode_png(&output.join(format!("frame-{frame:05}.png")));
@@ -731,7 +731,7 @@ fn a_frame_range_renders_the_same_pixels_as_the_whole_range() {
         let hashes = dir.path().join(format!("{name}.txt"));
         let mut job = RenderJob::new(fixture("animated-frame.tsx"), &output);
         job.composition = Some("box".to_owned());
-        job.frames = Some(range);
+        job.frames = Some(range.into());
         job.frame_hashes = Some(hashes.clone());
         job.hardware = nsh_media::Hardware::Software;
         render(&job, |_| {}).expect("renders");
@@ -754,7 +754,7 @@ fn two_renders_to_one_output_do_not_share_a_partial_file() {
     let renders: Vec<_> = (0..2)
         .map(|_| {
             let mut job = RenderJob::new(&entry, &output);
-            job.frames = Some(FrameRange::new(0, 9).unwrap());
+            job.frames = Some(FrameRange::new(0, 9).unwrap().into());
             job.hardware = nsh_media::Hardware::Software;
             std::thread::spawn(move || render(&job, |_| {}).map(|summary| summary.frames))
         })
@@ -880,7 +880,7 @@ fn a_prores_4444_render_keeps_a_half_transparent_box_as_alpha() {
     let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
     job.codec = Codec::ProRes4444;
     job.composition = Some("alpha".to_owned());
-    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    job.frames = Some(FrameRange::new(0, 0).unwrap().into());
     render(&job, |_| {}).expect("renders");
     // Decoders name ProRes 4444 10 or 12 bits; both keep the alpha plane.
     assert!(probe(&output).expect("probes").pix_fmt.starts_with("yuva444p"));
@@ -904,7 +904,7 @@ fn an_h264_render_composites_a_transparent_background_over_black() {
     let output = dir.path().join("alpha.mp4");
     let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
     job.composition = Some("alpha".to_owned());
-    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    job.frames = Some(FrameRange::new(0, 0).unwrap().into());
     render(&job, |_| {}).expect("renders");
     let rgb = decode_frame(&output, "rgb24");
     let at = |x: usize, y: usize| -> [u8; 3] {
@@ -1021,7 +1021,7 @@ fn a_blurred_render_is_identical_for_any_painter_count() {
         let folder = dir.path().join(format!("frames-{workers}"));
         let mut job = FramesJob::new(fixture("motion-box.tsx"), &folder);
         job.composition = Some("box".to_owned());
-        job.frames = Some(FrameRange::new(0, 5).unwrap());
+        job.frames = Some(FrameRange::new(0, 5).unwrap().into());
         job.concurrency = Some(workers);
         job.motion_blur = Some(blur);
         render_frames(&job, |_| {}).expect("renders");
@@ -1043,7 +1043,7 @@ fn a_static_composition_with_motion_blur_paints_once_and_holds_the_rest() {
     let dir = scratch("blur-held");
     let output = dir.path().join("static.mp4");
     let mut job = RenderJob::new(fixture("static.tsx"), &output);
-    job.frames = Some(FrameRange::new(0, 19).unwrap());
+    job.frames = Some(FrameRange::new(0, 19).unwrap().into());
     job.motion_blur = Some(MotionBlur::new(4, 180.0).unwrap());
     let summary = render(&job, |_| {}).expect("renders");
     assert_eq!(summary.painted, 1, "every sub-frame of every frame repeats");
@@ -1141,7 +1141,7 @@ fn an_h264_frame_of_a_translucent_background_is_not_composited_twice() {
     let output = dir.path().join("translucent.mp4");
     let mut job = RenderJob::new(fixture("alpha-translucent.tsx"), &output);
     job.composition = Some("translucent".to_owned());
-    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    job.frames = Some(FrameRange::new(0, 0).unwrap().into());
     render(&job, |_| {}).expect("renders");
     let rgb = decode_frame(&output, "rgb24");
     let offset = (90 * 320 + 160) * 3;
@@ -1156,12 +1156,12 @@ fn a_blurred_range_renders_the_same_frames_as_the_whole_range() {
     let full = dir.path().join("full");
     let mut job = FramesJob::new(fixture("motion-long.tsx"), &full);
     job.composition = Some("long".to_owned());
-    job.frames = Some(FrameRange::new(0, 20).unwrap());
+    job.frames = Some(FrameRange::new(0, 20).unwrap().into());
     job.motion_blur = Some(MotionBlur::new(4, 180.0).unwrap());
     render_frames(&job, |_| {}).expect("renders the whole range");
     let part = dir.path().join("part");
     job.output = part.clone();
-    job.frames = Some(FrameRange::new(10, 20).unwrap());
+    job.frames = Some(FrameRange::new(10, 20).unwrap().into());
     render_frames(&job, |_| {}).expect("renders the late range");
     for index in 10..=20 {
         let name = format!("frame-{index:05}.png");
@@ -1204,7 +1204,7 @@ fn a_vp9_render_with_a_transparent_background_keeps_its_alpha() {
     let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
     job.codec = Codec::Vp9;
     job.composition = Some("alpha".to_owned());
-    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    job.frames = Some(FrameRange::new(0, 0).unwrap().into());
     render(&job, |_| {}).expect("renders");
     let decoded = Command::new(ffmpeg_binary())
         .args(["-v", "error", "-c:v", "libvpx-vp9", "-i"])
@@ -1255,7 +1255,7 @@ mount(() => <Composition id="gif" width={320} height={180} fps={30} durationInFr
     let output = dir.path().join("animated.gif");
     let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
     job.codec = Codec::Gif;
-    job.frames = Some(FrameRange::new(0, 29).unwrap());
+    job.frames = Some(FrameRange::new(0, 29).unwrap().into());
     let summary = render(&job, |_| {}).expect("renders");
     assert!(summary.audio_left_out, "the clip is the sound a GIF leaves out");
     let info = probe(&output).expect("probes");
@@ -1276,7 +1276,7 @@ fn a_gif_render_keeps_a_transparent_background() {
     let mut job = RenderJob::new(fixture("alpha-box.tsx"), &output);
     job.codec = Codec::Gif;
     job.composition = Some("alpha".to_owned());
-    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    job.frames = Some(FrameRange::new(0, 0).unwrap().into());
     render(&job, |_| {}).expect("renders");
     let decoded = Command::new(ffmpeg_binary())
         .args(["-v", "error", "-i"])
@@ -1337,7 +1337,7 @@ fn an_imported_font_draws_the_face_its_family_names() {
     let dir = scratch("imported-font");
     let render_named = |name: &str| {
         let mut job = FramesJob::new(font_fixture(name), dir.path().join(name));
-        job.frames = Some(FrameRange::new(0, 1).unwrap());
+        job.frames = Some(FrameRange::new(0, 1).unwrap().into());
         job.concurrency = Some(1);
         frame_digests(&job, 2)
     };
@@ -1349,7 +1349,7 @@ fn a_font_registered_at_frame_3_changes_frames_from_3_on_and_not_before() {
     let dir = scratch("late-font");
     let render_named = |name: &str, workers: usize| {
         let mut job = FramesJob::new(font_fixture(name), dir.path().join(format!("{name}-{workers}")));
-        job.frames = Some(FrameRange::new(0, 5).unwrap());
+        job.frames = Some(FrameRange::new(0, 5).unwrap().into());
         job.concurrency = Some(workers);
         frame_digests(&job, 6)
     };
@@ -1367,7 +1367,7 @@ fn a_font_registered_at_frame_3_under_motion_blur_keeps_the_frames_before_it() {
     let render_named = |name: &str, workers: usize, motion: Option<MotionBlur>| {
         let folder = dir.path().join(format!("{name}-{workers}-{}", motion.is_some()));
         let mut job = FramesJob::new(font_fixture(name), folder);
-        job.frames = Some(FrameRange::new(0, 5).unwrap());
+        job.frames = Some(FrameRange::new(0, 5).unwrap().into());
         job.concurrency = Some(workers);
         job.motion_blur = motion;
         frame_digests(&job, 6)
@@ -1393,7 +1393,7 @@ fn a_native_prores_4444_render_keeps_a_half_transparent_box_as_alpha() {
     job.codec = Codec::ProRes4444;
     job.backend = Backend::Native;
     job.composition = Some("alpha".to_owned());
-    job.frames = Some(FrameRange::new(0, 0).unwrap());
+    job.frames = Some(FrameRange::new(0, 0).unwrap().into());
     render(&job, |_| {}).expect("renders");
     assert!(probe(&output).expect("probes").pix_fmt.starts_with("yuva444p"));
     let rgba = decode_frame(&output, "rgba");
@@ -1552,7 +1552,7 @@ fn a_hevc_alpha_render_keeps_a_half_transparent_box_as_premultiplied_alpha() {
         job.codec = Codec::HevcAlpha;
         job.backend = backend;
         job.composition = Some("alpha".to_owned());
-        job.frames = Some(FrameRange::new(0, 0).unwrap());
+        job.frames = Some(FrameRange::new(0, 0).unwrap().into());
         render(&job, |_| {}).expect("renders");
         let rgba = decode_hevc_alpha_frame(&output);
         let at = |x: usize, y: usize| -> [u8; 4] {

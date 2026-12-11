@@ -74,7 +74,8 @@ are refused unless `--force`.
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
 | `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes, and HEVC with alpha to `.mov`; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9). |
-| `--frames A-B` | whole | Render only these frames (inclusive). |
+| `--frames SPAN` | whole | Render only these frames, both ends included: `A-B` (frames), `1.5s..4s` (seconds), `10%..50%` (percent), `90..` (to the end) or `..end` (from the start). See `skills/nsh-motion/reference/timing.md`. |
+| `--timeout SECONDS` | `30` | How long a `delayRender` may hold a frame, and a `calculateMetadata` may take to resolve, before the render fails. |
 | `--concurrency N` | `min(8, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
 | `--fps N` | composition's | Overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N. |
@@ -102,13 +103,13 @@ finishes and is kept, unless ffmpeg stalls while finishing. A process killed wit
 
 Renders one composition frame: a lossless PNG (alpha kept), or a JPEG for a `.jpg` or `.jpeg` output; other extensions are refused. `--quality 1–100`
 (default 90) sets the JPEG quality and is ignored for PNG. `--motion-blur` and `--shutter` work as they do for `render`,
-and so do `--composition`, `--props`, `--fps` and `--system-fonts`.
+and so do `--composition`, `--props`, `--fps`, `--timeout` and `--system-fonts`.
 
-### `nsh-motion frames <entry> -o <dir> [--frames A-B] [--scale F]`
+### `nsh-motion frames <entry> -o <dir> [--frames SPAN] [--scale F]`
 
 Renders a PNG sequence (`frame-00000.png`, zero-padded, named by composition frame). `--format jpeg --quality N`
-writes `frame-00000.jpg` instead, composited over black. `--motion-blur` and `--shutter` work as they do for `render`,
-and so do `--composition`, `--props`, `--fps` and `--system-fonts`.
+writes `frame-00000.jpg` instead, composited over black. `--frames` takes the forms `render` does, and `--timeout` works as it does
+there. `--motion-blur` and `--shutter` work as they do for `render`, and so do `--composition`, `--props`, `--fps` and `--system-fonts`.
 
 ### `nsh-motion compositions <entry>`
 
@@ -191,7 +192,8 @@ does not take is a usage error (exit 2). Other failures exit 1, and an interrupt
 | `ERR_MOTION_ENGINE` | the engine fails to start, step or settle, or the app reports an error |
 | `ERR_MOTION_COMPOSITION` | no composition, a duplicate or unknown id, or an invalid composition prop (a bad `background`, an `<Audio>` clip that fails) |
 | `ERR_MOTION_FRAME_ORDER` | frames are stepped out of order instead of from 0 |
-| `ERR_MOTION_DELAY_RENDER` | a `delayRender` handle, or the ready hook, is still open after 30 s |
+| `ERR_MOTION_METADATA` | a `calculateMetadata` throws or returns a value that breaks its rules, or does not resolve within `--timeout` |
+| `ERR_MOTION_DELAY_RENDER` | a `delayRender` handle, or the ready hook, is still open after `--timeout` (30 s by default) |
 | `ERR_MOTION_IO` | reading or writing a file failed |
 | `ERR_MOTION_INVALID` | a render job cannot run as given: a bad scale, frame range or audio source |
 | `ERR_MOTION_CANCELLED` | the render was stopped (Ctrl-C, SIGTERM, SIGHUP or a cancel handle) |

@@ -163,6 +163,105 @@ impl FrameRange {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FrameBound {
+    Frame(u32),
+    Seconds(f64),
+    Percent(f64),
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameSpan {
+    pub start: Option<FrameBound>,
+    pub end: Option<FrameBound>,
+}
+
+impl From<FrameRange> for FrameSpan {
+    fn from(range: FrameRange) -> Self {
+        Self { start: Some(FrameBound::Frame(range.start)), end: Some(FrameBound::Frame(range.end)) }
+    }
+}
+
+const RANGE_GRAMMAR: &str = "like 30-59, 1.5s..4s, 10%..50%, 90.. or ..end";
+
+impl std::str::FromStr for FrameSpan {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let malformed = || format!("{text:?} is not a frame range like {RANGE_GRAMMAR}");
+        if let Some((start, end)) = text.split_once("..") {
+            let bound = |part: &str| -> Result<Option<FrameBound>, String> {
+                let part = part.trim();
+                if part.is_empty() { Ok(None) } else { parse_bound(part).map(Some).ok_or_else(malformed) }
+            };
+            let span = Self { start: bound(start)?, end: bound(end)? };
+            match (span.start, span.end) {
+                (Some(FrameBound::Frame(first)), Some(FrameBound::Frame(last))) if last < first => {
+                    return Err(format!("{text:?} ends before it starts"));
+                }
+                _ => {}
+            }
+            return Ok(span);
+        }
+        let (start, end) = text.split_once('-').ok_or_else(malformed)?;
+        let frame = |part: &str| part.trim().parse::<u32>().map_err(|_| malformed());
+        let range = FrameRange::new(frame(start)?, frame(end)?).map_err(|error| error.to_string())?;
+        Ok(range.into())
+    }
+}
+
+fn parse_bound(part: &str) -> Option<FrameBound> {
+    if part == "end" {
+        return Some(FrameBound::End);
+    }
+    if let Some(number) = part.strip_suffix('s') {
+        return number
+            .parse::<f64>()
+            .ok()
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .map(FrameBound::Seconds);
+    }
+    if let Some(number) = part.strip_suffix('%') {
+        return number.parse::<f64>().ok().filter(|percent| (0.0..=100.0).contains(percent)).map(FrameBound::Percent);
+    }
+    part.parse::<u32>().ok().map(FrameBound::Frame)
+}
+
+impl FrameSpan {
+    pub(crate) fn resolve(self, duration: u32, fps: f64) -> Result<FrameRange, Error> {
+        let last = duration.saturating_sub(1);
+        let at = |bound: FrameBound| -> Result<u32, Error> {
+            match bound {
+                FrameBound::Frame(frame) => Ok(frame),
+                FrameBound::Seconds(seconds) => {
+                    let frame = (seconds * fps).round();
+                    if frame > f64::from(u32::MAX) {
+                        return Err(Error::invalid(format!("{seconds}s is past the end of any composition")));
+                    }
+                    Ok(frame as u32)
+                }
+                FrameBound::Percent(percent) => Ok((percent / 100.0 * f64::from(last)).round() as u32),
+                FrameBound::End => Ok(last),
+            }
+        };
+        let start = self.start.map_or(Ok(0), at)?;
+        let end = self.end.map_or(Ok(last), at)?;
+        if start >= duration {
+            return Err(Error::invalid(format!(
+                "frame range starts at frame {start}, past the composition's {duration} frames"
+            )));
+        }
+        if end >= duration {
+            return Err(Error::invalid(format!(
+                "frame range {start}-{end} is outside the composition's {duration} frames"
+            )));
+        }
+        FrameRange::new(start, end)
+    }
+}
+
 /// Everything a video render needs.
 #[derive(Clone, Debug)]
 pub struct RenderJob {
@@ -181,7 +280,7 @@ pub struct RenderJob {
     /// The video encoder: ffmpeg, or the platform's native encoder (AVFoundation, Media Foundation or GStreamer).
     pub backend: Backend,
     /// Render only these frames; `None` renders the whole composition.
-    pub frames: Option<FrameRange>,
+    pub frames: Option<FrameSpan>,
     /// Painter threads; `None` uses `min(8, cores)`.
     pub concurrency: Option<usize>,
     /// Device pixels per point: `0.5` renders a half-resolution preview.
@@ -199,6 +298,7 @@ pub struct RenderJob {
     pub system_fonts: bool,
     /// Stops the render between frames; a cancelled video render leaves no output file.
     pub cancel: Cancel,
+    pub delay_timeout: Duration,
     /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
     pub extensions: Extensions,
 }
@@ -224,6 +324,7 @@ impl RenderJob {
             motion_blur: None,
             system_fonts: false,
             cancel: Cancel::new(),
+            delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
         }
     }
@@ -298,6 +399,7 @@ pub struct StillJob {
     pub system_fonts: bool,
     /// Stops the render between frames.
     pub cancel: Cancel,
+    pub delay_timeout: Duration,
     /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
     pub extensions: Extensions,
 }
@@ -316,6 +418,7 @@ impl StillJob {
             props: None,
             system_fonts: false,
             cancel: Cancel::new(),
+            delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
         }
     }
@@ -338,7 +441,7 @@ pub struct FramesJob {
     pub composition: Option<String>,
     /// The directory that receives `frame-00000.png` and so on.
     pub output: PathBuf,
-    pub frames: Option<FrameRange>,
+    pub frames: Option<FrameSpan>,
     pub concurrency: Option<usize>,
     pub scale: f32,
     pub props: Option<Value>,
@@ -353,6 +456,7 @@ pub struct FramesJob {
     pub system_fonts: bool,
     /// Stops the render between frames; frames already written are kept.
     pub cancel: Cancel,
+    pub delay_timeout: Duration,
     /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
     pub extensions: Extensions,
 }
@@ -372,6 +476,7 @@ impl FramesJob {
             props: None,
             system_fonts: false,
             cancel: Cancel::new(),
+            delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
         }
     }
@@ -397,6 +502,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         fps: job.fps,
         props: job.props.clone(),
         frames: job.frames,
+        delay_timeout: job.delay_timeout,
         concurrency: job.concurrency,
         frame_hashes: job.frame_hashes.clone(),
         motion_blur: job.motion_blur,
@@ -435,7 +541,8 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         scale: job.scale,
         fps: job.fps,
         props: job.props.clone(),
-        frames: Some(FrameRange { start: job.frame, end: job.frame }),
+        frames: Some(FrameRange { start: job.frame, end: job.frame }.into()),
+        delay_timeout: job.delay_timeout,
         concurrency: Some(1),
         frame_hashes: None,
         motion_blur: job.motion_blur,
@@ -465,6 +572,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         fps: job.fps,
         props: job.props.clone(),
         frames: job.frames,
+        delay_timeout: job.delay_timeout,
         concurrency: job.concurrency,
         frame_hashes: None,
         motion_blur: job.motion_blur,
@@ -486,7 +594,8 @@ pub fn compositions(entry: &Path) -> Result<Vec<CompositionMeta>, Error> {
 pub fn compositions_with(entry: &Path, extensions: &Extensions) -> Result<Vec<CompositionMeta>, Error> {
     let bundle = compile_with(entry, &CompileOptions { extensions: extensions.clone(), ..CompileOptions::default() })?;
     let viewport = Size::new(Points(1920.0), Points(1080.0));
-    let driver = Driver::start(&bundle, viewport, 1.0, nsh_core::ApproxTextEngine)?;
+    let mut driver = Driver::start(&bundle, viewport, 1.0, nsh_core::ApproxTextEngine)?;
+    driver.resolve_compositions(None)?;
     Ok(driver.compositions())
 }
 
@@ -497,7 +606,8 @@ struct RunConfig {
     scale: f32,
     fps: Option<f64>,
     props: Option<Value>,
-    frames: Option<FrameRange>,
+    frames: Option<FrameSpan>,
+    delay_timeout: Duration,
     concurrency: Option<usize>,
     frame_hashes: Option<PathBuf>,
     motion_blur: Option<MotionBlur>,
@@ -872,8 +982,8 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
         &config.entry,
         &CompileOptions { extensions: config.extensions.clone(), fps: config.fps, ..CompileOptions::default() },
     )?;
-    let audio = if video {
-        collect_audio(
+    let (audio, audio_meta) = if video {
+        let (clips, meta) = collect_audio(
             &bundle,
             AudioPass {
                 props: config.props.as_ref(),
@@ -881,12 +991,13 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 system_fonts: config.system_fonts,
                 motion_blur: config.motion_blur,
                 scale: config.scale,
+                delay_timeout: config.delay_timeout,
             },
             &config.cancel,
-        )?
-        .0
+        )?;
+        (clips, Some(meta))
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     // One GPU per job: its device opens with the first shader frame, and no other job shares it.
@@ -909,9 +1020,16 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             gpu: Some(gpu.clone()),
             views: Some(views.clone()),
             warnings: true,
+            delay_timeout: config.delay_timeout,
         },
         move || cancel.is_cancelled(),
     )?;
+    if let Some(expected) = audio_meta.filter(|expected| expected != stepper.meta()) {
+        return Err(Error::Metadata(format!(
+            "composition `{}` resolved differently in the audio pre-pass and the frames",
+            expected.id
+        )));
+    }
     let assets = stepper.assets();
     let meta = stepper.meta().clone();
     let fonts = stepper.fonts();
@@ -1289,6 +1407,7 @@ pub(crate) struct StepSetup<'a> {
     pub(crate) views: Option<Arc<nsh_render::ViewsDevice>>,
     /// Whether text layout reports its warnings.
     pub(crate) warnings: bool,
+    pub(crate) delay_timeout: Duration,
 }
 
 /// One composition's engine, stepped frame by frame with its scene, image preloader, video pictures and shaders. A
@@ -1329,7 +1448,7 @@ impl Stepper {
             viewport,
             setup.scale,
             SkiaTextEngine::with_fonts(fonts.clone()).warnings(setup.warnings),
-            DriverOptions { track_animations: false, ..DriverOptions::default() },
+            DriverOptions { track_animations: false, delay_timeout: setup.delay_timeout },
         )?;
         driver.set_fonts(fonts.clone());
         driver.set_cancel_check(cancel);
@@ -1663,6 +1782,7 @@ struct AudioPass<'a> {
     system_fonts: bool,
     motion_blur: Option<MotionBlur>,
     scale: f32,
+    delay_timeout: Duration,
 }
 
 /// The audio pre-pass: registers every `<Audio>` the composition mounts over its whole duration, then drops the
@@ -1688,6 +1808,7 @@ fn collect_audio(
             gpu: None,
             views: None,
             warnings: false,
+            delay_timeout: pass.delay_timeout,
         },
         move || check.is_cancelled(),
     )?;
@@ -1711,7 +1832,14 @@ pub(crate) fn audio_track(
     cancel: &Cancel,
     output: &Path,
 ) -> Result<bool, Error> {
-    let pass = AudioPass { props, composition, system_fonts, motion_blur: None, scale: 1.0 };
+    let pass = AudioPass {
+        props,
+        composition,
+        system_fonts,
+        motion_blur: None,
+        scale: 1.0,
+        delay_timeout: DriverOptions::default().delay_timeout,
+    };
     let (clips, meta) = collect_audio(bundle, pass, cancel)?;
     let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
@@ -1841,15 +1969,11 @@ pub(crate) fn resolve_media(src: &str, assets: &AssetResolver, what: &str) -> Re
     Ok(path)
 }
 
-fn resolve_range(frames: Option<FrameRange>, meta: &CompositionMeta) -> Result<FrameRange, Error> {
-    let range = frames.unwrap_or(FrameRange { start: 0, end: meta.duration_in_frames.saturating_sub(1) });
-    if range.end >= meta.duration_in_frames {
-        return Err(Error::invalid(format!(
-            "frame range {}-{} is outside the composition's {} frames",
-            range.start, range.end, meta.duration_in_frames
-        )));
+fn resolve_range(frames: Option<FrameSpan>, meta: &CompositionMeta) -> Result<FrameRange, Error> {
+    match frames {
+        Some(span) => span.resolve(meta.duration_in_frames, meta.fps),
+        None => Ok(FrameRange { start: 0, end: meta.duration_in_frames.saturating_sub(1) }),
     }
-    Ok(range)
 }
 
 fn default_concurrency() -> usize {
@@ -1942,7 +2066,14 @@ mod tests {
     fn a_clip_that_a_scroll_mounts_is_in_the_pre_pass() {
         let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/scroll-audio.tsx");
         let bundle = crate::bundle::compile(&entry).unwrap();
-        let pass = AudioPass { props: None, composition: None, system_fonts: false, motion_blur: None, scale: 1.0 };
+        let pass = AudioPass {
+            props: None,
+            composition: None,
+            system_fonts: false,
+            motion_blur: None,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
         let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("the pre-pass");
         assert_eq!(clips.len(), 1, "the row the scroll at frame 5 brings into view mounts its clip");
         // A clip starts where its <Sequence> does, whenever it mounts.
@@ -2227,5 +2358,29 @@ mod tests {
         let mut seen = HashSet::new();
         assert!(has_new_image(&list, &mut seen), "the clip in the 'from' picture is new");
         assert!(!has_new_image(&list, &mut seen), "its key is kept after the first frame");
+    }
+}
+
+#[cfg(test)]
+mod frame_span_tests {
+    use super::*;
+
+    fn span(text: &str) -> FrameSpan {
+        text.parse().expect("a span")
+    }
+
+    #[test]
+    fn spans_resolve_against_the_composition_length_and_rate() {
+        let range = |text: &str| span(text).resolve(300, 30.0).map(|range| (range.start, range.end));
+        assert_eq!(range("1.5s..4s").expect("resolves"), (45, 120));
+        assert_eq!(range("10%..50%").expect("resolves"), (30, 150));
+        assert_eq!(range("90..").expect("resolves"), (90, 299));
+        assert_eq!(range("90%..").expect("resolves"), (269, 299));
+        assert_eq!(range("..end").expect("resolves"), (0, 299));
+        assert_eq!(range(" 30 - 59 ").expect("resolves"), (30, 59));
+        assert!(range("0-300").is_err(), "a range past the last frame");
+        assert!(range("10s..").is_err(), "a time past the end");
+        assert!("5-4".parse::<FrameSpan>().is_err(), "a range that ends before it starts");
+        assert!("9..3".parse::<FrameSpan>().is_err(), "a range that ends before it starts");
     }
 }

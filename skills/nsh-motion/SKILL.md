@@ -321,15 +321,16 @@ Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezePr
 | Video and audio | `trimStart` and `trimEnd` are seconds. `<Audio>` renders nothing; its `from` is a frame. |
 | Props and config | `defaultProps` and `--props` supply props. `<Composition>` adds `background`, `motionBlur` and `seed`. |
 
-These do not exist in nsh-motion: `staticFile()`, `<Series>`, `<TransitionSeries>`, `<OffthreadVideo>`, `<Gif>`, `<Lottie>`, `getInputProps()`, `calculateMetadata`, `div`, `span` and `className`. The player is `nsh-motion/player`.
+These do not exist in nsh-motion: `staticFile()`, `<Series>`, `<TransitionSeries>`, `<OffthreadVideo>`, `<Gif>`, `<Lottie>`, `getInputProps()`, `div`, `span` and `className`. The player is `nsh-motion/player`. For a composition whose length or size comes from its media, use `calculateMetadata` (see `reference/timing.md`).
 
 ## Errors
 
 | Message (code) | Cause | Fix |
 |---|---|---|
+| `ERR_MOTION_METADATA: calculateMetadata of "<id>" failed` | A `calculateMetadata` throws or rejects, returns a value that is not a whole number from 1 (sizes and length) or a positive number (`fps`), or does not resolve within `--timeout` (30 s). | Fix the throw or the returned value; await `media(src)` for a clip's length. See `reference/timing.md`. |
 | `ERR_MOTION_COMPOSITION: the bundle registered no <Composition>`, or `two compositions registered the id` | Nothing is mounted, or two `<Composition>` elements share an `id`. | Call `mount(() => <Composition ... />)` once, with a unique `id`. |
 | `ERR_MOTION_BUNDLE:` with `Unexpected token`, `Expected` or `names nothing in scope` | A TSX syntax error, a lowercase tag such as `<div>`, or a name without an import. The message shows the line. | Fix that line; use `View`, `Text` or `Img`. |
-| `ERR_MOTION_ENGINE: the app failed: Error:` | A component threw while a frame rendered: a `<Video>` at a `playbackRate` other than 1 or inside `<Loop>` without `muted`, or a bad `Loop` length. `compositions` does not run components; `still` and `render` do. | Fix the throw; set `muted` on the `<Video>`. |
+| `ERR_MOTION_ENGINE: the app failed: Error:` | A component threw while a frame rendered: a `<Video>` at a `playbackRate` other than 1 or inside `<Loop>` without `muted`, a bad `Loop` length, or a sound (`<Audio>`, or an unmuted `<Video>`) that starts before the composition's first frame, such as a child `<Sequence>` whose `from` lies below an enclosing `trimBefore`. `compositions` does not run components; `still` and `render` do. | Fix the throw; set `muted` on the `<Video>`; start the child sequence at or after the trim. |
 | `ERR_MEDIA_IO: create` (still), `ERR_MEDIA_FFMPEG_FAILED` (render) | The output folder does not exist. | Run `mkdir -p` on it first. |
 | `ERR_MEDIA_INVALID_CONFIG: GIF cannot play faster than 50 fps` | `--fps` above 50 for a GIF. | Use `--fps 50` or lower. |
 | `ERR_MEDIA_INVALID_CONFIG:` with `Ogg/Opus` | Opus audio with the native encoder. | Add `--encoder ffmpeg`. |

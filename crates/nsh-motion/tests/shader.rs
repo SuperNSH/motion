@@ -87,7 +87,7 @@ fn hashes(entry: &str, frames: Option<FrameRange>, workers: usize, motion_blur: 
     let output = dir.path().join("out.mp4");
     let hashes = dir.path().join("hashes.txt");
     let mut job = RenderJob::new(fixture(entry), &output);
-    job.frames = frames;
+    job.frames = frames.map(|range| range.into());
     job.concurrency = Some(workers);
     job.motion_blur = motion_blur;
     job.frame_hashes = Some(hashes.clone());
