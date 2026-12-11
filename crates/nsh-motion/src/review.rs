@@ -660,8 +660,8 @@ fn dominant_colour(pixels: impl Iterator<Item = [u8; 3]>) -> Option<Dominant> {
     for pixel in pixels {
         let bin = &mut bins[bin_of(pixel)];
         bin.0 += 1;
-        for channel in 0..3 {
-            bin.1[channel] += u32::from(pixel[channel]);
+        for (sum, value) in bin.1.iter_mut().zip(pixel) {
+            *sum += u32::from(value);
         }
         total += 1;
     }
