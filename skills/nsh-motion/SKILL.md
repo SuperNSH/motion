@@ -299,13 +299,15 @@ Types: `CompositionProps`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezePr
 | `Audio` | `<Audio src from? trimStart? trimEnd? volume? loop? />` | Registers a sound and renders nothing. `trimStart` and `trimEnd` are seconds; `volume` is 0 to 1, or a function of the clip's own frame. `loop` repeats it until its sequence or the composition ends. |
 | `Video` | `<Video src style? trimStart? trimEnd? playbackRate? volume? muted? resizeMode? />` | The frame of an imported video at the composition's time, with its sound. At a `playbackRate` other than 1, or inside `<Loop>`, it throws unless `muted` is set. |
 | `Img` | `<Img src style? />` | An image. `src` is an imported file. |
-| `Easing` | `linear, quad, cubic, sin, exp, circle, bezier(x1, y1, x2, y2), in(e), out(e), inOut(e)` | Curves: functions from progress 0 to 1. |
+| `Easing` | `linear, quad, cubic, sin, exp, circle, bezier(x1, y1, x2, y2), in(e), out(e), inOut(e)` | Curves: functions from progress 0 to 1. `Ease` adds `quart, quint, expo, bounce, back, elastic, steps`. |
 | `interpolate` | `(input, inputRange, outputRange, options?) => number` | Maps a value across ranges. Options: `easing`, `extrapolateLeft`, `extrapolateRight` (`extend`, `clamp`, `identity`). |
-| `interpolateColors` | `(input, inputRange, colors: string[], options?) => string` | Blends CSS colors; returns `rgba(...)`. |
-| `measureSpring` | `({ fps, config?, threshold? }) => number` | The frame at which a spring settles. |
+| `interpolateColors` | `(input, inputRange, colors: string[], options?) => string` | Blends CSS colors; returns `rgba(...)`. `options.space`: `rgb` (default), `oklab`, `oklch` or `hsl`. |
+| `measureSpring` | `({ fps, config?, threshold?, velocity? }) => number` | The frame at which a spring settles. |
 | `noise` | `(x: number, seed?: number) => number` | Smooth noise from -1 to 1. |
+| Motion helpers | `<Animate>`, `<Stagger>`, `<Idle>`, `keyframes`, `interpolateStyle`, `blendColors`, `noise2D`, `noise3D`, `fbm`, `wiggle`, `createRandom`, `useBaked`, `animatePresets`, `Ease` | see `reference/animation.md`. Motion presets, keyframes, colour spaces, seeded noise and baked curves. |
+| `springPresets` | `{ gentle, snappy, bouncy, stiff, wobbly }` | Spring configs for the `config` of `spring` and `measureSpring`. |
 | `random` | `(seed: string \| number) => number` | A repeatable value from 0 to 1 for a seed. |
-| `spring` | `({ frame, fps, config?, from?, to?, durationInFrames? }) => number` | Damped spring from 0 to 1. `config`: `mass` 1, `stiffness` 100, `damping` 10, `overshootClamping`. |
+| `spring` | `({ frame, fps, config?, from?, to?, durationInFrames?, delay?, velocity? }) => number` | Damped spring from 0 to 1, optionally delayed or started with a velocity. `config`: `mass` 1, `stiffness` 100, `damping` 10, `overshootClamping`. |
 | `stagger` | `(index: number, step?: number) => number` | `index * step`; `step` defaults to 1. |
 | `Captions` | `<Captions words maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? />` | Shows the caption pages at the bottom, the spoken word in `activeStyle`. Counts time from its `Sequence`. |
 | `captionPages` | `(words: CaptionWord[], options?: { maxWords?, maxGapMs? }) => CaptionPage[]` | Groups words into pages: 4 words and a 600 ms gap by default. |
