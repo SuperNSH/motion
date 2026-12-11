@@ -716,11 +716,26 @@ fn fill(lock: &PixelLock<'_>, frame: &Frame, alpha: Alpha) -> Result<(), MediaEr
     let stride = CVPixelBufferGetBytesPerRow(buffer);
     let base = CVPixelBufferGetBaseAddress(buffer);
     let row = size.width as usize * 4;
-    if width != size.width as usize || height != size.height as usize || base.is_null() || stride < row {
+    if width != size.width as usize
+        || height != size.height as usize
+        || base.is_null()
+        || stride < row
+        || frame.data().len() != row * height
+    {
         return Err(MediaError::Native {
             message: format!("the pixel buffer ({width}x{height}, stride {stride}) does not match the frame {size}"),
         });
     }
+    if row == 0 || height == 0 {
+        return Ok(());
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `cfg(target_feature = "neon")` guarantees NEON; the size/stride/length checks above ensure
+        // `base` is valid for `height` rows of `stride` bytes (`stride >= row`) and disjoint from `frame.data()`.
+        unsafe { simd_neon::fill(frame.data(), base.cast::<u8>(), row, height, stride, alpha) };
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     for (y, source) in frame.data().chunks_exact(row).enumerate() {
         // SAFETY: the buffer is locked, so `base` is valid for `height` rows of `stride` bytes. This row lies
         // inside those rows, and nothing else references the buffer while the loop runs.
@@ -732,9 +747,20 @@ fn fill(lock: &PixelLock<'_>, frame: &Frame, alpha: Alpha) -> Result<(), MediaEr
 
 /// Converts one row of straight RGBA to BGRA. Colour is multiplied by alpha, so `Opaque` composites over black
 /// and `Premultiplied` is what the codec expects; `Straight` keeps colour. The alpha byte is 255 only for `Opaque`.
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 fn convert_row(source: &[u8], target: &mut [u8], alpha: Alpha) {
     let source = source.as_chunks::<4>().0;
     let target = target.as_chunks_mut::<4>().0;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `cfg(target_feature = "neon")` guarantees NEON support on this target.
+        unsafe { simd_neon::convert_row(source, target, alpha) };
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    convert_row_scalar(source, target, alpha);
+}
+
+fn convert_row_scalar(source: &[[u8; 4]], target: &mut [[u8; 4]], alpha: Alpha) {
     match alpha {
         // An opaque row without a transparent pixel needs no multiply: every pixel is swizzled with alpha 255.
         Alpha::Opaque if source.iter().all(|pixel| pixel[3] == 255) => {
@@ -743,6 +769,119 @@ fn convert_row(source: &[u8], target: &mut [u8], alpha: Alpha) {
         Alpha::Opaque => swizzle(source, target, premultiply, |_| 255),
         Alpha::Straight => swizzle(source, target, |channel, _| channel, |alpha| alpha),
         Alpha::Premultiplied => swizzle(source, target, premultiply, |alpha| alpha),
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod simd_neon {
+    use std::arch::aarch64::*;
+
+    use super::{Alpha, convert_row_scalar};
+
+    const BGRA_SHUFFLE: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn fill(rgba: &[u8], base: *mut u8, row: usize, height: usize, stride: usize, alpha: Alpha) {
+        for (y, source) in rgba.chunks_exact(row).take(height).enumerate() {
+            // SAFETY: caller guarantees `base` is valid for `height` rows of `stride` bytes (`stride >= row`)
+            // and disjoint from `rgba`.
+            let target = unsafe { std::slice::from_raw_parts_mut(base.add(y * stride), row) };
+            let source = source.as_chunks::<4>().0;
+            let target = target.as_chunks_mut::<4>().0;
+            // SAFETY: `source` and `target` are valid pixel slices of length `row / 4`.
+            unsafe { convert_row(source, target, alpha) };
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn convert_row(source: &[[u8; 4]], target: &mut [[u8; 4]], alpha: Alpha) {
+        let len = source.len().min(target.len());
+        let source = &source[..len];
+        let target = &mut target[..len];
+        let mut x = 0usize;
+        match alpha {
+            Alpha::Straight => {
+                // SAFETY: `BGRA_SHUFFLE` is 16 bytes.
+                let mask = unsafe { vld1q_u8(BGRA_SHUFFLE.as_ptr()) };
+                while x + 16 <= len {
+                    // SAFETY: `x + 16 <= len` keeps all 64 bytes within `source` and `target`.
+                    unsafe {
+                        let p0 = vld1q_u8(source.as_ptr().add(x).cast());
+                        let p1 = vld1q_u8(source.as_ptr().add(x + 4).cast());
+                        let p2 = vld1q_u8(source.as_ptr().add(x + 8).cast());
+                        let p3 = vld1q_u8(source.as_ptr().add(x + 12).cast());
+                        vst1q_u8(target.as_mut_ptr().add(x).cast(), vqtbl1q_u8(p0, mask));
+                        vst1q_u8(target.as_mut_ptr().add(x + 4).cast(), vqtbl1q_u8(p1, mask));
+                        vst1q_u8(target.as_mut_ptr().add(x + 8).cast(), vqtbl1q_u8(p2, mask));
+                        vst1q_u8(target.as_mut_ptr().add(x + 12).cast(), vqtbl1q_u8(p3, mask));
+                    }
+                    x += 16;
+                }
+                while x + 4 <= len {
+                    // SAFETY: `x + 4 <= len` keeps all 16 bytes within `source` and `target`.
+                    unsafe {
+                        let p = vld1q_u8(source.as_ptr().add(x).cast());
+                        vst1q_u8(target.as_mut_ptr().add(x).cast(), vqtbl1q_u8(p, mask));
+                    }
+                    x += 4;
+                }
+            }
+            Alpha::Opaque | Alpha::Premultiplied => {
+                let opaque = matches!(alpha, Alpha::Opaque);
+                let all_255_16 = vdupq_n_u8(255);
+                while x + 16 <= len {
+                    // SAFETY: `x + 16 <= len` keeps all 64 bytes within `source`.
+                    let px = unsafe { vld4q_u8(source.as_ptr().add(x).cast()) };
+                    let out = if vminvq_u8(px.3) == 255 {
+                        uint8x16x4_t(px.2, px.1, px.0, px.3)
+                    } else {
+                        let a_lo = vget_low_u8(px.3);
+                        let a_hi = vget_high_u8(px.3);
+                        let out_b = premul_16(px.2, a_lo, a_hi);
+                        let out_g = premul_16(px.1, a_lo, a_hi);
+                        let out_r = premul_16(px.0, a_lo, a_hi);
+                        let out_a = if opaque { all_255_16 } else { px.3 };
+                        uint8x16x4_t(out_b, out_g, out_r, out_a)
+                    };
+                    // SAFETY: `x + 16 <= len` keeps all 64 bytes within `target`.
+                    unsafe { vst4q_u8(target.as_mut_ptr().add(x).cast(), out) };
+                    x += 16;
+                }
+                if x + 8 <= len {
+                    // SAFETY: `x + 8 <= len` keeps all 32 bytes within `source`.
+                    let px = unsafe { vld4_u8(source.as_ptr().add(x).cast()) };
+                    let out = if vminv_u8(px.3) == 255 {
+                        uint8x8x4_t(px.2, px.1, px.0, px.3)
+                    } else {
+                        let out_b = premul_8(px.2, px.3);
+                        let out_g = premul_8(px.1, px.3);
+                        let out_r = premul_8(px.0, px.3);
+                        let out_a = if opaque { vdup_n_u8(255) } else { px.3 };
+                        uint8x8x4_t(out_b, out_g, out_r, out_a)
+                    };
+                    // SAFETY: `x + 8 <= len` keeps all 32 bytes within `target`.
+                    unsafe { vst4_u8(target.as_mut_ptr().add(x).cast(), out) };
+                    x += 8;
+                }
+            }
+        }
+        if x < len {
+            convert_row_scalar(&source[x..], &mut target[x..], alpha);
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn premul_8(c: uint8x8_t, a: uint8x8_t) -> uint8x8_t {
+        // why: `(c * a + 128 + ((c * a + 128) >> 8)) >> 8` equals `(c * a + 127) / 255` for all u8 pairs.
+        let t = vmlal_u8(vdupq_n_u16(128), c, a);
+        vshrn_n_u16::<8>(vsraq_n_u16::<8>(t, t))
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn premul_16(c: uint8x16_t, a_lo: uint8x8_t, a_hi: uint8x8_t) -> uint8x16_t {
+        vcombine_u8(premul_8(vget_low_u8(c), a_lo), premul_8(vget_high_u8(c), a_hi))
     }
 }
 
@@ -849,5 +988,98 @@ mod tests {
         assert_eq!(media_timescale(Fps::new(30, 1)).unwrap(), 3_000);
         assert_eq!(media_timescale(Fps::new(24, 1)).unwrap(), 2_400);
         assert_eq!(media_timescale(Fps::new(600, 1)).unwrap(), 600);
+    }
+
+    #[test]
+    fn neon_matches_scalar_across_widths_and_alphas() {
+        let widths = [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 19, 31, 32, 33, 63, 64, 65];
+        let alphas = [0u8, 1, 127, 128, 254, 255];
+        for width in widths {
+            let mut patterns: Vec<Vec<u8>> = alphas
+                .iter()
+                .map(|&fixed_alpha| {
+                    (0..width)
+                        .flat_map(|x| {
+                            let base = (x * 37) as u8;
+                            [base, base.wrapping_add(71), base.wrapping_add(149), fixed_alpha]
+                        })
+                        .collect()
+                })
+                .collect();
+            let mixed: Vec<u8> = (0..width)
+                .flat_map(|x| {
+                    let a = alphas[x % alphas.len()];
+                    [(x * 53) as u8, (x * 97 + 13) as u8, (x * 193 + 41) as u8, a]
+                })
+                .collect();
+            patterns.push(mixed);
+            if width > 0 {
+                for dip_pos in [0usize, width / 2, width - 1] {
+                    let mut mostly_opaque: Vec<u8> =
+                        (0..width).flat_map(|x| [(x * 29) as u8, (x * 61) as u8, (x * 113) as u8, 255]).collect();
+                    mostly_opaque[dip_pos * 4 + 3] = 128;
+                    patterns.push(mostly_opaque);
+                }
+            }
+            for src in &patterns {
+                for mode in [Alpha::Opaque, Alpha::Premultiplied, Alpha::Straight] {
+                    let mut actual = vec![0xA5u8; width * 4];
+                    let mut scalar = vec![0xA5u8; width * 4];
+                    convert_row(src, &mut actual, mode);
+                    convert_row_scalar(src.as_chunks::<4>().0, scalar.as_chunks_mut::<4>().0, mode);
+                    assert_eq!(actual, scalar, "width={width} mode={mode:?}");
+                    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                    {
+                        let mut neon = vec![0xA5u8; width * 4];
+                        // SAFETY: guarded by `cfg(all(target_arch = "aarch64", target_feature = "neon"))`.
+                        unsafe {
+                            simd_neon::convert_row(src.as_chunks::<4>().0, neon.as_chunks_mut::<4>().0, mode);
+                        }
+                        assert_eq!(neon, scalar, "neon width={width} mode={mode:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strided_fill_matches_scalar_for_all_65536_channel_alpha_pairs() {
+        let width = 256usize;
+        let height = 256usize;
+        let row = width * 4;
+        let stride = row + 28;
+        let mut src = Vec::with_capacity(row * height);
+        for alpha in 0..=255u8 {
+            for c in 0..=255u8 {
+                src.extend_from_slice(&[c, c.wrapping_add(1), 255u8.wrapping_sub(c), alpha]);
+            }
+        }
+        for mode in [Alpha::Opaque, Alpha::Premultiplied, Alpha::Straight] {
+            let mut scalar_buf = vec![0xCCu8; stride * height];
+            for (y, row_src) in src.chunks_exact(row).enumerate() {
+                let dst = &mut scalar_buf[y * stride..y * stride + row];
+                convert_row_scalar(row_src.as_chunks::<4>().0, dst.as_chunks_mut::<4>().0, mode);
+            }
+
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            {
+                let mut neon_buf = vec![0xCCu8; stride * height];
+                // SAFETY: `neon_buf` holds `height * stride` writable bytes (`stride >= row`) disjoint from `src`.
+                unsafe { simd_neon::fill(&src, neon_buf.as_mut_ptr(), row, height, stride, mode) };
+                assert_eq!(neon_buf, scalar_buf, "strided fill mismatch for {mode:?}");
+                for y in 0..height {
+                    assert!(neon_buf[y * stride + row..(y + 1) * stride].iter().all(|&b| b == 0xCC));
+                }
+            }
+
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            {
+                let mut row_buf = vec![0xCCu8; stride * height];
+                for (y, row_src) in src.chunks_exact(row).enumerate() {
+                    convert_row(row_src, &mut row_buf[y * stride..y * stride + row], mode);
+                }
+                assert_eq!(row_buf, scalar_buf);
+            }
+        }
     }
 }

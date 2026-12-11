@@ -26,10 +26,10 @@ Each area has a page in [skills/nsh-motion/reference](skills/nsh-motion/referenc
 | Shapes and morphs | SVG paths, hand-drawn marks, shared-element and text morphs ([shapes](skills/nsh-motion/reference/shapes.md), [morph](skills/nsh-motion/reference/morph.md)) |
 | Charts, maps and diagrams | animated charts, a world map and globe, flow, org, Sankey and Gantt diagrams ([charts](skills/nsh-motion/reference/charts.md), [geo](skills/nsh-motion/reference/geo.md)) |
 | 3D, Lottie and maths | lit 3D scenes with glTF models and extruded text, Lottie files, TeX formulas ([three](skills/nsh-motion/reference/three.md), [lottie](skills/nsh-motion/reference/lottie.md), [tex](skills/nsh-motion/reference/tex.md)) |
-| Effects and transitions | filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/nsh-motion/reference/effects.md), [transitions](skills/nsh-motion/reference/transitions.md)) |
+| Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/nsh-motion/reference/effects.md), [transitions](skills/nsh-motion/reference/transitions.md)) |
 | Media | video clips with speed, reverse and loop, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/nsh-motion/reference/video.md), [audio](skills/nsh-motion/reference/audio.md), [fonts](skills/nsh-motion/reference/fonts.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/nsh-motion/reference/output.md)) |
-| Workflow | 20 templates, a browser studio with a timeline and a props form, one video per data row, layout checks, visual diffs, an MCP server ([studio](skills/nsh-motion/reference/studio.md), [data](skills/nsh-motion/reference/data.md), [review](skills/nsh-motion/reference/review.md)) |
+| Workflow | 20 templates, a browser studio with a timeline, checkpointed seek and a props form, one video per data row, layout checks, visual diffs, a 9-tool MCP server ([studio](skills/nsh-motion/reference/studio.md), [data](skills/nsh-motion/reference/data.md), [review](skills/nsh-motion/reference/review.md)) |
 
 ## Speed
 
@@ -42,6 +42,7 @@ Each area has a page in [skills/nsh-motion/reference](skills/nsh-motion/referenc
 
 The same two scenes were written for each tool; a different scene or machine gives a different ratio. A 3D scene with
 shadows renders at about 50 fps. The painter count never changes a frame: CI compares the hashes of 1 and 4 painters.
+To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`, `4k`) with `--concurrency 1` vs default scaling and frame-hash verification, see [bench/README.md](bench/README.md) (`python3 bench/run.py`) or `nsh-motion bench`.
 
 ## Install
 
@@ -107,25 +108,31 @@ The starting compositions, as `nsh-motion init --list` prints them:
 
 | flag | default | meaning |
 |---|---|---|
-| `-o, --out` | required | Output file; `.mp4`, `.mov`, `.webm` or `.gif` picks the container. |
+| `-o, --out` | required | Output file; `.mp4`, `.mov`, `.mkv`, `.webm`, `.gif`, `.webp` or `.apng` for video, or `.wav`, `.mp3` or `.m4a` for sound alone. |
 | `--composition ID` | first | Which `<Composition>` to render. |
-| `--codec` | `h264` (`gif` for a `.gif`) | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores`, `prores4444`, `vp9`, `gif`. |
-| `--crf N` | codec default | Quality for x264/x265/VP9. VideoToolbox ignores it (see Limits). |
+| `--codec` | `h264` (`gif`/`webp`/`apng` from extension) | `h264`, `hevc`, `hevc-alpha` (macOS, keeps transparency: `.mov` with either encoder, `.mp4` with ffmpeg only), `prores-proxy`, `prores-lt`, `prores-422`, `prores`, `prores4444`, `vp9`, `av1`, `webp`, `apng`, `gif`. |
+| `--crf N` | codec default | Quality for x264, x265, VP9 and AV1. VideoToolbox ignores it (see Limits). |
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). `auto` takes x264 for H.264 on 8 or more cores, where it is faster, and VideoToolbox for HEVC and on smaller Macs. The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
-| `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes, and HEVC with alpha to `.mov`; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9). |
+| `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes 422 HQ and 4444, and HEVC with alpha to `.mov`; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9); `null` (hidden) drains frames without invoking an encoder to benchmark render throughput. |
 | `--frames SPAN` | whole | Render only these frames, both ends included: `A-B` (frames), `1.5s..4s` (seconds), `10%..50%` (percent), `90..` (to the end) or `..end` (from the start). See `skills/nsh-motion/reference/timing.md`. |
 | `--timeout SECONDS` | `30` | How long a `delayRender` may hold a frame, and a `calculateMetadata` may take to resolve, before the render fails. |
 | `--concurrency N` | `min(8, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
+| `--size SPEC` | - | Output size `720p`, `1080p`, `4k` or `WxH` keeping proportions; conflicts with `--scale`. |
+| `--draft` | off | Half size (rounded to even pixels for 4:2:0) and fastest software encoder settings. |
 | `--fps N` | composition's | Overrides the composition's fps. The number of frames stays, so the video gets shorter or longer, and `useVideoConfig().fps` is N. |
 | `--props JSON` | - | A JSON object merged over the composition's `defaultProps`, or `@file.json` to read it from a file. |
 | `--frame-hashes PATH` | - | Write a blake3 hash of every frame's RGBA, for determinism checks. |
+| `--timings PATH` | - | Write JSON stage timings (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`, `total_ms`) and frame/cache counts to `PATH`. |
+| `--cache [DIR]` | `.nsh-motion/cache/segments` | Reuse and store blake3-keyed encoded segments across `--segments` renders in `DIR`. |
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
+| `--segments N\|auto` | off | Encode N segments concurrently via ffmpeg and join with stream copy (software H.264, HEVC, VP9, AV1). |
+| `--preset`, `--tune`, `--gop`, `--max-rate`, `--pixel-format`, `--audio-bitrate`, `--loop-count`, `--muted`, `--system-fonts` | codec defaults / off | Fine-grained encoder tuning, pixel formats, looping, muted video and installed fallback fonts. See `skills/nsh-motion/reference/output.md`. |
 | `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview` and `batch`. See `skills/nsh-motion/reference/fonts.md`. |
 | `--allow-private-network` | off | Lets remote sources reach private, loopback and link-local addresses. Needs `--allow-network`. |
-| `--quiet` | - | No progress line. |
+| `--quiet`, `--json` | off | Suppress progress output, or print one NDJSON status/result object per line to stdout. |
 
 The final line is always a summary: frames, painted/held counts, wall time and output fps.
 
@@ -141,17 +148,32 @@ A Ctrl-C that arrives after the render has handed its last frame to ffmpeg does 
 finishes and is kept, unless ffmpeg stalls while finishing. A process killed with SIGKILL can leave an
 `out.partial-<pid>.mp4` behind; that file is safe to delete.
 
-### `nsh-motion still <entry> -o out.png|out.jpg [--frame N] [--scale F]`
+### `nsh-motion still <entry> -o out.png|out.jpg|out.webp [--frame N] [--scale F]`
 
-Renders one composition frame: a lossless PNG (alpha kept), or a JPEG for a `.jpg` or `.jpeg` output; other extensions are refused. `--quality 1–100`
-(default 90) sets the JPEG quality and is ignored for PNG. `--motion-blur` and `--shutter` work as they do for `render`,
-and so do `--composition`, `--props`, `--fps`, `--timeout` and `--system-fonts`.
+Renders one composition frame: a lossless PNG (alpha kept), a JPEG for `.jpg`/`.jpeg`, or a WebP for `.webp` (other extensions are refused). `--quality 1–100`
+(default 90) sets JPEG and WebP quality and is ignored for PNG. `--crop x,y,w,h`, `--size`, `--draft`, `--motion-blur`, `--shutter`,
+`--composition`, `--props`, `--fps`, `--timeout`, `--system-fonts` and `--json` work as expected.
 
 ### `nsh-motion frames <entry> -o <dir> [--frames SPAN] [--scale F]`
 
-Renders a PNG sequence (`frame-00000.png`, zero-padded, named by composition frame). `--format jpeg --quality N`
-writes `frame-00000.jpg` instead, composited over black. `--frames` takes the forms `render` does, and `--timeout` works as it does
-there. `--motion-blur` and `--shutter` work as they do for `render`, and so do `--composition`, `--props`, `--fps` and `--system-fonts`.
+Renders a frame sequence (`frame-00000.png` by default, zero-padded, named by composition frame). `--image-format jpeg|webp` (alias `--format`) `--quality N`
+writes JPEG (composited over black) or WebP instead; `--every N` samples every Nth frame and `--frame-pattern` customizes file names (`shot-%04d.png`). `--frames`, `--timeout`, `--size`, `--draft`, `--motion-blur`, `--shutter`, `--composition`, `--props`, `--fps`, `--system-fonts` and `--json` are supported.
+
+### `nsh-motion strip <entry> -o sheet.png [--every SPAN | --count N] [--cols N] [--scale F] [--onion]`
+
+Writes a PNG contact sheet labelled with each frame number and timestamp (up to 256 frames, 1–16 columns, default `--count 12 --cols 4 --scale 0.25`). `--onion` (`review::strip_with` and MCP `strip` `onion: true`) composites up to 3 prior sampled frames at decaying alpha onto each tile to show motion across frames.
+
+### `nsh-motion check <entry> [--scale F] [--json]`
+
+Renders at reduced scale (default `0.25`) and flags clipped or tiny text, low contrast, blank or frozen spans, single-frame pops, missing glyphs and audio timing issues (`MOTION_E*` / `MOTION_W*`). Exits 1 when any error is found.
+
+### `nsh-motion diff <a> <b> [--threshold F] [-o diff.png]`
+
+Compares two video files, two directories of numbered PNG frames, or two single `.png` stills frame by frame. Exits 1 when any frame drops below `--threshold` (default `0.98`) or has no pair, and writes `A | B | difference` to `diff.png` when differing frames exist.
+
+### `nsh-motion bench <entry> [--concurrency 1,2,4,8] [--scale F]`
+
+Renders a composition across multiple painter counts after one warm-up run and reports elapsed time, output fps, painted frames and held frames. For the cross-scene benchmark harness (`simple`, `kinetic`, `hold`, `blur16`, `4k`), run `python3 bench/run.py` ([bench/README.md](bench/README.md)).
 
 ### `nsh-motion compositions <entry> [--json]`
 
@@ -172,7 +194,7 @@ painter count, the speech engines and the transcribers. A failed check exits 1; 
 
 ### `nsh-motion voice SCRIPT -o voice.wav`
 
-Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV and the timings JSON that `<Narration>` reads. Options: `--voice NAME`, `--rate WPM`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"` (run without a shell) and `--timings voice.json`. Each scene uses the platform's tool (`say` on macOS, `espeak-ng`, PowerShell on Windows) and is cached in `.nsh/voice-cache`. The word times are estimates. The skill page `reference/voice.md` has the details.
+Synthesises a `.txt`, `.md` or `.json` script into one 48 kHz mono 16-bit WAV and the timings JSON that `<Narration>` reads. Options: `--voice NAME`, `--rate WPM`, `--engine auto|say|espeak|piper|powershell|command`, `--command "tool {text} {out}"` (run without a shell) and `--timings voice.json`. Each scene uses the platform's tool (`say` on macOS, `espeak-ng`, PowerShell on Windows) and is cached in `.nsh-motion/voice-cache`. The word times are estimates. The skill page `reference/voice.md` has the details.
 
 ### `nsh-motion voices`
 
@@ -182,23 +204,31 @@ Lists the voices of each speech engine found on this machine.
 
 Writes word-timed captions from an audio file with whisper.cpp (`whisper-cli`, with `--model PATH` to a ggml model), openai `whisper`, or `--command "tool {audio} {out}"`, which writes whisper-style JSON to `{out}`. `.json` keeps the words; `.srt` and `.vtt` write cues.
 
-### `nsh-motion fonts list [dir]` and `nsh-motion fonts add <family>`
+### `nsh-motion fonts list [dir] [--json]` and `nsh-motion fonts add <family> [--json]`
 
-`fonts list` prints each font file's family and path in `fonts/` (or `dir`). `fonts add <family> [--weights 400,700] [--italic] [--dir fonts]` downloads a Google Font's TrueType files into `fonts/` and prints the page that shows its licence; `--italic` also downloads the italic faces. See `skills/nsh-motion/reference/fonts.md`.
+`fonts list` prints each font file's family and path in `fonts/` (or `dir`). `fonts add <family> [--weights 400,700] [--italic] [--dir fonts]` downloads a Google Font's TrueType files into `fonts/` and prints the page that shows its licence; `--italic` also downloads the italic faces. Both accept `--json` (`dir`/`fonts` for `list`, `family`/`dir`/`files`/`licence` for `add`). See `skills/nsh-motion/reference/fonts.md`.
 
-### `nsh-motion cache info` and `nsh-motion cache clear`
+### `nsh-motion cache info [--json]` and `nsh-motion cache clear [--json]`
 
-The content cache holds the downloaded remote files, in `.nsh-motion/cache/media` (or the folder `NSH_MOTION_CACHE` names). `info` prints its folder, file count and size; `clear` deletes the downloaded files.
+The content cache holds the downloaded remote files, in `.nsh-motion/cache/media` (or the folder `NSH_MOTION_CACHE` names); `--cache` on `render` stores encoded video segments separately under `.nsh-motion/cache/segments`. `info` prints the media cache folder, file count and size; `clear` deletes the downloaded media files. Both accept `--json`.
 
 ### `nsh-motion mcp`
 
-Serves the `compositions`, `still`, `render` and `skill` tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent.
-Paths must stay inside the working directory. Each tool takes the arguments of its command as JSON, with `props` as an object; an unknown argument is refused.
+Serves nine tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 
-`--json` on `render`, `still`, `frames`, `compositions`, `inspect`, `batch` and `doctor` prints one JSON object per line on
+- `compositions`, `still`, `render`, `skill`
+- `strip` (contact sheet PNG, with optional `onion: true` for prior-frame onion-skin trails)
+- `check` (layout, contrast, blank/frozen spans, pops, glyphs and audio diagnostics)
+- `diff` (compares two `.png` stills, PNG directories, or videos)
+- `inspect` (returns composition metadata, studio `tracks`, `texts`, `displayListHash`, `itemCount`, and the nested display-list tree at a frame)
+- `doctor` (checks ffmpeg, encoders, fonts, GPU, painters, speech and transcription)
+
+Paths must stay inside the working directory. Unknown arguments are refused (`additionalProperties: false`).
+
+`--json` on `render`, `still`, `frames`, `compositions`, `inspect`, `batch`, `check`, `doctor`, `fonts list|add` and `cache info|clear` prints one JSON object per line on
 stdout; a failure prints an `error` line with its `code`. Other messages go to stderr.
 
-### `nsh-motion skill [-o SKILL.md] [--force]`
+### `nsh-motion skill [AREA] [-o SKILL.md] [--force]`
 
 Prints the guide that teaches an AI coding agent to make videos, or writes it to a file, such as
 `.claude/skills/nsh-motion/SKILL.md` in your project.
@@ -221,7 +251,8 @@ Opens the composition in a native window that plays it live, through `nsh run`. 
   its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
   time (or is created). The preview writes a `.gitignore` into `.nsh-motion/`, so git ignores that directory; `init` also
   lists it in the project's `.gitignore`.
-- Audio is not played in the preview. The stage is at most 960×540 points, so the window is at most 992×800.
+- Audible composition tracks are pre-mixed into `.nsh-motion/audio/preview-<hash>-<idx>.wav` (via ffmpeg when installed, or the built-in 48 kHz WAV mixer) and played in sync through NSH's `AudioPlayer`, with a Sound/Muted button and volume slider in the transport (0.5x–2x playback rates; outside that range audio pauses). Host-side `PreviewAudioPlayer` also supports `afplay` and `ffplay`.
+- The stage is at most 960×540 points, so the window is at most 992×800.
 
 `nsh-motion preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform (`nsh run
 --target`) instead of a window on this desktop; without `--target` nothing changes. `--window-size` goes to the desktop
@@ -251,9 +282,11 @@ above can differ slightly. It needs no `nsh` binary.
   scale picker (25, 50, 100 %). The keys are the window's.
 - Frames are JPEG (quality 85), or PNG for a composition with a translucent background. `?format=png` asks for PNG.
 - The server accepts only the Host names `127.0.0.1` and `localhost` on its port, and sends no CORS headers.
-- The engine steps forward only. Scrubbing back in a long composition restarts it from frame 0 and steps through every
-  frame before the one asked for: a 10-minute composition at 30 fps takes 18,000 steps. While the page is idle the server
-  prefetches the 30 frames after the last one.
+- The stage keeps a pool of up to 8 engine checkpoints (built incrementally while idle for compositions longer than
+  32 frames) and an in-memory cache of recently stepped display lists (64 MiB / 512 entries, capturing a 16-frame
+  lookbehind window on backward seeks), so scrubbing backwards seeks from the nearest checkpoint or repaints the cached
+  display list directly rather than restarting from frame 0, while remaining bit-identical to forward playback. While the
+  page is idle, the server prefetches the 30 frames after the last one.
 - One tab at a time is meant. Two pages on one composition take turns: each one's newest request supersedes the
   other's, so both can see frames answered with 503 for as long as both are open.
 - Audio is mixed once per version by ffmpeg and played by the page at 1x; other speeds are muted.
@@ -476,12 +509,16 @@ counter (`n += 1` per frame) is not frame-pure and will differ when a render sta
 ## How it works
 
 ```
-engine (one LocalEngine, manual clock) → nsh-scene display list → N painter threads (Skia CPU)
-     → frame pump (reorder, repeat held frames) → nsh-media OrderedWriter → ffmpeg
+engine (one LocalEngine, manual clock) → nsh-scene display list → N painter threads (Skia CPU, SIMD NV12)
+     → frame pump (reorder, repeat held frames) → nsh-media OrderedWriter → ffmpeg / native encoder
 ```
 
 A frame is painted on whichever painter is free and written by index, so the worker count cannot
-reorder or alter pixels. A static stretch of frames is painted once and repeated by the writer.
+reorder or alter pixels. Silent compositions (whose tree-shaken bundle retains no `"nsh-motion:audio"` emission) skip
+the audio pre-pass. Painters output BT.709 NV12 directly (NEON on aarch64, runtime-dispatched AVX2 on x86_64) for
+opaque 4:2:0 video, Apple native encoding uses NEON RGBA-to-BGRA conversion into `CVPixelBuffer`s, painters snapshot
+unchanged balanced item prefixes in `nsh-render` (`PrefixSnapshot`), reuse decoded images and tight layer bounds, and
+repeat held stretches via the writer; `--segments` with `--cache` reuses blake3-keyed encoded segments on disk.
 [docs/architecture.md](docs/architecture.md) has the crate roles, threads and bounded channels.
 
 ## Workspace
@@ -489,9 +526,10 @@ reorder or alter pixels. A static stretch of frames is painted once and repeated
 | crate | role |
 |---|---|
 | `crates/nsh-scene` | Retained view tree, display list, animation evaluation, stable hash |
-| `crates/nsh-render` | Skia text engine and painter; wgpu for shader programs |
-| `crates/nsh-media` | PNG stills, ffmpeg encoder, native encoders (AVFoundation, Media Foundation, GStreamer), audio mixer, ordered writer, ffprobe |
-| `crates/nsh-motion` | TSX bundling, frame driver, render pipeline, CLI |
+| `crates/nsh-render` | Skia text engine and painter (tight layer bounds, static-prefix snapshot cache, shared image store); wgpu for shader programs |
+| `crates/nsh-motion-3d` | CPU PBR 3D rasterizer, shadow map, glTF model and PNG/JPEG/WebP texture loader, extruded `skrifa` Text3D |
+| `crates/nsh-media` | PNG/JPEG/WebP stills, SIMD NV12 and Apple NEON BGRA conversion, ffmpeg and native encoders, audio mixer, ordered writer, ffprobe |
+| `crates/nsh-motion` | TSX bundling, `<Layer>`, frame driver, render pipeline, review/studio/MCP, CLI |
 
 ## Development
 
@@ -544,10 +582,13 @@ includes the same three features, so CI downloads Skia instead of building it.
 - `<Video>` converts HDR and full-range sources to 8-bit sRGB with ffmpeg's default conversion, with no tone mapping.
 - `<Video>` needs ffmpeg 5.1 or newer (it passes `-fps_mode`). Each clip is probed once for the times of its frames. A
   clip whose packets carry no times is timed by decoding it once, which takes as long as a decode of the clip.
-- The preview window and `<Player>` play no audio: `<Audio>` renders nothing there. `<Player>` runs inside an NSH app
-  (`nsh run`), and a render never imports it.
-- Video renders make a cheap engine-only pre-pass over the whole duration to collect `<Audio>`
-  clips, because ffmpeg's inputs must be known before it starts.
+- `<Player>` runs inside an NSH app (`nsh run`) and is never imported by a render; `<Audio>` renders no view of its own,
+  while `<Player>` plays audio from `audioSrc` or the preview's pre-mixed `.nsh-motion/audio/*.wav` track (supporting
+  0.5x–2x rates; outside that range audio pauses). In the preview window `<Video>` frames still step and seek on NSH's
+  `Video` component while audible clips play from the mixed preview track.
+- Video renders with audio (when `--muted` is off and the tree-shaken bundle retains audio emission) make a cheap
+  engine-only pre-pass over the whole duration to collect `<Audio>` and `<Video>` sound clips before ffmpeg or the native
+  encoder starts; silent compositions skip that pre-pass.
 - Views inside `<Text>` sit on the baseline, with their bottom edge on it. `verticalAlign` and a view's own baseline are
   not applied: the display list does not hash them, so they cannot move the text. Not painted (nsh-scene counts them):
   glass and native backdrop materials, and `borderCurve: "continuous"` on borders, box shadows

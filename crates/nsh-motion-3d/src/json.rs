@@ -1,14 +1,17 @@
 use std::sync::Arc;
 
+use base64::Engine as _;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 use crate::extrude;
 use crate::geometry;
+use crate::gltf_model;
 use crate::scene::{
     Camera, Environment, Light, LightKind, Material, Mesh, Object, Scene, Texture, check_transform, srgb_color,
 };
+use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
 pub struct ModelPart {
     pub mesh: Arc<Mesh>,
@@ -19,6 +22,9 @@ pub struct ModelPart {
 pub trait Assets {
     fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>>;
     fn texture(&mut self, src: &str) -> Result<Arc<Texture>>;
+    fn font(&mut self, src: &str) -> Result<Vec<u8>> {
+        std::fs::read(src).map_err(|error| Error::new(format!("reading font {src}: {error}")))
+    }
 }
 
 pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
@@ -119,6 +125,17 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets) -> Result<Vec
             let color = color4(fields.get("color"), "line color").map_err(fail)?;
             Ok(vec![Object::Line { points, width, color, matrix }])
         }
+        "text" => {
+            let content = text(fields.get("text"), "text").map_err(fail)?;
+            let options = text_options(fields, assets).map_err(fail)?;
+            let contours = text3d::text_contours(content, &options.0, &options.1).map_err(fail)?;
+            if contours.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mesh = extrude::extrusion(&contours, options.0.depth).map_err(fail)?;
+            let material = material(fields.get("material"), assets).map_err(fail)?;
+            Ok(vec![Object::Mesh { mesh: Arc::new(mesh), matrix, material }])
+        }
         other => Err(fail(Error::new(format!("unknown object kind \"{other}\" at object {index}")))),
     }
 }
@@ -206,9 +223,74 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
     material.flat_shading = flag(fields.get("flatShading"), "material flatShading", false)?;
     material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", false)?;
     if let Some(src) = fields.get("map").and_then(Value::as_str) {
-        material.texture = Some(assets.texture(src)?);
+        let texture = if src.starts_with("data:") {
+            let bytes = gltf_model::decode_data_uri(src)?;
+            Arc::new(Texture::from_encoded(&bytes)?)
+        } else {
+            assets.texture(src)?
+        };
+        material.texture = Some(texture);
     }
     Ok(material)
+}
+
+fn text_options(fields: &Map<String, Value>, assets: &mut dyn Assets) -> Result<(Text3DOptions, FontBook)> {
+    let mut book = FontBook::new();
+    let mut registered_family = None;
+    if let Some(value) = fields.get("fontPath").or_else(|| fields.get("fontSrc")).filter(|v| !v.is_null()) {
+        let src = text(Some(value), "text fontPath")?;
+        let bytes = assets.font(src)?;
+        registered_family = Some(book.register_bytes(bytes)?);
+    }
+    if let Some(value) = fields.get("fontData").filter(|v| !v.is_null()) {
+        let encoded = text(Some(value), "text fontData")?;
+        let bytes = if encoded.starts_with("data:") {
+            gltf_model::decode_data_uri(encoded)?
+        } else {
+            let compact: String = encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            base64::engine::general_purpose::STANDARD
+                .decode(compact.as_bytes())
+                .map_err(|error| Error::new(format!("text fontData has invalid base64: {error}")))?
+        };
+        registered_family = Some(book.register_bytes(bytes)?);
+    }
+
+    let defaults = Text3DOptions::default();
+    let size = match fields.get("size") {
+        None | Some(Value::Null) => defaults.size,
+        Some(value) => positive(Some(value), "text size")?,
+    };
+    let depth = match fields.get("depth") {
+        None | Some(Value::Null) => defaults.depth,
+        Some(value) => positive(Some(value), "text depth")?,
+    };
+    let line_height = match fields.get("lineHeight") {
+        None | Some(Value::Null) => defaults.line_height,
+        Some(value) => positive(Some(value), "text lineHeight")?,
+    };
+    let align = match fields.get("align") {
+        None | Some(Value::Null) => defaults.align,
+        Some(value) => match text(Some(value), "text align")? {
+            "left" => TextAlign::Left,
+            "center" => TextAlign::Center,
+            "right" => TextAlign::Right,
+            other => return Err(Error::new(format!("text align must be left, center or right, not \"{other}\""))),
+        },
+    };
+    let font_weight = match fields.get("fontWeight") {
+        None | Some(Value::Null) => defaults.font_weight,
+        Some(value) => match value.as_u64().and_then(|w| u16::try_from(w).ok()) {
+            Some(weight @ 1..=1000) => weight,
+            _ => return Err(Error::new(format!("text fontWeight must be from 1 to 1000, not {value}"))),
+        },
+    };
+    let font_family = match fields.get("fontFamily").or_else(|| fields.get("font")) {
+        None | Some(Value::Null) => registered_family.unwrap_or(defaults.font_family),
+        Some(value) => text(Some(value), "text fontFamily")?.to_owned(),
+    };
+
+    let options = Text3DOptions { size, depth, line_height, align, font_family, font_weight };
+    Ok((options, book))
 }
 
 fn background(value: Option<&Value>) -> Result<Option<Vec4>> {
@@ -360,4 +442,72 @@ fn object<'a>(value: &'a Value, what: &str) -> Result<&'a Map<String, Value>> {
 
 fn field<'a>(fields: &'a Map<String, Value>, key: &str, what: &str) -> Result<&'a Value> {
     fields.get(key).ok_or_else(|| Error::new(format!("{what} needs {key}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::render;
+
+    struct StubAssets;
+
+    impl Assets for StubAssets {
+        fn model(&mut self, src: &str) -> Result<Arc<Vec<ModelPart>>> {
+            Err(Error::new(format!("no model {src}")))
+        }
+
+        fn texture(&mut self, src: &str) -> Result<Arc<Texture>> {
+            Err(Error::new(format!("no texture {src}")))
+        }
+    }
+
+    const CUSTOM_FONT: &[u8] = include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf");
+    const IDENTITY_M: &str = "[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]";
+    const SCENE_HEAD: &str = r#""camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","lights":[{"type":"ambient","color":[1,1,1],"intensity":1,"position":[0,0,0],"target":[0,0,0]}],"antialias":1"#;
+
+    #[test]
+    fn material_map_decodes_jpeg_and_webp_data_uris() -> Result<()> {
+        let mut jpeg_bytes = Vec::new();
+        let rgb = image::RgbImage::from_raw(1, 1, vec![0, 255, 0]).expect("rgb");
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+            .expect("jpeg");
+        let jpeg_uri =
+            format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes));
+
+        let mut webp_bytes = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp_bytes)
+            .encode(&[0, 0, 255, 255], 1, 1, image_webp::ColorType::Rgba8)
+            .expect("webp");
+        let webp_uri =
+            format!("data:image/webp;base64,{}", base64::engine::general_purpose::STANDARD.encode(&webp_bytes));
+
+        for (uri, channel) in [(jpeg_uri, 1usize), (webp_uri, 2usize)] {
+            let json = format!(
+                r#"{{{SCENE_HEAD},"objects":[{{"kind":"mesh","component":"Mesh","geometry":"box","args":[1,1,1],"matrix":{IDENTITY_M},"material":{{"map":"{uri}"}}}}]}}"#
+            );
+            let scene = parse_scene(&json, &mut StubAssets)?;
+            let img = render::render(&scene, 32, 32, 1)?;
+            let center_off = (16 * 32 + 16) * 4;
+            let px = &img.rgba[center_off..center_off + 4];
+            assert!(px[channel] > 180 && px[3] == 255, "dominant channel {channel}: {px:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_text_object_renders_multiline_with_font_data() -> Result<()> {
+        let font_b64 = base64::engine::general_purpose::STANDARD.encode(CUSTOM_FONT);
+        let json = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"text","component":"Text3D","text":"Hello\nmotion","size":0.8,"depth":0.2,"lineHeight":1.3,"align":"center","fontData":"{font_b64}","matrix":{IDENTITY_M},"material":{{"color":[1,0.1,0.1]}}}}]}}"#
+        );
+        let scene = parse_scene(&json, &mut StubAssets)?;
+        let img = render::render(&scene, 96, 96, 1)?;
+        let top_row_hit = (0..46u32).any(|y| (0..96u32).any(|x| img.rgba[((y * 96 + x) * 4 + 3) as usize] > 0));
+        let bot_row_hit = (48..96u32).any(|y| (0..96u32).any(|x| img.rgba[((y * 96 + x) * 4 + 3) as usize] > 0));
+        assert!(top_row_hit && bot_row_hit, "multiline JSON Text3D renders upper and lower rows");
+        Ok(())
+    }
 }

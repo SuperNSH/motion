@@ -299,15 +299,14 @@ fn read_back(device: &Device, texture: &wgpu::Texture, width: u32, height: u32) 
         },
         wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
     );
-    device.queue.submit([encoder.finish()]);
+    let submission = device.queue.submit([encoder.finish()]);
     let (sender, receiver) = mpsc::channel();
     buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
         let _ = sender.send(result);
     });
-    // As the shader frames are: the wait ends when the GPU has finished the frame, or the device is lost.
     device
         .device
-        .poll(wgpu::PollType::wait_indefinitely())
+        .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
         .map_err(|e| format!("waiting for the GPU view's frame: {e}"))?;
     receiver
         .recv()

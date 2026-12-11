@@ -392,6 +392,8 @@ fn a_cancel_fails_the_reads_still_pending() {
     let mut decoders = Decoders::new(killer.clone(), 6);
     decoders.frame(&source, 0).expect("the first frame");
     killer.kill_all();
+    assert!(decoders.frame(&source, 0).is_err(), "a cached frame fails after the cancel");
+    assert!(decoders.frame(&source, 1).is_err(), "a prefetched frame fails after the cancel");
     assert!(decoders.frame(&source, 20).is_err(), "a read after the cancel fails");
     drop(decoders);
     assert_eq!(killer.running(), 0, "no decoder outlives the cancel");

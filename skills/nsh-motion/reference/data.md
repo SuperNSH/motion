@@ -106,8 +106,9 @@ not probed; on Linux the GStreamer plugins are not probed.
 ## MCP
 
 `nsh-motion mcp` serves JSON-RPC 2.0 on stdin and stdout, one message per line. It answers `initialize`, `ping`,
-`tools/list` and `tools/call`. The tools are `compositions`, `still`, `render` and `skill`; `skill` takes an
-optional `area` such as `data`. Paths are resolved from the working directory and must stay inside it, so `../x.png`
+`tools/list` and `tools/call`. The tools are `compositions`, `still`, `render`, `strip` (with optional `onion`),
+`check`, `diff`, `inspect` (layout, scene tree, texts and tracks at a frame), `doctor` and `skill` (`skill` takes an
+optional `area` such as `data`). Paths are resolved from the working directory and must stay inside it, so `../x.png`
 is refused. A notification gets no reply. A failed tool returns `isError: true` with the message.
 
 ## Limits

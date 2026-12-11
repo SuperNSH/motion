@@ -40,7 +40,7 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 | `<Loop>` | `durationInFrames: number`, `times?: number`, `children` | Plays its children `times` passes (unset: for the whole enclosing range). Each pass has a local frame from 0 that wraps at `durationInFrames`; `useCurrentFrame()` and `useAnimatedFrame()` wrap with it. `durationInFrames` and `times` (when set) are positive integers. `<Audio>` and `<Video>` sound inside a loop posts one clip per pass, at most 1000 passes. |
 | `<Freeze>` | `frame: number`, `children` | Its children see `frame` (in the enclosing frame's terms) at every frame; `frame` is read from the prop on each use, so `frame={Math.min(frame(), 3)}` follows the frame. It does not change when they mount: wrap it in a `<Sequence>` to limit the range. A `frame` below 0 or not finite throws. |
 | `<Audio>` | `src: string`, `from?: number`, `trimStart?: number`, `trimEnd?: number`, `volume?: number \| (frame: number) => number`, `fadeIn?: number`, `fadeOut?: number`, `pan?: number`, `playbackRate?: number`, `pitch?: number`, `lowpass?: number`, `highpass?: number`, `loop?: boolean` | Registers one clip for the encoder and renders nothing. `from` is a composition frame shifted by enclosing sequences, and inside a `trimBefore` sequence the clip starts `trimBefore` frames into its source (a sequence `playbackRate` retimes the clip: its sound plays at `playbackRate` times the sequence rate, which must be 0.5 to 2); `trimStart`/`trimEnd` are seconds in the source; `volume` is `0..4`, or a function of the clip's own frame (0 where it starts) for a fade, such as `volume={(frame) => interpolate(frame, [0, 30], [0, 1])}`; it is read once, kept as at most 64 points and joined by straight lines. `loop` repeats the clip, or its trim, until its sequence or the composition ends. `src` is a path relative to the app directory (the entry's nearest `nsh.json` directory), an `asset:/…` URI, or an imported asset. `trimStart`/`trimEnd` must be finite and not negative, `trimEnd` after `trimStart`, and `volume` finite in `0..4`; a clip that fails is an `ERR_MOTION_COMPOSITION` error at registration. The sound options (`fadeIn`/`fadeOut` in frames, `pan` in -1 to 1, `playbackRate` in 0.5 to 2, `pitch` in semitones, `lowpass`/`highpass` in Hz) are described in the audio reference. |
-| `<Video>` | `src: VideoSource`, `style?: ViewStyle`, `trimStart?`, `trimEnd?`, `playbackRate?: number \| (frame: number) => number`, `volume?: number \| (frame: number) => number`, `fadeIn?`, `fadeOut?`, `pan?`, `pitch?`, `lowpass?`, `highpass?`, `muted?`, `loop?`, `reverse?`, `freezeAt?: number`, `resizeMode?` | Shows the clip's frame at the composition's time: `trimStart` plus the clip's elapsed time, which `playbackRate` (a number or a function of the frame, integrated in whole frames) sets. `loop` repeats the span, `reverse` plays it backwards, `freezeAt` holds the picture from a frame on. The picture is the last frame of the clip that has started by that time, on the file's own timeline. Sound is posted as `<Audio>`'s is (with its sound options) unless `muted`, `reverse` or `freezeAt` is set; without `loop` it plays once, with `loop` once per pass, and inside a `<Loop>` once per loop pass. A constant `playbackRate` times the rate of the enclosing `<Sequence>`s retimes the sound (the product 0.5 to 2, pitch kept, needs ffmpeg; another product throws unless `muted`); a `playbackRate` function needs `muted`. Inside a `trimBefore` sequence the sound starts `trimBefore / fps × playbackRate` seconds further into the clip, and a sound that starts before the composition's first frame throws. `src` is an imported video (`import clip from "./clip.mp4"`, which takes `.mp4`, `.mov`, `.m4v` or `.webm`), a path string, or an `asset:/…` URI. `<Freeze>` holds the picture only; the sound keeps the clip's timing. Without a `style` size the picture fills its parent's box. In the preview window the frame is NSH's `Video`, paused and seeked to that time, with no sound. Rules and limits: `skills/nsh-motion/reference/video.md`. |
+| `<Video>` | `src: VideoSource`, `style?: ViewStyle`, `trimStart?`, `trimEnd?`, `playbackRate?: number \| (frame: number) => number`, `volume?: number \| (frame: number) => number`, `fadeIn?`, `fadeOut?`, `pan?`, `pitch?`, `lowpass?`, `highpass?`, `muted?`, `loop?`, `reverse?`, `freezeAt?: number`, `resizeMode?` | Shows the clip's frame at the composition's time: `trimStart` plus the clip's elapsed time, which `playbackRate` (a number or a function of the frame, integrated in whole frames) sets. `loop` repeats the span, `reverse` plays it backwards, `freezeAt` holds the picture from a frame on. The picture is the last frame of the clip that has started by that time, on the file's own timeline. Sound is posted as `<Audio>`'s is (with its sound options) unless `muted`, `reverse` or `freezeAt` is set; without `loop` it plays once, with `loop` once per pass, and inside a `<Loop>` once per loop pass. A constant `playbackRate` times the rate of the enclosing `<Sequence>`s retimes the sound (the product 0.5 to 2, pitch kept, needs ffmpeg; another product throws unless `muted`); a `playbackRate` function needs `muted`. Inside a `trimBefore` sequence the sound starts `trimBefore / fps × playbackRate` seconds further into the clip, and a sound that starts before the composition's first frame throws. `src` is an imported video (`import clip from "./clip.mp4"`, which takes `.mp4`, `.mov`, `.m4v` or `.webm`), a path string, or an `asset:/…` URI. `<Freeze>` holds the picture only; the sound keeps the clip's timing. Without a `style` size the picture fills its parent's box. In the preview window the video frame is NSH's `Video`, paused and seeked to that time, while audible audio tracks are mixed per composition into the preview track. Rules and limits: `skills/nsh-motion/reference/video.md`. |
 | `<AnimatedImage>` | `src: VideoSource`, `style?: ViewStyle`, `trimStart?`, `trimEnd?`, `playbackRate?`, `loop?` (default `true`), `reverse?`, `freezeAt?`, `resizeMode?` | Plays an animated `.gif`, `.webp` or `.apng` file with each frame shown for its own delay. Muted. `src` is an imported `.gif` or `.webp` or a path string such as `"./anim.apng"`. Limits and the `useMediaInfo` accessor: `skills/nsh-motion/reference/video.md`. |
 | `useMediaInfo` | `(src: string) => () => MediaInfo \| null` | The file's length and streams (`duration`, `hasAudio`, `hasVideo`, `width`, `height`, `fps`), read once per file. Throws when the file cannot be read; `null` in the live preview. |
 | `<Img>` | `src: string`, `style?: ViewStyle` | NSH's `Image` with the same props; `src` may be an imported image asset. |
@@ -61,22 +61,29 @@ with its aspect ratio kept, with a scrub bar and transport controls below it. Ea
 | `inputProps?` | `P` | The component's props. |
 | `autoPlay?` | `boolean` | Starts playing when shown. Default `false`. |
 | `loop?` | `boolean` | Wraps at the end instead of stopping. Read when the player is made. |
+| `muted?` | `boolean` | Mutes audio playback (defaults to `globalThis.__nshMotionPreviewMuted ?? false`). Updates reactively when changed. |
+| `volume?` | `number` | Output volume in `0..1` (default `1`). Throws if non-finite or outside `0..1`. Updates reactively when changed. |
+| `audioSrc?` | `string` | Audio file or URI to play in sync; when unset, `<Player>` falls back to `globalThis.__nshMotionPreviewAudio[id]` prepared by `nsh-motion preview`. |
 | `controls?` | `boolean` | Shows the scrub bar and the transport. Default `true`. |
 | `initialFrame?` | `number` | The frame it starts at. |
 | `style?` | `ViewStyle` | The outer view. |
 | `onFrame?` | `(frame: number) => void` | Called with the frame as it changes, and with the starting frame. |
 | `inFrame?`, `outFrame?` | `number` | The range played: from `inFrame` to `outFrame`, both included. Read when the player is made. Each is a finite frame from 0, and `inFrame` must not be after `outFrame`; otherwise the player throws. |
-| `controller?` | `PlayerController` | A handle from `createPlayerController()`: `play()`, `pause()`, `toggle()`, `seekTo(frame)` (a finite frame), `currentFrame()`, `isPlaying()`, `setPlaybackRate(rate)` (a positive finite number). The reads are safe before the player attaches; the commands throw until then. |
+| `controller?` | `PlayerController` | A handle from `createPlayerController()`: `play()`, `pause()`, `toggle()`, `seekTo(frame)` (a finite frame), `currentFrame()`, `isPlaying()`, `setPlaybackRate(rate)` (a positive finite number), `setMuted(muted)`, `toggleMute()`, `isMuted()`, `setVolume(volume)`, `getVolume()`, `audioState()` (`AudioStatus`: `"none" \| "ready" \| "playing" \| "paused" \| "muted" \| "unavailable" \| "error"`). Reads are safe before attach; mutating commands throw until then. |
 | `clickToPlay?` | `boolean` | A click on the picture plays or pauses it. Default `false`. |
 | `spaceKey?` | `boolean` | Space plays or pauses this player. The last player that sets it owns the key. Default `false`. |
 | `onPlay?`, `onPause?`, `onEnded?` | `() => void` | Called when playback starts, pauses, or reaches the end without `loop`. |
+| `onMuteChange?` | `(muted: boolean) => void` | Called when mute state changes via the transport button or controller. |
+| `onVolumeChange?` | `(volume: number) => void` | Called when volume changes via the slider or controller. |
 
 `<Thumbnail component width height fps durationInFrames frame inputProps? style?>` shows one frame of a composition as a still, with no controls.
 
 Playback runs on `requestAnimationFrame` and computes the frame from the start time: the start frame plus the elapsed
 time times the frame rate and the rate, so a slow frame skips frames and does not slow the clock. Nothing runs while it
 is paused. Seeking backwards is exact only for code whose output is a function of the frame: a component's own timers and
-signals keep their state when the playhead moves back. `<Audio>` renders nothing in a player, so no sound plays there.
+signals keep their state when the playhead moves back. `<Audio>` itself renders no view, while `<Player>` plays `audioSrc`
+or the composition's pre-mixed preview WAV through NSH's `AudioPlayer` — syncing seeks within 0.18 s drift, supporting
+`0.5x..2x` playback rates (pausing audio outside that range), and exposing Sound/Muted and volume controls in the transport.
 
 In a preview (the window, or `--target web`) a composition's `Date` reads the playhead's frame time, as it does in a
 render; `performance.now()` and timers keep the wall clock, which the player plays on. `Math.random` is not the render's
@@ -208,7 +215,7 @@ Types are exported for every prop and option: `CompositionProps`, `StillProps`, 
 `FreezeProps`, `AudioProps`, `VideoProps`, `ImgProps`, `AbsoluteFillProps`, `SeriesItem`, `VideoConfig`, `FrameInfo`,
 `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, and
 `AnimatedNode` (the type of `useAnimatedFrame()`), `Transition`, `TransitionItem`, `TransitionDirection` and
-`TransitionStyle` (the transition types). `PlayerProps` is exported from `nsh-motion/player`.
+`TransitionStyle` (the transition types). `PlayerProps`, `PlayerController` and `AudioStatus` are exported from `nsh-motion/player`.
 
 ## Backgrounds and alpha
 
@@ -415,9 +422,16 @@ Behaviour:
 
 ## Effects
 
-`import { Effects, Fx, Glass, Reveal, ClipTo, Plasma, Confetti } from "nsh-motion"`: effects and generative layers, all a
+`import { Effects, Layer, Fx, Glass, Reveal, ClipTo, Plasma, Confetti } from "nsh-motion"`: compositing layers, effects and generative layers, all a
 pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
 
+- `<Layer clip? matte? filters? outline? blend? opacity? style?>children</Layer>` unifies clipping, masking, filtering, compositing and outer outlines (`inner -> clip -> matte -> filters -> outer`):
+  - `clip`: `{ kind: "inset", top?, right?, bottom?, left?, radius? }`, CSS `"inset(...)"` / `"none"`, `{ kind: "rect", ... }`, crisp `{ kind: "circle" | "ellipse", ... }` (CPU Skia), or feathered circle/ellipse, `PathData`, or SVG path (`{ kind: "path", d, fillRule?, feather?, box? }`, WGSL `ShaderEffect` up to 240 flattened segments).
+  - `matte`: CSS gradient string (CPU `maskImage`), or JSX element, image asset/path, `{ element | src | gradient, mode?, invert?, fit? }` (`mode`: `"alpha" | "luminance" | "luma"` via stacked WGSL `ShaderEffect`).
+  - `filters`: CSS filter string, filter object (`blur`, `brightness`, `contrast`, `saturate`, `grayscale`, `sepia`, `invert`, `opacity`, `hueRotate`, `dropShadow`), `Fx` builder `Effect`, or an array; pure CSS steps stay on CPU and WGSL steps delegate to `<Effects>`.
+  - `outline`: `{ color?, width?, offset?, style? }` drawn on the outer `<View>` outside `clip`, `matte` and `filters`.
+  - `blend`: CSS `mixBlendMode`; `opacity`: finite `number | AnimatedNode`.
+  - Keep structural modes (`clip` family, `matte` branch, CPU vs WGSL `filters`) fixed at mount while animating parameters. Types exported: `LayerProps`, `LayerClip`, `LayerClipLength`, `LayerMatte`, `LayerMatteMode`, `LayerMatteObject`, `LayerImageFit`, `LayerFilters`, `LayerFilter`, `LayerFilterObject`, `LayerDropShadow`, `LayerOutline`, `LayerOutlineStyle`, `LayerBlendMode`, `LayerPoint`.
 - `<Effects chain={[Fx.blur(4), Fx.tint({ color, amount })]} style?>` runs its children through the chain in order; `[]`
   draws them unchanged. `Fx` has 35 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
   steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
@@ -474,7 +488,9 @@ import "./fonts/Brand-Bold.ttf";
 
 ## 3D scenes
 
-`Scene3D`, `Mesh`, `Group3D`, `Light`, `Surface3D`, `Line3D`, `Text3D`, `projectToScreen`, `orbit`, `turntable` and `materials` draw a 3D scene per frame on the CPU, so a frame is the same bytes at any painter count on one machine (see the reference page for what differs across machines). Props are read when the scene paints, so an expression such as `frame()` animates. The exports, their props and the geometry arguments are in [three.md](../skills/nsh-motion/reference/three.md).
+`Scene3D`, `Mesh`, `Group3D`, `Light`, `Surface3D`, `Line3D`, `Text3D`, `projectToScreen`, `orbit`, `turntable` and `materials` draw a 3D scene per frame on the CPU via `nsh-motion-3d`, so a frame is the same bytes at any painter count on one machine (see the reference page for what differs across machines). Props are read when the scene paints, so an expression such as `frame()` animates. The exports, their props and the geometry arguments are in [three.md](../skills/nsh-motion/reference/three.md).
+
+`nsh-motion-3d` decodes glTF base-color textures from PNG, JPEG and WebP (embedded GLB `bufferView` images, `data:` URIs and external URIs via `load_gltf_from_path`/`load_gltf_with_base`) as well as PNG, JPEG and WebP textures on `material.map` (both `data:` URIs in `nsh-motion-3d` and resolved asset/file paths in `ThreeScenes`' `Loader::texture` via `Texture::from_encoded`), applying glTF sampler wrap modes (`Repeat`, `ClampToEdge`, `MirroredRepeat`), filters (`Linear`, `Nearest`) and `alphaMode` (`Auto`, `Opaque`, `Mask { cutoff }`, `Blend`). Its `FontBook` (`register_bytes`, `register_named`, `load_file` backed by `skrifa`) and `text_contours` / `text_mesh` support multiline text (`\n`, `line_height`, `align`) and custom TTF/OTF fonts in `nsh-motion-3d`; TSX `<Text3D>` and `three-text` support multiline strings (`lineHeight` default `1.25`, `align`: `"left" | "center" | "right"`), registered families via `font` / `fontFamily`, local/asset font files via `fontPath` / `fontSrc`, and inline base64 / `data:` URIs via `fontData`.
 
 ## Determinism
 
@@ -509,12 +525,13 @@ let summary = render(&job, |progress| eprintln!("{}/{}", progress.done(), progre
 
 - `RenderJob`: `entry`, `composition`, `output`, `codec`, `crf`, `bitrate`, `hardware`, `backend`, `frames`,
   `concurrency`, `scale`, `props`, `frame_hashes`, `motion_blur` (`None` uses the composition's setting),
-  `system_fonts`, `fps` (overrides the composition's), `cancel` (a `Cancel` handle), `extensions` and `segments` (`Segments::Off` by default, `Segments::Count(n)` or `Segments::Auto`; the flag is described in the output reference).
+  `system_fonts`, `fps` (overrides the composition's), `delay_timeout`, `cancel` (a `Cancel` handle), `encoding`
+  (`Encoding`), `extensions`, `segments` (`Segments::Off` by default, `Segments::Count(n)` or `Segments::Auto`; the flag is described in the output reference), `timings` (optional JSON stage report path), `cache` (optional segment cache directory) and `null_encoder` (`bool`, drains frames without invoking an encoder).
 - `Extensions` (`Extensions::default()` is nsh/base; `with_ui_set` adds an app crate's `__nsh_native_module()`) on
   `RenderJob::extensions`, `StillJob::extensions`, `FramesJob::extensions` and `CompileOptions::extensions`: the UI sets an
   entry may import beyond nsh/base's.
-- `ImageFormat` (`Png` or `Jpeg { quality }`) on `StillJob::format` and `FramesJob::format`; `MotionBlur` (`samples`,
-  `shutter_angle`) with `MotionBlur::new` for the bounds.
+- `ImageFormat` (`Png`, `Jpeg { quality }`, `WebP { quality }`) on `StillJob::format` and `FramesJob::format`; `Crop` on `StillJob::crop`;
+  `every` and `frame_pattern` on `FramesJob`; `MotionBlur` (`samples`, `shutter_angle`) with `MotionBlur::new` for the bounds; `render_audio` for audio-only `.wav`/`.mp3`/`.m4a` output (`AudioSummary`).
 - `RenderSummary`: `frames`, `painted`, `deduped`, `elapsed`, `fps`, `output`, `left_out` (native content and
   style effects the video does not draw, with how often).
 - `StillJob` / `render_still`, `FramesJob` / `render_frames`, `compositions`; `CompositionMeta` (with `schema`, the

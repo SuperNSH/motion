@@ -49,7 +49,36 @@ use crate::{
 const PARAGRAPH_CACHE_LIMIT: usize = 1024;
 const FONT_CACHE_BYTES: usize = 64 << 20;
 const RESOURCE_CACHE_BYTES: usize = 256 << 20;
+const MIN_PREFIX_LEN: usize = 4;
 static CACHE_LIMITS: Once = Once::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PrefixKey {
+    width: i32,
+    height: i32,
+    alpha_premul: bool,
+    background: scene::Rgba,
+    pixel_ratio_bits: u32,
+    font_version: u32,
+    prefix_len: usize,
+}
+
+struct PrefixSnapshot {
+    key: PrefixKey,
+    items: Vec<DisplayItem>,
+    image: Image,
+    skipped: usize,
+}
+
+struct PrevDisplayList {
+    width: i32,
+    height: i32,
+    alpha_premul: bool,
+    background: scene::Rgba,
+    pixel_ratio_bits: u32,
+    font_version: u32,
+    items: Vec<DisplayItem>,
+}
 
 /// Paints display lists with Skia's CPU raster backend.
 pub struct Painter {
@@ -69,6 +98,10 @@ pub struct Painter {
     gpu: Option<Arc<Gpu>>,
     /// Backdrop pictures taken by `ShaderBackdrop` items, until the fill or layer they belong to draws.
     backdrops: Vec<Picture>,
+    prefix_cache: Option<PrefixSnapshot>,
+    prev_list: Option<PrevDisplayList>,
+    prefix_hits: usize,
+    prefix_snapshots: usize,
 }
 
 impl Default for Painter {
@@ -97,7 +130,16 @@ impl Painter {
             skipped: 0,
             gpu: None,
             backdrops: Vec::new(),
+            prefix_cache: None,
+            prev_list: None,
+            prefix_hits: 0,
+            prefix_snapshots: 0,
         }
+    }
+
+    fn invalidate_prefix_cache(&mut self) {
+        self.prefix_cache = None;
+        self.prev_list = None;
     }
 
     /// The registry the text draws from: the engine's, so painted text uses the fonts it was laid out with.
@@ -106,6 +148,7 @@ impl Painter {
         self.fonts = FontSet::new(registry.system_fonts());
         self.registry = registry;
         self.paragraphs.clear();
+        self.invalidate_prefix_cache();
     }
 
     /// The directory `asset:/…` keys and relative image paths resolve against. Call it before
@@ -114,6 +157,7 @@ impl Painter {
     pub fn set_asset_root(&mut self, root: Option<PathBuf>) {
         if self.asset_root != root {
             self.failed_images.clear();
+            self.invalidate_prefix_cache();
         }
         self.asset_root = root;
     }
@@ -123,22 +167,26 @@ impl Painter {
     pub fn set_asset_files(&mut self, files: Arc<BTreeMap<String, PathBuf>>) {
         self.failed_images.clear();
         self.asset_files = files;
+        self.invalidate_prefix_cache();
     }
 
     /// The GPU shader programs draw on. Without one, a list with a shader fails to paint.
     pub fn set_gpu(&mut self, gpu: Arc<Gpu>) {
         self.gpu = Some(gpu);
+        self.invalidate_prefix_cache();
     }
 
     /// Shares `store`'s decoded images, SVGs and shadow masks: a key is decoded once for every painter holding the store.
     /// Painters sharing a store must resolve each key to the same bytes, as one job's painters do.
     pub fn set_image_store(&mut self, store: ImageStore) {
         self.store = store;
+        self.invalidate_prefix_cache();
     }
 
     #[cfg(test)]
     pub(crate) fn set_bounded_layers(&mut self, enabled: bool) {
         self.bounded_layers = enabled;
+        self.invalidate_prefix_cache();
     }
 
     fn bounded(&self, canvas: &Canvas, filters: &[LayerFilter], content: &[DisplayItem]) -> Option<SkRect> {
@@ -217,22 +265,125 @@ impl Painter {
             }
         };
         self.backdrops.clear();
-        let drawn = {
-            let canvas = surface.canvas();
-            canvas.clear(Color4f::from(rgba_color(list.background())));
-            self.draw_items(canvas, list.items())
+
+        let alpha_premul = alpha == AlphaType::Premul;
+        let pixel_ratio_bits = list.pixel_ratio().to_bits();
+        let background = list.background();
+        let items = list.items();
+
+        let cached_hit = self.prefix_cache.as_ref().is_some_and(|cached| {
+            let key = &cached.key;
+            key.width == width
+                && key.height == height
+                && key.alpha_premul == alpha_premul
+                && key.background == background
+                && key.pixel_ratio_bits == pixel_ratio_bits
+                && key.font_version == version
+                && items.len() >= key.prefix_len
+                && items[..key.prefix_len].iter().zip(&cached.items).all(|(a, b)| display_item_eq(a, b))
+        });
+        let cached = if cached_hit {
+            self.prefix_cache.take()
+        } else {
+            self.prefix_cache = None;
+            None
         };
+        let start_from = cached.as_ref().map_or(0, |c| c.key.prefix_len);
+        let prev_prefix = self
+            .prev_list
+            .as_ref()
+            .filter(|prev| {
+                prev.width == width
+                    && prev.height == height
+                    && prev.alpha_premul == alpha_premul
+                    && prev.background == background
+                    && prev.pixel_ratio_bits == pixel_ratio_bits
+                    && prev.font_version == version
+                    && match &cached {
+                        Some(cached) => {
+                            prev.items.len() >= start_from
+                                && prev.items[..start_from]
+                                    .iter()
+                                    .zip(&cached.items)
+                                    .all(|(a, b)| display_item_eq(a, b))
+                        }
+                        None => true,
+                    }
+            })
+            .map(|prev| common_balanced_prefix_from(start_from, &prev.items, items))
+            .unwrap_or(start_from);
+        let new_snapshot_len = (prev_prefix >= MIN_PREFIX_LEN && prev_prefix < items.len() && prev_prefix > start_from)
+            .then_some(prev_prefix);
+
+        let mut new_snapshot: Option<(usize, Image, usize)> = None;
+        let mut hit_count_inc = 0usize;
+        let drawn = (|| -> Result<(), RenderError> {
+            let mut paint_from = 0usize;
+            let mut prefix_skipped_base = 0usize;
+            if let Some(cached) = &cached {
+                let mut src_paint = SkPaint::default();
+                src_paint.set_blend_mode(BlendMode::Src);
+                surface.canvas().draw_image(&cached.image, (0.0, 0.0), Some(&src_paint));
+                self.skipped += cached.skipped;
+                prefix_skipped_base = cached.skipped;
+                paint_from = cached.key.prefix_len;
+                hit_count_inc = 1;
+            } else {
+                surface.canvas().clear(Color4f::from(rgba_color(background)));
+            }
+            if let Some(snapshot_len) = new_snapshot_len {
+                let skipped_before = self.skipped;
+                self.draw_items(surface.canvas(), &items[paint_from..snapshot_len])?;
+                let total_prefix_skipped = prefix_skipped_base + (self.skipped - skipped_before);
+                let image = surface.image_snapshot();
+                new_snapshot = Some((snapshot_len, image, total_prefix_skipped));
+                paint_from = snapshot_len;
+            }
+            self.draw_items(surface.canvas(), &items[paint_from..])
+        })();
         if let Err(error) = drawn {
             // The surface is dropped with the error: its saves and clips are not the next list's.
             self.backdrops.clear();
+            self.prev_list = None;
             return Err(error);
         }
         let info = ImageInfo::new((width, height), ColorType::RGBA8888, alpha, None);
         let read = surface.read_pixels(&info, out, (width * 4) as usize, (0, 0));
         self.surface = Some(surface);
         if !read {
+            self.prev_list = None;
             return Err(RenderError::Readback { width: width as u32, height: height as u32 });
         }
+        self.prefix_hits += hit_count_inc;
+        if let Some((prefix_len, image, skipped)) = new_snapshot {
+            let prefix_items = items[..prefix_len].to_vec();
+            self.prefix_cache = Some(PrefixSnapshot {
+                key: PrefixKey {
+                    width,
+                    height,
+                    alpha_premul,
+                    background,
+                    pixel_ratio_bits,
+                    font_version: version,
+                    prefix_len,
+                },
+                items: prefix_items,
+                image,
+                skipped,
+            });
+            self.prefix_snapshots += 1;
+        } else if let Some(cached) = cached {
+            self.prefix_cache = Some(cached);
+        }
+        self.prev_list = Some(PrevDisplayList {
+            width,
+            height,
+            alpha_premul,
+            background,
+            pixel_ratio_bits,
+            font_version: version,
+            items: items.to_vec(),
+        });
         Ok(())
     }
 
@@ -1427,4 +1578,571 @@ fn draw_text_backgrounds(canvas: &Canvas, paragraph: &Paragraph, spec: &Paragrap
 fn scheme_rest<'a>(key: &'a str, scheme: &str) -> Option<&'a str> {
     let prefix = key.get(..scheme.len())?;
     prefix.eq_ignore_ascii_case(scheme).then(|| &key[scheme.len()..])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerOpener {
+    Restore,
+    RestoreLayer,
+}
+
+fn common_balanced_prefix_from(start: usize, a: &[DisplayItem], b: &[DisplayItem]) -> usize {
+    let limit = a.len().min(b.len());
+    let mut stack: Vec<LayerOpener> = Vec::new();
+    let mut backdrop_depth = 0usize;
+    let mut safe_len = start;
+    for i in start..limit {
+        let item = &a[i];
+        if !display_item_eq(item, &b[i]) {
+            break;
+        }
+        match item {
+            DisplayItem::Save
+            | DisplayItem::SaveLayerAlpha { .. }
+            | DisplayItem::SaveLayerFilter { .. }
+            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::BackdropFilter { .. } => {
+                stack.push(LayerOpener::Restore);
+            }
+            DisplayItem::Restore => {
+                if stack.pop() != Some(LayerOpener::Restore) {
+                    break;
+                }
+            }
+            DisplayItem::SaveLayerShader { item } => {
+                if item.shader.inputs().contains(ShaderInput::Backdrop) {
+                    backdrop_depth = backdrop_depth.saturating_sub(1);
+                }
+                stack.push(LayerOpener::RestoreLayer);
+            }
+            DisplayItem::RestoreLayer => {
+                if stack.pop() != Some(LayerOpener::RestoreLayer) {
+                    break;
+                }
+            }
+            DisplayItem::ShaderBackdrop { .. } => {
+                backdrop_depth += 1;
+            }
+            DisplayItem::ShaderFill { item, .. } => {
+                if item.shader.inputs().contains(ShaderInput::Backdrop) {
+                    backdrop_depth = backdrop_depth.saturating_sub(1);
+                }
+            }
+            DisplayItem::Translate { .. }
+            | DisplayItem::Concat(_)
+            | DisplayItem::ClipRect(_)
+            | DisplayItem::ClipRRect { .. }
+            | DisplayItem::ClipPath { .. } => {
+                if stack.is_empty() {
+                    break;
+                }
+            }
+            DisplayItem::FillRect { .. }
+            | DisplayItem::FillRRect { .. }
+            | DisplayItem::StrokeRRect { .. }
+            | DisplayItem::BoxShadow(_)
+            | DisplayItem::Text(_)
+            | DisplayItem::Image(_)
+            | DisplayItem::FillPath { .. }
+            | DisplayItem::Canvas(_) => {}
+        }
+        if stack.is_empty() && backdrop_depth == 0 {
+            safe_len = i + 1;
+        }
+    }
+    safe_len
+}
+
+fn display_item_eq(a: &DisplayItem, b: &DisplayItem) -> bool {
+    match a {
+        DisplayItem::Save => matches!(b, DisplayItem::Save),
+        DisplayItem::Restore => matches!(b, DisplayItem::Restore),
+        DisplayItem::Translate { x, y } => {
+            matches!(b, DisplayItem::Translate { x: bx, y: by } if x == bx && y == by)
+        }
+        DisplayItem::Concat(ma) => matches!(b, DisplayItem::Concat(mb) if ma == mb),
+        DisplayItem::ClipRect(ra) => matches!(b, DisplayItem::ClipRect(rb) if ra == rb),
+        DisplayItem::ClipRRect { rect, radii } => {
+            matches!(b, DisplayItem::ClipRRect { rect: br, radii: brd } if rect == br && radii == brd)
+        }
+        DisplayItem::SaveLayerAlpha { alpha } => {
+            matches!(b, DisplayItem::SaveLayerAlpha { alpha: ba } if alpha == ba)
+        }
+        DisplayItem::SaveLayerFilter { filters } => {
+            matches!(b, DisplayItem::SaveLayerFilter { filters: bf } if filters == bf)
+        }
+        DisplayItem::FillRect { rect, paint } => {
+            matches!(b, DisplayItem::FillRect { rect: br, paint: bp } if rect == br && paint == bp)
+        }
+        DisplayItem::FillRRect { rect, radii, paint } => {
+            matches!(
+                b,
+                DisplayItem::FillRRect { rect: br, radii: brd, paint: bp }
+                    if rect == br && radii == brd && paint == bp
+            )
+        }
+        DisplayItem::StrokeRRect { rect, radii, stroke } => {
+            matches!(
+                b,
+                DisplayItem::StrokeRRect { rect: br, radii: brd, stroke: bs }
+                    if rect == br && radii == brd && stroke == bs
+            )
+        }
+        DisplayItem::BoxShadow(sa) => matches!(b, DisplayItem::BoxShadow(sb) if sa == sb),
+        DisplayItem::Text(ta) => matches!(b, DisplayItem::Text(tb) if text_item_eq(ta, tb)),
+        DisplayItem::Image(ia) => matches!(b, DisplayItem::Image(ib) if image_item_eq(ia, ib)),
+        DisplayItem::SaveLayerBlend { alpha, blend } => {
+            matches!(b, DisplayItem::SaveLayerBlend { alpha: ba, blend: bb } if alpha == ba && blend == bb)
+        }
+        DisplayItem::BackdropFilter { filters, alpha } => {
+            matches!(b, DisplayItem::BackdropFilter { filters: bf, alpha: ba } if filters == bf && alpha == ba)
+        }
+        DisplayItem::ClipPath { shape } => matches!(b, DisplayItem::ClipPath { shape: sb } if shape == sb),
+        DisplayItem::FillPath { shape, paint } => {
+            matches!(b, DisplayItem::FillPath { shape: sb, paint: bp } if shape == sb && paint == bp)
+        }
+        DisplayItem::Canvas(ca) => matches!(b, DisplayItem::Canvas(cb) if canvas_item_eq(ca, cb)),
+        DisplayItem::ShaderFill { item, radii } => {
+            matches!(b, DisplayItem::ShaderFill { item: ib, radii: br } if radii == br && shader_item_eq(item, ib))
+        }
+        DisplayItem::ShaderBackdrop { item } => {
+            matches!(b, DisplayItem::ShaderBackdrop { item: ib } if shader_item_eq(item, ib))
+        }
+        DisplayItem::SaveLayerShader { item } => {
+            matches!(b, DisplayItem::SaveLayerShader { item: ib } if shader_item_eq(item, ib))
+        }
+        DisplayItem::RestoreLayer => matches!(b, DisplayItem::RestoreLayer),
+    }
+}
+
+fn text_item_eq(a: &TextItem, b: &TextItem) -> bool {
+    a.origin == b.origin
+        && a.size == b.size
+        && a.scale == b.scale
+        && a.color == b.color
+        && a.opacity == b.opacity
+        && a.center_y == b.center_y
+        && text_layout_eq(&a.layout, &b.layout)
+        && (Arc::ptr_eq(&a.text, &b.text) || *a.text == *b.text)
+}
+
+fn text_layout_eq(a: &nsh_core::TextLayout, b: &nsh_core::TextLayout) -> bool {
+    if Arc::ptr_eq(&a.0, &b.0) {
+        return true;
+    }
+    match (a.downcast::<SkiaTextLayout>(), b.downcast::<SkiaTextLayout>()) {
+        (Some(la), Some(lb)) => {
+            la.wrap_width == lb.wrap_width && la.text_width == lb.text_width && la.text_height == lb.text_height
+        }
+        _ => false,
+    }
+}
+
+fn image_item_eq(a: &ImageItem, b: &ImageItem) -> bool {
+    a.rect == b.rect
+        && a.radii == b.radii
+        && (Arc::ptr_eq(&a.key, &b.key) || a.key == b.key)
+        && a.fit == b.fit
+        && a.natural_size == b.natural_size
+        && a.position_x == b.position_x
+        && a.position_y == b.position_y
+        && a.opacity == b.opacity
+        && a.tint == b.tint
+        && a.blur == b.blur
+        && opt_arc_slice_eq(&a.data, &b.data)
+        && opt_arc_eq(&a.pixels, &b.pixels)
+}
+
+fn canvas_item_eq(a: &scene::CanvasItem, b: &scene::CanvasItem) -> bool {
+    a.size == b.size
+        && a.pixel_ratio == b.pixel_ratio
+        && a.rtl == b.rtl
+        && a.slots == b.slots
+        && (Arc::ptr_eq(&a.drawing, &b.drawing) || a.drawing.ops == b.drawing.ops)
+}
+
+fn shader_item_eq(a: &scene::ShaderItem, b: &scene::ShaderItem) -> bool {
+    a.shader == b.shader
+        && (Arc::ptr_eq(&a.words, &b.words) || *a.words == *b.words)
+        && a.size == b.size
+        && a.scale == b.scale
+        && a.time_s == b.time_s
+        && a.progress == b.progress
+        && a.overflow == b.overflow
+        && a.render_scale == b.render_scale
+        && a.role == b.role
+        && a.clear == b.clear
+        && match (&a.from, &b.from) {
+            (None, None) => true,
+            (Some(la), Some(lb)) => Arc::ptr_eq(la, lb) || display_list_eq(la, lb),
+            _ => false,
+        }
+}
+
+fn display_list_eq(a: &DisplayList, b: &DisplayList) -> bool {
+    a.size() == b.size()
+        && a.pixel_ratio() == b.pixel_ratio()
+        && a.background() == b.background()
+        && a.fonts() == b.fonts()
+        && a.items().len() == b.items().len()
+        && a.items().iter().zip(b.items()).all(|(ia, ib)| display_item_eq(ia, ib))
+}
+
+fn opt_arc_slice_eq(a: &Option<Arc<[u8]>>, b: &Option<Arc<[u8]>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+        _ => false,
+    }
+}
+
+fn opt_arc_eq<T: PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || **a == **b,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{
+        AttributedText, Color, ResolvedTextStyle, TextEngine, TextSpan,
+        geometry::{Size, px},
+    };
+    use nsh_scene::display::{
+        AxisPosition, GradientStop, LinearGradient, Point, Radii, Rgba, Shadow, Size as SceneSize,
+    };
+
+    use super::*;
+    use crate::SkiaTextEngine;
+
+    fn paint_fresh(list: &DisplayList, premul: bool) -> Vec<u8> {
+        let width = list.size().width.round().max(1.0) as usize;
+        let height = list.size().height.round().max(1.0) as usize;
+        let mut out = vec![0u8; width * height * 4];
+        let mut painter = Painter::new();
+        if premul {
+            painter.paint_premultiplied(list, &mut out).expect("paint premul");
+        } else {
+            painter.paint(list, &mut out).expect("paint");
+        }
+        out
+    }
+
+    fn paint_fresh_with_fonts(list: &DisplayList, registry: Arc<FontRegistry>, premul: bool) -> Vec<u8> {
+        let width = list.size().width.round().max(1.0) as usize;
+        let height = list.size().height.round().max(1.0) as usize;
+        let mut out = vec![0u8; width * height * 4];
+        let mut painter = Painter::new();
+        painter.set_font_registry(registry);
+        if premul {
+            painter.paint_premultiplied(list, &mut out).expect("paint premul");
+        } else {
+            painter.paint(list, &mut out).expect("paint");
+        }
+        out
+    }
+
+    fn text_display_item(engine: &SkiaTextEngine, label: &str, x: f32, y: f32, color: Color) -> DisplayItem {
+        let style = ResolvedTextStyle { font_size: px(16.0), color, ..Default::default() };
+        let utf16_end: u32 = label.chars().map(|c| c.len_utf16() as u32).sum();
+        let text = AttributedText {
+            text: label.to_owned(),
+            spans: vec![TextSpan { start: 0, end: utf16_end, style }],
+            ..Default::default()
+        };
+        let prepared = engine.prepare(&text);
+        let box_size = Size::new(px(120.0), px(30.0));
+        let layout = engine.layout(&prepared, box_size);
+        DisplayItem::Text(TextItem {
+            origin: Point::new(x, y),
+            size: SceneSize::new(box_size.width.0, box_size.height.0),
+            scale: 1.0,
+            layout,
+            text: Arc::new(text),
+            color: None,
+            opacity: 1.0,
+            center_y: false,
+        })
+    }
+
+    fn animated_scene(engine: &SkiaTextEngine, frame: u32, background: Rgba) -> DisplayList {
+        let mut list = DisplayList::new(SceneSize::new(160.0, 120.0), 1.0, background);
+        list.push(DisplayItem::FillRRect {
+            rect: SceneRect::new(4.0, 4.0, 152.0, 112.0),
+            radii: scene::Radii::uniform(12.0),
+            paint: Fill::Linear(LinearGradient {
+                start: Point::new(0.0, 0.0),
+                end: Point::new(160.0, 120.0),
+                stops: vec![
+                    GradientStop::new(0.0, Rgba::new(20, 30, 60, 255)),
+                    GradientStop::new(1.0, Rgba::new(45, 70, 110, 255)),
+                ],
+                repeat: None,
+            }),
+        });
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Translate { x: 10.0, y: 12.0 });
+        list.push(DisplayItem::BoxShadow(Shadow {
+            rect: SceneRect::new(0.0, 0.0, 80.0, 40.0),
+            radii: Radii::uniform(8.0),
+            offset_x: 2.0,
+            offset_y: 3.0,
+            blur: 6.0,
+            spread: 0.0,
+            color: Rgba::new(0, 0, 0, 120),
+            inset: false,
+        }));
+        list.push(DisplayItem::FillRRect {
+            rect: SceneRect::new(0.0, 0.0, 80.0, 40.0),
+            radii: Radii::uniform(8.0),
+            paint: Fill::solid(Rgba::new(35, 95, 195, 220)),
+        });
+        list.push(DisplayItem::StrokeRRect {
+            rect: SceneRect::new(0.0, 0.0, 80.0, 40.0),
+            radii: Radii::uniform(8.0),
+            stroke: BorderStroke::uniform(2.0, Rgba::new(255, 255, 255, 180)),
+        });
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::SaveLayerAlpha { alpha: 0.75 });
+        list.push(text_display_item(engine, "Static Title", 14.0, 18.0, Color::rgba(240, 244, 255, 255)));
+        list.push(DisplayItem::Restore);
+
+        let x = 16.0 + (frame as f32) * 14.0;
+        list.push(DisplayItem::FillRRect {
+            rect: SceneRect::new(x, 66.0, 36.0, 28.0),
+            radii: Radii::uniform(6.0),
+            paint: Fill::solid(Rgba::new(240, 90, 50, 180)),
+        });
+        list.push(text_display_item(engine, &format!("F{frame}"), x + 4.0, 70.0, Color::rgba(255, 255, 255, 255)));
+        list
+    }
+
+    #[test]
+    fn static_prefix_cache_hits_and_is_bit_identical_for_unpremul_and_premul() {
+        let engine = SkiaTextEngine::new();
+        for (premul, background) in [
+            (false, Rgba::new(10, 12, 16, 255)),
+            (true, Rgba::new(10, 12, 16, 255)),
+            (false, Rgba::TRANSPARENT),
+            (true, Rgba::new(20, 40, 60, 128)),
+        ] {
+            let mut painter = Painter::new();
+            let len = 160 * 120 * 4;
+            let mut out = vec![0u8; len];
+            for frame in 0..5 {
+                let list = animated_scene(&engine, frame, background);
+                if premul {
+                    painter.paint_premultiplied(&list, &mut out).expect("paint premul");
+                } else {
+                    painter.paint(&list, &mut out).expect("paint");
+                }
+                let expected = paint_fresh(&list, premul);
+                assert_eq!(out, expected, "frame {frame} differs (premul={premul})");
+                match frame {
+                    0 => {
+                        assert_eq!(painter.prefix_snapshots, 0);
+                        assert_eq!(painter.prefix_hits, 0);
+                    }
+                    1 => {
+                        assert_eq!(painter.prefix_snapshots, 1);
+                        assert_eq!(painter.prefix_hits, 0);
+                    }
+                    _ => {
+                        assert_eq!(painter.prefix_snapshots, 1);
+                        assert_eq!(painter.prefix_hits, (frame - 1) as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_cache_skips_whole_frame_repeats_and_tiny_prefixes() {
+        let engine = SkiaTextEngine::new();
+        let whole_repeat = animated_scene(&engine, 0, Rgba::BLACK);
+        let mut painter = Painter::new();
+        let mut out = vec![0u8; 160 * 120 * 4];
+        for _ in 0..3 {
+            painter.paint(&whole_repeat, &mut out).expect("paint");
+            assert_eq!(out, paint_fresh(&whole_repeat, false));
+        }
+        assert_eq!(painter.prefix_snapshots, 0);
+        assert_eq!(painter.prefix_hits, 0);
+
+        let mut tiny_painter = Painter::new();
+        let mut tiny_out = vec![0u8; 64 * 64 * 4];
+        for frame in 0..4 {
+            let mut list = DisplayList::new(SceneSize::new(64.0, 64.0), 1.0, Rgba::BLACK);
+            for i in 0..3 {
+                list.push(DisplayItem::FillRect {
+                    rect: SceneRect::new(i as f32 * 8.0, 4.0, 6.0, 6.0),
+                    paint: Fill::solid(Rgba::WHITE),
+                });
+            }
+            list.push(DisplayItem::FillRect {
+                rect: SceneRect::new(frame as f32 * 8.0, 24.0, 12.0, 12.0),
+                paint: Fill::solid(Rgba::new(255, 0, 0, 255)),
+            });
+            tiny_painter.paint(&list, &mut tiny_out).expect("paint tiny");
+            assert_eq!(tiny_out, paint_fresh(&list, false));
+        }
+        assert_eq!(tiny_painter.prefix_snapshots, 0);
+        assert_eq!(tiny_painter.prefix_hits, 0);
+    }
+
+    #[test]
+    fn prefix_cache_respects_save_restore_and_root_transform_boundaries() {
+        let mut painter = Painter::new();
+        let mut out = vec![0u8; 64 * 64 * 4];
+        for frame in 0..4 {
+            let mut list = DisplayList::new(SceneSize::new(64.0, 64.0), 1.0, Rgba::BLACK);
+            list.push(DisplayItem::Save);
+            list.push(DisplayItem::Translate { x: 4.0, y: 4.0 });
+            for i in 0..4 {
+                list.push(DisplayItem::FillRect {
+                    rect: SceneRect::new(i as f32 * 6.0, 0.0, 5.0, 5.0),
+                    paint: Fill::solid(Rgba::new(80, 180, 255, 255)),
+                });
+            }
+            list.push(DisplayItem::FillRect {
+                rect: SceneRect::new(frame as f32 * 8.0, 16.0, 10.0, 10.0),
+                paint: Fill::solid(Rgba::new(255, 120, 40, 255)),
+            });
+            list.push(DisplayItem::Restore);
+            painter.paint(&list, &mut out).expect("paint open save");
+            assert_eq!(out, paint_fresh(&list, false));
+        }
+        assert_eq!(painter.prefix_snapshots, 0);
+        assert_eq!(painter.prefix_hits, 0);
+
+        let mut root_painter = Painter::new();
+        for frame in 0..4 {
+            let mut list = DisplayList::new(SceneSize::new(64.0, 64.0), 1.0, Rgba::BLACK);
+            list.push(DisplayItem::ClipRect(SceneRect::new(2.0, 2.0, 60.0, 60.0)));
+            for i in 0..4 {
+                list.push(DisplayItem::FillRect {
+                    rect: SceneRect::new(i as f32 * 6.0, 0.0, 5.0, 5.0),
+                    paint: Fill::solid(Rgba::new(80, 180, 255, 255)),
+                });
+            }
+            list.push(DisplayItem::FillRect {
+                rect: SceneRect::new(frame as f32 * 8.0, 16.0, 10.0, 10.0),
+                paint: Fill::solid(Rgba::new(255, 120, 40, 255)),
+            });
+            root_painter.paint(&list, &mut out).expect("paint root clip");
+            assert_eq!(out, paint_fresh(&list, false));
+        }
+        assert_eq!(root_painter.prefix_snapshots, 0);
+        assert_eq!(root_painter.prefix_hits, 0);
+    }
+
+    #[test]
+    fn prefix_cache_invalidates_on_key_changes_and_pixel_updates() {
+        let registry = Arc::new(FontRegistry::new(false));
+        let engine = SkiaTextEngine::with_fonts(registry.clone());
+        let mut painter = Painter::new();
+        painter.set_font_registry(registry.clone());
+
+        let mut out_160 = vec![0u8; 160 * 120 * 4];
+        for frame in 0..3 {
+            let list = animated_scene(&engine, frame, Rgba::BLACK);
+            painter.paint(&list, &mut out_160).expect("paint");
+            assert_eq!(out_160, paint_fresh_with_fonts(&list, registry.clone(), false));
+        }
+        assert_eq!(painter.prefix_hits, 1);
+
+        let hits_before = painter.prefix_hits;
+        let bg_changed = animated_scene(&engine, 3, Rgba::new(30, 30, 30, 255));
+        painter.paint(&bg_changed, &mut out_160).expect("paint changed bg");
+        assert_eq!(painter.prefix_hits, hits_before);
+        assert_eq!(out_160, paint_fresh_with_fonts(&bg_changed, registry.clone(), false));
+
+        let premul_list = animated_scene(&engine, 4, Rgba::new(30, 30, 30, 255));
+        painter.paint_premultiplied(&premul_list, &mut out_160).expect("paint premul");
+        assert_eq!(painter.prefix_hits, hits_before);
+        assert_eq!(out_160, paint_fresh_with_fonts(&premul_list, registry.clone(), true));
+
+        let mut resized = DisplayList::new(SceneSize::new(120.0, 90.0), 1.0, Rgba::BLACK);
+        resized.push(DisplayItem::FillRect {
+            rect: SceneRect::new(0.0, 0.0, 40.0, 40.0),
+            paint: Fill::solid(Rgba::WHITE),
+        });
+        let mut out_120 = vec![0u8; 120 * 90 * 4];
+        painter.paint(&resized, &mut out_120).expect("paint resized");
+        assert_eq!(painter.prefix_hits, hits_before);
+        assert_eq!(out_120, paint_fresh(&resized, false));
+
+        registry.register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf")).expect("register font");
+        let font_v0 = animated_scene(&engine, 0, Rgba::BLACK);
+        let mut font_v1_a = animated_scene(&engine, 1, Rgba::BLACK);
+        font_v1_a.set_fonts(1);
+        let mut font_v1_b = animated_scene(&engine, 2, Rgba::BLACK);
+        font_v1_b.set_fonts(1);
+        let mut font_v1_c = animated_scene(&engine, 3, Rgba::BLACK);
+        font_v1_c.set_fonts(1);
+
+        painter.paint(&font_v0, &mut out_160).expect("v0");
+        let hits_before_font = painter.prefix_hits;
+        painter.paint(&font_v1_a, &mut out_160).expect("v1 a");
+        assert_eq!(painter.prefix_hits, hits_before_font);
+        assert_eq!(out_160, paint_fresh_with_fonts(&font_v1_a, registry.clone(), false));
+        painter.paint(&font_v1_b, &mut out_160).expect("v1 b");
+        assert_eq!(out_160, paint_fresh_with_fonts(&font_v1_b, registry.clone(), false));
+        painter.paint(&font_v1_c, &mut out_160).expect("v1 c");
+        assert_eq!(painter.prefix_hits, hits_before_font + 1);
+        assert_eq!(out_160, paint_fresh_with_fonts(&font_v1_c, registry.clone(), false));
+
+        let mut px_painter = Painter::new();
+        let mut px_out = vec![0u8; 64 * 64 * 4];
+        let pixel_list = |rgba: [u8; 4], suffix_x: f32| {
+            let mut list = DisplayList::new(SceneSize::new(64.0, 64.0), 1.0, Rgba::BLACK);
+            list.push(DisplayItem::SaveLayerBlend { alpha: 0.9, blend: LayerBlend::Css(nsh_core::BlendMode::Normal) });
+            list.push(DisplayItem::FillRect {
+                rect: SceneRect::new(2.0, 2.0, 20.0, 20.0),
+                paint: Fill::solid(Rgba::new(40, 80, 120, 255)),
+            });
+            list.push(DisplayItem::BackdropFilter { filters: vec![LayerFilter::Blur { sigma: 1.0 }], alpha: 0.5 });
+            list.push(DisplayItem::Restore);
+            list.push(DisplayItem::Restore);
+            list.push(DisplayItem::Image(ImageItem {
+                rect: SceneRect::new(8.0, 8.0, 16.0, 16.0),
+                radii: Radii::default(),
+                key: Arc::from("shared-gpu-key"),
+                data: None,
+                fit: ImageFit::Stretch,
+                natural_size: None,
+                position_x: AxisPosition::CENTER,
+                position_y: AxisPosition::CENTER,
+                opacity: 1.0,
+                tint: None,
+                blur: 0.0,
+                pixels: Some(Arc::new(Pixels {
+                    width: 2,
+                    height: 2,
+                    rgba: Arc::new(rgba.repeat(4)).into(),
+                    premultiplied: false,
+                })),
+            }));
+            list.push(DisplayItem::FillRect {
+                rect: SceneRect::new(suffix_x, 40.0, 10.0, 10.0),
+                paint: Fill::solid(Rgba::WHITE),
+            });
+            list
+        };
+        let p0 = pixel_list([255, 0, 0, 255], 0.0);
+        let p1 = pixel_list([255, 0, 0, 255], 10.0);
+        let p1_hit = pixel_list([255, 0, 0, 255], 15.0);
+        let p2 = pixel_list([0, 255, 0, 255], 20.0);
+        px_painter.paint(&p0, &mut px_out).expect("p0");
+        px_painter.paint(&p1, &mut px_out).expect("p1");
+        assert_eq!(px_out, paint_fresh(&p1, false));
+        px_painter.paint(&p1_hit, &mut px_out).expect("p1 hit");
+        assert_eq!(px_painter.prefix_hits, 1);
+        assert_eq!(px_out, paint_fresh(&p1_hit, false));
+        px_painter.paint(&p2, &mut px_out).expect("p2");
+        assert_eq!(px_painter.prefix_hits, 1);
+        assert_eq!(px_out, paint_fresh(&p2, false));
+    }
 }

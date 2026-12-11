@@ -180,6 +180,12 @@ struct RenderArgs {
     /// Write a blake3 hash of every frame's RGBA to PATH.
     #[arg(long)]
     frame_hashes: Option<PathBuf>,
+    /// Write JSON stage timings and render counts to PATH.
+    #[arg(long, value_name = "PATH")]
+    timings: Option<PathBuf>,
+    /// Reuse and store encoded segments across renders in DIR (defaults to .nsh-motion/cache/segments).
+    #[arg(long, value_name = "DIR", num_args = 0..=1, default_missing_value = ".nsh-motion/cache/segments")]
+    cache: Option<PathBuf>,
     /// Average this many sub-frames per frame, 1-64. Overrides the composition's motionBlur.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
     motion_blur: Option<u32>,
@@ -260,6 +266,8 @@ enum FontsCmd {
     List {
         #[arg(default_value = "fonts", help = "The folder of font files.")]
         dir: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
     #[command(about = "Download a Google Font's TrueType files into a folder, and print where its licence is shown.")]
     Add {
@@ -271,15 +279,23 @@ enum FontsCmd {
         italic: bool,
         #[arg(long, default_value = "fonts", help = "The folder to write the files to.")]
         dir: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
 }
 
 #[derive(Subcommand)]
 enum CacheCmd {
     #[command(about = "Print the content cache's media folder, its file count and its size.")]
-    Info,
+    Info {
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Delete every downloaded file in the content cache.")]
-    Clear,
+    Clear {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -309,6 +325,9 @@ struct StripArgs {
     /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    /// Overlay ghosted earlier samples onto each thumbnail to show motion across frames.
+    #[arg(long)]
+    onion: bool,
 }
 
 #[derive(Args)]
@@ -870,14 +889,17 @@ enum EncoderArg {
     Auto,
     Ffmpeg,
     Native,
+    #[value(hide = true)]
+    Null,
 }
 
-impl From<EncoderArg> for Backend {
-    fn from(value: EncoderArg) -> Self {
-        match value {
-            EncoderArg::Auto => Self::Auto,
-            EncoderArg::Ffmpeg => Self::Ffmpeg,
-            EncoderArg::Native => Self::Native,
+impl EncoderArg {
+    fn backend(self) -> Backend {
+        match self {
+            Self::Auto => Backend::Auto,
+            Self::Ffmpeg => Backend::Ffmpeg,
+            Self::Native => Backend::Native,
+            Self::Null => Backend::Auto,
         }
     }
 }
@@ -953,6 +975,12 @@ fn command_json(command: &Cmd) -> bool {
         Cmd::Batch(args) => args.json,
         Cmd::Doctor(args) => args.json,
         Cmd::Check(args) => args.json,
+        Cmd::Fonts { command } => match command {
+            FontsCmd::List { json, .. } | FontsCmd::Add { json, .. } => *json,
+        },
+        Cmd::Cache { command } => match command {
+            CacheCmd::Info { json } | CacheCmd::Clear { json } => *json,
+        },
         Cmd::Strip(_)
         | Cmd::Diff(_)
         | Cmd::Bench(_)
@@ -963,8 +991,6 @@ fn command_json(command: &Cmd) -> bool {
         | Cmd::Voice(_)
         | Cmd::Voices
         | Cmd::Transcribe(_)
-        | Cmd::Fonts { .. }
-        | Cmd::Cache { .. }
         | Cmd::Mcp => false,
     }
 }
@@ -1095,7 +1121,8 @@ pub(crate) fn default_codec(output: &Path) -> Codec {
 fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let props = parse_props(args.props.as_deref())?;
     let codec = args.codec.map_or_else(|| default_codec(&args.output), Codec::from);
-    let audio_only = Container::from_path(&args.output).is_ok_and(Container::is_audio_only);
+    let null_encoder = args.encoder == EncoderArg::Null;
+    let audio_only = !null_encoder && Container::from_path(&args.output).is_ok_and(Container::is_audio_only);
     if audio_only && let Some(flag) = video_only_flag(&args) {
         return Err(Error::invalid(format!(
             "{flag} applies to video, and {} is audio only; write a video file or drop {flag}",
@@ -1105,6 +1132,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there. This names only
     // the ffmpeg path: the native encoder, and the fallback to it, never reach VideoToolbox.
     if !audio_only
+        && !null_encoder
         && args.crf.is_some()
         && args.bitrate.is_none()
         && args.encoder != EncoderArg::Native
@@ -1124,7 +1152,8 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.crf = args.crf;
     job.bitrate = args.bitrate.as_deref().map(parse_bitrate).transpose()?;
     job.hardware = args.hardware.into();
-    job.backend = args.encoder.into();
+    job.backend = args.encoder.backend();
+    job.null_encoder = null_encoder;
     job.frames = args.frames;
     job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
     job.concurrency = args.concurrency;
@@ -1132,6 +1161,8 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.fps = args.fps;
     job.props = props;
     job.frame_hashes = args.frame_hashes;
+    job.timings = args.timings;
+    job.cache = args.cache;
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     job.encoding = encoding;
@@ -1257,7 +1288,8 @@ fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
         sampling,
         columns: args.cols,
     };
-    let summary = review::strip(&job)?;
+    let options = review::StripOptions::new().with_onion(args.onion);
+    let summary = review::strip_with(&job, &options)?;
     let frames: Vec<String> = summary.frames.iter().map(u32::to_string).collect();
     out!("{} - {} thumbnails, {}x{}", summary.output.display(), summary.frames.len(), summary.width, summary.height);
     out!("frames {}", frames.join(", "));
@@ -1560,44 +1592,109 @@ fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
 
 fn run_fonts(command: FontsCmd) -> Result<(), Error> {
     match command {
-        FontsCmd::List { dir } => {
-            for font in remote::local_fonts(&dir)? {
-                println!("{}\t{}", font.family, font.path.display());
+        FontsCmd::List { dir, json } => {
+            let fonts = remote::local_fonts(&dir)?;
+            if json {
+                report::emit(&fonts_list_json(&dir, &fonts));
+                return Ok(());
+            }
+            for font in fonts {
+                out!("{}\t{}", font.family, font.path.display());
             }
             Ok(())
         }
-        FontsCmd::Add { family, weights, italic, dir } => {
+        FontsCmd::Add { family, weights, italic, dir, json } => {
             let files = remote::google_font_files(&family, &weights, italic)?;
             std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
+            let mut written = Vec::with_capacity(files.len());
             for file in &files {
                 let cached = remote::fetch(&file.url)?;
                 let style = if file.italic { "-Italic" } else { "" };
                 let target = dir.join(format!("{}-{}{style}.ttf", family.replace(' ', ""), file.weight));
                 std::fs::copy(&cached, &target)
                     .map_err(|error| Error::io(format!("writing {}", target.display()), error))?;
-                println!("{}", target.display());
+                written.push(target);
             }
-            println!("licence: https://fonts.google.com/specimen/{}", family.replace(' ', "+"));
+            let licence = format!("https://fonts.google.com/specimen/{}", family.replace(' ', "+"));
+            if json {
+                report::emit(&fonts_add_json(&family, &dir, &written, &licence));
+                return Ok(());
+            }
+            for target in written {
+                out!("{}", target.display());
+            }
+            out!("licence: {licence}");
             Ok(())
         }
     }
 }
 
+fn fonts_list_json(dir: &Path, fonts: &[remote::LocalFont]) -> Value {
+    let entries: Vec<Value> =
+        fonts.iter().map(|font| json!({ "family": font.family, "path": font.path.display().to_string() })).collect();
+    json!({
+        "type": "result",
+        "command": "fonts list",
+        "dir": dir.display().to_string(),
+        "fonts": entries,
+    })
+}
+
+fn fonts_add_json(family: &str, dir: &Path, files: &[PathBuf], licence: &str) -> Value {
+    let paths: Vec<String> = files.iter().map(|path| path.display().to_string()).collect();
+    json!({
+        "type": "result",
+        "command": "fonts add",
+        "family": family,
+        "dir": dir.display().to_string(),
+        "files": paths,
+        "licence": licence,
+    })
+}
+
 fn run_cache(command: CacheCmd) -> Result<(), Error> {
     let cache = remote::cache_root();
     match command {
-        CacheCmd::Info => {
+        CacheCmd::Info { json } => {
             let info = remote::cache_info(&cache)?;
-            println!("{}", info.directory.display());
-            println!("{} files, {} bytes", info.files, info.bytes);
+            if json {
+                report::emit(&cache_info_json(&info));
+                return Ok(());
+            }
+            out!("{}", info.directory.display());
+            out!("{} files, {} bytes", info.files, info.bytes);
             Ok(())
         }
-        CacheCmd::Clear => {
+        CacheCmd::Clear { json } => {
             let removed = remote::clear_cache(&cache)?;
-            println!("removed {removed} files from {}", cache.join("media").display());
+            let media_dir = cache.join("media");
+            if json {
+                report::emit(&cache_clear_json(&media_dir, removed));
+                return Ok(());
+            }
+            out!("removed {removed} files from {}", media_dir.display());
             Ok(())
         }
     }
+}
+
+fn cache_info_json(info: &remote::CacheInfo) -> Value {
+    json!({
+        "type": "result",
+        "command": "cache info",
+        "directory": info.directory.display().to_string(),
+        "files": info.files,
+        "bytes": info.bytes,
+    })
+}
+
+fn cache_clear_json(directory: &Path, removed: u64) -> Value {
+    json!({
+        "type": "result",
+        "command": "cache clear",
+        "directory": directory.display().to_string(),
+        "removed": removed,
+    })
 }
 
 fn run_mcp(extensions: &Extensions) -> Result<(), Error> {
@@ -1980,6 +2077,8 @@ fn video_only_flag(args: &RenderArgs) -> Option<&'static str> {
         (args.frames.is_some(), "--frames"),
         (args.motion_blur.is_some(), "--motion-blur"),
         (args.frame_hashes.is_some(), "--frame-hashes"),
+        (args.timings.is_some(), "--timings"),
+        (args.cache.is_some(), "--cache"),
         (args.segments.is_some(), "--segments"),
     ]
     .into_iter()
@@ -2128,6 +2227,51 @@ mod tests {
         assert_eq!(watch_decision(&both, true), (true, true));
         assert_eq!(watch_decision(&rust, false), (false, true));
         assert_eq!(watch_decision(&tsx, true), (false, true));
+    }
+
+    #[test]
+    fn cli_parses_profiler_cache_onion_and_json_flags() {
+        let cli = Cli::try_parse_from([
+            "nsh-motion",
+            "render",
+            "app.tsx",
+            "-o",
+            "out.mp4",
+            "--encoder",
+            "null",
+            "--timings",
+            "timings.json",
+            "--cache",
+            "--segments",
+            "2",
+        ])
+        .expect("render flags parse");
+        let Cmd::Render(render_args) = &cli.command else {
+            panic!("expected render command");
+        };
+        assert_eq!(render_args.encoder, EncoderArg::Null);
+        assert_eq!(render_args.timings.as_deref(), Some(Path::new("timings.json")));
+        assert_eq!(render_args.cache.as_deref(), Some(Path::new(".nsh-motion/cache/segments")));
+
+        let with_dir = Cli::try_parse_from(["nsh-motion", "render", "app.tsx", "-o", "out.mp4", "--cache", "/tmp/seg"])
+            .expect("explicit cache dir parses");
+        let Cmd::Render(render_dir) = with_dir.command else {
+            panic!("expected render command");
+        };
+        assert_eq!(render_dir.cache.as_deref(), Some(Path::new("/tmp/seg")));
+
+        let strip = Cli::try_parse_from(["nsh-motion", "strip", "app.tsx", "-o", "strip.png", "--onion"])
+            .expect("strip onion parses");
+        let Cmd::Strip(strip_args) = strip.command else {
+            panic!("expected strip command");
+        };
+        assert!(strip_args.onion);
+
+        let fonts = Cli::try_parse_from(["nsh-motion", "fonts", "list", "my-fonts", "--json"]).expect("fonts --json");
+        assert!(command_json(&fonts.command));
+
+        let cache = Cli::try_parse_from(["nsh-motion", "cache", "info", "--json"]).expect("cache --json");
+        assert!(command_json(&cache.command));
     }
 }
 

@@ -1,12 +1,12 @@
 # Review
 
-Four commands check and compare what a composition renders, without opening a browser. `strip`, `check` and `bench` render through the same frame pipeline as `render`; `strip` and `check` default to a quarter of the composition's size. `diff` reads two videos or two directories of PNG frames.
+Four commands check and compare what a composition renders, without opening a browser. `strip`, `check` and `bench` render through the same frame pipeline as `render`; `strip` and `check` default to a quarter of the composition's size. `diff` reads two videos, two directories of PNG frames, or two single PNG files.
 
 ## Commands
 
 | Command | Output | Exit status |
 |---|---|---|
-| `nsh-motion strip ENTRY -o sheet.png [--every 1s \| --count 12] [--cols 4] [--scale 0.25]` | Contact sheet, each thumbnail labelled `f<frame>  <seconds>s` | 0, or 1 on failure |
+| `nsh-motion strip ENTRY -o sheet.png [--every 1s \| --count 12] [--cols 4] [--scale 0.25] [--onion]` | Contact sheet, each thumbnail labelled `f<frame>  <seconds>s`; `--onion` composites up to 3 prior sampled frames at decaying alpha onto each tile | 0, or 1 on failure |
 | `nsh-motion check ENTRY [--json] [--scale 0.25]` | One line per finding, or one JSON object with `--json` | 1 when any finding is an error |
 | `nsh-motion diff A B [--threshold 0.98] [-o diff.png]` | Per-frame similarity; the worst frame, when it differs, as `A \| B \| difference` | 1 when a frame is below the threshold or a frame number is in only one input |
 | `nsh-motion bench ENTRY [--concurrency 1,2,4,8] [--scale 1]` | Table of time, fps, painted and held frames per painter count, after one untimed warm-up run | 0, or 1 on failure |
@@ -45,8 +45,10 @@ Module `nsh_motion::review`.
 | `CheckReport` | fields `composition`, `width`, `height`, `frames`, `fps`, `findings`; `errors()`, `warnings()` |
 | `Finding` | fields `code`, `severity`, `frames: Option<FrameRange>`, `node: Option<String>`, `message` |
 | `StripJob` | `StripJob::new(entry, output)`; fields `source`, `output`, `sampling`, `columns` |
+| `StripOptions` | `StripOptions::new().with_onion(true)`; field `onion: bool` (`#[non_exhaustive]`) |
 | `Sampling` | `Count(u32)`, `Every(f64)` (seconds) |
 | `strip` | `strip(job: &StripJob) -> Result<StripSummary, Error>` |
+| `strip_with` | `strip_with(job: &StripJob, options: &StripOptions) -> Result<StripSummary, Error>` |
 | `DiffJob` | `DiffJob::new(a, b)`; fields `a`, `b`, `threshold`, `output` |
 | `diff` | `diff(job: &DiffJob) -> Result<DiffReport, Error>`; `DiffReport::passed()` is true when every paired frame reaches the threshold and no frame is unpaired |
 | `bench` | `bench(source: &Source, levels: &[usize], cancel: &Cancel) -> Result<Vec<BenchRow>, Error>` |
@@ -60,7 +62,7 @@ Module `nsh_motion::review`.
 - Contrast is reported only for opaque, fully coloured text whose box is at least 60% one colour. Other text is skipped.
 - Blank means fewer than one pixel in 10,000 differs by more than 2 levels from the most common colour. A smooth gradient background counts as content.
 - `check` paints every frame once, so its time grows with the duration. `strip` steps the frames it does not sample without painting them. `strip` refuses a sheet above 50 megapixels.
-- `diff` compares decoded frames of equal size. A video cannot be compared with a directory.
+- `diff` compares decoded frames of equal size. A video cannot be compared with PNG images.
 - `bench` times this machine's run. The numbers are not comparable across machines.
 
 ## Example

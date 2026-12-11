@@ -107,8 +107,13 @@ export type Text3DProps = {
   children?: Value<string>;
   size?: number;
   depth?: number;
-  fontFamily?: string;
+  lineHeight?: number;
+  font?: Value<string>;
+  fontFamily?: Value<string>;
   fontWeight?: number;
+  fontPath?: Value<string>;
+  fontSrc?: Value<string>;
+  fontData?: Value<string>;
   align?: TextAlign3D;
   position?: Vec3Input;
   rotation?: Vec3Input;
@@ -510,14 +515,27 @@ export function Text3D(props: Text3DProps): null {
       throw new Error(`${component}: children must be one string, got ${JSON.stringify(parts)}; pass mixed text as one string, such as {"Score " + score}`);
     }
     const text = received;
-    if (/[\r\n]/.test(text)) throw new Error(`${component}: the text is one line, got a line break in ${JSON.stringify(text)}`);
     const size = positive(component, "size", props.size ?? 1);
     const depth = positive(component, "depth", props.depth ?? 0.2);
-    const outline = useKit<TextOutline | null>(
-      "three-text",
-      { text, fontFamily: props.fontFamily ?? "Inter", fontWeight, size, align },
-      null,
-    )();
+    const lineHeight = positive(component, "lineHeight", props.lineHeight ?? 1.25);
+    const fontFamily =
+      props.fontFamily !== undefined ? read(props.fontFamily) : props.font !== undefined ? read(props.font) : undefined;
+    const fontPath = props.fontPath !== undefined ? read(props.fontPath) : undefined;
+    const fontSrc = props.fontSrc !== undefined ? read(props.fontSrc) : undefined;
+    const fontData = props.fontData !== undefined ? read(props.fontData) : undefined;
+    const kitArgs: Record<string, unknown> = {
+      text,
+      fontWeight,
+      size,
+      lineHeight,
+      align,
+    };
+    if (fontFamily !== undefined) kitArgs.fontFamily = fontFamily;
+    else if (fontPath === undefined && fontSrc === undefined && fontData === undefined) kitArgs.fontFamily = "Inter";
+    if (fontPath !== undefined) kitArgs.fontPath = fontPath;
+    if (fontSrc !== undefined) kitArgs.fontSrc = fontSrc;
+    if (fontData !== undefined) kitArgs.fontData = fontData;
+    const outline = useKit<TextOutline | null>("three-text", kitArgs, null)();
     if (outline === null || outline.contours.length === 0) return [];
     return [
       {

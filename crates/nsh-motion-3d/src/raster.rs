@@ -1,6 +1,6 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
-use crate::scene::{Material, Texture};
+use crate::scene::{AlphaMode, Material, Texture, TextureFilter, TextureWrap};
 use crate::shade::{Lighting, Surface};
 
 pub(crate) const TILE: u32 = 32;
@@ -276,6 +276,16 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
         albedo *= texel.truncate();
         alpha *= texel.w;
     }
+    alpha = match material.alpha_mode {
+        AlphaMode::Auto | AlphaMode::Blend => alpha,
+        AlphaMode::Opaque => 1.0,
+        AlphaMode::Mask { cutoff } => {
+            if alpha < cutoff {
+                return None;
+            }
+            1.0
+        }
+    };
     if alpha <= 0.0 {
         return None;
     }
@@ -300,18 +310,93 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha])
 }
 
-fn sample_texture(texture: &Texture, uv: Vec2) -> Vec4 {
-    let (width, height) = (texture.width as i64, texture.height as i64);
-    let x = uv.x.rem_euclid(1.0) * texture.width as f32 - 0.5;
-    let y = uv.y.rem_euclid(1.0) * texture.height as f32 - 0.5;
-    let (x0, y0) = (x.floor(), y.floor());
-    let (fx, fy) = (x - x0, y - y0);
-    let texel = |tx: f32, ty: f32| {
-        let cx = (tx as i64).rem_euclid(width) as usize;
-        let cy = (ty as i64).rem_euclid(height) as usize;
-        texture.texels[cy * texture.width as usize + cx]
+fn wrap_nearest(coord: f32, size: u32, mode: TextureWrap) -> usize {
+    let u = match mode {
+        TextureWrap::Repeat => coord.rem_euclid(1.0),
+        TextureWrap::ClampToEdge => coord.clamp(0.0, 1.0),
+        TextureWrap::MirroredRepeat => {
+            let period = coord.rem_euclid(2.0);
+            if period <= 1.0 { period } else { 2.0 - period }
+        }
     };
-    let top = texel(x0, y0).lerp(texel(x0 + 1.0, y0), fx);
-    let bottom = texel(x0, y0 + 1.0).lerp(texel(x0 + 1.0, y0 + 1.0), fx);
-    top.lerp(bottom, fy)
+    ((u * size as f32).floor() as usize).min(size as usize - 1)
+}
+
+fn wrap_linear(coord: f32, size: u32, mode: TextureWrap) -> (usize, usize, f32) {
+    let size_i = size as i64;
+    let size_f = size as f32;
+    match mode {
+        TextureWrap::Repeat => {
+            let pos = coord.rem_euclid(1.0) * size_f - 0.5;
+            let base = pos.floor();
+            let i0 = base as i64;
+            (i0.rem_euclid(size_i) as usize, (i0 + 1).rem_euclid(size_i) as usize, pos - base)
+        }
+        TextureWrap::ClampToEdge => {
+            let pos = coord.clamp(0.0, 1.0) * size_f - 0.5;
+            let base = pos.floor();
+            let i0 = base as i64;
+            let max_i = size_i - 1;
+            (i0.clamp(0, max_i) as usize, (i0 + 1).clamp(0, max_i) as usize, pos - base)
+        }
+        TextureWrap::MirroredRepeat => {
+            let mirror = |index: i64| {
+                let period = size_i * 2;
+                let wrapped = index.rem_euclid(period);
+                if wrapped < size_i { wrapped as usize } else { (period - 1 - wrapped) as usize }
+            };
+            let pos = coord.rem_euclid(2.0) * size_f - 0.5;
+            let base = pos.floor();
+            let i0 = base as i64;
+            (mirror(i0), mirror(i0 + 1), pos - base)
+        }
+    }
+}
+
+fn sample_texture(texture: &Texture, uv: Vec2) -> Vec4 {
+    let u = if uv.x.is_finite() { uv.x } else { 0.0 };
+    let v = if uv.y.is_finite() { uv.y } else { 0.0 };
+    let width = texture.width as usize;
+    match texture.filter {
+        TextureFilter::Nearest => {
+            let x = wrap_nearest(u, texture.width, texture.wrap_u);
+            let y = wrap_nearest(v, texture.height, texture.wrap_v);
+            texture.texels[y * width + x]
+        }
+        TextureFilter::Linear => {
+            let (x0, x1, fx) = wrap_linear(u, texture.width, texture.wrap_u);
+            let (y0, y1, fy) = wrap_linear(v, texture.height, texture.wrap_v);
+            let texel = |tx: usize, ty: usize| texture.texels[ty * width + tx];
+            let top = texel(x0, y0).lerp(texel(x1, y0), fx);
+            let bottom = texel(x0, y1).lerp(texel(x1, y1), fx);
+            top.lerp(bottom, fy)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec2;
+
+    use super::*;
+
+    #[test]
+    fn sampler_wrap_and_filter_modes_sample_expected_texels() {
+        let base = Texture::from_srgb_rgba8(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]).expect("texture");
+
+        let clamped =
+            base.clone().with_sampler(TextureWrap::ClampToEdge, TextureWrap::ClampToEdge, TextureFilter::Linear);
+        let at_right = sample_texture(&clamped, Vec2::new(1.0, 0.5));
+        assert!(at_right.z > 0.9 && at_right.x < 0.01, "clamp at u=1 hits blue edge: {at_right:?}");
+        let over_left = sample_texture(&clamped, Vec2::new(-0.5, 0.5));
+        assert!(over_left.x > 0.9 && over_left.z < 0.01, "clamp below 0 hits red edge: {over_left:?}");
+
+        let nearest = base.clone().with_sampler(TextureWrap::Repeat, TextureWrap::Repeat, TextureFilter::Nearest);
+        let center_blend = sample_texture(&nearest, Vec2::new(0.49, 0.5));
+        assert!(center_blend.x > 0.99 && center_blend.z < 0.01, "nearest does not interpolate: {center_blend:?}");
+
+        let mirrored = base.with_sampler(TextureWrap::MirroredRepeat, TextureWrap::ClampToEdge, TextureFilter::Nearest);
+        let reflected = sample_texture(&mirrored, Vec2::new(1.25, 0.5));
+        assert!(reflected.z > 0.99 && reflected.x < 0.01, "mirrored tile past 1.0 stays blue first: {reflected:?}");
+    }
 }

@@ -122,6 +122,8 @@ pub struct CompileOptions {
     /// The frame rate that replaces the composition's own (`--fps`), in frames per second. Every frame count and
     /// time is then at this rate; `None` keeps the composition's.
     pub fps: Option<f64>,
+    /// Sets `globalThis.__nshMotionStudio = true` so mounted compositions, sequences and videos post studio
+    /// timeline and default-props metadata; off for renders.
     pub studio: bool,
 }
 

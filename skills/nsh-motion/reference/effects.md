@@ -6,6 +6,7 @@ output is a pure function of the composition frame and the props; nothing carrie
 | Export | Signature | Draws |
 |---|---|---|
 | `Effects` | `<Effects chain={Effect[]} style?>children</Effects>` | its children through the chain, in order; `[]` draws them unchanged |
+| `Layer` | `<Layer clip? matte? filters? outline? blend? opacity? style?>children</Layer>` | unified layer applying clip, matte mask, filters, outer outline and blend mode |
 | `Fx` | the builders listed below | an `Effect` for `chain` |
 | `Effect` | type | what a builder returns |
 | `Glass` | `<Glass blur? saturate? radius? tint? edge? style?>` | a panel that blurs what is behind it |
@@ -30,7 +31,7 @@ output is a pure function of the composition frame and the props; nothing carrie
 | `Fireworks` | `<Fireworks count? seed? colors? speed? gravity? period? style?>` | bursts that launch, then fall |
 | `Embers` | `<Embers count? seed? colors? speed? style?>` | rising glowing points that flicker |
 
-Types: `EffectsProps`, `GlassProps`, `RevealProps`, `ClipToProps`, `FillOptions`, `ParticleOptions` and one `*Props` per
+Types: `LayerProps`, `LayerClip`, `LayerClipLength`, `LayerMatte`, `LayerMatteMode`, `LayerMatteObject`, `LayerImageFit`, `LayerFilters`, `LayerFilter`, `LayerFilterObject`, `LayerDropShadow`, `LayerOutline`, `LayerOutlineStyle`, `LayerBlendMode`, `LayerPoint`, `EffectsProps`, `GlassProps`, `RevealProps`, `ClipToProps`, `FillOptions`, `ParticleOptions` and one `*Props` per
 component. Every component takes `style`, which is laid over its default box (the full parent for fills and particles).
 
 ## Fx builders
@@ -100,6 +101,26 @@ which builder it is), and a `ClipTo`'s mode and `path`. A chain with a different
 `bottom-right` (diagonal sweeps from a corner), `circle`, `ellipse` (radial growth from the centre), `clock` (a conic sweep
 from twelve o'clock) and `split` (opening outwards from the centre line). `softness` is the feather as a fraction of the
 sweep; every kind opens gradually from its first frame. The progress is `easing` of `(frame - start) / durationInFrames`, smoothstep by default.
+
+## Layer
+
+`<Layer>` composes clipping, masking, filtering, compositing and outlining in a single layer stack (`inner -> clip -> matte -> filters -> outer`):
+
+- **`clip`**:
+  - `{ kind: "inset", top?, right?, bottom?, left?, radius? }` or `"inset(...)"`: CPU Skia `clipPath`.
+  - `{ kind: "rect", x, y, width, height, radius?, box? }`: CPU Skia `clipPath` resolved against `box` or layout size.
+  - `{ kind: "circle", cx?, cy?, radius, feather?, box? }`: CPU Skia when `feather` is omitted or `0`; WGSL `ShaderEffect` when `feather > 0`.
+  - `{ kind: "ellipse", cx?, cy?, rx, ry, feather?, box? }`: CPU Skia two-view affine clip when crisp; WGSL `ShaderEffect` when `feather > 0`.
+  - `{ kind: "path", d, fillRule?: "nonzero" | "evenodd", feather?, box? }`, SVG `"M..."` string, or `PathData`: WGSL `ShaderEffect` supporting all SVG path commands and multiple contours (up to 240 flattened segments; `box` defaults to the view's size).
+- **`matte`**:
+  - CSS gradient string (`linear-gradient`, `radial-gradient`, `conic-gradient`, `"none"`): CPU `maskImage`.
+  - JSX element, image path/`ImageAsset`, `{ element, mode?, invert? }`, `{ src, mode?, invert?, fit? }` (`fit`: `"fill" | "contain" | "cover" | "none" | "scale-down"`), or `{ gradient, mode?, invert? }` (`mode`: `"alpha" | "luminance" | "luma"`): stacked WGSL `ShaderEffect` masking content in alpha or BT.709 luminance.
+- **`filters`**: CSS filter string, filter object (`blur`, `brightness`, `contrast`, `saturate`, `grayscale`, `sepia`, `invert`, `opacity`, `hueRotate`, `dropShadow`), `Effect` (from `Fx`), or an array of any of them. Pure CSS filters stay on CPU; chains with WGSL `Fx` steps delegate to `<Effects>`.
+- **`outline`**: `{ color?, width?, offset?, style?: "solid" | "dashed" | "dotted" | "none" | "hidden" }`, drawn on the outer view outside `clip`, `matte` and `filters`.
+- **`blend`**: CSS `mixBlendMode` (`"normal"`, `"multiply"`, `"screen"`, `"overlay"`, `"darken"`, `"lighten"`, `"color-dodge"`, `"color-burn"`, `"hard-light"`, `"soft-light"`, `"difference"`, `"exclusion"`, `"hue"`, `"saturation"`, `"color"`, `"luminosity"`, `"plus-darker"`, `"plus-lighter"`).
+- **`opacity`**: finite `number | AnimatedNode`.
+
+Like `Effects` and `ClipTo`, keep the structural mode chosen at mount fixed across frames (`clip` family, `matte` branch, and whether `filters` uses WGSL) while animating parameters, paths, gradients, `opacity`, `outline` and `blend`. When `clip`, `matte` and `filters` are all omitted, `<Layer>` renders one `<View>`.
 
 ## ClipTo
 

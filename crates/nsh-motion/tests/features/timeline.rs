@@ -271,6 +271,28 @@ fn a_track_named_proto_is_an_ordinary_track() {
 fn a_loop_for_longer_than_one_hundred_thousand_steps_renders() {
     let metas = compositions(&fixture("long-loop.tsx")).expect("the fixture compiles");
     assert_eq!(metas[0].duration_in_frames, 40000, "the window is 40000 frames of 1 frame passes");
+
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let entry = dir.path().join("over-100k-steps.tsx");
+    std::fs::write(
+        &entry,
+        r#"import { mount, View } from "nsh";
+import { Composition, Tl, makeTimeline } from "nsh-motion";
+
+const TIMING = makeTimeline(function* () {
+  yield* Tl.loop(105000, () => Tl.wait(1));
+});
+
+function Scene() {
+  return <View style={{ width: 10, height: 10 }} />;
+}
+
+mount(() => <Composition id="over-100k" width={320} height={180} fps={30} durationInFrames={TIMING.duration} component={Scene} />);
+"#,
+    )
+    .expect("write temp fixture");
+    let metas = compositions(&entry).expect("105000 multi-frame steps compile");
+    assert_eq!(metas[0].duration_in_frames, 105000, "the per-frame step budget resets across frames");
 }
 
 #[test]

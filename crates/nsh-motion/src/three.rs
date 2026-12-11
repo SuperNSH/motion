@@ -1,5 +1,4 @@
 use std::collections::{HashMap, VecDeque};
-use std::io::Cursor;
 use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicUsize, Ordering},
@@ -207,32 +206,14 @@ impl Assets for Loader<'_> {
         if let Some(texture) = self.textures.get(src) {
             return Ok(texture.clone());
         }
-        let texture = Arc::new(decode_png(&read(self.assets, src)?)?);
+        let texture = Arc::new(Texture::from_encoded(&read(self.assets, src)?)?);
         self.textures.insert(src.to_owned(), texture.clone());
         Ok(texture)
     }
-}
 
-fn decode_png(bytes: &[u8]) -> nsh_motion_3d::Result<Texture> {
-    let png_error =
-        |error: png::DecodingError| nsh_motion_3d::Error::new(format!("a texture is not a readable PNG: {error}"));
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().map_err(png_error)?;
-    let size = reader.output_buffer_size().ok_or_else(|| nsh_motion_3d::Error::new("a texture PNG has no size"))?;
-    let mut buffer = vec![0; size];
-    let info = reader.next_frame(&mut buffer).map_err(png_error)?;
-    let pixels = &buffer[..info.buffer_size()];
-    let rgba: Vec<u8> = match info.color_type {
-        png::ColorType::Rgba => pixels.to_vec(),
-        png::ColorType::Rgb => pixels.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::Grayscale => pixels.iter().flat_map(|&gray| [gray, gray, gray, 255]).collect(),
-        png::ColorType::GrayscaleAlpha => {
-            pixels.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
-        }
-        png::ColorType::Indexed => return Err(nsh_motion_3d::Error::new("a texture PNG kept its palette")),
-    };
-    Texture::from_srgb_rgba8(info.width, info.height, &rgba)
+    fn font(&mut self, src: &str) -> nsh_motion_3d::Result<Vec<u8>> {
+        read(self.assets, src)
+    }
 }
 
 #[cfg(test)]
@@ -358,5 +339,31 @@ mod tests {
     fn a_picture_of_an_unstored_scene_is_an_error() {
         let (_dir, scenes) = scenes();
         assert!(scenes.picture("0000", 16, 12).is_err());
+    }
+
+    #[test]
+    fn loader_decodes_png_jpeg_and_webp_textures() {
+        use std::collections::HashMap;
+
+        use nsh_media::{Frame, FrameSize, encode_jpeg, encode_png, encode_webp};
+        use nsh_motion_3d::Assets as _;
+
+        let (dir, _scenes) = scenes();
+        let frame = Frame::filled(FrameSize::new(2, 2), [0, 220, 40, 255]);
+        std::fs::write(dir.path().join("tex.png"), encode_png(&frame).expect("png")).unwrap();
+        std::fs::write(dir.path().join("tex.jpg"), encode_jpeg(&frame, 90).expect("jpeg")).unwrap();
+        std::fs::write(dir.path().join("tex.webp"), encode_webp(&frame, 90).expect("webp")).unwrap();
+
+        let assets = AssetResolver::new(dir.path(), &[]).expect("resolver");
+        let mut models = HashMap::new();
+        let mut textures = HashMap::new();
+        let mut loader = super::Loader { assets: &assets, models: &mut models, textures: &mut textures };
+
+        for name in ["tex.png", "tex.jpg", "tex.webp"] {
+            let loaded = loader.texture(name).expect("decodes encoded texture");
+            assert_eq!((loaded.width, loaded.height), (2, 2));
+            let again = loader.texture(name).expect("reuses cached texture");
+            assert!(Arc::ptr_eq(&loaded, &again));
+        }
     }
 }

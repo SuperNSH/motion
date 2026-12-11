@@ -15,6 +15,7 @@ use std::{
     process::{ChildStdout, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -122,8 +123,9 @@ impl SourceInfo {
 /// Describes a video file: its size, its audio, and the time and kind of every frame. ffprobe runs as a child that
 /// `killer` lists, so a cancel ends a probe that reads a whole file.
 pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, MediaError> {
+    let generation = killer.generation();
     std::fs::metadata(path).map_err(|error| MediaError::io(format!("reading {}", path.display()), error))?;
-    let json = ffprobe(path, &["-show_streams", "-show_format", "-of", "json"], killer)?;
+    let json = ffprobe(path, &["-show_streams", "-show_format", "-of", "json"], killer, generation)?;
     let value: Value =
         serde_json::from_slice(&json).map_err(|error| ffprobe_error(format!("invalid ffprobe JSON: {error}")))?;
     let streams = value["streams"].as_array().ok_or_else(|| ffprobe_error("ffprobe returned no streams"))?;
@@ -156,7 +158,7 @@ pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, Med
     };
     let untagged = matches!(video["color_space"].as_str(), None | Some("unknown") | Some("unspecified"));
     let step = parse_fps(video).map_or(0.0, |fps| 1.0 / fps.as_f64());
-    let (times, keys, last_duration) = frame_times(path, stream, step, killer)?;
+    let (times, keys, last_duration) = frame_times(path, stream, step, killer, generation)?;
     let codec = text(video, "codec_name").unwrap_or_default();
     let vp9_alpha = codec == "vp9" && tag(video, "alpha_mode").as_deref() == Some("1");
     Ok(SourceInfo {
@@ -182,12 +184,19 @@ type FrameTimes = (Vec<f64>, Vec<usize>, Option<f64>);
 /// Packets carry a presentation time in the containers that have one. When any packet lacks it, the times come from
 /// the decoder instead (`best_effort_timestamp_time`): decode times (dts) are the decode order, which is not the
 /// presentation timeline when there are B-frames, so they would place the frames one or more frames off.
-fn frame_times(path: &Path, stream: u64, step: f64, killer: &DecoderKill) -> Result<FrameTimes, MediaError> {
+fn frame_times(
+    path: &Path,
+    stream: u64,
+    step: f64,
+    killer: &DecoderKill,
+    generation: u64,
+) -> Result<FrameTimes, MediaError> {
     let select = stream.to_string();
     let packets = ffprobe(
         path,
         &["-select_streams", &select, "-show_entries", "packet=pts_time,duration_time,flags", "-of", "csv=p=0"],
         killer,
+        generation,
     )?;
     let rows = parse_packet_rows(&String::from_utf8_lossy(&packets));
     let last_duration = rows
@@ -202,6 +211,7 @@ fn frame_times(path: &Path, stream: u64, step: f64, killer: &DecoderKill) -> Res
             path,
             &["-select_streams", &select, "-show_entries", "frame=best_effort_timestamp_time", "-of", "csv=p=0"],
             killer,
+            generation,
         )?;
         // Seeks in such a file are not exact, so its one keyframe is the first: every read starts there.
         let times = parse_frame_rows(&String::from_utf8_lossy(&listing), step);
@@ -258,8 +268,19 @@ fn parse_frame_rows(text: &str, step: f64) -> Vec<f64> {
     rows
 }
 
+fn ffprobe_cancelled() -> MediaError {
+    MediaError::FfprobeFailed { message: "ffprobe cancelled".into(), stderr_tail: String::new() }
+}
+
+fn decode_cancelled() -> MediaError {
+    MediaError::FfmpegFailed { status: "cancelled".into(), stderr_tail: String::new() }
+}
+
 /// Runs ffprobe with `args` on `path` and returns its stdout. The child is listed by `killer` while it runs.
-fn ffprobe(path: &Path, args: &[&str], killer: &DecoderKill) -> Result<Vec<u8>, MediaError> {
+fn ffprobe(path: &Path, args: &[&str], killer: &DecoderKill, generation: u64) -> Result<Vec<u8>, MediaError> {
+    if killer.generation() != generation {
+        return Err(ffprobe_cancelled());
+    }
     let binary = ffprobe_binary();
     let mut command = Command::new(&binary);
     command
@@ -286,7 +307,11 @@ fn ffprobe(path: &Path, args: &[&str], killer: &DecoderKill) -> Result<Vec<u8>, 
         return Err(MediaError::io("ffprobe pipes", std::io::Error::other("ffprobe's pipes were not created")));
     };
     let process = FfmpegProcess::new(child);
-    let id = killer.register(process.clone());
+    let Some(id) = killer.register_if_current(process.clone(), generation) else {
+        process.kill();
+        let _ = process.wait(None);
+        return Err(ffprobe_cancelled());
+    };
     let stderr = match drain_capped(&binary, stderr_pipe) {
         Ok(handle) => handle,
         Err(error) => {
@@ -301,6 +326,9 @@ fn ffprobe(path: &Path, args: &[&str], killer: &DecoderKill) -> Result<Vec<u8>, 
     let status = process.wait(None);
     killer.unregister(id);
     let stderr = stderr.join().unwrap_or_default();
+    if killer.generation() != generation {
+        return Err(ffprobe_cancelled());
+    }
     let status = status.map_err(|error| MediaError::io("wait for ffprobe", error))?;
     if read.is_err() || !status.success() {
         return Err(MediaError::FfprobeFailed {
@@ -440,7 +468,13 @@ impl Picture {
 /// The ffmpeg processes of a render. The thread that runs the cancel clock kills them, which ends any read
 /// blocked on one.
 #[derive(Clone, Debug, Default)]
-pub struct DecoderKill(Arc<Mutex<Running>>);
+pub struct DecoderKill(Arc<KillState>);
+
+#[derive(Debug, Default)]
+struct KillState {
+    generation: AtomicU64,
+    running: Mutex<Running>,
+}
 
 #[derive(Debug, Default)]
 struct Running {
@@ -451,26 +485,35 @@ struct Running {
 impl DecoderKill {
     /// Kills every process running now. Safe from any thread; a process started afterwards needs another call.
     pub fn kill_all(&self) {
-        for (_, process) in &lock(&self.0).processes {
+        let guard = lock(&self.0.running);
+        self.0.generation.fetch_add(1, Ordering::SeqCst);
+        for (_, process) in &guard.processes {
             process.kill();
         }
     }
 
     /// How many processes are running.
     pub fn running(&self) -> usize {
-        lock(&self.0).processes.len()
+        lock(&self.0.running).processes.len()
     }
 
-    fn register(&self, process: FfmpegProcess) -> u64 {
-        let mut state = lock(&self.0);
+    fn generation(&self) -> u64 {
+        self.0.generation.load(Ordering::SeqCst)
+    }
+
+    fn register_if_current(&self, process: FfmpegProcess, expected_generation: u64) -> Option<u64> {
+        let mut state = lock(&self.0.running);
+        if self.0.generation.load(Ordering::SeqCst) != expected_generation {
+            return None;
+        }
         state.last_id += 1;
         let id = state.last_id;
         state.processes.push((id, process));
-        id
+        Some(id)
     }
 
     fn unregister(&self, id: u64) {
-        lock(&self.0).processes.retain(|(other, _)| *other != id);
+        lock(&self.0.running).processes.retain(|(other, _)| *other != id);
     }
 }
 
@@ -489,7 +532,10 @@ struct Decoder {
 
 impl Decoder {
     /// Starts ffmpeg at frame `start`, which is seeked to; the frames it outputs begin there.
-    fn open(source: &VideoSource, start: usize, killer: &DecoderKill) -> Result<Self, MediaError> {
+    fn open(source: &VideoSource, start: usize, killer: &DecoderKill, generation: u64) -> Result<Self, MediaError> {
+        if killer.generation() != generation {
+            return Err(decode_cancelled());
+        }
         let binary = ffmpeg_binary();
         let mut command = Command::new(&binary);
         command
@@ -523,7 +569,13 @@ impl Decoder {
                 return Err(error);
             }
         };
-        let id = killer.register(process.clone());
+        let Some(id) = killer.register_if_current(process.clone(), generation) else {
+            drop(stdout);
+            process.kill();
+            let _ = process.wait(None);
+            let _ = stderr.join();
+            return Err(decode_cancelled());
+        };
         Ok(Self { process, stdout: Some(stdout), stderr: Some(stderr), killer: killer.clone(), id })
     }
 
@@ -595,29 +647,53 @@ type Frame = Result<(usize, Picture), MediaError>;
 
 struct Feed {
     process: FfmpegProcess,
+    killer: DecoderKill,
+    generation: u64,
     frames: Option<Receiver<Frame>>,
     worker: Option<JoinHandle<()>>,
     next: usize,
 }
 
 impl Feed {
-    fn open(source: &VideoSource, start: usize, killer: &DecoderKill, ahead: usize) -> Result<Self, MediaError> {
-        let decoder = Decoder::open(source, start, killer)?;
+    fn open(
+        source: &VideoSource,
+        start: usize,
+        killer: &DecoderKill,
+        ahead: usize,
+        generation: u64,
+    ) -> Result<Self, MediaError> {
+        let decoder = Decoder::open(source, start, killer, generation)?;
         let process = decoder.process.clone();
+        let worker_killer = killer.clone();
         let (width, height) = (source.info().width, source.info().height);
         let (sender, frames) = mpsc::sync_channel(ahead);
         let worker = thread::Builder::new()
             .name("nsh-media-read-ahead".into())
-            .spawn(move || read_ahead(decoder, start, width, height, &sender))
+            .spawn(move || read_ahead(decoder, start, width, height, &sender, worker_killer, generation))
             .map_err(|error| MediaError::io("spawn the read-ahead thread", error))?;
-        Ok(Self { process, frames: Some(frames), worker: Some(worker), next: start })
+        Ok(Self {
+            process,
+            killer: killer.clone(),
+            generation,
+            frames: Some(frames),
+            worker: Some(worker),
+            next: start,
+        })
     }
 
     fn next_frame(&mut self) -> Result<Option<(usize, Picture)>, MediaError> {
+        // why: read-ahead or ffmpeg may have buffered or finished frames before kill_all ran.
+        if self.killer.generation() != self.generation {
+            return Err(decode_cancelled());
+        }
         let Some(frames) = self.frames.as_ref() else {
             return Ok(None);
         };
-        match frames.recv() {
+        let received = frames.recv();
+        if self.killer.generation() != self.generation {
+            return Err(decode_cancelled());
+        }
+        match received {
             Ok(Ok((index, picture))) => {
                 self.next = index + 1;
                 Ok(Some((index, picture)))
@@ -639,16 +715,37 @@ impl Feed {
     }
 }
 
-fn read_ahead(mut decoder: Decoder, start: usize, width: u32, height: u32, sender: &SyncSender<Frame>) {
+fn read_ahead(
+    mut decoder: Decoder,
+    start: usize,
+    width: u32,
+    height: u32,
+    sender: &SyncSender<Frame>,
+    killer: DecoderKill,
+    generation: u64,
+) {
     let frame_len = FrameSize::new(width, height).rgba_len();
     let mut index = start;
     loop {
+        if killer.generation() != generation {
+            let _ = sender.try_send(Err(decode_cancelled()));
+            return;
+        }
         let mut buffer = vec![0; frame_len];
         let frame = match decoder.read_into(&mut buffer) {
             Ok(true) => Ok((index, Picture { width, height, rgba: Arc::new(buffer) })),
-            Ok(false) => return,
+            Ok(false) => {
+                if killer.generation() != generation {
+                    let _ = sender.try_send(Err(decode_cancelled()));
+                }
+                return;
+            }
             Err(error) => Err(error),
         };
+        if killer.generation() != generation {
+            let _ = sender.try_send(Err(decode_cancelled()));
+            return;
+        }
         let failed = frame.is_err();
         if sender.send(frame).is_err() || failed {
             return;
@@ -701,6 +798,7 @@ impl Reader {
 /// every reader was used in this pass the pool grows to `HARD_DECODER_CAP`.
 pub struct Decoders {
     killer: DecoderKill,
+    generation: u64,
     limit: usize,
     ahead: usize,
     readers: Vec<Reader>,
@@ -713,7 +811,25 @@ impl Decoders {
     /// A pool that runs at most `limit` decoders, beyond which the cap of `HARD_DECODER_CAP` applies to readers
     /// that frames of the current pass still need; `killer` lists the processes for the render's cancel.
     pub fn new(killer: DecoderKill, limit: usize) -> Self {
-        Self { killer, limit: limit.max(1), ahead: READ_AHEAD, readers: Vec::new(), stamp: 0, pass: 0, starts: 0 }
+        let generation = killer.generation();
+        Self {
+            killer,
+            generation,
+            limit: limit.max(1),
+            ahead: READ_AHEAD,
+            readers: Vec::new(),
+            stamp: 0,
+            pass: 0,
+            starts: 0,
+        }
+    }
+
+    fn ensure_active(&mut self) -> Result<(), MediaError> {
+        if self.killer.generation() != self.generation {
+            self.readers.clear();
+            return Err(decode_cancelled());
+        }
+        Ok(())
     }
 
     pub fn with_read_ahead(mut self, frames: usize) -> Self {
@@ -733,6 +849,7 @@ impl Decoders {
 
     /// Frame `k` of `source`. Past the last frame it is the last frame.
     pub fn frame(&mut self, source: &VideoSource, k: usize) -> Result<Picture, MediaError> {
+        self.ensure_active()?;
         let k = k.min(source.info().frames().saturating_sub(1));
         self.stamp += 1;
         let (stamp, pass) = (self.stamp, self.pass);
@@ -749,7 +866,9 @@ impl Decoders {
             let window = if backward.is_some() { BACKWARD_WINDOW_BYTES } else { WINDOW_BYTES };
             self.restart(slot, source, k, window)?;
         }
-        if let Some(picture) = self.advance(slot, k)? {
+        let advanced = self.advance(slot, k)?;
+        self.ensure_active()?;
+        if let Some(picture) = advanced {
             return Ok(picture);
         }
         // ffmpeg ended before frame `k`: the last frame it gave is held.
@@ -874,7 +993,7 @@ impl Decoders {
         reader.window.clear();
         reader.source = source.clone();
         reader.window_len = (window / frame_len.max(1)).clamp(MIN_WINDOW, MAX_WINDOW);
-        reader.feed = Some(Feed::open(source, start, &self.killer, ahead)?);
+        reader.feed = Some(Feed::open(source, start, &self.killer, ahead, self.generation)?);
         self.starts += 1;
         Ok(())
     }

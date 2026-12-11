@@ -190,7 +190,7 @@ impl Gpu {
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        device.queue.submit([encoder.finish()]);
+        let submission = device.queue.submit([encoder.finish()]);
 
         let (sender, receiver) = mpsc::channel();
         readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
@@ -198,7 +198,7 @@ impl Gpu {
         });
         device
             .device
-            .poll(wgpu::PollType::wait_indefinitely())
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
             .map_err(|e| format!("waiting for the shader's frame: {e}"))?;
         receiver
             .recv()

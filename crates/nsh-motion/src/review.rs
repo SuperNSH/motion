@@ -122,6 +122,23 @@ impl StripJob {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StripOptions {
+    pub onion: bool,
+}
+
+impl StripOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_onion(mut self, onion: bool) -> Self {
+        self.onion = onion;
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct StripSummary {
@@ -132,6 +149,10 @@ pub struct StripSummary {
 }
 
 pub fn strip(job: &StripJob) -> Result<StripSummary, Error> {
+    strip_with(job, &StripOptions::default())
+}
+
+pub fn strip_with(job: &StripJob, options: &StripOptions) -> Result<StripSummary, Error> {
     if !(1..=MAX_COLUMNS).contains(&job.columns) {
         return Err(Error::invalid(format!("strip --cols takes 1 to {MAX_COLUMNS}, got {}", job.columns)));
     }
@@ -160,6 +181,7 @@ pub fn strip(job: &StripJob) -> Result<StripSummary, Error> {
             session.skip(index)?;
         }
     }
+    let thumbnails = if options.onion { apply_onion_skin(&thumbnails)? } else { thumbnails };
     let sheet = contact_sheet(&thumbnails, job.columns, session.fps())?;
     write_output(&job.output, &sheet)?;
     Ok(StripSummary { frames, output: job.output.clone(), width: sheet.size().width, height: sheet.size().height })
@@ -700,23 +722,23 @@ fn node_name(text: &str) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Xf {
-    a: f32,
-    b: f32,
-    c: f32,
-    d: f32,
-    e: f32,
-    f: f32,
+pub(crate) struct Xf {
+    pub(crate) a: f32,
+    pub(crate) b: f32,
+    pub(crate) c: f32,
+    pub(crate) d: f32,
+    pub(crate) e: f32,
+    pub(crate) f: f32,
 }
 
 impl Xf {
-    const IDENTITY: Xf = Xf { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+    pub(crate) const IDENTITY: Xf = Xf { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
 
-    fn translate(x: f32, y: f32) -> Self {
+    pub(crate) fn translate(x: f32, y: f32) -> Self {
         Self { e: x, f: y, ..Self::IDENTITY }
     }
 
-    fn from_affine(affine: Affine) -> Self {
+    pub(crate) fn from_affine(affine: Affine) -> Self {
         Self {
             a: affine.scale_x,
             b: affine.skew_y,
@@ -727,7 +749,7 @@ impl Xf {
         }
     }
 
-    fn compose(self, inner: Xf) -> Xf {
+    pub(crate) fn compose(self, inner: Xf) -> Xf {
         Xf {
             a: self.a * inner.a + self.c * inner.b,
             b: self.b * inner.a + self.d * inner.b,
@@ -742,7 +764,7 @@ impl Xf {
         (self.b * self.b + self.d * self.d).sqrt()
     }
 
-    fn edges(self, rect: Rect) -> Edges {
+    pub(crate) fn edges(self, rect: Rect) -> Edges {
         let corners = [
             (rect.x, rect.y),
             (rect.x + rect.width, rect.y),
@@ -762,15 +784,15 @@ impl Xf {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Edges {
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
+pub(crate) struct Edges {
+    pub(crate) left: f32,
+    pub(crate) top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
 }
 
 impl Edges {
-    fn intersect(self, other: Edges) -> Edges {
+    pub(crate) fn intersect(self, other: Edges) -> Edges {
         Edges {
             left: self.left.max(other.left),
             top: self.top.max(other.top),
@@ -806,15 +828,11 @@ struct TextPlace {
 
 impl TextPlace {
     fn new(item: &TextItem, pose: Pose) -> Self {
-        let color = item.color.or_else(|| {
-            let mut colors = item.text.spans.iter().map(|span| span.style.color.0);
-            let first = colors.next()?;
-            colors.all(|value| value == first).then(|| Rgba::from_color(nsh_core::Color(first)))
-        });
+        let color = text_color(item);
         let bounds = pose
             .exact
             .then(|| pose.xf.edges(Rect::new(item.origin.x, item.origin.y, item.size.width, item.size.height)));
-        let font_size = item.text.spans.iter().map(|span| span.style.font_size.0).fold(0.0, f32::max);
+        let font_size = text_font_size(item);
         Self {
             text: item.text.text.clone(),
             color,
@@ -824,6 +842,18 @@ impl TextPlace {
             clip: pose.clip,
         }
     }
+}
+
+pub(crate) fn text_color(item: &TextItem) -> Option<Rgba> {
+    item.color.or_else(|| {
+        let mut colors = item.text.spans.iter().map(|span| span.style.color.0);
+        let first = colors.next()?;
+        colors.all(|value| value == first).then(|| Rgba::from_color(nsh_core::Color(first)))
+    })
+}
+
+pub(crate) fn text_font_size(item: &TextItem) -> f32 {
+    item.text.spans.iter().map(|span| span.style.font_size.0).fold(0.0, f32::max)
 }
 
 fn text_places(list: &DisplayList) -> Vec<TextPlace> {
@@ -986,7 +1016,9 @@ pub fn diff(job: &DiffJob) -> Result<DiffReport, Error> {
     let mut first = Reader::open(&job.a)?;
     let mut second = Reader::open(&job.b)?;
     if first.is_images() != second.is_images() {
-        return Err(Error::invalid("diff compares two videos or two PNG directories, not a video with a directory"));
+        return Err(Error::invalid(
+            "diff compares two videos, two PNG directories, or two PNG files — not a video with PNG images",
+        ));
     }
     let (numbers_a, numbers_b) = (first.numbers(), second.numbers());
     let shared: Vec<u32> = numbers_a.iter().copied().filter(|number| numbers_b.binary_search(number).is_ok()).collect();
@@ -1074,6 +1106,13 @@ impl Reader {
                 return Err(Error::invalid(format!("{} holds two frames numbered {}", path.display(), pair[0].0)));
             }
             Ok(Self::Images(frames))
+        } else if is_png(path) {
+            let metadata =
+                std::fs::metadata(path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
+            if !metadata.is_file() {
+                return Err(Error::invalid(format!("{} is not a PNG file", path.display())));
+            }
+            Ok(Self::Images(vec![(0, path.to_path_buf())]))
         } else {
             let killer = DecoderKill::default();
             let source = VideoSource::open(path, &killer)?;
@@ -1222,8 +1261,65 @@ fn bench_run(source: &Source, dir: &Path, level: usize, cancel: &Cancel) -> Resu
     Ok(summary)
 }
 
-fn is_png(path: &Path) -> bool {
+pub(crate) fn is_png(path: &Path) -> bool {
     path.extension().and_then(OsStr::to_str).is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+}
+
+const ONION_WEIGHTS: [u8; 3] = [77, 46, 26];
+
+fn apply_onion_skin(thumbnails: &[(u32, Frame)]) -> Result<Vec<(u32, Frame)>, Error> {
+    let mut out = Vec::with_capacity(thumbnails.len());
+    for (position, (index, current)) in thumbnails.iter().enumerate() {
+        let start = position.saturating_sub(ONION_WEIGHTS.len());
+        let priors: Vec<&Frame> = thumbnails[start..position].iter().map(|(_, frame)| frame).collect();
+        out.push((*index, onion_composite(current, &priors)?));
+    }
+    Ok(out)
+}
+
+fn onion_composite(current: &Frame, priors: &[&Frame]) -> Result<Frame, Error> {
+    let size = current.size();
+    let mut data = current.data().to_vec();
+    let trail: Vec<(&Frame, u8)> = priors.iter().rev().copied().zip(ONION_WEIGHTS).collect();
+    for (prior, weight) in trail.into_iter().rev() {
+        if prior.size() != size {
+            return Err(Error::invalid(format!(
+                "onion-skin frames differ in size: {}x{} vs {}x{}",
+                size.width,
+                size.height,
+                prior.size().width,
+                prior.size().height
+            )));
+        }
+        blend_over_straight(&mut data, prior.data(), weight);
+    }
+    Ok(Frame::new(size, data)?)
+}
+
+fn blend_over_straight(dst: &mut [u8], src: &[u8], weight: u8) {
+    let weight = u32::from(weight);
+    for (target, source) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
+        let sa = (u32::from(source[3]) * weight + 127) / 255;
+        if sa == 0 {
+            continue;
+        }
+        if sa == 255 {
+            *target = [source[0], source[1], source[2], 255];
+            continue;
+        }
+        let da = u32::from(target[3]);
+        let inv_sa = 255 - sa;
+        let out_a_scaled = sa * 255 + da * inv_sa;
+        if out_a_scaled == 0 {
+            *target = [0, 0, 0, 0];
+            continue;
+        }
+        for channel in 0..3 {
+            let numer = u32::from(source[channel]) * sa * 255 + u32::from(target[channel]) * da * inv_sa;
+            target[channel] = ((numer + out_a_scaled / 2) / out_a_scaled) as u8;
+        }
+        target[3] = ((out_a_scaled + 127) / 255) as u8;
+    }
 }
 
 fn write_output(path: &Path, frame: &Frame) -> Result<(), Error> {
@@ -1421,5 +1517,132 @@ mod tests {
     fn a_contact_sheet_leaves_room_for_its_margins_gaps_and_labels() {
         assert_eq!(sheet_dimensions(4, 2, 320, 180), (664, 436));
         assert_eq!(label_width("f120  4.00s", LABEL_SCALE), 132);
+    }
+
+    fn pixel_frame(width: u32, height: u32, fill: [u8; 4], box_at: Option<(u32, u32, [u8; 4])>) -> Frame {
+        let mut data = vec![0u8; width as usize * height as usize * 4];
+        for pixel in data.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&fill);
+        }
+        if let Some((bx, by, color)) = box_at {
+            let idx = (by as usize * width as usize + bx as usize) * 4;
+            data[idx..idx + 4].copy_from_slice(&color);
+        }
+        Frame::new(FrameSize::new(width, height), data).expect("valid frame")
+    }
+
+    fn pixel_at(frame: &Frame, x: u32, y: u32) -> [u8; 4] {
+        let idx = (y as usize * frame.size().width as usize + x as usize) * 4;
+        frame.data()[idx..idx + 4].try_into().expect("pixel")
+    }
+
+    #[test]
+    fn onion_composite_blends_prior_frames_with_decaying_alpha_and_is_deterministic() {
+        let black = [0, 0, 0, 255];
+        let red = [255, 0, 0, 255];
+        let f0 = pixel_frame(5, 1, black, Some((0, 0, red)));
+        let f1 = pixel_frame(5, 1, black, Some((1, 0, red)));
+        let f2 = pixel_frame(5, 1, black, Some((2, 0, red)));
+        let f3 = pixel_frame(5, 1, black, Some((3, 0, red)));
+
+        let out_a = onion_composite(&f3, &[&f0, &f1, &f2]).expect("composites");
+        let out_b = onion_composite(&f3, &[&f0, &f1, &f2]).expect("determinism");
+        assert_eq!(out_a.data(), out_b.data());
+
+        let r_curr = pixel_at(&out_a, 3, 0)[0];
+        let r_prev1 = pixel_at(&out_a, 2, 0)[0];
+        let r_prev2 = pixel_at(&out_a, 1, 0)[0];
+        let r_prev3 = pixel_at(&out_a, 0, 0)[0];
+        let bg = pixel_at(&out_a, 4, 0);
+        assert_eq!(bg, black);
+        assert!(r_curr > r_prev1 && r_prev1 > r_prev2 && r_prev2 > r_prev3 && r_prev3 > 0, "{out_a:?}");
+    }
+
+    #[test]
+    fn onion_composite_handles_transparent_backgrounds_and_mismatched_sizes() {
+        let clear = [0, 0, 0, 0];
+        let blue = [0, 128, 255, 255];
+        let prior = pixel_frame(3, 1, clear, Some((0, 0, blue)));
+        let curr = pixel_frame(3, 1, clear, Some((2, 0, blue)));
+        let out = onion_composite(&curr, &[&prior]).expect("transparent onion");
+        assert_eq!(pixel_at(&out, 0, 0), [0, 128, 255, ONION_WEIGHTS[0]]);
+        assert_eq!(pixel_at(&out, 2, 0), blue);
+        assert_eq!(pixel_at(&out, 1, 0), clear);
+
+        let wrong_size = pixel_frame(4, 1, clear, None);
+        assert!(onion_composite(&curr, &[&wrong_size]).is_err());
+    }
+
+    #[test]
+    fn onion_strip_renders_ghost_trails_into_sheet() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = dir.path().join("moving.tsx");
+        std::fs::write(
+            &entry,
+            r##"import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <View style={{ position: "absolute", left: frame() * 20, top: 20, width: 20, height: 20, backgroundColor: "#ff0000" }} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="moving" width={120} height={60} fps={30} durationInFrames={4} component={Scene} />);
+"##,
+        )
+        .expect("entry");
+        let plain_path = dir.path().join("plain.png");
+        let onion_a_path = dir.path().join("onion-a.png");
+        let onion_b_path = dir.path().join("onion-b.png");
+
+        let mut plain_job = StripJob::new(&entry, &plain_path);
+        plain_job.source.scale = 1.0;
+        plain_job.sampling = Sampling::Count(4);
+        plain_job.columns = 4;
+        let plain_summary = strip(&plain_job).expect("plain strip");
+
+        let mut onion_job_a = StripJob::new(&entry, &onion_a_path);
+        onion_job_a.source = plain_job.source.clone();
+        onion_job_a.sampling = Sampling::Count(4);
+        onion_job_a.columns = 4;
+        let onion_summary = strip_with(&onion_job_a, &StripOptions::new().with_onion(true)).expect("onion strip");
+
+        let mut onion_job_b = onion_job_a.clone();
+        onion_job_b.output = onion_b_path.clone();
+        strip_with(&onion_job_b, &StripOptions::new().with_onion(true)).expect("second onion strip");
+
+        assert_eq!((plain_summary.width, plain_summary.height), (onion_summary.width, onion_summary.height));
+        assert_eq!(plain_summary.frames, onion_summary.frames);
+        let plain_bytes = std::fs::read(&plain_path).expect("plain bytes");
+        let onion_a_bytes = std::fs::read(&onion_a_path).expect("onion a bytes");
+        let onion_b_bytes = std::fs::read(&onion_b_path).expect("onion b bytes");
+        assert_ne!(plain_bytes, onion_a_bytes);
+        assert_eq!(onion_a_bytes, onion_b_bytes);
+    }
+
+    #[test]
+    fn diff_compares_two_single_png_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let a = dir.path().join("a.png");
+        let b = dir.path().join("b.png");
+        let c = dir.path().join("c.png");
+        let out = dir.path().join("diff.png");
+        write_png(&a, &pixel_frame(8, 6, [10, 20, 30, 255], None)).expect("a");
+        write_png(&b, &pixel_frame(8, 6, [10, 20, 30, 255], None)).expect("b");
+        write_png(&c, &pixel_frame(8, 6, [250, 20, 30, 255], None)).expect("c");
+
+        let same = diff(&DiffJob { a: a.clone(), b, threshold: DEFAULT_THRESHOLD, output: out.clone() }).expect("same");
+        assert!(same.passed());
+        assert_eq!(same.similarities, vec![1.0]);
+        assert!(same.image.is_none());
+
+        let changed = diff(&DiffJob { a, b: c, threshold: DEFAULT_THRESHOLD, output: out.clone() }).expect("changed");
+        assert!(!changed.passed());
+        assert_eq!(changed.worst.map(|(frame, _)| frame), Some(0));
+        assert!(out.is_file());
     }
 }

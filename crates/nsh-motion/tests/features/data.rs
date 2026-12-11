@@ -371,7 +371,7 @@ fn the_mcp_server_answers_tools_and_keeps_paths_inside_its_directory() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(names, ["compositions", "still", "render", "skill"]);
+    assert_eq!(names, ["compositions", "still", "render", "strip", "check", "diff", "inspect", "doctor", "skill"]);
     assert_eq!(replies[2]["result"]["isError"], false);
     assert!(replies[2]["result"]["content"][0]["text"].as_str().is_some_and(|text| text.contains("\"data\"")));
     assert_eq!(replies[3]["result"]["isError"], false);

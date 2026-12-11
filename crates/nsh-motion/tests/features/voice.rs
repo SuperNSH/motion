@@ -124,8 +124,8 @@ fn an_unchanged_scene_is_read_from_the_cache_and_not_synthesised_again() {
     assert_eq!(calls(dir.path()), ["|Cached line here."]);
     let cached_wav = std::fs::read(dir.path().join("voice.wav")).expect("the second WAV");
     assert_eq!(cached_wav, fresh_wav, "a scene from the cache gives the same WAV as a fresh one");
-    let entries: Vec<String> = std::fs::read_dir(dir.path().join(".nsh/voice-cache"))
-        .expect("the cache lives in .nsh")
+    let entries: Vec<String> = std::fs::read_dir(dir.path().join(".nsh-motion/voice-cache"))
+        .expect("the cache lives in .nsh-motion")
         .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries.len(), 1, "{entries:?}");
@@ -145,7 +145,8 @@ fn a_failed_engine_run_leaves_no_audio_behind_in_the_cache() {
         cli(dir.path(), &["voice", "talk.txt", "-o", "voice.wav", "--engine", "command", "--command", &template]);
     assert!(!output.status.success());
     assert!(!dir.path().join("voice.wav").exists());
-    let leftovers = std::fs::read_dir(dir.path().join(".nsh/voice-cache")).expect("the cache lives in .nsh").count();
+    let leftovers =
+        std::fs::read_dir(dir.path().join(".nsh-motion/voice-cache")).expect("the cache lives in .nsh-motion").count();
     assert_eq!(leftovers, 0, "a failed run must not leave its raw audio in the cache");
 }
 

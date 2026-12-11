@@ -22,8 +22,8 @@
                           ▼
                  nsh_media::OrderedWriter
                           ▼
-                        ffmpeg ── rawvideo RGBA or NV12 → H.264/HEVC/HEVC with alpha/ProRes/VP9 + AAC/Opus
-                        AVFoundation (macOS) ── BGRA buffers → H.264/HEVC/HEVC with alpha (.mov)/ProRes + AAC
+                        ffmpeg ── rawvideo RGBA or NV12 → H.264/HEVC/HEVC with alpha/ProRes/VP9 + AAC/Opus (NEON/AVX2 SIMD NV12)
+                        AVFoundation (macOS) ── BGRA CVPixelBuffers (aarch64 NEON swizzle/premul) → H.264/HEVC/HEVC with alpha (.mov)/ProRes + AAC
                         Media Foundation (Windows) ── NV12 buffers → H.264/HEVC + AAC, MP4
                         GStreamer (Linux) ── NV12 on stdin → gst-launch-1.0 → H.264/HEVC/VP9 + AAC/Opus
 ```
@@ -33,14 +33,21 @@
 | thread | owns | notes |
 |---|---|---|
 | engine (`nsh-motion-engine`) | `LocalEngine`, `nsh_scene::Scene`, `SkiaTextEngine`, a preload-only `Painter` | Steps frames **in order from 0**, applies batches, ticks the scene at `k / fps`, builds the display list and sends it to the paint queue. Image decodes are checked here before painting. |
-| painters (`nsh-motion-paint-N`) | one `nsh_render::Painter` each, and one blend accumulator | Dequeue lists from the queue every segment shares, paint into a pooled buffer (straight RGBA, or NV12 for opaque 4:2:0 video), or average a frame's sub-frame lists, and hand it to the sink. A repeated display list reuses the last 64 painted frames (up to 512 MB). A `Painter` owns Skia objects and is created inside the thread. |
+| painters (`nsh-motion-paint-N`) | one `nsh_render::Painter` each, and one blend accumulator | Dequeue lists from the queue every segment shares, compute tight `SaveLayer*` device bounds (`bounds.rs`), cache unchanged balanced display-item prefixes as `surface.image_snapshot()` (`PrefixSnapshot`, restoring via `BlendMode::Src` before painting trailing items), share decoded images (`ImageStore`, 512 MB) and fonts (64 MB cache), paint into a pooled buffer (straight RGBA, or BT.709 NV12 via NEON/AVX2 SIMD for opaque 4:2:0 video), or average a frame's sub-frame lists, and hand it to the sink. A repeated display list reuses the last 64 painted frames (up to 512 MB). A `Painter` owns Skia objects and is created inside the thread. |
 | pump (`nsh-motion-pump`) | `OrderedWriter` | Writes frames to the encoder (ffmpeg, or the platform's native encoder) strictly by output index. A frame whose display-list hash equals the previous painted frame's is not repainted: the pump repeats the previous pixels. |
 | writer (`nsh-media-writer`) | ffmpeg's stdin, or the native encoder | Owned by `OrderedWriter`; drains ffmpeg's stderr on its own thread. The native encoder runs on this thread too and interleaves audio with video. Media Foundation starts COM and Media Foundation on this thread, with the first frame. |
 | caller | the progress callback | Receives an event per stepped frame and per written frame. |
 
 All handoffs are bounded channels, so a slow encoder back-pressures the painters and the engine
 instead of buffering a whole video in memory. With `--segments` the segments share the painter queue,
-the engine routes each frame to the encoder that owns it, and at most N encoders run at once.
+the engine routes each frame to the encoder that owns it, and at most N encoders run at once; adding `--cache [DIR]`
+(default `.nsh-motion/cache/segments`) hashes normalized bundle bytes, canonical `props` JSON, composition id, segment
+frame range, dimensions, scale, fps, codec, rate-control/encoding flags, background alpha, motion blur, container
+extension and a `fonts/` fingerprint (`segment_cache_key`) with `blake3`, reusing matching segment files directly and
+committing misses atomically via temp file + rename (bypassed when `--frame-hashes` is set). `--timings <PATH>`
+(`Profiler`) writes JSON stage durations (`bundle_ms`, `audio_prepass_ms`, `step_ms`, `paint_ms`, `encode_ms`,
+`total_ms`) plus frame, held-frame and `cache_hits` counts, and hidden `--encoder null` (`LaneTarget::Null` /
+`pump_null`) drains ordered frames without an encoder to benchmark pipeline throughput.
 `--concurrency` only changes how many painters exist; it never changes the frame content.
 
 ## Why one engine and N painters
@@ -95,9 +102,10 @@ replaces them. A screen layer wraps the whole frame. A transition's list keeps t
 moment it starts (the whole screen, for a screen transition), so painters need no state between frames.
 
 The program runs on one wgpu device per render job (`nsh_render::Gpu`). The device opens on the engine thread at the first
-shader the job needs, so a composition without shaders never touches the GPU. Painters share it: each one builds its own pictures and waits for
-its own frame, and no lock is held while a frame is waited for. A program's pipeline is compiled once per program and
-kept. Frames are premultiplied RGBA8, read back as the painter's input.
+shader the job needs, so a composition without shaders never touches the GPU. Painters share it: each one builds its own pictures,
+submits work, and polls on its own `submission_index` (`PollType::Wait`) so concurrent painters do not stall on another painter's
+GPU work, and no lock is held while waiting. A program's pipeline is compiled once per program and kept. Frames are
+premultiplied RGBA8, read back as the painter's input.
 
 The hash covers each program's hash, its uniform words, its box, scale, progress, overflow and render scale, its
 transition's picture, and `nsh.time` only for a program that reads it. A still shader's held frames repeat.
@@ -127,8 +135,10 @@ without views never opens one.
 ffmpeg's inputs are fixed when it starts, so clips must be known before the first frame is encoded. The native
 encoder builds its audio composition at the same point.
 `<Audio>` registers a clip when the component mounts, which can be inside a `<Sequence>` that shows
-much later. Video renders therefore make a cheap engine-only pre-pass over 0..duration-1 to collect
-`driver.audio_clips()`; painting then runs a second engine from frame 0.
+much later. Video renders first check `bundle_may_emit_audio(&bundle)` (whether Rolldown retained the
+`"nsh-motion:audio"` clip poster); only unmuted video renders whose bundle can emit audio run the cheap
+engine-only `collect_audio` pre-pass over 0..duration-1 before painting starts from frame 0, while silent
+compositions skip the pre-pass completely.
 
 The Windows and Linux native encoders mix the clips in Rust (`crates/nsh-media/src/mix.rs`). Each clip is decoded with symphonia
 (the MP3 and Vorbis decoders trim their own encoder delay; MP4 edit lists are read by `mp4.rs`), resampled to 48 kHz with a Kaiser-windowed sinc kernel, downmixed to stereo and summed at its
@@ -179,19 +189,34 @@ A render still builds its own scratch app. Its bundle carries no player code and
 only through the `nsh-motion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
 and `index.tsx` gained the registry and the preview branch, which a render never runs.
 
+For audio playback, `preview::prepare` (`prepare_entry_audio`) scans the entry's compositions (`detect_all_audio`) and
+pre-mixes audible tracks into `.nsh-motion/audio/preview-<stem>-<index>.wav` via `mix_preview_audio` (using ffmpeg when
+installed, or `mix_wav_clips_to_file` at 48 kHz stereo PCM16 in Rust), writing `.nsh-motion/preview-audio-<stem>.ts` to
+register `globalThis.__nshMotionPreviewAudio` before the entry loads. Inside NSH, `tsx/player.tsx` plays that WAV (or
+an explicit `audioSrc`) via NSH's `AudioPlayer`, syncing seeks within `0.18 s` drift, `0.5..=2.0` playback rates, volume
+and mute controls; `preview.rs` also provides host-side `PreviewAudioPlayer` (`AudioBackend::{Afplay, Ffplay}`, slicing
+WAV frames for `afplay` seeks or using `-ss`/`-volume`/`atempo` for `ffplay`).
+
 ## Exact preview
 
 `nsh-motion preview <entry> --exact` runs the render's own pipeline behind a small HTTP server on 127.0.0.1
-(`crates/nsh-motion/src/exact.rs`; the page is `exact.html`). Each composition has a stage thread that owns a
-`render::Stepper` (driver, scene, image preloader) and a `FramePainter`. `Stepper::step` is the per-frame loop of
-`render::run`, so a frame in the page is the frame a render writes. The engine only steps forward: a frame behind it
-restarts from frame 0. Of the requests queued behind a stage, the newest is answered and the others get a 503; the page
-asks again. While idle, a stage renders the 30 frames after the last one it answered into an LRU of encoded frames
-(256 MB, keyed by version, composition, frame, scale and format). A save rebuilds on a worker after a 100 ms debounce.
-A successful build starts a new version and retires the stages; a failed one keeps the version and sets the error.
-Frame and audio URLs carry the version, so a stale page gets 410. The audio is one file per version and composition, `.m4a` or `.wav` as the route
-names it, made by the render's audio pass. Props are posted to `POST /api/props` and rebuild the composition; the
-console and the timeline come from `/api/state` and `/api/timeline`, which only a studio build records.
+(`crates/nsh-motion/src/exact.rs`; the page is `exact.html`). Each composition has a stage thread that manages a pool of
+up to 8 `Engine` checkpoints (`Stepper` + `FramePainter`), an in-memory display-list cache (`SteppedCache`: up to 64 MiB
+/ 512 `CachedStep` entries repainted directly via `cached_painter` without re-stepping JS), and an encoded frame LRU
+(`CACHE_BYTES`: 256 MB, keyed by version, composition, frame, scale and format). `Stepper::step` is the per-frame loop of
+`render::run`, so a frame in the page is the exact frame a render writes.
+
+To make backward scrubbing instantaneous without losing determinism, each stage selects the closest engine checkpoint at
+or before the requested frame, captures a 16-frame lookbehind window of display lists when seeking backwards, and while
+idle (for compositions longer than 32 frames) incrementally advances background checkpoints across gaps in 8-frame chunks.
+Of requests queued behind a stage, the newest is answered and older superseded requests receive 503 so the page can retry;
+while idle, the stage also prefetches up to 30 frames past the last answered frame. Backward seeks produce pixels
+bit-identical to forward playback (including with motion blur).
+
+A save rebuilds on a worker after a 100 ms debounce. A successful build starts a new version and retires the stages; a failed
+one keeps the version and sets the error. Frame and audio URLs carry the version, so a stale page gets 410. The audio is
+one file per version and composition, `.m4a` or `.wav`, made by the render's audio pass. Props are posted to `POST /api/props`
+and rebuild the composition; the console and timeline come from `/api/state` and `/api/timeline`, which only a studio build records.
 
 ## Apps with Rust crates
 
@@ -218,14 +243,19 @@ is read from its source path, and any other path from the app's directory. The r
 | crate | role | depends on |
 |---|---|---|
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
-| `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, straight RGBA) and `Gpu` (shader programs, wgpu) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
-| `crates/nsh-media` | PNG stills, ffmpeg encoder subprocess, native encoders (AVFoundation on macOS, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), NV12/BT.709 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`; `symphonia` on Windows and Linux (and in the tests on macOS); on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
-| `crates/nsh-motion` | TSX bundling, frame driver, render pipeline, CLI | all of the above, `nsh-engine`, `clap` |
+| `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, tight layer bounds, static-prefix pixel snapshot cache, `ImageStore`) and `Gpu` (shader programs, wgpu per-submission waits) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
+| `crates/nsh-motion-3d` | CPU PBR rasterizer, shadow map, glTF loader (PNG/JPEG/WebP textures, sampler wrap/filter, `alphaMode`), extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `image`, `image-webp`, `base64`, `skrifa`, `serde_json`, `rayon` |
+| `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`; `symphonia` on Windows and Linux (and in the tests on macOS); on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
+| `crates/nsh-motion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 9-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
+
+Release binaries build with thin LTO (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` in `Cargo.toml`).
 
 The authoring module lives in `tsx/` and is embedded into the binary (`include_str!`) and extracted
 into a scratch app for every build, so a bare `import … from "nsh-motion"` resolves without a
-package install. Fonts are bundled in `crates/nsh-render/fonts` (Inter, SIL OFL); system fonts are
-off unless `--system-fonts`.
+package install. `tsx/geo.tsx` bounds map/globe projections, country fills, graticule lines, `Path2D` country/globe
+outlines, routes and diagram layouts in deterministic LRU caches (normalizing `-0` keys, plus per-mount layout caches
+in `Gantt` and `CycleDiagram`) so repeated frames skip re-projection and path reconstruction. Fonts are bundled in
+`crates/nsh-render/fonts` (Inter, SIL OFL); system fonts are off unless `--system-fonts`.
 
 ## Threading and safety invariants
 

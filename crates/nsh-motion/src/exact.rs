@@ -22,13 +22,15 @@ use std::{
 
 use nsh_core::{ApproxTextEngine, Points, Size};
 use nsh_media::{DecoderKill, Frame};
+use nsh_render::FontRegistry;
 use serde_json::{Value, json};
 
 use crate::{
     AudioClip, Cancel, Driver, Error,
+    assets::AssetResolver,
     bundle::{Bundle, CompileOptions, Extensions, compile_with},
     driver::{CompositionMeta, StudioInfo},
-    render::{self, FramePainter, StepSetup, Stepper},
+    render::{self, FramePainter, StepSetup, Stepped, Stepper},
     watch::snapshot,
 };
 
@@ -61,6 +63,13 @@ const PREFETCH: u32 = 30;
 
 /// The encoded frames kept in memory.
 const CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+const STEPPED_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const STEPPED_CACHE_ENTRIES: usize = 512;
+const MAX_CHECKPOINTS: usize = 8;
+const LOOKBEHIND_FRAMES: u32 = 16;
+const CHECKPOINT_MIN_DURATION: u32 = 32;
+const CHECKPOINT_CHUNK: u32 = 8;
 
 /// The JPEG quality of a frame without alpha.
 const JPEG_QUALITY: u8 = 85;
@@ -339,13 +348,44 @@ impl AudioFormat {
     }
 }
 
+#[derive(Clone, Default)]
+struct DecoderGroup(Arc<Mutex<DecoderGroupState>>);
+
+#[derive(Default)]
+struct DecoderGroupState {
+    next_id: u64,
+    entries: Vec<(u64, DecoderKill)>,
+}
+
+impl DecoderGroup {
+    fn register(&self) -> (u64, DecoderKill) {
+        let kill = DecoderKill::default();
+        let mut state = lock(&self.0);
+        state.next_id += 1;
+        let id = state.next_id;
+        state.entries.push((id, kill.clone()));
+        (id, kill)
+    }
+
+    fn remove(&self, id: u64) {
+        lock(&self.0).entries.retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    fn kill_all(&self) {
+        let kills: Vec<DecoderKill> = lock(&self.0).entries.iter().map(|(_, kill)| kill.clone()).collect();
+        for kill in kills {
+            kill.kill_all();
+        }
+    }
+}
+
 /// A composition's stage as the server holds it: its queue, the flag that retires its thread, and the killer of its
 /// video decoders, which all of the stage's engines share.
 struct Stage {
     id: u64,
     requests: Sender<Request>,
     retired: Cancel,
-    decoders: DecoderKill,
+    decoders: DecoderGroup,
 }
 
 impl Drop for Stage {
@@ -358,7 +398,7 @@ impl Drop for Stage {
 /// A stage's thread with the killer of its decoders, which ends a read blocked on one when the server stops.
 struct StageThread {
     handle: JoinHandle<()>,
-    decoders: DecoderKill,
+    decoders: DecoderGroup,
 }
 
 struct Built {
@@ -403,7 +443,7 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
         Err(error) => code_frame(&shared.entry, &error.to_string()),
         Ok(_) => None,
     };
-    let (message, retired_audio) = {
+    let (message, retired_audio, prune_before) = {
         let mut stages = lock(&shared.stages);
         let mut state = lock(&shared.state);
         // Checked under the lock that stop clears the bundle under: a build that ends after stop is dropped here.
@@ -411,6 +451,7 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
             return;
         }
         let mut retired_audio = None;
+        let mut prune_before = None;
         match built {
             Ok(built) => {
                 state.version += 1;
@@ -421,14 +462,18 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
                 // The old stages hold the old bundle: they retire now and their threads end at their next step.
                 stages.clear();
                 retired_audio = Some(std::mem::take(&mut state.cancel));
+                prune_before = Some(state.version);
             }
             Err(error) => {
                 state.error = Some(ErrorInfo { code: error.code(), message: error.to_string(), frame: error_frame })
             }
         }
-        (version_message(&state).to_string(), retired_audio)
+        (version_message(&state).to_string(), retired_audio, prune_before)
     };
     notify(shared, message);
+    if let Some(version) = prune_before {
+        lock(&shared.cache).retain(|key| key.version >= version);
+    }
     if let Some(cancel) = retired_audio {
         cancel.cancel();
         lock(&shared.timelines).clear();
@@ -1568,7 +1613,7 @@ fn stage_for(
     }
     let (requests, queue) = mpsc::channel();
     let retired = Cancel::new();
-    let decoders = DecoderKill::default();
+    let decoders = DecoderGroup::default();
     let id = shared.stage_serial.fetch_add(1, Ordering::SeqCst);
     let job = StageJob {
         bundle,
@@ -1658,10 +1703,102 @@ impl<K: Ord + Clone> FrameCache<K> {
         self.entries.contains_key(key)
     }
 
+    fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        let Self { entries, by_age, used, .. } = self;
+        entries.retain(|key, (bytes, age)| {
+            if keep(key) {
+                true
+            } else {
+                *used -= bytes.len();
+                by_age.remove(age);
+                false
+            }
+        });
+    }
+
     #[cfg(test)]
     fn used(&self) -> usize {
         self.used
     }
+}
+
+#[derive(Clone)]
+struct CachedStep {
+    stepped: Arc<Stepped>,
+    fonts: Arc<FontRegistry>,
+}
+
+struct SteppedCache {
+    max_bytes: usize,
+    max_entries: usize,
+    used: usize,
+    clock: u64,
+    entries: BTreeMap<(u32, u32), (CachedStep, usize, u64)>,
+    by_age: BTreeMap<u64, (u32, u32)>,
+}
+
+impl SteppedCache {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self { max_bytes, max_entries, used: 0, clock: 0, entries: BTreeMap::new(), by_age: BTreeMap::new() }
+    }
+
+    fn get(&mut self, key: (u32, u32)) -> Option<CachedStep> {
+        let (step, _, age) = self.entries.get_mut(&key)?;
+        let old = *age;
+        self.clock += 1;
+        *age = self.clock;
+        let step = step.clone();
+        self.by_age.remove(&old);
+        self.by_age.insert(self.clock, key);
+        Some(step)
+    }
+
+    fn insert(&mut self, key: (u32, u32), step: CachedStep) {
+        let bytes = stepped_bytes(&step.stepped);
+        if let Some((_, old_bytes, age)) = self.entries.remove(&key) {
+            self.used -= old_bytes;
+            self.by_age.remove(&age);
+        }
+        if bytes > self.max_bytes || self.max_entries == 0 {
+            return;
+        }
+        while self.entries.len() >= self.max_entries || self.used + bytes > self.max_bytes {
+            let Some((_, oldest)) = self.by_age.pop_first() else { break };
+            if let Some((_, old_bytes, _)) = self.entries.remove(&oldest) {
+                self.used -= old_bytes;
+            }
+        }
+        self.clock += 1;
+        self.used += bytes;
+        self.entries.insert(key, (step, bytes, self.clock));
+        self.by_age.insert(self.clock, key);
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+fn stepped_bytes(stepped: &Stepped) -> usize {
+    let mut total = 128usize;
+    for (list, _) in &stepped.parts {
+        total = total.saturating_add(256).saturating_add(list.len().saturating_mul(128));
+        list.visit(&mut |item| {
+            if let nsh_scene::DisplayItem::Image(image) = item
+                && let Some(pixels) = &image.pixels
+            {
+                let bytes = (pixels.width as usize).saturating_mul(pixels.height as usize).saturating_mul(4);
+                total = total.saturating_add(bytes);
+            }
+        });
+    }
+    total
 }
 
 /// A frame request waiting for its stage. The stage answers on 'reply'.
@@ -1684,7 +1821,7 @@ struct StageJob {
     requests: Receiver<Request>,
     gpu: Arc<nsh_render::Gpu>,
     views: Arc<nsh_render::ViewsDevice>,
-    decoders: DecoderKill,
+    decoders: DecoderGroup,
 }
 
 /// How long an idle stage waits for a request before it checks for a stop.
@@ -1693,37 +1830,8 @@ const IDLE_WAIT: Duration = Duration::from_millis(50);
 /// The stage thread: answers the newest request, prefetches while idle, and ends when the server stops or the
 /// stage is retired.
 fn run_stage(job: StageJob) {
-    let StageJob {
-        bundle,
-        composition,
-        props,
-        version,
-        duration,
-        stop,
-        retired,
-        cache,
-        requests,
-        gpu,
-        views,
-        decoders,
-    } = job;
-    let mut worker = Worker {
-        bundle,
-        composition,
-        props,
-        version,
-        duration,
-        stop,
-        retired,
-        cache,
-        gpu,
-        views,
-        decoders,
-        images: nsh_render::ImageStore::default(),
-        engine: None,
-        last: None,
-        prefetch_next: 0,
-    };
+    let mut worker = Worker::new(job);
+    let requests = worker.requests.take().expect("stage requests");
     let mut queue: Vec<Request> = Vec::new();
     while !worker.halted() {
         queue.extend(requests.try_iter());
@@ -1739,6 +1847,10 @@ fn run_stage(job: StageJob) {
         }
         if worker.prefetch_due() {
             worker.prefetch_one(&requests, &mut queue);
+            continue;
+        }
+        if worker.checkpoint_due() {
+            worker.checkpoint_step(&requests, &mut queue);
             continue;
         }
         match requests.recv_timeout(IDLE_WAIT) {
@@ -1764,13 +1876,16 @@ struct Engine {
     painter: FramePainter,
     /// The next frame the engine steps.
     next: u32,
+    decoder_id: u64,
     /// The decoders of the engine's video pictures: killed when the engine goes, so a blocked read ends.
     decoders: DecoderKill,
+    decoder_group: DecoderGroup,
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
         self.decoders.kill_all();
+        self.decoder_group.remove(self.decoder_id);
     }
 }
 
@@ -1780,6 +1895,7 @@ impl Engine {
     fn start(worker: &Worker, scale: f32) -> Result<Self, Error> {
         let stop = worker.stop.clone();
         let retired = worker.retired.clone();
+        let (decoder_id, decoders) = worker.decoders.register();
         let stepper = Stepper::start(
             &worker.bundle,
             StepSetup {
@@ -1788,7 +1904,7 @@ impl Engine {
                 composition: Some(&worker.composition),
                 motion_blur: None,
                 system_fonts: false,
-                decoders: worker.decoders.clone(),
+                decoders: decoders.clone(),
                 gpu: Some(worker.gpu.clone()),
                 views: Some(worker.views.clone()),
                 warnings: true,
@@ -1798,7 +1914,15 @@ impl Engine {
             move || stop.is_cancelled() || retired.is_cancelled(),
         )?;
         let painter = FramePainter::new(&stepper.assets(), stepper.fonts(), worker.gpu.clone(), worker.images.clone());
-        Ok(Self { scale_bits: scale.to_bits(), stepper, painter, next: 0, decoders: worker.decoders.clone() })
+        Ok(Self {
+            scale_bits: scale.to_bits(),
+            stepper,
+            painter,
+            next: 0,
+            decoder_id,
+            decoders,
+            decoder_group: worker.decoders.clone(),
+        })
     }
 
     /// Steps one frame without building its lists.
@@ -1808,15 +1932,21 @@ impl Engine {
         Ok(())
     }
 
-    /// Steps and paints the next frame, encoded as `format`.
-    fn paint(&mut self, format: Format) -> Result<Vec<u8>, Error> {
+    fn step_and_capture(&mut self) -> Result<CachedStep, Error> {
         let stepped = self
             .stepper
             .step(self.next, true)?
             .ok_or_else(|| Error::engine("the stepper built no lists for a frame it painted"))?;
-        let frame = self.painter.paint(&stepped)?;
         self.next += 1;
-        encode(&frame, format)
+        Ok(CachedStep { stepped: Arc::new(stepped), fonts: self.stepper.fonts() })
+    }
+
+    /// Steps and paints the next frame, encoded as `format`.
+    fn paint_and_capture(&mut self, format: Format) -> Result<(CachedStep, Vec<u8>), Error> {
+        let cached = self.step_and_capture()?;
+        let frame = self.painter.paint(&cached.stepped)?;
+        let bytes = encode(&frame, format)?;
+        Ok((cached, bytes))
     }
 }
 
@@ -1827,7 +1957,14 @@ fn encode(frame: &Frame, format: Format) -> Result<Vec<u8>, Error> {
     })
 }
 
-/// A stage's state: its composition on one bundle, its engine and the prefetch cursor.
+#[cfg(test)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkerStats {
+    stepped_cache_hits: u64,
+    engine_starts: u64,
+}
+
+/// A stage's state: its composition on one bundle, its engines, checkpoints and the prefetch cursor.
 struct Worker {
     bundle: Arc<Bundle>,
     composition: String,
@@ -1837,19 +1974,66 @@ struct Worker {
     stop: Cancel,
     retired: Cancel,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
+    requests: Option<Receiver<Request>>,
     gpu: Arc<nsh_render::Gpu>,
     views: Arc<nsh_render::ViewsDevice>,
     /// The decoded images and SVGs, shared by every engine this stage starts.
     images: nsh_render::ImageStore,
-    /// The killer of this stage's decoders, shared by every engine it starts.
-    decoders: DecoderKill,
-    engine: Option<Engine>,
+    decoders: DecoderGroup,
+    assets: Option<AssetResolver>,
+    engines: Vec<Engine>,
+    checkpoint_builder: Option<(u32, Engine)>,
+    stepped_cache: SteppedCache,
+    cached_painter: Option<(Arc<FontRegistry>, FramePainter)>,
     last: Option<Wanted>,
     /// The next frame the idle prefetch renders.
     prefetch_next: u32,
+    #[cfg(test)]
+    stats: WorkerStats,
 }
 
 impl Worker {
+    fn new(job: StageJob) -> Self {
+        Self {
+            bundle: job.bundle,
+            composition: job.composition,
+            props: job.props,
+            version: job.version,
+            duration: job.duration,
+            stop: job.stop,
+            retired: job.retired,
+            cache: job.cache,
+            requests: Some(job.requests),
+            gpu: job.gpu,
+            views: job.views,
+            images: nsh_render::ImageStore::default(),
+            decoders: job.decoders,
+            assets: None,
+            engines: Vec::new(),
+            checkpoint_builder: None,
+            stepped_cache: SteppedCache::new(STEPPED_CACHE_BYTES, STEPPED_CACHE_ENTRIES),
+            cached_painter: None,
+            last: None,
+            prefetch_next: 0,
+            #[cfg(test)]
+            stats: WorkerStats::default(),
+        }
+    }
+
+    fn note_stepped_hit(&mut self) {
+        #[cfg(test)]
+        {
+            self.stats.stepped_cache_hits += 1;
+        }
+    }
+
+    fn note_engine_start(&mut self) {
+        #[cfg(test)]
+        {
+            self.stats.engine_starts += 1;
+        }
+    }
+
     fn halted(&self) -> bool {
         self.stop.is_cancelled() || self.retired.is_cancelled()
     }
@@ -1879,9 +2063,82 @@ impl Worker {
         Ok(bytes)
     }
 
-    /// Steps the engine to 'frame' and paints it, restarting the engine when it is behind or on another scale. A
-    /// newer request that arrives during the steps ends this one with SUPERSEDED: the engine only moved forward, so
-    /// it stays valid for the next request.
+    fn take_engine(&mut self, frame: u32, scale: f32) -> Result<Engine, Error> {
+        let scale_bits = scale.to_bits();
+        if self.engines.iter().any(|engine| engine.scale_bits != scale_bits) {
+            self.engines.clear();
+        }
+        if self.checkpoint_builder.as_ref().is_some_and(|(_, engine)| engine.scale_bits != scale_bits) {
+            self.checkpoint_builder = None;
+        }
+        let pool_best = self
+            .engines
+            .iter()
+            .enumerate()
+            .filter(|(_, engine)| engine.next <= frame)
+            .max_by_key(|(_, engine)| engine.next)
+            .map(|(index, engine)| (index, engine.next));
+        let builder_next =
+            self.checkpoint_builder.as_ref().map(|(_, engine)| engine.next).filter(|&next| next <= frame);
+        let engine = match (pool_best, builder_next) {
+            (Some((_, pool_next)), Some(builder_n)) if builder_n > pool_next => {
+                self.checkpoint_builder.take().expect("builder").1
+            }
+            (Some((index, _)), _) => self.engines.remove(index),
+            (None, Some(_)) => self.checkpoint_builder.take().expect("builder").1,
+            (None, None) => {
+                self.note_engine_start();
+                Engine::start(self, scale)?
+            }
+        };
+        if self.assets.is_none() {
+            self.assets = Some(engine.stepper.assets());
+        }
+        Ok(engine)
+    }
+
+    fn park_engine(&mut self, engine: Engine) {
+        if engine.next >= self.duration {
+            return;
+        }
+        let active_next = engine.next;
+        if let Some(existing) = self.engines.iter().position(|other| other.next == active_next) {
+            self.engines[existing] = engine;
+            return;
+        }
+        self.engines.push(engine);
+        self.engines.sort_by_key(|other| other.next);
+        while self.engines.len() > MAX_CHECKPOINTS {
+            let Some(evict) = pick_eviction_index(&self.engines, active_next, self.duration) else {
+                break;
+            };
+            self.engines.remove(evict);
+        }
+    }
+
+    fn paint_cached(&mut self, cached: &CachedStep, format: Format) -> Result<Vec<u8>, Error> {
+        let assets = match &self.assets {
+            Some(assets) => assets.clone(),
+            None => {
+                let resolved = AssetResolver::new(self.bundle.asset_root(), self.bundle.extensions.ui_sets())?;
+                self.assets = Some(resolved.clone());
+                resolved
+            }
+        };
+        let painter = match &mut self.cached_painter {
+            Some((fonts, painter)) if Arc::ptr_eq(fonts, &cached.fonts) => painter,
+            slot => {
+                let painter = FramePainter::new(&assets, cached.fonts.clone(), self.gpu.clone(), self.images.clone());
+                &mut slot.insert((cached.fonts.clone(), painter)).1
+            }
+        };
+        let frame = painter.paint(&cached.stepped)?;
+        encode(&frame, format)
+    }
+
+    /// Steps the engine to 'frame' and paints it, checking cached display lists and nearest checkpoint engines first.
+    /// A newer request that arrives during the steps ends this one with SUPERSEDED: the engine only moved forward,
+    /// so it stays valid for the next request.
     fn render(
         &mut self,
         frame: u32,
@@ -1891,24 +2148,33 @@ impl Worker {
         queue: &mut Vec<Request>,
     ) -> Result<Vec<u8>, Failure> {
         let scale_bits = scale.to_bits();
-        let mut engine =
-            match self.engine.take().filter(|engine| engine.scale_bits == scale_bits && engine.next <= frame) {
-                Some(engine) => engine,
-                None => Engine::start(self, scale)?,
-            };
+        if let Some(cached) = self.stepped_cache.get((frame, scale_bits)) {
+            self.note_stepped_hit();
+            return Ok(self.paint_cached(&cached, format)?);
+        }
+        let is_backward = self.last.is_some_and(|last| frame < last.frame);
+        let mut engine = self.take_engine(frame, scale)?;
+        let capture_from = if is_backward { frame.saturating_sub(LOOKBEHIND_FRAMES) } else { frame };
         while engine.next < frame {
             queue.extend(requests.try_iter());
             if !queue.is_empty() {
-                self.engine = Some(engine);
+                self.park_engine(engine);
                 return Err(Failure::new(503, ERR_SUPERSEDED, "a newer frame was asked for"));
             }
             if self.halted() {
                 return Err(Failure::new(503, ERR_UNAVAILABLE, "the preview stopped"));
             }
-            engine.skip()?;
+            if engine.next >= capture_from {
+                let step_frame = engine.next;
+                let captured = engine.step_and_capture()?;
+                self.stepped_cache.insert((step_frame, scale_bits), captured);
+            } else {
+                engine.skip()?;
+            }
         }
-        let bytes = engine.paint(format)?;
-        self.engine = Some(engine);
+        let (cached, bytes) = engine.paint_and_capture(format)?;
+        self.stepped_cache.insert((frame, scale_bits), cached);
+        self.park_engine(engine);
         Ok(bytes)
     }
 
@@ -1926,15 +2192,28 @@ impl Worker {
         if lock(&self.cache).contains(&key) {
             return;
         }
-        let Some(mut engine) = self.engine.take() else { return };
-        if engine.scale_bits != last.scale.to_bits() || engine.next > frame {
-            self.engine = Some(engine);
+        let scale_bits = last.scale.to_bits();
+        if let Some(cached) = self.stepped_cache.get((frame, scale_bits)) {
+            if let Ok(bytes) = self.paint_cached(&cached, last.format) {
+                lock(&self.cache).insert(key, bytes);
+            }
             return;
         }
+        let Some(index) = self
+            .engines
+            .iter()
+            .enumerate()
+            .filter(|(_, engine)| engine.scale_bits == scale_bits && engine.next <= frame && frame - engine.next <= 2)
+            .max_by_key(|(_, engine)| engine.next)
+            .map(|(index, _)| index)
+        else {
+            return;
+        };
+        let mut engine = self.engines.remove(index);
         while engine.next < frame {
             queue.extend(requests.try_iter());
             if !queue.is_empty() || self.halted() {
-                self.engine = Some(engine);
+                self.park_engine(engine);
                 return;
             }
             if engine.skip().is_err() {
@@ -1945,17 +2224,126 @@ impl Worker {
         }
         queue.extend(requests.try_iter());
         if !queue.is_empty() || self.halted() {
-            self.engine = Some(engine);
+            self.park_engine(engine);
             return;
         }
-        match engine.paint(last.format) {
-            Ok(bytes) => {
+        match engine.paint_and_capture(last.format) {
+            Ok((cached, bytes)) => {
+                self.stepped_cache.insert((frame, scale_bits), cached);
                 lock(&self.cache).insert(key, bytes);
-                self.engine = Some(engine);
+                self.park_engine(engine);
             }
             Err(_) => self.last = None,
         }
     }
+
+    fn checkpoint_due(&self) -> bool {
+        self.last.is_some_and(|last| {
+            self.duration > CHECKPOINT_MIN_DURATION
+                && (self.checkpoint_builder.is_some()
+                    || next_checkpoint_target(&self.engines, last.frame, self.duration).is_some())
+        })
+    }
+
+    fn checkpoint_step(&mut self, requests: &Receiver<Request>, queue: &mut Vec<Request>) {
+        let Some(last) = self.last else {
+            self.checkpoint_builder = None;
+            return;
+        };
+        let scale_bits = last.scale.to_bits();
+        if self.checkpoint_builder.as_ref().is_some_and(|(_, engine)| engine.scale_bits != scale_bits) {
+            self.checkpoint_builder = None;
+        }
+        let (target, mut engine) = match self.checkpoint_builder.take() {
+            Some((target, engine)) => {
+                if target >= last.frame || engine.next > target {
+                    self.park_engine(engine);
+                    return;
+                }
+                (target, engine)
+            }
+            None => {
+                let Some(target) = next_checkpoint_target(&self.engines, last.frame, self.duration) else {
+                    return;
+                };
+                match Engine::start(self, last.scale) {
+                    Ok(engine) => {
+                        self.note_engine_start();
+                        if self.assets.is_none() {
+                            self.assets = Some(engine.stepper.assets());
+                        }
+                        (target, engine)
+                    }
+                    Err(_) => {
+                        self.last = None;
+                        return;
+                    }
+                }
+            }
+        };
+        for _ in 0..CHECKPOINT_CHUNK {
+            if engine.next >= target {
+                break;
+            }
+            queue.extend(requests.try_iter());
+            if !queue.is_empty() {
+                self.park_engine(engine);
+                return;
+            }
+            if self.halted() {
+                return;
+            }
+            if engine.skip().is_err() {
+                self.last = None;
+                return;
+            }
+        }
+        if engine.next >= target {
+            self.park_engine(engine);
+        } else {
+            self.checkpoint_builder = Some((target, engine));
+        }
+    }
+}
+
+fn pick_eviction_index(engines: &[Engine], active_next: u32, duration: u32) -> Option<usize> {
+    let mut best: Option<(u32, usize)> = None;
+    for (index, engine) in engines.iter().enumerate() {
+        if engine.next == active_next {
+            continue;
+        }
+        let left = if index == 0 { 0 } else { engines[index - 1].next };
+        let right = if index + 1 == engines.len() { duration } else { engines[index + 1].next };
+        let gap = right.saturating_sub(left);
+        if best.is_none_or(|(best_gap, _)| gap < best_gap) {
+            best = Some((gap, index));
+        }
+    }
+    best.map(|(_, index)| index)
+}
+
+fn next_checkpoint_target(engines: &[Engine], last_frame: u32, duration: u32) -> Option<u32> {
+    if last_frame < CHECKPOINT_MIN_DURATION || engines.len() >= MAX_CHECKPOINTS.saturating_sub(1) {
+        return None;
+    }
+    let stride = (duration / (MAX_CHECKPOINTS as u32 - 1)).max(CHECKPOINT_MIN_DURATION);
+    let mut points = Vec::with_capacity(engines.len() + 2);
+    points.push(0);
+    for engine in engines {
+        if engine.next > 0 && engine.next < last_frame {
+            points.push(engine.next);
+        }
+    }
+    points.push(last_frame);
+    points.sort_unstable();
+    points.dedup();
+    let (left, right) = points
+        .windows(2)
+        .filter(|pair| pair[1].saturating_sub(pair[0]) >= stride)
+        .map(|pair| (pair[0], pair[1]))
+        .max_by_key(|&(left, right)| (right - left, right))?;
+    let target = left + (right - left) / 2;
+    (target > left && target < right).then_some(target)
 }
 
 /// A failed request: its HTTP status, a stable code and the message the page shows.
@@ -2114,7 +2502,7 @@ mod tests {
     fn dropping_a_stage_retires_its_thread_and_kills_its_decoders() {
         let (requests, _queue) = mpsc::channel();
         let retired = Cancel::new();
-        let stage = Stage { id: 0, requests, retired: retired.clone(), decoders: DecoderKill::default() };
+        let stage = Stage { id: 0, requests, retired: retired.clone(), decoders: DecoderGroup::default() };
         assert!(!retired.is_cancelled());
         drop(stage);
         assert!(retired.is_cancelled(), "the stage's thread sees the retirement and ends");
@@ -2400,5 +2788,193 @@ mod tests {
                 { "kind": "audio", "name": "tone.wav", "from": 30.0, "end": 75.0, "depth": 0, "sound": true }
             ])
         );
+    }
+
+    #[test]
+    fn frame_cache_retain_removes_stale_entries_and_reclaims_bytes() {
+        let mut cache = FrameCache::new(32);
+        cache.insert((1u64, 0u32), vec![1; 10]);
+        cache.insert((2u64, 0u32), vec![2; 8]);
+        cache.insert((2u64, 1u32), vec![3; 6]);
+        assert_eq!(cache.used(), 24);
+        cache.retain(|(version, _)| *version >= 2);
+        assert!(!cache.contains(&(1, 0)));
+        assert!(cache.contains(&(2, 0)));
+        assert!(cache.contains(&(2, 1)));
+        assert_eq!(cache.used(), 14);
+    }
+
+    #[test]
+    fn stepped_cache_evicts_lru_within_entry_and_byte_budgets() {
+        use nsh_scene::display::{DisplayList, Rgba as SceneRgba, Size as SceneSize};
+        let fonts = Arc::new(FontRegistry::new(false));
+        let make_step = || {
+            let list = DisplayList::new(SceneSize::new(64.0, 48.0), 1.0, SceneRgba::BLACK);
+            let key = list.hash();
+            CachedStep { stepped: Arc::new(Stepped { key, parts: vec![(list, 1)], total: 1 }), fonts: fonts.clone() }
+        };
+        let mut cache = SteppedCache::new(4096, 2);
+        cache.insert((0, 1), make_step());
+        cache.insert((1, 1), make_step());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get((0, 1)).is_some());
+        cache.insert((2, 1), make_step());
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get((0, 1)).is_some());
+        assert!(cache.get((1, 1)).is_none());
+        assert!(cache.get((2, 1)).is_some());
+        assert!(cache.used() <= 4096);
+    }
+
+    #[test]
+    fn decoder_group_tracks_and_removes_independent_engines() {
+        let group = DecoderGroup::default();
+        let (id1, _k1) = group.register();
+        let (id2, _k2) = group.register();
+        assert_eq!(lock(&group.0).entries.len(), 2);
+        group.remove(id1);
+        let entries = &lock(&group.0).entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, id2);
+    }
+
+    #[test]
+    fn checkpoint_target_splits_largest_gap_toward_last_frame() {
+        let engines = Vec::<Engine>::new();
+        assert_eq!(next_checkpoint_target(&engines, 20, 120), None);
+        assert_eq!(next_checkpoint_target(&engines, 90, 120), Some(45));
+    }
+
+    fn test_worker(entry: &Path, composition: &str, duration: u32) -> (Worker, Sender<Request>, Receiver<Request>) {
+        let options = CompileOptions { studio: true, ..CompileOptions::default() };
+        let bundle = compile_with(entry, &options).expect("compiles");
+        let (tx, rx) = mpsc::channel();
+        let job = StageJob {
+            bundle: Arc::new(bundle),
+            composition: composition.to_owned(),
+            props: None,
+            version: 1,
+            duration,
+            stop: Cancel::new(),
+            retired: Cancel::new(),
+            cache: Arc::new(Mutex::new(FrameCache::new(CACHE_BYTES))),
+            requests: rx,
+            gpu: nsh_render::Gpu::lazy(),
+            views: nsh_render::ViewsDevice::lazy(),
+            decoders: DecoderGroup::default(),
+        };
+        let mut worker = Worker::new(job);
+        let rx = worker.requests.take().expect("rx");
+        (worker, tx, rx)
+    }
+
+    fn ask_worker(worker: &mut Worker, rx: &Receiver<Request>, frame: u32, scale: f32) -> Vec<u8> {
+        let (reply, _answer) = mpsc::sync_channel(1);
+        let req = Request { frame, scale, format: Format::Png, reply };
+        let mut queue = Vec::new();
+        worker.answer(&req, rx, &mut queue).expect("renders frame").to_vec()
+    }
+
+    fn decode_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().expect("png header");
+        let mut buffer = vec![0; reader.output_buffer_size().expect("buf size")];
+        let info = reader.next_frame(&mut buffer).expect("png pixels");
+        buffer.truncate(info.buffer_size());
+        (info.width, info.height, buffer)
+    }
+
+    #[test]
+    fn backward_seek_produces_bit_identical_pixels_to_forward_playback() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = dir.path().join("anim.tsx");
+        std::fs::write(
+            &entry,
+            r##"import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0b1220" }}>
+      <View style={{ position: "absolute", left: frame() * 4, top: 20, width: 24, height: 24, backgroundColor: "#38bdf8" }} />
+      <Text style={{ position: "absolute", left: 10, top: 60, fontSize: 18, color: "#f8fafc" }}>{`f${frame()}`}</Text>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInFrames={48} component={Scene} />);
+"##,
+        )
+        .expect("writes entry");
+
+        let (mut forward, _tx_fwd, rx_fwd) = test_worker(&entry, "anim", 48);
+        let mut expected = Vec::with_capacity(48);
+        for frame in 0..48u32 {
+            expected.push(ask_worker(&mut forward, &rx_fwd, frame, 0.5));
+        }
+
+        let (mut seeker, _tx_seek, rx_seek) = test_worker(&entry, "anim", 48);
+        assert_eq!(ask_worker(&mut seeker, &rx_seek, 47, 0.5), expected[47]);
+        for frame in (0..47u32).rev() {
+            let actual = ask_worker(&mut seeker, &rx_seek, frame, 0.5);
+            assert_eq!(decode_rgba(&actual), decode_rgba(&expected[frame as usize]), "frame {frame} pixel mismatch");
+            assert_eq!(actual, expected[frame as usize], "frame {frame} png byte mismatch");
+        }
+        assert!(seeker.stats.stepped_cache_hits >= 30, "expected stepped cache hits: {:?}", seeker.stats);
+        assert!(seeker.stats.engine_starts <= 4, "too many engine restarts: {:?}", seeker.stats);
+
+        let mut checkpoints_worker = {
+            let (mut w, tx_cp, rx_cp) = test_worker(&entry, "anim", 48);
+            assert_eq!(ask_worker(&mut w, &rx_cp, 36, 0.5), expected[36]);
+            while w.checkpoint_due() {
+                let mut q = Vec::new();
+                w.checkpoint_step(&rx_cp, &mut q);
+            }
+            assert!(w.engines.len() >= 2, "expected idle checkpoint engines, got {}", w.engines.len());
+            assert_eq!(w.engines.iter().map(|engine| engine.next).collect::<Vec<_>>(), vec![18, 37]);
+            (w, tx_cp, rx_cp)
+        };
+        for frame in [20u32, 35, 10, 28, 5, 40, 0] {
+            let actual = ask_worker(&mut checkpoints_worker.0, &checkpoints_worker.2, frame, 0.5);
+            assert_eq!(decode_rgba(&actual), decode_rgba(&expected[frame as usize]));
+        }
+    }
+
+    #[test]
+    fn backward_seek_with_motion_blur_is_bit_identical_to_forward_playback() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = dir.path().join("blur.tsx");
+        std::fs::write(
+            &entry,
+            r##"import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#101820" }}>
+      <View style={{ position: "absolute", left: frame() * 8, top: 20, width: 32, height: 32, backgroundColor: "#f472b6" }} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => (
+  <Composition id="blur" width={240} height={120} fps={30} durationInFrames={20} motionBlur={{ samples: 4, shutterAngle: 180 }} component={Scene} />
+));
+"##,
+        )
+        .expect("writes entry");
+
+        let (mut forward, _tx_fwd, rx_fwd) = test_worker(&entry, "blur", 20);
+        let expected: Vec<Vec<u8>> = (0..20u32).map(|frame| ask_worker(&mut forward, &rx_fwd, frame, 0.5)).collect();
+
+        let (mut seeker, _tx_seek, rx_seek) = test_worker(&entry, "blur", 20);
+        assert_eq!(ask_worker(&mut seeker, &rx_seek, 19, 0.5), expected[19]);
+        for frame in [18u32, 17, 16, 15, 14, 5, 4, 0] {
+            let actual = ask_worker(&mut seeker, &rx_seek, frame, 0.5);
+            assert_eq!(decode_rgba(&actual), decode_rgba(&expected[frame as usize]), "blurred frame {frame}");
+            assert_eq!(actual, expected[frame as usize], "blurred png {frame}");
+        }
+        assert!(seeker.stats.stepped_cache_hits >= 5, "{:?}", seeker.stats);
     }
 }

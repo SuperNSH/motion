@@ -1,4 +1,4 @@
-import { Canvas, context, View } from "nsh";
+import { Canvas, context, Path2D, View } from "nsh";
 import type { CanvasRenderingContext2D, JSX, ViewStyle } from "nsh";
 import { FrameContext } from "./host";
 import { mulberry32 } from "./math";
@@ -50,7 +50,12 @@ type ZoomState = { box: MapBox; progress: () => number };
 export type MapView = { width: number; height: number; theme: GeoTheme; setup: () => Setup };
 type Chain = { indices: Int32Array; xyz: Float64Array };
 type Ring = { hole: boolean; lon: Float64Array; lat: Float64Array; xyz: Float64Array; minLon: number; maxLon: number; chains: Chain[] };
-type Country = { code: string; name: string; rings: Ring[]; minLon: number; maxLon: number; minLat: number; maxLat: number };
+type Country = { code: string; name: string; rings: Ring[]; minLon: number; maxLon: number; minLat: number; maxLat: number; rank: number };
+type Lru<V> = { capacity: number; map: Map<string, V> };
+type CountryFlatPaths = { fill: Path2D | null; stroke: Path2D | null };
+type FlatGeometry = { clip: Path2D; countries: (CountryFlatPaths | undefined)[] };
+type CountryGlobePaths = { visible: boolean; fill: Path2D | null; stroke: Path2D | null };
+type GlobeGeometry = { countries: (CountryGlobePaths | undefined)[] };
 
 const DARK: GeoTheme = {
   ink: "#f4f7fb",
@@ -103,6 +108,54 @@ const GLOBE_PAD = 0.12;
 const SCR = new Float64Array(2);
 const PLANE = new Float64Array(2);
 const ROBIN = new Float64Array(2);
+const MAX_SETUP_CACHE = 64;
+const MAX_FIT_CACHE = 32;
+const MAX_FILLS_CACHE = 32;
+const MAX_GRAT_LINES_CACHE = 16;
+const MAX_FLAT_CACHE = 8;
+const MAX_GLOBE_CACHE = 8;
+const MAX_GRAT_PATH_CACHE = 16;
+const MAX_ROUTE_CACHE = 32;
+const MAX_FLOW_CACHE = 32;
+const EMPTY_FILLS = new Map<string, string>();
+let depthScratch = new Float64Array(256);
+
+function makeLru<V>(capacity: number): Lru<V> {
+  return { capacity, map: new Map<string, V>() };
+}
+
+function lruGet<V>(cache: Lru<V>, key: string): V | undefined {
+  const hit = cache.map.get(key);
+  if (hit === undefined) return undefined;
+  cache.map.delete(key);
+  cache.map.set(key, hit);
+  return hit;
+}
+
+function lruSet<V>(cache: Lru<V>, key: string, value: V): V {
+  if (cache.map.has(key)) cache.map.delete(key);
+  else if (cache.map.size >= cache.capacity) {
+    const oldest = cache.map.keys().next().value;
+    if (oldest !== undefined) cache.map.delete(oldest);
+  }
+  cache.map.set(key, value);
+  return value;
+}
+
+function numKey(value: number): number {
+  // why: normalize -0 to 0 so identical coordinates reaching zero from opposite signs share cache keys.
+  return value === 0 ? 0 : value;
+}
+
+const SETUP_CACHE = makeLru<Setup>(MAX_SETUP_CACHE);
+const FIT_CACHE = makeLru<number>(MAX_FIT_CACHE);
+const FILLS_CACHE = makeLru<Map<string, string>>(MAX_FILLS_CACHE);
+const GRAT_LINES_CACHE = makeLru<Float64Array[]>(MAX_GRAT_LINES_CACHE);
+const FLAT_GEO_CACHE = makeLru<FlatGeometry>(MAX_FLAT_CACHE);
+const FLAT_GRAT_CACHE = makeLru<Path2D>(MAX_GRAT_PATH_CACHE);
+const GLOBE_GEO_CACHE = makeLru<GlobeGeometry>(MAX_GLOBE_CACHE);
+const GLOBE_GRAT_CACHE = makeLru<Path2D>(MAX_GRAT_PATH_CACHE);
+const ROUTE_CACHE = makeLru<readonly MapPoint[]>(MAX_ROUTE_CACHE);
 
 function fail(component: string, message: string): never {
   throw new Error(component + ": " + message);
@@ -328,10 +381,24 @@ function makeSetup(component: string, options: ProjectOptions): Setup {
   const projection = projectionOf(component, options.projection ?? "equirectangular");
   const [lon, lat] = coordinateOf(component, "center", options.center ?? [0, 0]);
   const scale = positiveOf(component, "scale", options.scale, 1);
-  const roll = finiteOf(component, "rotate", options.rotate ?? 0) * DEG;
+  const rotate = finiteOf(component, "rotate", options.rotate ?? 0);
+  const radius = options.radius === undefined ? undefined : positiveOf(component, "radius", options.radius, 1);
+  const key = [
+    projection,
+    numKey(width),
+    numKey(height),
+    numKey(lon),
+    numKey(lat),
+    numKey(scale),
+    numKey(rotate),
+    radius === undefined ? "" : numKey(radius),
+  ].join("|");
+  const cached = lruGet(SETUP_CACHE, key);
+  if (cached !== undefined) return cached;
+  const roll = rotate * DEG;
   let base: number;
   if (projection === "orthographic") {
-    base = options.radius === undefined ? (Math.min(width, height) / 2) * (1 - MARGIN) : positiveOf(component, "radius", options.radius, 1);
+    base = radius === undefined ? (Math.min(width, height) / 2) * (1 - MARGIN) : radius;
   } else if (projection === "mercator") {
     base = (width / 2) * (1 - MARGIN);
   } else {
@@ -349,7 +416,18 @@ function makeSetup(component: string, options: ProjectOptions): Setup {
     -Math.sin(phi) * Math.cos(lam), -Math.sin(phi) * Math.sin(lam), Math.cos(phi),
     Math.cos(phi) * Math.cos(lam), Math.cos(phi) * Math.sin(lam), Math.sin(phi),
   ]);
-  return { projection, width, height, lon, lat, cos: Math.cos(roll), sin: Math.sin(roll), pixels: base * scale, centerV, basis };
+  return lruSet(SETUP_CACHE, key, {
+    projection,
+    width,
+    height,
+    lon,
+    lat,
+    cos: Math.cos(roll),
+    sin: Math.sin(roll),
+    pixels: base * scale,
+    centerV,
+    basis,
+  });
 }
 
 function rollScreen(setup: Setup, a: number, b: number): void {
@@ -387,6 +465,19 @@ function boxCenter(box: MapBox): [number, number] {
 }
 
 function fitFactor(component: string, base: Omit<ProjectOptions, "center" | "scale">, box: MapBox): number {
+  const key = [
+    base.projection ?? "equirectangular",
+    numKey(base.width),
+    numKey(base.height),
+    numKey(base.rotate ?? 0),
+    base.radius === undefined ? "" : numKey(base.radius),
+    numKey(box[0]),
+    numKey(box[1]),
+    numKey(box[2]),
+    numKey(box[3]),
+  ].join("|");
+  const cached = lruGet(FIT_CACHE, key);
+  if (cached !== undefined) return cached;
   const probe = makeSetup(component, { ...base, center: boxCenter(box), scale: 1 });
   let minX = Infinity;
   let minY = Infinity;
@@ -408,8 +499,8 @@ function fitFactor(component: string, base: Omit<ProjectOptions, "center" | "sca
   }
   const w = maxX - minX;
   const h = maxY - minY;
-  if (!(w > 0) || !(h > 0)) return 1;
-  return Math.min(40, Math.max(1, Math.min((base.width * 0.9) / w, (base.height * 0.9) / h)));
+  const factor = !(w > 0) || !(h > 0) ? 1 : Math.min(40, Math.max(1, Math.min((base.width * 0.9) / w, (base.height * 0.9) / h)));
+  return lruSet(FIT_CACHE, key, factor);
 }
 
 function setupAt(component: string, width: number, height: number, reading: Reading, zoom: ZoomState | null): Setup {
@@ -513,7 +604,8 @@ function decodeCountry(entry: string): Country {
     maxLon = Math.max(maxLon, ringMax);
     rings.push({ hole, lon, lat, xyz, minLon: ringMin, maxLon: ringMax, chains: chainsOf(lon, xyz) });
   }
-  return { code, name, rings, minLon, maxLon, minLat, maxLat };
+  const rank = (wrapDeg((minLon + maxLon) / 2) + 180) / 360;
+  return { code, name, rings, minLon, maxLon, minLat, maxLat, rank };
 }
 
 function countries(): Country[] {
@@ -565,6 +657,34 @@ function countryBox(component: string, code: string): MapBox {
   return ringBox(largest);
 }
 
+function fillsCacheKey(
+  theme: GeoTheme,
+  highlight: Record<string, string> | undefined,
+  values: Record<string, number> | undefined,
+  domain: [number, number] | undefined,
+): string | null {
+  const parts: string[] = [theme.ramp.join(",")];
+  if (domain === undefined) {
+    parts.push("");
+  } else {
+    if (!Number.isFinite(domain[0]) || !Number.isFinite(domain[1])) return null;
+    parts.push(numKey(domain[0]) + "," + numKey(domain[1]));
+  }
+  if (values !== undefined) {
+    for (const [code, value] of Object.entries(values)) {
+      if (typeof value !== "number" || !Number.isFinite(value)) return null;
+      parts.push("v:" + code + "=" + numKey(value));
+    }
+  }
+  if (highlight !== undefined) {
+    for (const [code, color] of Object.entries(highlight)) {
+      if (typeof color !== "string") return null;
+      parts.push("h:" + code + "=" + color);
+    }
+  }
+  return parts.join("|");
+}
+
 function fillsOf(
   component: string,
   theme: GeoTheme,
@@ -572,6 +692,12 @@ function fillsOf(
   values: Record<string, number> | undefined,
   domain: [number, number] | undefined,
 ): Map<string, string> {
+  if (highlight === undefined && values === undefined) return EMPTY_FILLS;
+  const key = fillsCacheKey(theme, highlight, values, domain);
+  if (key !== null) {
+    const cached = lruGet(FILLS_CACHE, key);
+    if (cached !== undefined) return cached;
+  }
   const fills = new Map<string, string>();
   if (values !== undefined) {
     const entries = Object.entries(values);
@@ -595,15 +721,44 @@ function fillsOf(
       fills.set(checkedCode(component, code), colorOf(component, "highlight." + code, color));
     }
   }
-  return fills;
+  return key === null ? fills : lruSet(FILLS_CACHE, key, fills);
 }
 
 function revealOf(draw: number, rank: number): number {
   return clamp01((draw - 0.6 * rank) / 0.4);
 }
 
-function countryRank(country: Country): number {
-  return (wrapDeg((country.minLon + country.maxLon) / 2) + 180) / 360;
+function flatProjectionKey(setup: Setup): string {
+  return [
+    setup.projection,
+    numKey(setup.width),
+    numKey(setup.height),
+    numKey(setup.lon),
+    numKey(setup.centerV),
+    numKey(setup.cos),
+    numKey(setup.sin),
+    numKey(setup.pixels),
+  ].join("|");
+}
+
+function globeProjectionKey(setup: Setup): string {
+  const b = setup.basis;
+  return [
+    numKey(setup.width),
+    numKey(setup.height),
+    numKey(setup.pixels),
+    numKey(setup.cos),
+    numKey(setup.sin),
+    numKey(b[0]),
+    numKey(b[1]),
+    numKey(b[2]),
+    numKey(b[3]),
+    numKey(b[4]),
+    numKey(b[5]),
+    numKey(b[6]),
+    numKey(b[7]),
+    numKey(b[8]),
+  ].join("|");
 }
 
 function eachFlatCopy(ring: Ring, setup: Setup, draw: (offset: number) => void): void {
@@ -616,19 +771,64 @@ function eachFlatCopy(ring: Ring, setup: Setup, draw: (offset: number) => void):
   }
 }
 
-function traceFlat(cx: CanvasRenderingContext2D, ring: Ring, indices: Int32Array | null, setup: Setup, offset: number): void {
+function appendFlatTrace(path: Path2D, ring: Ring, indices: Int32Array | null, setup: Setup, offset: number): void {
   const count = indices === null ? ring.lon.length : indices.length;
   for (let at = 0; at < count; at++) {
     const k = indices === null ? at : indices[at];
     flatScreen(setup, ring.lon[k] - setup.lon + offset, ring.lat[k]);
-    if (at === 0) cx.moveTo(SCR[0], SCR[1]);
-    else cx.lineTo(SCR[0], SCR[1]);
+    if (at === 0) path.moveTo(SCR[0], SCR[1]);
+    else path.lineTo(SCR[0], SCR[1]);
   }
-  if (indices === null) cx.closePath();
+  if (indices === null) path.closePath();
 }
 
-function traceFlatRing(cx: CanvasRenderingContext2D, ring: Ring, setup: Setup, indices: Int32Array | null): void {
-  eachFlatCopy(ring, setup, (offset) => traceFlat(cx, ring, indices, setup, offset));
+function buildFlatClip(setup: Setup): Path2D {
+  const path = new Path2D();
+  const top = setup.projection === "mercator" ? MERCATOR_LAT : 90;
+  const steps = 36;
+  for (let step = 0; step <= steps; step++) {
+    flatScreen(setup, -180, -top + (2 * top * step) / steps);
+    if (step === 0) path.moveTo(SCR[0], SCR[1]);
+    else path.lineTo(SCR[0], SCR[1]);
+  }
+  for (let step = steps; step >= 0; step--) {
+    flatScreen(setup, 180, -top + (2 * top * step) / steps);
+    path.lineTo(SCR[0], SCR[1]);
+  }
+  path.closePath();
+  return path;
+}
+
+function flatGeometryFor(setup: Setup): FlatGeometry {
+  const key = flatProjectionKey(setup);
+  const cached = lruGet(FLAT_GEO_CACHE, key);
+  if (cached !== undefined) return cached;
+  return lruSet(FLAT_GEO_CACHE, key, {
+    clip: buildFlatClip(setup),
+    countries: new Array<CountryFlatPaths | undefined>(countries().length),
+  });
+}
+
+function flatGraticuleFor(setup: Setup, step: number): Path2D {
+  const key = flatProjectionKey(setup) + "|" + numKey(step);
+  const cached = lruGet(FLAT_GRAT_CACHE, key);
+  if (cached !== undefined) return cached;
+  const path = new Path2D();
+  for (let lon = -180; lon <= 180; lon += step) {
+    for (let lat = -80; lat <= 80; lat += 2) {
+      flatScreen(setup, wrapDeg(lon - setup.lon), lat);
+      if (lat === -80) path.moveTo(SCR[0], SCR[1]);
+      else path.lineTo(SCR[0], SCR[1]);
+    }
+  }
+  for (let lat = -90 + step; lat < 90; lat += step) {
+    for (let rel = -180; rel <= 180; rel += 2) {
+      flatScreen(setup, rel, lat);
+      if (rel === -180) path.moveTo(SCR[0], SCR[1]);
+      else path.lineTo(SCR[0], SCR[1]);
+    }
+  }
+  return lruSet(FLAT_GRAT_CACHE, key, path);
 }
 
 function pushScreen(run: number[], setup: Setup, x: number, y: number, z: number): void {
@@ -666,7 +866,8 @@ function crossing(a: Float64Array, ai: number, b: Float64Array, bi: number, dept
 
 function sphereRuns(xyz: Float64Array, closed: boolean, setup: Setup): number[][] {
   const count = xyz.length / 3;
-  const depth = new Float64Array(count);
+  if (depthScratch.length < count) depthScratch = new Float64Array(count);
+  const depth = depthScratch;
   let inside = 0;
   for (let k = 0; k < count; k++) {
     depth[k] = sphereDepth(setup, xyz[3 * k], xyz[3 * k + 1], xyz[3 * k + 2]);
@@ -736,15 +937,19 @@ function openRuns(xyz: Float64Array, depth: Float64Array, setup: Setup): number[
   return runs;
 }
 
-function strokeRuns(cx: CanvasRenderingContext2D, runs: number[][], closed: boolean): void {
+function appendRunsToPath(target: Path2D, runs: readonly number[][], closed: boolean): void {
   for (const run of runs) {
-    cx.moveTo(run[0], run[1]);
-    for (let k = 2; k < run.length; k += 2) cx.lineTo(run[k], run[k + 1]);
-    if (closed) cx.closePath();
+    if (run.length < 2) continue;
+    target.moveTo(run[0], run[1]);
+    for (let k = 2; k < run.length; k += 2) target.lineTo(run[k], run[k + 1]);
+    if (closed) target.closePath();
   }
 }
 
 function graticuleLines(step: number): Float64Array[] {
+  const key = String(numKey(step));
+  const cached = lruGet(GRAT_LINES_CACHE, key);
+  if (cached !== undefined) return cached;
   const lines: Float64Array[] = [];
   for (let lon = -180; lon <= 180; lon += step) {
     const line = new Float64Array(3 * 91);
@@ -756,27 +961,28 @@ function graticuleLines(step: number): Float64Array[] {
     for (let k = 0; k <= 180; k++) line.set(toUnit(-180 + 2 * k, lat), 3 * k);
     lines.push(line);
   }
-  return lines;
+  return lruSet(GRAT_LINES_CACHE, key, lines);
+}
+
+function globeGeometryFor(setup: Setup): GlobeGeometry {
+  const key = globeProjectionKey(setup);
+  const cached = lruGet(GLOBE_GEO_CACHE, key);
+  if (cached !== undefined) return cached;
+  return lruSet(GLOBE_GEO_CACHE, key, {
+    countries: new Array<CountryGlobePaths | undefined>(countries().length),
+  });
+}
+
+function globeGraticuleFor(setup: Setup, step: number): Path2D {
+  const key = globeProjectionKey(setup) + "|" + numKey(step);
+  const cached = lruGet(GLOBE_GRAT_CACHE, key);
+  if (cached !== undefined) return cached;
+  const path = new Path2D();
+  for (const line of graticuleLines(step)) appendRunsToPath(path, sphereRuns(line, false, setup), false);
+  return lruSet(GLOBE_GRAT_CACHE, key, path);
 }
 
 type Surface = { theme: GeoTheme; fills: Map<string, string>; stroke: number; graticule: number; draw: number };
-
-function worldClip(cx: CanvasRenderingContext2D, setup: Setup): void {
-  const top = setup.projection === "mercator" ? MERCATOR_LAT : 90;
-  const steps = 36;
-  cx.beginPath();
-  for (let step = 0; step <= steps; step++) {
-    flatScreen(setup, -180, -top + (2 * top * step) / steps);
-    if (step === 0) cx.moveTo(SCR[0], SCR[1]);
-    else cx.lineTo(SCR[0], SCR[1]);
-  }
-  for (let step = steps; step >= 0; step--) {
-    flatScreen(setup, 180, -top + (2 * top * step) / steps);
-    cx.lineTo(SCR[0], SCR[1]);
-  }
-  cx.closePath();
-  cx.clip();
-}
 
 function paintFlat(cx: CanvasRenderingContext2D, setup: Setup, surface: Surface): void {
   cx.fillStyle = surface.theme.ocean;
@@ -785,48 +991,95 @@ function paintFlat(cx: CanvasRenderingContext2D, setup: Setup, surface: Surface)
     cx.strokeStyle = surface.theme.graticule;
     cx.lineWidth = 0.6;
     cx.globalAlpha = 0.6;
-    cx.beginPath();
-    for (let lon = -180; lon <= 180; lon += surface.graticule) {
-      for (let lat = -80; lat <= 80; lat += 2) {
-        flatScreen(setup, wrapDeg(lon - setup.lon), lat);
-        if (lat === -80) cx.moveTo(SCR[0], SCR[1]);
-        else cx.lineTo(SCR[0], SCR[1]);
-      }
-    }
-    for (let lat = -90 + surface.graticule; lat < 90; lat += surface.graticule) {
-      for (let rel = -180; rel <= 180; rel += 2) {
-        flatScreen(setup, rel, lat);
-        if (rel === -180) cx.moveTo(SCR[0], SCR[1]);
-        else cx.lineTo(SCR[0], SCR[1]);
-      }
-    }
-    cx.stroke();
+    cx.stroke(flatGraticuleFor(setup, surface.graticule));
     cx.globalAlpha = 1;
   }
+  const geometry = flatGeometryFor(setup);
+  const list = countries();
+  const mercator = setup.projection === "mercator";
   cx.save();
-  worldClip(cx, setup);
-  for (const country of countries()) {
-    const alpha = revealOf(surface.draw, countryRank(country));
-    if (alpha <= 0 || (setup.projection === "mercator" && country.maxLat < -60)) continue;
+  cx.clip(geometry.clip);
+  for (let index = 0; index < list.length; index++) {
+    const country = list[index];
+    const alpha = revealOf(surface.draw, country.rank);
+    if (alpha <= 0 || (mercator && country.maxLat < -60)) continue;
+    let slot = geometry.countries[index];
+    if (slot === undefined) {
+      slot = { fill: null, stroke: null };
+      geometry.countries[index] = slot;
+    }
+    if (slot.fill === null) {
+      const fill = new Path2D();
+      for (const ring of country.rings) eachFlatCopy(ring, setup, (offset) => appendFlatTrace(fill, ring, null, setup, offset));
+      slot.fill = fill;
+    }
     cx.globalAlpha = alpha;
     cx.fillStyle = surface.fills.get(country.code) ?? surface.theme.land;
-    cx.beginPath();
-    for (const ring of country.rings) traceFlatRing(cx, ring, setup, null);
-    cx.fill("evenodd");
+    cx.fill(slot.fill, "evenodd");
     if (surface.stroke > 0) {
+      if (slot.stroke === null) {
+        const stroke = new Path2D();
+        for (const ring of country.rings) {
+          if (ring.chains.length === 0) eachFlatCopy(ring, setup, (offset) => appendFlatTrace(stroke, ring, null, setup, offset));
+          else for (const chain of ring.chains) eachFlatCopy(ring, setup, (offset) => appendFlatTrace(stroke, ring, chain.indices, setup, offset));
+        }
+        slot.stroke = stroke;
+      }
       cx.strokeStyle = surface.theme.border;
       cx.lineWidth = surface.stroke;
       cx.lineJoin = "round";
-      cx.beginPath();
-      for (const ring of country.rings) {
-        if (ring.chains.length === 0) traceFlatRing(cx, ring, setup, null);
-        else for (const chain of ring.chains) traceFlatRing(cx, ring, setup, chain.indices);
-      }
-      cx.stroke();
+      cx.stroke(slot.stroke);
     }
   }
   cx.restore();
   cx.globalAlpha = 1;
+}
+
+function globeCountrySlot(country: Country, setup: Setup, withStroke: boolean): CountryGlobePaths {
+  const filled: number[][] = [];
+  const closed: number[][] = [];
+  const open: number[][] = [];
+  for (const ring of country.rings) {
+    const loop = sphereRuns(ring.xyz, true, setup);
+    for (const run of loop) filled.push(run);
+    if (withStroke) {
+      if (ring.chains.length === 0) {
+        for (const run of loop) closed.push(run);
+      } else {
+        for (const chain of ring.chains) {
+          for (const run of sphereRuns(chain.xyz, false, setup)) open.push(run);
+        }
+      }
+    }
+  }
+  if (filled.length === 0) return { visible: false, fill: null, stroke: null };
+  const fill = new Path2D();
+  appendRunsToPath(fill, filled, true);
+  let stroke: Path2D | null = null;
+  if (withStroke) {
+    stroke = new Path2D();
+    appendRunsToPath(stroke, closed, true);
+    appendRunsToPath(stroke, open, false);
+  }
+  return { visible: true, fill, stroke };
+}
+
+function buildGlobeStroke(country: Country, setup: Setup): Path2D {
+  const closed: number[][] = [];
+  const open: number[][] = [];
+  for (const ring of country.rings) {
+    if (ring.chains.length === 0) {
+      for (const run of sphereRuns(ring.xyz, true, setup)) closed.push(run);
+    } else {
+      for (const chain of ring.chains) {
+        for (const run of sphereRuns(chain.xyz, false, setup)) open.push(run);
+      }
+    }
+  }
+  const stroke = new Path2D();
+  appendRunsToPath(stroke, closed, true);
+  appendRunsToPath(stroke, open, false);
+  return stroke;
 }
 
 function paintGlobe(cx: CanvasRenderingContext2D, setup: Setup, surface: Surface, atmosphere: boolean): void {
@@ -853,37 +1106,31 @@ function paintGlobe(cx: CanvasRenderingContext2D, setup: Setup, surface: Surface
     cx.strokeStyle = surface.theme.graticule;
     cx.lineWidth = 0.6;
     cx.globalAlpha = 0.6;
-    cx.beginPath();
-    for (const line of graticuleLines(surface.graticule)) strokeRuns(cx, sphereRuns(line, false, setup), false);
-    cx.stroke();
+    cx.stroke(globeGraticuleFor(setup, surface.graticule));
     cx.globalAlpha = 1;
   }
-  for (const country of countries()) {
-    const alpha = revealOf(surface.draw, countryRank(country));
+  const geometry = globeGeometryFor(setup);
+  const list = countries();
+  const needStroke = surface.stroke > 0;
+  for (let index = 0; index < list.length; index++) {
+    const country = list[index];
+    const alpha = revealOf(surface.draw, country.rank);
     if (alpha <= 0) continue;
-    const filled: number[][] = [];
-    const closed: number[][] = [];
-    const open: number[][] = [];
-    for (const ring of country.rings) {
-      const loop = sphereRuns(ring.xyz, true, setup);
-      filled.push(...loop);
-      if (ring.chains.length === 0) closed.push(...loop);
-      else for (const chain of ring.chains) open.push(...sphereRuns(chain.xyz, false, setup));
+    let slot = geometry.countries[index];
+    if (slot === undefined) {
+      slot = globeCountrySlot(country, setup, needStroke);
+      geometry.countries[index] = slot;
     }
-    if (filled.length === 0) continue;
+    if (!slot.visible || slot.fill === null) continue;
     cx.globalAlpha = alpha;
     cx.fillStyle = surface.fills.get(country.code) ?? surface.theme.land;
-    cx.beginPath();
-    strokeRuns(cx, filled, true);
-    cx.fill("evenodd");
-    if (surface.stroke > 0) {
+    cx.fill(slot.fill, "evenodd");
+    if (needStroke) {
+      if (slot.stroke === null) slot.stroke = buildGlobeStroke(country, setup);
       cx.strokeStyle = surface.theme.border;
       cx.lineWidth = surface.stroke;
       cx.lineJoin = "round";
-      cx.beginPath();
-      strokeRuns(cx, closed, true);
-      strokeRuns(cx, open, false);
-      cx.stroke();
+      cx.stroke(slot.stroke);
     }
   }
   cx.globalAlpha = 1;
@@ -1105,7 +1352,11 @@ function flatChord(setup: Setup, from: [number, number], to: [number, number]): 
   return setup.pixels * Math.hypot(PLANE[0] - startX, PLANE[1] - startY);
 }
 
-function routePoints(setup: Setup, from: [number, number], to: [number, number], curve: MapCurve): MapPoint[] {
+function routePoints(setup: Setup, from: [number, number], to: [number, number], curve: MapCurve): readonly MapPoint[] {
+  const camKey = setup.projection === "orthographic" ? globeProjectionKey(setup) : flatProjectionKey(setup);
+  const key = `${camKey}|${numKey(from[0])}|${numKey(from[1])}|${numKey(to[0])}|${numKey(to[1])}|${curve}`;
+  const cached = lruGet(ROUTE_CACHE, key);
+  if (cached !== undefined) return cached;
   const a = toUnit(from[0], from[1]);
   const b = toUnit(to[0], to[1]);
   const angle = angleBetween(a, b);
@@ -1131,7 +1382,7 @@ function routePoints(setup: Setup, from: [number, number], to: [number, number],
       points.push({ x: SCR[0], y: SCR[1], visible: sphereDepth(setup, x, y, z) >= 0 });
     }
   }
-  return points;
+  return lruSet(ROUTE_CACHE, key, points);
 }
 
 function strokePoints(cx: CanvasRenderingContext2D, points: readonly MapPoint[], seam: number, wrap: { left: number; right: number } | null): void {
@@ -1648,7 +1899,30 @@ function layersOf(count: number, rank: readonly number[], pairs: readonly [numbe
   return layers;
 }
 
-type FlowLayout = { boxes: Box[]; routes: Point2[][]; labelAt: Point2[]; k: number; ox: number; oy: number };
+type FlowLayout = {
+  boxes: Box[];
+  screenRoutes: Point2[][];
+  screenLabels: Point2[];
+  rankOf: number[];
+  wrappedLabels: string[][];
+  k: number;
+  ox: number;
+  oy: number;
+};
+
+const FLOW_CACHE = makeLru<FlowLayout>(MAX_FLOW_CACHE);
+
+function flowCacheKey(
+  labels: readonly string[],
+  pairs: readonly [number, number][],
+  mode: "dagre-like" | "grid",
+  vertical: boolean,
+  width: number,
+  height: number,
+): string {
+  const pairParts = pairs.map(([from, to]) => `${from}>${to}`).join(",");
+  return `${mode}|${vertical ? 1 : 0}|${numKey(width)}|${numKey(height)}|${JSON.stringify(labels)}|${pairParts}`;
+}
 
 function flowSizes(cx: CanvasRenderingContext2D, labels: readonly string[]): { width: number; height: number }[] {
   return labels.map((label) => {
@@ -1776,6 +2050,9 @@ function layoutFlow(
   width: number,
   height: number,
 ): FlowLayout {
+  const key = flowCacheKey(labels, pairs, mode, vertical, width, height);
+  const cached = lruGet(FLOW_CACHE, key);
+  if (cached !== undefined) return cached;
   const count = labels.length;
   const sizes = flowSizes(cx, labels);
   const gap = 36;
@@ -1840,8 +2117,9 @@ function layoutFlow(
   const right = Math.max(...all.map((box) => box.x + box.width));
   const bottom = Math.max(...all.map((box) => box.y + box.height));
   const fit = fitting(right, bottom, width, height, 48);
-  const routes: Point2[][] = [];
-  const labelAt: Point2[] = [];
+  const place = (point: Point2): Point2 => ({ x: fit.ox + point.x * fit.k, y: fit.oy + point.y * fit.k });
+  const screenRoutes: Point2[][] = [];
+  const screenLabels: Point2[] = [];
   const lanes = [0, 0];
   chains.forEach((chain, edge) => {
     const first = all[chain[0]];
@@ -1850,10 +2128,17 @@ function layoutFlow(
     if (mode === "grid") sample = gridCurve(centreOf(first), centreOf(last));
     else if (bulged[edge]) sample = bulgeCurve(all.slice(0, count), first, last, vertical, lanes);
     else sample = chainCurve(chain.map((vertex) => centreOf(all[vertex])), vertical);
-    labelAt.push(sample[Math.floor(sample.length / 2)]);
-    routes.push(trimRoute(sample, first, last));
+    screenLabels.push(place(sample[Math.floor(sample.length / 2)]));
+    screenRoutes.push(trimRoute(sample, first, last).map(place));
   });
-  return { boxes: all.slice(0, count), routes, labelAt, k: fit.k, ox: fit.ox, oy: fit.oy };
+  const boxes = all.slice(0, count);
+  const order = boxes.map((box, index) => ({ index, key: box.y * 10000 + box.x }));
+  order.sort((a, b) => a.key - b.key);
+  const rankOf = new Array<number>(count).fill(0);
+  order.forEach((entry, at) => (rankOf[entry.index] = at));
+  const fontSize = 22 * fit.k;
+  const wrappedLabels = labels.map((label) => wrapLines(cx, label, 220 * fit.k, fontSize, 2));
+  return lruSet(FLOW_CACHE, key, { boxes, screenRoutes, screenLabels, rankOf, wrappedLabels, k: fit.k, ox: fit.ox, oy: fit.oy });
 }
 
 export type FlowChartNode = { id: string; label: string; color?: string };
@@ -1890,17 +2175,11 @@ export function FlowChart(props: FlowChartProps) {
   return diagramCanvas(width, height, (cx) => {
     const p = progress();
     const plan = layoutFlow(cx, labels, pairs, layout, direction === "TB", width, height);
-    const place = (point: Point2): Point2 => ({ x: plan.ox + point.x * plan.k, y: plan.oy + point.y * plan.k });
-    const order = plan.boxes.map((box, index) => ({ index, key: box.y * 10000 + box.x }));
-    order.sort((a, b) => a.key - b.key);
-    const rankOf = new Map<number, number>();
-    order.forEach((entry, at) => rankOf.set(entry.index, at));
-    const nodeAmount = (index: number): number => partOf(p, rankOf.get(index) ?? 0, order.length);
+    const nodeAmount = (index: number): number => partOf(p, plan.rankOf[index] ?? 0, plan.boxes.length);
     const edgeAmount = (edge: number): number => clamp01((p - 0.35 - 0.35 * (edge / Math.max(1, pairs.length))) / 0.3);
-    plan.routes.forEach((route, edge) => {
+    plan.screenRoutes.forEach((points, edge) => {
       const reveal = edgeAmount(edge);
-      if (reveal <= 0 || route.length < 2) return;
-      const points = route.map(place);
+      if (reveal <= 0 || points.length < 2) return;
       cx.strokeStyle = theme.muted;
       cx.globalAlpha = 0.85;
       cx.lineWidth = 2.2 * plan.k;
@@ -1920,7 +2199,7 @@ export function FlowChart(props: FlowChartProps) {
       cx.globalAlpha = amount;
       panel(cx, { x: cxBox - w / 2, y: cyBox - h / 2, width: w, height: h }, 14 * plan.k, theme.surface, colors[index], 2.5 * plan.k);
       const size = 22 * plan.k;
-      const lines = wrapLines(cx, labels[index], 220 * plan.k, size, 2);
+      const lines = plan.wrappedLabels[index];
       cx.fillStyle = theme.ink;
       cx.textAlign = "center";
       cx.textBaseline = "middle";
@@ -1931,7 +2210,7 @@ export function FlowChart(props: FlowChartProps) {
     pairs.forEach((_, edge) => {
       const label = props.edges[edge].label;
       if (label === undefined || edgeAmount(edge) < 0.999) return;
-      const mid = place(plan.labelAt[edge]);
+      const mid = plan.screenLabels[edge];
       const size = Math.max(10, 18 * plan.k);
       const textWidth = measureOf(cx, label, size, 500);
       pill(cx, mid.x - textWidth / 2 - 8, mid.y - size * 0.9, textWidth + 16, size * 1.8, theme.surface);
@@ -2632,9 +2911,17 @@ export function Gantt(props: GanttProps) {
   const step = niceStep(high - low, 7);
   const ticks: number[] = [];
   for (let value = Math.ceil(low / step) * step; value <= high + 1e-9; value += step) ticks.push(value);
+  let cachedGantt: { labelWidth: number; labels: string[] } | null = null;
   return diagramCanvas(width, height, (cx) => {
     const p = progress();
-    const labelWidth = Math.min(380, tasks.reduce((most, task) => Math.max(most, measureOf(cx, task.label, 22)), 0) + 40);
+    if (cachedGantt === null) {
+      const labelWidth = Math.min(380, tasks.reduce((most, task) => Math.max(most, measureOf(cx, task.label, 22)), 0) + 40);
+      cachedGantt = {
+        labelWidth,
+        labels: tasks.map((task) => ellipsize(cx, task.label, labelWidth - 30, 22)),
+      };
+    }
+    const labelWidth = cachedGantt.labelWidth;
     const left = 40 + labelWidth;
     const right = width - 60;
     const top = 92;
@@ -2664,7 +2951,7 @@ export function Gantt(props: GanttProps) {
       cx.font = "600 22px " + FONT;
       cx.textAlign = "right";
       cx.textBaseline = "middle";
-      cx.fillText(ellipsize(cx, task.label, labelWidth - 30, 22), left - 18, rowTop + rowHeight / 2);
+      cx.fillText(cachedGantt!.labels[index], left - 18, rowTop + rowHeight / 2);
       const barTop = rowTop + rowHeight * 0.26;
       const barHeight = rowHeight * 0.48;
       const x0 = xOf(task.start);
@@ -2884,24 +3171,32 @@ export function CycleDiagram(props: CycleDiagramProps) {
     if (value === undefined) return -1;
     return Math.round(finiteOf(component, "active", value)) % count;
   };
+  let cachedCycle: { boxes: Box[]; routes: Point2[][] } | null = null;
   return diagramCanvas(width, height, (cx) => {
     const p = progress();
     const active = activeOf();
-    const boxes = props.steps.map((step, index): Box => {
-      cx.font = "600 22px " + FONT;
-      const boxWidth = measureOf(cx, step, 22) + 44;
-      const point = at(index);
-      return { x: point.x - boxWidth / 2, y: point.y - 28, width: boxWidth, height: 56 };
-    });
+    if (cachedCycle === null) {
+      const boxes = props.steps.map((step, index): Box => {
+        cx.font = "600 22px " + FONT;
+        const boxWidth = measureOf(cx, step, 22) + 44;
+        const point = at(index);
+        return { x: point.x - boxWidth / 2, y: point.y - 28, width: boxWidth, height: 56 };
+      });
+      const routes = props.steps.map((_, index) => {
+        const arc: Point2[] = [];
+        for (let k = 0; k <= 64; k++) {
+          const angle = angleOf(index) + ((Math.PI * 2) / count) * (k / 64);
+          arc.push({ x: cx0 + Math.cos(angle) * radius, y: cy0 + Math.sin(angle) * radius });
+        }
+        return trimRoute(arc, boxes[index], boxes[(index + 1) % count]);
+      });
+      cachedCycle = { boxes, routes };
+    }
+    const { boxes, routes } = cachedCycle;
     for (let index = 0; index < count; index++) {
       const reveal = partOf(p, index, count);
       if (reveal <= 0) continue;
-      const arc: Point2[] = [];
-      for (let k = 0; k <= 64; k++) {
-        const angle = angleOf(index) + ((Math.PI * 2) / count) * (k / 64);
-        arc.push({ x: cx0 + Math.cos(angle) * radius, y: cy0 + Math.sin(angle) * radius });
-      }
-      const route = trimRoute(arc, boxes[index], boxes[(index + 1) % count]);
+      const route = routes[index];
       if (route.length < 2) continue;
       cx.strokeStyle = theme.line;
       cx.lineWidth = 3;

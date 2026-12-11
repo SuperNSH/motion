@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::{
-    Assets, Environment, Image, Light, LightKind, Material, ModelPart, Object, Result, Scene, Texture, load_gltf,
-    parse_scene, primitive, render,
+    AlphaMode, Assets, Environment, FontBook, Image, Light, LightKind, Material, ModelPart, Object, Result, Scene,
+    Text3DOptions, TextAlign, Texture, TextureFilter, TextureWrap, load_gltf, parse_scene, primitive, render,
+    text_mesh,
 };
 
 fn pixel(image: &Image, x: u32, y: u32) -> [u8; 4] {
@@ -241,5 +242,49 @@ fn a_sharp_joint_of_a_ribbon_has_no_notch() -> Result<()> {
     for y in 56..=59 {
         assert_eq!(pixel(&image, 64, y)[3], 255, "the mitred apex covers the joint at row {y}");
     }
+    Ok(())
+}
+
+#[test]
+fn alpha_mask_discards_transparent_texels_and_keeps_cutout() -> Result<()> {
+    let texture = Texture::from_srgb_rgba8(2, 1, &[255, 0, 0, 255, 0, 255, 0, 50])?.with_sampler(
+        TextureWrap::ClampToEdge,
+        TextureWrap::ClampToEdge,
+        TextureFilter::Nearest,
+    );
+    let mut material = Material::default();
+    material.alpha_mode = AlphaMode::Mask { cutoff: 0.5 };
+    material.double_sided = true;
+    material.texture = Some(Arc::new(texture));
+    let mesh = Arc::new(primitive("plane", &[2.0, 2.0])?);
+    let image = render(&lit_scene(vec![Object::Mesh { mesh, matrix: Mat4::IDENTITY, material }]), 64, 64, 1)?;
+    let left = pixel(&image, 24, 32);
+    let right = pixel(&image, 40, 32);
+    assert!(left[0] > 200 && left[3] == 255, "opaque left half renders: {left:?}");
+    assert_eq!(right[3], 0, "masked right half discarded below cutoff: {right:?}");
+    Ok(())
+}
+
+#[test]
+fn multiline_text3d_mesh_renders_and_supports_custom_registered_fonts() -> Result<()> {
+    let custom_bytes = include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf");
+    let mut fonts = FontBook::new();
+    let family = fonts.register_bytes(custom_bytes.as_slice())?;
+    let mut options = Text3DOptions::default();
+    options.size = 0.85;
+    options.depth = 0.2;
+    options.line_height = 1.3;
+    options.align = TextAlign::Center;
+    options.font_family = family;
+    let mesh = text_mesh("Hello\nmotion", &options, &fonts)?;
+    let mut material = Material::default();
+    material.color = RED;
+    let mut scene = lit_scene(vec![Object::Mesh { mesh: Arc::new(mesh), matrix: Mat4::IDENTITY, material }]);
+    scene.camera.position = Vec3::new(0.0, -0.3, 4.5);
+    scene.camera.target = Vec3::new(0.0, -0.3, 0.0);
+    let image = render(&scene, 128, 96, 1)?;
+    let upper = (0..44u32).any(|y| (0..128u32).any(|x| pixel(&image, x, y)[3] > 0));
+    let lower = (48..96u32).any(|y| (0..128u32).any(|x| pixel(&image, x, y)[3] > 0));
+    assert!(upper && lower, "both lines of custom font Text3D render");
     Ok(())
 }

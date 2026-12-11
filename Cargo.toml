@@ -66,4 +66,6 @@ too_many_arguments = "allow"
 new_without_default = "allow"
 
 [profile.release]
+lto = "thin"
+codegen-units = 1
 strip = "symbols"

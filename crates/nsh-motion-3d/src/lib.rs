@@ -8,14 +8,16 @@ mod render;
 mod scene;
 mod shade;
 mod shadow;
+mod text3d;
 
 pub use error::{Error, Result};
 pub use extrude::extrusion;
 pub use geometry::{primitive, surface};
-pub use gltf_model::load as load_gltf;
+pub use gltf_model::{load as load_gltf, load_from_path as load_gltf_from_path, load_with_base as load_gltf_with_base};
 pub use json::{Assets, ModelPart, parse_scene};
 pub use render::{Image, render};
 pub use scene::{
-    Camera, Environment, Light, LightKind, Material, Mesh, Object, Scene, Texture, linear_to_srgb, srgb_color,
-    srgb_to_linear,
+    AlphaMode, Camera, Environment, Light, LightKind, Material, Mesh, Object, Scene, Texture, TextureFilter,
+    TextureWrap, linear_to_srgb, srgb_color, srgb_to_linear,
 };
+pub use text3d::{FontBook, Text3DOptions, TextAlign, text_contours, text_mesh};

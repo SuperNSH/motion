@@ -16,11 +16,13 @@ pub fn extrusion(contours: &[Vec<Vec2>], depth: f32) -> Result<Mesh> {
         }
         let mut points: Vec<Vec2> = Vec::with_capacity(contour.len());
         for &point in contour {
-            if points.last() != Some(&point) {
+            if points.last().is_none_or(|prev| prev.distance_squared(point) > 1e-10) {
                 points.push(point);
             }
         }
-        while points.len() > 1 && points.first() == points.last() {
+        while points.len() > 1
+            && points.first().zip(points.last()).is_some_and(|(a, b)| a.distance_squared(*b) <= 1e-10)
+        {
             points.pop();
         }
         if points.len() >= 3 {

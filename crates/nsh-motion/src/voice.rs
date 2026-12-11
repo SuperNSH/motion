@@ -24,7 +24,7 @@ const MAX_SAMPLES: usize = ((u32::MAX - 36) / 2) as usize;
 const RATE_RANGE: std::ops::RangeInclusive<u32> = 50..=600;
 const NORMAL_RATE: f64 = 175.0;
 const CACHE_FORMAT: &str = "nsh-motion voice 1";
-const CACHE_DIR: &str = ".nsh/voice-cache";
+const CACHE_DIR: &str = ".nsh-motion/voice-cache";
 const WORD_TIMING: &str = "estimated";
 const CUE_CHARS: i64 = 42;
 const CUE_MS: i64 = 4000;

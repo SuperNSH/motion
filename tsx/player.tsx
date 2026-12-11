@@ -1,50 +1,53 @@
 // The player: a stage that shows a composition at a playhead, with transport controls. The preview window
 // (preview.ts) and apps that embed <Player> use it; a render never imports it.
-import { cleanup, createAnimatedValue, effect, keymap, signal, Text, token, untracked, View, type JSX, type Signal, type ViewStyle } from "nsh";
+import { AudioPlayer, cleanup, createAnimatedValue, effect, keymap, signal, Text, token, untracked, View, type JSX, type Signal, type ViewStyle } from "nsh";
 import { Button, Slider } from "nsh/base";
 
 import { absoluteFrame, type CompositionEntry, ConfigContext, enableLive, FrameContext, type FrameInfo } from "./host";
 import { clampFrame, clampMarks, fitStage, PLAYBACK_RATES, playbackFrame, playheadLabel, playRange } from "./playback";
 
-// Importing the player makes the app live: a Player is NSH's own player, so nothing is posted to a host and <Video>
-// shows the player. A render never imports this module (bundle.rs keeps it out of the render's imports).
 enableLive();
 
-/** What a player plays and how it starts. */
+export type AudioStatus = "none" | "ready" | "playing" | "paused" | "muted" | "unavailable" | "error";
+
+type PreviewAudioGlobals = {
+  __nshMotionPreviewAudio?: Record<string, string>;
+  __nshMotionPreviewMuted?: boolean;
+};
+
 export type PlayerOptions = {
-  /** The entries it can show: the preview's registry, or the one an embedded <Player> gives. Read as they change. */
   entries: () => CompositionEntry[];
-  /** The frame it starts at, held inside the composition. */
   start?: number;
-  /** Starts playing when it is made. */
   autoPlay?: boolean;
-  /** Wraps at the out point (or the end) instead of stopping. Read when the player is made. */
   loop?: boolean;
+  muted?: boolean;
+  volume?: number;
+  audioSrc?: string | (() => string | undefined);
   inFrame?: number;
   outFrame?: number;
   onPlay?: () => void;
   onPause?: () => void;
   onEnded?: () => void;
+  onMuteChange?: (muted: boolean) => void;
+  onVolumeChange?: (volume: number) => void;
 };
 
-/**
- * One player's state. Each player has its own; the preview window's is top-level in preview.ts, so a
- * hot reload of the composition keeps the playhead.
- */
 export type PlayerState = {
   entries: () => CompositionEntry[];
-  /** The entry played: the picked one, else the first. */
   current: () => CompositionEntry | undefined;
   duration: () => number;
   fps: () => number;
-  /** The playhead, in frames of the entry played. */
   frame: Signal<number>;
   playing: Signal<boolean>;
   loop: Signal<boolean>;
+  muted: Signal<boolean>;
+  volume: Signal<number>;
+  hasAudio: () => boolean;
+  audioState: () => AudioStatus;
+  audioError: () => string | null;
   inPoint: Signal<number | null>;
   outPoint: Signal<number | null>;
   rate: Signal<number>;
-  /** The id picked in the composition picker; null: the first entry. */
   selected: Signal<string | null>;
   play: () => void;
   pause: () => void;
@@ -55,7 +58,9 @@ export type PlayerState = {
   setRate: (rate: number) => void;
   setLoop: (on: boolean) => void;
   toggleLoop: () => void;
-  /** Whether the playhead is at the end of the range with no loop: playing again would start over. */
+  setMuted: (muted: boolean) => void;
+  toggleMute: () => void;
+  setVolume: (volume: number) => void;
   atEnd: () => boolean;
   markIn: () => void;
   markOut: () => void;
@@ -74,10 +79,32 @@ function checkMarks(inFrame: number | undefined, outFrame: number | undefined): 
   }
 }
 
-/** A gap this long between two ticks is a sleep or a hidden window: playback resumes from the frame on screen. */
-const GAP_MS = 1000;
+function checkVolume(value: number): number {
+  if (!(Number.isFinite(value) && value >= 0 && value <= 1)) {
+    throw new Error(`Player: volume must be a finite number from 0 to 1, got ${value}`);
+  }
+  return value;
+}
 
-/** A player's state over `options`: the playhead, its playback and its in and out points. */
+const GAP_MS = 1000;
+const AUDIO_MIN_RATE = 0.5;
+const AUDIO_MAX_RATE = 2.0;
+const AUDIO_DRIFT_S = 0.18;
+
+function frameToSeconds(frameIndex: number, fpsValue: number): number {
+  const safeFps = Number.isFinite(fpsValue) && fpsValue > 0 ? fpsValue : 30;
+  return Number.isFinite(frameIndex) && frameIndex > 0 ? frameIndex / safeFps : 0;
+}
+
+function previewAudioSrc(entry: CompositionEntry | undefined, custom: PlayerOptions["audioSrc"]): string | undefined {
+  const direct = typeof custom === "function" ? custom() : custom;
+  if (typeof direct === "string" && direct.length > 0) return direct;
+  const map = (globalThis as PreviewAudioGlobals).__nshMotionPreviewAudio;
+  if (!map || !entry) return undefined;
+  const matched = map[entry.id] ?? map["*"];
+  return typeof matched === "string" && matched.length > 0 ? matched : undefined;
+}
+
 export function createPlayer(options: PlayerOptions): PlayerState {
   checkMarks(options.inFrame, options.outFrame);
   const selected = signal<string | null>(null);
@@ -92,16 +119,134 @@ export function createPlayer(options: PlayerOptions): PlayerState {
   const frame = signal(clampFrame(options.start ?? options.inFrame ?? 0, untracked(duration)));
   const playing = signal(false);
   const loop = signal(options.loop ?? false);
+  const muted = signal(options.muted ?? (globalThis as PreviewAudioGlobals).__nshMotionPreviewMuted === true);
+  const volume = signal(checkVolume(options.volume ?? 1));
   const inPoint = signal<number | null>(initialMarks.inPoint);
   const outPoint = signal<number | null>(initialMarks.outPoint);
   const rate = signal(1);
   const span = () => playRange(inPoint(), outPoint(), duration());
 
-  // Playback runs from the frame it was anchored at, so a late tick skips frames and never slows the clock.
+  const audioUnavailable = signal(false);
+  const audioError = signal<string | null>(null);
+  let activeAudio: AudioPlayer | null = null;
+  let activeSrc: string | undefined;
+  let unsubs: (() => void)[] = [];
+  let availabilityChecked = false;
+
+  const resolvedSrc = (): string | undefined => previewAudioSrc(current(), options.audioSrc);
+  const hasAudio = (): boolean => resolvedSrc() !== undefined;
+  const rateSupported = (value: number): boolean => value >= AUDIO_MIN_RATE && value <= AUDIO_MAX_RATE;
+
+  const teardownAudio = () => {
+    for (const stop of unsubs) {
+      try {
+        stop();
+      } catch {}
+    }
+    unsubs = [];
+    if (activeAudio !== null) {
+      try {
+        activeAudio.pause();
+      } catch {}
+      activeAudio = null;
+    }
+    activeSrc = undefined;
+  };
+
+  const ensureAudio = (src: string): AudioPlayer | null => {
+    if (activeSrc === src && activeAudio !== null) return activeAudio;
+    teardownAudio();
+    if (!availabilityChecked) {
+      availabilityChecked = true;
+      try {
+        void AudioPlayer.available()
+          .then((ok) => {
+            if (!ok) {
+              audioUnavailable.set(true);
+              teardownAudio();
+            }
+          })
+          .catch(() => {});
+      } catch {}
+    }
+    if (audioUnavailable()) return null;
+    try {
+      const currentRate = rate();
+      const player = new AudioPlayer(src, {
+        volume: muted() ? 0 : volume(),
+        rate: rateSupported(currentRate) ? currentRate : 1,
+        loop: false,
+      });
+      activeAudio = player;
+      activeSrc = src;
+      audioError.set(null);
+      unsubs.push(
+        player.on("error", (info) => {
+          audioError.set(info.message);
+          if (info.code === "unavailable") {
+            audioUnavailable.set(true);
+            teardownAudio();
+          }
+        }),
+      );
+      return player;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = (error as { code?: unknown } | null)?.code;
+      audioError.set(message);
+      if (code === "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM") audioUnavailable.set(true);
+      return null;
+    }
+  };
+
+  const syncAudioPosition = (seconds: number, forceSeek: boolean) => {
+    const src = resolvedSrc();
+    if (src === undefined) {
+      if (activeAudio !== null) teardownAudio();
+      return;
+    }
+    const player = ensureAudio(src);
+    if (player === null) return;
+    const isMuted = muted();
+    const vol = volume();
+    const currentRate = rate();
+    const audible = !isMuted && vol > 0;
+    const canPlay = playing() && audible && rateSupported(currentRate);
+    try {
+      player.volume = audible ? vol : 0;
+      if (rateSupported(currentRate) && player.rate !== currentRate) {
+        // why: AudioPlayer throws RangeError outside 0.5..=2.0, so rate updates only apply within that range.
+        player.rate = currentRate;
+      }
+      if (forceSeek || Math.abs(player.currentTime - seconds) > AUDIO_DRIFT_S) {
+        player.seek(Math.max(0, seconds));
+      }
+      if (canPlay) {
+        if (player.state !== "playing") {
+          void player.play().catch((error) => {
+            audioError.set(error instanceof Error ? error.message : String(error));
+          });
+        }
+      } else {
+        player.pause();
+      }
+    } catch (error) {
+      audioError.set(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const audioState = (): AudioStatus => {
+    if (!hasAudio()) return muted() ? "muted" : "none";
+    if (audioUnavailable()) return "unavailable";
+    if (audioError() !== null) return "error";
+    if (muted() || volume() <= 0) return "muted";
+    if (playing()) return rateSupported(rate()) ? "playing" : "paused";
+    return frame() > 0 ? "paused" : "ready";
+  };
+
   let anchorFrame = 0;
   let anchorTime = 0;
   let lastTick = 0;
-  // A play starts a new schedule; a tick of an older one stops, so a pause and a play never run two loops.
   let schedule = 0;
   const anchor = () => {
     anchorFrame = frame();
@@ -115,12 +260,26 @@ export function createPlayer(options: PlayerOptions): PlayerState {
       anchorTime = now;
     }
     lastTick = now;
+    const prevFrame = frame();
     const next = playbackFrame(anchorFrame, now - anchorTime, fps(), rate(), span(), loop());
     frame.set(next.frame);
     if (!next.playing) {
       playing.set(false);
+      syncAudioPosition(frameToSeconds(next.frame, fps()), true);
       options.onEnded?.();
       return;
+    }
+    if (next.frame < prevFrame && activeAudio !== null) {
+      syncAudioPosition(frameToSeconds(next.frame, fps()), true);
+    } else if (
+      activeAudio !== null &&
+      activeAudio.state === "playing" &&
+      !muted() &&
+      volume() > 0 &&
+      rateSupported(rate()) &&
+      Math.abs(activeAudio.currentTime - frameToSeconds(next.frame, fps())) > AUDIO_DRIFT_S
+    ) {
+      syncAudioPosition(frameToSeconds(next.frame, fps()), true);
     }
     requestAnimationFrame(() => tick(id));
   };
@@ -128,18 +287,23 @@ export function createPlayer(options: PlayerOptions): PlayerState {
     if (playing() || duration() < 1) return;
     const range = span();
     const at = frame();
-    // Outside the range, or at its end without a loop, playback starts from the range's first frame.
     if (at < range.first || at > range.last || (!loop() && at >= range.last)) frame.set(range.first);
     anchor();
     lastTick = performance.now();
     playing.set(true);
+    syncAudioPosition(frameToSeconds(frame(), fps()), true);
     const id = ++schedule;
     requestAnimationFrame(() => tick(id));
   };
-  const pause = () => playing.set(false);
+  const pause = () => {
+    playing.set(false);
+    syncAudioPosition(frameToSeconds(frame(), fps()), false);
+  };
   const seek = (to: number) => {
-    frame.set(clampFrame(to, duration()));
+    const next = clampFrame(to, duration());
+    frame.set(next);
     if (playing()) anchor();
+    syncAudioPosition(frameToSeconds(next, fps()), true);
   };
   const step = (by: number) => {
     pause();
@@ -153,13 +317,25 @@ export function createPlayer(options: PlayerOptions): PlayerState {
     if (!(Number.isFinite(value) && value > 0)) {
       throw new Error(`Player: playback rate must be a positive finite number, got ${value}`);
     }
-    // Re-anchored first, so the new rate starts from the frame on screen.
     if (playing()) anchor();
     rate.set(value);
+    syncAudioPosition(frameToSeconds(frame(), fps()), true);
   };
   const setLoop = (on: boolean) => {
     if (playing()) anchor();
     loop.set(on);
+  };
+  const setMuted = (on: boolean) => {
+    if (muted() === on) return;
+    muted.set(on);
+    syncAudioPosition(frameToSeconds(frame(), fps()), true);
+    options.onMuteChange?.(on);
+  };
+  const setVolume = (value: number) => {
+    const valid = checkVolume(value);
+    volume.set(valid);
+    syncAudioPosition(frameToSeconds(frame(), fps()), false);
+    options.onVolumeChange?.(valid);
   };
   const atEnd = () => !loop() && frame() >= span().last;
   const markIn = () => {
@@ -179,10 +355,9 @@ export function createPlayer(options: PlayerOptions): PlayerState {
     outPoint.set(null);
   };
 
-  // A reload or a switch that changes the entry (its length or its frame rate) moves the playhead inside it,
-  // and a running playback re-anchors to the new settings.
   effect(() => {
     const entry = current();
+    const src = resolvedSrc();
     untracked(() => {
       const length = entry?.durationInFrames ?? 0;
       frame.set(clampFrame(frame(), length));
@@ -190,6 +365,11 @@ export function createPlayer(options: PlayerOptions): PlayerState {
       inPoint.set(marks.inPoint);
       outPoint.set(marks.outPoint);
       if (playing()) anchor();
+      if (src !== activeSrc) {
+        audioError.set(null);
+        if (src === undefined) teardownAudio();
+        else syncAudioPosition(frameToSeconds(frame(), fps()), true);
+      }
     });
   });
 
@@ -204,11 +384,10 @@ export function createPlayer(options: PlayerOptions): PlayerState {
     });
   });
 
-  // Stops the loop when the player leaves the screen: a schedule nobody reads must not keep ticking.
-  // At the top level of preview.ts there is no owner, so the cleanup never runs and nothing is lost.
   cleanup(() => {
     schedule++;
     playing.set(false);
+    teardownAudio();
   });
 
   if (options.autoPlay) play();
@@ -220,6 +399,11 @@ export function createPlayer(options: PlayerOptions): PlayerState {
     frame,
     playing,
     loop,
+    muted,
+    volume,
+    hasAudio,
+    audioState,
+    audioError,
     inPoint,
     outPoint,
     rate,
@@ -233,6 +417,9 @@ export function createPlayer(options: PlayerOptions): PlayerState {
     setRate,
     setLoop,
     toggleLoop: () => setLoop(!loop()),
+    setMuted,
+    toggleMute: () => setMuted(!muted()),
+    setVolume,
     atEnd,
     markIn,
     markOut,
@@ -248,6 +435,12 @@ export type PlayerController = {
   currentFrame: () => number;
   isPlaying: () => boolean;
   setPlaybackRate: (rate: number) => void;
+  setMuted: (muted: boolean) => void;
+  toggleMute: () => void;
+  isMuted: () => boolean;
+  setVolume: (volume: number) => void;
+  getVolume: () => number;
+  audioState: () => AudioStatus;
 };
 
 const links = new WeakMap<PlayerController, Signal<PlayerState | null>>();
@@ -265,6 +458,12 @@ export function createPlayerController(): PlayerController {
     currentFrame: () => link()?.frame() ?? 0,
     isPlaying: () => link()?.playing() ?? false,
     setPlaybackRate: (rate: number) => command(link, (state) => state.setRate(rate)),
+    setMuted: (muted: boolean) => command(link, (state) => state.setMuted(muted)),
+    toggleMute: () => command(link, (state) => state.toggleMute()),
+    isMuted: () => link()?.muted() ?? false,
+    setVolume: (volume: number) => command(link, (state) => state.setVolume(volume)),
+    getVolume: () => link()?.volume() ?? 1,
+    audioState: () => link()?.audioState() ?? "none",
   };
   links.set(controller, link);
   return controller;
@@ -414,10 +613,17 @@ function Picker(props: { state: PlayerState }) {
   );
 }
 
-/** The scrub bar, the readout, and the transport, marks, loop and rate controls. */
+function audioReadout(s: PlayerState): string {
+  const state = s.audioState();
+  if (state === "none") return "Silent";
+  if (state === "unavailable") return "No audio";
+  if (state === "error") return "Audio error";
+  if (state === "muted") return "Muted";
+  return `${Math.round(s.volume() * 100)}%`;
+}
+
 function Transport(props: { state: PlayerState }) {
   const s = props.state;
-  // Set by a scrub that paused a playing playhead, so the release resumes it.
   let resume = false;
   return (
     <View style={{ gap: 10 }}>
@@ -439,7 +645,6 @@ function Transport(props: { state: PlayerState }) {
           onChangeEnd={() => {
             if (resume) {
               resume = false;
-              // A scrub that ended at the last frame leaves the playhead there: only an earlier frame resumes.
               if (!s.atEnd()) s.play();
             }
           }}
@@ -495,6 +700,38 @@ function Transport(props: { state: PlayerState }) {
             {`${value}x`}
           </Control>
         ))}
+        <View style={{ width: 12 }} />
+        <Control label={s.muted() ? "Unmute sound" : "Mute sound"} active={s.muted()} onPress={() => s.toggleMute()}>
+          {s.muted() ? "Muted" : "Sound"}
+        </Control>
+        <Slider
+          accessibilityLabel="Audio volume"
+          style={{ width: 84 }}
+          min={0}
+          max={1}
+          step={0.05}
+          value={s.muted() ? 0 : s.volume()}
+          onChange={({ value }) => {
+            const level = value as number;
+            if (s.muted() && level > 0) s.setMuted(false);
+            s.setVolume(level);
+          }}
+          trackStyle={{ height: 24, justifyContent: "center" }}
+          indicatorStyle={{ height: 4, borderRadius: 2, backgroundColor: token("muted-foreground") }}
+          rangeStyle={{ height: 4, borderRadius: 2, backgroundColor: token("primary") }}
+          thumbStyle={{ width: 12, height: 12, borderRadius: 6, backgroundColor: token("primary") }}
+        />
+        <Text
+          accessibilityLabel={s.audioError() ?? `Audio ${audioReadout(s)}`}
+          style={{
+            color: token("muted-foreground"),
+            fontSize: 12,
+            fontVariant: ["tabular-nums"],
+            minWidth: 52,
+          }}
+        >
+          {audioReadout(s)}
+        </Text>
       </View>
     </View>
   );
@@ -528,17 +765,14 @@ export type PlayerSize = {
 };
 
 export type PlayerProps<P extends object = Record<string, unknown>> = PlayerSize & {
-  /** The component to render, with `inputProps` as its props. */
   component: (props: P) => unknown;
-  /** The component's props. */
   inputProps?: P;
-  /** Starts playing when it is shown. */
   autoPlay?: boolean;
-  /** Wraps at the end instead of stopping. Read when the player is made. */
   loop?: boolean;
-  /** Shows the scrub bar and the transport; false for a player the app drives itself. */
+  muted?: boolean;
+  volume?: number;
+  audioSrc?: string;
   controls?: boolean;
-  /** The frame it starts at. */
   initialFrame?: number;
   inFrame?: number;
   outFrame?: number;
@@ -546,11 +780,12 @@ export type PlayerProps<P extends object = Record<string, unknown>> = PlayerSize
   spaceKey?: boolean;
   controller?: PlayerController;
   style?: ViewStyle;
-  /** Called with the frame as it changes, and with the starting frame. */
   onFrame?: (frame: number) => void;
   onPlay?: () => void;
   onPause?: () => void;
   onEnded?: () => void;
+  onMuteChange?: (muted: boolean) => void;
+  onVolumeChange?: (volume: number) => void;
 };
 
 function checkPlayerSize(name: string, size: PlayerSize): void {
@@ -588,10 +823,6 @@ function claimSpace(state: PlayerState): void {
   keymap.bind("space", () => spaceTarget?.toggle());
 }
 
-/**
- * A video player for an app: it plays `component` at `fps` for `durationInFrames`, with a scrub bar and
- * transport below it. Each player has its own state. Audio is not played: <Audio> renders nothing here.
- */
 export function Player<P extends object>(props: PlayerProps<P>) {
   checkPlayerSize("Player", props);
   const state = createPlayer({
@@ -599,11 +830,32 @@ export function Player<P extends object>(props: PlayerProps<P>) {
     start: props.initialFrame,
     autoPlay: props.autoPlay,
     loop: props.loop,
+    muted: props.muted,
+    volume: props.volume,
+    audioSrc: () => props.audioSrc,
     inFrame: props.inFrame,
     outFrame: props.outFrame,
     onPlay: () => props.onPlay?.(),
     onPause: () => props.onPause?.(),
     onEnded: () => props.onEnded?.(),
+    onMuteChange: (on) => props.onMuteChange?.(on),
+    onVolumeChange: (level) => props.onVolumeChange?.(level),
+  });
+  let prevPropMuted = props.muted;
+  effect(() => {
+    const nextMuted = props.muted;
+    if (nextMuted !== undefined && nextMuted !== prevPropMuted) {
+      prevPropMuted = nextMuted;
+      untracked(() => state.setMuted(nextMuted));
+    }
+  });
+  let prevPropVolume = props.volume;
+  effect(() => {
+    const nextVolume = props.volume;
+    if (nextVolume !== undefined && nextVolume !== prevPropVolume) {
+      prevPropVolume = nextVolume;
+      untracked(() => state.setVolume(nextVolume));
+    }
   });
   if (props.controller !== undefined) {
     const controller = props.controller;

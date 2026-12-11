@@ -1,3 +1,4 @@
+use std::io::Cursor;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -103,6 +104,32 @@ impl Mesh {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextureWrap {
+    #[default]
+    Repeat,
+    ClampToEdge,
+    MirroredRepeat,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextureFilter {
+    #[default]
+    Linear,
+    Nearest,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum AlphaMode {
+    #[default]
+    Auto,
+    Opaque,
+    Mask {
+        cutoff: f32,
+    },
+    Blend,
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Texture {
@@ -110,6 +137,9 @@ pub struct Texture {
     pub height: u32,
     pub texels: Vec<Vec4>,
     pub has_alpha: bool,
+    pub wrap_u: TextureWrap,
+    pub wrap_v: TextureWrap,
+    pub filter: TextureFilter,
 }
 
 impl Texture {
@@ -133,8 +163,48 @@ impl Texture {
                 )
             })
             .collect();
-        Ok(Self { width, height, texels, has_alpha })
+        Ok(Self {
+            width,
+            height,
+            texels,
+            has_alpha,
+            wrap_u: TextureWrap::Repeat,
+            wrap_v: TextureWrap::Repeat,
+            filter: TextureFilter::Linear,
+        })
     }
+
+    pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            return decode_webp(bytes);
+        }
+        let decoded = image::load_from_memory(bytes)
+            .map_err(|error| Error::new(format!("a texture is not a readable PNG, JPEG or WebP: {error}")))?;
+        let rgba = decoded.to_rgba8();
+        Self::from_srgb_rgba8(rgba.width(), rgba.height(), rgba.as_raw())
+    }
+
+    pub fn with_sampler(mut self, wrap_u: TextureWrap, wrap_v: TextureWrap, filter: TextureFilter) -> Self {
+        self.wrap_u = wrap_u;
+        self.wrap_v = wrap_v;
+        self.filter = filter;
+        self
+    }
+}
+
+fn decode_webp(bytes: &[u8]) -> Result<Texture> {
+    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes))
+        .map_err(|error| Error::new(format!("a WebP texture is not readable: {error}")))?;
+    let (width, height) = decoder.dimensions();
+    let size = decoder.output_buffer_size().ok_or_else(|| Error::new("a WebP texture exceeds address space"))?;
+    let mut buffer = vec![0u8; size];
+    decoder.read_image(&mut buffer).map_err(|error| Error::new(format!("a WebP texture could not decode: {error}")))?;
+    let rgba: Vec<u8> = if decoder.has_alpha() {
+        buffer
+    } else {
+        buffer.as_chunks::<3>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]).collect()
+    };
+    Texture::from_srgb_rgba8(width, height, &rgba)
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +217,7 @@ pub struct Material {
     pub wireframe: bool,
     pub flat_shading: bool,
     pub double_sided: bool,
+    pub alpha_mode: AlphaMode,
     pub texture: Option<Arc<Texture>>,
 }
 
@@ -160,6 +231,7 @@ impl Default for Material {
             wireframe: false,
             flat_shading: false,
             double_sided: false,
+            alpha_mode: AlphaMode::Auto,
             texture: None,
         }
     }
@@ -167,7 +239,11 @@ impl Default for Material {
 
 impl Material {
     pub fn is_transparent(&self) -> bool {
-        self.color.w < 1.0 || self.texture.as_ref().is_some_and(|texture| texture.has_alpha)
+        match self.alpha_mode {
+            AlphaMode::Opaque | AlphaMode::Mask { .. } => false,
+            AlphaMode::Blend => true,
+            AlphaMode::Auto => self.color.w < 1.0 || self.texture.as_ref().is_some_and(|texture| texture.has_alpha),
+        }
     }
 }
 
@@ -222,5 +298,64 @@ impl Default for Scene {
             antialias: 2,
             objects: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn from_encoded_decodes_png_jpeg_and_webp() -> Result<()> {
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .expect("header")
+                .write_image_data(&[255, 0, 0, 255, 0, 255, 0, 128])
+                .expect("png data");
+        }
+        let png_tex = Texture::from_encoded(&png_bytes)?;
+        assert_eq!((png_tex.width, png_tex.height), (2, 1));
+        assert!(png_tex.has_alpha);
+        assert!((png_tex.texels[0].x - 1.0).abs() < 1e-4);
+        assert!((png_tex.texels[1].y - 1.0).abs() < 1e-4);
+
+        let rgb = image::RgbImage::from_raw(2, 1, vec![255, 0, 0, 0, 0, 255]).expect("rgb image");
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(rgb)
+            .write_to(&mut Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+            .expect("jpeg encode");
+        let jpeg_tex = Texture::from_encoded(&jpeg_bytes)?;
+        assert_eq!((jpeg_tex.width, jpeg_tex.height), (2, 1));
+        assert!(!jpeg_tex.has_alpha);
+        assert!(jpeg_tex.texels[0].x > 0.7);
+        assert!(jpeg_tex.texels[1].z > 0.7);
+
+        let mut webp_rgba = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp_rgba)
+            .encode(&[0, 255, 0, 255, 0, 0, 255, 128], 2, 1, image_webp::ColorType::Rgba8)
+            .expect("webp rgba encode");
+        let webp_tex = Texture::from_encoded(&webp_rgba)?;
+        assert_eq!((webp_tex.width, webp_tex.height), (2, 1));
+        assert!(webp_tex.has_alpha);
+        assert!(webp_tex.texels[0].y > 0.9);
+        assert!(webp_tex.texels[1].w < 0.6);
+
+        let mut webp_rgb = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp_rgb)
+            .encode(&[255, 255, 0, 0, 255, 255], 2, 1, image_webp::ColorType::Rgb8)
+            .expect("webp rgb encode");
+        let webp_rgb_tex = Texture::from_encoded(&webp_rgb)?;
+        assert!(!webp_rgb_tex.has_alpha);
+        assert!(webp_rgb_tex.texels[0].x > 0.9 && webp_rgb_tex.texels[0].y > 0.9);
+
+        assert!(Texture::from_encoded(b"not an image").is_err());
+        Ok(())
     }
 }

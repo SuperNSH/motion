@@ -32,13 +32,18 @@ struct Map {
 
 impl Map {
     fn from_canvas(matrix: &skia_safe::Matrix) -> Option<Self> {
-        (matrix.persp_x() == 0.0 && matrix.persp_y() == 0.0).then(|| Self {
-            a: matrix.scale_x(),
-            b: matrix.skew_y(),
-            c: matrix.skew_x(),
-            d: matrix.scale_y(),
-            e: matrix.translate_x(),
-            f: matrix.translate_y(),
+        if !matrix.is_finite() {
+            return None;
+        }
+        let mut m = [0.0; 9];
+        matrix.get_9(&mut m);
+        (m[6] == 0.0 && m[7] == 0.0 && m[8] == 1.0).then_some(Self {
+            a: m[0],
+            b: m[3],
+            c: m[1],
+            d: m[4],
+            e: m[2],
+            f: m[5],
         })
     }
 
@@ -72,12 +77,14 @@ impl Map {
         (self.a * x + self.c * y + self.e, self.b * x + self.d * y + self.f)
     }
 
-    fn least_scale(self) -> f32 {
-        (self.a * self.d - self.b * self.c).abs() / self.scale()
+    fn is_scale_translate(self) -> bool {
+        self.b == 0.0 && self.c == 0.0
     }
 
-    fn scale(self) -> f32 {
-        (self.a * self.a + self.b * self.b + self.c * self.c + self.d * self.d).sqrt()
+    fn scales(self) -> (f32, f32) {
+        let sum = (self.a + self.d).hypot(self.b - self.c);
+        let diff = (self.a - self.d).hypot(self.b + self.c);
+        (0.5 * (sum - diff).abs(), 0.5 * (sum + diff))
     }
 }
 
@@ -91,6 +98,14 @@ fn join(a: Span, b: Span) -> Span {
 
 fn grow(span: Span, by: f32) -> Span {
     [span[0] - by, span[1] - by, span[2] + by, span[3] + by]
+}
+
+fn overlaps(a: Span, b: Span) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+fn contains(outer: Span, inner: Span) -> bool {
+    outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
 }
 
 fn is_empty(span: Span) -> bool {
@@ -113,21 +128,56 @@ fn mapped(map: Map, span: Span) -> Span {
     })
 }
 
-fn blur_reach(sigma: f32, scale: f32) -> Option<f32> {
-    let device = sigma * scale;
-    (sigma.is_finite() && device <= MAX_BLUR_DEVICE_SIGMA).then(|| device.max(0.0) * SIGMA_REACH + 1.0)
+fn has_spatial_filter(filters: &[LayerFilter]) -> bool {
+    filters.iter().any(|filter| match *filter {
+        LayerFilter::Blur { sigma } => sigma > 0.01,
+        LayerFilter::DropShadow { .. } => true,
+        LayerFilter::ColorMatrix(_) => false,
+    })
 }
 
-fn filter_reach(filters: &[LayerFilter], scale: f32) -> Option<f32> {
+fn has_amplifying_filter(filters: &[LayerFilter]) -> bool {
+    filters.iter().any(|filter| match filter {
+        LayerFilter::Blur { .. } => false,
+        LayerFilter::DropShadow { .. } => true,
+        LayerFilter::ColorMatrix(matrix) => {
+            matrix.as_chunks::<5>().0.iter().any(|row| row[..4].iter().copied().map(f32::abs).sum::<f32>() > 1.0001)
+        }
+    })
+}
+
+fn blur_reach(sigma: f32, device_scale: f32, reach_scale: f32, pixel_pad: f32) -> Option<f32> {
+    if !sigma.is_finite() || sigma * device_scale > MAX_BLUR_DEVICE_SIGMA {
+        return None;
+    }
+    Some((sigma * reach_scale).max(0.0) * SIGMA_REACH + pixel_pad)
+}
+
+fn filter_reach(
+    filters: &[LayerFilter],
+    device_scale: f32,
+    offset_scale: f32,
+    blur_scale: f32,
+    pixel_pad: f32,
+) -> Option<f32> {
     let mut reach = 0.0;
     for filter in filters {
         reach += match *filter {
-            LayerFilter::Blur { sigma } => blur_reach(sigma, scale)?,
+            LayerFilter::Blur { sigma } if sigma > 0.01 => blur_reach(sigma, device_scale, blur_scale, pixel_pad)?,
+            LayerFilter::Blur { sigma } => {
+                if !sigma.is_finite() {
+                    return None;
+                }
+                0.0
+            }
             LayerFilter::DropShadow { offset_x, offset_y, sigma, .. } => {
-                (offset_x.abs() + offset_y.abs()) * scale + blur_reach(sigma, scale)?
+                (offset_x.abs() + offset_y.abs()) * offset_scale
+                    + blur_reach(sigma, device_scale, blur_scale, pixel_pad)?
             }
             LayerFilter::ColorMatrix(matrix) => {
-                if [matrix[4], matrix[9], matrix[14], matrix[19]].iter().any(|offset| *offset != 0.0) {
+                if !matrix.iter().all(|v| v.is_finite())
+                    || [matrix[4], matrix[9], matrix[14], matrix[19]].iter().any(|offset| *offset != 0.0)
+                {
                     return None;
                 }
                 0.0
@@ -177,9 +227,12 @@ fn restore_of(items: &[DisplayItem]) -> Option<usize> {
 }
 
 struct Walk {
+    outer: Map,
+    outer_least: f32,
     map: Option<Map>,
     frames: Vec<Frame>,
     root: Span,
+    clips: Vec<Span>,
 }
 
 struct Frame {
@@ -193,8 +246,15 @@ struct Layer {
 }
 
 impl Walk {
-    fn new(map: Map) -> Self {
-        Self { map: Some(map), frames: Vec::new(), root: EMPTY }
+    fn new(outer: Map, outer_least: f32) -> Self {
+        Self {
+            outer,
+            outer_least,
+            map: Some(Map::translation(0.0, 0.0)),
+            frames: Vec::new(),
+            root: EMPTY,
+            clips: Vec::new(),
+        }
     }
 
     fn item(&mut self, item: &DisplayItem) -> Option<()> {
@@ -208,7 +268,24 @@ impl Walk {
                     _ => None,
                 };
             }
-            DisplayItem::ClipRect(_) | DisplayItem::ClipRRect { .. } | DisplayItem::ClipPath { .. } => {}
+            DisplayItem::ClipRect(rect) => {
+                let map = self.map?;
+                if !self.outer.then(map).is_scale_translate() {
+                    self.clip_span(span_of(*rect))?;
+                }
+            }
+            DisplayItem::ClipRRect { rect, radii } => {
+                let map = self.map?;
+                if !radii.is_zero() || !self.outer.then(map).is_scale_translate() {
+                    self.clip_span(span_of(*rect))?;
+                }
+            }
+            DisplayItem::ClipPath { shape } => {
+                self.map?;
+                if let Some(span) = shape_span(shape) {
+                    self.clip_span(span)?;
+                }
+            }
             DisplayItem::SaveLayerAlpha { alpha } => {
                 if !alpha.is_finite() {
                     return None;
@@ -220,8 +297,28 @@ impl Walk {
                 }
             }
             DisplayItem::SaveLayerFilter { filters } => {
-                let scale = self.map?.scale().max(1.0);
-                self.open(filter_reach(filters, scale)?)?;
+                if has_amplifying_filter(filters) {
+                    return None;
+                }
+                let inner = self.map?;
+                let (_, local_scale) = inner.scales();
+                let dev_map = self.outer.then(inner);
+                let (dev_least, device_scale) = dev_map.scales();
+                if !local_scale.is_finite() || !device_scale.is_finite() || !dev_least.is_finite() {
+                    return None;
+                }
+                let (blur_scale, pixel_pad) = if !has_spatial_filter(filters) {
+                    (0.0, 0.0)
+                } else if dev_least < MIN_SCALE {
+                    return None;
+                } else if dev_map.is_scale_translate() && self.outer.is_scale_translate() {
+                    (local_scale, 2.0 / self.outer_least.min(1.0))
+                } else {
+                    let pad_scale = (local_scale / dev_least).max(1.0 / self.outer_least.min(1.0));
+                    (local_scale * std::f32::consts::SQRT_2, 2.0 * std::f32::consts::SQRT_2 * pad_scale)
+                };
+                let reach = filter_reach(filters, device_scale, local_scale, blur_scale, pixel_pad)?;
+                self.open(reach)?;
             }
             DisplayItem::SaveLayerBlend { alpha, blend } => {
                 if !alpha.is_finite() || *blend != LayerBlend::Css(BlendMode::Normal) {
@@ -238,7 +335,7 @@ impl Walk {
             DisplayItem::FillRect { rect, .. } | DisplayItem::FillRRect { rect, .. } => {
                 self.draw(span_of(*rect))?;
             }
-            DisplayItem::StrokeRRect { rect, stroke, .. } => self.draw_by(span_of(*rect), stroke_reach(stroke))?,
+            DisplayItem::StrokeRRect { rect, stroke, .. } => self.draw(grow(span_of(*rect), stroke_reach(stroke)))?,
             DisplayItem::BoxShadow(shadow) => self.shadow(shadow)?,
             DisplayItem::Image(image) => {
                 if image.blur > 0.01 {
@@ -258,12 +355,17 @@ impl Walk {
         Some(())
     }
 
-    fn draw(&mut self, local: Span) -> Option<()> {
-        self.draw_by(local, 0.0)
+    fn clip_span(&mut self, local: Span) -> Option<()> {
+        let device = grow(mapped(self.map?, local), 1.0 / self.outer_least.min(1.0));
+        if !device.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        self.clips.push(device);
+        Some(())
     }
 
-    fn draw_by(&mut self, local: Span, by: f32) -> Option<()> {
-        let device = grow(mapped(self.map?, local), EDGE + by);
+    fn draw(&mut self, local: Span) -> Option<()> {
+        let device = grow(mapped(self.map?, local), EDGE);
         if !device.iter().all(|value| value.is_finite()) {
             return None;
         }
@@ -275,6 +377,9 @@ impl Walk {
         let rect = span_of(shadow.rect);
         if shadow.inset {
             return self.draw(rect);
+        }
+        if shadow.rect.width + 2.0 * shadow.spread <= 0.0 || shadow.rect.height + 2.0 * shadow.spread <= 0.0 {
+            return Some(());
         }
         let sigma = (shadow.blur * 0.5).max(0.0);
         let pad = (sigma * SIGMA_REACH).ceil() + 1.0;
@@ -336,20 +441,44 @@ impl Walk {
 }
 
 pub(crate) fn layer(canvas: &Canvas, filters: &[LayerFilter], content: &[DisplayItem]) -> Option<SkRect> {
-    let least = Map::from_canvas(&canvas.local_to_device_as_3x3())?.least_scale();
-    if least.is_nan() || least < MIN_SCALE {
+    // why: Skia chooses a different blitter when bounded layers fall inside a non-rect clip.
+    if !canvas.is_clip_rect() {
         return None;
     }
-    filter_reach(filters, 1.0)?;
+    let base = canvas.base_layer_size();
+    let clip = canvas.device_clip_bounds()?;
+    // why: Skia expands outer spatial filters past the root surface, shifting nested device origins and AA edges.
+    if clip.left < 0 || clip.top < 0 || clip.right > base.width || clip.bottom > base.height {
+        return None;
+    }
+    let root = Map::from_canvas(&canvas.local_to_device_as_3x3())?;
+    let (least, largest) = root.scales();
+    if !least.is_finite() || !largest.is_finite() || least < MIN_SCALE {
+        return None;
+    }
+    // why: Skia decomposes rotated spatial filters and runs shader decal cropping when bounded.
+    if has_spatial_filter(filters) && !root.is_scale_translate() {
+        return None;
+    }
+    // why: Skia drop shadows merge blurred and source pixels, and color gains > 1 amplify 1-LSB AA origin shifts.
+    if has_amplifying_filter(filters) {
+        return None;
+    }
+    filter_reach(filters, largest, 1.0, 1.0, 2.0 / least.min(1.0))?;
     let end = restore_of(content)?;
-    let mut walk = Walk::new(Map::translation(0.0, 0.0));
+    let mut walk = Walk::new(root, least);
     for item in &content[..end] {
         walk.item(item)?;
     }
     if !walk.frames.is_empty() || is_empty(walk.root) {
         return None;
     }
-    let [left, top, right, bottom] = grow(walk.root, EDGE / least);
+    let bounds = grow(walk.root, EDGE / least);
+    // why: slicing a curved or diagonal clip at bounds alters SkEdgeClipper subdivision inside the layer.
+    if walk.clips.iter().any(|clip| overlaps(bounds, *clip) && !contains(bounds, *clip)) {
+        return None;
+    }
+    let [left, top, right, bottom] = bounds;
     Some(SkRect::new(left, top, right, bottom))
 }
 
@@ -368,7 +497,7 @@ mod tests {
             LayerFilter, Matrix, Paint, Pixels, Point, Radii, Rect as SceneRect, Rgba, Shadow, Size,
         },
     };
-    use skia_safe::{Rect as SkRect, surfaces::raster_n32_premul};
+    use skia_safe::{ClipOp, Rect as SkRect, surfaces::raster_n32_premul};
 
     use super::layer;
     use crate::painter::Painter;
@@ -376,8 +505,7 @@ mod tests {
     const WIDTH: u32 = 96;
     const HEIGHT: u32 = 80;
     const TREES: u32 = 500;
-    const ROUNDING: u8 = 8;
-    const EDGE_BYTES: usize = 64;
+    const ROUNDING: u8 = 1;
     const SIZES: [(u32, u32); 3] = [(96, 80), (200, 120), (64, 128)];
     const SEEDS: [u64; 2] = [0x2545_f491_4f6c_dd1d, 0x9e37_79b9_7f4a_7c15];
     const TILE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="12" viewBox="0 0 20 12"><rect x="2" y="2" width="14" height="8" fill="#3366ff"/></svg>"##;
@@ -743,7 +871,122 @@ mod tests {
     }
 
     #[test]
-    fn bounded_layers_lose_nothing_an_unbounded_layer_paints() {
+    fn rotated_blur_stays_unbounded_while_rotated_color_matrix_and_scaled_blur_bound() {
+        let mut surface = surface();
+        let canvas = surface.canvas();
+        let content = [fill(SceneRect::new(10.0, 10.0, 20.0, 20.0)), DisplayItem::Restore];
+        let blur = [LayerFilter::Blur { sigma: 4.0 }];
+        let mut tint = [0.0f32; 20];
+        tint[0] = 0.5;
+        tint[6] = 1.0;
+        tint[12] = 1.0;
+        tint[18] = 1.0;
+        let color = [LayerFilter::ColorMatrix(tint)];
+
+        assert!(layer(canvas, &blur, &content).is_some());
+        canvas.save();
+        canvas.scale((2.0, 2.0));
+        assert!(layer(canvas, &[LayerFilter::Blur { sigma: 60.0 }], &content).is_none());
+        canvas.restore();
+
+        canvas.rotate(30.0, None);
+        assert!(layer(canvas, &blur, &content).is_none());
+        assert!(layer(canvas, &color, &content).is_some());
+    }
+
+    #[test]
+    fn anti_aliased_clip_stays_unbounded() {
+        let mut surface = surface();
+        let canvas = surface.canvas();
+        let content = [fill(SceneRect::new(10.0, 10.0, 20.0, 20.0)), DisplayItem::Restore];
+        canvas.clip_rect(SkRect::new(5.5, 5.5, 60.0, 60.0), ClipOp::Intersect, true);
+        assert!(layer(canvas, &[], &content).is_none());
+    }
+
+    #[test]
+    fn sliced_curved_clip_stays_unbounded_while_contained_clip_bounds() {
+        let mut surface = surface();
+        let canvas = surface.canvas();
+        let radii = Radii::uniform(12.0);
+        let sliced = [
+            DisplayItem::Save,
+            DisplayItem::ClipRRect { rect: SceneRect::new(10.0, 10.0, 40.0, 40.0), radii },
+            fill(SceneRect::new(20.0, 20.0, 25.0, 25.0)),
+            DisplayItem::Restore,
+            DisplayItem::Restore,
+        ];
+        assert!(layer(canvas, &[], &sliced).is_none());
+
+        let contained = [
+            DisplayItem::Save,
+            DisplayItem::ClipRRect { rect: SceneRect::new(10.0, 10.0, 40.0, 40.0), radii },
+            fill(SceneRect::new(10.0, 10.0, 40.0, 40.0)),
+            DisplayItem::Restore,
+            DisplayItem::Restore,
+        ];
+        assert!(layer(canvas, &[], &contained).is_some());
+    }
+
+    #[test]
+    fn nested_rotated_blur_expands_by_diagonal_reach() {
+        let mut surface = surface();
+        let canvas = surface.canvas();
+        let (sin, cos) = std::f32::consts::FRAC_PI_4.sin_cos();
+        let rotate = Matrix([cos, sin, 0.0, 0.0, -sin, cos, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 40.0, 40.0, 0.0, 1.0]);
+        let content = [
+            DisplayItem::Save,
+            DisplayItem::Concat(rotate),
+            DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 8.0 }] },
+            fill(SceneRect::new(-1.0, -1.0, 2.0, 2.0)),
+            DisplayItem::Restore,
+            DisplayItem::Restore,
+            DisplayItem::Restore,
+        ];
+        let bounds = layer(canvas, &[], &content).expect("bounded");
+        let reach = 24.0 * std::f32::consts::SQRT_2;
+        assert!(bounds.top <= 40.0 - reach, "{bounds:?}");
+        assert!(bounds.bottom >= 40.0 + reach, "{bounds:?}");
+    }
+
+    #[test]
+    fn layer_inside_expanded_spatial_filter_stays_unbounded() {
+        let mut surface = surface();
+        let canvas = surface.canvas();
+        let mut paint = skia_safe::Paint::default();
+        paint.set_image_filter(skia_safe::image_filters::blur((4.0, 4.0), None, None, None));
+        canvas.rotate(25.0, None);
+        canvas.save_layer(&skia_safe::canvas::SaveLayerRec::default().paint(&paint));
+        let content = [fill(SceneRect::new(10.0, 10.0, 20.0, 20.0)), DisplayItem::Restore];
+        assert!(layer(canvas, &[], &content).is_none());
+        canvas.restore();
+    }
+
+    #[test]
+    fn amplifying_filters_stay_unbounded() {
+        let mut surface = surface();
+        let canvas = surface.canvas();
+        let content = [fill(SceneRect::new(10.0, 10.0, 20.0, 20.0)), DisplayItem::Restore];
+        let shadow = [LayerFilter::DropShadow { offset_x: 4.0, offset_y: 4.0, sigma: 3.0, color: Rgba::BLACK }];
+        assert!(layer(canvas, &shadow, &content).is_none());
+
+        let mut gain = [0.0f32; 20];
+        gain[0] = 1.4;
+        gain[6] = 1.0;
+        gain[12] = 1.0;
+        gain[18] = 1.0;
+        assert!(layer(canvas, &[LayerFilter::ColorMatrix(gain)], &content).is_none());
+
+        let nested = [
+            DisplayItem::SaveLayerFilter { filters: shadow.to_vec() },
+            fill(SceneRect::new(10.0, 10.0, 20.0, 20.0)),
+            DisplayItem::Restore,
+            DisplayItem::Restore,
+        ];
+        assert!(layer(canvas, &[], &nested).is_none());
+    }
+
+    #[test]
+    fn bounded_layers_paint_the_same_pixels_as_unbounded_ones() {
         for (width, height) in SIZES {
             for seed in SEEDS {
                 let mut bounded = Painter::new();
@@ -754,10 +997,11 @@ mod tests {
                     let list = random.list();
                     let mut with = vec![0u8; (width * height * 4) as usize];
                     let mut without = vec![0u8; with.len()];
-                    bounded.paint(&list, &mut with).expect("the bounded list paints");
-                    unbounded.paint(&list, &mut without).expect("the unbounded list paints");
+                    // why: Skia unpremul readback amplifies 1-LSB premul rounding by 255 / alpha at low alpha.
+                    bounded.paint_premultiplied(&list, &mut with).expect("the bounded list paints");
+                    unbounded.paint_premultiplied(&list, &mut without).expect("the unbounded list paints");
                     let off = with.iter().zip(&without).filter(|(a, b)| a.abs_diff(**b) > ROUNDING).count();
-                    assert!(off <= EDGE_BYTES, "{width}x{height}, seed {seed:#x}, tree {tree}: {off} bytes differ");
+                    assert_eq!(off, 0, "{width}x{height}, seed {seed:#x}, tree {tree}: {off} bytes differ");
                 }
             }
         }

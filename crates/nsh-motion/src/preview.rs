@@ -7,16 +7,39 @@
 //! - `.nsh-motion/nsh-motion/`: the authoring modules, the player and `preview.ts`.
 //! - `.nsh-motion/preview-<8 hex digits>.tsx`: the entry `nsh run` opens; it imports the preview module, then the entry.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Instant,
+};
 
+use nsh_core::{ApproxTextEngine, Points, Size};
 use serde_json::{Map, Value, json};
 
-use crate::{bundle, error::Error};
+use crate::{
+    AudioClip, Cancel, Driver, Error,
+    assets::AssetResolver,
+    bundle::{self, Bundle},
+    render,
+};
 
 /// The directory, inside the app, that holds the preview's files.
 const STATE_DIR: &str = ".nsh-motion";
 /// The directory of the modules inside `STATE_DIR`, which the aliases name.
 const MODULE_DIR: &str = "nsh-motion";
+const AUDIO_DIR: &str = "audio";
+const PREVIEW_AUDIO_PREFIX: &str = "preview-audio-";
+const AUDIO_POST_MARKER: &str = "\"nsh-motion:audio\"";
+const MIX_RATE: u32 = 48_000;
+const MIX_CHANNELS: u16 = 2;
+const MIN_RATE: f64 = 0.5;
+const MAX_RATE: f64 = 2.0;
+const MIN_SEEK_SLICE_S: f64 = 0.005;
+const WAV_HEADER_LEN: usize = 44;
 
 /// The window's module, which only the preview entry imports.
 const PREVIEW_FILES: &[(&str, &str)] = &[("preview.ts", include_str!("../../../tsx/preview.ts"))];
@@ -67,18 +90,24 @@ pub fn prepare(entry: &Path) -> Result<Prepared, Error> {
     write_files(&modules, bundle::TSX_FILES)?;
     write_files(&modules, bundle::PLAYER_FILES)?;
     write_files(&modules, PREVIEW_FILES)?;
-    let wrapper = format!("import \"./{MODULE_DIR}/preview\";\nimport {};\n", bundle::import_literal(&state, &entry));
-    let file = state.join(entry_file_name(&app, &entry));
+    let stem = entry_stem(&app, &entry);
+    let audio_module = prepare_entry_audio(&state, &entry, &stem)?;
+    let wrapper = match &audio_module {
+        Some(module) => format!(
+            "import \"./{MODULE_DIR}/preview\";\nimport \"./{module}\";\nimport {};\n",
+            bundle::import_literal(&state, &entry)
+        ),
+        None => format!("import \"./{MODULE_DIR}/preview\";\nimport {};\n", bundle::import_literal(&state, &entry)),
+    };
+    let file = state.join(format!("preview-{stem}.tsx"));
     write_text(&file, &wrapper)?;
     Ok(Prepared { entry: file, notice })
 }
 
-/// The name of the preview entry for `entry`: `preview-` and the first 8 hex digits of the blake3 hash of the
-/// entry's path relative to the app.
-fn entry_file_name(app: &Path, entry: &Path) -> String {
+fn entry_stem(app: &Path, entry: &Path) -> String {
     let relative = entry.strip_prefix(app).unwrap_or(entry).to_string_lossy().replace('\\', "/");
     let digest = blake3::hash(relative.as_bytes()).to_hex();
-    format!("preview-{}.tsx", &digest[..8])
+    digest[..8].to_owned()
 }
 
 /// Adds the preview aliases to the app's `nsh.json`, creating the file from the template when there is none. Returns
@@ -534,6 +563,987 @@ pub fn nsh_binary(
     )))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct AudioTrackSummary {
+    pub composition_id: String,
+    pub fps: f64,
+    pub duration_in_frames: u32,
+    pub duration_s: f64,
+    pub clips: Vec<AudioClip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WavPcm {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub samples: Vec<i16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioBackend {
+    Afplay,
+    Ffplay,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioCommandSpec {
+    pub backend: AudioBackend,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub temp_wav: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPlaybackStatus {
+    Silent,
+    Unavailable,
+    Stopped,
+    Paused,
+    Playing,
+    Muted,
+    Ended,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct PreviewAudioOptions {
+    pub muted: bool,
+    pub volume: f32,
+    pub rate: f64,
+    pub looped: bool,
+    pub duration_s: f64,
+}
+
+impl Default for PreviewAudioOptions {
+    fn default() -> Self {
+        Self { muted: false, volume: 1.0, rate: 1.0, looped: false, duration_s: 0.0 }
+    }
+}
+
+impl PreviewAudioOptions {
+    pub fn from_env() -> Self {
+        let muted = std::env::var_os("NSH_MOTION_PREVIEW_MUTED")
+            .and_then(|value| value.into_string().ok())
+            .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+        Self { muted, ..Self::default() }
+    }
+}
+
+pub fn is_clip_audible(clip: &AudioClip, duration_s: f64) -> bool {
+    if !duration_s.is_finite() || duration_s <= 0.0 {
+        return false;
+    }
+    if !clip.volume.is_finite() || clip.volume <= 0.0 {
+        return false;
+    }
+    if !clip.start_s.is_finite() || clip.start_s >= duration_s {
+        return false;
+    }
+    if clip.end_s.is_some_and(|end| !end.is_finite() || end <= 0.0 || end <= clip.start_s) {
+        return false;
+    }
+    let cut = (-clip.start_s).max(0.0);
+    let trim_start =
+        if clip.looped { clip.trim_start_s.max(0.0) } else { clip.trim_start_s.max(0.0) + cut * clip.playback_rate };
+    if let Some(trim_end) = clip.trim_end_s
+        && (!trim_end.is_finite() || trim_end <= trim_start)
+    {
+        return false;
+    }
+    clip.envelope.is_empty() || clip.envelope.iter().any(|&(_, gain)| gain.is_finite() && gain > 0.0)
+}
+
+pub fn has_audible_audio(clips: &[AudioClip], duration_s: f64) -> bool {
+    clips.iter().any(|clip| is_clip_audible(clip, duration_s))
+}
+
+pub fn detect_audio(
+    bundle: &Bundle,
+    composition: Option<&str>,
+    props: Option<&Value>,
+) -> Result<Option<AudioTrackSummary>, Error> {
+    let size = Size::new(Points(1920.0), Points(1080.0));
+    let mut driver = Driver::start(bundle, size, 1.0, ApproxTextEngine)?;
+    if let Some(props) = props {
+        driver.set_props(props.clone())?;
+    }
+    let meta = driver.select(composition)?;
+    for frame in 0..meta.duration_in_frames {
+        driver.step(frame)?;
+    }
+    let clips = driver.audio_clips();
+    let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
+    if !has_audible_audio(&clips, duration_s) {
+        return Ok(None);
+    }
+    Ok(Some(AudioTrackSummary {
+        composition_id: meta.id,
+        fps: meta.fps,
+        duration_in_frames: meta.duration_in_frames,
+        duration_s,
+        clips,
+    }))
+}
+
+pub fn detect_all_audio(bundle: &Bundle) -> Result<Vec<AudioTrackSummary>, Error> {
+    if !bundle.code().contains(AUDIO_POST_MARKER) {
+        return Ok(Vec::new());
+    }
+    let size = Size::new(Points(1920.0), Points(1080.0));
+    let mut driver = Driver::start(bundle, size, 1.0, ApproxTextEngine)?;
+    driver.resolve_compositions(None)?;
+    let ids: Vec<String> = driver.compositions().into_iter().map(|meta| meta.id).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        let summary = if index == 0 {
+            let meta = driver.select(Some(id.as_str()))?;
+            for frame in 0..meta.duration_in_frames {
+                driver.step(frame)?;
+            }
+            let clips = driver.audio_clips();
+            let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
+            has_audible_audio(&clips, duration_s).then_some(AudioTrackSummary {
+                composition_id: meta.id,
+                fps: meta.fps,
+                duration_in_frames: meta.duration_in_frames,
+                duration_s,
+                clips,
+            })
+        } else {
+            detect_audio(bundle, Some(id.as_str()), None)?
+        };
+        if let Some(track) = summary {
+            out.push(track);
+        }
+    }
+    Ok(out)
+}
+
+pub fn frame_to_seconds(frame: f64, fps: f64) -> f64 {
+    if !frame.is_finite() || !fps.is_finite() || fps <= 0.0 {
+        return 0.0;
+    }
+    (frame / fps).max(0.0)
+}
+
+pub fn seek_offset_seconds(frame: f64, fps: f64, duration_s: f64) -> f64 {
+    let limit = if duration_s.is_finite() && duration_s > 0.0 { duration_s } else { 0.0 };
+    frame_to_seconds(frame, fps).clamp(0.0, limit)
+}
+
+pub fn seek_sample_offset(offset_s: f64, sample_rate: u32) -> usize {
+    if !offset_s.is_finite() || offset_s <= 0.0 || sample_rate == 0 {
+        return 0;
+    }
+    (offset_s * f64::from(sample_rate)).round() as usize
+}
+
+pub fn remaining_duration_s(offset_s: f64, duration_s: f64) -> f64 {
+    if !duration_s.is_finite() || duration_s <= 0.0 {
+        return 0.0;
+    }
+    let offset = if offset_s.is_finite() && offset_s > 0.0 { offset_s } else { 0.0 };
+    (duration_s - offset).max(0.0)
+}
+
+pub fn parse_wav_pcm16(bytes: &[u8]) -> Result<WavPcm, Error> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(Error::invalid("audio file is not a RIFF WAVE stream"));
+    }
+    let mut format: Option<(u16, u32, u16)> = None;
+    let mut data: Option<&[u8]> = None;
+    let mut at = 12usize;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let size = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]) as usize;
+        let payload_start = at + 8;
+        let Some(payload_end) = payload_start.checked_add(size) else {
+            return Err(Error::invalid("WAV chunk size overflows file bounds"));
+        };
+        if payload_end > bytes.len() {
+            return Err(Error::invalid("WAV chunk is truncated"));
+        }
+        let chunk = &bytes[payload_start..payload_end];
+        if id == b"fmt " {
+            if chunk.len() < 16 {
+                return Err(Error::invalid("WAV fmt chunk is too short"));
+            }
+            let tag = u16::from_le_bytes([chunk[0], chunk[1]]);
+            let is_pcm = tag == 1 || (tag == 0xFFFE && chunk.len() >= 40 && chunk[24..28] == [0x01, 0x00, 0x00, 0x00]);
+            if !is_pcm {
+                return Err(Error::invalid(format!("unsupported WAV format tag {tag}; expected 16-bit PCM")));
+            }
+            let channels = u16::from_le_bytes([chunk[2], chunk[3]]);
+            if !matches!(channels, 1 | 2) {
+                return Err(Error::invalid(format!("unsupported WAV channel count {channels}")));
+            }
+            let sample_rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            let bits = u16::from_le_bytes([chunk[14], chunk[15]]);
+            if sample_rate == 0 || bits != 16 {
+                return Err(Error::invalid(format!("unsupported WAV stream ({sample_rate} Hz, {bits}-bit)")));
+            }
+            format = Some((channels, sample_rate, bits));
+        } else if id == b"data" {
+            data = Some(chunk);
+        }
+        at = payload_end + (size & 1);
+    }
+    let Some((channels, sample_rate, _)) = format else {
+        return Err(Error::invalid("WAV stream is missing a fmt chunk"));
+    };
+    let Some(data) = data else {
+        return Err(Error::invalid("WAV stream is missing a data chunk"));
+    };
+    let samples: Vec<i16> = data.as_chunks::<2>().0.iter().map(|pair| i16::from_le_bytes(*pair)).collect();
+    Ok(WavPcm { sample_rate, channels, samples })
+}
+
+pub fn encode_wav_pcm16(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+    let data_bytes = samples.len().saturating_mul(2);
+    let riff_size = (WAV_HEADER_LEN - 8).saturating_add(data_bytes) as u32;
+    let byte_rate = sample_rate.saturating_mul(u32::from(channels)).saturating_mul(2);
+    let block_align = channels.saturating_mul(2);
+    let mut out = Vec::with_capacity(WAV_HEADER_LEN + data_bytes);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+    for &sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+pub fn slice_wav_pcm(bytes: &[u8], start_s: f64) -> Result<Option<Vec<u8>>, Error> {
+    let pcm = parse_wav_pcm16(bytes)?;
+    let channels = usize::from(pcm.channels);
+    if channels == 0 {
+        return Ok(None);
+    }
+    let total_frames = pcm.samples.len() / channels;
+    let start_frame = seek_sample_offset(start_s, pcm.sample_rate);
+    if start_frame >= total_frames {
+        return Ok(None);
+    }
+    Ok(Some(encode_wav_pcm16(pcm.sample_rate, pcm.channels, &pcm.samples[start_frame * channels..])))
+}
+
+fn pan_gains(pan: f64) -> [f64; 2] {
+    if pan == 0.0 {
+        return [1.0, 1.0];
+    }
+    let angle = (pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::FRAC_PI_4;
+    [std::f64::consts::SQRT_2 * angle.cos(), std::f64::consts::SQRT_2 * angle.sin()]
+}
+
+fn envelope_gain_at(points: &[(f64, f64)], seconds: f64) -> f64 {
+    if points.is_empty() {
+        return 1.0;
+    }
+    match points.iter().position(|&(point, _)| point > seconds) {
+        None => points.last().map_or(1.0, |&(_, gain)| gain),
+        Some(0) => points[0].1,
+        Some(next) => {
+            let ((from, from_gain), (to, to_gain)) = (points[next - 1], points[next]);
+            if (to - from).abs() < 1e-9 {
+                to_gain
+            } else {
+                from_gain + (to_gain - from_gain) * (seconds - from) / (to - from)
+            }
+        }
+    }
+}
+
+fn sample_wav_stereo(pcm: &WavPcm, source_frame: f64) -> [f32; 2] {
+    let ch = usize::from(pcm.channels);
+    let total = pcm.samples.len() / ch;
+    if total == 0 || !source_frame.is_finite() || source_frame < 0.0 {
+        return [0.0, 0.0];
+    }
+    let idx = source_frame.floor() as usize;
+    if idx >= total {
+        return [0.0, 0.0];
+    }
+    let frac = (source_frame - idx as f64) as f32;
+    let next = (idx + 1).min(total - 1);
+    let read_pair = |frame_idx: usize| -> [f32; 2] {
+        let base = frame_idx * ch;
+        let l = f32::from(pcm.samples[base]) / 32768.0;
+        let r = if ch == 2 { f32::from(pcm.samples[base + 1]) / 32768.0 } else { l };
+        [l, r]
+    };
+    let a = read_pair(idx);
+    let b = read_pair(next);
+    [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac]
+}
+
+pub fn mix_wav_clips_to_file(
+    clips: &[AudioClip],
+    assets: &AssetResolver,
+    duration_s: f64,
+    output: &Path,
+) -> Result<bool, Error> {
+    if !has_audible_audio(clips, duration_s) {
+        return Ok(false);
+    }
+    let total_frames = seek_sample_offset(duration_s, MIX_RATE);
+    if total_frames == 0 {
+        return Ok(false);
+    }
+    let mut mixed = vec![0.0_f32; total_frames * usize::from(MIX_CHANNELS)];
+    let mut decoded_cache: BTreeMap<PathBuf, WavPcm> = BTreeMap::new();
+    let mut any_clip_mixed = false;
+    for clip in clips {
+        if !is_clip_audible(clip, duration_s) {
+            continue;
+        }
+        let what = if clip.from_video { "video" } else { "audio" };
+        let path = render::resolve_media(&clip.src, assets, what)?;
+        let pcm = if let Some(cached) = decoded_cache.get(&path) {
+            cached
+        } else {
+            let mut bytes = Vec::new();
+            File::open(&path)
+                .map_err(|e| Error::io(format!("reading {}", path.display()), e))?
+                .read_to_end(&mut bytes)
+                .map_err(|e| Error::io(format!("reading {}", path.display()), e))?;
+            let parsed = parse_wav_pcm16(&bytes)?;
+            decoded_cache.insert(path.clone(), parsed);
+            decoded_cache.get(&path).expect("inserted WAV")
+        };
+        let src_frames_total = pcm.samples.len() / usize::from(pcm.channels);
+        if src_frames_total == 0 {
+            continue;
+        }
+        let source_start_s = clip.trim_start_s.max(0.0);
+        let source_end_s = clip.trim_end_s.unwrap_or(src_frames_total as f64 / f64::from(pcm.sample_rate));
+        if source_end_s <= source_start_s {
+            continue;
+        }
+        let source_span_s = source_end_s - source_start_s;
+        let timeline_start_s = clip.start_s.max(0.0);
+        let cut_s = (-clip.start_s).max(0.0);
+        let clip_end_s = clip.end_s.map_or(duration_s, |end| end.min(duration_s));
+        let start_frame = seek_sample_offset(timeline_start_s, MIX_RATE).min(total_frames);
+        let end_frame = seek_sample_offset(clip_end_s, MIX_RATE).min(total_frames);
+        if end_frame <= start_frame {
+            continue;
+        }
+        let gains = pan_gains(clip.pan);
+        let base_vol = clip.volume.clamp(0.0, 4.0);
+        let src_rate = f64::from(pcm.sample_rate);
+        let step_rate = clip.playback_rate.max(0.01);
+        for timeline_frame in start_frame..end_frame {
+            let elapsed_s = (timeline_frame - start_frame) as f64 / f64::from(MIX_RATE) + cut_s;
+            let src_rel_s = elapsed_s * step_rate;
+            let src_s = if clip.looped {
+                source_start_s + (src_rel_s % source_span_s)
+            } else if src_rel_s >= source_span_s {
+                break;
+            } else {
+                source_start_s + src_rel_s
+            };
+            let src_pos = src_s * src_rate;
+            if src_pos >= src_frames_total as f64 {
+                if clip.looped {
+                    continue;
+                }
+                break;
+            }
+            let env = envelope_gain_at(&clip.envelope, elapsed_s);
+            let gain_l = (base_vol * env * gains[0]) as f32;
+            let gain_r = (base_vol * env * gains[1]) as f32;
+            let [s_l, s_r] = sample_wav_stereo(pcm, src_pos);
+            let at = timeline_frame * 2;
+            mixed[at] += s_l * gain_l;
+            mixed[at + 1] += s_r * gain_r;
+            any_clip_mixed = true;
+        }
+    }
+    if !any_clip_mixed {
+        return Ok(false);
+    }
+    let pcm_out: Vec<i16> = mixed.into_iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16).collect();
+    let wav = encode_wav_pcm16(MIX_RATE, MIX_CHANNELS, &pcm_out);
+    write_bytes(output, &wav)?;
+    Ok(true)
+}
+
+pub fn mix_preview_audio(
+    bundle: &Bundle,
+    summary: &AudioTrackSummary,
+    props: Option<&Value>,
+    cancel: &Cancel,
+    output_wav: &Path,
+) -> Result<bool, Error> {
+    if !has_audible_audio(&summary.clips, summary.duration_s) {
+        return Ok(false);
+    }
+    if nsh_media::ffmpeg_installed() {
+        return render::audio_track(bundle, props, Some(&summary.composition_id), false, cancel, output_wav);
+    }
+    let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
+    mix_wav_clips_to_file(&summary.clips, &assets, summary.duration_s, output_wav)
+}
+
+fn prepare_entry_audio(state: &Path, entry: &Path, stem: &str) -> Result<Option<String>, Error> {
+    let audio_module_name = format!("{PREVIEW_AUDIO_PREFIX}{stem}");
+    let audio_module_path = state.join(format!("{audio_module_name}.ts"));
+    let remove_stale = || {
+        let _ = std::fs::remove_file(&audio_module_path);
+    };
+    let Ok(bundle) = bundle::compile(entry) else {
+        remove_stale();
+        return Ok(None);
+    };
+    let Ok(tracks) = detect_all_audio(&bundle) else {
+        remove_stale();
+        return Ok(None);
+    };
+    if tracks.is_empty() {
+        remove_stale();
+        return Ok(None);
+    }
+    let audio_dir = state.join(AUDIO_DIR);
+    let cancel = Cancel::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for (index, track) in tracks.iter().enumerate() {
+        let file_name = format!("preview-{stem}-{index}.wav");
+        let wav_path = audio_dir.join(&file_name);
+        let temp_path = audio_dir.join(format!("preview-{stem}-{index}.tmp-{}.wav", std::process::id()));
+        if let Some(parent) = wav_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io(format!("creating {}", parent.display()), e))?;
+        }
+        let ok = mix_preview_audio(&bundle, track, None, &cancel, &temp_path).unwrap_or(false);
+        if ok && temp_path.is_file() {
+            let bytes =
+                std::fs::read(&temp_path).map_err(|e| Error::io(format!("reading {}", temp_path.display()), e))?;
+            let _ = std::fs::remove_file(&temp_path);
+            write_bytes(&wav_path, &bytes)?;
+            entries.push((track.composition_id.clone(), format!("./{AUDIO_DIR}/{file_name}")));
+        } else {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+    }
+    if entries.is_empty() {
+        remove_stale();
+        return Ok(None);
+    }
+    let mut script = String::new();
+    for (index, (_, rel)) in entries.iter().enumerate() {
+        script.push_str(&format!("import audio{index} from {};\n", json_str(rel)));
+    }
+    script.push_str(
+        "const previewGlobal = globalThis as { __nshMotionPreviewAudio?: Record<string, string> };\n\
+         previewGlobal.__nshMotionPreviewAudio = {\n  ...(previewGlobal.__nshMotionPreviewAudio ?? {}),\n",
+    );
+    for (index, (id, _)) in entries.iter().enumerate() {
+        script.push_str(&format!("  {}: audio{index},\n", json_str(id)));
+    }
+    script.push_str("};\n");
+    write_text(&audio_module_path, &script)?;
+    Ok(Some(audio_module_name))
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    if std::fs::read(path).is_ok_and(|current| current == bytes) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::io(format!("creating {}", parent.display()), e))?;
+    }
+    std::fs::write(path, bytes).map_err(|e| Error::io(format!("writing {}", path.display()), e))
+}
+
+pub fn detect_audio_backend(
+    target_macos: bool,
+    search_path: Option<&OsStr>,
+    ffplay_variable: Option<&OsStr>,
+) -> Option<(AudioBackend, PathBuf)> {
+    if target_macos {
+        let system_afplay = Path::new("/usr/bin/afplay");
+        if system_afplay.is_file() {
+            return Some((AudioBackend::Afplay, system_afplay.to_path_buf()));
+        }
+        if let Some(found) = find_on_path("afplay", search_path) {
+            return Some((AudioBackend::Afplay, found));
+        }
+    }
+    if let Some(value) = ffplay_variable.filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        if path.is_file() {
+            return Some((AudioBackend::Ffplay, path));
+        }
+    }
+    let names: &[&str] = if cfg!(windows) { &["ffplay.exe", "ffplay"] } else { &["ffplay"] };
+    for name in names {
+        if let Some(found) = find_on_path(name, search_path) {
+            return Some((AudioBackend::Ffplay, found));
+        }
+    }
+    None
+}
+
+fn find_on_path(name: &str, search_path: Option<&OsStr>) -> Option<PathBuf> {
+    let search = search_path?;
+    for dir in std::env::split_paths(search) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn atempo_filter(rate: f64) -> String {
+    let clamped = rate.clamp(0.25, 4.0);
+    if clamped < MIN_RATE {
+        let second = (clamped / MIN_RATE).clamp(MIN_RATE, MAX_RATE);
+        format!("atempo={MIN_RATE},atempo={second:.4}")
+    } else if clamped > MAX_RATE {
+        let second = (clamped / MAX_RATE).clamp(MIN_RATE, MAX_RATE);
+        format!("atempo={MAX_RATE},atempo={second:.4}")
+    } else {
+        format!("atempo={clamped:.4}")
+    }
+}
+
+pub fn build_play_command(
+    backend: AudioBackend,
+    program: &Path,
+    wav_path: &Path,
+    seek_s: f64,
+    volume: f32,
+    rate: f64,
+    slice_dir: Option<&Path>,
+    slice_id: u64,
+) -> Result<Option<AudioCommandSpec>, Error> {
+    let seek = if seek_s.is_finite() && seek_s > 0.0 { seek_s } else { 0.0 };
+    let vol = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 };
+    let rate_val = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+    match backend {
+        AudioBackend::Afplay => {
+            // why: afplay has no seek offset flag, so seeking slices PCM frames from offset into a temp WAV.
+            let (target_path, temp_wav) = if seek > MIN_SEEK_SLICE_S {
+                let bytes = std::fs::read(wav_path)
+                    .map_err(|e| Error::io(format!("reading {} for seek", wav_path.display()), e))?;
+                let Some(sliced) = slice_wav_pcm(&bytes, seek)? else {
+                    return Ok(None);
+                };
+                let dir = slice_dir.unwrap_or_else(|| wav_path.parent().unwrap_or(Path::new(".")));
+                let slice_path = dir.join(format!("seek-{}-{slice_id}.wav", std::process::id()));
+                std::fs::write(&slice_path, sliced)
+                    .map_err(|e| Error::io(format!("writing seek slice {}", slice_path.display()), e))?;
+                (slice_path.clone(), Some(slice_path))
+            } else {
+                (wav_path.to_path_buf(), None)
+            };
+            let mut args = Vec::new();
+            if (vol - 1.0).abs() > 1e-3 {
+                args.push("-v".to_owned());
+                args.push(format!("{vol:.3}"));
+            }
+            if (rate_val - 1.0).abs() > 1e-3 {
+                let clamped_rate = rate_val.clamp(MIN_RATE, MAX_RATE);
+                args.push("-r".to_owned());
+                args.push(format!("{clamped_rate:.3}"));
+                args.push("-q".to_owned());
+                args.push("1".to_owned());
+            }
+            args.push(target_path.to_string_lossy().into_owned());
+            Ok(Some(AudioCommandSpec { backend, program: program.to_path_buf(), args, temp_wav }))
+        }
+        AudioBackend::Ffplay => {
+            let mut args =
+                vec!["-nodisp".to_owned(), "-autoexit".to_owned(), "-loglevel".to_owned(), "error".to_owned()];
+            if seek > 0.001 {
+                args.push("-ss".to_owned());
+                args.push(format!("{seek:.3}"));
+            }
+            if (vol - 1.0).abs() > 1e-3 {
+                args.push("-volume".to_owned());
+                args.push(((vol * 100.0).round() as u32).clamp(0, 100).to_string());
+            }
+            if (rate_val - 1.0).abs() > 1e-3 {
+                args.push("-af".to_owned());
+                args.push(atempo_filter(rate_val));
+            }
+            args.push(wav_path.to_string_lossy().into_owned());
+            Ok(Some(AudioCommandSpec { backend, program: program.to_path_buf(), args, temp_wav: None }))
+        }
+    }
+}
+
+pub struct PreviewAudioPlayer {
+    wav_path: Option<PathBuf>,
+    temp_dir: Option<tempfile::TempDir>,
+    active_slice: Option<PathBuf>,
+    backend: Option<(AudioBackend, PathBuf)>,
+    child: Option<Child>,
+    options: PreviewAudioOptions,
+    position_s: f64,
+    started_at: Option<Instant>,
+    playing_requested: bool,
+    status: AudioPlaybackStatus,
+    slice_seq: u64,
+}
+
+impl PreviewAudioPlayer {
+    pub fn silent(options: PreviewAudioOptions) -> Self {
+        Self::with_backend(None, None, options)
+    }
+
+    pub fn from_wav(wav_path: PathBuf, options: PreviewAudioOptions) -> Self {
+        let backend = detect_audio_backend(
+            cfg!(target_os = "macos"),
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("FFPLAY").as_deref(),
+        );
+        Self::with_backend(Some(wav_path), backend, options)
+    }
+
+    pub fn with_backend(
+        wav_path: Option<PathBuf>,
+        backend: Option<(AudioBackend, PathBuf)>,
+        mut options: PreviewAudioOptions,
+    ) -> Self {
+        options.volume = if options.volume.is_finite() { options.volume.clamp(0.0, 1.0) } else { 1.0 };
+        options.rate = if options.rate.is_finite() && options.rate > 0.0 { options.rate } else { 1.0 };
+        options.duration_s =
+            if options.duration_s.is_finite() && options.duration_s > 0.0 { options.duration_s } else { 0.0 };
+        let status = Self::idle_status(wav_path.is_some(), backend.is_some(), &options, false);
+        Self {
+            wav_path,
+            temp_dir: None,
+            active_slice: None,
+            backend,
+            child: None,
+            options,
+            position_s: 0.0,
+            started_at: None,
+            playing_requested: false,
+            status,
+            slice_seq: 0,
+        }
+    }
+
+    pub fn from_bundle(
+        bundle: &Bundle,
+        composition: Option<&str>,
+        props: Option<&Value>,
+        mut options: PreviewAudioOptions,
+    ) -> Result<Self, Error> {
+        let Some(summary) = detect_audio(bundle, composition, props)? else {
+            return Ok(Self::silent(options));
+        };
+        let temp_dir = tempfile::Builder::new()
+            .prefix("nsh-motion-preview-audio-")
+            .tempdir()
+            .map_err(|e| Error::io("creating preview audio directory", e))?;
+        let wav_path = temp_dir.path().join("mix.wav");
+        let cancel = Cancel::new();
+        if !mix_preview_audio(bundle, &summary, props, &cancel, &wav_path)? {
+            return Ok(Self::silent(options));
+        }
+        if options.duration_s <= 0.0 {
+            options.duration_s = summary.duration_s;
+        }
+        let mut player = Self::from_wav(wav_path, options);
+        player.temp_dir = Some(temp_dir);
+        Ok(player)
+    }
+
+    fn idle_status(
+        has_wav: bool,
+        has_backend: bool,
+        options: &PreviewAudioOptions,
+        paused: bool,
+    ) -> AudioPlaybackStatus {
+        if !has_wav {
+            AudioPlaybackStatus::Silent
+        } else if options.muted || options.volume <= 0.0 {
+            AudioPlaybackStatus::Muted
+        } else if !has_backend {
+            AudioPlaybackStatus::Unavailable
+        } else if paused {
+            AudioPlaybackStatus::Paused
+        } else {
+            AudioPlaybackStatus::Stopped
+        }
+    }
+
+    fn clamp_pos(&self, seconds: f64) -> f64 {
+        let s = if seconds.is_finite() && seconds > 0.0 { seconds } else { 0.0 };
+        if self.options.duration_s > 0.0 { s.min(self.options.duration_s) } else { s }
+    }
+
+    pub fn status(&self) -> AudioPlaybackStatus {
+        self.status
+    }
+
+    pub fn is_muted(&self) -> bool {
+        self.options.muted
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.options.volume
+    }
+
+    pub fn rate(&self) -> f64 {
+        self.options.rate
+    }
+
+    pub fn looped(&self) -> bool {
+        self.options.looped
+    }
+
+    pub fn wav_path(&self) -> Option<&Path> {
+        self.wav_path.as_deref()
+    }
+
+    pub fn has_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    pub fn backend(&self) -> Option<AudioBackend> {
+        self.backend.as_ref().map(|(kind, _)| *kind)
+    }
+
+    pub fn position_s(&self) -> f64 {
+        let base = match self.started_at {
+            Some(started) if self.child.is_some() => {
+                self.position_s + started.elapsed().as_secs_f64() * self.options.rate
+            }
+            _ => self.position_s,
+        };
+        self.clamp_pos(base)
+    }
+
+    pub fn has_active_child(&mut self) -> bool {
+        self.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
+    #[cfg(all(test, unix))]
+    fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    fn stop_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.started_at = None;
+        if let Some(slice) = self.active_slice.take() {
+            let _ = std::fs::remove_file(slice);
+        }
+    }
+
+    pub fn play(&mut self, at_s: Option<f64>) -> Result<(), Error> {
+        self.stop_child();
+        if let Some(at) = at_s {
+            self.position_s = self.clamp_pos(at);
+        }
+        self.playing_requested = true;
+        let Some(wav_path) = self.wav_path.clone() else {
+            self.status = AudioPlaybackStatus::Silent;
+            return Ok(());
+        };
+        if self.options.duration_s > 0.0 && self.position_s >= self.options.duration_s {
+            if self.options.looped {
+                self.position_s = 0.0;
+            } else {
+                self.playing_requested = false;
+                self.status = AudioPlaybackStatus::Ended;
+                return Ok(());
+            }
+        }
+        if self.options.muted || self.options.volume <= 0.0 {
+            self.status = AudioPlaybackStatus::Muted;
+            return Ok(());
+        }
+        let Some((backend, program)) = self.backend.clone() else {
+            self.status = AudioPlaybackStatus::Unavailable;
+            return Ok(());
+        };
+        if self.temp_dir.is_none() {
+            self.temp_dir = Some(
+                tempfile::Builder::new()
+                    .prefix("nsh-motion-preview-seek-")
+                    .tempdir()
+                    .map_err(|e| Error::io("creating seek scratch directory", e))?,
+            );
+        }
+        self.slice_seq += 1;
+        let slice_dir = self.temp_dir.as_ref().map(tempfile::TempDir::path);
+        let Some(spec) = build_play_command(
+            backend,
+            &program,
+            &wav_path,
+            self.position_s,
+            self.options.volume,
+            self.options.rate,
+            slice_dir,
+            self.slice_seq,
+        )?
+        else {
+            self.playing_requested = false;
+            self.status = AudioPlaybackStatus::Ended;
+            return Ok(());
+        };
+        let spawned = Command::new(&spec.program)
+            .args(&spec.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(child) => {
+                self.child = Some(child);
+                self.active_slice = spec.temp_wav;
+                self.started_at = Some(Instant::now());
+                self.status = AudioPlaybackStatus::Playing;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(slice) = spec.temp_wav {
+                    let _ = std::fs::remove_file(slice);
+                }
+                self.backend = None;
+                self.status = AudioPlaybackStatus::Unavailable;
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(slice) = spec.temp_wav {
+                    let _ = std::fs::remove_file(slice);
+                }
+                Err(Error::io(format!("starting {}", spec.program.display()), error))
+            }
+        }
+    }
+
+    pub fn pause(&mut self) {
+        self.position_s = self.position_s();
+        self.playing_requested = false;
+        self.stop_child();
+        self.status = Self::idle_status(self.wav_path.is_some(), self.backend.is_some(), &self.options, true);
+    }
+
+    pub fn seek(&mut self, to_s: f64) -> Result<(), Error> {
+        self.position_s = self.clamp_pos(to_s);
+        let resume = self.playing_requested;
+        self.stop_child();
+        if resume {
+            self.play(Some(self.position_s))
+        } else {
+            self.status = Self::idle_status(self.wav_path.is_some(), self.backend.is_some(), &self.options, true);
+            Ok(())
+        }
+    }
+
+    pub fn seek_frame(&mut self, frame: f64, fps: f64) -> Result<(), Error> {
+        let offset = seek_offset_seconds(frame, fps, self.options.duration_s);
+        self.seek(offset)
+    }
+
+    pub fn stop(&mut self) {
+        self.playing_requested = false;
+        self.position_s = 0.0;
+        self.stop_child();
+        self.status = Self::idle_status(self.wav_path.is_some(), self.backend.is_some(), &self.options, false);
+    }
+
+    pub fn set_muted(&mut self, muted: bool) -> Result<(), Error> {
+        if self.options.muted == muted {
+            return Ok(());
+        }
+        self.position_s = self.position_s();
+        self.options.muted = muted;
+        if muted {
+            self.stop_child();
+            self.status = Self::idle_status(self.wav_path.is_some(), self.backend.is_some(), &self.options, false);
+            return Ok(());
+        }
+        if self.playing_requested {
+            self.play(Some(self.position_s))
+        } else {
+            self.status = Self::idle_status(self.wav_path.is_some(), self.backend.is_some(), &self.options, true);
+            Ok(())
+        }
+    }
+
+    pub fn toggle_muted(&mut self) -> Result<bool, Error> {
+        let next = !self.options.muted;
+        self.set_muted(next)?;
+        Ok(next)
+    }
+
+    pub fn set_volume(&mut self, volume: f32) -> Result<(), Error> {
+        let clamped = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 0.0 };
+        self.position_s = self.position_s();
+        self.options.volume = clamped;
+        if self.playing_requested {
+            self.play(Some(self.position_s))
+        } else {
+            self.status = Self::idle_status(self.wav_path.is_some(), self.backend.is_some(), &self.options, true);
+            Ok(())
+        }
+    }
+
+    pub fn set_rate(&mut self, rate: f64) -> Result<(), Error> {
+        if !rate.is_finite() || rate <= 0.0 {
+            return Err(Error::invalid(format!("audio playback rate must be positive and finite, got {rate}")));
+        }
+        self.position_s = self.position_s();
+        self.options.rate = rate;
+        if self.playing_requested && !self.options.muted { self.play(Some(self.position_s)) } else { Ok(()) }
+    }
+
+    pub fn set_looped(&mut self, looped: bool) {
+        self.options.looped = looped;
+    }
+
+    pub fn poll(&mut self) -> Result<AudioPlaybackStatus, Error> {
+        let Some(child) = &mut self.child else {
+            return Ok(self.status);
+        };
+        if let Some(_exit) = child.try_wait().map_err(|e| Error::io("polling audio playback", e))? {
+            self.stop_child();
+            if self.options.looped && self.playing_requested && !self.options.muted && self.options.volume > 0.0 {
+                self.position_s = 0.0;
+                self.play(Some(0.0))?;
+            } else {
+                self.playing_requested = false;
+                if self.options.duration_s > 0.0 {
+                    self.position_s = self.options.duration_s;
+                }
+                self.status = AudioPlaybackStatus::Ended;
+            }
+        }
+        Ok(self.status)
+    }
+}
+
+impl Drop for PreviewAudioPlayer {
+    fn drop(&mut self) {
+        self.stop_child();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,5 +1806,326 @@ mod tests {
     #[test]
     fn a_root_that_is_not_an_object_is_an_error() {
         assert!(config_with_aliases("[]").expect_err("not an object").contains("JSON object"));
+    }
+
+    fn clip(start_s: f64, end_s: Option<f64>, volume: f64) -> AudioClip {
+        AudioClip {
+            src: "tone.wav".to_owned(),
+            start_s,
+            end_s,
+            trim_start_s: 0.0,
+            trim_end_s: None,
+            volume,
+            envelope: Vec::new(),
+            looped: false,
+            from_video: false,
+            pan: 0.0,
+            playback_rate: 1.0,
+            pitch_semitones: 0.0,
+            lowpass_hz: None,
+            highpass_hz: None,
+        }
+    }
+
+    #[test]
+    fn audio_track_detection_filters_silent_out_of_range_and_zero_volume_clips() {
+        assert!(!is_clip_audible(&clip(0.0, None, 0.0), 2.0));
+        assert!(!is_clip_audible(&clip(2.0, None, 1.0), 2.0));
+        assert!(!is_clip_audible(&clip(0.5, Some(0.5), 1.0), 2.0));
+        let mut trimmed_empty = clip(0.0, None, 1.0);
+        trimmed_empty.trim_start_s = 1.0;
+        trimmed_empty.trim_end_s = Some(1.0);
+        assert!(!is_clip_audible(&trimmed_empty, 2.0));
+        let mut silent_env = clip(0.0, None, 1.0);
+        silent_env.envelope = vec![(0.0, 0.0), (1.0, 0.0)];
+        assert!(!is_clip_audible(&silent_env, 2.0));
+
+        assert!(is_clip_audible(&clip(0.25, Some(1.5), 0.75), 2.0));
+        assert!(!has_audible_audio(&[clip(0.0, None, 0.0), clip(3.0, None, 1.0)], 2.0));
+        assert!(has_audible_audio(&[clip(0.0, None, 0.0), clip(0.5, None, 0.5)], 2.0));
+    }
+
+    #[test]
+    fn audio_track_detection_inspects_silent_and_audible_compositions() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let silent = dir.path().join("silent.tsx");
+        std::fs::write(
+            &silent,
+            "import { mount, Text } from \"nsh\";\n\
+             import { AbsoluteFill, Composition } from \"nsh-motion\";\n\
+             function Scene() { return <AbsoluteFill><Text>ok</Text></AbsoluteFill>; }\n\
+             mount(() => <Composition id=\"main\" width={320} height={180} fps={30} durationInFrames={10} component={Scene} />);\n",
+        )
+        .unwrap();
+        let silent_bundle = bundle::compile(&silent).expect("compiles");
+        assert_eq!(detect_audio(&silent_bundle, None, None).expect("detects"), None);
+        assert!(detect_all_audio(&silent_bundle).expect("detects").is_empty());
+
+        let samples: Vec<i16> = (0..2400).map(|i| if i % 40 < 20 { 6000 } else { -6000 }).collect();
+        std::fs::write(dir.path().join("tone.wav"), encode_wav_pcm16(48_000, 1, &samples)).unwrap();
+        let audible = dir.path().join("audible.tsx");
+        std::fs::write(
+            &audible,
+            "import { mount } from \"nsh\";\n\
+             import { AbsoluteFill, Audio, Composition, Sequence } from \"nsh-motion\";\n\
+             function Scene() {\n\
+               return <AbsoluteFill><Sequence from={5}><Audio src=\"tone.wav\" volume={0.5} /></Sequence></AbsoluteFill>;\n\
+             }\n\
+             mount(() => <Composition id=\"sound\" width={320} height={180} fps={30} durationInFrames={15} component={Scene} />);\n",
+        )
+        .unwrap();
+        let audible_bundle = bundle::compile(&audible).expect("compiles");
+        let summary = detect_audio(&audible_bundle, None, None).expect("detects").expect("has audio");
+        assert_eq!(summary.composition_id, "sound");
+        assert_eq!(summary.clips.len(), 1);
+        assert!((summary.clips[0].start_s - 5.0 / 30.0).abs() < 1e-9);
+        assert_eq!(summary.clips[0].volume, 0.5);
+    }
+
+    #[test]
+    fn seek_offset_calculation_clamps_bounds_and_computes_wav_sample_offsets() {
+        assert_eq!(frame_to_seconds(-5.0, 30.0), 0.0);
+        assert_eq!(frame_to_seconds(f64::NAN, 30.0), 0.0);
+        assert_eq!(frame_to_seconds(15.0, 0.0), 0.0);
+        assert!((frame_to_seconds(45.0, 30.0) - 1.5).abs() < 1e-9);
+
+        assert_eq!(seek_offset_seconds(15.0, 30.0, 4.0), 0.5);
+        assert_eq!(seek_offset_seconds(300.0, 30.0, 4.0), 4.0);
+        assert_eq!(seek_offset_seconds(-10.0, 30.0, 4.0), 0.0);
+
+        assert_eq!(seek_sample_offset(0.0, 48_000), 0);
+        assert_eq!(seek_sample_offset(0.5, 48_000), 24_000);
+        assert_eq!(seek_sample_offset(-1.0, 48_000), 0);
+        assert_eq!(remaining_duration_s(1.25, 4.0), 2.75);
+        assert_eq!(remaining_duration_s(6.0, 4.0), 0.0);
+    }
+
+    #[test]
+    fn wav_pcm16_roundtrip_mix_and_seek_slice() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let frames = 48_000;
+        let tone_samples: Vec<i16> = (0..frames).map(|i| if i % 100 < 50 { 10_000 } else { -10_000 }).collect();
+        let src_wav = dir.path().join("tone.wav");
+        std::fs::write(&src_wav, encode_wav_pcm16(48_000, 1, &tone_samples)).unwrap();
+
+        let parsed = parse_wav_pcm16(&std::fs::read(&src_wav).unwrap()).expect("parses");
+        assert_eq!(parsed.sample_rate, 48_000);
+        assert_eq!(parsed.channels, 1);
+        assert_eq!(parsed.samples, tone_samples);
+
+        let assets = AssetResolver::new(dir.path(), &[]).expect("assets");
+        let mix_out = dir.path().join("mixed.wav");
+        let clips = vec![clip(0.25, Some(1.0), 0.5)];
+        assert!(mix_wav_clips_to_file(&clips, &assets, 1.0, &mix_out).expect("mixes"));
+        let mixed = parse_wav_pcm16(&std::fs::read(&mix_out).unwrap()).expect("parses mixed");
+        assert_eq!(mixed.channels, 2);
+        assert_eq!(mixed.samples.len(), 48_000 * 2);
+        assert!(mixed.samples[..12_000 * 2].iter().all(|&s| s == 0), "leading silence before clip start");
+        assert!(mixed.samples[12_000 * 2..].iter().any(|&s| s.abs() > 1000), "audible samples after start");
+
+        let sliced = slice_wav_pcm(&std::fs::read(&mix_out).unwrap(), 0.5).expect("slices").expect("within duration");
+        let sliced_pcm = parse_wav_pcm16(&sliced).expect("parses slice");
+        assert_eq!(sliced_pcm.samples.len(), 24_000 * 2);
+        assert_eq!(slice_wav_pcm(&std::fs::read(&mix_out).unwrap(), 2.0).expect("slices"), None);
+    }
+
+    #[test]
+    fn audio_backend_detection_prefers_afplay_on_macos_then_ffplay_and_handles_missing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let afplay = bin.join("afplay");
+        let ffplay_name = if cfg!(windows) { "ffplay.exe" } else { "ffplay" };
+        let ffplay = bin.join(ffplay_name);
+        std::fs::write(&ffplay, "").unwrap();
+
+        assert_eq!(
+            detect_audio_backend(false, Some(bin.as_os_str()), None),
+            Some((AudioBackend::Ffplay, ffplay.clone()))
+        );
+        std::fs::write(&afplay, "").unwrap();
+        if !Path::new("/usr/bin/afplay").is_file() {
+            assert_eq!(detect_audio_backend(true, Some(bin.as_os_str()), None), Some((AudioBackend::Afplay, afplay)));
+        } else {
+            assert_eq!(
+                detect_audio_backend(true, Some(bin.as_os_str()), None),
+                Some((AudioBackend::Afplay, PathBuf::from("/usr/bin/afplay")))
+            );
+        }
+
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(detect_audio_backend(false, Some(empty.as_os_str()), None), None);
+    }
+
+    #[test]
+    fn ffplay_and_afplay_commands_encode_seek_volume_and_rate() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let wav = dir.path().join("mix.wav");
+        let samples = vec![1000_i16; 48_000 * 2];
+        std::fs::write(&wav, encode_wav_pcm16(48_000, 2, &samples)).unwrap();
+
+        let ff = build_play_command(AudioBackend::Ffplay, Path::new("/usr/bin/ffplay"), &wav, 0.5, 0.4, 1.5, None, 1)
+            .expect("builds")
+            .expect("playable");
+        assert!(ff.args.windows(2).any(|w| w == ["-ss", "0.500"]));
+        assert!(ff.args.contains(&"-nodisp".to_owned()));
+        assert!(ff.args.contains(&"-autoexit".to_owned()));
+        assert!(ff.args.windows(2).any(|w| w == ["-volume", "40"]));
+        assert!(ff.args.windows(2).any(|w| w == ["-af", "atempo=1.5000"]));
+        assert_eq!(ff.temp_wav, None);
+
+        let af = build_play_command(
+            AudioBackend::Afplay,
+            Path::new("/usr/bin/afplay"),
+            &wav,
+            0.25,
+            0.5,
+            1.25,
+            Some(dir.path()),
+            2,
+        )
+        .expect("builds")
+        .expect("playable");
+        assert!(af.args.windows(2).any(|w| w == ["-v", "0.500"]));
+        assert!(af.args.windows(2).any(|w| w == ["-r", "1.250"]));
+        let slice_path = af.temp_wav.expect("afplay seek creates slice");
+        let slice_pcm = parse_wav_pcm16(&std::fs::read(&slice_path).unwrap()).expect("valid sliced wav");
+        assert_eq!(slice_pcm.samples.len(), 36_000 * 2);
+    }
+
+    #[test]
+    fn muted_silent_and_unavailable_players_are_graceful_noops() {
+        let mut silent = PreviewAudioPlayer::silent(PreviewAudioOptions::default());
+        assert_eq!(silent.status(), AudioPlaybackStatus::Silent);
+        silent.play(None).expect("no-op");
+        assert_eq!(silent.status(), AudioPlaybackStatus::Silent);
+        silent.seek(1.0).expect("no-op");
+        silent.pause();
+        assert_eq!(silent.status(), AudioPlaybackStatus::Silent);
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let wav = dir.path().join("mix.wav");
+        std::fs::write(&wav, encode_wav_pcm16(48_000, 2, &[500_i16; 9600])).unwrap();
+
+        let mut no_backend = PreviewAudioPlayer::with_backend(
+            Some(wav.clone()),
+            None,
+            PreviewAudioOptions { duration_s: 1.0, ..PreviewAudioOptions::default() },
+        );
+        assert_eq!(no_backend.status(), AudioPlaybackStatus::Unavailable);
+        no_backend.play(Some(0.1)).expect("no-op");
+        assert_eq!(no_backend.status(), AudioPlaybackStatus::Unavailable);
+        assert!((no_backend.position_s() - 0.1).abs() < 1e-6);
+
+        let mut muted = PreviewAudioPlayer::with_backend(
+            Some(wav),
+            Some((AudioBackend::Ffplay, dir.path().join("missing-ffplay"))),
+            PreviewAudioOptions { muted: true, duration_s: 1.0, ..PreviewAudioOptions::default() },
+        );
+        muted.play(None).expect("muted no-op");
+        assert_eq!(muted.status(), AudioPlaybackStatus::Muted);
+        assert!(!muted.has_active_child());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn player_kills_subprocess_on_pause_seek_mute_and_drop() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let wav = dir.path().join("mix.wav");
+        std::fs::write(&wav, encode_wav_pcm16(48_000, 2, &[100_i16; 96_000 * 2])).unwrap();
+
+        let player_bin = dir.path().join("mock-ffplay");
+        std::fs::write(&player_bin, "#!/bin/sh\nsleep 30\n").unwrap();
+        let mut perms = std::fs::metadata(&player_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&player_bin, perms).unwrap();
+
+        let alive = |pid: u32| {
+            Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+
+        let mut player = PreviewAudioPlayer::with_backend(
+            Some(wav),
+            Some((AudioBackend::Ffplay, player_bin)),
+            PreviewAudioOptions { duration_s: 2.0, ..PreviewAudioOptions::default() },
+        );
+        player.play(Some(0.0)).expect("plays");
+        assert_eq!(player.status(), AudioPlaybackStatus::Playing);
+        let pid1 = player.child_pid().expect("spawned");
+        assert!(player.has_active_child());
+
+        player.pause();
+        assert_eq!(player.status(), AudioPlaybackStatus::Paused);
+        assert!(!alive(pid1), "pause kills active subprocess");
+
+        player.play(Some(0.25)).expect("plays again");
+        let pid2 = player.child_pid().expect("spawned");
+        player.seek(0.75).expect("seeks");
+        let pid3 = player.child_pid().expect("restarted after seek");
+        assert_ne!(pid2, pid3);
+        assert!(!alive(pid2), "seek kills prior subprocess");
+
+        player.set_muted(true).expect("mutes");
+        assert_eq!(player.status(), AudioPlaybackStatus::Muted);
+        assert!(!alive(pid3), "mute kills active subprocess");
+
+        player.set_muted(false).expect("unmutes while playing");
+        let pid4 = player.child_pid().expect("resumed on unmute");
+        drop(player);
+        assert!(!alive(pid4), "drop kills active subprocess");
+    }
+
+    #[test]
+    fn prepare_prepares_audible_entry_once_and_keeps_silent_entries_untouched() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = bundle::canonical(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
+        let tone = vec![4000_i16; 2400];
+        std::fs::write(root.join("tone.wav"), encode_wav_pcm16(48_000, 1, &tone)).unwrap();
+        let entry = root.join("video.tsx");
+        std::fs::write(
+            &entry,
+            "import { mount } from \"nsh\";\n\
+             import { AbsoluteFill, Audio, Composition } from \"nsh-motion\";\n\
+             function Scene() { return <AbsoluteFill><Audio src=\"tone.wav\" /></AbsoluteFill>; }\n\
+             mount(() => <Composition id=\"main\" width={320} height={180} fps={30} durationInFrames={15} component={Scene} />);\n",
+        )
+        .unwrap();
+
+        let first = prepare(&entry).expect("prepares audible entry");
+        let wrapper = std::fs::read_to_string(&first.entry).expect("wrapper");
+        let preview_at = wrapper.find("\"./nsh-motion/preview\"").expect("preview import");
+        let audio_at = wrapper.find("\"./preview-audio-").expect("audio module import");
+        let entry_at = wrapper.find("video.tsx").expect("entry import");
+        assert!(preview_at < audio_at && audio_at < entry_at, "{wrapper}");
+
+        let wavs: Vec<_> = std::fs::read_dir(root.join(".nsh-motion").join("audio"))
+            .expect("audio dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(wavs.len(), 1);
+
+        let second = prepare(&entry).expect("idempotent prepare");
+        assert_eq!(second.entry, first.entry);
+        assert_eq!(second.notice, None);
+
+        std::fs::write(
+            &entry,
+            "import { mount, Text } from \"nsh\";\n\
+             import { AbsoluteFill, Composition } from \"nsh-motion\";\n\
+             function Scene() { return <AbsoluteFill><Text>quiet</Text></AbsoluteFill>; }\n\
+             mount(() => <Composition id=\"main\" width={320} height={180} fps={30} durationInFrames={15} component={Scene} />);\n",
+        )
+        .unwrap();
+        prepare(&entry).expect("re-prepares without audio");
+        let silent_wrapper = std::fs::read_to_string(&first.entry).expect("wrapper");
+        assert!(!silent_wrapper.contains("preview-audio-"), "{silent_wrapper}");
     }
 }

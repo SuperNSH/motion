@@ -10,6 +10,7 @@ mod data;
 mod effects;
 mod geo;
 mod kit;
+mod layer;
 mod lottie;
 mod morph;
 mod output;

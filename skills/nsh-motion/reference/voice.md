@@ -30,7 +30,7 @@ Engines: `say` (macOS), `espeak-ng`, `powershell` (Windows System.Speech), `pipe
 
 Word times are estimates, not alignments. Each scene's measured length is split by syllable and punctuation weight, and a boundary snaps to a silence within 150 ms when one is near. No engine here gives exact word times, so `wordTiming` is always `estimated`.
 
-The cache is `.nsh/voice-cache` beside the output. Each scene is keyed by the blake3 hash of its engine, voice, rate and text, so an unchanged scene is not synthesised again; the command prints how many came from the cache. Every scene is read back from its stored 16-bit WAV, whether it was just synthesised or came from the cache, so the same script gives the same WAV either way. Cache entries are written under a `.partial` name and renamed into place, and a failed engine run leaves nothing behind in the cache.
+The cache is `.nsh-motion/voice-cache` beside the output. Each scene is keyed by the blake3 hash of its engine, voice, rate and text, so an unchanged scene is not synthesised again; the command prints how many came from the cache. Every scene is read back from its stored 16-bit WAV, whether it was just synthesised or came from the cache, so the same script gives the same WAV either way. Cache entries are written under a `.partial` name and renamed into place, and a failed engine run leaves nothing behind in the cache.
 
 ## Captions from transcription
 

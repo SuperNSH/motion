@@ -115,3 +115,22 @@ jobs:
           "$bin" render "$work/demo/video.tsx" -o "$work/four.mp4" --scale 0.5 --concurrency 4 \
             --frame-hashes "$work/four.txt" --quiet
           cmp "$work/one.txt" "$work/four.txt"
+
+      - name: Render with the native encoder
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/debug/nsh-motion"
+          if [ -f "$bin.exe" ]; then bin="$bin.exe"; fi
+          work="$(mktemp -d)"
+
+          "$bin" init "$work/demo"
+          FFMPEG=nsh-no-ffmpeg FFPROBE=nsh-no-ffprobe \
+            "$bin" render "$work/demo/video.tsx" -o "$work/native.mp4" --encoder native --scale 0.5 --quiet
+          report="$("$bin" inspect "$work/native.mp4")"
+          echo "$report"
+          frames="$(printf '%s\n' "$report" | sed -n 's/.*, \([0-9][0-9]*\) frames,.*/\1/p')"
+          if [ "$frames" != "150" ]; then
+            echo "expected 150 frames from native encoder, inspect reported '${frames:-none}'" >&2
+            exit 1
+          fi

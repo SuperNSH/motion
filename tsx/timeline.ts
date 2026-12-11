@@ -44,10 +44,10 @@ type Segment = {
   readonly start: number;
   end: number;
   readonly frames: number;
-  readonly from: TimelineValue;
-  readonly to: TimelineValue;
-  readonly easing: TimelineEase;
-  readonly owner: Task;
+  from: TimelineValue;
+  to: TimelineValue;
+  easing: TimelineEase;
+  readonly owner: number;
 };
 
 type Lane = {
@@ -77,7 +77,32 @@ type Compiled = {
 const MAX_STEPS_PER_FRAME = 100000;
 const MAX_FRAMES = 1000000;
 const MAX_SPAWN_DEPTH = 128;
+const ZERO_LOOP_LIMIT = 256;
 const DEFAULT_EASING: TimelineEase = Easing.out(Easing.cubic);
+const CLOCK_COMMAND: TimelineCommand = { kind: "clock" };
+
+class CommandStep implements TimelineStep {
+  readonly command: TimelineCommand;
+
+  constructor(command: TimelineCommand) {
+    this.command = command;
+  }
+
+  [Symbol.iterator](): Iterator<TimelineCommand, void, unknown> {
+    let done = false;
+    const command = this.command;
+    return {
+      next(): IteratorResult<TimelineCommand, void> {
+        if (done) return { value: undefined, done: true };
+        done = true;
+        return { value: command, done: false };
+      },
+    };
+  }
+}
+
+const WAIT_ZERO = new CommandStep({ kind: "wait", frames: 0 });
+const WAIT_ONE = new CommandStep({ kind: "wait", frames: 1 });
 
 function describe(value: unknown): string {
   if (typeof value === "string") return JSON.stringify(value);
@@ -97,16 +122,21 @@ function checkEasing(label: string, easing: unknown): TimelineEase {
   if (typeof easing !== "function") {
     throw new Error(label + ": easing must be a function of progress, such as Easing.out(Easing.cubic); got " + describe(easing));
   }
-  const curve = easing as TimelineEase;
-  return (progress: number): number => {
-    const eased = curve(progress);
-    if (typeof eased !== "number" || !Number.isFinite(eased)) {
-      throw new Error(
-        label + ": easing must return a finite number; it returned " + describe(eased) + " at progress " + progress,
-      );
-    }
-    return eased;
-  };
+  return easing as TimelineEase;
+}
+
+function checkEased(track: string, progress: number, eased: unknown): number {
+  if (typeof eased !== "number" || !Number.isFinite(eased)) {
+    throw new Error(
+      "timeline: " +
+        JSON.stringify(track) +
+        ".to(): easing must return a finite number; it returned " +
+        describe(eased) +
+        " at progress " +
+        progress,
+    );
+  }
+  return eased;
 }
 
 function nullRecord<T>(): Record<string, T> {
@@ -184,8 +214,11 @@ const COMMAND_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 function checkCommand(value: unknown): TimelineCommand {
-  if (typeof value === "object" && value !== null && COMMAND_KINDS.has(String((value as { kind?: unknown }).kind))) {
-    return value as TimelineCommand;
+  if (typeof value === "object" && value !== null) {
+    const kind = (value as { kind?: unknown }).kind;
+    if (typeof kind === "string" && COMMAND_KINDS.has(kind)) {
+      return value as TimelineCommand;
+    }
   }
   throw new Error(
     "timeline: the generator yielded " + describe(value) + "; use yield* with a step such as box.to(...) or a Tl verb",
@@ -209,23 +242,28 @@ class Task {
   }
 }
 
-function valueIn(segment: Segment, frame: number): TimelineValue {
+function valueIn(track: string, segment: Segment, frame: number): TimelineValue {
   const reached = Math.min(Math.max(frame, segment.start), segment.end);
   const finish = segment.start + segment.frames;
   if (reached >= finish) return segment.to;
   const progress = (reached - segment.start) / segment.frames;
   if (typeof segment.from === "number" && typeof segment.to === "number") {
-    return segment.from + (segment.to - segment.from) * segment.easing(progress);
+    const eased = checkEased(track, progress, segment.easing(progress));
+    return segment.from + (segment.to - segment.from) * eased;
   }
   return interpolateColors(reached, [segment.start, finish], [String(segment.from), String(segment.to)], {
-    easing: segment.easing,
+    easing: (p: number): number => checkEased(track, p, segment.easing(p)),
   });
 }
 
 function readLane(lane: Lane, frame: number): TimelineValue {
   const segments = lane.segments;
+  const count = segments.length;
+  if (count === 0) return lane.initial;
+  const last = segments[count - 1];
+  if (last.start <= frame) return valueIn(lane.track, last, frame);
   let low = 0;
-  let high = segments.length - 1;
+  let high = count - 2;
   let found = -1;
   while (low <= high) {
     const middle = (low + high) >> 1;
@@ -236,7 +274,7 @@ function readLane(lane: Lane, frame: number): TimelineValue {
       high = middle - 1;
     }
   }
-  return found < 0 ? lane.initial : valueIn(segments[found], frame);
+  return found < 0 ? lane.initial : valueIn(lane.track, segments[found], frame);
 }
 
 function cutLane(lane: Lane, at: number): void {
@@ -249,7 +287,7 @@ function cutLane(lane: Lane, at: number): void {
   }
 }
 
-function cutOwned(lane: Lane, owner: Task, at: number): void {
+function cutOwned(lane: Lane, owner: number, at: number): void {
   const segments = lane.segments;
   for (let index = segments.length - 1; index >= 0 && segments[index].end > at; index -= 1) {
     const segment = segments[index];
@@ -403,20 +441,35 @@ class Scheduler {
   }
 
   private tween(task: Task, writes: readonly Write[], frames: number, easing: TimelineEase): void {
-    const from = writes.map((write) => readLane(write.lane, this.now));
-    writes.forEach((write, index) => {
-      cutLane(write.lane, this.now);
-      task.lanes.add(write.lane);
-      write.lane.segments.push({
-        start: this.now,
-        end: this.now + frames,
+    const now = this.now;
+    const owner = task.id;
+    for (let index = 0; index < writes.length; index += 1) {
+      const write = writes[index];
+      const lane = write.lane;
+      const segments = lane.segments;
+      const count = segments.length;
+      if (frames === 0 && count > 0) {
+        const last = segments[count - 1];
+        if (last.start === now && last.end === now && last.owner === owner) {
+          last.from = last.to;
+          last.to = write.to;
+          last.easing = easing;
+          continue;
+        }
+      }
+      const from = readLane(lane, now);
+      cutLane(lane, now);
+      task.lanes.add(lane);
+      segments.push({
+        start: now,
+        end: now + frames,
         frames,
-        from: from[index],
+        from,
         to: write.to,
         easing,
-        owner: task,
+        owner,
       });
-    });
+    }
   }
 
   private schedule(task: Task, at: number): void {
@@ -459,7 +512,7 @@ class Scheduler {
       this.end = Math.max(this.end, this.now);
     }
     for (const child of task.children) this.cancel(child);
-    for (const lane of task.lanes) cutOwned(lane, task, this.now);
+    for (const lane of task.lanes) cutOwned(lane, task.id, this.now);
     if (live) this.notify(task);
   }
 
@@ -475,7 +528,7 @@ class Scheduler {
     while (index > 0) {
       const parent = (index - 1) >> 1;
       if (!precedes(queue[index], queue[parent])) break;
-      [queue[index], queue[parent]] = [queue[parent], queue[index]];
+      swapTasks(queue, index, parent);
       index = parent;
     }
   }
@@ -494,10 +547,16 @@ class Scheduler {
       if (left < queue.length && precedes(queue[left], queue[smallest])) smallest = left;
       if (right < queue.length && precedes(queue[right], queue[smallest])) smallest = right;
       if (smallest === index) return top;
-      [queue[index], queue[smallest]] = [queue[smallest], queue[index]];
+      swapTasks(queue, index, smallest);
       index = smallest;
     }
   }
+}
+
+function swapTasks(queue: Task[], a: number, b: number): void {
+  const tmp = queue[a];
+  queue[a] = queue[b];
+  queue[b] = tmp;
 }
 
 function markerMap(markers: Record<string, number>): Map<string, number> {
@@ -538,10 +597,11 @@ function makeBuilder<S extends TimelineShape>(lanes: Map<string, Map<string, Lan
       }
       if (props.size === 0) throw new Error("timeline: track " + JSON.stringify(name) + " needs at least one property");
       lanes.set(name, props);
+      const label = JSON.stringify(name) + ".to()";
       return {
         name,
         to(target: Partial<S[K]>, frames: number, easing: TimelineEase = DEFAULT_EASING): TimelineStep {
-          return tween(name, props, target as Partial<Record<string, TimelineValue>>, frames, easing);
+          return tween(label, props, target as Partial<Record<string, TimelineValue>>, frames, easing);
         },
       };
     },
@@ -549,32 +609,35 @@ function makeBuilder<S extends TimelineShape>(lanes: Map<string, Map<string, Lan
 }
 
 function tween(
-  track: string,
+  label: string,
   props: Map<string, Lane>,
   target: Partial<Record<string, TimelineValue>>,
   frames: number,
   easing: TimelineEase,
 ): TimelineStep {
-  const label = JSON.stringify(track) + ".to()";
+  const errPrefix = "timeline: " + label;
   const writes: Write[] = [];
-  for (const [prop, value] of Object.entries(target)) {
+  for (const prop in target) {
+    if (!Object.prototype.hasOwnProperty.call(target, prop)) continue;
+    const value = target[prop];
     if (value === undefined) continue;
     const lane = props.get(prop);
     if (lane === undefined) {
       const names = [...props.keys()].join(", ");
-      throw new Error("timeline: " + label + " has no property " + JSON.stringify(prop) + "; properties: " + names);
+      throw new Error(errPrefix + " has no property " + JSON.stringify(prop) + "; properties: " + names);
     }
-    writes.push({ lane, to: checkValue("timeline: " + label + " " + JSON.stringify(prop), lane.initial, value) });
+    const checked =
+      typeof lane.initial === "number" && typeof value === "number" && Number.isFinite(value)
+        ? value
+        : checkValue(errPrefix + " " + JSON.stringify(prop), lane.initial, value);
+    writes.push({ lane, to: checked });
   }
-  if (writes.length === 0) throw new Error("timeline: " + label + " sets no property");
-  const command: TimelineCommand = {
+  if (writes.length === 0) throw new Error(errPrefix + " sets no property");
+  return new CommandStep({
     kind: "tween",
     writes,
-    frames: checkFrames("timeline: " + label, frames),
-    easing: checkEasing("timeline: " + label, easing),
-  };
-  return defer(function* () {
-    yield command;
+    frames: checkFrames(errPrefix, frames),
+    easing: checkEasing(errPrefix, easing),
   });
 }
 
@@ -689,15 +752,16 @@ export function useTimeline<S extends TimelineShape = TimelineShape>(
 }
 
 function waitFrames(frames: number): TimelineStep {
-  return defer(function* () {
-    yield { kind: "wait", frames };
-  });
+  if (frames === 0) return WAIT_ZERO;
+  if (frames === 1) return WAIT_ONE;
+  return new CommandStep({ kind: "wait", frames });
 }
 
 function delayStep(frames: number, step: TimelineStep<unknown>): TimelineStep {
   return defer(function* () {
-    yield* waitFrames(frames);
-    yield* step;
+    yield { kind: "wait", frames };
+    if (step instanceof CommandStep) yield step.command;
+    else yield* step;
   });
 }
 
@@ -708,17 +772,11 @@ function spawnStep(step: TimelineStep<unknown>): TimelineStep<TimelineTask> {
 }
 
 function joinStep(task: TimelineTask): TimelineStep {
-  const target = taskOf("Tl.join", task);
-  return defer(function* () {
-    yield { kind: "join", task: target };
-  });
+  return new CommandStep({ kind: "join", task: taskOf("Tl.join", task) });
 }
 
 function cancelStep(task: TimelineTask): TimelineStep {
-  const target = taskOf("Tl.cancel", task);
-  return defer(function* () {
-    yield { kind: "cancel", task: target };
-  });
+  return new CommandStep({ kind: "cancel", task: taskOf("Tl.cancel", task) });
 }
 
 function wait(frames: number): TimelineStep {
@@ -730,9 +788,7 @@ function waitUntil(marker: string): TimelineStep {
   if (typeof marker !== "string" || marker === "") {
     throw new Error("Tl.waitUntil takes a marker name from makeTimeline's markers; got " + describe(marker));
   }
-  return defer(function* () {
-    yield { kind: "until", target: marker };
-  });
+  return new CommandStep({ kind: "until", target: marker });
 }
 
 function delay(frames: number, step: TimelineStep<unknown>): TimelineStep {
@@ -745,8 +801,10 @@ function sequence(steps: TimelineStep<unknown>[], gap = 0): TimelineStep {
   const spacing = checkFrames("Tl.sequence gap", gap);
   return defer(function* () {
     for (let index = 0; index < steps.length; index++) {
-      if (index > 0 && spacing > 0) yield* waitFrames(spacing);
-      yield* steps[index];
+      if (index > 0 && spacing > 0) yield { kind: "wait", frames: spacing };
+      const step = steps[index];
+      if (step instanceof CommandStep) yield step.command;
+      else yield* step;
     }
   });
 }
@@ -780,23 +838,80 @@ function stagger(steps: TimelineStep<unknown>[], step: number): TimelineStep {
   return all(...steps.map((item, index) => delayStep(index * spacing, item)));
 }
 
+function loopZeroError(times: number, frame: number): Error {
+  return new Error(
+    "timeline: Tl.loop(" +
+      times +
+      ") runs at frame " +
+      frame +
+      " without time passing; a loop needs a wait or a tween on each pass",
+  );
+}
+
 function loop(times: number, body: () => TimelineStep<unknown>): TimelineStep {
   if (!Number.isInteger(times) || times < 0) {
     throw new Error("Tl.loop takes a whole number of passes, 0 or more; got " + describe(times));
   }
   const pass = checkBody("Tl.loop", body);
   return defer(function* () {
-    for (let index = 0; index < times; index++) yield* checkStep("Tl.loop body", pass());
+    if (times <= MAX_STEPS_PER_FRAME) {
+      for (let index = 0; index < times; index++) {
+        const step = checkStep("Tl.loop body", pass());
+        if (step instanceof CommandStep) yield step.command;
+        else yield* step;
+      }
+      return;
+    }
+    let zeroStreak = 0;
+    for (let index = 0; index < times; index++) {
+      const step = checkStep("Tl.loop body", pass());
+      const command = step instanceof CommandStep ? step.command : undefined;
+      if (command !== undefined && (command.kind === "tween" || command.kind === "wait")) {
+        if (command.frames > 0) {
+          zeroStreak = 0;
+        } else {
+          zeroStreak += 1;
+          if (zeroStreak >= ZERO_LOOP_LIMIT && times - index > MAX_STEPS_PER_FRAME) {
+            throw loopZeroError(times, (yield CLOCK_COMMAND) as number);
+          }
+        }
+        yield command;
+        continue;
+      }
+      const start = (yield CLOCK_COMMAND) as number;
+      if (command !== undefined) yield command;
+      else yield* step;
+      const end = (yield CLOCK_COMMAND) as number;
+      zeroStreak = end === start ? zeroStreak + 1 : 0;
+      if (zeroStreak >= ZERO_LOOP_LIMIT && times - index > MAX_STEPS_PER_FRAME) {
+        throw loopZeroError(times, end);
+      }
+    }
   });
 }
 
 function repeatForever(pass: () => TimelineStep<unknown>): TimelineStep {
   return defer(function* () {
+    let start = (yield CLOCK_COMMAND) as number;
     for (;;) {
-      const start = (yield { kind: "clock" }) as number;
-      yield* checkStep("Tl.loopFor body", pass());
-      const end = (yield { kind: "clock" }) as number;
+      const step = checkStep("Tl.loopFor body", pass());
+      if (step instanceof CommandStep) {
+        const command = step.command;
+        if (command.kind === "tween" || command.kind === "wait") {
+          if (command.frames === 0) {
+            throw new Error("Tl.loopFor: the body takes no time; each pass must wait or tween");
+          }
+          yield command;
+          start += command.frames;
+          continue;
+        }
+        yield command;
+      } else {
+        yield* step;
+      }
+      const end = (yield CLOCK_COMMAND) as number;
       if (end === start) throw new Error("Tl.loopFor: the body takes no time; each pass must wait or tween");
+      start = end;
     }
   });
 }
@@ -805,7 +920,7 @@ function loopFor(frames: number, body: () => TimelineStep<unknown>): TimelineSte
   const span = checkFrames("Tl.loopFor", frames);
   const pass = checkBody("Tl.loopFor", body);
   return defer(function* () {
-    const deadline = ((yield { kind: "clock" }) as number) + span;
+    const deadline = ((yield CLOCK_COMMAND) as number) + span;
     const driver = taskOf("Tl.loopFor", yield* spawnStep(repeatForever(pass)));
     yield { kind: "until", target: deadline };
     yield { kind: "cancel", task: driver };

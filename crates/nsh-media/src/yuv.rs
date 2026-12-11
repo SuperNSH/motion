@@ -60,24 +60,290 @@ fn convert<const OVER_BLACK: bool>(rgba: &[u8], width: usize, height: usize, out
             out.len()
         )));
     }
-    let (luma, chroma) = out.split_at_mut(luma_len);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `cfg(target_feature = "neon")` guarantees NEON support on this target.
+        unsafe { simd_neon::convert::<OVER_BLACK>(rgba, width, height, out) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: `is_x86_feature_detected!("avx2")` guarantees AVX2 support on this CPU.
+        unsafe { simd_avx2::convert::<OVER_BLACK>(rgba, width, height, out) };
+    } else {
+        convert_scalar::<OVER_BLACK>(rgba, width, height, out);
+    }
+
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
+    convert_scalar::<OVER_BLACK>(rgba, width, height, out);
+
+    Ok(())
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+fn convert_scalar<const OVER_BLACK: bool>(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    let row = width * 4;
+    let (luma, chroma) = out.split_at_mut(width * height);
     for pair in 0..height / 2 {
         let top = rgba[2 * pair * row..(2 * pair + 1) * row].as_chunks::<4>().0;
         let bottom = rgba[(2 * pair + 1) * row..(2 * pair + 2) * row].as_chunks::<4>().0;
         let (luma_top, luma_bottom) = luma[2 * pair * width..(2 * pair + 2) * width].split_at_mut(width);
-        for ((dst_top, dst_bottom), (src_top, src_bottom)) in
-            luma_top.iter_mut().zip(luma_bottom.iter_mut()).zip(top.iter().zip(bottom))
-        {
-            *dst_top = luma_of::<OVER_BLACK>(*src_top);
-            *dst_bottom = luma_of::<OVER_BLACK>(*src_bottom);
-        }
         let chroma_row = chroma[pair * width..(pair + 1) * width].as_chunks_mut::<2>().0;
-        for (column, out_pair) in chroma_row.iter_mut().enumerate() {
-            let x = 2 * column;
-            *out_pair = chroma_of::<OVER_BLACK>([top[x], top[x + 1], bottom[x], bottom[x + 1]]);
+        convert_pair_scalar::<OVER_BLACK>(top, bottom, luma_top, luma_bottom, chroma_row);
+    }
+}
+
+#[inline(always)]
+fn convert_pair_scalar<const OVER_BLACK: bool>(
+    top: &[[u8; 4]],
+    bottom: &[[u8; 4]],
+    luma_top: &mut [u8],
+    luma_bottom: &mut [u8],
+    chroma_row: &mut [[u8; 2]],
+) {
+    for ((dst_top, dst_bottom), (src_top, src_bottom)) in
+        luma_top.iter_mut().zip(luma_bottom.iter_mut()).zip(top.iter().zip(bottom))
+    {
+        *dst_top = luma_of::<OVER_BLACK>(*src_top);
+        *dst_bottom = luma_of::<OVER_BLACK>(*src_bottom);
+    }
+    for (column, out_pair) in chroma_row.iter_mut().enumerate() {
+        let x = 2 * column;
+        *out_pair = chroma_of::<OVER_BLACK>([top[x], top[x + 1], bottom[x], bottom[x + 1]]);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod simd_neon {
+    use std::arch::aarch64::*;
+
+    use super::convert_pair_scalar;
+
+    struct Eval16 {
+        y: uint8x16_t,
+        cb_lo: int16x8_t,
+        cr_lo: int16x8_t,
+        cb_hi: int16x8_t,
+        cr_hi: int16x8_t,
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn convert<const OVER_BLACK: bool>(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) {
+        let row = width * 4;
+        let (luma, chroma) = out.split_at_mut(width * height);
+        for pair in 0..height / 2 {
+            let top = rgba[2 * pair * row..(2 * pair + 1) * row].as_chunks::<4>().0;
+            let bottom = rgba[(2 * pair + 1) * row..(2 * pair + 2) * row].as_chunks::<4>().0;
+            let (luma_top, luma_bottom) = luma[2 * pair * width..(2 * pair + 2) * width].split_at_mut(width);
+            let chroma_row = chroma[pair * width..(pair + 1) * width].as_chunks_mut::<2>().0;
+            let mut x = 0usize;
+            while x + 16 <= width {
+                // SAFETY: `x + 16 <= width` keeps all 64 RGBA bytes per row within `top`.
+                let top_px = unsafe { vld4q_u8(top.as_ptr().add(x).cast()) };
+                // SAFETY: `x + 16 <= width` keeps all 64 RGBA bytes per row within `bottom`.
+                let bot_px = unsafe { vld4q_u8(bottom.as_ptr().add(x).cast()) };
+                let t = eval_16::<OVER_BLACK>(top_px);
+                let b = eval_16::<OVER_BLACK>(bot_px);
+                let chroma_sum_bias = vdupq_n_s16(4 * 128 + 2);
+                let sum_cb =
+                    vaddq_s16(vpaddq_s16(vaddq_s16(t.cb_lo, b.cb_lo), vaddq_s16(t.cb_hi, b.cb_hi)), chroma_sum_bias);
+                let sum_cr =
+                    vaddq_s16(vpaddq_s16(vaddq_s16(t.cr_lo, b.cr_lo), vaddq_s16(t.cr_hi, b.cr_hi)), chroma_sum_bias);
+                let out_cb = vshrn_n_u16::<2>(vreinterpretq_u16_s16(sum_cb));
+                let out_cr = vshrn_n_u16::<2>(vreinterpretq_u16_s16(sum_cr));
+                // SAFETY: `x + 16 <= width` with even `x` guarantees 16 luma bytes per row and 8 chroma pairs.
+                unsafe {
+                    vst1q_u8(luma_top.as_mut_ptr().add(x), t.y);
+                    vst1q_u8(luma_bottom.as_mut_ptr().add(x), b.y);
+                    vst2_u8(chroma_row.as_mut_ptr().add(x / 2).cast(), uint8x8x2_t(out_cb, out_cr));
+                }
+                x += 16;
+            }
+            if x < width {
+                convert_pair_scalar::<OVER_BLACK>(
+                    &top[x..],
+                    &bottom[x..],
+                    &mut luma_top[x..],
+                    &mut luma_bottom[x..],
+                    &mut chroma_row[x / 2..],
+                );
+            }
         }
     }
-    Ok(())
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn premul_8<const OVER_BLACK: bool>(c: uint8x8_t, a: uint8x8_t) -> int16x8_t {
+        let c16 = if OVER_BLACK {
+            let t = vmlal_u8(vdupq_n_u16(128), c, a);
+            vshrq_n_u16::<8>(vsraq_n_u16::<8>(t, t))
+        } else {
+            vmovl_u8(c)
+        };
+        vreinterpretq_s16_u16(c16)
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn luma_8(r: int16x8_t, g: int16x8_t, b: int16x8_t) -> uint8x8_t {
+        let bias = vdupq_n_s32(512);
+        let mut lo = vmlal_n_s16(bias, vget_low_s16(r), 187);
+        lo = vmlal_n_s16(lo, vget_low_s16(g), 629);
+        lo = vmlal_n_s16(lo, vget_low_s16(b), 63);
+        let mut hi = vmlal_n_s16(bias, vget_high_s16(r), 187);
+        hi = vmlal_n_s16(hi, vget_high_s16(g), 629);
+        hi = vmlal_n_s16(hi, vget_high_s16(b), 63);
+        let y16 = vcombine_s16(vmovn_s32(vshrq_n_s32::<10>(lo)), vmovn_s32(vshrq_n_s32::<10>(hi)));
+        vadd_u8(vqmovun_s16(y16), vdup_n_u8(16))
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn chroma_8(r: int16x8_t, g: int16x8_t, b: int16x8_t) -> (int16x8_t, int16x8_t) {
+        let bias = vdupq_n_s32(512);
+        let mut cb_lo = vmlal_n_s16(bias, vget_low_s16(r), -103);
+        cb_lo = vmlal_n_s16(cb_lo, vget_low_s16(g), -347);
+        cb_lo = vmlal_n_s16(cb_lo, vget_low_s16(b), 450);
+        let mut cb_hi = vmlal_n_s16(bias, vget_high_s16(r), -103);
+        cb_hi = vmlal_n_s16(cb_hi, vget_high_s16(g), -347);
+        cb_hi = vmlal_n_s16(cb_hi, vget_high_s16(b), 450);
+
+        let mut cr_lo = vmlal_n_s16(bias, vget_low_s16(r), 450);
+        cr_lo = vmlal_n_s16(cr_lo, vget_low_s16(g), -409);
+        cr_lo = vmlal_n_s16(cr_lo, vget_low_s16(b), -41);
+        let mut cr_hi = vmlal_n_s16(bias, vget_high_s16(r), 450);
+        cr_hi = vmlal_n_s16(cr_hi, vget_high_s16(g), -409);
+        cr_hi = vmlal_n_s16(cr_hi, vget_high_s16(b), -41);
+
+        let cb = vcombine_s16(vmovn_s32(vshrq_n_s32::<10>(cb_lo)), vmovn_s32(vshrq_n_s32::<10>(cb_hi)));
+        let cr = vcombine_s16(vmovn_s32(vshrq_n_s32::<10>(cr_lo)), vmovn_s32(vshrq_n_s32::<10>(cr_hi)));
+        (cb, cr)
+    }
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn eval_16<const OVER_BLACK: bool>(px: uint8x16x4_t) -> Eval16 {
+        let a_lo = vget_low_u8(px.3);
+        let a_hi = vget_high_u8(px.3);
+        let r_lo = premul_8::<OVER_BLACK>(vget_low_u8(px.0), a_lo);
+        let g_lo = premul_8::<OVER_BLACK>(vget_low_u8(px.1), a_lo);
+        let b_lo = premul_8::<OVER_BLACK>(vget_low_u8(px.2), a_lo);
+        let r_hi = premul_8::<OVER_BLACK>(vget_high_u8(px.0), a_hi);
+        let g_hi = premul_8::<OVER_BLACK>(vget_high_u8(px.1), a_hi);
+        let b_hi = premul_8::<OVER_BLACK>(vget_high_u8(px.2), a_hi);
+        let y = vcombine_u8(luma_8(r_lo, g_lo, b_lo), luma_8(r_hi, g_hi, b_hi));
+        let (cb_lo, cr_lo) = chroma_8(r_lo, g_lo, b_lo);
+        let (cb_hi, cr_hi) = chroma_8(r_hi, g_hi, b_hi);
+        Eval16 { y, cb_lo, cr_lo, cb_hi, cr_hi }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod simd_avx2 {
+    use std::arch::x86_64::*;
+
+    use super::convert_pair_scalar;
+
+    struct Eval8 {
+        y: __m256i,
+        cb: __m256i,
+        cr: __m256i,
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn convert<const OVER_BLACK: bool>(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) {
+        let k_y = coeff_vec(187, 629, 63);
+        let k_cb = coeff_vec(-103, -347, 450);
+        let k_cr = coeff_vec(450, -409, -41);
+        let bias512 = _mm256_set1_epi32(512);
+        let bias16 = _mm256_set1_epi32(16);
+        let chroma_sum_bias = _mm256_set1_epi32(4 * 128 + 2);
+        let row = width * 4;
+        let (luma, chroma) = out.split_at_mut(width * height);
+        for pair in 0..height / 2 {
+            let top = rgba[2 * pair * row..(2 * pair + 1) * row].as_chunks::<4>().0;
+            let bottom = rgba[(2 * pair + 1) * row..(2 * pair + 2) * row].as_chunks::<4>().0;
+            let (luma_top, luma_bottom) = luma[2 * pair * width..(2 * pair + 2) * width].split_at_mut(width);
+            let chroma_row = chroma[pair * width..(pair + 1) * width].as_chunks_mut::<2>().0;
+            let mut x = 0usize;
+            while x + 8 <= width {
+                // SAFETY: `x + 8 <= width` keeps all 32 RGBA bytes per row within `top`.
+                let top_px = unsafe { _mm256_loadu_si256(top.as_ptr().add(x).cast()) };
+                // SAFETY: `x + 8 <= width` keeps all 32 RGBA bytes per row within `bottom`.
+                let bot_px = unsafe { _mm256_loadu_si256(bottom.as_ptr().add(x).cast()) };
+                let t = eval_8::<OVER_BLACK>(top_px, k_y, k_cb, k_cr, bias512);
+                let b = eval_8::<OVER_BLACK>(bot_px, k_y, k_cb, k_cr, bias512);
+                let y_top = pack_8_u8(_mm256_add_epi32(t.y, bias16));
+                let y_bot = pack_8_u8(_mm256_add_epi32(b.y, bias16));
+                let cb_v = _mm256_add_epi32(t.cb, b.cb);
+                let cr_v = _mm256_add_epi32(t.cr, b.cr);
+                let c_sums = _mm256_srai_epi32::<2>(_mm256_add_epi32(_mm256_hadd_epi32(cb_v, cr_v), chroma_sum_bias));
+                let chroma_bytes = pack_8_u8(_mm256_shuffle_epi32::<0xD8>(c_sums));
+                // SAFETY: `x + 8 <= width` with even `x` guarantees 8 luma bytes per row and 4 chroma pairs.
+                unsafe {
+                    _mm_storel_epi64(luma_top.as_mut_ptr().add(x).cast(), y_top);
+                    _mm_storel_epi64(luma_bottom.as_mut_ptr().add(x).cast(), y_bot);
+                    _mm_storel_epi64(chroma_row.as_mut_ptr().add(x / 2).cast(), chroma_bytes);
+                }
+                x += 8;
+            }
+            if x < width {
+                convert_pair_scalar::<OVER_BLACK>(
+                    &top[x..],
+                    &bottom[x..],
+                    &mut luma_top[x..],
+                    &mut luma_bottom[x..],
+                    &mut chroma_row[x / 2..],
+                );
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn coeff_vec(r: i16, g: i16, b: i16) -> __m256i {
+        _mm256_setr_epi16(r, g, b, 0, r, g, b, 0, r, g, b, 0, r, g, b, 0)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn premul_16<const OVER_BLACK: bool>(px16: __m256i) -> __m256i {
+        if !OVER_BLACK {
+            return px16;
+        }
+        let a = _mm256_shufflehi_epi16::<0xFF>(_mm256_shufflelo_epi16::<0xFF>(px16));
+        let t = _mm256_add_epi16(_mm256_mullo_epi16(px16, a), _mm256_set1_epi16(128));
+        _mm256_srli_epi16::<8>(_mm256_add_epi16(t, _mm256_srli_epi16::<8>(t)))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn dot_10(lo: __m256i, hi: __m256i, k: __m256i, bias512: __m256i) -> __m256i {
+        let sum = _mm256_hadd_epi32(_mm256_madd_epi16(lo, k), _mm256_madd_epi16(hi, k));
+        _mm256_srai_epi32::<10>(_mm256_add_epi32(sum, bias512))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn eval_8<const OVER_BLACK: bool>(
+        px32: __m256i,
+        k_y: __m256i,
+        k_cb: __m256i,
+        k_cr: __m256i,
+        bias512: __m256i,
+    ) -> Eval8 {
+        let zero = _mm256_setzero_si256();
+        let lo = premul_16::<OVER_BLACK>(_mm256_unpacklo_epi8(px32, zero));
+        let hi = premul_16::<OVER_BLACK>(_mm256_unpackhi_epi8(px32, zero));
+        Eval8 { y: dot_10(lo, hi, k_y, bias512), cb: dot_10(lo, hi, k_cb, bias512), cr: dot_10(lo, hi, k_cr, bias512) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn pack_8_u8(v: __m256i) -> __m128i {
+        let v16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(v, v));
+        _mm_packus_epi16(_mm256_castsi256_si128(v16), _mm_setzero_si128())
+    }
 }
 
 #[inline(always)]
@@ -177,7 +443,7 @@ mod tests {
                     (x * 255 / (width - 1)) as u8,
                     (y * 255 / (height - 1)) as u8,
                     ((x + y) * 255 / (width + height - 2)) as u8,
-                    (255 - x * 10) as u8,
+                    (255usize.wrapping_sub(x * 10)) as u8,
                 ]
             })
             .collect()
@@ -296,12 +562,87 @@ mod tests {
 
     #[test]
     fn the_converter_refuses_odd_sizes_and_mismatched_buffers() {
-        let mut out = vec![0; 3 * 2 * 3 / 2];
-        assert!(nv12_from_premultiplied(&[0; 3 * 2 * 4], 3, 2, &mut out).is_err());
+        for (width, height) in [(3, 2), (2, 3), (3, 3), (17, 18), (18, 17)] {
+            let mut out = vec![0; width * height * 3 / 2];
+            assert_eq!(
+                nv12_from_premultiplied(&vec![0; width * height * 4], width, height, &mut out).unwrap_err().code(),
+                crate::code::INVALID_CONFIG
+            );
+            assert_eq!(
+                nv12_from_straight(&vec![0; width * height * 4], width, height, &mut out).unwrap_err().code(),
+                crate::code::INVALID_CONFIG
+            );
+        }
         let mut out = vec![0; 4 * 2 * 3 / 2];
         assert_eq!(
             nv12_from_premultiplied(&[0; 4 * 2 * 4 - 1], 4, 2, &mut out).unwrap_err().code(),
             crate::code::INVALID_FRAME
         );
+    }
+
+    #[test]
+    fn simd_matches_scalar_across_widths_heights_and_color_ramps() {
+        let mut ramp = Vec::with_capacity(256 * 4);
+        for v in 0..256u32 {
+            ramp.extend_from_slice(&[v as u8, (255 - v) as u8, v.wrapping_mul(73) as u8, v.wrapping_mul(137) as u8]);
+        }
+        let sizes = [(2, 2), (6, 4), (8, 2), (10, 4), (14, 6), (16, 2), (18, 10), (30, 6), (34, 8), (66, 12)];
+        let extremes = [0u8, 1, 2, 127, 128, 129, 254, 255];
+        for (i, &(width, height)) in sizes.iter().enumerate() {
+            let mut inputs = vec![lcg_bytes(width * height * 4, 100 + i as u32), gradient(width, height)];
+            let edge: Vec<u8> = (0..width * height * 4).map(|k| extremes[(k * 5 + i) % extremes.len()]).collect();
+            inputs.push(edge);
+            if width * height == 256 {
+                inputs.push(ramp.clone());
+            }
+            for data in &inputs {
+                let len = width * height * 3 / 2;
+                let (mut simd_pre, mut scalar_pre) = (vec![0; len], vec![0; len]);
+                nv12_from_premultiplied(data, width, height, &mut simd_pre).unwrap();
+                convert_scalar::<false>(data, width, height, &mut scalar_pre);
+                assert_eq!(simd_pre, scalar_pre, "premultiplied {width}x{height}");
+                assert_eq!(simd_pre, scalar_reference(data, width, height, false));
+
+                let (mut simd_str, mut scalar_str) = (vec![0; len], vec![0; len]);
+                nv12_from_straight(data, width, height, &mut simd_str).unwrap();
+                convert_scalar::<true>(data, width, height, &mut scalar_str);
+                assert_eq!(simd_str, scalar_str, "straight {width}x{height}");
+                assert_eq!(simd_str, scalar_reference(data, width, height, true));
+
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                {
+                    let (mut neon_pre, mut neon_str) = (vec![0; len], vec![0; len]);
+                    // SAFETY: guarded by `cfg(target_feature = "neon")`.
+                    unsafe {
+                        simd_neon::convert::<false>(data, width, height, &mut neon_pre);
+                        simd_neon::convert::<true>(data, width, height, &mut neon_str);
+                    }
+                    assert_eq!(neon_pre, scalar_pre);
+                    assert_eq!(neon_str, scalar_str);
+                }
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let (mut avx_pre, mut avx_str) = (vec![0; len], vec![0; len]);
+                    // SAFETY: guarded by `is_x86_feature_detected!("avx2")`.
+                    unsafe {
+                        simd_avx2::convert::<false>(data, width, height, &mut avx_pre);
+                        simd_avx2::convert::<true>(data, width, height, &mut avx_str);
+                    }
+                    assert_eq!(avx_pre, scalar_pre);
+                    assert_eq!(avx_str, scalar_str);
+                }
+            }
+        }
+        for (width, height) in [(32, 8), (64, 4)] {
+            let len = width * height * 3 / 2;
+            let (mut simd_pre, mut scalar_pre) = (vec![0; len], vec![0; len]);
+            let (mut simd_str, mut scalar_str) = (vec![0; len], vec![0; len]);
+            nv12_from_premultiplied(&ramp, width, height, &mut simd_pre).unwrap();
+            convert_scalar::<false>(&ramp, width, height, &mut scalar_pre);
+            nv12_from_straight(&ramp, width, height, &mut simd_str).unwrap();
+            convert_scalar::<true>(&ramp, width, height, &mut scalar_str);
+            assert_eq!(simd_pre, scalar_pre);
+            assert_eq!(simd_str, scalar_str);
+        }
     }
 }
