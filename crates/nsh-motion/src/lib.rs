@@ -24,6 +24,7 @@ mod report;
 pub mod review;
 mod runner;
 mod skill;
+mod three;
 mod video;
 mod voice;
 pub mod watch;

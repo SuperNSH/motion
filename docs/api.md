@@ -445,6 +445,10 @@ import "./fonts/Brand-Bold.ttf";
 <Text style={{ fontFamily: Brand, fontWeight: "700", fontSize: 48 }}>Brand</Text>;
 ```
 
+## 3D scenes
+
+`Scene3D`, `Mesh`, `Group3D`, `Light`, `Surface3D`, `Line3D`, `Text3D`, `projectToScreen`, `orbit`, `turntable` and `materials` draw a 3D scene per frame on the CPU, so a frame is the same bytes at any painter count on one machine (see the reference page for what differs across machines). Props are read when the scene paints, so an expression such as `frame()` animates. The exports, their props and the geometry arguments are in [three.md](../skills/nsh-motion/reference/three.md).
+
 ## Determinism
 
 - `Math.random` is replaced by a seeded xorshift32 before the bundle runs; `<Composition seed>`

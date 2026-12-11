@@ -1,0 +1,349 @@
+use std::collections::{HashMap, VecDeque};
+use std::io::Cursor;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use nsh_motion_3d::{Assets, ModelPart, Texture};
+use nsh_scene::{
+    DisplayItem, DisplayList,
+    display::{ImageItem, Pixels, Size},
+};
+
+use crate::{Error, assets::AssetResolver, render::resolve_media};
+
+pub(crate) const CARRIER: &str = "asset:/.nsh-motion-3d/";
+
+const MAX_DESCRIPTIONS: usize = 128;
+const MAX_DESCRIPTION_BYTES: usize = 64 << 20;
+const MAX_SCENE_BYTES: usize = 8 << 20;
+const MAX_RENDERED: usize = 8;
+
+pub(crate) struct ThreeScenes {
+    assets: Arc<AssetResolver>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    descriptions: HashMap<String, Arc<str>>,
+    description_order: VecDeque<String>,
+    description_bytes: usize,
+    rendered: VecDeque<(String, Arc<Pixels>)>,
+    models: HashMap<String, Arc<Vec<ModelPart>>>,
+    textures: HashMap<String, Arc<Texture>>,
+}
+
+impl ThreeScenes {
+    pub(crate) fn new(assets: Arc<AssetResolver>) -> Self {
+        Self { assets, state: Mutex::new(State::default()) }
+    }
+
+    pub(crate) fn store(&self, scene: &str) -> Result<String, Error> {
+        if scene.len() > MAX_SCENE_BYTES {
+            return Err(Error::invalid(format!(
+                "Scene3D: a scene of {} bytes is over the {MAX_SCENE_BYTES} limit: lower the Surface3D steps",
+                scene.len()
+            )));
+        }
+        let hash = blake3::hash(scene.as_bytes()).to_hex().to_string();
+        let mut state = self.lock();
+        if state.descriptions.contains_key(&hash) {
+            touch(&mut state.description_order, &hash);
+        } else {
+            state.add_description(hash.clone(), scene);
+        }
+        Ok(hash)
+    }
+
+    pub(crate) fn resolve(&self, list: &mut DisplayList) -> Result<(), Error> {
+        let pixel_ratio = list.pixel_ratio();
+        let mut failure = None;
+        list.visit_mut(&mut |item| {
+            if let DisplayItem::Image(image) = item
+                && failure.is_none()
+                && image.key.starts_with(CARRIER)
+                && let Err(error) = self.resolve_image(image, pixel_ratio)
+            {
+                failure = Some(error);
+            }
+        });
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn resolve_image(&self, image: &mut ImageItem, pixel_ratio: f32) -> Result<(), Error> {
+        if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
+            if let Some(hash) = picture_hash(&image.key) {
+                touch(&mut self.lock().description_order, hash);
+            }
+            image.key = Arc::from("nsh-motion-3d:unseen");
+            image.pixels =
+                Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]), premultiplied: false }));
+            return Ok(());
+        }
+        let rest = image.key.strip_prefix(CARRIER).unwrap_or_default().to_owned();
+        let (hash, size) =
+            rest.split_once('/').ok_or_else(|| Error::invalid("a 3D picture has no scene hash and size"))?;
+        let (width, height) = parse_size(size)?;
+        let (width, height) = (device_pixels(width, pixel_ratio), device_pixels(height, pixel_ratio));
+        let pixels = self.picture(hash, width, height)?;
+        image.key = Arc::from(format!("nsh-motion-3d:{hash}@{width}x{height}"));
+        image.natural_size = Some(Size::new(width as f32, height as f32));
+        image.pixels = Some(pixels);
+        Ok(())
+    }
+
+    fn picture(&self, hash: &str, width: u32, height: u32) -> Result<Arc<Pixels>, Error> {
+        let key = format!("{hash}@{width}x{height}");
+        let mut guard = self.lock();
+        let state = &mut *guard;
+        touch(&mut state.description_order, hash);
+        if let Some(index) = state.rendered.iter().position(|(name, _)| *name == key)
+            && let Some(entry) = state.rendered.remove(index)
+        {
+            let pixels = entry.1.clone();
+            state.rendered.push_back(entry);
+            return Ok(pixels);
+        }
+        let description = state
+            .descriptions
+            .get(hash)
+            .cloned()
+            .ok_or_else(|| Error::invalid("a 3D picture names a scene that was not stored"))?;
+        let mut loader = Loader { assets: &self.assets, models: &mut state.models, textures: &mut state.textures };
+        let scene =
+            nsh_motion_3d::parse_scene(&description, &mut loader).map_err(|error| Error::invalid(error.message()))?;
+        let image = nsh_motion_3d::render(&scene, width, height, 0).map_err(|error| Error::invalid(error.message()))?;
+        let pixels = Arc::new(Pixels { width, height, rgba: Arc::new(image.rgba), premultiplied: false });
+        state.rendered.push_back((key, pixels.clone()));
+        while state.rendered.len() > MAX_RENDERED {
+            state.rendered.pop_front();
+        }
+        Ok(pixels)
+    }
+}
+
+impl State {
+    fn add_description(&mut self, hash: String, scene: &str) {
+        self.description_bytes += scene.len();
+        self.descriptions.insert(hash.clone(), Arc::from(scene));
+        self.description_order.push_back(hash);
+        while self.description_order.len() > MAX_DESCRIPTIONS || self.description_bytes > MAX_DESCRIPTION_BYTES {
+            let Some(old) = self.description_order.pop_front() else {
+                break;
+            };
+            if let Some(text) = self.descriptions.remove(&old) {
+                self.description_bytes -= text.len();
+            }
+        }
+    }
+}
+
+fn picture_hash(key: &str) -> Option<&str> {
+    key.strip_prefix(CARRIER)?.split_once('/').map(|(hash, _)| hash)
+}
+
+fn device_pixels(side: u32, pixel_ratio: f32) -> u32 {
+    (side as f32 * pixel_ratio).round().max(1.0) as u32
+}
+
+fn touch(order: &mut VecDeque<String>, hash: &str) {
+    if let Some(index) = order.iter().position(|held| held == hash)
+        && let Some(entry) = order.remove(index)
+    {
+        order.push_back(entry);
+    }
+}
+
+fn parse_size(size: &str) -> Result<(u32, u32), Error> {
+    let (width, height) = size
+        .split_once('x')
+        .and_then(|(width, height)| Some((width.parse::<u32>().ok()?, height.parse::<u32>().ok()?)))
+        .ok_or_else(|| Error::invalid("a 3D picture size must be WIDTHxHEIGHT"))?;
+    if width == 0 || height == 0 {
+        return Err(Error::invalid("a 3D picture needs a width and height above 0"));
+    }
+    Ok((width, height))
+}
+
+struct Loader<'a> {
+    assets: &'a AssetResolver,
+    models: &'a mut HashMap<String, Arc<Vec<ModelPart>>>,
+    textures: &'a mut HashMap<String, Arc<Texture>>,
+}
+
+fn read(assets: &AssetResolver, src: &str) -> nsh_motion_3d::Result<Vec<u8>> {
+    let path = resolve_media(src, assets, "3D asset").map_err(|error| nsh_motion_3d::Error::new(error.to_string()))?;
+    std::fs::read(&path).map_err(|error| nsh_motion_3d::Error::new(format!("reading {}: {error}", path.display())))
+}
+
+impl Assets for Loader<'_> {
+    fn model(&mut self, src: &str) -> nsh_motion_3d::Result<Arc<Vec<ModelPart>>> {
+        if let Some(parts) = self.models.get(src) {
+            return Ok(parts.clone());
+        }
+        let parts = Arc::new(nsh_motion_3d::load_gltf(&read(self.assets, src)?)?);
+        self.models.insert(src.to_owned(), parts.clone());
+        Ok(parts)
+    }
+
+    fn texture(&mut self, src: &str) -> nsh_motion_3d::Result<Arc<Texture>> {
+        if let Some(texture) = self.textures.get(src) {
+            return Ok(texture.clone());
+        }
+        let texture = Arc::new(decode_png(&read(self.assets, src)?)?);
+        self.textures.insert(src.to_owned(), texture.clone());
+        Ok(texture)
+    }
+}
+
+fn decode_png(bytes: &[u8]) -> nsh_motion_3d::Result<Texture> {
+    let png_error =
+        |error: png::DecodingError| nsh_motion_3d::Error::new(format!("a texture is not a readable PNG: {error}"));
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(png_error)?;
+    let size = reader.output_buffer_size().ok_or_else(|| nsh_motion_3d::Error::new("a texture PNG has no size"))?;
+    let mut buffer = vec![0; size];
+    let info = reader.next_frame(&mut buffer).map_err(png_error)?;
+    let pixels = &buffer[..info.buffer_size()];
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => pixels.to_vec(),
+        png::ColorType::Rgb => pixels.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::Grayscale => pixels.iter().flat_map(|&gray| [gray, gray, gray, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => pixels.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::Indexed => return Err(nsh_motion_3d::Error::new("a texture PNG kept its palette")),
+    };
+    Texture::from_srgb_rgba8(info.width, info.height, &rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use nsh_scene::{
+        DisplayItem, DisplayList,
+        display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba, Size},
+    };
+
+    use super::{CARRIER, MAX_DESCRIPTION_BYTES, MAX_DESCRIPTIONS, MAX_SCENE_BYTES, ThreeScenes};
+    use crate::assets::AssetResolver;
+
+    const EMPTY_SCENE: &str = r#"{"camera":{"position":[0,0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"none","objects":[]}"#;
+
+    fn scenes() -> (tempfile::TempDir, ThreeScenes) {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let assets = AssetResolver::new(dir.path(), &[]).expect("a resolver");
+        (dir, ThreeScenes::new(Arc::new(assets)))
+    }
+
+    fn stored(scenes: &ThreeScenes, scene: &str) -> String {
+        scenes.store(scene).expect("the scene is stored")
+    }
+
+    fn carrier(hash: &str, width: u32, height: u32, visible: bool) -> DisplayItem {
+        DisplayItem::Image(ImageItem {
+            rect: Rect::new(0.0, 0.0, if visible { 64.0 } else { 0.0 }, 48.0),
+            radii: Radii::default(),
+            key: Arc::from(format!("{CARRIER}{hash}/{width}x{height}")),
+            data: None,
+            fit: ImageFit::Contain,
+            natural_size: None,
+            position_x: AxisPosition::CENTER,
+            position_y: AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+            pixels: None,
+        })
+    }
+
+    #[test]
+    fn equal_scenes_share_a_hash_and_the_store_is_bounded() {
+        let (_dir, scenes) = scenes();
+        let first = stored(&scenes, EMPTY_SCENE);
+        assert_eq!(first, stored(&scenes, EMPTY_SCENE));
+        assert_ne!(first, stored(&scenes, r#"{"other":true}"#));
+        for index in 0..MAX_DESCRIPTIONS * 2 {
+            stored(&scenes, &format!(r#"{{"n":{index}}}"#));
+        }
+        let state = scenes.lock();
+        assert!(state.descriptions.len() <= MAX_DESCRIPTIONS, "{} descriptions held", state.descriptions.len());
+        assert!(!state.descriptions.contains_key(&first), "the oldest description is dropped");
+    }
+
+    #[test]
+    fn the_store_is_bounded_by_bytes_and_refuses_a_scene_over_its_limit() {
+        let (_dir, scenes) = scenes();
+        let padding = "x".repeat(MAX_SCENE_BYTES / 2);
+        for index in 0..24 {
+            stored(&scenes, &format!(r#"{{"n":{index},"pad":"{padding}"}}"#));
+        }
+        let state = scenes.lock();
+        assert!(state.description_bytes <= MAX_DESCRIPTION_BYTES, "{} bytes held", state.description_bytes);
+        assert!(state.descriptions.len() < 24, "the byte bound drops the oldest scenes");
+        drop(state);
+        let too_big = format!(r#"{{"pad":"{}"}}"#, "x".repeat(MAX_SCENE_BYTES));
+        assert!(scenes.store(&too_big).is_err(), "a scene over the per-scene limit is refused");
+    }
+
+    #[test]
+    fn a_held_scene_is_rendered_once() {
+        let (_dir, scenes) = scenes();
+        let hash = stored(&scenes, EMPTY_SCENE);
+        let first = scenes.picture(&hash, 16, 12).expect("the scene renders");
+        let second = scenes.picture(&hash, 16, 12).expect("the scene renders again");
+        assert!(Arc::ptr_eq(&first, &second), "the same picture is reused, not rendered again");
+        assert_eq!((first.width, first.height), (16, 12));
+    }
+
+    #[test]
+    fn a_held_scene_outlives_more_scenes_than_the_store_keeps() {
+        let (_dir, scenes) = scenes();
+        let hash = stored(&scenes, EMPTY_SCENE);
+        let held = scenes.picture(&hash, 16, 12).expect("the scene renders");
+        for index in 0..MAX_DESCRIPTIONS * 2 {
+            stored(&scenes, &format!(r#"{{"n":{index}}}"#));
+            let again = scenes.picture(&hash, 16, 12).expect("the held scene is still stored");
+            assert!(Arc::ptr_eq(&held, &again), "the held picture is reused after {index} other scenes");
+        }
+    }
+
+    #[test]
+    fn a_hidden_scene_keeps_its_description_while_it_is_in_the_list() {
+        let (_dir, scenes) = scenes();
+        let hash = stored(&scenes, EMPTY_SCENE);
+        for index in 0..MAX_DESCRIPTIONS * 2 {
+            stored(&scenes, &format!(r#"{{"n":{index}}}"#));
+            let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+            list.push(carrier(&hash, 16, 12, false));
+            scenes.resolve(&mut list).expect("a hidden scene resolves");
+        }
+        assert!(scenes.picture(&hash, 16, 12).is_ok(), "the hidden scene is still stored");
+    }
+
+    #[test]
+    fn a_picture_is_drawn_at_the_device_pixels_of_its_box() {
+        let (_dir, scenes) = scenes();
+        let hash = stored(&scenes, EMPTY_SCENE);
+        let mut list = DisplayList::new(Size::new(64.0, 48.0), 2.0, Rgba::BLACK);
+        list.push(carrier(&hash, 64, 48, true));
+        scenes.resolve(&mut list).expect("the scene resolves");
+        let DisplayItem::Image(image) = &list.items()[0] else {
+            panic!("an image");
+        };
+        let pixels = image.pixels.as_ref().expect("a picture");
+        assert_eq!((pixels.width, pixels.height), (128, 96));
+    }
+
+    #[test]
+    fn a_picture_of_an_unstored_scene_is_an_error() {
+        let (_dir, scenes) = scenes();
+        assert!(scenes.picture("0000", 16, 12).is_err());
+    }
+}
