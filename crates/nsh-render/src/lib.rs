@@ -14,4 +14,6 @@ pub use fonts::{DEFAULT_FONT_FAMILY, FontRegistry};
 pub use gpu::{Gpu, NO_ADAPTER, Picture};
 pub use gpu_view::{GpuViews, ViewsDevice};
 pub use painter::Painter;
-pub use text::{SkiaPrepared, SkiaTextEngine, SkiaTextLayout};
+pub use text::{
+    ShapedBox, ShapedLine, ShapedText, SkiaPrepared, SkiaTextEngine, SkiaTextLayout, TextShape, TextShaper,
+};

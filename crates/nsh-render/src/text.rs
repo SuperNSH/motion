@@ -22,9 +22,9 @@ use skia_safe::{
     font_arguments::{VariationPosition, variation_position},
     font_style::{Slant, Weight, Width},
     textlayout::{
-        Paragraph, ParagraphBuilder, ParagraphStyle, PlaceholderAlignment, PlaceholderStyle, StrutStyle,
-        TextAlign as SkTextAlign, TextBaseline, TextDecoration as SkTextDecoration, TextDecorationStyle, TextDirection,
-        TextShadow as SkTextShadow, TextStyle,
+        Paragraph, ParagraphBuilder, ParagraphStyle, PlaceholderAlignment, PlaceholderStyle, RectHeightStyle,
+        RectWidthStyle, StrutStyle, TextAlign as SkTextAlign, TextBaseline, TextDecoration as SkTextDecoration,
+        TextDecorationStyle, TextDirection, TextShadow as SkTextShadow, TextStyle,
     },
 };
 
@@ -810,6 +810,158 @@ fn byte_at(text: &str, offset: u32) -> usize {
     text.len()
 }
 
+#[derive(Clone, Debug)]
+pub struct TextShape {
+    pub text: String,
+    pub family: Option<String>,
+    pub font_size: f32,
+    pub font_weight: u16,
+    pub italic: bool,
+    pub letter_spacing: f32,
+    pub line_height: f32,
+    pub align: TextAlign,
+    pub max_width: Option<f32>,
+    pub max_lines: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapedLine {
+    pub text: String,
+    pub start: u32,
+    pub end: u32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapedBox {
+    pub range: usize,
+    pub text: String,
+    pub line: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShapedText {
+    pub width: f32,
+    pub height: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub lines: Vec<ShapedLine>,
+    pub boxes: Vec<ShapedBox>,
+}
+
+pub struct TextShaper<'a> {
+    registry: &'a FontRegistry,
+    fonts: FontSet,
+}
+
+impl<'a> TextShaper<'a> {
+    pub fn new(registry: &'a FontRegistry) -> Self {
+        Self { registry, fonts: FontSet::new(registry.system_fonts()) }
+    }
+}
+
+impl TextShaper<'_> {
+    pub fn shape(&mut self, shape: &TextShape, ranges: &[(u32, u32)]) -> ShapedText {
+        self.fonts.sync(self.registry, self.registry.version());
+        let spec = shape.spec();
+        let wrap = shape.max_width.map_or(NATURAL_WIDTH, |width| width.max(1.0));
+        let mut paragraph = build_paragraph(&self.fonts, &spec);
+        paragraph.layout(wrap);
+        let width =
+            if spec.no_wrap { paragraph.max_intrinsic_width() } else { paragraph.max_intrinsic_width().min(wrap) };
+        if !matches!(spec.align, TextAlign::Left) {
+            let aligned = ParagraphSpec { no_wrap: false, ..spec.clone() };
+            paragraph = build_paragraph(&self.fonts, &aligned);
+            paragraph.layout(width.max(1.0));
+        }
+        let height = paragraph.height();
+        let ascent = paragraph.alphabetic_baseline();
+        let lines: Vec<ShapedLine> = collect_lines(&spec.text, &paragraph)
+            .into_iter()
+            .map(|line| ShapedLine {
+                text: line.text,
+                start: line.start,
+                end: line.end,
+                x: line.x.0,
+                y: line.y.0,
+                width: line.width.0,
+                height: line.height.0,
+            })
+            .collect();
+        let mut boxes = Vec::new();
+        for (range, &(start, end)) in ranges.iter().enumerate() {
+            for (line_index, line) in lines.iter().enumerate() {
+                let from = start.max(line.start);
+                let to = end.min(line.end);
+                if from >= to {
+                    continue;
+                }
+                let text = utf16_slice(&spec.text, from, to).to_owned();
+                let rects = paragraph.get_rects_for_range(
+                    from as usize..to as usize,
+                    RectHeightStyle::Max,
+                    RectWidthStyle::Tight,
+                );
+                for text_box in rects {
+                    boxes.push(ShapedBox {
+                        range,
+                        text: text.clone(),
+                        line: line_index,
+                        x: text_box.rect.left,
+                        y: text_box.rect.top,
+                        width: text_box.rect.width(),
+                        height: text_box.rect.height(),
+                    });
+                }
+            }
+        }
+        ShapedText { width, height, ascent, descent: height - ascent, lines, boxes }
+    }
+}
+
+impl TextShape {
+    fn spec(&self) -> ParagraphSpec {
+        let style = RunStyle {
+            color: 0xffff_ffff,
+            font_size: self.font_size,
+            font_weight: self.font_weight,
+            family: self.family.as_deref().map(Arc::<str>::from),
+            italic: self.italic,
+            letter_spacing: self.letter_spacing,
+            line_height: self.line_height,
+            line_height_multiple: 0.0,
+            underline: false,
+            line_through: false,
+            decoration_color: None,
+            decoration_style: DecorationStyle::Solid,
+            decoration_thickness: None,
+            features: Vec::new(),
+            background: None,
+        };
+        ParagraphSpec {
+            text: self.text.clone(),
+            runs: vec![TextRun { start: 0, end: utf16_len(&self.text), style }],
+            align: self.align,
+            max_lines: self.max_lines,
+            ellipsize: EllipsizeMode::Clip,
+            no_wrap: self.max_width.is_none(),
+            rtl: false,
+            locale: None,
+            shadow: None,
+            strut: None,
+            stroke: None,
+            placeholders: Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,6 +1018,69 @@ mod tests {
         assert_eq!(utf16_slice(text, 1, 3), "\u{1F600}");
         assert_eq!(utf16_slice(text, 3, 4), "b");
         assert_eq!(utf16_slice(text, 3, 99), "b");
+    }
+
+    fn shape(text: &str, size: f32, max_width: Option<f32>) -> TextShape {
+        TextShape {
+            text: text.to_owned(),
+            family: None,
+            font_size: size,
+            font_weight: 400,
+            italic: false,
+            letter_spacing: 0.0,
+            line_height: 0.0,
+            align: TextAlign::Left,
+            max_width,
+            max_lines: 0,
+        }
+    }
+
+    #[test]
+    fn shaped_width_is_the_width_the_engine_that_paints_measures() {
+        let registry = FontRegistry::new(false);
+        let text = "中文 text";
+        let shaped = TextShaper::new(&registry).shape(&shape(text, 20.0, None), &[]);
+        let engine = SkiaTextEngine::new();
+        let measured = engine.measure(&engine.prepare(&plain_text(text)), None).width.0;
+        assert!((shaped.width - measured).abs() < 0.01, "shaped {} measured {measured}", shaped.width);
+    }
+
+    #[test]
+    fn a_centred_paragraph_lays_each_line_out_inside_its_measured_width() {
+        let registry = FontRegistry::new(false);
+        let text = "ab\nabcd";
+        let centred = TextShape { align: TextAlign::Center, ..shape(text, 20.0, None) };
+        let shaped = TextShaper::new(&registry).shape(&centred, &[(0, utf16_len(text))]);
+        assert_eq!(shaped.lines.len(), 2, "{:?}", shaped.lines);
+        assert!(shaped.lines[0].x > 0.0, "the short line is centred: {:?}", shaped.lines[0]);
+        assert!(shaped.lines[1].x.abs() < 0.5, "the widest line starts at the edge: {:?}", shaped.lines[1]);
+        assert!(shaped.boxes[0].x > 0.0, "its unit sits where its line does: {:?}", shaped.boxes[0]);
+    }
+
+    #[test]
+    fn a_centred_line_is_centred_on_the_measured_width_not_the_wrap_width() {
+        let registry = FontRegistry::new(false);
+        let text = "Hi";
+        let centred = TextShape { align: TextAlign::Center, ..shape(text, 20.0, Some(1200.0)) };
+        let shaped = TextShaper::new(&registry).shape(&centred, &[(0, utf16_len(text))]);
+        assert!(shaped.width < 1200.0, "the text is measured at its own width: {}", shaped.width);
+        let only = &shaped.boxes[0];
+        assert!(only.x.abs() < 0.5, "the box starts at the measured edge: {only:?}");
+        assert!((only.x + only.width - shaped.width).abs() < 0.5, "{only:?} in {}", shaped.width);
+    }
+
+    #[test]
+    fn a_range_gets_one_box_per_line_it_crosses() {
+        let registry = FontRegistry::new(false);
+        let text = "alpha beta gamma delta";
+        let range = (0, utf16_len(text));
+        let shaped = TextShaper::new(&registry).shape(&shape(text, 20.0, Some(80.0)), &[range]);
+        assert!(shaped.lines.len() >= 2, "{:?}", shaped.lines);
+        assert_eq!(shaped.boxes.len(), shaped.lines.len(), "{:?}", shaped.boxes);
+        for (index, line) in shaped.lines.iter().enumerate() {
+            assert_eq!(shaped.boxes[index].line, index);
+            assert!((shaped.boxes[index].y - line.y).abs() < 0.5, "box {:?} line {:?}", shaped.boxes[index], line);
+        }
     }
 
     fn plain_text(content: &str) -> AttributedText {

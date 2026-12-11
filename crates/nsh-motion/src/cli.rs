@@ -822,6 +822,7 @@ fn run_dev(args: DevArgs, extensions: &Extensions) -> Result<(), Error> {
     let bundle = compile_with(&args.entry, &options)?;
     let viewport = Size::new(Points(1920.0), Points(1080.0));
     let mut driver = Driver::start(&bundle, viewport, 1.0, ApproxTextEngine)?;
+    driver.set_fonts(std::sync::Arc::new(nsh_render::FontRegistry::new(false)));
     let list = driver.compositions();
     let meta = driver.select(args.select.as_deref())?;
     let mut frames = Vec::new();
