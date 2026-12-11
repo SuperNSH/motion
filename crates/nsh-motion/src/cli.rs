@@ -17,12 +17,12 @@ use crate::{
     compositions_with,
     exact::{ExactOptions, Server},
     init::{Aspect, Template, scaffold_with},
-    render, render_audio, render_frames, render_still, runner, scale_to, skill,
+    render, render_audio, render_frames, render_still, review, runner, scale_to, skill,
     watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsh_media::{Backend, Codec, Container, Hardware, PixelFormat, Preset, Tune, probe, resolve_hardware};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The exit status of an interrupted command: the shell convention for SIGINT.
 pub(crate) const INTERRUPTED: u8 = 130;
@@ -76,6 +76,16 @@ enum Cmd {
     Still(StillArgs),
     /// Render a frame range to image files, each named by its composition frame (`frame-00000.png`).
     Frames(FramesArgs),
+    /// Write a contact sheet of a composition's frames, each labelled with its frame number and time.
+    Strip(StripArgs),
+    /// Render at reduced scale and report what looks wrong: clipped or tiny text, low contrast, blank or frozen
+    /// spans, pops, a black first frame, missing glyphs and audio that ends off the video. Exits 1 on an error.
+    Check(CheckArgs),
+    /// Compare two videos, or two directories of PNG frames, frame by frame. Exits 1 when a frame falls below the
+    /// threshold or a frame number is in only one of the two.
+    Diff(DiffArgs),
+    /// Render a composition at several painter counts and print how long each run takes.
+    Bench(BenchArgs),
     /// List the compositions an entry registers.
     Compositions {
         /// The TSX entry, or an app directory with nsh.json.
@@ -189,6 +199,83 @@ struct RenderArgs {
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
+}
+
+#[derive(Args)]
+struct StripArgs {
+    /// The TSX entry: a file, or an app directory whose nsh.json names one.
+    entry: PathBuf,
+    /// The contact sheet to write, as a .png.
+    #[arg(short = 'o', long = "out")]
+    output: PathBuf,
+    /// One thumbnail every interval: 1s, 500ms or 2.5s (a bare number is seconds). Conflicts with --count.
+    #[arg(long, value_parser = parse_interval, conflicts_with = "count")]
+    every: Option<f64>,
+    /// How many thumbnails, the first and the last frame included and the rest spread evenly: 1 to 256. Default 12.
+    #[arg(long)]
+    count: Option<u32>,
+    /// Thumbnails per row: 1 to 16.
+    #[arg(long, default_value_t = 4)]
+    cols: u32,
+    /// Device pixels per point of each thumbnail; 0.25 keeps the sheet small.
+    #[arg(long, default_value_t = review::DEFAULT_SCALE)]
+    scale: f32,
+    /// The composition id; defaults to the first registered one.
+    #[arg(long)]
+    composition: Option<String>,
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
+    #[arg(long)]
+    props: Option<String>,
+}
+
+#[derive(Args)]
+struct CheckArgs {
+    /// The TSX entry: a file, or an app directory whose nsh.json names one.
+    entry: PathBuf,
+    /// Print one JSON object instead of one line per finding.
+    #[arg(long)]
+    json: bool,
+    /// Device pixels per point of the frames it inspects; 0.25 keeps a check fast.
+    #[arg(long, default_value_t = review::DEFAULT_SCALE)]
+    scale: f32,
+    /// The composition id; defaults to the first registered one.
+    #[arg(long)]
+    composition: Option<String>,
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
+    #[arg(long)]
+    props: Option<String>,
+}
+
+#[derive(Args)]
+struct DiffArgs {
+    /// A video file, or a directory of PNG frames named by frame number, such as frame-00030.png.
+    a: PathBuf,
+    /// The other video file, or a directory of PNG frames of the same size, paired with A by frame number.
+    b: PathBuf,
+    /// The similarity each frame must reach, from 0 to 1.
+    #[arg(long, default_value_t = review::DEFAULT_THRESHOLD)]
+    threshold: f64,
+    /// Where the worst frame is written, when a frame differs: the two frames side by side, then their difference.
+    #[arg(short = 'o', long = "out", default_value = "diff.png")]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+struct BenchArgs {
+    /// The TSX entry: a file, or an app directory whose nsh.json names one.
+    entry: PathBuf,
+    /// Painter counts to time, comma separated: 1,2,4,8 by default.
+    #[arg(long, value_delimiter = ',')]
+    concurrency: Option<Vec<usize>>,
+    /// Device pixels per point; 1 renders the composition at its own size.
+    #[arg(long, default_value_t = 1.0)]
+    scale: f32,
+    /// The composition id; defaults to the first registered one.
+    #[arg(long)]
+    composition: Option<String>,
+    /// A JSON object, or @file.json, merged over the composition's defaultProps.
+    #[arg(long)]
+    props: Option<String>,
 }
 
 #[derive(Args)]
@@ -614,7 +701,7 @@ pub fn run(extensions: Extensions) -> ExitCode {
         command => dispatch(command, &cancel, &extensions),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => status,
         Err(error) => failed(error),
     }
 }
@@ -625,10 +712,13 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Render(args) => Some(&args.entry),
         Cmd::Still(args) => Some(&args.entry),
         Cmd::Frames(args) => Some(&args.entry),
+        Cmd::Strip(args) => Some(&args.entry),
+        Cmd::Check(args) => Some(&args.entry),
+        Cmd::Bench(args) => Some(&args.entry),
         Cmd::Compositions { entry } => Some(entry),
         Cmd::Dev(args) => Some(&args.entry),
         Cmd::Preview(args) => Some(&args.entry),
-        Cmd::Init { .. } | Cmd::Inspect { .. } | Cmd::Skill(_) => None,
+        Cmd::Init { .. } | Cmd::Inspect { .. } | Cmd::Diff(_) | Cmd::Skill(_) => None,
     }
 }
 
@@ -664,23 +754,27 @@ fn install_interrupt(cancel: Cancel) -> Result<(), Error> {
     .map_err(|error| Error::io("installing the Ctrl-C handler", std::io::Error::other(error.to_string())))
 }
 
-fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<ExitCode, Error> {
     match command {
         Cmd::Init { dir, force, template, format } => {
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
             let scaffolded = scaffold_with(&dir, force, template.into(), format.into())?;
             out!("scaffolded {} in {}", names(&scaffolded.files), dir.display());
             out!("next: nsh-motion render video.tsx -o out.mp4");
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
-        Cmd::Render(args) => run_render(args, cancel, extensions),
-        Cmd::Still(args) => run_still(args, cancel, extensions),
-        Cmd::Frames(args) => run_frames(args, cancel, extensions),
-        Cmd::Compositions { entry } => run_compositions(&entry, extensions),
-        Cmd::Inspect { video } => run_inspect(&video),
-        Cmd::Preview(args) => run_preview(args, cancel, extensions),
-        Cmd::Dev(args) => run_dev(args, extensions),
-        Cmd::Skill(args) => run_skill(args),
+        Cmd::Render(args) => run_render(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Still(args) => run_still(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Frames(args) => run_frames(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Strip(args) => run_strip(args, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Check(args) => run_check(args, extensions),
+        Cmd::Diff(args) => run_diff(args),
+        Cmd::Bench(args) => run_bench(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Compositions { entry } => run_compositions(&entry, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Inspect { video } => run_inspect(&video).map(|()| ExitCode::SUCCESS),
+        Cmd::Preview(args) => run_preview(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Dev(args) => run_dev(args, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Skill(args) => run_skill(args).map(|()| ExitCode::SUCCESS),
     }
 }
 
@@ -830,6 +924,145 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
         FormatArg::Webp => "WebP",
     };
     out!("{} - {} {kind} frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
+    Ok(())
+}
+
+fn review_source(
+    entry: PathBuf,
+    composition: Option<String>,
+    props: Option<&str>,
+    scale: f32,
+    extensions: &Extensions,
+) -> Result<review::Source, Error> {
+    Ok(review::Source { entry, composition, props: parse_props(props)?, scale, extensions: extensions.clone() })
+}
+
+fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
+    let sampling = match (args.every, args.count) {
+        (Some(seconds), _) => review::Sampling::Every(seconds),
+        (None, count) => review::Sampling::Count(count.unwrap_or(review::DEFAULT_STRIP_COUNT)),
+    };
+    let job = review::StripJob {
+        source: review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?,
+        output: args.output,
+        sampling,
+        columns: args.cols,
+    };
+    let summary = review::strip(&job)?;
+    let frames: Vec<String> = summary.frames.iter().map(u32::to_string).collect();
+    out!("{} - {} thumbnails, {}x{}", summary.output.display(), summary.frames.len(), summary.width, summary.height);
+    out!("frames {}", frames.join(", "));
+    Ok(())
+}
+
+fn run_check(args: CheckArgs, extensions: &Extensions) -> Result<ExitCode, Error> {
+    let source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?;
+    let report = review::check(&source)?;
+    if args.json {
+        out!("{}", check_json(&report));
+    } else {
+        print_check(&report);
+    }
+    Ok(if report.errors() == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+fn print_check(report: &review::CheckReport) {
+    out!(
+        "{}: {}x{}, {} frames at {} fps",
+        report.composition,
+        report.width,
+        report.height,
+        report.frames,
+        format_fps(report.fps)
+    );
+    for finding in &report.findings {
+        let when = finding.frames.map_or_else(String::new, |range| frame_span(range.start, range.end));
+        let node = finding.node.as_ref().map_or_else(String::new, |name| format!("{name:?}: "));
+        out!("  {:<7} {:<11} {:<13} {node}{}", finding.severity.as_str(), finding.code, when, finding.message);
+    }
+    out!("{} errors, {} warnings", report.errors(), report.warnings());
+}
+
+fn frame_span(start: u32, end: u32) -> String {
+    if start == end { format!("frame {start}") } else { format!("frames {start}-{end}") }
+}
+
+fn check_json(report: &review::CheckReport) -> Value {
+    let findings: Vec<Value> = report
+        .findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "code": finding.code,
+                "severity": finding.severity.as_str(),
+                "frames": finding.frames.map(|range| json!({ "start": range.start, "end": range.end })),
+                "node": finding.node,
+                "message": finding.message,
+            })
+        })
+        .collect();
+    json!({
+        "composition": report.composition,
+        "width": report.width,
+        "height": report.height,
+        "frames": report.frames,
+        "fps": report.fps,
+        "errors": report.errors(),
+        "warnings": report.warnings(),
+        "findings": findings,
+    })
+}
+
+fn run_diff(args: DiffArgs) -> Result<ExitCode, Error> {
+    let job = review::DiffJob { a: args.a, b: args.b, threshold: args.threshold, output: args.output };
+    let report = review::diff(&job)?;
+    out!(
+        "{} vs {}: {} frames compared, {} below {:.2}",
+        job.a.display(),
+        job.b.display(),
+        report.similarities.len(),
+        report.below_threshold,
+        job.threshold
+    );
+    if report.unmatched > 0 {
+        say!(
+            "note: {} and {} hold {} and {} frames; {} frame numbers are in only one of them",
+            job.a.display(),
+            job.b.display(),
+            report.frames_a,
+            report.frames_b,
+            report.unmatched
+        );
+    }
+    if let Some((index, similarity)) = report.worst {
+        out!("worst frame {index}: similarity {similarity:.4}");
+    }
+    if let Some(image) = &report.image {
+        out!("image: {}", image.display());
+    }
+    Ok(if report.passed() { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+const BENCH_PAINTERS: [usize; 4] = [1, 2, 4, 8];
+
+fn run_bench(args: BenchArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    let levels = args.concurrency.unwrap_or_else(|| BENCH_PAINTERS.to_vec());
+    let source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?;
+    let rows = review::bench(&source, &levels, cancel)?;
+    if let Some(first) = rows.first() {
+        out!("{} frames per run", first.frames);
+    }
+    out!("{:>9}  {:>9}  {:>9}  {:>8}  {:>6}", "painters", "time", "fps", "painted", "held");
+    for row in &rows {
+        out!(
+            "{:>9}  {:>8.2}s  {:>9.1}  {:>8}  {:>6}",
+            row.concurrency,
+            row.elapsed.as_secs_f64(),
+            row.fps,
+            row.painted,
+            row.deduped
+        );
+    }
     Ok(())
 }
 
@@ -1158,6 +1391,19 @@ fn parse_timeout(text: &str) -> Result<Duration, String> {
     }
 }
 
+fn parse_interval(text: &str) -> Result<f64, String> {
+    let (number, seconds_per_unit) = match text.strip_suffix("ms") {
+        Some(number) => (number, 0.001),
+        None => (text.strip_suffix('s').unwrap_or(text), 1.0),
+    };
+    number
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| value * seconds_per_unit)
+        .ok_or_else(|| format!("expected a positive time such as 1s, 500ms or 2.5s, got {text:?}"))
+}
+
 fn parse_bitrate(text: &str) -> Result<u64, Error> {
     let text = text.trim();
     let (number, scale) = match text.strip_suffix(['M', 'm']) {
@@ -1328,6 +1574,16 @@ fn open(path: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interval_is_a_positive_time_in_seconds() {
+        assert_eq!(parse_interval("1s"), Ok(1.0));
+        assert_eq!(parse_interval("500ms"), Ok(0.5));
+        assert_eq!(parse_interval("2.5"), Ok(2.5));
+        assert!(parse_interval("0s").is_err());
+        assert!(parse_interval("-1s").is_err());
+        assert!(parse_interval("soon").is_err());
+    }
 
     fn entry(path: &str, size: u64) -> Entry {
         (PathBuf::from(path), None, size)
