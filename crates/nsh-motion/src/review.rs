@@ -1130,9 +1130,9 @@ fn read_png(path: &Path) -> Result<Bitmap, Error> {
         .map_err(|error| Error::invalid(format!("{} could not be read: {error}", path.display())))?;
     let rgba = match color {
         png::ColorType::Rgba => buffer,
-        png::ColorType::Rgb => buffer.chunks_exact(3).flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]).collect(),
+        png::ColorType::Rgb => buffer.as_chunks::<3>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]).collect(),
         png::ColorType::GrayscaleAlpha => {
-            buffer.chunks_exact(2).flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]]).collect()
+            buffer.as_chunks::<2>().0.iter().flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]]).collect()
         }
         png::ColorType::Grayscale => buffer.iter().flat_map(|&gray| [gray, gray, gray, 255]).collect(),
         png::ColorType::Indexed => {

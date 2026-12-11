@@ -13,11 +13,12 @@ use crate::render::draft_scale;
 use crate::{
     Cancel, Crop, Driver, Encoding, Error, Extensions, FrameSpan, FramesJob, ImageFormat, MotionBlur, Progress,
     RenderJob, StillJob,
+    batch::{self, BatchJob},
     bundle::{CompileOptions, compile_with},
-    compositions_with,
+    compositions_with, doctor,
     exact::{ExactOptions, Server},
     init::{Aspect, Template, scaffold_with},
-    render, render_audio, render_frames, render_still, review, runner, scale_to, skill,
+    mcp, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
     watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -87,15 +88,9 @@ enum Cmd {
     /// Render a composition at several painter counts and print how long each run takes.
     Bench(BenchArgs),
     /// List the compositions an entry registers.
-    Compositions {
-        /// The TSX entry, or an app directory with nsh.json.
-        entry: PathBuf,
-    },
+    Compositions(CompositionsArgs),
     /// Print what ffprobe reports about a video.
-    Inspect {
-        /// The video file.
-        video: PathBuf,
-    },
+    Inspect(InspectArgs),
     /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it; with --exact,
     /// serve the renderer's own frames in the browser.
     Preview(PreviewArgs),
@@ -103,6 +98,12 @@ enum Cmd {
     Dev(DevArgs),
     /// Print the guide that teaches an AI coding agent to make videos.
     Skill(SkillArgs),
+    #[command(about = "Render one video per row of a data file (.jsonl, .json or .csv), each row's fields as props.")]
+    Batch(BatchArgs),
+    #[command(about = "Check ffmpeg, its encoders, the fonts and the GPU.")]
+    Doctor(DoctorArgs),
+    #[command(about = "Serve the commands as MCP tools over stdio: JSON-RPC, one message per line.")]
+    Mcp,
 }
 
 #[derive(Args)]
@@ -199,6 +200,8 @@ struct RenderArgs {
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
+    #[arg(long, help = "Print one JSON object per line: progress, then the result or an error.")]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -324,6 +327,8 @@ struct StillArgs {
     /// Fall back to the system's installed fonts after the registered and bundled ones.
     #[arg(long)]
     system_fonts: bool,
+    #[arg(long, help = "Print one JSON object: the result or an error.")]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -385,6 +390,57 @@ struct FramesArgs {
     /// Suppress the progress line.
     #[arg(long)]
     quiet: bool,
+    #[arg(long, help = "Print one JSON object per line: progress, then the result or an error.")]
+    json: bool,
+}
+
+#[derive(Args)]
+struct CompositionsArgs {
+    #[arg(help = "The TSX entry, or an app directory with nsh.json.")]
+    entry: PathBuf,
+    #[arg(long, help = "Print one JSON object: the compositions with their size, timing and props schema.")]
+    json: bool,
+}
+
+#[derive(Args)]
+struct InspectArgs {
+    #[arg(help = "The video file.")]
+    video: PathBuf,
+    #[arg(long, help = "Print one JSON object with the video's stream facts.")]
+    json: bool,
+}
+
+#[derive(Args)]
+struct BatchArgs {
+    #[arg(help = "The TSX entry: a file, or an app directory whose nsh.json names one.")]
+    entry: PathBuf,
+    #[arg(
+        long,
+        help = "The rows: a .jsonl, .json (an array) or .csv file. Each row's fields are the props of one video."
+    )]
+    data: PathBuf,
+    #[arg(
+        short = 'o',
+        long = "out",
+        help = "The output pattern, such as out/{id}.mp4: the directory is kept, the file name takes {id} and {index}."
+    )]
+    output: PathBuf,
+    #[arg(long, help = "The composition id; defaults to the first registered one.")]
+    composition: Option<String>,
+    #[arg(long, default_value_t = 1.0, help = "Device pixels per point.")]
+    scale: f32,
+    #[arg(long, help = "Leave out the rows whose video already exists.")]
+    skip_existing: bool,
+    #[arg(long, help = "Render the remaining rows after one fails; by default the batch stops at the first failure.")]
+    keep_going: bool,
+    #[arg(long, help = "Print one JSON object per line: a line per row, then the result.")]
+    json: bool,
+}
+
+#[derive(Args)]
+struct DoctorArgs {
+    #[arg(long, help = "Print one JSON object per check, then a result.")]
+    json: bool,
 }
 
 /// The hosts `preview --target` opens the preview in.
@@ -675,6 +731,7 @@ impl From<HardwareArg> for Hardware {
 /// the runner of an app with Rust crates passes its own, and the plain binary passes none.
 pub fn run(extensions: Extensions) -> ExitCode {
     let cli = Cli::parse();
+    let json = command_json(&cli.command);
     // An app with Rust crates runs its command in the runner built for it, which links those crates in.
     let delegated = match entry_of(&cli.command) {
         Some(entry) => runner::delegate(entry),
@@ -683,11 +740,12 @@ pub fn run(extensions: Extensions) -> ExitCode {
     match delegated {
         Ok(Some(code)) => return ExitCode::from(code),
         Ok(None) => {}
-        Err(error) => return failed(error),
+        Err(error) => return failed(error, json),
     }
     crate::app_log::print_to_stderr();
     let cancel = Cancel::new();
-    let interruptible = matches!(cli.command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_));
+    let interruptible =
+        matches!(cli.command, Cmd::Render(_) | Cmd::Still(_) | Cmd::Frames(_) | Cmd::Preview(_) | Cmd::Batch(_));
     if interruptible && let Err(error) = install_interrupt(cancel.clone()) {
         say!("nsh-motion: {error}");
         return ExitCode::FAILURE;
@@ -702,7 +760,21 @@ pub fn run(extensions: Extensions) -> ExitCode {
     };
     match result {
         Ok(status) => status,
-        Err(error) => failed(error),
+        Err(error) => failed(error, json),
+    }
+}
+
+fn command_json(command: &Cmd) -> bool {
+    match command {
+        Cmd::Render(args) => args.json,
+        Cmd::Still(args) => args.json,
+        Cmd::Frames(args) => args.json,
+        Cmd::Compositions(args) => args.json,
+        Cmd::Inspect(args) => args.json,
+        Cmd::Batch(args) => args.json,
+        Cmd::Doctor(args) => args.json,
+        Cmd::Check(args) => args.json,
+        Cmd::Strip(_) | Cmd::Diff(_) | Cmd::Bench(_) | Cmd::Init { .. } | Cmd::Preview(_) | Cmd::Dev(_) | Cmd::Skill(_) | Cmd::Mcp => false,
     }
 }
 
@@ -715,22 +787,30 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Strip(args) => Some(&args.entry),
         Cmd::Check(args) => Some(&args.entry),
         Cmd::Bench(args) => Some(&args.entry),
-        Cmd::Compositions { entry } => Some(entry),
+        Cmd::Compositions(args) => Some(&args.entry),
+        Cmd::Batch(args) => Some(&args.entry),
         Cmd::Dev(args) => Some(&args.entry),
         Cmd::Preview(args) => Some(&args.entry),
-        Cmd::Init { .. } | Cmd::Inspect { .. } | Cmd::Diff(_) | Cmd::Skill(_) => None,
+        Cmd::Init { .. } | Cmd::Inspect(_) | Cmd::Diff(_) | Cmd::Skill(_) | Cmd::Doctor(_) | Cmd::Mcp => None,
     }
 }
 
 /// Reports a command that failed: an interrupt exits with 130, any other error with 1.
-fn failed(error: Error) -> ExitCode {
+fn failed(error: Error, json: bool) -> ExitCode {
+    if json {
+        report::emit(&json!({ "type": "error", "code": error.code(), "message": error.to_string() }));
+    }
     match error {
         Error::Cancelled => {
-            say!("interrupted");
+            if !json {
+                say!("interrupted");
+            }
             ExitCode::from(INTERRUPTED)
         }
         error => {
-            say!("nsh-motion: {error}");
+            if !json {
+                say!("nsh-motion: {error}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -766,15 +846,18 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Render(args) => run_render(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Still(args) => run_still(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Frames(args) => run_frames(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Compositions(args) => run_compositions(args, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Inspect(args) => run_inspect(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Preview(args) => run_preview(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Dev(args) => run_dev(args, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Skill(args) => run_skill(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Batch(args) => run_batch(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Doctor(args) => run_doctor(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Mcp => run_mcp(extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Strip(args) => run_strip(args, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Check(args) => run_check(args, extensions),
         Cmd::Diff(args) => run_diff(args),
         Cmd::Bench(args) => run_bench(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Compositions { entry } => run_compositions(&entry, extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Inspect { video } => run_inspect(&video).map(|()| ExitCode::SUCCESS),
-        Cmd::Preview(args) => run_preview(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Dev(args) => run_dev(args, extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Skill(args) => run_skill(args).map(|()| ExitCode::SUCCESS),
     }
 }
 
@@ -787,7 +870,7 @@ fn report_left_out(left_out: &[(String, u64)]) {
     say!("note: not drawn in the video: {}", parts.join(", "));
 }
 
-fn default_codec(output: &Path) -> Codec {
+pub(crate) fn default_codec(output: &Path) -> Codec {
     match Container::from_path(output) {
         Ok(Container::Gif) => Codec::Gif,
         Ok(Container::WebP) => Codec::WebpAnim,
@@ -850,10 +933,14 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
         );
         return Ok(());
     }
-    let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
+    let summary = with_progress(&args.quiet, args.json, |progress| render(&job, progress))?;
     report_left_out(&summary.left_out);
     if summary.audio_left_out {
         say!("note: {codec} has no sound; the audio is left out");
+    }
+    if args.json {
+        report::emit(&report::render(&summary));
+        return Ok(());
     }
     out!(
         "{} - {} frames ({} painted, {} held) in {:.2}s ({:.1} fps)",
@@ -884,6 +971,10 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
     job.crop = args.crop;
     system_fonts_note(args.system_fonts);
     let summary = render_still(&job)?;
+    if args.json {
+        report::emit(&report::still(&summary));
+        return Ok(());
+    }
     out!(
         "{} - frame {}, {}x{}, in {:.2}s",
         summary.path.display(),
@@ -917,7 +1008,11 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     system_fonts_note(args.system_fonts);
-    let summary = with_progress(&args.quiet, |progress| render_frames(&job, progress))?;
+    let summary = with_progress(&args.quiet, args.json, |progress| render_frames(&job, progress))?;
+    if args.json {
+        report::emit(&report::frames(&summary));
+        return Ok(());
+    }
     let kind = match args.format {
         FormatArg::Png => "PNG",
         FormatArg::Jpeg => "JPEG",
@@ -1073,9 +1168,13 @@ fn system_fonts_note(enabled: bool) {
     }
 }
 
-fn run_compositions(entry: &Path, extensions: &Extensions) -> Result<(), Error> {
-    let list = compositions_with(entry, extensions)?;
-    out!("{}:", entry.display());
+fn run_compositions(args: CompositionsArgs, extensions: &Extensions) -> Result<(), Error> {
+    let list = compositions_with(&args.entry, extensions)?;
+    if args.json {
+        report::emit(&report::compositions(&args.entry, &list));
+        return Ok(());
+    }
+    out!("{}:", args.entry.display());
     for meta in list {
         let seconds = f64::from(meta.duration_in_frames) / meta.fps;
         out!(
@@ -1087,13 +1186,20 @@ fn run_compositions(entry: &Path, extensions: &Extensions) -> Result<(), Error> 
             meta.duration_in_frames,
             seconds
         );
+        if let Some(props) = meta.schema.as_ref().map(report::schema_summary).filter(|props| !props.is_empty()) {
+            out!("      props: {props}");
+        }
     }
     Ok(())
 }
 
-fn run_inspect(video: &Path) -> Result<(), Error> {
-    let info = probe(video)?;
-    out!("{}", video.display());
+fn run_inspect(args: InspectArgs) -> Result<(), Error> {
+    let info = probe(&args.video)?;
+    if args.json {
+        report::emit(&report::inspect(&args.video, &info));
+        return Ok(());
+    }
+    out!("{}", args.video.display());
     out!(
         "  video: {}, {}x{}, {}, {} fps, {} frames, {:.3}s",
         info.codec,
@@ -1112,6 +1218,75 @@ fn run_inspect(video: &Path) -> Result<(), Error> {
     out!("  color: {tags} / {}", info.color_range.as_deref().unwrap_or("-"));
     out!("  audio: {}", if info.has_audio { "yes" } else { "no" });
     Ok(())
+}
+
+fn run_batch(args: BatchArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    let mut job = BatchJob::new(&args.entry, &args.data, &args.output);
+    job.composition = args.composition;
+    job.scale = args.scale;
+    job.skip_existing = args.skip_existing;
+    job.keep_going = args.keep_going;
+    job.cancel = cancel.clone();
+    job.extensions = extensions.clone();
+    let json = args.json;
+    let summary = batch::run(&job, |outcome| {
+        if json {
+            report::emit(&report::outcome(outcome));
+        } else {
+            print_outcome(outcome);
+        }
+    })?;
+    if json {
+        report::emit(&report::batch(&summary));
+    } else {
+        out!(
+            "batch: {} rendered, {} skipped, {} failed, {} not run in {:.2}s",
+            summary.rendered,
+            summary.skipped,
+            summary.failed,
+            summary.not_run,
+            summary.elapsed.as_secs_f64()
+        );
+    }
+    if summary.failed > 0 {
+        return Err(Error::Batch { failed: summary.failed, rows: summary.rows });
+    }
+    Ok(())
+}
+
+fn print_outcome(outcome: &batch::Outcome) {
+    let position = format!("[{}/{}] {}", outcome.index, outcome.total, outcome.id);
+    match &outcome.status {
+        batch::Status::Rendered { frames, seconds } => {
+            out!("{position} -> {} ({frames} frames, {seconds:.2}s)", outcome.output.display());
+        }
+        batch::Status::Skipped => out!("{position} skipped: {} exists", outcome.output.display()),
+        batch::Status::Failed { message, .. } => say!("{position} failed: {message}"),
+    }
+}
+
+fn run_doctor(args: DoctorArgs) -> Result<(), Error> {
+    let checks = doctor::run();
+    let failed = checks.iter().filter(|check| check.status == doctor::Status::Fail).count();
+    if args.json {
+        for check in &checks {
+            report::emit(&report::check(check));
+        }
+        report::emit(&json!({ "type": "result", "command": "doctor", "ok": failed == 0, "failed": failed }));
+    } else {
+        for check in &checks {
+            out!("{:<4} {:<10} {}", check.status.as_str(), check.name, check.detail);
+        }
+    }
+    if failed > 0 {
+        return Err(Error::invalid(format!("{failed} doctor check(s) failed")));
+    }
+    Ok(())
+}
+
+fn run_mcp(extensions: &Extensions) -> Result<(), Error> {
+    let cwd = std::env::current_dir().map_err(|error| Error::io("reading the working directory", error))?;
+    mcp::serve(std::io::stdin().lock(), std::io::stdout().lock(), &cwd, extensions)
 }
 
 /// Runs `nsh run` on the entry's preview app until its window closes or the command is interrupted. Returns
@@ -1199,7 +1374,7 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
         job.crf = Some(30);
         job.hardware = Hardware::Auto;
         job.props = props.clone();
-        let summary = with_progress(&args.quiet, |progress| render(&job, progress))?;
+        let summary = with_progress(&args.quiet, false, |progress| render(&job, progress))?;
         report_left_out(&summary.left_out);
         out!("preview: {} ({:.1} fps)", summary.output.display(), summary.fps);
         Ok(())
@@ -1343,10 +1518,21 @@ fn texts(batches: &[nsh_core::MountBatch]) -> Vec<Value> {
 
 fn with_progress<T>(
     quiet: &bool,
+    json: bool,
     render: impl FnOnce(Box<dyn FnMut(Progress) + Send>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     if *quiet {
         return render(Box::new(|_| {}));
+    }
+    if json {
+        let mut next = 0;
+        let progress: Box<dyn FnMut(Progress) + Send> = Box::new(move |progress| {
+            if progress.done() > 0 && progress.done() >= next {
+                report::emit(&report::progress(&progress));
+                next = progress.done() + (progress.total / 20).max(1);
+            }
+        });
+        return render(progress);
     }
     let terminal = std::io::stderr().is_terminal();
     let progress: Box<dyn FnMut(Progress) + Send> = if terminal {
@@ -1378,7 +1564,7 @@ fn with_progress<T>(
 
 const MAX_TIMEOUT_SECONDS: f64 = 31_536_000.0;
 
-fn parse_range(text: &str) -> Result<FrameSpan, String> {
+pub(crate) fn parse_range(text: &str) -> Result<FrameSpan, String> {
     text.parse()
 }
 
@@ -1507,7 +1693,7 @@ fn motion_blur(samples: Option<u32>, shutter: Option<f64>) -> Result<Option<Moti
 
 /// The format `still -o` writes: PNG for a `.png` output, JPEG for a `.jpg` or `.jpeg` one. Any other name is refused
 /// before a frame renders, so no file is written under the wrong extension.
-fn still_format(output: &Path, quality: u8) -> Result<ImageFormat, Error> {
+pub(crate) fn still_format(output: &Path, quality: u8) -> Result<ImageFormat, Error> {
     match output.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
         Some("png") => Ok(ImageFormat::Png),
         Some("jpg" | "jpeg") => Ok(ImageFormat::Jpeg { quality }),

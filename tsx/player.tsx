@@ -232,6 +232,15 @@ function Control(props: { label: string; active?: boolean; onPress: () => void; 
   );
 }
 
+function checkedProps(entry: CompositionEntry): { props: Record<string, unknown> } | { error: string } {
+  if (entry.schema === undefined) return { props: entry.defaultProps };
+  try {
+    return { props: entry.schema.parse(entry.defaultProps) as Record<string, unknown> };
+  } catch (error) {
+    return { error: `Composition "${entry.id}": ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
 /** A composition rendered at `frame`: its clock follows the playhead, and its frame reads the playhead. */
 function CompositionStage(props: { entry: CompositionEntry; frame: () => number }) {
   const entry = props.entry;
@@ -255,10 +264,15 @@ function CompositionStage(props: { entry: CompositionEntry; frame: () => number 
     looped: false,
   };
   const Component = entry.component;
+  const values = checkedProps(entry);
   return (
     <ConfigContext.Provider value={config}>
       <FrameContext.Provider value={info}>
-        <Component {...entry.defaultProps} />
+        {"error" in values ? (
+          <Text style={{ color: token("foreground"), fontSize: 14 }}>{values.error}</Text>
+        ) : (
+          <Component {...values.props} />
+        )}
       </FrameContext.Provider>
     </ConfigContext.Provider>
   );

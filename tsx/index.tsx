@@ -36,6 +36,7 @@ import { clipWindows, postClip, soundOf, type AudioClip, type SoundProps } from 
 import { seedMathRandom } from "./math";
 import { kitCall } from "./kit";
 import type { MediaInfo } from "./video";
+import type { SchemaType } from "./schema";
 
 export {
   Easing,
@@ -140,6 +141,7 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
   motionBlur?: { samples: number; shutterAngle?: number };
   audio?: { loudness?: number };
   calculateMetadata?: (input: MetadataInput<P>) => MetadataResult<P> | Promise<MetadataResult<P>>;
+  schema?: SchemaType<unknown>;
 };
 
 export type MetadataInput<P extends object = Record<string, unknown>> = {
@@ -171,6 +173,7 @@ function registration<P extends object>(props: CompositionProps<P>, settings: Se
     background: props.background ?? null,
     motionBlur: props.motionBlur ?? null,
     audio: props.audio ?? null,
+    schema: props.schema?.describe() ?? null,
   };
 }
 
@@ -239,6 +242,9 @@ function mountComposition<P extends object>(
   notice?: string,
 ): JSX.Element {
   const id = props.id;
+  if (props.schema !== undefined && (props.schema === null || typeof props.schema.parse !== "function")) {
+    throw new Error(`Composition "${id}" takes a schema from Schema.object({...}), got ${String(props.schema)}`);
+  }
   if (typeof props.seed === "number" && Number.isFinite(props.seed)) seedMathRandom(props.seed);
   if (isPreview()) {
     const entry: CompositionEntry = {
@@ -251,6 +257,7 @@ function mountComposition<P extends object>(
       component:
         notice === undefined ? (props.component as unknown as CompositionEntry["component"]) : () => noticeView(notice),
       defaultProps: (props.defaultProps ?? {}) as Record<string, unknown>,
+      schema: props.schema,
     };
     registerComposition(entry);
     cleanup(() => unregisterComposition(entry));
@@ -278,10 +285,24 @@ function mountComposition<P extends object>(
   const defaults = (props.defaultProps ?? {}) as P;
   const current = () => selectedComposition() === id;
   const merged = () => ({ ...defaults, ...(propsOverride() ?? {}), ...resolvedProps() }) as P;
+  const checked = (): P | null => {
+    if (props.schema === undefined) return merged();
+    try {
+      return props.schema.parse(merged()) as P;
+    } catch (error) {
+      cancelRender(`Composition "${id}": ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+  };
   return (
     <ConfigContext.Provider value={config}>
       <FrameContext.Provider value={{ ...rootFrame, animated: clock }}>
-        <If when={current()}>{() => <Component {...merged()} />}</If>
+        <If when={current()}>
+          {() => {
+            const values = checked();
+            return values === null ? null : <Component {...values} />;
+          }}
+        </If>
       </FrameContext.Provider>
     </ConfigContext.Provider>
   );

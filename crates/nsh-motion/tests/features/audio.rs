@@ -334,14 +334,14 @@ fn a_playback_rate_shortens_the_sound_and_a_pitch_keeps_its_length() {
     let fast = dir.path().join("fast.m4a");
     let mut doubled = AudioInput::new(&source);
     doubled.playback_rate = 2.0;
-    nsh_media::encode_audio(&fast, &[doubled], 2.0, || false).expect("encodes");
+    nsh_media::encode_audio(&fast, &[doubled], 2.0, None, || false).expect("encodes");
     assert!(max_volume(&fast, "atrim=start=1.2") < -50.0, "two source seconds at 2x end after one second");
     assert!(max_volume(&fast, "atrim=end=0.8") > -30.0, "the sound plays through the first second");
 
     let shifted = dir.path().join("shifted.m4a");
     let mut octave = AudioInput::new(&source);
     octave.pitch_semitones = 12.0;
-    nsh_media::encode_audio(&shifted, &[octave], 2.0, || false).expect("encodes");
+    nsh_media::encode_audio(&shifted, &[octave], 2.0, None, || false).expect("encodes");
     let samples = mono_samples(&shifted);
     assert!((samples.len() as f64 - 96_000.0).abs() < 4_800.0, "the length is kept: {}", samples.len());
     let up = crossings(&samples) as f64;
