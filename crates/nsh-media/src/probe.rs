@@ -89,18 +89,28 @@ pub fn media_info(path: impl AsRef<std::path::Path>) -> Result<MediaInfo, MediaE
             stderr_tail: stderr_tail(&String::from_utf8_lossy(&output.stderr)),
         });
     }
-    parse_info(&output.stdout)
+    parse_info(&output.stdout, || {
+        crate::probe_source(path.as_ref(), &crate::DecoderKill::default())?.duration().ok_or_else(|| {
+            ffprobe_error(format!(
+                "{} has no duration: ffprobe reports none and its frames span no time",
+                path.as_ref().display()
+            ))
+        })
+    })
 }
 
-fn parse_info(json: &[u8]) -> Result<MediaInfo, MediaError> {
+fn parse_info(json: &[u8], frame_duration: impl FnOnce() -> Result<f64, MediaError>) -> Result<MediaInfo, MediaError> {
     let value: serde_json::Value =
         serde_json::from_slice(json).map_err(|error| ffprobe_error(format!("invalid ffprobe JSON: {error}")))?;
     let streams = value["streams"].as_array().ok_or_else(|| ffprobe_error("ffprobe returned no streams"))?;
     let of = |kind: &str| streams.iter().find(|stream| stream["codec_type"].as_str() == Some(kind));
     let video = of("video");
+    let duration = match number_f64(&value["format"], "duration") {
+        Some(duration) => duration,
+        None => frame_duration()?,
+    };
     Ok(MediaInfo {
-        duration: number_f64(&value["format"], "duration")
-            .ok_or_else(|| ffprobe_error("ffprobe reported no duration"))?,
+        duration,
         has_audio: of("audio").is_some(),
         has_video: video.is_some(),
         width: video.and_then(|stream| number(stream, "width")).unwrap_or(0) as u32,

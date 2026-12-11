@@ -1,6 +1,6 @@
 import { context, ShaderEffect, View, type JSX, type ViewStyle } from "nsh";
 
-import { ConfigContext, FrameContext, type FrameInfo } from "./host";
+import { ConfigContext, FrameContext, type FrameInfo, narrowLoop } from "./host";
 import { measureSpring, random, spring, type SpringConfig } from "./math";
 
 export type TransitionDirection =
@@ -394,6 +394,7 @@ function Window(props: WindowProps) {
     toAbsolute: (localFrame: number) => parent.toAbsolute(localFrame + start),
     animated: parent.animated?.sub(start),
     looped: parent.looped,
+    loop: narrowLoop(parent.loop, parent.toAbsolute(start), props.length),
   };
   const shown = () => parent.frame() >= start && parent.toAbsolute(parent.frame()) < info.end;
   const progress = { progress: () => phaseAt(props, local())?.progress ?? 1 };

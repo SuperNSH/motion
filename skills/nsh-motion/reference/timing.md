@@ -55,8 +55,7 @@ mount(() => (
 - The sequence's own frame is `trimBefore + (parent frame − from) × playbackRate`. `useCurrentFrame()` inside it returns that frame, and `useAnimatedFrame()` follows it.
 - `from` and `durationInFrames` count the enclosing frames, so a 2× sequence of 60 frames covers 60 frames of its parent and shows 120 of its own.
 - Rates multiply: a 0.5× sequence inside a 2× one plays at 1×. `trimBefore` must be at least 0 and `playbackRate` above 0.
-- `<Audio>` inside a sequence whose effective rate is not 1 throws: its sound is not retimed. `<Video>` needs `muted` at any effective rate other than 1.
-- An `<Audio>` or unmuted `<Video>` inside a `trimBefore` sequence starts its sound where its picture starts: `trimBefore` frames into the clip, at a `<Video>`'s own `playbackRate`.
+- An `<Audio>` or unmuted `<Video>` plays its sound at its own `playbackRate` times the sequence rate, pitch kept (needs ffmpeg). The product must be from 0.5 to 2, or the render throws; a `<Video>` at another speed needs `muted`.- An `<Audio>` or unmuted `<Video>` inside a `trimBefore` sequence starts its sound where its picture starts: `trimBefore` frames into the clip, at a `<Video>`'s own `playbackRate`.
 - A child `<Sequence>` whose `from` lies below an enclosing `trimBefore` starts before the frames that sequence shows. A sound in it fails the render with `ERR_MOTION_ENGINE`; start the child at or after the trim.
 
 ```tsx

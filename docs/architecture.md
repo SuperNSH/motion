@@ -149,8 +149,15 @@ and frame `k` is the `k`-th of them, so the file's own timeline is kept. A frame
 decoded when it is near. Otherwise the decoder starts at the keyframe before the last keyframe at or before the frame
 (seeking to the midpoint before that keyframe, minus the file's start time) and reads on; that keyframe order is what
 open GOPs need. Both give the same bytes. The pool runs six ffmpeg processes over all clips; a frame that needs more
-may open up to 24, and a decoder no pass has used for 30 passes ends. Cover art (`attached_pic`) is not a video stream.
-A file whose packets carry no times is timed by the decoder at probe time, which decodes the file once.
+may open up to 24, and a decoder no pass has used for 30 passes ends. Each decoder reads on its own thread, up to six
+frames ahead of the frame the engine took last, through a bounded channel. The frames queued across the running decoders
+take about 32 MB (fewer frames for larger pictures and when more decoders run), so the engine waits only for a frame
+that is not read yet. A decoder also keeps the frames it has passed, up to 32 MB (at least the last frame), so a short step back costs no decode.
+A read whose ffmpeg is killed by a cancel fails with an error. A panicked read-ahead thread is an error, not the end of
+the clip. Cover art (`attached_pic`) is not a video stream.
+A file whose packets carry no times is timed by the decoder at probe time, which decodes the file once. A file with no
+container duration (animated WebP and APNG) has its length from its last frame time plus that frame's own delay (the
+last packet's duration), as `media_info` reads it.
 Only the paint pass decodes frames: the audio pre-pass starts no ffmpeg for pictures. `DisplayList::hash` covers an
 image's pixels by presence and size only, which is why the key names them. The painter shares the pixel bytes with
 Skia and draws a pixel image smaller than it is with mipmaps.

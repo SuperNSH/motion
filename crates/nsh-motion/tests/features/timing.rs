@@ -244,6 +244,32 @@ fn a_sound_whose_nested_rates_multiply_to_one_plays() {
 }
 
 #[test]
+fn a_sound_in_a_retimed_sequence_plays_at_the_sequence_rate() {
+    let mut driver = started("audio-retimed.tsx");
+    driver.set_props(serde_json::json!({ "src": tone() })).expect("sets props");
+    driver.select(None).expect("selects");
+    driver.step(0).expect("steps");
+    let clips = driver.audio_clips();
+    assert_eq!(clips.len(), 1, "{clips:?}");
+    assert_eq!((clips[0].start_s, clips[0].trim_start_s, clips[0].playback_rate), (0.0, 1.0, 1.5));
+}
+
+#[test]
+fn a_sound_whose_rate_times_the_sequence_rate_leaves_half_to_two_is_refused() {
+    let mut driver = started("audio-too-fast.tsx");
+    driver.set_props(serde_json::json!({ "src": tone() })).expect("sets props");
+    let error = driver.select(None).and_then(|_| driver.step(0)).expect_err("3 times is out of range");
+    assert!(error.to_string().contains("0.5 to 2"), "{error}");
+}
+
+#[test]
+fn a_video_playback_rate_function_plays_no_sound_unless_muted_is_set() {
+    let mut driver = started("video-function-rate.tsx");
+    let error = driver.select(None).and_then(|_| driver.step(0)).expect_err("a function rate has no sound");
+    assert!(error.to_string().contains("set muted"), "{error}");
+}
+
+#[test]
 fn a_window_in_a_rate_sequence_switches_at_its_own_frame() {
     let before = still("window-rate.tsx", 14, None).expect("renders");
     assert_eq!(before.row_count(20, red), before.width);

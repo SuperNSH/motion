@@ -3,7 +3,8 @@ use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    f64::consts::{FRAC_PI_4, SQRT_2},
     ffi::{OsStr, OsString},
     fmt,
     io::{Read, Write},
@@ -13,6 +14,8 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+use tempfile::TempPath;
 
 use crate::{
     Backend, Fps, Frame, FrameSize, MediaError,
@@ -426,6 +429,11 @@ pub struct AudioInput {
     pub loop_length_s: Option<f64>,
     /// Seconds into the loop where a looped clip starts playing; a render that begins mid-loop sets it.
     pub loop_offset_s: f64,
+    pub pan: f64,
+    pub playback_rate: f64,
+    pub pitch_semitones: f64,
+    pub lowpass_hz: Option<f64>,
+    pub highpass_hz: Option<f64>,
 }
 
 /// The most envelope points one clip may have: ffmpeg's expression parser runs out of memory on longer sums.
@@ -443,6 +451,11 @@ impl AudioInput {
             looped: false,
             loop_length_s: None,
             loop_offset_s: 0.0,
+            pan: 0.0,
+            playback_rate: 1.0,
+            pitch_semitones: 0.0,
+            lowpass_hz: None,
+            highpass_hz: None,
         }
     }
 }
@@ -467,6 +480,7 @@ pub struct EncoderConfig {
     /// set `Yuva420p` to carry alpha in VP9. The native encoder accepts only the codec default.
     pub pix_fmt: Option<PixelFormat>,
     pub audio: Vec<AudioInput>,
+    pub loudness: Option<f64>,
     /// Which encoder writes the video. `Auto` uses ffmpeg when it is installed.
     pub backend: Backend,
     pub preset: Option<Preset>,
@@ -494,6 +508,7 @@ impl EncoderConfig {
             hardware: Hardware::default(),
             pix_fmt: None,
             audio: Vec::new(),
+            loudness: None,
             backend: Backend::Auto,
             preset: None,
             tune: None,
@@ -730,15 +745,38 @@ impl EncoderConfig {
                     "audio input {index}: trim_end_s must be greater than trim_start_s, got {end}"
                 )));
             }
+            validate_audio_processing(index, audio)?;
+        }
+        if let Some(target) = self.loudness
+            && !(-70.0..=-5.0).contains(&target)
+        {
+            return Err(MediaError::invalid_config(format!("loudness must be from -70 to -5 LUFS, got {target}")));
         }
         self.effective_hardware()?;
         Ok(())
+    }
+
+    fn normalize_filter(&self, measured: Option<LoudnessMeasure>) -> Result<Option<String>, MediaError> {
+        match (self.loudness, self.audio.is_empty()) {
+            (Some(target), false) => match measured {
+                Some(measured) => Ok(Some(loudness_apply_filter(target, measured))),
+                None => {
+                    Err(MediaError::invalid_config("loudness is applied after a measuring pass: spawn the encoder"))
+                }
+            },
+            _ => Ok(None),
+        }
     }
 
     /// The exact ffmpeg argument list, without the binary name.
     ///
     /// Resolving `Hardware::Auto` probes `ffmpeg -encoders` the first time in a process.
     pub fn arguments(&self) -> Result<Vec<OsString>, MediaError> {
+        let filter = self.filtergraph(None)?.map(AudioFilter::Inline);
+        self.arguments_with(filter.as_ref())
+    }
+
+    fn arguments_with(&self, filter: Option<&AudioFilter>) -> Result<Vec<OsString>, MediaError> {
         self.validate()?;
         let container = self.container()?;
         let hardware = self.resolved_hardware()?;
@@ -753,9 +791,7 @@ impl EncoderConfig {
         pair(&mut args, "-s", self.size.to_string());
         pair(&mut args, "-r", self.fps.as_arg());
         pair(&mut args, "-i", "pipe:0");
-        for audio in &self.audio {
-            pair(&mut args, "-i", audio.path.as_os_str());
-        }
+        push_audio_inputs(&mut args, &self.audio);
         if self.audio.is_empty() {
             flag(&mut args, "-an");
         }
@@ -780,11 +816,10 @@ impl EncoderConfig {
             }
         }
 
-        if !self.audio.is_empty() {
-            let (graph, label) = audio_graph(&self.audio, 1);
-            pair(&mut args, "-filter_complex", graph);
+        if let Some(filter) = filter {
+            filter.push(&mut args);
             pair(&mut args, "-map", "0:v:0");
-            pair(&mut args, "-map", format!("[{label}]"));
+            pair(&mut args, "-map", "[aout]");
             pair(&mut args, "-c:a", container.audio_codec());
             pair(
                 &mut args,
@@ -818,6 +853,14 @@ impl EncoderConfig {
             ));
         }
         Ok(Hardware::Software)
+    }
+
+    fn filtergraph(&self, measured: Option<LoudnessMeasure>) -> Result<Option<String>, MediaError> {
+        if self.audio.is_empty() {
+            return Ok(None);
+        }
+        let normalize = self.normalize_filter(measured)?;
+        Ok(Some(audio_graph(&self.audio, 1, normalize.as_deref())))
     }
 
     fn effective_hardware(&self) -> Result<Hardware, MediaError> {
@@ -1097,6 +1140,7 @@ pub struct FfmpegEncoder {
     stderr: Option<JoinHandle<String>>,
     frames_written: u64,
     finished: bool,
+    _filter: Option<AudioFilter>,
 }
 
 /// What a finished encode produced.
@@ -1110,7 +1154,15 @@ pub struct EncodeSummary {
 
 impl FfmpegEncoder {
     pub fn spawn(config: EncoderConfig) -> Result<Self, MediaError> {
-        let args = config.arguments()?;
+        config.validate()?;
+        let measured = match config.loudness {
+            Some(target) if !config.audio.is_empty() => {
+                Some(measure_loudness(&config.audio, config.duration_s(), target)?)
+            }
+            _ => None,
+        };
+        let filter = config.filtergraph(measured)?.map(AudioFilter::new).transpose()?;
+        let args = config.arguments_with(filter.as_ref())?;
         let binary = ffmpeg_binary();
         let mut command = Command::new(&binary);
         command.args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -1149,7 +1201,15 @@ impl FfmpegEncoder {
                     return Err(MediaError::io("spawn the ffmpeg stderr thread", error));
                 }
             };
-        Ok(Self { config, process, stdin: Some(stdin), stderr: Some(stderr), frames_written: 0, finished: false })
+        Ok(Self {
+            config,
+            process,
+            stdin: Some(stdin),
+            stderr: Some(stderr),
+            frames_written: 0,
+            finished: false,
+            _filter: filter,
+        })
     }
 
     pub fn config(&self) -> &EncoderConfig {
@@ -1300,19 +1360,50 @@ fn video_filter(codec: Codec, pix_fmt: PixelFormat) -> String {
     chain
 }
 
-/// The filter chains that mix `audio`. Its inputs are numbered from `first_input`: 1 after the video pipe.
-fn audio_graph(audio: &[AudioInput], first_input: usize) -> (String, String) {
-    let mut chains = Vec::with_capacity(audio.len() + 1);
+fn audio_graph(audio: &[AudioInput], first_input: usize, normalize: Option<&str>) -> String {
+    let (files, file_of_clip) = audio_files(audio);
+    let mut uses = vec![0usize; files.len()];
+    for &file in &file_of_clip {
+        uses[file] += 1;
+    }
+    let mut chains = Vec::with_capacity(audio.len() + files.len() + 2);
+    for (file, &count) in uses.iter().enumerate() {
+        if count > 1 {
+            let outputs: String = (0..count).map(|copy| format!("[s{file}_{copy}]")).collect();
+            chains.push(format!("[{}:a]asplit={count}{outputs}", first_input + file));
+        }
+    }
+    let mut served = vec![0usize; files.len()];
     for (index, input) in audio.iter().enumerate() {
-        let mut chain = format!("[{}:a]atrim=start={}", first_input + index, seconds(input.trim_start_s));
+        let file = file_of_clip[index];
+        let source = if uses[file] > 1 {
+            served[file] += 1;
+            format!("s{file}_{}", served[file] - 1)
+        } else {
+            format!("{}:a", first_input + file)
+        };
+        let mut chain = format!("[{source}]atrim=start={}", seconds(input.trim_start_s));
         if let Some(end) = input.trim_end_s {
             chain.push_str(&format!(":end={}", seconds(end)));
         }
         chain.push_str(",asetpts=PTS-STARTPTS");
+        if input.changes_speed() {
+            chain.push_str(&speed_filters(input));
+        }
         if input.looped {
             chain.push_str(&loop_filters(input));
         }
         chain.push_str(",aformat=sample_rates=48000:channel_layouts=stereo");
+        if input.pan != 0.0 {
+            let [left, right] = pan_gains(input.pan);
+            chain.push_str(&format!(",pan=stereo|c0={}*c0|c1={}*c1", seconds(left), seconds(right)));
+        }
+        if let Some(cutoff) = input.highpass_hz {
+            chain.push_str(&format!(",highpass=f={}", seconds(cutoff)));
+        }
+        if let Some(cutoff) = input.lowpass_hz {
+            chain.push_str(&format!(",lowpass=f={}", seconds(cutoff)));
+        }
         if input.envelope.is_empty() {
             chain.push_str(&format!(",volume={}", seconds(input.volume)));
         } else {
@@ -1325,8 +1416,237 @@ fn audio_graph(audio: &[AudioInput], first_input: usize) -> (String, String) {
         chains.push(chain);
     }
     let inputs: String = (0..audio.len()).map(|index| format!("[a{index}]")).collect();
-    chains.push(format!("{inputs}amix=inputs={}:normalize=0:dropout_transition=0[aout]", audio.len()));
-    (chains.join(";"), "aout".to_string())
+    let mix = format!("{inputs}amix=inputs={}:normalize=0:dropout_transition=0", audio.len());
+    match normalize {
+        None => chains.push(format!("{mix}[aout]")),
+        Some(filter) => {
+            chains.push(format!("{mix}[mix]"));
+            chains.push(format!("[mix]{filter}[aout]"));
+        }
+    }
+    chains.join(";")
+}
+
+fn audio_files(audio: &[AudioInput]) -> (Vec<&Path>, Vec<usize>) {
+    let mut files: Vec<&Path> = Vec::new();
+    let mut index_of: HashMap<&Path, usize> = HashMap::new();
+    let indices = audio
+        .iter()
+        .map(|clip| {
+            *index_of.entry(clip.path.as_path()).or_insert_with(|| {
+                files.push(clip.path.as_path());
+                files.len() - 1
+            })
+        })
+        .collect();
+    (files, indices)
+}
+
+fn push_audio_inputs(args: &mut Vec<OsString>, audio: &[AudioInput]) {
+    for file in audio_files(audio).0 {
+        pair(args, "-i", file.as_os_str());
+    }
+}
+
+impl AudioInput {
+    pub(crate) fn changes_speed(&self) -> bool {
+        self.playback_rate != 1.0 || self.pitch_semitones != 0.0
+    }
+}
+
+fn speed_filters(input: &AudioInput) -> String {
+    let mut filters = String::new();
+    let shift = 2f64.powf(input.pitch_semitones / 12.0);
+    if input.pitch_semitones != 0.0 {
+        filters.push_str(&format!(
+            ",aformat=sample_rates=48000:channel_layouts=stereo,asetrate={},aresample=48000",
+            (48_000.0 * shift).round() as u64
+        ));
+    }
+    for tempo in tempo_factors(input.playback_rate / shift) {
+        filters.push_str(&format!(",atempo={}", seconds(tempo)));
+    }
+    filters
+}
+
+fn tempo_factors(mut factor: f64) -> Vec<f64> {
+    let mut factors = Vec::new();
+    while factor < 0.5 {
+        factors.push(0.5);
+        factor /= 0.5;
+    }
+    while factor > 2.0 {
+        factors.push(2.0);
+        factor /= 2.0;
+    }
+    if factor != 1.0 {
+        factors.push(factor);
+    }
+    factors
+}
+
+pub(crate) fn pan_gains(pan: f64) -> [f64; 2] {
+    if pan == 0.0 {
+        return [1.0, 1.0];
+    }
+    let angle = (pan + 1.0) * FRAC_PI_4;
+    [SQRT_2 * angle.cos(), SQRT_2 * angle.sin()]
+}
+
+fn validate_audio_processing(index: usize, audio: &AudioInput) -> Result<(), MediaError> {
+    let reject = |message: String| -> Result<(), MediaError> {
+        Err(MediaError::invalid_config(format!("audio input {index}: {message}")))
+    };
+    if !(-1.0..=1.0).contains(&audio.pan) {
+        return reject(format!("pan must be between -1 and 1, got {}", audio.pan));
+    }
+    if !(0.5..=2.0).contains(&audio.playback_rate) {
+        return reject(format!("playback_rate must be between 0.5 and 2, got {}", audio.playback_rate));
+    }
+    if !(-12.0..=12.0).contains(&audio.pitch_semitones) {
+        return reject(format!("pitch_semitones must be between -12 and 12, got {}", audio.pitch_semitones));
+    }
+    for (name, cutoff) in [("lowpass_hz", audio.lowpass_hz), ("highpass_hz", audio.highpass_hz)] {
+        if let Some(hz) = cutoff
+            && !(hz > 0.0 && hz < 24_000.0)
+        {
+            return reject(format!("{name} must be above 0 and below 24000, got {hz}"));
+        }
+    }
+    Ok(())
+}
+
+const LOUDNESS_TRUE_PEAK_DBTP: f64 = -1.5;
+const LOUDNESS_RANGE_LU: f64 = 11.0;
+const SHORT_MIX_PAD_S: f64 = 1.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LoudnessMeasure {
+    integrated_lufs: f64,
+    range_lu: f64,
+    true_peak_dbtp: f64,
+    threshold_lufs: f64,
+    offset_db: f64,
+}
+
+const MAX_INLINE_GRAPH_BYTES: usize = 16 * 1024;
+
+enum AudioFilter {
+    Inline(String),
+    Script(TempPath),
+}
+
+impl AudioFilter {
+    fn new(graph: String) -> Result<Self, MediaError> {
+        if graph.len() <= MAX_INLINE_GRAPH_BYTES {
+            return Ok(Self::Inline(graph));
+        }
+        let mut file = tempfile::Builder::new()
+            .prefix("nsh-media-graph-")
+            .suffix(".ffscript")
+            .tempfile()
+            .map_err(|error| MediaError::io("create the ffmpeg filter script", error))?;
+        file.write_all(graph.as_bytes())
+            .and_then(|()| file.flush())
+            .map_err(|error| MediaError::io("write the ffmpeg filter script", error))?;
+        Ok(Self::Script(file.into_temp_path()))
+    }
+
+    fn push(&self, args: &mut Vec<OsString>) {
+        match self {
+            Self::Inline(graph) => pair(args, "-filter_complex", graph),
+            Self::Script(path) => pair(args, "-/filter_complex", path),
+        }
+    }
+}
+
+fn loudness_measure_filter(target: f64, pad_s: f64) -> String {
+    let pad = if pad_s > 0.0 { format!("apad=pad_dur={pad_s:.2},") } else { String::new() };
+    format!("{pad}loudnorm=I={target:.2}:TP={LOUDNESS_TRUE_PEAK_DBTP:.2}:LRA={LOUDNESS_RANGE_LU:.2}:print_format=json")
+}
+
+fn loudness_apply_filter(target: f64, measured: LoudnessMeasure) -> String {
+    format!(
+        "loudnorm=I={target:.2}:TP={LOUDNESS_TRUE_PEAK_DBTP:.2}:LRA={LOUDNESS_RANGE_LU:.2}:measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}:offset={:.2}:linear=true,aresample=48000",
+        measured.integrated_lufs,
+        measured.true_peak_dbtp,
+        measured.range_lu,
+        measured.threshold_lufs,
+        measured.offset_db
+    )
+}
+
+fn measure_loudness(audio: &[AudioInput], duration_s: f64, target: f64) -> Result<LoudnessMeasure, MediaError> {
+    if let Some(measured) = run_loudness_measure(audio, duration_s, &loudness_measure_filter(target, 0.0))? {
+        return Ok(measured);
+    }
+    run_loudness_measure(audio, duration_s.max(SHORT_MIX_PAD_S), &loudness_measure_filter(target, SHORT_MIX_PAD_S))?
+        .ok_or_else(|| {
+            MediaError::invalid_config(
+                "the mix is silent, so its loudness cannot be normalized; remove the loudness target or add sound",
+            )
+        })
+}
+
+fn run_loudness_measure(
+    audio: &[AudioInput],
+    duration_s: f64,
+    filter: &str,
+) -> Result<Option<LoudnessMeasure>, MediaError> {
+    let binary = ffmpeg_binary();
+    let graph = AudioFilter::new(audio_graph(audio, 0, Some(filter)))?;
+    let mut args: Vec<OsString> = Vec::new();
+    for name in ["-hide_banner", "-nostats", "-v", "info", "-y"] {
+        flag(&mut args, name);
+    }
+    push_audio_inputs(&mut args, audio);
+    graph.push(&mut args);
+    pair(&mut args, "-map", "[aout]");
+    flag(&mut args, "-vn");
+    pair(&mut args, "-t", seconds(duration_s));
+    pair(&mut args, "-f", "null");
+    args.push(OsString::from("-"));
+    let output =
+        Command::new(&binary).args(&args).stdin(Stdio::null()).stdout(Stdio::null()).output().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                MediaError::ffmpeg_not_found(&binary)
+            } else {
+                MediaError::io(format!("spawn {binary}"), error)
+            }
+        })?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        return Err(MediaError::FfmpegFailed { status: output.status.to_string(), stderr_tail: stderr_tail(&stderr) });
+    }
+    parse_loudness(&stderr)
+}
+
+fn parse_loudness(stderr: &str) -> Result<Option<LoudnessMeasure>, MediaError> {
+    let unreadable =
+        || MediaError::FfmpegFailed { status: "the loudness measurement".into(), stderr_tail: stderr_tail(stderr) };
+    let block = stderr
+        .rfind('{')
+        .and_then(|open| stderr[open..].find('}').map(|close| &stderr[open..=open + close]))
+        .ok_or_else(&unreadable)?;
+    let json: serde_json::Value = serde_json::from_str(block).map_err(|_| unreadable())?;
+    // why: loudnorm reports -inf when no 400 ms gating block clears the gate: silence, or a span under 0.4 s.
+    if json.get("input_i").and_then(serde_json::Value::as_str) == Some("-inf") {
+        return Ok(None);
+    }
+    let field = |key: &str| -> Result<f64, MediaError> {
+        json.get(key)
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| text.parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+            .ok_or_else(&unreadable)
+    };
+    Ok(Some(LoudnessMeasure {
+        integrated_lufs: field("input_i")?,
+        range_lu: field("input_lra")?,
+        true_peak_dbtp: field("input_tp")?,
+        threshold_lufs: field("input_thresh")?,
+        offset_db: field("target_offset")?,
+    }))
 }
 
 fn loop_filters(input: &AudioInput) -> String {
@@ -1392,7 +1712,8 @@ pub fn encode_audio(
         ensure_encoder("libmp3lame", "an .mp3 output")?;
     }
     let binary = ffmpeg_binary();
-    let args = audio_only_arguments(output, audio, duration_s, container, bitrate);
+    let filter = AudioFilter::new(audio_graph(audio, 0, None))?;
+    let args = audio_only_arguments(output, audio, duration_s, container, bitrate, &filter);
     let mut command = Command::new(&binary);
     command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     // As the encoder does: a terminal Ctrl-C reaches the caller, not ffmpeg.
@@ -1442,17 +1763,15 @@ fn audio_only_arguments(
     duration_s: f64,
     container: Container,
     bitrate: Option<u64>,
+    filter: &AudioFilter,
 ) -> Vec<OsString> {
     let mut args = Vec::new();
     for name in ["-hide_banner", "-loglevel", "error", "-y"] {
         flag(&mut args, name);
     }
-    for input in audio {
-        pair(&mut args, "-i", input.path.as_os_str());
-    }
-    let (graph, label) = audio_graph(audio, 0);
-    pair(&mut args, "-filter_complex", graph);
-    pair(&mut args, "-map", format!("[{label}]"));
+    push_audio_inputs(&mut args, audio);
+    filter.push(&mut args);
+    pair(&mut args, "-map", "[aout]");
     flag(&mut args, "-vn");
     pair(&mut args, "-c:a", container.audio_codec());
     if container != Container::Wav {
@@ -1706,12 +2025,14 @@ mod tests {
     fn audio_only_mix_is_aac_without_video() {
         let mut clip = AudioInput::new("tone.wav");
         clip.start_s = 0.25;
-        let args: Vec<String> = audio_only_arguments(Path::new("out.m4a"), &[clip], 2.0, Container::M4a, None)
+        let filter = AudioFilter::Inline("[0:a]anull[aout]".into());
+        let args: Vec<String> = audio_only_arguments(Path::new("out.m4a"), &[clip], 2.0, Container::M4a, None, &filter)
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(args.iter().any(|arg| arg == "-vn"));
         assert!(has_pair(&args, "-i", "tone.wav"));
+        assert!(has_pair(&args, "-filter_complex", "[0:a]anull[aout]"));
         assert!(has_pair(&args, "-map", "[aout]"));
         assert!(has_pair(&args, "-c:a", "aac"));
         assert!(has_pair(&args, "-t", "2.000000"));
@@ -1740,6 +2061,140 @@ mod tests {
         assert!(graph.contains(",volume=0.800000,adelay=500:all=1[a0]"));
         assert!(graph.contains("[2:a]atrim=start=0.000000"));
         assert!(graph.contains("amix=inputs=2:normalize=0:dropout_transition=0[aout]"));
+    }
+
+    #[test]
+    fn tempo_factors_stay_in_range_and_multiply_back() {
+        for factor in [0.25, 0.5, 0.8, 1.0, 1.7, 2.0, 3.9] {
+            let parts = tempo_factors(factor);
+            assert!(parts.iter().all(|part| (0.5..=2.0).contains(part)), "{factor}: {parts:?}");
+            let product: f64 = parts.iter().product();
+            assert!((product - factor).abs() < 1e-9, "{factor}: {parts:?}");
+        }
+    }
+
+    #[test]
+    fn pan_gains_are_unity_at_centre_and_keep_their_power() {
+        assert_eq!(pan_gains(0.0), [1.0, 1.0]);
+        for pan in [-1.0, -0.3, 0.4, 1.0] {
+            let [left, right] = pan_gains(pan);
+            assert!((left * left + right * right - 2.0).abs() < 1e-9, "{pan}");
+        }
+        let [left, right] = pan_gains(-1.0);
+        assert!((left - SQRT_2).abs() < 1e-9 && right.abs() < 1e-9);
+    }
+
+    #[test]
+    fn speed_pan_and_filters_are_written_only_when_set() {
+        let plain = audio_graph(&[AudioInput::new("/tmp/a.wav")], 1, None);
+        assert!(!plain.contains("pan=") && !plain.contains("atempo") && !plain.contains("pass"), "{plain}");
+        let mut processed = AudioInput::new("/tmp/a.wav");
+        processed.pan = -0.5;
+        processed.playback_rate = 0.5;
+        processed.pitch_semitones = 2.0;
+        processed.lowpass_hz = Some(8000.0);
+        processed.highpass_hz = Some(120.0);
+        let graph = audio_graph(&[processed], 1, None);
+        let at = |needle: &str| graph.find(needle).unwrap_or_else(|| panic!("{needle} in {graph}"));
+        assert!(at("asetrate=") < at("atempo=0.500000"), "{graph}");
+        assert!(at("atempo=0.500000") < at("pan=stereo|c0="), "{graph}");
+        assert!(at("pan=stereo|c0=") < at("highpass=f=120.000000"), "{graph}");
+        assert!(at("highpass=f=120.000000") < at("lowpass=f=8000.000000"), "{graph}");
+        let normalized = audio_graph(&[AudioInput::new("/tmp/a.wav")], 1, Some("loudnorm=I=-14.00"));
+        assert!(
+            normalized.ends_with("amix=inputs=1:normalize=0:dropout_transition=0[mix];[mix]loudnorm=I=-14.00[aout]"),
+            "{normalized}"
+        );
+    }
+
+    #[test]
+    fn the_loudness_measurement_reads_the_json_block_and_refuses_silence() {
+        let stderr = "[Parsed_loudnorm_0 @ 0x1] \n{\n\t\"input_i\" : \"-23.45\",\n\t\"input_tp\" : \"-4.10\",\n\t\"input_lra\" : \"7.20\",\n\t\"input_thresh\" : \"-33.90\",\n\t\"target_offset\" : \"0.12\"\n}\n";
+        let measured = parse_loudness(stderr).unwrap().unwrap();
+        assert_eq!((measured.integrated_lufs, measured.offset_db), (-23.45, 0.12));
+        assert_eq!((measured.true_peak_dbtp, measured.range_lu), (-4.10, 7.20));
+        assert!(parse_loudness("no json here").is_err());
+        assert!(parse_loudness(&stderr.replace("-23.45", "-inf")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_short_mix_is_measured_with_silence_after_it() {
+        assert_eq!(loudness_measure_filter(-14.0, 0.0), "loudnorm=I=-14.00:TP=-1.50:LRA=11.00:print_format=json");
+        assert!(loudness_measure_filter(-14.0, SHORT_MIX_PAD_S).starts_with("apad=pad_dur=1.00,loudnorm=I=-14.00"));
+    }
+
+    #[test]
+    fn a_long_graph_goes_to_a_file_and_a_short_one_stays_inline() {
+        assert!(matches!(AudioFilter::new("[0:a]anull[aout]".into()).unwrap(), AudioFilter::Inline(_)));
+        let long = AudioFilter::new("x".repeat(MAX_INLINE_GRAPH_BYTES + 1)).unwrap();
+        let AudioFilter::Script(path) = &long else { panic!("a long graph is written to a file") };
+        assert_eq!(std::fs::read_to_string(path).unwrap().len(), MAX_INLINE_GRAPH_BYTES + 1);
+        let mut args = Vec::new();
+        long.push(&mut args);
+        assert_eq!(args[0], "-/filter_complex");
+        assert_eq!(PathBuf::from(&args[1]), path.to_path_buf());
+    }
+
+    #[test]
+    fn a_long_mix_passes_its_graph_as_a_file_and_no_argument_holds_it() {
+        let mut long = config(Codec::H264, "out.mp4");
+        long.audio = (0..200)
+            .map(|index| {
+                let mut clip = AudioInput::new("tick.wav");
+                clip.start_s = index as f64 * 0.1;
+                clip
+            })
+            .collect();
+        let filter = long.filtergraph(None).unwrap().map(AudioFilter::new).transpose().unwrap().unwrap();
+        assert!(matches!(filter, AudioFilter::Script(_)));
+        let args: Vec<String> = long
+            .arguments_with(Some(&filter))
+            .unwrap()
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|arg| arg == "-filter_complex"));
+        assert!(args.iter().all(|arg| arg.len() < 4096), "the graph must not sit in one argument");
+    }
+
+    #[test]
+    fn processing_fields_are_checked_and_loudness_needs_its_measuring_pass() {
+        let rejects = |edit: fn(&mut AudioInput)| {
+            let mut encoder = config(Codec::H264, "out.mp4");
+            let mut audio = AudioInput::new("a.wav");
+            edit(&mut audio);
+            encoder.audio = vec![audio];
+            encoder.validate().is_err()
+        };
+        assert!(rejects(|audio| audio.pan = 1.5));
+        assert!(rejects(|audio| audio.playback_rate = 3.0));
+        assert!(rejects(|audio| audio.pitch_semitones = -13.0));
+        assert!(rejects(|audio| audio.lowpass_hz = Some(0.0)));
+        assert!(rejects(|audio| audio.highpass_hz = Some(24_000.0)));
+        let mut quiet = config(Codec::H264, "out.mp4");
+        quiet.loudness = Some(-80.0);
+        assert!(quiet.validate().is_err());
+        let mut loud = config(Codec::H264, "out.mp4");
+        loud.loudness = Some(-14.0);
+        loud.audio = vec![AudioInput::new("a.wav")];
+        assert!(loud.arguments().is_err(), "a loudness target is applied only after its measuring pass");
+    }
+
+    #[test]
+    fn a_file_read_by_many_clips_is_opened_once_and_split_for_each() {
+        let mut clips = Vec::new();
+        for _ in 0..3 {
+            clips.push(AudioInput::new("/tmp/tick.wav"));
+        }
+        clips.push(AudioInput::new("/tmp/pad.wav"));
+        let graph = audio_graph(&clips, 1, None);
+        assert!(graph.starts_with("[1:a]asplit=3[s0_0][s0_1][s0_2];"), "{graph}");
+        assert!(graph.contains("[s0_2]atrim=start=0.000000") && graph.contains("[2:a]atrim=start=0.000000"), "{graph}");
+        let mut args = Vec::new();
+        push_audio_inputs(&mut args, &clips);
+        let inputs: Vec<&OsStr> =
+            args.iter().map(|arg| arg.as_os_str()).filter(|arg| *arg != OsStr::new("-i")).collect();
+        assert_eq!(inputs, [OsStr::new("/tmp/tick.wav"), OsStr::new("/tmp/pad.wav")]);
     }
 
     #[test]
@@ -1835,7 +2290,7 @@ mod tests {
         clip.trim_start_s = 0.25;
         clip.looped = true;
         clip.loop_offset_s = 0.1;
-        let (graph, _) = audio_graph(&[clip], 1);
+        let graph = audio_graph(&[clip], 1, None);
         assert_eq!(
             graph,
             "[1:a]atrim=start=0.250000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
@@ -1852,7 +2307,7 @@ mod tests {
         clip.loop_length_s = Some(1.0);
         clip.loop_offset_s = 0.5;
         clip.envelope = vec![(0.0, 1.0), (1.0, 0.0)];
-        let (graph, _) = audio_graph(&[clip], 1);
+        let graph = audio_graph(&[clip], 1, None);
         assert_eq!(
             graph,
             "[1:a]atrim=start=0.000000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
@@ -1867,7 +2322,7 @@ mod tests {
     fn a_64_point_envelope_is_a_sum_of_groups_of_16_terms() {
         let mut clip = AudioInput::new("/tmp/a.wav");
         clip.envelope = (0..64).map(|index| (f64::from(index) * 0.1, f64::from(index) / 63.0)).collect();
-        let (graph, _) = audio_graph(&[clip], 1);
+        let graph = audio_graph(&[clip], 1, None);
         let start = graph.find("volume='").expect("a volume expression") + "volume='".len();
         let expression = &graph[start..];
         let expression = &expression[..expression.find("':eval=frame").expect("the end of the expression")];

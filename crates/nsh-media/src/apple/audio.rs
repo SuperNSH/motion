@@ -241,6 +241,18 @@ fn check_clip(clip: &AudioInput) -> Result<(), MediaError> {
             clip.volume
         )));
     }
+    if clip.envelope.iter().any(|&(_, gain)| gain > 1.0) {
+        return Err(MediaError::invalid_config(format!(
+            "audio {} has a volume envelope above 1.0; the native encoder mixes at 1.0 or below; use --encoder ffmpeg",
+            clip.path.display()
+        )));
+    }
+    if clip.pan != 0.0 {
+        return Err(MediaError::invalid_config(format!(
+            "audio {} is panned; the native macOS encoder cannot pan; use --encoder ffmpeg",
+            clip.path.display()
+        )));
+    }
     std::fs::metadata(&clip.path)
         .map_err(|error| MediaError::io(format!("reading audio {}", clip.path.display()), error))?;
     Ok(())

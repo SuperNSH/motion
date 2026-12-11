@@ -17,7 +17,28 @@ export type FrameInfo = {
   animated?: AnimatedNode;
   /** Inside a `<Loop>`: the frame wraps, so the subtree has no single place on the timeline. */
   looped: boolean;
+  loop?: LoopSpan;
 };
+
+export type LoopSpan = { length: number; times: number; start: number; end: number; to: number };
+
+export function narrowLoop(
+  loop: LoopSpan | undefined,
+  start: number,
+  durationInFrames: number | undefined,
+): LoopSpan | undefined {
+  if (loop === undefined || durationInFrames === undefined) return loop;
+  return { ...loop, to: Math.min(loop.to, start - loop.start + durationInFrames) };
+}
+
+export function checkRange(component: string, prop: string, value: number, min: number, max: number): number {
+  if (!Number.isFinite(value) || value < min || value > max) {
+    const range =
+      max === Number.MAX_SAFE_INTEGER ? `a finite number of ${min} or more` : `a finite number from ${min} to ${max}`;
+    throw new Error(`${component}: ${prop} must be ${range}, got ${value}`);
+  }
+  return value;
+}
 
 /** What `useVideoConfig` returns: the selected composition's settings. */
 export type VideoConfig = {
@@ -161,4 +182,13 @@ export function registerComposition(entry: CompositionEntry): void {
 export function unregisterComposition(entry: CompositionEntry): void {
   const list = untracked(() => registry());
   if (list.includes(entry)) registry.set(list.filter((item) => item !== entry));
+}
+
+export function send(name: string, data: unknown): void {
+  if (isLive()) return;
+  try {
+    host.post(name, data);
+  } catch {
+    return;
+  }
 }

@@ -8,11 +8,15 @@ use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
     process::{ChildStdout, Command, Stdio},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -33,6 +37,11 @@ const IDLE_PASSES: u64 = 30;
 const STDERR_LIMIT: usize = 64 * 1024;
 /// How many frames a decoder may read past a keyframe to reach a frame, before it starts at the nearer keyframe.
 const MAX_LEAD_FRAMES: usize = 600;
+const READ_AHEAD: usize = 6;
+const READ_AHEAD_BYTES: usize = 32 * 1024 * 1024;
+const WINDOW_BYTES: usize = 32 * 1024 * 1024;
+const MIN_WINDOW: usize = 1;
+const MAX_WINDOW: usize = 256;
 /// The most decoders a pool runs when every one of them was used in the current pass: beyond the pool's limit, a
 /// frame that is needed now is not evicted.
 pub const HARD_DECODER_CAP: usize = 24;
@@ -56,6 +65,7 @@ pub struct SourceInfo {
     pub pts: Vec<f64>,
     /// The indices of the keyframes, in order.
     pub keys: Vec<usize>,
+    pub last_duration: Option<f64>,
     /// Where the file's timeline starts. ffmpeg's `-ss` counts from here.
     pub start_time: f64,
     /// Whether the file has an audio stream.
@@ -72,6 +82,15 @@ impl SourceInfo {
     /// The number of frames: the length of `pts`.
     pub fn frames(&self) -> usize {
         self.pts.len()
+    }
+
+    pub fn duration(&self) -> Option<f64> {
+        let last = *self.pts.last()?;
+        let held = match self.last_duration.filter(|held| *held > 0.0) {
+            Some(held) => held,
+            None => last - self.pts[self.pts.len().checked_sub(2)?],
+        };
+        Some(last + held)
     }
 
     /// The index of the frame shown at `seconds` on the file's timeline: the last frame that has started by then.
@@ -131,7 +150,7 @@ pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, Med
     };
     let untagged = matches!(video["color_space"].as_str(), None | Some("unknown") | Some("unspecified"));
     let step = parse_fps(video).map_or(0.0, |fps| 1.0 / fps.as_f64());
-    let (times, keys) = frame_times(path, stream, step, killer)?;
+    let (times, keys, last_duration) = frame_times(path, stream, step, killer)?;
     let codec = text(video, "codec_name").unwrap_or_default();
     let vp9_alpha = codec == "vp9" && tag(video, "alpha_mode").as_deref() == Some("1");
     Ok(SourceInfo {
@@ -141,6 +160,7 @@ pub fn probe_source(path: &Path, killer: &DecoderKill) -> Result<SourceInfo, Med
         stream,
         pts: times,
         keys,
+        last_duration,
         start_time: number_f64(&value["format"], "start_time").filter(|start| start.is_finite()).unwrap_or(0.0),
         has_audio: streams.iter().any(|stream| stream["codec_type"].as_str() == Some("audio")),
         vp9_alpha,
@@ -159,48 +179,62 @@ fn frame_times(
     stream: u64,
     step: f64,
     killer: &DecoderKill,
-) -> Result<(Vec<f64>, Vec<usize>), MediaError> {
+) -> Result<(Vec<f64>, Vec<usize>, Option<f64>), MediaError> {
     let select = stream.to_string();
     let packets = ffprobe(
         path,
-        &["-select_streams", &select, "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"],
+        &["-select_streams", &select, "-show_entries", "packet=pts_time,duration_time,flags", "-of", "csv=p=0"],
         killer,
     )?;
-    let mut frames: Vec<(f64, bool)> = {
-        let rows = parse_packet_rows(&String::from_utf8_lossy(&packets));
-        if rows.iter().all(|(pts, _)| pts.is_some()) {
-            rows.into_iter().filter_map(|(pts, key)| pts.map(|pts| (pts, key))).collect()
-        } else {
-            let listing = ffprobe(
-                path,
-                &["-select_streams", &select, "-show_entries", "frame=best_effort_timestamp_time", "-of", "csv=p=0"],
-                killer,
-            )?;
-            // Seeks in such a file are not exact, so its one keyframe is the first: every read starts there.
-            let times = parse_frame_rows(&String::from_utf8_lossy(&listing), step);
-            times.into_iter().enumerate().map(|(index, time)| (time, index == 0)).collect()
-        }
+    let rows = parse_packet_rows(&String::from_utf8_lossy(&packets));
+    let last_duration = rows
+        .iter()
+        .filter_map(|row| Some((row.time?, row.duration)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .and_then(|(_, duration)| duration);
+    let mut frames: Vec<(f64, bool)> = if rows.iter().all(|row| row.time.is_some()) {
+        rows.into_iter().filter_map(|row| Some((row.time?, row.key))).collect()
+    } else {
+        let listing = ffprobe(
+            path,
+            &["-select_streams", &select, "-show_entries", "frame=best_effort_timestamp_time", "-of", "csv=p=0"],
+            killer,
+        )?;
+        // Seeks in such a file are not exact, so its one keyframe is the first: every read starts there.
+        let times = parse_frame_rows(&String::from_utf8_lossy(&listing), step);
+        times.into_iter().enumerate().map(|(index, time)| (time, index == 0)).collect()
     };
     frames.sort_by(|a, b| a.0.total_cmp(&b.0));
     if frames.is_empty() {
         return Err(ffprobe_error(format!("{} has no frame times", path.display())));
     }
     let keys = frames.iter().enumerate().filter(|(_, (_, key))| *key).map(|(index, _)| index).collect();
-    Ok((frames.into_iter().map(|(time, _)| time).collect(), keys))
+    Ok((frames.into_iter().map(|(time, _)| time).collect(), keys, last_duration))
 }
 
-/// The `pts_time,flags` rows of packets, without the discarded ones: each row is a time (if any) and a keyframe.
-fn parse_packet_rows(text: &str) -> Vec<(Option<f64>, bool)> {
+/// The `pts_time,duration_time,flags` rows of packets, without the discarded ones: each row is a time and a duration
+/// (each if any) and a keyframe.
+fn parse_packet_rows(text: &str) -> Vec<PacketRow> {
     text.lines()
         .filter_map(|line| {
-            let (pts, flags) = line.split_once(',')?;
+            let mut fields = line.splitn(3, ',');
+            let (time, duration, flags) = (fields.next()?, fields.next()?, fields.next()?);
             if flags.contains('D') {
                 return None;
             }
-            let time = pts.trim().parse::<f64>().ok().filter(|time| time.is_finite());
-            Some((time, flags.contains('K')))
+            Some(PacketRow {
+                time: time.trim().parse::<f64>().ok().filter(|time| time.is_finite()),
+                duration: duration.trim().parse::<f64>().ok().filter(|duration| duration.is_finite()),
+                key: flags.contains('K'),
+            })
         })
         .collect()
+}
+
+struct PacketRow {
+    time: Option<f64>,
+    duration: Option<f64>,
+    key: bool,
 }
 
 /// The `best_effort_timestamp_time` rows of decoded frames. A frame without a time takes the one before plus a step.
@@ -554,19 +588,109 @@ fn decode_arguments(source: &VideoSource, start: Option<f64>) -> Vec<OsString> {
     args
 }
 
-/// One decoder and the frame it read last.
+type Frame = Result<(usize, Picture), MediaError>;
+
+struct Feed {
+    process: FfmpegProcess,
+    frames: Option<Receiver<Frame>>,
+    worker: Option<JoinHandle<()>>,
+    next: usize,
+}
+
+impl Feed {
+    fn open(source: &VideoSource, start: usize, killer: &DecoderKill, ahead: usize) -> Result<Self, MediaError> {
+        let decoder = Decoder::open(source, start, killer)?;
+        let process = decoder.process.clone();
+        let (width, height) = (source.info().width, source.info().height);
+        let (sender, frames) = mpsc::sync_channel(ahead);
+        let worker = thread::Builder::new()
+            .name("nsh-media-read-ahead".into())
+            .spawn(move || read_ahead(decoder, start, width, height, &sender))
+            .map_err(|error| MediaError::io("spawn the read-ahead thread", error))?;
+        Ok(Self { process, frames: Some(frames), worker: Some(worker), next: start })
+    }
+
+    fn next_frame(&mut self) -> Result<Option<(usize, Picture)>, MediaError> {
+        let Some(frames) = self.frames.as_ref() else {
+            return Ok(None);
+        };
+        match frames.recv() {
+            Ok(Ok((index, picture))) => {
+                self.next = index + 1;
+                Ok(Some((index, picture)))
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => self.ended(),
+        }
+    }
+
+    fn ended(&mut self) -> Result<Option<(usize, Picture)>, MediaError> {
+        let panicked = self.worker.take().is_some_and(|worker| worker.join().is_err());
+        if panicked {
+            return Err(MediaError::io(
+                "reading ffmpeg's frames",
+                std::io::Error::other("the read-ahead thread panicked"),
+            ));
+        }
+        Ok(None)
+    }
+}
+
+fn read_ahead(mut decoder: Decoder, start: usize, width: u32, height: u32, sender: &SyncSender<Frame>) {
+    let frame_len = FrameSize::new(width, height).rgba_len();
+    let mut index = start;
+    loop {
+        let mut buffer = vec![0; frame_len];
+        let frame = match decoder.read_into(&mut buffer) {
+            Ok(true) => Ok((index, Picture { width, height, rgba: Arc::new(buffer) })),
+            Ok(false) => return,
+            Err(error) => Err(error),
+        };
+        let failed = frame.is_err();
+        if sender.send(frame).is_err() || failed {
+            return;
+        }
+        index += 1;
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.process.kill();
+        self.frames = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 struct Reader {
     source: VideoSource,
-    decoder: Option<Decoder>,
-    /// The index of the frame the decoder outputs next.
-    next: usize,
-    /// The last frame kept, with its index.
-    held: Option<(usize, Picture)>,
-    /// The buffer frames are read into while they are skipped, so a skipped frame costs no allocation.
-    scratch: Vec<u8>,
-    /// The pass and the call that last used the reader, for ending idle decoders and for the least recently used.
+    feed: Option<Feed>,
+    window: VecDeque<(usize, Picture)>,
+    window_len: usize,
     pass: u64,
     stamp: u64,
+}
+
+impl Reader {
+    fn held(&self) -> Option<&(usize, Picture)> {
+        self.window.back()
+    }
+
+    fn get(&self, source: &VideoSource, index: usize) -> Option<Picture> {
+        if self.source.path() != source.path() {
+            return None;
+        }
+        self.window.iter().rev().find(|(at, _)| *at == index).map(|(_, picture)| picture.clone())
+    }
+
+    fn push(&mut self, index: usize, picture: Picture) {
+        if self.window.len() == self.window_len {
+            self.window.pop_front();
+        }
+        self.window.push_back((index, picture));
+    }
 }
 
 /// The decoders of a render. A frame is read from the reader whose last frame is nearest before it. Otherwise a
@@ -575,6 +699,7 @@ struct Reader {
 pub struct Decoders {
     killer: DecoderKill,
     limit: usize,
+    ahead: usize,
     readers: Vec<Reader>,
     stamp: u64,
     pass: u64,
@@ -585,7 +710,12 @@ impl Decoders {
     /// A pool that runs at most `limit` decoders, beyond which the cap of `HARD_DECODER_CAP` applies to readers
     /// that frames of the current pass still need; `killer` lists the processes for the render's cancel.
     pub fn new(killer: DecoderKill, limit: usize) -> Self {
-        Self { killer, limit: limit.max(1), readers: Vec::new(), stamp: 0, pass: 0, starts: 0 }
+        Self { killer, limit: limit.max(1), ahead: READ_AHEAD, readers: Vec::new(), stamp: 0, pass: 0, starts: 0 }
+    }
+
+    pub fn with_read_ahead(mut self, frames: usize) -> Self {
+        self.ahead = frames;
+        self
     }
 
     /// The list of running processes the render's cancel kills.
@@ -605,10 +735,8 @@ impl Decoders {
         let slot = self.slot_for(source, k);
         self.readers[slot].stamp = self.stamp;
         self.readers[slot].pass = self.pass;
-        if let Some((at, picture)) = &self.readers[slot].held
-            && *at == k
-        {
-            return Ok(picture.clone());
+        if let Some(picture) = self.readers[slot].get(source, k) {
+            return Ok(picture);
         }
         if self.needs_restart(slot, source, k) {
             self.restart(slot, source, k)?;
@@ -617,8 +745,8 @@ impl Decoders {
             return Ok(picture);
         }
         // ffmpeg ended before frame `k`: the last frame it gave is held.
-        match self.readers[slot].held.clone() {
-            Some((_, picture)) => Ok(picture),
+        match self.readers[slot].held() {
+            Some((_, picture)) => Ok(picture.clone()),
             None => Err(MediaError::FfmpegFailed {
                 status: "no frames".into(),
                 stderr_tail: format!("ffmpeg produced no frame from {}", source.path().display()),
@@ -640,20 +768,19 @@ impl Decoders {
     }
 
     fn live(&self) -> usize {
-        self.readers.iter().filter(|reader| reader.decoder.is_some()).count()
+        self.readers.iter().filter(|reader| reader.feed.is_some()).count()
     }
 
     /// A reader slot for a new decoder: one that has no decoder, else a new one.
     fn free_slot(&mut self, source: &VideoSource) -> usize {
-        if let Some(slot) = self.readers.iter().position(|reader| reader.decoder.is_none()) {
+        if let Some(slot) = self.readers.iter().position(|reader| reader.feed.is_none()) {
             return slot;
         }
         self.readers.push(Reader {
             source: source.clone(),
-            decoder: None,
-            next: 0,
-            held: None,
-            scratch: Vec::new(),
+            feed: None,
+            window: VecDeque::new(),
+            window_len: MIN_WINDOW,
             pass: self.pass,
             stamp: 0,
         });
@@ -670,7 +797,7 @@ impl Decoders {
             .iter()
             .enumerate()
             .filter(|(_, reader)| reader.source.path() == source.path())
-            .filter_map(|(slot, reader)| reader.held.as_ref().map(|(at, _)| (*at, slot)))
+            .filter_map(|(slot, reader)| reader.held().map(|(at, _)| (*at, slot)))
             .filter(|(at, _)| *at <= k && pts[k] - pts[*at] <= AHEAD_LIMIT_S)
             .max();
         if let Some((_, slot)) = near {
@@ -682,7 +809,7 @@ impl Decoders {
             .enumerate()
             .filter(|(_, reader)| reader.source.path() == source.path())
             .max_by_key(|(_, reader)| reader.stamp)
-            .map(|(slot, reader)| (slot, reader.held.as_ref().map(|(at, _)| *at)));
+            .map(|(slot, reader)| (slot, reader.held().map(|(at, _)| *at)));
         if let Some((slot, Some(at))) = last_used
             && at > k
         {
@@ -710,53 +837,57 @@ impl Decoders {
     fn needs_restart(&self, slot: usize, source: &VideoSource, k: usize) -> bool {
         let reader = &self.readers[slot];
         let pts = &source.info().pts;
-        reader.decoder.is_none()
-            || reader.source.path() != source.path()
-            || match &reader.held {
-                None => true,
-                // A jump ahead restarts only when the start lies past what has been read.
-                Some((at, _)) => k < *at || (pts[k] - pts[*at] > AHEAD_LIMIT_S && source.info().decode_start(k) > *at),
-            }
+        let Some(feed) = reader.feed.as_ref() else {
+            return true;
+        };
+        if reader.source.path() != source.path() || k < feed.next {
+            return true;
+        }
+        match reader.held() {
+            None => true,
+            Some((at, _)) => pts[k] - pts[*at] > AHEAD_LIMIT_S && source.info().decode_start(k) > *at,
+        }
     }
 
     /// Starts the reader's decoder at the keyframe that frame `k` decodes from, and reads on from there. The
     /// decoder it replaces is killed and reaped first.
     fn restart(&mut self, slot: usize, source: &VideoSource, k: usize) -> Result<(), MediaError> {
         let start = source.info().decode_start(k);
+        let frame_len = FrameSize::new(source.info().width, source.info().height).rgba_len();
+        let ahead = self.read_ahead_frames(slot, frame_len);
         let reader = &mut self.readers[slot];
-        reader.decoder = None;
-        reader.held = None;
+        reader.feed = None;
+        reader.window.clear();
         reader.source = source.clone();
-        reader.next = start;
-        reader.decoder = Some(Decoder::open(source, start, &self.killer)?);
+        reader.window_len = (WINDOW_BYTES / frame_len.max(1)).clamp(MIN_WINDOW, MAX_WINDOW);
+        reader.feed = Some(Feed::open(source, start, &self.killer, ahead)?);
         self.starts += 1;
         Ok(())
     }
 
-    /// Reads the reader forward to frame `target`, keeping only that frame. `None` when ffmpeg ends first.
+    fn read_ahead_frames(&self, slot: usize, frame_len: usize) -> usize {
+        let others =
+            self.readers.iter().enumerate().filter(|(other, reader)| *other != slot && reader.feed.is_some()).count();
+        (READ_AHEAD_BYTES / frame_len.max(1) / (others + 1)).min(self.ahead)
+    }
+
     fn advance(&mut self, slot: usize, target: usize) -> Result<Option<Picture>, MediaError> {
-        let reader = &mut self.readers[slot];
-        let (width, height) = (reader.source.info().width, reader.source.info().height);
-        let frame_len = FrameSize::new(width, height).rgba_len();
         loop {
-            let Some(decoder) = reader.decoder.as_mut() else {
+            let reader = &mut self.readers[slot];
+            let Some(feed) = reader.feed.as_mut() else {
                 return Ok(None);
             };
-            let index = reader.next;
-            let keep = index == target;
-            let mut buffer = if keep { vec![0; frame_len] } else { std::mem::take(&mut reader.scratch) };
-            buffer.resize(frame_len, 0);
-            if !decoder.read_into(&mut buffer)? {
-                reader.decoder = None;
+            if feed.next > target {
                 return Ok(None);
             }
-            reader.next += 1;
-            if keep {
-                let picture = Picture { width, height, rgba: Arc::new(buffer) };
-                reader.held = Some((index, picture.clone()));
+            let Some((index, picture)) = feed.next_frame()? else {
+                reader.feed = None;
+                return Ok(None);
+            };
+            reader.push(index, picture.clone());
+            if index == target {
                 return Ok(Some(picture));
             }
-            reader.scratch = buffer;
         }
     }
 }
@@ -793,9 +924,11 @@ mod tests {
 
     #[test]
     fn packets_without_a_time_are_not_mixed_with_the_ones_that_have_one() {
-        let rows = parse_packet_rows("N/A,K__\n0.033333,___\n0.066667,___\n0.100000,K_D\n");
+        let rows =
+            parse_packet_rows("N/A,N/A,K__\n0.033333,0.033333,___\n0.066667,0.033333,___\n0.100000,0.033333,K_D\n");
         assert_eq!(rows.len(), 3, "the discarded packet is left out");
-        assert!(rows.iter().any(|(time, _)| time.is_none()), "a packet without a time stays a row");
+        assert!(rows.iter().any(|row| row.time.is_none()), "a packet without a time stays a row");
+        assert_eq!(rows[2].duration, Some(0.033333));
     }
 
     #[test]
@@ -816,6 +949,7 @@ mod tests {
                 pts,
                 keys,
                 start_time,
+                last_duration: None,
                 has_audio: false,
                 vp9_alpha: false,
                 untagged_hd: false,
@@ -864,6 +998,30 @@ mod tests {
         assert_eq!(all.decode_start(2), 2);
         let none = source(vec![0.0, 1.0, 2.0], vec![], 0.0).info().clone();
         assert_eq!(none.decode_start(2), 2);
+    }
+
+    #[test]
+    fn a_source_without_a_last_packet_duration_ends_one_gap_after_its_last_frame() {
+        let info = source(vec![0.0, 0.1, 0.3], vec![0], 0.0).info().clone();
+        assert!((info.duration().unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(source(vec![], vec![], 0.0).info().duration(), None);
+    }
+
+    #[test]
+    fn the_last_packet_duration_is_the_hold_on_the_last_frame_whatever_the_gap_before_it() {
+        let info =
+            SourceInfo { last_duration: Some(0.6), ..source(vec![0.0, 0.12, 0.24], vec![0], 0.0).info().clone() };
+        assert!((info.duration().unwrap() - 0.84).abs() < 1e-9, "{:?}", info.duration());
+    }
+
+    #[test]
+    fn a_one_frame_source_lasts_its_packet_duration_and_no_more() {
+        let still = source(vec![0.0], vec![0], 0.0).info().clone();
+        assert_eq!(still.duration(), None, "a single frame with no packet duration has no span");
+        let untimed = SourceInfo { last_duration: Some(0.0), ..still.clone() };
+        assert_eq!(untimed.duration(), None, "a frame with a zero delay has no span either");
+        let timed = SourceInfo { last_duration: Some(0.04), ..still };
+        assert!((timed.duration().unwrap() - 0.04).abs() < 1e-9);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! `<Video>` pictures. The TSX component draws an `<Image>` from an `asset:/` URL, which the access check accepts:
 //! `asset:/.nsh-motion-video/<t>/<src>`, `t` being the clip's time in whole microseconds and `src` the clip's source
-//! escaped into one path segment (see `escape` in tsx/index.tsx). The engine thread resolves each such image into the
+//! escaped into one path segment (see `escape` in tsx/video.tsx). The engine thread resolves each such image into the
 //! clip's frame at that time, before the list is hashed and painted, and names the image by that frame, so frames
 //! that show the same source frame are held frames.
 
