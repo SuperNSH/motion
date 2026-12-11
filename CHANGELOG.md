@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: `<Video>` takes `loop`, `reverse`, `freezeAt` and a `playbackRate` function; `<AnimatedImage>` plays GIF, WebP and APNG files with their frame delays; `useMediaInfo(src)` reads a file's length and streams. `nsh-media`: each `<Video>` decoder reads ahead on its own thread, and a WebP or APNG file without a container duration is as long as its last frame's delay.
 - `nsh-motion skill` prints a guide that teaches AI coding agents to make videos; `skills/nsh-motion/` holds it.
 - `nsh-motion`: `volume` on `<Audio>` and `<Video>` takes a function of the frame, for fades and ducking, and `<Audio loop>` repeats a clip.
 - `nsh-media`: `AudioInput` has `envelope`, `looped`, `loop_length_s` and `loop_offset_s`.

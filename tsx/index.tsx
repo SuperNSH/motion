@@ -7,8 +7,8 @@
 // NSH compiles components untracked, so `useCurrentFrame()` returns an
 // accessor: read it inside a JSX expression, never once at the top of a
 // component.
-import { cleanup, createAnimatedValue, Easing as NshEasing, effect, host, Image, untracked, Video as NshVideo, View } from "nsh";
-import type { AnimatedNode, JSX, VideoRef, ViewStyle } from "nsh";
+import { cleanup, createAnimatedValue, Easing as NshEasing, effect, Image, untracked, View } from "nsh";
+import type { AnimatedNode, JSX, ViewStyle } from "nsh";
 
 import {
   fpsOverride,
@@ -24,10 +24,12 @@ import {
   registerComposition,
   rootFrame,
   selectedComposition,
+  send,
   type FrameInfo,
   unregisterComposition,
   type VideoConfig,
 } from "./host";
+import { gainOf } from "./gain";
 import { seedMathRandom } from "./math";
 
 export {
@@ -83,6 +85,7 @@ export * from "./charts";
 export * from "./code";
 export * from "./blocks";
 export * from "./schema";
+export * from "./video";
 export { kitCall, useKit } from "./kit";
 
 /** A composition's static description, registered with the driver at mount. */
@@ -109,17 +112,6 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
    */
   motionBlur?: { samples: number; shutterAngle?: number };
 };
-
-/** Posting is best-effort: a real app preview has no driver listening. */
-function send(name: string, data: unknown): void {
-  // The preview has no driver: it posts nothing, so an app that only previews needs no host capability.
-  if (isLive()) return;
-  try {
-    host.post(name, data);
-  } catch {
-    // No host capability: only a real app preview reaches this.
-  }
-}
 
 /**
  * Registers a composition with the driver and renders `component` once the
@@ -448,66 +440,6 @@ export type AudioProps = {
 
 const postedAudio = new Set<string>();
 
-const ENVELOPE_POINTS = 64;
-const ENVELOPE_TOLERANCE = 0.002;
-
-type Gain = { volume: number; envelope: [number, number][] | null };
-
-function sampleGain(volume: (frame: number) => number, frames: number): number[] {
-  const samples: number[] = [];
-  for (let frame = 0; frame < frames; frame++) {
-    const value = untracked(() => volume(frame));
-    if (!Number.isFinite(value) || value < 0 || value > 1) {
-      throw new Error(
-        `volume function returned ${value} at frame ${frame} of its clip: it must return a number from 0 to 1`,
-      );
-    }
-    samples.push(value);
-  }
-  return samples;
-}
-
-function envelopePoints(samples: number[]): [number, number][] {
-  const last = samples.length - 1;
-  const indices = [0, last];
-  const spans: { from: number; to: number; worst: number; deviation: number }[] = [];
-  const addSpan = (from: number, to: number): void => {
-    let worst = -1;
-    let deviation = 0;
-    for (let index = from + 1; index < to; index++) {
-      const line = samples[from] + ((samples[to] - samples[from]) * (index - from)) / (to - from);
-      const distance = Math.abs(samples[index] - line);
-      if (distance > deviation) {
-        worst = index;
-        deviation = distance;
-      }
-    }
-    if (worst >= 0) spans.push({ from, to, worst, deviation });
-  };
-  addSpan(0, last);
-  while (indices.length < ENVELOPE_POINTS) {
-    let widest = -1;
-    for (let index = 0; index < spans.length; index++) {
-      if (widest < 0 || spans[index].deviation > spans[widest].deviation) widest = index;
-    }
-    if (widest < 0 || spans[widest].deviation <= ENVELOPE_TOLERANCE) break;
-    const [span] = spans.splice(widest, 1);
-    indices.push(span.worst);
-    addSpan(span.from, span.worst);
-    addSpan(span.worst, span.to);
-  }
-  indices.sort((a, b) => a - b);
-  return indices.map((frame): [number, number] => [frame, samples[frame]]);
-}
-
-function gainOf(volume: number | ((frame: number) => number), frames: number, fps: number): Gain {
-  if (typeof volume === "number") return { volume, envelope: null };
-  const samples = sampleGain(volume, frames);
-  if (samples.every((value) => value === samples[0])) return { volume: samples[0], envelope: null };
-  const points = envelopePoints(samples).map(([frame, value]): [number, number] => [frame / fps, value]);
-  return { volume: 1, envelope: points };
-}
-
 /**
  * Posts an audio clip to the driver once, at its place on the timeline: `from` frames into the enclosing
  * sequence. `video` marks the sound of a `<Video>`, which the render skips when its file has no audio track.
@@ -515,7 +447,8 @@ function gainOf(volume: number | ((frame: number) => number), frames: number, fp
 function postAudio(info: FrameInfo, fps: number, durationInFrames: number, clip: AudioClip): void {
   const start = info.start + clip.from;
   const end = info.end === Infinity ? null : info.end;
-  const gain = gainOf(clip.volume, Math.max(1, Math.min(info.end, durationInFrames) - start), fps);
+  const frames = Math.max(1, Math.min(info.end, durationInFrames) - start);
+  const gain = gainOf("<Audio>", clip.volume, 0, frames, fps);
   const key = [
     clip.src,
     start,
@@ -525,7 +458,6 @@ function postAudio(info: FrameInfo, fps: number, durationInFrames: number, clip:
     gain.volume,
     JSON.stringify(gain.envelope),
     clip.loop,
-    clip.video,
   ].join("|");
   if (postedAudio.has(key)) return;
   postedAudio.add(key);
@@ -538,7 +470,6 @@ function postAudio(info: FrameInfo, fps: number, durationInFrames: number, clip:
     volume: gain.volume,
     envelope: gain.envelope,
     loop: clip.loop,
-    video: clip.video,
   });
 }
 
@@ -550,7 +481,6 @@ type AudioClip = {
   trimEnd?: number;
   volume: number | ((frame: number) => number);
   loop: boolean;
-  video: boolean;
 };
 
 /**
@@ -571,114 +501,8 @@ export function Audio(props: AudioProps) {
     trimEnd: props.trimEnd,
     volume: props.volume ?? 1,
     loop: props.loop ?? false,
-    video: false,
   });
   return null;
-}
-
-export type VideoProps = {
-  /** The clip: an imported video file (`import clip from "./clip.mp4"`) or an `asset:/…` URL. */
-  src: string;
-  style?: ViewStyle;
-  /** Seconds skipped at the clip's start. */
-  trimStart?: number;
-  /** Where the clip ends, in seconds of the clip. */
-  trimEnd?: number;
-  /** 1 is normal speed. Sound needs 1: at any other rate set `muted`. */
-  playbackRate?: number;
-  /** 0..1; 1 unless set. */
-  volume?: number | ((frame: number) => number);
-  /** No sound. Required inside a `<Loop>` and at a `playbackRate` other than 1. */
-  muted?: boolean;
-  /** How the picture fits its box, as the `objectFit` style takes it. Videos are contained unless set. */
-  resizeMode?: "fill" | "contain" | "cover" | "none" | "scale-down";
-};
-
-/**
- * The URL prefix of a clip's picture. It is an `asset:/` URL, which the access check accepts; the renderer
- * resolves it into the clip's frame. The rest is `<microseconds>/<escaped source>`.
- */
-const VIDEO_URL = "asset:/.nsh-motion-video/";
-
-/**
- * The clip's source as one URL path segment, so that the access check sees no `%` or separator in it: the
- * percent-encoding with `~` written for `%`. The renderer reverses it.
- */
-function escapeSource(src: string): string {
-  return encodeURIComponent(src).replace(/~/g, "%7E").replace(/%/g, "~");
-}
-
-/**
- * The clip's time at local frame `frame`, in whole microseconds. A negative frame shows the first frame. The time
- * holds ten microseconds before `trimEnd` (more than the renderer's rounding), so the picture is the last frame before the end, as the audio ends there.
- */
-function clipMicros(frame: number, fps: number, rate: number, trimStart: number, trimEnd?: number): number {
-  let micros = Math.round((trimStart + (Math.max(frame, 0) / fps) * rate) * 1e6);
-  if (trimEnd !== undefined) micros = Math.min(micros, Math.round(trimEnd * 1e6) - 10);
-  return micros;
-}
-
-/**
- * Shows a frame of a video file at the composition's time. The picture is an `<Image>` whose key names the clip
- * and the time, so the renderer decodes that frame; its sound is posted like `<Audio>`'s unless `muted`.
- */
-export function Video(props: VideoProps) {
-  const info = FrameContext();
-  const config = ConfigContext();
-  const fps = config.fps > 0 ? config.fps : DEFAULT_CONFIG.fps;
-  const rate = props.playbackRate ?? 1;
-  const trimStart = props.trimStart ?? 0;
-  const trimEnd = props.trimEnd;
-  if (!Number.isFinite(rate) || rate <= 0) throw new Error("<Video>: playbackRate must be a positive number");
-  if (!Number.isFinite(trimStart) || trimStart < 0) throw new Error("<Video>: trimStart must be a finite number, not below 0");
-  if (trimEnd !== undefined && (!Number.isFinite(trimEnd) || trimEnd <= trimStart)) {
-    throw new Error("<Video>: trimEnd must be a finite number after trimStart");
-  }
-  const muted = props.muted ?? false;
-  if (!muted && info.looped) {
-    throw new Error("<Video> inside <Loop> plays no sound: a looped clip has no single place on the timeline; set muted");
-  }
-  if (!muted && rate !== 1) {
-    throw new Error("<Video> at a playbackRate other than 1 plays no sound: set muted");
-  }
-  if (!muted) {
-    postAudio(info, fps, config.durationInFrames, {
-      src: props.src,
-      from: 0,
-      trimStart,
-      trimEnd,
-      volume: props.volume ?? 1,
-      loop: false,
-      video: true,
-    });
-  }
-  const frame = useCurrentFrame();
-  const time = () => clipMicros(frame(), fps, rate, trimStart, trimEnd);
-  // An image has no size of its own before its frame is decoded: the box fills its parent unless `style` sizes it.
-  const box = { objectFit: props.resizeMode ?? "contain", width: "100%", height: "100%", ...props.style };
-  if (isLive()) {
-    // A live app (the preview, or a Player) holds NSH's own player paused at the frame; it plays no sound.
-    let player: VideoRef | undefined;
-    effect(() => {
-      const seconds = time() / 1e6;
-      player?.seek(seconds);
-    });
-    return (
-      <NshVideo
-        src={props.src}
-        ref={(node: VideoRef | null) => {
-          player = node ?? undefined;
-          node?.seek(time() / 1e6);
-        }}
-        paused
-        muted
-        style={box}
-      />
-    );
-  }
-  // The key is read in JSX, so the picture follows the frame.
-  const picture = () => `${VIDEO_URL}${time()}/${escapeSource(props.src)}`;
-  return <Image src={picture()} style={box} />;
 }
 
 export type ImgProps = {

@@ -134,3 +134,12 @@ export function unregisterComposition(entry: CompositionEntry): void {
   const list = untracked(() => registry());
   if (list.includes(entry)) registry.set(list.filter((item) => item !== entry));
 }
+
+export function send(name: string, data: unknown): void {
+  if (isLive()) return;
+  try {
+    host.post(name, data);
+  } catch {
+    return;
+  }
+}
