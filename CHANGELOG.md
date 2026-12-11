@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `nsh-motion`: motion blocks (`TitleCard`, `LowerThird`, `StatCard`, `Spotlight`, `QrCode`, device frames, chat and more) from `nsh-motion`, documented in the `blocks` skill page; `init --template` picks a starting composition and `init --format 16:9|9:16|1:1` sets the frame.
 - `nsh-motion skill` prints a guide that teaches AI coding agents to make videos; `skills/nsh-motion/` holds it.
 - `nsh-motion`: `volume` on `<Audio>` and `<Video>` takes a function of the frame, for fades and ducking, and `<Audio loop>` repeats a clip.
 - `nsh-media`: `AudioInput` has `envelope`, `looped`, `loop_length_s` and `loop_offset_s`.

@@ -310,6 +310,21 @@ import { BeatPulse } from "nsh-motion";
 - Decoding needs `ffmpeg`. Sounds longer than 20 minutes fail the render. The limits and the beat tracking are in
   `skills/nsh-motion/reference/audio.md`.
 
+## Blocks
+
+```tsx
+import { Badge, LowerThird, StatCard, TitleCard } from "nsh-motion";
+
+<TitleCard title="Launch day" subtitle="Ready in one file" eyebrow="NEW" durationInFrames={90} />;
+<LowerThird name="Ada Lovelace" title="Analytical engine, 1843" durationInFrames={90} />;
+<StatCard value={12840} suffix="+" label="Frames per minute" />;
+```
+
+Ready-made pieces with one theme object (`accent`, `foreground`, `background`, `fontFamily`): titles, lower thirds, cards,
+stats, lists, a countdown, a progress bar, device frames, a cursor and connector, chat, notifications, a QR code and more.
+Each takes `durationInFrames` and fades out over its last 12 frames. `skills/nsh-motion/reference/blocks.md` lists every
+export, its props and its limits.
+
 ## Shaders
 
 A WGSL program draws a view's box, filters its children, or changes between two pictures. The components come from

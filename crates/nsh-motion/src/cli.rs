@@ -14,7 +14,8 @@ use crate::{
     bundle::{CompileOptions, compile_with},
     compositions_with,
     exact::{ExactOptions, Server},
-    render, render_frames, render_still, runner, scaffold, skill,
+    init::{Aspect, Template, scaffold_with},
+    render, render_frames, render_still, runner, skill,
     watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -60,6 +61,12 @@ enum Cmd {
         /// Replace files that already exist.
         #[arg(long)]
         force: bool,
+        /// The starting composition: blank, captions, explainer, chart, social or product.
+        #[arg(long, value_enum, default_value = "blank")]
+        template: InitTemplate,
+        /// The frame shape of the composition: 16:9, 9:16 or 1:1.
+        #[arg(long, value_enum, default_value = "16:9")]
+        format: InitFormat,
     },
     /// Render a composition to a video file.
     Render(RenderArgs),
@@ -348,6 +355,49 @@ impl From<CodecArg> for Codec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum InitTemplate {
+    Blank,
+    Captions,
+    Explainer,
+    Chart,
+    Social,
+    Product,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum InitFormat {
+    #[value(name = "16:9")]
+    Landscape,
+    #[value(name = "9:16")]
+    Portrait,
+    #[value(name = "1:1")]
+    Square,
+}
+
+impl From<InitTemplate> for Template {
+    fn from(template: InitTemplate) -> Self {
+        match template {
+            InitTemplate::Blank => Self::Blank,
+            InitTemplate::Captions => Self::Captions,
+            InitTemplate::Explainer => Self::Explainer,
+            InitTemplate::Chart => Self::Chart,
+            InitTemplate::Social => Self::Social,
+            InitTemplate::Product => Self::Product,
+        }
+    }
+}
+
+impl From<InitFormat> for Aspect {
+    fn from(format: InitFormat) -> Self {
+        match format {
+            InitFormat::Landscape => Self::Landscape,
+            InitFormat::Portrait => Self::Portrait,
+            InitFormat::Square => Self::Square,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum FormatArg {
     Png,
     Jpeg,
@@ -471,9 +521,9 @@ fn install_interrupt(cancel: Cancel) -> Result<(), Error> {
 
 fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     match command {
-        Cmd::Init { dir, force } => {
+        Cmd::Init { dir, force, template, format } => {
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
-            let scaffolded = scaffold(&dir, force)?;
+            let scaffolded = scaffold_with(&dir, force, template.into(), format.into())?;
             out!("scaffolded {} in {}", names(&scaffolded.files), dir.display());
             out!("next: nsh-motion render video.tsx -o out.mp4");
             Ok(())

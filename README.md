@@ -58,10 +58,12 @@ is unverified until it does.
 
 ## Commands
 
-### `nsh-motion init [dir] [--force]`
+### `nsh-motion init [dir] [--force] [--template NAME] [--format FRAME]`
 
 Writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `dir` (default `.`). Existing files
-are refused unless `--force`.
+are refused unless `--force`. `--template` picks the starting composition: `blank` (default), `captions`, `explainer`,
+`chart`, `social` or `product`. `--format` sets the frame: `16:9` (default, 1920 by 1080), `9:16` (1080 by 1920) or `1:1`
+(1080 by 1080).
 
 ### `nsh-motion render <entry> -o <out>`
 
