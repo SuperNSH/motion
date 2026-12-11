@@ -6,6 +6,7 @@
 - `nsh-motion`: `volume` on `<Audio>` and `<Video>` takes a function of the frame, for fades and ducking, and `<Audio loop>` repeats a clip.
 - `nsh-media`: `AudioInput` has `envelope`, `looped`, `loop_length_s` and `loop_offset_s`.
 - `nsh-motion`: `<Captions>`, `captionPages`, `parseSrt` and `parseVtt`: captions that highlight each word as it is spoken.
+- `nsh-motion`: `<Captions>` takes `mode` (`word`, `highlight`, `karaoke`, `reveal`, `pop`, `pill`), `preset` (`clean`, `news`, `neon`, `tiktok`), `placement`, `safeArea`, `maxLines`, `spokenStyle`, `upcomingStyle` and `renderWord`; `captionPages` takes `maxEm` and makes overlapping pages wait for the page before them; `chunkCaptions`, `serializeSrt` and `serializeVtt` write cues; `captionsFromWhisper`, `captionsFromOpenAi` and `captionsFromElevenLabs` read speech-to-text JSON. Han and Kana text splits per character.
 - `install.sh`, `install.ps1` and a release workflow for prebuilt programs. The release binary is stripped of symbols.
 - `nsh-motion`: `render -o out.gif` writes an animated GIF. `nsh-media`: `Codec::Gif`, `Container::Gif`, `PixelFormat::Pal8`; `RenderSummary::audio_left_out`.
 - `nsh-render`: characters that neither a registered font nor Inter has (emoji, Chinese, Arabic) are drawn with the machine's fonts instead of boxes, with one warning.

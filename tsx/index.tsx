@@ -61,12 +61,26 @@ export {
 export {
   Captions,
   captionPages,
+  type CaptionMode,
+  type CaptionPage,
+  type CaptionPlacement,
+  type CaptionPreset,
+  type CaptionsProps,
+  type CaptionWordState,
+} from "./captions";
+export {
+  captionsFromElevenLabs,
+  captionsFromOpenAi,
+  captionsFromWhisper,
+  chunkCaptions,
   parseSrt,
   parseVtt,
-  type CaptionPage,
-  type CaptionsProps,
+  serializeSrt,
+  serializeVtt,
+  type CaptionCue,
   type CaptionWord,
-} from "./captions";
+  type ChunkCaptionsOptions,
+} from "./caption-io";
 
 export * from "./timing";
 export * from "./easing";
@@ -76,7 +90,6 @@ export * from "./keyframes";
 export * from "./animate";
 export * from "./timeline";
 export * from "./camera";
-export * from "./caption-io";
 export * from "./text";
 export * from "./path";
 export * from "./shapes";

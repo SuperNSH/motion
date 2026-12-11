@@ -1,14 +1,8 @@
 import { mount, Text } from "nsh";
 import { AbsoluteFill, Composition } from "nsh-motion";
 
-import {
-  captionPageAt,
-  captionPages,
-  captionWordAt,
-  parseSrt,
-  parseVtt,
-  startsRightToLeft,
-} from "../../../../tsx/captions.tsx";
+import { parseSrt, parseVtt } from "../../../../tsx/caption-io.ts";
+import { captionPageAt, captionPages, captionWordAt, startsRightToLeft } from "../../../../tsx/captions.tsx";
 
 const failures: string[] = [];
 const equal = (name: string, actual: unknown, expected: unknown) => {
@@ -133,8 +127,16 @@ equal("vtt words without times share the cue by length", parseVtt("WEBVTT\n\n00:
   word("bb", 167, 500),
   word("ccc", 500, 1000),
 ]);
-equal("a script without spaces is one word", parseVtt("WEBVTT\n\n00:00.000 --> 00:02.000\n你好世界"), [
-  word("你好世界", 0, 2000),
+equal("a script without spaces splits into one word per character", parseVtt("WEBVTT\n\n00:00.000 --> 00:02.000\n你好世界"), [
+  word("你", 0, 500),
+  word("好", 500, 1000),
+  word("世", 1000, 1500),
+  word("界", 1500, 2000),
+]);
+equal("closing punctuation stays with the character before it", parseVtt("WEBVTT\n\n00:00.000 --> 00:02.000\n你好。「世」"), [
+  word("你", 0, 333),
+  word("好。", 333, 1000),
+  word("「世」", 1000, 2000),
 ]);
 throwsWith("vtt needs its header", "must start with WEBVTT", () => parseVtt("00:00.000 --> 00:01.000\nhi"));
 
@@ -177,18 +179,35 @@ equal("a page ends at its longest word, not its last", captionPages([word("a", 0
   { startMs: 0, endMs: 1000, words: [word("a", 0, 1000), word("b", 100, 300)] },
 ]);
 equal(
-  "overlapping words cut the earlier page",
+  "overlapping words wait for the page before them",
   captionPages([word("a", 0, 1000), word("b", 100, 300), word("c", 400, 500)], { maxWords: 1 }),
   [
-    { startMs: 0, endMs: 100, words: [word("a", 0, 1000)] },
-    { startMs: 100, endMs: 400, words: [word("b", 100, 300)] },
-    { startMs: 400, endMs: 500, words: [word("c", 400, 500)] },
+    { startMs: 0, endMs: 1000, words: [word("a", 0, 1000)] },
+    { startMs: 1000, endMs: 1200, words: [word("b", 1000, 1200)] },
+    { startMs: 1200, endMs: 1300, words: [word("c", 1200, 1300)] },
   ],
 );
-equal("pages are made from sorted words", captionPages([word("b", 100, 200), word("a", 0, 100)], { maxWords: 1 }), [
-  { startMs: 0, endMs: 100, words: [word("a", 0, 100)] },
+equal("pages keep the order their words are given in", captionPages([word("b", 100, 200), word("a", 0, 100)], { maxWords: 1 }), [
   { startMs: 100, endMs: 200, words: [word("b", 100, 200)] },
+  { startMs: 200, endMs: 300, words: [word("a", 200, 300)] },
 ]);
+equal(
+  "a page holds no more em than maxEm, with 0.3 em between words",
+  captionPages([word("ab", 0, 100), word("cd", 100, 200), word("ef", 200, 300)], { maxEm: 1.5 }).map((page) => page.words.length),
+  [1, 1, 1],
+);
+equal(
+  "maxEm lets words share a page while they fit",
+  captionPages([word("ab", 0, 100), word("cd", 100, 200), word("ef", 200, 300)], { maxEm: 2.8 }).map((page) => page.words.length),
+  [2, 1],
+);
+equal(
+  "joined CJK characters add no gap and count as one word",
+  captionPages([word("一", 0, 100), word("二", 100, 200), word("三", 200, 300), word("四", 300, 400), word("五", 400, 500)], {
+    maxWords: 2,
+  }).map((page) => page.words.length),
+  [5],
+);
 equal("no words make no pages", captionPages([]), []);
 throwsWith("maxWords below one", "maxWords", () => captionPages(words, { maxWords: 0 }));
 
