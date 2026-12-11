@@ -11,6 +11,7 @@ pub mod code {
     pub const INVALID: &str = "ERR_MOTION_INVALID";
     pub const CANCELLED: &str = "ERR_MOTION_CANCELLED";
     pub const RUNNER: &str = "ERR_MOTION_RUNNER";
+    pub const BATCH: &str = "ERR_MOTION_BATCH";
 }
 
 /// Everything that can go wrong compiling a composition or driving its frames.
@@ -50,6 +51,10 @@ pub enum Error {
     Render(nsh_render::RenderError),
     /// The render was stopped through its [`Cancel`](crate::Cancel) handle; no output was kept.
     Cancelled,
+    Batch {
+        failed: usize,
+        rows: usize,
+    },
 }
 
 impl Error {
@@ -67,6 +72,7 @@ impl Error {
             Self::Media(error) => error.code(),
             Self::Render(error) => error.code(),
             Self::Cancelled => code::CANCELLED,
+            Self::Batch { .. } => code::BATCH,
         }
     }
 
@@ -135,6 +141,7 @@ impl fmt::Display for Error {
             Self::Media(error) => write!(f, "{error}"),
             Self::Render(error) => write!(f, "{error}"),
             Self::Cancelled => write!(f, "{code}: the render was cancelled"),
+            Self::Batch { failed, rows } => write!(f, "{code}: {failed} of {rows} rows failed"),
         }
     }
 }

@@ -29,6 +29,7 @@ import {
   type VideoConfig,
 } from "./host";
 import { seedMathRandom } from "./math";
+import type { SchemaType } from "./schema";
 
 export {
   Easing,
@@ -108,6 +109,7 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
    * at most 360 (default 180). Off unless set; `--motion-blur` on the command line overrides it.
    */
   motionBlur?: { samples: number; shutterAngle?: number };
+  schema?: SchemaType<unknown>;
 };
 
 /** Posting is best-effort: a real app preview has no driver listening. */
@@ -128,6 +130,9 @@ function send(name: string, data: unknown): void {
 export function Composition<P extends object>(props: CompositionProps<P>) {
   const id = props.id;
   const seed = props.seed;
+  if (props.schema !== undefined && (props.schema === null || typeof props.schema.parse !== "function")) {
+    throw new Error(`Composition "${id}" takes a schema from Schema.object({...}), got ${String(props.schema)}`);
+  }
   // `--fps` overrides the composition's own frame rate everywhere below: the registration, the window, the clock.
   const fps = fpsOverride ?? props.fps;
   // Every mount registers; the driver rejects two compositions with one id.
@@ -140,6 +145,7 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
     seed: typeof seed === "number" && Number.isFinite(seed) ? seed : null,
     background: props.background ?? null,
     motionBlur: props.motionBlur ?? null,
+    schema: props.schema?.describe() ?? null,
   });
   if (typeof seed === "number" && Number.isFinite(seed)) seedMathRandom(seed);
   if (isPreview()) {
@@ -152,6 +158,7 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
       background: props.background,
       component: props.component as unknown as CompositionEntry["component"],
       defaultProps: (props.defaultProps ?? {}) as Record<string, unknown>,
+      schema: props.schema,
     };
     registerComposition(entry);
     cleanup(() => unregisterComposition(entry));
@@ -180,10 +187,24 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
   // The renderer's --props override wins over the defaults; read in JSX so a
   // late message still re-renders the mounted composition.
   const merged = () => ({ ...defaults, ...(propsOverride() ?? {}) }) as P;
+  const checked = (): P | null => {
+    if (props.schema === undefined) return merged();
+    try {
+      return props.schema.parse(merged()) as P;
+    } catch (error) {
+      cancelRender(`Composition "${id}": ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+  };
   return (
     <ConfigContext.Provider value={config}>
       <FrameContext.Provider value={{ ...rootFrame, animated: clock }}>
-        <If when={current()}>{() => <Component {...merged()} />}</If>
+        <If when={current()}>
+          {() => {
+            const values = checked();
+            return values === null ? null : <Component {...values} />;
+          }}
+        </If>
       </FrameContext.Provider>
     </ConfigContext.Provider>
   );

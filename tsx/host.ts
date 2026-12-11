@@ -1,6 +1,7 @@
 // Shared state between the authoring API and the driver: the current frame,
 // the selected composition, and the messages posted to the host.
 import { context, host, signal, untracked, type AnimatedNode } from "nsh";
+import type { SchemaType } from "./schema";
 
 /** Where a subtree sits on the composition's timeline, in frames. */
 export type FrameInfo = {
@@ -61,6 +62,7 @@ export type CompositionEntry = {
   /** The component the composition renders, and the props it takes when none are given. */
   component: (props: Record<string, unknown>) => unknown;
   defaultProps: Record<string, unknown>;
+  schema?: SchemaType<unknown>;
 };
 
 let previewing = false;

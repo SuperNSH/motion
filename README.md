@@ -110,9 +110,30 @@ Renders a PNG sequence (`frame-00000.png`, zero-padded, named by composition fra
 writes `frame-00000.jpg` instead, composited over black. `--motion-blur` and `--shutter` work as they do for `render`,
 and so do `--composition`, `--props`, `--fps` and `--system-fonts`.
 
-### `nsh-motion compositions <entry>`
+### `nsh-motion compositions <entry> [--json]`
 
-Lists each composition's id, size, fps, duration and seconds.
+Lists each composition's id, size, fps, duration and seconds, and a `props:` line for each props schema.
+
+### `nsh-motion batch <entry> --data rows.jsonl|rows.json|rows.csv -o "out/{id}.mp4" [--skip-existing] [--keep-going] [--composition ID] [--scale F] [--json]`
+
+Renders one video per data row, each row's fields as the props of one composition render. `-o` names the output: the
+directory stays, and `{id}` (the row's `id`, or its position) and `{index}` (its position) fill the file name. Rows
+render one after another; the batch stops at the first failed row unless `--keep-going` is given, and `--skip-existing`
+leaves out a row whose video exists. Exit status is 0 when every row rendered or was skipped, 1 when a row failed, and
+130 when interrupted. The data formats, the file-name rules and the `--json` lines are in `skills/nsh-motion/reference/data.md`.
+
+### `nsh-motion doctor [--json]`
+
+Checks ffmpeg and ffprobe, the encoders the renders use, the platform's native encoder, the fonts, a GPU adapter and the
+painter count. A failed check exits 1; a warning does not.
+
+### `nsh-motion mcp`
+
+Serves the `compositions`, `still`, `render` and `skill` tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent.
+Paths must stay inside the working directory. Each tool takes the arguments of its command as JSON, with `props` as an object; an unknown argument is refused.
+
+`--json` on `render`, `still`, `frames`, `compositions`, `inspect`, `batch` and `doctor` prints one JSON object per line on
+stdout; a failure prints an `error` line with its `code`. Other messages go to stderr.
 
 ### `nsh-motion skill [-o SKILL.md] [--force]`
 
@@ -196,6 +217,7 @@ does not take is a usage error (exit 2). Other failures exit 1, and an interrupt
 | `ERR_MOTION_INVALID` | a render job cannot run as given: a bad scale, frame range or audio source |
 | `ERR_MOTION_CANCELLED` | the render was stopped (Ctrl-C, SIGTERM, SIGHUP or a cancel handle) |
 | `ERR_MOTION_RUNNER` | an app's Rust runner cannot be written, built or started |
+| `ERR_MOTION_BATCH` | one or more rows of a `batch` failed; the rows that rendered are kept |
 | `ERR_MEDIA_FFMPEG_NOT_FOUND` | ffmpeg is not found; set `FFMPEG` or put it on `PATH` |
 | `ERR_MEDIA_FFMPEG_FAILED` | ffmpeg exited with an error; the message carries its status and the end of its stderr |
 | `ERR_MEDIA_FFPROBE_NOT_FOUND` | ffprobe is not found; set `FFPROBE` or put it on `PATH` |

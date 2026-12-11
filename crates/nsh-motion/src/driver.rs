@@ -55,6 +55,7 @@ pub struct CompositionMeta {
     pub background: Color,
     /// Motion blur the composition asked for; `None` leaves frames sharp.
     pub motion_blur: Option<MotionBlur>,
+    pub schema: Option<Value>,
 }
 
 impl CompositionMeta {
@@ -749,6 +750,10 @@ fn parse_composition(data: &Value) -> Result<CompositionMeta, String> {
         },
         background,
         motion_blur,
+        schema: match data.get("schema") {
+            None | Some(Value::Null) => None,
+            Some(schema) => Some(schema.clone()),
+        },
     })
 }
 

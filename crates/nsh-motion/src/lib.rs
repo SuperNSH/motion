@@ -5,17 +5,21 @@
 
 mod app_log;
 pub mod assets;
+mod batch;
 pub mod bundle;
 #[doc(hidden)]
 pub mod cli;
+mod doctor;
 pub mod driver;
 pub mod error;
 pub mod exact;
 mod gpu_views;
 pub mod init;
 mod kit;
+mod mcp;
 pub mod preview;
 pub mod render;
+mod report;
 mod runner;
 mod skill;
 mod video;
