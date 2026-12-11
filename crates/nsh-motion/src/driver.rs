@@ -32,6 +32,7 @@ use crate::{assets::AssetResolver, bundle::Bundle, error::Error, kit::Kit};
 pub const FRAME_EVENT: &str = "nsh-motion:frame";
 pub const SELECT_EVENT: &str = "nsh-motion:select";
 pub const PROPS_EVENT: &str = "nsh-motion:props";
+pub const RESOLVE_EVENT: &str = "nsh-motion:resolve";
 /// The host functions the authoring module posts to.
 pub const COMPOSITION_POST: &str = "nsh-motion:composition";
 pub const AUDIO_POST: &str = "nsh-motion:audio";
@@ -144,10 +145,71 @@ impl Default for DriverOptions {
 
 #[derive(Default)]
 struct Shared {
-    compositions: Vec<CompositionMeta>,
+    entries: Vec<Entry>,
     audio: Vec<AudioClip>,
     delays: BTreeMap<u64, String>,
     errors: Vec<String>,
+    metadata_failure: Option<String>,
+}
+
+enum Entry {
+    Pending { id: String, token: u64 },
+    Ready(CompositionMeta),
+}
+
+impl Entry {
+    fn id(&self) -> &str {
+        match self {
+            Self::Pending { id, .. } => id,
+            Self::Ready(meta) => &meta.id,
+        }
+    }
+}
+
+enum Post {
+    Static(CompositionMeta),
+    Pending { id: String, token: u64 },
+    Resolved { meta: CompositionMeta, token: u64 },
+    Failed { id: String, token: u64, message: String },
+}
+
+fn apply_post(shared: &mut Shared, post: Post) {
+    match post {
+        Post::Static(meta) => register(shared, Entry::Ready(meta)),
+        Post::Pending { id, token } => register(shared, Entry::Pending { id, token }),
+        Post::Resolved { meta, token } => {
+            let slot = shared.entries.iter().position(
+                |entry| matches!(entry, Entry::Pending { id, token: pending } if *id == meta.id && *pending == token),
+            );
+            match slot {
+                Some(index) => shared.entries[index] = Entry::Ready(meta),
+                None => {
+                    shared.errors.push(format!("calculateMetadata of `{}` resolved without a pending request", meta.id))
+                }
+            }
+        }
+        Post::Failed { id, token, message } => {
+            let pending = shared.entries.iter().any(|entry| {
+                matches!(entry, Entry::Pending { id: pending_id, token: pending } if *pending_id == id && *pending == token)
+            });
+            if pending {
+                if shared.metadata_failure.is_none() {
+                    shared.metadata_failure = Some(message);
+                }
+            } else {
+                shared.errors.push(message);
+            }
+        }
+    }
+}
+
+fn register(shared: &mut Shared, entry: Entry) {
+    if shared.entries.iter().any(|known| known.id() == entry.id()) {
+        let id = entry.id().to_owned();
+        shared.errors.push(format!("two compositions registered the id `{id}`"));
+    } else {
+        shared.entries.push(entry);
+    }
 }
 
 #[derive(Clone, Default)]
@@ -287,7 +349,14 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     /// The compositions the bundle registered, in source order.
     pub fn compositions(&self) -> Vec<CompositionMeta> {
-        lock(&self.shared).compositions.clone()
+        lock(&self.shared)
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Ready(meta) => Some(meta.clone()),
+                Entry::Pending { .. } => None,
+            })
+            .collect()
     }
 
     /// The composition being driven, once [`Driver::select`] ran.
@@ -348,6 +417,48 @@ impl<M: TextEngine + 'static> Driver<M> {
         Ok(())
     }
 
+    pub fn resolve_compositions(&mut self, only: Option<&str>) -> Result<(), Error> {
+        let pending: Vec<String> = lock(&self.shared)
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Pending { id, .. } if only.is_none_or(|wanted| wanted == id.as_str()) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        for id in pending {
+            self.host.send(RESOLVE_EVENT, Value::String(id.clone())).map_err(Error::engine)?;
+            self.await_resolved(&id)?;
+        }
+        Ok(())
+    }
+
+    fn await_resolved(&mut self, id: &str) -> Result<(), Error> {
+        let started = Instant::now();
+        loop {
+            self.check_cancel()?;
+            self.settle()?;
+            self.drain()?;
+            if !self.is_pending(id) {
+                return Ok(());
+            }
+            if started.elapsed() >= self.options.delay_timeout {
+                return Err(Error::Metadata(format!(
+                    "calculateMetadata of `{id}` did not resolve within {} ms",
+                    self.options.delay_timeout.as_millis()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn is_pending(&self, id: &str) -> bool {
+        lock(&self.shared)
+            .entries
+            .iter()
+            .any(|entry| matches!(entry, Entry::Pending { id: pending, .. } if pending == id))
+    }
+
     /// Selects a composition by id (`None`: the first registered) and mounts
     /// it. The root view resizes to the composition's width and height before
     /// the select message reaches the app.
@@ -355,18 +466,19 @@ impl<M: TextEngine + 'static> Driver<M> {
         if self.steps > 0 || self.selected.is_some() {
             return Err(Error::composition("the composition is already selected"));
         }
+        let first = lock(&self.shared).entries.first().map(|entry| entry.id().to_owned());
+        self.resolve_compositions(id.or(first.as_deref()))?;
         let meta = {
-            let shared = lock(&self.shared);
+            let compositions = self.compositions();
             match id {
-                Some(id) => shared.compositions.iter().find(|c| c.id == id).cloned().ok_or_else(|| {
-                    let known: Vec<&str> = shared.compositions.iter().map(|c| c.id.as_str()).collect();
+                Some(id) => compositions.iter().find(|c| c.id == id).cloned().ok_or_else(|| {
+                    let known: Vec<&str> = compositions.iter().map(|c| c.id.as_str()).collect();
                     Error::composition(format!(
                         "no composition `{id}` (registered: {})",
                         if known.is_empty() { "none".to_owned() } else { known.join(", ") }
                     ))
                 })?,
-                None => shared
-                    .compositions
+                None => compositions
                     .first()
                     .cloned()
                     .ok_or_else(|| Error::composition("the bundle registered no <Composition>"))?,
@@ -624,6 +736,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             return Err(Error::engine(format!("the app failed: {message}")));
         }
         let shared = lock(&self.shared);
+        if let Some(message) = shared.metadata_failure.as_ref() {
+            return Err(Error::Metadata(message.clone()));
+        }
         if let Some(message) = shared.errors.first() {
             return Err(Error::composition(message.clone()));
         }
@@ -666,16 +781,12 @@ fn frame_duration(position: f64, fps: f64) -> Duration {
 
 fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
     let state = shared.clone();
-    host.handle(COMPOSITION_POST, move |call| match parse_composition(call.data()) {
-        Ok(meta) => {
-            let mut state = lock(&state);
-            if state.compositions.iter().any(|c| c.id == meta.id) {
-                state.errors.push(format!("two compositions registered the id `{}`", meta.id));
-            } else {
-                state.compositions.push(meta);
-            }
+    host.handle(COMPOSITION_POST, move |call| {
+        let mut shared = lock(&state);
+        match parse_post(call.data()) {
+            Ok(post) => apply_post(&mut shared, post),
+            Err(message) => shared.errors.push(message),
         }
-        Err(message) => lock(&state).errors.push(message),
     });
     let state = shared.clone();
     host.handle(AUDIO_POST, move |call| match parse_audio(call.data()) {
@@ -750,6 +861,30 @@ fn parse_composition(data: &Value) -> Result<CompositionMeta, String> {
         background,
         motion_blur,
     })
+}
+
+fn parse_post(data: &Value) -> Result<Post, String> {
+    let token = || {
+        data.get("token").and_then(Value::as_u64).ok_or_else(|| "a <Composition> posted no metadata token".to_owned())
+    };
+    let id = || {
+        data.get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "a <Composition> registered no id".to_owned())
+    };
+    match data.get("state").and_then(Value::as_str) {
+        None => parse_composition(data).map(Post::Static),
+        Some("pending") => Ok(Post::Pending { id: id()?, token: token()? }),
+        Some("resolved") => Ok(Post::Resolved { meta: parse_composition(data)?, token: token()? }),
+        Some("failed") => Ok(Post::Failed {
+            id: id()?,
+            token: token()?,
+            message: data.get("message").and_then(Value::as_str).unwrap_or("calculateMetadata failed").to_owned(),
+        }),
+        Some(state) => Err(format!("a <Composition> posted the unknown state {state:?}")),
+    }
 }
 
 fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {

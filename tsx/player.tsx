@@ -3,7 +3,7 @@
 import { cleanup, createAnimatedValue, effect, signal, Text, token, untracked, View, type JSX, type Signal, type ViewStyle } from "nsh";
 import { Button, Slider } from "nsh/base";
 
-import { type CompositionEntry, ConfigContext, enableLive, FrameContext, type FrameInfo } from "./host";
+import { absoluteFrame, type CompositionEntry, ConfigContext, enableLive, FrameContext, type FrameInfo } from "./host";
 import { clampFrame, clampMarks, fitStage, PLAYBACK_RATES, playbackFrame, playheadLabel, playRange } from "./playback";
 
 // Importing the player makes the app live: a Player is NSH's own player, so nothing is posted to a host and <Video>
@@ -244,7 +244,16 @@ function CompositionStage(props: { entry: CompositionEntry; frame: () => number 
     fps: entry.fps,
     durationInFrames: entry.durationInFrames,
   };
-  const info: FrameInfo = { frame: props.frame, start: 0, end: Infinity, animated: clock, looped: false };
+  const info: FrameInfo = {
+    frame: props.frame,
+    start: 0,
+    end: Infinity,
+    rate: 1,
+    trimBefore: 0,
+    toAbsolute: absoluteFrame,
+    animated: clock,
+    looped: false,
+  };
   const Component = entry.component;
   return (
     <ConfigContext.Provider value={config}>

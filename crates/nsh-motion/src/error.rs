@@ -5,6 +5,7 @@ pub mod code {
     pub const BUNDLE: &str = "ERR_MOTION_BUNDLE";
     pub const ENGINE: &str = "ERR_MOTION_ENGINE";
     pub const COMPOSITION: &str = "ERR_MOTION_COMPOSITION";
+    pub const METADATA: &str = "ERR_MOTION_METADATA";
     pub const FRAME_ORDER: &str = "ERR_MOTION_FRAME_ORDER";
     pub const DELAY_RENDER: &str = "ERR_MOTION_DELAY_RENDER";
     pub const IO: &str = "ERR_MOTION_IO";
@@ -25,6 +26,7 @@ pub enum Error {
     Engine(String),
     /// No composition registered, a duplicate id, or an unknown id.
     Composition(String),
+    Metadata(String),
     /// Frames must be stepped in order from 0.
     FrameOrder {
         expected: u32,
@@ -59,6 +61,7 @@ impl Error {
             Self::Bundle { .. } => code::BUNDLE,
             Self::Engine(_) => code::ENGINE,
             Self::Composition(_) => code::COMPOSITION,
+            Self::Metadata(_) => code::METADATA,
             Self::FrameOrder { .. } => code::FRAME_ORDER,
             Self::DelayRenderTimeout { .. } => code::DELAY_RENDER,
             Self::Io { .. } => code::IO,
@@ -115,7 +118,9 @@ impl fmt::Display for Error {
         let code = self.code();
         match self {
             Self::Bundle { entry, message } => write!(f, "{code}: {}: {message}", entry.display()),
-            Self::Engine(message) | Self::Composition(message) => write!(f, "{code}: {message}"),
+            Self::Engine(message) | Self::Composition(message) | Self::Metadata(message) => {
+                write!(f, "{code}: {message}")
+            }
             Self::FrameOrder { expected, got } => {
                 write!(f, "{code}: expected frame {expected}, got {got}: step frames in order from 0")
             }

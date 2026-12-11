@@ -191,7 +191,7 @@ fn frames(composition: &str, range: Option<FrameRange>, workers: usize) -> (Vec<
     let renders = Arc::new(AtomicU32::new(0));
     let mut job = FramesJob::new(fixture(), &output);
     job.composition = Some(composition.to_owned());
-    job.frames = range;
+    job.frames = range.map(|range| range.into());
     job.concurrency = Some(workers);
     job.extensions = extensions(&renders);
     render_frames(&job, |_| {}).expect("renders");
@@ -205,7 +205,7 @@ fn hashes(composition: &str, range: FrameRange) -> Vec<String> {
     let hashes = dir.path().join("hashes.txt");
     let mut job = RenderJob::new(fixture(), &output);
     job.composition = Some(composition.to_owned());
-    job.frames = Some(range);
+    job.frames = Some(range.into());
     job.concurrency = Some(1);
     job.frame_hashes = Some(hashes.clone());
     job.hardware = Hardware::Software;
@@ -366,7 +366,7 @@ fn a_gpu_view_render_hashes_match_for_one_and_four_workers() {
         let hashes = dir.path().join(format!("{name}.txt"));
         let mut job = RenderJob::new(fixture(), &output);
         job.composition = Some("clear".to_owned());
-        job.frames = FrameRange::new(0, 3).ok();
+        job.frames = FrameRange::new(0, 3).ok().map(|range| range.into());
         job.concurrency = Some(workers);
         job.frame_hashes = Some(hashes.clone());
         job.hardware = Hardware::Software;

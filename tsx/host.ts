@@ -10,6 +10,9 @@ export type FrameInfo = {
   start: number;
   /** Absolute frame where it ends (exclusive); `Infinity` without a duration. */
   end: number;
+  rate: number;
+  trimBefore: number;
+  toAbsolute: (localFrame: number) => number;
   /** The same frame as an animated value, read by styles without JS; absent outside a composition. */
   animated?: AnimatedNode;
   /** Inside a `<Loop>`: the frame wraps, so the subtree has no single place on the timeline. */
@@ -40,12 +43,37 @@ host.on("nsh-motion:props", (value: unknown) => {
   driverProps.set(value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null);
 });
 
+const resolveRequested = signal<string | null>(null);
+host.on("nsh-motion:resolve", (value: unknown) => {
+  resolveRequested.set(String(value));
+});
+export const resolveRequest = resolveRequested;
+
+let metadataTokens = 0;
+
+export function nextMetadataToken(): number {
+  metadataTokens += 1;
+  return metadataTokens;
+}
+
 /** Reads the composition the driver selected; `null` before it selects one. */
 export const selectedComposition = selected;
 /** Props the renderer overrides the composition's defaults with. */
 export const propsOverride = driverProps;
 /** The frame context outside any composition: absolute frames. */
-export const rootFrame: FrameInfo = { frame: () => currentFrame(), start: 0, end: Infinity, looped: false };
+export function absoluteFrame(frame: number): number {
+  return frame;
+}
+
+export const rootFrame: FrameInfo = {
+  frame: () => currentFrame(),
+  start: 0,
+  end: Infinity,
+  rate: 1,
+  trimBefore: 0,
+  toAbsolute: absoluteFrame,
+  looped: false,
+};
 export const FrameContext = context<FrameInfo>(rootFrame);
 export const ConfigContext = context<VideoConfig>(DEFAULT_CONFIG);
 

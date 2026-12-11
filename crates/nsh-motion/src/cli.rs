@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    Cancel, Driver, Error, Extensions, FrameRange, FramesJob, ImageFormat, MotionBlur, Progress, RenderJob, StillJob,
+    Cancel, Driver, Error, Extensions, FrameSpan, FramesJob, ImageFormat, MotionBlur, Progress, RenderJob, StillJob,
     bundle::{CompileOptions, compile_with},
     compositions_with,
     exact::{ExactOptions, Server},
@@ -114,9 +114,13 @@ struct RenderArgs {
     /// (H.264, HEVC, VP9).
     #[arg(long, value_enum, default_value = "auto")]
     encoder: EncoderArg,
-    /// Render only these frames, both ends included: 30-59.
+    /// Render only these frames, both ends included: 30-59, or a span in seconds (1.5s..4s), percent (10%..50%),
+    /// from a bound to the end (90..) or to the start (..end).
     #[arg(long, value_parser = parse_range)]
-    frames: Option<FrameRange>,
+    frames: Option<FrameSpan>,
+    /// How long a delayRender may hold a frame before the render fails, in seconds: 30 unless set.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_timeout)]
+    timeout: Option<Duration>,
     /// Painter threads, 1-256; defaults to min(8, cores).
     #[arg(long)]
     concurrency: Option<usize>,
@@ -148,6 +152,9 @@ struct RenderArgs {
 
 #[derive(Args)]
 struct StillArgs {
+    /// How long a delayRender may hold a frame before the render fails, in seconds: 30 unless set.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_timeout)]
+    timeout: Option<Duration>,
     /// The TSX entry: a file, or an app directory whose nsh.json names one.
     entry: PathBuf,
     /// The output image: .png, .jpg or .jpeg.
@@ -189,9 +196,13 @@ struct FramesArgs {
     /// The directory that receives the PNGs.
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
-    /// Frames to render, both ends included: 0-59.
+    /// Frames to render, both ends included: 0-59, or a span in seconds (1.5s..4s), percent (10%..50%), from a bound
+    /// to the end (90..) or to the start (..end).
     #[arg(long, value_parser = parse_range)]
-    frames: Option<FrameRange>,
+    frames: Option<FrameSpan>,
+    /// How long a delayRender may hold a frame before the render fails, in seconds: 30 unless set.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_timeout)]
+    timeout: Option<Duration>,
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
@@ -518,6 +529,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.hardware = args.hardware.into();
     job.backend = args.encoder.into();
     job.frames = args.frames;
+    job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
     job.concurrency = args.concurrency;
     job.scale = args.scale;
     job.fps = args.fps;
@@ -548,6 +560,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
     job.cancel = cancel.clone();
     job.extensions = extensions.clone();
     job.frame = args.frame;
+    job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
     job.composition = args.composition;
     job.scale = args.scale;
     job.fps = args.fps;
@@ -573,6 +586,7 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.cancel = cancel.clone();
     job.extensions = extensions.clone();
     job.frames = args.frames;
+    job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
     job.composition = args.composition;
     job.concurrency = args.concurrency;
     job.scale = args.scale;
@@ -822,6 +836,7 @@ fn run_dev(args: DevArgs, extensions: &Extensions) -> Result<(), Error> {
     let bundle = compile_with(&args.entry, &options)?;
     let viewport = Size::new(Points(1920.0), Points(1080.0));
     let mut driver = Driver::start(&bundle, viewport, 1.0, ApproxTextEngine)?;
+    driver.resolve_compositions(None)?;
     let list = driver.compositions();
     let meta = driver.select(args.select.as_deref())?;
     let mut frames = Vec::new();
@@ -902,11 +917,19 @@ fn with_progress<T>(
     result
 }
 
-fn parse_range(text: &str) -> Result<FrameRange, String> {
-    let (start, end) = text.split_once('-').ok_or_else(|| format!("{text:?} is not a frame range like 30-59"))?;
-    let start: u32 = start.trim().parse().map_err(|_| format!("{text:?}: {start:?} is not a frame number"))?;
-    let end: u32 = end.trim().parse().map_err(|_| format!("{text:?}: {end:?} is not a frame number"))?;
-    FrameRange::new(start, end).map_err(|error| error.to_string())
+const MAX_TIMEOUT_SECONDS: f64 = 31_536_000.0;
+
+fn parse_range(text: &str) -> Result<FrameSpan, String> {
+    text.parse()
+}
+
+fn parse_timeout(text: &str) -> Result<Duration, String> {
+    let seconds: f64 = text.parse().map_err(|_| format!("--timeout {text:?} is not a number of seconds"))?;
+    if seconds.is_finite() && seconds > 0.0 && seconds <= MAX_TIMEOUT_SECONDS {
+        Ok(Duration::from_secs_f64(seconds))
+    } else {
+        Err(format!("--timeout must be a positive number of seconds up to a year, got {text:?}"))
+    }
 }
 
 fn parse_bitrate(text: &str) -> Result<u64, Error> {
@@ -1034,5 +1057,19 @@ mod tests {
         assert_eq!(watch_decision(&both, true), (true, true));
         assert_eq!(watch_decision(&rust, false), (false, true));
         assert_eq!(watch_decision(&tsx, true), (false, true));
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::parse_timeout;
+
+    #[test]
+    fn a_timeout_is_a_positive_number_of_seconds() {
+        assert_eq!(parse_timeout("1.5").expect("parses").as_millis(), 1500);
+        assert!(parse_timeout("0").is_err());
+        assert!(parse_timeout("-3").is_err());
+        assert!(parse_timeout("soon").is_err());
+        assert!(parse_timeout("1e18").is_err());
     }
 }

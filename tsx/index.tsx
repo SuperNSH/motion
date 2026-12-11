@@ -7,7 +7,7 @@
 // NSH compiles components untracked, so `useCurrentFrame()` returns an
 // accessor: read it inside a JSX expression, never once at the top of a
 // component.
-import { cleanup, createAnimatedValue, Easing as NshEasing, effect, host, Image, untracked, Video as NshVideo, View } from "nsh";
+import { cleanup, createAnimatedValue, Easing as NshEasing, effect, host, Image, signal, Text, untracked, Video as NshVideo, View } from "nsh";
 import type { AnimatedNode, JSX, VideoRef, ViewStyle } from "nsh";
 
 import {
@@ -18,10 +18,12 @@ import {
   DEFAULT_CONFIG,
   FrameContext,
   isPreview,
+  nextMetadataToken,
   previewOwner,
   previewWindowView,
   propsOverride,
   registerComposition,
+  resolveRequest,
   rootFrame,
   selectedComposition,
   type FrameInfo,
@@ -29,6 +31,7 @@ import {
   type VideoConfig,
 } from "./host";
 import { seedMathRandom } from "./math";
+import { kitCall } from "./kit";
 
 export {
   Easing,
@@ -108,6 +111,7 @@ export type CompositionProps<P extends object = Record<string, unknown>> = {
    * at most 360 (default 180). Off unless set; `--motion-blur` on the command line overrides it.
    */
   motionBlur?: { samples: number; shutterAngle?: number };
+  calculateMetadata?: (input: MetadataInput<P>) => MetadataResult<P> | Promise<MetadataResult<P>>;
 };
 
 /** Posting is best-effort: a real app preview has no driver listening. */
@@ -121,36 +125,122 @@ function send(name: string, data: unknown): void {
   }
 }
 
-/**
- * Registers a composition with the driver and renders `component` once the
- * driver selects this id. `defaultProps` are the component's props.
- */
-export function Composition<P extends object>(props: CompositionProps<P>) {
-  const id = props.id;
+export type MediaInfo = {
+  duration: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+  hasVideo: boolean;
+};
+
+export type MetadataInput<P extends object = Record<string, unknown>> = {
+  props: P;
+  media: (src: string) => Promise<MediaInfo>;
+};
+
+export type MetadataResult<P extends object = Record<string, unknown>> = {
+  durationInFrames?: number;
+  fps?: number;
+  width?: number;
+  height?: number;
+  props?: Partial<P>;
+};
+
+type Settings = { width: number; height: number; fps: number; durationInFrames: number };
+
+type Resolution<P extends object> = { settings: Settings; props: Partial<P>; notice?: string };
+
+function registration<P extends object>(props: CompositionProps<P>, settings: Settings) {
   const seed = props.seed;
-  // `--fps` overrides the composition's own frame rate everywhere below: the registration, the window, the clock.
-  const fps = fpsOverride ?? props.fps;
-  // Every mount registers; the driver rejects two compositions with one id.
-  send("nsh-motion:composition", {
-    id,
-    width: props.width,
-    height: props.height,
-    fps,
-    durationInFrames: props.durationInFrames,
+  return {
+    id: props.id,
+    width: settings.width,
+    height: settings.height,
+    fps: settings.fps,
+    durationInFrames: settings.durationInFrames,
     seed: typeof seed === "number" && Number.isFinite(seed) ? seed : null,
     background: props.background ?? null,
     motionBlur: props.motionBlur ?? null,
-  });
-  if (typeof seed === "number" && Number.isFinite(seed)) seedMathRandom(seed);
+  };
+}
+
+function wholeValue(id: string, field: string, value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isFinite(value) || Math.round(value) < 1) {
+    throw new Error(`calculateMetadata of "${id}" returned ${field} ${value}: it must be a whole number from 1`);
+  }
+  return Math.round(value);
+}
+
+function positiveValue(id: string, field: string, value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`calculateMetadata of "${id}" returned ${field} ${value}: it must be a positive number`);
+  }
+  return value;
+}
+
+function resolveSettings<P extends object>(props: CompositionProps<P>, result: MetadataResult<P>): Resolution<P> {
+  if (typeof result !== "object" || result === null) {
+    throw new Error(`calculateMetadata of "${props.id}" must return an object, got ${String(result)}`);
+  }
+  return {
+    settings: {
+      width: wholeValue(props.id, "width", result.width, props.width),
+      height: wholeValue(props.id, "height", result.height, props.height),
+      fps: fpsOverride ?? positiveValue(props.id, "fps", result.fps, props.fps),
+      durationInFrames: wholeValue(props.id, "durationInFrames", result.durationInFrames, props.durationInFrames),
+    },
+    props: result.props ?? {},
+  };
+}
+
+function messageOf(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason);
+}
+
+function mediaInfo(src: string): Promise<MediaInfo> {
+  return kitCall<MediaInfo>("media-info", { src });
+}
+
+function staticSettings<P extends object>(props: CompositionProps<P>): Settings {
+  return {
+    width: props.width,
+    height: props.height,
+    fps: fpsOverride ?? props.fps,
+    durationInFrames: props.durationInFrames,
+  };
+}
+
+function noticeView(message: string): JSX.Element {
+  return (
+    <View
+      style={{ position: "absolute", left: 0, top: 0, width: "100%", height: "100%", padding: 48, backgroundColor: "#000000" }}
+    >
+      <Text style={{ color: "#ff6b6b", fontSize: 32 }}>{message}</Text>
+    </View>
+  );
+}
+
+function mountComposition<P extends object>(
+  props: CompositionProps<P>,
+  settings: Settings,
+  resolvedProps: () => Partial<P>,
+  notice?: string,
+): JSX.Element {
+  const id = props.id;
+  if (typeof props.seed === "number" && Number.isFinite(props.seed)) seedMathRandom(props.seed);
   if (isPreview()) {
     const entry: CompositionEntry = {
       id,
-      width: props.width,
-      height: props.height,
-      fps,
-      durationInFrames: props.durationInFrames,
+      width: settings.width,
+      height: settings.height,
+      fps: settings.fps,
+      durationInFrames: settings.durationInFrames,
       background: props.background,
-      component: props.component as unknown as CompositionEntry["component"],
+      component:
+        notice === undefined ? (props.component as unknown as CompositionEntry["component"]) : () => noticeView(notice),
       defaultProps: (props.defaultProps ?? {}) as Record<string, unknown>,
     };
     registerComposition(entry);
@@ -158,28 +248,27 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
     // The first registered composition shows the window; when it goes away, the next one shows it.
     return <If when={previewOwner() === id}>{() => previewWindowView()}</If>;
   }
+  if (notice !== undefined) return noticeView(notice);
   const config: VideoConfig = {
-    width: props.width,
-    height: props.height,
-    fps,
-    durationInFrames: props.durationInFrames,
+    width: settings.width,
+    height: settings.height,
+    fps: settings.fps,
+    durationInFrames: settings.durationInFrames,
   };
   // The composition's clock: its value is the frame, so styles read it without JS. It is started
   // at mount, before the driver's first tick at t = 0, and holds its last value after the end.
   const clock = createAnimatedValue(0);
   // A bad duration or fps is left to the driver, which reports it as its own error.
-  if (props.durationInFrames > 0 && Number.isFinite(props.durationInFrames) && fps > 0 && Number.isFinite(fps)) {
-    clock.timing(props.durationInFrames, {
-      duration: (props.durationInFrames / fps) * 1000,
+  if (settings.durationInFrames > 0 && Number.isFinite(settings.durationInFrames) && settings.fps > 0 && Number.isFinite(settings.fps)) {
+    clock.timing(settings.durationInFrames, {
+      duration: (settings.durationInFrames / settings.fps) * 1000,
       easing: NshEasing.linear,
     });
   }
   const Component = props.component;
   const defaults = (props.defaultProps ?? {}) as P;
   const current = () => selectedComposition() === id;
-  // The renderer's --props override wins over the defaults; read in JSX so a
-  // late message still re-renders the mounted composition.
-  const merged = () => ({ ...defaults, ...(propsOverride() ?? {}) }) as P;
+  const merged = () => ({ ...defaults, ...(propsOverride() ?? {}), ...resolvedProps() }) as P;
   return (
     <ConfigContext.Provider value={config}>
       <FrameContext.Provider value={{ ...rootFrame, animated: clock }}>
@@ -189,10 +278,68 @@ export function Composition<P extends object>(props: CompositionProps<P>) {
   );
 }
 
+function calculatedComposition<P extends object>(
+  props: CompositionProps<P>,
+  calculate: (input: MetadataInput<P>) => MetadataResult<P> | Promise<MetadataResult<P>>,
+): JSX.Element {
+  const id = props.id;
+  const token = nextMetadataToken();
+  const resolution = signal<Resolution<P> | null>(null);
+  send("nsh-motion:composition", { id, token, state: "pending" });
+  const resolve = async (): Promise<void> => {
+    try {
+      const defaults = (props.defaultProps ?? {}) as P;
+      const input: MetadataInput<P> = {
+        props: { ...defaults, ...(untracked(() => propsOverride()) ?? {}) } as P,
+        media: mediaInfo,
+      };
+      const result = await untracked(() => calculate(input));
+      const next = resolveSettings(props, result);
+      send("nsh-motion:composition", { ...registration(props, next.settings), token, state: "resolved" });
+      resolution.set(next);
+    } catch (reason) {
+      const message = `calculateMetadata of "${id}" failed: ${messageOf(reason)}`;
+      if (isLive()) {
+        resolution.set({ settings: staticSettings(props), props: {}, notice: message });
+        return;
+      }
+      send("nsh-motion:composition", { id, token, state: "failed", message });
+    }
+  };
+  if (isLive()) {
+    void resolve();
+  } else {
+    effect(() => {
+      if (resolveRequest() === id) void resolve();
+    });
+  }
+  return (
+    <If when={resolution() !== null}>
+      {() => {
+        const next = resolution();
+        return next === null ? null : mountComposition(props, next.settings, () => next.props, next.notice);
+      }}
+    </If>
+  );
+}
+
+/**
+ * Registers a composition with the driver and renders `component` once the
+ * driver selects this id. `defaultProps` are the component's props.
+ */
+export function Composition<P extends object>(props: CompositionProps<P>): JSX.Element {
+  if (props.calculateMetadata === undefined) {
+    const settings = staticSettings(props);
+    send("nsh-motion:composition", registration(props, settings));
+    return mountComposition(props, settings, () => ({}));
+  }
+  return calculatedComposition(props, props.calculateMetadata);
+}
+
 /** The props of `Still`: `Composition`'s, without the frame rate and length that it fixes. */
 export type StillProps<P extends object = Record<string, unknown>> = Omit<
   CompositionProps<P>,
-  "fps" | "durationInFrames"
+  "fps" | "durationInFrames" | "calculateMetadata"
 >;
 
 /** A one-frame composition at 30 fps: a poster or a thumbnail. Takes the same props as `Composition`. */
@@ -205,6 +352,8 @@ export type SequenceProps = {
   from?: number;
   /** Frames it shows; unset: to the end of the composition. */
   durationInFrames?: number;
+  trimBefore?: number;
+  playbackRate?: number;
   /** A label for the author; the driver does not use it. */
   name?: string;
   /**
@@ -225,16 +374,28 @@ export function Sequence(props: SequenceProps) {
   const parent = FrameContext();
   const offset = props.from ?? 0;
   const duration = props.durationInFrames;
-  const start = parent.start + offset;
-  const end = duration === undefined ? parent.end : Math.min(parent.end, start + duration);
+  const trimBefore = props.trimBefore ?? 0;
+  const playbackRate = props.playbackRate ?? 1;
+  if (!Number.isFinite(trimBefore) || trimBefore < 0) {
+    throw new Error(`<Sequence>: trimBefore must be a finite number, not below 0, got ${trimBefore}`);
+  }
+  if (!Number.isFinite(playbackRate) || playbackRate <= 0) {
+    throw new Error(`<Sequence>: playbackRate must be a positive number, got ${playbackRate}`);
+  }
+  const rate = parent.rate * playbackRate;
+  const start = parent.toAbsolute(offset);
+  const end = duration === undefined ? parent.end : Math.min(parent.end, parent.toAbsolute(offset + duration));
   const info: FrameInfo = {
-    frame: () => parent.frame() - offset,
+    frame: () => trimBefore + (parent.frame() - offset) * playbackRate,
     start,
     end,
-    animated: parent.animated?.sub(offset),
+    rate,
+    trimBefore,
+    toAbsolute: (localFrame: number) => start + (localFrame - trimBefore) / rate,
+    animated: localClock(parent.animated, offset, trimBefore, playbackRate),
     looped: parent.looped,
   };
-  const shown = () => parent.frame() >= offset && parent.start + parent.frame() < end;
+  const shown = () => parent.frame() >= offset && parent.toAbsolute(parent.frame()) < end;
   // A function child runs here, inside the provider, so its frame is the sequence's. It runs
   // untracked, as a component does, so a frame read in its body does not rebuild the subtree.
   const body = () => {
@@ -250,6 +411,19 @@ export function Sequence(props: SequenceProps) {
       </If>
     </FrameContext.Provider>
   );
+}
+
+function localClock(
+  clock: AnimatedNode | undefined,
+  offset: number,
+  trimBefore: number,
+  playbackRate: number,
+): AnimatedNode | undefined {
+  if (clock === undefined) return undefined;
+  let node = clock.sub(offset);
+  if (playbackRate !== 1) node = node.mul(playbackRate);
+  if (trimBefore !== 0) node = node.add(trimBefore);
+  return node;
 }
 
 export type LoopProps = {
@@ -282,6 +456,9 @@ export function Loop(props: LoopProps) {
     frame: () => parent.frame() % length,
     start: parent.start,
     end: parent.end,
+    rate: parent.rate,
+    trimBefore: 0,
+    toAbsolute: parent.toAbsolute,
     animated: parent.animated?.add(WRAP_EPSILON).mod(length).sub(WRAP_EPSILON),
     looped: true,
   };
@@ -322,6 +499,9 @@ export function Freeze(props: FreezeProps) {
     frame,
     start: parent.start,
     end: parent.end,
+    rate: parent.rate,
+    trimBefore: 0,
+    toAbsolute: parent.toAbsolute,
     animated,
     looped: parent.looped,
   };
@@ -446,6 +626,8 @@ export type AudioProps = {
   loop?: boolean;
 };
 
+const RATE_TOLERANCE = 1e-9;
+
 const postedAudio = new Set<string>();
 
 const ENVELOPE_POINTS = 64;
@@ -513,14 +695,21 @@ function gainOf(volume: number | ((frame: number) => number), frames: number, fp
  * sequence. `video` marks the sound of a `<Video>`, which the render skips when its file has no audio track.
  */
 function postAudio(info: FrameInfo, fps: number, durationInFrames: number, clip: AudioClip): void {
-  const start = info.start + clip.from;
   const end = info.end === Infinity ? null : info.end;
+  const start = info.start + clip.from / info.rate;
+  if (start < 0) {
+    const label = clip.video ? "<Video>" : "<Audio>";
+    throw new Error(
+      `${label} of "${clip.src}" starts at frame ${start}, before the composition's first frame: a <Sequence> inside a trimBefore sequence whose from is below the trim starts in the frames the trim skips`,
+    );
+  }
+  const trimStart = clip.trimStart + (info.trimBefore / fps) * clip.sourceRate;
   const gain = gainOf(clip.volume, Math.max(1, Math.min(info.end, durationInFrames) - start), fps);
   const key = [
     clip.src,
     start,
     end,
-    clip.trimStart,
+    trimStart,
     clip.trimEnd,
     gain.volume,
     JSON.stringify(gain.envelope),
@@ -533,7 +722,7 @@ function postAudio(info: FrameInfo, fps: number, durationInFrames: number, clip:
     src: clip.src,
     start: start / fps,
     end: end === null ? null : end / fps,
-    trimStart: clip.trimStart,
+    trimStart,
     trimEnd: clip.trimEnd ?? null,
     volume: gain.volume,
     envelope: gain.envelope,
@@ -551,6 +740,7 @@ type AudioClip = {
   volume: number | ((frame: number) => number);
   loop: boolean;
   video: boolean;
+  sourceRate: number;
 };
 
 /**
@@ -564,6 +754,9 @@ export function Audio(props: AudioProps) {
   }
   const config = ConfigContext();
   const fps = config.fps > 0 ? config.fps : DEFAULT_CONFIG.fps;
+  if (Math.abs(info.rate - 1) > RATE_TOLERANCE) {
+    throw new Error("<Audio> inside a playbackRate other than 1 is not supported: its sound is not retimed");
+  }
   postAudio(info, fps, config.durationInFrames, {
     src: props.src,
     from: props.from ?? 0,
@@ -572,6 +765,7 @@ export function Audio(props: AudioProps) {
     volume: props.volume ?? 1,
     loop: props.loop ?? false,
     video: false,
+    sourceRate: 1,
   });
   return null;
 }
@@ -638,7 +832,7 @@ export function Video(props: VideoProps) {
   if (!muted && info.looped) {
     throw new Error("<Video> inside <Loop> plays no sound: a looped clip has no single place on the timeline; set muted");
   }
-  if (!muted && rate !== 1) {
+  if (!muted && Math.abs(rate * info.rate - 1) > RATE_TOLERANCE) {
     throw new Error("<Video> at a playbackRate other than 1 plays no sound: set muted");
   }
   if (!muted) {
@@ -650,6 +844,7 @@ export function Video(props: VideoProps) {
       volume: props.volume ?? 1,
       loop: false,
       video: true,
+      sourceRate: rate,
     });
   }
   const frame = useCurrentFrame();

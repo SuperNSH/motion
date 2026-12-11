@@ -120,12 +120,15 @@ function Window(props: WindowProps) {
   const start = props.start;
   const info: FrameInfo = {
     frame: () => parent.frame() - start,
-    start: parent.start + start,
-    end: Math.min(parent.end, parent.start + start + props.length),
+    start: parent.toAbsolute(start),
+    end: Math.min(parent.end, parent.toAbsolute(start + props.length)),
+    rate: parent.rate,
+    trimBefore: 0,
+    toAbsolute: (localFrame: number) => parent.toAbsolute(localFrame + start),
     animated: parent.animated?.sub(start),
     looped: parent.looped,
   };
-  const shown = () => parent.frame() >= start && parent.start + parent.frame() < info.end;
+  const shown = () => parent.frame() >= start && parent.toAbsolute(parent.frame()) < info.end;
   return (
     <FrameContext.Provider value={info}>
       <If when={shown()}>

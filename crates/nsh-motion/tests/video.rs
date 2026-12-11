@@ -228,7 +228,7 @@ fn a_frame_range_of_a_variable_rate_clip_paints_the_frames_of_the_whole_render()
     render_frames(&FramesJob::new(&entry, &whole), |_| {}).expect("renders the whole");
     let part = dir.path().join("part");
     let mut job = FramesJob::new(&entry, &part);
-    job.frames = Some(FrameRange::new(20, 29).expect("a range"));
+    job.frames = Some(FrameRange::new(20, 29).expect("a range").into());
     render_frames(&job, |_| {}).expect("renders the range");
     for frame in 20..30 {
         let name = format!("frame-{frame:05}.png");
