@@ -2,7 +2,7 @@ import { effect, Image, untracked, Video as NshVideo } from "nsh";
 import type { VideoRef, ViewStyle } from "nsh";
 
 import { clipWindows, postClip, soundOf, type AudioClip, type ClipWindow, type SoundProps } from "./gain";
-import { ConfigContext, DEFAULT_CONFIG, FrameContext, isLive, send, type FrameInfo } from "./host";
+import { ConfigContext, DEFAULT_CONFIG, FrameContext, isLive, postStudio, send, type FrameInfo } from "./host";
 import { useKit } from "./kit";
 
 export type MediaInfo = {
@@ -159,6 +159,14 @@ export function Video(props: VideoProps) {
   }
   const muted = props.muted ?? false;
   const silent = muted || reverse || freezeAt !== undefined;
+  postStudio({
+    kind: "video",
+    name: src.slice(src.lastIndexOf("/") + 1),
+    from: info.start,
+    end: Number.isFinite(info.end) ? info.end : null,
+    depth: (info.depth ?? 0) + 1,
+    sound: !silent,
+  });
   if (!silent && typeof rate !== "number") {
     throw new Error("<Video>: a playbackRate function plays no sound: set muted");
   }

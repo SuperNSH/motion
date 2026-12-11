@@ -20,6 +20,7 @@ import {
   isPreview,
   narrowLoop,
   nextMetadataToken,
+  postStudio,
   previewOwner,
   previewWindowView,
   propsOverride,
@@ -272,6 +273,7 @@ function mountComposition<P extends object>(
     // The first registered composition shows the window; when it goes away, the next one shows it.
     return <If when={previewOwner() === id}>{() => previewWindowView()}</If>;
   }
+  postStudio({ kind: "composition", id, defaults: props.defaultProps ?? {} });
   if (notice !== undefined) return noticeView(notice);
   const config: VideoConfig = {
     width: settings.width,
@@ -392,7 +394,6 @@ export type SequenceProps = {
   durationInFrames?: number;
   trimBefore?: number;
   playbackRate?: number;
-  /** A label for the author; the driver does not use it. */
   name?: string;
   /**
    * The children, or a function called inside the sequence with its frame accessor:
@@ -423,6 +424,8 @@ export function Sequence(props: SequenceProps) {
   const rate = parent.rate * playbackRate;
   const start = parent.toAbsolute(offset);
   const end = duration === undefined ? parent.end : Math.min(parent.end, parent.toAbsolute(offset + duration));
+  const depth = (parent.depth ?? 0) + 1;
+  postStudio({ kind: "sequence", name: props.name ?? null, from: start, end: Number.isFinite(end) ? end : null, depth });
   const info: FrameInfo = {
     frame: () => trimBefore + (parent.frame() - offset) * playbackRate,
     start,
@@ -433,6 +436,7 @@ export function Sequence(props: SequenceProps) {
     animated: localClock(parent.animated, offset, trimBefore, playbackRate),
     looped: parent.looped,
     loop: narrowLoop(parent.loop, start, duration),
+    depth,
   };
   const shown = () => parent.frame() >= offset && parent.toAbsolute(parent.frame()) < end;
   // A function child runs here, inside the provider, so its frame is the sequence's. It runs

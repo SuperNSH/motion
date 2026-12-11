@@ -982,6 +982,13 @@ fn playback_helpers_pass_their_own_checks() {
 }
 
 #[test]
+fn the_player_controller_and_marks_refuse_bad_input() {
+    let mut driver = start("player-check.tsx");
+    driver.select(None).expect("selects");
+    assert_eq!(step_texts(&mut driver, 0), ["ok"]);
+}
+
+#[test]
 fn caption_helpers_pass_their_own_checks() {
     let mut driver = start("captions-check.tsx");
     driver.select(None).expect("selects");

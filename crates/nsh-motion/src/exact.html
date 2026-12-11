@@ -4,94 +4,369 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>nsh-motion exact preview</title>
+<title>nsh-motion studio</title>
 <style>
-:root { --bg: #111215; --panel: #181a1f; --line: #2b2e36; --text: #e8eaef; --muted: #9aa1ad; --accent: #7aa2ff; --error: #ff9a8f; }
+:root {
+  --bg: #0b0d11; --panel: #12151b; --panel-2: #181c24; --raise: #1d222b; --sunken: #08090c;
+  --line: #20252f; --line-2: #2c3340; --text: #e6e9ef; --muted: #8b94a5; --faint: #5a6378;
+  --accent: #86aaff; --accent-2: #b3ccff; --accent-ink: #0a1020; --mark: #f0b86a;
+  --seq: #7b9fff; --snd: #4fcfb0; --vid: #b393ff; --danger: #ff9b92; --ok: #8fe0b0;
+  color-scheme: dark;
+}
+[hidden] { display: none !important; }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-body { background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; display: flex; flex-direction: column; }
-header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 16px; border-bottom: 1px solid var(--line); }
-header h1 { margin: 0 auto 0 0; font-size: 13px; font-weight: 600; color: var(--muted); }
-main { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; padding: 16px; }
-.stage { position: relative; flex: 1; min-height: 160px; background: #0a0b0d; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
-.stage.alpha { background-color: #d9dbe0; background-image: linear-gradient(45deg, #b9bcc4 25%, transparent 25%), linear-gradient(-45deg, #b9bcc4 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #b9bcc4 75%), linear-gradient(-45deg, transparent 75%, #b9bcc4 75%); background-size: 20px 20px; background-position: 0 0, 0 10px, 10px -10px, -10px 0; }
-#frame { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-#frame[hidden] { display: none; }
-#spinner { position: absolute; right: 12px; top: 12px; width: 16px; height: 16px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
-#spinner[hidden] { display: none; }
+body {
+  background: var(--bg); color: var(--text); overflow: hidden;
+  font: 13px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+button, select, input, textarea { font: inherit; color: inherit; }
+.app { height: 100vh; display: grid; grid-template-rows: 46px minmax(0, 1fr) auto; }
+.topbar {
+  display: flex; align-items: center; gap: 10px; padding: 0 14px;
+  background: var(--panel); border-bottom: 1px solid var(--line); min-width: 0;
+}
+.brand { font-weight: 650; letter-spacing: 0.01em; white-space: nowrap; }
+.brand span { color: var(--muted); font-weight: 500; }
+.entry { color: var(--faint); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.spacer { flex: 1; min-width: 8px; }
+.sep { width: 1px; height: 22px; background: var(--line-2); margin: 0 4px; flex: none; }
+.btn {
+  height: 28px; padding: 0 11px; border-radius: 7px; border: 1px solid var(--line-2);
+  background: var(--panel-2); color: var(--text); cursor: pointer; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px; text-decoration: none;
+}
+.btn:hover:not(:disabled) { border-color: #3b4456; background: var(--raise); }
+.btn:disabled { opacity: 0.4; cursor: default; }
+.btn[aria-pressed="true"] { background: rgba(134, 170, 255, 0.16); border-color: rgba(134, 170, 255, 0.55); color: var(--accent-2); }
+.btn.primary { background: var(--accent); border-color: transparent; color: var(--accent-ink); font-weight: 600; }
+.btn.icon { width: 28px; padding: 0; }
+.btn.wide { padding: 0 14px; }
+.select {
+  height: 28px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2);
+  padding: 0 8px; max-width: 220px;
+}
+.status { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status.ok { color: var(--ok); }
+.status.bad { color: var(--danger); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) 316px; min-height: 0; }
+.preview { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); }
+.toolbar {
+  height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 12px;
+  border-bottom: 1px solid var(--line); background: var(--panel); min-width: 0; overflow: hidden;
+}
+.group { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--line-2); border-radius: 9px; background: var(--sunken); }
+.group .btn { border-color: transparent; background: transparent; height: 24px; padding: 0 9px; }
+.group .btn[aria-pressed="true"] { background: var(--raise); border-color: var(--line-2); color: var(--text); }
+.viewport {
+  position: relative; flex: 1; min-height: 0; overflow: hidden; background: var(--sunken);
+  cursor: grab; touch-action: none;
+}
+.viewport.dragging { cursor: grabbing; }
+.canvas { position: absolute; left: 0; top: 0; background: transparent; }
+.canvas.checker {
+  background-color: #2a2e37;
+  background-image: linear-gradient(45deg, #3a3f4a 25%, transparent 25%), linear-gradient(-45deg, #3a3f4a 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #3a3f4a 75%), linear-gradient(-45deg, transparent 75%, #3a3f4a 75%);
+  background-size: 16px 16px; background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+.canvas img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; user-select: none; -webkit-user-drag: none; }
+.guide { position: absolute; pointer-events: none; display: none; border: 1px dashed rgba(255, 255, 255, 0.34); }
+.canvas.guides .guide { display: block; }
+.guide-action { inset: 5%; }
+.guide-title { inset: 10%; border-color: rgba(255, 255, 255, 0.18); }
+.empty {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  color: var(--faint); pointer-events: none;
+}
+.spinner {
+  position: absolute; right: 12px; top: 12px; width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid var(--line-2); border-top-color: var(--accent); animation: spin 0.8s linear infinite;
+}
 @keyframes spin { to { transform: rotate(360deg); } }
-#error { position: absolute; left: 16px; right: 16px; top: 16px; padding: 12px 14px; background: #2a1c1b; border: 1px solid #5a3430; border-radius: 8px; color: var(--error); }
-#error[hidden] { display: none; }
-#error p { margin: 0; }
-#error-code { font-weight: 600; font-variant-numeric: tabular-nums; }
-#error-message { color: #e9c9c4; white-space: pre-wrap; word-break: break-word; margin-top: 4px; }
-.scrub { display: flex; align-items: center; gap: 12px; }
-.scrub input { flex: 1; accent-color: var(--accent); }
-#readout { min-width: 230px; text-align: right; font-variant-numeric: tabular-nums; }
-.transport { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-.spacer { width: 12px; }
-.picker { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-button, select { font: inherit; color: var(--text); background: transparent; border: 1px solid var(--line); border-radius: 8px; height: 30px; min-width: 34px; padding: 0 10px; cursor: pointer; }
-select { background: var(--panel); }
-button:hover, select:hover { border-color: #434a57; }
-button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #0c1122; }
-button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.hint { margin: 0; color: var(--muted); font-size: 12px; }
+.error {
+  position: absolute; left: 14px; right: 14px; top: 14px; max-height: 70%; overflow: hidden;
+  display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border-radius: 10px;
+  background: rgba(42, 22, 23, 0.96); border: 1px solid #5b2f2e; color: var(--danger);
+}
+.error-code { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+.error-message {
+  margin: 0; overflow: auto; white-space: pre-wrap; word-break: break-word; color: #f0cbc6;
+  font: 12px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+.code-frame {
+  margin: 0; overflow: auto; padding: 6px 0; border-radius: 6px; background: rgba(0, 0, 0, 0.28);
+  font: 12px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: #c9a9a4;
+}
+.code-row { display: flex; white-space: pre; padding: 0 10px 0 0; }
+.code-row .num { width: 4em; flex: none; text-align: right; padding-right: 12px; color: #7d5e5a; user-select: none; }
+.code-row.current { background: rgba(255, 155, 146, 0.16); color: #ffe3de; }
+.sidebar { display: flex; flex-direction: column; min-height: 0; background: var(--panel); }
+.tabs { display: flex; height: 40px; border-bottom: 1px solid var(--line); flex: none; }
+.tab {
+  flex: 1; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted);
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+}
+.tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+.badge { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.panel { flex: 1; min-height: 0; overflow: auto; padding: 12px 14px 18px; }
+.props-actions { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.props-form { display: flex; flex-direction: column; gap: 0; }
+.field { padding: 10px 0; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 7px; }
+.field-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
+.field-name { font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.field-kind { color: var(--faint); font-size: 11px; white-space: nowrap; }
+.field-note { color: var(--muted); font-size: 12px; margin: 0; }
+.control { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.control input[type="range"] { flex: 1; min-width: 80px; accent-color: var(--accent); }
+.control input[type="number"] { width: 84px; height: 28px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--sunken); padding: 0 8px; }
+.control input[type="text"], .control select, .control textarea {
+  flex: 1; min-width: 0; height: 28px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--sunken); padding: 0 8px;
+}
+.control textarea { height: 72px; padding: 6px 8px; font: 12px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace; resize: vertical; }
+.control input[type="color"] {
+  width: 34px; height: 28px; padding: 2px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--sunken); cursor: pointer;
+}
+.control input[type="number"], .control input[type="text"], .control select, .control textarea, .control input[type="color"] { color-scheme: dark; }
+.control input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); }
+.control .value { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 40px; text-align: right; }
+.list { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 0; }
+.list-item { display: flex; gap: 6px; align-items: center; }
+.list-item input { flex: 1; min-width: 0; height: 26px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--sunken); padding: 0 8px; }
+.list-item textarea { flex: 1; min-width: 0; height: 56px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--sunken); padding: 6px 8px; font: 12px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+.fieldset { border: 0; padding: 0; margin: 0; }
+.fieldset > legend { font-weight: 600; padding: 12px 0 4px; color: var(--accent-2); }
+.fieldset .fieldset { padding-left: 10px; border-left: 1px solid var(--line-2); margin-left: 2px; }
+.invalid { border-color: #7a3b38 !important; color: var(--danger); }
+.note { color: var(--faint); font-size: 12px; margin: 10px 0 0; }
+.console {
+  margin: 0; min-height: 100%; white-space: pre-wrap; word-break: break-word; color: #c7cdd8;
+  font: 12px/1.55 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+.dock { background: var(--panel); border-top: 1px solid var(--line); min-width: 0; }
+.transport { min-height: 46px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 12px; border-bottom: 1px solid var(--line); min-width: 0; }
+.readout { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 13px; }
+.readout .muted { color: var(--muted); }
+.volume { width: 96px; accent-color: var(--accent); }
+.timeline { height: clamp(150px, 28vh, 232px); display: flex; flex-direction: column; min-height: 0; }
+.tl-tools { height: 34px; display: flex; align-items: center; gap: 6px; padding: 0 12px; border-bottom: 1px solid var(--line); color: var(--muted); min-width: 0; }
+.tl-info { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tl-scroll { flex: 1; min-height: 0; overflow: auto; position: relative; }
+.tl { position: relative; min-height: 100%; user-select: none; touch-action: none; cursor: default; }
+.tl-ruler { position: sticky; top: 0; z-index: 3; height: 40px; display: flex; background: var(--panel); border-bottom: 1px solid var(--line); }
+.tl-ruler-label {
+  position: sticky; left: 0; z-index: 4; width: 246px; flex: none; display: flex; align-items: center; padding: 0 12px;
+  background: var(--panel); color: var(--faint); font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase;
+  border-right: 1px solid var(--line);
+}
+.tl-ticks { position: relative; flex: 1; }
+.tl-tick { position: absolute; top: 0; height: 40px; border-left: 1px solid var(--line-2); padding: 5px 0 0 5px; color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tl-tick small { display: block; color: var(--faint); font-size: 10px; }
+.tl-tick.minor { border-left-color: #1a1e26; padding-top: 24px; }
+.tl-row { position: relative; height: 30px; display: flex; border-bottom: 1px solid #171b22; }
+.tl-row:hover { background: rgba(255, 255, 255, 0.018); }
+.tl-label {
+  position: sticky; left: 0; z-index: 2; width: 246px; flex: none; display: flex; align-items: center; gap: 7px;
+  padding: 0 12px; background: var(--panel); border-right: 1px solid var(--line); overflow: hidden; cursor: pointer; white-space: nowrap;
+}
+.tl-label .name { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tl-label .time { color: var(--faint); font-size: 10px; margin-left: auto; font-variant-numeric: tabular-nums; flex: none; }
+.tl-kind { font-size: 9px; font-weight: 700; letter-spacing: 0.06em; padding: 2px 4px; border-radius: 4px; color: var(--accent-ink); flex: none; }
+.tl-track { position: relative; flex: 1; }
+.tl-bar {
+  position: absolute; top: 7px; height: 16px; border-radius: 5px; min-width: 3px; opacity: 0.86;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12); cursor: pointer;
+}
+.tl-bar.snd { opacity: 0.78; }
+.tl-shade { position: absolute; top: 40px; bottom: 0; background: rgba(134, 170, 255, 0.09); border-left: 1px solid var(--mark); border-right: 1px solid var(--mark); pointer-events: none; z-index: 1; }
+.tl-playhead { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--accent); z-index: 5; pointer-events: none; }
+.tl-playhead::before {
+  content: ""; position: absolute; top: 0; left: -6px; width: 13px; height: 12px; background: var(--accent);
+  clip-path: polygon(0 0, 100% 0, 100% 62%, 50% 100%, 0 62%);
+}
+.tl-empty { padding: 24px; color: var(--faint); }
+.dialog { position: fixed; inset: 0; background: rgba(4, 5, 8, 0.6); display: flex; align-items: center; justify-content: center; z-index: 20; }
+.dialog-card { width: min(560px, calc(100vw - 40px)); background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 12px; padding: 18px 20px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5); }
+.dialog-card h2 { margin: 0 0 10px; font-size: 15px; }
+.keys { display: grid; grid-template-columns: auto 1fr; gap: 7px 16px; margin: 0; }
+.keys dt { font: 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--accent-2); white-space: nowrap; }
+.keys dd { margin: 0; color: var(--muted); }
+kbd { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; color: var(--text); background: var(--sunken); }
+.dialog-actions { display: flex; justify-content: flex-end; margin-top: 14px; }
 </style>
 </head>
 <body>
-<header>
-  <h1>nsh-motion exact preview</h1>
-  <div class="picker" id="pickers" role="group" aria-label="Compositions"></div>
-  <label>Scale <select id="scale" aria-label="Preview scale"></select></label>
-</header>
-<main>
-  <div class="stage" id="stage">
-    <img id="frame" alt="" hidden>
-    <div id="spinner" hidden aria-hidden="true"></div>
-    <div id="error" role="alert" hidden>
-      <p id="error-code"></p>
-      <p id="error-message"></p>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">nsh-motion <span>studio</span></div>
+    <select id="composition" class="select" aria-label="Composition" hidden></select>
+    <div id="entry" class="entry"></div>
+    <div class="spacer"></div>
+    <button id="render" class="btn" type="button" title="Copy the nsh-motion render command for this composition and its props">Copy render command</button>
+    <a id="still" class="btn" href="#" download>Download still</a>
+    <button id="fullscreen" class="btn wide" type="button">Full screen</button>
+    <button id="help" class="btn icon" type="button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+  </header>
+  <div class="workspace">
+    <section class="preview">
+      <div class="toolbar">
+        <div class="group" role="group" aria-label="Preview zoom">
+          <button class="btn" type="button" data-zoom="fit" aria-pressed="true">Fit</button>
+          <button class="btn" type="button" data-zoom="0.5" aria-pressed="false">50 %</button>
+          <button class="btn" type="button" data-zoom="1" aria-pressed="false">100 %</button>
+          <button class="btn" type="button" data-zoom="2" aria-pressed="false">200 %</button>
+        </div>
+        <button class="btn" type="button" id="checker" aria-pressed="false" title="Checkerboard behind the frame (C)">Checkerboard</button>
+        <button class="btn" type="button" id="guides" aria-pressed="false" title="Action and title safe areas (G)">Safe areas</button>
+        <span id="status" class="status"></span>
+      </div>
+      <div id="viewport" class="viewport">
+        <div id="canvas" class="canvas">
+          <img id="frame" alt="" hidden>
+          <div class="guide guide-action"></div>
+          <div class="guide guide-title"></div>
+        </div>
+        <div id="empty" class="empty">Building the composition</div>
+        <div id="spinner" class="spinner" hidden></div>
+        <div id="error" class="error" role="alert" hidden>
+          <p id="error-code" class="error-code"></p>
+          <pre id="error-message" class="error-message"></pre>
+          <div id="error-frame" class="code-frame" hidden></div>
+        </div>
+      </div>
+    </section>
+    <aside class="sidebar">
+      <div class="tabs" role="tablist">
+        <button class="tab" type="button" role="tab" id="tab-props" aria-selected="true" aria-controls="panel-props">Props</button>
+        <button class="tab" type="button" role="tab" id="tab-console" aria-selected="false" aria-controls="panel-console">Console <span id="console-count" class="badge"></span></button>
+      </div>
+      <div id="panel-props" class="panel" role="tabpanel">
+        <div class="props-actions">
+          <button class="btn" type="button" id="reset">Reset</button>
+          <button class="btn" type="button" id="copy-json">Copy JSON</button>
+        </div>
+        <p id="props-status" class="status"></p>
+        <form id="props-form" class="props-form" autocomplete="off"></form>
+        <p id="props-empty" class="note" hidden>This composition declares no props schema, so its props are not editable here.</p>
+      </div>
+      <div id="panel-console" class="panel" role="tabpanel" hidden>
+        <pre id="console" class="console"></pre>
+      </div>
+    </aside>
+  </div>
+  <footer class="dock">
+    <div class="transport">
+      <button class="btn" type="button" id="start" title="Jump to the start (Home)">Start</button>
+      <button class="btn" type="button" id="prev" title="Previous frame (, or Left)">Prev</button>
+      <button class="btn wide" type="button" id="play" title="Play or pause (Space)">Play</button>
+      <button class="btn" type="button" id="next" title="Next frame (. or Right)">Next</button>
+      <button class="btn" type="button" id="end" title="Jump to the end (End)">End</button>
+      <span class="sep"></span>
+      <button class="btn" type="button" id="loop" aria-pressed="false" title="Loop the range (L)">Loop</button>
+      <button class="btn" type="button" id="mark-in" title="Set the in point at the playhead ([)">In</button>
+      <button class="btn" type="button" id="mark-out" title="Set the out point at the playhead (])">Out</button>
+      <button class="btn" type="button" id="clear-marks" title="Clear the in and out points (\)">Clear</button>
+      <span class="sep"></span>
+      <button class="btn" type="button" data-rate="0.25" aria-pressed="false">0.25x</button>
+      <button class="btn" type="button" data-rate="0.5" aria-pressed="false">0.5x</button>
+      <button class="btn" type="button" data-rate="1" aria-pressed="true">1x</button>
+      <button class="btn" type="button" data-rate="2" aria-pressed="false">2x</button>
+      <span class="sep"></span>
+      <button class="btn" type="button" id="mute" aria-pressed="false" title="Mute the sound (M)">Sound</button>
+      <input id="volume" class="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume">
+      <span id="sound-status" class="status"></span>
+      <div class="readout"><span id="timecode"></span> <span id="frame-count" class="muted"></span></div>
+    </div>
+    <div class="timeline">
+      <div class="tl-tools">
+        <button class="btn icon" type="button" id="tl-out" aria-label="Zoom the timeline out (-)">-</button>
+        <button class="btn icon" type="button" id="tl-in" aria-label="Zoom the timeline in (+)">+</button>
+        <button class="btn" type="button" id="tl-fit">Fit</button>
+        <span class="sep"></span>
+        <span id="tl-info" class="tl-info"></span>
+        <span class="spacer"></span>
+        <span class="status">Drag or click the ruler to seek. Ctrl and wheel zoom.</span>
+      </div>
+      <div id="tl-scroll" class="tl-scroll">
+        <div id="tl" class="tl"></div>
+      </div>
+    </div>
+  </footer>
+  <div id="help-dialog" class="dialog" hidden>
+    <div class="dialog-card" role="dialog" aria-modal="true" aria-labelledby="help-title">
+      <h2 id="help-title">Keyboard shortcuts</h2>
+      <dl class="keys">
+        <dt><kbd>Space</kbd></dt><dd>Play or pause</dd>
+        <dt><kbd>,</kbd> <kbd>.</kbd></dt><dd>Previous and next frame (Left and Right too)</dd>
+        <dt><kbd>&lt;</kbd> <kbd>&gt;</kbd></dt><dd>Jump one second back and forward (Shift with the arrows)</dd>
+        <dt><kbd>Home</kbd> <kbd>End</kbd></dt><dd>First and last frame</dd>
+        <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Set the in and out points at the playhead</dd>
+        <dt><kbd>\</kbd></dt><dd>Clear the in and out points</dd>
+        <dt><kbd>L</kbd></dt><dd>Loop the range</dd>
+        <dt><kbd>M</kbd></dt><dd>Mute the sound</dd>
+        <dt><kbd>F</kbd></dt><dd>Full screen</dd>
+        <dt><kbd>C</kbd> <kbd>G</kbd></dt><dd>Checkerboard and safe areas</dd>
+        <dt><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd></dt><dd>Zoom the timeline in, out, or to fit</dd>
+        <dt><kbd>?</kbd></dt><dd>Show or hide this list</dd>
+      </dl>
+      <div class="dialog-actions"><button class="btn wide" type="button" id="help-close">Close</button></div>
     </div>
   </div>
-  <div class="scrub">
-    <input id="scrub" type="range" min="0" max="0" value="0" step="1" aria-label="Scrub the playhead">
-    <span id="readout"></span>
-  </div>
-  <div class="transport">
-    <button type="button" id="start" aria-label="Jump to start">Start</button>
-    <button type="button" id="prev" aria-label="Previous frame">Prev</button>
-    <button type="button" id="play" aria-label="Play">Play</button>
-    <button type="button" id="next" aria-label="Next frame">Next</button>
-    <button type="button" id="end" aria-label="Jump to end">End</button>
-    <span class="spacer"></span>
-    <button type="button" id="loop" aria-label="Loop playback" aria-pressed="false">Loop</button>
-    <button type="button" id="in" aria-label="Set in point at the playhead">In</button>
-    <button type="button" id="out" aria-label="Set out point at the playhead">Out</button>
-    <button type="button" id="clear" aria-label="Clear in and out points">Clear</button>
-    <span class="spacer"></span>
-    <button type="button" data-rate="0.25" aria-label="Playback speed 0.25x" aria-pressed="false">0.25x</button>
-    <button type="button" data-rate="0.5" aria-label="Playback speed 0.5x" aria-pressed="false">0.5x</button>
-    <button type="button" data-rate="1" aria-label="Playback speed 1x" aria-pressed="true">1x</button>
-    <button type="button" data-rate="2" aria-label="Playback speed 2x" aria-pressed="false">2x</button>
-  </div>
-  <p class="hint">Space play or pause · Left and Right: a frame, Shift for ten · Home and End · I and O: in and out points · L loop</p>
-</main>
-<audio id="audio" preload="none" hidden></audio>
+</div>
+<audio id="audio" preload="none"></audio>
 <script>
+(function () {
 "use strict";
-// A port of tsx/playback.ts and tsx/preview.ts: the same arithmetic, labels and keys.
-var RATES = [0.25, 0.5, 1, 2];
-var SCALES = [0.25, 0.5, 1];
+
+var SCALE_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
+var MAX_SCALE = 4;
+var ZOOM_LEVELS = { "0.5": 0.5, "1": 1, "2": 2 };
+var LABEL_WIDTH = 246;
+var TRACK_PADDING = 40;
+var TICK_STEPS = [1, 2, 5, 10, 15, 30, 60, 90, 150, 300, 600, 900, 1800, 3600];
+var MIN_TICK_PX = 72;
+var MAX_PX_PER_FRAME = 60;
+var ZOOM_STEP = 1.5;
 var GAP_MS = 1000;
-var UNAVAILABLE_BANNER_MS = 3000;
 var SUPERSEDED_MS = 50;
 var UNAVAILABLE_MS = 100;
+var UNAVAILABLE_BANNER_MS = 3000;
 var FAILED_MS = 500;
+var PROPS_DEBOUNCE_MS = 220;
+var STATE_POLL_MS = 2000;
+var SPINNER_MS = 150;
+var KIND_LABELS = { sequence: "SEQ", audio: "SND", video: "VID" };
+var MAX_URL_PROPS = 4096;
 
 function $(id) { return document.getElementById(id); }
+function element(tag, className, text) {
+  var node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function clamp(value, low, high) { return Math.min(high, Math.max(low, value)); }
+function pad(value) { return value < 10 ? "0" + value : "" + value; }
+function sameJson(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+function copyObject(value) { return JSON.parse(JSON.stringify(value)); }
+function schemaDefaults(composition) {
+  var out = {};
+  var fields = composition && composition.schema && composition.schema.fields ? composition.schema.fields : {};
+  Object.keys(fields).forEach(function (key) {
+    if (Object.prototype.hasOwnProperty.call(fields[key], "default")) out[key] = copyObject(fields[key].default);
+  });
+  return out;
+}
+function merged(base, overrides) {
+  var out = copyObject(base || {});
+  var keys = Object.keys(overrides || {});
+  for (var i = 0; i < keys.length; i++) out[keys[i]] = overrides[keys[i]];
+  return out;
+}
+function shellQuote(text) { return "'" + String(text).split("'").join("'\\''") + "'"; }
+function isPrimitive(value) { return value === null || typeof value !== "object"; }
 
-// A copy of tsx/playback.ts's frameAt, playbackFrame and timecode: change both together.
 function frameAt(startFrame, elapsedMs, fps, rate) { return startFrame + Math.floor((elapsedMs * fps * rate) / 1000); }
 function mod(value, length) { return ((value % length) + length) % length; }
 function playbackFrame(startFrame, elapsedMs, fps, rate, range, loop) {
@@ -107,108 +382,136 @@ function clampFrame(frame, duration) {
   if (!(last >= 0) || Number.isNaN(frame)) return 0;
   return Math.min(last, Math.max(0, Math.round(frame)));
 }
-function clampMarks(inPoint, outPoint, duration) {
-  var start = inPoint === null ? null : clampFrame(inPoint, duration);
-  var end = outPoint === null ? null : clampFrame(outPoint, duration);
-  if (start !== null && end !== null && end < start) end = start;
-  return { inPoint: start, outPoint: end };
-}
 function playRange(inPoint, outPoint, duration) {
   var first = inPoint === null ? 0 : clampFrame(inPoint, duration);
   var last = outPoint === null ? clampFrame(Infinity, duration) : clampFrame(outPoint, duration);
   return { first: first, last: Math.max(first, last) };
 }
-function pad(value) { return value < 10 ? "0" + value : "" + value; }
 function timecode(frame, fps) {
   var rate = Math.max(1, Math.round(fps));
   var count = Math.max(0, Math.floor(frame));
   var seconds = Math.floor(count / rate);
   return pad(Math.floor(seconds / 60)) + ":" + pad(seconds % 60) + "." + pad(count % rate);
 }
-function playheadLabel(frame, fps, duration) { return timecode(frame, fps) + " | " + frame + " / " + duration; }
+function quantizeScale(value) {
+  for (var i = 0; i < SCALE_STEPS.length; i++) {
+    if (SCALE_STEPS[i] >= value - 1e-9) return SCALE_STEPS[i];
+  }
+  return MAX_SCALE;
+}
+function niceStep(span) {
+  if (span >= 100) return 1;
+  if (span >= 10) return 0.1;
+  return 0.01;
+}
+function humanize(name) {
+  var spaced = name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ");
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
 
-var state = {
-  version: null, compositions: [], selected: null, scale: 0.5, scaleBuilt: false, frame: 0,
-  playing: false, loop: false, inPoint: null, outPoint: null, rate: 1,
-  anchorFrame: 0, anchorTime: 0, lastTick: 0, schedule: 0,
-  inFlight: null, shownKey: null, retryAt: 0, retryTimer: null, stateError: null, frameError: null,
-  epoch: 0, unavailableSince: 0,
-  audioWanted: false, audioLoaded: null, hasAudio: false, scrubResumes: false, pickerKey: null
+var app = {
+  version: null, entry: "", compositions: [], selected: null, stateError: null,
+  serverProps: {}, defaults: {}, values: {}, pendingProps: null, propsTimer: null, propsRequest: null,
+  formKey: null, tracks: [], timelineKey: null, tracksHasSound: false,
+  frame: 0, playing: false, loop: false, rate: 1, inPoint: null, outPoint: null,
+  zoom: "fit", pan: { x: 0, y: 0 }, checker: false, guides: false, muted: false, volume: 1,
+  pxPerFrame: null, playhead: null, shade: null,
+  frameError: null, shownKey: null, inFlight: null, epoch: 0, retryAt: 0, retryTimer: null, unavailableSince: 0,
+  audioKey: null, soundOk: true, anchorFrame: 0, anchorTime: 0, lastTick: 0, schedule: 0,
+  console: [], consoleTotal: 0, consoleSeen: -1, tab: "props", consoleCount: -1, pickerKey: null,
+  urlProps: null, urlFrame: null, urlComposition: null, scrubbing: null, statusTimer: null
 };
 
 function current() {
-  for (var i = 0; i < state.compositions.length; i++) {
-    if (state.compositions[i].id === state.selected) return state.compositions[i];
+  for (var i = 0; i < app.compositions.length; i++) {
+    if (app.compositions[i].id === app.selected) return app.compositions[i];
   }
-  return state.compositions[0] || null;
+  return app.compositions[0] || null;
 }
 function duration() { var c = current(); return c ? c.durationInFrames : 0; }
 function fps() { var c = current(); return c ? c.fps : 30; }
-function span() { return playRange(state.inPoint, state.outPoint, duration()); }
-function atEnd() { return !state.loop && state.frame >= span().last; }
-
-function keyFor(frame) {
+function span() { return playRange(app.inPoint, app.outPoint, duration()); }
+function viewportSize() {
+  var viewport = $("viewport");
+  return { width: viewport.clientWidth, height: viewport.clientHeight };
+}
+function displayFactor() {
   var c = current();
-  return state.version + "|" + (c ? c.id : "") + "|" + state.scale + "|" + frame;
+  if (!c) return 1;
+  if (app.zoom !== "fit") return app.zoom;
+  var size = viewportSize();
+  if (!(size.width > 0 && size.height > 0)) return 1;
+  return Math.min(size.width / c.width, size.height / c.height);
 }
-function frameUrl(frame) {
+function frameScale() {
+  var dpr = window.devicePixelRatio || 1;
+  return quantizeScale(Math.min(MAX_SCALE, displayFactor() * dpr));
+}
+function frameUrl(frame, scale, format) {
   var c = current();
-  return "/frame/" + state.version + "/" + encodeURIComponent(c.id) + "/" + frame + "." + (c.alpha ? "png" : "jpg") + "?scale=" + state.scale;
+  return "/frame/" + app.version + "/" + encodeURIComponent(c.id) + "/" + frame + "." + format + "?scale=" + scale;
 }
-// A flight is still wanted when it is for the same version, composition and scale that are shown now.
-function isCurrent(flight) {
-  return flight.version === state.version && flight.selected === state.selected && flight.scale === state.scale;
+function displayFormat() {
+  var c = current();
+  return c && c.alpha ? "png" : "jpg";
+}
+function keyFor(frame, scale) {
+  var c = current();
+  return app.version + "|" + (c ? c.id : "") + "|" + scale + "|" + frame;
 }
 
-// Frames: one request in flight at a time. The wanted frame is requested when nothing is in flight. A request is
-// aborted when a seek or a change moves the wanted frame on, so the seek does not wait for the frames it leaves behind.
 function ensureFrame() {
-  if (!current() || state.version === null) return;
-  var frame = state.frame;
-  var key = keyFor(frame);
-  if (state.shownKey === key) return;
-  if (Date.now() < state.retryAt) { scheduleRetry(); return; }
-  var flight = state.inFlight;
+  var c = current();
+  if (!c || app.version === null) return;
+  var scale = frameScale();
+  var key = keyFor(app.frame, scale);
+  if (app.shownKey === key) return;
+  if (Date.now() < app.retryAt) {
+    scheduleRetry();
+    return;
+  }
+  var flight = app.inFlight;
   if (flight) {
     if (flight.key === key) return;
-    // A flight is waited for unless a seek or a change of version, composition or scale has moved on since it began.
-    if (!flight.aborted && (!isCurrent(flight) || flight.epoch !== state.epoch)) {
+    if (!flight.aborted && (flight.epoch !== app.epoch || flight.version !== app.version || flight.selected !== app.selected)) {
       flight.aborted = true;
       flight.controller.abort();
     }
     return;
   }
-  requestFrame(frame);
+  requestFrame(app.frame, scale, key);
 }
 
 function scheduleRetry() {
-  if (state.retryTimer !== null) return;
-  state.retryTimer = setTimeout(function () {
-    state.retryTimer = null;
+  if (app.retryTimer !== null) return;
+  app.retryTimer = setTimeout(function () {
+    app.retryTimer = null;
     ensureFrame();
-  }, Math.max(0, state.retryAt - Date.now()));
+  }, Math.max(0, app.retryAt - Date.now()));
 }
 
-function requestFrame(frame) {
+function requestFrame(frame, scale, key) {
   var controller = new AbortController();
   var flight = {
-    frame: frame, key: keyFor(frame), version: state.version, selected: state.selected, scale: state.scale, epoch: state.epoch,
+    frame: frame, key: key, scale: scale, version: app.version, selected: app.selected, epoch: app.epoch,
     controller: controller, aborted: false
   };
-  state.inFlight = flight;
-  var spinner = setTimeout(function () { $("spinner").hidden = false; }, 150);
-  fetch(frameUrl(frame), { cache: "no-store", signal: controller.signal }).then(function (response) {
+  app.inFlight = flight;
+  var spinner = setTimeout(function () { $("spinner").hidden = false; }, SPINNER_MS);
+  fetch(frameUrl(frame, scale, displayFormat()), { cache: "no-store", signal: controller.signal }).then(function (response) {
     if (response.status === 410) {
       refreshState();
-      return;
+      return null;
     }
     if (!response.ok) {
       return response.json().catch(function () { return null; }).then(function (body) {
         frameFailed(flight, body && body.error ? body.error : { code: "HTTP " + response.status, message: response.statusText });
+        return null;
       });
     }
     return response.blob().then(function (blob) {
-      if (isCurrent(flight)) showFrame(blob, flight.key);
+      if (!flight.aborted && flight.version === app.version && flight.selected === app.selected) showFrame(blob, key);
+      return null;
     });
   }).catch(function (error) {
     if (flight.aborted) return;
@@ -216,33 +519,30 @@ function requestFrame(frame) {
   }).then(function () {
     clearTimeout(spinner);
     $("spinner").hidden = true;
-    if (state.inFlight === flight) state.inFlight = null;
-    updateView();
+    if (app.inFlight === flight) app.inFlight = null;
+    renderError();
     ensureFrame();
   });
 }
 
-// An answer for a version, composition or scale that is no longer shown is ignored. A superseded frame and an
-// unavailable stage are retried quietly; any other error is shown until a frame arrives.
 function frameFailed(flight, error) {
-  if (!isCurrent(flight)) return;
+  if (flight.aborted || flight.version !== app.version || flight.selected !== app.selected) return;
   if (error.code === "ERR_EXACT_SUPERSEDED") {
-    state.retryAt = Date.now() + SUPERSEDED_MS;
+    app.retryAt = Date.now() + SUPERSEDED_MS;
     return;
   }
   if (error.code === "ERR_EXACT_UNAVAILABLE") {
     var now = Date.now();
-    if (!state.unavailableSince) state.unavailableSince = now;
-    state.retryAt = now + UNAVAILABLE_MS;
-    // The retries go on in silence; a stage that stays unavailable for a while is shown.
-    if (now - state.unavailableSince >= UNAVAILABLE_BANNER_MS) {
-      state.frameError = error;
+    if (!app.unavailableSince) app.unavailableSince = now;
+    app.retryAt = now + UNAVAILABLE_MS;
+    if (now - app.unavailableSince >= UNAVAILABLE_BANNER_MS) {
+      app.frameError = error;
       renderError();
     }
     return;
   }
-  state.frameError = error;
-  state.retryAt = Date.now() + FAILED_MS;
+  app.frameError = error;
+  app.retryAt = Date.now() + FAILED_MS;
   renderError();
 }
 
@@ -254,219 +554,792 @@ function showFrame(blob, key) {
   image.hidden = false;
   image.setAttribute("data-url", url);
   if (previous) URL.revokeObjectURL(previous);
-  state.shownKey = key;
-  state.frameError = null;
-  state.unavailableSince = 0;
+  app.shownKey = key;
+  app.frameError = null;
+  app.unavailableSince = 0;
   renderError();
+  updateStill();
 }
 
 function renderError() {
-  var error = state.stateError || state.frameError;
+  var error = app.stateError || app.frameError;
   $("error").hidden = !error;
   $("error-code").textContent = error ? error.code : "";
   $("error-message").textContent = error ? error.message : "";
+  renderCodeFrame(error && error.frame ? error.frame : null);
+  $("empty").hidden = app.shownKey !== null || !!error;
 }
 
-// The playhead.
-function anchor() { state.anchorFrame = state.frame; state.anchorTime = performance.now(); }
+function renderCodeFrame(frame) {
+  var box = $("error-frame");
+  box.replaceChildren();
+  box.hidden = !frame;
+  if (!frame) return;
+  frame.lines.forEach(function (row) {
+    var line = element("div", row.current ? "code-row current" : "code-row");
+    line.append(element("span", "num", String(row.number)), element("span", "", row.text));
+    box.append(line);
+  });
+}
+
 function setFrame(frame) {
-  state.frame = frame;
-  updateView();
+  app.frame = frame;
+  updateReadout();
+  updatePlayhead();
+  updateStill();
   syncAudio();
   ensureFrame();
 }
-function tick(id) {
-  if (id !== state.schedule || !state.playing) return;
-  var now = performance.now();
-  if (now - state.lastTick > GAP_MS) { state.anchorFrame = state.frame; state.anchorTime = now; }
-  state.lastTick = now;
-  var next = playbackFrame(state.anchorFrame, now - state.anchorTime, fps(), state.rate, span(), state.loop);
-  setFrame(next.frame);
-  if (!next.playing) { setPlaying(false); return; }
-  requestAnimationFrame(function () { tick(id); });
-}
-function setPlaying(on) {
-  state.playing = on;
-  if (!on) state.schedule++;
-  syncAudio();
-  updateView();
-}
-function play() {
-  if (state.playing || duration() < 1) return;
-  state.audioWanted = true;
-  var range = span();
-  var at = state.frame;
-  if (at < range.first || at > range.last || (!state.loop && at >= range.last)) state.frame = range.first;
-  anchor();
-  state.lastTick = performance.now();
-  setPlaying(true);
-  var id = ++state.schedule;
-  requestAnimationFrame(function () { tick(id); });
-}
-function pause() { setPlaying(false); }
-function toggle() { if (state.playing) pause(); else play(); }
-function seek(to) {
-  state.epoch++;
-  setFrame(clampFrame(to, duration()));
-  if (state.playing) anchor();
-}
-function step(by) { pause(); seek(state.frame + by); }
-function toEnd() { pause(); seek(Infinity); }
-function setRate(value) {
-  if (state.playing) anchor();
-  state.rate = value;
-  syncAudio();
-  updateView();
-}
-function setLoop(on) {
-  if (state.playing) anchor();
-  state.loop = on;
-  updateView();
-}
-function markIn() {
-  var at = state.frame;
-  state.inPoint = at;
-  if (state.outPoint !== null && state.outPoint < at) state.outPoint = at;
-  updateView();
-}
-function markOut() {
-  var at = state.frame;
-  state.outPoint = at;
-  if (state.inPoint !== null && state.inPoint > at) state.inPoint = at;
-  updateView();
-}
-function clearMarks() { state.inPoint = null; state.outPoint = null; updateView(); }
 
-// The audio is one element at 1x. It is pointed at the file on the first Play, not when the page opens. Other
-// speeds play it muted, kept on the playhead.
-function audioKeyNow() {
-  var c = current();
-  return c ? state.version + "|" + c.id : null;
+function anchor() {
+  app.anchorFrame = app.frame;
+  app.anchorTime = performance.now();
 }
-function ensureAudio() {
-  var key = audioKeyNow();
-  if (!state.audioWanted || key === null || key === state.audioLoaded) return;
-  state.audioLoaded = key;
-  state.hasAudio = true;
-  $("audio").src = "/audio/" + state.version + "/" + encodeURIComponent(current().id) + ".m4a";
+
+function tick(id) {
+  if (id !== app.schedule || !app.playing) return;
+  var now = performance.now();
+  if (now - app.lastTick > GAP_MS) anchor();
+  app.lastTick = now;
+  var next = playbackFrame(app.anchorFrame, now - app.anchorTime, fps(), app.rate, span(), app.loop);
+  setFrame(next.frame);
+  if (!next.playing) {
+    setPlaying(false);
+    return;
+  }
+  requestAnimationFrame(function () { tick(id); });
 }
-function syncAudio() {
+
+function setPlaying(on) {
+  app.playing = on;
+  if (!on) app.schedule++;
+  syncAudio();
+  updateTransport();
+}
+
+function play() {
+  if (app.playing || duration() < 1) return;
+  var range = span();
+  if (app.frame < range.first || app.frame > range.last || (!app.loop && app.frame >= range.last)) {
+    setFrame(range.first);
+  }
+  anchor();
+  app.lastTick = performance.now();
+  setPlaying(true);
+  var id = ++app.schedule;
   ensureAudio();
-  if (!state.hasAudio) return;
+  requestAnimationFrame(function () { tick(id); });
+}
+
+function pause() {
+  if (!app.playing) return;
+  setPlaying(false);
+  replaceFrameUrl();
+}
+
+function togglePlay() { if (app.playing) pause(); else play(); }
+
+function seek(to) {
+  app.epoch++;
+  setFrame(clampFrame(to, duration()));
+  if (app.playing) anchor();
+}
+
+function step(by) {
+  pause();
+  seek(app.frame + by);
+}
+
+function toEnd() {
+  pause();
+  seek(Infinity);
+}
+
+function setRate(value) {
+  if (app.playing) anchor();
+  app.rate = value;
+  syncAudio();
+  updateTransport();
+}
+
+function toggleLoop() {
+  if (app.playing) anchor();
+  app.loop = !app.loop;
+  updateTransport();
+}
+
+function markIn() {
+  app.inPoint = app.frame;
+  if (app.outPoint !== null && app.outPoint < app.frame) app.outPoint = app.frame;
+  updateMarks();
+}
+
+function markOut() {
+  app.outPoint = app.frame;
+  if (app.inPoint !== null && app.inPoint > app.frame) app.inPoint = app.frame;
+  updateMarks();
+}
+
+function clearMarks() {
+  app.inPoint = null;
+  app.outPoint = null;
+  updateMarks();
+}
+
+function toggleMute() {
+  app.muted = !app.muted;
+  syncAudio();
+  updateTransport();
+}
+
+function setVolume(value) {
+  app.volume = clamp(value, 0, 1);
+  syncAudio();
+}
+
+function atEnd() { return !app.loop && app.frame >= span().last; }
+
+function ensureAudio() {
+  var c = current();
+  if (!c || !app.tracksHasSound || !app.soundOk) return;
+  var key = app.version + "|" + c.id;
+  if (app.audioKey === key) return;
+  app.audioKey = key;
   var audio = $("audio");
-  var seconds = state.frame / fps();
-  audio.muted = state.rate !== 1;
-  if (state.playing) {
-    if (Math.abs(audio.currentTime - seconds) > 0.25) audio.currentTime = seconds;
-    if (audio.paused) audio.play().catch(function () {});
+  audio.preload = "auto";
+  audio.src = "/audio/" + app.version + "/" + encodeURIComponent(c.id) + ".wav";
+  audio.load();
+}
+
+function syncAudio() {
+  var audio = $("audio");
+  audio.muted = app.muted;
+  audio.volume = app.volume;
+  audio.playbackRate = app.rate;
+  if (!app.tracksHasSound || !app.soundOk || app.audioKey === null) return;
+  var expected = app.frame / fps();
+  var past = Number.isFinite(audio.duration) && expected >= audio.duration;
+  if (app.playing && !past) {
+    if (audio.paused || Math.abs(audio.currentTime - expected) > 0.15) audio.currentTime = expected;
+    if (audio.paused) {
+      var started = audio.play();
+      if (started && started.catch) started.catch(function () {});
+    }
   } else {
     if (!audio.paused) audio.pause();
-    if (Math.abs(audio.currentTime - seconds) > 0.01) audio.currentTime = seconds;
+    if (!past && Math.abs(audio.currentTime - expected) > 0.01) audio.currentTime = expected;
   }
 }
 
-// The controls.
-function updateView() {
+function updateReadout() {
   var total = duration();
-  var frame = state.frame;
   var c = current();
-  var scrub = $("scrub");
-  scrub.max = Math.max(0, total - 1);
-  scrub.value = frame;
-  $("readout").textContent = c ? playheadLabel(frame, fps(), total) : (state.stateError ? "" : "building the composition");
-  $("frame").alt = c ? "Frame " + frame + " of " + c.id : "";
+  $("timecode").textContent = c ? timecode(app.frame, fps()) : "00:00.00";
+  $("frame-count").textContent = c ? "frame " + app.frame + " of " + total : "";
+  $("frame").alt = c ? c.id + ", frame " + app.frame : "";
+}
+
+function updatePlayhead() {
+  if (!app.playhead) return;
+  var x = LABEL_WIDTH + app.frame * pxPerFrame();
+  app.playhead.style.left = x + "px";
+  if (app.playing) {
+    var scroll = $("tl-scroll");
+    var visibleLeft = scroll.scrollLeft + LABEL_WIDTH;
+    var visibleRight = scroll.scrollLeft + scroll.clientWidth - 40;
+    if (x > visibleRight || x < visibleLeft) scroll.scrollLeft = x - scroll.clientWidth * 0.3;
+  }
+}
+
+function updateMarks() {
+  updateTransport();
+  if (!app.shade) return;
+  var ppf = pxPerFrame();
+  var range = span();
+  var hasIn = app.inPoint !== null;
+  var hasOut = app.outPoint !== null;
+  if (!hasIn && !hasOut) {
+    app.shade.hidden = true;
+  } else {
+    app.shade.hidden = false;
+    app.shade.style.left = LABEL_WIDTH + range.first * ppf + "px";
+    app.shade.style.width = Math.max(2, (range.last - range.first + 1) * ppf) + "px";
+  }
+  var info = $("tl-info");
+  var c = current();
+  if (!c) {
+    info.textContent = "";
+    return;
+  }
+  var parts = [c.width + " x " + c.height, c.fps + " fps", c.durationInFrames + " frames"];
+  if (hasIn || hasOut) parts.push("range " + range.first + " to " + range.last);
+  info.textContent = parts.join("  |  ");
+}
+
+function updateTransport() {
   var play = $("play");
-  play.textContent = state.playing ? "Pause" : "Play";
-  play.setAttribute("aria-label", state.playing ? "Pause" : "Play");
-  $("loop").setAttribute("aria-pressed", String(state.loop));
-  var rates = document.querySelectorAll("[data-rate]");
-  for (var i = 0; i < rates.length; i++) {
-    rates[i].setAttribute("aria-pressed", String(Number(rates[i].getAttribute("data-rate")) === state.rate));
+  play.textContent = app.playing ? "Pause" : "Play";
+  play.setAttribute("aria-label", app.playing ? "Pause" : "Play");
+  $("loop").setAttribute("aria-pressed", String(app.loop));
+  $("mute").setAttribute("aria-pressed", String(app.muted));
+  $("mute").textContent = app.muted ? "Muted" : "Sound";
+  $("volume").value = String(app.volume);
+  $("volume").disabled = !app.tracksHasSound;
+  $("mute").disabled = !app.tracksHasSound;
+  $("mark-in").setAttribute("aria-pressed", String(app.inPoint !== null));
+  $("mark-out").setAttribute("aria-pressed", String(app.outPoint !== null));
+  var buttons = document.querySelectorAll("[data-rate]");
+  for (var i = 0; i < buttons.length; i++) {
+    buttons[i].setAttribute("aria-pressed", String(Number(buttons[i].getAttribute("data-rate")) === app.rate));
   }
-  $("stage").className = c && c.alpha ? "stage alpha" : "stage";
-  var pickers = document.querySelectorAll("[data-composition]");
-  for (var j = 0; j < pickers.length; j++) {
-    pickers[j].setAttribute("aria-pressed", String(pickers[j].getAttribute("data-composition") === (c ? c.id : "")));
+  var soundStatus = !app.tracksHasSound ? "No sound" : !app.soundOk ? "Sound unavailable" : "";
+  $("sound-status").textContent = soundStatus;
+  updateReadout();
+}
+
+function updateZoomButtons() {
+  var buttons = document.querySelectorAll("[data-zoom]");
+  for (var i = 0; i < buttons.length; i++) {
+    var value = buttons[i].getAttribute("data-zoom");
+    buttons[i].setAttribute("aria-pressed", String(String(app.zoom) === value));
   }
+  $("checker").setAttribute("aria-pressed", String(app.checker));
+  $("guides").setAttribute("aria-pressed", String(app.guides));
+  var canvas = $("canvas");
+  canvas.classList.toggle("checker", app.checker);
+  canvas.classList.toggle("guides", app.guides);
+}
+
+function layoutCanvas() {
+  var c = current();
+  var canvas = $("canvas");
+  var size = viewportSize();
+  if (!c || !(size.width > 0)) return;
+  var factor = displayFactor();
+  var width = c.width * factor;
+  var height = c.height * factor;
+  var limitX = Math.max(0, (width - size.width) / 2);
+  var limitY = Math.max(0, (height - size.height) / 2);
+  app.pan.x = clamp(app.pan.x, -limitX, limitX);
+  app.pan.y = clamp(app.pan.y, -limitY, limitY);
+  canvas.style.width = width + "px";
+  canvas.style.height = height + "px";
+  canvas.style.left = (size.width - width) / 2 + app.pan.x + "px";
+  canvas.style.top = (size.height - height) / 2 + app.pan.y + "px";
+  ensureFrame();
+}
+
+function setZoom(value) {
+  app.zoom = value;
+  if (value === "fit") app.pan = { x: 0, y: 0 };
+  app.epoch++;
+  updateZoomButtons();
+  layoutCanvas();
 }
 
 function buildPickers() {
-  var key = state.compositions.map(function (c) { return c.id; }).join("\n");
-  if (key === state.pickerKey) return;
-  state.pickerKey = key;
-  var group = $("pickers");
-  group.textContent = "";
-  if (state.compositions.length < 2) return;
-  state.compositions.forEach(function (c) {
-    var button = document.createElement("button");
-    button.type = "button";
-    button.textContent = c.id;
-    button.setAttribute("aria-label", "Show composition " + c.id);
-    button.setAttribute("data-composition", c.id);
-    button.addEventListener("click", function () { selectComposition(c.id); });
-    group.appendChild(button);
-  });
-}
-
-// The scale picker lists the three usual scales and the one the server opened at, whatever its value.
-function buildScales() {
-  var select = $("scale");
+  var select = $("composition");
+  var key = app.compositions.map(function (c) { return c.id; }).join("\n");
+  if (key === app.pickerKey) return;
+  app.pickerKey = key;
   select.textContent = "";
-  var scales = SCALES.slice();
-  if (scales.indexOf(state.scale) < 0) scales.push(state.scale);
-  scales.sort(function (a, b) { return a - b; });
-  scales.forEach(function (value) {
-    var option = document.createElement("option");
-    option.value = String(value);
-    option.textContent = Math.round(value * 100) + " %";
+  app.compositions.forEach(function (c) {
+    var option = element("option", "", c.id);
+    option.value = c.id;
     select.appendChild(option);
   });
-  select.value = String(state.scale);
+  select.hidden = app.compositions.length < 2;
 }
 
-function selectComposition(id) {
-  state.epoch++;
-  state.selected = id;
-  applyComposition();
-  updateView();
-  syncAudio();
-  ensureFrame();
+function updateEntry() {
+  var entry = $("entry");
+  entry.textContent = app.entry;
+  entry.title = app.entry;
 }
 
-// Keeps the playhead and the marks inside the composition, and re-anchors a running playback.
-function applyComposition() {
-  var length = duration();
-  state.frame = clampFrame(state.frame, length);
-  var marks = clampMarks(state.inPoint, state.outPoint, length);
-  state.inPoint = marks.inPoint;
-  state.outPoint = marks.outPoint;
-  if (state.playing) anchor();
+function updateStill() {
+  var c = current();
+  var link = $("still");
+  if (!c || app.version === null) {
+    link.removeAttribute("href");
+    return;
+  }
+  link.href = frameUrl(app.frame, 1, "png");
+  link.setAttribute("download", c.id + "-" + app.frame + ".png");
+}
+
+function renderConsole() {
+  if (app.consoleSeen < 0) app.consoleSeen = app.consoleTotal;
+  if (app.tab === "console") app.consoleSeen = app.consoleTotal;
+  var unread = app.consoleTotal - app.consoleSeen;
+  $("console-count").textContent = unread > 0 && app.tab !== "console" ? String(unread) : "";
+  if (app.tab !== "console") return;
+  var pane = $("console");
+  var scroller = pane.parentNode;
+  var atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 24;
+  if (app.consoleCount !== app.consoleTotal) {
+    pane.textContent = app.console.join("\n");
+    app.consoleCount = app.consoleTotal;
+  }
+  if (atBottom) scroller.scrollTop = scroller.scrollHeight;
+}
+
+function setTab(name) {
+  app.tab = name;
+  $("tab-props").setAttribute("aria-selected", String(name === "props"));
+  $("tab-console").setAttribute("aria-selected", String(name === "console"));
+  $("panel-props").hidden = name !== "props";
+  $("panel-console").hidden = name !== "console";
+  if (name === "console") {
+    app.consoleCount = -1;
+    renderConsole();
+  }
+}
+
+function setStatus(text, kind) {
+  var status = $("status");
+  status.textContent = text;
+  status.className = "status" + (kind ? " " + kind : "");
+  clearTimeout(app.statusTimer);
+  if (text) app.statusTimer = setTimeout(function () { status.textContent = ""; }, 3200);
+}
+
+function setPropsStatus(text, kind) {
+  var node = $("props-status");
+  node.textContent = text;
+  node.className = "status" + (kind ? " " + kind : "");
+}
+
+function copyText(text, done) {
+  function fallback() {
+    var area = element("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (error) { ok = false; }
+    area.remove();
+    done(ok);
+  }
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(function () { done(true); }, fallback);
+  } else {
+    fallback();
+  }
+}
+
+function changedProps() {
+  var source = app.pendingProps !== null ? app.pendingProps : app.serverProps;
+  var out = {};
+  Object.keys(source).forEach(function (key) {
+    if (!sameJson(source[key], app.defaults[key])) out[key] = source[key];
+  });
+  return out;
+}
+
+function renderCommand() {
+  var c = current();
+  if (!c) return "";
+  var parts = ["nsh-motion", "render", "--out", shellQuote(c.id + ".mp4"), "--composition", shellQuote(c.id)];
+  if (app.inPoint !== null || app.outPoint !== null) {
+    var range = span();
+    parts.push("--frames", shellQuote(range.first + "-" + range.last));
+  }
+  var props = changedProps();
+  if (Object.keys(props).length) parts.push("--props", shellQuote(JSON.stringify(props)));
+  parts.push(shellQuote(app.entry));
+  return parts.join(" ");
+}
+
+function replaceFrameUrl() {
+  var c = current();
+  if (!c) return;
+  var params = ["composition=" + encodeURIComponent(c.id), "frame=" + app.frame];
+  if (Object.keys(app.serverProps).length) {
+    var encoded = encodeURIComponent(JSON.stringify(app.serverProps));
+    if (encoded.length <= MAX_URL_PROPS) params.push("props=" + encoded);
+  }
+  var search = "?" + params.join("&");
+  if (search !== window.location.search) history.replaceState(null, "", search);
+}
+
+function valueAt(path) {
+  var holder = app.values;
+  for (var i = 0; i < path.length; i++) {
+    if (holder === null || typeof holder !== "object") return undefined;
+    holder = holder[path[i]];
+  }
+  return holder;
+}
+
+function setAt(path, value) {
+  var holder = app.values;
+  for (var i = 0; i < path.length - 1; i++) {
+    if (holder[path[i]] === null || typeof holder[path[i]] !== "object") holder[path[i]] = {};
+    holder = holder[path[i]];
+  }
+  holder[path[path.length - 1]] = value;
+  schedulePropsPost();
+}
+
+function schedulePropsPost() {
+  app.pendingProps = copyObject(app.values);
+  setPropsStatus("Applying", "");
+  clearTimeout(app.propsTimer);
+  app.propsTimer = setTimeout(postProps, PROPS_DEBOUNCE_MS);
+}
+
+function postProps() {
+  app.propsTimer = null;
+  var body = JSON.stringify(app.pendingProps);
+  if (app.propsRequest) app.propsRequest.abort();
+  var controller = new AbortController();
+  app.propsRequest = controller;
+  fetch("/api/props", { method: "POST", body: body, cache: "no-store", signal: controller.signal }).then(function (response) {
+    return response.json().then(function (reply) {
+      if (!response.ok) {
+        app.pendingProps = null;
+        setPropsStatus(reply.error ? reply.error.message : "Props were refused", "bad");
+        return;
+      }
+      setPropsStatus("Building", "");
+    });
+  }).catch(function (error) {
+    if (controller.signal.aborted) return;
+    app.pendingProps = null;
+    setPropsStatus(String(error), "bad");
+  });
+}
+
+function syncFormWithState() {
+  var c = current();
+  var schema = c ? c.schema : null;
+  var key = JSON.stringify(schema || null) + "|" + (c ? c.id : "") + "|" + JSON.stringify(app.defaults);
+  var fields = schema && schema.type === "object" && schema.fields ? schema.fields : null;
+  $("props-empty").hidden = fields !== null;
+  if (key !== app.formKey) {
+    app.formKey = key;
+    buildForm(fields);
+  }
+}
+
+function buildForm(fields) {
+  var form = $("props-form");
+  form.textContent = "";
+  if (fields === null) return;
+  renderFields(form, fields, []);
+}
+
+function renderFields(container, fields, path) {
+  Object.keys(fields).forEach(function (name) {
+    var definition = fields[name];
+    var fieldPath = path.concat([name]);
+    if (definition.type === "object" && definition.fields) {
+      var set = element("fieldset", "fieldset");
+      set.appendChild(element("legend", "", humanize(name)));
+      renderFields(set, definition.fields, fieldPath);
+      container.appendChild(set);
+      return;
+    }
+    container.appendChild(fieldRow(name, definition, fieldPath));
+  });
+}
+
+function fieldRow(name, definition, path) {
+  var row = element("div", "field");
+  var head = element("div", "field-head");
+  head.appendChild(element("span", "field-name", humanize(name)));
+  head.appendChild(element("span", "field-kind", definition.type === "enum" ? "choice" : definition.type));
+  row.appendChild(head);
+  if (definition.description) row.appendChild(element("p", "field-note", definition.description));
+  var value = valueAt(path);
+  if (value === undefined) value = definition.default;
+  row.appendChild(controlFor(definition, value, path));
+  return row;
+}
+
+function controlFor(definition, value, path) {
+  var wrap = element("div", "control");
+  var commit = function (next) { setAt(path, next); };
+  switch (definition.type) {
+    case "number": return numberControl(wrap, definition, value === undefined ? 0 : value, commit, humanize(path[path.length - 1]));
+    case "boolean": return booleanControl(wrap, value === true, commit);
+    case "enum": return enumControl(wrap, definition, value, commit);
+    case "color": return colorControl(wrap, value, commit);
+    case "string": return stringControl(wrap, definition, value === undefined ? "" : value, commit);
+    case "array": return arrayControl(definition, Array.isArray(value) ? value : [], commit);
+    default: return jsonControl(wrap, value === undefined ? null : value, commit);
+  }
+}
+
+function numberControl(wrap, definition, value, commit, label) {
+  var low = typeof definition.min === "number" ? definition.min : value < 0 ? value * 2 : 0;
+  var high = typeof definition.max === "number" ? definition.max : Math.max(100, value * 2);
+  low = Math.min(low, value);
+  high = Math.max(high, value);
+  var step = definition.integer ? 1 : niceStep(high - low);
+  var slider = element("input");
+  slider.type = "range";
+  slider.min = String(low);
+  slider.max = String(high);
+  slider.step = String(step);
+  slider.value = String(value);
+  slider.setAttribute("aria-label", label);
+  var number = element("input");
+  number.type = "number";
+  number.step = String(step);
+  if (typeof definition.min === "number") number.min = String(definition.min);
+  if (typeof definition.max === "number") number.max = String(definition.max);
+  number.value = String(value);
+  slider.addEventListener("input", function () {
+    number.value = slider.value;
+    commit(Number(slider.value));
+  });
+  number.addEventListener("change", function () {
+    var next = number.value.trim() === "" ? NaN : Number(number.value);
+    if (!Number.isFinite(next)) {
+      number.value = slider.value;
+      return;
+    }
+    var bounded = clamp(next, typeof definition.min === "number" ? definition.min : -Infinity, typeof definition.max === "number" ? definition.max : Infinity);
+    if (definition.integer) bounded = Math.round(bounded);
+    number.value = String(bounded);
+    slider.value = String(clamp(bounded, low, high));
+    commit(bounded);
+  });
+  wrap.appendChild(slider);
+  wrap.appendChild(number);
+  return wrap;
+}
+
+function booleanControl(wrap, value, commit) {
+  var box = element("input");
+  box.type = "checkbox";
+  box.checked = value;
+  var state = element("span", "value", value ? "on" : "off");
+  box.addEventListener("change", function () {
+    state.textContent = box.checked ? "on" : "off";
+    commit(box.checked);
+  });
+  wrap.appendChild(box);
+  wrap.appendChild(state);
+  return wrap;
+}
+
+function enumControl(wrap, definition, value, commit) {
+  var select = element("select");
+  var options = Array.isArray(definition.values) ? definition.values : [];
+  options.forEach(function (option) {
+    var node = element("option", "", String(option));
+    node.value = String(option);
+    select.appendChild(node);
+  });
+  select.value = options.indexOf(value) >= 0 ? String(value) : String(options[0]);
+  select.addEventListener("change", function () { commit(select.value); });
+  wrap.appendChild(select);
+  return wrap;
+}
+
+function colorControl(wrap, value, commit) {
+  var text = typeof value === "string" ? value : "";
+  var swatch = element("input");
+  swatch.type = "color";
+  var hex = /^#[0-9a-fA-F]{6}$/.test(text);
+  swatch.disabled = !hex;
+  if (hex) swatch.value = text.toLowerCase();
+  var field = element("input");
+  field.type = "text";
+  field.value = text;
+  field.spellcheck = false;
+  swatch.addEventListener("input", function () {
+    field.value = swatch.value;
+    commit(swatch.value);
+  });
+  field.addEventListener("change", function () {
+    field.classList.remove("invalid");
+    if (/^#[0-9a-fA-F]{6}$/.test(field.value)) swatch.value = field.value.toLowerCase();
+    swatch.disabled = !/^#[0-9a-fA-F]{6}$/.test(field.value);
+    commit(field.value);
+  });
+  wrap.appendChild(swatch);
+  wrap.appendChild(field);
+  return wrap;
+}
+
+function stringControl(wrap, definition, value, commit) {
+  var field = element("input");
+  field.type = "text";
+  field.value = String(value);
+  if (typeof definition.maxLength === "number") field.maxLength = definition.maxLength;
+  field.spellcheck = false;
+  field.addEventListener("change", function () { commit(field.value); });
+  wrap.appendChild(field);
+  return wrap;
+}
+
+function arrayControl(definition, items, commit) {
+  var list = element("div", "list");
+  var itemDefinition = definition.items || { type: "string" };
+  var maxItems = typeof definition.maxItems === "number" ? definition.maxItems : Infinity;
+  var current = items.slice();
+  function save() {
+    commit(current.slice());
+    draw();
+  }
+  function draw() {
+    list.textContent = "";
+    current.forEach(function (item, index) {
+      var line = element("div", "list-item");
+      line.appendChild(itemEditor(itemDefinition, item, function (next) {
+        current[index] = next;
+        commit(current.slice());
+      }));
+      var remove = element("button", "btn icon", "x");
+      remove.type = "button";
+      remove.setAttribute("aria-label", "Remove item " + (index + 1));
+      remove.addEventListener("click", function () {
+        current.splice(index, 1);
+        save();
+      });
+      line.appendChild(remove);
+      list.appendChild(line);
+    });
+    var add = element("button", "btn", "Add item");
+    add.type = "button";
+    add.disabled = current.length >= maxItems;
+    add.addEventListener("click", function () {
+      current.push(defaultItem(itemDefinition));
+      save();
+    });
+    list.appendChild(add);
+  }
+  draw();
+  var wrap = element("div", "control");
+  wrap.appendChild(list);
+  return wrap;
+}
+
+function defaultItem(definition) {
+  if (definition.default !== undefined) return copyObject(definition.default);
+  if (definition.type === "number") return 0;
+  if (definition.type === "boolean") return false;
+  if (definition.type === "enum" && Array.isArray(definition.values) && definition.values.length) return definition.values[0];
+  if (definition.type === "color") return "#ffffff";
+  if (definition.type === "object") return {};
+  return "";
+}
+
+function itemEditor(definition, item, commit) {
+  if (isPrimitive(item) && (definition.type === "string" || definition.type === "number" || definition.type === "enum" || definition.type === "color")) {
+    var field = element("input");
+    field.type = definition.type === "number" ? "number" : "text";
+    field.value = String(item);
+    field.addEventListener("change", function () {
+      commit(definition.type === "number" ? Number(field.value) : field.value);
+    });
+    return field;
+  }
+  var area = element("textarea");
+  area.value = JSON.stringify(item, null, 2);
+  area.spellcheck = false;
+  area.addEventListener("change", function () {
+    try {
+      commit(JSON.parse(area.value));
+      area.classList.remove("invalid");
+    } catch (error) {
+      area.classList.add("invalid");
+    }
+  });
+  return area;
+}
+
+function jsonControl(wrap, value, commit) {
+  var area = element("textarea");
+  area.value = JSON.stringify(value, null, 2);
+  area.spellcheck = false;
+  area.addEventListener("change", function () {
+    try {
+      commit(JSON.parse(area.value));
+      area.classList.remove("invalid");
+    } catch (error) {
+      area.classList.add("invalid");
+    }
+  });
+  wrap.appendChild(area);
+  return wrap;
+}
+
+function syncValues() {
+  var next = merged(app.defaults, app.serverProps);
+  if (app.pendingProps === null) {
+    if (!sameJson(next, app.values)) app.values = next;
+  }
 }
 
 function applyState(next) {
-  if (state.version === null) state.scale = next.scale;
-  var changed = next.version !== state.version;
-  state.version = next.version;
-  state.compositions = next.compositions || [];
-  state.stateError = next.error || null;
-  if (!state.compositions.some(function (c) { return c.id === state.selected; })) {
-    state.epoch++;
-    state.selected = next.selected;
+  var changed = next.version !== app.version;
+  app.version = next.version;
+  app.entry = next.entry || "";
+  app.compositions = next.compositions || [];
+  app.stateError = next.error || null;
+  app.console = next.console || [];
+  app.consoleTotal = next.consoleTotal || 0;
+  var newProps = next.props || {};
+  var wanted = app.pendingProps;
+  if (wanted !== null && sameJson(wanted, newProps)) {
+    app.pendingProps = null;
+    setPropsStatus("Applied", "ok");
+  } else if (wanted !== null && next.error) {
+    setPropsStatus("The build with these props failed", "bad");
+  }
+  app.serverProps = newProps;
+  var stillThere = app.compositions.some(function (c) { return c.id === app.selected; });
+  if (!stillThere) {
+    app.epoch++;
+    app.selected = app.urlComposition && app.compositions.some(function (c) { return c.id === app.urlComposition; })
+      ? app.urlComposition
+      : next.selected;
+    app.urlComposition = null;
+    app.timelineKey = null;
   }
   if (changed) {
-    state.epoch++;
-    state.frameError = null;
-    state.retryAt = 0;
+    app.epoch++;
+    app.frameError = null;
+    app.retryAt = 0;
+    app.timelineKey = null;
+    app.audioKey = null;
+    app.soundOk = true;
   }
-  if (!state.scaleBuilt) {
-    buildScales();
-    state.scaleBuilt = true;
+  if (app.urlFrame !== null && current()) {
+    app.frame = clampFrame(app.urlFrame, duration());
+    app.urlFrame = null;
   }
   buildPickers();
-  applyComposition();
-  syncAudio();
-  updateView();
+  $("composition").value = app.selected || "";
+  syncValues();
+  syncFormWithState();
+  if (app.pendingProps === null && app.urlProps !== null) {
+    var pending = app.urlProps;
+    app.urlProps = null;
+    if (!sameJson(pending, app.serverProps)) {
+      app.values = merged(app.defaults, pending);
+      schedulePropsPost();
+    }
+  }
+  app.frame = clampFrame(app.frame, duration());
+  updateEntry();
+  updateZoomButtons();
+  updateTransport();
+  updateMarks();
   renderError();
+  renderConsole();
+  $("empty").hidden = app.shownKey !== null || !!app.stateError || !!app.frameError;
+  loadTimeline();
+  layoutCanvas();
+  replaceFrameUrl();
   ensureFrame();
 }
 
@@ -474,89 +1347,438 @@ function refreshState() {
   return fetch("/api/state", { cache: "no-store" }).then(function (response) {
     return response.json();
   }).then(applyState, function (error) {
-    state.stateError = { code: "NETWORK", message: String(error) };
+    app.stateError = { code: "NETWORK", message: String(error) };
     renderError();
   });
 }
 
-function connect() {
-  var events = new EventSource("/api/events");
-  // A message is a version change or a new error: fetch the state and keep the playhead where it is.
-  events.onmessage = function () { refreshState(); };
+function loadTimeline() {
+  var c = current();
+  if (!c || app.version === null) return;
+  var key = app.version + "|" + c.id;
+  if (app.timelineKey === key) return;
+  app.timelineKey = key;
+  fetch("/api/timeline/" + app.version + "/" + encodeURIComponent(c.id), { cache: "no-store" }).then(function (response) {
+    if (!response.ok) return null;
+    return response.json();
+  }).then(function (timeline) {
+    if (app.timelineKey !== key) return;
+    if (timeline === null) {
+      app.tracks = [];
+      app.tracksHasSound = false;
+      updateTransport();
+      renderTimeline();
+      return;
+    }
+    app.tracks = timeline.tracks || [];
+    app.tracksHasSound = app.tracks.some(function (track) { return track.sound === true; });
+    app.defaults = merged(schemaDefaults(c), timeline.defaults || {});
+    syncValues();
+    syncFormWithState();
+    updateTransport();
+    renderTimeline();
+  }, function () {
+    if (app.timelineKey === key) app.timelineKey = null;
+  });
+}
+
+function tickStep(ppf) {
+  for (var i = 0; i < TICK_STEPS.length; i++) {
+    if (TICK_STEPS[i] * ppf >= MIN_TICK_PX) return TICK_STEPS[i];
+  }
+  return TICK_STEPS[TICK_STEPS.length - 1];
+}
+
+function fitPixels() {
+  var scroll = $("tl-scroll");
+  var width = scroll.clientWidth || 800;
+  return Math.max(0.5, (width - LABEL_WIDTH - TRACK_PADDING) / Math.max(1, duration()));
+}
+
+function pxPerFrame() {
+  var fit = fitPixels();
+  if (app.pxPerFrame === null) return fit;
+  return clamp(app.pxPerFrame, fit, MAX_PX_PER_FRAME);
+}
+
+function trackName(track, index) {
+  if (track.name) return track.name;
+  return (KIND_LABELS[track.kind] || track.kind) + " " + (index + 1);
+}
+
+function renderTimeline() {
+  var tl = $("tl");
+  var c = current();
+  var total = duration();
+  tl.textContent = "";
+  app.playhead = null;
+  app.shade = null;
+  if (!c || total < 1) {
+    tl.style.width = "100%";
+    tl.appendChild(element("div", "tl-empty", "The timeline appears once the composition is built."));
+    return;
+  }
+  var ppf = pxPerFrame();
+  var frameRate = c.fps;
+  tl.style.width = LABEL_WIDTH + Math.ceil(total * ppf) + TRACK_PADDING + "px";
+  var ruler = element("div", "tl-ruler");
+  ruler.appendChild(element("div", "tl-ruler-label", "Frames and seconds"));
+  var ticks = element("div", "tl-ticks");
+  ticks.style.width = Math.ceil(total * ppf) + TRACK_PADDING + "px";
+  var step = tickStep(ppf);
+  for (var frame = 0; frame <= total; frame += step) {
+    var seconds = frame / frameRate;
+    var label = element("div", "tl-tick", String(frame));
+    label.style.left = frame * ppf + "px";
+    if (Math.abs(seconds - Math.round(seconds)) < 1e-9) label.appendChild(element("small", "", Math.round(seconds) + " s"));
+    ticks.appendChild(label);
+  }
+  ruler.appendChild(ticks);
+  tl.appendChild(ruler);
+  app.tracks.forEach(function (track, index) {
+    tl.appendChild(trackRow(track, index, ppf, total, frameRate));
+  });
+  var shade = element("div", "tl-shade");
+  tl.appendChild(shade);
+  app.shade = shade;
+  var playhead = element("div", "tl-playhead");
+  tl.appendChild(playhead);
+  app.playhead = playhead;
+  updateMarks();
+  updatePlayhead();
+}
+
+function trackRow(track, index, ppf, total, frameRate) {
+  var row = element("div", "tl-row");
+  var label = element("div", "tl-label");
+  label.appendChild(element("span", "tl-kind", KIND_LABELS[track.kind] || track.kind.toUpperCase()));
+  label.lastChild.style.background = colorOf(track.kind);
+  label.appendChild(element("span", "name", trackName(track, index)));
+  var start = Math.max(0, track.from);
+  var end = track.end === null ? total : Math.min(total, track.end);
+  label.appendChild(element("span", "time", (start / frameRate).toFixed(2) + "s to " + (end / frameRate).toFixed(2) + "s"));
+  label.title = "Seek to " + start;
+  label.style.paddingLeft = 12 + (track.depth || 0) * 12 + "px";
+  label.addEventListener("click", function () {
+    pause();
+    seek(start);
+  });
+  row.appendChild(label);
+  var lane = element("div", "tl-track");
+  var bar = element("div", track.kind === "sequence" ? "tl-bar" : "tl-bar snd");
+  bar.style.left = Math.max(0, start * ppf) + "px";
+  bar.style.width = Math.max(3, (end - start) * ppf) + "px";
+  bar.style.background = colorOf(track.kind);
+  bar.title = trackName(track, index) + ": frames " + start + " to " + end;
+  lane.appendChild(bar);
+  row.appendChild(lane);
+  return row;
+}
+
+function colorOf(kind) {
+  if (kind === "audio") return "#4fcfb0";
+  if (kind === "video") return "#b393ff";
+  return "#7b9fff";
+}
+
+function frameAtPointer(event) {
+  var tl = $("tl");
+  var rect = tl.getBoundingClientRect();
+  var x = event.clientX - rect.left - LABEL_WIDTH;
+  return clampFrame(x / pxPerFrame(), duration());
+}
+
+function setupTimeline() {
+  var tl = $("tl");
+  tl.addEventListener("pointerdown", function (event) {
+    if (event.button !== 0 || event.target.closest(".tl-label")) return;
+    if (duration() < 1) return;
+    var wasPlaying = app.playing;
+    pause();
+    app.scrubbing = { resume: wasPlaying, pointer: event.pointerId };
+    tl.setPointerCapture(event.pointerId);
+    seek(frameAtPointer(event));
+  });
+  tl.addEventListener("pointermove", function (event) {
+    if (!app.scrubbing) return;
+    seek(frameAtPointer(event));
+  });
+  var release = function (event) {
+    if (!app.scrubbing) return;
+    var resume = app.scrubbing.resume;
+    app.scrubbing = null;
+    if (tl.hasPointerCapture && tl.hasPointerCapture(event.pointerId)) tl.releasePointerCapture(event.pointerId);
+    if (resume && !atEnd()) play();
+  };
+  tl.addEventListener("pointerup", release);
+  tl.addEventListener("pointercancel", release);
+  $("tl-scroll").addEventListener("wheel", function (event) {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    zoomTimeline(event.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP);
+  }, { passive: false });
+}
+
+function zoomTimeline(factor) {
+  var before = pxPerFrame();
+  var next = clamp(before * factor, fitPixels(), MAX_PX_PER_FRAME);
+  app.pxPerFrame = next <= fitPixels() + 1e-9 ? null : next;
+  renderTimeline();
+}
+
+function fitTimeline() {
+  app.pxPerFrame = null;
+  renderTimeline();
+}
+
+function setupPreview() {
+  var viewport = $("viewport");
+  var drag = null;
+  viewport.addEventListener("pointerdown", function (event) {
+    if (event.button !== 0) return;
+    drag = { x: event.clientX, y: event.clientY, id: event.pointerId };
+    viewport.setPointerCapture(event.pointerId);
+    viewport.classList.add("dragging");
+  });
+  viewport.addEventListener("pointermove", function (event) {
+    if (!drag) return;
+    app.pan.x += event.clientX - drag.x;
+    app.pan.y += event.clientY - drag.y;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    layoutCanvas();
+  });
+  var end = function (event) {
+    if (!drag) return;
+    drag = null;
+    viewport.classList.remove("dragging");
+    if (viewport.hasPointerCapture && viewport.hasPointerCapture(event.pointerId)) viewport.releasePointerCapture(event.pointerId);
+  };
+  viewport.addEventListener("pointerup", end);
+  viewport.addEventListener("pointercancel", end);
+  viewport.addEventListener("dblclick", function () { setZoom("fit"); });
+  viewport.addEventListener("wheel", function (event) {
+    event.preventDefault();
+    if (event.ctrlKey) return;
+    if (event.shiftKey) app.pan.x -= event.deltaY + event.deltaX;
+    else {
+      app.pan.x -= event.deltaX;
+      app.pan.y -= event.deltaY;
+    }
+    layoutCanvas();
+  }, { passive: false });
+  if (window.ResizeObserver) {
+    var observer = new ResizeObserver(function () {
+      layoutCanvas();
+      renderTimeline();
+    });
+    observer.observe(viewport);
+  }
+}
+
+function toggleFullscreen() {
+  if (document.fullscreenElement) {
+    document.exitFullscreen();
+  } else {
+    $("viewport").requestFullscreen().catch(function () {});
+  }
 }
 
 function setupControls() {
-  var select = $("scale");
-  select.addEventListener("change", function () {
-    state.epoch++;
-    state.scale = Number(select.value);
-    ensureFrame();
-    updateView();
-  });
-  $("start").addEventListener("click", function () { seek(0); });
+  var zoomButtons = document.querySelectorAll("[data-zoom]");
+  for (var z = 0; z < zoomButtons.length; z++) {
+    zoomButtons[z].addEventListener("click", function (event) {
+      var value = event.currentTarget.getAttribute("data-zoom");
+      setZoom(value === "fit" ? "fit" : ZOOM_LEVELS[value]);
+    });
+  }
+  $("checker").addEventListener("click", function () { app.checker = !app.checker; updateZoomButtons(); });
+  $("guides").addEventListener("click", function () { app.guides = !app.guides; updateZoomButtons(); });
+  $("start").addEventListener("click", function () { pause(); seek(0); });
   $("prev").addEventListener("click", function () { step(-1); });
-  $("play").addEventListener("click", toggle);
+  $("play").addEventListener("click", togglePlay);
   $("next").addEventListener("click", function () { step(1); });
   $("end").addEventListener("click", toEnd);
-  $("loop").addEventListener("click", function () { setLoop(!state.loop); });
-  $("in").addEventListener("click", markIn);
-  $("out").addEventListener("click", markOut);
-  $("clear").addEventListener("click", clearMarks);
+  $("loop").addEventListener("click", toggleLoop);
+  $("mark-in").addEventListener("click", markIn);
+  $("mark-out").addEventListener("click", markOut);
+  $("clear-marks").addEventListener("click", clearMarks);
   var rates = document.querySelectorAll("[data-rate]");
-  for (var i = 0; i < rates.length; i++) {
-    rates[i].addEventListener("click", function (event) {
+  for (var r = 0; r < rates.length; r++) {
+    rates[r].addEventListener("click", function (event) {
       setRate(Number(event.currentTarget.getAttribute("data-rate")));
     });
   }
-  var scrub = $("scrub");
-  scrub.addEventListener("input", function () {
-    if (!state.scrubResumes && state.playing) { state.scrubResumes = true; pause(); }
-    seek(Number(scrub.value));
+  $("mute").addEventListener("click", toggleMute);
+  $("volume").addEventListener("input", function (event) { setVolume(Number(event.currentTarget.value)); });
+  $("tl-in").addEventListener("click", function () { zoomTimeline(ZOOM_STEP); });
+  $("tl-out").addEventListener("click", function () { zoomTimeline(1 / ZOOM_STEP); });
+  $("tl-fit").addEventListener("click", fitTimeline);
+  $("composition").addEventListener("change", function (event) {
+    pause();
+    app.epoch++;
+    app.selected = event.currentTarget.value;
+    app.pan = { x: 0, y: 0 };
+    app.timelineKey = null;
+    app.tracks = [];
+    app.defaults = schemaDefaults(app.compositions.find(function (item) { return item.id === app.selected; }));
+    app.formKey = null;
+    syncValues();
+    syncFormWithState();
+    loadTimeline();
+    updateEntry();
+    updateZoomButtons();
+    layoutCanvas();
+    updateMarks();
+    renderError();
+    replaceFrameUrl();
+    ensureFrame();
   });
-  scrub.addEventListener("change", function () {
-    if (state.scrubResumes) {
-      state.scrubResumes = false;
-      // A scrub that ended at the last frame leaves the playhead there: only an earlier frame resumes.
-      if (!atEnd()) play();
-    }
+  $("render").addEventListener("click", function () {
+    var text = renderCommand();
+    copyText(text, function (ok) { setStatus(ok ? "Render command copied" : "Could not copy: " + text, ok ? "ok" : "bad"); });
   });
-  $("audio").addEventListener("error", function () { state.hasAudio = false; });
+  $("copy-json").addEventListener("click", function () {
+    copyText(JSON.stringify(app.values, null, 2), function (ok) { setStatus(ok ? "Props copied as JSON" : "Could not copy the props", ok ? "ok" : "bad"); });
+  });
+  $("reset").addEventListener("click", function () {
+    app.values = copyObject(app.defaults);
+    app.formKey = null;
+    app.serverProps = {};
+    syncFormWithState();
+    app.pendingProps = copyObject(app.values);
+    setPropsStatus("Applying", "");
+    clearTimeout(app.propsTimer);
+    app.propsTimer = setTimeout(postProps, PROPS_DEBOUNCE_MS);
+  });
+  $("fullscreen").addEventListener("click", toggleFullscreen);
+  document.addEventListener("fullscreenchange", function () {
+    $("fullscreen").textContent = document.fullscreenElement ? "Exit full screen" : "Full screen";
+    layoutCanvas();
+  });
+  $("help").addEventListener("click", toggleHelp);
+  $("help-close").addEventListener("click", toggleHelp);
+  $("help-dialog").addEventListener("click", function (event) {
+    if (event.target === $("help-dialog")) toggleHelp();
+  });
+  $("props-form").addEventListener("submit", function (event) { event.preventDefault(); });
+  document.addEventListener("click", function (event) {
+    if (event.detail > 0 && event.target.tagName === "BUTTON") event.target.blur();
+  });
+  $("tab-props").addEventListener("click", function () { setTab("props"); });
+  $("tab-console").addEventListener("click", function () { setTab("console"); });
+  $("audio").addEventListener("error", function () {
+    app.soundOk = false;
+    updateTransport();
+  });}
+
+function toggleHelp() {
+  var dialog = $("help-dialog");
+  dialog.hidden = !dialog.hidden;
+  if (!dialog.hidden) $("help-close").focus();
 }
 
-document.addEventListener("keydown", function (event) {
+function isTextEntry(target) {
+  if (!target) return false;
+  if (target.isContentEditable) return true;
+  if (target.tagName === "TEXTAREA" || target.tagName === "SELECT") return true;
+  if (target.tagName === "INPUT") return ["checkbox", "button"].indexOf(target.type) < 0;
+  return false;
+}
+
+function onKey(event) {
   if (event.metaKey || event.ctrlKey || event.altKey) return;
   var target = event.target;
-  if (target instanceof HTMLSelectElement) return;
-  if (target instanceof HTMLInputElement && target.type !== "range") return;
-  var jump = event.shiftKey ? 10 : 1;
-  switch (event.key) {
-    case " ":
-      // A focused button answers space with its own click.
-      if (target instanceof HTMLButtonElement) return;
-      event.preventDefault();
-      toggle();
-      break;
-    case "ArrowLeft":
-      if (target instanceof HTMLInputElement) return;
-      event.preventDefault();
-      step(-jump);
-      break;
-    case "ArrowRight":
-      if (target instanceof HTMLInputElement) return;
-      event.preventDefault();
-      step(jump);
-      break;
-    case "Home": event.preventDefault(); seek(0); break;
-    case "End": event.preventDefault(); toEnd(); break;
-    case "i": case "I": markIn(); break;
-    case "o": case "O": markOut(); break;
-    case "l": case "L": setLoop(!state.loop); break;
-    default: break;
+  if (isTextEntry(target)) return;
+  var jump = Math.max(1, Math.round(fps()));
+  var key = event.key;
+  var handled = true;
+  if (key === " ") {
+    if (target && (target.tagName === "BUTTON" || (target.tagName === "INPUT" && target.type === "checkbox"))) return;
+    togglePlay();
+  } else if (key === "ArrowLeft") {
+    step(event.shiftKey ? -jump : -1);
+  } else if (key === "ArrowRight") {
+    step(event.shiftKey ? jump : 1);
+  } else if (key === ",") {
+    step(-1);
+  } else if (key === ".") {
+    step(1);
+  } else if (key === "<") {
+    step(-jump);
+  } else if (key === ">") {
+    step(jump);
+  } else if (key === "Home") {
+    pause();
+    seek(0);
+  } else if (key === "End") {
+    toEnd();
+  } else if (key === "[") {
+    markIn();
+  } else if (key === "]") {
+    markOut();
+  } else if (key === "\\") {
+    clearMarks();
+  } else if (key === "l" || key === "L") {
+    toggleLoop();
+  } else if (key === "m" || key === "M") {
+    toggleMute();
+  } else if (key === "f" || key === "F") {
+    toggleFullscreen();
+  } else if (key === "c" || key === "C") {
+    app.checker = !app.checker;
+    updateZoomButtons();
+  } else if (key === "g" || key === "G") {
+    app.guides = !app.guides;
+    updateZoomButtons();
+  } else if (key === "+" || key === "=") {
+    zoomTimeline(ZOOM_STEP);
+  } else if (key === "-" || key === "_") {
+    zoomTimeline(1 / ZOOM_STEP);
+  } else if (key === "0") {
+    fitTimeline();
+  } else if (key === "?") {
+    toggleHelp();
+  } else if (key === "Escape") {
+    if (!$("help-dialog").hidden) toggleHelp();
+    else handled = false;
+  } else {
+    handled = false;
   }
-});
+  if (handled) event.preventDefault();
+}
 
+function readUrl() {
+  var params = new URLSearchParams(window.location.search);
+  var composition = params.get("composition");
+  var frame = params.get("frame");
+  var props = params.get("props");
+  app.urlComposition = composition;
+  if (frame !== null && /^[0-9]+$/.test(frame)) app.urlFrame = Number(frame);
+  if (props !== null) {
+    try {
+      var parsed = JSON.parse(props);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) app.urlProps = parsed;
+    } catch (error) {
+      app.urlProps = null;
+    }
+  }
+}
+
+function connect() {
+  var events = new EventSource("/api/events");
+  events.onmessage = function () { refreshState(); };
+}
+
+readUrl();
 setupControls();
+setupTimeline();
+setupPreview();
+updateTransport();
+document.addEventListener("keydown", onKey);
+setInterval(function () { if (!document.hidden) refreshState(); }, STATE_POLL_MS);
 refreshState().then(connect, connect);
+})();
 </script>
 </body>
 </html>

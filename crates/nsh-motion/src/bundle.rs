@@ -122,11 +122,19 @@ pub struct CompileOptions {
     /// The frame rate that replaces the composition's own (`--fps`), in frames per second. Every frame count and
     /// time is then at this rate; `None` keeps the composition's.
     pub fps: Option<f64>,
+    pub studio: bool,
 }
 
 impl Default for CompileOptions {
     fn default() -> Self {
-        Self { development: true, minify: false, seed: DEFAULT_SEED, extensions: Extensions::default(), fps: None }
+        Self {
+            development: true,
+            minify: false,
+            seed: DEFAULT_SEED,
+            extensions: Extensions::default(),
+            fps: None,
+            studio: false,
+        }
     }
 }
 
@@ -185,6 +193,10 @@ impl Bundle {
 }
 
 /// Compiles `entry` with the default options.
+pub(crate) fn scratch_root() -> PathBuf {
+    std::env::temp_dir()
+}
+
 pub fn compile(entry: &Path) -> Result<Bundle, Error> {
     compile_with(entry, &CompileOptions::default())
 }
@@ -198,7 +210,7 @@ pub fn compile_with(entry: &Path, options: &CompileOptions) -> Result<Bundle, Er
 
     let scratch = tempfile::Builder::new()
         .prefix("nsh-motion-build-")
-        .tempdir()
+        .tempdir_in(scratch_root())
         .map_err(|e| Error::io("creating a build directory", e))?;
     write_scratch(scratch.path(), &app, &config, &entry)?;
     let wrapper = scratch.path().join("wrapper.tsx");
@@ -212,7 +224,7 @@ pub fn compile_in_place(entry: &Path) -> Result<Bundle, Error> {
     let entry = resolve_entry(entry)?;
     let scratch = tempfile::Builder::new()
         .prefix("nsh-motion-build-")
-        .tempdir()
+        .tempdir_in(scratch_root())
         .map_err(|e| Error::io("creating a build directory", e))?;
     link(entry.clone(), scratch, entry, &CompileOptions::default())
 }
@@ -239,6 +251,9 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
     .map_err(|e| Error::bundle(&entry, e))?;
 
     let mut prelude = prelude(options.seed);
+    if options.studio {
+        prelude.push_str("\nglobalThis.__nshMotionStudio = true;");
+    }
     if let Some(fps) = options.fps {
         // Read by host.ts before any composition registers: the composition's fps is this one everywhere.
         prelude.push_str(&format!("\nglobalThis.__nshMotionFps = {fps:?};"));
