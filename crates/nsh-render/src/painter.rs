@@ -277,6 +277,33 @@ impl Painter {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn paint_into_io_surface(
+        &mut self,
+        list: &DisplayList,
+        io_surface: &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<(), RenderError> {
+        let width = list.size().width.round().max(1.0) as i32;
+        let height = list.size().height.round().max(1.0) as i32;
+        let Some(lane) = self.lane.as_mut() else {
+            return Err(RenderError::GpuRenderer { message: "a CPU painter cannot draw into an IOSurface".to_owned() });
+        };
+        let (target, texture) = lane
+            .io_surface_target(io_surface, (width, height))
+            .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?;
+        let surface = self.draw_list_on(list, true, Some(target))?;
+        let lane = self.lane_mut();
+        let finished = lane.finish_on_gpu();
+        lane.end_frame();
+        drop(surface);
+        drop(texture);
+        if !finished {
+            self.invalidate_prefix_cache();
+            return Err(RenderError::Readback { width: width as u32, height: height as u32 });
+        }
+        Ok(())
+    }
+
     fn lane_mut(&mut self) -> &mut GpuLane {
         self.lane.as_mut().expect("a GPU painter's lane")
     }
@@ -299,6 +326,15 @@ impl Painter {
     }
 
     fn draw_list(&mut self, list: &DisplayList, alpha_premul: bool) -> Result<Surface, RenderError> {
+        self.draw_list_on(list, alpha_premul, None)
+    }
+
+    fn draw_list_on(
+        &mut self,
+        list: &DisplayList,
+        alpha_premul: bool,
+        target: Option<Surface>,
+    ) -> Result<Surface, RenderError> {
         let width = list.size().width.round().max(1.0) as i32;
         let height = list.size().height.round().max(1.0) as i32;
         let version = list.fonts();
@@ -311,8 +347,9 @@ impl Painter {
         }
         load_pixels(list)?;
         self.pixel_ratio = list.pixel_ratio();
-        let mut surface = match self.surface.take() {
-            Some(surface) if self.surface_size == (width, height) => surface,
+        let mut surface = match target.or_else(|| self.surface.take().filter(|_| self.surface_size == (width, height)))
+        {
+            Some(surface) => surface,
             _ => {
                 self.surface_size = (width, height);
                 let made = match &mut self.lane {

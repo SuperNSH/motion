@@ -36,18 +36,19 @@ use objc2_core_foundation::{CFRetained, CFString, CFType};
 use objc2_core_media::CMTime;
 use objc2_core_video::{
     CVAttachmentMode, CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
-    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
-    CVPixelBufferUnlockBaseAddress, kCVImageBufferAlphaChannelMode_PremultipliedAlpha,
+    CVPixelBufferGetIOSurface, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferPool, CVPixelBufferUnlockBaseAddress, kCVImageBufferAlphaChannelMode_PremultipliedAlpha,
     kCVImageBufferAlphaChannelMode_StraightAlpha, kCVImageBufferAlphaChannelModeKey,
     kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimariesKey,
     kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferTransferFunctionKey,
     kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrixKey, kCVPixelBufferHeightKey,
-    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
-    kCVPixelFormatType_32BGRA,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{NSDictionary, NSError, NSNumber, NSString, NSURL};
+use objc2_io_surface::IOSurfaceRef;
 
-use crate::{Codec, Container, EncodeSummary, EncoderConfig, Fps, Frame, MediaError};
+use crate::{Codec, Container, EncodeSummary, EncoderConfig, Fps, Frame, FrameSize, MediaError};
 
 /// Reads an AVFoundation constant. These are weakly linked, so a missing one is an error, not a crash.
 macro_rules! constant {
@@ -218,6 +219,14 @@ impl AppleEncoder {
 
     pub(crate) fn cancel_handle(&self) -> AppleCancel {
         self.cancel.clone()
+    }
+
+    pub fn zero_copy_pool(&self) -> Option<ApplePixelPool> {
+        if self.alpha == Alpha::Straight {
+            return None;
+        }
+        // SAFETY: a read of the adaptor's pool, which exists once the session has started.
+        unsafe { self.adaptor.pixelBufferPool() }.map(ApplePixelPool)
     }
 
     /// Writes one frame. Audio is appended while the video input is busy, so neither input waits for the other
@@ -422,13 +431,20 @@ impl AppleEncoder {
     fn append(&mut self, frame: &Frame, time: CMTime) -> Result<(), MediaError> {
         self.check_running("appending a video frame")?;
         // SAFETY: a read of the adaptor's pool, which exists once the session has started.
-        let pool = unsafe { self.adaptor.pixelBufferPool() }
-            .ok_or_else(|| MediaError::Native { message: "the pixel buffer adaptor has no pool".into() })?;
-        let buffer = new_pixel_buffer(&pool)?;
-        {
-            let lock = PixelLock::new(&buffer)?;
-            fill(&lock, frame, self.alpha)?;
-        }
+        let buffer = match frame.apple_pixel_buffer() {
+            Some(painted) => painted.0.clone(),
+            None => {
+                // SAFETY: a read of the adaptor's pool, which exists once the session has started.
+                let pool = unsafe { self.adaptor.pixelBufferPool() }
+                    .ok_or_else(|| MediaError::Native { message: "the pixel buffer adaptor has no pool".into() })?;
+                let buffer = new_pixel_buffer(&pool)?;
+                {
+                    let lock = PixelLock::new(&buffer, CVPixelBufferLockFlags(0))?;
+                    fill(&lock, frame, self.alpha)?;
+                }
+                buffer
+            }
+        };
         attach_tags(&buffer, self.alpha);
         // SAFETY: the writer is writing and the input is ready; the adaptor retains the buffer.
         if unsafe { self.adaptor.appendPixelBuffer_withPresentationTime(&buffer, time) } {
@@ -595,12 +611,13 @@ fn quality_for_crf(crf: u8) -> f32 {
 /// Attributes of the pool: 32-bit BGRA at the frame size, backed by IOSurfaces.
 fn pixel_attributes(width: u32, height: u32) -> Retained<NSDictionary<NSString, AnyObject>> {
     // SAFETY: reads CoreVideo's key constants, which are initialised when the framework loads.
-    let (format_key, width_key, height_key, surfaces_key) = unsafe {
+    let (format_key, width_key, height_key, surfaces_key, metal_key) = unsafe {
         (
             kCVPixelBufferPixelFormatTypeKey,
             kCVPixelBufferWidthKey,
             kCVPixelBufferHeightKey,
             kCVPixelBufferIOSurfacePropertiesKey,
+            kCVPixelBufferMetalCompatibilityKey,
         )
     };
     // The CoreFoundation key strings are toll-free bridged to NSString; AVFoundation takes them as NSString.
@@ -615,6 +632,7 @@ fn pixel_attributes(width: u32, height: u32) -> Retained<NSDictionary<NSString, 
         (key(width_key), number(NSNumber::numberWithUnsignedInt(width))),
         (key(height_key), number(NSNumber::numberWithUnsignedInt(height))),
         (key(surfaces_key), object(&*surfaces)),
+        (key(metal_key), number(NSNumber::numberWithBool(true))),
     ])
 }
 
@@ -687,23 +705,85 @@ fn new_pixel_buffer(pool: &CVPixelBufferPool) -> Result<CFRetained<CVPixelBuffer
 /// A locked pixel buffer. The unlock runs on every path, including errors and panics.
 struct PixelLock<'a> {
     buffer: &'a CVPixelBuffer,
+    flags: CVPixelBufferLockFlags,
 }
 
 impl<'a> PixelLock<'a> {
-    fn new(buffer: &'a CVPixelBuffer) -> Result<Self, MediaError> {
+    fn new(buffer: &'a CVPixelBuffer, flags: CVPixelBufferLockFlags) -> Result<Self, MediaError> {
         // SAFETY: the buffer is live; the matching unlock is in Drop, which runs only after a successful lock.
-        let status = unsafe { CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags(0)) };
+        let status = unsafe { CVPixelBufferLockBaseAddress(buffer, flags) };
         if status != 0 {
             return Err(MediaError::Native { message: format!("CVPixelBufferLockBaseAddress returned {status}") });
         }
-        Ok(Self { buffer })
+        Ok(Self { buffer, flags })
     }
 }
 
 impl Drop for PixelLock<'_> {
     fn drop(&mut self) {
-        // SAFETY: balances the successful lock in PixelLock::new.
-        let _ = unsafe { CVPixelBufferUnlockBaseAddress(self.buffer, CVPixelBufferLockFlags(0)) };
+        // SAFETY: balances the successful lock in PixelLock::new, with its flags.
+        let _ = unsafe { CVPixelBufferUnlockBaseAddress(self.buffer, self.flags) };
+    }
+}
+
+#[derive(Clone)]
+pub struct ApplePixelPool(Retained<CVPixelBufferPool>);
+
+// SAFETY: CoreVideo pools are thread-safe CF objects; any thread may create buffers from one.
+unsafe impl Send for ApplePixelPool {}
+// SAFETY: as above; the pool is only read through CoreVideo calls.
+unsafe impl Sync for ApplePixelPool {}
+
+impl ApplePixelPool {
+    pub fn checkout(&self) -> Result<ApplePixelBuffer, MediaError> {
+        new_pixel_buffer(&self.0).map(ApplePixelBuffer)
+    }
+}
+
+pub struct ApplePixelBuffer(CFRetained<CVPixelBuffer>);
+
+// SAFETY: a CVPixelBuffer is a refcounted CF object; its pixels are only touched under its lock or by the GPU before
+// the frame is handed over.
+unsafe impl Send for ApplePixelBuffer {}
+// SAFETY: as above; shared access only reads under a read-only lock.
+unsafe impl Sync for ApplePixelBuffer {}
+
+impl ApplePixelBuffer {
+    pub fn io_surface(&self) -> Option<CFRetained<IOSurfaceRef>> {
+        CVPixelBufferGetIOSurface(Some(&self.0))
+    }
+
+    pub fn size(&self) -> FrameSize {
+        FrameSize::new(CVPixelBufferGetWidth(&self.0) as u32, CVPixelBufferGetHeight(&self.0) as u32)
+    }
+
+    pub(crate) fn straight_rgba(&self) -> Result<Vec<u8>, MediaError> {
+        let lock = PixelLock::new(&self.0, CVPixelBufferLockFlags::ReadOnly)?;
+        let (width, height) = (CVPixelBufferGetWidth(lock.buffer), CVPixelBufferGetHeight(lock.buffer));
+        let stride = CVPixelBufferGetBytesPerRow(lock.buffer);
+        let base = CVPixelBufferGetBaseAddress(lock.buffer);
+        if base.is_null() || stride < width * 4 {
+            return Err(MediaError::Native { message: "the pixel buffer has no readable pixels".into() });
+        }
+        let mut rgba = vec![0u8; width * height * 4];
+        for (y, target) in rgba.chunks_exact_mut(width * 4).enumerate() {
+            // SAFETY: the buffer is locked, so `base` is valid for `height` rows of `stride` bytes, `stride >= width * 4`.
+            let source = unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(y * stride), width * 4) };
+            straight_from_premultiplied_bgra(source, target);
+        }
+        Ok(rgba)
+    }
+}
+
+fn straight_from_premultiplied_bgra(source: &[u8], target: &mut [u8]) {
+    for (bgra, rgba) in source.as_chunks::<4>().0.iter().zip(target.as_chunks_mut::<4>().0) {
+        let alpha = u32::from(bgra[3]);
+        if alpha == 0 {
+            *rgba = [0, 0, 0, 0];
+            continue;
+        }
+        let straight = |channel: u8| ((u32::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8;
+        *rgba = [straight(bgra[2]), straight(bgra[1]), straight(bgra[0]), bgra[3]];
     }
 }
 
@@ -1081,5 +1161,59 @@ mod tests {
                 assert_eq!(row_buf, scalar_buf);
             }
         }
+    }
+
+    #[test]
+    fn premultiplied_bgra_reads_back_as_straight_rgba() {
+        let mut rgba = [0u8; 12];
+        straight_from_premultiplied_bgra(&[30, 20, 10, 255, 0, 64, 128, 128, 9, 9, 9, 0], &mut rgba);
+        assert_eq!(rgba, [10, 20, 30, 255, 255, 128, 0, 128, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_pixel_buffer_frame_from_the_pool_is_appended_as_it_is() {
+        if !crate::ffmpeg_installed() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let size = FrameSize::new(64, 48);
+        let output = dir.path().join("zero-copy.mp4");
+        let config = EncoderConfig::new(&output, size, Fps::new(30, 1), 12, Codec::H264);
+        let mut encoder = AppleEncoder::new(config).unwrap();
+        let pool = encoder.zero_copy_pool().expect("an opaque codec lends its pool");
+        for index in 0..6u8 {
+            let rgba = Frame::filled(size, [index * 40, 200, 30, 255]);
+            let buffer = pool.checkout().unwrap();
+            {
+                let lock = PixelLock::new(&buffer.0, CVPixelBufferLockFlags(0)).unwrap();
+                fill(&lock, &rgba, Alpha::Opaque).unwrap();
+            }
+            assert!(buffer.io_surface().is_some(), "the pool's buffers are IOSurface-backed");
+            let frame = Frame::from_apple_pixel_buffer(buffer);
+            assert_eq!(frame.data(), rgba.data());
+            encoder.write_frame(&frame).unwrap();
+            encoder.write_frame(&frame).unwrap();
+        }
+        encoder.finish().unwrap();
+        let info = crate::probe(&output).unwrap();
+        assert_eq!(info.codec, "h264");
+        assert_eq!(info.frames, 12);
+        assert_eq!(info.color_primaries.as_deref(), Some("bt709"));
+        assert_eq!(info.color_transfer.as_deref(), Some("bt709"));
+        assert_eq!(info.color_space.as_deref(), Some("bt709"));
+    }
+
+    #[test]
+    fn prores_4444_lends_no_pool_because_it_takes_straight_alpha() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = EncoderConfig::new(
+            dir.path().join("straight.mov"),
+            FrameSize::new(64, 48),
+            Fps::new(30, 1),
+            1,
+            Codec::ProRes4444,
+        );
+        let encoder = AppleEncoder::new(config).unwrap();
+        assert!(encoder.zero_copy_pool().is_none());
     }
 }

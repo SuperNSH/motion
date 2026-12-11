@@ -31,7 +31,7 @@ mod writer;
 mod yuv;
 
 #[cfg(target_os = "macos")]
-pub use apple::{AppleCancel, AppleEncoder};
+pub use apple::{AppleCancel, AppleEncoder, ApplePixelBuffer, ApplePixelPool};
 pub use decode::{DecoderKill, Decoders, HARD_DECODER_CAP, Picture, SourceInfo, VideoSource, probe_source};
 pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
 pub use error::{MediaError, code};

@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 use std::{
     fmt,
     sync::{Arc, Mutex, MutexGuard},
@@ -68,12 +70,21 @@ impl Drop for Pixels {
     }
 }
 
+enum FrameBacking {
+    Bytes(Pixels),
+    #[cfg(target_os = "macos")]
+    ApplePixelBuffer {
+        buffer: crate::apple::ApplePixelBuffer,
+        rgba: OnceLock<Vec<u8>>,
+    },
+}
+
 /// An 8-bit frame with straight (unpremultiplied) alpha in RGBA, or NV12.
 #[derive(Clone)]
 pub struct Frame {
     size: FrameSize,
     layout: FrameLayout,
-    pixels: Arc<Pixels>,
+    pixels: Arc<FrameBacking>,
 }
 
 impl Frame {
@@ -96,7 +107,25 @@ impl Frame {
         for pixel in data.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&rgba);
         }
-        Self { size, layout: FrameLayout::Rgba, pixels: Arc::new(Pixels { data, pool: None }) }
+        Self { size, layout: FrameLayout::Rgba, pixels: Arc::new(FrameBacking::Bytes(Pixels { data, pool: None })) }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn from_apple_pixel_buffer(buffer: crate::apple::ApplePixelBuffer) -> Self {
+        let size = buffer.size();
+        Self {
+            size,
+            layout: FrameLayout::Rgba,
+            pixels: Arc::new(FrameBacking::ApplePixelBuffer { buffer, rgba: OnceLock::new() }),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn apple_pixel_buffer(&self) -> Option<&crate::apple::ApplePixelBuffer> {
+        match &*self.pixels {
+            FrameBacking::ApplePixelBuffer { buffer, .. } => Some(buffer),
+            FrameBacking::Bytes(_) => None,
+        }
     }
 
     fn wrap(size: FrameSize, layout: FrameLayout, data: Vec<u8>, pool: Option<BufferPool>) -> Result<Self, MediaError> {
@@ -110,7 +139,7 @@ impl Frame {
                 data.len()
             )));
         }
-        Ok(Self { size, layout, pixels: Arc::new(Pixels { data, pool }) })
+        Ok(Self { size, layout, pixels: Arc::new(FrameBacking::Bytes(Pixels { data, pool })) })
     }
 
     pub fn size(&self) -> FrameSize {
@@ -122,13 +151,24 @@ impl Frame {
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.pixels.data
+        match &*self.pixels {
+            FrameBacking::Bytes(pixels) => &pixels.data,
+            #[cfg(target_os = "macos")]
+            FrameBacking::ApplePixelBuffer { buffer, rgba } => {
+                rgba.get_or_init(|| buffer.straight_rgba().unwrap_or_else(|_| vec![0; self.size.rgba_len()]))
+            }
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.layout.byte_len(self.size)
     }
 
     pub fn into_data(self) -> Vec<u8> {
         match Arc::try_unwrap(self.pixels) {
-            Ok(mut pixels) => std::mem::take(&mut pixels.data),
-            Err(shared) => shared.data.clone(),
+            Ok(FrameBacking::Bytes(mut pixels)) => std::mem::take(&mut pixels.data),
+            Ok(backing) => Self { size: self.size, layout: self.layout, pixels: Arc::new(backing) }.data().to_vec(),
+            Err(shared) => Self { size: self.size, layout: self.layout, pixels: shared }.data().to_vec(),
         }
     }
 }
@@ -146,7 +186,7 @@ impl fmt::Debug for Frame {
         f.debug_struct("Frame")
             .field("size", &self.size)
             .field("layout", &self.layout)
-            .field("bytes", &self.pixels.data.len())
+            .field("bytes", &self.byte_len())
             .finish()
     }
 }

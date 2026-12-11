@@ -29,7 +29,8 @@ ash.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 skia-safe = { workspace = true, features = ["ganesh", "metal"] }
 objc2.workspace = true
-objc2-metal = { workspace = true, features = ["std", "MTLDevice", "MTLCommandQueue"] }
+objc2-metal = { workspace = true, features = ["std", "MTLAllocation", "MTLCommandQueue", "MTLDevice", "MTLPixelFormat", "MTLResource", "MTLTexture", "MTLTypes", "objc2-io-surface"] }
+objc2-io-surface = { workspace = true, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
 
 [dev-dependencies]
 nsh-core = { workspace = true, features = ["shader"] }

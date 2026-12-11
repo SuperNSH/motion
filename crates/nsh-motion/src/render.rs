@@ -716,6 +716,7 @@ struct Profiler {
     paint_ns: AtomicU64,
     encode_ns: AtomicU64,
     cache_hits: AtomicU64,
+    zero_copy_frames: AtomicU64,
 }
 
 impl Profiler {
@@ -743,6 +744,11 @@ impl Profiler {
         self.cache_hits.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(target_os = "macos")]
+    fn record_zero_copy(&self) {
+        self.zero_copy_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn report(&self, total: Duration, outcome: &RunOutcome, deduped: u32, fps: f64) -> Value {
         json!({
             "bundle_ms": ns_to_ms(self.bundle_ns.load(Ordering::Relaxed)),
@@ -754,6 +760,7 @@ impl Profiler {
             "frames": outcome.frames,
             "held_frames": deduped,
             "cache_hits": self.cache_hits.load(Ordering::Relaxed),
+            "zero_copy_frames": self.zero_copy_frames.load(Ordering::Relaxed),
             "width": outcome.width,
             "height": outcome.height,
             "fps": fps,
@@ -1523,6 +1530,8 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             flatten: video_flatten,
             opaque: !alpha_background,
             on_gpu: Arc::new(OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            apple_pool: Arc::new(OnceLock::new()),
         };
         let on_gpu = shared.on_gpu.clone();
         let mut lanes = Lanes::start(concurrency, window, first, counts, target, shared)?;
@@ -1662,6 +1671,8 @@ fn paint(work: Arc<Mutex<Receiver<Task>>>, shared: LaneShared) -> Result<(), Err
         cache: shared.cache.clone(),
         profiler: Some(shared.profiler.clone()),
         opaque: shared.opaque,
+        #[cfg(target_os = "macos")]
+        apple_pool: shared.apple_pool.clone(),
     };
     let mut painter: Option<Painter> = None;
     let mut blur = BlurBuffers::default();
@@ -1716,11 +1727,21 @@ struct FrameOutput {
     cache: Option<Arc<Mutex<FrameCache>>>,
     profiler: Option<Arc<Profiler>>,
     opaque: bool,
+    #[cfg(target_os = "macos")]
+    apple_pool: Arc<OnceLock<nsh_media::ApplePixelPool>>,
 }
 
 impl FrameOutput {
     fn rgba() -> Self {
-        Self { layout: FrameLayout::Rgba, pool: BufferPool::default(), cache: None, profiler: None, opaque: false }
+        Self {
+            layout: FrameLayout::Rgba,
+            pool: BufferPool::default(),
+            cache: None,
+            profiler: None,
+            opaque: false,
+            #[cfg(target_os = "macos")]
+            apple_pool: Arc::default(),
+        }
     }
 }
 
@@ -1754,7 +1775,7 @@ impl FrameCache {
     }
 
     fn insert(&mut self, key: [u8; 32], frame: Frame) {
-        let bytes = frame.data().len();
+        let bytes = frame.byte_len();
         if bytes > self.max_bytes || self.frames.iter().any(|(hash, _)| hash == &key) {
             return;
         }
@@ -1764,7 +1785,7 @@ impl FrameCache {
             let Some((_, evicted)) = self.frames.pop_front() else {
                 break;
             };
-            self.bytes -= evicted.data().len();
+            self.bytes -= evicted.byte_len();
         }
     }
 }
@@ -1810,6 +1831,20 @@ fn paint_list(
     let width = list.size().width.round().max(1.0) as u32;
     let height = list.size().height.round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
+    #[cfg(target_os = "macos")]
+    if painter.is_gpu()
+        && output.layout == FrameLayout::Rgba
+        && let Some(pool) = output.apple_pool.get()
+    {
+        let buffer = pool.checkout()?;
+        let surface =
+            buffer.io_surface().ok_or_else(|| Error::engine("the encoder's pixel buffer has no IOSurface"))?;
+        painter.paint_into_io_surface(list, &surface)?;
+        if let Some(profiler) = &output.profiler {
+            profiler.record_zero_copy();
+        }
+        return Ok(Frame::from_apple_pixel_buffer(buffer));
+    }
     match output.layout {
         FrameLayout::Rgba => {
             let mut buffer = output.pool.take(size.rgba_len());
@@ -1895,6 +1930,8 @@ struct LaneShared {
     flatten: bool,
     opaque: bool,
     on_gpu: Arc<OnceLock<bool>>,
+    #[cfg(target_os = "macos")]
+    apple_pool: Arc<OnceLock<nsh_media::ApplePixelPool>>,
 }
 
 struct Lane {
@@ -2022,6 +2059,14 @@ impl Lanes {
                 }
                 encoder.validate().map_err(Error::Media)?;
                 let spawned = Encoder::spawn(encoder)?;
+                #[cfg(target_os = "macos")]
+                if !segmented
+                    && !self.shared.flatten
+                    && self.shared.layout == FrameLayout::Rgba
+                    && let Some(pool) = spawned.zero_copy_pool()
+                {
+                    let _ = self.shared.apple_pool.set(pool);
+                }
                 let _ = self.shared.events.send(Event::Encoders(vec![spawned.cancel_handle()]));
                 let writer = OrderedWriter::new(spawned, 4)?;
                 let (job_sender, jobs) = mpsc::sync_channel::<FrameJob>(self.painters.len() * 2);
@@ -3717,6 +3762,8 @@ mod tests {
             flatten: false,
             opaque: false,
             on_gpu: Arc::default(),
+            #[cfg(target_os = "macos")]
+            apple_pool: Arc::default(),
         };
         let result = paint(Arc::new(Mutex::new(tasks)), shared);
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
@@ -4118,13 +4165,7 @@ mod plane_tests {
 
     #[test]
     fn a_repeated_key_is_painted_once_and_shares_the_frame() {
-        let output = FrameOutput {
-            layout: FrameLayout::Rgba,
-            pool: BufferPool::default(),
-            cache: Some(Arc::new(Mutex::new(FrameCache::default()))),
-            profiler: None,
-            opaque: false,
-        };
+        let output = FrameOutput { cache: Some(Arc::new(Mutex::new(FrameCache::default()))), ..FrameOutput::rgba() };
         let key = [7u8; 32];
         let mut paints = 0;
         let mut paint = || -> Result<Frame, Error> {

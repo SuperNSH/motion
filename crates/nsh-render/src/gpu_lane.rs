@@ -52,6 +52,44 @@ impl GpuLane {
         )
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn io_surface_target(
+        &mut self,
+        io_surface: &objc2_io_surface::IOSurfaceRef,
+        (width, height): (i32, i32),
+    ) -> Option<(Surface, objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>)> {
+        use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureUsage};
+        use skia_safe::gpu::{backend_render_targets, mtl};
+        let device = self.shared.metal_device()?;
+        // SAFETY: a plain descriptor for a 2D BGRA texture of a positive size, without mipmaps.
+        let descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                MTLPixelFormat::BGRA8Unorm,
+                width as usize,
+                height as usize,
+                false,
+            )
+        };
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let texture = device.newTextureWithDescriptor_iosurface_plane(&descriptor, io_surface, 0)?;
+        // SAFETY: the texture is live for the surface's use; Skia retains its own reference.
+        let info = unsafe { mtl::TextureInfo::new(objc2::rc::Retained::as_ptr(&texture).cast()) };
+        let target = backend_render_targets::make_mtl((width, height), &info);
+        let surface = gpu::surfaces::wrap_backend_render_target(
+            &mut self.context,
+            &target,
+            SurfaceOrigin::TopLeft,
+            ColorType::BGRA8888,
+            None,
+            None,
+        )?;
+        Some((surface, texture))
+    }
+
+    pub(crate) fn finish_on_gpu(&mut self) -> bool {
+        self.context.flush_submit_and_sync_cpu().is_ok()
+    }
+
     pub(crate) fn texture(
         &mut self,
         pixels: &Arc<Pixels>,
