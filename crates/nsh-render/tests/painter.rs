@@ -1587,6 +1587,7 @@ fn pixel_images_contain_and_letterbox_like_any_image() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "DirectWrite paints an edited weight class as the face it was made from")]
 fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
     let mut bold_as_regular = include_bytes!("../fonts/Inter-Bold.ttf").to_vec();
     // The same edit as the text engine test: OS/2 weight class 400, head bold bit cleared.
