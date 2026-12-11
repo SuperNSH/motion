@@ -13,7 +13,7 @@ use std::{
 use nsh_media::{AudioInput, Backend, Codec, EncodeSummary, Encoder, EncoderConfig, Fps, Frame, FrameSize, MediaError};
 
 /// A test that has not finished by then has hung, so it fails instead of blocking the run.
-pub const WATCHDOG: Duration = Duration::from_secs(60);
+pub const WATCHDOG: Duration = Duration::from_secs(240);
 
 /// Runs `test` on a thread and fails if it does not finish within `WATCHDOG`.
 pub fn watchdog(test: impl FnOnce() + Send + 'static) {

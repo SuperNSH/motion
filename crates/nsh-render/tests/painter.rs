@@ -1600,6 +1600,8 @@ fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
     };
     let (os2, head) = (table(b"OS/2"), table(b"head"));
     bold_as_regular[os2 + 4..os2 + 6].copy_from_slice(&400u16.to_be_bytes());
+    let selection = u16::from_be_bytes([bold_as_regular[os2 + 62], bold_as_regular[os2 + 63]]) & !(1 << 5) | (1 << 6);
+    bold_as_regular[os2 + 62..os2 + 64].copy_from_slice(&selection.to_be_bytes());
     let style = u16::from_be_bytes([bold_as_regular[head + 44], bold_as_regular[head + 45]]) & !1;
     bold_as_regular[head + 44..head + 46].copy_from_slice(&style.to_be_bytes());
 
@@ -1608,15 +1610,7 @@ fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
     let engine = SkiaTextEngine::with_fonts(registry.clone());
     let registered = text_list(&engine, 1, Some("Inter"), 400, false);
     let bold = text_list(&engine, 1, Some("Inter"), 700, false);
-    let (registered, bold) = (paint_with(&registry, &registered), paint_with(&registry, &bold));
-    if cfg!(windows) {
-        let regular =
-            paint_with(&Arc::new(FontRegistry::new(false)), &text_list(&SkiaTextEngine::new(), 0, None, 400, false));
-        let apart = |a: &[u8], b: &[u8]| -> u64 { a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum() };
-        assert!(apart(&registered, &bold) * 4 < apart(&registered, &regular), "the registered face is the bold one");
-    } else {
-        assert_eq!(registered, bold);
-    }
+    assert_eq!(paint_with(&registry, &registered), paint_with(&registry, &bold));
 }
 
 #[test]

@@ -266,6 +266,8 @@ fn inter_bold_as_regular() -> Vec<u8> {
     };
     let os2 = offset_of(&bytes, b"OS/2");
     bytes[os2 + 4..os2 + 6].copy_from_slice(&400u16.to_be_bytes());
+    let selection = u16::from_be_bytes([bytes[os2 + 62], bytes[os2 + 63]]) & !(1 << 5) | (1 << 6);
+    bytes[os2 + 62..os2 + 64].copy_from_slice(&selection.to_be_bytes());
     // head.macStyle sits at byte 44 of the head table; bit 0 is bold.
     let head = offset_of(&bytes, b"head");
     let style = u16::from_be_bytes([bytes[head + 44], bytes[head + 45]]) & !1;
