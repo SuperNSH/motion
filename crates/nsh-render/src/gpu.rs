@@ -207,7 +207,7 @@ impl Gpu {
         let row = (width * 4) as usize;
         let mut pixels = Vec::with_capacity(row * height as usize);
         {
-            let data = readback.slice(..).get_mapped_range();
+            let data = readback.slice(..).get_mapped_range().map_err(|e| format!("reading the shader's frame: {e}"))?;
             for y in 0..height as usize {
                 let start = y * stride as usize;
                 pixels.extend_from_slice(&data[start..start + row]);
@@ -236,7 +236,7 @@ impl Gpu {
         if let Some(pipeline) = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return Ok(Arc::clone(pipeline));
         }
-        // Error scopes are per thread in wgpu 29, so this thread's scope sees only its own program's errors.
+        // Error scopes are per thread in wgpu 30, so this thread's scope sees only its own program's errors.
         let scope = device.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nsh shader"),

@@ -12,7 +12,7 @@ authors = ["hmziqrs"]
 repository = "https://github.com/SuperNSH/motion"
 
 [workspace.dependencies]
-skia-safe = { version = "=0.157.0", features = ["textlayout", "svg", "webp"] }
+skia-safe = { package = "nsh-skia-safe", version = "=0.158.0", features = ["textlayout", "svg", "webp"] }
 # Exact pins: nsh-core's MountItem is not non_exhaustive, so a new 0.9.x release can break the build.
 nsh-base = "=0.9.0"
 nsh-bundler = "=0.9.0"
@@ -32,7 +32,7 @@ ureq = { version = "3", default-features = false, features = ["rustls-no-provide
 png = "0.18"
 same-file = "1"
 pollster = "0.4"
-wgpu = { version = "29", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "metal", "vulkan", "gles"] }
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 jpeg-encoder = "0.7"
 # macOS native encoder (nsh-media). Features are enabled per crate; defaults stay off.
 block2 = { version = "0.6", default-features = false }

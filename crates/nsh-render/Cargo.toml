@@ -25,6 +25,9 @@ nsh-gpu.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 skia-safe = { workspace = true, features = ["ganesh", "vulkan"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+skia-safe = { workspace = true, features = ["ganesh", "metal"] }
+
 [dev-dependencies]
 nsh-core = { workspace = true, features = ["shader"] }
 nsh-media = { path = "../nsh-media" }
