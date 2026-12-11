@@ -344,6 +344,22 @@ Behaviour:
 - A program that does not compile is reported as a warning and its view shows its children; a program the GPU refuses,
   or uniforms that do not fit the program, fail the render with `ERR_RENDER_SHADER`.
 
+## Effects
+
+`import { Effects, Fx, Glass, Reveal, ClipTo, Plasma, Confetti } from "nsh-motion"`: effects and generative layers, all a
+pure function of the composition frame (`useCurrentFrame()`, read inside JSX).
+
+- `<Effects chain={[Fx.blur(4), Fx.tint({ color, amount })]} style?>` runs its children through the chain in order; `[]`
+  draws them unchanged. `Fx` has 35 builders: CSS filters where one exists, WGSL passes otherwise, neighbouring colour
+  steps fused into one pass. Option values read from the frame animate; the chain's shape is fixed at mount.
+- `<Glass blur? saturate? radius? tint? edge?>`, `<Reveal kind start? durationInFrames? softness? easing?>` (12 kinds,
+  `RevealKind`), `<ClipTo circle | rounded | path box? feather?>`.
+- Fills: `Plasma`, `Starfield`, `Aurora`, `Voronoi`, `LightRays`, `DotGrid`, `MeshGradient`, `AnimatedGradient`,
+  `Waves`, `NoiseFill` (`colors` of one to four, `speed`).
+- Particles on `Canvas`: `Confetti`, `Snow`, `Rain`, `Sparks`, `Bubbles`, `Fireworks`, `Embers` (`count`, `seed`, `speed`).
+
+The builders, their options and the WGSL details are in [effects.md](../skills/nsh-motion/reference/effects.md).
+
 ## Fonts
 
 Text is drawn with the bundled Inter faces (Regular, SemiBold and Bold) and with the fonts the
