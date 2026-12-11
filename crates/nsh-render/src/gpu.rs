@@ -1,6 +1,6 @@
-//! The GPU that runs shader programs: one device per job, opened on first use, drawing each program
+//! The GPU that runs shader programs: the process's shared device ([`SharedGpuContext`]), drawing each program
 //! into an offscreen frame that is read back as premultiplied RGBA. Painters share it; a lock is never
-//! held while a frame is waited for.
+//! held while a frame is waited for, except the queue lock a Vulkan device needs around its submits.
 
 use std::{
     borrow::Cow,
@@ -13,6 +13,8 @@ use nsh_core::{
     shader::{Shader, ShaderInput, builtins},
 };
 use nsh_scene::display::ShaderItem;
+
+use crate::gpu_context::SharedGpuContext;
 
 /// The longest side of a shader frame in pixels; a larger frame renders at a lower scale (the engine's
 /// `MAX_SIDE`).
@@ -40,6 +42,7 @@ pub struct Gpu {
 
 /// What is needed to draw any program once the device is open.
 struct Device {
+    shared: &'static SharedGpuContext,
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// One layout per [`layout_index`].
@@ -190,6 +193,7 @@ impl Gpu {
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
+        let queue = device.shared.lock_queue();
         let submission = device.queue.submit([encoder.finish()]);
 
         let (sender, receiver) = mpsc::channel();
@@ -200,6 +204,7 @@ impl Gpu {
             .device
             .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
             .map_err(|e| format!("waiting for the shader's frame: {e}"))?;
+        drop(queue);
         receiver
             .recv()
             .map_err(|_| "the shader's frame was never mapped".to_string())?
@@ -207,7 +212,7 @@ impl Gpu {
         let row = (width * 4) as usize;
         let mut pixels = Vec::with_capacity(row * height as usize);
         {
-            let data = readback.slice(..).get_mapped_range();
+            let data = readback.slice(..).get_mapped_range().map_err(|e| format!("reading the shader's frame: {e}"))?;
             for y in 0..height as usize {
                 let start = y * stride as usize;
                 pixels.extend_from_slice(&data[start..start + row]);
@@ -236,7 +241,7 @@ impl Gpu {
         if let Some(pipeline) = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return Ok(Arc::clone(pipeline));
         }
-        // Error scopes are per thread in wgpu 29, so this thread's scope sees only its own program's errors.
+        // Error scopes are per thread in wgpu 30, so this thread's scope sees only its own program's errors.
         let scope = device.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nsh shader"),
@@ -277,12 +282,12 @@ impl Gpu {
 }
 
 /// The backends a shader device is looked for on, in order. A software adapter is tried only from the last
-/// entry (see [`takes`]). Linux looks at GL first; the rest at the platform's own backends.
+/// entry (see [`takes`]). Linux and Windows look at Vulkan first, which Ganesh draws on, then at GL and DX12.
 fn backend_order() -> Vec<wgpu::Backends> {
     if cfg!(target_os = "linux") {
-        vec![wgpu::Backends::GL, wgpu::Backends::PRIMARY]
+        vec![wgpu::Backends::VULKAN, wgpu::Backends::GL, wgpu::Backends::PRIMARY]
     } else if cfg!(windows) {
-        vec![wgpu::Backends::DX12, wgpu::Backends::PRIMARY | wgpu::Backends::GL]
+        vec![wgpu::Backends::VULKAN, wgpu::Backends::DX12, wgpu::Backends::PRIMARY | wgpu::Backends::GL]
     } else {
         vec![wgpu::Backends::PRIMARY | wgpu::Backends::GL]
     }
@@ -307,7 +312,7 @@ pub fn shader_limits(adapter: wgpu::Limits) -> wgpu::Limits {
 pub(crate) fn open_device(
     no_adapter: &str,
     request: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
-) -> Result<(wgpu::Device, wgpu::Queue), String> {
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
     let order = backend_order();
     let mut last = no_adapter.to_owned();
     let mut opened = None;
@@ -331,8 +336,8 @@ pub(crate) fn open_device(
             continue;
         }
         match pollster::block_on(adapter.request_device(&request(&adapter))) {
-            Ok(device) => {
-                opened = Some(device);
+            Ok((device, queue)) => {
+                opened = Some((adapter, device, queue));
                 break;
             }
             Err(e) => last = format!("{no_adapter} ({e})"),
@@ -341,14 +346,10 @@ pub(crate) fn open_device(
     opened.ok_or(last)
 }
 
-/// The device shader programs draw with.
+/// The shared device, with what shader programs draw with on it.
 fn open_shader_device() -> Result<Device, String> {
-    let (device, queue) = open_device(NO_ADAPTER, |adapter| wgpu::DeviceDescriptor {
-        label: Some("nsh-render shaders"),
-        required_limits: shader_limits(adapter.limits()),
-        memory_hints: wgpu::MemoryHints::MemoryUsage,
-        ..Default::default()
-    })?;
+    let shared = SharedGpuContext::get()?;
+    let (device, queue) = (shared.device().clone(), shared.queue().clone());
     let uncaptured = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&uncaptured);
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
@@ -427,7 +428,7 @@ fn open_shader_device() -> Result<Device, String> {
         wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
     );
     let empty = empty_texture.create_view(&Default::default());
-    Ok(Device { device, queue, layouts, pipeline_layouts, sampler, empty, compile: Mutex::new(()), uncaptured })
+    Ok(Device { shared, device, queue, layouts, pipeline_layouts, sampler, empty, compile: Mutex::new(()), uncaptured })
 }
 
 /// Uploads a premultiplied picture as a texture and returns a view of it (the view keeps the texture).

@@ -10,6 +10,7 @@ pub mod code {
     pub const FONTS: &str = "ERR_RENDER_FONTS";
     pub const SHADER: &str = "ERR_RENDER_SHADER";
     pub const GPU_VIEW: &str = "ERR_RENDER_GPU_VIEW";
+    pub const GPU_RENDERER: &str = "ERR_RENDER_GPU_RENDERER";
 }
 
 /// What painting can refuse: a frame buffer of the wrong length, an unusable surface, or an image
@@ -70,6 +71,9 @@ pub enum RenderError {
         /// What went wrong, in wgpu's words where it gave them.
         message: String,
     },
+    GpuRenderer {
+        message: String,
+    },
 }
 
 impl RenderError {
@@ -84,6 +88,7 @@ impl RenderError {
             Self::Fonts { .. } => code::FONTS,
             Self::Shader { .. } => code::SHADER,
             Self::GpuView { .. } => code::GPU_VIEW,
+            Self::GpuRenderer { .. } => code::GPU_RENDERER,
         }
     }
 
@@ -116,6 +121,7 @@ impl fmt::Display for RenderError {
             }
             Self::Shader { message } => write!(f, "{code}: {message}"),
             Self::GpuView { id, message } => write!(f, "{code}: GPU view {id}: {message}"),
+            Self::GpuRenderer { message } => write!(f, "{code}: {message}"),
         }
     }
 }
@@ -138,6 +144,7 @@ mod tests {
             RenderError::Fonts { version: 1, registered: 0 },
             RenderError::shader("m"),
             RenderError::GpuView { id: 1, message: "m".to_owned() },
+            RenderError::GpuRenderer { message: "m".to_owned() },
         ];
         let codes: HashSet<&str> = errors.iter().map(RenderError::code).collect();
         assert_eq!(codes.len(), errors.len());

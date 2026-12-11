@@ -11,7 +11,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
@@ -361,6 +361,7 @@ pub struct RenderJob {
     pub cache: Option<PathBuf>,
     /// Drain rendered frames without invoking an encoder backend, for measuring pure render throughput.
     pub null_encoder: bool,
+    pub renderer: Renderer,
 }
 
 impl RenderJob {
@@ -391,6 +392,7 @@ impl RenderJob {
             timings: None,
             cache: None,
             null_encoder: false,
+            renderer: Renderer::Auto,
         }
     }
 }
@@ -473,6 +475,7 @@ pub struct StillJob {
     pub crop: Option<Crop>,
     /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
     pub extensions: Extensions,
+    pub renderer: Renderer,
 }
 
 impl StillJob {
@@ -492,6 +495,7 @@ impl StillJob {
             cancel: Cancel::new(),
             delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
+            renderer: Renderer::Auto,
         }
     }
 }
@@ -533,6 +537,7 @@ pub struct FramesJob {
     pub delay_timeout: Duration,
     /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
     pub extensions: Extensions,
+    pub renderer: Renderer,
 }
 
 impl FramesJob {
@@ -554,6 +559,7 @@ impl FramesJob {
             cancel: Cancel::new(),
             delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
+            renderer: Renderer::Auto,
         }
     }
 }
@@ -593,6 +599,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         extensions: job.extensions.clone(),
         segments: job.segments,
         profiler: profiler.clone(),
+        renderer: job.renderer,
         mode: Mode::Video {
             output: job.output.clone(),
             codec: job.codec,
@@ -642,6 +649,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         extensions: job.extensions.clone(),
         segments: Segments::Off,
         profiler: Arc::new(Profiler::default()),
+        renderer: job.renderer,
         mode: Mode::Still { path: job.output.clone(), format: job.format, crop: job.crop },
     };
     let (outcome, _, _) = spawn(config, |_| {})?;
@@ -674,6 +682,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         extensions: job.extensions.clone(),
         segments: Segments::Off,
         profiler: Arc::new(Profiler::default()),
+        renderer: job.renderer,
         mode: Mode::Sequence {
             dir: job.output.clone(),
             format: job.format,
@@ -707,6 +716,7 @@ struct Profiler {
     paint_ns: AtomicU64,
     encode_ns: AtomicU64,
     cache_hits: AtomicU64,
+    zero_copy_frames: AtomicU64,
 }
 
 impl Profiler {
@@ -734,6 +744,11 @@ impl Profiler {
         self.cache_hits.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(target_os = "macos")]
+    fn record_zero_copy(&self) {
+        self.zero_copy_frames.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn report(&self, total: Duration, outcome: &RunOutcome, deduped: u32, fps: f64) -> Value {
         json!({
             "bundle_ms": ns_to_ms(self.bundle_ns.load(Ordering::Relaxed)),
@@ -745,6 +760,7 @@ impl Profiler {
             "frames": outcome.frames,
             "held_frames": deduped,
             "cache_hits": self.cache_hits.load(Ordering::Relaxed),
+            "zero_copy_frames": self.zero_copy_frames.load(Ordering::Relaxed),
             "width": outcome.width,
             "height": outcome.height,
             "fps": fps,
@@ -784,6 +800,7 @@ struct RunConfig {
     extensions: Extensions,
     segments: Segments,
     profiler: Arc<Profiler>,
+    renderer: Renderer,
     mode: Mode,
 }
 
@@ -1185,6 +1202,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     if let Mode::Sequence { every: 0, .. } = &config.mode {
         return Err(Error::invalid("--every must be at least 1"));
     }
+    if config.renderer == Renderer::Gpu {
+        gpu_ready()?;
+    }
     let profiler = config.profiler.clone();
     let video = matches!(config.mode, Mode::Video { .. });
     let null_encoder = matches!(config.mode, Mode::Video { null_encoder: true, .. });
@@ -1509,7 +1529,11 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             hashes: config.frame_hashes.is_some(),
             flatten: video_flatten,
             opaque: !alpha_background,
+            on_gpu: Arc::new(OnceLock::new()),
+            #[cfg(target_os = "macos")]
+            apple_pool: Arc::new(OnceLock::new()),
         };
+        let on_gpu = shared.on_gpu.clone();
         let mut lanes = Lanes::start(concurrency, window, first, counts, target, shared)?;
 
         let mut last_painted: Option<([u8; 32], u32)> = None;
@@ -1532,6 +1556,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 let (Some(lane), Some(Stepped { key, mut parts, total })) = (lane, stepped) else {
                     continue;
                 };
+                if on_gpu.get().is_none() {
+                    let _ = on_gpu.set(should_use_gpu(config.renderer, &parts, total)?);
+                }
                 let opening = !lanes.is_open(lane);
                 if opening {
                     lanes.open(lane, &failures, &config.cancel)?;
@@ -1644,14 +1671,20 @@ fn paint(work: Arc<Mutex<Receiver<Task>>>, shared: LaneShared) -> Result<(), Err
         cache: shared.cache.clone(),
         profiler: Some(shared.profiler.clone()),
         opaque: shared.opaque,
+        #[cfg(target_os = "macos")]
+        apple_pool: shared.apple_pool.clone(),
     };
-    let mut painter = Painter::new();
-    configure(&mut painter, &shared.assets);
+    let mut painter: Option<Painter> = None;
     let mut blur = BlurBuffers::default();
     let mut scratch = Vec::new();
-    painter.set_font_registry(shared.fonts.clone());
-    painter.set_gpu(shared.gpu.clone());
-    painter.set_image_store(shared.images.clone());
+    let painter_for = |painter: &mut Option<Painter>| -> Result<(), Error> {
+        if painter.is_none() {
+            let on_gpu = shared.on_gpu.get().copied().unwrap_or(false);
+            *painter =
+                Some(lane_painter(on_gpu, &shared.assets, shared.fonts.clone(), shared.gpu.clone(), &shared.images)?);
+        }
+        Ok(())
+    };
     loop {
         let task = {
             let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1666,11 +1699,15 @@ fn paint(work: Arc<Mutex<Receiver<Task>>>, shared: LaneShared) -> Result<(), Err
         let outcome = match task {
             Task::Paint { sink, index, key, list } => {
                 injected_failure(index)?;
-                cached_frame(&output, key, || paint_list(&mut painter, &list, &output, &mut scratch))
+                painter_for(&mut painter)?;
+                let painter = painter.as_mut().expect("a painter");
+                cached_frame(&output, key, || paint_list(painter, &list, &output, &mut scratch))
                     .and_then(|frame| sink.store(index, frame, &shared.events))
             }
             Task::Blend { sink, index, key, parts, total } => {
-                cached_frame(&output, key, || blend(&mut painter, &mut blur, &parts, total, &output))
+                painter_for(&mut painter)?;
+                let painter = painter.as_mut().expect("a painter");
+                cached_frame(&output, key, || blend(painter, &mut blur, &parts, total, &output))
                     .and_then(|frame| sink.store(index, frame, &shared.events))
             }
             Task::Duplicate { sink, index } => sink.duplicate(index),
@@ -1690,11 +1727,21 @@ struct FrameOutput {
     cache: Option<Arc<Mutex<FrameCache>>>,
     profiler: Option<Arc<Profiler>>,
     opaque: bool,
+    #[cfg(target_os = "macos")]
+    apple_pool: Arc<OnceLock<nsh_media::ApplePixelPool>>,
 }
 
 impl FrameOutput {
     fn rgba() -> Self {
-        Self { layout: FrameLayout::Rgba, pool: BufferPool::default(), cache: None, profiler: None, opaque: false }
+        Self {
+            layout: FrameLayout::Rgba,
+            pool: BufferPool::default(),
+            cache: None,
+            profiler: None,
+            opaque: false,
+            #[cfg(target_os = "macos")]
+            apple_pool: Arc::default(),
+        }
     }
 }
 
@@ -1728,7 +1775,7 @@ impl FrameCache {
     }
 
     fn insert(&mut self, key: [u8; 32], frame: Frame) {
-        let bytes = frame.data().len();
+        let bytes = frame.byte_len();
         if bytes > self.max_bytes || self.frames.iter().any(|(hash, _)| hash == &key) {
             return;
         }
@@ -1738,7 +1785,7 @@ impl FrameCache {
             let Some((_, evicted)) = self.frames.pop_front() else {
                 break;
             };
-            self.bytes -= evicted.data().len();
+            self.bytes -= evicted.byte_len();
         }
     }
 }
@@ -1784,6 +1831,20 @@ fn paint_list(
     let width = list.size().width.round().max(1.0) as u32;
     let height = list.size().height.round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
+    #[cfg(target_os = "macos")]
+    if painter.is_gpu()
+        && output.layout == FrameLayout::Rgba
+        && let Some(pool) = output.apple_pool.get()
+    {
+        let buffer = pool.checkout()?;
+        let surface =
+            buffer.io_surface().ok_or_else(|| Error::engine("the encoder's pixel buffer has no IOSurface"))?;
+        painter.paint_into_io_surface(list, &surface)?;
+        if let Some(profiler) = &output.profiler {
+            profiler.record_zero_copy();
+        }
+        return Ok(Frame::from_apple_pixel_buffer(buffer));
+    }
     match output.layout {
         FrameLayout::Rgba => {
             let mut buffer = output.pool.take(size.rgba_len());
@@ -1868,6 +1929,9 @@ struct LaneShared {
     hashes: bool,
     flatten: bool,
     opaque: bool,
+    on_gpu: Arc<OnceLock<bool>>,
+    #[cfg(target_os = "macos")]
+    apple_pool: Arc<OnceLock<nsh_media::ApplePixelPool>>,
 }
 
 struct Lane {
@@ -1995,6 +2059,14 @@ impl Lanes {
                 }
                 encoder.validate().map_err(Error::Media)?;
                 let spawned = Encoder::spawn(encoder)?;
+                #[cfg(target_os = "macos")]
+                if !segmented
+                    && !self.shared.flatten
+                    && self.shared.layout == FrameLayout::Rgba
+                    && let Some(pool) = spawned.zero_copy_pool()
+                {
+                    let _ = self.shared.apple_pool.set(pool);
+                }
                 let _ = self.shared.events.send(Event::Encoders(vec![spawned.cancel_handle()]));
                 let writer = OrderedWriter::new(spawned, 4)?;
                 let (job_sender, jobs) = mpsc::sync_channel::<FrameJob>(self.painters.len() * 2);
@@ -2132,15 +2204,19 @@ fn blend(
     let height = first.size().height.round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
     let len = size.rgba_len();
-    buffers.sums.clear();
-    buffers.sums.resize(len, 0);
-    buffers.scratch.resize(len, 0);
-    for (list, weight) in parts {
-        painter.paint(list, &mut buffers.scratch)?;
-        accumulate(&buffers.scratch, *weight, &mut buffers.sums, output.opaque);
-    }
     let mut straight = output.pool.take(len);
-    resolve(&buffers.sums, total, &mut straight);
+    if painter.is_gpu() {
+        painter.paint_blended(parts, total, &mut straight)?;
+    } else {
+        buffers.sums.clear();
+        buffers.sums.resize(len, 0);
+        buffers.scratch.resize(len, 0);
+        for (list, weight) in parts {
+            painter.paint(list, &mut buffers.scratch)?;
+            accumulate(&buffers.scratch, *weight, &mut buffers.sums, output.opaque);
+        }
+        resolve(&buffers.sums, total, &mut straight);
+    }
     let straight = Frame::pooled(size, FrameLayout::Rgba, straight, &output.pool)?;
     match output.layout {
         FrameLayout::Rgba => Ok(straight),
@@ -2434,7 +2510,12 @@ impl Stepper {
 
 /// Paints stepped frames the way the paint workers do: a single list straight, several averaged.
 pub(crate) struct FramePainter {
-    painter: Painter,
+    painter: Option<Painter>,
+    renderer: Renderer,
+    assets: AssetResolver,
+    fonts: Arc<FontRegistry>,
+    gpu: Arc<nsh_render::Gpu>,
+    images: ImageStore,
     blur: BlurBuffers,
     output: FrameOutput,
 }
@@ -2445,21 +2526,94 @@ impl FramePainter {
         fonts: Arc<FontRegistry>,
         gpu: Arc<nsh_render::Gpu>,
         images: ImageStore,
+        renderer: Renderer,
     ) -> Self {
-        let mut painter = Painter::new();
-        configure(&mut painter, assets);
-        painter.set_font_registry(fonts);
-        painter.set_gpu(gpu);
-        painter.set_image_store(images);
-        Self { painter, blur: BlurBuffers::default(), output: FrameOutput::rgba() }
+        Self {
+            painter: None,
+            renderer,
+            assets: assets.clone(),
+            fonts,
+            gpu,
+            images,
+            blur: BlurBuffers::default(),
+            output: FrameOutput::rgba(),
+        }
     }
 
     pub(crate) fn paint(&mut self, stepped: &Stepped) -> Result<Frame, Error> {
+        if self.painter.is_none() {
+            let on_gpu = should_use_gpu(self.renderer, &stepped.parts, stepped.total)?;
+            let painter = lane_painter(on_gpu, &self.assets, self.fonts.clone(), self.gpu.clone(), &self.images)?;
+            self.painter = Some(painter);
+        }
+        let painter = self.painter.as_mut().expect("a painter");
         match stepped.parts.as_slice() {
-            [(list, _)] => paint_list(&mut self.painter, list, &self.output, &mut Vec::new()),
-            parts => blend(&mut self.painter, &mut self.blur, parts, stepped.total, &self.output),
+            [(list, _)] => paint_list(painter, list, &self.output, &mut Vec::new()),
+            parts => blend(painter, &mut self.blur, parts, stepped.total, &self.output),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Renderer {
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+}
+
+const GPU_PIXELS: u64 = 3840 * 2160;
+const GPU_SAMPLES: u32 = 4;
+const HEAVY_SHADOW_BLUR: f32 = 64.0;
+
+pub(crate) fn should_use_gpu(renderer: Renderer, parts: &[(DisplayList, u32)], total: u32) -> Result<bool, Error> {
+    match renderer {
+        Renderer::Cpu => Ok(false),
+        Renderer::Gpu => gpu_ready().map(|()| true),
+        Renderer::Auto => Ok(gains_from_gpu(parts, total) && gpu_ready().is_ok()),
+    }
+}
+
+fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
+    total >= GPU_SAMPLES
+        || parts.iter().any(|(list, _)| {
+            let size = list.size();
+            let pixels = size.width.round().max(0.0) as u64 * size.height.round().max(0.0) as u64;
+            let mut heavy = pixels >= GPU_PIXELS;
+            list.visit(&mut |item| {
+                heavy |= match item {
+                    DisplayItem::SaveLayerFilter { .. }
+                    | DisplayItem::BackdropFilter { .. }
+                    | DisplayItem::SaveLayerShader { .. }
+                    | DisplayItem::ShaderFill { .. } => true,
+                    DisplayItem::BoxShadow(shadow) => shadow.blur >= HEAVY_SHADOW_BLUR,
+                    DisplayItem::Image(image) => image.key.starts_with("gpu:"),
+                    _ => false,
+                };
+            });
+            heavy
+        })
+}
+
+fn gpu_ready() -> Result<(), Error> {
+    nsh_render::SharedGpuContext::get()
+        .and_then(|shared| shared.ganesh_available())
+        .map_err(|message| Error::Render(nsh_render::RenderError::GpuRenderer { message }))
+}
+
+fn lane_painter(
+    on_gpu: bool,
+    assets: &AssetResolver,
+    fonts: Arc<FontRegistry>,
+    gpu: Arc<nsh_render::Gpu>,
+    images: &ImageStore,
+) -> Result<Painter, Error> {
+    let mut painter = if on_gpu { Painter::with_gpu()? } else { Painter::new() };
+    configure(&mut painter, assets);
+    painter.set_font_registry(fonts);
+    painter.set_gpu(gpu);
+    painter.set_image_store(images.clone());
+    Ok(painter)
 }
 
 /// Rejects a JPEG quality outside 1 to 100 before anything is rendered.
@@ -3607,6 +3761,9 @@ mod tests {
             hashes: false,
             flatten: false,
             opaque: false,
+            on_gpu: Arc::default(),
+            #[cfg(target_os = "macos")]
+            apple_pool: Arc::default(),
         };
         let result = paint(Arc::new(Mutex::new(tasks)), shared);
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
@@ -4008,13 +4165,7 @@ mod plane_tests {
 
     #[test]
     fn a_repeated_key_is_painted_once_and_shares_the_frame() {
-        let output = FrameOutput {
-            layout: FrameLayout::Rgba,
-            pool: BufferPool::default(),
-            cache: Some(Arc::new(Mutex::new(FrameCache::default()))),
-            profiler: None,
-            opaque: false,
-        };
+        let output = FrameOutput { cache: Some(Arc::new(Mutex::new(FrameCache::default()))), ..FrameOutput::rgba() };
         let key = [7u8; 32];
         let mut paints = 0;
         let mut paint = || -> Result<Frame, Error> {
@@ -4075,5 +4226,43 @@ mod plane_tests {
         assert!(cache.get(&[2; 32]).is_some());
         assert!(cache.get(&[3; 32]).is_some());
         assert!(cache.bytes <= 40);
+    }
+
+    fn one_list(width: f32, height: f32, items: Vec<DisplayItem>) -> Vec<(DisplayList, u32)> {
+        let mut list =
+            DisplayList::new(nsh_scene::display::Size::new(width, height), 1.0, nsh_scene::display::Rgba::BLACK);
+        for item in items {
+            list.push(item);
+        }
+        vec![(list, 1)]
+    }
+
+    fn shadow(blur: f32) -> DisplayItem {
+        DisplayItem::BoxShadow(nsh_scene::display::Shadow {
+            rect: nsh_scene::display::Rect::new(10.0, 10.0, 40.0, 40.0),
+            radii: nsh_scene::display::Radii::uniform(4.0),
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur,
+            spread: 0.0,
+            color: nsh_scene::display::Rgba::BLACK,
+            inset: false,
+        })
+    }
+
+    #[test]
+    fn auto_keeps_light_scenes_on_the_cpu_and_moves_heavy_ones_to_the_gpu() {
+        assert!(!gains_from_gpu(&one_list(1920.0, 1080.0, vec![shadow(36.0)]), 1));
+        assert!(!gains_from_gpu(&one_list(1920.0, 1080.0, Vec::new()), 2));
+        assert!(gains_from_gpu(&one_list(1920.0, 1080.0, vec![shadow(80.0)]), 1));
+        assert!(gains_from_gpu(&one_list(3840.0, 2160.0, Vec::new()), 1));
+        assert!(gains_from_gpu(&one_list(640.0, 360.0, Vec::new()), 4));
+        let blur = DisplayItem::SaveLayerFilter { filters: vec![nsh_scene::display::LayerFilter::Blur { sigma: 4.0 }] };
+        assert!(gains_from_gpu(&one_list(640.0, 360.0, vec![blur, DisplayItem::Restore]), 1));
+    }
+
+    #[test]
+    fn the_cpu_renderer_never_asks_for_a_gpu() {
+        assert!(!should_use_gpu(Renderer::Cpu, &one_list(3840.0, 2160.0, Vec::new()), 16).expect("no GPU needed"));
     }
 }

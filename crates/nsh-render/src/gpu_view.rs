@@ -10,13 +10,10 @@ use std::{
 };
 
 use nsh_core::geometry::{Points, Size};
-use nsh_gpu::{GpuContext, GpuEvent, GpuFrame, GpuFrameParts, GpuRenderer};
+use nsh_gpu::{GpuContext, GpuEvent, GpuFrame, GpuFrameParts, GpuRenderer, wgpu};
 use nsh_scene::{GpuChange, display::Pixels};
 
-use crate::{
-    RenderError,
-    gpu::{MAX_SIDE, open_device},
-};
+use crate::{RenderError, gpu::MAX_SIDE};
 
 /// The message a GPU view's frame fails with when this machine has no GPU adapter.
 const NO_GPU_VIEW_ADAPTER: &str = "this composition draws a GPU view, and no GPU adapter was found";
@@ -246,7 +243,7 @@ fn catch_renderer<T>(work: impl FnOnce() -> T) -> Result<T, String> {
 
 /// Opens the views' device: a high-performance adapter with all of its stable features and limits.
 fn open_views_device() -> Result<Device, String> {
-    let (device, queue) = open_device(NO_GPU_VIEW_ADAPTER, |adapter| wgpu::DeviceDescriptor {
+    let (device, queue) = open_device_v29(|adapter| wgpu::DeviceDescriptor {
         label: Some("nsh GPU views"),
         // Experimental features need an opt-in that wgpu refuses a device without.
         required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
@@ -261,6 +258,44 @@ fn open_views_device() -> Result<Device, String> {
         sink.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(|| error.to_string());
     }));
     Ok(Device { device, queue, uncaptured })
+}
+
+fn open_device_v29(
+    request: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    let order = if cfg!(target_os = "linux") {
+        vec![wgpu::Backends::GL, wgpu::Backends::PRIMARY]
+    } else if cfg!(windows) {
+        vec![wgpu::Backends::DX12, wgpu::Backends::PRIMARY | wgpu::Backends::GL]
+    } else {
+        vec![wgpu::Backends::PRIMARY | wgpu::Backends::GL]
+    };
+    let mut last = NO_GPU_VIEW_ADAPTER.to_owned();
+    for (i, &backends) in order.iter().enumerate() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            flags: wgpu::InstanceFlags::empty().with_env(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                last = format!("{NO_GPU_VIEW_ADAPTER} ({e})");
+                continue;
+            }
+        };
+        if i + 1 != order.len() && adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+            continue;
+        }
+        match pollster::block_on(adapter.request_device(&request(&adapter))) {
+            Ok(opened) => return Ok(opened),
+            Err(e) => last = format!("{NO_GPU_VIEW_ADAPTER} ({e})"),
+        }
+    }
+    Err(last)
 }
 
 /// Runs `work` with wgpu's validation errors caught, and then checks the device's uncaptured ones: the first error

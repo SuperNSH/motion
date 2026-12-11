@@ -19,7 +19,7 @@ use crate::{
     bundle::{CompileOptions, compile_with},
     driver::CompositionMeta,
     render::{
-        FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, StepSetup, Stepper, render as render_video,
+        FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup, Stepper, render as render_video,
         resolve_media,
     },
 };
@@ -81,6 +81,7 @@ pub struct Source {
     pub props: Option<Value>,
     pub scale: f32,
     pub extensions: Extensions,
+    pub renderer: Renderer,
 }
 
 impl Source {
@@ -91,6 +92,7 @@ impl Source {
             props: None,
             scale: DEFAULT_SCALE,
             extensions: Extensions::default(),
+            renderer: Renderer::Auto,
         }
     }
 }
@@ -947,7 +949,7 @@ impl Session {
         )?;
         let meta = stepper.meta().clone();
         let fonts = stepper.fonts();
-        let painter = FramePainter::new(&stepper.assets(), fonts.clone(), gpu, images);
+        let painter = FramePainter::new(&stepper.assets(), fonts.clone(), gpu, images, source.renderer);
         Ok(Self { stepper, painter, fonts, meta })
     }
 
@@ -1254,6 +1256,7 @@ fn bench_run(source: &Source, dir: &Path, level: usize, cancel: &Cancel) -> Resu
     job.props = source.props.clone();
     job.scale = source.scale;
     job.concurrency = Some(level);
+    job.renderer = source.renderer;
     job.extensions = source.extensions.clone();
     job.cancel = cancel.clone();
     let summary = render_video(&job, |_| {})?;

@@ -116,6 +116,14 @@ impl Encoder {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn zero_copy_pool(&self) -> Option<crate::ApplePixelPool> {
+        match self {
+            Self::Apple(encoder) => encoder.zero_copy_pool(),
+            _ => None,
+        }
+    }
+
     /// A handle another thread can use to stop this encode.
     pub fn cancel_handle(&self) -> EncoderCancel {
         match self {

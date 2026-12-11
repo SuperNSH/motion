@@ -13,7 +13,7 @@ use crate::remote::{self, RemoteAccess};
 use crate::render::draft_scale;
 use crate::{
     Cancel, Crop, Driver, Encoding, Error, Extensions, FrameSpan, FramesJob, ImageFormat, MotionBlur, Progress,
-    RenderJob, Segments, StillJob,
+    RenderJob, Renderer, Segments, StillJob,
     batch::{self, BatchJob},
     bundle::{CompileOptions, compile_with},
     compositions_with, doctor,
@@ -168,6 +168,10 @@ struct RenderArgs {
     /// Painter threads, 1-256; defaults to min(8, cores).
     #[arg(long)]
     concurrency: Option<usize>,
+    /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
+    /// forces one, and gpu fails without a GPU.
+    #[arg(long, value_enum, default_value = "auto")]
+    renderer: RendererArg,
     /// Device pixels per point: 0.5 renders half resolution.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
@@ -328,6 +332,10 @@ struct StripArgs {
     /// Overlay ghosted earlier samples onto each thumbnail to show motion across frames.
     #[arg(long)]
     onion: bool,
+    /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
+    /// forces one, and gpu fails without a GPU.
+    #[arg(long, value_enum, default_value = "auto")]
+    renderer: RendererArg,
 }
 
 #[derive(Args)]
@@ -373,6 +381,10 @@ struct BenchArgs {
     /// Painter counts to time, comma separated: 1,2,4,8 by default.
     #[arg(long, value_delimiter = ',')]
     concurrency: Option<Vec<usize>>,
+    /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
+    /// forces one, and gpu fails without a GPU.
+    #[arg(long, value_enum, default_value = "auto")]
+    renderer: RendererArg,
     /// Device pixels per point; 1 renders the composition at its own size.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
@@ -434,6 +446,10 @@ struct StillArgs {
     system_fonts: bool,
     #[arg(long, help = "Print one JSON object: the result or an error.")]
     json: bool,
+    /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
+    /// forces one, and gpu fails without a GPU.
+    #[arg(long, value_enum, default_value = "auto")]
+    renderer: RendererArg,
 }
 
 #[derive(Args)]
@@ -458,6 +474,10 @@ struct FramesArgs {
     /// Painter threads, 1-256; defaults to min(8, cores).
     #[arg(long)]
     concurrency: Option<usize>,
+    /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
+    /// forces one, and gpu fails without a GPU.
+    #[arg(long, value_enum, default_value = "auto")]
+    renderer: RendererArg,
     /// Device pixels per point.
     #[arg(long, default_value_t = 1.0)]
     scale: f32,
@@ -653,6 +673,10 @@ struct PreviewArgs {
     /// Do not open the browser (with --exact).
     #[arg(long, requires = "exact")]
     no_open: bool,
+    /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
+    /// forces one, and gpu fails without a GPU.
+    #[arg(long, value_enum, default_value = "auto")]
+    renderer: RendererArg,
 }
 
 #[derive(Args)]
@@ -881,6 +905,24 @@ enum HardwareArg {
     Auto,
     Software,
     Videotoolbox,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum RendererArg {
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+}
+
+impl From<RendererArg> for Renderer {
+    fn from(arg: RendererArg) -> Self {
+        match arg {
+            RendererArg::Auto => Self::Auto,
+            RendererArg::Cpu => Self::Cpu,
+            RendererArg::Gpu => Self::Gpu,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -1157,6 +1199,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.frames = args.frames;
     job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
     job.concurrency = args.concurrency;
+    job.renderer = args.renderer.into();
     job.scale = scale;
     job.fps = args.fps;
     job.props = props;
@@ -1214,6 +1257,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
     job.crop = args.crop;
+    job.renderer = args.renderer.into();
     system_fonts_note(args.system_fonts);
     let summary = render_still(&job)?;
     if args.json {
@@ -1240,6 +1284,7 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
     job.composition = args.composition;
     job.concurrency = args.concurrency;
+    job.renderer = args.renderer.into();
     job.scale = scale;
     job.fps = args.fps;
     job.props = parse_props(args.props.as_deref())?;
@@ -1274,7 +1319,14 @@ fn review_source(
     scale: f32,
     extensions: &Extensions,
 ) -> Result<review::Source, Error> {
-    Ok(review::Source { entry, composition, props: parse_props(props)?, scale, extensions: extensions.clone() })
+    Ok(review::Source {
+        entry,
+        composition,
+        props: parse_props(props)?,
+        scale,
+        extensions: extensions.clone(),
+        renderer: Renderer::Auto,
+    })
 }
 
 fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
@@ -1282,12 +1334,9 @@ fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
         (Some(seconds), _) => review::Sampling::Every(seconds),
         (None, count) => review::Sampling::Count(count.unwrap_or(review::DEFAULT_STRIP_COUNT)),
     };
-    let job = review::StripJob {
-        source: review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?,
-        output: args.output,
-        sampling,
-        columns: args.cols,
-    };
+    let mut source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?;
+    source.renderer = args.renderer.into();
+    let job = review::StripJob { source, output: args.output, sampling, columns: args.cols };
     let options = review::StripOptions::new().with_onion(args.onion);
     let summary = review::strip_with(&job, &options)?;
     let frames: Vec<String> = summary.frames.iter().map(u32::to_string).collect();
@@ -1388,7 +1437,8 @@ const BENCH_PAINTERS: [usize; 4] = [1, 2, 4, 8];
 
 fn run_bench(args: BenchArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let levels = args.concurrency.unwrap_or_else(|| BENCH_PAINTERS.to_vec());
-    let source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?;
+    let mut source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?;
+    source.renderer = args.renderer.into();
     let rows = review::bench(&source, &levels, cancel)?;
     if let Some(first) = rows.first() {
         out!("{} frames per run", first.frames);
@@ -1752,6 +1802,7 @@ fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     options.scale = args.scale.unwrap_or(0.5);
     options.port = args.port.unwrap_or(0);
     options.extensions = extensions.clone();
+    options.renderer = args.renderer.into();
     let server = Server::start(options)?;
     let url = server.url();
     out!("preview: {url} (Ctrl-C to stop)");
@@ -1787,6 +1838,7 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
         job.crf = Some(30);
         job.hardware = Hardware::Auto;
         job.props = props.clone();
+        job.renderer = args.renderer.into();
         let summary = with_progress(&args.quiet, false, |progress| render(&job, progress))?;
         report_left_out(&summary.left_out);
         out!("preview: {} ({:.1} fps)", summary.output.display(), summary.fps);
