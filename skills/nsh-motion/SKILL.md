@@ -334,7 +334,7 @@ Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `Seq
 | Video and audio | `trimStart` and `trimEnd` are seconds. `<Audio>` renders nothing; its `from` is a frame. |
 | Props and config | `defaultProps` and `--props` supply props. `<Composition>` adds `background`, `motionBlur` and `seed`. |
 
-These do not exist in nsh-motion: `staticFile()`, `<Series>`, `<TransitionSeries>`, `<OffthreadVideo>`, `<Gif>`, `<Lottie>`, `getInputProps()`, `div`, `span` and `className`. The player is `nsh-motion/player`. For a composition whose length or size comes from its media, use `calculateMetadata` (see `reference/timing.md`).
+These do not exist in nsh-motion: `staticFile()`, `<Series>`, `<TransitionSeries>`, `<OffthreadVideo>`, `<Gif>`, `<Lottie>`, `getInputProps()`, `div`, `span` and `className`. The player is `nsh-motion/player`: `createPlayerController()` plays, pauses, seeks and sets the rate of a player, and `<Thumbnail>` paints one frame. `reference/studio.md` describes the preview studio. For a composition whose length or size comes from its media, use `calculateMetadata` (see `reference/timing.md`).
 
 ## Errors
 

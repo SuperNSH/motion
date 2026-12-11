@@ -188,8 +188,9 @@ restarts from frame 0. Of the requests queued behind a stage, the newest is answ
 asks again. While idle, a stage renders the 30 frames after the last one it answered into an LRU of encoded frames
 (256 MB, keyed by version, composition, frame, scale and format). A save rebuilds on a worker after a 100 ms debounce.
 A successful build starts a new version and retires the stages; a failed one keeps the version and sets the error.
-Frame and audio URLs carry the version, so a stale page gets 410. The audio is one AAC file per version and composition,
-muxed by `nsh_media::encode_audio`.
+Frame and audio URLs carry the version, so a stale page gets 410. The audio is one file per version and composition, `.m4a` or `.wav` as the route
+names it, made by the render's audio pass. Props are posted to `POST /api/props` and rebuild the composition; the
+console and the timeline come from `/api/state` and `/api/timeline`, which only a studio build records.
 
 ## Apps with Rust crates
 

@@ -1640,6 +1640,10 @@ impl Stepper {
         self.driver.audio_clips()
     }
 
+    pub(crate) fn studio(&self) -> crate::driver::StudioInfo {
+        self.driver.studio()
+    }
+
     /// The font registry the engine lays text out with; a painter reads the same one.
     pub(crate) fn fonts(&self) -> Arc<FontRegistry> {
         self.fonts.clone()

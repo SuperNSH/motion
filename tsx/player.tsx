@@ -1,6 +1,6 @@
 // The player: a stage that shows a composition at a playhead, with transport controls. The preview window
 // (preview.ts) and apps that embed <Player> use it; a render never imports it.
-import { cleanup, createAnimatedValue, effect, signal, Text, token, untracked, View, type JSX, type Signal, type ViewStyle } from "nsh";
+import { cleanup, createAnimatedValue, effect, keymap, signal, Text, token, untracked, View, type JSX, type Signal, type ViewStyle } from "nsh";
 import { Button, Slider } from "nsh/base";
 
 import { absoluteFrame, type CompositionEntry, ConfigContext, enableLive, FrameContext, type FrameInfo } from "./host";
@@ -20,6 +20,11 @@ export type PlayerOptions = {
   autoPlay?: boolean;
   /** Wraps at the out point (or the end) instead of stopping. Read when the player is made. */
   loop?: boolean;
+  inFrame?: number;
+  outFrame?: number;
+  onPlay?: () => void;
+  onPause?: () => void;
+  onEnded?: () => void;
 };
 
 /**
@@ -57,11 +62,24 @@ export type PlayerState = {
   clearMarks: () => void;
 };
 
+function checkMarks(inFrame: number | undefined, outFrame: number | undefined): void {
+  if (inFrame !== undefined && !(Number.isFinite(inFrame) && inFrame >= 0)) {
+    throw new Error(`Player: inFrame must be a finite frame from 0 up, got ${inFrame}`);
+  }
+  if (outFrame !== undefined && !(Number.isFinite(outFrame) && outFrame >= 0)) {
+    throw new Error(`Player: outFrame must be a finite frame from 0 up, got ${outFrame}`);
+  }
+  if (inFrame !== undefined && outFrame !== undefined && inFrame > outFrame) {
+    throw new Error(`Player: inFrame ${inFrame} is after outFrame ${outFrame}`);
+  }
+}
+
 /** A gap this long between two ticks is a sleep or a hidden window: playback resumes from the frame on screen. */
 const GAP_MS = 1000;
 
 /** A player's state over `options`: the playhead, its playback and its in and out points. */
 export function createPlayer(options: PlayerOptions): PlayerState {
+  checkMarks(options.inFrame, options.outFrame);
   const selected = signal<string | null>(null);
   const current = (): CompositionEntry | undefined => {
     const entries = options.entries();
@@ -70,11 +88,12 @@ export function createPlayer(options: PlayerOptions): PlayerState {
   };
   const duration = () => current()?.durationInFrames ?? 0;
   const fps = () => current()?.fps ?? 30;
-  const frame = signal(clampFrame(options.start ?? 0, untracked(duration)));
+  const initialMarks = clampMarks(options.inFrame ?? null, options.outFrame ?? null, untracked(duration));
+  const frame = signal(clampFrame(options.start ?? options.inFrame ?? 0, untracked(duration)));
   const playing = signal(false);
   const loop = signal(options.loop ?? false);
-  const inPoint = signal<number | null>(null);
-  const outPoint = signal<number | null>(null);
+  const inPoint = signal<number | null>(initialMarks.inPoint);
+  const outPoint = signal<number | null>(initialMarks.outPoint);
   const rate = signal(1);
   const span = () => playRange(inPoint(), outPoint(), duration());
 
@@ -100,6 +119,7 @@ export function createPlayer(options: PlayerOptions): PlayerState {
     frame.set(next.frame);
     if (!next.playing) {
       playing.set(false);
+      options.onEnded?.();
       return;
     }
     requestAnimationFrame(() => tick(id));
@@ -130,6 +150,9 @@ export function createPlayer(options: PlayerOptions): PlayerState {
     seek(Infinity);
   };
   const setRate = (value: number) => {
+    if (!(Number.isFinite(value) && value > 0)) {
+      throw new Error(`Player: playback rate must be a positive finite number, got ${value}`);
+    }
     // Re-anchored first, so the new rate starts from the frame on screen.
     if (playing()) anchor();
     rate.set(value);
@@ -170,6 +193,17 @@ export function createPlayer(options: PlayerOptions): PlayerState {
     });
   });
 
+  let announced = false;
+  effect(() => {
+    const now = playing();
+    untracked(() => {
+      if (now === announced) return;
+      announced = now;
+      if (now) options.onPlay?.();
+      else options.onPause?.();
+    });
+  });
+
   // Stops the loop when the player leaves the screen: a schedule nobody reads must not keep ticking.
   // At the top level of preview.ts there is no owner, so the cleanup never runs and nothing is lost.
   cleanup(() => {
@@ -204,6 +238,50 @@ export function createPlayer(options: PlayerOptions): PlayerState {
     markOut,
     clearMarks,
   };
+}
+
+export type PlayerController = {
+  play: () => void;
+  pause: () => void;
+  toggle: () => void;
+  seekTo: (frame: number) => void;
+  currentFrame: () => number;
+  isPlaying: () => boolean;
+  setPlaybackRate: (rate: number) => void;
+};
+
+const links = new WeakMap<PlayerController, Signal<PlayerState | null>>();
+
+export function createPlayerController(): PlayerController {
+  const link = signal<PlayerState | null>(null);
+  const controller: PlayerController = {
+    play: () => command(link, (state) => state.play()),
+    pause: () => command(link, (state) => state.pause()),
+    toggle: () => command(link, (state) => state.toggle()),
+    seekTo: (frame: number) => {
+      if (!Number.isFinite(frame)) throw new Error(`Player: seekTo needs a finite frame, got ${frame}`);
+      command(link, (state) => state.seek(frame));
+    },
+    currentFrame: () => link()?.frame() ?? 0,
+    isPlaying: () => link()?.playing() ?? false,
+    setPlaybackRate: (rate: number) => command(link, (state) => state.setRate(rate)),
+  };
+  links.set(controller, link);
+  return controller;
+}
+
+function command(link: Signal<PlayerState | null>, run: (state: PlayerState) => void): void {
+  const state = untracked(link);
+  if (state === null) {
+    throw new Error("the player controller is not attached to a <Player>: pass it to the player's controller prop");
+  }
+  run(state);
+}
+
+export function attachPlayerController(controller: PlayerController, state: PlayerState | null): void {
+  const link = links.get(controller);
+  if (link === undefined) throw new Error("the controller was not made by createPlayerController()");
+  link.set(state);
 }
 
 /** A transport button: its screen reader label, whether it is on, its press, and the text it shows. */
@@ -442,13 +520,16 @@ function PreviewWindow(props: { state: PlayerState }) {
   );
 }
 
-export type PlayerProps<P extends object = Record<string, unknown>> = {
-  /** The component to render, with `inputProps` as its props. */
-  component: (props: P) => unknown;
+export type PlayerSize = {
   width: number;
   height: number;
   fps: number;
   durationInFrames: number;
+};
+
+export type PlayerProps<P extends object = Record<string, unknown>> = PlayerSize & {
+  /** The component to render, with `inputProps` as its props. */
+  component: (props: P) => unknown;
   /** The component's props. */
   inputProps?: P;
   /** Starts playing when it is shown. */
@@ -459,43 +540,118 @@ export type PlayerProps<P extends object = Record<string, unknown>> = {
   controls?: boolean;
   /** The frame it starts at. */
   initialFrame?: number;
+  inFrame?: number;
+  outFrame?: number;
+  clickToPlay?: boolean;
+  spaceKey?: boolean;
+  controller?: PlayerController;
   style?: ViewStyle;
   /** Called with the frame as it changes, and with the starting frame. */
   onFrame?: (frame: number) => void;
+  onPlay?: () => void;
+  onPause?: () => void;
+  onEnded?: () => void;
 };
+
+function checkPlayerSize(name: string, size: PlayerSize): void {
+  if (!(size.width > 0 && size.height > 0 && size.fps > 0 && size.durationInFrames >= 1)) {
+    throw new Error(
+      `${name}: width ${size.width}, height ${size.height} and fps ${size.fps} must be positive, and durationInFrames ${size.durationInFrames} at least 1`,
+    );
+  }
+}
+
+function playerEntry<P extends object>(
+  id: string,
+  size: PlayerSize,
+  component: (props: P) => unknown,
+  inputProps: P | undefined,
+): CompositionEntry {
+  return {
+    id,
+    width: size.width,
+    height: size.height,
+    fps: size.fps,
+    durationInFrames: size.durationInFrames,
+    component: component as unknown as CompositionEntry["component"],
+    defaultProps: (inputProps ?? {}) as Record<string, unknown>,
+  };
+}
+
+let spaceTarget: PlayerState | null = null;
+let spaceBound = false;
+
+function claimSpace(state: PlayerState): void {
+  spaceTarget = state;
+  if (spaceBound) return;
+  spaceBound = true;
+  keymap.bind("space", () => spaceTarget?.toggle());
+}
 
 /**
  * A video player for an app: it plays `component` at `fps` for `durationInFrames`, with a scrub bar and
  * transport below it. Each player has its own state. Audio is not played: <Audio> renders nothing here.
  */
 export function Player<P extends object>(props: PlayerProps<P>) {
-  if (!(props.width > 0 && props.height > 0 && props.fps > 0 && props.durationInFrames >= 1)) {
-    throw new Error("Player: width, height and fps must be positive and durationInFrames at least 1");
-  }
+  checkPlayerSize("Player", props);
   const state = createPlayer({
-    entries: () => [
-      {
-        id: "player",
-        width: props.width,
-        height: props.height,
-        fps: props.fps,
-        durationInFrames: props.durationInFrames,
-        component: props.component as unknown as CompositionEntry["component"],
-        defaultProps: (props.inputProps ?? {}) as Record<string, unknown>,
-      },
-    ],
+    entries: () => [playerEntry("player", props, props.component, props.inputProps)],
     start: props.initialFrame,
     autoPlay: props.autoPlay,
     loop: props.loop,
+    inFrame: props.inFrame,
+    outFrame: props.outFrame,
+    onPlay: () => props.onPlay?.(),
+    onPause: () => props.onPause?.(),
+    onEnded: () => props.onEnded?.(),
   });
+  if (props.controller !== undefined) {
+    const controller = props.controller;
+    attachPlayerController(controller, state);
+    cleanup(() => attachPlayerController(controller, null));
+  }
+  if (props.spaceKey === true) {
+    claimSpace(state);
+    cleanup(() => {
+      if (spaceTarget === state) spaceTarget = null;
+    });
+  }
   effect(() => {
     const at = state.frame();
     untracked(() => props.onFrame?.(at));
   });
+  const stage = <StageView state={state} style={{ width: "100%", aspectRatio: props.width / props.height }} />;
   return (
     <View style={{ gap: 10, ...props.style }}>
-      <StageView state={state} style={{ width: "100%", aspectRatio: props.width / props.height }} />
+      {props.clickToPlay === true ? (
+        <Button accessibilityLabel="Play or pause" onPress={() => state.toggle()} style={{ width: "100%" }}>
+          {stage}
+        </Button>
+      ) : (
+        stage
+      )}
       <If when={props.controls !== false}>{() => <Transport state={state} />}</If>
     </View>
   );
+}
+
+export type ThumbnailProps<P extends object = Record<string, unknown>> = PlayerSize & {
+  component: (props: P) => unknown;
+  frame: number;
+  inputProps?: P;
+  style?: ViewStyle;
+};
+
+export function Thumbnail<P extends object>(props: ThumbnailProps<P>) {
+  checkPlayerSize("Thumbnail", props);
+  if (!Number.isFinite(props.frame)) throw new Error(`Thumbnail: frame must be a finite number, got ${props.frame}`);
+  const state = createPlayer({
+    entries: () => [playerEntry("thumbnail", props, props.component, props.inputProps)],
+    start: props.frame,
+  });
+  effect(() => {
+    const at = props.frame;
+    untracked(() => state.seek(at));
+  });
+  return <StageView state={state} style={props.style ?? { width: "100%", aspectRatio: props.width / props.height }} />;
 }

@@ -10,10 +10,10 @@ use std::{
     fs::File,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -25,9 +25,9 @@ use nsh_media::{DecoderKill, Frame};
 use serde_json::{Value, json};
 
 use crate::{
-    Cancel, Driver, Error,
+    AudioClip, Cancel, Driver, Error,
     bundle::{Bundle, CompileOptions, Extensions, compile_with},
-    driver::CompositionMeta,
+    driver::{CompositionMeta, StudioInfo},
     render::{self, FramePainter, StepSetup, Stepper},
     watch::snapshot,
 };
@@ -67,6 +67,8 @@ const JPEG_QUALITY: u8 = 85;
 
 /// The largest scale a frame may be requested at.
 const MAX_SCALE: f32 = 4.0;
+
+const MAX_PROPS: usize = 64 * 1024;
 
 const ERR_BAD_REQUEST: &str = "ERR_EXACT_BAD_REQUEST";
 const ERR_FORBIDDEN_HOST: &str = "ERR_EXACT_FORBIDDEN_HOST";
@@ -157,7 +159,8 @@ impl Server {
         let shared = Arc::new(Shared {
             entry: options.entry,
             composition: options.composition,
-            props: options.props,
+            props: Mutex::new(options.props),
+            props_changed: AtomicBool::new(false),
             scale: options.scale,
             extensions: options.extensions,
             port: addr.port(),
@@ -175,6 +178,7 @@ impl Server {
             audio_path: audio_dir.path().to_path_buf(),
             subscribers: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
+            timelines: Mutex::new(BTreeMap::new()),
         });
         let accept = {
             let shared = shared.clone();
@@ -259,7 +263,8 @@ fn start_version() -> u64 {
 struct Shared {
     entry: PathBuf,
     composition: Option<String>,
-    props: Option<Value>,
+    props: Mutex<Option<Value>>,
+    props_changed: AtomicBool,
     scale: f32,
     extensions: Extensions,
     port: u16,
@@ -269,7 +274,8 @@ struct Shared {
     stage_threads: Mutex<Vec<StageThread>>,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
     /// One slot per version and composition: being made, or made (a file, or none for a silent composition).
-    audio: Mutex<BTreeMap<(u64, String), AudioSlot>>,
+    audio: Mutex<BTreeMap<AudioKey, AudioSlot>>,
+    timelines: Mutex<BTreeMap<(u64, String), Arc<Value>>>,
     /// Woken when an audio slot stops being pending.
     audio_ready: Condvar,
     audio_serial: AtomicU64,
@@ -290,6 +296,7 @@ struct State {
     version: u64,
     bundle: Option<Arc<Bundle>>,
     compositions: Vec<CompositionMeta>,
+    props: Option<Value>,
     error: Option<ErrorInfo>,
     /// Cancels the audio of this version. A newer build replaces it, and the server cancels it when it stops.
     cancel: Cancel,
@@ -298,6 +305,7 @@ struct State {
 struct ErrorInfo {
     code: &'static str,
     message: String,
+    frame: Option<Value>,
 }
 
 /// The audio of one version and composition: being made, or made.
@@ -305,6 +313,30 @@ struct ErrorInfo {
 enum AudioSlot {
     Pending,
     Done(Option<PathBuf>),
+}
+
+type AudioKey = (u64, String, AudioFormat);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AudioFormat {
+    M4a,
+    Wav,
+}
+
+impl AudioFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::M4a => "m4a",
+            Self::Wav => "wav",
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::M4a => "audio/mp4",
+            Self::Wav => "audio/wav",
+        }
+    }
 }
 
 /// A composition's stage as the server holds it: its queue, the flag that retires its thread, and the killer of its
@@ -332,6 +364,7 @@ struct StageThread {
 struct Built {
     bundle: Bundle,
     compositions: Vec<CompositionMeta>,
+    props: Option<Value>,
 }
 
 /// Compiles the entry and registers its compositions, with the props they are merged with.
@@ -341,7 +374,10 @@ fn build(
     composition: Option<&str>,
     extensions: &Extensions,
 ) -> Result<Built, Error> {
-    let bundle = compile_with(entry, &CompileOptions { extensions: extensions.clone(), ..CompileOptions::default() })?;
+    let bundle = compile_with(
+        entry,
+        &CompileOptions { extensions: extensions.clone(), studio: true, ..CompileOptions::default() },
+    )?;
     let viewport = Size::new(Points(1920.0), Points(1080.0));
     let mut driver = Driver::start(&bundle, viewport, 1.0, ApproxTextEngine)?;
     if let Some(props) = props {
@@ -357,12 +393,16 @@ fn build(
     {
         return Err(Error::composition(format!("no composition named {id:?} in {}", entry.display())));
     }
-    Ok(Built { bundle, compositions })
+    Ok(Built { bundle, compositions, props: props.cloned() })
 }
 
 /// Stores a build's result: a success is a new version, and a failure keeps the version and sets the error. The
 /// subscribers hear first; the old version's audio is then cancelled and its files removed.
 fn publish(shared: &Shared, built: Result<Built, Error>) {
+    let error_frame = match &built {
+        Err(error) => code_frame(&shared.entry, &error.to_string()),
+        Ok(_) => None,
+    };
     let (message, retired_audio) = {
         let mut stages = lock(&shared.stages);
         let mut state = lock(&shared.state);
@@ -376,18 +416,22 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
                 state.version += 1;
                 state.bundle = Some(Arc::new(built.bundle));
                 state.compositions = built.compositions;
+                state.props = built.props;
                 state.error = None;
                 // The old stages hold the old bundle: they retire now and their threads end at their next step.
                 stages.clear();
                 retired_audio = Some(std::mem::take(&mut state.cancel));
             }
-            Err(error) => state.error = Some(ErrorInfo { code: error.code(), message: error.to_string() }),
+            Err(error) => {
+                state.error = Some(ErrorInfo { code: error.code(), message: error.to_string(), frame: error_frame })
+            }
         }
         (version_message(&state).to_string(), retired_audio)
     };
     notify(shared, message);
     if let Some(cancel) = retired_audio {
         cancel.cancel();
+        lock(&shared.timelines).clear();
         let mut audio = lock(&shared.audio);
         for slot in audio.values() {
             if let AudioSlot::Done(Some(path)) = slot {
@@ -454,7 +498,72 @@ fn version_message(state: &State) -> Value {
 }
 
 fn error_json(error: &ErrorInfo) -> Value {
-    json!({ "code": error.code, "message": error.message })
+    json!({ "code": error.code, "message": error.message, "frame": error.frame.clone().unwrap_or(Value::Null) })
+}
+
+fn code_frame(entry: &Path, message: &str) -> Option<Value> {
+    let directory = if entry.is_dir() {
+        entry
+    } else {
+        entry.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    };
+    let base = directory.canonicalize().ok()?;
+    let root = crate::bundle::scratch_root().canonicalize().ok()?;
+    message.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '\'' | '"')).find_map(|token| {
+        let (named, line, column) = located_source(token)?;
+        if is_library_name(named) {
+            return None;
+        }
+        let path = engine_name_path(&root, named)?.canonicalize().ok()?;
+        let relative = path.strip_prefix(&base).ok()?.to_path_buf();
+        let source = std::fs::read_to_string(&path).ok()?;
+        let lines: Vec<&str> = source.lines().collect();
+        if line == 0 || line > lines.len() {
+            return None;
+        }
+        let first = line.saturating_sub(2).max(1);
+        let last = (line + 2).min(lines.len());
+        let rows: Vec<Value> = (first..=last)
+            .map(|number| json!({ "number": number, "text": lines[number - 1], "current": number == line }))
+            .collect();
+        Some(json!({ "file": relative.to_string_lossy(), "line": line, "column": column, "lines": rows }))
+    })
+}
+
+fn is_library_name(named: &str) -> bool {
+    Path::new(named)
+        .components()
+        .find(|component| !matches!(component, Component::ParentDir | Component::CurDir))
+        .and_then(|component| component.as_os_str().to_str())
+        == Some("nsh-motion")
+}
+
+fn engine_name_path(root: &Path, named: &str) -> Option<PathBuf> {
+    let named = Path::new(named);
+    if named.is_absolute() {
+        return Some(named.to_path_buf());
+    }
+    let mut path = root.join("build");
+    for component in named.components() {
+        match component {
+            Component::ParentDir => {
+                path.pop();
+            }
+            Component::Normal(part) => path.push(part),
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(path)
+}
+
+fn located_source(token: &str) -> Option<(&str, usize, usize)> {
+    let token = token.trim_end_matches([',', '.', ';']);
+    let mut parts = token.rsplitn(3, ':');
+    let column = parts.next()?.parse().ok()?;
+    let line = parts.next()?.parse().ok()?;
+    let path = parts.next()?;
+    matches!(Path::new(path).extension()?.to_str()?, "tsx" | "ts" | "jsx" | "js").then_some((path, line, column))
 }
 
 /// Whether 'version' is still the current one. Callers may hold the audio lock: audio is taken before state.
@@ -470,10 +579,19 @@ fn stage_stopped() -> Failure {
     Failure::new(503, ERR_UNAVAILABLE, "the stage stopped")
 }
 
+fn rebuild(shared: &Shared) -> Result<Built, Error> {
+    let props = current_props(shared);
+    build(&shared.entry, props.as_ref(), shared.composition.as_deref(), &shared.extensions)
+}
+
+fn current_props(shared: &Shared) -> Option<Value> {
+    lock(&shared.props).clone()
+}
+
 fn watch_loop(shared: &Shared) {
     // The baseline comes before the first build, so a save during that build still triggers a rebuild.
     let mut last = snapshot(&shared.entry);
-    publish(shared, build(&shared.entry, shared.props.as_ref(), shared.composition.as_deref(), &shared.extensions));
+    publish(shared, rebuild(shared));
     // The paths changed since the last build, and when the last change was seen.
     let mut changed: Vec<PathBuf> = Vec::new();
     let mut changed_at: Option<Instant> = None;
@@ -481,6 +599,10 @@ fn watch_loop(shared: &Shared) {
         thread::sleep(WATCH_POLL);
         if shared.stop.is_cancelled() {
             return;
+        }
+        if shared.props_changed.swap(false, Ordering::SeqCst) {
+            publish(shared, rebuild(shared));
+            continue;
         }
         let now = snapshot(&shared.entry);
         if now != last {
@@ -496,10 +618,7 @@ fn watch_loop(shared: &Shared) {
                 let _ = writeln!(std::io::stderr(), "{}", crate::cli::RESTART_NOTE);
             }
             if render {
-                publish(
-                    shared,
-                    build(&shared.entry, shared.props.as_ref(), shared.composition.as_deref(), &shared.extensions),
-                );
+                publish(shared, rebuild(shared));
             }
         }
     }
@@ -563,12 +682,14 @@ fn serve_connection(mut stream: TcpStream, shared: &Shared) {
                 return;
             }
         };
-        if head.has_body {
-            // The server reads no body, so the request's bytes must be drained before the close.
-            refuse_and_close(&mut stream, &Failure::new(400, ERR_BAD_REQUEST, "request bodies are not served"));
-            return;
-        }
-        let keep = match respond(&mut stream, &head, shared) {
+        let body = match read_request_body(&mut stream, &mut pending, &head, shared) {
+            Ok(body) => body,
+            Err(failure) => {
+                refuse_and_close(&mut stream, &failure);
+                return;
+            }
+        };
+        let keep = match respond(&mut stream, &head, body.as_deref(), shared) {
             Ok(keep) => keep,
             Err(_) => return,
         };
@@ -577,6 +698,41 @@ fn serve_connection(mut stream: TcpStream, shared: &Shared) {
         }
         idle_since = Instant::now();
     }
+}
+
+fn read_request_body(
+    stream: &mut impl Read,
+    pending: &mut Vec<u8>,
+    head: &Head,
+    shared: &Shared,
+) -> Result<Option<String>, Failure> {
+    if !head.has_body {
+        return Ok(None);
+    }
+    let length = match head.content_length {
+        Some(length) if is_props_post(head) && !head.chunked_or_expect => length,
+        _ => return Err(Failure::new(400, ERR_BAD_REQUEST, "request bodies are not served")),
+    };
+    if length > MAX_PROPS as u64 {
+        return Err(Failure::new(400, ERR_BAD_REQUEST, format!("props are larger than {MAX_PROPS} bytes")));
+    }
+    let length = length as usize;
+    let started = Instant::now();
+    let mut chunk = [0u8; 4096];
+    while pending.len() < length {
+        if shared.stop.is_cancelled() || started.elapsed() >= IDLE {
+            return Err(Failure::new(400, ERR_BAD_REQUEST, "the props body did not arrive"));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err(Failure::new(400, ERR_BAD_REQUEST, "the props body ended early")),
+            Ok(read) => pending.extend_from_slice(&chunk[..read]),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+            Err(_) => return Err(Failure::new(400, ERR_BAD_REQUEST, "the props body could not be read")),
+        }
+    }
+    let body: Vec<u8> = pending.drain(..length).collect();
+    String::from_utf8(body).map(Some).map_err(|_| Failure::new(400, ERR_BAD_REQUEST, "props are not UTF-8"))
 }
 
 /// Answers with an error and closes. A socket closed with unread request bytes is reset by the system, and the reset
@@ -648,8 +804,9 @@ struct Head {
     range: Option<String>,
     sec_fetch_site: Option<String>,
     keep_alive: bool,
-    /// A request body, or a header that asks for one (Transfer-Encoding, Expect). The server reads no body.
     has_body: bool,
+    content_length: Option<u64>,
+    chunked_or_expect: bool,
 }
 
 /// Parses a request head. 'bytes' ends with the blank line. A method other than GET parses: the route refuses it.
@@ -676,6 +833,8 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
         sec_fetch_site: None,
         keep_alive: version == "HTTP/1.1",
         has_body: false,
+        content_length: None,
+        chunked_or_expect: false,
     };
     for line in lines {
         if line.is_empty() {
@@ -691,8 +850,15 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
             }
             "range" => head.range = Some(value.to_owned()),
             "sec-fetch-site" => head.sec_fetch_site = Some(value.to_owned()),
-            "content-length" => head.has_body |= value.parse::<u64>().map_err(|_| ())? != 0,
-            "transfer-encoding" | "expect" => head.has_body = true,
+            "content-length" => {
+                let length = value.parse::<u64>().map_err(|_| ())?;
+                head.content_length = Some(length);
+                head.has_body |= length != 0;
+            }
+            "transfer-encoding" | "expect" => {
+                head.chunked_or_expect = true;
+                head.has_body = true;
+            }
             "connection" => {
                 for token in value.split(',') {
                     match token.trim().to_ascii_lowercase().as_str() {
@@ -733,8 +899,13 @@ enum Format {
 enum Target {
     Page,
     State,
+    Timeline { version: u64, composition: String },
     Frame { version: u64, composition: String, frame: u32, scale: f32, format: Format },
-    Audio { version: u64, composition: String },
+    Audio { version: u64, composition: String, format: AudioFormat },
+}
+
+fn is_props_post(head: &Head) -> bool {
+    head.method == "POST" && head.target.split_once('?').map_or(head.target.as_str(), |(path, _)| path) == "/api/props"
 }
 
 /// True for the event stream's target, which is served outside the request routes.
@@ -747,6 +918,7 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
     match path {
         "/" => return Ok(Target::Page),
         "/api/state" => return Ok(Target::State),
+        "/api/props" => return Err(Failure::new(405, ERR_METHOD, "props are posted to /api/props, not read")),
         _ => {}
     }
     let not_found = || Failure::new(404, ERR_NOT_FOUND, format!("no route for {path}"));
@@ -786,9 +958,16 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
                 format,
             })
         }
+        ["", "api", "timeline", version, composition] => {
+            Ok(Target::Timeline { version: parse_version(version)?, composition: decode_segment(composition)? })
+        }
         ["", "audio", version, file] => {
-            let id = file.strip_suffix(".m4a").ok_or_else(not_found)?;
-            Ok(Target::Audio { version: parse_version(version)?, composition: decode_segment(id)? })
+            let (id, format) = match (file.strip_suffix(".m4a"), file.strip_suffix(".wav")) {
+                (Some(id), _) => (id, AudioFormat::M4a),
+                (None, Some(id)) => (id, AudioFormat::Wav),
+                (None, None) => return Err(not_found()),
+            };
+            Ok(Target::Audio { version: parse_version(version)?, composition: decode_segment(id)?, format })
         }
         _ => Err(not_found()),
     }
@@ -852,7 +1031,7 @@ struct Body {
 }
 
 /// Answers one request. Ok(true) when the connection may serve another request.
-fn respond(stream: &mut TcpStream, head: &Head, shared: &Shared) -> io::Result<bool> {
+fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Shared) -> io::Result<bool> {
     let keep = head.keep_alive;
     if !host_allowed(head.host.as_deref(), shared.port) {
         let failure = Failure::new(403, ERR_FORBIDDEN_HOST, "the Host header must name 127.0.0.1 or localhost");
@@ -864,8 +1043,15 @@ fn respond(stream: &mut TcpStream, head: &Head, shared: &Shared) -> io::Result<b
         send_failure(stream, keep, &failure)?;
         return Ok(keep);
     }
+    if is_props_post(head) {
+        let result = match body {
+            Some(text) => set_props(shared, text),
+            None => Err(Failure::new(400, ERR_BAD_REQUEST, "the props route needs a JSON object as its body")),
+        };
+        return answer(stream, keep, shared, result);
+    }
     if head.method != "GET" {
-        send_failure(stream, keep, &Failure::new(405, ERR_METHOD, "only GET is served"))?;
+        send_failure(stream, keep, &Failure::new(405, ERR_METHOD, "only GET, and POST to /api/props, is served"))?;
         return Ok(keep);
     }
     if is_event_stream(&head.target) {
@@ -873,19 +1059,20 @@ fn respond(stream: &mut TcpStream, head: &Head, shared: &Shared) -> io::Result<b
         serve_events(stream, shared)?;
         return Ok(false);
     }
-    let target = match parse_target(&head.target) {
-        Ok(target) => target,
-        Err(failure) => {
-            send_failure(stream, keep, &failure)?;
-            return Ok(keep);
-        }
-    };
-    match body_for(target, head.range.as_deref(), shared) {
+    let result = parse_target(&head.target).and_then(|target| body_for(target, head.range.as_deref(), shared));
+    answer(stream, keep, shared, result)
+}
+
+fn answer(stream: &mut TcpStream, keep: bool, shared: &Shared, result: Result<Body, Failure>) -> io::Result<bool> {
+    match result {
         Ok(body) => {
             let headers: Vec<(&str, &str)> = body.headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
             send(stream, keep, body.status, &headers, &body.data)?;
         }
-        Err(failure) => send_failure(stream, keep, &failure)?,
+        Err(failure) => {
+            let frame = if failure.status >= 500 { code_frame(&shared.entry, &failure.message) } else { None };
+            send_failure(stream, keep, &Failure { frame, ..failure })?;
+        }
     }
     Ok(keep)
 }
@@ -909,7 +1096,8 @@ fn body_for(target: Target, range: Option<&str>, shared: &Shared) -> Result<Body
                 data,
             })
         }
-        Target::Audio { version, composition } => audio_body(shared, version, &composition, range),
+        Target::Timeline { version, composition } => timeline_body(shared, version, &composition),
+        Target::Audio { version, composition, format } => audio_body(shared, version, &composition, format, range),
     }
 }
 
@@ -934,6 +1122,7 @@ fn state_json(shared: &Shared) -> Value {
                 "fps": meta.fps,
                 "durationInFrames": meta.duration_in_frames,
                 "alpha": has_alpha(meta),
+                "schema": meta.schema.clone(),
             })
         })
         .collect();
@@ -941,6 +1130,7 @@ fn state_json(shared: &Shared) -> Value {
         Some(id) if state.compositions.iter().any(|meta| &meta.id == id) => Some(id.clone()),
         _ => state.compositions.first().map(|meta| meta.id.clone()),
     };
+    let (console_total, console) = crate::app_log::recent_lines();
     json!({
         "version": state.version,
         "entry": shared.entry.display().to_string(),
@@ -948,6 +1138,9 @@ fn state_json(shared: &Shared) -> Value {
         "compositions": compositions,
         "selected": selected,
         "error": state.error.as_ref().map(error_json),
+        "props": state.props.clone(),
+        "consoleTotal": console_total,
+        "console": console,
     })
 }
 
@@ -989,9 +1182,15 @@ fn serve_events(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
 }
 
 /// The audio of a composition in one version: made once, then served from disk. Ranges are served as asked.
-fn audio_body(shared: &Shared, version: u64, composition: &str, range: Option<&str>) -> Result<Body, Failure> {
-    let (bundle, cancel) = current_bundle(shared, version, composition)?;
-    let path = audio_file(shared, version, composition, &bundle, &cancel)?
+fn audio_body(
+    shared: &Shared,
+    version: u64,
+    composition: &str,
+    format: AudioFormat,
+    range: Option<&str>,
+) -> Result<Body, Failure> {
+    let build = current_bundle(shared, version, composition)?;
+    let path = audio_file(shared, version, composition, format, &build)?
         .ok_or_else(|| Failure::new(404, ERR_NO_AUDIO, format!("composition {composition} has no audio")))?;
     let mut file = File::open(&path).map_err(|error| Failure::new(500, ERR_UNAVAILABLE, error.to_string()))?;
     let len = file.metadata().map_err(|error| Failure::new(500, ERR_UNAVAILABLE, error.to_string()))?.len();
@@ -1010,7 +1209,7 @@ fn audio_body(shared: &Shared, version: u64, composition: &str, range: Option<&s
         .and_then(|_| file.read_exact(&mut data))
         .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("reading the audio: {error}")))?;
     let mut headers = vec![
-        ("Content-Type", "audio/mp4".into()),
+        ("Content-Type", format.content_type().into()),
         ("Accept-Ranges", "bytes".into()),
         ("Cache-Control", "no-store".into()),
     ];
@@ -1018,6 +1217,123 @@ fn audio_body(shared: &Shared, version: u64, composition: &str, range: Option<&s
         headers.push(("Content-Range", format!("bytes {start}-{end}/{len}")));
     }
     Ok(Body { status, headers, data: Arc::new(data) })
+}
+
+fn set_props(shared: &Shared, text: &str) -> Result<Body, Failure> {
+    let props = props_from_text(text)?;
+    *lock(&shared.props) = Some(props.clone());
+    shared.props_changed.store(true, Ordering::SeqCst);
+    Ok(json_body(202, &json!({ "props": props })))
+}
+
+fn props_from_text(text: &str) -> Result<Value, Failure> {
+    if text.len() > MAX_PROPS {
+        return Err(Failure::new(400, ERR_BAD_REQUEST, format!("props are larger than {MAX_PROPS} bytes")));
+    }
+    let props: Value = serde_json::from_str(text)
+        .map_err(|error| Failure::new(400, ERR_BAD_REQUEST, format!("props are not JSON: {error}")))?;
+    if !props.is_object() {
+        return Err(Failure::new(400, ERR_BAD_REQUEST, "props must be a JSON object"));
+    }
+    Ok(props)
+}
+
+fn json_body(status: u16, value: &Value) -> Body {
+    Body {
+        status,
+        headers: vec![("Content-Type", "application/json".into()), ("Cache-Control", "no-store".into())],
+        data: Arc::new(value.to_string().into_bytes()),
+    }
+}
+
+fn timeline_body(shared: &Shared, version: u64, composition: &str) -> Result<Body, Failure> {
+    let key = (version, composition.to_owned());
+    let cached = lock(&shared.timelines).get(&key).cloned();
+    if let Some(cached) = cached {
+        return Ok(json_body(200, &cached));
+    }
+    let build = current_bundle(shared, version, composition)?;
+    let timeline = collect_timeline(&build.bundle, build.props.as_ref(), composition, &build.cancel)?;
+    let value = Arc::new(timeline_json(&timeline, composition));
+    if is_current(shared, version) {
+        lock(&shared.timelines).insert(key, value.clone());
+    }
+    Ok(json_body(200, &value))
+}
+
+struct Timeline {
+    fps: f64,
+    duration: u32,
+    studio: StudioInfo,
+    audio: Vec<AudioClip>,
+}
+
+fn collect_timeline(
+    bundle: &Bundle,
+    props: Option<&Value>,
+    composition: &str,
+    cancel: &Cancel,
+) -> Result<Timeline, Failure> {
+    let check = cancel.clone();
+    let mut stepper = Stepper::start(
+        bundle,
+        StepSetup {
+            scale: 1.0,
+            props,
+            composition: Some(composition),
+            motion_blur: None,
+            system_fonts: false,
+            decoders: DecoderKill::default(),
+            gpu: None,
+            views: None,
+            warnings: false,
+            delay_timeout: crate::DriverOptions::default().delay_timeout,
+            images: nsh_render::ImageStore::default(),
+        },
+        move || check.is_cancelled(),
+    )?;
+    let meta = stepper.meta().clone();
+    for frame in 0..meta.duration_in_frames {
+        if cancel.is_cancelled() {
+            return Err(Failure::from(Error::Cancelled));
+        }
+        stepper.step(frame, false)?;
+    }
+    Ok(Timeline {
+        fps: meta.fps,
+        duration: meta.duration_in_frames,
+        studio: stepper.studio(),
+        audio: stepper.audio_clips(),
+    })
+}
+
+fn timeline_json(timeline: &Timeline, composition: &str) -> Value {
+    let tracks = timeline.studio.tracks.iter().map(|track| {
+        json!({
+            "kind": track.kind,
+            "name": track.name,
+            "from": track.from,
+            "end": track.end,
+            "depth": track.depth,
+            "sound": track.sound,
+        })
+    });
+    let sounds = timeline.audio.iter().filter(|clip| !clip.from_video).map(|clip| {
+        json!({
+            "kind": "audio",
+            "name": clip.src.rsplit('/').next().unwrap_or(&clip.src),
+            "from": clip.start_s * timeline.fps,
+            "end": clip.end_s.map(|end| end * timeline.fps),
+            "depth": 0,
+            "sound": true,
+        })
+    });
+    json!({
+        "fps": timeline.fps,
+        "durationInFrames": timeline.duration,
+        "defaults": timeline.studio.defaults.get(composition).cloned().unwrap_or_else(|| json!({})),
+        "tracks": tracks.chain(sounds).collect::<Vec<Value>>(),
+    })
 }
 
 /// The inclusive byte range a `Range` header asks for in a body of `len` bytes. Ok(None): serve the whole body, which
@@ -1060,7 +1376,13 @@ fn parse_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()>
 
 /// The bundle of 'version' and the cancel of its audio, when that version is the current one and the composition is
 /// registered.
-fn current_bundle(shared: &Shared, version: u64, composition: &str) -> Result<(Arc<Bundle>, Cancel), Failure> {
+struct CurrentBuild {
+    bundle: Arc<Bundle>,
+    props: Option<Value>,
+    cancel: Cancel,
+}
+
+fn current_bundle(shared: &Shared, version: u64, composition: &str) -> Result<CurrentBuild, Failure> {
     let state = lock(&shared.state);
     if version != state.version {
         return Err(stale(version));
@@ -1070,7 +1392,7 @@ fn current_bundle(shared: &Shared, version: u64, composition: &str) -> Result<(A
     }
     let bundle =
         state.bundle.clone().ok_or_else(|| Failure::new(503, ERR_UNAVAILABLE, "no build has succeeded yet"))?;
-    Ok((bundle, state.cancel.clone()))
+    Ok(CurrentBuild { bundle, props: state.props.clone(), cancel: state.cancel.clone() })
 }
 
 /// The audio file of a composition in a version, made on first use. None when the composition has no audible clip.
@@ -1080,10 +1402,10 @@ fn audio_file(
     shared: &Shared,
     version: u64,
     composition: &str,
-    bundle: &Bundle,
-    cancel: &Cancel,
+    format: AudioFormat,
+    build: &CurrentBuild,
 ) -> Result<Option<PathBuf>, Failure> {
-    let key = (version, composition.to_owned());
+    let key = (version, composition.to_owned(), format);
     let mut audio = lock(&shared.audio);
     loop {
         if !is_current(shared, version) {
@@ -1103,12 +1425,12 @@ fn audio_file(
     }
     audio.insert(key.clone(), AudioSlot::Pending);
     let serial = shared.audio_serial.fetch_add(1, Ordering::SeqCst);
-    let path = shared.audio_path.join(format!("audio-{version}-{serial}.m4a"));
+    let path = shared.audio_path.join(format!("audio-{version}-{serial}.{}", format.extension()));
     drop(audio);
 
     // Until the pass ends, the slot is this request's: a panic in the pass must not leave it pending for ever.
     let mut pending = PendingAudio { slots: &shared.audio, ready: &shared.audio_ready, key: key.clone(), done: false };
-    let made = render::audio_track(bundle, shared.props.as_ref(), Some(composition), false, cancel, &path);
+    let made = render::audio_track(&build.bundle, build.props.as_ref(), Some(composition), false, &build.cancel, &path);
     let mut audio = lock(&shared.audio);
     let current = is_current(shared, version);
     let result = match made {
@@ -1139,9 +1461,9 @@ fn audio_file(
 /// Removes a slot that is still pending when its owner ends without a result, and wakes the waiters. The owner sets
 /// 'done' once it has replaced the slot itself.
 struct PendingAudio<'a> {
-    slots: &'a Mutex<BTreeMap<(u64, String), AudioSlot>>,
+    slots: &'a Mutex<BTreeMap<AudioKey, AudioSlot>>,
     ready: &'a Condvar,
-    key: (u64, String),
+    key: AudioKey,
     done: bool,
 }
 
@@ -1170,7 +1492,7 @@ struct FrameRequest {
 }
 
 fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, Failure> {
-    let (bundle, duration) = {
+    let (bundle, props, duration) = {
         let state = lock(&shared.state);
         if request.version != state.version {
             return Err(Failure::new(410, ERR_STALE, format!("version {} is no longer current", request.version)));
@@ -1189,7 +1511,7 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
         }
         let bundle =
             state.bundle.clone().ok_or_else(|| Failure::new(503, ERR_UNAVAILABLE, "no build has succeeded yet"))?;
-        (bundle, meta.duration_in_frames)
+        (bundle, state.props.clone(), meta.duration_in_frames)
     };
     let key = FrameKey {
         version: request.version,
@@ -1205,7 +1527,8 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
     let mut attempt = 0;
     loop {
         let (reply, answer) = mpsc::sync_channel(1);
-        let (queue, id) = stage_for(shared, request.version, &request.composition, bundle.clone(), duration)?;
+        let (queue, id) =
+            stage_for(shared, request.version, &request.composition, bundle.clone(), props.clone(), duration)?;
         match queue.send(Request { frame: request.frame, scale: request.scale, format: request.format, reply }) {
             Ok(()) => return answer.recv().map_err(|_| stage_stopped())?,
             Err(_) if attempt == 0 => {
@@ -1233,6 +1556,7 @@ fn stage_for(
     version: u64,
     composition: &str,
     bundle: Arc<Bundle>,
+    props: Option<Value>,
     duration: u32,
 ) -> Result<(Sender<Request>, u64), Failure> {
     let mut stages = lock(&shared.stages);
@@ -1249,7 +1573,7 @@ fn stage_for(
     let job = StageJob {
         bundle,
         composition: composition.to_owned(),
-        props: shared.props.clone(),
+        props,
         version,
         duration,
         stop: shared.stop.clone(),
@@ -1641,23 +1965,27 @@ struct Failure {
     message: String,
     /// The Content-Range of a 416.
     content_range: Option<String>,
+    frame: Option<Value>,
 }
 
 impl Failure {
     fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code, message: message.into(), content_range: None }
+        Self { status, code, message: message.into(), content_range: None, frame: None }
     }
 }
 
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         let status = if matches!(error, Error::Cancelled) { 503 } else { 500 };
-        Self { status, code: error.code(), message: error.to_string(), content_range: None }
+        Self { status, code: error.code(), message: error.to_string(), content_range: None, frame: None }
     }
 }
 
 fn send_failure(stream: &mut impl Write, keep: bool, failure: &Failure) -> io::Result<()> {
-    let body = json!({ "error": { "code": failure.code, "message": failure.message } }).to_string();
+    let body = json!({
+        "error": { "code": failure.code, "message": failure.message, "frame": failure.frame.clone().unwrap_or(Value::Null) }
+    })
+    .to_string();
     let mut headers = vec![("Content-Type", "application/json"), ("Cache-Control", "no-store")];
     if let Some(range) = &failure.content_range {
         headers.push(("Content-Range", range.as_str()));
@@ -1685,6 +2013,7 @@ fn send(stream: &mut impl Write, keep: bool, status: u16, headers: &[(&str, &str
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        202 => "Accepted",
         206 => "Partial Content",
         400 => "Bad Request",
         403 => "Forbidden",
@@ -1770,7 +2099,7 @@ mod tests {
     fn a_pending_audio_slot_is_removed_when_its_pass_panics() {
         let slots = Mutex::new(BTreeMap::new());
         let ready = Condvar::new();
-        let key = (1u64, "tone".to_owned());
+        let key = (1u64, "tone".to_owned(), AudioFormat::Wav);
         lock(&slots).insert(key.clone(), AudioSlot::Pending);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _pending = PendingAudio { slots: &slots, ready: &ready, key: key.clone(), done: false };
@@ -1794,12 +2123,21 @@ mod tests {
     fn a_finished_audio_slot_is_kept_when_its_owner_ends() {
         let slots = Mutex::new(BTreeMap::new());
         let ready = Condvar::new();
-        let key = (1u64, "tone".to_owned());
+        let key = (1u64, "tone".to_owned(), AudioFormat::Wav);
         lock(&slots).insert(key.clone(), AudioSlot::Done(None));
         {
             let _pending = PendingAudio { slots: &slots, ready: &ready, key: key.clone(), done: true };
         }
         assert!(matches!(lock(&slots).get(&key), Some(AudioSlot::Done(None))));
+    }
+
+    #[test]
+    fn a_props_post_is_recognised_with_its_length() {
+        let parsed = head("POST /api/props HTTP/1.1\r\nHost: 127.0.0.1:9\r\nContent-Length: 12\r\n\r\n").unwrap();
+        assert_eq!(parsed.content_length, Some(12));
+        assert!(is_props_post(&parsed));
+        assert!(!is_props_post(&head("GET /api/props HTTP/1.1\r\n\r\n").unwrap()));
+        assert!(!is_props_post(&head("POST /api/state HTTP/1.1\r\n\r\n").unwrap()));
     }
 
     #[test]
@@ -1862,7 +2200,10 @@ mod tests {
             parse_target("/frame/3/a/5.jpg?format=png").unwrap(),
             Target::Frame { version: 3, composition: "a".into(), frame: 5, scale: 1.0, format: Format::Png }
         );
-        assert_eq!(parse_target("/audio/3/a.m4a").unwrap(), Target::Audio { version: 3, composition: "a".into() });
+        assert_eq!(
+            parse_target("/audio/3/a.m4a").unwrap(),
+            Target::Audio { version: 3, composition: "a".into(), format: AudioFormat::M4a }
+        );
     }
 
     #[test]
@@ -1871,7 +2212,7 @@ mod tests {
         assert_eq!(parse_target("/frame/3/a/x.jpg").unwrap_err().status, 404);
         assert_eq!(parse_target("/frame/3/a/5.gif").unwrap_err().status, 404);
         assert_eq!(parse_target("/frame/three/a/5.png").unwrap_err().status, 404);
-        assert_eq!(parse_target("/audio/3/a.wav").unwrap_err().status, 404);
+        assert_eq!(parse_target("/audio/3/a.mp3").unwrap_err().status, 404);
         assert_eq!(parse_target("/frame/3/a/99999999999.png").unwrap_err().status, 404);
         assert_eq!(parse_target("/frame/3/a/5.png?scale=0").unwrap_err().status, 400);
         assert_eq!(parse_target("/frame/3/a/5.png?scale=9").unwrap_err().status, 400);
@@ -1916,5 +2257,147 @@ mod tests {
         cache.insert("a", vec![0; 6]);
         cache.insert("a", vec![0; 3]);
         assert_eq!(cache.used(), 3);
+    }
+
+    #[test]
+    fn the_props_route_takes_a_json_object_and_nothing_else() {
+        assert_eq!(props_from_text("{\"title\":\"A\"}").unwrap(), json!({ "title": "A" }));
+        assert_eq!(props_from_text("[1]").unwrap_err().status, 400);
+        assert_eq!(props_from_text("3").unwrap_err().status, 400);
+        assert_eq!(props_from_text("{").unwrap_err().status, 400);
+        let large = format!("{{\"text\":\"{}\"}}", "a".repeat(MAX_PROPS));
+        assert_eq!(props_from_text(&large).unwrap_err().status, 400);
+    }
+
+    #[test]
+    fn the_props_and_timeline_routes_map_to_their_parts() {
+        assert_eq!(parse_target("/api/props").unwrap_err().status, 405, "props are posted, not read");
+        assert_eq!(
+            parse_target("/api/timeline/3/Main%20Scene").unwrap(),
+            Target::Timeline { version: 3, composition: "Main Scene".into() }
+        );
+        assert_eq!(
+            parse_target("/audio/3/a.wav").unwrap(),
+            Target::Audio { version: 3, composition: "a".into(), format: AudioFormat::Wav }
+        );
+    }
+
+    fn dir_name(path: &Path) -> String {
+        path.file_name().expect("a directory name").to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn a_message_frames_the_line_it_names_in_the_entry_directory() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let name = dir_name(dir.path());
+        std::fs::write(dir.path().join("app.tsx"), "one\ntwo\nthree\nfour\nfive\nsix bad\nseven\neight\n").unwrap();
+        let message = format!("error: uncaught exception: Error: no label\n    at Card (../{name}/app.tsx:6:28)");
+        let frame = code_frame(&dir.path().join("app.tsx"), &message).expect("a frame");
+        assert_eq!(frame["file"], "app.tsx");
+        assert_eq!(frame["line"], 6);
+        assert_eq!(frame["column"], 28);
+        let rows = frame["lines"].as_array().expect("rows");
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0], json!({ "number": 4, "text": "four", "current": false }));
+        assert_eq!(rows[2], json!({ "number": 6, "text": "six bad", "current": true }));
+        assert_eq!(code_frame(dir.path(), &message), Some(frame), "a directory entry frames the same files");
+    }
+
+    #[test]
+    fn a_message_frames_a_file_in_a_subdirectory_and_skips_library_frames() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let name = dir_name(dir.path());
+        std::fs::create_dir_all(dir.path().join("sub/ui")).unwrap();
+        std::fs::create_dir_all(dir.path().join("nsh-motion")).unwrap();
+        std::fs::write(dir.path().join("sub/ui/Card.tsx"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(dir.path().join("nsh-motion/index.tsx"), "one\ntwo\nthree\n").unwrap();
+        let entry = dir.path().join("app.tsx");
+        let message = format!("at Card (../{name}/sub/ui/Card.tsx:3:13)");
+        let frame = code_frame(&entry, &message).expect("a frame in the subdirectory");
+        assert_eq!(frame["file"], "sub/ui/Card.tsx");
+        assert_eq!(frame["line"], 3);
+        let library = "at Lib (nsh-motion/index.tsx:2:60)";
+        assert!(code_frame(&entry, library).is_none(), "a library frame is not shown");
+    }
+
+    #[test]
+    fn a_message_names_no_frame_outside_the_entry_directory_or_past_its_end() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let name = dir_name(dir.path());
+        std::fs::write(dir.path().join("app.tsx"), "one\ntwo\n").unwrap();
+        let other = tempfile::tempdir().expect("another temp dir");
+        std::fs::write(other.path().join("other.tsx"), "one\ntwo\n").unwrap();
+        let other_name = dir_name(other.path());
+        let entry = dir.path().join("app.tsx");
+        assert!(code_frame(&entry, "no location here").is_none());
+        assert!(
+            code_frame(&entry, &format!("at f (../{other_name}/other.tsx:1:1)")).is_none(),
+            "a file beside the entry directory is not read"
+        );
+        assert!(
+            code_frame(&entry, &format!("at f (../{name}/app.tsx:9:1)")).is_none(),
+            "a line past the end has no frame"
+        );
+        assert!(code_frame(&entry, &format!("at f (../{name}/app.tsx:0:1)")).is_none(), "line 0 has no frame");
+        assert!(code_frame(&entry, "at f (../../secret.txt:1:1)").is_none(), "only source files are read");
+    }
+
+    #[test]
+    fn a_timeline_lists_its_sequences_videos_and_sounds_in_frames() {
+        use crate::driver::TrackMeta;
+        let clip = |src: &str, from_video: bool| AudioClip {
+            src: src.into(),
+            start_s: 1.0,
+            end_s: Some(2.5),
+            trim_start_s: 0.0,
+            trim_end_s: None,
+            volume: 1.0,
+            envelope: Vec::new(),
+            looped: false,
+            from_video,
+            pan: 0.0,
+            playback_rate: 1.0,
+            pitch_semitones: 0.0,
+            lowpass_hz: None,
+            highpass_hz: None,
+        };
+        let timeline = Timeline {
+            fps: 30.0,
+            duration: 90,
+            studio: StudioInfo {
+                tracks: vec![
+                    TrackMeta {
+                        kind: "sequence".into(),
+                        name: Some("Intro".into()),
+                        from: 0.0,
+                        end: Some(30.0),
+                        depth: 0,
+                        sound: false,
+                    },
+                    TrackMeta {
+                        kind: "video".into(),
+                        name: Some("clip.mp4".into()),
+                        from: 0.0,
+                        end: None,
+                        depth: 1,
+                        sound: true,
+                    },
+                ],
+                defaults: BTreeMap::from([("Main".to_owned(), json!({ "title": "A" }))]),
+            },
+            audio: vec![clip("assets/tone.wav", false), clip("assets/clip.mp4", true)],
+        };
+        let value = timeline_json(&timeline, "Main");
+        assert_eq!(value["fps"], 30.0);
+        assert_eq!(value["durationInFrames"], 90);
+        assert_eq!(value["defaults"], json!({ "title": "A" }));
+        assert_eq!(
+            value["tracks"],
+            json!([
+                { "kind": "sequence", "name": "Intro", "from": 0.0, "end": 30.0, "depth": 0, "sound": false },
+                { "kind": "video", "name": "clip.mp4", "from": 0.0, "end": null, "depth": 1, "sound": true },
+                { "kind": "audio", "name": "tone.wav", "from": 30.0, "end": 75.0, "depth": 0, "sound": true }
+            ])
+        );
     }
 }

@@ -39,6 +39,7 @@ pub const AUDIO_POST: &str = "nsh-motion:audio";
 pub const DELAY_POST: &str = "nsh-motion:delay-render";
 pub const CONTINUE_POST: &str = "nsh-motion:continue-render";
 pub const CANCEL_POST: &str = "nsh-motion:cancel-render";
+pub const STUDIO_POST: &str = "nsh-motion:studio";
 
 /// What a `<Composition>` registered: the static shape of a video.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +124,22 @@ pub struct AudioClip {
     pub highpass_hz: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackMeta {
+    pub kind: String,
+    pub name: Option<String>,
+    pub from: f64,
+    pub end: Option<f64>,
+    pub depth: u32,
+    pub sound: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StudioInfo {
+    pub tracks: Vec<TrackMeta>,
+    pub defaults: BTreeMap<String, Value>,
+}
+
 /// One frame's committed batches, for `nsh-scene` to retain and paint.
 #[derive(Debug)]
 pub struct FrameOutput {
@@ -157,6 +174,7 @@ struct Shared {
     delays: BTreeMap<u64, String>,
     errors: Vec<String>,
     metadata_failure: Option<String>,
+    studio: StudioInfo,
 }
 
 enum Entry {
@@ -374,6 +392,10 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// The audio clips registered so far, in source order.
     pub fn audio_clips(&self) -> Vec<AudioClip> {
         lock(&self.shared).audio.clone()
+    }
+
+    pub fn studio(&self) -> StudioInfo {
+        lock(&self.shared).studio.clone()
     }
 
     /// The labels of `delayRender` handles still holding the ready gate.
@@ -806,6 +828,19 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
         Err(message) => lock(&state).errors.push(message),
     });
     let state = shared.clone();
+    host.handle(STUDIO_POST, move |call| match parse_studio(call.data()) {
+        Ok(StudioPost::Defaults { id, defaults }) => {
+            lock(&state).studio.defaults.insert(id, defaults);
+        }
+        Ok(StudioPost::Track(track)) => {
+            let mut shared = lock(&state);
+            if !shared.studio.tracks.contains(&track) {
+                shared.studio.tracks.push(track);
+            }
+        }
+        Err(message) => lock(&state).errors.push(message),
+    });
+    let state = shared.clone();
     host.handle(DELAY_POST, move |call| {
         let data = call.data();
         let Some(id) = data.get("id").and_then(Value::as_u64) else {
@@ -873,6 +908,37 @@ fn parse_composition(data: &Value) -> Result<CompositionMeta, String> {
             Some(schema) => Some(schema.clone()),
         },
     })
+}
+
+enum StudioPost {
+    Defaults { id: String, defaults: Value },
+    Track(TrackMeta),
+}
+
+fn parse_studio(data: &Value) -> Result<StudioPost, String> {
+    match data.get("kind").and_then(Value::as_str) {
+        Some("composition") => {
+            let id = data.get("id").and_then(Value::as_str).ok_or("a studio composition post names no id")?;
+            let defaults = data.get("defaults").cloned().unwrap_or_else(|| json!({}));
+            Ok(StudioPost::Defaults { id: id.to_owned(), defaults })
+        }
+        Some(kind @ ("sequence" | "video")) => {
+            let from = data
+                .get("from")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| format!("a studio {kind} post has no start frame"))?;
+            let depth = data.get("depth").and_then(Value::as_u64).and_then(|depth| u32::try_from(depth).ok());
+            Ok(StudioPost::Track(TrackMeta {
+                kind: kind.to_owned(),
+                name: data.get("name").and_then(Value::as_str).map(str::to_owned),
+                from,
+                end: data.get("end").and_then(Value::as_f64),
+                depth: depth.unwrap_or(0),
+                sound: data.get("sound").and_then(Value::as_bool).unwrap_or(false),
+            }))
+        }
+        other => Err(format!("a studio post has the unknown kind {other:?}")),
+    }
 }
 
 fn parse_post(data: &Value) -> Result<Post, String> {

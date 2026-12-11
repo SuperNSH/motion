@@ -248,8 +248,8 @@ does not take is a usage error (exit 2). Other failures exit 1, and an interrupt
 
 | code | status | when |
 |---|---|---|
-| `ERR_EXACT_BAD_REQUEST` | 400 | a malformed request, a request body, or a `format` other than png or jpeg |
-| `ERR_EXACT_METHOD` | 405 | a method other than GET |
+| `ERR_EXACT_BAD_REQUEST` | 400 | a malformed request, a body on a route that takes none, props that are not a JSON object of 64 KB or less, or a `format` other than png or jpeg |
+| `ERR_EXACT_METHOD` | 405 | a method the route does not take: only GET, and POST to `/api/props`, are served |
 | `ERR_EXACT_FORBIDDEN_HOST` | 403 | the Host header is not `127.0.0.1` or `localhost` |
 | `ERR_EXACT_FORBIDDEN_SITE` | 403 | the request comes from another site |
 | `ERR_EXACT_NOT_FOUND` | 404 | no route, composition or version |

@@ -19,6 +19,7 @@ export type FrameInfo = {
   /** Inside a `<Loop>`: the frame wraps, so the subtree has no single place on the timeline. */
   looped: boolean;
   loop?: LoopSpan;
+  depth?: number;
 };
 
 export type LoopSpan = { length: number; times: number; start: number; end: number; to: number };
@@ -184,6 +185,17 @@ export function registerComposition(entry: CompositionEntry): void {
 export function unregisterComposition(entry: CompositionEntry): void {
   const list = untracked(() => registry());
   if (list.includes(entry)) registry.set(list.filter((item) => item !== entry));
+}
+
+function isStudio(): boolean {
+  return (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio === true;
+}
+
+const STUDIO_POST = "nsh-motion:studio";
+
+export function postStudio(data: unknown): void {
+  if (!isStudio()) return;
+  host.post(STUDIO_POST, data);
 }
 
 export function send(name: string, data: unknown): void {

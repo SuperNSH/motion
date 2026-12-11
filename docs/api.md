@@ -65,6 +65,13 @@ with its aspect ratio kept, with a scrub bar and transport controls below it. Ea
 | `initialFrame?` | `number` | The frame it starts at. |
 | `style?` | `ViewStyle` | The outer view. |
 | `onFrame?` | `(frame: number) => void` | Called with the frame as it changes, and with the starting frame. |
+| `inFrame?`, `outFrame?` | `number` | The range played: from `inFrame` to `outFrame`, both included. Read when the player is made. Each is a finite frame from 0, and `inFrame` must not be after `outFrame`; otherwise the player throws. |
+| `controller?` | `PlayerController` | A handle from `createPlayerController()`: `play()`, `pause()`, `toggle()`, `seekTo(frame)` (a finite frame), `currentFrame()`, `isPlaying()`, `setPlaybackRate(rate)` (a positive finite number). The reads are safe before the player attaches; the commands throw until then. |
+| `clickToPlay?` | `boolean` | A click on the picture plays or pauses it. Default `false`. |
+| `spaceKey?` | `boolean` | Space plays or pauses this player. The last player that sets it owns the key. Default `false`. |
+| `onPlay?`, `onPause?`, `onEnded?` | `() => void` | Called when playback starts, pauses, or reaches the end without `loop`. |
+
+`<Thumbnail component width height fps durationInFrames frame inputProps? style?>` shows one frame of a composition as a still, with no controls.
 
 Playback runs on `requestAnimationFrame` and computes the frame from the start time: the start frame plus the elapsed
 time times the frame rate and the rate, so a slow frame skips frames and does not slow the clock. Nothing runs while it
