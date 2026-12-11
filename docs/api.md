@@ -243,8 +243,12 @@ so its frames equal those of a full render.
 ## Transitions
 
 `transitionSeries(items)` lays items out as `series()` does, except that an item may enter over the one before it.
-Its `transition` overlaps the two items by the transition's `durationInFrames`. `transitionSeriesDuration(items)`
-returns the total length: the item durations less each overlap.
+Its `transition` overlaps the two items by the transition's length: `durationInFrames`, or a `timing` of `linearTiming(...)` or
+`springTiming(...)`. `transitionSeriesDuration(items, fps?)` returns the total length: the item durations less each overlap.
+`fps` is needed for a spring timing. `useTransitionProgress()` gives an item its transition's progress, and an item's
+`transition.overlay` is drawn over the cut while it runs. The types, timing, directions and the camera (`Camera`,
+`CameraLayer`, `cameraPath`, `shake`, `KenBurns`, `Trail`, `MotionBlurTrail`) are described in
+[the transitions reference](../skills/nsh-motion/reference/transitions.md).
 
 | `transition.type` | entering item | leaving item |
 |---|---|---|
@@ -252,9 +256,10 @@ returns the total length: the item durations less each overlap.
 | `"slide"` | moves in from `direction` | moves out the other way |
 | `"wipe"` | revealed from `direction` by a clip box that grows | stays in place |
 | `"zoom"` | scales from 0.5 up to 1 while fading in | scales from 1 up to 1.5 while fading out |
+| `"push"`, `"slide-fade"`, `"blur"`, `"blur-slide"`, `"iris"`, `"circle-reveal"`, `"clock-wipe"`, `"blinds"`, `"barn-door"`, `"diagonal-wipe"`, `"flip"`, `"cube"`, `"none"`, `"dip-to-color"`, `"glitch"`, `"dissolve"`, `"ripple"`, `"swirl"`, `"burn"`, `"pixelate"` | see the reference | see the reference |
 | a function `(progress, entering) => ViewStyle` | its style | its style |
 
-`direction` is `"left"` (the default), `"right"`, `"top"` or `"bottom"`. `easing` maps progress from 0 to 1. A
+`direction` is `"left"` (the default), `"right"`, `"top"`, `"bottom"` or a corner such as `"top-right"`. `easing` maps progress from 0 to 1. A
 transition may not be longer than either neighbour, and the two transitions on one item may not overlap. The first
 item has no transition. Progress depends only on the frame, so a sub-frame of motion blur gives its own position.
 

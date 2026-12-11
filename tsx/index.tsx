@@ -51,12 +51,19 @@ export {
 export { interpolateColors } from "./color";
 export type { AnimatedNode, FrameInfo, VideoConfig };
 export {
+  linearTiming,
+  springTiming,
   transitionSeries,
   transitionSeriesDuration,
+  useTransitionProgress,
+  type LinearTiming,
+  type SpringTiming,
   type Transition,
   type TransitionDirection,
   type TransitionItem,
   type TransitionStyle,
+  type TransitionTiming,
+  type TransitionType,
 } from "./transitions";
 export {
   Captions,
