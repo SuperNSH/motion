@@ -5,7 +5,15 @@
 //! regardless of what else runs. Display list coordinates are already device pixels; text is the
 //! only thing measured in points, drawn through its item's `scale` (the pixel ratio).
 
-use std::{collections::BTreeMap, collections::HashMap, f32::consts::FRAC_PI_2, path::Path, path::PathBuf, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    collections::HashMap,
+    f32::consts::FRAC_PI_2,
+    path::Path,
+    path::PathBuf,
+    sync::{Arc, Once},
+};
 
 use nsh_core::shader::ShaderInput;
 use nsh_scene::{
@@ -29,17 +37,19 @@ use skia_safe::{
 };
 
 use crate::{
-    RenderError,
+    RenderError, bounds,
     canvas::{self, SvgImage},
     fonts::{FontRegistry, FontSet},
     gpu::{Gpu, NO_ADAPTER, Picture, picture_size},
     hash::Fnv,
+    images::{Asset, ImageStore, Key},
     text::{ParagraphSpec, SkiaTextLayout, align_fraction, paragraph_from_spec},
 };
 
 const PARAGRAPH_CACHE_LIMIT: usize = 1024;
-const IMAGE_CACHE_LIMIT: usize = 512;
-const MASK_CACHE_LIMIT: usize = 256;
+const FONT_CACHE_BYTES: usize = 64 << 20;
+const RESOURCE_CACHE_BYTES: usize = 256 << 20;
+static CACHE_LIMITS: Once = Once::new();
 
 /// Paints display lists with Skia's CPU raster backend.
 pub struct Painter {
@@ -49,10 +59,9 @@ pub struct Painter {
     surface: Option<Surface>,
     surface_size: (i32, i32),
     paragraphs: HashMap<u64, Paragraph>,
-    images: HashMap<Arc<str>, Image>,
     failed_images: HashMap<Arc<str>, String>,
-    masks: HashMap<u64, Image>,
-    svgs: HashMap<Arc<str>, Arc<SvgImage>>,
+    store: ImageStore,
+    bounded_layers: bool,
     pixel_ratio: f32,
     asset_root: Option<PathBuf>,
     asset_files: Arc<BTreeMap<String, PathBuf>>,
@@ -71,6 +80,7 @@ impl Default for Painter {
 impl Painter {
     /// A painter over the bundled Inter faces, with no registered fonts.
     pub fn new() -> Self {
+        raise_cache_limits();
         Self {
             plus_darker: plus_darker_blender(),
             fonts: FontSet::new(false),
@@ -78,10 +88,9 @@ impl Painter {
             surface: None,
             surface_size: (0, 0),
             paragraphs: HashMap::new(),
-            images: HashMap::new(),
             failed_images: HashMap::new(),
-            masks: HashMap::new(),
-            svgs: HashMap::new(),
+            store: ImageStore::default(),
+            bounded_layers: true,
             pixel_ratio: 1.0,
             asset_root: None,
             asset_files: Arc::default(),
@@ -121,6 +130,21 @@ impl Painter {
         self.gpu = Some(gpu);
     }
 
+    /// Shares `store`'s decoded images, SVGs and shadow masks: a key is decoded once for every painter holding the store.
+    /// Painters sharing a store must resolve each key to the same bytes, as one job's painters do.
+    pub fn set_image_store(&mut self, store: ImageStore) {
+        self.store = store;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bounded_layers(&mut self, enabled: bool) {
+        self.bounded_layers = enabled;
+    }
+
+    fn bounded(&self, canvas: &Canvas, filters: &[LayerFilter], content: &[DisplayItem]) -> Option<SkRect> {
+        if self.bounded_layers { bounds::layer(canvas, filters, content) } else { None }
+    }
+
     /// How many items this painter had to skip: undecodable images and degenerate gradients with no
     /// stops (a transparent fill is a no-op, not a skip).
     pub fn skipped(&self) -> usize {
@@ -136,13 +160,13 @@ impl Painter {
             // Pixel images have no file behind their key: their pixels are drawn as they are.
             if let DisplayItem::Image(image) = item
                 && image.pixels.is_none()
-                && let Err(error) = self.ensure_image(&image.key, image.data.as_deref())
+                && let Err(error) = self.image_asset(&image.key, image.data.as_deref())
             {
                 errors.push(error);
             }
             if let DisplayItem::Canvas(canvas_item) = item {
                 for image in canvas_item.drawing.images() {
-                    if let Err(error) = self.ensure_image(&image.uri, None) {
+                    if let Err(error) = self.image_asset(&image.uri, None) {
                         errors.push(error);
                     }
                 }
@@ -281,14 +305,15 @@ impl Painter {
                     if alpha >= 1.0 {
                         canvas.save();
                     } else {
-                        canvas.save_layer_alpha_f(None, alpha);
+                        canvas.save_layer_alpha_f(self.bounded(canvas, &[], rest), alpha);
                     }
                 }
                 DisplayItem::SaveLayerFilter { filters } => match filter_chain(filters, None) {
                     Some(filter) => {
                         let mut paint = SkPaint::default();
                         paint.set_image_filter(filter);
-                        canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+                        let bounds = self.bounded(canvas, filters, rest);
+                        save_layer(canvas, &paint, bounds);
                     }
                     None => {
                         canvas.save();
@@ -311,7 +336,11 @@ impl Painter {
                             paint.set_blend_mode(sk_blend(*blend));
                         }
                     }
-                    canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+                    let bounds = match blend {
+                        LayerBlend::Css(nsh_core::BlendMode::Normal) => self.bounded(canvas, &[], rest),
+                        _ => None,
+                    };
+                    save_layer(canvas, &paint, bounds);
                 }
                 DisplayItem::BackdropFilter { filters, alpha } => draw_backdrop(canvas, filters, *alpha),
                 DisplayItem::ClipPath { shape } => {
@@ -554,21 +583,17 @@ impl Painter {
                     return;
                 }
             },
-            None => {
-                if let Err(_error) = self.ensure_image(&item.key, item.data.as_deref()) {
-                    self.skipped += 1;
-                    return;
-                }
-                if let Some(svg) = self.svgs.get(item.key.as_ref()).cloned() {
+            None => match self.image_asset(&item.key, item.data.as_deref()) {
+                Ok(Asset::Svg(svg)) => {
                     self.draw_svg(canvas, item, &svg);
                     return;
                 }
-                let Some(image) = self.images.get(item.key.as_ref()).cloned() else {
+                Ok(Asset::Raster(image)) => image,
+                Err(_error) => {
                     self.skipped += 1;
                     return;
-                };
-                image
-            }
+                }
+            },
         };
         let natural = item.natural_size.unwrap_or(scene::Size::new(image.width() as f32, image.height() as f32));
         let target = fitted(item, natural);
@@ -634,23 +659,13 @@ impl Painter {
         }
         let layered = item.opacity < 1.0 || item.tint.is_some() || item.blur > 0.01;
         if layered {
-            canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+            save_layer(canvas, &paint, None);
         }
         canvas::replay(self, canvas, &svg.drawing, &[], root, base, self.pixel_ratio, false);
         if layered {
             canvas.restore();
         }
         canvas.restore();
-    }
-
-    /// The decoded raster under `key`, as [`Painter::ensure_image`] loaded it.
-    pub(crate) fn raster(&self, key: &str) -> Option<Image> {
-        self.images.get(key).cloned()
-    }
-
-    /// The SVG under `key`, as [`Painter::ensure_image`] parsed it.
-    pub(crate) fn svg(&self, key: &str) -> Option<Arc<SvgImage>> {
-        self.svgs.get(key).cloned()
     }
 
     /// Counts an item the painter could not draw.
@@ -705,62 +720,42 @@ impl Painter {
         })
     }
 
-    pub(crate) fn ensure_image(&mut self, key: &Arc<str>, data: Option<&[u8]>) -> Result<(), RenderError> {
-        if self.images.contains_key(key.as_ref()) || self.svgs.contains_key(key.as_ref()) {
-            return Ok(());
-        }
+    /// The decoded image or parsed SVG under `key`, from the store. A key that failed is remembered by this
+    /// painter and not decoded again.
+    pub(crate) fn image_asset(&mut self, key: &Arc<str>, data: Option<&[u8]>) -> Result<Asset, RenderError> {
         if let Some(message) = self.failed_images.get(key.as_ref()) {
             return Err(RenderError::image_decode(key, message.clone()));
         }
-        let bytes = match data {
-            Some(bytes) => bytes.to_vec(),
-            None => {
-                let path = match self.image_path(key) {
-                    Ok(path) => path,
-                    Err(message) => {
-                        self.failed_images.insert(key.clone(), message.clone());
-                        return Err(RenderError::image_decode(key, message));
-                    }
-                };
-                match std::fs::read(&path) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        let message = format!("cannot read {}: {error}", path.display());
-                        self.failed_images.insert(key.clone(), message.clone());
-                        return Err(RenderError::image_decode(key, message));
-                    }
-                }
-            }
-        };
-        if nsh_core::svg::sniff(&bytes) {
-            return match canvas::svg_image(&bytes) {
-                Ok(svg) => {
-                    if self.svgs.len() >= IMAGE_CACHE_LIMIT {
-                        self.svgs.clear();
-                    }
-                    self.svgs.insert(key.clone(), Arc::new(svg));
-                    Ok(())
-                }
-                Err(message) => {
-                    self.failed_images.insert(key.clone(), message.clone());
-                    Err(RenderError::image_decode(key, message))
-                }
-            };
-        }
-        match Image::from_encoded(Data::new_copy(&bytes)) {
-            Some(image) => {
-                if self.images.len() >= IMAGE_CACHE_LIMIT {
-                    self.images.clear();
-                }
-                self.images.insert(key.clone(), image);
-                Ok(())
-            }
-            None => {
-                let message = format!("{} bytes are not a decodable image", bytes.len());
+        match self.store.get_or_make(Key::Image(key.clone()), || self.load(key, data)) {
+            Ok(asset) => Ok(asset),
+            Err(message) => {
                 self.failed_images.insert(key.clone(), message.clone());
                 Err(RenderError::image_decode(key, message))
             }
         }
+    }
+
+    fn load(&self, key: &Arc<str>, data: Option<&[u8]>) -> Result<Asset, String> {
+        let bytes: Cow<'_, [u8]> = match data {
+            Some(bytes) => Cow::Borrowed(bytes),
+            None => {
+                let path = self.image_path(key)?;
+                let bytes = std::fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+                Cow::Owned(bytes)
+            }
+        };
+        if nsh_core::svg::sniff(&bytes) {
+            return canvas::svg_image(&bytes).map(|svg| Asset::Svg(Arc::new(svg)));
+        }
+        Image::from_encoded(Data::new_copy(&bytes))
+            .and_then(|image| {
+                image.make_raster_image(
+                    None::<&mut skia_safe::gpu::DirectContext>,
+                    skia_safe::image::CachingHint::Disallow,
+                )
+            })
+            .map(Asset::Raster)
+            .ok_or_else(|| format!("{} bytes are not a decodable image", bytes.len()))
     }
 
     fn draw_shadow(&mut self, canvas: &Canvas, shadow: &scene::Shadow) {
@@ -807,30 +802,47 @@ impl Painter {
         }
         hash.f32(sigma);
         let key = hash.finish();
-        if let Some(mask) = self.masks.get(&key) {
-            return Some(mask.clone());
+        match self.store.get_or_make(Key::Mask(key), || {
+            shadow_mask_image(width, height, radii, sigma, pad)
+                .map(Asset::Raster)
+                .ok_or_else(|| "a shadow mask has no surface".to_string())
+        }) {
+            Ok(Asset::Raster(image)) => Some(image),
+            Ok(Asset::Svg(_)) | Err(_) => None,
         }
-        let pad_px = pad as i32;
-        let mut surface = raster_n32_premul((width + pad_px * 2, height + pad_px * 2))?;
-        {
-            let canvas = surface.canvas();
-            canvas.clear(Color::TRANSPARENT);
-            let mut paint = SkPaint::default();
-            paint.set_anti_alias(true);
-            paint.set_color(Color::WHITE);
-            if sigma > 0.01 {
-                paint.set_mask_filter(MaskFilter::blur(skia_safe::BlurStyle::Normal, sigma, None));
-            }
-            let rect = SkRect::new(pad, pad, pad + width as f32, pad + height as f32);
-            canvas.draw_rrect(rrect(rect, radii), &paint);
-        }
-        let image = surface.image_snapshot();
-        if self.masks.len() >= MASK_CACHE_LIMIT {
-            self.masks.clear();
-        }
-        self.masks.insert(key, image.clone());
-        Some(image)
     }
+}
+
+fn shadow_mask_image(width: i32, height: i32, radii: scene::Radii, sigma: f32, pad: f32) -> Option<Image> {
+    let pad_px = pad as i32;
+    let mut surface = raster_n32_premul((width + pad_px * 2, height + pad_px * 2))?;
+    {
+        let canvas = surface.canvas();
+        canvas.clear(Color::TRANSPARENT);
+        let mut paint = SkPaint::default();
+        paint.set_anti_alias(true);
+        paint.set_color(Color::WHITE);
+        if sigma > 0.01 {
+            paint.set_mask_filter(MaskFilter::blur(skia_safe::BlurStyle::Normal, sigma, None));
+        }
+        let rect = SkRect::new(pad, pad, pad + width as f32, pad + height as f32);
+        canvas.draw_rrect(rrect(rect, radii), &paint);
+    }
+    Some(surface.image_snapshot())
+}
+
+fn save_layer(canvas: &Canvas, paint: &SkPaint, bounds: Option<SkRect>) {
+    match bounds {
+        Some(bounds) => canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(paint)),
+        None => canvas.save_layer(&SaveLayerRec::default().paint(paint)),
+    };
+}
+
+fn raise_cache_limits() {
+    CACHE_LIMITS.call_once(|| {
+        skia_safe::graphics::set_font_cache_limit(FONT_CACHE_BYTES);
+        skia_safe::graphics::set_resource_cache_total_bytes_limit(RESOURCE_CACHE_BYTES);
+    });
 }
 
 /// An image over `pixels`, copied into Skia. A frame's pixels are new every frame, so the copy is not cached;

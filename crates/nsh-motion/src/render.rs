@@ -24,7 +24,7 @@ use nsh_media::{
     AudioInput, Backend, Codec, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame, FrameSender, FrameSize,
     Hardware, ImageSequence, OrderedWriter, PixelFormat, WRITER_STOPPED, flatten_over_black, write_jpeg,
 };
-use nsh_render::{FontRegistry, Painter, SkiaTextEngine};
+use nsh_render::{FontRegistry, ImageStore, Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
 use serde_json::Value;
 
@@ -892,6 +892,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     // One GPU per job: its device opens with the first shader frame, and no other job shares it.
     let gpu = nsh_render::Gpu::lazy();
     let views = nsh_render::ViewsDevice::lazy();
+    let images = ImageStore::default();
     // The `<Video>` pictures are decoded on the engine thread, in frame order. Their clips are probed here, once,
     // for the sound too; the cancel clock kills their decoders with the encoder.
     let decoders_killer = DecoderKill::default();
@@ -909,6 +910,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             gpu: Some(gpu.clone()),
             views: Some(views.clone()),
             warnings: true,
+            images: images.clone(),
         },
         move || cancel.is_cancelled(),
     )?;
@@ -1008,11 +1010,14 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
         let painter_assets = assets.clone();
         let painter_fonts = fonts.clone();
         let painter_gpu = gpu.clone();
+        let painter_images = images.clone();
         let failures = failures.clone();
         let handle = thread::Builder::new()
             .name(format!("nsh-motion-paint-{index}"))
             .spawn(move || {
-                if let Err(error) = paint(sink, work, events, painter_assets, painter_fonts, painter_gpu) {
+                if let Err(error) =
+                    paint(sink, work, events, painter_assets, painter_fonts, painter_gpu, painter_images)
+                {
                     record_failure(&failures, error);
                 }
             })
@@ -1138,12 +1143,14 @@ fn paint(
     assets: AssetResolver,
     fonts: Arc<FontRegistry>,
     gpu: Arc<nsh_render::Gpu>,
+    images: ImageStore,
 ) -> Result<(), Error> {
     let mut painter = Painter::new();
     configure(&mut painter, &assets);
     let mut blur = BlurBuffers::default();
     painter.set_font_registry(fonts);
     painter.set_gpu(gpu);
+    painter.set_image_store(images);
     loop {
         let task = {
             let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1289,6 +1296,7 @@ pub(crate) struct StepSetup<'a> {
     pub(crate) views: Option<Arc<nsh_render::ViewsDevice>>,
     /// Whether text layout reports its warnings.
     pub(crate) warnings: bool,
+    pub(crate) images: ImageStore,
 }
 
 /// One composition's engine, stepped frame by frame with its scene, image preloader, video pictures and shaders. A
@@ -1350,6 +1358,7 @@ impl Stepper {
         scene.set_background(meta.background);
         let mut preloader = Painter::new();
         configure(&mut preloader, &assets);
+        preloader.set_image_store(setup.images.clone());
         let videos = VideoFrames::new(assets.clone(), setup.decoders);
         Ok(Self {
             driver,
@@ -1458,11 +1467,17 @@ pub(crate) struct FramePainter {
 }
 
 impl FramePainter {
-    pub(crate) fn new(assets: &AssetResolver, fonts: Arc<FontRegistry>, gpu: Arc<nsh_render::Gpu>) -> Self {
+    pub(crate) fn new(
+        assets: &AssetResolver,
+        fonts: Arc<FontRegistry>,
+        gpu: Arc<nsh_render::Gpu>,
+        images: ImageStore,
+    ) -> Self {
         let mut painter = Painter::new();
         configure(&mut painter, assets);
         painter.set_font_registry(fonts);
         painter.set_gpu(gpu);
+        painter.set_image_store(images);
         Self { painter, blur: BlurBuffers::default() }
     }
 
@@ -1688,6 +1703,7 @@ fn collect_audio(
             gpu: None,
             views: None,
             warnings: false,
+            images: ImageStore::default(),
         },
         move || check.is_cancelled(),
     )?;
@@ -2101,6 +2117,7 @@ mod tests {
             assets_at(&PathBuf::new()),
             fonts,
             nsh_render::Gpu::lazy(),
+            ImageStore::default(),
         );
         assert!(result.is_ok(), "the pump records the encoder failure: {result:?}");
     }
