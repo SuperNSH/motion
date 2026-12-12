@@ -1,9 +1,11 @@
+#[cfg(target_os = "macos")]
+use std::sync::OnceLock;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
