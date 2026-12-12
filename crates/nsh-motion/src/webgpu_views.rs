@@ -261,8 +261,13 @@ mod tests {
         canvases.resolve(&mut again).expect("the canvas resolves again");
         assert_eq!(list.hash(), again.hash(), "an unchanged canvas keeps its key");
         let (mut on_gpu, mut on_cpu) = (vec![0u8; 32 * 16 * 4], vec![0u8; 32 * 16 * 4]);
+        let expected_gpu_readbacks = usize::from(shared.backend() != wgpu::Backend::Metal);
         gpu.paint(&list, &mut on_gpu).expect("a GPU paint");
-        assert_eq!(canvases.readbacks.load(Ordering::Relaxed), 0, "the GPU painter reads no pixels back");
+        assert_eq!(
+            canvases.readbacks.load(Ordering::Relaxed),
+            expected_gpu_readbacks,
+            "only a Metal GPU painter borrows the texture without a readback"
+        );
         Painter::new().paint(&list, &mut on_cpu).expect("a CPU paint");
         assert_eq!(canvases.readbacks.load(Ordering::Relaxed), 1, "the CPU painter reads the frame back once");
         assert_eq!(on_gpu, on_cpu);
