@@ -22,7 +22,6 @@ const MAX_DESCRIPTIONS: usize = 128;
 const MAX_DESCRIPTION_BYTES: usize = 64 << 20;
 const MAX_SCENE_BYTES: usize = 8 << 20;
 const MAX_RENDERED: usize = 8;
-const MAX_OUTLINES: usize = 256;
 const MAX_MESHES: usize = 256;
 const FIRST_PRUNE: usize = 16;
 
@@ -154,7 +153,7 @@ struct State {
     descriptions: Lru<Arc<str>>,
     description_bytes: usize,
     rendered: Lru<Arc<Pixels>>,
-    outlines: Lru<Outline>,
+    outlines: FxHashMap<String, Outline>,
     meshes: MeshCache,
     models: HashMap<String, Arc<Vec<ModelPart>>>,
     textures: HashMap<String, Arc<Texture>>,
@@ -166,7 +165,7 @@ impl Default for State {
             descriptions: Lru::default(),
             description_bytes: 0,
             rendered: Lru::default(),
-            outlines: Lru::default(),
+            outlines: FxHashMap::default(),
             meshes: MeshCache::new(MAX_MESHES),
             models: HashMap::new(),
             textures: HashMap::new(),
@@ -198,15 +197,8 @@ impl ThreeScenes {
 
     pub(crate) fn store_outline(&self, contours: Vec<Vec<Vec2>>) -> String {
         let id = blake3::Hash::from_bytes(nsh_motion_3d::contours_key(&contours)).to_hex().to_string();
-        let mut state = self.lock();
-        if state.outlines.contains_key(&id) {
-            state.outlines.touch(&id);
-        } else {
-            state.outlines.insert(id.clone(), contours.into());
-            while state.outlines.len() > MAX_OUTLINES {
-                state.outlines.pop_oldest();
-            }
-        }
+        // why: JS keeps a mounted Text3D's handle, so an outline stays until the ThreeScenes of its render drops.
+        self.lock().outlines.entry(id.clone()).or_insert_with(|| contours.into());
         id
     }
 
@@ -334,7 +326,7 @@ struct Loader<'a> {
     assets: &'a AssetResolver,
     models: &'a mut HashMap<String, Arc<Vec<ModelPart>>>,
     textures: &'a mut HashMap<String, Arc<Texture>>,
-    outlines: Option<&'a mut Lru<Outline>>,
+    outlines: Option<&'a mut FxHashMap<String, Outline>>,
     meshes: Option<&'a mut MeshCache>,
 }
 
@@ -536,6 +528,31 @@ mod tests {
             on_gpu.iter().zip(&on_cpu).map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2)).sum::<f64>();
         let db = 10.0 * (255.0f64 * 255.0 / (squared / on_gpu.len() as f64).max(1e-12)).log10();
         assert!(db >= 35.0, "the GPU picture matches the CPU picture: {db:.2} dB");
+    }
+
+    #[test]
+    fn the_first_of_many_outlines_still_resolves_while_its_scenes_are_alive() {
+        use glam::Vec2;
+        use nsh_motion_3d::Assets;
+
+        let (_dir, scenes) = scenes();
+        let outline = |n: usize| vec![vec![Vec2::new(0.0, 0.0), Vec2::new(n as f32 + 1.0, 0.0), Vec2::new(0.0, 1.0)]];
+        let first = scenes.store_outline(outline(0));
+        assert_eq!(scenes.store_outline(outline(0)), first, "equal contours share a handle");
+        for n in 1..=300 {
+            scenes.store_outline(outline(n));
+        }
+        let mut guard = scenes.lock();
+        let state = &mut *guard;
+        let mut loader = super::Loader {
+            assets: &scenes.assets,
+            models: &mut state.models,
+            textures: &mut state.textures,
+            outlines: Some(&mut state.outlines),
+            meshes: None,
+        };
+        let held = loader.outline(&first).expect("handle 0 resolves after 300 more outlines");
+        assert_eq!(held[0][1], Vec2::new(1.0, 0.0));
     }
 
     #[test]
