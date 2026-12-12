@@ -8,7 +8,8 @@ Skia; `nsh-media` encodes the frames with ffmpeg, or with the platform's own enc
 (AVFoundation on macOS, Media Foundation on Windows, GStreamer on Linux).
 
 - The main branch is `master`.
-- Never change `longbridge/nsh`. NSH crates come from crates.io at 0.9.0; there are no upstream patches.
+- Never change `longbridge/nsh`. NSH crates come from `longbridge/nsh` at commit `797cd0d73` by git until a crates.io release
+  has wgpu 30 ([docs/plans/upstream-switches.md](docs/plans/upstream-switches.md)); there are no upstream patches.
 - Local builds, tests and ffmpeg runs are allowed on a developer's machine because the output has to be
   verified locally. Do not run Docker, emulators or simulators.
 - Determinism is a contract: the same input must produce bit-identical frames for any worker count. A change
@@ -28,8 +29,10 @@ Skia; `nsh-media` encodes the frames with ffmpeg, or with the platform's own enc
   adds `ganesh` and `metal` on macOS, and `ganesh` and `vulkan` on Linux and Windows. It stays vendored until
   the upstream fixes it carries are released ([docs/plans/upstream-switches.md](docs/plans/upstream-switches.md)).
   The Windows leg has not had a green run yet.
-- NSH crates are pinned exactly (`=0.9.0`) in the root `[workspace.dependencies]`. `.github/workflows/nsh-main.yml`
-  patches them to a checkout of `longbridge/nsh` main nightly; it is not a required check.
+- NSH crates are pinned to `longbridge/nsh` rev `797cd0d73` in the root `[workspace.dependencies]`, and
+  `[patch.crates-io]` sends `nsh-webgpu`'s `nsh-core` to the same commit: `cargo tree -i nsh-core` shows one copy and
+  `cargo tree -i wgpu@29` finds nothing. `.github/workflows/nsh-main.yml` patches them to a checkout of
+  `longbridge/nsh` main nightly; it is not a required check.
 - `ffmpeg` and `ffprobe` are runtime dependencies of `nsh-media`, never linked. Override the binaries with
   the `FFMPEG` and `FFPROBE` environment variables.
 - Gates: `just check`, `just test`.

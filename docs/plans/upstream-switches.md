@@ -22,20 +22,30 @@ When a skia-safe release contains both:
 3. Run `just check`, `just test` and `cargo clippy -p nsh-render --all-targets --target x86_64-unknown-linux-gnu`, which
    checks the Vulkan code from a Mac.
 
-## nsh-gpu on wgpu 30
+## NSH from a git commit
 
-Today `nsh-gpu = "=0.9.0"` depends on wgpu 29, while the rest of the workspace is on wgpu 30. GPU views
-(`crates/nsh-render/src/gpu_view.rs`) draw on their own wgpu 29 device (`ViewsDevice`), and a shown frame is read
-back to CPU pixels before the painter draws it. The binary links both wgpu versions.
+Today the NSH crates (`nsh-base`, `nsh-bundler`, `nsh-core`, `nsh-engine`, `nsh-gpu`, `nsh-js`) come from
+`longbridge/nsh` at commit `797cd0d73` by git (`Cargo.toml`), not from crates.io. That commit has
+[longbridge/nsh#5775](https://github.com/longbridge/nsh/pull/5775) (wgpu and naga 30) and
+[longbridge/nsh#5772](https://github.com/longbridge/nsh/pull/5772) (Linux `requestAnimationFrame` on map and unmap). The
+crates still say version 0.9.0, the same as the crates.io release, which is on wgpu 29.
 
-We wait for [longbridge/nsh#5775](https://github.com/longbridge/nsh/pull/5775) to ship in an nsh-gpu release. Then:
+The pin carries two workarounds:
 
-1. Move the NSH pins to that release together, and update the version named in `AGENTS.md`.
-2. Open GPU views on `SharedGpuContext`, delete `ViewsDevice` and its readback, and let the GPU painter borrow the
-   views' textures the way it borrows Scene3D textures.
-3. Confirm `cargo tree -i wgpu@29` finds nothing.
+- `nsh-webgpu` asks crates.io for `nsh-core` 0.9.0. The root `[patch.crates-io]` sends `nsh-core` and `nsh-macros` to the
+  same commit, so `Cargo.lock` holds one copy of each NSH crate.
+- An app's Rust crates ask crates.io for NSH crates too. The runner nsh-motion generates for them
+  (`crates/nsh-motion/src/runner.rs`) patches crates.io's NSH crates to every git pin of the checkout's `Cargo.toml`.
 
-## Merged upstream
+With wgpu 30 in nsh-gpu, GPU views draw on `SharedGpuContext`, the device Skia Ganesh, shaders, Scene3D and WebGPU
+canvases use. The GPU painter borrows a view's texture, and only a CPU painter reads a frame back. The wgpu 29 device
+(`ViewsDevice`) and its readback on every shown frame are gone.
 
-- [longbridge/nsh#5772](https://github.com/longbridge/nsh/pull/5772) (Linux `requestAnimationFrame` on map and unmap) is
-  merged. No change in this repo depends on it.
+When an NSH release on crates.io has #5775:
+
+1. Pin the NSH crates to that version exactly (`=x.y.z`) in `[workspace.dependencies]`, and update the version named in
+   `AGENTS.md` and `README.md`.
+2. Drop `[patch.crates-io]` if `nsh-webgpu`'s requirement accepts the release; the runner then patches nothing.
+3. Restore the crates.io form of the patch step in `.github/workflows/nsh-main.yml` (`[patch.crates-io]` to the checkout's
+   paths, with the pins rewritten to the checkout's version).
+4. Confirm `cargo tree -i nsh-core` shows one copy and `cargo tree -i wgpu@29` finds nothing.
