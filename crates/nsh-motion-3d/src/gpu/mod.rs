@@ -117,6 +117,7 @@ pub struct GpuRenderer {
     white: wgpu::TextureView,
     unshadowed: wgpu::TextureView,
     cache: Mutex<Cache>,
+    encoding: Mutex<()>,
     lanes: Mutex<VecDeque<Lane>>,
     outputs: Mutex<Vec<wgpu::Texture>>,
 }
@@ -353,6 +354,7 @@ impl GpuRenderer {
             white: white.create_view(&Default::default()),
             unshadowed: depth_target(device, "nsh-motion-3d unshadowed", 1, 1, 1, true),
             cache: Mutex::new(Cache::default()),
+            encoding: Mutex::new(()),
             lanes: Mutex::new(VecDeque::new()),
             outputs: Mutex::new(Vec::new()),
         }
@@ -377,6 +379,8 @@ impl GpuRenderer {
                 scene.antialias
             )));
         }
+        // why: two encodes at once gave one scene a 1-LSB different pixel at startup (bench three3d at --concurrency 4).
+        let _encoding = self.encoding.lock().unwrap_or_else(PoisonError::into_inner);
         self.cache().prune();
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or_default();
         let encoded = self.encode_with(scene, (width, height), samples, factor, &mut lane);
@@ -412,7 +416,6 @@ impl GpuRenderer {
         })
     }
 
-    // why: encodes run on several painters at once; the cache is locked only for lookups so sorting and encoding overlap.
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
