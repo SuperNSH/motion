@@ -277,10 +277,9 @@ impl Painter {
             return Ok(());
         };
         let (width, height) = frame_bytes(first, out)?;
-        let read = self.accumulate_parts(parts, total, (width, height)).map(|()| {
-            let _queue = shared.lock_queue();
-            self.lane_mut().read_accumulator(out, alpha)
-        });
+        let _queue = shared.lock_queue();
+        let read =
+            self.accumulate_parts(parts, total, (width, height)).map(|()| self.lane_mut().read_accumulator(out, alpha));
         self.end_lane_frame();
         if !read? {
             return Err(RenderError::Readback { width: width as u32, height: height as u32 });
@@ -304,8 +303,8 @@ impl Painter {
         let width = first.size().width.round().max(1.0) as i32;
         let height = first.size().height.round().max(1.0) as i32;
         let failed = RenderError::Readback { width: width as u32, height: height as u32 };
+        let _queue = shared.lock_queue();
         let finished = self.accumulate_parts(parts, total, (width, height)).and_then(|()| {
-            let _queue = shared.lock_queue();
             let lane = self.lane_mut();
             let (mut target, _texture) = lane
                 .io_surface_target(io_surface, (width, height), Some(skia_safe::ColorSpace::new_srgb()))
@@ -325,13 +324,8 @@ impl Painter {
         total: u32,
         size: (i32, i32),
     ) -> Result<(), RenderError> {
-        let shared = self.lane_mut().shared();
-        let queue = shared.lock_queue();
         self.lane_mut().clear_accumulator(size)?;
-        drop(queue);
         for (list, weight) in parts {
-            // why: Ganesh may submit mid-draw when its resource cache asks for a flush, so each subframe holds the queue.
-            let _queue = shared.lock_queue();
             let mut surface = self.draw_list(list, false)?;
             let added = self.lane_mut().accumulate(&mut surface, *weight as f32 / total.max(1) as f32);
             self.surface = Some(surface);
