@@ -185,7 +185,10 @@ fn a_rust_app_builds_its_runner_and_the_command_runs_in_it() {
     );
     assert!(manifest.contains("nsh-motion = { path = \""), "{manifest}");
     assert!(manifest.contains("features = [\"declarations\"] }"), "{manifest}");
-    assert!(!manifest.contains("nsh-core"), "{manifest}");
+    let parsed: toml::Table = toml::from_str(&manifest).expect("the manifest parses");
+    assert!(!parsed["dependencies"].as_table().unwrap().contains_key("nsh-core"), "{manifest}");
+    let patched = parsed["patch"]["crates-io"]["nsh-core"].as_table().expect("nsh-core is patched");
+    assert_eq!(patched["git"].as_str(), Some("https://github.com/longbridge/nsh"), "{manifest}");
     let main = std::fs::read_to_string(runner.join("src").join("main.rs")).unwrap();
     assert!(main.contains(".with_ui_set(app_native_crate::__nsh_native_module())"), "{main}");
 
