@@ -147,18 +147,29 @@ pub(crate) fn convert(
     buffers.readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
         let _ = sender.send(result);
     });
-    device
+    let read = device
         .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
-        .map_err(|error| format!("waiting for the YUV frame: {error}"))?;
-    receiver
-        .recv()
-        .map_err(|_| "the YUV frame was never mapped".to_owned())?
-        .map_err(|error| format!("mapping the YUV frame: {error}"))?;
-    {
-        let data =
-            buffers.readback.slice(..).get_mapped_range().map_err(|error| format!("reading the YUV frame: {error}"))?;
-        out.copy_from_slice(&data);
+        .map_err(|error| format!("waiting for the YUV frame: {error}"))
+        .and_then(|_| {
+            receiver
+                .recv()
+                .map_err(|_| "the YUV frame was never mapped".to_owned())?
+                .map_err(|error| format!("mapping the YUV frame: {error}"))
+        })
+        .and_then(|()| {
+            let data = buffers
+                .readback
+                .slice(..)
+                .get_mapped_range()
+                .map_err(|error| format!("reading the YUV frame: {error}"))?;
+            out.copy_from_slice(&data);
+            Ok(())
+        });
+    // why: a failed read can leave the readback mapped, and the next frame's copy into a mapped buffer is invalid.
+    if read.is_err() {
+        *held = None;
+    } else {
+        buffers.readback.unmap();
     }
-    buffers.readback.unmap();
-    Ok(())
+    read
 }
