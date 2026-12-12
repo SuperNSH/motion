@@ -18,9 +18,16 @@ pub(crate) struct GpuLane {
     pub(crate) frame: u64,
     accumulator: Option<(Surface, (i32, i32))>,
     pub(crate) held: Vec<wgpu::Texture>,
-    borrowed: Vec<BackendTexture>,
+    borrowed: Vec<Borrowed>,
     pool: Vec<wgpu::Texture>,
     pooled: Vec<wgpu::Texture>,
+}
+
+// why: one BackendTexture per image keeps Skia's layout tracking in one MutableTextureState and restores it once.
+struct Borrowed {
+    texture: wgpu::Texture,
+    backend: BackendTexture,
+    images: [Option<Image>; 2],
 }
 
 struct Texture {
@@ -184,18 +191,29 @@ impl GpuLane {
     }
 
     pub(crate) fn texture_image(&mut self, texture: &wgpu::Texture, premultiplied: bool) -> Option<Image> {
-        let backend = backend_texture(self.shared, texture)?;
+        let index = match self.borrowed.iter().position(|borrowed| borrowed.texture == *texture) {
+            Some(index) => index,
+            None => {
+                let backend = backend_texture(self.shared, texture)?;
+                self.held.push(texture.clone());
+                self.borrowed.push(Borrowed { texture: texture.clone(), backend, images: [None, None] });
+                self.borrowed.len() - 1
+            }
+        };
+        let borrowed = &mut self.borrowed[index];
+        if let Some(image) = &borrowed.images[usize::from(premultiplied)] {
+            return Some(image.clone());
+        }
         let alpha = if premultiplied { AlphaType::Premul } else { AlphaType::Unpremul };
         let image = gpu::images::borrow_texture_from(
             &mut self.context,
-            &backend,
+            &borrowed.backend,
             SurfaceOrigin::TopLeft,
             ColorType::RGBA8888,
             alpha,
             None,
         )?;
-        self.held.push(texture.clone());
-        self.borrowed.push(backend);
+        borrowed.images[usize::from(premultiplied)] = Some(image.clone());
         Some(image)
     }
 
@@ -218,8 +236,8 @@ impl GpuLane {
         };
         let _queue = self.shared.lock_queue();
         let _ = self.context.flush_and_submit();
-        for backend in &borrowed {
-            self.context.set_backend_texture_state(backend, &state);
+        for borrowed in &borrowed {
+            self.context.set_backend_texture_state(&borrowed.backend, &state);
         }
         self.context.submit(None);
     }
@@ -375,4 +393,26 @@ fn backend_texture(_shared: &SharedGpuContext, _texture: &wgpu::Texture) -> Opti
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::MutableTextureState> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GpuLane;
+
+    #[test]
+    fn a_texture_borrowed_twice_in_a_frame_is_wrapped_once() {
+        let Ok(mut lane) = GpuLane::open() else {
+            return;
+        };
+        let texture = lane.shared_texture((8, 8));
+        let first = lane.texture_image(&texture, true).expect("a borrowed image");
+        let again = lane.texture_image(&texture, true).expect("the image again");
+        let unpremultiplied = lane.texture_image(&texture, false).expect("an unpremultiplied image");
+        assert_eq!(first.unique_id(), again.unique_id(), "a repeat borrow reuses the image");
+        assert_ne!(first.unique_id(), unpremultiplied.unique_id());
+        assert_eq!(lane.borrowed.len(), 1, "one backend texture, and one restore, per image");
+        assert_eq!(lane.held.len(), 1);
+        lane.release_held();
+        assert!(lane.borrowed.is_empty());
+    }
 }

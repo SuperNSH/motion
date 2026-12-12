@@ -122,7 +122,7 @@ impl WebGpuCanvases {
         let rgba = PixelBytes::lazy(move || {
             readbacks.fetch_add(1, Ordering::Relaxed);
             let device = device.ok_or("the WebGPU canvas's device is gone")?;
-            read_back(&device.device, &device.queue, &source)
+            read_back(&device.device, |commands| device.queue.submit([commands]), &source)
         });
         let pixels = Arc::new(Pixels { width, height, rgba, premultiplied: true });
         let mut presented = PRESENTED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -135,7 +135,11 @@ impl WebGpuCanvases {
     }
 }
 
-fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<Vec<u8>, String> {
+fn read_back(
+    device: &wgpu::Device,
+    submit: impl FnOnce(wgpu::CommandBuffer) -> wgpu::SubmissionIndex,
+    texture: &wgpu::Texture,
+) -> Result<Vec<u8>, String> {
     let format = texture.format();
     let swap = match format {
         wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => false,
@@ -164,7 +168,7 @@ fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture
         },
         texture.size(),
     );
-    let submission = queue.submit([encoder.finish()]);
+    let submission = submit(encoder.finish());
     let (sender, receiver) = mpsc::channel();
     buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
         let _ = sender.send(result);
@@ -336,14 +340,22 @@ mod tests {
             })],
             ..Default::default()
         });
-        shared.queue().submit([encoder.finish()]);
+        {
+            let _queue = shared.lock_queue();
+            shared.queue().submit([encoder.finish()]);
+        }
         let held = |device: &wgpu::Device| {
             let staging = super::STAGING.lock().expect("the staging buffers");
             staging.iter().filter(|(held, buffer)| held == device && buffer.size() == 64 * 4 * 3).count()
         };
-        let first = super::read_back(shared.device(), shared.queue(), &texture).expect("a readback");
+        // why: three's tests submit to the same VkQueue from other threads; the lock is let go before the poll.
+        let submit = |commands| {
+            let _queue = shared.lock_queue();
+            shared.queue().submit([commands])
+        };
+        let first = super::read_back(shared.device(), submit, &texture).expect("a readback");
         assert_eq!(held(shared.device()), 1, "the staging buffer is kept");
-        let second = super::read_back(shared.device(), shared.queue(), &texture).expect("a second readback");
+        let second = super::read_back(shared.device(), submit, &texture).expect("a second readback");
         assert_eq!(held(shared.device()), 1, "the second readback takes the kept buffer");
         assert_eq!(first.len(), 64 * 3 * 4);
         assert!(first.as_chunks::<4>().0.iter().all(|pixel| *pixel == [0, 255, 0, 255]));
