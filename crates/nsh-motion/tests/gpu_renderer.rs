@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use nsh_motion::{FramesJob, MotionBlur, RenderJob, Renderer, render, render_frames};
+#[cfg(target_os = "macos")]
+use nsh_motion::MotionBlur;
+use nsh_motion::{FramesJob, RenderJob, Renderer, render, render_frames};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render").join(name)
