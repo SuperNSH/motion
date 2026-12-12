@@ -49,4 +49,4 @@ pub use time::{Fps, FrameSize};
 #[cfg(target_os = "windows")]
 pub use windows::WindowsEncoder;
 pub use writer::{FrameSender, OrderedWriter, WRITER_STOPPED};
-pub use yuv::{nv12_from_premultiplied, nv12_from_straight};
+pub use yuv::{nv12_from_premultiplied, nv12_from_straight, yuv420p_from_premultiplied, yuv420p_from_straight};

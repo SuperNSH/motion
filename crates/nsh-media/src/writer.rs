@@ -96,6 +96,11 @@ fn write_in_order(mut encoder: Encoder, rx: Receiver<(u64, Frame)>) -> Result<En
         if index < next {
             return Err(MediaError::Writer(format!("frame index {index} was sent twice")));
         }
+        if index == next && pending.is_empty() {
+            encoder.write_frame(&frame)?;
+            next += 1;
+            continue;
+        }
         if pending.insert(index, frame).is_some() {
             return Err(MediaError::Writer(format!("frame index {index} was sent twice")));
         }

@@ -18,10 +18,11 @@ use nsh_media::{
     AudioInput, Backend, BufferPool, Codec, Container, DecoderKill, Encoder, EncoderCancel, EncoderConfig, Fps, Frame,
     FrameLayout, FrameSender, FrameSize, Hardware, ImageSequence, OrderedWriter, PixelFormat, Preset, Tune,
     WRITER_STOPPED, encode_webp, ffmpeg_installed, flatten_over_black, join_segments, nv12_from_premultiplied,
-    nv12_from_straight, write_jpeg,
+    nv12_from_straight, write_jpeg, yuv420p_from_premultiplied, yuv420p_from_straight,
 };
 use nsh_render::{FontRegistry, ImageStore, Painter, SkiaTextEngine};
 use nsh_scene::{DisplayItem, DisplayList, Scene};
+use rustc_hash::FxHashSet;
 use serde_json::{Value, json};
 
 use crate::{
@@ -1180,7 +1181,10 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 if (*backend == Backend::Ffmpeg || *backend == Backend::Auto && ffmpeg_installed())
                     && encoding.pixel_format.is_none_or(|format| format == PixelFormat::Yuv420p)
         );
-    let layout = if planar_wanted { FrameLayout::Nv12 } else { FrameLayout::Rgba };
+    let layout = match &config.mode {
+        Mode::Video { codec, hardware, .. } if planar_wanted => yuv_layout(*codec, *hardware),
+        _ => FrameLayout::Rgba,
+    };
     let failures: FailureSlot = Arc::default();
     let mut partial: Option<PartialVideo> = None;
     let mut segment_dir: Option<PartialVideo> = None;
@@ -1565,6 +1569,7 @@ impl FrameOutput {
 
 struct FrameCache {
     frames: VecDeque<([u8; 32], Frame)>,
+    seen: FxHashSet<[u8; 32]>,
     bytes: usize,
     max_frames: usize,
     max_bytes: usize,
@@ -1581,7 +1586,13 @@ impl Default for FrameCache {
 
 impl FrameCache {
     fn with_limits(max_frames: usize, max_bytes: usize) -> Self {
-        Self { frames: VecDeque::new(), bytes: 0, max_frames, max_bytes }
+        Self { frames: VecDeque::new(), seen: FxHashSet::default(), bytes: 0, max_frames, max_bytes }
+    }
+
+    fn remember(&mut self, key: [u8; 32], frame: Frame) {
+        if !self.seen.insert(key) {
+            self.insert(key, frame);
+        }
     }
 
     fn get(&mut self, key: &[u8; 32]) -> Option<Frame> {
@@ -1632,7 +1643,7 @@ fn cached_frame(
     if let Some(profiler) = &output.profiler {
         profiler.add_paint(started.elapsed());
     }
-    lock_cache(cache).insert(key, frame.clone());
+    lock_cache(cache).remember(key, frame.clone());
     Ok(frame)
 }
 
@@ -1679,12 +1690,14 @@ fn paint_list(
             painter.paint(list, &mut buffer)?;
             Ok(Frame::pooled(size, FrameLayout::Rgba, buffer, &output.pool)?)
         }
-        FrameLayout::Nv12 => {
+        layout => {
             scratch.resize(size.rgba_len(), 0);
             painter.paint_premultiplied(list, scratch)?;
             let mut buffer = output.pool.take(size.pixel_count() * 3 / 2);
-            nv12_from_premultiplied(scratch.as_slice(), width as usize, height as usize, &mut buffer)?;
-            Ok(Frame::pooled(size, FrameLayout::Nv12, buffer, &output.pool)?)
+            let convert =
+                if layout == FrameLayout::Nv12 { nv12_from_premultiplied } else { yuv420p_from_premultiplied };
+            convert(scratch.as_slice(), width as usize, height as usize, &mut buffer)?;
+            Ok(Frame::pooled(size, layout, buffer, &output.pool)?)
         }
     }
 }
@@ -1994,6 +2007,13 @@ fn segment_frame_counts(segments: Segments, total: u32, fps: f64) -> Result<Vec<
     Ok(counts)
 }
 
+fn yuv_layout(codec: Codec, hardware: Hardware) -> FrameLayout {
+    match nsh_media::resolve_hardware(codec, hardware) {
+        Ok(Hardware::Software) => FrameLayout::Yuv420p,
+        _ => FrameLayout::Nv12,
+    }
+}
+
 fn check_segmenting(codec: Codec, backend: Backend, hardware: Hardware) -> Result<(), Error> {
     if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Av1) {
         return Err(Error::invalid(format!("--segments writes H.264, HEVC, VP9 or AV1, not {codec}")));
@@ -2033,13 +2053,15 @@ fn blend(
     let height = first.size().height.round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
     let len = size.rgba_len();
-    if painter.is_gpu() && output.layout == FrameLayout::Nv12 {
+    if painter.is_gpu() && output.layout.is_4_2_0() {
         let mut premultiplied = output.pool.take(len);
         painter.paint_blended_premultiplied(parts, total, &mut premultiplied)?;
         let mut buffer = output.pool.take(size.pixel_count() * 3 / 2);
-        nv12_from_premultiplied(&premultiplied, width as usize, height as usize, &mut buffer)?;
+        let convert =
+            if output.layout == FrameLayout::Nv12 { nv12_from_premultiplied } else { yuv420p_from_premultiplied };
+        convert(&premultiplied, width as usize, height as usize, &mut buffer)?;
         output.pool.give(premultiplied);
-        return Ok(Frame::pooled(size, FrameLayout::Nv12, buffer, &output.pool)?);
+        return Ok(Frame::pooled(size, output.layout, buffer, &output.pool)?);
     }
     let mut straight = output.pool.take(len);
     if painter.is_gpu() {
@@ -2057,10 +2079,11 @@ fn blend(
     let straight = Frame::pooled(size, FrameLayout::Rgba, straight, &output.pool)?;
     match output.layout {
         FrameLayout::Rgba => Ok(straight),
-        FrameLayout::Nv12 => {
+        layout => {
             let mut buffer = output.pool.take(size.pixel_count() * 3 / 2);
-            nv12_from_straight(straight.data(), width as usize, height as usize, &mut buffer)?;
-            Ok(Frame::pooled(size, FrameLayout::Nv12, buffer, &output.pool)?)
+            let convert = if layout == FrameLayout::Nv12 { nv12_from_straight } else { yuv420p_from_straight };
+            convert(straight.data(), width as usize, height as usize, &mut buffer)?;
+            Ok(Frame::pooled(size, layout, buffer, &output.pool)?)
         }
     }
 }
@@ -3971,7 +3994,7 @@ mod plane_tests {
     }
 
     #[test]
-    fn a_repeated_key_is_painted_once_and_shares_the_frame() {
+    fn a_key_is_kept_from_its_second_paint_and_shares_the_frame_after() {
         let output = FrameOutput { cache: Some(Arc::new(Mutex::new(FrameCache::default()))), ..FrameOutput::rgba() };
         let key = [7u8; 32];
         let mut paints = 0;
@@ -3981,8 +4004,29 @@ mod plane_tests {
         };
         let first = cached_frame(&output, key, &mut paint).unwrap();
         let second = cached_frame(&output, key, &mut paint).unwrap();
-        assert_eq!(paints, 1);
-        assert_eq!(first, second);
+        let third = cached_frame(&output, key, &mut paint).unwrap();
+        assert_eq!(paints, 2);
+        assert_eq!(first, third);
+        assert_eq!(second, third);
+    }
+
+    #[test]
+    fn a_frame_seen_once_is_not_held_so_its_buffer_returns_to_the_pool() {
+        let pool = BufferPool::default();
+        let size = FrameSize::new(2, 2);
+        let mut cache = FrameCache::default();
+        let buffer = pool.take(size.rgba_len());
+        let address = buffer.as_ptr();
+        cache.remember([9; 32], Frame::pooled(size, FrameLayout::Rgba, buffer, &pool).unwrap());
+        assert!(cache.frames.is_empty());
+        assert_eq!(pool.take(size.rgba_len()).as_ptr(), address, "the painted buffer is free again");
+    }
+
+    #[test]
+    fn a_software_encode_takes_planar_yuv_and_videotoolbox_takes_nv12() {
+        assert_eq!(yuv_layout(Codec::H264, Hardware::Software), FrameLayout::Yuv420p);
+        assert_eq!(yuv_layout(Codec::Vp9, Hardware::Auto), FrameLayout::Yuv420p);
+        assert_eq!(yuv_layout(Codec::Hevc, Hardware::VideoToolbox), FrameLayout::Nv12);
     }
 
     #[test]

@@ -610,21 +610,22 @@ impl EncoderConfig {
                 self.codec
             )));
         }
-        if self.input == FrameLayout::Nv12 {
+        if self.input.is_4_2_0() {
+            let layout = self.input.as_str();
             if !matches!(self.codec, Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Av1) {
                 return Err(MediaError::invalid_config(format!(
-                    "NV12 frames are for H.264, HEVC, VP9 and AV1, not {}",
+                    "{layout} frames are for H.264, HEVC, VP9 and AV1, not {}",
                     self.codec
                 )));
             }
             if self.resolved_pix_fmt() != PixelFormat::Yuv420p {
-                return Err(MediaError::invalid_config(
-                    "NV12 frames are 8-bit 4:2:0, so the pixel format must be yuv420p",
-                ));
+                return Err(MediaError::invalid_config(format!(
+                    "{layout} frames are 8-bit 4:2:0, so the pixel format must be yuv420p"
+                )));
             }
             if !(self.size.width.is_multiple_of(2) && self.size.height.is_multiple_of(2)) {
                 return Err(MediaError::invalid_config(format!(
-                    "NV12 frames need an even width and height, got {}",
+                    "{layout} frames need an even width and height, got {}",
                     self.size
                 )));
             }
@@ -1457,14 +1458,12 @@ pub fn join_segments(config: &EncoderConfig, segments: &[PathBuf], list: &Path) 
     Ok(())
 }
 
-/// The filter chain from straight RGBA to the encoder's YUV. HEVC with alpha premultiplies first, as Apple's alpha
-/// layer holds premultiplied colour.
 fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout) -> String {
-    if input == FrameLayout::Nv12 {
-        return format!(
-            "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,format={}",
-            pix_fmt.as_str()
-        );
+    const TAGS: &str = "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+    match input {
+        FrameLayout::Yuv420p => return TAGS.to_owned(),
+        FrameLayout::Nv12 => return format!("{TAGS},format={}", pix_fmt.as_str()),
+        FrameLayout::Rgba => {}
     }
     let chain = format!(
         "scale=out_color_matrix=bt709:out_range=tv,format={},setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
@@ -2937,6 +2936,20 @@ mod nv12_and_segment_tests {
     }
 
     #[test]
+    fn planar_yuv420p_input_skips_the_format_conversion() {
+        let mut planar = h264("out.mp4");
+        planar.input = FrameLayout::Yuv420p;
+        let args = strings(planar.arguments().expect("arguments"));
+        assert!(has_pair(&args, "-pix_fmt", "yuv420p"));
+        let filter = args.iter().skip_while(|arg| arg.as_str() != "-vf").nth(1).cloned().unwrap_or_default();
+        assert_eq!(filter, "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv");
+        let mut ten_bit = h264("out.mp4");
+        ten_bit.input = FrameLayout::Yuv420p;
+        ten_bit.pix_fmt = Some(PixelFormat::Yuv420p10le);
+        assert!(ten_bit.validate().is_err());
+    }
+
+    #[test]
     fn nv12_frames_need_a_4_2_0_software_codec_and_even_sizes() {
         let mut prores = EncoderConfig::new("out.mov", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::ProRes422);
         prores.input = FrameLayout::Nv12;
@@ -2969,6 +2982,41 @@ mod nv12_and_segment_tests {
         assert_eq!(args.iter().filter(|arg| arg.as_str() == "-c:v").count(), 1);
         assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
         assert!(audio_graph(&joined.audio, 1, None).contains("[1:a]"));
+    }
+
+    #[test]
+    fn planar_yuv420p_frames_decode_to_the_same_bytes_as_nv12_frames() {
+        let size = FrameSize::new(64, 48);
+        let (width, height) = (size.width as usize, size.height as usize);
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut decoded = Vec::new();
+        for layout in [FrameLayout::Nv12, FrameLayout::Yuv420p] {
+            let mut config = EncoderConfig::new(
+                dir.path().join(format!("{}.mp4", layout.as_str())),
+                size,
+                Fps::new(30, 1),
+                3,
+                Codec::H264,
+            );
+            config.hardware = Hardware::Software;
+            config.backend = Backend::Ffmpeg;
+            config.crf = Some(0);
+            config.input = layout;
+            let path = config.output.clone();
+            let frames: Vec<Frame> = (0..3)
+                .map(|shift| {
+                    let rgba = colour_fixture(size, shift);
+                    let mut data = vec![0; size.pixel_count() * 3 / 2];
+                    let convert =
+                        if layout == FrameLayout::Nv12 { nv12_from_straight } else { crate::yuv420p_from_straight };
+                    convert(rgba.data(), width, height, &mut data).expect("a conversion");
+                    Frame::pooled(size, layout, data, &crate::BufferPool::default()).expect("a frame")
+                })
+                .collect();
+            encode(config, &frames);
+            decoded.push(decode(&path));
+        }
+        assert_eq!(decoded[0], decoded[1]);
     }
 
     #[test]
