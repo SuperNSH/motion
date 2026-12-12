@@ -28,8 +28,10 @@ fn main() {
 
 fn webgpu_package(manifest: &Path) -> PathBuf {
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let target = env::var("TARGET").expect("cargo sets TARGET");
+    // why: without --filter-platform, cargo metadata --offline tries to fetch crates for other OS targets.
     let output = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--offline", "--manifest-path"])
+        .args(["metadata", "--format-version", "1", "--offline", "--filter-platform", &target, "--manifest-path"])
         .arg(manifest)
         .output()
         .expect("running cargo metadata");
