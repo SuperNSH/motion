@@ -50,8 +50,9 @@ To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`
 cargo install --locked --git https://github.com/SuperNSH/motion nsh-motion
 ```
 
-`--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to exactly `0.9.0`, so a newer NSH
-release does not change this build until the pin is moved on purpose.
+`--locked` builds with the repository's `Cargo.lock`. The NSH crates are pinned to `longbridge/nsh` commit `797cd0d73`
+(version 0.9.0 with wgpu 30) until a crates.io release has wgpu 30, so a newer NSH does not change this build until the
+pin is moved on purpose.
 
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point `FFMPEG` and `FFPROBE` at the
 binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`. They are needed for:
@@ -380,7 +381,8 @@ nsh-motion render my-app/video.tsx -o out.mp4   # builds the runner first, then 
 Not supported:
 
 - Packages with Rust that come through `nsh.json` `"dependencies"`: only the crates listed in `"rust"` are linked.
-- Crates that use another nsh-core than the exact pin nsh-motion builds with: they must use nsh-core 0.9.0 from crates.io.
+- Crates that use another nsh-core than the one nsh-motion builds with: they must ask for NSH crates at 0.9.0 from
+  crates.io, which the runner patches to the commit nsh-motion pins.
 
 ## Authoring
 
@@ -478,7 +480,9 @@ Not drawn: `NavShader` (page and dialog transitions), and the `ShaderInput` item
 An app's Rust crate can register a renderer written with wgpu (`nsh-gpu`'s `GpuRenderer`), and a composition shows it
 with `gpuView("name", { props: [...] })` from `nsh`. The renderer draws the view's box on the GPU when a prop, the size or
 the scale changed, and on every frame while its `animating()` says so. Props bound to animated values reach it without
-JavaScript. Its frames are read back and composited under the view's children, clipped to its corner radii. A frame's
+JavaScript. Its frames are composited under the view's children, clipped to its corner radii. Views draw on the device
+Skia's GPU painter uses: the GPU painter draws a frame from its texture, and `--renderer auto` takes the GPU painter for
+a frame that shows one. The CPU painter reads each frame it paints back once. A frame's
 time counts from the composition's clock, so the same composition draws the same pixels for any worker count or range.
 A view without a renderer draws nothing, and the render names it as left out.
 

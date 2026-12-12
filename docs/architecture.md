@@ -129,9 +129,13 @@ changes in mount order (`Scene::take_gpu_changes`: `Set`, `Props`, `Number`, `Co
 when its value changes at a tick. The scene paints a `DisplayItem::Image` keyed `asset:/.nsh-motion-gpu/<id>` under the view's
 children. `crates/nsh-motion/src/gpu_views.rs` runs on the engine thread for every sub-frame, painted or not: it applies the
 changes, draws the due views with `nsh_render::GpuViews` (the frame time is the composition time since the renderer was set),
-reports their events to the engine, and replaces each picture with the frame read back. The frame is premultiplied RGBA8,
-keyed `gpu:<blake3>`, so the display-list hash covers its bytes. The device opens at the first view drawn, and a composition
-without views never opens one.
+reports their events to the engine, and replaces each picture with the view's last frame. Views draw on
+`SharedGpuContext`, holding its queue lock while their renderers run, into premultiplied RGBA8 textures. A frame's pixels
+are a lazy `PixelBytes`: the GPU painter borrows the texture through `GpuViewTextures` and never reads it back, while a CPU
+painter's first load copies it out once. Each draw takes a key `gpu-view:<n>` from a counter shared by the process, so a
+held frame keeps its key and pixels and the frame cache still hits, and two frames never share a key. The key does not
+reach the pixels, so frames stay byte-identical for any worker count. `--renderer auto` paints a frame that shows a view
+on the GPU.
 
 ## Audio
 

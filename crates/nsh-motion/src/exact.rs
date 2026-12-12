@@ -184,7 +184,6 @@ impl Server {
             audio_ready: Condvar::new(),
             audio_serial: AtomicU64::new(0),
             gpu: nsh_render::Gpu::lazy(),
-            views: nsh_render::ViewsDevice::lazy(),
             renderer: options.renderer,
             stage_serial: AtomicU64::new(0),
             audio_path: audio_dir.path().to_path_buf(),
@@ -293,8 +292,6 @@ struct Shared {
     audio_serial: AtomicU64,
     /// The GPU every engine of this server prepares its shaders on: one per server, as one per render job.
     gpu: Arc<nsh_render::Gpu>,
-    /// The device the GPU views draw on: one per server, shared by the engines it restarts.
-    views: Arc<nsh_render::ViewsDevice>,
     renderer: Renderer,
     stage_serial: AtomicU64,
     /// Where audio files are written; the directory belongs to the server.
@@ -1334,7 +1331,7 @@ fn collect_timeline(
             system_fonts: false,
             decoders: DecoderKill::default(),
             gpu: None,
-            views: None,
+            gpu_views: false,
             warnings: false,
             delay_timeout: crate::DriverOptions::default().delay_timeout,
             images: nsh_render::ImageStore::default(),
@@ -1630,7 +1627,6 @@ fn stage_for(
         cache: shared.cache.clone(),
         requests: queue,
         gpu: shared.gpu.clone(),
-        views: shared.views.clone(),
         renderer: shared.renderer,
         decoders: decoders.clone(),
     };
@@ -1825,7 +1821,6 @@ struct StageJob {
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
     requests: Receiver<Request>,
     gpu: Arc<nsh_render::Gpu>,
-    views: Arc<nsh_render::ViewsDevice>,
     renderer: Renderer,
     decoders: DecoderGroup,
 }
@@ -1912,7 +1907,7 @@ impl Engine {
                 system_fonts: false,
                 decoders: decoders.clone(),
                 gpu: Some(worker.gpu.clone()),
-                views: Some(worker.views.clone()),
+                gpu_views: true,
                 warnings: true,
                 delay_timeout: crate::DriverOptions::default().delay_timeout,
                 images: worker.images.clone(),
@@ -1988,7 +1983,6 @@ struct Worker {
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
     requests: Option<Receiver<Request>>,
     gpu: Arc<nsh_render::Gpu>,
-    views: Arc<nsh_render::ViewsDevice>,
     renderer: Renderer,
     /// The decoded images and SVGs, shared by every engine this stage starts.
     images: nsh_render::ImageStore,
@@ -2018,7 +2012,6 @@ impl Worker {
             cache: job.cache,
             requests: Some(job.requests),
             gpu: job.gpu,
-            views: job.views,
             renderer: job.renderer,
             images: nsh_render::ImageStore::default(),
             decoders: job.decoders,
@@ -2880,7 +2873,6 @@ mod tests {
             cache: Arc::new(Mutex::new(FrameCache::new(CACHE_BYTES))),
             requests: rx,
             gpu: nsh_render::Gpu::lazy(),
-            views: nsh_render::ViewsDevice::lazy(),
             renderer: Renderer::Auto,
             decoders: DecoderGroup::default(),
         };

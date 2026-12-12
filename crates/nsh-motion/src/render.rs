@@ -1090,7 +1090,6 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     };
 
     let gpu = nsh_render::Gpu::lazy();
-    let views = nsh_render::ViewsDevice::lazy();
     let images = ImageStore::default();
     let decoders_killer = DecoderKill::default();
     let _ = events.send(Event::Decoders(decoders_killer.clone()));
@@ -1106,7 +1105,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             system_fonts: config.system_fonts,
             decoders: decoders_killer,
             gpu: Some(gpu.clone()),
-            views: Some(views.clone()),
+            gpu_views: true,
             warnings: true,
             delay_timeout: config.delay_timeout,
             images: images.clone(),
@@ -2145,7 +2144,7 @@ pub(crate) struct StepSetup<'a> {
     pub(crate) system_fonts: bool,
     pub(crate) decoders: DecoderKill,
     pub(crate) gpu: Option<Arc<nsh_render::Gpu>>,
-    pub(crate) views: Option<Arc<nsh_render::ViewsDevice>>,
+    pub(crate) gpu_views: bool,
     pub(crate) warnings: bool,
     pub(crate) delay_timeout: Duration,
     pub(crate) images: ImageStore,
@@ -2218,7 +2217,7 @@ impl Stepper {
             videos,
             three,
             webgpu: crate::webgpu_views::WebGpuCanvases::default(),
-            gpu_views: setup.views.map(GpuFrames::new),
+            gpu_views: setup.gpu_views.then(GpuFrames::default),
             seen_images: HashSet::new(),
             ready,
             meta,
@@ -2383,7 +2382,7 @@ fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
                     | DisplayItem::ShaderFill { .. } => true,
                     DisplayItem::BoxShadow(shadow) => shadow.blur >= HEAVY_SHADOW_BLUR,
                     DisplayItem::Image(image) => {
-                        image.key.starts_with("gpu:")
+                        image.key.starts_with(nsh_render::GPU_VIEW_FRAME)
                             || image.key.starts_with(crate::three::RESOLVED)
                             || image.key.starts_with(crate::webgpu_views::RESOLVED)
                     }
@@ -2450,6 +2449,7 @@ impl nsh_render::TextureSource for KitTextures {
         crate::three::ThreeTextures
             .texture(pixels, shared)
             .or_else(|| crate::webgpu_views::WebGpuTextures.texture(pixels, shared))
+            .or_else(|| nsh_render::GpuViewTextures.texture(pixels, shared))
     }
 }
 
@@ -2916,7 +2916,7 @@ fn collect_audio(
             system_fonts: pass.system_fonts,
             decoders: DecoderKill::default(),
             gpu: None,
-            views: None,
+            gpu_views: false,
             warnings: false,
             delay_timeout: pass.delay_timeout,
             images: ImageStore::default(),
@@ -4058,6 +4058,31 @@ mod plane_tests {
         assert!(gains_from_gpu(&one_list(640.0, 360.0, Vec::new()), 4));
         let blur = DisplayItem::SaveLayerFilter { filters: vec![nsh_scene::display::LayerFilter::Blur { sigma: 4.0 }] };
         assert!(gains_from_gpu(&one_list(640.0, 360.0, vec![blur, DisplayItem::Restore]), 1));
+    }
+
+    fn picture(key: &str) -> DisplayItem {
+        DisplayItem::Image(nsh_scene::display::ImageItem {
+            rect: nsh_scene::display::Rect::new(0.0, 0.0, 64.0, 64.0),
+            radii: nsh_scene::display::Radii::default(),
+            key: Arc::from(key),
+            data: None,
+            fit: nsh_scene::display::ImageFit::Stretch,
+            natural_size: None,
+            position_x: nsh_scene::display::AxisPosition::CENTER,
+            position_y: nsh_scene::display::AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+            pixels: None,
+        })
+    }
+
+    #[test]
+    fn auto_moves_a_frame_showing_a_gpu_view_to_the_gpu() {
+        let frame = format!("{}7", nsh_render::GPU_VIEW_FRAME);
+        assert!(gains_from_gpu(&one_list(640.0, 360.0, vec![picture(&frame)]), 1));
+        assert!(!gains_from_gpu(&one_list(640.0, 360.0, vec![picture("gpu-view-none")]), 1), "a view with no frame");
+        assert!(!gains_from_gpu(&one_list(640.0, 360.0, vec![picture("asset:/logo.png")]), 1));
     }
 
     #[test]
