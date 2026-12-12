@@ -17,6 +17,7 @@ pub(crate) struct GpuLane {
     pub(crate) frame: u64,
     accumulator: Option<(Surface, (i32, i32))>,
     pub(crate) held: Vec<wgpu::Texture>,
+    borrowed: Vec<BackendTexture>,
 }
 
 struct Texture {
@@ -32,7 +33,15 @@ impl GpuLane {
         let shared = SharedGpuContext::get().map_err(error)?;
         let mut context = shared.direct_context().map_err(error)?;
         context.set_resource_cache_limit(RESOURCE_CACHE_BYTES);
-        Ok(Self { shared, context, textures: Vec::new(), frame: 0, accumulator: None, held: Vec::new() })
+        Ok(Self {
+            shared,
+            context,
+            textures: Vec::new(),
+            frame: 0,
+            accumulator: None,
+            held: Vec::new(),
+            borrowed: Vec::new(),
+        })
     }
 
     pub(crate) fn shared(&self) -> &'static SharedGpuContext {
@@ -162,12 +171,28 @@ impl GpuLane {
             None,
         )?;
         self.held.push(texture.clone());
+        self.borrowed.push(backend);
         Some(image)
     }
 
     pub(crate) fn release_held(&mut self) {
+        self.restore_borrowed();
         self.held.clear();
         let _ = self.shared.device().poll(wgpu::PollType::Poll);
+    }
+
+    // why: Skia leaves a sampled Vulkan image in SHADER_READ_ONLY_OPTIMAL, while wgpu and the next borrow expect a color attachment.
+    fn restore_borrowed(&mut self) {
+        let borrowed = std::mem::take(&mut self.borrowed);
+        let Some(state) = handed_back_state(self.shared).filter(|_| !borrowed.is_empty()) else {
+            return;
+        };
+        let _queue = self.shared.lock_queue();
+        let _ = self.context.flush_and_submit();
+        for backend in &borrowed {
+            self.context.set_backend_texture_state(backend, &state);
+        }
+        self.context.submit(None);
     }
 
     pub(crate) fn texture(
