@@ -2033,6 +2033,14 @@ fn blend(
     let height = first.size().height.round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
     let len = size.rgba_len();
+    if painter.is_gpu() && output.layout == FrameLayout::Nv12 {
+        let mut premultiplied = output.pool.take(len);
+        painter.paint_blended_premultiplied(parts, total, &mut premultiplied)?;
+        let mut buffer = output.pool.take(size.pixel_count() * 3 / 2);
+        nv12_from_premultiplied(&premultiplied, width as usize, height as usize, &mut buffer)?;
+        output.pool.give(premultiplied);
+        return Ok(Frame::pooled(size, FrameLayout::Nv12, buffer, &output.pool)?);
+    }
     let mut straight = output.pool.take(len);
     if painter.is_gpu() {
         painter.paint_blended(parts, total, &mut straight)?;

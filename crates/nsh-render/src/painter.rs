@@ -250,6 +250,25 @@ impl Painter {
         total: u32,
         out: &mut [u8],
     ) -> Result<(), RenderError> {
+        self.paint_blended_as(parts, total, out, AlphaType::Unpremul)
+    }
+
+    pub fn paint_blended_premultiplied(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        out: &mut [u8],
+    ) -> Result<(), RenderError> {
+        self.paint_blended_as(parts, total, out, AlphaType::Premul)
+    }
+
+    fn paint_blended_as(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        out: &mut [u8],
+        alpha: AlphaType,
+    ) -> Result<(), RenderError> {
         let Some(shared) = self.lane.as_ref().map(GpuLane::shared) else {
             return Err(RenderError::GpuRenderer { message: "a CPU painter blends on the CPU".to_owned() });
         };
@@ -257,8 +276,10 @@ impl Painter {
             return Ok(());
         };
         let (width, height) = frame_bytes(first, out)?;
-        let _queue = shared.lock_queue();
-        let read = self.accumulate_parts(parts, total, (width, height)).map(|()| self.lane_mut().read_accumulator(out));
+        let read = self.accumulate_parts(parts, total, (width, height)).map(|()| {
+            let _queue = shared.lock_queue();
+            self.lane_mut().read_accumulator(out, alpha)
+        });
         self.end_lane_frame();
         if !read? {
             return Err(RenderError::Readback { width: width as u32, height: height as u32 });
@@ -282,8 +303,8 @@ impl Painter {
         let width = first.size().width.round().max(1.0) as i32;
         let height = first.size().height.round().max(1.0) as i32;
         let failed = RenderError::Readback { width: width as u32, height: height as u32 };
-        let _queue = shared.lock_queue();
         let finished = self.accumulate_parts(parts, total, (width, height)).and_then(|()| {
+            let _queue = shared.lock_queue();
             let lane = self.lane_mut();
             let (mut target, _texture) = lane
                 .io_surface_target(io_surface, (width, height), Some(skia_safe::ColorSpace::new_srgb()))
@@ -303,8 +324,13 @@ impl Painter {
         total: u32,
         size: (i32, i32),
     ) -> Result<(), RenderError> {
+        let shared = self.lane_mut().shared();
+        let queue = shared.lock_queue();
         self.lane_mut().clear_accumulator(size)?;
+        drop(queue);
         for (list, weight) in parts {
+            // why: Ganesh may submit mid-draw when its resource cache asks for a flush, so each subframe holds the queue.
+            let _queue = shared.lock_queue();
             let mut surface = self.draw_list(list, false)?;
             let added = self.lane_mut().accumulate(&mut surface, *weight as f32 / total.max(1) as f32);
             self.surface = Some(surface);
@@ -658,10 +684,12 @@ impl Painter {
                             paint.set_blend_mode(sk_blend(*blend));
                         }
                     }
-                    let bounds = match blend {
-                        LayerBlend::Css(nsh_core::BlendMode::Normal) => self.bounded(canvas, &[], rest),
-                        _ => None,
-                    };
+                    // why: DstIn erases what is below wherever the layer is empty, so a matte must cover the whole clip.
+                    let straight = canvas.local_to_device_as_3x3().is_scale_translate();
+                    let bounds = (*blend == LayerBlend::Css(nsh_core::BlendMode::Normal)
+                        || (straight && bounds::keeps_what_is_below(*blend)))
+                    .then(|| self.bounded(canvas, &[], rest))
+                    .flatten();
                     save_layer(canvas, &paint, bounds);
                 }
                 DisplayItem::BackdropFilter { filters, alpha } => draw_backdrop(canvas, filters, *alpha),
@@ -2497,6 +2525,24 @@ mod tests {
         gpu.paint_blended(&[(list, 4)], 4, &mut blended).expect("a GPU blend");
         let worst = painted.iter().zip(&blended).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
         assert!(worst <= 1, "the blend differs by up to {worst}");
+    }
+
+    #[test]
+    fn a_premultiplied_gpu_blend_is_the_premultiplied_paint() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let list = filtered_scene(1);
+        let mut painted = vec![0u8; 160 * 120 * 4];
+        let mut blended = vec![0u8; 160 * 120 * 4];
+        gpu.paint_premultiplied(&list, &mut painted).expect("a premultiplied GPU paint");
+        gpu.paint_blended_premultiplied(&[(list.clone(), 2), (list, 2)], 4, &mut blended).expect("a GPU blend");
+        let worst = painted.iter().zip(&blended).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 1, "the premultiplied blend differs by up to {worst}");
+        assert!(
+            blended.as_chunks::<4>().0.iter().all(|pixel| pixel[..3].iter().all(|channel| *channel <= pixel[3])),
+            "every channel is at most its alpha"
+        );
     }
 
     fn shader_item(source: &str, role: ShaderRole, width: f32, height: f32) -> scene::ShaderItem {

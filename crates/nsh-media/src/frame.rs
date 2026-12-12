@@ -43,7 +43,7 @@ impl BufferPool {
         buffer
     }
 
-    fn give(&self, buffer: Vec<u8>) {
+    pub fn give(&self, buffer: Vec<u8>) {
         let mut idle = self.lock();
         if idle.len() < POOL_IDLE_BUFFERS {
             idle.push(buffer);

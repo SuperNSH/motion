@@ -303,7 +303,8 @@ impl GpuLane {
         paint.set_blend_mode(BlendMode::Plus);
         paint.set_alpha_f(weight);
         accumulator.canvas().draw_image(&image, (0, 0), Some(&paint));
-        true
+        drop(image);
+        self.context.flush_surface(accumulator).is_ok()
     }
 
     #[cfg(target_os = "macos")]
@@ -318,11 +319,11 @@ impl GpuLane {
         true
     }
 
-    pub(crate) fn read_accumulator(&mut self, out: &mut [u8]) -> bool {
+    pub(crate) fn read_accumulator(&mut self, out: &mut [u8], alpha: AlphaType) -> bool {
         let Some((accumulator, (width, height))) = &mut self.accumulator else {
             return false;
         };
-        let info = ImageInfo::new((*width, *height), ColorType::RGBA8888, AlphaType::Unpremul, ColorSpace::new_srgb());
+        let info = ImageInfo::new((*width, *height), ColorType::RGBA8888, alpha, ColorSpace::new_srgb());
         accumulator.read_pixels(&info, out, *width as usize * 4, (0, 0))
     }
 }
