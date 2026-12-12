@@ -851,8 +851,8 @@ fn record_failure(slot: &FailureSlot, error: Error) {
 }
 
 enum Task {
-    Paint { sink: Arc<Sink>, index: u32, key: [u8; 32], list: DisplayList },
-    Blend { sink: Arc<Sink>, index: u32, key: [u8; 32], parts: Vec<(DisplayList, u32)>, total: u32 },
+    Paint { sink: Arc<Sink>, index: u32, key: [u8; 32], list: DisplayList, on_gpu: bool },
+    Blend { sink: Arc<Sink>, index: u32, key: [u8; 32], parts: Vec<(DisplayList, u32)>, total: u32, on_gpu: bool },
     Duplicate { sink: Arc<Sink>, index: u32 },
 }
 
@@ -1371,11 +1371,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             hashes: config.frame_hashes.is_some(),
             flatten: video_flatten,
             opaque: !alpha_background,
-            on_gpu: Arc::new(OnceLock::new()),
             #[cfg(target_os = "macos")]
             apple_pool: Arc::new(OnceLock::new()),
         };
-        let on_gpu = shared.on_gpu.clone();
         let mut lanes = Lanes::start(concurrency, window, first, counts, target, shared)?;
 
         let mut last_painted: Option<([u8; 32], u32)> = None;
@@ -1396,9 +1394,8 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 let (Some(lane), Some(Stepped { key, mut parts, total })) = (lane, stepped) else {
                     continue;
                 };
-                if on_gpu.get().is_none() {
-                    let _ = on_gpu.set(should_use_gpu(config.renderer, &parts, total)?);
-                }
+                // why: the choice reads only this frame's lists, so a frame paints the same for any worker count.
+                let on_gpu = should_use_gpu(config.renderer, &parts, total)?;
                 let opening = !lanes.is_open(lane);
                 if opening {
                     lanes.open(lane, &failures, &config.cancel)?;
@@ -1413,9 +1410,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                     }
                     if parts.len() == 1 {
                         let (list, _) = parts.swap_remove(0);
-                        Task::Paint { sink, index: frame, key, list }
+                        Task::Paint { sink, index: frame, key, list, on_gpu }
                     } else {
-                        Task::Blend { sink, index: frame, key, parts, total }
+                        Task::Blend { sink, index: frame, key, parts, total, on_gpu }
                     }
                 };
                 lanes.dispatch(task)?;
@@ -1506,17 +1503,9 @@ fn paint(work: Arc<Mutex<Receiver<Task>>>, shared: LaneShared) -> Result<(), Err
         #[cfg(target_os = "macos")]
         apple_pool: shared.apple_pool.clone(),
     };
-    let mut painter: Option<Painter> = None;
+    let mut painters = LanePainters::default();
     let mut blur = BlurBuffers::default();
     let mut scratch = Vec::new();
-    let painter_for = |painter: &mut Option<Painter>| -> Result<(), Error> {
-        if painter.is_none() {
-            let on_gpu = shared.on_gpu.get().copied().unwrap_or(false);
-            *painter =
-                Some(lane_painter(on_gpu, &shared.assets, shared.fonts.clone(), shared.gpu.clone(), &shared.images)?);
-        }
-        Ok(())
-    };
     loop {
         let task = {
             let receiver = work.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1529,16 +1518,14 @@ fn paint(work: Arc<Mutex<Receiver<Task>>>, shared: LaneShared) -> Result<(), Err
             continue;
         }
         let outcome = match task {
-            Task::Paint { sink, index, key, list } => {
+            Task::Paint { sink, index, key, list, on_gpu } => {
                 injected_failure(index)?;
-                painter_for(&mut painter)?;
-                let painter = painter.as_mut().expect("a painter");
+                let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
                 cached_frame(&output, key, || paint_list(painter, &list, &output, &mut scratch))
                     .and_then(|frame| sink.store(index, frame, &shared.events))
             }
-            Task::Blend { sink, index, key, parts, total } => {
-                painter_for(&mut painter)?;
-                let painter = painter.as_mut().expect("a painter");
+            Task::Blend { sink, index, key, parts, total, on_gpu } => {
+                let painter = painters.get(on_gpu, &shared.assets, &shared.fonts, &shared.gpu, &shared.images)?;
                 cached_frame(&output, key, || blend(painter, &mut blur, &parts, total, &output))
                     .and_then(|frame| sink.store(index, frame, &shared.events))
             }
@@ -1769,7 +1756,6 @@ struct LaneShared {
     hashes: bool,
     flatten: bool,
     opaque: bool,
-    on_gpu: Arc<OnceLock<bool>>,
     #[cfg(target_os = "macos")]
     apple_pool: Arc<OnceLock<nsh_media::ApplePixelPool>>,
 }
@@ -2321,7 +2307,7 @@ impl Stepper {
 }
 
 pub(crate) struct FramePainter {
-    painter: Option<Painter>,
+    painters: LanePainters,
     renderer: Renderer,
     assets: AssetResolver,
     fonts: Arc<FontRegistry>,
@@ -2340,7 +2326,7 @@ impl FramePainter {
         renderer: Renderer,
     ) -> Self {
         Self {
-            painter: None,
+            painters: LanePainters::default(),
             renderer,
             assets: assets.clone(),
             fonts,
@@ -2352,12 +2338,8 @@ impl FramePainter {
     }
 
     pub(crate) fn paint(&mut self, stepped: &Stepped) -> Result<Frame, Error> {
-        if self.painter.is_none() {
-            let on_gpu = should_use_gpu(self.renderer, &stepped.parts, stepped.total)?;
-            let painter = lane_painter(on_gpu, &self.assets, self.fonts.clone(), self.gpu.clone(), &self.images)?;
-            self.painter = Some(painter);
-        }
-        let painter = self.painter.as_mut().expect("a painter");
+        let on_gpu = should_use_gpu(self.renderer, &stepped.parts, stepped.total)?;
+        let painter = self.painters.get(on_gpu, &self.assets, &self.fonts, &self.gpu, &self.images)?;
         match stepped.parts.as_slice() {
             [(list, _)] => paint_list(painter, list, &self.output, &mut Vec::new()),
             parts => blend(painter, &mut self.blur, parts, stepped.total, &self.output),
@@ -2414,6 +2396,29 @@ fn gpu_ready() -> Result<(), Error> {
     nsh_render::SharedGpuContext::get()
         .and_then(|shared| shared.ganesh_available())
         .map_err(|message| Error::Render(nsh_render::RenderError::GpuRenderer { message }))
+}
+
+#[derive(Default)]
+struct LanePainters {
+    cpu: Option<Painter>,
+    gpu: Option<Painter>,
+}
+
+impl LanePainters {
+    fn get(
+        &mut self,
+        on_gpu: bool,
+        assets: &AssetResolver,
+        fonts: &Arc<FontRegistry>,
+        gpu: &Arc<nsh_render::Gpu>,
+        images: &ImageStore,
+    ) -> Result<&mut Painter, Error> {
+        let slot = if on_gpu { &mut self.gpu } else { &mut self.cpu };
+        if slot.is_none() {
+            *slot = Some(lane_painter(on_gpu, assets, fonts.clone(), gpu.clone(), images)?);
+        }
+        Ok(slot.as_mut().expect("a painter"))
+    }
 }
 
 fn lane_painter(
@@ -3554,7 +3559,6 @@ mod tests {
             hashes: false,
             flatten: false,
             opaque: false,
-            on_gpu: Arc::default(),
             #[cfg(target_os = "macos")]
             apple_pool: Arc::default(),
         };
