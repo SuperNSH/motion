@@ -1,6 +1,3 @@
-//! The encoder a render writes through: the ffmpeg subprocess everywhere, and the platform's own encoder with
-//! `Backend::Native`: AVFoundation on macOS, Media Foundation on Windows and GStreamer on Linux.
-
 #[cfg(target_os = "macos")]
 use crate::apple::{AppleCancel, AppleEncoder};
 #[cfg(target_os = "linux")]
@@ -13,21 +10,14 @@ use crate::{
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, atomic::AtomicBool};
 
-/// Which encoder writes the video.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Backend {
-    /// ffmpeg when it is installed. Without ffmpeg and with `FFMPEG` unset, the platform's native encoder when
-    /// it supports the codec.
     #[default]
     Auto,
-    /// The ffmpeg subprocess only.
     Ffmpeg,
-    /// The platform's own encoder: AVFoundation on macOS (H.264, HEVC, HEVC with alpha to .mov, ProRes), Media Foundation on Windows
-    /// (H.264, HEVC) and GStreamer on Linux (H.264, HEVC, VP9). It writes AAC or Opus audio.
     Native,
 }
 
-/// A running video encoder. The ordered writer drives it from one thread.
 pub enum Encoder {
     Ffmpeg(FfmpegEncoder),
     #[cfg(target_os = "macos")]
@@ -39,10 +29,6 @@ pub enum Encoder {
 }
 
 impl Encoder {
-    /// Starts the encoder that `config.backend` names.
-    ///
-    /// `Backend::Auto` tries ffmpeg first and falls back to the native encoder only when ffmpeg is not
-    /// installed and the native encoder supports the codec. Any other ffmpeg failure is returned as is.
     pub fn spawn(config: EncoderConfig) -> Result<Self, MediaError> {
         match config.backend {
             Backend::Ffmpeg => FfmpegEncoder::spawn(config).map(Self::Ffmpeg),
@@ -87,7 +73,6 @@ impl Encoder {
         }
     }
 
-    /// Writes one frame at the next output index.
     pub fn write_frame(&mut self, frame: &Frame) -> Result<(), MediaError> {
         match self {
             Self::Ffmpeg(encoder) => encoder.write_frame(frame),
@@ -103,7 +88,6 @@ impl Encoder {
         }
     }
 
-    /// Ends the stream and waits for the file to be complete.
     pub fn finish(self) -> Result<EncodeSummary, MediaError> {
         match self {
             Self::Ffmpeg(encoder) => encoder.finish(),
@@ -124,7 +108,6 @@ impl Encoder {
         }
     }
 
-    /// A handle another thread can use to stop this encode.
     pub fn cancel_handle(&self) -> EncoderCancel {
         match self {
             Self::Ffmpeg(encoder) => EncoderCancel::Ffmpeg(encoder.process()),
@@ -144,8 +127,6 @@ impl From<FfmpegEncoder> for Encoder {
     }
 }
 
-/// Stops a running encode from another thread. ffmpeg and GStreamer are killed; AVFoundation and Media Foundation
-/// check a flag, so a write already blocked in the OS is only interrupted on the AVFoundation side.
 #[derive(Clone, Debug)]
 pub enum EncoderCancel {
     Ffmpeg(FfmpegProcess),
@@ -158,7 +139,6 @@ pub enum EncoderCancel {
 }
 
 impl EncoderCancel {
-    /// Stops the encode. Safe from any thread, at any time.
     pub fn kill(&self) {
         match self {
             Self::Ffmpeg(process) => process.kill(),
@@ -174,7 +154,10 @@ impl EncoderCancel {
 
 fn reject_ffmpeg_only(config: &EncoderConfig) -> Result<(), MediaError> {
     if config.input != FrameLayout::Rgba {
-        return Err(MediaError::invalid_config("NV12 frames need the ffmpeg encoder; use --encoder ffmpeg"));
+        return Err(MediaError::invalid_config(format!(
+            "{} frames need the ffmpeg encoder; use --encoder ffmpeg",
+            config.input.as_str()
+        )));
     }
     match config.ffmpeg_only_option() {
         Some(flag) => Err(MediaError::invalid_config(format!("{flag} needs ffmpeg; use --encoder ffmpeg"))),
@@ -182,17 +165,12 @@ fn reject_ffmpeg_only(config: &EncoderConfig) -> Result<(), MediaError> {
     }
 }
 
-/// Whether `FFMPEG` is unset or empty. A set path that does not work stays an error, so that a typo is not
-/// silently routed to the native encoder.
 fn ffmpeg_path_unset() -> bool {
     std::env::var_os("FFMPEG").is_none_or(|value| value.is_empty())
 }
 
-/// Whether this build has a native encoder at all.
 const NATIVE_PLATFORM: bool = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
 
-/// Whether this platform's native encoder takes `codec`. The container and the rest of the configuration are
-/// checked when the encoder starts.
 fn native_codec_supported(codec: Codec) -> bool {
     match codec {
         Codec::H264 | Codec::Hevc => NATIVE_PLATFORM,
@@ -222,10 +200,7 @@ fn check_native_audio(config: &EncoderConfig) -> Result<(), MediaError> {
     Ok(())
 }
 
-/// Refuses a backend that cannot encode `codec` on this platform. It starts nothing, so a render can fail
-/// before the engine runs.
 pub fn check_backend(backend: Backend, codec: Codec) -> Result<(), MediaError> {
-    // Apple's HEVC with alpha is VideoToolbox's alone, so this refusal does not depend on the backend.
     if codec == Codec::HevcAlpha && !cfg!(target_os = "macos") {
         return Err(MediaError::invalid_config("HEVC with alpha needs macOS; use prores4444 for alpha elsewhere"));
     }
@@ -274,7 +249,18 @@ fn native(_config: EncoderConfig) -> Result<Encoder, MediaError> {
 mod tests {
     use crate::{AudioInput, Codec, EncoderConfig, Fps, FrameSize};
 
-    use super::check_native_audio;
+    use super::{check_native_audio, reject_ffmpeg_only};
+
+    #[test]
+    fn a_native_encoder_names_the_yuv_layout_it_cannot_take() {
+        let mut config = EncoderConfig::new("out.mp4", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::H264);
+        assert!(reject_ffmpeg_only(&config).is_ok());
+        for layout in [crate::FrameLayout::Nv12, crate::FrameLayout::Yuv420p] {
+            config.input = layout;
+            let message = reject_ffmpeg_only(&config).unwrap_err().to_string();
+            assert!(message.contains(layout.as_str()) && message.contains("--encoder ffmpeg"), "{message}");
+        }
+    }
 
     #[test]
     fn native_encoders_refuse_speed_pitch_filters_and_loudness_but_mix_plain_audio() {
