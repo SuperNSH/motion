@@ -9,8 +9,8 @@ nsh-motion render video.tsx -o out.mp4
 ```
 
 A render compiles the TSX to QuickJS bytecode, steps the composition on an NSH engine with a pinned
-clock, paints its view tree with Skia on the CPU, and pipes straight RGBA frames to ffmpeg. The
-worker count never changes a pixel.
+clock, paints its view tree with Skia (on the CPU, or with Ganesh on the GPU; see `--renderer`), and
+pipes straight RGBA frames to ffmpeg or the platform encoder. The worker count never changes a pixel.
 
 Status: **in development**, with no release yet. It is tested on macOS; the Linux and Windows builds are tested by CI only.
 
@@ -540,13 +540,13 @@ just check    # cargo fmt --check + clippy -D warnings
 just test     # cargo test --workspace
 ```
 
-The `skia-safe` pin is `=0.157.0` with `textlayout`, `svg` and `webp`. On Apple arm64 that feature
-set has a published prebuilt binary. Linux and Windows use the published `ganesh` + `vulkan` binary, which
-includes the same three features, so CI downloads Skia instead of building it.
+Skia comes from the vendored `nsh-skia-safe = "=0.158.0"` with `textlayout`, `svg` and `webp`, plus `ganesh`
+and `metal` on macOS and `ganesh` and `vulkan` on Linux and Windows. It moves back to upstream `skia-safe` once the
+fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/upstream-switches.md).
 
 ## Limits (v1)
 
-- `--renderer cpu` paints with CPU Skia; `--renderer gpu` (and `auto` for heavy frames) paints with Skia Ganesh on the shared wgpu
+- `--renderer cpu` paints with CPU Skia; `--renderer gpu` (and `auto`, frame by frame, for heavy frames) paints with Skia Ganesh on the shared wgpu
   device. On the GPU painter, shader frames and their input pictures, motion-blur sub-frames and Scene3D pictures stay on the
   GPU, and on macOS `--encoder native` receives the painted IOSurface pixel buffer. The CPU painter reads shader frames back
   and draws Scene3D with the CPU rasterizer. GPU and CPU frames are close, not byte-identical. These GPU paths were run on

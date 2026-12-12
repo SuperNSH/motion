@@ -101,10 +101,11 @@ the painter paints them into a transparent offscreen picture of the box and its 
 replaces them. A screen layer wraps the whole frame. A transition's list keeps the picture of its children from the
 moment it starts (the whole screen, for a screen transition), so painters need no state between frames.
 
-The program runs on one wgpu device per render job (`nsh_render::Gpu`). The device opens on the engine thread at the first
-shader the job needs, so a composition without shaders never touches the GPU. Painters share it: each one builds its own pictures,
-submits work, and polls on its own `submission_index` (`PollType::Wait`) so concurrent painters do not stall on another painter's
-GPU work, and no lock is held while waiting. A program's pipeline is compiled once per program and kept. On the CPU painter
+The program runs on the process's shared wgpu device (`SharedGpuContext`), the one Skia Ganesh and Scene3D use too.
+`nsh_render::Gpu` opens it at the first shader a job needs, so a composition without shaders opens no device for them.
+Painters share it: each one builds its own pictures, submits work, and polls on its own `submission_index`
+(`PollType::Wait`). On Vulkan the queue lock covers only the submit, never the wait. Each frame runs inside a validation
+error scope, which wgpu keeps per thread, so one painter's GPU error never fails another painter's frame. A program's pipeline is compiled once per program and kept. On the CPU painter
 frames are premultiplied RGBA8, read back as the painter's input. On the GPU painter a frame stays a wgpu texture that Ganesh
 borrows (`RenderedFrame::GpuTexture`), and the pictures a program reads are painted by Ganesh into wgpu textures, so nothing is
 read back.
