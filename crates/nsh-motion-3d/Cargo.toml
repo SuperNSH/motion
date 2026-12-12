@@ -12,10 +12,13 @@ repository.workspace = true
 workspace = true
 
 [features]
-gpu = ["dep:wgpu", "dep:pollster"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 
 [dependencies]
 base64 = { workspace = true }
+bytemuck = { workspace = true, optional = true }
+blake3 = { workspace = true }
+rustc-hash = { workspace = true }
 glam = "0.30"
 gltf = { version = "1", default-features = false, features = ["utils", "import"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
@@ -26,7 +29,6 @@ pollster = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
-blake3 = { workspace = true }
 nsh-motion-3d = { path = ".", features = ["gpu"] }
 png = { workspace = true }
 pollster = { workspace = true }

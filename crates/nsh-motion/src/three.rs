@@ -1,15 +1,17 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak,
     atomic::{AtomicUsize, Ordering},
 };
 
-use nsh_motion_3d::{Assets, ModelPart, Scene, Texture, gpu::GpuRenderer};
+use glam::Vec2;
+use nsh_motion_3d::{Assets, Mesh, MeshCache, MeshKey, ModelPart, Scene, Texture, gpu::GpuRenderer};
 use nsh_render::{SharedGpuContext, TextureSource};
 use nsh_scene::{
     DisplayItem, DisplayList,
     display::{ImageItem, PixelBytes, Pixels, Size},
 };
+use rustc_hash::FxHashMap;
 
 use crate::{Error, assets::AssetResolver, render::resolve_media};
 
@@ -20,16 +22,35 @@ const MAX_DESCRIPTIONS: usize = 128;
 const MAX_DESCRIPTION_BYTES: usize = 64 << 20;
 const MAX_SCENE_BYTES: usize = 8 << 20;
 const MAX_RENDERED: usize = 8;
+const MAX_MESHES: usize = 256;
+const FIRST_PRUNE: usize = 16;
 
-type ByPixels<T> = Mutex<HashMap<usize, (Weak<Pixels>, T)>>;
+pub(crate) type Outline = Arc<[Vec<Vec2>]>;
 
-static GPU_PICTURES: LazyLock<ByPixels<Arc<GpuPicture>>> = LazyLock::new(Mutex::default);
+static GPU_PICTURES: LazyLock<Mutex<GpuPictures>> = LazyLock::new(Mutex::default);
+static RENDERER: OnceLock<Result<Arc<GpuRenderer>, String>> = OnceLock::new();
+
+#[derive(Default)]
+struct GpuPictures {
+    held: FxHashMap<usize, (Weak<Pixels>, Arc<GpuPicture>)>,
+    prune_at: usize,
+}
 
 struct GpuPicture {
     scene: Arc<Scene>,
     width: u32,
     height: u32,
     texture: OnceLock<Result<wgpu::Texture, String>>,
+}
+
+impl Drop for GpuPicture {
+    fn drop(&mut self) {
+        if let Some(Ok(texture)) = self.texture.take()
+            && let Some(Ok(renderer)) = RENDERER.get()
+        {
+            renderer.recycle(texture);
+        }
+    }
 }
 
 pub(crate) struct ThreeTextures;
@@ -39,6 +60,7 @@ impl TextureSource for ThreeTextures {
         let picture = GPU_PICTURES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .held
             .get(&(Arc::as_ptr(pixels) as usize))
             .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
             .map(|(_, picture)| picture.clone())?;
@@ -47,25 +69,78 @@ impl TextureSource for ThreeTextures {
 }
 
 fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu::Texture, String> {
-    static RENDERER: OnceLock<Result<Arc<GpuRenderer>, String>> = OnceLock::new();
     let renderer = RENDERER
         .get_or_init(|| {
             GpuRenderer::new(shared.device(), shared.queue()).map(Arc::new).map_err(|error| error.message().to_owned())
         })
         .clone()?;
-    let (image, commands) =
-        renderer.encode(&picture.scene, picture.width, picture.height).map_err(|error| error.message().to_owned())?;
+    // why: the encode lock is taken inside the queue lock, never the other way, so Vulkan workers cannot deadlock.
     let _queue = shared.lock_queue();
-    shared.queue().submit([commands]);
+    let image = renderer
+        .encode_and_submit(&picture.scene, picture.width, picture.height)
+        .map_err(|error| error.message().to_owned())?;
     Ok(image.texture)
 }
 
 fn hold_for_gpu(pixels: &Arc<Pixels>, scene: Arc<Scene>) {
     let mut pictures = GPU_PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
-    // why: a freed picture's address can be reused, so dead entries go before the key is taken again.
-    pictures.retain(|_, (held, _)| held.strong_count() > 0);
+    if pictures.held.len() >= pictures.prune_at {
+        pictures.held.retain(|_, (held, _)| held.strong_count() > 0);
+        pictures.prune_at = (pictures.held.len() * 2).max(FIRST_PRUNE);
+    }
     let picture = GpuPicture { scene, width: pixels.width, height: pixels.height, texture: OnceLock::new() };
-    pictures.insert(Arc::as_ptr(pixels) as usize, (Arc::downgrade(pixels), Arc::new(picture)));
+    pictures.held.insert(Arc::as_ptr(pixels) as usize, (Arc::downgrade(pixels), Arc::new(picture)));
+}
+
+struct Lru<V> {
+    entries: FxHashMap<String, (V, u64)>,
+    order: BTreeMap<u64, String>,
+    clock: u64,
+}
+
+impl<V> Default for Lru<V> {
+    fn default() -> Self {
+        Self { entries: FxHashMap::default(), order: BTreeMap::new(), clock: 0 }
+    }
+}
+
+impl<V> Lru<V> {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn get(&mut self, key: &str) -> Option<&V> {
+        self.touch(key);
+        self.entries.get(key).map(|(value, _)| value)
+    }
+
+    fn touch(&mut self, key: &str) {
+        self.clock += 1;
+        if let Some((_, used)) = self.entries.get_mut(key) {
+            let name = self.order.remove(used);
+            *used = self.clock;
+            if let Some(name) = name {
+                self.order.insert(self.clock, name);
+            }
+        }
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        self.clock += 1;
+        if let Some((_, used)) = self.entries.insert(key.clone(), (value, self.clock)) {
+            self.order.remove(&used);
+        }
+        self.order.insert(self.clock, key);
+    }
+
+    fn pop_oldest(&mut self) -> Option<V> {
+        let (_, key) = self.order.pop_first()?;
+        self.entries.remove(&key).map(|(value, _)| value)
+    }
 }
 
 pub(crate) struct ThreeScenes {
@@ -75,14 +150,28 @@ pub(crate) struct ThreeScenes {
     cpu_renders: Arc<AtomicUsize>,
 }
 
-#[derive(Default)]
 struct State {
-    descriptions: HashMap<String, Arc<str>>,
-    description_order: VecDeque<String>,
+    descriptions: Lru<Arc<str>>,
     description_bytes: usize,
-    rendered: VecDeque<(String, Arc<Pixels>)>,
+    rendered: Lru<Arc<Pixels>>,
+    outlines: FxHashMap<String, Outline>,
+    meshes: MeshCache,
     models: HashMap<String, Arc<Vec<ModelPart>>>,
     textures: HashMap<String, Arc<Texture>>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            descriptions: Lru::default(),
+            description_bytes: 0,
+            rendered: Lru::default(),
+            outlines: FxHashMap::default(),
+            meshes: MeshCache::new(MAX_MESHES),
+            models: HashMap::new(),
+            textures: HashMap::new(),
+        }
+    }
 }
 
 impl ThreeScenes {
@@ -100,11 +189,18 @@ impl ThreeScenes {
         let hash = blake3::hash(scene.as_bytes()).to_hex().to_string();
         let mut state = self.lock();
         if state.descriptions.contains_key(&hash) {
-            touch(&mut state.description_order, &hash);
+            state.descriptions.touch(&hash);
         } else {
             state.add_description(hash.clone(), scene);
         }
         Ok(hash)
+    }
+
+    pub(crate) fn store_outline(&self, contours: Vec<Vec<Vec2>>) -> String {
+        let id = blake3::Hash::from_bytes(nsh_motion_3d::contours_key(&contours)).to_hex().to_string();
+        // why: JS keeps a mounted Text3D's handle, so an outline stays until the ThreeScenes of its render drops.
+        self.lock().outlines.entry(id.clone()).or_insert_with(|| contours.into());
+        id
     }
 
     pub(crate) fn resolve(&self, list: &mut DisplayList) -> Result<(), Error> {
@@ -132,7 +228,7 @@ impl ThreeScenes {
     fn resolve_image(&self, image: &mut ImageItem, pixel_ratio: f32) -> Result<(), Error> {
         if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
             if let Some(hash) = picture_hash(&image.key) {
-                touch(&mut self.lock().description_order, hash);
+                self.lock().descriptions.touch(hash);
             }
             image.key = Arc::from("nsh-motion-3d:unseen");
             image.pixels =
@@ -155,20 +251,22 @@ impl ThreeScenes {
         let key = format!("{hash}@{width}x{height}");
         let mut guard = self.lock();
         let state = &mut *guard;
-        touch(&mut state.description_order, hash);
-        if let Some(index) = state.rendered.iter().position(|(name, _)| *name == key)
-            && let Some(entry) = state.rendered.remove(index)
-        {
-            let pixels = entry.1.clone();
-            state.rendered.push_back(entry);
-            return Ok(pixels);
+        state.descriptions.touch(hash);
+        if let Some(pixels) = state.rendered.get(&key) {
+            return Ok(pixels.clone());
         }
         let description = state
             .descriptions
             .get(hash)
             .cloned()
             .ok_or_else(|| Error::invalid("a 3D picture names a scene that was not stored"))?;
-        let mut loader = Loader { assets: &self.assets, models: &mut state.models, textures: &mut state.textures };
+        let mut loader = Loader {
+            assets: &self.assets,
+            models: &mut state.models,
+            textures: &mut state.textures,
+            outlines: Some(&mut state.outlines),
+            meshes: Some(&mut state.meshes),
+        };
         let scene = Arc::new(
             nsh_motion_3d::parse_scene(&description, &mut loader).map_err(|error| Error::invalid(error.message()))?,
         );
@@ -185,9 +283,9 @@ impl ThreeScenes {
         });
         let pixels = Arc::new(Pixels { width, height, rgba, premultiplied: false });
         hold_for_gpu(&pixels, scene);
-        state.rendered.push_back((key, pixels.clone()));
+        state.rendered.insert(key, pixels.clone());
         while state.rendered.len() > MAX_RENDERED {
-            state.rendered.pop_front();
+            state.rendered.pop_oldest();
         }
         Ok(pixels)
     }
@@ -196,15 +294,12 @@ impl ThreeScenes {
 impl State {
     fn add_description(&mut self, hash: String, scene: &str) {
         self.description_bytes += scene.len();
-        self.descriptions.insert(hash.clone(), Arc::from(scene));
-        self.description_order.push_back(hash);
-        while self.description_order.len() > MAX_DESCRIPTIONS || self.description_bytes > MAX_DESCRIPTION_BYTES {
-            let Some(old) = self.description_order.pop_front() else {
+        self.descriptions.insert(hash, Arc::from(scene));
+        while self.descriptions.len() > MAX_DESCRIPTIONS || self.description_bytes > MAX_DESCRIPTION_BYTES {
+            let Some(text) = self.descriptions.pop_oldest() else {
                 break;
             };
-            if let Some(text) = self.descriptions.remove(&old) {
-                self.description_bytes -= text.len();
-            }
+            self.description_bytes -= text.len();
         }
     }
 }
@@ -215,14 +310,6 @@ fn picture_hash(key: &str) -> Option<&str> {
 
 fn device_pixels(side: u32, pixel_ratio: f32) -> u32 {
     (side as f32 * pixel_ratio).round().max(1.0) as u32
-}
-
-fn touch(order: &mut VecDeque<String>, hash: &str) {
-    if let Some(index) = order.iter().position(|held| held == hash)
-        && let Some(entry) = order.remove(index)
-    {
-        order.push_back(entry);
-    }
 }
 
 fn parse_size(size: &str) -> Result<(u32, u32), Error> {
@@ -240,6 +327,8 @@ struct Loader<'a> {
     assets: &'a AssetResolver,
     models: &'a mut HashMap<String, Arc<Vec<ModelPart>>>,
     textures: &'a mut HashMap<String, Arc<Texture>>,
+    outlines: Option<&'a mut FxHashMap<String, Outline>>,
+    meshes: Option<&'a mut MeshCache>,
 }
 
 fn read(assets: &AssetResolver, src: &str) -> nsh_motion_3d::Result<Vec<u8>> {
@@ -268,6 +357,24 @@ impl Assets for Loader<'_> {
 
     fn font(&mut self, src: &str) -> nsh_motion_3d::Result<Vec<u8>> {
         read(self.assets, src)
+    }
+
+    fn outline(&mut self, id: &str) -> nsh_motion_3d::Result<Outline> {
+        self.outlines
+            .as_mut()
+            .and_then(|outlines| outlines.get(id).cloned())
+            .ok_or_else(|| nsh_motion_3d::Error::new(format!("Text3D: the outline {id} is no longer held")))
+    }
+
+    fn mesh(
+        &mut self,
+        key: MeshKey,
+        build: &mut dyn FnMut() -> nsh_motion_3d::Result<Mesh>,
+    ) -> nsh_motion_3d::Result<Arc<Mesh>> {
+        match self.meshes.as_mut() {
+            Some(meshes) => meshes.get_or_build(key, build),
+            None => build().map(Arc::new),
+        }
     }
 }
 
@@ -298,7 +405,7 @@ mod tests {
     }
 
     fn carrier(hash: &str, width: u32, height: u32, visible: bool) -> DisplayItem {
-        DisplayItem::Image(ImageItem {
+        DisplayItem::Image(Box::new(ImageItem {
             rect: Rect::new(0.0, 0.0, if visible { 64.0 } else { 0.0 }, 48.0),
             radii: Radii::default(),
             key: Arc::from(format!("{CARRIER}{hash}/{width}x{height}")),
@@ -311,7 +418,7 @@ mod tests {
             tint: None,
             blur: 0.0,
             pixels: None,
-        })
+        }))
     }
 
     #[test]
@@ -425,6 +532,67 @@ mod tests {
     }
 
     #[test]
+    fn the_first_of_many_outlines_still_resolves_while_its_scenes_are_alive() {
+        use glam::Vec2;
+        use nsh_motion_3d::Assets;
+
+        let (_dir, scenes) = scenes();
+        let outline = |n: usize| vec![vec![Vec2::new(0.0, 0.0), Vec2::new(n as f32 + 1.0, 0.0), Vec2::new(0.0, 1.0)]];
+        let first = scenes.store_outline(outline(0));
+        assert_eq!(scenes.store_outline(outline(0)), first, "equal contours share a handle");
+        for n in 1..=300 {
+            scenes.store_outline(outline(n));
+        }
+        let mut guard = scenes.lock();
+        let state = &mut *guard;
+        let mut loader = super::Loader {
+            assets: &scenes.assets,
+            models: &mut state.models,
+            textures: &mut state.textures,
+            outlines: Some(&mut state.outlines),
+            meshes: None,
+        };
+        let held = loader.outline(&first).expect("handle 0 resolves after 300 more outlines");
+        assert_eq!(held[0][1], Vec2::new(1.0, 0.0));
+    }
+
+    #[test]
+    fn scenes_that_differ_only_in_their_camera_share_meshes() {
+        use glam::Vec2;
+        use nsh_motion_3d::Object;
+
+        let (_dir, scenes) = scenes();
+        let triangle = vec![vec![Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]];
+        let outline = scenes.store_outline(triangle);
+        let identity = "[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]";
+        let describe = |x: f32| {
+            format!(
+                r#"{{"camera":{{"position":[{x},0,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},"environment":"none","objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[0.5],"matrix":{identity}}},{{"kind":"extrude","component":"Text3D","outline":"{outline}","depth":0.2,"matrix":{identity}}}]}}"#
+            )
+        };
+        let parse = |json: &str| {
+            let mut guard = scenes.lock();
+            let state = &mut *guard;
+            let mut loader = super::Loader {
+                assets: &scenes.assets,
+                models: &mut state.models,
+                textures: &mut state.textures,
+                outlines: Some(&mut state.outlines),
+                meshes: Some(&mut state.meshes),
+            };
+            nsh_motion_3d::parse_scene(json, &mut loader).expect("the scene parses")
+        };
+        let (first, second) = (parse(&describe(0.0)), parse(&describe(1.0)));
+        assert_eq!(first.objects.len(), 2);
+        for (left, right) in first.objects.iter().zip(&second.objects) {
+            let (Object::Mesh { mesh: left, .. }, Object::Mesh { mesh: right, .. }) = (left, right) else {
+                panic!("two meshes");
+            };
+            assert!(Arc::ptr_eq(left, right), "an unchanged mesh is built once");
+        }
+    }
+
+    #[test]
     fn a_picture_of_an_unstored_scene_is_an_error() {
         let (_dir, scenes) = scenes();
         assert!(scenes.picture("0000", 16, 12).is_err());
@@ -451,7 +619,13 @@ mod tests {
         let assets = AssetResolver::new(dir.path(), &[]).expect("resolver");
         let mut models = HashMap::new();
         let mut textures = HashMap::new();
-        let mut loader = super::Loader { assets: &assets, models: &mut models, textures: &mut textures };
+        let mut loader = super::Loader {
+            assets: &assets,
+            models: &mut models,
+            textures: &mut textures,
+            outlines: None,
+            meshes: None,
+        };
 
         for name in ["tex.png", "tex.jpg", "tex.webp"] {
             let loaded = loader.texture(name).expect("decodes encoded texture");

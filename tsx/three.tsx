@@ -128,7 +128,7 @@ type LocalFrame = { position?: Vec3Input; rotation?: Vec3Input; scale?: Scale3D 
 type SceneEntry = { kind: "object" | "light"; value: Record<string, unknown> };
 type Emit = (parent: Matrix) => SceneEntry[];
 type Collector = { add: (emit: Emit) => () => void; bump: () => void };
-type TextOutline = { contours: number[][] };
+type TextOutline = { outline: string; count: number };
 type SceneAnswer = (json: string) => string | undefined;
 
 const Scene3DContext = context<Collector | null>(null);
@@ -536,14 +536,14 @@ export function Text3D(props: Text3DProps): null {
     if (fontSrc !== undefined) kitArgs.fontSrc = fontSrc;
     if (fontData !== undefined) kitArgs.fontData = fontData;
     const outline = useKit<TextOutline | null>("three-text", kitArgs, null)();
-    if (outline === null || outline.contours.length === 0) return [];
+    if (outline === null || outline.count === 0) return [];
     return [
       {
         kind: "object",
         value: {
           kind: "extrude",
           component,
-          contours: outline.contours,
+          outline: outline.outline,
           depth,
           matrix: multiply(world, localMatrix(component, props)),
           material: materialJson(component, read(props.material)),

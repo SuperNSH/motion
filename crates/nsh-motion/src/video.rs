@@ -1,9 +1,3 @@
-//! `<Video>` pictures. The TSX component draws an `<Image>` from an `asset:/` URL, which the access check accepts:
-//! `asset:/.nsh-motion-video/<t>/<src>`, `t` being the clip's time in whole microseconds and `src` the clip's source
-//! escaped into one path segment (see `escape` in tsx/video.tsx). The engine thread resolves each such image into the
-//! clip's frame at that time, before the list is hashed and painted, and names the image by that frame, so frames
-//! that show the same source frame are held frames.
-
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -25,20 +19,16 @@ use nsh_scene::display::ImageItem;
 #[cfg(test)]
 use nsh_scene::display::{AxisPosition, ImageFit, Radii, Rect, Rgba};
 
-/// The URL prefix of a `<Video>` picture; the rest is `<t>/<src>`.
 pub(crate) const CARRIER: &str = "asset:/.nsh-motion-video/";
 
-/// The decoders a render runs at once, over every clip. A frame may need more than this: see `Decoders`.
 pub(crate) const MAX_DECODERS: usize = 6;
 
-/// A clip as probed, and the file state it was probed under.
 struct Probed {
     source: VideoSource,
     len: u64,
     mtime: Option<SystemTime>,
 }
 
-/// The clips of a render: each file is probed once, and its decoders are shared by every `<Video>` that shows it.
 pub(crate) struct VideoFrames {
     assets: AssetResolver,
     decoders: Decoders,
@@ -50,14 +40,11 @@ impl VideoFrames {
         Self { assets, decoders: Decoders::new(killer, MAX_DECODERS), sources: HashMap::new() }
     }
 
-    /// Whether the clip `src` has an audio stream.
     pub(crate) fn has_audio(&mut self, src: &str) -> Result<bool, Error> {
         let path = resolve_media(src, &self.assets, "video")?;
         Ok(probe(&mut self.sources, &mut self.decoders, &path)?.source.info().has_audio)
     }
 
-    /// Replaces the `<Video>` pictures of `list` with the clips' frames, in the transition pictures nested in it too.
-    /// Other items are left as they are.
     pub(crate) fn resolve(&mut self, list: &mut DisplayList) -> Result<(), Error> {
         let mut failure = None;
         list.visit_mut(&mut |item| {
@@ -74,13 +61,10 @@ impl VideoFrames {
         Ok(())
     }
 
-    /// Marks the end of a composition frame: the decoders no frame has used for a while are ended.
     pub(crate) fn end_pass(&mut self) {
         self.decoders.end_pass();
     }
 
-    /// Resolves `image` if it is a carrier: its frame, and a key that names that frame. A carrier with an empty box
-    /// cannot be seen: it gets a transparent pixel instead, and its clip is not read.
     fn resolve_image(&mut self, image: &mut ImageItem) -> Result<(), Error> {
         let Some(carrier) = image.key.strip_prefix(CARRIER).map(str::to_owned) else {
             return Ok(());
@@ -94,12 +78,9 @@ impl VideoFrames {
         let (micros, src) = parse_carrier(&carrier)?;
         let path = resolve_media(&src, &self.assets, "video")?;
         let probed = probe(&mut self.sources, &mut self.decoders, &path)?;
-        // A time rounded to the microsecond may sit half a microsecond either side of the instant it was
-        // computed for, so the key stands for the middle of its microsecond.
         let index = probed.source.frame_index((micros as f64 + 0.5) / 1e6);
         let picture = self.decoders.frame(&probed.source, index)?;
         let mtime = probed.mtime.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
-        // The key names the pixels: the file, its frame and the file's state. Equal keys are equal pictures.
         image.key = Arc::from(format!(
             "nsh-motion-video:{}#{index}@{}-{}",
             path.display(),
@@ -114,8 +95,6 @@ impl VideoFrames {
     }
 }
 
-/// The probed clip at `path`. A file whose length or modification time changed since it was probed is probed again,
-/// and its decoders end, so a long-lived session shows the new file.
 fn probe<'a>(
     sources: &'a mut HashMap<PathBuf, Probed>,
     decoders: &mut Decoders,
@@ -133,7 +112,6 @@ fn probe<'a>(
     Ok(&sources[path])
 }
 
-/// The time in microseconds and the source of a carrier URL's rest, `<t>/<src>`.
 fn parse_carrier(rest: &str) -> Result<(u64, String), Error> {
     let (micros, escaped) =
         rest.split_once('/').ok_or_else(|| Error::invalid("a <Video> picture has no source after its time"))?;
@@ -146,7 +124,6 @@ fn parse_carrier(rest: &str) -> Result<(u64, String), Error> {
     Ok((micros, src))
 }
 
-/// Reads a source the TSX escaped: `~` stands for `%`, and the percent-encoded UTF-8 decodes to the source.
 pub(crate) fn unescape(escaped: &str) -> Result<String, Error> {
     let encoded = escaped.replace('~', "%");
     let bytes = encoded.as_bytes();
@@ -173,7 +150,6 @@ pub(crate) fn unescape(escaped: &str) -> Result<String, Error> {
 mod tests {
     use super::*;
 
-    /// What the TSX escape makes of `asset:/a b~c/ü.mp4`: `encodeURIComponent`, then `~` as `%7E`, then `%` as `~`.
     const ESCAPED: &str = "asset~3A~2Fa~20b~7Ec~2F~C3~BC.mp4";
 
     #[test]
@@ -197,9 +173,8 @@ mod tests {
         assert!(parse_carrier("1500000/").is_err());
     }
 
-    /// A carrier image of `name` at `micros` in a 64 x 48 list.
     fn carrier_item(name: &str, micros: u64) -> DisplayItem {
-        DisplayItem::Image(ImageItem {
+        DisplayItem::Image(Box::new(ImageItem {
             rect: Rect::new(0.0, 0.0, 64.0, 48.0),
             radii: Radii::default(),
             key: Arc::from(format!("{CARRIER}{micros}/{name}")),
@@ -212,10 +187,9 @@ mod tests {
             tint: None,
             blur: 0.0,
             pixels: None,
-        })
+        }))
     }
 
-    /// The carrier of `name` at `micros`, with an empty box: nothing of it can be seen.
     fn carrier_item_empty(name: &str, micros: u64) -> DisplayItem {
         let mut item = carrier_item(name, micros);
         if let DisplayItem::Image(image) = &mut item {
@@ -273,7 +247,6 @@ mod tests {
     fn an_invisible_item_gets_a_transparent_picture_and_its_clip_is_not_read() {
         let dir = tempfile::tempdir().unwrap();
         let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
-        // The clip does not exist: only a visible item may open it.
         list.push(carrier_item_empty("missing.mov", 0));
         let mut videos =
             VideoFrames::new(AssetResolver::new(dir.path(), &[]).expect("a resolver"), DecoderKill::default());

@@ -1,7 +1,6 @@
-use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use rustc_hash::FxHashMap;
 
 use skia_safe::Image;
 
@@ -41,8 +40,11 @@ pub struct ImageStore {
 
 impl ImageStore {
     pub fn new(byte_limit: usize) -> Self {
-        let store =
-            Store { images: Lru::new(byte_limit), masks: Lru::new(byte_limit / MASK_SHARE), pending: HashMap::new() };
+        let store = Store {
+            images: Lru::new(byte_limit),
+            masks: Lru::new(byte_limit / MASK_SHARE),
+            pending: FxHashMap::default(),
+        };
         Self { inner: Arc::new(Mutex::new(store)) }
     }
 
@@ -89,7 +91,7 @@ impl Default for ImageStore {
 struct Store {
     images: Lru,
     masks: Lru,
-    pending: HashMap<Key, Cell>,
+    pending: FxHashMap<Key, Cell>,
 }
 
 impl Store {
@@ -104,46 +106,97 @@ impl Store {
 struct Lru {
     limit: usize,
     bytes: usize,
-    clock: u64,
-    entries: HashMap<Key, Entry>,
-    order: BTreeMap<u64, Key>,
+    entries: FxHashMap<Key, usize>,
+    slots: Vec<Slot>,
+    free: Vec<usize>,
+    newest: Option<usize>,
+    oldest: Option<usize>,
+    hand: Option<usize>,
 }
 
-struct Entry {
-    asset: Asset,
+struct Slot {
+    key: Key,
+    asset: Option<Asset>,
     bytes: usize,
-    used: u64,
+    visited: bool,
+    newer: Option<usize>,
+    older: Option<usize>,
 }
 
 impl Lru {
     fn new(limit: usize) -> Self {
-        Self { limit, bytes: 0, clock: 0, entries: HashMap::new(), order: BTreeMap::new() }
+        Self {
+            limit,
+            bytes: 0,
+            entries: FxHashMap::default(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            newest: None,
+            oldest: None,
+            hand: None,
+        }
     }
 
     fn get(&mut self, key: &Key) -> Option<Asset> {
-        let entry = self.entries.get_mut(key)?;
-        self.clock += 1;
-        self.order.remove(&entry.used);
-        entry.used = self.clock;
-        self.order.insert(self.clock, key.clone());
-        Some(entry.asset.clone())
+        let slot = &mut self.slots[*self.entries.get(key)?];
+        slot.visited = true;
+        slot.asset.clone()
     }
 
     fn insert(&mut self, key: Key, asset: Asset) {
         let bytes = asset.bytes();
-        if bytes > self.limit {
+        if bytes > self.limit || self.entries.contains_key(&key) {
             return;
         }
-        while self.bytes + bytes > self.limit {
-            let Some((_, oldest)) = self.order.pop_first() else { break };
-            if let Some(entry) = self.entries.remove(&oldest) {
-                self.bytes -= entry.bytes;
+        while self.bytes + bytes > self.limit && self.evict() {}
+        let slot =
+            Slot { key: key.clone(), asset: Some(asset), bytes, visited: false, newer: None, older: self.newest };
+        let index = match self.free.pop() {
+            Some(index) => {
+                self.slots[index] = slot;
+                index
             }
+            None => {
+                self.slots.push(slot);
+                self.slots.len() - 1
+            }
+        };
+        match self.newest {
+            Some(newest) => self.slots[newest].newer = Some(index),
+            None => self.oldest = Some(index),
         }
-        self.clock += 1;
+        self.newest = Some(index);
         self.bytes += bytes;
-        self.order.insert(self.clock, key.clone());
-        self.entries.insert(key, Entry { asset, bytes, used: self.clock });
+        self.entries.insert(key, index);
+    }
+
+    fn evict(&mut self) -> bool {
+        let Some(mut hand) = self.hand.or(self.oldest) else {
+            return false;
+        };
+        while self.slots[hand].visited {
+            self.slots[hand].visited = false;
+            hand = match self.slots[hand].newer.or(self.oldest) {
+                Some(next) => next,
+                None => return false,
+            };
+        }
+        let Slot { newer, older, bytes, .. } = self.slots[hand];
+        match newer {
+            Some(newer) => self.slots[newer].older = older,
+            None => self.newest = older,
+        }
+        match older {
+            Some(older) => self.slots[older].newer = newer,
+            None => self.oldest = newer,
+        }
+        self.hand = newer;
+        self.bytes -= bytes;
+        let removed = &mut self.slots[hand];
+        removed.asset = None;
+        self.entries.remove(&removed.key);
+        self.free.push(hand);
+        true
     }
 }
 
@@ -243,6 +296,19 @@ mod tests {
         assert!(!made_by(&store, key("c"), 10));
         assert!(!made_by(&store, key("d"), 10));
         assert!(made_by(&store, key("b"), 10));
+    }
+
+    #[test]
+    fn a_hit_keeps_an_image_through_many_evictions_and_freed_slots_are_reused() {
+        let store = ImageStore::new(4 * 10 * 10 * 4);
+        made_by(&store, key("kept"), 10);
+        for round in 0..64 {
+            assert!(!made_by(&store, key("kept"), 10), "round {round}: the image in use stays");
+            assert!(made_by(&store, key(&format!("passing {round}")), 10));
+        }
+        let held = store.lock();
+        assert!(held.images.slots.len() <= 5, "{} slots for four images", held.images.slots.len());
+        assert!(held.images.bytes <= 4 * 10 * 10 * 4);
     }
 
     #[test]

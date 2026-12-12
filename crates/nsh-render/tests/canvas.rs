@@ -39,12 +39,10 @@ fn drawing(ops: Vec<CanvasOp>) -> Drawing {
     Drawing { ops, ..Default::default() }
 }
 
-/// A canvas box of `size` points at `pixel_ratio`, holding `drawing`.
 fn item(size: f32, pixel_ratio: f32, rtl: bool, drawing: Drawing) -> CanvasItem {
     CanvasItem { size: ListSize::new(size, size), pixel_ratio, drawing: Arc::new(drawing), slots: Vec::new(), rtl }
 }
 
-/// A list of WIDTH x HEIGHT pixels: an optional background, then the canvas at the origin.
 fn canvas_list(background: Option<Rgba>, canvas: Drawing) -> DisplayList {
     let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 1.0, Rgba::BLACK);
     if let Some(color) = background {
@@ -53,7 +51,7 @@ fn canvas_list(background: Option<Rgba>, canvas: Drawing) -> DisplayList {
             paint: Paint::solid(color),
         });
     }
-    list.push(DisplayItem::Canvas(item(WIDTH as f32, 1.0, false, canvas)));
+    list.push(DisplayItem::Canvas(Box::new(item(WIDTH as f32, 1.0, false, canvas))));
     list
 }
 
@@ -89,8 +87,6 @@ fn is_ink(pixel: [u8; 4]) -> bool {
     pixel[0] > 100 || pixel[1] > 100 || pixel[2] > 100
 }
 
-/// A directory of assets: `images/split.png` (red left half, blue right) and `images/split.svg`
-/// (a red left half of a 10 x 10 picture).
 fn assets(name: &str) -> PathBuf {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("canvas-assets-{name}"));
     let images = root.join("images");
@@ -180,7 +176,6 @@ fn a_transform_between_two_line_tos_does_not_move_the_earlier_point() {
             CanvasOp::Fill(None, FillRule::NonZero),
         ]),
     ));
-    // The second point was added under the translation: the triangle is (10,10), (50,10), (50,40).
     assert_eq!(pixel(&frame, 30, 20), WHITE, "inside the triangle");
     assert_eq!(pixel(&frame, 20, 35), BLACK, "outside it, left of the slanted edge");
 }
@@ -318,7 +313,6 @@ fn a_conic_gradient_with_a_start_angle_starts_there() {
             CanvasOp::FillRect([n(0.0), n(0.0), n(100.0), n(100.0)]),
         ]),
     ));
-    // Just clockwise of straight down; the pixel on the other side of that line shows the last color.
     let start = pixel(&frame, 49, 82);
     assert!(start[0] > 200 && start[2] < 60, "red below the center, where the start angle is: {start:?}");
     let half = pixel(&frame, 50, 18);
@@ -411,7 +405,7 @@ fn clear_rect_and_destination_out_work_on_a_canvas_placed_away_from_the_origin()
         });
         list.push(DisplayItem::Save);
         list.push(DisplayItem::Translate { x: 30.0, y: 30.0 });
-        list.push(DisplayItem::Canvas(item(60.0, 1.0, false, drawing(ops))));
+        list.push(DisplayItem::Canvas(Box::new(item(60.0, 1.0, false, drawing(ops)))));
         list.push(DisplayItem::Restore);
         paint(&list)
     };
@@ -541,7 +535,7 @@ fn a_dash_pattern_alternates_on_and_off() {
 #[test]
 fn a_pixel_ratio_of_two_scales_fills_and_strokes() {
     let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 2.0, Rgba::BLACK);
-    list.push(DisplayItem::Canvas(item(
+    list.push(DisplayItem::Canvas(Box::new(item(
         100.0,
         2.0,
         false,
@@ -552,7 +546,7 @@ fn a_pixel_ratio_of_two_scales_fills_and_strokes() {
             CanvasOp::StrokeStyle(white()),
             CanvasOp::StrokeRect([n(20.0), n(20.0), n(20.0), n(20.0)]),
         ]),
-    )));
+    ))));
     let frame = paint(&list);
     assert_eq!(pixel(&frame, 25, 25), WHITE, "the point (10,10) is device (20,20)");
     assert_eq!(pixel(&frame, 45, 25), BLACK, "past the filled square");
@@ -665,7 +659,7 @@ fn fill_text_aligns_its_ink_to_the_x_it_is_given() {
     let font = CanvasFont { size: Points(20.0), ..Default::default() };
     let ink_columns = |align: CanvasTextAlign, rtl: bool| {
         let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 1.0, Rgba::BLACK);
-        list.push(DisplayItem::Canvas(item(
+        list.push(DisplayItem::Canvas(Box::new(item(
             WIDTH as f32,
             1.0,
             rtl,
@@ -675,7 +669,7 @@ fn fill_text_aligns_its_ink_to_the_x_it_is_given() {
                 CanvasOp::TextAlign(align),
                 CanvasOp::FillText { text: Arc::from("Hi"), x: n(50.0), y: n(60.0), max_width: None },
             ]),
-        )));
+        ))));
         let frame = paint(&list);
         let columns: Vec<u32> = (0..WIDTH).filter(|&x| (0..HEIGHT).any(|y| is_ink(pixel(&frame, x, y)))).collect();
         assert!(!columns.is_empty(), "text ink for {align:?}");
@@ -761,7 +755,7 @@ fn an_unbalanced_save_does_not_reach_the_views_after_it() {
     let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Save);
     list.push(DisplayItem::Translate { x: 30.0, y: 30.0 });
-    list.push(DisplayItem::Canvas(item(
+    list.push(DisplayItem::Canvas(Box::new(item(
         60.0,
         1.0,
         false,
@@ -771,7 +765,7 @@ fn an_unbalanced_save_does_not_reach_the_views_after_it() {
             CanvasOp::FillStyle(rgb(255, 0, 0)),
             CanvasOp::FillRect([n(0.0), n(0.0), n(10.0), n(10.0)]),
         ]),
-    )));
+    ))));
     list.push(DisplayItem::Restore);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 10.0, 10.0),
@@ -823,7 +817,7 @@ fn animated_slots_read_their_values() {
         ]),
     );
     canvas.slots = vec![CanvasValue::Number(20.0), CanvasValue::Color(Rgba::new(255, 0, 0, 255))];
-    list.push(DisplayItem::Canvas(canvas));
+    list.push(DisplayItem::Canvas(Box::new(canvas)));
     let frame = paint(&list);
     assert_eq!(pixel(&frame, 10, 5), RED, "the color slot paints the fill");
     assert_eq!(pixel(&frame, 30, 5), BLACK, "the number slot is the rectangle's width of 20");
@@ -847,7 +841,7 @@ fn an_svg_image_fits_by_cover_and_by_center() {
     };
     let frame_of = |fit: ImageFit| {
         let mut list = DisplayList::new(ListSize::new(20.0, 40.0), 1.0, Rgba::BLACK);
-        list.push(DisplayItem::Image(svg_item(fit)));
+        list.push(DisplayItem::Image(Box::new(svg_item(fit))));
         let mut out = vec![0; 20 * 40 * 4];
         let mut painter = Painter::new();
         assert!(painter.preload(&list).is_empty());
@@ -880,7 +874,7 @@ fn a_canvas_inside_a_scale_scales_its_shadow() {
     scale[0] = 2.0;
     scale[5] = 2.0;
     list.push(DisplayItem::Concat(Matrix(scale)));
-    list.push(DisplayItem::Canvas(item(
+    list.push(DisplayItem::Canvas(Box::new(item(
         50.0,
         1.0,
         false,
@@ -890,7 +884,7 @@ fn a_canvas_inside_a_scale_scales_its_shadow() {
             CanvasOp::FillStyle(white()),
             CanvasOp::FillRect([n(5.0), n(5.0), n(10.0), n(10.0)]),
         ]),
-    )));
+    ))));
     list.push(DisplayItem::Restore);
     let frame = paint(&list);
     assert_eq!(
@@ -906,7 +900,7 @@ fn a_canvas_with_a_transform_set_is_relative_to_its_own_origin() {
     let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Save);
     list.push(DisplayItem::Translate { x: 30.0, y: 30.0 });
-    list.push(DisplayItem::Canvas(item(
+    list.push(DisplayItem::Canvas(Box::new(item(
         60.0,
         1.0,
         false,
@@ -916,7 +910,7 @@ fn a_canvas_with_a_transform_set_is_relative_to_its_own_origin() {
             CanvasOp::FillStyle(white()),
             CanvasOp::FillRect([n(0.0), n(0.0), n(10.0), n(10.0)]),
         ]),
-    )));
+    ))));
     list.push(DisplayItem::Restore);
     let frame = paint(&list);
     assert_eq!(pixel(&frame, 45, 45), WHITE, "set relative to the canvas's origin, at (40,40) in the frame");
@@ -972,7 +966,6 @@ fn conic_frame(start: f32) -> Vec<u8> {
     ))
 }
 
-/// The pixel `degrees` around the circle of radius 40 about the center (clockwise from 3 o'clock).
 fn around(frame: &[u8], degrees: f32) -> [u8; 4] {
     let a = degrees.to_radians();
     pixel(frame, (50.0 + 40.0 * a.cos()) as u32, (50.0 + 40.0 * a.sin()) as u32)
@@ -1006,7 +999,6 @@ fn a_conic_gradient_with_a_quarter_turn_starts_there() {
     assert!(before_end[2] > 235 && before_end[0] < 20, "blue 10 degrees before the end: {before_end:?}");
 }
 
-/// A whole canvas painted white, then `ops` under a composite: the background behind is green.
 fn cleared_by(ops: Vec<CanvasOp>) -> Vec<u8> {
     let mut all = vec![CanvasOp::FillStyle(white()), CanvasOp::FillRect([n(0.0), n(0.0), n(100.0), n(100.0)])];
     all.extend(ops);
@@ -1105,7 +1097,6 @@ fn a_shadowed_gradient_text_under_destination_in_keeps_the_shadow_too() {
 
 #[test]
 fn an_svg_draw_image_takes_its_source_rectangle() {
-    // split.svg is red on its left half. Its left two units alone fill the destination red; past it is the background.
     let list = canvas_list(
         None,
         drawing(vec![draw_image("asset:/images/split.svg", svg_source(0.0, 0.0, 2.0, 10.0), [0.0, 0.0, 40.0, 40.0])]),
@@ -1120,8 +1111,6 @@ fn an_svg_draw_image_takes_its_source_rectangle() {
 
 #[test]
 fn an_svg_draw_image_casts_its_shadow() {
-    // The left half of split.svg is red, the right half empty: a green shadow offset by 10 shows where the
-    // empty half is.
     let list = canvas_list(
         None,
         drawing(vec![
@@ -1137,7 +1126,6 @@ fn an_svg_draw_image_casts_its_shadow() {
     assert!(shadow[1] > 200 && shadow[0] < 60, "the SVG's shadow past its red half: {shadow:?}");
 }
 
-/// The source rectangle of an SVG draw, in the SVG's units.
 fn svg_source(x: f32, y: f32, w: f32, h: f32) -> Option<Bounds<ScaledPixels>> {
     Some(Bounds::new(point(ScaledPixels(x), ScaledPixels(y)), GSize::new(ScaledPixels(w), ScaledPixels(h))))
 }
@@ -1178,7 +1166,6 @@ fn an_svg_source_with_a_nan_is_refused() {
 
 #[test]
 fn an_svg_source_outside_the_image_draws_only_the_part_inside() {
-    // The source starts 5 units left of the SVG: its red half lands at the right half of the destination.
     let list = canvas_list(
         None,
         drawing(vec![draw_image("asset:/images/split.svg", svg_source(-5.0, 0.0, 10.0, 10.0), [0.0, 0.0, 40.0, 40.0])]),
@@ -1191,7 +1178,6 @@ fn an_svg_source_outside_the_image_draws_only_the_part_inside() {
 
 #[test]
 fn an_svg_shadow_is_clipped_by_its_own_source_rectangle() {
-    // The red left 5 units are the source; the 10-unit offset moves the shadow to x in [10, 30), past the drawing.
     let list = canvas_list(
         None,
         drawing(vec![
@@ -1206,11 +1192,10 @@ fn an_svg_shadow_is_clipped_by_its_own_source_rectangle() {
     assert!(shadow[1] > 200 && shadow[0] < 60, "the shadow of the source, past the drawing: {shadow:?}");
 }
 
-/// The green pixels on the middle row of an SVG's shadow, blurred 8 points, drawn at `pixel_ratio`.
 fn svg_shadow_green(pixel_ratio: f32) -> usize {
     let side = (100.0 * pixel_ratio).round() as u32;
     let mut list = DisplayList::new(ListSize::new(side as f32, side as f32), pixel_ratio, Rgba::BLACK);
-    list.push(DisplayItem::Canvas(item(
+    list.push(DisplayItem::Canvas(Box::new(item(
         100.0,
         pixel_ratio,
         false,
@@ -1220,7 +1205,7 @@ fn svg_shadow_green(pixel_ratio: f32) -> usize {
             CanvasOp::ShadowBlur(Points(8.0)),
             draw_image("asset:/images/split.svg", None, [0.0, 0.0, 20.0, 20.0]),
         ]),
-    )));
+    ))));
     let mut painter = painter_with(assets("svg-shadow-ratio"));
     assert!(painter.preload(&list).is_empty());
     let out = render_sized(&mut painter, &list, side);
@@ -1236,7 +1221,6 @@ fn render_sized(painter: &mut Painter, list: &DisplayList, side: u32) -> Vec<u8>
 
 #[test]
 fn an_svg_shadow_blur_is_read_in_device_pixels_at_any_pixel_ratio() {
-    // A blur of 8 points is 8 device pixels at ratio 1 and 16 at ratio 2, so the shadow's extent doubles with it.
     let one = svg_shadow_green(1.0);
     let two = svg_shadow_green(2.0);
     assert!(two.abs_diff(2 * one) <= 4 + one / 5, "ratio 2 shows {two} green pixels, ratio 1 shows {one}");
@@ -1255,14 +1239,12 @@ fn an_svg_shadow_shares_the_layer_of_a_whole_canvas_composite() {
     );
     let mut painter = painter_with(assets("svg-shadow-copy"));
     let out = render(&mut painter, &list);
-    // The SVG's left half is red, at x 0..10 here, so its shadow is at 10..20.
     assert_eq!(pixel(&out, 5, 10), RED, "the copy keeps the image");
     assert_eq!(pixel(&out, 15, 10), GREEN, "the copy keeps the shadow");
 }
 
 #[test]
 fn an_svg_shadow_is_not_cut_at_the_clip_edge() {
-    // The source's red is 5 units wide, so the shadow's clip edge is at x = 30 once offset by 10. Its blur reaches past it.
     let list = canvas_list(
         None,
         drawing(vec![

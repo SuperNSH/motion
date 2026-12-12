@@ -293,10 +293,7 @@ pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Valu
 
 fn write_scratch(scratch: &Path, app: &Path, config: &Map<String, Value>, entry: &Path) -> Result<(), Error> {
     write_config(scratch, config, entry)?;
-    write_modules(&scratch.join("nsh-motion"), TSX_FILES)?;
-    write_modules(&scratch.join("nsh-motion"), PLAYER_FILES)?;
-    write_modules(&scratch.join("nsh-motion"), WEBGPU_SHIM)?;
-    write_modules(&scratch.join("nsh-webgpu"), WEBGPU_TSX)?;
+    link_modules(&module_cache(&scratch_root())?, scratch)?;
     let wrapper = format!("import {};\n", import_literal(scratch, entry));
     std::fs::write(scratch.join("wrapper.tsx"), wrapper).map_err(|e| Error::io("writing the build's entry", e))?;
     copy_locales(app, scratch)?;
@@ -308,6 +305,57 @@ pub(crate) fn write_config(dir: &Path, config: &Map<String, Value>, entry: &Path
     let text = serde_json::to_string_pretty(&Value::Object(config.clone()))
         .map_err(|e| Error::bundle(entry, format!("nsh.json: {e}")))?;
     std::fs::write(dir.join("nsh.json"), text).map_err(|e| Error::io("writing the build's nsh.json", e))
+}
+
+type Modules = &'static [(&'static str, &'static str)];
+
+const MODULE_DIRS: [(&str, &[Modules]); 2] =
+    [("nsh-motion", &[TSX_FILES, PLAYER_FILES, WEBGPU_SHIM]), ("nsh-webgpu", &[WEBGPU_TSX])];
+
+fn module_cache(root: &Path) -> Result<PathBuf, Error> {
+    let mut hasher = blake3::Hasher::new();
+    for (dir, groups) in MODULE_DIRS {
+        for (name, source) in groups.iter().copied().flatten() {
+            for part in [dir, name, source] {
+                hasher.update(&(part.len() as u64).to_le_bytes());
+                hasher.update(part.as_bytes());
+            }
+        }
+    }
+    let cache = root.join(format!("nsh-motion-modules-{}", &hasher.finalize().to_hex()[..16]));
+    if cache.is_dir() {
+        return Ok(cache);
+    }
+    let staging = tempfile::Builder::new()
+        .prefix("nsh-motion-modules-")
+        .tempdir_in(root)
+        .map_err(|e| Error::io("creating the module cache", e))?;
+    for (dir, groups) in MODULE_DIRS {
+        for files in groups {
+            write_modules(&staging.path().join(dir), files)?;
+        }
+    }
+    // why: a concurrent build may publish the same cache first; its files are identical, so losing the rename is fine.
+    if std::fs::rename(staging.path(), &cache).is_err() && !cache.is_dir() {
+        return Err(Error::io("publishing the module cache", std::io::Error::other(cache.display().to_string())));
+    }
+    Ok(cache)
+}
+
+fn link_modules(cache: &Path, scratch: &Path) -> Result<(), Error> {
+    for (dir, groups) in MODULE_DIRS {
+        for (name, source) in groups.iter().copied().flatten() {
+            let to = scratch.join(dir).join(name);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| Error::io("creating the build directory", e))?;
+            }
+            if std::fs::hard_link(cache.join(dir).join(name), &to).is_err() {
+                std::fs::write(&to, source)
+                    .map_err(|e| Error::io(format!("writing the authoring module ({name})"), e))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn write_modules(dir: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
@@ -489,6 +537,31 @@ mod tests {
         let relative = relative_path(&base, &target).unwrap();
         assert_eq!(relative, PathBuf::from("../c/file.tsx"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_module_cache_is_written_once_and_linked_into_each_build() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = super::module_cache(root.path()).unwrap();
+        let index = cache.join("nsh-motion/index.tsx");
+        std::fs::write(&index, "marked").unwrap();
+        assert_eq!(super::module_cache(root.path()).unwrap(), cache);
+        assert_eq!(std::fs::read_to_string(&index).unwrap(), "marked", "a second build reuses the cache");
+        let caches = std::fs::read_dir(root.path()).unwrap().count();
+        assert_eq!(caches, 1, "no staging directory is left behind");
+
+        std::fs::write(&index, super::TSX_FILES[0].1).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        super::link_modules(&cache, scratch.path()).unwrap();
+        for (dir, groups) in super::MODULE_DIRS {
+            for (name, source) in groups.iter().copied().flatten() {
+                assert_eq!(
+                    std::fs::read_to_string(scratch.path().join(dir).join(name)).unwrap(),
+                    *source,
+                    "{dir}/{name}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,8 +1,9 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
     sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
 };
+
+use rustc_hash::FxHashMap;
 
 use nsh_core::{
     geometry::{Percentage, Points, Size},
@@ -36,7 +37,7 @@ pub enum RenderedFrame {
 }
 
 pub struct Gpu {
-    pipelines: Mutex<HashMap<u64, Arc<wgpu::RenderPipeline>>>,
+    pipelines: Mutex<FxHashMap<u64, Arc<wgpu::RenderPipeline>>>,
 }
 
 struct Device {
@@ -52,7 +53,7 @@ struct Device {
 
 impl Gpu {
     pub fn lazy() -> Arc<Gpu> {
-        Arc::new(Gpu { pipelines: Mutex::new(HashMap::new()) })
+        Arc::new(Gpu { pipelines: Mutex::new(FxHashMap::default()) })
     }
 
     pub fn available(&self) -> bool {
@@ -75,13 +76,7 @@ impl Gpu {
             return Err(format!("the shader's uniforms take {words} words, the layer holds {}", item.words.len()));
         }
         let device = self.open()?;
-        // why: wgpu 30 error scopes are per thread, so another worker's errors on the shared device stay out of this frame.
-        let scope = device.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let frame = self.render_on(device, item, inputs, resident);
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(format!("the GPU refused the shader frame: {error}"));
-        }
-        frame
+        self.render_on(device, item, inputs, resident)
     }
 
     fn render_on(
@@ -110,14 +105,14 @@ impl Gpu {
         });
         device.queue.write_buffer(&builtins_buffer, 0, &builtins_bytes);
         let uniform_buffer = (item.shader.uniform_size() > 0).then(|| {
-            let bytes: Vec<u8> = item.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let bytes: &[u8] = bytemuck::cast_slice(&item.words);
             let buffer = device.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("nsh shader uniforms"),
                 size: bytes.len() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            device.queue.write_buffer(&buffer, 0, &bytes);
+            device.queue.write_buffer(&buffer, 0, bytes);
             buffer
         });
 

@@ -920,6 +920,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "cty"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b365fabc795046672053e29c954733ec3b05e4be654ab130fe8f1f94d7051f35"
+
+[[package]]
 name = "curve25519-dalek"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1208,7 +1214,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1427,7 +1433,7 @@ checksum = "7faf4684e58845f735514afb09ff7404ab7c26faf9f4d84dbc783a691256ee07"
 dependencies = [
  "io-lifetimes 2.0.4",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2158,7 +2164,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "174362052ac8354d7e0c8be593872c476f204f83e6c4987d9ba760a3d801de26"
 dependencies = [
  "io-lifetimes 3.0.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2388,6 +2394,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+ "cty",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2506,6 +2522,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]
@@ -2892,8 +2917,11 @@ dependencies = [
  "blake3",
  "clap",
  "ctrlc",
+ "glam",
  "libc",
+ "libmimalloc-sys",
  "log",
+ "mimalloc",
  "nsh-base",
  "nsh-bundler",
  "nsh-core",
@@ -2912,6 +2940,7 @@ dependencies = [
  "ratex-layout",
  "ratex-parser",
  "ratex-types",
+ "rustc-hash 2.1.4",
  "rustls",
  "same-file",
  "serde_json",
@@ -2931,6 +2960,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "bytemuck",
  "glam",
  "gltf",
  "image",
@@ -2938,6 +2968,7 @@ dependencies = [
  "nsh-motion-3d",
  "png",
  "pollster",
+ "rustc-hash 2.1.4",
  "serde_json",
  "skrifa",
  "wgpu",
@@ -2963,6 +2994,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "blake3",
+ "bytemuck",
  "log",
  "nsh-core",
  "nsh-gpu",
@@ -2973,6 +3005,7 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal",
  "pollster",
+ "rustc-hash 2.1.4",
  "wgpu",
 ]
 
@@ -2982,6 +3015,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "nsh-core",
+ "rustc-hash 2.1.4",
 ]
 
 [[package]]
@@ -3036,17 +3070,21 @@ dependencies = [
 [[package]]
 name = "nsh-webgpu"
 version = "0.2.0"
-source = "git+https://github.com/SuperNSH/webgpu?rev=0cf9b5a#0cf9b5aec9d13d9df40d1012274dde1e008a45fe"
+source = "git+https://github.com/SuperNSH/webgpu?rev=568900e#568900e2988af8dabff235a8e971de1d5f6c16f6"
 dependencies = [
  "ash",
+ "bytemuck",
  "image",
  "nsh-core",
  "objc2",
  "objc2-io-surface",
  "objc2-metal",
+ "parking_lot",
  "pollster",
+ "rustc-hash 2.1.4",
  "serde",
  "serde_json",
+ "smallvec",
  "wgpu",
  "windows",
 ]
@@ -5259,7 +5297,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5383,7 +5421,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
 dependencies = [
  "annotate-snippets",
- "base64 0.23.1",
+ "base64 0.22.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",
@@ -6007,7 +6045,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6925,7 +6963,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7145,7 +7183,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "18e241e21bf0690cf99541caedf959c02c24f36f0bafec8f142ed4e6505ba774"
 dependencies = [
  "bitflags 2.13.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

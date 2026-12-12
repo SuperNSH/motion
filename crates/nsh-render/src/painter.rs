@@ -1,7 +1,6 @@
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    collections::HashMap,
     f32::consts::FRAC_PI_2,
     path::Path,
     path::PathBuf,
@@ -16,6 +15,7 @@ use nsh_scene::{
         Rect as SceneRect, TextItem,
     },
 };
+use rustc_hash::FxHashMap as HashMap;
 use skia_safe::{
     AlphaType, BlendMode, Blender, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, IRect, Image,
     ImageInfo, M44, MaskFilter, Matrix as SkMatrix, MipmapMode, Paint as SkPaint, PaintStyle, PathBuilder,
@@ -37,6 +37,7 @@ use crate::{
     gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame, picture_size},
     gpu_context::SharedGpuContext,
     gpu_lane::GpuLane,
+    gpu_yuv,
     hash::Fnv,
     images::{Asset, ImageStore, Key},
     text::{ParagraphSpec, SkiaTextLayout, align_fraction, paragraph_from_spec},
@@ -62,7 +63,7 @@ struct PrefixKey {
 
 struct PrefixSnapshot {
     key: PrefixKey,
-    items: Vec<DisplayItem>,
+    items: Arc<Vec<DisplayItem>>,
     image: Image,
     skipped: usize,
 }
@@ -82,7 +83,7 @@ struct PrevDisplayList {
     background: scene::Rgba,
     pixel_ratio_bits: u32,
     font_version: u32,
-    items: Vec<DisplayItem>,
+    items: Arc<Vec<DisplayItem>>,
 }
 
 pub trait TextureSource: Send + Sync {
@@ -131,8 +132,8 @@ impl Painter {
             registry: Arc::new(FontRegistry::new(false)),
             surface: None,
             surface_size: (0, 0),
-            paragraphs: HashMap::new(),
-            failed_images: HashMap::new(),
+            paragraphs: HashMap::default(),
+            failed_images: HashMap::default(),
             store: ImageStore::default(),
             bounded_layers: true,
             pixel_ratio: 1.0,
@@ -148,7 +149,7 @@ impl Painter {
             shader_readbacks: 0,
             lane: None,
             texture_source: None,
-            resident: HashMap::new(),
+            resident: HashMap::default(),
             from_pictures: Vec::new(),
         }
     }
@@ -250,6 +251,25 @@ impl Painter {
         total: u32,
         out: &mut [u8],
     ) -> Result<(), RenderError> {
+        self.paint_blended_as(parts, total, out, AlphaType::Unpremul)
+    }
+
+    pub fn paint_blended_premultiplied(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        out: &mut [u8],
+    ) -> Result<(), RenderError> {
+        self.paint_blended_as(parts, total, out, AlphaType::Premul)
+    }
+
+    fn paint_blended_as(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        out: &mut [u8],
+        alpha: AlphaType,
+    ) -> Result<(), RenderError> {
         let Some(shared) = self.lane.as_ref().map(GpuLane::shared) else {
             return Err(RenderError::GpuRenderer { message: "a CPU painter blends on the CPU".to_owned() });
         };
@@ -258,7 +278,8 @@ impl Painter {
         };
         let (width, height) = frame_bytes(first, out)?;
         let _queue = shared.lock_queue();
-        let read = self.accumulate_parts(parts, total, (width, height)).map(|()| self.lane_mut().read_accumulator(out));
+        let read =
+            self.accumulate_parts(parts, total, (width, height)).map(|()| self.lane_mut().read_accumulator(out, alpha));
         self.end_lane_frame();
         if !read? {
             return Err(RenderError::Readback { width: width as u32, height: height as u32 });
@@ -337,6 +358,35 @@ impl Painter {
             return Err(RenderError::Readback { width: width as u32, height: height as u32 });
         }
         Ok(())
+    }
+
+    pub fn paint_yuv(&mut self, list: &DisplayList, planar: bool, out: &mut [u8]) -> Result<bool, RenderError> {
+        let width = list.size().width.round().max(1.0) as u32;
+        let height = list.size().height.round().max(1.0) as u32;
+        let Some(lane) = self.lane.as_mut().filter(|_| gpu_yuv::fits(width, height)) else {
+            return Ok(false);
+        };
+        let failed = RenderError::Readback { width, height };
+        if out.len() as u64 != u64::from(width) * u64::from(height) * 3 / 2 {
+            return Err(failed);
+        }
+        let shared = lane.shared();
+        let _queue = shared.lock_queue();
+        let texture = lane.shared_texture((width, height));
+        let target = lane.texture_surface(&texture).ok_or(RenderError::Surface { width, height })?;
+        let converted = self.draw_list_on(list, true, Some(target)).and_then(|mut surface| {
+            let lane = self.lane_mut();
+            if !lane.hand_back(&mut surface) {
+                return Err(RenderError::Readback { width, height });
+            }
+            drop(surface);
+            lane.read_yuv(&texture, planar, out).map_err(|message| RenderError::GpuRenderer { message })
+        });
+        self.end_lane_frame();
+        if converted.is_err() {
+            self.invalidate_prefix_cache();
+        }
+        converted.map(|()| true)
     }
 
     fn lane_mut(&mut self) -> &mut GpuLane {
@@ -450,7 +500,7 @@ impl Painter {
                 && key.pixel_ratio_bits == pixel_ratio_bits
                 && key.font_version == version
                 && items.len() >= key.prefix_len
-                && items[..key.prefix_len].iter().zip(&cached.items).all(|(a, b)| display_item_eq(a, b))
+                && items[..key.prefix_len].iter().zip(cached.items.iter()).all(|(a, b)| display_item_eq(a, b))
         });
         let cached = if cached_hit {
             self.prefix_cache.take()
@@ -474,7 +524,7 @@ impl Painter {
                             prev.items.len() >= start_from
                                 && prev.items[..start_from]
                                     .iter()
-                                    .zip(&cached.items)
+                                    .zip(cached.items.iter())
                                     .all(|(a, b)| display_item_eq(a, b))
                         }
                         None => true,
@@ -518,7 +568,7 @@ impl Painter {
         }
         self.prefix_hits += hit_count_inc;
         if let Some((prefix_len, image, skipped)) = new_snapshot {
-            let prefix_items = items[..prefix_len].to_vec();
+            let prefix_items = list.shared_items();
             self.prefix_cache = Some(PrefixSnapshot {
                 key: PrefixKey {
                     width,
@@ -544,7 +594,7 @@ impl Painter {
             background,
             pixel_ratio_bits,
             font_version: version,
-            items: items.to_vec(),
+            items: list.shared_items(),
         });
         Ok(surface)
     }
@@ -658,10 +708,12 @@ impl Painter {
                             paint.set_blend_mode(sk_blend(*blend));
                         }
                     }
-                    let bounds = match blend {
-                        LayerBlend::Css(nsh_core::BlendMode::Normal) => self.bounded(canvas, &[], rest),
-                        _ => None,
-                    };
+                    // why: DstIn erases what is below wherever the layer is empty, so a matte must cover the whole clip.
+                    let straight = canvas.local_to_device_as_3x3().is_scale_translate();
+                    let bounds = (*blend == LayerBlend::Css(nsh_core::BlendMode::Normal)
+                        || (straight && bounds::keeps_what_is_below(*blend)))
+                    .then(|| self.bounded(canvas, &[], rest))
+                    .flatten();
                     save_layer(canvas, &paint, bounds);
                 }
                 DisplayItem::BackdropFilter { filters, alpha } => draw_backdrop(canvas, filters, *alpha),
@@ -2335,7 +2387,7 @@ mod tests {
             list.push(DisplayItem::BackdropFilter { filters: vec![LayerFilter::Blur { sigma: 1.0 }], alpha: 0.5 });
             list.push(DisplayItem::Restore);
             list.push(DisplayItem::Restore);
-            list.push(DisplayItem::Image(ImageItem {
+            list.push(DisplayItem::Image(Box::new(ImageItem {
                 rect: SceneRect::new(8.0, 8.0, 16.0, 16.0),
                 radii: Radii::default(),
                 key: Arc::from("shared-gpu-key"),
@@ -2353,7 +2405,7 @@ mod tests {
                     rgba: Arc::new(rgba.repeat(4)).into(),
                     premultiplied: false,
                 })),
-            }));
+            })));
             list.push(DisplayItem::FillRect {
                 rect: SceneRect::new(suffix_x, 40.0, 10.0, 10.0),
                 paint: Fill::solid(Rgba::WHITE),
@@ -2499,6 +2551,64 @@ mod tests {
         assert!(worst <= 1, "the blend differs by up to {worst}");
     }
 
+    #[test]
+    fn gpu_yuv_frames_match_the_cpu_conversion_of_the_premultiplied_paint_byte_for_byte() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let (width, height) = (160usize, 120usize);
+        for seed in 1..4 {
+            let list = filtered_scene(seed);
+            let mut premultiplied = vec![0u8; width * height * 4];
+            gpu.paint_premultiplied(&list, &mut premultiplied).expect("a premultiplied GPU paint");
+            for planar in [false, true] {
+                let mut expected = vec![0u8; width * height * 3 / 2];
+                let convert =
+                    if planar { nsh_media::yuv420p_from_premultiplied } else { nsh_media::nv12_from_premultiplied };
+                convert(&premultiplied, width, height, &mut expected).expect("a CPU conversion");
+                let mut on_gpu = vec![0u8; expected.len()];
+                assert!(gpu.paint_yuv(&list, planar, &mut on_gpu).expect("a GPU YUV paint"), "160x120 fits");
+                let off = expected.iter().zip(&on_gpu).filter(|(a, b)| a != b).count();
+                assert_eq!(off, 0, "seed {seed}, planar {planar}: {off} bytes differ");
+            }
+        }
+        let mut odd = vec![0u8; 162 * 120 * 3 / 2];
+        let mut list = DisplayList::new(scene::Size::new(162.0, 120.0), 1.0, Rgba::BLACK);
+        list.push(DisplayItem::FillRect {
+            rect: SceneRect::new(0.0, 0.0, 10.0, 10.0),
+            paint: Fill::solid(Rgba::WHITE),
+        });
+        assert!(!gpu.paint_yuv(&list, true, &mut odd).expect("a refusal"), "a width off the 8 pixel blocks falls back");
+    }
+
+    #[test]
+    fn a_painter_keeps_the_items_it_painted_without_copying_them() {
+        let list = filtered_scene(1);
+        let mut painter = Painter::new();
+        let mut out = vec![0u8; 160 * 120 * 4];
+        painter.paint(&list, &mut out).expect("a CPU paint");
+        let held = painter.prev_list.as_ref().expect("the painted list").items.clone();
+        assert!(Arc::ptr_eq(&held, &list.shared_items()), "the painter shares the list's items");
+    }
+
+    #[test]
+    fn a_premultiplied_gpu_blend_is_the_premultiplied_paint() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let list = filtered_scene(1);
+        let mut painted = vec![0u8; 160 * 120 * 4];
+        let mut blended = vec![0u8; 160 * 120 * 4];
+        gpu.paint_premultiplied(&list, &mut painted).expect("a premultiplied GPU paint");
+        gpu.paint_blended_premultiplied(&[(list.clone(), 2), (list, 2)], 4, &mut blended).expect("a GPU blend");
+        let worst = painted.iter().zip(&blended).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 1, "the premultiplied blend differs by up to {worst}");
+        assert!(
+            blended.as_chunks::<4>().0.iter().all(|pixel| pixel[..3].iter().all(|channel| *channel <= pixel[3])),
+            "every channel is at most its alpha"
+        );
+    }
+
     fn shader_item(source: &str, role: ShaderRole, width: f32, height: f32) -> scene::ShaderItem {
         let shader = Shader::compile(source).expect("the program compiles");
         let layer = ShaderLayer::new(shader, &[], &mut Vec::new()).with_role(role).with_progress(Percentage(0.5), None);
@@ -2533,8 +2643,8 @@ mod tests {
         );
         list.push(DisplayItem::Save);
         list.push(DisplayItem::Translate { x: 10.0, y: 10.0 });
-        list.push(DisplayItem::ShaderBackdrop { item: backdrop.clone() });
-        list.push(DisplayItem::ShaderFill { item: backdrop, radii: Radii::uniform(8.0) });
+        list.push(DisplayItem::ShaderBackdrop { item: Box::new(backdrop.clone()) });
+        list.push(DisplayItem::ShaderFill { item: Box::new(backdrop), radii: Radii::uniform(8.0) });
         list.push(DisplayItem::Restore);
         let mut effect = shader_item(
             "fn shade(uv: vec2f) -> vec4f { let c = sample_content(uv); return vec4f(c.g, c.b, c.r, c.a); }",
@@ -2545,7 +2655,7 @@ mod tests {
         effect.overflow = 4.0;
         list.push(DisplayItem::Save);
         list.push(DisplayItem::Translate { x: 86.0, y: 8.0 });
-        list.push(DisplayItem::SaveLayerShader { item: effect });
+        list.push(DisplayItem::SaveLayerShader { item: Box::new(effect) });
         list.push(DisplayItem::FillRRect {
             rect: SceneRect::new(shift * 0.5, 4.0, 44.0, 40.0),
             radii: Radii::uniform(14.0),
@@ -2568,7 +2678,7 @@ mod tests {
         transition.from = Some(Arc::new(before));
         list.push(DisplayItem::Save);
         list.push(DisplayItem::Translate { x: 20.0, y: 64.0 });
-        list.push(DisplayItem::SaveLayerShader { item: transition });
+        list.push(DisplayItem::SaveLayerShader { item: Box::new(transition) });
         list.push(DisplayItem::FillRect {
             rect: SceneRect::new(shift, 0.0, 80.0, 48.0),
             paint: Fill::solid(Rgba::new(40, 220, 120, 255)),
@@ -2648,7 +2758,7 @@ mod tests {
 
     fn resident_image_list() -> DisplayList {
         let mut list = DisplayList::new(SceneSize::new(16.0, 16.0), 1.0, Rgba::BLACK);
-        list.push(DisplayItem::Image(ImageItem {
+        list.push(DisplayItem::Image(Box::new(ImageItem {
             rect: SceneRect::new(0.0, 0.0, 16.0, 16.0),
             radii: Radii::default(),
             key: Arc::from("a resident picture"),
@@ -2666,7 +2776,7 @@ mod tests {
                 rgba: Arc::new(vec![255; 64]).into(),
                 premultiplied: true,
             })),
-        }));
+        })));
         list
     }
 

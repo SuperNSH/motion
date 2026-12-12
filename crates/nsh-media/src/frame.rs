@@ -11,6 +11,7 @@ use crate::{FrameSize, MediaError};
 pub enum FrameLayout {
     Rgba,
     Nv12,
+    Yuv420p,
 }
 
 impl FrameLayout {
@@ -18,13 +19,18 @@ impl FrameLayout {
         match self {
             Self::Rgba => "rgba",
             Self::Nv12 => "nv12",
+            Self::Yuv420p => "yuv420p",
         }
+    }
+
+    pub fn is_4_2_0(self) -> bool {
+        matches!(self, Self::Nv12 | Self::Yuv420p)
     }
 
     fn byte_len(self, size: FrameSize) -> usize {
         match self {
             Self::Rgba => size.rgba_len(),
-            Self::Nv12 => size.pixel_count() * 3 / 2,
+            Self::Nv12 | Self::Yuv420p => size.pixel_count() * 3 / 2,
         }
     }
 }
@@ -38,12 +44,22 @@ const POOL_IDLE_BUFFERS: usize = 16;
 
 impl BufferPool {
     pub fn take(&self, len: usize) -> Vec<u8> {
-        let mut buffer = self.lock().pop().unwrap_or_default();
+        let mut idle = self.lock();
+        let fits = idle
+            .iter()
+            .position(|buffer| buffer.len() == len)
+            .or_else(|| idle.iter().position(|buffer| buffer.capacity() >= len));
+        let Some(index) = fits else {
+            drop(idle);
+            return vec![0; len];
+        };
+        let mut buffer = idle.swap_remove(index);
+        drop(idle);
         buffer.resize(len, 0);
         buffer
     }
 
-    fn give(&self, buffer: Vec<u8>) {
+    pub fn give(&self, buffer: Vec<u8>) {
         let mut idle = self.lock();
         if idle.len() < POOL_IDLE_BUFFERS {
             idle.push(buffer);
@@ -126,8 +142,11 @@ impl Frame {
     }
 
     fn wrap(size: FrameSize, layout: FrameLayout, data: Vec<u8>, pool: Option<BufferPool>) -> Result<Self, MediaError> {
-        if layout == FrameLayout::Nv12 && !(size.width.is_multiple_of(2) && size.height.is_multiple_of(2)) {
-            return Err(MediaError::invalid_frame(format!("NV12 needs an even width and height, got {size}")));
+        if layout.is_4_2_0() && !(size.width.is_multiple_of(2) && size.height.is_multiple_of(2)) {
+            return Err(MediaError::invalid_frame(format!(
+                "{} needs an even width and height, got {size}",
+                layout.as_str()
+            )));
         }
         let expected = layout.byte_len(size);
         if data.len() != expected {
@@ -234,6 +253,28 @@ mod tests {
         drop(copy);
         let reused = pool.take(16);
         assert_eq!(reused.as_ptr(), address, "the last drop gives the buffer back");
+    }
+
+    #[test]
+    fn the_pool_hands_out_a_buffer_of_the_asked_length_before_one_it_must_grow() {
+        let pool = BufferPool::default();
+        let (large, small) = (pool.take(24), pool.take(16));
+        let (large_address, small_address) = (large.as_ptr(), small.as_ptr());
+        pool.give(large);
+        pool.give(small);
+        let again = pool.take(24);
+        assert_eq!(again.as_ptr(), large_address, "the buffer already 24 bytes long is reused");
+        let small_again = pool.take(16);
+        assert_eq!(small_again.as_ptr(), small_address);
+    }
+
+    #[test]
+    fn yuv420p_frames_are_three_halves_of_a_byte_a_pixel_and_need_even_sizes() {
+        let size = FrameSize::new(4, 2);
+        let frame = Frame::pooled(size, FrameLayout::Yuv420p, vec![0; 12], &BufferPool::default()).unwrap();
+        assert_eq!((frame.layout(), frame.byte_len()), (FrameLayout::Yuv420p, 12));
+        let odd = Frame::pooled(FrameSize::new(3, 2), FrameLayout::Yuv420p, vec![0; 9], &BufferPool::default());
+        assert_eq!(odd.unwrap_err().code(), crate::code::INVALID_FRAME);
     }
 
     #[test]

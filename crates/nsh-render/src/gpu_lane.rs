@@ -6,7 +6,12 @@ use skia_safe::{
     gpu::{self, BackendTexture, Budgeted, DirectContext, FlushInfo, Mipmapped, SurfaceOrigin},
 };
 
-use crate::{RenderError, gpu::SHARED_TEXTURE_USAGES, gpu_context::SharedGpuContext};
+use crate::{
+    RenderError,
+    gpu::SHARED_TEXTURE_USAGES,
+    gpu_context::SharedGpuContext,
+    gpu_yuv::{self, YuvBuffers},
+};
 
 const RESOURCE_CACHE_BYTES: usize = 512 << 20;
 const POOLED_TEXTURES: usize = 16;
@@ -21,6 +26,7 @@ pub(crate) struct GpuLane {
     borrowed: Vec<Borrowed>,
     pool: Vec<wgpu::Texture>,
     pooled: Vec<wgpu::Texture>,
+    yuv: Option<YuvBuffers>,
 }
 
 // why: one BackendTexture per image keeps Skia's layout tracking in one MutableTextureState and restores it once.
@@ -53,6 +59,7 @@ impl GpuLane {
             borrowed: Vec::new(),
             pool: Vec::new(),
             pooled: Vec::new(),
+            yuv: None,
         })
     }
 
@@ -184,6 +191,10 @@ impl GpuLane {
         Some(surface)
     }
 
+    pub(crate) fn read_yuv(&mut self, texture: &wgpu::Texture, planar: bool, out: &mut [u8]) -> Result<(), String> {
+        gpu_yuv::convert(self.shared, &mut self.yuv, texture, planar, out)
+    }
+
     pub(crate) fn hand_back(&mut self, surface: &mut Surface) -> bool {
         let state = handed_back_state(self.shared);
         self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_ok()
@@ -303,7 +314,8 @@ impl GpuLane {
         paint.set_blend_mode(BlendMode::Plus);
         paint.set_alpha_f(weight);
         accumulator.canvas().draw_image(&image, (0, 0), Some(&paint));
-        true
+        drop(image);
+        self.context.flush_surface(accumulator).is_ok()
     }
 
     #[cfg(target_os = "macos")]
@@ -318,11 +330,11 @@ impl GpuLane {
         true
     }
 
-    pub(crate) fn read_accumulator(&mut self, out: &mut [u8]) -> bool {
+    pub(crate) fn read_accumulator(&mut self, out: &mut [u8], alpha: AlphaType) -> bool {
         let Some((accumulator, (width, height))) = &mut self.accumulator else {
             return false;
         };
-        let info = ImageInfo::new((*width, *height), ColorType::RGBA8888, AlphaType::Unpremul, ColorSpace::new_srgb());
+        let info = ImageInfo::new((*width, *height), ColorType::RGBA8888, alpha, ColorSpace::new_srgb());
         accumulator.read_pixels(&info, out, *width as usize * 4, (0, 0))
     }
 }

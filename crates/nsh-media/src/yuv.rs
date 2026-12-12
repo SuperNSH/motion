@@ -1,7 +1,3 @@
-//! Straight and premultiplied RGBA to 8-bit BT.709 limited-range NV12, for the painters' NV12 output and the native
-//! encoders. Straight colour is composited over black first, as the other outputs are. The conversion is integer
-//! arithmetic with coefficients scaled by 1024.
-
 use crate::MediaError;
 
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
@@ -13,14 +9,59 @@ const LUMA_PADDING: u8 = 16;
 const CHROMA_PADDING: u8 = 128;
 
 pub fn nv12_from_premultiplied(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) -> Result<(), MediaError> {
-    convert::<false>(rgba, width, height, out)
+    convert::<false, false>(rgba, width, height, out)
 }
 
 pub fn nv12_from_straight(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) -> Result<(), MediaError> {
-    convert::<true>(rgba, width, height, out)
+    convert::<true, false>(rgba, width, height, out)
 }
 
-/// NV12 with rows of `stride` bytes: the Y plane, then the interleaved Cb and Cr plane. Bytes past each row's pixels are padding, set to black. `stride` is at least the frame width.
+pub fn yuv420p_from_premultiplied(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) -> Result<(), MediaError> {
+    convert::<false, true>(rgba, width, height, out)
+}
+
+pub fn yuv420p_from_straight(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) -> Result<(), MediaError> {
+    convert::<true, true>(rgba, width, height, out)
+}
+
+enum ChromaRow<'a> {
+    Interleaved(&'a mut [u8]),
+    Planar(&'a mut [u8], &'a mut [u8]),
+}
+
+impl ChromaRow<'_> {
+    #[inline(always)]
+    fn put(&mut self, column: usize, [blue, red]: [u8; 2]) {
+        match self {
+            Self::Interleaved(row) => {
+                row[2 * column] = blue;
+                row[2 * column + 1] = red;
+            }
+            Self::Planar(blues, reds) => {
+                blues[column] = blue;
+                reds[column] = red;
+            }
+        }
+    }
+
+    fn from(&mut self, column: usize) -> ChromaRow<'_> {
+        match self {
+            Self::Interleaved(row) => ChromaRow::Interleaved(&mut row[2 * column..]),
+            Self::Planar(blues, reds) => ChromaRow::Planar(&mut blues[column..], &mut reds[column..]),
+        }
+    }
+}
+
+fn chroma_row<const PLANAR: bool>(chroma: &mut [u8], width: usize, pair: usize) -> ChromaRow<'_> {
+    if PLANAR {
+        let (blues, reds) = chroma.split_at_mut(chroma.len() / 2);
+        let half = width / 2;
+        ChromaRow::Planar(&mut blues[pair * half..(pair + 1) * half], &mut reds[pair * half..(pair + 1) * half])
+    } else {
+        ChromaRow::Interleaved(&mut chroma[pair * width..(pair + 1) * width])
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 pub(crate) fn nv12(frame: &Frame, stride: usize) -> Result<Vec<u8>, MediaError> {
     let size = frame.size();
@@ -45,7 +86,12 @@ pub(crate) fn nv12(frame: &Frame, stride: usize) -> Result<Vec<u8>, MediaError> 
     Ok(out)
 }
 
-fn convert<const OVER_BLACK: bool>(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) -> Result<(), MediaError> {
+fn convert<const OVER_BLACK: bool, const PLANAR: bool>(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    out: &mut [u8],
+) -> Result<(), MediaError> {
     if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(MediaError::invalid_config(format!("4:2:0 needs an even width and height, got {width}x{height}")));
     }
@@ -53,7 +99,7 @@ fn convert<const OVER_BLACK: bool>(rgba: &[u8], width: usize, height: usize, out
     let luma_len = width * height;
     if rgba.len() != row * height || out.len() != luma_len * 3 / 2 {
         return Err(MediaError::invalid_frame(format!(
-            "a {width}x{height} NV12 conversion reads {} RGBA bytes and writes {} bytes, got {} and {}",
+            "a {width}x{height} 4:2:0 conversion reads {} RGBA bytes and writes {} bytes, got {} and {}",
             row * height,
             luma_len * 3 / 2,
             rgba.len(),
@@ -63,33 +109,38 @@ fn convert<const OVER_BLACK: bool>(rgba: &[u8], width: usize, height: usize, out
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: `cfg(target_feature = "neon")` guarantees NEON support on this target.
-        unsafe { simd_neon::convert::<OVER_BLACK>(rgba, width, height, out) };
+        unsafe { simd_neon::convert::<OVER_BLACK, PLANAR>(rgba, width, height, out) };
     }
 
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: `is_x86_feature_detected!("avx2")` guarantees AVX2 support on this CPU.
-        unsafe { simd_avx2::convert::<OVER_BLACK>(rgba, width, height, out) };
+        unsafe { simd_avx2::convert::<OVER_BLACK, PLANAR>(rgba, width, height, out) };
     } else {
-        convert_scalar::<OVER_BLACK>(rgba, width, height, out);
+        convert_scalar::<OVER_BLACK, PLANAR>(rgba, width, height, out);
     }
 
     #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
-    convert_scalar::<OVER_BLACK>(rgba, width, height, out);
+    convert_scalar::<OVER_BLACK, PLANAR>(rgba, width, height, out);
 
     Ok(())
 }
 
 #[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
-fn convert_scalar<const OVER_BLACK: bool>(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) {
+fn convert_scalar<const OVER_BLACK: bool, const PLANAR: bool>(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    out: &mut [u8],
+) {
     let row = width * 4;
     let (luma, chroma) = out.split_at_mut(width * height);
     for pair in 0..height / 2 {
         let top = rgba[2 * pair * row..(2 * pair + 1) * row].as_chunks::<4>().0;
         let bottom = rgba[(2 * pair + 1) * row..(2 * pair + 2) * row].as_chunks::<4>().0;
         let (luma_top, luma_bottom) = luma[2 * pair * width..(2 * pair + 2) * width].split_at_mut(width);
-        let chroma_row = chroma[pair * width..(pair + 1) * width].as_chunks_mut::<2>().0;
-        convert_pair_scalar::<OVER_BLACK>(top, bottom, luma_top, luma_bottom, chroma_row);
+        let chroma = chroma_row::<PLANAR>(chroma, width, pair);
+        convert_pair_scalar::<OVER_BLACK>(top, bottom, luma_top, luma_bottom, chroma);
     }
 }
 
@@ -99,7 +150,7 @@ fn convert_pair_scalar<const OVER_BLACK: bool>(
     bottom: &[[u8; 4]],
     luma_top: &mut [u8],
     luma_bottom: &mut [u8],
-    chroma_row: &mut [[u8; 2]],
+    mut chroma: ChromaRow<'_>,
 ) {
     for ((dst_top, dst_bottom), (src_top, src_bottom)) in
         luma_top.iter_mut().zip(luma_bottom.iter_mut()).zip(top.iter().zip(bottom))
@@ -107,9 +158,9 @@ fn convert_pair_scalar<const OVER_BLACK: bool>(
         *dst_top = luma_of::<OVER_BLACK>(*src_top);
         *dst_bottom = luma_of::<OVER_BLACK>(*src_bottom);
     }
-    for (column, out_pair) in chroma_row.iter_mut().enumerate() {
+    for column in 0..top.len() / 2 {
         let x = 2 * column;
-        *out_pair = chroma_of::<OVER_BLACK>([top[x], top[x + 1], bottom[x], bottom[x + 1]]);
+        chroma.put(column, chroma_of::<OVER_BLACK>([top[x], top[x + 1], bottom[x], bottom[x + 1]]));
     }
 }
 
@@ -117,7 +168,7 @@ fn convert_pair_scalar<const OVER_BLACK: bool>(
 mod simd_neon {
     use std::arch::aarch64::*;
 
-    use super::convert_pair_scalar;
+    use super::{ChromaRow, chroma_row, convert_pair_scalar};
 
     struct Eval16 {
         y: uint8x16_t,
@@ -128,14 +179,19 @@ mod simd_neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn convert<const OVER_BLACK: bool>(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    pub(super) unsafe fn convert<const OVER_BLACK: bool, const PLANAR: bool>(
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        out: &mut [u8],
+    ) {
         let row = width * 4;
         let (luma, chroma) = out.split_at_mut(width * height);
         for pair in 0..height / 2 {
             let top = rgba[2 * pair * row..(2 * pair + 1) * row].as_chunks::<4>().0;
             let bottom = rgba[(2 * pair + 1) * row..(2 * pair + 2) * row].as_chunks::<4>().0;
             let (luma_top, luma_bottom) = luma[2 * pair * width..(2 * pair + 2) * width].split_at_mut(width);
-            let chroma_row = chroma[pair * width..(pair + 1) * width].as_chunks_mut::<2>().0;
+            let mut chroma = chroma_row::<PLANAR>(chroma, width, pair);
             let mut x = 0usize;
             while x + 16 <= width {
                 // SAFETY: `x + 16 <= width` keeps all 64 RGBA bytes per row within `top`.
@@ -155,7 +211,15 @@ mod simd_neon {
                 unsafe {
                     vst1q_u8(luma_top.as_mut_ptr().add(x), t.y);
                     vst1q_u8(luma_bottom.as_mut_ptr().add(x), b.y);
-                    vst2_u8(chroma_row.as_mut_ptr().add(x / 2).cast(), uint8x8x2_t(out_cb, out_cr));
+                    match &mut chroma {
+                        ChromaRow::Interleaved(row) => {
+                            vst2_u8(row.as_mut_ptr().add(x), uint8x8x2_t(out_cb, out_cr));
+                        }
+                        ChromaRow::Planar(blues, reds) => {
+                            vst1_u8(blues.as_mut_ptr().add(x / 2), out_cb);
+                            vst1_u8(reds.as_mut_ptr().add(x / 2), out_cr);
+                        }
+                    }
                 }
                 x += 16;
             }
@@ -165,7 +229,7 @@ mod simd_neon {
                     &bottom[x..],
                     &mut luma_top[x..],
                     &mut luma_bottom[x..],
-                    &mut chroma_row[x / 2..],
+                    chroma.from(x / 2),
                 );
             }
         }
@@ -242,7 +306,7 @@ mod simd_neon {
 mod simd_avx2 {
     use std::arch::x86_64::*;
 
-    use super::convert_pair_scalar;
+    use super::{ChromaRow, chroma_row, convert_pair_scalar};
 
     struct Eval8 {
         y: __m256i,
@@ -251,7 +315,12 @@ mod simd_avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn convert<const OVER_BLACK: bool>(rgba: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    pub(super) unsafe fn convert<const OVER_BLACK: bool, const PLANAR: bool>(
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        out: &mut [u8],
+    ) {
         let k_y = coeff_vec(187, 629, 63);
         let k_cb = coeff_vec(-103, -347, 450);
         let k_cr = coeff_vec(450, -409, -41);
@@ -264,7 +333,7 @@ mod simd_avx2 {
             let top = rgba[2 * pair * row..(2 * pair + 1) * row].as_chunks::<4>().0;
             let bottom = rgba[(2 * pair + 1) * row..(2 * pair + 2) * row].as_chunks::<4>().0;
             let (luma_top, luma_bottom) = luma[2 * pair * width..(2 * pair + 2) * width].split_at_mut(width);
-            let chroma_row = chroma[pair * width..(pair + 1) * width].as_chunks_mut::<2>().0;
+            let mut chroma = chroma_row::<PLANAR>(chroma, width, pair);
             let mut x = 0usize;
             while x + 8 <= width {
                 // SAFETY: `x + 8 <= width` keeps all 32 RGBA bytes per row within `top`.
@@ -283,7 +352,20 @@ mod simd_avx2 {
                 unsafe {
                     _mm_storel_epi64(luma_top.as_mut_ptr().add(x).cast(), y_top);
                     _mm_storel_epi64(luma_bottom.as_mut_ptr().add(x).cast(), y_bot);
-                    _mm_storel_epi64(chroma_row.as_mut_ptr().add(x / 2).cast(), chroma_bytes);
+                }
+                match &mut chroma {
+                    ChromaRow::Interleaved(row) => {
+                        // SAFETY: `x + 8 <= width` keeps 8 interleaved chroma bytes within the row.
+                        unsafe { _mm_storel_epi64(row.as_mut_ptr().add(x).cast(), chroma_bytes) };
+                    }
+                    ChromaRow::Planar(..) => {
+                        let mut pairs = [0u8; 8];
+                        // SAFETY: `pairs` holds the 8 bytes stored.
+                        unsafe { _mm_storel_epi64(pairs.as_mut_ptr().cast(), chroma_bytes) };
+                        for (column, pair) in pairs.as_chunks::<2>().0.iter().enumerate() {
+                            chroma.put(x / 2 + column, *pair);
+                        }
+                    }
                 }
                 x += 8;
             }
@@ -293,7 +375,7 @@ mod simd_avx2 {
                     &bottom[x..],
                     &mut luma_top[x..],
                     &mut luma_bottom[x..],
-                    &mut chroma_row[x / 2..],
+                    chroma.from(x / 2),
                 );
             }
         }
@@ -372,17 +454,14 @@ fn chroma_of<const OVER_BLACK: bool>(block: [[u8; 4]; 4]) -> [u8; 2] {
     [((sum_blue + 2) / 4) as u8, ((sum_red + 2) / 4) as u8]
 }
 
-/// Limited-range luma: 16 for black, 235 for white.
 fn luma(r: i32, g: i32, b: i32) -> i32 {
     16 + ((187 * r + 629 * g + 63 * b + 512) >> 10)
 }
 
-/// Limited-range Cb: 128 for every grey.
 fn chroma_blue(r: i32, g: i32, b: i32) -> i32 {
     128 + ((-103 * r - 347 * g + 450 * b + 512) >> 10)
 }
 
-/// Limited-range Cr: 128 for every grey.
 fn chroma_red(r: i32, g: i32, b: i32) -> i32 {
     128 + ((450 * r - 409 * g - 41 * b + 512) >> 10)
 }
@@ -458,11 +537,9 @@ mod tests {
 
     #[test]
     fn primaries_match_bt709() {
-        // Pure red: Y 16 + 219 * 0.2126 = 62.6 and Cr 128 + 224 * 0.5 = 240; Cb about 102.
         assert_eq!(luma(255, 0, 0), 63);
         assert_eq!(chroma_red(255, 0, 0), 240);
         assert_eq!(chroma_blue(255, 0, 0), 102);
-        // Pure green: Y 16 + 219 * 0.7152 = 172.6; Cb 41.7 and Cr 26.3.
         assert_eq!(luma(0, 255, 0), 173);
         assert_eq!(chroma_blue(0, 255, 0), 42);
         assert_eq!(chroma_red(0, 255, 0), 26);
@@ -472,7 +549,6 @@ mod tests {
     fn transparent_pixels_are_black_and_half_alpha_is_half_grey() {
         let size = FrameSize::new(2, 2);
         assert_eq!(nv12(&frame(size, [255, 255, 255, 0]), 2).unwrap(), [16, 16, 16, 16, 128, 128]);
-        // 255 * 128 / 255 = 128 over black, which is Y 126.
         assert_eq!(nv12(&frame(size, [255, 255, 255, 128]), 2).unwrap()[0], 126);
     }
 
@@ -486,13 +562,12 @@ mod tests {
         let out = nv12(&Frame::new(size, data).unwrap(), 2).unwrap();
         assert_eq!(out.len(), 6);
         assert_eq!(&out[..4], &[63, 173, 32, 235]);
-        // Cb of the four pixels is 102, 42, 240, 128 and Cr is 240, 26, 118, 128: both means round to 128.
         assert_eq!(&out[4..], &[128, 128]);
     }
 
     #[test]
     fn padded_rows_keep_the_pixels_in_place() {
-        // 98 pixels a row padded to 100 bytes, as GStreamer's rawvideoparse expects for NV12.
+        // why: GStreamer's rawvideoparse reads NV12 rows padded to a stride, here 98 pixels to 100 bytes.
         let size = FrameSize::new(98, 62);
         let out = nv12(&frame(size, [255, 255, 255, 255]), 100).unwrap();
         assert_eq!(out.len(), 100 * 62 * 3 / 2);
@@ -599,13 +674,13 @@ mod tests {
                 let len = width * height * 3 / 2;
                 let (mut simd_pre, mut scalar_pre) = (vec![0; len], vec![0; len]);
                 nv12_from_premultiplied(data, width, height, &mut simd_pre).unwrap();
-                convert_scalar::<false>(data, width, height, &mut scalar_pre);
+                convert_scalar::<false, false>(data, width, height, &mut scalar_pre);
                 assert_eq!(simd_pre, scalar_pre, "premultiplied {width}x{height}");
                 assert_eq!(simd_pre, scalar_reference(data, width, height, false));
 
                 let (mut simd_str, mut scalar_str) = (vec![0; len], vec![0; len]);
                 nv12_from_straight(data, width, height, &mut simd_str).unwrap();
-                convert_scalar::<true>(data, width, height, &mut scalar_str);
+                convert_scalar::<true, false>(data, width, height, &mut scalar_str);
                 assert_eq!(simd_str, scalar_str, "straight {width}x{height}");
                 assert_eq!(simd_str, scalar_reference(data, width, height, true));
 
@@ -614,8 +689,8 @@ mod tests {
                     let (mut neon_pre, mut neon_str) = (vec![0; len], vec![0; len]);
                     // SAFETY: guarded by `cfg(target_feature = "neon")`.
                     unsafe {
-                        simd_neon::convert::<false>(data, width, height, &mut neon_pre);
-                        simd_neon::convert::<true>(data, width, height, &mut neon_str);
+                        simd_neon::convert::<false, false>(data, width, height, &mut neon_pre);
+                        simd_neon::convert::<true, false>(data, width, height, &mut neon_str);
                     }
                     assert_eq!(neon_pre, scalar_pre);
                     assert_eq!(neon_str, scalar_str);
@@ -625,8 +700,8 @@ mod tests {
                     let (mut avx_pre, mut avx_str) = (vec![0; len], vec![0; len]);
                     // SAFETY: guarded by `is_x86_feature_detected!("avx2")`.
                     unsafe {
-                        simd_avx2::convert::<false>(data, width, height, &mut avx_pre);
-                        simd_avx2::convert::<true>(data, width, height, &mut avx_str);
+                        simd_avx2::convert::<false, false>(data, width, height, &mut avx_pre);
+                        simd_avx2::convert::<true, false>(data, width, height, &mut avx_str);
                     }
                     assert_eq!(avx_pre, scalar_pre);
                     assert_eq!(avx_str, scalar_str);
@@ -638,11 +713,42 @@ mod tests {
             let (mut simd_pre, mut scalar_pre) = (vec![0; len], vec![0; len]);
             let (mut simd_str, mut scalar_str) = (vec![0; len], vec![0; len]);
             nv12_from_premultiplied(&ramp, width, height, &mut simd_pre).unwrap();
-            convert_scalar::<false>(&ramp, width, height, &mut scalar_pre);
+            convert_scalar::<false, false>(&ramp, width, height, &mut scalar_pre);
             nv12_from_straight(&ramp, width, height, &mut simd_str).unwrap();
-            convert_scalar::<true>(&ramp, width, height, &mut scalar_str);
+            convert_scalar::<true, false>(&ramp, width, height, &mut scalar_str);
             assert_eq!(simd_pre, scalar_pre);
             assert_eq!(simd_str, scalar_str);
+        }
+    }
+
+    fn split_nv12(nv12: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let (luma, chroma) = nv12.split_at(width * height);
+        let blues = chroma.iter().step_by(2).copied();
+        let reds = chroma.iter().skip(1).step_by(2).copied();
+        luma.iter().copied().chain(blues).chain(reds).collect()
+    }
+
+    #[test]
+    fn planar_yuv420p_is_nv12_with_its_chroma_split_into_planes() {
+        let sizes = [(2, 2), (6, 4), (16, 2), (18, 10), (34, 8), (66, 12)];
+        for (i, &(width, height)) in sizes.iter().enumerate() {
+            let len = width * height * 3 / 2;
+            for data in [lcg_bytes(width * height * 4, 300 + i as u32), gradient(width, height)] {
+                for straight in [false, true] {
+                    let (mut nv12, mut planar, mut scalar) = (vec![0; len], vec![0; len], vec![0; len]);
+                    if straight {
+                        nv12_from_straight(&data, width, height, &mut nv12).unwrap();
+                        yuv420p_from_straight(&data, width, height, &mut planar).unwrap();
+                        convert_scalar::<true, true>(&data, width, height, &mut scalar);
+                    } else {
+                        nv12_from_premultiplied(&data, width, height, &mut nv12).unwrap();
+                        yuv420p_from_premultiplied(&data, width, height, &mut planar).unwrap();
+                        convert_scalar::<false, true>(&data, width, height, &mut scalar);
+                    }
+                    assert_eq!(planar, split_nv12(&nv12, width, height), "{width}x{height} straight {straight}");
+                    assert_eq!(planar, scalar, "{width}x{height} straight {straight}");
+                }
+            }
         }
     }
 }

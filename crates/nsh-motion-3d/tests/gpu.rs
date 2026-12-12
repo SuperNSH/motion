@@ -172,8 +172,7 @@ fn the_gpu_renderer_paints_the_same_bytes_from_any_number_of_threads() -> Result
     let scene = Arc::new(pbr_scene(2)?);
     let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
     let paint = |renderer: &GpuRenderer, scene: &Scene| {
-        let (image, commands) = renderer.encode(scene, 200, 150).expect("encodes");
-        queue.submit([commands]);
+        let image = renderer.encode_and_submit(scene, 200, 150).expect("encodes");
         blake3::hash(&image.read(&device, &queue).expect("a readback").rgba)
     };
     let one = paint(&renderer, &scene);

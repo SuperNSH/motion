@@ -249,6 +249,24 @@ pub struct Driver<M: TextEngine + 'static> {
     next_frame: u32,
     sub_offset: f64,
     steps: u32,
+    settling: Arc<SettleState>,
+}
+
+#[derive(Default)]
+struct SettleState {
+    idle: AtomicBool,
+    answered: AtomicBool,
+    advanced: AtomicBool,
+    due: Mutex<Option<Instant>>,
+}
+
+impl SettleState {
+    fn reset(&self) {
+        self.idle.store(false, Ordering::SeqCst);
+        self.answered.store(false, Ordering::SeqCst);
+        self.advanced.store(false, Ordering::SeqCst);
+        *lock(&self.due) = None;
+    }
 }
 
 impl<M: TextEngine + 'static> Driver<M> {
@@ -314,6 +332,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             next_frame: 0,
             sub_offset: 0.0,
             steps: 0,
+            settling: Arc::default(),
         };
         driver.settle()?;
         driver.drain()?;
@@ -552,11 +571,11 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     fn advance_clock(&mut self, by: Duration) -> Result<(), Error> {
-        let ran = Arc::new(AtomicBool::new(false));
-        let done = ran.clone();
-        self.control.advance_clock(by, move || done.store(true, Ordering::SeqCst));
+        self.settling.reset();
+        let state = Arc::clone(&self.settling);
+        self.control.advance_clock(by, move || state.advanced.store(true, Ordering::SeqCst));
         self.engine.pump();
-        if !ran.load(Ordering::SeqCst) {
+        if !self.settling.advanced.load(Ordering::SeqCst) {
             return Err(Error::engine("the engine stopped before it could move the clock"));
         }
         Ok(())
@@ -567,23 +586,21 @@ impl<M: TextEngine + 'static> Driver<M> {
         loop {
             self.check_cancel()?;
             self.report_errors()?;
-            let idle = Arc::new(AtomicBool::new(false));
-            let answered = Arc::new(AtomicBool::new(false));
-            let due = Arc::new(Mutex::new(None));
-            let (done, called, at) = (idle.clone(), answered.clone(), due.clone());
+            self.settling.reset();
+            let state = Arc::clone(&self.settling);
             self.control.flush_until_due(move |is_idle, next, _reading| {
-                called.store(true, Ordering::SeqCst);
-                *lock(&at) = next;
-                done.store(is_idle, Ordering::SeqCst);
+                state.answered.store(true, Ordering::SeqCst);
+                *lock(&state.due) = next;
+                state.idle.store(is_idle, Ordering::SeqCst);
             });
             // why: nsh-engine's pump returns the next deadline only on the system clock; a manual clock's comes from flush_until_due.
             self.engine.pump();
-            if !answered.load(Ordering::SeqCst) {
+            if !self.settling.answered.load(Ordering::SeqCst) {
                 return Err(Error::engine("the engine stopped before it could flush"));
             }
-            if idle.load(Ordering::SeqCst) {
+            if self.settling.idle.load(Ordering::SeqCst) {
                 self.report_errors()?;
-                return Ok(*lock(&due));
+                return Ok(*lock(&self.settling.due));
             }
             if Instant::now() >= deadline {
                 return Err(Error::engine("the engine did not go idle"));
@@ -1047,6 +1064,19 @@ mod tests {
             let error = parse_composition(&data).expect_err("a size that rounds to 0 is rejected");
             assert!(error.contains(key), "{key}: {error}");
         }
+    }
+
+    #[test]
+    fn a_reset_settle_state_forgets_the_last_flush_answer() {
+        let state = super::SettleState::default();
+        state.idle.store(true, Ordering::SeqCst);
+        state.answered.store(true, Ordering::SeqCst);
+        state.advanced.store(true, Ordering::SeqCst);
+        *super::lock(&state.due) = Some(Instant::now());
+        state.reset();
+        assert!(!state.idle.load(Ordering::SeqCst) && !state.answered.load(Ordering::SeqCst));
+        assert!(!state.advanced.load(Ordering::SeqCst));
+        assert!(super::lock(&state.due).is_none());
     }
 
     #[test]

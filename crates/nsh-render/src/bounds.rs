@@ -1,4 +1,3 @@
-use nsh_core::BlendMode;
 use nsh_scene::{
     DisplayItem,
     display::{
@@ -81,6 +80,17 @@ impl Map {
         self.b == 0.0 && self.c == 0.0
     }
 
+    fn inverse_scale_translate(self) -> Option<Self> {
+        (self.is_scale_translate() && self.a != 0.0 && self.d != 0.0).then(|| Self {
+            a: 1.0 / self.a,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0 / self.d,
+            e: -self.e / self.a,
+            f: -self.f / self.d,
+        })
+    }
+
     fn scales(self) -> (f32, f32) {
         let sum = (self.a + self.d).hypot(self.b - self.c);
         let diff = (self.a - self.d).hypot(self.b + self.c);
@@ -128,12 +138,27 @@ fn mapped(map: Map, span: Span) -> Span {
     })
 }
 
+fn snapped(root: Map, local: Span) -> Option<Span> {
+    let inverse = root.inverse_scale_translate()?;
+    let [left, top, right, bottom] = mapped(root, local);
+    let snapped = mapped(inverse, [left.floor(), top.floor(), right.ceil(), bottom.ceil()]);
+    (snapped.iter().all(|value| value.is_finite()) && contains(snapped, local)).then_some(snapped)
+}
+
+pub(crate) fn keeps_what_is_below(blend: LayerBlend) -> bool {
+    matches!(blend, LayerBlend::Css(_))
+}
+
 fn has_spatial_filter(filters: &[LayerFilter]) -> bool {
     filters.iter().any(|filter| match *filter {
         LayerFilter::Blur { sigma } => sigma > 0.01,
         LayerFilter::DropShadow { .. } => true,
         LayerFilter::ColorMatrix(_) => false,
     })
+}
+
+fn has_drop_shadow(filters: &[LayerFilter]) -> bool {
+    filters.iter().any(|filter| matches!(filter, LayerFilter::DropShadow { .. }))
 }
 
 fn has_amplifying_filter(filters: &[LayerFilter]) -> bool {
@@ -243,6 +268,7 @@ struct Frame {
 struct Layer {
     bounds: Span,
     reach: f32,
+    adds: bool,
 }
 
 impl Walk {
@@ -297,14 +323,14 @@ impl Walk {
                 }
             }
             DisplayItem::SaveLayerFilter { filters } => {
-                if has_amplifying_filter(filters) {
-                    return None;
-                }
                 let inner = self.map?;
                 let (_, local_scale) = inner.scales();
                 let dev_map = self.outer.then(inner);
                 let (dev_least, device_scale) = dev_map.scales();
                 if !local_scale.is_finite() || !device_scale.is_finite() || !dev_least.is_finite() {
+                    return None;
+                }
+                if has_amplifying_filter(filters) && !dev_map.is_scale_translate() {
                     return None;
                 }
                 let (blur_scale, pixel_pad) = if !has_spatial_filter(filters) {
@@ -321,10 +347,18 @@ impl Walk {
                 self.open(reach)?;
             }
             DisplayItem::SaveLayerBlend { alpha, blend } => {
-                if !alpha.is_finite() || *blend != LayerBlend::Css(BlendMode::Normal) {
+                if !alpha.is_finite() {
                     return None;
                 }
-                self.open(0.0)?;
+                if *blend == LayerBlend::DestinationIn {
+                    self.mask();
+                } else if *blend == LayerBlend::Css(nsh_core::BlendMode::Normal)
+                    || (keeps_what_is_below(*blend) && self.outer.then(self.map?).is_scale_translate())
+                {
+                    self.open(0.0)?;
+                } else {
+                    return None;
+                }
             }
             DisplayItem::BackdropFilter { .. }
             | DisplayItem::ShaderBackdrop { .. }
@@ -424,14 +458,19 @@ impl Walk {
         if !reach.is_finite() {
             return None;
         }
-        self.frames.push(Frame { saved: self.map, layer: Some(Layer { bounds: EMPTY, reach }) });
+        self.frames.push(Frame { saved: self.map, layer: Some(Layer { bounds: EMPTY, reach, adds: true }) });
         Some(())
+    }
+
+    fn mask(&mut self) {
+        self.frames.push(Frame { saved: self.map, layer: Some(Layer { bounds: EMPTY, reach: 0.0, adds: false }) });
     }
 
     fn close(&mut self) -> Option<()> {
         let frame = self.frames.pop()?;
         self.map = frame.saved;
         if let Some(layer) = frame.layer
+            && layer.adds
             && !is_empty(layer.bounds)
         {
             self.add(grow(layer.bounds, layer.reach));
@@ -460,8 +499,12 @@ pub(crate) fn layer(canvas: &Canvas, filters: &[LayerFilter], content: &[Display
     if has_spatial_filter(filters) && !root.is_scale_translate() {
         return None;
     }
-    // why: Skia drop shadows merge blurred and source pixels, and color gains > 1 amplify 1-LSB AA origin shifts.
-    if has_amplifying_filter(filters) {
+    // why: Skia crops a bounded layer at its bounds, and a crop off the pixel grid shifts AA that color gains amplify.
+    if has_amplifying_filter(filters) && !root.is_scale_translate() {
+        return None;
+    }
+    // why: Skia composites a bounded drop shadow's blur over its source off by one LSB, even on whole pixels.
+    if has_drop_shadow(filters) {
         return None;
     }
     filter_reach(filters, largest, 1.0, 1.0, 2.0 / least.min(1.0))?;
@@ -473,7 +516,8 @@ pub(crate) fn layer(canvas: &Canvas, filters: &[LayerFilter], content: &[Display
     if !walk.frames.is_empty() || is_empty(walk.root) {
         return None;
     }
-    let bounds = grow(walk.root, EDGE / least);
+    let grown = grow(walk.root, EDGE / least);
+    let bounds = if root.is_scale_translate() { snapped(root, grown)? } else { grown };
     // why: slicing a curved or diagonal clip at bounds alters SkEdgeClipper subdivision inside the layer.
     if walk.clips.iter().any(|clip| overlaps(bounds, *clip) && !contains(bounds, *clip)) {
         return None;
@@ -570,7 +614,7 @@ mod tests {
                 premultiplied: false,
             })),
         };
-        assert!(layer(surface.canvas(), &[], &[DisplayItem::Image(image), DisplayItem::Restore]).is_none());
+        assert!(layer(surface.canvas(), &[], &[DisplayItem::Image(Box::new(image)), DisplayItem::Restore]).is_none());
     }
 
     #[test]
@@ -747,7 +791,7 @@ mod tests {
                     color: self.color(),
                     inset: self.below(4) == 0,
                 }),
-                4 => DisplayItem::Image(self.image()),
+                4 => DisplayItem::Image(Box::new(self.image())),
                 5 => {
                     let points = [self.rect(), self.rect(), self.rect()];
                     let corner = |rect: SceneRect| Point::new(rect.x, rect.y);
@@ -769,7 +813,7 @@ mod tests {
         }
 
         fn svg(&mut self) -> DisplayItem {
-            DisplayItem::Image(ImageItem {
+            DisplayItem::Image(Box::new(ImageItem {
                 rect: self.rect(),
                 radii: self.radii(),
                 key: Arc::from("memory://tile"),
@@ -782,7 +826,7 @@ mod tests {
                 tint: None,
                 blur: 0.0,
                 pixels: None,
-            })
+            }))
         }
 
         fn canvas(&mut self) -> DisplayItem {
@@ -793,7 +837,7 @@ mod tests {
                 255,
             ));
             let (fill_width, fill_height) = (self.span(4.0, 60.0), self.span(4.0, 48.0));
-            DisplayItem::Canvas(CanvasItem {
+            DisplayItem::Canvas(Box::new(CanvasItem {
                 size: Size::new(self.span(8.0, 60.0), self.span(8.0, 48.0)),
                 pixel_ratio: 1.0,
                 drawing: Arc::new(Drawing {
@@ -810,7 +854,7 @@ mod tests {
                 }),
                 slots: Vec::new(),
                 rtl: false,
-            })
+            }))
         }
 
         fn group(&mut self, list: &mut DisplayList, depth: u32, budget: &mut u32, opening: Vec<DisplayItem>) {
@@ -852,8 +896,28 @@ mod tests {
         }
 
         fn blend(&mut self) -> LayerBlend {
+            const MODES: [BlendMode; 18] = [
+                BlendMode::Multiply,
+                BlendMode::Screen,
+                BlendMode::Overlay,
+                BlendMode::Darken,
+                BlendMode::Lighten,
+                BlendMode::ColorDodge,
+                BlendMode::ColorBurn,
+                BlendMode::HardLight,
+                BlendMode::SoftLight,
+                BlendMode::Difference,
+                BlendMode::Exclusion,
+                BlendMode::Hue,
+                BlendMode::Saturation,
+                BlendMode::Color,
+                BlendMode::Luminosity,
+                BlendMode::PlusLighter,
+                BlendMode::PlusDarker,
+                BlendMode::Normal,
+            ];
             match self.below(4) {
-                0 => LayerBlend::Css(BlendMode::Multiply),
+                0 => LayerBlend::Css(MODES[self.below(MODES.len() as u32) as usize]),
                 1 => LayerBlend::DestinationIn,
                 _ => LayerBlend::Css(BlendMode::Normal),
             }
@@ -961,28 +1025,64 @@ mod tests {
         canvas.restore();
     }
 
+    fn on_device_pixels(canvas: &skia_safe::Canvas, bounds: SkRect) -> bool {
+        let device = canvas.local_to_device_as_3x3().map_rect(bounds).0;
+        [device.left, device.top, device.right, device.bottom].iter().all(|side| (side - side.round()).abs() < 1e-3)
+    }
+
     #[test]
-    fn amplifying_filters_stay_unbounded() {
+    fn color_gains_and_nested_shadows_bound_on_whole_device_pixels_unless_rotated() {
         let mut surface = surface();
         let canvas = surface.canvas();
-        let content = [fill(SceneRect::new(10.0, 10.0, 20.0, 20.0)), DisplayItem::Restore];
+        let content = [fill(SceneRect::new(10.3, 10.6, 20.0, 20.0)), DisplayItem::Restore];
         let shadow = [LayerFilter::DropShadow { offset_x: 4.0, offset_y: 4.0, sigma: 3.0, color: Rgba::BLACK }];
-        assert!(layer(canvas, &shadow, &content).is_none());
-
         let mut gain = [0.0f32; 20];
         gain[0] = 1.4;
         gain[6] = 1.0;
         gain[12] = 1.0;
         gain[18] = 1.0;
-        assert!(layer(canvas, &[LayerFilter::ColorMatrix(gain)], &content).is_none());
-
         let nested = [
             DisplayItem::SaveLayerFilter { filters: shadow.to_vec() },
             fill(SceneRect::new(10.0, 10.0, 20.0, 20.0)),
             DisplayItem::Restore,
             DisplayItem::Restore,
         ];
+        canvas.translate((0.25, 0.5));
+        canvas.scale((1.5, 1.5));
+        for bounds in [
+            layer(canvas, &[LayerFilter::ColorMatrix(gain)], &content).expect("a color gain bounds"),
+            layer(canvas, &[], &nested).expect("a nested shadow bounds"),
+            layer(canvas, &[], &content).expect("a fade bounds"),
+        ] {
+            assert!(on_device_pixels(canvas, bounds), "{bounds:?} is off the device pixel grid");
+        }
+        assert!(layer(canvas, &shadow, &content).is_none(), "a drop shadow's own layer stays unbounded");
+        canvas.rotate(20.0, None);
+        assert!(layer(canvas, &[LayerFilter::ColorMatrix(gain)], &content).is_none());
         assert!(layer(canvas, &[], &nested).is_none());
+    }
+
+    #[test]
+    fn a_nested_matte_and_blend_modes_keep_their_parent_bounded() {
+        let mut surface = surface();
+        let canvas = surface.canvas();
+        let rect = SceneRect::new(10.0, 10.0, 20.0, 20.0);
+        for blend in
+            [LayerBlend::DestinationIn, LayerBlend::Css(BlendMode::Screen), LayerBlend::Css(BlendMode::PlusLighter)]
+        {
+            let content = [
+                fill(rect),
+                DisplayItem::SaveLayerBlend { alpha: 1.0, blend },
+                fill(SceneRect::new(0.0, 0.0, 60.0, 60.0)),
+                DisplayItem::Restore,
+                DisplayItem::Restore,
+            ];
+            let bounds = layer(canvas, &[], &content).expect("bounded");
+            assert_contains(bounds, rect);
+            if blend == LayerBlend::DestinationIn {
+                assert!(bounds.right < 40.0, "a matte adds nothing to its parent: {bounds:?}");
+            }
+        }
     }
 
     #[test]

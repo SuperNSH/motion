@@ -6,6 +6,7 @@ mod gpu;
 mod gpu_context;
 mod gpu_lane;
 mod gpu_view;
+mod gpu_yuv;
 mod hash;
 mod images;
 mod painter;
