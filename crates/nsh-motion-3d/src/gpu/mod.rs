@@ -23,6 +23,7 @@ const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 15;
 const DRAW_BYTES: u64 = 192;
 const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 2 + 80 * MAX_LIGHTS;
+const MAX_TARGETS: usize = 8;
 
 pub const OUTPUT_USAGES: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
     .union(wgpu::TextureUsages::TEXTURE_BINDING)
@@ -121,12 +122,11 @@ struct Cache {
     samplers: HashMap<(TextureWrap, TextureWrap, TextureFilter), wgpu::Sampler>,
     pipelines: HashMap<(u32, bool), wgpu::RenderPipeline>,
     shadow_map: Option<wgpu::TextureView>,
-    targets: Option<Targets>,
+    targets: HashMap<(u32, u32, u32), Targets>,
 }
 
 #[derive(Clone)]
 struct Targets {
-    key: (u32, u32, u32),
     radiance: wgpu::TextureView,
     multisampled: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
@@ -359,19 +359,22 @@ impl GpuRenderer {
                 scene.antialias
             )));
         }
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.prune();
+        self.cache().prune();
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let encoded = self.encode_with(&mut cache, scene, (width, height), samples, factor);
+        let encoded = self.encode_with(scene, (width, height), samples, factor);
         if let Some(error) = pollster::block_on(scope.pop()) {
             return Err(Error::new(format!("Scene3D: the GPU refused the scene: {error}")));
         }
         encoded
     }
 
+    // why: encodes run on several painters at once; the cache is locked only for lookups so sorting and encoding overlap.
+    fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn encode_with(
         &self,
-        cache: &mut Cache,
         scene: &Scene,
         (width, height): (u32, u32),
         samples: u32,
@@ -421,7 +424,7 @@ impl GpuRenderer {
                     } else {
                         Shape::Smooth
                     };
-                    let geometry = cache.geometry(&self.device, mesh, shape);
+                    let geometry = self.cache().geometry(&self.device, mesh, shape);
                     let count = geometry.count;
                     pending.push(Pending {
                         geometry,
@@ -506,10 +509,10 @@ impl GpuRenderer {
                 break;
             };
             let view = match &material.texture {
-                Some(texture) => cache.texture(&self.device, &self.queue, texture),
+                Some(texture) => self.cache().texture(&self.device, &self.queue, texture),
                 None => self.white.clone(),
             };
-            let sampler = cache.sampler(&self.device, material.texture.as_deref());
+            let sampler = self.cache().sampler(&self.device, material.texture.as_deref());
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nsh-motion-3d draw"),
                 layout: &self.draw_layout,
@@ -542,7 +545,7 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let shadow_view = match shadow {
-            Some(_) => cache.shadow_map(&self.device),
+            Some(_) => self.cache().shadow_map(&self.device),
             None => self.unshadowed.clone(),
         };
         let mut encoder =
@@ -577,7 +580,7 @@ impl GpuRenderer {
         }
         let (target_width, target_height) = (width * factor, height * factor);
         let Targets { radiance: radiance_view, multisampled, depth, .. } =
-            cache.targets(&self.device, (target_width, target_height, samples));
+            self.cache().targets(&self.device, (target_width, target_height, samples));
         {
             let frame_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nsh-motion-3d frame"),
@@ -611,7 +614,7 @@ impl GpuRenderer {
             });
             pass.set_bind_group(0, &frame_group, &[]);
             for transparent in [false, true] {
-                let pipeline = cache.pipeline(self, samples, transparent);
+                let pipeline = self.cache().pipeline(self, samples, transparent);
                 pass.set_pipeline(&pipeline);
                 for (index, draw) in draws.iter().enumerate() {
                     if draw.transparent == transparent {
@@ -705,9 +708,7 @@ impl Cache {
     }
 
     fn targets(&mut self, device: &wgpu::Device, key: (u32, u32, u32)) -> Targets {
-        if let Some(targets) = &self.targets
-            && targets.key == key
-        {
+        if let Some(targets) = self.targets.get(&key) {
             return targets.clone();
         }
         let (width, height, samples) = key;
@@ -726,7 +727,6 @@ impl Cache {
                 .create_view(&Default::default())
         };
         let targets = Targets {
-            key,
             radiance: color(
                 "nsh-motion-3d radiance",
                 1,
@@ -736,7 +736,10 @@ impl Cache {
                 .then(|| color("nsh-motion-3d multisampled radiance", samples, wgpu::TextureUsages::RENDER_ATTACHMENT)),
             depth: depth_target(device, "nsh-motion-3d depth", width, height, samples, false),
         };
-        self.targets = Some(targets.clone());
+        if self.targets.len() >= MAX_TARGETS {
+            self.targets.clear();
+        }
+        self.targets.insert(key, targets.clone());
         targets
     }
 
@@ -1197,9 +1200,9 @@ mod tests {
         };
         let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
         let scene = shadowed_scene(4);
-        let held = || {
+        let held = |key| {
             let cache = renderer.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            let targets = cache.targets.clone().expect("targets after a frame");
+            let targets = held_targets(&cache, key).expect("targets after a frame");
             (cache.shadow_map.clone().expect("a shadow map after a shadowed frame"), targets.radiance, targets.depth)
         };
         let mut frames = Vec::new();
@@ -1210,7 +1213,7 @@ mod tests {
             queue.submit([commands]);
             frames.push(image.read(&device, &queue).expect("a readback").rgba);
             outputs.push(image.texture);
-            let now = held();
+            let now = held((192, 128, 4));
             assert_eq!(*first.get_or_insert_with(|| now.clone()), now, "the shadow map and targets are reused");
         }
         assert!(frames.windows(2).all(|pair| pair[0] == pair[1]), "repeated frames are bit-identical");
@@ -1222,8 +1225,16 @@ mod tests {
         let (image, commands) = renderer.encode(&scene, 48, 32).expect("a smaller frame encodes");
         queue.submit([commands]);
         assert_eq!(image.read(&device, &queue).expect("a readback").width, 48);
-        let resized = held();
-        assert_eq!(resized.0, first.as_ref().expect("a first frame").0, "the shadow map does not depend on the size");
-        assert!(resized.1 != first.expect("a first frame").1, "a new size rebuilds the targets");
+        let resized = held((96, 64, 4));
+        let first = first.expect("a first frame");
+        assert_eq!(resized.0, first.0, "the shadow map does not depend on the size");
+        assert!(resized.1 != first.1, "a new size has its own targets");
+        let (_, commands) = renderer.encode(&scene, 96, 64).expect("the first size encodes again");
+        queue.submit([commands]);
+        assert_eq!(held((192, 128, 4)), first, "going back to a size reuses its targets");
+    }
+
+    fn held_targets(cache: &super::Cache, key: (u32, u32, u32)) -> Option<super::Targets> {
+        cache.targets.get(&key).cloned()
     }
 }
