@@ -1,38 +1,3 @@
-//! The display list: what a painter draws, with no view tree behind it.
-//!
-//! One [`DisplayList`] is a flat sequence of [`DisplayItem`]s in paint order. Items use canvas
-//! save/restore semantics: [`DisplayItem::Save`] and [`DisplayItem::Restore`] bracket a subtree,
-//! [`DisplayItem::Concat`] and [`DisplayItem::Translate`] move the current space, and clipping and
-//! layer items apply until the matching restore.
-//!
-//! # Coordinate space
-//!
-//! Every coordinate is an `f32` in **device pixels**: the scene multiplied the layout's points by
-//! its pixel ratio. The list starts in the surface's space (origin top left, y down). A node's
-//! items are emitted in that node's own device space: the scene wraps them in
-//! `Save`, `Concat(local to parent)`, …, `Restore`, so a painter only has to apply the items it
-//! sees. [`DisplayList::size`] is the surface size in device pixels.
-//!
-//! # Text and images
-//!
-//! [`TextItem`] carries the engine's [`TextLayout`] plus the [`AttributedText`] it came from. The
-//! text engine that measured the text owns the layout payload; the painter downcasts it to its own
-//! type and rebuilds its paragraph from the attributed text. [`TextItem::scale`] is the pixel
-//! ratio the paragraph must be drawn at (the layout was measured in points).
-//!
-//! [`ImageItem`] carries the source's key ([`ImageItem::key`], its URI, which is the cache key) and
-//! its encoded bytes when the core had them in memory, so a painter never has to fetch anything:
-//! it decodes and caches by key itself.
-//!
-//! # Hashing
-//!
-//! [`DisplayList::hash`] returns a blake3 digest over a canonical encoding of the list: item
-//! kinds, geometry, colors, gradient stops, text contents and resolved run styles, image keys.
-//! Node ids are never hashed, so two scenes that draw the same thing hash the same even when the
-//! engine allocated different ids. Layout payloads are opaque (pointer), so a text item hashes its
-//! origin, its resolved size and the attributed text; the rest of the layout is the text engine's
-//! and deterministic in its own right.
-
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use nsh_core::canvas as cv;
@@ -42,124 +7,92 @@ use nsh_core::{
     TextDecoration, TextLayout, TextShadow, TextTransform,
 };
 
-/// The version byte of the canonical hash encoding; bump it when the encoding changes.
 const HASH_VERSION: u32 = 10;
 
-/// A straight (non-premultiplied) 8-bit sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rgba {
-    /// Red.
     pub r: u8,
-    /// Green.
     pub g: u8,
-    /// Blue.
     pub b: u8,
-    /// Alpha.
     pub a: u8,
 }
 
 impl Rgba {
-    /// Fully transparent.
     pub const TRANSPARENT: Self = Self::new(0, 0, 0, 0);
-    /// Opaque black.
     pub const BLACK: Self = Self::new(0, 0, 0, 255);
-    /// Opaque white.
     pub const WHITE: Self = Self::new(255, 255, 255, 255);
 
-    /// The color of four channels.
     pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
 
-    /// The color of a core [`Color`] (`0xRRGGBBAA`).
     pub fn from_color(color: Color) -> Self {
         let c = color.0;
         Self::new((c >> 24) as u8, (c >> 16) as u8, (c >> 8) as u8, c as u8)
     }
 
-    /// True when the alpha is zero.
     pub fn is_transparent(self) -> bool {
         self.a == 0
     }
 }
 
-/// A width and height.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Size {
-    /// Width.
     pub width: f32,
-    /// Height.
     pub height: f32,
 }
 
 impl Size {
-    /// A size of `width` × `height`.
     pub const fn new(width: f32, height: f32) -> Self {
         Self { width, height }
     }
 }
 
-/// A point.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
-    /// Horizontal position.
     pub x: f32,
-    /// Vertical position.
     pub y: f32,
 }
 
 impl Point {
-    /// The point `(x, y)`.
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
 }
 
-/// An axis-aligned rectangle: an origin and a size.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
-    /// Left edge.
     pub x: f32,
-    /// Top edge.
     pub y: f32,
-    /// Width.
     pub width: f32,
-    /// Height.
     pub height: f32,
 }
 
 impl Rect {
-    /// A rectangle at `(x, y)` of `width` × `height`.
     pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self { x, y, width, height }
     }
 
-    /// The left edge.
     pub fn left(self) -> f32 {
         self.x
     }
 
-    /// The top edge.
     pub fn top(self) -> f32 {
         self.y
     }
 
-    /// The right edge.
     pub fn right(self) -> f32 {
         self.x + self.width
     }
 
-    /// The bottom edge.
     pub fn bottom(self) -> f32 {
         self.y + self.height
     }
 
-    /// The rectangle shifted by `(dx, dy)`.
     pub fn translated(self, dx: f32, dy: f32) -> Self {
         Self::new(self.x + dx, self.y + dy, self.width, self.height)
     }
 
-    /// The rectangle shrunk by `inset` on every side (negative grows it).
     pub fn inset(self, inset: f32) -> Self {
         Self::new(
             self.x + inset,
@@ -169,7 +102,6 @@ impl Rect {
         )
     }
 
-    /// The rectangle with each side moved in by the matching value (`top, right, bottom, left`).
     pub fn inset_edges(self, edges: [f32; 4]) -> Self {
         let [top, right, bottom, left] = edges;
         Self::new(
@@ -181,46 +113,31 @@ impl Rect {
     }
 }
 
-/// Per-corner radii, clockwise from the top left, in the current space's units.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Radii {
-    /// Top left.
     pub top_left: f32,
-    /// Top right.
     pub top_right: f32,
-    /// Bottom right.
     pub bottom_right: f32,
-    /// Bottom left.
     pub bottom_left: f32,
 }
 
 impl Radii {
-    /// The same radius on every corner.
     pub const fn uniform(radius: f32) -> Self {
         Self { top_left: radius, top_right: radius, bottom_right: radius, bottom_left: radius }
     }
 
-    /// True when no corner is rounded.
     pub fn is_zero(&self) -> bool {
         self.top_left == 0.0 && self.top_right == 0.0 && self.bottom_right == 0.0 && self.bottom_left == 0.0
     }
 }
 
-/// A 4×4 matrix in `CATransform3D` layout: `m[0..4]` is the first row and points are row vectors
-/// (`p' = p · M`), the convention of [`nsh_core::Matrix`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Matrix(pub [f32; 16]);
 
 impl Matrix {
-    /// The identity.
-    pub const IDENTITY: Matrix = Matrix([
-        1.0, 0.0, 0.0, 0.0, //
-        0.0, 1.0, 0.0, 0.0, //
-        0.0, 0.0, 1.0, 0.0, //
-        0.0, 0.0, 0.0, 1.0,
-    ]);
+    pub const IDENTITY: Matrix =
+        Matrix([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
 
-    /// `matrix` converted to `f32` (the core evaluates it in `f64`).
     pub fn from_core(matrix: &nsh_core::Matrix) -> Self {
         let mut out = [0.0; 16];
         for (out, v) in out.iter_mut().zip(matrix.0) {
@@ -229,16 +146,10 @@ impl Matrix {
         Self(out)
     }
 
-    /// True when every entry is the identity's.
     pub fn is_identity(&self) -> bool {
         self.0 == Self::IDENTITY.0
     }
 
-    /// The affine mapping, when the matrix has no depth or perspective:
-    /// `x' = scale_x * x + skew_x * y + trans_x`, `y' = skew_y * x + scale_y * y + trans_y`.
-    ///
-    /// This is Skia's `SkMatrix` parameter order, so a painter can hand the fields straight to
-    /// `skia_safe::Matrix::new_all` (perspective slots 0).
     pub fn affine(&self) -> Option<Affine> {
         let m = &self.0;
         let zero = |v: f32| v.abs() < 1e-6;
@@ -261,198 +172,130 @@ impl Default for Matrix {
     }
 }
 
-/// A 2D affine transform in Skia's `SkMatrix` terms.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Affine {
-    /// `x'`'s coefficient of `x`.
     pub scale_x: f32,
-    /// `x'`'s coefficient of `y`.
     pub skew_x: f32,
-    /// `x'`'s constant.
     pub trans_x: f32,
-    /// `y'`'s coefficient of `x`.
     pub skew_y: f32,
-    /// `y'`'s coefficient of `y`.
     pub scale_y: f32,
-    /// `y'`'s constant.
     pub trans_y: f32,
 }
 
 impl Affine {
-    /// The identity.
     pub const IDENTITY: Self =
         Self { scale_x: 1.0, skew_x: 0.0, trans_x: 0.0, skew_y: 0.0, scale_y: 1.0, trans_y: 0.0 };
 }
 
-/// A color stop of a gradient: `offset` is a fraction of the gradient's line (`0..=1`, 1 is its
-/// end; stops may lie outside for repeating kinds).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GradientStop {
-    /// Position along the gradient line.
     pub offset: f32,
-    /// Color there.
     pub color: Rgba,
 }
 
 impl GradientStop {
-    /// A stop at `offset`.
     pub const fn new(offset: f32, color: Rgba) -> Self {
         Self { offset, color }
     }
 }
 
-/// A linear gradient from `start` to `end`, in the current space.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinearGradient {
-    /// Where the gradient line starts.
     pub start: Point,
-    /// Where it ends.
     pub end: Point,
-    /// At least two stops, by increasing offset.
     pub stops: Vec<GradientStop>,
-    /// The offsets of the first and last stop of a repeating gradient: the painter repeats the stops
-    /// between them along the line. `None` when it does not repeat.
     pub repeat: Option<(f32, f32)>,
 }
 
-/// A radial gradient: an ellipse of `radius_x` × `radius_y` around `center`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RadialGradient {
-    /// Center.
     pub center: Point,
-    /// Horizontal radius (at least 0).
     pub radius_x: f32,
-    /// Vertical radius (at least 0).
     pub radius_y: f32,
-    /// At least two stops, by increasing offset.
     pub stops: Vec<GradientStop>,
-    /// The first and last stop offsets of a repeating gradient, in units of `radius_x`; `None` when it
-    /// does not repeat.
     pub repeat: Option<(f32, f32)>,
 }
 
-/// A conic gradient around `center`, starting at `start_angle` radians clockwise from up.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConicGradient {
-    /// Center.
     pub center: Point,
-    /// Start angle in radians.
     pub start_angle: f32,
-    /// At least two stops, by increasing offset (a fraction of a full turn).
     pub stops: Vec<GradientStop>,
-    /// The first and last stop offsets (fractions of a turn) of a repeating gradient; `None` when it
-    /// does not repeat.
     pub repeat: Option<(f32, f32)>,
 }
 
-/// What fills a shape.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Paint {
-    /// One color.
     Solid(Rgba),
-    /// A linear gradient.
     Linear(LinearGradient),
-    /// A radial gradient.
     Radial(RadialGradient),
-    /// A conic gradient.
     Conic(ConicGradient),
 }
 
 impl Paint {
-    /// A solid fill of `color`.
     pub fn solid(color: Rgba) -> Self {
         Self::Solid(color)
     }
 }
 
-/// How a border's lines are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BorderStyle {
-    /// One solid line.
     #[default]
     Solid,
-    /// Dashes.
     Dashed,
-    /// Dots.
     Dotted,
 }
 
-/// A border around (inside) a rounded rectangle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BorderStroke {
-    /// Widths in current-space units, `[top, right, bottom, left]`.
     pub widths: [f32; 4],
-    /// Colors in the same order.
     pub colors: [Rgba; 4],
-    /// Line style.
     pub style: BorderStyle,
 }
 
 impl BorderStroke {
-    /// `width` with `color` on every side.
     pub fn uniform(width: f32, color: Rgba) -> Self {
         Self { widths: [width; 4], colors: [color; 4], style: BorderStyle::Solid }
     }
 
-    /// True when every side has the same width and color.
     pub fn is_uniform(&self) -> bool {
         let [w, ..] = self.widths;
         let [c, ..] = self.colors;
         self.widths.iter().all(|x| *x == w) && self.colors.iter().all(|x| *x == c)
     }
 
-    /// True when no side draws anything.
     pub fn is_empty(&self) -> bool {
         (0..4).all(|i| self.widths[i] <= 0.0 || self.colors[i].is_transparent())
     }
 }
 
-/// A box shadow (CSS `box-shadow`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shadow {
-    /// The box the shadow is cast from, in the current space.
     pub rect: Rect,
-    /// Its corner radii.
     pub radii: Radii,
-    /// Horizontal offset.
     pub offset_x: f32,
-    /// Vertical offset.
     pub offset_y: f32,
-    /// CSS blur radius: twice the Gaussian's standard deviation.
     pub blur: f32,
-    /// How far the shadow's shape grows (negative shrinks).
     pub spread: f32,
-    /// Color.
     pub color: Rgba,
-    /// Drawn inside the box, over its background.
     pub inset: bool,
 }
 
-/// A horizontal `object-position` axis: `free * fraction` (or `points`) from the start edge, or
-/// the same distance back from the end edge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AxisOffset {
-    /// A fraction of the free space.
     Fraction(f32),
-    /// A distance in the current space's units.
     Points(f32),
 }
 
-/// One axis of an image's `object-position`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AxisPosition {
-    /// Measured from the end edge instead of the start one.
     pub from_end: bool,
-    /// The distance from that edge.
     pub offset: AxisOffset,
 }
 
 impl AxisPosition {
-    /// The center.
     pub const CENTER: Self = Self { from_end: false, offset: AxisOffset::Fraction(0.5) };
 
-    /// Where content starts along this axis, from the box's start edge, given the free space (the
-    /// box's size less the content's).
     pub fn resolve(&self, free: f32) -> f32 {
         let d = match self.offset {
             AxisOffset::Fraction(fraction) => fraction * free,
@@ -462,40 +305,25 @@ impl AxisPosition {
     }
 }
 
-/// How an image fits its box (nsh's `ResizeMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ImageFit {
-    /// Fill the box, cropping.
     #[default]
     Cover,
-    /// Fit inside the box, letterboxing.
     Contain,
-    /// Stretch to the box.
     Stretch,
-    /// Center at natural size, cropped where larger.
     Center,
-    /// Center at natural size, shrunk to fit where larger.
     ScaleDown,
 }
 
-/// A text run ready to paint.
 #[derive(Clone)]
 pub struct TextItem {
-    /// Top left of the text's layout box, in the current space.
     pub origin: Point,
-    /// The layout's resolved size.
     pub size: Size,
-    /// The device-pixel scale the paragraph must be drawn at: the layout was measured in points.
     pub scale: f32,
-    /// The engine's layout payload; a painter downcasts it to its own type.
     pub layout: TextLayout,
-    /// The content the layout was made from.
     pub text: Arc<AttributedText>,
-    /// Overrides every run's color (an animated text color); `None` keeps the runs' colors.
     pub color: Option<Rgba>,
-    /// Alpha multiplied into every run (and its shadow).
     pub opacity: f32,
-    /// Centers the block vertically in the item's height (a single input line). A layout places its own lines.
     pub center_y: bool,
 }
 
@@ -512,17 +340,11 @@ impl std::fmt::Debug for TextItem {
     }
 }
 
-/// RGBA8 pixels a painter draws in place of loading [`ImageItem::key`]. Equal keys must mean equal pixels: the
-/// frame hash reads the key, the size, the alpha type and whether pixels are set, but not the bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Pixels {
-    /// Width in pixels.
     pub width: u32,
-    /// Height in pixels.
     pub height: u32,
-    /// `width * height * 4` bytes, row by row. Shared, so a decoded frame is not copied to draw it.
     pub rgba: PixelBytes,
-    /// Whether the bytes are premultiplied by alpha (a GPU view's frame); straight otherwise.
     pub premultiplied: bool,
 }
 
@@ -605,33 +427,19 @@ impl std::fmt::Debug for PixelBytes {
     }
 }
 
-/// An image ready to paint.
 #[derive(Clone)]
 pub struct ImageItem {
-    /// The box the image fills (before fitting), in the current space.
     pub rect: Rect,
-    /// The box's corner radii; the image is clipped to them.
     pub radii: Radii,
-    /// The source's key: its URI, also the cache key. Equal keys are equal images.
     pub key: Arc<str>,
-    /// The encoded bytes (PNG, JPEG, …) when the core held them in memory; `None` means the key
-    /// is a path or URL a painter has to load.
     pub data: Option<Arc<[u8]>>,
-    /// How the image fits [`Self::rect`].
     pub fit: ImageFit,
-    /// The image's natural size in the current space's units, when the source declares one.
     pub natural_size: Option<Size>,
-    /// Where the image sits in the box across, after fitting.
     pub position_x: AxisPosition,
-    /// Where it sits vertically.
     pub position_y: AxisPosition,
-    /// Alpha.
     pub opacity: f32,
-    /// Recolors the image's opaque pixels.
     pub tint: Option<Rgba>,
-    /// A blur radius (Gaussian sigma) applied to the image.
     pub blur: f32,
-    /// Pixels the painter draws instead of loading [`Self::key`]; the key names them (see [`Pixels`]).
     pub pixels: Option<Arc<Pixels>>,
 }
 
@@ -654,235 +462,91 @@ impl std::fmt::Debug for ImageItem {
     }
 }
 
-/// One filter of a layer, in device pixels (the CSS filter functions the display list can express).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LayerFilter {
-    /// A Gaussian blur with standard deviation `sigma`.
-    Blur {
-        /// Standard deviation.
-        sigma: f32,
-    },
-    /// A shadow of the layer's content (CSS `drop-shadow`), its blur a standard deviation of `sigma`.
-    DropShadow {
-        /// Horizontal offset.
-        offset_x: f32,
-        /// Vertical offset.
-        offset_y: f32,
-        /// Standard deviation of the shadow's blur.
-        sigma: f32,
-        /// Color.
-        color: Rgba,
-    },
-    /// A 4×5 color matrix, row major, applied to unpremultiplied colors in 0..1 (the fifth column is
-    /// the offsets).
+    Blur { sigma: f32 },
+    DropShadow { offset_x: f32, offset_y: f32, sigma: f32, color: Rgba },
     ColorMatrix([f32; 20]),
 }
 
-/// How a layer is composited onto what is below it when it is restored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerBlend {
-    /// A CSS blend mode (`mix-blend-mode`).
     Css(BlendMode),
-    /// Keeps what is below only where the layer is opaque: a mask.
     DestinationIn,
 }
 
-/// One segment of a path in device pixels; the same segments as `nsh_core::shape::Segment`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClipSegment {
-    /// Starts a contour at a point.
     Move(Point),
-    /// A straight line to a point.
     Line(Point),
-    /// A cubic Bézier: two control points, then the end point.
     Cubic([Point; 3]),
-    /// Closes the contour.
     Close,
 }
 
-/// A path of segments in device pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipShape {
-    /// The segments, in order.
     pub segments: Vec<ClipSegment>,
-    /// Fills by the even-odd rule instead of the nonzero one.
     pub even_odd: bool,
-    /// Antialiases the clip's edge.
     pub anti_alias: bool,
 }
 
-/// The value of one animated slot of a canvas, resolved when the list is built.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CanvasValue {
-    /// A number.
     Number(f32),
-    /// A color.
     Color(Rgba),
 }
 
-/// A canvas ready to paint: its recorded drawing and the values of its animated slots.
 #[derive(Clone, Debug)]
 pub struct CanvasItem {
-    /// The canvas's box in device pixels; the drawing is clipped to it.
     pub size: Size,
-    /// Device pixels per point: the drawing's coordinates are in points.
     pub pixel_ratio: f32,
-    /// The drawing, with the view paints already resolved by the core.
     pub drawing: Arc<cv::Drawing>,
-    /// The values of the drawing's slots, by index ([`cv::Drawing::slots`]).
     pub slots: Vec<CanvasValue>,
-    /// Whether the surface is right to left: `start` and `end` align text to the other side.
     pub rtl: bool,
 }
 
-/// A shader a painter draws: the program and its uniform words, the box, the clock and what the
-/// layer gives at this frame. Lengths are in points; the painter scales them by `scale`.
 #[derive(Clone, Debug)]
 pub struct ShaderItem {
-    /// The program.
     pub shader: Shader,
-    /// The uniform words (`struct Uniforms`), with the animated slots' values written in.
     pub words: Arc<[u32]>,
-    /// The box's size in points.
     pub size: Size,
-    /// Device pixels per point.
     pub scale: f32,
-    /// `nsh.time`: seconds the clock has run (stopped while paused).
     pub time_s: f32,
-    /// `nsh.progress`: a transition's elapsed share, or the layer's own (an animated value may move it).
     pub progress: f32,
-    /// How far beyond the box the program draws and its pictures reach, in points.
     pub overflow: f32,
-    /// The share of the device pixels per point the frame is rendered at (a fill's `renderScale`).
     pub render_scale: f32,
-    /// What it draws.
     pub role: ShaderRole,
-    /// A transition's picture before the change: the children as they were, or the whole screen.
     pub from: Option<Arc<DisplayList>>,
-    /// The colour a picture of this program starts from: transparent, or the scene's background for a screen layer.
     pub clear: Rgba,
 }
 
-/// One painter instruction. Coordinates are device pixels in the current space.
 #[derive(Clone, Debug)]
 pub enum DisplayItem {
-    /// Push the canvas state.
     Save,
-    /// Pop the canvas state.
     Restore,
-    /// Translate the current space by `(x, y)`.
-    Translate {
-        /// Horizontal shift.
-        x: f32,
-        /// Vertical shift.
-        y: f32,
-    },
-    /// Concatenate `matrix` (maps the current space into the space before it).
+    Translate { x: f32, y: f32 },
     Concat(Matrix),
-    /// Intersect the clip with `rect`.
     ClipRect(Rect),
-    /// Intersect the clip with a rounded rectangle.
-    ClipRRect {
-        /// The rectangle.
-        rect: Rect,
-        /// Its corner radii.
-        radii: Radii,
-    },
-    /// Push a layer whose contents are multiplied by `alpha` (0..=1); pair with `Restore`.
-    SaveLayerAlpha {
-        /// Layer opacity.
-        alpha: f32,
-    },
-    /// Push a layer whose contents are filtered by `filters`, in order; pair with `Restore`.
-    SaveLayerFilter {
-        /// The filters, the first applied first.
-        filters: Vec<LayerFilter>,
-    },
-    /// Fill a rectangle.
-    FillRect {
-        /// The rectangle.
-        rect: Rect,
-        /// Its fill.
-        paint: Paint,
-    },
-    /// Fill a rounded rectangle.
-    FillRRect {
-        /// The rectangle.
-        rect: Rect,
-        /// Its corner radii.
-        radii: Radii,
-        /// Its fill.
-        paint: Paint,
-    },
-    /// Stroke a rounded rectangle's border.
-    StrokeRRect {
-        /// The rectangle.
-        rect: Rect,
-        /// Its corner radii.
-        radii: Radii,
-        /// The sides' widths and colors.
-        stroke: BorderStroke,
-    },
-    /// Cast a box shadow.
+    ClipRRect { rect: Rect, radii: Radii },
+    SaveLayerAlpha { alpha: f32 },
+    SaveLayerFilter { filters: Vec<LayerFilter> },
+    FillRect { rect: Rect, paint: Paint },
+    FillRRect { rect: Rect, radii: Radii, paint: Paint },
+    StrokeRRect { rect: Rect, radii: Radii, stroke: BorderStroke },
     BoxShadow(Shadow),
-    /// Draw a text block.
     Text(TextItem),
-    /// Draw an image.
     Image(Box<ImageItem>),
-    /// Push a layer composited with `blend` at `alpha` (0..=1); pair with `Restore`.
-    SaveLayerBlend {
-        /// Layer opacity.
-        alpha: f32,
-        /// How the layer is composited when restored.
-        blend: LayerBlend,
-    },
-    /// Pushes a layer initialised with what is painted behind it, filtered by `filters` (CSS
-    /// `backdrop-filter`), and composited at `alpha`; pair with `Restore`. The enclosing items clip it.
-    BackdropFilter {
-        /// The filters, the first applied first.
-        filters: Vec<LayerFilter>,
-        /// Opacity of the filtered backdrop over the unfiltered one.
-        alpha: f32,
-    },
-    /// Intersects the clip with a path (CSS `clip-path`); the enclosing `Restore` ends it.
-    ClipPath {
-        /// The path.
-        shape: ClipShape,
-    },
-    /// Fills a path.
-    FillPath {
-        /// The path.
-        shape: ClipShape,
-        /// Its fill.
-        paint: Paint,
-    },
-    /// Draw a canvas's recorded drawing, clipped to its box.
+    SaveLayerBlend { alpha: f32, blend: LayerBlend },
+    BackdropFilter { filters: Vec<LayerFilter>, alpha: f32 },
+    ClipPath { shape: ClipShape },
+    FillPath { shape: ClipShape, paint: Paint },
     Canvas(Box<CanvasItem>),
-    /// Draw a fill's shader over the box at the origin of the current space, clipped to its rounded
-    /// corners.
-    ShaderFill {
-        /// The program and its clock.
-        item: Box<ShaderItem>,
-        /// The box's corner radii in device pixels.
-        radii: Radii,
-    },
-    /// The pixels behind a fill or an effect, taken before its own box draws (what its program reads as
-    /// `sample_backdrop`). The painter keeps the picture until the fill or layer it belongs to draws.
-    ShaderBackdrop {
-        /// The program whose box the picture is of.
-        item: Box<ShaderItem>,
-    },
-    /// Push a layer for a shader's input: the items up to the matching `RestoreLayer` draw into it,
-    /// and the shader's frame replaces what they drew. Pair with `RestoreLayer`.
-    SaveLayerShader {
-        /// The program; its box is the layer's, and its overflow beyond it.
-        item: Box<ShaderItem>,
-    },
-    /// Ends a `SaveLayerShader` layer.
+    ShaderFill { item: Box<ShaderItem>, radii: Radii },
+    ShaderBackdrop { item: Box<ShaderItem> },
+    SaveLayerShader { item: Box<ShaderItem> },
     RestoreLayer,
 }
 
-/// One frame's worth of drawing.
 #[derive(Clone, Debug)]
 pub struct DisplayList {
     size: Size,
@@ -893,7 +557,6 @@ pub struct DisplayList {
 }
 
 impl DisplayList {
-    /// An empty list for a surface of `size` device pixels.
     pub fn new(size: Size, pixel_ratio: f32, background: Rgba) -> Self {
         Self::with_capacity(size, pixel_ratio, background, 0)
     }
@@ -911,50 +574,38 @@ impl DisplayList {
         Arc::clone(&self.items)
     }
 
-    /// The font registry version the list's text is laid out and painted with: the number of fonts
-    /// registered when it was built. Zero means the bundled faces only.
     pub fn fonts(&self) -> u32 {
         self.fonts
     }
 
-    /// Records the font registry version the list was built with; it is part of the hash, so a
-    /// registration repaints the frames whose text or SVG text can use it.
     pub fn set_fonts(&mut self, version: u32) {
         self.fonts = version;
     }
 
-    /// The surface size in device pixels.
     pub fn size(&self) -> Size {
         self.size
     }
 
-    /// The ratio of device pixels to layout points.
     pub fn pixel_ratio(&self) -> f32 {
         self.pixel_ratio
     }
 
-    /// The color the surface is cleared to before the items.
     pub fn background(&self) -> Rgba {
         self.background
     }
 
-    /// Replace the clear color.
     pub fn set_background(&mut self, background: Rgba) {
         self.background = background;
     }
 
-    /// The items, in paint order.
     pub fn items(&self) -> &[DisplayItem] {
         &self.items
     }
 
-    /// The items, mutable: a caller may fill in an image's [`ImageItem::pixels`] before the list is painted.
     pub fn items_mut(&mut self) -> &mut [DisplayItem] {
         Arc::make_mut(&mut self.items).as_mut_slice()
     }
 
-    /// Visits every item in paint order, the items of the shader pictures nested in them included (a transition's
-    /// `from` and the lists nested in it), so a pass over the pictures a list draws sees each one.
     pub fn visit(&self, f: &mut impl FnMut(&DisplayItem)) {
         for item in self.items.iter() {
             f(item);
@@ -964,8 +615,6 @@ impl DisplayList {
         }
     }
 
-    /// The mutable [`DisplayList::visit`]. A nested picture is copied on write (`Arc::make_mut`) only when it is shared,
-    /// so the list that recorded it never sees the changes.
     pub fn visit_mut(&mut self, f: &mut impl FnMut(&mut DisplayItem)) {
         for item in Arc::make_mut(&mut self.items) {
             f(item);
@@ -975,25 +624,18 @@ impl DisplayList {
         }
     }
 
-    /// Append an item.
     pub fn push(&mut self, item: DisplayItem) {
         Arc::make_mut(&mut self.items).push(item);
     }
 
-    /// The number of items.
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
-    /// True when nothing is drawn but the background.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
-    /// A canonical blake3 digest of everything that affects the pixels.
-    ///
-    /// Equal scenes hash equal regardless of the node ids the engine allocated; a changed color,
-    /// geometry, text or image key changes the digest.
     pub fn hash(&self) -> [u8; 32] {
         let mut h = HashWriter::new();
         h.u32(HASH_VERSION);
@@ -1009,7 +651,6 @@ impl DisplayList {
     }
 }
 
-/// A canonical byte writer: fixed-width, little endian, floats by bit pattern.
 const HASH_STAGE: usize = 4096;
 
 struct HashWriter {
@@ -1285,7 +926,6 @@ fn hash_item(h: &mut HashWriter, item: &DisplayItem) {
     }
 }
 
-/// The picture a shader item of `item` reads before the change, if it has one.
 fn shader_from(item: &DisplayItem) -> Option<&Arc<DisplayList>> {
     match item {
         DisplayItem::ShaderFill { item, .. }
@@ -1295,7 +935,6 @@ fn shader_from(item: &DisplayItem) -> Option<&Arc<DisplayList>> {
     }
 }
 
-/// The mutable [`shader_from`].
 fn shader_from_mut(item: &mut DisplayItem) -> Option<&mut Arc<DisplayList>> {
     match item {
         DisplayItem::ShaderFill { item, .. }
@@ -1305,8 +944,6 @@ fn shader_from_mut(item: &mut DisplayItem) -> Option<&mut Arc<DisplayList>> {
     }
 }
 
-/// What a shader frame draws with. The clock is hashed only by a program that reads `nsh.time`, so the
-/// held frames of a still program repeat.
 fn hash_shader(h: &mut HashWriter, item: &ShaderItem) {
     h.u64(item.shader.hash());
     h.u32(item.words.len() as u32);
@@ -1330,7 +967,6 @@ fn hash_shader(h: &mut HashWriter, item: &ShaderItem) {
         ShaderRole::Transition => 2,
         ShaderRole::Screen => 3,
         ShaderRole::ScreenTransition => 4,
-        // A role nsh-core adds later hashes as this one until it gets a tag here.
         _ => 0xff,
     });
     match &item.from {
@@ -1342,8 +978,6 @@ fn hash_shader(h: &mut HashWriter, item: &ShaderItem) {
     }
 }
 
-/// Hashes what a canvas draws. Its `view_paints` and `nodes` are left out: the core resolves the
-/// first before it mounts a drawing, and the painter never reads the second.
 fn hash_drawing(h: &mut HashWriter, drawing: &cv::Drawing) {
     h.u32(drawing.ops.len() as u32);
     for op in &drawing.ops {
@@ -1351,8 +985,6 @@ fn hash_drawing(h: &mut HashWriter, drawing: &cv::Drawing) {
     }
 }
 
-/// Hashes one canvas operation with every argument. The matches have no catch-all arm, so a new
-/// operation fails to build until it is hashed here.
 fn hash_canvas_op(h: &mut HashWriter, op: &cv::CanvasOp) {
     use cv::CanvasOp as Op;
     match op {
@@ -1566,7 +1198,6 @@ fn hash_opt_path(h: &mut HashWriter, path: &Option<cv::Path>) {
     }
 }
 
-/// Hashes one path operation; the same match shape as [`hash_canvas_op`].
 fn hash_path_op(h: &mut HashWriter, op: &cv::PathOp) {
     match op {
         cv::PathOp::MoveTo(x, y) => {
@@ -1786,8 +1417,6 @@ fn hash_stops(h: &mut HashWriter, stops: &[GradientStop]) {
     }
 }
 
-/// Hashes the parts of an attributed text that decide its glyphs: the string, the style runs and
-/// the block-level settings. Link targets, test ids and selection state are left out.
 fn hash_attributed(h: &mut HashWriter, text: &AttributedText) {
     h.str(&text.text);
     h.u32(text.spans.len() as u32);
@@ -1817,7 +1446,6 @@ fn hash_attributed(h: &mut HashWriter, text: &AttributedText) {
         Some(false) => 2,
         None => 0,
     });
-    // The locale picks glyph variants (CJK Han), so it changes the pixels.
     match &text.locale {
         Some(locale) => {
             h.bool(true);

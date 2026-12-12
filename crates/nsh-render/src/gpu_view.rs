@@ -1,7 +1,3 @@
-//! GPU views: the renderers an app writes with wgpu (`nsh_gpu`), drawn into their boxes on the shared device. The engine
-//! thread owns them and draws the views that are due. The GPU painter borrows a frame's texture; it is read back to CPU
-//! pixels only when a CPU painter loads them.
-
 use std::{
     collections::{BTreeMap, HashMap},
     panic::AssertUnwindSafe,
@@ -25,16 +21,12 @@ use crate::{
     gpu::{MAX_SIDE, NO_ADAPTER},
 };
 
-/// The key prefix of a GPU view's frame in a display list.
 pub const GPU_VIEW_FRAME: &str = "gpu-view:";
 
-/// The message a GPU view's frame fails with when this machine has no GPU adapter.
 const NO_GPU_VIEW_ADAPTER: &str = "this composition draws a GPU view, and no GPU adapter was found";
 
-/// A view's frame as a display list shows it: its key and its pixels.
 type ShownFrame = (Arc<str>, Arc<Pixels>);
 
-/// The format a view's frames are drawn in: premultiplied RGBA8, as the painter reads them.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 const STAGING_BUFFERS: usize = 4;
@@ -44,25 +36,19 @@ type ByPixels = Mutex<HashMap<usize, (Weak<Pixels>, wgpu::Texture)>>;
 static DRAWN: LazyLock<ByPixels> = LazyLock::new(Mutex::default);
 static STAGING: Mutex<Vec<wgpu::Buffer>> = Mutex::new(Vec::new());
 
-/// The GPU views of a render: each one's renderer, and the frame it shows. Owned by the engine thread.
 #[derive(Default)]
 pub struct GpuViews {
     views: BTreeMap<u32, RenderView>,
     readbacks: Arc<AtomicUsize>,
-    /// The number the next frame's key takes: counted per render, so a render's display lists hash the same each run.
     next_frame: u64,
 }
 
-/// A view's renderer and its frame.
 struct RenderView {
     renderer: Box<dyn GpuRenderer>,
     prepared: bool,
-    /// The composition time (seconds) the renderer was set at: its frames count their time from here.
     made_at: f64,
-    /// The view's size in pixels, and the pixels per point it was last drawn at.
     pixels: (u32, u32),
     scale: f32,
-    /// A prop, the size or the scale changed since the last draw.
     dirty: bool,
     frame: Option<ShownFrame>,
 }
@@ -73,7 +59,6 @@ impl RenderView {
     }
 }
 
-/// Lends the GPU painter the texture a view drew, so its frame is never read back for it.
 pub struct GpuViewTextures;
 
 impl TextureSource for GpuViewTextures {
@@ -92,7 +77,6 @@ impl GpuViews {
         Self::default()
     }
 
-    /// Applies a scene change. `now` is the composition time in seconds: a new renderer's frame times count from it.
     pub fn apply(&mut self, change: GpuChange, now: f64) {
         match change {
             GpuChange::Set { id, source } => match source.as_ref().and_then(nsh_gpu::make_renderer) {
@@ -129,9 +113,6 @@ impl GpuViews {
         }
     }
 
-    /// Draws view `id` when it is due: its renderer animates, or its props, size or scale changed since its last
-    /// draw. `size` is its box in points, `scale` the pixels per point, `now` the composition time in seconds.
-    /// Returns the events the renderer emitted. A view with no pixels holds no frame.
     pub fn draw(&mut self, id: u32, size: Size<Points>, scale: f32, now: f64) -> Result<Vec<GpuEvent>, RenderError> {
         let Some(view) = self.views.get_mut(&id) else {
             return Ok(Vec::new());
@@ -210,7 +191,6 @@ impl GpuViews {
         let (texture, events) = match drawn {
             Ok(result) => result?,
             Err(message) => {
-                // A renderer that panicked is not called again: its state is not known to be sound.
                 self.views.remove(&id);
                 return Err(RenderError::GpuView { id, message: format!("its renderer panicked: {message}") });
             }
@@ -221,13 +201,11 @@ impl GpuViews {
         Ok(events)
     }
 
-    /// View `id`'s last frame, `None` while it has none. Equal keys are the same frame.
     pub fn frame(&self, id: u32) -> Option<ShownFrame> {
         self.views.get(&id)?.frame.clone()
     }
 }
 
-/// A drawn texture as a display list shows it: pixels that read it back only when they are loaded.
 fn shown(texture: wgpu::Texture, readbacks: &Arc<AtomicUsize>, number: u64) -> ShownFrame {
     let (width, height) = (texture.width(), texture.height());
     let (source, readbacks) = (texture.clone(), Arc::clone(readbacks));
@@ -251,7 +229,6 @@ fn shown(texture: wgpu::Texture, readbacks: &Arc<AtomicUsize>, number: u64) -> S
     (key.into(), pixels)
 }
 
-/// Runs the app's renderer code: a panic in it comes back as its message instead of unwinding through the render.
 fn catch_renderer<T>(work: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| {
         payload
@@ -262,7 +239,6 @@ fn catch_renderer<T>(work: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
-/// Runs `work` with wgpu's validation errors caught: the first one fails view `id`'s frame with its text.
 fn validated<T>(device: &wgpu::Device, id: u32, work: impl FnOnce() -> T) -> Result<T, RenderError> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let value = work();
@@ -272,7 +248,6 @@ fn validated<T>(device: &wgpu::Device, id: u32, work: impl FnOnce() -> T) -> Res
     }
 }
 
-/// The rows of `texture` (RGBA8, premultiplied), without the padding a copy adds to each.
 fn read_back(shared: &SharedGpuContext, texture: &wgpu::Texture) -> Result<Vec<u8>, String> {
     let (width, height) = (texture.width(), texture.height());
     let row = width as usize * 4;
@@ -366,8 +341,6 @@ fn staging_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     })
 }
 
-/// The frame's size in pixels for a view of `size` points at `scale`, and the scale it renders at: at most
-/// `MAX_SIDE` pixels a side.
 fn frame_pixels(size: Size<Points>, scale: f32) -> ((u32, u32), f32) {
     let (w, h) = (size.width.0, size.height.0);
     if w <= 0.0 || h <= 0.0 {
@@ -395,7 +368,6 @@ mod tests {
         display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba, Size as ListSize},
     };
 
-    /// Clears its frame to `color`. Animates only when `animating`.
     struct Clear {
         color: wgpu::Color,
         animating: bool,
@@ -497,14 +469,12 @@ mod tests {
         assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| *pixel == [0, 255, 0, 255]));
     }
 
-    /// Draws nothing, so the frame shows only what `GpuViews::draw` cleared it to.
     struct Untouched;
 
     impl GpuRenderer for Untouched {
         fn render(&mut self, _frame: &mut GpuFrame<'_>) {}
     }
 
-    /// Clears nothing and asks to hear when the GPU has run its frame.
     struct Notifies(Arc<std::sync::atomic::AtomicBool>);
 
     impl GpuRenderer for Notifies {

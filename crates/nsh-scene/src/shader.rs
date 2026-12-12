@@ -1,7 +1,3 @@
-//! Shader views in the scene: a node's layer, the clock of `nsh.time`, the values of its animated
-//! uniforms and the transition a `ShaderTransition` runs. The painter draws what [`ShaderNode::item`]
-//! gives at a frame, so it needs no state of its own.
-
 use std::sync::Arc;
 
 use nsh_core::{
@@ -11,12 +7,8 @@ use nsh_core::{
 
 use crate::display::{DisplayList, Rgba, ShaderItem, Size};
 
-/// How many nested "from" pictures a recorded list may hold. A transition that starts while another runs
-/// records the running one around its children; past this many levels the children alone are recorded.
 pub(crate) const MAX_FROM_LEVELS: u8 = 4;
 
-/// A transition running on a node: its picture before the change, when it started (scene seconds), and the
-/// levels of `from` nesting that picture holds.
 struct Transition {
     from: Arc<DisplayList>,
     start: f64,
@@ -24,29 +16,19 @@ struct Transition {
     levels: u8,
 }
 
-/// The shader state of one node.
 #[derive(Default)]
 pub(crate) struct ShaderNode {
     layer: Option<Arc<ShaderLayer>>,
-    /// The uniform words, with the animated slots' values written in.
     words: Arc<[u32]>,
-    /// `nsh.progress`, unless an animated value moves it.
     progress: f32,
-    /// Since when the clock runs (`None` while paused or without a layer), and the time it kept when it stopped.
     since: Option<f64>,
     kept: f64,
-    /// A transition `ShaderTransition` queued, with its levels; the next tick starts it, so it starts at the
-    /// batch's time.
     queued: Option<(Arc<DisplayList>, f64, u8)>,
     transition: Option<Transition>,
-    /// The source revision of the last fill or effect shown.
     revision: u64,
 }
 
 impl ShaderNode {
-    /// Shows `layer` (`None`: nothing). The animated values stay while the program does, as
-    /// `ShaderView::set_layer` keeps them. Returns the source revision when it is a fill's or an effect's
-    /// one not shown before.
     pub(crate) fn set_layer(&mut self, layer: Option<Arc<ShaderLayer>>) -> Option<u64> {
         let same = match (&self.layer, &layer) {
             (Some(a), Some(b)) => a.shader == b.shader && a.slots == b.slots,
@@ -83,22 +65,18 @@ impl ShaderNode {
         fresh
     }
 
-    /// The layer's role, if it has one.
     pub(crate) fn role(&self) -> Option<ShaderRole> {
         self.layer.as_ref().map(|layer| layer.role)
     }
 
-    /// The layer's program, if it has one.
     pub(crate) fn program(&self) -> Option<Shader> {
         self.layer.as_ref().map(|layer| layer.shader.clone())
     }
 
-    /// Whether the layer draws over a box of its own (a fill) or its children (an effect).
     pub(crate) fn draws(&self) -> bool {
         self.layer.as_ref().is_some_and(|l| matches!(l.role, ShaderRole::Fill | ShaderRole::Effect))
     }
 
-    /// Advances the clock and the transition to scene time `now` (seconds), as `Scene::tick` does.
     pub(crate) fn tick(&mut self, now: f64) {
         let running = self.layer.as_ref().is_some_and(|l| !l.paused);
         match (running, self.since) {
@@ -117,13 +95,10 @@ impl ShaderNode {
         }
     }
 
-    /// Queues a transition from `from` (holding `levels` nested pictures) for `duration` seconds; the next tick
-    /// starts it.
     pub(crate) fn queue_transition(&mut self, from: Arc<DisplayList>, duration: f64, levels: u8) {
         self.queued = Some((from, duration, levels));
     }
 
-    /// Writes animated slot values (the animator's canvas arguments of this node).
     pub(crate) fn write(&mut self, writes: &[(u16, AnimationValue)]) {
         let Some(layer) = self.layer.clone() else {
             return;
@@ -139,13 +114,10 @@ impl ShaderNode {
         self.words = words.into();
     }
 
-    /// The program at scene time `now`, if it draws then: a fill, an effect, a screen layer, or a
-    /// transition while it runs. `size` is in points, `scale` in device pixels per point.
     pub(crate) fn item(&self, now: f64, size: Size, scale: f32) -> Option<ShaderItem> {
         self.layer_item(now, size, scale).map(|(item, _)| item)
     }
 
-    /// The same as [`ShaderNode::item`], with the levels of `from` nesting the picture holds (0 for none).
     pub(crate) fn layer_item(&self, now: f64, size: Size, scale: f32) -> Option<(ShaderItem, u8)> {
         let layer = self.layer.as_ref()?;
         let (progress, from, levels) = match layer.role {
@@ -172,13 +144,11 @@ impl ShaderNode {
         Some((item, levels))
     }
 
-    /// `nsh.time` at scene time `now`: the kept time plus the running share.
     fn time(&self, now: f64) -> f64 {
         self.kept + self.since.map_or(0.0, |since| (now - since).max(0.0))
     }
 }
 
-/// How many words a slot of `kind` writes.
 fn slot_len(kind: SlotKind) -> usize {
     match kind {
         SlotKind::F32 | SlotKind::I32 | SlotKind::U32 => 1,
@@ -238,7 +208,6 @@ mod tests {
         Arc::new(ShaderLayer::new(shader, &values, &mut warnings).with_role(role))
     }
 
-    /// The shader items of a list, in paint order: fills and layers.
     fn shaders(list: &DisplayList) -> Vec<&ShaderItem> {
         list.items()
             .iter()
@@ -398,7 +367,6 @@ mod tests {
         scene.apply(&batch(items));
         scene.tick(0.0);
         scene.apply(&batch(vec![MountItem::ShaderTransition { id: 2, duration: Duration::from_millis(300) }]));
-        // The child changes in the same batch: the transition's picture before it is the red child.
         scene.apply(&batch(vec![MountItem::ViewStyle {
             id: 3,
             style: Box::new(ViewStyle { background_color: Color::rgba(0, 0, 255, 255), ..Default::default() }),
@@ -458,7 +426,6 @@ mod tests {
         assert!(shaders(&list).is_empty(), "the screen layer leaves with its node");
     }
 
-    /// The nesting of `from` pictures in `list`: 0 for none, otherwise one plus the deepest one inside.
     fn from_levels(list: &DisplayList) -> usize {
         list.items()
             .iter()
@@ -485,7 +452,6 @@ mod tests {
         scene.apply(&batch(items));
         scene.tick(0.0);
         assert_eq!(scene.take_new_shaders(), [(2, 7)]);
-        // The same source with new uniforms keeps its revision.
         scene.apply(&batch(vec![MountItem::Shader { id: 2, layer: Some(revisioned(7)) }]));
         assert!(scene.take_new_shaders().is_empty());
         scene.apply(&batch(vec![MountItem::Shader { id: 2, layer: Some(revisioned(8)) }]));
@@ -503,7 +469,6 @@ mod tests {
         let mut levels = Vec::new();
         for step in 1..=6 {
             let now = f64::from(step);
-            // Each transition starts while the previous one still runs (0.3 s long, ticked 0.1 s apart).
             scene.apply(&batch(vec![MountItem::ShaderTransition { id: 2, duration: Duration::from_millis(300) }]));
             scene.tick(now);
             let list = scene.display_list();
@@ -570,7 +535,6 @@ mod tests {
         assert!(backdrop < layer_at, "the backdrop is taken before the box draws");
         let DisplayItem::ShaderBackdrop { item } = &list.items()[backdrop] else { unreachable!() };
         assert!(item.from.is_none(), "the backdrop carries no copy of the picture before the change");
-        // Once the transition ends it takes no backdrop.
         scene.tick(0.5);
         assert!(!scene.display_list().items().iter().any(|item| matches!(item, DisplayItem::ShaderBackdrop { .. })));
     }

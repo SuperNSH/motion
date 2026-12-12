@@ -53,7 +53,6 @@ fn text_item(origin: Point) -> TextItem {
     }
 }
 
-/// How a test text block is laid out.
 #[derive(Clone, Copy)]
 struct Layout {
     align: TextAlign,
@@ -321,8 +320,6 @@ fn preload_reports_undecodable_images() {
     assert_eq!(painter.skipped(), 1);
 }
 
-/// Writes `rgba` as `name` into the directory `$NSH_RENDER_EVIDENCE` names, for the rendered evidence in the docs.
-/// A test run without the variable writes nothing, so the source tree stays as it was.
 fn write_evidence(name: &str, width: u32, height: u32, rgba: Vec<u8>) {
     let Some(dir) = std::env::var_os("NSH_RENDER_EVIDENCE") else {
         return;
@@ -335,7 +332,6 @@ fn write_evidence(name: &str, width: u32, height: u32, rgba: Vec<u8>) {
     println!("wrote {}", path.display());
 }
 
-/// Each channel of `actual` is within `tolerance` of `expected`.
 fn assert_close(actual: [u8; 4], expected: [u8; 4], tolerance: i32, what: &str) {
     for (a, e) in actual.iter().zip(expected) {
         assert!((i32::from(*a) - i32::from(e)).abs() <= tolerance, "{what}: {actual:?} is not {expected:?}");
@@ -345,7 +341,6 @@ fn assert_close(actual: [u8; 4], expected: [u8; 4], tolerance: i32, what: &str) 
 #[test]
 fn writes_the_evidence_still() {
     let frame = paint(&sample_list());
-    // The red box is solid, and the corner is the list's background.
     assert_eq!(pixel_at(&frame, WIDTH, 20, 20), [255, 0, 0, 255], "the red box");
     assert_eq!(pixel_at(&frame, WIDTH, 5, 5), [18, 18, 22, 255], "the background");
     write_evidence("render-basic.png", WIDTH, HEIGHT, frame);
@@ -428,7 +423,6 @@ fn image_contain_letterboxes_and_tint_recolors() {
     let mut painter = Painter::new();
     painter.preload(&list);
     painter.paint(&list, &mut frame).unwrap();
-    // Contain fits the 8x8 square to 40x40 and centers it: x 30..70, y 10..50.
     assert_eq!(pixel_at(&frame, 120, 50, 30), [255, 0, 0, 255], "tinted contained image centre");
     assert_eq!(pixel_at(&frame, 120, 15, 30), [0, 0, 0, 255], "letterboxed corner stays background");
 }
@@ -696,7 +690,6 @@ fn writes_the_gradients_evidence() {
     heading.origin = Point::new(20.0, 192.0);
     list.push(DisplayItem::Text(heading));
     let frame = paint_any(&list);
-    // The radial gradient's centre is its first stop, and the corner is the background.
     assert_close(pixel_at(&frame, 480, 120, 100), [255, 64, 64, 255], 16, "the radial centre");
     assert_eq!(pixel_at(&frame, 480, 5, 5), [16, 16, 20, 255], "the background");
     write_evidence("render-gradients.png", 480, 240, frame);
@@ -812,7 +805,6 @@ fn a_mask_keeps_the_content_where_the_gradient_is_opaque() {
 
 #[test]
 fn two_overlapping_half_masks_add_source_over_to_three_quarters() {
-    // Two 50% black masks over white content: 1 - 0.5 * 0.5 = 0.75 of the white shows, 191 of 255.
     let mut list = plain(Rgba::BLACK, 100.0);
     list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::Css(nsh_core::BlendMode::Normal) });
     list.push(solid_rect(0.0, 0.0, 100.0, 100.0, Rgba::WHITE));
@@ -844,7 +836,6 @@ fn a_backdrop_filter_blurs_what_is_behind_with_clamped_edges() {
     assert!(pixel_at(&frame, 100, 10, 50)[0] >= 250, "far from the seam stays red");
 }
 
-/// A red | blue seam with a backdrop blur at `alpha` on its right half, in a `Save`/`Restore` clip.
 fn seam_backdrop(alpha: f32, masked: bool) -> Vec<u8> {
     let mut list = plain(Rgba::BLACK, 100.0);
     list.push(solid_rect(0.0, 0.0, 50.0, 100.0, Rgba::new(255, 0, 0, 255)));
@@ -938,7 +929,6 @@ fn a_repeating_radial_gradient_repeats_its_span_from_the_first_stop() {
             repeat: Some((0.0, 0.5)),
         }),
     });
-    // 75.5 px from the center is 0.755 of the radius: 0.51 of the second period.
     let p = pixel_at(&paint_any(&list), 200, 175, 99);
     assert!(p[0] > 100 && p[0] < 155 && p[2] > 100 && p[2] < 155, "mid-period color {p:?}");
 }
@@ -958,14 +948,12 @@ fn a_repeating_conic_gradient_repeats_its_span_from_the_top() {
             repeat: Some((0.0, 0.25)),
         }),
     });
-    // 135 degrees clockwise from the top is 0.375 of a turn: 0.5 of the second quarter-turn period.
     let p = pixel_at(&paint_any(&list), 200, 135, 135);
     assert!(p[0] > 100 && p[0] < 155 && p[2] > 100 && p[2] < 155, "mid-period color {p:?}");
 }
 
 #[test]
 fn an_outline_band_sits_beyond_the_box_with_a_gap() {
-    // A 40 × 40 box at (20, 20) with a 4 px outline 2 px out: the band is x 14..18.
     let mut list = plain(Rgba::BLACK, 100.0);
     list.push(solid_rect(20.0, 20.0, 40.0, 40.0, Rgba::WHITE));
     list.push(DisplayItem::StrokeRRect {
@@ -1001,7 +989,6 @@ fn continuous_or_circular(continuous: bool) -> ClipShape {
 
 #[test]
 fn continuous_corners_start_their_straight_edge_further_from_the_corner() {
-    // Apple's corner leaves the straight edge at 1.6 radii instead of 1, so it cuts a little more off.
     let covered = |continuous: bool| {
         let mut list = plain(Rgba::BLACK, 100.0);
         list.push(DisplayItem::FillPath {
@@ -1020,8 +1007,6 @@ fn continuous_corners_start_their_straight_edge_further_from_the_corner() {
 
 #[test]
 fn a_conic_repeat_restarts_at_twelve_oclock_not_three() {
-    // Span 0.6 turn: red 0-0.3, blue 0.3-0.6. Skia's own seam is at 3 o'clock, which would restart
-    // the pattern there; CSS restarts it at 12 o'clock.
     let mut list = plain(Rgba::BLACK, 200.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 200.0, 200.0),
@@ -1038,11 +1023,8 @@ fn a_conic_repeat_restarts_at_twelve_oclock_not_three() {
         }),
     });
     let frame = paint_any(&list);
-    // One degree clockwise of 12 o'clock is 1/216 of the span: red.
     let after = pixel_at(&frame, 200, 101, 20);
     assert!(after[0] > 200 && after[2] < 60, "1 degree clockwise of 12 is red: {after:?}");
-    // One degree counter-clockwise is 359 degrees, 0.997 of a turn. 0.997 mod 0.6 is 0.397 of a turn,
-    // which is 0.66 of the span: blue.
     let before = pixel_at(&frame, 200, 98, 20);
     assert!(before[2] > 200 && before[0] < 60, "1 degree counter-clockwise of 12 is blue: {before:?}");
 }
@@ -1062,15 +1044,12 @@ fn a_conic_without_repeat_blends_between_twelve_and_three_oclock() {
             repeat: None,
         }),
     });
-    // 45 degrees clockwise of 12 o'clock is 0.125 turn: halfway from red to blue.
     let p = pixel_at(&paint_any(&list), 200, 156, 43);
     assert!(p[0] > 110 && p[0] < 145 && p[2] > 110 && p[2] < 145, "halfway at 1:30: {p:?}");
 }
 
 #[test]
 fn a_radial_repeat_with_a_negative_first_stop_draws_its_periods() {
-    // Stops at -0.1 (red) and 0.1 (blue) of the radius: the span 0.2 repeats. The circles' radii are
-    // shifted up by whole periods so none is negative; at 0.755 of the radius the span is 0.275 in.
     let mut list = plain(Rgba::BLACK, 200.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 200.0, 200.0),
@@ -1103,7 +1082,6 @@ fn rect_shape(x0: f32, y0: f32, x1: f32, y1: f32) -> ClipShape {
     }
 }
 
-/// A white 100 × 100 box on black, blurred by 8 px, inside a clip inset `inset` px from its edges.
 fn clipped_blur(inset: f32) -> Vec<u8> {
     let mut list = plain(Rgba::BLACK, 200.0);
     list.push(DisplayItem::Save);
@@ -1173,8 +1151,6 @@ fn frame_bounds(x: f32, y: f32, width: f32, height: f32) -> nsh_core::geometry::
     Bounds::new(CorePoint::new(px(x), px(y)), CoreSize::new(px(width), px(height)))
 }
 
-/// A 100 × 100 scene with a view (its effects picked by the bits of `bits`, as in the scene tests) and
-/// a child.
 fn effects_scene(bits: u32) -> DisplayList {
     use nsh_core::geometry::deg;
     use nsh_core::{
@@ -1267,9 +1243,6 @@ fn a_painter_reused_after_every_effect_paints_like_a_fresh_one() {
 
 #[test]
 fn a_masked_overflow_clip_cuts_a_box_shadow_outside_the_box() {
-    // The shadow falls 6 px below the box, outside its rounded overflow clip. The mask is transparent
-    // there (and outside the border box), so the shadow must vanish; the masked content stays red
-    // on the left and shows the white page on the right.
     use nsh_core::{
         BoxShadow, ColorStop, Effects, Gradient, GradientKind, MountBatch, MountItem, ROOT_ID, ViewKind, ViewStyle,
     };
@@ -1324,12 +1297,9 @@ fn a_masked_overflow_clip_cuts_a_box_shadow_outside_the_box() {
     assert_eq!(pixel_at(&frame, 100, 30, 53), [255, 255, 255, 255], "the shadow outside the box is masked");
 }
 
-/// Inter Bold, registered under another family name by the registered-font tests.
 const CUSTOM_FONT: &[u8] = include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf");
-/// A second, different font file: its family is Inter, so it adds a face to the bundled family.
 const INTER_SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.ttf");
 
-/// A 320x100 list with one line of text, laid out by `engine` now and built with `version` fonts.
 fn text_list(engine: &SkiaTextEngine, version: u32, family: Option<&str>, weight: u16, italic: bool) -> DisplayList {
     styled_list(engine, "Hello, motion", version, family, weight, italic)
 }
@@ -1403,7 +1373,6 @@ fn a_frame_paints_with_the_fonts_it_was_built_with() {
     engine.register_font(CUSTOM_FONT).expect("the font registers");
     let after = text_list(&engine, 1, Some("Custom"), 400, false);
 
-    // One painter for all four paints: the cache and the font set are shared across the registration.
     let mut painter = Painter::new();
     painter.set_font_registry(registry.clone());
     let first_after = paint_on(&mut painter, &after);
@@ -1478,7 +1447,6 @@ fn a_frame_paints_with_the_fonts_registered_before_it() {
     engine.register_font(INTER_SEMIBOLD).expect("SemiBold registers");
     let v2 = text_list(&engine, 2, Some("Custom"), 400, false);
 
-    // One painter moves between versions 2, 0, 1, 2 and 0: each frame paints with the fonts it names.
     let mut painter = Painter::new();
     painter.set_font_registry(registry.clone());
     let frames = [&v2, &v0, &v1, &v2, &v0].map(|list| paint_on(&mut painter, list));
@@ -1489,7 +1457,6 @@ fn a_frame_paints_with_the_fonts_registered_before_it() {
     assert_eq!(frames[4], frames[1]);
 }
 
-/// A 2 x 1 image: a red pixel, then a green one. It is drawn with no file behind its key.
 fn red_green_pixels(key: &str, rect: Rect, fit: ImageFit, radii: Radii) -> DisplayList {
     let pixels = Pixels {
         width: 2,
@@ -1523,7 +1490,6 @@ fn pixel_images_stretch_into_their_box_and_keep_the_radius() {
         ImageFit::Stretch,
         Radii::uniform(8.0),
     );
-    // Preload skips a pixel image: its key names no file.
     let mut painter = Painter::new();
     assert!(painter.preload(&list).is_empty());
     let mut frame = vec![0; 60 * 60 * 4];
@@ -1531,14 +1497,11 @@ fn pixel_images_stretch_into_their_box_and_keep_the_radius() {
     assert_eq!(painter.skipped(), 0);
     assert_eq!(pixel_at(&frame, 60, 15, 30), [255, 0, 0, 255], "the left half of the box is the red pixel");
     assert_eq!(pixel_at(&frame, 60, 45, 30), [0, 255, 0, 255], "the right half is the green pixel");
-    // The corner lies outside the 8 px radius (about 9.9 px from the arc's centre).
     assert_eq!(pixel_at(&frame, 60, 11, 11), [0, 0, 0, 255], "the radius cuts the corner");
 }
 
 #[test]
 fn a_fine_pixel_pattern_downscaled_averages_to_its_mean() {
-    // A 400 x 400 checkerboard of 1 px squares, black and white, drawn into a 100 px box: each box pixel covers
-    // about 4 x 4 source pixels, so the picture is mid-gray instead of the aliased black or white of a nearest sample.
     let size = 400usize;
     let mut rgba = Vec::with_capacity(size * size * 4);
     for y in 0..size {
@@ -1586,7 +1549,6 @@ fn pixel_images_contain_and_letterbox_like_any_image() {
     let mut frame = vec![0; 60 * 60 * 4];
     let mut painter = Painter::new();
     painter.paint(&list, &mut frame).unwrap();
-    // Contain fits 2 x 1 into 40 x 40 as 40 x 20, centered: y 20..40.
     assert_eq!(pixel_at(&frame, 60, 15, 30), [255, 0, 0, 255], "the fitted image's left half");
     assert_eq!(pixel_at(&frame, 60, 25, 15), [0, 0, 0, 255], "above the fitted image is letterbox background");
 }
@@ -1595,7 +1557,6 @@ fn pixel_images_contain_and_letterbox_like_any_image() {
 #[cfg_attr(windows, ignore = "DirectWrite paints an edited weight class as the face it was made from")]
 fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
     let mut bold_as_regular = include_bytes!("../fonts/Inter-Bold.ttf").to_vec();
-    // The same edit as the text engine test: OS/2 weight class 400, head bold bit cleared.
     let tables = u16::from_be_bytes([bold_as_regular[4], bold_as_regular[5]]) as usize;
     let table = |tag: &[u8; 4]| {
         (0..tables)
@@ -1621,7 +1582,6 @@ fn a_registered_face_of_a_bundled_family_paints_at_its_weight() {
 
 #[test]
 fn premultiplied_pixels_are_composited_as_premultiplied() {
-    // Half-transparent red, premultiplied, over white: the red is 128 and the white shows through by 127.
     let pixels = Pixels { width: 1, height: 1, rgba: Arc::new(vec![128, 0, 0, 128]).into(), premultiplied: true };
     let mut list = plain(Rgba::WHITE, 4.0);
     list.push(DisplayItem::Image(Box::new(ImageItem {
@@ -1645,8 +1605,6 @@ fn premultiplied_pixels_are_composited_as_premultiplied() {
 
 #[test]
 fn a_stop_outside_the_range_shapes_the_colors_at_the_ends() {
-    // The stops are red at -0.5 and transparent green at 1.5, so the ends are a quarter and three quarters
-    // of the way between them. CSS interpolates premultiplied: the green adds no green to the red.
     let mut list = plain(Rgba::BLACK, 100.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 100.0, 100.0),
@@ -1661,13 +1619,10 @@ fn a_stop_outside_the_range_shapes_the_colors_at_the_ends() {
         }),
     });
     let frame = paint_any(&list);
-    // Alpha 0.75 of red over black at the left edge, 0.25 at the right; no green either way.
     assert_near(pixel_at(&frame, 100, 0, 50), [191, 0, 0, 255], 4);
     assert_near(pixel_at(&frame, 100, 99, 50), [64, 0, 0, 255], 4);
 }
 
-/// CSS plus-darker on premultiplied colors, straight in and out: alpha min(1, as + ab), color
-/// max(0, min(1, as + ab) - ((as - cs) + (ab - cb))).
 fn plus_darker_formula(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
     let (sa, da) = (src[3], dst[3]);
     let alpha = (sa + da).min(1.0);
@@ -1677,7 +1632,6 @@ fn plus_darker_formula(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
 
 #[test]
 fn plus_darker_blends_as_css_defines_it() {
-    // Opaque colors give max(0, Cs + Cb - 1); the half-transparent cases take the premultiplied form.
     let cases: [([u8; 4], [u8; 4]); 3] = [
         ([200, 100, 50, 255], [100, 150, 200, 255]),
         ([200, 100, 50, 128], [100, 150, 200, 128]),
@@ -1704,8 +1658,6 @@ fn plus_darker_blends_as_css_defines_it() {
 
 #[test]
 fn a_variable_font_paints_each_weight_it_has() {
-    // The macOS system font has a weight axis. The test reads it where it is installed and skips elsewhere;
-    // its bytes are never copied into the repository.
     let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") else {
         eprintln!("skipped: /System/Library/Fonts/SFNS.ttf is not installed");
         return;
@@ -1714,16 +1666,12 @@ fn a_variable_font_paints_each_weight_it_has() {
     let registry = Arc::new(FontRegistry::new(false));
     registry.register(&bytes).expect("the face registers");
     let engine = SkiaTextEngine::with_fonts(registry.clone());
-    // 300 and 500 are both under the weight where Skia emboldens a face itself, so only the wght axis differs.
     let at_weight = |weight: u16| paint_with(&registry, &text_list(&engine, 1, Some(&family), weight, false));
     assert_ne!(at_weight(300), at_weight(500), "weights 300 and 500 are different outlines of the variable font");
 }
 
 #[test]
 fn a_backdrop_filter_in_a_translucent_group_samples_only_the_group() {
-    // An opacity below 1 makes the group the backdrop root (filter-effects-2): its blur sees what is drawn
-    // inside the group, which is nothing here, so the red | blue page behind shows unchanged. Sampling the page
-    // instead would blur its seam into the group.
     let seam_page = |group: bool| {
         let mut list = plain(Rgba::BLACK, 100.0);
         list.push(solid_rect(0.0, 0.0, 50.0, 100.0, Rgba::new(255, 0, 0, 255)));
@@ -1744,7 +1692,6 @@ fn a_backdrop_filter_in_a_translucent_group_samples_only_the_group() {
 
 #[test]
 fn a_registered_variable_font_leaves_inter_text_unchanged() {
-    // Inter is the first family of this text, so the variable font must not change how it is laid out or drawn.
     let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") else {
         eprintln!("skipped: /System/Library/Fonts/SFNS.ttf is not installed");
         return;
@@ -1758,7 +1705,6 @@ fn a_registered_variable_font_leaves_inter_text_unchanged() {
     assert_eq!(paint_with(&plain_registry, &plain), paint_with(&with_registry, &with));
 }
 
-/// The pixels of a 100 x 100 list: a linear gradient from x = 0 to x = 100 over black.
 fn linear_across(stops: Vec<GradientStop>) -> Vec<u8> {
     let mut list = plain(Rgba::BLACK, 100.0);
     list.push(DisplayItem::FillRect {
@@ -1775,7 +1721,6 @@ fn linear_across(stops: Vec<GradientStop>) -> Vec<u8> {
 
 #[test]
 fn a_css_gradient_interpolates_premultiplied() {
-    // Red to transparent over white: premultiplied, the middle is half red over white, which is (255, 128, 128).
     let mut list = plain(Rgba::WHITE, 100.0);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 100.0, 100.0),
@@ -1826,7 +1771,6 @@ fn stops_at_exactly_zero_and_one_are_the_two_ends() {
 
 #[test]
 fn a_run_after_an_attachment_keeps_its_own_color() {
-    // Red "a", a 10 x 10 attachment, then blue "b": no red may sit to the right of the blue.
     let engine = SkiaTextEngine::new();
     let red = ResolvedTextStyle { font_size: px(40.0), color: Color::rgba(255, 0, 0, 255), ..Default::default() };
     let blue = ResolvedTextStyle { color: Color::rgba(0, 0, 255, 255), ..red };
@@ -1859,7 +1803,6 @@ fn a_run_after_an_attachment_keeps_its_own_color() {
 
 const VARIABLE_FONT: &str = "/System/Library/Fonts/SFNS.ttf";
 
-/// The frame of `text` painted white over black, laid out with the fonts of `registry`.
 fn paragraph_frame(registry: &Arc<FontRegistry>, text: AttributedText) -> Vec<u8> {
     let engine = SkiaTextEngine::with_fonts(registry.clone());
     let prepared = engine.prepare(&text);
@@ -1878,14 +1821,12 @@ fn paragraph_frame(registry: &Arc<FontRegistry>, text: AttributedText) -> Vec<u8
     paint_with(registry, &list)
 }
 
-/// The red channel summed over a frame: for white ink on black, the total coverage.
 fn ink(frame: &[u8]) -> f64 {
     frame.iter().step_by(4).map(|&r| f64::from(r)).sum()
 }
 
 #[test]
 fn an_italic_run_keeps_its_slant_after_a_variable_font_run() {
-    // The first run is in the variable font. The italic run after it must be slanted as it is alone.
     let Ok(bytes) = std::fs::read(VARIABLE_FONT) else {
         eprintln!("skipped: {VARIABLE_FONT} is not installed");
         return;
@@ -1909,8 +1850,6 @@ fn an_italic_run_keeps_its_slant_after_a_variable_font_run() {
 
 #[test]
 fn a_variable_font_is_not_emboldened_past_the_weight_where_skia_fakes_bold() {
-    // Skia emboldens a wanted weight of 600 or more that is 200 above its face, by about a fifth of the ink. The wght
-    // axis carries the weight here, so 590 and 600 are nearly the same picture and 900 is the heaviest.
     let Ok(bytes) = std::fs::read(VARIABLE_FONT) else {
         eprintln!("skipped: {VARIABLE_FONT} is not installed");
         return;
@@ -1936,7 +1875,6 @@ fn a_variable_font_is_not_emboldened_past_the_weight_where_skia_fakes_bold() {
     assert!(heaviest > 1.1 * at, "weight 600 has {at} of ink, 900 has {heaviest}");
 }
 
-/// One list with Custom text and Inter Bold text, so a painter must draw both registered and bundled faces.
 fn shared_font_list(engine: &SkiaTextEngine) -> DisplayList {
     let mut list = DisplayList::new(ListSize::new(320.0, 160.0), 1.0, Rgba::BLACK);
     list.set_fonts(1);
@@ -1949,7 +1887,6 @@ fn shared_font_list(engine: &SkiaTextEngine) -> DisplayList {
     list
 }
 
-/// Paints `list` into a 320x160 frame, as the tests of shared fonts do.
 fn paint_shared(painter: &mut Painter, list: &DisplayList) -> Vec<u8> {
     let mut frame = vec![0; 320 * 160 * 4];
     painter.paint(list, &mut frame).expect("paint");
@@ -1974,7 +1911,6 @@ fn painters_on_many_threads_draw_shared_fonts_identically() {
             .map(|_| {
                 let (registry, barrier, list) = (registry.clone(), &barrier, list.clone());
                 scope.spawn(move || {
-                    // Painter is not Send: each thread makes its own, then they all paint at once.
                     let mut painter = Painter::new();
                     painter.set_font_registry(registry);
                     barrier.wait();

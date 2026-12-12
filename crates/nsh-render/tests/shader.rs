@@ -1,7 +1,3 @@
-//! Shader programs on the GPU: fills, effects, transitions and screens paint exact pixels, the same on
-//! every thread, and a program that does not fit its uniforms fails the paint. Each test skips with a
-//! message when this machine has no GPU adapter.
-
 use std::sync::Arc;
 
 use nsh_core::{
@@ -23,7 +19,6 @@ const INVERT_CONTENT: &str =
 const INVERT_BACKDROP: &str = "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0 - sample_backdrop(uv).rgb, 1.0); }";
 const CROSSFADE: &str = "fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv), nsh.progress); }";
 
-/// Whether a missing GPU fails the tests instead of skipping them (`NSH_REQUIRE_GPU`, set and not empty).
 fn require_gpu() -> bool {
     std::env::var_os("NSH_REQUIRE_GPU").is_some_and(|value| !value.is_empty())
 }
@@ -44,7 +39,6 @@ fn painter(gpu: &Arc<Gpu>) -> Painter {
     painter
 }
 
-/// A fill-sized shader item for `layer` (already built with its role, progress and uniforms).
 fn item(layer: ShaderLayer, width: f32, height: f32) -> ShaderItem {
     ShaderItem {
         shader: layer.shader.clone(),
@@ -137,7 +131,6 @@ fn a_uniform_colour_reaches_the_program() {
 fn the_built_ins_are_the_size_the_time_and_the_scale() {
     let Some(gpu) = gpu() else { return };
     let mut painter = painter(&gpu);
-    // nsh.size / 100 gives red and green, nsh.time blue, nsh.scale / 4 alpha: scale 2 gives 0.5.
     let source = "fn shade(uv: vec2f) -> vec4f { return vec4f(nsh.size.x / 100.0, nsh.size.y / 100.0, nsh.time, nsh.scale / 4.0); }";
     let mut fill = item(layer(source, ShaderRole::Fill), 100.0, 50.0);
     fill.scale = 2.0;
@@ -145,7 +138,6 @@ fn the_built_ins_are_the_size_the_time_and_the_scale() {
     let mut list = DisplayList::new(Size { width: 200.0, height: 100.0 }, 2.0, Rgba::TRANSPARENT);
     list.push(DisplayItem::ShaderFill { item: Box::new(fill), radii: Radii::uniform(0.0) });
     let out = paint(&mut painter, &list).expect("paints");
-    // Straight RGBA after premultiplication: red 1, green 0.5, blue 0.25 at alpha 0.5.
     assert!(near(pixel(&out, 200, 100, 50), [255, 128, 64, 128], 3), "{:?}", pixel(&out, 200, 100, 50));
 }
 
@@ -258,7 +250,6 @@ fn a_fill_reads_what_is_behind_its_box() {
 
 #[test]
 fn a_program_whose_uniforms_do_not_fit_fails_the_paint() {
-    // The words are checked before any device opens, so this runs on a machine without a GPU too.
     let gpu = Gpu::lazy();
     let mut painter = painter(&gpu);
     let source = "struct Uniforms { color: vec4f }\nfn shade(uv: vec2f) -> vec4f { return uniforms.color; }";
@@ -283,7 +274,6 @@ fn a_list_with_a_shader_fails_without_a_gpu_handle() {
     assert!(error.to_string().contains("no GPU adapter was found"), "{error}");
 }
 
-/// A 64 × 48 frame whose program reads the clock, so the pixels depend on the time it reads.
 fn wave() -> DisplayList {
     let source = "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, fract(nsh.time), 1.0); }";
     let mut fill = item(layer(source, ShaderRole::Fill), 64.0, 48.0);
@@ -323,7 +313,6 @@ fn a_backdrop_is_the_picture_before_the_box_draws() {
         paint: Paint::solid(Rgba::new(0, 0, 255, 255)),
     });
     let fill = item(layer(INVERT_BACKDROP, ShaderRole::Fill), 10.0, 10.0);
-    // The box's own red background draws after the backdrop is taken, so the program reads the blue behind it.
     list.push(DisplayItem::ShaderBackdrop { item: Box::new(fill.clone()) });
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 10.0, 10.0),
@@ -350,7 +339,6 @@ fn a_screen_program_starts_from_the_scene_background() {
 
 #[test]
 fn a_failed_paint_leaves_no_clip_for_the_next_list() {
-    // No GPU handle: the shader fails the paint after a clip was set and never restored.
     let mut painter = Painter::new();
     let mut failing = list(8, 8, Rgba::BLACK);
     failing.push(DisplayItem::Save);
@@ -374,7 +362,6 @@ fn a_failed_paint_leaves_no_clip_for_the_next_list() {
 fn an_effect_is_drawn_at_pixel_ratio_two() {
     let Some(gpu) = gpu() else { return };
     let mut painter = painter(&gpu);
-    // A 10-point box is 20 device pixels; the child fills it in device pixels.
     let mut effect = item(layer(INVERT_CONTENT, ShaderRole::Effect), 10.0, 10.0);
     effect.scale = 2.0;
     let mut list = DisplayList::new(Size { width: 20.0, height: 20.0 }, 2.0, Rgba::BLACK);

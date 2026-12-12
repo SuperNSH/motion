@@ -1,12 +1,3 @@
-//! Media for NSH Motion: straight RGBA frames, stills, image sequences, and video encoding with audio.
-//! Video goes through an ffmpeg subprocess, or through the platform's own encoder (`Backend::Native`): AVFoundation on
-//! macOS, Media Foundation on Windows and GStreamer on Linux.
-//!
-//! Frames are 8-bit straight (unpremultiplied) RGBA, the layout of a Skia `RGBA8888` /
-//! `Unpremul` readback and of ffmpeg's `rawvideo` input. `ffmpeg` and `ffprobe` are runtime
-//! dependencies, never linked; the `FFMPEG` and `FFPROBE` environment variables override their
-//! binary paths.
-
 #[cfg(target_os = "macos")]
 mod apple;
 mod decode;
