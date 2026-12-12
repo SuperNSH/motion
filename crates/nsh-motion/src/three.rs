@@ -345,14 +345,19 @@ mod tests {
     fn loader_decodes_png_jpeg_and_webp_textures() {
         use std::collections::HashMap;
 
-        use nsh_media::{Frame, FrameSize, encode_jpeg, encode_png, encode_webp};
+        use nsh_media::{Frame, FrameSize, encode_jpeg, encode_png};
         use nsh_motion_3d::Assets as _;
+        use skia_safe::{AlphaType, ColorType, Data, ImageInfo, images, webp_encoder};
 
         let (dir, _scenes) = scenes();
         let frame = Frame::filled(FrameSize::new(2, 2), [0, 220, 40, 255]);
         std::fs::write(dir.path().join("tex.png"), encode_png(&frame).expect("png")).unwrap();
         std::fs::write(dir.path().join("tex.jpg"), encode_jpeg(&frame, 90).expect("jpeg")).unwrap();
-        std::fs::write(dir.path().join("tex.webp"), encode_webp(&frame, 90).expect("webp")).unwrap();
+        let info = ImageInfo::new((2, 2), ColorType::RGBA8888, AlphaType::Unpremul, None);
+        let image = images::raster_from_data(&info, Data::new_copy(frame.data()), 8).expect("an image");
+        let options = webp_encoder::Options { compression: webp_encoder::Compression::Lossless, ..Default::default() };
+        let webp = webp_encoder::encode_image(None, &image, &options).expect("webp");
+        std::fs::write(dir.path().join("tex.webp"), webp.as_bytes()).unwrap();
 
         let assets = AssetResolver::new(dir.path(), &[]).expect("resolver");
         let mut models = HashMap::new();

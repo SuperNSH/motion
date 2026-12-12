@@ -2949,6 +2949,7 @@ dependencies = [
  "nsh-motion-3d",
  "nsh-render",
  "nsh-scene",
+ "nsh-skia-safe",
  "png",
  "ratex-font",
  "ratex-layout",

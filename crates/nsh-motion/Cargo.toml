@@ -55,3 +55,4 @@ libc = { workspace = true }
 
 [dev-dependencies]
 nsh-gpu = { workspace = true }
+skia-safe = { workspace = true }

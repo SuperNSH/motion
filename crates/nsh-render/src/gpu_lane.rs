@@ -86,6 +86,7 @@ impl GpuLane {
         Some((surface, texture))
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn finish_on_gpu(&mut self) -> bool {
         self.context.flush_submit_and_sync_cpu().is_ok()
     }

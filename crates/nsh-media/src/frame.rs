@@ -167,6 +167,7 @@ impl Frame {
     pub fn into_data(self) -> Vec<u8> {
         match Arc::try_unwrap(self.pixels) {
             Ok(FrameBacking::Bytes(mut pixels)) => std::mem::take(&mut pixels.data),
+            #[cfg(target_os = "macos")]
             Ok(backing) => Self { size: self.size, layout: self.layout, pixels: Arc::new(backing) }.data().to_vec(),
             Err(shared) => Self { size: self.size, layout: self.layout, pixels: shared }.data().to_vec(),
         }
