@@ -492,6 +492,47 @@ import "./fonts/Brand-Bold.ttf";
 
 `nsh-motion-3d` decodes glTF base-color textures from PNG, JPEG and WebP (embedded GLB `bufferView` images, `data:` URIs and external URIs via `load_gltf_from_path`/`load_gltf_with_base`) as well as PNG, JPEG and WebP textures on `material.map` (both `data:` URIs in `nsh-motion-3d` and resolved asset/file paths in `ThreeScenes`' `Loader::texture` via `Texture::from_encoded`), applying glTF sampler wrap modes (`Repeat`, `ClampToEdge`, `MirroredRepeat`), filters (`Linear`, `Nearest`) and `alphaMode` (`Auto`, `Opaque`, `Mask { cutoff }`, `Blend`). Its `FontBook` (`register_bytes`, `register_named`, `load_file` backed by `skrifa`) and `text_contours` / `text_mesh` support multiline text (`\n`, `line_height`, `align`) and custom TTF/OTF fonts in `nsh-motion-3d`; TSX `<Text3D>` and `three-text` support multiline strings (`lineHeight` default `1.25`, `align`: `"left" | "center" | "right"`), registered families via `font` / `fontFamily`, local/asset font files via `fontPath` / `fontSrc`, and inline base64 / `data:` URIs via `fontData`.
 
+## WebGPU canvases
+
+`import { Canvas, useCanvasRef } from "nsh-webgpu"` works in a composition without installing anything: the build bundles
+[nsh-webgpu](https://github.com/SuperNSH/webgpu) at the pinned `39c3308` and puts `navigator.gpu` and the `GPU*` globals in
+place. In a render, `Canvas` is headless. `ref.getContext("webgpu")` returns a context sized to the canvas box times
+`--scale`, `configure`, `getCurrentTexture` and `present` work as in a browser, and the frame a render shows is the last
+one presented when the composition's frame settles. Draw in an `effect` that reads `useCurrentFrame()`, and hold the first
+frame with `delayRender` until `requestDevice` resolves. `drawFrame` stands for your own encode-and-submit code:
+
+```tsx
+const canvas = useCanvasRef();
+const frame = useCurrentFrame();
+const device = signal<GPUDevice | null>(null);
+const handle = delayRender("webgpu device");
+void navigator.gpu.requestAdapter().then((adapter) => adapter!.requestDevice()).then((ready) => {
+  device.set(ready);
+  continueRender(handle);
+});
+let context: GPUCanvasContext | null = null;
+effect(() => {
+  const gpu = device(), target = canvas.current, now = frame();
+  if (!gpu || !target) return;
+  if (!context) {
+    context = target.getContext("webgpu")!;
+    context.configure({ device: gpu, format: navigator.gpu.getPreferredCanvasFormat(), alphaMode: "premultiplied" });
+  }
+  drawFrame(gpu, context.getCurrentTexture(), now);
+  context.present();
+});
+return <Canvas ref={canvas} style={{ width: 1920, height: 1080 }} />;
+```
+
+- `getPreferredCanvasFormat()` is `rgba8unorm` in a render. `bgra8unorm` and the `-srgb` variants also draw; other
+  formats fail the frame.
+- On macOS (Metal) `requestDevice` returns the device Skia Ganesh paints with. With `--renderer gpu`, or `auto` once a
+  canvas is on screen, the painter draws an `rgba8unorm` canvas from its texture with no readback. The CPU painter, and
+  every other format, read the frame back once. On Vulkan the canvas gets its own device and is always read back.
+- Canvas frames count as premultiplied: an `opaque` canvas should write alpha 1.
+- A frame is a function of the frame index only if the drawing is. GPU output can differ between GPUs by a rounding step; it
+  does not differ between runs or `--concurrency` values.
+
 ## Determinism
 
 - `Math.random` is replaced by a seeded xorshift32 before the bundle runs; `<Composition seed>`

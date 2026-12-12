@@ -42,7 +42,7 @@ Each area has a page in [skills/nsh-motion/reference](skills/nsh-motion/referenc
 
 The same two scenes were written for each tool; a different scene or machine gives a different ratio. A 3D scene with
 shadows renders at about 50 fps. The painter count never changes a frame: CI compares the hashes of 1 and 4 painters.
-To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`, `4k`) with `--concurrency 1` vs default scaling and frame-hash verification, see [bench/README.md](bench/README.md) (`python3 bench/run.py`) or `nsh-motion bench`.
+To run a reproducible suite across scenes (`simple`, `kinetic`, `hold`, `blur16`, `4k`, `webgpu`, `three3d`) on each renderer (`--renderer cpu,auto,gpu`) with `--concurrency 1` vs default scaling, frame-hash verification and GPU-vs-CPU parity, see [bench/README.md](bench/README.md) (`python3 bench/run.py`) or `nsh-motion bench`.
 
 ## Install
 
@@ -173,7 +173,7 @@ Compares two video files, two directories of numbered PNG frames, or two single 
 
 ### `nsh-motion bench <entry> [--concurrency 1,2,4,8] [--scale F]`
 
-Renders a composition across multiple painter counts after one warm-up run and reports elapsed time, output fps, painted frames and held frames. For the cross-scene benchmark harness (`simple`, `kinetic`, `hold`, `blur16`, `4k`), run `python3 bench/run.py` ([bench/README.md](bench/README.md)).
+Renders a composition across multiple painter counts after one warm-up run and reports elapsed time, output fps, painted frames and held frames. For the cross-scene benchmark harness (`simple`, `kinetic`, `hold`, `blur16`, `4k`, `webgpu`, `three3d`), run `python3 bench/run.py` ([bench/README.md](bench/README.md)).
 
 ### `nsh-motion compositions <entry> [--json]`
 
@@ -551,6 +551,9 @@ includes the same three features, so CI downloads Skia instead of building it.
   GPU, and on macOS `--encoder native` receives the painted IOSurface pixel buffer. The CPU painter reads shader frames back
   and draws Scene3D with the CPU rasterizer. GPU and CPU frames are close, not byte-identical. These GPU paths were run on
   macOS (Metal); the Vulkan code for Linux and Windows compiles but has not been run.
+- An nsh-webgpu `<Canvas>` (`import { Canvas } from "nsh-webgpu"`) renders headlessly. On macOS it draws on the device Ganesh
+  uses, and the GPU painter draws an `rgba8unorm` canvas from its texture with no readback; the CPU painter reads each frame
+  back once. On Vulkan the canvas gets its own device and is read back. See [docs/api.md](docs/api.md#webgpu-canvases).
 - A composition that uses a shader needs a GPU adapter; without one its render fails with `ERR_RENDER_SHADER` and the
   message `this composition uses a shader, and no GPU adapter was found`. A software adapter (lavapipe, WARP) counts.
   Shader output can differ by a rounding step between GPUs; it does not differ between runs or worker counts.

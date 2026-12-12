@@ -1,13 +1,3 @@
-//! The frame driver: one `LocalEngine` on a manual clock, stepped frame by
-//! frame, delivering the frame index through the host channel and collecting
-//! the mount batches each frame commits.
-//!
-//! The loop follows G1 §4.2: advance the clock to the frame's time (`k / fps`
-//! from an epoch that a gate moving the clock re-anchors once), run the
-//! display frame, deliver `nsh-motion:frame`, settle until the engine is idle,
-//! apply the batches to an `Animator` mirror and tick it at `t_k`, then report
-//! the animations that finished so JS promises resolve.
-
 use std::{
     collections::BTreeMap,
     sync::{
@@ -28,12 +18,10 @@ use serde_json::{Value, json};
 
 use crate::{assets::AssetResolver, bundle::Bundle, error::Error, kit::Kit};
 
-/// The host events the authoring module listens to.
 pub const FRAME_EVENT: &str = "nsh-motion:frame";
 pub const SELECT_EVENT: &str = "nsh-motion:select";
 pub const PROPS_EVENT: &str = "nsh-motion:props";
 pub const RESOLVE_EVENT: &str = "nsh-motion:resolve";
-/// The host functions the authoring module posts to.
 pub const COMPOSITION_POST: &str = "nsh-motion:composition";
 pub const AUDIO_POST: &str = "nsh-motion:audio";
 pub const DELAY_POST: &str = "nsh-motion:delay-render";
@@ -41,55 +29,42 @@ pub const CONTINUE_POST: &str = "nsh-motion:continue-render";
 pub const CANCEL_POST: &str = "nsh-motion:cancel-render";
 pub const STUDIO_POST: &str = "nsh-motion:studio";
 
-/// What a `<Composition>` registered: the static shape of a video.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompositionMeta {
-    /// The id the driver selects it by.
     pub id: String,
     pub width: u32,
     pub height: u32,
     pub fps: f64,
     pub duration_in_frames: u32,
-    /// Reseeds `Math.random` when the composition mounts; `None` keeps the
-    /// bundle's seed.
     pub seed: Option<u64>,
-    /// What the scene is cleared to: black unless the composition set one.
     pub background: Color,
-    /// Motion blur the composition asked for; `None` leaves frames sharp.
     pub motion_blur: Option<MotionBlur>,
     pub loudness: Option<f64>,
     pub schema: Option<Value>,
 }
 
 impl CompositionMeta {
-    /// The composition's size in points, for the engine viewport.
     pub fn size(&self) -> Size<Points> {
         Size::new(Points(self.width as f32), Points(self.height as f32))
     }
 
-    /// The time frame `frame` starts at, in seconds.
     pub fn time(&self, frame: u32) -> f64 {
         f64::from(frame) / self.fps
     }
 }
 
-/// Motion blur: each output frame averages `samples` sub-frames spread over the shutter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MotionBlur {
-    /// Sub-frames per output frame, from 1 to 64; 1 leaves frames sharp.
     pub samples: u32,
-    /// How much of a frame the shutter is open, in degrees: above 0 and at most 360.
     pub shutter_angle: f64,
 }
 
 impl MotionBlur {
-    /// Checks the bounds: `samples` from 1 to 64, `shutter_angle` above 0 and at most 360.
     pub fn new(samples: u32, shutter_angle: f64) -> Result<Self, Error> {
         check_motion_blur(f64::from(samples), shutter_angle).map_err(Error::invalid)
     }
 }
 
-/// Checks motion blur from a composition's JSON or a render option. The message names no error code.
 fn check_motion_blur(samples: f64, shutter_angle: f64) -> Result<MotionBlur, String> {
     if !samples.is_finite() || samples.fract() != 0.0 || !(1.0..=64.0).contains(&samples) {
         return Err(format!("motion blur needs an integer sample count from 1 to 64, got {samples}"));
@@ -100,22 +75,16 @@ fn check_motion_blur(samples: f64, shutter_angle: f64) -> Result<MotionBlur, Str
     Ok(MotionBlur { samples: samples as u32, shutter_angle })
 }
 
-/// An `<Audio>` clip, in the composition's timeline. Seconds throughout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioClip {
     pub src: String,
-    /// Where it starts in the composition.
     pub start_s: f64,
-    /// Where its enclosing sequence ends, when it has a duration.
     pub end_s: Option<f64>,
     pub trim_start_s: f64,
     pub trim_end_s: Option<f64>,
     pub volume: f64,
-    /// Gain over the clip's time: (seconds from `start_s`, gain) points joined by straight lines; empty keeps `volume`.
     pub envelope: Vec<(f64, f64)>,
-    /// Repeats `trim_start_s..trim_end_s` until the clip's sequence or the composition ends.
     pub looped: bool,
-    /// Posted by a `<Video>`: the render skips the clip when its file has no audio stream.
     pub from_video: bool,
     pub pan: f64,
     pub playback_rate: f64,
@@ -140,24 +109,16 @@ pub struct StudioInfo {
     pub defaults: BTreeMap<String, Value>,
 }
 
-/// One frame's committed batches, for `nsh-scene` to retain and paint.
 #[derive(Debug)]
 pub struct FrameOutput {
     pub frame: u32,
-    /// The frame's time, or the sub-frame's: `(frame + offset) / fps`.
     pub time: f64,
     pub batches: Vec<MountBatch>,
 }
 
-/// Options beyond the engine's, for callers that keep their own Animator.
 #[derive(Debug, Clone)]
 pub struct DriverOptions {
-    /// Apply batches to the driver's Animator and report its finishes inside
-    /// `step`, which is what resolves JS promises in the same frame. Off: the
-    /// caller owns the graph and calls `report_finished`, whose follow-up
-    /// batches then arrive with the next step (a frame later).
     pub track_animations: bool,
-    /// How long a `delayRender` handle or the ready hook may hold a frame.
     pub delay_timeout: Duration,
 }
 
@@ -242,7 +203,6 @@ struct Sink {
     batches: Arc<Mutex<Vec<MountBatch>>>,
     errors: Arc<Mutex<Vec<String>>>,
     frame_requests: Arc<AtomicU64>,
-    /// A display frame the app asked for and the driver has not served yet.
     frame_wanted: Arc<AtomicBool>,
 }
 
@@ -265,12 +225,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The manual clock's wall time: Date.now() is fixed and repeatable.
 fn manual_start() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_700_000_000)
 }
 
-/// Drives one composition's frames on one thread.
 pub struct Driver<M: TextEngine + 'static> {
     engine: LocalEngine<M>,
     control: EngineControl,
@@ -287,24 +245,17 @@ pub struct Driver<M: TextEngine + 'static> {
     cancelled: Option<Box<dyn Fn() -> bool + Send + 'static>>,
     viewport: Size<Points>,
     selected: Option<CompositionMeta>,
-    /// The frame position (whole frame plus sub-frame offset) the clock stands
-    /// at, for re-anchoring the epoch after a wait moved the clock.
     frame_now: f64,
-    /// The next whole frame `step` expects.
     next_frame: u32,
-    /// The offset of the last step taken within frame `next_frame - 1`.
     sub_offset: f64,
     steps: u32,
 }
 
 impl<M: TextEngine + 'static> Driver<M> {
-    /// Starts the bundle's engine with the environment pinned: UTC, en-US, no
-    /// reduced motion, no safe area, the given pixel ratio, light appearance.
     pub fn start(bundle: &Bundle, viewport: Size<Points>, pixel_ratio: f32, text_engine: M) -> Result<Self, Error> {
         Self::start_with(bundle, viewport, pixel_ratio, text_engine, DriverOptions::default())
     }
 
-    /// [`Driver::start`] with [`DriverOptions`].
     pub fn start_with(
         bundle: &Bundle,
         viewport: Size<Points>,
@@ -326,13 +277,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         config.host = host.clone();
         config.assets = Some(assets);
         config.content_culling = false;
-        // The sets the bundle was compiled with, so the engine resolves what the bytecode imports.
         config.ui_sets = bundle.extensions.ui_sets().to_vec();
         config.environment.window = viewport;
         config.environment.pixel_ratio = pixel_ratio;
         config.environment.color_scheme = ColorScheme::Light;
         config.environment.reduce_motion = false;
-        // Shader views draw on the GPU when this machine has one; without one a frame with a shader fails.
         config.environment.shaders = true;
         let mut pinned = EnvironmentPins::default();
         pinned.locale = Some(Locale::EN_US);
@@ -366,13 +315,16 @@ impl<M: TextEngine + 'static> Driver<M> {
             sub_offset: 0.0,
             steps: 0,
         };
-        // The engine submitted its first frame before start returned.
         driver.settle()?;
         driver.drain()?;
+        if crate::webgpu_views::uses_webgpu(bundle.code()) {
+            let device = crate::webgpu_views::shared_device();
+            driver.host.send(crate::webgpu_views::DEVICE_EVENT, json!(device)).map_err(Error::engine)?;
+            driver.settle()?;
+        }
         Ok(driver)
     }
 
-    /// The compositions the bundle registered, in source order.
     pub fn compositions(&self) -> Vec<CompositionMeta> {
         lock(&self.shared)
             .entries
@@ -384,12 +336,10 @@ impl<M: TextEngine + 'static> Driver<M> {
             .collect()
     }
 
-    /// The composition being driven, once [`Driver::select`] ran.
     pub fn composition(&self) -> Option<&CompositionMeta> {
         self.selected.as_ref()
     }
 
-    /// The audio clips registered so far, in source order.
     pub fn audio_clips(&self) -> Vec<AudioClip> {
         lock(&self.shared).audio.clone()
     }
@@ -398,24 +348,18 @@ impl<M: TextEngine + 'static> Driver<M> {
         lock(&self.shared).studio.clone()
     }
 
-    /// The labels of `delayRender` handles still holding the ready gate.
     pub fn pending_delays(&self) -> Vec<String> {
         lock(&self.shared).delays.values().cloned().collect()
     }
 
-    /// How many frames the app asked for with `requestAnimationFrame`; the
-    /// driver ignores the hint and sends one frame per composition frame.
     pub fn frame_requests(&self) -> u64 {
         self.sink.frame_requests.load(Ordering::Relaxed)
     }
 
-    /// The current viewport (the selected composition's size after selection).
     pub fn viewport(&self) -> Size<Points> {
         self.viewport
     }
 
-    /// Holds frames until the hook returns true: the renderer's image
-    /// preloads, checked between flushes after the engine goes idle.
     pub fn set_ready_hook(&mut self, hook: impl Fn() -> bool + Send + 'static) {
         self.ready_hook = Some(Box::new(hook));
     }
@@ -424,23 +368,18 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.kit.three.clone()
     }
 
-    /// Gives `kitCall` the fonts the frames are painted with.
     pub(crate) fn set_fonts(&self, fonts: Arc<nsh_render::FontRegistry>) {
         let _ = self.kit.fonts.set(fonts);
     }
 
-    /// How long a `delayRender` handle may hold a frame.
     pub fn set_delay_timeout(&mut self, timeout: Duration) {
         self.options.delay_timeout = timeout;
     }
 
-    /// Ends a wait (a `delayRender` handle, the ready hook) with `Error::Cancelled` once `cancelled` returns true.
     pub fn set_cancel_check(&mut self, cancelled: impl Fn() -> bool + Send + 'static) {
         self.cancelled = Some(Box::new(cancelled));
     }
 
-    /// Sets the props the composition's `defaultProps` are merged with. Send
-    /// them before `select`; the authoring module applies them when it mounts.
     pub fn set_props(&mut self, props: Value) -> Result<(), Error> {
         if self.selected.is_some() {
             return Err(Error::composition("props must be set before the composition is selected"));
@@ -492,9 +431,6 @@ impl<M: TextEngine + 'static> Driver<M> {
             .any(|entry| matches!(entry, Entry::Pending { id: pending, .. } if pending == id))
     }
 
-    /// Selects a composition by id (`None`: the first registered) and mounts
-    /// it. The root view resizes to the composition's width and height before
-    /// the select message reaches the app.
     pub fn select(&mut self, id: Option<&str>) -> Result<CompositionMeta, Error> {
         if self.steps > 0 || self.selected.is_some() {
             return Err(Error::composition("the composition is already selected"));
@@ -527,22 +463,14 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.next_frame = 0;
         self.sub_offset = 0.0;
         self.settle_ready()?;
-        // The first tick fixes every mounted animation's start at t = 0.
         self.tick(0.0)?;
         Ok(meta)
     }
 
-    /// Advances to frame `frame`, settles it and returns what it committed.
-    /// Frames go in order from 0; the first call selects the first
-    /// composition when none was selected.
     pub fn step(&mut self, frame: u32) -> Result<FrameOutput, Error> {
         self.step_at(frame, 0.0)
     }
 
-    /// Advances to the sub-frame `frame + offset`, where `offset` is at least 0
-    /// and below 1. A frame's whole step (offset 0) comes first, then its
-    /// sub-frames in increasing offset, and the next frame follows. The app
-    /// sees the fractional frame, which motion blur samples with.
     pub fn step_at(&mut self, frame: u32, offset: f64) -> Result<FrameOutput, Error> {
         if self.selected.is_none() {
             self.select(None)?;
@@ -566,7 +494,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         if position > 0.0 {
             self.advance_to(position)?;
         }
-        // Whole frames send the integer they always did.
         let event = if offset == 0.0 { json!(frame) } else { json!(position) };
         self.host.send(FRAME_EVENT, event).map_err(Error::engine)?;
         self.control.frame();
@@ -583,19 +510,14 @@ impl<M: TextEngine + 'static> Driver<M> {
         Ok(FrameOutput { frame, time, batches })
     }
 
-    /// Reports that a shader's first frame is ready: the app's `onReady` runs before the next frame.
     pub fn report_shader_ready(&self, id: u32, source_revision: u64) {
         self.control.shader_first_frame(id, source_revision);
     }
 
-    /// Reports a GPU view's event: its `on<Name>` handler runs before the next sub-frame.
     pub fn report_gpu_event(&self, id: u32, name: Arc<str>, data: JsonValue) {
         self.control.dispatch_event(id, EventKind::NativeEvent, EventPayload::Native { name, data });
     }
 
-    /// Reports animation finishes from a caller-owned Animator, for drivers
-    /// started with `track_animations: false`. With the default mirror the
-    /// driver reports them inside `step`; calling this again would double-feed.
     pub fn report_finished(&mut self, finished: Vec<Finished>) -> Result<(), Error> {
         if finished.is_empty() {
             return Ok(());
@@ -604,32 +526,24 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.settle_ready()
     }
 
-    /// Reports a scroll view's offset and the scrolls applied to it: the engine answers `onScroll` and
-    /// mounts the list cells that come into view. Sent before the next step, in the order given.
     pub fn report_scroll(&mut self, id: u32, offset: Point<Points>, applied: u32) {
         self.control.scroll(id, offset, applied);
     }
 
-    /// Settles the engine at the current time and returns the batches it committed: its answer to the scroll
-    /// reports sent since the last step. As at a step, a `delayRender` handle holds the settle until it is released
-    /// (the clock moves only while a handle is open), so a row that waits for one is committed whole.
     pub fn settle_batches(&mut self) -> Result<Vec<MountBatch>, Error> {
         self.settle_ready()?;
         Ok(std::mem::take(&mut self.pending))
     }
 
-    /// Takes the batches parked in the driver: what `report_finished` committed, which the next step applies.
     pub fn take_pending(&mut self) -> Vec<MountBatch> {
         std::mem::take(&mut self.pending)
     }
 
-    /// Parks batches again, ahead of any already parked, for the next step to apply.
     pub fn restore_pending(&mut self, mut batches: Vec<MountBatch>) {
         batches.append(&mut self.pending);
         self.pending = batches;
     }
 
-    /// Moves the manual clock to frame position `position`'s time and runs what that makes due.
     fn advance_to(&mut self, position: f64) -> Result<(), Error> {
         let meta = self.selected.as_ref().expect("selected");
         let target = self.epoch + frame_duration(position, meta.fps);
@@ -643,15 +557,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.control.advance_clock(by, move || done.store(true, Ordering::SeqCst));
         self.engine.pump();
         if !ran.load(Ordering::SeqCst) {
-            // The engine stopped before it handled the move (a quit, a
-            // stopped VM): the clock never moved.
             return Err(Error::engine("the engine stopped before it could move the clock"));
         }
         Ok(())
     }
 
-    /// Flushes until the engine is idle, returning when its next own work
-    /// (a timer, a held-back event) is due: `None` when nothing is scheduled.
     fn settle(&mut self) -> Result<Option<Instant>, Error> {
         let deadline = Instant::now() + self.options.delay_timeout.max(Duration::from_secs(1));
         loop {
@@ -666,8 +576,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 *lock(&at) = next;
                 done.store(is_idle, Ordering::SeqCst);
             });
-            // `pump` returns the next deadline only for a host on the system's
-            // clock; a manual clock's deadline is `flush_until_due`'s.
+            // why: nsh-engine's pump returns the next deadline only on the system clock; a manual clock's comes from flush_until_due.
             self.engine.pump();
             if !answered.load(Ordering::SeqCst) {
                 return Err(Error::engine("the engine stopped before it could flush"));
@@ -683,13 +592,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
     }
 
-    /// Settles, takes the batches, and waits while a `delayRender` handle or
-    /// the ready hook holds the frame.
-    ///
-    /// A handle is released by app code, so waiting on one moves the manual
-    /// clock to the next timer due (or a millisecond) and re-anchors the
-    /// frame's epoch; the hook waits on real work and never moves the clock.
-    /// The timeout is real time, so it bounds the wait either way.
     fn settle_ready(&mut self) -> Result<(), Error> {
         let started = Instant::now();
         loop {
@@ -706,9 +608,6 @@ impl<M: TextEngine + 'static> Driver<M> {
                 let labels = self.pending_delays();
                 return Err(Error::DelayRenderTimeout { labels, waited: elapsed });
             }
-            // A display frame the app asked for while its handle is open
-            // runs at the clock's time, so a handle released from a
-            // `requestAnimationFrame` callback continues.
             if busy && self.sink.frame_wanted.swap(false, Ordering::Relaxed) {
                 self.control.frame();
                 continue;
@@ -716,21 +615,15 @@ impl<M: TextEngine + 'static> Driver<M> {
             if busy {
                 let now = self.clock.now();
                 let next = due.filter(|at| *at > now).map_or(Duration::from_millis(1), |at| at.duration_since(now));
-                // Waiting must not jump past the deadline on video time either.
                 let left = self.options.delay_timeout.saturating_sub(elapsed).max(Duration::from_millis(1));
                 self.advance_clock(next.min(left))?;
                 self.reanchor();
             } else {
-                // The hook waits on real work (a preload): sleeping leaves the
-                // manual clock where it is, so gate time is not video time.
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
 
-    /// Keeps frame `frame_now` at its nominal time: a wait that moved the
-    /// clock shifts the timeline once, and every later frame is still exactly
-    /// one interval after the one before.
     fn reanchor(&mut self) {
         let Some(meta) = &self.selected else {
             return;
@@ -739,7 +632,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.epoch = now.checked_sub(frame_duration(self.frame_now, meta.fps)).unwrap_or(now);
     }
 
-    /// Fails with `Error::Cancelled` once the cancel check set by `set_cancel_check` says so.
     fn check_cancel(&self) -> Result<(), Error> {
         match &self.cancelled {
             Some(cancelled) if cancelled() => Err(Error::Cancelled),
@@ -747,8 +639,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
     }
 
-    /// Takes the sink's batches into `pending`, applying them to the Animator
-    /// mirror and surfacing errors the app reported.
     fn drain(&mut self) -> Result<(), Error> {
         let mut batches = std::mem::take(&mut *lock(&self.sink.batches));
         if self.options.track_animations {
@@ -762,8 +652,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.report_errors()
     }
 
-    /// Surfaces what the app or the driver's handlers reported: a fatal app
-    /// error ends the step at once, rather than waiting out the settle.
     fn report_errors(&self) -> Result<(), Error> {
         if let Some(message) = lock(&self.sink.errors).first() {
             return Err(Error::engine(format!("the app failed: {message}")));
@@ -778,10 +666,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         Ok(())
     }
 
-    /// Ticks the Animator mirror at `time` and feeds every finish back to JS,
-    /// which resolves the promises `timing()` and composites wait on. A finish
-    /// can start another animation that finishes at the same `time` (a
-    /// zero-duration chain), so rounds repeat until none is left.
     fn tick(&mut self, time: f64) -> Result<(), Error> {
         if !self.options.track_animations {
             return Ok(());
@@ -802,12 +686,8 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 }
 
-/// How many rounds of finishes one tick may feed back: a zero-duration chain
-/// of `timing()` calls resolves that many promises in one frame.
 const MAX_FINISH_ROUNDS: usize = 64;
 
-/// The time frame position `position` (a whole frame plus its sub-frame offset) takes at `fps`, in
-/// nanoseconds from the epoch.
 fn frame_duration(position: f64, fps: f64) -> Duration {
     Duration::from_nanos(((position / fps) * 1_000_000_000.0).round() as u64)
 }
@@ -1009,8 +889,6 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
         lowpass_hz: number("lowpass"),
         highpass_hz: number("highpass"),
     };
-    // The fields `nsh-media` needs to cut and mix the clip: reject what it
-    // cannot play here, where the <Audio> that posted it is named.
     if !clip.start_s.is_finite() || clip.start_s < 0.0 {
         return Err(format!("an <Audio> starts at {} s: the start must be finite and not negative", clip.start_s));
     }
@@ -1126,8 +1004,6 @@ fn positive_u32(data: &Value, key: &str) -> Result<u32, String> {
     if !value.is_finite() || value <= 0.0 || value > f64::from(u32::MAX) {
         return Err(format!("a <Composition> needs a positive `{key}`, got {value}"));
     }
-    // Fractional sizes round to the nearest pixel, but must stay at least 1:
-    // `width: 0.4` must not become 0.
     let rounded = value.round();
     if rounded < 1.0 {
         return Err(format!("a <Composition>'s `{key}` rounds to 0, the smallest is 1: got {value}"));
@@ -1205,8 +1081,7 @@ mod tests {
         assert_eq!(clip.trim_end_s, Some(3.0));
         assert_eq!(clip.volume, 0.5);
 
-        // JSON has no NaN or infinity: a JS NaN reaches the channel as null,
-        // which `parse_audio` reads as unset, so only finite values test here.
+        // why: JSON has no NaN or infinity, so a JS NaN reaches the channel as null.
         for patch in [
             json!({ "start": -1.0 }),
             json!({ "end": 0.25 }),

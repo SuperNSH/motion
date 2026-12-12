@@ -2173,6 +2173,7 @@ pub(crate) struct Stepper {
     preloader: Painter,
     videos: VideoFrames,
     three: Arc<crate::three::ThreeScenes>,
+    webgpu: crate::webgpu_views::WebGpuCanvases,
     gpu_views: Option<GpuFrames>,
     seen_images: HashSet<Arc<str>>,
     ready: Arc<AtomicBool>,
@@ -2228,6 +2229,7 @@ impl Stepper {
             preloader,
             videos,
             three,
+            webgpu: crate::webgpu_views::WebGpuCanvases::default(),
             gpu_views: setup.views.map(GpuFrames::new),
             seen_images: HashSet::new(),
             ready,
@@ -2296,6 +2298,7 @@ impl Stepper {
             crate::remote::resolve_images(&mut list)?;
             self.videos.resolve(&mut list)?;
             self.three.resolve(&mut list)?;
+            self.webgpu.resolve(&mut list)?;
             if let Some(views) = self.gpu_views.as_mut() {
                 views.resolve(&mut list)?;
             }
@@ -2396,7 +2399,9 @@ fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
                     | DisplayItem::ShaderFill { .. } => true,
                     DisplayItem::BoxShadow(shadow) => shadow.blur >= HEAVY_SHADOW_BLUR,
                     DisplayItem::Image(image) => {
-                        image.key.starts_with("gpu:") || image.key.starts_with(crate::three::RESOLVED)
+                        image.key.starts_with("gpu:")
+                            || image.key.starts_with(crate::three::RESOLVED)
+                            || image.key.starts_with(crate::webgpu_views::RESOLVED)
                     }
                     _ => false,
                 };
@@ -2423,8 +2428,22 @@ fn lane_painter(
     painter.set_font_registry(fonts);
     painter.set_gpu(gpu);
     painter.set_image_store(images.clone());
-    painter.set_texture_source(Arc::new(crate::three::ThreeTextures));
+    painter.set_texture_source(Arc::new(KitTextures));
     Ok(painter)
+}
+
+struct KitTextures;
+
+impl nsh_render::TextureSource for KitTextures {
+    fn texture(
+        &self,
+        pixels: &Arc<nsh_scene::display::Pixels>,
+        shared: &nsh_render::SharedGpuContext,
+    ) -> Option<Result<wgpu::Texture, String>> {
+        crate::three::ThreeTextures
+            .texture(pixels, shared)
+            .or_else(|| crate::webgpu_views::WebGpuTextures.texture(pixels, shared))
+    }
 }
 
 fn check_format(format: ImageFormat) -> Result<(), Error> {

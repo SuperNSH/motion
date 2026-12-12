@@ -13,18 +13,18 @@ repository = "https://github.com/SuperNSH/motion"
 
 [workspace.dependencies]
 skia-safe = { package = "nsh-skia-safe", version = "=0.158.0", features = ["textlayout", "svg", "webp"] }
-# Exact pins: nsh-core's MountItem is not non_exhaustive, so a new 0.9.x release can break the build.
+# why: nsh-core's MountItem is not non_exhaustive, so any new 0.9.x release can break the build.
 nsh-base = "=0.9.0"
 nsh-bundler = "=0.9.0"
 nsh-core = { version = "=0.9.0", features = ["svg"] }
 nsh-engine = "=0.9.0"
 nsh-gpu = "=0.9.0"
 nsh-js = "=0.9.0"
+nsh-webgpu = { git = "https://github.com/SuperNSH/webgpu", rev = "39c3308", default-features = false }
 base64 = "0.22"
 blake3 = "1"
 ctrlc = { version = "3", features = ["termination"] }
 log = "0.4"
-# Signals a runner's parent sends its child (nsh-motion's unix interrupt path); the version the lock has.
 libc = "0.2"
 toml = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -34,7 +34,6 @@ same-file = "1"
 pollster = "0.4"
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "dx12", "metal", "vulkan", "gles"] }
 jpeg-encoder = "0.7"
-# macOS native encoder (nsh-media). Features are enabled per crate; defaults stay off.
 block2 = { version = "0.6", default-features = false }
 objc2 = "0.6"
 objc2-av-foundation = { version = "0.3", default-features = false }
@@ -45,23 +44,21 @@ objc2-core-video = { version = "0.3", default-features = false }
 objc2-foundation = { version = "0.3", default-features = false }
 objc2-metal = { version = "0.3", default-features = false }
 objc2-io-surface = { version = "0.3", default-features = false }
-# Vulkan handles of the shared device for Ganesh (nsh-render); the version wgpu-hal uses.
+# why: ash must be the version wgpu-hal uses, or the shared device's Vulkan handles do not convert.
 ash = { version = "0.38", default-features = false }
 serde_json = "1"
-# Highlighting for <Code> (kit/code.rs): syntect with the regex engine nsh-base already links, and the grammars nsh-base loads.
+# why: nsh-base already links the fancy-regex engine and loads two-face's grammars.
 syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
-# TeX maths for `<Tex>` (kit/tex.rs): RaTeX's parser and layout, the versions nsh-base's `math` feature uses (MIT).
+# why: the RaTeX crates must be the versions nsh-base's math feature uses.
 ratex-font = "0.1.15"
 ratex-layout = "0.1.15"
 ratex-parser = "0.1.15"
 ratex-types = "0.1.15"
-# Glyph outlines of the KaTeX fonts nsh-base packs; the pack is zstd-compressed.
 skrifa = "0.44"
 zstd = "0.14"
-# Audio decoding for the native Windows and Linux encoders (nsh-media's mixer). MPL-2.0.
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "vorbis", "ogg", "wav", "pcm", "adpcm", "alac"] }
-# Media Foundation and COM for the native Windows encoder (nsh-media); the version nsh-engine already uses.
+# why: windows must be the version nsh-engine already uses.
 windows = "0.62"
 tempfile = "3"
 

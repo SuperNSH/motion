@@ -110,6 +110,7 @@ pub struct GpuRenderer {
     tone_pipeline: wgpu::RenderPipeline,
     shadow_sampler: wgpu::Sampler,
     white: wgpu::TextureView,
+    unshadowed: wgpu::TextureView,
     cache: Mutex<Cache>,
 }
 
@@ -119,6 +120,16 @@ struct Cache {
     textures: HashMap<usize, (Weak<Texture>, wgpu::TextureView)>,
     samplers: HashMap<(TextureWrap, TextureWrap, TextureFilter), wgpu::Sampler>,
     pipelines: HashMap<(u32, bool), wgpu::RenderPipeline>,
+    shadow_map: Option<wgpu::TextureView>,
+    targets: Option<Targets>,
+}
+
+#[derive(Clone)]
+struct Targets {
+    key: (u32, u32, u32),
+    radiance: wgpu::TextureView,
+    multisampled: Option<wgpu::TextureView>,
+    depth: wgpu::TextureView,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -324,6 +335,7 @@ impl GpuRenderer {
             tone_pipeline,
             shadow_sampler,
             white: white.create_view(&Default::default()),
+            unshadowed: depth_target(device, "nsh-motion-3d unshadowed", 1, 1, 1, true),
             cache: Mutex::new(Cache::default()),
         }
     }
@@ -529,18 +541,10 @@ impl GpuRenderer {
             contents: &frame_bytes,
             usage: wgpu::BufferUsages::UNIFORM,
         });
-        let shadow_side = if shadow.is_some() { SHADOW_SIZE } else { 1 };
-        let shadow_texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nsh-motion-3d shadow map"),
-            size: extent(shadow_side, shadow_side),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let shadow_view = shadow_texture.create_view(&Default::default());
+        let shadow_view = match shadow {
+            Some(_) => cache.shadow_map(&self.device),
+            None => self.unshadowed.clone(),
+        };
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh-motion-3d") });
         {
@@ -572,44 +576,8 @@ impl GpuRenderer {
             }
         }
         let (target_width, target_height) = (width * factor, height * factor);
-        let radiance = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nsh-motion-3d radiance"),
-            size: extent(target_width, target_height),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: RADIANCE,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let radiance_view = radiance.create_view(&Default::default());
-        let multisampled = (samples > 1).then(|| {
-            self.device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("nsh-motion-3d multisampled radiance"),
-                    size: extent(target_width, target_height),
-                    mip_level_count: 1,
-                    sample_count: samples,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: RADIANCE,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        });
-        let depth = self
-            .device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("nsh-motion-3d depth"),
-                size: extent(target_width, target_height),
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let Targets { radiance: radiance_view, multisampled, depth, .. } =
+            cache.targets(&self.device, (target_width, target_height, samples));
         {
             let frame_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nsh-motion-3d frame"),
@@ -730,6 +698,48 @@ impl GpuRenderer {
 }
 
 impl Cache {
+    fn shadow_map(&mut self, device: &wgpu::Device) -> wgpu::TextureView {
+        self.shadow_map
+            .get_or_insert_with(|| depth_target(device, "nsh-motion-3d shadow map", SHADOW_SIZE, SHADOW_SIZE, 1, true))
+            .clone()
+    }
+
+    fn targets(&mut self, device: &wgpu::Device, key: (u32, u32, u32)) -> Targets {
+        if let Some(targets) = &self.targets
+            && targets.key == key
+        {
+            return targets.clone();
+        }
+        let (width, height, samples) = key;
+        let color = |label, samples, usage| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: extent(width, height),
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: RADIANCE,
+                    usage,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let targets = Targets {
+            key,
+            radiance: color(
+                "nsh-motion-3d radiance",
+                1,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            ),
+            multisampled: (samples > 1)
+                .then(|| color("nsh-motion-3d multisampled radiance", samples, wgpu::TextureUsages::RENDER_ATTACHMENT)),
+            depth: depth_target(device, "nsh-motion-3d depth", width, height, samples, false),
+        };
+        self.targets = Some(targets.clone());
+        targets
+    }
+
     fn prune(&mut self) {
         self.meshes.retain(|_, (mesh, _)| mesh.strong_count() > 0);
         self.textures.retain(|_, (texture, _)| texture.strong_count() > 0);
@@ -836,6 +846,33 @@ fn address(wrap: TextureWrap) -> wgpu::AddressMode {
 
 fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     wgpu::Extent3d { width, height, depth_or_array_layers: 1 }
+}
+
+fn depth_target(
+    device: &wgpu::Device,
+    label: &str,
+    width: u32,
+    height: u32,
+    samples: u32,
+    sampled: bool,
+) -> wgpu::TextureView {
+    let usage = if sampled {
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+    } else {
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+    };
+    device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: extent(width, height),
+            mip_level_count: 1,
+            sample_count: samples,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH,
+            usage,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
 }
 
 fn depth_state(write: bool) -> wgpu::DepthStencilState {
@@ -1099,4 +1136,94 @@ fn tone_uniform(background: Option<Vec4>, factor: u32) -> Vec<u8> {
     tone.vec4(background.unwrap_or(Vec4::ZERO));
     tone.u32s(&[u32::from(background.is_some()), factor, 0, 0]);
     tone.0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, PoisonError};
+
+    use glam::{Mat4, Vec3, Vec4};
+
+    use super::GpuRenderer;
+    use crate::{Light, LightKind, Material, Object, Scene, primitive};
+
+    fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            if cfg!(target_os = "macos") {
+                panic!("a Mac has a Metal adapter");
+            }
+            return None;
+        };
+        let limits = wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits());
+        let descriptor = wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() };
+        Some(pollster::block_on(adapter.request_device(&descriptor)).expect("the adapter opens a device"))
+    }
+
+    fn shadowed_scene(antialias: u32) -> Scene {
+        let sun = Light {
+            kind: LightKind::Directional,
+            position: Vec3::new(2.0, 4.0, 3.0),
+            intensity: 2.0,
+            ..Light::default()
+        };
+        let mut scene = Scene {
+            shadows: true,
+            antialias,
+            background: Some(Vec4::new(0.02, 0.03, 0.05, 1.0)),
+            lights: vec![sun],
+            ..Scene::default()
+        };
+        scene.camera.position = Vec3::new(0.4, 1.2, 4.6);
+        let mesh = |geometry: &str, args: &[f32], matrix: Mat4| Object::Mesh {
+            mesh: Arc::new(primitive(geometry, args).expect("a primitive")),
+            matrix,
+            material: Material::default(),
+        };
+        scene.objects = vec![
+            mesh("sphere", &[0.6], Mat4::IDENTITY),
+            mesh("box", &[5.0, 0.1, 5.0], Mat4::from_translation(Vec3::new(0.0, -0.65, 0.0))),
+        ];
+        scene
+    }
+
+    #[test]
+    fn frames_reuse_the_shadow_map_and_targets_and_stay_bit_identical() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
+        let scene = shadowed_scene(4);
+        let held = || {
+            let cache = renderer.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let targets = cache.targets.clone().expect("targets after a frame");
+            (cache.shadow_map.clone().expect("a shadow map after a shadowed frame"), targets.radiance, targets.depth)
+        };
+        let mut frames = Vec::new();
+        let mut outputs = Vec::new();
+        let mut first = None;
+        for _ in 0..3 {
+            let (image, commands) = renderer.encode(&scene, 96, 64).expect("the scene encodes");
+            queue.submit([commands]);
+            frames.push(image.read(&device, &queue).expect("a readback").rgba);
+            outputs.push(image.texture);
+            let now = held();
+            assert_eq!(*first.get_or_insert_with(|| now.clone()), now, "the shadow map and targets are reused");
+        }
+        assert!(frames.windows(2).all(|pair| pair[0] == pair[1]), "repeated frames are bit-identical");
+        assert!(
+            frames[0].as_chunks::<4>().0.iter().any(|pixel| pixel[..3] != frames[0][..3]),
+            "the frame is not blank"
+        );
+        assert!(outputs[0] != outputs[1] && outputs[1] != outputs[2], "each frame has its own output texture");
+        let (image, commands) = renderer.encode(&scene, 48, 32).expect("a smaller frame encodes");
+        queue.submit([commands]);
+        assert_eq!(image.read(&device, &queue).expect("a readback").width, 48);
+        let resized = held();
+        assert_eq!(resized.0, first.as_ref().expect("a first frame").0, "the shadow map does not depend on the size");
+        assert!(resized.1 != first.expect("a first frame").1, "a new size rebuilds the targets");
+    }
 }
