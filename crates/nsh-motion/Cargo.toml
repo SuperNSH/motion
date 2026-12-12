@@ -16,7 +16,7 @@ name = "nsh-motion"
 path = "src/main.rs"
 
 [features]
-# The runner turns this on: nsh-core keeps the source paths of the app's asset files in a release build.
+# why: nsh-core keeps the source paths of an app's asset files in a release build only with this feature, and the runner needs them.
 declarations = ["nsh-core/declarations"]
 
 [dependencies]

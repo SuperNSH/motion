@@ -1,5 +1,3 @@
-//! The retained tree: mount items in, a display list out.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -24,81 +22,50 @@ use crate::display::{
 };
 use crate::shader::{MAX_FROM_LEVELS, ShaderNode};
 
-/// Ids of nodes that left the tree start here, above the ids the core hands out: a reused id never meets a leaving node.
 const FIRST_PRIVATE_ID: u32 = u32::MAX / 2 + 1;
 
-/// How long a `ScrollTo` with `animated` takes, in milliseconds: the core's ease out over this.
 const SCROLL_ANIMATION_MS: f32 = 300.0;
 
-/// Counters a [`Scene`] keeps for debugging: how much it applied and what it left out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SceneStats {
-    /// Batches applied.
     pub batches: u64,
-    /// Mount items seen.
     pub items: u64,
-    /// Nodes created.
     pub created: u64,
-    /// Nodes destroyed.
     pub deleted: u64,
-    /// Items left out, by variant name: variants this scene does not apply, and items naming a
-    /// node it does not know.
     pub ignored: BTreeMap<&'static str, u64>,
-    /// Styles with something the display list cannot express yet, counted once per style: the native materials.
     pub unsupported_effects: u64,
-    /// The distinct views left out, by kind: native pieces, navigation headers and unsupported style effects.
     views: BTreeMap<&'static str, BTreeSet<u32>>,
 }
 
 impl SceneStats {
-    /// How many items were left out in total.
     pub fn ignored_total(&self) -> u64 {
         self.ignored.values().sum()
     }
 
-    /// How many items of `variant` were left out.
     pub fn ignored_count(&self, variant: &str) -> u64 {
         self.ignored.get(variant).copied().unwrap_or(0)
     }
 
-    /// How many distinct views were left out as `kind`: a native variant's name,
-    /// `"Navigation header"`, or `"unsupported style effects"`.
     pub fn views_left_out(&self, kind: &str) -> usize {
         self.views.get(kind).map_or(0, BTreeSet::len)
     }
 
-    /// Records that view `id` was left out as `kind`; a view counts once per kind.
     fn note_view(&mut self, kind: &'static str, id: u32) {
         self.views.entry(kind).or_default().insert(id);
     }
 }
 
-/// The offset a scroll view reports to the engine, with what it shows.
-///
-/// The engine answers `onScroll` with it and mounts the list cells that come into view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ScrollEvent {
-    /// The scroll view.
     pub id: u32,
-    /// The offset shown, in points.
     pub offset: Point<Points>,
-    /// The size of the content, without its inset.
     pub content: Size<Points>,
-    /// The size of the view.
     pub viewport: Size<Points>,
-    /// Scroll requests applied so far (`ScrollBy` and `ScrollTo`).
     pub applied: u32,
 }
 
-/// A retained view tree and the animation graph that drives it.
-///
-/// Apply each harness [`MountBatch`] with [`Scene::apply`], advance the clock with
-/// [`Scene::tick`], then build the frame with [`Scene::display_list`]. The scene keeps the tree
-/// between frames; nothing is recreated per frame.
-///
-/// Children paint in `Insert` order (the core orders native insertion by `zIndex`, so that order
-/// already is paint order). Frames are relative to the parent view, as the core defines them.
+// why: the core orders native insertion by zIndex, so Insert order already is paint order.
 pub struct Scene {
     viewport: Size<Points>,
     pixel_ratio: f32,
@@ -110,57 +77,37 @@ pub struct Scene {
     canvas_values: HashMap<u32, Vec<CanvasValue>>,
     rtl: bool,
     stats: SceneStats,
-    /// The nodes with a screen layer, in mount order: the last one draws over the whole surface.
     screens: Vec<u32>,
-    /// The (node, source revision) of each fill or effect mounted since the last `take_new_shaders`.
     new_shaders: Vec<(u32, u64)>,
-    /// The scene time of the last tick, in seconds.
     now: f64,
-    /// The layout animation the batch being applied runs under.
     layout: Option<LayoutAnimation>,
-    /// The nodes created by the batch being applied.
     created: HashSet<u32>,
-    /// The id the next node that leaves the tree is re-keyed to.
     next_private: u32,
-    /// The scroll views in the tree, by id: the only ones whose offsets are fed and reported.
     scroll_ids: BTreeSet<u32>,
-    /// The scroll views whose content changed in the batch being applied.
     content_changed: Vec<u32>,
-    /// GPU view changes since the last `take_gpu_changes`, in the order they were applied.
     gpu_changes: Vec<GpuChange>,
 }
 
-/// The prefix of the image key a GPU view's box is drawn under; the rest is the view's id. The render replaces
-/// that picture with the frame the view shows.
 pub const GPU_VIEW_PREFIX: &str = "asset:/.nsh-motion-gpu/";
 
 pub const WEBGPU_VIEW_PREFIX: &str = "asset:/.nsh-motion-webgpu/";
 
 pub const WEBGPU_CANVAS: &str = "webgpu.canvas";
 
-/// A change to a GPU view's renderer, in the order the scene applied it. `id` names the view: the node id its
-/// renderer was set on. A view that leaves the tree keeps that id until it is deleted.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GpuChange {
-    /// The view's renderer (`None`: none, so the view draws nothing).
     Set { id: u32, source: Option<nsh_core::gpu::GpuSource> },
-    /// Props set, in order (`None` removes one).
     Props { id: u32, props: Vec<(Arc<str>, Option<nsh_core::JsonValue>)> },
-    /// A prop bound to an animated number, moved to `value`.
     Number { id: u32, name: Arc<str>, value: f64 },
-    /// A prop bound to an animated color, moved to `color`.
     Color { id: u32, name: Arc<str>, color: nsh_core::Rgba },
-    /// The view is gone: its renderer goes.
     Remove { id: u32 },
 }
 
-/// A GPU view's renderer: the id it is keyed by, and its source while one is set.
 struct GpuNode {
     key: u32,
     source: Option<nsh_core::gpu::GpuSource>,
 }
 
-/// An animated color (`0xAARRGGBB`) as the color of a GPU view's prop.
 fn argb_color(argb: u32) -> nsh_core::Rgba {
     nsh_core::color::rgba(argb.rotate_left(8))
 }
@@ -176,15 +123,11 @@ struct Node {
     canvas: Option<Arc<Drawing>>,
     shader: Option<Box<ShaderNode>>,
     kind: ViewKind,
-    /// Inserted at least once: a later insertion moves the view rather than making it appear.
     placed: bool,
     scroll: Option<Box<ScrollRecord>>,
     input: Option<Box<InputRecord>>,
-    /// A screen shows a native header (its ScreenConfig's header_visible).
     header_visible: bool,
-    /// The screen's ScreenConfig has a title.
     header_titled: bool,
-    /// A GPU view's renderer, once the core has mounted its `GpuView`.
     gpu: Option<Box<GpuNode>>,
     webgpu: Option<WebGpuCanvas>,
 }
@@ -209,27 +152,19 @@ struct ImageRecord {
     data: Option<Arc<[u8]>>,
 }
 
-/// A scroll view: the core's `ScrollState` offset and extent, what painting and the engine read.
 #[derive(Default)]
 struct ScrollRecord {
-    /// The raw offset, as the core keeps it: it includes the content inset. `shown` keeps it within the content.
     offset: Point<Points>,
     content: Size<Points>,
     horizontal: bool,
-    /// A right-to-left horizontal list: its children are placed mirrored.
     mirrored: bool,
     inset: EdgeInsets,
     sticky: Vec<StickyCell>,
-    /// An eased move of the offset, from a `ScrollTo` with `animated`.
     moving: Option<Glide>,
-    /// Scroll requests applied (`ScrollBy`, `ScrollTo`).
     applied: u32,
-    /// What the engine was last told.
     told: Option<ScrollEvent>,
 }
 
-/// An eased move of a scroll offset, as the core's `Phase::Animate`: `from` moves to `to` by `ease_out` of
-/// the time since its first step.
 #[derive(Clone, Copy)]
 struct Glide {
     from: Point<Points>,
@@ -242,7 +177,6 @@ fn shifted(p: Point<Points>, dx: f32, dy: f32) -> Point<Points> {
 }
 
 impl ScrollRecord {
-    /// The raw offset kept within the content: the main axis between 0 and the overflow, the other at 0.
     fn clamped(&self, at: Point<Points>, viewport: Size<Points>) -> Point<Points> {
         let inset = self.inset;
         let max_x = (self.content.width.0 + inset.left.0 + inset.right.0 - viewport.width.0).max(0.0);
@@ -254,19 +188,15 @@ impl ScrollRecord {
         }
     }
 
-    /// The raw offset the view shows.
     fn shown(&self, viewport: Size<Points>) -> Point<Points> {
         self.clamped(self.offset, viewport)
     }
 
-    /// The offset the engine is told and the children are drawn at: UIKit's `contentOffset`, the shown offset
-    /// less the content inset.
     fn reported(&self, viewport: Size<Points>) -> Point<Points> {
         let shown = self.shown(viewport);
         Point::new(Points(shown.x.0 - self.inset.left.0), Points(shown.y.0 - self.inset.top.0))
     }
 
-    /// A `ScrollTo` to the reported offset `x` / `y`: at once, or eased from the offset shown now.
     fn scroll_to(&mut self, x: Points, y: Points, viewport: Size<Points>, animated: bool) {
         let target = if self.horizontal {
             Point::new(Points(x.0 + self.inset.left.0), Points(0.0))
@@ -285,7 +215,6 @@ impl ScrollRecord {
         }
     }
 
-    /// A `ScrollBy` along the main axis. Like the core's, it is not clamped, and a move in progress moves with it.
     fn scroll_by(&mut self, dx: Points, dy: Points) {
         let (dx, dy) = if self.horizontal { (dx.0, 0.0) } else { (0.0, dy.0) };
         self.applied += 1;
@@ -296,7 +225,6 @@ impl ScrollRecord {
         self.offset = shifted(self.offset, dx, dy);
     }
 
-    /// Steps an eased move to `now` (ms); true when the offset changed.
     fn step(&mut self, now: f64) -> bool {
         let Some(glide) = self.moving.as_mut() else {
             return false;
@@ -316,14 +244,12 @@ impl ScrollRecord {
         self.offset != before
     }
 
-    /// The offset a sticky cell moves to, along the main axis: it sticks `value` further from the start.
     fn sticky_shift(cell: &StickyCell, main: f32, value: f32) -> f32 {
         let travel = cell.end.0 - cell.start.0;
         (main + value - cell.start.0).clamp(travel.min(0.0), travel.max(0.0))
     }
 }
 
-/// A text input's configuration and what it shows.
 #[derive(Default)]
 struct InputRecord {
     config: Option<Box<InputConfig>>,
@@ -356,11 +282,6 @@ impl Default for Node {
 }
 
 impl Scene {
-    /// A scene for `viewport` points at `pixel_ratio` device pixels per point.
-    ///
-    /// # Panics
-    ///
-    /// When `pixel_ratio` is not a positive, finite number.
     pub fn new(viewport: Size<Points>, pixel_ratio: f32) -> Self {
         assert!(pixel_ratio.is_finite() && pixel_ratio > 0.0, "pixel ratio takes a positive number");
         Self {
@@ -386,17 +307,14 @@ impl Scene {
         }
     }
 
-    /// The layout size in points.
     pub fn viewport(&self) -> Size<Points> {
         self.viewport
     }
 
-    /// Device pixels per point.
     pub fn pixel_ratio(&self) -> f32 {
         self.pixel_ratio
     }
 
-    /// The size of this scene's surface in whole device pixels.
     pub fn device_size(&self) -> (u32, u32) {
         (
             (self.viewport.width.0 * self.pixel_ratio).round() as u32,
@@ -404,19 +322,14 @@ impl Scene {
         )
     }
 
-    /// The clear color behind the roots.
     pub fn background(&self) -> nsh_core::Color {
         self.background
     }
 
-    /// Replace the clear color.
     pub fn set_background(&mut self, background: nsh_core::Color) {
         self.background = background;
     }
 
-    /// Apply one commit's mount items.
-    ///
-    /// A `LayoutAnimation` item covers the frames, insertions and removals after it in this batch.
     pub fn apply(&mut self, batch: &MountBatch) {
         self.stats.batches += 1;
         self.stats.items += batch.items.len() as u64;
@@ -429,7 +342,6 @@ impl Scene {
         self.pull_back_content();
     }
 
-    /// Content that shrank past its offset pulls the offset back, once the batch that shrank it is applied.
     fn pull_back_content(&mut self) {
         for id in std::mem::take(&mut self.content_changed) {
             let Some(node) = self.nodes.get_mut(&id) else {
@@ -442,12 +354,6 @@ impl Scene {
         }
     }
 
-    /// Advance to `seconds` (from the scene's start) and return the animations that finished since
-    /// the last tick.
-    ///
-    /// Each node's style transition, keyframe animation, layout move and leave is stepped through its
-    /// [`Live`], which takes milliseconds, at `seconds * 1000`; then the animation graph ticks. A node
-    /// that finished leaving is deleted here, with its subtree.
     pub fn tick(&mut self, seconds: f64) -> Vec<Finished> {
         self.now = seconds;
         for node in self.nodes.values_mut() {
@@ -469,7 +375,6 @@ impl Scene {
                     }
                 }
             }
-            // The eased scroll offsets, in id order, so the animator's writes do not depend on the map's order.
             for &id in scroll_ids.iter() {
                 let Some(node) = nodes.get_mut(&id) else {
                     continue;
@@ -493,7 +398,6 @@ impl Scene {
         std::mem::take(&mut self.animator.finished)
     }
 
-    /// True while a graph animation, style transition, keyframe animation, layout move or scroll runs.
     pub fn is_animating(&self) -> bool {
         self.animator.animating()
             || self.nodes.values().any(|node| {
@@ -502,10 +406,6 @@ impl Scene {
             })
     }
 
-    /// The scroll views whose offset, content or applied requests changed since the last call, by id.
-    ///
-    /// Each one is reported once per change, for the engine to answer `onScroll` and mount the list
-    /// cells that come into view.
     pub fn take_scroll_events(&mut self) -> Vec<ScrollEvent> {
         let mut out = Vec::new();
         for &id in &self.scroll_ids {
@@ -531,13 +431,10 @@ impl Scene {
         out
     }
 
-    /// The GPU view changes since the last call, in the order the scene applied them.
     pub fn take_gpu_changes(&mut self) -> Vec<GpuChange> {
         std::mem::take(&mut self.gpu_changes)
     }
 
-    /// The GPU views with a renderer that are in the tree, by id: each one's box in points, and the pixels per point.
-    /// A view that is leaving the tree is listed until it is deleted.
     pub fn gpu_views(&self) -> Vec<(u32, Size<Points>, f32)> {
         let mut views: Vec<_> = self
             .nodes
@@ -569,15 +466,12 @@ impl Scene {
         }
     }
 
-    /// Queues the removal of a node's GPU view, when it has a renderer.
     fn unregister_gpu(&mut self, node: &Node) {
         if let Some(gpu) = node.gpu.as_deref().filter(|gpu| gpu.source.is_some()) {
             self.gpu_changes.push(GpuChange::Remove { id: gpu.key });
         }
     }
 
-    /// A GPU view's renderer (`MountItem::GpuView`). A renderer set on a node's id takes it from a view that is
-    /// leaving the tree under a private id, which lets go of its renderer.
     fn gpu_view(&mut self, item: &MountItem, id: u32, source: Option<&nsh_core::gpu::GpuSource>) {
         if !self.nodes.contains_key(&id) {
             self.drop_item(item);
@@ -617,8 +511,6 @@ impl Scene {
         }
     }
 
-    /// Props of a node (`MountItem::ComponentProps`): a GPU view with a renderer gets them as a `GpuChange::Props`.
-    /// The core sends a view's `GpuView` item before its props, and all of them again when its renderer changes.
     fn component_props(&mut self, item: &MountItem, id: u32, props: &[(Arc<str>, Option<nsh_core::JsonValue>)]) {
         if let Some(canvas) = self.nodes.get_mut(&id).and_then(|node| node.webgpu.as_mut()) {
             for (name, value) in props {
@@ -641,8 +533,6 @@ impl Scene {
         }
     }
 
-    /// The animated props that changed at this tick: a GPU view's become a `GpuChange::Number` or `Color`, once per
-    /// change. Other nodes' are written and dropped.
     fn write_component_props(&mut self) {
         let Scene { nodes, animator, gpu_changes, .. } = self;
         animator.write_components(
@@ -666,27 +556,22 @@ impl Scene {
         );
     }
 
-    /// Whether the surface lays out right to left.
     pub fn is_rtl(&self) -> bool {
         self.rtl
     }
 
-    /// The debugging counters.
     pub fn stats(&self) -> &SceneStats {
         &self.stats
     }
 
-    /// The number of live nodes.
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
-    /// True when no node is mounted.
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
 
-    /// The tree's node ids in paint order, depth first (for debugging and tests).
     pub fn paint_order(&self) -> Vec<u32> {
         let mut out = Vec::with_capacity(self.nodes.len());
         for root in &self.roots {
@@ -704,9 +589,6 @@ impl Scene {
         }
     }
 
-    /// Build the frame for the current animation time.
-    ///
-    /// Evaluates every animation binding first, so the list reflects the last [`Scene::tick`].
     pub fn display_list(&mut self) -> DisplayList {
         let mut shader_writes = Vec::new();
         {
@@ -745,31 +627,25 @@ impl Scene {
         list
     }
 
-    /// The (node, source revision) of each fill or effect mounted since the last call, sorted by node id.
     pub fn take_new_shaders(&mut self) -> Vec<(u32, u64)> {
         let mut shaders = std::mem::take(&mut self.new_shaders);
         shaders.sort_by_key(|(id, _)| *id);
         shaders
     }
 
-    /// The program of node `id`'s shader layer, if it has one.
     pub fn shader_program(&self, id: u32) -> Option<nsh_core::shader::Shader> {
         self.nodes.get(&id)?.shader.as_deref()?.program()
     }
 
-    /// The roots, in paint order.
     fn paint_roots(&self, list: &mut DisplayList) {
         for root in &self.roots {
             self.paint_node(*root, list, None);
         }
     }
 
-    /// The last screen mounted whose node is still in the tree, with its layer at this frame: it draws over the whole
-    /// surface. An id a leave animation left behind does not hide the screen before it.
     fn screen_layer(&self) -> Option<(ShaderItem, u8)> {
         let id = *self.screens.iter().rev().find(|id| self.nodes.contains_key(id))?;
         let node = self.nodes.get(&id)?;
-        // Points: the surface's size in the layout, as the box of a screen layer.
         let size = DSize::new(self.viewport.width.0, self.viewport.height.0);
         let (mut item, levels) = node.shader.as_deref()?.layer_item(self.now, size, self.pixel_ratio)?;
         item.clear = Rgba::from_color(self.background);
@@ -780,8 +656,6 @@ impl Scene {
         self.screen_layer().map(|(item, _)| item)
     }
 
-    /// The whole screen as a list, the picture a screen transition takes before its change: as it shows now,
-    /// inside the screen's running transition when there is one.
     fn record_screen(&self) -> (Arc<DisplayList>, u8) {
         let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
         let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::from_color(self.background));
@@ -800,8 +674,6 @@ impl Scene {
         }
     }
 
-    /// A node's children in the node's own space, the picture a transition takes before its change: as they
-    /// show now, inside the node's running transition when there is one.
     fn record_children(&self, id: u32) -> (Arc<DisplayList>, u8) {
         let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
         let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::TRANSPARENT);
@@ -833,7 +705,6 @@ impl Scene {
             MountItem::Create { id, kind } => {
                 self.stats.created += 1;
                 self.scroll_ids.remove(id);
-                // A duplicate creation replaces the node; its children would otherwise be orphaned.
                 if self.nodes.contains_key(id) {
                     self.detach(*id);
                     if let Some(old) = self.nodes.remove(id) {
@@ -866,21 +737,16 @@ impl Scene {
             MountItem::Delete { id } => self.delete_node(*id),
             MountItem::Frame { id, frame } => {
                 let navigated = self.is_navigated(*id);
-                // A view made in this batch is placed where it is: its first frame does not move.
                 let created = self.created.contains(id);
                 let update = self.layout.and_then(|layout| layout.update).filter(|_| !navigated && !created);
                 let Some(node) = self.nodes.get_mut(id) else {
                     self.drop_item(item);
                     return;
                 };
-                // A move already heading to this frame goes on, with or without a transition in this batch: it is not
-                // restarted (Windows returns here too).
                 if node.live.as_ref().and_then(Live::frame_target) == Some(*frame) {
                     return;
                 }
                 match update {
-                    // A view laid out before moves on from the frame it shows now, which may be part way
-                    // through an earlier move.
                     Some(transition) if node.frame != Bounds::default() => {
                         node.live.get_or_insert_with(Live::default).move_frame(node.frame, *frame, transition);
                     }
@@ -933,7 +799,6 @@ impl Scene {
                     return;
                 };
                 let data = source.as_ref().and_then(|s| s.data.as_ref()).map(|d| Arc::from(d.bytes()));
-                // The bytes live in `data`; the source keeps only its key and size.
                 let source = source.as_ref().map(|source| ImageSource { data: None, ..source.clone() });
                 node.image = Some(ImageRecord { source, resize_mode: *resize_mode, options: options.clone(), data });
             }
@@ -981,7 +846,6 @@ impl Scene {
             MountItem::ScrollConfig { id, horizontal, mirrored, .. } => {
                 if !self.with_scroll(*id, |scroll, _| {
                     scroll.horizontal = *horizontal;
-                    // Mirroring only applies to a horizontal list, as in the core.
                     scroll.mirrored = *mirrored && *horizontal;
                 }) {
                     self.drop_item(item);
@@ -989,7 +853,6 @@ impl Scene {
             }
             MountItem::ScrollContent { id, size } => {
                 if self.with_scroll(*id, |scroll, _| scroll.content = *size) {
-                    // Content that shrank pulls its offset back once this batch is applied.
                     self.content_changed.push(*id);
                 } else {
                     self.drop_item(item);
@@ -1031,8 +894,6 @@ impl Scene {
                         self.drop_item(item);
                     }
                 }
-                // Nothing a video shows depends on these: the platform answers them, reads them back, or
-                // the core resolves them into the scroll requests above before they are mounted.
                 Command::Focus
                 | Command::Blur
                 | Command::ClearSelection
@@ -1101,19 +962,14 @@ impl Scene {
                 | Command::CloseEditMenu
                 | Command::WebViewRequest { .. } => {}
             },
-            // Animated by the animator, which the scene feeds with every batch item.
             MountItem::Animation(_) | MountItem::AnimationBindings { .. } => {}
-            // A screen's header is the platform's: a video shows none, so it counts the headers it would have shown.
             MountItem::ScreenConfig { id, config } => {
-                // content_background paints the window's own color under the page. A video's surface is already that
-                // color (the clear color), so nothing is drawn for it.
                 if let Some(node) = self.nodes.get_mut(id) {
                     node.header_visible = config.header_visible;
                     node.header_titled = config.title.is_some();
                 }
                 self.note_header(*id);
             }
-            // Nothing a video shows depends on these.
             MountItem::TreeOrder(_)
             | MountItem::TrackStates { .. }
             | MountItem::ProjectStates { .. }
@@ -1131,7 +987,6 @@ impl Scene {
             | MountItem::ComponentPropSlots { .. } => {}
             MountItem::GpuView { id, source } => self.gpu_view(item, *id, source.as_ref()),
             MountItem::ComponentProps { id, props } => self.component_props(item, *id, props),
-            // Native content a video cannot draw: counted, so the render can say so.
             MountItem::Component { id, name } => self.component(item, *id, name),
             MountItem::NativeProps { .. } => self.drop_item(item),
         }
@@ -1145,8 +1000,6 @@ impl Scene {
         }
     }
 
-    /// Applies `f` to the scroll record of `id` and feeds its offset to the animator; false when `id` is
-    /// not a scroll view.
     fn with_scroll(&mut self, id: u32, f: impl FnOnce(&mut ScrollRecord, Size<Points>)) -> bool {
         let Some(node) = self.nodes.get_mut(&id) else {
             return false;
@@ -1160,7 +1013,6 @@ impl Scene {
         true
     }
 
-    /// Applies `f` to the input record of `id`; false when `id` is not an input.
     fn with_input(&mut self, id: u32, f: impl FnOnce(&mut InputRecord)) -> bool {
         match self.nodes.get_mut(&id).and_then(|node| node.input.as_deref_mut()) {
             Some(input) => {
@@ -1171,8 +1023,6 @@ impl Scene {
         }
     }
 
-    /// Whether `id` is a screen, header item, input accessory or modal, or a child of a stack: the
-    /// navigation the platform animates itself, so the layout transitions leave it alone.
     fn is_navigated(&self, id: u32) -> bool {
         let Some(node) = self.nodes.get(&id) else {
             return false;
@@ -1183,12 +1033,10 @@ impl Scene {
         ) || node.parent.and_then(|parent| self.nodes.get(&parent)).is_some_and(|parent| parent.kind == ViewKind::Stack)
     }
 
-    /// True when `id` is in the tree: under a parent, or a root.
     fn attached(&self, id: u32) -> bool {
         self.nodes.get(&id).is_some_and(|node| node.parent.is_some()) || self.roots.contains(&id)
     }
 
-    /// Inserts `child` under `parent`; false when the ids are unknown or that would build a cycle.
     fn insert(&mut self, parent: u32, child: u32, before: Option<u32>) -> bool {
         if parent == child || !self.nodes.contains_key(&child) {
             return false;
@@ -1196,7 +1044,6 @@ impl Scene {
         if parent != ROOT_ID && !self.nodes.contains_key(&parent) {
             return false;
         }
-        // Inserting an ancestor under its descendant would make the tree cyclic.
         let mut cursor = Some(parent);
         while let Some(id) = cursor {
             if id == child {
@@ -1219,7 +1066,6 @@ impl Scene {
                 node.parent = Some(parent);
             }
         }
-        // Only the root of a new subtree appears: its children arrive under a parent created in the same batch.
         let appear = if self.created.contains(&parent) || self.is_navigated(child) {
             None
         } else {
@@ -1240,8 +1086,6 @@ impl Scene {
         true
     }
 
-    /// Counts screen `id` as showing a native header when it shows one with a title or with header items. A
-    /// video draws no native header, so the render names the ones it left out.
     fn note_header(&mut self, id: u32) {
         let Some(node) = self.nodes.get(&id) else {
             return;
@@ -1283,7 +1127,6 @@ impl Scene {
         }
     }
 
-    /// `Remove`: a view with a delete transition stays in the tree and animates out; any other leaves now.
     fn remove_node(&mut self, id: u32) {
         let Some(node) = self.nodes.get(&id) else {
             return;
@@ -1297,8 +1140,6 @@ impl Scene {
         }
     }
 
-    /// `Delete`: a view that is leaving keeps leaving under a private id, so its id is free; a view with a
-    /// delete transition starts to leave that way; any other is deleted with its subtree.
     fn delete_node(&mut self, id: u32) {
         let mut leaving = self.nodes.get(&id).is_some_and(|node| node.live.as_ref().is_some_and(Live::dying));
         if !leaving
@@ -1322,7 +1163,6 @@ impl Scene {
         }
     }
 
-    /// Re-keys the subtree of `id` where it stands, so it keeps painting until its root's animation ends.
     fn leave(&mut self, id: u32) {
         let parent = self.nodes.get(&id).and_then(|node| node.parent);
         let new = self.rekey(id, parent, false);
@@ -1342,12 +1182,9 @@ impl Scene {
         }
     }
 
-    /// Moves `id` and its subtree under fresh private ids, with their animated values. A descendant that
-    /// was only waiting to leave with its ancestor now does so with it.
     fn rekey(&mut self, id: u32, parent: Option<u32>, ancestor_leaves: bool) -> u32 {
         let new = self.next_private;
         self.next_private += 1;
-        // A leaving view is no longer reported: its private id means nothing to the engine.
         self.scroll_ids.remove(&id);
         let mut node = self.nodes.remove(&id).expect("the caller checked the node");
         if let Some(values) = self.animated.remove(&id) {
@@ -1375,7 +1212,6 @@ impl Scene {
         new
     }
 
-    /// The resolved slot values of canvas `id`: zero for a slot no binding has written yet.
     fn canvas_slots(&self, id: u32, count: usize) -> Vec<CanvasValue> {
         match self.canvas_values.get(&id) {
             Some(values) => values.clone(),
@@ -1391,7 +1227,6 @@ impl Scene {
         let Some(node) = self.nodes.get(&id) else {
             return;
         };
-        // Header items and input accessories are the platform's own views, not drawn here.
         if node.style.hidden || matches!(node.kind, ViewKind::HeaderItem | ViewKind::InputAccessory) {
             return;
         }
@@ -1402,7 +1237,6 @@ impl Scene {
         if !width.is_finite() || !height.is_finite() {
             return;
         }
-        // A GPU view draws under its children once it has pixels: the render fills the picture with its frame.
         let gpu = node
             .gpu
             .as_deref()
@@ -1444,7 +1278,6 @@ impl Scene {
         }
         let rect = Rect::new(0.0, 0.0, width, height);
         let radii = resolved_radii(&node.style, width, height, pr);
-        // A scroll view clips its content as overflow: hidden does.
         let clips = node.style.overflow_hidden || node.scroll.is_some();
 
         list.push(DisplayItem::Save);
@@ -1456,15 +1289,12 @@ impl Scene {
         } else {
             list.push(DisplayItem::Concat(local));
         }
-        // Set before the layers, so their composites are cut by it; a blur still runs on the clipped content.
         if let Some(clip) = effects.and_then(|e| e.clip_path.as_ref()) {
             list.push(DisplayItem::ClipPath { shape: inset_shape(clip, width, height, pr) });
         }
         let masks: Vec<Paint> = effects
             .map(|e| e.mask_images.iter().filter_map(|gradient| gradient_paint(gradient, rect, pr)).collect())
             .unwrap_or_default();
-        // The backdrop is what is behind the element, so it is drawn outside the opacity layer; the
-        // element's opacity and masks apply to it inside its own layer.
         let backdrop = effects.map_or_else(Vec::new, |e| layer_filters(&e.backdrop_filters, pr));
         if !backdrop.is_empty() {
             list.push(DisplayItem::Save);
@@ -1476,7 +1306,7 @@ impl Scene {
             list.push(DisplayItem::Restore);
             list.push(DisplayItem::Restore);
         }
-        // One layer carries the opacity, the blend mode and the mask, in CSS's order.
+        // why: CSS applies opacity, blend mode and mask as one layer, in this order.
         let blend = node.style.blend_mode;
         let group = blend != BlendMode::Normal || !masks.is_empty();
         let alpha_layer = group || opacity < 1.0;
@@ -1495,7 +1325,6 @@ impl Scene {
             .shader
             .as_deref()
             .and_then(|s| s.item(self.now, DSize::new(frame.size.width.0, frame.size.height.0), pr));
-        // A program that reads what is behind its box takes that picture before the box draws.
         if let Some(item) = shader.as_ref().filter(|item| {
             matches!(item.role, ShaderRole::Fill | ShaderRole::Effect | ShaderRole::Transition)
                 && item.shader.inputs().contains(ShaderInput::Backdrop)
@@ -1530,13 +1359,12 @@ impl Scene {
             }));
         }
         let outline = outline_item(&node.style, rect, radii, pr);
-        // With an outline or masks, the overflow clip closes before them, so they are not cut by it.
         let scoped = clips && (outline.is_some() || !masks.is_empty());
         if clips {
             if scoped {
                 list.push(DisplayItem::Save);
             }
-            // CSS clips the element's content, not its own background, border or shadow.
+            // why: CSS clips an element's content, not its own background, border or shadow.
             push_clip(list, rect, radii, node.style.continuous_corners);
         }
         if let Some(text) = &node.text {
@@ -1614,14 +1442,8 @@ impl Scene {
         list.push(DisplayItem::Restore);
     }
 
-    /// The children of `node`, placed at their frames less the scroll offset. A stack shows only its top screen, the
-    /// one that is not leaving. In a scroll view the sticky cells paint after the others, as Windows moves them
-    /// to the front, each shifted along the main axis; a mirrored list places each child at the mirror image
-    /// of its frame.
     fn paint_children(&self, node: &Node, frame: Bounds<Points>, list: &mut DisplayList) {
         if node.kind == ViewKind::Stack {
-            // The top screen is the last child that is no modal, header item or input accessory, and not leaving.
-            // The modals paint over it, in their order.
             let screen = |id: u32| {
                 !self.nodes.get(&id).is_some_and(|n| {
                     matches!(n.kind, ViewKind::Modal | ViewKind::HeaderItem | ViewKind::InputAccessory)
@@ -1647,8 +1469,6 @@ impl Scene {
         let pr = self.pixel_ratio;
         let viewport = frame.size;
         let reported = scroll.reported(viewport);
-        // Whole device pixels, so that the edges two cells share stay sharp while they scroll.
-        // The offset in whole device pixels: the translations use these, so the cells stay on pixel edges.
         let (dx, dy) = ((reported.x.0 * pr).round(), (reported.y.0 * pr).round());
         let (ox, oy) = (dx / pr, dy / pr);
         let main = if scroll.horizontal { ox } else { oy };
@@ -1658,9 +1478,7 @@ impl Scene {
         } else {
             list.push(DisplayItem::Translate { x: -dx, y: -dy });
         }
-        // A right-to-left horizontal list runs its sticky cells the other way.
         let flip = if scroll.mirrored { -1.0 } else { 1.0 };
-        // One pass without sticky cells; with them, the other children first, then the sticky cells.
         let passes = if scroll.sticky.is_empty() { 1 } else { 2 };
         for pass in 0..passes {
             for child in &node.children {
@@ -1698,7 +1516,6 @@ impl Scene {
         list.push(DisplayItem::Restore);
     }
 
-    /// Whether view `id` is leaving the tree (animating out).
     fn leaving(&self, id: u32) -> bool {
         self.nodes.get(&id).and_then(|node| node.live.as_ref()).is_some_and(Live::dying)
     }
@@ -1756,8 +1573,6 @@ impl Scene {
     }
 }
 
-/// The slot values a canvas's animated bindings wrote this frame, by slot index. A slot no binding
-/// wrote paints at zero, as the native backends paint it.
 fn canvas_slot_values(count: usize, written: &[(u16, AnimationValue)]) -> Vec<CanvasValue> {
     let mut values = vec![CanvasValue::Number(0.0); count];
     for &(slot, value) in written {
@@ -1771,7 +1586,6 @@ fn canvas_slot_values(count: usize, written: &[(u16, AnimationValue)]) -> Vec<Ca
     values
 }
 
-/// The style's borders with an animated color applied to every side, as the native backends do.
 fn effective_borders(style: &ViewStyle, anim: Option<&AnimValues>) -> Borders {
     let mut borders = style.borders;
     if let Some(color) = anim.and_then(|a| a.border_color) {
@@ -1780,7 +1594,6 @@ fn effective_borders(style: &ViewStyle, anim: Option<&AnimValues>) -> Borders {
     borders
 }
 
-/// What the display list cannot draw: the native materials, which exist only on their own platform.
 fn unsupported_style(style: &ViewStyle) -> bool {
     style.glass_effect != GlassEffect::None
         || style.glass_tint_color.is_some()
@@ -1799,7 +1612,6 @@ fn push_fill(list: &mut DisplayList, rect: Rect, radii: Radii, continuous: bool,
     }
 }
 
-/// The overflow clip of a box: its rectangle, its rounded rectangle, or Apple's continuous corners.
 fn push_clip(list: &mut DisplayList, rect: Rect, radii: Radii, continuous: bool) {
     if radii.is_zero() {
         list.push(DisplayItem::ClipRect(rect));
@@ -1810,8 +1622,6 @@ fn push_clip(list: &mut DisplayList, rect: Rect, radii: Radii, continuous: bool)
     }
 }
 
-/// Keeps what the layer holds only where the mask gradients are opaque. The gradients are drawn with
-/// source-over into one mask layer, so overlapping masks add up as CSS's `mask-composite: add` does.
 fn push_mask(list: &mut DisplayList, rect: Rect, masks: Vec<Paint>) {
     list.push(DisplayItem::SaveLayerBlend { alpha: 1.0, blend: LayerBlend::DestinationIn });
     for paint in masks {
@@ -1820,8 +1630,6 @@ fn push_mask(list: &mut DisplayList, rect: Rect, masks: Vec<Paint>) {
     list.push(DisplayItem::Restore);
 }
 
-/// A `clipPath: inset(...)` as a path of a `width` × `height` device-pixel box. The inset's offsets
-/// and radii are in points, so they are scaled to device pixels first.
 fn inset_shape(clip: &ClipInset, width: f32, height: f32, pr: f32) -> ClipShape {
     let mut scaled = *clip;
     for edge in
@@ -1842,7 +1650,6 @@ fn inset_shape(clip: &ClipInset, width: f32, height: f32, pr: f32) -> ClipShape 
     ClipShape { segments, even_odd: false, anti_alias: true }
 }
 
-/// The outline of a rounded box in device pixels: circular corners, or Apple's continuous ones.
 fn rounded_shape(rect: Rect, radii: Radii, continuous: bool) -> ClipShape {
     let bounds =
         Bounds::new(Point::new(Points(rect.x), Points(rect.y)), Size::new(Points(rect.width), Points(rect.height)));
@@ -1868,15 +1675,12 @@ fn clip_segment(segment: Segment) -> ClipSegment {
     }
 }
 
-/// The outline as a stroke. Its band starts `offset` beyond the border box and is `width` wide, so
-/// its corners grow by both; a square corner stays square.
 fn outline_item(style: &ViewStyle, rect: Rect, radii: Radii, pr: f32) -> Option<DisplayItem> {
     let outline = style.outline;
     if !outline.is_visible() {
         return None;
     }
     let width = outline.width.0 * pr;
-    // A stroke lies inside its rectangle, so the rectangle's edge is the band's outer edge.
     let reach = (outline.offset.0 + outline.width.0) * pr;
     let grow = |radius: f32| if radius > 0.0 { (radius + reach).max(0.0) } else { 0.0 };
     Some(DisplayItem::StrokeRRect {
@@ -1903,8 +1707,6 @@ fn values_are_default(values: &AnimValues) -> bool {
         && values.transform.iter().all(Option::is_none)
 }
 
-/// The node's local-to-parent matrix in device pixels: the frame origin, then the style's
-/// transform (animated values by index) and a `Live`'s extra, about `transformOrigin`.
 fn local_matrix(
     node: &Node,
     frame: Bounds<Points>,
@@ -1922,7 +1724,6 @@ fn local_matrix(
         matrix = extra_matrix(extra, frame.size.height.0).mul(&matrix);
     }
     let (offset, depth) = node.style.transform_origin.offset(frame.size);
-    // `offset` is from the box's center; the matrix works from the box's top left.
     let origin = (
         f64::from(offset.x.0 + frame.size.width.0 / 2.0),
         f64::from(offset.y.0 + frame.size.height.0 / 2.0),
@@ -1933,9 +1734,6 @@ fn local_matrix(
     let about = from_origin.mul(&matrix).mul(&to_origin);
 
     let mut out = Matrix::from_core(&about);
-    // Convert the surrounding point space to device pixels (S⁻¹ · M · S) and add the frame
-    // origin after the transform, both in device pixels. Depth and perspective scale with the
-    // ratio too, so a 200 px width becomes 200 px of depth.
     out.0[3] /= pr;
     out.0[7] /= pr;
     out.0[11] /= pr;
@@ -1945,8 +1743,6 @@ fn local_matrix(
     out
 }
 
-/// A `Live`'s extra transform (scale, then rotation, then vertical shift) for a view `height`
-/// points tall, in points; the scene scales it to device pixels with the rest of the matrix.
 fn extra_matrix(extra: Extra, height: f32) -> nsh_core::Matrix {
     let mut m = nsh_core::Matrix::IDENTITY;
     if extra.scale != 1.0 {
@@ -1970,9 +1766,6 @@ fn translation(x: f64, y: f64, z: f64) -> nsh_core::Matrix {
     nsh_core::Matrix(m)
 }
 
-/// True when the box's local transform turns its front face away from the viewer. The signed area of
-/// its projected corners is positive facing front and negative past 90 degrees; a flip such as
-/// `scaleX(-1)` turns it too, as CSS's normal does. An edge-on box (zero area) is still shown.
 fn faces_away(matrix: &Matrix, width: f32, height: f32) -> bool {
     let v = &matrix.0;
     let project = |x: f32, y: f32| {
@@ -1996,7 +1789,6 @@ fn resolved_radii(style: &ViewStyle, width: f32, height: f32, pr: f32) -> Radii 
     clamp_radii(r, width, height)
 }
 
-/// CSS's rule: when two radii on one side would overlap, scale every radius by the same factor.
 fn clamp_radii(r: [f32; 4], width: f32, height: f32) -> Radii {
     let mut factor = 1.0f32;
     let sides = [(r[0] + r[1], width), (r[1] + r[2], height), (r[2] + r[3], width), (r[3] + r[0], height)];
@@ -2008,8 +1800,6 @@ fn clamp_radii(r: [f32; 4], width: f32, height: f32) -> Radii {
     Radii { top_left: r[0] * factor, top_right: r[1] * factor, bottom_right: r[2] * factor, bottom_left: r[3] * factor }
 }
 
-/// The filters of an effects list in device pixels. Blurs next to each other are one blur of the
-/// root of the sum of their squares; a filter that changes nothing is left out.
 fn layer_filters(filters: &[Filter], pr: f32) -> Vec<LayerFilter> {
     let mut out = Vec::new();
     let mut blur_sq = 0.0f32;
@@ -2027,7 +1817,7 @@ fn layer_filters(filters: &[Filter], pr: f32) -> Vec<LayerFilter> {
                     out.push(LayerFilter::DropShadow {
                         offset_x: offset_x.0 * pr,
                         offset_y: offset_y.0 * pr,
-                        // CSS's blur radius is twice the standard deviation, as for box shadows.
+                        // why: CSS's blur radius is twice the standard deviation.
                         sigma: blur.0.max(0.0) * pr / 2.0,
                         color: Rgba::from_color(color),
                     });
@@ -2100,7 +1890,6 @@ fn gradient_paint(gradient: &Gradient, rect: Rect, pr: f32) -> Option<Paint> {
         return None;
     }
     let (width, height) = (rect.width, rect.height);
-    // The core's geometry helpers only need ratios here; device pixels work as well as points.
     let box_size = Size::new(Points(width), Points(height));
     match gradient.kind {
         GradientKind::Linear { .. } | GradientKind::LinearCorner { .. } => {
@@ -2121,7 +1910,7 @@ fn gradient_paint(gradient: &Gradient, rect: Rect, pr: f32) -> Option<Paint> {
         GradientKind::Radial { circle, size, x, y } => {
             let (cx, cy) = (x.0 * width, y.0 * height);
             let (radius_x, radius_y) = radial_radii(circle, size, cx, cy, width, height);
-            // nsh-core measures length stops along the ray to the right, like CSS.
+            // why: nsh-core measures length stops along the ray to the right, as CSS does.
             let line = radius_x.max(f32::EPSILON);
             let stops = resolve_stops(&gradient.stops, line, pr);
             let repeat = match repeat_span(gradient.repeating, &stops) {
@@ -2146,8 +1935,7 @@ fn gradient_paint(gradient: &Gradient, rect: Rect, pr: f32) -> Option<Paint> {
     }
 }
 
-/// The first and last stop offsets a repeating gradient repeats, or `None` when it does not repeat.
-/// A zero-length span is an `Err` with the average color of the stops: css-images-3 paints it as that solid color.
+// why: css-images-3 paints a zero-length gradient span as the average color of its stops.
 fn repeat_span(repeating: bool, stops: &[GradientStop]) -> Result<Option<(f32, f32)>, Rgba> {
     if !repeating {
         return Ok(None);
@@ -2159,8 +1947,6 @@ fn repeat_span(repeating: bool, stops: &[GradientStop]) -> Result<Option<(f32, f
     Ok(Some((first, last)))
 }
 
-/// The premultiplied average of the stops' colors, each stop weighted equally: with every stop at
-/// one position there is no distance to weight them by.
 fn average_color(stops: &[GradientStop]) -> Rgba {
     let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for stop in stops {
@@ -2199,8 +1985,6 @@ fn radial_radii(circle: bool, size: GradientSize, cx: f32, cy: f32, width: f32, 
     }
 }
 
-/// Positions a gradient's stops: fractions as they are, lengths against `line` device pixels, and
-/// missing positions spread evenly between their placed neighbors (CSS Images 3).
 fn resolve_stops(stops: &[ColorStop], line: f32, pr: f32) -> Vec<GradientStop> {
     let mut offsets: Vec<Option<f32>> = stops
         .iter()
@@ -2257,9 +2041,6 @@ fn resolve_stops(stops: &[ColorStop], line: f32, pr: f32) -> Vec<GradientStop> {
         .collect()
 }
 
-/// A text input's text, as the scene draws it: the text in the input's style, bullets when it is
-/// secure, or the placeholder in its color while the text is empty. The text goes into the content box
-/// (the whole view when none was mounted), clipped to it; a single line sits centred in it.
 fn input_text(
     input: &InputRecord,
     viewport: Size<Points>,
@@ -2268,7 +2049,6 @@ fn input_text(
 ) -> Option<(Rect, TextItem)> {
     let config = input.config.as_deref()?;
     let content = input.content.unwrap_or_else(|| Bounds::new(Point::new(Points(0.0), Points(0.0)), viewport));
-    // The animated text color, when a binding writes one, replaces the style's, as on Windows.
     let base = animated.unwrap_or(config.style.color);
     let (text, color) = if input.text.is_empty() {
         let tint = base.with_alpha(0.5);
@@ -2313,7 +2093,6 @@ fn input_text(
     Some((rect, item))
 }
 
-/// The node a native piece names, for the views a render leaves out.
 fn native_view(item: &MountItem) -> Option<u32> {
     match item {
         MountItem::Component { id, .. }
@@ -2375,8 +2154,6 @@ fn variant_name(item: &MountItem) -> &'static str {
     }
 }
 
-/// The item a backdrop takes: the program's box, without the picture it reads before the change (the list
-/// records that picture once, in the transition item).
 fn without_from(item: &ShaderItem) -> ShaderItem {
     ShaderItem { from: None, ..item.clone() }
 }
@@ -2641,7 +2418,6 @@ mod tests {
         let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
         scene.apply(&batch(vec![
             MountItem::Component { id: 2, name: "com.example.map".into() },
-            // Events change nothing in a video: they are applied as no-ops, not counted.
             MountItem::Events { id: 2, events: Default::default() },
         ]));
         assert_eq!(scene.stats().ignored_count("Component"), 1);
@@ -3109,7 +2885,6 @@ mod tests {
         };
         let effects = Arc::new(Effects { background_images: vec![gradient], ..Default::default() });
         let list = styled_list(ViewStyle { effects: Some(effects), ..Default::default() }, 1.0);
-        // Red and blue, equally weighted: css-images-3 paints the average, not the last stop.
         assert_eq!(fill_color(&list), Rgba::new(128, 0, 128, 255));
     }
 
@@ -3169,7 +2944,6 @@ mod tests {
             Some(
                 &[
                     LayerFilter::ColorMatrix(Filter::Invert(1.0).color_matrix().unwrap()),
-                    // CSS's blur radius is twice the standard deviation: 8 px at 2x is sigma 8.
                     LayerFilter::DropShadow { offset_x: 4.0, offset_y: 6.0, sigma: 8.0, color: Rgba::BLACK },
                     LayerFilter::Blur { sigma: 4.0 },
                 ][..]
@@ -3296,8 +3070,6 @@ mod tests {
         assert_eq!(*alpha, 0.5);
     }
 
-    /// A view with effects chosen by the bits of `bits` (bit 0 opacity, 1 blend, 2 filters, 3 backdrop,
-    /// 4 two masks, 5 clip path, 6 overflow, 7 outline, 8 radius, 9 box shadow), and a child.
     fn every_effect(bits: u32) -> DisplayList {
         let on = |bit: u32| bits & (1 << bit) != 0;
         let opaque_to_clear = Gradient {
@@ -3451,7 +3223,6 @@ mod tests {
         else {
             panic!("expected an outline stroke");
         };
-        // The band runs from 2 px to 6 px beyond the 40 × 20 box: the stroke's rectangle is its outer edge.
         assert_eq!(*rect, Rect::new(-6.0, -6.0, 52.0, 32.0));
         assert_eq!(*radii, Radii::uniform(16.0));
         assert_eq!(stroke.widths, [4.0; 4]);
@@ -3491,7 +3262,6 @@ mod tests {
         let fill_at = list.items().iter().position(|i| matches!(i, DisplayItem::FillRect { .. })).expect("fill");
         assert!(clip_at < fill_at);
         let DisplayItem::ClipPath { shape } = &list.items()[clip_at] else { unreachable!() };
-        // The inset starts 5 px down the 40 × 20 box.
         assert_eq!(shape.segments[0], ClipSegment::Move(DPoint::new(0.0, 5.0)));
         assert!(!shape.even_odd && shape.anti_alias);
     }
@@ -3569,7 +3339,6 @@ mod tests {
         };
         let m = matrix.0;
         assert!((m[14] - 100.0).abs() < 1e-4, "depth {:?}", m[14]);
-        // The top-right device-space corner (200, 0, 0) turns a quarter around the center.
         let x = 200.0 * m[0] + m[12];
         let z = 200.0 * m[2] + m[14];
         assert!((x - 100.0).abs() < 1e-4, "x {x}");
@@ -3724,7 +3493,6 @@ mod tests {
             MountItem::Create { id: 3, kind: ViewKind::View },
             MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
             MountItem::Insert { parent: 2, child: 3, before: None },
-            // An ancestor under its descendant would build a cycle.
             MountItem::Insert { parent: 3, child: 2, before: None },
             MountItem::Frame { id: 99, frame: frame(0.0, 0.0, 10.0, 10.0) },
             MountItem::ViewStyle { id: 99, style: Box::new(ViewStyle::default()) },
@@ -3735,7 +3503,6 @@ mod tests {
         assert_eq!(scene.stats().ignored_count("Frame"), 1);
         assert_eq!(scene.stats().ignored_count("ViewStyle"), 1);
 
-        // A second creation drops the old node and its children; the new one starts detached.
         scene.apply(&batch(vec![MountItem::Create { id: 2, kind: ViewKind::View }]));
         assert_eq!(scene.len(), 1);
         assert_eq!(scene.paint_order(), Vec::<u32>::new());
@@ -3906,14 +3673,12 @@ mod tests {
         scene.nodes[&id].frame.origin.x.0
     }
 
-    /// The offset a scroll view shows, in points.
     fn scroll_offset(scene: &Scene, id: u32) -> (f32, f32) {
         let node = &scene.nodes[&id];
         let offset = node.scroll.as_deref().expect("a scroll view").shown(node.frame.size);
         (offset.x.0, offset.y.0)
     }
 
-    /// The opacity of the one opacity layer a list holds, if any.
     fn alpha_layer(list: &DisplayList) -> Option<f32> {
         list.items().iter().find_map(|item| match item {
             DisplayItem::SaveLayerAlpha { alpha } => Some(*alpha),
@@ -3921,7 +3686,6 @@ mod tests {
         })
     }
 
-    /// The solid fills of a list, in paint order.
     fn solid_fills(list: &DisplayList) -> Vec<Rgba> {
         list.items()
             .iter()
@@ -3992,7 +3756,6 @@ mod tests {
         scene.tick(0.0);
         scene.tick(0.5);
         assert!((origin_x(&scene, 2) - 5.0).abs() < 1e-4, "the animation is running");
-        // A frame without a transition is the new frame at once, and it stops the move.
         scene.apply(&batch(vec![MountItem::Frame { id: 2, frame: frame(20.0, 0.0, 10.0, 10.0) }]));
         assert_eq!(origin_x(&scene, 2), 20.0, "it jumps");
         scene.tick(0.75);
@@ -4011,7 +3774,6 @@ mod tests {
         scene.tick(0.0);
         scene.tick(0.5);
         assert!((origin_x(&scene, 2) - 5.0).abs() < 1e-4, "the first batch's move runs");
-        // The next batch carries no transition: its frame applies at once, and the old move does not carry on.
         scene.apply(&batch(vec![MountItem::Frame { id: 2, frame: frame(20.0, 0.0, 10.0, 10.0) }]));
         assert_eq!(origin_x(&scene, 2), 20.0);
         scene.tick(1.0);
@@ -4048,7 +3810,6 @@ mod tests {
     fn a_moved_view_does_not_fade_in() {
         let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
         scene.apply(&batch(view_items(2, 0.0, 0.0, 10.0, 10.0, red())));
-        // A new view appears in the same batch that moves the old one under it.
         scene.apply(&batch(vec![
             layout_create(linear(1000.0)),
             MountItem::Create { id: 3, kind: ViewKind::View },
@@ -4087,7 +3848,6 @@ mod tests {
     fn an_id_is_reused_while_the_old_view_leaves() {
         let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
         scene.apply(&batch(view_items(2, 0.0, 0.0, 50.0, 50.0, red())));
-        // The core removes and deletes the view in one batch, and may reuse its id at once.
         scene.apply(&batch(vec![
             layout_delete(linear(1000.0)),
             MountItem::Remove { id: 2 },
@@ -4150,9 +3910,7 @@ mod tests {
         assert!(
             list.items().iter().any(|i| matches!(i, DisplayItem::ClipRect(r) if *r == Rect::new(0.0, 0.0, 50.0, 50.0)))
         );
-        // The child sits at (5, 10) in the content; scrolled down 30, it is drawn at y = -20.
         assert_eq!(drawn_at(&list, blue()), (5.0, -20.0));
-        // Scrolling past the end stops at the content less the viewport.
         scene.apply(&batch(vec![MountItem::ScrollBy { id: 2, dx: px(0.0), dy: px(500.0) }]));
         assert_eq!(scroll_offset(&scene, 2), (0.0, 150.0));
         assert_eq!(drawn_at(&scene.display_list(), blue()), (5.0, -140.0));
@@ -4197,7 +3955,6 @@ mod tests {
         scene.tick(0.0);
         assert_eq!(scroll_offset(&scene, 2), (0.0, 0.0));
         assert!(scene.is_animating());
-        // The core's ease out: 1 - (1 - t)^3, so half way in time is 87.5 of the 100 points.
         scene.tick(0.15);
         assert!((scroll_offset(&scene, 2).1 - 87.5).abs() < 1e-3, "at half time: {:?}", scroll_offset(&scene, 2));
         scene.tick(0.3);
@@ -4226,8 +3983,6 @@ mod tests {
             },
             MountItem::StickyCells { id: 2, cells: vec![cell] },
         ]));
-        // Offset, and the shift the cell gets on top of its scroll: none before it sticks, the offset past
-        // its start while it sticks, and the travel once it is pushed out.
         for (offset, shift) in [(0.0, None), (50.0, Some(50.0)), (350.0, Some(300.0))] {
             scene.apply(&batch(vec![MountItem::Command {
                 id: 2,
@@ -4340,7 +4095,6 @@ mod tests {
             fill(6, green),
         ]));
         assert_eq!(scene.paint_order(), vec![2, 3, 4, 5, 6]);
-        // Only the top screen of the stack shows; the header item is the platform's, and not drawn.
         assert_eq!(solid_fills(&scene.display_list()), vec![Rgba::new(0, 0, 255, 255), Rgba::new(0, 255, 0, 255)]);
     }
 
@@ -4369,8 +4123,6 @@ mod tests {
         assert_eq!(stats.ignored_count("Refreshing"), 0);
     }
 
-    /// Where the first solid fill of `color` is drawn: its rectangle's origin moved by every translation
-    /// the list applies around it.
     fn drawn_at(list: &DisplayList, color: Color) -> (f32, f32) {
         let want = Rgba::from_color(color);
         let mut stack = vec![(0.0f32, 0.0f32)];
@@ -4397,12 +4149,10 @@ mod tests {
         panic!("no fill of {color:?}")
     }
 
-    /// How many opacity layers a list holds.
     fn alpha_layers(list: &DisplayList) -> usize {
         list.items().iter().filter(|item| matches!(item, DisplayItem::SaveLayerAlpha { .. })).count()
     }
 
-    /// A scroll view of `size` points at the root, with content of `content` points.
     fn scroll_view_at(scene: &mut Scene, id: u32, size: (f32, f32), content: (f32, f32)) {
         scene.apply(&batch(vec![
             MountItem::Create { id, kind: ViewKind::Scroll },
@@ -4435,7 +4185,6 @@ mod tests {
         items.push(MountItem::StickyCells { id: 2, cells: vec![sticky_cell(3, 0.0, 300.0)] });
         items.push(scroll_to(2, 0.0, 50.0, false));
         scene.apply(&batch(items));
-        // Row 4 comes later but is not pinned: it paints first, and the pinned row 3 covers it.
         assert_eq!(solid_fills(&scene.display_list()), vec![Rgba::from_color(red()), Rgba::from_color(blue())]);
     }
 
@@ -4466,7 +4215,6 @@ mod tests {
         scene.tick(0.0);
         scene.apply(&batch(vec![MountItem::ScrollBy { id: 2, dx: px(0.0), dy: px(10.0) }]));
         scene.tick(0.15);
-        // The move now runs from 10 to 110: half way in time is 10 + 100 * 0.875.
         assert!((scroll_offset(&scene, 2).1 - 97.5).abs() < 1e-3, "{:?}", scroll_offset(&scene, 2));
         scene.tick(0.3);
         assert_eq!(scroll_offset(&scene, 2), (0.0, 110.0));
@@ -4605,10 +4353,8 @@ mod tests {
         ]);
         scene.apply(&batch(items));
         scene.tick(0.0);
-        // The cell sticks 50 + the value (0) from its start: it is drawn at the start of the viewport.
         assert_eq!(drawn_at(&scene.display_list(), blue()), (0.0, 0.0));
         scene.tick(0.5);
-        // The value is 15 now, so the cell sticks 15 further: drawn 15 down.
         assert_eq!(drawn_at(&scene.display_list(), blue()), (0.0, 15.0));
     }
 
@@ -4656,7 +4402,6 @@ mod tests {
                 style: Box::new(ViewStyle { background_color: blue(), ..Default::default() }),
             },
         ]));
-        // The top screen has no fill of its own: only its child is drawn, not the screen below.
         assert_eq!(solid_fills(&scene.display_list()), vec![Rgba::from_color(blue())]);
         assert_eq!(scene.stats().views_left_out("Navigation header"), 1);
     }
@@ -4793,9 +4538,7 @@ mod tests {
                 style: Box::new(ViewStyle { background_color: blue(), ..Default::default() }),
             },
         ]));
-        // The modal is not the top screen: the screen paints, and the modal over it.
         assert_eq!(solid_fills(&scene.display_list()), vec![Rgba::from_color(red()), Rgba::from_color(blue())]);
-        // A screen pushed after the modal is the top screen; the modal still paints over it.
         scene.apply(&batch(vec![
             MountItem::Create { id: 5, kind: ViewKind::Screen },
             MountItem::Insert { parent: 2, child: 5, before: None },
@@ -4819,10 +4562,8 @@ mod tests {
         scene.tick(0.0);
         scene.tick(0.5);
         assert!((origin_x(&scene, 2) - 5.0).abs() < 1e-4);
-        // Without a transition, the target does not jump the view: the move goes on to it.
         scene.apply(&batch(vec![MountItem::Frame { id: 2, frame: frame(10.0, 0.0, 10.0, 10.0) }]));
         assert_eq!(origin_x(&scene, 2), 5.0, "no jump");
-        // With a transition in the batch, the same target does not restart the move (a restart would be at 5 now).
         scene.apply(&batch(vec![
             layout_update(linear(1000.0)),
             MountItem::Frame { id: 2, frame: frame(10.0, 0.0, 10.0, 10.0) },
@@ -4839,7 +4580,6 @@ mod tests {
         items.push(MountItem::Insert { parent: 2, child: 3, before: None });
         items.push(scroll_to(2, 0.0, 10.4, false));
         scene.apply(&batch(items));
-        // 10.4 points are 15.6 device pixels: the list is moved by 16, a whole pixel.
         assert_eq!(drawn_at(&scene.display_list(), red()), (0.0, -16.0));
     }
 
@@ -4867,7 +4607,6 @@ mod tests {
         nsh_core::gpu::GpuSource::new(1_u8)
     }
 
-    /// A scene with one view, id 2, at 50 × 50 points.
     fn gpu_scene() -> Scene {
         let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
         scene.apply(&batch(vec![
@@ -5056,7 +4795,6 @@ mod tests {
             MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
             MountItem::Shader { id: 2, layer: Some(layer) },
         ]));
-        // The id of a node a leave animation re-keyed: the screen list still names it.
         scene.screens.push(99);
         scene.tick(0.0);
         let list = scene.display_list();

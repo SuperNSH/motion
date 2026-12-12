@@ -1,15 +1,3 @@
-//! Building a TSX entry for the driver: the embedded authoring module is
-//! written into a scratch app directory, aliased as `nsh-motion`, and the
-//! user's entry is imported through a wrapper there.
-//!
-//! The scratch app is what makes a bare `import … from "nsh-motion"` resolve:
-//! nsh resolves bare specifiers from the app's `nsh.json` (`resolve.alias`)
-//! and its `nsh.lock`, and the app is the nearest directory up from the
-//! bundled entry with an `nsh.json`. A wrapper entry in the scratch directory
-//! puts the app there. The user's `nsh.json` is merged in with its path values
-//! made absolute, its `locales/` copied and its `nsh.lock` copied with absolute
-//! package paths, so their capabilities, aliases, theme and packages apply.
-
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -20,7 +8,6 @@ use serde_json::{Map, Value, json};
 
 use crate::error::Error;
 
-/// The authoring module compiled into every bundle, by path in the scratch app.
 pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("index.tsx", include_str!("../../../tsx/index.tsx")),
     ("captions.tsx", include_str!("../../../tsx/captions.tsx")),
@@ -61,8 +48,6 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("narration.tsx", include_str!("../../../tsx/narration.tsx")),
 ];
 
-/// The player's modules, written beside the authoring module: a render imports them only through the
-/// `nsh-motion/player` alias, so a render that does not use the player carries none of their code.
 pub(crate) const PLAYER_FILES: &[(&str, &str)] = &[
     ("player.tsx", include_str!("../../../tsx/player.tsx")),
     ("playback.ts", include_str!("../../../tsx/playback.ts")),
@@ -72,28 +57,21 @@ const WEBGPU_SHIM: &[(&str, &str)] = &[("webgpu.tsx", include_str!("../../../tsx
 
 include!(concat!(env!("OUT_DIR"), "/webgpu_tsx.rs"));
 
-/// The default seed for `Math.random`; the one G1's probe used.
 pub const DEFAULT_SEED: u64 = 0x2545_f491;
 
-/// The host functions the authoring module posts; the driver grants this
-/// unless the app's `nsh.json` already grants a name or prefix.
 const HOST_GRANT: &str = "nsh-motion:*";
 
-/// The UI sets a composition may import besides nsh/base's: an app's own Rust crates (`nsh.json` `"rust"`), which
-/// the runner that `nsh-motion` builds for the app passes in. The default is nsh/base alone.
 #[derive(Clone)]
 pub struct Extensions {
     ui_sets: Vec<Registry>,
 }
 
 impl Extensions {
-    /// Adds a UI set, such as an app crate's `__nsh_native_module()`.
     pub fn with_ui_set(mut self, set: Registry) -> Self {
         self.ui_sets.push(set);
         self
     }
 
-    /// The UI sets, nsh/base's first. The bundle and its engine both use these.
     pub fn ui_sets(&self) -> &[Registry] {
         &self.ui_sets
     }
@@ -111,23 +89,13 @@ impl std::fmt::Debug for Extensions {
     }
 }
 
-/// How a bundle is built.
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
-    /// A development build: no minification of names, source positions kept.
     pub development: bool,
-    /// Minify the JS (release builds); the driver keeps development on for
-    /// readable errors, so this is off by default.
     pub minify: bool,
-    /// The seed of the `Math.random` prelude (0 is replaced by a non-zero one).
     pub seed: u64,
-    /// The UI sets the entry may import, beyond nsh/base's.
     pub extensions: Extensions,
-    /// The frame rate that replaces the composition's own (`--fps`), in frames per second. Every frame count and
-    /// time is then at this rate; `None` keeps the composition's.
     pub fps: Option<f64>,
-    /// Sets `globalThis.__nshMotionStudio = true` so mounted compositions, sequences and videos post studio
-    /// timeline and default-props metadata; off for renders.
     pub studio: bool,
 }
 
@@ -144,10 +112,6 @@ impl Default for CompileOptions {
     }
 }
 
-/// A compiled composition entry, ready to start engines from.
-///
-/// Holds the scratch app directory the build resolved through: it must live
-/// as long as the bundle is used, and `asset_root` points into the user's app.
 pub struct Bundle {
     pub(crate) engine: nsh_engine::Bundle,
     pub(crate) scratch: tempfile::TempDir,
@@ -155,7 +119,6 @@ pub struct Bundle {
     pub(crate) asset_root: PathBuf,
     pub(crate) seed: u64,
     pub(crate) code: String,
-    /// The UI sets the bundle was compiled with; the driver's engine serves the same ones.
     pub(crate) extensions: Extensions,
 }
 
@@ -166,39 +129,31 @@ impl std::fmt::Debug for Bundle {
 }
 
 impl Bundle {
-    /// The bundle the engine starts.
     pub fn engine(&self) -> &nsh_engine::Bundle {
         &self.engine
     }
 
-    /// The user's TSX entry, canonical.
     pub fn entry(&self) -> &Path {
         &self.entry
     }
 
-    /// The directory `asset:/…` URIs and imported assets are relative to: the
-    /// user's app directory.
     pub fn asset_root(&self) -> &Path {
         &self.asset_root
     }
 
-    /// The seed of the `Math.random` prelude.
     pub fn seed(&self) -> u64 {
         self.seed
     }
 
-    /// The scratch app directory the wrapper and the authoring module live in.
     pub fn scratch_dir(&self) -> &Path {
         self.scratch.path()
     }
 
-    /// The bundled JavaScript, before it is compiled to bytecode.
     pub fn code(&self) -> &str {
         &self.code
     }
 }
 
-/// Compiles `entry` with the default options.
 pub(crate) fn scratch_root() -> PathBuf {
     std::env::temp_dir()
 }
@@ -207,8 +162,6 @@ pub fn compile(entry: &Path) -> Result<Bundle, Error> {
     compile_with(entry, &CompileOptions::default())
 }
 
-/// Compiles `entry` (a TSX file, or an app directory whose `nsh.json` names
-/// one) into bytecode the driver can start.
 pub fn compile_with(entry: &Path, options: &CompileOptions) -> Result<Bundle, Error> {
     let entry = resolve_entry(entry)?;
     let app = nsh_bundler::app_dir::app_dir(entry.parent().unwrap_or(Path::new(".")));
@@ -223,8 +176,6 @@ pub fn compile_with(entry: &Path, options: &CompileOptions) -> Result<Bundle, Er
     link(wrapper, scratch, entry, options)
 }
 
-/// Compiles `entry` where it is, against its app's `nsh.json` as the user wrote it, with no wrapper: how
-/// `nsh run` builds a preview entry. Doc-hidden; the tests use it.
 #[doc(hidden)]
 pub fn compile_in_place(entry: &Path) -> Result<Bundle, Error> {
     let entry = resolve_entry(entry)?;
@@ -235,13 +186,10 @@ pub fn compile_in_place(entry: &Path) -> Result<Bundle, Error> {
     link(entry.clone(), scratch, entry, &CompileOptions::default())
 }
 
-/// Bundles `root` (the wrapper, or the entry itself) and makes the engine that runs it.
 fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &CompileOptions) -> Result<Bundle, Error> {
     if let Some(fps) = options.fps {
         checked_fps(fps)?;
     }
-    // The entry imports from these sets: nsh/base's and the app's, as nsh run serves them. The driver's engine
-    // serves the same ones.
     let ui_sets: Vec<SetDescription> =
         options.extensions.ui_sets().iter().flat_map(Registry::sets).map(SetDescription::from).collect();
     let bundled = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
@@ -250,7 +198,6 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
         split: false,
         ui_sets: ui_sets.clone(),
         development: options.development,
-        // Assets are named from the user's app, not the scratch directory.
         asset_root_from: Some(entry.clone()),
         ..Default::default()
     })
@@ -261,12 +208,9 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
         prelude.push_str("\nglobalThis.__nshMotionStudio = true;");
     }
     if let Some(fps) = options.fps {
-        // Read by host.ts before any composition registers: the composition's fps is this one everywhere.
         prelude.push_str(&format!("\nglobalThis.__nshMotionFps = {fps:?};"));
     }
     let code = format!("{prelude}\n{}", bundled.code);
-    // The map is for `bundled.code`; the bytecode starts after the prelude,
-    // so its lines move down by however many the prelude has.
     let source_map = bundled.source_map.as_deref().and_then(|map| shift_source_map(map, prelude.lines().count()));
     let bytecode = nsh_js::compile_bytecode_with(&code, false, &ui_sets).map_err(|e| Error::bundle(&entry, e))?;
     let capabilities = bundled.capabilities.as_ref().map(|c| c.to_json().to_string());
@@ -284,7 +228,6 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
     Ok(Bundle { engine, scratch, entry, asset_root, seed: options.seed, code, extensions: options.extensions.clone() })
 }
 
-/// A frame rate that `--fps` may give: finite and positive, with the error a composition's own fps gets.
 fn checked_fps(fps: f64) -> Result<f64, Error> {
     if !fps.is_finite() || fps <= 0.0 {
         return Err(Error::composition(format!("a <Composition> needs a positive `fps`, got {fps}")));
@@ -292,7 +235,6 @@ fn checked_fps(fps: f64) -> Result<f64, Error> {
     Ok(fps)
 }
 
-/// An app directory's entry from its `nsh.json`, else `App.tsx`.
 pub(crate) fn resolve_entry(entry: &Path) -> Result<PathBuf, Error> {
     let entry = if entry.is_dir() {
         nsh_bundler::app_dir::config_entry(entry)
@@ -304,8 +246,6 @@ pub(crate) fn resolve_entry(entry: &Path) -> Result<PathBuf, Error> {
     canonical(&entry).map_err(|e| Error::io(format!("finding {}", entry.display()), e))
 }
 
-/// The user's `nsh.json` with the authoring module aliased and its host
-/// functions granted; empty when the app has none.
 pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Value>, Error> {
     let path = app.join("nsh.json");
     let mut config = match nsh_bundler::app_dir::read(&path) {
@@ -318,8 +258,7 @@ pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Valu
         Err(e) => return Err(Error::io(format!("reading {}", path.display()), e)),
     };
 
-    // The merged config is written to the scratch app, where `nsh-bundler`
-    // resolves its relative paths: point them at the user's app first.
+    // why: nsh-bundler resolves relative paths from the directory of the nsh.json it reads, which is the scratch app.
     absolutize_paths(&mut config, app);
 
     let resolve = config.entry("resolve").or_insert_with(|| json!({}));
@@ -331,15 +270,12 @@ pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Valu
     if !alias.is_object() {
         *alias = json!({});
     }
-    // The scratch app's own copies: a render never reads the user's preview modules.
     let alias = alias.as_object_mut().expect("an object");
     alias.insert("nsh-motion".to_owned(), json!("./nsh-motion/index.tsx"));
     alias.insert("nsh-motion/player".to_owned(), json!("./nsh-motion/player.tsx"));
     alias.insert("nsh-webgpu".to_owned(), json!("./nsh-motion/webgpu.tsx"));
 
-    // NSH never grants host calls without a declaration, so the build declares
-    // the app's capabilities (or the unrestricted defaults) plus the driver's
-    // namespace; a declared app keeps every restriction it had.
+    // why: NSH grants no host call without a declaration, so the build declares the app's capabilities plus the driver's namespace.
     let mut capabilities = match config.get("capabilities") {
         None => nsh_core::access::Capabilities::all(),
         Some(value) => {
@@ -355,8 +291,6 @@ pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Valu
     Ok(config)
 }
 
-/// Writes the scratch app: its config, the authoring module, the wrapper and
-/// a copy of the user's lock.
 fn write_scratch(scratch: &Path, app: &Path, config: &Map<String, Value>, entry: &Path) -> Result<(), Error> {
     write_config(scratch, config, entry)?;
     write_modules(&scratch.join("nsh-motion"), TSX_FILES)?;
@@ -369,7 +303,6 @@ fn write_scratch(scratch: &Path, app: &Path, config: &Map<String, Value>, entry:
     copy_lock(app, scratch, entry)
 }
 
-/// Writes `config` as the directory's nsh.json.
 pub(crate) fn write_config(dir: &Path, config: &Map<String, Value>, entry: &Path) -> Result<(), Error> {
     std::fs::create_dir_all(dir).map_err(|e| Error::io("creating the build directory", e))?;
     let text = serde_json::to_string_pretty(&Value::Object(config.clone()))
@@ -377,7 +310,6 @@ pub(crate) fn write_config(dir: &Path, config: &Map<String, Value>, entry: &Path
     std::fs::write(dir.join("nsh.json"), text).map_err(|e| Error::io("writing the build's nsh.json", e))
 }
 
-/// Writes `files` into `dir`, by name, creating it when missing.
 pub(crate) fn write_modules(dir: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
     std::fs::create_dir_all(dir).map_err(|e| Error::io("creating the build directory", e))?;
     for (name, source) in files {
@@ -390,8 +322,6 @@ pub(crate) fn write_modules(dir: &Path, files: &[(&str, &str)]) -> Result<(), Er
     Ok(())
 }
 
-/// Makes the config's path values absolute: the scratch app's `nsh.json` is
-/// not where the user's aliases and theme files are.
 fn absolutize_paths(config: &mut Map<String, Value>, app: &Path) {
     if let Some(alias) = config
         .get_mut("resolve")
@@ -399,8 +329,7 @@ fn absolutize_paths(config: &mut Map<String, Value>, app: &Path) {
         .and_then(|resolve| resolve.get_mut("alias"))
         .and_then(Value::as_object_mut)
     {
-        // Only `./` and `../` are paths to `nsh-bundler`; a bare specifier
-        // may name a module or an `nsh.lock` package.
+        // why: nsh-bundler treats only ./ and ../ as paths; a bare specifier may name a module or an nsh.lock package.
         for to in alias.values_mut() {
             if let Value::String(path) = to
                 && (path.starts_with("./") || path.starts_with("../"))
@@ -416,8 +345,7 @@ fn absolutize_paths(config: &mut Map<String, Value>, app: &Path) {
     }
 }
 
-/// Copies the app's `locales/` into the scratch app: `nsh-bundler` reads
-/// translations from the config's directory.
+// why: nsh-bundler reads translations from the directory of its nsh.json.
 pub(crate) fn copy_locales(app: &Path, scratch: &Path) -> Result<(), Error> {
     let from = app.join("locales");
     if !from.is_dir() {
@@ -440,8 +368,6 @@ fn copy_dir(from: &Path, to: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Copies the app's `nsh.lock` with the packages' relative paths made
-/// absolute, so their TSX still resolves from the scratch app.
 pub(crate) fn copy_lock(app: &Path, scratch: &Path, entry: &Path) -> Result<(), Error> {
     let path = app.join("nsh.lock");
     let text = match std::fs::read_to_string(&path) {
@@ -464,16 +390,12 @@ pub(crate) fn copy_lock(app: &Path, scratch: &Path, entry: &Path) -> Result<(), 
     std::fs::write(scratch.join("nsh.lock"), text).map_err(|e| Error::io("writing the build's nsh.lock", e))
 }
 
-/// `to` relative to directory `from`, as a path; `None` when the two have no common root.
 pub(crate) fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
     let from = canonical(from).ok()?;
     let to = canonical(to).ok()?;
     relative_specifier(&from.to_string_lossy(), &to.to_string_lossy()).map(PathBuf::from)
 }
 
-/// The import specifier of path `to` from directory `from`, read from the text of both paths so the Windows
-/// forms (`C:\…`, and the verbatim `\\?\C:\…`) give the same result on every OS. `None` when the two are
-/// on different drives or shares.
 pub(crate) fn relative_specifier(from: &str, to: &str) -> Option<String> {
     let (from_root, from_parts) = split_path(from);
     let (to_root, to_parts) = split_path(to);
@@ -489,8 +411,6 @@ pub(crate) fn relative_specifier(from: &str, to: &str) -> Option<String> {
     Some(out)
 }
 
-/// A path text's root (a drive such as `C:`, a UNC `//server/share`, or nothing) and its other components.
-/// Both separators count, and the verbatim prefix is not a component.
 fn split_path(path: &str) -> (String, Vec<String>) {
     let text = verbatim_text(path).unwrap_or_else(|| path.to_owned()).replace('\\', "/");
     let (root, rest) = if let Some(unc) = text.strip_prefix("//") {
@@ -507,13 +427,10 @@ fn split_path(path: &str) -> (String, Vec<String>) {
     (root, parts)
 }
 
-/// `std::fs::canonicalize` without the `\\?\` prefix Windows adds: a path written into a specifier or a
-/// command line must not carry it.
 pub(crate) fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(path).map(strip_verbatim)
 }
 
-/// The path without the `\\?\` prefix (`\\?\UNC\` becomes `\\`), which `canonicalize` adds on Windows.
 pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     match path.to_str().and_then(verbatim_text) {
         Some(text) => PathBuf::from(text),
@@ -528,14 +445,11 @@ pub(crate) fn verbatim_text(text: &str) -> Option<String> {
     }
 }
 
-/// `entry` as a string literal that an import in `dir` can name: relative when the two share a root.
 pub(crate) fn import_literal(dir: &Path, entry: &Path) -> String {
     let specifier = relative_path(dir, entry).unwrap_or_else(|| entry.to_path_buf());
     serde_json::to_string(&specifier.to_string_lossy().replace('\\', "/")).expect("a string is JSON")
 }
 
-/// Shifts a source map's mappings down by `lines`: the prelude's lines are
-/// prepended to the code the map describes.
 fn shift_source_map(map: &str, lines: usize) -> Option<String> {
     let mut value: Value = serde_json::from_str(map).ok()?;
     let mappings = value.get("mappings").and_then(Value::as_str)?.to_owned();
@@ -543,8 +457,7 @@ fn shift_source_map(map: &str, lines: usize) -> Option<String> {
     serde_json::to_string(&value).ok()
 }
 
-/// The `Math.random` replacement prepended to the bundle: xorshift32, two
-/// 32-bit draws per double. QuickJS seeds it from the wall clock otherwise.
+// why: QuickJS seeds Math.random from the wall clock, which would make frames differ between runs.
 fn prelude(seed: u64) -> String {
     let seed = if seed == 0 { 0x9e37_79b9 } else { seed };
     format!(
