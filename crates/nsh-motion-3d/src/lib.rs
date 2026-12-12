@@ -2,6 +2,8 @@ mod error;
 mod extrude;
 mod geometry;
 mod gltf_model;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 mod json;
 mod raster;
 mod render;

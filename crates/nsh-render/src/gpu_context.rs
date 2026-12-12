@@ -88,6 +88,11 @@ impl SharedGpuContext {
         QueueGuard { lock: Some(lock) }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn queue_family(&self) -> Option<u32> {
+        self.native.as_ref().map(|native| native.family)
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn metal_device(&self) -> Option<&objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>> {
         self.native.as_ref().map(|native| &*native.device)

@@ -11,7 +11,7 @@ use crate::scene::{Camera, Light, LightKind, Material, Object, Scene, check_tran
 use crate::shade::Lighting;
 use crate::shadow::ShadowMap;
 
-const MAX_SIDE: u32 = 8192;
+pub(crate) const MAX_SIDE: u32 = 8192;
 
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -71,7 +71,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     Ok(compose(&tiles, (width, height)))
 }
 
-fn camera_up(camera: &Camera) -> Vec3 {
+pub(crate) fn camera_up(camera: &Camera) -> Vec3 {
     let forward = (camera.target - camera.position).normalize_or_zero();
     let up = camera.up.normalize_or_zero();
     if forward.cross(up).length_squared() > 1e-12 {
@@ -152,11 +152,11 @@ fn ingest(object: &Object, eye: Vec3, materials: &mut Vec<Material>, triangles: 
 
 const MITRE_MIN_COS: f32 = 0.2;
 
-fn line_vertex(position: Vec3, eye: Vec3, uv: Vec2) -> WVertex {
+pub(crate) fn line_vertex(position: Vec3, eye: Vec3, uv: Vec2) -> WVertex {
     WVertex { world: position, normal: (eye - position).normalize_or(Vec3::Z), uv, color: Vec4::ONE }
 }
 
-fn polyline_sides(points: &[Vec3], eye: Vec3, half_width: f32) -> Vec<Vec3> {
+pub(crate) fn polyline_sides(points: &[Vec3], eye: Vec3, half_width: f32) -> Vec<Vec3> {
     let last = points.len() - 1;
     let direction = |from: Vec3, to: Vec3| Some((to - from).normalize_or_zero()).filter(|step| *step != Vec3::ZERO);
     (0..points.len())
@@ -177,7 +177,7 @@ fn polyline_sides(points: &[Vec3], eye: Vec3, half_width: f32) -> Vec<Vec3> {
         .collect()
 }
 
-fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+pub(crate) fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     (b - a).cross(c - a).normalize_or(Vec3::Y)
 }
 

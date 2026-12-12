@@ -2949,6 +2949,8 @@ dependencies = [
  "nsh-motion-3d",
  "nsh-render",
  "nsh-scene",
+ "nsh-skia-safe",
+ "objc2-io-surface",
  "png",
  "ratex-font",
  "ratex-layout",
@@ -2963,6 +2965,7 @@ dependencies = [
  "toml 0.8.23",
  "two-face",
  "ureq",
+ "wgpu 30.0.2",
  "zstd",
 ]
 
@@ -2971,13 +2974,17 @@ name = "nsh-motion-3d"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "blake3",
  "glam",
  "gltf",
  "image",
  "image-webp",
+ "nsh-motion-3d",
  "png",
+ "pollster",
  "serde_json",
  "skrifa",
+ "wgpu 30.0.2",
 ]
 
 [[package]]

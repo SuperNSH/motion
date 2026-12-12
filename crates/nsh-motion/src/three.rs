@@ -1,10 +1,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
-    Arc, Mutex, PoisonError,
+    Arc, Mutex, OnceLock, PoisonError, Weak,
     atomic::{AtomicUsize, Ordering},
 };
 
-use nsh_motion_3d::{Assets, ModelPart, Texture};
+use nsh_motion_3d::{Assets, ModelPart, Scene, Texture, gpu::GpuRenderer};
+use nsh_render::{SharedGpuContext, TextureSource};
 use nsh_scene::{
     DisplayItem, DisplayList,
     display::{ImageItem, PixelBytes, Pixels, Size},
@@ -13,16 +14,62 @@ use nsh_scene::{
 use crate::{Error, assets::AssetResolver, render::resolve_media};
 
 pub(crate) const CARRIER: &str = "asset:/.nsh-motion-3d/";
+pub(crate) const RESOLVED: &str = "nsh-motion-3d:";
 
 const MAX_DESCRIPTIONS: usize = 128;
 const MAX_DESCRIPTION_BYTES: usize = 64 << 20;
 const MAX_SCENE_BYTES: usize = 8 << 20;
 const MAX_RENDERED: usize = 8;
 
+static GPU_PICTURES: Mutex<Vec<(Weak<Pixels>, Arc<GpuPicture>)>> = Mutex::new(Vec::new());
+
+struct GpuPicture {
+    scene: Arc<Scene>,
+    width: u32,
+    height: u32,
+    texture: OnceLock<Result<wgpu::Texture, String>>,
+}
+
+pub(crate) struct ThreeTextures;
+
+impl TextureSource for ThreeTextures {
+    fn texture(&self, pixels: &Arc<Pixels>, shared: &SharedGpuContext) -> Option<Result<wgpu::Texture, String>> {
+        let picture = GPU_PICTURES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
+            .map(|(_, picture)| picture.clone())?;
+        Some(picture.texture.get_or_init(|| render_on_gpu(&picture, shared)).clone())
+    }
+}
+
+fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu::Texture, String> {
+    static RENDERER: OnceLock<Result<Arc<GpuRenderer>, String>> = OnceLock::new();
+    let renderer = RENDERER
+        .get_or_init(|| {
+            GpuRenderer::new(shared.device(), shared.queue()).map(Arc::new).map_err(|error| error.message().to_owned())
+        })
+        .clone()?;
+    let (image, commands) =
+        renderer.encode(&picture.scene, picture.width, picture.height).map_err(|error| error.message().to_owned())?;
+    let _queue = shared.lock_queue();
+    shared.queue().submit([commands]);
+    Ok(image.texture)
+}
+
+fn hold_for_gpu(pixels: &Arc<Pixels>, scene: Arc<Scene>) {
+    let mut pictures = GPU_PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    pictures.retain(|(held, _)| held.strong_count() > 0);
+    let picture = GpuPicture { scene, width: pixels.width, height: pixels.height, texture: OnceLock::new() };
+    pictures.push((Arc::downgrade(pixels), Arc::new(picture)));
+}
+
 pub(crate) struct ThreeScenes {
     assets: Arc<AssetResolver>,
     state: Mutex<State>,
     rendering: Arc<AtomicUsize>,
+    cpu_renders: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -37,7 +84,7 @@ struct State {
 
 impl ThreeScenes {
     pub(crate) fn new(assets: Arc<AssetResolver>) -> Self {
-        Self { assets, state: Mutex::new(State::default()), rendering: Arc::default() }
+        Self { assets, state: Mutex::new(State::default()), rendering: Arc::default(), cpu_renders: Arc::default() }
     }
 
     pub(crate) fn store(&self, scene: &str) -> Result<String, Error> {
@@ -95,7 +142,7 @@ impl ThreeScenes {
         let (width, height) = parse_size(size)?;
         let (width, height) = (device_pixels(width, pixel_ratio), device_pixels(height, pixel_ratio));
         let pixels = self.picture(hash, width, height)?;
-        image.key = Arc::from(format!("nsh-motion-3d:{hash}@{width}x{height}"));
+        image.key = Arc::from(format!("{RESOLVED}{hash}@{width}x{height}"));
         image.natural_size = Some(Size::new(width as f32, height as f32));
         image.pixels = Some(pixels);
         Ok(())
@@ -119,10 +166,14 @@ impl ThreeScenes {
             .cloned()
             .ok_or_else(|| Error::invalid("a 3D picture names a scene that was not stored"))?;
         let mut loader = Loader { assets: &self.assets, models: &mut state.models, textures: &mut state.textures };
-        let scene =
-            nsh_motion_3d::parse_scene(&description, &mut loader).map_err(|error| Error::invalid(error.message()))?;
-        let rendering = self.rendering.clone();
+        let scene = Arc::new(
+            nsh_motion_3d::parse_scene(&description, &mut loader).map_err(|error| Error::invalid(error.message()))?,
+        );
+        let (rendering, cpu_renders) = (self.rendering.clone(), self.cpu_renders.clone());
+        let on_cpu = scene.clone();
         let rgba = PixelBytes::lazy(move || {
+            let scene = on_cpu;
+            cpu_renders.fetch_add(1, Ordering::Relaxed);
             let busy = rendering.fetch_add(1, Ordering::Relaxed) + 1;
             let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
             let image = nsh_motion_3d::render(&scene, width, height, (cores / busy).max(1));
@@ -130,6 +181,7 @@ impl ThreeScenes {
             image.map(|image| image.rgba).map_err(|error| error.message().to_owned())
         });
         let pixels = Arc::new(Pixels { width, height, rgba, premultiplied: false });
+        hold_for_gpu(&pixels, scene);
         state.rendered.push_back((key, pixels.clone()));
         while state.rendered.len() > MAX_RENDERED {
             state.rendered.pop_front();
@@ -224,6 +276,8 @@ mod tests {
         DisplayItem, DisplayList,
         display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba, Size},
     };
+
+    use std::sync::atomic::Ordering;
 
     use super::{CARRIER, MAX_DESCRIPTION_BYTES, MAX_DESCRIPTIONS, MAX_SCENE_BYTES, ThreeScenes};
     use crate::assets::AssetResolver;
@@ -335,6 +389,38 @@ mod tests {
         assert_eq!((pixels.width, pixels.height), (128, 96));
     }
 
+    const PBR_SCENE: &str = r#"{"camera":{"position":[0.4,1.2,4.6],"target":[0,-0.1,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100},"environment":"studio","shadows":true,"antialias":2,"background":[0.05,0.06,0.1,1],"lights":[{"type":"directional","color":[1,1,1],"intensity":2.2,"position":[2,4,3],"target":[0,0,0]},{"type":"spot","cone":28,"color":[0.6,0.8,1],"intensity":6,"position":[0,3,1],"target":[0,0,0]}],"objects":[{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[0.6],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,-0.8,0,0,1],"material":{"color":[0.95,0.3,0.2],"roughness":0.35}},{"kind":"mesh","component":"Mesh","geometry":"torus","args":[0.5,0.18],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0.9,0.05,-0.2,1],"material":{"color":[0.95,0.8,0.4],"metalness":1,"roughness":0.25}},{"kind":"mesh","component":"Mesh","geometry":"box","args":[5,0.1,5],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,-0.65,0,1],"material":{"color":[0.8,0.8,0.82],"roughness":0.8}},{"kind":"text","component":"Text3D","text":"3D","size":0.6,"depth":0.15,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,-0.4,0.7,-0.6,1],"material":{"color":[0.2,0.9,0.5]}}]}"#;
+
+    #[test]
+    fn a_gpu_painter_draws_a_3d_scene_from_its_gpu_texture_without_the_cpu_rasterizer() {
+        use nsh_render::Painter;
+
+        let mut gpu = match Painter::with_gpu() {
+            Ok(painter) => painter,
+            Err(error) => {
+                if cfg!(target_os = "macos") {
+                    panic!("a Mac has a Metal device: {error}");
+                }
+                return;
+            }
+        };
+        gpu.set_texture_source(Arc::new(super::ThreeTextures));
+        let (_dir, scenes) = scenes();
+        let hash = stored(&scenes, PBR_SCENE);
+        let mut list = DisplayList::new(Size::new(64.0, 48.0), 2.0, Rgba::BLACK);
+        list.push(carrier(&hash, 64, 48, true));
+        scenes.resolve(&mut list).expect("the scene resolves");
+        let (mut on_gpu, mut on_cpu) = (vec![0u8; 64 * 48 * 4], vec![0u8; 64 * 48 * 4]);
+        gpu.paint(&list, &mut on_gpu).expect("a GPU paint");
+        assert_eq!(scenes.cpu_renders.load(Ordering::Relaxed), 0, "the GPU painter draws the scene's GPU texture");
+        Painter::new().paint(&list, &mut on_cpu).expect("a CPU paint");
+        assert_eq!(scenes.cpu_renders.load(Ordering::Relaxed), 1, "the CPU painter rasterizes the scene once");
+        let squared: f64 =
+            on_gpu.iter().zip(&on_cpu).map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2)).sum::<f64>();
+        let db = 10.0 * (255.0f64 * 255.0 / (squared / on_gpu.len() as f64).max(1e-12)).log10();
+        assert!(db >= 35.0, "the GPU picture matches the CPU picture: {db:.2} dB");
+    }
+
     #[test]
     fn a_picture_of_an_unstored_scene_is_an_error() {
         let (_dir, scenes) = scenes();
@@ -345,14 +431,19 @@ mod tests {
     fn loader_decodes_png_jpeg_and_webp_textures() {
         use std::collections::HashMap;
 
-        use nsh_media::{Frame, FrameSize, encode_jpeg, encode_png, encode_webp};
+        use nsh_media::{Frame, FrameSize, encode_jpeg, encode_png};
         use nsh_motion_3d::Assets as _;
+        use skia_safe::{AlphaType, ColorType, Data, ImageInfo, images, webp_encoder};
 
         let (dir, _scenes) = scenes();
         let frame = Frame::filled(FrameSize::new(2, 2), [0, 220, 40, 255]);
         std::fs::write(dir.path().join("tex.png"), encode_png(&frame).expect("png")).unwrap();
         std::fs::write(dir.path().join("tex.jpg"), encode_jpeg(&frame, 90).expect("jpeg")).unwrap();
-        std::fs::write(dir.path().join("tex.webp"), encode_webp(&frame, 90).expect("webp")).unwrap();
+        let info = ImageInfo::new((2, 2), ColorType::RGBA8888, AlphaType::Unpremul, None);
+        let image = images::raster_from_data(&info, Data::new_copy(frame.data()), 8).expect("an image");
+        let options = webp_encoder::Options { compression: webp_encoder::Compression::Lossless, ..Default::default() };
+        let webp = webp_encoder::encode_image(None, &image, &options).expect("webp");
+        std::fs::write(dir.path().join("tex.webp"), webp.as_bytes()).unwrap();
 
         let assets = AssetResolver::new(dir.path(), &[]).expect("resolver");
         let mut models = HashMap::new();
