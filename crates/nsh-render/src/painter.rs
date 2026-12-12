@@ -46,6 +46,7 @@ const PARAGRAPH_CACHE_LIMIT: usize = 1024;
 const FONT_CACHE_BYTES: usize = 64 << 20;
 const RESOURCE_CACHE_BYTES: usize = 256 << 20;
 const MIN_PREFIX_LEN: usize = 4;
+const FROM_PICTURES: usize = 4;
 static CACHE_LIMITS: Once = Once::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +65,14 @@ struct PrefixSnapshot {
     items: Vec<DisplayItem>,
     image: Image,
     skipped: usize,
+}
+
+struct FromPicture {
+    list: Arc<DisplayList>,
+    size: (u32, u32),
+    offset_bits: u32,
+    clear: scene::Rgba,
+    frame: RenderedFrame,
 }
 
 struct PrevDisplayList {
@@ -104,6 +113,7 @@ pub struct Painter {
     lane: Option<GpuLane>,
     texture_source: Option<Arc<dyn TextureSource>>,
     resident: HashMap<usize, wgpu::Texture>,
+    from_pictures: Vec<FromPicture>,
 }
 
 impl Default for Painter {
@@ -139,6 +149,7 @@ impl Painter {
             lane: None,
             texture_source: None,
             resident: HashMap::new(),
+            from_pictures: Vec::new(),
         }
     }
 
@@ -157,6 +168,7 @@ impl Painter {
     fn invalidate_prefix_cache(&mut self) {
         self.prefix_cache = None;
         self.prev_list = None;
+        self.from_pictures.clear();
     }
 
     pub fn set_font_registry(&mut self, registry: Arc<FontRegistry>) {
@@ -712,9 +724,9 @@ impl Painter {
             return self.draw_items(canvas, content);
         }
         let offset = item.overflow * item.scale;
-        let picture = self.picture(content, width, height, offset, item.clear)?;
+        let picture = self.picture(content, width, height, offset, item.clear, false)?;
         let from = match &item.from {
-            Some(list) => Some(self.picture(list.items(), width, height, offset, item.clear)?),
+            Some(list) => Some(self.transition_from(list, width, height, offset, item.clear)?),
             None => None,
         };
         let frame = self.frame_of(item, Some(&picture), from.as_ref(), backdrop.as_ref())?;
@@ -748,6 +760,34 @@ impl Painter {
         Ok(frame)
     }
 
+    // why: a transition's from list is recorded once when it starts, so its picture holds for every frame it runs.
+    fn transition_from(
+        &mut self,
+        list: &Arc<DisplayList>,
+        width: u32,
+        height: u32,
+        offset: f32,
+        clear: scene::Rgba,
+    ) -> Result<RenderedFrame, RenderError> {
+        let size = (width, height);
+        let held = self.from_pictures.iter().find(|held| {
+            held.size == size
+                && held.offset_bits == offset.to_bits()
+                && held.clear == clear
+                && (Arc::ptr_eq(&held.list, list) || display_list_eq(&held.list, list))
+        });
+        if let Some(held) = held {
+            return Ok(held.frame.clone());
+        }
+        let frame = self.picture(list.items(), width, height, offset, clear, true)?;
+        if self.from_pictures.len() >= FROM_PICTURES {
+            self.from_pictures.remove(0);
+        }
+        let offset_bits = offset.to_bits();
+        self.from_pictures.push(FromPicture { list: Arc::clone(list), size, offset_bits, clear, frame: frame.clone() });
+        Ok(frame)
+    }
+
     fn picture(
         &mut self,
         items: &[DisplayItem],
@@ -755,10 +795,12 @@ impl Painter {
         height: u32,
         offset: f32,
         clear: scene::Rgba,
+        kept: bool,
     ) -> Result<RenderedFrame, RenderError> {
         let (w, h) = (width as i32, height as i32);
         let resident = self.lane.as_mut().map(|lane| {
-            let texture = lane.shared_texture((width, height));
+            // why: a pooled texture is drawn over by the next frame, so a picture kept across frames needs its own.
+            let texture = if kept { lane.new_texture((width, height)) } else { lane.shared_texture((width, height)) };
             lane.texture_surface(&texture).map(|surface| (texture, surface))
         });
         let (mut surface, texture) = match resident {
@@ -2680,5 +2722,24 @@ mod tests {
         lane.release_held();
         assert_eq!(lane.shared_texture((8, 8)), first);
         assert_ne!(lane.shared_texture((8, 8)), first, "a texture in use this frame is not handed out twice");
+    }
+    #[test]
+    fn a_transition_paints_its_from_picture_once_for_all_its_frames() {
+        let shaders = Gpu::lazy();
+        if !shaders.available() {
+            return;
+        }
+        let mut cpu = Painter::new();
+        cpu.set_gpu(Arc::clone(&shaders));
+        let mut out = vec![0u8; 160 * 120 * 4];
+        cpu.paint(&shader_scene(0), &mut out).expect("a CPU paint");
+        let first = cpu.shader_readbacks;
+        cpu.paint(&shader_scene(1), &mut out).expect("a CPU paint");
+        assert_eq!(cpu.shader_readbacks - first, first - 1, "the second frame reuses the from picture");
+        let mut fresh = Painter::new();
+        fresh.set_gpu(shaders);
+        let mut expected = vec![0u8; 160 * 120 * 4];
+        fresh.paint(&shader_scene(1), &mut expected).expect("a fresh CPU paint");
+        assert_eq!(out, expected);
     }
 }
