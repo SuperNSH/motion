@@ -1691,9 +1691,12 @@ fn paint_list(
             Ok(Frame::pooled(size, FrameLayout::Rgba, buffer, &output.pool)?)
         }
         layout => {
+            let mut buffer = output.pool.take(size.pixel_count() * 3 / 2);
+            if painter.paint_yuv(list, layout == FrameLayout::Yuv420p, &mut buffer)? {
+                return Ok(Frame::pooled(size, layout, buffer, &output.pool)?);
+            }
             scratch.resize(size.rgba_len(), 0);
             painter.paint_premultiplied(list, scratch)?;
-            let mut buffer = output.pool.take(size.pixel_count() * 3 / 2);
             let convert =
                 if layout == FrameLayout::Nv12 { nv12_from_premultiplied } else { yuv420p_from_premultiplied };
             convert(scratch.as_slice(), width as usize, height as usize, &mut buffer)?;
@@ -4019,7 +4022,8 @@ mod plane_tests {
         let address = buffer.as_ptr();
         cache.remember([9; 32], Frame::pooled(size, FrameLayout::Rgba, buffer, &pool).unwrap());
         assert!(cache.frames.is_empty());
-        assert_eq!(pool.take(size.rgba_len()).as_ptr(), address, "the painted buffer is free again");
+        let again = pool.take(size.rgba_len());
+        assert_eq!(again.as_ptr(), address, "the painted buffer is free again");
     }
 
     #[test]

@@ -37,6 +37,7 @@ use crate::{
     gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame, picture_size},
     gpu_context::SharedGpuContext,
     gpu_lane::GpuLane,
+    gpu_yuv,
     hash::Fnv,
     images::{Asset, ImageStore, Key},
     text::{ParagraphSpec, SkiaTextLayout, align_fraction, paragraph_from_spec},
@@ -363,6 +364,35 @@ impl Painter {
             return Err(RenderError::Readback { width: width as u32, height: height as u32 });
         }
         Ok(())
+    }
+
+    pub fn paint_yuv(&mut self, list: &DisplayList, planar: bool, out: &mut [u8]) -> Result<bool, RenderError> {
+        let width = list.size().width.round().max(1.0) as u32;
+        let height = list.size().height.round().max(1.0) as u32;
+        let Some(lane) = self.lane.as_mut().filter(|_| gpu_yuv::fits(width, height)) else {
+            return Ok(false);
+        };
+        let failed = RenderError::Readback { width, height };
+        if out.len() as u64 != u64::from(width) * u64::from(height) * 3 / 2 {
+            return Err(failed);
+        }
+        let shared = lane.shared();
+        let _queue = shared.lock_queue();
+        let texture = lane.shared_texture((width, height));
+        let target = lane.texture_surface(&texture).ok_or(RenderError::Surface { width, height })?;
+        let converted = self.draw_list_on(list, true, Some(target)).and_then(|mut surface| {
+            let lane = self.lane_mut();
+            if !lane.hand_back(&mut surface) {
+                return Err(RenderError::Readback { width, height });
+            }
+            drop(surface);
+            lane.read_yuv(&texture, planar, out).map_err(|message| RenderError::GpuRenderer { message })
+        });
+        self.end_lane_frame();
+        if converted.is_err() {
+            self.invalidate_prefix_cache();
+        }
+        converted.map(|()| true)
     }
 
     fn lane_mut(&mut self) -> &mut GpuLane {
@@ -2525,6 +2555,36 @@ mod tests {
         gpu.paint_blended(&[(list, 4)], 4, &mut blended).expect("a GPU blend");
         let worst = painted.iter().zip(&blended).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
         assert!(worst <= 1, "the blend differs by up to {worst}");
+    }
+
+    #[test]
+    fn gpu_yuv_frames_match_the_cpu_conversion_of_the_premultiplied_paint_byte_for_byte() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let (width, height) = (160usize, 120usize);
+        for seed in 1..4 {
+            let list = filtered_scene(seed);
+            let mut premultiplied = vec![0u8; width * height * 4];
+            gpu.paint_premultiplied(&list, &mut premultiplied).expect("a premultiplied GPU paint");
+            for planar in [false, true] {
+                let mut expected = vec![0u8; width * height * 3 / 2];
+                let convert =
+                    if planar { nsh_media::yuv420p_from_premultiplied } else { nsh_media::nv12_from_premultiplied };
+                convert(&premultiplied, width, height, &mut expected).expect("a CPU conversion");
+                let mut on_gpu = vec![0u8; expected.len()];
+                assert!(gpu.paint_yuv(&list, planar, &mut on_gpu).expect("a GPU YUV paint"), "160x120 fits");
+                let off = expected.iter().zip(&on_gpu).filter(|(a, b)| a != b).count();
+                assert_eq!(off, 0, "seed {seed}, planar {planar}: {off} bytes differ");
+            }
+        }
+        let mut odd = vec![0u8; 162 * 120 * 3 / 2];
+        let mut list = DisplayList::new(scene::Size::new(162.0, 120.0), 1.0, Rgba::BLACK);
+        list.push(DisplayItem::FillRect {
+            rect: SceneRect::new(0.0, 0.0, 10.0, 10.0),
+            paint: Fill::solid(Rgba::WHITE),
+        });
+        assert!(!gpu.paint_yuv(&list, true, &mut odd).expect("a refusal"), "a width off the 8 pixel blocks falls back");
     }
 
     #[test]

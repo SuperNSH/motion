@@ -6,7 +6,12 @@ use skia_safe::{
     gpu::{self, BackendTexture, Budgeted, DirectContext, FlushInfo, Mipmapped, SurfaceOrigin},
 };
 
-use crate::{RenderError, gpu::SHARED_TEXTURE_USAGES, gpu_context::SharedGpuContext};
+use crate::{
+    RenderError,
+    gpu::SHARED_TEXTURE_USAGES,
+    gpu_context::SharedGpuContext,
+    gpu_yuv::{self, YuvBuffers},
+};
 
 const RESOURCE_CACHE_BYTES: usize = 512 << 20;
 const POOLED_TEXTURES: usize = 16;
@@ -21,6 +26,7 @@ pub(crate) struct GpuLane {
     borrowed: Vec<Borrowed>,
     pool: Vec<wgpu::Texture>,
     pooled: Vec<wgpu::Texture>,
+    yuv: Option<YuvBuffers>,
 }
 
 // why: one BackendTexture per image keeps Skia's layout tracking in one MutableTextureState and restores it once.
@@ -53,6 +59,7 @@ impl GpuLane {
             borrowed: Vec::new(),
             pool: Vec::new(),
             pooled: Vec::new(),
+            yuv: None,
         })
     }
 
@@ -182,6 +189,10 @@ impl GpuLane {
         )?;
         self.held.push(texture.clone());
         Some(surface)
+    }
+
+    pub(crate) fn read_yuv(&mut self, texture: &wgpu::Texture, planar: bool, out: &mut [u8]) -> Result<(), String> {
+        gpu_yuv::convert(self.shared, &mut self.yuv, texture, planar, out)
     }
 
     pub(crate) fn hand_back(&mut self, surface: &mut Surface) -> bool {
