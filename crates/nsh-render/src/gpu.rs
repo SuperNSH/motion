@@ -1,7 +1,3 @@
-//! The GPU that runs shader programs: the process's shared device ([`SharedGpuContext`]), drawing each program
-//! into an offscreen frame that is read back as premultiplied RGBA. Painters share it; a lock is never
-//! held while a frame is waited for, except the queue lock a Vulkan device needs around its submits.
-
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -16,21 +12,15 @@ use nsh_scene::display::ShaderItem;
 
 use crate::gpu_context::SharedGpuContext;
 
-/// The longest side of a shader frame in pixels; a larger frame renders at a lower scale (the engine's
-/// `MAX_SIDE`).
+// why: nsh-engine renders a larger shader frame at a lower scale past this side; painted frames match it.
 pub const MAX_SIDE: u32 = 4096;
 
-/// The message a shader frame fails with when this machine has no GPU adapter.
 pub const NO_ADAPTER: &str = "this composition uses a shader, and no GPU adapter was found";
 
-/// A picture as premultiplied RGBA8, rows `width * 4` bytes apart.
 #[derive(Clone, Debug)]
 pub struct Picture {
-    /// Width in pixels.
     pub width: u32,
-    /// Height in pixels.
     pub height: u32,
-    /// `width * height * 4` bytes.
     pub pixels: Vec<u8>,
 }
 
@@ -45,42 +35,31 @@ pub enum RenderedFrame {
     GpuTexture { texture: wgpu::Texture, width: u32, height: u32, premultiplied: bool },
 }
 
-/// A process's GPU for shader programs. Every `Gpu` shares one device, which opens with the first frame drawn and
-/// stays open; `Gpu::lazy` costs nothing until then.
 pub struct Gpu {
     pipelines: Mutex<HashMap<u64, Arc<wgpu::RenderPipeline>>>,
 }
 
-/// What is needed to draw any program once the device is open.
 struct Device {
     shared: &'static SharedGpuContext,
     device: wgpu::Device,
     queue: wgpu::Queue,
-    /// One layout per [`layout_index`].
     layouts: [wgpu::BindGroupLayout; 4],
     pipeline_layouts: [wgpu::PipelineLayout; 4],
     sampler: wgpu::Sampler,
-    /// A transparent picture for an input a frame has none of.
     empty: wgpu::TextureView,
-    /// Serializes compiles: a program is compiled once, and the cache is checked again under this lock.
     compile: Mutex<()>,
-    /// The first error the device reported outside a call that waited for it.
     uncaptured: Arc<Mutex<Option<String>>>,
 }
 
 impl Gpu {
-    /// A GPU that opens its device on the first frame drawn.
     pub fn lazy() -> Arc<Gpu> {
         Arc::new(Gpu { pipelines: Mutex::new(HashMap::new()) })
     }
 
-    /// Whether this machine has a usable GPU (opens the device if it is not open yet).
     pub fn available(&self) -> bool {
         self.open().is_ok()
     }
 
-    /// Compiles `shader`'s pipeline without drawing, so that a program the device refuses is known before
-    /// its first frame.
     pub fn prepare(&self, shader: &Shader) -> Result<(), String> {
         let device = self.open()?;
         self.pipeline(device, shader).map(|_| ())
@@ -202,24 +181,21 @@ impl Gpu {
         Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
     }
 
-    /// The open device, opening it on the first call. Its failure is kept: the next call says the same.
     fn open(&self) -> Result<&Device, String> {
         static DEVICE: OnceLock<Result<Device, String>> = OnceLock::new();
         DEVICE.get_or_init(open_shader_device).as_ref().map_err(Clone::clone)
     }
 
-    /// The program's pipeline, compiled once per program.
     fn pipeline(&self, device: &Device, shader: &Shader) -> Result<Arc<wgpu::RenderPipeline>, String> {
         let key = shader.hash();
         if let Some(pipeline) = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return Ok(Arc::clone(pipeline));
         }
         let _compiling = device.compile.lock().unwrap_or_else(PoisonError::into_inner);
-        // Another thread may have compiled it while this one waited for the lock.
         if let Some(pipeline) = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return Ok(Arc::clone(pipeline));
         }
-        // Error scopes are per thread in wgpu 30, so this thread's scope sees only its own program's errors.
+        // why: wgpu 30 error scopes are per thread, so this scope sees only this program's errors.
         let scope = device.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nsh shader"),
@@ -259,8 +235,7 @@ impl Gpu {
     }
 }
 
-/// The backends a shader device is looked for on, in order. A software adapter is tried only from the last
-/// entry (see [`takes`]). Linux and Windows look at Vulkan first, which Ganesh draws on, then at GL and DX12.
+// why: Ganesh draws only on Vulkan or Metal, so Linux and Windows try Vulkan before GL and DX12.
 fn backend_order() -> Vec<wgpu::Backends> {
     if cfg!(target_os = "linux") {
         vec![wgpu::Backends::VULKAN, wgpu::Backends::GL, wgpu::Backends::PRIMARY]
@@ -271,22 +246,16 @@ fn backend_order() -> Vec<wgpu::Backends> {
     }
 }
 
-/// Whether an adapter found by an entry of [`backend_order`] is used: a software one only from the last entry,
-/// which offers every backend, so that a hardware adapter of another backend sorts ahead of it.
 fn takes(info: &wgpu::AdapterInfo, last_entry: bool) -> bool {
     last_entry || info.device_type != wgpu::DeviceType::Cpu
 }
 
-/// The limits a shader device asks for, from the adapter's: downlevel defaults (so that GL without compute
-/// opens it), 65,536 bindings (DX12 allocates a descriptor heap of its default size when the device opens),
-/// and the adapter's own resolution for every limit above them.
+// why: DX12 sizes its descriptor heap from max_non_sampler_bindings when the device opens; GL without compute needs the downlevel floor.
 pub fn shader_limits(adapter: wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits { max_non_sampler_bindings: 65_536, ..wgpu::Limits::downlevel_webgl2_defaults() }
         .using_resolution(adapter)
 }
 
-/// Opens the first device the backends offer, in [`backend_order`], for the adapter `request` asks it on: a
-/// device an adapter refuses passes to the next backend, as NSH's renderer does.
 pub(crate) fn open_device(
     no_adapter: &str,
     request: impl Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
@@ -383,7 +352,6 @@ impl Device {
     }
 }
 
-/// The shared device, with what shader programs draw with on it.
 fn open_shader_device() -> Result<Device, String> {
     let shared = SharedGpuContext::get()?;
     let (device, queue) = (shared.device().clone(), shared.queue().clone());
@@ -424,7 +392,6 @@ fn open_shader_device() -> Result<Device, String> {
             }),
         )
     };
-    // The layouts of [`layout_index`]: built-ins alone, with uniforms, with pictures, with both.
     let layouts = [
         vec![entry(0, uniform())],
         vec![entry(0, uniform()), entry(1, uniform())],
@@ -468,7 +435,6 @@ fn open_shader_device() -> Result<Device, String> {
     Ok(Device { shared, device, queue, layouts, pipeline_layouts, sampler, empty, compile: Mutex::new(()), uncaptured })
 }
 
-/// Uploads a premultiplied picture as a texture and returns a view of it (the view keeps the texture).
 fn upload(device: &Device, picture: &Picture) -> Result<wgpu::TextureView, String> {
     let limit = device.device.limits().max_texture_dimension_2d;
     if picture.width > limit || picture.height > limit {
@@ -500,13 +466,10 @@ fn upload(device: &Device, picture: &Picture) -> Result<wgpu::TextureView, Strin
     Ok(texture.create_view(&Default::default()))
 }
 
-/// Which bind group layout a program takes: uniforms (bit 0) and pictures (bit 1).
 fn layout_index(shader: &Shader) -> usize {
     usize::from(shader.uniform_size() > 0) + 2 * usize::from(!shader.inputs().is_empty())
 }
 
-/// The frame's size in pixels: the box and its overflow at the item's scale, times its render scale,
-/// lowered when a side would pass [`MAX_SIDE`].
 pub fn frame_size(item: &ShaderItem) -> (u32, u32) {
     let (w, h) = grown(item);
     let mut scale = item.scale.max(0.0) * item.render_scale;
@@ -514,18 +477,15 @@ pub fn frame_size(item: &ShaderItem) -> (u32, u32) {
     if side > MAX_SIDE as f32 {
         scale *= MAX_SIDE as f32 / side;
     }
-    // A box under half a pixel still gets a frame: a zero-size texture is refused.
+    // why: wgpu refuses a zero-size texture, so a box under half a pixel still gets one pixel.
     (pixels(w * scale).max(1), pixels(h * scale).max(1))
 }
 
-/// The size in pixels of a picture of the box and its overflow at the item's scale, for the painter's
-/// surfaces (not lowered: the program's input keeps the device's pixels).
 pub fn picture_size(item: &ShaderItem) -> (u32, u32) {
     let (w, h) = grown(item);
     (pixels(w * item.scale), pixels(h * item.scale))
 }
 
-/// The box and its overflow on each side, in points.
 fn grown(item: &ShaderItem) -> (f32, f32) {
     let grow = 2.0 * item.overflow;
     (item.size.width + grow, item.size.height + grow)
@@ -535,11 +495,10 @@ fn pixels(n: f32) -> u32 {
     n.round().max(0.0) as u32
 }
 
-/// The 32 bytes of the built-ins: `nsh.size`, `nsh.time`, `nsh.scale`, `nsh.progress` and `nsh.overflow`.
 fn builtins_bytes(item: &ShaderItem) -> [u8; 32] {
     let (frame_w, _) = frame_size(item);
     let (w, _) = grown(item);
-    // The engine's `nsh.scale`: the frame's pixels per point, after the render scale and the side limit.
+    // why: nsh-engine defines nsh.scale as the frame's pixels per point after the render scale and the side limit.
     let scale = frame_w as f32 / w.max(f32::MIN_POSITIVE);
     let words = builtins(
         Size { width: Points(item.size.width), height: Points(item.size.height) },
@@ -565,7 +524,6 @@ mod tests {
         let limits = shader_limits(adapter);
         assert_eq!(limits.max_non_sampler_bindings, 65_536);
         assert_eq!(limits.max_texture_dimension_2d, 16_384, "the adapter's resolution");
-        // The downlevel floor stays where the adapter offers less.
         let small = shader_limits(wgpu::Limits::downlevel_webgl2_defaults());
         assert_eq!(small.max_texture_dimension_2d, wgpu::Limits::downlevel_webgl2_defaults().max_texture_dimension_2d);
     }

@@ -79,7 +79,6 @@ enum FrameBacking {
     },
 }
 
-/// An 8-bit frame with straight (unpremultiplied) alpha in RGBA, or NV12.
 #[derive(Clone)]
 pub struct Frame {
     size: FrameSize,
@@ -88,7 +87,6 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Wraps an existing buffer. Its length must be exactly `width * height * 4`.
     pub fn new(size: FrameSize, data: Vec<u8>) -> Result<Self, MediaError> {
         Self::wrap(size, FrameLayout::Rgba, data, None)
     }
@@ -101,7 +99,6 @@ impl Frame {
         Self::wrap(size, layout, data, Some(pool.clone()))
     }
 
-    /// A frame filled with one straight RGBA pixel value.
     pub fn filled(size: FrameSize, rgba: [u8; 4]) -> Self {
         let mut data = vec![0; size.rgba_len()];
         for pixel in data.as_chunks_mut::<4>().0 {

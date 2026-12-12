@@ -1,10 +1,3 @@
-//! The Skia painter: a display list in, straight RGBA out.
-//!
-//! One [`Painter`] belongs to one thread. It owns its raster surface, FontCollection, paragraph
-//! cache, decoded images and blurred shadow masks, so two painters paint bit-identical frames
-//! regardless of what else runs. Display list coordinates are already device pixels; text is the
-//! only thing measured in points, drawn through its item's `scale` (the pixel ratio).
-
 use std::{
     borrow::Cow,
     collections::BTreeMap,
@@ -87,7 +80,6 @@ pub trait TextureSource: Send + Sync {
     fn texture(&self, pixels: &Arc<Pixels>, shared: &SharedGpuContext) -> Option<Result<wgpu::Texture, String>>;
 }
 
-/// Paints display lists with Skia's CPU raster backend.
 pub struct Painter {
     plus_darker: Blender,
     fonts: FontSet,
@@ -120,7 +112,6 @@ impl Default for Painter {
 }
 
 impl Painter {
-    /// A painter over the bundled Inter faces, with no registered fonts.
     pub fn new() -> Self {
         raise_cache_limits();
         Self {
@@ -171,8 +162,6 @@ impl Painter {
         self.prev_list = None;
     }
 
-    /// The registry the text draws from: the engine's, so painted text uses the fonts it was laid out with.
-    /// A list paints with the first `list.fonts()` of it. Changing it forgets the paragraphs.
     pub fn set_font_registry(&mut self, registry: Arc<FontRegistry>) {
         self.fonts = FontSet::new(registry.system_fonts());
         self.registry = registry;
@@ -180,9 +169,6 @@ impl Painter {
         self.invalidate_prefix_cache();
     }
 
-    /// The directory `asset:/…` keys and relative image paths resolve against. Call it before
-    /// [`preload`](Self::preload); `None` (the default) reads relative keys from the working
-    /// directory. Changing it forgets remembered image failures.
     pub fn set_asset_root(&mut self, root: Option<PathBuf>) {
         if self.asset_root != root {
             self.failed_images.clear();
@@ -191,22 +177,17 @@ impl Painter {
         self.asset_root = root;
     }
 
-    /// Files that `asset:/…` keys name directly, by their path among the app's assets (`@package/file`); a key
-    /// not in the map resolves under the asset root. Changing them forgets remembered image failures.
     pub fn set_asset_files(&mut self, files: Arc<BTreeMap<String, PathBuf>>) {
         self.failed_images.clear();
         self.asset_files = files;
         self.invalidate_prefix_cache();
     }
 
-    /// The GPU shader programs draw on. Without one, a list with a shader fails to paint.
     pub fn set_gpu(&mut self, gpu: Arc<Gpu>) {
         self.gpu = Some(gpu);
         self.invalidate_prefix_cache();
     }
 
-    /// Shares `store`'s decoded images, SVGs and shadow masks: a key is decoded once for every painter holding the store.
-    /// Painters sharing a store must resolve each key to the same bytes, as one job's painters do.
     pub fn set_image_store(&mut self, store: ImageStore) {
         self.store = store;
         self.invalidate_prefix_cache();
@@ -222,19 +203,13 @@ impl Painter {
         if self.bounded_layers { bounds::layer(canvas, filters, content) } else { None }
     }
 
-    /// How many items this painter had to skip: undecodable images and degenerate gradients with no
-    /// stops (a transparent fill is a no-op, not a skip).
     pub fn skipped(&self) -> usize {
         self.skipped
     }
 
-    /// Decodes and caches every image the list draws, before the first frame. The driver calls
-    /// this as part of its ready gate: an empty result means painting has all its resources.
     pub fn preload(&mut self, list: &DisplayList) -> Vec<RenderError> {
         let mut errors = Vec::new();
-        // Visits the images of transition pictures too (see `DisplayList::visit`).
         list.visit(&mut |item| {
-            // Pixel images have no file behind their key: their pixels are drawn as they are.
             if let DisplayItem::Image(image) = item
                 && image.pixels.is_none()
                 && let Err(error) = self.image_asset(&image.key, image.data.as_deref())
@@ -252,10 +227,6 @@ impl Painter {
         errors
     }
 
-    /// Paints `list` into `out` as straight (unpremultiplied) RGBA8, `width * height * 4` bytes.
-    ///
-    /// The list's save/restore pairs must balance: the surface is reused between frames, so an
-    /// unbalanced list leaks canvas state into the next one.
     pub fn paint(&mut self, list: &DisplayList, out: &mut [u8]) -> Result<(), RenderError> {
         self.paint_as(list, out, AlphaType::Unpremul)
     }
@@ -501,7 +472,6 @@ impl Painter {
             self.draw_items(surface.canvas(), &items[paint_from..])
         })();
         if let Err(error) = drawn {
-            // The surface is dropped with the error: its saves and clips are not the next list's.
             self.backdrops.clear();
             self.prev_list = None;
             return Err(error);
@@ -665,7 +635,6 @@ impl Painter {
         Ok(())
     }
 
-    /// Draws a fill's program over its box, clipped to the box's rounded corners. A collapsed box draws nothing.
     fn draw_shader_fill(
         &mut self,
         canvas: &Canvas,
@@ -689,8 +658,6 @@ impl Painter {
         drawn
     }
 
-    /// Takes the backdrop picture a program reads from the stack its `ShaderBackdrop` pushed. Every fill and
-    /// layer takes its own, collapsed or not, so the stack stays in step with the list.
     fn take_backdrop(&mut self, item: &scene::ShaderItem) -> Option<RenderedFrame> {
         match item.shader.inputs().contains(ShaderInput::Backdrop) {
             true => self.backdrops.pop(),
@@ -698,7 +665,6 @@ impl Painter {
         }
     }
 
-    /// Takes the backdrop of `item`'s box now, before the box draws.
     fn push_backdrop(&mut self, canvas: &Canvas, item: &scene::ShaderItem) -> Result<(), RenderError> {
         let (width, height) = picture_size(item);
         let picture = self.snapshot(canvas, item, width, height)?;
@@ -706,8 +672,6 @@ impl Painter {
         Ok(())
     }
 
-    /// Draws the items up to a shader layer's `RestoreLayer` into a picture, and the shader's frame over
-    /// them in place of them. A collapsed layer draws its items as they are.
     fn draw_shader_layer(
         &mut self,
         canvas: &Canvas,
@@ -729,8 +693,6 @@ impl Painter {
         self.draw_frame(canvas, frame, item)
     }
 
-    /// The frame of `item`'s program with the pictures it reads: `content` is its children (an effect's,
-    /// a transition's `sample_to`), `from` the transition's picture before, `backdrop` what is behind it.
     fn frame_of(
         &mut self,
         item: &scene::ShaderItem,
@@ -758,8 +720,6 @@ impl Painter {
         Ok(frame)
     }
 
-    /// Paints `items` into a picture of `width` × `height` pixels that starts as `clear`, their origin `offset`
-    /// pixels in.
     fn picture(
         &mut self,
         items: &[DisplayItem],
@@ -800,9 +760,6 @@ impl Painter {
         Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
     }
 
-    /// What the canvas holds where a picture of `item`'s box and overflow goes, read before the box draws.
-    /// Only the surface's own pixels: what an enclosing layer still holds is not in them. A transformed
-    /// canvas reads the axis-aligned rectangle its box's corner maps to.
     fn snapshot(
         &mut self,
         canvas: &Canvas,
@@ -919,12 +876,10 @@ impl Painter {
         let paragraph = self.paragraph(&spec, wrap, override_color);
         canvas.save();
         if opacity < 1.0 {
-            // No bounds: the ink (and a text shadow) can overflow the item's layout box.
             canvas.save_layer_alpha_f(None, opacity);
         }
         canvas.translate((item.origin.x, item.origin.y));
         canvas.scale((scale, scale));
-        // Only input text centres vertically, and an input holds no attachments, so no attachment needs this shift.
         if item.center_y {
             let free = (item.size.height / scale - paragraph.height()).max(0.0);
             canvas.translate((0.0, free / 2.0));
@@ -1000,7 +955,6 @@ impl Painter {
         };
         let natural = item.natural_size.unwrap_or(scene::Size::new(image.width() as f32, image.height() as f32));
         let target = fitted(item, natural);
-        // A pixel image drawn smaller than it is gets mipmaps, so that a fine pattern averages instead of aliasing.
         let minified = target.width < image.width() as f32 || target.height < image.height() as f32;
         let (image, mipmap) = match (&item.pixels, &mut self.lane) {
             _ if resident.is_some() => (image, if minified { MipmapMode::Linear } else { MipmapMode::None }),
@@ -1039,8 +993,6 @@ impl Painter {
         canvas.restore();
     }
 
-    /// Draws an SVG image as vectors at the size its box gives it, under the clip, opacity, tint and
-    /// blur a raster image gets. Its natural size is the image's, else its points at the pixel ratio.
     fn draw_svg(&mut self, canvas: &Canvas, item: &ImageItem, svg: &SvgImage) {
         let natural =
             item.natural_size.unwrap_or(scene::Size::new(svg.width * self.pixel_ratio, svg.height * self.pixel_ratio));
@@ -1080,14 +1032,10 @@ impl Painter {
         canvas.restore();
     }
 
-    /// Counts an item the painter could not draw.
     pub(crate) fn skip(&mut self) {
         self.skipped += 1;
     }
 
-    /// Resolves an image key to the file it names: `asset:/…` under the asset root, `file:` URIs,
-    /// absolute paths, and relative paths under the asset root (or the working directory). Other
-    /// schemes are refused.
     fn image_path(&self, key: &str) -> Result<PathBuf, String> {
         let path = Path::new(key);
         if path.is_absolute() {
@@ -1132,8 +1080,6 @@ impl Painter {
         })
     }
 
-    /// The decoded image or parsed SVG under `key`, from the store. A key that failed is remembered by this
-    /// painter and not decoded again.
     pub(crate) fn image_asset(&mut self, key: &Arc<str>, data: Option<&[u8]>) -> Result<Asset, RenderError> {
         if let Some(message) = self.failed_images.get(key.as_ref()) {
             return Err(RenderError::image_decode(key, message.clone()));
@@ -1286,8 +1232,6 @@ fn load_pixels(list: &DisplayList, resident: impl Fn(&Arc<Pixels>) -> bool) -> R
     failure.map_or(Ok(()), Err)
 }
 
-/// An image over `pixels`, copied into Skia. A frame's pixels are new every frame, so the copy is not cached;
-/// `None` when the byte count does not match the size.
 fn pixel_image(pixels: &Pixels) -> Option<Image> {
     let row_bytes = pixels.width as usize * 4;
     let bytes = pixels.rgba.load().ok()?;
@@ -1296,11 +1240,10 @@ fn pixel_image(pixels: &Pixels) -> Option<Image> {
     }
     let alpha = if pixels.premultiplied { AlphaType::Premul } else { AlphaType::Unpremul };
     let info = ImageInfo::new((pixels.width as i32, pixels.height as i32), ColorType::RGBA8888, alpha, None);
-    // Skia keeps the owner for as long as the data lives: the bytes are shared, not copied.
+    // why: Skia keeps the data owner alive as long as the data, so the bytes are shared, not copied.
     images::raster_from_data(&info, Data::new_with_owner(SharedBytes(Arc::clone(bytes))), row_bytes)
 }
 
-/// The bytes of a pixel image, as Skia's data owner.
 struct SharedBytes(Arc<Vec<u8>>);
 
 impl AsRef<[u8]> for SharedBytes {
@@ -1309,7 +1252,6 @@ impl AsRef<[u8]> for SharedBytes {
     }
 }
 
-/// Where an image of `natural` size lands in its box: fitted by its resize mode, then positioned.
 fn fitted(item: &ImageItem, natural: scene::Size) -> SceneRect {
     let (natural_w, natural_h) = (natural.width.max(0.0001), natural.height.max(0.0001));
     let (width, height) = match item.fit {
@@ -1452,7 +1394,7 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
             let dx = gradient.end.x - gradient.start.x;
             let dy = gradient.end.y - gradient.start.y;
             if dx.hypot(dy) < 0.001 {
-                // CSS draws a zero-length linear gradient as its last stop.
+                // why: CSS draws a zero-length linear gradient as its last stop.
                 let color = last_stop(&gradient.stops)?;
                 paint.set_color(rgba_color(color));
                 return Some(paint);
@@ -1484,12 +1426,10 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
                 GradientColors::new(&colors, Some(&positions), tile_mode(gradient.repeat), None),
                 css_interpolation(),
             );
-            // The local matrix maps the shader's unit circle into canvas space.
             let matrix = SkMatrix::new_all(rx, 0.0, gradient.center.x, 0.0, ry, gradient.center.y, 0.0, 0.0, 1.0);
             let shader = match gradient.repeat {
                 Some((first, last)) => {
-                    // Concentric circles at the first and last stops. A circle's radius cannot be negative, so
-                    // the span moves up by whole periods: the pattern repeats, so the colors are the same.
+                    // why: Skia refuses a negative radius, so the span moves up by whole periods of the repeating pattern.
                     let period = last - first;
                     let shift = (-first / period).ceil().max(0.0) * period;
                     shaders::two_point_conical_gradient(
@@ -1509,9 +1449,9 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
                 GradientColors::new(&colors, Some(&positions), tile_mode(gradient.repeat), None),
                 css_interpolation(),
             );
-            // Sweep angles are degrees clockwise from 3 o'clock; CSS is radians from 12 o'clock.
+            // why: Skia sweep angles are degrees clockwise from 3 o'clock; CSS uses radians from 12 o'clock.
             let start = (gradient.start_angle - FRAC_PI_2).to_degrees();
-            // Skia's sweep clamps past its own angles, so `conic_rotation` turns a full sweep to `from`.
+            // why: Skia's sweep clamps past its own angles, so conic_rotation turns a full sweep to start at from.
             let (first, last) = gradient.repeat.unwrap_or((0.0, 1.0));
             let rotation = conic_rotation(gradient.center.x, gradient.center.y, start + first * 360.0);
             let sweep = (0.0, (last - first) * 360.0);
@@ -1522,21 +1462,18 @@ fn fill_paint(fill: &Fill) -> Option<SkPaint> {
     Some(paint)
 }
 
-/// The local matrix of a sweep gradient whose zero sits at `origin` degrees about (`cx`, `cy`). Skia's
-/// sweep clamps past its own angles, so the sweep always runs a full turn from zero and this turns it.
 pub(crate) fn conic_rotation(cx: f32, cy: f32, origin: f32) -> SkMatrix {
     let (s, c) = origin.to_radians().sin_cos();
     SkMatrix::new_all(c, -s, cx - c * cx + s * cy, s, c, cy - s * cx - c * cy, 0.0, 0.0, 1.0)
 }
 
 fn last_stop(stops: &[scene::GradientStop]) -> Option<scene::Rgba> {
-    // CSS paints a degenerate gradient as its last stop, transparent or not.
+    // why: CSS paints a degenerate gradient as its last stop, transparent or not.
     stops.last().map(|stop| stop.color)
 }
 
 pub(crate) fn gradient_colors(stops: &[scene::GradientStop], repeat: Option<(f32, f32)>) -> (Vec<Color4f>, Vec<f32>) {
     let placed: Vec<(f32, scene::Rgba)> = match repeat {
-        // The span between the end stops becomes the unit range that the tile mode repeats.
         Some((first, last)) => {
             stops.iter().map(|stop| (((stop.offset - first) / (last - first)).clamp(0.0, 1.0), stop.color)).collect()
         }
@@ -1560,8 +1497,7 @@ pub(crate) fn gradient_colors(stops: &[scene::GradientStop], repeat: Option<(f32
     (colors, positions)
 }
 
-/// The stops of a gradient that does not repeat, inside [0, 1]. CSS draws the colors at the ends by
-/// interpolating the stops around them, so stops outside the range still shape the visible colors.
+// why: CSS draws the colors at the ends by interpolating the stops around them, so stops outside [0, 1] still count.
 fn visible_stops(stops: &[scene::GradientStop]) -> Vec<(f32, scene::Rgba)> {
     let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
         return Vec::new();
@@ -1577,8 +1513,7 @@ fn visible_stops(stops: &[scene::GradientStop]) -> Vec<(f32, scene::Rgba)> {
     out
 }
 
-/// The color at `t` of a gradient whose stops are sorted: the segment's colors interpolated
-/// premultiplied, as CSS does, and the end stops' colors beyond the ends.
+// why: CSS interpolates gradient stops premultiplied (css-images-3).
 fn color_at(stops: &[scene::GradientStop], t: f32) -> scene::Rgba {
     match stops.iter().rposition(|stop| stop.offset <= t) {
         None => stops[0].color,
@@ -1611,12 +1546,10 @@ fn tile_mode(repeat: Option<(f32, f32)>) -> TileMode {
     if repeat.is_some() { TileMode::Repeat } else { TileMode::Clamp }
 }
 
-/// The point `t` of the way from `from` to `to`.
 fn along(from: scene::Point, to: scene::Point, t: f32) -> scene::Point {
     scene::Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
 }
 
-/// Where the `RestoreLayer` that closes a shader layer starts in `items` (the layer's own items come before it).
 fn layer_end(items: &[DisplayItem]) -> Option<usize> {
     let mut depth = 0usize;
     for (i, item) in items.iter().enumerate() {
@@ -1640,8 +1573,6 @@ fn layer_end(items: &[DisplayItem]) -> Option<usize> {
     None
 }
 
-/// The image filter that applies `filters` in order, each to the result of the one before; `None`
-/// when they change nothing. Blurs take `tile` at their edges (`None`: transparent, Skia's default).
 fn filter_chain(filters: &[LayerFilter], tile: Option<TileMode>) -> Option<skia_safe::ImageFilter> {
     let mut image: Option<skia_safe::ImageFilter> = None;
     for filter in filters {
@@ -1664,9 +1595,6 @@ fn filter_chain(filters: &[LayerFilter], tile: Option<TileMode>) -> Option<skia_
     image
 }
 
-/// Opens a layer initialised with the filtered backdrop, composited at `alpha`. The blur takes
-/// clamped edges, so the edges of the backdrop do not darken. Without a filter the layer stays
-/// transparent and changes nothing.
 fn draw_backdrop(canvas: &Canvas, filters: &[LayerFilter], alpha: f32) {
     let filter = filter_chain(filters, Some(TileMode::Clamp));
     let mut paint = SkPaint::default();
@@ -1700,20 +1628,18 @@ fn shape_path(shape: &scene::ClipShape) -> skia_safe::Path {
     builder.detach()
 }
 
-/// The `plus-darker` blend of Compositing 2 on premultiplied colors: alpha min(1, as + ab) and color
-/// max(0, min(1, as + ab) - ((as - cs) + (ab - cb))). For opaque colors that is max(0, Cs + Cb - 1).
+// why: Compositing 2 defines plus-darker as max(0, min(1, as + ab) - ((as - cs) + (ab - cb))), and Skia has no such mode.
 const PLUS_DARKER_SKSL: &str = "half4 main(half4 src, half4 dst) {
     half alpha = min(src.a + dst.a, 1.0);
     return half4(max(half3(0.0), alpha - ((src.a - src.rgb) + (dst.a - dst.rgb))), alpha);
 }";
 
-/// CSS gradients interpolate premultiplied (css-images-3); Skia's default interpolates straight colors.
+// why: CSS gradients interpolate premultiplied (css-images-3); Skia's default interpolates straight colors.
 fn css_interpolation() -> Interpolation {
     Interpolation { in_premul: InPremul::Yes, ..Default::default() }
 }
 
 fn plus_darker_blender() -> Blender {
-    // The SkSL is fixed and valid for every Skia build, so a failure here is a broken build.
     let effect = RuntimeEffect::make_for_blender(PLUS_DARKER_SKSL, None).expect("the plus-darker blender compiles");
     let no_children: Option<&[ChildPtr]> = None;
     effect.make_blender(Data::new_empty(), no_children).expect("the plus-darker blender is made")
@@ -1740,7 +1666,6 @@ fn sk_blend(blend: LayerBlend) -> BlendMode {
             nsh_core::BlendMode::Color => BlendMode::Color,
             nsh_core::BlendMode::Luminosity => BlendMode::Luminosity,
             nsh_core::BlendMode::PlusLighter => BlendMode::Plus,
-            // Drawn with the plus-darker blender in the layer paint instead (see `plus_darker_blender`).
             nsh_core::BlendMode::PlusDarker => BlendMode::SrcOver,
         },
     }
@@ -1793,8 +1718,7 @@ fn mask_pad(sigma: f32) -> f32 {
     (sigma * 3.0).ceil() + 1.0
 }
 
-/// SkParagraph has no span backgrounds; the core hands each run its nested text's background and
-/// the painter fills the run's line boxes behind the glyphs.
+// why: SkParagraph has no span backgrounds, so the painter fills each run's line boxes itself.
 fn draw_text_backgrounds(canvas: &Canvas, paragraph: &Paragraph, spec: &ParagraphSpec) {
     for run in &spec.runs {
         let Some(background) = &run.style.background else {
