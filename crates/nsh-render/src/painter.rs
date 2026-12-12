@@ -832,6 +832,7 @@ impl Painter {
         let lane = self.lane_mut();
         let texture = lane.shared_texture((width, height));
         let mut target = lane.texture_surface(&texture).ok_or(RenderError::Surface { width, height })?;
+        target.canvas().clear(Color::TRANSPARENT);
         if !inside.is_empty() {
             // SAFETY: the canvas belongs to a surface that outlives this call; the handle adds its own reference.
             let mut source = unsafe { canvas.surface() }.ok_or_else(|| failed.clone())?;
@@ -2668,5 +2669,16 @@ mod tests {
         let parts: Vec<(DisplayList, u32)> = (0..4).map(|frame| (filtered_scene(frame), 1)).collect();
         gpu.paint_blended(&parts, 4, &mut vec![0u8; 160 * 120 * 4]).expect("a GPU blend");
         assert_eq!(gpu.lane_mut().frame, 1);
+    }
+    #[test]
+    fn a_gpu_lane_hands_a_picture_texture_out_again_once_its_frame_is_over() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let lane = gpu.lane_mut();
+        let first = lane.shared_texture((8, 8));
+        lane.release_held();
+        assert_eq!(lane.shared_texture((8, 8)), first);
+        assert_ne!(lane.shared_texture((8, 8)), first, "a texture in use this frame is not handed out twice");
     }
 }

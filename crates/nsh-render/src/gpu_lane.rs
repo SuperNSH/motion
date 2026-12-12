@@ -9,6 +9,7 @@ use skia_safe::{
 use crate::{RenderError, gpu::SHARED_TEXTURE_USAGES, gpu_context::SharedGpuContext};
 
 const RESOURCE_CACHE_BYTES: usize = 512 << 20;
+const POOLED_TEXTURES: usize = 16;
 
 pub(crate) struct GpuLane {
     shared: &'static SharedGpuContext,
@@ -18,6 +19,8 @@ pub(crate) struct GpuLane {
     accumulator: Option<(Surface, (i32, i32))>,
     pub(crate) held: Vec<wgpu::Texture>,
     borrowed: Vec<BackendTexture>,
+    pool: Vec<wgpu::Texture>,
+    pooled: Vec<wgpu::Texture>,
 }
 
 struct Texture {
@@ -41,6 +44,8 @@ impl GpuLane {
             accumulator: None,
             held: Vec::new(),
             borrowed: Vec::new(),
+            pool: Vec::new(),
+            pooled: Vec::new(),
         })
     }
 
@@ -102,9 +107,24 @@ impl GpuLane {
         self.context.flush_submit_and_sync_cpu().is_ok()
     }
 
-    pub(crate) fn shared_texture(&self, (width, height): (u32, u32)) -> wgpu::Texture {
-        let device = self.shared.device();
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+    pub(crate) fn shared_texture(&mut self, size: (u32, u32)) -> wgpu::Texture {
+        let texture = match self.pool.iter().position(|texture| (texture.width(), texture.height()) == size) {
+            Some(index) => {
+                let texture = self.pool.swap_remove(index);
+                // why: wgpu tracks a reused texture as last sampled; a clear pass returns the Vulkan image to a color attachment.
+                if self.shared.backend() != wgpu::Backend::Metal {
+                    self.clear(&texture);
+                }
+                texture
+            }
+            None => self.new_texture(size),
+        };
+        self.pooled.push(texture.clone());
+        texture
+    }
+
+    pub(crate) fn new_texture(&self, (width, height): (u32, u32)) -> wgpu::Texture {
+        let texture = self.shared.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("nsh shader picture"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -114,8 +134,13 @@ impl GpuLane {
             usage: SHARED_TEXTURE_USAGES,
             view_formats: &[],
         });
+        self.clear(&texture);
+        texture
+    }
+
+    fn clear(&self, texture: &wgpu::Texture) {
         let view = texture.create_view(&Default::default());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let mut encoder = self.shared.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         // why: wgpu zero-fills a texture it never wrote before sampling it, which would erase what Skia drew.
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("nsh shader picture"),
@@ -135,7 +160,6 @@ impl GpuLane {
         });
         let _queue = self.shared.lock_queue();
         self.shared.queue().submit([encoder.finish()]);
-        texture
     }
 
     pub(crate) fn texture_surface(&mut self, texture: &wgpu::Texture) -> Option<Surface> {
@@ -178,6 +202,11 @@ impl GpuLane {
     pub(crate) fn release_held(&mut self) {
         self.restore_borrowed();
         self.held.clear();
+        for texture in self.pooled.drain(..) {
+            if self.pool.len() < POOLED_TEXTURES {
+                self.pool.push(texture);
+            }
+        }
         let _ = self.shared.device().poll(wgpu::PollType::Poll);
     }
 
