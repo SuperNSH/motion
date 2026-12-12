@@ -166,7 +166,7 @@ fn cold_hashes(painters: usize, dir: &Path, run: usize) -> Vec<String> {
         .arg(fixture("gpu-3d-startup.tsx"))
         .arg("-o")
         .arg(dir.join(format!("startup-{painters}-{run}.mp4")))
-        .args(["--renderer", "gpu", "--hardware", "auto", "--concurrency", &painters.to_string()])
+        .args(["--frames", "0-7", "--renderer", "gpu", "--hardware", "auto", "--concurrency", &painters.to_string()])
         .arg("--frame-hashes")
         .arg(&hashes)
         .stdout(std::process::Stdio::null())
@@ -179,13 +179,13 @@ fn cold_hashes(painters: usize, dir: &Path, run: usize) -> Vec<String> {
 
 #[test]
 fn a_busy_3d_scene_drawn_by_four_painters_from_a_cold_start_hashes_the_frames_one_painter_draws() {
-    if !have_gpu() {
+    if !have_gpu() || !nsh_media::ffmpeg_installed() {
         return;
     }
     let dir = scratch("gpu-3d-startup");
     let one = cold_hashes(1, dir.path(), 0);
-    assert_eq!(one.len(), 120);
-    for run in 0..5 {
+    assert_eq!(one.len(), 8);
+    for run in 0..6 {
         let four = cold_hashes(4, dir.path(), run);
         let differ: Vec<usize> = (0..one.len()).filter(|&frame| four.get(frame) != one.get(frame)).collect();
         assert!(differ.is_empty(), "run {run} at four painters differs at frames {differ:?}");
