@@ -22,6 +22,7 @@ declarations = ["nsh-core/declarations"]
 [dependencies]
 base64 = { workspace = true }
 blake3 = { workspace = true }
+mimalloc = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 glam = "0.30"
 ctrlc = { workspace = true }
@@ -64,5 +65,6 @@ libc = { workspace = true }
 objc2-io-surface = { workspace = true, features = ["std", "IOSurfaceRef", "objc2-core-foundation"] }
 
 [dev-dependencies]
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
 nsh-gpu = { workspace = true }
 skia-safe = { workspace = true }

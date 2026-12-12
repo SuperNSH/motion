@@ -63,6 +63,7 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac
 windows = "0.62"
 tempfile = "3"
 rustc-hash = "2"
+mimalloc = { version = "0.1.52", default-features = false }
 bytemuck = "1"
 
 # why: nsh-webgpu asks crates.io for nsh-core 0.9.0; this keeps one copy, the pinned commit's.
