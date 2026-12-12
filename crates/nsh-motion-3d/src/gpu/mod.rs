@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{Arc, Mutex, PoisonError, Weak, mpsc},
 };
 
@@ -125,14 +125,14 @@ pub struct GpuRenderer {
 struct Cache {
     meshes: FxHashMap<(usize, Shape), (Weak<Mesh>, Arc<Geometry>)>,
     textures: FxHashMap<usize, (Weak<Texture>, wgpu::TextureView)>,
-    samplers: HashMap<(TextureWrap, TextureWrap, TextureFilter), wgpu::Sampler>,
-    pipelines: HashMap<(u32, bool), wgpu::RenderPipeline>,
+    samplers: FxHashMap<(TextureWrap, TextureWrap, TextureFilter), wgpu::Sampler>,
+    pipelines: FxHashMap<(u32, bool), wgpu::RenderPipeline>,
 }
 
 #[derive(Default)]
 struct Lane {
     shadow_map: Option<wgpu::TextureView>,
-    targets: HashMap<(u32, u32, u32), Targets>,
+    targets: FxHashMap<(u32, u32, u32), Targets>,
 }
 
 #[derive(Clone)]

@@ -428,7 +428,7 @@ mod tests {
 
     fn list_of((key, pixels): ShownFrame, background: Rgba) -> DisplayList {
         let mut list = DisplayList::new(ListSize::new(70.0, 8.0), 1.0, background);
-        list.push(DisplayItem::Image(ImageItem {
+        list.push(DisplayItem::Image(Box::new(ImageItem {
             rect: Rect::new(0.0, 0.0, 70.0, 8.0),
             radii: Radii::default(),
             key,
@@ -441,7 +441,7 @@ mod tests {
             tint: None,
             blur: 0.0,
             pixels: Some(pixels),
-        }));
+        })));
         list
     }
 

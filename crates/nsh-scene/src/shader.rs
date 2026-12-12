@@ -243,7 +243,7 @@ mod tests {
         list.items()
             .iter()
             .filter_map(|item| match item {
-                DisplayItem::ShaderFill { item, .. } | DisplayItem::SaveLayerShader { item } => Some(item),
+                DisplayItem::ShaderFill { item, .. } | DisplayItem::SaveLayerShader { item } => Some(&**item),
                 _ => None,
             })
             .collect()

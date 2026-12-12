@@ -1,7 +1,7 @@
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
@@ -2196,7 +2196,7 @@ pub(crate) struct Stepper {
     three: Arc<crate::three::ThreeScenes>,
     webgpu: crate::webgpu_views::WebGpuCanvases,
     gpu_views: Option<GpuFrames>,
-    seen_images: HashSet<Arc<str>>,
+    seen_images: FxHashSet<Arc<str>>,
     ready: Arc<AtomicBool>,
     meta: CompositionMeta,
     offsets: Vec<f64>,
@@ -2252,7 +2252,7 @@ impl Stepper {
             three,
             webgpu: crate::webgpu_views::WebGpuCanvases::default(),
             gpu_views: setup.gpu_views.then(GpuFrames::default),
-            seen_images: HashSet::new(),
+            seen_images: FxHashSet::default(),
             ready,
             meta,
             offsets,
@@ -3275,15 +3275,17 @@ fn fps_from_f64(fps: f64) -> Result<Fps, Error> {
     Fps::try_new((fps * 1000.0).round() as u32, 1000).map_err(Error::Media)
 }
 
-fn has_new_image(list: &DisplayList, seen: &mut HashSet<Arc<str>>) -> bool {
+fn has_new_image(list: &DisplayList, seen: &mut FxHashSet<Arc<str>>) -> bool {
     let mut new = false;
-    list.visit(&mut |item| match item {
-        DisplayItem::Image(image) if image.pixels.is_none() => new |= seen.insert(image.key.clone()),
-        DisplayItem::Canvas(canvas) => {
-            for image in canvas.drawing.images() {
-                new |= seen.insert(image.uri.clone());
-            }
+    let mut see = |key: &Arc<str>| {
+        if !seen.contains(key) {
+            seen.insert(Arc::clone(key));
+            new = true;
         }
+    };
+    list.visit(&mut |item| match item {
+        DisplayItem::Image(image) if image.pixels.is_none() => see(&image.key),
+        DisplayItem::Canvas(canvas) => canvas.drawing.images().for_each(|image| see(&image.uri)),
         _ => {}
     });
     new
@@ -3688,8 +3690,7 @@ mod tests {
     fn has_new_image_sees_an_image_nested_in_a_transition_picture() {
         use nsh_core::shader::Shader;
         use nsh_scene::display::{AxisPosition, ImageFit, ImageItem, Radii, Rect, Rgba, ShaderItem, Size};
-        use std::collections::HashSet;
-        let image = DisplayItem::Image(ImageItem {
+        let image = DisplayItem::Image(Box::new(ImageItem {
             rect: Rect::new(0.0, 0.0, 64.0, 48.0),
             radii: Radii::uniform(0.0),
             key: Arc::from("picture-key"),
@@ -3702,7 +3703,7 @@ mod tests {
             tint: None,
             blur: 0.0,
             pixels: None,
-        });
+        }));
         let mut before = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::TRANSPARENT);
         before.push(image);
         let item = ShaderItem {
@@ -3719,9 +3720,9 @@ mod tests {
             clear: Rgba::TRANSPARENT,
         };
         let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::TRANSPARENT);
-        list.push(DisplayItem::SaveLayerShader { item });
+        list.push(DisplayItem::SaveLayerShader { item: Box::new(item) });
         list.push(DisplayItem::RestoreLayer);
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         assert!(has_new_image(&list, &mut seen), "the clip in the 'from' picture is new");
         assert!(!has_new_image(&list, &mut seen), "its key is kept after the first frame");
     }
@@ -4117,7 +4118,7 @@ mod plane_tests {
     }
 
     fn picture(key: &str) -> DisplayItem {
-        DisplayItem::Image(nsh_scene::display::ImageItem {
+        DisplayItem::Image(Box::new(nsh_scene::display::ImageItem {
             rect: nsh_scene::display::Rect::new(0.0, 0.0, 64.0, 64.0),
             radii: nsh_scene::display::Radii::default(),
             key: Arc::from(key),
@@ -4130,7 +4131,7 @@ mod plane_tests {
             tint: None,
             blur: 0.0,
             pixels: None,
-        })
+        }))
     }
 
     #[test]

@@ -53,7 +53,7 @@ fn canvas_list(background: Option<Rgba>, canvas: Drawing) -> DisplayList {
             paint: Paint::solid(color),
         });
     }
-    list.push(DisplayItem::Canvas(item(WIDTH as f32, 1.0, false, canvas)));
+    list.push(DisplayItem::Canvas(Box::new(item(WIDTH as f32, 1.0, false, canvas))));
     list
 }
 
@@ -411,7 +411,7 @@ fn clear_rect_and_destination_out_work_on_a_canvas_placed_away_from_the_origin()
         });
         list.push(DisplayItem::Save);
         list.push(DisplayItem::Translate { x: 30.0, y: 30.0 });
-        list.push(DisplayItem::Canvas(item(60.0, 1.0, false, drawing(ops))));
+        list.push(DisplayItem::Canvas(Box::new(item(60.0, 1.0, false, drawing(ops)))));
         list.push(DisplayItem::Restore);
         paint(&list)
     };
@@ -541,7 +541,7 @@ fn a_dash_pattern_alternates_on_and_off() {
 #[test]
 fn a_pixel_ratio_of_two_scales_fills_and_strokes() {
     let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 2.0, Rgba::BLACK);
-    list.push(DisplayItem::Canvas(item(
+    list.push(DisplayItem::Canvas(Box::new(item(
         100.0,
         2.0,
         false,
@@ -552,7 +552,7 @@ fn a_pixel_ratio_of_two_scales_fills_and_strokes() {
             CanvasOp::StrokeStyle(white()),
             CanvasOp::StrokeRect([n(20.0), n(20.0), n(20.0), n(20.0)]),
         ]),
-    )));
+    ))));
     let frame = paint(&list);
     assert_eq!(pixel(&frame, 25, 25), WHITE, "the point (10,10) is device (20,20)");
     assert_eq!(pixel(&frame, 45, 25), BLACK, "past the filled square");
@@ -665,7 +665,7 @@ fn fill_text_aligns_its_ink_to_the_x_it_is_given() {
     let font = CanvasFont { size: Points(20.0), ..Default::default() };
     let ink_columns = |align: CanvasTextAlign, rtl: bool| {
         let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 1.0, Rgba::BLACK);
-        list.push(DisplayItem::Canvas(item(
+        list.push(DisplayItem::Canvas(Box::new(item(
             WIDTH as f32,
             1.0,
             rtl,
@@ -675,7 +675,7 @@ fn fill_text_aligns_its_ink_to_the_x_it_is_given() {
                 CanvasOp::TextAlign(align),
                 CanvasOp::FillText { text: Arc::from("Hi"), x: n(50.0), y: n(60.0), max_width: None },
             ]),
-        )));
+        ))));
         let frame = paint(&list);
         let columns: Vec<u32> = (0..WIDTH).filter(|&x| (0..HEIGHT).any(|y| is_ink(pixel(&frame, x, y)))).collect();
         assert!(!columns.is_empty(), "text ink for {align:?}");
@@ -761,7 +761,7 @@ fn an_unbalanced_save_does_not_reach_the_views_after_it() {
     let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Save);
     list.push(DisplayItem::Translate { x: 30.0, y: 30.0 });
-    list.push(DisplayItem::Canvas(item(
+    list.push(DisplayItem::Canvas(Box::new(item(
         60.0,
         1.0,
         false,
@@ -771,7 +771,7 @@ fn an_unbalanced_save_does_not_reach_the_views_after_it() {
             CanvasOp::FillStyle(rgb(255, 0, 0)),
             CanvasOp::FillRect([n(0.0), n(0.0), n(10.0), n(10.0)]),
         ]),
-    )));
+    ))));
     list.push(DisplayItem::Restore);
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 10.0, 10.0),
@@ -823,7 +823,7 @@ fn animated_slots_read_their_values() {
         ]),
     );
     canvas.slots = vec![CanvasValue::Number(20.0), CanvasValue::Color(Rgba::new(255, 0, 0, 255))];
-    list.push(DisplayItem::Canvas(canvas));
+    list.push(DisplayItem::Canvas(Box::new(canvas)));
     let frame = paint(&list);
     assert_eq!(pixel(&frame, 10, 5), RED, "the color slot paints the fill");
     assert_eq!(pixel(&frame, 30, 5), BLACK, "the number slot is the rectangle's width of 20");
@@ -847,7 +847,7 @@ fn an_svg_image_fits_by_cover_and_by_center() {
     };
     let frame_of = |fit: ImageFit| {
         let mut list = DisplayList::new(ListSize::new(20.0, 40.0), 1.0, Rgba::BLACK);
-        list.push(DisplayItem::Image(svg_item(fit)));
+        list.push(DisplayItem::Image(Box::new(svg_item(fit))));
         let mut out = vec![0; 20 * 40 * 4];
         let mut painter = Painter::new();
         assert!(painter.preload(&list).is_empty());
@@ -880,7 +880,7 @@ fn a_canvas_inside_a_scale_scales_its_shadow() {
     scale[0] = 2.0;
     scale[5] = 2.0;
     list.push(DisplayItem::Concat(Matrix(scale)));
-    list.push(DisplayItem::Canvas(item(
+    list.push(DisplayItem::Canvas(Box::new(item(
         50.0,
         1.0,
         false,
@@ -890,7 +890,7 @@ fn a_canvas_inside_a_scale_scales_its_shadow() {
             CanvasOp::FillStyle(white()),
             CanvasOp::FillRect([n(5.0), n(5.0), n(10.0), n(10.0)]),
         ]),
-    )));
+    ))));
     list.push(DisplayItem::Restore);
     let frame = paint(&list);
     assert_eq!(
@@ -906,7 +906,7 @@ fn a_canvas_with_a_transform_set_is_relative_to_its_own_origin() {
     let mut list = DisplayList::new(ListSize::new(WIDTH as f32, HEIGHT as f32), 1.0, Rgba::BLACK);
     list.push(DisplayItem::Save);
     list.push(DisplayItem::Translate { x: 30.0, y: 30.0 });
-    list.push(DisplayItem::Canvas(item(
+    list.push(DisplayItem::Canvas(Box::new(item(
         60.0,
         1.0,
         false,
@@ -916,7 +916,7 @@ fn a_canvas_with_a_transform_set_is_relative_to_its_own_origin() {
             CanvasOp::FillStyle(white()),
             CanvasOp::FillRect([n(0.0), n(0.0), n(10.0), n(10.0)]),
         ]),
-    )));
+    ))));
     list.push(DisplayItem::Restore);
     let frame = paint(&list);
     assert_eq!(pixel(&frame, 45, 45), WHITE, "set relative to the canvas's origin, at (40,40) in the frame");
@@ -1210,7 +1210,7 @@ fn an_svg_shadow_is_clipped_by_its_own_source_rectangle() {
 fn svg_shadow_green(pixel_ratio: f32) -> usize {
     let side = (100.0 * pixel_ratio).round() as u32;
     let mut list = DisplayList::new(ListSize::new(side as f32, side as f32), pixel_ratio, Rgba::BLACK);
-    list.push(DisplayItem::Canvas(item(
+    list.push(DisplayItem::Canvas(Box::new(item(
         100.0,
         pixel_ratio,
         false,
@@ -1220,7 +1220,7 @@ fn svg_shadow_green(pixel_ratio: f32) -> usize {
             CanvasOp::ShadowBlur(Points(8.0)),
             draw_image("asset:/images/split.svg", None, [0.0, 0.0, 20.0, 20.0]),
         ]),
-    )));
+    ))));
     let mut painter = painter_with(assets("svg-shadow-ratio"));
     assert!(painter.preload(&list).is_empty());
     let out = render_sized(&mut painter, &list, side);

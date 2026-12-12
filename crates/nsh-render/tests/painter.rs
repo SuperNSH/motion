@@ -207,7 +207,7 @@ fn sample_list() -> DisplayList {
     list.push(DisplayItem::FillRect { rect: Rect::new(60.0, 60.0, 40.0, 30.0), paint: Paint::solid(Rgba::WHITE) });
     list.push(DisplayItem::Restore);
     list.push(DisplayItem::Text(text_item(Point::new(10.0, 110.0))));
-    list.push(DisplayItem::Image(ImageItem {
+    list.push(DisplayItem::Image(Box::new(ImageItem {
         rect: Rect::new(200.0, 100.0, 80.0, 80.0),
         radii: Radii::uniform(8.0),
         key: Arc::from("memory://magenta"),
@@ -220,7 +220,7 @@ fn sample_list() -> DisplayList {
         tint: None,
         blur: 0.0,
         pixels: None,
-    }));
+    })));
     list
 }
 
@@ -298,7 +298,7 @@ fn repainting_the_same_painter_is_bit_identical() {
 #[test]
 fn preload_reports_undecodable_images() {
     let mut list = sample_list();
-    list.push(DisplayItem::Image(ImageItem {
+    list.push(DisplayItem::Image(Box::new(ImageItem {
         rect: Rect::new(0.0, 0.0, 10.0, 10.0),
         radii: Radii::default(),
         key: Arc::from("memory://broken"),
@@ -311,7 +311,7 @@ fn preload_reports_undecodable_images() {
         tint: None,
         blur: 0.0,
         pixels: None,
-    }));
+    })));
     let mut painter = Painter::new();
     let errors = painter.preload(&list);
     assert_eq!(errors.len(), 1);
@@ -410,7 +410,7 @@ fn text_color_override_and_opacity() {
 #[test]
 fn image_contain_letterboxes_and_tint_recolors() {
     let mut list = DisplayList::new(ListSize::new(120.0, 80.0), 1.0, Rgba::BLACK);
-    list.push(DisplayItem::Image(ImageItem {
+    list.push(DisplayItem::Image(Box::new(ImageItem {
         rect: Rect::new(10.0, 10.0, 80.0, 40.0),
         radii: Radii::default(),
         key: Arc::from("memory://magenta-square"),
@@ -423,7 +423,7 @@ fn image_contain_letterboxes_and_tint_recolors() {
         tint: Some(Rgba::new(255, 0, 0, 255)),
         blur: 0.0,
         pixels: None,
-    }));
+    })));
     let mut frame = vec![0; 120 * 80 * 4];
     let mut painter = Painter::new();
     painter.preload(&list);
@@ -571,7 +571,7 @@ fn images_load_from_the_asset_root_and_file_uris() {
 
     let mut painter = Painter::new();
     let mut asset_list = DisplayList::new(ListSize::new(40.0, 40.0), 1.0, Rgba::BLACK);
-    asset_list.push(DisplayItem::Image(image_item("asset:/images/dot.png", Rect::new(0.0, 0.0, 40.0, 40.0))));
+    asset_list.push(DisplayItem::Image(Box::new(image_item("asset:/images/dot.png", Rect::new(0.0, 0.0, 40.0, 40.0)))));
     let mut without_root = Painter::new();
     let errors = without_root.preload(&asset_list);
     assert_eq!(errors.len(), 1);
@@ -586,16 +586,17 @@ fn images_load_from_the_asset_root_and_file_uris() {
     assert_eq!(pixel_at(&frame, 40, 20, 20), [255, 0, 255, 255], "asset:/ image");
 
     let mut relative = DisplayList::new(ListSize::new(40.0, 40.0), 1.0, Rgba::BLACK);
-    relative.push(DisplayItem::Image(image_item("images/dot.png", Rect::new(0.0, 0.0, 40.0, 40.0))));
+    relative.push(DisplayItem::Image(Box::new(image_item("images/dot.png", Rect::new(0.0, 0.0, 40.0, 40.0)))));
     assert!(painter.preload(&relative).is_empty(), "relative key under the root");
 
     let uri = format!("file://{}", images.join("dot.png").display());
     let mut file_list = DisplayList::new(ListSize::new(40.0, 40.0), 1.0, Rgba::BLACK);
-    file_list.push(DisplayItem::Image(image_item(&uri, Rect::new(0.0, 0.0, 40.0, 40.0))));
+    file_list.push(DisplayItem::Image(Box::new(image_item(&uri, Rect::new(0.0, 0.0, 40.0, 40.0)))));
     assert!(painter.preload(&file_list).is_empty(), "file:// URI");
 
     let mut remote = DisplayList::new(ListSize::new(40.0, 40.0), 1.0, Rgba::BLACK);
-    remote.push(DisplayItem::Image(image_item("https://example.com/dot.png", Rect::new(0.0, 0.0, 40.0, 40.0))));
+    remote
+        .push(DisplayItem::Image(Box::new(image_item("https://example.com/dot.png", Rect::new(0.0, 0.0, 40.0, 40.0)))));
     let errors = painter.preload(&remote);
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].code(), code::IMAGE_DECODE);
@@ -1497,7 +1498,7 @@ fn red_green_pixels(key: &str, rect: Rect, fit: ImageFit, radii: Radii) -> Displ
         premultiplied: false,
     };
     let mut list = DisplayList::new(ListSize::new(60.0, 60.0), 1.0, Rgba::BLACK);
-    list.push(DisplayItem::Image(ImageItem {
+    list.push(DisplayItem::Image(Box::new(ImageItem {
         rect,
         radii,
         key: Arc::from(key),
@@ -1510,7 +1511,7 @@ fn red_green_pixels(key: &str, rect: Rect, fit: ImageFit, radii: Radii) -> Displ
         tint: None,
         blur: 0.0,
         pixels: Some(Arc::new(pixels)),
-    }));
+    })));
     list
 }
 
@@ -1547,7 +1548,7 @@ fn a_fine_pixel_pattern_downscaled_averages_to_its_mean() {
         }
     }
     let mut list = DisplayList::new(ListSize::new(100.0, 100.0), 1.0, Rgba::BLACK);
-    list.push(DisplayItem::Image(ImageItem {
+    list.push(DisplayItem::Image(Box::new(ImageItem {
         rect: Rect::new(0.0, 0.0, 100.0, 100.0),
         radii: Radii::default(),
         key: Arc::from("nsh-motion-video:checker"),
@@ -1565,7 +1566,7 @@ fn a_fine_pixel_pattern_downscaled_averages_to_its_mean() {
             rgba: Arc::new(rgba).into(),
             premultiplied: false,
         })),
-    }));
+    })));
     let mut frame = vec![0; 100 * 100 * 4];
     Painter::new().paint(&list, &mut frame).unwrap();
     for (x, y) in [(20, 20), (50, 50), (75, 30)] {
@@ -1623,7 +1624,7 @@ fn premultiplied_pixels_are_composited_as_premultiplied() {
     // Half-transparent red, premultiplied, over white: the red is 128 and the white shows through by 127.
     let pixels = Pixels { width: 1, height: 1, rgba: Arc::new(vec![128, 0, 0, 128]).into(), premultiplied: true };
     let mut list = plain(Rgba::WHITE, 4.0);
-    list.push(DisplayItem::Image(ImageItem {
+    list.push(DisplayItem::Image(Box::new(ImageItem {
         rect: Rect::new(0.0, 0.0, 4.0, 4.0),
         radii: Radii::uniform(0.0),
         key: Arc::from("gpu:premultiplied"),
@@ -1636,7 +1637,7 @@ fn premultiplied_pixels_are_composited_as_premultiplied() {
         tint: None,
         blur: 0.0,
         pixels: Some(Arc::new(pixels)),
-    }));
+    })));
     let mut frame = vec![0; 4 * 4 * 4];
     Painter::new().paint(&list, &mut frame).unwrap();
     assert_near(pixel_at(&frame, 4, 2, 2), [255, 127, 127, 255], 1);

@@ -614,7 +614,7 @@ mod tests {
                 premultiplied: false,
             })),
         };
-        assert!(layer(surface.canvas(), &[], &[DisplayItem::Image(image), DisplayItem::Restore]).is_none());
+        assert!(layer(surface.canvas(), &[], &[DisplayItem::Image(Box::new(image)), DisplayItem::Restore]).is_none());
     }
 
     #[test]
@@ -791,7 +791,7 @@ mod tests {
                     color: self.color(),
                     inset: self.below(4) == 0,
                 }),
-                4 => DisplayItem::Image(self.image()),
+                4 => DisplayItem::Image(Box::new(self.image())),
                 5 => {
                     let points = [self.rect(), self.rect(), self.rect()];
                     let corner = |rect: SceneRect| Point::new(rect.x, rect.y);
@@ -813,7 +813,7 @@ mod tests {
         }
 
         fn svg(&mut self) -> DisplayItem {
-            DisplayItem::Image(ImageItem {
+            DisplayItem::Image(Box::new(ImageItem {
                 rect: self.rect(),
                 radii: self.radii(),
                 key: Arc::from("memory://tile"),
@@ -826,7 +826,7 @@ mod tests {
                 tint: None,
                 blur: 0.0,
                 pixels: None,
-            })
+            }))
         }
 
         fn canvas(&mut self) -> DisplayItem {
@@ -837,7 +837,7 @@ mod tests {
                 255,
             ));
             let (fill_width, fill_height) = (self.span(4.0, 60.0), self.span(4.0, 48.0));
-            DisplayItem::Canvas(CanvasItem {
+            DisplayItem::Canvas(Box::new(CanvasItem {
                 size: Size::new(self.span(8.0, 60.0), self.span(8.0, 48.0)),
                 pixel_ratio: 1.0,
                 drawing: Arc::new(Drawing {
@@ -854,7 +854,7 @@ mod tests {
                 }),
                 slots: Vec::new(),
                 rtl: false,
-            })
+            }))
         }
 
         fn group(&mut self, list: &mut DisplayList, depth: u32, budget: &mut u32, opening: Vec<DisplayItem>) {

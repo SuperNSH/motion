@@ -1,8 +1,9 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
     sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
 };
+
+use rustc_hash::FxHashMap;
 
 use nsh_core::{
     geometry::{Percentage, Points, Size},
@@ -36,7 +37,7 @@ pub enum RenderedFrame {
 }
 
 pub struct Gpu {
-    pipelines: Mutex<HashMap<u64, Arc<wgpu::RenderPipeline>>>,
+    pipelines: Mutex<FxHashMap<u64, Arc<wgpu::RenderPipeline>>>,
 }
 
 struct Device {
@@ -52,7 +53,7 @@ struct Device {
 
 impl Gpu {
     pub fn lazy() -> Arc<Gpu> {
-        Arc::new(Gpu { pipelines: Mutex::new(HashMap::new()) })
+        Arc::new(Gpu { pipelines: Mutex::new(FxHashMap::default()) })
     }
 
     pub fn available(&self) -> bool {

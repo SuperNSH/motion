@@ -264,7 +264,8 @@ mod tests {
         pool.give(small);
         let again = pool.take(24);
         assert_eq!(again.as_ptr(), large_address, "the buffer already 24 bytes long is reused");
-        assert_eq!(pool.take(16).as_ptr(), small_address);
+        let small_again = pool.take(16);
+        assert_eq!(small_again.as_ptr(), small_address);
     }
 
     #[test]

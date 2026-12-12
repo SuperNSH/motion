@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::Arc;
 
 use nsh_core::{
@@ -86,6 +88,7 @@ pub struct Scene {
     scroll_ids: BTreeSet<u32>,
     content_changed: Vec<u32>,
     gpu_changes: Vec<GpuChange>,
+    last_items: usize,
 }
 
 pub const GPU_VIEW_PREFIX: &str = "asset:/.nsh-motion-gpu/";
@@ -288,22 +291,23 @@ impl Scene {
             viewport,
             pixel_ratio,
             background: nsh_core::Color::BLACK,
-            nodes: HashMap::new(),
+            nodes: HashMap::default(),
             roots: Vec::new(),
             animator: Animator::default(),
-            animated: HashMap::new(),
-            canvas_values: HashMap::new(),
+            animated: HashMap::default(),
+            canvas_values: HashMap::default(),
             rtl: false,
             stats: SceneStats::default(),
             screens: Vec::new(),
             new_shaders: Vec::new(),
             now: 0.0,
             layout: None,
-            created: HashSet::new(),
+            created: HashSet::default(),
             next_private: FIRST_PRIVATE_ID,
             scroll_ids: BTreeSet::new(),
             content_changed: Vec::new(),
             gpu_changes: Vec::new(),
+            last_items: 0,
         }
     }
 
@@ -612,18 +616,20 @@ impl Scene {
             }
         }
         let size = DSize::new(self.viewport.width.0 * self.pixel_ratio, self.viewport.height.0 * self.pixel_ratio);
-        let mut list = DisplayList::new(size, self.pixel_ratio, Rgba::from_color(self.background));
+        let mut list =
+            DisplayList::with_capacity(size, self.pixel_ratio, Rgba::from_color(self.background), self.last_items);
         match self.screen_item() {
             Some(item) => {
                 if item.shader.inputs().contains(nsh_core::shader::ShaderInput::Backdrop) {
-                    list.push(DisplayItem::ShaderBackdrop { item: without_from(&item) });
+                    list.push(DisplayItem::ShaderBackdrop { item: Box::new(without_from(&item)) });
                 }
-                list.push(DisplayItem::SaveLayerShader { item });
+                list.push(DisplayItem::SaveLayerShader { item: Box::new(item) });
                 self.paint_roots(&mut list);
                 list.push(DisplayItem::RestoreLayer);
             }
             None => self.paint_roots(&mut list),
         }
+        self.last_items = list.len();
         list
     }
 
@@ -662,7 +668,7 @@ impl Scene {
         let running = self.screen_layer().filter(|(item, levels)| item.from.is_some() && *levels < MAX_FROM_LEVELS);
         match running {
             Some((item, levels)) => {
-                list.push(DisplayItem::SaveLayerShader { item });
+                list.push(DisplayItem::SaveLayerShader { item: Box::new(item) });
                 self.paint_roots(&mut list);
                 list.push(DisplayItem::RestoreLayer);
                 (Arc::new(list), levels + 1)
@@ -688,7 +694,7 @@ impl Scene {
             .filter(|(item, levels)| item.from.is_some() && *levels < MAX_FROM_LEVELS);
         match running {
             Some((item, levels)) => {
-                list.push(DisplayItem::SaveLayerShader { item });
+                list.push(DisplayItem::SaveLayerShader { item: Box::new(item) });
                 self.paint_children(node, frame, &mut list);
                 list.push(DisplayItem::RestoreLayer);
                 (Arc::new(list), levels + 1)
@@ -1245,12 +1251,14 @@ impl Scene {
             matches!(item.role, ShaderRole::Fill | ShaderRole::Effect | ShaderRole::Transition)
                 && item.shader.inputs().contains(ShaderInput::Backdrop)
         }) {
-            list.push(DisplayItem::ShaderBackdrop { item: without_from(item) });
+            list.push(DisplayItem::ShaderBackdrop { item: Box::new(without_from(item)) });
         }
         self.paint_box(node, anim, rect, radii, pr, list);
         let mut layer = None;
         match shader {
-            Some(item) if item.role == ShaderRole::Fill => list.push(DisplayItem::ShaderFill { item, radii }),
+            Some(item) if item.role == ShaderRole::Fill => {
+                list.push(DisplayItem::ShaderFill { item: Box::new(item), radii })
+            }
             Some(item) if matches!(item.role, ShaderRole::Effect | ShaderRole::Transition) => layer = Some(item),
             _ => {}
         }
@@ -1259,7 +1267,7 @@ impl Scene {
             .into_iter()
             .chain(webgpu.map(|context| format!("{WEBGPU_VIEW_PREFIX}{context}")));
         for key in pictures {
-            list.push(DisplayItem::Image(ImageItem {
+            list.push(DisplayItem::Image(Box::new(ImageItem {
                 rect,
                 radii,
                 key: Arc::from(key),
@@ -1272,7 +1280,7 @@ impl Scene {
                 tint: None,
                 blur: 0.0,
                 pixels: None,
-            }));
+            })));
         }
         let outline = outline_item(&node.style, rect, radii, pr);
         let scoped = clips && (outline.is_some() || !masks.is_empty());
@@ -1308,7 +1316,7 @@ impl Scene {
             && let Some(source) = &image.source
         {
             let natural = source.size.map(|s| DSize::new(s.width.0 * pr, s.height.0 * pr));
-            list.push(DisplayItem::Image(ImageItem {
+            list.push(DisplayItem::Image(Box::new(ImageItem {
                 rect,
                 radii,
                 key: Arc::clone(&source.uri),
@@ -1321,20 +1329,20 @@ impl Scene {
                 tint: node.style.tint_color.map(Rgba::from_color),
                 blur: image.options.blur_radius.0 * pr,
                 pixels: None,
-            }));
+            })));
         }
         if let Some(drawing) = &node.canvas {
-            list.push(DisplayItem::Canvas(CanvasItem {
+            list.push(DisplayItem::Canvas(Box::new(CanvasItem {
                 size: DSize::new(width, height),
                 pixel_ratio: pr,
                 drawing: Arc::clone(drawing),
                 slots: self.canvas_slots(id, drawing.slots.len()),
                 rtl: self.rtl,
-            }));
+            })));
         }
         let layered = layer.is_some();
         if let Some(item) = layer {
-            list.push(DisplayItem::SaveLayerShader { item });
+            list.push(DisplayItem::SaveLayerShader { item: Box::new(item) });
         }
         self.paint_children(node, frame, list);
         if layered {
@@ -2105,6 +2113,18 @@ mod tests {
         }
         assert!(matches!(items[3], DisplayItem::Restore));
         assert_eq!(items.len(), 4);
+    }
+
+    #[test]
+    fn a_display_list_is_sized_for_the_items_of_the_last_frame() {
+        let mut scene = Scene::new(Size::new(px(100.0), px(50.0)), 2.0);
+        let mut items = view_items(2, 10.0, 20.0, 30.0, 10.0, Color::rgba(255, 0, 0, 255));
+        items.extend(view_items(3, 0.0, 0.0, 5.0, 5.0, Color::rgba(0, 255, 0, 255)));
+        items.push(MountItem::Insert { parent: 2, child: 3, before: None });
+        scene.apply(&batch(items));
+        let first = scene.display_list();
+        assert!(!first.len().is_power_of_two(), "{} items", first.len());
+        assert_eq!(scene.display_list().capacity(), first.len(), "no growth past the last frame's size");
     }
 
     #[test]

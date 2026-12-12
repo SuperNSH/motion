@@ -199,7 +199,7 @@ mod tests {
 
     /// A carrier image of `name` at `micros` in a 64 x 48 list.
     fn carrier_item(name: &str, micros: u64) -> DisplayItem {
-        DisplayItem::Image(ImageItem {
+        DisplayItem::Image(Box::new(ImageItem {
             rect: Rect::new(0.0, 0.0, 64.0, 48.0),
             radii: Radii::default(),
             key: Arc::from(format!("{CARRIER}{micros}/{name}")),
@@ -212,7 +212,7 @@ mod tests {
             tint: None,
             blur: 0.0,
             pixels: None,
-        })
+        }))
     }
 
     /// The carrier of `name` at `micros`, with an empty box: nothing of it can be seen.

@@ -828,7 +828,7 @@ pub enum DisplayItem {
     /// Draw a text block.
     Text(TextItem),
     /// Draw an image.
-    Image(ImageItem),
+    Image(Box<ImageItem>),
     /// Push a layer composited with `blend` at `alpha` (0..=1); pair with `Restore`.
     SaveLayerBlend {
         /// Layer opacity.
@@ -857,12 +857,12 @@ pub enum DisplayItem {
         paint: Paint,
     },
     /// Draw a canvas's recorded drawing, clipped to its box.
-    Canvas(CanvasItem),
+    Canvas(Box<CanvasItem>),
     /// Draw a fill's shader over the box at the origin of the current space, clipped to its rounded
     /// corners.
     ShaderFill {
         /// The program and its clock.
-        item: ShaderItem,
+        item: Box<ShaderItem>,
         /// The box's corner radii in device pixels.
         radii: Radii,
     },
@@ -870,13 +870,13 @@ pub enum DisplayItem {
     /// `sample_backdrop`). The painter keeps the picture until the fill or layer it belongs to draws.
     ShaderBackdrop {
         /// The program whose box the picture is of.
-        item: ShaderItem,
+        item: Box<ShaderItem>,
     },
     /// Push a layer for a shader's input: the items up to the matching `RestoreLayer` draw into it,
     /// and the shader's frame replaces what they drew. Pair with `RestoreLayer`.
     SaveLayerShader {
         /// The program; its box is the layer's, and its overflow beyond it.
-        item: ShaderItem,
+        item: Box<ShaderItem>,
     },
     /// Ends a `SaveLayerShader` layer.
     RestoreLayer,
@@ -888,14 +888,27 @@ pub struct DisplayList {
     size: Size,
     pixel_ratio: f32,
     background: Rgba,
-    items: Vec<DisplayItem>,
+    items: Arc<Vec<DisplayItem>>,
     fonts: u32,
 }
 
 impl DisplayList {
     /// An empty list for a surface of `size` device pixels.
     pub fn new(size: Size, pixel_ratio: f32, background: Rgba) -> Self {
-        Self { size, pixel_ratio, background, items: Vec::new(), fonts: 0 }
+        Self::with_capacity(size, pixel_ratio, background, 0)
+    }
+
+    pub fn with_capacity(size: Size, pixel_ratio: f32, background: Rgba, capacity: usize) -> Self {
+        Self { size, pixel_ratio, background, items: Arc::new(Vec::with_capacity(capacity)), fonts: 0 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
+    pub fn shared_items(&self) -> Arc<Vec<DisplayItem>> {
+        Arc::clone(&self.items)
     }
 
     /// The font registry version the list's text is laid out and painted with: the number of fonts
@@ -937,13 +950,13 @@ impl DisplayList {
 
     /// The items, mutable: a caller may fill in an image's [`ImageItem::pixels`] before the list is painted.
     pub fn items_mut(&mut self) -> &mut [DisplayItem] {
-        &mut self.items
+        Arc::make_mut(&mut self.items).as_mut_slice()
     }
 
     /// Visits every item in paint order, the items of the shader pictures nested in them included (a transition's
     /// `from` and the lists nested in it), so a pass over the pictures a list draws sees each one.
     pub fn visit(&self, f: &mut impl FnMut(&DisplayItem)) {
-        for item in &self.items {
+        for item in self.items.iter() {
             f(item);
             if let Some(from) = shader_from(item) {
                 from.visit(f);
@@ -954,7 +967,7 @@ impl DisplayList {
     /// The mutable [`DisplayList::visit`]. A nested picture is copied on write (`Arc::make_mut`) only when it is shared,
     /// so the list that recorded it never sees the changes.
     pub fn visit_mut(&mut self, f: &mut impl FnMut(&mut DisplayItem)) {
-        for item in &mut self.items {
+        for item in Arc::make_mut(&mut self.items) {
             f(item);
             if let Some(from) = shader_from_mut(item) {
                 Arc::make_mut(from).visit_mut(f);
@@ -964,7 +977,7 @@ impl DisplayList {
 
     /// Append an item.
     pub fn push(&mut self, item: DisplayItem) {
-        self.items.push(item);
+        Arc::make_mut(&mut self.items).push(item);
     }
 
     /// The number of items.
@@ -982,38 +995,66 @@ impl DisplayList {
     /// Equal scenes hash equal regardless of the node ids the engine allocated; a changed color,
     /// geometry, text or image key changes the digest.
     pub fn hash(&self) -> [u8; 32] {
-        let mut h = HashWriter(blake3::Hasher::new());
+        let mut h = HashWriter::new();
         h.u32(HASH_VERSION);
         h.size(self.size);
         h.f32(self.pixel_ratio);
         h.rgba(self.background);
         h.u32(self.items.len() as u32);
-        for item in &self.items {
+        for item in self.items.iter() {
             hash_item(&mut h, item);
         }
         h.u32(self.fonts);
-        *h.0.finalize().as_bytes()
+        h.finish()
     }
 }
 
 /// A canonical byte writer: fixed-width, little endian, floats by bit pattern.
-struct HashWriter(blake3::Hasher);
+const HASH_STAGE: usize = 4096;
+
+struct HashWriter {
+    hasher: blake3::Hasher,
+    stage: [u8; HASH_STAGE],
+    staged: usize,
+}
 
 impl HashWriter {
+    fn new() -> Self {
+        Self { hasher: blake3::Hasher::new(), stage: [0; HASH_STAGE], staged: 0 }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        if self.staged + bytes.len() > HASH_STAGE {
+            self.hasher.update(&self.stage[..self.staged]);
+            self.staged = 0;
+            if bytes.len() > HASH_STAGE {
+                self.hasher.update(bytes);
+                return;
+            }
+        }
+        self.stage[self.staged..self.staged + bytes.len()].copy_from_slice(bytes);
+        self.staged += bytes.len();
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        self.hasher.update(&self.stage[..self.staged]);
+        *self.hasher.finalize().as_bytes()
+    }
+
     fn u8(&mut self, v: u8) {
-        self.0.update(&[v]);
+        self.update(&[v]);
     }
 
     fn u32(&mut self, v: u32) {
-        self.0.update(&v.to_le_bytes());
+        self.update(&v.to_le_bytes());
     }
 
     fn u64(&mut self, v: u64) {
-        self.0.update(&v.to_le_bytes());
+        self.update(&v.to_le_bytes());
     }
 
     fn f32(&mut self, v: f32) {
-        self.0.update(&v.to_bits().to_le_bytes());
+        self.update(&v.to_bits().to_le_bytes());
     }
 
     fn bool(&mut self, v: bool) {
@@ -1022,7 +1063,7 @@ impl HashWriter {
 
     fn bytes(&mut self, v: &[u8]) {
         self.u32(v.len() as u32);
-        self.0.update(v);
+        self.update(v);
     }
 
     fn str(&mut self, v: &str) {
@@ -1054,7 +1095,7 @@ impl HashWriter {
     }
 
     fn rgba(&mut self, v: Rgba) {
-        self.0.update(&[v.r, v.g, v.b, v.a]);
+        self.update(&[v.r, v.g, v.b, v.a]);
     }
 
     fn matrix(&mut self, v: Matrix) {
@@ -1964,7 +2005,7 @@ mod tests {
             pixels: None,
         };
         let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
-        list.push(DisplayItem::Image(image));
+        list.push(DisplayItem::Image(Box::new(image)));
         let before = list.hash();
         list.set_fonts(1);
         assert_ne!(before, list.hash());
@@ -2102,13 +2143,13 @@ mod tests {
 
     fn canvas_hash(ops: Vec<cv::CanvasOp>, slots: Vec<CanvasValue>) -> [u8; 32] {
         let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
-        list.push(DisplayItem::Canvas(CanvasItem {
+        list.push(DisplayItem::Canvas(Box::new(CanvasItem {
             size: Size::new(10.0, 10.0),
             pixel_ratio: 1.0,
             drawing: Arc::new(cv::Drawing { ops, ..Default::default() }),
             slots,
             rtl: false,
-        }));
+        })));
         list.hash()
     }
 
@@ -2305,7 +2346,7 @@ mod tests {
             pixels: pixels.map(Arc::new),
         };
         let mut list = DisplayList::new(Size::new(10.0, 10.0), 1.0, Rgba::BLACK);
-        list.push(DisplayItem::Image(image));
+        list.push(DisplayItem::Image(Box::new(image)));
         list
     }
 
@@ -2336,5 +2377,59 @@ mod tests {
         let shown = format!("{pixels:?}");
         assert!(shown.contains("8 bytes"), "{shown}");
         assert!(!shown.contains('7'), "{shown}");
+    }
+
+    fn golden_sample(images: usize, rects: usize) -> DisplayList {
+        let mut list = DisplayList::new(Size::new(320.0, 200.0), 2.0, Rgba::new(1, 2, 3, 255));
+        for index in 0..rects {
+            let f = index as f32;
+            list.push(DisplayItem::FillRect {
+                rect: Rect::new(f, f * 0.5, 10.0 + f, 4.0),
+                paint: Paint::solid(Rgba::new(index as u8, 9, 9, 200)),
+            });
+        }
+        for index in 0..images {
+            let data: Vec<u8> = (0..5000 + index * 3000).map(|byte| (byte * 31 + index) as u8).collect();
+            list.push(DisplayItem::Image(Box::new(ImageItem {
+                rect: Rect::new(0.0, 0.0, 64.0, 64.0),
+                radii: Radii::default(),
+                key: Arc::from(format!("memory://{index}")),
+                data: Some(Arc::from(data)),
+                fit: ImageFit::Stretch,
+                natural_size: None,
+                position_x: AxisPosition::CENTER,
+                position_y: AxisPosition::CENTER,
+                opacity: 1.0,
+                tint: None,
+                blur: 0.0,
+                pixels: None,
+            })));
+        }
+        list
+    }
+
+    #[test]
+    fn the_staged_hash_is_the_digest_master_computed_byte_by_byte() {
+        let golden = [
+            (0, 1, "ca6e4d26ae94690ea2dc8ffd6a867901cdaebd0f5a6d37b8718bd91aa2dbc442"),
+            (0, 400, "9e2cb18196d57fcfdf70ff88acbbb94a0bd639f78d7336680e5c54906ab26e12"),
+            (2, 3, "80a337864d8770c12682670a836acbbcc8819b525a663d5de23cbde7c9871df4"),
+            (3, 300, "99f72970470d08fd574bde82596af3c2b80b91242ddd977c66b03145fb3f40da"),
+        ];
+        for (images, rects, expected) in golden {
+            let hash: String = golden_sample(images, rects).hash().iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(hash, expected, "{images} images, {rects} rects");
+        }
+    }
+
+    #[test]
+    fn a_display_item_is_at_most_104_bytes_and_a_clone_of_a_list_shares_its_items() {
+        assert!(std::mem::size_of::<DisplayItem>() <= 104, "{} bytes", std::mem::size_of::<DisplayItem>());
+        let list = golden_sample(1, 4);
+        let copy = list.clone();
+        assert!(Arc::ptr_eq(&list.shared_items(), &copy.shared_items()));
+        let mut changed = copy.clone();
+        changed.push(DisplayItem::Save);
+        assert_eq!((list.len(), changed.len()), (5, 6), "a push copies only the list it changes");
     }
 }

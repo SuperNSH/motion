@@ -256,7 +256,7 @@ mod tests {
 
     fn canvas_list() -> DisplayList {
         let mut list = DisplayList::new(Size::new(32.0, 16.0), 1.0, Rgba::BLACK);
-        list.push(DisplayItem::Image(ImageItem {
+        list.push(DisplayItem::Image(Box::new(ImageItem {
             rect: Rect::new(0.0, 0.0, 32.0, 16.0),
             radii: Radii::default(),
             key: Arc::from(format!("{WEBGPU_VIEW_PREFIX}{CONTEXT}")),
@@ -269,7 +269,7 @@ mod tests {
             tint: None,
             blur: 0.0,
             pixels: None,
-        }));
+        })));
         list
     }
 

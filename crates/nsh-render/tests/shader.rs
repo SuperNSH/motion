@@ -92,7 +92,7 @@ fn a_solid_program_fills_its_box_exactly() {
     let mut painter = painter(&gpu);
     let mut list = list(20, 10, Rgba::BLACK);
     let fill = item(layer(RED, ShaderRole::Fill), 20.0, 10.0);
-    list.push(DisplayItem::ShaderFill { item: fill, radii: Radii::uniform(0.0) });
+    list.push(DisplayItem::ShaderFill { item: Box::new(fill), radii: Radii::uniform(0.0) });
     let out = paint(&mut painter, &list).expect("paints");
     for y in 0..10 {
         for x in 0..20 {
@@ -107,7 +107,7 @@ fn uv_runs_left_to_right_and_top_to_bottom() {
     let mut painter = painter(&gpu);
     let mut list = list(20, 10, Rgba::BLACK);
     list.push(DisplayItem::ShaderFill {
-        item: item(layer(GRADIENT, ShaderRole::Fill), 20.0, 10.0),
+        item: Box::new(item(layer(GRADIENT, ShaderRole::Fill), 20.0, 10.0)),
         radii: Radii::uniform(0.0),
     });
     let out = paint(&mut painter, &list).expect("paints");
@@ -128,7 +128,7 @@ fn a_uniform_colour_reaches_the_program() {
     let values: [(Arc<str>, UniformValue); 1] = [("color".into(), UniformValue::Color(Color(0x3366ccff)))];
     let layer = ShaderLayer::new(shader, &values, &mut Vec::new()).with_role(ShaderRole::Fill);
     let mut list = list(8, 8, Rgba::BLACK);
-    list.push(DisplayItem::ShaderFill { item: item(layer, 8.0, 8.0), radii: Radii::uniform(0.0) });
+    list.push(DisplayItem::ShaderFill { item: Box::new(item(layer, 8.0, 8.0)), radii: Radii::uniform(0.0) });
     let out = paint(&mut painter, &list).expect("paints");
     assert!(near(pixel(&out, 8, 4, 4), [0x33, 0x66, 0xcc, 0xff], 1), "{:?}", pixel(&out, 8, 4, 4));
 }
@@ -143,7 +143,7 @@ fn the_built_ins_are_the_size_the_time_and_the_scale() {
     fill.scale = 2.0;
     fill.time_s = 0.25;
     let mut list = DisplayList::new(Size { width: 200.0, height: 100.0 }, 2.0, Rgba::TRANSPARENT);
-    list.push(DisplayItem::ShaderFill { item: fill, radii: Radii::uniform(0.0) });
+    list.push(DisplayItem::ShaderFill { item: Box::new(fill), radii: Radii::uniform(0.0) });
     let out = paint(&mut painter, &list).expect("paints");
     // Straight RGBA after premultiplication: red 1, green 0.5, blue 0.25 at alpha 0.5.
     assert!(near(pixel(&out, 200, 100, 50), [255, 128, 64, 128], 3), "{:?}", pixel(&out, 200, 100, 50));
@@ -160,7 +160,7 @@ fn a_half_transparent_output_blends_over_what_is_behind() {
     });
     let half = "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0, 0.0, 0.0, 0.5); }";
     list.push(DisplayItem::ShaderFill {
-        item: item(layer(half, ShaderRole::Fill), 10.0, 10.0),
+        item: Box::new(item(layer(half, ShaderRole::Fill), 10.0, 10.0)),
         radii: Radii::uniform(0.0),
     });
     let out = paint(&mut painter, &list).expect("paints");
@@ -172,7 +172,9 @@ fn an_effect_samples_the_children_it_wraps() {
     let Some(gpu) = gpu() else { return };
     let mut painter = painter(&gpu);
     let mut list = list(10, 10, Rgba::BLACK);
-    list.push(DisplayItem::SaveLayerShader { item: item(layer(INVERT_CONTENT, ShaderRole::Effect), 10.0, 10.0) });
+    list.push(DisplayItem::SaveLayerShader {
+        item: Box::new(item(layer(INVERT_CONTENT, ShaderRole::Effect), 10.0, 10.0)),
+    });
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 10.0, 10.0),
         paint: Paint::solid(Rgba::new(255, 0, 0, 255)),
@@ -190,7 +192,7 @@ fn an_effect_draws_its_overflow_beyond_the_box() {
     effect.overflow = 4.0;
     let mut list = DisplayList::new(Size { width: 40.0, height: 40.0 }, 1.0, Rgba::TRANSPARENT);
     list.push(DisplayItem::Translate { x: 8.0, y: 8.0 });
-    list.push(DisplayItem::SaveLayerShader { item: effect });
+    list.push(DisplayItem::SaveLayerShader { item: Box::new(effect) });
     list.push(DisplayItem::RestoreLayer);
     let out = paint(&mut painter, &list).expect("paints");
     assert_eq!(pixel(&out, 40, 6, 6), [0, 255, 0, 255], "inside the overflow ring");
@@ -203,7 +205,7 @@ fn an_effect_inside_an_opacity_group_is_faded_with_it() {
     let mut painter = painter(&gpu);
     let mut list = list(10, 10, Rgba::BLACK);
     list.push(DisplayItem::SaveLayerAlpha { alpha: 0.5 });
-    list.push(DisplayItem::SaveLayerShader { item: item(layer(GREEN, ShaderRole::Effect), 10.0, 10.0) });
+    list.push(DisplayItem::SaveLayerShader { item: Box::new(item(layer(GREEN, ShaderRole::Effect), 10.0, 10.0)) });
     list.push(DisplayItem::RestoreLayer);
     list.push(DisplayItem::Restore);
     let out = paint(&mut painter, &list).expect("paints");
@@ -228,7 +230,7 @@ fn a_transition_mixes_its_two_pictures_at_its_progress() {
     );
     transition.from = Some(Arc::new(before));
     let mut list = list(10, 10, Rgba::BLACK);
-    list.push(DisplayItem::SaveLayerShader { item: transition });
+    list.push(DisplayItem::SaveLayerShader { item: Box::new(transition) });
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 10.0, 10.0),
         paint: Paint::solid(Rgba::new(0, 0, 255, 255)),
@@ -248,8 +250,8 @@ fn a_fill_reads_what_is_behind_its_box() {
         paint: Paint::solid(Rgba::new(255, 0, 0, 255)),
     });
     let fill = item(layer(INVERT_BACKDROP, ShaderRole::Fill), 10.0, 10.0);
-    list.push(DisplayItem::ShaderBackdrop { item: fill.clone() });
-    list.push(DisplayItem::ShaderFill { item: fill, radii: Radii::uniform(0.0) });
+    list.push(DisplayItem::ShaderBackdrop { item: Box::new(fill.clone()) });
+    list.push(DisplayItem::ShaderFill { item: Box::new(fill), radii: Radii::uniform(0.0) });
     let out = paint(&mut painter, &list).expect("paints");
     assert!(near(pixel(&out, 10, 5, 5), [0, 255, 255, 255], 2), "{:?}", pixel(&out, 10, 5, 5));
 }
@@ -263,7 +265,7 @@ fn a_program_whose_uniforms_do_not_fit_fails_the_paint() {
     let mut fill = item(layer(source, ShaderRole::Fill), 8.0, 8.0);
     fill.words = Arc::from(Vec::new());
     let mut list = list(8, 8, Rgba::BLACK);
-    list.push(DisplayItem::ShaderFill { item: fill, radii: Radii::uniform(0.0) });
+    list.push(DisplayItem::ShaderFill { item: Box::new(fill), radii: Radii::uniform(0.0) });
     let error = paint(&mut painter, &list).expect_err("the paint fails");
     assert_eq!(error.code(), "ERR_RENDER_SHADER");
     assert!(error.to_string().contains("uniforms"), "{error}");
@@ -274,7 +276,7 @@ fn a_list_with_a_shader_fails_without_a_gpu_handle() {
     let mut painter = Painter::new();
     let mut list = list(8, 8, Rgba::BLACK);
     list.push(DisplayItem::ShaderFill {
-        item: item(layer(RED, ShaderRole::Fill), 8.0, 8.0),
+        item: Box::new(item(layer(RED, ShaderRole::Fill), 8.0, 8.0)),
         radii: Radii::uniform(0.0),
     });
     let error = paint(&mut painter, &list).expect_err("no GPU");
@@ -287,7 +289,7 @@ fn wave() -> DisplayList {
     let mut fill = item(layer(source, ShaderRole::Fill), 64.0, 48.0);
     fill.time_s = 0.3;
     let mut list = list(64, 48, Rgba::BLACK);
-    list.push(DisplayItem::ShaderFill { item: fill, radii: Radii::uniform(0.0) });
+    list.push(DisplayItem::ShaderFill { item: Box::new(fill), radii: Radii::uniform(0.0) });
     list
 }
 
@@ -322,12 +324,12 @@ fn a_backdrop_is_the_picture_before_the_box_draws() {
     });
     let fill = item(layer(INVERT_BACKDROP, ShaderRole::Fill), 10.0, 10.0);
     // The box's own red background draws after the backdrop is taken, so the program reads the blue behind it.
-    list.push(DisplayItem::ShaderBackdrop { item: fill.clone() });
+    list.push(DisplayItem::ShaderBackdrop { item: Box::new(fill.clone()) });
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 10.0, 10.0),
         paint: Paint::solid(Rgba::new(255, 0, 0, 255)),
     });
-    list.push(DisplayItem::ShaderFill { item: fill, radii: Radii::uniform(0.0) });
+    list.push(DisplayItem::ShaderFill { item: Box::new(fill), radii: Radii::uniform(0.0) });
     let out = paint(&mut painter, &list).expect("paints");
     assert!(near(pixel(&out, 10, 5, 5), [255, 255, 0, 255], 2), "{:?}", pixel(&out, 10, 5, 5));
 }
@@ -340,7 +342,7 @@ fn a_screen_program_starts_from_the_scene_background() {
     let mut list = list(10, 10, white);
     let mut screen = item(layer(INVERT_CONTENT, ShaderRole::Screen), 10.0, 10.0);
     screen.clear = white;
-    list.push(DisplayItem::SaveLayerShader { item: screen });
+    list.push(DisplayItem::SaveLayerShader { item: Box::new(screen) });
     list.push(DisplayItem::RestoreLayer);
     let out = paint(&mut painter, &list).expect("paints");
     assert!(near(pixel(&out, 10, 5, 5), [0, 0, 0, 255], 2), "{:?}", pixel(&out, 10, 5, 5));
@@ -354,7 +356,7 @@ fn a_failed_paint_leaves_no_clip_for_the_next_list() {
     failing.push(DisplayItem::Save);
     failing.push(DisplayItem::ClipRect(Rect::new(0.0, 0.0, 1.0, 1.0)));
     failing.push(DisplayItem::ShaderFill {
-        item: item(layer(RED, ShaderRole::Fill), 8.0, 8.0),
+        item: Box::new(item(layer(RED, ShaderRole::Fill), 8.0, 8.0)),
         radii: Radii::uniform(0.0),
     });
     assert!(paint(&mut painter, &failing).is_err());
@@ -376,7 +378,7 @@ fn an_effect_is_drawn_at_pixel_ratio_two() {
     let mut effect = item(layer(INVERT_CONTENT, ShaderRole::Effect), 10.0, 10.0);
     effect.scale = 2.0;
     let mut list = DisplayList::new(Size { width: 20.0, height: 20.0 }, 2.0, Rgba::BLACK);
-    list.push(DisplayItem::SaveLayerShader { item: effect });
+    list.push(DisplayItem::SaveLayerShader { item: Box::new(effect) });
     list.push(DisplayItem::FillRect {
         rect: Rect::new(0.0, 0.0, 20.0, 20.0),
         paint: Paint::solid(Rgba::new(255, 0, 0, 255)),
@@ -404,7 +406,7 @@ fn an_error_another_thread_raises_on_the_shared_device_does_not_fail_a_shader_fr
     let mut painter = painter(&gpu);
     let mut list = list(8, 8, Rgba::BLACK);
     list.push(DisplayItem::ShaderFill {
-        item: item(layer(RED, ShaderRole::Fill), 8.0, 8.0),
+        item: Box::new(item(layer(RED, ShaderRole::Fill), 8.0, 8.0)),
         radii: Radii::uniform(0.0),
     });
     let out = paint(&mut painter, &list).expect("the other thread's error is not this frame's");

@@ -412,7 +412,7 @@ mod tests {
     }
 
     fn carrier(hash: &str, width: u32, height: u32, visible: bool) -> DisplayItem {
-        DisplayItem::Image(ImageItem {
+        DisplayItem::Image(Box::new(ImageItem {
             rect: Rect::new(0.0, 0.0, if visible { 64.0 } else { 0.0 }, 48.0),
             radii: Radii::default(),
             key: Arc::from(format!("{CARRIER}{hash}/{width}x{height}")),
@@ -425,7 +425,7 @@ mod tests {
             tint: None,
             blur: 0.0,
             pixels: None,
-        })
+        }))
     }
 
     #[test]
