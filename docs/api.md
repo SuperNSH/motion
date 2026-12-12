@@ -495,7 +495,7 @@ import "./fonts/Brand-Bold.ttf";
 ## WebGPU canvases
 
 `import { Canvas, useCanvasRef } from "nsh-webgpu"` works in a composition without installing anything: the build bundles
-[nsh-webgpu](https://github.com/SuperNSH/webgpu) at the pinned `0cf9b5a` and puts `navigator.gpu` and the `GPU*` globals in
+[nsh-webgpu](https://github.com/SuperNSH/webgpu) at the pinned `568900e` and puts `navigator.gpu` and the `GPU*` globals in
 place. In a render, `Canvas` is headless. `ref.getContext("webgpu")` returns a context sized to the canvas box times
 `--scale`, `configure`, `getCurrentTexture` and `present` work as in a browser, and the frame a render shows is the last
 one presented when the composition's frame settles. Draw in an `effect` that reads `useCurrentFrame()`, and hold the first

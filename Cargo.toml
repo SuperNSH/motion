@@ -21,7 +21,7 @@ nsh-core = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73", featu
 nsh-engine = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
 nsh-gpu = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
 nsh-js = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-webgpu = { git = "https://github.com/SuperNSH/webgpu", rev = "0cf9b5a", default-features = false }
+nsh-webgpu = { git = "https://github.com/SuperNSH/webgpu", rev = "568900e", default-features = false }
 base64 = "0.22"
 blake3 = "1"
 ctrlc = { version = "3", features = ["termination"] }
