@@ -9,14 +9,25 @@ use skia_safe::{
 use crate::{RenderError, gpu::SHARED_TEXTURE_USAGES, gpu_context::SharedGpuContext};
 
 const RESOURCE_CACHE_BYTES: usize = 512 << 20;
+const POOLED_TEXTURES: usize = 16;
 
 pub(crate) struct GpuLane {
     shared: &'static SharedGpuContext,
     context: DirectContext,
     textures: Vec<Texture>,
-    frame: u64,
+    pub(crate) frame: u64,
     accumulator: Option<(Surface, (i32, i32))>,
-    held: Vec<wgpu::Texture>,
+    pub(crate) held: Vec<wgpu::Texture>,
+    borrowed: Vec<Borrowed>,
+    pool: Vec<wgpu::Texture>,
+    pooled: Vec<wgpu::Texture>,
+}
+
+// why: one BackendTexture per image keeps Skia's layout tracking in one MutableTextureState and restores it once.
+struct Borrowed {
+    texture: wgpu::Texture,
+    backend: BackendTexture,
+    images: [Option<Image>; 2],
 }
 
 struct Texture {
@@ -32,7 +43,17 @@ impl GpuLane {
         let shared = SharedGpuContext::get().map_err(error)?;
         let mut context = shared.direct_context().map_err(error)?;
         context.set_resource_cache_limit(RESOURCE_CACHE_BYTES);
-        Ok(Self { shared, context, textures: Vec::new(), frame: 0, accumulator: None, held: Vec::new() })
+        Ok(Self {
+            shared,
+            context,
+            textures: Vec::new(),
+            frame: 0,
+            accumulator: None,
+            held: Vec::new(),
+            borrowed: Vec::new(),
+            pool: Vec::new(),
+            pooled: Vec::new(),
+        })
     }
 
     pub(crate) fn shared(&self) -> &'static SharedGpuContext {
@@ -93,9 +114,24 @@ impl GpuLane {
         self.context.flush_submit_and_sync_cpu().is_ok()
     }
 
-    pub(crate) fn shared_texture(&self, (width, height): (u32, u32)) -> wgpu::Texture {
-        let device = self.shared.device();
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+    pub(crate) fn shared_texture(&mut self, size: (u32, u32)) -> wgpu::Texture {
+        let texture = match self.pool.iter().position(|texture| (texture.width(), texture.height()) == size) {
+            Some(index) => {
+                let texture = self.pool.swap_remove(index);
+                // why: wgpu tracks a reused texture as last sampled; a clear pass returns the Vulkan image to a color attachment.
+                if self.shared.backend() != wgpu::Backend::Metal {
+                    self.clear(&texture);
+                }
+                texture
+            }
+            None => self.new_texture(size),
+        };
+        self.pooled.push(texture.clone());
+        texture
+    }
+
+    pub(crate) fn new_texture(&self, (width, height): (u32, u32)) -> wgpu::Texture {
+        let texture = self.shared.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("nsh shader picture"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
@@ -105,8 +141,13 @@ impl GpuLane {
             usage: SHARED_TEXTURE_USAGES,
             view_formats: &[],
         });
+        self.clear(&texture);
+        texture
+    }
+
+    fn clear(&self, texture: &wgpu::Texture) {
         let view = texture.create_view(&Default::default());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let mut encoder = self.shared.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         // why: wgpu zero-fills a texture it never wrote before sampling it, which would erase what Skia drew.
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("nsh shader picture"),
@@ -126,7 +167,6 @@ impl GpuLane {
         });
         let _queue = self.shared.lock_queue();
         self.shared.queue().submit([encoder.finish()]);
-        texture
     }
 
     pub(crate) fn texture_surface(&mut self, texture: &wgpu::Texture) -> Option<Surface> {
@@ -151,23 +191,55 @@ impl GpuLane {
     }
 
     pub(crate) fn texture_image(&mut self, texture: &wgpu::Texture, premultiplied: bool) -> Option<Image> {
-        let backend = backend_texture(self.shared, texture)?;
+        let index = match self.borrowed.iter().position(|borrowed| borrowed.texture == *texture) {
+            Some(index) => index,
+            None => {
+                let backend = backend_texture(self.shared, texture)?;
+                self.held.push(texture.clone());
+                self.borrowed.push(Borrowed { texture: texture.clone(), backend, images: [None, None] });
+                self.borrowed.len() - 1
+            }
+        };
+        let borrowed = &mut self.borrowed[index];
+        if let Some(image) = &borrowed.images[usize::from(premultiplied)] {
+            return Some(image.clone());
+        }
         let alpha = if premultiplied { AlphaType::Premul } else { AlphaType::Unpremul };
         let image = gpu::images::borrow_texture_from(
             &mut self.context,
-            &backend,
+            &borrowed.backend,
             SurfaceOrigin::TopLeft,
             ColorType::RGBA8888,
             alpha,
             None,
         )?;
-        self.held.push(texture.clone());
+        borrowed.images[usize::from(premultiplied)] = Some(image.clone());
         Some(image)
     }
 
     pub(crate) fn release_held(&mut self) {
+        self.restore_borrowed();
         self.held.clear();
+        for texture in self.pooled.drain(..) {
+            if self.pool.len() < POOLED_TEXTURES {
+                self.pool.push(texture);
+            }
+        }
         let _ = self.shared.device().poll(wgpu::PollType::Poll);
+    }
+
+    // why: Skia leaves a sampled Vulkan image in SHADER_READ_ONLY_OPTIMAL, while wgpu and the next borrow expect a color attachment.
+    fn restore_borrowed(&mut self) {
+        let borrowed = std::mem::take(&mut self.borrowed);
+        let Some(state) = handed_back_state(self.shared).filter(|_| !borrowed.is_empty()) else {
+            return;
+        };
+        let _queue = self.shared.lock_queue();
+        let _ = self.context.flush_and_submit();
+        for borrowed in &borrowed {
+            self.context.set_backend_texture_state(&borrowed.backend, &state);
+        }
+        self.context.submit(None);
     }
 
     pub(crate) fn texture(
@@ -321,4 +393,26 @@ fn backend_texture(_shared: &SharedGpuContext, _texture: &wgpu::Texture) -> Opti
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::MutableTextureState> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GpuLane;
+
+    #[test]
+    fn a_texture_borrowed_twice_in_a_frame_is_wrapped_once() {
+        let Ok(mut lane) = GpuLane::open() else {
+            return;
+        };
+        let texture = lane.shared_texture((8, 8));
+        let first = lane.texture_image(&texture, true).expect("a borrowed image");
+        let again = lane.texture_image(&texture, true).expect("the image again");
+        let unpremultiplied = lane.texture_image(&texture, false).expect("an unpremultiplied image");
+        assert_eq!(first.unique_id(), again.unique_id(), "a repeat borrow reuses the image");
+        assert_ne!(first.unique_id(), unpremultiplied.unique_id());
+        assert_eq!(lane.borrowed.len(), 1, "one backend texture, and one restore, per image");
+        assert_eq!(lane.held.len(), 1);
+        lane.release_held();
+        assert!(lane.borrowed.is_empty());
+    }
 }

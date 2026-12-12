@@ -488,14 +488,14 @@ import "./fonts/Brand-Bold.ttf";
 
 ## 3D scenes
 
-`Scene3D`, `Mesh`, `Group3D`, `Light`, `Surface3D`, `Line3D`, `Text3D`, `projectToScreen`, `orbit`, `turntable` and `materials` draw a 3D scene per frame on the CPU via `nsh-motion-3d`, so a frame is the same bytes at any painter count on one machine (see the reference page for what differs across machines). Props are read when the scene paints, so an expression such as `frame()` animates. The exports, their props and the geometry arguments are in [three.md](../skills/nsh-motion/reference/three.md).
+`Scene3D`, `Mesh`, `Group3D`, `Light`, `Surface3D`, `Line3D`, `Text3D`, `projectToScreen`, `orbit`, `turntable` and `materials` draw a 3D scene per frame with `nsh-motion-3d`: on the GPU when the GPU painter paints the frame (`--renderer gpu`, or `auto` on a frame that shows a scene), otherwise with its CPU rasterizer. Either way a frame is the same bytes at any painter count on one machine; GPU and CPU frames are close, not byte-identical (see the reference page for what differs across machines). Props are read when the scene paints, so an expression such as `frame()` animates. The exports, their props and the geometry arguments are in [three.md](../skills/nsh-motion/reference/three.md).
 
 `nsh-motion-3d` decodes glTF base-color textures from PNG, JPEG and WebP (embedded GLB `bufferView` images, `data:` URIs and external URIs via `load_gltf_from_path`/`load_gltf_with_base`) as well as PNG, JPEG and WebP textures on `material.map` (both `data:` URIs in `nsh-motion-3d` and resolved asset/file paths in `ThreeScenes`' `Loader::texture` via `Texture::from_encoded`), applying glTF sampler wrap modes (`Repeat`, `ClampToEdge`, `MirroredRepeat`), filters (`Linear`, `Nearest`) and `alphaMode` (`Auto`, `Opaque`, `Mask { cutoff }`, `Blend`). Its `FontBook` (`register_bytes`, `register_named`, `load_file` backed by `skrifa`) and `text_contours` / `text_mesh` support multiline text (`\n`, `line_height`, `align`) and custom TTF/OTF fonts in `nsh-motion-3d`; TSX `<Text3D>` and `three-text` support multiline strings (`lineHeight` default `1.25`, `align`: `"left" | "center" | "right"`), registered families via `font` / `fontFamily`, local/asset font files via `fontPath` / `fontSrc`, and inline base64 / `data:` URIs via `fontData`.
 
 ## WebGPU canvases
 
 `import { Canvas, useCanvasRef } from "nsh-webgpu"` works in a composition without installing anything: the build bundles
-[nsh-webgpu](https://github.com/SuperNSH/webgpu) at the pinned `39c3308` and puts `navigator.gpu` and the `GPU*` globals in
+[nsh-webgpu](https://github.com/SuperNSH/webgpu) at the pinned `0cf9b5a` and puts `navigator.gpu` and the `GPU*` globals in
 place. In a render, `Canvas` is headless. `ref.getContext("webgpu")` returns a context sized to the canvas box times
 `--scale`, `configure`, `getCurrentTexture` and `present` work as in a browser, and the frame a render shows is the last
 one presented when the composition's frame settles. Draw in an `effect` that reads `useCurrentFrame()`, and hold the first
@@ -526,8 +526,8 @@ return <Canvas ref={canvas} style={{ width: 1920, height: 1080 }} />;
 
 - `getPreferredCanvasFormat()` is `rgba8unorm` in a render. `bgra8unorm` and the `-srgb` variants also draw; other
   formats fail the frame.
-- On macOS (Metal) `requestDevice` returns the device Skia Ganesh paints with. With `--renderer gpu`, or `auto` once a
-  canvas is on screen, the painter draws an `rgba8unorm` canvas from its texture with no readback. The CPU painter, and
+- On macOS (Metal) `requestDevice` returns the device Skia Ganesh paints with. With `--renderer gpu`, or `auto` on a
+  frame that shows a canvas, the painter draws an `rgba8unorm` canvas from its texture with no readback. The CPU painter, and
   every other format, read the frame back once. On Vulkan the canvas gets its own device and is always read back.
 - Canvas frames count as premultiplied: an `opaque` canvas should write alpha 1.
 - A frame is a function of the frame index only if the drawing is. GPU output can differ between GPUs by a rounding step; it

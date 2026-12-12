@@ -18,6 +18,7 @@ skia-safe.workspace = true
 pollster.workspace = true
 wgpu.workspace = true
 blake3.workspace = true
+log.workspace = true
 nsh-gpu.workspace = true
 
 # rust-skia publishes no Linux or Windows binary for the CPU-only key; ganesh+vulkan is the

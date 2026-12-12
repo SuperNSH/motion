@@ -24,10 +24,10 @@ Skia; `nsh-media` encodes the frames with ffmpeg, or with the platform's own enc
 ## Toolchain
 
 - Edition 2024, `rust-version` 1.97. CI pins 1.99.1.
-- `skia-safe = "=0.157.0"` with `textlayout`, `svg` and `webp`. On Apple arm64 this feature set matches a
-  published prebuilt binary. Linux and Windows have no published asset with exactly this set, so
-  `nsh-render` adds `ganesh` and `vulkan` there (the smallest published superset) and CI downloads Skia
-  (`docs/progress/CI-fix.md`). The Windows leg has not had a green run yet.
+- `skia-safe` is the vendored `nsh-skia-safe = "=0.158.0"` with `textlayout`, `svg` and `webp`; `nsh-render`
+  adds `ganesh` and `metal` on macOS, and `ganesh` and `vulkan` on Linux and Windows. It stays vendored until
+  the upstream fixes it carries are released ([docs/plans/upstream-switches.md](docs/plans/upstream-switches.md)).
+  The Windows leg has not had a green run yet.
 - NSH crates are pinned exactly (`=0.9.0`) in the root `[workspace.dependencies]`. `.github/workflows/nsh-main.yml`
   patches them to a checkout of `longbridge/nsh` main nightly; it is not a required check.
 - `ffmpeg` and `ffprobe` are runtime dependencies of `nsh-media`, never linked. Override the binaries with

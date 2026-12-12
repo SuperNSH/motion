@@ -134,6 +134,21 @@ fn the_gpu_and_cpu_renderers_paint_different_bytes_for_a_heavy_scene() {
 }
 
 #[test]
+fn auto_moves_to_the_gpu_on_the_first_frame_that_gains_from_it_for_any_painter_count() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("gpu-late");
+    let auto = hashes_of("gpu-late.tsx", Renderer::Auto, 1, dir.path());
+    assert_eq!(auto, hashes_of("gpu-late.tsx", Renderer::Auto, 4, dir.path()), "1 and 4 painters");
+    let cpu = hashes_of("gpu-late.tsx", Renderer::Cpu, 1, dir.path());
+    let gpu = hashes_of("gpu-late.tsx", Renderer::Gpu, 1, dir.path());
+    assert_ne!(cpu[1], gpu[1], "the renderers paint the blurred frames differently");
+    assert_eq!(auto[0], cpu[0], "the title card stays on the CPU");
+    assert_eq!(auto[1..], gpu[1..], "the blurred frames are painted on the GPU");
+}
+
+#[test]
 fn a_3d_scene_on_the_gpu_hashes_the_same_frames_for_any_painter_count() {
     if !have_gpu() {
         return;

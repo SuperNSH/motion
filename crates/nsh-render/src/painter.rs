@@ -46,6 +46,7 @@ const PARAGRAPH_CACHE_LIMIT: usize = 1024;
 const FONT_CACHE_BYTES: usize = 64 << 20;
 const RESOURCE_CACHE_BYTES: usize = 256 << 20;
 const MIN_PREFIX_LEN: usize = 4;
+const FROM_PICTURES: usize = 4;
 static CACHE_LIMITS: Once = Once::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +65,14 @@ struct PrefixSnapshot {
     items: Vec<DisplayItem>,
     image: Image,
     skipped: usize,
+}
+
+struct FromPicture {
+    list: Arc<DisplayList>,
+    size: (u32, u32),
+    offset_bits: u32,
+    clear: scene::Rgba,
+    frame: RenderedFrame,
 }
 
 struct PrevDisplayList {
@@ -103,6 +112,8 @@ pub struct Painter {
     shader_readbacks: usize,
     lane: Option<GpuLane>,
     texture_source: Option<Arc<dyn TextureSource>>,
+    resident: HashMap<usize, wgpu::Texture>,
+    from_pictures: Vec<FromPicture>,
 }
 
 impl Default for Painter {
@@ -137,6 +148,8 @@ impl Painter {
             shader_readbacks: 0,
             lane: None,
             texture_source: None,
+            resident: HashMap::new(),
+            from_pictures: Vec::new(),
         }
     }
 
@@ -152,14 +165,10 @@ impl Painter {
         self.texture_source = Some(source);
     }
 
-    fn resident_texture(&self, pixels: &Arc<Pixels>) -> Option<wgpu::Texture> {
-        let (lane, source) = (self.lane.as_ref()?, self.texture_source.as_ref()?);
-        source.texture(pixels, lane.shared())?.ok()
-    }
-
     fn invalidate_prefix_cache(&mut self) {
         self.prefix_cache = None;
         self.prev_list = None;
+        self.from_pictures.clear();
     }
 
     pub fn set_font_registry(&mut self, registry: Arc<FontRegistry>) {
@@ -249,10 +258,9 @@ impl Painter {
         };
         let (width, height) = frame_bytes(first, out)?;
         let _queue = shared.lock_queue();
-        self.accumulate_parts(parts, total, (width, height))?;
-        let read = self.lane_mut().read_accumulator(out);
-        self.lane_mut().release_held();
-        if !read {
+        let read = self.accumulate_parts(parts, total, (width, height)).map(|()| self.lane_mut().read_accumulator(out));
+        self.end_lane_frame();
+        if !read? {
             return Err(RenderError::Readback { width: width as u32, height: height as u32 });
         }
         Ok(())
@@ -275,17 +283,15 @@ impl Painter {
         let height = first.size().height.round().max(1.0) as i32;
         let failed = RenderError::Readback { width: width as u32, height: height as u32 };
         let _queue = shared.lock_queue();
-        self.accumulate_parts(parts, total, (width, height))?;
-        let lane = self.lane_mut();
-        let (mut target, texture) = lane
-            .io_surface_target(io_surface, (width, height), Some(skia_safe::ColorSpace::new_srgb()))
-            .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?;
-        let resolved = lane.resolve_accumulator_into(&mut target);
-        let finished = resolved && lane.finish_on_gpu();
-        lane.release_held();
-        drop(target);
-        drop(texture);
-        if !finished {
+        let finished = self.accumulate_parts(parts, total, (width, height)).and_then(|()| {
+            let lane = self.lane_mut();
+            let (mut target, _texture) = lane
+                .io_surface_target(io_surface, (width, height), Some(skia_safe::ColorSpace::new_srgb()))
+                .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?;
+            Ok(lane.resolve_accumulator_into(&mut target) && lane.finish_on_gpu())
+        });
+        self.end_lane_frame();
+        if !finished? {
             return Err(failed);
         }
         Ok(())
@@ -302,7 +308,6 @@ impl Painter {
             let mut surface = self.draw_list(list, false)?;
             let added = self.lane_mut().accumulate(&mut surface, *weight as f32 / total.max(1) as f32);
             self.surface = Some(surface);
-            self.lane_mut().end_frame();
             if !added {
                 self.invalidate_prefix_cache();
                 return Err(RenderError::Readback { width: size.0 as u32, height: size.1 as u32 });
@@ -322,17 +327,12 @@ impl Painter {
         let Some(lane) = self.lane.as_mut() else {
             return Err(RenderError::GpuRenderer { message: "a CPU painter cannot draw into an IOSurface".to_owned() });
         };
-        let (target, texture) = lane
+        let (target, _texture) = lane
             .io_surface_target(io_surface, (width, height), None)
             .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?;
-        let surface = self.draw_list_on(list, true, Some(target))?;
-        let lane = self.lane_mut();
-        let finished = lane.finish_on_gpu();
-        lane.end_frame();
-        lane.release_held();
-        drop(surface);
-        drop(texture);
-        if !finished {
+        let finished = self.draw_list_on(list, true, Some(target)).map(|_surface| self.lane_mut().finish_on_gpu());
+        self.end_lane_frame();
+        if !finished? {
             self.invalidate_prefix_cache();
             return Err(RenderError::Readback { width: width as u32, height: height as u32 });
         }
@@ -343,18 +343,58 @@ impl Painter {
         self.lane.as_mut().expect("a GPU painter's lane")
     }
 
-    fn paint_as(&mut self, list: &DisplayList, out: &mut [u8], alpha: AlphaType) -> Result<(), RenderError> {
-        let (width, height) = frame_bytes(list, out)?;
-        let _queue = self.lane.as_ref().map(|lane| lane.shared().lock_queue());
-        let mut surface = self.draw_list(list, alpha == AlphaType::Premul)?;
-        let info = ImageInfo::new((width, height), ColorType::RGBA8888, alpha, None);
-        let read = surface.read_pixels(&info, out, (width * 4) as usize, (0, 0));
-        self.surface = Some(surface);
+    // why: the list holds every Arc<Pixels> for the frame, so its address names one picture until the frame ends.
+    fn load_pixels(&mut self, list: &DisplayList) -> Result<(), RenderError> {
+        self.resident.clear();
+        let source = self.lane.as_ref().zip(self.texture_source.as_ref());
+        let resident = &mut self.resident;
+        let mut failure = None;
+        list.visit(&mut |item| {
+            let DisplayItem::Image(image) = item else {
+                return;
+            };
+            let Some(pixels) = &image.pixels else {
+                return;
+            };
+            if failure.is_some() || resident.contains_key(&pixels_key(pixels)) {
+                return;
+            }
+            match source.and_then(|(lane, source)| source.texture(pixels, lane.shared())) {
+                Some(Ok(texture)) => {
+                    resident.insert(pixels_key(pixels), texture);
+                }
+                Some(Err(message)) => failure = Some(RenderError::GpuRenderer { message }),
+                None => {
+                    if let Err(message) = pixels.rgba.load() {
+                        failure =
+                            Some(RenderError::ImageDecode { key: image.key.to_string(), message: message.to_owned() });
+                    }
+                }
+            }
+        });
+        failure.map_or(Ok(()), Err)
+    }
+
+    // why: every exit of a composition frame, failed or not, must let go of the textures it borrowed.
+    fn end_lane_frame(&mut self) {
+        self.resident.clear();
         if let Some(lane) = &mut self.lane {
             lane.end_frame();
             lane.release_held();
         }
-        if !read {
+    }
+
+    fn paint_as(&mut self, list: &DisplayList, out: &mut [u8], alpha: AlphaType) -> Result<(), RenderError> {
+        let (width, height) = frame_bytes(list, out)?;
+        let _queue = self.lane.as_ref().map(|lane| lane.shared().lock_queue());
+        let read = self.draw_list(list, alpha == AlphaType::Premul).map(|mut surface| {
+            let info = ImageInfo::new((width, height), ColorType::RGBA8888, alpha, None);
+            let read = surface.read_pixels(&info, out, (width * 4) as usize, (0, 0));
+            self.surface = Some(surface);
+            read
+        });
+        self.end_lane_frame();
+        if !read? {
             self.invalidate_prefix_cache();
             return Err(RenderError::Readback { width: width as u32, height: height as u32 });
         }
@@ -381,7 +421,7 @@ impl Painter {
         if self.fonts.sync(&self.registry, version) {
             self.paragraphs.clear();
         }
-        load_pixels(list, |pixels| self.resident_texture(pixels).is_some())?;
+        self.load_pixels(list)?;
         self.pixel_ratio = list.pixel_ratio();
         let mut surface = match target.or_else(|| self.surface.take().filter(|_| self.surface_size == (width, height)))
         {
@@ -684,9 +724,9 @@ impl Painter {
             return self.draw_items(canvas, content);
         }
         let offset = item.overflow * item.scale;
-        let picture = self.picture(content, width, height, offset, item.clear)?;
+        let picture = self.picture(content, width, height, offset, item.clear, false)?;
         let from = match &item.from {
-            Some(list) => Some(self.picture(list.items(), width, height, offset, item.clear)?),
+            Some(list) => Some(self.transition_from(list, width, height, offset, item.clear)?),
             None => None,
         };
         let frame = self.frame_of(item, Some(&picture), from.as_ref(), backdrop.as_ref())?;
@@ -720,6 +760,34 @@ impl Painter {
         Ok(frame)
     }
 
+    // why: a transition's from list is recorded once when it starts, so its picture holds for every frame it runs.
+    fn transition_from(
+        &mut self,
+        list: &Arc<DisplayList>,
+        width: u32,
+        height: u32,
+        offset: f32,
+        clear: scene::Rgba,
+    ) -> Result<RenderedFrame, RenderError> {
+        let size = (width, height);
+        let held = self.from_pictures.iter().find(|held| {
+            held.size == size
+                && held.offset_bits == offset.to_bits()
+                && held.clear == clear
+                && (Arc::ptr_eq(&held.list, list) || display_list_eq(&held.list, list))
+        });
+        if let Some(held) = held {
+            return Ok(held.frame.clone());
+        }
+        let frame = self.picture(list.items(), width, height, offset, clear, true)?;
+        if self.from_pictures.len() >= FROM_PICTURES {
+            self.from_pictures.remove(0);
+        }
+        let offset_bits = offset.to_bits();
+        self.from_pictures.push(FromPicture { list: Arc::clone(list), size, offset_bits, clear, frame: frame.clone() });
+        Ok(frame)
+    }
+
     fn picture(
         &mut self,
         items: &[DisplayItem],
@@ -727,10 +795,12 @@ impl Painter {
         height: u32,
         offset: f32,
         clear: scene::Rgba,
+        kept: bool,
     ) -> Result<RenderedFrame, RenderError> {
         let (w, h) = (width as i32, height as i32);
         let resident = self.lane.as_mut().map(|lane| {
-            let texture = lane.shared_texture((width, height));
+            // why: a pooled texture is drawn over by the next frame, so a picture kept across frames needs its own.
+            let texture = if kept { lane.new_texture((width, height)) } else { lane.shared_texture((width, height)) };
             lane.texture_surface(&texture).map(|surface| (texture, surface))
         });
         let (mut surface, texture) = match resident {
@@ -804,6 +874,7 @@ impl Painter {
         let lane = self.lane_mut();
         let texture = lane.shared_texture((width, height));
         let mut target = lane.texture_surface(&texture).ok_or(RenderError::Surface { width, height })?;
+        target.canvas().clear(Color::TRANSPARENT);
         if !inside.is_empty() {
             // SAFETY: the canvas belongs to a surface that outlives this call; the handle adds its own reference.
             let mut source = unsafe { canvas.surface() }.ok_or_else(|| failed.clone())?;
@@ -929,8 +1000,8 @@ impl Painter {
             return;
         }
         let resident = item.pixels.as_ref().and_then(|pixels| {
-            let texture = self.resident_texture(pixels)?;
-            self.lane.as_mut()?.texture_image(&texture, pixels.premultiplied)
+            let texture = self.resident.get(&pixels_key(pixels))?;
+            self.lane.as_mut()?.texture_image(texture, pixels.premultiplied)
         });
         let image = match (&item.pixels, resident.clone()) {
             (_, Some(image)) => image,
@@ -1217,19 +1288,8 @@ fn raise_cache_limits() {
     });
 }
 
-fn load_pixels(list: &DisplayList, resident: impl Fn(&Arc<Pixels>) -> bool) -> Result<(), RenderError> {
-    let mut failure = None;
-    list.visit(&mut |item| {
-        if let DisplayItem::Image(image) = item
-            && let Some(pixels) = &image.pixels
-            && failure.is_none()
-            && !resident(pixels)
-            && let Err(message) = pixels.rgba.load()
-        {
-            failure = Some(RenderError::ImageDecode { key: image.key.to_string(), message: message.to_owned() });
-        }
-    });
-    failure.map_or(Ok(()), Err)
+fn pixels_key(pixels: &Arc<Pixels>) -> usize {
+    Arc::as_ptr(pixels) as usize
 }
 
 fn pixel_image(pixels: &Pixels) -> Option<Image> {
@@ -2550,5 +2610,136 @@ mod tests {
         let mut out = vec![0u8; 160 * 120 * 4];
         let error = Painter::new().paint_blended(&[(list, 1)], 1, &mut out).expect_err("a CPU painter refuses");
         assert_eq!(error.code(), crate::code::GPU_RENDERER);
+    }
+    struct Resident {
+        calls: std::sync::atomic::AtomicUsize,
+        answer: Result<wgpu::Texture, String>,
+    }
+
+    impl TextureSource for Resident {
+        fn texture(&self, _pixels: &Arc<Pixels>, _shared: &SharedGpuContext) -> Option<Result<wgpu::Texture, String>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(self.answer.clone())
+        }
+    }
+
+    fn resident(
+        painter: &mut Painter,
+        answer: impl FnOnce(&wgpu::Device) -> Result<wgpu::Texture, String>,
+    ) -> Arc<Resident> {
+        let device = painter.lane_mut().shared().device();
+        let source = Arc::new(Resident { calls: Default::default(), answer: answer(device) });
+        painter.set_texture_source(source.clone());
+        source
+    }
+
+    fn picture_texture(device: &wgpu::Device) -> Result<wgpu::Texture, String> {
+        Ok(device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("a resident picture"),
+            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: crate::gpu::SHARED_TEXTURE_USAGES,
+            view_formats: &[],
+        }))
+    }
+
+    fn resident_image_list() -> DisplayList {
+        let mut list = DisplayList::new(SceneSize::new(16.0, 16.0), 1.0, Rgba::BLACK);
+        list.push(DisplayItem::Image(ImageItem {
+            rect: SceneRect::new(0.0, 0.0, 16.0, 16.0),
+            radii: Radii::default(),
+            key: Arc::from("a resident picture"),
+            data: None,
+            fit: ImageFit::Stretch,
+            natural_size: None,
+            position_x: AxisPosition::CENTER,
+            position_y: AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+            pixels: Some(Arc::new(Pixels {
+                width: 4,
+                height: 4,
+                rgba: Arc::new(vec![255; 64]).into(),
+                premultiplied: true,
+            })),
+        }));
+        list
+    }
+
+    #[test]
+    fn a_texture_source_that_fails_fails_the_gpu_paint() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        resident(&mut gpu, |_| Err("the scene's texture is gone".to_owned()));
+        let error = gpu.paint(&resident_image_list(), &mut vec![0u8; 16 * 16 * 4]).expect_err("the paint fails");
+        assert_eq!(error.code(), crate::code::GPU_RENDERER);
+        assert!(error.to_string().contains("the scene's texture is gone"), "{error}");
+    }
+
+    #[test]
+    fn a_resident_image_is_asked_for_its_texture_once_a_frame() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let source = resident(&mut gpu, picture_texture);
+        gpu.paint(&resident_image_list(), &mut vec![0u8; 16 * 16 * 4]).expect("a GPU paint");
+        assert_eq!(source.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_failed_gpu_paint_lets_go_of_the_textures_it_borrowed() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        resident(&mut gpu, picture_texture);
+        let mut list = resident_image_list();
+        list.push(DisplayItem::RestoreLayer);
+        gpu.paint(&list, &mut vec![0u8; 16 * 16 * 4]).expect_err("a RestoreLayer with no layer fails");
+        assert!(gpu.lane_mut().held.is_empty(), "{} textures held", gpu.lane_mut().held.len());
+    }
+
+    #[test]
+    fn a_gpu_blend_ends_one_frame_for_all_its_sub_frames() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let parts: Vec<(DisplayList, u32)> = (0..4).map(|frame| (filtered_scene(frame), 1)).collect();
+        gpu.paint_blended(&parts, 4, &mut vec![0u8; 160 * 120 * 4]).expect("a GPU blend");
+        assert_eq!(gpu.lane_mut().frame, 1);
+    }
+    #[test]
+    fn a_gpu_lane_hands_a_picture_texture_out_again_once_its_frame_is_over() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let lane = gpu.lane_mut();
+        let first = lane.shared_texture((8, 8));
+        lane.release_held();
+        assert_eq!(lane.shared_texture((8, 8)), first);
+        assert_ne!(lane.shared_texture((8, 8)), first, "a texture in use this frame is not handed out twice");
+    }
+    #[test]
+    fn a_transition_paints_its_from_picture_once_for_all_its_frames() {
+        let shaders = Gpu::lazy();
+        if !shaders.available() {
+            return;
+        }
+        let mut cpu = Painter::new();
+        cpu.set_gpu(Arc::clone(&shaders));
+        let mut out = vec![0u8; 160 * 120 * 4];
+        cpu.paint(&shader_scene(0), &mut out).expect("a CPU paint");
+        let first = cpu.shader_readbacks;
+        cpu.paint(&shader_scene(1), &mut out).expect("a CPU paint");
+        assert_eq!(cpu.shader_readbacks - first, first - 1, "the second frame reuses the from picture");
+        let mut fresh = Painter::new();
+        fresh.set_gpu(shaders);
+        let mut expected = vec![0u8; 160 * 120 * 4];
+        fresh.paint(&shader_scene(1), &mut expected).expect("a fresh CPU paint");
+        assert_eq!(out, expected);
     }
 }

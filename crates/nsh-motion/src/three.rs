@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
-    Arc, Mutex, OnceLock, PoisonError, Weak,
+    Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak,
     atomic::{AtomicUsize, Ordering},
 };
 
@@ -21,7 +21,9 @@ const MAX_DESCRIPTION_BYTES: usize = 64 << 20;
 const MAX_SCENE_BYTES: usize = 8 << 20;
 const MAX_RENDERED: usize = 8;
 
-static GPU_PICTURES: Mutex<Vec<(Weak<Pixels>, Arc<GpuPicture>)>> = Mutex::new(Vec::new());
+type ByPixels<T> = Mutex<HashMap<usize, (Weak<Pixels>, T)>>;
+
+static GPU_PICTURES: LazyLock<ByPixels<Arc<GpuPicture>>> = LazyLock::new(Mutex::default);
 
 struct GpuPicture {
     scene: Arc<Scene>,
@@ -37,8 +39,8 @@ impl TextureSource for ThreeTextures {
         let picture = GPU_PICTURES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
+            .get(&(Arc::as_ptr(pixels) as usize))
+            .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
             .map(|(_, picture)| picture.clone())?;
         Some(picture.texture.get_or_init(|| render_on_gpu(&picture, shared)).clone())
     }
@@ -60,9 +62,10 @@ fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu
 
 fn hold_for_gpu(pixels: &Arc<Pixels>, scene: Arc<Scene>) {
     let mut pictures = GPU_PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
-    pictures.retain(|(held, _)| held.strong_count() > 0);
+    // why: a freed picture's address can be reused, so dead entries go before the key is taken again.
+    pictures.retain(|_, (held, _)| held.strong_count() > 0);
     let picture = GpuPicture { scene, width: pixels.width, height: pixels.height, texture: OnceLock::new() };
-    pictures.push((Arc::downgrade(pixels), Arc::new(picture)));
+    pictures.insert(Arc::as_ptr(pixels) as usize, (Arc::downgrade(pixels), Arc::new(picture)));
 }
 
 pub(crate) struct ThreeScenes {
