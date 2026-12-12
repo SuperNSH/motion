@@ -19,7 +19,7 @@ pub use gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame};
 pub use gpu_context::{NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GpuViews, ViewsDevice};
 pub use images::ImageStore;
-pub use painter::Painter;
+pub use painter::{Painter, TextureSource};
 pub use text::{
     ShapedBox, ShapedLine, ShapedText, SkiaPrepared, SkiaTextEngine, SkiaTextLayout, TextShape, TextShaper,
 };

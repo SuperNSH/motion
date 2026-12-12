@@ -186,7 +186,7 @@ fn sky(environment: Environment, direction: Vec3) -> Vec3 {
     }
 }
 
-fn project(environment: Environment) -> [Vec3; 9] {
+pub(crate) fn project(environment: Environment) -> [Vec3; 9] {
     let mut coefficients = [Vec3::ZERO; 9];
     if environment == Environment::None {
         return coefficients;

@@ -30,7 +30,7 @@ nsh-bundler = { workspace = true }
 nsh-core = { workspace = true, features = ["shader"] }
 nsh-engine = { workspace = true }
 nsh-js = { workspace = true }
-nsh-motion-3d = { path = "../nsh-motion-3d" }
+nsh-motion-3d = { path = "../nsh-motion-3d", features = ["gpu"] }
 nsh-media = { path = "../nsh-media" }
 nsh-render = { path = "../nsh-render" }
 nsh-scene = { path = "../nsh-scene" }
@@ -47,6 +47,7 @@ tempfile = { workspace = true }
 toml = { workspace = true }
 rustls = { workspace = true }
 ureq = { workspace = true }
+wgpu = { workspace = true }
 two-face = { workspace = true }
 zstd = { workspace = true }
 

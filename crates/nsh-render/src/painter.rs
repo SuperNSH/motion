@@ -42,6 +42,7 @@ use crate::{
     canvas::{self, SvgImage},
     fonts::{FontRegistry, FontSet},
     gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame, picture_size},
+    gpu_context::SharedGpuContext,
     gpu_lane::GpuLane,
     hash::Fnv,
     images::{Asset, ImageStore, Key},
@@ -82,6 +83,10 @@ struct PrevDisplayList {
     items: Vec<DisplayItem>,
 }
 
+pub trait TextureSource: Send + Sync {
+    fn texture(&self, pixels: &Arc<Pixels>, shared: &SharedGpuContext) -> Option<Result<wgpu::Texture, String>>;
+}
+
 /// Paints display lists with Skia's CPU raster backend.
 pub struct Painter {
     plus_darker: Blender,
@@ -105,6 +110,7 @@ pub struct Painter {
     prefix_snapshots: usize,
     shader_readbacks: usize,
     lane: Option<GpuLane>,
+    texture_source: Option<Arc<dyn TextureSource>>,
 }
 
 impl Default for Painter {
@@ -139,6 +145,7 @@ impl Painter {
             prefix_snapshots: 0,
             shader_readbacks: 0,
             lane: None,
+            texture_source: None,
         }
     }
 
@@ -148,6 +155,15 @@ impl Painter {
 
     pub fn is_gpu(&self) -> bool {
         self.lane.is_some()
+    }
+
+    pub fn set_texture_source(&mut self, source: Arc<dyn TextureSource>) {
+        self.texture_source = Some(source);
+    }
+
+    fn resident_texture(&self, pixels: &Arc<Pixels>) -> Option<wgpu::Texture> {
+        let (lane, source) = (self.lane.as_ref()?, self.texture_source.as_ref()?);
+        source.texture(pixels, lane.shared())?.ok()
     }
 
     fn invalidate_prefix_cache(&mut self) {
@@ -394,7 +410,7 @@ impl Painter {
         if self.fonts.sync(&self.registry, version) {
             self.paragraphs.clear();
         }
-        load_pixels(list)?;
+        load_pixels(list, |pixels| self.resident_texture(pixels).is_some())?;
         self.pixel_ratio = list.pixel_ratio();
         let mut surface = match target.or_else(|| self.surface.take().filter(|_| self.surface_size == (width, height)))
         {
@@ -957,15 +973,20 @@ impl Painter {
         if item.rect.width <= 0.0 || item.rect.height <= 0.0 || item.opacity <= 0.0 {
             return;
         }
-        let image = match &item.pixels {
-            Some(pixels) => match pixel_image(pixels) {
+        let resident = item.pixels.as_ref().and_then(|pixels| {
+            let texture = self.resident_texture(pixels)?;
+            self.lane.as_mut()?.texture_image(&texture, pixels.premultiplied)
+        });
+        let image = match (&item.pixels, resident.clone()) {
+            (_, Some(image)) => image,
+            (Some(pixels), None) => match pixel_image(pixels) {
                 Some(image) => image,
                 None => {
                     self.skipped += 1;
                     return;
                 }
             },
-            None => match self.image_asset(&item.key, item.data.as_deref()) {
+            (None, None) => match self.image_asset(&item.key, item.data.as_deref()) {
                 Ok(Asset::Svg(svg)) => {
                     self.draw_svg(canvas, item, &svg);
                     return;
@@ -982,6 +1003,7 @@ impl Painter {
         // A pixel image drawn smaller than it is gets mipmaps, so that a fine pattern averages instead of aliasing.
         let minified = target.width < image.width() as f32 || target.height < image.height() as f32;
         let (image, mipmap) = match (&item.pixels, &mut self.lane) {
+            _ if resident.is_some() => (image, if minified { MipmapMode::Linear } else { MipmapMode::None }),
             (Some(pixels), Some(lane)) => match lane.texture(pixels, minified, || Some(image)) {
                 Some(texture) => (texture, if minified { MipmapMode::Linear } else { MipmapMode::None }),
                 None => {
@@ -1249,12 +1271,13 @@ fn raise_cache_limits() {
     });
 }
 
-fn load_pixels(list: &DisplayList) -> Result<(), RenderError> {
+fn load_pixels(list: &DisplayList, resident: impl Fn(&Arc<Pixels>) -> bool) -> Result<(), RenderError> {
     let mut failure = None;
     list.visit(&mut |item| {
         if let DisplayItem::Image(image) = item
             && let Some(pixels) = &image.pixels
             && failure.is_none()
+            && !resident(pixels)
             && let Err(message) = pixels.rgba.load()
         {
             failure = Some(RenderError::ImageDecode { key: image.key.to_string(), message: message.to_owned() });

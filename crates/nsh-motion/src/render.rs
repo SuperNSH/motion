@@ -2603,7 +2603,9 @@ fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
                     | DisplayItem::SaveLayerShader { .. }
                     | DisplayItem::ShaderFill { .. } => true,
                     DisplayItem::BoxShadow(shadow) => shadow.blur >= HEAVY_SHADOW_BLUR,
-                    DisplayItem::Image(image) => image.key.starts_with("gpu:"),
+                    DisplayItem::Image(image) => {
+                        image.key.starts_with("gpu:") || image.key.starts_with(crate::three::RESOLVED)
+                    }
                     _ => false,
                 };
             });
@@ -2629,6 +2631,7 @@ fn lane_painter(
     painter.set_font_registry(fonts);
     painter.set_gpu(gpu);
     painter.set_image_store(images.clone());
+    painter.set_texture_source(Arc::new(crate::three::ThreeTextures));
     Ok(painter)
 }
 

@@ -20,9 +20,13 @@ fn have_gpu() -> bool {
 }
 
 fn hashes_at(renderer: Renderer, workers: usize, dir: &Path) -> Vec<String> {
-    let tag = format!("{renderer:?}-{workers}");
+    hashes_of("gpu-heavy.tsx", renderer, workers, dir)
+}
+
+fn hashes_of(entry: &str, renderer: Renderer, workers: usize, dir: &Path) -> Vec<String> {
+    let tag = format!("{entry}-{renderer:?}-{workers}");
     let hashes = dir.join(format!("{tag}.txt"));
-    let mut job = RenderJob::new(fixture("gpu-heavy.tsx"), dir.join(format!("{tag}.mp4")));
+    let mut job = RenderJob::new(fixture(entry), dir.join(format!("{tag}.mp4")));
     job.renderer = renderer;
     job.concurrency = Some(workers);
     job.frame_hashes = Some(hashes.clone());
@@ -33,8 +37,12 @@ fn hashes_at(renderer: Renderer, workers: usize, dir: &Path) -> Vec<String> {
 }
 
 fn png_frames(renderer: Renderer, dir: &Path) -> Vec<(u32, u32, Vec<u8>)> {
-    let out = dir.join(format!("{renderer:?}"));
-    let mut job = FramesJob::new(fixture("gpu-heavy.tsx"), &out);
+    png_frames_of("gpu-heavy.tsx", renderer, dir)
+}
+
+fn png_frames_of(entry: &str, renderer: Renderer, dir: &Path) -> Vec<(u32, u32, Vec<u8>)> {
+    let out = dir.join(format!("{entry}-{renderer:?}"));
+    let mut job = FramesJob::new(fixture(entry), &out);
     job.renderer = renderer;
     render_frames(&job, |_| {}).expect("renders the frames");
     let mut files: Vec<PathBuf> =
@@ -121,6 +129,35 @@ fn the_gpu_and_cpu_renderers_paint_different_bytes_for_a_heavy_scene() {
     let dir = scratch("gpu-distinct");
     assert_ne!(hashes_at(Renderer::Cpu, 2, dir.path()), hashes_at(Renderer::Gpu, 2, dir.path()));
     assert_eq!(hashes_at(Renderer::Auto, 2, dir.path()), hashes_at(Renderer::Gpu, 2, dir.path()));
+}
+
+#[test]
+fn a_3d_scene_on_the_gpu_hashes_the_same_frames_for_any_painter_count() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("gpu-3d-workers");
+    let one = hashes_of("gpu-3d.tsx", Renderer::Gpu, 1, dir.path());
+    assert_eq!(one, hashes_of("gpu-3d.tsx", Renderer::Gpu, 4, dir.path()));
+    assert_ne!(one, hashes_of("gpu-3d.tsx", Renderer::Cpu, 1, dir.path()), "the GPU draws the 3D scene itself");
+}
+
+#[test]
+fn a_3d_scene_on_the_gpu_matches_the_cpu_rasterizer_within_psnr_and_ssim() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("gpu-3d-parity");
+    let cpu = png_frames_of("gpu-3d.tsx", Renderer::Cpu, dir.path());
+    let gpu = png_frames_of("gpu-3d.tsx", Renderer::Gpu, dir.path());
+    assert_eq!(cpu.len(), 8);
+    assert_eq!(cpu.len(), gpu.len());
+    for (index, ((width, height, a), (_, _, b))) in cpu.iter().zip(&gpu).enumerate() {
+        let channels = a.len() / (*width as usize * *height as usize);
+        let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
+        eprintln!("3D frame {index}: {db:.2} dB, SSIM {similar:.5}");
+        assert!(db >= 37.0 && similar >= 0.99, "frame {index}: {db:.2} dB, SSIM {similar:.5}");
+    }
 }
 
 #[cfg(target_os = "macos")]

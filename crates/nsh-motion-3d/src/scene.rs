@@ -104,7 +104,7 @@ impl Mesh {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextureWrap {
     #[default]
     Repeat,
@@ -112,7 +112,7 @@ pub enum TextureWrap {
     MirroredRepeat,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TextureFilter {
     #[default]
     Linear,

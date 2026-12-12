@@ -1,6 +1,6 @@
 [package]
 name = "nsh-motion-3d"
-description = "Deterministic CPU renderer for nsh-motion 3D scenes: meshes, physically based shading, shadows and anti-aliasing."
+description = "Deterministic renderer for nsh-motion 3D scenes on the CPU or on wgpu: meshes, physically based shading, shadows and anti-aliasing."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+gpu = ["dep:wgpu", "dep:pollster"]
+
 [dependencies]
 base64 = { workspace = true }
 glam = "0.30"
@@ -19,6 +22,12 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 image-webp = "0.2"
 serde_json = { workspace = true }
 skrifa = { workspace = true }
+pollster = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
+blake3 = { workspace = true }
+nsh-motion-3d = { path = ".", features = ["gpu"] }
 png = { workspace = true }
+pollster = { workspace = true }
+wgpu = { workspace = true }
