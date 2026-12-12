@@ -7,7 +7,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         Arc, LazyLock, Mutex, PoisonError, Weak,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -39,8 +39,6 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 const STAGING_BUFFERS: usize = 4;
 
-// why: keys are unique in the process, so frames of different renders or workers never share a key.
-static NEXT_FRAME: AtomicU64 = AtomicU64::new(0);
 type ByPixels = Mutex<HashMap<usize, (Weak<Pixels>, wgpu::Texture)>>;
 
 static DRAWN: LazyLock<ByPixels> = LazyLock::new(Mutex::default);
@@ -51,6 +49,8 @@ static STAGING: Mutex<Vec<wgpu::Buffer>> = Mutex::new(Vec::new());
 pub struct GpuViews {
     views: BTreeMap<u32, RenderView>,
     readbacks: Arc<AtomicUsize>,
+    /// The number the next frame's key takes: counted per render, so a render's display lists hash the same each run.
+    next_frame: u64,
 }
 
 /// A view's renderer and its frame.
@@ -174,6 +174,7 @@ impl GpuViews {
                     format: FORMAT,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 });
@@ -181,7 +182,9 @@ impl GpuViews {
                 let mut encoder =
                     device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nsh GPU view") });
                 let mut events = Vec::new();
-                {
+                // why: a renderer that draws nothing must show transparent pixels, never what the memory held.
+                target_pass(&mut encoder, &target, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT));
+                let done = {
                     let mut frame = GpuFrame::new(GpuFrameParts::new(
                         device,
                         queue,
@@ -194,8 +197,13 @@ impl GpuViews {
                         &mut events,
                     ));
                     view.renderer.render(&mut frame);
-                }
+                    frame.take_on_gpu_done()
+                };
+                restore_attachment_layout(shared, &mut encoder, &target);
                 queue.submit([encoder.finish()]);
+                if !done.is_empty() {
+                    queue.on_submitted_work_done(move || done.into_iter().for_each(|callback| callback()));
+                }
                 (texture, events)
             })
         });
@@ -207,7 +215,8 @@ impl GpuViews {
                 return Err(RenderError::GpuView { id, message: format!("its renderer panicked: {message}") });
             }
         };
-        view.frame = Some(shown(texture, &self.readbacks));
+        view.frame = Some(shown(texture, &self.readbacks, self.next_frame));
+        self.next_frame += 1;
         view.dirty = false;
         Ok(events)
     }
@@ -219,7 +228,7 @@ impl GpuViews {
 }
 
 /// A drawn texture as a display list shows it: pixels that read it back only when they are loaded.
-fn shown(texture: wgpu::Texture, readbacks: &Arc<AtomicUsize>) -> ShownFrame {
+fn shown(texture: wgpu::Texture, readbacks: &Arc<AtomicUsize>, number: u64) -> ShownFrame {
     let (width, height) = (texture.width(), texture.height());
     let (source, readbacks) = (texture.clone(), Arc::clone(readbacks));
     let rgba = PixelBytes::lazy(move || {
@@ -238,7 +247,7 @@ fn shown(texture: wgpu::Texture, readbacks: &Arc<AtomicUsize>) -> ShownFrame {
     drawn.retain(|_, (held, _)| held.strong_count() > 0);
     drawn.insert(Arc::as_ptr(&pixels) as usize, (Arc::downgrade(&pixels), texture));
     drop(drawn);
-    let key = format!("{GPU_VIEW_FRAME}{}", NEXT_FRAME.fetch_add(1, Ordering::Relaxed));
+    let key = format!("{GPU_VIEW_FRAME}{number}");
     (key.into(), pixels)
 }
 
@@ -282,6 +291,7 @@ fn read_back(shared: &SharedGpuContext, texture: &wgpu::Texture) -> Result<Vec<u
         },
         texture.size(),
     );
+    restore_attachment_layout(shared, &mut encoder, &texture.create_view(&Default::default()));
     let submission = {
         let _queue = shared.lock_queue();
         shared.queue().submit([encoder.finish()])
@@ -318,10 +328,34 @@ fn read_back(shared: &SharedGpuContext, texture: &wgpu::Texture) -> Result<Vec<u
     Ok(rgba)
 }
 
+fn target_pass(encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("nsh GPU view target"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+        })],
+        ..Default::default()
+    });
+}
+
+// why: Ganesh wraps the VkImage as a colour attachment, so a sample or copy must not leave it in another layout.
+fn restore_attachment_layout(
+    shared: &SharedGpuContext,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+) {
+    if shared.backend() == wgpu::Backend::Vulkan {
+        target_pass(encoder, target, wgpu::LoadOp::Load);
+    }
+}
+
 fn staging_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     let mut staging = STAGING.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(index) = staging.iter().position(|buffer| buffer.size() == size) {
-        return staging.swap_remove(index);
+        return staging.remove(index);
     }
     drop(staging);
     device.create_buffer(&wgpu::BufferDescriptor {
@@ -392,8 +426,8 @@ mod tests {
         views
     }
 
-    fn list_of((key, pixels): ShownFrame) -> DisplayList {
-        let mut list = DisplayList::new(ListSize::new(70.0, 8.0), 1.0, Rgba::BLACK);
+    fn list_of((key, pixels): ShownFrame, background: Rgba) -> DisplayList {
+        let mut list = DisplayList::new(ListSize::new(70.0, 8.0), 1.0, background);
         list.push(DisplayItem::Image(ImageItem {
             rect: Rect::new(0.0, 0.0, 70.0, 8.0),
             radii: Radii::default(),
@@ -425,7 +459,7 @@ mod tests {
         gpu.set_texture_source(Arc::new(GpuViewTextures));
         let mut views = views_with(wgpu::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }, false);
         views.draw(1, size(px(70.0), px(8.0)), 1.0, 0.0).expect("the view draws");
-        let list = list_of(views.frame(1).expect("a frame"));
+        let list = list_of(views.frame(1).expect("a frame"), Rgba::BLACK);
         let (mut on_gpu, mut on_cpu) = (vec![0u8; 70 * 8 * 4], vec![0u8; 70 * 8 * 4]);
         gpu.paint(&list, &mut on_gpu).expect("a GPU paint");
         gpu.paint(&list, &mut on_gpu).expect("a second GPU paint");
@@ -461,6 +495,108 @@ mod tests {
         let rgba = next.rgba.load().expect("the frame reads back");
         assert_eq!(rgba.len(), 64 * 8 * 4, "rows of 256 bytes are read whole");
         assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| *pixel == [0, 255, 0, 255]));
+    }
+
+    /// Draws nothing, so the frame shows only what `GpuViews::draw` cleared it to.
+    struct Untouched;
+
+    impl GpuRenderer for Untouched {
+        fn render(&mut self, _frame: &mut GpuFrame<'_>) {}
+    }
+
+    /// Clears nothing and asks to hear when the GPU has run its frame.
+    struct Notifies(Arc<std::sync::atomic::AtomicBool>);
+
+    impl GpuRenderer for Notifies {
+        fn render(&mut self, frame: &mut GpuFrame<'_>) {
+            let done = Arc::clone(&self.0);
+            frame.on_gpu_done(move || done.store(true, Ordering::SeqCst));
+        }
+    }
+
+    fn gpu_painter() -> Option<Painter> {
+        match Painter::with_gpu() {
+            Ok(mut painter) => {
+                painter.set_texture_source(Arc::new(GpuViewTextures));
+                Some(painter)
+            }
+            Err(error) => {
+                if cfg!(target_os = "macos") {
+                    panic!("a Mac has a Metal device: {error}");
+                }
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn a_renderer_that_draws_nothing_shows_transparent_pixels_and_a_read_back_frame_still_lends_its_texture() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let at = size(px(70.0), px(8.0));
+        let mut views = GpuViews::new();
+        views.views.insert(1, RenderView::new(Box::new(Untouched), 0.0));
+        views.draw(1, at, 1.0, 0.0).expect("the view draws");
+        let list = list_of(views.frame(1).expect("a frame"), Rgba::TRANSPARENT);
+        let (mut on_gpu, mut on_cpu) = (vec![9u8; 70 * 8 * 4], vec![9u8; 70 * 8 * 4]);
+        gpu.paint(&list, &mut on_gpu).expect("a GPU paint");
+        Painter::new().paint(&list, &mut on_cpu).expect("a CPU paint");
+        assert!(on_gpu.as_chunks::<4>().0.iter().all(|pixel| *pixel == [0, 0, 0, 0]));
+        assert!(on_cpu.as_chunks::<4>().0.iter().all(|pixel| *pixel == [0, 0, 0, 0]));
+
+        let mut views = views_with(wgpu::Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }, false);
+        views.draw(1, at, 1.0, 0.0).expect("the view draws");
+        let list = list_of(views.frame(1).expect("a frame"), Rgba::BLACK);
+        Painter::new().paint(&list, &mut on_cpu).expect("a CPU paint reads the frame back first");
+        gpu.paint(&list, &mut on_gpu).expect("a GPU paint borrows the read-back texture");
+        assert_eq!(views.readbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(on_gpu, on_cpu);
+        assert!(on_gpu.as_chunks::<4>().0.iter().all(|pixel| *pixel == [0, 0, 255, 255]));
+    }
+
+    #[test]
+    fn two_renders_of_the_same_view_show_the_same_frame_keys() {
+        if let Err(error) = SharedGpuContext::get() {
+            if cfg!(target_os = "macos") {
+                panic!("a Mac has a Metal device: {error}");
+            }
+            return;
+        }
+        let frames = || {
+            let mut views = views_with(wgpu::Color::GREEN, true);
+            (0..3)
+                .map(|frame| {
+                    views.draw(1, size(px(70.0), px(8.0)), 1.0, f64::from(frame) / 30.0).expect("the view draws");
+                    views.frame(1).expect("a frame")
+                })
+                .collect::<Vec<_>>()
+        };
+        let (first, second) = (frames(), frames());
+        let keys = |frames: &[ShownFrame]| frames.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&first), keys(&second));
+        for (a, b) in first.into_iter().zip(second) {
+            assert_eq!(list_of(a, Rgba::BLACK).hash(), list_of(b, Rgba::BLACK).hash());
+        }
+    }
+
+    #[test]
+    fn a_renderers_gpu_done_callbacks_run_once_its_frame_has_run() {
+        let shared = match SharedGpuContext::get() {
+            Ok(shared) => shared,
+            Err(error) => {
+                if cfg!(target_os = "macos") {
+                    panic!("a Mac has a Metal device: {error}");
+                }
+                return;
+            }
+        };
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut views = GpuViews::new();
+        views.views.insert(1, RenderView::new(Box::new(Notifies(Arc::clone(&done))), 0.0));
+        views.draw(1, size(px(70.0), px(8.0)), 1.0, 0.0).expect("the view draws");
+        shared.device().poll(wgpu::PollType::wait_indefinitely()).expect("the GPU finishes");
+        assert!(done.load(Ordering::SeqCst), "the callback runs once the submitted frame is done");
     }
 
     #[test]
