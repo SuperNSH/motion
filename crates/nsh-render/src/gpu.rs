@@ -359,8 +359,6 @@ fn read_back(
 fn open_shader_device() -> Result<Device, String> {
     let shared = SharedGpuContext::get()?;
     let (device, queue) = (shared.device().clone(), shared.queue().clone());
-    // why: wgpu panics on an error no scope catches; each render reads its own errors from its scope.
-    device.on_uncaptured_error(Arc::new(|error: wgpu::Error| log::warn!("an uncaptured GPU error: {error}")));
 
     let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
         binding,

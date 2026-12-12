@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
 use skia_safe::gpu::DirectContext;
@@ -49,6 +49,8 @@ impl SharedGpuContext {
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         })?;
+        // why: wgpu panics on an error no scope catches; each user of the device reads its own errors from its scope.
+        device.on_uncaptured_error(Arc::new(|error: wgpu::Error| log::warn!("wgpu uncaptured error: {error}")));
         let backend = adapter.get_info().backend;
         let native = Native::of(&device, &queue);
         Ok(Self { adapter, device, queue, backend, native, queue_lock: Mutex::new(()) })
