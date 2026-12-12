@@ -104,8 +104,10 @@ moment it starts (the whole screen, for a screen transition), so painters need n
 The program runs on one wgpu device per render job (`nsh_render::Gpu`). The device opens on the engine thread at the first
 shader the job needs, so a composition without shaders never touches the GPU. Painters share it: each one builds its own pictures,
 submits work, and polls on its own `submission_index` (`PollType::Wait`) so concurrent painters do not stall on another painter's
-GPU work, and no lock is held while waiting. A program's pipeline is compiled once per program and kept. Frames are
-premultiplied RGBA8, read back as the painter's input.
+GPU work, and no lock is held while waiting. A program's pipeline is compiled once per program and kept. On the CPU painter
+frames are premultiplied RGBA8, read back as the painter's input. On the GPU painter a frame stays a wgpu texture that Ganesh
+borrows (`RenderedFrame::GpuTexture`), and the pictures a program reads are painted by Ganesh into wgpu textures, so nothing is
+read back.
 
 The hash covers each program's hash, its uniform words, its box, scale, progress, overflow and render scale, its
 transition's picture, and `nsh.time` only for a program that reads it. A still shader's held frames repeat.
@@ -244,7 +246,7 @@ is read from its source path, and any other path from the app's directory. The r
 |---|---|---|
 | `crates/nsh-scene` | Retained tree, display list, animation evaluation, stable frame hash | `nsh-core`, `blake3` |
 | `crates/nsh-render` | `SkiaTextEngine` (measurement/layout), `Painter` (CPU raster, tight layer bounds, static-prefix pixel snapshot cache, `ImageStore`) and `Gpu` (shader programs, wgpu per-submission waits) | `nsh-core`, `nsh-scene`, `nsh-gpu`, `skia-safe`, `wgpu`, `pollster`, `blake3` |
-| `crates/nsh-motion-3d` | CPU PBR rasterizer, shadow map, glTF loader (PNG/JPEG/WebP textures, sampler wrap/filter, `alphaMode`), extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `image`, `image-webp`, `base64`, `skrifa`, `serde_json`, `rayon` |
+| `crates/nsh-motion-3d` | CPU PBR rasterizer with a shadow map and, behind `gpu`, a wgpu renderer (2048² PCF shadow map, MSAA, ACES) whose texture Ganesh draws directly; glTF loader (PNG/JPEG/WebP textures, sampler wrap/filter, `alphaMode`), extruded `skrifa` multiline & custom-font `Text3D` | `glam`, `gltf`, `image`, `image-webp`, `base64`, `skrifa`, `serde_json`, `rayon`, `wgpu` (`gpu`) |
 | `crates/nsh-media` | PNG/JPEG/WebP stills, ffmpeg encoder subprocess, native encoders (AVFoundation with `aarch64` NEON BGRA fill in `apple.rs`, Media Foundation on Windows, `gst-launch-1.0` on Linux), audio mixer (`mix.rs`), SIMD NEON/AVX2 NV12 conversion (`yuv.rs`), ordered writer, ffprobe | `png`, `jpeg-encoder`, `serde_json`; `symphonia` on Windows and Linux (and in the tests on macOS); on macOS the `objc2` family and `block2`; on Windows the `windows` crate |
 | `crates/nsh-motion` | TSX bundling (`<Layer>` and authoring modules), frame driver, render pipeline (`--timings`, `--cache`, `--encoder null`), segmented encode, 3D scene/font loader & kit (`PNG`/`JPEG`/`WebP` `material.map`, multiline/custom-font `Text3D`), `review` (`check`, `strip --onion`, `diff`, `bench`), native preview audio (`AudioPlayer` & `PreviewAudioPlayer`), `fonts`/`cache` CLI (`--json`), 9-tool stdio `mcp`, checkpointed `exact` studio, CLI | all of the above, `nsh-engine`, `clap` |
 

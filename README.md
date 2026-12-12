@@ -527,7 +527,7 @@ repeat held stretches via the writer; `--segments` with `--cache` reuses blake3-
 |---|---|
 | `crates/nsh-scene` | Retained view tree, display list, animation evaluation, stable hash |
 | `crates/nsh-render` | Skia text engine and painter (tight layer bounds, static-prefix snapshot cache, shared image store); wgpu for shader programs |
-| `crates/nsh-motion-3d` | CPU PBR 3D rasterizer, shadow map, glTF model and PNG/JPEG/WebP texture loader, extruded `skrifa` Text3D |
+| `crates/nsh-motion-3d` | PBR 3D renderer on the CPU and, with its `gpu` feature, on wgpu (PCF shadow map, MSAA, ACES tone map); glTF model and PNG/JPEG/WebP texture loader, extruded `skrifa` Text3D |
 | `crates/nsh-media` | PNG/JPEG/WebP stills, SIMD NV12 and Apple NEON BGRA conversion, ffmpeg and native encoders, audio mixer, ordered writer, ffprobe |
 | `crates/nsh-motion` | TSX bundling, `<Layer>`, frame driver, render pipeline, review/studio/MCP, CLI |
 
@@ -546,7 +546,11 @@ includes the same three features, so CI downloads Skia instead of building it.
 
 ## Limits (v1)
 
-- Painting is CPU Skia. Shader programs and GPU views run on the GPU (wgpu) and their frames are read back before the paint returns.
+- `--renderer cpu` paints with CPU Skia; `--renderer gpu` (and `auto` for heavy frames) paints with Skia Ganesh on the shared wgpu
+  device. On the GPU painter, shader frames and their input pictures, motion-blur sub-frames and Scene3D pictures stay on the
+  GPU, and on macOS `--encoder native` receives the painted IOSurface pixel buffer. The CPU painter reads shader frames back
+  and draws Scene3D with the CPU rasterizer. GPU and CPU frames are close, not byte-identical. These GPU paths were run on
+  macOS (Metal); the Vulkan code for Linux and Windows compiles but has not been run.
 - A composition that uses a shader needs a GPU adapter; without one its render fails with `ERR_RENDER_SHADER` and the
   message `this composition uses a shader, and no GPU adapter was found`. A software adapter (lavapipe, WARP) counts.
   Shader output can differ by a rounding step between GPUs; it does not differ between runs or worker counts.

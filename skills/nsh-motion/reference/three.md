@@ -1,6 +1,6 @@
 # Three: 3D scenes
 
-Scene3D renders one picture per frame on the CPU, with the nsh-motion-3d crate: the same scene gives the same bytes at any painter count on one machine. Across machines, the platform's sin, cos and pow can differ in the last bit (in Rust and in the JS engine that builds the transforms), so frames are not promised to match byte for byte between machines. Children are declarative. A child registers its pose into the scene when the scene paints, and its props are read then, so an expression such as `args={[0.2 + frame() / 10]}` animates. The scene's `width` and `height` are read once, at mount.
+Scene3D renders one picture per frame with the nsh-motion-3d crate: on the CPU rasterizer under `--renderer cpu`, and on wgpu under the GPU painter, which draws the picture's texture without copying it. Either way the same scene gives the same bytes at any painter count on one machine; the GPU and CPU pictures are close but not byte-identical. Across machines, the platform's sin, cos and pow can differ in the last bit (in Rust and in the JS engine that builds the transforms), so frames are not promised to match byte for byte between machines. Children are declarative. A child registers its pose into the scene when the scene paints, and its props are read then, so an expression such as `args={[0.2 + frame() / 10]}` animates. The scene's `width` and `height` are read once, at mount.
 
 ## Exports
 
