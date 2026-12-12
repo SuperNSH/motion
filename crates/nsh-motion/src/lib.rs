@@ -28,6 +28,7 @@ mod three;
 mod video;
 mod voice;
 pub mod watch;
+mod webgpu_views;
 
 pub use assets::AssetResolver;
 pub use bundle::{Bundle, CompileOptions, DEFAULT_SEED, Extensions, compile, compile_with};

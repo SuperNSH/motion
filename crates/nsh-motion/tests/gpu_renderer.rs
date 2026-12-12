@@ -160,6 +160,44 @@ fn a_3d_scene_on_the_gpu_matches_the_cpu_rasterizer_within_psnr_and_ssim() {
     }
 }
 
+#[test]
+fn a_webgpu_canvas_hashes_the_same_frames_for_any_painter_count_on_either_renderer() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("webgpu-workers");
+    for renderer in [Renderer::Cpu, Renderer::Gpu] {
+        let one = hashes_of("webgpu-canvas.tsx", renderer, 1, dir.path());
+        assert_eq!(one, hashes_of("webgpu-canvas.tsx", renderer, 4, dir.path()), "{renderer:?}");
+        assert_ne!(one[0], one[1], "{renderer:?}: the canvas is animated");
+    }
+    assert_eq!(
+        hashes_of("webgpu-canvas.tsx", Renderer::Auto, 2, dir.path()),
+        hashes_of("webgpu-canvas.tsx", Renderer::Gpu, 2, dir.path()),
+        "auto paints a WebGPU canvas on the GPU"
+    );
+}
+
+#[test]
+fn a_webgpu_canvas_on_the_gpu_matches_the_cpu_renderer_within_psnr_and_ssim() {
+    if !have_gpu() {
+        return;
+    }
+    let dir = scratch("webgpu-parity");
+    let cpu = png_frames_of("webgpu-canvas.tsx", Renderer::Cpu, dir.path());
+    let gpu = png_frames_of("webgpu-canvas.tsx", Renderer::Gpu, dir.path());
+    assert_eq!(cpu.len(), 8);
+    assert_eq!(cpu.len(), gpu.len());
+    for (index, ((width, height, a), (_, _, b))) in cpu.iter().zip(&gpu).enumerate() {
+        let channels = a.len() / (*width as usize * *height as usize);
+        let colors: std::collections::HashSet<&[u8]> = a.chunks_exact(channels).collect();
+        assert!(colors.len() > 64, "frame {index} has {} colors: the canvas drew nothing", colors.len());
+        let (db, similar) = (psnr(a, b), ssim(a, b, *width as usize, *height as usize, channels));
+        eprintln!("WebGPU frame {index}: {db:.2} dB, SSIM {similar:.5}");
+        assert!(db >= 40.0 && similar >= 0.995, "frame {index}: {db:.2} dB, SSIM {similar:.5}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn rgb_frames(video: &Path, frame_bytes: usize) -> Vec<Vec<u8>> {
     let output = std::process::Command::new(nsh_media::ffmpeg_binary())

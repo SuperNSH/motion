@@ -134,6 +134,10 @@ pub struct Scene {
 /// that picture with the frame the view shows.
 pub const GPU_VIEW_PREFIX: &str = "asset:/.nsh-motion-gpu/";
 
+pub const WEBGPU_VIEW_PREFIX: &str = "asset:/.nsh-motion-webgpu/";
+
+pub const WEBGPU_CANVAS: &str = "webgpu.canvas";
+
 /// A change to a GPU view's renderer, in the order the scene applied it. `id` names the view: the node id its
 /// renderer was set on. A view that leaves the tree keeps that id until it is deleted.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,6 +186,12 @@ struct Node {
     header_titled: bool,
     /// A GPU view's renderer, once the core has mounted its `GpuView`.
     gpu: Option<Box<GpuNode>>,
+    webgpu: Option<WebGpuCanvas>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct WebGpuCanvas {
+    context: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -340,6 +350,7 @@ impl Default for Node {
             header_visible: false,
             header_titled: false,
             gpu: None,
+            webgpu: None,
         }
     }
 }
@@ -540,6 +551,24 @@ impl Scene {
         views
     }
 
+    pub fn webgpu_views(&self) -> Vec<u32> {
+        let mut contexts: Vec<u32> = self
+            .nodes
+            .iter()
+            .filter(|(id, _)| self.attached(**id))
+            .filter_map(|(_, node)| node.webgpu?.context)
+            .collect();
+        contexts.sort_unstable();
+        contexts
+    }
+
+    fn component(&mut self, item: &MountItem, id: u32, name: &str) {
+        match self.nodes.get_mut(&id) {
+            Some(node) if name == WEBGPU_CANVAS => node.webgpu = Some(node.webgpu.unwrap_or_default()),
+            _ => self.drop_item(item),
+        }
+    }
+
     /// Queues the removal of a node's GPU view, when it has a renderer.
     fn unregister_gpu(&mut self, node: &Node) {
         if let Some(gpu) = node.gpu.as_deref().filter(|gpu| gpu.source.is_some()) {
@@ -591,6 +620,15 @@ impl Scene {
     /// Props of a node (`MountItem::ComponentProps`): a GPU view with a renderer gets them as a `GpuChange::Props`.
     /// The core sends a view's `GpuView` item before its props, and all of them again when its renderer changes.
     fn component_props(&mut self, item: &MountItem, id: u32, props: &[(Arc<str>, Option<nsh_core::JsonValue>)]) {
+        if let Some(canvas) = self.nodes.get_mut(&id).and_then(|node| node.webgpu.as_mut()) {
+            for (name, value) in props {
+                if &**name == "contextId" {
+                    canvas.context =
+                        value.as_ref().and_then(|value| value.as_u64()).and_then(|id| u32::try_from(id).ok());
+                }
+            }
+            return;
+        }
         let renderer = self
             .nodes
             .get(&id)
@@ -1094,7 +1132,8 @@ impl Scene {
             MountItem::GpuView { id, source } => self.gpu_view(item, *id, source.as_ref()),
             MountItem::ComponentProps { id, props } => self.component_props(item, *id, props),
             // Native content a video cannot draw: counted, so the render can say so.
-            MountItem::NativeProps { .. } | MountItem::Component { .. } => self.drop_item(item),
+            MountItem::Component { id, name } => self.component(item, *id, name),
+            MountItem::NativeProps { .. } => self.drop_item(item),
         }
     }
 
@@ -1369,6 +1408,8 @@ impl Scene {
             .as_deref()
             .filter(|gpu| gpu.source.is_some() && width.round() >= 1.0 && height.round() >= 1.0)
             .map(|gpu| gpu.key);
+        let webgpu =
+            node.webgpu.and_then(|canvas| canvas.context).filter(|_| width.round() >= 1.0 && height.round() >= 1.0);
         let anim = self.anim(id);
         let live = node.live.as_ref();
         let opacity = (anim.and_then(|a| a.opacity).unwrap_or(node.style.opacity) * live.map_or(1.0, Live::opacity))
@@ -1392,6 +1433,7 @@ impl Scene {
             && node.input.is_none()
             && node.children.is_empty()
             && gpu.is_none()
+            && webgpu.is_none()
         {
             return;
         }
@@ -1467,11 +1509,15 @@ impl Scene {
             Some(item) if matches!(item.role, ShaderRole::Effect | ShaderRole::Transition) => layer = Some(item),
             _ => {}
         }
-        if let Some(key) = gpu {
+        let pictures = gpu
+            .map(|key| format!("{GPU_VIEW_PREFIX}{key}"))
+            .into_iter()
+            .chain(webgpu.map(|context| format!("{WEBGPU_VIEW_PREFIX}{context}")));
+        for key in pictures {
             list.push(DisplayItem::Image(ImageItem {
                 rect,
                 radii,
-                key: Arc::from(format!("{GPU_VIEW_PREFIX}{key}")),
+                key: Arc::from(key),
                 data: None,
                 fit: ImageFit::Stretch,
                 natural_size: None,
@@ -4944,6 +4990,48 @@ mod tests {
             .collect();
         assert_eq!(pictures, vec![format!("{GPU_VIEW_PREFIX}2").as_str()]);
         assert!(solid_fills(&list).contains(&Rgba::from_color(red())), "the child is still painted");
+    }
+
+    fn webgpu_canvas(context: Option<u64>) -> Scene {
+        let mut scene = gpu_scene();
+        let mut items = vec![MountItem::Component { id: 2, name: "webgpu.canvas".into() }];
+        if let Some(context) = context {
+            items.push(MountItem::ComponentProps {
+                id: 2,
+                props: vec![
+                    (Arc::from("androidOpaque"), Some(nsh_core::JsonValue::from(false))),
+                    (Arc::from("contextId"), Some(nsh_core::JsonValue::from(context))),
+                ],
+            });
+        }
+        scene.apply(&batch(items));
+        scene
+    }
+
+    fn picture_keys(list: &DisplayList) -> Vec<String> {
+        list.items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Image(image) => Some(image.key.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_webgpu_canvas_is_drawn_as_the_picture_of_its_context() {
+        let mut scene = webgpu_canvas(Some(7));
+        assert_eq!(picture_keys(&scene.display_list()), vec!["asset:/.nsh-motion-webgpu/7".to_owned()]);
+        assert_eq!(scene.stats().ignored_count("Component"), 0, "the canvas is drawn, not left out");
+        assert_eq!(scene.stats().ignored_count("ComponentProps"), 0, "its props are read");
+        assert_eq!(scene.webgpu_views(), vec![7]);
+    }
+
+    #[test]
+    fn a_webgpu_canvas_without_a_context_draws_nothing() {
+        let mut scene = webgpu_canvas(None);
+        assert!(picture_keys(&scene.display_list()).is_empty());
+        assert!(scene.webgpu_views().is_empty());
     }
 
     #[test]

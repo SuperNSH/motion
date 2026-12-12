@@ -68,6 +68,10 @@ pub(crate) const PLAYER_FILES: &[(&str, &str)] = &[
     ("playback.ts", include_str!("../../../tsx/playback.ts")),
 ];
 
+const WEBGPU_SHIM: &[(&str, &str)] = &[("webgpu.tsx", include_str!("../../../tsx/webgpu.tsx"))];
+
+include!(concat!(env!("OUT_DIR"), "/webgpu_tsx.rs"));
+
 /// The default seed for `Math.random`; the one G1's probe used.
 pub const DEFAULT_SEED: u64 = 0x2545_f491;
 
@@ -97,7 +101,7 @@ impl Extensions {
 
 impl Default for Extensions {
     fn default() -> Self {
-        Self { ui_sets: vec![nsh_base::registry()] }
+        Self { ui_sets: vec![nsh_base::registry(), nsh_webgpu::__nsh_native_module()] }
     }
 }
 
@@ -331,6 +335,7 @@ pub(crate) fn merged_config(app: &Path, entry: &Path) -> Result<Map<String, Valu
     let alias = alias.as_object_mut().expect("an object");
     alias.insert("nsh-motion".to_owned(), json!("./nsh-motion/index.tsx"));
     alias.insert("nsh-motion/player".to_owned(), json!("./nsh-motion/player.tsx"));
+    alias.insert("nsh-webgpu".to_owned(), json!("./nsh-motion/webgpu.tsx"));
 
     // NSH never grants host calls without a declaration, so the build declares
     // the app's capabilities (or the unrestricted defaults) plus the driver's
@@ -356,6 +361,8 @@ fn write_scratch(scratch: &Path, app: &Path, config: &Map<String, Value>, entry:
     write_config(scratch, config, entry)?;
     write_modules(&scratch.join("nsh-motion"), TSX_FILES)?;
     write_modules(&scratch.join("nsh-motion"), PLAYER_FILES)?;
+    write_modules(&scratch.join("nsh-motion"), WEBGPU_SHIM)?;
+    write_modules(&scratch.join("nsh-webgpu"), WEBGPU_TSX)?;
     let wrapper = format!("import {};\n", import_literal(scratch, entry));
     std::fs::write(scratch.join("wrapper.tsx"), wrapper).map_err(|e| Error::io("writing the build's entry", e))?;
     copy_locales(app, scratch)?;
@@ -374,8 +381,11 @@ pub(crate) fn write_config(dir: &Path, config: &Map<String, Value>, entry: &Path
 pub(crate) fn write_modules(dir: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
     std::fs::create_dir_all(dir).map_err(|e| Error::io("creating the build directory", e))?;
     for (name, source) in files {
-        std::fs::write(dir.join(name), source)
-            .map_err(|e| Error::io(format!("writing the authoring module ({name})"), e))?;
+        let path = dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io("creating the build directory", e))?;
+        }
+        std::fs::write(path, source).map_err(|e| Error::io(format!("writing the authoring module ({name})"), e))?;
     }
     Ok(())
 }

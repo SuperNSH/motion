@@ -202,6 +202,9 @@ name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "ash"
@@ -1820,6 +1823,8 @@ dependencies = [
  "allocator-api2",
  "equivalent",
  "foldhash 0.2.0",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -2113,6 +2118,7 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
@@ -2456,6 +2462,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
 
 [[package]]
+name = "macro_rules_attribute"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3ae8f6d608c795738406608304d30a2dfbdc8e58e44f7ba43236da5208ded3c"
+dependencies = [
+ "macro_rules_attribute-proc_macro",
+ "pastey",
+]
+
+[[package]]
+name = "macro_rules_attribute-proc_macro"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
+
+[[package]]
 name = "markdown"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2641,6 +2663,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
  "rustc-hash 1.1.0",
+ "serde",
  "thiserror 2.0.21",
 ]
 
@@ -2950,6 +2973,7 @@ dependencies = [
  "nsh-render",
  "nsh-scene",
  "nsh-skia-safe",
+ "nsh-webgpu",
  "objc2-io-surface",
  "png",
  "ratex-font",
@@ -3075,6 +3099,24 @@ dependencies = [
  "thiserror 2.0.21",
  "zip",
  "zstd",
+]
+
+[[package]]
+name = "nsh-webgpu"
+version = "0.2.0"
+source = "git+https://github.com/SuperNSH/webgpu?rev=39c3308#39c3308c0dc616e83ba3824d9adc526a0a80759b"
+dependencies = [
+ "ash",
+ "image",
+ "nsh-core",
+ "objc2",
+ "objc2-io-surface",
+ "objc2-metal",
+ "pollster",
+ "serde",
+ "serde_json",
+ "wgpu 30.0.2",
+ "windows",
 ]
 
 [[package]]
@@ -3879,6 +3921,12 @@ dependencies = [
  "smallvec",
  "windows-link",
 ]
+
+[[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pathdiff"
@@ -6808,6 +6856,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "js-sys",
  "log",
+ "parking_lot",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
@@ -6870,6 +6919,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
  "log",
+ "macro_rules_attribute",
  "naga 30.0.2",
  "naga-types",
  "once_cell",
@@ -6878,6 +6928,7 @@ dependencies = [
  "profiling",
  "raw-window-handle",
  "rustc-hash 1.1.0",
+ "serde",
  "smallvec",
  "thiserror 2.0.21",
  "wgpu-core-deps-apple 30.0.2",
@@ -7098,6 +7149,7 @@ dependencies = [
  "log",
  "naga-types",
  "raw-window-handle",
+ "serde",
  "static_assertions",
  "web-sys",
 ]

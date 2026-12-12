@@ -369,6 +369,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         // The engine submitted its first frame before start returned.
         driver.settle()?;
         driver.drain()?;
+        if crate::webgpu_views::uses_webgpu(bundle.code()) {
+            let device = crate::webgpu_views::shared_device();
+            driver.host.send(crate::webgpu_views::DEVICE_EVENT, json!(device)).map_err(Error::engine)?;
+            driver.settle()?;
+        }
         Ok(driver)
     }
 

@@ -34,6 +34,7 @@ nsh-motion-3d = { path = "../nsh-motion-3d", features = ["gpu"] }
 nsh-media = { path = "../nsh-media" }
 nsh-render = { path = "../nsh-render" }
 nsh-scene = { path = "../nsh-scene" }
+nsh-webgpu = { workspace = true }
 png = { workspace = true }
 ratex-font = { workspace = true }
 ratex-layout = { workspace = true }
@@ -50,6 +51,9 @@ ureq = { workspace = true }
 wgpu = { workspace = true }
 two-face = { workspace = true }
 zstd = { workspace = true }
+
+[build-dependencies]
+serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
