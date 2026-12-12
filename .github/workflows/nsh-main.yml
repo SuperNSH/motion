@@ -58,7 +58,7 @@ jobs:
             echo "no NSH crates pinned to $url in [workspace.dependencies]" >&2
             exit 1
           fi
-          for crate in $crates $(section '[patch.crates-io]' | grep -oE '^nsh-[a-z0-9-]+'); do
+          for crate in $crates $(section '[patch.crates-io]' | grep -oE '^nsh-[a-z0-9-]+' || true); do
             if [ ! -f "../nsh/crates/$crate/Cargo.toml" ]; then
               echo "$crate is missing from the NSH checkout" >&2
               exit 1
