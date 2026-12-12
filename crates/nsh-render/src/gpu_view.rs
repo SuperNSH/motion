@@ -350,7 +350,7 @@ fn read_back(device: &Device, texture: &wgpu::Texture, width: u32, height: u32) 
     let row = (width * 4) as usize;
     let mut rgba = Vec::with_capacity(row * height as usize);
     {
-        let data = buffer.slice(..).get_mapped_range();
+        let data = buffer.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
         for y in 0..height as usize {
             let start = y * stride as usize;
             rgba.extend_from_slice(&data[start..start + row]);

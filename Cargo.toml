@@ -14,14 +14,13 @@ repository = "https://github.com/SuperNSH/motion"
 [workspace.dependencies]
 # why: vendored until rust-skia#1405 and #1406 are released; see docs/plans/upstream-switches.md.
 skia-safe = { package = "nsh-skia-safe", version = "=0.158.0", features = ["textlayout", "svg", "webp"] }
-# why: nsh-core's MountItem is not non_exhaustive, so any new 0.9.x release can break the build.
-nsh-base = "=0.9.0"
-nsh-bundler = "=0.9.0"
-nsh-core = { version = "=0.9.0", features = ["svg"] }
-nsh-engine = "=0.9.0"
-# why: nsh-gpu 0.9.0 is on wgpu 29 until longbridge/nsh#5775 ships; see docs/plans/upstream-switches.md.
-nsh-gpu = "=0.9.0"
-nsh-js = "=0.9.0"
+# why: pinned to a main commit with longbridge/nsh#5775 (wgpu 30) until it ships on crates.io; see docs/plans/upstream-switches.md.
+nsh-base = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
+nsh-bundler = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
+nsh-core = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73", features = ["svg"] }
+nsh-engine = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
+nsh-gpu = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
+nsh-js = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
 nsh-webgpu = { git = "https://github.com/SuperNSH/webgpu", rev = "0cf9b5a", default-features = false }
 base64 = "0.22"
 blake3 = "1"
@@ -63,6 +62,11 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac
 # why: windows must be the version nsh-engine already uses.
 windows = "0.62"
 tempfile = "3"
+
+# why: nsh-webgpu asks crates.io for nsh-core 0.9.0; this keeps one copy, the pinned commit's.
+[patch.crates-io]
+nsh-core = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
+nsh-macros = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"
