@@ -16,8 +16,10 @@ use std::{
 use nsh_core::{JsonValue, element::Registry};
 use nsh_gpu::{GpuFrame, GpuRegistry, GpuRenderer, wgpu};
 use nsh_media::{Hardware, ffmpeg_binary};
-use nsh_motion::{Extensions, FrameRange, FramesJob, RenderJob, StillJob, render, render_frames, render_still};
-use nsh_render::Gpu;
+use nsh_motion::{
+    Extensions, FrameRange, FramesJob, RenderJob, Renderer, StillJob, render, render_frames, render_still,
+};
+use nsh_render::{Gpu, SharedGpuContext};
 
 fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/gpu-view/clear.tsx")
@@ -39,6 +41,23 @@ fn have_gpu() -> bool {
     assert!(!require_gpu(), "NSH_REQUIRE_GPU is set, and this machine has no GPU adapter");
     eprintln!("skipping: no GPU adapter on this machine");
     false
+}
+
+/// Whether the GPU painter can run: a GPU adapter with a Metal or Vulkan device Skia takes.
+fn have_gpu_painter() -> bool {
+    if !have_gpu() {
+        return false;
+    }
+    match SharedGpuContext::get().and_then(|shared| shared.ganesh_available()) {
+        Ok(()) => true,
+        Err(message) => {
+            if cfg!(target_os = "macos") {
+                panic!("a Mac has a Metal device: {message}");
+            }
+            eprintln!("skipping: {message}");
+            false
+        }
+    }
 }
 
 fn have_ffmpeg() -> bool {
@@ -186,6 +205,16 @@ fn pictures(files: &[(String, Vec<u8>)]) -> Vec<Vec<u8>> {
 /// Renders frames `range` of the composition `composition` into a fresh directory, with `workers` painters.
 /// Returns the frame files and how many times the renderers drew.
 fn frames(composition: &str, range: Option<FrameRange>, workers: usize) -> (Vec<(String, Vec<u8>)>, u32) {
+    frames_on(composition, range, workers, Renderer::Auto)
+}
+
+/// As [`frames`], painted by `renderer`.
+fn frames_on(
+    composition: &str,
+    range: Option<FrameRange>,
+    workers: usize,
+    renderer: Renderer,
+) -> (Vec<(String, Vec<u8>)>, u32) {
     let dir = scratch("frames");
     let output = dir.path().join("frames");
     let renders = Arc::new(AtomicU32::new(0));
@@ -193,6 +222,7 @@ fn frames(composition: &str, range: Option<FrameRange>, workers: usize) -> (Vec<
     job.composition = Some(composition.to_owned());
     job.frames = range.map(|range| range.into());
     job.concurrency = Some(workers);
+    job.renderer = renderer;
     job.extensions = extensions(&renders);
     render_frames(&job, |_| {}).expect("renders");
     (frame_files(&output), renders.load(Ordering::Relaxed))
@@ -356,25 +386,105 @@ fn animating_frames_hash_apart_and_a_static_view_is_held() {
 }
 
 #[test]
-fn a_gpu_view_render_hashes_match_for_one_and_four_workers() {
-    if !have_gpu() || !have_ffmpeg() {
+fn a_gpu_view_render_hashes_match_for_one_and_four_workers_on_either_renderer() {
+    if !have_gpu_painter() || !have_ffmpeg() {
         return;
     }
     let dir = scratch("workers");
-    let hashes_of = |name: &str, workers: usize| -> Vec<String> {
+    let hashes_of = |renderer: Renderer, workers: usize| -> Vec<String> {
+        let name = format!("{renderer:?}-{workers}");
         let output = dir.path().join(format!("{name}.mp4"));
         let hashes = dir.path().join(format!("{name}.txt"));
         let mut job = RenderJob::new(fixture(), &output);
-        job.composition = Some("clear".to_owned());
+        job.composition = Some("rounded".to_owned());
         job.frames = FrameRange::new(0, 3).ok().map(|range| range.into());
         job.concurrency = Some(workers);
+        job.renderer = renderer;
         job.frame_hashes = Some(hashes.clone());
         job.hardware = Hardware::Software;
         job.extensions = extensions(&Arc::new(AtomicU32::new(0)));
         render(&job, |_| {}).expect("renders");
         std::fs::read_to_string(hashes).expect("the hash file").lines().map(str::to_owned).collect()
     };
-    let one = hashes_of("one", 1);
-    assert_eq!(one.len(), 4);
-    assert_eq!(one, hashes_of("four", 4));
+    for renderer in [Renderer::Cpu, Renderer::Gpu] {
+        let one = hashes_of(renderer, 1);
+        assert_eq!(one.len(), 4, "{renderer:?}");
+        assert_eq!(one, hashes_of(renderer, 4), "{renderer:?}");
+        assert!(one.windows(2).all(|pair| pair[0] != pair[1]), "{renderer:?}: the view animates: {one:?}");
+    }
+}
+
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    let squared: f64 = a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum();
+    let mse = squared / a.len() as f64;
+    if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() }
+}
+
+fn ssim(a: &[u8], b: &[u8], width: usize, height: usize) -> f64 {
+    let luma = |p: &[u8]| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+    let (c1, c2) = ((0.01f64 * 255.0).powi(2), (0.03f64 * 255.0).powi(2));
+    let (mut total, mut windows) = (0.0, 0.0);
+    for wy in (0..height.saturating_sub(7)).step_by(8) {
+        for wx in (0..width.saturating_sub(7)).step_by(8) {
+            let at = |i: usize| ((wy + i / 8) * width + wx + i % 8) * 4;
+            let xs: Vec<f64> = (0..64).map(|i| luma(&a[at(i)..at(i) + 3])).collect();
+            let ys: Vec<f64> = (0..64).map(|i| luma(&b[at(i)..at(i) + 3])).collect();
+            let (mx, my) = (xs.iter().sum::<f64>() / 64.0, ys.iter().sum::<f64>() / 64.0);
+            let vx = xs.iter().map(|x| (x - mx).powi(2)).sum::<f64>() / 63.0;
+            let vy = ys.iter().map(|y| (y - my).powi(2)).sum::<f64>() / 63.0;
+            let cov = xs.iter().zip(&ys).map(|(x, y)| (x - mx) * (y - my)).sum::<f64>() / 63.0;
+            total += ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2));
+            windows += 1.0;
+        }
+    }
+    total / windows
+}
+
+#[test]
+fn a_gpu_view_on_the_gpu_painter_matches_the_cpu_painter_within_psnr_and_ssim() {
+    if !have_gpu_painter() {
+        return;
+    }
+    // why: Ganesh and raster anti-alias a rounded clip differently, and a 64-pixel frame is mostly its edges.
+    for composition in ["clear", "translucent", "wide"] {
+        let (cpu, _) = frames_on(composition, FrameRange::new(0, 3).ok(), 2, Renderer::Cpu);
+        let (gpu, _) = frames_on(composition, FrameRange::new(0, 3).ok(), 2, Renderer::Gpu);
+        assert_eq!(cpu.len(), 4);
+        for ((name, a), (_, b)) in cpu.iter().zip(&gpu) {
+            let ((width, height, a), (_, _, b)) =
+                (decode(std::io::Cursor::new(&a[..])), decode(std::io::Cursor::new(&b[..])));
+            let (db, similar) = (psnr(&a, &b), ssim(&a, &b, width as usize, height as usize));
+            eprintln!("{composition} {name}: {db:.2} dB, SSIM {similar:.5}");
+            assert!(db >= 40.0 && similar >= 0.995, "{composition} {name}: {db:.2} dB, SSIM {similar:.5}");
+        }
+    }
+}
+
+/// Auto picks the GPU painter for a frame that shows a GPU view: on a Mac, every frame it paints is then a pixel
+/// buffer the native encoder takes as it is.
+#[cfg(target_os = "macos")]
+#[test]
+fn auto_paints_a_frame_with_a_gpu_view_on_the_gpu() {
+    if !have_gpu_painter() {
+        return;
+    }
+    let dir = scratch("auto");
+    let zero_copy_of = |renderer: Renderer| -> (u64, u32) {
+        let timings = dir.path().join(format!("{renderer:?}.json"));
+        let mut job = RenderJob::new(fixture(), dir.path().join(format!("{renderer:?}.mp4")));
+        job.composition = Some("rounded".to_owned());
+        job.frames = FrameRange::new(0, 3).ok().map(|range| range.into());
+        job.renderer = renderer;
+        job.backend = nsh_media::Backend::Native;
+        job.timings = Some(timings.clone());
+        job.extensions = extensions(&Arc::new(AtomicU32::new(0)));
+        let summary = render(&job, |_| {}).expect("renders");
+        let report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(timings).expect("the timings")).expect("JSON timings");
+        (report["zero_copy_frames"].as_u64().expect("a zero-copy count"), summary.painted)
+    };
+    let (zero_copy, painted) = zero_copy_of(Renderer::Auto);
+    assert!(painted > 0);
+    assert_eq!(zero_copy, u64::from(painted), "auto paints every frame on the GPU");
+    assert_eq!(zero_copy_of(Renderer::Cpu).0, 0, "the CPU painter hands over no pixel buffer");
 }

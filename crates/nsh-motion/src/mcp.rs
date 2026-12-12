@@ -4,7 +4,7 @@ use std::{
 };
 
 use nsh_media::DecoderKill;
-use nsh_render::{Gpu, ImageStore, ViewsDevice};
+use nsh_render::{Gpu, ImageStore};
 use nsh_scene::display::{DisplayItem, DisplayList, LayerBlend, LayerFilter, Paint, Rect, Rgba, ShaderItem, TextItem};
 use serde_json::{Map, Value, json};
 
@@ -489,7 +489,7 @@ fn inspect_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Resul
             system_fonts: false,
             decoders: DecoderKill::default(),
             gpu: Some(gpu),
-            views: Some(ViewsDevice::lazy()),
+            gpu_views: true,
             warnings: false,
             delay_timeout: DriverOptions::default().delay_timeout,
             images,

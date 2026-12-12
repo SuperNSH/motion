@@ -9,7 +9,7 @@ use std::{
 };
 
 use nsh_media::{DecoderKill, Decoders, Frame, FrameSize, VideoSource, media_info, write_png};
-use nsh_render::{FontRegistry, Gpu, ImageStore, ViewsDevice};
+use nsh_render::{FontRegistry, Gpu, ImageStore};
 use nsh_scene::display::{Affine, DisplayItem, DisplayList, Rect, Rgba, TextItem};
 use serde_json::Value;
 
@@ -940,7 +940,7 @@ impl Session {
                 system_fonts: false,
                 decoders: DecoderKill::default(),
                 gpu: Some(gpu.clone()),
-                views: Some(ViewsDevice::lazy()),
+                gpu_views: true,
                 warnings: false,
                 delay_timeout: DriverOptions::default().delay_timeout,
                 images: images.clone(),
