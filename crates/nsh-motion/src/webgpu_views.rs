@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, PoisonError, Weak,
+        Arc, LazyLock, Mutex, PoisonError, Weak,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -20,7 +20,12 @@ pub(crate) const DEVICE_EVENT: &str = "nsh-motion:webgpu-device";
 pub(crate) const RESOLVED: &str = "nsh-motion-webgpu:";
 const NO_FRAME: &str = "nsh-motion-webgpu:none";
 
-static PRESENTED: Mutex<Vec<(Weak<Pixels>, wgpu::Texture)>> = Mutex::new(Vec::new());
+const STAGING_BUFFERS: usize = 4;
+
+type ByPixels<T> = Mutex<HashMap<usize, (Weak<Pixels>, T)>>;
+
+static PRESENTED: LazyLock<ByPixels<wgpu::Texture>> = LazyLock::new(Mutex::default);
+static STAGING: Mutex<Vec<(wgpu::Device, wgpu::Buffer)>> = Mutex::new(Vec::new());
 
 pub(crate) fn uses_webgpu(code: &str) -> bool {
     code.contains(DEVICE_EVENT)
@@ -46,8 +51,8 @@ impl TextureSource for WebGpuTextures {
         let texture = PRESENTED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
+            .get(&(Arc::as_ptr(pixels) as usize))
+            .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
             .map(|(_, texture)| texture.clone())?;
         let borrowable =
             texture.format() == wgpu::TextureFormat::Rgba8Unorm && shared.backend() == wgpu::Backend::Metal;
@@ -121,8 +126,9 @@ impl WebGpuCanvases {
         });
         let pixels = Arc::new(Pixels { width, height, rgba, premultiplied: true });
         let mut presented = PRESENTED.lock().unwrap_or_else(PoisonError::into_inner);
-        presented.retain(|(held, _)| held.strong_count() > 0);
-        presented.push((Arc::downgrade(&pixels), texture.clone()));
+        // why: a freed picture's address can be reused, so dead entries go before the key is taken again.
+        presented.retain(|_, (held, _)| held.strong_count() > 0);
+        presented.insert(Arc::as_ptr(&pixels) as usize, (Arc::downgrade(&pixels), texture.clone()));
         self.next += 1;
         let key = Arc::from(format!("{RESOLVED}{}@{width}x{height}", self.next));
         Shown { texture, key, pixels }
@@ -143,12 +149,8 @@ fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture
     let (width, height) = (texture.width(), texture.height());
     let row = width as usize * 4;
     let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nsh-motion webgpu readback"),
-        size: u64::from(stride) * u64::from(height),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let size = u64::from(stride) * u64::from(height);
+    let buffer = staging_buffer(device, size);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     encoder.copy_texture_to_buffer(
         texture.as_image_copy(),
@@ -175,14 +177,41 @@ fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture
         .map_err(|_| "the WebGPU canvas was never mapped".to_owned())?
         .map_err(|error| format!("mapping the WebGPU canvas: {error}"))?;
     let mapped = buffer.slice(..).get_mapped_range().map_err(|error| format!("reading the WebGPU canvas: {error}"))?;
-    let mut rgba = Vec::with_capacity(row * height as usize);
-    for line in mapped.chunks_exact(stride as usize) {
-        rgba.extend_from_slice(&line[..row]);
+    let mut rgba = if stride as usize == row {
+        mapped.to_vec()
+    } else {
+        let mut rgba = Vec::with_capacity(row * height as usize);
+        for line in mapped.chunks_exact(stride as usize) {
+            rgba.extend_from_slice(&line[..row]);
+        }
+        rgba
+    };
+    drop(mapped);
+    buffer.unmap();
+    let mut staging = STAGING.lock().unwrap_or_else(PoisonError::into_inner);
+    if staging.len() >= STAGING_BUFFERS {
+        staging.remove(0);
     }
+    staging.push((device.clone(), buffer));
+    drop(staging);
     if swap {
         rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel.swap(0, 2));
     }
     Ok(rgba)
+}
+
+fn staging_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+    let mut staging = STAGING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(index) = staging.iter().position(|(held, buffer)| held == device && buffer.size() == size) {
+        return staging.swap_remove(index).1;
+    }
+    drop(staging);
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nsh-motion webgpu readback"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    })
 }
 
 #[cfg(test)]
@@ -277,5 +306,47 @@ mod tests {
         canvases.resolve(&mut next).expect("the next frame resolves");
         assert_ne!(list.hash(), next.hash(), "a new frame has a new key");
         offscreen::unconfigure(CONTEXT);
+    }
+    #[test]
+    fn a_readback_keeps_aligned_rows_whole_and_reuses_its_staging_buffer() {
+        let Ok(shared) = SharedGpuContext::get() else {
+            return;
+        };
+        let texture = shared.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("a 64-pixel-wide canvas"),
+            size: wgpu::Extent3d { width: 64, height: 3, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let mut encoder = shared.device().create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        shared.queue().submit([encoder.finish()]);
+        let held = |device: &wgpu::Device| {
+            let staging = super::STAGING.lock().expect("the staging buffers");
+            staging.iter().filter(|(held, buffer)| held == device && buffer.size() == 64 * 4 * 3).count()
+        };
+        let first = super::read_back(shared.device(), shared.queue(), &texture).expect("a readback");
+        assert_eq!(held(shared.device()), 1, "the staging buffer is kept");
+        let second = super::read_back(shared.device(), shared.queue(), &texture).expect("a second readback");
+        assert_eq!(held(shared.device()), 1, "the second readback takes the kept buffer");
+        assert_eq!(first.len(), 64 * 3 * 4);
+        assert!(first.as_chunks::<4>().0.iter().all(|pixel| *pixel == [0, 255, 0, 255]));
+        assert_eq!(first, second);
     }
 }
