@@ -888,81 +888,11 @@ impl Scene {
                     self.drop_item(item);
                 }
             }
-            MountItem::Command { id, command } => match command {
-                Command::ScrollTo { x, y, animated } => {
-                    if !self.with_scroll(*id, |scroll, viewport| scroll.scroll_to(*x, *y, viewport, *animated)) {
-                        self.drop_item(item);
-                    }
+            MountItem::Command { id, command: Command::ScrollTo { x, y, animated } } => {
+                if !self.with_scroll(*id, |scroll, viewport| scroll.scroll_to(*x, *y, viewport, *animated)) {
+                    self.drop_item(item);
                 }
-                Command::Focus
-                | Command::Blur
-                | Command::ClearSelection
-                | Command::SelectAll
-                | Command::LayoutAnimation(_)
-                | Command::ExitApp
-                | Command::SetAppUrl(_)
-                | Command::PushAppUrl(_)
-                | Command::Back
-                | Command::Reload
-                | Command::GoBack
-                | Command::GoForward
-                | Command::StopLoading
-                | Command::InjectJavaScript(_)
-                | Command::Evaluate { .. }
-                | Command::CancelEvaluate { .. }
-                | Command::PostMessage { .. }
-                | Command::SendInput { .. }
-                | Command::Load { .. }
-                | Command::Seek { .. }
-                | Command::ScrollToIndex { .. }
-                | Command::ZoomTo { .. }
-                | Command::Reveal { .. }
-                | Command::ScrollToEnd { .. }
-                | Command::StatusBar { .. }
-                | Command::Tokens { .. }
-                | Command::TextLocale { .. }
-                | Command::SetStatusBar { .. }
-                | Command::Dialog { .. }
-                | Command::CloseDialog { .. }
-                | Command::SetJsResponder { .. }
-                | Command::ClearJsResponder
-                | Command::CancelPress
-                | Command::SetSelection { .. }
-                | Command::InsertText { .. }
-                | Command::CommitComposition
-                | Command::Announce { .. }
-                | Command::PerfMonitor { .. }
-                | Command::PerfMonitorMode { .. }
-                | Command::ImageInfo { .. }
-                | Command::AccessibilityFocus
-                | Command::Measure { .. }
-                | Command::MeasureScrollPosition { .. }
-                | Command::SetClipboard { .. }
-                | Command::SetClipboardItem { .. }
-                | Command::ReadClipboard { .. }
-                | Command::SetClipboardImage { .. }
-                | Command::ReadClipboardImage { .. }
-                | Command::ReadClipboardFiles { .. }
-                | Command::PickImages { .. }
-                | Command::PickFiles { .. }
-                | Command::OpenUrl { .. }
-                | Command::OpenAppSettings { .. }
-                | Command::PickScreenColor { .. }
-                | Command::RenderCanvas { .. }
-                | Command::FileRequest { .. }
-                | Command::Audio(_)
-                | Command::Notification(_)
-                | Command::Haptic { .. }
-                | Command::Orientations { .. }
-                | Command::Desktop(_)
-                | Command::HostCall { .. }
-                | Command::HostPost { .. }
-                | Command::Native { .. }
-                | Command::OpenEditMenu { .. }
-                | Command::CloseEditMenu
-                | Command::WebViewRequest { .. } => {}
-            },
-            MountItem::Animation(_) | MountItem::AnimationBindings { .. } => {}
+            }
             MountItem::ScreenConfig { id, config } => {
                 if let Some(node) = self.nodes.get_mut(id) {
                     node.header_visible = config.header_visible;
@@ -970,25 +900,11 @@ impl Scene {
                 }
                 self.note_header(*id);
             }
-            MountItem::TreeOrder(_)
-            | MountItem::TrackStates { .. }
-            | MountItem::ProjectStates { .. }
-            | MountItem::Overflow { .. }
-            | MountItem::Events { .. }
-            | MountItem::Appearance { .. }
-            | MountItem::Keymap(_)
-            | MountItem::Refreshing { .. }
-            | MountItem::Gestures { .. }
-            | MountItem::ViewProps { .. }
-            | MountItem::AccessibilityLabel { .. }
-            | MountItem::ModalConfig { .. }
-            | MountItem::NavShader { .. }
-            | MountItem::ShaderInput { .. }
-            | MountItem::ComponentPropSlots { .. } => {}
             MountItem::GpuView { id, source } => self.gpu_view(item, *id, source.as_ref()),
             MountItem::ComponentProps { id, props } => self.component_props(item, *id, props),
             MountItem::Component { id, name } => self.component(item, *id, name),
             MountItem::NativeProps { .. } => self.drop_item(item),
+            _ => {}
         }
     }
 
@@ -2107,50 +2023,28 @@ fn native_view(item: &MountItem) -> Option<u32> {
 
 fn variant_name(item: &MountItem) -> &'static str {
     match item {
-        MountItem::TreeOrder(_) => "TreeOrder",
-        MountItem::Create { .. } => "Create",
-        MountItem::TrackStates { .. } => "TrackStates",
-        MountItem::ProjectStates { .. } => "ProjectStates",
         MountItem::Insert { .. } => "Insert",
-        MountItem::Remove { .. } => "Remove",
-        MountItem::Delete { .. } => "Delete",
         MountItem::Frame { .. } => "Frame",
-        MountItem::Overflow { .. } => "Overflow",
         MountItem::ViewStyle { .. } => "ViewStyle",
         MountItem::Text { .. } => "Text",
-        MountItem::Events { .. } => "Events",
         MountItem::Image { .. } => "Image",
         MountItem::ScrollConfig { .. } => "ScrollConfig",
         MountItem::ScrollContent { .. } => "ScrollContent",
         MountItem::ScrollBy { .. } => "ScrollBy",
-        MountItem::LayoutDirection { .. } => "LayoutDirection",
-        MountItem::Appearance { .. } => "Appearance",
-        MountItem::Keymap(_) => "Keymap",
         MountItem::StickyCells { .. } => "StickyCells",
         MountItem::ScrollBehavior { .. } => "ScrollBehavior",
-        MountItem::Refreshing { .. } => "Refreshing",
         MountItem::Canvas { .. } => "Canvas",
         MountItem::Shader { .. } => "Shader",
         MountItem::GpuView { .. } => "GpuView",
         MountItem::ShaderTransition { .. } => "ShaderTransition",
-        MountItem::NavShader { .. } => "NavShader",
-        MountItem::ShaderInput { .. } => "ShaderInput",
-        MountItem::AnimationBindings { .. } => "AnimationBindings",
-        MountItem::Gestures { .. } => "Gestures",
-        MountItem::ViewProps { .. } => "ViewProps",
-        MountItem::AccessibilityLabel { .. } => "AccessibilityLabel",
-        MountItem::LayoutAnimation(_) => "LayoutAnimation",
-        MountItem::Animation(_) => "Animation",
         MountItem::Input { .. } => "Input",
         MountItem::InputValue { .. } => "InputValue",
         MountItem::InputContent { .. } => "InputContent",
-        MountItem::ScreenConfig { .. } => "ScreenConfig",
         MountItem::NativeProps { .. } => "NativeProps",
-        MountItem::ModalConfig { .. } => "ModalConfig",
         MountItem::Component { .. } => "Component",
-        MountItem::ComponentPropSlots { .. } => "ComponentPropSlots",
         MountItem::ComponentProps { .. } => "ComponentProps",
         MountItem::Command { .. } => "Command",
+        _ => "Other",
     }
 }
 
