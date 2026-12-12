@@ -97,9 +97,7 @@ pub fn render_gpu(
     height: u32,
 ) -> Result<GpuImage> {
     let renderer = GpuRenderer::new(device, queue)?;
-    let (image, commands) = renderer.encode(scene, width, height)?;
-    queue.submit([commands]);
-    Ok(image)
+    renderer.encode_and_submit(scene, width, height)
 }
 
 pub struct GpuRenderer {
@@ -360,7 +358,7 @@ impl GpuRenderer {
         }
     }
 
-    pub fn encode(&self, scene: &Scene, width: u32, height: u32) -> Result<(GpuImage, wgpu::CommandBuffer)> {
+    pub fn encode_and_submit(&self, scene: &Scene, width: u32, height: u32) -> Result<GpuImage> {
         if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
             return Err(Error::new(format!(
                 "Scene3D: the image is {width}x{height}: each side must be from 1 to {MAX_SIDE}"
@@ -384,11 +382,15 @@ impl GpuRenderer {
         self.cache().prune();
         let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or_default();
         let encoded = self.encode_with(scene, (width, height), samples, factor, &mut lane);
+        let image = encoded.map(|(image, commands)| {
+            self.queue.submit([commands]);
+            image
+        });
         let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         if lanes.len() < MAX_LANES {
             lanes.push_back(lane);
         }
-        encoded
+        image
     }
 
     pub fn recycle(&self, texture: wgpu::Texture) {
@@ -1263,8 +1265,7 @@ mod tests {
         let mut outputs = Vec::new();
         let mut first = None;
         for _ in 0..3 {
-            let (image, commands) = renderer.encode(&scene, 96, 64).expect("the scene encodes");
-            queue.submit([commands]);
+            let image = renderer.encode_and_submit(&scene, 96, 64).expect("the scene encodes");
             frames.push(image.read(&device, &queue).expect("a readback").rgba);
             outputs.push(image.texture);
             let now = held((192, 128, 4));
@@ -1276,15 +1277,13 @@ mod tests {
             "the frame is not blank"
         );
         assert!(outputs[0] != outputs[1] && outputs[1] != outputs[2], "each frame has its own output texture");
-        let (image, commands) = renderer.encode(&scene, 48, 32).expect("a smaller frame encodes");
-        queue.submit([commands]);
+        let image = renderer.encode_and_submit(&scene, 48, 32).expect("a smaller frame encodes");
         assert_eq!(image.read(&device, &queue).expect("a readback").width, 48);
         let resized = held((96, 64, 4));
         let first = first.expect("a first frame");
         assert_eq!(resized.0, first.0, "the shadow map does not depend on the size");
         assert!(resized.1 != first.1, "a new size has its own targets");
-        let (_, commands) = renderer.encode(&scene, 96, 64).expect("the first size encodes again");
-        queue.submit([commands]);
+        renderer.encode_and_submit(&scene, 96, 64).expect("the first size encodes again");
         assert_eq!(held((192, 128, 4)), first, "going back to a size reuses its targets");
     }
 
@@ -1329,8 +1328,7 @@ mod tests {
                 r#"{{"camera":{{"position":[{x},1,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},"environment":"none","objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[0.6],"matrix":{identity}}},{{"kind":"extrude","component":"Text3D","contours":[[0,0,1,0,0,1]],"depth":0.2,"matrix":{identity}}}]}}"#
             );
             let scene = crate::parse_scene(&json, &mut assets).expect("the scene parses");
-            let (_, commands) = renderer.encode(&scene, 32, 32).expect("the scene encodes");
-            queue.submit([commands]);
+            renderer.encode_and_submit(&scene, 32, 32).expect("the scene encodes");
             drop(scene);
             seen.push(geometries(&renderer));
         }
@@ -1348,11 +1346,9 @@ mod tests {
         };
         let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
         let scene = shadowed_scene(2);
-        let (_, commands) = renderer.encode(&scene, 32, 32).expect("the scene encodes");
-        queue.submit([commands]);
+        renderer.encode_and_submit(&scene, 32, 32).expect("the scene encodes");
         let busy = renderer.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_front().expect("a lane");
-        let (_, commands) = renderer.encode(&scene, 32, 32).expect("the scene encodes beside a busy lane");
-        queue.submit([commands]);
+        renderer.encode_and_submit(&scene, 32, 32).expect("the scene encodes beside a busy lane");
         let lanes = renderer.lanes.lock().unwrap_or_else(PoisonError::into_inner);
         let other = lanes.front().expect("a second lane");
         assert!(busy.shadow_map.is_some() && other.shadow_map.is_some());
@@ -1368,16 +1364,13 @@ mod tests {
         };
         let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
         let scene = shadowed_scene(1);
-        let (first, commands) = renderer.encode(&scene, 24, 16).expect("the scene encodes");
-        queue.submit([commands]);
+        let first = renderer.encode_and_submit(&scene, 24, 16).expect("the scene encodes");
         let pixels = first.read(&device, &queue).expect("a readback").rgba;
         renderer.recycle(first.texture.clone());
-        let (second, commands) = renderer.encode(&scene, 24, 16).expect("the scene encodes again");
-        queue.submit([commands]);
+        let second = renderer.encode_and_submit(&scene, 24, 16).expect("the scene encodes again");
         assert!(second.texture == first.texture, "the recycled texture is reused");
         assert_eq!(second.read(&device, &queue).expect("a readback").rgba, pixels);
-        let (third, commands) = renderer.encode(&scene, 24, 16).expect("a third frame encodes");
-        queue.submit([commands]);
+        let third = renderer.encode_and_submit(&scene, 24, 16).expect("a third frame encodes");
         assert!(third.texture != first.texture, "a texture in use is not handed out twice");
     }
 

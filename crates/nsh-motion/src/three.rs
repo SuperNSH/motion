@@ -74,10 +74,11 @@ fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu
             GpuRenderer::new(shared.device(), shared.queue()).map(Arc::new).map_err(|error| error.message().to_owned())
         })
         .clone()?;
-    let (image, commands) =
-        renderer.encode(&picture.scene, picture.width, picture.height).map_err(|error| error.message().to_owned())?;
+    // why: the encode lock is taken inside the queue lock, never the other way, so Vulkan workers cannot deadlock.
     let _queue = shared.lock_queue();
-    shared.queue().submit([commands]);
+    let image = renderer
+        .encode_and_submit(&picture.scene, picture.width, picture.height)
+        .map_err(|error| error.message().to_owned())?;
     Ok(image.texture)
 }
 
