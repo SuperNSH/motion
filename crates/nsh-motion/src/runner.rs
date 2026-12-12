@@ -237,8 +237,10 @@ fn cargo_toml(dependencies: &[Dependency], motion: &str, patches: &str) -> Strin
     )
 }
 
-/// The `[patch.crates-io]` section that sends an app crate's crates.io NSH crates to the git commits the checkout's
-/// workspace manifest (`workspace`) pins, so the runner links one copy of each. Empty when it pins none by git.
+/// The `[patch.crates-io]` section that sends an app crate's crates.io NSH crates to the `longbridge/nsh` commits the
+/// checkout's workspace manifest (`workspace`) pins, so the runner links one copy of each. Empty when it pins none.
+const NSH_GIT: &str = "https://github.com/longbridge/nsh";
+
 fn nsh_patches(workspace: &str) -> String {
     let Ok(manifest) = toml::from_str::<toml::Table>(workspace) else {
         return String::new();
@@ -247,8 +249,9 @@ fn nsh_patches(workspace: &str) -> String {
     let patched = manifest.get("patch").and_then(|patch| patch.get("crates-io"));
     let mut patches = std::collections::BTreeMap::new();
     for (name, source) in [pinned, patched].into_iter().flatten().filter_map(toml::Value::as_table).flatten() {
-        let Some(source) = source.as_table().filter(|source| name.starts_with("nsh-") && source.contains_key("git"))
-        else {
+        let Some(source) = source.as_table().filter(|source| {
+            name.starts_with("nsh-") && source.get("git").and_then(toml::Value::as_str) == Some(NSH_GIT)
+        }) else {
             continue;
         };
         let source: toml::Table = ["git", "rev", "branch", "tag"]
@@ -502,18 +505,19 @@ mod tests {
     #[test]
     fn the_runner_patches_crates_io_nsh_crates_to_the_commits_the_checkout_pins() {
         let workspace = "[workspace.dependencies]\n\
-            nsh-core = { git = \"https://example.com/nsh\", rev = \"abc\", features = [\"svg\"] }\n\
-            nsh-gpu = { git = \"https://example.com/nsh\", rev = \"abc\" }\n\
+            nsh-core = { git = \"https://github.com/longbridge/nsh\", rev = \"abc\", features = [\"svg\"] }\n\
+            nsh-gpu = { git = \"https://github.com/longbridge/nsh\", rev = \"abc\" }\n\
+            nsh-webgpu = { git = \"https://github.com/SuperNSH/webgpu\", rev = \"0cf9b5a\" }\n\
             nsh-scene = { path = \"crates/nsh-scene\" }\n\
             serde = { git = \"https://example.com/serde\" }\n\
             nsh-old = \"=0.9.0\"\n\n\
             [patch.crates-io]\n\
-            nsh-macros = { git = \"https://example.com/nsh\", rev = \"abc\" }\n";
+            nsh-macros = { git = \"https://github.com/longbridge/nsh\", rev = \"abc\" }\n";
         let patches = nsh_patches(workspace);
         let manifest: toml::Table =
             toml::from_str(&cargo_toml(&[], "../motion", &patches)).expect("the manifest parses");
         let patched = manifest["patch"]["crates-io"].as_table().expect("a crates.io patch");
-        assert_eq!(patched.keys().collect::<Vec<_>>(), ["nsh-core", "nsh-gpu", "nsh-macros"]);
+        assert_eq!(patched.keys().collect::<Vec<_>>(), ["nsh-core", "nsh-gpu", "nsh-macros"], "no nsh-webgpu");
         assert_eq!(patched["nsh-core"].as_table().expect("a table").len(), 2, "git and rev, no features");
         assert_eq!(patched["nsh-gpu"]["rev"].as_str(), Some("abc"));
         assert_eq!(nsh_patches("[workspace]\n"), "", "a checkout with no git pins patches nothing");
