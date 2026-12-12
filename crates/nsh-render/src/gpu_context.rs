@@ -137,8 +137,6 @@ pub(crate) struct Native {
     device: ash::Device,
     queue: ash::vk::Queue,
     family: u32,
-    instance_extensions: Vec<String>,
-    device_extensions: Vec<String>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -147,7 +145,6 @@ impl Native {
         // SAFETY: the handles are only read and cloned; wgpu keeps owning them for the process's life.
         let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }?;
         let shared = hal.shared_instance();
-        let names = |list: &[&std::ffi::CStr]| list.iter().map(|name| name.to_string_lossy().into_owned()).collect();
         Some(Self {
             entry: shared.entry().clone(),
             instance: shared.raw_instance().clone(),
@@ -155,8 +152,6 @@ impl Native {
             device: hal.raw_device().clone(),
             queue: hal.raw_queue(),
             family: hal.queue_family_index(),
-            instance_extensions: names(shared.extensions()),
-            device_extensions: names(hal.enabled_device_extensions()),
         })
     }
 
@@ -179,8 +174,6 @@ impl Native {
             };
             found.map_or(std::ptr::null(), |function| function as vk::GetProcResult)
         };
-        let instance_extensions: Vec<&str> = self.instance_extensions.iter().map(String::as_str).collect();
-        let device_extensions: Vec<&str> = self.device_extensions.iter().map(String::as_str).collect();
         // SAFETY: wgpu keeps the instance, device and queue alive for the process; the context outlives none of them.
         let backend = unsafe {
             vk::BackendContext::new_builder(
@@ -189,9 +182,9 @@ impl Native {
                 self.device.handle().as_raw() as usize as _,
                 (self.queue.as_raw() as usize as _, self.family as usize),
                 &get_proc,
-                None,
+                // why: passing None lets Skia query vkEnumerateInstanceVersion above wgpu's instance version and reject the device.
+                Some(vk::Version::new(1, 1, 0)),
             )
-            .with_extensions(&instance_extensions, &device_extensions)
             .build()
         };
         direct_contexts::make_vulkan(&backend, None).ok_or_else(|| "Skia refused the Vulkan device".to_owned())
