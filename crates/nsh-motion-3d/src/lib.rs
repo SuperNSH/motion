@@ -1,3 +1,4 @@
+mod cache;
 mod error;
 mod extrude;
 mod geometry;
@@ -12,6 +13,7 @@ mod shade;
 mod shadow;
 mod text3d;
 
+pub use cache::{MeshCache, MeshKey, contours_key};
 pub use error::{Error, Result};
 pub use extrude::extrusion;
 pub use geometry::{primitive, surface};

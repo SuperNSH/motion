@@ -9,7 +9,7 @@ const DEFAULT_LINE_HEIGHT: f32 = 1.25;
 pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, String>> {
     match name {
         "three-scene" => Some(store(args, kit)),
-        "three-text" => Some(outline(args, kit)),
+        "three-text" => Some(outline_handle(args, kit)),
         _ => None,
     }
 }
@@ -20,7 +20,17 @@ fn store(args: &Value, kit: &Kit) -> Result<Value, String> {
     kit.three.store(scene).map(Value::from).map_err(|error| error.to_string())
 }
 
-fn outline(args: &Value, kit: &Kit) -> Result<Value, String> {
+fn outline_handle(args: &Value, kit: &Kit) -> Result<Value, String> {
+    let contours = outline(args, kit)?;
+    let count = contours.len();
+    let points = contours
+        .into_iter()
+        .map(|contour| contour.as_chunks::<2>().0.iter().map(|&[x, y]| glam::Vec2::new(x, y)).collect())
+        .collect();
+    Ok(json!({ "outline": kit.three.store_outline(points), "count": count }))
+}
+
+fn outline(args: &Value, kit: &Kit) -> Result<Vec<Vec<f32>>, String> {
     let text = args["text"].as_str().ok_or_else(|| "Text3D: text must be a string".to_owned())?;
     let weight = args["fontWeight"]
         .as_u64()
@@ -58,12 +68,11 @@ fn outline(args: &Value, kit: &Kit) -> Result<Value, String> {
     };
 
     let spec = TextSpec { size, line_height, align, weight, family };
-    let contours = if font_path.is_some() || font_data.is_some() {
-        outline_custom(text, &spec, font_path, font_data, kit)?
+    if font_path.is_some() || font_data.is_some() {
+        outline_custom(text, &spec, font_path, font_data, kit)
     } else {
-        outline_registered(text, &spec, kit)?
-    };
-    Ok(json!({ "contours": contours }))
+        outline_registered(text, &spec, kit)
+    }
 }
 
 struct TextSpec<'a> {
@@ -168,13 +177,10 @@ mod tests {
         Kit { assets, three, fonts }
     }
 
-    fn bounds(value: &Value) -> (f32, f32, f32, f32) {
+    fn bounds(contours: &[Vec<f32>]) -> (f32, f32, f32, f32) {
         let (mut min_x, mut max_x, mut min_y, mut max_y) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
-        for contour in value["contours"].as_array().expect("contours array") {
-            let coords = contour.as_array().expect("contour points");
-            for pair in coords.as_chunks::<2>().0 {
-                let x = pair[0].as_f64().unwrap() as f32;
-                let y = pair[1].as_f64().unwrap() as f32;
+        for contour in contours {
+            for &[x, y] in contour.as_chunks::<2>().0 {
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
                 min_y = min_y.min(y);
@@ -253,7 +259,7 @@ mod tests {
             &kit,
         )
         .expect("outlines from fontPath");
-        assert!(!from_path["contours"].as_array().unwrap().is_empty());
+        assert!(!from_path.is_empty());
 
         let b64 = base64::engine::general_purpose::STANDARD.encode(CUSTOM_FONT);
         let from_data = outline(
@@ -269,6 +275,17 @@ mod tests {
         )
         .expect("outlines from fontData");
         assert_eq!(from_path, from_data);
+    }
+
+    #[test]
+    fn a_text_outline_is_answered_as_a_handle_the_scene_store_resolves() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let kit = test_kit(dir.path(), true);
+        let args = json!({ "text": "Hi", "fontFamily": "Inter", "fontWeight": 700, "size": 1.0, "align": "center" });
+        let answer = outline_handle(&args, &kit).expect("a handle");
+        assert!(answer.get("contours").is_none(), "the contours stay in the renderer");
+        assert_eq!(answer["count"].as_u64(), Some(outline(&args, &kit).expect("contours").len() as u64));
+        assert_eq!(outline_handle(&args, &kit).expect("a handle"), answer, "equal text has one handle");
     }
 
     #[test]

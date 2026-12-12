@@ -23,6 +23,7 @@ declarations = ["nsh-core/declarations"]
 base64 = { workspace = true }
 blake3 = { workspace = true }
 clap = { version = "4", features = ["derive"] }
+glam = "0.30"
 ctrlc = { workspace = true }
 log = { workspace = true }
 nsh-base = { workspace = true, features = ["math"] }
@@ -35,6 +36,7 @@ nsh-media = { path = "../nsh-media" }
 nsh-render = { path = "../nsh-render" }
 nsh-scene = { path = "../nsh-scene" }
 nsh-webgpu = { workspace = true }
+rustc-hash = { workspace = true }
 png = { workspace = true }
 ratex-font = { workspace = true }
 ratex-layout = { workspace = true }

@@ -1234,6 +1234,59 @@ mod tests {
         assert_eq!(held((192, 128, 4)), first, "going back to a size reuses its targets");
     }
 
+    struct Cached(crate::MeshCache);
+
+    impl crate::Assets for Cached {
+        fn model(&mut self, src: &str) -> crate::Result<Arc<Vec<crate::ModelPart>>> {
+            Err(crate::Error::new(format!("no model {src}")))
+        }
+
+        fn texture(&mut self, src: &str) -> crate::Result<Arc<crate::Texture>> {
+            Err(crate::Error::new(format!("no texture {src}")))
+        }
+
+        fn mesh(
+            &mut self,
+            key: crate::MeshKey,
+            build: &mut dyn FnMut() -> crate::Result<crate::Mesh>,
+        ) -> crate::Result<Arc<crate::Mesh>> {
+            self.0.get_or_build(key, build)
+        }
+    }
+
+    #[test]
+    fn frames_of_cached_meshes_upload_their_geometry_once() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
+        let mut assets = Cached(crate::MeshCache::new(16));
+        let identity = "[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]";
+        let geometries = |renderer: &GpuRenderer| {
+            let cache = renderer.cache.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut held: Vec<Arc<super::Geometry>> =
+                cache.meshes.values().map(|(_, geometry)| geometry.clone()).collect();
+            held.sort_unstable_by_key(|geometry| Arc::as_ptr(geometry) as usize);
+            held
+        };
+        let mut seen: Vec<Vec<Arc<super::Geometry>>> = Vec::new();
+        for x in [0.0, 0.5, 1.0] {
+            let json = format!(
+                r#"{{"camera":{{"position":[{x},1,5],"target":[0,0,0],"up":[0,1,0],"fov":45,"near":0.1,"far":100}},"environment":"none","objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[0.6],"matrix":{identity}}},{{"kind":"extrude","component":"Text3D","contours":[[0,0,1,0,0,1]],"depth":0.2,"matrix":{identity}}}]}}"#
+            );
+            let scene = crate::parse_scene(&json, &mut assets).expect("the scene parses");
+            let (_, commands) = renderer.encode(&scene, 32, 32).expect("the scene encodes");
+            queue.submit([commands]);
+            drop(scene);
+            seen.push(geometries(&renderer));
+        }
+        assert_eq!(seen[0].len(), 2);
+        let same = |left: &[Arc<super::Geometry>], right: &[Arc<super::Geometry>]| {
+            left.len() == right.len() && left.iter().zip(right).all(|(left, right)| Arc::ptr_eq(left, right))
+        };
+        assert!(seen.windows(2).all(|pair| same(&pair[0], &pair[1])), "every frame draws the first frame's geometry");
+    }
+
     fn held_targets(cache: &super::Cache, key: (u32, u32, u32)) -> Option<super::Targets> {
         cache.targets.get(&key).cloned()
     }

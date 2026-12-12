@@ -4,6 +4,7 @@ use base64::Engine as _;
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use serde_json::{Map, Value};
 
+use crate::cache::MeshKey;
 use crate::error::{Error, Result};
 use crate::extrude;
 use crate::geometry;
@@ -24,6 +25,12 @@ pub trait Assets {
     fn texture(&mut self, src: &str) -> Result<Arc<Texture>>;
     fn font(&mut self, src: &str) -> Result<Vec<u8>> {
         std::fs::read(src).map_err(|error| Error::new(format!("reading font {src}: {error}")))
+    }
+    fn outline(&mut self, id: &str) -> Result<Arc<[Vec<Vec2>]>> {
+        Err(Error::new(format!("the outline {id} was not stored")))
+    }
+    fn mesh(&mut self, _key: MeshKey, build: &mut dyn FnMut() -> Result<Mesh>) -> Result<Arc<Mesh>> {
+        build().map(Arc::new)
     }
 }
 
@@ -70,12 +77,9 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets) -> Result<Vec
                 None | Some(Value::Null) => Vec::new(),
                 Some(_) => numbers(fields.get("args"), "geometry args").map_err(fail)?,
             };
-            let mesh = geometry::primitive(geometry_name, &args).map_err(fail)?;
-            Ok(vec![Object::Mesh {
-                mesh: Arc::new(mesh),
-                matrix,
-                material: material(fields.get("material"), assets).map_err(fail)?,
-            }])
+            let key = MeshKey::primitive(geometry_name, &args);
+            let mesh = assets.mesh(key, &mut || geometry::primitive(geometry_name, &args)).map_err(fail)?;
+            Ok(vec![Object::Mesh { mesh, matrix, material: material(fields.get("material"), assets).map_err(fail)? }])
         }
         "model" => {
             let src = text(fields.get("src"), "model src").map_err(fail)?;
@@ -94,11 +98,14 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets) -> Result<Vec
                 .collect())
         }
         "extrude" => {
-            let contours = outlines(fields.get("contours"), "extrude contours").map_err(fail)?;
             let depth = positive(fields.get("depth"), "extrude depth").map_err(fail)?;
-            let mesh = extrude::extrusion(&contours, depth).map_err(fail)?;
+            let contours: Arc<[Vec<Vec2>]> = match fields.get("outline").filter(|value| !value.is_null()) {
+                Some(id) => assets.outline(text(Some(id), "extrude outline").map_err(fail)?).map_err(fail)?,
+                None => outlines(fields.get("contours"), "extrude contours").map_err(fail)?.into(),
+            };
+            let mesh = extruded(&contours, depth, assets).map_err(fail)?;
             let material = material(fields.get("material"), assets).map_err(fail)?;
-            Ok(vec![Object::Mesh { mesh: Arc::new(mesh), matrix, material }])
+            Ok(vec![Object::Mesh { mesh, matrix, material }])
         }
         "surface" => {
             let columns = count(fields.get("columns"), "surface columns").map_err(fail)?;
@@ -132,12 +139,16 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets) -> Result<Vec
             if contours.is_empty() {
                 return Ok(Vec::new());
             }
-            let mesh = extrude::extrusion(&contours, options.0.depth).map_err(fail)?;
+            let mesh = extruded(&contours, options.0.depth, assets).map_err(fail)?;
             let material = material(fields.get("material"), assets).map_err(fail)?;
-            Ok(vec![Object::Mesh { mesh: Arc::new(mesh), matrix, material }])
+            Ok(vec![Object::Mesh { mesh, matrix, material }])
         }
         other => Err(fail(Error::new(format!("unknown object kind \"{other}\" at object {index}")))),
     }
+}
+
+fn extruded(contours: &[Vec<Vec2>], depth: f32, assets: &mut dyn Assets) -> Result<Arc<Mesh>> {
+    assets.mesh(MeshKey::extrusion(contours, depth), &mut || extrude::extrusion(contours, depth))
 }
 
 fn height_colors(points: &[Vec3]) -> Vec<Vec4> {
