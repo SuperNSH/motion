@@ -1,8 +1,9 @@
 name: NSH main
 
 # Nightly: does this repository still build against the current NSH main? Not a required check.
-# NSH's crates are patched to a checkout of longbridge/nsh in this run only; the exact pins in
-# Cargo.toml are rewritten to the version that checkout declares, so [patch] applies.
+# NSH's crates are pinned to a longbridge/nsh commit by git; this run patches that source, and the
+# [patch.crates-io] entries nsh-webgpu needs, to a checkout of main. A version bump on main that
+# nsh-webgpu's requirement does not accept fails this run.
 on:
   schedule:
     - cron: "17 4 * * *"
@@ -50,32 +51,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          version="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' ../nsh/Cargo.toml | head -1)"
-          if [ -z "$version" ]; then
-            echo "could not read the NSH workspace version" >&2
-            exit 1
-          fi
-          echo "NSH main is $version"
-          # The exact pins follow the checkout's version, so the patch matches the requirement. Both forms are pins:
-          # `nsh-x = "=0.9.0"` and an inline table with `version = "=0.9.0"`. Only those are patched, not the path crates.
-          crates="$(grep -E '^nsh-[a-z-]+ = .*"=0\.9\.0"' Cargo.toml | sed -E 's/^(nsh-[a-z-]+) .*/\1/' | sort -u)"
+          url="https://github.com/longbridge/nsh"
+          section() { awk -v want="$1" '/^\[/ { in_section = ($0 == want) } in_section' Cargo.toml; }
+          crates="$(section '[workspace.dependencies]' | grep -E "^nsh-[a-z0-9-]+ = \{ git = \"$url\"" | sed -E 's/^(nsh-[a-z0-9-]+) .*/\1/')"
           if [ -z "$crates" ]; then
-            echo "no NSH pins found in Cargo.toml" >&2
+            echo "no NSH crates pinned to $url in [workspace.dependencies]" >&2
             exit 1
           fi
-          sed -i -E "/^nsh-[a-z-]+ = .*\"=0\\.9\\.0\"/s/\"=0\\.9\\.0\"/\"=$version\"/" Cargo.toml
+          for crate in $crates $(section '[patch.crates-io]' | grep -oE '^nsh-[a-z0-9-]+'); do
+            if [ ! -f "../nsh/crates/$crate/Cargo.toml" ]; then
+              echo "$crate is missing from the NSH checkout" >&2
+              exit 1
+            fi
+          done
+          # A patch cannot point through another patch, so the crates.io entries go to the checkout directly.
+          sed -i -E "/^\[patch\.crates-io\]/,/^\[/s#^(nsh-[a-z0-9-]+) = \{ git = \"$url\", rev = \"[^\"]*\" \}#\1 = { path = \"../nsh/crates/\1\" }#" Cargo.toml
           {
             echo ""
-            echo "[patch.crates-io]"
+            echo "[patch.\"$url\"]"
             for crate in $crates; do
-              if [ ! -f "../nsh/crates/$crate/Cargo.toml" ]; then
-                echo "$crate is missing from the NSH checkout" >&2
-                exit 1
-              fi
               echo "$crate = { path = \"../nsh/crates/$crate\" }"
             done
           } >> Cargo.toml
-          grep '^nsh-' Cargo.toml
+          grep -E '^(\[patch|nsh-)' Cargo.toml
       - name: Check the workspace
         working-directory: motion
         run: cargo check --workspace --all-targets
