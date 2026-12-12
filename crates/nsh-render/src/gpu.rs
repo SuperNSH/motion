@@ -34,6 +34,17 @@ pub struct Picture {
     pub pixels: Vec<u8>,
 }
 
+pub(crate) const SHARED_TEXTURE_USAGES: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
+    .union(wgpu::TextureUsages::TEXTURE_BINDING)
+    .union(wgpu::TextureUsages::COPY_SRC)
+    .union(wgpu::TextureUsages::COPY_DST);
+
+#[derive(Clone, Debug)]
+pub enum RenderedFrame {
+    Pixels(Picture),
+    GpuTexture { texture: wgpu::Texture, width: u32, height: u32, premultiplied: bool },
+}
+
 /// A process's GPU for shader programs. Every `Gpu` shares one device, which opens with the first frame drawn and
 /// stays open; `Gpu::lazy` costs nothing until then.
 pub struct Gpu {
@@ -75,10 +86,12 @@ impl Gpu {
         self.pipeline(device, shader).map(|_| ())
     }
 
-    /// Draws `item`'s program over its frame, with `inputs` as its pictures, and reads the frame back.
-    /// The frame is [`frame_size`]; its uniforms are `item.words`.
-    pub fn run(&self, item: &ShaderItem, inputs: &[(ShaderInput, &Picture)]) -> Result<Picture, String> {
-        // Checked before the device opens: a mismatch is the program's, whatever the machine.
+    pub fn render(
+        &self,
+        item: &ShaderItem,
+        inputs: &[(ShaderInput, &RenderedFrame)],
+        resident: bool,
+    ) -> Result<RenderedFrame, String> {
         let words = item.shader.uniform_size() / 4;
         if item.words.len() as u32 != words {
             return Err(format!("the shader's uniforms take {words} words, the layer holds {}", item.words.len()));
@@ -115,8 +128,11 @@ impl Gpu {
         });
 
         let mut uploaded: [Option<wgpu::TextureView>; 4] = [None, None, None, None];
-        for (input, picture) in inputs {
-            uploaded[input.index()] = Some(upload(device, picture)?);
+        for (input, frame) in inputs {
+            uploaded[input.index()] = Some(match frame {
+                RenderedFrame::Pixels(picture) => upload(device, picture)?,
+                RenderedFrame::GpuTexture { texture, .. } => texture.create_view(&Default::default()),
+            });
         }
         let views: [&wgpu::TextureView; 4] = std::array::from_fn(|i| uploaded[i].as_ref().unwrap_or(&device.empty));
 
@@ -147,17 +163,10 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: SHARED_TEXTURE_USAGES,
             view_formats: &[],
         });
         let target_view = target.create_view(&Default::default());
-        let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let readback = device.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nsh shader readback"),
-            size: u64::from(stride) * u64::from(height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
 
         let mut encoder = device.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
@@ -181,47 +190,16 @@ impl Gpu {
             pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
         }
-        encoder.copy_texture_to_buffer(
-            target.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(stride),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-        );
-        let queue = device.shared.lock_queue();
-        let submission = device.queue.submit([encoder.finish()]);
-
-        let (sender, receiver) = mpsc::channel();
-        readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        device
-            .device
-            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
-            .map_err(|e| format!("waiting for the shader's frame: {e}"))?;
-        drop(queue);
-        receiver
-            .recv()
-            .map_err(|_| "the shader's frame was never mapped".to_string())?
-            .map_err(|e| format!("mapping the shader's frame: {e}"))?;
-        let row = (width * 4) as usize;
-        let mut pixels = Vec::with_capacity(row * height as usize);
-        {
-            let data = readback.slice(..).get_mapped_range().map_err(|e| format!("reading the shader's frame: {e}"))?;
-            for y in 0..height as usize {
-                let start = y * stride as usize;
-                pixels.extend_from_slice(&data[start..start + row]);
-            }
+        if resident {
+            let queue = device.shared.lock_queue();
+            device.queue.submit([encoder.finish()]);
+            drop(queue);
+            device.take_uncaptured()?;
+            return Ok(RenderedFrame::GpuTexture { texture: target, width, height, premultiplied: true });
         }
-        if let Some(message) = device.uncaptured.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            return Err(message);
-        }
-        Ok(Picture { width, height, pixels })
+        let pixels = read_back(device, encoder, &target, (width, height))?;
+        device.take_uncaptured()?;
+        Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
     }
 
     /// The open device, opening it on the first call. Its failure is kept: the next call says the same.
@@ -344,6 +322,65 @@ pub(crate) fn open_device(
         }
     }
     opened.ok_or(last)
+}
+
+fn read_back(
+    device: &Device,
+    mut encoder: wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    (width, height): (u32, u32),
+) -> Result<Vec<u8>, String> {
+    let stride = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let readback = device.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("nsh shader readback"),
+        size: u64::from(stride) * u64::from(height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    let queue = device.shared.lock_queue();
+    let submission = device.queue.submit([encoder.finish()]);
+    let (sender, receiver) = mpsc::channel();
+    readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    device
+        .device
+        .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
+        .map_err(|e| format!("waiting for the shader's frame: {e}"))?;
+    drop(queue);
+    receiver
+        .recv()
+        .map_err(|_| "the shader's frame was never mapped".to_string())?
+        .map_err(|e| format!("mapping the shader's frame: {e}"))?;
+    let row = (width * 4) as usize;
+    let mut pixels = Vec::with_capacity(row * height as usize);
+    let data = readback.slice(..).get_mapped_range().map_err(|e| format!("reading the shader's frame: {e}"))?;
+    for y in 0..height as usize {
+        let start = y * stride as usize;
+        pixels.extend_from_slice(&data[start..start + row]);
+    }
+    Ok(pixels)
+}
+
+impl Device {
+    fn take_uncaptured(&self) -> Result<(), String> {
+        match self.uncaptured.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            Some(message) => Err(message),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The shared device, with what shader programs draw with on it.

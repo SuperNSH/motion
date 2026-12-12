@@ -3,10 +3,10 @@ use std::sync::Arc;
 use nsh_scene::display::Pixels;
 use skia_safe::{
     AlphaType, BlendMode, Color, ColorSpace, ColorType, Image, ImageInfo, Paint, Surface,
-    gpu::{self, Budgeted, DirectContext, Mipmapped, SurfaceOrigin},
+    gpu::{self, BackendTexture, Budgeted, DirectContext, FlushInfo, Mipmapped, SurfaceOrigin},
 };
 
-use crate::{RenderError, gpu_context::SharedGpuContext};
+use crate::{RenderError, gpu::SHARED_TEXTURE_USAGES, gpu_context::SharedGpuContext};
 
 const RESOURCE_CACHE_BYTES: usize = 512 << 20;
 
@@ -16,6 +16,7 @@ pub(crate) struct GpuLane {
     textures: Vec<Texture>,
     frame: u64,
     accumulator: Option<(Surface, (i32, i32))>,
+    held: Vec<wgpu::Texture>,
 }
 
 struct Texture {
@@ -31,7 +32,7 @@ impl GpuLane {
         let shared = SharedGpuContext::get().map_err(error)?;
         let mut context = shared.direct_context().map_err(error)?;
         context.set_resource_cache_limit(RESOURCE_CACHE_BYTES);
-        Ok(Self { shared, context, textures: Vec::new(), frame: 0, accumulator: None })
+        Ok(Self { shared, context, textures: Vec::new(), frame: 0, accumulator: None, held: Vec::new() })
     }
 
     pub(crate) fn shared(&self) -> &'static SharedGpuContext {
@@ -57,6 +58,7 @@ impl GpuLane {
         &mut self,
         io_surface: &objc2_io_surface::IOSurfaceRef,
         (width, height): (i32, i32),
+        color_space: Option<ColorSpace>,
     ) -> Option<(Surface, objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>)> {
         use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureUsage};
         use skia_safe::gpu::{backend_render_targets, mtl};
@@ -80,7 +82,7 @@ impl GpuLane {
             &target,
             SurfaceOrigin::TopLeft,
             ColorType::BGRA8888,
-            None,
+            color_space,
             None,
         )?;
         Some((surface, texture))
@@ -89,6 +91,83 @@ impl GpuLane {
     #[cfg(target_os = "macos")]
     pub(crate) fn finish_on_gpu(&mut self) -> bool {
         self.context.flush_submit_and_sync_cpu().is_ok()
+    }
+
+    pub(crate) fn shared_texture(&self, (width, height): (u32, u32)) -> wgpu::Texture {
+        let device = self.shared.device();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nsh shader picture"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: SHARED_TEXTURE_USAGES,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        // why: wgpu zero-fills a texture it never wrote before sampling it, which would erase what Skia drew.
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("nsh shader picture"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let _queue = self.shared.lock_queue();
+        self.shared.queue().submit([encoder.finish()]);
+        texture
+    }
+
+    pub(crate) fn texture_surface(&mut self, texture: &wgpu::Texture) -> Option<Surface> {
+        let backend = backend_texture(self.shared, texture)?;
+        let surface = gpu::surfaces::wrap_backend_texture(
+            &mut self.context,
+            &backend,
+            SurfaceOrigin::TopLeft,
+            None,
+            ColorType::RGBA8888,
+            None,
+            None,
+        )?;
+        self.held.push(texture.clone());
+        Some(surface)
+    }
+
+    pub(crate) fn hand_back(&mut self, surface: &mut Surface) -> bool {
+        let state = handed_back_state(self.shared);
+        self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_ok()
+            && self.context.submit(None)
+    }
+
+    pub(crate) fn texture_image(&mut self, texture: &wgpu::Texture, premultiplied: bool) -> Option<Image> {
+        let backend = backend_texture(self.shared, texture)?;
+        let alpha = if premultiplied { AlphaType::Premul } else { AlphaType::Unpremul };
+        let image = gpu::images::borrow_texture_from(
+            &mut self.context,
+            &backend,
+            SurfaceOrigin::TopLeft,
+            ColorType::RGBA8888,
+            alpha,
+            None,
+        )?;
+        self.held.push(texture.clone());
+        Some(image)
+    }
+
+    pub(crate) fn release_held(&mut self) {
+        self.held.clear();
+        let _ = self.shared.device().poll(wgpu::PollType::Poll);
     }
 
     pub(crate) fn texture(
@@ -155,6 +234,18 @@ impl GpuLane {
         true
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn resolve_accumulator_into(&mut self, target: &mut Surface) -> bool {
+        let Some((accumulator, _)) = &mut self.accumulator else {
+            return false;
+        };
+        let image = accumulator.image_snapshot();
+        let mut paint = Paint::default();
+        paint.set_blend_mode(BlendMode::Src);
+        target.canvas().draw_image(&image, (0, 0), Some(&paint));
+        true
+    }
+
     pub(crate) fn read_accumulator(&mut self, out: &mut [u8]) -> bool {
         let Some((accumulator, (width, height))) = &mut self.accumulator else {
             return false;
@@ -162,4 +253,72 @@ impl GpuLane {
         let info = ImageInfo::new((*width, *height), ColorType::RGBA8888, AlphaType::Unpremul, ColorSpace::new_srgb());
         accumulator.read_pixels(&info, out, *width as usize * 4, (0, 0))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn backend_texture(_shared: &SharedGpuContext, texture: &wgpu::Texture) -> Option<BackendTexture> {
+    use skia_safe::gpu::{backend_textures, mtl};
+    // SAFETY: the raw texture is only read; wgpu keeps it alive while the caller holds `texture`.
+    let hal = unsafe { texture.as_hal::<wgpu::hal::api::Metal>() }?;
+    // SAFETY: a live MTLTexture; Skia retains its own reference to it.
+    let info = unsafe { mtl::TextureInfo::new(std::ptr::from_ref(hal.raw_handle()).cast()) };
+    let size = (texture.width() as i32, texture.height() as i32);
+    // SAFETY: the info names a live 2D texture of this size without mipmaps.
+    Some(unsafe { backend_textures::make_mtl(size, Mipmapped::No, &info, "nsh shader") })
+}
+
+#[cfg(target_os = "macos")]
+fn handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::MutableTextureState> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn backend_texture(shared: &SharedGpuContext, texture: &wgpu::Texture) -> Option<BackendTexture> {
+    use ash::vk::{Handle, ImageUsageFlags};
+    use skia_safe::gpu::{backend_textures, vk};
+    let family = shared.queue_family()?;
+    // SAFETY: the raw image is only read; wgpu keeps it alive while the lane holds `texture`.
+    let hal = unsafe { texture.as_hal::<wgpu::hal::api::Vulkan>() }?;
+    // SAFETY: as above.
+    let image = unsafe { hal.raw_handle() };
+    // SAFETY: the lane holds the wgpu texture, and with it the image, until the GPU is done with it.
+    let mut info = unsafe {
+        vk::ImageInfo::new(
+            image.as_raw() as _,
+            vk::Alloc::default(),
+            vk::ImageTiling::OPTIMAL,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::Format::R8G8B8A8_UNORM,
+            1,
+            family,
+            None,
+            None,
+            None,
+        )
+    };
+    info.image_usage_flags = (ImageUsageFlags::COLOR_ATTACHMENT
+        | ImageUsageFlags::SAMPLED
+        | ImageUsageFlags::TRANSFER_SRC
+        | ImageUsageFlags::TRANSFER_DST)
+        .as_raw();
+    let size = (texture.width() as i32, texture.height() as i32);
+    // SAFETY: the info describes the live image wgpu made for `texture`.
+    Some(unsafe { backend_textures::make_vk(size, &info, "nsh shader") })
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn handed_back_state(shared: &SharedGpuContext) -> Option<gpu::MutableTextureState> {
+    // why: wgpu tracks the image as a color attachment after its clear pass and transitions from that layout next.
+    let family = shared.queue_family()?;
+    Some(gpu::vk::mutable_texture_states::new_vulkan(gpu::vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, family))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn backend_texture(_shared: &SharedGpuContext, _texture: &wgpu::Texture) -> Option<BackendTexture> {
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn handed_back_state(_shared: &SharedGpuContext) -> Option<gpu::MutableTextureState> {
+    None
 }

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use nsh_motion::{FramesJob, RenderJob, Renderer, render, render_frames};
+use nsh_motion::{FramesJob, MotionBlur, RenderJob, Renderer, render, render_frames};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render").join(name)
@@ -136,51 +136,78 @@ fn rgb_frames(video: &Path, frame_bytes: usize) -> Vec<Vec<u8>> {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn a_gpu_render_hands_the_native_encoder_its_own_pixel_buffers() {
-    if !have_gpu() || !nsh_media::ffmpeg_installed() {
-        return;
-    }
-    let dir = scratch("zero-copy");
-    let render_native = |renderer: Renderer, workers: usize| {
-        let tag = format!("{renderer:?}-{workers}");
-        let (video, hashes, timings) = (
-            dir.path().join(format!("{tag}.mp4")),
-            dir.path().join(format!("{tag}.txt")),
-            dir.path().join(format!("{tag}.json")),
-        );
-        let mut job = RenderJob::new(fixture("gpu-zero-copy.tsx"), &video);
-        job.renderer = renderer;
-        job.backend = nsh_media::Backend::Native;
-        job.concurrency = Some(workers);
-        job.frame_hashes = Some(hashes.clone());
-        job.timings = Some(timings.clone());
-        let summary = render(&job, |_| {}).expect("renders");
-        let report: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(timings).expect("the timings")).expect("JSON timings");
-        let zero_copy = report["zero_copy_frames"].as_u64().expect("a zero-copy count");
-        (video, std::fs::read_to_string(hashes).expect("the hash file"), zero_copy, summary.painted)
-    };
-    let (gpu_video, gpu_hashes, gpu_zero_copy, painted) = render_native(Renderer::Gpu, 1);
-    assert!(painted > 0);
-    assert_eq!(gpu_zero_copy, u64::from(painted), "every painted frame is a pixel buffer");
-    let (_, gpu_hashes_4, _, _) = render_native(Renderer::Gpu, 4);
-    assert_eq!(gpu_hashes, gpu_hashes_4);
-    let (cpu_video, _, cpu_zero_copy, _) = render_native(Renderer::Cpu, 2);
-    assert_eq!(cpu_zero_copy, 0);
+fn render_native(
+    dir: &Path,
+    renderer: Renderer,
+    workers: usize,
+    blur: Option<MotionBlur>,
+) -> (PathBuf, String, u64, u32) {
+    let tag = format!("{renderer:?}-{workers}-{}", blur.map_or(1, |blur| blur.samples));
+    let (video, hashes, timings) =
+        (dir.join(format!("{tag}.mp4")), dir.join(format!("{tag}.txt")), dir.join(format!("{tag}.json")));
+    let mut job = RenderJob::new(fixture("gpu-zero-copy.tsx"), &video);
+    job.renderer = renderer;
+    job.backend = nsh_media::Backend::Native;
+    job.concurrency = Some(workers);
+    job.frame_hashes = Some(hashes.clone());
+    job.timings = Some(timings.clone());
+    job.motion_blur = blur;
+    let summary = render(&job, |_| {}).expect("renders");
+    let report: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(timings).expect("the timings")).expect("JSON timings");
+    let zero_copy = report["zero_copy_frames"].as_u64().expect("a zero-copy count");
+    (video, std::fs::read_to_string(hashes).expect("the hash file"), zero_copy, summary.painted)
+}
 
-    let info = nsh_media::probe(&gpu_video).expect("probes");
+#[cfg(target_os = "macos")]
+fn assert_native_parity(gpu_video: &Path, cpu_video: &Path) {
+    let info = nsh_media::probe(gpu_video).expect("probes");
     assert_eq!(info.codec, "h264");
     assert_eq!(info.frames, 8);
     assert_eq!(info.color_primaries.as_deref(), Some("bt709"));
     assert_eq!(info.color_transfer.as_deref(), Some("bt709"));
     assert_eq!(info.color_space.as_deref(), Some("bt709"));
     let frame_bytes = 320 * 180 * 3;
-    let (gpu, cpu) = (rgb_frames(&gpu_video, frame_bytes), rgb_frames(&cpu_video, frame_bytes));
+    let (gpu, cpu) = (rgb_frames(gpu_video, frame_bytes), rgb_frames(cpu_video, frame_bytes));
     assert_eq!(gpu.len(), 8);
     assert_eq!(gpu.len(), cpu.len());
     for (index, (a, b)) in gpu.iter().zip(&cpu).enumerate() {
         let (db, similar) = (psnr(a, b), ssim(a, b, 320, 180, 3));
         assert!(db >= 40.0 && similar >= 0.995, "frame {index}: {db:.2} dB, SSIM {similar:.5}");
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_gpu_render_hands_the_native_encoder_its_own_pixel_buffers() {
+    if !have_gpu() || !nsh_media::ffmpeg_installed() {
+        return;
+    }
+    let dir = scratch("zero-copy");
+    let (gpu_video, gpu_hashes, gpu_zero_copy, painted) = render_native(dir.path(), Renderer::Gpu, 1, None);
+    assert!(painted > 0);
+    assert_eq!(gpu_zero_copy, u64::from(painted), "every painted frame is a pixel buffer");
+    let (_, gpu_hashes_4, _, _) = render_native(dir.path(), Renderer::Gpu, 4, None);
+    assert_eq!(gpu_hashes, gpu_hashes_4);
+    let (cpu_video, _, cpu_zero_copy, _) = render_native(dir.path(), Renderer::Cpu, 2, None);
+    assert_eq!(cpu_zero_copy, 0);
+    assert_native_parity(&gpu_video, &cpu_video);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_gpu_motion_blur_resolves_its_sub_frames_into_the_native_encoders_pixel_buffers() {
+    if !have_gpu() || !nsh_media::ffmpeg_installed() {
+        return;
+    }
+    let dir = scratch("zero-copy-blur");
+    let blur = Some(MotionBlur::new(16, 180.0).expect("a valid blur"));
+    let (gpu_video, gpu_hashes, gpu_zero_copy, painted) = render_native(dir.path(), Renderer::Gpu, 1, blur);
+    assert!(painted > 0);
+    assert_eq!(gpu_zero_copy, u64::from(painted), "every blended frame is a pixel buffer");
+    let (_, gpu_hashes_4, _, _) = render_native(dir.path(), Renderer::Gpu, 4, blur);
+    assert_eq!(gpu_hashes, gpu_hashes_4);
+    let (cpu_video, _, cpu_zero_copy, _) = render_native(dir.path(), Renderer::Cpu, 2, blur);
+    assert_eq!(cpu_zero_copy, 0);
+    assert_native_parity(&gpu_video, &cpu_video);
 }

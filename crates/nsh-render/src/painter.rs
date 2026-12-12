@@ -24,9 +24,10 @@ use nsh_scene::{
     },
 };
 use skia_safe::{
-    AlphaType, BlendMode, Blender, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, Image, ImageInfo, M44,
-    MaskFilter, Matrix as SkMatrix, MipmapMode, Paint as SkPaint, PaintStyle, PathBuilder, PathDirection, PathFillType,
-    Point as SkPoint, RRect, Rect as SkRect, RuntimeEffect, SamplingOptions, Surface, TileMode, Vector,
+    AlphaType, BlendMode, Blender, Canvas, ClipOp, Color, Color4f, ColorType, Data, FilterMode, IRect, Image,
+    ImageInfo, M44, MaskFilter, Matrix as SkMatrix, MipmapMode, Paint as SkPaint, PaintStyle, PathBuilder,
+    PathDirection, PathFillType, Point as SkPoint, RRect, Rect as SkRect, RuntimeEffect, SamplingOptions, Surface,
+    TileMode, Vector,
     canvas::SaveLayerRec,
     color_filters,
     gradient::{Colors as GradientColors, Gradient, Interpolation, interpolation::InPremul, shaders},
@@ -40,7 +41,7 @@ use crate::{
     RenderError, bounds,
     canvas::{self, SvgImage},
     fonts::{FontRegistry, FontSet},
-    gpu::{Gpu, NO_ADAPTER, Picture, picture_size},
+    gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame, picture_size},
     gpu_lane::GpuLane,
     hash::Fnv,
     images::{Asset, ImageStore, Key},
@@ -97,12 +98,12 @@ pub struct Painter {
     asset_files: Arc<BTreeMap<String, PathBuf>>,
     skipped: usize,
     gpu: Option<Arc<Gpu>>,
-    /// Backdrop pictures taken by `ShaderBackdrop` items, until the fill or layer they belong to draws.
-    backdrops: Vec<Picture>,
+    backdrops: Vec<RenderedFrame>,
     prefix_cache: Option<PrefixSnapshot>,
     prev_list: Option<PrevDisplayList>,
     prefix_hits: usize,
     prefix_snapshots: usize,
+    shader_readbacks: usize,
     lane: Option<GpuLane>,
 }
 
@@ -136,6 +137,7 @@ impl Painter {
             prev_list: None,
             prefix_hits: 0,
             prefix_snapshots: 0,
+            shader_readbacks: 0,
             lane: None,
         }
     }
@@ -260,7 +262,55 @@ impl Painter {
         };
         let (width, height) = frame_bytes(first, out)?;
         let _queue = shared.lock_queue();
-        self.lane_mut().clear_accumulator((width, height))?;
+        self.accumulate_parts(parts, total, (width, height))?;
+        let read = self.lane_mut().read_accumulator(out);
+        self.lane_mut().release_held();
+        if !read {
+            return Err(RenderError::Readback { width: width as u32, height: height as u32 });
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn paint_blended_into_io_surface(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        io_surface: &objc2_io_surface::IOSurfaceRef,
+    ) -> Result<(), RenderError> {
+        let Some(shared) = self.lane.as_ref().map(GpuLane::shared) else {
+            return Err(RenderError::GpuRenderer { message: "a CPU painter cannot draw into an IOSurface".to_owned() });
+        };
+        let Some((first, _)) = parts.first() else {
+            return Ok(());
+        };
+        let width = first.size().width.round().max(1.0) as i32;
+        let height = first.size().height.round().max(1.0) as i32;
+        let failed = RenderError::Readback { width: width as u32, height: height as u32 };
+        let _queue = shared.lock_queue();
+        self.accumulate_parts(parts, total, (width, height))?;
+        let lane = self.lane_mut();
+        let (mut target, texture) = lane
+            .io_surface_target(io_surface, (width, height), Some(skia_safe::ColorSpace::new_srgb()))
+            .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?;
+        let resolved = lane.resolve_accumulator_into(&mut target);
+        let finished = resolved && lane.finish_on_gpu();
+        lane.release_held();
+        drop(target);
+        drop(texture);
+        if !finished {
+            return Err(failed);
+        }
+        Ok(())
+    }
+
+    fn accumulate_parts(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        size: (i32, i32),
+    ) -> Result<(), RenderError> {
+        self.lane_mut().clear_accumulator(size)?;
         for (list, weight) in parts {
             let mut surface = self.draw_list(list, false)?;
             let added = self.lane_mut().accumulate(&mut surface, *weight as f32 / total.max(1) as f32);
@@ -268,11 +318,8 @@ impl Painter {
             self.lane_mut().end_frame();
             if !added {
                 self.invalidate_prefix_cache();
-                return Err(RenderError::Readback { width: width as u32, height: height as u32 });
+                return Err(RenderError::Readback { width: size.0 as u32, height: size.1 as u32 });
             }
-        }
-        if !self.lane_mut().read_accumulator(out) {
-            return Err(RenderError::Readback { width: width as u32, height: height as u32 });
         }
         Ok(())
     }
@@ -289,12 +336,13 @@ impl Painter {
             return Err(RenderError::GpuRenderer { message: "a CPU painter cannot draw into an IOSurface".to_owned() });
         };
         let (target, texture) = lane
-            .io_surface_target(io_surface, (width, height))
+            .io_surface_target(io_surface, (width, height), None)
             .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?;
         let surface = self.draw_list_on(list, true, Some(target))?;
         let lane = self.lane_mut();
         let finished = lane.finish_on_gpu();
         lane.end_frame();
+        lane.release_held();
         drop(surface);
         drop(texture);
         if !finished {
@@ -317,6 +365,7 @@ impl Painter {
         self.surface = Some(surface);
         if let Some(lane) = &mut self.lane {
             lane.end_frame();
+            lane.release_held();
         }
         if !read {
             self.invalidate_prefix_cache();
@@ -619,14 +668,14 @@ impl Painter {
             SceneRect::new(0.0, 0.0, item.size.width * item.scale, item.size.height * item.scale),
             radii,
         );
-        let drawn = draw_frame(canvas, &frame, item);
+        let drawn = self.draw_frame(canvas, frame, item);
         canvas.restore();
         drawn
     }
 
     /// Takes the backdrop picture a program reads from the stack its `ShaderBackdrop` pushed. Every fill and
     /// layer takes its own, collapsed or not, so the stack stays in step with the list.
-    fn take_backdrop(&mut self, item: &scene::ShaderItem) -> Option<Picture> {
+    fn take_backdrop(&mut self, item: &scene::ShaderItem) -> Option<RenderedFrame> {
         match item.shader.inputs().contains(ShaderInput::Backdrop) {
             true => self.backdrops.pop(),
             false => None,
@@ -661,20 +710,20 @@ impl Painter {
             None => None,
         };
         let frame = self.frame_of(item, Some(&picture), from.as_ref(), backdrop.as_ref())?;
-        draw_frame(canvas, &frame, item)
+        self.draw_frame(canvas, frame, item)
     }
 
     /// The frame of `item`'s program with the pictures it reads: `content` is its children (an effect's,
     /// a transition's `sample_to`), `from` the transition's picture before, `backdrop` what is behind it.
     fn frame_of(
-        &self,
+        &mut self,
         item: &scene::ShaderItem,
-        content: Option<&Picture>,
-        from: Option<&Picture>,
-        backdrop: Option<&Picture>,
-    ) -> Result<Picture, RenderError> {
+        content: Option<&RenderedFrame>,
+        from: Option<&RenderedFrame>,
+        backdrop: Option<&RenderedFrame>,
+    ) -> Result<RenderedFrame, RenderError> {
         let gpu = self.gpu.as_ref().ok_or_else(|| RenderError::shader(NO_ADAPTER))?;
-        let mut inputs: Vec<(ShaderInput, &Picture)> = Vec::new();
+        let mut inputs: Vec<(ShaderInput, &RenderedFrame)> = Vec::new();
         for input in item.shader.inputs().iter() {
             let picture = match input {
                 ShaderInput::Content | ShaderInput::To => content,
@@ -686,7 +735,11 @@ impl Painter {
                 inputs.push((input, picture));
             }
         }
-        gpu.run(item, &inputs).map_err(RenderError::shader)
+        let frame = gpu.render(item, &inputs, self.lane.is_some()).map_err(RenderError::shader)?;
+        if matches!(frame, RenderedFrame::Pixels(_)) {
+            self.shader_readbacks += 1;
+        }
+        Ok(frame)
     }
 
     /// Paints `items` into a picture of `width` × `height` pixels that starts as `clear`, their origin `offset`
@@ -698,9 +751,17 @@ impl Painter {
         height: u32,
         offset: f32,
         clear: scene::Rgba,
-    ) -> Result<Picture, RenderError> {
+    ) -> Result<RenderedFrame, RenderError> {
         let (w, h) = (width as i32, height as i32);
-        let mut surface = raster_n32_premul((w, h)).ok_or(RenderError::Surface { width, height })?;
+        let resident = self.lane.as_mut().map(|lane| {
+            let texture = lane.shared_texture((width, height));
+            lane.texture_surface(&texture).map(|surface| (texture, surface))
+        });
+        let (mut surface, texture) = match resident {
+            Some(Some((texture, surface))) => (surface, Some(texture)),
+            Some(None) => return Err(RenderError::Surface { width, height }),
+            None => (raster_n32_premul((w, h)).ok_or(RenderError::Surface { width, height })?, None),
+        };
         let drawn = {
             let canvas = surface.canvas();
             canvas.clear(Color4f::from(rgba_color(clear)));
@@ -708,31 +769,42 @@ impl Painter {
             self.draw_items(canvas, items)
         };
         drawn?;
+        if let Some(texture) = texture {
+            if !self.lane_mut().hand_back(&mut surface) {
+                return Err(RenderError::Readback { width, height });
+            }
+            return Ok(RenderedFrame::GpuTexture { texture, width, height, premultiplied: true });
+        }
         let info = ImageInfo::new((w, h), ColorType::RGBA8888, AlphaType::Premul, None);
         let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        self.shader_readbacks += 1;
         if !surface.read_pixels(&info, &mut pixels, width as usize * 4, (0, 0)) {
             return Err(RenderError::Readback { width, height });
         }
-        Ok(Picture { width, height, pixels })
+        Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
     }
 
     /// What the canvas holds where a picture of `item`'s box and overflow goes, read before the box draws.
     /// Only the surface's own pixels: what an enclosing layer still holds is not in them. A transformed
     /// canvas reads the axis-aligned rectangle its box's corner maps to.
     fn snapshot(
-        &self,
+        &mut self,
         canvas: &Canvas,
         item: &scene::ShaderItem,
         width: u32,
         height: u32,
-    ) -> Result<Picture, RenderError> {
+    ) -> Result<RenderedFrame, RenderError> {
         let offset = item.overflow * item.scale;
         let corner = canvas.local_to_device_as_3x3().map_point((-offset, -offset));
         let (x0, y0) = (corner.x.round() as i32, corner.y.round() as i32);
         let base = canvas.base_layer_size();
         let (left, top) = (x0.max(0), y0.max(0));
         let (right, bottom) = ((x0 + width as i32).min(base.width), (y0 + height as i32).min(base.height));
+        if self.lane.is_some() {
+            return self.snapshot_on_gpu(canvas, (x0, y0), IRect::new(left, top, right, bottom), (width, height));
+        }
         let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        self.shader_readbacks += 1;
         if right > left && bottom > top {
             let (w, h) = ((right - left) as usize, (bottom - top) as usize);
             let mut part = vec![0u8; w * h * 4];
@@ -745,7 +817,70 @@ impl Painter {
                 pixels[to..to + w * 4].copy_from_slice(&part[row * w * 4..(row + 1) * w * 4]);
             }
         }
-        Ok(Picture { width, height, pixels })
+        Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
+    }
+
+    fn snapshot_on_gpu(
+        &mut self,
+        canvas: &Canvas,
+        (x0, y0): (i32, i32),
+        inside: IRect,
+        (width, height): (u32, u32),
+    ) -> Result<RenderedFrame, RenderError> {
+        let failed = RenderError::Readback { width, height };
+        let lane = self.lane_mut();
+        let texture = lane.shared_texture((width, height));
+        let mut target = lane.texture_surface(&texture).ok_or(RenderError::Surface { width, height })?;
+        if !inside.is_empty() {
+            // SAFETY: the canvas belongs to a surface that outlives this call; the handle adds its own reference.
+            let mut source = unsafe { canvas.surface() }.ok_or_else(|| failed.clone())?;
+            let image = source.image_snapshot_with_bounds(inside).ok_or_else(|| failed.clone())?;
+            let mut paint = SkPaint::default();
+            paint.set_blend_mode(BlendMode::Src);
+            target.canvas().draw_image(&image, ((inside.left - x0) as f32, (inside.top - y0) as f32), Some(&paint));
+        }
+        if !lane.hand_back(&mut target) {
+            return Err(failed);
+        }
+        Ok(RenderedFrame::GpuTexture { texture, width, height, premultiplied: true })
+    }
+
+    fn draw_frame(
+        &mut self,
+        canvas: &Canvas,
+        frame: RenderedFrame,
+        item: &scene::ShaderItem,
+    ) -> Result<(), RenderError> {
+        let image = match frame {
+            RenderedFrame::Pixels(picture) => {
+                let info = ImageInfo::new(
+                    (picture.width as i32, picture.height as i32),
+                    ColorType::RGBA8888,
+                    AlphaType::Premul,
+                    None,
+                );
+                images::raster_from_data(&info, Data::new_copy(&picture.pixels), picture.width as usize * 4)
+            }
+            RenderedFrame::GpuTexture { texture, premultiplied, .. } => {
+                self.lane.as_mut().and_then(|lane| lane.texture_image(&texture, premultiplied))
+            }
+        }
+        .ok_or_else(|| RenderError::shader("the GPU's frame does not wrap as an image"))?;
+        let overflow = item.overflow * item.scale;
+        let dst = sk_rect(SceneRect::new(
+            -overflow,
+            -overflow,
+            (item.size.width + 2.0 * item.overflow) * item.scale,
+            (item.size.height + 2.0 * item.overflow) * item.scale,
+        ));
+        canvas.draw_image_rect_with_sampling_options(
+            &image,
+            None,
+            dst,
+            SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
+            &SkPaint::default(),
+        );
+        Ok(())
     }
 
     fn draw_text(&mut self, canvas: &Canvas, item: &TextItem) {
@@ -1482,29 +1617,6 @@ fn layer_end(items: &[DisplayItem]) -> Option<usize> {
     None
 }
 
-/// Draws a shader's frame over its box and overflow at the origin of the current space, as the picture's
-/// pixels are premultiplied.
-fn draw_frame(canvas: &Canvas, frame: &Picture, item: &scene::ShaderItem) -> Result<(), RenderError> {
-    let info = ImageInfo::new((frame.width as i32, frame.height as i32), ColorType::RGBA8888, AlphaType::Premul, None);
-    let image = images::raster_from_data(&info, Data::new_copy(&frame.pixels), frame.width as usize * 4)
-        .ok_or_else(|| RenderError::shader("the GPU's frame does not wrap as an image"))?;
-    let overflow = item.overflow * item.scale;
-    let dst = sk_rect(SceneRect::new(
-        -overflow,
-        -overflow,
-        (item.size.width + 2.0 * item.overflow) * item.scale,
-        (item.size.height + 2.0 * item.overflow) * item.scale,
-    ));
-    canvas.draw_image_rect_with_sampling_options(
-        &image,
-        None,
-        dst,
-        SamplingOptions::new(FilterMode::Linear, MipmapMode::None),
-        &SkPaint::default(),
-    );
-    Ok(())
-}
-
 /// The image filter that applies `filters` in order, each to the result of the one before; `None`
 /// when they change nothing. Blurs take `tile` at their edges (`None`: transparent, Skia's default).
 fn filter_chain(filters: &[LayerFilter], tile: Option<TileMode>) -> Option<skia_safe::ImageFilter> {
@@ -1917,7 +2029,8 @@ fn opt_arc_eq<T: PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
 mod tests {
     use nsh_core::{
         AttributedText, Color, ResolvedTextStyle, TextEngine, TextSpan,
-        geometry::{Size, px},
+        geometry::{Percentage, Size, px},
+        shader::{Shader, ShaderLayer, ShaderRole},
     };
     use nsh_scene::display::{
         AxisPosition, GradientStop, LinearGradient, Point, Radii, Rgba, Shadow, Size as SceneSize,
@@ -2377,6 +2490,111 @@ mod tests {
         gpu.paint_blended(&[(list, 4)], 4, &mut blended).expect("a GPU blend");
         let worst = painted.iter().zip(&blended).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
         assert!(worst <= 1, "the blend differs by up to {worst}");
+    }
+
+    fn shader_item(source: &str, role: ShaderRole, width: f32, height: f32) -> scene::ShaderItem {
+        let shader = Shader::compile(source).expect("the program compiles");
+        let layer = ShaderLayer::new(shader, &[], &mut Vec::new()).with_role(role).with_progress(Percentage(0.5), None);
+        scene::ShaderItem {
+            shader: layer.shader.clone(),
+            words: layer.uniforms.clone(),
+            size: SceneSize::new(width, height),
+            scale: 1.0,
+            time_s: 0.0,
+            progress: layer.progress.0,
+            overflow: 0.0,
+            render_scale: 1.0,
+            role: layer.role,
+            from: None,
+            clear: Rgba::TRANSPARENT,
+        }
+    }
+
+    fn shader_scene(frame: u32) -> DisplayList {
+        let shift = frame as f32 * 7.0;
+        let mut list = DisplayList::new(SceneSize::new(160.0, 120.0), 1.0, Rgba::new(12, 16, 24, 255));
+        list.push(DisplayItem::FillRRect {
+            rect: SceneRect::new(4.0 + shift, 6.0, 70.0, 50.0),
+            radii: Radii::uniform(12.0),
+            paint: Fill::solid(Rgba::new(240, 120, 40, 255)),
+        });
+        let backdrop = shader_item(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(1.0 - sample_backdrop(uv).rgb, 1.0); }",
+            ShaderRole::Fill,
+            60.0,
+            40.0,
+        );
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Translate { x: 10.0, y: 10.0 });
+        list.push(DisplayItem::ShaderBackdrop { item: backdrop.clone() });
+        list.push(DisplayItem::ShaderFill { item: backdrop, radii: Radii::uniform(8.0) });
+        list.push(DisplayItem::Restore);
+        let mut effect = shader_item(
+            "fn shade(uv: vec2f) -> vec4f { let c = sample_content(uv); return vec4f(c.g, c.b, c.r, c.a); }",
+            ShaderRole::Effect,
+            60.0,
+            50.0,
+        );
+        effect.overflow = 4.0;
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Translate { x: 86.0, y: 8.0 });
+        list.push(DisplayItem::SaveLayerShader { item: effect });
+        list.push(DisplayItem::FillRRect {
+            rect: SceneRect::new(shift * 0.5, 4.0, 44.0, 40.0),
+            radii: Radii::uniform(14.0),
+            paint: Fill::solid(Rgba::new(56, 189, 248, 255)),
+        });
+        list.push(DisplayItem::RestoreLayer);
+        list.push(DisplayItem::Restore);
+        let mut before = DisplayList::new(SceneSize::new(120.0, 48.0), 1.0, Rgba::TRANSPARENT);
+        before.push(DisplayItem::FillRRect {
+            rect: SceneRect::new(0.0, 0.0, 120.0, 48.0),
+            radii: Radii::uniform(10.0),
+            paint: Fill::solid(Rgba::new(120, 40, 220, 255)),
+        });
+        let mut transition = shader_item(
+            "fn shade(uv: vec2f) -> vec4f { return mix(sample_from(uv), sample_to(uv), uv.x); }",
+            ShaderRole::Transition,
+            120.0,
+            48.0,
+        );
+        transition.from = Some(Arc::new(before));
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Translate { x: 20.0, y: 64.0 });
+        list.push(DisplayItem::SaveLayerShader { item: transition });
+        list.push(DisplayItem::FillRect {
+            rect: SceneRect::new(shift, 0.0, 80.0, 48.0),
+            paint: Fill::solid(Rgba::new(40, 220, 120, 255)),
+        });
+        list.push(DisplayItem::RestoreLayer);
+        list.push(DisplayItem::Restore);
+        list
+    }
+
+    #[test]
+    fn a_gpu_painter_composites_shader_frames_without_reading_them_back() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let shaders = Gpu::lazy();
+        gpu.set_gpu(Arc::clone(&shaders));
+        let mut cpu = Painter::new();
+        cpu.set_gpu(Arc::clone(&shaders));
+        let (mut out, mut expected, mut fresh) =
+            (vec![0u8; 160 * 120 * 4], vec![0u8; 160 * 120 * 4], vec![0u8; 160 * 120 * 4]);
+        for frame in 0..3 {
+            let list = shader_scene(frame);
+            gpu.paint(&list, &mut out).expect("a GPU paint");
+            cpu.paint(&list, &mut expected).expect("a CPU paint");
+            let (db, similar) = (psnr(&out, &expected), ssim(&out, &expected, 160, 120));
+            assert!(db >= 40.0 && similar >= 0.995, "frame {frame}: {db:.2} dB, SSIM {similar:.5}");
+            let mut other = gpu_painter().expect("a second GPU painter");
+            other.set_gpu(Arc::clone(&shaders));
+            other.paint(&list, &mut fresh).expect("a fresh GPU paint");
+            assert_eq!(out, fresh, "frame {frame} is deterministic");
+        }
+        assert_eq!(gpu.shader_readbacks, 0, "the GPU painter keeps every shader picture on the GPU");
+        assert!(cpu.shader_readbacks > 0);
     }
 
     #[test]

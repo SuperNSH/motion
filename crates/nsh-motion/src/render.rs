@@ -1818,6 +1818,24 @@ fn cached_frame(
     Ok(frame)
 }
 
+#[cfg(target_os = "macos")]
+fn paint_into_pixel_buffer(
+    painter: &mut Painter,
+    output: &FrameOutput,
+    paint: impl FnOnce(&mut Painter, &objc2_io_surface::IOSurfaceRef) -> Result<(), nsh_render::RenderError>,
+) -> Result<Option<Frame>, Error> {
+    let Some(pool) = output.apple_pool.get().filter(|_| painter.is_gpu() && output.layout == FrameLayout::Rgba) else {
+        return Ok(None);
+    };
+    let buffer = pool.checkout()?;
+    let surface = buffer.io_surface().ok_or_else(|| Error::engine("the encoder's pixel buffer has no IOSurface"))?;
+    paint(painter, &surface)?;
+    if let Some(profiler) = &output.profiler {
+        profiler.record_zero_copy();
+    }
+    Ok(Some(Frame::from_apple_pixel_buffer(buffer)))
+}
+
 fn lock_cache(cache: &Mutex<FrameCache>) -> MutexGuard<'_, FrameCache> {
     cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -1832,18 +1850,10 @@ fn paint_list(
     let height = list.size().height.round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
     #[cfg(target_os = "macos")]
-    if painter.is_gpu()
-        && output.layout == FrameLayout::Rgba
-        && let Some(pool) = output.apple_pool.get()
+    if let Some(frame) =
+        paint_into_pixel_buffer(painter, output, |painter, surface| painter.paint_into_io_surface(list, surface))?
     {
-        let buffer = pool.checkout()?;
-        let surface =
-            buffer.io_surface().ok_or_else(|| Error::engine("the encoder's pixel buffer has no IOSurface"))?;
-        painter.paint_into_io_surface(list, &surface)?;
-        if let Some(profiler) = &output.profiler {
-            profiler.record_zero_copy();
-        }
-        return Ok(Frame::from_apple_pixel_buffer(buffer));
+        return Ok(frame);
     }
     match output.layout {
         FrameLayout::Rgba => {
@@ -2200,6 +2210,12 @@ fn blend(
     let Some((first, _)) = parts.first() else {
         return Err(Error::engine("a blended frame has no sub-frames"));
     };
+    #[cfg(target_os = "macos")]
+    if let Some(frame) = paint_into_pixel_buffer(painter, output, |painter, surface| {
+        painter.paint_blended_into_io_surface(parts, total, surface)
+    })? {
+        return Ok(frame);
+    }
     let width = first.size().width.round().max(1.0) as u32;
     let height = first.size().height.round().max(1.0) as u32;
     let size = FrameSize::new(width, height);

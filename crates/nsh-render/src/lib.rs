@@ -15,7 +15,7 @@ mod text;
 
 pub use error::{RenderError, code};
 pub use fonts::{DEFAULT_FONT_FAMILY, FontRegistry, TextOutline};
-pub use gpu::{Gpu, NO_ADAPTER, Picture};
+pub use gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame};
 pub use gpu_context::{NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GpuViews, ViewsDevice};
 pub use images::ImageStore;

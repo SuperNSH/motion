@@ -2950,6 +2950,7 @@ dependencies = [
  "nsh-render",
  "nsh-scene",
  "nsh-skia-safe",
+ "objc2-io-surface",
  "png",
  "ratex-font",
  "ratex-layout",
