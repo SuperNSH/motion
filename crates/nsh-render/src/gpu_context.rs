@@ -5,7 +5,7 @@ use std::{
 
 use skia_safe::gpu::DirectContext;
 
-use crate::gpu::{NO_ADAPTER, open_device, shader_limits};
+use crate::gpu::{NO_ADAPTER, device_limits, open_device};
 
 pub const NO_GANESH: &str = "the GPU renderer needs a Metal or Vulkan device";
 
@@ -43,7 +43,9 @@ impl SharedGpuContext {
     fn open() -> Result<Self, String> {
         let (adapter, device, queue) = open_device(NO_ADAPTER, |adapter| wgpu::DeviceDescriptor {
             label: Some("nsh-render shared"),
-            required_limits: shader_limits(adapter.limits()),
+            // why: GPU views share this device, and NSH's renderers expect every stable feature; experimental ones need an opt-in.
+            required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
+            required_limits: device_limits(adapter.limits()),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         })?;
@@ -245,6 +247,17 @@ mod tests {
         let mut out = vec![0u8; 8 * 8 * 4];
         assert!(surface.read_pixels(&info, &mut out, 32, (0, 0)));
         assert_eq!(&out[..4], &[10, 200, 30, 255]);
+    }
+
+    #[test]
+    fn the_shared_device_has_the_adapters_stable_features_and_limits_for_gpu_views() {
+        let shared = shared();
+        let adapter = shared.adapter();
+        assert_eq!(shared.device().features(), adapter.features() - wgpu::Features::all_experimental_mask());
+        let (device, wanted) = (shared.device().limits(), adapter.limits());
+        assert_eq!(device.max_storage_buffers_per_shader_stage, wanted.max_storage_buffers_per_shader_stage);
+        assert_eq!(device.max_compute_workgroup_size_x, wanted.max_compute_workgroup_size_x);
+        assert!(device.max_non_sampler_bindings <= 65_536);
     }
 
     #[test]

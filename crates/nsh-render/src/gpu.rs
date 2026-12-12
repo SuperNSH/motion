@@ -263,10 +263,9 @@ fn takes(info: &wgpu::AdapterInfo, last_entry: bool) -> bool {
     last_entry || info.device_type != wgpu::DeviceType::Cpu
 }
 
-// why: DX12 sizes its descriptor heap from max_non_sampler_bindings when the device opens; GL without compute needs the downlevel floor.
-pub fn shader_limits(adapter: wgpu::Limits) -> wgpu::Limits {
-    wgpu::Limits { max_non_sampler_bindings: 65_536, ..wgpu::Limits::downlevel_webgl2_defaults() }
-        .using_resolution(adapter)
+// why: DX12 sizes its descriptor heap from max_non_sampler_bindings when the device opens.
+pub(crate) fn device_limits(adapter: wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits { max_non_sampler_bindings: adapter.max_non_sampler_bindings.min(65_536), ..adapter }
 }
 
 pub(crate) fn open_device(
@@ -521,12 +520,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_device_asks_for_downlevel_limits_resolved_by_the_adapter() {
-        let adapter = wgpu::Limits { max_texture_dimension_2d: 16_384, ..wgpu::Limits::default() };
-        let limits = shader_limits(adapter);
+    fn the_device_asks_for_the_adapters_limits_with_bindings_capped() {
+        let adapter = wgpu::Limits {
+            max_texture_dimension_2d: 16_384,
+            max_non_sampler_bindings: 1_000_000,
+            ..Default::default()
+        };
+        let limits = device_limits(adapter.clone());
         assert_eq!(limits.max_non_sampler_bindings, 65_536);
         assert_eq!(limits.max_texture_dimension_2d, 16_384, "the adapter's resolution");
-        let small = shader_limits(wgpu::Limits::downlevel_webgl2_defaults());
-        assert_eq!(small.max_texture_dimension_2d, wgpu::Limits::downlevel_webgl2_defaults().max_texture_dimension_2d);
+        let small = wgpu::Limits { max_non_sampler_bindings: 1_000, ..wgpu::Limits::downlevel_webgl2_defaults() };
+        assert_eq!(device_limits(small.clone()), small, "a GL adapter's own limits are kept");
     }
 }
