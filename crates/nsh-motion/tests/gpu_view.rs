@@ -446,7 +446,9 @@ fn a_gpu_view_on_the_gpu_painter_matches_the_cpu_painter_within_psnr_and_ssim() 
         return;
     }
     // why: Ganesh and raster anti-alias a rounded clip differently, and a 64-pixel frame is mostly its edges.
-    for composition in ["clear", "translucent", "wide"] {
+    for (composition, min_db, min_ssim) in
+        [("clear", 40.0, 0.995), ("translucent", 40.0, 0.995), ("wide", 40.0, 0.995), ("rounded", 38.0, 0.99)]
+    {
         let (cpu, _) = frames_on(composition, FrameRange::new(0, 3).ok(), 2, Renderer::Cpu);
         let (gpu, _) = frames_on(composition, FrameRange::new(0, 3).ok(), 2, Renderer::Gpu);
         assert_eq!(cpu.len(), 4);
@@ -455,7 +457,7 @@ fn a_gpu_view_on_the_gpu_painter_matches_the_cpu_painter_within_psnr_and_ssim() 
                 (decode(std::io::Cursor::new(&a[..])), decode(std::io::Cursor::new(&b[..])));
             let (db, similar) = (psnr(&a, &b), ssim(&a, &b, width as usize, height as usize));
             eprintln!("{composition} {name}: {db:.2} dB, SSIM {similar:.5}");
-            assert!(db >= 40.0 && similar >= 0.995, "{composition} {name}: {db:.2} dB, SSIM {similar:.5}");
+            assert!(db >= min_db && similar >= min_ssim, "{composition} {name}: {db:.2} dB, SSIM {similar:.5}");
         }
     }
 }
