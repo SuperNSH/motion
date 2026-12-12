@@ -14,9 +14,9 @@ pub(crate) struct GpuLane {
     shared: &'static SharedGpuContext,
     context: DirectContext,
     textures: Vec<Texture>,
-    frame: u64,
+    pub(crate) frame: u64,
     accumulator: Option<(Surface, (i32, i32))>,
-    held: Vec<wgpu::Texture>,
+    pub(crate) held: Vec<wgpu::Texture>,
 }
 
 struct Texture {
