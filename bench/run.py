@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -32,7 +34,14 @@ SCENES: tuple[SceneSpec, ...] = (
     SceneSpec("hold", "hold", "hold.tsx", 1920, 1080, 30, 150),
     SceneSpec("blur16", "blur16", "blur16.tsx", 1920, 1080, 30, 90),
     SceneSpec("4k", "fourk", "4k.tsx", 3840, 2160, 30, 60),
+    SceneSpec("webgpu", "webgpu", "webgpu.tsx", 1920, 1080, 30, 150),
+    SceneSpec("three3d", "three3d", "three3d.tsx", 1920, 1080, 30, 120),
 )
+
+RENDERERS: tuple[str, ...] = ("cpu", "auto", "gpu")
+PARITY_PSNR_DB = 40.0
+PARITY_SSIM = 0.995
+PARITY_SAMPLES = 8
 
 COMPETITORS: tuple[str, ...] = ("remotion", "fframes", "hyperframes", "mos")
 
@@ -212,6 +221,7 @@ def render_args(
     scene: SceneSpec,
     scale: float,
     hardware: str,
+    renderer: str,
     concurrency: int | None = None,
     encoder: str | None = None,
     frame_hashes: Path | None = None,
@@ -230,6 +240,8 @@ def render_args(
         f"{scale:g}",
         "--hardware",
         hardware,
+        "--renderer",
+        renderer,
     ]
     if concurrency is not None:
         cmd.extend(["--concurrency", str(concurrency)])
@@ -273,19 +285,20 @@ def benchmark_scene(
     caps: dict[str, bool],
     args: argparse.Namespace,
     work_dir: Path,
+    renderer: str,
 ) -> dict[str, Any]:
     entry = scenes_dir / scene.filename
     if not entry.is_file():
         raise FileNotFoundError(f"scene file not found: {entry}")
 
-    scene_work = work_dir / scene.name
+    scene_work = work_dir / scene.name / renderer
     scene_work.mkdir(parents=True, exist_ok=True)
     use_wrapper = not args.no_time_wrapper
     timings_data: dict[str, Any] | None = None
 
     for w in range(args.warmup):
         out_w = scene_work / f"warmup-{w}.mp4"
-        cmd = render_args(binary, entry, out_w, scene, args.scale, args.hardware)
+        cmd = render_args(binary, entry, out_w, scene, args.scale, args.hardware, renderer)
         measure_command(cmd, use_time_wrapper=False)
         out_w.unlink(missing_ok=True)
 
@@ -300,6 +313,7 @@ def benchmark_scene(
             scene,
             args.scale,
             args.hardware,
+            renderer,
             timings_path=timings_file,
         )
         sample = measure_command(cmd, use_time_wrapper=use_wrapper)
@@ -321,6 +335,7 @@ def benchmark_scene(
             scene,
             args.scale,
             args.hardware,
+            renderer,
             concurrency=1,
         )
         c1_samples.append(measure_command(cmd, use_time_wrapper=use_wrapper))
@@ -338,6 +353,7 @@ def benchmark_scene(
                 scene,
                 args.scale,
                 args.hardware,
+                renderer,
                 encoder="null",
             )
             null_samples.append(measure_command(cmd, use_time_wrapper=use_wrapper))
@@ -348,47 +364,35 @@ def benchmark_scene(
     if args.skip_determinism:
         determinism = {"checked": False, "passed": None, "reason": "skipped"}
     else:
-        hash_c1 = scene_work / "hashes-c1.txt"
-        hash_def = scene_work / "hashes-def.txt"
-        mp4_c1 = scene_work / "det-c1.mp4"
-        mp4_def = scene_work / "det-def.mp4"
-        measure_command(
-            render_args(
-                binary,
-                entry,
-                mp4_c1,
-                scene,
-                args.scale,
-                args.hardware,
-                concurrency=1,
-                frame_hashes=hash_c1,
-            ),
-            use_time_wrapper=False,
-        )
-        measure_command(
-            render_args(
-                binary,
-                entry,
-                mp4_def,
-                scene,
-                args.scale,
-                args.hardware,
-                frame_hashes=hash_def,
-            ),
-            use_time_wrapper=False,
-        )
-        lines_c1 = hash_c1.read_text(encoding="utf-8").splitlines()
-        lines_def = hash_def.read_text(encoding="utf-8").splitlines()
-        passed = lines_c1 == lines_def and len(lines_c1) == scene.frames
+        hashes: dict[str, list[str]] = {}
+        for label, concurrency in (("c1", 1), ("c4", 4), ("default", None)):
+            hash_file = scene_work / f"hashes-{label}.txt"
+            mp4 = scene_work / f"det-{label}.mp4"
+            measure_command(
+                render_args(
+                    binary,
+                    entry,
+                    mp4,
+                    scene,
+                    args.scale,
+                    args.hardware,
+                    renderer,
+                    concurrency=concurrency,
+                    frame_hashes=hash_file,
+                ),
+                use_time_wrapper=False,
+            )
+            hashes[label] = hash_file.read_text(encoding="utf-8").splitlines()
+            mp4.unlink(missing_ok=True)
+        passed = hashes["c1"] == hashes["c4"] == hashes["default"] and len(hashes["c1"]) == scene.frames
         determinism = {
             "checked": True,
             "passed": passed,
-            "frames_c1": len(lines_c1),
-            "frames_default": len(lines_def),
+            "frames_c1": len(hashes["c1"]),
+            "frames_c4": len(hashes["c4"]),
+            "frames_default": len(hashes["default"]),
             "expected_frames": scene.frames,
         }
-        mp4_c1.unlink(missing_ok=True)
-        mp4_def.unlink(missing_ok=True)
 
     default_summary = summarize_samples(default_samples, scene.frames)
     c1_summary = summarize_samples(c1_samples, scene.frames)
@@ -396,6 +400,7 @@ def benchmark_scene(
 
     return {
         "scene": scene.name,
+        "renderer": renderer,
         "composition": scene.composition,
         "file": scene.filename,
         "width": round(scene.width * args.scale),
@@ -408,6 +413,73 @@ def benchmark_scene(
         "null_encoder": null_summary,
         "timings": timings_data,
         "determinism": determinism,
+    }
+
+
+def parity_frames(
+    binary: Path,
+    entry: Path,
+    scene: SceneSpec,
+    args: argparse.Namespace,
+    renderer: str,
+    out_dir: Path,
+) -> dict[str, Path]:
+    every = max(1, scene.frames // PARITY_SAMPLES)
+    cmd = [
+        str(binary),
+        "frames",
+        str(entry),
+        "--composition",
+        scene.composition,
+        "-o",
+        str(out_dir),
+        "--scale",
+        f"{args.scale:g}",
+        "--renderer",
+        renderer,
+        "--every",
+        str(every),
+        "--quiet",
+    ]
+    measure_command(cmd, use_time_wrapper=False)
+    return {path.name: path for path in sorted(out_dir.glob("*.png"))}
+
+
+def compare_images(a: Path, b: Path) -> tuple[float, float]:
+    graph = "[0:v]split[a0][a1];[1:v]split[b0][b1];[a0][b0]psnr;[a1][b1]ssim"
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-i", str(a), "-i", str(b), "-lavfi", graph, "-f", "null", "-"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    psnr_match = re.search(r"average:(inf|[\d.]+)", proc.stderr)
+    ssim_match = re.search(r"All:([\d.]+)", proc.stderr)
+    if proc.returncode != 0 or not psnr_match or not ssim_match:
+        raise RuntimeError(f"ffmpeg could not compare {a.name}: {(proc.stderr or '').strip()[-400:]}")
+    return float(psnr_match.group(1)), float(ssim_match.group(1))
+
+
+def parity_check(
+    binary: Path,
+    scenes_dir: Path,
+    scene: SceneSpec,
+    args: argparse.Namespace,
+    work_dir: Path,
+) -> dict[str, Any]:
+    entry = scenes_dir / scene.filename
+    base = work_dir / scene.name / "parity"
+    cpu = parity_frames(binary, entry, scene, args, "cpu", base / "cpu")
+    gpu = parity_frames(binary, entry, scene, args, "gpu", base / "gpu")
+    names = sorted(set(cpu) & set(gpu))
+    if not names or len(names) != len(cpu) or len(names) != len(gpu):
+        raise RuntimeError(f"{scene.name}: the CPU and GPU passes wrote different frames")
+    scores = [compare_images(cpu[name], gpu[name]) for name in names]
+    psnr_min = min(score[0] for score in scores)
+    ssim_min = min(score[1] for score in scores)
+    shutil.rmtree(base, ignore_errors=True)
+    return {
+        "scene": scene.name,
+        "frames": len(names),
+        "psnr_min_db": None if psnr_min == float("inf") else round(psnr_min, 2),
+        "ssim_min": round(ssim_min, 6),
+        "passed": psnr_min >= PARITY_PSNR_DB and ssim_min >= PARITY_SSIM,
     }
 
 
@@ -520,10 +592,11 @@ def format_markdown(report: dict[str, Any]) -> str:
         f"- FFmpeg: `{m['ffmpeg_version'] or 'not found'}`",
         f"- Capabilities: timings=`{caps['timings']}`, null_encoder=`{caps['null_encoder']}`, cache=`{caps['cache']}`",
         f"- Config: warmup=`{report['config']['warmup']}`, runs=`{report['config']['runs']}`, "
-        f"c1_runs=`{report['config']['c1_runs']}`, hardware=`{report['config']['hardware']}`, scale=`{report['config']['scale']}`",
+        f"c1_runs=`{report['config']['c1_runs']}`, hardware=`{report['config']['hardware']}`, scale=`{report['config']['scale']}`, "
+        f"renderers=`{','.join(report['config']['renderers'])}`",
         "",
-        "| Scene | Size | Frames | Default (s) | Default FPS | Painted / Held | 1T (s) | Speedup | Max RSS (MB) | Null (s) | Determinism |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| Scene | Renderer | Size | Frames | Default (s) | Default FPS | Painted / Held | 1T (s) | Speedup | Max RSS (MB) | Null (s) | 1T = 4T = default |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for row in report["scenes"]:
         d = row["default"]
@@ -535,16 +608,51 @@ def format_markdown(report: dict[str, Any]) -> str:
         det = row["determinism"]
         det_str = "SKIP" if not det["checked"] else ("PASS" if det["passed"] else "FAIL")
         lines.append(
-            f"| `{row['scene']}` | {row['width']}x{row['height']} | {row['frames']} | "
+            f"| `{row['scene']}` | {row['renderer']} | {row['width']}x{row['height']} | {row['frames']} | "
             f"{d['wall_median_s']:.2f} | {d['fps_median']:.1f} | {painted}/{held} | "
             f"{c1['wall_median_s']:.2f} | {row['speedup_vs_1t']:.2f}x | {rss} | {null_s} | {det_str} |"
         )
+
+    renderers = report["config"]["renderers"]
+    if len(renderers) > 1:
+        by_scene: dict[str, dict[str, dict[str, Any]]] = {}
+        for row in report["scenes"]:
+            by_scene.setdefault(row["scene"], {})[row["renderer"]] = row
+        header = " | ".join(f"{name.upper()} (s) | {name.upper()} FPS" for name in renderers)
+        compare = "cpu" in renderers and "gpu" in renderers
+        lines.extend(["", "## Renderers side by side", ""])
+        lines.append(f"| Scene | {header} |" + (" GPU vs CPU |" if compare else ""))
+        lines.append("|---|" + "---:|---:|" * len(renderers) + ("---:|" if compare else ""))
+        for scene_name, rows in by_scene.items():
+            cells = []
+            for name in renderers:
+                default = rows[name]["default"]
+                cells.append(f"{default['wall_median_s']:.2f} | {default['fps_median']:.1f}")
+            line = f"| `{scene_name}` | " + " | ".join(cells) + " |"
+            if compare:
+                ratio = rows["cpu"]["default"]["wall_median_s"] / rows["gpu"]["default"]["wall_median_s"]
+                line += f" {ratio:.2f}x |"
+            lines.append(line)
+
+    parity = report.get("parity") or []
+    if parity:
+        lines.extend(["", "## GPU vs CPU parity", ""])
+        lines.append(f"Thresholds: PSNR >= {PARITY_PSNR_DB:g} dB and SSIM >= {PARITY_SSIM:g} on every compared frame.")
+        lines.append("")
+        lines.append("| Scene | Frames | Min PSNR (dB) | Min SSIM | Result |")
+        lines.append("|---|---:|---:|---:|---|")
+        for row in parity:
+            psnr = "inf" if row["psnr_min_db"] is None else f"{row['psnr_min_db']:.2f}"
+            lines.append(
+                f"| `{row['scene']}` | {row['frames']} | {psnr} | {row['ssim_min']:.5f} | "
+                f"{'PASS' if row['passed'] else 'FAIL'} |"
+            )
 
     timings_rows = [row for row in report["scenes"] if row.get("timings")]
     if timings_rows:
         lines.extend(["", "## Stage timings", ""])
         for row in timings_rows:
-            lines.append(f"- `{row['scene']}`: `{json.dumps(row['timings'], sort_keys=True)}`")
+            lines.append(f"- `{row['scene']}` ({row['renderer']}): `{json.dumps(row['timings'], sort_keys=True)}`")
 
     competitors = report.get("competitors") or []
     if competitors:
@@ -569,6 +677,14 @@ def format_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def renderer_list(text: str) -> list[str]:
+    names = [name.strip() for name in text.split(",") if name.strip()]
+    unknown = [name for name in names if name not in RENDERERS]
+    if not names or unknown:
+        raise argparse.ArgumentTypeError(f"expected auto, cpu, gpu or a comma-separated list of them, got {text!r}")
+    return list(dict.fromkeys(names))
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run reproducible nsh-motion benchmarks.")
     parser.add_argument("--bin", help="Path to nsh-motion release binary.")
@@ -582,8 +698,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--quick", action="store_true", help="Run 0 warmup and 1 measured run per configuration.")
     parser.add_argument("--hardware", default="auto", choices=["auto", "software", "videotoolbox"], help="Hardware encoder flag.")
     parser.add_argument("--scale", type=float, default=1.0, help="Render scale multiplier (default: 1.0).")
+    parser.add_argument(
+        "--renderer",
+        type=renderer_list,
+        default=["auto"],
+        help="Painter: auto, cpu or gpu, or a comma-separated list such as cpu,auto,gpu to run each side by side (default: auto).",
+    )
+    parser.add_argument("--skip-parity", action="store_true", help="Skip the GPU vs CPU PSNR/SSIM check when both renderers run.")
     parser.add_argument("--skip-null", action="store_true", help="Skip --encoder null pass even when supported.")
-    parser.add_argument("--skip-determinism", action="store_true", help="Skip 1T vs default frame-hashes verification.")
+    parser.add_argument("--skip-determinism", action="store_true", help="Skip the 1T vs 4T vs default frame-hashes verification.")
     parser.add_argument("--skip-competitors", action="store_true", help="Skip scanning PATH for competitor CLIs.")
     parser.add_argument("--competitor-dir", type=Path, help="Optional directory containing competitor fixtures per tool.")
     parser.add_argument("--no-time-wrapper", action="store_true", help="Do not wrap runs with /usr/bin/time for RSS/CPU.")
@@ -636,16 +759,28 @@ def main(argv: list[str] | None = None) -> int:
     compare_dir = args.competitor_dir or (bench_dir / "compare")
 
     scene_reports: list[dict[str, Any]] = []
-    determinism_ok = True
+    parity_reports: list[dict[str, Any]] = []
+    checks_ok = True
+    run_parity = not args.skip_parity and "cpu" in args.renderer and "gpu" in args.renderer
     try:
         with tempfile.TemporaryDirectory(prefix="nsh-motion-bench-") as tmp:
             tmp_path = Path(tmp)
             for scene in selected_scenes:
-                print(f"running {scene.name} ({scene.width}x{scene.height}, {scene.frames} frames)...", file=sys.stderr, flush=True)
-                row = benchmark_scene(binary, scenes_dir, scene, caps, args, tmp_path)
-                scene_reports.append(row)
-                if row["determinism"]["checked"] and not row["determinism"]["passed"]:
-                    determinism_ok = False
+                for renderer in args.renderer:
+                    print(
+                        f"running {scene.name} ({scene.width}x{scene.height}, {scene.frames} frames, {renderer})...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    row = benchmark_scene(binary, scenes_dir, scene, caps, args, tmp_path, renderer)
+                    scene_reports.append(row)
+                    if row["determinism"]["checked"] and not row["determinism"]["passed"]:
+                        checks_ok = False
+                if run_parity:
+                    print(f"comparing {scene.name} on the GPU and the CPU...", file=sys.stderr, flush=True)
+                    parity = parity_check(binary, scenes_dir, scene, args, tmp_path)
+                    parity_reports.append(parity)
+                    checks_ok = checks_ok and parity["passed"]
     except Exception as error:
         print(f"bench/run.py: {error}", file=sys.stderr)
         return 1
@@ -657,7 +792,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     report = {
-        "schema": 1,
+        "schema": 2,
         "machine": machine,
         "capabilities": caps,
         "config": {
@@ -666,8 +801,10 @@ def main(argv: list[str] | None = None) -> int:
             "c1_runs": args.c1_runs,
             "hardware": args.hardware,
             "scale": args.scale,
+            "renderers": args.renderer,
         },
         "scenes": scene_reports,
+        "parity": parity_reports,
         "competitors": competitors,
     }
 
@@ -681,7 +818,7 @@ def main(argv: list[str] | None = None) -> int:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)
         args.out_json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    return 0 if determinism_ok else 1
+    return 0 if checks_ok else 1
 
 
 if __name__ == "__main__":
