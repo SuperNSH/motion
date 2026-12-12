@@ -48,7 +48,6 @@ struct Device {
     sampler: wgpu::Sampler,
     empty: wgpu::TextureView,
     compile: Mutex<()>,
-    uncaptured: Arc<Mutex<Option<String>>>,
 }
 
 impl Gpu {
@@ -76,6 +75,22 @@ impl Gpu {
             return Err(format!("the shader's uniforms take {words} words, the layer holds {}", item.words.len()));
         }
         let device = self.open()?;
+        // why: wgpu 30 error scopes are per thread, so another worker's errors on the shared device stay out of this frame.
+        let scope = device.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let frame = self.render_on(device, item, inputs, resident);
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            return Err(format!("the GPU refused the shader frame: {error}"));
+        }
+        frame
+    }
+
+    fn render_on(
+        &self,
+        device: &Device,
+        item: &ShaderItem,
+        inputs: &[(ShaderInput, &RenderedFrame)],
+        resident: bool,
+    ) -> Result<RenderedFrame, String> {
         let index = layout_index(&item.shader);
         let (width, height) = frame_size(item);
         let limit = device.device.limits().max_texture_dimension_2d;
@@ -173,11 +188,9 @@ impl Gpu {
             let queue = device.shared.lock_queue();
             device.queue.submit([encoder.finish()]);
             drop(queue);
-            device.take_uncaptured()?;
             return Ok(RenderedFrame::GpuTexture { texture: target, width, height, premultiplied: true });
         }
         let pixels = read_back(device, encoder, &target, (width, height))?;
-        device.take_uncaptured()?;
         Ok(RenderedFrame::Pixels(Picture { width, height, pixels }))
     }
 
@@ -320,6 +333,8 @@ fn read_back(
     );
     let queue = device.shared.lock_queue();
     let submission = device.queue.submit([encoder.finish()]);
+    // why: the lock guards only the submit; holding it through the wait stalls every Skia context on the queue.
+    drop(queue);
     let (sender, receiver) = mpsc::channel();
     readback.slice(..).map_async(wgpu::MapMode::Read, move |result| {
         let _ = sender.send(result);
@@ -328,7 +343,6 @@ fn read_back(
         .device
         .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
         .map_err(|e| format!("waiting for the shader's frame: {e}"))?;
-    drop(queue);
     receiver
         .recv()
         .map_err(|_| "the shader's frame was never mapped".to_string())?
@@ -343,23 +357,11 @@ fn read_back(
     Ok(pixels)
 }
 
-impl Device {
-    fn take_uncaptured(&self) -> Result<(), String> {
-        match self.uncaptured.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            Some(message) => Err(message),
-            None => Ok(()),
-        }
-    }
-}
-
 fn open_shader_device() -> Result<Device, String> {
     let shared = SharedGpuContext::get()?;
     let (device, queue) = (shared.device().clone(), shared.queue().clone());
-    let uncaptured = Arc::new(Mutex::new(None));
-    let sink = Arc::clone(&uncaptured);
-    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-        sink.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(|| error.to_string());
-    }));
+    // why: wgpu panics on an error no scope catches; each render reads its own errors from its scope.
+    device.on_uncaptured_error(Arc::new(|error: wgpu::Error| log::warn!("an uncaptured GPU error: {error}")));
 
     let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
         binding,
@@ -432,7 +434,7 @@ fn open_shader_device() -> Result<Device, String> {
         wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
     );
     let empty = empty_texture.create_view(&Default::default());
-    Ok(Device { shared, device, queue, layouts, pipeline_layouts, sampler, empty, compile: Mutex::new(()), uncaptured })
+    Ok(Device { shared, device, queue, layouts, pipeline_layouts, sampler, empty, compile: Mutex::new(()) })
 }
 
 fn upload(device: &Device, picture: &Picture) -> Result<wgpu::TextureView, String> {

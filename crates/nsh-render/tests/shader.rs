@@ -386,3 +386,27 @@ fn an_effect_is_drawn_at_pixel_ratio_two() {
     assert!(near(pixel(&out, 20, 10, 10), [0, 255, 255, 255], 2), "{:?}", pixel(&out, 20, 10, 10));
     assert!(near(pixel(&out, 20, 1, 18), [0, 255, 255, 255], 2), "{:?}", pixel(&out, 20, 1, 18));
 }
+
+#[test]
+fn an_error_another_thread_raises_on_the_shared_device_does_not_fail_a_shader_frame() {
+    let Some(gpu) = gpu() else { return };
+    let shared = nsh_render::SharedGpuContext::get().expect("the shared device");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            drop(shared.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("an invalid buffer"),
+                size: 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::UNIFORM,
+                mapped_at_creation: false,
+            }));
+        });
+    });
+    let mut painter = painter(&gpu);
+    let mut list = list(8, 8, Rgba::BLACK);
+    list.push(DisplayItem::ShaderFill {
+        item: item(layer(RED, ShaderRole::Fill), 8.0, 8.0),
+        radii: Radii::uniform(0.0),
+    });
+    let out = paint(&mut painter, &list).expect("the other thread's error is not this frame's");
+    assert_eq!(pixel(&out, 8, 4, 4), [255, 0, 0, 255]);
+}
