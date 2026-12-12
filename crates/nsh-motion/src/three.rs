@@ -29,6 +29,7 @@ const FIRST_PRUNE: usize = 16;
 pub(crate) type Outline = Arc<[Vec<Vec2>]>;
 
 static GPU_PICTURES: LazyLock<Mutex<GpuPictures>> = LazyLock::new(Mutex::default);
+static RENDERER: OnceLock<Result<Arc<GpuRenderer>, String>> = OnceLock::new();
 
 #[derive(Default)]
 struct GpuPictures {
@@ -41,6 +42,16 @@ struct GpuPicture {
     width: u32,
     height: u32,
     texture: OnceLock<Result<wgpu::Texture, String>>,
+}
+
+impl Drop for GpuPicture {
+    fn drop(&mut self) {
+        if let Some(Ok(texture)) = self.texture.take()
+            && let Some(Ok(renderer)) = RENDERER.get()
+        {
+            renderer.recycle(texture);
+        }
+    }
 }
 
 pub(crate) struct ThreeTextures;
@@ -59,7 +70,6 @@ impl TextureSource for ThreeTextures {
 }
 
 fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu::Texture, String> {
-    static RENDERER: OnceLock<Result<Arc<GpuRenderer>, String>> = OnceLock::new();
     let renderer = RENDERER
         .get_or_init(|| {
             GpuRenderer::new(shared.device(), shared.queue()).map(Arc::new).map_err(|error| error.message().to_owned())

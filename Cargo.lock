@@ -2933,6 +2933,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "bytemuck",
  "glam",
  "gltf",
  "image",
@@ -2966,6 +2967,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "blake3",
+ "bytemuck",
  "log",
  "nsh-core",
  "nsh-gpu",
@@ -2976,6 +2978,7 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal",
  "pollster",
+ "rustc-hash 2.1.4",
  "wgpu",
 ]
 

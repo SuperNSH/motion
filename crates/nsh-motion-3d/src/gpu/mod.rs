@@ -1,8 +1,10 @@
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, PoisonError, Weak, mpsc},
 };
+
+use rustc_hash::FxHashMap;
 
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
@@ -24,6 +26,8 @@ const VERTEX_FLOATS: usize = 15;
 const DRAW_BYTES: u64 = 192;
 const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 2 + 80 * MAX_LIGHTS;
 const MAX_TARGETS: usize = 8;
+const MAX_LANES: usize = 16;
+const MAX_POOLED_OUTPUTS: usize = 16;
 
 pub const OUTPUT_USAGES: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
     .union(wgpu::TextureUsages::TEXTURE_BINDING)
@@ -113,14 +117,20 @@ pub struct GpuRenderer {
     white: wgpu::TextureView,
     unshadowed: wgpu::TextureView,
     cache: Mutex<Cache>,
+    lanes: Mutex<VecDeque<Lane>>,
+    outputs: Mutex<Vec<wgpu::Texture>>,
 }
 
 #[derive(Default)]
 struct Cache {
-    meshes: HashMap<(usize, Shape), (Weak<Mesh>, Arc<Geometry>)>,
-    textures: HashMap<usize, (Weak<Texture>, wgpu::TextureView)>,
+    meshes: FxHashMap<(usize, Shape), (Weak<Mesh>, Arc<Geometry>)>,
+    textures: FxHashMap<usize, (Weak<Texture>, wgpu::TextureView)>,
     samplers: HashMap<(TextureWrap, TextureWrap, TextureFilter), wgpu::Sampler>,
     pipelines: HashMap<(u32, bool), wgpu::RenderPipeline>,
+}
+
+#[derive(Default)]
+struct Lane {
     shadow_map: Option<wgpu::TextureView>,
     targets: HashMap<(u32, u32, u32), Targets>,
 }
@@ -142,6 +152,12 @@ struct Geometry {
     vertices: wgpu::Buffer,
     indices: Option<wgpu::Buffer>,
     count: u32,
+    corners: Corners,
+}
+
+enum Corners {
+    All,
+    Some(Vec<u32>),
 }
 
 struct Pending {
@@ -337,6 +353,8 @@ impl GpuRenderer {
             white: white.create_view(&Default::default()),
             unshadowed: depth_target(device, "nsh-motion-3d unshadowed", 1, 1, 1, true),
             cache: Mutex::new(Cache::default()),
+            lanes: Mutex::new(VecDeque::new()),
+            outputs: Mutex::new(Vec::new()),
         }
     }
 
@@ -360,12 +378,38 @@ impl GpuRenderer {
             )));
         }
         self.cache().prune();
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let encoded = self.encode_with(scene, (width, height), samples, factor);
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(Error::new(format!("Scene3D: the GPU refused the scene: {error}")));
+        let mut lane = self.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_front().unwrap_or_default();
+        let encoded = self.encode_with(scene, (width, height), samples, factor, &mut lane);
+        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        if lanes.len() < MAX_LANES {
+            lanes.push_back(lane);
         }
         encoded
+    }
+
+    pub fn recycle(&self, texture: wgpu::Texture) {
+        let mut outputs = self.outputs.lock().unwrap_or_else(PoisonError::into_inner);
+        if outputs.len() < MAX_POOLED_OUTPUTS && texture.format() == OUTPUT && texture.usage() == OUTPUT_USAGES {
+            outputs.push(texture);
+        }
+    }
+
+    fn output(&self, width: u32, height: u32) -> wgpu::Texture {
+        let mut outputs = self.outputs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = outputs.iter().position(|texture| (texture.width(), texture.height()) == (width, height)) {
+            return outputs.swap_remove(index);
+        }
+        drop(outputs);
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nsh-motion-3d image"),
+            size: extent(width, height),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: OUTPUT,
+            usage: OUTPUT_USAGES,
+            view_formats: &[],
+        })
     }
 
     // why: encodes run on several painters at once; the cache is locked only for lookups so sorting and encoding overlap.
@@ -379,6 +423,7 @@ impl GpuRenderer {
         (width, height): (u32, u32),
         samples: u32,
         factor: u32,
+        lane: &mut Lane,
     ) -> Result<(GpuImage, wgpu::CommandBuffer)> {
         let camera = scene.camera;
         let view = Mat4::look_at_rh(camera.position, camera.target, camera_up(&camera));
@@ -414,17 +459,22 @@ impl GpuRenderer {
                         continue;
                     }
                     let casts_shadow = !material.wireframe;
-                    if casts_shadow && scene.shadows {
-                        casters.extend(
-                            mesh.indices.iter().map(|&index| matrix.transform_point3(mesh.positions[index as usize])),
-                        );
-                    }
                     let shape = if material.flat_shading || material.wireframe {
                         Shape::Expanded { flat: material.flat_shading }
                     } else {
                         Shape::Smooth
                     };
                     let geometry = self.cache().geometry(&self.device, mesh, shape);
+                    if casts_shadow && scene.shadows {
+                        match &geometry.corners {
+                            Corners::All => {
+                                casters.extend(mesh.positions.iter().map(|point| matrix.transform_point3(*point)));
+                            }
+                            Corners::Some(indices) => casters.extend(
+                                indices.iter().map(|&index| matrix.transform_point3(mesh.positions[index as usize])),
+                            ),
+                        }
+                    }
                     let count = geometry.count;
                     pending.push(Pending {
                         geometry,
@@ -475,11 +525,12 @@ impl GpuRenderer {
             Arc::new(Geometry {
                 vertices: self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("nsh-motion-3d world triangles"),
-                    contents: &floats_bytes(&world_floats),
+                    contents: bytemuck::cast_slice(&world_floats),
                     usage: wgpu::BufferUsages::VERTEX,
                 }),
                 indices: None,
                 count: (world_floats.len() / VERTEX_FLOATS) as u32,
+                corners: Corners::All,
             })
         });
         for (material, range, transparent) in world_runs {
@@ -545,7 +596,7 @@ impl GpuRenderer {
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let shadow_view = match shadow {
-            Some(_) => self.cache().shadow_map(&self.device),
+            Some(_) => lane.shadow_map(&self.device),
             None => self.unshadowed.clone(),
         };
         let mut encoder =
@@ -580,7 +631,7 @@ impl GpuRenderer {
         }
         let (target_width, target_height) = (width * factor, height * factor);
         let Targets { radiance: radiance_view, multisampled, depth, .. } =
-            self.cache().targets(&self.device, (target_width, target_height, samples));
+            lane.targets(&self.device, (target_width, target_height, samples));
         {
             let frame_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nsh-motion-3d frame"),
@@ -623,16 +674,7 @@ impl GpuRenderer {
                 }
             }
         }
-        let output = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nsh-motion-3d image"),
-            size: extent(width, height),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: OUTPUT,
-            usage: OUTPUT_USAGES,
-            view_formats: &[],
-        });
+        let output = self.output(width, height);
         {
             let tone_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("nsh-motion-3d tone"),
@@ -700,7 +742,7 @@ impl GpuRenderer {
     }
 }
 
-impl Cache {
+impl Lane {
     fn shadow_map(&mut self, device: &wgpu::Device) -> wgpu::TextureView {
         self.shadow_map
             .get_or_insert_with(|| depth_target(device, "nsh-motion-3d shadow map", SHADOW_SIZE, SHADOW_SIZE, 1, true))
@@ -742,7 +784,9 @@ impl Cache {
         self.targets.insert(key, targets.clone());
         targets
     }
+}
 
+impl Cache {
     fn prune(&mut self) {
         self.meshes.retain(|_, (mesh, _)| mesh.strong_count() > 0);
         self.textures.retain(|_, (texture, _)| texture.strong_count() > 0);
@@ -923,10 +967,9 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh, shape: Shape) -> Geometry {
             for (index, normal) in mesh.normals.iter().enumerate() {
                 floats.extend_from_slice(&attributes(index, *normal, Vec3::ZERO));
             }
-            let indices: Vec<u8> = mesh.indices.iter().flat_map(|index| index.to_le_bytes()).collect();
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("nsh-motion-3d indices"),
-                contents: &indices,
+                contents: bytemuck::cast_slice(&mesh.indices),
                 usage: wgpu::BufferUsages::INDEX,
             });
             (Some(buffer), mesh.indices.len() as u32)
@@ -945,10 +988,19 @@ fn upload_mesh(device: &wgpu::Device, mesh: &Mesh, shape: Shape) -> Geometry {
     };
     let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("nsh-motion-3d vertices"),
-        contents: &floats_bytes(&floats),
+        contents: bytemuck::cast_slice(&floats),
         usage: wgpu::BufferUsages::VERTEX,
     });
-    Geometry { vertices, indices, count }
+    Geometry { vertices, indices, count, corners: corners(mesh) }
+}
+
+fn corners(mesh: &Mesh) -> Corners {
+    let mut used = vec![false; mesh.positions.len()];
+    mesh.indices.iter().for_each(|&index| used[index as usize] = true);
+    if used.iter().all(|used| *used) {
+        return Corners::All;
+    }
+    Corners::Some((0..used.len() as u32).filter(|&index| used[index as usize]).collect())
 }
 
 fn world_triangles(
@@ -1027,9 +1079,9 @@ fn shadow_view(scene: &Scene, casters: &[Vec3]) -> Option<(Mat4, f32)> {
     Some((projection * view, 2.0 * radius / SHADOW_SIZE as f32))
 }
 
-struct Bytes(Vec<u8>);
+struct Bytes<'a>(&'a mut Vec<u8>);
 
-impl Bytes {
+impl Bytes<'_> {
     fn f32s(&mut self, values: &[f32]) {
         values.iter().for_each(|value| self.0.extend_from_slice(&value.to_le_bytes()));
     }
@@ -1047,12 +1099,8 @@ impl Bytes {
     }
 }
 
-fn floats_bytes(floats: &[f32]) -> Vec<u8> {
-    floats.iter().flat_map(|value| value.to_le_bytes()).collect()
-}
-
 fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, alignment: u64) {
-    let mut draw = Bytes(Vec::with_capacity(DRAW_BYTES as usize));
+    let mut draw = Bytes(bytes);
     draw.mat4(matrix);
     draw.mat4(&Mat4::from_mat3(Mat3::from_mat4(*matrix).inverse().transpose()));
     draw.vec4(material.color);
@@ -1065,7 +1113,6 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, alignment:
     draw.f32s(&[material.metalness, material.roughness, cutoff, 0.0]);
     let bits = u32::from(material.texture.is_some()) | (u32::from(matrix.determinant() < 0.0) << 1);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
-    bytes.extend_from_slice(&draw.0);
     bytes.resize(bytes.len().next_multiple_of(alignment as usize), 0);
 }
 
@@ -1076,12 +1123,14 @@ fn frame_uniform(scene: &Scene, view_projection: Mat4, shadow: Option<Mat4>, tex
             "Scene3D: the GPU renderer takes up to {MAX_LIGHTS} lights, the scene has {direct}"
         )));
     }
-    let mut frame = Bytes(Vec::with_capacity(FRAME_BYTES));
+    let mut out = Vec::with_capacity(FRAME_BYTES);
+    let mut light_bytes = Vec::new();
+    let mut frame = Bytes(&mut out);
     frame.mat4(&view_projection);
     frame.mat4(&shadow.unwrap_or(Mat4::IDENTITY));
     frame.vec4(scene.camera.position.extend(1.0));
     let mut ambient = Vec3::ZERO;
-    let mut lights = Bytes(Vec::new());
+    let mut lights = Bytes(&mut light_bytes);
     let mut count = 0u32;
     let mut shadow_index = u32::MAX;
     for light in &scene.lights {
@@ -1129,16 +1178,17 @@ fn frame_uniform(scene: &Scene, view_projection: Mat4, shadow: Option<Mat4>, tex
     };
     frame.u32s(&[count, environment, shadow_index, 0]);
     frame.f32s(&[texel, SHADOW_SIZE as f32, 0.0, 0.0]);
-    frame.0.extend_from_slice(&lights.0);
-    frame.0.resize(FRAME_BYTES, 0);
-    Ok(frame.0)
+    out.extend_from_slice(&light_bytes);
+    out.resize(FRAME_BYTES, 0);
+    Ok(out)
 }
 
 fn tone_uniform(background: Option<Vec4>, factor: u32) -> Vec<u8> {
-    let mut tone = Bytes(Vec::with_capacity(32));
+    let mut out = Vec::with_capacity(32);
+    let mut tone = Bytes(&mut out);
     tone.vec4(background.unwrap_or(Vec4::ZERO));
     tone.u32s(&[u32::from(background.is_some()), factor, 0, 0]);
-    tone.0
+    out
 }
 
 #[cfg(test)]
@@ -1201,9 +1251,10 @@ mod tests {
         let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
         let scene = shadowed_scene(4);
         let held = |key| {
-            let cache = renderer.cache.lock().unwrap_or_else(PoisonError::into_inner);
-            let targets = held_targets(&cache, key).expect("targets after a frame");
-            (cache.shadow_map.clone().expect("a shadow map after a shadowed frame"), targets.radiance, targets.depth)
+            let lanes = renderer.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+            let lane = lanes.front().expect("a lane after a frame");
+            let targets = lane.targets.get(&key).cloned().expect("targets after a frame");
+            (lane.shadow_map.clone().expect("a shadow map after a shadowed frame"), targets.radiance, targets.depth)
         };
         let mut frames = Vec::new();
         let mut outputs = Vec::new();
@@ -1287,7 +1338,68 @@ mod tests {
         assert!(seen.windows(2).all(|pair| same(&pair[0], &pair[1])), "every frame draws the first frame's geometry");
     }
 
-    fn held_targets(cache: &super::Cache, key: (u32, u32, u32)) -> Option<super::Targets> {
-        cache.targets.get(&key).cloned()
+    #[test]
+    fn an_encode_while_a_lane_is_busy_draws_into_its_own_shadow_map_and_targets() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
+        let scene = shadowed_scene(2);
+        let (_, commands) = renderer.encode(&scene, 32, 32).expect("the scene encodes");
+        queue.submit([commands]);
+        let busy = renderer.lanes.lock().unwrap_or_else(PoisonError::into_inner).pop_front().expect("a lane");
+        let (_, commands) = renderer.encode(&scene, 32, 32).expect("the scene encodes beside a busy lane");
+        queue.submit([commands]);
+        let lanes = renderer.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        let other = lanes.front().expect("a second lane");
+        assert!(busy.shadow_map.is_some() && other.shadow_map.is_some());
+        assert!(busy.shadow_map != other.shadow_map, "a busy lane's shadow map is not shared");
+        let key = (32, 32, 4);
+        assert!(busy.targets[&key].radiance != other.targets[&key].radiance, "a busy lane's targets are not shared");
+    }
+
+    #[test]
+    fn a_recycled_output_texture_is_drawn_into_again() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
+        let scene = shadowed_scene(1);
+        let (first, commands) = renderer.encode(&scene, 24, 16).expect("the scene encodes");
+        queue.submit([commands]);
+        let pixels = first.read(&device, &queue).expect("a readback").rgba;
+        renderer.recycle(first.texture.clone());
+        let (second, commands) = renderer.encode(&scene, 24, 16).expect("the scene encodes again");
+        queue.submit([commands]);
+        assert!(second.texture == first.texture, "the recycled texture is reused");
+        assert_eq!(second.read(&device, &queue).expect("a readback").rgba, pixels);
+        let (third, commands) = renderer.encode(&scene, 24, 16).expect("a third frame encodes");
+        queue.submit([commands]);
+        assert!(third.texture != first.texture, "a texture in use is not handed out twice");
+    }
+
+    #[test]
+    fn shadow_bounds_skip_vertices_no_triangle_uses() {
+        let mut mesh = primitive("box", &[1.0, 1.0, 1.0]).expect("a box");
+        let far = mesh.positions.len() as u32;
+        mesh.positions.push(Vec3::splat(50.0));
+        mesh.normals.push(Vec3::Y);
+        if !mesh.uvs.is_empty() {
+            mesh.uvs.push(glam::Vec2::ZERO);
+        }
+        let super::Corners::Some(used) = super::corners(&mesh) else {
+            panic!("the far vertex is unused");
+        };
+        assert!(!used.contains(&far));
+        let full = primitive("box", &[1.0, 1.0, 1.0]).expect("a box");
+        assert!(matches!(super::corners(&full), super::Corners::All));
+        let scene = shadowed_scene(1);
+        let by_index: Vec<Vec3> = mesh.indices.iter().map(|&index| mesh.positions[index as usize]).collect();
+        let by_corner: Vec<Vec3> = used.iter().map(|&index| mesh.positions[index as usize]).collect();
+        let (left, right) = (super::shadow_view(&scene, &by_index), super::shadow_view(&scene, &by_corner));
+        let bits = |view: Option<(Mat4, f32)>| {
+            view.map(|(matrix, texel)| (matrix.to_cols_array().map(f32::to_bits), texel.to_bits()))
+        };
+        assert_eq!(bits(left), bits(right), "unique corners give bit-identical shadow bounds");
     }
 }

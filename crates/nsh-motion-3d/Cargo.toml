@@ -12,10 +12,11 @@ repository.workspace = true
 workspace = true
 
 [features]
-gpu = ["dep:wgpu", "dep:pollster"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 
 [dependencies]
 base64 = { workspace = true }
+bytemuck = { workspace = true, optional = true }
 blake3 = { workspace = true }
 rustc-hash = { workspace = true }
 glam = "0.30"
