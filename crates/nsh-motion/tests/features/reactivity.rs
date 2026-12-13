@@ -32,7 +32,6 @@ fn frames(kind: &str, live: bool, at: u32) -> Vec<Vec<u8>> {
         .collect()
 }
 
-// why: one worker mounts once and steps on, so the live case changes its props on a mounted component.
 fn follows(kind: &str, at: u32) {
     let live = frames(kind, true, at);
     let fixed = frames(kind, false, at);
@@ -117,6 +116,16 @@ fn text_rolling_follows_its_props_after_mount() {
 }
 
 #[test]
+fn text_fit_follows_its_props_after_mount() {
+    follows("fit", 2);
+}
+
+#[test]
+fn text_textpath_follows_its_props_after_mount() {
+    follows("textpath", 2);
+}
+
+#[test]
 fn morph_marker_follows_its_props_after_mount() {
     follows("marker", 2);
 }
@@ -184,6 +193,31 @@ fn captions_captions_preset_follows_its_props_after_mount() {
 #[test]
 fn captions_captions_words_follows_its_props_after_mount() {
     follows("captions-words", 2);
+}
+
+#[test]
+fn captions_captions_maxwords_follows_its_props_after_mount() {
+    follows("captions-maxwords", 2);
+}
+
+#[test]
+fn captions_captions_maxgap_follows_its_props_after_mount() {
+    follows("captions-maxgap", 2);
+}
+
+#[test]
+fn captions_captions_maxlines_follows_its_props_after_mount() {
+    follows("captions-maxlines", 2);
+}
+
+#[test]
+fn captions_captions_wordstyle_follows_its_props_after_mount() {
+    follows("captions-wordstyle", 2);
+}
+
+#[test]
+fn captions_captions_activestyle_follows_its_props_after_mount() {
+    follows("captions-activestyle", 2);
 }
 
 #[test]

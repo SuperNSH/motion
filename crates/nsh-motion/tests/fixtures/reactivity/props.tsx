@@ -10,6 +10,7 @@ import {
   Composition,
   Counter,
   CountFlip,
+  FitText,
   GradientText,
   HighlightText,
   LightRays,
@@ -25,6 +26,7 @@ import {
   Snow,
   Sparks,
   Spectrum,
+  TextPath,
   Typewriter,
   UnderlineText,
   useCurrentFrame,
@@ -50,6 +52,17 @@ const OTHER = [
   { text: "FOUR", startMs: 1000, endMs: 2000 },
 ];
 
+const GAPPED = [
+  { text: "ONE", startMs: 0, endMs: 500 },
+  { text: "TWO", startMs: 1500, endMs: 2000 },
+];
+
+const LONG = ["WONDERFUL", "SPECTACULAR", "MAGNIFICENT", "EXTRAORDINARY", "REMARKABLE", "TREMENDOUS"].map((text, index) => ({
+  text,
+  startMs: index * 100,
+  endMs: index * 100 + 100,
+}));
+
 function Quadrants() {
   return (
     <View style={{ width: 320, height: 180, flexDirection: "row", flexWrap: "wrap" }}>
@@ -63,7 +76,6 @@ function Quadrants() {
 
 function Case(props: Props) {
   const frame = useCurrentFrame();
-  // why: a live prop changes after mount, so a value read once at mount shows the wrong frame.
   function pick<T>(before: T, after: T): T {
     return props.live && frame() < props.at ? before : after;
   }
@@ -82,6 +94,8 @@ function Case(props: Props) {
   if (props.kind === "scramble") return <Scramble color={pick(WHITE, GREEN)} fontSize={40}>Hello</Scramble>;
   if (props.kind === "wheel") return <NumberWheel from={0} to={pick(10, 99)} durationInFrames={1} color={pick(WHITE, GREEN)} fontSize={48} />;
   if (props.kind === "rolling") return <RollingText from="cat" to="dog" duration={2} color={pick(WHITE, GREEN)} fontSize={48} />;
+  if (props.kind === "fit") return <FitText within={300} color={pick(WHITE, GREEN)}>Hello</FitText>;
+  if (props.kind === "textpath") return <TextPath points={[[10, 120], [310, 60]]} width={320} height={180} fontSize={32} color={pick(WHITE, GREEN)}>Hello</TextPath>;
   if (props.kind === "marker") return <Marker kind="circle" box={pick({ x: 60, y: 50, width: 80, height: 40 }, { x: 150, y: 70, width: 100, height: 50 })} color={pick(RED, GREEN)} padding={pick(8, 20)} strokeWidth={pick(4, 10)} durationInFrames={1} />;
   if (props.kind === "marker-strike") return <Marker kind="strike" box={pick({ x: 60, y: 50, width: 80, height: 40 }, { x: 150, y: 70, width: 100, height: 50 })} color={pick(RED, GREEN)} durationInFrames={1} />;
   if (props.kind === "marker-highlight") return <Marker kind="highlight" box={pick({ x: 60, y: 50, width: 80, height: 40 }, { x: 150, y: 70, width: 100, height: 50 })} color={pick(RED, GREEN)} durationInFrames={1} />;
@@ -96,6 +110,11 @@ function Case(props: Props) {
   if (props.kind === "captions-mode") return <Captions words={WORDS} mode={pick<"page" | "karaoke">("page", "karaoke")} />;
   if (props.kind === "captions-preset") return <Captions words={WORDS} preset={pick<"bold" | "neon">("bold", "neon")} />;
   if (props.kind === "captions-words") return <Captions words={pick(WORDS, OTHER)} />;
+  if (props.kind === "captions-maxwords") return <Captions words={WORDS} maxWords={pick(2, 1)} />;
+  if (props.kind === "captions-maxgap") return <Captions words={GAPPED} maxGapMs={pick(2000, 100)} />;
+  if (props.kind === "captions-maxlines") return <Captions words={LONG} maxLines={pick(3, 1)} />;
+  if (props.kind === "captions-wordstyle") return <Captions words={WORDS} wordStyle={pick({ color: RED }, { color: GREEN })} />;
+  if (props.kind === "captions-activestyle") return <Captions words={WORDS} activeStyle={pick({ color: RED }, { color: BLUE })} />;
   if (props.kind === "spectrum") return <Spectrum src={props.src} kind={pick<"bars" | "line">("bars", "line")} color={pick(WHITE, GREEN)} style={{ width: 320, height: 180 }} />;
   if (props.kind === "meter") return <VolumeMeter src={props.src} color={pick(WHITE, GREEN)} />;
   if (props.kind === "waveform") return <Waveform src={props.src} color={pick(WHITE, GREEN)} style={{ width: 320, height: 180 }} />;
