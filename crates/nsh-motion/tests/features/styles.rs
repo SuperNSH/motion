@@ -84,5 +84,8 @@ fn captions_take_a_style_preset_prop_or_the_provider_style() {
     let styled = pixels("captions-style", 15);
     assert!(styled == pixels("captions-themed", 15), "stylePreset paints what the provider paints");
     assert!(styled != pixels("captions-plain", 15), "the style changes the captions");
-    assert!(pixels("captions-preset-wins", 15) == pixels("captions-plain", 15), "an explicit preset wins over the provider");
+    assert!(
+        pixels("captions-preset-wins", 15) == pixels("captions-plain", 15),
+        "an explicit preset wins over the provider"
+    );
 }

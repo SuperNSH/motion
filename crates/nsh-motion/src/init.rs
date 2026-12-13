@@ -263,7 +263,9 @@ fn styled(source: &str, style: Option<Style>) -> String {
     let Some(style) = style else { return source.to_owned() };
     source
         .lines()
-        .map(|line| if line.starts_with(STYLE_PREFIX) { format!("{STYLE_PREFIX}{}\";", style.name()) } else { line.to_owned() })
+        .map(|line| {
+            if line.starts_with(STYLE_PREFIX) { format!("{STYLE_PREFIX}{}\";", style.name()) } else { line.to_owned() }
+        })
         .collect::<Vec<_>>()
         .join("\n")
         + if source.ends_with('\n') { "\n" } else { "" }

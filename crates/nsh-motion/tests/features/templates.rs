@@ -69,7 +69,8 @@ fn every_template_paints_its_middle_frame_in_every_shape() {
     }
 }
 
-const STYLED: [&str; 10] = ["quote", "news", "code", "pitch", "lyrics", "event", "social", "listicle", "explainer", "stats"];
+const STYLED: [&str; 10] =
+    ["quote", "news", "code", "pitch", "lyrics", "event", "social", "listicle", "explainer", "stats"];
 
 #[test]
 fn the_styled_templates_draw_from_style_presets_and_bundled_fonts() {
