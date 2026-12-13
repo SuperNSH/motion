@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use nsh_motion::{StillJob, render_still};
+use nsh_motion::{FrameRange, FramesJob, StillJob, render_frames, render_still};
 use serde_json::{Value, json};
 
 const DARK_BACKGROUND: [u8; 3] = [17, 24, 39];
@@ -208,4 +208,70 @@ fn a_terminal_prints_its_output_after_the_command() {
     let after = later.ink(area, DARK_BACKGROUND);
     assert!(after > before + 1000, "ink {before} at frame 0 and {after} at frame 90");
     assert!(later.count_near(area, DARK_FUNCTION) > 0, "the prompt is coloured");
+}
+
+fn decode(path: &std::path::Path) -> Still {
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).expect("the frame")));
+    let mut reader = decoder.read_info().expect("a PNG");
+    let (width, height) = (reader.info().width as usize, reader.info().height as usize);
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+    reader.next_frame(&mut pixels).expect("pixels");
+    Still { width, height, pixels }
+}
+
+fn second_frame(kind: &str) -> Still {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("frames");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/code/reactive.tsx");
+    let mut job = FramesJob::new(entry, &out);
+    job.props = Some(json!({ "kind": kind }));
+    job.frames = Some(FrameRange::new(0, 1).expect("a range").into());
+    render_frames(&job, |_| {}).expect("renders");
+    decode(&out.join("frame-00001.png"))
+}
+
+#[test]
+fn every_code_component_follows_props_that_change_between_frames() {
+    for kind in ["code", "window", "morph", "typing", "terminal"] {
+        let animated = second_frame(kind);
+        let settled = still("reactive.tsx", json!({ "kind": kind, "late": true }), 1).expect("renders");
+        let early = still("reactive.tsx", json!({ "kind": kind, "late": false }), 1).expect("renders");
+        assert_ne!(settled.pixels, early.pixels, "{kind}: the props change the picture");
+        assert!(animated.pixels == settled.pixels, "{kind}: frame 1 draws the props it has at frame 1");
+    }
+}
+
+#[test]
+fn dimmed_tokens_take_short_and_translucent_hex_colours() {
+    let short = still("palette.tsx", json!({ "keyword": "#c0f" }), 0).expect("#rgb renders");
+    let long = still("palette.tsx", json!({ "keyword": "#cc00ff" }), 0).expect("#rrggbb renders");
+    let opaque = still("palette.tsx", json!({ "keyword": "#cc00ffff" }), 0).expect("#rrggbbaa renders");
+    let half = still("palette.tsx", json!({ "keyword": "#cc00ff80" }), 0).expect("#rrggbbaa renders");
+    assert!(short.pixels == long.pixels, "#c0f is #cc00ff");
+    assert!(opaque.pixels == long.pixels, "an opaque alpha byte changes nothing");
+    assert!(half.pixels != long.pixels, "a translucent keyword is dimmed further");
+}
+
+#[test]
+fn a_code_window_clips_its_body_and_centres_its_title_in_the_bar() {
+    let shot = still("window.tsx", json!({}), 0).expect("the window renders");
+    let black = [0, 0, 0];
+    assert_eq!(shot.ink((345, 0, 640, 360), black), 0, "nothing draws right of the window");
+    assert_eq!(shot.ink((0, 225, 640, 360), black), 0, "nothing draws below the window");
+    let chrome = shot.at(150, 22);
+    let rows: Vec<usize> = (20..76).filter(|&y| (120..240).any(|x| !near(shot.at(x, y), chrome, 40))).collect();
+    let (top, bottom) = (*rows.first().expect("title ink"), *rows.last().expect("title ink"));
+    let centre = (top + bottom) / 2;
+    assert!(centre.abs_diff(20 + 28) <= 2, "title ink rows {top}..{bottom} centre on the bar's middle");
+    let columns: Vec<usize> = (40..340).filter(|&x| (top..=bottom).any(|y| !near(shot.at(x, y), chrome, 40))).collect();
+    let middle = (columns.iter().copied().filter(|&x| x > 120).min().unwrap() + columns.last().unwrap()) / 2;
+    assert!(middle.abs_diff(180) <= 2, "title ink centres on the window's middle, at {middle}");
+}
+
+#[test]
+fn a_bundled_monospace_line_draws_like_one_text_run_with_its_ligatures() {
+    let code = still("mono.tsx", json!({ "mode": "code" }), 0).expect("the listing renders");
+    let text = still("mono.tsx", json!({ "mode": "text" }), 0).expect("the text renders");
+    assert!(code.ink((0, 0, 640, 91), DARK_BACKGROUND) > 500, "the line is drawn");
+    assert!(same_pixels(&code, &text, (20, 20, 88, 70)), "the listing's glyphs are one shaped run");
 }

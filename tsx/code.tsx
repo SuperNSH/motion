@@ -1,6 +1,8 @@
-import { Text, View, type JSX, type ViewStyle } from "nsh";
+import { Text, View, type JSX } from "nsh";
+import { parseColor } from "./color-parse";
 import { ConfigContext, FrameContext } from "./host";
 import { useKit } from "./kit";
+import { styleOf, type StyleProp } from "./style";
 
 export type CodeTheme = "dark" | "light" | "dracula" | "nord" | "github" | "monokai";
 
@@ -69,20 +71,11 @@ export const codeThemes: Record<CodeTheme, CodePalette> = {
   },
 };
 
-const INTER_ADVANCE: number[] = [
-  0.281, 0.288, 0.466, 0.633, 0.642, 0.982, 0.644, 0.300, 0.365, 0.365,
-  0.501, 0.662, 0.288, 0.460, 0.288, 0.360, 0.631, 0.407, 0.610, 0.618,
-  0.646, 0.593, 0.620, 0.566, 0.619, 0.620, 0.288, 0.302, 0.662, 0.662,
-  0.662, 0.511, 0.966, 0.690, 0.654, 0.730, 0.722, 0.601, 0.590, 0.746,
-  0.743, 0.269, 0.571, 0.672, 0.565, 0.903, 0.753, 0.765, 0.639, 0.765,
-  0.644, 0.642, 0.646, 0.744, 0.690, 0.985, 0.682, 0.679, 0.629, 0.365,
-  0.360, 0.365, 0.471, 0.456, 0.323, 0.562, 0.612, 0.571, 0.612, 0.583,
-  0.370, 0.613, 0.591, 0.242, 0.242, 0.549, 0.242, 0.876, 0.591, 0.600,
-  0.612, 0.612, 0.376, 0.528, 0.327, 0.591, 0.562, 0.818, 0.546, 0.562,
-  0.552, 0.426, 0.333, 0.426, 0.662,
-];
-
 const DEFAULT_CELL_EM = 0.6;
+
+const DEFAULT_FONT_FAMILY = "monospace";
+
+const BUNDLED_MONOSPACE = ["monospace", "ui-monospace", "jetbrains mono"];
 
 const WIDE_RANGES: readonly (readonly [number, number])[] = [
   [0x1100, 0x115f], [0x231a, 0x231b], [0x23e9, 0x23ec], [0x23f0, 0x23f0], [0x23f3, 0x23f3], [0x25fd, 0x25fe],
@@ -129,8 +122,9 @@ type Layout = {
   fontSize: number;
   lineHeight: number;
   pad: number;
-  fontFamily?: string;
+  fontFamily: string;
   unit: number;
+  runs: boolean;
 };
 
 type Word = { text: string; kind: CodeTokenKind; line: number; column: number };
@@ -200,28 +194,38 @@ function columnsOf(text: string): number {
   return columns;
 }
 
-function layoutOf(name: string, style: CodeStyle): Layout {
-  const theme = style.theme ?? "dark";
-  if (!isCodeTheme(theme)) {
-    throw new Error(`${name}: theme must be one of ${Object.keys(codeThemes).join(", ")}, not ${String(theme)}`);
+function paletteOf(name: string, theme: unknown): CodePalette {
+  const chosen = theme ?? "dark";
+  if (!isCodeTheme(chosen)) {
+    throw new Error(`${name}: theme must be one of ${Object.keys(codeThemes).join(", ")}, not ${String(chosen)}`);
   }
+  return codeThemes[chosen];
+}
+
+function isBundledMonospace(family: string): boolean {
+  return BUNDLED_MONOSPACE.includes(family.trim().replace(/^["']|["']$/g, "").toLowerCase());
+}
+
+function layoutOf(name: string, style: CodeStyle): Layout {
+  const palette = paletteOf(name, style.theme);
   const fontSize = positive(name, "fontSize", style.fontSize ?? 26);
   const lineFactor = positive(name, "lineHeight", style.lineHeight ?? 1.5);
   const cell = positive(name, "charWidth", style.charWidth ?? DEFAULT_CELL_EM);
+  const fontFamily = style.fontFamily ?? DEFAULT_FONT_FAMILY;
   return {
-    palette: codeThemes[theme],
+    palette,
     fontSize,
     lineHeight: fontSize * lineFactor,
     pad: fontSize,
-    fontFamily: style.fontFamily,
+    fontFamily,
     unit: cell * fontSize,
+    runs: cell === DEFAULT_CELL_EM && isBundledMonospace(fontFamily),
   };
 }
 
-function inkOf(layout: Layout, character: string): number {
+function fitsGrid(character: string): boolean {
   const code = character.codePointAt(0) ?? 0;
-  if (layout.fontFamily !== undefined || code < 32 || code >= 127) return columnOf(character) * layout.unit;
-  return INTER_ADVANCE[code - 32] * layout.fontSize;
+  return (code > 0x20 && code < 0x7f) || (code > 0xa0 && code < 0x250);
 }
 
 function expandTabs(line: string): string {
@@ -259,18 +263,21 @@ function decodeLines(wire: WireToken[][]): CodeLine[] {
   );
 }
 
+const decoded = new WeakMap<CodeTokenization, CodeLine[]>();
+
+function codeTokens(source: string, lang: string): CodeLine[] {
+  const wire = useKit<CodeTokenization | null>("code-tokenize", { source, lang }, null)();
+  if (wire === null) return decodeLines(plainWire(source));
+  let lines = decoded.get(wire);
+  if (lines === undefined) {
+    lines = decodeLines(wire.lines);
+    decoded.set(wire, lines);
+  }
+  return lines;
+}
+
 export function useCodeTokens(source: string, lang: string): () => CodeLine[] {
-  const answer = useKit<CodeTokenization>("code-tokenize", { source, lang }, { lines: plainWire(source) });
-  let wire: CodeTokenization | undefined;
-  let lines: CodeLine[] = [];
-  return () => {
-    const current = answer();
-    if (current !== wire) {
-      wire = current;
-      lines = decodeLines(current.lines);
-    }
-    return lines;
-  };
+  return () => codeTokens(source, lang);
 }
 
 function lineText(line: CodeLine): string {
@@ -350,38 +357,32 @@ function wordsOf(lines: CodeLine[]): Word[] {
   return words;
 }
 
-function withAlpha(color: string, alpha: number): string {
-  const byte = Math.round(Math.min(1, Math.max(0, alpha)) * 255);
-  return color + byte.toString(16).padStart(2, "0");
+function hexByte(value: number): string {
+  return Math.round(Math.min(255, Math.max(0, value))).toString(16).padStart(2, "0");
 }
 
-type TokenProps = {
-  layout: Layout;
-  left: number;
-  top: number;
-  text: string;
-  color: string;
-  alpha: number;
-};
+function withAlpha(color: string, alpha: number): string {
+  const [red, green, blue, base] = parseColor(color, "Code");
+  return `#${hexByte(red)}${hexByte(green)}${hexByte(blue)}${hexByte(base * Math.min(1, Math.max(0, alpha)) * 255)}`;
+}
 
-function Token(props: TokenProps): JSX.Element {
-  const { layout } = props;
-  const family = layout.fontFamily === undefined ? {} : { fontFamily: layout.fontFamily };
+function token(layout: Layout, left: number, top: number, text: string, color: string, alpha: number): JSX.Element {
+  const fill = alpha < 1 ? withAlpha(color, alpha) : color;
   return (
     <Text
       style={{
         position: "absolute",
-        left: props.left,
-        top: props.top,
-        width: inkOf(layout, props.text) + layout.fontSize,
+        left,
+        top,
+        width: columnsOf(text) * layout.unit + layout.fontSize,
         height: layout.lineHeight,
         lineHeight: layout.lineHeight,
         fontSize: layout.fontSize,
-        color: props.alpha < 1 ? withAlpha(props.color, props.alpha) : props.color,
-        ...family,
+        fontFamily: layout.fontFamily,
+        color: fill,
       }}
     >
-      {props.text}
+      {text}
     </Text>
   );
 }
@@ -389,16 +390,26 @@ function Token(props: TokenProps): JSX.Element {
 function glyphNodes(layout: Layout, text: string, left: number, top: number, color: string, alpha = 1): JSX.Element[] {
   const nodes: JSX.Element[] = [];
   let column = 0;
+  let run = "";
+  let runColumn = 0;
+  const flush = (): void => {
+    if (run !== "") nodes.push(token(layout, left + runColumn * layout.unit, top, run, color, alpha));
+    run = "";
+  };
   for (const character of text) {
     const slot = columnOf(character);
-    if (character.trim() !== "") {
-      const offset = column * layout.unit + (slot * layout.unit - inkOf(layout, character)) / 2;
-      nodes.push(
-        <Token layout={layout} left={left + offset} top={top} text={character} color={color} alpha={alpha} />,
-      );
+    if (character.trim() === "") {
+      flush();
+    } else if (layout.runs && fitsGrid(character)) {
+      if (run === "") runColumn = column;
+      run += character;
+    } else {
+      flush();
+      nodes.push(token(layout, left + column * layout.unit, top, character, color, alpha));
     }
     column += slot;
   }
+  flush();
   return nodes;
 }
 
@@ -406,7 +417,7 @@ type PanelProps = {
   layout: Layout;
   width: number;
   height: number;
-  children: JSX.Element[];
+  children: JSX.Element[] | (() => JSX.Element[]);
 };
 
 function Panel(props: PanelProps): JSX.Element {
@@ -418,6 +429,7 @@ function Panel(props: PanelProps): JSX.Element {
         height: props.height,
         backgroundColor: layout.palette.background,
         borderRadius: layout.fontSize * 0.6,
+        overflow: "hidden",
       }}
     >
       {props.children}
@@ -512,27 +524,29 @@ export type CodeProps = CodeStyle & {
   highlight?: string;
   focus?: boolean;
   diff?: boolean;
-  style?: ViewStyle;
+  style?: StyleProp;
 };
 
 export function Code(props: CodeProps): JSX.Element {
-  const source = textOf("Code", "source", props.source);
-  const layout = layoutOf("Code", props);
-  const highlight = parseCodeHighlight(props.highlight, sourceLines(source).length);
-  const lines = useCodeTokens(source, langOf("Code", props.lang));
   return (
-    <View style={props.style ?? {}}>
+    <View style={styleOf(props.style)}>
       {() => {
-        const current = lines();
+        const source = textOf("Code", "source", props.source);
+        const layout = layoutOf("Code", props);
+        const highlight = parseCodeHighlight(props.highlight, sourceLines(source).length);
+        const lines = codeTokens(source, langOf("Code", props.lang));
+        const lineNumbers = props.lineNumbers ?? false;
+        const focus = props.focus ?? false;
+        const diff = props.diff ?? false;
         return (
           <Listing
             layout={layout}
-            lines={current}
-            size={current}
-            lineNumbers={props.lineNumbers ?? false}
+            lines={lines}
+            size={lines}
+            lineNumbers={lineNumbers}
             highlight={highlight}
-            focus={props.focus ?? false}
-            diff={props.diff ?? false}
+            focus={focus}
+            diff={diff}
           />
         );
       }}
@@ -628,60 +642,72 @@ export type CodeMorphProps = CodeStyle & {
   steps: string[];
   at: number;
   lang?: string;
-  style?: ViewStyle;
+  style?: StyleProp;
 };
 
-export function CodeMorph(props: CodeMorphProps): JSX.Element {
-  if (!Array.isArray(props.steps) || props.steps.length === 0) {
-    throw new Error("CodeMorph: steps needs at least one listing");
+function stepsOf(steps: unknown): string[] {
+  if (!Array.isArray(steps) || steps.length === 0) throw new Error("CodeMorph: steps needs at least one listing");
+  return steps.map((step: unknown, index) => textOf("CodeMorph", `steps[${index}]`, step));
+}
+
+const morphWordCache = new WeakMap<CodeLine[], Word[]>();
+
+function morphWordsOf(lines: CodeLine[]): Word[] {
+  let words = morphWordCache.get(lines);
+  if (words === undefined) {
+    words = wordsOf(lines);
+    morphWordCache.set(lines, words);
   }
-  const steps = props.steps.map((step, index) => textOf("CodeMorph", `steps[${index}]`, step));
-  const layout = layoutOf("CodeMorph", props);
-  const lang = langOf("CodeMorph", props.lang);
-  const sources = steps.map((source) => useCodeTokens(source, lang));
-  const wordCache: ({ lines: CodeLine[]; words: Word[] } | undefined)[] = [];
-  const wordsAt = (index: number): Word[] => {
-    const lines = sources[index]();
-    const cached = wordCache[index];
-    if (cached !== undefined && cached.lines === lines) return cached.words;
-    const words = wordsOf(lines);
-    wordCache[index] = { lines, words };
-    return words;
-  };
-  const alignCache: ({ from: Word[]; to: Word[]; alignment: Alignment } | undefined)[] = [];
-  const alignmentOf = (index: number, from: Word[], to: Word[]): Alignment => {
-    const cached = alignCache[index];
-    if (cached !== undefined && cached.from === from && cached.to === to) return cached.alignment;
-    const alignment = alignWords(from, to);
-    alignCache[index] = { from, to, alignment };
-    return alignment;
-  };
+  return words;
+}
+
+const alignmentCache = new WeakMap<Word[], WeakMap<Word[], Alignment>>();
+
+function alignmentOf(from: Word[], to: Word[]): Alignment {
+  let targets = alignmentCache.get(from);
+  if (targets === undefined) {
+    targets = new WeakMap();
+    alignmentCache.set(from, targets);
+  }
+  let alignment = targets.get(to);
+  if (alignment === undefined) {
+    alignment = alignWords(from, to);
+    targets.set(to, alignment);
+  }
+  return alignment;
+}
+
+export function CodeMorph(props: CodeMorphProps): JSX.Element {
   return (
-    <View style={props.style ?? {}}>
+    <View style={styleOf(props.style)}>
       {() => {
-        const position = props.at;
-        if (!Number.isFinite(position)) throw new Error(`CodeMorph: at must be a finite number, not ${position}`);
-        const last = sources.length - 1;
-        const index = Math.max(0, Math.min(Math.floor(position), last - 1));
-        const next = Math.min(index + 1, last);
-        const local = Math.min(1, Math.max(0, position - index));
-        const t = local * local * (3 - 2 * local);
-        const from = wordsAt(index);
-        const to = wordsAt(next);
-        const nodes = morphWords(from, to, alignmentOf(index, from, to), t, layout);
-        const listings = sources.map((source) => source());
+        const steps = stepsOf(props.steps);
+        const layout = layoutOf("CodeMorph", props);
+        const lang = langOf("CodeMorph", props.lang);
+        const listings = steps.map((source) => codeTokens(source, lang));
         const columns = listings.reduce(
           (widest, lines) => lines.reduce((inner, line) => Math.max(inner, columnsOf(lineText(line))), widest),
           0,
         );
         const rows = listings.reduce((most, lines) => Math.max(most, lines.length), 1);
+        const last = listings.length - 1;
         return (
           <Panel
             layout={layout}
             width={layout.pad * 2 + columns * layout.unit}
             height={layout.pad * 2 + rows * layout.lineHeight}
           >
-            {nodes}
+            {() => {
+              const position = props.at;
+              if (!Number.isFinite(position)) throw new Error(`CodeMorph: at must be a finite number, not ${position}`);
+              const index = Math.max(0, Math.min(Math.floor(position), last - 1));
+              const next = Math.min(index + 1, last);
+              const local = Math.min(1, Math.max(0, position - index));
+              const t = local * local * (3 - 2 * local);
+              const from = morphWordsOf(listings[index]);
+              const to = morphWordsOf(listings[next]);
+              return morphWords(from, to, alignmentOf(from, to), t, layout);
+            }}
           </Panel>
         );
       }}
@@ -694,34 +720,35 @@ export type CodeTypingProps = CodeStyle & {
   lang?: string;
   cps?: number;
   lineNumbers?: boolean;
-  style?: ViewStyle;
+  style?: StyleProp;
 };
 
 export function CodeTyping(props: CodeTypingProps): JSX.Element {
-  const source = textOf("CodeTyping", "source", props.source);
-  const layout = layoutOf("CodeTyping", props);
-  const cps = positive("CodeTyping", "cps", props.cps ?? 28);
-  const lines = useCodeTokens(source, langOf("CodeTyping", props.lang));
   const frame = FrameContext();
   const fps = positive("CodeTyping", "fps", ConfigContext().fps);
   return (
-    <View style={props.style ?? {}}>
+    <View style={styleOf(props.style)}>
       {() => {
-        const all = lines();
+        const source = textOf("CodeTyping", "source", props.source);
+        const layout = layoutOf("CodeTyping", props);
+        const cps = positive("CodeTyping", "cps", props.cps ?? 28);
+        const all = codeTokens(source, langOf("CodeTyping", props.lang));
+        const lineNumbers = props.lineNumbers ?? false;
         const total = charCount(all);
         const elapsed = frame.frame();
         const typed = Math.min(total, Math.floor((elapsed / fps) * cps));
         const blinkOn = Math.floor((elapsed * 2) / fps) % 2 === 0;
+        const cursor = typed < total || blinkOn ? cursorLine(all, typed) : undefined;
         return (
           <Listing
             layout={layout}
             lines={clipLines(all, typed)}
             size={all}
-            lineNumbers={props.lineNumbers ?? false}
+            lineNumbers={lineNumbers}
             highlight={new Set<number>()}
             focus={false}
             diff={false}
-            cursor={typed < total || blinkOn ? cursorLine(all, typed) : undefined}
+            cursor={cursor}
           />
         );
       }}
@@ -740,7 +767,7 @@ export type TerminalProps = CodeStyle & {
   cps?: number;
   outputDelay?: number;
   pause?: number;
-  style?: ViewStyle;
+  style?: StyleProp;
 };
 
 type TerminalRow = {
@@ -775,50 +802,64 @@ function planTerminal(
   return rows;
 }
 
+function terminalNodes(
+  layout: Layout,
+  rows: TerminalRow[],
+  prompt: string,
+  promptColumns: number,
+  elapsed: number,
+  fps: number,
+  cps: number,
+): JSX.Element[] {
+  const blinkOn = Math.floor((elapsed * 2) / fps) % 2 === 0;
+  const nodes: JSX.Element[] = [];
+  rows.forEach((row, index) => {
+    if (elapsed < row.start) return;
+    const top = layout.pad + index * layout.lineHeight;
+    if (row.kind === "output") {
+      nodes.push(...glyphNodes(layout, row.text, layout.pad, top, layout.palette.plain));
+      return;
+    }
+    nodes.push(...glyphNodes(layout, prompt, layout.pad, top, layout.palette.function));
+    const typed = row.kind === "command" ? Math.min(row.length, Math.floor(((elapsed - row.start) * cps) / fps)) : 0;
+    const typedText = Array.from(row.text).slice(0, typed).join("");
+    const typedLeft = layout.pad + promptColumns * layout.unit;
+    nodes.push(...glyphNodes(layout, typedText, typedLeft, top, layout.palette.plain));
+    const typing = row.kind === "command" && elapsed < row.typeEnd;
+    if (typing || (row.kind === "idle" && blinkOn)) {
+      nodes.push(Caret(layout, typedLeft + columnsOf(typedText) * layout.unit, top));
+    }
+  });
+  return nodes;
+}
+
 export function Terminal(props: TerminalProps): JSX.Element {
-  const entries = entriesOf(props.lines);
-  const prompt = expandTabs(textOf("Terminal", "prompt", props.prompt ?? "$"));
-  const layout = layoutOf("Terminal", props);
-  const cps = positive("Terminal", "cps", props.cps ?? 28);
-  const outputDelay = positive("Terminal", "outputDelay", props.outputDelay ?? 0.12);
-  const pause = props.pause ?? 0.6;
-  if (!Number.isFinite(pause) || pause < 0) throw new Error(`Terminal: pause must not be negative, not ${pause}`);
   const fps = positive("Terminal", "fps", ConfigContext().fps);
-  const rows = planTerminal(entries, fps, cps, outputDelay, pause);
-  const promptColumns = columnsOf(`${prompt} `);
-  const columns = rows.reduce(
-    (widest, row) =>
-      Math.max(widest, row.kind === "command" ? promptColumns + columnsOf(row.text) : columnsOf(row.text)),
-    promptColumns,
-  );
-  const width = layout.pad * 2 + columns * layout.unit;
-  const height = layout.pad * 2 + rows.length * layout.lineHeight;
   const frame = FrameContext();
   return (
-    <View style={props.style ?? {}}>
+    <View style={styleOf(props.style)}>
       {() => {
-        const elapsed = frame.frame();
-        const blinkOn = Math.floor((elapsed * 2) / fps) % 2 === 0;
-        const nodes: JSX.Element[] = [];
-        rows.forEach((row, index) => {
-          if (elapsed < row.start) return;
-          const top = layout.pad + index * layout.lineHeight;
-          if (row.kind === "output") {
-            nodes.push(...glyphNodes(layout, row.text, layout.pad, top, layout.palette.plain));
-            return;
-          }
-          nodes.push(...glyphNodes(layout, prompt, layout.pad, top, layout.palette.function));
-          const typed =
-            row.kind === "command" ? Math.min(row.length, Math.floor(((elapsed - row.start) * cps) / fps)) : 0;
-          const typedText = Array.from(row.text).slice(0, typed).join("");
-          const typedLeft = layout.pad + promptColumns * layout.unit;
-          nodes.push(...glyphNodes(layout, typedText, typedLeft, top, layout.palette.plain));
-          const typing = row.kind === "command" && elapsed < row.typeEnd;
-          if (typing || (row.kind === "idle" && blinkOn)) {
-            nodes.push(Caret(layout, typedLeft + columnsOf(typedText) * layout.unit, top));
-          }
-        });
-        return <Panel layout={layout} width={width} height={height}>{nodes}</Panel>;
+        const entries = entriesOf(props.lines);
+        const prompt = expandTabs(textOf("Terminal", "prompt", props.prompt ?? "$"));
+        const layout = layoutOf("Terminal", props);
+        const cps = positive("Terminal", "cps", props.cps ?? 28);
+        const outputDelay = positive("Terminal", "outputDelay", props.outputDelay ?? 0.12);
+        const pause = props.pause ?? 0.6;
+        if (!Number.isFinite(pause) || pause < 0) throw new Error(`Terminal: pause must not be negative, not ${pause}`);
+        const rows = planTerminal(entries, fps, cps, outputDelay, pause);
+        const promptColumns = columnsOf(`${prompt} `);
+        const columns = rows.reduce(
+          (widest, row) =>
+            Math.max(widest, row.kind === "command" ? promptColumns + columnsOf(row.text) : columnsOf(row.text)),
+          promptColumns,
+        );
+        const width = layout.pad * 2 + columns * layout.unit;
+        const height = layout.pad * 2 + rows.length * layout.lineHeight;
+        return (
+          <Panel layout={layout} width={width} height={height}>
+            {() => terminalNodes(layout, rows, prompt, promptColumns, frame.frame(), fps, cps)}
+          </Panel>
+        );
       }}
     </View>
   );
@@ -827,7 +868,7 @@ export function Terminal(props: TerminalProps): JSX.Element {
 export type CodeWindowProps = {
   title?: string;
   theme?: CodeTheme;
-  style?: ViewStyle;
+  style?: StyleProp;
   children?: JSX.Element;
 };
 
@@ -835,25 +876,38 @@ const TRAFFIC_LIGHTS = ["#ff5f57", "#febc2e", "#28c840"];
 
 const TITLE_FONT_SIZE = 22;
 
-const TITLE_RAISE_EM = 0.43;
+const TITLE_BAR_HEIGHT = 56;
 
 export function CodeWindow(props: CodeWindowProps): JSX.Element {
-  const theme = props.theme ?? "dark";
-  if (!isCodeTheme(theme)) {
-    throw new Error(`CodeWindow: theme must be one of ${Object.keys(codeThemes).join(", ")}, not ${String(theme)}`);
-  }
-  const palette = codeThemes[theme];
-  const bar = 56;
-  const title = props.title === undefined ? "" : textOf("CodeWindow", "title", props.title);
+  const palette = (): CodePalette => paletteOf("CodeWindow", props.theme);
+  const title = (): string => (props.title === undefined ? "" : textOf("CodeWindow", "title", props.title));
   return (
-    <View style={{ backgroundColor: palette.background, borderRadius: 20, overflow: "hidden", ...props.style }}>
-      <View style={{ height: bar, backgroundColor: palette.chrome }}>
+    <View
+      style={{
+        backgroundColor: palette().background,
+        borderRadius: 20,
+        ...styleOf(props.style),
+        flexDirection: "column",
+        overflow: "hidden",
+      }}
+    >
+      <View
+        style={{
+          height: TITLE_BAR_HEIGHT,
+          flexShrink: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: palette().chrome,
+          overflow: "hidden",
+        }}
+      >
         {TRAFFIC_LIGHTS.map((color, index) => (
           <View
             style={{
               position: "absolute",
               left: 24 + index * 26,
-              top: bar / 2 - 8,
+              top: TITLE_BAR_HEIGHT / 2 - 8,
               width: 16,
               height: 16,
               borderRadius: 8,
@@ -861,23 +915,9 @@ export function CodeWindow(props: CodeWindowProps): JSX.Element {
             }}
           />
         ))}
-        <Text
-          style={{
-            position: "absolute",
-            left: 0,
-            top: -TITLE_RAISE_EM * TITLE_FONT_SIZE,
-            width: "100%",
-            height: bar,
-            lineHeight: bar,
-            textAlign: "center",
-            fontSize: TITLE_FONT_SIZE,
-            color: palette.chromeText,
-          }}
-        >
-          {title}
-        </Text>
+        <Text style={{ fontSize: TITLE_FONT_SIZE, color: palette().chromeText }}>{title()}</Text>
       </View>
-      {props.children}
+      <View style={{ flexGrow: 1, flexShrink: 1, overflow: "hidden" }}>{props.children}</View>
     </View>
   );
 }
