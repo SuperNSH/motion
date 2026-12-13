@@ -144,3 +144,23 @@ fn morph_parallax_follows_its_props_after_mount() {
 fn morph_countflip_follows_its_props_after_mount() {
     follows("countflip", 2);
 }
+
+#[test]
+fn effects_clip_follows_its_props_after_mount() {
+    follows("clip", 2);
+}
+
+#[test]
+fn effects_rays_follows_its_props_after_mount() {
+    follows("rays", 2);
+}
+
+#[test]
+fn effects_sparks_follows_its_props_after_mount() {
+    follows("sparks", 2);
+}
+
+#[test]
+fn effects_snow_follows_its_props_after_mount() {
+    follows("snow", 2);
+}

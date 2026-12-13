@@ -4,11 +4,13 @@ import {
   AnimatedText,
   Arrow,
   Circle,
+  ClipTo,
   Composition,
   Counter,
   CountFlip,
   GradientText,
   HighlightText,
+  LightRays,
   Line,
   Marker,
   Morph,
@@ -18,6 +20,8 @@ import {
   RollingText,
   RoughUnderline,
   Scramble,
+  Snow,
+  Sparks,
   Typewriter,
   UnderlineText,
   useCurrentFrame,
@@ -79,6 +83,10 @@ function Case(props: Props) {
   if (props.kind === "zoom") return <ZoomTo rect={pick({ x: 0, y: 0, width: 160, height: 90 }, { x: 160, y: 90, width: 160, height: 90 })} durationInFrames={3}><Quadrants /></ZoomTo>;
   if (props.kind === "parallax") return <Parallax layers={[{ depth: 1, children: <Quadrants /> }]} pan={pick({ x: 0, y: 0 }, { x: 80, y: 40 })} durationInFrames={1} />;
   if (props.kind === "countflip") return <CountFlip from={0} to={pick(10, 42)} durationInFrames={1} cardColor={pick(BLUE, "#444444")} fontSize={60} />;
+  if (props.kind === "clip") return <ClipTo path={pick("M 0 0 L 100 0 L 0 100 Z", "M 100 0 L 100 100 L 0 100 Z")} box={pick<[number, number]>([100, 100], [200, 100])}><View style={{ width: "100%", height: "100%", backgroundColor: RED }} /></ClipTo>;
+  if (props.kind === "rays") return <LightRays origin={pick<[number, number]>([0.5, -0.15], [0.1, 0.9])} />;
+  if (props.kind === "sparks") return <Sparks origin={pick<[number, number]>([0.5, 0.7], [0.2, 0.3])} colors={pick([RED], [GREEN])} speed={pick(1, 2)} />;
+  if (props.kind === "snow") return <Snow wind={pick(0, 0.5)} color={pick(WHITE, RED)} speed={pick(1, 3)} />;
   throw new Error(`no case ${props.kind}`);
 }
 

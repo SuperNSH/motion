@@ -99,7 +99,7 @@ const frame = useCurrentFrame();
 ```
 
 The shape stays as it was at mount: the number, order and builders of an `Effects` chain (a builder's values may change, not
-which builder it is), and a `ClipTo`'s mode and `path`. A chain with a different number of steps throws
+which builder it is), and a `ClipTo`'s mode. A `ClipTo` `path` and `box` may change from frame to frame. A chain with a different number of steps throws
 `<Effects>: the chain changed from N to M steps`. A value out of range throws in the frame that reads it.
 
 ## Reveal kinds
