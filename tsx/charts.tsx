@@ -1460,10 +1460,10 @@ export function ScatterChart(props: ScatterChartProps) {
       : autoTicks(ys, false, 5);
     const showLegend = props.legend ?? series.length >= 2;
     const chrome = chromeOf(props, showLegend ? series.map((item) => ({ name: item.name, color: item.color })) : []);
-    return { ink, series, xs, ys, yTicks, showLegend, chrome };
+    return { ink, series, xs, yTicks, chrome };
   });
   return chartCanvas(width, height, (cx, box) => {
-    const { ink, series, xs, ys, yTicks, showLegend, chrome } = layout();
+    const { ink, series, xs, yTicks, chrome } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const tickRoom = widestOf(cx, yTicks.values.map((value) => tickText(value, yTicks, props.valueFormat)), TICK_SIZE);
     const rect: Rect = {
@@ -1956,10 +1956,10 @@ export function RadarChart(props: RadarChartProps) {
     const showLegend = props.legend ?? series.length >= 2;
     const chrome = chromeOf(props, showLegend ? series.map((item) => ({ name: item.name, color: item.color })) : []);
     const top = ticks.max;
-    return { ink, axes, series, values, lowest, peak, ticks, showLegend, chrome, top };
+    return { ink, axes, series, values, ticks, chrome, top };
   });
   return chartCanvas(width, height, (cx, box) => {
-    const { ink, axes, series, values, lowest, peak, ticks, showLegend, chrome, top } = layout();
+    const { ink, axes, series, values, ticks, chrome, top } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const centerX = box.width / 2;
     const centerY = (header[0] + header[1]) / 2;
@@ -2068,10 +2068,10 @@ export function Heatmap(props: HeatmapProps) {
     };
     const showCells = props.cellLabels ?? rows.length * columns.length <= 60;
     const chrome = chromeOf(props, []);
-    return { ink, rows, columns, values, mode, finite, center, colorOfCell, showCells, chrome, low, high };
+    return { ink, rows, columns, values, center, colorOfCell, showCells, chrome, low, high };
   });
   return chartCanvas(width, height, (cx, box) => {
-    const { ink, rows, columns, values, mode, finite, center, colorOfCell, showCells, chrome, low, high } = layout();
+    const { ink, rows, columns, values, center, colorOfCell, showCells, chrome, low, high } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const rowRoom = Math.min(260, widestOf(cx, rows, LABEL_SIZE) + 4);
     const rect: Rect = {
@@ -2695,10 +2695,10 @@ export function FunctionPlot(props: FunctionPlotProps) {
     const draw = props.draw ?? true;
     const color = hexOf(name, "color", props.color ?? ink.categorical[0]);
     const grid = props.grid ?? true;
-    return { ink, x, samples, sample, yRange, plane, rect, toPixel, jump, runs, chrome, draw, color, grid };
+    return { ink, x, samples, plane, rect, runs, chrome, draw, color, grid };
   });
   return chartCanvas(width, height, (cx, box) => {
-    const { ink, x, samples, sample, yRange, plane, rect, toPixel, jump, runs, chrome, draw, color, grid } = layout();
+    const { ink, x, samples, plane, rect, runs, chrome, draw, color, grid } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     paintPlane(cx, ink, plane, amount, grid);
@@ -2750,10 +2750,10 @@ export function ParametricPlot(props: ParametricPlotProps) {
     const chrome = chromeOf(props, []);
     const color = hexOf(name, "color", props.color ?? ink.categorical[0]);
     const showGrid = props.grid ?? true;
-    return { ink, range, samples, sample, probe, xRange, yRange, plane, rect, toPixel, jump, runs, chrome, color, showGrid };
+    return { ink, plane, rect, runs, chrome, color, showGrid };
   });
   return chartCanvas(width, height, (cx, box) => {
-    const { ink, range, samples, sample, probe, xRange, yRange, plane, rect, toPixel, jump, runs, chrome, color, showGrid } = layout();
+    const { ink, plane, rect, runs, chrome, color, showGrid } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     paintPlane(cx, ink, plane, amount, showGrid);
@@ -2811,10 +2811,10 @@ export function VectorField(props: VectorFieldProps) {
     const peak = Math.max(1e-12, ...samples.map((sample) => sample.magnitude));
     const longest = Math.min(cellWidth, cellHeight) * 0.9;
     const chrome = chromeOf(props, []);
-    return { ink, x, y, plane, columns, rows, cellWidth, cellHeight, samples, peak, longest, chrome };
+    return { ink, plane, samples, peak, longest, chrome };
   });
   return chartCanvas(width, height, (cx, box) => {
-    const { ink, x, y, plane, columns, rows, cellWidth, cellHeight, samples, peak, longest, chrome } = layout();
+    const { ink, plane, samples, peak, longest, chrome } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     paintPlane(cx, ink, plane, amount, false);
@@ -3161,10 +3161,10 @@ export function FlowDiagram(props: FlowDiagramProps) {
       return { start, end, c1, c2, curve, length: totalSpan(curve, lengthSpan) };
     });
     const chrome = chromeOf(props, []);
-    return { ink, direction, index, edges, count, state, back, visit, forward, layer, layers, columns, position, frame, top, bottom, horizontal, mainLength, crossLength, chromeHeight, along, across, widest, centers, routes, chrome };
+    return { ink, edges, layer, layers, bottom, horizontal, mainLength, centers, routes, chrome };
   });
   return chartCanvas(width, height, (cx, box) => {
-    const { ink, direction, index, edges, count, state, back, visit, forward, layer, layers, columns, position, frame, top, bottom, horizontal, mainLength, crossLength, chromeHeight, along, across, widest, centers, routes, chrome } = layout();
+    const { ink, edges, layer, layers, bottom, horizontal, mainLength, centers, routes, chrome } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     const labelRoom = Math.max(60, layers > 1 ? mainLength / (layers - 1) - (horizontal ? nodeWidth : nodeHeight) - 16 : 220);

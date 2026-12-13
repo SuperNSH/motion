@@ -11,6 +11,8 @@ import {
   type TransitionItem,
   type TransitionType,
   type TransitionDirection,
+  contrastRatio,
+  readableInk,
   stylePresets,
   ThemeProvider,
   type StyleId,
@@ -21,11 +23,6 @@ const HEIGHT = 1080;
 const FPS = 30;
 const SCENE_FRAMES = 42;
 const TRANSITION_FRAMES = 12;
-const BLACK = "#070707";
-const MAGENTA = "#ff2bd6";
-const YELLOW = "#ffe600";
-const CYAN = "#00e5ff";
-const ORANGE = "#ff7a00";
 
 type BackdropKind = "none" | "plasma" | "confetti";
 
@@ -38,28 +35,35 @@ type Scene = {
   direction?: TransitionDirection;
 };
 
+const STYLE: StyleId = "neobrutal-zine";
+const S = stylePresets[STYLE];
+const [DARK, LIGHT] = [S.palette.ink, S.palette.ground].sort((a, b) => contrastRatio(a, "#000000") - contrastRatio(b, "#000000"));
+const ACCENT = S.palette.accent;
+const [TONE_A, TONE_B, TONE_C] = S.palette.series.slice(1, 4);
+
+function inkOn(background: string, wanted: string): string {
+  return contrastRatio(wanted, background) >= 4.5 ? wanted : readableInk(background, STYLE);
+}
+
 const SCENES: Scene[] = [
-  { word: "MOTION", background: BLACK, ink: MAGENTA, backdrop: "plasma", transition: "slide", direction: "left" },
-  { word: "SLIDE", background: YELLOW, ink: BLACK, backdrop: "none", transition: "wipe", direction: "right" },
-  { word: "WIPE", background: CYAN, ink: BLACK, backdrop: "none", transition: "iris" },
-  { word: "IRIS", background: ORANGE, ink: BLACK, backdrop: "confetti", transition: "blinds", direction: "left" },
-  { word: "BLINDS", background: BLACK, ink: CYAN, backdrop: "none", transition: "glitch" },
-  { word: "GLITCH", background: MAGENTA, ink: BLACK, backdrop: "none", transition: "dissolve" },
-  { word: "DISSOLVE", background: YELLOW, ink: MAGENTA, backdrop: "none", transition: "ripple" },
-  { word: "RIPPLE", background: BLACK, ink: YELLOW, backdrop: "confetti", transition: "swirl" },
-  { word: "SWIRL", background: CYAN, ink: MAGENTA, backdrop: "none", transition: "burn" },
-  { word: "BURN", background: ORANGE, ink: BLACK, backdrop: "plasma", transition: "pixelate" },
-  { word: "PIXELATE", background: BLACK, ink: ORANGE, backdrop: "none", transition: "cube", direction: "right" },
-  { word: "CUBE", background: MAGENTA, ink: YELLOW, backdrop: "none", transition: "flip", direction: "left" },
-  { word: "FLIP", background: YELLOW, ink: BLACK, backdrop: "confetti", transition: "clock-wipe", direction: "top" },
-  { word: "CLOCK", background: CYAN, ink: BLACK, backdrop: "none", transition: "barn-door", direction: "left" },
-  { word: "MAKE IT MOVE", background: BLACK, ink: YELLOW, backdrop: "none", transition: "circle-reveal", direction: "bottom-right" },
+  { word: "MOTION", background: DARK, ink: inkOn(DARK, ACCENT), backdrop: "plasma", transition: "slide", direction: "left" },
+  { word: "SLIDE", background: TONE_A, ink: inkOn(TONE_A, DARK), backdrop: "none", transition: "wipe", direction: "right" },
+  { word: "WIPE", background: TONE_B, ink: inkOn(TONE_B, DARK), backdrop: "none", transition: "iris" },
+  { word: "IRIS", background: TONE_C, ink: inkOn(TONE_C, DARK), backdrop: "confetti", transition: "blinds", direction: "left" },
+  { word: "BLINDS", background: DARK, ink: inkOn(DARK, TONE_B), backdrop: "none", transition: "glitch" },
+  { word: "GLITCH", background: ACCENT, ink: inkOn(ACCENT, DARK), backdrop: "none", transition: "dissolve" },
+  { word: "DISSOLVE", background: TONE_A, ink: inkOn(TONE_A, ACCENT), backdrop: "none", transition: "ripple" },
+  { word: "RIPPLE", background: DARK, ink: inkOn(DARK, TONE_A), backdrop: "confetti", transition: "swirl" },
+  { word: "SWIRL", background: TONE_B, ink: inkOn(TONE_B, ACCENT), backdrop: "none", transition: "burn" },
+  { word: "BURN", background: TONE_C, ink: inkOn(TONE_C, DARK), backdrop: "plasma", transition: "pixelate" },
+  { word: "PIXELATE", background: DARK, ink: inkOn(DARK, TONE_C), backdrop: "none", transition: "cube", direction: "right" },
+  { word: "CUBE", background: ACCENT, ink: inkOn(ACCENT, TONE_A), backdrop: "none", transition: "flip", direction: "left" },
+  { word: "FLIP", background: TONE_A, ink: inkOn(TONE_A, DARK), backdrop: "confetti", transition: "clock-wipe", direction: "top" },
+  { word: "CLOCK", background: TONE_B, ink: inkOn(TONE_B, DARK), backdrop: "none", transition: "barn-door", direction: "left" },
+  { word: "MAKE IT MOVE", background: DARK, ink: inkOn(DARK, TONE_A), backdrop: "none", transition: "circle-reveal", direction: "bottom-right" },
 ];
 
 const DURATION = 462;
-
-const STYLE: StyleId = "neobrutal-zine";
-const S = stylePresets[STYLE];
 
 const showreelSchema = Schema.object({
   signature: Schema.string({ maxLength: 40, default: "nsh-motion" }),
@@ -69,7 +73,7 @@ type Props = ReturnType<typeof showreelSchema.parse>;
 
 function SceneBackdrop(props: { kind: BackdropKind; ink: string; background: string }) {
   if (props.kind === "plasma") return <Plasma colors={[props.ink, props.background]} speed={0.6} />;
-  if (props.kind === "confetti") return <Confetti colors={[props.ink, "#ffffff"]} count={70} />;
+  if (props.kind === "confetti") return <Confetti colors={[props.ink, LIGHT]} count={70} />;
   return null;
 }
 
@@ -82,7 +86,7 @@ function SceneView(props: { scene: Scene; index: number; signature: string }) {
     <AbsoluteFill style={{ backgroundColor: scene.background, justifyContent: "center", alignItems: "center", gap: 40 }}>
       <SceneBackdrop kind={scene.backdrop} ink={scene.ink} background={scene.background} />
       <Animate in="pop" inFrames={12}>
-        <Text style={{ color: scene.ink, fontSize: size, fontWeight: 900, letterSpacing: -6 }}>{scene.word}</Text>
+        <Text style={{ color: scene.ink, fontFamily: S.typography.displayFamily, fontSize: size, fontWeight: S.typography.displayWeight, letterSpacing: -6 }}>{scene.word}</Text>
       </Animate>
       {last ? <Text style={{ color: scene.ink, fontSize: 48, fontWeight: 800, letterSpacing: 4, width: width * 0.86, textAlign: "center" }}>{props.signature}</Text> : null}
     </AbsoluteFill>
@@ -98,7 +102,7 @@ function Video(props: Props) {
         ? undefined
         : { type: scene.transition, direction: scene.direction, durationInFrames: TRANSITION_FRAMES },
   }));
-  return <AbsoluteFill style={{ backgroundColor: BLACK }}>{transitionSeries(items)}</AbsoluteFill>;
+  return <AbsoluteFill style={{ backgroundColor: DARK }}>{transitionSeries(items)}</AbsoluteFill>;
 }
 
 function Styled(props: Props) {
