@@ -284,8 +284,10 @@ export function Captions(props: CaptionsProps) {
     paddingBottom: placement === "bottom" ? verticalMargin : 0,
     ...props.style,
   };
-  // why: these props shape the word tree, so a change rebuilds the page instead of restyling it.
-  const shape = computed(() => [props.mode, props.preset, props.stylePreset, props.words], { equals: sameItems });
+  const shape = computed(
+    () => [props.mode, props.preset, props.stylePreset, props.words, props.maxLines, props.maxWords, props.maxGapMs],
+    { equals: sameItems },
+  );
   const page = (): JSX.Element => {
     shape();
     return <CaptionsPage captions={props} sideMargin={sideMargin} />;
@@ -331,7 +333,7 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
     ...(style === null && preset.letterSpacing > 0 ? { letterSpacing: points(preset.letterSpacing) } : {}),
     ...(style !== null && style.tracking !== 0 ? { letterSpacing: Math.round(style.tracking * fontSize * 100) / 100 } : {}),
   };
-  const resting: ViewStyle = {
+  const resting = (): ViewStyle => ({
     color: mode === "karaoke" ? preset.upcomingColor : preset.color,
     fontSize,
     fontWeight: preset.fontWeight as ViewStyle["fontWeight"],
@@ -340,22 +342,22 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
     textShadow: preset.shadow,
     ...caseStyle,
     ...props.wordStyle,
-  };
-  const activeWord: ViewStyle = {
-    ...resting,
+  });
+  const activeWord = (): ViewStyle => ({
+    ...resting(),
     color: boxed ? preset.accentText : preset.activeColor,
     ...(boxed ? { textShadow: "none" } : {}),
     ...(style !== null && !boxed && style.activeUnderlineColor !== ""
       ? { textDecorationLine: "underline" as const, textDecorationColor: style.activeUnderlineColor }
       : {}),
     ...props.activeStyle,
-  };
-  const spokenWord: ViewStyle = { ...resting, ...props.spokenStyle };
-  const upcomingWord: ViewStyle = {
-    ...resting,
+  });
+  const spokenWord = (): ViewStyle => ({ ...resting(), ...props.spokenStyle });
+  const upcomingWord = (): ViewStyle => ({
+    ...resting(),
     ...(style !== null && mode !== "karaoke" ? { color: style.upcomingColor } : {}),
     ...props.upcomingStyle,
-  };
+  });
   const radius = points(style === null ? 16 : Math.min(style.cardRadius, 60));
   const cardEdge: ViewStyle =
     style === null
@@ -433,17 +435,17 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
     }
     const textStyle = (): ViewStyle => {
       const current = frame();
-      const emphasis = (boxed ? current.accent >= 0.5 : current.active) ? activeWord : current.spoken ? spokenWord : upcomingWord;
+      const emphasis = (boxed ? current.accent >= 0.5 : current.active) ? activeWord() : current.spoken ? spokenWord() : upcomingWord();
       return { ...emphasis, ...modeStyle(current) };
     };
     if (mode === "karaoke") {
       const direction = startsRightToLeft(slot.page.words) ? "270deg" : "90deg";
-      const baseStyle = (): ViewStyle => ({ ...resting, ...(frame().upcoming ? props.upcomingStyle : {}) });
+      const baseStyle = (): ViewStyle => ({ ...resting(), ...(frame().upcoming ? props.upcomingStyle : {}) });
       const fill = (): ViewStyle => {
         const current = frame();
         const percent = current.progress * 100;
         return {
-          ...resting,
+          ...resting(),
           color: preset.activeColor,
           ...props.activeStyle,
           ...(current.spoken ? props.spokenStyle : {}),
