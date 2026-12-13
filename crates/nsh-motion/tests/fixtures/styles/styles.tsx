@@ -81,6 +81,11 @@ for (const id of STYLE_IDS) {
   check(id + " active caption text reads in its box", contrast(caption.activeInk, caption.activeBg) >= 4.5);
   check(id + " spoken caption text reads on the card", contrast(caption.spokenColor, caption.cardBg) >= 4.5);
   check(id + " accent ink reads on the accent", contrast(palette.accentInk, palette.accent) >= 4.5);
+  for (const text of ["ink", "inkMuted"] as const) {
+    for (const back of ["ground", "surface"] as const) {
+      check(id + " " + text + " reads on " + back, contrastRatio(palette[text], palette[back]) >= 4.5);
+    }
+  }
 }
 check("contrast of black on white is 21", Math.abs(contrastRatio("#000000", "#ffffff") - 21) < 1e-9);
 check("contrast is symmetric", contrastRatio("#ff5fa2", "#2d1b4e") === contrastRatio("#2d1b4e", "#ff5fa2"));
