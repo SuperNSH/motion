@@ -23,7 +23,7 @@ Types: `Transition`, `TransitionItem`, `TransitionType`, `TransitionDirection`, 
 
 ## Transition types
 
-A transition belongs to the item it brings in: `transition: { type, durationInFrames | timing, direction?, color?, seed?, overlay? }`. The entering item moves, reveals or fades in; the leaving item does the opposite. The first item has no transition, and two transitions on one item may not overlap.
+A transition belongs to the item it brings in: `transition: { type, durationInFrames | timing, direction?, color?, seed?, feather?, overlay? }`. The entering item moves, reveals or fades in; the leaving item does the opposite. The first item has no transition, and two transitions on one item may not overlap.
 
 | `type` | Entering item | Leaving item |
 |---|---|---|
@@ -42,15 +42,15 @@ A transition belongs to the item it brings in: `transition: { type, durationInFr
 | `cube` | a cube face turns in | the cube face turns away |
 | `none` | appears at once | disappears at once |
 | `dip-to-color` | fades in from `color` (default `#000000`) | fades out to `color` |
-| `glitch` | six bands jump sideways over a few frames, each wrapping round the frame; `seed` picks the pattern | the same |
-| `dissolve` | a grain-by-grain mix of the scene behind and its own (a shader) | the scene behind shows through |
-| `ripple` | rings travel out from the centre while the two scenes mix (a shader) | the same |
-| `swirl` | the scene behind turns in, the entering one turns out while they mix (a shader) | the same |
-| `burn` | an ember front burns from the top, showing the entering scene behind it (a shader) | the same |
-| `pixelate` | blocks grow over the outgoing scene, then the entering one resolves from blocks (a shader) | the same |
+| `glitch` | twelve bands jump sideways with their red and blue pulled apart, wrapping round the frame, and switch to the entering scene band by band (a shader); `seed` picks the pattern | the same, and each band goes once it has switched |
+| `dissolve` | a grain-by-grain mix of the scene behind and its own (a shader) | each grain goes once the entering scene covers it |
+| `ripple` | rings travel out from the centre while the two scenes mix (a shader) | ripples with it, and goes at the end |
+| `swirl` | the entering scene turns out of a swirl over the scene behind (a shader) | turns into the swirl, and goes at the end |
+| `burn` | an ember front burns from the top, showing the entering scene behind it (a shader) | burns away behind the front |
+| `pixelate` | resolves from blocks after the midpoint (a shader) | breaks into blocks and goes at the midpoint |
 | a function `(progress, entering) => ViewStyle` | its style | its style |
 
-`direction` takes eight values, `left` by default: the edge the entering item comes from. `flip`, `cube`, `blinds` and `barn-door` take only `left`, `right`, `top` or `bottom`. `iris`, `blur`, `none`, `dip-to-color`, `glitch` and the shader types take no direction, and a direction on them throws. `color` is valid only on `dip-to-color`, and it takes `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(r, g, b)` or `rgba(r, g, b, a)`. `seed` is valid only on `glitch`, and it is an integer. `overlay` is a component drawn over the cut while its transition runs.
+`direction` takes eight values, `left` by default: the edge the entering item comes from. `flip`, `cube`, `blinds` and `barn-door` take only `left`, `right`, `top` or `bottom`. `iris`, `blur`, `none`, `dip-to-color`, `glitch` and the shader types take no direction, and a direction on them throws. `color` is valid only on `dip-to-color`, and it takes `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(r, g, b)` or `rgba(r, g, b, a)`. `seed` is valid only on `glitch`, and it is an integer. `feather` (0 by default, up to 1) softens the edge of `wipe` (left, right, top or bottom only), `clock-wipe`, `blinds` and `barn-door`: it is the width of the soft edge as a fraction of the wipe's travel, a full turn, a slat or half the frame; on any other type it throws. `overlay` is a component drawn over the cut while its transition runs.
 
 ## Snippets
 
@@ -150,12 +150,11 @@ mount(() => (
 
 ## Limits
 
-- The shader types draw the entering item through a full-frame `ShaderEffect` for its whole window, so an item with a shader entrance costs one full-frame shader pass per frame. Glitch is six horizontal bands with seeded offsets, not a per-pixel effect.
+- The shader types (`glitch` among them) draw each of the two items through a full-frame `ShaderEffect` only while the transition runs: two passes per frame then, none before or after. The item's subtree mounts again when the transition starts and when it ends.
 - `blur` and `blur-slide` scale the layer up while it is blurred, by the blur's reach (three sigma), so its faded edge falls outside the frame: up to about 12% at the peak of the blur. The scale returns to 1 as the blur clears.
 - `glitch` moves bands of the scene, so a scene with no edges or colour changes shows no glitch.
 - `flip` and `cube` are perspective approximations of a flat frame: `flip` turns the leaving scene to edge-on at the middle and then the entering one out of it, and `cube` scales its face by depth; no face is rendered from its back.
 - `barn-door` reveals the new scene through a growing opening; the two panels stay in place.
-- A window next to a `glitch` transition mounts its scene six times, so a long scene there costs six times the paint.
 - `Trail` and `MotionBlurTrail` mount the content once per copy, so their cost grows with `layers` and `samples`.
 - A `CameraLayer`'s children are placed in the frame; an opaque background on one layer hides the layers behind it. Only children inside a `CameraLayer` move with the camera.
 - `KenBurns` and camera moves reveal the frame's edges unless the content is larger than the frame.
