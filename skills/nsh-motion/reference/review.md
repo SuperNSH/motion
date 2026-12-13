@@ -39,12 +39,12 @@ These commands check and compare what a composition renders, without opening a b
 |---|---|---|
 | `MOTION_E001` | error | Text is still clipped by a frame edge on the last frame of the composition. |
 | `MOTION_E002` | error | Audio with an explicit end (`trimEnd` or a Sequence's end) runs past the end of the video. |
-| `MOTION_E003` | error | Two different texts at 50% opacity or more overlap by at least a fifth of the smaller box for 0.25 s or longer. |
+| `MOTION_E003` | error | Two different texts at 50% opacity or more overlap by at least a fifth of the smaller box for 0.25 s or longer, seen on at least two checked frames. |
 | `MOTION_E004` | error | A translate, transform, clip, box, shadow, image, text box or opacity in the display list is NaN or infinite. |
 | `MOTION_E005` | error | An audio source cannot be found or read, or has no audio stream. |
 | `MOTION_W001` | warning | Nothing is drawn but the background for at least 1 s. |
 | `MOTION_W002` | warning | The picture does not change for at least 2 s. |
-| `MOTION_W003` | warning | A pop or a glitch. The frame is cut into an 8x8 grid: a pop is one or more cells that change at least 2% and over 6x both their neighbouring frames and their local median, while under 75% of the cells change. A glitch is a frame that differs from its two neighbours when they match each other. The finding gives `--crop x,y,w,h` around the cells. A change across 75% of the cells is a hard cut and is not reported. |
+| `MOTION_W003` | warning | A pop or a glitch. The frame is cut into an 8x8 grid (one cell per pixel on a side under 8 pixels): a pop is one or more cells that change at least 2% and over 6x both their neighbouring frames and their local median, while under 75% of the cells change. A glitch is a frame that differs from its two neighbours when they match each other. The finding gives `--crop x,y,w,h` around the cells. A change across 75% of the cells is a hard cut and is not reported. |
 | `MOTION_W004` | warning | The first frame is black: under 1% of its pixels are lit. |
 | `MOTION_W005` | warning | Text is under 2% of the frame height, measured as its font size times the transform's vertical scale. |
 | `MOTION_W006` | warning | Opaque text is under 3:1 against the colour that covers most of its box. |
@@ -53,10 +53,10 @@ These commands check and compare what a composition renders, without opening a b
 | `MOTION_W009` | warning | Text is clipped by a frame edge on some frames, but not on the last frame; an entrance or a slide. |
 | `MOTION_W010` | warning | Audio without an explicit end runs past the end of the video; the render cuts it. |
 | `MOTION_W011` | warning | Two texts overlap as in `MOTION_E003`, for under 0.25 s. |
-| `MOTION_W012` | warning | Text is on screen too briefly to read: under 0.4 s for one or two words, under 0.75 x (0.5 + 0.3 x words) s for more. Text whose next frame is a longer version of it (typing) or the same text with other digits (a counter) is skipped. |
+| `MOTION_W012` | warning | Not checked on a one-frame composition. Text is on screen too briefly to read: under 0.4 s for one or two words, under 0.75 x (0.5 + 0.3 x words) s for more. Text whose next frame is a longer version of it (typing) or the same text with other digits (a counter) is skipped. |
 | `MOTION_W013` | warning | With `--safe-area`: text reaches into the outer 5% of a side. |
 | `MOTION_W014` | warning | With `--caption-zone`: text reaches into the bottom 20% (or the given percent). |
-| `MOTION_W015` | warning | An audio clip's source span peaks below -80 dBFS. |
+| `MOTION_W015` | warning | An audio clip's source span peaks below -80 dBFS, or its volume is 0 throughout. |
 
 Each finding names its frames and, for text, the first line of the text. Consecutive checked frames with the same finding are one entry. A video's own audio is checked only when its file has an audio stream. `MOTION_W006` adds `suggestedColor`: the nearest colour of the same hue and saturation, lighter or darker as the text already is, that reaches 3:1. A finding with a place has `crop` (`x,y,w,h` in composition pixels), and `--snapshots DIR` writes `finding-NN-CODE.png` for each finding with a frame: the place padded by 24 pixels, or the whole frame, rendered at scale 1.
 
@@ -86,12 +86,12 @@ Module `nsh_motion::review`.
 
 ## Limits
 
-- Text is read from the display list. Text inside shaders, images or paths is not checked. Safe-area and caption-zone checks look at text only, not images.
+- Text is read from the display list. Text inside shaders, images or paths is not checked. Safe-area and caption-zone checks look at text only, not images. A text's opacity includes the opacity of the layers around it, and text wholly outside the frame is not visible: neither is checked for overlap, reading time, contrast or the safe area, nor boxed by `still --ids`.
 - Clipping and contrast are not checked for text under a clip path or a transform that is not affine.
 - A cut that the next frame's motion continues is not a pop: the frame after it has changed too. A scene change that swaps only text, with nothing else moving, is reported as a pop in the text's cells.
 - Contrast is reported only for opaque, fully coloured text whose box is at least 60% one colour. Other text is skipped.
 - Blank means fewer than one pixel in 10,000 differs by more than 2 levels from the most common colour. A smooth gradient background counts as content.
-- `check` paints every checked frame once, so its time grows with the duration; `--frames` and `--every` cut it. With `--every`, pops and glitches compare samples, not neighbouring frames. `--snapshots` renders the composition a second time, at scale 1, up to the last finding. `strip` steps the frames it does not sample without painting them. `strip` refuses a sheet above 50 megapixels.
+- `check` paints every checked frame once, so its time grows with the duration; `--frames` and `--every` cut it. With `--every`, the last frame of the range is always checked, and pops and glitches compare samples, not neighbouring frames; a pop then names the two frames it falls between. `--snapshots` renders the composition a second time, at scale 1, up to the last finding. `strip` steps the frames it does not sample without painting them. `strip` refuses a sheet above 50 megapixels.
 - `diff` compares decoded frames of equal size. A video cannot be compared with PNG images.
 - `bench` times this machine's run. The numbers are not comparable across machines.
 
