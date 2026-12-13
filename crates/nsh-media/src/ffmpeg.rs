@@ -4,7 +4,7 @@ use std::os::unix::process::CommandExt;
 use std::os::windows::process::CommandExt;
 use std::{
     collections::{HashMap, HashSet},
-    f64::consts::{FRAC_PI_4, SQRT_2},
+    f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2},
     ffi::{OsStr, OsString},
     fmt,
     io::{Read, Write},
@@ -19,6 +19,7 @@ use tempfile::TempPath;
 
 use crate::{
     Backend, Fps, Frame, FrameLayout, FrameSize, MediaError,
+    probe::{StreamShape, audio_stream},
     util::{env_binary, stderr_tail},
 };
 
@@ -884,7 +885,7 @@ impl EncoderConfig {
             return Ok(None);
         }
         let normalize = self.normalize_filter(measured)?;
-        Ok(Some(audio_graph(&self.audio, 1, normalize.as_deref())))
+        Ok(Some(audio_graph(&self.audio, &stream_shapes(&self.audio), 1, normalize.as_deref())))
     }
 
     fn effective_hardware(&self) -> Result<Hardware, MediaError> {
@@ -1415,7 +1416,7 @@ fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout) -> Strin
     chain
 }
 
-fn audio_graph(audio: &[AudioInput], first_input: usize, normalize: Option<&str>) -> String {
+fn audio_graph(audio: &[AudioInput], shapes: &[StreamShape], first_input: usize, normalize: Option<&str>) -> String {
     let (files, file_of_clip) = audio_files(audio);
     let mut uses = vec![0usize; files.len()];
     for &file in &file_of_clip {
@@ -1450,7 +1451,8 @@ fn audio_graph(audio: &[AudioInput], first_input: usize, normalize: Option<&str>
         }
         chain.push_str(",aformat=sample_rates=48000:channel_layouts=stereo");
         if input.pan != 0.0 {
-            let [left, right] = pan_gains(input.pan);
+            let mono = shapes.get(index).copied().unwrap_or_default().is_mono();
+            let [left, right] = pan_gains(input.pan, mono);
             chain.push_str(&format!(",pan=stereo|c0={}*c0|c1={}*c1", seconds(left), seconds(right)));
         }
         if let Some(cutoff) = input.highpass_hz {
@@ -1540,12 +1542,29 @@ fn tempo_factors(mut factor: f64) -> Vec<f64> {
     factors
 }
 
-pub(crate) fn pan_gains(pan: f64) -> [f64; 2] {
+pub(crate) fn pan_gains(pan: f64, mono: bool) -> [f64; 2] {
     if pan == 0.0 {
         return [1.0, 1.0];
     }
-    let angle = (pan + 1.0) * FRAC_PI_4;
-    [SQRT_2 * angle.cos(), SQRT_2 * angle.sin()]
+    if mono {
+        let angle = (pan + 1.0) * FRAC_PI_4;
+        return [SQRT_2 * angle.cos(), SQRT_2 * angle.sin()];
+    }
+    let far = if pan.abs() >= 1.0 { 0.0 } else { (pan.abs() * FRAC_PI_2).cos() };
+    if pan < 0.0 { [1.0, far] } else { [far, 1.0] }
+}
+
+fn stream_shapes(audio: &[AudioInput]) -> Vec<StreamShape> {
+    let mut known: HashMap<&Path, StreamShape> = HashMap::new();
+    audio
+        .iter()
+        .map(|clip| {
+            if clip.pan == 0.0 {
+                return StreamShape::default();
+            }
+            *known.entry(clip.path.as_path()).or_insert_with(|| audio_stream(&clip.path, 0))
+        })
+        .collect()
 }
 
 fn validate_audio_processing(index: usize, audio: &AudioInput) -> Result<(), MediaError> {
@@ -1649,7 +1668,7 @@ fn run_loudness_measure(
     filter: &str,
 ) -> Result<Option<LoudnessMeasure>, MediaError> {
     let binary = ffmpeg_binary();
-    let graph = AudioFilter::new(audio_graph(audio, 0, Some(filter)))?;
+    let graph = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), 0, Some(filter)))?;
     let mut args: Vec<OsString> = Vec::new();
     for name in ["-hide_banner", "-nostats", "-v", "info", "-y"] {
         flag(&mut args, name);
@@ -1764,7 +1783,7 @@ pub fn encode_audio(
         ensure_encoder("libmp3lame", "an .mp3 output")?;
     }
     let binary = ffmpeg_binary();
-    let filter = AudioFilter::new(audio_graph(audio, 0, None))?;
+    let filter = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), 0, None))?;
     let args = audio_only_arguments(output, audio, duration_s, container, bitrate, &filter);
     let mut command = Command::new(&binary);
     command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -2125,19 +2144,56 @@ mod tests {
     }
 
     #[test]
-    fn pan_gains_are_unity_at_centre_and_keep_their_power() {
-        assert_eq!(pan_gains(0.0), [1.0, 1.0]);
+    fn mono_pan_gains_are_unity_at_centre_and_keep_their_power() {
+        assert_eq!(pan_gains(0.0, true), [1.0, 1.0]);
         for pan in [-1.0, -0.3, 0.4, 1.0] {
-            let [left, right] = pan_gains(pan);
+            let [left, right] = pan_gains(pan, true);
             assert!((left * left + right * right - 2.0).abs() < 1e-9, "{pan}");
         }
-        let [left, right] = pan_gains(-1.0);
+        let [left, right] = pan_gains(-1.0, true);
         assert!((left - SQRT_2).abs() < 1e-9 && right.abs() < 1e-9);
+    }
+
+    fn stereo_wav(path: &Path) {
+        let mut bytes = Vec::new();
+        let frames = 4_800u32;
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + frames * 4).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        for value in [16u32] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in [1u16, 2] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        bytes.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        for value in [4u16, 16] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&(frames * 4).to_le_bytes());
+        bytes.resize(bytes.len() + frames as usize * 4, 0);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_panned_stereo_file_is_balanced_and_never_lifted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stereo.wav");
+        stereo_wav(&path);
+        let mut clip = AudioInput::new(&path);
+        clip.pan = -1.0;
+        let mut config = config(Codec::H264, "out.mp4");
+        config.audio = vec![clip];
+        let args = args(&config);
+        let graph = value_of(&args, "-filter_complex");
+        assert!(graph.contains(",pan=stereo|c0=1.000000*c0|c1=0.000000*c1"), "{graph}");
     }
 
     #[test]
     fn speed_pan_and_filters_are_written_only_when_set() {
-        let plain = audio_graph(&[AudioInput::new("/tmp/a.wav")], 1, None);
+        let plain = audio_graph(&[AudioInput::new("/tmp/a.wav")], &[], 1, None);
         assert!(!plain.contains("pan=") && !plain.contains("atempo") && !plain.contains("pass"), "{plain}");
         let mut processed = AudioInput::new("/tmp/a.wav");
         processed.pan = -0.5;
@@ -2145,13 +2201,13 @@ mod tests {
         processed.pitch_semitones = 2.0;
         processed.lowpass_hz = Some(8000.0);
         processed.highpass_hz = Some(120.0);
-        let graph = audio_graph(&[processed], 1, None);
+        let graph = audio_graph(&[processed], &[], 1, None);
         let at = |needle: &str| graph.find(needle).unwrap_or_else(|| panic!("{needle} in {graph}"));
         assert!(at("asetrate=") < at("atempo=0.500000"), "{graph}");
         assert!(at("atempo=0.500000") < at("pan=stereo|c0="), "{graph}");
         assert!(at("pan=stereo|c0=") < at("highpass=f=120.000000"), "{graph}");
         assert!(at("highpass=f=120.000000") < at("lowpass=f=8000.000000"), "{graph}");
-        let normalized = audio_graph(&[AudioInput::new("/tmp/a.wav")], 1, Some("loudnorm=I=-14.00"));
+        let normalized = audio_graph(&[AudioInput::new("/tmp/a.wav")], &[], 1, Some("loudnorm=I=-14.00"));
         assert!(
             normalized.ends_with("amix=inputs=1:normalize=0:dropout_transition=0[mix];[mix]loudnorm=I=-14.00[aout]"),
             "{normalized}"
@@ -2238,7 +2294,7 @@ mod tests {
             clips.push(AudioInput::new("/tmp/tick.wav"));
         }
         clips.push(AudioInput::new("/tmp/pad.wav"));
-        let graph = audio_graph(&clips, 1, None);
+        let graph = audio_graph(&clips, &[], 1, None);
         assert!(graph.starts_with("[1:a]asplit=3[s0_0][s0_1][s0_2];"), "{graph}");
         assert!(graph.contains("[s0_2]atrim=start=0.000000") && graph.contains("[2:a]atrim=start=0.000000"), "{graph}");
         let mut args = Vec::new();
@@ -2341,7 +2397,7 @@ mod tests {
         clip.trim_start_s = 0.25;
         clip.looped = true;
         clip.loop_offset_s = 0.1;
-        let graph = audio_graph(&[clip], 1, None);
+        let graph = audio_graph(&[clip], &[], 1, None);
         assert_eq!(
             graph,
             "[1:a]atrim=start=0.250000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
@@ -2358,7 +2414,7 @@ mod tests {
         clip.loop_length_s = Some(1.0);
         clip.loop_offset_s = 0.5;
         clip.envelope = vec![(0.0, 1.0), (1.0, 0.0)];
-        let graph = audio_graph(&[clip], 1, None);
+        let graph = audio_graph(&[clip], &[], 1, None);
         assert_eq!(
             graph,
             "[1:a]atrim=start=0.000000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
@@ -2373,7 +2429,7 @@ mod tests {
     fn a_64_point_envelope_is_a_sum_of_groups_of_16_terms() {
         let mut clip = AudioInput::new("/tmp/a.wav");
         clip.envelope = (0..64).map(|index| (f64::from(index) * 0.1, f64::from(index) / 63.0)).collect();
-        let graph = audio_graph(&[clip], 1, None);
+        let graph = audio_graph(&[clip], &[], 1, None);
         let start = graph.find("volume='").expect("a volume expression") + "volume='".len();
         let expression = &graph[start..];
         let expression = &expression[..expression.find("':eval=frame").expect("the end of the expression")];
@@ -2917,7 +2973,7 @@ mod nv12_and_segment_tests {
         assert!(has_pair(&args, "-t", "1.000000"));
         assert_eq!(args.iter().filter(|arg| arg.as_str() == "-c:v").count(), 1);
         assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
-        assert!(audio_graph(&joined.audio, 1, None).contains("[1:a]"));
+        assert!(audio_graph(&joined.audio, &[], 1, None).contains("[1:a]"));
     }
 
     #[test]

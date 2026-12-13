@@ -144,6 +144,42 @@ fn parse(json: &[u8]) -> Result<ProbeInfo, MediaError> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct StreamShape {
+    pub(crate) channels: Option<u32>,
+    pub(crate) seconds: Option<f64>,
+}
+
+impl StreamShape {
+    pub(crate) fn is_mono(self) -> bool {
+        self.channels == Some(1)
+    }
+}
+
+pub(crate) fn audio_stream(path: &std::path::Path, stream: usize) -> StreamShape {
+    let output = Command::new(ffprobe_binary())
+        .args(["-v", "error", "-select_streams"])
+        .arg(format!("a:{stream}"))
+        .args(["-show_entries", "stream=channels,duration:format=duration", "-of", "json"])
+        .arg(path)
+        .output();
+    match output {
+        Ok(output) if output.status.success() => parse_stream_shape(&output.stdout),
+        _ => StreamShape::default(),
+    }
+}
+
+fn parse_stream_shape(json: &[u8]) -> StreamShape {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return StreamShape::default();
+    };
+    let stream = &value["streams"][0];
+    StreamShape {
+        channels: number(stream, "channels").map(|channels| channels as u32),
+        seconds: number_f64(stream, "duration").or_else(|| number_f64(&value["format"], "duration")),
+    }
+}
+
 pub(crate) fn ffprobe_error(message: impl Into<String>) -> MediaError {
     MediaError::FfprobeFailed { message: message.into(), stderr_tail: String::new() }
 }

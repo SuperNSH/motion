@@ -74,7 +74,7 @@ impl Mixer {
         let mut mixed = Vec::with_capacity(clips.len());
         for clip in clips {
             // Opened to check the file and its format; the decoder is dropped here and opened again when the clip starts.
-            Source::open(&clip.path)?;
+            let mono = Source::open(&clip.path)?.format.is_some_and(|(_, channels)| channels.count() == 1);
             let first = frames_at(clip.trim_start_s);
             let start = frames_at(clip.start_s);
             let span = match clip.trim_end_s {
@@ -100,7 +100,7 @@ impl Mixer {
                 looped: clip.looped,
                 offset: if clip.looped { frames_at(clip.loop_offset_s) } else { 0 },
                 volume: clip.volume as f32,
-                pan: crate::ffmpeg::pan_gains(clip.pan).map(|gain| gain as f32),
+                pan: crate::ffmpeg::pan_gains(clip.pan, mono).map(|gain| gain as f32),
                 envelope: Envelope { points: clip.envelope.clone(), cursor: 0 },
                 pass: 0,
                 pass_len: if clip.looped { span } else { None },
@@ -1126,6 +1126,23 @@ mod tests {
         let right: Vec<f32> = mixed.iter().skip(1).step_by(2).copied().collect();
         assert_eq!(peak(&right), 0.0);
         assert!(peak(&left) > peak(&centre) * 1.3, "{} {}", peak(&left), peak(&centre));
+    }
+
+    #[test]
+    fn a_panned_stereo_clip_attenuates_the_far_side_and_never_lifts_the_near_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stereo.wav");
+        let samples: Vec<i16> = (0..24_000).flat_map(|_| [16_384i16, 16_384]).collect();
+        write_wav(&path, 48_000, 2, &samples);
+        let mut hard_left = clip(&path);
+        hard_left.pan = -1.0;
+        let mixed = mix_all(&[hard_left], 0.5);
+        assert_eq!((mixed[2_000], mixed[2_001]), (0.5, 0.0));
+        let mut half_right = clip(&path);
+        half_right.pan = 0.5;
+        let mixed = mix_all(&[half_right], 0.5);
+        let far = 0.5 * (std::f32::consts::FRAC_PI_4).cos();
+        assert!((mixed[2_000] - far).abs() < 1e-6 && mixed[2_001] == 0.5, "{:?}", &mixed[2_000..2_002]);
     }
 
     #[test]
