@@ -109,6 +109,7 @@ pub struct Source {
     pub renderer: Renderer,
     pub system_fonts: bool,
     pub delay_timeout: Duration,
+    pub fps: Option<f64>,
 }
 
 impl Source {
@@ -122,6 +123,7 @@ impl Source {
             renderer: Renderer::Auto,
             system_fonts: false,
             delay_timeout: DriverOptions::default().delay_timeout,
+            fps: None,
         }
     }
 }
@@ -1828,7 +1830,8 @@ impl Session {
         if !(source.scale.is_finite() && source.scale > 0.0) {
             return Err(Error::invalid(format!("scale must be positive, got {}", source.scale)));
         }
-        let options = CompileOptions { extensions: source.extensions.clone(), ..CompileOptions::default() };
+        let options =
+            CompileOptions { extensions: source.extensions.clone(), fps: source.fps, ..CompileOptions::default() };
         let bundle = compile_with(&source.entry, &options)?;
         let gpu = Gpu::lazy();
         let images = ImageStore::default();

@@ -158,6 +158,8 @@ enum AudioCmd {
 struct AudioAnalyzeArgs {
     #[arg(help = "A TSX entry or app directory, whose mix is measured, or an audio file.")]
     input: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     #[arg(long, help = "Measure only these frames of an entry, as render --frames takes them.")]
     frames: Option<TimeRange>,
     #[arg(
@@ -178,6 +180,8 @@ struct AudioAnalyzeArgs {
 struct AudioAtArgs {
     #[arg(help = "The TSX entry: a file, or an app directory whose nsh.json names one.")]
     entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     #[arg(
         help = "Comma separated times: frames (90), times (1.5s, 250ms, 1:05.5), percents (50%), start, end, scenes (Intro) or scene offsets (Intro@50%)."
     )]
@@ -637,6 +641,8 @@ struct FramesArgs {
 struct CompositionsArgs {
     #[arg(help = "The TSX entry, or an app directory with nsh.json.")]
     entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     #[arg(long, help = "Print one JSON object: the compositions with their size, timing and props schema.")]
     json: bool,
 }
@@ -645,6 +651,8 @@ struct CompositionsArgs {
 struct InspectArgs {
     #[arg(help = "The video file, or a .tsx, .ts or .js composition entry.")]
     video: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     #[arg(long, help = "Print one JSON object.")]
     json: bool,
     #[arg(long, default_value = "0", help = "With a composition: the frame to inspect, as still --frame takes it.")]
@@ -663,6 +671,8 @@ struct InspectArgs {
 struct TimelineArgs {
     #[arg(help = "The TSX entry: a file, or an app directory whose nsh.json names one.")]
     entry: PathBuf,
+    #[command(flatten)]
+    remote: RemoteArgs,
     #[arg(long, help = "The composition id; defaults to the first registered one.")]
     composition: Option<String>,
     #[arg(long, help = "A JSON object, or @file.json, merged over the composition's defaultProps.")]
@@ -1554,13 +1564,14 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
 }
 
 fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
-    let source = review_source(
+    let mut source = review_source(
         args.entry.clone(),
         args.composition.clone(),
         args.props.as_deref(),
         args.scale.unwrap_or(1.0),
         extensions,
     )?;
+    source.fps = args.fps;
     let frames = still_frames(&args.frame, &source, args.fps)?;
     let mut scale = scale_of(
         &args.entry,
@@ -1649,7 +1660,7 @@ fn id_json(id: &review::ElementId) -> Value {
     })
 }
 
-fn still_frames(list: &TimeList, source: &review::Source, fps: Option<f64>) -> Result<Vec<u32>, Error> {
+pub(crate) fn still_frames(list: &TimeList, source: &review::Source, fps: Option<f64>) -> Result<Vec<u32>, Error> {
     let plain: Option<Vec<u32>> = list
         .0
         .iter()
@@ -1824,13 +1835,13 @@ fn run_check(args: CheckArgs, extensions: &Extensions) -> Result<ExitCode, Error
     system_fonts_note(args.system_fonts);
     let options = check_options(args.frames, args.every, args.safe_area, args.caption_zone, args.snapshots)?;
     let report = review::check_with(&source, &options)?;
+    let fail_on_warning = args.fail_on == FailOnArg::Warning;
     if args.json {
-        out!("{}", check_json(&report));
+        out!("{}", check_json(&report, fail_on_warning));
     } else {
         print_check(&report);
     }
-    let failed = report.errors() > 0 || (args.fail_on == FailOnArg::Warning && report.warnings() > 0);
-    Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+    Ok(if check_passed(&report, fail_on_warning) { ExitCode::SUCCESS } else { ExitCode::FAILURE })
 }
 
 pub(crate) fn check_options(
@@ -1887,7 +1898,11 @@ fn span_label(start: u32, end: u32) -> String {
     if start == end { format!("frame {start}") } else { format!("frames {start}-{end}") }
 }
 
-pub(crate) fn check_json(report: &review::CheckReport) -> Value {
+fn check_passed(report: &review::CheckReport, fail_on_warning: bool) -> bool {
+    report.errors() == 0 && !(fail_on_warning && report.warnings() > 0)
+}
+
+pub(crate) fn check_json(report: &review::CheckReport, fail_on_warning: bool) -> Value {
     let findings: Vec<Value> = report
         .findings
         .iter()
@@ -1909,6 +1924,9 @@ pub(crate) fn check_json(report: &review::CheckReport) -> Value {
         })
         .collect();
     json!({
+        "type": "result",
+        "command": "check",
+        "passed": check_passed(report, fail_on_warning),
         "composition": report.composition,
         "width": report.width,
         "height": report.height,
@@ -2227,6 +2245,8 @@ pub(crate) fn timeline_json(loaded: &timespec::Loaded) -> Value {
         })
         .collect();
     json!({
+        "type": "result",
+        "command": "timeline",
         "composition": meta.id,
         "width": meta.width,
         "height": meta.height,
@@ -2388,6 +2408,11 @@ fn remote_access(command: &Cmd, cancel: &Cancel) -> Option<RemoteAccess> {
         Cmd::Bench(args) => args.remote.access(),
         Cmd::Batch(args) => args.remote.access(),
         Cmd::Preview(args) => args.remote.access(),
+        Cmd::Timeline(args) => args.remote.access(),
+        Cmd::Inspect(args) => args.remote.access(),
+        Cmd::Compositions(args) => args.remote.access(),
+        Cmd::Audio { command: AudioCmd::Analyze(args) } => args.remote.access(),
+        Cmd::Audio { command: AudioCmd::At(args) } => args.remote.access(),
         Cmd::Fonts { command: FontsCmd::Add { .. } } => RemoteAccess::new(true, false),
         _ => return None,
     };
@@ -3122,6 +3147,22 @@ mod review_cli_tests {
         let mut full = vec!["nsh-motion"];
         full.extend_from_slice(args);
         Cli::try_parse_from(full).expect("parses").command
+    }
+
+    #[test]
+    fn read_only_commands_take_the_network_flags() {
+        for args in [
+            &["timeline", "app.tsx"][..],
+            &["inspect", "app.tsx"],
+            &["compositions", "app.tsx"],
+            &["audio", "analyze", "app.tsx"],
+            &["audio", "at", "app.tsx", "0"],
+        ] {
+            let mut full = args.to_vec();
+            full.extend(["--allow-network", "--allow-private-network"]);
+            let access = remote_access(&parse(&full), &Cancel::new());
+            assert!(access.is_some_and(|access| access.network()), "{args:?}");
+        }
     }
 
     #[test]

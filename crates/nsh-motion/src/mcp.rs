@@ -400,8 +400,7 @@ fn still_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<
     if ids && format != ImageFormat::Png {
         return Err(format!("`ids` draws on a .png still; got {}", output.display()));
     }
-    let frames =
-        crate::cli::unique_in_order(timespec::resolve_list(&source, None, &list).map_err(|error| error.to_string())?);
+    let frames = crate::cli::still_frames(&list, &source, None).map_err(|error| error.to_string())?;
     let mut scale = optional_scale(arguments)?;
     let mut crop = None;
     let view = optional_text(arguments, "crop")?.map(parse_crop_text).transpose()?;
@@ -476,10 +475,7 @@ fn timeline_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Resu
     let entry = confined(cwd, required_text(arguments, "entry")?, true)?;
     let source = review_source(arguments, &entry, extensions, 1.0)?;
     let loaded = timespec::timeline(&source, None).map_err(|error| error.to_string())?;
-    let mut report = timeline_json(&loaded);
-    report["type"] = json!("result");
-    report["command"] = json!("timeline");
-    Ok(report.to_string())
+    Ok(timeline_json(&loaded).to_string())
 }
 
 fn render_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
@@ -625,11 +621,7 @@ fn check_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<
     let options =
         check_options(frames, every, safe_area, caption_zone, snapshots).map_err(|error| error.to_string())?;
     let report = review::check_with(&source, &options).map_err(|error| error.to_string())?;
-    let mut result = check_json(&report);
-    result["type"] = json!("result");
-    result["command"] = json!("check");
-    result["passed"] = json!(report.errors() == 0 && !(fail_on_warning && report.warnings() > 0));
-    Ok(result.to_string())
+    Ok(check_json(&report, fail_on_warning).to_string())
 }
 
 fn diff_tool(arguments: &Value, cwd: &Path) -> Result<String, String> {
@@ -672,10 +664,7 @@ fn inspect_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Resul
     let source = review_source(arguments, &entry, extensions, 1.0)?;
     let frame: TimePoint = optional_spec(arguments, "frame")?.unwrap_or_else(|| "0".to_owned()).parse()?;
     let elements = optional_bool(arguments, "elements")?.unwrap_or(false);
-    let mut report = inspect_composition(&source, &frame, elements).map_err(|error| error.to_string())?;
-    report["type"] = json!("result");
-    report["command"] = json!("inspect");
-    Ok(report.to_string())
+    inspect_composition(&source, &frame, elements).map(|report| report.to_string()).map_err(|error| error.to_string())
 }
 
 pub(crate) fn inspect_composition(source: &ReviewSource, frame: &TimePoint, elements: bool) -> Result<Value, Error> {
@@ -739,6 +728,8 @@ pub(crate) fn inspect_composition(source: &ReviewSource, frame: &TimePoint, elem
         })
         .collect();
     let mut report = json!({
+        "type": "result",
+        "command": "inspect",
         "composition": meta.id,
         "frame": frame,
         "time": meta.time(frame),

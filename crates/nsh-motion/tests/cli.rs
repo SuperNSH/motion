@@ -1465,6 +1465,46 @@ fn audio_at_lists_the_clips_playing_with_their_file_time_and_duck() {
     assert_eq!(voice["duckedDb"], 0.0);
 }
 
+fn json_lines(output: &Output) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(&output.stdout).lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+}
+
+#[test]
+fn check_timeline_and_inspect_json_carry_the_result_envelope() {
+    let dir = scratch("envelope");
+    let entry = write_composition(dir.path(), 64, 36);
+    for command in ["check", "timeline", "inspect"] {
+        let mut args = vec![command];
+        if command == "check" {
+            args.extend(["--frames", "0-3"]);
+        }
+        let output = run(Command::new(binary()).args(&args).arg(&entry).arg("--json"));
+        let lines = json_lines(&output);
+        assert_eq!(lines.len(), 1, "{command}: {}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(lines[0]["type"], "result", "{command}: {}", lines[0]);
+        assert_eq!(lines[0]["command"], command, "{}", lines[0]);
+        if command == "check" {
+            assert!(lines[0]["passed"].is_boolean(), "{}", lines[0]);
+        }
+    }
+}
+
+#[test]
+fn still_ids_follow_an_fps_override() {
+    let dir = scratch("ids-fps");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fps-override.tsx");
+    let still = dir.path().join("still.png");
+    let report = last_json(&run(Command::new(binary())
+        .arg("still")
+        .arg(&entry)
+        .arg("-o")
+        .arg(&still)
+        .args(["--ids", "--fps", "60", "--json"])));
+    let labels: Vec<&str> =
+        report["ids"].as_array().expect("ids").iter().filter_map(|id| id["label"].as_str()).collect();
+    assert_eq!(labels, ["fps 60"], "{report}");
+}
+
 #[test]
 fn audio_at_takes_scenes_percents_and_clock_times_like_still() {
     let dir = scratch("audio-at-spec");
