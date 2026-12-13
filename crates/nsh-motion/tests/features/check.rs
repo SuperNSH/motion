@@ -197,6 +197,25 @@ fn audio_that_ends_before_the_video_is_a_warning() {
 }
 
 #[test]
+fn a_changed_playback_rate_scales_how_long_the_audio_plays() {
+    let audio = |report: &CheckReport| {
+        report
+            .findings
+            .iter()
+            .filter(|finding| {
+                finding.code == "MOTION_E002" || finding.code == "MOTION_W008" || finding.code == "MOTION_W010"
+            })
+            .count()
+    };
+    let slow = scratch("audio-slow");
+    let report = check(audio_entry(slow.path(), 60, 1, "playbackRate={0.5}"));
+    assert_eq!(audio(&report), 0, "one second at half speed fills the two-second video: {:?}", report.findings);
+    let fast = scratch("audio-fast");
+    let report = check(audio_entry(fast.path(), 30, 3, "trimEnd={2} playbackRate={2}"));
+    assert_eq!(audio(&report), 0, "two seconds at double speed fill the one-second video: {:?}", report.findings);
+}
+
+#[test]
 fn a_video_without_an_audio_stream_adds_no_audio_findings() {
     let dir = scratch("video-silent");
     let clip = dir.path().join("clip.mp4");

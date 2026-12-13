@@ -783,7 +783,7 @@ fn audio_findings(
             any_looped = true;
             continue;
         }
-        let mut end = clip.start_s + (source_end - clip.trim_start_s).max(0.0);
+        let mut end = clip.start_s + (source_end - clip.trim_start_s).max(0.0) / clip.playback_rate;
         if let Some(sequence_end) = clip.end_s {
             end = end.min(sequence_end);
         }
