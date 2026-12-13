@@ -342,7 +342,9 @@ function sceneAnswer(): SceneAnswer {
     if (asked !== json) {
       asked = json;
       kitCall<string>("three-scene", { scene: json }).then(
-        (hash) => settled.set({ json, hash }),
+        (hash) => {
+          if (asked === json) settled.set({ json, hash });
+        },
         (reason: unknown) =>
           send("nsh-motion:cancel-render", { message: reason instanceof Error ? reason.message : String(reason) }),
       );
