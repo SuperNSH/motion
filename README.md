@@ -215,7 +215,7 @@ The content cache holds the downloaded remote files, in `.nsh-motion/cache/media
 
 ### `nsh-motion mcp`
 
-Serves nine tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
+Serves eleven tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 
 - `compositions`, `still`, `render`, `skill`
 - `strip` (contact sheet PNG, with optional `onion: true` for prior-frame onion-skin trails)
@@ -223,11 +223,16 @@ Serves nine tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 - `diff` (compares two `.png` stills, PNG directories, or videos)
 - `inspect` (returns composition metadata, studio `tracks`, `texts`, `displayListHash`, `itemCount`, and the nested display-list tree at a frame)
 - `doctor` (checks ffmpeg, encoders, fonts, GPU, painters, speech and transcription)
+- `audio_analyze` (EBU R128 loudness, peaks, clipping, silences and per-sequence loudness of a mix or file, with an optional waveform PNG) and `audio_at` (the clips playing at given times)
 
 Paths must stay inside the working directory. Unknown arguments are refused (`additionalProperties: false`).
 
-`--json` on `render`, `still`, `frames`, `compositions`, `inspect`, `batch`, `check`, `doctor`, `fonts list|add` and `cache info|clear` prints one JSON object per line on
+`--json` on `render`, `still`, `frames`, `compositions`, `inspect`, `batch`, `check`, `doctor`, `fonts list|add`, `cache info|clear` and `audio analyze|at|beats` prints one JSON object per line on
 stdout; a failure prints an `error` line with its `code`. Other messages go to stderr.
+
+### `nsh-motion audio analyze|at|beats`
+
+`audio analyze <entry-or-file>` reports integrated loudness, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each `<Sequence>`'s loudness; `--waveform out.png` draws the mix. `audio at <entry> 1.5s,90` lists the clips playing at those times with their file time, gain, duck, rate and pan. `audio beats <file>` prints tempo, beats and onsets. All take `--json`. See `skills/nsh-motion/reference/audio.md`.
 
 ### `nsh-motion skill [AREA] [-o SKILL.md] [--force]`
 
@@ -570,7 +575,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
   `hevc-alpha`, which has no software path and takes `--bitrate` only.
 - A GIF loops forever, has no sound, plays at most 50 fps and needs ffmpeg. `--scale 0.5` keeps it small: up to about 1 GB of
   raw frames (130 at 1080p) share one palette, and a longer one gets a palette per frame, which makes a much larger file.
-- Sound with `playbackRate`, `pitch`, `lowpass`, `highpass` or a composition `audio.loudness` needs ffmpeg: every native encoder refuses it with an error that names `--encoder ffmpeg`. The macOS native encoder also refuses `pan` and a gain above 1 (`volume`, or a fade, duck or volume curve that reaches above 1), with the same hint.
+- Sound with `lowpass`, `highpass` or a composition `audio.loudness` needs ffmpeg: every native encoder refuses it with an error that names `--encoder ffmpeg`. The macOS native encoder also refuses `playbackRate`, `pitch`, `duckUnderVoice`, `audioStreamIndex`, a repeating loop volume curve, `pan` and a gain above 1 (`volume`, or a fade, duck or volume curve that reaches above 1), with the same hint.
 - `--encoder native` has no VP9 on macOS or Windows, no ProRes outside macOS, no HEVC with alpha outside macOS or to `.mp4`, and no Opus audio clips on any platform. On macOS the CRF maps to a quality setting that only Apple silicon honours. On Windows the CRF maps to a bit rate
   (12 Mbit/s at CRF 18, halved for every 6 steps higher). On Linux x264, x265 and VP9 take the CRF, and hardware encoders
   use a default bit rate. ProRes ignores `--crf` and `--bitrate`, as the ffmpeg path does.
@@ -588,7 +593,7 @@ fixes it carries are released; see [docs/plans/upstream-switches.md](docs/plans/
 - `<Video>` decodes with ffmpeg and ffprobe, also when the output is written with `--encoder native`: the native encoder
   needs no ffmpeg, decoding does. A clip is decoded at its own size, so a 4K clip in a small box is scaled by the painter
   at full decode cost.
-- `<Video>` sound: a clip without an audio track is silent; `reverse`, `freezeAt` and `muted` have no sound, and a `playbackRate` function needs `muted`. Sound at a `playbackRate` other than 1, with `pitch`, `lowpass`, `highpass` or a composition `loudness`, needs ffmpeg (see the encoder limits).
+- `<Video>` sound: a clip without an audio track is silent; `reverse`, `freezeAt` and `muted` have no sound, and a `playbackRate` function needs `muted`. Sound with `lowpass`, `highpass` or a composition `loudness` needs ffmpeg, and the macOS native encoder also refuses a `playbackRate` other than 1 and `pitch` (see the encoder limits).
 - `<AnimatedImage>` plays GIF, WebP and APNG files with their frame delays; pass `.apng` as a path string, since the bundler does not import it.
 - `<Video>` converts HDR and full-range sources to 8-bit sRGB with ffmpeg's default conversion, with no tone mapping.
 - `<Video>` needs ffmpeg 5.1 or newer (it passes `-fps_mode`). Each clip is probed once for the times of its frames. A

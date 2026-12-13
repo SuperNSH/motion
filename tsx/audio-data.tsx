@@ -11,6 +11,9 @@ const RELEASE_SPAN = 4;
 const DEFAULT_PULSE_DECAY = 8;
 const MIN_BAR = 2;
 const TAU = Math.PI * 2;
+const DEFAULT_WAVEFORM_POINTS = 1024;
+const MAX_WAVEFORM_POINTS = 4096;
+const DEFAULT_RELEASE = 0.12;
 
 export type AudioSample = {
   readonly volume: number;
@@ -66,6 +69,83 @@ function sampleAt(analysis: Analysis, bands: number): AudioData {
       };
     },
   };
+}
+
+export type WaveformData = {
+  readonly points: number;
+  readonly seconds: number;
+  readonly peaks: readonly number[];
+};
+
+export type WaveformOptions = {
+  points?: number;
+};
+
+export function useWaveform(src: string, options: WaveformOptions = {}): () => WaveformData {
+  const points = wholeCount(options.points ?? DEFAULT_WAVEFORM_POINTS, "useWaveform", "points", MAX_WAVEFORM_POINTS);
+  const answer = useKit<WaveformAnswer>("audio-waveform", { src, points }, NO_WAVEFORM);
+  let view: { answer: WaveformAnswer; data: WaveformData } | undefined;
+  return () => {
+    const raw = answer();
+    if (view?.answer !== raw) {
+      const peaks = raw.peaks.map((level) => (level / BYTE) * 2 - 1);
+      view = { answer: raw, data: { points: raw.points, seconds: raw.seconds, peaks } };
+    }
+    return view.data;
+  };
+}
+
+export type WaveformBar = {
+  readonly index: number;
+  readonly low: number;
+  readonly high: number;
+  readonly amplitude: number;
+};
+
+export type WaveformPortion = {
+  startTimeInSeconds: number;
+  durationInSeconds: number;
+  numberOfSamples: number;
+};
+
+export function getWaveformPortion(waveform: WaveformData, portion: WaveformPortion): WaveformBar[] {
+  const count = wholeCount(portion.numberOfSamples, "getWaveformPortion", "numberOfSamples", MAX_WAVEFORM_POINTS);
+  const start = portion.startTimeInSeconds;
+  const duration = positive(portion.durationInSeconds, "getWaveformPortion", "durationInSeconds");
+  if (!Number.isFinite(start) || start < 0) {
+    throw new Error(`getWaveformPortion: startTimeInSeconds must be finite and not negative, got ${start}`);
+  }
+  const perSecond = waveform.seconds > 0 ? waveform.points / waveform.seconds : 0;
+  const bars: WaveformBar[] = [];
+  for (let index = 0; index < count; index++) {
+    const first = Math.max(0, Math.floor((start + (duration * index) / count) * perSecond));
+    const end = Math.min(waveform.points, Math.ceil((start + (duration * (index + 1)) / count) * perSecond));
+    let low = 0;
+    let high = 0;
+    for (let point = first; point < end; point++) {
+      low = Math.min(low, waveform.peaks[point * 2]);
+      high = Math.max(high, waveform.peaks[point * 2 + 1]);
+    }
+    bars.push({ index, low, high, amplitude: Math.max(-low, high) });
+  }
+  return bars;
+}
+
+export type SmoothingOptions = {
+  fps: number;
+  release?: number;
+};
+
+export function smoothedBands(data: AudioData, frame: number, options: SmoothingOptions): number[] {
+  const fps = positive(options.fps, "smoothedBands", "fps");
+  const release = positive(options.release ?? DEFAULT_RELEASE, "smoothedBands", "release");
+  return releasedBands(data, Math.floor(frame), fps, release, data.at(frame).bands.length);
+}
+
+export function smoothedVolume(data: AudioData, frame: number, options: SmoothingOptions): number {
+  const fps = positive(options.fps, "smoothedVolume", "fps");
+  const release = positive(options.release ?? DEFAULT_RELEASE, "smoothedVolume", "release");
+  return releasedLevel(data, Math.floor(frame), fps, release);
 }
 
 export type Beats = {

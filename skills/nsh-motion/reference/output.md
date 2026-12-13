@@ -45,7 +45,7 @@ The flags are on `nsh-motion render`, `still` and `frames`; the Rust fields are 
 
 A `.mkv` output takes H.264, HEVC, VP9 and AV1. `.webp` and `.apng` outputs are animations with no sound.
 
-A `.wav`, `.mp3` or `.m4a` output is sound only. `render` refuses the video flags (`--codec`, `--preset`, `--size`, `--frames`, `--loop-count` and the rest) for it, and `--muted`, which would leave nothing to write.
+A `.wav`, `.mp3` or `.m4a` output is sound only. `render` takes `--frames` for it and refuses the video flags (`--codec`, `--preset`, `--size`, `--loop-count` and the rest) for it, and `--muted`, which would leave nothing to write.
 
 Opaque 8-bit 4:2:0 H.264, HEVC, VP9 and AV1 video takes NV12 from the painter threads, so ffmpeg gets 1.5 bytes a pixel instead of 4. The chroma is a 2x2 box average and the colour conversion is BT.709 limited range; the converter matches a scalar reference exactly. On grey and white content the decoded video stays within 2 levels per channel of the RGBA path's at lossless quality. On coloured content the box average differs from the RGBA path's swscale chroma filter at colour edges: a 64x48 colour gradient with text differs by up to 13 levels, and an ffmpeg testsrc2 colour-bars frame at 320x180 by up to 33, so the 2-level bound does not hold there. At the default crf 18 the two paths differ more, up to 42 levels on the grey fixture, because each encode quantises its own input. `--frame-hashes` keeps the RGBA path, so the hashes stay those of RGBA pixels.
 

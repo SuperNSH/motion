@@ -254,6 +254,7 @@ impl Crop {
 #[non_exhaustive]
 pub struct AudioSummary {
     pub output: PathBuf,
+    pub frames: u32,
     pub duration_s: f64,
     pub elapsed: Duration,
 }
@@ -2197,6 +2198,10 @@ impl Stepper {
         self.driver.audio_clips()
     }
 
+    pub(crate) fn mix_clips(&self) -> Vec<crate::MixClip> {
+        self.driver.mix_clips()
+    }
+
     pub(crate) fn studio(&self) -> crate::driver::StudioInfo {
         self.driver.studio()
     }
@@ -2868,7 +2873,15 @@ fn collect_audio(
     bundle: &Bundle,
     pass: AudioPass<'_>,
     cancel: &Cancel,
-) -> Result<(Vec<crate::AudioClip>, CompositionMeta), Error> {
+) -> Result<(Vec<crate::MixClip>, CompositionMeta), Error> {
+    collect_audio_and_studio(bundle, pass, cancel).map(|(clips, meta, _)| (clips, meta))
+}
+
+fn collect_audio_and_studio(
+    bundle: &Bundle,
+    pass: AudioPass<'_>,
+    cancel: &Cancel,
+) -> Result<(Vec<crate::MixClip>, CompositionMeta, crate::driver::StudioInfo), Error> {
     let check = cancel.clone();
     let mut stepper = Stepper::start_sharing(
         bundle,
@@ -2890,7 +2903,7 @@ fn collect_audio(
     )?;
     let meta = stepper.meta().clone();
     if !bundle_may_emit_audio(bundle) {
-        return Ok((Vec::new(), meta));
+        return Ok((Vec::new(), meta, stepper.studio()));
     }
     for frame in 0..meta.duration_in_frames {
         if cancel.is_cancelled() {
@@ -2898,7 +2911,56 @@ fn collect_audio(
         }
         stepper.step(frame, false)?;
     }
-    Ok((stepper.audio_clips(), meta))
+    Ok((stepper.mix_clips(), meta, stepper.studio()))
+}
+
+pub(crate) struct MixRequest<'a> {
+    pub(crate) entry: &'a Path,
+    pub(crate) extensions: &'a Extensions,
+    pub(crate) props: Option<&'a Value>,
+    pub(crate) composition: Option<&'a str>,
+    pub(crate) frames: Option<FrameSpan>,
+}
+
+pub(crate) struct MixPlan {
+    pub(crate) inputs: Vec<AudioInput>,
+    pub(crate) meta: CompositionMeta,
+    pub(crate) range: FrameRange,
+    pub(crate) studio: crate::driver::StudioInfo,
+}
+
+impl MixPlan {
+    pub(crate) fn start_s(&self) -> f64 {
+        f64::from(self.range.start) / self.meta.fps
+    }
+
+    pub(crate) fn duration_s(&self) -> f64 {
+        f64::from(self.range.end - self.range.start + 1) / self.meta.fps
+    }
+}
+
+pub(crate) fn mix_plan(request: MixRequest<'_>, cancel: &Cancel) -> Result<MixPlan, Error> {
+    let bundle = compile_with(
+        request.entry,
+        &CompileOptions { extensions: request.extensions.clone(), studio: true, ..CompileOptions::default() },
+    )?;
+    let pass = AudioPass {
+        answers: KitAnswers::default(),
+        props: request.props,
+        composition: request.composition,
+        system_fonts: false,
+        motion_blur: None,
+        scale: 1.0,
+        delay_timeout: DriverOptions::default().delay_timeout,
+    };
+    let (clips, meta, studio) = collect_audio_and_studio(&bundle, pass, cancel)?;
+    let range = resolve_range(request.frames, &meta)?;
+    let start_s = f64::from(range.start) / meta.fps;
+    let duration_s = f64::from(range.end - range.start + 1) / meta.fps;
+    let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
+    let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
+    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
+    Ok(MixPlan { inputs, meta, range, studio })
 }
 
 pub(crate) fn audio_track(
@@ -2909,20 +2971,6 @@ pub(crate) fn audio_track(
     cancel: &Cancel,
     output: &Path,
 ) -> Result<bool, Error> {
-    write_audio(bundle, props, composition, system_fonts, cancel, output, DriverOptions::default().delay_timeout, None)
-        .map(|duration| duration.is_some())
-}
-
-fn write_audio(
-    bundle: &Bundle,
-    props: Option<&Value>,
-    composition: Option<&str>,
-    system_fonts: bool,
-    cancel: &Cancel,
-    output: &Path,
-    delay_timeout: Duration,
-    bitrate: Option<u64>,
-) -> Result<Option<f64>, Error> {
     let pass = AudioPass {
         answers: KitAnswers::default(),
         props,
@@ -2930,22 +2978,42 @@ fn write_audio(
         system_fonts,
         motion_blur: None,
         scale: 1.0,
-        delay_timeout,
+        delay_timeout: DriverOptions::default().delay_timeout,
     };
+    write_audio(bundle, pass, cancel, output, AudioOutput::default()).map(|written| written.is_some())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AudioOutput {
+    frames: Option<FrameSpan>,
+    bitrate: Option<u64>,
+}
+
+fn write_audio(
+    bundle: &Bundle,
+    pass: AudioPass<'_>,
+    cancel: &Cancel,
+    output: &Path,
+    options: AudioOutput,
+) -> Result<Option<(u32, f64)>, Error> {
     let (clips, meta) = collect_audio(bundle, pass, cancel)?;
-    let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
+    let range = resolve_range(options.frames, &meta)?;
+    let frames = range.end - range.start + 1;
+    let start_s = f64::from(range.start) / meta.fps;
+    let duration_s = f64::from(frames) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
-    let inputs = audio_inputs(&clips, &assets, &mut videos, 0.0, duration_s)?;
+    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
     if inputs.is_empty() {
         return Ok(None);
     }
-    let encoded = nsh_media::encode_audio(output, &inputs, duration_s, bitrate, || cancel.is_cancelled());
+    let encoded =
+        nsh_media::encode_audio(output, &inputs, duration_s, options.bitrate, meta.loudness, || cancel.is_cancelled());
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
     encoded?;
-    Ok(Some(duration_s))
+    Ok(Some((frames, duration_s)))
 }
 
 pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
@@ -2966,23 +3034,23 @@ pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
         &job.entry,
         &CompileOptions { extensions: job.extensions.clone(), fps: job.fps, ..CompileOptions::default() },
     )?;
-    let Some(duration_s) = write_audio(
-        &bundle,
-        job.props.as_ref(),
-        job.composition.as_deref(),
-        job.system_fonts,
-        &job.cancel,
-        &temp,
-        job.delay_timeout,
-        job.encoding.audio_bitrate,
-    )?
-    else {
+    let pass = AudioPass {
+        answers: KitAnswers::default(),
+        props: job.props.as_ref(),
+        composition: job.composition.as_deref(),
+        system_fonts: job.system_fonts,
+        motion_blur: None,
+        scale: 1.0,
+        delay_timeout: job.delay_timeout,
+    };
+    let options = AudioOutput { frames: job.frames, bitrate: job.encoding.audio_bitrate };
+    let Some((frames, duration_s)) = write_audio(&bundle, pass, &job.cancel, &temp, options)? else {
         return Err(Error::invalid(format!("the composition has no sound to write to {}", job.output.display())));
     };
     std::fs::rename(&temp, &job.output)
         .map_err(|error| Error::io(format!("moving the audio file to {}", job.output.display()), error))?;
     partial.keep = true;
-    Ok(AudioSummary { output: job.output.clone(), duration_s, elapsed: started.elapsed() })
+    Ok(AudioSummary { output: job.output.clone(), frames, duration_s, elapsed: started.elapsed() })
 }
 
 pub fn scale_to(
@@ -3070,14 +3138,14 @@ fn check_crop(crop: Crop, size: FrameSize) -> Result<(), Error> {
 }
 
 fn audio_inputs(
-    clips: &[crate::AudioClip],
+    clips: &[crate::MixClip],
     assets: &AssetResolver,
     videos: &mut VideoFrames,
     range_start_s: f64,
     range_duration_s: f64,
 ) -> Result<Vec<AudioInput>, Error> {
     let mut inputs = Vec::with_capacity(clips.len());
-    for clip in clips {
+    for crate::MixClip { clip, mix } in clips {
         let source_start = clip.trim_start_s.max(0.0);
         let source_end = match (clip.trim_end_s, clip.end_s) {
             _ if clip.looped => clip.trim_end_s,
@@ -3118,7 +3186,13 @@ fn audio_inputs(
         input.pitch_semitones = clip.pitch_semitones;
         input.lowpass_hz = clip.lowpass_hz;
         input.highpass_hz = clip.highpass_hz;
-        input.envelope = envelope_from(&clip.envelope, cut);
+        let repeats = clip.looped && mix.loop_curve == nsh_media::LoopCurve::Repeat;
+        input.envelope = if repeats { clip.envelope.clone() } else { envelope_from(&clip.envelope, cut) };
+        input.preserve_pitch = mix.preserve_pitch;
+        input.loop_curve = mix.loop_curve;
+        input.stream_index = mix.stream_index;
+        input.voice = mix.voice;
+        input.duck = mix.duck;
         input.looped = clip.looped;
         if clip.looped {
             input.loop_length_s = clip.end_s.map(|end| end - range_start_s - start_s);
@@ -3261,6 +3335,53 @@ mod tests {
     }
 
     use super::*;
+
+    fn audio_inputs(
+        clips: &[crate::AudioClip],
+        assets: &AssetResolver,
+        videos: &mut VideoFrames,
+        range_start_s: f64,
+        range_duration_s: f64,
+    ) -> Result<Vec<AudioInput>, Error> {
+        let mixed: Vec<crate::MixClip> =
+            clips.iter().map(|clip| crate::MixClip { clip: clip.clone(), mix: crate::ClipMix::default() }).collect();
+        super::audio_inputs(&mixed, assets, videos, range_start_s, range_duration_s)
+    }
+
+    #[test]
+    fn the_mix_options_reach_the_audio_input_and_a_repeating_curve_is_not_shifted_by_a_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tone.wav"), b"RIFF").unwrap();
+        let clip = crate::AudioClip {
+            src: "tone.wav".into(),
+            start_s: 1.0,
+            end_s: Some(3.0),
+            trim_start_s: 0.0,
+            trim_end_s: Some(0.5),
+            volume: 1.0,
+            envelope: vec![(0.0, 0.0), (0.5, 1.0)],
+            looped: true,
+            from_video: false,
+            pan: 0.0,
+            playback_rate: 4.0,
+            pitch_semitones: 0.0,
+            lowpass_hz: None,
+            highpass_hz: None,
+        };
+        let mix = crate::ClipMix {
+            preserve_pitch: false,
+            loop_curve: nsh_media::LoopCurve::Repeat,
+            stream_index: 2,
+            voice: true,
+            duck: Some(nsh_media::Duck::default()),
+        };
+        let mixed = [crate::MixClip { clip, mix }];
+        let inputs = super::audio_inputs(&mixed, &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 2.0).unwrap();
+        let input = &inputs[0];
+        assert!(!input.preserve_pitch && input.voice && input.stream_index == 2, "{input:?}");
+        assert_eq!((input.loop_curve, input.duck), (nsh_media::LoopCurve::Repeat, Some(nsh_media::Duck::default())));
+        assert_eq!(input.envelope, [(0.0, 0.0), (0.5, 1.0)], "a repeating curve keeps its pass time");
+    }
     use crate::bundle::verbatim_text;
 
     #[test]
@@ -3334,7 +3455,7 @@ mod tests {
         };
         let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("the pre-pass");
         assert_eq!(clips.len(), 1, "the row the scroll at frame 5 brings into view mounts its clip");
-        assert_eq!(clips[0].start_s, 0.0);
+        assert_eq!(clips[0].clip.start_s, 0.0);
     }
 
     #[test]

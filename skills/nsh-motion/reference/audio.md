@@ -16,10 +16,17 @@ Sound options, on `<Audio>` and `<Video>`:
 | --- | --- | --- |
 | `volume` | 0 to 4, or a function of the clip's frame | Gain; 1 is the file's level. A function is sampled at each frame of the clip. |
 | `fadeIn`, `fadeOut` | frames, 0 or more | A raised-cosine rise from silence and fall to silence. The fade is folded into the clip's gain. `fadeIn` starts at the clip's start. `fadeOut` ends at the clip's `trimEnd` when set, else at the end of its sequence or the composition; a file shorter than that does not fade out at its own end. |
-| `pan` | -1 to 1 | Stereo position. Constant power: the centre is unchanged and a mono clip keeps its power at every position. |
-| `playbackRate` | 0.5 to 2 | Speed, with the pitch kept. For `<Video>` the same value is the picture's speed. Needs ffmpeg. |
+| `pan` | -1 to 1 | Stereo position. The centre is unchanged. A mono clip is panned at constant power; a stereo clip is balanced, so the side it moves towards stays at full level and the other side falls. |
+| `playbackRate` | 0.01 to 100 | Speed, with the pitch kept unless `preservePitch` is false. For `<Video>` the same value is the picture's speed. |
+| `preservePitch` | boolean, default `true` | `false` plays a changed speed like tape: the pitch moves with the rate. |
 | `pitch` | -12 to 12 semitones | Pitch shift with the length kept. Needs ffmpeg. |
 | `lowpass`, `highpass` | 1 to 23999 Hz | Filter cutoffs. Need ffmpeg. |
+| `loopVolumeCurveBehavior` | `"extend"` (default) or `"repeat"` | With `loop`, `extend` reads a `volume` function across the whole looped span; `repeat` restarts it at frame 0 on every pass. |
+| `audioStreamIndex` | 0 to 64 | Which audio stream of the file to play, counting audio streams only. |
+| `voice` | boolean | Marks the clip as speech. Clips with `duckUnderVoice` drop while any voice clip plays. A voice is never ducked. |
+| `duckUnderVoice` | `true` or `{ depthDb?, attack?, hold?, release?, mergeGap? }` | Ducks this clip under every `voice` clip: down by `depthDb` (-60 to 0, default -12) with a raised-cosine `attack` (seconds, default 0.2) before the voice, held `hold` seconds (default 0.3) after it, back up over `release` (default 0.8). Voices less than `mergeGap` seconds apart (default 0.8) are one span. Times are 0 to 60 seconds. |
+
+The mix runs through a master limiter with a -1 dBFS ceiling (5 ms lookahead, stereo-linked), so overlapping loud clips no longer clip; a mix that stays under the ceiling passes through unchanged. A clip cut out of a longer file (a `trimStart`, a loop offset, or a cut before the file ends) gets a 5 ms fade at that edge, so it does not click.
 
 `<Composition audio={{ loudness: -14 }}>` normalizes the whole mix to that integrated loudness, in LUFS from -70 to -5. Needs ffmpeg. The first pass measures the mix, the second applies one gain, so the result is the target within a fraction of a LU. The measurement covers the frames being rendered, so a `--frames` range gets its own gain and differs from the same frames of a full render. A mix shorter than 0.4 s has no measurable loudness: it is measured with one second of silence after it, so its gain is approximate. A silent mix is an error.
 
@@ -58,10 +65,12 @@ Limits:
 
 - `volume` above 1 is mixed by ffmpeg. The macOS native encoder accepts gains of 1 or less: a `volume` above 1, or a fade, duck or volume function whose gain reaches above 1, is refused with an error that names `--encoder ffmpeg`.
 - The macOS native encoder cannot pan, so a panned clip there is refused with the same hint.
-- `playbackRate`, `pitch`, `lowpass`, `highpass` and `audio.loudness` are refused by every native encoder with an error that names `--encoder ffmpeg`.
+- `lowpass`, `highpass` and `audio.loudness` are refused by every native encoder with an error that names `--encoder ffmpeg`. The macOS native encoder also refuses `playbackRate`, `pitch`, `duckUnderVoice`, `audioStreamIndex` above 0 and a `repeat` loop curve. The Windows and Linux native encoders mix those in Rust: varispeed for tape speed, then a WSOLA time stretch for a kept pitch, which differs slightly from ffmpeg's `atempo`.
+- ffmpeg applies the duck gain in steps of 64 samples (1.3 ms); the Rust mixer per sample.
+- A `--frames` range sees only the voices that start inside it, so a duck whose voice ends just before the range does not release into it.
 - The pitch shift resamples and then time-stretches the clip (ffmpeg's `asetrate` and `atempo`). Large shifts on transient material smear; there is no formant correction.
 - The exact preview's audio file applies speed, pitch, pan and filters, but not the composition's loudness.
-- Sound follows the playback rate: an `<Audio>` or `<Video>` sound plays at its own `playbackRate` times the rate of the enclosing `<Sequence>`s, from 0.5 to 2, only with ffmpeg; a product outside that range throws, naming both rates. A `<Video>` at another speed needs `muted`, which removes the sound.
+- Sound follows the playback rate: an `<Audio>` or `<Video>` sound plays at its own `playbackRate` times the rate of the enclosing `<Sequence>`s, from 0.01 to 100; a product outside that range throws, naming both rates. A `<Video>` at another speed needs `muted`, which removes the sound.
 - Inside a `<Sequence>` with `trimBefore`, a clip starts `trimBefore / fps` seconds further into its source (times its own `playbackRate`), and a sound that would start before the composition's first frame throws.
 
 ## Reacting to sound
@@ -124,7 +133,26 @@ function Tempo() {
 mount(() => <Composition id="tempo" width={640} height={80} fps={30} durationInFrames={60} component={Tempo} />);
 ```
 
+More helpers, each a pure function of its input:
+
+| Export | Signature | Gives |
+|---|---|---|
+| `useWaveform` | `(src: string, options?: WaveformOptions) => () => WaveformData` | the whole file as `points` (default 1024, at most 4096) min/max pairs: `peaks` holds `points` pairs of low and high in -1 to 1, and `seconds` is the file's length |
+| `getWaveformPortion` | `(data: WaveformData, portion: { startTimeInSeconds: number; durationInSeconds: number; numberOfSamples: number }) => WaveformBar[]` | `numberOfSamples` bars `{ index, low, high, amplitude }` over that span |
+| `smoothedBands` | `(data: AudioData, frame: number, options: { fps: number; release?: number }) => number[]` | the bands at `frame`, each falling no faster than `release` seconds (default 0.12) from its last peak |
+| `smoothedVolume` | `(data: AudioData, frame: number, options: { fps: number; release?: number }) => number` | the volume at `frame`, released the same way |
+
 The full page of every component is `examples/features/analysis.tsx`.
+
+## Checking a mix
+
+`nsh-motion audio` measures a mix without listening to it:
+
+- `audio analyze <entry-or-file> [--frames RANGE] [--waveform out.png] [--composition ID] [--props JSON] [--json]` mixes the entry as `render` would (or decodes an audio file) and reports, per ITU-R BS.1770 / EBU R128: integrated loudness (LUFS), loudness range (LU), the highest momentary (400 ms) and short-term (3 s) loudness, sample peak (dBFS), 4x oversampled true peak (dBTP), the number of samples at or above 0.9999, the silent ranges (below -60 LUFS for at least 1 s) and the loudness of each named or unnamed `<Sequence>`. `--waveform` draws a 1600x420 PNG: both channels' peaks (red ticks mark clipping), the momentary loudness curve from -60 to 0 LUFS, the `<Sequence>` edges and the clip starts. `--frames` applies to an entry only.
+- `audio at <entry> <TIMES>` lists, for each time, every clip that plays: its file, the time in that file, its gain in dB, `voice`, the duck in dB, `rate`, `preservePitch` and `pan`. Times are comma separated: `1.5s`, `250ms` or a frame number such as `90`.
+- `audio beats <file>` prints the tempo, the beat times and the onset times (each sound's attack, at least 50 ms apart) in seconds.
+
+The MCP server offers the first two as `audio_analyze` and `audio_at`. The integrated loudness of a stereo file agrees with ffmpeg's `ebur128` filter within 0.2 LU in the tests. Files are decoded with ffmpeg as 48 kHz stereo, up to the 20-minute decode limit.
 
 ### Limits
 

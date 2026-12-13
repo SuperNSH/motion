@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::assets::AssetResolver;
 
-mod audio;
+pub(crate) mod audio;
 mod code;
 mod fonts;
 mod lottie;
@@ -39,7 +39,6 @@ impl KitAnswers {
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
-
 pub(crate) struct Kit {
     pub(crate) assets: Arc<AssetResolver>,
     pub(crate) three: Arc<crate::three::ThreeScenes>,

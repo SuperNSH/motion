@@ -4,8 +4,8 @@ use std::{
 };
 
 use nsh_core::{ApproxTextEngine, Points, Size};
-use nsh_media::{AudioInput, ffmpeg_binary};
-use nsh_motion::{AudioClip, Driver, FrameRange, RenderJob, compile, render};
+use nsh_media::{AudioInput, Duck, LoopCurve, ffmpeg_binary};
+use nsh_motion::{AudioClip, ClipMix, Driver, FrameRange, MixClip, RenderJob, compile, render, render_audio};
 use serde_json::json;
 
 fn fixture(name: &str) -> PathBuf {
@@ -183,7 +183,10 @@ fn the_sound_options_reach_the_clip_as_given() {
 fn a_sound_option_out_of_range_names_the_element_the_option_and_the_value() {
     for (patch, needle) in [
         (json!({ "pan": 2 }), "pan"),
-        (json!({ "playbackRate": 3 }), "playbackRate"),
+        (json!({ "playbackRate": 200 }), "playbackRate"),
+        (json!({ "audioStreamIndex": -1 }), "audioStreamIndex"),
+        (json!({ "loopVolumeCurveBehavior": "bounce" }), "loopVolumeCurveBehavior"),
+        (json!({ "duckUnderVoice": { "depthDb": 5 } }), "depthDb"),
         (json!({ "pitch": 13 }), "pitch"),
         (json!({ "lowpass": 0 }), "lowpass"),
         (json!({ "fadeIn": -1 }), "fadeIn"),
@@ -191,6 +194,40 @@ fn a_sound_option_out_of_range_names_the_element_the_option_and_the_value() {
         let text = error_of("props.tsx", patch.clone());
         assert!(text.contains("<Audio>") && text.contains(needle), "{patch}: {text}");
     }
+}
+
+fn mix_of(props: serde_json::Value) -> Vec<MixClip> {
+    let mut driver = driver("props.tsx");
+    driver.set_props(props).expect("sets props");
+    driver.select(None).expect("selects");
+    driver.step(0).expect("steps");
+    driver.mix_clips()
+}
+
+#[test]
+fn rates_beyond_half_and_double_reach_the_clip() {
+    for rate in [0.25, 4.0] {
+        let clips = clips_of("props.tsx", json!({ "playbackRate": rate }));
+        assert_eq!(clips[0].playback_rate, rate);
+    }
+}
+
+#[test]
+fn the_mix_options_and_voice_ducking_reach_the_clip() {
+    assert_eq!(mix_of(json!({}))[0].mix, ClipMix::default());
+    let given = mix_of(json!({
+        "preservePitch": false,
+        "loopVolumeCurveBehavior": "repeat",
+        "audioStreamIndex": 1,
+        "voice": true,
+    }));
+    let mix = &given[0].mix;
+    assert!(!mix.preserve_pitch && mix.voice && mix.stream_index == 1 && mix.duck.is_none(), "{mix:?}");
+    assert_eq!(mix.loop_curve, LoopCurve::Repeat);
+    assert_eq!(mix_of(json!({ "duckUnderVoice": true }))[0].mix.duck, Some(Duck::default()));
+    let custom = mix_of(json!({ "duckUnderVoice": { "depthDb": -20, "release": 1.5 } }));
+    assert_eq!(custom[0].mix.duck, Some(Duck { depth_db: -20.0, release_s: 1.5, ..Duck::default() }));
+    assert_eq!(mix_of(json!({ "duckUnderVoice": false }))[0].mix.duck, None);
 }
 
 #[test]
@@ -283,18 +320,55 @@ fn a_loudness_target_normalizes_the_mix_within_half_a_unit() {
     write_composition(dir.path(), r#"<Audio src="tone.wav" />"#, 60, Some(-14.0));
     let output = dir.path().join("loud.mp4");
     render_video(dir.path(), &output, 60);
+    let integrated = integrated_lufs(&output);
+    assert!((integrated + 14.0).abs() <= 0.5, "integrated loudness {integrated} LUFS");
+}
+
+fn integrated_lufs(path: &Path) -> f64 {
     let measured = Command::new(ffmpeg_binary())
         .args(["-hide_banner", "-nostats", "-i"])
-        .arg(&output)
+        .arg(path)
         .args(["-map", "0:a", "-af", "ebur128=peak=true", "-f", "null", "-"])
         .output()
         .expect("ffmpeg runs");
     let stderr = String::from_utf8_lossy(&measured.stderr);
     let summary = stderr.split("Integrated loudness:").nth(1).expect("an integrated loudness summary");
     let line = summary.lines().find(|line| line.contains("I:")).expect("an I line");
-    let integrated: f64 =
-        line.split("I:").nth(1).expect("a value").trim().trim_end_matches("LUFS").trim().parse().expect("a number");
+    line.split("I:").nth(1).expect("a value").trim().trim_end_matches("LUFS").trim().parse().expect("a number")
+}
+
+#[test]
+fn an_audio_only_render_is_normalized_to_the_composition_loudness() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("audio-only-loudness");
+    tone(dir.path(), "tone.wav", 440.0, 2.0);
+    write_composition(dir.path(), r#"<Audio src="tone.wav" />"#, 60, Some(-14.0));
+    let output = dir.path().join("loud.wav");
+    render_audio(&RenderJob::new(dir.path().join("video.tsx"), &output)).expect("renders the sound");
+    let integrated = integrated_lufs(&output);
     assert!((integrated + 14.0).abs() <= 0.5, "integrated loudness {integrated} LUFS");
+}
+
+#[test]
+fn an_audio_only_render_writes_only_its_frame_range() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("audio-only-range");
+    tone(dir.path(), "tone.wav", 440.0, 3.0);
+    write_composition(dir.path(), r#"<Audio src="tone.wav" from={45} />"#, 90, None);
+    let output = dir.path().join("range.wav");
+    let mut job = RenderJob::new(dir.path().join("video.tsx"), &output);
+    job.frames = Some(FrameRange::new(30, 59).expect("a range").into());
+    let summary = render_audio(&job).expect("renders the range");
+    assert!((summary.duration_s - 1.0).abs() < 1e-9, "{}", summary.duration_s);
+    let samples = mono_samples(&output);
+    assert!((samples.len() as f64 - 48_000.0).abs() < 480.0, "one second of sound: {}", samples.len());
+    let quiet = samples[..23_000].iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    let loud = samples[25_000..47_000].iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    assert!(quiet < 1e-4 && loud > 0.05, "silent until frame 45, then the tone: {quiet} {loud}");
 }
 
 #[test]
@@ -335,7 +409,7 @@ fn a_playback_rate_shortens_the_sound_and_a_pitch_keeps_its_length() {
     let fast = dir.path().join("fast.m4a");
     let mut doubled = AudioInput::new(&source);
     doubled.playback_rate = 2.0;
-    nsh_media::encode_audio(&fast, &[doubled], 2.0, None, || false).expect("encodes");
+    nsh_media::encode_audio(&fast, &[doubled], 2.0, None, None, || false).expect("encodes");
     let length = mono_samples(&fast).len() as f64;
     assert!((length - 48_000.0).abs() < 4_800.0, "two source seconds at 2x end after one second: {length}");
     assert!(max_volume(&fast, "atrim=end=0.8") > -30.0, "the sound plays through the first second");
@@ -343,9 +417,69 @@ fn a_playback_rate_shortens_the_sound_and_a_pitch_keeps_its_length() {
     let shifted = dir.path().join("shifted.m4a");
     let mut octave = AudioInput::new(&source);
     octave.pitch_semitones = 12.0;
-    nsh_media::encode_audio(&shifted, &[octave], 2.0, None, || false).expect("encodes");
+    nsh_media::encode_audio(&shifted, &[octave], 2.0, None, None, || false).expect("encodes");
     let samples = mono_samples(&shifted);
     assert!((samples.len() as f64 - 96_000.0).abs() < 4_800.0, "the length is kept: {}", samples.len());
     let up = crossings(&samples) as f64;
     assert!((up - 3_520.0).abs() < 176.0, "an octave up doubles the 440 Hz crossings: {up}");
+}
+
+fn rms(samples: &[f32]) -> f64 {
+    (samples.iter().map(|sample| f64::from(*sample).powi(2)).sum::<f64>() / samples.len() as f64).sqrt()
+}
+
+#[test]
+fn music_under_a_voice_ducks_by_its_depth_in_an_ffmpeg_render() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("ducking");
+    tone(dir.path(), "music.wav", 440.0, 3.0);
+    let status = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "1"])
+        .arg(dir.path().join("voice.wav"))
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    write_composition(
+        dir.path(),
+        r#"<Audio src="music.wav" duckUnderVoice /><Audio src="voice.wav" voice from={30} trimEnd={0.5} />"#,
+        90,
+        None,
+    );
+    let output = dir.path().join("ducked.wav");
+    render_audio(&RenderJob::new(dir.path().join("video.tsx"), &output)).expect("renders the sound");
+    let samples = mono_samples(&output);
+    let open = rms(&samples[4_800..24_000]);
+    let ducked = rms(&samples[52_800..67_200]);
+    let decibels = 20.0 * (ducked / open).log10();
+    assert!((decibels + 12.0).abs() < 0.5, "the music sits 12 dB down under the voice: {decibels:.2} dB");
+    let back = rms(&samples[124_800..139_200]);
+    assert!((20.0 * (back / open).log10()).abs() < 0.5, "the music comes back after the release");
+}
+
+#[test]
+fn a_quarter_speed_tape_and_a_second_stream_render_through_ffmpeg() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("tape");
+    let status = Command::new(ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=1760:duration=1", "-map", "0:a", "-map", "1:a", "-c:a", "aac"])
+        .arg(dir.path().join("two.m4a"))
+        .status()
+        .expect("ffmpeg runs");
+    assert!(status.success());
+    write_composition(
+        dir.path(),
+        r#"<Audio src="two.m4a" audioStreamIndex={1} playbackRate={0.25} preservePitch={false} />"#,
+        60,
+        None,
+    );
+    let output = dir.path().join("tape.wav");
+    render_audio(&RenderJob::new(dir.path().join("video.tsx"), &output)).expect("renders the sound");
+    let samples = mono_samples(&output);
+    let crossings = crossings(&samples[4_800..91_200]) as f64;
+    assert!((crossings - 2.0 * 440.0 * 1.8).abs() < 40.0, "1760 Hz at quarter tape speed is 440 Hz: {crossings}");
 }

@@ -84,6 +84,24 @@ fn audio_beats(args: &Value, kit: &Kit) -> Result<Value, String> {
     Ok(json!({ "bpm": round(beats.bpm, 100.0), "beats": times }))
 }
 
+pub(crate) struct FileBeats {
+    pub(crate) seconds: f64,
+    pub(crate) bpm: f64,
+    pub(crate) beats: Vec<f64>,
+    pub(crate) onsets: Vec<f64>,
+}
+
+pub(crate) fn file_beats(path: &std::path::Path) -> Result<FileBeats, nsh_media::MediaError> {
+    let pcm = decode_mono(path, RATE)?;
+    let tracked = beats::track(&pcm.samples, pcm.sample_rate);
+    Ok(FileBeats {
+        seconds: pcm.seconds(),
+        bpm: round(tracked.bpm, 100.0),
+        beats: tracked.times.iter().map(|&time| round(time, 1000.0)).collect(),
+        onsets: beats::onsets(&pcm.samples, pcm.sample_rate).iter().map(|&time| round(time, 1000.0)).collect(),
+    })
+}
+
 fn audio_silences(args: &Value, kit: &Kit) -> Result<Value, String> {
     const NAME: &str = "audio-silences";
     let pcm = source(args, NAME, kit)?;
