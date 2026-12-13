@@ -1,6 +1,3 @@
-//! The starter templates: each one compiles and paints its middle frame in every
-//! frame shape, at the orientation of that shape.
-
 use std::{
     io::BufReader,
     path::{Path, PathBuf},
@@ -24,7 +21,6 @@ fn decode_png(path: &Path) -> (u32, u32, Vec<u8>) {
     (info.width, info.height, buffer)
 }
 
-/// True when at least one pixel in 100 differs from the top-left pixel by more than a few levels.
 fn paints_something(pixels: &[u8]) -> bool {
     let corner = &pixels[..4];
     let differing = pixels
