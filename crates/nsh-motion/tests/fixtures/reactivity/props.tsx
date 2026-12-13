@@ -1,12 +1,22 @@
 import { mount, View } from "nsh";
 import {
   AbsoluteFill,
+  AnimatedText,
   Arrow,
   Circle,
   Composition,
+  Counter,
+  GradientText,
+  HighlightText,
   Line,
   Morph,
+  NumberWheel,
+  OutlineText,
+  RollingText,
   RoughUnderline,
+  Scramble,
+  Typewriter,
+  UnderlineText,
   useCurrentFrame,
 } from "nsh-motion";
 
@@ -49,6 +59,16 @@ function Case(props: Props) {
   if (props.kind === "arrow") return <Arrow from={[40, 150]} to={[280, 30]} stroke={RED} strokeWidth={8} dash={pick<number[]>([], [14, 10])} join={pick<"round" | "miter">("round", "miter")} />;
   if (props.kind === "morph") return <Morph from="M 40 90 L 280 90" to="M 40 40 L 280 140" progress={0.5} stroke={pick(RED, GREEN)} strokeWidth={10} />;
   if (props.kind === "rough") return <RoughUnderline x={pick(20, 60)} y={pick(60, 120)} width={pick(80, 200)} roughness={pick(0, 6)} stroke={RED} strokeWidth={8} />;
+  if (props.kind === "counter") return <Counter from={pick(0, 500)} to={pick(10, 9000)} durationInFrames={1} color={pick(WHITE, GREEN)} fontSize={48} />;
+  if (props.kind === "animated") return <AnimatedText color={pick(WHITE, GREEN)} fontSize={40} duration={1}>Hello world</AnimatedText>;
+  if (props.kind === "gradient") return <GradientText colors={pick([RED, BLUE], [GREEN, WHITE])} fontSize={48}>Hello</GradientText>;
+  if (props.kind === "outline") return <OutlineText color={pick(WHITE, GREEN)} strokeColor={pick(BLUE, RED)} fontSize={48}>Hello</OutlineText>;
+  if (props.kind === "highlight") return <HighlightText highlight={pick(RED, GREEN)} duration={1} fontSize={40}>Hello world</HighlightText>;
+  if (props.kind === "underline") return <UnderlineText lineColor={pick(RED, GREEN)} duration={1} fontSize={40}>Hello world</UnderlineText>;
+  if (props.kind === "typewriter") return <Typewriter color={pick(WHITE, GREEN)} speed={60} fontSize={40}>Hello</Typewriter>;
+  if (props.kind === "scramble") return <Scramble color={pick(WHITE, GREEN)} fontSize={40}>Hello</Scramble>;
+  if (props.kind === "wheel") return <NumberWheel from={0} to={pick(10, 99)} durationInFrames={1} color={pick(WHITE, GREEN)} fontSize={48} />;
+  if (props.kind === "rolling") return <RollingText from="cat" to="dog" duration={2} color={pick(WHITE, GREEN)} fontSize={48} />;
   throw new Error(`no case ${props.kind}`);
 }
 

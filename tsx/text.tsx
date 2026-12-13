@@ -294,6 +294,10 @@ function inked(value: TextLayout | null): Placed[] {
   return value.units.flatMap((unit, index) => (unit.text.trim() === "" ? [] : [{ unit, index }]));
 }
 
+function colored(font: Font, props: TextFont): () => Font {
+  return () => ({ ...font, color: props.color });
+}
+
 function kitArgs(
   font: Font,
   text: string,
@@ -506,6 +510,7 @@ export function AnimatedText(props: AnimatedTextProps): JSX.Element {
   const duration = positive(component, "duration", props.duration ?? 18);
   const delay = atLeast(component, "delay", props.delay ?? 0, 0);
   const frame = FrameContext().frame;
+  const painted = colored(font, props);
   const layout = useKit<TextLayout | null>(
     "text-units",
     kitArgs(font, text, {
@@ -517,14 +522,14 @@ export function AnimatedText(props: AnimatedTextProps): JSX.Element {
   );
   return (
     <View style={containerStyle(layout())}>
-      <If when={layout() === null}>{() => <Text style={textStyle(font)}>{text}</Text>}</If>
+      <If when={layout() === null}>{() => <Text style={textStyle(painted())}>{text}</Text>}</If>
       <If when={layout() !== null}>
         {() => (
           <View style={FILL}>
             {inked(layout()).map(({ unit, index }) => (
               <Text
                 style={{
-                  ...placedStyle(unit, font),
+                  ...placedStyle(unit, painted()),
                   ...poseStyle(poseFor(preset, frame(), delay + index * stagger, duration, font.fontSize), font.fontSize),
                 }}
               >
@@ -579,6 +584,7 @@ export function Typewriter(props: TypewriterProps): JSX.Element {
   const perCharacter = fps / speed;
   const blink = Math.max(1, Math.round(fps / 2));
   const frame = FrameContext().frame;
+  const painted = colored(font, props);
   const layout = useKit<TextLayout | null>(
     "text-units",
     kitArgs(font, text, { by: "char", maxWidth: optionalPositive(component, "maxWidth", props.maxWidth) }),
@@ -586,17 +592,17 @@ export function Typewriter(props: TypewriterProps): JSX.Element {
   );
   return (
     <View style={containerStyle(layout())}>
-      <If when={layout() === null}>{() => <Text style={textStyle(font)}>{text}</Text>}</If>
+      <If when={layout() === null}>{() => <Text style={textStyle(painted())}>{text}</Text>}</If>
       <If when={layout() !== null}>
         {() => (
           <View style={FILL}>
             {inked(layout()).map(({ unit, index }) => (
-              <Text style={{ ...placedStyle(unit, font), opacity: frame() >= delay + index * perCharacter ? 1 : 0 }}>
+              <Text style={{ ...placedStyle(unit, painted()), opacity: frame() >= delay + index * perCharacter ? 1 : 0 }}>
                 {unit.text}
               </Text>
             ))}
             {cursor === false ? null : (
-              <Text style={cursorStyle(layout(), frame(), delay, perCharacter, blink, font)}>{cursor}</Text>
+              <Text style={cursorStyle(layout(), frame(), delay, perCharacter, blink, painted())}>{cursor}</Text>
             )}
           </View>
         )}
@@ -616,8 +622,9 @@ function formatCount(value: number, decimals: number, separators: string, prefix
 export function Counter(props: CounterProps): JSX.Element {
   const component = "Counter";
   const font = resolveFont(component, props);
-  const from = finite(component, "from", props.from ?? 0);
-  const to = finite(component, "to", props.to);
+  const painted = colored(font, props);
+  const from = (): number => finite(component, "from", props.from ?? 0);
+  const to = (): number => finite(component, "to", props.to);
   const duration = positive(component, "durationInFrames", props.durationInFrames ?? 60);
   const delay = atLeast(component, "delay", props.delay ?? 0, 0);
   const decimals = whole(component, "decimals", props.decimals ?? 0, 0);
@@ -629,8 +636,8 @@ export function Counter(props: CounterProps): JSX.Element {
   const frame = FrameContext().frame;
   const show = props.format ?? ((value: number) => formatCount(value, decimals, separators, prefix, suffix));
   return (
-    <Text style={textStyle(font)}>
-      {show(interpolate(frame(), [delay, delay + duration], [from, to], { easing, extrapolateLeft: "clamp", extrapolateRight: "clamp" }))}
+    <Text style={textStyle(painted())}>
+      {show(interpolate(frame(), [delay, delay + duration], [from(), to()], { easing, extrapolateLeft: "clamp", extrapolateRight: "clamp" }))}
     </Text>
   );
 }
@@ -647,8 +654,7 @@ function wheelPosition(scaled: number, place: number): number {
 export function NumberWheel(props: NumberWheelProps): JSX.Element {
   const component = "NumberWheel";
   const font = resolveFont(component, props);
-  const from = atLeast(component, "from", props.from ?? 0, 0);
-  const to = atLeast(component, "to", props.to, 0);
+  const painted = colored(font, props);
   const duration = positive(component, "durationInFrames", props.durationInFrames ?? 60);
   const delay = atLeast(component, "delay", props.delay ?? 0, 0);
   const decimals = whole(component, "decimals", props.decimals ?? 0, 0);
@@ -658,26 +664,40 @@ export function NumberWheel(props: NumberWheelProps): JSX.Element {
   const lineHeight = font.lineHeight > 0 ? font.lineHeight : font.fontSize * 1.2;
   const easing = props.easing ?? easeOutCubic;
   const scale = 10 ** decimals;
-  if (Math.max(from, to) * scale > Number.MAX_SAFE_INTEGER) {
-    fail(component, `from ${from} and to ${to} with ${decimals} decimals need more digits than a number keeps`);
-  }
-  const startScaled = Math.round(from * scale);
-  const endScaled = Math.round(to * scale);
-  const top = Math.max(Math.floor(Math.log10(Math.max(startScaled, endScaled, 1))), decimals);
+  const scaledRange = (): [number, number] => {
+    const from = atLeast(component, "from", props.from ?? 0, 0);
+    const to = atLeast(component, "to", props.to, 0);
+    if (Math.max(from, to) * scale > Number.MAX_SAFE_INTEGER) {
+      fail(component, `from ${from} and to ${to} with ${decimals} decimals need more digits than a number keeps`);
+    }
+    return [Math.round(from * scale), Math.round(to * scale)];
+  };
+  const top = Math.max(Math.floor(Math.log10(Math.max(...scaledRange(), 1))), decimals);
   const frame = FrameContext().frame;
-  const scaledAt = (): number =>
-    interpolate(frame(), [delay, delay + duration], [startScaled, endScaled], {
+  const scaledAt = (): number => {
+    const range = scaledRange();
+    if (Math.max(...range) >= 10 ** (top + 1)) {
+      fail(component, `from and to must fit the ${top + 1} wheels made at mount`);
+    }
+    return interpolate(frame(), [delay, delay + duration], range, {
       easing,
       extrapolateLeft: "clamp",
       extrapolateRight: "clamp",
     });
-  const digitStyle: ViewStyle = { ...textStyle(font), width: digitWidth, height: lineHeight, lineHeight, textAlign: "center" };
+  };
+  const digitStyle = (): ViewStyle => ({
+    ...textStyle(painted()),
+    width: digitWidth,
+    height: lineHeight,
+    lineHeight,
+    textAlign: "center",
+  });
   const digits = Array.from({ length: 11 }, (_, index) => index % 10);
   const column = (place: number): JSX.Element => (
     <View style={{ width: digitWidth, height: lineHeight, overflow: "hidden" }}>
       <View style={{ width: digitWidth, translate: [0, -wrapBy(wheelPosition(scaledAt(), place), 10) * lineHeight] }}>
         {digits.map((digit) => (
-          <Text style={digitStyle}>{String(digit)}</Text>
+          <Text style={digitStyle()}>{String(digit)}</Text>
         ))}
       </View>
     </View>
@@ -685,9 +705,9 @@ export function NumberWheel(props: NumberWheelProps): JSX.Element {
   const cells: JSX.Element[] = [];
   for (let place = top; place >= 0; place--) {
     const exponent = place - decimals;
-    if (exponent === -1) cells.push(<Text style={{ ...textStyle(font), width: font.fontSize * 0.3 }}>.</Text>);
+    if (exponent === -1) cells.push(<Text style={{ ...textStyle(painted()), width: font.fontSize * 0.3 }}>.</Text>);
     if (exponent >= 0 && exponent % 3 === 2 && place < top && separators !== "") {
-      cells.push(<Text style={{ ...textStyle(font), width: font.fontSize * 0.3 }}>{separators}</Text>);
+      cells.push(<Text style={{ ...textStyle(painted()), width: font.fontSize * 0.3 }}>{separators}</Text>);
     }
     cells.push(column(place));
   }
@@ -714,7 +734,8 @@ export function Scramble(props: ScrambleProps): JSX.Element {
   const characters = Array.from(text);
   const resolveAt = characters.map((_, index) => delay + ((index + 1) * duration) / characters.length);
   const frame = FrameContext().frame;
-  return <Text style={textStyle(font)}>{scrambled(characters, resolveAt, charset, frame())}</Text>;
+  const painted = colored(font, props);
+  return <Text style={textStyle(painted())}>{scrambled(characters, resolveAt, charset, frame())}</Text>;
 }
 
 function canvasFont(font: Font): string {
@@ -736,8 +757,6 @@ export function OutlineText(props: OutlineTextProps): JSX.Element {
   const font = resolveFont(component, props);
   const strokeWidth = atLeast(component, "strokeWidth", props.strokeWidth ?? font.fontSize * 0.06, 0);
   const pad = strokeWidth + font.fontSize * 0.1;
-  const fill = props.color ?? "#ffffff";
-  const stroke = props.strokeColor ?? "#000000";
   const layout = geometry(font, text, "char", {});
   return (
     <View style={containerStyle(layout())}>
@@ -749,11 +768,11 @@ export function OutlineText(props: OutlineTextProps): JSX.Element {
           context.textBaseline = "alphabetic";
           context.lineJoin = "round";
           context.lineWidth = strokeWidth * 2;
-          context.strokeStyle = stroke;
+          context.strokeStyle = props.strokeColor ?? "#000000";
           for (const unit of value.units) {
             context.strokeText(unit.text, pad + unit.x, pad + unit.y + value.ascent);
           }
-          context.fillStyle = fill;
+          context.fillStyle = props.color ?? "#ffffff";
           for (const unit of value.units) {
             context.fillText(unit.text, pad + unit.x, pad + unit.y + value.ascent);
           }
@@ -767,8 +786,12 @@ export function GradientText(props: GradientTextProps): JSX.Element {
   const component = "GradientText";
   const text = content(component, props.children);
   const font = resolveFont(component, props);
-  const colors = props.colors ?? ["#f472b6", "#38bdf8", "#a3e635"];
-  if (colors.length < 2) fail(component, "colors needs at least two colors");
+  const colorsOf = (): string[] => {
+    const colors = props.colors ?? ["#f472b6", "#38bdf8", "#a3e635"];
+    if (colors.length < 2) fail(component, "colors needs at least two colors");
+    return colors;
+  };
+  colorsOf();
   const angle = finite(component, "angle", props.angle ?? 0);
   const shift = finite(component, "shift", props.shift ?? 0);
   const pad = font.fontSize * 0.1;
@@ -780,6 +803,7 @@ export function GradientText(props: GradientTextProps): JSX.Element {
         style={canvasPlacement(layout(), pad)}
         draw={(context: CanvasRenderingContext2D) => {
           const value = layout();
+          const colors = colorsOf();
           const radians = (angle * Math.PI) / 180;
           const dx = Math.cos(radians);
           const dy = Math.sin(radians);
@@ -817,12 +841,12 @@ export function HighlightText(props: HighlightTextProps): JSX.Element {
   const component = "HighlightText";
   const text = content(component, props.children);
   const font = resolveFont(component, props);
-  const highlight = props.highlight ?? "#facc15";
   const delay = atLeast(component, "delay", props.delay ?? 0, 0);
   const stagger = atLeast(component, "stagger", props.stagger ?? 8, 0);
   const duration = positive(component, "duration", props.duration ?? 14);
   const pad = font.fontSize * 0.14;
   const frame = FrameContext().frame;
+  const painted = colored(font, props);
   const layout = geometry(font, text, "word", {});
   return (
     <View style={containerStyle(layout())}>
@@ -836,12 +860,12 @@ export function HighlightText(props: HighlightTextProps): JSX.Element {
               width: (unit.width + pad * 2) * easeOutCubic(clamp01((frame() - delay - index * stagger) / duration)),
               height: unit.height * 0.72,
               borderRadius: unit.height * 0.2,
-              backgroundColor: highlight,
+              backgroundColor: props.highlight ?? "#facc15",
             }}
           />
         ))}
         {inked(layout()).map(({ unit }) => (
-          <Text style={placedStyle(unit, font)}>{unit.text}</Text>
+          <Text style={placedStyle(unit, painted())}>{unit.text}</Text>
         ))}
       </View>
     </View>
@@ -852,19 +876,19 @@ export function UnderlineText(props: UnderlineTextProps): JSX.Element {
   const component = "UnderlineText";
   const text = content(component, props.children);
   const font = resolveFont(component, props);
-  const lineColor = props.lineColor ?? "#38bdf8";
   const thickness = positive(component, "thickness", props.thickness ?? font.fontSize * 0.07);
   const offset = finite(component, "offset", props.offset ?? font.fontSize * 0.12);
   const delay = atLeast(component, "delay", props.delay ?? 0, 0);
   const stagger = atLeast(component, "stagger", props.stagger ?? 6, 0);
   const duration = positive(component, "duration", props.duration ?? 16);
   const frame = FrameContext().frame;
+  const painted = colored(font, props);
   const layout = geometry(font, text, "word", {});
   return (
     <View style={containerStyle(layout())}>
       <View style={FILL}>
         {inked(layout()).map(({ unit }) => (
-          <Text style={placedStyle(unit, font)}>{unit.text}</Text>
+          <Text style={placedStyle(unit, painted())}>{unit.text}</Text>
         ))}
         {inked(layout()).map(({ unit, index }) => (
           <View
@@ -875,7 +899,7 @@ export function UnderlineText(props: UnderlineTextProps): JSX.Element {
               width: unit.width * easeOutCubic(clamp01((frame() - delay - index * stagger) / duration)),
               height: thickness,
               borderRadius: thickness / 2,
-              backgroundColor: lineColor,
+              backgroundColor: props.lineColor ?? "#38bdf8",
             }}
           />
         ))}
@@ -888,23 +912,23 @@ function extentStyle(width: number, height: number): ViewStyle {
   return { position: "relative", width, height };
 }
 
-function rollCell(unit: TextUnit, font: Font, before: string, after: string, progress: () => number): JSX.Element {
-  const slot = placedStyle({ ...unit, x: 0, y: 0 }, font);
+function rollCell(unit: TextUnit, font: () => Font, before: string, after: string, progress: () => number): JSX.Element {
+  const slot = (): ViewStyle => placedStyle({ ...unit, x: 0, y: 0 }, font());
   return (
     <View
       style={{
         position: "absolute",
         left: unit.x,
         top: unit.y,
-        width: unit.width + font.fontSize,
+        width: unit.width + font().fontSize,
         height: unit.height,
         overflow: "hidden",
       }}
     >
       {before === "" ? null : (
-        <Text style={{ ...slot, translate: [0, -progress() * unit.height], opacity: 1 - progress() }}>{before}</Text>
+        <Text style={{ ...slot(), translate: [0, -progress() * unit.height], opacity: 1 - progress() }}>{before}</Text>
       )}
-      {after === "" ? null : <Text style={{ ...slot, translate: [0, (1 - progress()) * unit.height] }}>{after}</Text>}
+      {after === "" ? null : <Text style={{ ...slot(), translate: [0, (1 - progress()) * unit.height] }}>{after}</Text>}
     </View>
   );
 }
@@ -918,6 +942,7 @@ export function RollingText(props: RollingTextProps): JSX.Element {
   const stagger = atLeast(component, "stagger", props.stagger ?? 2, 0);
   const duration = positive(component, "duration", props.duration ?? 18);
   const frame = FrameContext().frame;
+  const painted = colored(font, props);
   const fromLayout = geometry(font, from, "char", {});
   const toLayout = geometry(font, to, "char", {});
   const progressAt = (index: number): number => clamp01((frame() - delay - index * stagger) / duration);
@@ -931,11 +956,11 @@ export function RollingText(props: RollingTextProps): JSX.Element {
       <View style={FILL}>
         {toLayout().units.map((unit, index) => {
           const before = fromLayout().units[index]?.text ?? "";
-          if (before === unit.text) return <Text style={placedStyle(unit, font)}>{unit.text}</Text>;
-          return rollCell(unit, font, before, unit.text, () => progressAt(index));
+          if (before === unit.text) return <Text style={placedStyle(unit, painted())}>{unit.text}</Text>;
+          return rollCell(unit, painted, before, unit.text, () => progressAt(index));
         })}
         {fromLayout().units.map((unit, index) =>
-          index < toLayout().units.length ? null : rollCell(unit, font, unit.text, "", () => progressAt(index)),
+          index < toLayout().units.length ? null : rollCell(unit, painted, unit.text, "", () => progressAt(index)),
         )}
       </View>
     </View>

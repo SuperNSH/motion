@@ -64,3 +64,53 @@ fn shapes_morph_follows_its_props_after_mount() {
 fn shapes_rough_follows_its_props_after_mount() {
     follows("rough", 2);
 }
+
+#[test]
+fn text_counter_follows_its_props_after_mount() {
+    follows("counter", 2);
+}
+
+#[test]
+fn text_animated_follows_its_props_after_mount() {
+    follows("animated", 2);
+}
+
+#[test]
+fn text_gradient_follows_its_props_after_mount() {
+    follows("gradient", 2);
+}
+
+#[test]
+fn text_outline_follows_its_props_after_mount() {
+    follows("outline", 2);
+}
+
+#[test]
+fn text_highlight_follows_its_props_after_mount() {
+    follows("highlight", 2);
+}
+
+#[test]
+fn text_underline_follows_its_props_after_mount() {
+    follows("underline", 2);
+}
+
+#[test]
+fn text_typewriter_follows_its_props_after_mount() {
+    follows("typewriter", 2);
+}
+
+#[test]
+fn text_scramble_follows_its_props_after_mount() {
+    follows("scramble", 2);
+}
+
+#[test]
+fn text_wheel_follows_its_props_after_mount() {
+    follows("wheel", 2);
+}
+
+#[test]
+fn text_rolling_follows_its_props_after_mount() {
+    follows("rolling", 2);
+}
