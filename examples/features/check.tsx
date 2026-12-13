@@ -149,10 +149,10 @@ const FINDINGS = [
   { severity: "error", code: "MOTION_E001", frames: "frames 0-89", node: '"Launch in 3 days"', message: "text is clipped by the frame edge (left by 40px)" },
   { severity: "warning", code: "MOTION_W001", frames: "frames 0-41", node: "", message: "nothing is drawn but the background for 1.4s" },
   { severity: "warning", code: "MOTION_W005", frames: "frame 0", node: '"legal line"', message: "text is 3.0px, under 2% of the 1080px frame height" },
-  { severity: "warning", code: "MOTION_W006", frames: "frames 30-89", node: '"Subtle subtitle"', message: "text contrast is 1.3:1 against its background, under 3:1" },
+  { severity: "warning", code: "MOTION_W006", frames: "frames 30-89", node: '"Subtle subtitle"', message: "text contrast is 1.3:1 against its background #f8fafc, under 3:1; #6b7280 passes" },
   { severity: "warning", code: "MOTION_W002", frames: "frames 60-209", node: "", message: "the picture does not change for 5.0s" },
   { severity: "warning", code: "MOTION_W007", frames: "frames 90-119", node: '"Summary"', message: "no registered or bundled font draws U+4E2D (中)" },
-  { severity: "warning", code: "MOTION_W003", frames: "frame 180", node: "", message: "one frame changes 5.9% of the picture, 18x the local median: a hard cut or a pop" },
+  { severity: "warning", code: "MOTION_W003", frames: "frame 180", node: "", message: "a 240x135 area changes 41% in one frame while the rest of the picture holds: a pop (look with --crop 960,540,240,135)" },
 ];
 
 function FindingRow(props: { index: number; severity: string; code: string; frames: string; node: string; message: string }) {

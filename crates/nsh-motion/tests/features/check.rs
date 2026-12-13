@@ -130,10 +130,20 @@ fn a_picture_that_holds_still_for_two_seconds_is_frozen() {
 }
 
 #[test]
-fn a_hard_cut_is_a_pop_on_the_frame_it_lands_on() {
+fn a_full_frame_hard_cut_is_not_a_pop() {
     let report = check(fixture("pop.tsx"));
+    assert!(report.findings.iter().all(|finding| finding.code != "MOTION_W003"), "{:?}", report.findings);
+}
+
+#[test]
+fn a_box_that_appears_in_one_frame_is_a_pop_with_a_crop_around_it() {
+    let report = check(fixture("local-pop.tsx"));
     let finding = one(&report, "MOTION_W003", Severity::Warning);
     assert_eq!(finding.frames.expect("a frame").start, 45);
+    let area = finding.region.expect("a crop");
+    assert!(area.x <= 200 && area.x + area.width >= 248 && area.y <= 40, "{area:?}");
+    assert!(area.width * area.height < 320 * 180 / 4, "{area:?}");
+    assert!(finding.message.contains(&format!("--crop {},{},{},{}", area.x, area.y, area.width, area.height)));
 }
 
 #[test]
@@ -364,7 +374,7 @@ fn check_exits_one_on_an_error_and_prints_one_json_object() {
 
 #[test]
 fn check_exits_zero_when_every_finding_is_a_warning() {
-    let entry = fixture("pop.tsx");
+    let entry = fixture("local-pop.tsx");
     let output = run_cli(&["check", entry.to_str().expect("a UTF-8 path")]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(String::from_utf8_lossy(&output.stdout).contains("MOTION_W003"));
