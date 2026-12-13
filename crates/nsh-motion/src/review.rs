@@ -1049,7 +1049,8 @@ fn check_text(
                 SMALL_TEXT_SHARE * 100.0,
                 canvas.height
             );
-            let fix = format!("raise the fontSize to at least {:.0}px", (SMALL_TEXT_SHARE * canvas.height * unit).ceil());
+            let fix =
+                format!("raise the fontSize to at least {:.0}px", (SMALL_TEXT_SHARE * canvas.height * unit).ceil());
             ledger.note(frame, Note::warning(W_SMALL, message).node(node.clone()).region(shown).fix(fix));
         }
         let missing = text.missing(&place.text);
@@ -1103,8 +1104,10 @@ fn check_text(
             && in_caption_zone(visible_area, canvas.height, zone)
         {
             let message = format!("text sits in the bottom {:.0}% kept clear for captions", zone * 100.0);
-            let fix =
-                format!("move the text so its bottom edge sits above y={:.0}", (canvas.height * (1.0 - zone) * unit).floor());
+            let fix = format!(
+                "move the text so its bottom edge sits above y={:.0}",
+                (canvas.height * (1.0 - zone) * unit).floor()
+            );
             ledger.note(frame, Note::warning(W_CAPTION_ZONE, message).node(node.clone()).region(shown).fix(fix));
         }
         if place.opacity >= OPAQUE_TEXT

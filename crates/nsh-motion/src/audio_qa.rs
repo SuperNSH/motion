@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::{
     Cancel, Error, Extensions, FrameSpan,
     render::{MixPlan, MixRequest, mix_plan},
+    timespec::{TimeList, Timeline},
 };
 
 pub(crate) const RATE: u32 = 48_000;
@@ -321,36 +322,6 @@ pub(crate) fn write_waveform(path: &Path, stereo: &[f32], loudness: &Loudness, m
     nsh_media::write_png(path, &frame).map_err(Error::Media)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum TimePoint {
-    Seconds(f64),
-    Frame(u32),
-}
-
-pub(crate) fn parse_times(text: &str) -> Result<Vec<TimePoint>, String> {
-    text.split(',').map(str::trim).map(parse_time).collect()
-}
-
-fn parse_time(text: &str) -> Result<TimePoint, String> {
-    let seconds = |number: &str, scale: f64| {
-        number
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .map(|value| TimePoint::Seconds(value * scale))
-            .ok_or_else(|| format!("{text:?} is not a time: give seconds (1.5s), milliseconds (250ms) or a frame (90)"))
-    };
-    if let Some(number) = text.strip_suffix("ms") {
-        return seconds(number, 0.001);
-    }
-    if let Some(number) = text.strip_suffix('s') {
-        return seconds(number, 1.0);
-    }
-    text.parse::<u32>()
-        .map(TimePoint::Frame)
-        .map_err(|_| format!("{text:?} is not a time: give seconds (1.5s), milliseconds (250ms) or a frame (90)"))
-}
-
 pub(crate) struct AnalyzeJob {
     pub(crate) input: PathBuf,
     pub(crate) frames: Option<FrameSpan>,
@@ -513,20 +484,11 @@ pub(crate) fn analyze_job(job: &AnalyzeJob) -> Result<Value, Error> {
 
 pub(crate) struct AtJob {
     pub(crate) entry: PathBuf,
-    pub(crate) times: Vec<TimePoint>,
+    pub(crate) times: TimeList,
     pub(crate) composition: Option<String>,
     pub(crate) props: Option<Value>,
     pub(crate) extensions: Extensions,
     pub(crate) cancel: Cancel,
-}
-
-const FRAME_EPSILON: f64 = 1e-9;
-
-fn resolve_time(point: TimePoint, fps: f64) -> (f64, u64) {
-    match point {
-        TimePoint::Seconds(seconds) => (seconds, (seconds * fps + FRAME_EPSILON).floor() as u64),
-        TimePoint::Frame(frame) => (f64::from(frame) / fps, u64::from(frame)),
-    }
 }
 
 pub(crate) fn at_job(job: &AtJob) -> Result<Value, Error> {
@@ -534,11 +496,13 @@ pub(crate) fn at_job(job: &AtJob) -> Result<Value, Error> {
     let sources = nsh_media::source_seconds(&plan.inputs);
     let fps = plan.meta.fps;
     let duration_s = plan.duration_s();
+    let timeline = Timeline::new(fps, plan.meta.duration_in_frames, &plan.studio.tracks);
     let times: Vec<Value> = job
         .times
-        .iter()
-        .map(|point| {
-            let (seconds, frame) = resolve_time(*point, fps);
+        .resolve(&timeline)?
+        .into_iter()
+        .map(|frame| {
+            let seconds = f64::from(frame) / fps;
             let clips: Vec<Value> = nsh_media::active_clips(&plan.inputs, &sources, duration_s, seconds)
                 .iter()
                 .map(|active| {
@@ -655,23 +619,5 @@ mod tests {
         let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
         let reader = decoder.read_info().unwrap();
         assert_eq!((reader.info().width, reader.info().height), (1600, 420));
-    }
-
-    #[test]
-    fn a_frame_keeps_its_number_and_a_time_rounds_to_the_frame_it_falls_on() {
-        assert_eq!(resolve_time(TimePoint::Frame(123), 30.0), (4.1, 123));
-        assert_eq!(resolve_time(TimePoint::Seconds(4.1), 30.0), (4.1, 123));
-        assert_eq!(resolve_time(TimePoint::Seconds(4.12), 30.0).1, 123);
-    }
-
-    #[test]
-    fn times_are_seconds_milliseconds_or_frames() {
-        assert_eq!(
-            parse_times("1.5s, 250ms,90").unwrap(),
-            [TimePoint::Seconds(1.5), TimePoint::Seconds(0.25), TimePoint::Frame(90)]
-        );
-        for bad in ["", "abc", "-1s", "1.5"] {
-            assert!(parse_times(bad).is_err(), "{bad}");
-        }
     }
 }

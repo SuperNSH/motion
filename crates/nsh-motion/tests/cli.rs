@@ -1466,6 +1466,32 @@ fn audio_at_lists_the_clips_playing_with_their_file_time_and_duck() {
 }
 
 #[test]
+fn audio_at_takes_scenes_percents_and_clock_times_like_still() {
+    let dir = scratch("audio-at-spec");
+    if !make_tone(&dir.path().join("music.wav"), "sine=frequency=440:duration=4")
+        || !make_tone(&dir.path().join("voice.wav"), "sine=frequency=880:duration=1")
+    {
+        return;
+    }
+    let entry = write_mix_entry(dir.path());
+    let output = run(Command::new(binary())
+        .args(["audio", "at"])
+        .arg(&entry)
+        .args(["Intro@50%,0:01.5,50%,start,end", "--json"]));
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let report = last_json(&output);
+    let frames: Vec<u64> = report["times"]
+        .as_array()
+        .expect("times")
+        .iter()
+        .map(|time| time["frame"].as_u64().expect("a frame"))
+        .collect();
+    assert_eq!(frames, [15, 45, 45, 0, 89], "{report}");
+    assert_eq!(report["times"][1]["seconds"], 1.5);
+    assert_eq!(report["times"][0]["clips"].as_array().unwrap().len(), 2, "music and voice in the intro: {report}");
+}
+
+#[test]
 fn audio_beats_prints_the_tempo_beats_and_onsets_of_a_file() {
     let clicks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio_data/clicks-120.wav");
     let output = run(Command::new(binary()).args(["audio", "beats"]).arg(&clicks).arg("--json"));

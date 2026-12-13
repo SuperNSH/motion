@@ -316,7 +316,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "entry": { "type": "string" },
-                    "times": { "type": "string", "description": "Comma separated: seconds (1.5s), milliseconds (250ms) or frames (90)." },
+                    "times": { "type": "string", "description": "Comma separated: 90, 1.5s, 1:05.5, 50%, start, end, Intro or Intro@50%." },
                     "composition": { "type": "string" },
                     "props": { "type": "object" },
                 },
@@ -532,7 +532,7 @@ fn audio_analyze_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) ->
 fn audio_at_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
     let job = audio_qa::AtJob {
         entry: confined(cwd, required_text(arguments, "entry")?, true)?,
-        times: audio_qa::parse_times(required_text(arguments, "times")?)?,
+        times: required_text(arguments, "times")?.parse()?,
         composition: optional_text(arguments, "composition")?.map(str::to_owned),
         props: props_argument(arguments)?,
         extensions: extensions.clone(),
@@ -1371,6 +1371,19 @@ mod tests {
         assert_eq!(report["times"][1]["clips"][0]["fileSeconds"], 0.5, "{report}");
         let (is_error, _) = call_in(dir.path(), "audio_at", json!({ "entry": "video.tsx", "times": "soon" }));
         assert!(is_error);
+        std::fs::write(
+            dir.path().join("scenes.tsx"),
+            "import { mount } from \"nsh\";\nimport { Audio, Composition, Sequence } from \"nsh-motion\";\n\nfunction Scene() {\n  return <Sequence name=\"Intro\" from={0} durationInFrames={30}><Audio src=\"tone.wav\" /></Sequence>;\n}\n\nmount(() => <Composition id=\"main\" width={320} height={180} fps={30} durationInFrames={60} component={Scene} />);\n",
+        )
+        .unwrap();
+        let (is_error, report) =
+            call_in(dir.path(), "audio_at", json!({ "entry": "scenes.tsx", "times": "Intro@50%,75%,end" }));
+        assert!(!is_error, "{report}");
+        let frames: Vec<&Value> =
+            report["times"].as_array().expect("times").iter().map(|time| &time["frame"]).collect();
+        assert_eq!(frames, [15, 44, 59], "{report}");
+        assert_eq!(report["times"][0]["clips"][0]["fileSeconds"], 0.5, "{report}");
+        assert_eq!(report["times"][1]["clips"].as_array().expect("clips").len(), 0, "{report}");
     }
 
     #[test]

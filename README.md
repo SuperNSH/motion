@@ -247,7 +247,7 @@ stdout; a failure prints an `error` line with its `code`. Other messages go to s
 
 ### `nsh-motion audio analyze|at|beats`
 
-`audio analyze <entry-or-file>` reports integrated loudness, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each `<Sequence>`'s loudness; `--waveform out.png` draws the mix. `audio at <entry> 1.5s,90` lists the clips playing at those times with their file time, gain, duck, rate and pan. `audio beats <file>` prints tempo, beats and onsets. All take `--json`. See `skills/nsh-motion/reference/audio.md`.
+`audio analyze <entry-or-file>` reports integrated loudness, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each `<Sequence>`'s loudness; `--waveform out.png` draws the mix. `audio at <entry> Intro@50%,1:05.5,90,end` lists the clips playing at those times (the same time grammar as `still`) with their file time, gain, duck, rate and pan. `audio beats <file>` prints tempo, beats and onsets. All take `--json`. See `skills/nsh-motion/reference/audio.md`.
 
 ### `nsh-motion skill [AREA] [-o SKILL.md] [--force]`
 

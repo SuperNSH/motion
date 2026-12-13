@@ -178,8 +178,10 @@ struct AudioAnalyzeArgs {
 struct AudioAtArgs {
     #[arg(help = "The TSX entry: a file, or an app directory whose nsh.json names one.")]
     entry: PathBuf,
-    #[arg(help = "Comma separated times: seconds (1.5s), milliseconds (250ms) or frames (90).")]
-    times: String,
+    #[arg(
+        help = "Comma separated times: frames (90), times (1.5s, 250ms, 1:05.5), percents (50%), start, end, scenes (Intro) or scene offsets (Intro@50%)."
+    )]
+    times: TimeList,
     #[arg(long, help = "The composition id; defaults to the first registered one.")]
     composition: Option<String>,
     #[arg(long, help = "A JSON object, or @file.json, merged over the composition's defaultProps.")]
@@ -1371,7 +1373,7 @@ fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Res
         AudioCmd::At(args) => {
             let job = audio_qa::AtJob {
                 entry: args.entry,
-                times: audio_qa::parse_times(&args.times).map_err(Error::invalid)?,
+                times: args.times,
                 composition: args.composition,
                 props: parse_props(args.props.as_deref())?,
                 extensions: extensions.clone(),
