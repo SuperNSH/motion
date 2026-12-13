@@ -591,7 +591,7 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       bodyFamily: "Inter",
       bodyWeight: 400,
       bodyLineHeight: 1.45,
-      monoFamily: "Space Grotesk",
+      monoFamily: "JetBrains Mono",
       monoTracking: 0.1,
       scale: { hero: 120, h1: 80, h2: 52, body: 30, label: 20, caption: 16 },
     },
