@@ -9,6 +9,9 @@ import {
   interpolate,
   useCurrentFrame,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -16,10 +19,14 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 540;
 
-const PAPER = "#fff7ed";
-const INK = "#1c1917";
-const ACCENT = "#ea580c";
-const TRACK = "#fed7aa";
+const STYLE: StyleId = "risograph-cobalt";
+const S = stylePresets[STYLE];
+
+const PAPER = S.palette.ground;
+const INK = S.palette.ink;
+const ACCENT = S.palette.accent;
+const TRACK = S.palette.surfaceAlt;
+const DISPLAY = S.typography.displayFamily;
 const KICKER = "TOP 5";
 const TITLE = "Five habits for faster video edits";
 const ITEMS = [
@@ -86,11 +93,11 @@ function Row(props: { index: number; text: string; width: number; stacked: boole
   return (
     <Animate in="fade-right" inFrames={18} delay={start - 10}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: ROW_NUMBER_GAP }}>
-        <Text style={{ color: ACCENT, fontSize: 56, fontWeight: 800, width: ROW_NUMBER_WIDTH }}>
+        <Text style={{ color: ACCENT, fontFamily: DISPLAY, fontSize: 56, fontWeight: S.typography.displayWeight, width: ROW_NUMBER_WIDTH }}>
           {String(props.index + 1).padStart(2, "0")}
         </Text>
         <View style={{ gap: ROW_TEXT_GAP, width: props.width }}>
-          <Text style={{ color: INK, fontSize: props.stacked ? 40 : 50, fontWeight: 700 }}>{props.text}</Text>
+          <Text style={{ color: INK, fontFamily: S.typography.bodyFamily, fontSize: props.stacked ? 40 : 50, fontWeight: 700 }}>{props.text}</Text>
           <View style={{ width: props.width, height: ROW_BAR, borderRadius: 3, backgroundColor: TRACK }}>
             <View style={{ width: fill(), height: ROW_BAR, borderRadius: 3, backgroundColor: ACCENT }} />
           </View>
@@ -120,17 +127,17 @@ function Video(props: Props) {
   const rowsEnd = FIRST_ROW + props.items.length * ROW_FRAMES;
   const callToAction = () => (
     <Animate in="fade-up" inFrames={18} delay={rowsEnd - 20}>
-      <CallToAction label={CTA} theme={{ accent: ACCENT, background: "#ffffff" }} />
+      <CallToAction label={CTA} theme={{ accent: ACCENT, background: S.palette.accentInk }} />
     </Animate>
   );
   return (
     <AbsoluteFill style={{ backgroundColor: PAPER, padding: pad, flexDirection: stacked ? "column" : "row", gap: stacked ? STACK_GAP : pad, alignItems: stacked ? "flex-start" : "center", justifyContent: stacked ? "center" : "flex-start" }}>
       <View style={{ flexShrink: 0, width: headerWidth, gap: HEADER_GAP, justifyContent: "center" }}>
         <Animate in="fade-up" inFrames={18}>
-          <Text style={{ color: ACCENT, fontSize: 32, fontWeight: 800, letterSpacing: 6 }}>{KICKER}</Text>
+          <Text style={{ color: ACCENT, fontFamily: DISPLAY, fontSize: 32, fontWeight: S.typography.displayWeight, letterSpacing: 6 }}>{KICKER}</Text>
         </Animate>
         <Animate in="fade-up" inFrames={22} delay={8}>
-          <Text style={{ color: INK, fontSize: titleSize, fontWeight: 800, letterSpacing: -2 }}>{props.title}</Text>
+          <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: titleSize, fontWeight: S.typography.displayWeight, letterSpacing: -2 }}>{props.title}</Text>
         </Animate>
         {stacked ? null : callToAction()}
       </View>
@@ -145,6 +152,14 @@ function Video(props: Props) {
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={listicleSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={listicleSchema} component={Styled} />
 ));

@@ -10,7 +10,7 @@ Every chart takes these (the first group is what each chart's props type extends
 |---|---|---|---|
 | `width`, `height` | number | per chart, see the table below | Size in points, read at mount. A chart whose plot would be under 40 points throws, naming the chart. |
 | `title`, `subtitle`, `caption` | string | none | Heading, line under it, and a note at the bottom left. |
-| `theme` | `"light" \| "dark"` | `"dark"` | Ink and categorical colors for the surface. Other values throw. |
+| `theme` | `"light" \| "dark" \| StylePreset \| CustomChartPalette` | the `<ThemeProvider>` style, else `"dark"` | Ink, categorical colors and font. A palette's `mode` picks the base inks it overrides; its colors are `#rrggbb`. Other values throw. See `reference/styles.md`. |
 | `progress` | number or `() => number` | eases out over 45 frames | 0 to 1. A number outside 0 to 1 is clamped; NaN or infinity throws. |
 | `valueFormat` | `NumberFormat` | `formatNumber` defaults | How values are written. |
 | `legend` | boolean | on for two or more series | Series names with their colors under the heading. |

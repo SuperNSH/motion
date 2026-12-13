@@ -11,7 +11,7 @@ nsh-motion turns a TSX file into a video. Every frame is computed from its frame
 
 A plain render (MP4 or MOV) needs no ffmpeg. GIF, `inspect`, `<Video>` and Opus audio need `ffmpeg` and `ffprobe` on PATH, or set `FFMPEG` and `FFPROBE`. The audio analysis hooks and components (`useAudioData`, `useBeats`, `Spectrum`, `BeatPulse` and the rest) need `ffmpeg` too.
 
-1. Scaffold: `nsh-motion init my-video` writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `my-video/`. It refuses to replace existing files unless you pass `--force`. Pick a starting point with `--template NAME` (`nsh-motion init --list` prints the 20 names with their lengths) and a frame with `--format 16:9|9:16|1:1`.
+1. Scaffold: `nsh-motion init my-video` writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `my-video/`. It refuses to replace existing files unless you pass `--force`. Pick a starting point with `--template NAME` (`nsh-motion init --list` prints the 20 names with their lengths), a frame with `--format 16:9|9:16|1:1`, and an art style with `--style NAME` (one of the ten `STYLE_IDS`).
 2. Write the composition in `my-video/video.tsx`: one `mount(() => <Composition ... />)` per file.
 3. Check that it registers: `nsh-motion compositions my-video/video.tsx` must print your id. If it prints only the file name, nothing is mounted. This command does not run components, so runtime errors appear in step 4.
 4. Render 3 to 6 key stills. Run `mkdir -p my-video/out`, then `nsh-motion still my-video/video.tsx --frame 45 -o my-video/out/f45.png`. Always include frame 0, the last frame (`durationInFrames - 1`) and a frame in each beat or transition. `--props '{"title":"Launch"}'` changes the content; `--scale 0.5` renders faster.
@@ -273,9 +273,9 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 ## API
 
 Import these from `"nsh-motion"`. This table is the core. More features have their own pages: run
-`nsh-motion skill <page>` with `animation`, `timeline`, `timing`, `video`, `data`, `transitions`, `morph`, `captions`, `text`, `tex`, `shapes`, `effects`, `lottie`, `three`, `geo`, `fonts`, `audio`, `voice`, `charts`, `code`, `blocks`, `templates`, `output`, `studio`, `review`.
+`nsh-motion skill <page>` with `animation`, `timeline`, `timing`, `video`, `data`, `transitions`, `morph`, `captions`, `text`, `tex`, `shapes`, `effects`, `lottie`, `three`, `geo`, `fonts`, `audio`, `voice`, `charts`, `code`, `blocks`, `templates`, `output`, `studio`, `review`, `styles`, `story`, `spec`, `craft-motion`, `storyboard`, `genre-launch`, `genre-explainer`, `genre-data`, `genre-vertical`, `genre-three`.
 
-Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `StyleProp`, `InterpolateOptions`, `EasingFn`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`, `TransitionType`, `TransitionTiming`, `LinearTiming`, `SpringTiming`, `CaptionWord`, `CaptionCue`, `CaptionPage`, `CaptionsProps`, `CaptionMode`, `CaptionPreset`, `CaptionPlacement`, `CaptionWordState`, `ChunkCaptionsOptions`, `AnimatedImageProps`, `VideoSource`, `MediaInfo`, `SoundProps`.
+Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `StyleProp`, `InterpolateOptions`, `EasingFn`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`, `TransitionType`, `TransitionTiming`, `LinearTiming`, `SpringTiming`, `CaptionWord`, `CaptionCue`, `CaptionMetadata`, `CaptionPage`, `CaptionsProps`, `CaptionMode`, `CaptionPreset`, `CaptionPlacement`, `CaptionWordState`, `ChunkCaptionsOptions`, `AnimatedImageProps`, `VideoSource`, `MediaInfo`, `SoundProps`, `VoiceDuck`, `LoopVolumeCurveBehavior`, `StyleId`, `StylePreset`, `MotionTheme`, `StylePalette`, `StyleStatus`, `StyleTypography`, `StyleScale`, `StyleSurface`, `StyleMotion`, `StyleCut`, `CubicBezier`, `StyleBackground`, `StyleBackgroundKind`, `StyleCaption`, `StyleRegister`, `CaptionTheme`, `CustomChartPalette`, `ThemeProviderProps`.
 
 | Export | Signature | Notes |
 |---|---|---|
@@ -322,7 +322,7 @@ Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `Seq
 | Maps and diagrams | `<WorldMap>`, `<Globe>`, `<MapRoute>`, `<MapPin>`, `<MapZoom>`, `<FlowChart>`, `<OrgChart>`, `<MindMap>`, `<Sankey>`, `<NetworkGraph>`, `<Gantt>`, `<VennDiagram>`, `<Pyramid>`, `<CycleDiagram>`, `<Isometric>` | See `reference/geo.md`. |
 | Voice-over | `<Narration>`, `<NarrationScene>`, `useScene`, `narrationWords` | Scenes timed by a voice track from `nsh-motion voice`. See `reference/voice.md`. |
 | Fonts | `loadFont`, `useFont`, `loadFontFile` | Fonts by name, from `fonts/`, the machine or Google Fonts. See `reference/fonts.md`. |
-| `Captions` | `<Captions words mode? preset? placement? safeArea? maxLines? maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? spokenStyle? upcomingStyle? renderWord? />` | Shows caption pages. `mode`: `page` (default), `word`, `highlight`, `karaoke`, `reveal`, `pop`, `pill`; `preset`: `bold` (default), `clean`, `news`, `neon`, `tiktok`. Counts time from its `Sequence`. See `reference/captions.md`. |
+| `Captions` | `<Captions words mode? preset? stylePreset? placement? safeArea? maxLines? maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? spokenStyle? upcomingStyle? renderWord? />` | Shows caption pages. `mode`: `page` (default), `word`, `highlight`, `karaoke`, `reveal`, `pop`, `pill`; `preset`: `bold` (default), `clean`, `news`, `neon`, `tiktok`. Counts time from its `Sequence`. See `reference/captions.md`. |
 | `captionPages` | `(words: CaptionWord[], options?: { maxWords?, maxGapMs?, maxEm? }) => CaptionPage[]` | Groups words into pages: 4 words and a 600 ms gap by default. |
 | `parseSrt` | `(text: string) => CaptionWord[]` | Reads SRT cues into words `{ text, startMs, endMs }`. |
 | `parseVtt` | `(text: string) => CaptionWord[]` | Reads WebVTT; the first line must be `WEBVTT`. Inline times are exact. |
@@ -332,6 +332,19 @@ Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `Seq
 | `captionsFromWhisper` | `(json: unknown) => CaptionWord[]` | Reads Whisper JSON word or segment times, in seconds. |
 | `captionsFromOpenAi` | `(json: unknown) => CaptionWord[]` | Reads an OpenAI transcription `verbose_json` with `words`, or its segments. |
 | `captionsFromElevenLabs` | `(json: unknown) => CaptionWord[]` | Reads ElevenLabs speech-to-text words; spacing and audio events are dropped. |
+| `ThemeProvider` | `<ThemeProvider theme={id \| preset}>` | Gives every block, chart, map, diagram and caption below it one art style. Explicit `theme` props still win. See `reference/styles.md`. |
+| `useTheme` | `() => StylePreset` | The nearest provider's style; `editorial-folio` without one. Read it in the component body. |
+| `stylePresets` | `Record<StyleId, StylePreset>` | The ten art styles: palette, type, surfaces, motion, background and captions. |
+| `STYLE_IDS` | `readonly StyleId[]` | The style ids, in `stylePresets` order. |
+| `DEFAULT_STYLE_ID` | `"editorial-folio"` | What `useTheme` and `styleSchema` fall back to. |
+| `resolveStyle` | `(idOrPreset) => StylePreset` | Looks up an id, or checks a custom preset's colors. Throws on an unknown id. |
+| `styleSchema` | `(options?: { default?, description? }) => SchemaType<StyleId>` | A `schema` field so Studio and `--props` pick the style. |
+| `toBlockTheme` | `(style) => BlockTheme` | A style as a block `theme`. |
+| `toChartTheme` | `(style) => CustomChartPalette` | A style as a chart `theme`. |
+| `toGeoTheme` | `(style) => GeoTheme` | A style as a map or diagram `theme`. |
+| `toCaptionTheme` | `(style) => CaptionTheme` | A style's caption look, sized at its `h2`. |
+| `contrastRatio` | `(a: string, b: string) => number` | The WCAG contrast of two `#rrggbb` colours, 1 to 21. |
+| `readableInk` | `(background: string, style) => string` | A text colour from the style that reads on `background` at 4.5:1, or black or white when none does. Use it for text on a status or accent colour. |
 
 ## If you know Remotion
 
@@ -363,10 +376,33 @@ These do not exist in nsh-motion: `staticFile()`, `<Series>`, `<TransitionSeries
 
 A plain image path that cannot load is not an error: the render prints `warning: the image ... is not granted` and draws nothing.
 
-## Layout and design
+## Creative craft and anti-slop gate
 
-- Keep content at least 96 points from every edge of a 1920 by 1080 frame. In a 1080 by 1920 frame, keep text 250 points from the top and bottom, where phone interface covers it.
-- Body text at 1920 by 1080 is 36 points or more, captions at least 28, titles 96 or more. Hold text at least 2 seconds, plus about 0.3 seconds per word.
-- Enter with `spring()` (damping 16 to 20) or `Easing.out(Easing.cubic)`, and leave faster than you entered. Do not use linear motion for anything visible. Move one thing at a time.
-- Check every still for clipped text and boxes that are too small. Give long text a width and `numberOfLines`, or shorten it. Hold each scene at least 1.5 seconds; transitions take 12 to 20 frames.
-- Emoji, Chinese and Arabic draw with the machine's fonts and print a warning. Import a font (`import Brand from "./fonts/Brand.ttf"`) for the same result on every machine.
+Plan before you code: beats in `reference/story.md`, numbers in `reference/spec.md`, motion in
+`reference/craft-motion.md`, stills in `reference/storyboard.md`. Then pick the genre page and a style.
+
+| The ask | Start with | Read | Styles that fit |
+|---|---|---|---|
+| Launch, promo, ad, pitch | `--template product`, `pitch`, `event` | `genre-launch` | `signal-magazine`, `kinetic-broadcast`, `broadside-poster` |
+| Explainer, tutorial, code walkthrough | `--template explainer`, `code` | `genre-explainer` | `atelier-bloom`, `swiss-precision`, `drafting-vellum` |
+| Data story, report, year in review | `--template stats`, `chart`, `bar-race` | `genre-data` | `signal-magazine`, `swiss-precision`, `risograph-cobalt` |
+| Reel, TikTok, Short, quiz, list | `--format 9:16` with `social`, `listicle`, `quiz`, `lyrics` | `genre-vertical` | `neobrutal-zine`, `tactile-candy`, `kinetic-broadcast` |
+| 3D product or hero shot | `Scene3D` inside any template | `genre-three` | Any; match `background` to `palette.ground` |
+| Quote, editorial, podcast | `--template quote`, `podcast`, `news` | `story` | `editorial-folio`, `broadside-poster`, `atelier-bloom` |
+
+Take colours, fonts, radii and timing from one style, `stylePresets[STYLE]` or `useTheme()` under
+`<ThemeProvider theme={STYLE}>`, instead of typing hex values. A video that mixes two styles looks unfinished.
+
+Before the full render, every answer below must be yes:
+
+- Frame 0 shows the hook in words, and the last frame holds the ask with nothing still entering.
+- Content stays at least 96 points from every edge of a 1920 by 1080 frame. In a 1080 by 1920 frame, text stays inside `<SafeArea format="reels">`.
+- Body text at 1920 by 1080 is 36 points or more, captions at least 28, titles 96 or more. Text holds at least 2 seconds, plus about 0.3 seconds per word.
+- Entrances use `spring()` (damping 16 to 20) or `Easing.out(Easing.cubic)`, exits are shorter than entrances, and one thing moves at a time. Nothing visible moves linearly except tickers, counters and progress bars.
+- Every scene holds at least 1.5 seconds; transitions take 12 to 20 frames.
+- Each scene has one focal point and at most one effect (blur, glow, particles or grain).
+- No stock filler: no "Lorem ipsum", no "Welcome to", no "Revolutionary", no spinning logo without a reason, no all-`fade-up` entrances.
+- Every still from step 4 has been read: no clipped text, no overlap, no box too small for its text. Give long text a width and `numberOfLines`, or shorten it.
+- `nsh-motion check` reports no errors. Emoji, Chinese and Arabic draw with the machine's fonts and print a warning; import a font (`import Brand from "./fonts/Brand.ttf"`) for the same result on every machine.
+
+Review the result with the director audit in `reference/review.md`.

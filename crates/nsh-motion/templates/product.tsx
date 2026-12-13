@@ -12,12 +12,18 @@ import {
   Sequence,
   Watermark,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 390;
+
+const STYLE: StyleId = "signal-magazine";
+const S = stylePresets[STYLE];
 
 function Video() {
   const { width, height } = useVideoConfig();
@@ -26,14 +32,14 @@ function Video() {
   const deviceWidth = portrait ? width * 0.8 : width * 0.7;
   const deviceHeight = portrait ? height * 0.66 : height * 0.56;
   const screen = (
-    <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", backgroundColor: "#111c31", gap: 32 * unit }}>
-      <View style={{ width: 360 * unit, height: 96 * unit, borderRadius: 48 * unit, backgroundColor: "#38bdf8", alignItems: "center", justifyContent: "center" }}>
-        <Text style={{ color: "#0b1220", fontSize: 34 * unit, fontWeight: 700 }}>Pay now</Text>
+    <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", backgroundColor: S.palette.surface, gap: 32 * unit }}>
+      <View style={{ width: 360 * unit, height: 96 * unit, borderRadius: 48 * unit, backgroundColor: S.palette.accent, alignItems: "center", justifyContent: "center" }}>
+        <Text style={{ color: S.palette.accentInk, fontSize: 34 * unit, fontWeight: 700 }}>Pay now</Text>
       </View>
     </AbsoluteFill>
   );
   return (
-    <AbsoluteFill style={{ backgroundColor: "#0b1220", backgroundImage: "linear-gradient(135deg, #0b1220 0%, #111827 55%, #05070d 100%)" }}>
+    <AbsoluteFill style={{ backgroundColor: S.palette.ground, backgroundImage: `linear-gradient(135deg, ${S.palette.groundAlt} 0%, ${S.palette.ground} 100%)` }}>
       <Sequence from={0} durationInFrames={90}>
         <AbsoluteFill style={{ justifyContent: "center", alignItems: "center" }}>
           <LogoReveal name="Native Shell" tagline="Motion, from TSX" durationInFrames={90} />
@@ -76,6 +82,14 @@ function Video() {
   );
 }
 
+function Styled() {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Styled} />
 ));

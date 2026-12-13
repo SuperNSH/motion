@@ -9,6 +9,9 @@ import {
   Sequence,
   useCurrentFrame,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -16,8 +19,13 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 480;
 
-const RED = "#e11d48";
-const INK = "#ffffff";
+const STYLE: StyleId = "kinetic-broadcast";
+const S = stylePresets[STYLE];
+
+const RED = S.palette.accent;
+const ON_RED = S.palette.accentInk;
+const INK = S.palette.ink;
+const DISPLAY = S.typography.displayFamily;
 const CHANNEL = "NSH NEWS";
 const CLOCK = "18:04";
 const LIVE = "LIVE";
@@ -46,17 +54,17 @@ const newsSchema = Schema.object({
 type Props = ReturnType<typeof newsSchema.parse>;
 
 function Clock(props: { text: string }) {
-  return <Text style={{ color: INK, fontSize: 34, fontWeight: 700, letterSpacing: 2 }}>{props.text}</Text>;
+  return <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: 34, fontWeight: 700, letterSpacing: 2 }}>{props.text}</Text>;
 }
 
 function Bug(props: Props) {
   return (
     <View style={{ position: "absolute", left: MARGIN, top: 80, flexDirection: "row", alignItems: "center", gap: 18 }}>
       <View style={{ backgroundColor: RED, paddingLeft: 22, paddingRight: 22, paddingTop: 10, paddingBottom: 10 }}>
-        <Text style={{ color: INK, fontSize: 36, fontWeight: 800, letterSpacing: 2 }}>{props.channel}</Text>
+        <Text style={{ color: ON_RED, fontFamily: DISPLAY, fontSize: 36, fontWeight: 700, letterSpacing: 2 }}>{props.channel}</Text>
       </View>
       <View style={{ backgroundColor: INK, paddingLeft: 16, paddingRight: 16, paddingTop: 10, paddingBottom: 10 }}>
-        <Text style={{ color: RED, fontSize: 30, fontWeight: 800, letterSpacing: 3 }}>{LIVE}</Text>
+        <Text style={{ color: S.palette.ground, fontFamily: DISPLAY, fontSize: 30, fontWeight: 700, letterSpacing: 3 }}>{LIVE}</Text>
       </View>
     </View>
   );
@@ -67,10 +75,10 @@ function RundownItem(props: { index: number; headline: string }) {
   const onAir = () => Math.floor(frame() / STORY_FRAMES) === props.index;
   return (
     <View style={{ flexDirection: "row", gap: 22, opacity: onAir() ? 1 : 0.5 }}>
-      <View style={{ width: 6, borderRadius: 3, backgroundColor: onAir() ? RED : "#ffffff55" }} />
+      <View style={{ width: 6, borderRadius: 3, backgroundColor: onAir() ? RED : S.palette.border }} />
       <View style={{ flexShrink: 1, gap: 8 }}>
-        <Text style={{ color: RED, fontSize: 24, fontWeight: 800, letterSpacing: 3 }}>{`STORY ${props.index + 1}`}</Text>
-        <Text style={{ color: INK, fontSize: 30, fontWeight: 700 }}>{props.headline}</Text>
+        <Text style={{ color: RED, fontFamily: DISPLAY, fontSize: 24, fontWeight: 700, letterSpacing: 3 }}>{`STORY ${props.index + 1}`}</Text>
+        <Text style={{ color: INK, fontFamily: S.typography.bodyFamily, fontSize: 30, fontWeight: 600 }}>{props.headline}</Text>
       </View>
     </View>
   );
@@ -97,9 +105,9 @@ function Rundown(props: { portrait: boolean; width: number }) {
 function Ticker() {
   const { width } = useVideoConfig();
   return (
-    <View style={{ position: "absolute", left: 0, bottom: 0, width, height: 96, flexDirection: "row", alignItems: "center", backgroundColor: "#0a0a0a" }}>
+    <View style={{ position: "absolute", left: 0, bottom: 0, width, height: 96, flexDirection: "row", alignItems: "center", backgroundColor: S.palette.surface }}>
       <View style={{ width: 280, height: 96, justifyContent: "center", alignItems: "center", backgroundColor: RED }}>
-        <Text style={{ color: INK, fontSize: 34, fontWeight: 800, letterSpacing: 3 }}>{BREAKING}</Text>
+        <Text style={{ color: ON_RED, fontFamily: DISPLAY, fontSize: 34, fontWeight: 700, letterSpacing: 3 }}>{BREAKING}</Text>
       </View>
       <View style={{ flexGrow: 1, height: 96, justifyContent: "center", overflow: "hidden" }}>
         <Marquee items={TICKER} speed={4} size={36} weight={600} />
@@ -112,8 +120,8 @@ function Video(props: Props) {
   const { width, height } = useVideoConfig();
   const portrait = height > width;
   return (
-    <AbsoluteFill style={{ backgroundColor: "#111827" }}>
-      <AnimatedGradient colors={["#1e293b", "#7f1d1d", "#0f172a"]} speed={0.3} />
+    <AbsoluteFill style={{ backgroundColor: S.palette.ground }}>
+      <AnimatedGradient colors={[S.palette.ground, S.palette.surfaceAlt, S.palette.groundAlt]} speed={0.3} />
       <Bug channel={props.channel} clock={props.clock} />
       <View style={{ position: "absolute", right: MARGIN, top: 80 }}>
         <Clock text={props.clock} />
@@ -136,6 +144,14 @@ function Video(props: Props) {
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={newsSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={newsSchema} component={Styled} />
 ));

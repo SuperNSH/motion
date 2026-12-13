@@ -1,14 +1,12 @@
-//! The starter templates: each one compiles and paints its middle frame in every
-//! frame shape, at the orientation of that shape.
-
 use std::{
     io::BufReader,
     path::{Path, PathBuf},
     process::Command,
 };
 
-use nsh_motion::init::{Aspect, Template, scaffold_with};
+use nsh_motion::init::{Aspect, Style, Template, scaffold_styled, scaffold_with};
 use nsh_motion::render::StillSummary;
+use nsh_motion::review::{self, Source};
 use nsh_motion::{StillJob, render_still};
 
 const SHAPES: [(Aspect, &str); 3] = [(Aspect::Landscape, "16x9"), (Aspect::Portrait, "9x16"), (Aspect::Square, "1x1")];
@@ -24,7 +22,6 @@ fn decode_png(path: &Path) -> (u32, u32, Vec<u8>) {
     (info.width, info.height, buffer)
 }
 
-/// True when at least one pixel in 100 differs from the top-left pixel by more than a few levels.
 fn paints_something(pixels: &[u8]) -> bool {
     let corner = &pixels[..4];
     let differing = pixels
@@ -67,6 +64,59 @@ fn every_template_paints_its_middle_frame_in_every_shape() {
             assert!(paints_something(&pixels), "{name} at {label}: the middle frame is blank");
         }
     }
+}
+
+const STYLED: [&str; 10] =
+    ["quote", "news", "code", "pitch", "lyrics", "event", "social", "listicle", "explainer", "stats"];
+
+#[test]
+fn the_styled_templates_draw_from_style_presets_and_bundled_fonts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+    let mut defaults = Vec::new();
+    for name in STYLED {
+        let source = std::fs::read_to_string(root.join(format!("{name}.tsx"))).expect("the template");
+        assert!(source.contains("stylePresets[STYLE]"), "{name} reads its style from stylePresets");
+        assert!(source.contains("<ThemeProvider theme={STYLE}>"), "{name} gives its style to the blocks");
+        for navy in ["#0b1220", "#0f172a", "#111827", "#111c31", "#05070d"] {
+            assert!(!source.contains(navy), "{name} hardcodes {navy}");
+        }
+        let line = source.lines().find(|line| line.starts_with("const STYLE: StyleId = ")).expect("a style line");
+        defaults.push(line.to_owned());
+    }
+    defaults.sort();
+    defaults.dedup();
+    assert!(defaults.len() >= 8, "the styled templates default to at least eight styles: {defaults:?}");
+}
+
+#[test]
+fn init_style_scaffolds_a_template_in_that_art_style() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut stills = Vec::new();
+    for style in ["editorial-folio", "kinetic-broadcast"] {
+        let project = dir.path().join(style);
+        let output = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
+            .args(["init", "--template", "product", "--style", style])
+            .arg(&project)
+            .output()
+            .expect("the CLI starts");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let source = std::fs::read_to_string(project.join("video.tsx")).expect("video.tsx");
+        assert!(source.contains(&format!("const STYLE: StyleId = \"{style}\";")), "{source}");
+        let still = project.join("middle.png");
+        let mut job = StillJob::new(project.join("video.tsx"), &still);
+        job.frame = Template::Product.info().frames / 2;
+        job.scale = SCALE;
+        render_still(&job).unwrap_or_else(|error| panic!("{style}: {error}"));
+        stills.push(decode_png(&still).2);
+    }
+    assert!(stills[0] != stills[1], "two styles paint two different frames");
+    let refused = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
+        .args(["init", "--style", "vaporwave"])
+        .arg(dir.path().join("refused"))
+        .output()
+        .expect("the CLI starts");
+    assert!(!refused.status.success(), "an unknown style is refused");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("tactile-candy"), "the error lists the styles");
 }
 
 #[test]
@@ -119,4 +169,33 @@ fn init_template_podcast_scaffolds_a_16_9_video_of_480_frames() {
     let video = std::fs::read_to_string(dir.path().join("video.tsx")).expect("the scaffolded video");
     assert!(video.contains("const WIDTH = 1920;\nconst HEIGHT = 1080;"), "{video}");
     assert!(video.contains("const DURATION = 480;"), "{video}");
+}
+
+#[test]
+fn the_changelog_kind_labels_read_in_every_style() {
+    let mut low = Vec::new();
+    for style in Style::ALL {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        scaffold_styled(dir.path(), false, Template::Changelog, Aspect::Landscape, Some(style)).expect("scaffolds");
+        let report = review::check(&Source::new(dir.path().join("video.tsx"))).expect("checks");
+        low.extend(
+            report
+                .findings
+                .iter()
+                .filter(|finding| finding.code == "MOTION_W006")
+                .filter(|finding| finding.frames.is_none_or(|frames| frames.end - frames.start >= 2))
+                .map(|finding| {
+                    format!("{}: {:?} {:?} {}", style.name(), finding.frames, finding.node, finding.message)
+                }),
+        );
+    }
+    assert!(low.is_empty(), "{low:#?}");
+}
+
+#[test]
+fn the_template_reference_shows_the_countdown_template_as_it_ships() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let page = std::fs::read_to_string(root.join("../../skills/nsh-motion/reference/templates.md")).expect("the page");
+    let source = std::fs::read_to_string(root.join("templates/countdown.tsx")).expect("the template");
+    assert!(page.contains(source.trim_end()), "templates.md shows an old countdown.tsx");
 }

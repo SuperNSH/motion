@@ -47,6 +47,8 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("geo-data.ts", include_str!("../../../tsx/geo-data.ts")),
     ("fonts.ts", include_str!("../../../tsx/fonts.ts")),
     ("narration.tsx", include_str!("../../../tsx/narration.tsx")),
+    ("styles.ts", include_str!("../../../tsx/styles.ts")),
+    ("theme.tsx", include_str!("../../../tsx/theme.tsx")),
 ];
 
 pub(crate) const PLAYER_FILES: &[(&str, &str)] = &[

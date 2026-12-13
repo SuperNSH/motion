@@ -212,7 +212,7 @@ fn an_unknown_or_generic_family_measures_as_inter() {
     let inter = width_of(&engine, &styled("Hello, motion", Some("Inter"), 400));
     assert_eq!(width_of(&engine, &styled("Hello, motion", Some("Nope"), 400)), inter);
     assert_eq!(width_of(&engine, &styled("Hello, motion", None, 400)), inter);
-    for generic in ["sans-serif", "system-ui", "serif"] {
+    for generic in ["sans-serif", "system-ui"] {
         assert_eq!(width_of(&engine, &styled("Hello, motion", Some(generic), 400)), inter, "{generic}");
     }
 }
@@ -223,6 +223,33 @@ fn monospace_measures_as_the_bundled_jetbrains_mono() {
     let mono = width_of(&engine, &styled("Hello, motion", Some("JetBrains Mono"), 400));
     assert_eq!(width_of(&engine, &styled("Hello, motion", Some("monospace"), 400)), mono);
     assert_ne!(mono, width_of(&engine, &styled("Hello, motion", Some("Inter"), 400)));
+}
+
+#[test]
+fn the_bundled_art_families_measure_as_themselves_without_system_fonts() {
+    let engine = SkiaTextEngine::new();
+    let width = |family: &str, weight: u16| width_of(&engine, &styled("Hello, motion", Some(family), weight));
+    let inter = width("Inter", 400);
+    let newsreader = width("Newsreader", 400);
+    assert_ne!(newsreader, inter);
+    assert_eq!(width("serif", 400), newsreader);
+    assert_eq!(width("ui-serif", 400), newsreader);
+    assert_ne!(width("Newsreader", 600), newsreader);
+    assert_ne!(width("Oswald", 700), width("Inter", 700));
+    assert_ne!(width("Space Grotesk", 500), inter);
+    assert_ne!(width("Space Grotesk", 700), width("Space Grotesk", 500));
+    assert_eq!(width("space grotesk", 500), width("Space Grotesk", 500));
+}
+
+#[test]
+fn the_bundled_art_families_outline_without_registration() {
+    let registry = FontRegistry::new(false);
+    for (family, weight) in [("Newsreader", 400), ("Newsreader", 600), ("Oswald", 700), ("Space Grotesk", 500)] {
+        let outline = registry.text_outline("Mo", family, weight, 100.0).expect(family);
+        assert!(!outline.contours.is_empty(), "{family}");
+    }
+    let regular = registry.text_outline("Mo", "Newsreader", 400, 100.0).unwrap();
+    assert_ne!(registry.text_outline("Mo", "Newsreader", 600, 100.0).unwrap(), regular);
 }
 
 #[test]

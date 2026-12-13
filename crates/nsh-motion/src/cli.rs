@@ -16,7 +16,7 @@ use crate::{
     bundle::{CompileOptions, compile_with},
     compositions_with, doctor,
     exact::{ExactOptions, Server},
-    init::{Aspect, Template, listing, scaffold_with},
+    init::{Aspect, Style, Template, listing, scaffold_styled},
     mcp, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill, voice,
     watch::{Entry, snapshot},
 };
@@ -67,6 +67,9 @@ enum Cmd {
         /// The frame shape of the composition: 16:9, 9:16 or 1:1.
         #[arg(long, value_enum, default_value = "16:9")]
         format: InitFormat,
+        /// The art style the composition starts in; each template has its own default.
+        #[arg(long, value_enum)]
+        style: Option<InitStyle>,
         /// Print each template's name, length and description, and write nothing.
         #[arg(long)]
         list: bool,
@@ -842,6 +845,37 @@ enum InitFormat {
     Square,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum InitStyle {
+    EditorialFolio,
+    RisographCobalt,
+    AtelierBloom,
+    NeobrutalZine,
+    BroadsidePoster,
+    SignalMagazine,
+    SwissPrecision,
+    DraftingVellum,
+    KineticBroadcast,
+    TactileCandy,
+}
+
+impl From<InitStyle> for Style {
+    fn from(style: InitStyle) -> Self {
+        match style {
+            InitStyle::EditorialFolio => Self::EditorialFolio,
+            InitStyle::RisographCobalt => Self::RisographCobalt,
+            InitStyle::AtelierBloom => Self::AtelierBloom,
+            InitStyle::NeobrutalZine => Self::NeobrutalZine,
+            InitStyle::BroadsidePoster => Self::BroadsidePoster,
+            InitStyle::SignalMagazine => Self::SignalMagazine,
+            InitStyle::SwissPrecision => Self::SwissPrecision,
+            InitStyle::DraftingVellum => Self::DraftingVellum,
+            InitStyle::KineticBroadcast => Self::KineticBroadcast,
+            InitStyle::TactileCandy => Self::TactileCandy,
+        }
+    }
+}
+
 impl From<InitTemplate> for Template {
     fn from(template: InitTemplate) -> Self {
         match template {
@@ -1169,13 +1203,13 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         remote::install(access);
     }
     match command {
-        Cmd::Init { dir, force, template, format, list } => {
+        Cmd::Init { dir, force, template, format, style, list } => {
             if list {
                 out!("{}", listing());
                 return Ok(ExitCode::SUCCESS);
             }
             let dir = dir.unwrap_or_else(|| PathBuf::from("."));
-            let scaffolded = scaffold_with(&dir, force, template.into(), format.into())?;
+            let scaffolded = scaffold_styled(&dir, force, template.into(), format.into(), style.map(Style::from))?;
             out!("scaffolded {} in {}", names(&scaffolded.files), dir.display());
             out!("next: nsh-motion render video.tsx -o out.mp4");
             Ok(ExitCode::SUCCESS)

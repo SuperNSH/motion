@@ -1,6 +1,31 @@
 # Templates
 
-`nsh-motion init` writes a `video.tsx` from one of 20 starter compositions. `--template NAME` picks it and `--format 16:9|9:16|1:1` picks the frame. `nsh-motion init --list` prints every name with its length and a line on what it shows, and writes nothing.
+`nsh-motion init` writes a `video.tsx` from one of 20 starter compositions. `--template NAME` picks it and `--format 16:9|9:16|1:1` picks the frame. `nsh-motion init --list` prints every name with its length and a line on what it shows, and writes nothing. `--style NAME` starts it in one of the ten art styles from `stylePresets`; each template has its own default, set by the `const STYLE` line near its top.
+
+Every template reads its colours and fonts from `const S = stylePresets[STYLE]` and wraps its root in `<ThemeProvider theme={STYLE}>`, so blocks, charts and captions follow the same style. Change the `STYLE` line, or scaffold with `--style`, to restyle the whole video. The defaults:
+
+| Template | Default style |
+|---|---|
+| `bar-race` | `risograph-cobalt` |
+| `blank` | `swiss-precision` |
+| `captions` | `signal-magazine` |
+| `changelog` | `drafting-vellum` |
+| `chart` | `swiss-precision` |
+| `code` | `drafting-vellum` |
+| `countdown` | `kinetic-broadcast` |
+| `event` | `broadside-poster` |
+| `explainer` | `atelier-bloom` |
+| `listicle` | `risograph-cobalt` |
+| `lyrics` | `neobrutal-zine` |
+| `news` | `kinetic-broadcast` |
+| `pitch` | `swiss-precision` |
+| `podcast` | `atelier-bloom` |
+| `product` | `signal-magazine` |
+| `quiz` | `tactile-candy` |
+| `quote` | `editorial-folio` |
+| `showreel` | `neobrutal-zine` |
+| `social` | `tactile-candy` |
+| `stats` | `signal-magazine` |
 
 Every template renders its middle frame in all three frame shapes (`crates/nsh-motion/tests/features/templates.rs`). Each sets its size in two `const` lines at the top and reads its text and colours from constants; the 14 newer templates also validate their props with a `Schema`. Each one mounts a single `<Composition>`.
 
@@ -10,9 +35,12 @@ Every template renders its middle frame in all three frame shapes (`crates/nsh-m
 |---|---|---|
 | `init --template` | `--template blank\|captions\|…\|showreel` (default `blank`) | one of the 20 names below |
 | `init --format` | `--format 16:9\|9:16\|1:1` (default `16:9`) | 1920 by 1080, 1080 by 1920, 1080 by 1080 |
+| `init --style` | `--style editorial-folio\|…\|tactile-candy` (default: the template's own) | rewrites the template's `const STYLE` line; the ten names are `STYLE_IDS` |
 | `init --list` | flag | prints `name  length  description`, one template per line |
 | `Template::ALL` | `[Template; 20]` | the Rust catalogue; `info()` gives name, `frames` and description |
-| `scaffold_with` | `(dir, force, Template, Aspect) -> Result<Scaffold, Error>` | writes the four project files |
+| `scaffold_with` | `(dir, force, Template, Aspect) -> Result<Scaffold, Error>` | writes the four project files in the template's default style |
+| `Style::ALL` | `[Style; 10]` | the art styles; `name()` gives the id `--style` takes |
+| `scaffold_styled` | `(dir, force, Template, Aspect, Option<Style>) -> Result<Scaffold, Error>` | as `scaffold_with`; `Some(style)` replaces the `STYLE` line |
 
 ### Props
 
@@ -53,6 +81,9 @@ import {
   Starfield,
   Watermark,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -60,10 +91,13 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 240;
 
-const BACKGROUND = "#0a0a0a";
-const INK = "#fafafa";
-const MUTED = "#a1a1aa";
-const SIGNAL = "#ff3b30";
+const STYLE: StyleId = "kinetic-broadcast";
+const S = stylePresets[STYLE];
+
+const BACKGROUND = S.palette.ground;
+const INK = S.palette.ink;
+const MUTED = S.palette.inkMuted;
+const SIGNAL = S.palette.accent;
 const COUNT_LABEL = "Going live in";
 const DONE_LABEL = "Live now";
 const EYEBROW = "LAUNCH DAY";
@@ -143,14 +177,22 @@ function Video(props: Props) {
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={countdownSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={countdownSchema} component={Styled} />
 ));
 ```
 
 ## Limits
 
-- Only Inter is bundled, so the templates use weight and size for hierarchy rather than a second face.
+- The templates draw with the four bundled families (Inter, Newsreader, Oswald, Space Grotesk) through their style's `typography`; a family from `fonts/` needs its own `fontFamily`.
 - `podcast` with an empty `src` draws a procedural wave and the video has no sound. A real `src` needs a readable audio file: it draws the spectrum and is mixed into the video as its sound.
 - `pitch`, `showreel` and `lyrics` change scenes on hard cuts or transitions, so `nsh-motion check` reports pops and text that slides off the frame during them.
 - The sample names, numbers and quotes are placeholders; no template contains a real person's claim.

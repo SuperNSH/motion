@@ -1,6 +1,6 @@
 # Starter templates
 
-`nsh-motion init --template NAME --format FRAME` writes a starting composition. Run `nsh-motion init --list` for the same table from the command line. Each template is 30 fps and sets its frame size from `--format`. The reference, with every template's props, is [skills/nsh-motion/reference/templates.md](../skills/nsh-motion/reference/templates.md).
+`nsh-motion init --template NAME --format FRAME` writes a starting composition. Run `nsh-motion init --list` for the same table from the command line. Each template is 30 fps and sets its frame size from `--format`. `--style NAME` starts it in one of the ten art styles from `stylePresets`; each template has its own default, set by the `const STYLE` line near its top. The reference, with every template's props, is [skills/nsh-motion/reference/templates.md](../skills/nsh-motion/reference/templates.md).
 
 | Template | Length | What it shows |
 |---|---|---|

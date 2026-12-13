@@ -12,6 +12,9 @@ import {
   useCurrentFrame,
   useVideoConfig,
   type CaptionWord,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -19,10 +22,13 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 480;
 
-const BACKGROUND = "#17110c";
-const INK = "#f6ecdc";
-const MUTED = "#a8968a";
-const ACCENT = "#f59e0b";
+const STYLE: StyleId = "atelier-bloom";
+const S = stylePresets[STYLE];
+
+const BACKGROUND = S.palette.ground;
+const INK = S.palette.ink;
+const MUTED = S.palette.inkMuted;
+const ACCENT = S.palette.accent;
 const SCRIPT =
   "Most video tools need a browser to draw a frame. This one does not. Every frame is a pure function of its number, so a render repeats exactly, on any machine, at any painter count.";
 const FIRST_WORD_MS = 600;
@@ -83,7 +89,7 @@ function Header(props: Props) {
         <Text style={{ color: ACCENT, fontSize: 30, fontWeight: 700, letterSpacing: 6 }}>{props.show}</Text>
       </Animate>
       <Animate in="fade-up" inFrames={22} delay={6}>
-        <Text style={{ color: INK, fontSize: titleSize, fontWeight: 700, letterSpacing: -1.5 }}>
+        <Text style={{ color: INK, fontFamily: S.typography.displayFamily, fontSize: titleSize, fontWeight: S.typography.displayWeight, letterSpacing: -1.5 }}>
           {props.episode}
         </Text>
       </Animate>
@@ -107,7 +113,7 @@ function Video(props: Props) {
         <Audiogram src={props.src} width={bodyWidth} height={audiogramHeight} />
       </View>
       <View style={{ width: bodyWidth, height: captionsHeight, justifyContent: "center" }}>
-        <Captions words={WORDS} mode="karaoke" preset="clean" placement="center" maxLines={2} />
+        <Captions words={WORDS} mode="karaoke" placement="center" maxLines={2} />
       </View>
       {props.src === "" ? null : <Audio src={props.src} />}
       <ProgressBar position="bottom" height={6} color={ACCENT} />
@@ -115,6 +121,14 @@ function Video(props: Props) {
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={episodeSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={episodeSchema} component={Styled} />
 ));

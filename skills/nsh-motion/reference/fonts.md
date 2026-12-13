@@ -11,6 +11,21 @@ Fonts and media are named in TSX and read before the first frame is painted. A f
 | `loadFontFile` | `(src: string) => () => string` | Registers a font file (an app path, an `asset:/` URL or a remote URL) and returns an accessor of its family name. |
 | `FontOptions` | `{ weights?: number[]; italic?: boolean }` | `weights` defaults to `[400]`. `italic` defaults to false; when true, the italic faces register as well as the upright ones. Google Fonts takes the weights; a local family registers every file it has. |
 
+## Bundled families
+
+These families draw on every machine without a file in `fonts/` and without the network. Their licences are in
+`crates/nsh-render/fonts/`.
+
+| Family | Weights | Used by |
+|---|---|---|
+| `Inter` | 400, 600, 700 | The default for text without a `fontFamily` |
+| `Newsreader` | 400, 400 italic, 600 | `fontFamily: "serif"`; display type in `editorial-folio`, `atelier-bloom`, `signal-magazine` |
+| `Oswald` | 700 | Condensed display type in `broadside-poster` and `kinetic-broadcast` |
+| `Space Grotesk` | 500, 700 | Display and body type in `risograph-cobalt`, `neobrutal-zine`, `drafting-vellum`, `tactile-candy` |
+
+A weight between two bundled faces draws with the heavier face at or below it, or the lightest face when the
+weight is below all of them. A family with the same name in `fonts/` takes precedence over the bundled one.
+
 ## Lookup order
 
 1. `fonts/` next to the app: every `.ttf` or `.otf` whose family name is the requested one.

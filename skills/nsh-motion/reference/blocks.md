@@ -5,7 +5,7 @@ Ready-made components from `nsh-motion` for the parts a video keeps reusing: tit
 ## Common props
 
 - `durationInFrames` (`BlockBase`): the block's own length; it fades out over the last 12 frames.
-- `theme`: `accent`, `foreground`, `background`, `fontFamily`. Missing keys come from `DEFAULT_BLOCK_THEME` (`BlockTheme`).
+- `theme`: `accent`, `foreground`, `background`, `fontFamily`. Missing keys come from the `<ThemeProvider>` style (`toBlockTheme`), or from `DEFAULT_BLOCK_THEME` (`BlockTheme`) without one.
 - `style`: a `ViewStyle` merged over the block's root, for position and size. Full-frame blocks (`TitleCard`, `QuoteCard`, `EndScreen`, `LogoReveal`, `Comparison`, `SplitScreen`, `Spotlight`) fill their parent; the others size to their content or a fixed width until `style` sizes them.
 - Colors are `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()` or `rgba()`. Any other value throws, naming the block and the prop.
 - Lengths in props are points; text and strokes scale with `min(width, height) / 1080`. `Cursor` and `Connector` points are in the parent's box. `Spotlight` `x` and `y` are frame pixels, and it must sit directly in the frame because it covers its parent.

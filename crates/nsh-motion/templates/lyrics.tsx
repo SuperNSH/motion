@@ -7,21 +7,29 @@ import {
   Sequence,
   Watermark,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 360;
+
+const STYLE: StyleId = "neobrutal-zine";
+const S = stylePresets[STYLE];
 const LINE_FRAMES = 72;
 
 const LINES = [
-  { text: "Frames wait for no one", preset: "rise", background: "#ff3d2e", ink: "#fff7ed" },
-  { text: "so every number gets drawn in order", preset: "bounce", background: "#ffd60a", ink: "#111111" },
-  { text: "one step at a time", preset: "flip", background: "#111111", ink: "#ffd60a" },
-  { text: "and every cut lands on the beat", preset: "wave", background: "#2ec4b6", ink: "#0a0a0a" },
-  { text: "Hold the line", preset: "scale", background: "#ff3d2e", ink: "#fff7ed" },
+  { text: "Frames wait for no one", preset: "rise", background: S.palette.accent, ink: S.palette.accentInk },
+  { text: "so every number gets drawn in order", preset: "bounce", background: S.palette.ground, ink: S.palette.ink },
+  { text: "one step at a time", preset: "flip", background: S.palette.ink, ink: S.palette.ground },
+  { text: "and every cut lands on the beat", preset: "wave", background: S.palette.surfaceAlt, ink: S.palette.ink },
+  { text: "Hold the line", preset: "scale", background: S.palette.accent, ink: S.palette.accentInk },
 ] as const;
+const DISPLAY = S.typography.displayFamily;
+const shout = (text: string) => (S.typography.displayCase === "uppercase" ? text.toUpperCase() : text);
 
 const lyricsSchema = Schema.object({
   credit: Schema.string({ maxLength: 60, default: "Kinetic type study" }),
@@ -46,20 +54,29 @@ function Video(props: Props) {
               duration={16}
               maxWidth={width - pad * 2}
               fontSize={size}
-              fontWeight={800}
+              fontFamily={DISPLAY}
+              fontWeight={S.typography.displayWeight}
               textAlign="center"
               color={line.ink}
             >
-              {line.text}
+              {shout(line.text)}
             </AnimatedText>
           </AbsoluteFill>
         </Sequence>
       ))}
-      <Watermark text={props.credit} corner="bottom-right" theme={{ foreground: "#111111" }} />
+      <Watermark text={props.credit} corner="bottom-right" theme={{ foreground: S.palette.inkMuted }} />
     </AbsoluteFill>
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={lyricsSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={lyricsSchema} component={Styled} />
 ));

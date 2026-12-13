@@ -9,6 +9,9 @@ import {
   stagger,
   useCurrentFrame,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -16,9 +19,12 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 150;
 
+const STYLE: StyleId = "swiss-precision";
+const S = stylePresets[STYLE];
+
 const clamp01 = (value: number) => Math.min(1, Math.max(0, value));
 
-const ACCENTS = ["#38bdf8", "#a78bfa", "#f472b6", "#34d399", "#fbbf24", "#fb7185"];
+const ACCENTS = S.palette.series.slice(0, 6);
 const TITLES = ["Frame-pure", "Native engine", "Skia paint", "ffmpeg encode", "Deterministic", "TSX only"];
 
 function Card(props: { index: number; color: string; title: string }) {
@@ -39,10 +45,10 @@ function Card(props: { index: number; color: string; title: string }) {
         borderRadius: 28,
         padding: 28,
         justifyContent: "space-between",
-        backgroundColor: "#0f172a",
+        backgroundColor: S.palette.surface,
         backgroundImage: `linear-gradient(160deg, ${props.color}30 0%, #ffffff08 100%)`,
         borderWidth: 1.5,
-        borderColor: "#ffffff1f",
+        borderColor: S.palette.border,
         boxShadow: "0 28px 56px #00000066",
         opacity: clamp01(enter()),
         transform: `translateY(${interpolate(enter(), [0, 1], [64, 0], { extrapolateRight: "clamp" })}px)`,
@@ -50,8 +56,8 @@ function Card(props: { index: number; color: string; title: string }) {
     >
       <View style={{ width: 48, height: 48, borderRadius: 16, backgroundColor: props.color }} />
       <View style={{ gap: 10 }}>
-        <Text style={{ color: "#f8fafc", fontSize: 26, fontWeight: 700, lineHeight: 34 }}>{props.title}</Text>
-        <Text style={{ color: "#94a3b8", fontSize: 21, lineHeight: 30 }}>{`card ${props.index + 1} of 6`}</Text>
+        <Text style={{ color: S.palette.ink, fontSize: 26, fontWeight: 700, lineHeight: 34 }}>{props.title}</Text>
+        <Text style={{ color: S.palette.inkMuted, fontSize: 21, lineHeight: 30 }}>{`card ${props.index + 1} of 6`}</Text>
       </View>
     </View>
   );
@@ -64,12 +70,13 @@ function Header() {
   return (
     <View style={{ flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between" }}>
       <View style={{ gap: 14 }}>
-        <Text style={{ color: "#38bdf8", fontSize: 20, fontWeight: 600, letterSpacing: 6 }}>NATIVE SHELL · MOTION</Text>
+        <Text style={{ color: S.palette.accent, fontSize: 20, fontWeight: 600, letterSpacing: 6 }}>NATIVE SHELL · MOTION</Text>
         <Text
           style={{
-            color: "#f8fafc",
+            color: S.palette.ink,
             fontSize: 108,
-            fontWeight: 700,
+            fontFamily: S.typography.displayFamily,
+            fontWeight: S.typography.displayWeight,
             letterSpacing: -2,
             opacity: clamp01(enter()),
             transform: `translateY(${interpolate(enter(), [0, 1], [36, 0], { extrapolateRight: "clamp" })}px)`,
@@ -77,7 +84,7 @@ function Header() {
         >
           Headless video.
         </Text>
-        <Text style={{ color: "#94a3b8", fontSize: 28 }}>One TSX file. One engine. Deterministic pixels.</Text>
+        <Text style={{ color: S.palette.inkMuted, fontSize: 28 }}>One TSX file. One engine. Deterministic pixels.</Text>
       </View>
       <FrameCounter />
     </View>
@@ -89,8 +96,8 @@ function FrameCounter() {
   const { durationInFrames } = useVideoConfig();
   return (
     <View style={{ alignItems: "flex-end", gap: 8 }}>
-      <Text style={{ color: "#64748b", fontSize: 16, letterSpacing: 3 }}>FRAME</Text>
-      <Text style={{ color: "#e2e8f0", fontSize: 34, fontWeight: 600 }}>
+      <Text style={{ color: S.palette.inkMuted, fontSize: 16, letterSpacing: 3 }}>FRAME</Text>
+      <Text style={{ color: S.palette.ink, fontSize: 34, fontWeight: 600 }}>
         {`${String(frame()).padStart(3, "0")} / ${durationInFrames}`}
       </Text>
     </View>
@@ -107,12 +114,12 @@ function Progress() {
     });
   return (
     <View style={{ gap: 16 }}>
-      <View style={{ height: 6, borderRadius: 3, backgroundColor: "#1e293b", overflow: "hidden" }}>
-        <View style={{ width: `${progress()}%`, height: 6, borderRadius: 3, backgroundColor: "#38bdf8" }} />
+      <View style={{ height: 6, borderRadius: 3, backgroundColor: S.palette.surfaceAlt, overflow: "hidden" }}>
+        <View style={{ width: `${progress()}%`, height: 6, borderRadius: 3, backgroundColor: S.palette.accent }} />
       </View>
       <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-        <Text style={{ color: "#64748b", fontSize: 18 }}>nsh-motion render</Text>
-        <Text style={{ color: "#64748b", fontSize: 18 }}>{`${Math.round(progress())}%`}</Text>
+        <Text style={{ color: S.palette.inkMuted, fontSize: 18 }}>nsh-motion render</Text>
+        <Text style={{ color: S.palette.inkMuted, fontSize: 18 }}>{`${Math.round(progress())}%`}</Text>
       </View>
     </View>
   );
@@ -124,22 +131,22 @@ function SecondScene() {
   const slide = () =>
     interpolate(frame(), [0, 14], [40, 0], { easing: Easing.out(Easing.cubic), extrapolateRight: "clamp" });
   return (
-    <AbsoluteFill style={{ backgroundColor: "#020617cc", alignItems: "center", justifyContent: "center", opacity: fade() }}>
+    <AbsoluteFill style={{ backgroundColor: `${S.palette.ground}cc`, alignItems: "center", justifyContent: "center", opacity: fade() }}>
       <View
         style={{
           padding: 64,
           borderRadius: 36,
-          backgroundColor: "#0b1220",
-          backgroundImage: "linear-gradient(120deg, #38bdf822 0%, #a78bfa22 100%)",
+          backgroundColor: S.palette.surface,
+          backgroundImage: `linear-gradient(120deg, ${S.palette.accent}22 0%, ${S.palette.series[1]}22 100%)`,
           borderWidth: 1,
-          borderColor: "#ffffff1f",
+          borderColor: S.palette.border,
           alignItems: "center",
           gap: 20,
           transform: `translateY(${slide()}px)`,
         }}
       >
-        <Text style={{ color: "#f8fafc", fontSize: 64, fontWeight: 700 }}>A Sequence swaps scenes.</Text>
-        <Text style={{ color: "#94a3b8", fontSize: 28 }}>{`local frame ${frame()}`}</Text>
+        <Text style={{ color: S.palette.ink, fontSize: 64, fontWeight: 700 }}>A Sequence swaps scenes.</Text>
+        <Text style={{ color: S.palette.inkMuted, fontSize: 28 }}>{`local frame ${frame()}`}</Text>
       </View>
     </AbsoluteFill>
   );
@@ -149,8 +156,8 @@ function Video() {
   return (
     <AbsoluteFill
       style={{
-        backgroundColor: "#05070d",
-        backgroundImage: "linear-gradient(135deg, #0b1220 0%, #111827 55%, #05070d 100%)",
+        backgroundColor: S.palette.ground,
+        backgroundImage: `linear-gradient(135deg, ${S.palette.groundAlt} 0%, ${S.palette.ground} 100%)`,
         padding: 96,
         justifyContent: "space-between",
       }}
@@ -172,6 +179,14 @@ function Video() {
   );
 }
 
+function Styled() {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Styled} />
 ));

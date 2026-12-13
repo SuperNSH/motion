@@ -10,7 +10,7 @@ Limits: outlines are 110m, so small countries are a few pixels and borders are a
 
 ## Themes
 
-Every component takes `theme`: `"dark"` (the default), `"light"`, or a partial `GeoTheme` whose colours are `#rrggbb`. Maps also take `colors`, a partial `GeoTheme` merged over the theme. Any other field throws, naming the component and the field.
+Every component takes `theme`: `"dark"` (the default), `"light"`, a `StylePreset`, or a partial `GeoTheme` whose colours are `#rrggbb`. Without `theme`, a `<ThemeProvider>` style applies through `toGeoTheme`. Maps also take `colors`, a partial `GeoTheme` merged over the theme. Any other field throws, naming the component and the field.
 
 ## Props shared by the maps
 
@@ -27,7 +27,7 @@ Every component takes `theme`: `"dark"` (the default), `"light"`, or a partial `
 | export | signature | defaults and behaviour |
 |---|---|---|
 | `GeoTheme` | type | The colours: `ink`, `muted`, `surface`, `line`, `accents`, `ocean`, `land`, `border`, `graticule`, `glow`, `ramp`. |
-| `GeoThemeInput` | `"dark" \| "light" \| Partial<GeoTheme>` | The `theme` prop. |
+| `GeoThemeInput` | `"dark" \| "light" \| StylePreset \| Partial<GeoTheme>` | The `theme` prop. |
 | `GeoProgress` | `number \| (() => number)` | A progress from 0 to 1; numbers are clamped. |
 | `MapProjection` | `"equirectangular" \| "mercator" \| "robinson" \| "orthographic"` | The projections. |
 | `MapPoint` | `{ x, y, visible }` | Canvas coordinates; `visible` is false on the far side of a globe. |

@@ -27,6 +27,15 @@ fn still(name: &str, props: Option<Value>, frame: u32) -> Result<Image, nsh_moti
     Ok(Image { width: info.width as usize, pixels })
 }
 
+#[test]
+fn a_plotted_function_that_reads_the_frame_is_sampled_again_each_frame() {
+    let first = still("live-fn.tsx", None, 0).expect("renders");
+    let later = still("live-fn.tsx", None, 30).expect("renders");
+    assert!(first.pixels != later.pixels, "the cached layout follows the frame the function reads");
+    let again = still("live-fn.tsx", None, 30).expect("renders");
+    assert!(later.pixels == again.pixels, "the same frame paints the same pixels");
+}
+
 fn ink_pixels(image: &Image) -> usize {
     let background = &image.pixels[..4];
     image.pixels.chunks(4).filter(|pixel| *pixel != background).count()

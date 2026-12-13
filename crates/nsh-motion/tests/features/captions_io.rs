@@ -124,6 +124,14 @@ fn a_render_word_replaces_the_text_of_each_word() {
 }
 
 #[test]
+fn render_word_reads_the_speaker_metadata_and_elapsed_time_of_each_word() {
+    let mut driver = start("captions_io/modes.tsx");
+    driver.select(Some("metadata")).expect("selects");
+    let batches = driver.step(0).expect("steps").batches;
+    assert_eq!(texts(&batches), ["ONE:A:x:0", "TWO:-:-:-1000"], "each word's state at 0 ms");
+}
+
+#[test]
 fn karaoke_fills_the_active_word_in_proportion_to_its_time() {
     let before = still("captions_io/modes.tsx", "karaoke", 0);
     let one = runs(&before.columns(bright))[0];

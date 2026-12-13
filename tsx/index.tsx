@@ -84,6 +84,7 @@ export {
   serializeSrt,
   serializeVtt,
   type CaptionCue,
+  type CaptionMetadata,
   type CaptionWord,
   type ChunkCaptionsOptions,
 } from "./caption-io";
@@ -114,9 +115,41 @@ export * from "./tex";
 export * from "./geo";
 export * from "./fonts";
 export * from "./narration";
+export {
+  DEFAULT_STYLE_ID,
+  resolveStyle,
+  STYLE_IDS,
+  stylePresets,
+  styleSchema,
+  toBlockTheme,
+  toCaptionTheme,
+  contrastRatio,
+  readableInk,
+  toChartTheme,
+  toGeoTheme,
+  useTheme,
+  type CaptionTheme,
+  type CubicBezier,
+  type CustomChartPalette,
+  type MotionTheme,
+  type StyleBackground,
+  type StyleBackgroundKind,
+  type StyleCaption,
+  type StyleCut,
+  type StyleId,
+  type StyleMotion,
+  type StylePalette,
+  type StylePreset,
+  type StyleRegister,
+  type StyleScale,
+  type StyleStatus,
+  type StyleSurface,
+  type StyleTypography,
+} from "./styles";
+export { ThemeProvider, type ThemeProviderProps } from "./theme";
 export { AnimatedImage, useMediaInfo, Video, type AnimatedImageProps, type MediaInfo, type VideoProps, type VideoSource } from "./video";
 export { kitCall, useKit } from "./kit";
-export type { SoundProps } from "./gain";
+export type { LoopVolumeCurveBehavior, SoundProps, VoiceDuck } from "./gain";
 
 export type CompositionProps<P extends object = Record<string, unknown>> = {
   id: string;
@@ -417,6 +450,7 @@ export function Sequence(props: SequenceProps) {
   const active = () => parent.frame() >= offset && parent.toAbsolute(parent.frame()) < end;
   const mounted = () =>
     !empty && parent.frame() >= offset - premountFor && parent.toAbsolute(parent.frame() - postmountFor) < end;
+  // why: NSH runs components untracked, so a function child must run inside the provider to read the sequence frame.
   const body = () => {
     const children = props.children;
     return typeof children === "function" ? untracked(() => children(info.frame)) : children;
@@ -469,6 +503,7 @@ export type LoopProps = {
   children?: JSX.Element;
 };
 
+// why: NSH's animated clock drifts a few ulps under an integer, which would wrap a loop to its last frame.
 const WRAP_EPSILON = 1 / 64;
 
 export function Loop(props: LoopProps) {
@@ -514,6 +549,7 @@ export function Freeze(props: FreezeProps) {
     if (!Number.isFinite(value) || value < 0) throw new Error("Freeze: frame must be a finite number, not below 0");
     return value;
   };
+  // why: NSH runs effects during the frame's settle, so the value lands in the same frame's batches.
   const animated = createAnimatedValue(0);
   effect(() => animated.set(frame()));
   const info: FrameInfo = {

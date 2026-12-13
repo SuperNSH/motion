@@ -9,22 +9,32 @@ out. Everything is a pure function of the frame.
 
 | Export | Signature | Notes |
 |---|---|---|
-| `Captions` | `<Captions words mode? preset? placement? safeArea? maxLines? maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? spokenStyle? upcomingStyle? renderWord? />` | The captions element. Counts time from its `<Sequence>`. |
+| `Captions` | `<Captions words mode? preset? stylePreset? placement? safeArea? maxLines? maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? spokenStyle? upcomingStyle? renderWord? />` | The captions element. Counts time from its `<Sequence>`. |
 | `captionPages` | `(words: CaptionWord[], options?: { maxWords?, maxGapMs?, maxEm? }) => CaptionPage[]` | Groups words into pages: 4 words, a 600 ms gap and no em limit by default. Keeps the words' order. |
 | `parseSrt` | `(text: string) => CaptionWord[]` | Reads SRT cues. Inline text is split by character class; times are shared by character count. |
 | `parseVtt` | `(text: string) => CaptionWord[]` | Reads WebVTT. The first line must be `WEBVTT`; `NOTE`, `STYLE` and `REGION` blocks are skipped; inline word times are exact. |
-| `chunkCaptions` | `(words: CaptionWord[], options?: { maxChars?, maxMs?, gapMs? }) => CaptionCue[]` | Groups words into cues: 42 characters, 4000 ms and an 800 ms gap by default. |
+| `chunkCaptions` | `(words: CaptionWord[], options?: { maxChars?, maxMs?, gapMs? }) => CaptionCue[]` | Groups words into cues: 42 characters, 4000 ms and an 800 ms gap by default. A new cue starts where the speaker changes; a cue whose words share a speaker keeps it. |
 | `serializeSrt` | `(cues: CaptionCue[]) => string` | SRT text with `HH:MM:SS,mmm` times. Throws for an empty cue, text that is not a string or contains `-->`, or a cue that does not end after it starts once rounded to milliseconds. |
 | `serializeVtt` | `(cues: CaptionCue[]) => string` | WebVTT text with `HH:MM:SS.mmm` times, starting with `WEBVTT`. The same checks as `serializeSrt`. |
-| `captionsFromWhisper` | `(json: unknown) => CaptionWord[]` | Whisper JSON: `segments[].words` (`word`, `start`, `end` in seconds), or segments without words, whose text shares the segment's time. |
+| `captionsFromWhisper` | `(json: unknown) => CaptionWord[]` | Whisper JSON: `segments[].words` (`word`, `start`, `end` in seconds), or segments without words, whose text shares the segment's time. A word's `probability` becomes `confidence`; a segment's `speaker` passes to its words. |
 | `captionsFromOpenAi` | `(json: unknown) => CaptionWord[]` | The transcription `verbose_json` with `words`, or with `segments` when no words are given. |
-| `captionsFromElevenLabs` | `(json: unknown) => CaptionWord[]` | Speech-to-text `words` (`text`, `start`, `end`). Spacing and audio events are dropped. |
+| `captionsFromElevenLabs` | `(json: unknown) => CaptionWord[]` | Speech-to-text `words` (`text`, `start`, `end`). Spacing and audio events are dropped. `speaker_id` becomes `speaker` and `exp(logprob)` becomes `confidence`. |
 | `captionPageAt` | `(pages: CaptionPage[], ms: number) => number` | The index of the page shown at `ms`, or -1. Used by the tests. |
 | `captionWordAt` | `(words: CaptionWord[], ms: number) => number` | The index of the last word that has started by `ms`, or -1. |
 | `startsRightToLeft` | `(words: CaptionWord[]) => boolean` | Whether the first letter of a page is in a right-to-left script. |
 
-Types: `CaptionWord` (`{ text, startMs, endMs }`), `CaptionCue` (`{ startMs, endMs, text }`), `CaptionPage`,
-`CaptionsProps`, `CaptionMode`, `CaptionPreset`, `CaptionPlacement`, `CaptionWordState`, `ChunkCaptionsOptions`.
+Types: `CaptionWord` (`{ text, startMs, endMs, confidence?, speaker?, metadata?, spaceBefore? }`), `CaptionCue`
+(`{ startMs, endMs, text, speaker?, metadata? }`), `CaptionMetadata`, `CaptionPage`, `CaptionsProps`, `CaptionMode`, `CaptionPreset`, `CaptionPlacement`, `CaptionWordState`, `ChunkCaptionsOptions`.
+
+## Word fields
+
+Every importer keeps the optional fields it finds on a word, and the explicit `confidence`, `speaker`, `metadata`
+and `spaceBefore` keys of any of the three formats. A word that the importer splits (a run of Han characters, say)
+gives every part its fields and only the first part its `spaceBefore`. `confidence` outside 0 to 1, a speaker that
+is not a string or a `spaceBefore` that is not a boolean throws, naming the word.
+
+`spaceBefore: false` glues a word to the one before it (`do` + `n't`), in cue text and on screen, and the glued word
+does not count toward `maxWords`; `true` always keeps the space. Without it, the CJK and punctuation rules decide.
 
 ## Modes
 
@@ -54,6 +64,9 @@ centred on its own. No mode reflows a line as its active word changes.
 
 ## Props
 
+- `stylePreset`: a style id or `StylePreset` (see `reference/styles.md`). It sets the font, colours, case, tracking and
+  default `mode`, and puts the words on a card in `cardBg` (in `pill` mode each word is a card). Without it the
+  `<ThemeProvider>` style applies; a `preset` prop wins over both.
 - `placement`: `"bottom"` (default), `"top"` or `"center"`.
 - `safeArea`: `true` (default) keeps 60 points from the sides and 90 from the top or bottom edge, scaled to the shorter
   side at 1080; `false` keeps 24.
@@ -61,7 +74,8 @@ centred on its own. No mode reflows a line as its active word changes.
 - `spokenStyle` and `upcomingStyle` restyle words that have finished or not yet started. In `karaoke`,
   `upcomingStyle` restyles the base copy of words not yet started and `spokenStyle` the fill of words already spoken.
 - `renderWord(word, state)` returns the element for each word. `state` has `index`, `active()`, `spoken()`,
-  `upcoming()` and `progress()` (0 to 1 over the word's own time), all read inside JSX.
+  `upcoming()`, `progress()` (0 to 1 over the word's own time) and `elapsedMs()` (milliseconds since the word
+  started; negative before), all read inside JSX, and the word's `speaker` and `metadata`.
 - `wordStyle`, `activeStyle`, `style`, `offsetMs`, `maxWords` and `maxGapMs` work as before. The default
   `mode="page"` with `preset="bold"` paints the same pixels as before these modes were added.
 
@@ -129,6 +143,7 @@ mount(() => <Composition id="main" width={1280} height={720} fps={30} durationIn
   text, and in `highlight` and `pill` the box pads the whole run once (the highlight stays on each character). Hangul
   words follow the spaces. There are no line-breaking rules beyond that.
 - Karaoke's fill edge is hard (a 1.2% gradient). Right-to-left pages flip the fill's direction.
-- Converters read times in seconds and round to milliseconds. They do not read ElevenLabs alignment (text-to-speech)
-  data, confidence scores or speaker labels.
+- Converters read times in seconds and round to milliseconds. They keep a word's confidence and speaker where the
+  format has them, as described under the word fields above. They do not read ElevenLabs alignment (text-to-speech)
+  data.
 - Captions are drawn as text, so a font the machine lacks is replaced by a system font.

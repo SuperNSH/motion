@@ -73,12 +73,14 @@ CI builds, tests and renders on Linux, macOS and Windows.
 
 ## Commands
 
-### `nsh-motion init [dir] [--force] [--template NAME] [--format FRAME] [--list]`
+### `nsh-motion init [dir] [--force] [--template NAME] [--format FRAME] [--style NAME] [--list]`
 
 Writes `video.tsx`, `nsh.json`, `README.md` and `.gitignore` into `dir` (default `.`). Existing files
 are refused unless `--force`. `--template` picks the starting composition: `blank` (default) or one of 19 more, which
 [docs/templates.md](docs/templates.md) describes. `--list` prints each name with its length and a line on what it shows, and writes nothing. `--format` sets the frame: `16:9` (default, 1920 by 1080), `9:16` (1080 by 1920) or `1:1`
-(1080 by 1080).
+(1080 by 1080). `--style` starts the template in one of the ten art styles (`editorial-folio`, `risograph-cobalt`,
+`atelier-bloom`, `neobrutal-zine`, `broadside-poster`, `signal-magazine`, `swiss-precision`, `drafting-vellum`,
+`kinetic-broadcast`, `tactile-candy`); without it each template keeps its own default.
 
 The starting compositions, as `nsh-motion init --list` prints them:
 
@@ -476,11 +478,11 @@ gradients, borders, shadows, transforms, opacity, a Sequence and audio.
 
 ## Fonts
 
-Text uses the bundled Inter and JetBrains Mono faces and the fonts the composition registers. An imported font file
+Text uses the bundled faces (Inter, JetBrains Mono, Newsreader, Oswald and Space Grotesk) and the fonts the composition registers. An imported font file
 (`import Brand from "./fonts/Brand.ttf"`) evaluates to its family name, and `registerFont(url)` registers
 one while the composition runs; a frame sees exactly the fonts registered before it. Family names match
-case-insensitively. `monospace` draws JetBrains Mono; the other generic names (`sans-serif`, `serif`, `system-ui`)
-and unset families draw Inter. An unknown family also draws Inter, with one warning per family on stderr. A character the family lacks
+case-insensitively. `monospace` draws JetBrains Mono and `serif` draws Newsreader; the other generic names (`sans-serif`, `system-ui`) and
+unset families draw Inter. An unknown family also draws Inter, with one warning per family on stderr. A character the family lacks
 comes from the next registered family, then Inter, then the machine's own fonts. A weight with no face takes the nearest one.
 
 That last step is how emoji, Chinese or Arabic show without any setup. Those characters depend on the machine, so the
@@ -528,7 +530,7 @@ when you need byte-identical MP4 files.
 
 The engine uses a manual clock, a fixed seed for `Math.random` (`<Composition seed>` overrides it),
 `Date.now()` starts at `1700000000000` and follows the video's clock, `en-US`/`UTC`, reduced motion off,
-light appearance and the bundled Inter faces and the fonts the composition registers (the machine's fonts draw only the
+light appearance and the bundled faces and the fonts the composition registers (the machine's fonts draw only the
 characters those lack, unless `--system-fonts` is given). Frames are pure functions of the frame index; a
 counter (`n += 1` per frame) is not frame-pure and will differ when a render starts elsewhere.
 

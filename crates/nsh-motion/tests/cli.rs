@@ -82,6 +82,7 @@ fn recording_ffmpeg(dir: &Path) -> PathBuf {
     fake
 }
 
+// why: exec makes sleep the script's own process, so the pid file names the process holding the pipe.
 #[cfg(unix)]
 fn stalled_ffmpeg(dir: &Path) -> PathBuf {
     let fake = dir.join("stalled-ffmpeg");
@@ -269,6 +270,7 @@ fn a_sigterm_stops_the_render_the_same_way() {
     assert_stopped_cleanly(&run);
 }
 
+// why: a terminal's Ctrl-C reaches every process in the foreground group.
 #[cfg(unix)]
 #[test]
 fn an_interrupt_to_the_whole_group_does_not_reach_ffmpeg() {
@@ -1154,6 +1156,26 @@ fn skill_prints_the_guide_to_stdout() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.starts_with("---"), "{stdout}");
     assert!(stdout.contains("nsh-motion render"), "{stdout}");
+}
+
+#[test]
+fn every_reference_page_prints_by_name_and_the_guide_lists_it() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let guide = std::fs::read_to_string(root.join("skills/nsh-motion/SKILL.md")).unwrap();
+    let pages: Vec<String> = std::fs::read_dir(root.join("skills/nsh-motion/reference"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+        .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(pages.len() >= 35, "{pages:?}");
+    for page in pages {
+        let output = run(Command::new(binary()).arg("skill").arg(&page));
+        assert!(output.status.success(), "skill {page}: {}", String::from_utf8_lossy(&output.stderr));
+        let expected = std::fs::read(root.join(format!("skills/nsh-motion/reference/{page}.md"))).unwrap();
+        assert_eq!(output.stdout, expected, "skill {page} prints its file");
+        assert!(guide.contains(&format!("`{page}`")), "SKILL.md does not list the page {page}");
+    }
 }
 
 #[test]

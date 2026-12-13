@@ -20,6 +20,7 @@ mod planes;
 mod remote;
 mod shapes;
 mod studio;
+mod styles;
 mod templates;
 mod tex;
 mod text;
