@@ -40,6 +40,7 @@ use crate::{
     gpu_yuv,
     hash::Fnv,
     images::{Asset, ImageStore, Key},
+    layer_cache::{self, Cached, LayerCache, Placement},
     text::{ParagraphSpec, SkiaTextLayout, align_fraction, paragraph_from_spec},
 };
 
@@ -48,6 +49,7 @@ const FONT_CACHE_BYTES: usize = 64 << 20;
 const RESOURCE_CACHE_BYTES: usize = 256 << 20;
 const MIN_PREFIX_LEN: usize = 4;
 const FROM_PICTURES: usize = 4;
+const SOFT_DEVICE_SIGMA: f32 = 4.0;
 static CACHE_LIMITS: Once = Once::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +117,10 @@ pub struct Painter {
     texture_source: Option<Arc<dyn TextureSource>>,
     resident: HashMap<usize, wgpu::Texture>,
     from_pictures: Vec<FromPicture>,
+    layers: LayerCache,
+    layer_caching: bool,
+    in_cached_layer: bool,
+    font_version: u32,
 }
 
 impl Default for Painter {
@@ -151,6 +157,10 @@ impl Painter {
             texture_source: None,
             resident: HashMap::default(),
             from_pictures: Vec::new(),
+            layers: LayerCache::default(),
+            layer_caching: true,
+            in_cached_layer: false,
+            font_version: 0,
         }
     }
 
@@ -170,6 +180,7 @@ impl Painter {
         self.prefix_cache = None;
         self.prev_list = None;
         self.from_pictures.clear();
+        self.layers.clear();
     }
 
     pub fn set_font_registry(&mut self, registry: Arc<FontRegistry>) {
@@ -206,6 +217,12 @@ impl Painter {
     #[cfg(test)]
     pub(crate) fn set_bounded_layers(&mut self, enabled: bool) {
         self.bounded_layers = enabled;
+        self.invalidate_prefix_cache();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_layer_caching(&mut self, enabled: bool) {
+        self.layer_caching = enabled;
         self.invalidate_prefix_cache();
     }
 
@@ -473,6 +490,7 @@ impl Painter {
         }
         self.load_pixels(list)?;
         self.pixel_ratio = list.pixel_ratio();
+        self.font_version = version;
         let mut surface = match target.or_else(|| self.surface.take().filter(|_| self.surface_size == (width, height)))
         {
             Some(surface) => surface,
@@ -674,13 +692,18 @@ impl Painter {
                 }
                 DisplayItem::SaveLayerAlpha { alpha } => {
                     let alpha = alpha.clamp(0.0, 1.0);
-                    if alpha >= 1.0 {
+                    if let Some(used) = self.alpha_cached_layer(canvas, alpha, after)? {
+                        rest = &after[used..];
+                    } else if alpha >= 1.0 {
                         canvas.save();
                     } else {
                         canvas.save_layer_alpha_f(self.bounded(canvas, &[], rest), alpha);
                     }
                 }
                 DisplayItem::SaveLayerFilter { filters } => match filter_chain(filters, None) {
+                    Some(_) if let Some(end) = self.cached_layer(canvas, 1.0, filters, after)? => {
+                        rest = &after[end + 1..];
+                    }
                     Some(filter) => {
                         let mut paint = SkPaint::default();
                         paint.set_image_filter(filter);
@@ -725,6 +748,124 @@ impl Painter {
             }
         }
         Ok(())
+    }
+
+    fn alpha_cached_layer(
+        &mut self,
+        canvas: &Canvas,
+        alpha: f32,
+        after: &[DisplayItem],
+    ) -> Result<Option<usize>, RenderError> {
+        let Some((DisplayItem::SaveLayerFilter { filters }, inner)) = after.split_first() else {
+            return Ok(None);
+        };
+        let Some(end) = bounds::restore_of(inner) else {
+            return Ok(None);
+        };
+        if !matches!(inner.get(end + 1), Some(DisplayItem::Restore)) {
+            return Ok(None);
+        }
+        Ok(self.cached_layer(canvas, alpha, filters, inner)?.map(|end| end + 3))
+    }
+
+    fn cached_layer(
+        &mut self,
+        canvas: &Canvas,
+        alpha: f32,
+        filters: &[LayerFilter],
+        after: &[DisplayItem],
+    ) -> Result<Option<usize>, RenderError> {
+        if !self.layer_caching || self.in_cached_layer || !bounds::has_spatial_filter(filters) {
+            return Ok(None);
+        }
+        let matrix = canvas.local_to_device_as_3x3();
+        let (scale, shift) = ((matrix.scale_x(), matrix.scale_y()), (matrix.translate_x(), matrix.translate_y()));
+        if !matrix.is_scale_translate()
+            || !(scale.0 > 0.0 && scale.1 > 0.0)
+            || !shift.0.is_finite()
+            || !shift.1.is_finite()
+        {
+            return Ok(None);
+        }
+        let Some(end) = bounds::restore_of(after) else {
+            return Ok(None);
+        };
+        let content = &after[..end];
+        if content.iter().any(|item| matches!(item, DisplayItem::Image(image) if image.pixels.is_some())) {
+            return Ok(None);
+        }
+        let Some(extent) = bounds::filtered_extent(filters, content, scale) else {
+            return Ok(None);
+        };
+        let soft = soft_filters(filters, scale.0.min(scale.1));
+        let phase = if soft { (0.0, 0.0) } else { (shift.0 - shift.0.floor(), shift.1 - shift.1.floor()) };
+        let origin = ((extent[0] + phase.0).floor(), (extent[1] + phase.1).floor());
+        let size = ((extent[2] + phase.0).ceil() - origin.0, (extent[3] + phase.1).ceil() - origin.1);
+        let side = 1.0..=layer_cache::MAX_SIDE as f32;
+        if !side.contains(&size.0) || !side.contains(&size.1) {
+            return Ok(None);
+        }
+        let placement = Placement {
+            scale: (scale.0.to_bits(), scale.1.to_bits()),
+            phase: (phase.0.to_bits(), phase.1.to_bits()),
+            font_version: self.font_version,
+        };
+        let found = self.layers.get(placement, filters, content, display_item_eq).cloned();
+        let cached = match found {
+            Some(cached) => cached,
+            None => {
+                let made = self.render_layer(filters, content, scale, phase, origin, size)?;
+                self.layers.insert(placement, filters, content, made).clone()
+            }
+        };
+        self.skipped += cached.skipped;
+        let (x, y) = if soft { shift } else { (shift.0.floor(), shift.1.floor()) };
+        let sampling = if soft {
+            SamplingOptions::new(FilterMode::Linear, MipmapMode::None)
+        } else {
+            SamplingOptions::new(FilterMode::Nearest, MipmapMode::None)
+        };
+        let mut paint = SkPaint::default();
+        paint.set_alpha_f(alpha);
+        canvas.save();
+        canvas.reset_matrix();
+        let at = (x + cached.origin.0 as f32, y + cached.origin.1 as f32);
+        canvas.draw_image_with_sampling_options(&cached.image, at, sampling, Some(&paint));
+        canvas.restore();
+        Ok(Some(end))
+    }
+
+    fn render_layer(
+        &mut self,
+        filters: &[LayerFilter],
+        content: &[DisplayItem],
+        scale: (f32, f32),
+        phase: (f32, f32),
+        origin: (f32, f32),
+        size: (f32, f32),
+    ) -> Result<Cached, RenderError> {
+        let pixels = (size.0 as i32, size.1 as i32);
+        let made = match &mut self.lane {
+            Some(lane) => lane.surface(pixels),
+            None => raster_n32_premul(pixels),
+        };
+        let mut surface = made.ok_or(RenderError::Surface { width: pixels.0 as u32, height: pixels.1 as u32 })?;
+        let canvas = surface.canvas();
+        canvas.clear(Color::TRANSPARENT);
+        canvas.translate((phase.0 - origin.0, phase.1 - origin.1));
+        canvas.scale(scale);
+        let mut paint = SkPaint::default();
+        paint.set_image_filter(filter_chain(filters, None));
+        canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+        let skipped = self.skipped;
+        self.in_cached_layer = true;
+        let drawn = self.draw_items(canvas, content);
+        self.in_cached_layer = false;
+        drawn?;
+        canvas.restore();
+        let skipped = self.skipped - skipped;
+        self.skipped -= skipped;
+        Ok(Cached { image: surface.image_snapshot(), origin: (origin.0 as i32, origin.1 as i32), skipped })
     }
 
     fn draw_shader_fill(
@@ -1707,6 +1848,18 @@ fn filter_chain(filters: &[LayerFilter], tile: Option<TileMode>) -> Option<skia_
     image
 }
 
+fn soft_filters(filters: &[LayerFilter], scale: f32) -> bool {
+    let mut sigma = 0.0;
+    for filter in filters {
+        match *filter {
+            LayerFilter::Blur { sigma: blur } => sigma += blur.max(0.0),
+            LayerFilter::DropShadow { .. } => return false,
+            LayerFilter::ColorMatrix(_) => {}
+        }
+    }
+    sigma * scale >= SOFT_DEVICE_SIGMA
+}
+
 fn draw_backdrop(canvas: &Canvas, filters: &[LayerFilter], alpha: f32) {
     let filter = filter_chain(filters, Some(TileMode::Clamp));
     let mut paint = SkPaint::default();
@@ -2501,6 +2654,101 @@ mod tests {
         list.push(DisplayItem::Restore);
         list.push(DisplayItem::Restore);
         list
+    }
+
+    fn layered_scene(frame: u32) -> DisplayList {
+        let mut list = DisplayList::new(SceneSize::new(200.0, 160.0), 1.0, Rgba::new(8, 10, 20, 255));
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Translate { x: 20.37 + frame as f32 * 9.13, y: 20.25 });
+        list.push(DisplayItem::SaveLayerAlpha { alpha: 0.6 });
+        list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 9.0 }] });
+        list.push(DisplayItem::FillRRect {
+            rect: SceneRect::new(0.0, 0.0, 60.0, 60.0),
+            radii: Radii::uniform(30.0),
+            paint: Fill::solid(Rgba::new(14, 165, 233, 255)),
+        });
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Translate { x: 30.5 + frame as f32 * 7.0, y: 96.0 });
+        list.push(DisplayItem::SaveLayerFilter {
+            filters: vec![LayerFilter::DropShadow {
+                offset_x: 3.0,
+                offset_y: 4.0,
+                sigma: 2.0,
+                color: Rgba::new(0, 0, 0, 170),
+            }],
+        });
+        list.push(DisplayItem::FillRRect {
+            rect: SceneRect::new(0.0, 0.0, 50.0, 30.0),
+            radii: Radii::uniform(6.0),
+            paint: Fill::solid(Rgba::new(240, 120, 40, 255)),
+        });
+        list.push(DisplayItem::StrokeRRect {
+            rect: SceneRect::new(0.0, 0.0, 50.0, 30.0),
+            radii: Radii::uniform(6.0),
+            stroke: BorderStroke::uniform(2.0, Rgba::new(255, 255, 255, 200)),
+        });
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Restore);
+        list
+    }
+
+    fn painters_for_layers() -> Vec<(&'static str, Painter)> {
+        let mut painters = vec![("cpu", Painter::new())];
+        painters.extend(gpu_painter().map(|gpu| ("gpu", gpu)));
+        painters
+    }
+
+    fn fresh_like(kind: &str) -> Painter {
+        if kind == "gpu" { gpu_painter().expect("a GPU painter") } else { Painter::new() }
+    }
+
+    #[test]
+    fn a_translated_filtered_layer_renders_once_and_hits_afterwards() {
+        let mut painter = Painter::new();
+        let mut out = vec![0u8; 200 * 160 * 4];
+        for frame in 0..5 {
+            painter.paint(&layered_scene(frame), &mut out).expect("a paint");
+        }
+        assert_eq!((painter.layers.misses, painter.layers.hits), (2, 8));
+        assert_eq!(painter.layers.len(), 2);
+    }
+
+    #[test]
+    fn a_cached_layer_paints_the_same_bytes_cold_and_warm() {
+        for (kind, mut warm) in painters_for_layers() {
+            let mut out = vec![0u8; 200 * 160 * 4];
+            let mut cold = vec![0u8; 200 * 160 * 4];
+            for frame in 0..4 {
+                warm.paint(&layered_scene(frame), &mut out).expect("a warm paint");
+                fresh_like(kind).paint(&layered_scene(frame), &mut cold).expect("a cold paint");
+                assert!(out == cold, "{kind} frame {frame}: a hit paints what a miss does");
+            }
+            assert!(warm.layers.hits >= 6, "{kind}: {} hits", warm.layers.hits);
+        }
+    }
+
+    #[test]
+    fn a_cached_layer_stays_within_50_db_of_painting_it_directly() {
+        for (kind, mut cached) in painters_for_layers() {
+            let mut direct = fresh_like(kind);
+            direct.set_layer_caching(false);
+            let mut a = vec![0u8; 200 * 160 * 4];
+            let mut b = vec![0u8; 200 * 160 * 4];
+            for frame in 0..4 {
+                cached.paint(&layered_scene(frame), &mut a).expect("a cached paint");
+                direct.paint(&layered_scene(frame), &mut b).expect("a direct paint");
+                let (db, similar) = (psnr(&a, &b), ssim(&a, &b, 200, 160));
+                let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+                assert!(
+                    db >= 50.0 && similar >= 0.999 && worst <= 2,
+                    "{kind} frame {frame}: {db:.2} dB, SSIM {similar:.5}, off by up to {worst}"
+                );
+            }
+            assert_eq!(direct.layers.hits + direct.layers.misses, 0);
+        }
     }
 
     #[test]

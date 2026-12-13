@@ -9,6 +9,7 @@ mod gpu_view;
 mod gpu_yuv;
 mod hash;
 mod images;
+mod layer_cache;
 mod painter;
 mod text;
 
