@@ -388,7 +388,7 @@ fn overlapping_loud_clips_leave_ffmpeg_under_minus_one_dbfs() {
     assert!(loud_sine(&sine));
     let output = dir.path().join("mix.wav");
     let clips = [AudioInput::new(&sine), AudioInput::new(&sine)];
-    nsh_media::encode_audio(&output, &clips, 1.0, None, || false).unwrap();
+    nsh_media::encode_audio(&output, &clips, 1.0, None, None, || false).unwrap();
     let peak = decoded_peak(&output);
     let ceiling = 10f32.powf(-1.0 / 20.0);
     assert!(peak <= ceiling + 1.0 / 32_768.0, "peak {peak}");

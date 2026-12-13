@@ -1213,6 +1213,10 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     system_fonts_note(args.system_fonts);
     if audio_only {
         let summary = render_audio(&job)?;
+        if args.json {
+            report::emit(&report::audio(&summary));
+            return Ok(());
+        }
         out!(
             "{} - {:.2}s of audio in {:.2}s",
             summary.output.display(),
@@ -2126,7 +2130,6 @@ fn video_only_flag(args: &RenderArgs) -> Option<&'static str> {
         (args.loop_count.is_some(), "--loop-count"),
         (args.size.is_some(), "--size"),
         (args.draft, "--draft"),
-        (args.frames.is_some(), "--frames"),
         (args.motion_blur.is_some(), "--motion-blur"),
         (args.frame_hashes.is_some(), "--frame-hashes"),
         (args.timings.is_some(), "--timings"),

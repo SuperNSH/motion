@@ -632,6 +632,45 @@ fn an_audio_output_refuses_video_flags_before_compiling() {
 }
 
 #[test]
+fn an_audio_only_render_prints_json_and_takes_a_frame_range() {
+    let dir = scratch("audio-json");
+    let made = Command::new(nsh_media::ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3"])
+        .arg(dir.path().join("tone.wav"))
+        .status()
+        .is_ok_and(|status| status.success());
+    if !made {
+        return;
+    }
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(
+        &entry,
+        r#"import { mount } from "nsh";
+import { Audio, Composition } from "nsh-motion";
+
+function Scene() {
+  return <Audio src="tone.wav" />;
+}
+
+mount(() => <Composition id="main" width={320} height={180} fps={30} durationInFrames={90} component={Scene} />);
+"#,
+    )
+    .unwrap();
+    let out = dir.path().join("range.wav");
+    let output =
+        run(Command::new(binary()).arg("render").arg(&entry).arg("-o").arg(&out).args(["--frames", "30-59", "--json"]));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let result: serde_json::Value = serde_json::from_str(stdout.lines().last().expect("a result line")).expect("JSON");
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["command"], "render");
+    assert_eq!(result["frames"], 30);
+    assert!((result["audioSeconds"].as_f64().expect("a duration") - 1.0).abs() < 1e-9, "{result}");
+    let written = nsh_media::media_info(&out).expect("a readable file").duration;
+    assert!((written - 1.0).abs() < 0.02, "{written}");
+}
+
+#[test]
 fn props_from_a_file_render_as_the_same_props_inline() {
     let dir = scratch("props-file");
     let entry = write_label_composition(dir.path());

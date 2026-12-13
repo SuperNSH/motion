@@ -253,6 +253,7 @@ impl Crop {
 #[non_exhaustive]
 pub struct AudioSummary {
     pub output: PathBuf,
+    pub frames: u32,
     pub duration_s: f64,
     pub elapsed: Duration,
 }
@@ -2893,35 +2894,48 @@ pub(crate) fn audio_track(
     cancel: &Cancel,
     output: &Path,
 ) -> Result<bool, Error> {
-    write_audio(bundle, props, composition, system_fonts, cancel, output, DriverOptions::default().delay_timeout, None)
-        .map(|duration| duration.is_some())
+    let pass = AudioPass {
+        props,
+        composition,
+        system_fonts,
+        motion_blur: None,
+        scale: 1.0,
+        delay_timeout: DriverOptions::default().delay_timeout,
+    };
+    write_audio(bundle, pass, cancel, output, AudioOutput::default()).map(|written| written.is_some())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct AudioOutput {
+    frames: Option<FrameSpan>,
+    bitrate: Option<u64>,
 }
 
 fn write_audio(
     bundle: &Bundle,
-    props: Option<&Value>,
-    composition: Option<&str>,
-    system_fonts: bool,
+    pass: AudioPass<'_>,
     cancel: &Cancel,
     output: &Path,
-    delay_timeout: Duration,
-    bitrate: Option<u64>,
-) -> Result<Option<f64>, Error> {
-    let pass = AudioPass { props, composition, system_fonts, motion_blur: None, scale: 1.0, delay_timeout };
+    options: AudioOutput,
+) -> Result<Option<(u32, f64)>, Error> {
     let (clips, meta) = collect_audio(bundle, pass, cancel)?;
-    let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
+    let range = resolve_range(options.frames, &meta)?;
+    let frames = range.end - range.start + 1;
+    let start_s = f64::from(range.start) / meta.fps;
+    let duration_s = f64::from(frames) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
     let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
-    let inputs = audio_inputs(&clips, &assets, &mut videos, 0.0, duration_s)?;
+    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
     if inputs.is_empty() {
         return Ok(None);
     }
-    let encoded = nsh_media::encode_audio(output, &inputs, duration_s, bitrate, || cancel.is_cancelled());
+    let encoded =
+        nsh_media::encode_audio(output, &inputs, duration_s, options.bitrate, meta.loudness, || cancel.is_cancelled());
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
     encoded?;
-    Ok(Some(duration_s))
+    Ok(Some((frames, duration_s)))
 }
 
 pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
@@ -2942,23 +2956,22 @@ pub fn render_audio(job: &RenderJob) -> Result<AudioSummary, Error> {
         &job.entry,
         &CompileOptions { extensions: job.extensions.clone(), fps: job.fps, ..CompileOptions::default() },
     )?;
-    let Some(duration_s) = write_audio(
-        &bundle,
-        job.props.as_ref(),
-        job.composition.as_deref(),
-        job.system_fonts,
-        &job.cancel,
-        &temp,
-        job.delay_timeout,
-        job.encoding.audio_bitrate,
-    )?
-    else {
+    let pass = AudioPass {
+        props: job.props.as_ref(),
+        composition: job.composition.as_deref(),
+        system_fonts: job.system_fonts,
+        motion_blur: None,
+        scale: 1.0,
+        delay_timeout: job.delay_timeout,
+    };
+    let options = AudioOutput { frames: job.frames, bitrate: job.encoding.audio_bitrate };
+    let Some((frames, duration_s)) = write_audio(&bundle, pass, &job.cancel, &temp, options)? else {
         return Err(Error::invalid(format!("the composition has no sound to write to {}", job.output.display())));
     };
     std::fs::rename(&temp, &job.output)
         .map_err(|error| Error::io(format!("moving the audio file to {}", job.output.display()), error))?;
     partial.keep = true;
-    Ok(AudioSummary { output: job.output.clone(), duration_s, elapsed: started.elapsed() })
+    Ok(AudioSummary { output: job.output.clone(), frames, duration_s, elapsed: started.elapsed() })
 }
 
 pub fn scale_to(

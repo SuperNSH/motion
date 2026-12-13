@@ -1796,6 +1796,7 @@ pub fn encode_audio(
     audio: &[AudioInput],
     duration_s: f64,
     bitrate: Option<u64>,
+    loudness: Option<f64>,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), MediaError> {
     let output = output.as_ref();
@@ -1812,8 +1813,19 @@ pub fn encode_audio(
     if container == Container::Mp3 {
         ensure_encoder("libmp3lame", "an .mp3 output")?;
     }
+    if let Some(target) = loudness
+        && !(-70.0..=-5.0).contains(&target)
+    {
+        return Err(MediaError::invalid_config(format!("loudness must be from -70 to -5 LUFS, got {target}")));
+    }
+    let normalize = match loudness {
+        Some(target) if !audio.is_empty() => {
+            Some(loudness_apply_filter(target, measure_loudness(audio, duration_s, target)?))
+        }
+        _ => None,
+    };
     let binary = ffmpeg_binary();
-    let filter = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, None))?;
+    let filter = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref()))?;
     let args = audio_only_arguments(output, audio, duration_s, container, bitrate, &filter);
     let mut command = Command::new(&binary);
     command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -2833,8 +2845,8 @@ mod tests {
     #[test]
     fn encode_audio_refuses_video_containers_and_wav_bitrates_before_starting_ffmpeg() {
         let clip = [AudioInput::new("tone.wav")];
-        assert!(encode_audio("out.mp4", &clip, 1.0, None, || false).is_err());
-        assert!(encode_audio("out.wav", &clip, 1.0, Some(128_000), || false).is_err());
+        assert!(encode_audio("out.mp4", &clip, 1.0, None, None, || false).is_err());
+        assert!(encode_audio("out.wav", &clip, 1.0, Some(128_000), None, || false).is_err());
     }
 
     #[test]
