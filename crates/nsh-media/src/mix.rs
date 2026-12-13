@@ -2,6 +2,7 @@
 //! downmixed and summed (levels as ffmpeg's stereo conversion and `amix normalize=0`). Clips open only while they play.
 
 use std::{
+    collections::VecDeque,
     f64::consts::{FRAC_1_SQRT_2, PI},
     ffi::OsStr,
     fs::File,
@@ -61,6 +62,9 @@ pub(crate) struct Mixer {
     clips: Vec<Clip>,
     total_frames: u64,
     next_frame: u64,
+    emitted: u64,
+    limiter: Limiter,
+    raw: Vec<f32>,
 }
 
 impl Mixer {
@@ -92,11 +96,14 @@ impl Mixer {
             } else {
                 span.map(|span| start + span)
             };
+            let total = frames_at(duration_s);
             mixed.push(Clip {
                 path: clip.path.clone(),
                 start,
                 first,
                 end,
+                fade_in: if clip.looped { clip.loop_offset_s > 0.0 } else { clip.trim_start_s > 0.0 },
+                fade_end: end.unwrap_or(u64::MAX).min(total),
                 looped: clip.looped,
                 offset: if clip.looped { frames_at(clip.loop_offset_s) } else { 0 },
                 volume: clip.volume as f32,
@@ -109,7 +116,14 @@ impl Mixer {
                 state: State::Waiting,
             });
         }
-        Ok(Self { clips: mixed, total_frames: frames_at(duration_s), next_frame: 0 })
+        Ok(Self {
+            clips: mixed,
+            total_frames: frames_at(duration_s),
+            next_frame: 0,
+            emitted: 0,
+            limiter: Limiter::new(),
+            raw: Vec::new(),
+        })
     }
 
     /// The length of the mix in 48 kHz frames.
@@ -121,21 +135,133 @@ impl Mixer {
     /// Mixes the next block into `out` as interleaved stereo and returns its frame count. The count is 0 once the
     /// video's length is reached.
     pub(crate) fn next_block(&mut self, out: &mut Vec<f32>) -> Result<usize, MediaError> {
-        let start = self.next_frame;
-        let end = (start + BLOCK_FRAMES as u64).min(self.total_frames);
+        let frames = (self.total_frames - self.emitted).min(BLOCK_FRAMES as u64) as usize;
         out.clear();
-        if end <= start {
+        if frames == 0 {
             return Ok(0);
         }
-        out.resize((end - start) as usize * 2, 0.0);
-        for clip in &mut self.clips {
-            clip.mix_into(start, end, out)?;
+        while self.limiter.ready() < frames {
+            self.mix_raw()?;
         }
-        for sample in out.iter_mut() {
-            *sample = sample.clamp(-1.0, 1.0);
+        self.limiter.pop(frames, out);
+        self.emitted += frames as u64;
+        Ok(frames)
+    }
+
+    fn mix_raw(&mut self) -> Result<(), MediaError> {
+        let start = self.next_frame;
+        let end = start + BLOCK_FRAMES as u64;
+        self.raw.clear();
+        self.raw.resize(BLOCK_FRAMES * 2, 0.0);
+        let mixed_end = end.min(self.total_frames);
+        if mixed_end > start {
+            for clip in &mut self.clips {
+                clip.mix_into(start, mixed_end, &mut self.raw)?;
+            }
+        }
+        for frame in self.raw.as_chunks::<2>().0 {
+            self.limiter.push(*frame);
         }
         self.next_frame = end;
-        Ok((end - start) as usize)
+        Ok(())
+    }
+}
+
+const DECLICK_FRAMES: u64 = MIX_RATE as u64 / 200;
+
+const LIMIT_CEILING_DB: f64 = -1.0;
+
+const LIMIT_LOOKAHEAD_FRAMES: usize = MIX_RATE as usize / 200;
+
+const LIMIT_RELEASE_S: f64 = 0.080;
+
+struct Limiter {
+    ceiling: f64,
+    release: f64,
+    delay: VecDeque<[f32; 2]>,
+    window: VecDeque<(u64, f64)>,
+    minima: VecDeque<f64>,
+    minima_sum: f64,
+    reduced: usize,
+    envelope: f64,
+    pushed: u64,
+    out: VecDeque<[f32; 2]>,
+}
+
+impl Limiter {
+    fn new() -> Self {
+        Self {
+            ceiling: 10f64.powf(LIMIT_CEILING_DB / 20.0),
+            release: (-1.0 / (LIMIT_RELEASE_S * f64::from(MIX_RATE))).exp(),
+            delay: VecDeque::with_capacity(LIMIT_LOOKAHEAD_FRAMES + 1),
+            window: VecDeque::new(),
+            minima: VecDeque::with_capacity(LIMIT_LOOKAHEAD_FRAMES + 1),
+            minima_sum: 0.0,
+            reduced: 0,
+            envelope: 1.0,
+            pushed: 0,
+            out: VecDeque::new(),
+        }
+    }
+
+    fn ready(&self) -> usize {
+        self.out.len()
+    }
+
+    fn pop(&mut self, frames: usize, out: &mut Vec<f32>) {
+        for frame in self.out.drain(..frames) {
+            out.extend_from_slice(&frame);
+        }
+    }
+
+    fn push(&mut self, frame: [f32; 2]) {
+        let peak = f64::from(frame[0].abs().max(frame[1].abs()));
+        let needed = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
+        let index = self.pushed;
+        self.pushed += 1;
+        while self.window.back().is_some_and(|&(_, gain)| gain >= needed) {
+            self.window.pop_back();
+        }
+        self.window.push_back((index, needed));
+        let lookahead = LIMIT_LOOKAHEAD_FRAMES as u64;
+        while self.window.front().is_some_and(|&(at, _)| at + lookahead < index) {
+            self.window.pop_front();
+        }
+        self.delay.push_back(frame);
+        if index < lookahead {
+            return;
+        }
+        let minimum = self.window.front().map_or(1.0, |&(_, gain)| gain);
+        self.minima.push_back(minimum);
+        self.minima_sum += minimum;
+        if minimum < 1.0 {
+            self.reduced += 1;
+        }
+        if self.minima.len() > LIMIT_LOOKAHEAD_FRAMES + 1
+            && let Some(old) = self.minima.pop_front()
+        {
+            self.minima_sum -= old;
+            if old < 1.0 {
+                self.reduced -= 1;
+            }
+        }
+        if self.reduced == 0 {
+            self.minima_sum = self.minima.len() as f64;
+        }
+        let missing = (LIMIT_LOOKAHEAD_FRAMES + 1 - self.minima.len()) as f64;
+        let target =
+            if self.reduced == 0 { 1.0 } else { (self.minima_sum + missing) / (LIMIT_LOOKAHEAD_FRAMES + 1) as f64 };
+        self.envelope = if target < self.envelope { target } else { target - (target - self.envelope) * self.release };
+        let Some([left, right]) = self.delay.pop_front() else {
+            return;
+        };
+        if self.envelope >= 1.0 {
+            self.out.push_back([left, right]);
+            return;
+        }
+        let ceiling = self.ceiling as f32;
+        let gain = self.envelope as f32;
+        self.out.push_back([(left * gain).clamp(-ceiling, ceiling), (right * gain).clamp(-ceiling, ceiling)]);
     }
 }
 
@@ -184,6 +310,8 @@ struct Clip {
     start: u64,
     first: u64,
     end: Option<u64>,
+    fade_in: bool,
+    fade_end: u64,
     looped: bool,
     offset: u64,
     volume: f32,
@@ -219,9 +347,10 @@ impl Clip {
                     exhausted = true;
                     break;
                 };
+                let declick = self.declick(timeline);
                 let offset = (timeline - block_start) as usize * 2;
-                out[offset] += left * gains[0];
-                out[offset + 1] += right * gains[1];
+                out[offset] += left * gains[0] * declick;
+                out[offset + 1] += right * gains[1] * declick;
             }
         } else {
             for timeline in from..to {
@@ -230,7 +359,7 @@ impl Clip {
                     break;
                 };
                 let seconds = (timeline - self.start) as f64 / f64::from(MIX_RATE);
-                let gain = self.volume * self.envelope.gain_at(seconds) as f32;
+                let gain = self.volume * self.envelope.gain_at(seconds) as f32 * self.declick(timeline);
                 let offset = (timeline - block_start) as usize * 2;
                 out[offset] += left * gain * self.pan[0];
                 out[offset + 1] += right * gain * self.pan[1];
@@ -240,6 +369,19 @@ impl Clip {
             self.state = State::Done;
         }
         Ok(())
+    }
+
+    fn declick(&self, timeline: u64) -> f32 {
+        let mut gain = 1.0;
+        let played = timeline - self.start;
+        if self.fade_in && played < DECLICK_FRAMES {
+            gain = played as f32 / DECLICK_FRAMES as f32;
+        }
+        let left = self.fade_end.saturating_sub(timeline + 1);
+        if left < DECLICK_FRAMES {
+            gain *= left as f32 / DECLICK_FRAMES as f32;
+        }
+        gain
     }
 
     fn reopen(&mut self) -> Result<(), MediaError> {
@@ -846,10 +988,10 @@ mod tests {
         let mut input = clip(&path);
         input.volume = 0.5;
         let mixed = mix_all(&[input], 1.0);
-        // 0.5 in the file, at half volume, times the mono gain of 1/sqrt(2).
         let expected = 0.25 * MONO;
         assert!((mixed[0] - expected).abs() < 1e-6 && (mixed[1] - expected).abs() < 1e-6, "{:?}", &mixed[..4]);
-        assert!((mixed[mixed.len() - 1] - expected).abs() < 1e-6);
+        assert!((mixed[mixed.len() - 2 * 241] - expected).abs() < 1e-6);
+        assert_eq!(mixed[mixed.len() - 1], 0.0, "a clip cut by the end of the mix fades out");
     }
 
     #[test]
@@ -887,7 +1029,7 @@ mod tests {
         input.trim_end_s = Some(0.2);
         let mixed = mix_all(&[input], 0.3);
         assert_eq!(mixed.len(), 2 * 14_400);
-        for frame in 0..4_800 {
+        for frame in 240..4_800 - 241 {
             let expected = f32::from(samples[4_800 + frame]) / 32_768.0 * MONO;
             assert!((mixed[2 * frame] - expected).abs() < 1e-6, "frame {frame}");
         }
@@ -908,14 +1050,50 @@ mod tests {
     }
 
     #[test]
-    fn the_sum_is_clamped_to_full_scale() {
+    fn overlapping_loud_clips_are_limited_under_minus_one_dbfs_without_clipping() {
         let dir = tempfile::tempdir().unwrap();
         let (first, second) = (dir.path().join("a.wav"), dir.path().join("b.wav"));
-        write_wav(&first, 48_000, 1, &vec![29_491; 48_000]);
-        write_wav(&second, 48_000, 1, &vec![29_491; 48_000]);
-        let mixed = mix_all(&[clip(&first), clip(&second)], 0.1);
-        // 0.9 * 0.7071 * 2 = 1.27, clamped.
-        assert!(mixed.iter().all(|sample| *sample == 1.0));
+        sine_wav(&first, 48_000, 440.0, 0.9, 1.0);
+        sine_wav(&second, 48_000, 440.0, 0.9, 1.0);
+        let mixed = mix_all(&[clip(&first), clip(&second)], 1.0);
+        let ceiling = 10f32.powf(-1.0 / 20.0);
+        let peak = mixed.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak <= ceiling, "peak {peak}");
+        assert!(peak > ceiling * 0.98, "the limiter holds the peak at the ceiling, got {peak}");
+        let steady = &mixed[2 * 24_000..2 * 24_200];
+        let rounded = steady.iter().filter(|sample| sample.abs() >= 0.9999).count();
+        assert_eq!(rounded, 0);
+    }
+
+    #[test]
+    fn the_limiter_adds_no_delay_and_leaves_a_quiet_mix_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("click.wav");
+        let mut samples = vec![0i16; 48_000];
+        samples[1_000] = 8_192;
+        write_wav(&path, 48_000, 1, &samples);
+        let mixed = mix_all(&[clip(&path)], 1.0);
+        assert_eq!(impulses(&mixed), [1_000]);
+        assert_eq!(mixed[2_000], 0.25 * MONO);
+    }
+
+    #[test]
+    fn a_trimmed_clip_fades_in_and_out_over_five_milliseconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("level.wav");
+        write_wav(&path, 48_000, 1, &vec![16_384; 48_000]);
+        let mut input = clip(&path);
+        input.trim_start_s = 0.1;
+        input.trim_end_s = Some(0.6);
+        let mixed = mix_all(&[input], 1.0);
+        let level = 0.5 * MONO;
+        assert_eq!(mixed[0], 0.0, "the first trimmed sample is silent");
+        assert!((mixed[2 * 120] - level * 0.5).abs() < 1e-6, "{}", mixed[2 * 120]);
+        assert!((mixed[2 * 240] - level).abs() < 1e-6, "{}", mixed[2 * 240]);
+        assert!((mixed[2 * (24_000 - 241)] - level).abs() < 1e-6);
+        assert!(mixed[2 * (24_000 - 1)].abs() < 1e-6, "the last sample before the trim end is silent");
+        let untrimmed = mix_all(&[clip(&path)], 0.5);
+        assert!((untrimmed[0] - level).abs() < 1e-6, "a clip that starts at its source start does not fade in");
     }
 
     #[test]
@@ -940,7 +1118,7 @@ mod tests {
         // The first peak is a quarter period in: 12 frames at 48 kHz.
         let peak = (0..48).max_by(|a, b| mixed[2 * a].total_cmp(&mixed[2 * b])).unwrap();
         assert_eq!(peak, 12);
-        for frame in 100..47_800 {
+        for frame in 100..47_700 {
             let ideal = expected * (2.0 * PI * 1000.0 * frame as f64 / 48_000.0).sin();
             assert!((f64::from(mixed[2 * frame]) - ideal).abs() < 0.01 * expected, "frame {frame}");
         }
@@ -1199,7 +1377,7 @@ mod tests {
         input.looped = true;
         input.loop_offset_s = 0.1;
         let mixed = mix_all(&[input], 1.0);
-        assert_eq!(impulses(&mixed), [0, 9_600, 19_200, 28_800, 38_400]);
+        assert_eq!(impulses(&mixed), [9_600, 19_200, 28_800, 38_400], "the cut start fades in over the first impulse");
     }
 
     #[test]

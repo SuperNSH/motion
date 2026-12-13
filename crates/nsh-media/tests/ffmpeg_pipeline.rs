@@ -357,3 +357,40 @@ fn image_sequence_writes_zero_padded_files() {
     assert_eq!(second.file_name().unwrap(), "frame-00001.png");
     assert!(first.is_file() && second.is_file());
 }
+
+fn loud_sine(path: &Path) -> bool {
+    Command::new(nsh_media::ffmpeg_binary())
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("aevalsrc=0.9*sin(2*PI*440*t):s=48000:d=1")
+        .arg(path)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn decoded_peak(path: &Path) -> f32 {
+    let output = Command::new(nsh_media::ffmpeg_binary())
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-f", "f32le", "-ac", "2", "-ar", "48000", "-"])
+        .output()
+        .unwrap();
+    output.stdout.as_chunks::<4>().0.iter().map(|bytes| f32::from_le_bytes(*bytes).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn overlapping_loud_clips_leave_ffmpeg_under_minus_one_dbfs() {
+    if !ffmpeg_available() {
+        note_skip("overlapping_loud_clips_leave_ffmpeg_under_minus_one_dbfs");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sine = dir.path().join("sine.wav");
+    assert!(loud_sine(&sine));
+    let output = dir.path().join("mix.wav");
+    let clips = [AudioInput::new(&sine), AudioInput::new(&sine)];
+    nsh_media::encode_audio(&output, &clips, 1.0, None, || false).unwrap();
+    let peak = decoded_peak(&output);
+    let ceiling = 10f32.powf(-1.0 / 20.0);
+    assert!(peak <= ceiling + 1.0 / 32_768.0, "peak {peak}");
+    assert!(peak > ceiling * 0.95, "the limiter holds the peak near the ceiling, got {peak}");
+}

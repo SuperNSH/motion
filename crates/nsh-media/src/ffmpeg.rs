@@ -885,7 +885,7 @@ impl EncoderConfig {
             return Ok(None);
         }
         let normalize = self.normalize_filter(measured)?;
-        Ok(Some(audio_graph(&self.audio, &stream_shapes(&self.audio), 1, normalize.as_deref())))
+        Ok(Some(audio_graph(&self.audio, &stream_shapes(&self.audio), self.duration_s(), 1, normalize.as_deref())))
     }
 
     fn effective_hardware(&self) -> Result<Hardware, MediaError> {
@@ -1416,7 +1416,13 @@ fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout) -> Strin
     chain
 }
 
-fn audio_graph(audio: &[AudioInput], shapes: &[StreamShape], first_input: usize, normalize: Option<&str>) -> String {
+fn audio_graph(
+    audio: &[AudioInput],
+    shapes: &[StreamShape],
+    duration_s: f64,
+    first_input: usize,
+    normalize: Option<&str>,
+) -> String {
     let (files, file_of_clip) = audio_files(audio);
     let mut uses = vec![0usize; files.len()];
     for &file in &file_of_clip {
@@ -1469,19 +1475,41 @@ fn audio_graph(audio: &[AudioInput], shapes: &[StreamShape], first_input: usize,
                 gain_expression(&input.envelope, input.volume)
             ));
         }
+        chain.push_str(&declick_filters(input, duration_s));
         chain.push_str(&format!(",adelay={}S:all=1[a{index}]", (input.start_s * MIX_RATE_HZ).round() as u64));
         chains.push(chain);
     }
     let inputs: String = (0..audio.len()).map(|index| format!("[a{index}]")).collect();
     let mix = format!("{inputs}amix=inputs={}:normalize=0:dropout_transition=0", audio.len());
     match normalize {
-        None => chains.push(format!("{mix}[aout]")),
+        None => chains.push(format!("{mix},{MASTER_LIMITER}[aout]")),
         Some(filter) => {
             chains.push(format!("{mix}[mix]"));
-            chains.push(format!("[mix]{filter}[aout]"));
+            chains.push(format!("[mix]{filter},{MASTER_LIMITER}[aout]"));
         }
     }
     chains.join(";")
+}
+
+const MASTER_LIMITER: &str = "alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1";
+
+const DECLICK_S: f64 = 0.005;
+
+fn declick_filters(input: &AudioInput, duration_s: f64) -> String {
+    let mut filters = String::new();
+    if if input.looped { input.loop_offset_s > 0.0 } else { input.trim_start_s > 0.0 } {
+        filters.push_str(&format!(",afade=t=in:d={}", seconds(DECLICK_S)));
+    }
+    let own_end = if input.looped {
+        input.loop_length_s
+    } else {
+        input.trim_end_s.map(|end| (end - input.trim_start_s) / input.playback_rate)
+    };
+    let end = own_end.unwrap_or(f64::INFINITY).min(duration_s - input.start_s);
+    if end.is_finite() && end > DECLICK_S {
+        filters.push_str(&format!(",afade=t=out:st={}:d={}", seconds(end - DECLICK_S), seconds(DECLICK_S)));
+    }
+    filters
 }
 
 const MIX_RATE_HZ: f64 = 48_000.0;
@@ -1670,7 +1698,7 @@ fn run_loudness_measure(
     filter: &str,
 ) -> Result<Option<LoudnessMeasure>, MediaError> {
     let binary = ffmpeg_binary();
-    let graph = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), 0, Some(filter)))?;
+    let graph = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, Some(filter)))?;
     let mut args: Vec<OsString> = Vec::new();
     for name in ["-hide_banner", "-nostats", "-v", "info", "-y"] {
         flag(&mut args, name);
@@ -1785,7 +1813,7 @@ pub fn encode_audio(
         ensure_encoder("libmp3lame", "an .mp3 output")?;
     }
     let binary = ffmpeg_binary();
-    let filter = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), 0, None))?;
+    let filter = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, None))?;
     let args = audio_only_arguments(output, audio, duration_s, container, bitrate, &filter);
     let mut command = Command::new(&binary);
     command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
@@ -2130,9 +2158,11 @@ mod tests {
         assert!(has_pair(&args, "-i", "/tmp/b.wav"));
         let graph = value_of(&args, "-filter_complex");
         assert!(graph.contains("[1:a]atrim=start=0.250000:end=1.500000"));
-        assert!(graph.contains(",volume=0.800000,adelay=24000S:all=1[a0]"));
+        assert!(graph.contains(
+            ",volume=0.800000,afade=t=in:d=0.005000,afade=t=out:st=0.495000:d=0.005000,adelay=24000S:all=1[a0]"
+        ));
         assert!(graph.contains("[2:a]atrim=start=0.000000"));
-        assert!(graph.contains("amix=inputs=2:normalize=0:dropout_transition=0[aout]"));
+        assert!(graph.contains("amix=inputs=2:normalize=0:dropout_transition=0,alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1[aout]"));
     }
 
     #[test]
@@ -2157,10 +2187,25 @@ mod tests {
     }
 
     #[test]
+    fn the_mix_is_limited_under_minus_one_dbfs_and_trimmed_clips_fade() {
+        let mut clip = AudioInput::new("/tmp/a.wav");
+        clip.trim_start_s = 0.5;
+        clip.trim_end_s = Some(1.5);
+        let graph = audio_graph(&[clip], &[], f64::INFINITY, 1, None);
+        assert!(
+            graph.ends_with(",alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1[aout]"),
+            "{graph}"
+        );
+        assert!(graph.contains(",afade=t=in:d=0.005000,afade=t=out:st=0.995000:d=0.005000,"), "{graph}");
+        let plain = audio_graph(&[AudioInput::new("/tmp/a.wav")], &[], f64::INFINITY, 1, None);
+        assert!(!plain.contains("afade"), "{plain}");
+    }
+
+    #[test]
     fn a_clip_is_delayed_to_its_exact_48_khz_sample() {
         let mut clip = AudioInput::new("/tmp/a.wav");
         clip.start_s = 0.0123;
-        let graph = audio_graph(&[clip], &[], 1, None);
+        let graph = audio_graph(&[clip], &[], f64::INFINITY, 1, None);
         assert!(graph.contains(",adelay=590S:all=1[a0]"), "{graph}");
     }
 
@@ -2203,7 +2248,7 @@ mod tests {
 
     #[test]
     fn speed_pan_and_filters_are_written_only_when_set() {
-        let plain = audio_graph(&[AudioInput::new("/tmp/a.wav")], &[], 1, None);
+        let plain = audio_graph(&[AudioInput::new("/tmp/a.wav")], &[], f64::INFINITY, 1, None);
         assert!(!plain.contains("pan=") && !plain.contains("atempo") && !plain.contains("pass"), "{plain}");
         let mut processed = AudioInput::new("/tmp/a.wav");
         processed.pan = -0.5;
@@ -2211,15 +2256,18 @@ mod tests {
         processed.pitch_semitones = 2.0;
         processed.lowpass_hz = Some(8000.0);
         processed.highpass_hz = Some(120.0);
-        let graph = audio_graph(&[processed], &[], 1, None);
+        let graph = audio_graph(&[processed], &[], f64::INFINITY, 1, None);
         let at = |needle: &str| graph.find(needle).unwrap_or_else(|| panic!("{needle} in {graph}"));
         assert!(at("asetrate=") < at("atempo=0.500000"), "{graph}");
         assert!(at("atempo=0.500000") < at("pan=stereo|c0="), "{graph}");
         assert!(at("pan=stereo|c0=") < at("highpass=f=120.000000"), "{graph}");
         assert!(at("highpass=f=120.000000") < at("lowpass=f=8000.000000"), "{graph}");
-        let normalized = audio_graph(&[AudioInput::new("/tmp/a.wav")], &[], 1, Some("loudnorm=I=-14.00"));
+        let normalized =
+            audio_graph(&[AudioInput::new("/tmp/a.wav")], &[], f64::INFINITY, 1, Some("loudnorm=I=-14.00"));
         assert!(
-            normalized.ends_with("amix=inputs=1:normalize=0:dropout_transition=0[mix];[mix]loudnorm=I=-14.00[aout]"),
+            normalized.ends_with(&format!(
+                "amix=inputs=1:normalize=0:dropout_transition=0[mix];[mix]loudnorm=I=-14.00,{MASTER_LIMITER}[aout]"
+            )),
             "{normalized}"
         );
     }
@@ -2304,7 +2352,7 @@ mod tests {
             clips.push(AudioInput::new("/tmp/tick.wav"));
         }
         clips.push(AudioInput::new("/tmp/pad.wav"));
-        let graph = audio_graph(&clips, &[], 1, None);
+        let graph = audio_graph(&clips, &[], f64::INFINITY, 1, None);
         assert!(graph.starts_with("[1:a]asplit=3[s0_0][s0_1][s0_2];"), "{graph}");
         assert!(graph.contains("[s0_2]atrim=start=0.000000") && graph.contains("[2:a]atrim=start=0.000000"), "{graph}");
         let mut args = Vec::new();
@@ -2379,7 +2427,8 @@ mod tests {
             graph,
             "[1:a]atrim=start=0.000000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,\
              asetnsamples=n=256:p=0,volume='(gte(t,0.000000)*lt(t,1.000000)*(0.000000+(1.000000)*(t-0.000000)/(1.000000))\
-             +gte(t,1.000000)*1.000000)':eval=frame,adelay=0S:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
+             +gte(t,1.000000)*1.000000)':eval=frame,afade=t=out:st=0.995000:d=0.005000,adelay=0S:all=1[a0];\
+             [a0]amix=inputs=1:normalize=0:dropout_transition=0,alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1[aout]"
         );
     }
 
@@ -2397,7 +2446,8 @@ mod tests {
             value_of(&args, "-filter_complex"),
             "[1:a]atrim=start=0.250000:end=0.500000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
              aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=end=2.000000,aformat=sample_rates=48000:channel_layouts=stereo,\
-             volume=1.000000,adelay=0S:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
+             volume=1.000000,afade=t=out:st=0.995000:d=0.005000,adelay=0S:all=1[a0];\
+             [a0]amix=inputs=1:normalize=0:dropout_transition=0,alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1[aout]"
         );
     }
 
@@ -2407,13 +2457,13 @@ mod tests {
         clip.trim_start_s = 0.25;
         clip.looped = true;
         clip.loop_offset_s = 0.1;
-        let graph = audio_graph(&[clip], &[], 1, None);
+        let graph = audio_graph(&[clip], &[], f64::INFINITY, 1, None);
         assert_eq!(
             graph,
             "[1:a]atrim=start=0.250000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
              aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=start=0.100000,asetpts=PTS-STARTPTS,\
-             aformat=sample_rates=48000:channel_layouts=stereo,volume=1.000000,adelay=0S:all=1[a0];\
-             [a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
+             aformat=sample_rates=48000:channel_layouts=stereo,volume=1.000000,afade=t=in:d=0.005000,adelay=0S:all=1[a0];\
+             [a0]amix=inputs=1:normalize=0:dropout_transition=0,alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1[aout]"
         );
     }
 
@@ -2424,14 +2474,15 @@ mod tests {
         clip.loop_length_s = Some(1.0);
         clip.loop_offset_s = 0.5;
         clip.envelope = vec![(0.0, 1.0), (1.0, 0.0)];
-        let graph = audio_graph(&[clip], &[], 1, None);
+        let graph = audio_graph(&[clip], &[], f64::INFINITY, 1, None);
         assert_eq!(
             graph,
             "[1:a]atrim=start=0.000000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
              aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=start=0.500000:end=1.500000,asetpts=PTS-STARTPTS,\
              aformat=sample_rates=48000:channel_layouts=stereo,asetnsamples=n=256:p=0,\
              volume='(gte(t,0.000000)*lt(t,1.000000)*(1.000000+(-1.000000)*(t-0.000000)/(1.000000))\
-             +gte(t,1.000000)*0.000000)':eval=frame,adelay=0S:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
+             +gte(t,1.000000)*0.000000)':eval=frame,afade=t=in:d=0.005000,afade=t=out:st=0.995000:d=0.005000,\
+             adelay=0S:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0,alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1[aout]"
         );
     }
 
@@ -2439,7 +2490,7 @@ mod tests {
     fn a_64_point_envelope_is_a_sum_of_groups_of_16_terms() {
         let mut clip = AudioInput::new("/tmp/a.wav");
         clip.envelope = (0..64).map(|index| (f64::from(index) * 0.1, f64::from(index) / 63.0)).collect();
-        let graph = audio_graph(&[clip], &[], 1, None);
+        let graph = audio_graph(&[clip], &[], f64::INFINITY, 1, None);
         let start = graph.find("volume='").expect("a volume expression") + "volume='".len();
         let expression = &graph[start..];
         let expression = &expression[..expression.find("':eval=frame").expect("the end of the expression")];
@@ -2983,7 +3034,7 @@ mod nv12_and_segment_tests {
         assert!(has_pair(&args, "-t", "1.000000"));
         assert_eq!(args.iter().filter(|arg| arg.as_str() == "-c:v").count(), 1);
         assert_eq!(args.last().map(String::as_str), Some("out.mp4"));
-        assert!(audio_graph(&joined.audio, &[], 1, None).contains("[1:a]"));
+        assert!(audio_graph(&joined.audio, &[], f64::INFINITY, 1, None).contains("[1:a]"));
     }
 
     #[test]
