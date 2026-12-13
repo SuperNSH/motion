@@ -29,7 +29,7 @@ Each area has a page in [skills/nsh-motion/reference](skills/nsh-motion/referenc
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/nsh-motion/reference/effects.md), [transitions](skills/nsh-motion/reference/transitions.md)) |
 | Media | video clips with speed, reverse and loop, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/nsh-motion/reference/video.md), [audio](skills/nsh-motion/reference/audio.md), [fonts](skills/nsh-motion/reference/fonts.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/nsh-motion/reference/output.md)) |
-| Workflow | 20 templates, a browser studio with a timeline, checkpointed seek and a props form, one video per data row, layout checks, visual diffs, a 9-tool MCP server ([studio](skills/nsh-motion/reference/studio.md), [data](skills/nsh-motion/reference/data.md), [review](skills/nsh-motion/reference/review.md)) |
+| Workflow | 20 templates, a browser studio with a timeline, checkpointed seek and a props form, one video per data row, layout checks, visual diffs, a 10-tool MCP server ([studio](skills/nsh-motion/reference/studio.md), [data](skills/nsh-motion/reference/data.md), [review](skills/nsh-motion/reference/review.md)) |
 
 ## Speed
 
@@ -57,7 +57,9 @@ pin is moved on purpose.
 `ffmpeg` and `ffprobe` are runtime dependencies (not linked). They must be on `PATH`, or point `FFMPEG` and `FFPROBE` at the
 binaries. macOS: `brew install ffmpeg`. Windows: `choco install ffmpeg`. They are needed for:
 
-- `inspect` (ffprobe);
+- `inspect` (ffprobe, or a composition frame's display list);
+- `timeline` (scenes and clips);
+- `capture` (a web page into `page.png`, `tokens.json` and `visible-text.txt`);
 - `<Video>` clips, which are decoded with ffmpeg and ffprobe whichever encoder writes the video;
 - `--encoder ffmpeg`, and `--encoder auto` while ffmpeg is installed;
 - Opus audio clips on every platform, and Ogg audio clips on macOS;
@@ -151,7 +153,9 @@ A Ctrl-C that arrives after the render has handed its last frame to ffmpeg does 
 finishes and is kept, unless ffmpeg stalls while finishing. A process killed with SIGKILL can leave an
 `out.partial-<pid>.mp4` behind; that file is safe to delete.
 
-### `nsh-motion still <entry> -o out.png|out.jpg|out.webp [--frame N] [--scale F]`
+### `nsh-motion still <entry> -o out.png|out.jpg|out.webp [--frame TIMES] [--scale F] [--crop x,y,w,h] [--ids]`
+
+`--frame` takes a frame, a time, a percent, `end`, a `<Sequence>` scene or a scene offset (`120`, `3.2s`, `1:05.5`, `50%`, `Intro`, `#2`, `Intro@1.2s`); a comma-separated list writes `out-00012.png` and so on, one per frame. Without `--scale`, `--size` or `--draft`, `--crop` is in composition pixels and renders zoomed to about 960 pixels wide. `--ids` draws a numbered box over each text and image of a PNG and prints what each number is. The grammar is in [review](skills/nsh-motion/reference/review.md).
 
 Renders one composition frame: a lossless PNG (alpha kept), a JPEG for `.jpg`/`.jpeg`, or a WebP for `.webp` (other extensions are refused). `--quality 1–100`
 (default 90) sets JPEG and WebP quality and is ignored for PNG. `--crop x,y,w,h`, `--size`, `--draft`, `--motion-blur`, `--shutter`,
@@ -162,13 +166,21 @@ Renders one composition frame: a lossless PNG (alpha kept), a JPEG for `.jpg`/`.
 Renders a frame sequence (`frame-00000.png` by default, zero-padded, named by composition frame). `--image-format jpeg|webp` (alias `--format`) `--quality N`
 writes JPEG (composited over black) or WebP instead; `--every N` samples every Nth frame and `--frame-pattern` customizes file names (`shot-%04d.png`). `--frames`, `--timeout`, `--size`, `--draft`, `--motion-blur`, `--shutter`, `--composition`, `--props`, `--fps`, `--system-fonts` and `--json` are supported.
 
-### `nsh-motion strip <entry> -o sheet.png [--every SPAN | --count N] [--cols N] [--scale F] [--onion]`
+### `nsh-motion strip <entry> -o sheet.png [--every SPAN | --count N | --at TIMES] [--frames RANGE] [--crop x,y,w,h] [--cols N] [--scale F] [--onion]`
 
-Writes a PNG contact sheet labelled with each frame number and timestamp (up to 256 frames, 1–16 columns, default `--count 12 --cols 4 --scale 0.25`). `--onion` (`review::strip_with` and MCP `strip` `onion: true`) composites up to 3 prior sampled frames at decaying alpha onto each tile to show motion across frames.
+Writes a PNG contact sheet labelled with each frame number and timestamp (up to 256 frames, 1–16 columns, default `--count 12 --cols 4 --scale 0.25`). `--onion` (`review::strip_with` and MCP `strip` `onion: true`) composites up to 3 prior sampled frames at decaying alpha onto each tile to show motion across frames. `--frames Intro` samples one scene; `--at 0s,Intro@50%,end` shows exact times; `--crop` keeps one part of each thumbnail.
 
-### `nsh-motion check <entry> [--scale F] [--json]`
+### `nsh-motion check <entry> [--scale F] [--json] [--frames RANGE] [--every DUR|N] [--fail-on warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]`
 
-Renders at reduced scale (default `0.25`) and flags clipped or tiny text, low contrast, blank or frozen spans, single-frame pops, missing glyphs and audio timing issues (`MOTION_E*` / `MOTION_W*`). Exits 1 when any error is found.
+Renders at reduced scale (default `0.25`) and flags clipped, tiny or overlapping text, low contrast (with a `suggestedColor` that passes), text shown too briefly to read, NaN or infinite values in the display list, blank or frozen spans, localized pops and one-frame glitches (with `--crop x,y,w,h`), missing glyphs, and audio that is unreadable, silent or off the video's length (`MOTION_E*` / `MOTION_W*`). `--safe-area` and `--caption-zone` add the title-safe and caption checks; `--snapshots DIR` writes a cropped PNG of each finding. `--renderer`, `--system-fonts` and `--timeout` work as in `render`. Exits 1 when any error is found, or any finding with `--fail-on warning`.
+
+### `nsh-motion timeline <entry> [--composition ID] [--props JSON] [--json]`
+
+Prints the size, frame rate and length, each `<Sequence>` scene (number, name, frame and second range) and each `<Audio>` and `<Video>` clip (path, range, gain, pan, rate).
+
+### `nsh-motion capture <url|file.html> -o <dir> [--width 1440] [--height 2600] [--browser PATH] [--timeout 30]`
+
+Loads the page in headless Chrome, Chromium or Edge (`CHROME`, then the search path, then the usual install places), or in `agent-browser` when no browser is found, stops any browser step that runs past `--timeout` seconds, and writes `page.png` (the viewport, clamped to 320–3840 by 240–8192), `tokens.json` (title, URL, colours, font families, h1–h3 headings, button and link labels) and `visible-text.txt`. Colours and fonts come from the page's `<style>` blocks, `style` attributes, `theme-color` and Google Fonts links, not from external stylesheets.
 
 ### `nsh-motion diff <a> <b> [--threshold F] [-o diff.png]`
 
@@ -221,9 +233,10 @@ Serves eleven tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 
 - `compositions`, `still`, `render`, `skill`
 - `strip` (contact sheet PNG, with optional `onion: true` for prior-frame onion-skin trails)
-- `check` (layout, contrast, blank/frozen spans, pops, glyphs and audio diagnostics)
+- `check` (layout, overlap, contrast with `suggestedColor`, reading time, safe area, blank/frozen spans, pops, glyphs and audio diagnostics; `frames`, `every`, `failOn`, `safeArea`, `captionZone`, `snapshots`)
+- `timeline` (scenes with frame and second ranges, audio and video clips)
 - `diff` (compares two `.png` stills, PNG directories, or videos)
-- `inspect` (returns composition metadata, studio `tracks`, `texts`, `displayListHash`, `itemCount`, and the nested display-list tree at a frame)
+- `inspect` (returns composition metadata, studio `tracks`, `texts`, `displayListHash`, `itemCount`, the nested display-list tree and, with `elements: true`, element boxes at a frame; `frame` takes a time or scene such as `Intro@end`)
 - `doctor` (checks ffmpeg, encoders, fonts, GPU, painters, speech and transcription)
 - `audio_analyze` (EBU R128 loudness, peaks, clipping, silences and per-sequence loudness of a mix or file, with an optional waveform PNG) and `audio_at` (the clips playing at given times)
 
@@ -241,10 +254,12 @@ stdout; a failure prints an `error` line with its `code`. Other messages go to s
 Prints the guide that teaches an AI coding agent to make videos, or writes it to a file, such as
 `.claude/skills/nsh-motion/SKILL.md` in your project.
 
-### `nsh-motion inspect <video>`
+### `nsh-motion inspect <video|entry.tsx>`
 
-Prints ffprobe's codec, size, pixel format, frame rate, decoded frame count, BT.709 tags and whether
-there is audio.
+For a video, prints ffprobe's codec, size, pixel format, frame rate, decoded frame count, BT.709 tags and whether
+there is audio. For a `.tsx`, `.ts`, `.jsx` or `.js` entry (or an app directory), prints one frame's tracks, texts and
+display-list tree; `--frame` takes a time or scene, `--elements` adds each visible text and image box, and `--json`
+prints the same object as the MCP `inspect` tool.
 
 ### `nsh-motion preview <entry>`
 

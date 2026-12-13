@@ -386,12 +386,13 @@ fn the_mcp_server_answers_tools_and_keeps_paths_inside_its_directory() {
             "render",
             "strip",
             "check",
+            "timeline",
             "diff",
             "inspect",
             "doctor",
             "skill",
             "audio_analyze",
-            "audio_at"
+            "audio_at",
         ]
     );
     assert_eq!(replies[2]["result"]["isError"], false);

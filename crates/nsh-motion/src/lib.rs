@@ -3,6 +3,7 @@ pub mod assets;
 mod audio_qa;
 mod batch;
 pub mod bundle;
+pub mod capture;
 #[doc(hidden)]
 pub mod cli;
 mod doctor;
@@ -22,6 +23,7 @@ pub mod review;
 mod runner;
 mod skill;
 mod three;
+pub mod timespec;
 mod video;
 mod voice;
 pub mod watch;
