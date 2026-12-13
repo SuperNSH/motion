@@ -92,6 +92,7 @@ export type StyleCaption = {
   upcomingColor: string;
   activeColor: string;
   activeBg: string;
+  activeInk: string;
   activeUnderlineColor: string;
   spokenColor: string;
 };
@@ -194,6 +195,7 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       tracking: -0.01,
       upcomingColor: "#8f8676",
       activeColor: "#9e2a1f",
+      activeInk: "#fbf8f1",
       activeBg: "#9e2a1f",
       activeUnderlineColor: "#9e2a1f",
       spokenColor: "#1d1a16",
@@ -212,7 +214,7 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       inkMuted: "#5a6fb4",
       border: "#1b3a9e",
       accent: "#ff4f7b",
-      accentInk: "#f7f3ea",
+      accentInk: "#102360",
       status: { positive: "#0f8a6a", negative: "#ff4f7b", warning: "#f2a516", info: "#1b3a9e" },
       series: ["#1b3a9e", "#ff4f7b", "#0f8a6a", "#f2a516", "#7a4fc9", "#2fa3d9", "#c4385e", "#56609a"],
     },
@@ -250,7 +252,8 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       uppercase: false,
       tracking: -0.01,
       upcomingColor: "#5a6fb4",
-      activeColor: "#f7f3ea",
+      activeColor: "#c23c5d",
+      activeInk: "#102360",
       activeBg: "#ff4f7b",
       activeUnderlineColor: "",
       spokenColor: "#1b3a9e",
@@ -268,7 +271,7 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       ink: "#3b2a2f",
       inkMuted: "#86707a",
       border: "#e3cabd",
-      accent: "#c2506d",
+      accent: "#ba4d69",
       accentInk: "#fffaf6",
       status: { positive: "#5e8a64", negative: "#c2506d", warning: "#c98a3d", info: "#6b7fa8" },
       series: ["#c2506d", "#5e8a64", "#c98a3d", "#6b7fa8", "#9a6aa8", "#d98c7a", "#4f7470", "#3b2a2f"],
@@ -315,7 +318,8 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       uppercase: false,
       tracking: 0,
       upcomingColor: "#b9a3ab",
-      activeColor: "#c2506d",
+      activeColor: "#ba4d69",
+      activeInk: "#3b2a2f",
       activeBg: "#f4e2d8",
       activeUnderlineColor: "",
       spokenColor: "#3b2a2f",
@@ -334,7 +338,7 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       inkMuted: "#3d3d3d",
       border: "#0a0a0a",
       accent: "#ff3b21",
-      accentInk: "#ffffff",
+      accentInk: "#0a0a0a",
       status: { positive: "#00b86b", negative: "#ff3b21", warning: "#ff9f1a", info: "#3b6bff" },
       series: ["#ff3b21", "#3b6bff", "#00b86b", "#ff9f1a", "#c44dff", "#0a0a0a", "#ff6fb5", "#00c2d1"],
     },
@@ -372,7 +376,8 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       uppercase: true,
       tracking: 0,
       upcomingColor: "#6b6b6b",
-      activeColor: "#ffffff",
+      activeColor: "#db331c",
+      activeInk: "#0a0a0a",
       activeBg: "#ff3b21",
       activeUnderlineColor: "",
       spokenColor: "#0a0a0a",
@@ -430,6 +435,7 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       tracking: 0.02,
       upcomingColor: "#8a8170",
       activeColor: "#f5eedd",
+      activeInk: "#f5eedd",
       activeBg: "#d1241a",
       activeUnderlineColor: "",
       spokenColor: "#f5eedd",
@@ -495,6 +501,7 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       tracking: -0.01,
       upcomingColor: "#6e675d",
       activeColor: "#ff5b1f",
+      activeInk: "#121110",
       activeBg: "#ff5b1f",
       activeUnderlineColor: "",
       spokenColor: "#f2ece2",
@@ -552,6 +559,7 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       tracking: -0.02,
       upcomingColor: "#9a9a9a",
       activeColor: "#e2001a",
+      activeInk: "#ffffff",
       activeBg: "#e2001a",
       activeUnderlineColor: "#e2001a",
       spokenColor: "#111111",
@@ -569,7 +577,7 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       ink: "#1f3a52",
       inkMuted: "#5d7385",
       border: "#8ea3b1",
-      accent: "#d9632b",
+      accent: "#b45224",
       accentInk: "#f4f7f4",
       status: { positive: "#3e7d5a", negative: "#c2412d", warning: "#d9982b", info: "#2c6a9a" },
       series: ["#2c6a9a", "#d9632b", "#3e7d5a", "#d9982b", "#7d5a9a", "#1f3a52", "#5aa0a8", "#a8735a"],
@@ -608,8 +616,9 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       uppercase: false,
       tracking: 0,
       upcomingColor: "#8ea3b1",
-      activeColor: "#f4f7f4",
-      activeBg: "#d9632b",
+      activeColor: "#b45224",
+      activeInk: "#f4f7f4",
+      activeBg: "#b45224",
       activeUnderlineColor: "",
       spokenColor: "#1f3a52",
     },
@@ -666,6 +675,7 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       tracking: 0.01,
       upcomingColor: "#6b6b78",
       activeColor: "#c8ff2e",
+      activeInk: "#0d0d0f",
       activeBg: "#c8ff2e",
       activeUnderlineColor: "",
       spokenColor: "#ffffff",
@@ -684,7 +694,7 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       inkMuted: "#7a6a99",
       border: "#d2bdf2",
       accent: "#ff5fa2",
-      accentInk: "#ffffff",
+      accentInk: "#2d1b4e",
       status: { positive: "#24b386", negative: "#ff4d6d", warning: "#ffab2e", info: "#6a7dff" },
       series: ["#ff5fa2", "#6a7dff", "#24b386", "#ffab2e", "#a45fff", "#2dc4e0", "#ff8a5f", "#2d1b4e"],
     },
@@ -730,7 +740,8 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
       uppercase: false,
       tracking: 0,
       upcomingColor: "#a596c2",
-      activeColor: "#ffffff",
+      activeColor: "#bf477a",
+      activeInk: "#2d1b4e",
       activeBg: "#ff5fa2",
       activeUnderlineColor: "",
       spokenColor: "#2d1b4e",
@@ -741,6 +752,8 @@ export const stylePresets: Readonly<Record<StyleId, StylePreset>> = {
 export const ThemeContext = context<StylePreset | null>(null);
 const HEX = /^#[0-9a-fA-F]{6}$/;
 const PRESET_KEYS: readonly (keyof StylePreset)[] = ["id", "name", "register", "palette", "typography", "surface", "motion", "background", "caption"];
+const OBJECT_KEYS: readonly (keyof StylePreset)[] = ["palette", "typography", "surface", "motion", "background", "caption"];
+const CAPTION_COLORS: readonly (keyof StyleCaption)[] = ["cardBg", "upcomingColor", "activeColor", "activeBg", "activeInk", "spokenColor"];
 const PALETTE_COLORS: readonly (keyof Omit<StylePalette, "status" | "series">)[] = [
   "ground",
   "groundAlt",
@@ -768,7 +781,7 @@ export function isStylePreset(value: unknown): value is StylePreset {
 
 export function resolveStyle(idOrPreset: StyleId | StylePreset): StylePreset {
   if (typeof idOrPreset === "string") {
-    const preset = (stylePresets as Record<string, StylePreset>)[idOrPreset];
+    const preset = Object.hasOwn(stylePresets, idOrPreset) ? (stylePresets as Record<string, StylePreset>)[idOrPreset] : undefined;
     if (preset === undefined) {
       throw new Error(`resolveStyle: "${idOrPreset}" is not a style; use one of ${STYLE_IDS.join(", ")}`);
     }
@@ -778,7 +791,9 @@ export function resolveStyle(idOrPreset: StyleId | StylePreset): StylePreset {
     throw new Error(`resolveStyle: takes a style id or a style preset object, got ${JSON.stringify(idOrPreset)}`);
   }
   for (const key of PRESET_KEYS) {
-    if (idOrPreset[key] === undefined) throw new Error(`resolveStyle: the preset "${String(idOrPreset.id)}" has no ${key}`);
+    const value: unknown = idOrPreset[key];
+    const missing = OBJECT_KEYS.includes(key) ? typeof value !== "object" || value === null || Array.isArray(value) : value === undefined;
+    if (missing) throw new Error(`resolveStyle: the preset "${String(idOrPreset.id)}" has no ${key}`);
   }
   const where = `resolveStyle: preset "${idOrPreset.id}"`;
   for (const key of PALETTE_COLORS) hexOf(where, `palette.${key}`, idOrPreset.palette[key]);
@@ -786,6 +801,7 @@ export function resolveStyle(idOrPreset: StyleId | StylePreset): StylePreset {
   const series = idOrPreset.palette.series;
   if (!Array.isArray(series) || series.length === 0) throw new Error(`${where}: palette.series must list at least one #rrggbb color`);
   series.forEach((color, index) => hexOf(where, `palette.series[${index}]`, color));
+  for (const key of CAPTION_COLORS) hexOf(where, `caption.${key}`, idOrPreset.caption[key]);
   return idOrPreset;
 }
 

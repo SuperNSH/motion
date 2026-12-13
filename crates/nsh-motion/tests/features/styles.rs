@@ -80,6 +80,25 @@ fn maps_and_diagrams_take_the_provider_style() {
 }
 
 #[test]
+fn a_boxed_caption_mode_draws_the_active_word_in_the_style_box_ink() {
+    let frame = pixels("captions-boxed", 15);
+    let near = |pixel: &[u8], hex: [u8; 3]| pixel.iter().zip(hex).all(|(&channel, want)| channel.abs_diff(want) <= 12);
+    let width = 640;
+    let pixel = |x: usize, y: usize| &frame[(y * width + x) * 4..(y * width + x) * 4 + 3];
+    let boxed: Vec<(usize, usize)> =
+        (0..360).flat_map(|y| (0..width).map(move |x| (x, y))).filter(|&(x, y)| near(pixel(x, y), [0x9e, 0x2a, 0x1f])).collect();
+    assert!(!boxed.is_empty(), "the active word has its box");
+    let (left, right) = (boxed.iter().map(|p| p.0).min().unwrap(), boxed.iter().map(|p| p.0).max().unwrap());
+    let (top, bottom) = (boxed.iter().map(|p| p.1).min().unwrap(), boxed.iter().map(|p| p.1).max().unwrap());
+    let ink = (top..=bottom)
+        .flat_map(|y| (left..=right).map(move |x| (x, y)))
+        .filter(|&(x, y)| near(pixel(x, y), [0xfb, 0xf8, 0xf1]))
+        .count();
+    let area = (right - left + 1) * (bottom - top + 1);
+    assert!(ink * 20 > area, "{ink} ink pixels in a {area}-pixel box");
+}
+
+#[test]
 fn captions_take_a_style_preset_prop_or_the_provider_style() {
     let styled = pixels("captions-style", 15);
     assert!(styled == pixels("captions-themed", 15), "stylePreset paints what the provider paints");

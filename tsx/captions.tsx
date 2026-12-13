@@ -494,7 +494,7 @@ function presetOfStyle(style: CaptionTheme): Preset {
     activeColor: style.activeColor,
     upcomingColor: style.upcomingColor,
     accent: style.activeBg,
-    accentText: style.activeColor,
+    accentText: style.activeInk,
     chip: style.cardBg,
     uppercase: style.uppercase,
     letterSpacing: 0,

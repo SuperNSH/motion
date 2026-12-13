@@ -68,7 +68,7 @@ Types: `StyleId`, `StylePreset` (alias `MotionTheme`), `StylePalette`, `StyleSta
 | `surface` | `radiusSm`, `radiusMd`, `radiusLg`, `radiusPill`, `borderWidth`, `shadow`, `accentRuleWidth` | Points; `shadow` is a `boxShadow` string or `"none"`. |
 | `motion` | `enterSpring`, `exitEasing`, `exitDurationRatio`, `staggerFrames`, `titleHoldMinFrames`, `cutStyle` | `exitEasing` is a cubic bezier for `Easing.bezier(...)`; the ratio is exit length over enter length; frames at 30 fps. |
 | `background` | `kind`, `params` | `solid`, `paper`, `grain`, `halftone`, `gradient`, `grid` or `scanlines`, with numbers or colours for your background layer. |
-| `caption` | `mode`, `cardBg`, `cardBorder`, `cardShadow`, `cardRadius`, `fontFamily`, `fontWeight`, `uppercase`, `tracking`, `upcomingColor`, `activeColor`, `activeBg`, `activeUnderlineColor`, `spokenColor` | An empty `activeUnderlineColor` draws no underline. |
+| `caption` | `mode`, `cardBg`, `cardBorder`, `cardShadow`, `cardRadius`, `fontFamily`, `fontWeight`, `uppercase`, `tracking`, `upcomingColor`, `activeColor`, `activeBg`, `activeInk`, `activeUnderlineColor`, `spokenColor` | `activeColor` is the active word on the card; `activeInk` is the active word inside its `activeBg` box in `highlight` and `pill` modes. Each preset keeps both, and `accentInk` on `accent`, at 4.5:1 contrast or more. An empty `activeUnderlineColor` draws no underline. |
 
 Every family in the presets is bundled: Inter, Newsreader (400, 400 italic, 600), Oswald (700) and Space Grotesk (500,
 700). A style renders the same on any machine with no font setup.

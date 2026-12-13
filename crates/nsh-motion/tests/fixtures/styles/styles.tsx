@@ -60,6 +60,35 @@ check("the schema defaults to the first style", schema.fallback?.value === "edit
 check("the schema accepts every id", STYLE_IDS.every((id) => schema.parse(id) === id));
 throwsWith("the schema rejects an unknown id", "props", () => schema.parse("nope"));
 check("the schema lists the ids", JSON.stringify(schema.describe()).includes("tactile-candy"));
+function luminance(hex: string): number {
+  if (typeof hex !== "string") return Number.NaN;
+  const value = parseInt(hex.slice(1), 16);
+  const [r, g, b] = [(value >> 16) & 255, (value >> 8) & 255, value & 255].map((channel) => {
+    const c = channel / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+function contrast(a: string, b: string): number {
+  const [light, dark] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (light + 0.05) / (dark + 0.05);
+}
+for (const id of STYLE_IDS) {
+  const { palette, caption } = stylePresets[id];
+  check(id + " active caption text reads on the card", contrast(caption.activeColor, caption.cardBg) >= 4.5);
+  check(id + " active caption text reads in its box", contrast(caption.activeInk, caption.activeBg) >= 4.5);
+  check(id + " spoken caption text reads on the card", contrast(caption.spokenColor, caption.cardBg) >= 4.5);
+  check(id + " accent ink reads on the accent", contrast(palette.accentInk, palette.accent) >= 4.5);
+}
+throwsWith("an inherited name is not a style", "is not a style; use one of", () => resolveStyle("toString" as never));
+for (const key of ["palette", "typography", "surface", "motion", "background", "caption"] as const) {
+  throwsWith("a null " + key + " is named", `resolveStyle: the preset "swiss-precision" has no ${key}`, () =>
+    resolveStyle({ ...stylePresets["swiss-precision"], [key]: null } as never),
+  );
+}
+throwsWith("a caption with a bad color names the field", "caption.activeInk must be a #rrggbb color", () =>
+  resolveStyle({ ...stylePresets["swiss-precision"], caption: { ...stylePresets["swiss-precision"].caption, activeInk: "white" } }),
+);
 check("charts read dark grounds as dark", toChartTheme("kinetic-broadcast").mode === "dark" && toChartTheme("swiss-precision").mode === "light");
 
 function Report() {
@@ -110,5 +139,6 @@ mount(() => [
   <Composition id="captions-plain" {...size} component={() => <Stage><Captions words={WORDS} /></Stage>} />,
   <Composition id="captions-style" {...size} component={() => <Stage><Captions words={WORDS} stylePreset="swiss-precision" /></Stage>} />,
   <Composition id="captions-themed" {...size} component={() => <Stage><ThemeProvider theme="swiss-precision"><Captions words={WORDS} /></ThemeProvider></Stage>} />,
+  <Composition id="captions-boxed" {...size} component={() => <Stage><Captions words={WORDS} stylePreset="editorial-folio" mode="pill" /></Stage>} />,
   <Composition id="captions-preset-wins" {...size} component={() => <Stage><ThemeProvider theme="swiss-precision"><Captions words={WORDS} preset="bold" /></ThemeProvider></Stage>} />,
 ]);
