@@ -8,6 +8,7 @@ mod ffmpeg;
 mod frame;
 #[cfg(any(target_os = "linux", test))]
 mod gstreamer;
+mod master;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod mix;
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
