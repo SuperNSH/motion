@@ -34,6 +34,7 @@ use crate::{
     bundle::{Bundle, CompileOptions, Extensions, canonical, compile_with, strip_verbatim},
     driver::CompositionMeta,
     gpu_views::GpuFrames,
+    kit::KitAnswers,
     video::VideoFrames,
 };
 
@@ -1037,11 +1038,13 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     )?;
     profiler.add_bundle(bundle_started.elapsed());
     let muted = matches!(&config.mode, Mode::Video { encoding, .. } if encoding.muted);
+    let answers = KitAnswers::default();
     let (audio, audio_meta) = if video && !muted && bundle_may_emit_audio(&bundle) {
         let audio_started = Instant::now();
         let (clips, meta) = collect_audio(
             &bundle,
             AudioPass {
+                answers: answers.clone(),
                 props: config.props.as_ref(),
                 composition: config.composition.as_deref(),
                 system_fonts: config.system_fonts,
@@ -1063,7 +1066,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     let _ = events.send(Event::Decoders(decoders_killer.clone()));
     let cancel = config.cancel.clone();
     let step_start_started = Instant::now();
-    let mut stepper = Stepper::start(
+    let mut stepper = Stepper::start_sharing(
         &bundle,
         StepSetup {
             scale: config.scale,
@@ -1078,6 +1081,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
             delay_timeout: config.delay_timeout,
             images: images.clone(),
         },
+        answers,
         move || cancel.is_cancelled(),
     )?;
     profiler.add_step(step_start_started.elapsed());
@@ -2124,6 +2128,15 @@ impl Stepper {
         setup: StepSetup<'_>,
         cancel: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, Error> {
+        Self::start_sharing(bundle, setup, KitAnswers::default(), cancel)
+    }
+
+    fn start_sharing(
+        bundle: &Bundle,
+        setup: StepSetup<'_>,
+        answers: KitAnswers,
+        cancel: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, Error> {
         let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
         let viewport = Size::new(Points(1920.0), Points(1080.0));
         let fonts = Arc::new(FontRegistry::new(setup.system_fonts));
@@ -2135,6 +2148,7 @@ impl Stepper {
             DriverOptions { track_animations: false, delay_timeout: setup.delay_timeout },
         )?;
         driver.set_fonts(fonts.clone());
+        driver.share_kit_answers(answers);
         driver.set_cancel_check(cancel);
         if let Some(props) = setup.props {
             driver.set_props(props.clone())?;
@@ -2840,6 +2854,7 @@ fn bundle_may_emit_audio(bundle: &Bundle) -> bool {
 }
 
 struct AudioPass<'a> {
+    answers: KitAnswers,
     props: Option<&'a Value>,
     composition: Option<&'a str>,
     system_fonts: bool,
@@ -2855,7 +2870,7 @@ fn collect_audio(
     cancel: &Cancel,
 ) -> Result<(Vec<crate::AudioClip>, CompositionMeta), Error> {
     let check = cancel.clone();
-    let mut stepper = Stepper::start(
+    let mut stepper = Stepper::start_sharing(
         bundle,
         StepSetup {
             scale: pass.scale,
@@ -2870,6 +2885,7 @@ fn collect_audio(
             delay_timeout: pass.delay_timeout,
             images: ImageStore::default(),
         },
+        pass.answers,
         move || check.is_cancelled(),
     )?;
     let meta = stepper.meta().clone();
@@ -2907,7 +2923,15 @@ fn write_audio(
     delay_timeout: Duration,
     bitrate: Option<u64>,
 ) -> Result<Option<f64>, Error> {
-    let pass = AudioPass { props, composition, system_fonts, motion_blur: None, scale: 1.0, delay_timeout };
+    let pass = AudioPass {
+        answers: KitAnswers::default(),
+        props,
+        composition,
+        system_fonts,
+        motion_blur: None,
+        scale: 1.0,
+        delay_timeout,
+    };
     let (clips, meta) = collect_audio(bundle, pass, cancel)?;
     let duration_s = f64::from(meta.duration_in_frames) / meta.fps;
     let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
@@ -3300,6 +3324,7 @@ mod tests {
         let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/scroll-audio.tsx");
         let bundle = crate::bundle::compile(&entry).unwrap();
         let pass = AudioPass {
+            answers: KitAnswers::default(),
             props: None,
             composition: None,
             system_fonts: false,
@@ -3658,6 +3683,7 @@ mount(() => <Composition id="late" width={64} height={64} fps={30} durationInFra
         let late_bundle = crate::bundle::compile(&late_entry).unwrap();
         assert!(bundle_may_emit_audio(&late_bundle), "conditional late audio retains audio helper");
         let pass = AudioPass {
+            answers: KitAnswers::default(),
             props: None,
             composition: None,
             system_fonts: false,

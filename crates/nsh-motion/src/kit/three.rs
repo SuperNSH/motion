@@ -174,7 +174,7 @@ mod tests {
         if with_fonts {
             let _ = fonts.set(Arc::new(FontRegistry::new(false)));
         }
-        Kit { assets, three, fonts }
+        Kit { assets, three, fonts, answers: Default::default() }
     }
 
     fn bounds(contours: &[Vec<f32>]) -> (f32, f32, f32, f32) {

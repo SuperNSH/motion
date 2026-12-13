@@ -383,6 +383,10 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.ready_hook = Some(Box::new(hook));
     }
 
+    pub(crate) fn share_kit_answers(&self, answers: crate::kit::KitAnswers) {
+        self.kit.share_answers(answers);
+    }
+
     pub(crate) fn three_scenes(&self) -> Arc<crate::three::ThreeScenes> {
         self.kit.three.clone()
     }
