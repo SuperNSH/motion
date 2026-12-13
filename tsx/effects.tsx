@@ -453,10 +453,10 @@ fn F.run(uv: vec2f) -> vec4f {
       `
 fn F.run(uv: vec2f) -> vec4f {
   let offset = (uv - vec2f(0.5)) * 2.0 * U.amount / nsh.size;
-  let r = sample_content(uv + offset);
-  let g = sample_content(uv);
-  let b = sample_content(uv - offset);
-  return vec4f(r.r, g.g, b.b, g.a);
+  let r = fx_premul(sample_content(uv + offset));
+  let g = fx_premul(sample_content(uv));
+  let b = fx_premul(sample_content(uv - offset));
+  return fx_unpremul(vec4f(r.r, g.g, b.b, max(g.a, max(r.a, b.a))));
 }
 `,
       [field("amount", "f32", number("Fx.chromaticAberration", "amount", amount, 0, 1000))],
@@ -529,16 +529,21 @@ fn F.run(uv: vec2f) -> vec4f {
     return wgsl(
       "head",
       `
+fn F.lum(p: vec2f) -> f32 {
+  let s = sample_content(p);
+  return fx_luma(s.rgb) * s.a;
+}
+
 fn F.run(uv: vec2f) -> vec4f {
   let t = 1.0 / nsh.size;
-  let tl = fx_luma(sample_content(uv + vec2f(-t.x, -t.y)).rgb);
-  let tc = fx_luma(sample_content(uv + vec2f(0.0, -t.y)).rgb);
-  let tr = fx_luma(sample_content(uv + vec2f(t.x, -t.y)).rgb);
-  let cl = fx_luma(sample_content(uv + vec2f(-t.x, 0.0)).rgb);
-  let cr = fx_luma(sample_content(uv + vec2f(t.x, 0.0)).rgb);
-  let bl = fx_luma(sample_content(uv + vec2f(-t.x, t.y)).rgb);
-  let bc = fx_luma(sample_content(uv + vec2f(0.0, t.y)).rgb);
-  let br = fx_luma(sample_content(uv + vec2f(t.x, t.y)).rgb);
+  let tl = F.lum(uv + vec2f(-t.x, -t.y));
+  let tc = F.lum(uv + vec2f(0.0, -t.y));
+  let tr = F.lum(uv + vec2f(t.x, -t.y));
+  let cl = F.lum(uv + vec2f(-t.x, 0.0));
+  let cr = F.lum(uv + vec2f(t.x, 0.0));
+  let bl = F.lum(uv + vec2f(-t.x, t.y));
+  let bc = F.lum(uv + vec2f(0.0, t.y));
+  let br = F.lum(uv + vec2f(t.x, t.y));
   let gx = (tr + 2.0 * cr + br) - (tl + 2.0 * cl + bl);
   let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
   let magnitude = clamp(length(vec2f(gx, gy)), 0.0, 1.0);
@@ -558,7 +563,7 @@ fn F.run(uv: vec2f) -> vec4f {
   let ahead = sample_content(uv + offset);
   let behind = sample_content(uv - offset);
   let c = sample_content(uv);
-  let relief = clamp(0.5 + U.strength * (fx_luma(ahead.rgb) - fx_luma(behind.rgb)), 0.0, 1.0);
+  let relief = clamp(0.5 + U.strength * (fx_luma(ahead.rgb) * ahead.a - fx_luma(behind.rgb) * behind.a), 0.0, 1.0);
   return vec4f(vec3f(relief), c.a);
 }
 `,
@@ -573,7 +578,7 @@ fn F.run(uv: vec2f) -> vec4f {
       "head",
       `
 fn F.run(uv: vec2f) -> vec4f {
-  let c = sample_content(uv);
+  let c = fx_premul(sample_content(uv));
   var glow = vec3f(0.0);
   for (var i = 0; i < 24; i++) {
     let fi = f32(i);
@@ -582,7 +587,9 @@ fn F.run(uv: vec2f) -> vec4f {
     let s = sample_content(uv + vec2f(cos(a), sin(a)) * r / nsh.size);
     glow += max(s.rgb - vec3f(U.threshold), vec3f(0.0)) * s.a;
   }
-  return vec4f(clamp(c.rgb + glow / 24.0 * U.intensity, vec3f(0.0), vec3f(1.0)), c.a);
+  let g = glow / 24.0 * U.intensity;
+  let a = clamp(c.a + max(g.r, max(g.g, g.b)) * (1.0 - c.a), 0.0, 1.0);
+  return fx_unpremul(vec4f(min(c.rgb + g, vec3f(a)), a));
 }
 `,
       [

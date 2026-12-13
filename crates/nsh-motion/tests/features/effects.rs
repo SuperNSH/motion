@@ -259,3 +259,43 @@ fn a_chain_that_gains_a_step_after_mount_fails_the_render() {
         }
     }
 }
+
+#[test]
+fn a_bloom_lights_the_transparent_pixels_around_a_white_square() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("bloom_halo.tsx", 0).expect("renders");
+    let halo = frame.at(74, 100);
+    assert!(halo[0] > 30 && halo[0] == halo[2], "the glow spills past the square's edge: {halo:?}");
+    assert!(near(frame.at(5, 5), [0, 0, 0, 255], 2), "far from the square stays dark: {:?}", frame.at(5, 5));
+}
+
+#[test]
+fn a_chromatic_aberration_draws_its_fringe_past_the_edge_of_the_alpha() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("chromatic_alpha.tsx", 0).expect("renders");
+    assert!(near(frame.at(34, 60), [0, 0, 255, 255], 2), "the blue fringe left of the square: {:?}", frame.at(34, 60));
+}
+
+#[test]
+fn an_edge_weighs_a_nearly_transparent_neighbour_by_its_alpha() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("edge_alpha.tsx", 0).expect("renders");
+    let border = frame.at(100, 50);
+    assert!(border[0] < 80, "a 4% white neighbour draws no strong edge on the black square: {border:?}");
+}
+
+#[test]
+fn an_emboss_weighs_a_nearly_transparent_neighbour_by_its_alpha() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("emboss_alpha.tsx", 0).expect("renders");
+    let border = frame.at(100, 50);
+    assert!(border[0] < 170, "a 4% white neighbour barely lifts the relief: {border:?}");
+}
