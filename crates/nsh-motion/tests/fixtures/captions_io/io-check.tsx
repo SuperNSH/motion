@@ -170,6 +170,16 @@ equal(
     { text: "好", startMs: 100, endMs: 200, speaker: "A" },
   ],
 );
+equal(
+  "null metadata, spaceBefore, confidence and speaker are absent",
+  captionsFromWhisper({ words: [{ word: "hi", start: 0, end: 0.2, metadata: null, spaceBefore: null, confidence: null, speaker: null }] }),
+  [{ text: "hi", startMs: 0, endMs: 200 }],
+);
+equal(
+  "a segment with null words shares its text over its time",
+  captionsFromWhisper({ segments: [{ start: 0, end: 1, text: " hi there", words: null }] }),
+  [{ text: "hi", startMs: 0, endMs: 286 }, { text: "there", startMs: 286, endMs: 1000 }],
+);
 throwsWith("a confidence outside 0 to 1 names the word", "captionsFromOpenAi: words[0].confidence must be a number from 0 to 1", () =>
   captionsFromOpenAi({ words: [{ word: "a", start: 0, end: 1, confidence: 2 }] }),
 );

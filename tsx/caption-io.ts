@@ -190,7 +190,7 @@ function segmentWords(value: unknown, format: string): CaptionWord[] {
     const segment = recordOf(item, format, `segments[${index}]`);
     const path = `segments[${index}]`;
     const fields = fieldsOf(segment, format, path, {});
-    if (segment.words !== undefined) return timedWords(segment.words, format, `${path}.words`, "word", { speaker: fields.speaker });
+    if (segment.words !== undefined && segment.words !== null) return timedWords(segment.words, format, `${path}.words`, "word", { speaker: fields.speaker });
     const startMs = millisOf(segment, "start", format, path);
     const endMs = Math.max(startMs, millisOf(segment, "end", format, path));
     return sharedWords(stringOf(segment, "text", format, path), startMs, endMs, fields);
@@ -222,8 +222,8 @@ function fieldsOf(entry: Record<string, unknown>, format: string, where: string,
     if (typeof speaker !== "string") throw new Error(`${format}: ${where}.speaker must be a string; got ${describe(speaker)}`);
     fields.speaker = speaker;
   }
-  if (entry.metadata !== undefined) fields.metadata = recordOf(entry.metadata, format, `${where}.metadata`);
-  if (entry.spaceBefore !== undefined) {
+  if (entry.metadata !== undefined && entry.metadata !== null) fields.metadata = recordOf(entry.metadata, format, `${where}.metadata`);
+  if (entry.spaceBefore !== undefined && entry.spaceBefore !== null) {
     if (typeof entry.spaceBefore !== "boolean") {
       throw new Error(`${format}: ${where}.spaceBefore must be true or false; got ${describe(entry.spaceBefore)}`);
     }
