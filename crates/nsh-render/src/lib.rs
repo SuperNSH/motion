@@ -16,7 +16,7 @@ mod painter;
 mod text;
 
 pub use error::{RenderError, code};
-pub use fonts::{DEFAULT_FONT_FAMILY, FontRegistry, TextOutline};
+pub use fonts::{DEFAULT_FONT_FAMILY, FontRegistry, SERIF_FONT_FAMILY, TextOutline};
 pub use gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame};
 pub use gpu_context::{NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GPU_VIEW_FRAME, GpuViewTextures, GpuViews};
