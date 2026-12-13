@@ -31,6 +31,15 @@ const REFERENCE: &[(&str, &str)] = &[
     ("templates", include_str!("../../../skills/nsh-motion/reference/templates.md")),
     ("studio", include_str!("../../../skills/nsh-motion/reference/studio.md")),
     ("styles", include_str!("../../../skills/nsh-motion/reference/styles.md")),
+    ("story", include_str!("../../../skills/nsh-motion/reference/story.md")),
+    ("spec", include_str!("../../../skills/nsh-motion/reference/spec.md")),
+    ("craft-motion", include_str!("../../../skills/nsh-motion/reference/craft-motion.md")),
+    ("storyboard", include_str!("../../../skills/nsh-motion/reference/storyboard.md")),
+    ("genre-launch", include_str!("../../../skills/nsh-motion/reference/genre-launch.md")),
+    ("genre-explainer", include_str!("../../../skills/nsh-motion/reference/genre-explainer.md")),
+    ("genre-data", include_str!("../../../skills/nsh-motion/reference/genre-data.md")),
+    ("genre-vertical", include_str!("../../../skills/nsh-motion/reference/genre-vertical.md")),
+    ("genre-three", include_str!("../../../skills/nsh-motion/reference/genre-three.md")),
 ];
 
 pub(crate) fn reference(area: &str) -> Result<&'static str, Error> {

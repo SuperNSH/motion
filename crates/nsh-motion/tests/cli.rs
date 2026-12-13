@@ -1150,6 +1150,26 @@ fn skill_prints_the_guide_to_stdout() {
 }
 
 #[test]
+fn every_reference_page_prints_by_name_and_the_guide_lists_it() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let guide = std::fs::read_to_string(root.join("skills/nsh-motion/SKILL.md")).unwrap();
+    let pages: Vec<String> = std::fs::read_dir(root.join("skills/nsh-motion/reference"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+        .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(pages.len() >= 35, "{pages:?}");
+    for page in pages {
+        let output = run(Command::new(binary()).arg("skill").arg(&page));
+        assert!(output.status.success(), "skill {page}: {}", String::from_utf8_lossy(&output.stderr));
+        let expected = std::fs::read(root.join(format!("skills/nsh-motion/reference/{page}.md"))).unwrap();
+        assert_eq!(output.stdout, expected, "skill {page} prints its file");
+        assert!(guide.contains(&format!("`{page}`")), "SKILL.md does not list the page {page}");
+    }
+}
+
+#[test]
 fn skill_out_writes_the_guide_and_refuses_to_overwrite_without_force() {
     let dir = scratch("skill");
     let path = dir.path().join("skills").join("nsh-motion").join("SKILL.md");

@@ -34,6 +34,37 @@ Four commands check and compare what a composition renders, without opening a br
 
 Each finding names its frames and, for text, the first line of the text. Consecutive frames with the same finding are one entry. A video's own audio is checked only when its file has an audio stream.
 
+## Director audit
+
+`check` finds mechanical faults. The audit finds the ones a viewer notices. Render a contact sheet
+(`strip --every 1s`) and the key stills, then answer these seven questions for the whole video:
+
+1. **Hook.** Does frame 0, or a frame within the first 1.5 s, say in words why to keep watching?
+2. **One idea.** Can you say what the video is about in one sentence, and does every beat serve that sentence?
+3. **Focus.** In every tile of the sheet, is there one obvious thing to look at?
+4. **Readability.** Does every line hold long enough to read twice, at phone size, against its background?
+5. **Motion.** Does each move lead the eye somewhere, settle before the words are read, and leave faster than it came?
+6. **Consistency.** Are the ground, ink, accent, type families and corner radii from one style in every scene?
+7. **Ending.** Does the last frame hold one clear action for at least 2 s?
+
+Report what you find in three levels and fix them in order:
+
+| Level | Meaning | Examples |
+|---|---|---|
+| P0 | The video fails its job; fix before anyone sees it | Clipped or unreadable text, wrong product name, blank opening, missing ask, `check` errors |
+| P1 | A viewer notices and trusts it less | Text that leaves before it can be read, two focal points, a second style mixed in, a pop between frames |
+| P2 | Polish | Stagger 2 frames off, a transition 5 frames long, a label 4 points small |
+
+Write each finding as one line: level, frame or range, what is wrong, the fix.
+
+```text
+P0 f0-f44     hook text enters at f30; first frame is empty -> start the title at f0, entrance 14 frames
+P1 f210-f300  chart still growing during the hold -> finish the draw by f250, hold to f300
+P2 f300       end card CTA 30 pt -> 44 pt
+```
+
+Re-render the stills a finding names and answer the question again before closing it.
+
 ## Rust API
 
 Module `nsh_motion::review`.
