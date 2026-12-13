@@ -134,7 +134,6 @@ fn paragraph_strut_keeps_the_root_line_height() {
     assert!((baseline_gap - 40.0).abs() < 0.5, "second line baseline is 40 pt down ({baseline_gap})");
 }
 
-/// Inter Bold's ASCII under the family name Custom, with its M also drawn for 漢, which Inter lacks.
 const CUSTOM_FONT: &[u8] = include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf");
 
 fn styled(content: &str, family: Option<&str>, weight: u16) -> AttributedText {
@@ -213,9 +212,17 @@ fn an_unknown_or_generic_family_measures_as_inter() {
     let inter = width_of(&engine, &styled("Hello, motion", Some("Inter"), 400));
     assert_eq!(width_of(&engine, &styled("Hello, motion", Some("Nope"), 400)), inter);
     assert_eq!(width_of(&engine, &styled("Hello, motion", None, 400)), inter);
-    for generic in ["sans-serif", "system-ui", "serif", "monospace"] {
+    for generic in ["sans-serif", "system-ui", "serif"] {
         assert_eq!(width_of(&engine, &styled("Hello, motion", Some(generic), 400)), inter, "{generic}");
     }
+}
+
+#[test]
+fn monospace_measures_as_the_bundled_jetbrains_mono() {
+    let engine = SkiaTextEngine::new();
+    let mono = width_of(&engine, &styled("Hello, motion", Some("JetBrains Mono"), 400));
+    assert_eq!(width_of(&engine, &styled("Hello, motion", Some("monospace"), 400)), mono);
+    assert_ne!(mono, width_of(&engine, &styled("Hello, motion", Some("Inter"), 400)));
 }
 
 #[test]
@@ -252,8 +259,6 @@ fn a_generic_entry_before_a_registered_family_draws_inter() {
     assert_ne!(inter, m("Custom"), "the two differ, so the list's order is what is measured");
 }
 
-/// Inter Bold with its OS/2 weight class set to 400 and its head bold bit cleared: a Regular-weight face
-/// of the family Inter, drawn with Bold's outlines.
 fn inter_bold_as_regular() -> Vec<u8> {
     let mut bytes = include_bytes!("../fonts/Inter-Bold.ttf").to_vec();
     let tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
@@ -264,11 +269,12 @@ fn inter_bold_as_regular() -> Vec<u8> {
             .map(|record| u32::from_be_bytes(bytes[record + 8..record + 12].try_into().expect("four bytes")) as usize)
             .expect("the table is present")
     };
+    // why: OpenType puts usWeightClass at byte 4 of OS/2 and fsSelection at byte 62, with REGULAR in bit 6.
     let os2 = offset_of(&bytes, b"OS/2");
     bytes[os2 + 4..os2 + 6].copy_from_slice(&400u16.to_be_bytes());
     let selection = u16::from_be_bytes([bytes[os2 + 62], bytes[os2 + 63]]) & !(1 << 5) | (1 << 6);
     bytes[os2 + 62..os2 + 64].copy_from_slice(&selection.to_be_bytes());
-    // head.macStyle sits at byte 44 of the head table; bit 0 is bold.
+    // why: OpenType puts head.macStyle at byte 44 of the head table, with bold in bit 0.
     let head = offset_of(&bytes, b"head");
     let style = u16::from_be_bytes([bytes[head + 44], bytes[head + 45]]) & !1;
     bytes[head + 44..head + 46].copy_from_slice(&style.to_be_bytes());
@@ -290,7 +296,6 @@ fn a_registered_face_replaces_the_bundled_face_of_its_weight() {
 
 #[test]
 fn an_inline_attachment_takes_its_width_and_stands_on_the_baseline_between_the_letters() {
-    // "ab", then a 40 x 20 box, then "cd": the line is 40 wider than "abcd", and the box starts where "ab" ends.
     let engine = SkiaTextEngine::new();
     let style = ResolvedTextStyle { font_size: px(20.0), ..Default::default() };
     let mut boxed = AttributedText::default();
@@ -319,7 +324,6 @@ fn plain_style(size: f32) -> ResolvedTextStyle {
 
 #[test]
 fn a_centred_no_wrap_attachment_moves_with_its_text() {
-    // The painter centres a no-wrap paragraph in its box, so the box must move by the same amount.
     let engine = SkiaTextEngine::new();
     let style = plain_style(20.0);
     let mut text = AttributedText { no_wrap: true, align: TextAlign::Center, ..Default::default() };
@@ -408,7 +412,6 @@ fn a_box_after_a_zero_size_box_keeps_its_index_when_the_last_one_is_cut_off() {
 
 #[test]
 fn an_attachment_in_right_to_left_text_sits_after_the_first_run_on_screen() {
-    // Right to left, the first "ii" is on the right: the box is left of it, after the second "ii".
     let engine = SkiaTextEngine::new();
     let style = plain_style(20.0);
     let mut text = AttributedText { rtl: true, ..Default::default() };
@@ -427,7 +430,6 @@ fn an_attachment_in_right_to_left_text_sits_after_the_first_run_on_screen() {
 
 #[test]
 fn a_centred_box_on_its_own_wrapped_line_is_centred_on_that_line() {
-    // "iiii " keeps its line; the 50-wide box does not fit after it in 60 points, so it wraps alone and is centred.
     let engine = SkiaTextEngine::new();
     let style = plain_style(20.0);
     let mut text = AttributedText { align: TextAlign::Center, ..Default::default() };
@@ -441,7 +443,6 @@ fn a_centred_box_on_its_own_wrapped_line_is_centred_on_that_line() {
 
 #[test]
 fn text_laid_out_at_its_measured_width_keeps_the_lines_it_was_measured_with() {
-    // Measured widths are fractional, and a box as wide as its text must not wrap it.
     let engine = SkiaTextEngine::new();
     for size in [11.0, 13.0, 16.5, 20.0, 33.0] {
         for words in ["aaaa bbbb", "Headless video.", "one two three four", "ii ii"] {
