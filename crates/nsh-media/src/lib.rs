@@ -1,6 +1,7 @@
 #[cfg(target_os = "macos")]
 mod apple;
 mod decode;
+mod duck;
 mod encoder;
 mod error;
 mod ffmpeg;
@@ -14,6 +15,8 @@ mod mp4;
 mod pcm;
 mod probe;
 mod still;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+mod stretch;
 mod time;
 mod util;
 #[cfg(target_os = "windows")]
@@ -24,6 +27,7 @@ mod yuv;
 #[cfg(target_os = "macos")]
 pub use apple::{AppleCancel, AppleEncoder, ApplePixelBuffer, ApplePixelPool};
 pub use decode::{DecoderKill, Decoders, HARD_DECODER_CAP, Picture, SourceInfo, VideoSource, probe_source};
+pub use duck::{ActiveClip, Duck, LoopCurve, active_clips, source_seconds};
 pub use encoder::{Backend, Encoder, EncoderCancel, check_backend};
 pub use error::{MediaError, code};
 pub use ffmpeg::{

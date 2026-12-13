@@ -18,7 +18,8 @@ use std::{
 use tempfile::TempPath;
 
 use crate::{
-    Backend, Fps, Frame, FrameLayout, FrameSize, MediaError,
+    Backend, Duck, Fps, Frame, FrameLayout, FrameSize, LoopCurve, MediaError,
+    duck::{ducker_for, voice_spans},
     probe::{StreamShape, audio_stream},
     util::{env_binary, stderr_tail},
 };
@@ -421,6 +422,11 @@ pub struct AudioInput {
     pub pitch_semitones: f64,
     pub lowpass_hz: Option<f64>,
     pub highpass_hz: Option<f64>,
+    pub preserve_pitch: bool,
+    pub loop_curve: LoopCurve,
+    pub stream_index: usize,
+    pub voice: bool,
+    pub duck: Option<Duck>,
 }
 
 const MAX_ENVELOPE_POINTS: usize = 64;
@@ -442,6 +448,11 @@ impl AudioInput {
             pitch_semitones: 0.0,
             lowpass_hz: None,
             highpass_hz: None,
+            preserve_pitch: true,
+            loop_curve: LoopCurve::Extend,
+            stream_index: 0,
+            voice: false,
+            duck: None,
         }
     }
 }
@@ -1423,26 +1434,44 @@ fn audio_graph(
     first_input: usize,
     normalize: Option<&str>,
 ) -> String {
-    let (files, file_of_clip) = audio_files(audio);
-    let mut uses = vec![0usize; files.len()];
-    for &file in &file_of_clip {
-        uses[file] += 1;
+    let (_, file_of_clip) = audio_files(audio);
+    let mut streams: Vec<(usize, usize)> = Vec::new();
+    let stream_of_clip: Vec<usize> = audio
+        .iter()
+        .zip(&file_of_clip)
+        .map(|(input, &file)| {
+            let key = (file, input.stream_index);
+            streams.iter().position(|known| *known == key).unwrap_or_else(|| {
+                streams.push(key);
+                streams.len() - 1
+            })
+        })
+        .collect();
+    let mut uses = vec![0usize; streams.len()];
+    for &stream in &stream_of_clip {
+        uses[stream] += 1;
     }
-    let mut chains = Vec::with_capacity(audio.len() + files.len() + 2);
-    for (file, &count) in uses.iter().enumerate() {
+    let label = |stream: usize| {
+        let (file, index) = streams[stream];
+        if index == 0 { format!("{}:a", first_input + file) } else { format!("{}:a:{index}", first_input + file) }
+    };
+    let mut chains = Vec::with_capacity(audio.len() + streams.len() + 2);
+    for (stream, &count) in uses.iter().enumerate() {
         if count > 1 {
-            let outputs: String = (0..count).map(|copy| format!("[s{file}_{copy}]")).collect();
-            chains.push(format!("[{}:a]asplit={count}{outputs}", first_input + file));
+            let outputs: String = (0..count).map(|copy| format!("[s{stream}_{copy}]")).collect();
+            chains.push(format!("[{}]asplit={count}{outputs}", label(stream)));
         }
     }
-    let mut served = vec![0usize; files.len()];
+    let lengths: Vec<Option<f64>> = shapes.iter().map(|shape| shape.seconds).collect();
+    let voices = voice_spans(audio, &lengths, duration_s);
+    let mut served = vec![0usize; streams.len()];
     for (index, input) in audio.iter().enumerate() {
-        let file = file_of_clip[index];
-        let source = if uses[file] > 1 {
-            served[file] += 1;
-            format!("s{file}_{}", served[file] - 1)
+        let stream = stream_of_clip[index];
+        let source = if uses[stream] > 1 {
+            served[stream] += 1;
+            format!("s{stream}_{}", served[stream] - 1)
         } else {
-            format!("{}:a", first_input + file)
+            label(stream)
         };
         let mut chain = format!("[{source}]atrim=start={}", seconds(input.trim_start_s));
         if let Some(end) = input.trim_end_s {
@@ -1451,6 +1480,10 @@ fn audio_graph(
         chain.push_str(",asetpts=PTS-STARTPTS");
         if input.changes_speed() {
             chain.push_str(&speed_filters(input));
+        }
+        let repeats_curve = input.looped && input.loop_curve == LoopCurve::Repeat && !input.envelope.is_empty();
+        if repeats_curve {
+            chain.push_str(&envelope_filter(input));
         }
         if input.looped {
             chain.push_str(&loop_filters(input));
@@ -1469,14 +1502,15 @@ fn audio_graph(
         }
         if input.envelope.is_empty() {
             chain.push_str(&format!(",volume={}", seconds(input.volume)));
-        } else {
-            chain.push_str(&format!(
-                ",asetnsamples=n=256:p=0,volume='{}':eval=frame",
-                gain_expression(&input.envelope, input.volume)
-            ));
+        } else if !repeats_curve {
+            chain.push_str(&envelope_filter(input));
         }
         chain.push_str(&declick_filters(input, duration_s));
-        chain.push_str(&format!(",adelay={}S:all=1[a{index}]", (input.start_s * MIX_RATE_HZ).round() as u64));
+        chain.push_str(&format!(",adelay={}S:all=1", (input.start_s * MIX_RATE_HZ).round() as u64));
+        if let Some(ducker) = ducker_for(input, &voices) {
+            chain.push_str(&format!(",asetnsamples=n=64:p=0,volume='{}':eval=frame", ducker.expression()));
+        }
+        chain.push_str(&format!("[a{index}]"));
         chains.push(chain);
     }
     let inputs: String = (0..audio.len()).map(|index| format!("[a{index}]")).collect();
@@ -1489,6 +1523,10 @@ fn audio_graph(
         }
     }
     chains.join(";")
+}
+
+fn envelope_filter(input: &AudioInput) -> String {
+    format!(",asetnsamples=n=256:p=0,volume='{}':eval=frame", gain_expression(&input.envelope, input.volume))
 }
 
 const MASTER_LIMITER: &str = "alimiter=limit=0.891251:attack=5:release=80:level=disabled:latency=1";
@@ -1539,18 +1577,23 @@ impl AudioInput {
     pub(crate) fn changes_speed(&self) -> bool {
         self.playback_rate != 1.0 || self.pitch_semitones != 0.0
     }
+
+    pub(crate) fn varispeed(&self) -> f64 {
+        let shift = 2f64.powf(self.pitch_semitones / 12.0);
+        if self.preserve_pitch { shift } else { shift * self.playback_rate }
+    }
 }
 
 fn speed_filters(input: &AudioInput) -> String {
     let mut filters = String::new();
-    let shift = 2f64.powf(input.pitch_semitones / 12.0);
-    if input.pitch_semitones != 0.0 {
+    let varispeed = input.varispeed();
+    if varispeed != 1.0 {
         filters.push_str(&format!(
             ",aformat=sample_rates=48000:channel_layouts=stereo,asetrate={},aresample=48000",
-            (48_000.0 * shift).round() as u64
+            (MIX_RATE_HZ * varispeed).round() as u64
         ));
     }
-    for tempo in tempo_factors(input.playback_rate / shift) {
+    for tempo in tempo_factors(input.playback_rate / varispeed) {
         filters.push_str(&format!(",atempo={}", seconds(tempo)));
     }
     filters
@@ -1585,17 +1628,22 @@ pub(crate) fn pan_gains(pan: f64, mono: bool) -> [f64; 2] {
 }
 
 fn stream_shapes(audio: &[AudioInput]) -> Vec<StreamShape> {
-    let mut known: HashMap<&Path, StreamShape> = HashMap::new();
+    let mut known: HashMap<(&Path, usize), StreamShape> = HashMap::new();
     audio
         .iter()
         .map(|clip| {
-            if clip.pan == 0.0 {
+            if clip.pan == 0.0 && !clip.voice {
                 return StreamShape::default();
             }
-            *known.entry(clip.path.as_path()).or_insert_with(|| audio_stream(&clip.path, 0))
+            *known
+                .entry((clip.path.as_path(), clip.stream_index))
+                .or_insert_with(|| audio_stream(&clip.path, clip.stream_index))
         })
         .collect()
 }
+
+pub const MIN_PLAYBACK_RATE: f64 = 0.01;
+pub const MAX_PLAYBACK_RATE: f64 = 100.0;
 
 fn validate_audio_processing(index: usize, audio: &AudioInput) -> Result<(), MediaError> {
     let reject = |message: String| -> Result<(), MediaError> {
@@ -1604,8 +1652,23 @@ fn validate_audio_processing(index: usize, audio: &AudioInput) -> Result<(), Med
     if !(-1.0..=1.0).contains(&audio.pan) {
         return reject(format!("pan must be between -1 and 1, got {}", audio.pan));
     }
-    if !(0.5..=2.0).contains(&audio.playback_rate) {
-        return reject(format!("playback_rate must be between 0.5 and 2, got {}", audio.playback_rate));
+    if !(MIN_PLAYBACK_RATE..=MAX_PLAYBACK_RATE).contains(&audio.playback_rate) {
+        return reject(format!(
+            "playback_rate must be from {MIN_PLAYBACK_RATE} to {MAX_PLAYBACK_RATE}, got {}",
+            audio.playback_rate
+        ));
+    }
+    if let Some(duck) = audio.duck {
+        let Duck { depth_db, attack_s, hold_s, release_s, merge_gap_s } = duck;
+        if !(-60.0..=0.0).contains(&depth_db) {
+            return reject(format!("the duck depth must be from -60 to 0 dB, got {depth_db}"));
+        }
+        for (name, value) in [("attack", attack_s), ("hold", hold_s), ("release", release_s), ("mergeGap", merge_gap_s)]
+        {
+            if !(0.0..=60.0).contains(&value) {
+                return reject(format!("the duck {name} must be from 0 to 60 seconds, got {value}"));
+            }
+        }
     }
     if !(-12.0..=12.0).contains(&audio.pitch_semitones) {
         return reject(format!("pitch_semitones must be between -12 and 12, got {}", audio.pitch_semitones));
@@ -2214,6 +2277,68 @@ mod tests {
     }
 
     #[test]
+    fn rates_beyond_half_and_double_chain_atempo_and_tape_speed_resamples() {
+        let graph = |rate: f64, preserve_pitch: bool| {
+            let mut clip = AudioInput::new("/tmp/a.wav");
+            clip.playback_rate = rate;
+            clip.preserve_pitch = preserve_pitch;
+            audio_graph(&[clip], &[], f64::INFINITY, 1, None)
+        };
+        assert!(graph(4.0, true).contains(",atempo=2.000000,atempo=2.000000,"), "{}", graph(4.0, true));
+        assert!(graph(0.25, true).contains(",atempo=0.500000,atempo=0.500000,"), "{}", graph(0.25, true));
+        let tape = graph(0.25, false);
+        assert!(tape.contains(",asetrate=12000,aresample=48000,") && !tape.contains("atempo"), "{tape}");
+        let mut config = config(Codec::H264, "out.mp4");
+        let mut fast = AudioInput::new("a.wav");
+        fast.playback_rate = 4.0;
+        config.audio = vec![fast];
+        assert!(config.validate().is_ok(), "{:?}", config.validate());
+        config.audio[0].playback_rate = 0.0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn an_audio_stream_index_picks_that_stream_of_the_file() {
+        let mut second = AudioInput::new("/tmp/a.wav");
+        second.stream_index = 1;
+        let graph = audio_graph(&[AudioInput::new("/tmp/a.wav"), second], &[], f64::INFINITY, 1, None);
+        assert!(graph.contains("[1:a]atrim") && graph.contains("[1:a:1]atrim"), "{graph}");
+        assert!(!graph.contains("asplit"), "{graph}");
+    }
+
+    #[test]
+    fn a_repeating_loop_curve_shapes_every_pass_before_the_repeat() {
+        let mut clip = AudioInput::new("/tmp/a.wav");
+        clip.trim_end_s = Some(0.5);
+        clip.looped = true;
+        clip.loop_length_s = Some(2.0);
+        clip.envelope = vec![(0.0, 0.0), (0.5, 1.0)];
+        clip.loop_curve = LoopCurve::Repeat;
+        let graph = audio_graph(&[clip], &[], f64::INFINITY, 1, None);
+        let at = |needle: &str| graph.find(needle).unwrap_or_else(|| panic!("{needle} in {graph}"));
+        assert!(at("volume='") < at("aloop="), "{graph}");
+    }
+
+    #[test]
+    fn a_ducked_clip_dips_under_the_merged_voice_spans() {
+        let mut first = AudioInput::new("/tmp/voice.wav");
+        first.start_s = 1.0;
+        first.trim_end_s = Some(1.0);
+        first.voice = true;
+        let mut second = first.clone();
+        second.start_s = 2.5;
+        second.trim_end_s = Some(0.5);
+        let mut music = AudioInput::new("/tmp/music.wav");
+        music.duck = Some(Duck::default());
+        let graph = audio_graph(&[first, second, music], &[], 10.0, 1, None);
+        let chain = graph.split(';').find(|chain| chain.starts_with("[2:a]")).expect("the music chain");
+        assert!(chain.contains("adelay=0S:all=1,asetnsamples=n=64:p=0,volume='"), "{chain}");
+        assert!(chain.contains("0.251189") && chain.contains("3.300000") && !chain.contains("2.300000"), "{chain}");
+        let voice = graph.split(';').find(|chain| chain.starts_with("[1:a]")).expect("a voice chain");
+        assert!(!voice.contains("asetnsamples=n=64"), "a voice is not ducked: {voice}");
+    }
+
+    #[test]
     fn a_clip_is_delayed_to_its_exact_48_khz_sample() {
         let mut clip = AudioInput::new("/tmp/a.wav");
         clip.start_s = 0.0123;
@@ -2227,9 +2352,7 @@ mod tests {
         bytes.extend_from_slice(b"RIFF");
         bytes.extend_from_slice(&(36 + frames * 4).to_le_bytes());
         bytes.extend_from_slice(b"WAVEfmt ");
-        for value in [16u32] {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
+        bytes.extend_from_slice(&16u32.to_le_bytes());
         for value in [1u16, 2] {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
@@ -2344,7 +2467,7 @@ mod tests {
             encoder.validate().is_err()
         };
         assert!(rejects(|audio| audio.pan = 1.5));
-        assert!(rejects(|audio| audio.playback_rate = 3.0));
+        assert!(rejects(|audio| audio.playback_rate = 200.0));
         assert!(rejects(|audio| audio.pitch_semitones = -13.0));
         assert!(rejects(|audio| audio.lowpass_hz = Some(0.0)));
         assert!(rejects(|audio| audio.highpass_hz = Some(24_000.0)));

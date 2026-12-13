@@ -23,7 +23,14 @@ use symphonia::{
     default::{get_codecs, get_probe},
 };
 
-use crate::{AudioInput, MediaError, mp4};
+#[cfg(test)]
+use crate::Duck;
+use crate::{
+    AudioInput, LoopCurve, MediaError,
+    duck::{Ducker, ducker_for, voice_spans},
+    mp4,
+    stretch::Stretch,
+};
 
 /// The sample rate of the mix, which is the rate of the AAC input.
 pub(crate) const MIX_RATE: u32 = 48_000;
@@ -75,10 +82,16 @@ impl Mixer {
                 "audio duration must be finite and non-negative, got {duration_s}"
             )));
         }
-        let mut mixed = Vec::with_capacity(clips.len());
+        let mut shapes = Vec::with_capacity(clips.len());
         for clip in clips {
-            // Opened to check the file and its format; the decoder is dropped here and opened again when the clip starts.
-            let mono = Source::open(&clip.path)?.format.is_some_and(|(_, channels)| channels.count() == 1);
+            let source = Source::open(&clip.path, clip.stream_index)?;
+            shapes.push((source.format.is_some_and(|(_, channels)| channels.count() == 1), source.seconds));
+        }
+        let lengths: Vec<Option<f64>> = shapes.iter().map(|&(_, seconds)| seconds).collect();
+        let voices = voice_spans(clips, &lengths, duration_s);
+        let total = frames_at(duration_s);
+        let mut mixed = Vec::with_capacity(clips.len());
+        for (clip, &(mono, _)) in clips.iter().zip(&shapes) {
             let first = frames_at(clip.trim_start_s);
             let start = frames_at(clip.start_s);
             let span = match clip.trim_end_s {
@@ -91,14 +104,15 @@ impl Mixer {
                 }
                 None => None,
             };
+            let stretch = Stretch::new(clip.varispeed(), clip.playback_rate / clip.varispeed());
             let end = if clip.looped {
                 clip.loop_length_s.map(|length| start + frames_at(length))
             } else {
-                span.map(|span| start + span)
+                span.map(|span| start + (span as f64 / clip.playback_rate).round() as u64)
             };
-            let total = frames_at(duration_s);
             mixed.push(Clip {
                 path: clip.path.clone(),
+                stream: clip.stream_index,
                 start,
                 first,
                 end,
@@ -109,8 +123,13 @@ impl Mixer {
                 volume: clip.volume as f32,
                 pan: crate::ffmpeg::pan_gains(clip.pan, mono).map(|gain| gain as f32),
                 envelope: Envelope { points: clip.envelope.clone(), cursor: 0 },
+                repeat_curve: clip.looped && clip.loop_curve == LoopCurve::Repeat,
+                ducker: ducker_for(clip, &voices),
                 pass: 0,
-                pass_len: if clip.looped { span } else { None },
+                pass_len: if clip.looped && stretch.is_none() { span } else { None },
+                source_span: span,
+                consumed: 0,
+                stretch,
                 recording: clip.looped.then(Vec::new),
                 replay: None,
                 state: State::Waiting,
@@ -118,7 +137,7 @@ impl Mixer {
         }
         Ok(Self {
             clips: mixed,
-            total_frames: frames_at(duration_s),
+            total_frames: total,
             next_frame: 0,
             emitted: 0,
             limiter: Limiter::new(),
@@ -292,6 +311,9 @@ impl Envelope {
         if points.is_empty() {
             return 1.0;
         }
+        if seconds < points[self.cursor].0 {
+            self.cursor = 0;
+        }
         while self.cursor + 1 < points.len() && points[self.cursor + 1].0 <= seconds {
             self.cursor += 1;
         }
@@ -307,6 +329,7 @@ impl Envelope {
 /// where playback starts, so the clip's frame k plays source frame `first + k`.
 struct Clip {
     path: PathBuf,
+    stream: usize,
     start: u64,
     first: u64,
     end: Option<u64>,
@@ -317,8 +340,13 @@ struct Clip {
     volume: f32,
     pan: [f32; 2],
     envelope: Envelope,
+    repeat_curve: bool,
+    ducker: Option<Ducker>,
     pass: u64,
     pass_len: Option<u64>,
+    source_span: Option<u64>,
+    consumed: u64,
+    stretch: Option<Stretch>,
     recording: Option<Vec<[f32; 2]>>,
     replay: Option<Vec<[f32; 2]>>,
     state: State,
@@ -340,30 +368,22 @@ impl Clip {
         }
         let (from, to) = (self.start.max(block_start), block_end.min(stop));
         let mut exhausted = false;
-        if self.envelope.points.is_empty() {
-            let gains = [self.volume * self.pan[0], self.volume * self.pan[1]];
-            for timeline in from..to {
-                let Some([left, right]) = self.next_frame()? else {
-                    exhausted = true;
-                    break;
-                };
-                let declick = self.declick(timeline);
-                let offset = (timeline - block_start) as usize * 2;
-                out[offset] += left * gains[0] * declick;
-                out[offset + 1] += right * gains[1] * declick;
+        for timeline in from..to {
+            let Some([left, right]) = self.next_frame()? else {
+                exhausted = true;
+                break;
+            };
+            let mut gain = self.volume * self.declick(timeline);
+            if !self.envelope.points.is_empty() {
+                let frames = if self.repeat_curve { self.pass.saturating_sub(1) } else { timeline - self.start };
+                gain *= self.envelope.gain_at(frames as f64 / f64::from(MIX_RATE)) as f32;
             }
-        } else {
-            for timeline in from..to {
-                let Some([left, right]) = self.next_frame()? else {
-                    exhausted = true;
-                    break;
-                };
-                let seconds = (timeline - self.start) as f64 / f64::from(MIX_RATE);
-                let gain = self.volume * self.envelope.gain_at(seconds) as f32 * self.declick(timeline);
-                let offset = (timeline - block_start) as usize * 2;
-                out[offset] += left * gain * self.pan[0];
-                out[offset + 1] += right * gain * self.pan[1];
+            if let Some(ducker) = &self.ducker {
+                gain *= ducker.gain_at(timeline as f64 / f64::from(MIX_RATE)) as f32;
             }
+            let offset = (timeline - block_start) as usize * 2;
+            out[offset] += left * (gain * self.pan[0]);
+            out[offset + 1] += right * (gain * self.pan[1]);
         }
         if exhausted || to == stop {
             self.state = State::Done;
@@ -385,7 +405,11 @@ impl Clip {
     }
 
     fn reopen(&mut self) -> Result<(), MediaError> {
-        self.state = State::Playing(Box::new(Source::open(&self.path)?));
+        self.state = State::Playing(Box::new(Source::open(&self.path, self.stream)?));
+        self.consumed = 0;
+        if let Some(stretch) = &mut self.stretch {
+            stretch.reset();
+        }
         Ok(())
     }
 
@@ -431,7 +455,23 @@ impl Clip {
             let State::Playing(source) = &mut self.state else {
                 return Ok(None);
             };
-            match source.frame(self.first + self.pass)? {
+            let produced = match &mut self.stretch {
+                None => source.frame(self.first + self.pass)?,
+                Some(stretch) => {
+                    let (first, limit, consumed) = (self.first, self.source_span, &mut self.consumed);
+                    stretch.next(&mut || {
+                        if limit.is_some_and(|limit| *consumed >= limit) {
+                            return Ok(None);
+                        }
+                        let frame = source.frame(first + *consumed)?;
+                        if frame.is_some() {
+                            *consumed += 1;
+                        }
+                        Ok(frame)
+                    })?
+                }
+            };
+            match produced {
                 Some(frame) => {
                     self.pass += 1;
                     let full = self.recording.as_mut().is_some_and(|recorded| {
@@ -477,10 +517,11 @@ struct Source {
     keep_from: u64,
     /// Leading decoded frames still to drop: the MP4 edit list's lead-in.
     skip: u64,
+    seconds: Option<f64>,
 }
 
 impl Source {
-    fn open(path: &Path) -> Result<Self, MediaError> {
+    fn open(path: &Path, stream: usize) -> Result<Self, MediaError> {
         let file = File::open(path).map_err(|error| MediaError::io(format!("open audio {}", path.display()), error))?;
         let mut hint = Hint::new();
         if let Some(extension) = path.extension().and_then(OsStr::to_str) {
@@ -498,19 +539,17 @@ impl Source {
             .map_err(|error| audio_failure(path, &error.to_string()))?;
         let reader = probed.format;
         let (track_id, params) = {
-            let track = reader
-                .tracks()
-                .iter()
-                .find(|track| is_audio_track(&track.codec_params))
-                .ok_or_else(|| audio_failure(path, "the file has no audio track"))?;
+            let track =
+                reader.tracks().iter().filter(|track| is_audio_track(&track.codec_params)).nth(stream).ok_or_else(
+                    || match stream {
+                        0 => audio_failure(path, "the file has no audio track"),
+                        _ => audio_failure(path, &format!("the file has no audio stream {stream}")),
+                    },
+                )?;
             (track.id, track.codec_params.clone())
         };
-        let ordinal = reader
-            .tracks()
-            .iter()
-            .filter(|track| is_audio_track(&track.codec_params))
-            .position(|track| track.id == track_id)
-            .unwrap_or(0);
+        let ordinal = stream;
+        let seconds = params.n_frames.zip(params.sample_rate).map(|(frames, rate)| frames as f64 / f64::from(rate));
         let decoder = get_codecs()
             .make(&params, &DecoderOptions::default())
             .map_err(|error| audio_failure(path, &format!("no decoder for this codec: {error}")))?;
@@ -531,6 +570,7 @@ impl Source {
             format: None,
             keep_from: 0,
             skip: 0,
+            seconds,
         };
         // The first decoded buffer gives the rate and the layout, which the container does not always state. Its frames
         // are kept, so the packet that gives the format is not lost.
@@ -1321,6 +1361,111 @@ mod tests {
         let mixed = mix_all(&[half_right], 0.5);
         let far = 0.5 * (std::f32::consts::FRAC_PI_4).cos();
         assert!((mixed[2_000] - far).abs() < 1e-6 && mixed[2_001] == 0.5, "{:?}", &mixed[2_000..2_002]);
+    }
+
+    fn zero_crossings(left: &[f32]) -> usize {
+        left.windows(2).filter(|pair| (pair[0] < 0.0) != (pair[1] < 0.0)).count()
+    }
+
+    fn left_of(mixed: &[f32]) -> Vec<f32> {
+        mixed.iter().step_by(2).copied().collect()
+    }
+
+    fn audible_frames(left: &[f32]) -> usize {
+        left.iter().rposition(|sample| sample.abs() > 1e-3).map_or(0, |last| last + 1)
+    }
+
+    #[test]
+    fn a_rate_of_four_plays_four_times_shorter_at_the_same_pitch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        sine_wav(&path, MIX_RATE, 440.0, 0.5, 1.0);
+        let mut fast = clip(&path);
+        fast.playback_rate = 4.0;
+        let left = left_of(&mix_all(&[fast], 1.0));
+        let length = audible_frames(&left);
+        assert!((length as f64 - 12_000.0).abs() < 1_200.0, "a quarter of the second: {length}");
+        let crossings = zero_crossings(&left[1_000..9_000]) as f64;
+        assert!((crossings - 2.0 * 440.0 / 6.0).abs() < 8.0, "the pitch stays at 440 Hz: {crossings}");
+    }
+
+    #[test]
+    fn tape_speed_halves_the_pitch_and_doubles_the_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        sine_wav(&path, MIX_RATE, 440.0, 0.5, 0.5);
+        let mut slow = clip(&path);
+        slow.playback_rate = 0.5;
+        slow.preserve_pitch = false;
+        let left = left_of(&mix_all(&[slow], 1.5));
+        let length = audible_frames(&left);
+        assert!((length as f64 - 48_000.0).abs() < 480.0, "a second of sound: {length}");
+        let crossings = zero_crossings(&left[4_800..43_200]) as f64;
+        assert!((crossings - 2.0 * 220.0 * 0.8).abs() < 4.0, "an octave down: {crossings}");
+    }
+
+    #[test]
+    fn a_repeating_loop_curve_restarts_the_envelope_every_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("level.wav");
+        write_wav(&path, 48_000, 1, &vec![16_384; 48_000]);
+        let looped = |curve: LoopCurve| {
+            let mut input = clip(&path);
+            input.trim_end_s = Some(0.25);
+            input.looped = true;
+            input.loop_length_s = Some(1.0);
+            input.envelope = vec![(0.0, 0.0), (0.25, 1.0)];
+            input.loop_curve = curve;
+            mix_all(&[input], 1.0)
+        };
+        let level = 0.5 * MONO;
+        let repeat = looped(LoopCurve::Repeat);
+        assert!((repeat[2 * 6_000] - level * 0.5).abs() < 1e-4, "{}", repeat[2 * 6_000]);
+        assert!((repeat[2 * 18_000] - level * 0.5).abs() < 1e-4, "{}", repeat[2 * 18_000]);
+        let extend = looped(LoopCurve::Extend);
+        assert!((extend[2 * 18_000] - level).abs() < 1e-4, "{}", extend[2 * 18_000]);
+    }
+
+    #[test]
+    fn a_ducked_clip_dips_under_a_voice_and_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (music, voice) = (dir.path().join("music.wav"), dir.path().join("voice.wav"));
+        write_wav(&music, 48_000, 1, &vec![16_384; 3 * 48_000]);
+        write_wav(&voice, 48_000, 1, &vec![0; 48_000]);
+        let mut speech = clip(&voice);
+        speech.start_s = 0.5;
+        speech.trim_end_s = Some(0.5);
+        speech.voice = true;
+        let mut bed = clip(&music);
+        bed.duck = Some(Duck::default());
+        let mixed = mix_all(&[speech, bed], 3.0);
+        let level = 0.5 * MONO;
+        let depth = 10f32.powf(-12.0 / 20.0);
+        assert!((mixed[2 * 4_800] - level).abs() < 1e-5, "before the attack: {}", mixed[2 * 4_800]);
+        assert!((mixed[2 * 36_000] - level * depth).abs() < 1e-5, "under the voice: {}", mixed[2 * 36_000]);
+        assert!((mixed[2 * 132_000] - level).abs() < 1e-5, "after the release: {}", mixed[2 * 132_000]);
+    }
+
+    #[test]
+    fn the_second_audio_stream_of_a_file_plays_by_its_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("two.mp4");
+        let made = Command::new(crate::ffmpeg_binary())
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=1760:duration=1", "-map", "0:a", "-map", "1:a", "-c:a", "aac"])
+            .arg(&output)
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !made {
+            eprintln!("note: skipping the_second_audio_stream_of_a_file_plays_by_its_index: ffmpeg cannot write it");
+            return;
+        }
+        let mut second = clip(&output);
+        second.stream_index = 1;
+        let left = left_of(&mix_all(&[second], 1.0));
+        let crossings = zero_crossings(&left[4_800..43_200]) as f64;
+        assert!((crossings - 2.0 * 1760.0 * 0.8).abs() < 20.0, "the 1760 Hz stream: {crossings}");
     }
 
     #[test]

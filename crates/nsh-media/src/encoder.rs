@@ -5,7 +5,8 @@ use crate::gstreamer::GStreamerEncoder;
 #[cfg(target_os = "windows")]
 use crate::windows::WindowsEncoder;
 use crate::{
-    Codec, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Frame, FrameLayout, Hardware, MediaError,
+    Codec, EncodeSummary, EncoderConfig, FfmpegEncoder, FfmpegProcess, Frame, FrameLayout, Hardware, LoopCurve,
+    MediaError,
 };
 #[cfg(target_os = "windows")]
 use std::sync::{Arc, atomic::AtomicBool};
@@ -169,6 +170,8 @@ fn ffmpeg_path_unset() -> bool {
     std::env::var_os("FFMPEG").is_none_or(|value| value.is_empty())
 }
 
+const APPLE_MIX: bool = cfg!(target_os = "macos");
+
 const NATIVE_PLATFORM: bool = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
 
 fn native_codec_supported(codec: Codec) -> bool {
@@ -188,9 +191,18 @@ fn native_codec_supported(codec: Codec) -> bool {
 
 fn check_native_audio(config: &EncoderConfig) -> Result<(), MediaError> {
     for (index, clip) in config.audio.iter().enumerate() {
-        if clip.changes_speed() || clip.lowpass_hz.is_some() || clip.highpass_hz.is_some() {
+        if clip.lowpass_hz.is_some() || clip.highpass_hz.is_some() {
             return Err(MediaError::invalid_config(format!(
-                "audio input {index} uses a playbackRate, pitch or filter, which only ffmpeg mixes; use --encoder ffmpeg"
+                "audio input {index} uses a lowpass or highpass filter, which only ffmpeg mixes; use --encoder ffmpeg"
+            )));
+        }
+        let mixer_only = clip.changes_speed()
+            || clip.duck.is_some()
+            || clip.stream_index > 0
+            || (clip.looped && clip.loop_curve == LoopCurve::Repeat);
+        if APPLE_MIX && mixer_only {
+            return Err(MediaError::invalid_config(format!(
+                "audio input {index} uses a playbackRate, pitch, duckUnderVoice, audioStreamIndex or a repeating loop curve, which the macOS encoder cannot mix; use --encoder ffmpeg"
             )));
         }
     }
@@ -263,13 +275,20 @@ mod tests {
     }
 
     #[test]
-    fn native_encoders_refuse_speed_pitch_filters_and_loudness_but_mix_plain_audio() {
+    fn native_encoders_refuse_filters_and_loudness_and_only_the_mixer_plays_speed_and_ducking() {
         let mut config = EncoderConfig::new("out.mp4", FrameSize::new(320, 240), Fps::new(30, 1), 30, Codec::H264);
         config.audio = vec![AudioInput::new("a.wav")];
         assert!(check_native_audio(&config).is_ok());
-        config.audio[0].playback_rate = 2.0;
-        assert!(check_native_audio(&config).unwrap_err().to_string().contains("--encoder ffmpeg"));
-        config.audio[0].playback_rate = 1.0;
+        config.audio[0].playback_rate = 4.0;
+        config.audio[0].duck = Some(crate::Duck::default());
+        config.audio[0].stream_index = 1;
+        let mixed = check_native_audio(&config);
+        if cfg!(target_os = "macos") {
+            assert!(mixed.unwrap_err().to_string().contains("--encoder ffmpeg"));
+        } else {
+            assert!(mixed.is_ok(), "{mixed:?}");
+        }
+        config.audio[0] = AudioInput::new("a.wav");
         config.audio[0].lowpass_hz = Some(8000.0);
         assert!(check_native_audio(&config).is_err());
         config.audio[0].lowpass_hz = None;
