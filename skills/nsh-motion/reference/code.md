@@ -35,7 +35,7 @@ it, so indentation, line numbers, `=` signs in neighbouring lines and the caret 
 pushes the text after it. Spaces are columns too, so a line indented by four spaces starts four columns in, whatever its
 first token is.
 
-Only Inter is bundled, and it has no monospace face. A narrow letter such as `i` or `l` is centred in a full column, so
+The bundled families (Inter, Newsreader, Oswald, Space Grotesk) have no monospace face. A narrow letter such as `i` or `l` is centred in a full column, so
 the gaps around it are wider than in a code font; glyphs wider than their column (`m`, `w`, `W`) can touch their
 neighbours. Set `charWidth` to change the column. Each character is drawn on its own, so no ligature forms: `=>` and
 `->` appear as the characters the source has.

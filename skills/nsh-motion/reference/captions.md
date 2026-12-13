@@ -143,6 +143,7 @@ mount(() => <Composition id="main" width={1280} height={720} fps={30} durationIn
   text, and in `highlight` and `pill` the box pads the whole run once (the highlight stays on each character). Hangul
   words follow the spaces. There are no line-breaking rules beyond that.
 - Karaoke's fill edge is hard (a 1.2% gradient). Right-to-left pages flip the fill's direction.
-- Converters read times in seconds and round to milliseconds. They do not read ElevenLabs alignment (text-to-speech)
-  data, confidence scores or speaker labels.
+- Converters read times in seconds and round to milliseconds. They keep a word's confidence and speaker where the
+  format has them, as described under the word fields above. They do not read ElevenLabs alignment (text-to-speech)
+  data.
 - Captions are drawn as text, so a font the machine lacks is replaced by a system font.

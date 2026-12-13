@@ -191,3 +191,11 @@ fn the_changelog_kind_labels_read_in_every_style() {
     }
     assert!(low.is_empty(), "{low:#?}");
 }
+
+#[test]
+fn the_template_reference_shows_the_countdown_template_as_it_ships() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let page = std::fs::read_to_string(root.join("../../skills/nsh-motion/reference/templates.md")).expect("the page");
+    let source = std::fs::read_to_string(root.join("templates/countdown.tsx")).expect("the template");
+    assert!(page.contains(source.trim_end()), "templates.md shows an old countdown.tsx");
+}
