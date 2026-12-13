@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
-    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -89,6 +89,7 @@ pub struct ExactOptions {
     pub entry: PathBuf,
     pub composition: Option<String>,
     pub props: Option<Value>,
+    pub host: IpAddr,
     pub port: u16,
     pub scale: f32,
     pub extensions: Extensions,
@@ -101,6 +102,7 @@ impl ExactOptions {
             entry: entry.into(),
             composition: None,
             props: None,
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
             scale: 0.5,
             extensions: Extensions::default(),
@@ -125,8 +127,9 @@ impl Server {
                 options.scale
             )));
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port))
-            .map_err(|error| Error::io(format!("listening on 127.0.0.1:{}", options.port), error))?;
+        let listener = TcpListener::bind((options.host, options.port)).map_err(|error| {
+            Error::io(format!("listening on {}", SocketAddr::new(options.host, options.port)), error)
+        })?;
         let addr = listener.local_addr().map_err(|error| Error::io("reading the listening address", error))?;
         let audio_dir = tempfile::Builder::new()
             .prefix("nsh-motion-exact-")
@@ -140,6 +143,7 @@ impl Server {
             scale: options.scale,
             extensions: options.extensions,
             port: addr.port(),
+            lan: !options.host.is_loopback(),
             stop: Cancel::new(),
             state: Mutex::new(State { version: start_version(), ..State::default() }),
             stages: Mutex::new(BTreeMap::new()),
@@ -178,7 +182,21 @@ impl Server {
     }
 
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/", self.addr.port())
+        let shown = match self.addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() || ip.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(ip) if ip.is_unspecified() || ip.is_loopback() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ip => ip,
+        };
+        format!("http://{}/", SocketAddr::new(shown, self.addr.port()))
+    }
+
+    pub fn lan_urls(&self) -> Vec<String> {
+        let ip = self.addr.ip();
+        if ip.is_loopback() {
+            return Vec::new();
+        }
+        let shown = if ip.is_unspecified() { outgoing_ip(ip.is_ipv6()) } else { Some(ip) };
+        shown.into_iter().map(|ip| format!("http://{}/", SocketAddr::new(ip, self.addr.port()))).collect()
     }
 
     pub fn port(&self) -> u16 {
@@ -220,6 +238,15 @@ impl Drop for Server {
     }
 }
 
+fn outgoing_ip(v6: bool) -> Option<IpAddr> {
+    let (local, remote) = if v6 { ("[::]:0", "[2001:db8::1]:9") } else { ("0.0.0.0:0", "192.0.2.1:9") };
+    let socket = UdpSocket::bind(local).ok()?;
+    // why: connecting a UDP socket sends nothing; it only makes the system pick the outgoing interface's address.
+    socket.connect(remote).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
 fn start_version() -> u64 {
     // why: frames are cached as immutable under their version, so a restart on the same port must not reuse old numbers.
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |elapsed| elapsed.as_secs().max(1))
@@ -233,6 +260,7 @@ struct Shared {
     scale: f32,
     extensions: Extensions,
     port: u16,
+    lan: bool,
     stop: Cancel,
     state: Mutex<State>,
     stages: Mutex<BTreeMap<String, Stage>>,
@@ -845,12 +873,28 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
     Ok(head)
 }
 
-fn host_allowed(host: Option<&str>, port: u16) -> bool {
-    // why: refusing foreign Host names is what stops DNS rebinding from reaching the server.
-    host.is_some_and(|host| {
-        let host = host.to_ascii_lowercase();
-        ["127.0.0.1", "localhost"].iter().any(|name| host == format!("{name}:{port}") || (port == 80 && host == *name))
-    })
+// why: refusing foreign Host names is what stops DNS rebinding; an IP literal cannot be rebound.
+fn host_allowed(host: Option<&str>, port: u16, lan: bool) -> bool {
+    let Some(host) = host.map(str::to_ascii_lowercase) else { return false };
+    let (name, named_port) = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((name, "")) => (name, None),
+            Some((name, tail)) => match tail.strip_prefix(':') {
+                Some(text) => (name, Some(text)),
+                None => return false,
+            },
+            None => return false,
+        },
+        None => match host.rsplit_once(':') {
+            Some((name, text)) => (name, Some(text)),
+            None => (host.as_str(), None),
+        },
+    };
+    let port_matches = match named_port {
+        Some(text) => text.parse::<u16>() == Ok(port),
+        None => port == 80,
+    };
+    port_matches && (matches!(name, "127.0.0.1" | "localhost" | "::1") || (lan && name.parse::<IpAddr>().is_ok()))
 }
 
 fn fetch_site_allowed(site: Option<&str>) -> bool {
@@ -995,8 +1039,9 @@ struct Body {
 
 fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Shared) -> io::Result<bool> {
     let keep = head.keep_alive;
-    if !host_allowed(head.host.as_deref(), shared.port) {
-        let failure = Failure::new(403, ERR_FORBIDDEN_HOST, "the Host header must name 127.0.0.1 or localhost");
+    if !host_allowed(head.host.as_deref(), shared.port, shared.lan) {
+        let named = if shared.lan { "an IP address of this machine or localhost" } else { "127.0.0.1 or localhost" };
+        let failure = Failure::new(403, ERR_FORBIDDEN_HOST, format!("the Host header must name {named}"));
         send_failure(stream, keep, &failure)?;
         return Ok(keep);
     }
@@ -2424,9 +2469,20 @@ mod tests {
 
     #[test]
     fn the_bare_host_is_allowed_on_port_80_only() {
-        assert!(host_allowed(Some("127.0.0.1"), 80));
-        assert!(host_allowed(Some("localhost"), 80));
-        assert!(!host_allowed(Some("127.0.0.1"), 8080));
+        assert!(host_allowed(Some("127.0.0.1"), 80, false));
+        assert!(host_allowed(Some("localhost"), 80, false));
+        assert!(!host_allowed(Some("127.0.0.1"), 8080, false));
+    }
+
+    #[test]
+    fn a_lan_binding_allows_ip_hosts_on_its_port_and_still_refuses_names() {
+        assert!(host_allowed(Some("192.168.1.5:8080"), 8080, true));
+        assert!(host_allowed(Some("[fe80::1]:8080"), 8080, true));
+        assert!(host_allowed(Some("localhost:8080"), 8080, true));
+        assert!(host_allowed(Some("10.0.0.2"), 80, true));
+        assert!(!host_allowed(Some("192.168.1.5:8081"), 8080, true));
+        assert!(!host_allowed(Some("evil.example:8080"), 8080, true));
+        assert!(!host_allowed(Some("192.168.1.5:8080"), 8080, false));
     }
 
     #[test]

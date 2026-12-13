@@ -665,6 +665,9 @@ struct PreviewArgs {
     /// The port to serve on (with --exact or --target web); with --exact, 0 picks a free one.
     #[arg(long)]
     port: Option<u16>,
+    /// The address to listen on (with --exact): 127.0.0.1 by default; 0.0.0.0 or a LAN address serves the network.
+    #[arg(long, value_name = "ADDR", requires = "exact")]
+    host: Option<std::net::IpAddr>,
     /// Do not open the browser (with --exact).
     #[arg(long, requires = "exact")]
     no_open: bool,
@@ -1781,11 +1784,20 @@ fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     options.props = parse_props(args.props.as_deref())?;
     options.scale = args.scale.unwrap_or(0.5);
     options.port = args.port.unwrap_or(0);
+    if let Some(host) = args.host {
+        options.host = host;
+    }
     options.extensions = extensions.clone();
     options.renderer = args.renderer.into();
     let server = Server::start(options)?;
     let url = server.url();
     out!("preview: {url} (Ctrl-C to stop)");
+    for lan in server.lan_urls() {
+        out!("preview on the network: {lan}");
+    }
+    if args.host.is_some_and(|host| !host.is_loopback()) {
+        say!("note: anyone on this network can open the preview, render videos and save props into the project");
+    }
     if !args.no_open {
         open(Path::new(&url))?;
     }
@@ -2247,6 +2259,21 @@ mod tests {
         assert_eq!(watch_decision(&both, true), (true, true));
         assert_eq!(watch_decision(&rust, false), (false, true));
         assert_eq!(watch_decision(&tsx, true), (false, true));
+    }
+
+    #[test]
+    fn preview_exact_takes_a_host_and_only_with_exact() {
+        let cli = Cli::try_parse_from(["nsh-motion", "preview", "--exact", "--host", "0.0.0.0", "app.tsx"])
+            .expect("--host parses with --exact");
+        let Cmd::Preview(args) = &cli.command else { panic!("expected the preview command") };
+        assert_eq!(args.host, Some(std::net::IpAddr::from([0, 0, 0, 0])));
+        let loopback = Cli::try_parse_from(["nsh-motion", "preview", "--exact", "app.tsx"]).expect("preview parses");
+        let Cmd::Preview(args) = &loopback.command else { panic!("expected the preview command") };
+        assert_eq!(args.host, None);
+        let error = Cli::try_parse_from(["nsh-motion", "preview", "--host", "0.0.0.0", "app.tsx"])
+            .err()
+            .expect("--host needs --exact");
+        assert!(error.to_string().contains("--exact"), "{error}");
     }
 
     #[test]

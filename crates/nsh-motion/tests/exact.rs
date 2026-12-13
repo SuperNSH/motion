@@ -1,6 +1,6 @@
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::TcpStream,
+    net::{IpAddr, Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -32,7 +32,11 @@ fn entry_in(dir: &Path) -> PathBuf {
 }
 
 fn start(entry: &Path) -> (Server, u64) {
-    let server = Server::start(ExactOptions::new(entry)).expect("the server starts");
+    start_with(ExactOptions::new(entry))
+}
+
+fn start_with(options: ExactOptions) -> (Server, u64) {
+    let server = Server::start(options).expect("the server starts");
     let state = wait_for(server.port(), |state| {
         state["compositions"].as_array().is_some_and(|list| !list.is_empty()) || !state["error"].is_null()
     });
@@ -257,6 +261,26 @@ fn a_foreign_host_is_refused_and_the_loopback_names_are_allowed() {
     assert_eq!(request(port, "evil.example", "/api/state", &[]).status, 403);
     assert_eq!(request(port, &format!("127.0.0.1:{}", port.wrapping_add(1)), "/api/state", &[]).status, 403);
     assert_eq!(request(port, &format!("localhost:{port}"), "/api/state", &[]).status, 200);
+    assert_eq!(request(port, &format!("10.1.2.3:{port}"), "/api/state", &[]).status, 403);
+    assert!(server.lan_urls().is_empty(), "a loopback server has no network address");
+    server.shutdown();
+}
+
+#[test]
+fn a_lan_bound_server_answers_an_ip_host_and_refuses_a_name() {
+    let dir = scratch("lan");
+    let mut options = ExactOptions::new(entry_in(dir.path()));
+    options.host = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let (server, _) = start_with(options);
+    let port = server.port();
+    assert_eq!(server.url(), format!("http://127.0.0.1:{port}/"));
+    assert_eq!(request(port, &format!("10.1.2.3:{port}"), "/api/state", &[]).status, 200);
+    assert_eq!(request(port, &format!("localhost:{port}"), "/api/state", &[]).status, 200);
+    assert_eq!(request(port, &format!("evil.example:{port}"), "/api/state", &[]).status, 403);
+    for url in server.lan_urls() {
+        assert!(url.starts_with("http://") && url.ends_with(&format!(":{port}/")), "{url}");
+        assert!(!url.contains("127.0.0.1") && !url.contains("0.0.0.0"), "{url}");
+    }
     server.shutdown();
 }
 
