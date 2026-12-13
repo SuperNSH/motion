@@ -39,6 +39,20 @@ fn a_sequence_with_layout_none_takes_its_place_in_the_parent_flow() {
 }
 
 #[test]
+fn a_loop_with_layout_none_takes_its_place_in_the_parent_flow() {
+    let shot = still("sequence.tsx", json!({ "mode": "loop" }), 0).expect("renders");
+    assert_eq!(shot.at(25, 25), [255, 0, 0], "the loop's box comes first");
+    assert_eq!(shot.at(75, 25), [0, 255, 0], "the sibling follows it");
+}
+
+#[test]
+fn a_series_item_with_layout_none_takes_its_place_in_the_parent_flow() {
+    let shot = still("sequence.tsx", json!({ "mode": "series" }), 0).expect("renders");
+    assert_eq!(shot.at(25, 25), [255, 0, 0], "the series item's box comes first");
+    assert_eq!(shot.at(75, 25), [0, 255, 0], "the sibling follows it");
+}
+
+#[test]
 fn a_premounted_or_postmounted_sequence_draws_nothing_outside_its_range() {
     let red = |frame| still("sequence.tsx", json!({ "mode": "premount" }), frame).expect("renders").at(25, 25);
     assert_eq!(red(2), [0, 0, 0], "premounted, hidden");

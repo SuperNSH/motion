@@ -500,6 +500,7 @@ function localClock(
 export type LoopProps = {
   durationInFrames: number;
   times?: number;
+  layout?: "absolute-fill" | "none";
   children?: JSX.Element;
 };
 
@@ -513,6 +514,10 @@ export function Loop(props: LoopProps) {
   if (!Number.isInteger(length) || length < 1) throw new Error("Loop: durationInFrames must be a positive integer");
   if (times !== Infinity && !(Number.isInteger(times) && times >= 1)) {
     throw new Error("Loop: times must be a positive integer");
+  }
+  const layout = props.layout ?? "absolute-fill";
+  if (layout !== "absolute-fill" && layout !== "none") {
+    throw new Error(`Loop: layout must be "absolute-fill" or "none", got ${String(layout)}`);
   }
   const info: FrameInfo = {
     frame: () => parent.frame() % length,
@@ -529,9 +534,7 @@ export function Loop(props: LoopProps) {
   return (
     <FrameContext.Provider value={info}>
       <If when={shown()}>
-        {() => (
-          <View style={{ position: "absolute", left: 0, top: 0, width: "100%", height: "100%" }}>{props.children}</View>
-        )}
+        {() => (layout === "none" ? props.children : <View style={FILL}>{props.children}</View>)}
       </If>
     </FrameContext.Provider>
   );
@@ -569,6 +572,7 @@ export function Freeze(props: FreezeProps) {
 export type SeriesItem = {
   durationInFrames: number;
   offset?: number;
+  layout?: "absolute-fill" | "none";
   component: () => JSX.Element;
 };
 
@@ -586,7 +590,7 @@ export function series(items: SeriesItem[]): JSX.Element[] {
     cursor = from + length;
     const Item = item.component;
     return (
-      <Sequence from={from} durationInFrames={length}>
+      <Sequence from={from} durationInFrames={length} layout={item.layout}>
         <Item />
       </Sequence>
     );

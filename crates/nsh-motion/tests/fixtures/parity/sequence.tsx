@@ -1,7 +1,7 @@
 import { mount, View } from "nsh";
-import { AbsoluteFill, Composition, Sequence } from "nsh-motion";
+import { AbsoluteFill, Composition, Loop, Sequence, series } from "nsh-motion";
 
-type Props = { mode?: "layout" | "premount" };
+type Props = { mode?: "layout" | "premount" | "loop" | "series" };
 
 function Box(props: { color: string }) {
   return <View style={{ width: 50, height: 50, backgroundColor: props.color }} />;
@@ -19,9 +19,17 @@ function Scene(props: Props) {
   }
   return (
     <AbsoluteFill style={() => ({ backgroundColor: "#000000", flexDirection: "row" })}>
-      <Sequence layout="none">
-        <Box color="#ff0000" />
-      </Sequence>
+      {props.mode === "loop" ? (
+        <Loop durationInFrames={10} layout="none">
+          <Box color="#ff0000" />
+        </Loop>
+      ) : props.mode === "series" ? (
+        series([{ durationInFrames: 10, layout: "none", component: () => <Box color="#ff0000" /> }])
+      ) : (
+        <Sequence layout="none">
+          <Box color="#ff0000" />
+        </Sequence>
+      )}
       <Box color="#00ff00" />
     </AbsoluteFill>
   );
