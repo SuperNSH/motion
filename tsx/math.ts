@@ -36,12 +36,16 @@ function fail(message: string): never {
   throw new Error(message);
 }
 
-function segment(input: number, inputRange: number[], outputRange: number[], i: number, easing: EasingFn[]): number {
+type Curve = { easing: EasingFn[]; steps: number | undefined };
+
+function segment(input: number, inputRange: number[], outputRange: number[], i: number, curve: Curve): number {
   const a = inputRange[i];
   const b = inputRange[i + 1];
   const progress = (input - a) / (b - a);
-  const ease = easing[i];
-  return outputRange[i] + (outputRange[i + 1] - outputRange[i]) * (ease === undefined ? progress : ease(progress));
+  const ease = curve.easing[i];
+  const eased = ease === undefined ? progress : ease(progress);
+  const held = curve.steps === undefined ? eased : Math.floor(eased * curve.steps + 1e-9) / curve.steps;
+  return outputRange[i] + (outputRange[i + 1] - outputRange[i]) * held;
 }
 
 function easingsOf(easing: InterpolateOptions["easing"], segments: number): EasingFn[] {
@@ -58,18 +62,9 @@ function wrapped(input: number, first: number, last: number): number {
   return first + ((((input - first) % span) + span) % span);
 }
 
-function posterized(value: number, outputRange: number[], steps: number | undefined): number {
-  if (steps === undefined) return value;
-  const from = outputRange[0];
-  const to = outputRange[outputRange.length - 1];
-  if (from === to) return value;
-  const level = Math.floor(((value - from) / (to - from)) * steps + 1e-9);
-  return from + ((to - from) * level) / steps;
-}
-
 function evaluate(input: number, inputRange: number[], outputRange: number[], options: InterpolateOptions): number {
   const { extrapolateLeft = "extend", extrapolateRight = "extend" } = options;
-  const easing = easingsOf(options.easing, inputRange.length - 1);
+  const curve = { easing: easingsOf(options.easing, inputRange.length - 1), steps: options.posterize };
   const first = inputRange[0];
   const last = inputRange[inputRange.length - 1];
   let at = input;
@@ -77,17 +72,17 @@ function evaluate(input: number, inputRange: number[], outputRange: number[], op
     if (extrapolateLeft === "identity") return at;
     if (extrapolateLeft === "clamp") return outputRange[0];
     if (extrapolateLeft === "wrap") at = wrapped(at, first, last);
-    else return segment(at, inputRange, outputRange, 0, easing);
+    else return segment(at, inputRange, outputRange, 0, curve);
   }
   if (at > last) {
     if (extrapolateRight === "identity") return at;
     if (extrapolateRight === "clamp") return outputRange[outputRange.length - 1];
     if (extrapolateRight === "wrap") at = wrapped(at, first, last);
-    else return segment(at, inputRange, outputRange, inputRange.length - 2, easing);
+    else return segment(at, inputRange, outputRange, inputRange.length - 2, curve);
   }
   let i = 0;
   while (i < inputRange.length - 2 && at >= inputRange[i + 1]) i++;
-  return segment(at, inputRange, outputRange, i, easing);
+  return segment(at, inputRange, outputRange, i, curve);
 }
 
 export function interpolate(
@@ -110,7 +105,7 @@ export function interpolate(
   if (steps !== undefined && !(Number.isInteger(steps) && steps >= 1)) {
     fail(`interpolate: posterize must be a whole number of steps from 1, not ${steps}`);
   }
-  return posterized(evaluate(input, inputRange, outputRange, options), outputRange, steps);
+  return evaluate(input, inputRange, outputRange, options);
 }
 
 function bezier(x1: number, y1: number, x2: number, y2: number): EasingFunction {

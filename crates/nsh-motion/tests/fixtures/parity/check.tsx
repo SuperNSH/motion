@@ -44,6 +44,9 @@ close("posterize step", interpolate(3, [0, 10], [0, 100], { posterize: 4 }), 25)
 close("posterize below a step", interpolate(9.9, [0, 10], [0, 100], { posterize: 4 }), 75);
 close("posterize end", interpolate(10, [0, 10], [0, 100], { posterize: 4 }), 100);
 close("posterize falling", interpolate(3, [0, 10], [100, 0], { posterize: 4 }), 75);
+close("posterize a falling segment", interpolate(1.3, [0, 1, 2], [0, 1, 0], { posterize: 4 }), 0.75);
+close("posterize a rising segment", interpolate(0.3, [0, 1, 2], [0, 1, 0], { posterize: 4 }), 0.25);
+close("posterize a partial return", interpolate(1.3, [0, 1, 2], [0, 100, 50], { posterize: 4 }), 87.5);
 rejects("posterize zero", () => interpolate(3, [0, 10], [0, 100], { posterize: 0 }));
 rejects("posterize fraction", () => interpolate(3, [0, 10], [0, 100], { posterize: 1.5 }));
 const eases = [Easing.quad, Easing.linear];
@@ -96,6 +99,8 @@ close("warpPath follows a curve", pathBounds(bent).height, 20, 0.5);
 const pair = ["M0 0 L10 0", "M0 10 L10 10"];
 close("interpolatePaths middle", pathBounds(interpolatePaths(0.5, [0, 1], pair)).y, 5, 1e-6);
 close("interpolatePaths clamps", pathBounds(interpolatePaths(2, [0, 1], pair)).y, 10, 1e-6);
+rejects("interpolatePaths infinite range", () => interpolatePaths(0.5, [0, Infinity], pair));
+rejects("interpolatePaths NaN range", () => interpolatePaths(0.5, [NaN, 1], pair));
 close("interpolatePaths three", pathBounds(interpolatePaths(1.5, [0, 1, 2], [...pair, "M0 30 L10 30"])).y, 20, 1e-6);
 
 const SENTENCE = "Hello wonderful world";

@@ -1318,6 +1318,7 @@ export function interpolatePaths(input: number, inputRange: readonly number[], p
   if (inputRange.length < 2 || inputRange.length !== paths.length) {
     throw new Error("interpolatePaths: inputRange and paths need the same length, at least two");
   }
+  if (!inputRange.every(Number.isFinite)) throw new Error("interpolatePaths: inputRange values must be finite");
   for (let i = 1; i < inputRange.length; i++) {
     if (!(inputRange[i] > inputRange[i - 1])) throw new Error("interpolatePaths: inputRange must be strictly increasing");
   }
