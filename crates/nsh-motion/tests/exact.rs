@@ -166,6 +166,11 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     assert!(html.contains("/api/waveform/") && html.contains("tl-wave"), "sound bars draw the waveform");
     assert!(html.contains("id=\"tl-film\"") && html.contains("FILMSTRIP_SCALE = 0.15"), "a filmstrip toggle");
     assert!(html.contains("id=\"save-props\"") && html.contains("/api/props/save"), "a save props button");
+    for hook in
+        ["id=\"render-dialog\"", "id=\"render-codec\"", "\"/api/render\"", "/api/render/status", "/api/render/file"]
+    {
+        assert!(html.contains(hook), "the render dialog needs {hook}");
+    }
     for hook in ["id=\"tab-layers\"", "id=\"pick\"", "id=\"highlight\"", "/api/inspect/", "/api/selection"] {
         assert!(html.contains(hook), "the layers inspector needs {hook}");
     }
@@ -385,6 +390,101 @@ fn saved_props_land_next_to_the_entry_or_in_the_props_file_and_never_outside() {
     assert_eq!(refused.status, 403);
     assert_eq!(refused.json()["error"]["code"], "ERR_EXACT_OUTSIDE_PROJECT");
     assert!(!elsewhere.path().join("props.json").exists());
+    server.shutdown();
+}
+
+#[test]
+fn a_render_request_is_refused_outside_the_project_or_out_of_shape() {
+    let dir = scratch("render-refused");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let status = get(port, "/api/render/status");
+    assert_eq!(status.status, 200);
+    assert_eq!(status.json()["state"], "idle");
+    assert_eq!(get(port, "/api/render/file").status, 404);
+    let ask = |fields: Value| {
+        let mut body = json!({ "composition": COMPOSITION, "output": "out.mp4", "codec": "h264" });
+        for (key, value) in fields.as_object().expect("fields") {
+            body[key] = value.clone();
+        }
+        post(port, "/api/render", &body.to_string())
+    };
+    for output in ["../escape.mp4", "/tmp/escape.mp4", "renders/../../escape.mp4"] {
+        let reply = ask(json!({ "output": output }));
+        assert_eq!(reply.status, 403, "{output}");
+        assert_eq!(reply.json()["error"]["code"], "ERR_EXACT_OUTSIDE_PROJECT");
+    }
+    assert!(!dir.path().parent().expect("a parent").join("escape.mp4").exists());
+    assert_eq!(ask(json!({ "output": "clip.gif" })).status, 400, "the extension follows the codec");
+    assert_eq!(ask(json!({ "codec": "theora" })).status, 400);
+    assert_eq!(ask(json!({ "frames": { "first": 4, "last": 12 } })).status, 400, "frames past the end");
+    assert_eq!(ask(json!({ "frames": { "first": 5, "last": 4 } })).status, 400);
+    assert_eq!(ask(json!({ "scale": 0 })).status, 400);
+    assert_eq!(ask(json!({ "composition": "nope" })).status, 404);
+    assert_eq!(get(port, "/api/render/status").json()["state"], "idle", "nothing started");
+    server.shutdown();
+}
+
+#[test]
+fn a_render_from_the_studio_reports_progress_and_serves_its_file() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("render-studio");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let body = json!({
+        "composition": COMPOSITION,
+        "output": "renders/clip.mp4",
+        "codec": "h264",
+        "scale": 0.5,
+        "frames": { "first": 2, "last": 9 },
+    });
+    let started = post(port, "/api/render", &body.to_string());
+    assert_eq!(started.status, 202, "{}", String::from_utf8_lossy(&started.body));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        let status = get(port, "/api/render/status").json();
+        if status["state"] != "running" {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the render did not end within two minutes");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["total"], 8);
+    assert_eq!(status["frame"], 8);
+    assert_eq!(status["output"], "renders/clip.mp4");
+    let written = dir.path().join("renders/clip.mp4");
+    assert!(written.is_file());
+    let file = get(port, "/api/render/file");
+    assert_eq!(file.status, 200);
+    assert_eq!(file.header("content-type"), Some("video/mp4"));
+    assert!(file.header("content-disposition").is_some_and(|value| value.contains("clip.mp4")));
+    assert_eq!(&file.body[4..8], b"ftyp");
+    assert_eq!(file.body, std::fs::read(&written).expect("the rendered file"));
+    server.shutdown();
+}
+
+#[test]
+fn a_running_render_refuses_a_second_and_a_cancel_ends_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("render-cancel");
+    let (server, _) = start(&long_composition(dir.path(), 20_000));
+    let port = server.port();
+    let body = json!({ "composition": COMPOSITION, "output": "long.mp4", "codec": "h264" }).to_string();
+    assert_eq!(post(port, "/api/render", &body).status, 202);
+    assert_eq!(post(port, "/api/render", &body).status, 409, "one render at a time");
+    assert_eq!(post(port, "/api/render/cancel", "").status, 202);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while get(port, "/api/render/status").json()["state"] == "running" {
+        assert!(Instant::now() < deadline, "the cancelled render did not stop within a minute");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(get(port, "/api/render/status").json()["state"], "cancelled");
+    assert_eq!(get(port, "/api/render/file").status, 404);
     server.shutdown();
 }
 

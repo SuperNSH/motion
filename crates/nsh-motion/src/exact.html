@@ -211,7 +211,16 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .keys dt { font: 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--accent-2); white-space: nowrap; }
 .keys dd { margin: 0; color: var(--muted); }
 kbd { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; color: var(--text); background: var(--sunken); }
-.dialog-actions { display: flex; justify-content: flex-end; margin-top: 14px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.render-form { display: grid; grid-template-columns: auto 1fr; gap: 10px 14px; align-items: center; }
+.render-form label { color: var(--muted); }
+.render-form input[type="text"], .render-form select {
+  height: 30px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--sunken); padding: 0 8px; min-width: 0; color-scheme: dark;
+}
+.render-form .choices { display: flex; gap: 14px; flex-wrap: wrap; color: var(--text); }
+.render-form .choices label { color: var(--text); display: inline-flex; align-items: center; gap: 6px; }
+.render-progress { width: 100%; margin-top: 14px; accent-color: var(--accent); }
+.render-note { margin: 10px 0 0; min-height: 1.45em; white-space: normal; }
 </style>
 </head>
 <body>
@@ -221,6 +230,7 @@ kbd { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; border: 1p
     <select id="composition" class="select" aria-label="Composition" hidden></select>
     <div id="entry" class="entry"></div>
     <div class="spacer"></div>
+    <button id="render-open" class="btn primary" type="button" title="Render this composition to a video in the project">Render</button>
     <button id="render" class="btn" type="button" title="Copy the nsh-motion render command for this composition and its props">Copy render command</button>
     <a id="still" class="btn" href="#" download>Download still</a>
     <button id="fullscreen" class="btn wide" type="button">Full screen</button>
@@ -321,6 +331,44 @@ kbd { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; border: 1p
       </div>
     </div>
   </footer>
+  <div id="render-dialog" class="dialog" hidden>
+    <div class="dialog-card" role="dialog" aria-modal="true" aria-labelledby="render-title">
+      <h2 id="render-title">Render</h2>
+      <form id="render-form" class="render-form" autocomplete="off">
+        <label for="render-output">Output file</label>
+        <input id="render-output" type="text" spellcheck="false" title="A path inside the project">
+        <label for="render-codec">Codec</label>
+        <select id="render-codec">
+          <option value="h264">H.264 (.mp4)</option>
+          <option value="hevc">HEVC (.mp4)</option>
+          <option value="prores4444">ProRes 4444 (.mov)</option>
+          <option value="gif">GIF</option>
+          <option value="webp">Animated WebP</option>
+        </select>
+        <label for="render-scale">Size</label>
+        <select id="render-scale">
+          <option value="1">Full size</option>
+          <option value="0.5">Half size</option>
+          <option value="0.25">Quarter size</option>
+        </select>
+        <span>Quality</span>
+        <div class="choices"><label><input id="render-draft" type="checkbox"> Draft (faster, larger file)</label></div>
+        <span>Frames</span>
+        <div class="choices">
+          <label><input type="radio" name="render-range" value="all" checked> All</label>
+          <label><input id="render-range-marks" type="radio" name="render-range" value="marks"> <span id="render-range-label">In to out</span></label>
+        </div>
+      </form>
+      <progress id="render-progress" class="render-progress" max="1" value="0" hidden></progress>
+      <p id="render-status" class="status render-note"></p>
+      <div class="dialog-actions">
+        <a id="render-download" class="btn" href="#" download hidden>Download</a>
+        <button class="btn" type="button" id="render-cancel" hidden>Stop render</button>
+        <button class="btn" type="button" id="render-close">Close</button>
+        <button class="btn primary" type="button" id="render-start">Start render</button>
+      </div>
+    </div>
+  </div>
   <div id="help-dialog" class="dialog" hidden>
     <div class="dialog-card" role="dialog" aria-modal="true" aria-labelledby="help-title">
       <h2 id="help-title">Keyboard shortcuts</h2>
@@ -371,6 +419,8 @@ var WAVEFORM_BUCKETS = 1200;
 var FILMSTRIP_FRAMES = 12;
 var FILMSTRIP_SCALE = 0.15;
 var FILMSTRIP_RETRY_MS = 250;
+var RENDER_POLL_MS = 400;
+var RENDER_EXTENSIONS = { h264: "mp4", hevc: "mp4", prores4444: "mov", gif: "gif", webp: "webp" };
 
 function $(id) { return document.getElementById(id); }
 function element(tag, className, text) {
@@ -447,6 +497,7 @@ var app = {
   serverProps: {}, defaults: {}, values: {}, pendingProps: null, propsTimer: null, propsRequest: null,
   formKey: null, tracks: [], timelineKey: null, tracksHasSound: false, waveform: null, waveformKey: null, waves: [],
   picking: false, layersKey: null, layersTree: null, layersRequest: null, selectedNode: null,
+  renderTimer: null, renderFor: null,
   filmstrip: false, thumbs: {}, thumbsKey: null, thumbQueue: [], thumbLoading: false, thumbNodes: {},
   frame: 0, playing: false, loop: false, rate: 1, inPoint: null, outPoint: null,
   zoom: "fit", pan: { x: 0, y: 0 }, checker: false, guides: false, muted: false, volume: 1,
@@ -1200,6 +1251,95 @@ function saveProps() {
   }, function (error) {
     setPropsStatus(String(error), "bad");
   });
+}
+
+function withExtension(path, extension) {
+  var slash = path.lastIndexOf("/");
+  var dot = path.lastIndexOf(".");
+  return (dot > slash ? path.slice(0, dot) : path) + "." + extension;
+}
+
+function openRender() {
+  var c = current();
+  if (!c) return;
+  var codec = $("render-codec").value;
+  if (app.renderFor !== c.id || !$("render-output").value) {
+    app.renderFor = c.id;
+    $("render-output").value = "renders/" + c.id + "." + RENDER_EXTENSIONS[codec];
+  }
+  var marked = app.inPoint !== null || app.outPoint !== null;
+  var range = span();
+  $("render-range-marks").disabled = !marked;
+  if (!marked) document.querySelector('input[name="render-range"][value="all"]').checked = true;
+  $("render-range-label").textContent = marked ? "In to out (" + range.first + " to " + range.last + ")" : "In to out (set with [ and ])";
+  $("render-dialog").hidden = false;
+  $("render-output").focus();
+  pollRender();
+}
+
+function closeRender() { $("render-dialog").hidden = true; }
+
+function startRender() {
+  var c = current();
+  if (!c) return;
+  var marks = document.querySelector('input[name="render-range"]:checked').value === "marks";
+  var range = span();
+  var body = {
+    composition: c.id,
+    output: $("render-output").value.trim(),
+    codec: $("render-codec").value,
+    scale: Number($("render-scale").value),
+    draft: $("render-draft").checked,
+    frames: marks ? { first: range.first, last: range.last } : null,
+    props: app.values
+  };
+  $("render-status").textContent = "Starting";
+  $("render-status").className = "status render-note";
+  fetch("/api/render", { method: "POST", body: JSON.stringify(body), cache: "no-store" }).then(function (response) {
+    return response.json().then(function (reply) { return { ok: response.ok, body: reply }; });
+  }).then(function (reply) {
+    if (!reply.ok) {
+      showRenderError(reply.body.error ? reply.body.error.message : "The render did not start");
+      return;
+    }
+    showRender(reply.body);
+    pollRender();
+  }, function (error) { showRenderError(String(error)); });
+}
+
+function showRenderError(message) {
+  $("render-status").textContent = message;
+  $("render-status").className = "status render-note bad";
+}
+
+function pollRender() {
+  clearTimeout(app.renderTimer);
+  fetch("/api/render/status", { cache: "no-store" }).then(function (response) { return response.json(); }).then(function (status) {
+    showRender(status);
+    if (status.state === "running") app.renderTimer = setTimeout(pollRender, RENDER_POLL_MS);
+  }, function () {});
+}
+
+function showRender(status) {
+  var running = status.state === "running";
+  var progress = $("render-progress");
+  progress.hidden = status.state === "idle";
+  progress.value = status.total > 0 ? status.frame / status.total : 0;
+  $("render-start").disabled = running;
+  $("render-cancel").hidden = !running;
+  var download = $("render-download");
+  download.hidden = status.state !== "done";
+  if (status.state === "done") {
+    download.href = "/api/render/file?id=" + status.id;
+    download.setAttribute("download", status.output.split("/").pop());
+  }
+  var note = $("render-status");
+  note.className = "status render-note" + (status.state === "failed" ? " bad" : status.state === "done" ? " ok" : "");
+  if (running) note.textContent = "Rendering " + status.output + ": frame " + status.frame + " of " + status.total;
+  else if (status.state === "done") note.textContent = "Rendered " + status.output;
+  else if (status.state === "failed") note.textContent = status.error || "The render failed";
+  else if (status.state === "cancelled") note.textContent = "The render of " + status.output + " was stopped";
+  else note.textContent = "";
 }
 
 function syncFormWithState() {
@@ -1978,6 +2118,22 @@ function setupControls() {
     copyText(JSON.stringify(app.values, null, 2), function (ok) { setStatus(ok ? "Props copied as JSON" : "Could not copy the props", ok ? "ok" : "bad"); });
   });
   $("save-props").addEventListener("click", saveProps);
+  $("render-open").addEventListener("click", openRender);
+  $("render-close").addEventListener("click", closeRender);
+  $("render-start").addEventListener("click", startRender);
+  $("render-cancel").addEventListener("click", function () {
+    fetch("/api/render/cancel", { method: "POST", cache: "no-store" }).then(pollRender, pollRender);
+  });
+  $("render-codec").addEventListener("change", function () {
+    $("render-output").value = withExtension($("render-output").value.trim() || "renders/render", RENDER_EXTENSIONS[$("render-codec").value]);
+  });
+  $("render-form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    startRender();
+  });
+  $("render-dialog").addEventListener("click", function (event) {
+    if (event.target === $("render-dialog")) closeRender();
+  });
   $("reset").addEventListener("click", function () {
     app.values = copyObject(app.defaults);
     app.formKey = null;
@@ -2082,6 +2238,7 @@ function onKey(event) {
     toggleHelp();
   } else if (key === "Escape") {
     if (!$("help-dialog").hidden) toggleHelp();
+    else if (!$("render-dialog").hidden) closeRender();
     else handled = false;
   } else {
     handled = false;

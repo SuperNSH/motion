@@ -14,12 +14,12 @@ use std::{
 };
 
 use nsh_core::{ApproxTextEngine, Points, Size};
-use nsh_media::{DecoderKill, Frame};
+use nsh_media::{Codec, DecoderKill, Frame};
 use nsh_render::FontRegistry;
 use serde_json::{Value, json};
 
 use crate::{
-    AudioClip, Cancel, Driver, Error, MotionBlur,
+    AudioClip, Cancel, Driver, Error, FrameRange, MotionBlur, RenderJob,
     assets::AssetResolver,
     bundle::{Bundle, CompileOptions, Extensions, compile_with},
     driver::{CompositionMeta, StudioInfo},
@@ -180,6 +180,8 @@ impl Server {
             inspect_decoders: DecoderGroup::default(),
             inspections: Mutex::new(BTreeMap::new()),
             selection: Mutex::new(Value::Null),
+            render: Arc::new(Mutex::new(RenderTask::default())),
+            render_thread: Mutex::new(None),
         });
         let accept = {
             let shared = shared.clone();
@@ -241,6 +243,12 @@ impl Server {
         lock(&self.shared.stages).clear();
         let threads: Vec<StageThread> = lock(&self.shared.stage_threads).drain(..).collect();
         end_stages(threads);
+        if let Some(cancel) = &lock(&self.shared.render).cancel {
+            cancel.cancel();
+        }
+        if let Some(render) = lock(&self.shared.render_thread).take() {
+            join_within(render, STAGE_WAIT);
+        }
         lock(&self.shared.inspect_queue).take();
         self.shared.inspect_decoders.kill_all();
         if let Some(inspector) = lock(&self.shared.inspect_thread).take() {
@@ -304,6 +312,8 @@ struct Shared {
     inspect_decoders: DecoderGroup,
     inspections: Mutex<BTreeMap<FrameOf, Arc<Vec<Node>>>>,
     selection: Mutex<Value>,
+    render: Arc<Mutex<RenderTask>>,
+    render_thread: Mutex<Option<JoinHandle<()>>>,
     audio_ready: Condvar,
     audio_serial: AtomicU64,
     gpu: Arc<nsh_render::Gpu>,
@@ -956,9 +966,11 @@ enum Target {
     Waveform { version: u64, composition: String, buckets: usize },
     Inspect { version: u64, composition: String, frame: u32, point: Option<(f32, f32)> },
     Selection,
+    RenderStatus,
+    RenderFile,
 }
 
-const BODY_ROUTES: [&str; 3] = ["/api/props", "/api/props/save", "/api/selection"];
+const BODY_ROUTES: [&str; 5] = ["/api/props", "/api/props/save", "/api/selection", "/api/render", "/api/render/cancel"];
 
 fn path_of(target: &str) -> &str {
     target.split_once('?').map_or(target, |(path, _)| path)
@@ -978,6 +990,8 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
         "/" => return Ok(Target::Page),
         "/api/state" => return Ok(Target::State),
         "/api/selection" => return Ok(Target::Selection),
+        "/api/render/status" => return Ok(Target::RenderStatus),
+        "/api/render/file" => return Ok(Target::RenderFile),
         "/api/props" => return Err(Failure::new(405, ERR_METHOD, "props are posted to /api/props, not read")),
         _ => {}
     }
@@ -1151,6 +1165,7 @@ fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Sha
         let path = path_of(&head.target);
         let result = match body {
             Some(text) => post_body(shared, path, text),
+            None if path == "/api/render/cancel" => Ok(cancel_render(shared)),
             None => Err(Failure::new(400, ERR_BAD_REQUEST, format!("{path} needs a JSON body"))),
         };
         return answer(stream, keep, shared, result);
@@ -1212,6 +1227,8 @@ fn body_for(target: Target, range: Option<&str>, shared: &Shared) -> Result<Body
             inspect_body(shared, version, &composition, frame, point)
         }
         Target::Selection => Ok(json_body(200, &json!({ "selection": lock(&shared.selection).clone() }))),
+        Target::RenderStatus => Ok(json_body(200, &lock(&shared.render).json())),
+        Target::RenderFile => render_file(shared),
     }
 }
 
@@ -1331,6 +1348,212 @@ fn audio_body(
     Ok(Body { status, headers, data: Arc::new(data) })
 }
 
+#[derive(Default)]
+struct RenderTask {
+    serial: u64,
+    state: &'static str,
+    codec: &'static str,
+    frame: u32,
+    total: u32,
+    output: String,
+    path: Option<PathBuf>,
+    error: Option<String>,
+    cancel: Option<Cancel>,
+}
+
+impl RenderTask {
+    fn running(&self) -> bool {
+        self.state == "running"
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "id": self.serial,
+            "state": if self.state.is_empty() { "idle" } else { self.state },
+            "codec": self.codec,
+            "frame": self.frame,
+            "total": self.total,
+            "output": self.output,
+            "path": self.path.as_ref().map(|path| path.display().to_string()),
+            "error": self.error,
+        })
+    }
+}
+
+type RenderCodec = (&'static str, Codec, &'static [&'static str]);
+
+const RENDER_CODECS: [RenderCodec; 5] = [
+    ("h264", Codec::H264, &["mp4", "mov", "mkv"]),
+    ("hevc", Codec::Hevc, &["mp4", "mov", "mkv"]),
+    ("prores4444", Codec::ProRes4444, &["mov"]),
+    ("gif", Codec::Gif, &["gif"]),
+    ("webp", Codec::WebpAnim, &["webp"]),
+];
+
+fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
+    let bad = |message: String| Failure::new(400, ERR_BAD_REQUEST, message);
+    let request: Value =
+        serde_json::from_str(text).map_err(|error| bad(format!("the render request is not JSON: {error}")))?;
+    let field = |name: &str| request.get(name).filter(|value| !value.is_null());
+    let composition =
+        field("composition").and_then(Value::as_str).ok_or_else(|| bad("a render names its composition".into()))?;
+    let output = field("output").and_then(Value::as_str).ok_or_else(|| bad("a render names its output file".into()))?;
+    let codec_name = field("codec").and_then(Value::as_str).unwrap_or("h264");
+    let (codec_name, codec, extensions) = RENDER_CODECS
+        .iter()
+        .find(|(name, _, _)| *name == codec_name)
+        .copied()
+        .ok_or_else(|| bad(format!("codec must be h264, hevc, prores4444, gif or webp, not {codec_name}")))?;
+    let extension = Path::new(output).extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+    if !extension.as_deref().is_some_and(|ext| extensions.contains(&ext)) {
+        return Err(bad(format!("a {codec_name} render is written as .{}", extensions.join(", ."))));
+    }
+    let scale = match field("scale") {
+        None => 1.0,
+        Some(value) => value
+            .as_f64()
+            .map(|scale| scale as f32)
+            .filter(|scale| scale.is_finite() && *scale > 0.0 && *scale <= MAX_SCALE)
+            .ok_or_else(|| bad(format!("scale must be above 0 and at most {MAX_SCALE}")))?,
+    };
+    let draft = field("draft").and_then(Value::as_bool).unwrap_or(false);
+    let props = match field("props") {
+        Some(props) if props.is_object() => Some(props.clone()),
+        Some(_) => return Err(bad("the render's props must be a JSON object".into())),
+        None => lock(&shared.state).props.clone(),
+    };
+    let duration = lock(&shared.state)
+        .compositions
+        .iter()
+        .find(|meta| meta.id == composition)
+        .map(|meta| meta.duration_in_frames)
+        .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")))?;
+    let frames = match field("frames") {
+        None => None,
+        Some(range) => {
+            let bound =
+                |name: &str| range.get(name).and_then(Value::as_u64).and_then(|frame| u32::try_from(frame).ok());
+            match (bound("first"), bound("last")) {
+                (Some(first), Some(last)) if first <= last && last < duration => {
+                    Some(FrameRange { start: first, end: last })
+                }
+                _ => return Err(bad(format!("frames must be a first and last frame within the {duration} frames"))),
+            }
+        }
+    };
+    let path = project_path(&shared.root, output)?;
+    let mut task = lock(&shared.render);
+    if task.running() {
+        return Err(Failure::new(409, ERR_BAD_REQUEST, "a render is already running"));
+    }
+    let cancel = Cancel::new();
+    let mut job = RenderJob::new(&shared.entry, &path);
+    job.composition = Some(composition.to_owned());
+    job.codec = codec;
+    job.scale = scale;
+    job.frames = frames.map(Into::into);
+    job.props = props;
+    job.motion_blur = shared.motion_blur;
+    job.system_fonts = shared.system_fonts;
+    job.extensions = shared.extensions.clone();
+    job.renderer = shared.renderer;
+    job.encoding.draft = draft;
+    job.cancel = cancel.clone();
+    *task = RenderTask {
+        serial: task.serial + 1,
+        state: "running",
+        codec: codec_name,
+        frame: 0,
+        total: frames.map_or(duration, FrameRange::count),
+        output: output.to_owned(),
+        path: Some(path),
+        error: None,
+        cancel: Some(cancel),
+    };
+    let serial = task.serial;
+    let reply = task.json();
+    drop(task);
+    let status = shared.render.clone();
+    let handle = thread::Builder::new()
+        .name("nsh-motion-exact-render".into())
+        .stack_size(crate::render::ENGINE_STACK_BYTES)
+        .spawn(move || run_render(&job, &status, serial))
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("starting the render: {error}")))?;
+    if let Some(old) = lock(&shared.render_thread).replace(handle) {
+        join_within(old, Duration::ZERO);
+    }
+    Ok(json_body(202, &reply))
+}
+
+fn run_render(job: &RenderJob, status: &Arc<Mutex<RenderTask>>, serial: u64) {
+    let progress = {
+        let status = status.clone();
+        move |progress: crate::Progress| {
+            let mut task = lock(&status);
+            if task.serial == serial {
+                task.frame = progress.done();
+                task.total = progress.total;
+            }
+        }
+    };
+    let result = render::render(job, progress);
+    let mut task = lock(status);
+    if task.serial != serial {
+        return;
+    }
+    task.cancel = None;
+    match result {
+        Ok(summary) => {
+            task.state = "done";
+            task.frame = summary.frames;
+            task.total = summary.frames;
+            task.path = Some(summary.output);
+        }
+        Err(Error::Cancelled) => task.state = "cancelled",
+        Err(error) => {
+            task.state = "failed";
+            task.error = Some(error.to_string());
+        }
+    }
+}
+
+fn cancel_render(shared: &Shared) -> Body {
+    let task = lock(&shared.render);
+    if let (true, Some(cancel)) = (task.running(), &task.cancel) {
+        cancel.cancel();
+    }
+    json_body(202, &task.json())
+}
+
+fn render_file(shared: &Shared) -> Result<Body, Failure> {
+    let path = {
+        let task = lock(&shared.render);
+        task.path.clone().filter(|_| task.state == "done")
+    }
+    .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, "no render has finished"))?;
+    let data = std::fs::read(&path)
+        .map_err(|error| Failure::new(404, ERR_NOT_FOUND, format!("reading {}: {error}", path.display())))?;
+    let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+    let content_type = match extension.as_deref() {
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    };
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("render").replace(['"', '\\'], "_");
+    Ok(Body {
+        status: 200,
+        headers: vec![
+            ("Content-Type", content_type.into()),
+            ("Content-Disposition", format!("attachment; filename=\"{name}\"")),
+            ("Cache-Control", "no-store".into()),
+        ],
+        data: Arc::new(data),
+    })
+}
+
 fn project_root(entry: &Path) -> PathBuf {
     let directory = if entry.is_dir() {
         entry
@@ -1429,6 +1652,8 @@ fn post_body(shared: &Shared, path: &str, text: &str) -> Result<Body, Failure> {
         "/api/props" => set_props(shared, text),
         "/api/props/save" => save_props(shared, text),
         "/api/selection" => set_selection(shared, text),
+        "/api/render" => start_render(shared, text),
+        "/api/render/cancel" => Ok(cancel_render(shared)),
         _ => Err(Failure::new(404, ERR_NOT_FOUND, format!("no route for {path}"))),
     }
 }
@@ -2796,6 +3021,7 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         410 => "Gone",
         416 => "Range Not Satisfiable",
         431 => "Request Header Fields Too Large",
