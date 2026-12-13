@@ -439,3 +439,15 @@ fn an_interval_of_zero_is_a_usage_error() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("positive time"));
 }
+
+#[test]
+fn adjacent_code_tokens_do_not_report_overlap() {
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/code/mono.tsx");
+    let report = review::check(&source(entry)).expect("check runs on Code");
+    let overlaps: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.code == "MOTION_W011" || finding.code == "MOTION_E003")
+        .collect();
+    assert!(overlaps.is_empty(), "{overlaps:?}");
+}

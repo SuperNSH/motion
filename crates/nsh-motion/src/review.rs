@@ -8,8 +8,9 @@ use std::{
     time::Duration,
 };
 
+use nsh_core::TextAlign;
 use nsh_media::{DecoderKill, Decoders, Frame, FrameSize, VideoSource, decode_mono, media_info, write_png};
-use nsh_render::{FontRegistry, Gpu, ImageStore};
+use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextLayout};
 use nsh_scene::display::{Affine, DisplayItem, DisplayList, Rect, Rgba, TextItem};
 use serde_json::Value;
 
@@ -1060,8 +1061,12 @@ fn check_text(
         let on_canvas = place.bounds.map(|bounds| place.clip.map_or(bounds, |clip| bounds.intersect(clip)));
         let in_frame = on_canvas.is_none_or(|edges| edges.intersect(frame_edges).area() > 0.0);
         let shown = on_canvas.map(|edges| edges.scaled(unit));
+        let shown_ink = place
+            .ink_bounds
+            .map(|bounds| place.clip.map_or(bounds, |clip| bounds.intersect(clip)))
+            .map(|edges| edges.scaled(unit));
         if in_frame {
-            visible.push(Visible { text: place.text.clone(), opacity: place.opacity, bounds: shown });
+            visible.push(Visible { text: place.text.clone(), opacity: place.opacity, bounds: shown_ink.or(shown) });
         }
         if place.size < SMALL_TEXT_SHARE * canvas.height {
             let message = format!(
@@ -1618,6 +1623,7 @@ struct TextPlace {
     opacity: f32,
     size: f32,
     bounds: Option<Edges>,
+    ink_bounds: Option<Edges>,
     clip: Option<Edges>,
 }
 
@@ -1627,6 +1633,7 @@ impl TextPlace {
         let bounds = pose
             .exact
             .then(|| pose.xf.edges(Rect::new(item.origin.x, item.origin.y, item.size.width, item.size.height)));
+        let ink_bounds = pose.exact.then(|| pose.xf.edges(text_ink_rect(item)));
         let font_size = text_font_size(item);
         Self {
             text: item.text.text.clone(),
@@ -1634,9 +1641,52 @@ impl TextPlace {
             opacity: item.opacity * pose.alpha,
             size: font_size * pose.xf.vertical_scale(),
             bounds,
+            ink_bounds,
             clip: pose.clip,
         }
     }
+}
+
+fn text_ink_rect(item: &TextItem) -> Rect {
+    let fallback = Rect::new(item.origin.x, item.origin.y, item.size.width, item.size.height);
+    let Some(layout) = item.layout.downcast::<SkiaTextLayout>() else {
+        return fallback;
+    };
+    let lines = layout.lines();
+    if lines.is_empty() {
+        return fallback;
+    }
+    let scale = if item.scale > 0.0 { item.scale } else { 1.0 };
+    let y_off = if item.center_y { ((item.size.height / scale - layout.text_height()).max(0.0)) * 0.5 } else { 0.0 };
+    let x_off = if item.text.no_wrap {
+        let factor = match (item.text.align, item.text.rtl) {
+            (TextAlign::Center, _) => 0.5,
+            (TextAlign::Right, _) | (TextAlign::Auto, true) => 1.0,
+            _ => 0.0,
+        };
+        if factor > 0.0 {
+            let max_line = lines.iter().map(|line| line.width.0).fold(0.0f32, f32::max);
+            (item.size.width / scale - max_line).max(0.0) * factor
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let mut left = f32::INFINITY;
+    let mut top = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for line in lines {
+        left = left.min(line.x.0 + x_off);
+        top = top.min(line.y.0 + y_off);
+        right = right.max(line.x.0 + x_off + line.width.0);
+        bottom = bottom.max(line.y.0 + y_off + line.height.0);
+    }
+    if !left.is_finite() || right <= left || bottom <= top {
+        return fallback;
+    }
+    Rect::new(item.origin.x + left * scale, item.origin.y + top * scale, (right - left) * scale, (bottom - top) * scale)
 }
 
 pub(crate) fn text_color(item: &TextItem) -> Option<Rgba> {
