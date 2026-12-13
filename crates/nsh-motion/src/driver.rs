@@ -14,6 +14,7 @@ use nsh_core::{
     time::Clock,
 };
 use nsh_engine::{EngineConfig, EngineControl, EnvironmentPins, HostChannel, LocalEngine, MountSink};
+use nsh_media::{Duck, LoopCurve, MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE};
 use serde_json::{Value, json};
 
 use crate::{assets::AssetResolver, bundle::Bundle, error::Error, kit::Kit};
@@ -94,6 +95,27 @@ pub struct AudioClip {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ClipMix {
+    pub preserve_pitch: bool,
+    pub loop_curve: LoopCurve,
+    pub stream_index: usize,
+    pub voice: bool,
+    pub duck: Option<Duck>,
+}
+
+impl Default for ClipMix {
+    fn default() -> Self {
+        Self { preserve_pitch: true, loop_curve: LoopCurve::Extend, stream_index: 0, voice: false, duck: None }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MixClip {
+    pub clip: AudioClip,
+    pub mix: ClipMix,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TrackMeta {
     pub kind: String,
     pub name: Option<String>,
@@ -131,7 +153,7 @@ impl Default for DriverOptions {
 #[derive(Default)]
 struct Shared {
     entries: Vec<Entry>,
-    audio: Vec<AudioClip>,
+    audio: Vec<MixClip>,
     delays: BTreeMap<u64, String>,
     errors: Vec<String>,
     metadata_failure: Option<String>,
@@ -360,6 +382,10 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     pub fn audio_clips(&self) -> Vec<AudioClip> {
+        lock(&self.shared).audio.iter().map(|mixed| mixed.clip.clone()).collect()
+    }
+
+    pub fn mix_clips(&self) -> Vec<MixClip> {
         lock(&self.shared).audio.clone()
     }
 
@@ -719,14 +745,19 @@ fn register_handlers(host: &HostChannel, shared: &Arc<Mutex<Shared>>) {
         }
     });
     let state = shared.clone();
-    host.handle(AUDIO_POST, move |call| match parse_audio(call.data()) {
-        Ok((clip, key)) => {
-            let mut state = lock(&state);
-            if !state.audio.iter().any(|c| audio_key(c) == key) {
-                state.audio.push(clip);
+    host.handle(AUDIO_POST, move |call| {
+        match parse_audio(call.data())
+            .and_then(|(clip, key)| parse_clip_mix(call.data()).map(|mix| (MixClip { clip, mix }, key)))
+        {
+            Ok((mixed, key)) => {
+                let mut state = lock(&state);
+                let key = format!("{key}|{:?}", mixed.mix);
+                if !state.audio.iter().any(|known| format!("{}|{:?}", audio_key(&known.clip), known.mix) == key) {
+                    state.audio.push(mixed);
+                }
             }
+            Err(message) => lock(&state).errors.push(message),
         }
-        Err(message) => lock(&state).errors.push(message),
     });
     let state = shared.clone();
     host.handle(STUDIO_POST, move |call| match parse_studio(call.data()) {
@@ -931,9 +962,9 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
     if !(-1.0..=1.0).contains(&clip.pan) {
         return Err(format!("an <Audio> has pan {}: pan must be between -1 and 1", clip.pan));
     }
-    if !(0.5..=2.0).contains(&clip.playback_rate) {
+    if !(MIN_PLAYBACK_RATE..=MAX_PLAYBACK_RATE).contains(&clip.playback_rate) {
         return Err(format!(
-            "an <Audio> has playbackRate {}: playbackRate must be between 0.5 and 2",
+            "an <Audio> has playbackRate {}: playbackRate must be from {MIN_PLAYBACK_RATE} to {MAX_PLAYBACK_RATE}",
             clip.playback_rate
         ));
     }
@@ -952,6 +983,65 @@ fn parse_audio(data: &Value) -> Result<(AudioClip, String), String> {
     }
     let key = audio_key(&clip);
     Ok((clip, key))
+}
+
+fn parse_clip_mix(data: &Value) -> Result<ClipMix, String> {
+    let defaults = ClipMix::default();
+    let flag = |key: &str, default: bool| match data.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value.as_bool().ok_or_else(|| format!("an <Audio> {key} must be true or false, got {value}")),
+    };
+    let loop_curve = match data.get("loopVolumeCurveBehavior") {
+        None | Some(Value::Null) => defaults.loop_curve,
+        Some(value) => match value.as_str() {
+            Some("extend") => LoopCurve::Extend,
+            Some("repeat") => LoopCurve::Repeat,
+            _ => {
+                return Err(format!(
+                    "an <Audio> loopVolumeCurveBehavior must be \"repeat\" or \"extend\", got {value}"
+                ));
+            }
+        },
+    };
+    let stream_index = match data.get("audioStreamIndex") {
+        None | Some(Value::Null) => defaults.stream_index,
+        Some(value) => {
+            value.as_u64().filter(|index| *index <= MAX_STREAM_INDEX).map(|index| index as usize).ok_or_else(|| {
+                format!("an <Audio> audioStreamIndex must be a whole number from 0 to {MAX_STREAM_INDEX}, got {value}")
+            })?
+        }
+    };
+    Ok(ClipMix {
+        preserve_pitch: flag("preservePitch", defaults.preserve_pitch)?,
+        loop_curve,
+        stream_index,
+        voice: flag("voice", defaults.voice)?,
+        duck: parse_duck(data.get("duck"))?,
+    })
+}
+
+const MAX_STREAM_INDEX: u64 = 64;
+
+fn parse_duck(value: Option<&Value>) -> Result<Option<Duck>, String> {
+    let fields = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(fields)) => fields,
+        Some(other) => return Err(format!("an <Audio> duck must be an object, got {other}")),
+    };
+    let defaults = Duck::default();
+    let field = |key: &str, default: f64, range: std::ops::RangeInclusive<f64>| match fields.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value.as_f64().filter(|number| range.contains(number)).ok_or_else(|| {
+            format!("an <Audio> duckUnderVoice {key} must be from {} to {}, got {value}", range.start(), range.end())
+        }),
+    };
+    Ok(Some(Duck {
+        depth_db: field("depthDb", defaults.depth_db, -60.0..=0.0)?,
+        attack_s: field("attack", defaults.attack_s, 0.0..=60.0)?,
+        hold_s: field("hold", defaults.hold_s, 0.0..=60.0)?,
+        release_s: field("release", defaults.release_s, 0.0..=60.0)?,
+        merge_gap_s: field("mergeGap", defaults.merge_gap_s, 0.0..=60.0)?,
+    }))
 }
 
 fn parse_envelope(value: Option<&Value>) -> Result<Vec<(f64, f64)>, String> {
@@ -1120,7 +1210,8 @@ mod tests {
             json!({ "volume": 4.5 }),
             json!({ "volume": -0.5 }),
             json!({ "pan": 1.5 }),
-            json!({ "playbackRate": 3.0 }),
+            json!({ "playbackRate": 200.0 }),
+            json!({ "playbackRate": 0.0 }),
             json!({ "pitch": -13.0 }),
             json!({ "lowpass": 0.0 }),
         ] {
@@ -1141,6 +1232,42 @@ mod tests {
         assert_eq!((clip.pan, clip.playback_rate, clip.pitch_semitones), (-0.5, 0.5, 12.0));
         assert_eq!((clip.lowpass_hz, clip.highpass_hz), (Some(8000.0), Some(120.0)));
         assert!(key.contains("8000.0"), "{key}");
+    }
+
+    #[test]
+    fn mix_options_are_parsed_with_their_defaults_and_checked() {
+        let mix = |data: Value| parse_clip_mix(&data);
+        assert_eq!(mix(json!({ "src": "a.wav" })).unwrap(), ClipMix::default());
+        let given = mix(json!({
+            "preservePitch": false,
+            "loopVolumeCurveBehavior": "repeat",
+            "audioStreamIndex": 1,
+            "voice": true,
+            "duck": { "depthDb": -20, "attack": 0.1, "hold": 0.3, "release": 1.5, "mergeGap": 0.8 },
+        }))
+        .unwrap();
+        assert!(!given.preserve_pitch && given.voice && given.stream_index == 1);
+        assert_eq!(given.loop_curve, LoopCurve::Repeat);
+        assert_eq!(
+            given.duck,
+            Some(Duck { depth_db: -20.0, attack_s: 0.1, hold_s: 0.3, release_s: 1.5, merge_gap_s: 0.8 })
+        );
+        for (data, needle) in [
+            (json!({ "audioStreamIndex": -1 }), "audioStreamIndex"),
+            (json!({ "audioStreamIndex": 1.5 }), "audioStreamIndex"),
+            (json!({ "loopVolumeCurveBehavior": "bounce" }), "loopVolumeCurveBehavior"),
+            (
+                json!({ "duck": { "depthDb": 5, "attack": 0.2, "hold": 0.3, "release": 0.8, "mergeGap": 0.8 } }),
+                "depthDb",
+            ),
+            (
+                json!({ "duck": { "depthDb": -12, "attack": -1, "hold": 0.3, "release": 0.8, "mergeGap": 0.8 } }),
+                "attack",
+            ),
+        ] {
+            let error = mix(data.clone()).expect_err("a bad mix option is refused");
+            assert!(error.contains(needle), "{data}: {error}");
+        }
     }
 
     #[test]

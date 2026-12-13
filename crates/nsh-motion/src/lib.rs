@@ -27,7 +27,7 @@ mod webgpu_views;
 
 pub use assets::AssetResolver;
 pub use bundle::{Bundle, CompileOptions, DEFAULT_SEED, Extensions, compile, compile_with};
-pub use driver::{AudioClip, CompositionMeta, Driver, DriverOptions, FrameOutput, MotionBlur};
+pub use driver::{AudioClip, ClipMix, CompositionMeta, Driver, DriverOptions, FrameOutput, MixClip, MotionBlur};
 pub use error::Error;
 pub use init::{Scaffold, scaffold};
 pub use render::{

@@ -2184,6 +2184,10 @@ impl Stepper {
         self.driver.audio_clips()
     }
 
+    pub(crate) fn mix_clips(&self) -> Vec<crate::MixClip> {
+        self.driver.mix_clips()
+    }
+
     pub(crate) fn studio(&self) -> crate::driver::StudioInfo {
         self.driver.studio()
     }
@@ -2854,7 +2858,7 @@ fn collect_audio(
     bundle: &Bundle,
     pass: AudioPass<'_>,
     cancel: &Cancel,
-) -> Result<(Vec<crate::AudioClip>, CompositionMeta), Error> {
+) -> Result<(Vec<crate::MixClip>, CompositionMeta), Error> {
     let check = cancel.clone();
     let mut stepper = Stepper::start(
         bundle,
@@ -2883,7 +2887,7 @@ fn collect_audio(
         }
         stepper.step(frame, false)?;
     }
-    Ok((stepper.audio_clips(), meta))
+    Ok((stepper.mix_clips(), meta))
 }
 
 pub(crate) fn audio_track(
@@ -3059,14 +3063,14 @@ fn check_crop(crop: Crop, size: FrameSize) -> Result<(), Error> {
 }
 
 fn audio_inputs(
-    clips: &[crate::AudioClip],
+    clips: &[crate::MixClip],
     assets: &AssetResolver,
     videos: &mut VideoFrames,
     range_start_s: f64,
     range_duration_s: f64,
 ) -> Result<Vec<AudioInput>, Error> {
     let mut inputs = Vec::with_capacity(clips.len());
-    for clip in clips {
+    for crate::MixClip { clip, mix } in clips {
         let source_start = clip.trim_start_s.max(0.0);
         let source_end = match (clip.trim_end_s, clip.end_s) {
             _ if clip.looped => clip.trim_end_s,
@@ -3107,7 +3111,13 @@ fn audio_inputs(
         input.pitch_semitones = clip.pitch_semitones;
         input.lowpass_hz = clip.lowpass_hz;
         input.highpass_hz = clip.highpass_hz;
-        input.envelope = envelope_from(&clip.envelope, cut);
+        let repeats = clip.looped && mix.loop_curve == nsh_media::LoopCurve::Repeat;
+        input.envelope = if repeats { clip.envelope.clone() } else { envelope_from(&clip.envelope, cut) };
+        input.preserve_pitch = mix.preserve_pitch;
+        input.loop_curve = mix.loop_curve;
+        input.stream_index = mix.stream_index;
+        input.voice = mix.voice;
+        input.duck = mix.duck;
         input.looped = clip.looped;
         if clip.looped {
             input.loop_length_s = clip.end_s.map(|end| end - range_start_s - start_s);
@@ -3250,6 +3260,53 @@ mod tests {
     }
 
     use super::*;
+
+    fn audio_inputs(
+        clips: &[crate::AudioClip],
+        assets: &AssetResolver,
+        videos: &mut VideoFrames,
+        range_start_s: f64,
+        range_duration_s: f64,
+    ) -> Result<Vec<AudioInput>, Error> {
+        let mixed: Vec<crate::MixClip> =
+            clips.iter().map(|clip| crate::MixClip { clip: clip.clone(), mix: crate::ClipMix::default() }).collect();
+        super::audio_inputs(&mixed, assets, videos, range_start_s, range_duration_s)
+    }
+
+    #[test]
+    fn the_mix_options_reach_the_audio_input_and_a_repeating_curve_is_not_shifted_by_a_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tone.wav"), b"RIFF").unwrap();
+        let clip = crate::AudioClip {
+            src: "tone.wav".into(),
+            start_s: 1.0,
+            end_s: Some(3.0),
+            trim_start_s: 0.0,
+            trim_end_s: Some(0.5),
+            volume: 1.0,
+            envelope: vec![(0.0, 0.0), (0.5, 1.0)],
+            looped: true,
+            from_video: false,
+            pan: 0.0,
+            playback_rate: 4.0,
+            pitch_semitones: 0.0,
+            lowpass_hz: None,
+            highpass_hz: None,
+        };
+        let mix = crate::ClipMix {
+            preserve_pitch: false,
+            loop_curve: nsh_media::LoopCurve::Repeat,
+            stream_index: 2,
+            voice: true,
+            duck: Some(nsh_media::Duck::default()),
+        };
+        let mixed = [crate::MixClip { clip, mix }];
+        let inputs = super::audio_inputs(&mixed, &assets_at(dir.path()), &mut videos(dir.path()), 1.5, 2.0).unwrap();
+        let input = &inputs[0];
+        assert!(!input.preserve_pitch && input.voice && input.stream_index == 2, "{input:?}");
+        assert_eq!((input.loop_curve, input.duck), (nsh_media::LoopCurve::Repeat, Some(nsh_media::Duck::default())));
+        assert_eq!(input.envelope, [(0.0, 0.0), (0.5, 1.0)], "a repeating curve keeps its pass time");
+    }
     use crate::bundle::verbatim_text;
 
     #[test]
@@ -3322,7 +3379,7 @@ mod tests {
         };
         let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("the pre-pass");
         assert_eq!(clips.len(), 1, "the row the scroll at frame 5 brings into view mounts its clip");
-        assert_eq!(clips[0].start_s, 0.0);
+        assert_eq!(clips[0].clip.start_s, 0.0);
     }
 
     #[test]

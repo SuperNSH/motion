@@ -2,17 +2,30 @@ import { untracked } from "nsh";
 
 import { checkRange, send, type FrameInfo } from "./host";
 
+export type DuckOptions = {
+  depthDb?: number;
+  attack?: number;
+  hold?: number;
+  release?: number;
+  mergeGap?: number;
+};
+
+export type LoopVolumeCurveBehavior = "repeat" | "extend";
+
 export type SoundProps = {
-  /** 0 to 4, or a function of the clip's frame returning that range; 1 unless set. */
   volume?: number | ((frame: number) => number);
   fadeIn?: number;
   fadeOut?: number;
   pan?: number;
-  /** 1 is normal speed. Sound takes 0.5 to 2 with its pitch kept (ffmpeg only); `<Video>` plays its picture at this rate too. */
   playbackRate?: number;
+  preservePitch?: boolean;
   pitch?: number;
   lowpass?: number;
   highpass?: number;
+  loopVolumeCurveBehavior?: LoopVolumeCurveBehavior;
+  audioStreamIndex?: number;
+  voice?: boolean;
+  duckUnderVoice?: boolean | DuckOptions;
 };
 
 export const RATE_TOLERANCE = 1e-9;
@@ -23,6 +36,11 @@ const ENVELOPE_POINTS = 64;
 const ENVELOPE_TOLERANCE = 0.002;
 const MAX_LOOP_CLIPS = 1000;
 const MAX_VOLUME = 4;
+const MIN_RATE = 0.01;
+const MAX_RATE = 100;
+const MAX_STREAM_INDEX = 64;
+const MAX_DUCK_SECONDS = 60;
+const DUCK_DEFAULTS: Required<DuckOptions> = { depthDb: -12, attack: 0.2, hold: 0.3, release: 0.8, mergeGap: 0.8 };
 
 export type Sound = {
   volume: number | ((frame: number) => number);
@@ -33,6 +51,11 @@ export type Sound = {
   pitch: number;
   lowpass: number | null;
   highpass: number | null;
+  preservePitch: boolean;
+  loopVolumeCurveBehavior: LoopVolumeCurveBehavior;
+  audioStreamIndex: number;
+  voice: boolean;
+  duck: Required<DuckOptions> | null;
 };
 
 type Gain = { volume: number; envelope: [number, number][] | null };
@@ -49,17 +72,51 @@ export function soundOf(component: string, props: SoundProps, sequenceRate: numb
     pitch: checkRange(component, "pitch", props.pitch ?? 0, -12, 12),
     lowpass: props.lowpass === undefined ? null : checkRange(component, "lowpass", props.lowpass, 1, 23999),
     highpass: props.highpass === undefined ? null : checkRange(component, "highpass", props.highpass, 1, 23999),
+    preservePitch: flag(component, "preservePitch", props.preservePitch, true),
+    loopVolumeCurveBehavior: loopCurve(component, props.loopVolumeCurveBehavior),
+    audioStreamIndex: streamIndex(component, props.audioStreamIndex),
+    voice: flag(component, "voice", props.voice, false),
+    duck: duckOf(component, props.duckUnderVoice),
+  };
+}
+
+function flag(component: string, prop: string, value: boolean | undefined, fallback: boolean): boolean {
+  if (value === undefined) return fallback;
+  if (typeof value !== "boolean") throw new Error(`${component}: ${prop} must be true or false, got ${JSON.stringify(value)}`);
+  return value;
+}
+
+function loopCurve(component: string, value: LoopVolumeCurveBehavior | undefined): LoopVolumeCurveBehavior {
+  if (value === undefined || value === "extend" || value === "repeat") return value ?? "extend";
+  throw new Error(`${component}: loopVolumeCurveBehavior must be "repeat" or "extend", got ${JSON.stringify(value)}`);
+}
+
+function streamIndex(component: string, value: number | undefined): number {
+  const index = checkRange(component, "audioStreamIndex", value ?? 0, 0, MAX_STREAM_INDEX);
+  if (!Number.isInteger(index)) throw new Error(`${component}: audioStreamIndex must be a whole number, got ${index}`);
+  return index;
+}
+
+function duckOf(component: string, value: boolean | DuckOptions | undefined): Required<DuckOptions> | null {
+  if (value === undefined || value === false) return null;
+  const given: DuckOptions = value === true ? {} : value;
+  return {
+    depthDb: checkRange(component, "duckUnderVoice.depthDb", given.depthDb ?? DUCK_DEFAULTS.depthDb, -60, 0),
+    attack: checkRange(component, "duckUnderVoice.attack", given.attack ?? DUCK_DEFAULTS.attack, 0, MAX_DUCK_SECONDS),
+    hold: checkRange(component, "duckUnderVoice.hold", given.hold ?? DUCK_DEFAULTS.hold, 0, MAX_DUCK_SECONDS),
+    release: checkRange(component, "duckUnderVoice.release", given.release ?? DUCK_DEFAULTS.release, 0, MAX_DUCK_SECONDS),
+    mergeGap: checkRange(component, "duckUnderVoice.mergeGap", given.mergeGap ?? DUCK_DEFAULTS.mergeGap, 0, MAX_DUCK_SECONDS),
   };
 }
 
 function soundRate(component: string, own: number, sequenceRate: number): number {
   const product = own * sequenceRate;
-  if (!Number.isFinite(product) || product < 0.5 - RATE_TOLERANCE || product > 2 + RATE_TOLERANCE) {
+  if (!Number.isFinite(product) || product < MIN_RATE - RATE_TOLERANCE || product > MAX_RATE + RATE_TOLERANCE) {
     throw new Error(
-      `${component}: its sound plays at playbackRate ${own} times the sequence rate ${sequenceRate} = ${product}, which must be from 0.5 to 2; set muted for a picture at another speed`,
+      `${component}: its sound plays at playbackRate ${own} times the sequence rate ${sequenceRate} = ${product}, which must be from ${MIN_RATE} to ${MAX_RATE}; set muted for a picture at another speed`,
     );
   }
-  return Math.min(2, Math.max(0.5, product));
+  return Math.min(MAX_RATE, Math.max(MIN_RATE, product));
 }
 
 function sampleGain(volume: (frame: number) => number, frames: number, firstFrame: number): number[] {
@@ -216,6 +273,11 @@ export function postClip(
     sound.pitch,
     sound.lowpass,
     sound.highpass,
+    sound.preservePitch,
+    sound.loopVolumeCurveBehavior,
+    sound.audioStreamIndex,
+    sound.voice,
+    JSON.stringify(sound.duck),
   ].join("|");
   if (postedAudio.has(key)) return;
   postedAudio.add(key);
@@ -234,5 +296,10 @@ export function postClip(
     pitch: sound.pitch,
     lowpass: sound.lowpass,
     highpass: sound.highpass,
+    preservePitch: sound.preservePitch,
+    loopVolumeCurveBehavior: sound.loopVolumeCurveBehavior,
+    audioStreamIndex: sound.audioStreamIndex,
+    voice: sound.voice,
+    duck: sound.duck,
   });
 }
