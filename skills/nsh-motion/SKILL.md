@@ -343,6 +343,8 @@ Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `Seq
 | `toChartTheme` | `(style) => CustomChartPalette` | A style as a chart `theme`. |
 | `toGeoTheme` | `(style) => GeoTheme` | A style as a map or diagram `theme`. |
 | `toCaptionTheme` | `(style) => CaptionTheme` | A style's caption look, sized at its `h2`. |
+| `contrastRatio` | `(a: string, b: string) => number` | The WCAG contrast of two `#rrggbb` colours, 1 to 21. |
+| `readableInk` | `(background: string, style) => string` | A text colour from the style that reads on `background` at 4.5:1, or black or white when none does. Use it for text on a status or accent colour. |
 
 ## If you know Remotion
 

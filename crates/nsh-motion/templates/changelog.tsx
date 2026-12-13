@@ -7,6 +7,8 @@ import {
   ProgressBar,
   Schema,
   useVideoConfig,
+  contrastRatio,
+  readableInk,
   stylePresets,
   ThemeProvider,
   type StyleId,
@@ -24,6 +26,7 @@ const PAPER = S.palette.ground;
 const INK = S.palette.ink;
 const MUTED = S.palette.inkMuted;
 const ACCENT = S.palette.accent;
+const KICKER_COLOR = contrastRatio(ACCENT, PAPER) >= 4.5 ? ACCENT : INK;
 const KIND_COLORS: Record<string, string> = { Added: S.palette.status.positive, Fixed: S.palette.status.negative, Improved: S.palette.status.info };
 const KICKER = "RELEASE NOTES";
 const CTA = "Full notes in CHANGELOG.md";
@@ -58,7 +61,7 @@ function Change(props: { change: string; index: number; column: boolean; size: n
     <Animate in="fade-up" inFrames={16} delay={ROW_START + props.index * ROW_FRAMES}>
       <View style={{ flexDirection: props.column ? "column" : "row", alignItems: props.column ? "flex-start" : "center", gap: props.column ? 12 : 32 }}>
         <View style={{ width: props.column ? 200 : 230, paddingTop: 10, paddingBottom: 10, borderRadius: 26, backgroundColor: color, alignItems: "center" }}>
-          <Text style={{ color: "#ffffff", fontSize: 28, fontWeight: 800, letterSpacing: 1 }}>{kind.toUpperCase()}</Text>
+          <Text style={{ color: readableInk(color, STYLE), fontSize: 28, fontWeight: 800, letterSpacing: 1 }}>{kind.toUpperCase()}</Text>
         </View>
         <View style={{ flexShrink: 1 }}>
           <Text style={{ color: INK, fontSize: props.size, fontWeight: 600 }}>{text}</Text>
@@ -81,7 +84,7 @@ function Video(props: Props) {
     <AbsoluteFill style={{ backgroundColor: PAPER, padding: pad, flexDirection: "column", justifyContent: "center", gap: 56 }}>
       <Animate in="fade-up" inFrames={18}>
         <View style={{ gap: 14 }}>
-          <Text style={{ color: ACCENT, fontSize: 28, fontWeight: 800, letterSpacing: 6 }}>{KICKER}</Text>
+          <Text style={{ color: KICKER_COLOR, fontSize: 28, fontWeight: 800, letterSpacing: 6 }}>{KICKER}</Text>
           <View style={{ flexDirection: portrait ? "column" : "row", alignItems: portrait ? "flex-start" : "flex-end", gap: portrait ? 4 : 28 }}>
             <Text style={{ color: INK, fontSize: versionSize, fontWeight: 800, letterSpacing: -4 }}>{`v${props.version}`}</Text>
             <Text style={{ color: MUTED, fontSize: portrait ? 40 : 34, fontWeight: 600, paddingBottom: portrait ? 0 : 30 }}>{props.date}</Text>

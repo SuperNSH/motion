@@ -121,6 +121,8 @@ export {
   styleSchema,
   toBlockTheme,
   toCaptionTheme,
+  contrastRatio,
+  readableInk,
   toChartTheme,
   toGeoTheme,
   useTheme,

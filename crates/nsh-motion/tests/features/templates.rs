@@ -4,8 +4,9 @@ use std::{
     process::Command,
 };
 
-use nsh_motion::init::{Aspect, Template, scaffold_with};
+use nsh_motion::init::{Aspect, Style, Template, scaffold_styled, scaffold_with};
 use nsh_motion::render::StillSummary;
+use nsh_motion::review::{self, Source};
 use nsh_motion::{StillJob, render_still};
 
 const SHAPES: [(Aspect, &str); 3] = [(Aspect::Landscape, "16x9"), (Aspect::Portrait, "9x16"), (Aspect::Square, "1x1")];
@@ -168,4 +169,25 @@ fn init_template_podcast_scaffolds_a_16_9_video_of_480_frames() {
     let video = std::fs::read_to_string(dir.path().join("video.tsx")).expect("the scaffolded video");
     assert!(video.contains("const WIDTH = 1920;\nconst HEIGHT = 1080;"), "{video}");
     assert!(video.contains("const DURATION = 480;"), "{video}");
+}
+
+#[test]
+fn the_changelog_kind_labels_read_in_every_style() {
+    let mut low = Vec::new();
+    for style in Style::ALL {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        scaffold_styled(dir.path(), false, Template::Changelog, Aspect::Landscape, Some(style)).expect("scaffolds");
+        let report = review::check(&Source::new(dir.path().join("video.tsx"))).expect("checks");
+        low.extend(
+            report
+                .findings
+                .iter()
+                .filter(|finding| finding.code == "MOTION_W006")
+                .filter(|finding| finding.frames.is_none_or(|frames| frames.end - frames.start >= 2))
+                .map(|finding| {
+                    format!("{}: {:?} {:?} {}", style.name(), finding.frames, finding.node, finding.message)
+                }),
+        );
+    }
+    assert!(low.is_empty(), "{low:#?}");
 }

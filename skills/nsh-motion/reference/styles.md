@@ -54,6 +54,8 @@ mount(() => (
 | `toChartTheme` | `(style) => CustomChartPalette` | Ink, grid, axis, the eight `series` colours, the status colours and the body family. `mode` is `light` when the ground is light. |
 | `toGeoTheme` | `(style) => GeoTheme` | Land, ocean, borders, accents and a five-step ramp from `surfaceAlt` to `accent`. |
 | `toCaptionTheme` | `(style) => CaptionTheme` | The style's `caption` block with `fontSize` set to its `h2` size. |
+| `contrastRatio` | `(a: string, b: string) => number` | The WCAG 2 contrast ratio of two `#rrggbb` colours, from 1 to 21. Throws on any other colour form. |
+| `readableInk` | `(background: string, style) => string` | The palette's `ink`, `ground`, `surface` or `accentInk` with the most contrast on `background`, or black or white when none reaches 4.5:1. |
 
 Types: `StyleId`, `StylePreset` (alias `MotionTheme`), `StylePalette`, `StyleStatus`, `StyleTypography`, `StyleScale`,
 `StyleSurface`, `StyleMotion`, `StyleCut`, `CubicBezier`, `StyleBackground`, `StyleBackgroundKind`, `StyleCaption`,

@@ -877,6 +877,26 @@ function luminance(hex: string): number {
   return (0.2126 * red + 0.7152 * green + 0.0722 * blue) / 255;
 }
 
+export function contrastRatio(a: string, b: string): number {
+  const [light, dark] = [relativeLuminance(hexOf("contrastRatio", "a", a)), relativeLuminance(hexOf("contrastRatio", "b", b))].sort((x, y) => y - x);
+  return (light + 0.05) / (dark + 0.05);
+}
+
+export function readableInk(background: string, style: StyleId | StylePreset): string {
+  const { ink, ground, surface, accentInk } = resolveStyle(style).palette;
+  const best = (colors: string[]) => colors.reduce((a, b) => (contrastRatio(b, background) > contrastRatio(a, background) ? b : a));
+  const own = best([ink, ground, surface, accentInk]);
+  return contrastRatio(own, background) >= 4.5 ? own : best(["#000000", "#ffffff"]);
+}
+
+function relativeLuminance(hex: string): number {
+  const [red, green, blue] = channels(hex).map((value) => {
+    const channel = value / 255;
+    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
 function mixHex(from: string, to: string, t: number): string {
   const a = channels(from);
   const b = channels(to);

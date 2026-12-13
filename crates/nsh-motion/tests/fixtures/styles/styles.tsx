@@ -4,7 +4,9 @@ import {
   BarChart,
   Captions,
   Composition,
+  contrastRatio,
   FlowChart,
+  readableInk,
   resolveStyle,
   STYLE_IDS,
   stylePresets,
@@ -80,6 +82,18 @@ for (const id of STYLE_IDS) {
   check(id + " spoken caption text reads on the card", contrast(caption.spokenColor, caption.cardBg) >= 4.5);
   check(id + " accent ink reads on the accent", contrast(palette.accentInk, palette.accent) >= 4.5);
 }
+check("contrast of black on white is 21", Math.abs(contrastRatio("#000000", "#ffffff") - 21) < 1e-9);
+check("contrast is symmetric", contrastRatio("#ff5fa2", "#2d1b4e") === contrastRatio("#2d1b4e", "#ff5fa2"));
+throwsWith("contrast takes hex colors", "must be a #rrggbb color", () => contrastRatio("red", "#ffffff"));
+for (const id of STYLE_IDS) {
+  const { palette } = stylePresets[id];
+  for (const color of [palette.accent, ...Object.values(palette.status)]) {
+    check(id + " readable ink on " + color + " is 4.5:1", contrastRatio(readableInk(color, id), color) >= 4.5);
+  }
+}
+check("readable ink on a light box is the dark one", readableInk("#c8ff2e", "kinetic-broadcast") === stylePresets["kinetic-broadcast"].palette.ground);
+check("readable ink on a dark box is the light one", readableInk("#111111", "swiss-precision") === stylePresets["swiss-precision"].palette.ground);
+check("readable ink on a pale box is the ink", readableInk("#f2f2f2", "swiss-precision") === stylePresets["swiss-precision"].palette.ink);
 throwsWith("an inherited name is not a style", "is not a style; use one of", () => resolveStyle("toString" as never));
 for (const key of ["palette", "typography", "surface", "motion", "background", "caption"] as const) {
   throwsWith("a null " + key + " is named", `resolveStyle: the preset "swiss-precision" has no ${key}`, () =>
