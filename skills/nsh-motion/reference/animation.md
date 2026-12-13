@@ -18,6 +18,7 @@ The demo reel `examples/features/animation.tsx` shows every export on screen (19
 | `blendColors` | `(from, to, t, space?) => string` | Two colours at `t`, clamped to 0 to 1. |
 | `noise2D` | `(x, y, seed?) => number` | Seeded gradient noise, roughly -1 to 1, exactly 0 at whole points. Seeds are integers from 0 to 4294967295. |
 | `noise3D` | `(x, y, z, seed?) => number` | The same in three dimensions. |
+| `noise4D` | `(seed, x, y, z, w) => number` | The same in four dimensions, clamped to -1..1; `seed` is an integer or a string. Loop a 3D field by moving `w` along a circle. |
 | `fbm` | `(x, y, { octaves?, lacunarity?, gain?, seed? }?) => number` | Octaves of `noise2D`, normalised to the same range. Each octave above the first has its own seed derived from `seed`, so neighbouring seeds do not share layers. Defaults: 4 octaves, lacunarity 2, gain 0.5. |
 | `wiggle` | `(frame, { freq?, amp?, seed? }?) => number` | Seeded one-dimensional gradient noise from `-amp` to `amp`, sampled at `frame * freq` plus an irrational offset, so whole frames do not land on the noise lattice (`freq` 0.05 and `amp` 1 unless set). It is smooth and has no flat stretches. |
 | `createRandom` | `(seed: string \| number) => Random` | `next()` in 0 to 1, `int(min, max)` inclusive, `pick(items)`, `shuffle(items)` (a copy), `gaussian(mean?, deviation?)`. The same seed gives the same sequence. |

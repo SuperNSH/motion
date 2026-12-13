@@ -15,6 +15,7 @@ mod lottie;
 mod morph;
 mod output;
 mod paint;
+mod parity;
 mod planes;
 mod remote;
 mod shapes;

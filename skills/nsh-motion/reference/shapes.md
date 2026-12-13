@@ -20,6 +20,12 @@ Path geometry (`path.ts`). A path is `PathData`: subpaths with a start point, cu
 | `transformPath` | `(path: PathInput, matrix: AffineMatrix) => PathData` | Applies `[a, b, c, d, e, f]`, in canvas `transform` order. |
 | `catmullRom` | `(points: readonly PathPoint[], options?: CatmullRomOptions) => PathData` | A smooth curve through points. `tension` from 0 (straight) to 1, default 0.5. Repeated consecutive points are dropped. |
 | `morphPath` | `(from: PathInput, to: PathInput) => (progress: number) => PathData` | Progress 0 returns `from`, 1 returns `to`, both as the same objects. Contours pair by area. Contours with the same number of curves and the same closedness blend their curves, a closed one taking its best start and direction. Other pairs blend 64 arc-length samples as straight segments. Progress is clamped to 0..1. |
+| `cutPath` | `(path: PathInput, length: number) => PathData` | The path from its start to `length`, clamped to the path. |
+| `evolvePath` | `(progress: number, path: PathInput) => PathData` | The first `progress` (0..1) of the path's length: draws it on as progress grows. |
+| `getSubpaths` | `(path: PathInput) => PathData[]` | Each `M` subpath as its own path. |
+| `centerPath` | `(path: PathInput, width: number, height: number) => PathData` | The path moved so its bounds are centred in a `width` by `height` box. |
+| `warpPath` | `(path: PathInput, warp: (point) => point, { step? }?) => PathData` | Splits each curve into pieces about `step` long (default 4, at most 256 per curve) and moves every point through `warp`. |
+| `interpolatePaths` | `(input: number, inputRange: number[], paths: PathInput[]) => PathData` | Morphs through `paths` with `morphPath` between neighbours, clamped at both ends. |
 | `svgPaths` | `(source: string) => SvgPaths` | The viewBox and each shape of an SVG string, with transforms, fill, stroke, stroke width, line cap and line join. Throws for anything unsupported. |
 | `scanSvg` | `(source: string) => SvgScan` | The same, returning `{ paths }` or `{ unsupported }` instead of throwing. `Svg` uses it to choose its fallback. |
 

@@ -1,23 +1,21 @@
-// Deterministic math for motion: interpolation, easing, springs and seeded
-// randomness. Nothing here reads time or a global, so a frame is a pure
-// function of its inputs.
 
 import { Ease, type EasingFunction } from "./easing";
 
-/** How a value outside `inputRange` is treated. */
-export type Extrapolate = "clamp" | "extend" | "identity";
+export type Extrapolate = "clamp" | "extend" | "identity" | "wrap";
+
+export type EasingFn = (progress: number) => number;
 
 export type InterpolateOptions = {
-  easing?: (progress: number) => number;
+  easing?: EasingFn | readonly EasingFn[];
   extrapolateLeft?: Extrapolate;
   extrapolateRight?: Extrapolate;
+  posterize?: number;
 };
 
 export type SpringConfig = {
   mass?: number;
   stiffness?: number;
   damping?: number;
-  /** Stop at `to` instead of passing it and settling back. */
   overshootClamping?: boolean;
 };
 
@@ -27,38 +25,71 @@ export type SpringOptions = {
   config?: SpringConfig;
   from?: number;
   to?: number;
-  /** Stretch the spring so it settles at this frame. */
   durationInFrames?: number;
-  /** Frames to wait before the spring starts moving; it rests at `from` until then. */
   delay?: number;
-  /** Initial speed in `to - from` per second; with `durationInFrames` it is taken in the stretched time. */
   velocity?: number;
+  reverse?: boolean;
+  durationRestThreshold?: number;
 };
 
 function fail(message: string): never {
   throw new Error(message);
 }
 
-function segment(
-  input: number,
-  inputRange: number[],
-  outputRange: number[],
-  where: "left" | "right",
-  easing: ((progress: number) => number) | undefined,
-): number {
-  const last = inputRange.length - 2;
-  const i = where === "left" ? 0 : last;
+function segment(input: number, inputRange: number[], outputRange: number[], i: number, easing: EasingFn[]): number {
   const a = inputRange[i];
   const b = inputRange[i + 1];
   const progress = (input - a) / (b - a);
-  const eased = easing ? easing(progress) : progress;
-  return outputRange[i] + (outputRange[i + 1] - outputRange[i]) * eased;
+  const ease = easing[i];
+  return outputRange[i] + (outputRange[i + 1] - outputRange[i]) * (ease === undefined ? progress : ease(progress));
 }
 
-/**
- * Maps `input` from `inputRange` onto `outputRange`, linearly between
- * the range's values and with `easing` applied to each segment's progress.
- */
+function easingsOf(easing: InterpolateOptions["easing"], segments: number): EasingFn[] {
+  if (easing === undefined) return [];
+  if (typeof easing === "function") return Array.from({ length: segments }, () => easing);
+  if (easing.length !== segments) {
+    fail(`interpolate: easing needs one function per segment, ${segments}, not ${easing.length}`);
+  }
+  return [...easing];
+}
+
+function wrapped(input: number, first: number, last: number): number {
+  const span = last - first;
+  return first + ((((input - first) % span) + span) % span);
+}
+
+function posterized(value: number, outputRange: number[], steps: number | undefined): number {
+  if (steps === undefined) return value;
+  const from = outputRange[0];
+  const to = outputRange[outputRange.length - 1];
+  if (from === to) return value;
+  const level = Math.floor(((value - from) / (to - from)) * steps + 1e-9);
+  return from + ((to - from) * level) / steps;
+}
+
+function evaluate(input: number, inputRange: number[], outputRange: number[], options: InterpolateOptions): number {
+  const { extrapolateLeft = "extend", extrapolateRight = "extend" } = options;
+  const easing = easingsOf(options.easing, inputRange.length - 1);
+  const first = inputRange[0];
+  const last = inputRange[inputRange.length - 1];
+  let at = input;
+  if (at < first) {
+    if (extrapolateLeft === "identity") return at;
+    if (extrapolateLeft === "clamp") return outputRange[0];
+    if (extrapolateLeft === "wrap") at = wrapped(at, first, last);
+    else return segment(at, inputRange, outputRange, 0, easing);
+  }
+  if (at > last) {
+    if (extrapolateRight === "identity") return at;
+    if (extrapolateRight === "clamp") return outputRange[outputRange.length - 1];
+    if (extrapolateRight === "wrap") at = wrapped(at, first, last);
+    else return segment(at, inputRange, outputRange, inputRange.length - 2, easing);
+  }
+  let i = 0;
+  while (i < inputRange.length - 2 && at >= inputRange[i + 1]) i++;
+  return segment(at, inputRange, outputRange, i, easing);
+}
+
 export function interpolate(
   input: number,
   inputRange: number[],
@@ -75,30 +106,14 @@ export function interpolate(
   for (let i = 1; i < inputRange.length; i++) {
     if (!(inputRange[i] > inputRange[i - 1])) fail("interpolate: inputRange must be strictly increasing");
   }
-  const { easing, extrapolateLeft = "extend", extrapolateRight = "extend" } = options;
-  const first = inputRange[0];
-  const last = inputRange[inputRange.length - 1];
-  if (input < first) {
-    if (extrapolateLeft === "identity") return input;
-    if (extrapolateLeft === "clamp") return outputRange[0];
-    return segment(input, inputRange, outputRange, "left", easing);
+  const steps = options.posterize;
+  if (steps !== undefined && !(Number.isInteger(steps) && steps >= 1)) {
+    fail(`interpolate: posterize must be a whole number of steps from 1, not ${steps}`);
   }
-  if (input > last) {
-    if (extrapolateRight === "identity") return input;
-    if (extrapolateRight === "clamp") return outputRange[outputRange.length - 1];
-    return segment(input, inputRange, outputRange, "right", easing);
-  }
-  let i = 0;
-  while (i < inputRange.length - 2 && input >= inputRange[i + 1]) i++;
-  const a = inputRange[i];
-  const b = inputRange[i + 1];
-  const progress = (input - a) / (b - a);
-  return outputRange[i] + (outputRange[i + 1] - outputRange[i]) * (easing ? easing(progress) : progress);
+  return posterized(evaluate(input, inputRange, outputRange, options), outputRange, steps);
 }
 
 function bezier(x1: number, y1: number, x2: number, y2: number): EasingFunction {
-  // The solver inverts x(t), which is only monotone while both x control
-  // points are in 0..1.
   if (!Number.isFinite(x1) || !Number.isFinite(x2) || x1 < 0 || x1 > 1 || x2 < 0 || x2 > 1) {
     fail("Easing.bezier: x1 and x2 must be finite and between 0 and 1");
   }
@@ -135,7 +150,6 @@ function bezier(x1: number, y1: number, x2: number, y2: number): EasingFunction 
   return (t) => (t <= 0 ? 0 : t >= 1 ? 1 : sampleY(solve(t)));
 }
 
-/** CSS-like easings, each taking a progress in `0..=1`. */
 export const Easing = {
   linear: ((t) => t) as EasingFunction,
   quad: ((t) => t * t) as EasingFunction,
@@ -156,7 +170,6 @@ export const Easing = {
   },
 };
 
-/** The spring's progress at `seconds`: 0 at the start, 1 at rest, with `velocity` as the initial speed. */
 function springValue(zeta: number, omega: number, seconds: number, velocity: number): number {
   if (zeta < 1) {
     const damped = omega * Math.sqrt(1 - zeta * zeta);
@@ -169,7 +182,6 @@ function springValue(zeta: number, omega: number, seconds: number, velocity: num
   if (zeta === 1) {
     return 1 - Math.exp(-omega * seconds) * (1 + (omega - velocity) * seconds);
   }
-  // Two negative real roots with r1 * r2 = omega^2. r1 comes from r2: subtracting in r1 cancels for large zeta.
   const root = omega * Math.sqrt(zeta * zeta - 1);
   const r2 = -zeta * omega - root;
   const r1 = (omega * omega) / r2;
@@ -181,7 +193,6 @@ const SETTLE_LIMIT_SECONDS = 60;
 const SETTLE_STEP = 1 / 240;
 const settleCache = new Map<string, number>();
 
-/** The time after which the spring stays within `threshold` of its target (sampled every 1/240 s). */
 function springSettleSeconds(omega: number, zeta: number, threshold: number, velocity: number): number {
   const key = [omega, zeta, threshold, velocity].join(":");
   const hit = settleCache.get(key);
@@ -189,14 +200,12 @@ function springSettleSeconds(omega: number, zeta: number, threshold: number, vel
   const step = SETTLE_STEP;
   let settle = 0;
   for (let t = 0; t < SETTLE_LIMIT_SECONDS; t += step) {
-    // NaN counts as unsettled: a NaN comparison is false, so it must not read as "within".
     if (!(Math.abs(1 - springValue(zeta, omega, t, velocity)) <= threshold)) settle = t + step;
   }
   settleCache.set(key, settle);
   return settle;
 }
 
-/** The natural frequency and damping ratio of a spring config, checked. */
 function springRate(config: SpringConfig): { omega: number; zeta: number } {
   const mass = config.mass ?? 1;
   const stiffness = config.stiffness ?? 100;
@@ -207,10 +216,6 @@ function springRate(config: SpringConfig): { omega: number; zeta: number } {
   return { omega: Math.sqrt(stiffness / mass), zeta: damping / (2 * Math.sqrt(stiffness * mass)) };
 }
 
-/**
- * A closed-form damped spring: the frame's value between `from` and `to`.
- * It is a pure function of the frame, so every worker computes the same value.
- */
 export function spring(options: SpringOptions): number {
   if (!Number.isFinite(options.frame)) fail("spring: frame must be a finite number");
   if (!Number.isFinite(options.fps) || options.fps <= 0) fail("spring: fps must be finite and positive");
@@ -225,20 +230,20 @@ export function spring(options: SpringOptions): number {
   if (!Number.isFinite(delay)) fail(`spring: delay must be a finite number, got ${delay}`);
   const velocity = options.velocity ?? 0;
   if (!Number.isFinite(velocity)) fail(`spring: velocity must be a finite number, got ${velocity}`);
+  const rest = options.durationRestThreshold ?? SETTLE_THRESHOLD;
+  if (!(Number.isFinite(rest) && rest > 0 && rest < 1)) {
+    fail(`spring: durationRestThreshold must be between 0 and 1, got ${rest}`);
+  }
   const config = options.config ?? {};
   const { omega, zeta } = springRate(config);
-  const local = options.frame - delay;
+  const settle = (): number => springSettleSeconds(omega, zeta, rest, velocity);
+  const forward = options.frame - delay;
+  const local = options.reverse ? (duration ?? Math.ceil(settle() * options.fps)) - forward : forward;
   const elapsed = Math.max(0, local);
   let seconds = elapsed / options.fps;
-  if (duration !== undefined) {
-    seconds = (elapsed / duration) * springSettleSeconds(omega, zeta, SETTLE_THRESHOLD, velocity);
-  }
-  // The stretched spring is over at the end: the target exactly, not within
-  // the settle tolerance.
+  if (duration !== undefined) seconds = (elapsed / duration) * settle();
   let value = duration !== undefined && local >= duration ? 1 : springValue(zeta, omega, seconds, velocity);
   if (config.overshootClamping) value = to >= from ? Math.min(value, 1) : Math.max(value, 1);
-  // A finite but huge configuration overflows the closed form: the envelope
-  // has decayed long before it, so the spring is at rest.
   if (!Number.isFinite(value)) value = 1;
   return from + (to - from) * value;
 }
@@ -254,16 +259,10 @@ export const springPresets: Readonly<Record<"gentle" | "snappy" | "bouncy" | "st
 export type MeasureSpringOptions = {
   fps: number;
   config?: SpringConfig;
-  /** How close to the target counts as settled; 0.001 unless set. */
   threshold?: number;
-  /** Initial speed in `to - from` per second, as in `spring()`; 0 unless set. */
   velocity?: number;
 };
 
-/**
- * The frame from which `spring()` (with the same config) stays within `threshold` of its target.
- * Throws for a spring that does not settle within 60 s, such as one with no damping.
- */
 export function measureSpring(options: MeasureSpringOptions): number {
   if (!Number.isFinite(options.fps) || options.fps <= 0) fail("measureSpring: fps must be finite and positive");
   const threshold = options.threshold ?? SETTLE_THRESHOLD;
@@ -278,12 +277,10 @@ export function measureSpring(options: MeasureSpringOptions): number {
   return Math.ceil(seconds * options.fps);
 }
 
-/** The start frame of a staggered item: `index * step`. */
 export function stagger(index: number, step = 1): number {
   return index * step;
 }
 
-/** FNV-1a over a string, or a bit mix of a number, as a 32-bit seed. */
 export function hashSeed(seed: string | number): number {
   if (typeof seed === "number") {
     let h = seed >>> 0;
@@ -310,12 +307,10 @@ export function mulberry32(seed: number): () => number {
   };
 }
 
-/** A deterministic value in `0..1` for `seed`. */
 export function random(seed: string | number): number {
   return mulberry32(hashSeed(seed))();
 }
 
-/** Smooth 1-D value noise in `-1..1`; a pure function of `x` and `seed`. */
 export function noise(x: number, seed: number = 0): number {
   const floor = Math.floor(x);
   const fract = x - floor;
@@ -324,7 +319,6 @@ export function noise(x: number, seed: number = 0): number {
   return at(floor) + (at(floor + 1) - at(floor)) * smooth;
 }
 
-/** The global `Math.random` this file's `random` shares the algorithm with. */
 export function seedMathRandom(seed: number): void {
   let state = seed === 0 ? 1 : seed >>> 0;
   const next = () => {

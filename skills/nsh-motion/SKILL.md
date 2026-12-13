@@ -305,14 +305,14 @@ Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `Seq
 | `useMediaInfo` | `(src: string) => () => MediaInfo \| null` | A file's length and streams. |
 | `Img` | `<Img src style? />` | An image. `src` is an imported file. |
 | `Easing` | `linear, quad, cubic, sin, exp, circle, bezier(x1, y1, x2, y2), in(e), out(e), inOut(e)` | Curves: functions from progress 0 to 1. `Ease` adds `quart, quint, expo, bounce, back, elastic, steps`. |
-| `interpolate` | `(input, inputRange, outputRange, options?) => number` | Maps a value across ranges. Options: `easing`, `extrapolateLeft`, `extrapolateRight` (`extend`, `clamp`, `identity`). |
+| `interpolate` | `(input, inputRange, outputRange, options?) => number` | Maps a value across ranges. Options: `easing` (one function or one per segment), `extrapolateLeft`, `extrapolateRight` (`extend`, `clamp`, `identity`, `wrap`), `posterize` (steps). |
 | `interpolateColors` | `(input, inputRange, colors: string[], options?) => string` | Blends CSS colors; returns `rgba(...)`. `options.space`: `rgb` (default), `oklab`, `oklch` or `hsl`. |
 | `measureSpring` | `({ fps, config?, threshold?, velocity? }) => number` | The frame at which a spring settles. |
 | `noise` | `(x: number, seed?: number) => number` | Smooth noise from -1 to 1. |
 | Motion helpers | `<Animate>`, `<Stagger>`, `<Idle>`, `keyframes`, `interpolateStyle`, `blendColors`, `noise2D`, `noise3D`, `fbm`, `wiggle`, `createRandom`, `useBaked`, `animatePresets`, `Ease` | see `reference/animation.md`. Motion presets, keyframes, colour spaces, seeded noise and baked curves. |
 | `springPresets` | `{ gentle, snappy, bouncy, stiff, wobbly }` | Spring configs for the `config` of `spring` and `measureSpring`. |
 | `random` | `(seed: string \| number) => number` | A repeatable value from 0 to 1 for a seed. |
-| `spring` | `({ frame, fps, config?, from?, to?, durationInFrames?, delay?, velocity? }) => number` | Damped spring from 0 to 1, optionally delayed or started with a velocity. `config`: `mass` 1, `stiffness` 100, `damping` 10, `overshootClamping`. |
+| `spring` | `({ frame, fps, config?, from?, to?, durationInFrames?, delay?, velocity?, reverse?, durationRestThreshold? }) => number` | Damped spring from 0 to 1, optionally delayed, reversed or started with a velocity. `config`: `mass` 1, `stiffness` 100, `damping` 10, `overshootClamping`. |
 | `stagger` | `(index: number, step?: number) => number` | `index * step`; `step` defaults to 1. |
 | Morph | `<MagicMove>`, `<TextMorph>`, `<CrossMorph>`, `<Flip>`, `<CountFlip>`, `<Ticker>`, `<Marker>`, `<ZoomTo>`, `<FocusBox>`, `<Scrolly>`, `<Parallax>`, `<LogoGrid>`, `<DeviceShowcase>` | Shared-element and text morphs, card flips, split-flap counters, camera pushes, focus boxes, scrolls and hand-drawn marks. Props, defaults and limits: see `reference/morph.md`. |
 | Text and shapes | `<AnimatedText>`, `<FitText>`, `<RollingText>`, `<TextPath>`, `<Code>`, `<Terminal>`, `<Rect>`, `<Path>` | see `reference/text.md`, `reference/code.md` and `reference/shapes.md`. |

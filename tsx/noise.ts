@@ -44,6 +44,14 @@ const GRADIENTS_3D: [number, number, number][] = [
 
 const GRADIENTS_1D = [2, -2];
 
+const GRADIENTS_4D: readonly (readonly number[])[] = Array.from({ length: 32 }, (_, index) => {
+  const zero = index >> 3;
+  const signs = [1, 2, 4].map((bit) => (index & bit ? -1 : 1));
+  const gradient = [...signs];
+  gradient.splice(zero, 0, 0);
+  return gradient;
+});
+
 const OFF_LATTICE_PHASE = (Math.sqrt(5) - 1) / 2;
 
 const permutations = new Map<number, number[]>();
@@ -147,6 +155,31 @@ export function noise3D(x: number, y: number, z: number, seed: number = 0): numb
     lerp(u, gradient(perm[ab + 1], xf, yf - 1, zf - 1), gradient(perm[bb + 1], xf - 1, yf - 1, zf - 1)),
   );
   return lerp(w, plane0, plane1);
+}
+
+function seedOf(name: string, seed: string | number): number {
+  return typeof seed === "string" ? hashSeed(seed) : requireSeed(name, seed);
+}
+
+export function noise4D(seed: string | number, x: number, y: number, z: number, w: number): number {
+  const point = [x, y, z, w];
+  if (!point.every(Number.isFinite)) throw new Error(`noise4D: x, y, z and w must be finite, got ${point.join(", ")}`);
+  const perm = permutationOf(seedOf("noise4D", seed));
+  const cells = point.map(Math.floor);
+  const offsets = point.map((value, axis) => value - cells[axis]);
+  const lattice = cells.map((cell) => cell & 255);
+  let corners: number[] = [];
+  for (let corner = 0; corner < 16; corner++) {
+    const bits = [0, 1, 2, 3].map((axis) => (corner >> axis) & 1);
+    const hash = bits.reduce((at, bit, axis) => perm[at + lattice[axis] + bit], 0);
+    const gradient = GRADIENTS_4D[hash & 31];
+    corners.push(gradient.reduce((sum, component, axis) => sum + component * (offsets[axis] - bits[axis]), 0));
+  }
+  for (let axis = 0; axis < 4; axis++) {
+    const t = fade(offsets[axis]);
+    corners = Array.from({ length: corners.length / 2 }, (_, index) => lerp(t, corners[2 * index], corners[2 * index + 1]));
+  }
+  return Math.max(-1, Math.min(1, corners[0]));
 }
 
 function octaveSeed(seed: number, octave: number): number {

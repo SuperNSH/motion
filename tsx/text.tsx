@@ -441,6 +441,42 @@ export function useMeasureText(options: MeasureOptions): () => TextMeasure {
   );
 }
 
+export type TextOverflow = "clip" | "ellipsis" | (string & {});
+
+export type TextFitResult = { text: string; width: number; truncated: boolean };
+
+export type TextFitOptions = TextFont & { text: string; maxWidth: number; overflow?: TextOverflow };
+
+function suffixOf(overflow: TextOverflow): string {
+  if (overflow === "clip") return "";
+  if (overflow === "ellipsis") return "…";
+  return overflow;
+}
+
+export function useTextFit(options: TextFitOptions): () => TextFitResult {
+  const component = "textFit";
+  const text = content(component, options.text, "text");
+  const font = resolveFont(component, options);
+  const width = positive(component, "maxWidth", options.maxWidth);
+  const overflow = options.overflow ?? "ellipsis";
+  if (typeof overflow !== "string") fail(component, `overflow must be "clip", "ellipsis" or a string, not ${String(overflow)}`);
+  const estimate = estimateWidth(font, text);
+  return useKit<TextFitResult>(
+    "text-fit",
+    { ...kitArgs(font, text, {}), width, suffix: suffixOf(overflow) },
+    { text, width: estimate, truncated: estimate > width },
+  );
+}
+
+export function textFit(text: string, maxWidth: number, style: TextFont = {}, overflow?: TextOverflow): () => TextFitResult {
+  return useTextFit({ ...style, text, maxWidth, overflow });
+}
+
+export function breakLines(text: string, maxWidth: number, style: TextFont = {}): () => string[] {
+  const measured = useMeasureText({ ...style, text, maxWidth });
+  return () => measured().lines.map((line) => line.text);
+}
+
 type FitAnswer = { fontSize: number };
 
 export function FitText(props: FitTextProps): JSX.Element {

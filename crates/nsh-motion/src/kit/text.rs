@@ -14,6 +14,7 @@ pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, S
         "measure-text" => Some(measure(args, kit)),
         "text-units" => Some(units(args, kit)),
         "fit-text" => Some(fit(args, kit)),
+        "text-fit" => Some(text_fit(args, kit)),
         _ => None,
     }
 }
@@ -243,6 +244,45 @@ fn fits_at(shaper: &mut TextShaper<'_>, shape: &TextShape, size: f32, width: f32
     shaped.lines.len() <= lines.max(1) as usize && shaped.lines.iter().all(|line| line.width <= width)
 }
 
+fn text_fit(args: &Value, kit: &Kit) -> Result<Value, String> {
+    const CALL: &str = "text-fit";
+    let fonts = registry(kit, CALL)?;
+    let width = positive(args, CALL, "width")? as f32;
+    let suffix = args["suffix"].as_str().ok_or_else(|| format!("{CALL}: suffix must be a string"))?;
+    let shape = shape_of(args, CALL, font_size(args, CALL)?)?;
+    let (text, fitted, truncated) = fit_line(&mut TextShaper::new(fonts), &shape, width, suffix);
+    Ok(json!({ "text": text, "width": fitted, "truncated": truncated }))
+}
+
+fn line_width(shaper: &mut TextShaper<'_>, shape: &TextShape, text: &str) -> f32 {
+    let trial = TextShape { text: text.to_owned(), max_width: None, max_lines: 0, ..shape.clone() };
+    shaper.shape(&trial, &[]).lines.iter().map(|line| line.width).fold(0.0, f32::max)
+}
+
+fn fit_line(shaper: &mut TextShaper<'_>, shape: &TextShape, width: f32, suffix: &str) -> (String, f32, bool) {
+    let full = line_width(shaper, shape, &shape.text);
+    if full <= width {
+        return (shape.text.clone(), full, false);
+    }
+    let clusters = grapheme_ranges(&shape.text);
+    let cut = |count: usize| {
+        let end = if count == 0 { 0 } else { clusters[count - 1].end };
+        format!("{}{suffix}", shape.text[..end].trim_end())
+    };
+    let (mut low, mut high) = (0, clusters.len());
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if line_width(shaper, shape, &cut(middle)) <= width {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let text = cut(low);
+    let fitted = line_width(shaper, shape, &text);
+    if fitted <= width { (text, fitted, true) } else { (String::new(), 0.0, true) }
+}
+
 fn to_utf16(text: &str, ranges: &[Range<usize>]) -> Vec<(u32, u32)> {
     let mut units = 0u32;
     let mut at = 0usize;
@@ -427,6 +467,22 @@ mod tests {
             max_width: None,
             max_lines: 0,
         }
+    }
+
+    #[test]
+    fn a_line_too_wide_is_cut_at_a_cluster_and_ends_with_its_suffix() {
+        let registry = FontRegistry::new(false);
+        let mut shaper = TextShaper::new(&registry);
+        let shape = plain("Hello wonderful world");
+        let (text, width, truncated) = fit_line(&mut shaper, &shape, 120.0, "…");
+        assert!(truncated && text.ends_with('…') && width <= 120.0 && width > 60.0, "{text:?} {width}");
+        assert!("Hello wonderful world".starts_with(text.trim_end_matches('…')), "{text:?}");
+        let (clipped, clipped_width, _) = fit_line(&mut shaper, &shape, 120.0, "");
+        assert!(clipped.len() > text.len() - '…'.len_utf8() && clipped_width <= 120.0, "{clipped:?}");
+        let (custom, _, _) = fit_line(&mut shaper, &shape, 120.0, "~");
+        assert!(custom.ends_with('~'), "{custom:?}");
+        assert_eq!(fit_line(&mut shaper, &plain("Hi"), 120.0, "…").0, "Hi");
+        assert!(!fit_line(&mut shaper, &plain("Hi"), 120.0, "…").2);
     }
 
     #[test]

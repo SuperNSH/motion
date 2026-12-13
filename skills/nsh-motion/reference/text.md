@@ -7,6 +7,9 @@ Text that is measured and split by the renderer's own shaping, so an animated wo
 | Export | Signature | Purpose |
 |---|---|---|
 | `useMeasureText` | `(options: MeasureOptions) => () => TextMeasure` | The width, height, ascent, descent and lines of `text` at a font, optionally wrapped at `maxWidth`. Answered before the frame paints. |
+| `textFit` | `(text, maxWidth, style?: TextFont, overflow?: "clip" \| "ellipsis" \| string) => () => TextFitResult` | `{ text, width, truncated }`: the text cut at a character so that it and the suffix (`…` for `ellipsis`, the string itself otherwise) fit one line of `maxWidth`. Answered before the frame paints. |
+| `useTextFit` | `(options: TextFitOptions) => () => TextFitResult` | `textFit` with `{ text, maxWidth, overflow, ...font }`. |
+| `breakLines` | `(text, maxWidth, style?: TextFont) => () => string[]` | The lines the text wraps to at `maxWidth`. |
 | `FitText` | `<FitText within max min lines>` (`FitTextProps`) | The largest size, from `min` to `max`, at which the text fits `within` the width on at most `lines` lines (default 1). |
 | `AnimatedText` | `<AnimatedText by preset stagger duration delay maxWidth maxLines>` (`AnimatedTextProps`) | Splits text into characters, words or lines (default `word`) and animates each with a preset (default `rise`). `stagger` is frames between units (default 2 for characters, 5 for words, 12 for lines); `duration` is frames per unit (default 18). `maxWidth` wraps the text at that width and `maxLines` caps its lines. Settled, it is the same text as a plain `Text`. |
 | `textPresets` | `readonly ["rise", "fade", "drop", "scale", "blur", "wave", "flip", "slide", "typewriter", "bounce"]` | The presets `AnimatedText` takes. |
