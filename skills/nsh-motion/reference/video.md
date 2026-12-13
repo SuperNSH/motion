@@ -33,7 +33,7 @@ Sound:
 
 - Without `muted`, `reverse` or `freezeAt`, the sound is posted. Without `loop`, one clip plays from the start of
   the sequence. With `loop`, one clip plays per pass, up to 1,000 passes.
-- A constant `playbackRate` retimes the sound with its pitch kept (needs ffmpeg): the sound plays at the rate times the rate of the enclosing `<Sequence>`s, and that product must be from 0.5 to 2 or the render throws. A `playbackRate` function plays no sound: it throws unless `muted` is set. Inside a `<Loop>` the sound plays once per loop pass.
+- A constant `playbackRate` retimes the sound with its pitch kept unless `preservePitch` is false: the sound plays at the rate times the rate of the enclosing `<Sequence>`s, and that product must be from 0.01 to 100 or the render throws. A `playbackRate` function plays no sound: it throws unless `muted` is set. Inside a `<Loop>` the sound plays once per loop pass.
 - Inside a `<Sequence>` with `trimBefore`, the sound starts `trimBefore` frames into the clip, at the clip's own `playbackRate`.
 - A file without an audio track is silent.
 
