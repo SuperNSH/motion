@@ -125,6 +125,12 @@ fn track_beats(onsets: &Onsets, period: f64) -> Vec<usize> {
     let count = onsets.flux.len();
     let min_gap = (period / 2.0).ceil() as usize;
     let max_gap = (2.0 * period).floor() as usize;
+    let penalty: Vec<f64> = (min_gap..=max_gap)
+        .map(|gap| {
+            let deviation = (gap as f64 / period).ln();
+            TRACKING_WEIGHT * deviation * deviation
+        })
+        .collect();
     let mut score = vec![f64::NEG_INFINITY; count];
     let mut previous = vec![NONE; count];
     for frame in 0..count {
@@ -132,10 +138,9 @@ fn track_beats(onsets: &Onsets, period: f64) -> Vec<usize> {
             continue;
         }
         let mut best = (0f64, NONE);
-        for gap in min_gap..=max_gap {
+        for (gap, cost) in (min_gap..=max_gap).zip(&penalty) {
             let Some(earlier) = frame.checked_sub(gap) else { break };
-            let deviation = (gap as f64 / period).ln();
-            let candidate = score[earlier] - TRACKING_WEIGHT * deviation * deviation;
+            let candidate = score[earlier] - cost;
             if candidate > best.0 {
                 best = (candidate, earlier);
             }
@@ -163,13 +168,16 @@ fn refine(samples: &[f32], rate: u32, times: &[f64]) -> Vec<f64> {
         return times.to_vec();
     };
     let last = (last_window / REFINE_HOP) as f64;
-    let decibels = |index: usize| {
-        let start = index * REFINE_HOP;
-        let power =
-            samples[start..start + REFINE_WINDOW].iter().map(|&s| f64::from(s * s)).sum::<f64>() / REFINE_WINDOW as f64;
-        10.0 * (power + 1e-12).log10()
+    let mut levels = vec![None; last_window / REFINE_HOP + 1];
+    let mut decibels = |index: usize| {
+        *levels[index].get_or_insert_with(|| {
+            let start = index * REFINE_HOP;
+            let power = samples[start..start + REFINE_WINDOW].iter().map(|&s| f64::from(s * s)).sum::<f64>()
+                / REFINE_WINDOW as f64;
+            10.0 * (power + 1e-12).log10()
+        })
     };
-    let gain = |index: usize| decibels(index) - decibels(index - 1);
+    let mut gain = |index: usize| decibels(index) - decibels(index - 1);
     let window_end = |index: usize| (index * REFINE_HOP + REFINE_WINDOW) as f64 / rate;
     times
         .iter()
