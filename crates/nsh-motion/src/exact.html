@@ -135,6 +135,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .list { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 0; }
 .list-item { display: flex; gap: 6px; align-items: center; }
 .list-item input { flex: 1; min-width: 0; height: 26px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--sunken); padding: 0 8px; }
+.list-item textarea.prose { height: auto; font: inherit; }
 .list-item textarea { flex: 1; min-width: 0; height: 56px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--sunken); padding: 6px 8px; font: 12px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 .fieldset { border: 0; padding: 0; margin: 0; }
 .fieldset > legend { font-weight: 600; padding: 12px 0 4px; color: var(--accent-2); }
@@ -420,6 +421,7 @@ var FILMSTRIP_FRAMES = 12;
 var FILMSTRIP_SCALE = 0.15;
 var FILMSTRIP_RETRY_MS = 250;
 var RENDER_POLL_MS = 400;
+var JSON_HEADERS = { "Content-Type": "application/json" };
 var RENDER_EXTENSIONS = { h264: "mp4", hevc: "mp4", prores4444: "mov", gif: "gif", webp: "webp" };
 
 function $(id) { return document.getElementById(id); }
@@ -995,6 +997,19 @@ function inspectUrl(point) {
   return url;
 }
 
+function resetLayers() {
+  if (app.layersRequest) app.layersRequest.abort();
+  app.layersRequest = null;
+  app.layersKey = null;
+  app.layersTree = null;
+  app.selectedNode = null;
+  $("highlight").hidden = true;
+  $("layer-detail").hidden = true;
+  $("layer-detail").textContent = "";
+  $("layers").textContent = "";
+  $("layers-status").textContent = "Pause on a frame to see its layers.";
+}
+
 function layersWanted() { return (app.tab === "layers" || app.picking) && !app.playing && !app.scrubbing; }
 
 function loadLayers(point) {
@@ -1091,7 +1106,7 @@ function showHighlight() {
 function postSelection(node) {
   var c = current();
   var body = node && c ? { composition: c.id, version: app.version, frame: app.layersTree.frame, node: node } : null;
-  fetch("/api/selection", { method: "POST", body: JSON.stringify(body), cache: "no-store" }).catch(function () {});
+  fetch("/api/selection", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body), cache: "no-store" }).catch(function () {});
 }
 
 function setPicking(on) {
@@ -1218,7 +1233,7 @@ function postProps() {
   if (app.propsRequest) app.propsRequest.abort();
   var controller = new AbortController();
   app.propsRequest = controller;
-  fetch("/api/props", { method: "POST", body: body, cache: "no-store", signal: controller.signal }).then(function (response) {
+  fetch("/api/props", { method: "POST", headers: JSON_HEADERS, body: body, cache: "no-store", signal: controller.signal }).then(function (response) {
     return response.json().then(function (reply) {
       if (!response.ok) {
         app.pendingProps = null;
@@ -1239,7 +1254,7 @@ function saveProps() {
   if (!c) return;
   setPropsStatus("Saving", "");
   var body = JSON.stringify({ composition: c.id, props: app.values });
-  fetch("/api/props/save", { method: "POST", body: body, cache: "no-store" }).then(function (response) {
+  fetch("/api/props/save", { method: "POST", headers: JSON_HEADERS, body: body, cache: "no-store" }).then(function (response) {
     return response.json().then(function (reply) { return { ok: response.ok, body: reply }; });
   }).then(function (reply) {
     if (!reply.ok) {
@@ -1295,7 +1310,7 @@ function startRender() {
   };
   $("render-status").textContent = "Starting";
   $("render-status").className = "status render-note";
-  fetch("/api/render", { method: "POST", body: JSON.stringify(body), cache: "no-store" }).then(function (response) {
+  fetch("/api/render", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body), cache: "no-store" }).then(function (response) {
     return response.json().then(function (reply) { return { ok: response.ok, body: reply }; });
   }).then(function (reply) {
     if (!reply.ok) {
@@ -1565,7 +1580,16 @@ function defaultItem(definition) {
   return "";
 }
 
+function multilineItem(definition, item, commit) {
+  var area = element("textarea", "prose");
+  area.rows = typeof definition.rows === "number" ? definition.rows : 3;
+  area.value = String(item);
+  area.addEventListener("change", function () { commit(area.value); });
+  return area;
+}
+
 function itemEditor(definition, item, commit) {
+  if (definition.type === "string" && definition.multiline && isPrimitive(item)) return multilineItem(definition, item, commit);
   if (isPrimitive(item) && (definition.type === "string" || definition.type === "number" || definition.type === "enum" || definition.type === "color")) {
     var field = element("input");
     field.type = definition.type === "number" ? "number" : "text";
@@ -1637,6 +1661,7 @@ function applyState(next) {
       : next.selected;
     app.urlComposition = null;
     app.timelineKey = null;
+    resetLayers();
   }
   if (changed) {
     app.epoch++;
@@ -1645,6 +1670,7 @@ function applyState(next) {
     app.timelineKey = null;
     app.audioKey = null;
     app.soundOk = true;
+    resetLayers();
   }
   if (app.urlFrame !== null && current()) {
     app.frame = clampFrame(app.urlFrame, duration());
@@ -1674,6 +1700,7 @@ function applyState(next) {
   layoutCanvas();
   replaceFrameUrl();
   ensureFrame();
+  loadLayers();
 }
 
 function refreshState() {
@@ -1718,7 +1745,7 @@ function loadTimeline() {
 
 function loadWaveform() {
   var c = current();
-  if (!c || app.version === null || !app.tracks.some(function (track) { return track.kind === "audio"; })) return;
+  if (!c || app.version === null || !app.tracks.some(function (track) { return track.sound === true; })) return;
   var key = app.version + "|" + c.id;
   if (app.waveformKey === key) return;
   app.waveformKey = key;
@@ -1754,7 +1781,7 @@ function drawWaves() {
     var loudest = peaks.reduce(function (most, peak) { return Math.max(most, peak); }, 0);
     var gain = 1 / Math.max(loudest, 0.05);
     var startS = wave.start / wave.fps;
-    var spanS = (wave.end - wave.start) / wave.fps;
+    var spanS = Math.max(0, (wave.end - wave.start) / wave.fps);
     var middle = height / 2;
     for (var x = 0; x < width; x++) {
       var from = Math.floor(((startS + (x / width) * spanS) / seconds) * peaks.length);
@@ -1940,7 +1967,7 @@ function trackRow(track, index, ppf, total, frameRate) {
   bar.style.width = Math.max(3, (end - start) * ppf) + "px";
   bar.style.background = colorOf(track.kind);
   bar.title = trackName(track, index) + ": frames " + start + " to " + end;
-  if (track.kind === "audio") {
+  if (track.sound === true) {
     var wave = element("canvas", "tl-wave");
     bar.appendChild(wave);
     app.waves.push({ canvas: wave, start: start, end: end, fps: frameRate });
@@ -2101,6 +2128,8 @@ function setupControls() {
     app.pan = { x: 0, y: 0 };
     app.timelineKey = null;
     app.tracks = [];
+    app.frame = clampFrame(app.frame, duration());
+    resetLayers();
     app.defaults = schemaDefaults(app.compositions.find(function (item) { return item.id === app.selected; }));
     app.formKey = null;
     syncValues();
@@ -2113,6 +2142,7 @@ function setupControls() {
     renderError();
     replaceFrameUrl();
     ensureFrame();
+    loadLayers();
   });
   $("render").addEventListener("click", function () {
     var text = renderCommand();
@@ -2126,7 +2156,7 @@ function setupControls() {
   $("render-close").addEventListener("click", closeRender);
   $("render-start").addEventListener("click", startRender);
   $("render-cancel").addEventListener("click", function () {
-    fetch("/api/render/cancel", { method: "POST", cache: "no-store" }).then(pollRender, pollRender);
+    fetch("/api/render/cancel", { method: "POST", headers: JSON_HEADERS, cache: "no-store" }).then(pollRender, pollRender);
   });
   $("render-codec").addEventListener("change", function () {
     $("render-output").value = withExtension($("render-output").value.trim() || "out/render", RENDER_EXTENSIONS[$("render-codec").value]);
