@@ -166,6 +166,26 @@ fn effects_snow_follows_its_props_after_mount() {
 }
 
 #[test]
+fn captions_captions_offset_follows_its_props_after_mount() {
+    follows("captions-offset", 2);
+}
+
+#[test]
+fn captions_captions_mode_follows_its_props_after_mount() {
+    follows("captions-mode", 2);
+}
+
+#[test]
+fn captions_captions_preset_follows_its_props_after_mount() {
+    follows("captions-preset", 2);
+}
+
+#[test]
+fn captions_captions_words_follows_its_props_after_mount() {
+    follows("captions-words", 2);
+}
+
+#[test]
 fn audio_data_spectrum_follows_its_props_after_mount() {
     follows("spectrum", 15);
 }

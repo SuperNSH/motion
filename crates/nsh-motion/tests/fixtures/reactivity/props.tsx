@@ -4,6 +4,7 @@ import {
   AnimatedText,
   Arrow,
   BeatPulse,
+  Captions,
   Circle,
   ClipTo,
   Composition,
@@ -91,6 +92,10 @@ function Case(props: Props) {
   if (props.kind === "rays") return <LightRays origin={pick<[number, number]>([0.5, -0.15], [0.1, 0.9])} />;
   if (props.kind === "sparks") return <Sparks origin={pick<[number, number]>([0.5, 0.7], [0.2, 0.3])} colors={pick([RED], [GREEN])} speed={pick(1, 2)} />;
   if (props.kind === "snow") return <Snow wind={pick(0, 0.5)} color={pick(WHITE, RED)} speed={pick(1, 3)} />;
+  if (props.kind === "captions-offset") return <Captions words={WORDS} offsetMs={pick(0, -1000)} />;
+  if (props.kind === "captions-mode") return <Captions words={WORDS} mode={pick<"page" | "karaoke">("page", "karaoke")} />;
+  if (props.kind === "captions-preset") return <Captions words={WORDS} preset={pick<"bold" | "neon">("bold", "neon")} />;
+  if (props.kind === "captions-words") return <Captions words={pick(WORDS, OTHER)} />;
   if (props.kind === "spectrum") return <Spectrum src={props.src} kind={pick<"bars" | "line">("bars", "line")} color={pick(WHITE, GREEN)} style={{ width: 320, height: 180 }} />;
   if (props.kind === "meter") return <VolumeMeter src={props.src} color={pick(WHITE, GREEN)} />;
   if (props.kind === "waveform") return <Waveform src={props.src} color={pick(WHITE, GREEN)} style={{ width: 320, height: 180 }} />;
