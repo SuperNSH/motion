@@ -49,6 +49,11 @@ export function Narration(props: NarrationProps) {
           pitch={props.pitch}
           lowpass={props.lowpass}
           highpass={props.highpass}
+          preservePitch={props.preservePitch}
+          loopVolumeCurveBehavior={props.loopVolumeCurveBehavior}
+          audioStreamIndex={props.audioStreamIndex}
+          voice={props.voice}
+          duckUnderVoice={props.duckUnderVoice}
         />
         {props.children}
       </View>

@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use nsh_motion::{StillJob, compositions, render_still};
+use nsh_core::{ApproxTextEngine, Points, Size};
+use nsh_media::LoopCurve;
+use nsh_motion::{Driver, StillJob, compile, compositions, render_still};
 #[cfg(unix)]
 use serde_json::Value;
 use serde_json::json;
@@ -369,4 +371,19 @@ fn narration_duration_and_scene_sequence_size_their_compositions() {
     };
     assert_eq!(length("narration-length"), 60, "2.0 s at 30 fps");
     assert_eq!(length("narration-series"), 70, "two 40-frame slots, the second starting at frame 30");
+}
+
+#[test]
+fn narration_passes_its_mix_options_to_its_sound() {
+    let bundle = compile(&fixture("narration-mix.tsx")).expect("compiles");
+    let mut driver =
+        Driver::start(&bundle, Size::new(Points(320.0), Points(180.0)), 1.0, ApproxTextEngine).expect("starts");
+    driver.select(None).expect("selects");
+    driver.step(0).expect("steps");
+    let clips = driver.mix_clips();
+    assert_eq!(clips.len(), 1, "one sound");
+    let mix = &clips[0].mix;
+    assert!(mix.voice && !mix.preserve_pitch, "{mix:?}");
+    assert_eq!((mix.stream_index, mix.loop_curve), (1, LoopCurve::Repeat));
+    assert_eq!(mix.duck.map(|duck| duck.depth_db), Some(-6.0));
 }
