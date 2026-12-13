@@ -84,7 +84,7 @@ Each builder is one step. Options default to the values in the signature.
 | `Fx.sharpen` | `(amount = 0.6)` | kernel |
 
 The chain compiles into passes. Neighbouring CSS filters share one wrapper's `filter`. Neighbouring colour steps share one
-WGSL pass. A resample or kernel step starts a pass of its own. `Fx.lut` runs in a pass of its own and bakes its table into the program at 10 bits a channel, because a program is at most 65536 bytes: a 3D table above 15 points a side is resampled to 15, and a 1D table above 1024 entries to 1024; a 3D lookup is trilinear. Steps that move or blur pixels work on premultiplied colour, so a transparent pixel next to the content takes its fringe or glow. Colour steps see the pixel position of the pass they are in. A fused pass takes at most 4096 bytes of uniforms (about 128
+WGSL pass. A resample or kernel step starts a pass of its own. `Fx.lut` runs in a pass of its own, with no other step fused into it, and bakes its table into the program at 10 bits a channel, because a program is at most 65536 bytes: a 3D table above 15 points a side is resampled to 15, and a 1D table above 1024 entries to 1024; a 3D lookup is trilinear. Steps that move or blur pixels work on premultiplied colour, so a transparent pixel next to the content takes its fringe or glow. Colour steps see the pixel position of the pass they are in. A fused pass takes at most 4096 bytes of uniforms (about 128
 colour steps); a longer run of colour steps starts another pass.
 
 ## Animating parameters

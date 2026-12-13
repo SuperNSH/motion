@@ -11,7 +11,7 @@ type Field = { readonly name: string; readonly wgsl: FieldType; readonly value: 
 
 export type EffectStep =
   | { readonly kind: "css"; readonly filter: string }
-  | { readonly kind: "head" | "color"; readonly functions: string; readonly fields: readonly Field[] };
+  | { readonly kind: "head" | "color"; readonly functions: string; readonly fields: readonly Field[]; readonly alone?: true };
 
 export type Effect = { readonly steps: readonly EffectStep[] };
 
@@ -53,6 +53,10 @@ function css(filter: string): Effect {
 
 function wgsl(kind: "head" | "color", functions: string, fields: readonly Field[]): Effect {
   return { steps: [{ kind, functions, fields }] };
+}
+
+function solo(functions: string, fields: readonly Field[]): Effect {
+  return { steps: [{ kind: "head", functions, fields, alone: true }] };
 }
 
 function field(name: string, type: FieldType, value: UniformInput): Field {
@@ -119,6 +123,7 @@ type CubeTable = {
 
 const MAX_CUBE = 15;
 const MAX_CURVE = 1024;
+const MIN_DOMAIN = 0.00001;
 
 function cubeTriple(line: string, words: readonly string[]): number[] {
   const values = words.slice(1).map(Number);
@@ -175,8 +180,8 @@ function parseCube(text: string): CubeTable {
     if (!Number.isFinite(value)) throw new Error(`Fx.lut: row ${Math.floor(index / 3) + 1} has ${words[index]}, which is not a number`);
     rows[index] = value;
   }
-  if (low.some((value, channel) => !(high[channel] > value))) {
-    throw new Error(`Fx.lut: DOMAIN_MAX ${high.join(" ")} must be above DOMAIN_MIN ${low.join(" ")}`);
+  if (low.some((value, channel) => !(high[channel] - value >= MIN_DOMAIN))) {
+    throw new Error(`Fx.lut: DOMAIN_MAX ${high.join(" ")} must be at least ${MIN_DOMAIN} above DOMAIN_MIN ${low.join(" ")}`);
   }
   return { dimensions: size3 > 0 ? 3 : 1, size, low, high, rows };
 }
@@ -244,7 +249,7 @@ function tableEntries(rows: Float64Array): string {
 }
 
 function wgslVec3(values: readonly number[]): string {
-  return `vec3f(${values.map((value) => value.toFixed(6)).join(", ")})`;
+  return `vec3f(${values.map((value) => value.toPrecision(9)).join(", ")})`;
 }
 
 const UNPACK = `
@@ -883,7 +888,7 @@ fn F.run(uv: vec2f) -> vec4f {
     );
   },
   lut({ cube, intensity = 1 }: { cube: string; intensity?: number }): Effect {
-    return wgsl("head", lutOf(cube), [field("intensity", "f32", number("Fx.lut", "intensity", intensity, 0, 1))]);
+    return solo(lutOf(cube), [field("intensity", "f32", number("Fx.lut", "intensity", intensity, 0, 1))]);
   },
   levels({ black = 0, white = 1, gamma = 1, outBlack = 0, outWhite = 1 }: { black?: number; white?: number; gamma?: number; outBlack?: number; outWhite?: number } = {}): Effect {
     const low = number("Fx.levels", "black", black, 0, 1);
@@ -1076,11 +1081,12 @@ function planPasses(steps: readonly EffectStep[]): number[][] {
   let group: number[] = [];
   let types: FieldType[] = [];
   let groupIsCss = false;
+  let groupAlone = false;
   steps.forEach((step, index) => {
     const css = step.kind === "css";
     const stepTypes: FieldType[] = step.kind === "css" ? [] : step.fields.map((item) => item.wgsl);
     const fits = uniformBytes([...types, ...stepTypes, "f32", "f32"]) <= UNIFORM_LIMIT;
-    if (group.length > 0 && (css !== groupIsCss || step.kind === "head" || !fits)) {
+    if (group.length > 0 && (css !== groupIsCss || step.kind === "head" || !fits || groupAlone)) {
       plan.push(group);
       group = [];
       types = [];
@@ -1092,6 +1098,7 @@ function planPasses(steps: readonly EffectStep[]): number[][] {
     group.push(index);
     types.push(...stepTypes);
     groupIsCss = css;
+    groupAlone = step.kind !== "css" && step.alone === true;
   });
   if (group.length > 0) plan.push(group);
   return plan;

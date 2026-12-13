@@ -426,3 +426,23 @@ fn an_anamorphic_flare_streaks_sideways_into_transparent_pixels() {
     assert!(side[2] > 30, "the streak reaches 35 points to the right: {side:?}");
     assert!(near(frame.at(100, 10), [0, 0, 0, 255], 4), "nothing streaks upward: {:?}", frame.at(100, 10));
 }
+
+#[test]
+fn a_cube_domain_narrower_than_the_shader_can_print_fails_the_render() {
+    match still("lut_narrow.tsx", 0) {
+        Ok(_) => panic!("a domain of 4e-7 must fail rather than divide by zero"),
+        Err(error) => {
+            let text = error.to_string();
+            assert!(text.contains("Fx.lut") && text.contains("DOMAIN_MAX"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_lut_followed_by_a_long_colour_chain_stays_under_the_shader_size_limit() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("lut_long.tsx", 0).expect("renders");
+    assert!(near(frame.at(50, 50), [0, 255, 255, 255], 3), "the LUT still inverts red: {:?}", frame.at(50, 50));
+}
