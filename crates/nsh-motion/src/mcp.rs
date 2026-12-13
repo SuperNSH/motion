@@ -9,7 +9,7 @@ use nsh_scene::display::{DisplayItem, DisplayList, LayerBlend, LayerFilter, Pain
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Cancel, Crop, DriverOptions, Error, Extensions, ImageFormat, RenderJob, StillJob, audio_qa,
+    Cancel, Crop, Error, Extensions, ImageFormat, RenderJob, StillJob, audio_qa,
     bundle::{CompileOptions, compile_with},
     cli::{check_json, check_options, default_codec, still_format, timeline_json},
     compositions_with, doctor, render,
@@ -503,7 +503,16 @@ fn render_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result
 
 fn audio_analyze_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
     let input = confined(cwd, required_text(arguments, "entry")?, true)?;
-    let frames = optional_text(arguments, "frames")?.map(parse_range).transpose()?;
+    let frames = if let Some(text) = optional_text(arguments, "frames")? {
+        let range: TimeRange = text.parse()?;
+        if !audio_qa::is_entry(&input) {
+            return Err("frames applies only to a TSX entry, not an audio file".to_owned());
+        }
+        let source = review_source(arguments, &input, extensions, 1.0)?;
+        Some(timespec::resolve_range(&source, None, &range).map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
     let waveform = optional_text(arguments, "waveform")?.map(|raw| confined(cwd, raw, false)).transpose()?;
     if let Some(path) = &waveform {
         create_parent(path)?;

@@ -158,8 +158,8 @@ enum AudioCmd {
 struct AudioAnalyzeArgs {
     #[arg(help = "A TSX entry or app directory, whose mix is measured, or an audio file.")]
     input: PathBuf,
-    #[arg(long, value_parser = parse_range, help = "Measure only these frames of an entry, as render --frames takes them.")]
-    frames: Option<FrameSpan>,
+    #[arg(long, help = "Measure only these frames of an entry, as render --frames takes them.")]
+    frames: Option<TimeRange>,
     #[arg(
         long,
         value_name = "PNG",
@@ -1343,9 +1343,23 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
 fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let (report, json) = match command {
         AudioCmd::Analyze(args) => {
+            let frames = if audio_qa::is_entry(&args.input) {
+                frame_span(
+                    args.frames.as_ref(),
+                    &args.input,
+                    args.composition.as_deref(),
+                    args.props.as_deref(),
+                    None,
+                    extensions,
+                )?
+            } else if args.frames.is_some() {
+                return Err(Error::invalid("--frames applies only to a TSX entry, not an audio file"));
+            } else {
+                None
+            };
             let job = audio_qa::AnalyzeJob {
                 input: args.input,
-                frames: args.frames,
+                frames,
                 composition: args.composition,
                 props: parse_props(args.props.as_deref())?,
                 extensions: extensions.clone(),
