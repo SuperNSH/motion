@@ -154,6 +154,7 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     assert!(html.contains("<!doctype html>"));
     assert!(html.contains("definition.multiline"), "multiline strings get a textarea");
     assert!(html.contains("/api/waveform/") && html.contains("tl-wave"), "sound bars draw the waveform");
+    assert!(html.contains("id=\"tl-film\"") && html.contains("FILMSTRIP_SCALE = 0.15"), "a filmstrip toggle");
     assert_eq!(page.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(page.header("cache-control"), Some("no-store"));
     assert_eq!(page.header("cross-origin-resource-policy"), Some("same-origin"));

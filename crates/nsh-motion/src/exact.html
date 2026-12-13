@@ -188,6 +188,8 @@ button, select, input, textarea { font: inherit; color: inherit; }
   clip-path: polygon(0 0, 100% 0, 100% 62%, 50% 100%, 0 62%);
 }
 .tl-empty { padding: 24px; color: var(--faint); }
+.tl-row.film { height: 46px; }
+.tl-thumb { position: absolute; top: 3px; height: 40px; object-fit: cover; border-radius: 3px; background: var(--sunken); border: 1px solid var(--line); }
 .dialog { position: fixed; inset: 0; background: rgba(4, 5, 8, 0.6); display: flex; align-items: center; justify-content: center; z-index: 20; }
 .dialog-card { width: min(560px, calc(100vw - 40px)); background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 12px; padding: 18px 20px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5); }
 .dialog-card h2 { margin: 0 0 10px; font-size: 15px; }
@@ -285,6 +287,7 @@ kbd { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; border: 1p
         <button class="btn icon" type="button" id="tl-out" aria-label="Zoom the timeline out (-)">-</button>
         <button class="btn icon" type="button" id="tl-in" aria-label="Zoom the timeline in (+)">+</button>
         <button class="btn" type="button" id="tl-fit">Fit</button>
+        <button class="btn" type="button" id="tl-film" aria-pressed="false" title="Show thumbnails of the frames along the timeline">Filmstrip</button>
         <span class="sep"></span>
         <span id="tl-info" class="tl-info"></span>
         <span class="spacer"></span>
@@ -341,6 +344,9 @@ var SPINNER_MS = 150;
 var KIND_LABELS = { sequence: "SEQ", audio: "SND", video: "VID" };
 var MAX_URL_PROPS = 4096;
 var WAVEFORM_BUCKETS = 1200;
+var FILMSTRIP_FRAMES = 12;
+var FILMSTRIP_SCALE = 0.15;
+var FILMSTRIP_RETRY_MS = 250;
 
 function $(id) { return document.getElementById(id); }
 function element(tag, className, text) {
@@ -416,6 +422,7 @@ var app = {
   version: null, entry: "", compositions: [], selected: null, stateError: null,
   serverProps: {}, defaults: {}, values: {}, pendingProps: null, propsTimer: null, propsRequest: null,
   formKey: null, tracks: [], timelineKey: null, tracksHasSound: false, waveform: null, waveformKey: null, waves: [],
+  filmstrip: false, thumbs: {}, thumbsKey: null, thumbQueue: [], thumbLoading: false, thumbNodes: {},
   frame: 0, playing: false, loop: false, rate: 1, inPoint: null, outPoint: null,
   zoom: "fit", pan: { x: 0, y: 0 }, checker: false, guides: false, muted: false, volume: 1,
   pxPerFrame: null, playhead: null, shade: null,
@@ -1447,6 +1454,79 @@ function drawWaves() {
   });
 }
 
+function filmstripFrames(total) {
+  var count = Math.min(FILMSTRIP_FRAMES, total);
+  var frames = [];
+  for (var i = 0; i < count; i++) frames.push(Math.floor((i * total) / count));
+  return frames;
+}
+
+function filmstripRow(ppf, total) {
+  var c = current();
+  var key = app.version + "|" + c.id;
+  if (app.thumbsKey !== key) {
+    Object.keys(app.thumbs).forEach(function (frame) { URL.revokeObjectURL(app.thumbs[frame]); });
+    app.thumbs = {};
+    app.thumbQueue = [];
+    app.thumbsKey = key;
+  }
+  var row = element("div", "tl-row film");
+  var label = element("div", "tl-label");
+  label.appendChild(element("span", "name", "Filmstrip"));
+  row.appendChild(label);
+  var lane = element("div", "tl-track");
+  var frames = filmstripFrames(total);
+  app.thumbNodes = {};
+  frames.forEach(function (frame, index) {
+    var next = index + 1 < frames.length ? frames[index + 1] : total;
+    var image = element("img", "tl-thumb");
+    image.alt = "frame " + frame;
+    image.style.left = frame * ppf + "px";
+    image.style.width = Math.max(4, (next - frame) * ppf - 2) + "px";
+    if (app.thumbs[frame]) image.src = app.thumbs[frame];
+    else if (app.thumbQueue.indexOf(frame) < 0) app.thumbQueue.push(frame);
+    app.thumbNodes[frame] = image;
+    lane.appendChild(image);
+  });
+  row.appendChild(lane);
+  loadThumbs();
+  return row;
+}
+
+function loadThumbs() {
+  if (app.thumbLoading || !app.filmstrip || !app.thumbQueue.length) return;
+  if (app.playing || app.scrubbing) {
+    setTimeout(loadThumbs, FILMSTRIP_RETRY_MS);
+    return;
+  }
+  var c = current();
+  if (!c || app.version === null) return;
+  var key = app.thumbsKey;
+  var frame = app.thumbQueue[0];
+  app.thumbLoading = true;
+  fetch(frameUrl(frame, FILMSTRIP_SCALE, "jpg"), { cache: "no-store" }).then(function (response) {
+    if (response.status === 503) return null;
+    app.thumbQueue.shift();
+    return response.ok ? response.blob() : null;
+  }).then(function (blob) {
+    app.thumbLoading = false;
+    if (app.thumbsKey !== key) return;
+    if (blob) {
+      app.thumbs[frame] = URL.createObjectURL(blob);
+      if (app.thumbNodes[frame]) app.thumbNodes[frame].src = app.thumbs[frame];
+    }
+    setTimeout(loadThumbs, blob ? 0 : FILMSTRIP_RETRY_MS);
+  }, function () {
+    app.thumbLoading = false;
+  });
+}
+
+function toggleFilmstrip() {
+  app.filmstrip = !app.filmstrip;
+  $("tl-film").setAttribute("aria-pressed", String(app.filmstrip));
+  renderTimeline();
+}
+
 function tickStep(ppf) {
   for (var i = 0; i < TICK_STEPS.length; i++) {
     if (TICK_STEPS[i] * ppf >= MIN_TICK_PX) return TICK_STEPS[i];
@@ -1501,6 +1581,7 @@ function renderTimeline() {
   }
   ruler.appendChild(ticks);
   tl.appendChild(ruler);
+  if (app.filmstrip) tl.appendChild(filmstripRow(ppf, total));
   app.tracks.forEach(function (track, index) {
     tl.appendChild(trackRow(track, index, ppf, total, frameRate));
   });
@@ -1686,6 +1767,7 @@ function setupControls() {
   $("tl-in").addEventListener("click", function () { zoomTimeline(ZOOM_STEP); });
   $("tl-out").addEventListener("click", function () { zoomTimeline(1 / ZOOM_STEP); });
   $("tl-fit").addEventListener("click", fitTimeline);
+  $("tl-film").addEventListener("click", toggleFilmstrip);
   $("composition").addEventListener("change", function (event) {
     pause();
     app.epoch++;
