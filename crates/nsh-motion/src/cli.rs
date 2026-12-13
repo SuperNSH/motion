@@ -668,6 +668,13 @@ struct PreviewArgs {
     /// The address to listen on (with --exact): 127.0.0.1 by default; 0.0.0.0 or a LAN address serves the network.
     #[arg(long, value_name = "ADDR", requires = "exact")]
     host: Option<std::net::IpAddr>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones (with --video or --exact).
+    #[arg(long, requires = "mode")]
+    system_fonts: bool,
+    /// Average this many sub-frames per frame, 1-64, at a 180 degree shutter (with --video or --exact). Overrides the
+    /// composition's motionBlur.
+    #[arg(long, value_name = "N", requires = "mode", value_parser = clap::value_parser!(u32).range(1..=64))]
+    motion_blur: Option<u32>,
     /// Do not open the browser (with --exact).
     #[arg(long, requires = "exact")]
     no_open: bool,
@@ -1787,6 +1794,9 @@ fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     if let Some(host) = args.host {
         options.host = host;
     }
+    options.system_fonts = args.system_fonts;
+    options.motion_blur = motion_blur(args.motion_blur, None)?;
+    system_fonts_note(args.system_fonts);
     options.extensions = extensions.clone();
     options.renderer = args.renderer.into();
     let server = Server::start(options)?;
@@ -1829,6 +1839,8 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
         job.hardware = Hardware::Auto;
         job.props = props.clone();
         job.renderer = args.renderer.into();
+        job.system_fonts = args.system_fonts;
+        job.motion_blur = motion_blur(args.motion_blur, None)?;
         let summary = with_progress(&args.quiet, false, |progress| render(&job, progress))?;
         report_left_out(&summary.left_out);
         out!("preview: {} ({:.1} fps)", summary.output.display(), summary.fps);
@@ -2274,6 +2286,29 @@ mod tests {
             .err()
             .expect("--host needs --exact");
         assert!(error.to_string().contains("--exact"), "{error}");
+    }
+
+    #[test]
+    fn preview_takes_system_fonts_and_motion_blur_with_a_mode() {
+        let cli = Cli::try_parse_from([
+            "nsh-motion",
+            "preview",
+            "--exact",
+            "--system-fonts",
+            "--motion-blur",
+            "8",
+            "app.tsx",
+        ])
+        .expect("the flags parse with --exact");
+        let Cmd::Preview(args) = &cli.command else { panic!("expected the preview command") };
+        assert!(args.system_fonts);
+        assert_eq!(args.motion_blur, Some(8));
+        let video = Cli::try_parse_from(["nsh-motion", "preview", "--video", "--motion-blur", "2", "app.tsx"])
+            .expect("--motion-blur parses with --video");
+        let Cmd::Preview(args) = &video.command else { panic!("expected the preview command") };
+        assert_eq!(args.motion_blur, Some(2));
+        assert!(Cli::try_parse_from(["nsh-motion", "preview", "--motion-blur", "8", "app.tsx"]).is_err());
+        assert!(Cli::try_parse_from(["nsh-motion", "preview", "--exact", "--motion-blur", "65", "app.tsx"]).is_err());
     }
 
     #[test]

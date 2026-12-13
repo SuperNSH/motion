@@ -19,7 +19,7 @@ use nsh_render::FontRegistry;
 use serde_json::{Value, json};
 
 use crate::{
-    AudioClip, Cancel, Driver, Error,
+    AudioClip, Cancel, Driver, Error, MotionBlur,
     assets::AssetResolver,
     bundle::{Bundle, CompileOptions, Extensions, compile_with},
     driver::{CompositionMeta, StudioInfo},
@@ -91,6 +91,8 @@ pub struct ExactOptions {
     pub props: Option<Value>,
     pub host: IpAddr,
     pub port: u16,
+    pub system_fonts: bool,
+    pub motion_blur: Option<MotionBlur>,
     pub scale: f32,
     pub extensions: Extensions,
     pub renderer: Renderer,
@@ -104,6 +106,8 @@ impl ExactOptions {
             props: None,
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
+            system_fonts: false,
+            motion_blur: None,
             scale: 0.5,
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
@@ -141,6 +145,8 @@ impl Server {
             props: Mutex::new(options.props),
             props_changed: AtomicBool::new(false),
             scale: options.scale,
+            system_fonts: options.system_fonts,
+            motion_blur: options.motion_blur,
             extensions: options.extensions,
             port: addr.port(),
             lan: !options.host.is_loopback(),
@@ -258,6 +264,8 @@ struct Shared {
     props: Mutex<Option<Value>>,
     props_changed: AtomicBool,
     scale: f32,
+    system_fonts: bool,
+    motion_blur: Option<MotionBlur>,
     extensions: Extensions,
     port: u16,
     lan: bool,
@@ -1141,6 +1149,8 @@ fn state_json(shared: &Shared) -> Value {
         "version": state.version,
         "entry": shared.entry.display().to_string(),
         "scale": shared.scale,
+        "systemFonts": shared.system_fonts,
+        "motionBlur": shared.motion_blur.map(|blur| json!({ "samples": blur.samples, "shutterAngle": blur.shutter_angle })),
         "compositions": compositions,
         "selected": selected,
         "error": state.error.as_ref().map(error_json),
@@ -1255,7 +1265,8 @@ fn timeline_body(shared: &Shared, version: u64, composition: &str) -> Result<Bod
         return Ok(json_body(200, &cached));
     }
     let build = current_bundle(shared, version, composition)?;
-    let timeline = collect_timeline(&build.bundle, build.props.as_ref(), composition, &build.cancel)?;
+    let timeline =
+        collect_timeline(&build.bundle, build.props.as_ref(), composition, shared.system_fonts, &build.cancel)?;
     let value = Arc::new(timeline_json(&timeline, composition));
     if is_current(shared, version) {
         lock(&shared.timelines).insert(key, value.clone());
@@ -1274,6 +1285,7 @@ fn collect_timeline(
     bundle: &Bundle,
     props: Option<&Value>,
     composition: &str,
+    system_fonts: bool,
     cancel: &Cancel,
 ) -> Result<Timeline, Failure> {
     let check = cancel.clone();
@@ -1284,7 +1296,7 @@ fn collect_timeline(
             props,
             composition: Some(composition),
             motion_blur: None,
-            system_fonts: false,
+            system_fonts,
             decoders: DecoderKill::default(),
             gpu: None,
             gpu_views: false,
@@ -1424,7 +1436,14 @@ fn audio_file(
     drop(audio);
 
     let mut pending = PendingAudio { slots: &shared.audio, ready: &shared.audio_ready, key: key.clone(), done: false };
-    let made = render::audio_track(&build.bundle, build.props.as_ref(), Some(composition), false, &build.cancel, &path);
+    let made = render::audio_track(
+        &build.bundle,
+        build.props.as_ref(),
+        Some(composition),
+        shared.system_fonts,
+        &build.cancel,
+        &path,
+    );
     let mut audio = lock(&shared.audio);
     let current = is_current(shared, version);
     let result = match made {
@@ -1568,6 +1587,8 @@ fn stage_for(
         gpu: shared.gpu.clone(),
         renderer: shared.renderer,
         decoders: decoders.clone(),
+        system_fonts: shared.system_fonts,
+        motion_blur: shared.motion_blur,
     };
     let handle = thread::Builder::new()
         .name(format!("nsh-motion-exact-stage-{composition}"))
@@ -1756,6 +1777,8 @@ struct StageJob {
     gpu: Arc<nsh_render::Gpu>,
     renderer: Renderer,
     decoders: DecoderGroup,
+    system_fonts: bool,
+    motion_blur: Option<MotionBlur>,
 }
 
 const IDLE_WAIT: Duration = Duration::from_millis(50);
@@ -1825,8 +1848,8 @@ impl Engine {
                 scale,
                 props: worker.props.as_ref(),
                 composition: Some(&worker.composition),
-                motion_blur: None,
-                system_fonts: false,
+                motion_blur: worker.motion_blur,
+                system_fonts: worker.system_fonts,
                 decoders: decoders.clone(),
                 gpu: Some(worker.gpu.clone()),
                 gpu_views: true,
@@ -1903,6 +1926,8 @@ struct Worker {
     requests: Option<Receiver<Request>>,
     gpu: Arc<nsh_render::Gpu>,
     renderer: Renderer,
+    system_fonts: bool,
+    motion_blur: Option<MotionBlur>,
     images: nsh_render::ImageStore,
     decoders: DecoderGroup,
     assets: Option<AssetResolver>,
@@ -1930,6 +1955,8 @@ impl Worker {
             requests: Some(job.requests),
             gpu: job.gpu,
             renderer: job.renderer,
+            system_fonts: job.system_fonts,
+            motion_blur: job.motion_blur,
             images: nsh_render::ImageStore::default(),
             decoders: job.decoders,
             assets: None,
@@ -2793,6 +2820,8 @@ mod tests {
             gpu: nsh_render::Gpu::lazy(),
             renderer: Renderer::Auto,
             decoders: DecoderGroup::default(),
+            system_fonts: false,
+            motion_blur: None,
         };
         let mut worker = Worker::new(job);
         let rx = worker.requests.take().expect("rx");

@@ -9,7 +9,7 @@ use std::{
 
 use nsh_media::ffmpeg_binary;
 use nsh_motion::{
-    StillJob,
+    MotionBlur, StillJob,
     exact::{ExactOptions, Server},
     render_still,
 };
@@ -117,11 +117,17 @@ fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
 }
 
 fn still(entry: &Path, frame: u32, scale: f32) -> (u32, u32, Vec<u8>) {
+    still_with(entry, frame, scale, None)
+}
+
+fn still_with(entry: &Path, frame: u32, scale: f32, motion_blur: Option<MotionBlur>) -> (u32, u32, Vec<u8>) {
     let dir = scratch("still");
     let output = dir.path().join("still.png");
     let mut job = StillJob::new(entry, &output);
     job.frame = frame;
     job.scale = scale;
+    job.motion_blur = motion_blur;
+    job.system_fonts = motion_blur.is_some();
     render_still(&job).expect("renders the still");
     decode_png(&std::fs::read(&output).expect("the still"))
 }
@@ -204,6 +210,31 @@ fn motion_blur_frames_match_the_stills() {
     std::fs::write(&entry, blurred).expect("writes the blurred composition");
     let (server, version) = start(&entry);
     assert_frames_match_stills(server.port(), version, "box", &entry, &[3, 4, 6, 2]);
+    server.shutdown();
+}
+
+#[test]
+fn the_motion_blur_and_system_fonts_options_reach_the_frames_and_the_state() {
+    let dir = scratch("blur-option");
+    let entry = dir.path().join("video.tsx");
+    std::fs::copy(fixture("render/motion-box.tsx"), &entry).expect("copies the fixture");
+    let blur = MotionBlur::new(4, 180.0).expect("a motion blur");
+    let mut options = ExactOptions::new(&entry);
+    options.motion_blur = Some(blur);
+    options.system_fonts = true;
+    let (server, version) = start_with(options);
+    let port = server.port();
+    let state = get(port, "/api/state").json();
+    assert_eq!(state["systemFonts"], true);
+    assert_eq!(state["motionBlur"]["samples"], 4);
+    assert_eq!(state["motionBlur"]["shutterAngle"], 180.0);
+    for frame in [3, 5] {
+        let reply = get(port, &format!("/frame/{version}/box/{frame}.png?scale=0.5"));
+        assert_eq!(reply.status, 200, "frame {frame}: {}", String::from_utf8_lossy(&reply.body));
+        let painted = decode_png(&reply.body);
+        assert_eq!(painted, still_with(&entry, frame, 0.5, Some(blur)), "frame {frame} is the blurred still");
+        assert_ne!(painted, still(&entry, frame, 0.5), "frame {frame} is blurred");
+    }
     server.shutdown();
 }
 
