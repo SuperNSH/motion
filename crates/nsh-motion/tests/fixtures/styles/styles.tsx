@@ -52,6 +52,7 @@ const looks = STYLE_IDS.map((id) => {
   return [palette.ground, palette.accent, typography.displayFamily].join(" ");
 });
 check("no two styles share ground, accent and display family", new Set(looks).size === looks.length);
+check("technical styles set mono to JetBrains Mono", (["editorial-folio", "risograph-cobalt", "swiss-precision", "kinetic-broadcast", "drafting-vellum"] as const).every((id) => stylePresets[id].typography.monoFamily === "JetBrains Mono"));
 check("every bundled family is used", ["Newsreader", "Oswald", "Space Grotesk", "Inter"].every((family) => STYLE_IDS.some((id) => stylePresets[id].typography.displayFamily === family)));
 throwsWith("an unknown id names the choices", "is not a style; use one of editorial-folio", () => resolveStyle("vaporwave" as never));
 throwsWith("a preset with a bad color names the field", "palette.accent must be a #rrggbb color", () =>
@@ -81,6 +82,11 @@ for (const id of STYLE_IDS) {
   check(id + " active caption text reads in its box", contrast(caption.activeInk, caption.activeBg) >= 4.5);
   check(id + " spoken caption text reads on the card", contrast(caption.spokenColor, caption.cardBg) >= 4.5);
   check(id + " accent ink reads on the accent", contrast(palette.accentInk, palette.accent) >= 4.5);
+  for (const text of ["ink", "inkMuted"] as const) {
+    for (const back of ["ground", "surface"] as const) {
+      check(id + " " + text + " reads on " + back, contrastRatio(palette[text], palette[back]) >= 4.5);
+    }
+  }
 }
 check("contrast of black on white is 21", Math.abs(contrastRatio("#000000", "#ffffff") - 21) < 1e-9);
 check("contrast is symmetric", contrastRatio("#ff5fa2", "#2d1b4e") === contrastRatio("#2d1b4e", "#ff5fa2"));

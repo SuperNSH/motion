@@ -1575,13 +1575,15 @@ export function ClipTo(props: ClipToProps) {
       </View>
     );
   }
-  const box = boxOf(props.box);
-  const outline = outlineOf(props.path ?? "", Math.max(box[0], box[1]));
-  const corners = packCorners(outline);
+  const shape = (): Uniforms => {
+    const box = boxOf(props.box);
+    const outline = outlineOf(props.path ?? "", Math.max(box[0], box[1]));
+    return { points: packCorners(outline), box, count: outline.length / 2 };
+  };
   return (
     <ShaderEffect
       source={CLIP_SOURCE}
-      uniforms={{ points: corners, box, count: outline.length / 2 }}
+      uniforms={shape()}
       style={{ ...FILL, ...props.style }}
     >
       {props.children}
@@ -1908,7 +1910,7 @@ export function Voronoi(props: VoronoiProps) {
 export type LightRaysProps = FillOptions & { rays?: number; origin?: readonly [number, number]; background?: string };
 
 export function LightRays(props: LightRaysProps) {
-  const origin = props.origin ?? [0.5, -0.15];
+  const origin = (): readonly [number, number] => props.origin ?? [0.5, -0.15];
   return (
     <FillBox
       source={LIGHT_RAYS}
@@ -1917,7 +1919,7 @@ export function LightRays(props: LightRaysProps) {
         fps: ConfigContext().fps,
         speed: number("<LightRays>", "speed", props.speed ?? 1, -20, 20),
         rays: integer("<LightRays>", "rays", props.rays ?? 14, 1, 200),
-        origin: [number("<LightRays>", "origin x", origin[0], -2, 3), number("<LightRays>", "origin y", origin[1], -2, 3)],
+        origin: [number("<LightRays>", "origin x", origin()[0], -2, 3), number("<LightRays>", "origin y", origin()[1], -2, 3)],
         background: colorOf("<LightRays>", "background", props.background ?? "#0b0f1a"),
         palette: paletteOf("<LightRays>", props.colors, ["#fde68a", "#fbbf24", "#fff7ed"]),
       }}

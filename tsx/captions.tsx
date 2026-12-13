@@ -1,4 +1,4 @@
-import { Text, View, type JSX, type ViewStyle } from "nsh";
+import { computed, Text, View, type JSX, type ViewStyle } from "nsh";
 
 import type { CaptionMetadata, CaptionWord } from "./caption-io";
 import { ConfigContext, FrameContext } from "./host";
@@ -263,24 +263,52 @@ export function startsRightToLeft(words: CaptionWord[]): boolean {
 }
 
 export function Captions(props: CaptionsProps) {
+  const config = ConfigContext();
+  const placement = choose(props.placement, PLACEMENTS, "bottom", "placement");
+  const safeArea = props.safeArea ?? true;
+  if (typeof safeArea !== "boolean") throw new Error(`Captions: safeArea must be true or false; got ${String(safeArea)}`);
+  const points = pointsOf(config);
+  const sideMargin = points(safeArea ? 60 : 24);
+  const verticalMargin = points(safeArea ? 90 : 24);
+  const pageStyle: ViewStyle = {
+    position: "absolute",
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+    justifyContent: JUSTIFY[placement],
+    alignItems: "center",
+    paddingLeft: sideMargin,
+    paddingRight: sideMargin,
+    paddingTop: placement === "top" ? verticalMargin : 0,
+    paddingBottom: placement === "bottom" ? verticalMargin : 0,
+    ...props.style,
+  };
+  const shape = computed(
+    () => [props.mode, props.preset, props.stylePreset, props.words, props.maxLines, props.maxWords, props.maxGapMs],
+    { equals: sameItems },
+  );
+  const page = (): JSX.Element => {
+    shape();
+    return <CaptionsPage captions={props} sideMargin={sideMargin} />;
+  };
+  return <View style={pageStyle}>{page()}</View>;
+}
+
+function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
+  const props = page.captions;
+  const sideMargin = page.sideMargin;
   const parent = FrameContext();
   const config = ConfigContext();
   const style = props.preset === undefined ? captionThemeOf(props.stylePreset) : null;
   const mode = choose(props.mode ?? style?.mode, MODES, "page", "mode");
   const preset = style === null ? PRESETS[choose(props.preset, PRESET_NAMES, "bold", "preset")] : presetOfStyle(style);
-  const placement = choose(props.placement, PLACEMENTS, "bottom", "placement");
-  const safeArea = props.safeArea ?? true;
-  if (typeof safeArea !== "boolean") throw new Error(`Captions: safeArea must be true or false; got ${String(safeArea)}`);
   const maxLines = props.maxLines ?? 2;
   if (!Number.isInteger(maxLines) || maxLines < 1) {
     throw new Error(`Captions: maxLines must be a whole number of at least 1; got ${maxLines}`);
   }
-  const scale = Math.min(config.width, config.height);
-  const points = (value: number): number => Math.round((scale * value) / 1080);
+  const points = pointsOf(config);
   const fontSize = points(preset.fontSize * (mode === "word" ? WORD_SCALE : 1));
-  const sideMargin = points(safeArea ? 60 : 24);
-  const verticalMargin = points(safeArea ? 90 : 24);
-  const offset = props.offsetMs ?? 0;
   const boxed = mode === "highlight" || mode === "pill";
   const boxPadding = boxed ? 2 * points(BOX_PADDING) : 0;
   const pages = captionPages(props.words, {
@@ -289,7 +317,7 @@ export function Captions(props: CaptionsProps) {
     maxEm: (maxLines * ((config.width - 2 * sideMargin) * LINE_FILL - boxPadding)) / fontSize,
   });
   const clusters = pages.map(clusterWords);
-  const clockMs = (): number => (parent.frame() * 1000) / config.fps - offset;
+  const clockMs = (): number => (parent.frame() * 1000) / config.fps - (props.offsetMs ?? 0);
   const shownIndex = (): number => captionPageAt(pages, clockMs());
   const shownClusters = (): WordSlot[][] => {
     const index = shownIndex();
@@ -305,7 +333,7 @@ export function Captions(props: CaptionsProps) {
     ...(style === null && preset.letterSpacing > 0 ? { letterSpacing: points(preset.letterSpacing) } : {}),
     ...(style !== null && style.tracking !== 0 ? { letterSpacing: Math.round(style.tracking * fontSize * 100) / 100 } : {}),
   };
-  const resting: ViewStyle = {
+  const resting = (): ViewStyle => ({
     color: mode === "karaoke" ? preset.upcomingColor : preset.color,
     fontSize,
     fontWeight: preset.fontWeight as ViewStyle["fontWeight"],
@@ -314,22 +342,22 @@ export function Captions(props: CaptionsProps) {
     textShadow: preset.shadow,
     ...caseStyle,
     ...props.wordStyle,
-  };
-  const activeWord: ViewStyle = {
-    ...resting,
+  });
+  const activeWord = (): ViewStyle => ({
+    ...resting(),
     color: boxed ? preset.accentText : preset.activeColor,
     ...(boxed ? { textShadow: "none" } : {}),
     ...(style !== null && !boxed && style.activeUnderlineColor !== ""
       ? { textDecorationLine: "underline" as const, textDecorationColor: style.activeUnderlineColor }
       : {}),
     ...props.activeStyle,
-  };
-  const spokenWord: ViewStyle = { ...resting, ...props.spokenStyle };
-  const upcomingWord: ViewStyle = {
-    ...resting,
+  });
+  const spokenWord = (): ViewStyle => ({ ...resting(), ...props.spokenStyle });
+  const upcomingWord = (): ViewStyle => ({
+    ...resting(),
     ...(style !== null && mode !== "karaoke" ? { color: style.upcomingColor } : {}),
     ...props.upcomingStyle,
-  };
+  });
   const radius = points(style === null ? 16 : Math.min(style.cardRadius, 60));
   const cardEdge: ViewStyle =
     style === null
@@ -372,20 +400,6 @@ export function Captions(props: CaptionsProps) {
   const row: ViewStyle = { ...ROW, columnGap: points(boxed ? 8 : 20), rowGap: points(8) };
   const leftToRightRow: ViewStyle = { ...row, direction: "ltr" };
   const rightToLeftRow: ViewStyle = { ...row, direction: "rtl" };
-  const pageStyle: ViewStyle = {
-    position: "absolute",
-    left: 0,
-    top: 0,
-    right: 0,
-    bottom: 0,
-    justifyContent: JUSTIFY[placement],
-    alignItems: "center",
-    paddingLeft: sideMargin,
-    paddingRight: sideMargin,
-    paddingTop: placement === "top" ? verticalMargin : 0,
-    paddingBottom: placement === "bottom" ? verticalMargin : 0,
-    ...props.style,
-  };
 
   const modeStyle = (current: WordFrame): ViewStyle => {
     if (mode === "word") {
@@ -421,17 +435,17 @@ export function Captions(props: CaptionsProps) {
     }
     const textStyle = (): ViewStyle => {
       const current = frame();
-      const emphasis = (boxed ? current.accent >= 0.5 : current.active) ? activeWord : current.spoken ? spokenWord : upcomingWord;
+      const emphasis = (boxed ? current.accent >= 0.5 : current.active) ? activeWord() : current.spoken ? spokenWord() : upcomingWord();
       return { ...emphasis, ...modeStyle(current) };
     };
     if (mode === "karaoke") {
       const direction = startsRightToLeft(slot.page.words) ? "270deg" : "90deg";
-      const baseStyle = (): ViewStyle => ({ ...resting, ...(frame().upcoming ? props.upcomingStyle : {}) });
+      const baseStyle = (): ViewStyle => ({ ...resting(), ...(frame().upcoming ? props.upcomingStyle : {}) });
       const fill = (): ViewStyle => {
         const current = frame();
         const percent = current.progress * 100;
         return {
-          ...resting,
+          ...resting(),
           color: preset.activeColor,
           ...props.activeStyle,
           ...(current.spoken ? props.spokenStyle : {}),
@@ -476,7 +490,16 @@ export function Captions(props: CaptionsProps) {
       </Each>
     </View>
   );
-  return <View style={pageStyle}>{style === null || mode === "pill" ? words : <View style={card()}>{words}</View>}</View>;
+  return style === null || mode === "pill" ? words : <View style={card()}>{words}</View>;
+}
+
+function pointsOf(config: { width: number; height: number }): (value: number) => number {
+  const scale = Math.min(config.width, config.height);
+  return (value) => Math.round((scale * value) / 1080);
+}
+
+function sameItems(before: readonly unknown[] | undefined, after: readonly unknown[]): boolean {
+  return before !== undefined && before.length === after.length && before.every((item, index) => item === after[index]);
 }
 
 function captionThemeOf(given: StyleId | StylePreset | undefined): CaptionTheme | null {

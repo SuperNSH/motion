@@ -17,6 +17,7 @@ mod output;
 mod paint;
 mod parity;
 mod planes;
+mod reactivity;
 mod remote;
 mod shapes;
 mod studio;

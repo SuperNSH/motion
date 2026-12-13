@@ -282,10 +282,10 @@ Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `Seq
 | `Composition` | `<Composition id width height fps durationInFrames component defaultProps? seed? background? motionBlur? audio? />` | Registers one video inside `mount()`. `background` defaults to `"#000000"`; `"transparent"` keeps alpha. `audio={{ loudness }}` normalizes the mix to that LUFS (ffmpeg only). |
 | `Still` | `<Still id width height component />` | A one-frame composition at 30 fps. |
 | `Sequence` | `<Sequence from? durationInFrames? name? children />` | Mounts children only inside its frame range. `children` may be `(frame) => JSX`. |
-| `Loop` | `<Loop durationInFrames times? children />` | Plays children `times` passes; the local frame wraps. |
+| `Loop` | `<Loop durationInFrames times? layout? children />` | Plays children `times` passes; the local frame wraps. `layout="none"` keeps the children in the parent's flow instead of an absolute fill. |
 | `Freeze` | `<Freeze frame children />` | Children see `frame` at every frame. |
 | `AbsoluteFill` | `<AbsoluteFill style? children />` | A layer covering the whole frame. |
-| `series` | `series(items: SeriesItem[]): JSX.Element[]` | Items `{ durationInFrames, offset?, component }` run end to end. Call it inline in JSX. |
+| `series` | `series(items: SeriesItem[]): JSX.Element[]` | Items `{ durationInFrames, offset?, layout?, component }` run end to end; `layout` is passed to each item's `<Sequence>`. Call it inline in JSX. |
 | `transitionSeries` | `transitionSeries(items: TransitionItem[]): JSX.Element[]` | As `series`; an item may set `transition: { type, durationInFrames \| timing, direction?, overlay? }`. |
 | `transitionSeriesDuration` | `(items: TransitionItem[], fps?: number) => number` | Total frames of a transition series; `fps` is needed for a spring timing. |
 | `linearTiming` | `linearTiming({ durationInFrames, easing? }): TransitionTiming` | A transition of fixed length. |
