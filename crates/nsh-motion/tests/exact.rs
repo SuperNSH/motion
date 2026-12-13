@@ -108,13 +108,26 @@ fn get(port: u16, path: &str) -> Reply {
 }
 
 fn post(port: u16, path: &str, body: &str) -> Reply {
-    raw(
-        port,
-        &format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        ),
-    )
+    post_with(port, &format!("127.0.0.1:{port}"), path, body, &[("Content-Type", "application/json")])
+}
+
+fn post_with(port: u16, host: &str, path: &str, body: &str, extra: &[(&str, &str)]) -> Reply {
+    let mut text =
+        format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    for (name, value) in extra {
+        text.push_str(&format!("{name}: {value}\r\n"));
+    }
+    text.push_str("\r\n");
+    text.push_str(body);
+    raw(port, &text)
+}
+
+fn assert_no_rebuild(port: u16, version: u64, after: &str) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        assert_eq!(get(port, "/api/state").json()["version"], version, "{after} rebuilt the preview");
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
@@ -163,6 +176,15 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     let html = String::from_utf8_lossy(&page.body);
     assert!(html.contains("<!doctype html>"));
     assert!(html.contains("definition.multiline"), "multiline strings get a textarea");
+    for hook in [
+        "function resetLayers",
+        "track.sound === true",
+        "Math.max(0, (wave.end",
+        "function multilineItem",
+        "headers: JSON_HEADERS",
+    ] {
+        assert!(html.contains(hook), "the page needs {hook}");
+    }
     assert!(html.contains("/api/waveform/") && html.contains("tl-wave"), "sound bars draw the waveform");
     assert!(html.contains("id=\"tl-film\"") && html.contains("FILMSTRIP_SCALE = 0.15"), "a filmstrip toggle");
     assert!(html.contains("id=\"save-props\"") && html.contains("/api/props/save"), "a save props button");
@@ -332,6 +354,39 @@ fn inspect_lists_the_frame_layers_and_hits_the_node_under_a_point() {
 }
 
 #[test]
+fn posts_from_another_origin_or_without_a_json_type_are_refused() {
+    let dir = scratch("csrf");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let host = format!("127.0.0.1:{port}");
+    let json = ("Content-Type", "application/json");
+    let body = r#"{"composition": "animated", "frame": 1}"#;
+    let forged = post_with(port, &host, "/api/selection", body, &[json, ("Origin", "http://evil.example")]);
+    assert_eq!(forged.status, 403);
+    assert_eq!(forged.json()["error"]["code"], "ERR_EXACT_FORBIDDEN_SITE");
+    let origin = format!("http://{host}");
+    assert_eq!(post_with(port, &host, "/api/selection", body, &[json, ("Origin", origin.as_str())]).status, 200);
+    for (route, payload) in [
+        ("/api/selection", body),
+        ("/api/props", "{}"),
+        ("/api/props/save", r#"{"composition": "animated", "props": {}}"#),
+        ("/api/render", r#"{"composition": "animated", "output": "out.mp4"}"#),
+        ("/api/render/cancel", ""),
+    ] {
+        for extra in [&[][..], &[("Content-Type", "text/plain")][..]] {
+            let reply = post_with(port, &host, route, payload, extra);
+            assert_eq!(reply.status, 415, "{route} {extra:?}: {}", String::from_utf8_lossy(&reply.body));
+            assert_eq!(reply.json()["error"]["code"], "ERR_EXACT_CONTENT_TYPE");
+        }
+    }
+    let typed = [("Content-Type", "Application/JSON; charset=utf-8")];
+    assert_eq!(post_with(port, &host, "/api/selection", body, &typed).status, 200);
+    assert!(!dir.path().join("animated.props.json").exists() && !dir.path().join("out.mp4").exists());
+    assert_eq!(get(port, "/api/render/status").json()["state"], "idle");
+    server.shutdown();
+}
+
+#[test]
 fn a_posted_selection_is_read_back_and_a_bad_one_is_refused() {
     let dir = scratch("selection");
     let (server, _) = start(&entry_in(dir.path()));
@@ -359,10 +414,11 @@ fn saved_props_land_next_to_the_entry_or_in_the_props_file_and_never_outside() {
     let entry = entry_in(dir.path());
     let props = json!({ "title": "Saved\nline", "count": 3 });
     let body = json!({ "composition": COMPOSITION, "props": props }).to_string();
-    let (server, _) = start(&entry);
+    let (server, version) = start(&entry);
     let port = server.port();
     let reply = post(port, "/api/props/save", &body);
     assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    assert_no_rebuild(port, version, "saving props");
     let saved = dir.path().join("animated.props.json");
     let text = std::fs::read_to_string(&saved).expect("the saved props");
     assert_eq!(serde_json::from_str::<Value>(&text).expect("JSON"), props);
@@ -380,6 +436,14 @@ fn saved_props_land_next_to_the_entry_or_in_the_props_file_and_never_outside() {
     assert_eq!(post(server.port(), "/api/props/save", &body).status, 200);
     let custom = std::fs::read_to_string(dir.path().join("looks/custom.json")).expect("the --props file");
     assert_eq!(serde_json::from_str::<Value>(&custom).expect("JSON"), props);
+    server.shutdown();
+
+    let mut options = ExactOptions::new(&entry);
+    options.props_file = Some(dir.path().join("nsh.json"));
+    let (server, _) = start_with(options);
+    let manifest = post(server.port(), "/api/props/save", &body);
+    assert_eq!(manifest.status, 403, "the app manifest is never overwritten");
+    assert!(!dir.path().join("nsh.json").exists());
     server.shutdown();
 
     let elsewhere = scratch("save-outside");
@@ -457,14 +521,16 @@ fn a_render_from_the_studio_reports_progress_and_serves_its_file() {
     assert_eq!(status["output"], "renders/clip.mp4");
     let written = dir.path().join("renders/clip.mp4");
     assert!(written.is_file());
-    let file = get(port, "/api/render/file");
+    let id = status["id"].as_u64().expect("a render id");
+    assert_eq!(get(port, &format!("/api/render/file?id={}", id + 1)).status, 410, "another render's id is stale");
+    let file = get(port, &format!("/api/render/file?id={id}"));
     assert_eq!(file.status, 200);
+    assert_eq!(file.header("content-length"), Some(file.body.len().to_string().as_str()));
     assert_eq!(file.header("content-type"), Some("video/mp4"));
     assert!(file.header("content-disposition").is_some_and(|value| value.contains("clip.mp4")));
     assert_eq!(&file.body[4..8], b"ftyp");
     assert_eq!(file.body, std::fs::read(&written).expect("the rendered file"));
-    thread::sleep(Duration::from_millis(1500));
-    assert_eq!(get(port, "/api/state").json()["version"], version, "writing the render does not rebuild the preview");
+    assert_no_rebuild(port, version, "writing the render");
     server.shutdown();
 }
 
@@ -478,10 +544,22 @@ fn a_running_render_refuses_a_second_and_a_cancel_ends_it() {
     let port = server.port();
     let body = json!({ "composition": COMPOSITION, "output": "long.mp4", "codec": "h264" }).to_string();
     assert_eq!(post(port, "/api/render", &body).status, 202);
-    let second = post(port, "/api/render", &body);
+    let other = json!({ "composition": COMPOSITION, "output": "other/nested/x.mp4", "codec": "h264" }).to_string();
+    let second = post(port, "/api/render", &other);
     assert_eq!(second.status, 409, "one render at a time");
+    assert!(!dir.path().join("other").exists(), "a refused render makes no directories");
     assert_eq!(second.json()["error"]["code"], "ERR_EXACT_BUSY");
-    assert_eq!(post(port, "/api/render/cancel", "").status, 202);
+    assert_eq!(
+        post_with(
+            port,
+            &format!("127.0.0.1:{port}"),
+            "/api/render/cancel",
+            "",
+            &[("Content-Type", "application/json")]
+        )
+        .status,
+        202
+    );
     let deadline = Instant::now() + Duration::from_secs(60);
     while get(port, "/api/render/status").json()["state"] == "running" {
         assert!(Instant::now() < deadline, "the cancelled render did not stop within a minute");
@@ -531,6 +609,13 @@ fn a_lan_bound_server_answers_an_ip_host_and_refuses_a_name() {
     assert_eq!(request(port, &format!("10.1.2.3:{port}"), "/api/state", &[]).status, 200);
     assert_eq!(request(port, &format!("localhost:{port}"), "/api/state", &[]).status, 200);
     assert_eq!(request(port, &format!("evil.example:{port}"), "/api/state", &[]).status, 403);
+    let host = format!("10.1.2.3:{port}");
+    let json = ("Content-Type", "application/json");
+    let same = post_with(port, &host, "/api/selection", "null", &[json, ("Origin", &format!("http://{host}"))]);
+    assert_eq!(same.status, 200, "a page served from the LAN address posts to it");
+    let other = format!("http://10.9.9.9:{port}");
+    let forged = post_with(port, &host, "/api/selection", "null", &[json, ("Origin", other.as_str())]);
+    assert_eq!(forged.status, 403, "another LAN page cannot post");
     for url in server.lan_urls() {
         assert!(url.starts_with("http://") && url.ends_with(&format!(":{port}/")), "{url}");
         assert!(!url.contains("127.0.0.1") && !url.contains("0.0.0.0"), "{url}");

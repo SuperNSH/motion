@@ -78,6 +78,8 @@ const ERR_HEAD_TOO_LARGE: &str = "ERR_EXACT_HEAD_TOO_LARGE";
 const ERR_FORBIDDEN_SITE: &str = "ERR_EXACT_FORBIDDEN_SITE";
 const ERR_OUTSIDE_PROJECT: &str = "ERR_EXACT_OUTSIDE_PROJECT";
 const ERR_BUSY: &str = "ERR_EXACT_BUSY";
+const ERR_CONTENT_TYPE: &str = "ERR_EXACT_CONTENT_TYPE";
+const RECENT_WRITES: usize = 8;
 
 const SECURITY_HEADERS: &str =
     "Cross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
@@ -183,6 +185,7 @@ impl Server {
             selection: Mutex::new(Value::Null),
             render: Arc::new(Mutex::new(RenderTask::default())),
             render_thread: Mutex::new(None),
+            own_writes: Mutex::new(Vec::new()),
         });
         let accept = {
             let shared = shared.clone();
@@ -315,6 +318,7 @@ struct Shared {
     selection: Mutex<Value>,
     render: Arc<Mutex<RenderTask>>,
     render_thread: Mutex<Option<JoinHandle<()>>>,
+    own_writes: Mutex<Vec<PathBuf>>,
     audio_ready: Condvar,
     audio_serial: AtomicU64,
     gpu: Arc<nsh_render::Gpu>,
@@ -662,10 +666,8 @@ fn watch_loop(shared: &Shared) {
         }
         let now = snapshot(&shared.entry);
         if now != last {
-            let fresh: Vec<PathBuf> = crate::cli::changed_paths(&last, &now)
-                .into_iter()
-                .filter(|path| !is_render_output(shared, path))
-                .collect();
+            let fresh: Vec<PathBuf> =
+                crate::cli::changed_paths(&last, &now).into_iter().filter(|path| !is_own_write(shared, path)).collect();
             last = now;
             if !fresh.is_empty() {
                 changed.extend(fresh);
@@ -685,14 +687,25 @@ fn watch_loop(shared: &Shared) {
     }
 }
 
-fn is_render_output(shared: &Shared, path: &Path) -> bool {
-    let Some(output) = lock(&shared.render).path.clone() else { return false };
+fn remember_write(shared: &Shared, path: &Path) {
+    let mut writes = lock(&shared.own_writes);
+    writes.retain(|written| written != path);
+    if writes.len() >= RECENT_WRITES {
+        writes.remove(0);
+    }
+    writes.push(path.to_path_buf());
+}
+
+fn is_own_write(shared: &Shared, path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    let stem = output.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
-    let named = Some(name) == output.file_name().and_then(|name| name.to_str())
-        || (!stem.is_empty() && name.starts_with(&format!("{stem}.partial-")));
     let directory = |path: &Path| path.parent().and_then(|parent| parent.canonicalize().ok());
-    named && directory(path).is_some() && directory(path) == directory(&output)
+    let place = directory(path);
+    lock(&shared.own_writes).iter().any(|written| {
+        let stem = written.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+        let named = Some(name) == written.file_name().and_then(|name| name.to_str())
+            || (!stem.is_empty() && name.starts_with(&format!("{stem}.partial-")));
+        named && place.is_some() && place == directory(written)
+    })
 }
 
 fn accept_loop(listener: TcpListener, shared: &Arc<Shared>) {
@@ -873,6 +886,8 @@ struct Head {
     has_body: bool,
     content_length: Option<u64>,
     chunked_or_expect: bool,
+    origin: Option<String>,
+    content_type: Option<String>,
 }
 
 fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
@@ -900,6 +915,8 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
         has_body: false,
         content_length: None,
         chunked_or_expect: false,
+        origin: None,
+        content_type: None,
     };
     for line in lines {
         if line.is_empty() {
@@ -915,6 +932,8 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
             }
             "range" => head.range = Some(value.to_owned()),
             "sec-fetch-site" => head.sec_fetch_site = Some(value.to_owned()),
+            "origin" => head.origin = Some(value.to_owned()),
+            "content-type" => head.content_type = Some(value.to_owned()),
             "content-length" => {
                 let length = value.parse::<u64>().map_err(|_| ())?;
                 head.content_length = Some(length);
@@ -963,6 +982,19 @@ fn host_allowed(host: Option<&str>, port: u16, lan: bool) -> bool {
     port_matches && (matches!(name, "127.0.0.1" | "localhost" | "::1") || (lan && name.parse::<IpAddr>().is_ok()))
 }
 
+fn origin_allowed(origin: Option<&str>, host: Option<&str>) -> bool {
+    let Some(origin) = origin else { return true };
+    let origin = origin.trim().to_ascii_lowercase();
+    let named = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"));
+    named.is_some_and(|named| host.is_some_and(|host| named.trim_end_matches('/') == host.trim().to_ascii_lowercase()))
+}
+
+fn is_json(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| {
+        value.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+    })
+}
+
 fn fetch_site_allowed(site: Option<&str>) -> bool {
     site.is_none_or(|site| matches!(site.trim().to_ascii_lowercase().as_str(), "same-origin" | "none"))
 }
@@ -984,7 +1016,6 @@ enum Target {
     Inspect { version: u64, composition: String, frame: u32, point: Option<(f32, f32)> },
     Selection,
     RenderStatus,
-    RenderFile,
 }
 
 const BODY_ROUTES: [&str; 5] = ["/api/props", "/api/props/save", "/api/selection", "/api/render", "/api/render/cancel"];
@@ -1008,7 +1039,6 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
         "/api/state" => return Ok(Target::State),
         "/api/selection" => return Ok(Target::Selection),
         "/api/render/status" => return Ok(Target::RenderStatus),
-        "/api/render/file" => return Ok(Target::RenderFile),
         "/api/props" => return Err(Failure::new(405, ERR_METHOD, "props are posted to /api/props, not read")),
         _ => {}
     }
@@ -1178,6 +1208,18 @@ fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Sha
         send_failure(stream, keep, &failure)?;
         return Ok(keep);
     }
+    // why: browsers omit Sec-Fetch-Site on plain HTTP to a LAN address, so the Origin header is checked too.
+    if !origin_allowed(head.origin.as_deref(), head.host.as_deref()) {
+        let failure = Failure::new(403, ERR_FORBIDDEN_SITE, "requests from another origin are refused");
+        send_failure(stream, keep, &failure)?;
+        return Ok(keep);
+    }
+    // why: a cross-site form can post text/plain without a preflight, but not application/json.
+    if is_body_post(head) && !is_json(head.content_type.as_deref()) {
+        let failure = Failure::new(415, ERR_CONTENT_TYPE, "posts must be sent as application/json");
+        send_failure(stream, keep, &failure)?;
+        return Ok(keep);
+    }
     if is_body_post(head) {
         let path = path_of(&head.target);
         let result = match body {
@@ -1199,6 +1241,9 @@ fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Sha
     if is_event_stream(&head.target) {
         serve_events(stream, shared)?;
         return Ok(false);
+    }
+    if path_of(&head.target) == "/api/render/file" {
+        return serve_render_file(stream, keep, &head.target, shared);
     }
     let result = parse_target(&head.target).and_then(|target| body_for(target, head.range.as_deref(), shared));
     answer(stream, keep, shared, result)
@@ -1245,7 +1290,6 @@ fn body_for(target: Target, range: Option<&str>, shared: &Shared) -> Result<Body
         }
         Target::Selection => Ok(json_body(200, &json!({ "selection": lock(&shared.selection).clone() }))),
         Target::RenderStatus => Ok(json_body(200, &lock(&shared.render).json())),
-        Target::RenderFile => render_file(shared),
     }
 }
 
@@ -1458,11 +1502,11 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
             }
         }
     };
-    let path = project_path(&shared.root, output)?;
     let mut task = lock(&shared.render);
     if task.running() {
         return Err(Failure::new(409, ERR_BUSY, "a render is already running"));
     }
+    let path = project_path(&shared.root, output)?;
     let cancel = Cancel::new();
     let mut job = RenderJob::new(&shared.entry, &path);
     job.composition = Some(composition.to_owned());
@@ -1476,8 +1520,16 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
     job.renderer = shared.renderer;
     job.encoding.draft = draft;
     job.cancel = cancel.clone();
+    let serial = task.serial + 1;
+    remember_write(shared, &path);
+    let status = shared.render.clone();
+    let handle = thread::Builder::new()
+        .name("nsh-motion-exact-render".into())
+        .stack_size(crate::render::ENGINE_STACK_BYTES)
+        .spawn(move || run_render(&job, &status, serial))
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("starting the render: {error}")))?;
     *task = RenderTask {
-        serial: task.serial + 1,
+        serial,
         state: "running",
         codec: codec_name,
         frame: 0,
@@ -1487,15 +1539,8 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
         error: None,
         cancel: Some(cancel),
     };
-    let serial = task.serial;
     let reply = task.json();
     drop(task);
-    let status = shared.render.clone();
-    let handle = thread::Builder::new()
-        .name("nsh-motion-exact-render".into())
-        .stack_size(crate::render::ENGINE_STACK_BYTES)
-        .spawn(move || run_render(&job, &status, serial))
-        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("starting the render: {error}")))?;
     if let Some(old) = lock(&shared.render_thread).replace(handle) {
         join_within(old, Duration::ZERO);
     }
@@ -1542,14 +1587,38 @@ fn cancel_render(shared: &Shared) -> Body {
     json_body(202, &task.json())
 }
 
-fn render_file(shared: &Shared) -> Result<Body, Failure> {
-    let path = {
-        let task = lock(&shared.render);
-        task.path.clone().filter(|_| task.state == "done")
+type FileAnswer = (File, u64, Vec<(&'static str, String)>);
+
+fn serve_render_file(stream: &mut TcpStream, keep: bool, target: &str, shared: &Shared) -> io::Result<bool> {
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    match render_file(shared, query_value(query, "id")) {
+        Ok((mut file, len, headers)) => {
+            let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            send_head(stream, keep, 200, &headers, len)?;
+            io::copy(&mut Read::take(&mut file, len), stream)?;
+            stream.flush()?;
+        }
+        Err(failure) => send_failure(stream, keep, &failure)?,
     }
-    .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, "no render has finished"))?;
-    let data = std::fs::read(&path)
+    Ok(keep)
+}
+
+fn render_file(shared: &Shared, id: Option<&str>) -> Result<FileAnswer, Failure> {
+    let (path, serial) = {
+        let task = lock(&shared.render);
+        (task.path.clone().filter(|_| task.state == "done"), task.serial)
+    };
+    if let Some(id) = id {
+        let id =
+            id.parse::<u64>().map_err(|_| Failure::new(400, ERR_BAD_REQUEST, format!("{id} is not a render id")))?;
+        if id != serial {
+            return Err(Failure::new(410, ERR_STALE, format!("render {id} is not the latest render")));
+        }
+    }
+    let path = path.ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, "no render has finished"))?;
+    let file = File::open(&path)
         .map_err(|error| Failure::new(404, ERR_NOT_FOUND, format!("reading {}: {error}", path.display())))?;
+    let len = file.metadata().map_err(|error| Failure::new(500, ERR_UNAVAILABLE, error.to_string()))?.len();
     let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
     let content_type = match extension.as_deref() {
         Some("mp4") => "video/mp4",
@@ -1560,15 +1629,12 @@ fn render_file(shared: &Shared) -> Result<Body, Failure> {
         _ => "application/octet-stream",
     };
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("render").replace(['"', '\\'], "_");
-    Ok(Body {
-        status: 200,
-        headers: vec![
-            ("Content-Type", content_type.into()),
-            ("Content-Disposition", format!("attachment; filename=\"{name}\"")),
-            ("Cache-Control", "no-store".into()),
-        ],
-        data: Arc::new(data),
-    })
+    let headers = vec![
+        ("Content-Type", content_type.into()),
+        ("Content-Disposition", format!("attachment; filename=\"{name}\"")),
+        ("Cache-Control", "no-store".into()),
+    ];
+    Ok((file, len, headers))
 }
 
 fn project_root(entry: &Path) -> PathBuf {
@@ -1620,6 +1686,10 @@ fn save_props(shared: &Shared, text: &str) -> Result<Body, Failure> {
         None => format!("{composition}.props.json"),
     };
     let path = project_path(&shared.root, &requested)?;
+    if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("nsh.json")) {
+        return Err(Failure::new(403, ERR_OUTSIDE_PROJECT, "nsh.json is the app's manifest, not a props file"));
+    }
+    remember_write(shared, &path);
     let mut json = serde_json::to_string_pretty(props)
         .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("writing the props: {error}")))?;
     json.push('\n');
@@ -1636,12 +1706,13 @@ fn project_path(root: &Path, requested: &str) -> Result<PathBuf, Failure> {
             format!("{requested:?} is not a file path inside the project {}", root.display()),
         )
     };
-    if requested.is_empty() || requested.ends_with(['/', '\\']) {
+    if requested.is_empty() || requested.ends_with(['/', '\\']) || requested.contains('\0') {
         return Err(outside());
     }
     let mut joined = root.to_path_buf();
     for component in Path::new(requested).components() {
         match component {
+            Component::Normal(part) if part.eq_ignore_ascii_case(".git") => return Err(outside()),
             Component::Normal(part) => joined.push(part),
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return Err(outside()),
@@ -3014,19 +3085,22 @@ fn send_failure(stream: &mut impl Write, keep: bool, failure: &Failure) -> io::R
 }
 
 fn send(stream: &mut impl Write, keep: bool, status: u16, headers: &[(&str, &str)], body: &[u8]) -> io::Result<()> {
+    send_head(stream, keep, status, headers, body.len() as u64)?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn send_head(stream: &mut impl Write, keep: bool, status: u16, headers: &[(&str, &str)], len: u64) -> io::Result<()> {
     let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str(SECURITY_HEADERS);
     head.push_str(&format!(
-        "Content-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: {}\r\n\r\n",
-        body.len(),
+        "Content-Length: {len}\r\nX-Content-Type-Options: nosniff\r\nConnection: {}\r\n\r\n",
         if keep { "keep-alive" } else { "close" }
     ));
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    stream.write_all(head.as_bytes())
 }
 
 fn reason(status: u16) -> &'static str {
@@ -3040,6 +3114,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         410 => "Gone",
+        415 => "Unsupported Media Type",
         416 => "Range Not Satisfiable",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -3226,6 +3301,28 @@ mod tests {
             assert_eq!(failure.code, ERR_OUTSIDE_PROJECT, "{outside}");
         }
         assert!(!dir.path().parent().expect("a parent").join("escape.mp4").exists());
+        for refused in ["a\0b.mp4", ".git/hooks/pre-commit", "sub/.git/x.mp4", "sub/.GIT/x.mp4"] {
+            let failure = project_path(&root, refused).expect_err(refused);
+            assert_eq!(failure.code, ERR_OUTSIDE_PROJECT, "{refused:?}");
+        }
+        assert!(!root.join(".git").exists() && !root.join("sub").exists());
+    }
+
+    #[test]
+    fn the_origin_and_content_type_are_read_from_the_head() {
+        let parsed = head(
+            "POST /api/props HTTP/1.1\r\nHost: 127.0.0.1:9\r\nOrigin: http://127.0.0.1:9\r\nContent-Type: application/json\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.origin.as_deref(), Some("http://127.0.0.1:9"));
+        assert!(origin_allowed(parsed.origin.as_deref(), parsed.host.as_deref()));
+        assert!(is_json(parsed.content_type.as_deref()));
+        assert!(origin_allowed(None, Some("127.0.0.1:9")));
+        assert!(!origin_allowed(Some("http://evil.example"), Some("127.0.0.1:9")));
+        assert!(!origin_allowed(Some("null"), Some("127.0.0.1:9")));
+        assert!(!origin_allowed(Some("http://127.0.0.1:10"), Some("127.0.0.1:9")));
+        assert!(!is_json(Some("text/plain")) && !is_json(None) && !is_json(Some("application/jsonp")));
+        assert!(is_json(Some("application/json;charset=utf-8")));
     }
 
     #[cfg(unix)]
