@@ -9,12 +9,18 @@ import {
   Watermark,
   parseSrt,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
 const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 330;
+
+const STYLE: StyleId = "signal-magazine";
+const S = stylePresets[STYLE];
 
 const SCRIPT = `1
 00:00:00,400 --> 00:00:02,600
@@ -39,7 +45,7 @@ function Video() {
   const { width, height } = useVideoConfig();
   const unit = Math.min(width, height) / 1080;
   return (
-    <AbsoluteFill style={{ backgroundColor: "#0b1220", backgroundImage: "linear-gradient(160deg, #0b1220 0%, #16213a 100%)" }}>
+    <AbsoluteFill style={{ backgroundColor: S.palette.ground, backgroundImage: `linear-gradient(160deg, ${S.palette.ground} 0%, ${S.palette.groundAlt} 100%)` }}>
       <Sequence from={0} durationInFrames={90}>
         <AbsoluteFill style={{ justifyContent: "center" }}>
           <TitleCard title="Captions" subtitle="Timed words from an SRT file" eyebrow="CAPTIONS" durationInFrames={90} />
@@ -48,9 +54,11 @@ function Video() {
       <Sequence from={90} durationInFrames={240}>
         <Captions
           words={WORDS}
+          mode="page"
           maxWords={5}
-          wordStyle={{ fontSize: 76 * unit, fontWeight: 700, color: "#f8fafc" }}
-          activeStyle={{ color: "#38bdf8" }}
+          wordStyle={{ fontSize: 76 * unit, fontWeight: 700, color: S.palette.ink }}
+          activeStyle={{ color: S.palette.accent }}
+          upcomingStyle={{ color: S.palette.ink }}
         />
       </Sequence>
       <ProgressBar position="bottom" height={6} />
@@ -59,6 +67,14 @@ function Video() {
   );
 }
 
+function Styled() {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Styled} />
 ));

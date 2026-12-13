@@ -10,6 +10,9 @@ import {
   useVideoConfig,
   transitionSeries,
   type TransitionItem,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -19,11 +22,15 @@ const SLIDE_FRAMES = 120;
 const TRANSITION_FRAMES = 15;
 const DURATION = 540;
 
-const PAPER = "#ffffff";
-const INK = "#111827";
-const MUTED = "#6b7280";
-const ACCENT = "#10b981";
-const ACCENT_TEXT = "#047857";
+const STYLE: StyleId = "swiss-precision";
+const S = stylePresets[STYLE];
+
+const PAPER = S.palette.ground;
+const INK = S.palette.ink;
+const MUTED = S.palette.inkMuted;
+const ACCENT = S.palette.accent;
+const ACCENT_TEXT = S.palette.accent;
+const DISPLAY = S.typography.displayFamily;
 const PROBLEM_STAT = "3 days";
 const PROBLEM = "Video teams wait days for every render";
 const SOLUTION = "Render from TSX in seconds";
@@ -46,7 +53,7 @@ function Slide(props: { kicker: string; children: JSX.Element }) {
   return (
     <AbsoluteFill style={{ backgroundColor: PAPER, padding: SLIDE_PADDING, flexDirection: "column", justifyContent: "center", gap: 56 }}>
       <Animate in="fade-up" inFrames={16}>
-        <Text style={{ color: ACCENT_TEXT, fontSize: 30, fontWeight: 800, letterSpacing: 6 }}>{props.kicker}</Text>
+        <Text style={{ color: ACCENT_TEXT, fontFamily: S.typography.monoFamily, fontSize: 30, fontWeight: 700, letterSpacing: 6 }}>{props.kicker}</Text>
       </Animate>
       {props.children}
     </AbsoluteFill>
@@ -64,10 +71,10 @@ function Title(props: Props) {
   return (
     <AbsoluteFill style={{ backgroundColor: INK, padding: SLIDE_PADDING, flexDirection: "column", justifyContent: "center", gap: 36 }}>
       <Animate in="fade-up" inFrames={20}>
-        <Text style={{ color: "#ffffff", fontSize: companySize(props.company, available), fontWeight: 800, letterSpacing: -5 }}>{props.company}</Text>
+        <Text style={{ color: PAPER, fontFamily: DISPLAY, fontSize: companySize(props.company, available), fontWeight: S.typography.displayWeight, letterSpacing: -5 }}>{props.company}</Text>
       </Animate>
       <Animate in="fade-up" inFrames={20} delay={10}>
-        <Text style={{ color: "#a7f3d0", fontSize: 50, fontWeight: 500 }}>{props.tagline}</Text>
+        <Text style={{ color: ACCENT, fontFamily: S.typography.bodyFamily, fontSize: 50, fontWeight: 500 }}>{props.tagline}</Text>
       </Animate>
     </AbsoluteFill>
   );
@@ -78,7 +85,7 @@ function Problem() {
     <Slide kicker="THE PROBLEM">
       <View style={{ gap: 28 }}>
         <Animate in="fade-up" inFrames={20} delay={6}>
-          <Text style={{ color: INK, fontSize: 120, fontWeight: 800, letterSpacing: -4 }}>{PROBLEM_STAT}</Text>
+          <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: 120, fontWeight: S.typography.displayWeight, letterSpacing: -4 }}>{PROBLEM_STAT}</Text>
         </Animate>
         <Animate in="fade-up" inFrames={20} delay={14}>
           <Text style={{ color: MUTED, fontSize: 56, fontWeight: 600 }}>{PROBLEM}</Text>
@@ -93,7 +100,7 @@ function Solution() {
     <Slide kicker="THE SOLUTION">
       <View style={{ gap: 30 }}>
         <Animate in="fade-up" inFrames={20} delay={6}>
-          <Text style={{ color: INK, fontSize: 100, fontWeight: 800, letterSpacing: -3 }}>{SOLUTION}</Text>
+          <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: 100, fontWeight: S.typography.displayWeight, letterSpacing: -3 }}>{SOLUTION}</Text>
         </Animate>
         {SOLUTION_POINTS.map((point, index) => (
           <Animate in="fade-right" inFrames={16} delay={24 + index * 12}>
@@ -111,12 +118,11 @@ function Traction() {
     <Slide kicker="TRACTION">
       <View style={{ gap: 36 }}>
         <Animate in="fade-up" inFrames={18} delay={4}>
-          <Text style={{ color: INK, fontSize: 64, fontWeight: 800 }}>{TRACTION_TITLE}</Text>
+          <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: 64, fontWeight: S.typography.displayWeight }}>{TRACTION_TITLE}</Text>
         </Animate>
         <BarChart
           categories={TRACTION_MONTHS}
           series={[{ name: "Renders", values: TRACTION_VALUES, color: ACCENT }]}
-          theme="light"
           width={width - SLIDE_PADDING * 2}
           height={Math.round(height * 0.42)}
           legend={false}
@@ -131,10 +137,10 @@ function Ask(props: Props) {
     <Slide kicker="THE ASK">
       <View style={{ gap: 44 }}>
         <Animate in="fade-up" inFrames={20} delay={6}>
-          <Text style={{ color: INK, fontSize: 120, fontWeight: 800, letterSpacing: -4 }}>{props.raise}</Text>
+          <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: 120, fontWeight: S.typography.displayWeight, letterSpacing: -4 }}>{props.raise}</Text>
         </Animate>
         <Animate in="fade-up" inFrames={18} delay={24}>
-          <CallToAction label={ASK_LABEL} theme={{ accent: ACCENT_TEXT, background: "#ffffff" }} />
+          <CallToAction label={ASK_LABEL} theme={{ accent: ACCENT_TEXT, background: S.palette.accentInk }} />
         </Animate>
       </View>
     </Slide>
@@ -153,6 +159,14 @@ function Deck(props: Props) {
   return <AbsoluteFill style={{ backgroundColor: PAPER }}>{transitionSeries(items)}</AbsoluteFill>;
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Deck {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={pitchSchema} component={Deck} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={pitchSchema} component={Styled} />
 ));

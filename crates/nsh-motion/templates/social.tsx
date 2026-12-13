@@ -14,6 +14,9 @@ import {
   TitleCard,
   Watermark,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -21,12 +24,15 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 420;
 
+const STYLE: StyleId = "tactile-candy";
+const S = stylePresets[STYLE];
+
 function Video() {
   const { width, height } = useVideoConfig();
   const unit = Math.min(width, height) / 1080;
   const format = height > width ? "reels" : height === width ? "square" : "landscape";
   return (
-    <AbsoluteFill style={{ backgroundColor: "#0b1220", backgroundImage: "linear-gradient(160deg, #0b1220 0%, #1b1f3b 100%)" }}>
+    <AbsoluteFill style={{ backgroundColor: S.palette.ground, backgroundImage: `linear-gradient(160deg, ${S.palette.ground} 0%, ${S.palette.groundAlt} 100%)` }}>
       <SafeArea format={format}>
         <Sequence from={0} durationInFrames={90}>
           <AbsoluteFill style={{ justifyContent: "center", alignItems: "center" }}>
@@ -75,6 +81,14 @@ function Video() {
   );
 }
 
+function Styled() {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} component={Styled} />
 ));

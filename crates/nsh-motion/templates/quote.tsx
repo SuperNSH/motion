@@ -10,6 +10,9 @@ import {
   interpolate,
   useCurrentFrame,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -17,10 +20,15 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 210;
 
-const PAPER = "#f4efe6";
-const INK = "#1c1917";
-const MUTED = "#78716c";
-const ACCENT = "#b45309";
+const STYLE: StyleId = "editorial-folio";
+const S = stylePresets[STYLE];
+
+const PAPER = S.palette.ground;
+const INK = S.palette.ink;
+const MUTED = S.palette.inkMuted;
+const ACCENT = S.palette.accent;
+const DISPLAY = S.typography.displayFamily;
+const BODY = S.typography.bodyFamily;
 const QUOTE_MARK = "\u201C";
 const QUOTE = "Motion should explain the change, not decorate it.";
 const AUTHOR = "Studio principle";
@@ -95,7 +103,7 @@ function Video(props: Props) {
       <View style={{ width: body, alignItems: "center", gap: STACK_GAP, transform: `scale(${push()})` }}>
         <Animate in="fade-down" inFrames={24}>
           <Idle kind="float" period={150} amount={8}>
-            <Text style={{ color: ACCENT, fontSize: MARK_SIZE, fontWeight: 800 }}>{QUOTE_MARK}</Text>
+            <Text style={{ color: ACCENT, fontFamily: DISPLAY, fontSize: MARK_SIZE, fontWeight: 600 }}>{QUOTE_MARK}</Text>
           </Idle>
         </Animate>
         <AnimatedText
@@ -106,7 +114,8 @@ function Video(props: Props) {
           delay={8}
           maxWidth={body}
           fontSize={size}
-          fontWeight={600}
+          fontFamily={DISPLAY}
+          fontWeight={S.typography.displayWeight}
           textAlign="center"
           color={INK}
         >
@@ -115,8 +124,8 @@ function Video(props: Props) {
         <Rule />
         <Animate in="fade-up" inFrames={20} delay={70}>
           <View style={{ alignItems: "center", gap: 10 }}>
-            <Text style={{ color: INK, fontSize: 38, fontWeight: 700 }}>{props.author}</Text>
-            <Text style={{ color: MUTED, fontSize: 30, fontWeight: 500 }}>{props.role}</Text>
+            <Text style={{ color: INK, fontFamily: BODY, fontSize: 38, fontWeight: 600 }}>{props.author}</Text>
+            <Text style={{ color: MUTED, fontFamily: BODY, fontSize: 30, fontWeight: 400, fontStyle: "italic" }}>{props.role}</Text>
           </View>
         </Animate>
       </View>
@@ -125,6 +134,14 @@ function Video(props: Props) {
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={quoteSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={quoteSchema} component={Styled} />
 ));

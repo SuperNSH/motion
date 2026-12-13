@@ -9,6 +9,9 @@ import {
   Starfield,
   Watermark,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -16,10 +19,13 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 240;
 
-const BACKGROUND = "#0a0a0a";
-const INK = "#fafafa";
-const MUTED = "#a1a1aa";
-const SIGNAL = "#ff3b30";
+const STYLE: StyleId = "kinetic-broadcast";
+const S = stylePresets[STYLE];
+
+const BACKGROUND = S.palette.ground;
+const INK = S.palette.ink;
+const MUTED = S.palette.inkMuted;
+const SIGNAL = S.palette.accent;
 const COUNT_LABEL = "Going live in";
 const DONE_LABEL = "Live now";
 const EYEBROW = "LAUNCH DAY";
@@ -99,6 +105,14 @@ function Video(props: Props) {
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={countdownSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={countdownSchema} component={Styled} />
 ));

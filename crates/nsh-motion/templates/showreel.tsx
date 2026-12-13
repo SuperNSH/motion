@@ -11,6 +11,9 @@ import {
   type TransitionItem,
   type TransitionType,
   type TransitionDirection,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -55,6 +58,9 @@ const SCENES: Scene[] = [
 
 const DURATION = 462;
 
+const STYLE: StyleId = "neobrutal-zine";
+const S = stylePresets[STYLE];
+
 const showreelSchema = Schema.object({
   signature: Schema.string({ maxLength: 40, default: "nsh-motion" }),
 });
@@ -95,6 +101,14 @@ function Video(props: Props) {
   return <AbsoluteFill style={{ backgroundColor: BLACK }}>{transitionSeries(items)}</AbsoluteFill>;
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={showreelSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={showreelSchema} component={Styled} />
 ));

@@ -7,6 +7,9 @@ import {
   ProgressBar,
   Schema,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -14,11 +17,14 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 420;
 
-const PAPER = "#f5f3ff";
-const INK = "#1e1b4b";
-const MUTED = "#6b6790";
-const ACCENT = "#4338ca";
-const KIND_COLORS: Record<string, string> = { Added: "#059669", Fixed: "#e11d48", Improved: "#4338ca" };
+const STYLE: StyleId = "drafting-vellum";
+const S = stylePresets[STYLE];
+
+const PAPER = S.palette.ground;
+const INK = S.palette.ink;
+const MUTED = S.palette.inkMuted;
+const ACCENT = S.palette.accent;
+const KIND_COLORS: Record<string, string> = { Added: S.palette.status.positive, Fixed: S.palette.status.negative, Improved: S.palette.status.info };
 const KICKER = "RELEASE NOTES";
 const CTA = "Full notes in CHANGELOG.md";
 const ROW_START = 72;
@@ -88,13 +94,21 @@ function Video(props: Props) {
         ))}
       </View>
       <Animate in="fade-up" inFrames={18} delay={end}>
-        <CallToAction label={CTA} theme={{ accent: ACCENT, background: "#ffffff" }} />
+        <CallToAction label={CTA} theme={{ accent: ACCENT, background: S.palette.accentInk }} />
       </Animate>
       <ProgressBar position="bottom" height={6} color={ACCENT} />
     </AbsoluteFill>
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={changelogSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={changelogSchema} component={Styled} />
 ));

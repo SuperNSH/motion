@@ -8,6 +8,9 @@ import {
   interpolateColors,
   useCurrentFrame,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -15,11 +18,19 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 450;
 
-const PAPER = "#fff1e6";
-const INK = "#1f1d2b";
-const MUTED = "#6b6780";
-const TILE_COLORS = ["#ff6b6b", "#2ec4b6", "#ffbe0b", "#7b2cbf"];
-const TILE_INK = [INK, INK, INK, "#ffffff"];
+const STYLE: StyleId = "tactile-candy";
+const S = stylePresets[STYLE];
+
+function lightness(hex: string): number {
+  const value = parseInt(hex.slice(1), 16);
+  return (0.2126 * ((value >> 16) & 255) + 0.7152 * ((value >> 8) & 255) + 0.0722 * (value & 255)) / 255;
+}
+
+const PAPER = S.palette.ground;
+const INK = S.palette.ink;
+const MUTED = S.palette.inkMuted;
+const TILE_COLORS = S.palette.series.slice(0, 4);
+const TILE_INK = TILE_COLORS.map((color) => (lightness(color) > 0.6 ? INK : "#ffffff"));
 const LETTERS = ["A", "B", "C", "D"];
 const KICKER = "QUICK QUIZ";
 const TIMER_FRAMES = 150;
@@ -27,7 +38,7 @@ const OPTIONS_IN = 30;
 const TIMER_START = 90;
 const REVEAL = TIMER_START + TIMER_FRAMES;
 const FADE_FRAMES = 12;
-const FADED_TILE = "#e6e1ec";
+const FADED_TILE = S.palette.surfaceAlt;
 const EXPLANATION = "Motion starts quickly and settles gently, so the eye reads the end as the answer.";
 
 const quizSchema = Schema.object({
@@ -80,7 +91,7 @@ function Timer(props: { width: number }) {
   const seconds = () => Math.max(0, Math.ceil((remaining() * TIMER_FRAMES) / FPS));
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 28, width: props.width }}>
-      <View style={{ width: props.width - 150, height: 18, borderRadius: 9, backgroundColor: "#f3d9c2" }}>
+      <View style={{ width: props.width - 150, height: 18, borderRadius: 9, backgroundColor: S.palette.surfaceAlt }}>
         <View style={{ width: (props.width - 150) * remaining(), height: 18, borderRadius: 9, backgroundColor: INK }} />
       </View>
       <Text style={{ color: INK, fontSize: 48, fontWeight: 800, width: 100 }}>{`${seconds()}s`}</Text>
@@ -112,7 +123,7 @@ function Video(props: Props) {
   return (
     <AbsoluteFill style={{ backgroundColor: PAPER, padding: pad, flexDirection: "column", justifyContent: "center", gap }}>
       <Animate in="fade-up" inFrames={16}>
-        <Text style={{ color: "#be123c", fontSize: 30, fontWeight: 800, letterSpacing: 6 }}>{KICKER}</Text>
+        <Text style={{ color: S.palette.accent, fontSize: 30, fontWeight: 800, letterSpacing: 6 }}>{KICKER}</Text>
       </Animate>
       <Animate in="fade-up" inFrames={18} delay={6}>
         <Text style={{ color: INK, fontSize: stacked ? (square ? 56 : 64) : 80, fontWeight: 800, letterSpacing: -1.5 }}>{props.question}</Text>
@@ -128,6 +139,14 @@ function Video(props: Props) {
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={quizSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={quizSchema} component={Styled} />
 ));

@@ -69,6 +69,58 @@ fn every_template_paints_its_middle_frame_in_every_shape() {
     }
 }
 
+const STYLED: [&str; 10] = ["quote", "news", "code", "pitch", "lyrics", "event", "social", "listicle", "explainer", "stats"];
+
+#[test]
+fn the_styled_templates_draw_from_style_presets_and_bundled_fonts() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+    let mut defaults = Vec::new();
+    for name in STYLED {
+        let source = std::fs::read_to_string(root.join(format!("{name}.tsx"))).expect("the template");
+        assert!(source.contains("stylePresets[STYLE]"), "{name} reads its style from stylePresets");
+        assert!(source.contains("<ThemeProvider theme={STYLE}>"), "{name} gives its style to the blocks");
+        for navy in ["#0b1220", "#0f172a", "#111827", "#111c31", "#05070d"] {
+            assert!(!source.contains(navy), "{name} hardcodes {navy}");
+        }
+        let line = source.lines().find(|line| line.starts_with("const STYLE: StyleId = ")).expect("a style line");
+        defaults.push(line.to_owned());
+    }
+    defaults.sort();
+    defaults.dedup();
+    assert!(defaults.len() >= 8, "the styled templates default to at least eight styles: {defaults:?}");
+}
+
+#[test]
+fn init_style_scaffolds_a_template_in_that_art_style() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut stills = Vec::new();
+    for style in ["editorial-folio", "kinetic-broadcast"] {
+        let project = dir.path().join(style);
+        let output = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
+            .args(["init", "--template", "product", "--style", style])
+            .arg(&project)
+            .output()
+            .expect("the CLI starts");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let source = std::fs::read_to_string(project.join("video.tsx")).expect("video.tsx");
+        assert!(source.contains(&format!("const STYLE: StyleId = \"{style}\";")), "{source}");
+        let still = project.join("middle.png");
+        let mut job = StillJob::new(project.join("video.tsx"), &still);
+        job.frame = Template::Product.info().frames / 2;
+        job.scale = SCALE;
+        render_still(&job).unwrap_or_else(|error| panic!("{style}: {error}"));
+        stills.push(decode_png(&still).2);
+    }
+    assert!(stills[0] != stills[1], "two styles paint two different frames");
+    let refused = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
+        .args(["init", "--style", "vaporwave"])
+        .arg(dir.path().join("refused"))
+        .output()
+        .expect("the CLI starts");
+    assert!(!refused.status.success(), "an unknown style is refused");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("tactile-candy"), "the error lists the styles");
+}
+
 #[test]
 fn init_list_prints_each_template_with_its_description_and_writes_nothing() {
     let dir = tempfile::tempdir().expect("a temp dir");

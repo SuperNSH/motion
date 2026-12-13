@@ -1,6 +1,31 @@
 # Templates
 
-`nsh-motion init` writes a `video.tsx` from one of 20 starter compositions. `--template NAME` picks it and `--format 16:9|9:16|1:1` picks the frame. `nsh-motion init --list` prints every name with its length and a line on what it shows, and writes nothing.
+`nsh-motion init` writes a `video.tsx` from one of 20 starter compositions. `--template NAME` picks it and `--format 16:9|9:16|1:1` picks the frame. `nsh-motion init --list` prints every name with its length and a line on what it shows, and writes nothing. `--style NAME` starts it in one of the ten art styles from `stylePresets`; each template has its own default, set by the `const STYLE` line near its top.
+
+Every template reads its colours and fonts from `const S = stylePresets[STYLE]` and wraps its root in `<ThemeProvider theme={STYLE}>`, so blocks, charts and captions follow the same style. Change the `STYLE` line, or scaffold with `--style`, to restyle the whole video. The defaults:
+
+| Template | Default style |
+|---|---|
+| `bar-race` | `risograph-cobalt` |
+| `blank` | `swiss-precision` |
+| `captions` | `signal-magazine` |
+| `changelog` | `drafting-vellum` |
+| `chart` | `swiss-precision` |
+| `code` | `drafting-vellum` |
+| `countdown` | `kinetic-broadcast` |
+| `event` | `broadside-poster` |
+| `explainer` | `atelier-bloom` |
+| `listicle` | `risograph-cobalt` |
+| `lyrics` | `neobrutal-zine` |
+| `news` | `kinetic-broadcast` |
+| `pitch` | `swiss-precision` |
+| `podcast` | `atelier-bloom` |
+| `product` | `signal-magazine` |
+| `quiz` | `tactile-candy` |
+| `quote` | `editorial-folio` |
+| `showreel` | `neobrutal-zine` |
+| `social` | `tactile-candy` |
+| `stats` | `signal-magazine` |
 
 Every template renders its middle frame in all three frame shapes (`crates/nsh-motion/tests/features/templates.rs`). Each sets its size in two `const` lines at the top and reads its text and colours from constants; the 14 newer templates also validate their props with a `Schema`. Each one mounts a single `<Composition>`.
 

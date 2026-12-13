@@ -11,6 +11,9 @@ import {
   interpolate,
   useCurrentFrame,
   useVideoConfig,
+  stylePresets,
+  ThemeProvider,
+  type StyleId,
 } from "nsh-motion";
 
 const WIDTH = 1920;
@@ -18,9 +21,13 @@ const HEIGHT = 1080;
 const FPS = 30;
 const DURATION = 480;
 
-const BACKGROUND = "#0f1115";
-const INK = "#e5e7eb";
-const ACCENT = "#5eead4";
+const STYLE: StyleId = "drafting-vellum";
+const S = stylePresets[STYLE];
+
+const BACKGROUND = S.palette.ground;
+const INK = S.palette.ink;
+const ACCENT = S.palette.accent;
+const DISPLAY = S.typography.displayFamily;
 const THEME = "dracula";
 const FILE = "render.tsx";
 const EYEBROW = "WALKTHROUGH";
@@ -71,7 +78,7 @@ function Outro(props: { frames: number; size: number; pad: number }) {
     <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", padding: props.pad }}>
       <View style={{ transform: `scale(${push()})` }}>
         <Animate in="fade-up" inFrames={18}>
-          <Text style={{ color: INK, fontSize: props.size, fontWeight: 700, letterSpacing: -1.5, textAlign: "center" }}>{OUTRO}</Text>
+          <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: props.size, fontWeight: S.typography.displayWeight, letterSpacing: -1.5, textAlign: "center" }}>{OUTRO}</Text>
         </Animate>
       </View>
     </AbsoluteFill>
@@ -94,8 +101,8 @@ function Video(props: Props) {
           <Animate out="fade" outFrames={12}>
             <Animate in="fade-up" inFrames={18}>
               <View style={{ gap: 14 }}>
-                <Text style={{ color: ACCENT, fontSize: 28, fontWeight: 700, letterSpacing: 6 }}>{EYEBROW}</Text>
-                <Text style={{ color: INK, fontSize: stacked ? 60 : 72, fontWeight: 700, letterSpacing: -1.5 }}>{props.title}</Text>
+                <Text style={{ color: ACCENT, fontFamily: S.typography.monoFamily, fontSize: 28, fontWeight: 500, letterSpacing: 6 }}>{EYEBROW}</Text>
+                <Text style={{ color: INK, fontFamily: DISPLAY, fontSize: stacked ? 60 : 72, fontWeight: S.typography.displayWeight, letterSpacing: -1.5 }}>{props.title}</Text>
               </View>
             </Animate>
           </Animate>
@@ -122,6 +129,14 @@ function Video(props: Props) {
   );
 }
 
+function Styled(props: Props) {
+  return (
+    <ThemeProvider theme={STYLE}>
+      <Video {...props} />
+    </ThemeProvider>
+  );
+}
+
 mount(() => (
-  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={codeSchema} component={Video} />
+  <Composition id="main" width={WIDTH} height={HEIGHT} fps={FPS} durationInFrames={DURATION} schema={codeSchema} component={Styled} />
 ));
