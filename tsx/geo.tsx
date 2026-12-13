@@ -2175,9 +2175,10 @@ export function FlowChart(props: FlowChartProps) {
   });
   const labels = props.nodes.map((node) => String(node.label));
   const colors = props.nodes.map((node, index) => colorOrOf(component, "nodes[" + index + "].color", node.color, theme.accents[index % theme.accents.length]));
+  let flowPlan: ReturnType<typeof layoutFlow> | null = null;
   return diagramCanvas(width, height, (cx) => {
     const p = progress();
-    const plan = layoutFlow(cx, labels, pairs, layout, direction === "TB", width, height);
+    const plan = (flowPlan ??= layoutFlow(cx, labels, pairs, layout, direction === "TB", width, height));
     const nodeAmount = (index: number): number => partOf(p, plan.rankOf[index] ?? 0, plan.boxes.length);
     const edgeAmount = (edge: number): number => clamp01((p - 0.35 - 0.35 * (edge / Math.max(1, pairs.length))) / 0.3);
     plan.screenRoutes.forEach((points, edge) => {
@@ -2281,6 +2282,8 @@ export function OrgChart(props: OrgChartProps) {
   const depthOrder = nodes.map((_, index) => index).sort((a, b) => nodes[a].depth - nodes[b].depth || a - b);
   const rankOf = new Map<number, number>();
   depthOrder.forEach((index, at) => rankOf.set(index, at));
+  const fittedNames: string[] = [];
+  const fittedTitles: string[] = [];
   return diagramCanvas(width, height, (cx) => {
     const p = progress();
     parents.forEach(([from, to]) => {
@@ -2328,11 +2331,15 @@ export function OrgChart(props: OrgChartProps) {
       cx.textBaseline = "middle";
       cx.fillStyle = theme.ink;
       cx.font = "700 " + nameSize + "px " + FONT;
-      cx.fillText(ellipsize(cx, entry.node.name, textWidth, nameSize, 700), textLeft, shifted.y + shifted.height * (entry.node.title === undefined ? 0.5 : 0.36));
+      fittedNames[index] ??= ellipsize(cx, entry.node.name, textWidth, nameSize, 700);
+      cx.font = "700 " + nameSize + "px " + FONT;
+      cx.fillText(fittedNames[index], textLeft, shifted.y + shifted.height * (entry.node.title === undefined ? 0.5 : 0.36));
       if (entry.node.title !== undefined) {
         cx.fillStyle = theme.muted;
         cx.font = "500 " + titleSize + "px " + FONT;
-        cx.fillText(ellipsize(cx, entry.node.title, textWidth, titleSize, 500), textLeft, shifted.y + shifted.height * 0.66);
+        fittedTitles[index] ??= ellipsize(cx, entry.node.title, textWidth, titleSize, 500);
+        cx.font = "500 " + titleSize + "px " + FONT;
+        cx.fillText(fittedTitles[index], textLeft, shifted.y + shifted.height * 0.66);
       }
       cx.globalAlpha = 1;
     });
@@ -2465,6 +2472,7 @@ export function MindMap(props: MindMapProps) {
   const order = nodes.map((_, index) => index).sort((a, b) => nodes[a].depth - nodes[b].depth || a - b);
   const rankOf = new Map<number, number>();
   order.forEach((index, at) => rankOf.set(index, at));
+  const labelWidths: number[] = [];
   return diagramCanvas(width, height, (cx) => {
     const p = progress();
     nodes.forEach((entry, index) => {
@@ -2489,7 +2497,8 @@ export function MindMap(props: MindMapProps) {
       if (amount <= 0) return;
       const at = placed[index];
       const size = sizeOfNode(entry.depth) * fitted;
-      const textWidth = measureOf(cx, entry.label, size);
+      const textWidth = (labelWidths[index] ??= measureOf(cx, entry.label, size));
+      cx.font = "600 " + size + "px " + FONT;
       const boxWidth = textWidth + size * 1.6;
       const boxHeight = size * 2.1;
       const box = { x: at.x - boxWidth / 2, y: at.y - boxHeight / 2, width: boxWidth, height: boxHeight };
@@ -2575,6 +2584,15 @@ export function Sankey(props: SankeyProps) {
     targetSlot[link.to] += thickness;
     return { link, sy, ty, thickness, sx: sourceBox.x + nodeWidth, tx: targetBox.x };
   });
+  const ribbons = linkBands.map((band) => {
+    const mid = (band.sx + band.tx) / 2;
+    return {
+      top0: cubic({ x: band.sx, y: band.sy - band.thickness / 2 }, { x: mid, y: band.sy - band.thickness / 2 }, { x: mid, y: band.ty - band.thickness / 2 }, { x: band.tx, y: band.ty - band.thickness / 2 }, 32),
+      bottom0: cubic({ x: band.tx, y: band.ty + band.thickness / 2 }, { x: mid, y: band.ty + band.thickness / 2 }, { x: mid, y: band.sy + band.thickness / 2 }, { x: band.sx, y: band.sy + band.thickness / 2 }, 32),
+    };
+  });
+  const labelWidths: number[] = [];
+  const fittedLabels: string[] = [];
   return diagramCanvas(width, height, (cx) => {
     const p = progress();
     linkBands.forEach((band, index) => {
@@ -2586,9 +2604,7 @@ export function Sankey(props: SankeyProps) {
       cx.beginPath();
       cx.rect(0, 0, edge, height);
       cx.clip();
-      const mid = (band.sx + band.tx) / 2;
-      const top0 = cubic({ x: band.sx, y: band.sy - band.thickness / 2 }, { x: mid, y: band.sy - band.thickness / 2 }, { x: mid, y: band.ty - band.thickness / 2 }, { x: band.tx, y: band.ty - band.thickness / 2 }, 32);
-      const bottom0 = cubic({ x: band.tx, y: band.ty + band.thickness / 2 }, { x: mid, y: band.ty + band.thickness / 2 }, { x: mid, y: band.sy + band.thickness / 2 }, { x: band.sx, y: band.sy + band.thickness / 2 }, 32);
+      const { top0, bottom0 } = ribbons[index];
       cx.beginPath();
       top0.forEach((point, at) => (at === 0 ? cx.moveTo(point.x, point.y) : cx.lineTo(point.x, point.y)));
       bottom0.forEach((point) => cx.lineTo(point.x, point.y));
@@ -2612,17 +2628,22 @@ export function Sankey(props: SankeyProps) {
       cx.globalAlpha = amount;
       cx.font = "600 22px " + FONT;
       const text = node.label;
-      const textWidth = measureOf(cx, text, 22);
+      const textWidth = (labelWidths[index] ??= measureOf(cx, text, 22));
+      cx.font = "600 22px " + FONT;
       const y = box.y + box.height / 2;
       cx.textBaseline = "middle";
       if (column[index] === 0) {
         cx.textAlign = "right";
         cx.fillStyle = theme.ink;
-        cx.fillText(ellipsize(cx, text, labelRoom - 16, 22), box.x - 12, y);
+        fittedLabels[index] ??= ellipsize(cx, text, labelRoom - 16, 22);
+        cx.font = "600 22px " + FONT;
+        cx.fillText(fittedLabels[index], box.x - 12, y);
       } else if (column[index] === columns - 1) {
         cx.textAlign = "left";
         cx.fillStyle = theme.ink;
-        cx.fillText(ellipsize(cx, text, labelRoom - 16, 22), box.x + nodeWidth + 12, y);
+        fittedLabels[index] ??= ellipsize(cx, text, labelRoom - 16, 22);
+        cx.font = "600 22px " + FONT;
+        cx.fillText(fittedLabels[index], box.x + nodeWidth + 12, y);
       } else {
         pill(cx, box.x + nodeWidth + 8, y - 17, textWidth + 20, 34, withAlpha(theme.surface, 0.9));
         cx.textAlign = "left";

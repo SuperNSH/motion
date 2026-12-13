@@ -1,4 +1,4 @@
-import { Canvas } from "nsh";
+import { Canvas, computed, OffscreenCanvas } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { FrameContext } from "./host";
 import { ambientStyle, isStylePreset, toChartTheme, type CustomChartPalette, type StylePreset } from "./styles";
@@ -263,6 +263,18 @@ function chartCanvas(width: number, height: number, paint: (cx: CanvasRenderingC
     }
   };
   return <Canvas style={{ width, height }} draw={draw} />;
+}
+
+let measuring: CanvasRenderingContext2D | null = null;
+
+// why: nsh's computed runs once at creation, before any Canvas context exists; OffscreenCanvas shares the text engine.
+function layoutCache<T extends { ink: Ink }>(box: Box, build: (cx: CanvasRenderingContext2D, box: Box) => T): () => T {
+  const value = computed(() => build((measuring ??= new OffscreenCanvas(1, 1).getContext("2d")), box));
+  return () => {
+    const layout = value();
+    chartFont = layout.ink.font;
+    return layout;
+  };
 }
 
 function hexRgb(hex: string): [number, number, number] {
@@ -1168,7 +1180,8 @@ export function BarChart(props: BarChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => paintBars(cx, box, barModel(props), progress()));
+  const layout = layoutCache({ width, height }, () => barModel(props));
+  return chartCanvas(width, height, (cx, box) => paintBars(cx, box, layout(), progress()));
 }
 
 export type LineChartProps = ChartBaseProps & {
@@ -1350,7 +1363,8 @@ export function LineChart(props: LineChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => paintLines(cx, box, lineModel(name, props, false, false), progress()));
+  const layout = layoutCache({ width, height }, () => lineModel(name, props, false, false));
+  return chartCanvas(width, height, (cx, box) => paintLines(cx, box, layout(), progress()));
 }
 
 export function AreaChart(props: AreaChartProps) {
@@ -1358,8 +1372,8 @@ export function AreaChart(props: AreaChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) =>
-    paintLines(cx, box, lineModel(name, props, true, props.stacked === true), progress()));
+  const layout = layoutCache({ width, height }, () => lineModel(name, props, true, props.stacked === true));
+  return chartCanvas(width, height, (cx, box) => paintLines(cx, box, layout(), progress()));
 }
 
 export type SparklineProps = {
@@ -1425,7 +1439,7 @@ export function ScatterChart(props: ScatterChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.series) || props.series.length === 0) fail(name, "needs at least one series");
     const series = props.series.map((item, index) => {
@@ -1446,6 +1460,10 @@ export function ScatterChart(props: ScatterChartProps) {
       : autoTicks(ys, false, 5);
     const showLegend = props.legend ?? series.length >= 2;
     const chrome = chromeOf(props, showLegend ? series.map((item) => ({ name: item.name, color: item.color })) : []);
+    return { ink, series, xs, ys, yTicks, showLegend, chrome };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, series, xs, ys, yTicks, showLegend, chrome } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const tickRoom = widestOf(cx, yTicks.values.map((value) => tickText(value, yTicks, props.valueFormat)), TICK_SIZE);
     const rect: Rect = {
@@ -1496,7 +1514,7 @@ export function PieChart(props: PieChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.data) || props.data.length === 0) fail(name, "needs at least one slice");
     const slices = props.data.map((datum, index) => {
@@ -1518,6 +1536,10 @@ export function PieChart(props: PieChartProps) {
       fail(name, "donut must be true or a fraction from 0 up to 1, not " + String(props.donut));
     }
     const chrome = chromeOf(props, []);
+    return { ink, slices, total, donut, chrome };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, slices, total, donut, chrome } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const legendRow = 44;
     const legendHeight = slices.length * legendRow + 16;
@@ -1916,7 +1938,7 @@ export function RadarChart(props: RadarChartProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 640);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.axes) || props.axes.length < 3) {
       fail(name, "needs at least three axes, not " + (props.axes ?? []).length);
@@ -1934,6 +1956,10 @@ export function RadarChart(props: RadarChartProps) {
     const showLegend = props.legend ?? series.length >= 2;
     const chrome = chromeOf(props, showLegend ? series.map((item) => ({ name: item.name, color: item.color })) : []);
     const top = ticks.max;
+    return { ink, axes, series, values, lowest, peak, ticks, showLegend, chrome, top };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, axes, series, values, lowest, peak, ticks, showLegend, chrome, top } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const centerX = box.width / 2;
     const centerY = (header[0] + header[1]) / 2;
@@ -1992,7 +2018,7 @@ export function Heatmap(props: HeatmapProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 640);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.rows) || !Array.isArray(props.columns) || !Array.isArray(props.values)) {
       fail(name, "rows, columns and values must be arrays");
@@ -2042,6 +2068,10 @@ export function Heatmap(props: HeatmapProps) {
     };
     const showCells = props.cellLabels ?? rows.length * columns.length <= 60;
     const chrome = chromeOf(props, []);
+    return { ink, rows, columns, values, mode, finite, center, colorOfCell, showCells, chrome, low, high };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, rows, columns, values, mode, finite, center, colorOfCell, showCells, chrome, low, high } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const rowRoom = Math.min(260, widestOf(cx, rows, LABEL_SIZE) + 4);
     const rect: Rect = {
@@ -2221,7 +2251,7 @@ export function Treemap(props: TreemapProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.data) || props.data.length === 0) fail(name, "needs at least one item");
     const items = props.data.map((datum, index) => {
@@ -2232,6 +2262,10 @@ export function Treemap(props: TreemapProps) {
     const total = items.reduce((sum, item) => sum + item.value, 0);
     const chrome = chromeOf(props, []);
     const sorted = items.filter((item) => item.value > 0).sort((a, b) => b.value - a.value);
+    return { ink, items, total, chrome, sorted };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, items, total, chrome, sorted } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const area = { left: PAD, top: header[0], right: box.width - PAD, bottom: header[1] };
     checkRect(name, area, box);
@@ -2277,7 +2311,7 @@ export function Funnel(props: FunnelProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 540);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.stages) || props.stages.length === 0) fail(name, "needs at least one stage");
     const stages = props.stages.map((stage, index) => {
@@ -2289,6 +2323,10 @@ export function Funnel(props: FunnelProps) {
     if (!(peak > 0)) fail(name, "every stage is zero; at least one needs a value above zero");
     const ramp = ink.light ? [3, 11] : [2, 10];
     const chrome = chromeOf(props, []);
+    return { ink, stages, peak, ramp, chrome };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, stages, peak, ramp, chrome } = layout();
     const header = drawChrome(cx, box, ink, chrome);
     const labelWidth = box.width * 0.24;
     const notes = stages.map((stage, row) =>
@@ -2629,7 +2667,7 @@ export function FunctionPlot(props: FunctionPlotProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 640);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (typeof props.fn !== "function") fail(name, "fn must be a function of x, not " + String(props.fn));
     const x = props.x ?? [-5, 5];
@@ -2657,6 +2695,10 @@ export function FunctionPlot(props: FunctionPlotProps) {
     const draw = props.draw ?? true;
     const color = hexOf(name, "color", props.color ?? ink.categorical[0]);
     const grid = props.grid ?? true;
+    return { ink, x, samples, sample, yRange, plane, rect, toPixel, jump, runs, chrome, draw, color, grid };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, x, samples, sample, yRange, plane, rect, toPixel, jump, runs, chrome, draw, color, grid } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     paintPlane(cx, ink, plane, amount, grid);
@@ -2682,7 +2724,7 @@ export function ParametricPlot(props: ParametricPlotProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 640);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (typeof props.fn !== "function") fail(name, "fn must be a function of t, not " + String(props.fn));
     const range = props.t ?? [0, Math.PI * 2];
@@ -2708,6 +2750,10 @@ export function ParametricPlot(props: ParametricPlotProps) {
     const chrome = chromeOf(props, []);
     const color = hexOf(name, "color", props.color ?? ink.categorical[0]);
     const showGrid = props.grid ?? true;
+    return { ink, range, samples, sample, probe, xRange, yRange, plane, rect, toPixel, jump, runs, chrome, color, showGrid };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, range, samples, sample, probe, xRange, yRange, plane, rect, toPixel, jump, runs, chrome, color, showGrid } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     paintPlane(cx, ink, plane, amount, showGrid);
@@ -2731,7 +2777,7 @@ export function VectorField(props: VectorFieldProps) {
   const width = sizeOf(name, "width", props.width, 960);
   const height = sizeOf(name, "height", props.height, 640);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (typeof props.field !== "function") fail(name, "field must be a function of (x, y), not " + String(props.field));
     const x = props.x ?? [-5, 5];
@@ -2765,6 +2811,10 @@ export function VectorField(props: VectorFieldProps) {
     const peak = Math.max(1e-12, ...samples.map((sample) => sample.magnitude));
     const longest = Math.min(cellWidth, cellHeight) * 0.9;
     const chrome = chromeOf(props, []);
+    return { ink, x, y, plane, columns, rows, cellWidth, cellHeight, samples, peak, longest, chrome };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, x, y, plane, columns, rows, cellWidth, cellHeight, samples, peak, longest, chrome } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     paintPlane(cx, ink, plane, amount, false);
@@ -2981,7 +3031,7 @@ export function FlowDiagram(props: FlowDiagramProps) {
   const nodeWidth = sizeOf(name, "nodeWidth", props.nodeWidth, 200);
   const nodeHeight = sizeOf(name, "nodeHeight", props.nodeHeight, 84);
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
-  return chartCanvas(width, height, (cx, box) => {
+  const layout = layoutCache({ width, height }, (cx, box) => {
     const ink = inkOf(name, props.theme);
     if (!Array.isArray(props.nodes) || props.nodes.length === 0) fail(name, "needs at least one node");
     const direction = props.direction ?? "horizontal";
@@ -3111,6 +3161,10 @@ export function FlowDiagram(props: FlowDiagramProps) {
       return { start, end, c1, c2, curve, length: totalSpan(curve, lengthSpan) };
     });
     const chrome = chromeOf(props, []);
+    return { ink, direction, index, edges, count, state, back, visit, forward, layer, layers, columns, position, frame, top, bottom, horizontal, mainLength, crossLength, chromeHeight, along, across, widest, centers, routes, chrome };
+  });
+  return chartCanvas(width, height, (cx, box) => {
+    const { ink, direction, index, edges, count, state, back, visit, forward, layer, layers, columns, position, frame, top, bottom, horizontal, mainLength, crossLength, chromeHeight, along, across, widest, centers, routes, chrome } = layout();
     drawChrome(cx, box, ink, chrome);
     const amount = progress();
     const labelRoom = Math.max(60, layers > 1 ? mainLength / (layers - 1) - (horizontal ? nodeWidth : nodeHeight) - 16 : 220);

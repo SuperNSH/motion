@@ -655,11 +655,12 @@ export function Icon(props: IconProps) {
   }
   const path = textOf("Icon", "path", props.path);
   const progress = () => (drawFrames > 0 ? ramp(parent.frame(), 0, drawFrames) : 1);
+  let iconShape: Path2D | null = null;
   return (
     <Canvas
       style={{ width: size, height: size, opacity: leave(parent.frame(), duration), ...props.style }}
       draw={(context, canvas) => {
-        const shape = new Path2D(path);
+        const shape = (iconShape ??= new Path2D(path));
         context.save();
         context.scale(canvas.width / 24, canvas.height / 24);
         context.strokeStyle = color;
@@ -1305,16 +1306,18 @@ export function Cursor(props: CursorProps) {
   const color = props.color ?? "#ffffff";
   rgbaOf("Cursor", "color", color);
   const duration = durationOf("Cursor", props.durationInFrames);
+  const origins = clicks.map((clickFrame) => positionAt(path, clickFrame));
+  let arrowShape: Path2D | null = null;
   return (
     <Overlay
       style={{ opacity: leave(parent.frame(), duration) }}
       draw={(context) => {
         const frame = parent.frame();
-        clicks.forEach((clickFrame) => {
+        clicks.forEach((clickFrame, index) => {
           const age = frame - clickFrame;
           if (age < 0 || age > RIPPLE_FRAMES) return;
           const progress = age / RIPPLE_FRAMES;
-          const origin = positionAt(path, clickFrame);
+          const origin = origins[index];
           context.beginPath();
           context.arc(origin.x, origin.y, px(18) + px(60) * Easing.out(Easing.cubic)(progress), 0, Math.PI * 2);
           context.strokeStyle = tint(theme.accent, 1 - progress);
@@ -1329,7 +1332,7 @@ export function Cursor(props: CursorProps) {
         context.strokeStyle = "#0f172a";
         context.lineWidth = 1.6;
         context.lineJoin = "round";
-        const arrow = new Path2D(PATH_CURSOR);
+        const arrow = (arrowShape ??= new Path2D(PATH_CURSOR));
         context.fill(arrow);
         context.stroke(arrow);
         context.restore();
@@ -1375,6 +1378,13 @@ export function Connector(props: ConnectorProps) {
       y: u * u * from.y + 2 * u * t * control.y + t * t * to.y,
     };
   };
+  const reach = Math.hypot(to.x - control.x, to.y - control.y) || 1;
+  const heading = { x: (to.x - control.x) / reach, y: (to.y - control.y) / reach };
+  const head = px(26);
+  const tip = [
+    { x: to.x - heading.x * head - heading.y * head * 0.5, y: to.y - heading.y * head + heading.x * head * 0.5 },
+    { x: to.x - heading.x * head + heading.y * head * 0.5, y: to.y - heading.y * head - heading.x * head * 0.5 },
+  ];
   return (
     <Overlay
       style={{ opacity: leave(parent.frame(), duration) }}
@@ -1395,15 +1405,11 @@ export function Connector(props: ConnectorProps) {
         context.arc(from.x, from.y, lineWidth * 1.6, 0, Math.PI * 2);
         context.fill();
         if (arrow) {
-          const length = Math.hypot(to.x - control.x, to.y - control.y) || 1;
-          const dx = (to.x - control.x) / length;
-          const dy = (to.y - control.y) / length;
-          const head = px(26);
           context.globalAlpha = ramp(progress, 0.9, 0.1);
           context.beginPath();
           context.moveTo(to.x, to.y);
-          context.lineTo(to.x - dx * head - dy * head * 0.5, to.y - dy * head + dx * head * 0.5);
-          context.lineTo(to.x - dx * head + dy * head * 0.5, to.y - dy * head - dx * head * 0.5);
+          context.lineTo(tip[0].x, tip[0].y);
+          context.lineTo(tip[1].x, tip[1].y);
           context.closePath();
           context.fill();
           context.globalAlpha = 1;
@@ -2337,21 +2343,22 @@ export function Marquee(props: MarqueeProps) {
   const duration = durationOf("Marquee", props.durationInFrames);
   const segments = items.flatMap((item) => [item, "•"]);
   const gap = size * 0.45;
+  let advances: number[] | null = null;
   return (
     <Canvas
       style={{ width: "100%", height: Math.round(size * 1.7), opacity: leave(parent.frame(), duration), ...props.style }}
       draw={(context, canvas) => {
         context.font = `${weight} ${size}px ${theme.fontFamily}`;
         context.textBaseline = "middle";
-        const advances = segments.map((segment) => context.measureText(segment).width + gap);
-        const cycle = Math.max(1, advances.reduce((sum, value) => sum + value, 0));
+        const widths = (advances ??= segments.map((segment) => context.measureText(segment).width + gap));
+        const cycle = Math.max(1, widths.reduce((sum, value) => sum + value, 0));
         const offset = (parent.frame() * speed) % cycle;
         for (let base = -offset; base < canvas.width; base += cycle) {
           let x = base;
           segments.forEach((segment, index) => {
             context.fillStyle = index % 2 === 0 ? theme.foreground : theme.accent;
             context.fillText(segment, x, canvas.height / 2);
-            x += advances[index];
+            x += widths[index];
           });
         }
         const fade = canvas.width * 0.14;
@@ -2438,6 +2445,7 @@ export function QrCode(props: QrCodeProps) {
   const modules = matrix.length + quiet * 2;
   if (size < modules) fail("QrCode", `size must be at least ${modules} pixels, one per module; got ${describe(requested)}`);
   const duration = durationOf("QrCode", props.durationInFrames);
+  const dark = matrix.flatMap((row, rowIndex) => row.flatMap((on, colIndex) => (on ? [[colIndex, rowIndex] as const] : [])));
   return (
     <Canvas
       style={{ width: size, height: size, opacity: presence(parent.frame(), duration), ...props.style }}
@@ -2448,11 +2456,7 @@ export function QrCode(props: QrCodeProps) {
         context.fillRect(0, 0, canvas.width, canvas.height);
         context.fillStyle = foreground;
         context.beginPath();
-        matrix.forEach((row, rowIndex) =>
-          row.forEach((dark, colIndex) => {
-            if (dark) context.rect(origin + colIndex * cell, origin + rowIndex * cell, cell, cell);
-          }),
-        );
+        for (const [colIndex, rowIndex] of dark) context.rect(origin + colIndex * cell, origin + rowIndex * cell, cell, cell);
         context.fill();
       }}
     />
