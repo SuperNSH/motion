@@ -1,6 +1,18 @@
-export type CaptionWord = { text: string; startMs: number; endMs: number };
+export type CaptionMetadata = Record<string, unknown>;
 
-export type CaptionCue = { startMs: number; endMs: number; text: string };
+export type CaptionWord = {
+  text: string;
+  startMs: number;
+  endMs: number;
+  confidence?: number;
+  speaker?: string;
+  metadata?: CaptionMetadata;
+  spaceBefore?: boolean;
+};
+
+export type CaptionCue = { startMs: number; endMs: number; text: string; speaker?: string; metadata?: CaptionMetadata };
+
+type WordFields = Pick<CaptionWord, "confidence" | "speaker" | "metadata" | "spaceBefore">;
 
 export type ChunkCaptionsOptions = { maxChars?: number; maxMs?: number; gapMs?: number };
 
@@ -112,6 +124,7 @@ function breaksCue(group: CaptionWord[], word: CaptionWord, maxChars: number, ma
   const last = group[group.length - 1];
   const groupEnd = Math.max(...group.map((item) => item.endMs));
   return (
+    (word.speaker !== undefined && last.speaker !== undefined && word.speaker !== last.speaker) ||
     word.startMs < last.startMs ||
     word.startMs - groupEnd > gapMs ||
     word.endMs - group[0].startMs > maxMs ||
@@ -120,19 +133,22 @@ function breaksCue(group: CaptionWord[], word: CaptionWord, maxChars: number, ma
 }
 
 function cueOf(group: CaptionWord[]): CaptionCue {
+  const speaker = group[0].speaker;
   return {
     startMs: group[0].startMs,
     endMs: Math.max(...group.map((word) => word.endMs)),
     text: textOf(group),
+    ...(speaker !== undefined && group.every((word) => word.speaker === speaker) ? { speaker } : {}),
   };
 }
 
 function textOf(words: CaptionWord[]): string {
-  return words.reduce((text, word) => (text === "" ? word.text : joinText(text, word.text)), "");
+  return words.reduce((text, word) => (text === "" ? word.text : joinText(text, word)), "");
 }
 
-function joinText(before: string, after: string): string {
-  return JOINED_BEFORE.test(before) && JOINED_AFTER.test(after) ? before + after : `${before} ${after}`;
+function joinText(before: string, word: CaptionWord): string {
+  const glued = word.spaceBefore === undefined ? JOINED_BEFORE.test(before) && JOINED_AFTER.test(word.text) : !word.spaceBefore;
+  return glued ? before + word.text : `${before} ${word.text}`;
 }
 
 function timingOf(cue: CaptionCue, index: number, format: string, separator: string): string {
@@ -173,26 +189,55 @@ function segmentWords(value: unknown, format: string): CaptionWord[] {
   return listOf(value, format, "segments").flatMap((item, index) => {
     const segment = recordOf(item, format, `segments[${index}]`);
     const path = `segments[${index}]`;
-    if (segment.words !== undefined) return timedWords(segment.words, format, `${path}.words`, "word");
+    const fields = fieldsOf(segment, format, path, {});
+    if (segment.words !== undefined) return timedWords(segment.words, format, `${path}.words`, "word", { speaker: fields.speaker });
     const startMs = millisOf(segment, "start", format, path);
     const endMs = Math.max(startMs, millisOf(segment, "end", format, path));
-    return sharedWords(stringOf(segment, "text", format, path), startMs, endMs);
+    return sharedWords(stringOf(segment, "text", format, path), startMs, endMs, fields);
   });
 }
 
-function timedWords(value: unknown, format: string, path: string, textKey: string): CaptionWord[] {
+function timedWords(value: unknown, format: string, path: string, textKey: string, inherited: WordFields = {}): CaptionWord[] {
   return listOf(value, format, path).flatMap((item, index) => {
     const where = `${path}[${index}]`;
     const entry = recordOf(item, format, where);
     const startMs = millisOf(entry, "start", format, where);
     const endMs = Math.max(startMs, millisOf(entry, "end", format, where));
-    return sharedWords(stringOf(entry, textKey, format, where), startMs, endMs);
+    return sharedWords(stringOf(entry, textKey, format, where), startMs, endMs, fieldsOf(entry, format, where, inherited));
   });
 }
 
-function sharedWords(text: string, startMs: number, endMs: number): CaptionWord[] {
+function fieldsOf(entry: Record<string, unknown>, format: string, where: string, inherited: WordFields): WordFields {
+  const fields: WordFields = {};
+  const logprob = entry.logprob;
+  const confidence = entry.confidence ?? entry.probability ?? (typeof logprob === "number" ? Math.exp(logprob) : undefined);
+  if (confidence !== undefined) {
+    if (typeof confidence !== "number" || !(confidence >= 0 && confidence <= 1)) {
+      throw new Error(`${format}: ${where}.confidence must be a number from 0 to 1; got ${describe(confidence)}`);
+    }
+    fields.confidence = confidence;
+  }
+  const speaker = entry.speaker ?? entry.speaker_id ?? inherited.speaker;
+  if (speaker !== undefined) {
+    if (typeof speaker !== "string") throw new Error(`${format}: ${where}.speaker must be a string; got ${describe(speaker)}`);
+    fields.speaker = speaker;
+  }
+  if (entry.metadata !== undefined) fields.metadata = recordOf(entry.metadata, format, `${where}.metadata`);
+  if (entry.spaceBefore !== undefined) {
+    if (typeof entry.spaceBefore !== "boolean") {
+      throw new Error(`${format}: ${where}.spaceBefore must be true or false; got ${describe(entry.spaceBefore)}`);
+    }
+    fields.spaceBefore = entry.spaceBefore;
+  }
+  return fields;
+}
+
+function sharedWords(text: string, startMs: number, endMs: number, fields: WordFields = {}): CaptionWord[] {
   const tokens = Array.from(text.matchAll(UNIT), (match) => match[0]);
-  return shareTime(tokens, startMs, endMs);
+  const { spaceBefore, ...shared } = fields;
+  return shareTime(tokens, startMs, endMs).map((word, index) =>
+    index === 0 && spaceBefore !== undefined ? { ...word, ...shared, spaceBefore } : { ...word, ...shared },
+  );
 }
 
 function shareTime(tokens: string[], startMs: number, endMs: number): CaptionWord[] {

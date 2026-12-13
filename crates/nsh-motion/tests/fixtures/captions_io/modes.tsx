@@ -31,6 +31,18 @@ mount(() => [
   <Composition id="page-explicit" {...size} component={() => <Stage mode="page" preset="bold" />} />,
   <Composition id="upcoming" {...size} component={() => <Stage upcomingStyle={{ color: "#ff0000" }} />} />,
   <Composition
+    id="metadata"
+    {...size}
+    component={() => (
+      <Stage
+        words={[{ text: "ONE", startMs: 0, endMs: 1000, speaker: "A", metadata: { tag: "x" } }, { text: "TWO", startMs: 1000, endMs: 2000 }]}
+        renderWord={(word, state) => (
+          <Text style={{ color: "#ffffff", fontSize: 21 }}>{`${word.text}:${state.speaker ?? "-"}:${String((state.metadata as { tag?: string } | undefined)?.tag ?? "-")}:${Math.round(state.elapsedMs())}`}</Text>
+        )}
+      />
+    )}
+  />,
+  <Composition
     id="custom"
     {...size}
     component={() => (

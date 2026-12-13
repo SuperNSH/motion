@@ -1,6 +1,6 @@
 import { Text, View, type JSX, type ViewStyle } from "nsh";
 
-import type { CaptionWord } from "./caption-io";
+import type { CaptionMetadata, CaptionWord } from "./caption-io";
 import { ConfigContext, FrameContext } from "./host";
 import { ambientStyle, toCaptionTheme, type CaptionTheme, type StyleId, type StylePreset } from "./styles";
 
@@ -20,6 +20,9 @@ export type CaptionWordState = {
   spoken: () => boolean;
   upcoming: () => boolean;
   progress: () => number;
+  elapsedMs: () => number;
+  speaker?: string;
+  metadata?: CaptionMetadata;
 };
 
 export type CaptionsProps = {
@@ -190,7 +193,7 @@ export function captionPages(words: CaptionWord[], options: CaptionPageOptions =
   let units = 0;
   for (const word of words) {
     const last = current[current.length - 1];
-    let joined = last !== undefined && joins(last.text, word.text);
+    let joined = last !== undefined && joins(last, word);
     if (
       last !== undefined &&
       ((!joined && units >= maxWords) ||
@@ -411,6 +414,9 @@ export function Captions(props: CaptionsProps) {
         spoken: () => frame().spoken,
         upcoming: () => frame().upcoming,
         progress: () => frame().progress,
+        elapsedMs: () => frame().elapsedMs,
+        speaker: slot.word.speaker,
+        metadata: slot.word.metadata,
       });
     }
     const textStyle = (): ViewStyle => {
@@ -508,7 +514,7 @@ function clusterWords(page: CaptionPage): WordSlot[][] {
   page.words.forEach((word, index) => {
     const slot: WordSlot = { page, index, word };
     const previous = page.words[index - 1];
-    if (previous !== undefined && joins(previous.text, word.text)) {
+    if (previous !== undefined && joins(previous, word)) {
       clusters[clusters.length - 1].push(slot);
     } else {
       clusters.push([slot]);
@@ -517,8 +523,9 @@ function clusterWords(page: CaptionPage): WordSlot[][] {
   return clusters;
 }
 
-function joins(before: string, after: string): boolean {
-  return JOINED_BEFORE.test(before) && JOINED_AFTER.test(after);
+function joins(before: CaptionWord, after: CaptionWord): boolean {
+  if (after.spaceBefore !== undefined) return !after.spaceBefore;
+  return JOINED_BEFORE.test(before.text) && JOINED_AFTER.test(after.text);
 }
 
 function wordFrame(page: CaptionPage, index: number, ms: number): WordFrame {

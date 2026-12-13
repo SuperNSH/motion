@@ -82,6 +82,7 @@ export {
   serializeSrt,
   serializeVtt,
   type CaptionCue,
+  type CaptionMetadata,
   type CaptionWord,
   type ChunkCaptionsOptions,
 } from "./caption-io";
