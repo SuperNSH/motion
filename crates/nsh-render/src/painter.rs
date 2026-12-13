@@ -364,19 +364,31 @@ impl Painter {
         for (index, chunk) in parts.chunks(BATCH).enumerate() {
             let frames = &textures[..chunk.len()];
             let mut surfaces = Vec::with_capacity(chunk.len());
+            let mut drawn = Ok(());
             for ((list, _), texture) in chunk.iter().zip(frames) {
                 let lane = self.lane_mut();
                 if index > 0 {
                     lane.recycle(texture);
                 }
-                let target = lane.texture_surface(texture).ok_or(RenderError::Surface { width, height })?;
-                surfaces.push(self.draw_list_on(list, true, Some(target))?);
+                let Some(target) = lane.texture_surface(texture) else {
+                    drawn = Err(RenderError::Surface { width, height });
+                    break;
+                };
+                match self.draw_list_on(list, true, Some(target)) {
+                    Ok(surface) => surfaces.push(surface),
+                    Err(error) => {
+                        drawn = Err(error);
+                        break;
+                    }
+                }
             }
             let lane = self.lane_mut();
-            if !lane.hand_back_all(&mut surfaces) {
+            let handed_back = lane.hand_back_all(&mut surfaces);
+            drop(surfaces);
+            drawn?;
+            if !handed_back {
                 return Err(RenderError::Readback { width, height });
             }
-            drop(surfaces);
             let weights: Vec<u32> = chunk.iter().map(|(_, weight)| *weight).collect();
             let batch = Batch {
                 frames,
@@ -482,6 +494,7 @@ impl Painter {
     fn end_lane_frame(&mut self) {
         self.resident.clear();
         if let Some(lane) = &mut self.lane {
+            lane.flush_unflushed();
             lane.end_frame();
             lane.release_held();
         }
@@ -845,6 +858,7 @@ impl Painter {
             scale: (scale.0.to_bits(), scale.1.to_bits()),
             phase: (phase.0.to_bits(), phase.1.to_bits()),
             font_version: self.font_version,
+            pixel_ratio: self.pixel_ratio.to_bits(),
         };
         let found = self.layers.get(placement, filters, content, display_item_eq).cloned();
         let cached = match found {
@@ -865,7 +879,7 @@ impl Painter {
         paint.set_alpha_f(alpha);
         canvas.save();
         canvas.reset_matrix();
-        let at = (x + cached.origin.0 as f32, y + cached.origin.1 as f32);
+        let at = (x + cached.origin.0, y + cached.origin.1);
         canvas.draw_image_with_sampling_options(&cached.image, at, sampling, Some(&paint));
         canvas.restore();
         Ok(Some(end))
@@ -901,7 +915,7 @@ impl Painter {
         canvas.restore();
         let skipped = self.skipped - skipped;
         self.skipped -= skipped;
-        Ok(Cached { image: surface.image_snapshot(), origin: (origin.0 as i32, origin.1 as i32), skipped })
+        Ok(Cached { image: surface.image_snapshot(), origin, skipped })
     }
 
     fn draw_shader_fill(
@@ -2741,6 +2755,72 @@ mod tests {
         if kind == "gpu" { gpu_painter().expect("a GPU painter") } else { Painter::new() }
     }
 
+    fn tile_layer(pixel_ratio: f32) -> DisplayList {
+        const TILE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="12" viewBox="0 0 20 12"><rect x="2" y="2" width="14" height="8" fill="#3366ff"/></svg>"##;
+        let mut list = DisplayList::new(SceneSize::new(120.0, 80.0), pixel_ratio, Rgba::BLACK);
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Translate { x: 10.5, y: 8.0 });
+        list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 1.5 }] });
+        list.push(DisplayItem::Image(Box::new(ImageItem {
+            rect: SceneRect::new(0.0, 0.0, 90.0, 60.0),
+            radii: Radii::uniform(0.0),
+            key: Arc::from("memory://ratio-tile"),
+            data: Some(Arc::from(TILE.as_bytes())),
+            fit: ImageFit::Center,
+            natural_size: None,
+            position_x: AxisPosition::CENTER,
+            position_y: AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+            pixels: None,
+        })));
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Restore);
+        list
+    }
+
+    #[test]
+    fn a_cached_layer_repaints_when_the_pixel_ratio_changes() {
+        let mut painter = Painter::new();
+        let mut out = vec![0u8; 120 * 80 * 4];
+        let mut fresh = vec![0u8; out.len()];
+        painter.paint(&tile_layer(1.0), &mut out).expect("a paint at 1x");
+        painter.paint(&tile_layer(2.0), &mut out).expect("a paint at 2x");
+        Painter::new().paint(&tile_layer(2.0), &mut fresh).expect("a fresh paint at 2x");
+        assert_eq!(painter.layers.misses, 2, "a new pixel ratio misses");
+        assert!(out == fresh, "the layer is painted at the new pixel ratio");
+    }
+
+    #[test]
+    fn a_cached_layer_past_the_i32_range_lands_inside_where_a_direct_draw_does() {
+        let far = |caching: bool| {
+            let mut list = DisplayList::new(SceneSize::new(200.0, 160.0), 1.0, Rgba::new(8, 10, 20, 255));
+            list.push(DisplayItem::Save);
+            list.push(DisplayItem::Translate { x: -3.0e9, y: 20.0 });
+            list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 9.0 }] });
+            list.push(DisplayItem::FillRRect {
+                rect: SceneRect::new(3.0e9, 0.0, 512.0, 60.0),
+                radii: Radii::uniform(20.0),
+                paint: Fill::solid(Rgba::new(14, 165, 233, 255)),
+            });
+            list.push(DisplayItem::Restore);
+            list.push(DisplayItem::Restore);
+            let mut painter = Painter::new();
+            painter.set_layer_caching(caching);
+            let mut out = vec![0u8; 200 * 160 * 4];
+            painter.paint(&list, &mut out).expect("a paint");
+            (out, painter.layers.misses)
+        };
+        let ((cached, misses), (direct, _)) = (far(true), far(false));
+        assert_eq!(misses, 1, "the far layer goes through the cache");
+        let inside = |pixels: &[u8]| -> Vec<u8> {
+            pixels.as_chunks::<{ 200 * 4 }>().0.iter().flat_map(|row| row[20 * 4..].to_vec()).collect()
+        };
+        let worst = inside(&cached).iter().zip(&inside(&direct)).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 2, "the cached layer is off by up to {worst} away from its blurred edge");
+    }
+
     #[test]
     fn a_translated_filtered_layer_renders_once_and_hits_afterwards() {
         let mut painter = Painter::new();
@@ -2943,6 +3023,23 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn a_gpu_blend_that_fails_mid_batch_flushes_what_it_drew() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let (mut parts, total) = blend_parts(5);
+        parts[3].0.set_fonts(99);
+        let mut out = vec![0u8; 200 * 160 * 4];
+        assert!(gpu.paint_blended(&parts, total, &mut out).is_err());
+        assert_eq!(gpu.lane.as_ref().expect("a lane").unflushed, 0, "every wrapped sub-frame is flushed");
+        let (parts, total) = blend_parts(5);
+        let mut fresh = vec![0u8; out.len()];
+        gpu.paint_blended(&parts, total, &mut out).expect("a GPU blend after a failure");
+        gpu_painter().expect("a GPU painter").paint_blended(&parts, total, &mut fresh).expect("a fresh GPU blend");
+        assert!(out == fresh, "a blend after a failure paints what a fresh painter does");
     }
 
     #[test]

@@ -65,6 +65,10 @@ fn accumulate_general(pixels: &[[u8; 4]], weight: u32, sums: &mut [[u32; 4]]) {
 }
 
 pub fn resolve(sums: &[u32], total: u32, out: &mut [u8]) {
+    if total == 0 {
+        out.fill(0);
+        return;
+    }
     let half = total / 2;
     for (sum, pixel) in sums.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
         let alpha = (sum[3] + half) / total;
@@ -86,6 +90,13 @@ pub fn resolve(sums: &[u32], total: u32, out: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blend_with_no_total_weight_is_transparent() {
+        let mut out = [7u8; 8];
+        resolve(&[3, 3, 3, 3, 0, 0, 0, 0], 0, &mut out);
+        assert_eq!(out, [0; 8]);
+    }
 
     #[test]
     fn a_blend_of_one_level_returns_that_level() {

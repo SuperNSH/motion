@@ -10,12 +10,13 @@ pub(crate) struct Placement {
     pub(crate) scale: (u32, u32),
     pub(crate) phase: (u32, u32),
     pub(crate) font_version: u32,
+    pub(crate) pixel_ratio: u32,
 }
 
 #[derive(Clone)]
 pub(crate) struct Cached {
     pub(crate) image: Image,
-    pub(crate) origin: (i32, i32),
+    pub(crate) origin: (f32, f32),
     pub(crate) skipped: usize,
 }
 
@@ -107,11 +108,16 @@ mod tests {
 
     fn cached(side: i32) -> Cached {
         let image = raster_n32_premul((side, side)).expect("a raster surface").image_snapshot();
-        Cached { image, origin: (0, 0), skipped: 0 }
+        Cached { image, origin: (0.0, 0.0), skipped: 0 }
     }
 
     fn placement(index: u32) -> Placement {
-        Placement { scale: (1.0f32.to_bits(), 1.0f32.to_bits()), phase: (index, 0), font_version: 0 }
+        Placement {
+            scale: (1.0f32.to_bits(), 1.0f32.to_bits()),
+            phase: (index, 0),
+            font_version: 0,
+            pixel_ratio: 1.0f32.to_bits(),
+        }
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub(crate) struct GpuLane {
     pooled: Vec<wgpu::Texture>,
     yuv: Option<YuvBuffers>,
     blend: Option<BlendBuffers>,
+    pub(crate) unflushed: usize,
 }
 
 // why: one BackendTexture per image keeps Skia's layout tracking in one MutableTextureState and restores it once.
@@ -61,6 +62,7 @@ impl GpuLane {
             pooled: Vec::new(),
             yuv: None,
             blend: None,
+            unflushed: 0,
         })
     }
 
@@ -186,6 +188,7 @@ impl GpuLane {
             None,
         )?;
         self.held.push(texture.clone());
+        self.unflushed += 1;
         Some(surface)
     }
 
@@ -199,9 +202,17 @@ impl GpuLane {
 
     pub(crate) fn hand_back_all(&mut self, surfaces: &mut [Surface]) -> bool {
         let state = handed_back_state(self.shared);
+        self.unflushed = self.unflushed.saturating_sub(surfaces.len());
         surfaces.iter_mut().all(|surface| {
             self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_ok()
         }) && self.context.submit(None)
+    }
+
+    pub(crate) fn flush_unflushed(&mut self) {
+        if self.unflushed > 0 {
+            let _ = self.context.flush_and_submit();
+            self.unflushed = 0;
+        }
     }
 
     // why: wgpu tracks a reused texture as last sampled; a clear pass returns the Vulkan image to a color attachment.
@@ -242,9 +253,10 @@ impl GpuLane {
         self.restore_borrowed();
         self.held.clear();
         for texture in self.pooled.drain(..) {
-            if self.pool.len() < POOLED_TEXTURES {
-                self.pool.push(texture);
+            if self.pool.len() >= POOLED_TEXTURES {
+                self.pool.remove(0);
             }
+            self.pool.push(texture);
         }
         let _ = self.shared.device().poll(wgpu::PollType::Poll);
     }
@@ -390,5 +402,17 @@ mod tests {
         assert_eq!(lane.held.len(), 1);
         lane.release_held();
         assert!(lane.borrowed.is_empty());
+    }
+
+    #[test]
+    fn the_texture_pool_keeps_the_newest_size_after_several_resizes() {
+        let Ok(mut lane) = GpuLane::open() else {
+            return;
+        };
+        for side in [8u32, 16, 24] {
+            let _textures: Vec<_> = (0..8).map(|_| lane.shared_texture((side, side))).collect();
+            lane.release_held();
+        }
+        assert_eq!(lane.pool.iter().filter(|texture| texture.width() == 24).count(), 8);
     }
 }
