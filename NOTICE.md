@@ -6,6 +6,12 @@ The files `crates/nsh-render/fonts/Inter-Regular.ttf`, `Inter-SemiBold.ttf` and 
 Inter 4.1 by Rasmus Andersson, licensed under the SIL Open Font License, Version 1.1. The license
 text is `crates/nsh-render/fonts/Inter-OFL.txt`.
 
+## JetBrains Mono
+
+The files `crates/nsh-render/fonts/JetBrainsMono-400.ttf` and `JetBrainsMono-700.ttf` are JetBrains Mono by the
+JetBrains Mono Project Authors, licensed under the SIL Open Font License, Version 1.1. The license text is
+`crates/nsh-render/fonts/JetBrainsMono-OFL.txt`.
+
 ## Natural Earth
 
 The country outlines in `tsx/geo-data.ts` are the Natural Earth 1:110m admin-0 countries

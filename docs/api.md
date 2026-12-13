@@ -449,7 +449,8 @@ The builders, their options and the WGSL details are in [effects.md](../skills/n
 
 ## Fonts
 
-Text is drawn with the bundled Inter faces (Regular, SemiBold and Bold) and with the fonts the
+Text is drawn with the bundled Inter faces (Regular, SemiBold and Bold), the bundled JetBrains Mono faces (400 and
+700), and the fonts the
 composition registers. System fonts are not used unless the render asks for them.
 
 - `import Brand from "./fonts/Brand.ttf"` evaluates to the family name in the file. The font is
@@ -460,11 +461,11 @@ composition registers. System fonts are not used unless the render asks for them
 - A family usually ships as several files. Files registered under one family name are its faces: the
   weight and the style pick one, and a weight with no face takes the nearest one. Bundled Inter has
   400, 600 and 700, so 500 takes 400 or 600, 800 takes 700, and `italic` slants the upright face.
-- Family names match case-insensitively. `sans-serif`, `system-ui`, `serif`, `monospace` and an unset
-  family draw Inter; there is no bundled serif or monospace face. An unknown family draws Inter and
+- Family names match case-insensitively. `monospace` and `ui-monospace` draw JetBrains Mono. `sans-serif`,
+  `system-ui`, `serif` and an unset family draw Inter; there is no bundled serif face. An unknown family draws Inter and
   prints one warning per family on stderr.
 - `fontFamily` takes a CSS list, such as `"Brand, 'Noto Sans SC', sans-serif"`. The names that resolve
-  are used in list order (a generic family stands for Inter where it sits), then the registered families,
+  are used in list order (a generic family stands for Inter, or JetBrains Mono for `monospace`, where it sits), then the registered families,
   then Inter; a character none of them has is drawn with the machine's fonts, and one warning names the first. A name that resolves to nothing is
   warned about only when no other name in the list resolves.
 - A variable font takes the requested weight as its `wght` axis, so 500 and 700 draw different outlines. Its

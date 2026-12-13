@@ -454,11 +454,11 @@ gradients, borders, shadows, transforms, opacity, a Sequence and audio.
 
 ## Fonts
 
-Text uses the bundled Inter faces and the fonts the composition registers. An imported font file
+Text uses the bundled Inter and JetBrains Mono faces and the fonts the composition registers. An imported font file
 (`import Brand from "./fonts/Brand.ttf"`) evaluates to its family name, and `registerFont(url)` registers
 one while the composition runs; a frame sees exactly the fonts registered before it. Family names match
-case-insensitively. Generic names (`sans-serif`, `serif`, `monospace`, `system-ui`) and unset families
-draw Inter. An unknown family also draws Inter, with one warning per family on stderr. A character the family lacks
+case-insensitively. `monospace` draws JetBrains Mono; the other generic names (`sans-serif`, `serif`, `system-ui`)
+and unset families draw Inter. An unknown family also draws Inter, with one warning per family on stderr. A character the family lacks
 comes from the next registered family, then Inter, then the machine's own fonts. A weight with no face takes the nearest one.
 
 That last step is how emoji, Chinese or Arabic show without any setup. Those characters depend on the machine, so the
