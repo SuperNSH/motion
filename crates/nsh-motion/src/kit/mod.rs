@@ -1,6 +1,3 @@
-//! The functions a composition asks the renderer for: `kitCall` in `tsx/kit.ts`. They run on the engine thread, so
-//! an answer arrives before the frame that asked is painted.
-
 use std::sync::{Arc, OnceLock};
 
 use nsh_engine::HostChannel;
@@ -20,7 +17,6 @@ mod three;
 
 const KIT_CALL: &str = "nsh-motion:kit";
 
-/// What the functions work with: the app's files, and the fonts its frames are painted with.
 pub(crate) struct Kit {
     pub(crate) assets: Arc<AssetResolver>,
     pub(crate) three: Arc<crate::three::ThreeScenes>,

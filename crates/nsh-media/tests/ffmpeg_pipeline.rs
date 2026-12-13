@@ -27,7 +27,6 @@ fn note_skip(test: &str) {
     eprintln!("note: skipping {test}: ffmpeg or ffprobe is not on PATH");
 }
 
-/// A moving gradient; different bytes every frame so the encoder has real work.
 fn synthetic_frame(size: FrameSize, index: usize) -> Frame {
     let mut data = Vec::with_capacity(size.rgba_len());
     for y in 0..size.height {
@@ -128,7 +127,7 @@ fn muxes_shorter_audio_without_truncating_the_video() {
     let info = probe(&output).unwrap();
     assert_eq!(info.frames, 30);
     assert!(info.has_audio);
-    // -shortest would end the file at the 0.5 s audio; -t must keep the full second of video.
+    // why: ffmpeg's -shortest would end the file at the 0.5 s audio.
     assert!((info.duration - 1.0).abs() < 0.05, "duration {}", info.duration);
 }
 
@@ -221,8 +220,6 @@ fn ordered_writer_rejects_a_duplicate_index_after_it_was_flushed() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("out.mp4");
     let size = FrameSize::new(64, 64);
-    // Capacity 1 makes the order deterministic: the third send completes only after the writer
-    // has taken frame 1, so frame 0 is flushed and cannot be caught by the pending buffer.
     let writer = OrderedWriter::new(FfmpegEncoder::spawn(h264_config(&output, size, 2)).unwrap(), 1).unwrap();
     let sender = writer.sender();
     sender.send(0, synthetic_frame(size, 0)).unwrap();
@@ -269,7 +266,6 @@ fn ordered_writer_reports_missing_frames_at_finish() {
     sender.send(2, synthetic_frame(size, 2)).unwrap();
     drop(sender);
 
-    // Frame 1 never arrives, so frame 2 stays in the reorder buffer and ffmpeg sees one frame.
     let error = writer.finish().unwrap_err();
     assert_eq!(error.code(), nsh_media::code::WRITER);
     assert!(error.to_string().contains("of 3 frames"), "{error}");
@@ -340,7 +336,6 @@ fn aborted_writer_stops_ffmpeg_and_reports_the_missing_frames() {
     sender.send(0, synthetic_frame(size, 0)).unwrap();
     drop(sender);
 
-    // The stream ends after one of three frames; ffmpeg gets its stdin closed and exits on its own.
     let error = writer.abort(Duration::from_secs(60)).unwrap_err();
     assert_eq!(error.code(), nsh_media::code::WRITER);
     assert!(error.to_string().contains("received 1 of 3 frames"), "{error}");

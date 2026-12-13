@@ -1,7 +1,3 @@
-//! The CLI's failure contract: a dead or stalled encoder, or an unwritable output path, fails with a typed
-//! code instead of hanging, and an interrupt stops a render with status 130 and no partial video. Every run
-//! has a hard timeout so a regression fails the test rather than blocking forever.
-
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -16,7 +12,7 @@ use std::{
     sync::mpsc,
 };
 
-// Generous: a loaded CI machine can take many seconds to start a render.
+// why: a loaded CI machine can take many seconds to start a render.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 fn binary() -> &'static str {
@@ -27,7 +23,6 @@ fn scratch(name: &str) -> tempfile::TempDir {
     tempfile::Builder::new().prefix(&format!("nsh-motion-cli-{name}-")).tempdir().expect("a temp dir")
 }
 
-/// A short composition; `size` is the frame size, so a 1920x1080 one fills a pipe quickly.
 fn write_composition(dir: &Path, width: u32, height: u32) -> PathBuf {
     let entry = dir.join("video.tsx");
     std::fs::write(
@@ -53,7 +48,6 @@ mount(() => <Composition id="main" width={{{width}}} height={{{height}}} fps={{3
     entry
 }
 
-/// A fake ffmpeg that exits with status 1 without reading its input.
 #[cfg(unix)]
 fn exiting_ffmpeg(dir: &Path) -> PathBuf {
     let fake = dir.join("false-ffmpeg");
@@ -62,7 +56,6 @@ fn exiting_ffmpeg(dir: &Path) -> PathBuf {
     fake
 }
 
-/// A fake ffmpeg that exits with status 1 without reading its input.
 #[cfg(windows)]
 fn exiting_ffmpeg(dir: &Path) -> PathBuf {
     let fake = dir.join("false-ffmpeg.bat");
@@ -77,8 +70,6 @@ fn make_executable(path: &Path) {
     std::fs::set_permissions(path, permissions).unwrap();
 }
 
-/// A fake ffmpeg that records its pid in `$NSH_FAKE_PIDFILE`, creates its output like ffmpeg does, logs
-/// any SIGINT in `$NSH_FAKE_LOG`, and drains stdin until it closes.
 #[cfg(unix)]
 fn recording_ffmpeg(dir: &Path) -> PathBuf {
     let fake = dir.join("recording-ffmpeg");
@@ -91,8 +82,6 @@ fn recording_ffmpeg(dir: &Path) -> PathBuf {
     fake
 }
 
-/// A fake ffmpeg that creates its output, then sleeps without reading stdin: a stalled encoder. `exec`
-/// makes the sleep the script's own process, so the pid file names the process that holds the pipe.
 #[cfg(unix)]
 fn stalled_ffmpeg(dir: &Path) -> PathBuf {
     let fake = dir.join("stalled-ffmpeg");
@@ -136,7 +125,6 @@ fn wait_for_exit(child: &mut Child, within: Duration) -> ExitStatus {
     }
 }
 
-/// Files in `dir` whose name marks them as a partial video.
 #[cfg(unix)]
 fn partial_files(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
@@ -153,7 +141,6 @@ fn assert_process_gone(pid_file: &Path) {
     assert!(!alive.success(), "ffmpeg {pid} outlived the CLI");
 }
 
-/// One render stopped by a signal, with what was left behind.
 #[cfg(unix)]
 struct Interrupted {
     status: ExitStatus,
@@ -164,8 +151,6 @@ struct Interrupted {
     signal_log: PathBuf,
 }
 
-/// Starts a render into a fake ffmpeg, waits for the first progress line, then sends `signal` to the CLI,
-/// or to its whole process group when `group` is set, as a terminal does.
 #[cfg(unix)]
 fn interrupt_render(signal: &str, group: bool) -> Interrupted {
     let dir = scratch("interrupt");
@@ -189,7 +174,6 @@ fn interrupt_render(signal: &str, group: bool) -> Interrupted {
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     if group {
-        // The test's own group stays out of the signal.
         command.process_group(0);
     }
     let mut child = command.spawn().expect("the CLI starts");
@@ -204,7 +188,6 @@ fn interrupt_render(signal: &str, group: bool) -> Interrupted {
         }
         all
     });
-    // The first progress line means frames are flowing, so the signal lands mid-render.
     loop {
         let line = lines.recv_timeout(TIMEOUT).expect("a progress line before the timeout");
         if line.starts_with("frame ") {
@@ -251,7 +234,6 @@ fn an_ffmpeg_that_exits_immediately_fails_the_render() {
 fn a_failing_encoder_leaves_no_partial_video() {
     let dir = scratch("failing-encoder");
     let entry = write_composition(dir.path(), 320, 180);
-    // Creates its output like ffmpeg does, then fails after the first frame arrives.
     let fake = dir.path().join("failing-ffmpeg");
     std::fs::write(&fake, "#!/bin/sh\nfor last; do :; done\n: > \"$last\"\nexit 1\n").unwrap();
     make_executable(&fake);
@@ -287,8 +269,6 @@ fn a_sigterm_stops_the_render_the_same_way() {
     assert_stopped_cleanly(&run);
 }
 
-/// A terminal's Ctrl-C reaches every process in the foreground group. The fake ffmpeg traps SIGINT, so
-/// if it were in that group the log would show it; the render must stop it by closing stdin instead.
 #[cfg(unix)]
 #[test]
 fn an_interrupt_to_the_whole_group_does_not_reach_ffmpeg() {
@@ -330,7 +310,6 @@ fn a_stalled_ffmpeg_is_killed_and_the_interrupt_still_ends_the_render() {
         }
         all
     });
-    // A few frames reach the pipe before the writer blocks on the stalled ffmpeg.
     loop {
         let line = lines.recv_timeout(TIMEOUT).expect("a progress line before the timeout");
         if line.starts_with("frame ") {
@@ -342,7 +321,6 @@ fn a_stalled_ffmpeg_is_killed_and_the_interrupt_still_ends_the_render() {
     assert!(sent.success());
     let status = wait_for_exit(&mut child, TIMEOUT);
     let stderr = reader.join().expect("the stderr reader");
-    // The stalled ffmpeg only ends when the 5 s grace after the cancel kills it.
     assert!(started.elapsed() >= Duration::from_secs(4), "the stall ended after {:?}", started.elapsed());
 
     assert_eq!(status.code(), Some(130), "{stderr}");
@@ -352,8 +330,6 @@ fn a_stalled_ffmpeg_is_killed_and_the_interrupt_still_ends_the_render() {
     assert_process_gone(&pid_file);
 }
 
-/// The terminal closes after the first frame, then SIGHUP arrives. The write to stderr fails, and the
-/// cancel must still happen before anything is written.
 #[cfg(unix)]
 #[test]
 fn a_hangup_with_a_closed_terminal_still_stops_the_render() {
@@ -378,7 +354,6 @@ fn a_hangup_with_a_closed_terminal_still_stops_the_render() {
         .spawn()
         .expect("the CLI starts");
     let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
-    // Read to the first progress line, then close the read end: the terminal has gone away.
     let mut line = String::new();
     loop {
         line.clear();
@@ -518,7 +493,6 @@ fn still_writes_a_jpeg_for_an_upper_case_jpg_extension() {
     assert_eq!(&bytes[..2], &[0xff, 0xd8], "a JPEG starts with its SOI marker");
 }
 
-/// A composition whose text is its `label` prop, so the props it is given show in the frame.
 fn write_label_composition(dir: &Path) -> PathBuf {
     let entry = dir.join("label.tsx");
     std::fs::write(
@@ -543,7 +517,6 @@ mount(() => (
     entry
 }
 
-/// A composition whose one image is the `<Image>` line `image`.
 fn write_image_composition(dir: &Path, image: &str) -> PathBuf {
     let entry = dir.join("image.tsx");
     std::fs::write(
@@ -844,7 +817,6 @@ fn preview_without_nsh_names_the_install_command_and_the_video_alternative() {
     assert!(stderr.contains("not on PATH"), "{stderr}");
     assert!(stderr.contains("curl -fsSL https://nsh.dev/install.sh"), "{stderr}");
     assert!(stderr.contains("preview --video"), "{stderr}");
-    // The check runs before anything is written.
     assert!(!dir.path().join(".nsh-motion").exists());
 }
 
@@ -925,7 +897,6 @@ mount(() => <Composition id="main" width={320} height={180} fps={30} durationInF
     assert!(!dir.path().join("out.gif").exists());
 }
 
-/// A 30-frame composition at 320x180, with an optional audio clip (`tone.wav`) next to it.
 #[cfg(target_os = "macos")]
 fn short_composition(dir: &Path, with_audio: bool) -> PathBuf {
     let audio = if with_audio { r#"<Audio src="tone.wav" volume={0.5} />"# } else { "" };
@@ -954,7 +925,6 @@ mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durat
     entry
 }
 
-/// A mono 16-bit 44.1 kHz sine, written directly so the test needs no ffmpeg.
 #[cfg(target_os = "macos")]
 fn write_sine_wav(path: &Path, seconds: u32) {
     let rate = 44_100u32;
@@ -984,7 +954,6 @@ fn ffprobe_on_path() -> bool {
     Command::new("ffprobe").arg("-version").output().is_ok_and(|output| output.status.success())
 }
 
-/// Renders with an empty PATH and FFMPEG unset: the native encoder is the only one that can run.
 #[cfg(target_os = "macos")]
 fn render_without_ffmpeg(dir: &Path, entry: &Path, output: &Path, extra: &[&str]) -> Output {
     let empty = dir.join("empty-bin");
@@ -1010,7 +979,6 @@ fn render_falls_back_to_native_without_ffmpeg_or_ffprobe() {
     let result = render_without_ffmpeg(dir.path(), &entry, &output, &["--codec", "h264"]);
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{stderr}");
-    // The fixed-bitrate note is for the ffmpeg VideoToolbox path, which is not in use here.
     assert!(!String::from_utf8_lossy(&result.stdout).contains("fixed bitrate"), "{stderr}");
     assert!(partial_files(dir.path()).is_empty(), "a partial video was left behind");
     assert!(output.exists());

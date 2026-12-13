@@ -1,5 +1,3 @@
-//! The `nsh-motion` command line.
-
 use std::{
     ffi::OsStr,
     io::{IsTerminal, Write},
@@ -26,11 +24,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsh_media::{Backend, Codec, Container, Hardware, PixelFormat, Preset, Tune, probe, resolve_hardware};
 use serde_json::{Value, json};
 
-/// The exit status of an interrupted command: the shell convention for SIGINT.
 pub(crate) const INTERRUPTED: u8 = 130;
 
-// Output that cannot fail the command: a closed terminal must not panic, because a render that is
-// stopping has to reach its cleanup, and the interrupt message is written after the cancel.
 macro_rules! say {
     ($($arg:tt)*) => {{
         let _ = writeln!(std::io::stderr(), $($arg)*);
@@ -1012,8 +1007,6 @@ impl From<HardwareArg> for Hardware {
     }
 }
 
-/// Runs the command line; the process exit code. `extensions` are the UI sets an entry may import beyond nsh/base's:
-/// the runner of an app with Rust crates passes its own, and the plain binary passes none.
 pub fn run(extensions: Extensions) -> ExitCode {
     let command = std::thread::Builder::new()
         .name("nsh-motion-command".into())
@@ -1031,7 +1024,6 @@ pub fn run(extensions: Extensions) -> ExitCode {
 fn run_command(extensions: Extensions) -> ExitCode {
     let cli = Cli::parse();
     let json = command_json(&cli.command);
-    // An app with Rust crates runs its command in the runner built for it, which links those crates in.
     let delegated = match entry_of(&cli.command) {
         Some(entry) => runner::delegate(entry),
         None => Ok(None),
@@ -1050,7 +1042,6 @@ fn run_command(extensions: Extensions) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let result = match cli.command {
-        // The window's exit status is nsh's, so it is returned as it is.
         Cmd::Preview(args) if !args.video && !args.exact => match run_player(args, &cancel, &extensions) {
             Ok(code) => return ExitCode::from(code),
             Err(error) => Err(error),
@@ -1098,7 +1089,6 @@ fn command_json(command: &Cmd) -> bool {
     }
 }
 
-/// The TSX entry a command compiles, if it compiles one.
 fn entry_of(command: &Cmd) -> Option<&Path> {
     match command {
         Cmd::Render(args) => Some(&args.entry),
@@ -1128,7 +1118,6 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
     }
 }
 
-/// Reports a command that failed: an interrupt exits with 130, any other error with 1.
 fn failed(error: Error, json: bool) -> ExitCode {
     if json {
         report::emit(&json!({ "type": "error", "code": error.code(), "message": error.to_string() }));
@@ -1149,12 +1138,9 @@ fn failed(error: Error, json: bool) -> ExitCode {
     }
 }
 
-/// The first Ctrl-C cancels the render between frames. A second one exits at once, after removing the
-/// partial video this process has open: the render never gets to clean up after it.
 fn install_interrupt(cancel: Cancel) -> Result<(), Error> {
     let presses = AtomicUsize::new(0);
     ctrlc::set_handler(move || {
-        // Cancel before anything is written: the terminal may be gone, and the render must still stop.
         if presses.fetch_add(1, Ordering::SeqCst) == 0 {
             cancel.cancel();
             say!("interrupting (press Ctrl-C again to exit now)");
@@ -1295,7 +1281,6 @@ fn print_audio(report: &Value) {
     }
 }
 
-/// One line naming what a render left out, when it left anything out.
 fn report_left_out(left_out: &[(String, u64)]) {
     if left_out.is_empty() {
         return;
@@ -1324,8 +1309,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
             args.output.display()
         )));
     }
-    // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there. This names only
-    // the ffmpeg path: the native encoder, and the fallback to it, never reach VideoToolbox.
+    // why: VideoToolbox ignores a CRF and encodes at a fixed bitrate.
     if !audio_only
         && !null_encoder
         && args.crf.is_some()
@@ -1333,7 +1317,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
         && args.encoder != EncoderArg::Native
         && matches!(resolve_hardware(codec, args.hardware.into()), Ok(Hardware::VideoToolbox))
     {
-        // hevc-alpha has no software encoder, so the bit rate is its only rate control.
+        // why: hevc-alpha has no software encoder, so the bit rate is its only rate control.
         let fix = if codec == Codec::HevcAlpha { "use --bitrate" } else { "use --bitrate or --hardware software" };
         say!("note: --crf is ignored by VideoToolbox (fixed bitrate); {}", fix);
     }
@@ -1614,7 +1598,6 @@ fn run_bench(args: BenchArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
     Ok(())
 }
 
-/// System fonts make a render depend on the machine it runs on, so the CLI says when they are on.
 fn system_fonts_note(enabled: bool) {
     if enabled {
         say!("note: --system-fonts is on; the render depends on the fonts installed on this machine");
@@ -1909,8 +1892,6 @@ fn run_mcp(extensions: &Extensions) -> Result<(), Error> {
     mcp::serve(std::io::stdin().lock(), std::io::stdout().lock(), &cwd, extensions)
 }
 
-/// Runs `nsh run` on the entry's preview app until its window closes or the command is interrupted. Returns
-/// nsh's exit status.
 fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<u8, Error> {
     let target = args.target.map(crate::preview::PreviewTarget::from);
     crate::preview::check(target, args.port)?;
@@ -1935,7 +1916,7 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     };
     out!("preview: {} ({stop})", prepared.entry.display());
     loop {
-        // The terminal's Ctrl-C reaches nsh too, so its exit ends this loop; the cancel handle ends nsh here.
+        // why: a terminal's Ctrl-C reaches nsh too, so its exit ends this loop.
         if let Some(status) = child.try_wait().map_err(|error| Error::io("waiting for nsh", error))? {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -1951,7 +1932,6 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     }
 }
 
-/// Serves the composition's frames as the renderer paints them, and opens the page, until Ctrl-C.
 fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let mut options = ExactOptions::new(args.entry.clone());
     options.composition = args.composition;
@@ -1977,7 +1957,6 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
     if args.exact {
         return run_exact(args, cancel, extensions);
     }
-    // --port belongs to the web preview, which --video is not.
     crate::preview::check(None, args.port)?;
     let dir = std::env::temp_dir().join("nsh-motion");
     std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
@@ -1990,7 +1969,6 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
         job.extensions = extensions.clone();
         job.composition = args.composition.clone();
         job.scale = args.scale.unwrap_or(0.5);
-        // VideoToolbox on macOS, otherwise the fast software path.
         job.codec = Codec::H264;
         job.crf = Some(30);
         job.hardware = Hardware::Auto;
@@ -2034,10 +2012,8 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
     }
 }
 
-/// What a watch says when a Rust app's sources change in the runner: the binary is stale until a restart.
 pub(crate) const RESTART_NOTE: &str = "the app's Rust changed: restart nsh-motion to build it";
 
-/// The paths whose snapshot entry differs between `before` and `after`: changed, added or removed.
 pub(crate) fn changed_paths(before: &[Entry], after: &[Entry]) -> Vec<PathBuf> {
     let paths: std::collections::BTreeSet<_> = before
         .iter()
@@ -2056,15 +2032,12 @@ pub(crate) fn in_runner() -> bool {
     std::env::var_os(crate::runner::RUNNER_ENV).is_some()
 }
 
-/// What a watch does for the files that changed: whether it prints the restart line, and whether it renders. In the
-/// runner a Rust change is not built, so the binary is stale until nsh-motion restarts; other changes still render.
 pub(crate) fn watch_decision(changed: &[PathBuf], in_runner: bool) -> (bool, bool) {
     let rust = in_runner && changed.iter().any(|path| is_rust_source(path));
     let other = changed.iter().any(|path| !is_rust_source(path));
     (rust, !rust || other)
 }
 
-/// Where `preview` writes its half-scale video: one file per process, in the temp directory.
 fn preview_output() -> PathBuf {
     std::env::temp_dir().join("nsh-motion").join(format!("preview-{}.mp4", std::process::id()))
 }
@@ -2170,7 +2143,6 @@ fn with_progress<T>(
     } else {
         let mut next = 0;
         Box::new(move |progress| {
-            // The first Stepped event reports zero frames done; it is not a frame.
             if progress.done() > 0 && progress.done() >= next {
                 say!("frame {}/{}", progress.done(), progress.total);
                 next = progress.done() + (progress.total / 20).max(1);
@@ -2318,7 +2290,6 @@ fn parse_segments(text: &str) -> Result<Segments, String> {
     }
 }
 
-/// The motion blur a `--motion-blur` (and optional `--shutter`) names; `None` leaves the composition's setting.
 fn motion_blur(samples: Option<u32>, shutter: Option<f64>) -> Result<Option<MotionBlur>, Error> {
     match samples {
         Some(samples) => Ok(Some(MotionBlur::new(samples, shutter.unwrap_or(180.0))?)),
@@ -2326,8 +2297,6 @@ fn motion_blur(samples: Option<u32>, shutter: Option<f64>) -> Result<Option<Moti
     }
 }
 
-/// The format `still -o` writes: PNG for a `.png` output, JPEG for a `.jpg` or `.jpeg` one. Any other name is refused
-/// before a frame renders, so no file is written under the wrong extension.
 pub(crate) fn still_format(output: &Path, quality: u8) -> Result<ImageFormat, Error> {
     match output.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
         Some("png") => Ok(ImageFormat::Png),
@@ -2368,7 +2337,6 @@ fn names(files: &[PathBuf]) -> String {
         .join(", ")
 }
 
-/// Opens a file with the desktop's default program.
 fn open(path: &Path) -> Result<(), Error> {
     let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])

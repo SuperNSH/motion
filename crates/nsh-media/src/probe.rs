@@ -5,12 +5,10 @@ use crate::{
     util::{env_binary, stderr_tail},
 };
 
-/// The ffprobe binary: `$FFPROBE` when set, else `ffprobe` on `PATH`.
 pub fn ffprobe_binary() -> String {
     env_binary("FFPROBE", "ffprobe")
 }
 
-/// What ffprobe reports about a media file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbeInfo {
     pub codec: String,
@@ -19,7 +17,7 @@ pub struct ProbeInfo {
     pub frames: u64,
     pub fps: Fps,
     pub pix_fmt: String,
-    pub duration: f64,
+    pub duration: Seconds,
     pub has_audio: bool,
     pub color_space: Option<String>,
     pub color_primaries: Option<String>,
@@ -29,7 +27,6 @@ pub struct ProbeInfo {
 
 const ENTRIES: &str = "stream=codec_type,codec_name,width,height,pix_fmt,r_frame_rate,avg_frame_rate,nb_read_frames,nb_frames,color_space,color_primaries,color_transfer,color_range:format=duration";
 
-/// Probes a file with ffprobe. Frames are counted, which decodes the whole video.
 pub fn probe(path: impl AsRef<std::path::Path>) -> Result<ProbeInfo, MediaError> {
     let binary = ffprobe_binary();
     let output = Command::new(&binary)
@@ -53,11 +50,11 @@ pub fn probe(path: impl AsRef<std::path::Path>) -> Result<ProbeInfo, MediaError>
     parse(&output.stdout)
 }
 
-/// What a file's header says about it; nothing is decoded.
+pub type Seconds = f64;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaInfo {
-    /// Seconds.
-    pub duration: f64,
+    pub duration: Seconds,
     pub has_audio: bool,
     pub has_video: bool,
     pub width: u32,
@@ -65,7 +62,6 @@ pub struct MediaInfo {
     pub fps: Option<f64>,
 }
 
-/// Reads a video or sound file's header with ffprobe.
 pub fn media_info(path: impl AsRef<std::path::Path>) -> Result<MediaInfo, MediaError> {
     let binary = ffprobe_binary();
     let output = Command::new(&binary)
