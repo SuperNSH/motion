@@ -16,6 +16,7 @@ mod morph;
 mod output;
 mod paint;
 mod parity;
+mod reactivity;
 mod planes;
 mod remote;
 mod shapes;

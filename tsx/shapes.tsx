@@ -233,14 +233,15 @@ function styleOf(style: ViewStyle | undefined, box: Box): ViewStyle {
 }
 
 export function Path(props: PathProps) {
-  const paint = resolvePaint("Path", props);
-  const box = () => boxOf(dataOf(props.d), paint);
+  const paint = (): ResolvedPaint => resolvePaint("Path", props);
+  const box = () => boxOf(dataOf(props.d), paint());
   return (
     <Canvas
       style={styleOf(props.style, box())}
       draw={(cx) => {
         const data = dataOf(props.d);
-        paintPath(cx, data, paint, unitOf("Path", "draw", props.draw), boxOf(data, paint));
+        const resolved = paint();
+        paintPath(cx, data, resolved, unitOf("Path", "draw", props.draw), boxOf(data, resolved));
       }}
     />
   );
@@ -690,13 +691,19 @@ export function RoughEllipse(props: EllipseOptions & ShapePaint & RoughOptions) 
   return <Outline data={sketched(makeEllipse(props), props)} paint={props} />;
 }
 
-export function RoughUnderline(props: { x: number; y: number; width: number } & ShapePaint & RoughOptions) {
-  const width = positiveOf("RoughUnderline", "width", props.width);
-  const seed = props.seed ?? 1;
-  const amplitude = atLeast("RoughUnderline", "roughness", props.roughness ?? ROUGHNESS, 0);
+type UnderlineOptions = { x: number; y: number; width: number } & RoughOptions;
+
+function underlineData(options: UnderlineOptions): PathData {
+  const width = positiveOf("RoughUnderline", "width", options.width);
+  const seed = options.seed ?? 1;
+  const amplitude = atLeast("RoughUnderline", "roughness", options.roughness ?? ROUGHNESS, 0);
   const points = [0, 1, 2, 3, 4].map((i) => ({
-    x: props.x + (width * i) / 4,
-    y: props.y + (random(`${seed}:${i}`) - 0.5) * 2 * amplitude,
+    x: options.x + (width * i) / 4,
+    y: options.y + (random(`${seed}:${i}`) - 0.5) * 2 * amplitude,
   }));
-  return <Outline data={catmullRom(points)} paint={props} />;
+  return catmullRom(points);
+}
+
+export function RoughUnderline(props: UnderlineOptions & ShapePaint) {
+  return <Outline data={underlineData(props)} paint={props} />;
 }
