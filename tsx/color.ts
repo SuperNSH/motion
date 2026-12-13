@@ -15,6 +15,18 @@ function fail(message: string): never {
 }
 
 const ACHROMATIC_CHROMA = 0.0001;
+const STOP_CACHE_LIMIT = 512;
+const parsedStops = new Map<string, Rgba[]>();
+const spacedStops = new Map<string, Triple[]>();
+
+function remembered<T>(cache: Map<string, T>, key: string, make: () => T): T {
+  const hit = cache.get(key);
+  if (hit !== undefined) return hit;
+  const made = make();
+  if (cache.size >= STOP_CACHE_LIMIT) cache.clear();
+  cache.set(key, made);
+  return made;
+}
 
 function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
@@ -156,11 +168,11 @@ function interpolateInSpace(
   input: number,
   inputRange: number[],
   colors: Rgba[],
+  points: Triple[],
   space: PerceptualSpace,
   options: InterpolateOptions,
 ): string {
   const alpha = clamp01(interpolate(input, inputRange, colors.map((color) => color[3]), options));
-  const points = fillTransparent(colors).map((color) => toSpace(color, space));
   const segment = segmentOf(input, inputRange);
   const progress = interpolate(input, [inputRange[segment], inputRange[segment + 1]], [0, 1], options);
   const from = points[segment];
@@ -173,12 +185,6 @@ function interpolateInSpace(
   return `rgba(${r}, ${g}, ${b}, ${Math.round(alpha * 10000) / 10000})`;
 }
 
-/**
- * Interpolates CSS colors (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `transparent`)
- * and returns an `rgba()` string. In `rgb`, the default, channels are interpolated premultiplied by alpha, so a
- * fade from `transparent` keeps the hue instead of passing through black. `oklab`, `oklch` and `hsl` interpolate
- * in that space; within each segment, a colour without chroma or saturation takes the hue of the other end.
- */
 export function interpolateColors(
   input: number,
   inputRange: number[],
@@ -192,9 +198,11 @@ export function interpolateColors(
   if (!COLOR_SPACES.includes(space)) {
     fail(`interpolateColors: unknown space "${space}"; supported: rgb, oklab, oklch, hsl`);
   }
-  const parsed = colors.map((text) => parseColor(text, "interpolateColors"));
+  const key = JSON.stringify(colors);
+  const parsed = remembered(parsedStops, key, () => colors.map((text) => parseColor(text, "interpolateColors")));
   if (space === "rgb") return interpolatePremultiplied(input, inputRange, parsed, options);
-  return interpolateInSpace(input, inputRange, parsed, space, options);
+  const points = remembered(spacedStops, space + key, () => fillTransparent(parsed).map((color) => toSpace(color, space)));
+  return interpolateInSpace(input, inputRange, parsed, points, space, options);
 }
 
 export function blendColors(from: string, to: string, t: number, space: ColorSpace = "rgb"): string {

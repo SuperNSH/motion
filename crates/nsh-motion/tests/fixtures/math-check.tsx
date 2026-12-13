@@ -13,7 +13,7 @@ const rejects = (name: string, run: () => void) => {
     run();
     failures.push(`${name}: accepted`);
   } catch {
-    // The error is the behaviour.
+    return;
   }
 };
 
@@ -89,10 +89,20 @@ for (const config of [{}, { damping: 20 }, { damping: 200 }]) {
   const frame = measureSpring({ fps: 30, config });
   const off = (at: number) => Math.abs(1 - spring({ frame: at, fps: 30, config }));
   ok("measureSpring settles " + JSON.stringify(config), off(frame) < 0.0015);
-  // A bouncy spring crosses its target while it settles, so one earlier frame can look settled.
   const before = Array.from({ length: 10 }, (_, i) => off(frame - 1 - i));
   ok("measureSpring is first " + JSON.stringify(config), Math.max(...before) > 0.001);
 }
+
+const stops = ["#f8fafc", "#38bdf8", "#0f172a"];
+const sameStops = ["#F8FAFC", "#38BDF8", "#0F172A"];
+const sweep = (colors: string[], space: "rgb" | "oklab" | "oklch" | "hsl") =>
+  [0, 20, 45, 70, 90].map((at) => interpolateColors(at, [0, 45, 90], colors, { space })).join(" ");
+const inHsl = sweep(stops, "hsl");
+ok("colors cache per space", sweep(stops, "oklab") === sweep(sameStops, "oklab"));
+ok("colors cache per space back", sweep(stops, "hsl") === inHsl && sweep(stops, "oklch") === sweep(sameStops, "oklch"));
+for (let i = 0; i < 1500; i++) interpolateColors(0.5, [0, 1], [`rgb(${i % 256}, 9, 9)`, `rgb(9, ${i >> 3}, 9)`], { space: "oklab" });
+ok("colors cache past its limit", sweep(stops, "hsl") === inHsl && sweep(stops, "rgb") === sweep(sameStops, "rgb"));
+rejects("colors bad stop after cached stops", () => interpolateColors(0, [0, 1], ["#f8fafc", "#38bdf8x"]));
 
 function Scene() {
   return <AbsoluteFill><Text>{failures.length === 0 ? "ok" : failures.join("\n")}</Text></AbsoluteFill>;
