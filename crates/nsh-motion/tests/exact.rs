@@ -165,6 +165,7 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     assert!(html.contains("definition.multiline"), "multiline strings get a textarea");
     assert!(html.contains("/api/waveform/") && html.contains("tl-wave"), "sound bars draw the waveform");
     assert!(html.contains("id=\"tl-film\"") && html.contains("FILMSTRIP_SCALE = 0.15"), "a filmstrip toggle");
+    assert!(html.contains("id=\"save-props\"") && html.contains("/api/props/save"), "a save props button");
     for hook in ["id=\"tab-layers\"", "id=\"pick\"", "id=\"highlight\"", "/api/inspect/", "/api/selection"] {
         assert!(html.contains(hook), "the layers inspector needs {hook}");
     }
@@ -344,6 +345,46 @@ fn a_posted_selection_is_read_back_and_a_bad_one_is_refused() {
     assert_eq!(post(port, "/api/selection", r#"{"composition": "animated", "frame": -1}"#).status, 400);
     assert_eq!(post(port, "/api/selection", "null").status, 200);
     assert!(get(port, "/api/selection").json()["selection"].is_null());
+    server.shutdown();
+}
+
+#[test]
+fn saved_props_land_next_to_the_entry_or_in_the_props_file_and_never_outside() {
+    let dir = scratch("save");
+    let entry = entry_in(dir.path());
+    let props = json!({ "title": "Saved\nline", "count": 3 });
+    let body = json!({ "composition": COMPOSITION, "props": props }).to_string();
+    let (server, _) = start(&entry);
+    let port = server.port();
+    let reply = post(port, "/api/props/save", &body);
+    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    let saved = dir.path().join("animated.props.json");
+    let text = std::fs::read_to_string(&saved).expect("the saved props");
+    assert_eq!(serde_json::from_str::<Value>(&text).expect("JSON"), props);
+    assert!(text.ends_with("}\n") && text.contains("\n  \""), "the file is pretty-printed: {text}");
+    assert!(reply.json()["path"].as_str().expect("a path").ends_with("animated.props.json"));
+    let unknown = post(port, "/api/props/save", &json!({ "composition": "nope", "props": {} }).to_string());
+    assert_eq!(unknown.status, 404);
+    let list = post(port, "/api/props/save", &json!({ "composition": COMPOSITION, "props": [1] }).to_string());
+    assert_eq!(list.status, 400);
+    server.shutdown();
+
+    let mut options = ExactOptions::new(&entry);
+    options.props_file = Some(dir.path().join("looks/custom.json"));
+    let (server, _) = start_with(options);
+    assert_eq!(post(server.port(), "/api/props/save", &body).status, 200);
+    let custom = std::fs::read_to_string(dir.path().join("looks/custom.json")).expect("the --props file");
+    assert_eq!(serde_json::from_str::<Value>(&custom).expect("JSON"), props);
+    server.shutdown();
+
+    let elsewhere = scratch("save-outside");
+    let mut options = ExactOptions::new(&entry);
+    options.props_file = Some(elsewhere.path().join("props.json"));
+    let (server, _) = start_with(options);
+    let refused = post(server.port(), "/api/props/save", &body);
+    assert_eq!(refused.status, 403);
+    assert_eq!(refused.json()["error"]["code"], "ERR_EXACT_OUTSIDE_PROJECT");
+    assert!(!elsewhere.path().join("props.json").exists());
     server.shutdown();
 }
 

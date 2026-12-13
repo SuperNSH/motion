@@ -266,6 +266,7 @@ kbd { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; border: 1p
         <div class="props-actions">
           <button class="btn" type="button" id="reset">Reset</button>
           <button class="btn" type="button" id="copy-json">Copy JSON</button>
+          <button class="btn" type="button" id="save-props" title="Write these props to a JSON file in the project">Save props</button>
         </div>
         <p id="props-status" class="status"></p>
         <form id="props-form" class="props-form" autocomplete="off"></form>
@@ -1182,6 +1183,25 @@ function postProps() {
   });
 }
 
+function saveProps() {
+  var c = current();
+  if (!c) return;
+  setPropsStatus("Saving", "");
+  var body = JSON.stringify({ composition: c.id, props: app.values });
+  fetch("/api/props/save", { method: "POST", body: body, cache: "no-store" }).then(function (response) {
+    return response.json().then(function (reply) { return { ok: response.ok, body: reply }; });
+  }).then(function (reply) {
+    if (!reply.ok) {
+      setPropsStatus(reply.body.error ? reply.body.error.message : "The props were not saved", "bad");
+      return;
+    }
+    setPropsStatus("Saved to " + reply.body.path, "ok");
+    $("props-status").title = reply.body.path;
+  }, function (error) {
+    setPropsStatus(String(error), "bad");
+  });
+}
+
 function syncFormWithState() {
   var c = current();
   var schema = c ? c.schema : null;
@@ -1957,6 +1977,7 @@ function setupControls() {
   $("copy-json").addEventListener("click", function () {
     copyText(JSON.stringify(app.values, null, 2), function (ok) { setStatus(ok ? "Props copied as JSON" : "Could not copy the props", ok ? "ok" : "bad"); });
   });
+  $("save-props").addEventListener("click", saveProps);
   $("reset").addEventListener("click", function () {
     app.values = copyObject(app.defaults);
     app.formKey = null;

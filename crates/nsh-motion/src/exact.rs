@@ -76,6 +76,7 @@ const ERR_SUPERSEDED: &str = "ERR_EXACT_SUPERSEDED";
 const ERR_UNAVAILABLE: &str = "ERR_EXACT_UNAVAILABLE";
 const ERR_HEAD_TOO_LARGE: &str = "ERR_EXACT_HEAD_TOO_LARGE";
 const ERR_FORBIDDEN_SITE: &str = "ERR_EXACT_FORBIDDEN_SITE";
+const ERR_OUTSIDE_PROJECT: &str = "ERR_EXACT_OUTSIDE_PROJECT";
 
 const SECURITY_HEADERS: &str =
     "Cross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
@@ -97,6 +98,7 @@ pub struct ExactOptions {
     pub port: u16,
     pub system_fonts: bool,
     pub motion_blur: Option<MotionBlur>,
+    pub props_file: Option<PathBuf>,
     pub scale: f32,
     pub extensions: Extensions,
     pub renderer: Renderer,
@@ -112,6 +114,7 @@ impl ExactOptions {
             port: 0,
             system_fonts: false,
             motion_blur: None,
+            props_file: None,
             scale: 0.5,
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
@@ -144,6 +147,8 @@ impl Server {
             .tempdir()
             .map_err(|error| Error::io("creating the audio directory", error))?;
         let shared = Arc::new(Shared {
+            root: project_root(&options.entry),
+            props_file: options.props_file,
             entry: options.entry,
             composition: options.composition,
             props: Mutex::new(options.props),
@@ -274,6 +279,8 @@ fn start_version() -> u64 {
 }
 
 struct Shared {
+    root: PathBuf,
+    props_file: Option<PathBuf>,
     entry: PathBuf,
     composition: Option<String>,
     props: Mutex<Option<Value>>,
@@ -951,7 +958,7 @@ enum Target {
     Selection,
 }
 
-const BODY_ROUTES: [&str; 2] = ["/api/props", "/api/selection"];
+const BODY_ROUTES: [&str; 3] = ["/api/props", "/api/props/save", "/api/selection"];
 
 fn path_of(target: &str) -> &str {
     target.split_once('?').map_or(target, |(path, _)| path)
@@ -1324,9 +1331,103 @@ fn audio_body(
     Ok(Body { status, headers, data: Arc::new(data) })
 }
 
+fn project_root(entry: &Path) -> PathBuf {
+    let directory = if entry.is_dir() {
+        entry
+    } else {
+        entry.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    };
+    directory.canonicalize().unwrap_or_else(|_| directory.to_path_buf())
+}
+
+fn relative_to_root(root: &Path, file: &Path) -> Result<String, Failure> {
+    let outside = || {
+        Failure::new(403, ERR_OUTSIDE_PROJECT, format!("{} is outside the project {}", file.display(), root.display()))
+    };
+    let absolute = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|_| outside())?.join(file)
+    };
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        rest.push(existing.file_name().ok_or_else(outside)?);
+        existing = existing.parent().ok_or_else(outside)?;
+    }
+    let mut real = existing.canonicalize().map_err(|_| outside())?;
+    real.extend(rest.into_iter().rev());
+    let relative = real.strip_prefix(root).map_err(|_| outside())?;
+    relative.to_str().map(|text| text.replace('\\', "/")).ok_or_else(outside)
+}
+
+fn save_props(shared: &Shared, text: &str) -> Result<Body, Failure> {
+    let request: Value = serde_json::from_str(text)
+        .map_err(|error| Failure::new(400, ERR_BAD_REQUEST, format!("the save is not JSON: {error}")))?;
+    let composition = request
+        .get("composition")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Failure::new(400, ERR_BAD_REQUEST, "a save names its composition"))?;
+    let props = request
+        .get("props")
+        .filter(|props| props.is_object())
+        .ok_or_else(|| Failure::new(400, ERR_BAD_REQUEST, "the saved props must be a JSON object"))?;
+    if !lock(&shared.state).compositions.iter().any(|meta| meta.id == composition) {
+        return Err(Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")));
+    }
+    let requested = match &shared.props_file {
+        Some(file) => relative_to_root(&shared.root, file)?,
+        None => format!("{composition}.props.json"),
+    };
+    let path = project_path(&shared.root, &requested)?;
+    let mut json = serde_json::to_string_pretty(props)
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("writing the props: {error}")))?;
+    json.push('\n');
+    std::fs::write(&path, json)
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("writing {}: {error}", path.display())))?;
+    Ok(json_body(200, &json!({ "path": path.display().to_string(), "relative": requested })))
+}
+
+fn project_path(root: &Path, requested: &str) -> Result<PathBuf, Failure> {
+    let outside = || {
+        Failure::new(
+            403,
+            ERR_OUTSIDE_PROJECT,
+            format!("{requested:?} is not a file path inside the project {}", root.display()),
+        )
+    };
+    if requested.is_empty() || requested.ends_with(['/', '\\']) {
+        return Err(outside());
+    }
+    let mut joined = root.to_path_buf();
+    for component in Path::new(requested).components() {
+        match component {
+            Component::Normal(part) => joined.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return Err(outside()),
+        }
+    }
+    let parent = joined.parent().filter(|_| joined != root).ok_or_else(outside)?.to_path_buf();
+    let within = |path: &Path| path.canonicalize().is_ok_and(|real| real.starts_with(root));
+    let mut existing = parent.as_path();
+    while !existing.exists() {
+        existing = existing.parent().ok_or_else(outside)?;
+    }
+    if !within(existing) {
+        return Err(outside());
+    }
+    std::fs::create_dir_all(&parent)
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("creating {}: {error}", parent.display())))?;
+    if !within(&parent) || (joined.symlink_metadata().is_ok() && !within(&joined)) {
+        return Err(outside());
+    }
+    Ok(joined)
+}
+
 fn post_body(shared: &Shared, path: &str, text: &str) -> Result<Body, Failure> {
     match path {
         "/api/props" => set_props(shared, text),
+        "/api/props/save" => save_props(shared, text),
         "/api/selection" => set_selection(shared, text),
         _ => Err(Failure::new(404, ERR_NOT_FOUND, format!("no route for {path}"))),
     }
@@ -2867,6 +2968,33 @@ mod tests {
             let failure = parse_target(&format!("/api/waveform/5/tone?buckets={bad}")).expect_err("a bad bucket count");
             assert_eq!(failure.status, 400, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_project_path_stays_inside_the_root_and_makes_its_directories() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("the root");
+        let inside = project_path(&root, "out/clips/a.mp4").expect("a path inside the project");
+        assert_eq!(inside, root.join("out/clips/a.mp4"));
+        assert!(root.join("out/clips").is_dir(), "the directories are made");
+        assert_eq!(project_path(&root, "./b.json").expect("a plain name"), root.join("b.json"));
+        for outside in ["../escape.mp4", "out/../../escape.mp4", "/tmp/escape.mp4", "", "out/"] {
+            let failure = project_path(&root, outside).expect_err(outside);
+            assert_eq!(failure.code, ERR_OUTSIDE_PROJECT, "{outside}");
+        }
+        assert!(!dir.path().parent().expect("a parent").join("escape.mp4").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_path_through_a_link_out_of_the_root_is_refused() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let elsewhere = tempfile::tempdir().expect("another temp dir");
+        let root = dir.path().canonicalize().expect("the root");
+        std::os::unix::fs::symlink(elsewhere.path(), root.join("link")).expect("a link");
+        let failure = project_path(&root, "link/deeper/a.mp4").expect_err("a link out of the project");
+        assert_eq!(failure.code, ERR_OUTSIDE_PROJECT);
+        assert!(!elsewhere.path().join("deeper").exists(), "nothing is made outside the project");
     }
 
     #[test]

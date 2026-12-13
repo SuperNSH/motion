@@ -1789,6 +1789,7 @@ fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     let mut options = ExactOptions::new(args.entry.clone());
     options.composition = args.composition;
     options.props = parse_props(args.props.as_deref())?;
+    options.props_file = args.props.as_deref().and_then(|text| text.strip_prefix('@')).map(PathBuf::from);
     options.scale = args.scale.unwrap_or(0.5);
     options.port = args.port.unwrap_or(0);
     if let Some(host) = args.host {
