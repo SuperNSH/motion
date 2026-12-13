@@ -5,7 +5,7 @@ function Scene(props: { src: string }) {
   return (
     <AbsoluteFill>
       <Sequence playbackRate={1.5}>
-        <Audio src={props.src} playbackRate={2} />
+        <Audio src={props.src} playbackRate={80} />
       </Sequence>
     </AbsoluteFill>
   );

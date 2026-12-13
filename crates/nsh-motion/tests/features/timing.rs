@@ -255,11 +255,11 @@ fn a_sound_in_a_retimed_sequence_plays_at_the_sequence_rate() {
 }
 
 #[test]
-fn a_sound_whose_rate_times_the_sequence_rate_leaves_half_to_two_is_refused() {
+fn a_sound_whose_rate_times_the_sequence_rate_passes_a_hundred_is_refused() {
     let mut driver = started("audio-too-fast.tsx");
     driver.set_props(serde_json::json!({ "src": tone() })).expect("sets props");
-    let error = driver.select(None).and_then(|_| driver.step(0)).expect_err("3 times is out of range");
-    assert!(error.to_string().contains("0.5 to 2"), "{error}");
+    let error = driver.select(None).and_then(|_| driver.step(0)).expect_err("120 times is out of range");
+    assert!(error.to_string().contains("0.01 to 100"), "{error}");
 }
 
 #[test]
