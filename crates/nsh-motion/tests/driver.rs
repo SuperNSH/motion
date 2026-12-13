@@ -1335,3 +1335,30 @@ fn importing_the_player_makes_the_app_live_but_not_a_preview() {
     driver.select(None).expect("selects");
     assert_eq!(step_texts(&mut driver, 0), ["ok"]);
 }
+
+#[test]
+fn a_premounted_sequence_mounts_early_on_its_first_frame_and_holds_its_last_until_it_unmounts() {
+    let mut driver = start("sequence-premount.tsx");
+    driver.select(None).expect("selects");
+    let mut seen = Vec::new();
+    let mut removed = Vec::new();
+    for frame in 0..14 {
+        let output = driver.step(frame).expect("steps");
+        seen.push(texts(&output.batches).into_iter().filter(|text| text.starts_with("pre ")).collect::<Vec<_>>());
+        removed.push(
+            output
+                .batches
+                .iter()
+                .flat_map(|batch| batch.items.iter())
+                .any(|item| matches!(item, MountItem::Remove { .. } | MountItem::Delete { .. })),
+        );
+    }
+    assert!(seen[0].is_empty() && seen[1].is_empty(), "{seen:?}");
+    assert_eq!(seen[2], ["pre 0"], "mounted 3 frames early on its first frame");
+    assert!(seen[3..=5].iter().all(Vec::is_empty), "{seen:?}");
+    assert_eq!(seen[6], ["pre 1"]);
+    assert_eq!(seen[9], ["pre 4"]);
+    assert!(seen[10..].iter().all(Vec::is_empty), "held on its last frame: {seen:?}");
+    assert!(!removed[10] && !removed[11], "still mounted while postmounted");
+    assert!(removed[12], "unmounted after postmountFor");
+}

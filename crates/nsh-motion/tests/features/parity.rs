@@ -32,6 +32,22 @@ fn still(name: &str, props: Value, frame: u32) -> Result<Picture, nsh_motion::Er
 }
 
 #[test]
+fn a_sequence_with_layout_none_takes_its_place_in_the_parent_flow() {
+    let shot = still("sequence.tsx", json!({ "mode": "layout" }), 0).expect("renders");
+    assert_eq!(shot.at(25, 25), [255, 0, 0], "the sequence's box comes first");
+    assert_eq!(shot.at(75, 25), [0, 255, 0], "the sibling follows it");
+}
+
+#[test]
+fn a_premounted_or_postmounted_sequence_draws_nothing_outside_its_range() {
+    let red = |frame| still("sequence.tsx", json!({ "mode": "premount" }), frame).expect("renders").at(25, 25);
+    assert_eq!(red(2), [0, 0, 0], "premounted, hidden");
+    assert_eq!(red(5), [255, 0, 0], "in range, shown");
+    assert_eq!(red(9), [255, 0, 0], "last frame, shown");
+    assert_eq!(red(12), [0, 0, 0], "postmounted, hidden");
+}
+
+#[test]
 fn the_parity_helpers_pass_their_own_checks() {
     let shot = still("check.tsx", json!({}), 0).expect("renders");
     assert_eq!(shot.at(10, 10), [0, 255, 0], "a check failed: render tests/fixtures/parity/check.tsx to read which");
