@@ -23,6 +23,7 @@ mod three;
 mod video;
 mod voice;
 pub mod watch;
+mod waveform;
 mod webgpu_views;
 
 pub use assets::AssetResolver;

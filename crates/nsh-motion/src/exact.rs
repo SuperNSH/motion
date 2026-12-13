@@ -59,6 +59,8 @@ const JPEG_QUALITY: u8 = 85;
 const MAX_SCALE: f32 = 4.0;
 
 const MAX_PROPS: usize = 64 * 1024;
+const DEFAULT_WAVEFORM_BUCKETS: usize = 200;
+const MAX_WAVEFORM_BUCKETS: usize = 4096;
 
 const ERR_BAD_REQUEST: &str = "ERR_EXACT_BAD_REQUEST";
 const ERR_FORBIDDEN_HOST: &str = "ERR_EXACT_FORBIDDEN_HOST";
@@ -165,6 +167,7 @@ impl Server {
             subscribers: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
             timelines: Mutex::new(BTreeMap::new()),
+            waveforms: Mutex::new(BTreeMap::new()),
         });
         let accept = {
             let shared = shared.clone();
@@ -276,6 +279,7 @@ struct Shared {
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
     audio: Mutex<BTreeMap<AudioKey, AudioSlot>>,
     timelines: Mutex<BTreeMap<(u64, String), Arc<Value>>>,
+    waveforms: Mutex<BTreeMap<(u64, String, usize), Arc<Value>>>,
     audio_ready: Condvar,
     audio_serial: AtomicU64,
     gpu: Arc<nsh_render::Gpu>,
@@ -453,6 +457,7 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
     if let Some(cancel) = retired_audio {
         cancel.cancel();
         lock(&shared.timelines).clear();
+        lock(&shared.waveforms).clear();
         let mut audio = lock(&shared.audio);
         for slot in audio.values() {
             if let AudioSlot::Done(Some(path)) = slot {
@@ -922,6 +927,7 @@ enum Target {
     Timeline { version: u64, composition: String },
     Frame { version: u64, composition: String, frame: u32, scale: f32, format: Format },
     Audio { version: u64, composition: String, format: AudioFormat },
+    Waveform { version: u64, composition: String, buckets: usize },
 }
 
 fn is_props_post(head: &Head) -> bool {
@@ -974,6 +980,27 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
                 frame,
                 scale,
                 format,
+            })
+        }
+        ["", "api", "waveform", version, composition] => {
+            let buckets = match query_value(query, "buckets") {
+                None => DEFAULT_WAVEFORM_BUCKETS,
+                Some(text) => {
+                    text.parse::<usize>().ok().filter(|count| (1..=MAX_WAVEFORM_BUCKETS).contains(count)).ok_or_else(
+                        || {
+                            Failure::new(
+                                400,
+                                ERR_BAD_REQUEST,
+                                format!("buckets must be from 1 to {MAX_WAVEFORM_BUCKETS}, got {text}"),
+                            )
+                        },
+                    )?
+                }
+            };
+            Ok(Target::Waveform {
+                version: parse_version(version)?,
+                composition: decode_segment(composition)?,
+                buckets,
             })
         }
         ["", "api", "timeline", version, composition] => {
@@ -1112,6 +1139,7 @@ fn body_for(target: Target, range: Option<&str>, shared: &Shared) -> Result<Body
         }
         Target::Timeline { version, composition } => timeline_body(shared, version, &composition),
         Target::Audio { version, composition, format } => audio_body(shared, version, &composition, format, range),
+        Target::Waveform { version, composition, buckets } => waveform_body(shared, version, &composition, buckets),
     }
 }
 
@@ -1270,6 +1298,33 @@ fn timeline_body(shared: &Shared, version: u64, composition: &str) -> Result<Bod
     let value = Arc::new(timeline_json(&timeline, composition));
     if is_current(shared, version) {
         lock(&shared.timelines).insert(key, value.clone());
+    }
+    Ok(json_body(200, &value))
+}
+
+fn waveform_body(shared: &Shared, version: u64, composition: &str, buckets: usize) -> Result<Body, Failure> {
+    let key = (version, composition.to_owned(), buckets);
+    let cached = lock(&shared.waveforms).get(&key).cloned();
+    if let Some(cached) = cached {
+        return Ok(json_body(200, &cached));
+    }
+    let build = current_bundle(shared, version, composition)?;
+    let path = audio_file(shared, version, composition, AudioFormat::Wav, &build)?
+        .ok_or_else(|| Failure::new(404, ERR_NO_AUDIO, format!("composition {composition} has no audio")))?;
+    let bytes = std::fs::read(&path)
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("reading the audio: {error}")))?;
+    let waveform = crate::waveform::wav_waveform(&bytes, buckets)
+        .map_err(|message| Failure::new(500, ERR_UNAVAILABLE, format!("reading the audio: {message}")))?;
+    let rounded = |values: &[f32]| -> Vec<f64> {
+        values.iter().map(|value| (f64::from(*value) * 10_000.0).round() / 10_000.0).collect()
+    };
+    let value = Arc::new(json!({
+        "buckets": rounded(&waveform.peaks),
+        "rms": rounded(&waveform.rms),
+        "durationSeconds": waveform.duration_s,
+    }));
+    if is_current(shared, version) {
+        lock(&shared.waveforms).insert(key, value.clone());
     }
     Ok(json_body(200, &value))
 }
@@ -2510,6 +2565,22 @@ mod tests {
         assert!(!host_allowed(Some("192.168.1.5:8081"), 8080, true));
         assert!(!host_allowed(Some("evil.example:8080"), 8080, true));
         assert!(!host_allowed(Some("192.168.1.5:8080"), 8080, false));
+    }
+
+    #[test]
+    fn the_waveform_route_takes_a_bucket_count_within_its_bounds() {
+        assert_eq!(
+            parse_target("/api/waveform/5/tone?buckets=30").expect("a route"),
+            Target::Waveform { version: 5, composition: "tone".into(), buckets: 30 }
+        );
+        assert_eq!(
+            parse_target("/api/waveform/5/tone").expect("a route"),
+            Target::Waveform { version: 5, composition: "tone".into(), buckets: 200 }
+        );
+        for bad in ["0", "4097", "many", "-1"] {
+            let failure = parse_target(&format!("/api/waveform/5/tone?buckets={bad}")).expect_err("a bad bucket count");
+            assert_eq!(failure.status, 400, "{bad}");
+        }
     }
 
     #[test]

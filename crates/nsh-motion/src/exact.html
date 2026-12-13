@@ -179,7 +179,8 @@ button, select, input, textarea { font: inherit; color: inherit; }
   position: absolute; top: 7px; height: 16px; border-radius: 5px; min-width: 3px; opacity: 0.86;
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12); cursor: pointer;
 }
-.tl-bar.snd { opacity: 0.78; }
+.tl-bar.snd { opacity: 0.78; overflow: hidden; }
+.tl-wave { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .tl-shade { position: absolute; top: 40px; bottom: 0; background: rgba(134, 170, 255, 0.09); border-left: 1px solid var(--mark); border-right: 1px solid var(--mark); pointer-events: none; z-index: 1; }
 .tl-playhead { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--accent); z-index: 5; pointer-events: none; }
 .tl-playhead::before {
@@ -339,6 +340,7 @@ var STATE_POLL_MS = 2000;
 var SPINNER_MS = 150;
 var KIND_LABELS = { sequence: "SEQ", audio: "SND", video: "VID" };
 var MAX_URL_PROPS = 4096;
+var WAVEFORM_BUCKETS = 1200;
 
 function $(id) { return document.getElementById(id); }
 function element(tag, className, text) {
@@ -413,7 +415,7 @@ function humanize(name) {
 var app = {
   version: null, entry: "", compositions: [], selected: null, stateError: null,
   serverProps: {}, defaults: {}, values: {}, pendingProps: null, propsTimer: null, propsRequest: null,
-  formKey: null, tracks: [], timelineKey: null, tracksHasSound: false,
+  formKey: null, tracks: [], timelineKey: null, tracksHasSound: false, waveform: null, waveformKey: null, waves: [],
   frame: 0, playing: false, loop: false, rate: 1, inPoint: null, outPoint: null,
   zoom: "fit", pan: { x: 0, y: 0 }, checker: false, guides: false, muted: false, volume: 1,
   pxPerFrame: null, playhead: null, shade: null,
@@ -1378,6 +1380,7 @@ function loadTimeline() {
     }
     app.tracks = timeline.tracks || [];
     app.tracksHasSound = app.tracks.some(function (track) { return track.sound === true; });
+    loadWaveform();
     app.defaults = merged(schemaDefaults(c), timeline.defaults || {});
     syncValues();
     syncFormWithState();
@@ -1385,6 +1388,62 @@ function loadTimeline() {
     renderTimeline();
   }, function () {
     if (app.timelineKey === key) app.timelineKey = null;
+  });
+}
+
+function loadWaveform() {
+  var c = current();
+  if (!c || app.version === null || !app.tracks.some(function (track) { return track.kind === "audio"; })) return;
+  var key = app.version + "|" + c.id;
+  if (app.waveformKey === key) return;
+  app.waveformKey = key;
+  app.waveform = null;
+  fetch("/api/waveform/" + app.version + "/" + encodeURIComponent(c.id) + "?buckets=" + WAVEFORM_BUCKETS, { cache: "no-store" }).then(function (response) {
+    return response.ok ? response.json() : null;
+  }).then(function (waveform) {
+    if (app.waveformKey !== key) return;
+    app.waveform = waveform;
+    drawWaves();
+  }, function () {
+    if (app.waveformKey === key) app.waveformKey = null;
+  });
+}
+
+function drawWaves() {
+  var waveform = app.waveform;
+  app.waves.forEach(function (wave) {
+    var canvas = wave.canvas;
+    var width = canvas.clientWidth;
+    var height = canvas.clientHeight;
+    if (!waveform || !(width > 0) || !(height > 0)) return;
+    var dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    var context = canvas.getContext("2d");
+    context.setTransform(dpr, 0, 0, dpr, 0, 0);
+    context.clearRect(0, 0, width, height);
+    var peaks = waveform.buckets || [];
+    var rms = waveform.rms || [];
+    var seconds = waveform.durationSeconds;
+    if (!peaks.length || !(seconds > 0)) return;
+    var startS = wave.start / wave.fps;
+    var spanS = (wave.end - wave.start) / wave.fps;
+    var middle = height / 2;
+    for (var x = 0; x < width; x++) {
+      var from = Math.floor(((startS + (x / width) * spanS) / seconds) * peaks.length);
+      var to = Math.max(from + 1, Math.floor(((startS + ((x + 1) / width) * spanS) / seconds) * peaks.length));
+      if (from >= peaks.length) break;
+      var peak = 0;
+      var level = 0;
+      for (var i = Math.max(0, from); i < Math.min(to, peaks.length); i++) {
+        peak = Math.max(peak, peaks[i]);
+        level = Math.max(level, rms[i] || 0);
+      }
+      context.fillStyle = "rgba(6, 30, 26, 0.45)";
+      context.fillRect(x, middle - peak * middle, 1, Math.max(1, peak * height));
+      context.fillStyle = "rgba(6, 30, 26, 0.85)";
+      context.fillRect(x, middle - level * middle, 1, Math.max(1, level * height));
+    }
   });
 }
 
@@ -1419,6 +1478,7 @@ function renderTimeline() {
   tl.textContent = "";
   app.playhead = null;
   app.shade = null;
+  app.waves = [];
   if (!c || total < 1) {
     tl.style.width = "100%";
     tl.appendChild(element("div", "tl-empty", "The timeline appears once the composition is built."));
@@ -1452,6 +1512,7 @@ function renderTimeline() {
   app.playhead = playhead;
   updateMarks();
   updatePlayhead();
+  drawWaves();
 }
 
 function trackRow(track, index, ppf, total, frameRate) {
@@ -1476,6 +1537,11 @@ function trackRow(track, index, ppf, total, frameRate) {
   bar.style.width = Math.max(3, (end - start) * ppf) + "px";
   bar.style.background = colorOf(track.kind);
   bar.title = trackName(track, index) + ": frames " + start + " to " + end;
+  if (track.kind === "audio") {
+    var wave = element("canvas", "tl-wave");
+    bar.appendChild(wave);
+    app.waves.push({ canvas: wave, start: start, end: end, fps: frameRate });
+  }
   lane.appendChild(bar);
   row.appendChild(lane);
   return row;

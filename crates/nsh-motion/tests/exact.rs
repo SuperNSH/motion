@@ -153,6 +153,7 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     let html = String::from_utf8_lossy(&page.body);
     assert!(html.contains("<!doctype html>"));
     assert!(html.contains("definition.multiline"), "multiline strings get a textarea");
+    assert!(html.contains("/api/waveform/") && html.contains("tl-wave"), "sound bars draw the waveform");
     assert_eq!(page.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(page.header("cache-control"), Some("no-store"));
     assert_eq!(page.header("cross-origin-resource-policy"), Some("same-origin"));
@@ -477,15 +478,16 @@ fn a_saved_source_rebuilds_at_once_and_a_broken_one_keeps_the_frames() {
     server.shutdown();
 }
 
-#[test]
-fn audio_is_made_once_and_served_with_ranges() {
-    let ffmpeg_ok = Command::new(ffmpeg_binary()).arg("-version").output().is_ok_and(|output| output.status.success());
-    if !ffmpeg_ok {
+fn have_ffmpeg() -> bool {
+    let available = Command::new(ffmpeg_binary()).arg("-version").output().is_ok_and(|output| output.status.success());
+    if !available {
         eprintln!("skipping: ffmpeg is not available");
-        return;
     }
-    let dir = scratch("audio");
-    let entry = dir.path().join("video.tsx");
+    available
+}
+
+fn tone_entry(dir: &Path) -> PathBuf {
+    let entry = dir.join("video.tsx");
     std::fs::write(
         &entry,
         r##"import { mount, View } from "nsh";
@@ -514,10 +516,20 @@ mount(() => [
     .expect("writes the composition");
     let status = Command::new(ffmpeg_binary())
         .args(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-y"])
-        .arg(dir.path().join("clip.wav"))
+        .arg(dir.join("clip.wav"))
         .status()
         .expect("ffmpeg runs");
     assert!(status.success());
+    entry
+}
+
+#[test]
+fn audio_is_made_once_and_served_with_ranges() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("audio");
+    let entry = tone_entry(dir.path());
 
     let (server, version) = start(&entry);
     let port = server.port();
@@ -542,6 +554,40 @@ mount(() => [
     let silent = get(port, &format!("/audio/{version}/silent.m4a"));
     assert_eq!(silent.status, 404);
     assert_eq!(silent.json()["error"]["code"], "ERR_EXACT_NO_AUDIO");
+    server.shutdown();
+}
+
+#[test]
+fn the_waveform_of_the_mixed_audio_is_normalised_buckets_over_its_duration() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("waveform");
+    let entry = tone_entry(dir.path());
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let reply = get(port, &format!("/api/waveform/{version}/tone?buckets=30"));
+    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    let waveform = reply.json();
+    let peaks = waveform["buckets"].as_array().expect("peak buckets");
+    let rms = waveform["rms"].as_array().expect("rms buckets");
+    assert_eq!((peaks.len(), rms.len()), (30, 30));
+    let duration = waveform["durationSeconds"].as_f64().expect("a duration");
+    assert!((duration - 1.0).abs() < 0.05, "the tone composition lasts one second, got {duration}");
+    let first = peaks[0].as_f64().expect("a number");
+    for (peak, rms) in peaks.iter().zip(rms) {
+        let (peak, rms) = (peak.as_f64().expect("a number"), rms.as_f64().expect("a number"));
+        assert!((0.02..=1.0).contains(&peak), "the steady tone is heard in every bucket, got {peak} in {peaks:?}");
+        assert!((peak - first).abs() < 0.01, "a steady tone has an even level, got {peaks:?}");
+        assert!(rms > 0.0 && rms <= peak, "rms {rms} sits under the peak {peak}");
+    }
+    let again = get(port, &format!("/api/waveform/{version}/tone?buckets=30"));
+    assert_eq!(again.body, reply.body, "a cached waveform is the same");
+    let silent = get(port, &format!("/api/waveform/{version}/silent"));
+    assert_eq!(silent.status, 404);
+    assert_eq!(silent.json()["error"]["code"], "ERR_EXACT_NO_AUDIO");
+    assert_eq!(get(port, &format!("/api/waveform/{version}/tone?buckets=0")).status, 400);
+    assert_eq!(get(port, &format!("/api/waveform/{}/tone", version - 1)).status, 410);
     server.shutdown();
 }
 
