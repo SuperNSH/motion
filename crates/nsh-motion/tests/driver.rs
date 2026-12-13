@@ -1311,3 +1311,42 @@ fn a_premounted_sequence_mounts_early_on_its_first_frame_and_holds_its_last_unti
     assert!(!removed[10] && !removed[11], "still mounted while postmounted");
     assert!(removed[12], "unmounted after postmountFor");
 }
+
+#[test]
+fn an_empty_premounted_sequence_never_mounts_and_a_short_one_never_sees_a_negative_frame() {
+    let mut driver = start("sequence-premount.tsx");
+    driver.select(None).expect("selects");
+    for frame in 0..14 {
+        let committed = texts(&driver.step(frame).expect("steps").batches);
+        assert!(!committed.iter().any(|text| text.starts_with("empty ")), "frame {frame}: {committed:?}");
+        let half: Vec<_> = committed.iter().filter(|text| text.starts_with("half ")).collect();
+        assert!(half.iter().all(|text| *text == "half 0"), "frame {frame}: {half:?}");
+    }
+}
+
+#[test]
+fn a_premounted_sequence_holds_its_animated_frame_in_its_range() {
+    let mut driver = start("sequence-premount.tsx");
+    driver.select(None).expect("selects");
+    let mut animator = Animator::default();
+    let mut probe = None;
+    for frame in 0..12 {
+        let output = driver.step(frame).expect("steps");
+        let mut created = None;
+        for batch in &output.batches {
+            for item in &batch.items {
+                if let MountItem::Animation(AnimationOp::CreateInterpolate { node, .. }) = item {
+                    created = Some(*node);
+                }
+                animator.apply(item);
+            }
+        }
+        animator.tick(output.time);
+        probe = probe.or(created);
+        let Some(node) = probe else { continue };
+        let value = f64::from(animator.value(node));
+        let expected = f64::from(frame.clamp(5, 9) - 5);
+        assert!((value - expected).abs() < 1e-3, "frame {frame}: {value}");
+    }
+    assert!(probe.is_some(), "the probe mounts");
+}

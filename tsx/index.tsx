@@ -396,7 +396,8 @@ export function Sequence(props: SequenceProps) {
   const rate = parent.rate * playbackRate;
   const start = parent.toAbsolute(offset);
   const end = duration === undefined ? parent.end : Math.min(parent.end, parent.toAbsolute(offset + duration));
-  const lastLocal = duration === undefined ? Infinity : trimBefore + (duration - 1) * playbackRate;
+  const empty = duration !== undefined && !(duration > 0);
+  const lastLocal = duration === undefined ? Infinity : Math.max(trimBefore, trimBefore + (duration - 1) * playbackRate);
   const raw = (): number => trimBefore + (parent.frame() - offset) * playbackRate;
   const held = premountFor > 0 || postmountFor > 0;
   const depth = (parent.depth ?? 0) + 1;
@@ -408,14 +409,14 @@ export function Sequence(props: SequenceProps) {
     rate,
     trimBefore,
     toAbsolute: (localFrame: number) => start + (localFrame - trimBefore) / rate,
-    animated: localClock(parent.animated, offset, trimBefore, playbackRate),
+    animated: holdClock(localClock(parent.animated, offset, trimBefore, playbackRate), held, trimBefore, lastLocal),
     looped: parent.looped,
     loop: narrowLoop(parent.loop, start, duration),
     depth,
   };
   const active = () => parent.frame() >= offset && parent.toAbsolute(parent.frame()) < end;
   const mounted = () =>
-    parent.frame() >= offset - premountFor && parent.toAbsolute(parent.frame() - postmountFor) < end;
+    !empty && parent.frame() >= offset - premountFor && parent.toAbsolute(parent.frame() - postmountFor) < end;
   const body = () => {
     const children = props.children;
     return typeof children === "function" ? untracked(() => children(info.frame)) : children;
@@ -434,6 +435,20 @@ export function Sequence(props: SequenceProps) {
 }
 
 const FILL: ViewStyle = { position: "absolute", left: 0, top: 0, width: "100%", height: "100%" };
+
+function holdClock(clock: AnimatedNode | undefined, held: boolean, first: number, last: number): AnimatedNode | undefined {
+  if (clock === undefined || !held) return clock;
+  if (last <= first) return clock.mul(0).add(first);
+  if (!Number.isFinite(last)) {
+    return clock.interpolate({
+      inputRange: [first, first + 1],
+      outputRange: [first, first + 1],
+      extrapolateLeft: "clamp",
+      extrapolateRight: "extend",
+    });
+  }
+  return clock.interpolate({ inputRange: [first, last], outputRange: [first, last], extrapolate: "clamp" });
+}
 
 function localClock(
   clock: AnimatedNode | undefined,
