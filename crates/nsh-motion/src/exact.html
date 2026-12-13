@@ -1265,7 +1265,7 @@ function openRender() {
   var codec = $("render-codec").value;
   if (app.renderFor !== c.id || !$("render-output").value) {
     app.renderFor = c.id;
-    $("render-output").value = "renders/" + c.id + "." + RENDER_EXTENSIONS[codec];
+    $("render-output").value = "out/" + c.id + "." + RENDER_EXTENSIONS[codec];
   }
   var marked = app.inPoint !== null || app.outPoint !== null;
   var range = span();
@@ -1751,6 +1751,8 @@ function drawWaves() {
     var rms = waveform.rms || [];
     var seconds = waveform.durationSeconds;
     if (!peaks.length || !(seconds > 0)) return;
+    var loudest = peaks.reduce(function (most, peak) { return Math.max(most, peak); }, 0);
+    var gain = 1 / Math.max(loudest, 0.05);
     var startS = wave.start / wave.fps;
     var spanS = (wave.end - wave.start) / wave.fps;
     var middle = height / 2;
@@ -1764,6 +1766,8 @@ function drawWaves() {
         peak = Math.max(peak, peaks[i]);
         level = Math.max(level, rms[i] || 0);
       }
+      peak = Math.min(1, peak * gain);
+      level = Math.min(1, level * gain);
       context.fillStyle = "rgba(6, 30, 26, 0.45)";
       context.fillRect(x, middle - peak * middle, 1, Math.max(1, peak * height));
       context.fillStyle = "rgba(6, 30, 26, 0.85)";
@@ -2125,7 +2129,7 @@ function setupControls() {
     fetch("/api/render/cancel", { method: "POST", cache: "no-store" }).then(pollRender, pollRender);
   });
   $("render-codec").addEventListener("change", function () {
-    $("render-output").value = withExtension($("render-output").value.trim() || "renders/render", RENDER_EXTENSIONS[$("render-codec").value]);
+    $("render-output").value = withExtension($("render-output").value.trim() || "out/render", RENDER_EXTENSIONS[$("render-codec").value]);
   });
   $("render-form").addEventListener("submit", function (event) {
     event.preventDefault();
