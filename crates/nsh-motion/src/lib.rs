@@ -10,6 +10,7 @@ pub mod error;
 pub mod exact;
 mod gpu_views;
 pub mod init;
+mod inspect;
 mod kit;
 mod mcp;
 pub mod preview;

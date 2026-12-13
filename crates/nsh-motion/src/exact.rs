@@ -23,6 +23,7 @@ use crate::{
     assets::AssetResolver,
     bundle::{Bundle, CompileOptions, Extensions, compile_with},
     driver::{CompositionMeta, StudioInfo},
+    inspect::{self, Node},
     render::{self, FramePainter, Renderer, StepSetup, Stepped, Stepper},
     watch::snapshot,
 };
@@ -61,6 +62,7 @@ const MAX_SCALE: f32 = 4.0;
 const MAX_PROPS: usize = 64 * 1024;
 const DEFAULT_WAVEFORM_BUCKETS: usize = 200;
 const MAX_WAVEFORM_BUCKETS: usize = 4096;
+const MAX_INSPECTIONS: usize = 64;
 
 const ERR_BAD_REQUEST: &str = "ERR_EXACT_BAD_REQUEST";
 const ERR_FORBIDDEN_HOST: &str = "ERR_EXACT_FORBIDDEN_HOST";
@@ -168,6 +170,11 @@ impl Server {
             active: AtomicUsize::new(0),
             timelines: Mutex::new(BTreeMap::new()),
             waveforms: Mutex::new(BTreeMap::new()),
+            inspect_queue: Mutex::new(None),
+            inspect_thread: Mutex::new(None),
+            inspect_decoders: DecoderGroup::default(),
+            inspections: Mutex::new(BTreeMap::new()),
+            selection: Mutex::new(Value::Null),
         });
         let accept = {
             let shared = shared.clone();
@@ -229,6 +236,11 @@ impl Server {
         lock(&self.shared.stages).clear();
         let threads: Vec<StageThread> = lock(&self.shared.stage_threads).drain(..).collect();
         end_stages(threads);
+        lock(&self.shared.inspect_queue).take();
+        self.shared.inspect_decoders.kill_all();
+        if let Some(inspector) = lock(&self.shared.inspect_thread).take() {
+            join_within(inspector, STAGE_WAIT);
+        }
         if let Some(watcher) = self.watcher.take() {
             join_within(watcher, WATCHER_WAIT);
         }
@@ -280,6 +292,11 @@ struct Shared {
     audio: Mutex<BTreeMap<AudioKey, AudioSlot>>,
     timelines: Mutex<BTreeMap<(u64, String), Arc<Value>>>,
     waveforms: Mutex<BTreeMap<(u64, String, usize), Arc<Value>>>,
+    inspect_queue: Mutex<Option<Sender<InspectJob>>>,
+    inspect_thread: Mutex<Option<JoinHandle<()>>>,
+    inspect_decoders: DecoderGroup,
+    inspections: Mutex<BTreeMap<FrameOf, Arc<Vec<Node>>>>,
+    selection: Mutex<Value>,
     audio_ready: Condvar,
     audio_serial: AtomicU64,
     gpu: Arc<nsh_render::Gpu>,
@@ -313,6 +330,7 @@ enum AudioSlot {
 }
 
 type AudioKey = (u64, String, AudioFormat);
+type FrameOf = (u64, String, u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum AudioFormat {
@@ -458,6 +476,7 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
         cancel.cancel();
         lock(&shared.timelines).clear();
         lock(&shared.waveforms).clear();
+        lock(&shared.inspections).clear();
         let mut audio = lock(&shared.audio);
         for slot in audio.values() {
             if let AudioSlot::Done(Some(path)) = slot {
@@ -727,7 +746,7 @@ fn read_request_body(
         return Ok(None);
     }
     let length = match head.content_length {
-        Some(length) if is_props_post(head) && !head.chunked_or_expect => length,
+        Some(length) if is_body_post(head) && !head.chunked_or_expect => length,
         _ => return Err(Failure::new(400, ERR_BAD_REQUEST, "request bodies are not served")),
     };
     if length > MAX_PROPS as u64 {
@@ -928,10 +947,18 @@ enum Target {
     Frame { version: u64, composition: String, frame: u32, scale: f32, format: Format },
     Audio { version: u64, composition: String, format: AudioFormat },
     Waveform { version: u64, composition: String, buckets: usize },
+    Inspect { version: u64, composition: String, frame: u32, point: Option<(f32, f32)> },
+    Selection,
 }
 
-fn is_props_post(head: &Head) -> bool {
-    head.method == "POST" && head.target.split_once('?').map_or(head.target.as_str(), |(path, _)| path) == "/api/props"
+const BODY_ROUTES: [&str; 2] = ["/api/props", "/api/selection"];
+
+fn path_of(target: &str) -> &str {
+    target.split_once('?').map_or(target, |(path, _)| path)
+}
+
+fn is_body_post(head: &Head) -> bool {
+    head.method == "POST" && BODY_ROUTES.contains(&path_of(&head.target))
 }
 
 fn is_event_stream(target: &str) -> bool {
@@ -943,6 +970,7 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
     match path {
         "/" => return Ok(Target::Page),
         "/api/state" => return Ok(Target::State),
+        "/api/selection" => return Ok(Target::Selection),
         "/api/props" => return Err(Failure::new(405, ERR_METHOD, "props are posted to /api/props, not read")),
         _ => {}
     }
@@ -980,6 +1008,33 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
                 frame,
                 scale,
                 format,
+            })
+        }
+        ["", "api", "inspect", version, composition, frame] => {
+            let frame = frame
+                .parse::<u32>()
+                .ok()
+                .filter(|_| frame.bytes().all(|byte| byte.is_ascii_digit()))
+                .ok_or_else(|| Failure::new(404, ERR_FRAME_RANGE, format!("frame {frame} is out of range")))?;
+            let coordinate = |name: &str| -> Result<Option<f32>, Failure> {
+                query_value(query, name)
+                    .map(|text| {
+                        text.parse::<f32>().ok().filter(|value| value.is_finite()).ok_or_else(|| {
+                            Failure::new(400, ERR_BAD_REQUEST, format!("{name} must be a number, got {text}"))
+                        })
+                    })
+                    .transpose()
+            };
+            let point = match (coordinate("x")?, coordinate("y")?) {
+                (Some(x), Some(y)) => Some((x, y)),
+                (None, None) => None,
+                _ => return Err(Failure::new(400, ERR_BAD_REQUEST, "a point needs both x and y")),
+            };
+            Ok(Target::Inspect {
+                version: parse_version(version)?,
+                composition: decode_segment(composition)?,
+                frame,
+                point,
             })
         }
         ["", "api", "waveform", version, composition] => {
@@ -1085,15 +1140,21 @@ fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Sha
         send_failure(stream, keep, &failure)?;
         return Ok(keep);
     }
-    if is_props_post(head) {
+    if is_body_post(head) {
+        let path = path_of(&head.target);
         let result = match body {
-            Some(text) => set_props(shared, text),
-            None => Err(Failure::new(400, ERR_BAD_REQUEST, "the props route needs a JSON object as its body")),
+            Some(text) => post_body(shared, path, text),
+            None => Err(Failure::new(400, ERR_BAD_REQUEST, format!("{path} needs a JSON body"))),
         };
         return answer(stream, keep, shared, result);
     }
     if head.method != "GET" {
-        send_failure(stream, keep, &Failure::new(405, ERR_METHOD, "only GET, and POST to /api/props, is served"))?;
+        let routes = BODY_ROUTES.join(", ");
+        send_failure(
+            stream,
+            keep,
+            &Failure::new(405, ERR_METHOD, format!("only GET, and POST to {routes}, is served")),
+        )?;
         return Ok(keep);
     }
     if is_event_stream(&head.target) {
@@ -1140,6 +1201,10 @@ fn body_for(target: Target, range: Option<&str>, shared: &Shared) -> Result<Body
         Target::Timeline { version, composition } => timeline_body(shared, version, &composition),
         Target::Audio { version, composition, format } => audio_body(shared, version, &composition, format, range),
         Target::Waveform { version, composition, buckets } => waveform_body(shared, version, &composition, buckets),
+        Target::Inspect { version, composition, frame, point } => {
+            inspect_body(shared, version, &composition, frame, point)
+        }
+        Target::Selection => Ok(json_body(200, &json!({ "selection": lock(&shared.selection).clone() }))),
     }
 }
 
@@ -1259,6 +1324,30 @@ fn audio_body(
     Ok(Body { status, headers, data: Arc::new(data) })
 }
 
+fn post_body(shared: &Shared, path: &str, text: &str) -> Result<Body, Failure> {
+    match path {
+        "/api/props" => set_props(shared, text),
+        "/api/selection" => set_selection(shared, text),
+        _ => Err(Failure::new(404, ERR_NOT_FOUND, format!("no route for {path}"))),
+    }
+}
+
+fn set_selection(shared: &Shared, text: &str) -> Result<Body, Failure> {
+    let selection: Value = serde_json::from_str(text)
+        .map_err(|error| Failure::new(400, ERR_BAD_REQUEST, format!("the selection is not JSON: {error}")))?;
+    let named = selection.get("composition").is_some_and(Value::is_string);
+    let framed = selection.get("frame").is_some_and(Value::is_u64);
+    if !selection.is_null() && !(selection.is_object() && named && framed) {
+        return Err(Failure::new(
+            400,
+            ERR_BAD_REQUEST,
+            "a selection is null or an object with a composition id and a frame number",
+        ));
+    }
+    *lock(&shared.selection) = selection.clone();
+    Ok(json_body(200, &json!({ "selection": selection })))
+}
+
 fn set_props(shared: &Shared, text: &str) -> Result<Body, Failure> {
     let props = props_from_text(text)?;
     *lock(&shared.props) = Some(props.clone());
@@ -1300,6 +1389,202 @@ fn timeline_body(shared: &Shared, version: u64, composition: &str) -> Result<Bod
         lock(&shared.timelines).insert(key, value.clone());
     }
     Ok(json_body(200, &value))
+}
+
+struct Inspector {
+    version: u64,
+    composition: String,
+    stepper: Stepper,
+    next: u32,
+    decoder_id: u64,
+    decoders: DecoderKill,
+    group: DecoderGroup,
+}
+
+impl Drop for Inspector {
+    fn drop(&mut self) {
+        self.decoders.kill_all();
+        self.group.remove(self.decoder_id);
+    }
+}
+
+struct InspectJob {
+    version: u64,
+    composition: String,
+    frame: u32,
+    bundle: Arc<Bundle>,
+    props: Option<Value>,
+    cancel: Cancel,
+    reply: SyncSender<Result<Vec<Node>, Failure>>,
+}
+
+fn inspect_body(
+    shared: &Shared,
+    version: u64,
+    composition: &str,
+    frame: u32,
+    point: Option<(f32, f32)>,
+) -> Result<Body, Failure> {
+    let (width, height, duration) = {
+        let state = lock(&shared.state);
+        let meta = state.compositions.iter().find(|meta| meta.id == composition);
+        meta.map_or((0, 0, 0), |meta| (meta.width, meta.height, meta.duration_in_frames))
+    };
+    let build = current_bundle(shared, version, composition)?;
+    if frame >= duration {
+        return Err(Failure::new(
+            404,
+            ERR_FRAME_RANGE,
+            format!("frame {frame} is outside the {duration} frames of {composition}"),
+        ));
+    }
+    let key = (version, composition.to_owned(), frame);
+    let cached = lock(&shared.inspections).get(&key).cloned();
+    let nodes = match cached {
+        Some(nodes) => nodes,
+        None => {
+            let nodes = Arc::new(inspect_frame(shared, version, composition, frame, build)?);
+            if is_current(shared, version) {
+                let mut inspections = lock(&shared.inspections);
+                if inspections.len() >= MAX_INSPECTIONS {
+                    inspections.clear();
+                }
+                inspections.insert(key, nodes.clone());
+            }
+            nodes
+        }
+    };
+    let hit = point.and_then(|(x, y)| inspect::hit(&nodes, x, y));
+    Ok(json_body(
+        200,
+        &json!({
+            "version": version,
+            "composition": composition,
+            "frame": frame,
+            "width": width,
+            "height": height,
+            "nodes": inspect::nodes_json(&nodes),
+            "hit": hit,
+        }),
+    ))
+}
+
+fn inspect_frame(
+    shared: &Shared,
+    version: u64,
+    composition: &str,
+    frame: u32,
+    build: CurrentBuild,
+) -> Result<Vec<Node>, Failure> {
+    let (reply, answer) = mpsc::sync_channel(1);
+    let job = InspectJob {
+        version,
+        composition: composition.to_owned(),
+        frame,
+        bundle: build.bundle,
+        props: build.props,
+        cancel: build.cancel,
+        reply,
+    };
+    let mut queue = lock(&shared.inspect_queue);
+    let job = match queue.as_ref() {
+        Some(sender) => match sender.send(job) {
+            Ok(()) => None,
+            Err(mpsc::SendError(job)) => Some(job),
+        },
+        None => Some(job),
+    };
+    if let Some(job) = job {
+        let (sender, jobs) = mpsc::channel();
+        let (stop, group, system_fonts) = (shared.stop.clone(), shared.inspect_decoders.clone(), shared.system_fonts);
+        let handle = thread::Builder::new()
+            .name("nsh-motion-exact-inspect".into())
+            .stack_size(crate::render::ENGINE_STACK_BYTES)
+            .spawn(move || run_inspector(&jobs, &stop, &group, system_fonts))
+            .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("starting the inspector: {error}")))?;
+        sender.send(job).map_err(|_| stage_stopped())?;
+        *queue = Some(sender);
+        if let Some(old) = lock(&shared.inspect_thread).replace(handle) {
+            join_within(old, Duration::ZERO);
+        }
+    }
+    drop(queue);
+    answer.recv().map_err(|_| stage_stopped())?
+}
+
+fn run_inspector(jobs: &Receiver<InspectJob>, stop: &Cancel, group: &DecoderGroup, system_fonts: bool) {
+    let mut inspector: Option<Inspector> = None;
+    while !stop.is_cancelled() {
+        let job = match jobs.recv_timeout(POLL) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let result = inspect_job(&mut inspector, &job, stop, group, system_fonts);
+        if result.is_err() {
+            inspector = None;
+        }
+        let _ = job.reply.send(result.map_err(Failure::from));
+    }
+}
+
+fn inspect_job(
+    slot: &mut Option<Inspector>,
+    job: &InspectJob,
+    stop: &Cancel,
+    group: &DecoderGroup,
+    system_fonts: bool,
+) -> Result<Vec<Node>, Error> {
+    let reusable = slot.as_ref().is_some_and(|inspector| {
+        inspector.version == job.version && inspector.composition == job.composition && inspector.next <= job.frame
+    });
+    if !reusable {
+        *slot = None;
+        let (decoder_id, decoders) = group.register();
+        let (stop, cancel) = (stop.clone(), job.cancel.clone());
+        let stepper = Stepper::start(
+            &job.bundle,
+            StepSetup {
+                scale: 1.0,
+                props: job.props.as_ref(),
+                composition: Some(&job.composition),
+                motion_blur: None,
+                system_fonts,
+                decoders: decoders.clone(),
+                gpu: None,
+                gpu_views: false,
+                warnings: false,
+                delay_timeout: crate::DriverOptions::default().delay_timeout,
+                images: nsh_render::ImageStore::default(),
+            },
+            move || stop.is_cancelled() || cancel.is_cancelled(),
+        );
+        let stepper = match stepper {
+            Ok(stepper) => stepper,
+            Err(error) => {
+                group.remove(decoder_id);
+                return Err(error);
+            }
+        };
+        *slot = Some(Inspector {
+            version: job.version,
+            composition: job.composition.clone(),
+            stepper,
+            next: 0,
+            decoder_id,
+            decoders,
+            group: group.clone(),
+        });
+    }
+    let inspector = slot.as_mut().ok_or(Error::Cancelled)?;
+    while inspector.next < job.frame {
+        inspector.stepper.step(inspector.next, false)?;
+        inspector.next += 1;
+    }
+    let stepped = inspector.stepper.step(job.frame, true)?;
+    inspector.next = job.frame + 1;
+    let stepped = stepped.ok_or_else(|| Error::engine("the stepper built no lists for the inspected frame"))?;
+    Ok(stepped.parts.first().map(|(list, _)| inspect::layers(list)).unwrap_or_default())
 }
 
 fn waveform_body(shared: &Shared, version: u64, composition: &str, buckets: usize) -> Result<Body, Failure> {
@@ -2526,9 +2811,10 @@ mod tests {
     fn a_props_post_is_recognised_with_its_length() {
         let parsed = head("POST /api/props HTTP/1.1\r\nHost: 127.0.0.1:9\r\nContent-Length: 12\r\n\r\n").unwrap();
         assert_eq!(parsed.content_length, Some(12));
-        assert!(is_props_post(&parsed));
-        assert!(!is_props_post(&head("GET /api/props HTTP/1.1\r\n\r\n").unwrap()));
-        assert!(!is_props_post(&head("POST /api/state HTTP/1.1\r\n\r\n").unwrap()));
+        assert!(is_body_post(&parsed));
+        assert!(is_body_post(&head("POST /api/selection HTTP/1.1\r\n\r\n").unwrap()));
+        assert!(!is_body_post(&head("GET /api/props HTTP/1.1\r\n\r\n").unwrap()));
+        assert!(!is_body_post(&head("POST /api/state HTTP/1.1\r\n\r\n").unwrap()));
     }
 
     #[test]

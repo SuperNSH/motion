@@ -190,6 +190,20 @@ button, select, input, textarea { font: inherit; color: inherit; }
 .tl-empty { padding: 24px; color: var(--faint); }
 .tl-row.film { height: 46px; }
 .tl-thumb { position: absolute; top: 3px; height: 40px; object-fit: cover; border-radius: 3px; background: var(--sunken); border: 1px solid var(--line); }
+.highlight { position: absolute; pointer-events: none; border: 2px solid var(--mark); background: rgba(240, 184, 106, 0.14); box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5); }
+.viewport.picking, .viewport.picking.dragging { cursor: crosshair; }
+.layers { display: flex; flex-direction: column; font-size: 12px; }
+.layer-row {
+  display: flex; align-items: center; gap: 6px; min-width: 0; padding: 3px 6px; border-radius: 5px; cursor: pointer;
+  background: none; border: 0; text-align: left; width: 100%;
+}
+.layer-row:hover { background: var(--raise); }
+.layer-row[aria-selected="true"] { background: rgba(240, 184, 106, 0.16); color: var(--text); }
+.layer-kind { color: var(--faint); font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; flex: none; }
+.layer-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.layer-swatch { width: 10px; height: 10px; border-radius: 2px; flex: none; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2); }
+.layer-size { margin-left: auto; color: var(--faint); font-variant-numeric: tabular-nums; flex: none; }
+.layer-detail { margin: 10px 0 0; padding: 8px; border-radius: 6px; background: var(--sunken); font: 11px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; color: var(--muted); }
 .dialog { position: fixed; inset: 0; background: rgba(4, 5, 8, 0.6); display: flex; align-items: center; justify-content: center; z-index: 20; }
 .dialog-card { width: min(560px, calc(100vw - 40px)); background: var(--panel-2); border: 1px solid var(--line-2); border-radius: 12px; padding: 18px 20px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5); }
 .dialog-card h2 { margin: 0 0 10px; font-size: 15px; }
@@ -223,6 +237,7 @@ kbd { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; border: 1p
         </div>
         <button class="btn" type="button" id="checker" aria-pressed="false" title="Checkerboard behind the frame (C)">Checkerboard</button>
         <button class="btn" type="button" id="guides" aria-pressed="false" title="Action and title safe areas (G)">Safe areas</button>
+        <button class="btn" type="button" id="pick" aria-pressed="false" title="Click the frame to select the layer under the pointer (I)">Inspect</button>
         <span id="status" class="status"></span>
       </div>
       <div id="viewport" class="viewport">
@@ -230,6 +245,7 @@ kbd { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; border: 1p
           <img id="frame" alt="" hidden>
           <div class="guide guide-action"></div>
           <div class="guide guide-title"></div>
+          <div id="highlight" class="highlight" hidden></div>
         </div>
         <div id="empty" class="empty">Building the composition</div>
         <div id="spinner" class="spinner" hidden></div>
@@ -243,6 +259,7 @@ kbd { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; border: 1p
     <aside class="sidebar">
       <div class="tabs" role="tablist">
         <button class="tab" type="button" role="tab" id="tab-props" aria-selected="true" aria-controls="panel-props">Props</button>
+        <button class="tab" type="button" role="tab" id="tab-layers" aria-selected="false" aria-controls="panel-layers">Layers</button>
         <button class="tab" type="button" role="tab" id="tab-console" aria-selected="false" aria-controls="panel-console">Console <span id="console-count" class="badge"></span></button>
       </div>
       <div id="panel-props" class="panel" role="tabpanel">
@@ -253,6 +270,11 @@ kbd { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; border: 1p
         <p id="props-status" class="status"></p>
         <form id="props-form" class="props-form" autocomplete="off"></form>
         <p id="props-empty" class="note" hidden>This composition declares no props schema, so its props are not editable here.</p>
+      </div>
+      <div id="panel-layers" class="panel" role="tabpanel" hidden>
+        <p id="layers-status" class="status">Pause on a frame to see its layers.</p>
+        <div id="layers" class="layers" role="listbox" aria-label="Layers of the frame"></div>
+        <pre id="layer-detail" class="layer-detail" hidden></pre>
       </div>
       <div id="panel-console" class="panel" role="tabpanel" hidden>
         <pre id="console" class="console"></pre>
@@ -312,6 +334,7 @@ kbd { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; border: 1p
         <dt><kbd>M</kbd></dt><dd>Mute the sound</dd>
         <dt><kbd>F</kbd></dt><dd>Full screen</dd>
         <dt><kbd>C</kbd> <kbd>G</kbd></dt><dd>Checkerboard and safe areas</dd>
+        <dt><kbd>I</kbd></dt><dd>Inspect: click the frame to select a layer</dd>
         <dt><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd></dt><dd>Zoom the timeline in, out, or to fit</dd>
         <dt><kbd>?</kbd></dt><dd>Show or hide this list</dd>
       </dl>
@@ -422,6 +445,7 @@ var app = {
   version: null, entry: "", compositions: [], selected: null, stateError: null,
   serverProps: {}, defaults: {}, values: {}, pendingProps: null, propsTimer: null, propsRequest: null,
   formKey: null, tracks: [], timelineKey: null, tracksHasSound: false, waveform: null, waveformKey: null, waves: [],
+  picking: false, layersKey: null, layersTree: null, layersRequest: null, selectedNode: null,
   filmstrip: false, thumbs: {}, thumbsKey: null, thumbQueue: [], thumbLoading: false, thumbNodes: {},
   frame: 0, playing: false, loop: false, rate: 1, inPoint: null, outPoint: null,
   zoom: "fit", pan: { x: 0, y: 0 }, checker: false, guides: false, muted: false, volume: 1,
@@ -594,6 +618,8 @@ function renderCodeFrame(frame) {
 
 function setFrame(frame) {
   app.frame = frame;
+  showHighlight();
+  loadLayers();
   updateReadout();
   updatePlayhead();
   updateStill();
@@ -622,7 +648,10 @@ function tick(id) {
 
 function setPlaying(on) {
   app.playing = on;
-  if (!on) app.schedule++;
+  if (!on) {
+    app.schedule++;
+    loadLayers();
+  }
   syncAudio();
   updateTransport();
 }
@@ -896,14 +925,143 @@ function renderConsole() {
 
 function setTab(name) {
   app.tab = name;
-  $("tab-props").setAttribute("aria-selected", String(name === "props"));
-  $("tab-console").setAttribute("aria-selected", String(name === "console"));
-  $("panel-props").hidden = name !== "props";
-  $("panel-console").hidden = name !== "console";
+  ["props", "layers", "console"].forEach(function (tab) {
+    $("tab-" + tab).setAttribute("aria-selected", String(name === tab));
+    $("panel-" + tab).hidden = name !== tab;
+  });
+  if (name === "layers") loadLayers();
   if (name === "console") {
     app.consoleCount = -1;
     renderConsole();
   }
+}
+
+function inspectUrl(point) {
+  var c = current();
+  var url = "/api/inspect/" + app.version + "/" + encodeURIComponent(c.id) + "/" + app.frame;
+  if (point) url += "?x=" + point.x.toFixed(2) + "&y=" + point.y.toFixed(2);
+  return url;
+}
+
+function layersWanted() { return (app.tab === "layers" || app.picking) && !app.playing && !app.scrubbing; }
+
+function loadLayers(point) {
+  var c = current();
+  if (!c || app.version === null || (!point && !layersWanted())) return;
+  var key = app.version + "|" + c.id + "|" + app.frame;
+  if (!point && app.layersKey === key) return;
+  if (app.layersRequest) app.layersRequest.abort();
+  var controller = new AbortController();
+  app.layersRequest = controller;
+  app.layersKey = key;
+  $("layers-status").textContent = "Reading the layers of frame " + app.frame;
+  fetch(inspectUrl(point), { cache: "no-store", signal: controller.signal }).then(function (response) {
+    return response.json().then(function (body) { return { ok: response.ok, body: body }; });
+  }).then(function (reply) {
+    if (app.layersRequest !== controller) return;
+    app.layersRequest = null;
+    if (!reply.ok) {
+      app.layersKey = null;
+      $("layers-status").textContent = reply.body.error ? reply.body.error.message : "The layers could not be read";
+      return;
+    }
+    var keep = app.selectedNode && app.layersTree && app.layersTree.frame === reply.body.frame ? app.selectedNode.id : null;
+    app.layersTree = reply.body;
+    if (point) selectNode(reply.body.hit, true);
+    else selectNode(keep, false);
+    renderLayers();
+  }).catch(function (error) {
+    if (controller.signal.aborted) return;
+    app.layersKey = null;
+    $("layers-status").textContent = String(error);
+  });
+}
+
+function nodeLabel(node) {
+  if (node.text) return node.text;
+  if (node.color) return node.color;
+  return node.kind;
+}
+
+function renderLayers() {
+  var list = $("layers");
+  list.textContent = "";
+  var tree = app.layersTree;
+  if (!tree) return;
+  $("layers-status").textContent = tree.nodes.length + " layers in frame " + tree.frame + (app.picking ? ". Click the frame to select one." : "");
+  tree.nodes.forEach(function (node) {
+    var row = element("button", "layer-row");
+    row.type = "button";
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(!!app.selectedNode && app.selectedNode.id === node.id));
+    row.style.paddingLeft = 6 + node.depth * 12 + "px";
+    row.appendChild(element("span", "layer-kind", node.kind));
+    if (node.color) {
+      var swatch = element("span", "layer-swatch");
+      swatch.style.background = node.color;
+      row.appendChild(swatch);
+    }
+    row.appendChild(element("span", "layer-name", nodeLabel(node)));
+    if (node.bounds) row.appendChild(element("span", "layer-size", Math.round(node.bounds.w) + " x " + Math.round(node.bounds.h)));
+    row.addEventListener("click", function () { selectNode(node.id, true); });
+    list.appendChild(row);
+  });
+  var selected = list.querySelector('[aria-selected="true"]');
+  if (selected && selected.scrollIntoView) selected.scrollIntoView({ block: "nearest" });
+}
+
+function selectNode(id, post) {
+  var tree = app.layersTree;
+  var node = tree && id !== null && id !== undefined ? tree.nodes[id] || null : null;
+  app.selectedNode = node;
+  showHighlight();
+  var detail = $("layer-detail");
+  detail.hidden = !node;
+  detail.textContent = node ? JSON.stringify(node, null, 2) : "";
+  var rows = $("layers").children;
+  for (var i = 0; i < rows.length; i++) rows[i].setAttribute("aria-selected", String(!!node && i === node.id));
+  if (post) postSelection(node);
+}
+
+function showHighlight() {
+  var c = current();
+  var box = $("highlight");
+  var node = app.selectedNode;
+  var visible = !!(c && node && node.bounds && app.layersTree && app.layersTree.frame === app.frame);
+  box.hidden = !visible;
+  if (!visible) return;
+  box.style.left = (node.bounds.x / c.width) * 100 + "%";
+  box.style.top = (node.bounds.y / c.height) * 100 + "%";
+  box.style.width = (node.bounds.w / c.width) * 100 + "%";
+  box.style.height = (node.bounds.h / c.height) * 100 + "%";
+}
+
+function postSelection(node) {
+  var c = current();
+  var body = node && c ? { composition: c.id, version: app.version, frame: app.layersTree.frame, node: node } : null;
+  fetch("/api/selection", { method: "POST", body: JSON.stringify(body), cache: "no-store" }).catch(function () {});
+}
+
+function setPicking(on) {
+  app.picking = on;
+  $("pick").setAttribute("aria-pressed", String(on));
+  $("viewport").classList.toggle("picking", on);
+  if (on) {
+    pause();
+    setTab("layers");
+  }
+  renderLayers();
+}
+
+function pickAt(event) {
+  var c = current();
+  var rect = $("canvas").getBoundingClientRect();
+  if (!c || !(rect.width > 0) || !(rect.height > 0)) return;
+  var x = ((event.clientX - rect.left) / rect.width) * c.width;
+  var y = ((event.clientY - rect.top) / rect.height) * c.height;
+  if (x < 0 || y < 0 || x > c.width || y > c.height) return;
+  pause();
+  loadLayers({ x: x, y: y });
 }
 
 function setStatus(text, kind) {
@@ -1689,6 +1847,10 @@ function setupPreview() {
   var drag = null;
   viewport.addEventListener("pointerdown", function (event) {
     if (event.button !== 0) return;
+    if (app.picking) {
+      pickAt(event);
+      return;
+    }
     drag = { x: event.clientX, y: event.clientY, id: event.pointerId };
     viewport.setPointerCapture(event.pointerId);
     viewport.classList.add("dragging");
@@ -1821,6 +1983,8 @@ function setupControls() {
   });
   $("tab-props").addEventListener("click", function () { setTab("props"); });
   $("tab-console").addEventListener("click", function () { setTab("console"); });
+  $("tab-layers").addEventListener("click", function () { setTab("layers"); });
+  $("pick").addEventListener("click", function () { setPicking(!app.picking); });
   $("audio").addEventListener("error", function () {
     app.soundOk = false;
     updateTransport();
@@ -1882,6 +2046,8 @@ function onKey(event) {
   } else if (key === "c" || key === "C") {
     app.checker = !app.checker;
     updateZoomButtons();
+  } else if (key === "i" || key === "I") {
+    setPicking(!app.picking);
   } else if (key === "g" || key === "G") {
     app.guides = !app.guides;
     updateZoomButtons();

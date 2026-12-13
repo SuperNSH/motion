@@ -13,7 +13,7 @@ use nsh_motion::{
     exact::{ExactOptions, Server},
     render_still,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const COMPOSITION: &str = "animated";
 
@@ -107,6 +107,16 @@ fn get(port: u16, path: &str) -> Reply {
     request(port, &format!("127.0.0.1:{port}"), path, &[])
 }
 
+fn post(port: u16, path: &str, body: &str) -> Reply {
+    raw(
+        port,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
 fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().expect("a PNG header");
     let mut buffer = vec![0; reader.output_buffer_size().expect("a buffer size")];
@@ -155,6 +165,9 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     assert!(html.contains("definition.multiline"), "multiline strings get a textarea");
     assert!(html.contains("/api/waveform/") && html.contains("tl-wave"), "sound bars draw the waveform");
     assert!(html.contains("id=\"tl-film\"") && html.contains("FILMSTRIP_SCALE = 0.15"), "a filmstrip toggle");
+    for hook in ["id=\"tab-layers\"", "id=\"pick\"", "id=\"highlight\"", "/api/inspect/", "/api/selection"] {
+        assert!(html.contains(hook), "the layers inspector needs {hook}");
+    }
     assert_eq!(page.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(page.header("cache-control"), Some("no-store"));
     assert_eq!(page.header("cross-origin-resource-policy"), Some("same-origin"));
@@ -271,6 +284,67 @@ fn copy_dir(from: &Path, to: &Path) {
             std::fs::copy(entry.path(), target).expect("copies a fixture file");
         }
     }
+}
+
+#[test]
+fn inspect_lists_the_frame_layers_and_hits_the_node_under_a_point() {
+    let dir = scratch("inspect");
+    let (server, version) = start(&entry_in(dir.path()));
+    let port = server.port();
+    for frame in [11u32, 3, 4] {
+        let reply = get(port, &format!("/api/inspect/{version}/{COMPOSITION}/{frame}"));
+        assert_eq!(reply.status, 200, "frame {frame}: {}", String::from_utf8_lossy(&reply.body));
+        let tree = reply.json();
+        assert_eq!(tree["frame"], frame);
+        assert_eq!((tree["width"].as_u64(), tree["height"].as_u64()), (Some(320), Some(180)));
+        let nodes = tree["nodes"].as_array().expect("nodes");
+        let orange = nodes.iter().find(|node| node["color"] == "#ff8800ff").expect("the orange box");
+        assert_eq!(orange["kind"], "rect");
+        let left = 160.0 * f64::from(frame) / 11.0;
+        let x = orange["bounds"]["x"].as_f64().expect("an x");
+        assert!(
+            (x - left).abs() <= 0.5,
+            "frame {frame}: the box is at {x}, not at {left} rounded to the layout's points"
+        );
+        assert_eq!(orange["bounds"]["y"], 40.0);
+        assert_eq!((orange["bounds"]["w"].as_f64(), orange["bounds"]["h"].as_f64()), (Some(80.0), Some(100.0)));
+        let label = nodes.iter().find(|node| node["kind"] == "text").expect("the label");
+        assert_eq!(label["text"], format!("frame {frame}"));
+        for node in nodes {
+            assert!(node["depth"].is_u64() && node["id"].is_u64() && node["opacity"].is_number(), "{node}");
+        }
+    }
+    let hit = get(port, &format!("/api/inspect/{version}/{COMPOSITION}/11?x=200&y=90")).json();
+    let id = hit["hit"].as_u64().expect("a node is hit") as usize;
+    assert_eq!(hit["nodes"][id]["color"], "#ff8800ff");
+    let miss = get(port, &format!("/api/inspect/{version}/{COMPOSITION}/11?x=-5&y=-5")).json();
+    assert!(miss["hit"].is_null());
+    assert_eq!(get(port, &format!("/api/inspect/{version}/{COMPOSITION}/12")).status, 404);
+    assert_eq!(get(port, &format!("/api/inspect/{}/{COMPOSITION}/1", version - 1)).status, 410);
+    assert_eq!(get(port, &format!("/api/inspect/{version}/{COMPOSITION}/1?x=1")).status, 400);
+    server.shutdown();
+}
+
+#[test]
+fn a_posted_selection_is_read_back_and_a_bad_one_is_refused() {
+    let dir = scratch("selection");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    assert!(get(port, "/api/selection").json()["selection"].is_null());
+    let selection = json!({
+        "composition": COMPOSITION,
+        "frame": 4,
+        "node": { "id": 2, "kind": "rect", "bounds": { "x": 58.0, "y": 40.0, "w": 80.0, "h": 100.0 } },
+    });
+    let posted = post(port, "/api/selection", &selection.to_string());
+    assert_eq!(posted.status, 200, "{}", String::from_utf8_lossy(&posted.body));
+    assert_eq!(get(port, "/api/selection").json()["selection"], selection);
+    assert_eq!(post(port, "/api/selection", "[1]").status, 400);
+    assert_eq!(post(port, "/api/selection", r#"{"frame": 1}"#).status, 400, "a selection names its composition");
+    assert_eq!(post(port, "/api/selection", r#"{"composition": "animated", "frame": -1}"#).status, 400);
+    assert_eq!(post(port, "/api/selection", "null").status, 200);
+    assert!(get(port, "/api/selection").json()["selection"].is_null());
+    server.shutdown();
 }
 
 #[test]
