@@ -472,11 +472,12 @@ fn a_burn_burns_the_outgoing_scene_away_under_a_transparent_one() {
 }
 
 fn blended(pixels: &[u8], points: impl Iterator<Item = (u32, u32)>) -> usize {
-    points.filter(|&(x, y)| {
-        let [r, _, b] = colour_at(pixels, x, y);
-        r > 40 && b > 40
-    })
-    .count()
+    points
+        .filter(|&(x, y)| {
+            let [r, _, b] = colour_at(pixels, x, y);
+            r > 40 && b > 40
+        })
+        .count()
 }
 
 #[test]

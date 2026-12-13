@@ -255,7 +255,11 @@ impl GpuRenderer {
         };
         let tone_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nsh-motion-3d tone"),
-            entries: &[entry(0, fragment, uniform(false)), entry(1, fragment, unfiltered), entry(2, fragment, unfiltered)],
+            entries: &[
+                entry(0, fragment, uniform(false)),
+                entry(1, fragment, unfiltered),
+                entry(2, fragment, unfiltered),
+            ],
         });
         let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nsh-motion-3d bloom"),
@@ -520,7 +524,11 @@ impl GpuRenderer {
                     }
                     if material.is_transparent() {
                         if material.shadow_catcher.is_some() && scene.shadows {
-                            catchers.extend(mesh.indices.iter().map(|&index| matrix.transform_point3(mesh.positions[index as usize])));
+                            catchers.extend(
+                                mesh.indices
+                                    .iter()
+                                    .map(|&index| matrix.transform_point3(mesh.positions[index as usize])),
+                            );
                         }
                         let index = world_materials.len();
                         world_materials.push(material.clone());
@@ -748,7 +756,13 @@ impl GpuRenderer {
                 let [first, second] = lane.glows(&self.device, (width, height));
                 let step = bloom.radius * height as f32 / BLOOM_TAPS as f32;
                 let passes = [
-                    (&self.bright_pipeline, &radiance_view, &first, [scene.exposure, bloom.threshold, step], [factor, 0]),
+                    (
+                        &self.bright_pipeline,
+                        &radiance_view,
+                        &first,
+                        [scene.exposure, bloom.threshold, step],
+                        [factor, 0],
+                    ),
                     (&self.blur_pipeline, &first, &second, [scene.exposure, bloom.threshold, step], [factor, 1]),
                     (&self.blur_pipeline, &second, &first, [scene.exposure, bloom.threshold, step], [factor, 0]),
                 ];
@@ -834,7 +848,10 @@ impl GpuRenderer {
                 view: target,
                 depth_slice: None,
                 resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
             })],
             depth_stencil_attachment: None,
             timestamp_writes: None,

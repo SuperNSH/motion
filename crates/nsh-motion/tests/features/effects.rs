@@ -300,7 +300,6 @@ fn an_emboss_weighs_a_nearly_transparent_neighbour_by_its_alpha() {
     assert!(border[0] < 170, "a 4% white neighbour barely lifts the relief: {border:?}");
 }
 
-
 #[test]
 fn a_cube_lut_maps_colours_through_its_3d_and_1d_tables() {
     if !have_gpu() {
@@ -308,7 +307,11 @@ fn a_cube_lut_maps_colours_through_its_3d_and_1d_tables() {
     }
     let frame = still("lut.tsx", 0).expect("renders");
     assert!(near(frame.at(50, 50), [0, 255, 255, 255], 2), "the invert cube turns red cyan: {:?}", frame.at(50, 50));
-    assert!(near(frame.at(150, 50), [128, 128, 128, 255], 2), "half intensity mixes white and black: {:?}", frame.at(150, 50));
+    assert!(
+        near(frame.at(150, 50), [128, 128, 128, 255], 2),
+        "half intensity mixes white and black: {:?}",
+        frame.at(150, 50)
+    );
     assert!(near(frame.at(250, 50), [255, 255, 0, 255], 2), "the 1D table drops blue: {:?}", frame.at(250, 50));
     let plain = still("lut_plain.tsx", 0).expect("renders");
     let mut worst = 0;
@@ -341,10 +344,22 @@ fn levels_remap_the_input_range_gamma_and_output_range() {
     }
     let frame = still("levels.tsx", 0).expect("renders");
     assert!(near(frame.at(50, 50), [0, 0, 0, 255], 2), "a black point of 0.5 crushes mid grey: {:?}", frame.at(50, 50));
-    assert!(near(frame.at(150, 50), [128, 128, 128, 255], 2), "a white point of 0.5 doubles 0.25: {:?}", frame.at(150, 50));
-    assert!(near(frame.at(250, 50), [128, 128, 128, 255], 2), "a gamma of 2 lifts 0.25 to 0.5: {:?}", frame.at(250, 50));
+    assert!(
+        near(frame.at(150, 50), [128, 128, 128, 255], 2),
+        "a white point of 0.5 doubles 0.25: {:?}",
+        frame.at(150, 50)
+    );
+    assert!(
+        near(frame.at(250, 50), [128, 128, 128, 255], 2),
+        "a gamma of 2 lifts 0.25 to 0.5: {:?}",
+        frame.at(250, 50)
+    );
     assert!(near(frame.at(325, 50), [51, 51, 51, 255], 2), "black maps to the output black: {:?}", frame.at(325, 50));
-    assert!(near(frame.at(375, 50), [153, 153, 153, 255], 2), "white maps to the output white: {:?}", frame.at(375, 50));
+    assert!(
+        near(frame.at(375, 50), [153, 153, 153, 255], 2),
+        "white maps to the output white: {:?}",
+        frame.at(375, 50)
+    );
 }
 
 #[test]

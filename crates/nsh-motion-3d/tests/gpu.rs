@@ -216,7 +216,6 @@ fn a_shadow_darkens_the_floor_under_the_sphere_on_the_gpu() -> Result<()> {
     Ok(())
 }
 
-
 #[path = "support/look_scene.rs"]
 #[allow(dead_code)]
 mod look;
@@ -234,7 +233,14 @@ fn the_gpu_renderer_matches_the_cpu_on_fog_bloom_tone_mapping_and_a_shadow_catch
     assert!(db >= 37.0 && similar >= 0.99, "look: {db:.2} dB, SSIM {similar:.5}");
     let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
     let paint = |renderer: &GpuRenderer| {
-        blake3::hash(&renderer.encode_and_submit(&scene, 160, 120).expect("encodes").read(&device, &queue).expect("a readback").rgba)
+        blake3::hash(
+            &renderer
+                .encode_and_submit(&scene, 160, 120)
+                .expect("encodes")
+                .read(&device, &queue)
+                .expect("a readback")
+                .rgba,
+        )
     };
     let one = paint(&renderer);
     let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {

@@ -169,12 +169,17 @@ fn scene3d_takes_tone_mapping_fog_bloom_and_a_shadow_catcher() {
     assert!(shadow[0] < 70, "the shadow catcher darkens the white page under the sphere's shadow: {shadow:?}");
     assert_eq!(pixel_at(width, &pixels, 300, 120), [255, 255, 255, 255], "the lit catcher is clear");
     let (_, unshadowed) = still_of("look.tsx", Some(json!({ "shadows": false })), 0).expect("renders");
-    assert_eq!(pixel_at(width, &unshadowed, 95, 120), [255, 255, 255, 255], "without shadows the catcher draws nothing");
+    assert_eq!(
+        pixel_at(width, &unshadowed, 95, 120),
+        [255, 255, 255, 255],
+        "without shadows the catcher draws nothing"
+    );
 }
 
 #[test]
 fn an_unknown_tone_mapping_fails_naming_scene3d() {
-    let error = still_of("look.tsx", Some(json!({ "toneMapping": "filmic" })), 0).expect_err("filmic is not a tone mapping");
+    let error =
+        still_of("look.tsx", Some(json!({ "toneMapping": "filmic" })), 0).expect_err("filmic is not a tone mapping");
     let message = error.to_string();
     assert!(message.contains("Scene3D") && message.contains("toneMapping") && message.contains("filmic"), "{message}");
 }
@@ -197,7 +202,10 @@ fn an_animated_scene3d_keeps_its_last_picture_while_the_next_one_settles() {
     }
     let first = sources.iter().position(|uri| uri.contains(".nsh-motion-3d")).expect("a 3D picture");
     assert!(sources.len() > first + 1, "each frame sends a new picture: {sources:?}");
-    assert!(sources[first..].iter().all(|uri| uri.contains(".nsh-motion-3d")), "no frame clears the picture: {sources:?}");
+    assert!(
+        sources[first..].iter().all(|uri| uri.contains(".nsh-motion-3d")),
+        "no frame clears the picture: {sources:?}"
+    );
 }
 
 #[test]

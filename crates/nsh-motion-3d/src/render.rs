@@ -7,7 +7,9 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
-use crate::scene::{Bloom, Camera, Light, LightKind, Material, Object, Scene, ToneMapping, check_transform, linear_to_srgb};
+use crate::scene::{
+    Bloom, Camera, Light, LightKind, Material, Object, Scene, ToneMapping, check_transform, linear_to_srgb,
+};
 use crate::shade::Lighting;
 use crate::shadow::ShadowMap;
 
@@ -346,7 +348,7 @@ fn glow(radiance: &[[f32; 4]], size: (u32, u32), exposure: f32, bloom: Bloom, th
 fn finish(radiance: &[[f32; 4]], size: (u32, u32), look: Look, bloom: Option<Bloom>, threads: usize) -> Image {
     let glow = bloom.map(|bloom| (glow(radiance, size, look.exposure, bloom, threads), bloom.intensity));
     let mut rgba = vec![0u8; radiance.len() * 4];
-    for (index, (pixel, out)) in radiance.iter().zip(rgba.chunks_exact_mut(4)).enumerate() {
+    for (index, (pixel, out)) in radiance.iter().zip(rgba.as_chunks_mut::<4>().0).enumerate() {
         let mut rgb = Vec3::new(pixel[0], pixel[1], pixel[2]) * look.exposure;
         let mut alpha = pixel[3];
         if let Some((glow, intensity)) = &glow {

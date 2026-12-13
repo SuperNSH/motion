@@ -69,8 +69,16 @@ fn fog_scene(fog: Fog) -> Result<Scene> {
 fn linear_fog_hides_a_far_surface_and_spares_a_near_one() -> Result<()> {
     let scene = fog_scene(Fog::Linear { near: 6.0, far: 10.0, color: srgb_color(1.0, 0.0, 0.0) })?;
     let image = render(&scene, 96, 96, 1)?;
-    assert!(near(pixel(&image, 82, 48), [255, 255, 255, 255], 1), "the near square is before the fog: {:?}", pixel(&image, 82, 48));
-    assert!(near(pixel(&image, 25, 48), [255, 0, 0, 255], 1), "the far square is lost in red fog: {:?}", pixel(&image, 25, 48));
+    assert!(
+        near(pixel(&image, 82, 48), [255, 255, 255, 255], 1),
+        "the near square is before the fog: {:?}",
+        pixel(&image, 82, 48)
+    );
+    assert!(
+        near(pixel(&image, 25, 48), [255, 0, 0, 255], 1),
+        "the far square is lost in red fog: {:?}",
+        pixel(&image, 25, 48)
+    );
     Ok(())
 }
 

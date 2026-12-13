@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3, Vec4};
-use nsh_motion_3d::{Bloom, Environment, Fog, Light, LightKind, Material, Object, Result, Scene, ToneMapping, primitive, srgb_color};
+use nsh_motion_3d::{
+    Bloom, Environment, Fog, Light, LightKind, Material, Object, Result, Scene, ToneMapping, primitive, srgb_color,
+};
 
 pub fn glowing(geometry: &str, args: &[f32], matrix: Mat4, emissive: Vec3) -> Result<Object> {
     let mut material = Material::default();
@@ -64,7 +66,12 @@ pub fn look_scene() -> Result<Scene> {
     let mut settings = Bloom::default();
     settings.radius = 0.05;
     scene.bloom = Some(settings);
-    scene.objects.push(glowing("box", &[0.3, 0.3, 0.3], Mat4::from_translation(Vec3::new(1.0, 0.4, 0.5)), Vec3::splat(3.0))?);
+    scene.objects.push(glowing(
+        "box",
+        &[0.3, 0.3, 0.3],
+        Mat4::from_translation(Vec3::new(1.0, 0.4, 0.5)),
+        Vec3::splat(3.0),
+    )?);
     scene.antialias = 2;
     scene.background = Some(Vec4::new(0.02, 0.03, 0.05, 1.0));
     Ok(scene)
