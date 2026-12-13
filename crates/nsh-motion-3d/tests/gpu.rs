@@ -267,6 +267,7 @@ fn the_gpu_shadow_catcher_is_dark_in_shadow_and_clear_where_lit() -> Result<()> 
     scene.fog = None;
     scene.bloom = None;
     scene.environment = Environment::None;
+    scene.background = None;
     scene.objects.truncate(2);
     let image = gpu_image(&device, &queue, &scene, 96, 96);
     let at = |x: u32, y: u32| image.rgba[((y * 96 + x) * 4) as usize..][..4].to_vec();
