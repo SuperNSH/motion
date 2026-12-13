@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nsh_scene::display::Pixels;
 use skia_safe::{
-    AlphaType, ColorSpace, ColorType, Image, ImageInfo, Surface,
+    AlphaType, ColorType, Image, ImageInfo, Surface,
     gpu::{self, BackendTexture, Budgeted, DirectContext, FlushInfo, Mipmapped, SurfaceOrigin},
 };
 
@@ -87,7 +87,7 @@ impl GpuLane {
         &mut self,
         io_surface: &objc2_io_surface::IOSurfaceRef,
         (width, height): (i32, i32),
-        color_space: Option<ColorSpace>,
+        color_space: Option<skia_safe::ColorSpace>,
     ) -> Option<(Surface, objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>)> {
         use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureUsage};
         use skia_safe::gpu::{backend_render_targets, mtl};
