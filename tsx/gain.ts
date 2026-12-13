@@ -2,7 +2,7 @@ import { untracked } from "nsh";
 
 import { checkRange, send, type FrameInfo } from "./host";
 
-export type DuckOptions = {
+export type VoiceDuck = {
   depthDb?: number;
   attack?: number;
   hold?: number;
@@ -25,7 +25,7 @@ export type SoundProps = {
   loopVolumeCurveBehavior?: LoopVolumeCurveBehavior;
   audioStreamIndex?: number;
   voice?: boolean;
-  duckUnderVoice?: boolean | DuckOptions;
+  duckUnderVoice?: boolean | VoiceDuck;
 };
 
 export const RATE_TOLERANCE = 1e-9;
@@ -40,7 +40,7 @@ const MIN_RATE = 0.01;
 const MAX_RATE = 100;
 const MAX_STREAM_INDEX = 64;
 const MAX_DUCK_SECONDS = 60;
-const DUCK_DEFAULTS: Required<DuckOptions> = { depthDb: -12, attack: 0.2, hold: 0.3, release: 0.8, mergeGap: 0.8 };
+const DUCK_DEFAULTS: Required<VoiceDuck> = { depthDb: -12, attack: 0.2, hold: 0.3, release: 0.8, mergeGap: 0.8 };
 
 export type Sound = {
   volume: number | ((frame: number) => number);
@@ -55,7 +55,7 @@ export type Sound = {
   loopVolumeCurveBehavior: LoopVolumeCurveBehavior;
   audioStreamIndex: number;
   voice: boolean;
-  duck: Required<DuckOptions> | null;
+  duck: Required<VoiceDuck> | null;
 };
 
 type Gain = { volume: number; envelope: [number, number][] | null };
@@ -97,9 +97,9 @@ function streamIndex(component: string, value: number | undefined): number {
   return index;
 }
 
-function duckOf(component: string, value: boolean | DuckOptions | undefined): Required<DuckOptions> | null {
+function duckOf(component: string, value: boolean | VoiceDuck | undefined): Required<VoiceDuck> | null {
   if (value === undefined || value === false) return null;
-  const given: DuckOptions = value === true ? {} : value;
+  const given: VoiceDuck = value === true ? {} : value;
   return {
     depthDb: checkRange(component, "duckUnderVoice.depthDb", given.depthDb ?? DUCK_DEFAULTS.depthDb, -60, 0),
     attack: checkRange(component, "duckUnderVoice.attack", given.attack ?? DUCK_DEFAULTS.attack, 0, MAX_DUCK_SECONDS),
