@@ -3,6 +3,7 @@ import {
   AbsoluteFill,
   AnimatedText,
   Arrow,
+  BeatPulse,
   Circle,
   ClipTo,
   Composition,
@@ -22,9 +23,12 @@ import {
   Scramble,
   Snow,
   Sparks,
+  Spectrum,
   Typewriter,
   UnderlineText,
   useCurrentFrame,
+  VolumeMeter,
+  Waveform,
   ZoomTo,
 } from "nsh-motion";
 
@@ -87,6 +91,10 @@ function Case(props: Props) {
   if (props.kind === "rays") return <LightRays origin={pick<[number, number]>([0.5, -0.15], [0.1, 0.9])} />;
   if (props.kind === "sparks") return <Sparks origin={pick<[number, number]>([0.5, 0.7], [0.2, 0.3])} colors={pick([RED], [GREEN])} speed={pick(1, 2)} />;
   if (props.kind === "snow") return <Snow wind={pick(0, 0.5)} color={pick(WHITE, RED)} speed={pick(1, 3)} />;
+  if (props.kind === "spectrum") return <Spectrum src={props.src} kind={pick<"bars" | "line">("bars", "line")} color={pick(WHITE, GREEN)} style={{ width: 320, height: 180 }} />;
+  if (props.kind === "meter") return <VolumeMeter src={props.src} color={pick(WHITE, GREEN)} />;
+  if (props.kind === "waveform") return <Waveform src={props.src} color={pick(WHITE, GREEN)} style={{ width: 320, height: 180 }} />;
+  if (props.kind === "pulse") return <BeatPulse src={props.src} size={160} color={pick(WHITE, GREEN)} />;
   throw new Error(`no case ${props.kind}`);
 }
 

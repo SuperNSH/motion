@@ -164,3 +164,23 @@ fn effects_sparks_follows_its_props_after_mount() {
 fn effects_snow_follows_its_props_after_mount() {
     follows("snow", 2);
 }
+
+#[test]
+fn audio_data_spectrum_follows_its_props_after_mount() {
+    follows("spectrum", 15);
+}
+
+#[test]
+fn audio_data_meter_follows_its_props_after_mount() {
+    follows("meter", 15);
+}
+
+#[test]
+fn audio_data_waveform_follows_its_props_after_mount() {
+    follows("waveform", 15);
+}
+
+#[test]
+fn audio_data_pulse_follows_its_props_after_mount() {
+    follows("pulse", 15);
+}
