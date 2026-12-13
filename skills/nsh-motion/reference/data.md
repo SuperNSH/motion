@@ -13,7 +13,7 @@ leaves an optional field out. Keys the schema does not name pass through unchang
 
 | Export | Signature | Notes |
 |---|---|---|
-| `Schema` | `Schema.object(fields, options?)`, `Schema.string(options?)`, `Schema.number(options?)`, `Schema.boolean(options?)`, `Schema.enum(values, options?)`, `Schema.color(options?)`, `Schema.array(item, options?)`, `Schema.optional(inner)` | The only value export. Each call returns a schema value; `Schema.object` takes an object of them. |
+| `Schema` | `Schema.object(fields, options?)`, `Schema.string(options?)`, `Schema.textarea(options?)`, `Schema.number(options?)`, `Schema.boolean(options?)`, `Schema.enum(values, options?)`, `Schema.color(options?)`, `Schema.array(item, options?)`, `Schema.optional(inner)` | The only value export. Each call returns a schema value; `Schema.object` takes an object of them. |
 | `SchemaType` | type `SchemaType<T, Optional>` | A schema value: `parse(value, path?)` and `describe()`. |
 | `ObjectFields` | type | The `fields` argument of `Schema.object`. |
 | `SchemaValue` | type `SchemaValue<F>` | The props type a `Schema.object` parses to. |
@@ -21,7 +21,9 @@ leaves an optional field out. Keys the schema does not name pass through unchang
 Options, all optional:
 
 - every kind: `default` (checked when the schema is built) and `description` (kept for `compositions --json`).
-- `string`: `minLength`, `maxLength`, counted in UTF-16 code units.
+- `string`: `minLength`, `maxLength`, counted in UTF-16 code units. `multiline: true` or `rows` (a whole number, at
+  least 1) makes the studio edit it in a text area of that many rows. `Schema.textarea(options)` is `Schema.string`
+  with `multiline: true`.
 - `number`: `min` and `max` (inclusive), `integer`. Only finite numbers pass.
 - `boolean`: `true` or `false` only.
 - `enum`: `values` is a non-empty list of distinct strings.

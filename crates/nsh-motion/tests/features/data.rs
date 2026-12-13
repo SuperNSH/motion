@@ -170,6 +170,13 @@ fn compositions_json_describes_the_schema_for_each_field() {
     assert_eq!(schema["fields"]["size"]["required"], false);
     assert_eq!(schema["fields"]["tone"]["type"], "enum");
     assert_eq!(schema["fields"]["tags"]["items"]["type"], "string");
+    assert_eq!(schema["fields"]["body"]["type"], "string");
+    assert_eq!(schema["fields"]["body"]["multiline"], true);
+    assert_eq!(schema["fields"]["body"]["rows"], 3);
+    assert_eq!(schema["fields"]["body"]["default"], "Line one\nLine two");
+    assert_eq!(schema["fields"]["caption"]["multiline"], true);
+    assert!(schema["fields"]["caption"]["rows"].is_null());
+    assert!(schema["fields"]["title"]["multiline"].is_null());
 }
 
 #[test]

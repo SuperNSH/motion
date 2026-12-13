@@ -150,7 +150,9 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     let page = get(port, "/");
     assert_eq!(page.status, 200);
     assert!(page.header("content-type").unwrap().starts_with("text/html"));
-    assert!(String::from_utf8_lossy(&page.body).contains("<!doctype html>"));
+    let html = String::from_utf8_lossy(&page.body);
+    assert!(html.contains("<!doctype html>"));
+    assert!(html.contains("definition.multiline"), "multiline strings get a textarea");
     assert_eq!(page.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(page.header("cache-control"), Some("no-store"));
     assert_eq!(page.header("cross-origin-resource-policy"), Some("same-origin"));

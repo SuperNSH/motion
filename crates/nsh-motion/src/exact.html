@@ -125,6 +125,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
   flex: 1; min-width: 0; height: 28px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--sunken); padding: 0 8px;
 }
 .control textarea { height: 72px; padding: 6px 8px; font: 12px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace; resize: vertical; }
+.control textarea.prose { height: auto; font: inherit; line-height: 1.45; }
 .control input[type="color"] {
   width: 34px; height: 28px; padding: 2px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--sunken); cursor: pointer;
 }
@@ -1052,7 +1053,7 @@ function fieldRow(name, definition, path) {
   var row = element("div", "field");
   var head = element("div", "field-head");
   head.appendChild(element("span", "field-name", humanize(name)));
-  head.appendChild(element("span", "field-kind", definition.type === "enum" ? "choice" : definition.type));
+  head.appendChild(element("span", "field-kind", definition.type === "enum" ? "choice" : definition.multiline ? "text" : definition.type));
   row.appendChild(head);
   if (definition.description) row.appendChild(element("p", "field-note", definition.description));
   var value = valueAt(path);
@@ -1170,8 +1171,13 @@ function colorControl(wrap, value, commit) {
 }
 
 function stringControl(wrap, definition, value, commit) {
-  var field = element("input");
-  field.type = "text";
+  var field = element(definition.multiline ? "textarea" : "input");
+  if (definition.multiline) {
+    field.className = "prose";
+    field.rows = typeof definition.rows === "number" ? definition.rows : 4;
+  } else {
+    field.type = "text";
+  }
   field.value = String(value);
   if (typeof definition.maxLength === "number") field.maxLength = definition.maxLength;
   field.spellcheck = false;
