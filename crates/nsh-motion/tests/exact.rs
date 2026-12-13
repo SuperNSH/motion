@@ -1,9 +1,6 @@
-//! The exact preview's contract over HTTP: the page, the state, frames that are the renderer's own pictures, the
-//! request checks, versions, rebuilds on save, audio, supersession and the shutdown. Every socket read has a timeout.
-
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::TcpStream,
+    net::{IpAddr, Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -12,11 +9,11 @@ use std::{
 
 use nsh_media::ffmpeg_binary;
 use nsh_motion::{
-    StillJob,
+    MotionBlur, StillJob,
     exact::{ExactOptions, Server},
     render_still,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const COMPOSITION: &str = "animated";
 
@@ -28,16 +25,18 @@ fn scratch(name: &str) -> tempfile::TempDir {
     tempfile::Builder::new().prefix(&format!("nsh-motion-exact-{name}-")).tempdir().expect("a temp dir")
 }
 
-/// The animated fixture copied into a directory the test can change.
 fn entry_in(dir: &Path) -> PathBuf {
     let entry = dir.join("video.tsx");
     std::fs::copy(fixture("render/animated.tsx"), &entry).expect("copies the fixture");
     entry
 }
 
-/// Starts a server and waits until its first build has a composition or an error. Returns the server and its version.
 fn start(entry: &Path) -> (Server, u64) {
-    let server = Server::start(ExactOptions::new(entry)).expect("the server starts");
+    start_with(ExactOptions::new(entry))
+}
+
+fn start_with(options: ExactOptions) -> (Server, u64) {
+    let server = Server::start(options).expect("the server starts");
     let state = wait_for(server.port(), |state| {
         state["compositions"].as_array().is_some_and(|list| !list.is_empty()) || !state["error"].is_null()
     });
@@ -45,7 +44,6 @@ fn start(entry: &Path) -> (Server, u64) {
     (server, version)
 }
 
-/// Polls /api/state until 'ready' holds. Panics after a minute.
 fn wait_for(port: u16, ready: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
@@ -87,7 +85,6 @@ fn parse_reply(raw: &[u8]) -> Reply {
     Reply { status, headers, body: raw[split + 4..].to_vec() }
 }
 
-/// Sends exactly 'text' and reads the response to its end. The socket read has a timeout.
 fn raw(port: u16, text: &str) -> Reply {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
     stream.set_read_timeout(Some(Duration::from_secs(20))).expect("a read timeout");
@@ -97,7 +94,6 @@ fn raw(port: u16, text: &str) -> Reply {
     parse_reply(&bytes)
 }
 
-/// One request with 'Connection: close'.
 fn request(port: u16, host: &str, path: &str, extra: &[(&str, &str)]) -> Reply {
     let mut text = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     for (name, value) in extra {
@@ -111,6 +107,29 @@ fn get(port: u16, path: &str) -> Reply {
     request(port, &format!("127.0.0.1:{port}"), path, &[])
 }
 
+fn post(port: u16, path: &str, body: &str) -> Reply {
+    post_with(port, &format!("127.0.0.1:{port}"), path, body, &[("Content-Type", "application/json")])
+}
+
+fn post_with(port: u16, host: &str, path: &str, body: &str, extra: &[(&str, &str)]) -> Reply {
+    let mut text =
+        format!("POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    for (name, value) in extra {
+        text.push_str(&format!("{name}: {value}\r\n"));
+    }
+    text.push_str("\r\n");
+    text.push_str(body);
+    raw(port, &text)
+}
+
+fn assert_no_rebuild(port: u16, version: u64, after: &str) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        assert_eq!(get(port, "/api/state").json()["version"], version, "{after} rebuilt the preview");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().expect("a PNG header");
     let mut buffer = vec![0; reader.output_buffer_size().expect("a buffer size")];
@@ -120,18 +139,22 @@ fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     (info.width, info.height, buffer)
 }
 
-/// The picture 'render_still' paints for 'frame' at 'scale', as decoded pixels.
 fn still(entry: &Path, frame: u32, scale: f32) -> (u32, u32, Vec<u8>) {
+    still_with(entry, frame, scale, None)
+}
+
+fn still_with(entry: &Path, frame: u32, scale: f32, motion_blur: Option<MotionBlur>) -> (u32, u32, Vec<u8>) {
     let dir = scratch("still");
     let output = dir.path().join("still.png");
     let mut job = StillJob::new(entry, &output);
     job.frame = frame;
     job.scale = scale;
+    job.motion_blur = motion_blur;
+    job.system_fonts = motion_blur.is_some();
     render_still(&job).expect("renders the still");
     decode_png(&std::fs::read(&output).expect("the still"))
 }
 
-/// Asks for each frame in order from one server, and checks every answer against the render's still.
 fn assert_frames_match_stills(port: u16, version: u64, comp: &str, entry: &Path, frames: &[u32]) {
     for &frame in frames {
         let reply = get(port, &format!("/frame/{version}/{comp}/{frame}.png?scale=0.5"));
@@ -150,7 +173,29 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     let page = get(port, "/");
     assert_eq!(page.status, 200);
     assert!(page.header("content-type").unwrap().starts_with("text/html"));
-    assert!(String::from_utf8_lossy(&page.body).contains("<!doctype html>"));
+    let html = String::from_utf8_lossy(&page.body);
+    assert!(html.contains("<!doctype html>"));
+    assert!(html.contains("definition.multiline"), "multiline strings get a textarea");
+    for hook in [
+        "function resetLayers",
+        "track.sound === true",
+        "Math.max(0, (wave.end",
+        "function multilineItem",
+        "headers: JSON_HEADERS",
+    ] {
+        assert!(html.contains(hook), "the page needs {hook}");
+    }
+    assert!(html.contains("/api/waveform/") && html.contains("tl-wave"), "sound bars draw the waveform");
+    assert!(html.contains("id=\"tl-film\"") && html.contains("FILMSTRIP_SCALE = 0.15"), "a filmstrip toggle");
+    assert!(html.contains("id=\"save-props\"") && html.contains("/api/props/save"), "a save props button");
+    for hook in
+        ["id=\"render-dialog\"", "id=\"render-codec\"", "\"/api/render\"", "/api/render/status", "/api/render/file"]
+    {
+        assert!(html.contains(hook), "the render dialog needs {hook}");
+    }
+    for hook in ["id=\"tab-layers\"", "id=\"pick\"", "id=\"highlight\"", "/api/inspect/", "/api/selection"] {
+        assert!(html.contains(hook), "the layers inspector needs {hook}");
+    }
     assert_eq!(page.header("x-content-type-options"), Some("nosniff"));
     assert_eq!(page.header("cache-control"), Some("no-store"));
     assert_eq!(page.header("cross-origin-resource-policy"), Some("same-origin"));
@@ -214,6 +259,31 @@ fn motion_blur_frames_match_the_stills() {
 }
 
 #[test]
+fn the_motion_blur_and_system_fonts_options_reach_the_frames_and_the_state() {
+    let dir = scratch("blur-option");
+    let entry = dir.path().join("video.tsx");
+    std::fs::copy(fixture("render/motion-box.tsx"), &entry).expect("copies the fixture");
+    let blur = MotionBlur::new(4, 180.0).expect("a motion blur");
+    let mut options = ExactOptions::new(&entry);
+    options.motion_blur = Some(blur);
+    options.system_fonts = true;
+    let (server, version) = start_with(options);
+    let port = server.port();
+    let state = get(port, "/api/state").json();
+    assert_eq!(state["systemFonts"], true);
+    assert_eq!(state["motionBlur"]["samples"], 4);
+    assert_eq!(state["motionBlur"]["shutterAngle"], 180.0);
+    for frame in [3, 5] {
+        let reply = get(port, &format!("/frame/{version}/box/{frame}.png?scale=0.5"));
+        assert_eq!(reply.status, 200, "frame {frame}: {}", String::from_utf8_lossy(&reply.body));
+        let painted = decode_png(&reply.body);
+        assert_eq!(painted, still_with(&entry, frame, 0.5, Some(blur)), "frame {frame} is the blurred still");
+        assert_ne!(painted, still(&entry, frame, 0.5), "frame {frame} is blurred");
+    }
+    server.shutdown();
+}
+
+#[test]
 fn a_registered_font_is_painted_the_same_as_the_still() {
     let dir = scratch("font");
     let root = dir.path().join("app");
@@ -245,6 +315,262 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 #[test]
+fn inspect_lists_the_frame_layers_and_hits_the_node_under_a_point() {
+    let dir = scratch("inspect");
+    let (server, version) = start(&entry_in(dir.path()));
+    let port = server.port();
+    for frame in [11u32, 3, 4] {
+        let reply = get(port, &format!("/api/inspect/{version}/{COMPOSITION}/{frame}"));
+        assert_eq!(reply.status, 200, "frame {frame}: {}", String::from_utf8_lossy(&reply.body));
+        let tree = reply.json();
+        assert_eq!(tree["frame"], frame);
+        assert_eq!((tree["width"].as_u64(), tree["height"].as_u64()), (Some(320), Some(180)));
+        let nodes = tree["nodes"].as_array().expect("nodes");
+        let orange = nodes.iter().find(|node| node["color"] == "#ff8800ff").expect("the orange box");
+        assert_eq!(orange["kind"], "rect");
+        let left = 160.0 * f64::from(frame) / 11.0;
+        let x = orange["bounds"]["x"].as_f64().expect("an x");
+        assert!(
+            (x - left).abs() <= 0.5,
+            "frame {frame}: the box is at {x}, not at {left} rounded to the layout's points"
+        );
+        assert_eq!(orange["bounds"]["y"], 40.0);
+        assert_eq!((orange["bounds"]["w"].as_f64(), orange["bounds"]["h"].as_f64()), (Some(80.0), Some(100.0)));
+        let label = nodes.iter().find(|node| node["kind"] == "text").expect("the label");
+        assert_eq!(label["text"], format!("frame {frame}"));
+        for node in nodes {
+            assert!(node["depth"].is_u64() && node["id"].is_u64() && node["opacity"].is_number(), "{node}");
+        }
+    }
+    let hit = get(port, &format!("/api/inspect/{version}/{COMPOSITION}/11?x=200&y=90")).json();
+    let id = hit["hit"].as_u64().expect("a node is hit") as usize;
+    assert_eq!(hit["nodes"][id]["color"], "#ff8800ff");
+    let miss = get(port, &format!("/api/inspect/{version}/{COMPOSITION}/11?x=-5&y=-5")).json();
+    assert!(miss["hit"].is_null());
+    assert_eq!(get(port, &format!("/api/inspect/{version}/{COMPOSITION}/12")).status, 404);
+    assert_eq!(get(port, &format!("/api/inspect/{}/{COMPOSITION}/1", version - 1)).status, 410);
+    assert_eq!(get(port, &format!("/api/inspect/{version}/{COMPOSITION}/1?x=1")).status, 400);
+    server.shutdown();
+}
+
+#[test]
+fn posts_from_another_origin_or_without_a_json_type_are_refused() {
+    let dir = scratch("csrf");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let host = format!("127.0.0.1:{port}");
+    let json = ("Content-Type", "application/json");
+    let body = r#"{"composition": "animated", "frame": 1}"#;
+    let forged = post_with(port, &host, "/api/selection", body, &[json, ("Origin", "http://evil.example")]);
+    assert_eq!(forged.status, 403);
+    assert_eq!(forged.json()["error"]["code"], "ERR_EXACT_FORBIDDEN_SITE");
+    let origin = format!("http://{host}");
+    assert_eq!(post_with(port, &host, "/api/selection", body, &[json, ("Origin", origin.as_str())]).status, 200);
+    for (route, payload) in [
+        ("/api/selection", body),
+        ("/api/props", "{}"),
+        ("/api/props/save", r#"{"composition": "animated", "props": {}}"#),
+        ("/api/render", r#"{"composition": "animated", "output": "out.mp4"}"#),
+        ("/api/render/cancel", ""),
+    ] {
+        for extra in [&[][..], &[("Content-Type", "text/plain")][..]] {
+            let reply = post_with(port, &host, route, payload, extra);
+            assert_eq!(reply.status, 415, "{route} {extra:?}: {}", String::from_utf8_lossy(&reply.body));
+            assert_eq!(reply.json()["error"]["code"], "ERR_EXACT_CONTENT_TYPE");
+        }
+    }
+    let typed = [("Content-Type", "Application/JSON; charset=utf-8")];
+    assert_eq!(post_with(port, &host, "/api/selection", body, &typed).status, 200);
+    assert!(!dir.path().join("animated.props.json").exists() && !dir.path().join("out.mp4").exists());
+    assert_eq!(get(port, "/api/render/status").json()["state"], "idle");
+    server.shutdown();
+}
+
+#[test]
+fn a_posted_selection_is_read_back_and_a_bad_one_is_refused() {
+    let dir = scratch("selection");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    assert!(get(port, "/api/selection").json()["selection"].is_null());
+    let selection = json!({
+        "composition": COMPOSITION,
+        "frame": 4,
+        "node": { "id": 2, "kind": "rect", "bounds": { "x": 58.0, "y": 40.0, "w": 80.0, "h": 100.0 } },
+    });
+    let posted = post(port, "/api/selection", &selection.to_string());
+    assert_eq!(posted.status, 200, "{}", String::from_utf8_lossy(&posted.body));
+    assert_eq!(get(port, "/api/selection").json()["selection"], selection);
+    assert_eq!(post(port, "/api/selection", "[1]").status, 400);
+    assert_eq!(post(port, "/api/selection", r#"{"frame": 1}"#).status, 400, "a selection names its composition");
+    assert_eq!(post(port, "/api/selection", r#"{"composition": "animated", "frame": -1}"#).status, 400);
+    assert_eq!(post(port, "/api/selection", "null").status, 200);
+    assert!(get(port, "/api/selection").json()["selection"].is_null());
+    server.shutdown();
+}
+
+#[test]
+fn saved_props_land_next_to_the_entry_or_in_the_props_file_and_never_outside() {
+    let dir = scratch("save");
+    let entry = entry_in(dir.path());
+    let props = json!({ "title": "Saved\nline", "count": 3 });
+    let body = json!({ "composition": COMPOSITION, "props": props }).to_string();
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let reply = post(port, "/api/props/save", &body);
+    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    assert_no_rebuild(port, version, "saving props");
+    let saved = dir.path().join("animated.props.json");
+    let text = std::fs::read_to_string(&saved).expect("the saved props");
+    assert_eq!(serde_json::from_str::<Value>(&text).expect("JSON"), props);
+    assert!(text.ends_with("}\n") && text.contains("\n  \""), "the file is pretty-printed: {text}");
+    assert!(reply.json()["path"].as_str().expect("a path").ends_with("animated.props.json"));
+    let unknown = post(port, "/api/props/save", &json!({ "composition": "nope", "props": {} }).to_string());
+    assert_eq!(unknown.status, 404);
+    let list = post(port, "/api/props/save", &json!({ "composition": COMPOSITION, "props": [1] }).to_string());
+    assert_eq!(list.status, 400);
+    server.shutdown();
+
+    let mut options = ExactOptions::new(&entry);
+    options.props_file = Some(dir.path().join("looks/custom.json"));
+    let (server, _) = start_with(options);
+    assert_eq!(post(server.port(), "/api/props/save", &body).status, 200);
+    let custom = std::fs::read_to_string(dir.path().join("looks/custom.json")).expect("the --props file");
+    assert_eq!(serde_json::from_str::<Value>(&custom).expect("JSON"), props);
+    server.shutdown();
+
+    let mut options = ExactOptions::new(&entry);
+    options.props_file = Some(dir.path().join("nsh.json"));
+    let (server, _) = start_with(options);
+    let manifest = post(server.port(), "/api/props/save", &body);
+    assert_eq!(manifest.status, 403, "the app manifest is never overwritten");
+    assert!(!dir.path().join("nsh.json").exists());
+    server.shutdown();
+
+    let elsewhere = scratch("save-outside");
+    let mut options = ExactOptions::new(&entry);
+    options.props_file = Some(elsewhere.path().join("props.json"));
+    let (server, _) = start_with(options);
+    let refused = post(server.port(), "/api/props/save", &body);
+    assert_eq!(refused.status, 403);
+    assert_eq!(refused.json()["error"]["code"], "ERR_EXACT_OUTSIDE_PROJECT");
+    assert!(!elsewhere.path().join("props.json").exists());
+    server.shutdown();
+}
+
+#[test]
+fn a_render_request_is_refused_outside_the_project_or_out_of_shape() {
+    let dir = scratch("render-refused");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let status = get(port, "/api/render/status");
+    assert_eq!(status.status, 200);
+    assert_eq!(status.json()["state"], "idle");
+    assert_eq!(get(port, "/api/render/file").status, 404);
+    let ask = |fields: Value| {
+        let mut body = json!({ "composition": COMPOSITION, "output": "out.mp4", "codec": "h264" });
+        for (key, value) in fields.as_object().expect("fields") {
+            body[key] = value.clone();
+        }
+        post(port, "/api/render", &body.to_string())
+    };
+    for output in ["../escape.mp4", "/tmp/escape.mp4", "renders/../../escape.mp4"] {
+        let reply = ask(json!({ "output": output }));
+        assert_eq!(reply.status, 403, "{output}");
+        assert_eq!(reply.json()["error"]["code"], "ERR_EXACT_OUTSIDE_PROJECT");
+    }
+    assert!(!dir.path().parent().expect("a parent").join("escape.mp4").exists());
+    assert_eq!(ask(json!({ "output": "clip.gif" })).status, 400, "the extension follows the codec");
+    assert_eq!(ask(json!({ "codec": "theora" })).status, 400);
+    assert_eq!(ask(json!({ "frames": { "first": 4, "last": 12 } })).status, 400, "frames past the end");
+    assert_eq!(ask(json!({ "frames": { "first": 5, "last": 4 } })).status, 400);
+    assert_eq!(ask(json!({ "scale": 0 })).status, 400);
+    assert_eq!(ask(json!({ "composition": "nope" })).status, 404);
+    assert_eq!(get(port, "/api/render/status").json()["state"], "idle", "nothing started");
+    server.shutdown();
+}
+
+#[test]
+fn a_render_from_the_studio_reports_progress_and_serves_its_file() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("render-studio");
+    let (server, version) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let body = json!({
+        "composition": COMPOSITION,
+        "output": "renders/clip.mp4",
+        "codec": "h264",
+        "scale": 0.5,
+        "frames": { "first": 2, "last": 9 },
+    });
+    let started = post(port, "/api/render", &body.to_string());
+    assert_eq!(started.status, 202, "{}", String::from_utf8_lossy(&started.body));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        let status = get(port, "/api/render/status").json();
+        if status["state"] != "running" {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the render did not end within two minutes");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["total"], 8);
+    assert_eq!(status["frame"], 8);
+    assert_eq!(status["output"], "renders/clip.mp4");
+    let written = dir.path().join("renders/clip.mp4");
+    assert!(written.is_file());
+    let id = status["id"].as_u64().expect("a render id");
+    assert_eq!(get(port, &format!("/api/render/file?id={}", id + 1)).status, 410, "another render's id is stale");
+    let file = get(port, &format!("/api/render/file?id={id}"));
+    assert_eq!(file.status, 200);
+    assert_eq!(file.header("content-length"), Some(file.body.len().to_string().as_str()));
+    assert_eq!(file.header("content-type"), Some("video/mp4"));
+    assert!(file.header("content-disposition").is_some_and(|value| value.contains("clip.mp4")));
+    assert_eq!(&file.body[4..8], b"ftyp");
+    assert_eq!(file.body, std::fs::read(&written).expect("the rendered file"));
+    assert_no_rebuild(port, version, "writing the render");
+    server.shutdown();
+}
+
+#[test]
+fn a_running_render_refuses_a_second_and_a_cancel_ends_it() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("render-cancel");
+    let (server, _) = start(&long_composition(dir.path(), 20_000));
+    let port = server.port();
+    let body = json!({ "composition": COMPOSITION, "output": "long.mp4", "codec": "h264" }).to_string();
+    assert_eq!(post(port, "/api/render", &body).status, 202);
+    let other = json!({ "composition": COMPOSITION, "output": "other/nested/x.mp4", "codec": "h264" }).to_string();
+    let second = post(port, "/api/render", &other);
+    assert_eq!(second.status, 409, "one render at a time");
+    assert!(!dir.path().join("other").exists(), "a refused render makes no directories");
+    assert_eq!(second.json()["error"]["code"], "ERR_EXACT_BUSY");
+    assert_eq!(
+        post_with(
+            port,
+            &format!("127.0.0.1:{port}"),
+            "/api/render/cancel",
+            "",
+            &[("Content-Type", "application/json")]
+        )
+        .status,
+        202
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while get(port, "/api/render/status").json()["state"] == "running" {
+        assert!(Instant::now() < deadline, "the cancelled render did not stop within a minute");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(get(port, "/api/render/status").json()["state"], "cancelled");
+    assert_eq!(get(port, "/api/render/file").status, 404);
+    server.shutdown();
+}
+
+#[test]
 fn frames_out_of_range_and_unknown_compositions_are_not_found() {
     let dir = scratch("range");
     let (server, version) = start(&entry_in(dir.path()));
@@ -267,6 +593,33 @@ fn a_foreign_host_is_refused_and_the_loopback_names_are_allowed() {
     assert_eq!(request(port, "evil.example", "/api/state", &[]).status, 403);
     assert_eq!(request(port, &format!("127.0.0.1:{}", port.wrapping_add(1)), "/api/state", &[]).status, 403);
     assert_eq!(request(port, &format!("localhost:{port}"), "/api/state", &[]).status, 200);
+    assert_eq!(request(port, &format!("10.1.2.3:{port}"), "/api/state", &[]).status, 403);
+    assert!(server.lan_urls().is_empty(), "a loopback server has no network address");
+    server.shutdown();
+}
+
+#[test]
+fn a_lan_bound_server_answers_an_ip_host_and_refuses_a_name() {
+    let dir = scratch("lan");
+    let mut options = ExactOptions::new(entry_in(dir.path()));
+    options.host = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let (server, _) = start_with(options);
+    let port = server.port();
+    assert_eq!(server.url(), format!("http://127.0.0.1:{port}/"));
+    assert_eq!(request(port, &format!("10.1.2.3:{port}"), "/api/state", &[]).status, 200);
+    assert_eq!(request(port, &format!("localhost:{port}"), "/api/state", &[]).status, 200);
+    assert_eq!(request(port, &format!("evil.example:{port}"), "/api/state", &[]).status, 403);
+    let host = format!("10.1.2.3:{port}");
+    let json = ("Content-Type", "application/json");
+    let same = post_with(port, &host, "/api/selection", "null", &[json, ("Origin", &format!("http://{host}"))]);
+    assert_eq!(same.status, 200, "a page served from the LAN address posts to it");
+    let other = format!("http://10.9.9.9:{port}");
+    let forged = post_with(port, &host, "/api/selection", "null", &[json, ("Origin", other.as_str())]);
+    assert_eq!(forged.status, 403, "another LAN page cannot post");
+    for url in server.lan_urls() {
+        assert!(url.starts_with("http://") && url.ends_with(&format!(":{port}/")), "{url}");
+        assert!(!url.contains("127.0.0.1") && !url.contains("0.0.0.0"), "{url}");
+    }
     server.shutdown();
 }
 
@@ -330,7 +683,6 @@ fn a_request_body_and_a_bad_method_and_an_oversized_head_are_refused() {
     assert_eq!(chunked.status, 400);
     let method = raw(port, &format!("POST /api/state HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"));
     assert_eq!(method.status, 405);
-    // The refused head is longer than the server reads, so the leftovers must be drained for the answer to arrive.
     let padding = "a".repeat(9000);
     let oversized = raw(port, &format!("GET / HTTP/1.1\r\nHost: {host}\r\nX-Pad: {padding}\r\n\r\n"));
     assert_eq!(oversized.status, 431);
@@ -347,7 +699,6 @@ fn a_frame_of_an_old_version_is_gone() {
     server.shutdown();
 }
 
-/// Reads the event stream until a message satisfies 'wanted', or the deadline passes.
 fn next_event(reader: &mut BufReader<TcpStream>, wanted: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut line = String::new();
@@ -432,15 +783,16 @@ fn a_saved_source_rebuilds_at_once_and_a_broken_one_keeps_the_frames() {
     server.shutdown();
 }
 
-#[test]
-fn audio_is_made_once_and_served_with_ranges() {
-    let ffmpeg_ok = Command::new(ffmpeg_binary()).arg("-version").output().is_ok_and(|output| output.status.success());
-    if !ffmpeg_ok {
+fn have_ffmpeg() -> bool {
+    let available = Command::new(ffmpeg_binary()).arg("-version").output().is_ok_and(|output| output.status.success());
+    if !available {
         eprintln!("skipping: ffmpeg is not available");
-        return;
     }
-    let dir = scratch("audio");
-    let entry = dir.path().join("video.tsx");
+    available
+}
+
+fn tone_entry(dir: &Path) -> PathBuf {
+    let entry = dir.join("video.tsx");
     std::fs::write(
         &entry,
         r##"import { mount, View } from "nsh";
@@ -469,10 +821,20 @@ mount(() => [
     .expect("writes the composition");
     let status = Command::new(ffmpeg_binary())
         .args(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-y"])
-        .arg(dir.path().join("clip.wav"))
+        .arg(dir.join("clip.wav"))
         .status()
         .expect("ffmpeg runs");
     assert!(status.success());
+    entry
+}
+
+#[test]
+fn audio_is_made_once_and_served_with_ranges() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("audio");
+    let entry = tone_entry(dir.path());
 
     let (server, version) = start(&entry);
     let port = server.port();
@@ -501,6 +863,40 @@ mount(() => [
 }
 
 #[test]
+fn the_waveform_of_the_mixed_audio_is_normalised_buckets_over_its_duration() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("waveform");
+    let entry = tone_entry(dir.path());
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let reply = get(port, &format!("/api/waveform/{version}/tone?buckets=30"));
+    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    let waveform = reply.json();
+    let peaks = waveform["buckets"].as_array().expect("peak buckets");
+    let rms = waveform["rms"].as_array().expect("rms buckets");
+    assert_eq!((peaks.len(), rms.len()), (30, 30));
+    let duration = waveform["durationSeconds"].as_f64().expect("a duration");
+    assert!((duration - 1.0).abs() < 0.05, "the tone composition lasts one second, got {duration}");
+    let first = peaks[0].as_f64().expect("a number");
+    for (peak, rms) in peaks.iter().zip(rms) {
+        let (peak, rms) = (peak.as_f64().expect("a number"), rms.as_f64().expect("a number"));
+        assert!((0.02..=1.0).contains(&peak), "the steady tone is heard in every bucket, got {peak} in {peaks:?}");
+        assert!((peak - first).abs() < 0.01, "a steady tone has an even level, got {peaks:?}");
+        assert!(rms > 0.0 && rms <= peak, "rms {rms} sits under the peak {peak}");
+    }
+    let again = get(port, &format!("/api/waveform/{version}/tone?buckets=30"));
+    assert_eq!(again.body, reply.body, "a cached waveform is the same");
+    let silent = get(port, &format!("/api/waveform/{version}/silent"));
+    assert_eq!(silent.status, 404);
+    assert_eq!(silent.json()["error"]["code"], "ERR_EXACT_NO_AUDIO");
+    assert_eq!(get(port, &format!("/api/waveform/{version}/tone?buckets=0")).status, 400);
+    assert_eq!(get(port, &format!("/api/waveform/{}/tone", version - 1)).status, 410);
+    server.shutdown();
+}
+
+#[test]
 fn a_newer_frame_supersedes_a_long_seek_and_both_end_quickly() {
     let dir = scratch("seek");
     let entry = long_composition(dir.path(), 30000);
@@ -508,7 +904,6 @@ fn a_newer_frame_supersedes_a_long_seek_and_both_end_quickly() {
     let port = server.port();
     let started = Instant::now();
     let far = thread::spawn(move || get(port, &format!("/frame/{version}/{COMPOSITION}/29000.png?scale=0.5")));
-    // The far seek is under way when the near frame arrives: the seek is 29000 steps, far more than this delay covers.
     thread::sleep(Duration::from_millis(200));
     let near = get(port, &format!("/frame/{version}/{COMPOSITION}/3.png?scale=0.5"));
     assert_eq!(near.status, 200, "{}", String::from_utf8_lossy(&near.body));
@@ -535,7 +930,6 @@ fn shutdown_in_the_middle_of_a_long_seek_ends_quickly() {
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the listener is closed");
 }
 
-/// The animated composition with 'frames' frames, in a directory of its own.
 fn long_composition(dir: &Path, frames: u32) -> PathBuf {
     let entry = dir.join("video.tsx");
     let source = std::fs::read_to_string(fixture("render/animated.tsx")).expect("the fixture");

@@ -225,6 +225,14 @@ one keeps the version and sets the error. Frame and audio URLs carry the version
 one file per version and composition, `.m4a` or `.wav`, made by the render's audio pass. Props are posted to `POST /api/props`
 and rebuild the composition; the console and timeline come from `/api/state` and `/api/timeline`, which only a studio build records.
 
+`--host` binds another address; on a non-loopback address the Host check also takes IP literals. `/api/waveform` reads
+the version's WAV into peak and RMS buckets (`waveform.rs`). `/api/inspect` steps the composition on its own
+inspector thread at scale 1, keeps that stepper for the next frame forward, and turns the frame's `DisplayList` into a
+pre-order node list with composition-space bounds (`inspect.rs`); a pick is the last-painted leaf under the point.
+`POST /api/render` runs `render::render` on a thread with the server's renderer, fonts and motion blur, one at a time;
+its output and props saves go through `project_path`, which refuses `..`, absolute paths and symlinks out of the
+entry's directory. The watcher ignores the render's output and its partial file, so a render does not rebuild.
+
 ## Apps with Rust crates
 
 The binary links nsh/base only, so an entry that imports an app's own crate cannot bundle in it. For an app whose

@@ -9,7 +9,13 @@ type Common<T> = {
   readonly description?: string;
 };
 
-type StringOptions = Common<string> & { readonly minLength?: number; readonly maxLength?: number };
+type StringOptions = Common<string> & {
+  readonly minLength?: number;
+  readonly maxLength?: number;
+  readonly multiline?: boolean;
+  readonly rows?: number;
+};
+type TextareaOptions = Omit<StringOptions, "multiline">;
 type NumberOptions = Common<number> & { readonly min?: number; readonly max?: number; readonly integer?: boolean };
 type ArrayOptions<T> = Common<T[]> & { readonly minItems?: number; readonly maxItems?: number };
 
@@ -135,13 +141,19 @@ function build<T>(label: string, kind: JsonObject, read: Read<T>, common: Common
   };
 }
 
-function stringSchema(options: StringOptions = {}): SchemaType<string> {
-  const label = "Schema.string";
+function stringSchema(options: StringOptions = {}, label = "Schema.string"): SchemaType<string> {
   checkOptions(label, options);
-  const { minLength, maxLength } = options;
+  const { minLength, maxLength, multiline, rows } = options;
   checkWholeCount(label, "minLength", minLength);
   checkWholeCount(label, "maxLength", maxLength);
   checkRange(label, minLength, maxLength);
+  if (multiline !== undefined && typeof multiline !== "boolean") {
+    throw new Error(`${label} multiline must be true or false, got ${show(multiline)}`);
+  }
+  if (rows !== undefined && (!Number.isInteger(rows) || rows < 1)) {
+    throw new Error(`${label} rows must be a whole number of at least 1, got ${show(rows)}`);
+  }
+  const lines = multiline === true || rows !== undefined ? true : undefined;
   const read: Read<string> = (value, path) => {
     if (typeof value !== "string") throw new Error(`${path} must be a string, got ${show(value)}`);
     if (minLength !== undefined && value.length < minLength) {
@@ -152,7 +164,11 @@ function stringSchema(options: StringOptions = {}): SchemaType<string> {
     }
     return value;
   };
-  return build(label, present({ type: "string", minLength, maxLength }), read, options);
+  return build(label, present({ type: "string", minLength, maxLength, multiline: lines, rows }), read, options);
+}
+
+function textareaSchema(options: TextareaOptions = {}): SchemaType<string> {
+  return stringSchema({ ...options, multiline: true }, "Schema.textarea");
 }
 
 function numberSchema(options: NumberOptions = {}): SchemaType<number> {
@@ -431,6 +447,7 @@ function optionalSchema<T>(inner: SchemaType<T, false>): SchemaType<T | undefine
 
 export const Schema = {
   string: stringSchema,
+  textarea: textareaSchema,
   number: numberSchema,
   boolean: booleanSchema,
   enum: enumSchema,

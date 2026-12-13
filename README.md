@@ -273,12 +273,12 @@ the `nsh-motion` package, through its `exports`. A project from `nsh-motion init
 after the first `nsh-motion preview`: renders are unaffected (they use their own copies), but `nsh run` on the entry
 needs that preview first.
 
-`nsh-motion preview <entry> --video [--watch] [--scale F] [--composition ID] [--props JSON] [--quiet]` renders a
+`nsh-motion preview <entry> --video [--watch] [--scale F] [--composition ID] [--props JSON] [--quiet] [--system-fonts] [--motion-blur N]` renders a
 half-scale H.264 MP4 instead (VideoToolbox when available) to the system temp directory and opens it with `open` (macOS),
 `xdg-open` (Linux) or `start` (Windows). `--watch` polls the entry's directory and re-renders when a file changes.
 
-`nsh-motion preview <entry> --exact [--port N] [--no-open] [--composition ID] [--scale F] [--props JSON]` serves the
-composition on 127.0.0.1 and opens a player page in the browser. Every frame the page shows is painted by the same
+`nsh-motion preview <entry> --exact [--port N] [--host ADDR] [--no-open] [--composition ID] [--scale F] [--props JSON]
+[--system-fonts] [--motion-blur N]` serves the composition on 127.0.0.1 and opens a player page in the browser. Every frame the page shows is painted by the same
 engine, scene and painter as a render, so it is the video's picture; fonts, shadows and gradients in the native window
 above can differ slightly. It needs no `nsh` binary.
 
@@ -288,6 +288,20 @@ above can differ slightly. It needs no `nsh` binary.
   scale picker (25, 50, 100 %). The keys are the window's.
 - Frames are JPEG (quality 85), or PNG for a composition with a translucent background. `?format=png` asks for PNG.
 - The server accepts only the Host names `127.0.0.1` and `localhost` on its port, and sends no CORS headers.
+  `--host 0.0.0.0` (or a LAN address) serves the network: it prints the LAN URL too and also accepts an IP address as
+  the Host, never a name. Anyone who can reach the port can render and save props into the project.
+- `--system-fonts` and `--motion-blur N` (1 to 64 sub-frames at a 180 degree shutter) paint the frames, the inspector
+  and the studio's renders the way `render` paints with the same flags.
+- Sound bars in the timeline draw the mixed audio's waveform (`/api/waveform`), and Filmstrip shows twelve thumbnails
+  painted at 0.15 scale along the ruler.
+- The Layers tab lists the display list of the paused frame (`/api/inspect`). Inspect (`I`) turns a click on the
+  frame into a pick: the last-painted layer under the pointer is highlighted, listed, and posted to `/api/selection`,
+  where a tool can read it with a GET.
+- Save props writes the form's props as JSON to `<entry dir>/<composition>.props.json`, or to the `--props @file`
+  file. Render renders the composition to a path inside the project (`out/<id>.mp4` by default) as H.264, HEVC,
+  ProRes 4444, GIF or WebP, at full, half or quarter size, draft or not, all frames or the in-to-out range; the page
+  shows its progress and offers the file. One render runs at a time. Paths that leave the entry's directory, through
+  `..`, an absolute path or a symlink, are refused.
 - The stage keeps a pool of up to 8 engine checkpoints (built incrementally while idle for compositions longer than
   32 frames) and an in-memory cache of recently stepped display lists (64 MiB / 512 entries, capturing a 16-frame
   lookbehind window on backward seeks), so scrubbing backwards seeks from the nearest checkpoint or repaints the cached
@@ -347,15 +361,18 @@ does not take is a usage error (exit 2). Other failures exit 1, and an interrupt
 
 | code | status | when |
 |---|---|---|
-| `ERR_EXACT_BAD_REQUEST` | 400 | a malformed request, a body on a route that takes none, props that are not a JSON object of 64 KB or less, or a `format` other than png or jpeg |
-| `ERR_EXACT_METHOD` | 405 | a method the route does not take: only GET, and POST to `/api/props`, are served |
-| `ERR_EXACT_FORBIDDEN_HOST` | 403 | the Host header is not `127.0.0.1` or `localhost` |
-| `ERR_EXACT_FORBIDDEN_SITE` | 403 | the request comes from another site |
+| `ERR_EXACT_BAD_REQUEST` | 400 | a malformed request, a body on a route that takes none, props that are not a JSON object of 64 KB or less, a `format` other than png or jpeg, a bucket count outside 1 to 4096, or a render request with a codec, extension, scale or frame range it cannot take |
+| `ERR_EXACT_METHOD` | 405 | a method the route does not take: only GET, and POST to `/api/props`, `/api/props/save`, `/api/selection`, `/api/render` and `/api/render/cancel`, are served |
+| `ERR_EXACT_FORBIDDEN_HOST` | 403 | the Host header is not `127.0.0.1` or `localhost`, or, with `--host` on the network, an IP address |
+| `ERR_EXACT_OUTSIDE_PROJECT` | 403 | a render output or a props file is outside the entry's directory |
+| `ERR_EXACT_BUSY` | 409 | a render is already running |
+| `ERR_EXACT_CONTENT_TYPE` | 415 | a POST is not sent as `application/json` |
+| `ERR_EXACT_FORBIDDEN_SITE` | 403 | the request comes from another site, or its Origin header names another host |
 | `ERR_EXACT_NOT_FOUND` | 404 | no route, composition or version |
 | `ERR_EXACT_FRAME_RANGE` | 404 | the frame is outside the composition |
 | `ERR_EXACT_NO_AUDIO` | 404 | the composition has no audio |
 | `ERR_EXACT_RANGE` | 416 | the requested audio range cannot be served |
-| `ERR_EXACT_STALE_VERSION` | 410 | the version is no longer current |
+| `ERR_EXACT_STALE_VERSION` | 410 | the version is no longer current, or `/api/render/file?id=` names a render that is not the latest |
 | `ERR_EXACT_SUPERSEDED` | 503 | a newer frame was asked for |
 | `ERR_EXACT_UNAVAILABLE` | 503 or 500 | the stage stopped, no build has succeeded, too many connections, or a read or start failed |
 | `ERR_EXACT_HEAD_TOO_LARGE` | 431 | the request head is larger than 8 KB |

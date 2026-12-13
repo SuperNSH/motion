@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 
 pub(crate) const INTERRUPTED: u8 = 130;
 
+// why: println! panics on a closed terminal, and a stopping render must still reach its cleanup.
 macro_rules! say {
     ($($arg:tt)*) => {{
         let _ = writeln!(std::io::stderr(), $($arg)*);
@@ -668,7 +669,6 @@ struct TranscribeArgs {
     command: Option<String>,
 }
 
-/// The hosts `preview --target` opens the preview in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum PreviewTargetArg {
     Macos,
@@ -721,6 +721,16 @@ struct PreviewArgs {
     /// The port to serve on (with --exact or --target web); with --exact, 0 picks a free one.
     #[arg(long)]
     port: Option<u16>,
+    /// The address to listen on (with --exact): 127.0.0.1 by default; 0.0.0.0 or a LAN address serves the network.
+    #[arg(long, value_name = "ADDR", requires = "exact")]
+    host: Option<std::net::IpAddr>,
+    /// Fall back to the system's installed fonts after the registered and bundled ones (with --video or --exact).
+    #[arg(long, requires = "mode")]
+    system_fonts: bool,
+    /// Average this many sub-frames per frame, 1-64, at a 180 degree shutter (with --video or --exact). Overrides the
+    /// composition's motionBlur.
+    #[arg(long, value_name = "N", requires = "mode", value_parser = clap::value_parser!(u32).range(1..=64))]
+    motion_blur: Option<u32>,
     /// Do not open the browser (with --exact).
     #[arg(long, requires = "exact")]
     no_open: bool,
@@ -1141,6 +1151,7 @@ fn failed(error: Error, json: bool) -> ExitCode {
 fn install_interrupt(cancel: Cancel) -> Result<(), Error> {
     let presses = AtomicUsize::new(0);
     ctrlc::set_handler(move || {
+        // why: the terminal may already be gone, so the cancel comes before anything is written.
         if presses.fetch_add(1, Ordering::SeqCst) == 0 {
             cancel.cancel();
             say!("interrupting (press Ctrl-C again to exit now)");
@@ -1317,7 +1328,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
         && args.encoder != EncoderArg::Native
         && matches!(resolve_hardware(codec, args.hardware.into()), Ok(Hardware::VideoToolbox))
     {
-        // why: hevc-alpha has no software encoder, so the bit rate is its only rate control.
+        // why: hevc-alpha has no software encoder, so the bitrate is its only rate control.
         let fix = if codec == Codec::HevcAlpha { "use --bitrate" } else { "use --bitrate or --hardware software" };
         say!("note: --crf is ignored by VideoToolbox (fixed bitrate); {}", fix);
     }
@@ -1916,7 +1927,7 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     };
     out!("preview: {} ({stop})", prepared.entry.display());
     loop {
-        // why: a terminal's Ctrl-C reaches nsh too, so its exit ends this loop.
+        // why: the terminal's Ctrl-C reaches nsh too, so nsh's exit ends this loop.
         if let Some(status) = child.try_wait().map_err(|error| Error::io("waiting for nsh", error))? {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -1936,13 +1947,26 @@ fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     let mut options = ExactOptions::new(args.entry.clone());
     options.composition = args.composition;
     options.props = parse_props(args.props.as_deref())?;
+    options.props_file = args.props.as_deref().and_then(|text| text.strip_prefix('@')).map(PathBuf::from);
     options.scale = args.scale.unwrap_or(0.5);
     options.port = args.port.unwrap_or(0);
+    if let Some(host) = args.host {
+        options.host = host;
+    }
+    options.system_fonts = args.system_fonts;
+    options.motion_blur = motion_blur(args.motion_blur, None)?;
+    system_fonts_note(args.system_fonts);
     options.extensions = extensions.clone();
     options.renderer = args.renderer.into();
     let server = Server::start(options)?;
     let url = server.url();
     out!("preview: {url} (Ctrl-C to stop)");
+    for lan in server.lan_urls() {
+        out!("preview on the network: {lan}");
+    }
+    if args.host.is_some_and(|host| !host.is_loopback()) {
+        say!("note: anyone on this network can open the preview, render videos and save props into the project");
+    }
     if !args.no_open {
         open(Path::new(&url))?;
     }
@@ -1974,6 +1998,8 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
         job.hardware = Hardware::Auto;
         job.props = props.clone();
         job.renderer = args.renderer.into();
+        job.system_fonts = args.system_fonts;
+        job.motion_blur = motion_blur(args.motion_blur, None)?;
         let summary = with_progress(&args.quiet, false, |progress| render(&job, progress))?;
         report_left_out(&summary.left_out);
         out!("preview: {} ({:.1} fps)", summary.output.display(), summary.fps);
@@ -2403,6 +2429,44 @@ mod tests {
         assert_eq!(watch_decision(&both, true), (true, true));
         assert_eq!(watch_decision(&rust, false), (false, true));
         assert_eq!(watch_decision(&tsx, true), (false, true));
+    }
+
+    #[test]
+    fn preview_exact_takes_a_host_and_only_with_exact() {
+        let cli = Cli::try_parse_from(["nsh-motion", "preview", "--exact", "--host", "0.0.0.0", "app.tsx"])
+            .expect("--host parses with --exact");
+        let Cmd::Preview(args) = &cli.command else { panic!("expected the preview command") };
+        assert_eq!(args.host, Some(std::net::IpAddr::from([0, 0, 0, 0])));
+        let loopback = Cli::try_parse_from(["nsh-motion", "preview", "--exact", "app.tsx"]).expect("preview parses");
+        let Cmd::Preview(args) = &loopback.command else { panic!("expected the preview command") };
+        assert_eq!(args.host, None);
+        let error = Cli::try_parse_from(["nsh-motion", "preview", "--host", "0.0.0.0", "app.tsx"])
+            .err()
+            .expect("--host needs --exact");
+        assert!(error.to_string().contains("--exact"), "{error}");
+    }
+
+    #[test]
+    fn preview_takes_system_fonts_and_motion_blur_with_a_mode() {
+        let cli = Cli::try_parse_from([
+            "nsh-motion",
+            "preview",
+            "--exact",
+            "--system-fonts",
+            "--motion-blur",
+            "8",
+            "app.tsx",
+        ])
+        .expect("the flags parse with --exact");
+        let Cmd::Preview(args) = &cli.command else { panic!("expected the preview command") };
+        assert!(args.system_fonts);
+        assert_eq!(args.motion_blur, Some(8));
+        let video = Cli::try_parse_from(["nsh-motion", "preview", "--video", "--motion-blur", "2", "app.tsx"])
+            .expect("--motion-blur parses with --video");
+        let Cmd::Preview(args) = &video.command else { panic!("expected the preview command") };
+        assert_eq!(args.motion_blur, Some(2));
+        assert!(Cli::try_parse_from(["nsh-motion", "preview", "--motion-blur", "8", "app.tsx"]).is_err());
+        assert!(Cli::try_parse_from(["nsh-motion", "preview", "--exact", "--motion-blur", "65", "app.tsx"]).is_err());
     }
 
     #[test]

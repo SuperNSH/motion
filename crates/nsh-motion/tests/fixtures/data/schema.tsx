@@ -10,6 +10,8 @@ const card = Schema.object({
   accent: Schema.color({ default: "#38bdf8" }),
   tags: Schema.array(Schema.string(), { maxItems: 4, default: [] }),
   note: Schema.optional(Schema.string()),
+  body: Schema.textarea({ rows: 3, default: "Line one\nLine two" }),
+  caption: Schema.string({ multiline: true, default: "" }),
 });
 
 function Scene(props: { size: number; accent: string; visible: boolean }) {

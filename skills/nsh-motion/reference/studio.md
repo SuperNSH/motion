@@ -1,19 +1,22 @@
 # Studio
 
-`nsh-motion preview --exact ENTRY` serves the composition's frames from the renderer's own stepper and painter, so a frame in the page is the picture a render writes for that frame. The page is one HTML file with no external requests. It listens on 127.0.0.1 only, checks the Host and Sec-Fetch-Site headers, and never writes to the TSX source.
+`nsh-motion preview --exact ENTRY` serves the composition's frames from the renderer's own stepper and painter, so a frame in the page is the picture a render writes for that frame. The page is one HTML file with no external requests. It listens on 127.0.0.1 unless `--host` names another address, checks the Host and Sec-Fetch-Site headers, and never writes to the TSX source. `--system-fonts` and `--motion-blur N` paint as `render` does with them.
 
 ## Page
 
 - **Picture**: fit, 50, 100 and 200 %, pan by dragging; checkerboard behind the frame; action and title safe areas.
 - **Timeline**: one row per `<Sequence name>`, `<Audio>` and `<Video>`, with frames and seconds on the ruler. Click or drag the ruler to seek; Ctrl and the wheel zoom; the playhead follows the frame.
+- **Waveform and filmstrip**: each sound bar draws the mixed audio's waveform; Filmstrip adds twelve small frames along the ruler.
 - **Range**: `[` sets the in point and `]` the out point at the playhead; `\` clears both; loop wraps inside the range.
 - **Transport**: play and pause, step, one second jumps, start and end, rate 0.25 to 2x, loop, sound with mute and volume, full screen, frame counter and time.
 - **Props**: a form generated from the composition's schema: numbers with a slider and a field, enums as a choice, booleans as a switch, colours as a swatch and hex field, strings, optional strings and arrays of strings. Edits rebuild the composition and keep the frame and the range; the URL holds them while they fit in 4 KB (`?props=`), and the server keeps the last props it built with. Reset returns to the schema's defaults, and Copy JSON copies the current props.
-- **Export**: Copy render command copies the `nsh-motion render` command for this composition with these props. Download still saves the current frame.
+- **Props** strings with `multiline` or `rows` (`Schema.textarea`) get a text area. Save props writes the props to `<entry dir>/<id>.props.json`, or to the `--props @file` file.
+- **Layers**: the paused frame's layers as a tree with kind, colour, text and size. Inspect (`i`) makes a click on the frame select the layer under the pointer, outline it, and post it to `/api/selection`.
+- **Export**: Render renders this composition into the project (`out/<id>.mp4` by default) with a codec (H.264, HEVC, ProRes 4444, GIF, WebP), a size, draft quality and all frames or the in-to-out range, shows its progress and offers the file. Copy render command copies the `nsh-motion render` command for this composition with these props. Download still saves the current frame.
 - **Errors**: a failed build or frame shows the message and a code frame of the source line it names, and keeps the last good picture.
 - **Console**: the app's log lines, newest last; a line repeated in a row counts up as `(xN)`. The page checks for new lines every 2 seconds while it is visible; the badge counts the lines logged since the Console tab was last open.
 
-Keys: `space` play or pause; `,` and `.` a frame back and forward (`←` and `→` too); `shift` with the arrows jumps one second; `<` and `>` jump one second; `home` and `end`; `[`, `]`, `\` range; `l` loop; `m` mute; `f` full screen; `c` checkerboard; `g` safe areas; `+`, `-` and `0` the timeline's zoom; `?` the list.
+Keys: `space` play or pause; `,` and `.` a frame back and forward (`←` and `→` too); `shift` with the arrows jumps one second; `<` and `>` jump one second; `home` and `end`; `[`, `]`, `\` range; `l` loop; `m` mute; `f` full screen; `c` checkerboard; `g` safe areas; `i` inspect; `+`, `-` and `0` the timeline's zoom; `?` the list.
 
 ## Data behind the page
 
@@ -25,6 +28,12 @@ Keys: `space` play or pause; `,` and `.` a frame back and forward (`←` and `�
 | `POST /api/props` | the props object as the JSON body, merged into the next build; 64 KB at most. A GET is refused with 405 |
 | `/audio/{version}/{id}.wav` | the composition's sound as WAV, with byte ranges; 404 when it has none |
 | `/api/events` | server-sent events: the version after each build |
+| `/api/waveform/{version}/{id}?buckets=200` | `{buckets, rms, durationSeconds}`: peak and RMS levels from 0 to 1 of the mixed audio; 404 when it has none |
+| `/api/inspect/{version}/{id}/{frame}?x=&y=` | the frame's layers: `nodes` of `{id, parent, depth, kind, bounds: {x, y, w, h}, text, color, opacity}` in composition pixels, and `hit`, the node under the point |
+| POSTs | every POST is sent as `application/json`; another Origin is refused |
+| `POST /api/selection`, `/api/selection` | the picked layer as `{composition, frame, node}`, or `null`; a GET reads it back |
+| `POST /api/props/save` | `{composition, props}`; writes the props file and answers its `path` |
+| `POST /api/render`, `/api/render/status`, `/api/render/file`, `POST /api/render/cancel` | `{composition, output, codec, scale, draft, frames: {first, last}, props}` starts a render; the status is `{state: idle\|running\|done\|failed\|cancelled, frame, total, output, error}`; the file is served once done |
 
 The timeline is taken from posts that the studio build makes while `<Sequence>`, `<Video>` and each composition mount. A render never makes them, so a render has no timeline data.
 
@@ -114,10 +123,11 @@ mount(() => (
 
 ## Limits
 
-- Props live in the server's memory and in the page's URL, and the page posts them on each change. They are not written to the source.
+- Props live in the server's memory and in the page's URL, and the page posts them on each change. They are not written to the source; Save props writes them to a JSON file.
 - Each build steps every frame of the composition once to collect the timeline, so a long composition takes longer to build. The timeline is kept per version and cleared on the next build.
 - Sound is one WAV per version, made by the render's audio path, so it is the same mix a render writes. Mute and volume act in the page only.
 - Every `<Video>` is a `video` track named by its file, whether or not it plays sound; `<Audio>` clips are `audio` tracks.
 - A rapid seek cancels the page's older frame requests and keeps the newest.
 - Players in an app do not play sound: `<Audio>` renders nothing there.
-- The studio does not edit the source, render in the background, or keep keyframes.
+- The studio does not edit the source or keep keyframes. One render runs at a time, and its output must be inside the entry's directory.
+- Bound to the network with `--host`, anyone who reaches the port can render and write props files into the project.

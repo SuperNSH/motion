@@ -1,15 +1,8 @@
-//! The exact preview: a local server that shows a composition's frames as the renderer paints them.
-//!
-//! A frame comes from the same stepper, display list and painter as a render, so the picture is the video's.
-//! Each composition has a stage thread that owns one engine. The engine only steps forward; a frame behind it
-//! restarts the engine from 0. The server listens on 127.0.0.1 only. The Host check stops DNS rebinding, and the
-//! Sec-Fetch-Site check stops other sites' pages from reading frames. Neither stops another program on this machine.
-
 use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
-    net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -21,47 +14,38 @@ use std::{
 };
 
 use nsh_core::{ApproxTextEngine, Points, Size};
-use nsh_media::{DecoderKill, Frame};
+use nsh_media::{Codec, DecoderKill, Frame};
 use nsh_render::FontRegistry;
 use serde_json::{Value, json};
 
 use crate::{
-    AudioClip, Cancel, Driver, Error,
+    AudioClip, Cancel, Driver, Error, FrameRange, MotionBlur, RenderJob,
     assets::AssetResolver,
     bundle::{Bundle, CompileOptions, Extensions, compile_with},
     driver::{CompositionMeta, StudioInfo},
+    inspect::{self, Node},
     render::{self, FramePainter, Renderer, StepSetup, Stepped, Stepper},
     watch::snapshot,
 };
 
-/// The player page: one HTML file, with no external requests.
 const PAGE: &str = include_str!("exact.html");
 
-/// Connections served at once; the next one gets a 503.
 const MAX_CONNECTIONS: usize = 32;
 
-/// The largest request head accepted, in bytes.
 const MAX_HEAD: usize = 8 * 1024;
 
-/// How long a connection may sit idle between requests.
 const IDLE: Duration = Duration::from_secs(30);
 
-/// How often a blocked read or wait checks for a stop.
 const POLL: Duration = Duration::from_millis(100);
 
-/// How often an event stream sends a comment so the connection stays open.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
-/// How often the watcher lists the entry's files.
 const WATCH_POLL: Duration = Duration::from_millis(100);
 
-/// How long the sources must stay unchanged before a rebuild starts.
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
-/// The frames a stage prefetches after the last one it was asked for, while it is idle.
 const PREFETCH: u32 = 30;
 
-/// The encoded frames kept in memory.
 const CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 const STEPPED_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -71,13 +55,14 @@ const LOOKBEHIND_FRAMES: u32 = 16;
 const CHECKPOINT_MIN_DURATION: u32 = 32;
 const CHECKPOINT_CHUNK: u32 = 8;
 
-/// The JPEG quality of a frame without alpha.
 const JPEG_QUALITY: u8 = 85;
 
-/// The largest scale a frame may be requested at.
 const MAX_SCALE: f32 = 4.0;
 
 const MAX_PROPS: usize = 64 * 1024;
+const DEFAULT_WAVEFORM_BUCKETS: usize = 200;
+const MAX_WAVEFORM_BUCKETS: usize = 4096;
+const MAX_INSPECTIONS: usize = 64;
 
 const ERR_BAD_REQUEST: &str = "ERR_EXACT_BAD_REQUEST";
 const ERR_FORBIDDEN_HOST: &str = "ERR_EXACT_FORBIDDEN_HOST";
@@ -91,48 +76,48 @@ const ERR_SUPERSEDED: &str = "ERR_EXACT_SUPERSEDED";
 const ERR_UNAVAILABLE: &str = "ERR_EXACT_UNAVAILABLE";
 const ERR_HEAD_TOO_LARGE: &str = "ERR_EXACT_HEAD_TOO_LARGE";
 const ERR_FORBIDDEN_SITE: &str = "ERR_EXACT_FORBIDDEN_SITE";
+const ERR_OUTSIDE_PROJECT: &str = "ERR_EXACT_OUTSIDE_PROJECT";
+const ERR_BUSY: &str = "ERR_EXACT_BUSY";
+const ERR_CONTENT_TYPE: &str = "ERR_EXACT_CONTENT_TYPE";
+const RECENT_WRITES: usize = 8;
 
-/// Sent with every answer: no other site may embed or read it.
 const SECURITY_HEADERS: &str =
     "Cross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
 
-/// How long the stage threads get to end when the server stops: their decoders are killed until they have ended.
 const STAGE_WAIT: Duration = Duration::from_millis(1500);
 
-/// How long a stopped server gives the watcher to end a build; a build still running then ends with the process.
 const WATCHER_WAIT: Duration = Duration::from_millis(500);
 
-/// How long, and how many bytes, a refused request's leftovers are read for before the connection closes.
 const DRAIN: Duration = Duration::from_millis(200);
 const DRAIN_BYTES: usize = 64 * 1024;
 
-/// What an exact preview shows and where it listens.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ExactOptions {
-    /// The TSX entry: a file, or an app directory whose `nsh.json` names one.
     pub entry: PathBuf,
-    /// The composition the page opens on; `None` opens the first registered one.
     pub composition: Option<String>,
-    /// A JSON object merged over the composition's `defaultProps`.
     pub props: Option<Value>,
-    /// The port on 127.0.0.1; 0 picks a free one.
+    pub host: IpAddr,
     pub port: u16,
-    /// The scale the page opens at: 0.5 is half resolution.
+    pub system_fonts: bool,
+    pub motion_blur: Option<MotionBlur>,
+    pub props_file: Option<PathBuf>,
     pub scale: f32,
-    /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
     pub extensions: Extensions,
     pub renderer: Renderer,
 }
 
 impl ExactOptions {
-    /// Options for `entry`: a free port, the first composition, half scale.
     pub fn new(entry: impl Into<PathBuf>) -> Self {
         Self {
             entry: entry.into(),
             composition: None,
             props: None,
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
+            system_fonts: false,
+            motion_blur: None,
+            props_file: None,
             scale: 0.5,
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
@@ -140,19 +125,15 @@ impl ExactOptions {
     }
 }
 
-/// A running exact preview. Dropping it stops the server and waits for its engine threads, as [`Server::shutdown`] does.
 pub struct Server {
     shared: Arc<Shared>,
     addr: SocketAddr,
     accept: Option<JoinHandle<()>>,
     watcher: Option<JoinHandle<()>>,
-    /// The audio files' directory. It is removed last, after the threads that read it have stopped.
     audio_dir: Option<tempfile::TempDir>,
 }
 
 impl Server {
-    /// Binds 127.0.0.1 and starts serving. The entry is built on the watcher thread, so this returns before the
-    /// first build ends: until it does, the page shows no composition. A build that fails is shown on the page.
     pub fn start(options: ExactOptions) -> Result<Self, Error> {
         if !options.scale.is_finite() || options.scale <= 0.0 || options.scale > MAX_SCALE {
             return Err(Error::invalid(format!(
@@ -160,21 +141,27 @@ impl Server {
                 options.scale
             )));
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, options.port))
-            .map_err(|error| Error::io(format!("listening on 127.0.0.1:{}", options.port), error))?;
+        let listener = TcpListener::bind((options.host, options.port)).map_err(|error| {
+            Error::io(format!("listening on {}", SocketAddr::new(options.host, options.port)), error)
+        })?;
         let addr = listener.local_addr().map_err(|error| Error::io("reading the listening address", error))?;
         let audio_dir = tempfile::Builder::new()
             .prefix("nsh-motion-exact-")
             .tempdir()
             .map_err(|error| Error::io("creating the audio directory", error))?;
         let shared = Arc::new(Shared {
+            root: project_root(&options.entry),
+            props_file: options.props_file,
             entry: options.entry,
             composition: options.composition,
             props: Mutex::new(options.props),
             props_changed: AtomicBool::new(false),
             scale: options.scale,
+            system_fonts: options.system_fonts,
+            motion_blur: options.motion_blur,
             extensions: options.extensions,
             port: addr.port(),
+            lan: !options.host.is_loopback(),
             stop: Cancel::new(),
             state: Mutex::new(State { version: start_version(), ..State::default() }),
             stages: Mutex::new(BTreeMap::new()),
@@ -190,6 +177,15 @@ impl Server {
             subscribers: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
             timelines: Mutex::new(BTreeMap::new()),
+            waveforms: Mutex::new(BTreeMap::new()),
+            inspect_queue: Mutex::new(None),
+            inspect_thread: Mutex::new(None),
+            inspect_decoders: DecoderGroup::default(),
+            inspections: Mutex::new(BTreeMap::new()),
+            selection: Mutex::new(Value::Null),
+            render: Arc::new(Mutex::new(RenderTask::default())),
+            render_thread: Mutex::new(None),
+            own_writes: Mutex::new(Vec::new()),
         });
         let accept = {
             let shared = shared.clone();
@@ -212,42 +208,59 @@ impl Server {
         Ok(Self { shared, addr, accept: Some(accept), watcher: Some(watcher), audio_dir: Some(audio_dir) })
     }
 
-    /// The address of the page, as the browser opens it.
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/", self.addr.port())
+        let shown = match self.addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() || ip.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(ip) if ip.is_unspecified() || ip.is_loopback() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ip => ip,
+        };
+        format!("http://{}/", SocketAddr::new(shown, self.addr.port()))
     }
 
-    /// The port the server listens on.
+    pub fn lan_urls(&self) -> Vec<String> {
+        let ip = self.addr.ip();
+        if ip.is_loopback() {
+            return Vec::new();
+        }
+        let shown = if ip.is_unspecified() { outgoing_ip(ip.is_ipv6()) } else { Some(ip) };
+        shown.into_iter().map(|ip| format!("http://{}/", SocketAddr::new(ip, self.addr.port()))).collect()
+    }
+
     pub fn port(&self) -> u16 {
         self.addr.port()
     }
 
-    /// The directory the audio files are written to while the server runs; it is removed when the server stops.
     pub fn audio_dir(&self) -> &Path {
         &self.shared.audio_path
     }
 
-    /// Stops accepting, ends the stages and the watcher, and removes the audio directory. A frame being rendered
-    /// stops at its next step.
     pub fn shutdown(self) {
         drop(self);
     }
 
     fn stop(&mut self) {
         self.shared.stop.cancel();
-        // The current version's audio is cancelled with the server.
         lock(&self.shared.state).cancel.cancel();
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
-        // Dropping the stages retires them and kills their decoders; the threads are then ended by end_stages.
         lock(&self.shared.stages).clear();
         let threads: Vec<StageThread> = lock(&self.shared.stage_threads).drain(..).collect();
         end_stages(threads);
+        if let Some(cancel) = &lock(&self.shared.render).cancel {
+            cancel.cancel();
+        }
+        if let Some(render) = lock(&self.shared.render_thread).take() {
+            join_within(render, STAGE_WAIT);
+        }
+        lock(&self.shared.inspect_queue).take();
+        self.shared.inspect_decoders.kill_all();
+        if let Some(inspector) = lock(&self.shared.inspect_thread).take() {
+            join_within(inspector, STAGE_WAIT);
+        }
         if let Some(watcher) = self.watcher.take() {
             join_within(watcher, WATCHER_WAIT);
         }
-        // Nothing reads the bundle or the audio now: they go before the audio directory does.
         {
             let mut state = lock(&self.shared.state);
             state.bundle = None;
@@ -263,38 +276,54 @@ impl Drop for Server {
     }
 }
 
-/// The first version: the time in seconds at start-up. A browser caches frames as immutable under their version, so
-/// a server restarted on the same port must not reuse the numbers of the last one.
+fn outgoing_ip(v6: bool) -> Option<IpAddr> {
+    let (local, remote) = if v6 { ("[::]:0", "[2001:db8::1]:9") } else { ("0.0.0.0:0", "192.0.2.1:9") };
+    let socket = UdpSocket::bind(local).ok()?;
+    // why: connecting a UDP socket sends nothing; it only makes the system pick the outgoing interface's address.
+    socket.connect(remote).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
 fn start_version() -> u64 {
+    // why: frames are cached as immutable under their version, so a restart on the same port must not reuse old numbers.
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |elapsed| elapsed.as_secs().max(1))
 }
 
-/// The state the server shares between its threads. Lock order: stages, then state; audio, then state. Stages and
-/// audio are never held together.
 struct Shared {
+    root: PathBuf,
+    props_file: Option<PathBuf>,
     entry: PathBuf,
     composition: Option<String>,
     props: Mutex<Option<Value>>,
     props_changed: AtomicBool,
     scale: f32,
+    system_fonts: bool,
+    motion_blur: Option<MotionBlur>,
     extensions: Extensions,
     port: u16,
+    lan: bool,
     stop: Cancel,
     state: Mutex<State>,
     stages: Mutex<BTreeMap<String, Stage>>,
     stage_threads: Mutex<Vec<StageThread>>,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
-    /// One slot per version and composition: being made, or made (a file, or none for a silent composition).
     audio: Mutex<BTreeMap<AudioKey, AudioSlot>>,
     timelines: Mutex<BTreeMap<(u64, String), Arc<Value>>>,
-    /// Woken when an audio slot stops being pending.
+    waveforms: Mutex<BTreeMap<(u64, String, usize), Arc<Value>>>,
+    inspect_queue: Mutex<Option<Sender<InspectJob>>>,
+    inspect_thread: Mutex<Option<JoinHandle<()>>>,
+    inspect_decoders: DecoderGroup,
+    inspections: Mutex<BTreeMap<FrameOf, Arc<Vec<Node>>>>,
+    selection: Mutex<Value>,
+    render: Arc<Mutex<RenderTask>>,
+    render_thread: Mutex<Option<JoinHandle<()>>>,
+    own_writes: Mutex<Vec<PathBuf>>,
     audio_ready: Condvar,
     audio_serial: AtomicU64,
-    /// The GPU every engine of this server prepares its shaders on: one per server, as one per render job.
     gpu: Arc<nsh_render::Gpu>,
     renderer: Renderer,
     stage_serial: AtomicU64,
-    /// Where audio files are written; the directory belongs to the server.
     audio_path: PathBuf,
     subscribers: Mutex<Vec<Sender<String>>>,
     active: AtomicUsize,
@@ -302,13 +331,11 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
-    /// Bumped by each successful build. Frames and audio are named by it.
     version: u64,
     bundle: Option<Arc<Bundle>>,
     compositions: Vec<CompositionMeta>,
     props: Option<Value>,
     error: Option<ErrorInfo>,
-    /// Cancels the audio of this version. A newer build replaces it, and the server cancels it when it stops.
     cancel: Cancel,
 }
 
@@ -318,7 +345,6 @@ struct ErrorInfo {
     frame: Option<Value>,
 }
 
-/// The audio of one version and composition: being made, or made.
 #[derive(Clone)]
 enum AudioSlot {
     Pending,
@@ -326,6 +352,7 @@ enum AudioSlot {
 }
 
 type AudioKey = (u64, String, AudioFormat);
+type FrameOf = (u64, String, u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum AudioFormat {
@@ -380,8 +407,6 @@ impl DecoderGroup {
     }
 }
 
-/// A composition's stage as the server holds it: its queue, the flag that retires its thread, and the killer of its
-/// video decoders, which all of the stage's engines share.
 struct Stage {
     id: u64,
     requests: Sender<Request>,
@@ -396,7 +421,6 @@ impl Drop for Stage {
     }
 }
 
-/// A stage's thread with the killer of its decoders, which ends a read blocked on one when the server stops.
 struct StageThread {
     handle: JoinHandle<()>,
     decoders: DecoderGroup,
@@ -408,7 +432,6 @@ struct Built {
     props: Option<Value>,
 }
 
-/// Compiles the entry and registers its compositions, with the props they are merged with.
 fn build(
     entry: &Path,
     props: Option<&Value>,
@@ -437,8 +460,6 @@ fn build(
     Ok(Built { bundle, compositions, props: props.cloned() })
 }
 
-/// Stores a build's result: a success is a new version, and a failure keeps the version and sets the error. The
-/// subscribers hear first; the old version's audio is then cancelled and its files removed.
 fn publish(shared: &Shared, built: Result<Built, Error>) {
     let error_frame = match &built {
         Err(error) => code_frame(&shared.entry, &error.to_string()),
@@ -447,7 +468,6 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
     let (message, retired_audio, prune_before) = {
         let mut stages = lock(&shared.stages);
         let mut state = lock(&shared.state);
-        // Checked under the lock that stop clears the bundle under: a build that ends after stop is dropped here.
         if shared.stop.is_cancelled() {
             return;
         }
@@ -460,7 +480,6 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
                 state.compositions = built.compositions;
                 state.props = built.props;
                 state.error = None;
-                // The old stages hold the old bundle: they retire now and their threads end at their next step.
                 stages.clear();
                 retired_audio = Some(std::mem::take(&mut state.cancel));
                 prune_before = Some(state.version);
@@ -478,6 +497,8 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
     if let Some(cancel) = retired_audio {
         cancel.cancel();
         lock(&shared.timelines).clear();
+        lock(&shared.waveforms).clear();
+        lock(&shared.inspections).clear();
         let mut audio = lock(&shared.audio);
         for slot in audio.values() {
             if let AudioSlot::Done(Some(path)) = slot {
@@ -490,7 +511,6 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
     }
 }
 
-/// Joins the stage threads that have ended, such as one that panicked, so they do not pile up.
 fn join_finished_stages(shared: &Shared) {
     let finished: Vec<StageThread> = {
         let mut threads = lock(&shared.stage_threads);
@@ -503,8 +523,6 @@ fn join_finished_stages(shared: &Shared) {
     }
 }
 
-/// Ends the stage threads: until each has finished, its decoders are killed every 50 ms, which ends a read blocked
-/// on one. A thread still running after STAGE_WAIT is left to end with the process.
 fn end_stages(mut running: Vec<StageThread>) {
     let deadline = Instant::now() + STAGE_WAIT;
     loop {
@@ -524,7 +542,6 @@ fn end_stages(mut running: Vec<StageThread>) {
     }
 }
 
-/// Waits up to 'limit' for a thread, then leaves it to end on its own.
 fn join_within(handle: JoinHandle<()>, limit: Duration) {
     let deadline = Instant::now() + limit;
     while !handle.is_finished() && Instant::now() < deadline {
@@ -612,7 +629,6 @@ fn located_source(token: &str) -> Option<(&str, usize, usize)> {
     matches!(Path::new(path).extension()?.to_str()?, "tsx" | "ts" | "jsx" | "js").then_some((path, line, column))
 }
 
-/// Whether 'version' is still the current one. Callers may hold the audio lock: audio is taken before state.
 fn is_current(shared: &Shared, version: u64) -> bool {
     lock(&shared.state).version == version
 }
@@ -635,10 +651,8 @@ fn current_props(shared: &Shared) -> Option<Value> {
 }
 
 fn watch_loop(shared: &Shared) {
-    // The baseline comes before the first build, so a save during that build still triggers a rebuild.
     let mut last = snapshot(&shared.entry);
     publish(shared, rebuild(shared));
-    // The paths changed since the last build, and when the last change was seen.
     let mut changed: Vec<PathBuf> = Vec::new();
     let mut changed_at: Option<Instant> = None;
     while !shared.stop.is_cancelled() {
@@ -652,13 +666,16 @@ fn watch_loop(shared: &Shared) {
         }
         let now = snapshot(&shared.entry);
         if now != last {
-            changed.extend(crate::cli::changed_paths(&last, &now));
+            let fresh: Vec<PathBuf> =
+                crate::cli::changed_paths(&last, &now).into_iter().filter(|path| !is_own_write(shared, path)).collect();
             last = now;
-            changed_at = Some(Instant::now());
+            if !fresh.is_empty() {
+                changed.extend(fresh);
+                changed_at = Some(Instant::now());
+            }
         } else if changed_at.is_some_and(|at| at.elapsed() >= DEBOUNCE) {
             changed_at = None;
             let paths = std::mem::take(&mut changed);
-            // In the runner a Rust change cannot be built here: the restart line says so, and nothing is rebuilt.
             let (restart, render) = crate::cli::watch_decision(&paths, crate::cli::in_runner());
             if restart {
                 let _ = writeln!(std::io::stderr(), "{}", crate::cli::RESTART_NOTE);
@@ -668,6 +685,27 @@ fn watch_loop(shared: &Shared) {
             }
         }
     }
+}
+
+fn remember_write(shared: &Shared, path: &Path) {
+    let mut writes = lock(&shared.own_writes);
+    writes.retain(|written| written != path);
+    if writes.len() >= RECENT_WRITES {
+        writes.remove(0);
+    }
+    writes.push(path.to_path_buf());
+}
+
+fn is_own_write(shared: &Shared, path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let directory = |path: &Path| path.parent().and_then(|parent| parent.canonicalize().ok());
+    let place = directory(path);
+    lock(&shared.own_writes).iter().any(|written| {
+        let stem = written.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+        let named = Some(name) == written.file_name().and_then(|name| name.to_str())
+            || (!stem.is_empty() && name.starts_with(&format!("{stem}.partial-")));
+        named && place.is_some() && place == directory(written)
+    })
 }
 
 fn accept_loop(listener: TcpListener, shared: &Arc<Shared>) {
@@ -693,7 +731,6 @@ fn accept_loop(listener: TcpListener, shared: &Arc<Shared>) {
     }
 }
 
-/// One open connection in the count of `Shared::active`.
 struct Slot(Arc<Shared>);
 
 impl Drop for Slot {
@@ -756,7 +793,7 @@ fn read_request_body(
         return Ok(None);
     }
     let length = match head.content_length {
-        Some(length) if is_props_post(head) && !head.chunked_or_expect => length,
+        Some(length) if is_body_post(head) && !head.chunked_or_expect => length,
         _ => return Err(Failure::new(400, ERR_BAD_REQUEST, "request bodies are not served")),
     };
     if length > MAX_PROPS as u64 {
@@ -781,10 +818,9 @@ fn read_request_body(
     String::from_utf8(body).map(Some).map_err(|_| Failure::new(400, ERR_BAD_REQUEST, "props are not UTF-8"))
 }
 
-/// Answers with an error and closes. A socket closed with unread request bytes is reset by the system, and the reset
-/// can cut the answer off before the client reads it: so the write side is shut first and what still arrives is read.
 fn refuse_and_close(stream: &mut TcpStream, failure: &Failure) {
     let _ = send_failure(stream, false, failure);
+    // why: a socket closed with unread request bytes sends a reset that can cut the answer off before the client reads it.
     let _ = stream.shutdown(Shutdown::Write);
     let deadline = Instant::now() + DRAIN;
     let mut drained = 0;
@@ -800,7 +836,6 @@ fn refuse_and_close(stream: &mut TcpStream, failure: &Failure) {
     }
 }
 
-/// Reads until one request head is complete. Ok(None): the peer closed, sat idle, or the server stops.
 fn read_head(
     stream: &mut impl Read,
     pending: &mut Vec<u8>,
@@ -825,7 +860,6 @@ fn read_head(
     }
 }
 
-/// Removes one complete head from `pending` and parses it. Ok(None): the head is not complete yet.
 fn take_head(pending: &mut Vec<u8>) -> Result<Option<Head>, Failure> {
     let Some(end) = pending.windows(4).position(|window| window == b"\r\n\r\n").map(|at| at + 4) else {
         if pending.len() >= MAX_HEAD {
@@ -841,7 +875,6 @@ fn take_head(pending: &mut Vec<u8>) -> Result<Option<Head>, Failure> {
     Ok(Some(head))
 }
 
-/// The parts of a request head the server reads.
 #[derive(Debug, PartialEq, Eq)]
 struct Head {
     method: String,
@@ -853,9 +886,10 @@ struct Head {
     has_body: bool,
     content_length: Option<u64>,
     chunked_or_expect: bool,
+    origin: Option<String>,
+    content_type: Option<String>,
 }
 
-/// Parses a request head. 'bytes' ends with the blank line. A method other than GET parses: the route refuses it.
 fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
     let mut lines = text.split("\r\n");
@@ -881,6 +915,8 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
         has_body: false,
         content_length: None,
         chunked_or_expect: false,
+        origin: None,
+        content_type: None,
     };
     for line in lines {
         if line.is_empty() {
@@ -896,6 +932,8 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
             }
             "range" => head.range = Some(value.to_owned()),
             "sec-fetch-site" => head.sec_fetch_site = Some(value.to_owned()),
+            "origin" => head.origin = Some(value.to_owned()),
+            "content-type" => head.content_type = Some(value.to_owned()),
             "content-length" => {
                 let length = value.parse::<u64>().map_err(|_| ())?;
                 head.content_length = Some(length);
@@ -920,27 +958,53 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
     Ok(head)
 }
 
-/// True when the Host header names this server: 127.0.0.1 or localhost with its port, or the bare name on port 80.
-fn host_allowed(host: Option<&str>, port: u16) -> bool {
-    host.is_some_and(|host| {
-        let host = host.to_ascii_lowercase();
-        ["127.0.0.1", "localhost"].iter().any(|name| host == format!("{name}:{port}") || (port == 80 && host == *name))
+// why: refusing foreign Host names is what stops DNS rebinding; an IP literal cannot be rebound.
+fn host_allowed(host: Option<&str>, port: u16, lan: bool) -> bool {
+    let Some(host) = host.map(str::to_ascii_lowercase) else { return false };
+    let (name, named_port) = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((name, "")) => (name, None),
+            Some((name, tail)) => match tail.strip_prefix(':') {
+                Some(text) => (name, Some(text)),
+                None => return false,
+            },
+            None => return false,
+        },
+        None => match host.rsplit_once(':') {
+            Some((name, text)) => (name, Some(text)),
+            None => (host.as_str(), None),
+        },
+    };
+    let port_matches = match named_port {
+        Some(text) => text.parse::<u16>() == Ok(port),
+        None => port == 80,
+    };
+    port_matches && (matches!(name, "127.0.0.1" | "localhost" | "::1") || (lan && name.parse::<IpAddr>().is_ok()))
+}
+
+fn origin_allowed(origin: Option<&str>, host: Option<&str>) -> bool {
+    let Some(origin) = origin else { return true };
+    let origin = origin.trim().to_ascii_lowercase();
+    let named = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"));
+    named.is_some_and(|named| host.is_some_and(|host| named.trim_end_matches('/') == host.trim().to_ascii_lowercase()))
+}
+
+fn is_json(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| {
+        value.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
     })
 }
 
-/// Sec-Fetch-Site: only same-origin and user-typed requests pass. A request without the header passes too.
 fn fetch_site_allowed(site: Option<&str>) -> bool {
     site.is_none_or(|site| matches!(site.trim().to_ascii_lowercase().as_str(), "same-origin" | "none"))
 }
 
-/// The format a frame is encoded in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Format {
     Png,
     Jpeg,
 }
 
-/// A parsed request target.
 #[derive(Debug, PartialEq)]
 enum Target {
     Page,
@@ -948,13 +1012,22 @@ enum Target {
     Timeline { version: u64, composition: String },
     Frame { version: u64, composition: String, frame: u32, scale: f32, format: Format },
     Audio { version: u64, composition: String, format: AudioFormat },
+    Waveform { version: u64, composition: String, buckets: usize },
+    Inspect { version: u64, composition: String, frame: u32, point: Option<(f32, f32)> },
+    Selection,
+    RenderStatus,
 }
 
-fn is_props_post(head: &Head) -> bool {
-    head.method == "POST" && head.target.split_once('?').map_or(head.target.as_str(), |(path, _)| path) == "/api/props"
+const BODY_ROUTES: [&str; 5] = ["/api/props", "/api/props/save", "/api/selection", "/api/render", "/api/render/cancel"];
+
+fn path_of(target: &str) -> &str {
+    target.split_once('?').map_or(target, |(path, _)| path)
 }
 
-/// True for the event stream's target, which is served outside the request routes.
+fn is_body_post(head: &Head) -> bool {
+    head.method == "POST" && BODY_ROUTES.contains(&path_of(&head.target))
+}
+
 fn is_event_stream(target: &str) -> bool {
     target.split_once('?').map_or(target, |(path, _)| path) == "/api/events"
 }
@@ -964,6 +1037,8 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
     match path {
         "/" => return Ok(Target::Page),
         "/api/state" => return Ok(Target::State),
+        "/api/selection" => return Ok(Target::Selection),
+        "/api/render/status" => return Ok(Target::RenderStatus),
         "/api/props" => return Err(Failure::new(405, ERR_METHOD, "props are posted to /api/props, not read")),
         _ => {}
     }
@@ -975,7 +1050,6 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
             if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(not_found());
             }
-            // A frame past u32 cannot be in any composition: it is a frame out of range.
             let frame = number
                 .parse::<u32>()
                 .map_err(|_| Failure::new(404, ERR_FRAME_RANGE, format!("frame {number} is out of range")))?;
@@ -1002,6 +1076,54 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
                 frame,
                 scale,
                 format,
+            })
+        }
+        ["", "api", "inspect", version, composition, frame] => {
+            let frame = frame
+                .parse::<u32>()
+                .ok()
+                .filter(|_| frame.bytes().all(|byte| byte.is_ascii_digit()))
+                .ok_or_else(|| Failure::new(404, ERR_FRAME_RANGE, format!("frame {frame} is out of range")))?;
+            let coordinate = |name: &str| -> Result<Option<f32>, Failure> {
+                query_value(query, name)
+                    .map(|text| {
+                        text.parse::<f32>().ok().filter(|value| value.is_finite()).ok_or_else(|| {
+                            Failure::new(400, ERR_BAD_REQUEST, format!("{name} must be a number, got {text}"))
+                        })
+                    })
+                    .transpose()
+            };
+            let point = match (coordinate("x")?, coordinate("y")?) {
+                (Some(x), Some(y)) => Some((x, y)),
+                (None, None) => None,
+                _ => return Err(Failure::new(400, ERR_BAD_REQUEST, "a point needs both x and y")),
+            };
+            Ok(Target::Inspect {
+                version: parse_version(version)?,
+                composition: decode_segment(composition)?,
+                frame,
+                point,
+            })
+        }
+        ["", "api", "waveform", version, composition] => {
+            let buckets = match query_value(query, "buckets") {
+                None => DEFAULT_WAVEFORM_BUCKETS,
+                Some(text) => {
+                    text.parse::<usize>().ok().filter(|count| (1..=MAX_WAVEFORM_BUCKETS).contains(count)).ok_or_else(
+                        || {
+                            Failure::new(
+                                400,
+                                ERR_BAD_REQUEST,
+                                format!("buckets must be from 1 to {MAX_WAVEFORM_BUCKETS}, got {text}"),
+                            )
+                        },
+                    )?
+                }
+            };
+            Ok(Target::Waveform {
+                version: parse_version(version)?,
+                composition: decode_segment(composition)?,
+                buckets,
             })
         }
         ["", "api", "timeline", version, composition] => {
@@ -1042,12 +1164,10 @@ fn decode_segment(segment: &str) -> Result<String, Failure> {
         .ok_or_else(|| Failure::new(400, ERR_BAD_REQUEST, "a path segment is not valid UTF-8 percent-encoding"))
 }
 
-/// The value of `name` in a query string: the first occurrence, not decoded (the server's own parameters are plain).
 fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     query.split('&').find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name).map(|(_, value)| value))
 }
 
-/// Decodes `%XX` escapes. None for an escape that is not two hex digits, or bytes that are not UTF-8.
 fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1069,18 +1189,17 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The response body and headers a route produces.
 struct Body {
     status: u16,
     headers: Vec<(&'static str, String)>,
     data: Arc<Vec<u8>>,
 }
 
-/// Answers one request. Ok(true) when the connection may serve another request.
 fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Shared) -> io::Result<bool> {
     let keep = head.keep_alive;
-    if !host_allowed(head.host.as_deref(), shared.port) {
-        let failure = Failure::new(403, ERR_FORBIDDEN_HOST, "the Host header must name 127.0.0.1 or localhost");
+    if !host_allowed(head.host.as_deref(), shared.port, shared.lan) {
+        let named = if shared.lan { "an IP address of this machine or localhost" } else { "127.0.0.1 or localhost" };
+        let failure = Failure::new(403, ERR_FORBIDDEN_HOST, format!("the Host header must name {named}"));
         send_failure(stream, keep, &failure)?;
         return Ok(keep);
     }
@@ -1089,21 +1208,42 @@ fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Sha
         send_failure(stream, keep, &failure)?;
         return Ok(keep);
     }
-    if is_props_post(head) {
+    // why: browsers omit Sec-Fetch-Site on plain HTTP to a LAN address, so the Origin header is checked too.
+    if !origin_allowed(head.origin.as_deref(), head.host.as_deref()) {
+        let failure = Failure::new(403, ERR_FORBIDDEN_SITE, "requests from another origin are refused");
+        send_failure(stream, keep, &failure)?;
+        return Ok(keep);
+    }
+    // why: a cross-site form can post text/plain without a preflight, but not application/json.
+    if is_body_post(head) && !is_json(head.content_type.as_deref()) {
+        let failure = Failure::new(415, ERR_CONTENT_TYPE, "posts must be sent as application/json");
+        send_failure(stream, keep, &failure)?;
+        return Ok(keep);
+    }
+    if is_body_post(head) {
+        let path = path_of(&head.target);
         let result = match body {
-            Some(text) => set_props(shared, text),
-            None => Err(Failure::new(400, ERR_BAD_REQUEST, "the props route needs a JSON object as its body")),
+            Some(text) => post_body(shared, path, text),
+            None if path == "/api/render/cancel" => Ok(cancel_render(shared)),
+            None => Err(Failure::new(400, ERR_BAD_REQUEST, format!("{path} needs a JSON body"))),
         };
         return answer(stream, keep, shared, result);
     }
     if head.method != "GET" {
-        send_failure(stream, keep, &Failure::new(405, ERR_METHOD, "only GET, and POST to /api/props, is served"))?;
+        let routes = BODY_ROUTES.join(", ");
+        send_failure(
+            stream,
+            keep,
+            &Failure::new(405, ERR_METHOD, format!("only GET, and POST to {routes}, is served")),
+        )?;
         return Ok(keep);
     }
     if is_event_stream(&head.target) {
-        // A stream stays open until it fails or the server stops; the connection is not reused.
         serve_events(stream, shared)?;
         return Ok(false);
+    }
+    if path_of(&head.target) == "/api/render/file" {
+        return serve_render_file(stream, keep, &head.target, shared);
     }
     let result = parse_target(&head.target).and_then(|target| body_for(target, head.range.as_deref(), shared));
     answer(stream, keep, shared, result)
@@ -1144,6 +1284,12 @@ fn body_for(target: Target, range: Option<&str>, shared: &Shared) -> Result<Body
         }
         Target::Timeline { version, composition } => timeline_body(shared, version, &composition),
         Target::Audio { version, composition, format } => audio_body(shared, version, &composition, format, range),
+        Target::Waveform { version, composition, buckets } => waveform_body(shared, version, &composition, buckets),
+        Target::Inspect { version, composition, frame, point } => {
+            inspect_body(shared, version, &composition, frame, point)
+        }
+        Target::Selection => Ok(json_body(200, &json!({ "selection": lock(&shared.selection).clone() }))),
+        Target::RenderStatus => Ok(json_body(200, &lock(&shared.render).json())),
     }
 }
 
@@ -1181,6 +1327,8 @@ fn state_json(shared: &Shared) -> Value {
         "version": state.version,
         "entry": shared.entry.display().to_string(),
         "scale": shared.scale,
+        "systemFonts": shared.system_fonts,
+        "motionBlur": shared.motion_blur.map(|blur| json!({ "samples": blur.samples, "shutterAngle": blur.shutter_angle })),
         "compositions": compositions,
         "selected": selected,
         "error": state.error.as_ref().map(error_json),
@@ -1190,12 +1338,10 @@ fn state_json(shared: &Shared) -> Value {
     })
 }
 
-/// True when the composition's background is see-through, so its frames need PNG to keep it.
 fn has_alpha(meta: &CompositionMeta) -> bool {
     meta.background.0.to_be_bytes()[3] < 255
 }
 
-/// Keeps an event stream open: a message for each version change, and a comment every 15 seconds.
 fn serve_events(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
     let (subscriber, messages) = mpsc::channel::<String>();
     lock(&shared.subscribers).push(subscriber);
@@ -1203,7 +1349,6 @@ fn serve_events(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n")
             .as_bytes(),
     )?;
-    // The current version first, so a change between the page's state fetch and this connection is not missed.
     let current = version_message(&lock(&shared.state)).to_string();
     stream.write_all(format!("data: {current}\n\n").as_bytes())?;
     stream.flush()?;
@@ -1227,7 +1372,6 @@ fn serve_events(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
     Ok(())
 }
 
-/// The audio of a composition in one version: made once, then served from disk. Ranges are served as asked.
 fn audio_body(
     shared: &Shared,
     version: u64,
@@ -1265,6 +1409,359 @@ fn audio_body(
     Ok(Body { status, headers, data: Arc::new(data) })
 }
 
+#[derive(Default)]
+struct RenderTask {
+    serial: u64,
+    state: &'static str,
+    codec: &'static str,
+    frame: u32,
+    total: u32,
+    output: String,
+    path: Option<PathBuf>,
+    error: Option<String>,
+    cancel: Option<Cancel>,
+}
+
+impl RenderTask {
+    fn running(&self) -> bool {
+        self.state == "running"
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "id": self.serial,
+            "state": if self.state.is_empty() { "idle" } else { self.state },
+            "codec": self.codec,
+            "frame": self.frame,
+            "total": self.total,
+            "output": self.output,
+            "path": self.path.as_ref().map(|path| path.display().to_string()),
+            "error": self.error,
+        })
+    }
+}
+
+type RenderCodec = (&'static str, Codec, &'static [&'static str]);
+
+const RENDER_CODECS: [RenderCodec; 5] = [
+    ("h264", Codec::H264, &["mp4", "mov", "mkv"]),
+    ("hevc", Codec::Hevc, &["mp4", "mov", "mkv"]),
+    ("prores4444", Codec::ProRes4444, &["mov"]),
+    ("gif", Codec::Gif, &["gif"]),
+    ("webp", Codec::WebpAnim, &["webp"]),
+];
+
+fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
+    let bad = |message: String| Failure::new(400, ERR_BAD_REQUEST, message);
+    let request: Value =
+        serde_json::from_str(text).map_err(|error| bad(format!("the render request is not JSON: {error}")))?;
+    let field = |name: &str| request.get(name).filter(|value| !value.is_null());
+    let composition =
+        field("composition").and_then(Value::as_str).ok_or_else(|| bad("a render names its composition".into()))?;
+    let output = field("output").and_then(Value::as_str).ok_or_else(|| bad("a render names its output file".into()))?;
+    let codec_name = field("codec").and_then(Value::as_str).unwrap_or("h264");
+    let (codec_name, codec, extensions) = RENDER_CODECS
+        .iter()
+        .find(|(name, _, _)| *name == codec_name)
+        .copied()
+        .ok_or_else(|| bad(format!("codec must be h264, hevc, prores4444, gif or webp, not {codec_name}")))?;
+    let extension = Path::new(output).extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+    if !extension.as_deref().is_some_and(|ext| extensions.contains(&ext)) {
+        return Err(bad(format!("a {codec_name} render is written as .{}", extensions.join(", ."))));
+    }
+    let scale = match field("scale") {
+        None => 1.0,
+        Some(value) => value
+            .as_f64()
+            .map(|scale| scale as f32)
+            .filter(|scale| scale.is_finite() && *scale > 0.0 && *scale <= MAX_SCALE)
+            .ok_or_else(|| bad(format!("scale must be above 0 and at most {MAX_SCALE}")))?,
+    };
+    let draft = field("draft").and_then(Value::as_bool).unwrap_or(false);
+    let props = match field("props") {
+        Some(props) if props.is_object() => Some(props.clone()),
+        Some(_) => return Err(bad("the render's props must be a JSON object".into())),
+        None => lock(&shared.state).props.clone(),
+    };
+    let duration = lock(&shared.state)
+        .compositions
+        .iter()
+        .find(|meta| meta.id == composition)
+        .map(|meta| meta.duration_in_frames)
+        .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")))?;
+    let frames = match field("frames") {
+        None => None,
+        Some(range) => {
+            let bound =
+                |name: &str| range.get(name).and_then(Value::as_u64).and_then(|frame| u32::try_from(frame).ok());
+            match (bound("first"), bound("last")) {
+                (Some(first), Some(last)) if first <= last && last < duration => {
+                    Some(FrameRange { start: first, end: last })
+                }
+                _ => return Err(bad(format!("frames must be a first and last frame within the {duration} frames"))),
+            }
+        }
+    };
+    let mut task = lock(&shared.render);
+    if task.running() {
+        return Err(Failure::new(409, ERR_BUSY, "a render is already running"));
+    }
+    let path = project_path(&shared.root, output)?;
+    let cancel = Cancel::new();
+    let mut job = RenderJob::new(&shared.entry, &path);
+    job.composition = Some(composition.to_owned());
+    job.codec = codec;
+    job.scale = scale;
+    job.frames = frames.map(Into::into);
+    job.props = props;
+    job.motion_blur = shared.motion_blur;
+    job.system_fonts = shared.system_fonts;
+    job.extensions = shared.extensions.clone();
+    job.renderer = shared.renderer;
+    job.encoding.draft = draft;
+    job.cancel = cancel.clone();
+    let serial = task.serial + 1;
+    remember_write(shared, &path);
+    let status = shared.render.clone();
+    let handle = thread::Builder::new()
+        .name("nsh-motion-exact-render".into())
+        .stack_size(crate::render::ENGINE_STACK_BYTES)
+        .spawn(move || run_render(&job, &status, serial))
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("starting the render: {error}")))?;
+    *task = RenderTask {
+        serial,
+        state: "running",
+        codec: codec_name,
+        frame: 0,
+        total: frames.map_or(duration, FrameRange::count),
+        output: output.to_owned(),
+        path: Some(path),
+        error: None,
+        cancel: Some(cancel),
+    };
+    let reply = task.json();
+    drop(task);
+    if let Some(old) = lock(&shared.render_thread).replace(handle) {
+        join_within(old, Duration::ZERO);
+    }
+    Ok(json_body(202, &reply))
+}
+
+fn run_render(job: &RenderJob, status: &Arc<Mutex<RenderTask>>, serial: u64) {
+    let progress = {
+        let status = status.clone();
+        move |progress: crate::Progress| {
+            let mut task = lock(&status);
+            if task.serial == serial {
+                task.frame = progress.done();
+                task.total = progress.total;
+            }
+        }
+    };
+    let result = render::render(job, progress);
+    let mut task = lock(status);
+    if task.serial != serial {
+        return;
+    }
+    task.cancel = None;
+    match result {
+        Ok(summary) => {
+            task.state = "done";
+            task.frame = summary.frames;
+            task.total = summary.frames;
+            task.path = Some(summary.output);
+        }
+        Err(Error::Cancelled) => task.state = "cancelled",
+        Err(error) => {
+            task.state = "failed";
+            task.error = Some(error.to_string());
+        }
+    }
+}
+
+fn cancel_render(shared: &Shared) -> Body {
+    let task = lock(&shared.render);
+    if let (true, Some(cancel)) = (task.running(), &task.cancel) {
+        cancel.cancel();
+    }
+    json_body(202, &task.json())
+}
+
+type FileAnswer = (File, u64, Vec<(&'static str, String)>);
+
+fn serve_render_file(stream: &mut TcpStream, keep: bool, target: &str, shared: &Shared) -> io::Result<bool> {
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    match render_file(shared, query_value(query, "id")) {
+        Ok((mut file, len, headers)) => {
+            let headers: Vec<(&str, &str)> = headers.iter().map(|(name, value)| (*name, value.as_str())).collect();
+            send_head(stream, keep, 200, &headers, len)?;
+            io::copy(&mut Read::take(&mut file, len), stream)?;
+            stream.flush()?;
+        }
+        Err(failure) => send_failure(stream, keep, &failure)?,
+    }
+    Ok(keep)
+}
+
+fn render_file(shared: &Shared, id: Option<&str>) -> Result<FileAnswer, Failure> {
+    let (path, serial) = {
+        let task = lock(&shared.render);
+        (task.path.clone().filter(|_| task.state == "done"), task.serial)
+    };
+    if let Some(id) = id {
+        let id =
+            id.parse::<u64>().map_err(|_| Failure::new(400, ERR_BAD_REQUEST, format!("{id} is not a render id")))?;
+        if id != serial {
+            return Err(Failure::new(410, ERR_STALE, format!("render {id} is not the latest render")));
+        }
+    }
+    let path = path.ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, "no render has finished"))?;
+    let file = File::open(&path)
+        .map_err(|error| Failure::new(404, ERR_NOT_FOUND, format!("reading {}: {error}", path.display())))?;
+    let len = file.metadata().map_err(|error| Failure::new(500, ERR_UNAVAILABLE, error.to_string()))?.len();
+    let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+    let content_type = match extension.as_deref() {
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("mkv") => "video/x-matroska",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => "application/octet-stream",
+    };
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("render").replace(['"', '\\'], "_");
+    let headers = vec![
+        ("Content-Type", content_type.into()),
+        ("Content-Disposition", format!("attachment; filename=\"{name}\"")),
+        ("Cache-Control", "no-store".into()),
+    ];
+    Ok((file, len, headers))
+}
+
+fn project_root(entry: &Path) -> PathBuf {
+    let directory = if entry.is_dir() {
+        entry
+    } else {
+        entry.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    };
+    directory.canonicalize().unwrap_or_else(|_| directory.to_path_buf())
+}
+
+fn relative_to_root(root: &Path, file: &Path) -> Result<String, Failure> {
+    let outside = || {
+        Failure::new(403, ERR_OUTSIDE_PROJECT, format!("{} is outside the project {}", file.display(), root.display()))
+    };
+    let absolute = if file.is_absolute() {
+        file.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(|_| outside())?.join(file)
+    };
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        rest.push(existing.file_name().ok_or_else(outside)?);
+        existing = existing.parent().ok_or_else(outside)?;
+    }
+    let mut real = existing.canonicalize().map_err(|_| outside())?;
+    real.extend(rest.into_iter().rev());
+    let relative = real.strip_prefix(root).map_err(|_| outside())?;
+    relative.to_str().map(|text| text.replace('\\', "/")).ok_or_else(outside)
+}
+
+fn save_props(shared: &Shared, text: &str) -> Result<Body, Failure> {
+    let request: Value = serde_json::from_str(text)
+        .map_err(|error| Failure::new(400, ERR_BAD_REQUEST, format!("the save is not JSON: {error}")))?;
+    let composition = request
+        .get("composition")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Failure::new(400, ERR_BAD_REQUEST, "a save names its composition"))?;
+    let props = request
+        .get("props")
+        .filter(|props| props.is_object())
+        .ok_or_else(|| Failure::new(400, ERR_BAD_REQUEST, "the saved props must be a JSON object"))?;
+    if !lock(&shared.state).compositions.iter().any(|meta| meta.id == composition) {
+        return Err(Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")));
+    }
+    let requested = match &shared.props_file {
+        Some(file) => relative_to_root(&shared.root, file)?,
+        None => format!("{composition}.props.json"),
+    };
+    let path = project_path(&shared.root, &requested)?;
+    if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("nsh.json")) {
+        return Err(Failure::new(403, ERR_OUTSIDE_PROJECT, "nsh.json is the app's manifest, not a props file"));
+    }
+    remember_write(shared, &path);
+    let mut json = serde_json::to_string_pretty(props)
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("writing the props: {error}")))?;
+    json.push('\n');
+    std::fs::write(&path, json)
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("writing {}: {error}", path.display())))?;
+    Ok(json_body(200, &json!({ "path": path.display().to_string(), "relative": requested })))
+}
+
+fn project_path(root: &Path, requested: &str) -> Result<PathBuf, Failure> {
+    let outside = || {
+        Failure::new(
+            403,
+            ERR_OUTSIDE_PROJECT,
+            format!("{requested:?} is not a file path inside the project {}", root.display()),
+        )
+    };
+    if requested.is_empty() || requested.ends_with(['/', '\\']) || requested.contains('\0') {
+        return Err(outside());
+    }
+    let mut joined = root.to_path_buf();
+    for component in Path::new(requested).components() {
+        match component {
+            Component::Normal(part) if part.eq_ignore_ascii_case(".git") => return Err(outside()),
+            Component::Normal(part) => joined.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return Err(outside()),
+        }
+    }
+    let parent = joined.parent().filter(|_| joined != root).ok_or_else(outside)?.to_path_buf();
+    let within = |path: &Path| path.canonicalize().is_ok_and(|real| real.starts_with(root));
+    let mut existing = parent.as_path();
+    while !existing.exists() {
+        existing = existing.parent().ok_or_else(outside)?;
+    }
+    if !within(existing) {
+        return Err(outside());
+    }
+    std::fs::create_dir_all(&parent)
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("creating {}: {error}", parent.display())))?;
+    if !within(&parent) || (joined.symlink_metadata().is_ok() && !within(&joined)) {
+        return Err(outside());
+    }
+    Ok(joined)
+}
+
+fn post_body(shared: &Shared, path: &str, text: &str) -> Result<Body, Failure> {
+    match path {
+        "/api/props" => set_props(shared, text),
+        "/api/props/save" => save_props(shared, text),
+        "/api/selection" => set_selection(shared, text),
+        "/api/render" => start_render(shared, text),
+        "/api/render/cancel" => Ok(cancel_render(shared)),
+        _ => Err(Failure::new(404, ERR_NOT_FOUND, format!("no route for {path}"))),
+    }
+}
+
+fn set_selection(shared: &Shared, text: &str) -> Result<Body, Failure> {
+    let selection: Value = serde_json::from_str(text)
+        .map_err(|error| Failure::new(400, ERR_BAD_REQUEST, format!("the selection is not JSON: {error}")))?;
+    let named = selection.get("composition").is_some_and(Value::is_string);
+    let framed = selection.get("frame").is_some_and(Value::is_u64);
+    if !selection.is_null() && !(selection.is_object() && named && framed) {
+        return Err(Failure::new(
+            400,
+            ERR_BAD_REQUEST,
+            "a selection is null or an object with a composition id and a frame number",
+        ));
+    }
+    *lock(&shared.selection) = selection.clone();
+    Ok(json_body(200, &json!({ "selection": selection })))
+}
+
 fn set_props(shared: &Shared, text: &str) -> Result<Body, Failure> {
     let props = props_from_text(text)?;
     *lock(&shared.props) = Some(props.clone());
@@ -1299,10 +1796,234 @@ fn timeline_body(shared: &Shared, version: u64, composition: &str) -> Result<Bod
         return Ok(json_body(200, &cached));
     }
     let build = current_bundle(shared, version, composition)?;
-    let timeline = collect_timeline(&build.bundle, build.props.as_ref(), composition, &build.cancel)?;
+    let timeline =
+        collect_timeline(&build.bundle, build.props.as_ref(), composition, shared.system_fonts, &build.cancel)?;
     let value = Arc::new(timeline_json(&timeline, composition));
     if is_current(shared, version) {
         lock(&shared.timelines).insert(key, value.clone());
+    }
+    Ok(json_body(200, &value))
+}
+
+struct Inspector {
+    version: u64,
+    composition: String,
+    stepper: Stepper,
+    next: u32,
+    decoder_id: u64,
+    decoders: DecoderKill,
+    group: DecoderGroup,
+}
+
+impl Drop for Inspector {
+    fn drop(&mut self) {
+        self.decoders.kill_all();
+        self.group.remove(self.decoder_id);
+    }
+}
+
+struct InspectJob {
+    version: u64,
+    composition: String,
+    frame: u32,
+    bundle: Arc<Bundle>,
+    props: Option<Value>,
+    cancel: Cancel,
+    reply: SyncSender<Result<Vec<Node>, Failure>>,
+}
+
+fn inspect_body(
+    shared: &Shared,
+    version: u64,
+    composition: &str,
+    frame: u32,
+    point: Option<(f32, f32)>,
+) -> Result<Body, Failure> {
+    let (width, height, duration) = {
+        let state = lock(&shared.state);
+        let meta = state.compositions.iter().find(|meta| meta.id == composition);
+        meta.map_or((0, 0, 0), |meta| (meta.width, meta.height, meta.duration_in_frames))
+    };
+    let build = current_bundle(shared, version, composition)?;
+    if frame >= duration {
+        return Err(Failure::new(
+            404,
+            ERR_FRAME_RANGE,
+            format!("frame {frame} is outside the {duration} frames of {composition}"),
+        ));
+    }
+    let key = (version, composition.to_owned(), frame);
+    let cached = lock(&shared.inspections).get(&key).cloned();
+    let nodes = match cached {
+        Some(nodes) => nodes,
+        None => {
+            let nodes = Arc::new(inspect_frame(shared, version, composition, frame, build)?);
+            if is_current(shared, version) {
+                let mut inspections = lock(&shared.inspections);
+                if inspections.len() >= MAX_INSPECTIONS {
+                    inspections.clear();
+                }
+                inspections.insert(key, nodes.clone());
+            }
+            nodes
+        }
+    };
+    let hit = point.and_then(|(x, y)| inspect::hit(&nodes, x, y));
+    Ok(json_body(
+        200,
+        &json!({
+            "version": version,
+            "composition": composition,
+            "frame": frame,
+            "width": width,
+            "height": height,
+            "nodes": inspect::nodes_json(&nodes),
+            "hit": hit,
+        }),
+    ))
+}
+
+fn inspect_frame(
+    shared: &Shared,
+    version: u64,
+    composition: &str,
+    frame: u32,
+    build: CurrentBuild,
+) -> Result<Vec<Node>, Failure> {
+    let (reply, answer) = mpsc::sync_channel(1);
+    let job = InspectJob {
+        version,
+        composition: composition.to_owned(),
+        frame,
+        bundle: build.bundle,
+        props: build.props,
+        cancel: build.cancel,
+        reply,
+    };
+    let mut queue = lock(&shared.inspect_queue);
+    let job = match queue.as_ref() {
+        Some(sender) => match sender.send(job) {
+            Ok(()) => None,
+            Err(mpsc::SendError(job)) => Some(job),
+        },
+        None => Some(job),
+    };
+    if let Some(job) = job {
+        let (sender, jobs) = mpsc::channel();
+        let (stop, group, system_fonts) = (shared.stop.clone(), shared.inspect_decoders.clone(), shared.system_fonts);
+        let handle = thread::Builder::new()
+            .name("nsh-motion-exact-inspect".into())
+            .stack_size(crate::render::ENGINE_STACK_BYTES)
+            .spawn(move || run_inspector(&jobs, &stop, &group, system_fonts))
+            .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("starting the inspector: {error}")))?;
+        sender.send(job).map_err(|_| stage_stopped())?;
+        *queue = Some(sender);
+        if let Some(old) = lock(&shared.inspect_thread).replace(handle) {
+            join_within(old, Duration::ZERO);
+        }
+    }
+    drop(queue);
+    answer.recv().map_err(|_| stage_stopped())?
+}
+
+fn run_inspector(jobs: &Receiver<InspectJob>, stop: &Cancel, group: &DecoderGroup, system_fonts: bool) {
+    let mut inspector: Option<Inspector> = None;
+    while !stop.is_cancelled() {
+        let job = match jobs.recv_timeout(POLL) {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let result = inspect_job(&mut inspector, &job, stop, group, system_fonts);
+        if result.is_err() {
+            inspector = None;
+        }
+        let _ = job.reply.send(result.map_err(Failure::from));
+    }
+}
+
+fn inspect_job(
+    slot: &mut Option<Inspector>,
+    job: &InspectJob,
+    stop: &Cancel,
+    group: &DecoderGroup,
+    system_fonts: bool,
+) -> Result<Vec<Node>, Error> {
+    let reusable = slot.as_ref().is_some_and(|inspector| {
+        inspector.version == job.version && inspector.composition == job.composition && inspector.next <= job.frame
+    });
+    if !reusable {
+        *slot = None;
+        let (decoder_id, decoders) = group.register();
+        let (stop, cancel) = (stop.clone(), job.cancel.clone());
+        let stepper = Stepper::start(
+            &job.bundle,
+            StepSetup {
+                scale: 1.0,
+                props: job.props.as_ref(),
+                composition: Some(&job.composition),
+                motion_blur: None,
+                system_fonts,
+                decoders: decoders.clone(),
+                gpu: None,
+                gpu_views: false,
+                warnings: false,
+                delay_timeout: crate::DriverOptions::default().delay_timeout,
+                images: nsh_render::ImageStore::default(),
+            },
+            move || stop.is_cancelled() || cancel.is_cancelled(),
+        );
+        let stepper = match stepper {
+            Ok(stepper) => stepper,
+            Err(error) => {
+                group.remove(decoder_id);
+                return Err(error);
+            }
+        };
+        *slot = Some(Inspector {
+            version: job.version,
+            composition: job.composition.clone(),
+            stepper,
+            next: 0,
+            decoder_id,
+            decoders,
+            group: group.clone(),
+        });
+    }
+    let inspector = slot.as_mut().ok_or(Error::Cancelled)?;
+    while inspector.next < job.frame {
+        inspector.stepper.step(inspector.next, false)?;
+        inspector.next += 1;
+    }
+    let stepped = inspector.stepper.step(job.frame, true)?;
+    inspector.next = job.frame + 1;
+    let stepped = stepped.ok_or_else(|| Error::engine("the stepper built no lists for the inspected frame"))?;
+    Ok(stepped.parts.first().map(|(list, _)| inspect::layers(list)).unwrap_or_default())
+}
+
+fn waveform_body(shared: &Shared, version: u64, composition: &str, buckets: usize) -> Result<Body, Failure> {
+    let key = (version, composition.to_owned(), buckets);
+    let cached = lock(&shared.waveforms).get(&key).cloned();
+    if let Some(cached) = cached {
+        return Ok(json_body(200, &cached));
+    }
+    let build = current_bundle(shared, version, composition)?;
+    let path = audio_file(shared, version, composition, AudioFormat::Wav, &build)?
+        .ok_or_else(|| Failure::new(404, ERR_NO_AUDIO, format!("composition {composition} has no audio")))?;
+    let bytes = std::fs::read(&path)
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("reading the audio: {error}")))?;
+    let waveform = crate::waveform::wav_waveform(&bytes, buckets)
+        .map_err(|message| Failure::new(500, ERR_UNAVAILABLE, format!("reading the audio: {message}")))?;
+    let rounded = |values: &[f32]| -> Vec<f64> {
+        values.iter().map(|value| (f64::from(*value) * 10_000.0).round() / 10_000.0).collect()
+    };
+    let value = Arc::new(json!({
+        "buckets": rounded(&waveform.peaks),
+        "rms": rounded(&waveform.rms),
+        "durationSeconds": waveform.duration_s,
+    }));
+    if is_current(shared, version) {
+        lock(&shared.waveforms).insert(key, value.clone());
     }
     Ok(json_body(200, &value))
 }
@@ -1318,6 +2039,7 @@ fn collect_timeline(
     bundle: &Bundle,
     props: Option<&Value>,
     composition: &str,
+    system_fonts: bool,
     cancel: &Cancel,
 ) -> Result<Timeline, Failure> {
     let check = cancel.clone();
@@ -1328,7 +2050,7 @@ fn collect_timeline(
             props,
             composition: Some(composition),
             motion_blur: None,
-            system_fonts: false,
+            system_fonts,
             decoders: DecoderKill::default(),
             gpu: None,
             gpu_views: false,
@@ -1382,8 +2104,6 @@ fn timeline_json(timeline: &Timeline, composition: &str) -> Value {
     })
 }
 
-/// The inclusive byte range a `Range` header asks for in a body of `len` bytes. Ok(None): serve the whole body, which
-/// is what a missing, malformed or multi-range header gets. Err: the range is outside the body.
 fn parse_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
     let Some(spec) = header.and_then(|header| header.trim().strip_prefix("bytes=")) else { return Ok(None) };
     if spec.contains(',') {
@@ -1420,8 +2140,6 @@ fn parse_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()>
     }
 }
 
-/// The bundle of 'version' and the cancel of its audio, when that version is the current one and the composition is
-/// registered.
 struct CurrentBuild {
     bundle: Arc<Bundle>,
     props: Option<Value>,
@@ -1441,9 +2159,6 @@ fn current_bundle(shared: &Shared, version: u64, composition: &str) -> Result<Cu
     Ok(CurrentBuild { bundle, props: state.props.clone(), cancel: state.cancel.clone() })
 }
 
-/// The audio file of a composition in a version, made on first use. None when the composition has no audible clip.
-/// The lock is never held across the audio pass: a second request waits on the slot, and a version that is no longer
-/// current answers 410 once its wait or its pass ends.
 fn audio_file(
     shared: &Shared,
     version: u64,
@@ -1474,9 +2189,15 @@ fn audio_file(
     let path = shared.audio_path.join(format!("audio-{version}-{serial}.{}", format.extension()));
     drop(audio);
 
-    // Until the pass ends, the slot is this request's: a panic in the pass must not leave it pending for ever.
     let mut pending = PendingAudio { slots: &shared.audio, ready: &shared.audio_ready, key: key.clone(), done: false };
-    let made = render::audio_track(&build.bundle, build.props.as_ref(), Some(composition), false, &build.cancel, &path);
+    let made = render::audio_track(
+        &build.bundle,
+        build.props.as_ref(),
+        Some(composition),
+        shared.system_fonts,
+        &build.cancel,
+        &path,
+    );
     let mut audio = lock(&shared.audio);
     let current = is_current(shared, version);
     let result = match made {
@@ -1497,15 +2218,12 @@ fn audio_file(
     pending.done = true;
     drop(audio);
     if result.is_err() || matches!(result, Ok(None)) {
-        // A file from a failed or superseded pass must not be served later.
         let _ = std::fs::remove_file(&path);
     }
     shared.audio_ready.notify_all();
     result
 }
 
-/// Removes a slot that is still pending when its owner ends without a result, and wakes the waiters. The owner sets
-/// 'done' once it has replaced the slot itself.
 struct PendingAudio<'a> {
     slots: &'a Mutex<BTreeMap<AudioKey, AudioSlot>>,
     ready: &'a Condvar,
@@ -1528,7 +2246,6 @@ impl Drop for PendingAudio<'_> {
     }
 }
 
-/// One frame a request asks for.
 struct FrameRequest {
     version: u64,
     composition: String,
@@ -1569,7 +2286,6 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
     if let Some(bytes) = lock(&shared.cache).get(&key) {
         return Ok(bytes);
     }
-    // A stage whose thread ended (a panic) is replaced once: the second send either reaches a new stage or fails.
     let mut attempt = 0;
     loop {
         let (reply, answer) = mpsc::sync_channel(1);
@@ -1586,8 +2302,6 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
     }
 }
 
-/// Removes the stage with this id, if it is still the one in the map: a request must not remove the replacement
-/// another request started.
 fn remove_stage(shared: &Shared, composition: &str, id: u64) {
     let mut stages = lock(&shared.stages);
     if stages.get(composition).is_some_and(|stage| stage.id == id) {
@@ -1595,8 +2309,6 @@ fn remove_stage(shared: &Shared, composition: &str, id: u64) {
     }
 }
 
-/// The queue and the id of a composition's stage, starting the stage when this is the first frame asked of it in the
-/// version.
 fn stage_for(
     shared: &Shared,
     version: u64,
@@ -1629,6 +2341,8 @@ fn stage_for(
         gpu: shared.gpu.clone(),
         renderer: shared.renderer,
         decoders: decoders.clone(),
+        system_fonts: shared.system_fonts,
+        motion_blur: shared.motion_blur,
     };
     let handle = thread::Builder::new()
         .name(format!("nsh-motion-exact-stage-{composition}"))
@@ -1640,7 +2354,6 @@ fn stage_for(
     Ok((requests, id))
 }
 
-/// The key of a cached frame.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct FrameKey {
     version: u64,
@@ -1650,7 +2363,6 @@ struct FrameKey {
     format: Format,
 }
 
-/// Encoded frames, least recently used out first, within a byte budget.
 struct FrameCache<K: Ord + Clone> {
     budget: usize,
     used: usize,
@@ -1664,7 +2376,6 @@ impl<K: Ord + Clone> FrameCache<K> {
         Self { budget, used: 0, clock: 0, entries: BTreeMap::new(), by_age: BTreeMap::new() }
     }
 
-    /// The bytes under `key`; a hit becomes the most recently used.
     fn get(&mut self, key: &K) -> Option<Arc<Vec<u8>>> {
         let (bytes, age) = self.entries.get_mut(key)?;
         let old = *age;
@@ -1676,8 +2387,6 @@ impl<K: Ord + Clone> FrameCache<K> {
         Some(bytes)
     }
 
-    /// Stores `bytes` under `key`, evicting the oldest entries that do not fit. Returns the stored bytes; a value
-    /// larger than the budget is returned but not kept.
     fn insert(&mut self, key: K, bytes: Vec<u8>) -> Arc<Vec<u8>> {
         let bytes = Arc::new(bytes);
         if let Some((old, age)) = self.entries.remove(&key) {
@@ -1802,7 +2511,6 @@ fn stepped_bytes(stepped: &Stepped) -> usize {
     total
 }
 
-/// A frame request waiting for its stage. The stage answers on 'reply'.
 struct Request {
     frame: u32,
     scale: f32,
@@ -1823,13 +2531,12 @@ struct StageJob {
     gpu: Arc<nsh_render::Gpu>,
     renderer: Renderer,
     decoders: DecoderGroup,
+    system_fonts: bool,
+    motion_blur: Option<MotionBlur>,
 }
 
-/// How long an idle stage waits for a request before it checks for a stop.
 const IDLE_WAIT: Duration = Duration::from_millis(50);
 
-/// The stage thread: answers the newest request, prefetches while idle, and ends when the server stops or the
-/// stage is retired.
 fn run_stage(job: StageJob) {
     let mut worker = Worker::new(job);
     let requests = worker.requests.take().expect("stage requests");
@@ -1837,8 +2544,6 @@ fn run_stage(job: StageJob) {
     while !worker.halted() {
         queue.extend(requests.try_iter());
         if let Some(request) = queue.pop() {
-            // The others would each restart the engine or wait behind this frame, so they are superseded: the
-            // page asks again if it still wants them.
             for older in queue.drain(..) {
                 let _ = older.reply.send(Err(Failure::new(503, ERR_SUPERSEDED, "a newer frame was asked for")));
             }
@@ -1862,7 +2567,6 @@ fn run_stage(job: StageJob) {
     }
 }
 
-/// The frame the stage was last asked for, and how it was encoded.
 #[derive(Clone, Copy)]
 struct Wanted {
     frame: u32,
@@ -1870,15 +2574,12 @@ struct Wanted {
     format: Format,
 }
 
-/// One engine: a stepper on one scale, and the frame it has stepped to.
 struct Engine {
     scale_bits: u32,
     stepper: Stepper,
     painter: FramePainter,
-    /// The next frame the engine steps.
     next: u32,
     decoder_id: u64,
-    /// The decoders of the engine's video pictures: killed when the engine goes, so a blocked read ends.
     decoders: DecoderKill,
     decoder_group: DecoderGroup,
 }
@@ -1891,8 +2592,6 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    /// Starts an engine for the worker's composition at 'scale'. The stage's decoder killer and GPU are shared by all
-    /// of its engines.
     fn start(worker: &Worker, scale: f32) -> Result<Self, Error> {
         let stop = worker.stop.clone();
         let retired = worker.retired.clone();
@@ -1903,8 +2602,8 @@ impl Engine {
                 scale,
                 props: worker.props.as_ref(),
                 composition: Some(&worker.composition),
-                motion_blur: None,
-                system_fonts: false,
+                motion_blur: worker.motion_blur,
+                system_fonts: worker.system_fonts,
                 decoders: decoders.clone(),
                 gpu: Some(worker.gpu.clone()),
                 gpu_views: true,
@@ -1932,7 +2631,6 @@ impl Engine {
         })
     }
 
-    /// Steps one frame without building its lists.
     fn skip(&mut self) -> Result<(), Error> {
         self.stepper.step(self.next, false)?;
         self.next += 1;
@@ -1948,7 +2646,6 @@ impl Engine {
         Ok(CachedStep { stepped: Arc::new(stepped), fonts: self.stepper.fonts() })
     }
 
-    /// Steps and paints the next frame, encoded as `format`.
     fn paint_and_capture(&mut self, format: Format) -> Result<(CachedStep, Vec<u8>), Error> {
         let cached = self.step_and_capture()?;
         let frame = self.painter.paint(&cached.stepped)?;
@@ -1971,7 +2668,6 @@ struct WorkerStats {
     engine_starts: u64,
 }
 
-/// A stage's state: its composition on one bundle, its engines, checkpoints and the prefetch cursor.
 struct Worker {
     bundle: Arc<Bundle>,
     composition: String,
@@ -1984,7 +2680,8 @@ struct Worker {
     requests: Option<Receiver<Request>>,
     gpu: Arc<nsh_render::Gpu>,
     renderer: Renderer,
-    /// The decoded images and SVGs, shared by every engine this stage starts.
+    system_fonts: bool,
+    motion_blur: Option<MotionBlur>,
     images: nsh_render::ImageStore,
     decoders: DecoderGroup,
     assets: Option<AssetResolver>,
@@ -1993,7 +2690,6 @@ struct Worker {
     stepped_cache: SteppedCache,
     cached_painter: Option<(Arc<FontRegistry>, FramePainter)>,
     last: Option<Wanted>,
-    /// The next frame the idle prefetch renders.
     prefetch_next: u32,
     #[cfg(test)]
     stats: WorkerStats,
@@ -2013,6 +2709,8 @@ impl Worker {
             requests: Some(job.requests),
             gpu: job.gpu,
             renderer: job.renderer,
+            system_fonts: job.system_fonts,
+            motion_blur: job.motion_blur,
             images: nsh_render::ImageStore::default(),
             decoders: job.decoders,
             assets: None,
@@ -2049,7 +2747,6 @@ impl Worker {
         FrameKey { version: self.version, composition: self.composition.clone(), frame, scale: scale.to_bits(), format }
     }
 
-    /// The frame a request asks for: from the cache, or rendered now. It becomes the prefetch's base.
     fn answer(
         &mut self,
         request: &Request,
@@ -2149,9 +2846,6 @@ impl Worker {
         encode(&frame, format)
     }
 
-    /// Steps the engine to 'frame' and paints it, checking cached display lists and nearest checkpoint engines first.
-    /// A newer request that arrives during the steps ends this one with SUPERSEDED: the engine only moved forward,
-    /// so it stays valid for the next request.
     fn render(
         &mut self,
         frame: u32,
@@ -2195,8 +2889,6 @@ impl Worker {
         self.last.is_some_and(|last| self.prefetch_next <= last.frame + PREFETCH && self.prefetch_next < self.duration)
     }
 
-    /// Renders the next prefetch frame into the cache, if the engine can reach it without a restart. It gives up as soon
-    /// as a request arrives, leaving the engine where it stands.
     fn prefetch_one(&mut self, requests: &Receiver<Request>, queue: &mut Vec<Request>) {
         let Some(last) = self.last else { return };
         let frame = self.prefetch_next;
@@ -2230,7 +2922,6 @@ impl Worker {
                 return;
             }
             if engine.skip().is_err() {
-                // The engine's state is unknown now: it is dropped, and no prefetch runs until the next request.
                 self.last = None;
                 return;
             }
@@ -2359,13 +3050,11 @@ fn next_checkpoint_target(engines: &[Engine], last_frame: u32, duration: u32) ->
     (target > left && target < right).then_some(target)
 }
 
-/// A failed request: its HTTP status, a stable code and the message the page shows.
 #[derive(Debug)]
 struct Failure {
     status: u16,
     code: &'static str,
     message: String,
-    /// The Content-Range of a 416.
     content_range: Option<String>,
     frame: Option<Box<Value>>,
 }
@@ -2395,21 +3084,23 @@ fn send_failure(stream: &mut impl Write, keep: bool, failure: &Failure) -> io::R
     send(stream, keep, failure.status, &headers, body.as_bytes())
 }
 
-/// Writes one response with its headers and body.
 fn send(stream: &mut impl Write, keep: bool, status: u16, headers: &[(&str, &str)], body: &[u8]) -> io::Result<()> {
+    send_head(stream, keep, status, headers, body.len() as u64)?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn send_head(stream: &mut impl Write, keep: bool, status: u16, headers: &[(&str, &str)], len: u64) -> io::Result<()> {
     let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str(SECURITY_HEADERS);
     head.push_str(&format!(
-        "Content-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: {}\r\n\r\n",
-        body.len(),
+        "Content-Length: {len}\r\nX-Content-Type-Options: nosniff\r\nConnection: {}\r\n\r\n",
         if keep { "keep-alive" } else { "close" }
     ));
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    stream.write_all(head.as_bytes())
 }
 
 fn reason(status: u16) -> &'static str {
@@ -2421,7 +3112,9 @@ fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         410 => "Gone",
+        415 => "Unsupported Media Type",
         416 => "Range Not Satisfiable",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -2537,9 +3230,10 @@ mod tests {
     fn a_props_post_is_recognised_with_its_length() {
         let parsed = head("POST /api/props HTTP/1.1\r\nHost: 127.0.0.1:9\r\nContent-Length: 12\r\n\r\n").unwrap();
         assert_eq!(parsed.content_length, Some(12));
-        assert!(is_props_post(&parsed));
-        assert!(!is_props_post(&head("GET /api/props HTTP/1.1\r\n\r\n").unwrap()));
-        assert!(!is_props_post(&head("POST /api/state HTTP/1.1\r\n\r\n").unwrap()));
+        assert!(is_body_post(&parsed));
+        assert!(is_body_post(&head("POST /api/selection HTTP/1.1\r\n\r\n").unwrap()));
+        assert!(!is_body_post(&head("GET /api/props HTTP/1.1\r\n\r\n").unwrap()));
+        assert!(!is_body_post(&head("POST /api/state HTTP/1.1\r\n\r\n").unwrap()));
     }
 
     #[test]
@@ -2562,9 +3256,85 @@ mod tests {
 
     #[test]
     fn the_bare_host_is_allowed_on_port_80_only() {
-        assert!(host_allowed(Some("127.0.0.1"), 80));
-        assert!(host_allowed(Some("localhost"), 80));
-        assert!(!host_allowed(Some("127.0.0.1"), 8080));
+        assert!(host_allowed(Some("127.0.0.1"), 80, false));
+        assert!(host_allowed(Some("localhost"), 80, false));
+        assert!(!host_allowed(Some("127.0.0.1"), 8080, false));
+    }
+
+    #[test]
+    fn a_lan_binding_allows_ip_hosts_on_its_port_and_still_refuses_names() {
+        assert!(host_allowed(Some("192.168.1.5:8080"), 8080, true));
+        assert!(host_allowed(Some("[fe80::1]:8080"), 8080, true));
+        assert!(host_allowed(Some("localhost:8080"), 8080, true));
+        assert!(host_allowed(Some("10.0.0.2"), 80, true));
+        assert!(!host_allowed(Some("192.168.1.5:8081"), 8080, true));
+        assert!(!host_allowed(Some("evil.example:8080"), 8080, true));
+        assert!(!host_allowed(Some("192.168.1.5:8080"), 8080, false));
+    }
+
+    #[test]
+    fn the_waveform_route_takes_a_bucket_count_within_its_bounds() {
+        assert_eq!(
+            parse_target("/api/waveform/5/tone?buckets=30").expect("a route"),
+            Target::Waveform { version: 5, composition: "tone".into(), buckets: 30 }
+        );
+        assert_eq!(
+            parse_target("/api/waveform/5/tone").expect("a route"),
+            Target::Waveform { version: 5, composition: "tone".into(), buckets: 200 }
+        );
+        for bad in ["0", "4097", "many", "-1"] {
+            let failure = parse_target(&format!("/api/waveform/5/tone?buckets={bad}")).expect_err("a bad bucket count");
+            assert_eq!(failure.status, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_project_path_stays_inside_the_root_and_makes_its_directories() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("the root");
+        let inside = project_path(&root, "out/clips/a.mp4").expect("a path inside the project");
+        assert_eq!(inside, root.join("out/clips/a.mp4"));
+        assert!(root.join("out/clips").is_dir(), "the directories are made");
+        assert_eq!(project_path(&root, "./b.json").expect("a plain name"), root.join("b.json"));
+        for outside in ["../escape.mp4", "out/../../escape.mp4", "/tmp/escape.mp4", "", "out/"] {
+            let failure = project_path(&root, outside).expect_err(outside);
+            assert_eq!(failure.code, ERR_OUTSIDE_PROJECT, "{outside}");
+        }
+        assert!(!dir.path().parent().expect("a parent").join("escape.mp4").exists());
+        for refused in ["a\0b.mp4", ".git/hooks/pre-commit", "sub/.git/x.mp4", "sub/.GIT/x.mp4"] {
+            let failure = project_path(&root, refused).expect_err(refused);
+            assert_eq!(failure.code, ERR_OUTSIDE_PROJECT, "{refused:?}");
+        }
+        assert!(!root.join(".git").exists() && !root.join("sub").exists());
+    }
+
+    #[test]
+    fn the_origin_and_content_type_are_read_from_the_head() {
+        let parsed = head(
+            "POST /api/props HTTP/1.1\r\nHost: 127.0.0.1:9\r\nOrigin: http://127.0.0.1:9\r\nContent-Type: application/json\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.origin.as_deref(), Some("http://127.0.0.1:9"));
+        assert!(origin_allowed(parsed.origin.as_deref(), parsed.host.as_deref()));
+        assert!(is_json(parsed.content_type.as_deref()));
+        assert!(origin_allowed(None, Some("127.0.0.1:9")));
+        assert!(!origin_allowed(Some("http://evil.example"), Some("127.0.0.1:9")));
+        assert!(!origin_allowed(Some("null"), Some("127.0.0.1:9")));
+        assert!(!origin_allowed(Some("http://127.0.0.1:10"), Some("127.0.0.1:9")));
+        assert!(!is_json(Some("text/plain")) && !is_json(None) && !is_json(Some("application/jsonp")));
+        assert!(is_json(Some("application/json;charset=utf-8")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_path_through_a_link_out_of_the_root_is_refused() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let elsewhere = tempfile::tempdir().expect("another temp dir");
+        let root = dir.path().canonicalize().expect("the root");
+        std::os::unix::fs::symlink(elsewhere.path(), root.join("link")).expect("a link");
+        let failure = project_path(&root, "link/deeper/a.mp4").expect_err("a link out of the project");
+        assert_eq!(failure.code, ERR_OUTSIDE_PROJECT);
+        assert!(!elsewhere.path().join("deeper").exists(), "nothing is made outside the project");
     }
 
     #[test]
@@ -2875,6 +3645,8 @@ mod tests {
             gpu: nsh_render::Gpu::lazy(),
             renderer: Renderer::Auto,
             decoders: DecoderGroup::default(),
+            system_fonts: false,
+            motion_blur: None,
         };
         let mut worker = Worker::new(job);
         let rx = worker.requests.take().expect("rx");

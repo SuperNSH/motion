@@ -11,6 +11,7 @@ pub mod error;
 pub mod exact;
 mod gpu_views;
 pub mod init;
+mod inspect;
 mod kit;
 mod mcp;
 pub mod preview;
@@ -24,6 +25,7 @@ mod three;
 mod video;
 mod voice;
 pub mod watch;
+mod waveform;
 mod webgpu_views;
 
 pub use assets::AssetResolver;
