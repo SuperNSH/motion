@@ -16,7 +16,8 @@ fn frames(kind: &str, live: bool, at: u32) -> Vec<Vec<u8>> {
     job.concurrency = Some(1);
     job.props = Some(json!({ "kind": kind, "live": live, "at": at, "src": src }));
     render_frames(&job, |_| {}).expect("renders");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&out).expect("the frames").map(|entry| entry.expect("an entry").path()).collect();
+    let mut files: Vec<PathBuf> =
+        std::fs::read_dir(&out).expect("the frames").map(|entry| entry.expect("an entry").path()).collect();
     files.sort();
     files
         .iter()
