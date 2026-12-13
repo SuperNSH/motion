@@ -520,6 +520,15 @@ pub(crate) struct AtJob {
     pub(crate) cancel: Cancel,
 }
 
+const FRAME_EPSILON: f64 = 1e-9;
+
+fn resolve_time(point: TimePoint, fps: f64) -> (f64, u64) {
+    match point {
+        TimePoint::Seconds(seconds) => (seconds, (seconds * fps + FRAME_EPSILON).floor() as u64),
+        TimePoint::Frame(frame) => (f64::from(frame) / fps, u64::from(frame)),
+    }
+}
+
 pub(crate) fn at_job(job: &AtJob) -> Result<Value, Error> {
     let plan = plan_of(&job.entry, &job.extensions, job.props.as_ref(), job.composition.as_deref(), None, &job.cancel)?;
     let sources = nsh_media::source_seconds(&plan.inputs);
@@ -529,10 +538,7 @@ pub(crate) fn at_job(job: &AtJob) -> Result<Value, Error> {
         .times
         .iter()
         .map(|point| {
-            let seconds = match *point {
-                TimePoint::Seconds(seconds) => seconds,
-                TimePoint::Frame(frame) => f64::from(frame) / fps,
-            };
+            let (seconds, frame) = resolve_time(*point, fps);
             let clips: Vec<Value> = nsh_media::active_clips(&plan.inputs, &sources, duration_s, seconds)
                 .iter()
                 .map(|active| {
@@ -549,7 +555,7 @@ pub(crate) fn at_job(job: &AtJob) -> Result<Value, Error> {
                     })
                 })
                 .collect();
-            json!({ "seconds": seconds, "frame": (seconds * fps).floor(), "clips": clips })
+            json!({ "seconds": seconds, "frame": frame, "clips": clips })
         })
         .collect();
     Ok(json!({ "type": "result", "command": "audio at", "entry": job.entry.display().to_string(), "times": times }))
@@ -649,6 +655,13 @@ mod tests {
         let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()));
         let reader = decoder.read_info().unwrap();
         assert_eq!((reader.info().width, reader.info().height), (1600, 420));
+    }
+
+    #[test]
+    fn a_frame_keeps_its_number_and_a_time_rounds_to_the_frame_it_falls_on() {
+        assert_eq!(resolve_time(TimePoint::Frame(123), 30.0), (4.1, 123));
+        assert_eq!(resolve_time(TimePoint::Seconds(4.1), 30.0), (4.1, 123));
+        assert_eq!(resolve_time(TimePoint::Seconds(4.12), 30.0).1, 123);
     }
 
     #[test]

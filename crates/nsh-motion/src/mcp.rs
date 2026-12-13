@@ -384,13 +384,15 @@ fn render_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result
 }
 
 fn audio_analyze_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
+    let input = confined(cwd, required_text(arguments, "entry")?, true)?;
+    let frames = optional_text(arguments, "frames")?.map(parse_range).transpose()?;
     let waveform = optional_text(arguments, "waveform")?.map(|raw| confined(cwd, raw, false)).transpose()?;
     if let Some(path) = &waveform {
         create_parent(path)?;
     }
     let job = audio_qa::AnalyzeJob {
-        input: confined(cwd, required_text(arguments, "entry")?, true)?,
-        frames: optional_text(arguments, "frames")?.map(parse_range).transpose()?,
+        input,
+        frames,
         composition: optional_text(arguments, "composition")?.map(str::to_owned),
         props: props_argument(arguments)?,
         extensions: extensions.clone(),
@@ -1210,6 +1212,21 @@ mod tests {
         assert_eq!(report["times"][1]["clips"][0]["fileSeconds"], 0.5, "{report}");
         let (is_error, _) = call_in(dir.path(), "audio_at", json!({ "entry": "video.tsx", "times": "soon" }));
         assert!(is_error);
+    }
+
+    #[test]
+    fn a_refused_audio_analyze_call_leaves_no_waveform_directory() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (is_error, _) =
+            call_in(dir.path(), "audio_analyze", json!({ "entry": "missing.wav", "waveform": "out/w.png" }));
+        assert!(is_error);
+        let (is_error, _) = call_in(
+            dir.path(),
+            "audio_analyze",
+            json!({ "entry": "video.tsx", "frames": "nonsense", "waveform": "out/w.png" }),
+        );
+        assert!(is_error);
+        assert!(!dir.path().join("out").exists());
     }
 
     fn write_moving_scene(dir: &Path, text_x: &str) -> PathBuf {
