@@ -1,6 +1,3 @@
-//! The exact preview's contract over HTTP: the page, the state, frames that are the renderer's own pictures, the
-//! request checks, versions, rebuilds on save, audio, supersession and the shutdown. Every socket read has a timeout.
-
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
@@ -28,14 +25,12 @@ fn scratch(name: &str) -> tempfile::TempDir {
     tempfile::Builder::new().prefix(&format!("nsh-motion-exact-{name}-")).tempdir().expect("a temp dir")
 }
 
-/// The animated fixture copied into a directory the test can change.
 fn entry_in(dir: &Path) -> PathBuf {
     let entry = dir.join("video.tsx");
     std::fs::copy(fixture("render/animated.tsx"), &entry).expect("copies the fixture");
     entry
 }
 
-/// Starts a server and waits until its first build has a composition or an error. Returns the server and its version.
 fn start(entry: &Path) -> (Server, u64) {
     let server = Server::start(ExactOptions::new(entry)).expect("the server starts");
     let state = wait_for(server.port(), |state| {
@@ -45,7 +40,6 @@ fn start(entry: &Path) -> (Server, u64) {
     (server, version)
 }
 
-/// Polls /api/state until 'ready' holds. Panics after a minute.
 fn wait_for(port: u16, ready: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
@@ -87,7 +81,6 @@ fn parse_reply(raw: &[u8]) -> Reply {
     Reply { status, headers, body: raw[split + 4..].to_vec() }
 }
 
-/// Sends exactly 'text' and reads the response to its end. The socket read has a timeout.
 fn raw(port: u16, text: &str) -> Reply {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
     stream.set_read_timeout(Some(Duration::from_secs(20))).expect("a read timeout");
@@ -97,7 +90,6 @@ fn raw(port: u16, text: &str) -> Reply {
     parse_reply(&bytes)
 }
 
-/// One request with 'Connection: close'.
 fn request(port: u16, host: &str, path: &str, extra: &[(&str, &str)]) -> Reply {
     let mut text = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     for (name, value) in extra {
@@ -120,7 +112,6 @@ fn decode_png(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
     (info.width, info.height, buffer)
 }
 
-/// The picture 'render_still' paints for 'frame' at 'scale', as decoded pixels.
 fn still(entry: &Path, frame: u32, scale: f32) -> (u32, u32, Vec<u8>) {
     let dir = scratch("still");
     let output = dir.path().join("still.png");
@@ -131,7 +122,6 @@ fn still(entry: &Path, frame: u32, scale: f32) -> (u32, u32, Vec<u8>) {
     decode_png(&std::fs::read(&output).expect("the still"))
 }
 
-/// Asks for each frame in order from one server, and checks every answer against the render's still.
 fn assert_frames_match_stills(port: u16, version: u64, comp: &str, entry: &Path, frames: &[u32]) {
     for &frame in frames {
         let reply = get(port, &format!("/frame/{version}/{comp}/{frame}.png?scale=0.5"));
@@ -330,7 +320,6 @@ fn a_request_body_and_a_bad_method_and_an_oversized_head_are_refused() {
     assert_eq!(chunked.status, 400);
     let method = raw(port, &format!("POST /api/state HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"));
     assert_eq!(method.status, 405);
-    // The refused head is longer than the server reads, so the leftovers must be drained for the answer to arrive.
     let padding = "a".repeat(9000);
     let oversized = raw(port, &format!("GET / HTTP/1.1\r\nHost: {host}\r\nX-Pad: {padding}\r\n\r\n"));
     assert_eq!(oversized.status, 431);
@@ -347,7 +336,6 @@ fn a_frame_of_an_old_version_is_gone() {
     server.shutdown();
 }
 
-/// Reads the event stream until a message satisfies 'wanted', or the deadline passes.
 fn next_event(reader: &mut BufReader<TcpStream>, wanted: impl Fn(&Value) -> bool) -> Value {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut line = String::new();
@@ -508,7 +496,6 @@ fn a_newer_frame_supersedes_a_long_seek_and_both_end_quickly() {
     let port = server.port();
     let started = Instant::now();
     let far = thread::spawn(move || get(port, &format!("/frame/{version}/{COMPOSITION}/29000.png?scale=0.5")));
-    // The far seek is under way when the near frame arrives: the seek is 29000 steps, far more than this delay covers.
     thread::sleep(Duration::from_millis(200));
     let near = get(port, &format!("/frame/{version}/{COMPOSITION}/3.png?scale=0.5"));
     assert_eq!(near.status, 200, "{}", String::from_utf8_lossy(&near.body));
@@ -535,7 +522,6 @@ fn shutdown_in_the_middle_of_a_long_seek_ends_quickly() {
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the listener is closed");
 }
 
-/// The animated composition with 'frames' frames, in a directory of its own.
 fn long_composition(dir: &Path, frames: u32) -> PathBuf {
     let entry = dir.join("video.tsx");
     let source = std::fs::read_to_string(fixture("render/animated.tsx")).expect("the fixture");

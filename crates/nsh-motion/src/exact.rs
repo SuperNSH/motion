@@ -1,10 +1,3 @@
-//! The exact preview: a local server that shows a composition's frames as the renderer paints them.
-//!
-//! A frame comes from the same stepper, display list and painter as a render, so the picture is the video's.
-//! Each composition has a stage thread that owns one engine. The engine only steps forward; a frame behind it
-//! restarts the engine from 0. The server listens on 127.0.0.1 only. The Host check stops DNS rebinding, and the
-//! Sec-Fetch-Site check stops other sites' pages from reading frames. Neither stops another program on this machine.
-
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -34,34 +27,24 @@ use crate::{
     watch::snapshot,
 };
 
-/// The player page: one HTML file, with no external requests.
 const PAGE: &str = include_str!("exact.html");
 
-/// Connections served at once; the next one gets a 503.
 const MAX_CONNECTIONS: usize = 32;
 
-/// The largest request head accepted, in bytes.
 const MAX_HEAD: usize = 8 * 1024;
 
-/// How long a connection may sit idle between requests.
 const IDLE: Duration = Duration::from_secs(30);
 
-/// How often a blocked read or wait checks for a stop.
 const POLL: Duration = Duration::from_millis(100);
 
-/// How often an event stream sends a comment so the connection stays open.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
-/// How often the watcher lists the entry's files.
 const WATCH_POLL: Duration = Duration::from_millis(100);
 
-/// How long the sources must stay unchanged before a rebuild starts.
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
-/// The frames a stage prefetches after the last one it was asked for, while it is idle.
 const PREFETCH: u32 = 30;
 
-/// The encoded frames kept in memory.
 const CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 const STEPPED_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -71,10 +54,8 @@ const LOOKBEHIND_FRAMES: u32 = 16;
 const CHECKPOINT_MIN_DURATION: u32 = 32;
 const CHECKPOINT_CHUNK: u32 = 8;
 
-/// The JPEG quality of a frame without alpha.
 const JPEG_QUALITY: u8 = 85;
 
-/// The largest scale a frame may be requested at.
 const MAX_SCALE: f32 = 4.0;
 
 const MAX_PROPS: usize = 64 * 1024;
@@ -92,41 +73,29 @@ const ERR_UNAVAILABLE: &str = "ERR_EXACT_UNAVAILABLE";
 const ERR_HEAD_TOO_LARGE: &str = "ERR_EXACT_HEAD_TOO_LARGE";
 const ERR_FORBIDDEN_SITE: &str = "ERR_EXACT_FORBIDDEN_SITE";
 
-/// Sent with every answer: no other site may embed or read it.
 const SECURITY_HEADERS: &str =
     "Cross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
 
-/// How long the stage threads get to end when the server stops: their decoders are killed until they have ended.
 const STAGE_WAIT: Duration = Duration::from_millis(1500);
 
-/// How long a stopped server gives the watcher to end a build; a build still running then ends with the process.
 const WATCHER_WAIT: Duration = Duration::from_millis(500);
 
-/// How long, and how many bytes, a refused request's leftovers are read for before the connection closes.
 const DRAIN: Duration = Duration::from_millis(200);
 const DRAIN_BYTES: usize = 64 * 1024;
 
-/// What an exact preview shows and where it listens.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ExactOptions {
-    /// The TSX entry: a file, or an app directory whose `nsh.json` names one.
     pub entry: PathBuf,
-    /// The composition the page opens on; `None` opens the first registered one.
     pub composition: Option<String>,
-    /// A JSON object merged over the composition's `defaultProps`.
     pub props: Option<Value>,
-    /// The port on 127.0.0.1; 0 picks a free one.
     pub port: u16,
-    /// The scale the page opens at: 0.5 is half resolution.
     pub scale: f32,
-    /// The UI sets the entry may import beyond nsh/base's (an app's Rust crates).
     pub extensions: Extensions,
     pub renderer: Renderer,
 }
 
 impl ExactOptions {
-    /// Options for `entry`: a free port, the first composition, half scale.
     pub fn new(entry: impl Into<PathBuf>) -> Self {
         Self {
             entry: entry.into(),
@@ -140,19 +109,15 @@ impl ExactOptions {
     }
 }
 
-/// A running exact preview. Dropping it stops the server and waits for its engine threads, as [`Server::shutdown`] does.
 pub struct Server {
     shared: Arc<Shared>,
     addr: SocketAddr,
     accept: Option<JoinHandle<()>>,
     watcher: Option<JoinHandle<()>>,
-    /// The audio files' directory. It is removed last, after the threads that read it have stopped.
     audio_dir: Option<tempfile::TempDir>,
 }
 
 impl Server {
-    /// Binds 127.0.0.1 and starts serving. The entry is built on the watcher thread, so this returns before the
-    /// first build ends: until it does, the page shows no composition. A build that fails is shown on the page.
     pub fn start(options: ExactOptions) -> Result<Self, Error> {
         if !options.scale.is_finite() || options.scale <= 0.0 || options.scale > MAX_SCALE {
             return Err(Error::invalid(format!(
@@ -212,42 +177,34 @@ impl Server {
         Ok(Self { shared, addr, accept: Some(accept), watcher: Some(watcher), audio_dir: Some(audio_dir) })
     }
 
-    /// The address of the page, as the browser opens it.
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}/", self.addr.port())
     }
 
-    /// The port the server listens on.
     pub fn port(&self) -> u16 {
         self.addr.port()
     }
 
-    /// The directory the audio files are written to while the server runs; it is removed when the server stops.
     pub fn audio_dir(&self) -> &Path {
         &self.shared.audio_path
     }
 
-    /// Stops accepting, ends the stages and the watcher, and removes the audio directory. A frame being rendered
-    /// stops at its next step.
     pub fn shutdown(self) {
         drop(self);
     }
 
     fn stop(&mut self) {
         self.shared.stop.cancel();
-        // The current version's audio is cancelled with the server.
         lock(&self.shared.state).cancel.cancel();
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
-        // Dropping the stages retires them and kills their decoders; the threads are then ended by end_stages.
         lock(&self.shared.stages).clear();
         let threads: Vec<StageThread> = lock(&self.shared.stage_threads).drain(..).collect();
         end_stages(threads);
         if let Some(watcher) = self.watcher.take() {
             join_within(watcher, WATCHER_WAIT);
         }
-        // Nothing reads the bundle or the audio now: they go before the audio directory does.
         {
             let mut state = lock(&self.shared.state);
             state.bundle = None;
@@ -263,14 +220,11 @@ impl Drop for Server {
     }
 }
 
-/// The first version: the time in seconds at start-up. A browser caches frames as immutable under their version, so
-/// a server restarted on the same port must not reuse the numbers of the last one.
 fn start_version() -> u64 {
+    // why: frames are cached as immutable under their version, so a restart on the same port must not reuse old numbers.
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |elapsed| elapsed.as_secs().max(1))
 }
 
-/// The state the server shares between its threads. Lock order: stages, then state; audio, then state. Stages and
-/// audio are never held together.
 struct Shared {
     entry: PathBuf,
     composition: Option<String>,
@@ -284,17 +238,13 @@ struct Shared {
     stages: Mutex<BTreeMap<String, Stage>>,
     stage_threads: Mutex<Vec<StageThread>>,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
-    /// One slot per version and composition: being made, or made (a file, or none for a silent composition).
     audio: Mutex<BTreeMap<AudioKey, AudioSlot>>,
     timelines: Mutex<BTreeMap<(u64, String), Arc<Value>>>,
-    /// Woken when an audio slot stops being pending.
     audio_ready: Condvar,
     audio_serial: AtomicU64,
-    /// The GPU every engine of this server prepares its shaders on: one per server, as one per render job.
     gpu: Arc<nsh_render::Gpu>,
     renderer: Renderer,
     stage_serial: AtomicU64,
-    /// Where audio files are written; the directory belongs to the server.
     audio_path: PathBuf,
     subscribers: Mutex<Vec<Sender<String>>>,
     active: AtomicUsize,
@@ -302,13 +252,11 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
-    /// Bumped by each successful build. Frames and audio are named by it.
     version: u64,
     bundle: Option<Arc<Bundle>>,
     compositions: Vec<CompositionMeta>,
     props: Option<Value>,
     error: Option<ErrorInfo>,
-    /// Cancels the audio of this version. A newer build replaces it, and the server cancels it when it stops.
     cancel: Cancel,
 }
 
@@ -318,7 +266,6 @@ struct ErrorInfo {
     frame: Option<Value>,
 }
 
-/// The audio of one version and composition: being made, or made.
 #[derive(Clone)]
 enum AudioSlot {
     Pending,
@@ -380,8 +327,6 @@ impl DecoderGroup {
     }
 }
 
-/// A composition's stage as the server holds it: its queue, the flag that retires its thread, and the killer of its
-/// video decoders, which all of the stage's engines share.
 struct Stage {
     id: u64,
     requests: Sender<Request>,
@@ -396,7 +341,6 @@ impl Drop for Stage {
     }
 }
 
-/// A stage's thread with the killer of its decoders, which ends a read blocked on one when the server stops.
 struct StageThread {
     handle: JoinHandle<()>,
     decoders: DecoderGroup,
@@ -408,7 +352,6 @@ struct Built {
     props: Option<Value>,
 }
 
-/// Compiles the entry and registers its compositions, with the props they are merged with.
 fn build(
     entry: &Path,
     props: Option<&Value>,
@@ -437,8 +380,6 @@ fn build(
     Ok(Built { bundle, compositions, props: props.cloned() })
 }
 
-/// Stores a build's result: a success is a new version, and a failure keeps the version and sets the error. The
-/// subscribers hear first; the old version's audio is then cancelled and its files removed.
 fn publish(shared: &Shared, built: Result<Built, Error>) {
     let error_frame = match &built {
         Err(error) => code_frame(&shared.entry, &error.to_string()),
@@ -447,7 +388,6 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
     let (message, retired_audio, prune_before) = {
         let mut stages = lock(&shared.stages);
         let mut state = lock(&shared.state);
-        // Checked under the lock that stop clears the bundle under: a build that ends after stop is dropped here.
         if shared.stop.is_cancelled() {
             return;
         }
@@ -460,7 +400,6 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
                 state.compositions = built.compositions;
                 state.props = built.props;
                 state.error = None;
-                // The old stages hold the old bundle: they retire now and their threads end at their next step.
                 stages.clear();
                 retired_audio = Some(std::mem::take(&mut state.cancel));
                 prune_before = Some(state.version);
@@ -490,7 +429,6 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
     }
 }
 
-/// Joins the stage threads that have ended, such as one that panicked, so they do not pile up.
 fn join_finished_stages(shared: &Shared) {
     let finished: Vec<StageThread> = {
         let mut threads = lock(&shared.stage_threads);
@@ -503,8 +441,6 @@ fn join_finished_stages(shared: &Shared) {
     }
 }
 
-/// Ends the stage threads: until each has finished, its decoders are killed every 50 ms, which ends a read blocked
-/// on one. A thread still running after STAGE_WAIT is left to end with the process.
 fn end_stages(mut running: Vec<StageThread>) {
     let deadline = Instant::now() + STAGE_WAIT;
     loop {
@@ -524,7 +460,6 @@ fn end_stages(mut running: Vec<StageThread>) {
     }
 }
 
-/// Waits up to 'limit' for a thread, then leaves it to end on its own.
 fn join_within(handle: JoinHandle<()>, limit: Duration) {
     let deadline = Instant::now() + limit;
     while !handle.is_finished() && Instant::now() < deadline {
@@ -612,7 +547,6 @@ fn located_source(token: &str) -> Option<(&str, usize, usize)> {
     matches!(Path::new(path).extension()?.to_str()?, "tsx" | "ts" | "jsx" | "js").then_some((path, line, column))
 }
 
-/// Whether 'version' is still the current one. Callers may hold the audio lock: audio is taken before state.
 fn is_current(shared: &Shared, version: u64) -> bool {
     lock(&shared.state).version == version
 }
@@ -635,10 +569,8 @@ fn current_props(shared: &Shared) -> Option<Value> {
 }
 
 fn watch_loop(shared: &Shared) {
-    // The baseline comes before the first build, so a save during that build still triggers a rebuild.
     let mut last = snapshot(&shared.entry);
     publish(shared, rebuild(shared));
-    // The paths changed since the last build, and when the last change was seen.
     let mut changed: Vec<PathBuf> = Vec::new();
     let mut changed_at: Option<Instant> = None;
     while !shared.stop.is_cancelled() {
@@ -658,7 +590,6 @@ fn watch_loop(shared: &Shared) {
         } else if changed_at.is_some_and(|at| at.elapsed() >= DEBOUNCE) {
             changed_at = None;
             let paths = std::mem::take(&mut changed);
-            // In the runner a Rust change cannot be built here: the restart line says so, and nothing is rebuilt.
             let (restart, render) = crate::cli::watch_decision(&paths, crate::cli::in_runner());
             if restart {
                 let _ = writeln!(std::io::stderr(), "{}", crate::cli::RESTART_NOTE);
@@ -693,7 +624,6 @@ fn accept_loop(listener: TcpListener, shared: &Arc<Shared>) {
     }
 }
 
-/// One open connection in the count of `Shared::active`.
 struct Slot(Arc<Shared>);
 
 impl Drop for Slot {
@@ -781,10 +711,9 @@ fn read_request_body(
     String::from_utf8(body).map(Some).map_err(|_| Failure::new(400, ERR_BAD_REQUEST, "props are not UTF-8"))
 }
 
-/// Answers with an error and closes. A socket closed with unread request bytes is reset by the system, and the reset
-/// can cut the answer off before the client reads it: so the write side is shut first and what still arrives is read.
 fn refuse_and_close(stream: &mut TcpStream, failure: &Failure) {
     let _ = send_failure(stream, false, failure);
+    // why: a socket closed with unread request bytes sends a reset that can cut the answer off before the client reads it.
     let _ = stream.shutdown(Shutdown::Write);
     let deadline = Instant::now() + DRAIN;
     let mut drained = 0;
@@ -800,7 +729,6 @@ fn refuse_and_close(stream: &mut TcpStream, failure: &Failure) {
     }
 }
 
-/// Reads until one request head is complete. Ok(None): the peer closed, sat idle, or the server stops.
 fn read_head(
     stream: &mut impl Read,
     pending: &mut Vec<u8>,
@@ -825,7 +753,6 @@ fn read_head(
     }
 }
 
-/// Removes one complete head from `pending` and parses it. Ok(None): the head is not complete yet.
 fn take_head(pending: &mut Vec<u8>) -> Result<Option<Head>, Failure> {
     let Some(end) = pending.windows(4).position(|window| window == b"\r\n\r\n").map(|at| at + 4) else {
         if pending.len() >= MAX_HEAD {
@@ -841,7 +768,6 @@ fn take_head(pending: &mut Vec<u8>) -> Result<Option<Head>, Failure> {
     Ok(Some(head))
 }
 
-/// The parts of a request head the server reads.
 #[derive(Debug, PartialEq, Eq)]
 struct Head {
     method: String,
@@ -855,7 +781,6 @@ struct Head {
     chunked_or_expect: bool,
 }
 
-/// Parses a request head. 'bytes' ends with the blank line. A method other than GET parses: the route refuses it.
 fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
     let text = std::str::from_utf8(bytes).map_err(|_| ())?;
     let mut lines = text.split("\r\n");
@@ -920,27 +845,24 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
     Ok(head)
 }
 
-/// True when the Host header names this server: 127.0.0.1 or localhost with its port, or the bare name on port 80.
 fn host_allowed(host: Option<&str>, port: u16) -> bool {
+    // why: refusing foreign Host names is what stops DNS rebinding from reaching the server.
     host.is_some_and(|host| {
         let host = host.to_ascii_lowercase();
         ["127.0.0.1", "localhost"].iter().any(|name| host == format!("{name}:{port}") || (port == 80 && host == *name))
     })
 }
 
-/// Sec-Fetch-Site: only same-origin and user-typed requests pass. A request without the header passes too.
 fn fetch_site_allowed(site: Option<&str>) -> bool {
     site.is_none_or(|site| matches!(site.trim().to_ascii_lowercase().as_str(), "same-origin" | "none"))
 }
 
-/// The format a frame is encoded in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Format {
     Png,
     Jpeg,
 }
 
-/// A parsed request target.
 #[derive(Debug, PartialEq)]
 enum Target {
     Page,
@@ -954,7 +876,6 @@ fn is_props_post(head: &Head) -> bool {
     head.method == "POST" && head.target.split_once('?').map_or(head.target.as_str(), |(path, _)| path) == "/api/props"
 }
 
-/// True for the event stream's target, which is served outside the request routes.
 fn is_event_stream(target: &str) -> bool {
     target.split_once('?').map_or(target, |(path, _)| path) == "/api/events"
 }
@@ -975,7 +896,6 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
             if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
                 return Err(not_found());
             }
-            // A frame past u32 cannot be in any composition: it is a frame out of range.
             let frame = number
                 .parse::<u32>()
                 .map_err(|_| Failure::new(404, ERR_FRAME_RANGE, format!("frame {number} is out of range")))?;
@@ -1042,12 +962,10 @@ fn decode_segment(segment: &str) -> Result<String, Failure> {
         .ok_or_else(|| Failure::new(400, ERR_BAD_REQUEST, "a path segment is not valid UTF-8 percent-encoding"))
 }
 
-/// The value of `name` in a query string: the first occurrence, not decoded (the server's own parameters are plain).
 fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     query.split('&').find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name).map(|(_, value)| value))
 }
 
-/// Decodes `%XX` escapes. None for an escape that is not two hex digits, or bytes that are not UTF-8.
 fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1069,14 +987,12 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The response body and headers a route produces.
 struct Body {
     status: u16,
     headers: Vec<(&'static str, String)>,
     data: Arc<Vec<u8>>,
 }
 
-/// Answers one request. Ok(true) when the connection may serve another request.
 fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Shared) -> io::Result<bool> {
     let keep = head.keep_alive;
     if !host_allowed(head.host.as_deref(), shared.port) {
@@ -1101,7 +1017,6 @@ fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Sha
         return Ok(keep);
     }
     if is_event_stream(&head.target) {
-        // A stream stays open until it fails or the server stops; the connection is not reused.
         serve_events(stream, shared)?;
         return Ok(false);
     }
@@ -1190,12 +1105,10 @@ fn state_json(shared: &Shared) -> Value {
     })
 }
 
-/// True when the composition's background is see-through, so its frames need PNG to keep it.
 fn has_alpha(meta: &CompositionMeta) -> bool {
     meta.background.0.to_be_bytes()[3] < 255
 }
 
-/// Keeps an event stream open: a message for each version change, and a comment every 15 seconds.
 fn serve_events(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
     let (subscriber, messages) = mpsc::channel::<String>();
     lock(&shared.subscribers).push(subscriber);
@@ -1203,7 +1116,6 @@ fn serve_events(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n")
             .as_bytes(),
     )?;
-    // The current version first, so a change between the page's state fetch and this connection is not missed.
     let current = version_message(&lock(&shared.state)).to_string();
     stream.write_all(format!("data: {current}\n\n").as_bytes())?;
     stream.flush()?;
@@ -1227,7 +1139,6 @@ fn serve_events(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
     Ok(())
 }
 
-/// The audio of a composition in one version: made once, then served from disk. Ranges are served as asked.
 fn audio_body(
     shared: &Shared,
     version: u64,
@@ -1382,8 +1293,6 @@ fn timeline_json(timeline: &Timeline, composition: &str) -> Value {
     })
 }
 
-/// The inclusive byte range a `Range` header asks for in a body of `len` bytes. Ok(None): serve the whole body, which
-/// is what a missing, malformed or multi-range header gets. Err: the range is outside the body.
 fn parse_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> {
     let Some(spec) = header.and_then(|header| header.trim().strip_prefix("bytes=")) else { return Ok(None) };
     if spec.contains(',') {
@@ -1420,8 +1329,6 @@ fn parse_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()>
     }
 }
 
-/// The bundle of 'version' and the cancel of its audio, when that version is the current one and the composition is
-/// registered.
 struct CurrentBuild {
     bundle: Arc<Bundle>,
     props: Option<Value>,
@@ -1441,9 +1348,6 @@ fn current_bundle(shared: &Shared, version: u64, composition: &str) -> Result<Cu
     Ok(CurrentBuild { bundle, props: state.props.clone(), cancel: state.cancel.clone() })
 }
 
-/// The audio file of a composition in a version, made on first use. None when the composition has no audible clip.
-/// The lock is never held across the audio pass: a second request waits on the slot, and a version that is no longer
-/// current answers 410 once its wait or its pass ends.
 fn audio_file(
     shared: &Shared,
     version: u64,
@@ -1474,7 +1378,6 @@ fn audio_file(
     let path = shared.audio_path.join(format!("audio-{version}-{serial}.{}", format.extension()));
     drop(audio);
 
-    // Until the pass ends, the slot is this request's: a panic in the pass must not leave it pending for ever.
     let mut pending = PendingAudio { slots: &shared.audio, ready: &shared.audio_ready, key: key.clone(), done: false };
     let made = render::audio_track(&build.bundle, build.props.as_ref(), Some(composition), false, &build.cancel, &path);
     let mut audio = lock(&shared.audio);
@@ -1497,15 +1400,12 @@ fn audio_file(
     pending.done = true;
     drop(audio);
     if result.is_err() || matches!(result, Ok(None)) {
-        // A file from a failed or superseded pass must not be served later.
         let _ = std::fs::remove_file(&path);
     }
     shared.audio_ready.notify_all();
     result
 }
 
-/// Removes a slot that is still pending when its owner ends without a result, and wakes the waiters. The owner sets
-/// 'done' once it has replaced the slot itself.
 struct PendingAudio<'a> {
     slots: &'a Mutex<BTreeMap<AudioKey, AudioSlot>>,
     ready: &'a Condvar,
@@ -1528,7 +1428,6 @@ impl Drop for PendingAudio<'_> {
     }
 }
 
-/// One frame a request asks for.
 struct FrameRequest {
     version: u64,
     composition: String,
@@ -1569,7 +1468,6 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
     if let Some(bytes) = lock(&shared.cache).get(&key) {
         return Ok(bytes);
     }
-    // A stage whose thread ended (a panic) is replaced once: the second send either reaches a new stage or fails.
     let mut attempt = 0;
     loop {
         let (reply, answer) = mpsc::sync_channel(1);
@@ -1586,8 +1484,6 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
     }
 }
 
-/// Removes the stage with this id, if it is still the one in the map: a request must not remove the replacement
-/// another request started.
 fn remove_stage(shared: &Shared, composition: &str, id: u64) {
     let mut stages = lock(&shared.stages);
     if stages.get(composition).is_some_and(|stage| stage.id == id) {
@@ -1595,8 +1491,6 @@ fn remove_stage(shared: &Shared, composition: &str, id: u64) {
     }
 }
 
-/// The queue and the id of a composition's stage, starting the stage when this is the first frame asked of it in the
-/// version.
 fn stage_for(
     shared: &Shared,
     version: u64,
@@ -1640,7 +1534,6 @@ fn stage_for(
     Ok((requests, id))
 }
 
-/// The key of a cached frame.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct FrameKey {
     version: u64,
@@ -1650,7 +1543,6 @@ struct FrameKey {
     format: Format,
 }
 
-/// Encoded frames, least recently used out first, within a byte budget.
 struct FrameCache<K: Ord + Clone> {
     budget: usize,
     used: usize,
@@ -1664,7 +1556,6 @@ impl<K: Ord + Clone> FrameCache<K> {
         Self { budget, used: 0, clock: 0, entries: BTreeMap::new(), by_age: BTreeMap::new() }
     }
 
-    /// The bytes under `key`; a hit becomes the most recently used.
     fn get(&mut self, key: &K) -> Option<Arc<Vec<u8>>> {
         let (bytes, age) = self.entries.get_mut(key)?;
         let old = *age;
@@ -1676,8 +1567,6 @@ impl<K: Ord + Clone> FrameCache<K> {
         Some(bytes)
     }
 
-    /// Stores `bytes` under `key`, evicting the oldest entries that do not fit. Returns the stored bytes; a value
-    /// larger than the budget is returned but not kept.
     fn insert(&mut self, key: K, bytes: Vec<u8>) -> Arc<Vec<u8>> {
         let bytes = Arc::new(bytes);
         if let Some((old, age)) = self.entries.remove(&key) {
@@ -1802,7 +1691,6 @@ fn stepped_bytes(stepped: &Stepped) -> usize {
     total
 }
 
-/// A frame request waiting for its stage. The stage answers on 'reply'.
 struct Request {
     frame: u32,
     scale: f32,
@@ -1825,11 +1713,8 @@ struct StageJob {
     decoders: DecoderGroup,
 }
 
-/// How long an idle stage waits for a request before it checks for a stop.
 const IDLE_WAIT: Duration = Duration::from_millis(50);
 
-/// The stage thread: answers the newest request, prefetches while idle, and ends when the server stops or the
-/// stage is retired.
 fn run_stage(job: StageJob) {
     let mut worker = Worker::new(job);
     let requests = worker.requests.take().expect("stage requests");
@@ -1837,8 +1722,6 @@ fn run_stage(job: StageJob) {
     while !worker.halted() {
         queue.extend(requests.try_iter());
         if let Some(request) = queue.pop() {
-            // The others would each restart the engine or wait behind this frame, so they are superseded: the
-            // page asks again if it still wants them.
             for older in queue.drain(..) {
                 let _ = older.reply.send(Err(Failure::new(503, ERR_SUPERSEDED, "a newer frame was asked for")));
             }
@@ -1862,7 +1745,6 @@ fn run_stage(job: StageJob) {
     }
 }
 
-/// The frame the stage was last asked for, and how it was encoded.
 #[derive(Clone, Copy)]
 struct Wanted {
     frame: u32,
@@ -1870,15 +1752,12 @@ struct Wanted {
     format: Format,
 }
 
-/// One engine: a stepper on one scale, and the frame it has stepped to.
 struct Engine {
     scale_bits: u32,
     stepper: Stepper,
     painter: FramePainter,
-    /// The next frame the engine steps.
     next: u32,
     decoder_id: u64,
-    /// The decoders of the engine's video pictures: killed when the engine goes, so a blocked read ends.
     decoders: DecoderKill,
     decoder_group: DecoderGroup,
 }
@@ -1891,8 +1770,6 @@ impl Drop for Engine {
 }
 
 impl Engine {
-    /// Starts an engine for the worker's composition at 'scale'. The stage's decoder killer and GPU are shared by all
-    /// of its engines.
     fn start(worker: &Worker, scale: f32) -> Result<Self, Error> {
         let stop = worker.stop.clone();
         let retired = worker.retired.clone();
@@ -1932,7 +1809,6 @@ impl Engine {
         })
     }
 
-    /// Steps one frame without building its lists.
     fn skip(&mut self) -> Result<(), Error> {
         self.stepper.step(self.next, false)?;
         self.next += 1;
@@ -1948,7 +1824,6 @@ impl Engine {
         Ok(CachedStep { stepped: Arc::new(stepped), fonts: self.stepper.fonts() })
     }
 
-    /// Steps and paints the next frame, encoded as `format`.
     fn paint_and_capture(&mut self, format: Format) -> Result<(CachedStep, Vec<u8>), Error> {
         let cached = self.step_and_capture()?;
         let frame = self.painter.paint(&cached.stepped)?;
@@ -1971,7 +1846,6 @@ struct WorkerStats {
     engine_starts: u64,
 }
 
-/// A stage's state: its composition on one bundle, its engines, checkpoints and the prefetch cursor.
 struct Worker {
     bundle: Arc<Bundle>,
     composition: String,
@@ -1984,7 +1858,6 @@ struct Worker {
     requests: Option<Receiver<Request>>,
     gpu: Arc<nsh_render::Gpu>,
     renderer: Renderer,
-    /// The decoded images and SVGs, shared by every engine this stage starts.
     images: nsh_render::ImageStore,
     decoders: DecoderGroup,
     assets: Option<AssetResolver>,
@@ -1993,7 +1866,6 @@ struct Worker {
     stepped_cache: SteppedCache,
     cached_painter: Option<(Arc<FontRegistry>, FramePainter)>,
     last: Option<Wanted>,
-    /// The next frame the idle prefetch renders.
     prefetch_next: u32,
     #[cfg(test)]
     stats: WorkerStats,
@@ -2049,7 +1921,6 @@ impl Worker {
         FrameKey { version: self.version, composition: self.composition.clone(), frame, scale: scale.to_bits(), format }
     }
 
-    /// The frame a request asks for: from the cache, or rendered now. It becomes the prefetch's base.
     fn answer(
         &mut self,
         request: &Request,
@@ -2149,9 +2020,6 @@ impl Worker {
         encode(&frame, format)
     }
 
-    /// Steps the engine to 'frame' and paints it, checking cached display lists and nearest checkpoint engines first.
-    /// A newer request that arrives during the steps ends this one with SUPERSEDED: the engine only moved forward,
-    /// so it stays valid for the next request.
     fn render(
         &mut self,
         frame: u32,
@@ -2195,8 +2063,6 @@ impl Worker {
         self.last.is_some_and(|last| self.prefetch_next <= last.frame + PREFETCH && self.prefetch_next < self.duration)
     }
 
-    /// Renders the next prefetch frame into the cache, if the engine can reach it without a restart. It gives up as soon
-    /// as a request arrives, leaving the engine where it stands.
     fn prefetch_one(&mut self, requests: &Receiver<Request>, queue: &mut Vec<Request>) {
         let Some(last) = self.last else { return };
         let frame = self.prefetch_next;
@@ -2230,7 +2096,6 @@ impl Worker {
                 return;
             }
             if engine.skip().is_err() {
-                // The engine's state is unknown now: it is dropped, and no prefetch runs until the next request.
                 self.last = None;
                 return;
             }
@@ -2359,13 +2224,11 @@ fn next_checkpoint_target(engines: &[Engine], last_frame: u32, duration: u32) ->
     (target > left && target < right).then_some(target)
 }
 
-/// A failed request: its HTTP status, a stable code and the message the page shows.
 #[derive(Debug)]
 struct Failure {
     status: u16,
     code: &'static str,
     message: String,
-    /// The Content-Range of a 416.
     content_range: Option<String>,
     frame: Option<Box<Value>>,
 }
@@ -2395,7 +2258,6 @@ fn send_failure(stream: &mut impl Write, keep: bool, failure: &Failure) -> io::R
     send(stream, keep, failure.status, &headers, body.as_bytes())
 }
 
-/// Writes one response with its headers and body.
 fn send(stream: &mut impl Write, keep: bool, status: u16, headers: &[(&str, &str)], body: &[u8]) -> io::Result<()> {
     let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
     for (name, value) in headers {
