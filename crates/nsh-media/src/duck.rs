@@ -24,6 +24,8 @@ impl Default for Duck {
     }
 }
 
+pub(crate) const MIN_RAMP_S: f64 = 1e-6;
+
 pub(crate) struct Ducker {
     spans: Vec<(f64, f64)>,
     depth: f64,
@@ -80,7 +82,7 @@ impl Ducker {
     fn span_expression(&self, (start, end): (f64, f64)) -> String {
         let Duck { attack_s, hold_s, release_s, .. } = self.duck;
         let (depth, dip, held) = (self.depth, 1.0 - self.depth, end + hold_s);
-        let release = if release_s > 0.0 {
+        let release = if release_s >= MIN_RAMP_S {
             format!(
                 "if(lt(t,{:.6}),{depth:.6}+{dip:.6}*(0.5-0.5*cos(PI*(t-{held:.6})/{release_s:.6})),1)",
                 held + release_s
@@ -89,7 +91,7 @@ impl Ducker {
             "1".to_owned()
         };
         let hold = format!("if(lt(t,{held:.6}),{depth:.6},{release})");
-        if attack_s > 0.0 {
+        if attack_s >= MIN_RAMP_S {
             let from = start - attack_s;
             format!(
                 "if(lt(t,{from:.6}),1,if(lt(t,{start:.6}),1-{dip:.6}*(0.5-0.5*cos(PI*(t-{from:.6})/{attack_s:.6})),{hold}))"
@@ -217,6 +219,13 @@ mod tests {
         assert_eq!((at[1].file_seconds, at[1].gain), (14.0, 0.5));
         assert!((at[1].duck_gain - 10f64.powf(-12.0 / 20.0)).abs() < 1e-9);
         assert!(active_clips(&clips, &[None, Some(60.0)], 20.0, 3.5).iter().all(|clip| clip.index == 1));
+    }
+
+    #[test]
+    fn a_ramp_shorter_than_a_microsecond_is_a_step_in_the_expression() {
+        let duck = Duck { attack_s: 4e-7, release_s: 4e-7, ..Duck::default() };
+        let expression = Ducker::new(&[(1.0, 2.0)], duck).expression();
+        assert!(!expression.contains("/0.000000"), "{expression}");
     }
 
     #[test]

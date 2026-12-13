@@ -19,7 +19,7 @@ use tempfile::TempPath;
 
 use crate::{
     Backend, Duck, Fps, Frame, FrameLayout, FrameSize, LoopCurve, MediaError,
-    duck::{ducker_for, voice_spans},
+    duck::{MIN_RAMP_S, ducker_for, voice_spans},
     probe::{StreamShape, audio_stream},
     util::{env_binary, stderr_tail},
 };
@@ -700,62 +700,7 @@ impl EncoderConfig {
                 self.size
             )));
         }
-        for (index, audio) in self.audio.iter().enumerate() {
-            let reject = |field: &str, value: f64| {
-                Err(MediaError::invalid_config(format!(
-                    "audio input {index}: {field} must be finite and non-negative, got {value}"
-                )))
-            };
-            if !audio.start_s.is_finite() || audio.start_s < 0.0 {
-                return reject("start_s", audio.start_s);
-            }
-            if !audio.trim_start_s.is_finite() || audio.trim_start_s < 0.0 {
-                return reject("trim_start_s", audio.trim_start_s);
-            }
-            if !audio.volume.is_finite() || audio.volume < 0.0 {
-                return reject("volume", audio.volume);
-            }
-            if audio.envelope.len() > MAX_ENVELOPE_POINTS {
-                return Err(MediaError::invalid_config(format!(
-                    "audio input {index}: the envelope has {} points: at most {MAX_ENVELOPE_POINTS} are allowed",
-                    audio.envelope.len()
-                )));
-            }
-            if audio.envelope.first().is_some_and(|&(time, _)| time != 0.0) {
-                return Err(MediaError::invalid_config(format!(
-                    "audio input {index}: the envelope must start at time 0, got {}",
-                    audio.envelope[0].0
-                )));
-            }
-            let mut previous: Option<f64> = None;
-            for &(time, gain) in &audio.envelope {
-                if !time.is_finite() || time < 0.0 || previous.is_some_and(|last| time <= last) {
-                    return Err(MediaError::invalid_config(format!(
-                        "audio input {index}: envelope times must be finite, non-negative and increasing, got {time}"
-                    )));
-                }
-                if !gain.is_finite() || gain < 0.0 {
-                    return reject("envelope gain", gain);
-                }
-                previous = Some(time);
-            }
-            if !audio.loop_offset_s.is_finite() || audio.loop_offset_s < 0.0 {
-                return reject("loop_offset_s", audio.loop_offset_s);
-            }
-            if let Some(length) = audio.loop_length_s
-                && (!length.is_finite() || length < 0.0)
-            {
-                return reject("loop_length_s", length);
-            }
-            if let Some(end) = audio.trim_end_s
-                && (!end.is_finite() || end <= audio.trim_start_s)
-            {
-                return Err(MediaError::invalid_config(format!(
-                    "audio input {index}: trim_end_s must be greater than trim_start_s, got {end}"
-                )));
-            }
-            validate_audio_processing(index, audio)?;
-        }
+        validate_audio_inputs(&self.audio)?;
         if let Some(target) = self.loudness
             && !(-70.0..=-5.0).contains(&target)
         {
@@ -1544,8 +1489,9 @@ fn declick_filters(input: &AudioInput, duration_s: f64) -> String {
         input.trim_end_s.map(|end| (end - input.trim_start_s) / input.playback_rate)
     };
     let end = own_end.unwrap_or(f64::INFINITY).min(duration_s - input.start_s);
-    if end.is_finite() && end > DECLICK_S {
-        filters.push_str(&format!(",afade=t=out:st={}:d={}", seconds(end - DECLICK_S), seconds(DECLICK_S)));
+    if end.is_finite() && end >= MIN_RAMP_S {
+        let fade = end.min(DECLICK_S);
+        filters.push_str(&format!(",afade=t=out:st={}:d={}", seconds(end - fade), seconds(fade)));
     }
     filters
 }
@@ -1601,6 +1547,9 @@ fn speed_filters(input: &AudioInput) -> String {
 
 fn tempo_factors(mut factor: f64) -> Vec<f64> {
     let mut factors = Vec::new();
+    if !(factor.is_finite() && factor > 0.0) {
+        return factors;
+    }
     while factor < 0.5 {
         factors.push(0.5);
         factor /= 0.5;
@@ -1644,6 +1593,66 @@ fn stream_shapes(audio: &[AudioInput]) -> Vec<StreamShape> {
 
 pub const MIN_PLAYBACK_RATE: f64 = 0.01;
 pub const MAX_PLAYBACK_RATE: f64 = 100.0;
+
+fn validate_audio_inputs(audio: &[AudioInput]) -> Result<(), MediaError> {
+    for (index, audio) in audio.iter().enumerate() {
+        let reject = |field: &str, value: f64| {
+            Err(MediaError::invalid_config(format!(
+                "audio input {index}: {field} must be finite and non-negative, got {value}"
+            )))
+        };
+        if !audio.start_s.is_finite() || audio.start_s < 0.0 {
+            return reject("start_s", audio.start_s);
+        }
+        if !audio.trim_start_s.is_finite() || audio.trim_start_s < 0.0 {
+            return reject("trim_start_s", audio.trim_start_s);
+        }
+        if !audio.volume.is_finite() || audio.volume < 0.0 {
+            return reject("volume", audio.volume);
+        }
+        if audio.envelope.len() > MAX_ENVELOPE_POINTS {
+            return Err(MediaError::invalid_config(format!(
+                "audio input {index}: the envelope has {} points: at most {MAX_ENVELOPE_POINTS} are allowed",
+                audio.envelope.len()
+            )));
+        }
+        if audio.envelope.first().is_some_and(|&(time, _)| time != 0.0) {
+            return Err(MediaError::invalid_config(format!(
+                "audio input {index}: the envelope must start at time 0, got {}",
+                audio.envelope[0].0
+            )));
+        }
+        let mut previous: Option<f64> = None;
+        for &(time, gain) in &audio.envelope {
+            if !time.is_finite() || time < 0.0 || previous.is_some_and(|last| time <= last) {
+                return Err(MediaError::invalid_config(format!(
+                    "audio input {index}: envelope times must be finite, non-negative and increasing, got {time}"
+                )));
+            }
+            if !gain.is_finite() || gain < 0.0 {
+                return reject("envelope gain", gain);
+            }
+            previous = Some(time);
+        }
+        if !audio.loop_offset_s.is_finite() || audio.loop_offset_s < 0.0 {
+            return reject("loop_offset_s", audio.loop_offset_s);
+        }
+        if let Some(length) = audio.loop_length_s
+            && (!length.is_finite() || length < 0.0)
+        {
+            return reject("loop_length_s", length);
+        }
+        if let Some(end) = audio.trim_end_s
+            && (!end.is_finite() || end <= audio.trim_start_s)
+        {
+            return Err(MediaError::invalid_config(format!(
+                "audio input {index}: trim_end_s must be greater than trim_start_s, got {end}"
+            )));
+        }
+        validate_audio_processing(index, audio)?;
+    }
+    Ok(())
+}
 
 fn validate_audio_processing(index: usize, audio: &AudioInput) -> Result<(), MediaError> {
     let reject = |message: String| -> Result<(), MediaError> {
@@ -1838,6 +1847,9 @@ fn gain_expression(points: &[(f64, f64)], volume: f64) -> String {
         .map(|pair| {
             let ((start, from), (end, to)) = (pair[0], pair[1]);
             let (from, to) = (from * volume, to * volume);
+            if end - start < MIN_RAMP_S {
+                return format!("gte(t,{})*lt(t,{})*{from:.6}", seconds(start), seconds(end));
+            }
             format!(
                 "gte(t,{})*lt(t,{})*({from:.6}+({:.6})*(t-{})/({}))",
                 seconds(start),
@@ -1863,6 +1875,7 @@ pub fn encode_audio(
     cancelled: impl Fn() -> bool,
 ) -> Result<(), MediaError> {
     let output = output.as_ref();
+    validate_audio_inputs(audio)?;
     let container = Container::from_path(output)?;
     if !container.is_audio_only() {
         return Err(MediaError::invalid_config(format!(
@@ -2212,6 +2225,37 @@ mod tests {
         assert!(has_pair(&args, "-c:a", "aac"));
         assert!(has_pair(&args, "-t", "2.000000"));
         assert_eq!(args.last().map(String::as_str), Some("out.m4a"));
+    }
+
+    #[test]
+    fn a_clip_shorter_than_the_declick_fades_out_over_its_whole_length() {
+        let mut clip = AudioInput::new("tone.wav");
+        clip.trim_start_s = 1.0;
+        clip.trim_end_s = Some(1.003);
+        assert_eq!(declick_filters(&clip, 10.0), ",afade=t=in:d=0.005000,afade=t=out:st=0.000000:d=0.003000");
+    }
+
+    #[test]
+    fn ramps_shorter_than_a_microsecond_divide_by_nothing() {
+        let expression = gain_expression(&[(0.0, 0.0), (4e-7, 1.0), (1.0, 1.0)], 1.0);
+        assert!(!expression.contains("/(0.000000)"), "{expression}");
+    }
+
+    #[test]
+    fn tempo_factors_of_a_rate_that_is_not_positive_and_finite_are_none() {
+        for rate in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            assert!(tempo_factors(rate).is_empty(), "{rate}");
+        }
+    }
+
+    #[test]
+    fn encode_audio_refuses_a_clip_it_cannot_mix() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut clip = AudioInput::new(dir.path().join("tone.wav"));
+        clip.playback_rate = 0.0;
+        let error = encode_audio(dir.path().join("out.wav"), &[clip], 1.0, None, None, || false)
+            .expect_err("a rate of 0 is refused");
+        assert!(error.to_string().contains("playback_rate"), "{error}");
     }
 
     #[test]
