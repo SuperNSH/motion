@@ -180,6 +180,27 @@ fn an_unknown_tone_mapping_fails_naming_scene3d() {
 }
 
 #[test]
+fn an_animated_scene3d_keeps_its_last_picture_while_the_next_one_settles() {
+    use nsh_core::{ApproxTextEngine, MountItem, Points, Size};
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/turntable.tsx");
+    let bundle = nsh_motion::compile(&entry).expect("compiles");
+    let mut driver = nsh_motion::Driver::start(&bundle, Size::new(Points(320.0), Points(240.0)), 1.0, ApproxTextEngine)
+        .expect("starts");
+    driver.select(None).expect("selects");
+    let mut sources = Vec::new();
+    for frame in 0..4 {
+        for item in driver.step(frame).expect("steps").batches.iter().flat_map(|batch| batch.items.iter()) {
+            if let MountItem::Image { source, .. } = item {
+                sources.push(source.as_ref().map(|source| source.uri.to_string()).unwrap_or_default());
+            }
+        }
+    }
+    let first = sources.iter().position(|uri| uri.contains(".nsh-motion-3d")).expect("a 3D picture");
+    assert!(sources.len() > first + 1, "each frame sends a new picture: {sources:?}");
+    assert!(sources[first..].iter().all(|uri| uri.contains(".nsh-motion-3d")), "no frame clears the picture: {sources:?}");
+}
+
+#[test]
 fn a_scene_with_fog_bloom_and_a_shadow_catcher_renders_the_same_frames_at_any_worker_count() {
     let hashes = |workers: usize| {
         let dir = tempfile::tempdir().expect("a temp dir");

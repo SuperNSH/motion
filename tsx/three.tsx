@@ -405,7 +405,7 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
   const source = signal("");
   effect(() => {
     const hash = answer(description());
-    source.set(hash === undefined ? "" : `asset:/.nsh-motion-3d/${hash}/${width}x${height}`);
+    if (hash !== undefined) source.set(`asset:/.nsh-motion-3d/${hash}/${width}x${height}`);
   });
   return (
     <Scene3DContext.Provider value={root}>

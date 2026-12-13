@@ -6,7 +6,7 @@ Scene3D renders one picture per frame with the nsh-motion-3d crate: on the CPU r
 
 | Export | Signature | Purpose |
 |---|---|---|
-| `Scene3D` | `({ width, height, camera, background?, environment?, shadows?, antialias?, toneMapping?, exposure?, fog?, bloom?, children })` | One picture of its children, `width` by `height` points, drawn at the output's pixel scale. `camera` is a `Camera3D` or an accessor. |
+| `Scene3D` | `({ width, height, camera, background?, environment?, shadows?, antialias?, toneMapping?, exposure?, fog?, bloom?, children })` | One picture of its children, `width` by `height` points, drawn at the output's pixel scale. `camera` is a `Camera3D` or an accessor. While the next frame's picture is being made, the last one stays. |
 | `Mesh` | `({ geometry \| src, args?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | A primitive geometry, or a glTF model from `src`. Rotation is in degrees. |
 | `Group3D` | `({ position?, rotation?, scale?, children })` | Places its children under one transform. |
 | `Light` | `({ type, color?, intensity?, position?, target?, angle? })` | `directional`, `point`, `spot` (cone `angle` in degrees) or `ambient`. |
