@@ -156,3 +156,44 @@ fn text3d_names_a_character_the_font_lacks() {
     let message = error.to_string();
     assert!(message.contains("Text3D") && message.contains("no glyph"), "{message}");
 }
+
+#[test]
+fn scene3d_takes_tone_mapping_fog_bloom_and_a_shadow_catcher() {
+    let (width, pixels) = still_of("look.tsx", None, 0).expect("renders");
+    let brand = pixel_at(width, &pixels, 160, 120);
+    assert!(
+        brand.iter().zip([255u8, 102, 51, 255]).all(|(a, e)| (i32::from(*a) - i32::from(e)).abs() <= 6),
+        "linear tone mapping draws the emissive #ff6633 as it is, plus a little specular from the sun: {brand:?}"
+    );
+    let shadow = pixel_at(width, &pixels, 95, 120);
+    assert!(shadow[0] < 70, "the shadow catcher darkens the white page under the sphere's shadow: {shadow:?}");
+    assert_eq!(pixel_at(width, &pixels, 300, 120), [255, 255, 255, 255], "the lit catcher is clear");
+    let (_, unshadowed) = still_of("look.tsx", Some(json!({ "shadows": false })), 0).expect("renders");
+    assert_eq!(pixel_at(width, &unshadowed, 95, 120), [255, 255, 255, 255], "without shadows the catcher draws nothing");
+}
+
+#[test]
+fn an_unknown_tone_mapping_fails_naming_scene3d() {
+    let error = still_of("look.tsx", Some(json!({ "toneMapping": "filmic" })), 0).expect_err("filmic is not a tone mapping");
+    let message = error.to_string();
+    assert!(message.contains("Scene3D") && message.contains("toneMapping") && message.contains("filmic"), "{message}");
+}
+
+#[test]
+fn a_scene_with_fog_bloom_and_a_shadow_catcher_renders_the_same_frames_at_any_worker_count() {
+    let hashes = |workers: usize| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let hashes = dir.path().join("hashes.txt");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/look.tsx");
+        let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+        job.composition = Some("look-spin".to_owned());
+        job.concurrency = Some(workers);
+        job.frame_hashes = Some(hashes.clone());
+        job.hardware = nsh_media::Hardware::Software;
+        nsh_motion::render(&job, |_| {}).expect("renders");
+        std::fs::read_to_string(&hashes).expect("the hash file")
+    };
+    let one = hashes(1);
+    assert_eq!(one.lines().count(), 8);
+    assert_eq!(one, hashes(4));
+}
