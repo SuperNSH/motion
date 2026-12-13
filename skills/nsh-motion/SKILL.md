@@ -273,9 +273,9 @@ mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationI
 ## API
 
 Import these from `"nsh-motion"`. This table is the core. More features have their own pages: run
-`nsh-motion skill <page>` with `animation`, `timeline`, `timing`, `video`, `data`, `transitions`, `morph`, `captions`, `text`, `tex`, `shapes`, `effects`, `lottie`, `three`, `geo`, `fonts`, `audio`, `voice`, `charts`, `code`, `blocks`, `templates`, `output`, `studio`, `review`.
+`nsh-motion skill <page>` with `animation`, `timeline`, `timing`, `video`, `data`, `transitions`, `morph`, `captions`, `text`, `tex`, `shapes`, `effects`, `lottie`, `three`, `geo`, `fonts`, `audio`, `voice`, `charts`, `code`, `blocks`, `templates`, `output`, `studio`, `review`, `styles`.
 
-Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`, `TransitionType`, `TransitionTiming`, `LinearTiming`, `SpringTiming`, `CaptionWord`, `CaptionCue`, `CaptionPage`, `CaptionsProps`, `CaptionMode`, `CaptionPreset`, `CaptionPlacement`, `CaptionWordState`, `ChunkCaptionsOptions`, `AnimatedImageProps`, `VideoSource`, `MediaInfo`, `SoundProps`.
+Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `SequenceProps`, `LoopProps`, `FreezeProps`, `SeriesItem`, `AbsoluteFillProps`, `AudioProps`, `VideoProps`, `ImgProps`, `VideoConfig`, `FrameInfo`, `AnimatedNode`, `InterpolateOptions`, `Extrapolate`, `SpringConfig`, `SpringOptions`, `MeasureSpringOptions`, `Transition`, `TransitionItem`, `TransitionDirection`, `TransitionStyle`, `TransitionType`, `TransitionTiming`, `LinearTiming`, `SpringTiming`, `CaptionWord`, `CaptionCue`, `CaptionPage`, `CaptionsProps`, `CaptionMode`, `CaptionPreset`, `CaptionPlacement`, `CaptionWordState`, `ChunkCaptionsOptions`, `AnimatedImageProps`, `VideoSource`, `MediaInfo`, `SoundProps`, `StyleId`, `StylePreset`, `MotionTheme`, `StylePalette`, `StyleStatus`, `StyleTypography`, `StyleScale`, `StyleSurface`, `StyleMotion`, `StyleCut`, `CubicBezier`, `StyleBackground`, `StyleBackgroundKind`, `StyleCaption`, `StyleRegister`, `CaptionTheme`, `CustomChartPalette`, `ThemeProviderProps`.
 
 | Export | Signature | Notes |
 |---|---|---|
@@ -322,7 +322,7 @@ Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `Seq
 | Maps and diagrams | `<WorldMap>`, `<Globe>`, `<MapRoute>`, `<MapPin>`, `<MapZoom>`, `<FlowChart>`, `<OrgChart>`, `<MindMap>`, `<Sankey>`, `<NetworkGraph>`, `<Gantt>`, `<VennDiagram>`, `<Pyramid>`, `<CycleDiagram>`, `<Isometric>` | See `reference/geo.md`. |
 | Voice-over | `<Narration>`, `<NarrationScene>`, `useScene`, `narrationWords` | Scenes timed by a voice track from `nsh-motion voice`. See `reference/voice.md`. |
 | Fonts | `loadFont`, `useFont`, `loadFontFile` | Fonts by name, from `fonts/`, the machine or Google Fonts. See `reference/fonts.md`. |
-| `Captions` | `<Captions words mode? preset? placement? safeArea? maxLines? maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? spokenStyle? upcomingStyle? renderWord? />` | Shows caption pages. `mode`: `page` (default), `word`, `highlight`, `karaoke`, `reveal`, `pop`, `pill`; `preset`: `bold` (default), `clean`, `news`, `neon`, `tiktok`. Counts time from its `Sequence`. See `reference/captions.md`. |
+| `Captions` | `<Captions words mode? preset? stylePreset? placement? safeArea? maxLines? maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? spokenStyle? upcomingStyle? renderWord? />` | Shows caption pages. `mode`: `page` (default), `word`, `highlight`, `karaoke`, `reveal`, `pop`, `pill`; `preset`: `bold` (default), `clean`, `news`, `neon`, `tiktok`. Counts time from its `Sequence`. See `reference/captions.md`. |
 | `captionPages` | `(words: CaptionWord[], options?: { maxWords?, maxGapMs?, maxEm? }) => CaptionPage[]` | Groups words into pages: 4 words and a 600 ms gap by default. |
 | `parseSrt` | `(text: string) => CaptionWord[]` | Reads SRT cues into words `{ text, startMs, endMs }`. |
 | `parseVtt` | `(text: string) => CaptionWord[]` | Reads WebVTT; the first line must be `WEBVTT`. Inline times are exact. |
@@ -332,6 +332,17 @@ Types: `CompositionProps`, `MetadataInput`, `MetadataResult`, `StillProps`, `Seq
 | `captionsFromWhisper` | `(json: unknown) => CaptionWord[]` | Reads Whisper JSON word or segment times, in seconds. |
 | `captionsFromOpenAi` | `(json: unknown) => CaptionWord[]` | Reads an OpenAI transcription `verbose_json` with `words`, or its segments. |
 | `captionsFromElevenLabs` | `(json: unknown) => CaptionWord[]` | Reads ElevenLabs speech-to-text words; spacing and audio events are dropped. |
+| `ThemeProvider` | `<ThemeProvider theme={id \| preset}>` | Gives every block, chart, map, diagram and caption below it one art style. Explicit `theme` props still win. See `reference/styles.md`. |
+| `useTheme` | `() => StylePreset` | The nearest provider's style; `editorial-folio` without one. Read it in the component body. |
+| `stylePresets` | `Record<StyleId, StylePreset>` | The ten art styles: palette, type, surfaces, motion, background and captions. |
+| `STYLE_IDS` | `readonly StyleId[]` | The style ids, in `stylePresets` order. |
+| `DEFAULT_STYLE_ID` | `"editorial-folio"` | What `useTheme` and `styleSchema` fall back to. |
+| `resolveStyle` | `(idOrPreset) => StylePreset` | Looks up an id, or checks a custom preset's colors. Throws on an unknown id. |
+| `styleSchema` | `(options?: { default?, description? }) => SchemaType<StyleId>` | A `schema` field so Studio and `--props` pick the style. |
+| `toBlockTheme` | `(style) => BlockTheme` | A style as a block `theme`. |
+| `toChartTheme` | `(style) => CustomChartPalette` | A style as a chart `theme`. |
+| `toGeoTheme` | `(style) => GeoTheme` | A style as a map or diagram `theme`. |
+| `toCaptionTheme` | `(style) => CaptionTheme` | A style's caption look, sized at its `h2`. |
 
 ## If you know Remotion
 

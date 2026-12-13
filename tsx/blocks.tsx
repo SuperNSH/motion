@@ -2,6 +2,7 @@ import { Canvas, Image, Path2D, Text, View, type CanvasRenderingContext2D, type 
 
 import { ConfigContext, FrameContext, rootFrame, type VideoConfig } from "./host";
 import { Easing, spring, type SpringConfig } from "./math";
+import { ambientStyle, toBlockTheme } from "./styles";
 
 export type BlockTheme = {
   accent: string;
@@ -117,11 +118,13 @@ function tint(color: string, opacity: number): string {
 }
 
 function resolveTheme(component: string, theme: Partial<BlockTheme> | undefined): BlockTheme {
+  const ambient = ambientStyle();
+  const base = ambient === null ? DEFAULT_BLOCK_THEME : toBlockTheme(ambient);
   const merged: BlockTheme = {
-    accent: theme?.accent ?? DEFAULT_BLOCK_THEME.accent,
-    foreground: theme?.foreground ?? DEFAULT_BLOCK_THEME.foreground,
-    background: theme?.background ?? DEFAULT_BLOCK_THEME.background,
-    fontFamily: theme?.fontFamily ?? DEFAULT_BLOCK_THEME.fontFamily,
+    accent: theme?.accent ?? base.accent,
+    foreground: theme?.foreground ?? base.foreground,
+    background: theme?.background ?? base.background,
+    fontFamily: theme?.fontFamily ?? base.fontFamily,
   };
   rgbaOf(component, "theme.accent", merged.accent);
   rgbaOf(component, "theme.foreground", merged.foreground);

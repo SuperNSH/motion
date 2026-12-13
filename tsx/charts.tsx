@@ -1,8 +1,9 @@
 import { Canvas } from "nsh";
 import type { CanvasRenderingContext2D } from "nsh";
 import { FrameContext } from "./host";
+import { ambientStyle, isStylePreset, toChartTheme, type CustomChartPalette, type StylePreset } from "./styles";
 
-export type ChartTheme = "light" | "dark";
+export type ChartTheme = "light" | "dark" | StylePreset | CustomChartPalette;
 export type ChartProgress = number | (() => number);
 export type NumberFormat = {
   decimals?: number;
@@ -36,6 +37,8 @@ type ValueScale = { domain: Range | undefined; values: number[]; includeZero: bo
 type LegendEntry = { name: string; color: string };
 type Chrome = { title: string; subtitle: string; caption: string; legend: LegendEntry[] };
 type Ink = {
+  light: boolean;
+  font: string;
   primary: string;
   secondary: string;
   grid: string;
@@ -92,8 +95,10 @@ const RAMP = [
   "#0f4a96",
   "#0e3d7e",
 ];
-const INKS: Record<ChartTheme, Ink> = {
+const INKS: Record<"light" | "dark", Ink> = {
   light: {
+    light: true,
+    font: FONT,
     primary: "#191919",
     secondary: "#666666",
     grid: "#e7e7e7",
@@ -105,6 +110,8 @@ const INKS: Record<ChartTheme, Ink> = {
     positive: "#ec4647",
   },
   dark: {
+    light: false,
+    font: FONT,
     primary: "#efefef",
     secondary: "#9c9c9c",
     grid: "#303030",
@@ -160,12 +167,48 @@ function sizeOf(name: string, prop: string, value: number | undefined, fallback:
   return size;
 }
 
+let painting: { ambient: StylePreset | null } | null = null;
+let chartFont = FONT;
+const customInks = new WeakMap<object, Ink>();
+
 function inkOf(name: string, theme: ChartTheme | undefined): Ink {
-  const value = theme ?? "dark";
-  if (value !== "light" && value !== "dark") {
-    fail(name, 'theme must be "light" or "dark", not ' + JSON.stringify(value));
+  const value = theme ?? (painting === null ? ambientStyle() : painting.ambient) ?? "dark";
+  const ink = value === "light" || value === "dark" ? INKS[value] : customInk(name, value);
+  chartFont = ink.font;
+  return ink;
+}
+
+function customInk(name: string, value: unknown): Ink {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    fail(name, 'theme must be "light", "dark", a style preset or a chart palette, not ' + JSON.stringify(value));
   }
-  return INKS[value];
+  const known = customInks.get(value);
+  if (known !== undefined) return known;
+  const palette: CustomChartPalette = isStylePreset(value) ? toChartTheme(value) : (value as CustomChartPalette);
+  const mode = palette.mode ?? "dark";
+  if (mode !== "light" && mode !== "dark") fail(name, 'theme.mode must be "light" or "dark", not ' + JSON.stringify(mode));
+  const base = INKS[mode];
+  const color = (field: keyof Omit<Ink, "light" | "font" | "categorical">) =>
+    palette[field] === undefined ? base[field] : hexOf(name, "theme." + field, palette[field] as string);
+  const categorical = palette.categorical ?? base.categorical;
+  if (!Array.isArray(categorical) || categorical.length === 0) fail(name, "theme.categorical must list at least one #rrggbb color");
+  const font = palette.fontFamily ?? base.font;
+  if (typeof font !== "string" || font.trim() === "") fail(name, "theme.fontFamily must be a font family name");
+  const ink: Ink = {
+    light: mode === "light",
+    font,
+    primary: color("primary"),
+    secondary: color("secondary"),
+    grid: color("grid"),
+    axis: color("axis"),
+    surface: color("surface"),
+    neutral: color("neutral"),
+    categorical: categorical.map((entry, at) => hexOf(name, "theme.categorical[" + at + "]", entry)),
+    negative: color("negative"),
+    positive: color("positive"),
+  };
+  customInks.set(value, ink);
+  return ink;
 }
 
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
@@ -208,7 +251,18 @@ function progressOf(name: string, read: () => ChartProgress | undefined, frames:
 }
 
 function chartCanvas(width: number, height: number, paint: (cx: CanvasRenderingContext2D, box: Box) => void) {
-  return <Canvas style={{ width, height }} draw={(cx: CanvasRenderingContext2D) => paint(cx, { width, height })} />;
+  const ambient = ambientStyle();
+  const draw = (cx: CanvasRenderingContext2D) => {
+    const outer = painting;
+    painting = { ambient };
+    chartFont = FONT;
+    try {
+      paint(cx, { width, height });
+    } finally {
+      painting = outer;
+    }
+  };
+  return <Canvas style={{ width, height }} draw={draw} />;
 }
 
 function hexRgb(hex: string): [number, number, number] {
@@ -245,7 +299,7 @@ function inkOnFill(color: string): string {
 }
 
 function measure(cx: CanvasRenderingContext2D, value: string, size: number, weight = 400): number {
-  cx.font = weight + " " + size + "px " + FONT;
+  cx.font = weight + " " + size + "px " + chartFont;
   return cx.measureText(value).width;
 }
 
@@ -256,7 +310,7 @@ function widestOf(cx: CanvasRenderingContext2D, values: string[], size: number):
 }
 
 function drawText(cx: CanvasRenderingContext2D, value: string, x: number, y: number, style: TextStyle): void {
-  cx.font = (style.weight ?? 400) + " " + style.size + "px " + FONT;
+  cx.font = (style.weight ?? 400) + " " + style.size + "px " + chartFont;
   cx.fillStyle = style.color;
   cx.globalAlpha = style.alpha ?? 1;
   cx.textAlign = style.align ?? "left";
@@ -2233,7 +2287,7 @@ export function Funnel(props: FunnelProps) {
     });
     const peak = Math.max(...stages.map((stage) => stage.value));
     if (!(peak > 0)) fail(name, "every stage is zero; at least one needs a value above zero");
-    const ramp = props.theme === "light" ? [3, 11] : [2, 10];
+    const ramp = ink.light ? [3, 11] : [2, 10];
     const chrome = chromeOf(props, []);
     const header = drawChrome(cx, box, ink, chrome);
     const labelWidth = box.width * 0.24;
@@ -2338,6 +2392,7 @@ export function AnimatedTable(props: AnimatedTableProps) {
     column.align ?? (props.rows.some((row) => typeof row[c] === "number") ? "right" : "left")
   );
   return chartCanvas(width, height, (cx, box) => {
+    chartFont = ink.font;
     const header = drawChrome(cx, box, ink, chrome);
     const left = PAD;
     const right = box.width - PAD;
@@ -2867,6 +2922,7 @@ export function Matrix(props: MatrixProps) {
   const progress = progressOf(name, () => props.progress, () => DEFAULT_FRAMES);
   const count = props.rows.length * columns;
   return chartCanvas(width, height, (cx) => {
+    chartFont = ink.font;
     const amount = progress();
     const left = PAD + 8;
     const right = width - PAD - 8;

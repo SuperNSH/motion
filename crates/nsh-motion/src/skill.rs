@@ -30,9 +30,9 @@ const REFERENCE: &[(&str, &str)] = &[
     ("voice", include_str!("../../../skills/nsh-motion/reference/voice.md")),
     ("templates", include_str!("../../../skills/nsh-motion/reference/templates.md")),
     ("studio", include_str!("../../../skills/nsh-motion/reference/studio.md")),
+    ("styles", include_str!("../../../skills/nsh-motion/reference/styles.md")),
 ];
 
-/// The reference page of `area`, such as `effects`.
 pub(crate) fn reference(area: &str) -> Result<&'static str, Error> {
     REFERENCE.iter().find(|(name, _)| *name == area).map(|(_, page)| *page).ok_or_else(|| {
         let known: Vec<&str> = REFERENCE.iter().map(|(name, _)| *name).collect();

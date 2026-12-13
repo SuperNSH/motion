@@ -2,6 +2,7 @@ import { Canvas, context, Path2D, View } from "nsh";
 import type { CanvasRenderingContext2D, JSX, ViewStyle } from "nsh";
 import { FrameContext } from "./host";
 import { mulberry32 } from "./math";
+import { ambientStyle, isStylePreset, toGeoTheme, type StylePreset } from "./styles";
 import { GEO_COUNTRY_DATA, GEO_DATA_UNIT_DEGREES } from "./geo-data";
 
 export type GeoTheme = {
@@ -17,7 +18,7 @@ export type GeoTheme = {
   glow: string;
   ramp: readonly string[];
 };
-export type GeoThemeInput = "dark" | "light" | Partial<GeoTheme>;
+export type GeoThemeInput = "dark" | "light" | StylePreset | Partial<GeoTheme>;
 export type GeoProgress = number | (() => number);
 export type MapProjection = "equirectangular" | "mercator" | "robinson" | "orthographic";
 export type MapPoint = { x: number; y: number; visible: boolean };
@@ -251,7 +252,9 @@ function listOf(component: string, name: string, values: unknown, minimum: numbe
   return values.map((value, index) => colorOf(component, "theme." + name + "[" + index + "]", value));
 }
 
-function resolveTheme(component: string, input: GeoThemeInput | undefined, colors?: Partial<GeoTheme>): GeoTheme {
+function resolveTheme(component: string, given: GeoThemeInput | undefined, colors?: Partial<GeoTheme>): GeoTheme {
+  const ambient = given === undefined ? ambientStyle() : null;
+  const input = isStylePreset(given) ? toGeoTheme(given) : ambient !== null ? toGeoTheme(ambient) : given;
   let base: GeoTheme;
   if (input === undefined || input === "dark") base = DARK;
   else if (input === "light") base = LIGHT;

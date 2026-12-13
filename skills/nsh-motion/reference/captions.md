@@ -9,7 +9,7 @@ out. Everything is a pure function of the frame.
 
 | Export | Signature | Notes |
 |---|---|---|
-| `Captions` | `<Captions words mode? preset? placement? safeArea? maxLines? maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? spokenStyle? upcomingStyle? renderWord? />` | The captions element. Counts time from its `<Sequence>`. |
+| `Captions` | `<Captions words mode? preset? stylePreset? placement? safeArea? maxLines? maxWords? maxGapMs? offsetMs? style? wordStyle? activeStyle? spokenStyle? upcomingStyle? renderWord? />` | The captions element. Counts time from its `<Sequence>`. |
 | `captionPages` | `(words: CaptionWord[], options?: { maxWords?, maxGapMs?, maxEm? }) => CaptionPage[]` | Groups words into pages: 4 words, a 600 ms gap and no em limit by default. Keeps the words' order. |
 | `parseSrt` | `(text: string) => CaptionWord[]` | Reads SRT cues. Inline text is split by character class; times are shared by character count. |
 | `parseVtt` | `(text: string) => CaptionWord[]` | Reads WebVTT. The first line must be `WEBVTT`; `NOTE`, `STYLE` and `REGION` blocks are skipped; inline word times are exact. |
@@ -54,6 +54,9 @@ centred on its own. No mode reflows a line as its active word changes.
 
 ## Props
 
+- `stylePreset`: a style id or `StylePreset` (see `reference/styles.md`). It sets the font, colours, case, tracking and
+  default `mode`, and puts the words on a card in `cardBg` (in `pill` mode each word is a card). Without it the
+  `<ThemeProvider>` style applies; a `preset` prop wins over both.
 - `placement`: `"bottom"` (default), `"top"` or `"center"`.
 - `safeArea`: `true` (default) keeps 60 points from the sides and 90 from the top or bottom edge, scaled to the shorter
   side at 1080; `false` keeps 24.
