@@ -1,4 +1,4 @@
-import { mount } from "nsh";
+import { mount, type JSX } from "nsh";
 import { AbsoluteFill, Code, CodeMorph, CodeTyping, CodeWindow, Composition, Terminal, useCurrentFrame } from "nsh-motion";
 
 const FIRST = "const total = items.reduce((a, b) => a + b, 0);\nconst ok = true;\nreturn total;";
@@ -9,7 +9,7 @@ type Props = { kind?: "code" | "window" | "morph" | "typing" | "terminal"; late?
 function Scene(props: Props) {
   const frame = useCurrentFrame();
   const late = () => props.late ?? frame() >= 1;
-  const body = () => {
+  const body = (): JSX.Element => {
     switch (props.kind ?? "code") {
       case "window":
         return (
@@ -42,7 +42,8 @@ function Scene(props: Props) {
         );
     }
   };
-  return <AbsoluteFill>{() => body()}</AbsoluteFill>;
+  const listing = body();
+  return <AbsoluteFill>{listing}</AbsoluteFill>;
 }
 
 mount(() => <Composition id="reactive" width={640} height={300} fps={30} durationInFrames={4} component={Scene} />);
