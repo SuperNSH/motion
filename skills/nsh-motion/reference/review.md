@@ -98,12 +98,12 @@ Module `nsh_motion::review`.
 
 | Item | Signature |
 |---|---|
-| `Source` | `Source::new(entry: impl Into<PathBuf>) -> Source`; fields `composition`, `props`, `scale` (default `DEFAULT_SCALE`), `extensions`, `renderer`, `system_fonts`, `delay_timeout` |
+| `Source` | `Source::new(entry: impl Into<PathBuf>) -> Source`; fields `composition`, `props`, `scale` (default `DEFAULT_SCALE`), `extensions`, `renderer`, `system_fonts`, `delay_timeout`, `fps: Option<f64>` (a frame-rate override, as `--fps`) |
 | `check` | `check(source: &Source) -> Result<CheckReport, Error>` |
 | `check_with` | `check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport, Error>` |
 | `CheckOptions` | fields `frames: Option<TimeRange>`, `every: Option<Every>`, `safe_area`, `caption_zone: Option<f32>` (a share of the height), `snapshots: Option<PathBuf>` |
 | `CheckReport` | fields `composition`, `width`, `height`, `frames`, `fps`, `checked: FrameRange`, `step`, `findings`; `errors()`, `warnings()` |
-| `Finding` | fields `code`, `severity`, `frames: Option<FrameRange>`, `node: Option<String>`, `message`, `region: Option<Crop>`, `suggested_color: Option<String>`, `snapshot: Option<PathBuf>` |
+| `Finding` | fields `code`, `severity`, `frames: Option<FrameRange>`, `node: Option<String>`, `message`, `region: Option<Crop>`, `suggested_color: Option<String>`, `snapshot: Option<PathBuf>`, `fix: Option<String>` (one change that clears the finding) |
 | `overlay_ids` | `overlay_ids(source, frame, png, crop, scale) -> Result<Vec<ElementId>, Error>` draws the numbered boxes of `still --ids` |
 | `StripJob` | `StripJob::new(entry, output)`; fields `source`, `output`, `sampling`, `columns`, `frames: Option<TimeRange>`, `crop: Option<Crop>` |
 | `StripOptions` | `StripOptions::new().with_onion(true)`; field `onion: bool` (`#[non_exhaustive]`) |

@@ -803,7 +803,7 @@ fn audio_findings(clips: &[AudioClip], assets: &AssetResolver, duration: f64, fp
             any_looped = true;
             continue;
         }
-        let mut end = clip.start_s + (source_end - clip.trim_start_s).max(0.0) / clip.playback_rate;
+        let mut end = clip.start_s + (source_end - clip.trim_start_s).max(0.0) / playback_rate(clip);
         if let Some(sequence_end) = clip.end_s {
             end = end.min(sequence_end);
         }
@@ -811,7 +811,6 @@ fn audio_findings(clips: &[AudioClip], assets: &AssetResolver, duration: f64, fp
             let bounded = clip.end_s.is_some() || clip.trim_end_s.is_some();
             let (code, severity) =
                 if bounded { (E_AUDIO_PAST_END, Severity::Error) } else { (W_AUDIO_CUT, Severity::Warning) };
-            let trim_end = clip.trim_start_s + (duration - clip.start_s).max(0.0) * clip.playback_rate;
             findings.push(
                 Finding::new(
                     code,
@@ -823,10 +822,7 @@ fn audio_findings(clips: &[AudioClip], assets: &AssetResolver, duration: f64, fp
                     ),
                 )
                 .with_node(clip.src.clone())
-                .with_fix(format!(
-                    "set trimEnd={trim_end:.2} on the clip, or raise durationInFrames to {}",
-                    (end * fps).ceil() as u64
-                )),
+                .with_fix(past_end_fix(clip, duration, end, fps)),
             );
         }
         latest = Some(latest.map_or(end, |value| value.max(end)));
@@ -842,36 +838,59 @@ fn audio_findings(clips: &[AudioClip], assets: &AssetResolver, duration: f64, fp
                 None,
                 format!("the audio ends {:.2}s before the video ends ({duration:.2}s)", duration - end),
             )
-            .with_fix(format!(
-                "add loop to the <Audio>, lengthen the audio, or lower durationInFrames to {}",
-                (end * fps).ceil() as u64
-            )),
+            .with_fix(short_fix(end, fps)),
         );
     }
 }
 
+fn playback_rate(clip: &AudioClip) -> f64 {
+    if clip.playback_rate.is_finite() && clip.playback_rate > 0.0 { clip.playback_rate } else { 1.0 }
+}
+
+fn past_end_fix(clip: &AudioClip, duration: f64, end: f64, fps: f64) -> String {
+    if clip.start_s >= duration {
+        return format!("move the clip to start before {duration:.2}s, or remove it");
+    }
+    let trim_end = clip.trim_start_s + (duration - clip.start_s).max(0.0) * playback_rate(clip);
+    format!("set trimEnd={trim_end:.2} on the clip, or raise durationInFrames to {}", (end * fps).ceil() as u64)
+}
+
+fn short_fix(end: f64, fps: f64) -> String {
+    format!(
+        "add loop to the <Audio>, lengthen the audio, or lower durationInFrames to {}",
+        ((end * fps).ceil() as u64).max(1)
+    )
+}
+
 fn left_out_findings(views: impl Fn(&str) -> usize) -> Vec<Finding> {
-    left_out(views)
-        .into_iter()
-        .filter(|(kind, _)| kind != "unsupported style effects")
-        .map(|(kind, count)| {
-            let fix = if kind == "GpuView" {
-                "register a renderer for the gpuView, or draw it with a <Shader>"
-            } else if kind == "Navigation header" {
-                "hide the navigation header and draw its title as <Text> inside the screen"
-            } else {
-                "use nsh-motion's <Video> or <Img>, which are painted, in place of nsh's <WebView>, <Video> or a native component"
-            };
-            Finding::new(
-                E_LEFT_OUT,
-                Severity::Error,
-                None,
-                format!("{count} {kind} view{} not painted, so the video shows nothing there", if count == 1 { " is" } else { "s are" }),
-            )
-            .with_node(kind)
-            .with_fix(fix.to_owned())
-        })
-        .collect()
+    let mut native = 0;
+    let mut findings = Vec::new();
+    for (kind, count) in left_out(views) {
+        let (node, fix) = match kind.as_str() {
+            "unsupported style effects" => continue,
+            // why: a native component's props arrive under the same view id, so its kinds count it more than once.
+            "Component" | "ComponentProps" | "NativeProps" => {
+                native = native.max(count);
+                continue;
+            }
+            "GpuView" => (kind, "register a renderer for the gpuView, or draw it with a <Shader>"),
+            _ => (kind, "hide the navigation header and draw its title as <Text> inside the screen"),
+        };
+        findings.push(left_out_finding(node, count, fix));
+    }
+    if native > 0 {
+        let fix = "use nsh-motion's <Video> or <Img>, which are painted, in place of nsh's <WebView>, <Video> or a native component";
+        findings.insert(0, left_out_finding("native view".to_owned(), native, fix));
+    }
+    findings
+}
+
+fn left_out_finding(node: String, count: u64, fix: &str) -> Finding {
+    let message = format!(
+        "{count} {node}{} not painted, so the video shows nothing there",
+        if count == 1 { " is" } else { "s are" }
+    );
+    Finding::new(E_LEFT_OUT, Severity::Error, None, message).with_node(node).with_fix(fix.to_owned())
 }
 
 fn fix_for(finding: &Finding) -> Option<String> {
@@ -2726,6 +2745,58 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
         assert_eq!(strip_frames(&Sampling::Every(0.5), range, 10.0).expect("every"), vec![10, 15, 20, 25]);
     }
 
+    fn tone_clip(start_s: f64, playback_rate: f64) -> AudioClip {
+        AudioClip {
+            src: "tone.wav".to_owned(),
+            start_s,
+            end_s: None,
+            trim_start_s: 0.0,
+            trim_end_s: Some(2.0),
+            volume: 1.0,
+            envelope: Vec::new(),
+            looped: false,
+            from_video: false,
+            pan: 0.0,
+            playback_rate,
+            pitch_semitones: 0.0,
+            lowpass_hz: None,
+            highpass_hz: None,
+        }
+    }
+
+    #[test]
+    fn a_rate_that_is_not_positive_and_finite_plays_at_normal_speed() {
+        for rate in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(playback_rate(&tone_clip(0.0, rate)), 1.0, "{rate}");
+        }
+        assert_eq!(playback_rate(&tone_clip(0.0, 2.0)), 2.0);
+        assert_eq!(
+            past_end_fix(&tone_clip(0.0, 0.0), 1.0, 2.0, 30.0),
+            "set trimEnd=1.00 on the clip, or raise durationInFrames to 60"
+        );
+    }
+
+    #[test]
+    fn a_clip_that_starts_after_the_video_is_moved_rather_than_trimmed() {
+        let fix = past_end_fix(&tone_clip(1.5, 1.0), 1.0, 3.5, 30.0);
+        assert!(!fix.contains("trimEnd"), "{fix}");
+        assert!(fix.contains("before 1.00s") && fix.contains("remove"), "{fix}");
+        assert_eq!(short_fix(0.0, 30.0), "add loop to the <Audio>, lengthen the audio, or lower durationInFrames to 1");
+    }
+
+    #[test]
+    fn a_native_component_and_its_props_are_one_unpainted_finding() {
+        let findings = left_out_findings(|kind| match kind {
+            "Component" | "ComponentProps" => 1,
+            "GpuView" => 2,
+            _ => 0,
+        });
+        let nodes: Vec<Option<&str>> = findings.iter().map(|finding| finding.node.as_deref()).collect();
+        assert_eq!(nodes, [Some("native view"), Some("GpuView")]);
+        assert!(findings[0].message.starts_with("1 native view is not painted"), "{}", findings[0].message);
+        assert!(findings.iter().all(|finding| finding.code == E_LEFT_OUT));
+    }
+
     #[test]
     fn unreadable_audio_is_an_error_instead_of_failing_the_check() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -2747,7 +2818,7 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
             highpass_hz: None,
         };
         let mut findings = Vec::new();
-        audio_findings(std::slice::from_ref(&clip), &assets, 1.0, 0.1, &mut findings);
+        audio_findings(std::slice::from_ref(&clip), &assets, 1.0, 10.0, &mut findings);
         assert_eq!(findings.iter().map(|finding| finding.code).collect::<Vec<_>>(), vec![E_AUDIO_UNREADABLE]);
         let has_ffmpeg = std::process::Command::new(nsh_media::ffprobe_binary())
             .arg("-version")
@@ -2775,7 +2846,7 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
         std::fs::write(dir.path().join("silence.wav"), wav).expect("wav");
         let silent = AudioClip { src: "silence.wav".to_owned(), ..clip };
         findings.clear();
-        audio_findings(&[silent], &assets, 1.0, 0.1, &mut findings);
+        audio_findings(&[silent], &assets, 1.0, 10.0, &mut findings);
         assert_eq!(findings.iter().map(|finding| finding.code).collect::<Vec<_>>(), vec![W_AUDIO_SILENT]);
     }
 
@@ -2965,11 +3036,11 @@ mount(() => <Composition id="overlap" width={200} height={100} fps={10} duration
             highpass_hz: None,
         };
         let mut findings = Vec::new();
-        audio_findings(std::slice::from_ref(&clip), &assets, 1.0, 0.1, &mut findings);
+        audio_findings(std::slice::from_ref(&clip), &assets, 1.0, 10.0, &mut findings);
         assert_eq!(findings.iter().map(|finding| finding.code).collect::<Vec<_>>(), vec![W_AUDIO_SILENT]);
         let audible = AudioClip { volume: 1.0, ..clip };
         findings.clear();
-        audio_findings(&[audible], &assets, 1.0, 0.1, &mut findings);
+        audio_findings(&[audible], &assets, 1.0, 10.0, &mut findings);
         assert!(findings.is_empty(), "{findings:?}");
     }
 
