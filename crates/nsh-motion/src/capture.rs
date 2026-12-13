@@ -1,8 +1,10 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
+    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -17,6 +19,8 @@ const MAX_WIDTH: u32 = 3840;
 // why: 8192 is the smallest maximum texture side among the GPUs nsh-render targets, and <Img> uploads one texture.
 const MAX_HEIGHT: u32 = 8192;
 const SETTLE_MS: u32 = 5000;
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(25);
 const MAX_COLORS: usize = 12;
 const MAX_FONTS: usize = 8;
 const MAX_HEADINGS: usize = 24;
@@ -74,6 +78,7 @@ pub struct CaptureJob {
     pub width: u32,
     pub height: u32,
     pub browser: Option<PathBuf>,
+    pub timeout: Duration,
 }
 
 impl CaptureJob {
@@ -84,6 +89,7 @@ impl CaptureJob {
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
             browser: None,
+            timeout: DEFAULT_TIMEOUT,
         }
     }
 }
@@ -128,8 +134,8 @@ pub fn capture(job: &CaptureJob) -> Result<CaptureSummary, Error> {
         .map_err(|error| Error::io(format!("creating {}", job.output.display()), error))?;
     let page = job.output.join("page.png");
     let html = match &browser {
-        Browser::Chrome(chrome) => chrome_capture(chrome, &url, width, height, &page)?,
-        Browser::AgentBrowser(agent) => agent_capture(agent, &url, width, height, &page)?,
+        Browser::Chrome(chrome) => chrome_capture(chrome, &url, width, height, &page, job.timeout)?,
+        Browser::AgentBrowser(agent) => agent_capture(agent, &url, width, height, &page, job.timeout)?,
     };
     if !page.is_file() {
         return Err(Error::engine(format!("{} wrote no screenshot of {url}", browser.path().display())));
@@ -158,22 +164,39 @@ fn write_text(path: &Path, text: &str) -> Result<(), Error> {
 
 pub fn target_url(target: &str) -> Result<String, Error> {
     let target = target.trim();
+    let path = Path::new(target);
+    if !target.is_empty() && path.is_file() {
+        return local_url(path);
+    }
+    if target.is_empty() || target.chars().any(|character| character.is_whitespace() || character.is_control()) {
+        return Err(Error::invalid(format!("{target:?} is empty or holds spaces or control characters")));
+    }
     let lower = target.to_ascii_lowercase();
-    if ["http://", "https://", "file://"].iter().any(|scheme| lower.starts_with(scheme)) {
+    if let Some(scheme) = ["http://", "https://", "file://"].into_iter().find(|scheme| lower.starts_with(scheme)) {
+        let host = target[scheme.len()..].split(['/', '?', '#']).next().unwrap_or("");
+        if host.is_empty() && scheme != "file://" {
+            return Err(Error::invalid(format!("{target:?} names no host")));
+        }
         return Ok(target.to_owned());
     }
-    let path = Path::new(target);
-    if path.is_file() {
-        let absolute = path.canonicalize().map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
-        let text = absolute.to_string_lossy().replace('\\', "/").replace(' ', "%20");
-        let text = text.strip_prefix("//?/").unwrap_or(&text).to_owned();
-        return Ok(if text.starts_with('/') { format!("file://{text}") } else { format!("file:///{text}") });
-    }
     let host = target.split('/').next().unwrap_or("");
-    if host.contains('.') && !target.contains(char::is_whitespace) && !lower.ends_with(".html") {
+    if host.contains('.') && !host.starts_with('.') && !lower.ends_with(".html") {
         return Ok(format!("https://{target}"));
     }
     Err(Error::invalid(format!("{target:?} is not an http(s) URL or an existing .html file")))
+}
+
+fn local_url(path: &Path) -> Result<String, Error> {
+    let absolute = path.canonicalize().map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
+    let text = absolute
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    let text = text.strip_prefix("//?/").unwrap_or(&text).to_owned();
+    Ok(if text.starts_with('/') { format!("file://{text}") } else { format!("file:///{text}") })
 }
 
 pub fn viewport(width: u32, height: u32) -> Result<(u32, u32, bool), Error> {
@@ -241,8 +264,41 @@ fn installed_browsers() -> Vec<PathBuf> {
     found
 }
 
-fn run(command: &mut Command, what: &str) -> Result<Output, Error> {
-    let output = command.output().map_err(|error| Error::io(format!("running {what}"), error))?;
+fn run(command: &mut Command, what: &str, timeout: Duration) -> Result<Output, Error> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| Error::io(format!("running {what}"), error))?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+    let stderr = drain(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|error| Error::io(format!("waiting for {what}"), error))? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::engine(format!(
+                    "{what} timed out after {:.0}s and was stopped",
+                    timeout.as_secs_f64()
+                )));
+            }
+            None => std::thread::sleep(POLL),
+        }
+    };
+    let output =
+        Output { status, stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
@@ -255,7 +311,14 @@ fn run(command: &mut Command, what: &str) -> Result<Output, Error> {
     Ok(output)
 }
 
-fn chrome_capture(chrome: &Path, url: &str, width: u32, height: u32, page: &Path) -> Result<String, Error> {
+fn chrome_capture(
+    chrome: &Path,
+    url: &str,
+    width: u32,
+    height: u32,
+    page: &Path,
+    timeout: Duration,
+) -> Result<String, Error> {
     let profile = tempfile::tempdir().map_err(|error| Error::io("creating a browser profile", error))?;
     let base = |command: &mut Command| {
         command
@@ -272,22 +335,45 @@ fn chrome_capture(chrome: &Path, url: &str, width: u32, height: u32, page: &Path
     let mut shot = Command::new(chrome);
     base(&mut shot);
     shot.arg(format!("--screenshot={}", page.display())).arg(url);
-    run(&mut shot, "the headless browser screenshot")?;
+    run(&mut shot, "the headless browser screenshot", timeout)?;
     let mut dom = Command::new(chrome);
     base(&mut dom);
     dom.arg("--dump-dom").arg(url);
-    let output = run(&mut dom, "the headless browser --dump-dom")?;
+    let output = run(&mut dom, "the headless browser --dump-dom", timeout)?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn agent_capture(agent: &Path, url: &str, width: u32, height: u32, page: &Path) -> Result<String, Error> {
-    let step = |args: &[&str]| run(Command::new(agent).args(args), "agent-browser");
-    step(&["set", "viewport", &width.to_string(), &height.to_string()])?;
-    step(&["open", url])?;
-    step(&["screenshot", &page.to_string_lossy()])?;
-    let output = step(&["eval", "document.documentElement.outerHTML"]);
-    let _ = step(&["close"]);
-    let raw = String::from_utf8_lossy(&output?.stdout).trim().to_owned();
+struct AgentSession<'a> {
+    agent: &'a Path,
+    timeout: Duration,
+}
+
+impl AgentSession<'_> {
+    fn step(&self, args: &[&str]) -> Result<Output, Error> {
+        run(Command::new(self.agent).args(args), "agent-browser", self.timeout)
+    }
+}
+
+impl Drop for AgentSession<'_> {
+    fn drop(&mut self) {
+        let _ = self.step(&["close"]);
+    }
+}
+
+fn agent_capture(
+    agent: &Path,
+    url: &str,
+    width: u32,
+    height: u32,
+    page: &Path,
+    timeout: Duration,
+) -> Result<String, Error> {
+    let session = AgentSession { agent, timeout };
+    session.step(&["set", "viewport", &width.to_string(), &height.to_string()])?;
+    session.step(&["open", url])?;
+    session.step(&["screenshot", &page.to_string_lossy()])?;
+    let output = session.step(&["eval", "document.documentElement.outerHTML"])?;
+    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     Ok(serde_json::from_str::<String>(&raw).unwrap_or(raw))
 }
 
@@ -340,7 +426,8 @@ fn without_code(html: &str) -> String {
         match skip {
             Some(length) => index += length,
             None => {
-                let next = rest[1..].find(['<']).map_or(rest.len(), |at| at + 1);
+                let first = rest.chars().next().map_or(1, char::len_utf8);
+                let next = rest[first..].find('<').map_or(rest.len(), |at| at + first);
                 kept.push_str(&html[index..index + next]);
                 index += next;
             }
@@ -613,28 +700,43 @@ fn elements(html: &str, name: &str) -> Vec<String> {
 }
 
 fn attribute(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(at) = lower[from..].find(name) {
-        let start = from + at;
-        let before = lower.as_bytes().get(start.wrapping_sub(1)).copied();
-        let rest = lower[start + name.len()..].trim_start();
-        from = start + name.len();
-        if !before.is_some_and(|byte| byte.is_ascii_whitespace()) || !rest.starts_with('=') {
-            continue;
+    let body = tag.trim_start_matches('<');
+    let mut rest = body.trim_start_matches(|character: char| !character.is_whitespace() && character != '>');
+    loop {
+        rest = rest.trim_start_matches(|character: char| character.is_whitespace() || character == '/');
+        if rest.is_empty() || rest.starts_with('>') {
+            return None;
         }
-        let offset = tag.len() - rest.len() + 1;
-        let value = tag[offset..].trim_start();
-        return Some(match value.chars().next() {
-            Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or("").to_owned(),
-            _ => value
-                .split(|character: char| character.is_whitespace() || character == '>')
-                .next()
-                .unwrap_or("")
-                .to_owned(),
-        });
+        let key_end = rest
+            .find(|character: char| character.is_whitespace() || matches!(character, '=' | '>' | '/'))
+            .unwrap_or(rest.len());
+        let key = &rest[..key_end];
+        rest = rest[key_end..].trim_start();
+        let value = match rest.strip_prefix('=') {
+            Some(after) => {
+                let after = after.trim_start();
+                match after.chars().next() {
+                    Some(quote @ ('"' | '\'')) => {
+                        let inner = &after[1..];
+                        let end = inner.find(quote).unwrap_or(inner.len());
+                        rest = inner.get(end + 1..).unwrap_or("");
+                        &inner[..end]
+                    }
+                    _ => {
+                        let end = after
+                            .find(|character: char| character.is_whitespace() || character == '>')
+                            .unwrap_or(after.len());
+                        rest = &after[end..];
+                        &after[..end]
+                    }
+                }
+            }
+            None => "",
+        };
+        if key.eq_ignore_ascii_case(name) {
+            return Some(value.to_owned());
+        }
     }
-    None
 }
 
 fn attributes(html: &str, name: &str) -> Vec<String> {
@@ -807,6 +909,61 @@ mod tests {
         assert!(url.starts_with("file:///") && url.ends_with("my%20page.html"), "{url}");
         assert!(target_url("missing.html").is_err());
         assert!(target_url("not a url").is_err());
+    }
+
+    #[test]
+    fn code_is_skipped_without_splitting_a_utf8_character() {
+        let html = "\u{feff}é<p>ü 🎬</p><!--x-->ö<script>var a = 1;</script>ñ<h1>Ünïcode 🎬</h1>";
+        assert_eq!(without_code(html), "\u{feff}é<p>ü 🎬</p>öñ<h1>Ünïcode 🎬</h1>");
+        assert_eq!(tokens(html, "file:///a.html")["headings"], json!([{ "level": 1, "text": "Ünïcode 🎬" }]));
+    }
+
+    #[test]
+    fn an_attribute_name_inside_a_quoted_value_is_not_read() {
+        assert_eq!(attribute(r#"<a title="see class=fake" class="btn">"#, "class"), Some("btn".to_owned()));
+        assert_eq!(attribute(r#"<a data-x='a class="no"' href=/go>"#, "class"), None);
+        assert_eq!(attribute(r#"<a data-x='a class="no"' href=/go>"#, "href"), Some("/go".to_owned()));
+    }
+
+    #[test]
+    fn a_url_with_spaces_controls_or_no_host_is_refused_and_a_local_path_is_escaped() {
+        assert!(target_url("https://").is_err());
+        assert!(target_url("https://exa mple.com").is_err());
+        assert!(target_url("https://example.com/\u{7}").is_err());
+        let dir = tempfile::tempdir().expect("temp dir");
+        let page = dir.path().join("a#b?c%d.html");
+        std::fs::write(&page, "<p>hi</p>").expect("page");
+        let url = target_url(&page.to_string_lossy()).expect("file");
+        assert!(url.ends_with("/a%23b%3Fc%25d.html"), "{url}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_past_its_timeout_is_killed() {
+        let started = std::time::Instant::now();
+        let error = run(Command::new("sleep").arg("5"), "sleep", Duration::from_millis(200)).expect_err("times out");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_browser_is_closed_when_a_step_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("calls.log");
+        let agent = dir.path().join("agent-browser");
+        std::fs::write(
+            &agent,
+            format!("#!/bin/sh\necho \"$1\" >> '{}'\nif [ \"$1\" = open ]; then exit 3; fi\n", log.display()),
+        )
+        .expect("script");
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        let page = dir.path().join("page.png");
+        let result = agent_capture(&agent, "https://example.com", 800, 600, &page, Duration::from_secs(10));
+        assert!(result.is_err());
+        let calls = std::fs::read_to_string(&log).expect("log");
+        assert_eq!(calls.lines().collect::<Vec<_>>(), vec!["set", "open", "close"]);
     }
 
     #[test]
