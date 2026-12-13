@@ -52,6 +52,7 @@ const looks = STYLE_IDS.map((id) => {
   return [palette.ground, palette.accent, typography.displayFamily].join(" ");
 });
 check("no two styles share ground, accent and display family", new Set(looks).size === looks.length);
+check("technical styles set mono to JetBrains Mono", (["editorial-folio", "risograph-cobalt", "swiss-precision", "kinetic-broadcast"] as const).every((id) => stylePresets[id].typography.monoFamily === "JetBrains Mono"));
 check("every bundled family is used", ["Newsreader", "Oswald", "Space Grotesk", "Inter"].every((family) => STYLE_IDS.some((id) => stylePresets[id].typography.displayFamily === family)));
 throwsWith("an unknown id names the choices", "is not a style; use one of editorial-folio", () => resolveStyle("vaporwave" as never));
 throwsWith("a preset with a bad color names the field", "palette.accent must be a #rrggbb color", () =>
