@@ -114,3 +114,33 @@ fn text_wheel_follows_its_props_after_mount() {
 fn text_rolling_follows_its_props_after_mount() {
     follows("rolling", 2);
 }
+
+#[test]
+fn morph_marker_follows_its_props_after_mount() {
+    follows("marker", 2);
+}
+
+#[test]
+fn morph_marker_strike_follows_its_props_after_mount() {
+    follows("marker-strike", 2);
+}
+
+#[test]
+fn morph_marker_highlight_follows_its_props_after_mount() {
+    follows("marker-highlight", 2);
+}
+
+#[test]
+fn morph_zoom_follows_its_props_after_mount() {
+    follows("zoom", 2);
+}
+
+#[test]
+fn morph_parallax_follows_its_props_after_mount() {
+    follows("parallax", 2);
+}
+
+#[test]
+fn morph_countflip_follows_its_props_after_mount() {
+    follows("countflip", 2);
+}

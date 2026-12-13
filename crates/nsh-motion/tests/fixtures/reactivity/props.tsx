@@ -6,18 +6,22 @@ import {
   Circle,
   Composition,
   Counter,
+  CountFlip,
   GradientText,
   HighlightText,
   Line,
+  Marker,
   Morph,
   NumberWheel,
   OutlineText,
+  Parallax,
   RollingText,
   RoughUnderline,
   Scramble,
   Typewriter,
   UnderlineText,
   useCurrentFrame,
+  ZoomTo,
 } from "nsh-motion";
 
 type Props = { kind: string; live: boolean; at: number; src: string };
@@ -69,6 +73,12 @@ function Case(props: Props) {
   if (props.kind === "scramble") return <Scramble color={pick(WHITE, GREEN)} fontSize={40}>Hello</Scramble>;
   if (props.kind === "wheel") return <NumberWheel from={0} to={pick(10, 99)} durationInFrames={1} color={pick(WHITE, GREEN)} fontSize={48} />;
   if (props.kind === "rolling") return <RollingText from="cat" to="dog" duration={2} color={pick(WHITE, GREEN)} fontSize={48} />;
+  if (props.kind === "marker") return <Marker kind="circle" box={pick({ x: 60, y: 50, width: 80, height: 40 }, { x: 150, y: 70, width: 100, height: 50 })} color={pick(RED, GREEN)} padding={pick(8, 20)} strokeWidth={pick(4, 10)} durationInFrames={1} />;
+  if (props.kind === "marker-strike") return <Marker kind="strike" box={pick({ x: 60, y: 50, width: 80, height: 40 }, { x: 150, y: 70, width: 100, height: 50 })} color={pick(RED, GREEN)} durationInFrames={1} />;
+  if (props.kind === "marker-highlight") return <Marker kind="highlight" box={pick({ x: 60, y: 50, width: 80, height: 40 }, { x: 150, y: 70, width: 100, height: 50 })} color={pick(RED, GREEN)} durationInFrames={1} />;
+  if (props.kind === "zoom") return <ZoomTo rect={pick({ x: 0, y: 0, width: 160, height: 90 }, { x: 160, y: 90, width: 160, height: 90 })} durationInFrames={3}><Quadrants /></ZoomTo>;
+  if (props.kind === "parallax") return <Parallax layers={[{ depth: 1, children: <Quadrants /> }]} pan={pick({ x: 0, y: 0 }, { x: 80, y: 40 })} durationInFrames={1} />;
+  if (props.kind === "countflip") return <CountFlip from={0} to={pick(10, 42)} durationInFrames={1} cardColor={pick(BLUE, "#444444")} fontSize={60} />;
   throw new Error(`no case ${props.kind}`);
 }
 

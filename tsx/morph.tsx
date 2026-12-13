@@ -4,7 +4,7 @@ import { blendColors } from "./color";
 import { parseColor } from "./color-parse";
 import { ConfigContext, FrameContext } from "./host";
 import { spring, type SpringConfig } from "./math";
-import { Arrow, RoughEllipse, RoughRect, RoughUnderline, type ShapePaint } from "./shapes";
+import { Arrow, RoughEllipse, RoughRect, RoughUnderline } from "./shapes";
 import { measureTextUnits, type TextFont, type TextUnit } from "./text";
 
 export type MorphEasing = "spring" | ((progress: number) => number);
@@ -987,12 +987,15 @@ function SymbolCell(props: CountColumnProps & { width: number }): JSX.Element {
 
 export function CountFlip(props: CountFlipProps): JSX.Element {
   const component = "CountFlip";
-  const from = numberOf(component, "from", props.from ?? 0, -COUNT_LIMIT, COUNT_LIMIT);
-  const to = numberOf(component, "to", props.to, -COUNT_LIMIT, COUNT_LIMIT);
+  const range = (): [number, number] => [
+    numberOf(component, "from", props.from ?? 0, -COUNT_LIMIT, COUNT_LIMIT),
+    numberOf(component, "to", props.to, -COUNT_LIMIT, COUNT_LIMIT),
+  ];
+  const [from, to] = range();
   const decimals = numberOf(component, "decimals", props.decimals ?? 0, 0, 20);
   const start = numberOf(component, "at", props.at ?? 0, 0);
   const font = fontOf(component, props, 160);
-  const cardColor = cssColorOf(component, "cardColor", props.cardColor ?? DEFAULT_CARD_COLOR);
+  const cardColor = (): string => cssColorOf(component, "cardColor", props.cardColor ?? DEFAULT_CARD_COLOR);
   const config = ConfigContext();
   const timing = timingOf(
     component,
@@ -1000,10 +1003,9 @@ export function CountFlip(props: CountFlipProps): JSX.Element {
     config.fps,
   );
   const frame = FrameContext().frame;
-  const lowest = Math.min(from, to);
-  const highest = Math.max(from, to);
-  const signed = lowest < 0;
-  const digits = Math.max(Math.abs(from).toFixed(decimals).length, Math.abs(to).toFixed(decimals).length);
+  const signed = Math.min(from, to) < 0;
+  const widthOf = (value: number): number => Math.abs(value).toFixed(decimals).length;
+  const digits = Math.max(widthOf(from), widthOf(to));
   const format = (value: number): string => {
     const magnitude = Math.abs(value).toFixed(decimals).padStart(digits);
     if (!signed) return magnitude;
@@ -1012,8 +1014,12 @@ export function CountFlip(props: CountFlipProps): JSX.Element {
   const fromText = format(from);
   const toText = format(to);
   const textAt = (time: number): string => {
-    const value = from + (to - from) * timing.progress(time - start, timing.duration);
-    return format(Math.min(highest, Math.max(lowest, value)));
+    const [first, last] = range();
+    if (Math.max(widthOf(first), widthOf(last)) > digits || (!signed && Math.min(first, last) < 0)) {
+      fail(component, `from ${first} and to ${last} must fit the columns made at mount for ${from} and ${to}`);
+    }
+    const value = first + (last - first) * timing.progress(time - start, timing.duration);
+    return format(Math.min(Math.max(first, last), Math.max(Math.min(first, last), value)));
   };
   const columns = Array.from({ length: fromText.length }, (_, column) => ({
     column,
@@ -1059,7 +1065,7 @@ export function CountFlip(props: CountFlipProps): JSX.Element {
                   textAt={textAt}
                   frame={frame}
                   font={font}
-                  cardColor={cardColor}
+                  cardColor={cardColor()}
                   edge={edge}
                 />
               ) : (
@@ -1133,53 +1139,73 @@ export function Ticker(props: TickerProps): JSX.Element {
   );
 }
 
-function markerShape(
-  kind: MarkerKind,
-  box: MarkerBox,
-  padding: number,
-  paint: ShapePaint,
-  seed: number | string,
-): JSX.Element {
+type MarkerLook = {
+  box: () => MarkerBox;
+  padding: () => number;
+  color: () => string;
+  strokeWidth: () => number;
+  draw: () => number;
+};
+
+function arrowEnds(box: MarkerBox, padding: number): [[number, number], [number, number]] {
+  const head: [number, number] = [box.x - padding, box.y + box.height / 2];
+  const length = Math.min(260, Math.max(90, Math.max(box.width, box.height) * 0.6));
+  return [[head[0] - length, head[1] - length * 0.35], head];
+}
+
+function markerShape(kind: MarkerKind, look: MarkerLook, seed: number | string): JSX.Element {
+  const { box, padding } = look;
   if (kind === "circle") {
     return (
       <RoughEllipse
-        cx={box.x + box.width / 2}
-        cy={box.y + box.height / 2}
-        radiusX={(box.width / 2) * Math.SQRT2 + padding}
-        radiusY={(box.height / 2) * Math.SQRT2 + padding}
+        cx={box().x + box().width / 2}
+        cy={box().y + box().height / 2}
+        radiusX={(box().width / 2) * Math.SQRT2 + padding()}
+        radiusY={(box().height / 2) * Math.SQRT2 + padding()}
         seed={seed}
-        {...paint}
+        stroke={look.color()}
+        strokeWidth={look.strokeWidth()}
+        draw={look.draw}
       />
     );
   }
   if (kind === "box") {
     return (
       <RoughRect
-        x={box.x - padding}
-        y={box.y - padding}
-        width={box.width + 2 * padding}
-        height={box.height + 2 * padding}
-        radius={padding}
+        x={box().x - padding()}
+        y={box().y - padding()}
+        width={box().width + 2 * padding()}
+        height={box().height + 2 * padding()}
+        radius={padding()}
         seed={seed}
-        {...paint}
+        stroke={look.color()}
+        strokeWidth={look.strokeWidth()}
+        draw={look.draw}
       />
     );
   }
   if (kind === "strike") {
     return (
       <RoughUnderline
-        x={box.x - padding}
-        y={box.y + box.height / 2}
-        width={box.width + 2 * padding}
+        x={box().x - padding()}
+        y={box().y + box().height / 2}
+        width={box().width + 2 * padding()}
         seed={seed}
-        {...paint}
+        stroke={look.color()}
+        strokeWidth={look.strokeWidth()}
+        draw={look.draw}
       />
     );
   }
-  const head: [number, number] = [box.x - padding, box.y + box.height / 2];
-  const length = Math.min(260, Math.max(90, Math.max(box.width, box.height) * 0.6));
-  const tail: [number, number] = [head[0] - length, head[1] - length * 0.35];
-  return <Arrow from={tail} to={head} {...paint} />;
+  return (
+    <Arrow
+      from={arrowEnds(box(), padding())[0]}
+      to={arrowEnds(box(), padding())[1]}
+      stroke={look.color()}
+      strokeWidth={look.strokeWidth()}
+      draw={look.draw}
+    />
+  );
 }
 
 export function Marker(props: MarkerProps): JSX.Element {
@@ -1187,17 +1213,10 @@ export function Marker(props: MarkerProps): JSX.Element {
   if (typeof props.kind !== "string" || !MARKER_KINDS.includes(props.kind)) {
     fail(component, `kind must be one of ${MARKER_KINDS.join(", ")}, got ${show(props.kind)}`);
   }
-  const box = props.box;
-  if (typeof box !== "object" || box === null) fail(component, `box must be an object, got ${show(box)}`);
-  const target: MarkerBox = {
-    x: numberOf(component, "box.x", box.x, -Infinity),
-    y: numberOf(component, "box.y", box.y, -Infinity),
-    width: positiveOf(component, "box.width", box.width),
-    height: positiveOf(component, "box.height", box.height),
-  };
-  const padding = numberOf(component, "padding", props.padding ?? 16, 0);
-  const strokeWidth = positiveOf(component, "strokeWidth", props.strokeWidth ?? 6);
-  const color = cssColorOf(component, "color", props.color ?? MARKER_COLOR);
+  const target = (): MarkerBox => boxOf(component, "box", props.box);
+  const padding = (): number => numberOf(component, "padding", props.padding ?? 16, 0);
+  const strokeWidth = (): number => positiveOf(component, "strokeWidth", props.strokeWidth ?? 6);
+  const color = (): string => cssColorOf(component, "color", props.color ?? MARKER_COLOR);
   const start = numberOf(component, "at", props.at ?? 0, 0);
   const config = ConfigContext();
   const timing = timingOf(
@@ -1212,12 +1231,12 @@ export function Marker(props: MarkerProps): JSX.Element {
       <View
         style={{
           position: "absolute",
-          left: target.x - padding / 2,
-          top: target.y + target.height * 0.62,
-          width: target.width + padding,
-          height: target.height * 0.3,
-          borderRadius: target.height * 0.15,
-          backgroundColor: color,
+          left: target().x - padding() / 2,
+          top: target().y + target().height * 0.62,
+          width: target().width + padding(),
+          height: target().height * 0.3,
+          borderRadius: target().height * 0.15,
+          backgroundColor: color(),
           opacity: 0.35,
           transformOrigin: "0% 50%",
           transform: `scaleX(${drawn()})`,
@@ -1225,12 +1244,22 @@ export function Marker(props: MarkerProps): JSX.Element {
       />
     );
   }
-  const paint: ShapePaint = { stroke: color, strokeWidth, draw: drawn };
+  const look: MarkerLook = { box: target, padding, color, strokeWidth, draw: drawn };
   return (
     <View style={{ position: "absolute", left: 0, top: 0, width: "100%", height: "100%" }}>
-      {markerShape(props.kind, target, padding, paint, props.seed ?? 1)}
+      {markerShape(props.kind, look, props.seed ?? 1)}
     </View>
   );
+}
+
+function boxOf(component: string, name: string, box: MarkerBox): MarkerBox {
+  if (typeof box !== "object" || box === null) fail(component, `${name} must be an object, got ${show(box)}`);
+  return {
+    x: numberOf(component, `${name}.x`, box.x, -Infinity),
+    y: numberOf(component, `${name}.y`, box.y, -Infinity),
+    width: positiveOf(component, `${name}.width`, box.width),
+    height: positiveOf(component, `${name}.height`, box.height),
+  };
 }
 
 function zoomTransform(
@@ -1248,14 +1277,7 @@ function zoomTransform(
 
 export function ZoomTo(props: ZoomToProps): JSX.Element {
   const component = "ZoomTo";
-  const rect = props.rect;
-  if (typeof rect !== "object" || rect === null) fail(component, `rect must be an object, got ${show(rect)}`);
-  const target: MarkerBox = {
-    x: numberOf(component, "rect.x", rect.x, -Infinity),
-    y: numberOf(component, "rect.y", rect.y, -Infinity),
-    width: positiveOf(component, "rect.width", rect.width),
-    height: positiveOf(component, "rect.height", rect.height),
-  };
+  const target = (): MarkerBox => boxOf(component, "rect", props.rect);
   const start = numberOf(component, "at", props.at ?? 0, 0);
   const content = elementOf(component, "children", props.children);
   const total = numberOf(component, "durationInFrames", props.durationInFrames ?? 120, 3);
@@ -1264,12 +1286,14 @@ export function ZoomTo(props: ZoomToProps): JSX.Element {
   const zoomOut = total - zoomIn - hold;
   const config = ConfigContext();
   const progress = progressOf(easingOf(component, props.easing), config.fps);
-  const fit = Math.min(config.width / target.width, config.height / target.height);
-  const centerX = target.x + target.width / 2;
-  const centerY = target.y + target.height / 2;
   const frame = FrameContext().frame;
   const zoomAt = (): number =>
     progress(frame() - start, zoomIn) - progress(frame() - start - zoomIn - hold, zoomOut);
+  const transform = (): string => {
+    const rect = target();
+    const fit = Math.min(config.width / rect.width, config.height / rect.height);
+    return zoomTransform(zoomAt(), fit, rect.x + rect.width / 2, rect.y + rect.height / 2, config.width, config.height);
+  };
   return (
     <View style={{ position: "absolute", left: 0, top: 0, width: "100%", height: "100%", overflow: "hidden" }}>
       <View
@@ -1280,7 +1304,7 @@ export function ZoomTo(props: ZoomToProps): JSX.Element {
           width: "100%",
           height: "100%",
           transformOrigin: "0px 0px",
-          transform: zoomTransform(zoomAt(), fit, centerX, centerY, config.width, config.height),
+          transform: transform(),
         }}
       >
         {content}
@@ -1434,10 +1458,11 @@ export function Parallax(props: ParallaxProps): JSX.Element {
       children: elementOf(component, `layers[${index}].children`, layer.children),
     };
   });
-  const pan = props.pan;
-  if (typeof pan !== "object" || pan === null) fail(component, `pan must be an object with x and y, got ${show(pan)}`);
-  const panX = numberOf(component, "pan.x", pan.x, -Infinity);
-  const panY = numberOf(component, "pan.y", pan.y, -Infinity);
+  const panOf = (): { x: number; y: number } => {
+    const pan = props.pan;
+    if (typeof pan !== "object" || pan === null) fail(component, `pan must be an object with x and y, got ${show(pan)}`);
+    return { x: numberOf(component, "pan.x", pan.x, -Infinity), y: numberOf(component, "pan.y", pan.y, -Infinity) };
+  };
   const config = ConfigContext();
   const timing = timingOf(
     component,
@@ -1460,7 +1485,7 @@ export function Parallax(props: ParallaxProps): JSX.Element {
       }}
     >
       {layers.map((layer) => (
-        <ParallaxLayerView depth={layer.depth} pan={{ x: panX, y: panY }} eased={eased}>
+        <ParallaxLayerView depth={layer.depth} pan={panOf()} eased={eased}>
           {layer.children}
         </ParallaxLayerView>
       ))}
