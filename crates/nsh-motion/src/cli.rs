@@ -621,6 +621,8 @@ struct CaptureArgs {
     height: u32,
     #[arg(long, help = "The browser binary: Chrome, Chromium, Edge or agent-browser. Defaults to CHROME, then PATH.")]
     browser: Option<PathBuf>,
+    #[arg(long, value_name = "SECONDS", value_parser = parse_timeout, help = "How long each browser step may run before it is stopped: 30 unless set.")]
+    timeout: Option<Duration>,
     #[arg(long, help = "Print one JSON object.")]
     json: bool,
 }
@@ -1437,12 +1439,16 @@ fn still_frames(list: &TimeList, source: &review::Source, fps: Option<f64>) -> R
             _ => None,
         })
         .collect();
-    let mut frames = match plain {
+    let frames = match plain {
         Some(frames) => frames,
         None => timespec::resolve_list(source, fps, list)?,
     };
-    frames.dedup();
-    Ok(frames)
+    Ok(unique_in_order(frames))
+}
+
+pub(crate) fn unique_in_order(frames: Vec<u32>) -> Vec<u32> {
+    let mut seen = std::collections::BTreeSet::new();
+    frames.into_iter().filter(|frame| seen.insert(*frame)).collect()
 }
 
 fn frame_span(
@@ -2012,6 +2018,7 @@ fn run_capture(args: CaptureArgs) -> Result<(), Error> {
     job.width = args.width;
     job.height = args.height;
     job.browser = args.browser;
+    job.timeout = args.timeout.unwrap_or(job.timeout);
     let summary = capture::capture(&job)?;
     if summary.capped {
         say!("note: the viewport is clamped to {}x{}", summary.width, summary.height);
@@ -2937,6 +2944,11 @@ mod review_cli_tests {
         assert_eq!(zoom_for(2000, 1920, 1080), 1.0);
         assert_eq!(zoom_crop(Crop::new(10, 20, 100, 50), 3.0), Crop::new(30, 60, 300, 150));
         assert_eq!(unzoom_crop(Crop::new(30, 60, 300, 150), 3.0), Crop::new(10, 20, 100, 50));
+    }
+
+    #[test]
+    fn a_repeated_frame_is_rendered_once_in_first_seen_order() {
+        assert_eq!(unique_in_order(vec![3, 1, 3, 2, 1]), vec![3, 1, 2]);
     }
 
     #[test]

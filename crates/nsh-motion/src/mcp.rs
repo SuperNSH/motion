@@ -9,7 +9,7 @@ use nsh_scene::display::{DisplayItem, DisplayList, LayerBlend, LayerFilter, Pain
 use serde_json::{Map, Value, json};
 
 use crate::{
-    Crop, Error, Extensions, RenderJob, StillJob,
+    Crop, Error, Extensions, ImageFormat, RenderJob, StillJob,
     bundle::{CompileOptions, compile_with},
     cli::{check_json, check_options, default_codec, still_format, timeline_json},
     compositions_with, doctor, render,
@@ -105,7 +105,7 @@ fn tools() -> Value {
         },
         {
             "name": "still",
-            "description": "Render one frame, or a list of frames, of a composition to .png, .jpg or .jpeg files.",
+            "description": "Render one frame, or a list of frames, of a composition to .png, .jpg, .jpeg or .webp files.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -362,19 +362,23 @@ fn still_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<
     let output = confined(cwd, required_text(arguments, "output")?, false)?;
     let source = review_source(arguments, &entry, extensions, 1.0)?;
     let list: TimeList = optional_spec(arguments, "frame")?.unwrap_or_else(|| "0".to_owned()).parse()?;
-    let frames = timespec::resolve_list(&source, None, &list).map_err(|error| error.to_string())?;
+    let ids = optional_bool(arguments, "ids")?.unwrap_or(false);
+    let format = still_format(&output, STILL_QUALITY).map_err(|error| error.to_string())?;
+    if ids && format != ImageFormat::Png {
+        return Err(format!("`ids` draws on a .png still; got {}", output.display()));
+    }
+    let frames =
+        crate::cli::unique_in_order(timespec::resolve_list(&source, None, &list).map_err(|error| error.to_string())?);
     let mut scale = optional_scale(arguments)?;
     let mut crop = None;
     let view = optional_text(arguments, "crop")?.map(parse_crop_text).transpose()?;
     if let Some(area) = view {
         let meta = Loader::open(&source, None).map_err(|error| error.to_string())?.loaded().meta;
-        if arguments.get("scale").is_none() {
+        if arguments.get("scale").is_none_or(Value::is_null) {
             scale = crate::cli::zoom_for(area.width, meta.width, meta.height);
         }
         crop = Some(crate::cli::zoom_crop(area, scale));
     }
-    let ids = optional_bool(arguments, "ids")?.unwrap_or(false);
-    let format = still_format(&output, STILL_QUALITY).map_err(|error| error.to_string())?;
     create_parent(&output)?;
     let mut results = Vec::new();
     for &frame in &frames {
@@ -603,6 +607,9 @@ fn inspect_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Resul
 
 pub(crate) fn inspect_composition(source: &ReviewSource, frame: &TimePoint, elements: bool) -> Result<Value, Error> {
     let scale = source.scale;
+    if !(scale.is_finite() && scale > 0.0) {
+        return Err(Error::invalid(format!("scale must be a positive number, got {scale}")));
+    }
     let frame = match frame {
         TimePoint::Scene(..) => Loader::open(source, None)?.resolve(|timeline| frame.resolve(timeline))?,
         _ => {
@@ -1431,6 +1438,37 @@ mount(() => <Composition id="main" width={{320}} height={{180}} fps={{30}} durat
         assert_eq!(elements.len(), 1, "{report}");
         assert_eq!(elements[0]["label"], "Hello Motion");
         assert_eq!(elements[0]["bounds"]["left"], 20.0);
+    }
+
+    #[test]
+    fn still_tool_checks_ids_before_rendering_and_zooms_when_scale_is_null() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        write_moving_scene(&root, "20");
+        let (err, _) = call_in(&root, "still", json!({ "entry": "video.tsx", "output": "a.jpg", "ids": true }));
+        assert!(err);
+        assert!(!root.join("a.jpg").exists(), "nothing is rendered before the arguments are checked");
+        let (err, report) = call_in(
+            &root,
+            "still",
+            json!({ "entry": "video.tsx", "output": "z.png", "crop": "0,0,40,20", "scale": null }),
+        );
+        assert!(!err, "{report}");
+        let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(root.join("z.png")).expect("png")));
+        let (width, _) = decoder.read_info().expect("info").info().size();
+        assert_eq!(width, 320, "{report}");
+    }
+
+    #[test]
+    fn inspect_refuses_a_scale_that_is_not_positive() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let entry = write_moving_scene(&root, "20");
+        let mut source = ReviewSource::new(&entry);
+        source.scale = 0.0;
+        let error =
+            inspect_composition(&source, &TimePoint::At(timespec::Offset::Frame(0)), false).expect_err("scale 0");
+        assert!(error.to_string().contains("scale"), "{error}");
     }
 
     #[test]
