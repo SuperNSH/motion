@@ -196,8 +196,17 @@ impl std::str::FromStr for TimePoint {
             }
             None => (text, None),
         };
+        if looks_numeric(scene) {
+            return Err(format!("{text:?} is not a valid frame or time: use {GRAMMAR}"));
+        }
         Ok(Self::Scene(parse_scene(scene).ok_or_else(|| format!("{text:?} is not {GRAMMAR}"))?, offset))
     }
+}
+
+fn looks_numeric(text: &str) -> bool {
+    let stem = ["ms", "s", "%"].iter().find_map(|unit| text.strip_suffix(unit)).unwrap_or(text);
+    text.starts_with(|character: char| character.is_ascii_digit() || matches!(character, '-' | '+' | '.'))
+        || stem.parse::<f64>().is_ok()
 }
 
 fn parse_offset(text: &str) -> Option<Offset> {
@@ -573,6 +582,14 @@ mod tests {
         assert_eq!(range("12"), (12, 12));
         assert!("59-30".parse::<TimeRange>().is_err());
         assert!("Outro..Intro".parse::<TimeRange>().expect("parses").resolve(&sample()).is_err());
+    }
+
+    #[test]
+    fn malformed_numbers_and_times_are_not_scene_names() {
+        for text in ["-5", "-1.5s", "1:75", "NaNs", "infs", "+3", "1.2.3s", "5x"] {
+            assert!(text.parse::<TimePoint>().is_err(), "{text} is refused");
+        }
+        assert_eq!("Act 1".parse::<TimePoint>(), Ok(TimePoint::Scene(SceneRef::Name("Act 1".to_owned(), 0), None)));
     }
 
     #[test]
