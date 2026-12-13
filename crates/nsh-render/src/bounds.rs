@@ -17,7 +17,7 @@ const GLYPH_REACH: f32 = 1.5;
 const MIN_SCALE: f32 = 0.01;
 const EMPTY: Span = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
 
-type Span = [f32; 4];
+pub(crate) type Span = [f32; 4];
 
 #[derive(Clone, Copy)]
 struct Map {
@@ -149,7 +149,7 @@ pub(crate) fn keeps_what_is_below(blend: LayerBlend) -> bool {
     matches!(blend, LayerBlend::Css(_))
 }
 
-fn has_spatial_filter(filters: &[LayerFilter]) -> bool {
+pub(crate) fn has_spatial_filter(filters: &[LayerFilter]) -> bool {
     filters.iter().any(|filter| match *filter {
         LayerFilter::Blur { sigma } => sigma > 0.01,
         LayerFilter::DropShadow { .. } => true,
@@ -231,7 +231,7 @@ fn shape_span(shape: &ClipShape) -> Option<Span> {
     (!is_empty(span)).then_some(span)
 }
 
-fn restore_of(items: &[DisplayItem]) -> Option<usize> {
+pub(crate) fn restore_of(items: &[DisplayItem]) -> Option<usize> {
     let mut depth = 0usize;
     for (index, item) in items.iter().enumerate() {
         match item {
@@ -477,6 +477,26 @@ impl Walk {
         }
         Some(())
     }
+}
+
+pub(crate) fn filtered_extent(filters: &[LayerFilter], content: &[DisplayItem], scale: (f32, f32)) -> Option<Span> {
+    let (x, y) = scale;
+    let least = x.min(y);
+    if !x.is_finite() || !y.is_finite() || least < MIN_SCALE {
+        return None;
+    }
+    let outer = Map { a: x, b: 0.0, c: 0.0, d: y, e: 0.0, f: 0.0 };
+    let mut walk = Walk::new(outer, least);
+    walk.item(&DisplayItem::SaveLayerFilter { filters: filters.to_vec() })?;
+    for item in content {
+        walk.item(item)?;
+    }
+    walk.close()?;
+    if !walk.frames.is_empty() || is_empty(walk.root) {
+        return None;
+    }
+    let extent = mapped(outer, grow(walk.root, EDGE / least));
+    extent.iter().all(|value| value.is_finite()).then_some(extent)
 }
 
 pub(crate) fn layer(canvas: &Canvas, filters: &[LayerFilter], content: &[DisplayItem]) -> Option<SkRect> {

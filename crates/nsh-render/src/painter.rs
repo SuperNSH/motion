@@ -35,11 +35,13 @@ use crate::{
     canvas::{self, SvgImage},
     fonts::{FontRegistry, FontSet},
     gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame, picture_size},
+    gpu_blend::{BATCH, Batch, Resolve},
     gpu_context::SharedGpuContext,
     gpu_lane::GpuLane,
     gpu_yuv,
     hash::Fnv,
     images::{Asset, ImageStore, Key},
+    layer_cache::{self, Cached, LayerCache, Placement},
     text::{ParagraphSpec, SkiaTextLayout, align_fraction, paragraph_from_spec},
 };
 
@@ -48,6 +50,7 @@ const FONT_CACHE_BYTES: usize = 64 << 20;
 const RESOURCE_CACHE_BYTES: usize = 256 << 20;
 const MIN_PREFIX_LEN: usize = 4;
 const FROM_PICTURES: usize = 4;
+const SOFT_DEVICE_SIGMA: f32 = 4.0;
 static CACHE_LIMITS: Once = Once::new();
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +118,10 @@ pub struct Painter {
     texture_source: Option<Arc<dyn TextureSource>>,
     resident: HashMap<usize, wgpu::Texture>,
     from_pictures: Vec<FromPicture>,
+    layers: LayerCache,
+    layer_caching: bool,
+    in_cached_layer: bool,
+    font_version: u32,
 }
 
 impl Default for Painter {
@@ -151,6 +158,10 @@ impl Painter {
             texture_source: None,
             resident: HashMap::default(),
             from_pictures: Vec::new(),
+            layers: LayerCache::default(),
+            layer_caching: true,
+            in_cached_layer: false,
+            font_version: 0,
         }
     }
 
@@ -170,6 +181,7 @@ impl Painter {
         self.prefix_cache = None;
         self.prev_list = None;
         self.from_pictures.clear();
+        self.layers.clear();
     }
 
     pub fn set_font_registry(&mut self, registry: Arc<FontRegistry>) {
@@ -206,6 +218,12 @@ impl Painter {
     #[cfg(test)]
     pub(crate) fn set_bounded_layers(&mut self, enabled: bool) {
         self.bounded_layers = enabled;
+        self.invalidate_prefix_cache();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_layer_caching(&mut self, enabled: bool) {
+        self.layer_caching = enabled;
         self.invalidate_prefix_cache();
     }
 
@@ -251,40 +269,34 @@ impl Painter {
         total: u32,
         out: &mut [u8],
     ) -> Result<(), RenderError> {
-        self.paint_blended_as(parts, total, out, AlphaType::Unpremul)
-    }
-
-    pub fn paint_blended_premultiplied(
-        &mut self,
-        parts: &[(DisplayList, u32)],
-        total: u32,
-        out: &mut [u8],
-    ) -> Result<(), RenderError> {
-        self.paint_blended_as(parts, total, out, AlphaType::Premul)
-    }
-
-    fn paint_blended_as(
-        &mut self,
-        parts: &[(DisplayList, u32)],
-        total: u32,
-        out: &mut [u8],
-        alpha: AlphaType,
-    ) -> Result<(), RenderError> {
-        let Some(shared) = self.lane.as_ref().map(GpuLane::shared) else {
-            return Err(RenderError::GpuRenderer { message: "a CPU painter blends on the CPU".to_owned() });
-        };
-        let Some((first, _)) = parts.first() else {
+        let Some(size) = self.blend_size(parts)? else {
             return Ok(());
         };
-        let (width, height) = frame_bytes(first, out)?;
-        let _queue = shared.lock_queue();
-        let read =
-            self.accumulate_parts(parts, total, (width, height)).map(|()| self.lane_mut().read_accumulator(out, alpha));
-        self.end_lane_frame();
-        if !read? {
-            return Err(RenderError::Readback { width: width as u32, height: height as u32 });
+        frame_bytes(&parts[0].0, out)?;
+        self.blend_parts(parts, total, size, Resolve::Pixels, |lane, submission| {
+            lane.read_blend(submission, out).map_err(|message| RenderError::GpuRenderer { message })
+        })
+    }
+
+    pub fn paint_blended_yuv(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        planar: bool,
+        out: &mut [u8],
+    ) -> Result<bool, RenderError> {
+        let Some((width, height)) = self.blend_size(parts)?.filter(|(width, height)| gpu_yuv::fits(*width, *height))
+        else {
+            return Ok(false);
+        };
+        if out.len() as u64 != u64::from(width) * u64::from(height) * 3 / 2 {
+            return Err(RenderError::Readback { width, height });
         }
-        Ok(())
+        self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
+            let target = lane.blend_target().ok_or(RenderError::Readback { width, height })?;
+            lane.read_yuv(&target, planar, out).map_err(|message| RenderError::GpuRenderer { message })
+        })?;
+        Ok(true)
     }
 
     #[cfg(target_os = "macos")]
@@ -294,47 +306,100 @@ impl Painter {
         total: u32,
         io_surface: &objc2_io_surface::IOSurfaceRef,
     ) -> Result<(), RenderError> {
-        let Some(shared) = self.lane.as_ref().map(GpuLane::shared) else {
-            return Err(RenderError::GpuRenderer { message: "a CPU painter cannot draw into an IOSurface".to_owned() });
-        };
-        let Some((first, _)) = parts.first() else {
+        let Some((width, height)) = self.blend_size(parts)? else {
             return Ok(());
         };
-        let width = first.size().width.round().max(1.0) as i32;
-        let height = first.size().height.round().max(1.0) as i32;
-        let failed = RenderError::Readback { width: width as u32, height: height as u32 };
-        let _queue = shared.lock_queue();
-        let finished = self.accumulate_parts(parts, total, (width, height)).and_then(|()| {
-            let lane = self.lane_mut();
-            let (mut target, _texture) = lane
-                .io_surface_target(io_surface, (width, height), Some(skia_safe::ColorSpace::new_srgb()))
-                .ok_or(RenderError::Surface { width: width as u32, height: height as u32 })?;
-            Ok(lane.resolve_accumulator_into(&mut target) && lane.finish_on_gpu())
-        });
-        self.end_lane_frame();
-        if !finished? {
-            return Err(failed);
-        }
-        Ok(())
+        let failed = RenderError::Readback { width, height };
+        self.blend_parts(parts, total, (width, height), Resolve::Target, |lane, _| {
+            let image = lane.blend_target().and_then(|target| lane.texture_image(&target, true)).ok_or(failed)?;
+            let size = (width as i32, height as i32);
+            let (mut target, _texture) =
+                lane.io_surface_target(io_surface, size, None).ok_or(RenderError::Surface { width, height })?;
+            let mut paint = SkPaint::default();
+            paint.set_blend_mode(BlendMode::Src);
+            target.canvas().draw_image(&image, (0, 0), Some(&paint));
+            if lane.finish_on_gpu() { Ok(()) } else { Err(RenderError::Readback { width, height }) }
+        })
     }
 
-    fn accumulate_parts(
+    fn blend_size(&self, parts: &[(DisplayList, u32)]) -> Result<Option<(u32, u32)>, RenderError> {
+        if self.lane.is_none() {
+            return Err(RenderError::GpuRenderer { message: "a CPU painter blends on the CPU".to_owned() });
+        }
+        Ok(parts
+            .first()
+            .map(|(list, _)| (list.size().width.round().max(1.0) as u32, list.size().height.round().max(1.0) as u32)))
+    }
+
+    fn blend_parts<T>(
         &mut self,
         parts: &[(DisplayList, u32)],
         total: u32,
-        size: (i32, i32),
-    ) -> Result<(), RenderError> {
-        self.lane_mut().clear_accumulator(size)?;
-        for (list, weight) in parts {
-            let mut surface = self.draw_list(list, false)?;
-            let added = self.lane_mut().accumulate(&mut surface, *weight as f32 / total.max(1) as f32);
-            self.surface = Some(surface);
-            if !added {
-                self.invalidate_prefix_cache();
-                return Err(RenderError::Readback { width: size.0 as u32, height: size.1 as u32 });
-            }
+        size: (u32, u32),
+        resolve: Resolve,
+        finish: impl FnOnce(&mut GpuLane, wgpu::SubmissionIndex) -> Result<T, RenderError>,
+    ) -> Result<T, RenderError> {
+        let shared = self.lane_mut().shared();
+        let _queue = shared.lock_queue();
+        let finished =
+            self.blend_batches(parts, total, size, resolve).and_then(|submission| finish(self.lane_mut(), submission));
+        self.end_lane_frame();
+        if finished.is_err() {
+            self.invalidate_prefix_cache();
         }
-        Ok(())
+        finished
+    }
+
+    fn blend_batches(
+        &mut self,
+        parts: &[(DisplayList, u32)],
+        total: u32,
+        (width, height): (u32, u32),
+        resolve: Resolve,
+    ) -> Result<wgpu::SubmissionIndex, RenderError> {
+        let lane = self.lane_mut();
+        let textures: Vec<_> = (0..parts.len().min(BATCH)).map(|_| lane.shared_texture((width, height))).collect();
+        let batches = parts.len().div_ceil(BATCH);
+        let mut resolved = None;
+        for (index, chunk) in parts.chunks(BATCH).enumerate() {
+            let frames = &textures[..chunk.len()];
+            let mut surfaces = Vec::with_capacity(chunk.len());
+            let mut drawn = Ok(());
+            for ((list, _), texture) in chunk.iter().zip(frames) {
+                let lane = self.lane_mut();
+                if index > 0 {
+                    lane.recycle(texture);
+                }
+                let Some(target) = lane.texture_surface(texture) else {
+                    drawn = Err(RenderError::Surface { width, height });
+                    break;
+                };
+                match self.draw_list_on(list, true, Some(target)) {
+                    Ok(surface) => surfaces.push(surface),
+                    Err(error) => {
+                        drawn = Err(error);
+                        break;
+                    }
+                }
+            }
+            let lane = self.lane_mut();
+            let handed_back = lane.hand_back_all(&mut surfaces);
+            drop(surfaces);
+            drawn?;
+            if !handed_back {
+                return Err(RenderError::Readback { width, height });
+            }
+            let weights: Vec<u32> = chunk.iter().map(|(_, weight)| *weight).collect();
+            let batch = Batch {
+                frames,
+                weights: &weights,
+                total: total.max(1),
+                first: index == 0,
+                resolve: (index + 1 == batches).then_some(resolve),
+            };
+            resolved = lane.blend(&batch).map_err(|message| RenderError::GpuRenderer { message })?;
+        }
+        resolved.ok_or(RenderError::Readback { width, height })
     }
 
     #[cfg(target_os = "macos")]
@@ -429,6 +494,7 @@ impl Painter {
     fn end_lane_frame(&mut self) {
         self.resident.clear();
         if let Some(lane) = &mut self.lane {
+            lane.flush_unflushed();
             lane.end_frame();
             lane.release_held();
         }
@@ -473,6 +539,7 @@ impl Painter {
         }
         self.load_pixels(list)?;
         self.pixel_ratio = list.pixel_ratio();
+        self.font_version = version;
         let mut surface = match target.or_else(|| self.surface.take().filter(|_| self.surface_size == (width, height)))
         {
             Some(surface) => surface,
@@ -674,13 +741,18 @@ impl Painter {
                 }
                 DisplayItem::SaveLayerAlpha { alpha } => {
                     let alpha = alpha.clamp(0.0, 1.0);
-                    if alpha >= 1.0 {
+                    if let Some(used) = self.alpha_cached_layer(canvas, alpha, after)? {
+                        rest = &after[used..];
+                    } else if alpha >= 1.0 {
                         canvas.save();
                     } else {
                         canvas.save_layer_alpha_f(self.bounded(canvas, &[], rest), alpha);
                     }
                 }
                 DisplayItem::SaveLayerFilter { filters } => match filter_chain(filters, None) {
+                    Some(_) if let Some(end) = self.cached_layer(canvas, 1.0, filters, after)? => {
+                        rest = &after[end + 1..];
+                    }
                     Some(filter) => {
                         let mut paint = SkPaint::default();
                         paint.set_image_filter(filter);
@@ -725,6 +797,125 @@ impl Painter {
             }
         }
         Ok(())
+    }
+
+    fn alpha_cached_layer(
+        &mut self,
+        canvas: &Canvas,
+        alpha: f32,
+        after: &[DisplayItem],
+    ) -> Result<Option<usize>, RenderError> {
+        let Some((DisplayItem::SaveLayerFilter { filters }, inner)) = after.split_first() else {
+            return Ok(None);
+        };
+        let Some(end) = bounds::restore_of(inner) else {
+            return Ok(None);
+        };
+        if !matches!(inner.get(end + 1), Some(DisplayItem::Restore)) {
+            return Ok(None);
+        }
+        Ok(self.cached_layer(canvas, alpha, filters, inner)?.map(|end| end + 3))
+    }
+
+    fn cached_layer(
+        &mut self,
+        canvas: &Canvas,
+        alpha: f32,
+        filters: &[LayerFilter],
+        after: &[DisplayItem],
+    ) -> Result<Option<usize>, RenderError> {
+        if !self.layer_caching || self.in_cached_layer || !bounds::has_spatial_filter(filters) {
+            return Ok(None);
+        }
+        let matrix = canvas.local_to_device_as_3x3();
+        let (scale, shift) = ((matrix.scale_x(), matrix.scale_y()), (matrix.translate_x(), matrix.translate_y()));
+        if !matrix.is_scale_translate()
+            || !(scale.0 > 0.0 && scale.1 > 0.0)
+            || !shift.0.is_finite()
+            || !shift.1.is_finite()
+        {
+            return Ok(None);
+        }
+        let Some(end) = bounds::restore_of(after) else {
+            return Ok(None);
+        };
+        let content = &after[..end];
+        if content.iter().any(|item| matches!(item, DisplayItem::Image(image) if image.pixels.is_some())) {
+            return Ok(None);
+        }
+        let Some(extent) = bounds::filtered_extent(filters, content, scale) else {
+            return Ok(None);
+        };
+        let soft = soft_filters(filters, scale.0.min(scale.1));
+        let phase = if soft { (0.0, 0.0) } else { (shift.0 - shift.0.floor(), shift.1 - shift.1.floor()) };
+        let origin = ((extent[0] + phase.0).floor(), (extent[1] + phase.1).floor());
+        let size = ((extent[2] + phase.0).ceil() - origin.0, (extent[3] + phase.1).ceil() - origin.1);
+        let side = 1.0..=layer_cache::MAX_SIDE as f32;
+        if !side.contains(&size.0) || !side.contains(&size.1) {
+            return Ok(None);
+        }
+        let placement = Placement {
+            scale: (scale.0.to_bits(), scale.1.to_bits()),
+            phase: (phase.0.to_bits(), phase.1.to_bits()),
+            font_version: self.font_version,
+            pixel_ratio: self.pixel_ratio.to_bits(),
+        };
+        let found = self.layers.get(placement, filters, content, display_item_eq).cloned();
+        let cached = match found {
+            Some(cached) => cached,
+            None => {
+                let made = self.render_layer(filters, content, scale, phase, origin, size)?;
+                self.layers.insert(placement, filters, content, made).clone()
+            }
+        };
+        self.skipped += cached.skipped;
+        let (x, y) = if soft { shift } else { (shift.0.floor(), shift.1.floor()) };
+        let sampling = if soft {
+            SamplingOptions::new(FilterMode::Linear, MipmapMode::None)
+        } else {
+            SamplingOptions::new(FilterMode::Nearest, MipmapMode::None)
+        };
+        let mut paint = SkPaint::default();
+        paint.set_alpha_f(alpha);
+        canvas.save();
+        canvas.reset_matrix();
+        let at = (x + cached.origin.0, y + cached.origin.1);
+        canvas.draw_image_with_sampling_options(&cached.image, at, sampling, Some(&paint));
+        canvas.restore();
+        Ok(Some(end))
+    }
+
+    fn render_layer(
+        &mut self,
+        filters: &[LayerFilter],
+        content: &[DisplayItem],
+        scale: (f32, f32),
+        phase: (f32, f32),
+        origin: (f32, f32),
+        size: (f32, f32),
+    ) -> Result<Cached, RenderError> {
+        let pixels = (size.0 as i32, size.1 as i32);
+        let made = match &mut self.lane {
+            Some(lane) => lane.surface(pixels),
+            None => raster_n32_premul(pixels),
+        };
+        let mut surface = made.ok_or(RenderError::Surface { width: pixels.0 as u32, height: pixels.1 as u32 })?;
+        let canvas = surface.canvas();
+        canvas.clear(Color::TRANSPARENT);
+        canvas.translate((phase.0 - origin.0, phase.1 - origin.1));
+        canvas.scale(scale);
+        let mut paint = SkPaint::default();
+        paint.set_image_filter(filter_chain(filters, None));
+        canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+        let skipped = self.skipped;
+        self.in_cached_layer = true;
+        let drawn = self.draw_items(canvas, content);
+        self.in_cached_layer = false;
+        drawn?;
+        canvas.restore();
+        let skipped = self.skipped - skipped;
+        self.skipped -= skipped;
+        Ok(Cached { image: surface.image_snapshot(), origin, skipped })
     }
 
     fn draw_shader_fill(
@@ -1707,6 +1898,18 @@ fn filter_chain(filters: &[LayerFilter], tile: Option<TileMode>) -> Option<skia_
     image
 }
 
+fn soft_filters(filters: &[LayerFilter], scale: f32) -> bool {
+    let mut sigma = 0.0;
+    for filter in filters {
+        match *filter {
+            LayerFilter::Blur { sigma: blur } => sigma += blur.max(0.0),
+            LayerFilter::DropShadow { .. } => return false,
+            LayerFilter::ColorMatrix(_) => {}
+        }
+    }
+    sigma * scale >= SOFT_DEVICE_SIGMA
+}
+
 fn draw_backdrop(canvas: &Canvas, filters: &[LayerFilter], alpha: f32) {
     let filter = filter_chain(filters, Some(TileMode::Clamp));
     let mut paint = SkPaint::default();
@@ -2503,6 +2706,168 @@ mod tests {
         list
     }
 
+    fn layered_scene(frame: u32) -> DisplayList {
+        let mut list = DisplayList::new(SceneSize::new(200.0, 160.0), 1.0, Rgba::new(8, 10, 20, 255));
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Translate { x: 20.37 + frame as f32 * 9.13, y: 20.25 });
+        list.push(DisplayItem::SaveLayerAlpha { alpha: 0.6 });
+        list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 9.0 }] });
+        list.push(DisplayItem::FillRRect {
+            rect: SceneRect::new(0.0, 0.0, 60.0, 60.0),
+            radii: Radii::uniform(30.0),
+            paint: Fill::solid(Rgba::new(14, 165, 233, 255)),
+        });
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Translate { x: 30.5 + frame as f32 * 7.0, y: 96.0 });
+        list.push(DisplayItem::SaveLayerFilter {
+            filters: vec![LayerFilter::DropShadow {
+                offset_x: 3.0,
+                offset_y: 4.0,
+                sigma: 2.0,
+                color: Rgba::new(0, 0, 0, 170),
+            }],
+        });
+        list.push(DisplayItem::FillRRect {
+            rect: SceneRect::new(0.0, 0.0, 50.0, 30.0),
+            radii: Radii::uniform(6.0),
+            paint: Fill::solid(Rgba::new(240, 120, 40, 255)),
+        });
+        list.push(DisplayItem::StrokeRRect {
+            rect: SceneRect::new(0.0, 0.0, 50.0, 30.0),
+            radii: Radii::uniform(6.0),
+            stroke: BorderStroke::uniform(2.0, Rgba::new(255, 255, 255, 200)),
+        });
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Restore);
+        list
+    }
+
+    fn painters_for_layers() -> Vec<(&'static str, Painter)> {
+        let mut painters = vec![("cpu", Painter::new())];
+        painters.extend(gpu_painter().map(|gpu| ("gpu", gpu)));
+        painters
+    }
+
+    fn fresh_like(kind: &str) -> Painter {
+        if kind == "gpu" { gpu_painter().expect("a GPU painter") } else { Painter::new() }
+    }
+
+    fn tile_layer(pixel_ratio: f32) -> DisplayList {
+        const TILE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="12" viewBox="0 0 20 12"><rect x="2" y="2" width="14" height="8" fill="#3366ff"/></svg>"##;
+        let mut list = DisplayList::new(SceneSize::new(120.0, 80.0), pixel_ratio, Rgba::BLACK);
+        list.push(DisplayItem::Save);
+        list.push(DisplayItem::Translate { x: 10.5, y: 8.0 });
+        list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 1.5 }] });
+        list.push(DisplayItem::Image(Box::new(ImageItem {
+            rect: SceneRect::new(0.0, 0.0, 90.0, 60.0),
+            radii: Radii::uniform(0.0),
+            key: Arc::from("memory://ratio-tile"),
+            data: Some(Arc::from(TILE.as_bytes())),
+            fit: ImageFit::Center,
+            natural_size: None,
+            position_x: AxisPosition::CENTER,
+            position_y: AxisPosition::CENTER,
+            opacity: 1.0,
+            tint: None,
+            blur: 0.0,
+            pixels: None,
+        })));
+        list.push(DisplayItem::Restore);
+        list.push(DisplayItem::Restore);
+        list
+    }
+
+    #[test]
+    fn a_cached_layer_repaints_when_the_pixel_ratio_changes() {
+        let mut painter = Painter::new();
+        let mut out = vec![0u8; 120 * 80 * 4];
+        let mut fresh = vec![0u8; out.len()];
+        painter.paint(&tile_layer(1.0), &mut out).expect("a paint at 1x");
+        painter.paint(&tile_layer(2.0), &mut out).expect("a paint at 2x");
+        Painter::new().paint(&tile_layer(2.0), &mut fresh).expect("a fresh paint at 2x");
+        assert_eq!(painter.layers.misses, 2, "a new pixel ratio misses");
+        assert!(out == fresh, "the layer is painted at the new pixel ratio");
+    }
+
+    #[test]
+    fn a_cached_layer_past_the_i32_range_lands_inside_where_a_direct_draw_does() {
+        let far = |caching: bool| {
+            let mut list = DisplayList::new(SceneSize::new(200.0, 160.0), 1.0, Rgba::new(8, 10, 20, 255));
+            list.push(DisplayItem::Save);
+            list.push(DisplayItem::Translate { x: -3.0e9, y: 20.0 });
+            list.push(DisplayItem::SaveLayerFilter { filters: vec![LayerFilter::Blur { sigma: 9.0 }] });
+            list.push(DisplayItem::FillRRect {
+                rect: SceneRect::new(3.0e9, 0.0, 512.0, 60.0),
+                radii: Radii::uniform(20.0),
+                paint: Fill::solid(Rgba::new(14, 165, 233, 255)),
+            });
+            list.push(DisplayItem::Restore);
+            list.push(DisplayItem::Restore);
+            let mut painter = Painter::new();
+            painter.set_layer_caching(caching);
+            let mut out = vec![0u8; 200 * 160 * 4];
+            painter.paint(&list, &mut out).expect("a paint");
+            (out, painter.layers.misses)
+        };
+        let ((cached, misses), (direct, _)) = (far(true), far(false));
+        assert_eq!(misses, 1, "the far layer goes through the cache");
+        let inside = |pixels: &[u8]| -> Vec<u8> {
+            pixels.as_chunks::<{ 200 * 4 }>().0.iter().flat_map(|row| row[20 * 4..].to_vec()).collect()
+        };
+        let worst = inside(&cached).iter().zip(&inside(&direct)).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 2, "the cached layer is off by up to {worst} away from its blurred edge");
+    }
+
+    #[test]
+    fn a_translated_filtered_layer_renders_once_and_hits_afterwards() {
+        let mut painter = Painter::new();
+        let mut out = vec![0u8; 200 * 160 * 4];
+        for frame in 0..5 {
+            painter.paint(&layered_scene(frame), &mut out).expect("a paint");
+        }
+        assert_eq!((painter.layers.misses, painter.layers.hits), (2, 8));
+        assert_eq!(painter.layers.len(), 2);
+    }
+
+    #[test]
+    fn a_cached_layer_paints_the_same_bytes_cold_and_warm() {
+        for (kind, mut warm) in painters_for_layers() {
+            let mut out = vec![0u8; 200 * 160 * 4];
+            let mut cold = vec![0u8; 200 * 160 * 4];
+            for frame in 0..4 {
+                warm.paint(&layered_scene(frame), &mut out).expect("a warm paint");
+                fresh_like(kind).paint(&layered_scene(frame), &mut cold).expect("a cold paint");
+                assert!(out == cold, "{kind} frame {frame}: a hit paints what a miss does");
+            }
+            assert!(warm.layers.hits >= 6, "{kind}: {} hits", warm.layers.hits);
+        }
+    }
+
+    #[test]
+    fn a_cached_layer_stays_within_50_db_of_painting_it_directly() {
+        for (kind, mut cached) in painters_for_layers() {
+            let mut direct = fresh_like(kind);
+            direct.set_layer_caching(false);
+            let mut a = vec![0u8; 200 * 160 * 4];
+            let mut b = vec![0u8; 200 * 160 * 4];
+            for frame in 0..4 {
+                cached.paint(&layered_scene(frame), &mut a).expect("a cached paint");
+                direct.paint(&layered_scene(frame), &mut b).expect("a direct paint");
+                let (db, similar) = (psnr(&a, &b), ssim(&a, &b, 200, 160));
+                let worst = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+                // why: Skia's x86_64 CPU blur and bilinear sampling differ from direct save_layer by up to 3 at 53 dB.
+                assert!(
+                    db >= 50.0 && similar >= 0.999 && worst <= 4,
+                    "{kind} frame {frame}: {db:.2} dB, SSIM {similar:.5}, off by up to {worst}"
+                );
+            }
+            assert_eq!(direct.layers.hits + direct.layers.misses, 0);
+        }
+    }
+
     #[test]
     fn the_gpu_painter_matches_the_cpu_painter_within_psnr_and_ssim() {
         let Some(mut gpu) = gpu_painter() else {
@@ -2591,22 +2956,113 @@ mod tests {
         assert!(Arc::ptr_eq(&held, &list.shared_items()), "the painter shares the list's items");
     }
 
+    fn blend_parts(count: u32) -> (Vec<(DisplayList, u32)>, u32) {
+        let parts: Vec<_> = (0..count).map(|index| (layered_scene(index), 1 + index % 3)).collect();
+        let total = parts.iter().map(|(_, weight)| weight).sum();
+        (parts, total)
+    }
+
+    fn cpu_blend(parts: &[(DisplayList, u32)], total: u32) -> Vec<u8> {
+        let mut painter = Painter::new();
+        let mut frame = vec![0u8; 200 * 160 * 4];
+        let mut sums = vec![0u32; frame.len()];
+        for (list, weight) in parts {
+            painter.paint(list, &mut frame).expect("a CPU paint");
+            crate::blend::accumulate(&frame, *weight, &mut sums, false);
+        }
+        crate::blend::resolve(&sums, total, &mut frame);
+        frame
+    }
+
     #[test]
-    fn a_premultiplied_gpu_blend_is_the_premultiplied_paint() {
+    fn the_gpu_blend_stays_within_45_db_of_the_cpu_blend() {
         let Some(mut gpu) = gpu_painter() else {
             return;
         };
-        let list = filtered_scene(1);
-        let mut painted = vec![0u8; 160 * 120 * 4];
-        let mut blended = vec![0u8; 160 * 120 * 4];
-        gpu.paint_premultiplied(&list, &mut painted).expect("a premultiplied GPU paint");
-        gpu.paint_blended_premultiplied(&[(list.clone(), 2), (list, 2)], 4, &mut blended).expect("a GPU blend");
-        let worst = painted.iter().zip(&blended).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
-        assert!(worst <= 1, "the premultiplied blend differs by up to {worst}");
-        assert!(
-            blended.as_chunks::<4>().0.iter().all(|pixel| pixel[..3].iter().all(|channel| *channel <= pixel[3])),
-            "every channel is at most its alpha"
-        );
+        let (width, height) = (200usize, 160usize);
+        for count in [1, 3, 9, 16] {
+            let (parts, total) = blend_parts(count);
+            let expected = cpu_blend(&parts, total);
+            let mut blended = vec![0u8; expected.len()];
+            gpu.paint_blended(&parts, total, &mut blended).expect("a GPU blend");
+            let (db, similar) = (psnr(&blended, &expected), ssim(&blended, &expected, width, height));
+            assert!(db >= 45.0 && similar >= 0.997, "{count} sub-frames: {db:.2} dB, SSIM {similar:.5}");
+            let mut cpu_yuv = vec![0u8; width * height * 3 / 2];
+            nsh_media::yuv420p_from_straight(&expected, width, height, &mut cpu_yuv).expect("a CPU conversion");
+            let mut gpu_yuv = vec![0u8; cpu_yuv.len()];
+            assert!(gpu.paint_blended_yuv(&parts, total, true, &mut gpu_yuv).expect("a YUV GPU blend"));
+            let db = psnr(&gpu_yuv, &cpu_yuv);
+            assert!(db >= 45.0, "{count} sub-frames in YUV: {db:.2} dB");
+        }
+    }
+
+    #[test]
+    fn gpu_blends_are_bit_identical_on_one_thread_and_on_four() {
+        let Some(mut alone) = gpu_painter() else {
+            return;
+        };
+        let counts = [1u32, 3, 5, 9, 16];
+        let blend = |painter: &mut Painter, count: u32| {
+            let (parts, total) = blend_parts(count);
+            let mut rgba = vec![0u8; 200 * 160 * 4];
+            let mut yuv = vec![0u8; 200 * 160 * 3 / 2];
+            painter.paint_blended(&parts, total, &mut rgba).expect("an RGBA GPU blend");
+            assert!(painter.paint_blended_yuv(&parts, total, false, &mut yuv).expect("a YUV GPU blend"));
+            (rgba, yuv)
+        };
+        let expected: Vec<_> = counts.iter().map(|&count| blend(&mut alone, count)).collect();
+        std::thread::scope(|scope| {
+            for shift in 0..4 {
+                let (expected, blend) = (&expected, &blend);
+                scope.spawn(move || {
+                    let mut painter = gpu_painter().expect("a GPU painter");
+                    for step in 0..counts.len() * 2 {
+                        let index = (step + shift) % counts.len();
+                        let got = blend(&mut painter, counts[index]);
+                        assert!(got == expected[index], "thread {shift}: {} sub-frames differ", counts[index]);
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_gpu_blend_that_fails_mid_batch_flushes_what_it_drew() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let (mut parts, total) = blend_parts(5);
+        parts[3].0.set_fonts(99);
+        let mut out = vec![0u8; 200 * 160 * 4];
+        assert!(gpu.paint_blended(&parts, total, &mut out).is_err());
+        assert_eq!(gpu.lane.as_ref().expect("a lane").unflushed, 0, "every wrapped sub-frame is flushed");
+        let (parts, total) = blend_parts(5);
+        let mut fresh = vec![0u8; out.len()];
+        gpu.paint_blended(&parts, total, &mut out).expect("a GPU blend after a failure");
+        gpu_painter().expect("a GPU painter").paint_blended(&parts, total, &mut fresh).expect("a fresh GPU blend");
+        assert!(out == fresh, "a blend after a failure paints what a fresh painter does");
+    }
+
+    #[test]
+    fn a_gpu_yuv_blend_is_the_cpu_conversion_of_its_rgba_blend_byte_for_byte() {
+        let Some(mut gpu) = gpu_painter() else {
+            return;
+        };
+        let (width, height) = (200usize, 160usize);
+        for count in [1, 3, 5, 8, 9, 16] {
+            let (parts, total) = blend_parts(count);
+            let mut straight = vec![0u8; width * height * 4];
+            gpu.paint_blended(&parts, total, &mut straight).expect("an RGBA GPU blend");
+            for planar in [false, true] {
+                let mut expected = vec![0u8; width * height * 3 / 2];
+                let convert = if planar { nsh_media::yuv420p_from_straight } else { nsh_media::nv12_from_straight };
+                convert(&straight, width, height, &mut expected).expect("a CPU conversion");
+                let mut on_gpu = vec![0u8; expected.len()];
+                assert!(gpu.paint_blended_yuv(&parts, total, planar, &mut on_gpu).expect("a YUV GPU blend"));
+                let off = expected.iter().zip(&on_gpu).filter(|(a, b)| a != b).count();
+                assert_eq!(off, 0, "{count} sub-frames, planar {planar}: {off} bytes differ");
+            }
+        }
     }
 
     fn shader_item(source: &str, role: ShaderRole, width: f32, height: f32) -> scene::ShaderItem {

@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use nsh_scene::display::Pixels;
 use skia_safe::{
-    AlphaType, BlendMode, Color, ColorSpace, ColorType, Image, ImageInfo, Paint, Surface,
+    AlphaType, ColorType, Image, ImageInfo, Surface,
     gpu::{self, BackendTexture, Budgeted, DirectContext, FlushInfo, Mipmapped, SurfaceOrigin},
 };
 
 use crate::{
     RenderError,
     gpu::SHARED_TEXTURE_USAGES,
+    gpu_blend::{self, Batch, BlendBuffers},
     gpu_context::SharedGpuContext,
     gpu_yuv::{self, YuvBuffers},
 };
@@ -21,12 +22,13 @@ pub(crate) struct GpuLane {
     context: DirectContext,
     textures: Vec<Texture>,
     pub(crate) frame: u64,
-    accumulator: Option<(Surface, (i32, i32))>,
     pub(crate) held: Vec<wgpu::Texture>,
     borrowed: Vec<Borrowed>,
     pool: Vec<wgpu::Texture>,
     pooled: Vec<wgpu::Texture>,
     yuv: Option<YuvBuffers>,
+    blend: Option<BlendBuffers>,
+    pub(crate) unflushed: usize,
 }
 
 // why: one BackendTexture per image keeps Skia's layout tracking in one MutableTextureState and restores it once.
@@ -54,12 +56,13 @@ impl GpuLane {
             context,
             textures: Vec::new(),
             frame: 0,
-            accumulator: None,
             held: Vec::new(),
             borrowed: Vec::new(),
             pool: Vec::new(),
             pooled: Vec::new(),
             yuv: None,
+            blend: None,
+            unflushed: 0,
         })
     }
 
@@ -86,7 +89,7 @@ impl GpuLane {
         &mut self,
         io_surface: &objc2_io_surface::IOSurfaceRef,
         (width, height): (i32, i32),
-        color_space: Option<ColorSpace>,
+        color_space: Option<skia_safe::ColorSpace>,
     ) -> Option<(Surface, objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLTexture>>)> {
         use objc2_metal::{MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureUsage};
         use skia_safe::gpu::{backend_render_targets, mtl};
@@ -125,10 +128,7 @@ impl GpuLane {
         let texture = match self.pool.iter().position(|texture| (texture.width(), texture.height()) == size) {
             Some(index) => {
                 let texture = self.pool.swap_remove(index);
-                // why: wgpu tracks a reused texture as last sampled; a clear pass returns the Vulkan image to a color attachment.
-                if self.shared.backend() != wgpu::Backend::Metal {
-                    self.clear(&texture);
-                }
+                self.recycle(&texture);
                 texture
             }
             None => self.new_texture(size),
@@ -188,6 +188,7 @@ impl GpuLane {
             None,
         )?;
         self.held.push(texture.clone());
+        self.unflushed += 1;
         Some(surface)
     }
 
@@ -196,9 +197,29 @@ impl GpuLane {
     }
 
     pub(crate) fn hand_back(&mut self, surface: &mut Surface) -> bool {
+        self.hand_back_all(std::slice::from_mut(surface))
+    }
+
+    pub(crate) fn hand_back_all(&mut self, surfaces: &mut [Surface]) -> bool {
         let state = handed_back_state(self.shared);
-        self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_ok()
-            && self.context.submit(None)
+        self.unflushed = self.unflushed.saturating_sub(surfaces.len());
+        surfaces.iter_mut().all(|surface| {
+            self.context.flush_surface_with_texture_state(surface, &FlushInfo::default(), state.as_ref()).is_ok()
+        }) && self.context.submit(None)
+    }
+
+    pub(crate) fn flush_unflushed(&mut self) {
+        if self.unflushed > 0 {
+            let _ = self.context.flush_and_submit();
+            self.unflushed = 0;
+        }
+    }
+
+    // why: wgpu tracks a reused texture as last sampled; a clear pass returns the Vulkan image to a color attachment.
+    pub(crate) fn recycle(&self, texture: &wgpu::Texture) {
+        if self.shared.backend() != wgpu::Backend::Metal {
+            self.clear(texture);
+        }
     }
 
     pub(crate) fn texture_image(&mut self, texture: &wgpu::Texture, premultiplied: bool) -> Option<Image> {
@@ -232,9 +253,10 @@ impl GpuLane {
         self.restore_borrowed();
         self.held.clear();
         for texture in self.pooled.drain(..) {
-            if self.pool.len() < POOLED_TEXTURES {
-                self.pool.push(texture);
+            if self.pool.len() >= POOLED_TEXTURES {
+                self.pool.remove(0);
             }
+            self.pool.push(texture);
         }
         let _ = self.shared.device().poll(wgpu::PollType::Poll);
     }
@@ -280,62 +302,16 @@ impl GpuLane {
         self.frame += 1;
     }
 
-    pub(crate) fn clear_accumulator(&mut self, size: (i32, i32)) -> Result<(), RenderError> {
-        if self.accumulator.as_ref().is_none_or(|(_, held)| *held != size) {
-            let info = ImageInfo::new(size, ColorType::RGBAF16, AlphaType::Premul, ColorSpace::new_srgb_linear());
-            let surface = gpu::surfaces::render_target(
-                &mut self.context,
-                Budgeted::Yes,
-                &info,
-                None,
-                SurfaceOrigin::TopLeft,
-                None,
-                false,
-                None,
-            )
-            .ok_or(RenderError::Surface { width: size.0 as u32, height: size.1 as u32 })?;
-            self.accumulator = Some((surface, size));
-        }
-        if let Some((surface, _)) = &mut self.accumulator {
-            surface.canvas().clear(Color::TRANSPARENT);
-        }
-        Ok(())
+    pub(crate) fn blend(&mut self, batch: &Batch<'_>) -> Result<Option<wgpu::SubmissionIndex>, String> {
+        gpu_blend::blend(self.shared, &mut self.blend, batch)
     }
 
-    pub(crate) fn accumulate(&mut self, frame: &mut Surface, weight: f32) -> bool {
-        let Some((accumulator, _)) = &mut self.accumulator else {
-            return false;
-        };
-        // why: Skia draws an untagged image as already in the target's space; tagged sRGB, it is linearized first.
-        let Some(image) = frame.image_snapshot().reinterpret_color_space(ColorSpace::new_srgb()) else {
-            return false;
-        };
-        let mut paint = Paint::default();
-        paint.set_blend_mode(BlendMode::Plus);
-        paint.set_alpha_f(weight);
-        accumulator.canvas().draw_image(&image, (0, 0), Some(&paint));
-        drop(image);
-        self.context.flush_surface(accumulator).is_ok()
+    pub(crate) fn read_blend(&mut self, submission: wgpu::SubmissionIndex, out: &mut [u8]) -> Result<(), String> {
+        gpu_blend::read_pixels(self.shared, &mut self.blend, submission, out)
     }
 
-    #[cfg(target_os = "macos")]
-    pub(crate) fn resolve_accumulator_into(&mut self, target: &mut Surface) -> bool {
-        let Some((accumulator, _)) = &mut self.accumulator else {
-            return false;
-        };
-        let image = accumulator.image_snapshot();
-        let mut paint = Paint::default();
-        paint.set_blend_mode(BlendMode::Src);
-        target.canvas().draw_image(&image, (0, 0), Some(&paint));
-        true
-    }
-
-    pub(crate) fn read_accumulator(&mut self, out: &mut [u8], alpha: AlphaType) -> bool {
-        let Some((accumulator, (width, height))) = &mut self.accumulator else {
-            return false;
-        };
-        let info = ImageInfo::new((*width, *height), ColorType::RGBA8888, alpha, ColorSpace::new_srgb());
-        accumulator.read_pixels(&info, out, *width as usize * 4, (0, 0))
+    pub(crate) fn blend_target(&self) -> Option<wgpu::Texture> {
+        self.blend.as_ref().map(|buffers| buffers.target.clone())
     }
 }
 
@@ -426,5 +402,17 @@ mod tests {
         assert_eq!(lane.held.len(), 1);
         lane.release_held();
         assert!(lane.borrowed.is_empty());
+    }
+
+    #[test]
+    fn the_texture_pool_keeps_the_newest_size_after_several_resizes() {
+        let Ok(mut lane) = GpuLane::open() else {
+            return;
+        };
+        for side in [8u32, 16, 24] {
+            let _textures: Vec<_> = (0..8).map(|_| lane.shared_texture((side, side))).collect();
+            lane.release_held();
+        }
+        assert_eq!(lane.pool.iter().filter(|texture| texture.width() == 24).count(), 8);
     }
 }

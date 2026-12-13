@@ -1,14 +1,17 @@
+pub mod blend;
 mod bounds;
 mod canvas;
 mod error;
 mod fonts;
 mod gpu;
+mod gpu_blend;
 mod gpu_context;
 mod gpu_lane;
 mod gpu_view;
 mod gpu_yuv;
 mod hash;
 mod images;
+mod layer_cache;
 mod painter;
 mod text;
 
