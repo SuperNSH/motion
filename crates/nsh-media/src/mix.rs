@@ -229,9 +229,6 @@ impl Limiter {
             self.window.pop_front();
         }
         self.delay.push_back(frame);
-        if index < lookahead {
-            return;
-        }
         let minimum = self.window.front().map_or(1.0, |&(_, gain)| gain);
         self.minima.push_back(minimum);
         self.minima_sum += minimum;
@@ -249,9 +246,10 @@ impl Limiter {
         if self.reduced == 0 {
             self.minima_sum = self.minima.len() as f64;
         }
-        let missing = (LIMIT_LOOKAHEAD_FRAMES + 1 - self.minima.len()) as f64;
-        let target =
-            if self.reduced == 0 { 1.0 } else { (self.minima_sum + missing) / (LIMIT_LOOKAHEAD_FRAMES + 1) as f64 };
+        if index < lookahead {
+            return;
+        }
+        let target = if self.reduced == 0 { 1.0 } else { self.minima_sum / (LIMIT_LOOKAHEAD_FRAMES + 1) as f64 };
         self.envelope = if target < self.envelope { target } else { target - (target - self.envelope) * self.release };
         let Some([left, right]) = self.delay.pop_front() else {
             return;
@@ -1025,6 +1023,23 @@ mod tests {
         let mixed = mix_all(&[clip(&first), late], 1.0);
         assert!((mixed[2 * 100] - 0.25 * MONO).abs() < 1e-6);
         assert!((mixed[2 * 30_000] - 0.75 * MONO).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_loud_sound_from_the_first_frame_is_turned_down_rather_than_clipped() {
+        let mut limiter = Limiter::new();
+        let input: Vec<f32> =
+            (0..2000).map(|frame| 1.5 * (std::f32::consts::TAU * frame as f32 / 48.0).sin()).collect();
+        for &sample in &input {
+            limiter.push([sample, sample]);
+        }
+        let mut out = Vec::new();
+        limiter.pop(limiter.ready(), &mut out);
+        let gain = limiter.ceiling as f32 / 1.5;
+        for frame in 12..480 {
+            let expected = input[frame] * gain;
+            assert!((out[frame * 2] - expected).abs() < 1e-3, "frame {frame}: {} against {expected}", out[frame * 2]);
+        }
     }
 
     #[test]
