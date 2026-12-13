@@ -1,5 +1,6 @@
 mod app_log;
 pub mod assets;
+mod audio_qa;
 mod batch;
 pub mod bundle;
 #[doc(hidden)]

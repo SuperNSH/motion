@@ -13,7 +13,7 @@ use crate::remote::{self, RemoteAccess};
 use crate::render::draft_scale;
 use crate::{
     Cancel, Crop, Driver, Encoding, Error, Extensions, FrameSpan, FramesJob, ImageFormat, MotionBlur, Progress,
-    RenderJob, Renderer, Segments, StillJob,
+    RenderJob, Renderer, Segments, StillJob, audio_qa,
     batch::{self, BatchJob},
     bundle::{CompileOptions, compile_with},
     compositions_with, doctor,
@@ -124,6 +124,62 @@ enum Cmd {
     },
     #[command(about = "Serve the commands as MCP tools over stdio: JSON-RPC, one message per line.")]
     Mcp,
+    #[command(about = "Measure a mix's loudness, list the clips playing at a time, or read a file's beats.")]
+    Audio {
+        #[command(subcommand)]
+        command: AudioCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum AudioCmd {
+    #[command(
+        about = "Measure loudness per EBU R128 / BS.1770: integrated LUFS, range, peaks, clipping, silences and each <Sequence>."
+    )]
+    Analyze(AudioAnalyzeArgs),
+    #[command(about = "List the clips playing at each time with their file time, gain, ducking, rate and pan.")]
+    At(AudioAtArgs),
+    #[command(about = "Print the tempo, the beat times and the onset times of an audio file.")]
+    Beats {
+        #[arg(help = "The audio file.")]
+        file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+struct AudioAnalyzeArgs {
+    #[arg(help = "A TSX entry or app directory, whose mix is measured, or an audio file.")]
+    input: PathBuf,
+    #[arg(long, value_parser = parse_range, help = "Measure only these frames of an entry, as render --frames takes them.")]
+    frames: Option<FrameSpan>,
+    #[arg(
+        long,
+        value_name = "PNG",
+        help = "Draw the waveform, the momentary loudness, scene lines and cues to a PNG."
+    )]
+    waveform: Option<PathBuf>,
+    #[arg(long, help = "The composition id; defaults to the first registered one.")]
+    composition: Option<String>,
+    #[arg(long, help = "A JSON object, or @file.json, merged over the composition's defaultProps.")]
+    props: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct AudioAtArgs {
+    #[arg(help = "The TSX entry: a file, or an app directory whose nsh.json names one.")]
+    entry: PathBuf,
+    #[arg(help = "Comma separated times: seconds (1.5s), milliseconds (250ms) or frames (90).")]
+    times: String,
+    #[arg(long, help = "The composition id; defaults to the first registered one.")]
+    composition: Option<String>,
+    #[arg(long, help = "A JSON object, or @file.json, merged over the composition's defaultProps.")]
+    props: Option<String>,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -1023,6 +1079,11 @@ fn command_json(command: &Cmd) -> bool {
         Cmd::Cache { command } => match command {
             CacheCmd::Info { json } | CacheCmd::Clear { json } => *json,
         },
+        Cmd::Audio { command } => match command {
+            AudioCmd::Analyze(args) => args.json,
+            AudioCmd::At(args) => args.json,
+            AudioCmd::Beats { json, .. } => *json,
+        },
         Cmd::Strip(_)
         | Cmd::Diff(_)
         | Cmd::Bench(_)
@@ -1050,7 +1111,10 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Batch(args) => Some(&args.entry),
         Cmd::Dev(args) => Some(&args.entry),
         Cmd::Preview(args) => Some(&args.entry),
-        Cmd::Init { .. }
+        Cmd::Audio { command: AudioCmd::Analyze(args) } if audio_qa::is_entry(&args.input) => Some(&args.input),
+        Cmd::Audio { command: AudioCmd::At(args) } => Some(&args.entry),
+        Cmd::Audio { .. }
+        | Cmd::Init { .. }
         | Cmd::Inspect(_)
         | Cmd::Diff(_)
         | Cmd::Skill(_)
@@ -1139,6 +1203,95 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Check(args) => run_check(args, extensions),
         Cmd::Diff(args) => run_diff(args),
         Cmd::Bench(args) => run_bench(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Audio { command } => run_audio(command, cancel, extensions).map(|()| ExitCode::SUCCESS),
+    }
+}
+
+fn run_audio(command: AudioCmd, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
+    let (report, json) = match command {
+        AudioCmd::Analyze(args) => {
+            let job = audio_qa::AnalyzeJob {
+                input: args.input,
+                frames: args.frames,
+                composition: args.composition,
+                props: parse_props(args.props.as_deref())?,
+                extensions: extensions.clone(),
+                waveform: args.waveform,
+                cancel: cancel.clone(),
+            };
+            (audio_qa::analyze_job(&job)?, args.json)
+        }
+        AudioCmd::At(args) => {
+            let job = audio_qa::AtJob {
+                entry: args.entry,
+                times: audio_qa::parse_times(&args.times).map_err(Error::invalid)?,
+                composition: args.composition,
+                props: parse_props(args.props.as_deref())?,
+                extensions: extensions.clone(),
+                cancel: cancel.clone(),
+            };
+            (audio_qa::at_job(&job)?, args.json)
+        }
+        AudioCmd::Beats { file, json } => (audio_qa::beats_job(&file)?, json),
+    };
+    if json {
+        report::emit(&report);
+    } else {
+        print_audio(&report);
+    }
+    Ok(())
+}
+
+fn print_audio(report: &Value) {
+    let number =
+        |value: &Value, unit: &str| value.as_f64().map_or_else(|| "-inf".to_owned(), |n| format!("{n:.2} {unit}"));
+    match report["command"].as_str() {
+        Some("audio analyze") => {
+            out!("integrated   {}", number(&report["integratedLufs"], "LUFS"));
+            out!("range        {}", number(&report["loudnessRangeLu"], "LU"));
+            out!("momentary    {} max", number(&report["momentaryMaxLufs"], "LUFS"));
+            out!("short-term   {} max", number(&report["shortTermMaxLufs"], "LUFS"));
+            out!("sample peak  {}", number(&report["samplePeakDbfs"], "dBFS"));
+            out!("true peak    {}", number(&report["truePeakDbtp"], "dBTP"));
+            out!("clipped      {} samples", report["clippedSamples"]);
+            for span in report["silentRanges"].as_array().into_iter().flatten() {
+                out!("silent       {}s..{}s", span["start"], span["end"]);
+            }
+            for sequence in report["sequences"].as_array().into_iter().flatten() {
+                out!(
+                    "sequence     {} {}s..{}s {}",
+                    sequence["name"].as_str().unwrap_or_default(),
+                    sequence["start"],
+                    sequence["end"],
+                    number(&sequence["integratedLufs"], "LUFS")
+                );
+            }
+            if let Some(path) = report["waveform"].as_str() {
+                out!("waveform     {path}");
+            }
+        }
+        Some("audio at") => {
+            for time in report["times"].as_array().into_iter().flatten() {
+                out!("{}s (frame {})", time["seconds"], time["frame"]);
+                for clip in time["clips"].as_array().into_iter().flatten() {
+                    out!(
+                        "  {} at {}s, {} gain, {} duck, rate {}, pan {}{}",
+                        clip["file"].as_str().unwrap_or_default(),
+                        clip["fileSeconds"],
+                        number(&clip["gainDb"], "dB"),
+                        number(&clip["duckedDb"], "dB"),
+                        clip["rate"],
+                        clip["pan"],
+                        if clip["voice"] == true { ", voice" } else { "" }
+                    );
+                }
+            }
+        }
+        _ => {
+            out!("{} BPM", report["bpm"]);
+            out!("beats   {}", report["beats"]);
+            out!("onsets  {}", report["onsets"]);
+        }
     }
 }
 

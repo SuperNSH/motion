@@ -2859,6 +2859,14 @@ fn collect_audio(
     pass: AudioPass<'_>,
     cancel: &Cancel,
 ) -> Result<(Vec<crate::MixClip>, CompositionMeta), Error> {
+    collect_audio_and_studio(bundle, pass, cancel).map(|(clips, meta, _)| (clips, meta))
+}
+
+fn collect_audio_and_studio(
+    bundle: &Bundle,
+    pass: AudioPass<'_>,
+    cancel: &Cancel,
+) -> Result<(Vec<crate::MixClip>, CompositionMeta, crate::driver::StudioInfo), Error> {
     let check = cancel.clone();
     let mut stepper = Stepper::start(
         bundle,
@@ -2879,7 +2887,7 @@ fn collect_audio(
     )?;
     let meta = stepper.meta().clone();
     if !bundle_may_emit_audio(bundle) {
-        return Ok((Vec::new(), meta));
+        return Ok((Vec::new(), meta, stepper.studio()));
     }
     for frame in 0..meta.duration_in_frames {
         if cancel.is_cancelled() {
@@ -2887,7 +2895,55 @@ fn collect_audio(
         }
         stepper.step(frame, false)?;
     }
-    Ok((stepper.mix_clips(), meta))
+    Ok((stepper.mix_clips(), meta, stepper.studio()))
+}
+
+pub(crate) struct MixRequest<'a> {
+    pub(crate) entry: &'a Path,
+    pub(crate) extensions: &'a Extensions,
+    pub(crate) props: Option<&'a Value>,
+    pub(crate) composition: Option<&'a str>,
+    pub(crate) frames: Option<FrameSpan>,
+}
+
+pub(crate) struct MixPlan {
+    pub(crate) inputs: Vec<AudioInput>,
+    pub(crate) meta: CompositionMeta,
+    pub(crate) range: FrameRange,
+    pub(crate) studio: crate::driver::StudioInfo,
+}
+
+impl MixPlan {
+    pub(crate) fn start_s(&self) -> f64 {
+        f64::from(self.range.start) / self.meta.fps
+    }
+
+    pub(crate) fn duration_s(&self) -> f64 {
+        f64::from(self.range.end - self.range.start + 1) / self.meta.fps
+    }
+}
+
+pub(crate) fn mix_plan(request: MixRequest<'_>, cancel: &Cancel) -> Result<MixPlan, Error> {
+    let bundle = compile_with(
+        request.entry,
+        &CompileOptions { extensions: request.extensions.clone(), studio: true, ..CompileOptions::default() },
+    )?;
+    let pass = AudioPass {
+        props: request.props,
+        composition: request.composition,
+        system_fonts: false,
+        motion_blur: None,
+        scale: 1.0,
+        delay_timeout: DriverOptions::default().delay_timeout,
+    };
+    let (clips, meta, studio) = collect_audio_and_studio(&bundle, pass, cancel)?;
+    let range = resolve_range(request.frames, &meta)?;
+    let start_s = f64::from(range.start) / meta.fps;
+    let duration_s = f64::from(range.end - range.start + 1) / meta.fps;
+    let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
+    let mut videos = VideoFrames::new(assets.clone(), DecoderKill::default());
+    let inputs = audio_inputs(&clips, &assets, &mut videos, start_s, duration_s)?;
+    Ok(MixPlan { inputs, meta, range, studio })
 }
 
 pub(crate) fn audio_track(

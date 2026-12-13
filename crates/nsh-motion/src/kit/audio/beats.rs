@@ -15,10 +15,32 @@ const REFINE_WINDOW: usize = 256;
 const REFINE_HOP: usize = 64;
 const REFINE_BEFORE_SECONDS: f64 = 0.06;
 const REFINE_AFTER_SECONDS: f64 = 0.06;
+const ONSET_THRESHOLD: f32 = 0.1;
+const ONSET_WINDOW: usize = 8;
+const ONSET_MIN_GAP_SECONDS: f64 = 0.05;
 
 pub(super) struct Beats {
     pub(super) bpm: f64,
     pub(super) times: Vec<f64>,
+}
+
+pub(crate) fn onsets(samples: &[f32], rate: u32) -> Vec<f64> {
+    let envelope = onset_envelope(samples, rate);
+    let flux = &envelope.flux;
+    let min_gap = (ONSET_MIN_GAP_SECONDS * f64::from(rate) / HOP as f64).ceil() as usize;
+    let mut frames: Vec<usize> = Vec::new();
+    for (frame, &value) in flux.iter().enumerate() {
+        let before = frame.checked_sub(1).map_or(0.0, |earlier| flux[earlier]);
+        let after = flux.get(frame + 1).copied().unwrap_or(0.0);
+        let around = &flux[frame.saturating_sub(ONSET_WINDOW)..(frame + ONSET_WINDOW + 1).min(flux.len())];
+        let local = around.iter().sum::<f32>() / around.len() as f32;
+        let peak = value >= before && value >= after && value > ONSET_THRESHOLD && value > local + ONSET_THRESHOLD;
+        if envelope.audible[frame] && peak && frames.last().is_none_or(|&last| frame - last >= min_gap) {
+            frames.push(frame);
+        }
+    }
+    let times: Vec<f64> = frames.iter().map(|&frame| frame as f64 * HOP as f64 / f64::from(rate)).collect();
+    refine(samples, rate, &times)
 }
 
 pub(super) fn track(samples: &[f32], rate: u32) -> Beats {
@@ -244,6 +266,16 @@ mod tests {
         let beats = track(&samples, RATE);
         assert!(!beats.times.is_empty());
         assert!(beats.times.iter().all(|&time| time < 4.0), "{:?}", beats.times);
+    }
+
+    #[test]
+    fn every_click_is_one_onset_at_its_start() {
+        let found = onsets(&clicks(120.0, 4.0), RATE);
+        assert_eq!(found.len(), 8, "{found:?}");
+        for (onset, click) in found.iter().zip((0..8).map(|k| f64::from(k) * 0.5)) {
+            assert!((onset - click).abs() < 0.015, "{onset} for the click at {click}");
+        }
+        assert!(onsets(&vec![0f32; RATE as usize], RATE).is_empty());
     }
 
     #[test]

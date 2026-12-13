@@ -1357,3 +1357,133 @@ fn types_line(guide: &str) -> BTreeSet<String> {
     }
     names
 }
+
+fn make_tone(path: &Path, source: &str) -> bool {
+    Command::new(nsh_media::ffmpeg_binary())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", source, "-ac", "2", "-ar", "48000"])
+        .arg(path)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn last_json(output: &Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_str(stdout.lines().last().expect("a result line")).expect("JSON")
+}
+
+fn ffmpeg_integrated(path: &Path) -> f64 {
+    let measured = Command::new(nsh_media::ffmpeg_binary())
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(path)
+        .args(["-af", "ebur128", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&measured.stderr);
+    let summary = stderr.split("Integrated loudness:").nth(1).expect("a summary");
+    let line = summary.lines().find(|line| line.contains("I:")).expect("an I line");
+    line.split("I:").nth(1).unwrap().trim().trim_end_matches("LUFS").trim().parse().unwrap()
+}
+
+#[test]
+fn audio_analyze_measures_a_file_like_ffmpeg_ebur128() {
+    let dir = scratch("audio-analyze");
+    let tone = dir.path().join("tone.wav");
+    if !make_tone(&tone, "aevalsrc=0.3*sin(2*PI*997*t)|0.1*sin(2*PI*440*t):s=48000:d=6") {
+        return;
+    }
+    let report = last_json(&run(Command::new(binary()).args(["audio", "analyze"]).arg(&tone).arg("--json")));
+    assert_eq!(report["command"], "audio analyze");
+    let ours = report["integratedLufs"].as_f64().expect("a level");
+    let theirs = ffmpeg_integrated(&tone);
+    assert!((ours - theirs).abs() <= 0.2, "ours {ours} LUFS, ffmpeg {theirs} LUFS");
+    assert_eq!(report["clippedSamples"], 0);
+    assert!((report["samplePeakDbfs"].as_f64().unwrap() - 20.0 * 0.3f64.log10()).abs() < 0.05, "{report}");
+}
+
+fn write_mix_entry(dir: &Path) -> PathBuf {
+    let entry = dir.join("video.tsx");
+    std::fs::write(
+        &entry,
+        r#"import { mount } from "nsh";
+import { Audio, Composition, Sequence } from "nsh-motion";
+
+function Scene() {
+  return (
+    <>
+      <Audio src="music.wav" duckUnderVoice />
+      <Sequence name="Intro" from={0} durationInFrames={30}>
+        <Audio src="voice.wav" voice from={6} trimEnd={0.5} />
+      </Sequence>
+    </>
+  );
+}
+
+mount(() => <Composition id="main" width={320} height={180} fps={30} durationInFrames={90} component={Scene} />);
+"#,
+    )
+    .unwrap();
+    entry
+}
+
+#[test]
+fn audio_analyze_breaks_an_entry_down_by_sequence_and_draws_its_waveform() {
+    let dir = scratch("audio-entry");
+    if !make_tone(&dir.path().join("music.wav"), "sine=frequency=440:duration=4")
+        || !make_tone(&dir.path().join("voice.wav"), "sine=frequency=880:duration=1")
+    {
+        return;
+    }
+    let entry = write_mix_entry(dir.path());
+    let png = dir.path().join("wave.png");
+    let report = last_json(&run(Command::new(binary())
+        .args(["audio", "analyze"])
+        .arg(&entry)
+        .args(["--frames", "0-59", "--json", "--waveform"])
+        .arg(&png)));
+    assert!((report["seconds"].as_f64().unwrap() - 2.0).abs() < 0.01, "{report}");
+    let sequences = report["sequences"].as_array().expect("sequences");
+    assert_eq!(sequences.len(), 1, "{report}");
+    assert_eq!(sequences[0]["name"], "Intro");
+    assert_eq!(sequences[0]["end"], 1.0);
+    assert!(report["integratedLufs"].as_f64().is_some(), "{report}");
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&png).expect("the waveform")));
+    let info = decoder.read_info().unwrap();
+    assert_eq!((info.info().width, info.info().height), (1600, 420));
+}
+
+#[test]
+fn audio_at_lists_the_clips_playing_with_their_file_time_and_duck() {
+    let dir = scratch("audio-at");
+    if !make_tone(&dir.path().join("music.wav"), "sine=frequency=440:duration=4")
+        || !make_tone(&dir.path().join("voice.wav"), "sine=frequency=880:duration=1")
+    {
+        return;
+    }
+    let entry = write_mix_entry(dir.path());
+    let report = last_json(&run(Command::new(binary()).args(["audio", "at"]).arg(&entry).args(["0.1s,15", "--json"])));
+    let times = report["times"].as_array().expect("times");
+    assert_eq!(times.len(), 2);
+    assert_eq!(times[0]["clips"].as_array().unwrap().len(), 1, "only the music before the voice: {report}");
+    let under = times[1]["clips"].as_array().unwrap();
+    assert_eq!(under.len(), 2, "{report}");
+    let music = under.iter().find(|clip| clip["voice"] == false).expect("the music");
+    let voice = under.iter().find(|clip| clip["voice"] == true).expect("the voice");
+    assert_eq!(music["fileSeconds"], 0.5);
+    assert_eq!(music["duckedDb"], -12.0);
+    assert_eq!(voice["fileSeconds"], 0.3);
+    assert_eq!(voice["duckedDb"], 0.0);
+}
+
+#[test]
+fn audio_beats_prints_the_tempo_beats_and_onsets_of_a_file() {
+    let clicks = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audio_data/clicks-120.wav");
+    let output = run(Command::new(binary()).args(["audio", "beats"]).arg(&clicks).arg("--json"));
+    if !output.status.success() && String::from_utf8_lossy(&output.stderr).contains("ffmpeg") {
+        return;
+    }
+    let report = last_json(&output);
+    assert!((report["bpm"].as_f64().unwrap() - 120.0).abs() < 1.0, "{report}");
+    assert!(report["beats"].as_array().unwrap().len() >= 4, "{report}");
+    assert!(report["onsets"].as_array().unwrap().len() >= 4, "{report}");
+}

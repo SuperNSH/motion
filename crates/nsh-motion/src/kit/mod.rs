@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::assets::AssetResolver;
 
-mod audio;
+pub(crate) mod audio;
 mod code;
 mod fonts;
 mod lottie;

@@ -9,7 +9,7 @@ use nsh_scene::display::{DisplayItem, DisplayList, LayerBlend, LayerFilter, Pain
 use serde_json::{Map, Value, json};
 
 use crate::{
-    DriverOptions, Error, Extensions, RenderJob, StillJob,
+    Cancel, DriverOptions, Error, Extensions, RenderJob, StillJob, audio_qa,
     bundle::{CompileOptions, compile_with},
     cli::{default_codec, parse_range, still_format},
     compositions_with, doctor, render,
@@ -257,6 +257,37 @@ fn tools() -> Value {
                 "additionalProperties": false,
             },
         },
+        {
+            "name": "audio_analyze",
+            "description": "Measure the loudness of a composition's mix or an audio file per EBU R128: integrated LUFS, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each <Sequence>. Optionally draws a waveform PNG.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entry": { "type": "string", "description": "The TSX entry or app directory, or an audio file." },
+                    "frames": { "type": "string", "description": "Frames of an entry to measure, such as 30-59 or 1.5s..4s." },
+                    "waveform": { "type": "string", "description": "A .png to draw the waveform and loudness curve to." },
+                    "composition": { "type": "string" },
+                    "props": { "type": "object" },
+                },
+                "required": ["entry"],
+                "additionalProperties": false,
+            },
+        },
+        {
+            "name": "audio_at",
+            "description": "List the clips playing at given times of a composition: file, file time, gain, voice, ducking, rate and pan.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "entry": { "type": "string" },
+                    "times": { "type": "string", "description": "Comma separated: seconds (1.5s), milliseconds (250ms) or frames (90)." },
+                    "composition": { "type": "string" },
+                    "props": { "type": "object" },
+                },
+                "required": ["entry", "times"],
+                "additionalProperties": false,
+            },
+        },
     ])
 }
 
@@ -280,11 +311,13 @@ fn call(params: &Value, cwd: &Path, extensions: &Extensions) -> Result<Value, (i
         "inspect" => inspect_tool(&arguments, cwd, extensions),
         "doctor" => doctor_tool(),
         "skill" => skill_tool(&arguments),
+        "audio_analyze" => audio_analyze_tool(&arguments, cwd, extensions),
+        "audio_at" => audio_at_tool(&arguments, cwd, extensions),
         other => {
             return Err((
                 INVALID_PARAMS,
                 format!(
-                    "no tool named {other}; the tools are compositions, still, render, strip, check, diff, inspect, doctor, skill"
+                    "no tool named {other}; the tools are compositions, still, render, strip, check, diff, inspect, doctor, skill, audio_analyze, audio_at"
                 ),
             ));
         }
@@ -348,6 +381,35 @@ fn render_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result
     create_parent(&output)?;
     let summary = render(&job, |_| {}).map_err(|error| error.to_string())?;
     Ok(report::render(&summary).to_string())
+}
+
+fn audio_analyze_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
+    let waveform = optional_text(arguments, "waveform")?.map(|raw| confined(cwd, raw, false)).transpose()?;
+    if let Some(path) = &waveform {
+        create_parent(path)?;
+    }
+    let job = audio_qa::AnalyzeJob {
+        input: confined(cwd, required_text(arguments, "entry")?, true)?,
+        frames: optional_text(arguments, "frames")?.map(parse_range).transpose()?,
+        composition: optional_text(arguments, "composition")?.map(str::to_owned),
+        props: props_argument(arguments)?,
+        extensions: extensions.clone(),
+        waveform,
+        cancel: Cancel::new(),
+    };
+    audio_qa::analyze_job(&job).map(|report| report.to_string()).map_err(|error| error.to_string())
+}
+
+fn audio_at_tool(arguments: &Value, cwd: &Path, extensions: &Extensions) -> Result<String, String> {
+    let job = audio_qa::AtJob {
+        entry: confined(cwd, required_text(arguments, "entry")?, true)?,
+        times: audio_qa::parse_times(required_text(arguments, "times")?)?,
+        composition: optional_text(arguments, "composition")?.map(str::to_owned),
+        props: props_argument(arguments)?,
+        extensions: extensions.clone(),
+        cancel: Cancel::new(),
+    };
+    audio_qa::at_job(&job).map(|report| report.to_string()).map_err(|error| error.to_string())
 }
 
 fn skill_tool(arguments: &Value) -> Result<String, String> {
@@ -1015,7 +1077,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_offers_all_nine_tools() {
+    fn tools_list_offers_all_eleven_tools() {
         let response = reply(&request("tools/list", json!({})));
         let names: Vec<&str> = response["result"]["tools"]
             .as_array()
@@ -1023,7 +1085,22 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str())
             .collect();
-        assert_eq!(names, ["compositions", "still", "render", "strip", "check", "diff", "inspect", "doctor", "skill"]);
+        assert_eq!(
+            names,
+            [
+                "compositions",
+                "still",
+                "render",
+                "strip",
+                "check",
+                "diff",
+                "inspect",
+                "doctor",
+                "skill",
+                "audio_analyze",
+                "audio_at"
+            ]
+        );
     }
 
     #[test]
@@ -1104,6 +1181,35 @@ mod tests {
         let text = resp["result"]["content"][0]["text"].as_str().expect("text");
         let body = if is_error { Value::String(text.to_owned()) } else { serde_json::from_str(text).expect("json") };
         (is_error, body)
+    }
+
+    #[test]
+    fn audio_tools_measure_a_file_and_list_the_clips_at_a_time() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let made = std::process::Command::new(nsh_media::ffmpeg_binary())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-ac", "2"])
+            .arg(dir.path().join("tone.wav"))
+            .status()
+            .is_ok_and(|status| status.success());
+        if !made {
+            return;
+        }
+        let (is_error, report) =
+            call_in(dir.path(), "audio_analyze", json!({ "entry": "tone.wav", "waveform": "w.png" }));
+        assert!(!is_error, "{report}");
+        assert!(report["integratedLufs"].as_f64().is_some(), "{report}");
+        assert!(dir.path().join("w.png").is_file());
+        std::fs::write(
+            dir.path().join("video.tsx"),
+            "import { mount } from \"nsh\";\nimport { Audio, Composition } from \"nsh-motion\";\n\nfunction Scene() {\n  return <Audio src=\"tone.wav\" from={15} />;\n}\n\nmount(() => <Composition id=\"main\" width={320} height={180} fps={30} durationInFrames={60} component={Scene} />);\n",
+        )
+        .unwrap();
+        let (is_error, report) = call_in(dir.path(), "audio_at", json!({ "entry": "video.tsx", "times": "0.25s,30" }));
+        assert!(!is_error, "{report}");
+        assert_eq!(report["times"][0]["clips"].as_array().expect("clips").len(), 0, "{report}");
+        assert_eq!(report["times"][1]["clips"][0]["fileSeconds"], 0.5, "{report}");
+        let (is_error, _) = call_in(dir.path(), "audio_at", json!({ "entry": "video.tsx", "times": "soon" }));
+        assert!(is_error);
     }
 
     fn write_moving_scene(dir: &Path, text_x: &str) -> PathBuf {
