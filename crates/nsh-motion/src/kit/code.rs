@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 
 use serde_json::{Value, json};
-use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 use super::Kit;
 
@@ -26,6 +26,60 @@ const KINDS: &[(&str, &str)] = &[
     ("entity.name.function", "function"),
     ("support.function", "function"),
     ("punctuation", "punctuation"),
+];
+
+const WIDE_RANGES: &[(u32, u32)] = &[
+    (0x1100, 0x115f),
+    (0x231a, 0x231b),
+    (0x23e9, 0x23ec),
+    (0x23f0, 0x23f0),
+    (0x23f3, 0x23f3),
+    (0x25fd, 0x25fe),
+    (0x2614, 0x2615),
+    (0x2648, 0x2653),
+    (0x267f, 0x267f),
+    (0x2693, 0x2693),
+    (0x26a1, 0x26a1),
+    (0x26aa, 0x26ab),
+    (0x26bd, 0x26be),
+    (0x26c4, 0x26c5),
+    (0x26ce, 0x26ce),
+    (0x26d4, 0x26d4),
+    (0x26ea, 0x26ea),
+    (0x26f2, 0x26f3),
+    (0x26f5, 0x26f5),
+    (0x26fa, 0x26fa),
+    (0x26fd, 0x26fd),
+    (0x2705, 0x2705),
+    (0x270a, 0x270b),
+    (0x2728, 0x2728),
+    (0x274c, 0x274c),
+    (0x274e, 0x274e),
+    (0x2753, 0x2755),
+    (0x2757, 0x2757),
+    (0x2795, 0x2797),
+    (0x27b0, 0x27b0),
+    (0x27bf, 0x27bf),
+    (0x2b1b, 0x2b1c),
+    (0x2b50, 0x2b50),
+    (0x2b55, 0x2b55),
+    (0x2e80, 0x303e),
+    (0x3041, 0x33ff),
+    (0x3400, 0x4dbf),
+    (0x4e00, 0x9fff),
+    (0xa000, 0xa4cf),
+    (0xac00, 0xd7a3),
+    (0xf900, 0xfaff),
+    (0xfe10, 0xfe19),
+    (0xfe30, 0xfe6f),
+    (0xff00, 0xff60),
+    (0xffe0, 0xffe6),
+    (0x1f300, 0x1f64f),
+    (0x1f680, 0x1f6ff),
+    (0x1f7e0, 0x1f7eb),
+    (0x1f90c, 0x1f9ff),
+    (0x1fa70, 0x1faff),
+    (0x20000, 0x3fffd),
 ];
 
 pub(super) fn run(name: &str, args: &Value, _kit: &Kit) -> Option<Result<Value, String>> {
@@ -115,12 +169,31 @@ fn push_token(tokens: &mut Vec<(String, &'static str)>, text: &str, stack: &Scop
     }
 }
 
-fn kind_of(stack: &ScopeStack) -> &'static str {
-    stack.as_slice().iter().find_map(|scope| kind_of_scope(&(*scope).build_string())).unwrap_or(PLAIN)
+fn kind_scopes() -> &'static [(Scope, &'static str)] {
+    static SCOPES: OnceLock<Vec<(Scope, &'static str)>> = OnceLock::new();
+    SCOPES.get_or_init(|| {
+        KINDS
+            .iter()
+            .map(|(prefix, kind)| (Scope::new(prefix).expect("a kind prefix is a valid scope"), *kind))
+            .collect()
+    })
 }
 
-fn kind_of_scope(scope: &str) -> Option<&'static str> {
-    KINDS.iter().find(|(prefix, _)| scope.starts_with(prefix)).map(|(_, kind)| *kind)
+fn kind_of(stack: &ScopeStack) -> &'static str {
+    let scopes = kind_scopes();
+    stack
+        .as_slice()
+        .iter()
+        .find_map(|scope| scopes.iter().find(|(prefix, _)| prefix.is_prefix_of(*scope)).map(|(_, kind)| *kind))
+        .unwrap_or(PLAIN)
+}
+
+fn column_of(character: char) -> usize {
+    let code = u32::from(character);
+    if code < WIDE_RANGES[0].0 {
+        return 1;
+    }
+    if WIDE_RANGES.iter().any(|&(first, last)| (first..=last).contains(&code)) { 2 } else { 1 }
 }
 
 fn expand_tabs(line: &str) -> String {
@@ -133,7 +206,7 @@ fn expand_tabs(line: &str) -> String {
             column += width;
         } else {
             out.push(character);
-            column += 1;
+            column += column_of(character);
         }
     }
     out
@@ -182,6 +255,13 @@ mod tests {
         assert_eq!(expand_tabs("a\tb"), "a   b");
         assert_eq!(expand_tabs("abcd\te"), "abcd    e");
         assert_eq!(expand_tabs("\t\tx"), "        x");
+    }
+
+    #[test]
+    fn a_wide_character_takes_two_columns_before_a_tab() {
+        assert_eq!(expand_tabs("漢\tx"), "漢  x");
+        assert_eq!(expand_tabs("😀a\tx"), "😀a x");
+        assert_eq!(expand_tabs("é\tx"), "é   x");
     }
 
     #[test]
