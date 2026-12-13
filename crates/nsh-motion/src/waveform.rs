@@ -31,12 +31,14 @@ pub(crate) fn wav_waveform(bytes: &[u8], buckets: usize) -> Result<Waveform, Str
         let (peak, mean_square) = if frames == 0 {
             (0.0f32, 0.0f64)
         } else {
-            let start = (bucket * frames / buckets).min(frames - 1);
-            let end = ((bucket + 1) * frames / buckets).clamp(start + 1, frames);
+            let at = |bucket: usize| (bucket as u64 * frames as u64 / buckets as u64) as usize;
+            let start = at(bucket).min(frames - 1);
+            let end = at(bucket + 1).clamp(start + 1, frames);
             let mut peak = 0.0f32;
             let mut sum = 0.0f64;
             for sample in data[start * block..end * block].chunks_exact(width) {
-                let value = read_sample(layout, sample).clamp(-1.0, 1.0);
+                let raw = read_sample(layout, sample);
+                let value = if raw.is_finite() { raw.clamp(-1.0, 1.0) } else { 0.0 };
                 peak = peak.max(value.abs());
                 sum += f64::from(value) * f64::from(value);
             }
@@ -160,6 +162,15 @@ mod tests {
         let waveform = wav_waveform(&wav(3, 1, 4, 32, &data), 2).expect("a waveform");
         assert_eq!(waveform.peaks, [1.0, 0.0]);
         assert_eq!(waveform.duration_s, 1.0);
+    }
+
+    #[test]
+    fn samples_that_are_not_finite_count_as_silence() {
+        let data: Vec<u8> =
+            [f32::NAN, f32::INFINITY, 0.5, 0.5].iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        let waveform = wav_waveform(&wav(3, 1, 4, 32, &data), 2).expect("a waveform");
+        assert_eq!(waveform.peaks, [0.0, 0.5]);
+        assert_eq!(waveform.rms, [0.0, 0.5]);
     }
 
     #[test]
