@@ -2,6 +2,7 @@ mod app_log;
 pub mod assets;
 mod batch;
 pub mod bundle;
+pub mod capture;
 #[doc(hidden)]
 pub mod cli;
 mod doctor;
