@@ -722,10 +722,10 @@ struct RunOutcome {
     audio_left_out: bool,
 }
 
-const LEFT_OUT: [&str; 6] =
+pub(crate) const LEFT_OUT: [&str; 6] =
     ["Component", "ComponentProps", "NativeProps", "GpuView", "Navigation header", "unsupported style effects"];
 
-fn left_out(views: impl Fn(&str) -> usize) -> Vec<(String, u64)> {
+pub(crate) fn left_out(views: impl Fn(&str) -> usize) -> Vec<(String, u64)> {
     LEFT_OUT
         .iter()
         .filter_map(|kind| {

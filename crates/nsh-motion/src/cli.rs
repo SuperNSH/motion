@@ -1871,6 +1871,9 @@ fn print_check(report: &review::CheckReport) {
         let when = finding.frames.map_or_else(String::new, |range| span_label(range.start, range.end));
         let node = finding.node.as_ref().map_or_else(String::new, |name| format!("{name:?}: "));
         out!("  {:<7} {:<11} {:<13} {node}{}", finding.severity.as_str(), finding.code, when, finding.message);
+        if let Some(fix) = &finding.fix {
+            out!("  {:<33} fix: {fix}", "");
+        }
         if let Some(path) = &finding.snapshot {
             out!("  {:<33} snapshot {}", "", path.display());
         }
@@ -1887,7 +1890,7 @@ pub(crate) fn check_json(report: &review::CheckReport) -> Value {
         .findings
         .iter()
         .map(|finding| {
-            json!({
+            let mut entry = json!({
                 "code": finding.code,
                 "severity": finding.severity.as_str(),
                 "frames": finding.frames.map(|range| json!({ "start": range.start, "end": range.end })),
@@ -1896,7 +1899,11 @@ pub(crate) fn check_json(report: &review::CheckReport) -> Value {
                 "crop": finding.region.map(|area| format!("{},{},{},{}", area.x, area.y, area.width, area.height)),
                 "suggestedColor": finding.suggested_color,
                 "snapshot": finding.snapshot.as_ref().map(|path| path.display().to_string()),
-            })
+            });
+            if let Some(fix) = &finding.fix {
+                entry["fix"] = json!(fix);
+            }
+            entry
         })
         .collect();
     json!({

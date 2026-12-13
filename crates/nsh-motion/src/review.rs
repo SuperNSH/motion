@@ -19,8 +19,8 @@ use crate::{
     bundle::{CompileOptions, compile_with},
     driver::CompositionMeta,
     render::{
-        FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup, Stepper, render as render_video,
-        resolve_media,
+        FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup, Stepper, left_out,
+        render as render_video, resolve_media,
     },
     timespec::{Loader, TimeList, TimeRange, Timeline},
 };
@@ -68,6 +68,7 @@ const E_AUDIO_PAST_END: &str = "MOTION_E002";
 const E_OVERLAP: &str = "MOTION_E003";
 const E_NOT_FINITE: &str = "MOTION_E004";
 const E_AUDIO_UNREADABLE: &str = "MOTION_E005";
+const E_LEFT_OUT: &str = "MOTION_E006";
 const W_BLANK: &str = "MOTION_W001";
 const W_FROZEN: &str = "MOTION_W002";
 const W_POP: &str = "MOTION_W003";
@@ -335,11 +336,22 @@ pub struct Finding {
     pub region: Option<Crop>,
     pub suggested_color: Option<String>,
     pub snapshot: Option<PathBuf>,
+    pub fix: Option<String>,
 }
 
 impl Finding {
     fn new(code: &'static str, severity: Severity, frames: Option<FrameRange>, message: String) -> Self {
-        Self { code, severity, frames, node: None, message, region: None, suggested_color: None, snapshot: None }
+        Self {
+            code,
+            severity,
+            frames,
+            node: None,
+            message,
+            region: None,
+            suggested_color: None,
+            snapshot: None,
+            fix: None,
+        }
     }
 
     fn with_node(mut self, node: impl Into<String>) -> Self {
@@ -349,6 +361,11 @@ impl Finding {
 
     fn with_region(mut self, region: Option<Crop>) -> Self {
         self.region = region;
+        self
+    }
+
+    fn with_fix(mut self, fix: String) -> Self {
+        self.fix = Some(fix);
         self
     }
 }
@@ -517,10 +534,16 @@ pub fn check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport
         &session.stepper.audio_clips(),
         &session.stepper.assets(),
         f64::from(total) / fps,
-        1.0 / fps,
+        fps,
         &mut findings,
     );
+    findings.extend(left_out_findings(|kind| session.stepper.views_left_out(kind)));
     drop(session);
+    for finding in &mut findings {
+        if finding.fix.is_none() {
+            finding.fix = fix_for(finding);
+        }
+    }
     findings.sort_by_key(|finding| (finding.frames.map_or(0, |range| range.start), finding.code));
     if let Some(dir) = &options.snapshots {
         write_snapshots(source, dir, geometry, &mut findings)?;
@@ -706,13 +729,8 @@ fn runs(flags: &[bool]) -> Vec<(usize, usize)> {
     found
 }
 
-fn audio_findings(
-    clips: &[AudioClip],
-    assets: &AssetResolver,
-    duration: f64,
-    tolerance: f64,
-    findings: &mut Vec<Finding>,
-) {
+fn audio_findings(clips: &[AudioClip], assets: &AssetResolver, duration: f64, fps: f64, findings: &mut Vec<Finding>) {
+    let tolerance = 1.0 / fps;
     let mut latest: Option<f64> = None;
     let mut any_looped = false;
     for clip in clips {
@@ -791,6 +809,7 @@ fn audio_findings(
             let bounded = clip.end_s.is_some() || clip.trim_end_s.is_some();
             let (code, severity) =
                 if bounded { (E_AUDIO_PAST_END, Severity::Error) } else { (W_AUDIO_CUT, Severity::Warning) };
+            let trim_end = clip.trim_start_s + (duration - clip.start_s).max(0.0) * clip.playback_rate;
             findings.push(
                 Finding::new(
                     code,
@@ -801,7 +820,11 @@ fn audio_findings(
                         end - duration
                     ),
                 )
-                .with_node(clip.src.clone()),
+                .with_node(clip.src.clone())
+                .with_fix(format!(
+                    "set trimEnd={trim_end:.2} on the clip, or raise durationInFrames to {}",
+                    (end * fps).ceil() as u64
+                )),
             );
         }
         latest = Some(latest.map_or(end, |value| value.max(end)));
@@ -810,13 +833,68 @@ fn audio_findings(
         && !any_looped
         && end < duration - tolerance
     {
-        findings.push(Finding::new(
-            W_AUDIO_SHORT,
-            Severity::Warning,
-            None,
-            format!("the audio ends {:.2}s before the video ends ({duration:.2}s)", duration - end),
-        ));
+        findings.push(
+            Finding::new(
+                W_AUDIO_SHORT,
+                Severity::Warning,
+                None,
+                format!("the audio ends {:.2}s before the video ends ({duration:.2}s)", duration - end),
+            )
+            .with_fix(format!(
+                "add loop to the <Audio>, lengthen the audio, or lower durationInFrames to {}",
+                (end * fps).ceil() as u64
+            )),
+        );
     }
+}
+
+fn left_out_findings(views: impl Fn(&str) -> usize) -> Vec<Finding> {
+    left_out(views)
+        .into_iter()
+        .filter(|(kind, _)| kind != "unsupported style effects")
+        .map(|(kind, count)| {
+            let fix = if kind == "GpuView" {
+                "register a renderer for the gpuView, or draw it with a <Shader>"
+            } else if kind == "Navigation header" {
+                "hide the navigation header and draw its title as <Text> inside the screen"
+            } else {
+                "use nsh-motion's <Video> or <Img>, which are painted, in place of nsh's <WebView>, <Video> or a native component"
+            };
+            Finding::new(
+                E_LEFT_OUT,
+                Severity::Error,
+                None,
+                format!("{count} {kind} view{} not painted, so the video shows nothing there", if count == 1 { " is" } else { "s are" }),
+            )
+            .with_node(kind)
+            .with_fix(fix.to_owned())
+        })
+        .collect()
+}
+
+fn fix_for(finding: &Finding) -> Option<String> {
+    let fix = match finding.code {
+        E_CLIPPED | W_CLIPPED => {
+            "shrink the fontSize, give the text a maxWidth so it wraps, or move it in from the edge"
+        }
+        E_AUDIO_PAST_END => "lower trimEnd, or end the clip's <Sequence> with the composition",
+        E_OVERLAP => "move one text box, or fade one out before the other comes in",
+        E_NOT_FINITE => "guard divisions by a zero width, height or range in layout math and interpolate() inputs",
+        E_AUDIO_UNREADABLE => "point src at an audio file ffprobe reads, relative to the entry or under public/",
+        W_BLACK => "draw the first scene's background or title on frame 0 so its thumbnail is not black",
+        W_CONTRAST => {
+            return Some(finding.suggested_color.as_ref().map_or_else(
+                || format!("change the text or background color to reach {MIN_CONTRAST}:1"),
+                |color| format!("set the text color to {color}"),
+            ));
+        }
+        W_GLYPH => {
+            "add a font that draws these characters with `nsh-motion fonts add` and registerFont, or replace them"
+        }
+        W_AUDIO_SILENT => "raise the volume, move trimStart onto the sound, or remove the clip",
+        _ => return None,
+    };
+    Some(fix.to_owned())
 }
 
 struct Note {
@@ -826,11 +904,12 @@ struct Note {
     detail: String,
     message: String,
     region: Option<Edges>,
+    fix: Option<String>,
 }
 
 impl Note {
     fn warning(code: &'static str, message: String) -> Self {
-        Self { code, severity: Severity::Warning, node: None, detail: String::new(), message, region: None }
+        Self { code, severity: Severity::Warning, node: None, detail: String::new(), message, region: None, fix: None }
     }
 
     fn error(code: &'static str, message: String) -> Self {
@@ -851,6 +930,11 @@ impl Note {
         self.region = region;
         self
     }
+
+    fn fix(mut self, fix: String) -> Self {
+        self.fix = Some(fix);
+        self
+    }
 }
 
 struct Ledger {
@@ -866,7 +950,7 @@ impl Ledger {
     }
 
     fn note(&mut self, frame: u32, note: Note) -> usize {
-        let Note { code, severity, node, detail, message, region } = note;
+        let Note { code, severity, node, detail, message, region, fix } = note;
         let key = (code, node.clone(), detail);
         if let Some(&index) = self.open.get(&key) {
             let finding = &mut self.findings[index];
@@ -885,6 +969,7 @@ impl Ledger {
         let mut finding = Finding::new(code, severity, Some(FrameRange { start: frame, end: frame }), message);
         finding.node = node;
         finding.region = region.map(edges_crop);
+        finding.fix = fix;
         self.findings.push(finding);
         self.findings.len() - 1
     }
@@ -964,7 +1049,8 @@ fn check_text(
                 SMALL_TEXT_SHARE * 100.0,
                 canvas.height
             );
-            ledger.note(frame, Note::warning(W_SMALL, message).node(node.clone()).region(shown));
+            let fix = format!("raise the fontSize to at least {:.0}px", (SMALL_TEXT_SHARE * canvas.height * unit).ceil());
+            ledger.note(frame, Note::warning(W_SMALL, message).node(node.clone()).region(shown).fix(fix));
         }
         let missing = text.missing(&place.text);
         if !missing.is_empty() {
@@ -998,9 +1084,18 @@ fn check_text(
                     (1.0 - 2.0 * SAFE_MARGIN) * 100.0,
                     sides.join(", ")
                 );
+                let fix = format!(
+                    "keep the text {:.0}px in from the {} edge",
+                    (SAFE_MARGIN * canvas.width.min(canvas.height) * unit).ceil(),
+                    sides.join(" and ")
+                );
                 ledger.note(
                     frame,
-                    Note::warning(W_SAFE_AREA, message).node(node.clone()).detail(sides.join(",")).region(shown),
+                    Note::warning(W_SAFE_AREA, message)
+                        .node(node.clone())
+                        .detail(sides.join(","))
+                        .region(shown)
+                        .fix(fix),
                 );
             }
         }
@@ -1008,7 +1103,9 @@ fn check_text(
             && in_caption_zone(visible_area, canvas.height, zone)
         {
             let message = format!("text sits in the bottom {:.0}% kept clear for captions", zone * 100.0);
-            ledger.note(frame, Note::warning(W_CAPTION_ZONE, message).node(node.clone()).region(shown));
+            let fix =
+                format!("move the text so its bottom edge sits above y={:.0}", (canvas.height * (1.0 - zone) * unit).floor());
+            ledger.note(frame, Note::warning(W_CAPTION_ZONE, message).node(node.clone()).region(shown).fix(fix));
         }
         if place.opacity >= OPAQUE_TEXT
             && let Some(color) = place.color
@@ -1173,7 +1270,11 @@ impl Reading {
                         message,
                     )
                     .with_node(node_name(text))
-                    .with_region(shown.bounds.map(edges_crop)),
+                    .with_region(shown.bounds.map(edges_crop))
+                    .with_fix(format!(
+                        "keep it on screen for at least {} frames, or cut it to fewer words",
+                        (floor * fps).ceil() as u64
+                    )),
                 );
             }
         }

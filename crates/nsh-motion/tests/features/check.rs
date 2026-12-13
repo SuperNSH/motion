@@ -96,6 +96,7 @@ fn text_past_the_frame_edge_is_an_error_naming_the_text() {
     let report = check(fixture("clipped.tsx"));
     let finding = one(&report, "MOTION_E001", Severity::Error);
     assert_eq!(finding.node.as_deref(), Some("Overflowing title"));
+    assert!(finding.fix.as_deref().is_some_and(|fix| fix.contains("maxWidth")), "{:?}", finding.fix);
     assert_eq!(report.errors(), 1);
 }
 
@@ -104,12 +105,23 @@ fn text_under_two_percent_of_the_height_is_a_warning() {
     let report = check(fixture("small-text.tsx"));
     let finding = one(&report, "MOTION_W005", Severity::Warning);
     assert_eq!(finding.node.as_deref(), Some("tiny text"));
+    assert_eq!(finding.fix.as_deref(), Some("raise the fontSize to at least 4px"));
 }
 
 #[test]
 fn low_contrast_text_is_a_warning() {
     let report = check(fixture("low-contrast.tsx"));
-    one(&report, "MOTION_W006", Severity::Warning);
+    let finding = one(&report, "MOTION_W006", Severity::Warning);
+    let color = finding.suggested_color.as_deref().expect("a passing color");
+    assert_eq!(finding.fix, Some(format!("set the text color to {color}")));
+}
+
+#[test]
+fn a_web_view_from_nsh_is_an_unpainted_error_with_a_fix() {
+    let report = check(fixture("web-view.tsx"));
+    let finding = one(&report, "MOTION_E006", Severity::Error);
+    assert!(finding.message.contains("not painted"), "{}", finding.message);
+    assert!(finding.fix.as_deref().is_some_and(|fix| fix.contains("<Video>")), "{:?}", finding.fix);
 }
 
 #[test]
@@ -163,7 +175,8 @@ fn text_that_slides_in_from_off_the_edge_is_a_warning_not_an_error() {
 #[test]
 fn a_black_first_frame_is_a_warning() {
     let report = check(fixture("black-start.tsx"));
-    one(&report, "MOTION_W004", Severity::Warning);
+    let finding = one(&report, "MOTION_W004", Severity::Warning);
+    assert!(finding.fix.as_deref().is_some_and(|fix| fix.contains("frame 0")), "{:?}", finding.fix);
 }
 
 #[test]
@@ -171,13 +184,15 @@ fn a_character_no_font_draws_is_a_warning_with_its_code_point() {
     let report = check(fixture("glyph.tsx"));
     let finding = one(&report, "MOTION_W007", Severity::Warning);
     assert!(finding.message.contains("U+4E2D"), "{}", finding.message);
+    assert!(finding.fix.as_deref().is_some_and(|fix| fix.contains("fonts add")), "{:?}", finding.fix);
 }
 
 #[test]
 fn audio_trimmed_to_run_past_the_video_is_an_error() {
     let dir = scratch("audio-long");
     let report = check(audio_entry(dir.path(), 30, 3, "trimEnd={2.5}"));
-    one(&report, "MOTION_E002", Severity::Error);
+    let finding = one(&report, "MOTION_E002", Severity::Error);
+    assert_eq!(finding.fix.as_deref(), Some("set trimEnd=1.00 on the clip, or raise durationInFrames to 75"));
 }
 
 #[test]
@@ -192,7 +207,8 @@ fn unbounded_audio_longer_than_the_video_is_a_warning_the_render_cuts() {
 fn audio_that_ends_before_the_video_is_a_warning() {
     let dir = scratch("audio-short");
     let report = check(audio_entry(dir.path(), 90, 1, ""));
-    one(&report, "MOTION_W008", Severity::Warning);
+    let finding = one(&report, "MOTION_W008", Severity::Warning);
+    assert!(finding.fix.as_deref().is_some_and(|fix| fix.contains("durationInFrames to 30")), "{:?}", finding.fix);
     assert_eq!(report.errors(), 0);
 }
 
@@ -389,6 +405,7 @@ fn check_exits_one_on_an_error_and_prints_one_json_object() {
     assert_eq!(report["errors"], 1);
     assert_eq!(report["findings"][0]["code"], "MOTION_E001");
     assert_eq!(report["findings"][0]["severity"], "error");
+    assert!(report["findings"][0]["fix"].as_str().is_some_and(|fix| fix.contains("maxWidth")), "{report}");
 }
 
 #[test]
@@ -397,6 +414,14 @@ fn check_exits_zero_when_every_finding_is_a_warning() {
     let output = run_cli(&["check", entry.to_str().expect("a UTF-8 path")]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(String::from_utf8_lossy(&output.stdout).contains("MOTION_W003"));
+}
+
+#[test]
+fn check_prints_each_fix_under_its_finding() {
+    let entry = fixture("small-text.tsx");
+    let output = run_cli(&["check", entry.to_str().expect("a UTF-8 path"), "--scale", "1"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("fix: raise the fontSize to at least 4px"), "{text}");
 }
 
 #[test]

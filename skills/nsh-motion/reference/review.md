@@ -42,6 +42,7 @@ These commands check and compare what a composition renders, without opening a b
 | `MOTION_E003` | error | Two different texts at 50% opacity or more overlap by at least a fifth of the smaller box for 0.25 s or longer, seen on at least two checked frames. |
 | `MOTION_E004` | error | A translate, transform, clip, box, shadow, image, text box or opacity in the display list is NaN or infinite. |
 | `MOTION_E005` | error | An audio source cannot be found or read, or has no audio stream. |
+| `MOTION_E006` | error | A view the render does not paint: `<WebView>`, `Video` from `nsh`, a registered native component, a GPU view without a renderer, or a navigation header. |
 | `MOTION_W001` | warning | Nothing is drawn but the background for at least 1 s. |
 | `MOTION_W002` | warning | The picture does not change for at least 2 s. |
 | `MOTION_W003` | warning | A pop or a glitch. The frame is cut into an 8x8 grid (one cell per pixel on a side under 8 pixels): a pop is one or more cells that change at least 2% and over 6x both their neighbouring frames and their local median, while under 75% of the cells change. A glitch is a frame that differs from its two neighbours when they match each other. The finding gives `--crop x,y,w,h` around the cells. A change across 75% of the cells is a hard cut and is not reported. |
@@ -58,7 +59,7 @@ These commands check and compare what a composition renders, without opening a b
 | `MOTION_W014` | warning | With `--caption-zone`: text reaches into the bottom 20% (or the given percent). |
 | `MOTION_W015` | warning | An audio clip's source span peaks below -80 dBFS, or its volume is 0 throughout. |
 
-Each finding names its frames and, for text, the first line of the text. Consecutive checked frames with the same finding are one entry. A video's own audio is checked only when its file has an audio stream. `MOTION_W006` adds `suggestedColor`: the nearest colour of the same hue and saturation, lighter or darker as the text already is, that reaches 3:1. A finding with a place has `crop` (`x,y,w,h` in composition pixels), and `--snapshots DIR` writes `finding-NN-CODE.png` for each finding with a frame: the place padded by 24 pixels, or the whole frame, rendered at scale 1.
+Each finding names its frames and, for text, the first line of the text. Consecutive checked frames with the same finding are one entry. A video's own audio is checked only when its file has an audio stream. `MOTION_W006` adds `suggestedColor`: the nearest colour of the same hue and saturation, lighter or darker as the text already is, that reaches 3:1. Most findings add `fix`, one concrete change that clears them, such as the font size, trim or frame count to use. A finding with a place has `crop` (`x,y,w,h` in composition pixels), and `--snapshots DIR` writes `finding-NN-CODE.png` for each finding with a frame: the place padded by 24 pixels, or the whole frame, rendered at scale 1.
 
 ## Director audit
 
