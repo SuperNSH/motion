@@ -77,6 +77,7 @@ const ERR_UNAVAILABLE: &str = "ERR_EXACT_UNAVAILABLE";
 const ERR_HEAD_TOO_LARGE: &str = "ERR_EXACT_HEAD_TOO_LARGE";
 const ERR_FORBIDDEN_SITE: &str = "ERR_EXACT_FORBIDDEN_SITE";
 const ERR_OUTSIDE_PROJECT: &str = "ERR_EXACT_OUTSIDE_PROJECT";
+const ERR_BUSY: &str = "ERR_EXACT_BUSY";
 
 const SECURITY_HEADERS: &str =
     "Cross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
@@ -1460,7 +1461,7 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
     let path = project_path(&shared.root, output)?;
     let mut task = lock(&shared.render);
     if task.running() {
-        return Err(Failure::new(409, ERR_BAD_REQUEST, "a render is already running"));
+        return Err(Failure::new(409, ERR_BUSY, "a render is already running"));
     }
     let cancel = Cancel::new();
     let mut job = RenderJob::new(&shared.entry, &path);

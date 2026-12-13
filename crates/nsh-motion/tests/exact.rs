@@ -478,7 +478,9 @@ fn a_running_render_refuses_a_second_and_a_cancel_ends_it() {
     let port = server.port();
     let body = json!({ "composition": COMPOSITION, "output": "long.mp4", "codec": "h264" }).to_string();
     assert_eq!(post(port, "/api/render", &body).status, 202);
-    assert_eq!(post(port, "/api/render", &body).status, 409, "one render at a time");
+    let second = post(port, "/api/render", &body);
+    assert_eq!(second.status, 409, "one render at a time");
+    assert_eq!(second.json()["error"]["code"], "ERR_EXACT_BUSY");
     assert_eq!(post(port, "/api/render/cancel", "").status, 202);
     let deadline = Instant::now() + Duration::from_secs(60);
     while get(port, "/api/render/status").json()["state"] == "running" {
