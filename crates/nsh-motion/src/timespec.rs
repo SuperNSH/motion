@@ -48,7 +48,7 @@ impl Timeline {
             .filter_map(|track| {
                 let start = track.from.max(0.0).round() as u32;
                 let end = track.end.map_or(frames, |end| (end.max(0.0).round() as u32).min(frames));
-                (start < end).then(|| (track, start, end))
+                (start < end).then_some((track, start, end))
             })
             .enumerate()
             .map(|(position, (track, start, end))| Scene {

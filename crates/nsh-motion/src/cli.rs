@@ -1,5 +1,3 @@
-//! The `nsh-motion` command line.
-
 use std::{
     ffi::OsStr,
     io::{IsTerminal, Write},
@@ -12,25 +10,24 @@ use std::{
 use crate::remote::{self, RemoteAccess};
 use crate::render::draft_scale;
 use crate::{
-    Cancel, Crop, Driver, Encoding, Error, Extensions, FrameSpan, FramesJob, ImageFormat, MotionBlur, Progress,
-    RenderJob, Renderer, Segments, StillJob,
+    Cancel, CompositionMeta, Crop, Driver, Encoding, Error, Extensions, FrameSpan, FramesJob, ImageFormat, MotionBlur,
+    Progress, RenderJob, Renderer, Segments, StillJob,
     batch::{self, BatchJob},
     bundle::{CompileOptions, compile_with},
-    compositions_with, doctor,
+    capture, compositions_with, doctor,
     exact::{ExactOptions, Server},
     init::{Aspect, Template, listing, scaffold_with},
-    mcp, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill, voice,
+    mcp, render, render_audio, render_frames, render_still, report, review, runner, scale_to, skill,
+    timespec::{self, TimeList, TimePoint, TimeRange},
+    voice,
     watch::{Entry, snapshot},
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nsh_media::{Backend, Codec, Container, Hardware, PixelFormat, Preset, Tune, probe, resolve_hardware};
 use serde_json::{Value, json};
 
-/// The exit status of an interrupted command: the shell convention for SIGINT.
 pub(crate) const INTERRUPTED: u8 = 130;
 
-// Output that cannot fail the command: a closed terminal must not panic, because a render that is
-// stopping has to reach its cleanup, and the interrupt message is written after the cancel.
 macro_rules! say {
     ($($arg:tt)*) => {{
         let _ = writeln!(std::io::stderr(), $($arg)*);
@@ -93,8 +90,13 @@ enum Cmd {
     Bench(BenchArgs),
     /// List the compositions an entry registers.
     Compositions(CompositionsArgs),
-    /// Print what ffprobe reports about a video.
+    /// Print what ffprobe reports about a video, or, for a .tsx, .ts or .js composition, the display list, texts,
+    /// element boxes and tracks of one frame.
     Inspect(InspectArgs),
+    /// Print a composition's size, frame rate and length, its <Sequence> scenes and its audio and video clips.
+    Timeline(TimelineArgs),
+    /// Capture a web page or a local .html file into a folder for <Img>: page.png, tokens.json and visible-text.txt.
+    Capture(CaptureArgs),
     /// Open a live preview window for an entry; with --video, render a half-scale MP4 and open it; with --exact,
     /// serve the renderer's own frames in the browser.
     Preview(PreviewArgs),
@@ -158,10 +160,10 @@ struct RenderArgs {
     /// (H.264, HEVC, VP9).
     #[arg(long, value_enum, default_value = "auto")]
     encoder: EncoderArg,
-    /// Render only these frames, both ends included: 30-59, or a span in seconds (1.5s..4s), percent (10%..50%),
-    /// from a bound to the end (90..) or to the start (..end).
-    #[arg(long, value_parser = parse_range)]
-    frames: Option<FrameSpan>,
+    /// Render only these frames, both ends included: 30-59, 1.5s..4s, 10%..50%, 90.., ..end, a <Sequence> scene
+    /// (Intro, #2, Intro[1]), Intro..Outro or Intro@50%..end.
+    #[arg(long)]
+    frames: Option<TimeRange>,
     /// How long a delayRender may hold a frame before the render fails, in seconds: 30 unless set.
     #[arg(long, value_name = "SECONDS", value_parser = parse_timeout)]
     timeout: Option<Duration>,
@@ -317,6 +319,15 @@ struct StripArgs {
     /// How many thumbnails, the first and the last frame included and the rest spread evenly: 1 to 256. Default 12.
     #[arg(long)]
     count: Option<u32>,
+    /// Sample only this range: 30-59, 1s..2s, a <Sequence> scene (Intro), Intro..Outro or Intro@50%..end.
+    #[arg(long)]
+    frames: Option<TimeRange>,
+    /// Show exactly these times, comma separated: 0s,Intro@50%,end. Conflicts with --count, --every and --frames.
+    #[arg(long, conflicts_with_all = ["count", "every", "frames"])]
+    at: Option<TimeList>,
+    /// Keep only this part of each thumbnail: x,y,w,h in composition pixels, such as 0,0,640,360.
+    #[arg(long, value_parser = parse_crop)]
+    crop: Option<Crop>,
     /// Thumbnails per row: 1 to 16.
     #[arg(long, default_value_t = 4)]
     cols: u32,
@@ -356,6 +367,40 @@ struct CheckArgs {
     /// A JSON object, or @file.json, merged over the composition's defaultProps.
     #[arg(long)]
     props: Option<String>,
+    /// Check only this range: 30-59, 1s..2s, a <Sequence> scene (Intro), Intro..Outro or Intro@50%..end.
+    #[arg(long)]
+    frames: Option<TimeRange>,
+    /// Check every Nth frame (5) or one frame per interval (0.5s, 250ms) instead of every frame.
+    #[arg(long, value_name = "DUR|N")]
+    every: Option<review::Every>,
+    /// Exit 1 on an error (the default), or on a warning as well.
+    #[arg(long, value_enum, default_value = "error")]
+    fail_on: FailOnArg,
+    /// Flag text that leaves the 90% title-safe area.
+    #[arg(long)]
+    safe_area: bool,
+    /// Flag text in the bottom PERCENT of the frame (20 unless given), kept clear for captions.
+    #[arg(long, value_name = "PERCENT", num_args = 0..=1, default_missing_value = "20")]
+    caption_zone: Option<f32>,
+    /// Write a cropped PNG of each finding with a frame to DIR, named finding-NN-CODE.png.
+    #[arg(long, value_name = "DIR")]
+    snapshots: Option<PathBuf>,
+    /// Painter: auto paints heavy frames (4K, motion blur, filters, shaders) on the GPU when there is one; cpu or gpu
+    /// forces one, and gpu fails without a GPU.
+    #[arg(long, value_enum, default_value = "auto")]
+    renderer: RendererArg,
+    /// Fall back to the system's installed fonts after the registered and bundled ones.
+    #[arg(long)]
+    system_fonts: bool,
+    /// How long a delayRender may hold a frame before the check fails, in seconds: 30 unless set.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_timeout)]
+    timeout: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum FailOnArg {
+    Error,
+    Warning,
 }
 
 #[derive(Args)]
@@ -408,24 +453,29 @@ struct StillArgs {
     /// The output image: .png, .jpg, .jpeg or .webp.
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
-    /// The composition frame to render.
-    #[arg(long, default_value_t = 0)]
-    frame: u32,
+    /// The frame to render: 120, 3.2s, 1:05.5, 50%, end, a <Sequence> scene (Intro, #2, Intro[1]) or a scene
+    /// offset (Intro@1.2s). A comma-separated list writes one numbered file per frame: out-00012.png.
+    #[arg(long, default_value = "0")]
+    frame: TimeList,
     /// The size to write: 720p, 1080p, 4k (16:9) or WxH. It keeps the composition's proportions.
     #[arg(long, value_parser = parse_size, conflicts_with = "scale")]
     size: Option<(u32, u32)>,
     /// Half size, for a quick look.
     #[arg(long)]
     draft: bool,
-    /// Keep only this part of the frame: x,y,w,h in pixels, such as 0,0,1280,720.
+    /// Keep only this part of the frame: x,y,w,h in pixels, such as 0,0,1280,720. Without --scale, --size or
+    /// --draft the crop is in composition pixels and renders zoomed, about 960 pixels wide.
     #[arg(long, value_parser = parse_crop)]
     crop: Option<Crop>,
+    /// Draw a numbered box over each text and image on the PNG, and print what each number is.
+    #[arg(long)]
+    ids: bool,
     /// The composition id; defaults to the first registered one.
     #[arg(long)]
     composition: Option<String>,
-    /// Device pixels per point.
-    #[arg(long, default_value_t = 1.0)]
-    scale: f32,
+    /// Device pixels per point: 1 unless set.
+    #[arg(long)]
+    scale: Option<f32>,
     /// The composition's frame rate, replacing its own: the frames play at this rate (`--fps 60`).
     #[arg(long, value_name = "FPS")]
     fps: Option<f64>,
@@ -461,10 +511,10 @@ struct FramesArgs {
     /// The directory that receives the frames.
     #[arg(short = 'o', long = "out")]
     output: PathBuf,
-    /// Frames to render, both ends included: 0-59, or a span in seconds (1.5s..4s), percent (10%..50%), from a bound
-    /// to the end (90..) or to the start (..end).
-    #[arg(long, value_parser = parse_range)]
-    frames: Option<FrameSpan>,
+    /// Frames to render, both ends included: 0-59, 1.5s..4s, 10%..50%, 90.., ..end, a <Sequence> scene (Intro, #2,
+    /// Intro[1]) or Intro..Outro.
+    #[arg(long)]
+    frames: Option<TimeRange>,
     /// How long a delayRender may hold a frame before the render fails, in seconds: 30 unless set.
     #[arg(long, value_name = "SECONDS", value_parser = parse_timeout)]
     timeout: Option<Duration>,
@@ -531,9 +581,47 @@ struct CompositionsArgs {
 
 #[derive(Args)]
 struct InspectArgs {
-    #[arg(help = "The video file.")]
+    #[arg(help = "The video file, or a .tsx, .ts or .js composition entry.")]
     video: PathBuf,
-    #[arg(long, help = "Print one JSON object with the video's stream facts.")]
+    #[arg(long, help = "Print one JSON object.")]
+    json: bool,
+    #[arg(long, default_value = "0", help = "With a composition: the frame to inspect, as still --frame takes it.")]
+    frame: TimePoint,
+    #[arg(long, help = "With a composition: the composition id; defaults to the first registered one.")]
+    composition: Option<String>,
+    #[arg(long, help = "With a composition: a JSON object, or @file.json, merged over its defaultProps.")]
+    props: Option<String>,
+    #[arg(long, default_value_t = 1.0, help = "With a composition: device pixels per point.")]
+    scale: f32,
+    #[arg(long, help = "With a composition: list the bounding box of each visible text and image.")]
+    elements: bool,
+}
+
+#[derive(Args)]
+struct TimelineArgs {
+    #[arg(help = "The TSX entry: a file, or an app directory whose nsh.json names one.")]
+    entry: PathBuf,
+    #[arg(long, help = "The composition id; defaults to the first registered one.")]
+    composition: Option<String>,
+    #[arg(long, help = "A JSON object, or @file.json, merged over the composition's defaultProps.")]
+    props: Option<String>,
+    #[arg(long, help = "Print one JSON object.")]
+    json: bool,
+}
+
+#[derive(Args)]
+struct CaptureArgs {
+    #[arg(help = "An http(s) URL, a bare domain such as example.com, or a local .html file.")]
+    url: String,
+    #[arg(short = 'o', long = "out", help = "The folder to write page.png, tokens.json and visible-text.txt to.")]
+    output: PathBuf,
+    #[arg(long, default_value_t = capture::DEFAULT_WIDTH, help = "The viewport width in pixels, 320 to 3840.")]
+    width: u32,
+    #[arg(long, default_value_t = capture::DEFAULT_HEIGHT, help = "The viewport and screenshot height in pixels, 240 to 8192.")]
+    height: u32,
+    #[arg(long, help = "The browser binary: Chrome, Chromium, Edge or agent-browser. Defaults to CHROME, then PATH.")]
+    browser: Option<PathBuf>,
+    #[arg(long, help = "Print one JSON object.")]
     json: bool,
 }
 
@@ -617,7 +705,6 @@ struct TranscribeArgs {
     command: Option<String>,
 }
 
-/// The hosts `preview --target` opens the preview in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum PreviewTargetArg {
     Macos,
@@ -956,8 +1043,6 @@ impl From<HardwareArg> for Hardware {
     }
 }
 
-/// Runs the command line; the process exit code. `extensions` are the UI sets an entry may import beyond nsh/base's:
-/// the runner of an app with Rust crates passes its own, and the plain binary passes none.
 pub fn run(extensions: Extensions) -> ExitCode {
     let command = std::thread::Builder::new()
         .name("nsh-motion-command".into())
@@ -975,7 +1060,6 @@ pub fn run(extensions: Extensions) -> ExitCode {
 fn run_command(extensions: Extensions) -> ExitCode {
     let cli = Cli::parse();
     let json = command_json(&cli.command);
-    // An app with Rust crates runs its command in the runner built for it, which links those crates in.
     let delegated = match entry_of(&cli.command) {
         Some(entry) => runner::delegate(entry),
         None => Ok(None),
@@ -994,7 +1078,6 @@ fn run_command(extensions: Extensions) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let result = match cli.command {
-        // The window's exit status is nsh's, so it is returned as it is.
         Cmd::Preview(args) if !args.video && !args.exact => match run_player(args, &cancel, &extensions) {
             Ok(code) => return ExitCode::from(code),
             Err(error) => Err(error),
@@ -1017,6 +1100,8 @@ fn command_json(command: &Cmd) -> bool {
         Cmd::Batch(args) => args.json,
         Cmd::Doctor(args) => args.json,
         Cmd::Check(args) => args.json,
+        Cmd::Timeline(args) => args.json,
+        Cmd::Capture(args) => args.json,
         Cmd::Fonts { command } => match command {
             FontsCmd::List { json, .. } | FontsCmd::Add { json, .. } => *json,
         },
@@ -1037,7 +1122,6 @@ fn command_json(command: &Cmd) -> bool {
     }
 }
 
-/// The TSX entry a command compiles, if it compiles one.
 fn entry_of(command: &Cmd) -> Option<&Path> {
     match command {
         Cmd::Render(args) => Some(&args.entry),
@@ -1050,8 +1134,11 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Batch(args) => Some(&args.entry),
         Cmd::Dev(args) => Some(&args.entry),
         Cmd::Preview(args) => Some(&args.entry),
+        Cmd::Timeline(args) => Some(&args.entry),
+        Cmd::Inspect(args) if is_composition(&args.video) => Some(&args.video),
         Cmd::Init { .. }
         | Cmd::Inspect(_)
+        | Cmd::Capture(_)
         | Cmd::Diff(_)
         | Cmd::Skill(_)
         | Cmd::Doctor(_)
@@ -1064,7 +1151,6 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
     }
 }
 
-/// Reports a command that failed: an interrupt exits with 130, any other error with 1.
 fn failed(error: Error, json: bool) -> ExitCode {
     if json {
         report::emit(&json!({ "type": "error", "code": error.code(), "message": error.to_string() }));
@@ -1085,12 +1171,9 @@ fn failed(error: Error, json: bool) -> ExitCode {
     }
 }
 
-/// The first Ctrl-C cancels the render between frames. A second one exits at once, after removing the
-/// partial video this process has open: the render never gets to clean up after it.
 fn install_interrupt(cancel: Cancel) -> Result<(), Error> {
     let presses = AtomicUsize::new(0);
     ctrlc::set_handler(move || {
-        // Cancel before anything is written: the terminal may be gone, and the render must still stop.
         if presses.fetch_add(1, Ordering::SeqCst) == 0 {
             cancel.cancel();
             say!("interrupting (press Ctrl-C again to exit now)");
@@ -1123,7 +1206,9 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Still(args) => run_still(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Frames(args) => run_frames(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Compositions(args) => run_compositions(args, extensions).map(|()| ExitCode::SUCCESS),
-        Cmd::Inspect(args) => run_inspect(args).map(|()| ExitCode::SUCCESS),
+        Cmd::Inspect(args) => run_inspect(args, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Timeline(args) => run_timeline(args, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Capture(args) => run_capture(args).map(|()| ExitCode::SUCCESS),
         Cmd::Preview(args) => run_preview(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Dev(args) => run_dev(args, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Skill(args) => run_skill(args).map(|()| ExitCode::SUCCESS),
@@ -1142,7 +1227,6 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
     }
 }
 
-/// One line naming what a render left out, when it left anything out.
 fn report_left_out(left_out: &[(String, u64)]) {
     if left_out.is_empty() {
         return;
@@ -1171,8 +1255,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
             args.output.display()
         )));
     }
-    // VideoToolbox encodes at a fixed bitrate, so a CRF the user asked for has no effect there. This names only
-    // the ffmpeg path: the native encoder, and the fallback to it, never reach VideoToolbox.
+    // why: VideoToolbox encodes at a fixed bitrate, so it ignores a CRF.
     if !audio_only
         && !null_encoder
         && args.crf.is_some()
@@ -1180,7 +1263,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
         && args.encoder != EncoderArg::Native
         && matches!(resolve_hardware(codec, args.hardware.into()), Ok(Hardware::VideoToolbox))
     {
-        // hevc-alpha has no software encoder, so the bit rate is its only rate control.
+        // why: ffmpeg has no software hevc-alpha encoder, so the bit rate is its only rate control.
         let fix = if codec == Codec::HevcAlpha { "use --bitrate" } else { "use --bitrate or --hardware software" };
         say!("note: --crf is ignored by VideoToolbox (fixed bitrate); {}", fix);
     }
@@ -1189,6 +1272,14 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     let mut job = RenderJob::new(&args.entry, &args.output);
     job.cancel = cancel.clone();
     job.extensions = extensions.clone();
+    job.frames = frame_span(
+        args.frames.as_ref(),
+        &args.entry,
+        args.composition.as_deref(),
+        args.props.as_deref(),
+        args.fps,
+        extensions,
+    )?;
     job.composition = args.composition;
     job.codec = codec;
     job.crf = args.crf;
@@ -1196,7 +1287,6 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.hardware = args.hardware.into();
     job.backend = args.encoder.backend();
     job.null_encoder = null_encoder;
-    job.frames = args.frames;
     job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
     job.concurrency = args.concurrency;
     job.renderer = args.renderer.into();
@@ -1243,36 +1333,176 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
 }
 
 fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
-    let scale = scale_of(&args.entry, args.composition.as_deref(), extensions, args.size, args.scale, args.draft)?;
-    let mut job = StillJob::new(&args.entry, &args.output);
-    job.cancel = cancel.clone();
-    job.extensions = extensions.clone();
-    job.frame = args.frame;
-    job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
-    job.composition = args.composition;
-    job.scale = scale;
-    job.fps = args.fps;
-    job.props = parse_props(args.props.as_deref())?;
-    job.format = still_format(&args.output, args.quality)?;
-    job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
-    job.system_fonts = args.system_fonts;
-    job.crop = args.crop;
-    job.renderer = args.renderer.into();
-    system_fonts_note(args.system_fonts);
-    let summary = render_still(&job)?;
-    if args.json {
-        report::emit(&report::still(&summary));
-        return Ok(());
+    let source = review_source(
+        args.entry.clone(),
+        args.composition.clone(),
+        args.props.as_deref(),
+        args.scale.unwrap_or(1.0),
+        extensions,
+    )?;
+    let frames = still_frames(&args.frame, &source, args.fps)?;
+    let mut scale = scale_of(
+        &args.entry,
+        args.composition.as_deref(),
+        extensions,
+        args.size,
+        args.scale.unwrap_or(1.0),
+        args.draft,
+    )?;
+    let mut crop = args.crop;
+    if let Some(area) = args.crop
+        && args.scale.is_none()
+        && args.size.is_none()
+        && !args.draft
+    {
+        let meta = composition_meta(&args.entry, args.composition.as_deref(), extensions)?;
+        scale = zoom_for(area.width, meta.width, meta.height);
+        crop = Some(zoom_crop(area, scale));
     }
-    out!(
-        "{} - frame {}, {}x{}, in {:.2}s",
-        summary.path.display(),
-        summary.frame,
-        summary.width,
-        summary.height,
-        summary.elapsed.as_secs_f64()
-    );
+    let view = crop.map(|area| unzoom_crop(area, scale));
+    let format = still_format(&args.output, args.quality)?;
+    if args.ids && format != ImageFormat::Png {
+        return Err(Error::invalid(format!("--ids draws on a .png still; got {}", args.output.display())));
+    }
+    let props = parse_props(args.props.as_deref())?;
+    let motion_blur = motion_blur(args.motion_blur, args.shutter)?;
+    system_fonts_note(args.system_fonts);
+    for &frame in &frames {
+        let output = if frames.len() > 1 { numbered(&args.output, frame) } else { args.output.clone() };
+        let mut job = StillJob::new(&args.entry, &output);
+        job.cancel = cancel.clone();
+        job.extensions = extensions.clone();
+        job.frame = frame;
+        job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
+        job.composition = args.composition.clone();
+        job.scale = scale;
+        job.fps = args.fps;
+        job.props = props.clone();
+        job.format = format;
+        job.motion_blur = motion_blur;
+        job.system_fonts = args.system_fonts;
+        job.crop = crop;
+        job.renderer = args.renderer.into();
+        let summary = render_still(&job)?;
+        let ids = if args.ids { review::overlay_ids(&source, frame, &output, view, scale)? } else { Vec::new() };
+        if args.json {
+            let mut line = report::still(&summary);
+            if args.ids {
+                line["ids"] = Value::Array(ids.iter().map(id_json).collect());
+            }
+            report::emit(&line);
+            continue;
+        }
+        out!(
+            "{} - frame {}, {}x{}, in {:.2}s",
+            summary.path.display(),
+            summary.frame,
+            summary.width,
+            summary.height,
+            summary.elapsed.as_secs_f64()
+        );
+        for id in &ids {
+            let area = id.region;
+            out!(
+                "  {:>3}  {:<5}  {},{},{},{}  {}",
+                id.number,
+                id.kind,
+                area.x,
+                area.y,
+                area.width,
+                area.height,
+                id.label
+            );
+        }
+    }
     Ok(())
+}
+
+fn id_json(id: &review::ElementId) -> Value {
+    let area = id.region;
+    json!({
+        "number": id.number,
+        "kind": id.kind,
+        "label": id.label,
+        "crop": [area.x, area.y, area.width, area.height],
+    })
+}
+
+fn still_frames(list: &TimeList, source: &review::Source, fps: Option<f64>) -> Result<Vec<u32>, Error> {
+    let plain: Option<Vec<u32>> = list
+        .0
+        .iter()
+        .map(|point| match point {
+            TimePoint::At(timespec::Offset::Frame(frame)) => Some(*frame),
+            _ => None,
+        })
+        .collect();
+    let mut frames = match plain {
+        Some(frames) => frames,
+        None => timespec::resolve_list(source, fps, list)?,
+    };
+    frames.dedup();
+    Ok(frames)
+}
+
+fn frame_span(
+    range: Option<&TimeRange>,
+    entry: &Path,
+    composition: Option<&str>,
+    props: Option<&str>,
+    fps: Option<f64>,
+    extensions: &Extensions,
+) -> Result<Option<FrameSpan>, Error> {
+    let Some(range) = range else {
+        return Ok(None);
+    };
+    let source = review_source(entry.to_path_buf(), composition.map(str::to_owned), props, 1.0, extensions)?;
+    timespec::resolve_range(&source, fps, range).map(Some)
+}
+
+fn composition_meta(
+    entry: &Path,
+    composition: Option<&str>,
+    extensions: &Extensions,
+) -> Result<CompositionMeta, Error> {
+    let list = compositions_with(entry, extensions)?;
+    let found = match composition {
+        Some(id) => list.iter().find(|meta| meta.id == id),
+        None => list.first(),
+    };
+    found.cloned().ok_or_else(|| {
+        Error::invalid(format!("{} registers no composition {}", entry.display(), composition.unwrap_or("")))
+    })
+}
+
+const ZOOM_WIDTH: f32 = 960.0;
+const ZOOM_STEPS: f32 = 4.0;
+const MAX_ZOOM: f32 = 8.0;
+const MAX_ZOOMED_SIDE: f32 = 8192.0;
+
+pub(crate) fn zoom_for(crop_width: u32, width: u32, height: u32) -> f32 {
+    let wanted = (ZOOM_WIDTH / crop_width.max(1) as f32 * ZOOM_STEPS).floor() / ZOOM_STEPS;
+    let fits = (MAX_ZOOMED_SIDE / width.max(height).max(1) as f32 * ZOOM_STEPS).floor() / ZOOM_STEPS;
+    wanted.min(MAX_ZOOM).min(fits).max(1.0)
+}
+
+pub(crate) fn zoom_crop(crop: Crop, zoom: f32) -> Crop {
+    let scaled = |value: u32| (value as f32 * zoom).floor() as u32;
+    Crop::new(scaled(crop.x), scaled(crop.y), scaled(crop.width).max(1), scaled(crop.height).max(1))
+}
+
+fn unzoom_crop(crop: Crop, zoom: f32) -> Crop {
+    let scaled = |value: u32| (value as f32 / zoom).round() as u32;
+    Crop::new(scaled(crop.x), scaled(crop.y), scaled(crop.width).max(1), scaled(crop.height).max(1))
+}
+
+pub(crate) fn numbered(output: &Path, frame: u32) -> PathBuf {
+    let stem = output.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = match output.extension() {
+        Some(extension) => format!("{stem}-{frame:05}.{}", extension.to_string_lossy()),
+        None => format!("{stem}-{frame:05}"),
+    };
+    output.with_file_name(name)
 }
 
 fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
@@ -1280,7 +1510,14 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     let mut job = FramesJob::new(&args.entry, &args.output);
     job.cancel = cancel.clone();
     job.extensions = extensions.clone();
-    job.frames = args.frames;
+    job.frames = frame_span(
+        args.frames.as_ref(),
+        &args.entry,
+        args.composition.as_deref(),
+        args.props.as_deref(),
+        args.fps,
+        extensions,
+    )?;
     job.delay_timeout = args.timeout.unwrap_or(job.delay_timeout);
     job.composition = args.composition;
     job.concurrency = args.concurrency;
@@ -1319,14 +1556,12 @@ fn review_source(
     scale: f32,
     extensions: &Extensions,
 ) -> Result<review::Source, Error> {
-    Ok(review::Source {
-        entry,
-        composition,
-        props: parse_props(props)?,
-        scale,
-        extensions: extensions.clone(),
-        renderer: Renderer::Auto,
-    })
+    let mut source = review::Source::new(entry);
+    source.composition = composition;
+    source.props = parse_props(props)?;
+    source.scale = scale;
+    source.extensions = extensions.clone();
+    Ok(source)
 }
 
 fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
@@ -1334,9 +1569,20 @@ fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
         (Some(seconds), _) => review::Sampling::Every(seconds),
         (None, count) => review::Sampling::Count(count.unwrap_or(review::DEFAULT_STRIP_COUNT)),
     };
+    let sampling = match args.at {
+        Some(list) => review::Sampling::At(list),
+        None => sampling,
+    };
     let mut source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?;
     source.renderer = args.renderer.into();
-    let job = review::StripJob { source, output: args.output, sampling, columns: args.cols };
+    let job = review::StripJob {
+        source,
+        output: args.output,
+        sampling,
+        columns: args.cols,
+        frames: args.frames,
+        crop: args.crop,
+    };
     let options = review::StripOptions::new().with_onion(args.onion);
     let summary = review::strip_with(&job, &options)?;
     let frames: Vec<String> = summary.frames.iter().map(u32::to_string).collect();
@@ -1346,14 +1592,39 @@ fn run_strip(args: StripArgs, extensions: &Extensions) -> Result<(), Error> {
 }
 
 fn run_check(args: CheckArgs, extensions: &Extensions) -> Result<ExitCode, Error> {
-    let source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?;
-    let report = review::check(&source)?;
+    let mut source = review_source(args.entry, args.composition, args.props.as_deref(), args.scale, extensions)?;
+    source.renderer = args.renderer.into();
+    source.system_fonts = args.system_fonts;
+    source.delay_timeout = args.timeout.unwrap_or(source.delay_timeout);
+    system_fonts_note(args.system_fonts);
+    let options = check_options(args.frames, args.every, args.safe_area, args.caption_zone, args.snapshots)?;
+    let report = review::check_with(&source, &options)?;
     if args.json {
         out!("{}", check_json(&report));
     } else {
         print_check(&report);
     }
-    Ok(if report.errors() == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    let failed = report.errors() > 0 || (args.fail_on == FailOnArg::Warning && report.warnings() > 0);
+    Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+pub(crate) fn check_options(
+    frames: Option<TimeRange>,
+    every: Option<review::Every>,
+    safe_area: bool,
+    caption_zone: Option<f32>,
+    snapshots: Option<PathBuf>,
+) -> Result<review::CheckOptions, Error> {
+    let caption_zone = caption_zone
+        .map(|percent| {
+            if percent.is_finite() && percent > 0.0 && percent < 100.0 {
+                Ok(percent / 100.0)
+            } else {
+                Err(Error::invalid(format!("--caption-zone takes a percent above 0 and under 100, got {percent}")))
+            }
+        })
+        .transpose()?;
+    Ok(review::CheckOptions { frames, every, safe_area, caption_zone, snapshots })
 }
 
 fn print_check(report: &review::CheckReport) {
@@ -1365,19 +1636,30 @@ fn print_check(report: &review::CheckReport) {
         report.frames,
         format_fps(report.fps)
     );
+    if report.checked.count() != report.frames || report.step > 1 {
+        out!(
+            "checked {} every {} frame{}",
+            span_label(report.checked.start, report.checked.end),
+            report.step,
+            if report.step == 1 { "" } else { "s" }
+        );
+    }
     for finding in &report.findings {
-        let when = finding.frames.map_or_else(String::new, |range| frame_span(range.start, range.end));
+        let when = finding.frames.map_or_else(String::new, |range| span_label(range.start, range.end));
         let node = finding.node.as_ref().map_or_else(String::new, |name| format!("{name:?}: "));
         out!("  {:<7} {:<11} {:<13} {node}{}", finding.severity.as_str(), finding.code, when, finding.message);
+        if let Some(path) = &finding.snapshot {
+            out!("  {:<33} snapshot {}", "", path.display());
+        }
     }
     out!("{} errors, {} warnings", report.errors(), report.warnings());
 }
 
-fn frame_span(start: u32, end: u32) -> String {
+fn span_label(start: u32, end: u32) -> String {
     if start == end { format!("frame {start}") } else { format!("frames {start}-{end}") }
 }
 
-fn check_json(report: &review::CheckReport) -> Value {
+pub(crate) fn check_json(report: &review::CheckReport) -> Value {
     let findings: Vec<Value> = report
         .findings
         .iter()
@@ -1388,6 +1670,9 @@ fn check_json(report: &review::CheckReport) -> Value {
                 "frames": finding.frames.map(|range| json!({ "start": range.start, "end": range.end })),
                 "node": finding.node,
                 "message": finding.message,
+                "crop": finding.region.map(|area| format!("{},{},{},{}", area.x, area.y, area.width, area.height)),
+                "suggestedColor": finding.suggested_color,
+                "snapshot": finding.snapshot.as_ref().map(|path| path.display().to_string()),
             })
         })
         .collect();
@@ -1397,6 +1682,7 @@ fn check_json(report: &review::CheckReport) -> Value {
         "height": report.height,
         "frames": report.frames,
         "fps": report.fps,
+        "checked": { "start": report.checked.start, "end": report.checked.end, "step": report.step },
         "errors": report.errors(),
         "warnings": report.warnings(),
         "findings": findings,
@@ -1457,7 +1743,6 @@ fn run_bench(args: BenchArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
     Ok(())
 }
 
-/// System fonts make a render depend on the machine it runs on, so the CLI says when they are on.
 fn system_fonts_note(enabled: bool) {
     if enabled {
         say!("note: --system-fonts is on; the render depends on the fonts installed on this machine");
@@ -1489,7 +1774,18 @@ fn run_compositions(args: CompositionsArgs, extensions: &Extensions) -> Result<(
     Ok(())
 }
 
-fn run_inspect(args: InspectArgs) -> Result<(), Error> {
+fn is_composition(path: &Path) -> bool {
+    let script = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| ["tsx", "ts", "jsx", "js"].iter().any(|known| extension.eq_ignore_ascii_case(known)));
+    script || path.is_dir()
+}
+
+fn run_inspect(args: InspectArgs, extensions: &Extensions) -> Result<(), Error> {
+    if is_composition(&args.video) {
+        return run_inspect_composition(args, extensions);
+    }
     let info = probe(&args.video)?;
     if args.json {
         report::emit(&report::inspect(&args.video, &info));
@@ -1513,6 +1809,231 @@ fn run_inspect(args: InspectArgs) -> Result<(), Error> {
         .join(" / ");
     out!("  color: {tags} / {}", info.color_range.as_deref().unwrap_or("-"));
     out!("  audio: {}", if info.has_audio { "yes" } else { "no" });
+    Ok(())
+}
+
+fn run_inspect_composition(args: InspectArgs, extensions: &Extensions) -> Result<(), Error> {
+    let source =
+        review_source(args.video.clone(), args.composition.clone(), args.props.as_deref(), args.scale, extensions)?;
+    let report = mcp::inspect_composition(&source, &args.frame, args.elements)?;
+    if args.json {
+        out!("{report}");
+        return Ok(());
+    }
+    out!(
+        "{}: frame {} ({:.2}s) of {}, {}x{}, {} items",
+        report["composition"].as_str().unwrap_or(""),
+        report["frame"],
+        report["time"].as_f64().unwrap_or(0.0),
+        report["durationInFrames"],
+        report["width"],
+        report["height"],
+        report["itemCount"]
+    );
+    out!("tracks:");
+    for track in report["tracks"].as_array().into_iter().flatten() {
+        out!(
+            "  {:<8} {:<24} from {} to {}",
+            track["kind"].as_str().unwrap_or(""),
+            track["name"].as_str().unwrap_or("-"),
+            track["from"],
+            track["end"]
+        );
+    }
+    out!("texts:");
+    for text in report["texts"].as_array().into_iter().flatten() {
+        out!("  {}  {:?}", bounds_label(&text["bounds"]), text["text"].as_str().unwrap_or(""));
+    }
+    if args.elements {
+        out!("elements:");
+        for element in report["elements"].as_array().into_iter().flatten() {
+            out!(
+                "  {:>3}  {:<5}  {}  {}",
+                element["number"],
+                element["kind"].as_str().unwrap_or(""),
+                bounds_label(&element["bounds"]),
+                element["label"].as_str().unwrap_or("")
+            );
+        }
+    }
+    out!("tree:");
+    print_tree(&report["tree"], 1);
+    Ok(())
+}
+
+fn bounds_label(bounds: &Value) -> String {
+    let side = |name: &str| bounds[name].as_f64().unwrap_or(0.0);
+    format!(
+        "{:.0},{:.0} {:.0}x{:.0}",
+        side("left"),
+        side("top"),
+        side("right") - side("left"),
+        side("bottom") - side("top")
+    )
+}
+
+fn print_tree(node: &Value, depth: usize) {
+    let kind = node["kind"].as_str().unwrap_or("?");
+    let mut line = format!("{}{kind}", "  ".repeat(depth));
+    if node.get("bounds").is_some() {
+        line.push(' ');
+        line.push_str(&bounds_label(&node["bounds"]));
+    }
+    if let Some(text) = node["text"].as_str() {
+        line.push_str(&format!(" {text:?}"));
+    }
+    if let Some(key) = node["key"].as_str() {
+        line.push_str(&format!(" {key}"));
+    }
+    out!("{line}");
+    for child in node["children"].as_array().into_iter().flatten() {
+        print_tree(child, depth + 1);
+    }
+}
+
+fn run_timeline(args: TimelineArgs, extensions: &Extensions) -> Result<(), Error> {
+    let source = review_source(args.entry, args.composition, args.props.as_deref(), 1.0, extensions)?;
+    let loaded = timespec::timeline(&source, None)?;
+    let report = timeline_json(&loaded);
+    if args.json {
+        out!("{report}");
+        return Ok(());
+    }
+    let meta = &loaded.meta;
+    out!(
+        "{}: {}x{}, {} fps, {} frames, {:.2}s",
+        meta.id,
+        meta.width,
+        meta.height,
+        format_fps(meta.fps),
+        meta.duration_in_frames,
+        f64::from(meta.duration_in_frames) / meta.fps
+    );
+    out!("scenes:");
+    for scene in report["scenes"].as_array().into_iter().flatten() {
+        out!(
+            "  #{:<3} {:<24} frames {}-{}  {:.2}s-{:.2}s",
+            scene["index"],
+            scene["name"].as_str().unwrap_or("-"),
+            scene["start"],
+            scene["end"],
+            scene["startSeconds"].as_f64().unwrap_or(0.0),
+            scene["endSeconds"].as_f64().unwrap_or(0.0)
+        );
+    }
+    out!("audio:");
+    for clip in report["audio"].as_array().into_iter().flatten() {
+        out!(
+            "  {:<32} {:.2}s-{}  gain {}  pan {}  rate {}{}",
+            clip["src"].as_str().unwrap_or(""),
+            clip["start"].as_f64().unwrap_or(0.0),
+            clip["end"].as_f64().map_or_else(|| "end".to_owned(), |end| format!("{end:.2}s")),
+            clip["gain"],
+            clip["pan"],
+            clip["rate"],
+            if clip["loop"] == true { "  loop" } else { "" }
+        );
+    }
+    out!("video:");
+    for clip in report["video"].as_array().into_iter().flatten() {
+        out!(
+            "  {:<32} frames {}-{}{}",
+            clip["name"].as_str().unwrap_or(""),
+            clip["start"],
+            clip["end"],
+            if clip["sound"] == true { "  with sound" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn timeline_json(loaded: &timespec::Loaded) -> Value {
+    let meta = &loaded.meta;
+    let seconds = |frame: u32| f64::from(frame) / meta.fps;
+    let scenes: Vec<Value> = loaded
+        .timeline
+        .scenes
+        .iter()
+        .map(|scene| {
+            json!({
+                "index": scene.index,
+                "name": scene.name,
+                "start": scene.start,
+                "end": scene.last(),
+                "startSeconds": seconds(scene.start),
+                "endSeconds": seconds(scene.end),
+                "depth": scene.depth,
+            })
+        })
+        .collect();
+    let audio: Vec<Value> = loaded
+        .audio
+        .iter()
+        .map(|clip| {
+            json!({
+                "src": clip.src,
+                "start": clip.start_s,
+                "end": clip.end_s,
+                "trimStart": clip.trim_start_s,
+                "trimEnd": clip.trim_end_s,
+                "gain": clip.volume,
+                "pan": clip.pan,
+                "rate": clip.playback_rate,
+                "loop": clip.looped,
+                "fromVideo": clip.from_video,
+            })
+        })
+        .collect();
+    let video: Vec<Value> = loaded
+        .tracks
+        .iter()
+        .filter(|track| track.kind == "video")
+        .map(|track| {
+            let start = track.from.max(0.0).round() as u32;
+            let end = track.end.map_or(meta.duration_in_frames, |end| end.round() as u32).saturating_sub(1);
+            json!({ "name": track.name, "start": start, "end": end, "sound": track.sound })
+        })
+        .collect();
+    json!({
+        "composition": meta.id,
+        "width": meta.width,
+        "height": meta.height,
+        "fps": meta.fps,
+        "durationInFrames": meta.duration_in_frames,
+        "seconds": f64::from(meta.duration_in_frames) / meta.fps,
+        "scenes": scenes,
+        "audio": audio,
+        "video": video,
+    })
+}
+
+fn run_capture(args: CaptureArgs) -> Result<(), Error> {
+    let mut job = capture::CaptureJob::new(args.url, args.output);
+    job.width = args.width;
+    job.height = args.height;
+    job.browser = args.browser;
+    let summary = capture::capture(&job)?;
+    if summary.capped {
+        say!("note: the viewport is clamped to {}x{}", summary.width, summary.height);
+    }
+    if args.json {
+        report::emit(&json!({
+            "type": "result",
+            "command": "capture",
+            "url": summary.url,
+            "browser": summary.browser.display().to_string(),
+            "width": summary.width,
+            "height": summary.height,
+            "page": summary.page.display().to_string(),
+            "tokens": summary.tokens.display().to_string(),
+            "text": summary.text.display().to_string(),
+        }));
+        return Ok(());
+    }
+    out!("{} - {}x{} with {}", summary.url, summary.width, summary.height, summary.browser.display());
+    out!("  {}", summary.page.display());
+    out!("  {}", summary.tokens.display());
+    out!("  {}", summary.text.display());
     Ok(())
 }
 
@@ -1752,8 +2273,6 @@ fn run_mcp(extensions: &Extensions) -> Result<(), Error> {
     mcp::serve(std::io::stdin().lock(), std::io::stdout().lock(), &cwd, extensions)
 }
 
-/// Runs `nsh run` on the entry's preview app until its window closes or the command is interrupted. Returns
-/// nsh's exit status.
 fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<u8, Error> {
     let target = args.target.map(crate::preview::PreviewTarget::from);
     crate::preview::check(target, args.port)?;
@@ -1778,7 +2297,7 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     };
     out!("preview: {} ({stop})", prepared.entry.display());
     loop {
-        // The terminal's Ctrl-C reaches nsh too, so its exit ends this loop; the cancel handle ends nsh here.
+        // why: the terminal sends Ctrl-C to nsh as well, so nsh exiting is what ends this loop.
         if let Some(status) = child.try_wait().map_err(|error| Error::io("waiting for nsh", error))? {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -1794,7 +2313,6 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     }
 }
 
-/// Serves the composition's frames as the renderer paints them, and opens the page, until Ctrl-C.
 fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {
     let mut options = ExactOptions::new(args.entry.clone());
     options.composition = args.composition;
@@ -1820,7 +2338,6 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
     if args.exact {
         return run_exact(args, cancel, extensions);
     }
-    // --port belongs to the web preview, which --video is not.
     crate::preview::check(None, args.port)?;
     let dir = std::env::temp_dir().join("nsh-motion");
     std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
@@ -1833,7 +2350,6 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
         job.extensions = extensions.clone();
         job.composition = args.composition.clone();
         job.scale = args.scale.unwrap_or(0.5);
-        // VideoToolbox on macOS, otherwise the fast software path.
         job.codec = Codec::H264;
         job.crf = Some(30);
         job.hardware = Hardware::Auto;
@@ -1877,10 +2393,8 @@ fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> R
     }
 }
 
-/// What a watch says when a Rust app's sources change in the runner: the binary is stale until a restart.
 pub(crate) const RESTART_NOTE: &str = "the app's Rust changed: restart nsh-motion to build it";
 
-/// The paths whose snapshot entry differs between `before` and `after`: changed, added or removed.
 pub(crate) fn changed_paths(before: &[Entry], after: &[Entry]) -> Vec<PathBuf> {
     let paths: std::collections::BTreeSet<_> = before
         .iter()
@@ -1899,15 +2413,12 @@ pub(crate) fn in_runner() -> bool {
     std::env::var_os(crate::runner::RUNNER_ENV).is_some()
 }
 
-/// What a watch does for the files that changed: whether it prints the restart line, and whether it renders. In the
-/// runner a Rust change is not built, so the binary is stale until nsh-motion restarts; other changes still render.
 pub(crate) fn watch_decision(changed: &[PathBuf], in_runner: bool) -> (bool, bool) {
     let rust = in_runner && changed.iter().any(|path| is_rust_source(path));
     let other = changed.iter().any(|path| !is_rust_source(path));
     (rust, !rust || other)
 }
 
-/// Where `preview` writes its half-scale video: one file per process, in the temp directory.
 fn preview_output() -> PathBuf {
     std::env::temp_dir().join("nsh-motion").join(format!("preview-{}.mp4", std::process::id()))
 }
@@ -2013,7 +2524,6 @@ fn with_progress<T>(
     } else {
         let mut next = 0;
         Box::new(move |progress| {
-            // The first Stepped event reports zero frames done; it is not a frame.
             if progress.done() > 0 && progress.done() >= next {
                 say!("frame {}/{}", progress.done(), progress.total);
                 next = progress.done() + (progress.total / 20).max(1);
@@ -2028,10 +2538,6 @@ fn with_progress<T>(
 }
 
 const MAX_TIMEOUT_SECONDS: f64 = 31_536_000.0;
-
-pub(crate) fn parse_range(text: &str) -> Result<FrameSpan, String> {
-    text.parse()
-}
 
 fn parse_timeout(text: &str) -> Result<Duration, String> {
     let seconds: f64 = text.parse().map_err(|_| format!("--timeout {text:?} is not a number of seconds"))?;
@@ -2162,7 +2668,6 @@ fn parse_segments(text: &str) -> Result<Segments, String> {
     }
 }
 
-/// The motion blur a `--motion-blur` (and optional `--shutter`) names; `None` leaves the composition's setting.
 fn motion_blur(samples: Option<u32>, shutter: Option<f64>) -> Result<Option<MotionBlur>, Error> {
     match samples {
         Some(samples) => Ok(Some(MotionBlur::new(samples, shutter.unwrap_or(180.0))?)),
@@ -2170,8 +2675,6 @@ fn motion_blur(samples: Option<u32>, shutter: Option<f64>) -> Result<Option<Moti
     }
 }
 
-/// The format `still -o` writes: PNG for a `.png` output, JPEG for a `.jpg` or `.jpeg` one. Any other name is refused
-/// before a frame renders, so no file is written under the wrong extension.
 pub(crate) fn still_format(output: &Path, quality: u8) -> Result<ImageFormat, Error> {
     match output.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase).as_deref() {
         Some("png") => Ok(ImageFormat::Png),
@@ -2212,7 +2715,6 @@ fn names(files: &[PathBuf]) -> String {
         .join(", ")
 }
 
-/// Opens a file with the desktop's default program.
 fn open(path: &Path) -> Result<(), Error> {
     let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])
@@ -2324,6 +2826,123 @@ mod tests {
 
         let cache = Cli::try_parse_from(["nsh-motion", "cache", "info", "--json"]).expect("cache --json");
         assert!(command_json(&cache.command));
+    }
+}
+
+#[cfg(test)]
+mod review_cli_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cmd {
+        let mut full = vec!["nsh-motion"];
+        full.extend_from_slice(args);
+        Cli::try_parse_from(full).expect("parses").command
+    }
+
+    #[test]
+    fn still_takes_a_list_of_times_a_crop_and_ids() {
+        let Cmd::Still(args) = parse(&[
+            "still",
+            "app.tsx",
+            "-o",
+            "a.png",
+            "--frame",
+            "0s,Intro@50%,end",
+            "--crop",
+            "10,10,100,50",
+            "--ids",
+        ]) else {
+            panic!("expected still");
+        };
+        assert_eq!(args.frame.0.len(), 3);
+        assert!(args.frame.uses_scenes());
+        assert_eq!(args.crop, Some(Crop::new(10, 10, 100, 50)));
+        assert!(args.ids && args.scale.is_none());
+    }
+
+    #[test]
+    fn check_takes_a_range_a_step_zones_snapshots_and_a_failure_level() {
+        let Cmd::Check(args) = parse(&[
+            "check",
+            "app.tsx",
+            "--frames",
+            "Intro..Outro",
+            "--every",
+            "0.5s",
+            "--fail-on",
+            "warning",
+            "--safe-area",
+            "--caption-zone",
+            "--snapshots",
+            "snaps",
+            "--renderer",
+            "cpu",
+            "--system-fonts",
+            "--timeout",
+            "5",
+        ]) else {
+            panic!("expected check");
+        };
+        assert!(args.frames.is_some_and(|range| range.uses_scenes()));
+        assert_eq!(args.every, Some(review::Every::Seconds(0.5)));
+        assert_eq!(args.fail_on, FailOnArg::Warning);
+        assert!(args.safe_area && args.system_fonts);
+        assert_eq!(args.caption_zone, Some(20.0));
+        assert_eq!(args.snapshots.as_deref(), Some(Path::new("snaps")));
+        assert_eq!(args.timeout, Some(Duration::from_secs(5)));
+        let options = check_options(None, None, false, Some(15.0), None).expect("options");
+        assert_eq!(options.caption_zone, Some(0.15));
+        assert!(check_options(None, None, false, Some(100.0), None).is_err());
+    }
+
+    #[test]
+    fn strip_at_conflicts_with_count_and_takes_a_range_and_crop_otherwise() {
+        let mut full = vec!["nsh-motion", "strip", "app.tsx", "-o", "s.png", "--at", "0,end", "--count", "3"];
+        assert!(Cli::try_parse_from(full.clone()).is_err());
+        full.truncate(7);
+        let Cmd::Strip(args) = Cli::try_parse_from(full).expect("at parses").command else {
+            panic!("expected strip");
+        };
+        assert_eq!(args.at.map(|list| list.0.len()), Some(2));
+        let Cmd::Strip(args) =
+            parse(&["strip", "app.tsx", "-o", "s.png", "--frames", "Intro", "--crop", "0,0,64,36", "--onion"])
+        else {
+            panic!("expected strip");
+        };
+        assert!(args.frames.is_some() && args.crop.is_some() && args.onion);
+    }
+
+    #[test]
+    fn timeline_inspect_and_capture_parse_their_flags() {
+        let Cmd::Timeline(args) = parse(&["timeline", "app.tsx", "--composition", "main", "--json"]) else {
+            panic!("expected timeline");
+        };
+        assert!(args.json && args.composition.as_deref() == Some("main"));
+        let Cmd::Inspect(args) = parse(&["inspect", "video.tsx", "--elements", "--frame", "Intro@end"]) else {
+            panic!("expected inspect");
+        };
+        assert!(args.elements && is_composition(&args.video) && !is_composition(Path::new("out.mp4")));
+        let Cmd::Capture(args) = parse(&["capture", "example.com", "-o", "site", "--width", "800"]) else {
+            panic!("expected capture");
+        };
+        assert_eq!((args.url.as_str(), args.width, args.height), ("example.com", 800, capture::DEFAULT_HEIGHT));
+        let render = parse(&["render", "app.tsx", "-o", "a.mp4", "--frames", "Intro..Outro"]);
+        assert!(matches!(render, Cmd::Render(args) if args.frames.as_ref().is_some_and(TimeRange::uses_scenes)));
+    }
+
+    #[test]
+    fn a_small_crop_zooms_to_about_960_pixels_within_the_texture_limit() {
+        assert_eq!(zoom_for(100, 1920, 1080), 4.25);
+        assert_eq!(zoom_for(320, 640, 360), 3.0);
+        assert_eq!(zoom_for(2000, 1920, 1080), 1.0);
+        assert_eq!(zoom_crop(Crop::new(10, 20, 100, 50), 3.0), Crop::new(30, 60, 300, 150));
+        assert_eq!(unzoom_crop(Crop::new(30, 60, 300, 150), 3.0), Crop::new(10, 20, 100, 50));
+    }
+
+    #[test]
+    fn several_frames_are_written_to_numbered_files() {
+        assert_eq!(numbered(Path::new("out/shot.png"), 12), PathBuf::from("out/shot-00012.png"));
+        assert_eq!(numbered(Path::new("shot"), 3), PathBuf::from("shot-00003"));
     }
 }
 
