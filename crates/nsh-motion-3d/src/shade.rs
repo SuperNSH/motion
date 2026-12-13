@@ -25,6 +25,7 @@ pub(crate) struct Surface {
     pub metalness: f32,
     pub roughness: f32,
     pub emissive: Vec3,
+    pub receive_shadow: bool,
 }
 
 pub(crate) struct Lighting {
@@ -74,6 +75,13 @@ impl Lighting {
         }
     }
 
+    pub(crate) fn shadow_visibility(&self, position: Vec3, normal: Vec3) -> f32 {
+        match (self.shadow_index, &self.shadow) {
+            (Some(_), Some(map)) => map.factor(position, normal),
+            _ => 1.0,
+        }
+    }
+
     pub(crate) fn shade(&self, surface: &Surface, eye: Vec3) -> Vec3 {
         let view = (eye - surface.position).normalize_or(Vec3::Z);
         let normal = surface.normal;
@@ -92,7 +100,9 @@ impl Lighting {
                 continue;
             }
             let visibility = match (self.shadow_index, &self.shadow) {
-                (Some(shadow_index), Some(map)) if shadow_index == index => map.factor(surface.position, normal),
+                (Some(shadow_index), Some(map)) if shadow_index == index && surface.receive_shadow => {
+                    map.factor(surface.position, normal)
+                }
                 _ => 1.0,
             };
             if visibility <= 0.0 {

@@ -19,6 +19,8 @@ struct Frame {
     sh: array<vec4f, 9>,
     info: vec4u,
     shadow: vec4f,
+    fog: vec4f,
+    fog_params: vec4f,
     lights: array<Light, MAX_LIGHTS>,
 }
 
@@ -173,7 +175,7 @@ fn smoothstep_clamped(edge0: f32, edge1: f32, value: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
-fn shade(position: vec3f, normal: vec3f, albedo: vec3f, metalness: f32, roughness: f32, emissive: vec3f) -> vec3f {
+fn shade(position: vec3f, normal: vec3f, albedo: vec3f, metalness: f32, roughness: f32, emissive: vec3f, receive: bool) -> vec3f {
     let view = normalize_or(frame.eye.xyz - position, vec3f(0.0, 0.0, 1.0));
     let nv = max(dot(normal, view), 1e-4);
     let alpha = max(roughness * roughness, 1e-3);
@@ -203,7 +205,7 @@ fn shade(position: vec3f, normal: vec3f, albedo: vec3f, metalness: f32, roughnes
             continue;
         }
         var visibility = 1.0;
-        if index == frame.info.z {
+        if index == frame.info.z && receive {
             visibility = shadow_factor(position, normal);
         }
         if visibility <= 0.0 {
@@ -226,6 +228,14 @@ fn shade(position: vec3f, normal: vec3f, albedo: vec3f, metalness: f32, roughnes
     let blurred = irradiance(reflected) / PI;
     color += mix(sharp, blurred, roughness * roughness) * fresnel_ibl;
     return color + emissive;
+}
+
+fn fog_amount(distance: f32) -> f32 {
+    if frame.fog.w == 1.0 {
+        return clamp((distance - frame.fog_params.x) / max(frame.fog_params.y - frame.fog_params.x, 1e-6), 0.0, 1.0);
+    }
+    let depth = frame.fog_params.z * distance;
+    return 1.0 - exp(-depth * depth);
 }
 
 fn edge_distance(weight: f32) -> f32 {
@@ -269,9 +279,24 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
     if back && double_sided {
         normal = -normal;
     }
+    if (draw.flags.w & 8u) != 0u {
+        var visibility = 1.0;
+        if frame.info.z != NO_SHADOW {
+            visibility = shadow_factor(input.world, normal);
+        }
+        let darkness = draw.surface.w * (1.0 - visibility);
+        if darkness <= 0.0 {
+            discard;
+        }
+        return vec4f(0.0, 0.0, 0.0, darkness);
+    }
     var shaded = albedo;
     if !wireframe {
-        shaded = shade(input.world, normal, albedo, draw.surface.x, draw.surface.y, draw.emissive.xyz);
+        let receive = (draw.flags.w & 4u) == 0u;
+        shaded = shade(input.world, normal, albedo, draw.surface.x, draw.surface.y, draw.emissive.xyz, receive);
+    }
+    if frame.fog.w > 0.0 {
+        shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(input.world, frame.eye.xyz)));
     }
     return vec4f(shaded * alpha, alpha);
 }

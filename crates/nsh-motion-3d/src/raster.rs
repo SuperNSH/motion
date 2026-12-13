@@ -1,6 +1,6 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
-use crate::scene::{AlphaMode, Material, Texture, TextureFilter, TextureWrap};
+use crate::scene::{AlphaMode, Fog, Material, Texture, TextureFilter, TextureWrap};
 use crate::shade::{Lighting, Surface};
 
 pub(crate) const TILE: u32 = 32;
@@ -176,6 +176,7 @@ pub(crate) struct Drawing<'a> {
     pub lighting: &'a Lighting,
     pub eye: Vec3,
     pub samples: u32,
+    pub fog: Option<Fog>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -293,7 +294,11 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     if tri.back && material.double_sided {
         normal = -normal;
     }
-    let shaded = if material.wireframe {
+    if let Some(opacity) = material.shadow_catcher {
+        let darkness = opacity * (1.0 - drawing.lighting.shadow_visibility(world, normal));
+        return (darkness > 0.0).then_some([0.0, 0.0, 0.0, darkness]);
+    }
+    let mut shaded = if material.wireframe {
         albedo
     } else {
         let surface = Surface {
@@ -303,9 +308,13 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
             metalness: material.metalness,
             roughness: material.roughness,
             emissive: material.emissive,
+            receive_shadow: material.receive_shadow,
         };
         drawing.lighting.shade(&surface, drawing.eye)
     };
+    if let Some(fog) = drawing.fog {
+        shaded = shaded.lerp(fog.color(), fog.amount(world.distance(drawing.eye)));
+    }
     let premultiplied = shaded * alpha;
     Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha])
 }

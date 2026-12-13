@@ -21,7 +21,7 @@ pub use gltf_model::{load as load_gltf, load_from_path as load_gltf_from_path, l
 pub use json::{Assets, ModelPart, parse_scene};
 pub use render::{Image, render};
 pub use scene::{
-    AlphaMode, Camera, Environment, Light, LightKind, Material, Mesh, Object, Scene, Texture, TextureFilter,
-    TextureWrap, linear_to_srgb, srgb_color, srgb_to_linear,
+    AlphaMode, Bloom, Camera, Environment, Fog, Light, LightKind, Material, Mesh, Object, Scene, Texture, TextureFilter,
+    TextureWrap, ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
 };
 pub use text3d::{FontBook, Text3DOptions, TextAlign, text_contours, text_mesh};

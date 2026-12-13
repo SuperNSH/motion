@@ -215,3 +215,56 @@ fn a_shadow_darkens_the_floor_under_the_sphere_on_the_gpu() -> Result<()> {
     assert!(psnr(&cpu.rgba, &shadowed.rgba) >= 34.0, "the GPU shadow matches the CPU's");
     Ok(())
 }
+
+
+#[path = "support/look_scene.rs"]
+#[allow(dead_code)]
+mod look;
+
+#[test]
+fn the_gpu_renderer_matches_the_cpu_on_fog_bloom_tone_mapping_and_a_shadow_catcher() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let scene = look::look_scene()?;
+    let cpu = render(&scene, 240, 180, 4)?;
+    let gpu = gpu_image(&device, &queue, &scene, 240, 180);
+    let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
+    eprintln!("look: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 37.0 && similar >= 0.99, "look: {db:.2} dB, SSIM {similar:.5}");
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let paint = |renderer: &GpuRenderer| {
+        blake3::hash(&renderer.encode_and_submit(&scene, 160, 120).expect("encodes").read(&device, &queue).expect("a readback").rgba)
+    };
+    let one = paint(&renderer);
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let renderer = renderer.clone();
+                let paint = &paint;
+                scope.spawn(move || paint(&renderer))
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().expect("a thread")).collect()
+    });
+    assert!(hashes.iter().all(|hash| *hash == one), "four threads paint the bytes one does");
+    Ok(())
+}
+
+#[test]
+fn the_gpu_shadow_catcher_is_dark_in_shadow_and_clear_where_lit() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut scene = look::look_scene()?;
+    scene.camera.position = Vec3::new(0.0, 4.0, 0.01);
+    scene.fog = None;
+    scene.bloom = None;
+    scene.environment = Environment::None;
+    scene.objects.truncate(2);
+    let image = gpu_image(&device, &queue, &scene, 96, 96);
+    let at = |x: u32, y: u32| image.rgba[((y * 96 + x) * 4) as usize..][..4].to_vec();
+    assert!(at(20, 48)[3] > 150 && at(20, 48)[0] < 10, "the shadow is dark: {:?}", at(20, 48));
+    assert_eq!(at(90, 48)[3], 0, "the lit catcher is clear");
+    Ok(())
+}
