@@ -270,7 +270,7 @@ Its `transition` overlaps the two items by the transition's length: `durationInF
 |---|---|---|
 | `"fade"` | opacity rises | opacity falls |
 | `"slide"` | moves in from `direction` | moves out the other way |
-| `"wipe"` | revealed from `direction` by a clip box that grows | stays in place |
+| `"wipe"` | revealed from `direction` by a clip box that grows, or a soft edge with `feather` | stays in place |
 | `"zoom"` | scales from 0.5 up to 1 while fading in | scales from 1 up to 1.5 while fading out |
 | `"push"`, `"slide-fade"`, `"blur"`, `"blur-slide"`, `"iris"`, `"circle-reveal"`, `"clock-wipe"`, `"blinds"`, `"barn-door"`, `"diagonal-wipe"`, `"flip"`, `"cube"`, `"none"`, `"dip-to-color"`, `"glitch"`, `"dissolve"`, `"ripple"`, `"swirl"`, `"burn"`, `"pixelate"` | see the reference | see the reference |
 | a function `(progress, entering) => ViewStyle` | its style | its style |

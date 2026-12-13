@@ -56,6 +56,10 @@ Each builder is one step. Options default to the values in the signature.
 | `Fx.posterize` | `(levels = 6)` | colour |
 | `Fx.dither` | `({ levels })` | colour, ordered 4x4 |
 | `Fx.grain` | `({ amount, size })` | colour, changes each frame |
+| `Fx.filmGrain` | `({ amount = 0.08, size = 1.5 })` | colour, value-noise grain weighted to midtones, changes each frame |
+| `Fx.lut` | `({ cube, intensity = 1 })`, `cube` the text of a `.cube` file | its own pass, 1D or 3D table, trilinear |
+| `Fx.levels` | `({ black = 0, white = 1, gamma = 1, outBlack = 0, outWhite = 1 })` | colour |
+| `Fx.vibrance` | `({ amount = 0.5 })`, from -1 to 1 | colour, muted colours move most |
 | `Fx.scanlines` | `({ opacity, period })` | colour |
 | `Fx.lightLeak` | `({ color, intensity, speed, x, y, spread })` | colour, moves with the frame |
 | `Fx.wave` | `({ amplitude, wavelength, speed })` | resample |
@@ -68,16 +72,19 @@ Each builder is one step. Options default to the values in the signature.
 | `Fx.glitch` | `({ amount, shift, split, bands })` | resample, changes each frame |
 | `Fx.chromaticAberration` | `(amount = 4)` | resample |
 | `Fx.zoomBlur` | `({ strength, x, y })` | resample |
-| `Fx.halftone` | `({ size, paper })` | resample |
+| `Fx.halftone` | `({ size = 14, paper, angle = 0, shape = "circle", invert = false, colorMode = "source", ink = "#000000" })`; `spacing` is another name for `size`; `shape` is `"circle"`, `"square"` or `"line"`; `"solid"` draws in `ink` | resample |
 | `Fx.vhs` | `({ burst, jitter, bleed })` | resample, scanlines and grain |
 | `Fx.crt` | `({ curvature, scanlines, vignette })` | resample, scanlines and vignette |
 | `Fx.edge` | `({ amount })` | kernel |
 | `Fx.emboss` | `({ strength, angle })` | kernel |
-| `Fx.bloom` | `({ intensity, threshold, radius })` | kernel |
+| `Fx.bloom` | `({ intensity, threshold, radius })` | kernel, the glow spills into transparent pixels |
+| `Fx.anamorphicFlare` | `({ threshold = 0.75, intensity = 0.8, length = 0.35, color = "#7fb2ff" })`, `length` a fraction of the width | kernel, horizontal streaks |
+| `Fx.tiltShift` | `({ focus = 0.5, range = 0.15, blur = 8, angle = 0 })` | kernel, sharp inside the band through `focus` |
+| `Fx.lensBlur` | `({ radius = 8, threshold = 0.8 })` | kernel, highlights above `threshold` weigh more |
 | `Fx.sharpen` | `(amount = 0.6)` | kernel |
 
 The chain compiles into passes. Neighbouring CSS filters share one wrapper's `filter`. Neighbouring colour steps share one
-WGSL pass. A resample or kernel step starts a pass of its own. Colour steps see the pixel position of the pass they are in. A fused pass takes at most 4096 bytes of uniforms (about 128
+WGSL pass. A resample or kernel step starts a pass of its own. `Fx.lut` runs in a pass of its own, with no other step fused into it, and bakes its table into the program at 10 bits a channel, because a program is at most 65536 bytes: a 3D table above 15 points a side is resampled to 15, and a 1D table above 1024 entries to 1024; a 3D lookup is trilinear. Steps that move or blur pixels work on premultiplied colour, so a transparent pixel next to the content takes its fringe or glow. Colour steps see the pixel position of the pass they are in. A fused pass takes at most 4096 bytes of uniforms (about 128
 colour steps); a longer run of colour steps starts another pass.
 
 ## Animating parameters

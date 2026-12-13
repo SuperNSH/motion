@@ -259,3 +259,190 @@ fn a_chain_that_gains_a_step_after_mount_fails_the_render() {
         }
     }
 }
+
+#[test]
+fn a_bloom_lights_the_transparent_pixels_around_a_white_square() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("bloom_halo.tsx", 0).expect("renders");
+    let halo = frame.at(74, 100);
+    assert!(halo[0] > 30 && halo[0] == halo[2], "the glow spills past the square's edge: {halo:?}");
+    assert!(near(frame.at(5, 5), [0, 0, 0, 255], 2), "far from the square stays dark: {:?}", frame.at(5, 5));
+}
+
+#[test]
+fn a_chromatic_aberration_draws_its_fringe_past_the_edge_of_the_alpha() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("chromatic_alpha.tsx", 0).expect("renders");
+    assert!(near(frame.at(34, 60), [0, 0, 255, 255], 2), "the blue fringe left of the square: {:?}", frame.at(34, 60));
+}
+
+#[test]
+fn an_edge_weighs_a_nearly_transparent_neighbour_by_its_alpha() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("edge_alpha.tsx", 0).expect("renders");
+    let border = frame.at(100, 50);
+    assert!(border[0] < 80, "a 4% white neighbour draws no strong edge on the black square: {border:?}");
+}
+
+#[test]
+fn an_emboss_weighs_a_nearly_transparent_neighbour_by_its_alpha() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("emboss_alpha.tsx", 0).expect("renders");
+    let border = frame.at(100, 50);
+    assert!(border[0] < 170, "a 4% white neighbour barely lifts the relief: {border:?}");
+}
+
+#[test]
+fn a_cube_lut_maps_colours_through_its_3d_and_1d_tables() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("lut.tsx", 0).expect("renders");
+    assert!(near(frame.at(50, 50), [0, 255, 255, 255], 2), "the invert cube turns red cyan: {:?}", frame.at(50, 50));
+    assert!(
+        near(frame.at(150, 50), [128, 128, 128, 255], 2),
+        "half intensity mixes white and black: {:?}",
+        frame.at(150, 50)
+    );
+    assert!(near(frame.at(250, 50), [255, 255, 0, 255], 2), "the 1D table drops blue: {:?}", frame.at(250, 50));
+    let plain = still("lut_plain.tsx", 0).expect("renders");
+    let mut worst = 0;
+    for y in 0..100 {
+        for x in 300..400 {
+            let (graded, source) = (frame.at(x, y), plain.at(x, y));
+            for channel in 0..3 {
+                worst = worst.max((i32::from(graded[channel]) - (255 - i32::from(source[channel]))).abs());
+            }
+        }
+    }
+    assert!(worst <= 3, "a 33-point invert cube, resampled to fit the shader, inverts the gradient: off by {worst}");
+}
+
+#[test]
+fn a_malformed_cube_fails_the_render_and_names_the_builder() {
+    match still("lut_bad.tsx", 0) {
+        Ok(_) => panic!("a cube with too few rows must fail"),
+        Err(error) => {
+            let text = error.to_string();
+            assert!(text.contains("Fx.lut") && text.contains("8 rows"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn levels_remap_the_input_range_gamma_and_output_range() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("levels.tsx", 0).expect("renders");
+    assert!(near(frame.at(50, 50), [0, 0, 0, 255], 2), "a black point of 0.5 crushes mid grey: {:?}", frame.at(50, 50));
+    assert!(
+        near(frame.at(150, 50), [128, 128, 128, 255], 2),
+        "a white point of 0.5 doubles 0.25: {:?}",
+        frame.at(150, 50)
+    );
+    assert!(
+        near(frame.at(250, 50), [128, 128, 128, 255], 2),
+        "a gamma of 2 lifts 0.25 to 0.5: {:?}",
+        frame.at(250, 50)
+    );
+    assert!(near(frame.at(325, 50), [51, 51, 51, 255], 2), "black maps to the output black: {:?}", frame.at(325, 50));
+    assert!(
+        near(frame.at(375, 50), [153, 153, 153, 255], 2),
+        "white maps to the output white: {:?}",
+        frame.at(375, 50)
+    );
+}
+
+#[test]
+fn vibrance_saturates_muted_colours_more_than_grey_or_vivid_ones() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("vibrance.tsx", 0).expect("renders");
+    assert!(near(frame.at(50, 50), [128, 128, 128, 255], 2), "grey stays grey: {:?}", frame.at(50, 50));
+    let muted = frame.at(150, 50);
+    assert!(i32::from(muted[0]) - i32::from(muted[1]) > 48, "the muted red gains saturation: {muted:?}");
+    assert!(near(frame.at(250, 50), [255, 0, 0, 255], 2), "pure red stays put: {:?}", frame.at(250, 50));
+}
+
+#[test]
+fn a_tilt_shift_keeps_its_focus_band_sharp_and_blurs_away_from_it() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("tilt_shift.tsx", 0).expect("renders");
+    let sharp = frame.at(101, 100);
+    assert!(sharp[0] < 8 || sharp[0] > 247, "inside the focus band the stripes stay crisp: {sharp:?}");
+    let soft = frame.at(101, 5);
+    assert!(soft[0] > 60 && soft[0] < 200, "far from the band the stripes blur to grey: {soft:?}");
+    let lens = frame.at(301, 100);
+    assert!(lens[0] > 60 && lens[0] < 200, "a lens blur blurs everywhere: {lens:?}");
+}
+
+#[test]
+fn halftone_options_change_the_dots_and_the_defaults_draw_as_before() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("halftone.tsx", 0).expect("renders");
+    let shifted = |x0: u32| (0..120).flat_map(|y| (0..120).map(move |x| (x, y))).map(move |(x, y)| (x0 + x, y));
+    let region = |x0: u32| shifted(x0).map(|(x, y)| frame.at(x, y)).collect::<Vec<_>>();
+    assert_eq!(region(0), region(120), "spelling out the defaults draws the same dots");
+    assert_ne!(region(0), region(240), "square dots differ from round ones");
+    let solid = region(360);
+    assert!(solid.iter().any(|p| p[0] > 200 && p[1] < 60 && p[2] < 60), "solid ink draws in its own colour");
+}
+
+#[test]
+fn film_grain_follows_the_frame_and_spares_pure_black() {
+    if !have_gpu() {
+        return;
+    }
+    let first = still("film_grain.tsx", 0).expect("renders");
+    let again = still("film_grain.tsx", 0).expect("renders");
+    let later = still("film_grain.tsx", 1).expect("renders");
+    assert_eq!(first.pixels, again.pixels, "a frame is a pure function of its number");
+    assert_ne!(first.pixels, later.pixels, "the grain moves between frames");
+    assert!((0..100).all(|x| near(first.at(x, 50), [0, 0, 0, 255], 1)), "black has no grain");
+    assert!((100..200).any(|x| !near(first.at(x, 50), [128, 128, 128, 255], 4)), "mid grey has grain");
+}
+
+#[test]
+fn an_anamorphic_flare_streaks_sideways_into_transparent_pixels() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("anamorphic.tsx", 0).expect("renders");
+    let side = frame.at(140, 50);
+    assert!(side[2] > 30, "the streak reaches 35 points to the right: {side:?}");
+    assert!(near(frame.at(100, 10), [0, 0, 0, 255], 4), "nothing streaks upward: {:?}", frame.at(100, 10));
+}
+
+#[test]
+fn a_cube_domain_narrower_than_the_shader_can_print_fails_the_render() {
+    match still("lut_narrow.tsx", 0) {
+        Ok(_) => panic!("a domain of 4e-7 must fail rather than divide by zero"),
+        Err(error) => {
+            let text = error.to_string();
+            assert!(text.contains("Fx.lut") && text.contains("DOMAIN_MAX"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_lut_followed_by_a_long_colour_chain_stays_under_the_shader_size_limit() {
+    if !have_gpu() {
+        return;
+    }
+    let frame = still("lut_long.tsx", 0).expect("renders");
+    assert!(near(frame.at(50, 50), [0, 255, 255, 255], 3), "the LUT still inverts red: {:?}", frame.at(50, 50));
+}

@@ -219,6 +219,9 @@ pub struct Material {
     pub double_sided: bool,
     pub alpha_mode: AlphaMode,
     pub texture: Option<Arc<Texture>>,
+    pub shadow_catcher: Option<f32>,
+    pub cast_shadow: bool,
+    pub receive_shadow: bool,
 }
 
 impl Default for Material {
@@ -233,12 +236,18 @@ impl Default for Material {
             double_sided: false,
             alpha_mode: AlphaMode::Auto,
             texture: None,
+            shadow_catcher: None,
+            cast_shadow: true,
+            receive_shadow: true,
         }
     }
 }
 
 impl Material {
     pub fn is_transparent(&self) -> bool {
+        if self.shadow_catcher.is_some() {
+            return true;
+        }
         match self.alpha_mode {
             AlphaMode::Opaque | AlphaMode::Mask { .. } => false,
             AlphaMode::Blend => true,
@@ -275,6 +284,52 @@ pub enum Object {
     Line { points: Vec<Vec3>, width: f32, color: Vec4, matrix: Mat4 },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToneMapping {
+    #[default]
+    Aces,
+    Neutral,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fog {
+    Linear { near: f32, far: f32, color: Vec3 },
+    Exp2 { density: f32, color: Vec3 },
+}
+
+impl Fog {
+    pub fn amount(&self, distance: f32) -> f32 {
+        match *self {
+            Fog::Linear { near, far, .. } => ((distance - near) / (far - near).max(1e-6)).clamp(0.0, 1.0),
+            Fog::Exp2 { density, .. } => {
+                let depth = density * distance;
+                1.0 - (-depth * depth).exp()
+            }
+        }
+    }
+
+    pub fn color(&self) -> Vec3 {
+        match *self {
+            Fog::Linear { color, .. } | Fog::Exp2 { color, .. } => color,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Bloom {
+    pub threshold: f32,
+    pub intensity: f32,
+    pub radius: f32,
+}
+
+impl Default for Bloom {
+    fn default() -> Self {
+        Self { threshold: 1.0, intensity: 0.6, radius: 0.02 }
+    }
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Scene {
@@ -285,6 +340,10 @@ pub struct Scene {
     pub shadows: bool,
     pub antialias: u32,
     pub objects: Vec<Object>,
+    pub tone_mapping: ToneMapping,
+    pub exposure: f32,
+    pub fog: Option<Fog>,
+    pub bloom: Option<Bloom>,
 }
 
 impl Default for Scene {
@@ -297,6 +356,10 @@ impl Default for Scene {
             shadows: false,
             antialias: 2,
             objects: Vec::new(),
+            tone_mapping: ToneMapping::Aces,
+            exposure: 1.0,
+            fog: None,
+            bloom: None,
         }
     }
 }

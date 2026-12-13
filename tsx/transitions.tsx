@@ -1,7 +1,7 @@
 import { context, ShaderEffect, View, type JSX, type ViewStyle } from "nsh";
 
 import { ConfigContext, FrameContext, type FrameInfo, narrowLoop } from "./host";
-import { measureSpring, random, spring, type SpringConfig } from "./math";
+import { measureSpring, spring, type SpringConfig } from "./math";
 
 export type TransitionDirection =
   | "left"
@@ -62,6 +62,7 @@ export type Transition = {
   easing?: (progress: number) => number;
   color?: string;
   seed?: number;
+  feather?: number;
   overlay?: () => JSX.Element;
 };
 
@@ -111,6 +112,8 @@ const TYPES: readonly string[] = [
   "pixelate",
 ];
 
+const FEATHERED: readonly string[] = ["wipe", "clock-wipe", "blinds", "barn-door"];
+
 const AXIS_ONLY: readonly string[] = ["flip", "cube", "barn-door", "blinds"];
 
 const DIRECTIONLESS: readonly string[] = [
@@ -133,7 +136,12 @@ const BLINDS = 10;
 
 const BLUR_REACH = 3;
 
-const HASH = `fn hash(p: vec2f) -> f32 {
+const HASH = `struct Uniforms {
+  leaving: f32,
+  seed: f32,
+  frame: f32,
+}
+fn hash(p: vec2f) -> f32 {
   return fract(sin(dot(p, vec2f(12.9898, 78.233))) * 43758.5453);
 }`;
 
@@ -142,16 +150,25 @@ const SHADER_SOURCES = {
 fn shade(uv: vec2f) -> vec4f {
   let grain = hash(floor(uv * nsh.size / 3.0));
   let t = clamp((nsh.progress * 1.3 - 0.15 - 0.6 * grain) / 0.3, 0.0, 1.0);
+  if (uniforms.leaving > 0.5) {
+    return select(sample_content(uv), vec4f(0.0), t >= 1.0);
+  }
   return mix(sample_backdrop(uv), sample_content(uv), t);
 }`,
-  ripple: `fn shade(uv: vec2f) -> vec4f {
+  ripple: `${HASH}
+fn shade(uv: vec2f) -> vec4f {
   let centre = uv - vec2f(0.5, 0.5);
   let radius = length(centre * nsh.size) / length(nsh.size);
   let wave = sin(radius * 90.0 - nsh.progress * 24.0) * sin(3.14159265 * nsh.progress) * 0.02;
   let warped = clamp(uv + centre * wave, vec2f(0.0, 0.0), vec2f(1.0, 1.0));
-  return mix(sample_backdrop(warped), sample_content(warped), smoothstep(0.0, 1.0, nsh.progress));
+  let t = smoothstep(0.0, 1.0, nsh.progress);
+  if (uniforms.leaving > 0.5) {
+    return select(sample_content(warped), vec4f(0.0), t >= 1.0);
+  }
+  return mix(sample_backdrop(uv), sample_content(warped), t);
 }`,
-  swirl: `fn rotate(v: vec2f, angle: f32) -> vec2f {
+  swirl: `${HASH}
+fn rotate(v: vec2f, angle: f32) -> vec2f {
   let c = cos(angle);
   let s = sin(angle);
   return vec2f(v.x * c - v.y * s, v.x * s + v.y * c);
@@ -160,11 +177,14 @@ fn shade(uv: vec2f) -> vec4f {
   let centre = (uv - vec2f(0.5, 0.5)) * nsh.size;
   let reach = 0.5 * length(nsh.size);
   let falloff = max(0.0, 1.0 - length(centre) / reach);
-  let outgoing = rotate(centre, 3.0 * falloff * nsh.progress) / nsh.size + vec2f(0.5, 0.5);
+  if (uniforms.leaving > 0.5) {
+    let outgoing = rotate(centre, 3.0 * falloff * nsh.progress) / nsh.size + vec2f(0.5, 0.5);
+    let leaving = clamp(outgoing, vec2f(0.0, 0.0), vec2f(1.0, 1.0));
+    return select(sample_content(leaving), vec4f(0.0), nsh.progress >= 1.0);
+  }
   let incoming = rotate(centre, 3.0 * falloff * (nsh.progress - 1.0)) / nsh.size + vec2f(0.5, 0.5);
-  let leaving = clamp(outgoing, vec2f(0.0, 0.0), vec2f(1.0, 1.0));
   let arriving = clamp(incoming, vec2f(0.0, 0.0), vec2f(1.0, 1.0));
-  return mix(sample_backdrop(leaving), sample_content(arriving), nsh.progress);
+  return mix(sample_backdrop(uv), sample_content(arriving), nsh.progress);
 }`,
   burn: `${HASH}
 fn shade(uv: vec2f) -> vec4f {
@@ -173,12 +193,16 @@ fn shade(uv: vec2f) -> vec4f {
   let v = 0.7 * grain + 0.3 * uv.y;
   let front = p * 1.15;
   let burnt = select(0.0, 1.0, v < front);
+  if (uniforms.leaving > 0.5) {
+    return select(sample_content(uv), vec4f(0.0), burnt > 0.5);
+  }
   let base = mix(sample_backdrop(uv), sample_content(uv), burnt);
   let ember = (1.0 - smoothstep(0.0, 0.05, abs(v - front))) * sin(3.14159265 * p);
   let fire = vec3f(1.0, 0.45, 0.1) * ember * base.a;
   return vec4f(min(base.rgb + fire, vec3f(base.a)), base.a);
 }`,
-  pixelate: `fn shade(uv: vec2f) -> vec4f {
+  pixelate: `${HASH}
+fn shade(uv: vec2f) -> vec4f {
   let p = nsh.progress;
   let block = mix(1.0, 40.0, sin(3.14159265 * p));
   let cell = clamp(
@@ -186,7 +210,32 @@ fn shade(uv: vec2f) -> vec4f {
     vec2f(0.0, 0.0),
     vec2f(1.0, 1.0),
   );
-  return select(sample_backdrop(cell), sample_content(cell), p >= 0.5);
+  if (uniforms.leaving > 0.5) {
+    return select(sample_content(cell), vec4f(0.0), p >= 0.5);
+  }
+  return select(sample_backdrop(uv), sample_content(cell), p >= 0.5);
+}`,
+  glitch: `${HASH}
+fn glitched(uv: vec2f, shift: f32, split: f32) -> vec4f {
+  let x = fract(uv.x + shift);
+  let r = sample_content(vec2f(fract(x + split), uv.y)).r;
+  let g = sample_content(vec2f(x, uv.y));
+  let b = sample_content(vec2f(fract(x - split), uv.y)).b;
+  return vec4f(r, g.g, b, g.a);
+}
+fn shade(uv: vec2f) -> vec4f {
+  let p = nsh.progress;
+  let amount = sin(3.14159265 * p);
+  let band = floor(uv.y * 12.0);
+  let key = vec2f(band + uniforms.seed * 17.0, uniforms.frame);
+  let live = step(1.0 - 0.8 * amount, hash(key));
+  let shift = (hash(key + vec2f(5.3, 1.7)) * 2.0 - 1.0) * 0.04 * amount * live;
+  let split = 0.015 * amount * live;
+  let switched = p >= 0.2 + 0.6 * hash(vec2f(band, uniforms.seed + 3.1));
+  if (uniforms.leaving > 0.5) {
+    return select(glitched(uv, shift, split), vec4f(0.0), switched);
+  }
+  return select(sample_backdrop(uv), glitched(uv, shift, split), switched);
 }`,
 } as const;
 
@@ -276,6 +325,18 @@ function resolve(transition: Transition, index: number, rate: () => number): Res
     if (transition.type !== "glitch") throw new Error(`${label}: only "glitch" takes a seed`);
     if (!Number.isInteger(transition.seed)) {
       throw new Error(`${label}: seed must be an integer, not ${transition.seed}`);
+    }
+  }
+  if (transition.feather !== undefined) {
+    if (named === undefined || !FEATHERED.includes(named)) {
+      throw new Error(`${label}: "${String(transition.type)}" takes no feather; only ${FEATHERED.join(", ")} do`);
+    }
+    if (typeof transition.feather !== "number" || !(transition.feather >= 0 && transition.feather <= 1)) {
+      throw new Error(`${label}: feather must be a number from 0 to 1, not ${transition.feather}`);
+    }
+    if (named === "wipe" && transition.feather > 0) {
+      const [fx, fy] = vectorOf(transition);
+      if (fx !== 0 && fy !== 0) throw new Error(`${label}: a feathered "wipe" takes left, right, top or bottom`);
     }
   }
   if (transition.overlay !== undefined && typeof transition.overlay !== "function") {
@@ -378,8 +439,6 @@ export function transitionSeries(items: TransitionItem[]): JSX.Element[] {
 
 type WindowProps = Placed & { item: () => JSX.Element };
 
-const GLITCH_BANDS = 6;
-
 function Window(props: WindowProps) {
   const parent = FrameContext();
   const config = ConfigContext();
@@ -398,15 +457,24 @@ function Window(props: WindowProps) {
   };
   const shown = () => parent.frame() >= start && parent.toAbsolute(parent.frame()) < info.end;
   const progress = { progress: () => phaseAt(props, local())?.progress ?? 1 };
-  const glitching = props.enter?.transition.type === "glitch" || props.leave?.transition.type === "glitch";
-  const shader =
-    props.enter !== undefined && isShaderType(props.enter.transition.type) ? props.enter.transition.type : undefined;
+  const enterShader = shaderOf(props.enter);
+  const leaveShader = shaderOf(props.leave);
+  const running = () => shaderPhase(props, local());
   const Item = props.item;
-  const body = () => (glitching ? glitchBands(props, local, Item, config.width, config.height) : <Copy item={Item} />);
   const leaveDip = props.leave?.transition.type === "dip-to-color" ? props.leave.transition : undefined;
   const overlay = props.enter?.transition.overlay;
   const width = config.width;
   const height = config.height;
+  const shaded = (type: ShaderType, leaving: boolean) => (
+    <ShaderEffect
+      source={SHADER_SOURCES[type]}
+      progress={clamp01(phaseAt(props, local())?.progress ?? 1)}
+      uniforms={shaderUniforms(phaseAt(props, local()), leaving)}
+      style={boxOf(width, height)}
+    >
+      <Copy item={Item} />
+    </ShaderEffect>
+  );
   return (
     <FrameContext.Provider value={info}>
       <ProgressContext.Provider value={progress}>
@@ -419,17 +487,13 @@ function Window(props: WindowProps) {
           {() => (
             <View style={outerStyle(phaseAt(props, local()), width, height)}>
               <View style={innerStyle(phaseAt(props, local()), width, height)}>
-                {shader === undefined ? (
-                  body()
-                ) : (
-                  <ShaderEffect
-                    source={SHADER_SOURCES[shader]}
-                    progress={shaderProgress(props, local())}
-                    style={boxOf(width, height)}
-                  >
-                    {body()}
-                  </ShaderEffect>
-                )}
+                <If when={running() === "idle"}>{() => <Copy item={Item} />}</If>
+                {enterShader !== undefined ? (
+                  <If when={running() === "enter"}>{() => shaded(enterShader, false)}</If>
+                ) : null}
+                {leaveShader !== undefined ? (
+                  <If when={running() === "leave"}>{() => shaded(leaveShader, true)}</If>
+                ) : null}
               </View>
             </View>
           )}
@@ -442,6 +506,21 @@ function Window(props: WindowProps) {
       </ProgressContext.Provider>
     </FrameContext.Provider>
   );
+}
+
+function shaderOf(resolved: Resolved | undefined): ShaderType | undefined {
+  const type = resolved?.transition.type;
+  return isShaderType(type) ? type : undefined;
+}
+
+function shaderPhase(placed: Placed, local: number): "idle" | "enter" | "leave" {
+  const phase = phaseAt(placed, local);
+  if (phase === undefined || !isShaderType(phase.transition.type)) return "idle";
+  return phase.entering ? "enter" : "leave";
+}
+
+function shaderUniforms(phase: Phase | undefined, leaving: boolean): { leaving: number; seed: number; frame: number } {
+  return { leaving: leaving ? 1 : 0, seed: phase?.transition.seed ?? 0, frame: Math.floor(phase?.frame ?? 0) };
 }
 
 function Copy(props: { item: () => JSX.Element }) {
@@ -469,61 +548,6 @@ function fillView(width: number, height: number, backgroundColor: string): ViewS
   return { ...boxOf(width, height), backgroundColor };
 }
 
-function glitchBands(
-  placed: Placed,
-  local: () => number,
-  item: () => JSX.Element,
-  width: number,
-  height: number,
-): JSX.Element[] {
-  return Array.from({ length: GLITCH_BANDS }, (_, index) => (
-    <View style={bandStyle(index, width, height)}>
-      <View style={sliceStyle(glitchShift(index, phaseAt(placed, local()), width), width, height)}>
-        <Copy item={item} />
-      </View>
-      <If when={glitchShift(index, phaseAt(placed, local()), width) !== 0}>
-        {() => (
-          <View
-            style={sliceStyle(wrapShift(glitchShift(index, phaseAt(placed, local()), width), width), width, height)}
-          >
-            <Copy item={item} />
-          </View>
-        )}
-      </If>
-    </View>
-  ));
-}
-
-function bandStyle(index: number, width: number, height: number): ViewStyle {
-  const from = (index * 100) / GLITCH_BANDS;
-  const to = ((index + 1) * 100) / GLITCH_BANDS;
-  return {
-    position: "absolute",
-    left: 0,
-    top: 0,
-    width,
-    height,
-    maskImage: `linear-gradient(180deg, transparent ${from}%, black ${from}%, black ${to}%, transparent ${to}%)`,
-  };
-}
-
-function glitchShift(index: number, phase: Phase | undefined, width: number): number {
-  if (phase === undefined || phase.transition.type !== "glitch") return 0;
-  const amount = Math.sin(Math.PI * clamp01(phase.progress));
-  const frame = Math.floor(phase.frame);
-  const seed = phase.transition.seed ?? 0;
-  if (!(random(`glitch:${seed}:${frame}:${index}`) < amount)) return 0;
-  return Math.round((random(`glitch:shift:${seed}:${frame}:${index}`) * 2 - 1) * amount * width * 0.04);
-}
-
-function wrapShift(shift: number, width: number): number {
-  return shift > 0 ? shift - width : shift + width;
-}
-
-function sliceStyle(shift: number, width: number, height: number): ViewStyle {
-  return { ...boxOf(width, height), translate: [shift, 0] };
-}
-
 function phaseAt(placed: Placed, local: number): Phase | undefined {
   if (local < 0 || local >= placed.length) return undefined;
   const enter = placed.enter;
@@ -541,10 +565,6 @@ function phaseAt(placed: Placed, local: number): Phase | undefined {
   return undefined;
 }
 
-function shaderProgress(placed: Placed, local: number): number {
-  const phase = phaseAt(placed, local);
-  return phase?.entering ? clamp01(phase.progress) : 1;
-}
 
 function slideOffset(
   vector: Vector,
@@ -599,7 +619,10 @@ function outerStyle(phase: Phase | undefined, width: number, height: number): Vi
         opacity: entering ? q : 1,
       };
     case "wipe":
-      return entering ? clipBox(vector, progress, width, height) : fill;
+      if (!entering) return fill;
+      return featherOf(transition) > 0
+        ? { ...fill, maskImage: wipeMask(vector, q, featherOf(transition), width, height) }
+        : clipBox(vector, progress, width, height);
     case "blur": {
       const sigma = (entering ? 1 - q : q) * unit;
       return {
@@ -623,14 +646,14 @@ function outerStyle(phase: Phase | undefined, width: number, height: number): Vi
     case "circle-reveal":
       return entering ? { ...fill, maskImage: circleMask(q, vector, width, height) } : fill;
     case "clock-wipe":
-      return entering ? { ...fill, maskImage: clockMask(q, vector) } : fill;
+      return entering ? { ...fill, maskImage: clockMask(q, vector, featherOf(transition)) } : fill;
     case "diagonal-wipe":
       return entering ? { ...fill, maskImage: diagonalMask(q, vector, width, height) } : fill;
     case "blinds":
-      return entering ? { ...fill, maskImage: blindsMask(q, vector) } : fill;
+      return entering ? { ...fill, maskImage: blindsMask(q, vector, featherOf(transition), width, height) } : fill;
     case "barn-door": {
       const horizontal = fy === 0;
-      return { ...fill, maskImage: doorMask(q, horizontal, width, height, entering) };
+      return { ...fill, maskImage: doorMask(q, horizontal, width, height, entering, featherOf(transition)) };
     }
     case "flip": {
       const visible = entering ? q >= 0.5 : q < 0.5;
@@ -652,8 +675,6 @@ function outerStyle(phase: Phase | undefined, width: number, height: number): Vi
       return entering ? fill : { ...fill, opacity: 0 };
     case "dip-to-color":
       return { ...fill, opacity: entering ? clamp01(2 * q - 1) : clamp01(1 - 2 * q) };
-    case "glitch":
-      return { ...fill, opacity: entering ? q : 1 };
     default:
       return fill;
   }
@@ -675,7 +696,7 @@ function clipBox(vector: Vector, progress: number, width: number, height: number
 }
 
 function innerStyle(phase: Phase | undefined, width: number, height: number): ViewStyle {
-  if (phase === undefined || !phase.entering || phase.transition.type !== "wipe") {
+  if (phase === undefined || !phase.entering || phase.transition.type !== "wipe" || featherOf(phase.transition) > 0) {
     return { position: "absolute", width, height, left: 0, top: 0 };
   }
   const pinned: ViewStyle = { position: "absolute", width, height };
@@ -709,11 +730,42 @@ function normalizedAngle(degrees: number): number {
   return ((degrees % 360) + 360) % 360;
 }
 
-function clockMask(q: number, vector: Vector): string {
+function featherOf(transition: Transition): number {
+  return transition.feather ?? 0;
+}
+
+type Stop = readonly [position: number, alpha: number];
+
+function stopList(stops: readonly Stop[], unit: string): string {
+  return stops.map(([position, alpha]) => `rgba(0, 0, 0, ${clamp01(alpha).toFixed(4)}) ${position}${unit}`).join(", ");
+}
+
+function ramp(from: number, to: number, points: readonly number[], alpha: (x: number) => number): Stop[] {
+  const inside = points.map((point) => Math.min(to, Math.max(from, point)));
+  return [...new Set([from, to, ...inside])].sort((a, b) => a - b).map((x): Stop => [x, alpha(x)]);
+}
+
+function wipeMask(vector: Vector, q: number, feather: number, width: number, height: number): string {
+  const [fx, fy] = vector;
+  const length = fy === 0 ? width : height;
+  const angle = fy === 0 ? (fx < 0 ? 90 : 270) : fy < 0 ? 180 : 0;
+  const soft = feather * length;
+  const lead = q * (length + soft);
+  const stops = ramp(0, length, [lead - soft, lead], (x) => (lead - x) / soft);
+  return `linear-gradient(${angle}deg, ${stopList(stops, "px")})`;
+}
+
+function clockMask(q: number, vector: Vector, feather: number): string {
   const [fx, fy] = vector;
   const start = normalizedAngle((Math.atan2(fx, -fy) * 180) / Math.PI);
-  const sweep = q * 360;
-  return `conic-gradient(from ${start}deg, black 0deg, black ${sweep}deg, transparent ${sweep}deg)`;
+  if (feather === 0) {
+    const sweep = q * 360;
+    return `conic-gradient(from ${start}deg, black 0deg, black ${sweep}deg, transparent ${sweep}deg)`;
+  }
+  const soft = feather * 360;
+  const lead = q * (360 + soft);
+  const stops = ramp(0, 360, [lead - soft, lead], (x) => (lead - x) / soft);
+  return `conic-gradient(from ${start}deg, ${stopList(stops, "deg")})`;
 }
 
 function diagonalMask(q: number, vector: Vector, width: number, height: number): string {
@@ -726,34 +778,57 @@ function diagonalMask(q: number, vector: Vector, width: number, height: number):
   return `linear-gradient(${angle}deg, black ${Math.max(0, front)}px, transparent ${Math.max(0, front + feather)}px)`;
 }
 
-function blindsMask(q: number, vector: Vector): string {
+function blindsMask(q: number, vector: Vector, feather: number, width: number, height: number): string {
   const [fx, fy] = vector;
   const horizontal = fx !== 0;
   const anchoredLow = horizontal ? fx < 0 : fy < 0;
-  const slat = 100 / BLINDS;
-  const open = q * slat;
-  const stops: string[] = [];
+  const angle = horizontal ? 90 : 180;
+  if (feather === 0) {
+    const slat = 100 / BLINDS;
+    const open = q * slat;
+    const stops: string[] = [];
+    for (let i = 0; i < BLINDS; i++) {
+      const from = i * slat;
+      const to = from + slat;
+      if (anchoredLow) {
+        stops.push(`black ${from}%`, `black ${from + open}%`, `transparent ${from + open}%`, `transparent ${to}%`);
+      } else {
+        stops.push(`transparent ${from}%`, `transparent ${to - open}%`, `black ${to - open}%`, `black ${to}%`);
+      }
+    }
+    return `linear-gradient(${angle}deg, ${stops.join(", ")})`;
+  }
+  const slat = (horizontal ? width : height) / BLINDS;
+  const soft = feather * slat;
+  const lead = q * (slat + soft);
+  const stops: Stop[] = [];
   for (let i = 0; i < BLINDS; i++) {
     const from = i * slat;
     const to = from + slat;
-    if (anchoredLow) {
-      stops.push(`black ${from}%`, `black ${from + open}%`, `transparent ${from + open}%`, `transparent ${to}%`);
-    } else {
-      stops.push(`transparent ${from}%`, `transparent ${to - open}%`, `black ${to - open}%`, `black ${to}%`);
-    }
+    const edge = anchoredLow ? from + lead : to - lead;
+    const alpha = anchoredLow ? (x: number) => (edge - x) / soft : (x: number) => (x - edge) / soft;
+    const inner = anchoredLow ? edge - soft : edge + soft;
+    stops.push(...ramp(from, to, [inner, edge], alpha));
   }
-  return `linear-gradient(${horizontal ? 90 : 180}deg, ${stops.join(", ")})`;
+  return `linear-gradient(${angle}deg, ${stopList(stops, "px")})`;
 }
 
-function doorMask(q: number, horizontal: boolean, width: number, height: number, inside: boolean): string {
+function doorMask(q: number, horizontal: boolean, width: number, height: number, inside: boolean, feather: number): string {
   const centre = (horizontal ? width : height) / 2;
-  const half = q * centre;
   const angle = horizontal ? 90 : 180;
+  const soft = feather * centre;
+  const lead = q * (centre + soft);
+  const half = Math.max(0, lead - soft);
   const from = centre - half;
   const to = centre + half;
-  return inside
-    ? `linear-gradient(${angle}deg, transparent ${from}px, black ${from}px, black ${to}px, transparent ${to}px)`
-    : `linear-gradient(${angle}deg, black ${from}px, transparent ${from}px, transparent ${to}px, black ${to}px)`;
+  if (!inside) {
+    return `linear-gradient(${angle}deg, black ${from}px, transparent ${from}px, transparent ${to}px, black ${to}px)`;
+  }
+  if (feather === 0) {
+    return `linear-gradient(${angle}deg, transparent ${from}px, black ${from}px, black ${to}px, transparent ${to}px)`;
+  }
+  const stops = ramp(0, 2 * centre, [centre - lead, from, centre, to, centre + lead], (x) => (lead - Math.abs(x - centre)) / soft);
+  return `linear-gradient(${angle}deg, ${stopList(stops, "px")})`;
 }
 
 function flipTurn(vector: Vector, q: number, entering: boolean): number {

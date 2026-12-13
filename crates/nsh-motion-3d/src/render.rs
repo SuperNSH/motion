@@ -7,7 +7,9 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
-use crate::scene::{Camera, Light, LightKind, Material, Object, Scene, check_transform, linear_to_srgb};
+use crate::scene::{
+    Bloom, Camera, Light, LightKind, Material, Object, Scene, ToneMapping, check_transform, linear_to_srgb,
+};
 use crate::shade::Lighting;
 use crate::shadow::ShadowMap;
 
@@ -45,7 +47,10 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     for object in &scene.objects {
         ingest(object, camera.position, &mut materials, &mut triangles)?;
     }
-    let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, threads) } else { None };
+    if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
+        return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
+    }
+    let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
     let lighting = Lighting::new(&scene.lights, scene.environment, shadow);
     let mut screen = raster::project(&triangles, &materials, view_projection, camera.position, (width, height));
     raster::order(&mut screen);
@@ -66,9 +71,12 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         lighting: &lighting,
         eye: camera.position,
         samples: scene.antialias,
+        fog: scene.fog,
     };
-    let tiles = paint(&drawing, &bins, (width, height), tiles_x, threads, scene.background);
-    Ok(compose(&tiles, (width, height)))
+    let tiles = paint(&drawing, &bins, (width, height), tiles_x, threads);
+    let radiance = compose(&tiles, (width, height));
+    let look = Look { tone: scene.tone_mapping, exposure: scene.exposure, background: scene.background };
+    Ok(finish(&radiance, (width, height), look, scene.bloom, threads))
 }
 
 pub(crate) fn camera_up(camera: &Camera) -> Vec3 {
@@ -107,7 +115,7 @@ fn ingest(object: &Object, eye: Vec3, materials: &mut Vec<Material>, triangles: 
                     let normal = face_normal(vertices[0].world, vertices[1].world, vertices[2].world);
                     vertices.iter_mut().for_each(|vertex| vertex.normal = normal);
                 }
-                let casts_shadow = !material.is_transparent() && !material.wireframe;
+                let casts_shadow = !material.is_transparent() && !material.wireframe && material.cast_shadow;
                 triangles.push(WTri { vertices, material: material_index, casts_shadow });
             }
         }
@@ -181,36 +189,33 @@ pub(crate) fn face_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     (b - a).cross(c - a).normalize_or(Vec3::Y)
 }
 
-fn shadow_map(lights: &[Light], triangles: &[WTri], threads: usize) -> Option<ShadowMap> {
+fn shadow_map(lights: &[Light], triangles: &[WTri], materials: &[Material], threads: usize) -> Option<ShadowMap> {
     let light = lights.iter().find(|light| light.kind == LightKind::Directional)?;
     let casters: Vec<[Vec3; 3]> =
         triangles.iter().filter(|tri| tri.casts_shadow).map(|tri| tri.vertices.map(|vertex| vertex.world)).collect();
     if casters.is_empty() {
         return None;
     }
-    let (low, high) = casters
+    let catchers = triangles
         .iter()
-        .flatten()
+        .filter(|tri| materials[tri.material as usize].shadow_catcher.is_some())
+        .flat_map(|tri| tri.vertices.map(|vertex| vertex.world));
+    let bounds: Vec<Vec3> = casters.iter().flatten().copied().chain(catchers).collect();
+    let (low, high) = bounds
+        .iter()
         .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| (low.min(*point), high.max(*point)));
     let center = (low + high) / 2.0;
-    let radius = casters.iter().flatten().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
+    let radius = bounds.iter().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
     let to_light = (light.position - light.target).normalize_or(Vec3::Y);
     Some(ShadowMap::build(&casters, to_light, center, radius, threads))
 }
 
-fn paint(
-    drawing: &Drawing,
-    bins: &[Vec<u32>],
-    size: (u32, u32),
-    tiles_x: u32,
-    threads: usize,
-    background: Option<Vec4>,
-) -> Vec<Vec<[u8; 4]>> {
+fn paint(drawing: &Drawing, bins: &[Vec<u32>], size: (u32, u32), tiles_x: u32, threads: usize) -> Vec<Vec<[f32; 4]>> {
     let tile_count = bins.len();
     let workers = threads.clamp(1, tile_count);
     let next = AtomicUsize::new(0);
     let samples = drawing.samples as usize;
-    let mut tiles: Vec<Vec<[u8; 4]>> = vec![Vec::new(); tile_count];
+    let mut tiles: Vec<Vec<[f32; 4]>> = vec![Vec::new(); tile_count];
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -226,7 +231,7 @@ fn paint(
                         }
                         let tile = tile_rect(index, tiles_x, size);
                         raster::draw_tile(drawing, tile, &bins[index], &mut depth, &mut color);
-                        done.push((index, encode_tile(tile, &color, samples, background)));
+                        done.push((index, resolve_tile(tile, &color, samples)));
                     }
                     done
                 })
@@ -250,11 +255,10 @@ fn tile_rect(index: usize, tiles_x: u32, size: (u32, u32)) -> Tile {
     Tile { x, y, width: TILE.min(size.0 - x), height: TILE.min(size.1 - y) }
 }
 
-fn encode_tile(tile: Tile, color: &[[f32; 4]], samples: usize, background: Option<Vec4>) -> Vec<[u8; 4]> {
+fn resolve_tile(tile: Tile, color: &[[f32; 4]], samples: usize) -> Vec<[f32; 4]> {
     let stride = tile.width as usize * samples;
     let weight = 1.0 / (samples * samples) as f32;
     let mut pixels = Vec::with_capacity((tile.width * tile.height) as usize);
-    let empty = encode_pixel(Vec3::ZERO, 0.0, background);
     for py in 0..tile.height as usize {
         for px in 0..tile.width as usize {
             let mut sum = [0.0f32; 4];
@@ -266,15 +270,95 @@ fn encode_tile(tile: Tile, color: &[[f32; 4]], samples: usize, background: Optio
                     }
                 }
             }
-            if sum[3] <= 0.0 {
-                pixels.push(empty);
-                continue;
-            }
-            let [red, green, blue, alpha] = sum.map(|channel| channel * weight);
-            pixels.push(encode_pixel(Vec3::new(red, green, blue), alpha, background));
+            pixels.push(if sum[3] <= 0.0 { [0.0; 4] } else { sum.map(|channel| channel * weight) });
         }
     }
     pixels
+}
+
+#[derive(Clone, Copy)]
+struct Look {
+    tone: ToneMapping,
+    exposure: f32,
+    background: Option<Vec4>,
+}
+
+pub(crate) const BLOOM_TAPS: i32 = 16;
+
+pub(crate) fn bloom_weights() -> [f32; (2 * BLOOM_TAPS + 1) as usize] {
+    let mut weights = [0.0f32; (2 * BLOOM_TAPS + 1) as usize];
+    let mut total = 0.0;
+    for (slot, tap) in weights.iter_mut().zip(-BLOOM_TAPS..=BLOOM_TAPS) {
+        let x = tap as f32 / BLOOM_TAPS as f32;
+        *slot = (-4.5 * x * x).exp();
+        total += *slot;
+    }
+    weights.map(|weight| weight / total)
+}
+
+fn bright(pixel: [f32; 4], exposure: f32, threshold: f32) -> Vec3 {
+    if pixel[3] <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let straight = Vec3::new(pixel[0], pixel[1], pixel[2]) * exposure / pixel[3];
+    (straight - Vec3::splat(threshold)).max(Vec3::ZERO) * pixel[3]
+}
+
+fn blur_pass(source: &[Vec3], size: (u32, u32), step: f32, horizontal: bool, threads: usize) -> Vec<Vec3> {
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let weights = bloom_weights();
+    let mut out = vec![Vec3::ZERO; source.len()];
+    let rows = height.div_ceil(threads.clamp(1, height));
+    std::thread::scope(|scope| {
+        for (band, chunk) in out.chunks_mut(rows * width).enumerate() {
+            scope.spawn(move || {
+                for (offset, cell) in chunk.iter_mut().enumerate() {
+                    let (x, y) = ((band * rows * width + offset) % width, (band * rows * width + offset) / width);
+                    let (along, limit) = if horizontal { (x, width) } else { (y, height) };
+                    let fetch = |at: i64| {
+                        if at < 0 || at >= limit as i64 {
+                            return Vec3::ZERO;
+                        }
+                        let at = at as usize;
+                        if horizontal { source[y * width + at] } else { source[at * width + x] }
+                    };
+                    let mut sum = Vec3::ZERO;
+                    for (weight, tap) in weights.iter().zip(-BLOOM_TAPS..=BLOOM_TAPS) {
+                        let position = along as f32 + tap as f32 * step;
+                        let base = position.floor();
+                        let fraction = position - base;
+                        let base = base as i64;
+                        sum += fetch(base).lerp(fetch(base + 1), fraction) * *weight;
+                    }
+                    *cell = sum;
+                }
+            });
+        }
+    });
+    out
+}
+
+fn glow(radiance: &[[f32; 4]], size: (u32, u32), exposure: f32, bloom: Bloom, threads: usize) -> Vec<Vec3> {
+    let bright: Vec<Vec3> = radiance.iter().map(|pixel| bright(*pixel, exposure, bloom.threshold)).collect();
+    let step = bloom.radius * size.1 as f32 / BLOOM_TAPS as f32;
+    let across = blur_pass(&bright, size, step, true, threads);
+    blur_pass(&across, size, step, false, threads)
+}
+
+fn finish(radiance: &[[f32; 4]], size: (u32, u32), look: Look, bloom: Option<Bloom>, threads: usize) -> Image {
+    let glow = bloom.map(|bloom| (glow(radiance, size, look.exposure, bloom, threads), bloom.intensity));
+    let mut rgba = vec![0u8; radiance.len() * 4];
+    for (index, (pixel, out)) in radiance.iter().zip(rgba.as_chunks_mut::<4>().0).enumerate() {
+        let mut rgb = Vec3::new(pixel[0], pixel[1], pixel[2]) * look.exposure;
+        let mut alpha = pixel[3];
+        if let Some((glow, intensity)) = &glow {
+            let light = glow[index] * *intensity;
+            rgb += light;
+            alpha = (alpha + light.max_element() * (1.0 - alpha)).clamp(0.0, 1.0);
+        }
+        out.copy_from_slice(&encode_pixel(rgb, alpha, look.background, look.tone));
+    }
+    Image { width: size.0, height: size.1, rgba }
 }
 
 const SRGB_STEPS: usize = 1 << 15;
@@ -286,8 +370,8 @@ fn srgb_curve() -> &'static [u8] {
     })
 }
 
-fn encode_pixel(premultiplied: Vec3, alpha: f32, background: Option<Vec4>) -> [u8; 4] {
-    let scene = if alpha > 0.0 { tone_map(premultiplied / alpha) * alpha } else { Vec3::ZERO };
+fn encode_pixel(premultiplied: Vec3, alpha: f32, background: Option<Vec4>, tone: ToneMapping) -> [u8; 4] {
+    let scene = if alpha > 0.0 { tone_map(tone, premultiplied / alpha) * alpha } else { Vec3::ZERO };
     let (rgb, alpha) = match background {
         Some(backdrop) => {
             let behind = 1.0 - alpha;
@@ -301,22 +385,46 @@ fn encode_pixel(premultiplied: Vec3, alpha: f32, background: Option<Vec4>) -> [u
     [encode(straight.x), encode(straight.y), encode(straight.z), (alpha.clamp(0.0, 1.0) * 255.0).round() as u8]
 }
 
-fn compose(tiles: &[Vec<[u8; 4]>], size: (u32, u32)) -> Image {
+fn compose(tiles: &[Vec<[f32; 4]>], size: (u32, u32)) -> Vec<[f32; 4]> {
     let tiles_x = size.0.div_ceil(TILE);
-    let mut rgba = vec![0u8; size.0 as usize * size.1 as usize * 4];
+    let mut radiance = vec![[0.0f32; 4]; size.0 as usize * size.1 as usize];
     for (index, pixels) in tiles.iter().enumerate() {
         let tile = tile_rect(index, tiles_x, size);
         for py in 0..tile.height {
             for px in 0..tile.width {
-                let offset = ((tile.y + py) as usize * size.0 as usize + (tile.x + px) as usize) * 4;
-                rgba[offset..offset + 4].copy_from_slice(&pixels[(py * tile.width + px) as usize]);
+                let offset = (tile.y + py) as usize * size.0 as usize + (tile.x + px) as usize;
+                radiance[offset] = pixels[(py * tile.width + px) as usize];
             }
         }
     }
-    Image { width: size.0, height: size.1, rgba }
+    radiance
 }
 
-fn tone_map(color: Vec3) -> Vec3 {
-    let curve = |x: f32| ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
-    color.map(|channel| curve(channel.max(0.0)))
+fn tone_map(tone: ToneMapping, color: Vec3) -> Vec3 {
+    match tone {
+        ToneMapping::Aces => {
+            let curve = |x: f32| ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
+            color.map(|channel| curve(channel.max(0.0)))
+        }
+        ToneMapping::Linear => color.clamp(Vec3::ZERO, Vec3::ONE),
+        ToneMapping::Neutral => neutral(color.max(Vec3::ZERO)),
+    }
+}
+
+// why: Khronos PBR Neutral keeps hue and saturation below 0.76 so brand colours survive; constants are its spec's.
+fn neutral(color: Vec3) -> Vec3 {
+    const START: f32 = 0.8 - 0.04;
+    const DESATURATION: f32 = 0.15;
+    let low = color.min_element();
+    let offset = if low < 0.08 { low - 6.25 * low * low } else { 0.04 };
+    let color = color - Vec3::splat(offset);
+    let peak = color.max_element();
+    if peak < START {
+        return color.clamp(Vec3::ZERO, Vec3::ONE);
+    }
+    let room = 1.0 - START;
+    let new_peak = 1.0 - room * room / (peak + room - START);
+    let color = color * (new_peak / peak);
+    let fade = 1.0 - 1.0 / (DESATURATION * (peak - new_peak) + 1.0);
+    color.lerp(Vec3::splat(new_peak), fade).clamp(Vec3::ZERO, Vec3::ONE)
 }

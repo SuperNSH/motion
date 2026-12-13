@@ -10,21 +10,22 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use crate::error::{Error, Result};
-use crate::render::{Image, MAX_SIDE, camera_up, face_normal, line_vertex, polyline_sides};
+use crate::render::{BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_up, face_normal, line_vertex, polyline_sides};
 use crate::scene::{
-    AlphaMode, Environment, LightKind, Material, Mesh, Object, Scene, Texture, TextureFilter, TextureWrap,
-    check_transform, linear_to_srgb,
+    AlphaMode, Environment, Fog, LightKind, Material, Mesh, Object, Scene, Texture, TextureFilter, TextureWrap,
+    ToneMapping, check_transform, linear_to_srgb,
 };
 use crate::shade::project;
 
 const SHADOW_SIZE: u32 = 2048;
 const MAX_LIGHTS: usize = 32;
 const RADIANCE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const GLOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 15;
 const DRAW_BYTES: u64 = 192;
-const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 2 + 80 * MAX_LIGHTS;
+const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 4 + 80 * MAX_LIGHTS;
 const MAX_TARGETS: usize = 8;
 const MAX_LANES: usize = 16;
 const MAX_POOLED_OUTPUTS: usize = 16;
@@ -107,6 +108,9 @@ pub struct GpuRenderer {
     shadow_frame_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
     tone_layout: wgpu::BindGroupLayout,
+    bloom_layout: wgpu::BindGroupLayout,
+    bright_pipeline: wgpu::RenderPipeline,
+    blur_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     scene_module: wgpu::ShaderModule,
     scene_layout: wgpu::PipelineLayout,
@@ -114,6 +118,7 @@ pub struct GpuRenderer {
     shadow_sampler: wgpu::Sampler,
     white: wgpu::TextureView,
     unshadowed: wgpu::TextureView,
+    no_glow: wgpu::TextureView,
     cache: Mutex<Cache>,
     encoding: Mutex<()>,
     lanes: Mutex<VecDeque<Lane>>,
@@ -132,6 +137,7 @@ struct Cache {
 struct Lane {
     shadow_map: Option<wgpu::TextureView>,
     targets: FxHashMap<(u32, u32, u32), Targets>,
+    glows: FxHashMap<(u32, u32), [wgpu::TextureView; 2]>,
 }
 
 #[derive(Clone)]
@@ -242,20 +248,22 @@ impl GpuRenderer {
                 entry(2, fragment, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
             ],
         });
+        let unfiltered = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
         let tone_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nsh-motion-3d tone"),
             entries: &[
                 entry(0, fragment, uniform(false)),
-                entry(
-                    1,
-                    fragment,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
+                entry(1, fragment, unfiltered),
+                entry(2, fragment, unfiltered),
             ],
+        });
+        let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nsh-motion-3d bloom"),
+            entries: &[entry(0, fragment, uniform(false)), entry(1, fragment, unfiltered)],
         });
         let scene_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nsh-motion-3d scene"),
@@ -264,6 +272,10 @@ impl GpuRenderer {
         let tone_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nsh-motion-3d tone"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("tone.wgsl"))),
+        });
+        let bloom_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nsh-motion-3d bloom"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("bloom.wgsl"))),
         });
         let layout = |groups: &[&wgpu::BindGroupLayout]| {
             let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().copied().map(Some).collect();
@@ -276,6 +288,36 @@ impl GpuRenderer {
         let scene_layout = layout(&[&frame_layout, &draw_layout]);
         let shadow_layout = layout(&[&shadow_frame_layout, &draw_layout]);
         let tone_pipeline_layout = layout(&[&tone_layout]);
+        let bloom_pipeline_layout = layout(&[&bloom_layout]);
+        let bloom_pipeline = |entry_point: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("nsh-motion-3d bloom"),
+                layout: Some(&bloom_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &bloom_module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &bloom_module,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: GLOW,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let bright_pipeline = bloom_pipeline("fs_bright");
+        let blur_pipeline = bloom_pipeline("fs_blur");
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("nsh-motion-3d shadow"),
             layout: Some(&shadow_layout),
@@ -337,6 +379,21 @@ impl GpuRenderer {
             wgpu::util::TextureDataOrder::LayerMajor,
             &[255; 4],
         );
+        let no_glow = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("nsh-motion-3d no glow"),
+                size: extent(1, 1),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: GLOW,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[0; 16],
+        );
         Self {
             device: device.clone(),
             queue: queue.clone(),
@@ -344,6 +401,9 @@ impl GpuRenderer {
             shadow_frame_layout,
             draw_layout,
             tone_layout,
+            bloom_layout,
+            bright_pipeline,
+            blur_pipeline,
             shadow_pipeline,
             scene_module,
             scene_layout,
@@ -351,6 +411,7 @@ impl GpuRenderer {
             shadow_sampler,
             white: white.create_view(&Default::default()),
             unshadowed: depth_target(device, "nsh-motion-3d unshadowed", 1, 1, 1, true),
+            no_glow: no_glow.create_view(&Default::default()),
             cache: Mutex::new(Cache::default()),
             encoding: Mutex::new(()),
             lanes: Mutex::new(VecDeque::new()),
@@ -442,6 +503,9 @@ impl GpuRenderer {
         if !view_projection.is_finite() {
             return Err(Error::new("Scene3D: the camera has a non-finite projection"));
         }
+        if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
+            return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
+        }
         let alignment =
             DRAW_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
         let mut draw_bytes: Vec<u8> = Vec::new();
@@ -449,6 +513,7 @@ impl GpuRenderer {
         let mut world: Vec<WorldTriangle> = Vec::new();
         let mut world_materials: Vec<Material> = Vec::new();
         let mut casters: Vec<Vec3> = Vec::new();
+        let mut catchers: Vec<Vec3> = Vec::new();
         let mut pending: Vec<Pending> = Vec::new();
         for object in &scene.objects {
             match object {
@@ -458,12 +523,19 @@ impl GpuRenderer {
                         continue;
                     }
                     if material.is_transparent() {
+                        if material.shadow_catcher.is_some() && scene.shadows {
+                            catchers.extend(
+                                mesh.indices
+                                    .iter()
+                                    .map(|&index| matrix.transform_point3(mesh.positions[index as usize])),
+                            );
+                        }
                         let index = world_materials.len();
                         world_materials.push(material.clone());
                         world_triangles(mesh, matrix, material, camera.position, index, &mut world);
                         continue;
                     }
-                    let casts_shadow = !material.wireframe;
+                    let casts_shadow = !material.wireframe && material.cast_shadow;
                     let shape = if material.flat_shading || material.wireframe {
                         Shape::Expanded { flat: material.flat_shading }
                     } else {
@@ -588,7 +660,7 @@ impl GpuRenderer {
             draws.push(DrawCall { geometry, range, group, transparent, casts_shadow });
         }
 
-        let shadow = scene.shadows.then(|| shadow_view(scene, &casters)).flatten();
+        let shadow = scene.shadows.then(|| shadow_view(scene, &casters, &catchers)).flatten();
         let frame_bytes = frame_uniform(
             scene,
             view_projection,
@@ -679,19 +751,43 @@ impl GpuRenderer {
                 }
             }
         }
+        let glow = match scene.bloom {
+            Some(bloom) => {
+                let [first, second] = lane.glows(&self.device, (width, height));
+                let step = bloom.radius * height as f32 / BLOOM_TAPS as f32;
+                let passes = [
+                    (
+                        &self.bright_pipeline,
+                        &radiance_view,
+                        &first,
+                        [scene.exposure, bloom.threshold, step],
+                        [factor, 0],
+                    ),
+                    (&self.blur_pipeline, &first, &second, [scene.exposure, bloom.threshold, step], [factor, 1]),
+                    (&self.blur_pipeline, &second, &first, [scene.exposure, bloom.threshold, step], [factor, 0]),
+                ];
+                for (pipeline, source, target, params, flags) in passes {
+                    self.glow_pass(&mut encoder, pipeline, source, target, params, flags);
+                }
+                Some((first, bloom.intensity))
+            }
+            None => None,
+        };
         let output = self.output(width, height);
         {
             let tone_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("nsh-motion-3d tone"),
-                contents: &tone_uniform(scene.background, factor),
+                contents: &tone_uniform(scene, factor, glow.as_ref().map(|(_, intensity)| *intensity)),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+            let glow_view = glow.map_or_else(|| self.no_glow.clone(), |(view, _)| view);
             let tone_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nsh-motion-3d tone"),
                 layout: &self.tone_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: tone_buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&radiance_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&glow_view) },
                 ],
             });
             let output_view = output.create_view(&Default::default());
@@ -716,6 +812,55 @@ impl GpuRenderer {
             pass.draw(0..3, 0..1);
         }
         Ok((GpuImage { texture: output, width, height }, encoder.finish()))
+    }
+
+    fn glow_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        source: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        params: [f32; 3],
+        flags: [u32; 2],
+    ) {
+        let mut bytes = Vec::with_capacity(32 + 16 * 9);
+        let mut uniform = Bytes(&mut bytes);
+        uniform.f32s(&[params[0], params[1], params[2], 0.0]);
+        uniform.u32s(&[flags[0], flags[1], 0, 0]);
+        uniform.f32s(&bloom_weights());
+        bytes.resize(32 + 16 * 9, 0);
+        let buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("nsh-motion-3d bloom"),
+            contents: &bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nsh-motion-3d bloom"),
+            layout: &self.bloom_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(source) },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("nsh-motion-3d bloom"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     fn scene_pipeline(&self, samples: u32, transparent: bool) -> wgpu::RenderPipeline {
@@ -748,6 +893,31 @@ impl GpuRenderer {
 }
 
 impl Lane {
+    fn glows(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> [wgpu::TextureView; 2] {
+        if self.glows.len() >= MAX_TARGETS && !self.glows.contains_key(&(width, height)) {
+            self.glows.clear();
+        }
+        self.glows
+            .entry((width, height))
+            .or_insert_with(|| {
+                [0, 1].map(|_| {
+                    device
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: Some("nsh-motion-3d glow"),
+                            size: extent(width, height),
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: GLOW,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        })
+                        .create_view(&Default::default())
+                })
+            })
+            .clone()
+    }
+
     fn shadow_map(&mut self, device: &wgpu::Device) -> wgpu::TextureView {
         self.shadow_map
             .get_or_insert_with(|| depth_target(device, "nsh-motion-3d shadow map", SHADOW_SIZE, SHADOW_SIZE, 1, true))
@@ -1066,16 +1236,16 @@ fn line_triangles(points: &[Vec3], width: f32, matrix: &Mat4, eye: Vec3, index: 
     }
 }
 
-fn shadow_view(scene: &Scene, casters: &[Vec3]) -> Option<(Mat4, f32)> {
+fn shadow_view(scene: &Scene, casters: &[Vec3], catchers: &[Vec3]) -> Option<(Mat4, f32)> {
     let light = scene.lights.iter().find(|light| light.kind == LightKind::Directional)?;
     if casters.is_empty() {
         return None;
     }
-    let (low, high) = casters
-        .iter()
+    let bounds = || casters.iter().chain(catchers);
+    let (low, high) = bounds()
         .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| (low.min(*point), high.max(*point)));
     let center = (low + high) / 2.0;
-    let radius = casters.iter().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
+    let radius = bounds().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
     let to_light = (light.position - light.target).normalize_or(Vec3::Y);
     let up = if to_light.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
     let eye = center + to_light * radius * 2.0;
@@ -1115,8 +1285,11 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, alignment:
         AlphaMode::Opaque => (1, 0.0),
         AlphaMode::Mask { cutoff } => (2, cutoff),
     };
-    draw.f32s(&[material.metalness, material.roughness, cutoff, 0.0]);
-    let bits = u32::from(material.texture.is_some()) | (u32::from(matrix.determinant() < 0.0) << 1);
+    draw.f32s(&[material.metalness, material.roughness, cutoff, material.shadow_catcher.unwrap_or(0.0)]);
+    let bits = u32::from(material.texture.is_some())
+        | (u32::from(matrix.determinant() < 0.0) << 1)
+        | (u32::from(!material.receive_shadow) << 2)
+        | (u32::from(material.shadow_catcher.is_some()) << 3);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
     bytes.resize(bytes.len().next_multiple_of(alignment as usize), 0);
 }
@@ -1183,16 +1356,29 @@ fn frame_uniform(scene: &Scene, view_projection: Mat4, shadow: Option<Mat4>, tex
     };
     frame.u32s(&[count, environment, shadow_index, 0]);
     frame.f32s(&[texel, SHADOW_SIZE as f32, 0.0, 0.0]);
+    let (fog_color, mode, params) = match scene.fog {
+        None => (Vec3::ZERO, 0.0, [0.0; 4]),
+        Some(Fog::Linear { near, far, color }) => (color, 1.0, [near, far, 0.0, 0.0]),
+        Some(Fog::Exp2 { density, color }) => (color, 2.0, [0.0, 0.0, density, 0.0]),
+    };
+    frame.vec4(fog_color.extend(mode));
+    frame.f32s(&params);
     out.extend_from_slice(&light_bytes);
     out.resize(FRAME_BYTES, 0);
     Ok(out)
 }
 
-fn tone_uniform(background: Option<Vec4>, factor: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32);
+fn tone_uniform(scene: &Scene, factor: u32, bloom: Option<f32>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
     let mut tone = Bytes(&mut out);
-    tone.vec4(background.unwrap_or(Vec4::ZERO));
-    tone.u32s(&[u32::from(background.is_some()), factor, 0, 0]);
+    tone.vec4(scene.background.unwrap_or(Vec4::ZERO));
+    let mode = match scene.tone_mapping {
+        ToneMapping::Aces => 0,
+        ToneMapping::Neutral => 1,
+        ToneMapping::Linear => 2,
+    };
+    tone.u32s(&[u32::from(scene.background.is_some()), factor, mode, u32::from(bloom.is_some())]);
+    tone.f32s(&[scene.exposure, bloom.unwrap_or(0.0), 0.0, 0.0]);
     out
 }
 
@@ -1392,7 +1578,7 @@ mod tests {
         let scene = shadowed_scene(1);
         let by_index: Vec<Vec3> = mesh.indices.iter().map(|&index| mesh.positions[index as usize]).collect();
         let by_corner: Vec<Vec3> = used.iter().map(|&index| mesh.positions[index as usize]).collect();
-        let (left, right) = (super::shadow_view(&scene, &by_index), super::shadow_view(&scene, &by_corner));
+        let (left, right) = (super::shadow_view(&scene, &by_index, &[]), super::shadow_view(&scene, &by_corner, &[]));
         let bits = |view: Option<(Mat4, f32)>| {
             view.map(|(matrix, texel)| (matrix.to_cols_array().map(f32::to_bits), texel.to_bits()))
         };

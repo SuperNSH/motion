@@ -11,7 +11,7 @@ type Field = { readonly name: string; readonly wgsl: FieldType; readonly value: 
 
 export type EffectStep =
   | { readonly kind: "css"; readonly filter: string }
-  | { readonly kind: "head" | "color"; readonly functions: string; readonly fields: readonly Field[] };
+  | { readonly kind: "head" | "color"; readonly functions: string; readonly fields: readonly Field[]; readonly alone?: true };
 
 export type Effect = { readonly steps: readonly EffectStep[] };
 
@@ -53,6 +53,10 @@ function css(filter: string): Effect {
 
 function wgsl(kind: "head" | "color", functions: string, fields: readonly Field[]): Effect {
   return { steps: [{ kind, functions, fields }] };
+}
+
+function solo(functions: string, fields: readonly Field[]): Effect {
+  return { steps: [{ kind: "head", functions, fields, alone: true }] };
 }
 
 function field(name: string, type: FieldType, value: UniformInput): Field {
@@ -108,6 +112,227 @@ fn fx_sample(p: vec2f) -> vec4f {
   return sample_content(clamp(p, vec2f(0.0), vec2f(1.0)));
 }
 `;
+
+type CubeTable = {
+  readonly dimensions: 1 | 3;
+  readonly size: number;
+  readonly low: readonly number[];
+  readonly high: readonly number[];
+  readonly rows: Float64Array;
+};
+
+const MAX_CUBE = 15;
+const MAX_CURVE = 1024;
+const MIN_DOMAIN = 0.00001;
+
+function cubeTriple(line: string, words: readonly string[]): number[] {
+  const values = words.slice(1).map(Number);
+  if (values.length !== 3 || !values.every(Number.isFinite)) {
+    throw new Error(`Fx.lut: the line "${line}" needs three numbers`);
+  }
+  return values;
+}
+
+function isDataLine(line: string): boolean {
+  const first = line.charCodeAt(0);
+  return (first >= 48 && first <= 57) || first === 45 || first === 43 || first === 46;
+}
+
+function parseCube(text: string): CubeTable {
+  if (typeof text !== "string") throw new Error(`Fx.lut: cube must be the text of a .cube file, got ${String(text)}`);
+  let size1 = 0;
+  let size3 = 0;
+  let low = [0, 0, 0];
+  let high = [1, 1, 1];
+  const data: string[] = [];
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    if (isDataLine(line)) {
+      data.push(line);
+      continue;
+    }
+    const words = line.split(/\s+/);
+    const key = words[0].toUpperCase();
+    if (key === "TITLE") continue;
+    if (key === "LUT_3D_SIZE") size3 = integer("Fx.lut", "LUT_3D_SIZE", Number(words[1]), 2, 256);
+    else if (key === "LUT_1D_SIZE") size1 = integer("Fx.lut", "LUT_1D_SIZE", Number(words[1]), 2, 65536);
+    else if (key === "DOMAIN_MIN") low = cubeTriple(line, words);
+    else if (key === "DOMAIN_MAX") high = cubeTriple(line, words);
+    else if (key === "LUT_1D_INPUT_RANGE" || key === "LUT_3D_INPUT_RANGE") {
+      const [from, to] = cubeTriple(line, [...words, "0"]);
+      low = [from, from, from];
+      high = [to, to, to];
+    } else throw new Error(`Fx.lut: the line "${line}" is not a .cube keyword or three numbers`);
+  }
+  if ((size1 > 0) === (size3 > 0)) throw new Error("Fx.lut: a .cube needs exactly one of LUT_1D_SIZE or LUT_3D_SIZE");
+  const size = size3 > 0 ? size3 : size1;
+  const expected = size3 > 0 ? size3 ** 3 : size1;
+  if (data.length !== expected) {
+    const label = size3 > 0 ? "LUT_3D_SIZE" : "LUT_1D_SIZE";
+    throw new Error(`Fx.lut: ${label} ${size} needs ${expected} rows, got ${data.length}`);
+  }
+  const words = data.join(" ").split(/\s+/);
+  if (words.length !== expected * 3) throw new Error(`Fx.lut: every row needs three numbers, got ${words.length} numbers for ${expected} rows`);
+  const rows = new Float64Array(words.length);
+  for (let index = 0; index < words.length; index++) {
+    const value = Number(words[index]);
+    if (!Number.isFinite(value)) throw new Error(`Fx.lut: row ${Math.floor(index / 3) + 1} has ${words[index]}, which is not a number`);
+    rows[index] = value;
+  }
+  if (low.some((value, channel) => !(high[channel] - value >= MIN_DOMAIN))) {
+    throw new Error(`Fx.lut: DOMAIN_MAX ${high.join(" ")} must be at least ${MIN_DOMAIN} above DOMAIN_MIN ${low.join(" ")}`);
+  }
+  return { dimensions: size3 > 0 ? 3 : 1, size, low, high, rows };
+}
+
+function resampleCurve(table: CubeTable): Float64Array {
+  if (table.size <= MAX_CURVE) return table.rows;
+  const out = new Float64Array(MAX_CURVE * 3);
+  for (let index = 0; index < MAX_CURVE; index++) {
+    const x = (index / (MAX_CURVE - 1)) * (table.size - 1);
+    const at = Math.min(Math.floor(x), table.size - 2);
+    const t = x - at;
+    for (let channel = 0; channel < 3; channel++) {
+      const a = table.rows[at * 3 + channel];
+      out[index * 3 + channel] = a + (table.rows[at * 3 + 3 + channel] - a) * t;
+    }
+  }
+  return out;
+}
+
+function resampleCube(table: CubeTable): Float64Array {
+  const n = table.size;
+  if (n <= MAX_CUBE) return table.rows;
+  const rows = table.rows;
+  const out = new Float64Array(MAX_CUBE ** 3 * 3);
+  const step = (n - 1) / (MAX_CUBE - 1);
+  const base = new Int32Array(MAX_CUBE);
+  const frac = new Float64Array(MAX_CUBE);
+  for (let index = 0; index < MAX_CUBE; index++) {
+    const x = index * step;
+    base[index] = Math.min(Math.floor(x), n - 2);
+    frac[index] = x - base[index];
+  }
+  let o = 0;
+  for (let b = 0; b < MAX_CUBE; b++) {
+    for (let g = 0; g < MAX_CUBE; g++) {
+      for (let r = 0; r < MAX_CUBE; r++) {
+        const [fr, fg, fb] = [frac[r], frac[g], frac[b]];
+        const at = (base[r] + base[g] * n + base[b] * n * n) * 3;
+        const dy = n * 3;
+        const dz = n * n * 3;
+        for (let channel = 0; channel < 3; channel++) {
+          const p = at + channel;
+          const c00 = rows[p] + (rows[p + 3] - rows[p]) * fr;
+          const c10 = rows[p + dy] + (rows[p + dy + 3] - rows[p + dy]) * fr;
+          const c01 = rows[p + dz] + (rows[p + dz + 3] - rows[p + dz]) * fr;
+          const c11 = rows[p + dy + dz] + (rows[p + dy + dz + 3] - rows[p + dy + dz]) * fr;
+          const near = c00 + (c10 - c00) * fg;
+          const far = c01 + (c11 - c01) * fg;
+          out[o + channel] = near + (far - near) * fb;
+        }
+        o += 3;
+      }
+    }
+  }
+  return out;
+}
+
+function tableEntries(rows: Float64Array): string {
+  const level = (value: number) => Math.round(Math.min(1, Math.max(0, value)) * 1023);
+  const entries: string[] = [];
+  for (let index = 0; index < rows.length; index += 3) {
+    entries.push(`${level(rows[index]) + level(rows[index + 1]) * 1024 + level(rows[index + 2]) * 1048576}u`);
+  }
+  return entries.join(",");
+}
+
+function wgslVec3(values: readonly number[]): string {
+  return `vec3f(${values.map((value) => value.toPrecision(9)).join(", ")})`;
+}
+
+const UNPACK = `
+  return vec3f(f32(v & 1023u), f32((v >> 10u) & 1023u), f32(v >> 20u)) / 1023.0;`;
+
+const LUT_SOURCES = new Map<string, string>();
+
+function lutOf(cube: string): string {
+  const known = LUT_SOURCES.get(cube);
+  if (known !== undefined) return known;
+  const source = lutSource(parseCube(cube));
+  LUT_SOURCES.set(cube, source);
+  return source;
+}
+
+function lutSource(table: CubeTable): string {
+  const span = table.high.map((value, channel) => value - table.low[channel]);
+  const domain = `clamp((c.rgb - ${wgslVec3(table.low)}) / ${wgslVec3(span)}, vec3f(0.0), vec3f(1.0))`;
+  const finish = `  return vec4f(mix(c.rgb, graded, U.intensity), c.a);
+}
+`;
+  if (table.dimensions === 1) {
+    const rows = resampleCurve(table);
+    const last = rows.length / 3 - 1;
+    return `
+const F.table = array<u32, ${last + 1}>(${tableEntries(rows)});
+
+fn F.entry(i: u32) -> vec3f {
+  let v = F.table[i];${UNPACK}
+}
+
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  let p = ${domain} * ${last}.0;
+  let i = min(vec3u(floor(p)), vec3u(${last - 1}u));
+  let f = p - vec3f(i);
+  let r = mix(F.entry(i.r).r, F.entry(i.r + 1u).r, f.r);
+  let g = mix(F.entry(i.g).g, F.entry(i.g + 1u).g, f.g);
+  let b = mix(F.entry(i.b).b, F.entry(i.b + 1u).b, f.b);
+  let graded = vec3f(r, g, b);
+${finish}`;
+  }
+  const rows = resampleCube(table);
+  const n = Math.round(Math.cbrt(rows.length / 3));
+  return `
+const F.table = array<u32, ${n * n * n}>(${tableEntries(rows)});
+
+fn F.at(i: vec3u) -> vec3f {
+  let v = F.table[i.x + i.y * ${n}u + i.z * ${n * n}u];${UNPACK}
+}
+
+fn F.run(uv: vec2f) -> vec4f {
+  let c = sample_content(uv);
+  let x = ${domain} * ${n - 1}.0;
+  let i = min(vec3u(floor(x)), vec3u(${n - 2}u));
+  let f = x - vec3f(i);
+  let c00 = mix(F.at(i), F.at(i + vec3u(1u, 0u, 0u)), f.x);
+  let c10 = mix(F.at(i + vec3u(0u, 1u, 0u)), F.at(i + vec3u(1u, 1u, 0u)), f.x);
+  let c01 = mix(F.at(i + vec3u(0u, 0u, 1u)), F.at(i + vec3u(1u, 0u, 1u)), f.x);
+  let c11 = mix(F.at(i + vec3u(0u, 1u, 1u)), F.at(i + vec3u(1u, 1u, 1u)), f.x);
+  let graded = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+${finish}`;
+}
+
+const HALFTONE_SHAPES = ["circle", "square", "line"] as const;
+
+type HalftoneOptions = {
+  size?: number;
+  spacing?: number;
+  paper?: string;
+  angle?: number;
+  shape?: (typeof HALFTONE_SHAPES)[number];
+  invert?: boolean;
+  colorMode?: "source" | "solid";
+  ink?: string;
+};
+
+function halftonePitch(size: number | undefined, spacing: number | undefined): number {
+  if (size !== undefined && spacing !== undefined && size !== spacing) {
+    throw new Error(`Fx.halftone: size and spacing are the same setting; give one, got ${size} and ${spacing}`);
+  }
+  return number("Fx.halftone", spacing !== undefined ? "spacing" : "size", spacing ?? size ?? 14, 2, 1000);
+}
 
 export const Fx = {
   blur(radius: number = 4): Effect {
@@ -453,32 +678,59 @@ fn F.run(uv: vec2f) -> vec4f {
       `
 fn F.run(uv: vec2f) -> vec4f {
   let offset = (uv - vec2f(0.5)) * 2.0 * U.amount / nsh.size;
-  let r = sample_content(uv + offset);
-  let g = sample_content(uv);
-  let b = sample_content(uv - offset);
-  return vec4f(r.r, g.g, b.b, g.a);
+  let r = fx_premul(sample_content(uv + offset));
+  let g = fx_premul(sample_content(uv));
+  let b = fx_premul(sample_content(uv - offset));
+  return fx_unpremul(vec4f(r.r, g.g, b.b, max(g.a, max(r.a, b.a))));
 }
 `,
       [field("amount", "f32", number("Fx.chromaticAberration", "amount", amount, 0, 1000))],
     );
   },
-  halftone({ size = 14, paper = "#ffffff" }: { size?: number; paper?: string } = {}): Effect {
+  halftone({ size, spacing, paper = "#ffffff", angle = 0, shape = "circle", invert = false, colorMode = "source", ink = "#000000" }: HalftoneOptions = {}): Effect {
+    if (!HALFTONE_SHAPES.includes(shape)) {
+      throw new Error(`Fx.halftone: shape must be "circle", "square" or "line", got ${String(shape)}`);
+    }
+    if (colorMode !== "source" && colorMode !== "solid") {
+      throw new Error(`Fx.halftone: colorMode must be "source" or "solid", got ${String(colorMode)}`);
+    }
+    if (typeof invert !== "boolean") throw new Error(`Fx.halftone: invert must be true or false, got ${String(invert)}`);
     return wgsl(
       "head",
       `
 fn F.run(uv: vec2f) -> vec4f {
-  let grid = uv * nsh.size / U.size;
+  let co = cos(U.angle);
+  let si = sin(U.angle);
+  let p = uv * nsh.size;
+  let grid = vec2f(co * p.x + si * p.y, -si * p.x + co * p.y) / U.size;
   let cell = floor(grid);
-  let picked = sample_content((cell + vec2f(0.5)) * U.size / nsh.size);
-  let radius = 0.5 * sqrt(clamp(1.0 - fx_luma(picked.rgb), 0.0, 1.0));
+  let centre = (cell + vec2f(0.5)) * U.size;
+  let picked = sample_content(vec2f(co * centre.x - si * centre.y, si * centre.x + co * centre.y) / nsh.size);
+  let tone = clamp(1.0 - fx_luma(picked.rgb), 0.0, 1.0);
+  let amount = mix(tone, 1.0 - tone, U.invert);
+  let f = fract(grid) - vec2f(0.5);
+  var d = length(f);
+  var radius = 0.5 * sqrt(amount);
+  if (U.shape == 1.0) {
+    d = max(abs(f.x), abs(f.y));
+  } else if (U.shape == 2.0) {
+    d = abs(f.y);
+    radius = 0.5 * amount;
+  }
   let pixel = 1.0 / (U.size * nsh.scale);
-  let ink = 1.0 - smoothstep(radius - pixel, radius + pixel, distance(fract(grid), vec2f(0.5)));
-  return vec4f(mix(U.paper.rgb, picked.rgb, ink), picked.a);
+  let dot = 1.0 - smoothstep(radius - pixel, radius + pixel, d);
+  let color = mix(picked.rgb, U.ink.rgb, U.solid);
+  return vec4f(mix(U.paper.rgb, color, dot), picked.a);
 }
 `,
       [
-        field("size", "f32", number("Fx.halftone", "size", size, 2, 1000)),
+        field("size", "f32", halftonePitch(size, spacing)),
         field("paper", "vec4f", colorOf("Fx.halftone", "paper", paper)),
+        field("ink", "vec4f", colorOf("Fx.halftone", "ink", ink)),
+        field("angle", "f32", number("Fx.halftone", "angle", angle, -3600, 3600) * (Math.PI / 180)),
+        field("shape", "f32", HALFTONE_SHAPES.indexOf(shape)),
+        field("invert", "f32", invert ? 1 : 0),
+        field("solid", "f32", colorMode === "solid" ? 1 : 0),
       ],
     );
   },
@@ -529,16 +781,21 @@ fn F.run(uv: vec2f) -> vec4f {
     return wgsl(
       "head",
       `
+fn F.lum(p: vec2f) -> f32 {
+  let s = sample_content(p);
+  return fx_luma(s.rgb) * s.a;
+}
+
 fn F.run(uv: vec2f) -> vec4f {
   let t = 1.0 / nsh.size;
-  let tl = fx_luma(sample_content(uv + vec2f(-t.x, -t.y)).rgb);
-  let tc = fx_luma(sample_content(uv + vec2f(0.0, -t.y)).rgb);
-  let tr = fx_luma(sample_content(uv + vec2f(t.x, -t.y)).rgb);
-  let cl = fx_luma(sample_content(uv + vec2f(-t.x, 0.0)).rgb);
-  let cr = fx_luma(sample_content(uv + vec2f(t.x, 0.0)).rgb);
-  let bl = fx_luma(sample_content(uv + vec2f(-t.x, t.y)).rgb);
-  let bc = fx_luma(sample_content(uv + vec2f(0.0, t.y)).rgb);
-  let br = fx_luma(sample_content(uv + vec2f(t.x, t.y)).rgb);
+  let tl = F.lum(uv + vec2f(-t.x, -t.y));
+  let tc = F.lum(uv + vec2f(0.0, -t.y));
+  let tr = F.lum(uv + vec2f(t.x, -t.y));
+  let cl = F.lum(uv + vec2f(-t.x, 0.0));
+  let cr = F.lum(uv + vec2f(t.x, 0.0));
+  let bl = F.lum(uv + vec2f(-t.x, t.y));
+  let bc = F.lum(uv + vec2f(0.0, t.y));
+  let br = F.lum(uv + vec2f(t.x, t.y));
   let gx = (tr + 2.0 * cr + br) - (tl + 2.0 * cl + bl);
   let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
   let magnitude = clamp(length(vec2f(gx, gy)), 0.0, 1.0);
@@ -558,7 +815,7 @@ fn F.run(uv: vec2f) -> vec4f {
   let ahead = sample_content(uv + offset);
   let behind = sample_content(uv - offset);
   let c = sample_content(uv);
-  let relief = clamp(0.5 + U.strength * (fx_luma(ahead.rgb) - fx_luma(behind.rgb)), 0.0, 1.0);
+  let relief = clamp(0.5 + U.strength * (fx_luma(ahead.rgb) * ahead.a - fx_luma(behind.rgb) * behind.a), 0.0, 1.0);
   return vec4f(vec3f(relief), c.a);
 }
 `,
@@ -573,7 +830,7 @@ fn F.run(uv: vec2f) -> vec4f {
       "head",
       `
 fn F.run(uv: vec2f) -> vec4f {
-  let c = sample_content(uv);
+  let c = fx_premul(sample_content(uv));
   var glow = vec3f(0.0);
   for (var i = 0; i < 24; i++) {
     let fi = f32(i);
@@ -582,7 +839,9 @@ fn F.run(uv: vec2f) -> vec4f {
     let s = sample_content(uv + vec2f(cos(a), sin(a)) * r / nsh.size);
     glow += max(s.rgb - vec3f(U.threshold), vec3f(0.0)) * s.a;
   }
-  return vec4f(clamp(c.rgb + glow / 24.0 * U.intensity, vec3f(0.0), vec3f(1.0)), c.a);
+  let g = glow / 24.0 * U.intensity;
+  let a = clamp(c.a + max(g.r, max(g.g, g.b)) * (1.0 - c.a), 0.0, 1.0);
+  return fx_unpremul(vec4f(min(c.rgb + g, vec3f(a)), a));
 }
 `,
       [
@@ -625,6 +884,147 @@ fn F.run(uv: vec2f) -> vec4f {
       [
         field("strength", "f32", number("Fx.zoomBlur", "strength", strength, 0, 1)),
         field("center", "vec2f", [number("Fx.zoomBlur", "x", x, -2, 3), number("Fx.zoomBlur", "y", y, -2, 3)]),
+      ],
+    );
+  },
+  lut({ cube, intensity = 1 }: { cube: string; intensity?: number }): Effect {
+    return solo(lutOf(cube), [field("intensity", "f32", number("Fx.lut", "intensity", intensity, 0, 1))]);
+  },
+  levels({ black = 0, white = 1, gamma = 1, outBlack = 0, outWhite = 1 }: { black?: number; white?: number; gamma?: number; outBlack?: number; outWhite?: number } = {}): Effect {
+    const low = number("Fx.levels", "black", black, 0, 1);
+    const high = number("Fx.levels", "white", white, 0, 1);
+    if (!(high > low)) throw new Error(`Fx.levels: white must be above black, got ${high} and ${low}`);
+    return wgsl(
+      "color",
+      `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let v = clamp((c.rgb - vec3f(U.black)) / (U.white - U.black), vec3f(0.0), vec3f(1.0));
+  let curved = select(vec3f(0.0), pow(max(v, vec3f(1e-8)), vec3f(1.0 / U.gamma)), v > vec3f(0.0));
+  return vec4f(mix(vec3f(U.outBlack), vec3f(U.outWhite), curved), c.a);
+}
+`,
+      [
+        field("black", "f32", low),
+        field("white", "f32", high),
+        field("gamma", "f32", number("Fx.levels", "gamma", gamma, 0.01, 10)),
+        field("outBlack", "f32", number("Fx.levels", "outBlack", outBlack, 0, 1)),
+        field("outWhite", "f32", number("Fx.levels", "outWhite", outWhite, 0, 1)),
+      ],
+    );
+  },
+  vibrance({ amount = 0.5 }: { amount?: number } = {}): Effect {
+    return wgsl(
+      "color",
+      `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let saturation = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+  let grey = vec3f(fx_luma(c.rgb));
+  return vec4f(clamp(mix(grey, c.rgb, 1.0 + U.amount * (1.0 - saturation)), vec3f(0.0), vec3f(1.0)), c.a);
+}
+`,
+      [field("amount", "f32", number("Fx.vibrance", "amount", amount, -1, 1))],
+    );
+  },
+  tiltShift({ focus = 0.5, range = 0.15, blur = 8, angle = 0 }: { focus?: number; range?: number; blur?: number; angle?: number } = {}): Effect {
+    return wgsl(
+      "head",
+      `
+fn F.run(uv: vec2f) -> vec4f {
+  let aspect = nsh.size.x / nsh.size.y;
+  let across = vec2f(-sin(U.angle), cos(U.angle));
+  let d = abs(dot((uv - vec2f(0.5, U.focus)) * vec2f(aspect, 1.0), across));
+  let radius = U.blur * smoothstep(U.range, U.range + max(U.range, 0.05), d);
+  var sum = vec4f(0.0);
+  for (var i = 0; i < 24; i++) {
+    let fi = f32(i);
+    let r = sqrt((fi + 0.5) / 24.0) * radius;
+    let a = fi * 2.3999632;
+    sum += fx_premul(sample_content(uv + vec2f(cos(a), sin(a)) * r / nsh.size));
+  }
+  return fx_unpremul(sum / 24.0);
+}
+`,
+      [
+        field("focus", "f32", number("Fx.tiltShift", "focus", focus, -1, 2)),
+        field("range", "f32", number("Fx.tiltShift", "range", range, 0, 2)),
+        field("blur", "f32", number("Fx.tiltShift", "blur", blur, 0, 200)),
+        field("angle", "f32", number("Fx.tiltShift", "angle", angle, -3600, 3600) * (Math.PI / 180)),
+      ],
+    );
+  },
+  lensBlur({ radius = 8, threshold = 0.8 }: { radius?: number; threshold?: number } = {}): Effect {
+    return wgsl(
+      "head",
+      `
+fn F.run(uv: vec2f) -> vec4f {
+  var sum = vec4f(0.0);
+  var total = 0.0;
+  for (var i = 0; i < 32; i++) {
+    let fi = f32(i);
+    let r = sqrt((fi + 0.5) / 32.0) * U.radius;
+    let a = fi * 2.3999632;
+    let s = sample_content(uv + vec2f(cos(a), sin(a)) * r / nsh.size);
+    let w = 1.0 + 6.0 * max(fx_luma(s.rgb) - U.threshold, 0.0) * s.a;
+    sum += fx_premul(s) * w;
+    total += w;
+  }
+  return fx_unpremul(sum / total);
+}
+`,
+      [
+        field("radius", "f32", number("Fx.lensBlur", "radius", radius, 0, 200)),
+        field("threshold", "f32", number("Fx.lensBlur", "threshold", threshold, 0, 1)),
+      ],
+    );
+  },
+  filmGrain({ amount = 0.08, size = 1.5 }: { amount?: number; size?: number } = {}): Effect {
+    return wgsl(
+      "color",
+      `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let frame = floor(U.frame + 0.5) % 1013.0;
+  let p = uv * nsh.size / U.size;
+  let shift = vec2f(frame * 17.31, frame * 9.73);
+  let noise = fx_vnoise(p + shift) * 0.6 + fx_vnoise(p * 2.03 + shift.yx + vec2f(31.7)) * 0.4 - 0.5;
+  let l = fx_luma(c.rgb);
+  let weight = 4.0 * l * (1.0 - l);
+  return vec4f(clamp(c.rgb + vec3f(noise * U.amount * weight), vec3f(0.0), vec3f(1.0)), c.a);
+}
+`,
+      [
+        field("amount", "f32", number("Fx.filmGrain", "amount", amount, 0, 1)),
+        field("size", "f32", number("Fx.filmGrain", "size", size, 0.5, 100)),
+      ],
+    );
+  },
+  anamorphicFlare({ threshold = 0.75, intensity = 0.8, length = 0.35, color = "#7fb2ff" }: { threshold?: number; intensity?: number; length?: number; color?: string } = {}): Effect {
+    return wgsl(
+      "head",
+      `
+fn F.bright(p: vec2f) -> f32 {
+  let s = sample_content(p);
+  return max(fx_luma(s.rgb) - U.threshold, 0.0) * s.a;
+}
+
+fn F.run(uv: vec2f) -> vec4f {
+  let c = fx_premul(sample_content(uv));
+  let reach = U.length / 32.0;
+  var streak = F.bright(uv);
+  for (var i = 1; i <= 32; i++) {
+    let t = f32(i) / 32.0;
+    let w = (1.0 - t) * (1.0 - t);
+    streak += (F.bright(uv + vec2f(f32(i) * reach, 0.0)) + F.bright(uv - vec2f(f32(i) * reach, 0.0))) * w;
+  }
+  let g = U.color.rgb * streak / 4.0 * U.intensity;
+  let a = clamp(c.a + max(g.r, max(g.g, g.b)) * (1.0 - c.a), 0.0, 1.0);
+  return fx_unpremul(vec4f(min(c.rgb + g, vec3f(a)), a));
+}
+`,
+      [
+        field("threshold", "f32", number("Fx.anamorphicFlare", "threshold", threshold, 0, 1)),
+        field("intensity", "f32", number("Fx.anamorphicFlare", "intensity", intensity, 0, 10)),
+        field("length", "f32", number("Fx.anamorphicFlare", "length", length, 0, 2)),
+        field("color", "vec4f", colorOf("Fx.anamorphicFlare", "color", color)),
       ],
     );
   },
@@ -681,11 +1081,12 @@ function planPasses(steps: readonly EffectStep[]): number[][] {
   let group: number[] = [];
   let types: FieldType[] = [];
   let groupIsCss = false;
+  let groupAlone = false;
   steps.forEach((step, index) => {
     const css = step.kind === "css";
     const stepTypes: FieldType[] = step.kind === "css" ? [] : step.fields.map((item) => item.wgsl);
     const fits = uniformBytes([...types, ...stepTypes, "f32", "f32"]) <= UNIFORM_LIMIT;
-    if (group.length > 0 && (css !== groupIsCss || step.kind === "head" || !fits)) {
+    if (group.length > 0 && (css !== groupIsCss || step.kind === "head" || !fits || groupAlone)) {
       plan.push(group);
       group = [];
       types = [];
@@ -697,6 +1098,7 @@ function planPasses(steps: readonly EffectStep[]): number[][] {
     group.push(index);
     types.push(...stepTypes);
     groupIsCss = css;
+    groupAlone = step.kind !== "css" && step.alone === true;
   });
   if (group.length > 0) plan.push(group);
   return plan;

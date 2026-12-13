@@ -6,8 +6,8 @@ Scene3D renders one picture per frame with the nsh-motion-3d crate: on the CPU r
 
 | Export | Signature | Purpose |
 |---|---|---|
-| `Scene3D` | `({ width, height, camera, background?, environment?, shadows?, antialias?, children })` | One picture of its children, `width` by `height` points, drawn at the output's pixel scale. `camera` is a `Camera3D` or an accessor. |
-| `Mesh` | `({ geometry \| src, args?, position?, rotation?, scale?, material? })` | A primitive geometry, or a glTF model from `src`. Rotation is in degrees. |
+| `Scene3D` | `({ width, height, camera, background?, environment?, shadows?, antialias?, toneMapping?, exposure?, fog?, bloom?, children })` | One picture of its children, `width` by `height` points, drawn at the output's pixel scale. `camera` is a `Camera3D` or an accessor. While the next frame's picture is being made, the last one stays. |
+| `Mesh` | `({ geometry \| src, args?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | A primitive geometry, or a glTF model from `src`. Rotation is in degrees. |
 | `Group3D` | `({ position?, rotation?, scale?, children })` | Places its children under one transform. |
 | `Light` | `({ type, color?, intensity?, position?, target?, angle? })` | `directional`, `point`, `spot` (cone `angle` in degrees) or `ambient`. |
 | `Surface3D` | `({ fn, u?, v?, steps?, colorBy?, material?, position?, rotation?, scale? })` | A parametric surface: `fn(u, v)` returns `[x, y, z]` over `u` and `v` ranges. |
@@ -18,7 +18,9 @@ Scene3D renders one picture per frame with the nsh-motion-3d crate: on the CPU r
 | `turntable` | `(frame, durationInFrames, { radius?, height? }) => Camera3D` | A camera making one full turn in `durationInFrames`. |
 | `materials` | `Record<"chrome" \| "gold" \| "plastic" \| "matte" \| "glass", Material3D>` | Presets to pass as `material`. |
 
-Types: `Vec3`, `Camera3D` (`position`, `target`, `up?`, `fov?` in degrees, `near?`, `far?`), `Material3D` (`color`, `metalness`, `roughness`, `emissive`, `opacity`, `wireframe`, `flatShading`, `map`), `Geometry`, `Environment3D`, `ScreenPoint`.
+Types: `Vec3`, `Camera3D` (`position`, `target`, `up?`, `fov?` in degrees, `near?`, `far?`), `Material3D` (`color`, `metalness`, `roughness`, `emissive`, `emissiveIntensity`, `opacity`, `wireframe`, `flatShading`, `map`, `shadowCatcher`), `Geometry`, `Environment3D`, `ToneMapping3D`, `Fog3D`, `Bloom3D`, `ShadowFlags3D`, `ScreenPoint`.
+
+`Surface3D` and `Text3D` take `castShadow` and `receiveShadow` too.
 
 Geometries and their `args`, in order, with defaults:
 
@@ -37,13 +39,23 @@ A camera whose view direction is parallel to its `up` uses a fallback up vector 
 
 Environments: `studio`, `sunset`, `night`, `none`. `antialias` is 1, 2 or 4 samples per axis.
 
+## Look
+
+- `toneMapping`: `"aces"` (the default), `"neutral"` (Khronos PBR Neutral, which keeps hue and saturation of colours below about 0.76) or `"linear"` (clamps, so an unlit emissive `#ff6633` draws as `#ff6633`). `exposure` (1 by default, above 0) multiplies the light before tone mapping.
+- `fog`: `{ type: "linear", near, far, color? }` or `{ type: "exp2", density, color? }`, by distance from the camera; `color` is white by default. Fog is mixed into the light before exposure and tone mapping, so its colour goes through them too. A shadow catcher is not fogged.
+- `bloom`: `{ threshold?, intensity?, radius? }`, 1, 0.6 and 0.02 by default. Light above `threshold` (after exposure) is blurred with a 33-tap Gaussian, `radius` a fraction of the picture's height, and added before tone mapping; the glow reaches transparent pixels. `material.emissiveIntensity` multiplies `emissive`, to push a surface past the threshold.
+- `material.shadowCatcher` (an opacity from 0 to 1) makes a surface that draws only the shadows falling on it, in black at that opacity, and is clear where lit. It needs `shadows`. It casts no shadow and is drawn with the transparent surfaces.
+- `castShadow={false}` keeps an object out of the shadow map; `receiveShadow={false}` lights it as if unshadowed.
+
 ## Limits
 
 - Scenes are painted on the CPU. A 1080p scene with five objects and shadows takes about 30 ms on a 16-core machine; more objects, larger surfaces or `antialias={4}` cost more.
 - One shadow map, 2048 texels square, for the first directional light, with 3x3 filtering.
 - `material.map` takes a PNG base colour. A glTF model keeps its base colour, metalness, roughness and emissive factors, but its textures are ignored; `material`, when given, replaces all of them. A glTF primitive without normals gets flat normals.
 - A scene description is at most 8 MiB (about 3 Surface3D grids of 256 steps). The store keeps the 128 most recent descriptions up to 64 MiB; a scene in the tree stays stored while it is drawn, even when hidden.
-- Wireframe materials do not cast shadows.
+- Wireframe and transparent materials do not cast shadows. The shadow map is fitted around the casters and any shadow catchers, so a large catcher lowers the shadow resolution.
+- Bloom on the GPU blurs in 32-bit float textures and on the CPU in f32; the pictures match to about 48 dB, not byte for byte.
+- In a live preview `Scene3D` draws an empty box: the picture needs the renderer.
 - `Text3D` uses the registered font named by `fontFamily`, or the bundled Inter (Regular, SemiBold and Bold, chosen by `fontWeight`). Any other name fails the render.
 - Text3D glyph outlines come from the font file, which is the same on every machine, but the platform's font engine may differ in the last digit of a control point. A character the font has no glyph for fails the render, and so does a line break: join mixed text into one string, such as {`Score ${score}`}.
 - Across machines, frames are not promised bit-identical (see the first paragraph); on one machine they are.

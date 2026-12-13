@@ -30,6 +30,8 @@ export type Material3D = {
   wireframe?: boolean;
   flatShading?: boolean;
   map?: string;
+  emissiveIntensity?: number;
+  shadowCatcher?: number;
 };
 
 export type Camera3D = {
@@ -43,6 +45,16 @@ export type Camera3D = {
 
 export type Environment3D = "studio" | "sunset" | "night" | "none";
 
+export type ToneMapping3D = "aces" | "neutral" | "linear";
+
+export type Fog3D =
+  | { type: "linear"; near: number; far: number; color?: string }
+  | { type: "exp2"; density: number; color?: string };
+
+export type Bloom3D = { threshold?: number; intensity?: number; radius?: number };
+
+export type ShadowFlags3D = { castShadow?: boolean; receiveShadow?: boolean };
+
 export type Scene3DProps = {
   width: number;
   height: number;
@@ -51,10 +63,14 @@ export type Scene3DProps = {
   environment?: Environment3D;
   shadows?: boolean;
   antialias?: 1 | 2 | 4;
+  toneMapping?: ToneMapping3D;
+  exposure?: number;
+  fog?: Fog3D;
+  bloom?: Bloom3D;
   children?: unknown;
 };
 
-export type MeshProps = {
+export type MeshProps = ShadowFlags3D & {
   geometry?: Geometry;
   args?: number[];
   src?: string;
@@ -80,7 +96,7 @@ export type LightProps = {
   angle?: number;
 };
 
-export type Surface3DProps = {
+export type Surface3DProps = ShadowFlags3D & {
   fn: (u: number, v: number) => Vec3;
   u?: [number, number];
   v?: [number, number];
@@ -103,7 +119,7 @@ export type Line3DProps = {
 
 export type TextAlign3D = "left" | "center" | "right";
 
-export type Text3DProps = {
+export type Text3DProps = ShadowFlags3D & {
   children?: Value<string>;
   size?: number;
   depth?: number;
@@ -259,6 +275,36 @@ function materialJson(component: string, material: Material3D | undefined): Reco
     wireframe: material.wireframe ?? false,
     flatShading: material.flatShading ?? false,
     map: material.map ?? null,
+    emissiveIntensity: optionalFinite(component, "material emissiveIntensity", material.emissiveIntensity),
+    shadowCatcher: optionalFinite(component, "material shadowCatcher", material.shadowCatcher),
+  };
+}
+
+function shadowFlags(component: string, props: ShadowFlags3D): { castShadow: boolean; receiveShadow: boolean } {
+  for (const key of ["castShadow", "receiveShadow"] as const) {
+    if (props[key] !== undefined && typeof props[key] !== "boolean") {
+      throw new Error(`${component}: ${key} must be true or false, got ${String(props[key])}`);
+    }
+  }
+  return { castShadow: props.castShadow ?? true, receiveShadow: props.receiveShadow ?? true };
+}
+
+function fogJson(component: string, fog: Fog3D | undefined): Record<string, unknown> | null {
+  if (fog === undefined) return null;
+  const color = colorJson(component, fog.color ?? "#ffffff").slice(0, 3);
+  if (fog.type === "linear") {
+    return { type: "linear", near: finite(component, "fog near", fog.near), far: finite(component, "fog far", fog.far), color };
+  }
+  if (fog.type === "exp2") return { type: "exp2", density: finite(component, "fog density", fog.density), color };
+  throw new Error(`${component}: fog type must be "linear" or "exp2", got ${String((fog as { type?: unknown }).type)}`);
+}
+
+function bloomJson(component: string, bloom: Bloom3D | undefined): Record<string, unknown> | null {
+  if (bloom === undefined) return null;
+  return {
+    threshold: optionalFinite(component, "bloom threshold", bloom.threshold),
+    intensity: optionalFinite(component, "bloom intensity", bloom.intensity),
+    radius: optionalFinite(component, "bloom radius", bloom.radius),
   };
 }
 
@@ -296,7 +342,9 @@ function sceneAnswer(): SceneAnswer {
     if (asked !== json) {
       asked = json;
       kitCall<string>("three-scene", { scene: json }).then(
-        (hash) => settled.set({ json, hash }),
+        (hash) => {
+          if (asked === json) settled.set({ json, hash });
+        },
         (reason: unknown) =>
           send("nsh-motion:cancel-render", { message: reason instanceof Error ? reason.message : String(reason) }),
       );
@@ -344,6 +392,10 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
       environment,
       shadows: props.shadows ?? false,
       antialias,
+      toneMapping: props.toneMapping ?? "aces",
+      exposure: finite(component, "exposure", props.exposure ?? 1),
+      fog: fogJson(component, props.fog),
+      bloom: bloomJson(component, props.bloom),
       lights: entries.filter((entry) => entry.kind === "light").map((entry) => entry.value),
       objects: entries.filter((entry) => entry.kind === "object").map((entry) => entry.value),
     });
@@ -355,7 +407,7 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
   const source = signal("");
   effect(() => {
     const hash = answer(description());
-    source.set(hash === undefined ? "" : `asset:/.nsh-motion-3d/${hash}/${width}x${height}`);
+    if (hash !== undefined) source.set(`asset:/.nsh-motion-3d/${hash}/${width}x${height}`);
   });
   return (
     <Scene3DContext.Provider value={root}>
@@ -389,6 +441,7 @@ export function Mesh(props: MeshProps): null {
           src: src ?? null,
           matrix: multiply(world, localMatrix(component, props)),
           material: materialJson(component, read(props.material)),
+          ...shadowFlags(component, props),
         },
       },
     ];
@@ -467,6 +520,7 @@ export function Surface3D(props: Surface3DProps): null {
           colorBy: props.colorBy ?? "none",
           matrix: multiply(world, localMatrix(component, props)),
           material: materialJson(component, read(props.material)),
+          ...shadowFlags(component, props),
         },
       },
     ];
@@ -547,6 +601,7 @@ export function Text3D(props: Text3DProps): null {
           depth,
           matrix: multiply(world, localMatrix(component, props)),
           material: materialJson(component, read(props.material)),
+          ...shadowFlags(component, props),
         },
       },
     ];

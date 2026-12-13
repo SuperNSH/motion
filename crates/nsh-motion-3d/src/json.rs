@@ -10,7 +10,8 @@ use crate::extrude;
 use crate::geometry;
 use crate::gltf_model;
 use crate::scene::{
-    Camera, Environment, Light, LightKind, Material, Mesh, Object, Scene, Texture, check_transform, srgb_color,
+    Bloom, Camera, Environment, Fog, Light, LightKind, Material, Mesh, Object, Scene, Texture, ToneMapping,
+    check_transform, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -44,6 +45,13 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         environment: environment(root.get("environment")).map_err(scene_error)?,
         shadows: flag(root.get("shadows"), "shadows", false).map_err(scene_error)?,
         antialias: antialias(root.get("antialias")).map_err(scene_error)?,
+        tone_mapping: tone_mapping(root.get("toneMapping")).map_err(scene_error)?,
+        exposure: match root.get("exposure") {
+            None | Some(Value::Null) => 1.0,
+            value => positive(value, "exposure").map_err(scene_error)?,
+        },
+        fog: fog(root.get("fog")).map_err(scene_error)?,
+        bloom: bloom(root.get("bloom")).map_err(scene_error)?,
         ..Scene::default()
     };
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
@@ -66,6 +74,21 @@ fn scene_error(error: Error) -> Error {
 
 fn drawables(value: &Value, index: usize, assets: &mut dyn Assets) -> Result<Vec<Object>> {
     let fields = object(value, "object")?;
+    let component = text(fields.get("component"), "object component")?;
+    let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
+    let cast = flag(fields.get("castShadow"), "castShadow", true).map_err(fail)?;
+    let receive = flag(fields.get("receiveShadow"), "receiveShadow", true).map_err(fail)?;
+    let mut objects = shapes(fields, index, assets)?;
+    for object in &mut objects {
+        if let Object::Mesh { material, .. } = object {
+            material.cast_shadow &= cast;
+            material.receive_shadow &= receive;
+        }
+    }
+    Ok(objects)
+}
+
+fn shapes(fields: &Map<String, Value>, index: usize, assets: &mut dyn Assets) -> Result<Vec<Object>> {
     let component = text(fields.get("component"), "object component")?.to_owned();
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
     let matrix = matrix(fields.get("matrix")).map_err(fail)?;
@@ -230,6 +253,12 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
         None | Some(Value::Null) => Vec3::ZERO,
         Some(_) => color3(fields.get("emissive"), "material emissive")?,
     };
+    if let Some(value) = fields.get("emissiveIntensity").filter(|value| !value.is_null()) {
+        material.emissive *= positive_or_zero(Some(value), "material emissiveIntensity")?;
+    }
+    if let Some(value) = fields.get("shadowCatcher").filter(|value| !value.is_null()) {
+        material.shadow_catcher = Some(unit(Some(value), "material shadowCatcher")?);
+    }
     material.wireframe = flag(fields.get("wireframe"), "material wireframe", false)?;
     material.flat_shading = flag(fields.get("flatShading"), "material flatShading", false)?;
     material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", false)?;
@@ -319,6 +348,56 @@ fn environment(value: Option<&Value>) -> Result<Environment> {
         "none" => Ok(Environment::None),
         other => Err(Error::new(format!("environment must be studio, sunset, night or none, not \"{other}\""))),
     }
+}
+
+fn tone_mapping(value: Option<&Value>) -> Result<ToneMapping> {
+    match value.and_then(Value::as_str).unwrap_or("aces") {
+        "aces" => Ok(ToneMapping::Aces),
+        "neutral" => Ok(ToneMapping::Neutral),
+        "linear" => Ok(ToneMapping::Linear),
+        other => Err(Error::new(format!("toneMapping must be aces, neutral or linear, not \"{other}\""))),
+    }
+}
+
+fn fog(value: Option<&Value>) -> Result<Option<Fog>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let fields = object(value, "fog")?;
+    let color = match fields.get("color") {
+        None | Some(Value::Null) => Vec3::ONE,
+        Some(_) => color3(fields.get("color"), "fog color")?,
+    };
+    match text(fields.get("type"), "fog type")? {
+        "linear" => {
+            let near = positive_or_zero(fields.get("near"), "fog near")?;
+            let far = positive(fields.get("far"), "fog far")?;
+            if far <= near {
+                return Err(Error::new(format!("fog far {far} must be past its near {near}")));
+            }
+            Ok(Some(Fog::Linear { near, far, color }))
+        }
+        "exp2" => Ok(Some(Fog::Exp2 { density: positive(fields.get("density"), "fog density")?, color })),
+        other => Err(Error::new(format!("fog type must be linear or exp2, not \"{other}\""))),
+    }
+}
+
+fn bloom(value: Option<&Value>) -> Result<Option<Bloom>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let fields = object(value, "bloom")?;
+    let mut bloom = Bloom::default();
+    if let Some(value) = fields.get("threshold").filter(|value| !value.is_null()) {
+        bloom.threshold = positive_or_zero(Some(value), "bloom threshold")?;
+    }
+    if let Some(value) = fields.get("intensity").filter(|value| !value.is_null()) {
+        bloom.intensity = positive_or_zero(Some(value), "bloom intensity")?;
+    }
+    if let Some(value) = fields.get("radius").filter(|value| !value.is_null()) {
+        bloom.radius = unit(Some(value), "bloom radius")?;
+    }
+    Ok(Some(bloom))
 }
 
 fn antialias(value: Option<&Value>) -> Result<u32> {
