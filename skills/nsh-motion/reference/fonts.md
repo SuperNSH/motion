@@ -36,7 +36,7 @@ A family found nowhere fails the render with the family and the places it looked
 
 ## Remote sources
 
-`--allow-network` on `render`, `still`, `frames`, `strip`, `check`, `bench` and `preview` lets `http://` and `https://` sources of `<Img>`, `<Video>`, `<Audio>`, `<AnimatedImage>`, `useAudioData` and kit file reads download. Without it a remote source fails the render with `remote media needs --allow-network: <url>`.
+`--allow-network` on `render`, `still`, `frames`, `strip`, `check`, `bench`, `preview`, `batch`, `timeline`, `inspect`, `compositions` and `audio analyze|at` lets `http://` and `https://` sources of `<Img>`, `<Video>`, `<Audio>`, `<AnimatedImage>`, `useAudioData` and kit file reads download. Without it a remote source fails the render with `remote media needs --allow-network: <url>`.
 
 - Each URL downloads once into `.nsh-motion/cache/media/<blake3 of the URL>.<ext>`. `NSH_MOTION_CACHE` names the cache directory instead. The extension comes from the file's first bytes, then its content type, then the URL path.
 - `<AnimatedImage>` checks the path of a URL, before any `?` or `#`, for `.gif`, `.webp` or `.apng`. A URL whose path has no such extension is refused.

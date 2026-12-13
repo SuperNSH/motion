@@ -29,7 +29,7 @@ Each area has a page in [skills/nsh-motion/reference](skills/nsh-motion/referenc
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/nsh-motion/reference/effects.md), [transitions](skills/nsh-motion/reference/transitions.md)) |
 | Media | video clips with speed, reverse and loop, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/nsh-motion/reference/video.md), [audio](skills/nsh-motion/reference/audio.md), [fonts](skills/nsh-motion/reference/fonts.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/nsh-motion/reference/output.md)) |
-| Workflow | 20 templates, a browser studio with a timeline, checkpointed seek and a props form, one video per data row, layout checks, visual diffs, a 10-tool MCP server ([studio](skills/nsh-motion/reference/studio.md), [data](skills/nsh-motion/reference/data.md), [review](skills/nsh-motion/reference/review.md)) |
+| Workflow | 20 templates, a browser studio with a timeline, checkpointed seek and a props form, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/nsh-motion/reference/studio.md), [data](skills/nsh-motion/reference/data.md), [review](skills/nsh-motion/reference/review.md)) |
 
 ## Speed
 
@@ -135,7 +135,7 @@ The starting compositions, as `nsh-motion init --list` prints them:
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
 | `--segments N\|auto` | off | Encode N segments concurrently via ffmpeg and join with stream copy (software H.264, HEVC, VP9, AV1). |
 | `--preset`, `--tune`, `--gop`, `--max-rate`, `--pixel-format`, `--audio-bitrate`, `--loop-count`, `--muted`, `--system-fonts` | codec defaults / off | Fine-grained encoder tuning, pixel formats, looping, muted video and installed fallback fonts. See `skills/nsh-motion/reference/output.md`. |
-| `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview` and `batch`. See `skills/nsh-motion/reference/fonts.md`. |
+| `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview`, `batch`, `timeline`, `inspect`, `compositions` and `audio analyze|at`. See `skills/nsh-motion/reference/fonts.md`. |
 | `--allow-private-network` | off | Lets remote sources reach private, loopback and link-local addresses. Needs `--allow-network`. |
 | `--quiet`, `--json` | off | Suppress progress output, or print one NDJSON status/result object per line to stdout. |
 
@@ -229,7 +229,7 @@ The content cache holds the downloaded remote files, in `.nsh-motion/cache/media
 
 ### `nsh-motion mcp`
 
-Serves eleven tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
+Serves twelve tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 
 - `compositions`, `still`, `render`, `skill`
 - `strip` (contact sheet PNG, with optional `onion: true` for prior-frame onion-skin trails)
@@ -242,8 +242,8 @@ Serves eleven tools as JSON-RPC 2.0 over stdin and stdout, for an AI agent:
 
 Paths must stay inside the working directory. Unknown arguments are refused (`additionalProperties: false`).
 
-`--json` on `render`, `still`, `frames`, `compositions`, `inspect`, `batch`, `check`, `doctor`, `fonts list|add`, `cache info|clear` and `audio analyze|at|beats` prints one JSON object per line on
-stdout; a failure prints an `error` line with its `code`. Other messages go to stderr.
+`--json` on `render`, `still`, `frames`, `compositions`, `inspect`, `timeline`, `capture`, `batch`, `check`, `doctor`, `fonts list|add`, `cache info|clear` and `audio analyze|at|beats` prints one JSON object per line on
+stdout, each result with `"type": "result"` and its `command` (`check` adds `passed`), as the MCP tools return it; a failure prints an `error` line with its `code`. Other messages go to stderr.
 
 ### `nsh-motion audio analyze|at|beats`
 
