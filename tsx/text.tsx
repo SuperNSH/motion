@@ -497,7 +497,8 @@ export function FitText(props: FitTextProps): JSX.Element {
     { ...kitArgs(font, text, {}), width: within, lines, minSize: smallest, maxSize: largest },
     { fontSize: smallest },
   );
-  return <Text style={{ ...textStyle(font), width: within, fontSize: fit().fontSize }}>{text}</Text>;
+  const painted = colored(font, props);
+  return <Text style={{ ...textStyle(painted()), width: within, fontSize: fit().fontSize }}>{text}</Text>;
 }
 
 export function AnimatedText(props: AnimatedTextProps): JSX.Element {
@@ -1023,6 +1024,7 @@ export function TextPath(props: TextPathProps): JSX.Element {
     const progress = typeof props.progress === "function" ? props.progress() : (props.progress ?? 1);
     return unitInterval(component, "progress", progress) * path.length;
   };
+  const painted = colored(font, props);
   const estimate = estimateLayout(font, text, "char");
   const measured = useKit<TextLayout | null>("text-units", kitArgs(font, text, { by: "char" }), null);
   const placed = (): Placed[] => {
@@ -1038,7 +1040,7 @@ export function TextPath(props: TextPathProps): JSX.Element {
         return (
           <Text
             style={{
-              ...textStyle(font),
+              ...textStyle(painted()),
               position: "absolute",
               left: sample.x - boxWidth / 2,
               top: sample.y - unit.height / 2,
