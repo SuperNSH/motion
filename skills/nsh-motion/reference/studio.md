@@ -30,6 +30,7 @@ Keys: `space` play or pause; `,` and `.` a frame back and forward (`‚Üê` and `‚Ü
 | `/api/events` | server-sent events: the version after each build |
 | `/api/waveform/{version}/{id}?buckets=200` | `{buckets, rms, durationSeconds}`: peak and RMS levels from 0 to 1 of the mixed audio; 404 when it has none |
 | `/api/inspect/{version}/{id}/{frame}?x=&y=` | the frame's layers: `nodes` of `{id, parent, depth, kind, bounds: {x, y, w, h}, text, color, opacity}` in composition pixels, and `hit`, the node under the point |
+| POSTs | every POST is sent as `application/json`; another Origin is refused |
 | `POST /api/selection`, `/api/selection` | the picked layer as `{composition, frame, node}`, or `null`; a GET reads it back |
 | `POST /api/props/save` | `{composition, props}`; writes the props file and answers its `path` |
 | `POST /api/render`, `/api/render/status`, `/api/render/file`, `POST /api/render/cancel` | `{composition, output, codec, scale, draft, frames: {first, last}, props}` starts a render; the status is `{state: idle\|running\|done\|failed\|cancelled, frame, total, output, error}`; the file is served once done |

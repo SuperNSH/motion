@@ -361,12 +361,13 @@ does not take is a usage error (exit 2). Other failures exit 1, and an interrupt
 | `ERR_EXACT_FORBIDDEN_HOST` | 403 | the Host header is not `127.0.0.1` or `localhost`, or, with `--host` on the network, an IP address |
 | `ERR_EXACT_OUTSIDE_PROJECT` | 403 | a render output or a props file is outside the entry's directory |
 | `ERR_EXACT_BUSY` | 409 | a render is already running |
-| `ERR_EXACT_FORBIDDEN_SITE` | 403 | the request comes from another site |
+| `ERR_EXACT_CONTENT_TYPE` | 415 | a POST is not sent as `application/json` |
+| `ERR_EXACT_FORBIDDEN_SITE` | 403 | the request comes from another site, or its Origin header names another host |
 | `ERR_EXACT_NOT_FOUND` | 404 | no route, composition or version |
 | `ERR_EXACT_FRAME_RANGE` | 404 | the frame is outside the composition |
 | `ERR_EXACT_NO_AUDIO` | 404 | the composition has no audio |
 | `ERR_EXACT_RANGE` | 416 | the requested audio range cannot be served |
-| `ERR_EXACT_STALE_VERSION` | 410 | the version is no longer current |
+| `ERR_EXACT_STALE_VERSION` | 410 | the version is no longer current, or `/api/render/file?id=` names a render that is not the latest |
 | `ERR_EXACT_SUPERSEDED` | 503 | a newer frame was asked for |
 | `ERR_EXACT_UNAVAILABLE` | 503 or 500 | the stage stopped, no build has succeeded, too many connections, or a read or start failed |
 | `ERR_EXACT_HEAD_TOO_LARGE` | 431 | the request head is larger than 8 KB |
