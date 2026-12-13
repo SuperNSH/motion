@@ -195,6 +195,15 @@ pub fn strip_with(job: &StripJob, options: &StripOptions) -> Result<StripSummary
         return Err(Error::invalid(format!("a contact sheet is written as .png; got {}", job.output.display())));
     }
     let mut session = Session::open(&job.source)?;
+    if let Some(crop) = job.crop {
+        let (width, height) = (session.meta.width, session.meta.height);
+        if crop.x.saturating_add(crop.width) > width || crop.y.saturating_add(crop.height) > height {
+            return Err(Error::invalid(format!(
+                "strip --crop {},{},{},{} does not fit in the {width}x{height} composition",
+                crop.x, crop.y, crop.width, crop.height
+            )));
+        }
+    }
     let frames = match &job.sampling {
         Sampling::At(list) => at_frames(&job.source, list, session.total(), session.fps())?,
         sampling => {
@@ -432,17 +441,20 @@ pub fn check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport
     let fps = session.fps();
     let checked = focus(source, options.frames.as_ref(), total, fps)?;
     let step = options.every.map_or(1, |every| every.step(fps));
-    let sampled: Vec<u32> = (checked.start..=checked.end).step_by(step as usize).collect();
+    let mut sampled: Vec<u32> = (checked.start..=checked.end).step_by(step as usize).collect();
+    if sampled.last() != Some(&checked.end) {
+        sampled.push(checked.end);
+    }
     let zones = Zones { safe_area: options.safe_area, caption_zone: options.caption_zone };
-    let mut ledger = Ledger::new(step);
+    let mut ledger = Ledger::new(step, checked.end);
     let mut text = TextChecker::new(session.fonts.clone());
     let mut reading = Reading::default();
     let mut blank = Vec::with_capacity(sampled.len());
     let mut hashes = Vec::with_capacity(sampled.len());
-    let mut changes = Vec::with_capacity(sampled.len());
     let mut blocks = Vec::with_capacity(sampled.len());
     let mut previous: Option<Frame> = None;
     let mut first_black = false;
+    let mut grid = (GRID, GRID);
     let meta_width = session.meta.width as f32;
     for index in 0..=checked.end {
         if sampled.binary_search(&index).is_err() {
@@ -454,9 +466,9 @@ pub fn check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport
         if index == 0 {
             first_black = is_black(&image);
         }
+        grid = grid_of(image.size());
         blank.push(is_blank(&image));
         hashes.push(*blake3::hash(image.data()).as_bytes());
-        changes.push(previous.as_ref().map_or(0.0, |prior| mean_change(prior.data(), image.data())));
         blocks.push(previous.as_ref().map_or([0.0; CELLS], |prior| block_changes(prior, &image)));
         if let Some(what) = not_finite(&captured.list) {
             let message = format!(
@@ -481,7 +493,7 @@ pub fn check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport
             finding.code = E_CLIPPED;
             finding.severity = Severity::Error;
         }
-        if finding.code == W_OVERLAP && range.end - range.start + step >= held {
+        if finding.code == W_OVERLAP && range.end > range.start && range.end - range.start + step >= held {
             finding.code = E_OVERLAP;
             finding.severity = Severity::Error;
             finding.message =
@@ -499,8 +511,8 @@ pub fn check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport
     findings.extend(reading.findings(step, fps, checked, total));
     frame_spans(&blank, &hashes, &sampled, step, fps, &mut findings);
     let meta = session.meta.clone();
-    let geometry = Geometry { width: meta.width, height: meta.height };
-    pops(&changes, &blocks, &hashes, &sampled, fps / f64::from(step), geometry, &mut findings);
+    let geometry = Geometry { width: meta.width, height: meta.height, columns: grid.0, rows: grid.1 };
+    pops(&blocks, &hashes, &sampled, step, fps / f64::from(step), geometry, &mut findings);
     audio_findings(
         &session.stepper.audio_clips(),
         &session.stepper.assets(),
@@ -562,6 +574,8 @@ fn frame_spans(blank: &[bool], hashes: &[[u8; 32]], frames: &[u32], step: u32, f
 struct Geometry {
     width: u32,
     height: u32,
+    columns: usize,
+    rows: usize,
 }
 
 impl Geometry {
@@ -570,34 +584,38 @@ impl Geometry {
         let rows = cells.iter().map(|cell| cell / GRID);
         let (left, right) = (columns.clone().min()?, columns.max()?);
         let (top, bottom) = (rows.clone().min()?, rows.max()?);
-        let x = self.width * left as u32 / GRID as u32;
-        let y = self.height * top as u32 / GRID as u32;
-        let x1 = self.width * (right as u32 + 1) / GRID as u32;
-        let y1 = self.height * (bottom as u32 + 1) / GRID as u32;
+        let along = |size: u32, cell: usize, cells: usize| (size as usize * cell / cells) as u32;
+        let x = along(self.width, left, self.columns).min(self.width.saturating_sub(1));
+        let y = along(self.height, top, self.rows).min(self.height.saturating_sub(1));
+        let x1 = along(self.width, right + 1, self.columns).clamp(x + 1, self.width.max(x + 1));
+        let y1 = along(self.height, bottom + 1, self.rows).clamp(y + 1, self.height.max(y + 1));
         Some(Crop::new(x, y, x1 - x, y1 - y))
     }
 }
 
 fn pops(
-    changes: &[f64],
     blocks: &[[f64; CELLS]],
     hashes: &[[u8; 32]],
     frames: &[u32],
+    step: u32,
     samples_per_second: f64,
     geometry: Geometry,
     findings: &mut Vec<Finding>,
 ) {
     let radius = (samples_per_second / 2.0).round().max(2.0) as usize;
-    for index in 1..changes.len().saturating_sub(1) {
+    let active = geometry.columns * geometry.rows;
+    for index in 1..blocks.len().saturating_sub(1) {
         let changed: Vec<usize> = (0..CELLS).filter(|&cell| blocks[index][cell] >= CELL_FLOOR).collect();
-        let full = changed.len() as f64 >= CUT_SHARE * CELLS as f64;
+        let full = changed.len() as f64 >= CUT_SHARE * active as f64;
+        let before = frames[index - 1];
         let glitch = hashes[index - 1] == hashes[index + 1] && hashes[index] != hashes[index - 1];
         let frame = frames[index];
         let at = Some(FrameRange { start: frame, end: frame });
         if glitch {
             let region = geometry.cells(&changed).or(Some(Crop::new(0, 0, geometry.width, geometry.height)));
+            let sides = if step > 1 { "the samples" } else { "the frames" };
             let message = format!(
-                "frame {frame} differs from the frames on both sides, which match each other: a one-frame glitch{}",
+                "frame {frame} differs from {sides} on both sides, which match each other: a one-frame glitch{}",
                 crop_hint(region)
             );
             findings.push(Finding::new(W_POP, Severity::Warning, at, message).with_region(region));
@@ -607,7 +625,7 @@ fn pops(
             continue;
         }
         let first = index.saturating_sub(radius).max(1);
-        let last = (index + radius).min(changes.len() - 1);
+        let last = (index + radius).min(blocks.len() - 1);
         let spiking: Vec<usize> = changed
             .iter()
             .copied()
@@ -625,8 +643,9 @@ fn pops(
             continue;
         };
         let peak = spiking.iter().map(|&cell| blocks[index][cell]).fold(0.0, f64::max);
+        let when = if step > 1 { format!("between frames {before} and {frame}") } else { "in one frame".to_owned() };
         let message = format!(
-            "a {}x{} area changes {:.0}% in one frame while the rest of the picture holds: a pop{}",
+            "a {}x{} area changes {:.0}% {when} while the rest of the picture holds: a pop{}",
             region.width,
             region.height,
             peak * 100.0,
@@ -642,6 +661,10 @@ fn crop_hint(region: Option<Crop>) -> String {
     })
 }
 
+fn grid_of(size: FrameSize) -> (usize, usize) {
+    (GRID.min(size.width.max(1) as usize), GRID.min(size.height.max(1) as usize))
+}
+
 fn block_changes(previous: &Frame, current: &Frame) -> [f64; CELLS] {
     let FrameSize { width, height } = current.size();
     let mut sums = [0u64; CELLS];
@@ -649,11 +672,12 @@ fn block_changes(previous: &Frame, current: &Frame) -> [f64; CELLS] {
     if previous.size() != current.size() || width == 0 || height == 0 {
         return [1.0; CELLS];
     }
+    let (columns, rows) = grid_of(current.size());
     let (before, after) = (previous.data(), current.data());
     for row in 0..height {
-        let band = (row as usize * GRID) / height as usize * GRID;
+        let band = (row as usize * rows) / height as usize * GRID;
         for column in 0..width {
-            let cell = band + (column as usize * GRID) / width as usize;
+            let cell = band + (column as usize * columns) / width as usize;
             let at = (row as usize * width as usize + column as usize) * 4;
             let delta: u64 = (0..4).map(|channel| u64::from(before[at + channel].abs_diff(after[at + channel]))).sum();
             sums[cell] += delta;
@@ -716,13 +740,26 @@ fn audio_findings(
             continue;
         }
         let source_end = clip.trim_end_s.unwrap_or(info.duration);
+        let muted =
+            clip.volume <= 0.0 || (!clip.envelope.is_empty() && clip.envelope.iter().all(|(_, gain)| *gain <= 0.0));
+        if muted {
+            findings.push(
+                Finding::new(
+                    W_AUDIO_SILENT,
+                    Severity::Warning,
+                    None,
+                    "the clip's volume is 0 throughout, so it adds nothing".to_owned(),
+                )
+                .with_node(clip.src.clone()),
+            );
+        }
         match decode_mono(&path, SILENCE_RATE) {
             Ok(pcm) => {
                 let rate = f64::from(pcm.sample_rate);
                 let first = ((clip.trim_start_s * rate) as usize).min(pcm.samples.len());
                 let last = ((source_end * rate).ceil() as usize).clamp(first, pcm.samples.len());
                 let peak = pcm.samples[first..last].iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-                if peak < SILENT_PEAK {
+                if peak < SILENT_PEAK && !muted {
                     findings.push(
                         Finding::new(
                             W_AUDIO_SILENT,
@@ -820,11 +857,12 @@ struct Ledger {
     findings: Vec<Finding>,
     open: HashMap<(&'static str, Option<String>, String), usize>,
     step: u32,
+    last: u32,
 }
 
 impl Ledger {
-    fn new(step: u32) -> Self {
-        Self { findings: Vec::new(), open: HashMap::new(), step }
+    fn new(step: u32, last: u32) -> Self {
+        Self { findings: Vec::new(), open: HashMap::new(), step, last }
     }
 
     fn note(&mut self, frame: u32, note: Note) -> usize {
@@ -833,7 +871,8 @@ impl Ledger {
         if let Some(&index) = self.open.get(&key) {
             let finding = &mut self.findings[index];
             if let Some(range) = finding.frames.as_mut()
-                && range.end + self.step == frame
+                && (range.end + self.step).min(self.last) == frame
+                && range.end < frame
             {
                 range.end = frame;
                 if let (Some(known), Some(more)) = (finding.region, region) {
@@ -911,9 +950,13 @@ fn check_text(
             continue;
         }
         let node = node_name(&place.text);
+        let frame_edges = Edges { left: 0.0, top: 0.0, right: canvas.width, bottom: canvas.height };
         let on_canvas = place.bounds.map(|bounds| place.clip.map_or(bounds, |clip| bounds.intersect(clip)));
+        let in_frame = on_canvas.is_none_or(|edges| edges.intersect(frame_edges).area() > 0.0);
         let shown = on_canvas.map(|edges| edges.scaled(unit));
-        visible.push(Visible { text: place.text.clone(), opacity: place.opacity, bounds: shown });
+        if in_frame {
+            visible.push(Visible { text: place.text.clone(), opacity: place.opacity, bounds: shown });
+        }
         if place.size < SMALL_TEXT_SHARE * canvas.height {
             let message = format!(
                 "text is {:.1}px, under {:.0}% of the {:.0}px frame height",
@@ -943,6 +986,9 @@ fn check_text(
                 sides.iter().map(|(side, by)| format!("{side} by {by:.0}px")).collect::<Vec<_>>().join(", ");
             let message = format!("text is clipped by the frame edge ({described})");
             ledger.note(frame, Note::warning(W_CLIPPED, message).node(node.clone()).detail(detail).region(shown));
+        }
+        if !in_frame {
+            continue;
         }
         if zones.safe_area {
             let sides = unsafe_sides(visible_area, canvas.width, canvas.height);
@@ -1089,7 +1135,11 @@ impl Reading {
     }
 
     fn findings(self, step: u32, fps: f64, checked: FrameRange, total: u32) -> Vec<Finding> {
+        if total <= 1 {
+            return Vec::new();
+        }
         let (cut_start, cut_end) = (checked.start > 0, checked.end + 1 < total);
+        let following = |frame: u32| (frame + step).min(checked.end + 1);
         let mut spans: Vec<(String, Shown, bool)> =
             self.closed.into_iter().map(|(text, shown)| (text, shown, false)).collect();
         spans.extend(self.open.into_iter().map(|(text, shown)| (text, shown, true)));
@@ -1100,14 +1150,14 @@ impl Reading {
                 continue;
             }
             let continued = spans.iter().any(|(next, after, _)| {
-                after.start == shown.end + step
+                after.start == following(shown.end).min(checked.end)
                     && next != text
                     && (next.starts_with(text.as_str()) || skeleton(next) == skeleton(text))
             });
             if continued {
                 continue;
             }
-            let seconds = f64::from(shown.end - shown.start + step) / fps;
+            let seconds = f64::from(following(shown.end) - shown.start) / fps;
             let floor = reading_floor(words);
             if seconds < floor {
                 let message = format!(
@@ -1426,10 +1476,11 @@ struct Pose {
     xf: Xf,
     clip: Option<Edges>,
     exact: bool,
+    alpha: f32,
 }
 
 impl Pose {
-    const ROOT: Pose = Pose { xf: Xf::IDENTITY, clip: None, exact: true };
+    const ROOT: Pose = Pose { xf: Xf::IDENTITY, clip: None, exact: true, alpha: 1.0 };
 
     fn clip_to(&mut self, edges: Edges) {
         self.clip = Some(self.clip.map_or(edges, |clip| clip.intersect(edges)));
@@ -1455,7 +1506,7 @@ impl TextPlace {
         Self {
             text: item.text.text.clone(),
             color,
-            opacity: item.opacity,
+            opacity: item.opacity * pose.alpha,
             size: font_size * pose.xf.vertical_scale(),
             bounds,
             clip: pose.clip,
@@ -1490,12 +1541,15 @@ fn placed(list: &DisplayList, mut visit: impl FnMut(&DisplayItem, Pose)) {
     let mut pose = Pose::ROOT;
     for item in list.items() {
         match item {
+            DisplayItem::SaveLayerAlpha { alpha } | DisplayItem::SaveLayerBlend { alpha, .. } => {
+                saved.push(pose);
+                pose.alpha *= alpha.clamp(0.0, 1.0);
+            }
             DisplayItem::Save
-            | DisplayItem::SaveLayerAlpha { .. }
             | DisplayItem::SaveLayerFilter { .. }
-            | DisplayItem::SaveLayerBlend { .. }
+            | DisplayItem::SaveLayerShader { .. }
             | DisplayItem::BackdropFilter { .. } => saved.push(pose),
-            DisplayItem::Restore => pose = saved.pop().unwrap_or(pose),
+            DisplayItem::Restore | DisplayItem::RestoreLayer => pose = saved.pop().unwrap_or(pose),
             DisplayItem::Translate { x, y } => pose.xf = pose.xf.compose(Xf::translate(*x, *y)),
             DisplayItem::Concat(matrix) => match matrix.affine() {
                 Some(affine) => pose.xf = pose.xf.compose(Xf::from_affine(affine)),
@@ -1534,7 +1588,7 @@ pub(crate) fn element_boxes(list: &DisplayList) -> Vec<(&'static str, String, Ed
             }
             _ => return,
         };
-        if !pose.exact || opacity < VISIBLE_OPACITY || label.trim().is_empty() {
+        if !pose.exact || opacity * pose.alpha < VISIBLE_OPACITY || label.trim().is_empty() {
             return;
         }
         let bounds = pose.xf.edges(rect);
@@ -1651,11 +1705,6 @@ fn is_black(image: &Frame) -> bool {
     let lit =
         pixels.iter().filter(|pixel| pixel[3] >= 128 && pixel[..3].iter().any(|&value| value > BLACK_LEVEL)).count();
     (lit as f64) < BLACK_SHARE * pixels.len() as f64
-}
-
-fn mean_change(previous: &[u8], current: &[u8]) -> f64 {
-    let total: u64 = previous.iter().zip(current).map(|(before, after)| u64::from(before.abs_diff(*after))).sum();
-    total as f64 / (255.0 * current.len() as f64)
 }
 
 struct Captured {
@@ -2414,7 +2463,7 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
 
     #[test]
     fn a_change_held_to_a_few_cells_is_a_pop_with_a_crop_and_a_full_frame_change_is_a_cut() {
-        let geometry = Geometry { width: 800, height: 800 };
+        let geometry = Geometry { width: 800, height: 800, columns: GRID, rows: GRID };
         let quiet = [0.0; CELLS];
         let mut pop = [0.0; CELLS];
         pop[GRID + 1] = 0.5;
@@ -2422,34 +2471,25 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
         let cut = [0.5; CELLS];
         let hashes: Vec<[u8; 32]> = (0..5u8).map(|index| [index; 32]).collect();
         let frames = [0, 1, 2, 3, 4];
-        let changes = [0.0, 0.0, 0.01, 0.0, 0.0];
         let mut findings = Vec::new();
-        pops(&changes, &[quiet, quiet, pop, quiet, quiet], &hashes, &frames, 30.0, geometry, &mut findings);
+        pops(&[quiet, quiet, pop, quiet, quiet], &hashes, &frames, 1, 30.0, geometry, &mut findings);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].code, W_POP);
         assert_eq!(findings[0].region, Some(Crop::new(100, 100, 200, 100)));
         assert!(findings[0].message.contains("--crop 100,100,200,100"), "{}", findings[0].message);
         findings.clear();
-        pops(&changes, &[quiet, quiet, cut, quiet, quiet], &hashes, &frames, 30.0, geometry, &mut findings);
+        pops(&[quiet, quiet, cut, quiet, quiet], &hashes, &frames, 1, 30.0, geometry, &mut findings);
         assert!(findings.is_empty(), "a hard cut is intended: {findings:?}");
     }
 
     #[test]
     fn a_frame_between_two_matching_frames_is_a_glitch() {
-        let geometry = Geometry { width: 800, height: 800 };
+        let geometry = Geometry { width: 800, height: 800, columns: GRID, rows: GRID };
         let quiet = [0.0; CELLS];
         let cut = [0.5; CELLS];
         let hashes = [[1; 32], [1; 32], [2; 32], [1; 32], [1; 32]];
         let mut findings = Vec::new();
-        pops(
-            &[0.0, 0.0, 0.5, 0.5, 0.0],
-            &[quiet, quiet, cut, cut, quiet],
-            &hashes,
-            &[0, 2, 4, 6, 8],
-            15.0,
-            geometry,
-            &mut findings,
-        );
+        pops(&[quiet, quiet, cut, cut, quiet], &hashes, &[0, 2, 4, 6, 8], 2, 15.0, geometry, &mut findings);
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].frames, Some(FrameRange { start: 4, end: 4 }));
         assert!(findings[0].message.contains("glitch"));
@@ -2481,7 +2521,7 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
 
     #[test]
     fn a_held_overlap_is_noted_once_across_sampled_frames() {
-        let mut ledger = Ledger::new(2);
+        let mut ledger = Ledger::new(2, 4);
         let pair = [shown("A b", 1.0, 0.0, 0.0, 10.0, 10.0), shown("C d", 1.0, 5.0, 0.0, 15.0, 10.0)];
         for frame in [0, 2, 4] {
             overlap_findings(&pair, &mut ledger, frame);
@@ -2720,6 +2760,208 @@ mount(() => <Composition id="overlap" width={200} height={100} fps={10} duration
         let summary = strip(&job).expect("strip");
         assert_eq!(summary.frames, vec![0, 1, 7]);
         assert_eq!((summary.width, summary.height), sheet_dimensions(3, 3, 60, 30));
+    }
+
+    #[test]
+    fn a_still_has_no_reading_time() {
+        let mut still = Reading::default();
+        still.see(0, &[shown("A poster headline", 1.0, 0.0, 0.0, 10.0, 10.0)]);
+        assert!(still.findings(1, 30.0, FrameRange { start: 0, end: 0 }, 1).is_empty());
+    }
+
+    #[test]
+    fn a_frame_under_eight_pixels_wide_uses_one_cell_per_pixel_so_a_full_change_is_a_cut() {
+        let size = FrameSize::new(4, 3);
+        assert_eq!(grid_of(size), (4, 3));
+        let before = Frame::filled(size, [0, 0, 0, 255]);
+        let after = Frame::filled(size, [255, 255, 255, 255]);
+        let cut = block_changes(&before, &after);
+        let quiet = [0.0; CELLS];
+        let geometry = Geometry { width: 4, height: 3, columns: 4, rows: 3 };
+        let hashes: Vec<[u8; 32]> = (0..5u8).map(|index| [index; 32]).collect();
+        let mut findings = Vec::new();
+        pops(&[quiet, quiet, cut, quiet, quiet], &hashes, &[0, 1, 2, 3, 4], 1, 30.0, geometry, &mut findings);
+        assert!(findings.is_empty(), "a change of every pixel is a cut: {findings:?}");
+    }
+
+    #[test]
+    fn a_crop_around_cells_is_never_empty() {
+        let geometry = Geometry { width: 4, height: 4, columns: GRID, rows: GRID };
+        let crop = geometry.cells(&[0]).expect("a crop");
+        assert!(crop.width >= 1 && crop.height >= 1, "{crop:?}");
+        let corner = geometry.cells(&[CELLS - 1]).expect("a crop");
+        assert!(corner.x + corner.width <= 4 && corner.y + corner.height <= 4, "{corner:?}");
+    }
+
+    #[test]
+    fn a_pop_between_samples_is_not_called_one_frame() {
+        let geometry = Geometry { width: 800, height: 800, columns: GRID, rows: GRID };
+        let quiet = [0.0; CELLS];
+        let mut pop = [0.0; CELLS];
+        pop[GRID + 1] = 0.5;
+        let hashes: Vec<[u8; 32]> = (0..5u8).map(|index| [index; 32]).collect();
+        let mut findings = Vec::new();
+        pops(&[quiet, quiet, pop, quiet, quiet], &hashes, &[0, 5, 10, 15, 20], 5, 6.0, geometry, &mut findings);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].message.contains("between frames 5 and 10"), "{}", findings[0].message);
+        assert!(!findings[0].message.contains("in one frame"), "{}", findings[0].message);
+    }
+
+    fn sine_wav(path: &Path) {
+        let rate = 8000u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + 2 * rate).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        for value in [16u32.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec()] {
+            wav.extend_from_slice(&value);
+        }
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(2 * rate).to_le_bytes());
+        for index in 0..rate {
+            let phase = 2.0 * std::f64::consts::PI * 440.0 * f64::from(index) / f64::from(rate);
+            wav.extend_from_slice(&((phase.sin() * 8000.0) as i16).to_le_bytes());
+        }
+        std::fs::write(path, wav).expect("wav");
+    }
+
+    #[test]
+    fn a_clip_at_zero_volume_is_silent_audio() {
+        let has_ffmpeg = std::process::Command::new(nsh_media::ffprobe_binary())
+            .arg("-version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !has_ffmpeg {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        sine_wav(&dir.path().join("tone.wav"));
+        let assets = AssetResolver::new(dir.path(), &[]).expect("assets");
+        let clip = AudioClip {
+            src: "tone.wav".to_owned(),
+            start_s: 0.0,
+            end_s: None,
+            trim_start_s: 0.0,
+            trim_end_s: None,
+            volume: 0.0,
+            envelope: Vec::new(),
+            looped: false,
+            from_video: false,
+            pan: 0.0,
+            playback_rate: 1.0,
+            pitch_semitones: 0.0,
+            lowpass_hz: None,
+            highpass_hz: None,
+        };
+        let mut findings = Vec::new();
+        audio_findings(std::slice::from_ref(&clip), &assets, 1.0, 0.1, &mut findings);
+        assert_eq!(findings.iter().map(|finding| finding.code).collect::<Vec<_>>(), vec![W_AUDIO_SILENT]);
+        let audible = AudioClip { volume: 1.0, ..clip };
+        findings.clear();
+        audio_findings(&[audible], &assets, 1.0, 0.1, &mut findings);
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    fn write_scene(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let entry = dir.join(name);
+        std::fs::write(
+            &entry,
+            format!(
+                r##"import {{ mount, Text }} from "nsh";
+import {{ AbsoluteFill, Composition }} from "nsh-motion";
+
+function Scene() {{
+  return (
+    <AbsoluteFill style={{{{ backgroundColor: "#000000" }}}}>
+      {body}
+    </AbsoluteFill>
+  );
+}}
+
+mount(() => <Composition id="scene" width={{200}} height={{100}} fps={{10}} durationInFrames={{8}} component={{Scene}} />);
+"##
+            ),
+        )
+        .expect("entry");
+        entry
+    }
+
+    #[test]
+    fn faded_text_is_neither_checked_nor_boxed() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = write_scene(
+            dir.path(),
+            "faded.tsx",
+            r##"<Text style={{ position: "absolute", left: 20, top: 20, fontSize: 24, color: "#ffffff" }}>Launch day</Text>
+      <Text style={{ position: "absolute", left: 28, top: 26, fontSize: 24, color: "#ffffff", opacity: 0.02 }}>Coming soon</Text>"##,
+        );
+        let report = check(&Source::new(&entry)).expect("check");
+        let codes: Vec<&str> = report.findings.iter().map(|finding| finding.code).collect();
+        assert!(!codes.contains(&E_OVERLAP) && !codes.contains(&W_OVERLAP), "{:?}", report.findings);
+        let list = Session::open(&Source::new(&entry)).expect("session").display_list(0).expect("list");
+        let labels: Vec<String> = element_boxes(&list).into_iter().map(|(_, label, _)| label).collect();
+        assert_eq!(labels, vec!["Launch day".to_owned()]);
+    }
+
+    #[test]
+    fn text_entirely_off_the_frame_is_not_visible() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = write_scene(
+            dir.path(),
+            "offscreen.tsx",
+            r##"<Text style={{ position: "absolute", left: 20, top: 30, fontSize: 24, color: "#ffffff" }}>On screen</Text>
+      <Text style={{ position: "absolute", left: -1000, top: 30, fontSize: 24, color: "#ffffff" }}>Waiting in the wings</Text>"##,
+        );
+        let options = CheckOptions { safe_area: true, caption_zone: Some(0.2), ..CheckOptions::default() };
+        let report = check_with(&Source::new(&entry), &options).expect("check");
+        let offscreen: Vec<&Finding> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.node.as_deref().is_some_and(|node| node.contains("Waiting")))
+            .filter(|finding| finding.code != W_CLIPPED && finding.code != E_CLIPPED)
+            .collect();
+        assert!(offscreen.is_empty(), "{offscreen:?}");
+    }
+
+    #[test]
+    fn a_sparse_check_keeps_the_last_frame_and_needs_two_samples_to_hold_an_overlap() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let clipped = write_scene(
+            dir.path(),
+            "clipped.tsx",
+            r##"<Text style={{ position: "absolute", left: -20, top: 30, fontSize: 24, color: "#ffffff" }}>Cut off</Text>"##,
+        );
+        let every = CheckOptions { every: Some(Every::Frames(3)), ..CheckOptions::default() };
+        let report = check_with(&Source::new(&clipped), &every).expect("check");
+        assert_eq!(report.checked, FrameRange { start: 0, end: 7 });
+        let edge: Vec<&Finding> =
+            report.findings.iter().filter(|finding| finding.node.as_deref() == Some("Cut off")).collect();
+        assert_eq!(edge.len(), 1, "{edge:?}");
+        assert_eq!(edge[0].code, E_CLIPPED);
+        assert_eq!(edge[0].frames, Some(FrameRange { start: 0, end: 7 }));
+        let overlap = write_overlap_scene(dir.path());
+        let one = CheckOptions {
+            frames: Some("3..3".parse().expect("range")),
+            every: Some(Every::Frames(5)),
+            ..CheckOptions::default()
+        };
+        let report = check_with(&Source::new(&overlap), &one).expect("check");
+        let codes: Vec<&str> = report.findings.iter().map(|finding| finding.code).collect();
+        assert!(codes.contains(&W_OVERLAP) && !codes.contains(&E_OVERLAP), "{codes:?}");
+    }
+
+    #[test]
+    fn a_strip_crop_outside_the_composition_is_an_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = write_overlap_scene(dir.path());
+        let mut job = StripJob::new(&entry, dir.path().join("strip.png"));
+        job.crop = Some(Crop::new(150, 0, 100, 50));
+        let error = strip(&job).expect_err("the crop leaves the frame");
+        assert!(error.to_string().contains("150,0,100,50"), "{error}");
     }
 
     #[test]
