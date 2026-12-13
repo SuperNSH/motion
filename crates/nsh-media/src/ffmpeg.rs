@@ -1469,7 +1469,7 @@ fn audio_graph(audio: &[AudioInput], shapes: &[StreamShape], first_input: usize,
                 gain_expression(&input.envelope, input.volume)
             ));
         }
-        chain.push_str(&format!(",adelay={}:all=1[a{index}]", (input.start_s * 1000.0).round() as u64));
+        chain.push_str(&format!(",adelay={}S:all=1[a{index}]", (input.start_s * MIX_RATE_HZ).round() as u64));
         chains.push(chain);
     }
     let inputs: String = (0..audio.len()).map(|index| format!("[a{index}]")).collect();
@@ -1483,6 +1483,8 @@ fn audio_graph(audio: &[AudioInput], shapes: &[StreamShape], first_input: usize,
     }
     chains.join(";")
 }
+
+const MIX_RATE_HZ: f64 = 48_000.0;
 
 fn audio_files(audio: &[AudioInput]) -> (Vec<&Path>, Vec<usize>) {
     let mut files: Vec<&Path> = Vec::new();
@@ -2128,7 +2130,7 @@ mod tests {
         assert!(has_pair(&args, "-i", "/tmp/b.wav"));
         let graph = value_of(&args, "-filter_complex");
         assert!(graph.contains("[1:a]atrim=start=0.250000:end=1.500000"));
-        assert!(graph.contains(",volume=0.800000,adelay=500:all=1[a0]"));
+        assert!(graph.contains(",volume=0.800000,adelay=24000S:all=1[a0]"));
         assert!(graph.contains("[2:a]atrim=start=0.000000"));
         assert!(graph.contains("amix=inputs=2:normalize=0:dropout_transition=0[aout]"));
     }
@@ -2152,6 +2154,14 @@ mod tests {
         }
         let [left, right] = pan_gains(-1.0, true);
         assert!((left - SQRT_2).abs() < 1e-9 && right.abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_clip_is_delayed_to_its_exact_48_khz_sample() {
+        let mut clip = AudioInput::new("/tmp/a.wav");
+        clip.start_s = 0.0123;
+        let graph = audio_graph(&[clip], &[], 1, None);
+        assert!(graph.contains(",adelay=590S:all=1[a0]"), "{graph}");
     }
 
     fn stereo_wav(path: &Path) {
@@ -2369,7 +2379,7 @@ mod tests {
             graph,
             "[1:a]atrim=start=0.000000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,\
              asetnsamples=n=256:p=0,volume='(gte(t,0.000000)*lt(t,1.000000)*(0.000000+(1.000000)*(t-0.000000)/(1.000000))\
-             +gte(t,1.000000)*1.000000)':eval=frame,adelay=0:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
+             +gte(t,1.000000)*1.000000)':eval=frame,adelay=0S:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
         );
     }
 
@@ -2387,7 +2397,7 @@ mod tests {
             value_of(&args, "-filter_complex"),
             "[1:a]atrim=start=0.250000:end=0.500000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
              aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=end=2.000000,aformat=sample_rates=48000:channel_layouts=stereo,\
-             volume=1.000000,adelay=0:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
+             volume=1.000000,adelay=0S:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
         );
     }
 
@@ -2402,7 +2412,7 @@ mod tests {
             graph,
             "[1:a]atrim=start=0.250000,asetpts=PTS-STARTPTS,aformat=sample_rates=48000,\
              aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=start=0.100000,asetpts=PTS-STARTPTS,\
-             aformat=sample_rates=48000:channel_layouts=stereo,volume=1.000000,adelay=0:all=1[a0];\
+             aformat=sample_rates=48000:channel_layouts=stereo,volume=1.000000,adelay=0S:all=1[a0];\
              [a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
         );
     }
@@ -2421,7 +2431,7 @@ mod tests {
              aloop=loop=-1:size=2147483647,asetpts=N/SR/TB,atrim=start=0.500000:end=1.500000,asetpts=PTS-STARTPTS,\
              aformat=sample_rates=48000:channel_layouts=stereo,asetnsamples=n=256:p=0,\
              volume='(gte(t,0.000000)*lt(t,1.000000)*(1.000000+(-1.000000)*(t-0.000000)/(1.000000))\
-             +gte(t,1.000000)*0.000000)':eval=frame,adelay=0:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
+             +gte(t,1.000000)*0.000000)':eval=frame,adelay=0S:all=1[a0];[a0]amix=inputs=1:normalize=0:dropout_transition=0[aout]"
         );
     }
 
