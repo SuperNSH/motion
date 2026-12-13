@@ -661,9 +661,15 @@ fn watch_loop(shared: &Shared) {
         }
         let now = snapshot(&shared.entry);
         if now != last {
-            changed.extend(crate::cli::changed_paths(&last, &now));
+            let fresh: Vec<PathBuf> = crate::cli::changed_paths(&last, &now)
+                .into_iter()
+                .filter(|path| !is_render_output(shared, path))
+                .collect();
             last = now;
-            changed_at = Some(Instant::now());
+            if !fresh.is_empty() {
+                changed.extend(fresh);
+                changed_at = Some(Instant::now());
+            }
         } else if changed_at.is_some_and(|at| at.elapsed() >= DEBOUNCE) {
             changed_at = None;
             let paths = std::mem::take(&mut changed);
@@ -676,6 +682,16 @@ fn watch_loop(shared: &Shared) {
             }
         }
     }
+}
+
+fn is_render_output(shared: &Shared, path: &Path) -> bool {
+    let Some(output) = lock(&shared.render).path.clone() else { return false };
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let stem = output.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+    let named = Some(name) == output.file_name().and_then(|name| name.to_str())
+        || (!stem.is_empty() && name.starts_with(&format!("{stem}.partial-")));
+    let directory = |path: &Path| path.parent().and_then(|parent| parent.canonicalize().ok());
+    named && directory(path).is_some() && directory(path) == directory(&output)
 }
 
 fn accept_loop(listener: TcpListener, shared: &Arc<Shared>) {

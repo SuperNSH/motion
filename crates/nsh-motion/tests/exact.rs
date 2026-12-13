@@ -431,7 +431,7 @@ fn a_render_from_the_studio_reports_progress_and_serves_its_file() {
         return;
     }
     let dir = scratch("render-studio");
-    let (server, _) = start(&entry_in(dir.path()));
+    let (server, version) = start(&entry_in(dir.path()));
     let port = server.port();
     let body = json!({
         "composition": COMPOSITION,
@@ -463,6 +463,8 @@ fn a_render_from_the_studio_reports_progress_and_serves_its_file() {
     assert!(file.header("content-disposition").is_some_and(|value| value.contains("clip.mp4")));
     assert_eq!(&file.body[4..8], b"ftyp");
     assert_eq!(file.body, std::fs::read(&written).expect("the rendered file"));
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(get(port, "/api/state").json()["version"], version, "writing the render does not rebuild the preview");
     server.shutdown();
 }
 
