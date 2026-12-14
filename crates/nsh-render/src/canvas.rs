@@ -158,6 +158,184 @@ pub(crate) fn draw_svg_content(
     }
 }
 
+type SvgImageResolver = Box<dyn Fn(&str) -> Option<Vec<u8>>>;
+
+struct SvgResourceProvider {
+    font_mgr: FontMgr,
+    resolve_image: SvgImageResolver,
+}
+
+impl skia_safe::resources::ResourceProvider for SvgResourceProvider {
+    fn load(&self, resource_path: &str, resource_name: &str) -> Option<skia_safe::Data> {
+        let href = if resource_path.is_empty() {
+            resource_name.to_owned()
+        } else if resource_path.ends_with('/') {
+            format!("{resource_path}{resource_name}")
+        } else {
+            format!("{resource_path}/{resource_name}")
+        };
+        if let Some(bytes) = (self.resolve_image)(&href) {
+            return Some(skia_safe::Data::new_copy(&bytes));
+        }
+        match skia_safe::resources::helpers::identify_resource_kind(resource_path, resource_name) {
+            skia_safe::resources::helpers::ResourceKind::Base64(data) if !data.is_empty() => Some(data),
+            _ => None,
+        }
+    }
+
+    fn load_typeface(&self, name: &str, url: &str) -> Option<skia_safe::Typeface> {
+        skia_safe::resources::helpers::load_typeface(self, &self.font_mgr, name, url)
+    }
+
+    fn font_mgr(&self) -> FontMgr {
+        self.font_mgr.clone()
+    }
+}
+
+fn normalize_svg_image_hrefs(svg: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let Ok(text) = std::str::from_utf8(svg) else {
+        return std::borrow::Cow::Borrowed(svg);
+    };
+    if !text.contains("<image") && !text.contains("<IMAGE") {
+        return std::borrow::Cow::Borrowed(svg);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && i + 6 < bytes.len()
+            && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"image")
+            && matches!(bytes[i + 6], b' ' | b'\t' | b'\n' | b'\r' | b'/')
+        {
+            let tag_start = i;
+            let mut j = i + 6;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            let tag = &text[tag_start..j];
+            let rewritten = rewrite_image_tag_href(tag);
+            if rewritten != tag {
+                changed = true;
+            }
+            out.push_str(&rewritten);
+            i = j;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(svg);
+    }
+    if !out.contains("xmlns:xlink")
+        && let Some(pos) = out.find("<svg")
+    {
+        out.insert_str(pos + 4, r#" xmlns:xlink="http://www.w3.org/1999/xlink""#);
+    }
+    std::borrow::Cow::Owned(out.into_bytes())
+}
+
+fn rewrite_image_tag_href(tag: &str) -> String {
+    let bytes = tag.as_bytes();
+    let mut out = String::with_capacity(tag.len() + 6);
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            let ch = tag[i..].chars().next().unwrap();
+            out.push(ch);
+            if b == q {
+                quote = None;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if i > 0 && matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r') && bytes[i..].starts_with(b"href") {
+            let mut k = i + 4;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\n' | b'\r') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'=' {
+                out.push_str("xlink:href");
+                i += 4;
+                continue;
+            }
+        }
+        let ch = tag[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+pub fn rasterize_svg(
+    svg: &[u8],
+    width: u32,
+    height: u32,
+    fonts: &crate::fonts::FontRegistry,
+    resolve_image: impl Fn(&str) -> Option<Vec<u8>> + 'static,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("SVG texture needs a width and height above 0".to_owned());
+    }
+    // why: Skia's SkSVGDOM parses xlink:href on <image> and ignores SVG 2 bare href.
+    let normalized = normalize_svg_image_hrefs(svg);
+    let provider = SvgResourceProvider {
+        font_mgr: fonts.svg_font_mgr_for(normalized.as_ref()),
+        resolve_image: Box::new(resolve_image),
+    };
+    let mut dom = svg::Dom::from_bytes(normalized.as_ref(), provider)
+        .map_err(|_| "SVG texture is not a valid SVG document".to_owned())?;
+    let intrinsic = dom.root().intrinsic_size();
+    let info = skia_safe::ImageInfo::new(
+        (width as i32, height as i32),
+        skia_safe::ColorType::RGBA8888,
+        skia_safe::AlphaType::Premul,
+        None,
+    );
+    let mut surface = skia_safe::surfaces::raster(&info, None, None)
+        .ok_or_else(|| "could not allocate surface for SVG texture".to_owned())?;
+    let canvas = surface.canvas();
+    canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+    if intrinsic.width.is_finite() && intrinsic.height.is_finite() && intrinsic.width > 0.0 && intrinsic.height > 0.0 {
+        canvas.scale((width as f32 / intrinsic.width, height as f32 / intrinsic.height));
+    } else {
+        dom.set_container_size((width as f32, height as f32));
+    }
+    dom.render(canvas);
+    let unpremul = skia_safe::ImageInfo::new(
+        (width as i32, height as i32),
+        skia_safe::ColorType::RGBA8888,
+        skia_safe::AlphaType::Unpremul,
+        None,
+    );
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    surface.read_pixels(&unpremul, &mut rgba, width as usize * 4, (0, 0));
+    Ok(rgba)
+}
+
 /// Paints a canvas item: its drawing, clipped to its box, at its pixel ratio.
 pub(crate) fn draw_canvas(painter: &mut Painter, canvas: &Canvas, item: &CanvasItem) {
     let root = canvas.local_to_device_as_3x3();
@@ -1398,5 +1576,40 @@ fn path_op(sub: &mut Sub, t: &Matrix, op: &PathOp, n: impl Fn(Num) -> f32) {
                 sub.last = Some(sub.start);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fonts::FontRegistry;
+
+    #[test]
+    fn rasterize_svg_resolves_embedded_images_and_custom_fonts() {
+        let info =
+            skia_safe::ImageInfo::new((4, 4), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Unpremul, None);
+        let mut raw = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            raw.extend_from_slice(&[20, 230, 40, 255]);
+        }
+        let img = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&raw), 16).unwrap();
+        let png = skia_safe::png_encoder::encode_image(None, &img, &Default::default()).unwrap().as_bytes().to_vec();
+
+        let fonts = FontRegistry::new(false);
+        fonts
+            .register(include_bytes!("../../nsh-motion/tests/fixtures/fonts/Custom.ttf"))
+            .expect("registers custom font");
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" fill="#000000"/><image href="embed:box" x="4" y="4" width="24" height="24"/><image href="box.png" x="36" y="4" width="24" height="24"/><text x="8" y="56" font-family="Custom" font-size="22" fill="#ffffff">HI</text></svg>"##;
+        let png_clone = png.clone();
+        let rgba = rasterize_svg(svg, 64, 64, &fonts, move |href| {
+            (href == "embed:box" || href == "box.png").then(|| png_clone.clone())
+        })
+        .expect("rasterizes");
+        let left = &rgba[(16 * 64 + 16) * 4..(16 * 64 + 16) * 4 + 4];
+        let right = &rgba[(16 * 64 + 48) * 4..(16 * 64 + 48) * 4 + 4];
+        let white_hits = rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200).count();
+        assert!(left[1] > 180, "embed:box painted green: {left:?}");
+        assert!(right[1] > 180, "box.png painted green: {right:?}");
+        assert!(white_hits > 10, "custom font text painted white: {white_hits}");
     }
 }

@@ -16,6 +16,7 @@ mod layer_cache;
 mod painter;
 mod text;
 
+pub use canvas::rasterize_svg;
 pub use error::{RenderError, code};
 pub use fonts::{DEFAULT_FONT_FAMILY, FontRegistry, SERIF_FONT_FAMILY, TextOutline};
 pub use gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame};

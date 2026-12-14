@@ -74,6 +74,32 @@ impl FontRegistry {
         Ok(())
     }
 
+    pub fn svg_font_mgr_for(&self, svg_bytes: &[u8]) -> FontMgr {
+        let registered: Vec<(Arc<str>, Typeface)> =
+            self.lock().iter().map(|font| (font.family.clone(), font.typeface.clone())).collect();
+        let bundled = bundled_faces();
+        let mut prov = svg_provider_for(&registered, &bundled);
+        if self.system_fonts
+            && let Ok(text) = std::str::from_utf8(svg_bytes)
+        {
+            let installed = FontMgr::new();
+            for family in svg_font_families(text) {
+                if registered.iter().any(|(name, _)| name.eq_ignore_ascii_case(&family))
+                    || bundled.iter().any(|(name, _)| name.eq_ignore_ascii_case(&family))
+                {
+                    continue;
+                }
+                let mut set = installed.match_family(&family);
+                for index in 0..set.count() {
+                    if let Some(face) = set.new_typeface(index) {
+                        prov.register_typeface(face, Some(family.as_str()));
+                    }
+                }
+            }
+        }
+        FontMgr::from(prov)
+    }
+
     pub(crate) fn range(&self, from: usize, to: usize) -> Vec<RegisteredFont> {
         self.lock()[from..to].to_vec()
     }
@@ -274,20 +300,7 @@ impl FontSet {
     }
 
     fn svg_provider(&self) -> TypefaceFontProvider {
-        let mut prov = provider(&self.faces, &self.bundled);
-        for (alias, target) in [
-            ("", DEFAULT_FONT_FAMILY),
-            ("sans-serif", DEFAULT_FONT_FAMILY),
-            ("monospace", MONOSPACE_FONT_FAMILY),
-            ("serif", SERIF_FONT_FAMILY),
-        ] {
-            for (family, typeface) in &self.bundled {
-                if family.eq_ignore_ascii_case(target) {
-                    prov.register_typeface(typeface.clone(), Some(alias));
-                }
-            }
-        }
-        prov
+        svg_provider_for(&self.faces, &self.bundled)
     }
 
     pub(crate) fn fallback_collection(&self) -> &FontCollection {
@@ -505,6 +518,23 @@ fn bundled_upright_face(family: &str, weight: u16) -> Option<Typeface> {
             .find(|(face_weight, _)| *face_weight <= i32::from(weight))
             .map_or(lightest, |(_, face)| face),
     )
+}
+
+fn svg_provider_for(faces: &[(Arc<str>, Typeface)], bundled: &[(Arc<str>, Typeface)]) -> TypefaceFontProvider {
+    let mut prov = provider(faces, bundled);
+    for (alias, target) in [
+        ("", DEFAULT_FONT_FAMILY),
+        ("sans-serif", DEFAULT_FONT_FAMILY),
+        ("monospace", MONOSPACE_FONT_FAMILY),
+        ("serif", SERIF_FONT_FAMILY),
+    ] {
+        for (family, typeface) in bundled {
+            if family.eq_ignore_ascii_case(target) {
+                prov.register_typeface(typeface.clone(), Some(alias));
+            }
+        }
+    }
+    prov
 }
 
 fn provider(faces: &[(Arc<str>, Typeface)], bundled: &[(Arc<str>, Typeface)]) -> TypefaceFontProvider {

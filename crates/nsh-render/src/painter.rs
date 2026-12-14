@@ -198,6 +198,10 @@ impl Painter {
         self.lane.is_some()
     }
 
+    pub fn gpu_context(&self) -> Option<&'static SharedGpuContext> {
+        self.lane.as_ref().map(|lane| lane.shared())
+    }
+
     pub fn set_texture_source(&mut self, source: Arc<dyn TextureSource>) {
         self.texture_source = Some(source);
     }
