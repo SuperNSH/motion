@@ -16,8 +16,16 @@ function fail(message: string): never {
 
 const ACHROMATIC_CHROMA = 0.0001;
 const STOP_CACHE_LIMIT = 512;
-const parsedStops = new Map<string, Rgba[]>();
+type ParsedStops = { colors: Rgba[]; alphas: number[]; allOpaque: boolean };
+const parsedStops = new Map<string, ParsedStops>();
 const spacedStops = new Map<string, Triple[]>();
+
+function colorsKey(colors: string[]): string {
+  const len = colors.length;
+  if (len === 2) return `${colors[0]}\0${colors[1]}`;
+  if (len === 3) return `${colors[0]}\0${colors[1]}\0${colors[2]}`;
+  return colors.join("\0");
+}
 
 function remembered<T>(cache: Map<string, T>, key: string, make: () => T): T {
   const hit = cache.get(key);
@@ -29,23 +37,32 @@ function remembered<T>(cache: Map<string, T>, key: string, make: () => T): T {
 }
 
 function clamp01(value: number): number {
-  return Math.min(1, Math.max(0, value));
+  return value <= 0 ? 0 : value >= 1 ? 1 : value;
 }
 
 function interpolatePremultiplied(
   input: number,
   inputRange: number[],
-  colors: Rgba[],
+  parsed: ParsedStops,
   options: InterpolateOptions,
 ): string {
-  const along = (pick: (color: Rgba) => number) => interpolate(input, inputRange, colors.map(pick), options);
-  const alpha = clamp01(along((color) => color[3]));
-  const channel = (index: 0 | 1 | 2) => {
-    if (alpha === 0) return 0;
-    const premultiplied = along((color) => color[index] * color[3]);
-    return Math.min(255, Math.max(0, premultiplied / alpha));
-  };
-  const [r, g, b] = [channel(0), channel(1), channel(2)].map(Math.round);
+  const colors = parsed.colors;
+  const alpha = parsed.allOpaque ? 1 : clamp01(interpolate(input, inputRange, parsed.alphas, options));
+  if (alpha === 0) return "rgba(0, 0, 0, 0)";
+  const len = colors.length;
+  const rs = new Array<number>(len);
+  const gs = new Array<number>(len);
+  const bs = new Array<number>(len);
+  for (let i = 0; i < len; i++) {
+    const c = colors[i];
+    const a = c[3];
+    rs[i] = c[0] * a;
+    gs[i] = c[1] * a;
+    bs[i] = c[2] * a;
+  }
+  const r = Math.round(Math.min(255, Math.max(0, interpolate(input, inputRange, rs, options) / alpha)));
+  const g = Math.round(Math.min(255, Math.max(0, interpolate(input, inputRange, gs, options) / alpha)));
+  const b = Math.round(Math.min(255, Math.max(0, interpolate(input, inputRange, bs, options) / alpha)));
   return `rgba(${r}, ${g}, ${b}, ${Math.round(alpha * 10000) / 10000})`;
 }
 
@@ -167,21 +184,91 @@ function hueSweep(from: Triple, to: Triple, index: number): [number, number] {
 function interpolateInSpace(
   input: number,
   inputRange: number[],
-  colors: Rgba[],
+  parsed: ParsedStops,
   points: Triple[],
   space: PerceptualSpace,
   options: InterpolateOptions,
 ): string {
-  const alpha = clamp01(interpolate(input, inputRange, colors.map((color) => color[3]), options));
-  const segment = segmentOf(input, inputRange);
-  const progress = interpolate(input, [inputRange[segment], inputRange[segment + 1]], [0, 1], options);
+  const rangeLen = inputRange.length;
+  if (!Number.isFinite(input)) fail("interpolate: input must be a finite number");
+  if (rangeLen < 2) fail("interpolate: inputRange needs at least two values");
+  if (rangeLen !== parsed.colors.length) fail("interpolate: inputRange and outputRange differ in length");
+  for (let i = 0; i < rangeLen; i++) {
+    if (!Number.isFinite(inputRange[i])) fail("interpolate: inputRange values must be finite");
+  }
+  for (let i = 1; i < rangeLen; i++) {
+    if (!(inputRange[i] > inputRange[i - 1])) fail("interpolate: inputRange must be strictly increasing");
+  }
+  const steps = options.posterize;
+  if (steps !== undefined && !(Number.isInteger(steps) && steps >= 1)) {
+    fail(`interpolate: posterize must be a whole number of steps from 1, not ${steps}`);
+  }
+  const easing = options.easing;
+  if (easing !== undefined && typeof easing !== "function" && easing.length !== rangeLen - 1) {
+    fail(`interpolate: easing needs one function per segment, ${rangeLen - 1}, not ${easing.length}`);
+  }
+
+  const alpha = parsed.allOpaque ? 1 : clamp01(interpolate(input, inputRange, parsed.alphas, options));
+  const first = inputRange[0];
+  const last = inputRange[rangeLen - 1];
+  const left = options.extrapolateLeft ?? "extend";
+  const right = options.extrapolateRight ?? "extend";
+  let at = input;
+  let segment = 0;
+  let progress: number;
+  if (at < first && left === "clamp") {
+    segment = 0;
+    progress = 0;
+  } else if (at > last && right === "clamp") {
+    segment = rangeLen - 2;
+    progress = 1;
+  } else {
+    if (at < first && left === "wrap") {
+      const span = last - first;
+      at = first + ((((at - first) % span) + span) % span);
+    } else if (at > last && right === "wrap") {
+      const span = last - first;
+      at = first + ((((at - first) % span) + span) % span);
+    }
+    if (at >= first && at <= last) {
+      segment = segmentOf(at, inputRange);
+    } else if (at > last) {
+      segment = rangeLen - 2;
+    }
+    const a = inputRange[segment];
+    const b = inputRange[segment + 1];
+    let p = (at - a) / (b - a);
+    if (easing !== undefined) {
+      const ease = typeof easing === "function" ? easing : easing[segment];
+      if (ease !== undefined) p = ease(p);
+    }
+    if (steps !== undefined) p = Math.floor(p * steps + 1e-9) / steps;
+    progress = p;
+  }
   const from = points[segment];
   const to = points[segment + 1];
-  const hueIndex = space === "hsl" ? 0 : space === "oklch" ? 2 : undefined;
-  const hue: [number, number] = hueIndex === undefined ? [0, 0] : hueSweep(from, to, hueIndex);
-  const value = (index: number) =>
-    index === hueIndex ? hue[0] + hue[1] * progress : from[index] + (to[index] - from[index]) * progress;
-  const [r, g, b] = fromSpace([value(0), value(1), value(2)], space).map((channel) => Math.round(channel * 255));
+  let v0: number;
+  let v1: number;
+  let v2: number;
+  if (space === "oklab") {
+    v0 = from[0] + (to[0] - from[0]) * progress;
+    v1 = from[1] + (to[1] - from[1]) * progress;
+    v2 = from[2] + (to[2] - from[2]) * progress;
+  } else if (space === "hsl") {
+    const hue = hueSweep(from, to, 0);
+    v0 = hue[0] + hue[1] * progress;
+    v1 = from[1] + (to[1] - from[1]) * progress;
+    v2 = from[2] + (to[2] - from[2]) * progress;
+  } else {
+    const hue = hueSweep(from, to, 2);
+    v0 = from[0] + (to[0] - from[0]) * progress;
+    v1 = from[1] + (to[1] - from[1]) * progress;
+    v2 = hue[0] + hue[1] * progress;
+  }
+  const rgb = fromSpace([v0, v1, v2], space);
+  const r = Math.round(rgb[0] * 255);
+  const g = Math.round(rgb[1] * 255);
+  const b = Math.round(rgb[2] * 255);
   return `rgba(${r}, ${g}, ${b}, ${Math.round(alpha * 10000) / 10000})`;
 }
 
@@ -198,10 +285,17 @@ export function interpolateColors(
   if (!COLOR_SPACES.includes(space)) {
     fail(`interpolateColors: unknown space "${space}"; supported: rgb, oklab, oklch, hsl`);
   }
-  const key = JSON.stringify(colors);
-  const parsed = remembered(parsedStops, key, () => colors.map((text) => parseColor(text, "interpolateColors")));
+  const key = colorsKey(colors);
+  const parsed = remembered(parsedStops, key, () => {
+    const list = colors.map((text) => parseColor(text, "interpolateColors"));
+    const alphas = list.map((color) => color[3]);
+    const allOpaque = alphas.every((a) => a === 1);
+    return { colors: list, alphas, allOpaque };
+  });
   if (space === "rgb") return interpolatePremultiplied(input, inputRange, parsed, options);
-  const points = remembered(spacedStops, space + key, () => fillTransparent(parsed).map((color) => toSpace(color, space)));
+  const points = remembered(spacedStops, space + "\0" + key, () =>
+    fillTransparent(parsed.colors).map((color) => toSpace(color, space)),
+  );
   return interpolateInSpace(input, inputRange, parsed, points, space, options);
 }
 

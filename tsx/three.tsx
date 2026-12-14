@@ -1,8 +1,8 @@
 import { cleanup, computed, context, effect, Image, signal, View, type JSX, type ViewStyle } from "nsh";
 
 import { parseColor, type Rgba } from "./color-parse";
-import { isLive, send } from "./host";
-import { kitCall, useKit } from "./kit";
+import { isAudioPass, isLive, send } from "./host";
+import { useKit } from "./kit";
 
 export type Vec3 = [number, number, number];
 type Value<T> = T | (() => T);
@@ -25,6 +25,8 @@ export type Material3D = {
   color?: string;
   metalness?: number;
   roughness?: number;
+  clearcoat?: number;
+  clearcoatRoughness?: number;
   emissive?: string;
   opacity?: number;
   wireframe?: boolean;
@@ -141,13 +143,12 @@ export type ScreenPoint = { x: number; y: number; depth: number };
 
 type Matrix = number[];
 type LocalFrame = { position?: Vec3Input; rotation?: Vec3Input; scale?: Scale3D };
-type SceneEntry = { kind: "object" | "light"; value: Record<string, unknown> };
-type Emit = (parent: Matrix) => SceneEntry[];
+type Emit = (parent: Matrix, lights: string[], objects: string[]) => void;
 type Collector = { add: (emit: Emit) => () => void; bump: () => void };
 type TextOutline = { outline: string; count: number };
-type SceneAnswer = (json: string) => string | undefined;
 
 const Scene3DContext = context<Collector | null>(null);
+let nextSceneSlot = 0;
 
 const IDENTITY: Matrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const GEOMETRIES: readonly Geometry[] = [
@@ -208,34 +209,92 @@ function scale3(component: string, value: number | Vec3 | undefined): Vec3 {
 }
 
 function multiply(a: Matrix, b: Matrix): Matrix {
-  const out = new Array<number>(16).fill(0);
-  for (let column = 0; column < 4; column++) {
-    for (let row = 0; row < 4; row++) {
-      let sum = 0;
-      for (let k = 0; k < 4; k++) sum += a[k * 4 + row] * b[column * 4 + k];
-      out[column * 4 + row] = sum;
-    }
-  }
-  return out;
+  if (a === IDENTITY) return b;
+  if (b === IDENTITY) return a;
+  const a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+  const a4 = a[4], a5 = a[5], a6 = a[6], a7 = a[7];
+  const a8 = a[8], a9 = a[9], a10 = a[10], a11 = a[11];
+  const a12 = a[12], a13 = a[13], a14 = a[14], a15 = a[15];
+  const b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
+  const b4 = b[4], b5 = b[5], b6 = b[6], b7 = b[7];
+  const b8 = b[8], b9 = b[9], b10 = b[10], b11 = b[11];
+  const b12 = b[12], b13 = b[13], b14 = b[14], b15 = b[15];
+  return [
+    a0 * b0 + a4 * b1 + a8 * b2 + a12 * b3,
+    a1 * b0 + a5 * b1 + a9 * b2 + a13 * b3,
+    a2 * b0 + a6 * b1 + a10 * b2 + a14 * b3,
+    a3 * b0 + a7 * b1 + a11 * b2 + a15 * b3,
+    a0 * b4 + a4 * b5 + a8 * b6 + a12 * b7,
+    a1 * b4 + a5 * b5 + a9 * b6 + a13 * b7,
+    a2 * b4 + a6 * b5 + a10 * b6 + a14 * b7,
+    a3 * b4 + a7 * b5 + a11 * b6 + a15 * b7,
+    a0 * b8 + a4 * b9 + a8 * b10 + a12 * b11,
+    a1 * b8 + a5 * b9 + a9 * b10 + a13 * b11,
+    a2 * b8 + a6 * b9 + a10 * b10 + a14 * b11,
+    a3 * b8 + a7 * b9 + a11 * b10 + a15 * b11,
+    a0 * b12 + a4 * b13 + a8 * b14 + a12 * b15,
+    a1 * b12 + a5 * b13 + a9 * b14 + a13 * b15,
+    a2 * b12 + a6 * b13 + a10 * b14 + a14 * b15,
+    a3 * b12 + a7 * b13 + a11 * b14 + a15 * b15,
+  ];
 }
 
 function transform(position: Vec3, rotation: Vec3, scale: Vec3): Matrix {
-  const [rx, ry, rz] = rotation.map((degrees) => (degrees * Math.PI) / 180);
-  const [cx, sx] = [Math.cos(rx), Math.sin(rx)];
-  const [cy, sy] = [Math.cos(ry), Math.sin(ry)];
-  const [cz, sz] = [Math.cos(rz), Math.sin(rz)];
-  const rotationX: Matrix = [1, 0, 0, 0, 0, cx, sx, 0, 0, -sx, cx, 0, 0, 0, 0, 1];
-  const rotationY: Matrix = [cy, 0, -sy, 0, 0, 1, 0, 0, sy, 0, cy, 0, 0, 0, 0, 1];
-  const rotationZ: Matrix = [cz, sz, 0, 0, -sz, cz, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
-  const rotated = multiply(multiply(rotationY, rotationX), rotationZ);
-  const scaled = [...rotated];
-  for (let column = 0; column < 3; column++) {
-    for (let row = 0; row < 3; row++) scaled[column * 4 + row] *= scale[column];
+  const rxDeg = rotation[0];
+  const ryDeg = rotation[1];
+  const rzDeg = rotation[2];
+  const sx0 = scale[0];
+  const sy0 = scale[1];
+  const sz0 = scale[2];
+  if (rxDeg === 0 && ryDeg === 0 && rzDeg === 0) {
+    if (sx0 === 1 && sy0 === 1 && sz0 === 1 && position[0] === 0 && position[1] === 0 && position[2] === 0) {
+      return IDENTITY;
+    }
+    return [sx0, 0, 0, 0, 0, sy0, 0, 0, 0, 0, sz0, 0, position[0], position[1], position[2], 1];
   }
-  scaled[12] = position[0];
-  scaled[13] = position[1];
-  scaled[14] = position[2];
-  return scaled;
+  const rx = (rxDeg * Math.PI) / 180;
+  const ry = (ryDeg * Math.PI) / 180;
+  const rz = (rzDeg * Math.PI) / 180;
+  const cx = Math.cos(rx);
+  const sx = Math.sin(rx);
+  const cy = Math.cos(ry);
+  const sy = Math.sin(ry);
+  const cz = Math.cos(rz);
+  const sz = Math.sin(rz);
+  return [
+    (cy * cz + sy * sx * sz) * sx0,
+    cx * sz * sx0,
+    (-sy * cz + cy * sx * sz) * sx0,
+    0,
+    (-cy * sz + sy * sx * cz) * sy0,
+    cx * cz * sy0,
+    (sy * sz + cy * sx * cz) * sy0,
+    0,
+    sy * cx * sz0,
+    -sx * sz0,
+    cy * cx * sz0,
+    0,
+    position[0],
+    position[1],
+    position[2],
+    1,
+  ];
+}
+
+function jsonNum(n: number): string {
+  return Number.isFinite(n) ? String(n) : "null";
+}
+
+function formatMatrix(m: Matrix): string {
+  return `[${jsonNum(m[0])},${jsonNum(m[1])},${jsonNum(m[2])},${jsonNum(m[3])},${jsonNum(m[4])},${jsonNum(m[5])},${jsonNum(m[6])},${jsonNum(m[7])},${jsonNum(m[8])},${jsonNum(m[9])},${jsonNum(m[10])},${jsonNum(m[11])},${jsonNum(m[12])},${jsonNum(m[13])},${jsonNum(m[14])},${jsonNum(m[15])}]`;
+}
+
+function formatVec3(v: Vec3): string {
+  return `[${jsonNum(v[0])},${jsonNum(v[1])},${jsonNum(v[2])}]`;
+}
+
+function hasDynamicLocal(props: LocalFrame): boolean {
+  return typeof props.position === "function" || typeof props.rotation === "function" || typeof props.scale === "function";
 }
 
 function localMatrix(component: string, frameProps: LocalFrame): Matrix {
@@ -270,6 +329,8 @@ function materialJson(component: string, material: Material3D | undefined): Reco
     color,
     metalness: optionalFinite(component, "material metalness", material.metalness),
     roughness: optionalFinite(component, "material roughness", material.roughness),
+    clearcoat: optionalFinite(component, "material clearcoat", material.clearcoat),
+    clearcoatRoughness: optionalFinite(component, "material clearcoatRoughness", material.clearcoatRoughness),
     emissive: emissive === null ? null : emissive.slice(0, 3),
     opacity: optionalFinite(component, "material opacity", material.opacity),
     wireframe: material.wireframe ?? false,
@@ -333,31 +394,22 @@ function requireParent(component: string, parent: Collector | null): Collector {
   return parent;
 }
 
-function sceneAnswer(): SceneAnswer {
-  const settled = signal<{ json: string; hash: string } | undefined>(undefined);
-  let asked = "";
-  return (json) => {
-    const known = settled();
-    if (known !== undefined && known.json === json) return known.hash;
-    if (asked !== json) {
-      asked = json;
-      kitCall<string>("three-scene", { scene: json }).then(
-        (hash) => {
-          if (asked === json) settled.set({ json, hash });
-        },
-        (reason: unknown) =>
-          send("nsh-motion:cancel-render", { message: reason instanceof Error ? reason.message : String(reason) }),
-      );
-    }
-    return undefined;
-  };
-}
-
 export function Scene3D(props: Scene3DProps): JSX.Element {
   const component = "Scene3D";
   const width = integer(component, "width", props.width);
   const height = integer(component, "height", props.height);
   if (width < 1 || height < 1) throw new Error(`${component}: width and height must be at least 1`);
+  const style: ViewStyle = { width, height };
+  if (isLive()) return <View style={style} />;
+  if (isAudioPass()) {
+    const noop: Collector = { add: () => () => {}, bump: () => {} };
+    return (
+      <Scene3DContext.Provider value={noop}>
+        {props.children}
+        <View style={style} />
+      </Scene3DContext.Provider>
+    );
+  }
   const revision = signal(0);
   let generation = 0;
   const bump = (): void => {
@@ -365,49 +417,47 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
     revision.set(generation);
   };
   const { collector: root, emitters } = collector(bump);
-  const answer = sceneAnswer();
+  let staticFields: string | null = null;
   const describe = (): string => {
     void revision();
-    const environment = props.environment ?? "studio";
-    if (!ENVIRONMENTS.includes(environment)) {
-      throw new Error(`${component}: environment must be one of ${ENVIRONMENTS.join(", ")}, got ${environment}`);
+    if (staticFields === null) {
+      const environment = props.environment ?? "studio";
+      if (!ENVIRONMENTS.includes(environment)) {
+        throw new Error(`${component}: environment must be one of ${ENVIRONMENTS.join(", ")}, got ${environment}`);
+      }
+      const antialias = props.antialias ?? 2;
+      if (antialias !== 1 && antialias !== 2 && antialias !== 4) {
+        throw new Error(`${component}: antialias must be 1, 2 or 4, got ${antialias}`);
+      }
+      const background = props.background === undefined ? null : colorJson(component, props.background);
+      staticFields = `"background":${JSON.stringify(background)},"environment":${JSON.stringify(environment)},"shadows":${Boolean(props.shadows ?? false)},"antialias":${antialias},"toneMapping":${JSON.stringify(props.toneMapping ?? "aces")},"exposure":${finite(component, "exposure", props.exposure ?? 1)},"fog":${JSON.stringify(fogJson(component, props.fog))},"bloom":${JSON.stringify(bloomJson(component, props.bloom))}`;
     }
-    const antialias = props.antialias ?? 2;
-    if (antialias !== 1 && antialias !== 2 && antialias !== 4) {
-      throw new Error(`${component}: antialias must be 1, 2 or 4, got ${antialias}`);
-    }
-    const background = props.background === undefined ? null : colorJson(component, props.background);
     const camera = read(props.camera);
-    const entries = emitters.flatMap((emit) => emit(IDENTITY));
-    const json = JSON.stringify({
-      camera: {
-        position: vec3(component, "camera position", camera.position),
-        target: vec3(component, "camera target", camera.target),
-        up: camera.up === undefined ? [0, 1, 0] : vec3(component, "camera up", camera.up),
-        fov: finite(component, "camera fov", camera.fov ?? 45),
-        near: finite(component, "camera near", camera.near ?? 0.1),
-        far: finite(component, "camera far", camera.far ?? 100),
-      },
-      background,
-      environment,
-      shadows: props.shadows ?? false,
-      antialias,
-      toneMapping: props.toneMapping ?? "aces",
-      exposure: finite(component, "exposure", props.exposure ?? 1),
-      fog: fogJson(component, props.fog),
-      bloom: bloomJson(component, props.bloom),
-      lights: entries.filter((entry) => entry.kind === "light").map((entry) => entry.value),
-      objects: entries.filter((entry) => entry.kind === "object").map((entry) => entry.value),
-    });
-    return json;
+    const camPos = vec3(component, "camera position", camera.position);
+    const camTarget = vec3(component, "camera target", camera.target);
+    const camUp = camera.up === undefined ? ([0, 1, 0] as Vec3) : vec3(component, "camera up", camera.up);
+    const camFov = finite(component, "camera fov", camera.fov ?? 45);
+    const camNear = finite(component, "camera near", camera.near ?? 0.1);
+    const camFar = finite(component, "camera far", camera.far ?? 100);
+    const lights: string[] = [];
+    const objects: string[] = [];
+    for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects);
+    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov},"near":${camNear},"far":${camFar}},${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   const description = computed(describe);
-  const style: ViewStyle = { width, height };
-  if (isLive()) return <View style={style} />;
   const source = signal("");
+  const slotId = `s${++nextSceneSlot}`;
+  let rev = 0;
+  let lastJson = "";
+  cleanup(() => send("nsh-motion:three-scene-drop", { id: slotId }));
   effect(() => {
-    const hash = answer(description());
-    if (hash !== undefined) source.set(`asset:/.nsh-motion-3d/${hash}/${width}x${height}`);
+    const json = description();
+    if (json !== lastJson) {
+      lastJson = json;
+      rev += 1;
+      send("nsh-motion:three-scene", { id: slotId, scene: json });
+      source.set(`asset:/.nsh-motion-3d/${slotId}_${rev}/${width}x${height}`);
+    }
   });
   return (
     <Scene3DContext.Provider value={root}>
@@ -420,31 +470,45 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
 export function Mesh(props: MeshProps): null {
   const component = "Mesh";
   const parent = requireParent(component, Scene3DContext());
-  const remove = parent.add((world) => {
-    const geometry = props.geometry;
-    const src = props.src;
-    if ((geometry !== undefined) === (src !== undefined)) {
-      throw new Error(`${component}: give exactly one of geometry or src`);
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicMaterial = typeof props.material === "function";
+  let initialized = false;
+  let staticPrefix = "";
+  let staticSuffix = "";
+  let staticMaterialJson = "";
+  let staticLocal: Matrix = IDENTITY;
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
+  const remove = parent.add((world, _lights, objects) => {
+    if (!initialized) {
+      const geometry = props.geometry;
+      const src = props.src;
+      if ((geometry !== undefined) === (src !== undefined)) {
+        throw new Error(`${component}: give exactly one of geometry or src`);
+      }
+      if (geometry !== undefined && !GEOMETRIES.includes(geometry)) {
+        throw new Error(`${component}: unknown geometry "${geometry}"; use one of ${GEOMETRIES.join(", ")}`);
+      }
+      const args = (props.args ?? []).map((value) => finite(component, "args", value));
+      const flags = shadowFlags(component, props);
+      staticPrefix = `{"kind":${src !== undefined ? '"model"' : '"mesh"'},"component":"Mesh","geometry":${JSON.stringify(geometry ?? null)},"args":${JSON.stringify(args)},"src":${JSON.stringify(src ?? null)},"matrix":`;
+      staticSuffix = `,"castShadow":${flags.castShadow},"receiveShadow":${flags.receiveShadow}}`;
+      if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      initialized = true;
     }
-    if (geometry !== undefined && !GEOMETRIES.includes(geometry)) {
-      throw new Error(`${component}: unknown geometry "${geometry}"; use one of ${GEOMETRIES.join(", ")}`);
+    if (!dynamicTransform && !dynamicMaterial) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedJson = `${staticPrefix}${formatMatrix(multiply(world, staticLocal))},"material":${staticMaterialJson}${staticSuffix}`;
+      }
+      objects.push(cachedJson);
+      return;
     }
-    const args = (props.args ?? []).map((value) => finite(component, "args", value));
-    return [
-      {
-        kind: "object",
-        value: {
-          kind: src !== undefined ? "model" : "mesh",
-          component,
-          geometry: geometry ?? null,
-          args,
-          src: src ?? null,
-          matrix: multiply(world, localMatrix(component, props)),
-          material: materialJson(component, read(props.material)),
-          ...shadowFlags(component, props),
-        },
-      },
-    ];
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    const matrix = multiply(world, local);
+    const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
+    objects.push(`${staticPrefix}${formatMatrix(matrix)},"material":${matJson}${staticSuffix}`);
   });
   cleanup(remove);
   return null;
@@ -453,9 +517,23 @@ export function Mesh(props: MeshProps): null {
 export function Group3D(props: GroupProps): JSX.Element {
   const parent = requireParent("Group3D", Scene3DContext());
   const { collector: inner, emitters } = collector(parent.bump);
-  const remove = parent.add((world) => {
-    const matrix = multiply(world, localMatrix("Group3D", props));
-    return emitters.flatMap((emit) => emit(matrix));
+  const dynamicTransform = hasDynamicLocal(props);
+  let staticLocal: Matrix | null = null;
+  let cachedWorld: Matrix | null = null;
+  let cachedMatrix: Matrix = IDENTITY;
+  const remove = parent.add((world, lights, objects) => {
+    let matrix: Matrix;
+    if (dynamicTransform) {
+      matrix = multiply(world, localMatrix("Group3D", props));
+    } else {
+      if (staticLocal === null) staticLocal = localMatrix("Group3D", props);
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        cachedMatrix = multiply(world, staticLocal);
+      }
+      matrix = cachedMatrix;
+    }
+    for (let i = 0; i < emitters.length; i++) emitters[i](matrix, lights, objects);
   });
   cleanup(remove);
   return <Scene3DContext.Provider value={inner}>{props.children}</Scene3DContext.Provider>;
@@ -464,23 +542,42 @@ export function Group3D(props: GroupProps): JSX.Element {
 export function Light(props: LightProps): null {
   const component = "Light";
   const parent = requireParent(component, Scene3DContext());
-  const remove = parent.add((world) => {
-    if (!LIGHT_TYPES.includes(props.type)) throw new Error(`${component}: unknown type "${props.type}"`);
-    const position = props.position === undefined ? [0, 5, 0] : vec3(component, "position", read(props.position));
-    const target = props.target === undefined ? [0, 0, 0] : vec3(component, "target", read(props.target));
-    return [
-      {
-        kind: "light",
-        value: {
-          type: props.type,
-          color: colorJson(component, props.color ?? "#ffffff").slice(0, 3),
-          intensity: finite(component, "intensity", props.intensity ?? 1),
-          position: transformPoint(world, position as Vec3),
-          target: transformPoint(world, target as Vec3),
-          cone: props.angle ?? 30,
-        },
-      },
-    ];
+  const dynamicPosition = typeof props.position === "function";
+  const dynamicTarget = typeof props.target === "function";
+  const dynamic = dynamicPosition || dynamicTarget;
+  let initialized = false;
+  let staticPrefix = "";
+  let staticCone = 30;
+  let staticPos: Vec3 = [0, 5, 0];
+  let staticTarget: Vec3 = [0, 0, 0];
+  let cachedWorld: Matrix | null = null;
+  let cachedJson = "";
+  const remove = parent.add((world, lights) => {
+    if (!initialized) {
+      if (!LIGHT_TYPES.includes(props.type)) throw new Error(`${component}: unknown type "${props.type}"`);
+      const color = colorJson(component, props.color ?? "#ffffff").slice(0, 3);
+      const intensity = finite(component, "intensity", props.intensity ?? 1);
+      staticCone = finite(component, "angle", props.angle ?? 30);
+      staticPrefix = `{"type":${JSON.stringify(props.type)},"color":${JSON.stringify(color)},"intensity":${intensity},"position":`;
+      if (!dynamicPosition) staticPos = props.position === undefined ? [0, 5, 0] : vec3(component, "position", props.position);
+      if (!dynamicTarget) staticTarget = props.target === undefined ? [0, 0, 0] : vec3(component, "target", props.target);
+      initialized = true;
+    }
+    if (!dynamic) {
+      if (world !== cachedWorld) {
+        cachedWorld = world;
+        const pos = world === IDENTITY ? staticPos : transformPoint(world, staticPos);
+        const tgt = world === IDENTITY ? staticTarget : transformPoint(world, staticTarget);
+        cachedJson = `${staticPrefix}${formatVec3(pos)},"target":${formatVec3(tgt)},"cone":${staticCone}}`;
+      }
+      lights.push(cachedJson);
+      return;
+    }
+    const pos = dynamicPosition ? vec3(component, "position", read(props.position)) : staticPos;
+    const tgt = dynamicTarget ? vec3(component, "target", read(props.target)) : staticTarget;
+    const wPos = world === IDENTITY ? pos : transformPoint(world, pos);
+    const wTgt = world === IDENTITY ? tgt : transformPoint(world, tgt);
+    lights.push(`${staticPrefix}${formatVec3(wPos)},"target":${formatVec3(wTgt)},"cone":${staticCone}}`);
   });
   cleanup(remove);
   return null;
@@ -489,7 +586,7 @@ export function Light(props: LightProps): null {
 export function Surface3D(props: Surface3DProps): null {
   const component = "Surface3D";
   const parent = requireParent(component, Scene3DContext());
-  const remove = parent.add((world) => {
+  const remove = parent.add((world, _lights, objects) => {
     const steps = props.steps ?? 32;
     if (!Number.isInteger(steps) || steps < 1 || steps > 256) {
       throw new Error(`${component}: steps must be a whole number from 1 to 256, got ${steps}`);
@@ -505,25 +602,23 @@ export function Surface3D(props: Surface3DProps): null {
       for (let column = 0; column <= steps; column++) {
         const u = u0 + ((u1 - u0) * column) / steps;
         const v = v0 + ((v1 - v0) * row) / steps;
-        points.push(...vec3(component, "fn result", props.fn(u, v)));
+        const p = vec3(component, "fn result", props.fn(u, v));
+        points.push(p[0], p[1], p[2]);
       }
     }
-    return [
-      {
-        kind: "object",
-        value: {
-          kind: "surface",
-          component,
-          columns: steps + 1,
-          rows: steps + 1,
-          points,
-          colorBy: props.colorBy ?? "none",
-          matrix: multiply(world, localMatrix(component, props)),
-          material: materialJson(component, read(props.material)),
-          ...shadowFlags(component, props),
-        },
-      },
-    ];
+    objects.push(
+      JSON.stringify({
+        kind: "surface",
+        component,
+        columns: steps + 1,
+        rows: steps + 1,
+        points,
+        colorBy: props.colorBy ?? "none",
+        matrix: multiply(world, localMatrix(component, props)),
+        material: materialJson(component, read(props.material)),
+        ...shadowFlags(component, props),
+      }),
+    );
   });
   cleanup(remove);
   return null;
@@ -532,22 +627,19 @@ export function Surface3D(props: Surface3DProps): null {
 export function Line3D(props: Line3DProps): null {
   const component = "Line3D";
   const parent = requireParent(component, Scene3DContext());
-  const remove = parent.add((world) => {
+  const remove = parent.add((world, _lights, objects) => {
     const points = read(props.points);
     if (!Array.isArray(points) || points.length < 2) throw new Error(`${component}: points needs at least two points`);
-    return [
-      {
-        kind: "object",
-        value: {
-          kind: "line",
-          component,
-          points: points.flatMap((point) => vec3(component, "point", point)),
-          width: positive(component, "width", props.width ?? 0.05),
-          color: colorJson(component, props.color ?? "#ffffff"),
-          matrix: multiply(world, localMatrix(component, props)),
-        },
-      },
-    ];
+    objects.push(
+      JSON.stringify({
+        kind: "line",
+        component,
+        points: points.flatMap((point) => vec3(component, "point", point)),
+        width: positive(component, "width", props.width ?? 0.05),
+        color: colorJson(component, props.color ?? "#ffffff"),
+        matrix: multiply(world, localMatrix(component, props)),
+      }),
+    );
   });
   cleanup(remove);
   return null;
@@ -556,29 +648,41 @@ export function Line3D(props: Line3DProps): null {
 export function Text3D(props: Text3DProps): null {
   const component = "Text3D";
   const parent = requireParent(component, Scene3DContext());
-  const remove = parent.add((world) => {
-    const fontWeight = props.fontWeight ?? 700;
-    if (!Number.isInteger(fontWeight) || fontWeight < 1 || fontWeight > 1000) {
-      throw new Error(`${component}: fontWeight must be a whole number from 1 to 1000, got ${fontWeight}`);
-    }
-    const align = props.align ?? "center";
-    if (!ALIGNS.includes(align)) throw new Error(`${component}: align must be left, center or right, got ${align}`);
+  const dynamicText =
+    typeof props.children === "function" ||
+    typeof props.font === "function" ||
+    typeof props.fontFamily === "function" ||
+    typeof props.fontPath === "function" ||
+    typeof props.fontSrc === "function" ||
+    typeof props.fontData === "function";
+  const dynamicTransform = hasDynamicLocal(props);
+  const dynamicMaterial = typeof props.material === "function";
+  let initialized = false;
+  let depth = 0.2;
+  let fontWeight = 700;
+  let align: TextAlign3D = "center";
+  let size = 1;
+  let lineHeight = 1.25;
+  let staticSuffix = "";
+  let staticMaterialJson = "";
+  let staticLocal: Matrix = IDENTITY;
+  let staticOutlineAccessor: (() => TextOutline | null) | null = null;
+  let cachedWorld: Matrix | null = null;
+  let cachedOutline = "";
+  let cachedJson = "";
+  const buildKitArgs = (): Record<string, unknown> => {
     const received: unknown = props.children === undefined ? "" : read(props.children);
     if (typeof received !== "string") {
       const parts = Array.isArray(received) ? received.map(unwrapChild) : received;
       throw new Error(`${component}: children must be one string, got ${JSON.stringify(parts)}; pass mixed text as one string, such as {"Score " + score}`);
     }
-    const text = received;
-    const size = positive(component, "size", props.size ?? 1);
-    const depth = positive(component, "depth", props.depth ?? 0.2);
-    const lineHeight = positive(component, "lineHeight", props.lineHeight ?? 1.25);
     const fontFamily =
       props.fontFamily !== undefined ? read(props.fontFamily) : props.font !== undefined ? read(props.font) : undefined;
     const fontPath = props.fontPath !== undefined ? read(props.fontPath) : undefined;
     const fontSrc = props.fontSrc !== undefined ? read(props.fontSrc) : undefined;
     const fontData = props.fontData !== undefined ? read(props.fontData) : undefined;
     const kitArgs: Record<string, unknown> = {
-      text,
+      text: received,
       fontWeight,
       size,
       lineHeight,
@@ -589,22 +693,46 @@ export function Text3D(props: Text3DProps): null {
     if (fontPath !== undefined) kitArgs.fontPath = fontPath;
     if (fontSrc !== undefined) kitArgs.fontSrc = fontSrc;
     if (fontData !== undefined) kitArgs.fontData = fontData;
-    const outline = useKit<TextOutline | null>("three-text", kitArgs, null)();
-    if (outline === null || outline.count === 0) return [];
-    return [
-      {
-        kind: "object",
-        value: {
-          kind: "extrude",
-          component,
-          outline: outline.outline,
-          depth,
-          matrix: multiply(world, localMatrix(component, props)),
-          material: materialJson(component, read(props.material)),
-          ...shadowFlags(component, props),
-        },
-      },
-    ];
+    return kitArgs;
+  };
+  const remove = parent.add((world, _lights, objects) => {
+    if (!initialized) {
+      fontWeight = props.fontWeight ?? 700;
+      if (!Number.isInteger(fontWeight) || fontWeight < 1 || fontWeight > 1000) {
+        throw new Error(`${component}: fontWeight must be a whole number from 1 to 1000, got ${fontWeight}`);
+      }
+      align = props.align ?? "center";
+      if (!ALIGNS.includes(align)) throw new Error(`${component}: align must be left, center or right, got ${align}`);
+      size = positive(component, "size", props.size ?? 1);
+      depth = positive(component, "depth", props.depth ?? 0.2);
+      lineHeight = positive(component, "lineHeight", props.lineHeight ?? 1.25);
+      const flags = shadowFlags(component, props);
+      staticSuffix = `,"castShadow":${flags.castShadow},"receiveShadow":${flags.receiveShadow}}`;
+      if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
+      if (!dynamicTransform) staticLocal = localMatrix(component, props);
+      if (!dynamicText) staticOutlineAccessor = useKit<TextOutline | null>("three-text", buildKitArgs(), null);
+      initialized = true;
+    }
+    const outline =
+      staticOutlineAccessor !== null
+        ? staticOutlineAccessor()
+        : useKit<TextOutline | null>("three-text", buildKitArgs(), null)();
+    if (outline === null || outline.count === 0) return;
+    if (!dynamicTransform && !dynamicMaterial) {
+      if (world !== cachedWorld || outline.outline !== cachedOutline) {
+        cachedWorld = world;
+        cachedOutline = outline.outline;
+        cachedJson = `{"kind":"extrude","component":"Text3D","outline":${JSON.stringify(outline.outline)},"depth":${depth},"matrix":${formatMatrix(multiply(world, staticLocal))},"material":${staticMaterialJson}${staticSuffix}`;
+      }
+      objects.push(cachedJson);
+      return;
+    }
+    const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+    const matrix = multiply(world, local);
+    const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
+    objects.push(
+      `{"kind":"extrude","component":"Text3D","outline":${JSON.stringify(outline.outline)},"depth":${depth},"matrix":${formatMatrix(matrix)},"material":${matJson}${staticSuffix}`,
+    );
   });
   cleanup(remove);
   return null;

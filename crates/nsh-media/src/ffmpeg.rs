@@ -1,3 +1,11 @@
+#[cfg(target_os = "macos")]
+use std::net::Shutdown;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::os::fd::AsRawFd;
+#[cfg(target_os = "macos")]
+use std::os::fd::OwnedFd;
+#[cfg(target_os = "macos")]
+use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
@@ -313,6 +321,13 @@ impl Container {
         matches!(self, Self::Wav | Self::Mp3 | Self::M4a)
     }
 
+    pub fn temp_audio_extension(self) -> &'static str {
+        match self {
+            Self::WebM => "webm",
+            _ => "m4a",
+        }
+    }
+
     fn supports_faststart(self) -> bool {
         matches!(self, Self::Mp4 | Self::Mov | Self::M4a)
     }
@@ -479,6 +494,8 @@ pub struct EncoderConfig {
     pub audio_bitrate: Option<u64>,
     pub loop_count: Option<u16>,
     pub draft: bool,
+    pub threads: Option<u32>,
+    pub faststart: bool,
 }
 
 impl EncoderConfig {
@@ -507,6 +524,8 @@ impl EncoderConfig {
             audio_bitrate: None,
             loop_count: None,
             draft: false,
+            threads: None,
+            faststart: true,
         }
     }
 
@@ -779,7 +798,28 @@ impl EncoderConfig {
             );
             pair(&mut args, "-t", seconds(self.duration_s()));
         }
-        if container.supports_faststart() {
+        if self.faststart && container.supports_faststart() {
+            pair(&mut args, "-movflags", "+faststart");
+        }
+        args.push(self.output.as_os_str().to_owned());
+        Ok(args)
+    }
+
+    fn join_arguments_with_audio(&self, list: &Path, audio: &Path) -> Result<Vec<OsString>, MediaError> {
+        let container = self.container()?;
+        let mut args = Vec::new();
+        for name in ["-hide_banner", "-loglevel", "error", "-y"] {
+            flag(&mut args, name);
+        }
+        pair(&mut args, "-f", "concat");
+        pair(&mut args, "-safe", "0");
+        pair(&mut args, "-i", list.as_os_str().to_owned());
+        pair(&mut args, "-i", audio.as_os_str().to_owned());
+        pair(&mut args, "-map", "0:v:0");
+        pair(&mut args, "-map", "1:a:0");
+        pair(&mut args, "-c:v", "copy");
+        pair(&mut args, "-c:a", "copy");
+        if self.faststart && container.supports_faststart() {
             pair(&mut args, "-movflags", "+faststart");
         }
         args.push(self.output.as_os_str().to_owned());
@@ -866,6 +906,7 @@ impl EncoderConfig {
             Codec::H264 => {
                 pair(args, "-c:v", "libx264");
                 pair(args, "-preset", self.preset_or(Preset::VeryFast).name());
+                self.push_threads(args);
                 self.push_tune(args);
                 self.push_gop(args);
                 self.push_rate_args(args);
@@ -878,6 +919,7 @@ impl EncoderConfig {
             Codec::Hevc => {
                 pair(args, "-c:v", "libx265");
                 pair(args, "-preset", self.preset_or(Preset::VeryFast).name());
+                self.push_threads(args);
                 self.push_tune(args);
                 self.push_gop(args);
                 self.push_rate_args(args);
@@ -897,7 +939,7 @@ impl EncoderConfig {
             Codec::Vp9 => {
                 pair(args, "-c:v", "libvpx-vp9");
                 pair(args, "-row-mt", "1");
-                pair(args, "-threads", Self::VP9_THREADS.to_string());
+                pair(args, "-threads", self.threads.unwrap_or(Self::VP9_THREADS).to_string());
                 pair(args, "-tile-columns", "2");
                 pair(args, "-cpu-used", self.preset_or(Preset::Fast).cpu_used().to_string());
                 self.push_gop(args);
@@ -915,6 +957,7 @@ impl EncoderConfig {
                         pair(args, "-preset", self.preset_or(Preset::Fast).svt_av1().to_string());
                     }
                 }
+                self.push_threads(args);
                 self.push_gop(args);
                 self.push_rate_args(args);
             }
@@ -934,6 +977,12 @@ impl EncoderConfig {
                 // why: GIF counts repeats, not plays; -loop -1 writes no loop block, so the GIF plays once.
                 pair(args, "-loop", gif_loop(self.loop_count).to_string());
             }
+        }
+    }
+
+    fn push_threads(&self, args: &mut Vec<OsString>) {
+        if let Some(threads) = self.threads {
+            pair(args, "-threads", threads.to_string());
         }
     }
 
@@ -1092,6 +1141,7 @@ impl FfmpegProcess {
 
     pub(crate) fn wait(&self, limit: Option<Duration>) -> std::io::Result<ExitStatus> {
         let deadline = limit.map(|limit| Instant::now() + limit);
+        let mut pause = Duration::from_millis(1);
         loop {
             let status = self.lock().try_wait()?;
             if let Some(status) = status {
@@ -1100,15 +1150,92 @@ impl FfmpegProcess {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 self.kill();
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(10));
         }
+    }
+}
+
+enum FfmpegStdin {
+    Pipe(ChildStdin),
+    #[cfg(target_os = "macos")]
+    Unix(UnixStream),
+}
+
+impl FfmpegStdin {
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Pipe(pipe) => pipe.write_all(data),
+            #[cfg(target_os = "macos")]
+            Self::Unix(stream) => stream.write_all(data),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn open_socket_stdin() -> Option<(FfmpegStdin, Stdio)> {
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_SNDBUF: i32 = 0x1001;
+    const SO_RCVBUF: i32 = 0x1002;
+    const SO_NOSIGPIPE: i32 = 0x1022;
+    const SOCKET_BUF_BYTES: i32 = 1 << 20;
+
+    unsafe extern "C" {
+        fn setsockopt(socket: i32, level: i32, name: i32, value: *const std::ffi::c_void, len: u32) -> i32;
+    }
+
+    let (writer, reader) = UnixStream::pair().ok()?;
+    let buf_size = SOCKET_BUF_BYTES;
+    let no_sigpipe = 1i32;
+    // SAFETY: writer and reader are valid open socket file descriptors; pointers reference live stack i32 values.
+    unsafe {
+        setsockopt(
+            writer.as_raw_fd(),
+            SOL_SOCKET,
+            SO_SNDBUF,
+            (&raw const buf_size).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        setsockopt(
+            writer.as_raw_fd(),
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            (&raw const no_sigpipe).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        setsockopt(
+            reader.as_raw_fd(),
+            SOL_SOCKET,
+            SO_RCVBUF,
+            (&raw const buf_size).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+    let _ = writer.shutdown(Shutdown::Read);
+    let _ = reader.shutdown(Shutdown::Write);
+    let owned: OwnedFd = reader.into();
+    Some((FfmpegStdin::Unix(writer), Stdio::from(owned)))
+}
+
+#[cfg(target_os = "linux")]
+fn enlarge_linux_pipe(pipe: &ChildStdin) {
+    const F_SETPIPE_SZ: i32 = 1031;
+    const PIPE_BUF_BYTES: i32 = 1 << 20;
+
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+
+    // SAFETY: pipe is an open pipe fd and F_SETPIPE_SZ takes a single c_int buffer size argument.
+    unsafe {
+        let _ = fcntl(pipe.as_raw_fd(), F_SETPIPE_SZ, PIPE_BUF_BYTES);
     }
 }
 
 pub struct FfmpegEncoder {
     config: EncoderConfig,
     process: FfmpegProcess,
-    stdin: Option<ChildStdin>,
+    stdin: Option<FfmpegStdin>,
     stderr: Option<JoinHandle<String>>,
     frames_written: u64,
     finished: bool,
@@ -1136,7 +1263,15 @@ impl FfmpegEncoder {
         let args = config.arguments_with(filter.as_ref())?;
         let binary = ffmpeg_binary();
         let mut command = Command::new(&binary);
-        command.args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        #[cfg(target_os = "macos")]
+        let socket_stdin = open_socket_stdin();
+        #[cfg(not(target_os = "macos"))]
+        let socket_stdin: Option<(FfmpegStdin, Stdio)> = None;
+        let (pre_stdin, stdin_stdio) = match socket_stdin {
+            Some((writer, stdio)) => (Some(writer), stdio),
+            None => (None, Stdio::piped()),
+        };
+        command.args(&args).stdin(stdin_stdio).stdout(Stdio::null()).stderr(Stdio::piped());
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(windows)]
@@ -1152,10 +1287,18 @@ impl FfmpegEncoder {
                 MediaError::io(format!("spawn {binary}"), error)
             }
         })?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| MediaError::io("ffmpeg stdin", std::io::Error::other("stdin was not piped")))?;
+        let stdin = match pre_stdin {
+            Some(writer) => writer,
+            None => {
+                let pipe = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| MediaError::io("ffmpeg stdin", std::io::Error::other("stdin was not piped")))?;
+                #[cfg(target_os = "linux")]
+                enlarge_linux_pipe(&pipe);
+                FfmpegStdin::Pipe(pipe)
+            }
+        };
         let stderr_pipe = child
             .stderr
             .take()
@@ -1319,6 +1462,15 @@ fn gif_palette_graph(size: FrameSize, frames: u64) -> &'static str {
 }
 
 pub fn join_segments(config: &EncoderConfig, segments: &[PathBuf], list: &Path) -> Result<(), MediaError> {
+    join_segments_with_audio(config, segments, list, None)
+}
+
+pub fn join_segments_with_audio(
+    config: &EncoderConfig,
+    segments: &[PathBuf],
+    list: &Path,
+    pre_encoded_audio: Option<&Path>,
+) -> Result<(), MediaError> {
     config.validate()?;
     let mut text = String::new();
     for segment in segments {
@@ -1326,12 +1478,19 @@ pub fn join_segments(config: &EncoderConfig, segments: &[PathBuf], list: &Path) 
         text.push_str(&format!("file '{quoted}'\n"));
     }
     std::fs::write(list, text).map_err(|error| MediaError::io(format!("writing {}", list.display()), error))?;
-    let measured = match config.loudness {
-        Some(target) if !config.audio.is_empty() => Some(measure_loudness(&config.audio, config.duration_s(), target)?),
-        _ => None,
+    let mut _filter: Option<AudioFilter> = None;
+    let args = if let Some(audio_path) = pre_encoded_audio {
+        config.join_arguments_with_audio(list, audio_path)?
+    } else {
+        let measured = match config.loudness {
+            Some(target) if !config.audio.is_empty() => {
+                Some(measure_loudness(&config.audio, config.duration_s(), target)?)
+            }
+            _ => None,
+        };
+        _filter = config.filtergraph(measured)?.map(AudioFilter::new).transpose()?;
+        config.join_arguments(list, _filter.as_ref())?
     };
-    let filter = config.filtergraph(measured)?.map(AudioFilter::new).transpose()?;
-    let args = config.join_arguments(list, filter.as_ref())?;
     let binary = ffmpeg_binary();
     let output = Command::new(&binary)
         .args(&args)
@@ -1353,6 +1512,83 @@ pub fn join_segments(config: &EncoderConfig, segments: &[PathBuf], list: &Path) 
         });
     }
     Ok(())
+}
+
+pub fn encode_segment_audio(
+    output: &Path,
+    container: Container,
+    audio: &[AudioInput],
+    duration_s: f64,
+    bitrate: Option<u64>,
+    loudness: Option<f64>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), MediaError> {
+    validate_audio_inputs(audio)?;
+    if let Some(target) = loudness
+        && !(-70.0..=-5.0).contains(&target)
+    {
+        return Err(MediaError::invalid_config(format!("loudness must be from -70 to -5 LUFS, got {target}")));
+    }
+    let normalize = match loudness {
+        Some(target) if !audio.is_empty() => {
+            Some(loudness_apply_filter(target, measure_loudness(audio, duration_s, target)?))
+        }
+        _ => None,
+    };
+    let binary = ffmpeg_binary();
+    let filter = AudioFilter::new(audio_graph(audio, &stream_shapes(audio), duration_s, 0, normalize.as_deref()))?;
+    let mut args = Vec::new();
+    for name in ["-hide_banner", "-loglevel", "error", "-y"] {
+        flag(&mut args, name);
+    }
+    push_audio_inputs(&mut args, audio);
+    filter.push(&mut args);
+    pair(&mut args, "-map", "[aout]");
+    flag(&mut args, "-vn");
+    pair(&mut args, "-c:a", container.audio_codec());
+    pair(&mut args, "-b:a", bitrate.map_or_else(|| container.audio_bitrate().to_owned(), |rate| rate.to_string()));
+    pair(&mut args, "-t", seconds(duration_s));
+    args.push(output.as_os_str().to_owned());
+    let mut command = Command::new(&binary);
+    command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    let mut child = command.spawn().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            MediaError::ffmpeg_not_found(&binary)
+        } else {
+            MediaError::io(format!("spawn {binary}"), error)
+        }
+    })?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| MediaError::io("ffmpeg stderr", std::io::Error::other("stderr was not piped")))?;
+    let stderr = thread::Builder::new()
+        .name("nsh-media-ffmpeg-seg-audio".into())
+        .spawn(move || read_stderr(stderr_pipe))
+        .map_err(|error| MediaError::io("spawn the ffmpeg stderr thread", error))?;
+    let process = FfmpegProcess::new(child);
+    let status = loop {
+        if cancelled() {
+            process.kill();
+            let _ = process.wait(None);
+            let _ = stderr.join();
+            return Err(MediaError::FfmpegFailed { status: "cancelled".into(), stderr_tail: String::new() });
+        }
+        let polled = process.lock().try_wait().map_err(|error| MediaError::io("wait for ffmpeg", error))?;
+        if let Some(status) = polled {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let stderr = stderr.join().unwrap_or_default();
+    if status.success() {
+        return Ok(());
+    }
+    Err(MediaError::FfmpegFailed { status: status.to_string(), stderr_tail: stderr_tail(&stderr) })
 }
 
 fn video_filter(codec: Codec, pix_fmt: PixelFormat, input: FrameLayout) -> String {
@@ -3197,6 +3433,29 @@ mod nv12_and_segment_tests {
         let mut plain = h264("out.mp4");
         plain.input = FrameLayout::Nv12;
         assert!(plain.validate().is_ok());
+    }
+
+    #[test]
+    fn segment_encoder_knobs_control_faststart_threads_and_preencoded_audio_join() {
+        let mut seg = h264("seg.mp4");
+        seg.faststart = false;
+        seg.threads = Some(6);
+        let seg_args = strings(seg.arguments().expect("arguments"));
+        assert!(!seg_args.iter().any(|arg| arg == "-movflags"), "{seg_args:?}");
+        assert!(has_pair(&seg_args, "-threads", "6"), "{seg_args:?}");
+
+        let joined = h264("out.mp4");
+        let join_args = strings(
+            joined.join_arguments_with_audio(Path::new("segments.txt"), Path::new("audio.m4a")).expect("arguments"),
+        );
+        assert!(has_pair(&join_args, "-f", "concat"));
+        assert!(has_pair(&join_args, "-i", "segments.txt"));
+        assert!(has_pair(&join_args, "-i", "audio.m4a"));
+        assert!(has_pair(&join_args, "-map", "0:v:0"));
+        assert!(has_pair(&join_args, "-map", "1:a:0"));
+        assert!(has_pair(&join_args, "-c:v", "copy"));
+        assert!(has_pair(&join_args, "-c:a", "copy"));
+        assert!(has_pair(&join_args, "-movflags", "+faststart"));
     }
 
     #[test]

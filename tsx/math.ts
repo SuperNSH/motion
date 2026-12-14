@@ -36,25 +36,21 @@ function fail(message: string): never {
   throw new Error(message);
 }
 
-type Curve = { easing: EasingFn[]; steps: number | undefined };
-
-function segment(input: number, inputRange: number[], outputRange: number[], i: number, curve: Curve): number {
+function segment(
+  input: number,
+  inputRange: number[],
+  outputRange: number[],
+  i: number,
+  easing: InterpolateOptions["easing"],
+  steps: number | undefined,
+): number {
   const a = inputRange[i];
   const b = inputRange[i + 1];
   const progress = (input - a) / (b - a);
-  const ease = curve.easing[i];
+  const ease = easing === undefined ? undefined : typeof easing === "function" ? easing : easing[i];
   const eased = ease === undefined ? progress : ease(progress);
-  const held = curve.steps === undefined ? eased : Math.floor(eased * curve.steps + 1e-9) / curve.steps;
+  const held = steps === undefined ? eased : Math.floor(eased * steps + 1e-9) / steps;
   return outputRange[i] + (outputRange[i + 1] - outputRange[i]) * held;
-}
-
-function easingsOf(easing: InterpolateOptions["easing"], segments: number): EasingFn[] {
-  if (easing === undefined) return [];
-  if (typeof easing === "function") return Array.from({ length: segments }, () => easing);
-  if (easing.length !== segments) {
-    fail(`interpolate: easing needs one function per segment, ${segments}, not ${easing.length}`);
-  }
-  return [...easing];
 }
 
 function wrapped(input: number, first: number, last: number): number {
@@ -63,26 +59,32 @@ function wrapped(input: number, first: number, last: number): number {
 }
 
 function evaluate(input: number, inputRange: number[], outputRange: number[], options: InterpolateOptions): number {
-  const { extrapolateLeft = "extend", extrapolateRight = "extend" } = options;
-  const curve = { easing: easingsOf(options.easing, inputRange.length - 1), steps: options.posterize };
+  const extrapolateLeft = options.extrapolateLeft ?? "extend";
+  const extrapolateRight = options.extrapolateRight ?? "extend";
+  const easing = options.easing;
+  const segments = inputRange.length - 1;
+  if (easing !== undefined && typeof easing !== "function" && easing.length !== segments) {
+    fail(`interpolate: easing needs one function per segment, ${segments}, not ${easing.length}`);
+  }
+  const steps = options.posterize;
   const first = inputRange[0];
-  const last = inputRange[inputRange.length - 1];
+  const last = inputRange[segments];
   let at = input;
   if (at < first) {
     if (extrapolateLeft === "identity") return at;
     if (extrapolateLeft === "clamp") return outputRange[0];
     if (extrapolateLeft === "wrap") at = wrapped(at, first, last);
-    else return segment(at, inputRange, outputRange, 0, curve);
+    else return segment(at, inputRange, outputRange, 0, easing, steps);
   }
   if (at > last) {
     if (extrapolateRight === "identity") return at;
-    if (extrapolateRight === "clamp") return outputRange[outputRange.length - 1];
+    if (extrapolateRight === "clamp") return outputRange[segments];
     if (extrapolateRight === "wrap") at = wrapped(at, first, last);
-    else return segment(at, inputRange, outputRange, inputRange.length - 2, curve);
+    else return segment(at, inputRange, outputRange, segments - 1, easing, steps);
   }
   let i = 0;
-  while (i < inputRange.length - 2 && at >= inputRange[i + 1]) i++;
-  return segment(at, inputRange, outputRange, i, curve);
+  while (i < segments - 1 && at >= inputRange[i + 1]) i++;
+  return segment(at, inputRange, outputRange, i, easing, steps);
 }
 
 export function interpolate(
@@ -201,6 +203,8 @@ function springSettleSeconds(omega: number, zeta: number, threshold: number, vel
   return settle;
 }
 
+const EMPTY_SPRING: SpringConfig = {};
+
 function springRate(config: SpringConfig): { omega: number; zeta: number } {
   const mass = config.mass ?? 1;
   const stiffness = config.stiffness ?? 100;
@@ -208,6 +212,10 @@ function springRate(config: SpringConfig): { omega: number; zeta: number } {
   if (!Number.isFinite(mass) || mass <= 0) fail("spring: config.mass must be finite and positive");
   if (!Number.isFinite(stiffness) || stiffness <= 0) fail("spring: config.stiffness must be finite and positive");
   if (!Number.isFinite(damping) || damping < 0) fail("spring: config.damping must be finite and not negative");
+  if (mass === 1) {
+    const omega = Math.sqrt(stiffness);
+    return { omega, zeta: damping / (2 * omega) };
+  }
   return { omega: Math.sqrt(stiffness / mass), zeta: damping / (2 * Math.sqrt(stiffness * mass)) };
 }
 
@@ -229,14 +237,25 @@ export function spring(options: SpringOptions): number {
   if (!(Number.isFinite(rest) && rest > 0 && rest < 1)) {
     fail(`spring: durationRestThreshold must be between 0 and 1, got ${rest}`);
   }
-  const config = options.config ?? {};
+  const config = options.config ?? EMPTY_SPRING;
   const { omega, zeta } = springRate(config);
-  const settle = (): number => springSettleSeconds(omega, zeta, rest, velocity);
   const forward = options.frame - delay;
-  const local = options.reverse ? (duration ?? Math.ceil(settle() * options.fps)) - forward : forward;
-  const elapsed = Math.max(0, local);
+  let settleSeconds: number | undefined;
+  let local = forward;
+  if (options.reverse) {
+    if (duration !== undefined) {
+      local = duration - forward;
+    } else {
+      settleSeconds = springSettleSeconds(omega, zeta, rest, velocity);
+      local = Math.ceil(settleSeconds * options.fps) - forward;
+    }
+  }
+  const elapsed = local > 0 ? local : 0;
   let seconds = elapsed / options.fps;
-  if (duration !== undefined) seconds = (elapsed / duration) * settle();
+  if (duration !== undefined) {
+    if (settleSeconds === undefined) settleSeconds = springSettleSeconds(omega, zeta, rest, velocity);
+    seconds = (elapsed / duration) * settleSeconds;
+  }
   let value = duration !== undefined && local >= duration ? 1 : springValue(zeta, omega, seconds, velocity);
   if (config.overshootClamping) value = to >= from ? Math.min(value, 1) : Math.max(value, 1);
   if (!Number.isFinite(value)) value = 1;

@@ -86,6 +86,8 @@ pub struct Scene {
     created: HashSet<u32>,
     next_private: u32,
     scroll_ids: BTreeSet<u32>,
+    shader_ids: HashSet<u32>,
+    live_ids: HashSet<u32>,
     content_changed: Vec<u32>,
     gpu_changes: Vec<GpuChange>,
     last_items: usize,
@@ -305,6 +307,8 @@ impl Scene {
             created: HashSet::default(),
             next_private: FIRST_PRIVATE_ID,
             scroll_ids: BTreeSet::new(),
+            shader_ids: HashSet::default(),
+            live_ids: HashSet::default(),
             content_changed: Vec::new(),
             gpu_changes: Vec::new(),
             last_items: 0,
@@ -360,24 +364,35 @@ impl Scene {
 
     pub fn tick(&mut self, seconds: f64) -> Vec<Finished> {
         self.now = seconds;
-        for node in self.nodes.values_mut() {
-            if let Some(shader) = node.shader.as_deref_mut() {
-                shader.tick(seconds);
+        if !self.shader_ids.is_empty() {
+            for &id in &self.shader_ids {
+                if let Some(shader) = self.nodes.get_mut(&id).and_then(|node| node.shader.as_deref_mut()) {
+                    shader.tick(seconds);
+                }
             }
         }
         let now = seconds * 1000.0;
         let mut removed = Vec::new();
         {
-            let Scene { nodes, animator, scroll_ids, .. } = self;
-            for (&id, node) in nodes.iter_mut() {
-                if let Some(live) = node.live.as_mut() {
+            let Scene { nodes, animator, scroll_ids, live_ids, .. } = self;
+            if !live_ids.is_empty() {
+                live_ids.retain(|&id| {
+                    let Some(node) = nodes.get_mut(&id) else {
+                        return false;
+                    };
+                    let Some(live) = node.live.as_mut() else {
+                        return false;
+                    };
                     if live.step(now, &mut node.frame, &mut node.style).removed {
                         removed.push(id);
                     }
                     if live.idle() {
                         node.live = None;
+                        false
+                    } else {
+                        true
                     }
-                }
+                });
             }
             for &id in scroll_ids.iter() {
                 let Some(node) = nodes.get_mut(&id) else {
@@ -404,9 +419,12 @@ impl Scene {
 
     pub fn is_animating(&self) -> bool {
         self.animator.animating()
-            || self.nodes.values().any(|node| {
-                node.live.as_ref().is_some_and(|live| !live.idle())
-                    || node.scroll.as_ref().is_some_and(|scroll| scroll.moving.is_some())
+            || self
+                .live_ids
+                .iter()
+                .any(|id| self.nodes.get(id).and_then(|node| node.live.as_ref()).is_some_and(|live| !live.idle()))
+            || self.scroll_ids.iter().any(|id| {
+                self.nodes.get(id).and_then(|node| node.scroll.as_deref()).is_some_and(|scroll| scroll.moving.is_some())
             })
     }
 
@@ -711,6 +729,8 @@ impl Scene {
             MountItem::Create { id, kind } => {
                 self.stats.created += 1;
                 self.scroll_ids.remove(id);
+                self.shader_ids.remove(id);
+                self.live_ids.remove(id);
                 if self.nodes.contains_key(id) {
                     self.detach(*id);
                     if let Some(old) = self.nodes.remove(id) {
@@ -755,6 +775,7 @@ impl Scene {
                 match update {
                     Some(transition) if node.frame != Bounds::default() => {
                         node.live.get_or_insert_with(Live::default).move_frame(node.frame, *frame, transition);
+                        self.live_ids.insert(*id);
                     }
                     _ => {
                         node.frame = *frame;
@@ -775,7 +796,10 @@ impl Scene {
                 }
                 let mut next = style.clone();
                 match transition::restyle(&node.style, &mut next, false) {
-                    Some(restyle) => node.live.get_or_insert_with(Live::default).restyle(restyle),
+                    Some(restyle) => {
+                        node.live.get_or_insert_with(Live::default).restyle(restyle);
+                        self.live_ids.insert(*id);
+                    }
                     None => {
                         if let Some(live) = node.live.as_mut() {
                             live.stop_style();
@@ -793,6 +817,7 @@ impl Scene {
                     let recolor = transition::recolor(&old.text, text, &node.style, false);
                     if recolor.starts() {
                         node.live.get_or_insert_with(Live::default).recolor(recolor);
+                        self.live_ids.insert(*id);
                     } else if let Some(live) = node.live.as_mut() {
                         live.recolor(recolor);
                     }
@@ -822,6 +847,7 @@ impl Scene {
                     return;
                 };
                 let fresh = node.shader.get_or_insert_with(Default::default).set_layer(layer.clone());
+                self.shader_ids.insert(*id);
                 if let Some(revision) = fresh {
                     self.new_shaders.push((*id, revision));
                 }
@@ -846,6 +872,7 @@ impl Scene {
                 if let Some(node) = self.nodes.get_mut(id) {
                     let shader = node.shader.get_or_insert_with(Default::default);
                     shader.queue_transition(from, duration.as_secs_f64(), levels);
+                    self.shader_ids.insert(*id);
                 }
             }
             MountItem::LayoutAnimation(layout) => self.layout = Some(*layout),
@@ -1000,6 +1027,7 @@ impl Scene {
             let first = !std::mem::replace(&mut node.placed, true);
             if let Some(transition) = appear.filter(|_| first) {
                 node.live.get_or_insert_with(Live::default).appear(transition);
+                self.live_ids.insert(child);
             }
         }
         if self.nodes.get(&child).is_some_and(|n| n.kind == ViewKind::HeaderItem) {
@@ -1038,6 +1066,8 @@ impl Scene {
         self.screens.retain(|s| *s != id);
         self.detach(id);
         self.scroll_ids.remove(&id);
+        self.shader_ids.remove(&id);
+        self.live_ids.remove(&id);
         if let Some(node) = self.nodes.remove(&id) {
             self.stats.deleted += 1;
             self.animated.remove(&id);
@@ -1082,6 +1112,7 @@ impl Scene {
     fn disappear(&mut self, id: u32, transition: LayoutTransition) {
         if let Some(node) = self.nodes.get_mut(&id) {
             node.live.get_or_insert_with(Live::default).disappear(transition);
+            self.live_ids.insert(id);
         }
     }
 
@@ -1108,6 +1139,12 @@ impl Scene {
         let new = self.next_private;
         self.next_private += 1;
         self.scroll_ids.remove(&id);
+        if self.shader_ids.remove(&id) {
+            self.shader_ids.insert(new);
+        }
+        if self.live_ids.remove(&id) {
+            self.live_ids.insert(new);
+        }
         let mut node = self.nodes.remove(&id).expect("the caller checked the node");
         if let Some(values) = self.animated.remove(&id) {
             self.animated.insert(new, values);
@@ -4716,5 +4753,22 @@ mod tests {
             matches!(list.items().first(), Some(DisplayItem::SaveLayerShader { item }) if item.shader == program),
             "the screen before it draws"
         );
+    }
+
+    #[test]
+    fn recreating_a_node_clears_stale_shader_and_live_tracking() {
+        use nsh_core::shader::{Shader, ShaderLayer, ShaderRole};
+        let mut scene = Scene::new(Size::new(px(100.0), px(100.0)), 1.0);
+        let program = Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }").expect("compiles");
+        let layer = Arc::new(ShaderLayer::new(program, &[], &mut Vec::new()).with_role(ShaderRole::Fill));
+        scene.apply(&batch(vec![
+            MountItem::Create { id: 2, kind: ViewKind::View },
+            MountItem::Insert { parent: ROOT_ID, child: 2, before: None },
+            MountItem::Shader { id: 2, layer: Some(layer) },
+        ]));
+        assert!(scene.shader_ids.contains(&2));
+        scene.apply(&batch(vec![MountItem::Create { id: 2, kind: ViewKind::View }]));
+        assert!(!scene.shader_ids.contains(&2), "recreated node drops old shader_ids entry");
+        assert!(!scene.live_ids.contains(&2), "recreated node drops old live_ids entry");
     }
 }

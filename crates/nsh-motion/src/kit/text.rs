@@ -20,7 +20,7 @@ pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, S
 }
 
 fn registry<'a>(kit: &'a Kit, call: &str) -> Result<&'a FontRegistry, String> {
-    kit.fonts.get().map(Arc::as_ref).ok_or_else(|| format!("{call} needs the renderer's fonts, and this run has none"))
+    kit.fonts().map(Arc::as_ref).ok_or_else(|| format!("{call} needs the renderer's fonts, and this run has none"))
 }
 
 fn number(args: &Value, call: &str, key: &str) -> Result<Option<f64>, String> {

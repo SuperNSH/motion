@@ -54,8 +54,7 @@ fn request(args: &Value) -> Result<Request<'_>, Error> {
 }
 
 fn registry(kit: &Kit) -> Result<&FontRegistry, Error> {
-    kit.fonts
-        .get()
+    kit.fonts()
         .map(Arc::as_ref)
         .ok_or_else(|| Error::engine("fonts need the renderer's font registry, and this run has none"))
 }

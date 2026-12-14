@@ -23,26 +23,49 @@ const SHARED_CALLS: &[&str] = &["audio-data", "audio-waveform", "audio-beats", "
 type Answer = Result<Value, String>;
 
 #[derive(Clone, Default)]
-pub(crate) struct KitAnswers(Arc<Mutex<HashMap<String, Answer>>>);
+pub(crate) struct KitAnswers(Arc<Mutex<HashMap<String, Arc<OnceLock<Answer>>>>>);
 
 impl KitAnswers {
     fn get_or_run(&self, key: String, run: impl FnOnce() -> Answer) -> Answer {
-        if let Some(hit) = lock(&self.0).get(&key) {
-            return hit.clone();
-        }
-        let answer = run();
-        lock(&self.0).insert(key, answer.clone());
-        answer
+        let slot = lock(&self.0).entry(key).or_default().clone();
+        slot.get_or_init(run).clone()
     }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+#[derive(Clone)]
+pub(crate) struct SharedFonts {
+    system_fonts: bool,
+    registry: Arc<OnceLock<Arc<FontRegistry>>>,
+}
+
+impl SharedFonts {
+    pub(crate) fn lazy(system_fonts: bool) -> Self {
+        Self { system_fonts, registry: Arc::new(OnceLock::new()) }
+    }
+
+    pub(crate) fn from_registry(registry: Arc<FontRegistry>) -> Self {
+        let system_fonts = registry.system_fonts();
+        let cell = Arc::new(OnceLock::new());
+        let _ = cell.set(registry);
+        Self { system_fonts, registry: cell }
+    }
+
+    pub(crate) fn system_fonts(&self) -> bool {
+        self.system_fonts
+    }
+
+    pub(crate) fn get(&self) -> &Arc<FontRegistry> {
+        self.registry.get_or_init(|| Arc::new(FontRegistry::new(self.system_fonts)))
+    }
+}
+
 pub(crate) struct Kit {
     pub(crate) assets: Arc<AssetResolver>,
     pub(crate) three: Arc<crate::three::ThreeScenes>,
-    pub(crate) fonts: OnceLock<Arc<FontRegistry>>,
+    pub(crate) fonts: OnceLock<SharedFonts>,
     pub(crate) answers: Mutex<KitAnswers>,
 }
 
@@ -58,6 +81,10 @@ impl Kit {
             call.reply(answer);
         });
         kit
+    }
+
+    pub(crate) fn fonts(&self) -> Option<&Arc<FontRegistry>> {
+        self.fonts.get().map(SharedFonts::get)
     }
 
     pub(crate) fn share_answers(&self, answers: KitAnswers) {
@@ -109,5 +136,36 @@ mod tests {
         std::fs::remove_file(&clip).expect("the clip is removed");
         assert_eq!(second.answer("audio-beats", &args), Ok(analysed), "the second kit reuses the answer");
         assert!(alone.answer("audio-beats", &args).is_err(), "a kit with its own answers reads the file again");
+    }
+
+    #[test]
+    fn concurrent_kits_sharing_answers_run_shared_call_once() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let answers = KitAnswers::default();
+        let barrier = Arc::new(Barrier::new(2));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let answers = answers.clone();
+                let barrier = barrier.clone();
+                let calls = calls.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    answers.get_or_run("shared-key".to_owned(), || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Ok(json!(42))
+                    })
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), Ok(json!(42)));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "concurrent callers share one execution");
     }
 }

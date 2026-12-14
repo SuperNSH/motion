@@ -23,12 +23,16 @@ pub const FRAME_EVENT: &str = "nsh-motion:frame";
 pub const SELECT_EVENT: &str = "nsh-motion:select";
 pub const PROPS_EVENT: &str = "nsh-motion:props";
 pub const RESOLVE_EVENT: &str = "nsh-motion:resolve";
+pub const AUDIO_PASS_EVENT: &str = "nsh-motion:audio-pass";
+pub const AUDIO_SWEEP_EVENT: &str = "nsh-motion:audio-sweep";
 pub const COMPOSITION_POST: &str = "nsh-motion:composition";
 pub const AUDIO_POST: &str = "nsh-motion:audio";
 pub const DELAY_POST: &str = "nsh-motion:delay-render";
 pub const CONTINUE_POST: &str = "nsh-motion:continue-render";
 pub const CANCEL_POST: &str = "nsh-motion:cancel-render";
 pub const STUDIO_POST: &str = "nsh-motion:studio";
+pub const THREE_SCENE_POST: &str = "nsh-motion:three-scene";
+pub const THREE_SCENE_DROP: &str = "nsh-motion:three-scene-drop";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompositionMeta {
@@ -310,6 +314,28 @@ impl<M: TextEngine + 'static> Driver<M> {
         register_handlers(&host, &shared);
         let assets = Arc::new(AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?);
         let kit = Kit::register(&host, assets.clone());
+        let three = kit.three.clone();
+        let three_state = shared.clone();
+        host.handle(THREE_SCENE_POST, move |call| {
+            let data = call.data();
+            let Some(id) = data.get("id").and_then(Value::as_str) else {
+                lock(&three_state).errors.push("Scene3D: missing scene id".to_owned());
+                return;
+            };
+            let Some(scene) = data.get("scene").and_then(Value::as_str) else {
+                lock(&three_state).errors.push("Scene3D: the scene must be the JSON text of a scene".to_owned());
+                return;
+            };
+            if let Err(error) = three.store_slot(id, scene) {
+                lock(&three_state).errors.push(error.to_string());
+            }
+        });
+        let three_drop = kit.three.clone();
+        host.handle(THREE_SCENE_DROP, move |call| {
+            if let Some(id) = call.data().get("id").and_then(Value::as_str) {
+                three_drop.drop_slot(id);
+            }
+        });
 
         let mut config = EngineConfig::new(bundle.engine().clone());
         config.viewport = viewport;
@@ -418,6 +444,10 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     pub(crate) fn set_fonts(&self, fonts: Arc<nsh_render::FontRegistry>) {
+        let _ = self.kit.fonts.set(crate::kit::SharedFonts::from_registry(fonts));
+    }
+
+    pub(crate) fn set_shared_fonts(&self, fonts: crate::kit::SharedFonts) {
         let _ = self.kit.fonts.set(fonts);
     }
 
@@ -434,6 +464,12 @@ impl<M: TextEngine + 'static> Driver<M> {
             return Err(Error::composition("props must be set before the composition is selected"));
         }
         self.host.send(PROPS_EVENT, props).map_err(Error::engine)?;
+        self.settle()?;
+        Ok(())
+    }
+
+    pub(crate) fn set_audio_pass(&mut self, active: bool) -> Result<(), Error> {
+        self.host.send(AUDIO_PASS_EVENT, Value::Bool(active)).map_err(Error::engine)?;
         self.settle()?;
         Ok(())
     }
@@ -547,7 +583,6 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.host.send(FRAME_EVENT, event).map_err(Error::engine)?;
         self.control.frame();
         self.sink.frame_wanted.store(false, Ordering::Relaxed);
-        self.engine.pump();
         self.settle_ready()?;
         self.tick(time)?;
         let batches = std::mem::take(&mut self.pending);
@@ -557,6 +592,19 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         self.steps += 1;
         Ok(FrameOutput { frame, time, batches })
+    }
+
+    pub fn sweep_audio_frames(&mut self, start: u32, end: u32) -> Result<(), Error> {
+        if self.selected.is_none() {
+            self.select(None)?;
+        }
+        self.host.send(AUDIO_SWEEP_EVENT, json!([start, end])).map_err(Error::engine)?;
+        self.sink.frame_wanted.store(false, Ordering::Relaxed);
+        self.settle_ready()?;
+        self.pending.clear();
+        self.next_frame = end;
+        self.steps = end;
+        Ok(())
     }
 
     pub fn report_shader_ready(&self, id: u32, source_revision: u64) {

@@ -1,9 +1,11 @@
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use nsh_core::element::{Registry, description::SetDescription};
+use rustc_hash::FxHashSet;
 use serde_json::{Map, Value, json};
 
 use crate::error::Error;
@@ -57,6 +59,9 @@ pub(crate) const PLAYER_FILES: &[(&str, &str)] = &[
 ];
 
 const WEBGPU_SHIM: &[(&str, &str)] = &[("webgpu.tsx", include_str!("../../../tsx/webgpu.tsx"))];
+
+const PACKAGE_META: &[(&str, &str)] =
+    &[("package.json", r#"{"sideEffects":["./host.ts","./webgpu.tsx","./preview.ts"]}"#)];
 
 include!(concat!(env!("OUT_DIR"), "/webgpu_tsx.rs"));
 
@@ -168,12 +173,27 @@ pub fn compile(entry: &Path) -> Result<Bundle, Error> {
 pub fn compile_with(entry: &Path, options: &CompileOptions) -> Result<Bundle, Error> {
     let entry = resolve_entry(entry)?;
     let app = nsh_bundler::app_dir::app_dir(entry.parent().unwrap_or(Path::new(".")));
-    let config = merged_config(&app, &entry)?;
+    let mut config = merged_config(&app, &entry)?;
 
     let scratch = tempfile::Builder::new()
         .prefix("nsh-motion-build-")
         .tempdir_in(scratch_root())
         .map_err(|e| Error::io("creating a build directory", e))?;
+    if let Some(slim) = tailored_index(&entry) {
+        let slim_path = scratch.path().join(".slim/nsh-motion/index.tsx");
+        if let Some(parent) = slim_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| Error::io("creating the build directory", e))?;
+        }
+        std::fs::write(&slim_path, slim).map_err(|e| Error::io("writing the build's index", e))?;
+        if let Some(alias) = config
+            .get_mut("resolve")
+            .and_then(Value::as_object_mut)
+            .and_then(|resolve| resolve.get_mut("alias"))
+            .and_then(Value::as_object_mut)
+        {
+            alias.insert("nsh-motion".to_owned(), json!("./.slim/nsh-motion/index.tsx"));
+        }
+    }
     write_scratch(scratch.path(), &app, &config, &entry)?;
     let wrapper = scratch.path().join("wrapper.tsx");
     link(wrapper, scratch, entry, options)
@@ -313,19 +333,26 @@ pub(crate) fn write_config(dir: &Path, config: &Map<String, Value>, entry: &Path
 type Modules = &'static [(&'static str, &'static str)];
 
 const MODULE_DIRS: [(&str, &[Modules]); 2] =
-    [("nsh-motion", &[TSX_FILES, PLAYER_FILES, WEBGPU_SHIM]), ("nsh-webgpu", &[WEBGPU_TSX])];
+    [("nsh-motion", &[TSX_FILES, PLAYER_FILES, WEBGPU_SHIM, PACKAGE_META]), ("nsh-webgpu", &[WEBGPU_TSX])];
 
-fn module_cache(root: &Path) -> Result<PathBuf, Error> {
-    let mut hasher = blake3::Hasher::new();
-    for (dir, groups) in MODULE_DIRS {
-        for (name, source) in groups.iter().copied().flatten() {
-            for part in [dir, name, source] {
-                hasher.update(&(part.len() as u64).to_le_bytes());
-                hasher.update(part.as_bytes());
+fn module_cache_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        let mut hasher = blake3::Hasher::new();
+        for (dir, groups) in MODULE_DIRS {
+            for (name, source) in groups.iter().copied().flatten() {
+                for part in [dir, name, source] {
+                    hasher.update(&(part.len() as u64).to_le_bytes());
+                    hasher.update(part.as_bytes());
+                }
             }
         }
-    }
-    let cache = root.join(format!("nsh-motion-modules-{}", &hasher.finalize().to_hex()[..16]));
+        format!("nsh-motion-modules-{}", &hasher.finalize().to_hex()[..16])
+    })
+}
+
+fn module_cache(root: &Path) -> Result<PathBuf, Error> {
+    let cache = root.join(module_cache_name());
     if cache.is_dir() {
         return Ok(cache);
     }
@@ -345,10 +372,26 @@ fn module_cache(root: &Path) -> Result<PathBuf, Error> {
     Ok(cache)
 }
 
+fn link_module_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(from, to)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (from, to);
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "directory symlinks skipped"))
+    }
+}
+
 fn link_modules(cache: &Path, scratch: &Path) -> Result<(), Error> {
     for (dir, groups) in MODULE_DIRS {
+        let target_dir = scratch.join(dir);
+        if link_module_dir(&cache.join(dir), &target_dir).is_ok() {
+            continue;
+        }
         for (name, source) in groups.iter().copied().flatten() {
-            let to = scratch.join(dir).join(name);
+            let to = target_dir.join(name);
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| Error::io("creating the build directory", e))?;
             }
@@ -501,11 +544,653 @@ pub(crate) fn import_literal(dir: &Path, entry: &Path) -> String {
     serde_json::to_string(&specifier.to_string_lossy().replace('\\', "/")).expect("a string is JSON")
 }
 
+fn find_top_level_mappings_string(map: &str) -> Option<usize> {
+    let bytes = map.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+    let skip_string = |idx: &mut usize| -> Option<(usize, usize)> {
+        if *idx >= len || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        let start = *idx;
+        while *idx < len {
+            match bytes[*idx] {
+                b'\\' => *idx += 2,
+                b'"' => {
+                    let end = *idx;
+                    *idx += 1;
+                    return Some((start, end));
+                }
+                _ => *idx += 1,
+            }
+        }
+        None
+    };
+    skip_ws(&mut i);
+    if i >= len || bytes[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_ws(&mut i);
+        if i >= len || bytes[i] == b'}' {
+            return None;
+        }
+        let (key_start, key_end) = skip_string(&mut i)?;
+        let is_mappings = &bytes[key_start..key_end] == b"mappings";
+        skip_ws(&mut i);
+        if i >= len || bytes[i] != b':' {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= len {
+            return None;
+        }
+        if is_mappings {
+            return (bytes[i] == b'"').then_some(i + 1);
+        }
+        match bytes[i] {
+            b'"' => {
+                skip_string(&mut i)?;
+            }
+            b'{' | b'[' => {
+                let mut depth = 1usize;
+                i += 1;
+                while i < len && depth > 0 {
+                    match bytes[i] {
+                        b'"' => {
+                            skip_string(&mut i)?;
+                        }
+                        b'{' | b'[' => {
+                            depth += 1;
+                            i += 1;
+                        }
+                        b'}' | b']' => {
+                            depth -= 1;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+            }
+            _ => {
+                while i < len && !matches!(bytes[i], b',' | b'}') {
+                    i += 1;
+                }
+            }
+        }
+        skip_ws(&mut i);
+        if i >= len {
+            return None;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+}
+
 fn shift_source_map(map: &str, lines: usize) -> Option<String> {
+    if let Some(insert_at) = find_top_level_mappings_string(map) {
+        let mut out = String::with_capacity(map.len() + lines);
+        out.push_str(&map[..insert_at]);
+        for _ in 0..lines {
+            out.push(';');
+        }
+        out.push_str(&map[insert_at..]);
+        return Some(out);
+    }
     let mut value: Value = serde_json::from_str(map).ok()?;
     let mappings = value.get("mappings").and_then(Value::as_str)?.to_owned();
     *value.get_mut("mappings")? = Value::String(format!("{}{mappings}", ";".repeat(lines)));
     serde_json::to_string(&value).ok()
+}
+
+struct ReexportClause {
+    statement: String,
+    exports: FxHashSet<String>,
+}
+
+struct IndexCatalog {
+    core_body: String,
+    reexports: Vec<ReexportClause>,
+    all_exports: FxHashSet<String>,
+}
+
+fn index_catalog() -> &'static IndexCatalog {
+    static CATALOG: OnceLock<IndexCatalog> = OnceLock::new();
+    CATALOG.get_or_init(build_index_catalog)
+}
+
+fn build_index_catalog() -> IndexCatalog {
+    let source = TSX_FILES[0].1;
+    let mut core_lines = Vec::new();
+    let mut reexports = Vec::new();
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("export * from \"./")
+            && let Some(module) = rest.strip_suffix("\";")
+        {
+            let mut exports = FxHashSet::default();
+            let mut visited = FxHashSet::default();
+            collect_module_exports(module, &mut exports, &mut visited);
+            reexports
+                .push(ReexportClause { statement: format!("export * from \"../../nsh-motion/{module}\";"), exports });
+            continue;
+        }
+        if trimmed.starts_with("export {") || trimmed.starts_with("export type {") {
+            let mut block = String::from(line);
+            if !trimmed.contains('}') {
+                for next in lines.by_ref() {
+                    block.push('\n');
+                    block.push_str(next);
+                    if next.contains('}') {
+                        break;
+                    }
+                }
+            }
+            if let Some(from_idx) = block.find("} from \"./") {
+                let brace_start = block.find('{').unwrap_or(0) + 1;
+                let inner = &block[brace_start..from_idx];
+                let mut exports = FxHashSet::default();
+                collect_braced_exports(inner, &mut exports);
+                reexports.push(ReexportClause {
+                    statement: block.replace("from \"./", "from \"../../nsh-motion/"),
+                    exports,
+                });
+                continue;
+            }
+            core_lines.push(block.replace("from \"./", "from \"../../nsh-motion/"));
+            continue;
+        }
+        core_lines.push(line.replace("from \"./", "from \"../../nsh-motion/"));
+    }
+    let core_body = core_lines.join("\n");
+    let mut all_exports = FxHashSet::default();
+    collect_source_exports(&core_body, &mut all_exports);
+    for clause in &reexports {
+        all_exports.extend(clause.exports.iter().cloned());
+    }
+    IndexCatalog { core_body, reexports, all_exports }
+}
+
+fn find_tsx_module(module: &str) -> Option<&'static str> {
+    let ts = format!("{module}.ts");
+    let tsx = format!("{module}.tsx");
+    TSX_FILES.iter().find(|(name, _)| *name == ts || *name == tsx).map(|(_, src)| *src)
+}
+
+fn collect_module_exports(module: &str, out: &mut FxHashSet<String>, visited: &mut FxHashSet<String>) {
+    if !visited.insert(module.to_owned()) {
+        return;
+    }
+    let Some(source) = find_tsx_module(module) else {
+        return;
+    };
+    collect_source_exports(source, out);
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("export * from \"./")
+            && let Some(sub) = rest.strip_suffix("\";")
+        {
+            collect_module_exports(sub, out, visited);
+        }
+    }
+}
+
+fn collect_source_exports(source: &str, out: &mut FxHashSet<String>) {
+    let mut lines = source.lines();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.strip_prefix("export ") else {
+            continue;
+        };
+        let rest = rest.strip_prefix("declare ").unwrap_or(rest);
+        let rest = rest.strip_prefix("async ").unwrap_or(rest);
+        for keyword in ["function ", "const ", "let ", "var ", "class ", "type ", "interface ", "enum "] {
+            if let Some(after) = rest.strip_prefix(keyword) {
+                let name: String =
+                    after.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
+                if !name.is_empty() {
+                    out.insert(name);
+                }
+                break;
+            }
+        }
+        if rest.starts_with('{') || rest.starts_with("type {") {
+            let mut block = String::from(rest);
+            if !block.contains('}') {
+                for next in lines.by_ref() {
+                    block.push(' ');
+                    block.push_str(next);
+                    if next.contains('}') {
+                        break;
+                    }
+                }
+            }
+            if let (Some(start), Some(end)) = (block.find('{'), block.find('}')) {
+                collect_braced_exports(&block[start + 1..end], out);
+            }
+        }
+    }
+}
+
+fn collect_braced_exports(inner: &str, out: &mut FxHashSet<String>) {
+    for part in inner.split(',') {
+        let item = part.trim();
+        let item = item.strip_prefix("type ").map_or(item, str::trim);
+        if item.is_empty() {
+            continue;
+        }
+        let exported = item.split_once(" as ").map_or(item, |(_, alias)| alias).trim();
+        if !exported.is_empty() {
+            out.insert(exported.to_owned());
+        }
+    }
+}
+
+fn collect_braced_imports(inner: &str, out: &mut FxHashSet<String>) -> bool {
+    for part in inner.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let item = item.strip_prefix("type ").map_or(item, str::trim);
+        let imported = item.split_once(" as ").map_or(item, |(orig, _)| orig).trim();
+        if imported.is_empty() || !imported.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$') {
+            return false;
+        }
+        out.insert(imported.to_owned());
+    }
+    true
+}
+
+const MAX_SCAN_FILE_BYTES: usize = 2 << 20;
+
+fn tailored_index(entry: &Path) -> Option<String> {
+    let catalog = index_catalog();
+    let mut needed = FxHashSet::default();
+    let mut visited = FxHashSet::default();
+    let mut queue = VecDeque::new();
+    queue.push_back(entry.to_path_buf());
+
+    while let Some(file) = queue.pop_front() {
+        let key = canonical(&file).unwrap_or(file);
+        if !visited.insert(key.clone()) {
+            continue;
+        }
+        let meta = std::fs::metadata(&key).ok()?;
+        if meta.len() as usize > MAX_SCAN_FILE_BYTES {
+            return None;
+        }
+        let source = std::fs::read_to_string(&key).ok()?;
+        let parent = key.parent().unwrap_or(Path::new("."));
+        if !scan_module_imports(&source, parent, catalog, &mut needed, &mut queue) {
+            return None;
+        }
+    }
+
+    let mut out = String::with_capacity(catalog.core_body.len() + 512);
+    out.push_str(&catalog.core_body);
+    out.push('\n');
+    for clause in &catalog.reexports {
+        if needed.iter().any(|name| clause.exports.contains(name)) {
+            out.push_str(&clause.statement);
+            out.push('\n');
+        }
+    }
+    Some(out)
+}
+
+#[derive(Clone, Debug)]
+enum Token {
+    Ident(String),
+    Str(String),
+    Punct(char),
+}
+
+fn lex_code(source: &str) -> Option<Vec<Token>> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut tokens = Vec::new();
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 >= len {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'/' && regex_allowed(tokens.last()) {
+            let saved = i;
+            i += 1;
+            let mut in_class = false;
+            let mut closed = false;
+            while i < len {
+                if bytes[i] == b'\n' {
+                    break;
+                }
+                if !in_class && bytes[i] == b'/' {
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'[' {
+                    in_class = true;
+                } else if bytes[i] == b']' {
+                    in_class = false;
+                }
+                i += 1;
+            }
+            if closed {
+                i += 1;
+                while i < len && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                tokens.push(Token::Punct('/'));
+                continue;
+            }
+            i = saved + 1;
+            tokens.push(Token::Punct('/'));
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            let start = i;
+            while i < len && bytes[i] != quote {
+                if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                    return None;
+                }
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            if i >= len {
+                return None;
+            }
+            let text = source.get(start..i)?.to_owned();
+            i += 1;
+            tokens.push(Token::Str(text));
+            continue;
+        }
+        if b == b'`' {
+            i += 1;
+            while i < len && bytes[i] != b'`' {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+                    i += 2;
+                    let mut depth = 1usize;
+                    while i < len && depth > 0 {
+                        match bytes[i] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            b'\\' => i += 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            if i >= len {
+                return None;
+            }
+            i += 1;
+            tokens.push(Token::Punct('`'));
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                i += 1;
+            }
+            tokens.push(Token::Ident(source[start..i].to_owned()));
+            continue;
+        }
+        tokens.push(Token::Punct(b as char));
+        i += 1;
+    }
+    Some(tokens)
+}
+
+fn regex_allowed(prev: Option<&Token>) -> bool {
+    match prev {
+        None => true,
+        Some(Token::Punct(ch)) => {
+            matches!(
+                ch,
+                '(' | '[' | '{' | ',' | ':' | ';' | '=' | '!' | '&' | '|' | '?' | '+' | '-' | '*' | '%' | '~' | '^'
+            )
+        }
+        Some(Token::Ident(word)) => {
+            matches!(
+                word.as_str(),
+                "return"
+                    | "throw"
+                    | "case"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "in"
+                    | "of"
+                    | "instanceof"
+                    | "new"
+                    | "else"
+                    | "do"
+            )
+        }
+        Some(Token::Str(_)) => false,
+    }
+}
+
+fn scan_module_imports(
+    source: &str,
+    dir: &Path,
+    catalog: &IndexCatalog,
+    needed: &mut FxHashSet<String>,
+    queue: &mut VecDeque<PathBuf>,
+) -> bool {
+    let Some(tokens) = lex_code(source) else {
+        return false;
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(&tokens[i], Token::Ident(s) if s == "require")
+            && matches!(tokens.get(i + 1), Some(Token::Punct('(')))
+            && (i == 0 || !matches!(tokens.get(i - 1), Some(Token::Punct('.'))))
+        {
+            return false;
+        }
+        let is_import = matches!(&tokens[i], Token::Ident(s) if s == "import");
+        let is_export = matches!(&tokens[i], Token::Ident(s) if s == "export");
+        if !is_import && !is_export {
+            i += 1;
+            continue;
+        }
+        if is_import && matches!(tokens.get(i + 1), Some(Token::Punct('('))) {
+            return false;
+        }
+        if is_import && matches!(tokens.get(i + 1), Some(Token::Punct('.'))) {
+            i += 2;
+            continue;
+        }
+        if is_import && let Some(Token::Str(spec)) = tokens.get(i + 1) {
+            if !handle_specifier(spec, dir, queue) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        let start = i + 1;
+        let mut j = start;
+        let mut depth = 0usize;
+        let mut from_pos = None;
+        while j < tokens.len() {
+            match &tokens[j] {
+                Token::Punct('{') => depth += 1,
+                Token::Punct('}') => depth = depth.saturating_sub(1),
+                Token::Punct(';') if depth == 0 => break,
+                Token::Ident(s) if depth == 0 && s == "from" => {
+                    if matches!(tokens.get(j + 1), Some(Token::Str(_))) {
+                        from_pos = Some(j);
+                        break;
+                    }
+                }
+                Token::Ident(s)
+                    if depth == 0
+                        && matches!(
+                            s.as_str(),
+                            "function" | "const" | "let" | "var" | "class" | "interface" | "enum"
+                        ) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let Some(from_idx) = from_pos else {
+            i += 1;
+            continue;
+        };
+        let Some(Token::Str(spec)) = tokens.get(from_idx + 1) else {
+            i = from_idx + 1;
+            continue;
+        };
+        if spec == "nsh-motion" {
+            let clause = &tokens[start..from_idx];
+            if clause.iter().any(|t| matches!(t, Token::Punct('*'))) {
+                return false;
+            }
+            let brace_open = clause.iter().position(|t| matches!(t, Token::Punct('{')));
+            let brace_close = clause.iter().rposition(|t| matches!(t, Token::Punct('}')));
+            let (Some(open), Some(close)) = (brace_open, brace_close) else {
+                return false;
+            };
+            let before = &clause[..open];
+            if !(before.is_empty() || matches!(before, [Token::Ident(s)] if s == "type")) {
+                return false;
+            }
+            let mut inner = String::new();
+            for token in &clause[open + 1..close] {
+                match token {
+                    Token::Ident(s) => {
+                        if !inner.is_empty() && !inner.ends_with(',') {
+                            inner.push(' ');
+                        }
+                        inner.push_str(s);
+                    }
+                    Token::Punct(',') => inner.push(','),
+                    _ => return false,
+                }
+            }
+            let mut imported = FxHashSet::default();
+            if !collect_braced_imports(&inner, &mut imported) {
+                return false;
+            }
+            for name in imported {
+                if !catalog.all_exports.contains(&name) {
+                    return false;
+                }
+                needed.insert(name);
+            }
+        } else if !handle_specifier(spec, dir, queue) {
+            return false;
+        }
+        i = from_idx + 2;
+    }
+    true
+}
+
+fn handle_specifier(spec: &str, dir: &Path, queue: &mut VecDeque<PathBuf>) -> bool {
+    if spec == "nsh"
+        || spec == "nsh-motion"
+        || spec == "nsh-motion/player"
+        || spec == "nsh-webgpu"
+        || spec.starts_with("nsh:")
+        || spec.starts_with("nsh/")
+    {
+        return true;
+    }
+    if !(spec.starts_with("./") || spec.starts_with("../")) {
+        return false;
+    }
+    let Some(resolved) = resolve_local_import(dir, spec) else {
+        return false;
+    };
+    if is_script_file(&resolved) {
+        queue.push_back(resolved);
+    }
+    true
+}
+
+fn is_script_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
+    )
+}
+
+fn resolve_local_import(dir: &Path, spec: &str) -> Option<PathBuf> {
+    let base = dir.join(spec);
+    if base.is_file() {
+        return Some(base);
+    }
+    for ext in [".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs"] {
+        let mut os = base.as_os_str().to_os_string();
+        os.push(ext);
+        let with_ext = PathBuf::from(os);
+        if with_ext.is_file() {
+            return Some(with_ext);
+        }
+    }
+    if base.is_dir() {
+        for index in ["index.tsx", "index.ts", "index.jsx", "index.js"] {
+            let candidate = base.join(index);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 // why: QuickJS seeds Math.random from the wall clock, which would make frames differ between runs.
@@ -574,6 +1259,11 @@ mod tests {
         assert_eq!(shifted["mappings"], json!(";;;;;;;;;;AAAA;AACA"));
         assert_eq!(shifted["sources"], json!(["video.tsx"]));
         assert_eq!(shift_source_map("not JSON", 1), None);
+
+        let with_content = r#"{"version":3,"sources":["video.tsx"],"sourcesContent":["const s = '\"mappings\":\"fake\"';"],"mappings":"AAAA"}"#;
+        let shifted2: Value = serde_json::from_str(&shift_source_map(with_content, 3).expect("a map")).expect("JSON");
+        assert_eq!(shifted2["mappings"], json!(";;;AAAA"));
+        assert_eq!(shifted2["sourcesContent"], json!(["const s = '\"mappings\":\"fake\"';"]));
     }
 
     #[test]
@@ -619,5 +1309,112 @@ mod tests {
             PathBuf::from(r"\\srv\share\video.tsx")
         );
         assert_eq!(strip_verbatim(PathBuf::from("/app/video.tsx")), PathBuf::from("/app/video.tsx"));
+    }
+
+    #[test]
+    fn tailored_index_includes_only_referenced_submodules_and_falls_back_conservatively() {
+        let dir = tempfile::tempdir().unwrap();
+        let simple = dir.path().join("simple.tsx");
+        std::fs::write(
+            &simple,
+            r#"import { mount, View } from "nsh";
+import { Composition, useCurrentFrame } from "nsh-motion";
+mount(() => <Composition id="c" width={320} height={180} fps={30} durationInFrames={10} component={() => <View />} />);
+"#,
+        )
+        .unwrap();
+        let slim = super::tailored_index(&simple).expect("simple entry gets a tailored index");
+        assert!(!slim.contains("./geo"), "unused geo module is omitted");
+        assert!(!slim.contains("./charts"), "unused charts module is omitted");
+        assert!(!slim.contains("./three"), "unused three module is omitted");
+
+        let three = dir.path().join("three.tsx");
+        std::fs::write(
+            &three,
+            r#"import { mount } from "nsh";
+import { Composition, Scene3D, Mesh, type Camera3D } from "nsh-motion";
+mount(() => <Composition id="c" width={320} height={180} fps={30} durationInFrames={10} component={() => <Scene3D width={10} height={10} camera={{ position: [0,0,5], target: [0,0,0] }}><Mesh geometry="box" /></Scene3D>} />);
+"#,
+        )
+        .unwrap();
+        let slim_3d = super::tailored_index(&three).expect("3D entry gets a tailored index");
+        assert!(slim_3d.contains("../../nsh-motion/three"), "used three module is kept");
+        assert!(!slim_3d.contains("./geo"), "unused geo module is omitted");
+        assert!(!slim_3d.contains("./charts"), "unused charts module is omitted");
+
+        let helper = dir.path().join("helper.tsx");
+        std::fs::write(&helper, r#"import { BarChart } from "nsh-motion"; export const chart = BarChart;"#).unwrap();
+        let multi = dir.path().join("multi.tsx");
+        std::fs::write(
+            &multi,
+            r#"import { Composition } from "nsh-motion";
+import { chart } from "./helper";
+export { Composition, chart };
+"#,
+        )
+        .unwrap();
+        let slim_multi = super::tailored_index(&multi).expect("local imports are followed");
+        assert!(slim_multi.contains("../../nsh-motion/charts"), "helper's charts import is included");
+        assert!(!slim_multi.contains("./geo"), "unused geo module is omitted");
+
+        let star = dir.path().join("star.tsx");
+        std::fs::write(&star, r#"import * as M from "nsh-motion"; export default M;"#).unwrap();
+        assert!(super::tailored_index(&star).is_none(), "namespace import falls back to full index");
+
+        let unknown = dir.path().join("unknown.tsx");
+        std::fs::write(&unknown, r#"import { DoesNotExist } from "nsh-motion"; export default DoesNotExist;"#).unwrap();
+        assert!(super::tailored_index(&unknown).is_none(), "unknown symbol falls back to full index");
+
+        let multiline = dir.path().join("multiline.tsx");
+        std::fs::write(
+            &multiline,
+            "import { mount, Text, View } from \"nsh\";\n\
+import { Composition, Scene3D, Mesh } from \"nsh-motion\";\n\
+const re = /[\"']/g;\n\
+function Comp() {\n\
+  return (\n\
+    <View>\n\
+      <Text>{re.source}</Text>\n\
+      <Scene3D width={10} height={10} camera={{ position: [0,0,5], target: [0,0,0] }}>\n\
+        <Mesh geometry=\"box\" />\n\
+      </Scene3D>\n\
+    </View>\n\
+  );\n\
+}\n\
+mount(() => <Composition id=\"c\" width={320} height={180} fps={30} durationInFrames={10} component={Comp} />);\n",
+        )
+        .unwrap();
+        let slim_ml = super::tailored_index(&multiline).expect("multiline JSX with regex gets a tailored index");
+        assert!(slim_ml.contains("../../nsh-motion/three"));
+        assert!(!slim_ml.contains("./geo"));
+
+        let external = dir.path().join("external.tsx");
+        std::fs::write(
+            &external,
+            r#"import { foo } from "some-pkg"; import { Composition } from "nsh-motion"; export { foo, Composition };"#,
+        )
+        .unwrap();
+        assert!(super::tailored_index(&external).is_none(), "external package import falls back to full index");
+
+        let cjs = dir.path().join("cjs.tsx");
+        std::fs::write(&cjs, r#"const m = require("nsh-motion"); export default m;"#).unwrap();
+        assert!(super::tailored_index(&cjs).is_none(), "CommonJS require falls back to full index");
+
+        let jsx_apostrophes = dir.path().join("apostrophes.tsx");
+        std::fs::write(
+            &jsx_apostrophes,
+            "import { mount, Text, View } from \"nsh\";\n\
+import { Composition } from \"nsh-motion\";\n\
+function Comp() {\n\
+  return <View><Text>don't</Text>\n\
+  <Text>can't</Text></View>;\n\
+}\n\
+mount(() => <Composition id=\"c\" width={10} height={10} fps={30} durationInFrames={1} component={Comp} />);\n",
+        )
+        .unwrap();
+        assert!(
+            super::tailored_index(&jsx_apostrophes).is_none(),
+            "multiline unclosed quotes from JSX apostrophes fall back safely instead of swallowing lines"
+        );
     }
 }

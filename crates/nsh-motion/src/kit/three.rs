@@ -113,7 +113,7 @@ fn outline_custom(
 
 fn outline_registered(text: &str, spec: &TextSpec<'_>, kit: &Kit) -> Result<Vec<Vec<f32>>, String> {
     let family = spec.family.unwrap_or("Inter");
-    let fonts = kit.fonts.get().ok_or_else(|| "Text3D needs the renderer's fonts, and this run has none".to_owned())?;
+    let fonts = kit.fonts().ok_or_else(|| "Text3D needs the renderer's fonts, and this run has none".to_owned())?;
     let line_step = spec.size * spec.line_height;
     let mut contours = Vec::new();
     for (line_index, raw_line) in text.split('\n').enumerate() {
@@ -172,7 +172,7 @@ mod tests {
         let three = Arc::new(ThreeScenes::new(assets.clone()));
         let fonts = OnceLock::new();
         if with_fonts {
-            let _ = fonts.set(Arc::new(FontRegistry::new(false)));
+            let _ = fonts.set(crate::kit::SharedFonts::from_registry(Arc::new(FontRegistry::new(false))));
         }
         Kit { assets, three, fonts, answers: Default::default() }
     }

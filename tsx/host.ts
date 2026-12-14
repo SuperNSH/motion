@@ -72,6 +72,22 @@ host.on("nsh-motion:resolve", (value: unknown) => {
 });
 export const resolveRequest = resolveRequested;
 
+let audioPass = false;
+host.on("nsh-motion:audio-pass", (value: unknown) => {
+  audioPass = value === true;
+});
+host.on("nsh-motion:audio-sweep", (value: unknown) => {
+  if (Array.isArray(value) && value.length === 2) {
+    const start = Number(value[0]);
+    const end = Number(value[1]);
+    for (let frame = start; frame < end; frame++) currentFrame.set(frame);
+  }
+});
+
+export function isAudioPass(): boolean {
+  return audioPass;
+}
+
 let metadataTokens = 0;
 
 export function nextMetadataToken(): number {

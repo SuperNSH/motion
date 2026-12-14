@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
-    Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak,
+    Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak,
     atomic::{AtomicUsize, Ordering},
 };
 
@@ -36,8 +36,31 @@ struct GpuPictures {
     prune_at: usize,
 }
 
+struct LazyScene {
+    description: Arc<str>,
+    assets: Arc<SceneAssets>,
+    parsed: OnceLock<Result<Arc<Scene>, String>>,
+}
+
+impl LazyScene {
+    fn new(description: Arc<str>, assets: Arc<SceneAssets>) -> Self {
+        Self { description, assets, parsed: OnceLock::new() }
+    }
+
+    fn get(&self) -> Result<Arc<Scene>, String> {
+        self.parsed
+            .get_or_init(|| {
+                let mut loader = SharedLoader { assets: &self.assets };
+                nsh_motion_3d::parse_scene(&self.description, &mut loader)
+                    .map(Arc::new)
+                    .map_err(|error| error.message().to_owned())
+            })
+            .clone()
+    }
+}
+
 struct GpuPicture {
-    scene: Arc<Scene>,
+    scene: Arc<LazyScene>,
     width: u32,
     height: u32,
     texture: OnceLock<Result<wgpu::Texture, String>>,
@@ -50,6 +73,40 @@ impl Drop for GpuPicture {
         {
             renderer.recycle(texture);
         }
+    }
+}
+
+pub(crate) fn prepare_list(list: &DisplayList) -> Result<(), Error> {
+    let mut failure: Option<Error> = None;
+    list.visit(&mut |item| {
+        if failure.is_some() {
+            return;
+        }
+        let DisplayItem::Image(image) = item else {
+            return;
+        };
+        if !image.key.starts_with(RESOLVED) {
+            return;
+        }
+        let Some(pixels) = &image.pixels else {
+            return;
+        };
+        let picture = GPU_PICTURES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .held
+            .get(&(Arc::as_ptr(pixels) as usize))
+            .filter(|(held, _)| held.upgrade().is_some_and(|held| Arc::ptr_eq(&held, pixels)))
+            .map(|(_, picture)| picture.clone());
+        if let Some(picture) = picture
+            && let Err(message) = picture.scene.get()
+        {
+            failure = Some(Error::invalid(message));
+        }
+    });
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -69,6 +126,7 @@ impl TextureSource for ThreeTextures {
 }
 
 fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu::Texture, String> {
+    let scene = picture.scene.get()?;
     let renderer = RENDERER
         .get_or_init(|| {
             GpuRenderer::new(shared.device(), shared.queue()).map(Arc::new).map_err(|error| error.message().to_owned())
@@ -77,12 +135,12 @@ fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu
     // why: the encode lock is taken inside the queue lock, never the other way, so Vulkan workers cannot deadlock.
     let _queue = shared.lock_queue();
     let image = renderer
-        .encode_and_submit(&picture.scene, picture.width, picture.height)
+        .encode_and_submit(&scene, picture.width, picture.height)
         .map_err(|error| error.message().to_owned())?;
     Ok(image.texture)
 }
 
-fn hold_for_gpu(pixels: &Arc<Pixels>, scene: Arc<Scene>) {
+fn hold_for_gpu(pixels: &Arc<Pixels>, scene: Arc<LazyScene>) {
     let mut pictures = GPU_PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
     if pictures.held.len() >= pictures.prune_at {
         pictures.held.retain(|_, (held, _)| held.strong_count() > 0);
@@ -143,40 +201,49 @@ impl<V> Lru<V> {
     }
 }
 
-pub(crate) struct ThreeScenes {
+struct SceneAssets {
     assets: Arc<AssetResolver>,
+    outlines: RwLock<FxHashMap<String, Outline>>,
+    meshes: Mutex<MeshCache>,
+    models: RwLock<HashMap<String, Arc<Vec<ModelPart>>>>,
+    textures: RwLock<HashMap<String, Arc<Texture>>>,
+}
+
+impl SceneAssets {
+    fn new(assets: Arc<AssetResolver>) -> Self {
+        Self {
+            assets,
+            outlines: RwLock::default(),
+            meshes: Mutex::new(MeshCache::new(MAX_MESHES)),
+            models: RwLock::default(),
+            textures: RwLock::default(),
+        }
+    }
+}
+
+pub(crate) struct ThreeScenes {
+    scene_assets: Arc<SceneAssets>,
     state: Mutex<State>,
     rendering: Arc<AtomicUsize>,
     cpu_renders: Arc<AtomicUsize>,
 }
 
+#[derive(Default)]
 struct State {
     descriptions: Lru<Arc<str>>,
     description_bytes: usize,
+    slots: FxHashMap<String, (String, Arc<str>)>,
     rendered: Lru<Arc<Pixels>>,
-    outlines: FxHashMap<String, Outline>,
-    meshes: MeshCache,
-    models: HashMap<String, Arc<Vec<ModelPart>>>,
-    textures: HashMap<String, Arc<Texture>>,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            descriptions: Lru::default(),
-            description_bytes: 0,
-            rendered: Lru::default(),
-            outlines: FxHashMap::default(),
-            meshes: MeshCache::new(MAX_MESHES),
-            models: HashMap::new(),
-            textures: HashMap::new(),
-        }
-    }
 }
 
 impl ThreeScenes {
     pub(crate) fn new(assets: Arc<AssetResolver>) -> Self {
-        Self { assets, state: Mutex::new(State::default()), rendering: Arc::default(), cpu_renders: Arc::default() }
+        Self {
+            scene_assets: Arc::new(SceneAssets::new(assets)),
+            state: Mutex::new(State::default()),
+            rendering: Arc::default(),
+            cpu_renders: Arc::default(),
+        }
     }
 
     pub(crate) fn store(&self, scene: &str) -> Result<String, Error> {
@@ -196,11 +263,45 @@ impl ThreeScenes {
         Ok(hash)
     }
 
+    pub(crate) fn store_slot(&self, id: &str, scene: &str) -> Result<String, Error> {
+        if scene.len() > MAX_SCENE_BYTES {
+            return Err(Error::invalid(format!(
+                "Scene3D: a scene of {} bytes is over the {MAX_SCENE_BYTES} limit: lower the Surface3D steps",
+                scene.len()
+            )));
+        }
+        let hash = blake3::hash(scene.as_bytes()).to_hex().to_string();
+        let mut state = self.lock();
+        let description = if let Some(existing) = state.descriptions.get(&hash).cloned() {
+            existing
+        } else {
+            let shared: Arc<str> = Arc::from(scene);
+            state.add_description_arc(hash.clone(), shared.clone());
+            shared
+        };
+        state.slots.insert(id.to_owned(), (hash.clone(), description));
+        Ok(hash)
+    }
+
+    pub(crate) fn drop_slot(&self, id: &str) {
+        self.lock().slots.remove(id);
+    }
+
     pub(crate) fn store_outline(&self, contours: Vec<Vec<Vec2>>) -> String {
         let id = blake3::Hash::from_bytes(nsh_motion_3d::contours_key(&contours)).to_hex().to_string();
         // why: JS keeps a mounted Text3D's handle, so an outline stays until the ThreeScenes of its render drops.
-        self.lock().outlines.entry(id.clone()).or_insert_with(|| contours.into());
+        self.scene_assets
+            .outlines
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id.clone())
+            .or_insert_with(|| contours.into());
         id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn description_count(&self) -> usize {
+        self.lock().descriptions.len()
     }
 
     pub(crate) fn resolve(&self, list: &mut DisplayList) -> Result<(), Error> {
@@ -227,8 +328,11 @@ impl ThreeScenes {
 
     fn resolve_image(&self, image: &mut ImageItem, pixel_ratio: f32) -> Result<(), Error> {
         if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
-            if let Some(hash) = picture_hash(&image.key) {
-                self.lock().descriptions.touch(hash);
+            if let Some(token) = picture_hash(&image.key) {
+                let slot_key = slot_token(token);
+                let mut state = self.lock();
+                let hash = state.slots.get(slot_key).map(|(hash, _)| hash.clone());
+                state.descriptions.touch(hash.as_deref().unwrap_or(token));
             }
             image.key = Arc::from("nsh-motion-3d:unseen");
             image.pixels =
@@ -236,44 +340,43 @@ impl ThreeScenes {
             return Ok(());
         }
         let rest = image.key.strip_prefix(CARRIER).unwrap_or_default().to_owned();
-        let (hash, size) =
+        let (token, size) =
             rest.split_once('/').ok_or_else(|| Error::invalid("a 3D picture has no scene hash and size"))?;
         let (width, height) = parse_size(size)?;
         let (width, height) = (device_pixels(width, pixel_ratio), device_pixels(height, pixel_ratio));
-        let pixels = self.picture(hash, width, height)?;
+        let (hash, pixels) = self.resolve_picture(token, width, height)?;
         image.key = Arc::from(format!("{RESOLVED}{hash}@{width}x{height}"));
         image.natural_size = Some(Size::new(width as f32, height as f32));
         image.pixels = Some(pixels);
         Ok(())
     }
 
-    fn picture(&self, hash: &str, width: u32, height: u32) -> Result<Arc<Pixels>, Error> {
-        let key = format!("{hash}@{width}x{height}");
+    #[cfg(test)]
+    fn picture(&self, token: &str, width: u32, height: u32) -> Result<Arc<Pixels>, Error> {
+        self.resolve_picture(token, width, height).map(|(_, pixels)| pixels)
+    }
+
+    fn resolve_picture(&self, token: &str, width: u32, height: u32) -> Result<(String, Arc<Pixels>), Error> {
         let mut guard = self.lock();
         let state = &mut *guard;
-        state.descriptions.touch(hash);
-        if let Some(pixels) = state.rendered.get(&key) {
-            return Ok(pixels.clone());
-        }
-        let description = state
-            .descriptions
-            .get(hash)
-            .cloned()
-            .ok_or_else(|| Error::invalid("a 3D picture names a scene that was not stored"))?;
-        let mut loader = Loader {
-            assets: &self.assets,
-            models: &mut state.models,
-            textures: &mut state.textures,
-            outlines: Some(&mut state.outlines),
-            meshes: Some(&mut state.meshes),
+        let slot_key = slot_token(token);
+        let (hash, slot_description) = match state.slots.get(slot_key) {
+            Some((hash, description)) => (hash.clone(), Some(description.clone())),
+            None => (token.to_owned(), None),
         };
-        let scene = Arc::new(
-            nsh_motion_3d::parse_scene(&description, &mut loader).map_err(|error| Error::invalid(error.message()))?,
-        );
+        state.descriptions.touch(&hash);
+        let key = format!("{hash}@{width}x{height}");
+        if let Some(pixels) = state.rendered.get(&key) {
+            return Ok((hash, pixels.clone()));
+        }
+        let description = slot_description
+            .or_else(|| state.descriptions.get(&hash).cloned())
+            .ok_or_else(|| Error::invalid("a 3D picture names a scene that was not stored"))?;
+        let scene = Arc::new(LazyScene::new(description, self.scene_assets.clone()));
         let (rendering, cpu_renders) = (self.rendering.clone(), self.cpu_renders.clone());
         let on_cpu = scene.clone();
         let rgba = PixelBytes::lazy(move || {
-            let scene = on_cpu;
+            let scene = on_cpu.get()?;
             cpu_renders.fetch_add(1, Ordering::Relaxed);
             let busy = rendering.fetch_add(1, Ordering::Relaxed) + 1;
             let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -287,14 +390,18 @@ impl ThreeScenes {
         while state.rendered.len() > MAX_RENDERED {
             state.rendered.pop_oldest();
         }
-        Ok(pixels)
+        Ok((hash, pixels))
     }
 }
 
 impl State {
     fn add_description(&mut self, hash: String, scene: &str) {
+        self.add_description_arc(hash, Arc::from(scene));
+    }
+
+    fn add_description_arc(&mut self, hash: String, scene: Arc<str>) {
         self.description_bytes += scene.len();
-        self.descriptions.insert(hash, Arc::from(scene));
+        self.descriptions.insert(hash, scene);
         while self.descriptions.len() > MAX_DESCRIPTIONS || self.description_bytes > MAX_DESCRIPTION_BYTES {
             let Some(text) = self.descriptions.pop_oldest() else {
                 break;
@@ -302,6 +409,10 @@ impl State {
             self.description_bytes -= text.len();
         }
     }
+}
+
+fn slot_token(token: &str) -> &str {
+    token.split_once('_').map_or(token, |(slot, _)| slot)
 }
 
 fn picture_hash(key: &str) -> Option<&str> {
@@ -323,12 +434,8 @@ fn parse_size(size: &str) -> Result<(u32, u32), Error> {
     Ok((width, height))
 }
 
-struct Loader<'a> {
-    assets: &'a AssetResolver,
-    models: &'a mut HashMap<String, Arc<Vec<ModelPart>>>,
-    textures: &'a mut HashMap<String, Arc<Texture>>,
-    outlines: Option<&'a mut FxHashMap<String, Outline>>,
-    meshes: Option<&'a mut MeshCache>,
+struct SharedLoader<'a> {
+    assets: &'a SceneAssets,
 }
 
 fn read(assets: &AssetResolver, src: &str) -> nsh_motion_3d::Result<Vec<u8>> {
@@ -336,33 +443,48 @@ fn read(assets: &AssetResolver, src: &str) -> nsh_motion_3d::Result<Vec<u8>> {
     std::fs::read(&path).map_err(|error| nsh_motion_3d::Error::new(format!("reading {}: {error}", path.display())))
 }
 
-impl Assets for Loader<'_> {
+impl Assets for SharedLoader<'_> {
     fn model(&mut self, src: &str) -> nsh_motion_3d::Result<Arc<Vec<ModelPart>>> {
-        if let Some(parts) = self.models.get(src) {
+        if let Some(parts) = self.assets.models.read().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(parts.clone());
         }
-        let parts = Arc::new(nsh_motion_3d::load_gltf(&read(self.assets, src)?)?);
-        self.models.insert(src.to_owned(), parts.clone());
-        Ok(parts)
+        let parts = Arc::new(nsh_motion_3d::load_gltf(&read(&self.assets.assets, src)?)?);
+        Ok(self
+            .assets
+            .models
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(src.to_owned())
+            .or_insert(parts)
+            .clone())
     }
 
     fn texture(&mut self, src: &str) -> nsh_motion_3d::Result<Arc<Texture>> {
-        if let Some(texture) = self.textures.get(src) {
+        if let Some(texture) = self.assets.textures.read().unwrap_or_else(PoisonError::into_inner).get(src) {
             return Ok(texture.clone());
         }
-        let texture = Arc::new(Texture::from_encoded(&read(self.assets, src)?)?);
-        self.textures.insert(src.to_owned(), texture.clone());
-        Ok(texture)
+        let texture = Arc::new(Texture::from_encoded(&read(&self.assets.assets, src)?)?);
+        Ok(self
+            .assets
+            .textures
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(src.to_owned())
+            .or_insert(texture)
+            .clone())
     }
 
     fn font(&mut self, src: &str) -> nsh_motion_3d::Result<Vec<u8>> {
-        read(self.assets, src)
+        read(&self.assets.assets, src)
     }
 
     fn outline(&mut self, id: &str) -> nsh_motion_3d::Result<Outline> {
-        self.outlines
-            .as_mut()
-            .and_then(|outlines| outlines.get(id).cloned())
+        self.assets
+            .outlines
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned()
             .ok_or_else(|| nsh_motion_3d::Error::new(format!("Text3D: the outline {id} is no longer held")))
     }
 
@@ -371,10 +493,7 @@ impl Assets for Loader<'_> {
         key: MeshKey,
         build: &mut dyn FnMut() -> nsh_motion_3d::Result<Mesh>,
     ) -> nsh_motion_3d::Result<Arc<Mesh>> {
-        match self.meshes.as_mut() {
-            Some(meshes) => meshes.get_or_build(key, build),
-            None => build().map(Arc::new),
-        }
+        self.assets.meshes.lock().unwrap_or_else(PoisonError::into_inner).get_or_build(key, build)
     }
 }
 
@@ -543,15 +662,7 @@ mod tests {
         for n in 1..=300 {
             scenes.store_outline(outline(n));
         }
-        let mut guard = scenes.lock();
-        let state = &mut *guard;
-        let mut loader = super::Loader {
-            assets: &scenes.assets,
-            models: &mut state.models,
-            textures: &mut state.textures,
-            outlines: Some(&mut state.outlines),
-            meshes: None,
-        };
+        let mut loader = super::SharedLoader { assets: &scenes.scene_assets };
         let held = loader.outline(&first).expect("handle 0 resolves after 300 more outlines");
         assert_eq!(held[0][1], Vec2::new(1.0, 0.0));
     }
@@ -571,15 +682,7 @@ mod tests {
             )
         };
         let parse = |json: &str| {
-            let mut guard = scenes.lock();
-            let state = &mut *guard;
-            let mut loader = super::Loader {
-                assets: &scenes.assets,
-                models: &mut state.models,
-                textures: &mut state.textures,
-                outlines: Some(&mut state.outlines),
-                meshes: Some(&mut state.meshes),
-            };
+            let mut loader = super::SharedLoader { assets: &scenes.scene_assets };
             nsh_motion_3d::parse_scene(json, &mut loader).expect("the scene parses")
         };
         let (first, second) = (parse(&describe(0.0)), parse(&describe(1.0)));
@@ -600,8 +703,6 @@ mod tests {
 
     #[test]
     fn loader_decodes_png_jpeg_and_webp_textures() {
-        use std::collections::HashMap;
-
         use nsh_media::{Frame, FrameSize, encode_jpeg, encode_png};
         use nsh_motion_3d::Assets as _;
         use skia_safe::{AlphaType, ColorType, Data, ImageInfo, images, webp_encoder};
@@ -616,22 +717,65 @@ mod tests {
         let webp = webp_encoder::encode_image(None, &image, &options).expect("webp");
         std::fs::write(dir.path().join("tex.webp"), webp.as_bytes()).unwrap();
 
-        let assets = AssetResolver::new(dir.path(), &[]).expect("resolver");
-        let mut models = HashMap::new();
-        let mut textures = HashMap::new();
-        let mut loader = super::Loader {
-            assets: &assets,
-            models: &mut models,
-            textures: &mut textures,
-            outlines: None,
-            meshes: None,
-        };
+        let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("resolver"));
+        let scene_assets = super::SceneAssets::new(assets);
+        let mut loader = super::SharedLoader { assets: &scene_assets };
 
         for name in ["tex.png", "tex.jpg", "tex.webp"] {
             let loaded = loader.texture(name).expect("decodes encoded texture");
             assert_eq!((loaded.width, loaded.height), (2, 2));
             let again = loader.texture(name).expect("reuses cached texture");
             assert!(Arc::ptr_eq(&loaded, &again));
+        }
+    }
+
+    #[test]
+    fn store_slot_maps_slot_ids_to_content_hashes_and_deduplicates_equal_scenes() {
+        let (_dir, scenes) = scenes();
+        let hash1 = scenes.store_slot("s1", EMPTY_SCENE).expect("stores s1");
+        let hash2 = scenes.store_slot("s2", EMPTY_SCENE).expect("stores s2");
+        assert_eq!(hash1, hash2);
+
+        let mut list1 = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+        list1.push(carrier("s1", 16, 12, true));
+        scenes.resolve(&mut list1).expect("resolves s1");
+
+        let mut list2 = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+        list2.push(carrier("s2", 16, 12, true));
+        scenes.resolve(&mut list2).expect("resolves s2");
+
+        let DisplayItem::Image(first) = &list1.items()[0] else { panic!("image") };
+        let DisplayItem::Image(second) = &list2.items()[0] else { panic!("image") };
+        assert_eq!(first.key, second.key);
+        assert!(first.key.contains(&hash1), "resolved key uses content hash: {}", first.key);
+        assert!(Arc::ptr_eq(first.pixels.as_ref().unwrap(), second.pixels.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn parallel_picture_parsing_produces_identical_pixels_across_threads() {
+        use nsh_scene::display::Pixels;
+
+        let (_dir, scenes) = scenes();
+        let scenes = Arc::new(scenes);
+        let hashes: Vec<String> = (0..8)
+            .map(|i| {
+                let json = PBR_SCENE.replace("0.4,1.2,4.6", &format!("{:.2},1.2,4.6", 0.4 + i as f32 * 0.1));
+                scenes.store(&json).expect("stored")
+            })
+            .collect();
+        let resolved: Vec<Arc<Pixels>> = hashes.iter().map(|h| scenes.picture(h, 32, 24).expect("picture")).collect();
+        let handles: Vec<_> = resolved
+            .into_iter()
+            .map(|pixels| std::thread::spawn(move || pixels.rgba.load().expect("renders").to_vec()))
+            .collect();
+        let outputs: Vec<Vec<u8>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for (i, h) in hashes.iter().enumerate() {
+            let (_dir2, fresh) = self::scenes();
+            let json = PBR_SCENE.replace("0.4,1.2,4.6", &format!("{:.2},1.2,4.6", 0.4 + i as f32 * 0.1));
+            let fresh_hash = fresh.store(&json).expect("stored");
+            assert_eq!(&fresh_hash, h);
+            let serial = fresh.picture(&fresh_hash, 32, 24).expect("picture").rgba.load().expect("renders").to_vec();
+            assert_eq!(outputs[i], serial, "parallel frame {i} matches serial render");
         }
     }
 }
