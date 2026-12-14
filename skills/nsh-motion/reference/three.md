@@ -37,7 +37,7 @@ All child props are read when the scene paints, so reactive expressions (`rotati
 - **Ease camera sweeps:** Never run `turntable` or `orbit` at flat constant speed (reads as a screensaver). Pass an eased frame via `interpolate(..., Easing.inOut(Easing.cubic))` and turn `45°–150°` rather than spinning endlessly.
 
 ### Physical Lighting Calibration
-- **Key light:** One shadow-casting `<Light type="directional" intensity={2.2–2.8} position={[4, 7, 4]} />` (only the first directional light casts the 2048x2048 PCF shadow map).
+- **Key light:** One shadow-casting `<Light type="directional" intensity={2.2–2.8} position={[4, 7, 4]} />` (only the first directional light casts the PCF shadow map; default `2048x2048`, configurable via `shadowMapSize` `64..4096`).
 - **Ambient fill:** Subtle `<Light type="ambient" intensity={0.15–0.35} />` so dark studio troughs stay rich.
 - **Rim & accent point/spot lights:** Point and spot lights use **physical inverse-square attenuation** (`intensity / distance²`). At `3–4` world units from the subject, use **`intensity` `12–20`** (e.g., cool `#38bdf8` rim left-back + warm `#f59e0b` rim right-back) so colored specular highlights read cleanly on metals and clearcoat. Intensities of `1–2` at distance `4` are practically invisible (`2 / 16 = 0.125`).
 - **Tone mapping:** `"aces"` (default, filmic AP1 RRT+ODT, rich contrast on dark studio scenes), `"neutral"` (Khronos PBR Neutral, preserves brand hues on light grounds, crushes darks below `#505050`), `"linear"` (exact hex match for unlit/emissive graphics). Multiply `exposure` (default `1`) to fine-tune.
@@ -144,7 +144,7 @@ mount(() => <Composition id="studio" width={1920} height={1080} fps={30} duratio
 
 ## 6. Limits
 
-- One 2048x2048 shadow map for the first directional light; point and spot lights do not cast shadows. Wireframe and transparent meshes do not cast shadows.
+- One shadow map for the first directional light (default `2048x2048`, configurable via `shadowMapSize` `64..4096`); point and spot lights do not cast shadows. Wireframe and transparent meshes do not cast shadows.
 - Scene description cap: 8 MiB per scene (~3 `Surface3D` grids of 256 steps); store retains the 128 most recent scenes up to 64 MiB.
 - Camera view parallel to `up` automatically falls back to `Z` (or `X`), so straight-down top views render cleanly.
 - Live preview draws an empty box for `<Scene3D>`; use `nsh-motion still` or `preview --exact` to view 3D frames.
