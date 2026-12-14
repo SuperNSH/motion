@@ -148,7 +148,7 @@ export {
 } from "./styles";
 export { ThemeProvider, type ThemeProviderProps } from "./theme";
 export { AnimatedImage, useMediaInfo, Video, type AnimatedImageProps, type MediaInfo, type VideoProps, type VideoSource } from "./video";
-export { kitCall, useKit } from "./kit";
+export { kitCall, readGzipText, useGzipText, useKit } from "./kit";
 export type { LoopVolumeCurveBehavior, SoundProps, VoiceDuck } from "./gain";
 
 export type CompositionProps<P extends object = Record<string, unknown>> = {

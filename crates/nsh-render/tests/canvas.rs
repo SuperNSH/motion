@@ -1413,3 +1413,72 @@ fn svg_text_with_system_fonts_still_uses_bundled_fonts() {
 
     assert_eq!(system_out, bundled_out, "--system-fonts must still render bundled SVG fonts identically");
 }
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).expect("gzip write");
+    encoder.finish().expect("gzip finish")
+}
+
+fn bytes_image_list(key: &str, data: Vec<u8>, width: f32, height: f32) -> DisplayList {
+    let mut list = DisplayList::new(ListSize::new(width, height), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Image(Box::new(ImageItem {
+        rect: Rect::new(0.0, 0.0, width, height),
+        radii: Radii::default(),
+        key: Arc::from(key),
+        data: Some(Arc::from(data)),
+        fit: ImageFit::Contain,
+        natural_size: None,
+        position_x: AxisPosition::CENTER,
+        position_y: AxisPosition::CENTER,
+        opacity: 1.0,
+        tint: None,
+        blur: 0.0,
+        pixels: None,
+    })));
+    list
+}
+
+#[test]
+fn svgz_renders_identically_to_uncompressed_svg() {
+    let simple = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80">
+        <rect x="0" y="0" width="40" height="80" fill="#ff2020"/>
+        <rect x="40" y="0" width="40" height="80" fill="#2040ff"/>
+    </svg>"##;
+    let plain_list = svg_image_list("memory://svgz-plain", simple, 80.0, 80.0);
+    let gz_list = bytes_image_list("memory://svgz-compressed.svgz", gzip_bytes(simple.as_bytes()), 80.0, 80.0);
+
+    let mut plain_painter = Painter::new();
+    assert!(plain_painter.preload(&plain_list).is_empty());
+    let mut plain_out = vec![0u8; 80 * 80 * 4];
+    plain_painter.paint(&plain_list, &mut plain_out).expect("plain svg paint");
+
+    let mut gz_painter = Painter::new();
+    let preload_errors = gz_painter.preload(&gz_list);
+    assert!(preload_errors.is_empty(), "svgz preload failed: {preload_errors:?}");
+    let mut gz_out = vec![0u8; 80 * 80 * 4];
+    gz_painter.paint(&gz_list, &mut gz_out).expect("svgz paint");
+    assert_eq!(gz_out, plain_out, "svgz pixels must match uncompressed svg");
+}
+
+#[test]
+fn svgz_rejects_invalid_gzip_and_oversized_payloads() {
+    let corrupt = bytes_image_list("memory://corrupt.svgz", vec![0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff, 0xff], 32.0, 32.0);
+    let mut painter = Painter::new();
+    let corrupt_errors = painter.preload(&corrupt);
+    assert_eq!(corrupt_errors.len(), 1, "corrupt svgz must error cleanly");
+
+    let mut huge = Vec::with_capacity((33 << 20) + 128);
+    huge.extend_from_slice(br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!--"#);
+    huge.resize((33 << 20) + 64, b' ');
+    huge.extend_from_slice(b"--></svg>");
+    let oversized = bytes_image_list("memory://bomb.svgz", gzip_bytes(&huge), 32.0, 32.0);
+    let bomb_errors = painter.preload(&oversized);
+    assert_eq!(bomb_errors.len(), 1, "oversized svgz must be rejected");
+    assert!(
+        bomb_errors[0].to_string().contains("limit") || bomb_errors[0].to_string().contains("33554432"),
+        "error should mention the size limit: {}",
+        bomb_errors[0]
+    );
+}

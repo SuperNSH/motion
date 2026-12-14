@@ -7,7 +7,9 @@
 //! canvas's own device matrix and the transform starts at the pixel ratio.
 
 use std::{
+    borrow::Cow,
     f32::consts::{FRAC_PI_2, PI, TAU},
+    io::Read,
     sync::Arc,
 };
 
@@ -54,11 +56,22 @@ pub(crate) struct SvgImage {
     pub(crate) encoded: usize,
 }
 
-pub(crate) fn svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
-    if bytes.starts_with(&[0x1f, 0x8b]) {
-        return Err("gzip-compressed SVG (.svgz) is not supported".to_string());
+const MAX_SVGZ_BYTES: usize = 32 << 20;
+
+pub(crate) fn decompress_svgz(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut decoder = flate2::read::GzDecoder::new(bytes).take(MAX_SVGZ_BYTES as u64 + 1);
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).map_err(|error| format!("invalid gzip-compressed SVG (.svgz): {error}"))?;
+    if out.len() > MAX_SVGZ_BYTES {
+        return Err(format!("gzip-compressed SVG (.svgz) exceeds the {MAX_SVGZ_BYTES} byte limit"));
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| "an SVG is not UTF-8 text".to_string())?;
+    Ok(out)
+}
+
+pub(crate) fn svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
+    let bytes: Cow<'_, [u8]> =
+        if bytes.starts_with(&[0x1f, 0x8b]) { Cow::Owned(decompress_svgz(bytes)?) } else { Cow::Borrowed(bytes) };
+    let text = std::str::from_utf8(&bytes).map_err(|_| "an SVG is not UTF-8 text".to_string())?;
     if !needs_skia_svg(text)
         && let Ok(drawing) = nsh_core::svg::drawing(text)
         && let Some(fit) = drawing.fit()
@@ -72,7 +85,7 @@ pub(crate) fn svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
             encoded: bytes.len(),
         });
     }
-    skia_svg_image(bytes)
+    skia_svg_image(&bytes)
 }
 
 fn needs_skia_svg(text: &str) -> bool {

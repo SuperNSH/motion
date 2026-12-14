@@ -1794,7 +1794,7 @@ impl Painter {
                 Cow::Owned(bytes)
             }
         };
-        if nsh_core::svg::sniff(&bytes) {
+        if bytes.starts_with(&[0x1f, 0x8b]) || nsh_core::svg::sniff(&bytes) {
             return canvas::svg_image(&bytes).map(|svg| Asset::Svg(Arc::new(svg)));
         }
         Image::from_encoded(Data::new_copy(&bytes))

@@ -3608,6 +3608,8 @@ fn bundle_needs_clock_for_audio(bundle: &Bundle) -> bool {
                 || line.contains("nsh-motion:delay-render")
                 || line.contains("useKit")
                 || line.contains("kitCall")
+                || line.contains("readGzipText")
+                || line.contains("useGzipText")
                 || line.contains("useMediaInfo")
                 || line.contains("useAudioData")
                 || line.contains("useBeats")

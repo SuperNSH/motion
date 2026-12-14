@@ -13,6 +13,7 @@ use crate::assets::AssetResolver;
 pub(crate) mod audio;
 mod code;
 mod fonts;
+mod gzip;
 mod lottie;
 mod media;
 mod tex;
@@ -30,6 +31,7 @@ const SHARED_CALLS: &[&str] = &[
     "tex-layout",
     "media-info",
     "lottie-load",
+    "read-gzip-text",
 ];
 
 const FONT_SHARED_CALLS: &[&str] = &["measure-text", "text-units", "fit-text", "text-fit"];
@@ -154,7 +156,7 @@ impl Kit {
     }
 
     fn run(&self, name: &str, args: &Value) -> Result<Value, String> {
-        [text::run, audio::run, code::run, media::run, fonts::run, lottie::run, tex::run, three::run]
+        [text::run, audio::run, code::run, media::run, fonts::run, gzip::run, lottie::run, tex::run, three::run]
             .iter()
             .find_map(|module| module(name, args, self))
             .unwrap_or_else(|| Err(format!("nsh-motion has no `{name}`")))
@@ -261,5 +263,60 @@ mod tests {
             kit.answer("tex-layout", &json!({ "source": "x^2" })),
             Ok(json!({ "width": 0.0, "height": 0.0, "depth": 0.0, "paths": [] }))
         );
+    }
+
+    #[test]
+    fn read_gzip_text_decompresses_caches_confines_and_bounds() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("a temp dir");
+        std::fs::write(dir.path().join("nsh.json"), "{}").expect("an app file");
+        let outside = tempfile::tempdir().expect("an outside dir");
+
+        let gzip = |data: &[u8]| -> Vec<u8> {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(data).expect("write");
+            enc.finish().expect("finish")
+        };
+
+        let sample = dir.path().join("world.paths.gz");
+        std::fs::write(&sample, gzip(b"M 0 0 L 10 10 Z")).expect("write gz");
+        let outside_file = outside.path().join("secret.gz");
+        std::fs::write(&outside_file, gzip(b"secret")).expect("write outside");
+        let bad_file = dir.path().join("corrupt.gz");
+        std::fs::write(&bad_file, b"not gzip at all").expect("write corrupt");
+        let bomb_file = dir.path().join("bomb.gz");
+        let huge = vec![b'a'; (32 << 20) + 64];
+        std::fs::write(&bomb_file, gzip(&huge)).expect("write bomb");
+        let non_utf8_file = dir.path().join("binary.gz");
+        std::fs::write(&non_utf8_file, gzip(&[0xff, 0xfe, 0xfd])).expect("write binary");
+
+        let answers = KitAnswers::default();
+        let (first, second) = (kit(dir.path()), kit(dir.path()));
+        first.share_answers(answers.clone());
+        second.share_answers(answers);
+
+        let args = json!({ "src": "world.paths.gz" });
+        assert_eq!(first.answer("read-gzip-text", &args), Ok(json!("M 0 0 L 10 10 Z")));
+        std::fs::remove_file(&sample).expect("remove after cache");
+        assert_eq!(second.answer("read-gzip-text", &args), Ok(json!("M 0 0 L 10 10 Z")));
+
+        let escape_rel =
+            first.answer("read-gzip-text", &json!({ "src": "../escape.gz" })).expect_err("relative escape");
+        assert!(escape_rel.contains("outside") || escape_rel.contains("escapes"), "{escape_rel}");
+
+        let escape_abs = first
+            .answer("read-gzip-text", &json!({ "src": outside_file.to_string_lossy() }))
+            .expect_err("absolute escape");
+        assert!(escape_abs.contains("outside") || escape_abs.contains("escapes"), "{escape_abs}");
+
+        let corrupt_err = first.answer("read-gzip-text", &json!({ "src": "corrupt.gz" })).expect_err("corrupt");
+        assert!(corrupt_err.contains("gzip"), "{corrupt_err}");
+
+        let bomb_err = first.answer("read-gzip-text", &json!({ "src": "bomb.gz" })).expect_err("bomb");
+        assert!(bomb_err.contains("limit"), "{bomb_err}");
+
+        let utf8_err = first.answer("read-gzip-text", &json!({ "src": "binary.gz" })).expect_err("non-utf8");
+        assert!(utf8_err.contains("UTF-8"), "{utf8_err}");
     }
 }
