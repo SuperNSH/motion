@@ -143,7 +143,9 @@ pub(crate) fn project(
                 vertices: corners.map(|corner| corner.vertex),
                 material: tri.material,
                 back: area > 0.0,
-                transparent: material.is_transparent(),
+                transparent: material.is_transparent()
+                    || (material.alpha_mode == AlphaMode::Auto
+                        && corners.iter().any(|corner| corner.vertex.color.w < 1.0)),
                 inv_area: 1.0 / area,
                 heights,
                 bounds: [min_x as u32, min_y as u32, max_x as u32, max_y as u32],

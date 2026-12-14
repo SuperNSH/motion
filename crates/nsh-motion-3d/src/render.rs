@@ -111,7 +111,9 @@ fn ingest_mesh(
             color: mesh.colors.get(index).copied().unwrap_or(Vec4::ONE) * tint,
         })
         .collect();
-    let casts_shadow = !material.is_transparent() && !material.wireframe && material.cast_shadow;
+    let has_alpha =
+        material.alpha_mode == crate::scene::AlphaMode::Auto && (tint.w < 1.0 || mesh.colors.iter().any(|c| c.w < 1.0));
+    let casts_shadow = !material.is_transparent() && !has_alpha && !material.wireframe && material.cast_shadow;
     for face in mesh.indices.as_chunks::<3>().0 {
         let order = if mirrored { [face[0], face[2], face[1]] } else { [face[0], face[1], face[2]] };
         let mut vertices = order.map(|index| world[index as usize]);

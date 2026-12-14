@@ -725,6 +725,7 @@ impl GpuRenderer {
         let mut draw_bytes: Vec<u8> = Vec::with_capacity(scene.objects.len() * alignment as usize);
         let mut instance_floats: Vec<f32> = Vec::new();
         let mut pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline> = FxHashMap::default();
+        let has_normal_transparent = scene_has_normal_transparent(scene);
         let mut cache_hit_all = true;
         {
             let cache = self.cache_read();
@@ -805,7 +806,23 @@ impl GpuRenderer {
                         if mesh.indices.is_empty() || instances.is_empty() {
                             continue;
                         }
-                        if material.is_transparent() && material.blending != Blending::Additive {
+                        if instanced_uses_world_transparent(mesh, material, instances, has_normal_transparent) {
+                            if material.shadow_catcher.is_some() && scene.shadows {
+                                match cache.get_bounds(mesh) {
+                                    Some(Some([min, max])) => {
+                                        for inst in instances {
+                                            let combined = *matrix * inst.matrix;
+                                            check_transform(&combined)?;
+                                            shadow_boxes.push(BoundBox { min, max, matrix: combined, caster: false });
+                                        }
+                                    }
+                                    Some(None) => {}
+                                    None => {
+                                        cache_hit_all = false;
+                                        break;
+                                    }
+                                }
+                            }
                             continue;
                         }
                         let casts_shadow = !material.is_transparent() && !material.wireframe && material.cast_shadow;
@@ -926,7 +943,17 @@ impl GpuRenderer {
                         if mesh.indices.is_empty() || instances.is_empty() {
                             continue;
                         }
-                        if material.is_transparent() && material.blending != Blending::Additive {
+                        if instanced_uses_world_transparent(mesh, material, instances, has_normal_transparent) {
+                            if material.shadow_catcher.is_some()
+                                && scene.shadows
+                                && let Some([min, max]) = cache.mesh_bounds(mesh)
+                            {
+                                for inst in instances {
+                                    let combined = *matrix * inst.matrix;
+                                    check_transform(&combined)?;
+                                    shadow_boxes.push(BoundBox { min, max, matrix: combined, caster: false });
+                                }
+                            }
                             continue;
                         }
                         let casts_shadow = !material.is_transparent() && !material.wireframe && material.cast_shadow;
@@ -980,8 +1007,7 @@ impl GpuRenderer {
                 Object::InstancedMesh { mesh, matrix, material, instances }
                     if !mesh.indices.is_empty()
                         && !instances.is_empty()
-                        && material.is_transparent()
-                        && material.blending != Blending::Additive =>
+                        && instanced_uses_world_transparent(mesh, material, instances, has_normal_transparent) =>
                 {
                     let index = intern_material(&mut world_materials, material);
                     for inst in instances {
@@ -1869,6 +1895,9 @@ impl Lane {
         if self.draw_groups.len() >= 128 {
             self.draw_groups
                 .retain(|_, (held, _)| held.iter().all(|h| h.as_ref().is_none_or(|w| w.strong_count() > 0)));
+            if self.draw_groups.len() >= 128 {
+                self.draw_groups.clear();
+            }
         }
         let held = std::array::from_fn(|i| maps.textures[i].as_ref().map(|(arc, _)| Arc::downgrade(arc)));
         self.draw_groups.insert(key, (held, group.clone()));
@@ -2331,6 +2360,37 @@ fn instance_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &ATTRIBUTES,
     }
+}
+
+fn scene_has_normal_transparent(scene: &Scene) -> bool {
+    scene.objects.iter().any(|object| match object {
+        Object::Mesh { mesh, material, .. } => {
+            !mesh.indices.is_empty() && material.is_transparent() && material.blending != Blending::Additive
+        }
+        Object::InstancedMesh { mesh, material, instances, .. } => {
+            !mesh.indices.is_empty()
+                && !instances.is_empty()
+                && material.blending != Blending::Additive
+                && (material.is_transparent()
+                    || (material.alpha_mode == AlphaMode::Auto
+                        && (mesh.colors.iter().any(|c| c.w < 1.0) || instances.iter().any(|i| i.color.w < 1.0))))
+        }
+        Object::Line { color, .. } => color.w < 1.0,
+    })
+}
+
+fn instanced_uses_world_transparent(
+    mesh: &Mesh,
+    material: &Material,
+    instances: &[Instance],
+    has_normal_transparent: bool,
+) -> bool {
+    if material.blending == Blending::Additive {
+        return has_normal_transparent;
+    }
+    material.is_transparent()
+        || (material.alpha_mode == AlphaMode::Auto
+            && (mesh.colors.iter().any(|c| c.w < 1.0) || instances.iter().any(|inst| inst.color.w < 1.0)))
 }
 
 fn push_instanced_draws(
@@ -3701,5 +3761,43 @@ mod tests {
                 "aa={antialias} blue bloom halo corrupted: bright={bright_blue}, halo={halo_blue}, center_b={center_b}"
             );
         }
+    }
+
+    #[test]
+    fn draw_groups_cache_never_exceeds_hard_cap_with_live_textures() {
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let renderer = GpuRenderer::new(&device, &queue).expect("a renderer");
+        let plane = Arc::new(primitive("plane", &[0.2, 0.2]).expect("plane"));
+        let textures: Vec<Arc<crate::Texture>> = (0..140u8)
+            .map(|i| Arc::new(crate::Texture::from_srgb_rgba8(1, 1, &[i, 255 - i, 128, 255]).expect("tex")))
+            .collect();
+        let mut scene = Scene::default();
+        scene.environment = crate::Environment::None;
+        scene.antialias = 1;
+        scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
+        scene.objects = textures
+            .iter()
+            .enumerate()
+            .map(|(i, tex)| {
+                let mut mat = Material::default();
+                mat.texture = Some(tex.clone());
+                mat.unlit = true;
+                Object::Mesh {
+                    mesh: plane.clone(),
+                    matrix: Mat4::from_translation(Vec3::new(
+                        (i % 14) as f32 * 0.2 - 1.3,
+                        (i / 14) as f32 * 0.2 - 1.0,
+                        0.0,
+                    )),
+                    material: mat,
+                }
+            })
+            .collect();
+        renderer.encode_and_submit(&scene, 64, 64).expect("renders");
+        let lanes = renderer.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+        let lane = lanes.front().expect("lane");
+        assert!(lane.draw_groups.len() <= 128, "draw_groups exceeded hard cap: {}", lane.draw_groups.len());
     }
 }

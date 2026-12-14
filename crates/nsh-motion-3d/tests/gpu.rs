@@ -550,3 +550,103 @@ fn env_intensity_scales_environment_ibl_on_cpu_and_gpu() -> Result<()> {
     assert!(center(&two_gpu) > center(&one_gpu) + 20, "envIntensity 2 is brighter than 1");
     Ok(())
 }
+
+#[test]
+fn instanced_auto_per_instance_alpha_and_additive_over_translucent_match_cpu() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.antialias = 1;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.background = Some(Vec4::new(0.1, 0.2, 0.8, 1.0));
+    scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+    scene.camera.target = Vec3::ZERO;
+    scene.lights = vec![light(LightKind::Ambient, Vec3::ZERO, 1.0, Vec3::ONE)];
+
+    let mut auto_mat = Material::default();
+    auto_mat.color = Vec4::ONE;
+    auto_mat.unlit = true;
+    auto_mat.alpha_mode = AlphaMode::Auto;
+
+    let mut glass_mat = Material::default();
+    glass_mat.color = srgb_color(0.1, 0.85, 0.2).extend(0.5);
+    glass_mat.unlit = true;
+    glass_mat.alpha_mode = AlphaMode::Blend;
+
+    let mut add_mat = Material::default();
+    add_mat.color = srgb_color(0.8, 0.2, 0.1).extend(0.6);
+    add_mat.unlit = true;
+    add_mat.blending = Blending::Additive;
+
+    scene.objects = vec![
+        mesh("plane", &[1.6, 1.6], Mat4::from_translation(Vec3::new(0.7, 0.0, 0.0)), glass_mat)?,
+        Object::InstancedMesh {
+            mesh: Arc::new(primitive("plane", &[1.2, 1.2])?),
+            matrix: Mat4::IDENTITY,
+            material: auto_mat,
+            instances: vec![Instance {
+                matrix: Mat4::from_translation(Vec3::new(-0.8, 0.0, 0.3)),
+                color: srgb_color(1.0, 0.1, 0.1).extend(0.4),
+            }],
+        },
+        Object::InstancedMesh {
+            mesh: Arc::new(primitive("plane", &[0.9, 0.9])?),
+            matrix: Mat4::IDENTITY,
+            material: add_mat,
+            instances: vec![
+                Instance { matrix: Mat4::from_translation(Vec3::new(0.5, 0.0, -0.4)), color: Vec4::ONE },
+                Instance { matrix: Mat4::from_translation(Vec3::new(0.9, 0.0, 0.4)), color: Vec4::ONE },
+            ],
+        },
+    ];
+
+    let cpu = render(&scene, 160, 120, 2)?;
+    let gpu = gpu_image(&device, &queue, &scene, 160, 120);
+    let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 160, 120));
+    eprintln!("instanced alpha + additive order: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 40.0 && similar >= 0.995, "instanced alpha/additive parity: {db:.2} dB, SSIM {similar:.5}");
+
+    let left_px = &gpu.rgba[((60 * 160 + 48) * 4) as usize..][..4];
+    assert!(
+        left_px[2] > 100 && left_px[0] > 100,
+        "per-instance alpha=0.4 blends red over blue background instead of overwriting: {left_px:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn instanced_shadow_catcher_expands_shadow_bounds_on_gpu() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.shadows = true;
+    scene.antialias = 1;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.background = None;
+    scene.camera.position = Vec3::new(0.0, 7.0, 0.01);
+    scene.camera.target = Vec3::ZERO;
+    scene.lights = vec![light(LightKind::Directional, Vec3::new(6.0, 1.5, 0.0), 2.0, Vec3::ONE)];
+    let mut catcher = Material::default();
+    catcher.shadow_catcher = Some(0.8);
+    catcher.cast_shadow = false;
+    scene.objects = vec![
+        mesh("sphere", &[0.4], Mat4::from_translation(Vec3::new(1.5, 0.8, 0.0)), material(Vec4::ONE, 0.0, 0.9))?,
+        Object::InstancedMesh {
+            mesh: Arc::new(primitive("plane", &[10.0, 10.0])?),
+            matrix: Mat4::IDENTITY,
+            material: catcher,
+            instances: vec![Instance { matrix: Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2), color: Vec4::ONE }],
+        },
+    ];
+    let cpu = render(&scene, 96, 96, 2)?;
+    let gpu = gpu_image(&device, &queue, &scene, 96, 96);
+    let db = psnr(&cpu.rgba, &gpu.rgba);
+    assert!(db >= 35.0, "instanced shadow catcher matches CPU: {db:.2} dB");
+    let shadow_hits = gpu.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 120 && p[0] < 10).count();
+    assert!(shadow_hits > 10, "instanced catcher draws cast shadow at shallow angle: {shadow_hits}");
+    Ok(())
+}
