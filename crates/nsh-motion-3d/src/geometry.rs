@@ -16,6 +16,18 @@ struct Args<'a> {
 }
 
 impl Args<'_> {
+    fn non_negative(&self, index: usize, default: f32) -> Result<f32> {
+        let value = self.values.get(index).copied().unwrap_or(default);
+        if value.is_finite() && value >= 0.0 {
+            Ok(value)
+        } else {
+            Err(Error::new(format!(
+                "geometry \"{}\" needs a non-negative argument {index}, not {value}",
+                self.geometry
+            )))
+        }
+    }
+
     fn positive(&self, index: usize, default: f32) -> Result<f32> {
         let value = self.values.get(index).copied().unwrap_or(default);
         if value.is_finite() && value > 0.0 {
@@ -67,6 +79,7 @@ pub fn primitive(kind: &str, args: &[f32]) -> Result<Mesh> {
         "torus" => torus(args.positive(0, 1.0)?, args.positive(1, 0.35)?),
         "icosahedron" => icosahedron(args.positive(0, 1.0)?, args.detail(1)?),
         "torusKnot" => torus_knot(&args)?,
+        "ring" => ring(args.non_negative(0, 0.5)?, args.positive(1, 1.0)?, args.count(2, 32)?)?,
         other => return Err(Error::new(format!("unknown geometry \"{other}\""))),
     };
     mesh.check()?;
@@ -108,6 +121,367 @@ pub fn surface(columns: u32, rows: u32, positions: &[Vec3], colors: Option<Vec<V
     }
     mesh.check()?;
     Ok(mesh)
+}
+
+pub fn ring(inner_radius: f32, outer_radius: f32, segments: u32) -> Result<Mesh> {
+    if !(inner_radius.is_finite() && inner_radius >= 0.0) {
+        return Err(Error::new(format!("ring innerRadius must be 0 or more, not {inner_radius}")));
+    }
+    if !(outer_radius.is_finite() && outer_radius > inner_radius) {
+        return Err(Error::new(format!(
+            "ring outerRadius {outer_radius} must be greater than innerRadius {inner_radius}"
+        )));
+    }
+    if !(3..=512).contains(&segments) {
+        return Err(Error::new(format!("ring segments must be from 3 to 512, not {segments}")));
+    }
+    let mut mesh = Mesh::default();
+    let ratio = inner_radius / outer_radius;
+    for i in 0..=segments {
+        let angle = i as f32 / segments as f32 * TAU;
+        let (sin, cos) = angle.sin_cos();
+        mesh.positions.push(Vec3::new(inner_radius * cos, inner_radius * sin, 0.0));
+        mesh.normals.push(Vec3::Z);
+        mesh.uvs.push(Vec2::new(0.5 + 0.5 * ratio * cos, 0.5 - 0.5 * ratio * sin));
+        mesh.positions.push(Vec3::new(outer_radius * cos, outer_radius * sin, 0.0));
+        mesh.normals.push(Vec3::Z);
+        mesh.uvs.push(Vec2::new(0.5 + 0.5 * cos, 0.5 - 0.5 * sin));
+    }
+    for i in 0..segments {
+        let base = i * 2;
+        push_quad(&mut mesh, base, base + 1, base + 3, base + 2);
+    }
+    let mesh = finish(mesh);
+    mesh.check()?;
+    Ok(mesh)
+}
+
+pub fn lathe_mesh(
+    points: &[Vec2],
+    segments: u32,
+    phi_start: f32,
+    phi_length: f32,
+    colors: Option<&[Vec4]>,
+) -> Result<Mesh> {
+    if points.len() < 2 {
+        return Err(Error::new("lathe needs at least 2 profile points"));
+    }
+    if points.iter().any(|p| !p.is_finite() || p.x < 0.0) {
+        return Err(Error::new("lathe points must be finite with non-negative radius"));
+    }
+    if !(3..=512).contains(&segments) {
+        return Err(Error::new(format!("lathe segments must be from 3 to 512, not {segments}")));
+    }
+    if !phi_start.is_finite() || !(phi_length.is_finite() && phi_length > 0.0) {
+        return Err(Error::new("lathe phiStart must be finite and phiLength must be above 0"));
+    }
+    let columns = segments + 1;
+    let total_vertices = points.len() * columns as usize;
+    if let Some(c) = colors
+        && c.len() != points.len()
+        && c.len() != total_vertices
+    {
+        return Err(Error::new(format!(
+            "lathe colors must have {} (per-ring) or {total_vertices} (per-vertex) entries, not {}",
+            points.len(),
+            c.len()
+        )));
+    }
+    let signed: f32 = points.windows(2).map(|w| (w[0].x + w[1].x) * (w[1].y - w[0].y)).sum();
+    let sign = if signed >= 0.0 { 1.0 } else { -1.0 };
+    let seg_normals: Vec<Vec2> = points
+        .windows(2)
+        .map(|w| {
+            let d = w[1] - w[0];
+            Vec2::new(d.y * sign, -d.x * sign).normalize_or_zero()
+        })
+        .collect();
+    let mut profile_normals = Vec::with_capacity(points.len());
+    for i in 0..points.len() {
+        let prev = if i > 0 { seg_normals[i - 1] } else { Vec2::ZERO };
+        let next = if i < seg_normals.len() { seg_normals[i] } else { Vec2::ZERO };
+        let combined = if prev.length_squared() > 0.0 && next.length_squared() > 0.0 {
+            if prev.dot(next) < -0.99 { next } else { (prev + next).normalize_or(next) }
+        } else if next.length_squared() > 0.0 {
+            next
+        } else if prev.length_squared() > 0.0 {
+            prev
+        } else {
+            Vec2::X
+        };
+        profile_normals.push(combined);
+    }
+    let mut arc = Vec::with_capacity(points.len());
+    let mut length = 0.0f32;
+    for (i, &p) in points.iter().enumerate() {
+        if i > 0 {
+            length += p.distance(points[i - 1]);
+        }
+        arc.push(length);
+    }
+    let total_arc = length.max(f32::MIN_POSITIVE);
+    let mut mesh = Mesh::default();
+    mesh.positions.reserve(total_vertices);
+    mesh.normals.reserve(total_vertices);
+    mesh.uvs.reserve(total_vertices);
+    if colors.is_some() {
+        mesh.colors.reserve(total_vertices);
+    }
+    for (row, (&pt, (&norm, &along))) in points.iter().zip(profile_normals.iter().zip(&arc)).enumerate() {
+        for col in 0..columns {
+            let u = col as f32 / segments as f32;
+            let angle = phi_start + u * phi_length;
+            let (sin, cos) = angle.sin_cos();
+            mesh.positions.push(Vec3::new(pt.x * cos, pt.y, pt.x * sin));
+            let n = Vec3::new(norm.x * cos, norm.y, norm.x * sin).normalize_or(Vec3::Y);
+            mesh.normals.push(n);
+            mesh.uvs.push(Vec2::new(u, along / total_arc));
+            if let Some(c) = colors {
+                let color = if c.len() == points.len() { c[row] } else { c[row * columns as usize + col as usize] };
+                mesh.colors.push(color);
+            }
+        }
+    }
+    for row in 0..points.len() as u32 - 1 {
+        for col in 0..segments {
+            let a = row * columns + col;
+            push_quad(&mut mesh, a, a + columns, a + columns + 1, a + 1);
+        }
+    }
+    let mesh = finish(mesh);
+    mesh.check()?;
+    Ok(mesh)
+}
+
+pub fn polygon(points: &[Vec2]) -> Result<Mesh> {
+    if points.iter().any(|p| !p.is_finite()) {
+        return Err(Error::new("polygon points must be finite"));
+    }
+    let mut pts: Vec<Vec2> = Vec::with_capacity(points.len());
+    for &p in points {
+        if pts.last().is_none_or(|prev| prev.distance_squared(p) > 1e-10) {
+            pts.push(p);
+        }
+    }
+    while pts.len() > 1 && pts.first().zip(pts.last()).is_some_and(|(a, b)| a.distance_squared(*b) <= 1e-10) {
+        pts.pop();
+    }
+    if pts.len() < 3 {
+        return Err(Error::new("polygon needs at least 3 distinct points"));
+    }
+    let area: f32 = pts.iter().zip(pts.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f32>() * 0.5;
+    if area.abs() <= 1e-12 {
+        return Err(Error::new("polygon has zero area"));
+    }
+    if area < 0.0 {
+        pts.reverse();
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &p in &pts {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    let span_x = (max_x - min_x).max(1e-6);
+    let span_y = (max_y - min_y).max(1e-6);
+    let mut mesh = Mesh::default();
+    for &p in &pts {
+        mesh.positions.push(Vec3::new(p.x, p.y, 0.0));
+        mesh.normals.push(Vec3::Z);
+        mesh.uvs.push(Vec2::new((p.x - min_x) / span_x, 1.0 - (p.y - min_y) / span_y));
+    }
+    let mut ring: Vec<u32> = (0..pts.len() as u32).collect();
+    let mut guard = ring.len() * ring.len() + 4;
+    while ring.len() > 3 && guard > 0 {
+        guard -= 1;
+        let n = ring.len();
+        let mut clipped = false;
+        for i in 0..n {
+            let prev = ring[(i + n - 1) % n];
+            let curr = ring[i];
+            let next = ring[(i + 1) % n];
+            let (a, b, c) = (pts[prev as usize], pts[curr as usize], pts[next as usize]);
+            if cross2(b - a, c - a) <= 1e-12 {
+                continue;
+            }
+            let has_inside = ring
+                .iter()
+                .any(|&idx| idx != prev && idx != curr && idx != next && point_in_tri(pts[idx as usize], a, b, c));
+            if !has_inside {
+                mesh.indices.extend_from_slice(&[prev, curr, next]);
+                ring.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if ring.len() == 3 {
+        mesh.indices.extend_from_slice(&[ring[0], ring[1], ring[2]]);
+    } else if ring.len() > 3 {
+        for i in 1..ring.len() - 1 {
+            mesh.indices.extend_from_slice(&[ring[0], ring[i], ring[i + 1]]);
+        }
+    }
+    let mesh = finish(mesh);
+    mesh.check()?;
+    Ok(mesh)
+}
+
+fn cross2(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+fn point_in_tri(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
+    let c0 = cross2(b - a, p - a);
+    let c1 = cross2(c - b, p - b);
+    let c2 = cross2(a - c, p - c);
+    c0 >= -1e-9 && c1 >= -1e-9 && c2 >= -1e-9
+}
+
+pub fn tube(
+    path: &[Vec3],
+    radius: f32,
+    tubular_segments: Option<u32>,
+    radial_segments: u32,
+    closed: bool,
+) -> Result<Mesh> {
+    let min_points = if closed { 3 } else { 2 };
+    if path.len() < min_points {
+        return Err(Error::new(format!("tube needs at least {min_points} path points")));
+    }
+    if path.iter().any(|p| !p.is_finite()) {
+        return Err(Error::new("tube path points must be finite"));
+    }
+    if !(radius.is_finite() && radius > 0.0) {
+        return Err(Error::new(format!("tube radius must be above 0, not {radius}")));
+    }
+    if !(3..=256).contains(&radial_segments) {
+        return Err(Error::new(format!("tube radialSegments must be from 3 to 256, not {radial_segments}")));
+    }
+    if let Some(segs) = tubular_segments
+        && !(1..=2048).contains(&segs)
+    {
+        return Err(Error::new(format!("tube tubularSegments must be from 1 to 2048, not {segs}")));
+    }
+    let mut raw: Vec<Vec3> = Vec::with_capacity(path.len() + usize::from(closed));
+    for &p in path {
+        if raw.last().is_none_or(|prev| prev.distance_squared(p) > 1e-12) {
+            raw.push(p);
+        }
+    }
+    if closed && raw.len() > 1 && raw.first().zip(raw.last()).is_some_and(|(a, b)| a.distance_squared(*b) <= 1e-12) {
+        raw.pop();
+    }
+    if raw.len() < min_points {
+        return Err(Error::new("tube path has too few distinct points"));
+    }
+    if closed {
+        raw.push(raw[0]);
+    }
+    let centers: Vec<Vec3> = match tubular_segments {
+        None => raw,
+        Some(segs) => resample_polyline(&raw, segs as usize),
+    };
+    let rings = centers.len() - 1;
+    let tangents: Vec<Vec3> = (0..=rings)
+        .map(|i| {
+            let dir = if closed && (i == 0 || i == rings) {
+                centers[1] - centers[rings - 1]
+            } else if i == 0 {
+                centers[1] - centers[0]
+            } else if i == rings {
+                centers[rings] - centers[rings - 1]
+            } else {
+                centers[i + 1] - centers[i - 1]
+            };
+            dir.try_normalize().unwrap_or(Vec3::Y)
+        })
+        .collect();
+    let first_t = tangents[0];
+    let helper = if first_t.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    let mut normal = first_t.cross(helper).normalize_or(Vec3::X);
+    let mut frames = Vec::with_capacity(rings + 1);
+    for i in 0..=rings {
+        let t = tangents[i];
+        if i > 0 {
+            let prev_t = tangents[i - 1];
+            let axis = prev_t.cross(t);
+            let axis_len = axis.length();
+            if axis_len > 1e-6 {
+                let axis = axis / axis_len;
+                let angle = prev_t.dot(t).clamp(-1.0, 1.0).acos();
+                let (s, c) = angle.sin_cos();
+                normal = normal * c + axis.cross(normal) * s + axis * (axis.dot(normal) * (1.0 - c));
+            }
+            normal = (normal - t * normal.dot(t)).normalize_or(normal);
+        }
+        frames.push((centers[i], t, normal));
+    }
+    if closed {
+        let (_, t0, n0) = frames[0];
+        let (_, _, n_end) = frames[rings];
+        let twist = n_end.cross(n0).dot(t0).atan2(n_end.dot(n0));
+        for (i, (_, t, n)) in frames.iter_mut().enumerate() {
+            let angle = twist * (i as f32 / rings as f32);
+            let (s, c) = angle.sin_cos();
+            *n = (*n * c + t.cross(*n) * s).normalize_or(*n);
+        }
+    }
+    let columns = radial_segments + 1;
+    let mut mesh = Mesh::default();
+    mesh.positions.reserve((rings + 1) * columns as usize);
+    mesh.normals.reserve((rings + 1) * columns as usize);
+    mesh.uvs.reserve((rings + 1) * columns as usize);
+    for (row, &(center, tangent, n)) in frames.iter().enumerate() {
+        let b = tangent.cross(n).normalize_or(Vec3::Z);
+        let v = row as f32 / rings as f32;
+        for col in 0..columns {
+            let u = col as f32 / radial_segments as f32;
+            let (sin, cos) = (u * TAU).sin_cos();
+            let radial = (n * cos + b * sin).normalize_or(n);
+            mesh.positions.push(center + radial * radius);
+            mesh.normals.push(radial);
+            mesh.uvs.push(Vec2::new(u, v));
+        }
+    }
+    for row in 0..rings as u32 {
+        for col in 0..radial_segments {
+            let a = row * columns + col;
+            push_quad(&mut mesh, a, a + columns, a + columns + 1, a + 1);
+        }
+    }
+    let mesh = finish(mesh);
+    mesh.check()?;
+    Ok(mesh)
+}
+
+fn resample_polyline(points: &[Vec3], segments: usize) -> Vec<Vec3> {
+    let mut cum = Vec::with_capacity(points.len());
+    let mut total = 0.0f32;
+    cum.push(0.0);
+    for pair in points.windows(2) {
+        total += pair[0].distance(pair[1]);
+        cum.push(total);
+    }
+    if total <= 1e-9 {
+        return vec![points[0]; segments + 1];
+    }
+    let mut out = Vec::with_capacity(segments + 1);
+    let mut cursor = 0usize;
+    for i in 0..=segments {
+        let target = total * (i as f32 / segments as f32);
+        while cursor + 1 < cum.len() - 1 && cum[cursor + 1] < target {
+            cursor += 1;
+        }
+        let span = (cum[cursor + 1] - cum[cursor]).max(1e-9);
+        let t = ((target - cum[cursor]) / span).clamp(0.0, 1.0);
+        out.push(points[cursor].lerp(points[cursor + 1], t));
+    }
+    out
 }
 
 fn push_quad(mesh: &mut Mesh, a: u32, b: u32, c: u32, d: u32) {
@@ -497,5 +871,67 @@ mod tests {
                 assert!(face.dot(outward) >= -1e-6, "{name} has an inward-wound triangle");
             }
         }
+    }
+
+    #[test]
+    fn ring_lathe_polygon_and_tube_build_valid_outward_meshes() {
+        use glam::{Vec2, Vec4};
+        use std::f32::consts::TAU;
+
+        let ring = primitive("ring", &[0.4, 1.0, 24.0]).expect("ring");
+        assert_eq!(ring.triangle_count(), 48);
+        assert!(ring.normals.iter().all(|n| (n.z - 1.0).abs() < 1e-5));
+
+        let profile = [Vec2::new(0.5, -1.0), Vec2::new(1.0, 0.0), Vec2::new(0.3, 1.0)];
+        let ring_colors = [Vec4::new(1.0, 0.0, 0.0, 1.0), Vec4::new(0.0, 1.0, 0.0, 1.0), Vec4::new(0.0, 0.0, 1.0, 1.0)];
+        let lathe = super::lathe_mesh(&profile, 16, 0.0, TAU, Some(&ring_colors)).expect("lathe");
+        assert_eq!(lathe.colors.len(), lathe.positions.len());
+        assert_eq!(lathe.colors[0], ring_colors[0]);
+        assert_eq!(lathe.colors[17], ring_colors[1]);
+        for tri in lathe.indices.as_chunks::<3>().0 {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| lathe.positions[i as usize]);
+            let face = (b - a).cross(c - a);
+            if face.length_squared() < 1e-12 {
+                continue;
+            }
+            let outward: Vec3 = [tri[0], tri[1], tri[2]].iter().map(|&i| lathe.normals[i as usize]).sum();
+            assert!(face.dot(outward) >= -1e-5, "lathe triangle wound outward");
+        }
+
+        let concave = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(2.0, 1.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, 2.0),
+            Vec2::new(0.0, 2.0),
+        ];
+        let poly = super::polygon(&concave).expect("polygon");
+        let area: f32 = poly
+            .indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|tri| {
+                let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| poly.positions[i as usize]);
+                (b - a).cross(c - a).length() * 0.5
+            })
+            .sum();
+        assert!((area - 3.0).abs() < 1e-5, "concave L polygon area {area}");
+
+        let path = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.5, 0.0), Vec3::new(2.0, 0.0, 1.0)];
+        let open_tube = super::tube(&path, 0.15, Some(12), 8, false).expect("open tube");
+        assert_eq!(open_tube.triangle_count(), 12 * 8 * 2);
+
+        let loop_path: Vec<Vec3> = (0..16)
+            .map(|i| {
+                let a = i as f32 / 16.0 * TAU;
+                Vec3::new(a.cos(), 0.2 * (2.0 * a).sin(), a.sin())
+            })
+            .collect();
+        let closed_tube = super::tube(&loop_path, 0.1, Some(32), 8, true).expect("closed tube");
+        let stride = 9usize;
+        let closure = closed_tube.normals[0].dot(closed_tube.normals[32 * stride]);
+        assert!(closure > 0.99, "closed tube frame closes smoothly: {closure}");
     }
 }
