@@ -1168,7 +1168,7 @@ fn every_reference_page_prints_by_name_and_the_guide_lists_it() {
         .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
         .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
         .collect();
-    assert!(pages.len() >= 35, "{pages:?}");
+    assert_eq!(pages.len(), 8, "{pages:?}");
     for page in pages {
         let output = run(Command::new(binary()).arg("skill").arg(&page));
         assert!(output.status.success(), "skill {page}: {}", String::from_utf8_lossy(&output.stderr));
@@ -1176,6 +1176,55 @@ fn every_reference_page_prints_by_name_and_the_guide_lists_it() {
         assert_eq!(output.stdout, expected, "skill {page} prints its file");
         assert!(guide.contains(&format!("`{page}`")), "SKILL.md does not list the page {page}");
     }
+}
+
+#[test]
+fn legacy_reference_aliases_print_their_consolidated_page() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let aliases = [
+        ("story", "design"),
+        ("styles", "design"),
+        ("spec", "design"),
+        ("craft-motion", "design"),
+        ("storyboard", "design"),
+        ("genre-launch", "design"),
+        ("genre-explainer", "design"),
+        ("genre-data", "design"),
+        ("genre-vertical", "design"),
+        ("genre-three", "design"),
+        ("animation", "api"),
+        ("timeline", "api"),
+        ("timing", "api"),
+        ("transitions", "api"),
+        ("morph", "api"),
+        ("data", "api"),
+        ("code", "blocks"),
+        ("text", "blocks"),
+        ("tex", "blocks"),
+        ("charts", "charts-geo"),
+        ("geo", "charts-geo"),
+        ("video", "media-fx"),
+        ("effects", "media-fx"),
+        ("shapes", "media-fx"),
+        ("lottie", "media-fx"),
+        ("audio", "audio-captions"),
+        ("voice", "audio-captions"),
+        ("captions", "audio-captions"),
+        ("output", "review"),
+        ("studio", "review"),
+        ("fonts", "review"),
+        ("templates", "review"),
+    ];
+    for (alias, target) in aliases {
+        let output = run(Command::new(binary()).arg("skill").arg(alias));
+        assert!(output.status.success(), "skill {alias}: {}", String::from_utf8_lossy(&output.stderr));
+        let expected = std::fs::read(root.join(format!("skills/nsh-motion/reference/{target}.md"))).unwrap();
+        assert_eq!(output.stdout, expected, "skill {alias} resolves to {target}");
+    }
+    let unknown = run(Command::new(binary()).arg("skill").arg("nonexistent-page"));
+    assert_eq!(unknown.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(stderr.contains("design, three, api, blocks, charts-geo, media-fx, audio-captions, review"), "{stderr}");
 }
 
 #[test]
@@ -1204,9 +1253,9 @@ fn skill_out_writes_the_guide_and_refuses_to_overwrite_without_force() {
 fn the_skill_api_table_and_types_line_match_the_exports_of_the_index() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let index = std::fs::read_to_string(root.join("tsx/index.tsx")).unwrap();
-    let guide = std::fs::read_to_string(root.join("skills/nsh-motion/SKILL.md")).unwrap();
+    let api = std::fs::read_to_string(root.join("skills/nsh-motion/reference/api.md")).unwrap();
     let (values, types) = exports(&index);
-    let table = api_table(&guide);
+    let table = api_table(&api);
     assert!(table.len() >= 20, "the API table names {} exports: {table:?}", table.len());
     for name in &table {
         assert!(
@@ -1220,7 +1269,7 @@ fn the_skill_api_table_and_types_line_match_the_exports_of_the_index() {
             "tsx/index.tsx exports the value `{name}`, which the skill's API table does not name"
         );
     }
-    let named = types_line(&guide);
+    let named = types_line(&api);
     assert!(!named.is_empty(), "the skill's API section has no `Types:` line");
     for name in &named {
         assert!(

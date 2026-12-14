@@ -1,125 +1,137 @@
-# Three: 3D scenes
+# Three: 3D Scenes, Physics & Contact Math
 
-Scene3D renders one picture per frame with the nsh-motion-3d crate: on the CPU rasterizer under `--renderer cpu`, and on wgpu under the GPU painter, which draws the picture's texture without copying it. Either way the same scene gives the same bytes at any painter count on one machine; the GPU and CPU pictures are close but not byte-identical. Across machines, the platform's sin, cos and pow can differ in the last bit (in Rust and in the JS engine that builds the transforms), so frames are not promised to match byte for byte between machines. Children are declarative. A child registers its pose into the scene when the scene paints, and its props are read then, so an expression such as `args={[0.2 + frame() / 10]}` animates. The scene's `width` and `height` are read once, at mount.
+`<Scene3D>` renders one PBR frame via `nsh-motion-3d`: on `wgpu` under `--renderer gpu` (or `auto` on frames with a 3D scene), drawing the GPU texture directly without a CPU copy, or on the CPU rasterizer under `--renderer cpu`. On one machine, frames are byte-identical at any worker count; GPU vs CPU and cross-machine float math can differ in the last bit, so compare 3D renders with `nsh-motion diff --threshold 0.98`.
 
-## Exports
+All child props are read when the scene paints, so reactive expressions (`rotation={() => [0, frame() * 1.2, 0]}`) animate. `Scene3D`'s `width` and `height` are read once at mount.
+
+## 1. Coordinate System, Primitive Axes & Floor Contact Math
+
+- **Axes:** `+Y` is up, camera looks down `-Z`, world units are meters, `rotation` is `[rx, ry, rz]` in **degrees**.
+- **Never guess resting heights.** Every primitive is centered on its local origin. When resting objects on a plinth whose top face sits at `plinthTop = plinthY + plinthHeight / 2`, compute exact `y` from the geometry arguments so nothing sinks or floats:
+
+| Geometry | `args` (defaults) | Default Orientation | Exact `y` Resting on `plinthTop` |
+|---|---|---|---|
+| `box` | `[w, h, d]` (`1, 1, 1`) | Axis-aligned, centered | `plinthTop + h / 2` |
+| `roundedBox` | `[w, h, d, r]` (`1, 1, 1, 0.15`) | Axis-aligned, centered (`r <= min/2`) | `plinthTop + h / 2` |
+| `sphere` | `[r]` (`1`) | Centered | `plinthTop + r` |
+| `cylinder` | `[r, h]` (`0.5, 1`) | Upright along `+Y` | `plinthTop + h / 2` |
+| `cone` | `[r, h]` (`0.5, 1`) | Upright along `+Y`, base at `-h/2` | `plinthTop + h / 2` |
+| `capsule` | `[r, length]` (`0.4, 1`) | Upright along `+Y`, total height `length + 2r` | `plinthTop + length / 2 + r` |
+| `torus` | `[R, tube]` (`1, 0.35`) | **Lies FLAT in horizontal XZ plane!** | Flat: `plinthTop + tube` · **Upright (`rotation={[90, 0, 0]}`): `plinthTop + R + tube`** |
+| `plane` | `[w, h]` (`1, 1`) | **Vertical in XY plane, normal `+Z`!** | Floor: `rotation={[-90, 0, 0]}`, `position={[0, plinthTop, 0]}` |
+| `icosahedron` | `[r, detail]` (`1, 0`; detail `0..4`) | Centered | `plinthTop + r` |
+| `torusKnot` | `[R, minor, p, q, tube]` (`1, 0.4, 2, 3, 0.12`) | Centered in XY (`p, q` in `1..512`) | `plinthTop + R + minor + tube` |
+
+**Common contact bugs to avoid:**
+- A `torus` without `rotation={[90, 0, 0]}` lies flat like a coaster; placing an upright `torus` at `plinthTop + tube` sinks half the ring through the plinth.
+- A `plane` without `rotation={[-90, 0, 0]}` stands vertically like a wall.
+- For a floating plinth slab (`roundedBox` of height `0.4` centered at `y = 0`), `plinthTop = 0.2`.
+
+## 2. Camera Framing, Studio Lighting & Callouts
+
+### Elevated 3/4 Framing (Never Flat Eye-Level)
+- **Elevation (`EL`):** `16°–22°` above the subject's center (`height = radius * Math.sin(el)`). Flat shots (`EL < 12°`) hide the plinth plane, flatten spatial depth, and crop tall monoliths against the top frame edge.
+- **Field of view (`fov`):** `34°–36°` for product and architectural studio shots (minimal perspective distortion; avoid wide-angle `> 50°`).
+- **Floating plinth island:** Size the plinth (`5.2 x 0.45 x 3.6`, dark matte stone `#151922`, roughness `0.72`) and pull the camera back enough (`radius ~ 7.5–9.5`) so the whole island silhouette floats cleanly inside dark studio space with breathing room above every monolith.
+- **Ease camera sweeps:** Never run `turntable` or `orbit` at flat constant speed (reads as a screensaver). Pass an eased frame via `interpolate(..., Easing.inOut(Easing.cubic))` and turn `45°–150°` rather than spinning endlessly.
+
+### Physical Lighting Calibration
+- **Key light:** One shadow-casting `<Light type="directional" intensity={2.2–2.8} position={[4, 7, 4]} />` (only the first directional light casts the 2048x2048 PCF shadow map).
+- **Ambient fill:** Subtle `<Light type="ambient" intensity={0.15–0.35} />` so dark studio troughs stay rich.
+- **Rim & accent point/spot lights:** Point and spot lights use **physical inverse-square attenuation** (`intensity / distance²`). At `3–4` world units from the subject, use **`intensity` `12–20`** (e.g., cool `#38bdf8` rim left-back + warm `#f59e0b` rim right-back) so colored specular highlights read cleanly on metals and clearcoat. Intensities of `1–2` at distance `4` are practically invisible (`2 / 16 = 0.125`).
+- **Tone mapping:** `"aces"` (default, filmic AP1 RRT+ODT, rich contrast on dark studio scenes), `"neutral"` (Khronos PBR Neutral, preserves brand hues on light grounds, crushes darks below `#505050`), `"linear"` (exact hex match for unlit/emissive graphics). Multiply `exposure` (default `1`) to fine-tune.
+
+### Clamped 2-Line `projectToScreen` Callouts
+Always check visibility (`!Number.isNaN(pt.depth)`) and clamp label coordinates inside safe margins (`96 pt` at 1080p) so callouts never clip or orphan their leader line:
+
+```tsx
+const pt = projectToScreen([1.1, PLINTH_TOP + 1.38, 0], { camera: cam, width: 1920, height: 1080 });
+const visible = !Number.isNaN(pt.depth);
+const cardX = Math.max(96, Math.min(1920 - 96 - 260, pt.x + 48));
+const cardY = Math.max(96, Math.min(1080 - 96 - 76, pt.y - 68));
+```
+
+Format callouts as crisp 2-line spec badges (`TITLE` uppercase mono + `MATERIAL · ROUGHNESS 0.16`) connected to `(pt.x, pt.y)` with a `1px` hairline leader and a `6 pt` anchor dot.
+
+## 3. Exports
 
 | Export | Signature | Purpose |
 |---|---|---|
-| `Scene3D` | `({ width, height, camera, background?, environment?, shadows?, antialias?, toneMapping?, exposure?, fog?, bloom?, children })` | One picture of its children, `width` by `height` points, drawn at the output's pixel scale. `camera` is a `Camera3D` or an accessor. While the next frame's picture is being made, the last one stays. |
-| `Mesh` | `({ geometry \| src, args?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | A primitive geometry, or a glTF model from `src`. Rotation is in degrees. |
-| `Group3D` | `({ position?, rotation?, scale?, children })` | Places its children under one transform. |
-| `Light` | `({ type, color?, intensity?, position?, target?, angle? })` | `directional`, `point`, `spot` (cone `angle` in degrees) or `ambient`. Point and spot lights use inverse-square attenuation (`intensity / distance²`), so at 3 to 5 units away use `intensity` around `12` to `25` for visible colored rim and fill reflections on metals. |
-| `Surface3D` | `({ fn, u?, v?, steps?, colorBy?, material?, position?, rotation?, scale? })` | A parametric surface: `fn(u, v)` returns `[x, y, z]` over `u` and `v` ranges. |
-| `Line3D` | `({ points, width?, color?, position?, rotation?, scale? })` | A flat ribbon of `width` through `points`, at least two, that faces the camera. Joints are mitred, so a sharp turn keeps the ribbon's width. |
-| `Text3D` | `({ children, size?, depth?, fontFamily?, fontWeight?, align?, position?, rotation?, scale?, material? })` | The string as extruded outlines. `children` is one string on one line. `size` is the em size, `depth` the extrusion. |
-| `projectToScreen` | `(point, { camera, width, height }) => { x, y, depth }` | Where a world point lands on a frame of this size, for labels. `depth` is NaN behind the camera. |
-| `orbit` | `(frame, { radius, height, speed, start?, target? }) => Camera3D` | A camera circling `target` at `speed` radians per frame, from `start` radians (0 by default). |
-| `turntable` | `(frame, durationInFrames, { radius?, height? }) => Camera3D` | A camera making one full turn in `durationInFrames`. |
-| `materials` | `Record<"chrome" \| "gold" \| "plastic" \| "matte" \| "glass", Material3D>` | Presets to pass as `material`. |
+| `Scene3D` | `({ width, height, camera, background?, environment?, shadows?, antialias?, toneMapping?, exposure?, fog?, bloom?, children })` | Renders its 3D children at `width x height` points (`antialias`: `1`, `2` preview, `4` final). `camera` is a `Camera3D` or `() => Camera3D`. Omit `background` for transparency over 2D layers. |
+| `Mesh` | `({ geometry \| src, args?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Primitive geometry or glTF/GLB model from `src`. `rotation` in degrees. |
+| `Group3D` | `({ position?, rotation?, scale?, children })` | Hierarchical transform pivot (place at hinges/joints). |
+| `Light` | `({ type, color?, intensity?, position?, target?, angle? })` | `directional`, `point`, `spot` (`angle` in degrees), or `ambient`. |
+| `Surface3D` | `({ fn, u?, v?, steps?, colorBy?, material?, position?, rotation?, scale?, castShadow?, receiveShadow? })` | Parametric surface `fn(u, v) => [x, y, z]`. |
+| `Line3D` | `({ points, width?, color?, position?, rotation?, scale? })` | Camera-facing mitred ribbon through `>= 2` world points. |
+| `Text3D` | `({ children, size?, depth?, lineHeight?, align?, font?, fontFamily?, fontWeight?, fontPath?, fontSrc?, fontData?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Extruded 3D text supporting multiline strings (`\n`, `lineHeight` default `1.25`, `align`: `"left" \| "center" \| "right"`), registered families, local/asset TTF/OTF (`fontPath`/`fontSrc`), or base64/`data:` URIs (`fontData`). |
+| `projectToScreen` | `(point, { camera, width, height }) => { x, y, depth }` | Projects a world point to 2D frame pixels; `depth` is `NaN` behind the camera. |
+| `orbit` | `(frame, { radius, height, speed, start?, target? }) => Camera3D` | Orbits `target` at `speed` radians/frame from `start` (default `0`). |
+| `turntable` | `(frame, durationInFrames, { radius?, height? }) => Camera3D` | One full `2π` turn over `durationInFrames`. |
+| `materials` | `Record<"chrome" \| "gold" \| "plastic" \| "matte" \| "glass", Material3D>` | Built-in PBR presets. |
 
-Types: `Vec3`, `Camera3D` (`position`, `target`, `up?`, `fov?` in degrees, `near?`, `far?`), `Material3D` (`color`, `metalness`, `roughness`, `clearcoat`, `clearcoatRoughness`, `emissive`, `emissiveIntensity`, `opacity`, `wireframe`, `flatShading`, `map`, `shadowCatcher`), `Geometry`, `Environment3D`, `ToneMapping3D`, `Fog3D`, `Bloom3D`, `ShadowFlags3D`, `ScreenPoint`.
+Types: `Vec3`, `Camera3D` (`position`, `target`, `up?`, `fov?`, `near?`, `far?`), `Material3D` (`color`, `metalness`, `roughness`, `clearcoat`, `clearcoatRoughness`, `emissive`, `emissiveIntensity`, `opacity`, `wireframe`, `flatShading`, `map`, `shadowCatcher`), `Geometry`, `Environment3D` (`"studio" | "sunset" | "night" | "none"`), `ToneMapping3D` (`"aces" | "neutral" | "linear"`), `Fog3D`, `Bloom3D`, `ShadowFlags3D`, `ScreenPoint`.
 
-`Surface3D` and `Text3D` take `castShadow` and `receiveShadow` too.
+## 4. PBR Look, Materials, Fog, Bloom & glTF
 
-Geometries and their `args`, in order, with defaults:
+- **Environment IBL:** `"studio"` provides a dark studio with angled rectangular softboxes, roughness-convolved IBL, and multi-scattering GGX so metals hold deep troughs and razor highlights. Also `"sunset"`, `"night"`, `"none"`.
+- **Clearcoat:** `material.clearcoat` (`0..1`, default `0`) and `material.clearcoatRoughness` (`0..1`, default `0.08`) add a glossy dielectric coat over ceramic, lacquer, or matte pigment.
+- **Shadow catcher (for transparent 2D+3D hybrids):** `material={{ shadowCatcher: 0.4 }}` (`0..1` opacity) on a floor plane (`rotation={[-90, 0, 0]}`) draws only the shadow in black and stays completely transparent where lit. Needs `shadows` on `<Scene3D>`; casts no shadow; not affected by `fog`. Keep catcher dimensions tight around casters so the 2048px shadow map stays crisp.
+- **Bloom:** `bloom={{ threshold: 1, intensity: 0.6, radius: 0.02 }}` extracts bright pixels above `threshold` (after exposure) with a hue-preserving soft knee and 33-tap Gaussian (`radius` as fraction of viewport height; keep `0.015–0.04`). Glow spills cleanly onto transparent pixels. Push emissive meshes past threshold with `emissiveIntensity`.
+- **Fog:** `{ type: "linear", near, far, color? }` or `{ type: "exp2", density, color? }` (white default), applied before exposure/tone mapping.
+- **glTF & textures:** `material.map` accepts PNG, JPEG, and WebP (asset/file paths or `data:` URIs). glTF/GLB models keep base-color textures (embedded bufferViews, `data:` URIs, external URIs), sampler wrap/filter modes, `alphaMode` (`Auto`/`Opaque`/`Mask`/`Blend`), metalness, roughness, and emissive factors. Passing `material` on `<Mesh src={...} />` overrides all glTF materials.
 
-- `box`: `[width, height, depth]`, all 1.
-- `roundedBox`: `[width, height, depth, radius]`, radius 0.15 (at most half the smallest side).
-- `sphere`: `[radius]`, 1.
-- `torus`: `[majorRadius, tubeRadius]`, 1 and 0.35.
-- `plane`: `[width, height]`, 1 and 1.
-- `cylinder`: `[radius, height]`, 0.5 and 1.
-- `cone`: `[radius, height]`, 0.5 and 1.
-- `capsule`: `[radius, length]`, 0.4 and 1.
-- `icosahedron`: `[radius, detail]`, 1 and 0; detail is a whole number from 0 to 4.
-- `torusKnot`: `[majorRadius, tubeRadius, p, q, tubeThickness]`, 1, 0.4, 2, 3 and 0.12; `p` and `q` are whole numbers from 1 to 512.
+## 5. Complete Studio Example
 
-A camera whose view direction is parallel to its `up` uses a fallback up vector (Z, or X when the view runs along Z), so a camera straight above the scene renders.
-
-Environments: `studio`, `sunset`, `night`, `none`. `antialias` is 1, 2 or 4 samples per axis.
-
-## Look
-
-- `toneMapping`: `"aces"` (the default, Stephen Hill RRT+ODT AP1 filmic matrix), `"neutral"` (Khronos PBR Neutral, which keeps hue and saturation of colours below about 0.76) or `"linear"` (clamps, so an unlit emissive `#ff6633` draws as `#ff6633`). `exposure` (1 by default, above 0) multiplies the light before tone mapping.
-- `environment`: `"studio"` uses a dark studio room with angled rectangular softboxes, roughness-convolved IBL and multi-scattering GGX so metals keep deep dark troughs and sharp specular ribbons; `"sunset"`, `"night"` and `"none"` are also built in.
-- `material.clearcoat` (0 to 1, default 0) and `material.clearcoatRoughness` (0 to 1, default 0.08) add a glossy dielectric coat over matte, ceramic or lacquered surfaces.
-- `fog`: `{ type: "linear", near, far, color? }` or `{ type: "exp2", density, color? }`, by distance from the camera; `color` is white by default. Fog is mixed into the light before exposure and tone mapping, so its colour goes through them too. A shadow catcher is not fogged.
-- `bloom`: `{ threshold?, intensity?, radius? }`, 1, 0.6 and 0.02 by default. Light above `threshold` (after exposure) uses hue-preserving soft-knee extraction and a 33-tap Gaussian where `radius` is a fraction of the viewport height (keep `radius` around `0.015` to `0.04` for smooth halos), added before tone mapping; the glow reaches transparent pixels. `material.emissiveIntensity` multiplies `emissive`, to push a surface past the threshold.
-- `material.shadowCatcher` (an opacity from 0 to 1) makes a surface that draws only the shadows falling on it, in black at that opacity, and is clear where lit. It needs `shadows`. It casts no shadow and is drawn with the transparent surfaces.
-- `castShadow={false}` keeps an object out of the shadow map; `receiveShadow={false}` lights it as if unshadowed.
-
-## Limits
-
-- Scenes are painted on the CPU. A 1080p scene with five objects and shadows takes about 30 ms on a 16-core machine; more objects, larger surfaces or `antialias={4}` cost more.
-- One shadow map, 2048 texels square, for the first directional light, with 3x3 filtering.
-- `material.map` takes a PNG base colour. A glTF model keeps its base colour, metalness, roughness and emissive factors, but its textures are ignored; `material`, when given, replaces all of them. A glTF primitive without normals gets flat normals.
-- A scene description is at most 8 MiB (about 3 Surface3D grids of 256 steps). The store keeps the 128 most recent descriptions up to 64 MiB; a scene in the tree stays stored while it is drawn, even when hidden.
-- Wireframe and transparent materials do not cast shadows. The shadow map is fitted around the casters and any shadow catchers, so a large catcher lowers the shadow resolution.
-- Bloom on the GPU blurs in 32-bit float textures and on the CPU in f32; the pictures match to about 48 dB, not byte for byte.
-- In a live preview `Scene3D` draws an empty box: the picture needs the renderer.
-- `Text3D` uses the registered font named by `fontFamily`, or the bundled Inter (Regular, SemiBold and Bold, chosen by `fontWeight`). Any other name fails the render.
-- Text3D glyph outlines come from the font file, which is the same on every machine, but the platform's font engine may differ in the last digit of a control point. A character the font has no glyph for fails the render, and so does a line break: join mixed text into one string, such as {`Score ${score}`}.
-- Across machines, frames are not promised bit-identical (see the first paragraph); on one machine they are.
-- Errors fail the render and name the component, such as `Mesh: unknown geometry "blob"`.
-
-## Snippets
-
-A turntable product:
-
-```tsx
-import { mount } from "nsh";
-import { AbsoluteFill, Composition, Light, Mesh, Scene3D, materials, turntable, useCurrentFrame } from "nsh-motion";
-
-function Product() {
-  const frame = useCurrentFrame();
-  return (
-    <AbsoluteFill style={{ backgroundColor: "#0b1120" }}>
-      <Scene3D
-        width={1920}
-        height={1080}
-        camera={() => turntable(frame(), 150, { radius: 5, height: 1.4 })}
-        environment="studio"
-        shadows
-        antialias={2}
-      >
-        <Light type="directional" intensity={2.2} position={[3, 6, 4]} />
-        <Mesh geometry="roundedBox" args={[1.6, 1.6, 1.6, 0.3]} rotation={() => [0, frame() * 1.2, 0]} material={materials.chrome} />
-      </Scene3D>
-    </AbsoluteFill>
-  );
-}
-
-mount(() => <Composition id="product" width={1920} height={1080} fps={30} durationInFrames={150} component={Product} />);
-```
-
-Extruded text with a label placed by `projectToScreen`:
+Elevated 3/4 studio plinth (`EL 19°`, `FOV 35°`), exact surface-contact math, inverse-square rim lights, and clamped 2-line `projectToScreen` callout:
 
 ```tsx
 import { mount, Text, View } from "nsh";
-import { AbsoluteFill, Camera3D, Composition, Group3D, Light, Scene3D, Text3D, materials, projectToScreen, useCurrentFrame } from "nsh-motion";
+import { AbsoluteFill, Composition, Easing, Light, Mesh, Scene3D, interpolate, materials, projectToScreen, useCurrentFrame } from "nsh-motion";
 
-const camera: Camera3D = { position: [0, 0.8, 7], target: [0, 0, 0], fov: 35 };
-const anchor = projectToScreen([0, 1.6, 0], { camera, width: 1920, height: 1080 });
+const PLINTH_H = 0.44;
+const PLINTH_TOP = PLINTH_H / 2;
+const TORUS_R = 0.52;
+const TORUS_TUBE = 0.14;
 
-function Lettering() {
+function Studio() {
   const frame = useCurrentFrame();
+  const az = () => interpolate(frame(), [0, 150], [-0.45, 0.35], { easing: Easing.inOut(Easing.cubic), extrapolateRight: "clamp" });
+  const radius = 8.4;
+  const el = (19 * Math.PI) / 180;
+  const cam = () => ({
+    position: [Math.sin(az()) * radius * Math.cos(el), Math.sin(el) * radius + 0.3, Math.cos(az()) * radius * Math.cos(el)] as [number, number, number],
+    target: [0, 0.65, 0] as [number, number, number],
+    fov: 35,
+  });
+  const anchor = () => projectToScreen([1.15, PLINTH_TOP + TORUS_R * 2 + TORUS_TUBE, 0], { camera: cam(), width: 1920, height: 1080 });
+
   return (
-    <AbsoluteFill style={{ backgroundColor: "#0b1120" }}>
-      <Scene3D width={1920} height={1080} camera={camera} environment="sunset" shadows antialias={2}>
-        <Light type="directional" intensity={2.4} position={[-3, 5, 3]} />
-        <Group3D rotation={() => [0, Math.sin(frame() / 25) * 12, 0]}>
-          <Text3D size={1.4} depth={0.4} material={materials.gold}>
-            NSH
-          </Text3D>
-        </Group3D>
+    <AbsoluteFill style={{ backgroundColor: "#0a0d14" }}>
+      <Scene3D width={1920} height={1080} camera={cam} environment="studio" shadows antialias={4} toneMapping="aces" bloom={{ threshold: 1.1, intensity: 0.45, radius: 0.025 }}>
+        <Light type="directional" intensity={2.5} position={[4, 7.5, 4.5]} />
+        <Light type="ambient" intensity={0.22} />
+        <Light type="point" color="#38bdf8" intensity={18} position={[-3.4, 2.6, -2.6]} />
+        <Light type="point" color="#f59e0b" intensity={14} position={[3.6, 2.0, -2.2]} />
+        <Mesh geometry="roundedBox" args={[5.4, PLINTH_H, 3.6, 0.05]} position={[0, 0, 0]} castShadow={false} material={{ color: "#151922", roughness: 0.72, metalness: 0.1 }} />
+        <Mesh geometry="sphere" args={[0.56]} position={[-1.25, PLINTH_TOP + 0.56, 0.1]} material={{ color: "#e8ecf2", roughness: 0.24, clearcoat: 1, clearcoatRoughness: 0.06 }} />
+        <Mesh geometry="cylinder" args={[0.42, 1.35]} position={[0, PLINTH_TOP + 1.35 / 2, -0.35]} material={materials.chrome} />
+        <Mesh geometry="torus" args={[TORUS_R, TORUS_TUBE]} rotation={[90, 0, 0]} position={[1.15, PLINTH_TOP + TORUS_R + TORUS_TUBE, 0]} material={materials.gold} />
       </Scene3D>
-      <View style={{ position: "absolute", left: anchor.x - 240, top: anchor.y, width: 480 }}>
-        <Text style={{ color: "#f1f5f9", fontSize: 34, textAlign: "center" }}>Text3D</Text>
+      <View style={{ position: "absolute", left: Math.max(96, Math.min(1560, anchor().x + 36)), top: Math.max(96, Math.min(900, anchor().y - 52)), padding: 14, borderRadius: 10, backgroundColor: "rgba(12,16,26,0.82)", borderWidth: 1, borderColor: "rgba(255,255,255,0.16)" }}>
+        <Text style={{ color: "#f8fafc", fontSize: 20, fontWeight: 700 }}>BRUSHED GOLD TORUS</Text>
+        <Text style={{ color: "#94a3b8", fontSize: 16 }}>METALLIC 1.0 · R 0.18</Text>
       </View>
     </AbsoluteFill>
   );
 }
 
-mount(() => <Composition id="lettering" width={1920} height={1080} fps={30} durationInFrames={90} component={Lettering} />);
+mount(() => <Composition id="studio" width={1920} height={1080} fps={30} durationInFrames={150} component={Studio} />);
 ```
+
+## 6. Limits
+
+- One 2048x2048 shadow map for the first directional light; point and spot lights do not cast shadows. Wireframe and transparent meshes do not cast shadows.
+- Scene description cap: 8 MiB per scene (~3 `Surface3D` grids of 256 steps); store retains the 128 most recent scenes up to 64 MiB.
+- Camera view parallel to `up` automatically falls back to `Z` (or `X`), so straight-down top views render cleanly.
+- Live preview draws an empty box for `<Scene3D>`; use `nsh-motion still` or `preview --exact` to view 3D frames.
+- GPU vs CPU bloom matches to ~48 dB (float texture vs f32), not byte-for-byte. Errors fail the render naming the component (`Mesh: unknown geometry "blob"`).

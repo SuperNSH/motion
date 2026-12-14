@@ -1,136 +1,140 @@
-# Review
+# Review, Output Codecs, Fonts, LAN Studio & Templates
 
-These commands check and compare what a composition renders, without opening a browser. `strip`, `check` and `bench` render through the same frame pipeline as `render`; `strip` and `check` default to a quarter of the composition's size. `diff` reads two videos, two directories of PNG frames, or two single PNG files.
+Headless verification (`check`, `still`, `strip`, `timeline`, `inspect`, `diff`, `bench`), the 7-question director audit, GPU rendering & output codecs, bundled OFL fonts & remote media cache, LAN preview studio, and the 20 starter templates.
 
-## Commands
+## 1. Review Commands & Unified Time Grammar
 
-| Command | Output | Exit status |
+| Command | Output / Purpose | Exit |
 |---|---|---|
-| `nsh-motion strip ENTRY -o sheet.png [--every 1s \| --count 12 \| --at TIMES] [--frames RANGE] [--crop x,y,w,h] [--cols 4] [--scale 0.25] [--onion]` | Contact sheet, each thumbnail labelled `f<frame>  <seconds>s`; `--onion` composites up to 3 prior sampled frames at decaying alpha onto each tile | 0, or 1 on failure |
-| `nsh-motion check ENTRY [--json] [--scale 0.25] [--frames RANGE] [--every DUR\|N] [--fail-on error\|warning] [--safe-area] [--caption-zone [PERCENT]] [--snapshots DIR]` | One line per finding, or one JSON object with `--json` | 1 when any finding is an error, or any finding at all with `--fail-on warning` |
-| `nsh-motion timeline ENTRY [--json]` | Size, fps, length, each `<Sequence>` scene with its frame and second range, each `<Audio>` and `<Video>` clip | 0, or 1 on failure |
-| `nsh-motion still ENTRY -o out.png --frame TIMES [--crop x,y,w,h] [--ids]` | One image per time; more than one writes `out-00012.png` and so on. `--ids` draws a numbered box over each text and image and prints the list | 0, or 1 on failure |
-| `nsh-motion inspect ENTRY.tsx [--frame TIME] [--elements] [--json]` | The frame's tracks, texts, display-list tree and, with `--elements`, each visible text and image box | 0, or 1 on failure |
-| `nsh-motion diff A B [--threshold 0.98] [-o diff.png]` | Per-frame similarity; the worst frame, when it differs, as `A \| B \| difference` | 1 when a frame is below the threshold or a frame number is in only one input |
-| `nsh-motion bench ENTRY [--concurrency 1,2,4,8] [--scale 1]` | Table of time, fps, painted and held frames per painter count, after one untimed warm-up run | 0, or 1 on failure |
+| `nsh-motion check ENTRY [--json] [--scale 0.25] [--frames RANGE] [--every DUR\|N] [--fail-on error\|warning] [--safe-area] [--caption-zone [PCT]] [--snapshots DIR]` | Layout, contrast, pop/glitch, clipping, font, and audio audit. `--snapshots DIR` writes full-res `finding-NN-CODE.png` crops. | 1 on error (or any warning with `--fail-on warning`) |
+| `nsh-motion still ENTRY -o out.png --frame TIMES [--crop x,y,w,h] [--ids] [--renderer gpu]` | Single PNG/JPEG/WebP still(s). `--ids` overlays numbered bounding boxes on every visible text/image and prints the list. | 0 / 1 |
+| `nsh-motion strip ENTRY -o sheet.png [--every 1s \| --count 12 \| --at TIMES] [--frames RANGE] [--crop x,y,w,h] [--cols 4] [--scale 0.25] [--onion]` | Contact sheet (`<= 50 MP`). `--onion` composites up to 3 prior sampled frames at decaying alpha to reveal motion paths. | 0 / 1 |
+| `nsh-motion timeline ENTRY [--json]` | Prints size, fps, duration, every `<Sequence name>`, and every `<Audio>`/`<Video>` track. | 0 / 1 |
+| `nsh-motion inspect ENTRY_OR_VIDEO [--frame TIME] [--elements] [--json]` | For TSX: frame tracks, texts, display-list tree, and `--elements` bounds. For rendered media: streams, duration, fps, size, audio. | 0 / 1 |
+| `nsh-motion diff A B [--threshold 0.98] [-o diff.png]` | Per-frame similarity across two videos, PNG dirs (matched by trailing frame index), or PNGs; writes worst `A \| B \| diff` sheet on mismatch. | 1 below threshold |
+| `nsh-motion bench ENTRY [--concurrency 1,2,4,8] [--scale 1] [--renderer gpu]` | Throughput table (fps, elapsed, painted/held frames) after one warm-up run. | 0 / 1 |
+| `nsh-motion audio analyze\|at\|beats ...` | ITU-R BS.1770 loudness, `--waveform out.png`, clip states at times, and BPM/beats/onsets (see `reference/audio-captions.md`). | 0 / 1 |
 
-`strip --every` takes `1s`, `500ms`, `2.5s` or a bare number of seconds, and conflicts with `--count`. `check --every` takes a frame count (`5`) or a time (`0.5s`). `--props`, `--composition` and app directories work as in `render`.
+**Unified time grammar** (`still --frame`, `strip --at`, `inspect --frame`, `audio at`, `--frames` ranges):
+- Single points: `120`, `3.2s`, `500ms`, `1:05.5`, `50%`, `start`, `end`, `Intro`, `#2`, `Intro[1]`, `Intro@1.2s`, `Intro@50%`, `Intro@end`.
+- Lists: `0s,Intro@50%,end`.
+- Inclusive ranges: `30-59`, `1s..2s`, `90..`, `..end`, `Intro`, `Intro..Outro`.
 
-## Times
+### `check` Finding Codes
 
-`still --frame`, `strip --at`, `inspect --frame` and the `--frames` ranges of `render`, `frames`, `strip` and `check` share one grammar:
-
-| Form | Means |
-|---|---|
-| `120`, `3.2s`, `500ms`, `1:05.5` | A frame, or a time rounded to the nearest frame |
-| `50%`, `start`, `end` | A share of the last frame, frame 0, the last frame |
-| `Intro`, `#2`, `Intro[1]` | A `<Sequence name>` scene, the second scene in start order, the second scene named Intro |
-| `Intro@1.2s`, `Intro@12`, `Intro@50%`, `Intro@end` | An offset inside a scene |
-| `0s,Intro@50%,end` | A list (`still --frame`, `strip --at`) |
-| `30-59`, `1s..2s`, `90..`, `..end`, `Intro`, `Intro..Outro` | A range, both ends included; a scene alone or at the end of a range covers the whole scene |
-
-`timeline` lists the scenes and their numbers. A scene that only mounts inside another scene is found by stepping the frames until it appears.
-
-`diff` pairs frames by the number at the end of each PNG's file name: `frame-00030.png` is frame 30, so a directory rendered with `frames --frames 30-59` pairs with the same frames of a full render. Videos pair by frame index. Files without a trailing number, such as `diff.png`, are ignored. A PNG may be RGB, grey, palette or RGBA at any bit depth, and similarity averages the red, green and blue channels. The worst frame is written only when some frame differs.
-
-## Findings
-
-| Code | Severity | Rule |
+| Code | Sev | Meaning |
 |---|---|---|
-| `MOTION_E001` | error | Text is still clipped by a frame edge on the last frame of the composition. |
-| `MOTION_E002` | error | Audio with an explicit end (`trimEnd` or a Sequence's end) runs past the end of the video. |
-| `MOTION_E003` | error | Two different texts at 50% opacity or more overlap by at least a fifth of the smaller box for 0.25 s or longer, seen on at least two checked frames. |
-| `MOTION_E004` | error | A translate, transform, clip, box, shadow, image, text box or opacity in the display list is NaN or infinite. |
-| `MOTION_E005` | error | An audio source cannot be found or read, or has no audio stream. |
-| `MOTION_E006` | error | A view the render does not paint: `<WebView>`, `Video` from `nsh`, a registered native component, a GPU view without a renderer, or a navigation header. |
-| `MOTION_W001` | warning | Nothing is drawn but the background for at least 1 s. |
-| `MOTION_W002` | warning | The picture does not change for at least 2 s. |
-| `MOTION_W003` | warning | A pop or a glitch. The frame is cut into an 8x8 grid (one cell per pixel on a side under 8 pixels): a pop is one or more cells that change at least 2% and over 6x both their neighbouring frames and their local median, while under 75% of the cells change. A glitch is a frame that differs from its two neighbours when they match each other. The finding gives `--crop x,y,w,h` around the cells. A change across 75% of the cells is a hard cut and is not reported. |
-| `MOTION_W004` | warning | The first frame is black: under 1% of its pixels are lit. |
-| `MOTION_W005` | warning | Text is under 2% of the frame height, measured as its font size times the transform's vertical scale. |
-| `MOTION_W006` | warning | Opaque text is under 3:1 against the colour that covers most of its box. |
-| `MOTION_W007` | warning | Characters no registered or bundled font draws; one finding per text, listing the code points. |
-| `MOTION_W008` | warning | Audio ends at least one frame before the video. |
-| `MOTION_W009` | warning | Text is clipped by a frame edge on some frames, but not on the last frame; an entrance or a slide. |
-| `MOTION_W010` | warning | Audio without an explicit end runs past the end of the video; the render cuts it. |
-| `MOTION_W011` | warning | Two texts overlap as in `MOTION_E003`, for under 0.25 s. |
-| `MOTION_W012` | warning | Not checked on a one-frame composition. Text is on screen too briefly to read: under 0.4 s for one or two words, under 0.75 x (0.5 + 0.3 x words) s for more. Text whose next frame is a longer version of it (typing) or the same text with other digits (a counter) is skipped. |
-| `MOTION_W013` | warning | With `--safe-area`: text reaches into the outer 5% of a side. |
-| `MOTION_W014` | warning | With `--caption-zone`: text reaches into the bottom 20% (or the given percent). |
-| `MOTION_W015` | warning | An audio clip's source span peaks below -80 dBFS, or its volume is 0 throughout. |
+| `MOTION_E001` | error | Text still clipped by a frame edge on the last frame. |
+| `MOTION_E002` | error | Audio with explicit end (`trimEnd` or `<Sequence>`) runs past video end. |
+| `MOTION_E003` | error | Two texts (`>= 50%` opacity) overlap by `>= 20%` of smaller box for `>= 0.25 s`. |
+| `MOTION_E004` | error | Non-finite (`NaN`/`Infinity`) transform, clip, box, shadow, image, or opacity. |
+| `MOTION_E005` | error | Missing/unreadable audio file or no audio stream. |
+| `MOTION_E006` | error | Unpaintable view (`<WebView>`, `nsh` `Video`, unregistered native view, GPU view without renderer). |
+| `MOTION_W001` | warn | Blank/background-only frame stretch `>= 1 s`. |
+| `MOTION_W002` | warn | Frozen identical frames `>= 2 s`. |
+| `MOTION_W003` | warn | Visual pop or single-frame glitch (`8x8` grid heuristic; includes `--crop`). |
+| `MOTION_W004` | warn | Black first frame (`< 1%` lit pixels). |
+| `MOTION_W005` | warn | Text under `2%` of frame height (`< 22 pt` at 1080p, `< 38 pt` at 1920h). |
+| `MOTION_W006` | warn | Opaque text under `3:1` contrast (prints `suggestedColor`). |
+| `MOTION_W007` | warn | Missing glyph in bundled/registered fonts (lists code points). |
+| `MOTION_W008` | warn | Audio ends before video end. |
+| `MOTION_W009` | warn | Text clipped mid-composition (entrance/slide, not last frame). |
+| `MOTION_W010` | warn | Unbounded audio extends past video end (truncated on render). |
+| `MOTION_W011` | warn | Brief text overlap `< 0.25 s`. |
+| `MOTION_W012` | warn | Text on screen too briefly to read (skips typing/counters). |
+| `MOTION_W013` | warn | `--safe-area`: text inside outer `5%` margin. |
+| `MOTION_W014` | warn | `--caption-zone`: text inside bottom `20%` (or custom percent). |
+| `MOTION_W015` | warn | Silent audio clip (peaks `< -80 dBFS` or `volume={0}`). |
 
-Each finding names its frames and, for text, the first line of the text. Consecutive checked frames with the same finding are one entry. A video's own audio is checked only when its file has an audio stream. `MOTION_W006` adds `suggestedColor`: the nearest colour of the same hue and saturation, lighter or darker as the text already is, that reaches 3:1. Most findings add `fix`, one concrete change that clears them, such as the font size, trim or frame count to use. A finding with a place has `crop` (`x,y,w,h` in composition pixels), and `--snapshots DIR` writes `finding-NN-CODE.png` for each finding with a frame: the place padded by 24 pixels, or the whole frame, rendered at scale 1.
+## 2. Seven-Question Director Audit
 
-## Director audit
+After `check` passes, inspect `strip --every 1s` + full-res key stills and score P0 -> P1 -> P2:
 
-`check` finds mechanical faults. The audit finds the ones a viewer notices. Render a contact sheet
-(`strip --every 1s`) and the key stills, then answer these seven questions for the whole video:
+1. **Hook:** Does frame 0 (or first 1.5 s) state in words why to keep watching?
+2. **One idea:** Does every beat serve one clear sentence?
+3. **Focus:** Does every tile have one obvious focal point?
+4. **Readability:** Does every line read cleanly at phone size (`360 pt` wide) and hold long enough to read twice?
+5. **Motion:** Does each move direct the eye, settle cleanly before reading, stay gently alive during holds, and exit faster than it entered?
+6. **Consistency:** Do ground, ink, accent, typography, chrome, and radii belong to ONE `<ThemeProvider>` style across every act?
+7. **Ending:** Does the last frame hold one clear action still for at least 2 s?
 
-1. **Hook.** Does frame 0, or a frame within the first 1.5 s, say in words why to keep watching?
-2. **One idea.** Can you say what the video is about in one sentence, and does every beat serve that sentence?
-3. **Focus.** In every tile of the sheet, is there one obvious thing to look at?
-4. **Readability.** Does every line hold long enough to read twice, at phone size, against its background?
-5. **Motion.** Does each move lead the eye somewhere, settle before the words are read, and leave faster than it came?
-6. **Consistency.** Are the ground, ink, accent, type families and corner radii from one style in every scene?
-7. **Ending.** Does the last frame hold one clear action for at least 2 s?
+Triage levels: **P0** (fails its job: clipped/unreadable text, blank opening, missing ask, `check` errors, 3D floor clipping, `<BrowserFrame>` blown out by outer `<Effects>`) -> **P1** (hurts trust: mixed styles, loud yellow captions on parchment, two focal points, visual pops) -> **P2** (polish: timing tweak, label sizing).
 
-Report what you find in three levels and fix them in order:
+## 3. GPU Rendering, Output Formats & Codecs
 
-| Level | Meaning | Examples |
+Always pass **`--renderer gpu`** when a GPU is available (Skia Ganesh Metal/Vulkan + zero-copy `wgpu` 3D & `nsh-webgpu` canvases; `--renderer cpu` forces software Skia).
+
+| Flag | Commands | Values & Notes |
 |---|---|---|
-| P0 | The video fails its job; fix before anyone sees it | Clipped or unreadable text, wrong product name, blank opening, missing ask, `check` errors |
-| P1 | A viewer notices and trusts it less | Text that leaves before it can be read, two focal points, a second style mixed in, a pop between frames |
-| P2 | Polish | Stagger 2 frames off, a transition 5 frames long, a label 4 points small |
+| `--renderer` | render, still, frames, strip, check, bench | `auto`, `gpu` (recommended on GPU machines), `cpu` |
+| `--encoder` | render | `auto`, `ffmpeg`, `native` (AVFoundation on macOS, Media Foundation on Windows, GStreamer on Linux) |
+| `--hardware` | render | `auto`, `software`, `videotoolbox`, etc. (needs ffmpeg; VideoToolbox ignores `--crf`) |
+| `--codec` | render | `h264`, `hevc`, `hevc-alpha`, `prores-proxy`, `prores-lt`, `prores-422`, `prores-hq` (`prores`), `prores4444`, `vp9`, `av1`, `webp`, `apng`, `gif` |
+| `--crf` / `--preset` / `--tune` | render | Quality (`18` default), software speed (`ultrafast..veryslow`), tune (`film`, `animation`, `grain`, `stillimage`, `fastdecode`, `zerolatency`) |
+| `--gop` / `--max-rate` | render | Keyframe interval; VBV max bitrate (`12M`, `8000k`) |
+| `--pixel-format` | render | `yuv420p`, `yuv420p10`, `yuv422p10`, `yuv444p` (`yuva420p` for VP9 alpha) |
+| `--audio-bitrate` / `--muted` | render | Audio bitrate (`192k` for AAC/Opus/MP3); `--muted` drops audio |
+| `--loop-count` | render | `0..65535` plays for GIF/WebP/APNG (`0` = infinite loop) |
+| `--segments` | render | `N` (`2..128`) or `auto` for parallel software ffmpeg segment encoding |
+| `--draft` / `--size` / `--scale` | render, still, frames | `--draft` = half-size + fastest preset; `--size 720p\|1080p\|4k\|WxH` (conflicts with `--scale`) |
+| `--every` / `--image-format` / `--frame-pattern` | frames | Every Nth frame; `png\|jpeg\|webp`; e.g. `shot-%04d.png` |
+| `--crop` | still, strip | `x,y,w,h` in composition pixels |
 
-Write each finding as one line: level, frame or range, what is wrong, the fix.
+- **Alpha video:** Set `background="transparent"` on `<Composition>` and render with `--codec prores4444 -o out.mov`, `--codec hevc-alpha -o out.mov`, or `--codec vp9 -o out.webm`.
+- **Audio-only output:** Passing `-o mix.wav`, `.mp3`, or `.m4a` mixes audio only without painting frames (refuses video flags and `--muted`).
+- **NV12 fast path:** Opaque 8-bit 4:2:0 renders stream BT.709 NV12 directly from painters to ffmpeg (`--frame-hashes` stays RGBA).
 
-```text
-P0 f0-f44     hook text enters at f30; first frame is empty -> start the title at f0, entrance 14 frames
-P1 f210-f300  chart still growing during the hold -> finish the draw by f250, hold to f300
-P2 f300       end card CTA 30 pt -> 44 pt
-```
+## 4. Bundled OFL Fonts & Remote Media
 
-Re-render the stills a finding names and answer the question again before closing it.
+Five OFL families ship inside `nsh-render` and render identically offline on every machine (no `fonts/` setup required):
 
-## Rust API
+| Family | Bundled Weights | Primary Role |
+|---|---|---|
+| `Inter` | 400, 600, 700 | Default sans-serif / UI body |
+| `JetBrains Mono` | 400, 700 | `fontFamily: "monospace"`, `<Code>`, telemetry HUD |
+| `Newsreader` | 400, 400 italic, 600 | `fontFamily: "serif"`, editorial display (`editorial-folio`, `signal-magazine`, `atelier-bloom`) |
+| `Oswald` | 700 | Condensed display (`broadside-poster`, `kinetic-broadcast`) |
+| `Space Grotesk` | 500, 700 | Geometric display/body (`risograph-cobalt`, `neobrutal-zine`, `drafting-vellum`, `tactile-candy`) |
 
-Module `nsh_motion::review`.
+| Export (`tsx/fonts.ts`) | Signature | Notes |
+|---|---|---|
+| `loadFont` | `(family: string, options?: FontOptions) => string` | Registers family (`fonts/` -> system fonts -> Google Fonts with `--allow-network`) and returns its name. |
+| `useFont` | `(family: string, options?: FontOptions) => () => string` | Reactive accessor form of `loadFont`. |
+| `loadFontFile` | `(src: string) => () => string` | Registers a local, `asset:/`, or remote `.ttf`/`.otf` file and returns family name accessor. |
+| `FontOptions` | `{ weights?: number[], italic?: boolean }` | Defaults: `weights: [400]`, `italic: false`. |
 
-| Item | Signature |
-|---|---|
-| `Source` | `Source::new(entry: impl Into<PathBuf>) -> Source`; fields `composition`, `props`, `scale` (default `DEFAULT_SCALE`), `extensions`, `renderer`, `system_fonts`, `delay_timeout`, `fps: Option<f64>` (a frame-rate override, as `--fps`) |
-| `check` | `check(source: &Source) -> Result<CheckReport, Error>` |
-| `check_with` | `check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport, Error>` |
-| `CheckOptions` | fields `frames: Option<TimeRange>`, `every: Option<Every>`, `safe_area`, `caption_zone: Option<f32>` (a share of the height), `snapshots: Option<PathBuf>` |
-| `CheckReport` | fields `composition`, `width`, `height`, `frames`, `fps`, `checked: FrameRange`, `step`, `findings`; `errors()`, `warnings()` |
-| `Finding` | fields `code`, `severity`, `frames: Option<FrameRange>`, `node: Option<String>`, `message`, `region: Option<Crop>`, `suggested_color: Option<String>`, `snapshot: Option<PathBuf>`, `fix: Option<String>` (one change that clears the finding) |
-| `overlay_ids` | `overlay_ids(source, frame, png, crop, scale) -> Result<Vec<ElementId>, Error>` draws the numbered boxes of `still --ids` |
-| `StripJob` | `StripJob::new(entry, output)`; fields `source`, `output`, `sampling`, `columns`, `frames: Option<TimeRange>`, `crop: Option<Crop>` |
-| `StripOptions` | `StripOptions::new().with_onion(true)`; field `onion: bool` (`#[non_exhaustive]`) |
-| `Sampling` | `Count(u32)`, `Every(f64)` (seconds), `At(TimeList)` |
-| `timespec` | `TimePoint`, `TimeRange`, `TimeList` parse the grammar above; `timespec::timeline(source, fps)` returns the scenes, tracks and audio clips |
-| `strip` | `strip(job: &StripJob) -> Result<StripSummary, Error>` |
-| `strip_with` | `strip_with(job: &StripJob, options: &StripOptions) -> Result<StripSummary, Error>` |
-| `DiffJob` | `DiffJob::new(a, b)`; fields `a`, `b`, `threshold`, `output` |
-| `diff` | `diff(job: &DiffJob) -> Result<DiffReport, Error>`; `DiffReport::passed()` is true when every paired frame reaches the threshold and no frame is unpaired |
-| `bench` | `bench(source: &Source, levels: &[usize], cancel: &Cancel) -> Result<Vec<BenchRow>, Error>` |
-| `DEFAULT_SCALE`, `DEFAULT_THRESHOLD`, `DEFAULT_STRIP_COUNT` | `0.25`, `0.98`, `12` |
+- **CLI font & cache helpers:** `nsh-motion fonts list [dir]`, `nsh-motion fonts add <family> [--weights 400,700] [--italic] [--dir fonts]`, `nsh-motion cache info`, `nsh-motion cache clear`.
+- **`--allow-network`:** Required for `http(s)` `<Img>`, `<Video>`, `<Audio>`, `<AnimatedImage>`, `useAudioData`, and Google Fonts. Downloads once into `.nsh-motion/cache/media` (`NSH_MOTION_CACHE` overrides; 512 MB cap; blocks private IPs unless `--allow-private-network`).
 
-## Limits
+## 5. LAN Studio & Embedded Player
 
-- Text is read from the display list. Text inside shaders, images or paths is not checked. Safe-area and caption-zone checks look at text only, not images. A text's opacity includes the opacity of the layers around it, and text wholly outside the frame is not visible: neither is checked for overlap, reading time, contrast or the safe area, nor boxed by `still --ids`.
-- Clipping and contrast are not checked for text under a clip path or a transform that is not affine.
-- A cut that the next frame's motion continues is not a pop: the frame after it has changed too. A scene change that swaps only text, with nothing else moving, is reported as a pop in the text's cells.
-- Contrast is reported only for opaque, fully coloured text whose box is at least 60% one colour. Other text is skipped.
-- Blank means fewer than one pixel in 10,000 differs by more than 2 levels from the most common colour. A smooth gradient background counts as content.
-- `check` paints every checked frame once, so its time grows with the duration; `--frames` and `--every` cut it. With `--every`, the last frame of the range is always checked, and pops and glitches compare samples, not neighbouring frames; a pop then names the two frames it falls between. `--snapshots` renders the composition a second time, at scale 1, up to the last finding. `strip` steps the frames it does not sample without painting them. `strip` refuses a sheet above 50 megapixels.
-- `diff` compares decoded frames of equal size. A video cannot be compared with PNG images.
-- `bench` times this machine's run. The numbers are not comparable across machines.
+- **`nsh-motion preview --exact ENTRY [--host 0.0.0.0] [--port N] [--no-open] [--system-fonts] [--motion-blur N]`:** Serves exact renderer frames, interactive `<Sequence name>` + audio/video timeline, waveform, filmstrip, schema-generated props form, layer inspector (`i`), console tab, and in-browser export over HTTP (zero external requests). Use `--host 0.0.0.0` to inspect on phones/tablets over LAN (anyone on the LAN can trigger renders/save props).
+- **Keys:** `space` play/pause, `,`/`.` or arrows step 1 f (`shift` + arrows = 1 s), `[`/`]`/`\` in/out range, `l` loop, `m` mute, `c` checkerboard, `g` safe areas, `i` layer inspect, `+`/`-`/`0` zoom.
+- **Embedded player (`nsh-motion/player`):** `<Player component width height fps durationInFrames controller? inputProps? inFrame? outFrame? loop? clickToPlay? spaceKey? onFrame? onEnded? />`, `<Thumbnail frame ... />`, and `createPlayerController()`.
 
-## Example
+## 6. Templates (`nsh-motion init`)
 
-The review reel in `examples/features/check.tsx` shows each command with illustrative output. A single frame of it:
+`nsh-motion init [dir] --template NAME --format 16:9|9:16|1:1 --style STYLE` scaffolds one of 20 responsive compositions wrapped in `<ThemeProvider theme={STYLE}>` (`nsh-motion init --list` prints lengths and descriptions):
 
-```sh
-nsh-motion still examples/features/check.tsx -o frame.png --frame 150
-```
+| Template | Default Style | Schema Props |
+|---|---|---|
+| `bar-race` | `risograph-cobalt` | `top` (`2..5`) |
+| `blank` | `swiss-precision` | — |
+| `captions` | `signal-magazine` | — |
+| `changelog` | `drafting-vellum` | `version`, `date`, `changes` (`<= 5`) |
+| `chart` | `swiss-precision` | — |
+| `code` | `drafting-vellum` | `title` |
+| `countdown` | `kinetic-broadcast` | `event`, `when`, `seconds` (`1..5`) |
+| `event` | `broadside-poster` | `name`, `date`, `place`, `link` |
+| `explainer` | `atelier-bloom` | — |
+| `listicle` | `risograph-cobalt` | `title`, `items` (`1..5`) |
+| `lyrics` | `neobrutal-zine` | `credit` |
+| `news` | `kinetic-broadcast` | `channel`, `clock` |
+| `pitch` | `swiss-precision` | `company`, `tagline`, `raise` |
+| `podcast` | `atelier-bloom` | `show`, `episode`, `host`, `src` |
+| `product` | `signal-magazine` | — |
+| `quiz` | `tactile-candy` | `question`, `options` (`2..4`), `answer`, `explanation` |
+| `quote` | `editorial-folio` | `quote`, `author`, `role` |
+| `showreel` | `neobrutal-zine` | `signature` |
+| `social` | `tactile-candy` | — |
+| `stats` | `signal-magazine` | `year`, `frames`, `videos`, `templates` |

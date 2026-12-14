@@ -20,16 +20,16 @@ Each area has a page in [skills/nsh-motion/reference](skills/nsh-motion/referenc
 
 | area | what is in it |
 |---|---|
-| Animation | springs, keyframes, easing, seeded noise, colour spaces, a generator timeline, motion blur ([animation](skills/nsh-motion/reference/animation.md), [timeline](skills/nsh-motion/reference/timeline.md)) |
-| Text | split and kinetic text, fit to a box, text on a path, highlighted code and terminals ([text](skills/nsh-motion/reference/text.md), [code](skills/nsh-motion/reference/code.md)) |
-| Captions and voice | seven caption modes, SRT, VTT, Whisper and ElevenLabs input, speech synthesis and transcription with local tools ([captions](skills/nsh-motion/reference/captions.md), [voice](skills/nsh-motion/reference/voice.md)) |
-| Shapes and morphs | SVG paths, hand-drawn marks, shared-element and text morphs ([shapes](skills/nsh-motion/reference/shapes.md), [morph](skills/nsh-motion/reference/morph.md)) |
-| Charts, maps and diagrams | animated charts, a world map and globe, flow, org, Sankey and Gantt diagrams ([charts](skills/nsh-motion/reference/charts.md), [geo](skills/nsh-motion/reference/geo.md)) |
-| 3D, Lottie and maths | lit 3D scenes with glTF models and extruded text, Lottie files, TeX formulas ([three](skills/nsh-motion/reference/three.md), [lottie](skills/nsh-motion/reference/lottie.md), [tex](skills/nsh-motion/reference/tex.md)) |
-| Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/nsh-motion/reference/effects.md), [transitions](skills/nsh-motion/reference/transitions.md)) |
-| Media | video clips with speed, reverse and loop, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/nsh-motion/reference/video.md), [audio](skills/nsh-motion/reference/audio.md), [fonts](skills/nsh-motion/reference/fonts.md)) |
-| Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/nsh-motion/reference/output.md)) |
-| Workflow | 20 templates, a browser studio with a timeline, checkpointed seek and a props form, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/nsh-motion/reference/studio.md), [data](skills/nsh-motion/reference/data.md), [review](skills/nsh-motion/reference/review.md)) |
+| Animation | springs, keyframes, easing, seeded noise, colour spaces, a generator timeline, motion blur ([animation](skills/nsh-motion/reference/api.md), [timeline](skills/nsh-motion/reference/api.md)) |
+| Text | split and kinetic text, fit to a box, text on a path, highlighted code and terminals ([text](skills/nsh-motion/reference/blocks.md), [code](skills/nsh-motion/reference/blocks.md)) |
+| Captions and voice | seven caption modes, SRT, VTT, Whisper and ElevenLabs input, speech synthesis and transcription with local tools ([captions](skills/nsh-motion/reference/audio-captions.md), [voice](skills/nsh-motion/reference/audio-captions.md)) |
+| Shapes and morphs | SVG paths, hand-drawn marks, shared-element and text morphs ([shapes](skills/nsh-motion/reference/media-fx.md), [morph](skills/nsh-motion/reference/api.md)) |
+| Charts, maps and diagrams | animated charts, a world map and globe, flow, org, Sankey and Gantt diagrams ([charts](skills/nsh-motion/reference/charts-geo.md), [geo](skills/nsh-motion/reference/charts-geo.md)) |
+| 3D, Lottie and maths | lit 3D scenes with glTF models and extruded text, Lottie files, TeX formulas ([three](skills/nsh-motion/reference/three.md), [lottie](skills/nsh-motion/reference/media-fx.md), [tex](skills/nsh-motion/reference/blocks.md)) |
+| Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/nsh-motion/reference/media-fx.md), [transitions](skills/nsh-motion/reference/api.md)) |
+| Media | video clips with speed, reverse and loop, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/nsh-motion/reference/media-fx.md), [audio](skills/nsh-motion/reference/audio-captions.md), [fonts](skills/nsh-motion/reference/review.md)) |
+| Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/nsh-motion/reference/review.md)) |
+| Workflow | 20 templates, a browser studio with a timeline, checkpointed seek and a props form, one video per data row, layout checks, visual diffs, a 12-tool MCP server ([studio](skills/nsh-motion/reference/review.md), [data](skills/nsh-motion/reference/api.md), [review](skills/nsh-motion/reference/review.md)) |
 
 ## Speed
 
@@ -120,7 +120,7 @@ The starting compositions, as `nsh-motion init --list` prints them:
 | `--bitrate 12M` | - | Bitrate; wins over `--crf`. `12M`, `8000k` or bps. |
 | `--hardware` | `auto` | `auto`, `software`, `videotoolbox` (ffmpeg on macOS). `auto` takes x264 for H.264 on 8 or more cores, where it is faster, and VideoToolbox for HEVC and on smaller Macs. The native Windows and Linux encoders take `auto` and `software`. `hevc-alpha` takes `auto` or `videotoolbox` only. |
 | `--encoder` | `auto` | `auto` uses ffmpeg when it is installed, else the native encoder if `FFMPEG` is unset, the codec has one on this platform and `--hardware` is `auto` (otherwise the render fails and asks for ffmpeg). `ffmpeg` and `native` (macOS: H.264, HEVC, ProRes 422 HQ and 4444, and HEVC with alpha to `.mov`; Windows: H.264, HEVC; Linux: H.264, HEVC, VP9); `null` (hidden) drains frames without invoking an encoder to benchmark render throughput. |
-| `--frames SPAN` | whole | Render only these frames, both ends included: `A-B` (frames), `1.5s..4s` (seconds), `10%..50%` (percent), `90..` (to the end) or `..end` (from the start). See `skills/nsh-motion/reference/timing.md`. |
+| `--frames SPAN` | whole | Render only these frames, both ends included: `A-B` (frames), `1.5s..4s` (seconds), `10%..50%` (percent), `90..` (to the end) or `..end` (from the start). See `skills/nsh-motion/reference/api.md`. |
 | `--timeout SECONDS` | `30` | How long a `delayRender` may hold a frame, and a `calculateMetadata` may take to resolve, before the render fails. |
 | `--concurrency N` | `min(8, cores)` | Painter threads, 1–256. |
 | `--scale F` | `1` | Device pixels per point; `0.5` is a half-resolution preview. |
@@ -134,8 +134,8 @@ The starting compositions, as `nsh-motion init --list` prints them:
 | `--motion-blur N` | off | Average N sub-frames per frame, 1–64. Overrides the composition's `motionBlur`. |
 | `--shutter DEG` | `180` | Shutter angle for `--motion-blur`: above 0, at most 360. Needs `--motion-blur`. |
 | `--segments N\|auto` | off | Encode N segments concurrently via ffmpeg and join with stream copy (software H.264, HEVC, VP9, AV1). |
-| `--preset`, `--tune`, `--gop`, `--max-rate`, `--pixel-format`, `--audio-bitrate`, `--loop-count`, `--muted`, `--system-fonts` | codec defaults / off | Fine-grained encoder tuning, pixel formats, looping, muted video and installed fallback fonts. See `skills/nsh-motion/reference/output.md`. |
-| `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview`, `batch`, `timeline`, `inspect`, `compositions` and `audio analyze|at`. See `skills/nsh-motion/reference/fonts.md`. |
+| `--preset`, `--tune`, `--gop`, `--max-rate`, `--pixel-format`, `--audio-bitrate`, `--loop-count`, `--muted`, `--system-fonts` | codec defaults / off | Fine-grained encoder tuning, pixel formats, looping, muted video and installed fallback fonts. See `skills/nsh-motion/reference/review.md`. |
+| `--allow-network` | off | Downloads `http(s)` media (images, clips, sounds, animated images, font files and kit file reads) and Google Fonts into the content cache, once per URL. Also on `still`, `frames`, `strip`, `check`, `bench`, `preview`, `batch`, `timeline`, `inspect`, `compositions` and `audio analyze|at`. See `skills/nsh-motion/reference/review.md`. |
 | `--allow-private-network` | off | Lets remote sources reach private, loopback and link-local addresses. Needs `--allow-network`. |
 | `--quiet`, `--json` | off | Suppress progress output, or print one NDJSON status/result object per line to stdout. |
 
@@ -200,7 +200,7 @@ Renders one video per data row, each row's fields as the props of one compositio
 directory stays, and `{id}` (the row's `id`, or its position) and `{index}` (its position) fill the file name. Rows
 render one after another; the batch stops at the first failed row unless `--keep-going` is given, and `--skip-existing`
 leaves out a row whose video exists. Exit status is 0 when every row rendered or was skipped, 1 when a row failed, and
-130 when interrupted. The data formats, the file-name rules and the `--json` lines are in `skills/nsh-motion/reference/data.md`.
+130 when interrupted. The data formats, the file-name rules and the `--json` lines are in `skills/nsh-motion/reference/api.md`.
 
 ### `nsh-motion doctor [--json]`
 
@@ -221,7 +221,7 @@ Writes word-timed captions from an audio file with whisper.cpp (`whisper-cli`, w
 
 ### `nsh-motion fonts list [dir] [--json]` and `nsh-motion fonts add <family> [--json]`
 
-`fonts list` prints each font file's family and path in `fonts/` (or `dir`). `fonts add <family> [--weights 400,700] [--italic] [--dir fonts]` downloads a Google Font's TrueType files into `fonts/` and prints the page that shows its licence; `--italic` also downloads the italic faces. Both accept `--json` (`dir`/`fonts` for `list`, `family`/`dir`/`files`/`licence` for `add`). See `skills/nsh-motion/reference/fonts.md`.
+`fonts list` prints each font file's family and path in `fonts/` (or `dir`). `fonts add <family> [--weights 400,700] [--italic] [--dir fonts]` downloads a Google Font's TrueType files into `fonts/` and prints the page that shows its licence; `--italic` also downloads the italic faces. Both accept `--json` (`dir`/`fonts` for `list`, `family`/`dir`/`files`/`licence` for `add`). See `skills/nsh-motion/reference/review.md`.
 
 ### `nsh-motion cache info [--json]` and `nsh-motion cache clear [--json]`
 
@@ -247,7 +247,7 @@ stdout, each result with `"type": "result"` and its `command` (`check` adds `pas
 
 ### `nsh-motion audio analyze|at|beats`
 
-`audio analyze <entry-or-file>` reports integrated loudness, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each `<Sequence>`'s loudness; `--waveform out.png` draws the mix. `audio at <entry> Intro@50%,1:05.5,90,end` lists the clips playing at those times (the same time grammar as `still`) with their file time, gain, duck, rate and pan. `audio beats <file>` prints tempo, beats and onsets. All take `--json`. See `skills/nsh-motion/reference/audio.md`.
+`audio analyze <entry-or-file>` reports integrated loudness, loudness range, momentary and short-term maxima, sample and true peak, clipped samples, silent ranges and each `<Sequence>`'s loudness; `--waveform out.png` draws the mix. `audio at <entry> Intro@50%,1:05.5,90,end` lists the clips playing at those times (the same time grammar as `still`) with their file time, gain, duck, rate and pan. `audio beats <file>` prints tempo, beats and onsets. All take `--json`. See `skills/nsh-motion/reference/audio-captions.md`.
 
 ### `nsh-motion skill [AREA] [-o SKILL.md] [--force]`
 

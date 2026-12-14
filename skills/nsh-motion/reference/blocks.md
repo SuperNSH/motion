@@ -1,115 +1,120 @@
-# Blocks
+# UI Blocks, Code, Text & TeX Maths
 
-Ready-made components from `nsh-motion` for the parts a video keeps reusing: titles, lower thirds, data cards, social posts, chat, device frames and end screens. Each block is a pure function of its frame: it keeps no state and runs no timers, so the same frame paints the same pixels at any painter count.
+Reusable motion UI blocks, syntax-highlighted code and terminals, renderer-measured typography, and RaTeX maths. Every component is a pure function of its frame and inherits `<ThemeProvider>` automatically unless overridden.
 
-## Common props
+## 1. UI Blocks & Device Frames
 
-- `durationInFrames` (`BlockBase`): the block's own length; it fades out over the last 12 frames.
-- `theme`: `accent`, `foreground`, `background`, `fontFamily`. Missing keys come from the `<ThemeProvider>` style (`toBlockTheme`), or from `DEFAULT_BLOCK_THEME` (`BlockTheme`) without one.
-- `style`: a `ViewStyle` merged over the block's root, for position and size. Full-frame blocks (`TitleCard`, `QuoteCard`, `EndScreen`, `LogoReveal`, `Comparison`, `SplitScreen`, `Spotlight`) fill their parent; the others size to their content or a fixed width until `style` sizes them.
-- Colors are `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()` or `rgba()`. Any other value throws, naming the block and the prop.
-- Lengths in props are points; text and strokes scale with `min(width, height) / 1080`. `Cursor` and `Connector` points are in the parent's box. `Spotlight` `x` and `y` are frame pixels, and it must sit directly in the frame because it covers its parent.
-- `Animatable<T>` props (`Comparison.split`, `Spotlight.x`, `Spotlight.y`) take a number or a `(frame) => number`. Every other prop is read when the block mounts: text that must change over time needs one block per state inside a `Sequence`.
+Common props (`BlockBase`): `durationInFrames` (fades out over its last 12 frames), `theme` (`{ accent, foreground, background, fontFamily }`, defaulting to `toBlockTheme(useTheme())` or `DEFAULT_BLOCK_THEME`), and `style` (merged onto root). Colors must be `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, or `rgba()`. Text and strokes scale with `min(width, height) / 1080`.
 
-## Exports
+### Taste Rules for Device Frames & KPI Cards
+- **`<BrowserFrame theme="auto" | "dark" | "light">`:** Default `"auto"` inspects `useTheme().palette.ground` luminance so dark scenes automatically receive sleek dark macOS chrome (`#0f172a` bar, subtle hairline border) instead of bright white `#e5e7eb`. Pass `theme="dark"` explicitly on dark scenes outside a dark `<ThemeProvider>`. **Never wrap `<BrowserFrame>` inside `<Effects>`** — apply `<Effects split={...}>` inside its children around the viewport media only.
+- **`<PhoneFrame theme="auto" | "dark" | "light">`:** Matches scene ground luminance by default.
+- **`<StatCard>`:** Respects `useTheme().surface`: on flat/editorial styles (`shadow === "none"`), renders a crisp `1px` hairline card with zero muddy drop shadow and clean `KICKER / BIG NUMERAL / FOOTNOTE` hierarchy. Prefer uniform hairline `<StatCard>` / `<Counter>` rows over `<CountFlip>` split-flap tiles in editorial grids.
 
-| Export | Props | What it draws |
-| --- | --- | --- |
-| `DEFAULT_BLOCK_THEME` | `BlockTheme` | The theme every block falls back to. |
-| `qrMatrix` | `(value, ecc?) => boolean[][]` | The QR module grid that `QrCode` paints. |
-| `Icon` | `path?` or `svg?`, `size?`, `color?`, `strokeWidth?`, `filled?`, `drawFrames?` | An SVG path in a 24-unit box, or SVG markup; `drawFrames` traces the stroke in. |
-| `LowerThird` | `name`, `title?`, `side?` | A name and title card on the left or right side. |
-| `TitleCard` | `title`, `subtitle?`, `eyebrow?`, `align?` | A large title with an accent rule and optional eyebrow and subtitle. |
-| `QuoteCard` | `quote`, `author?`, `role?` | A quotation with a large accent mark and the author line. |
-| `ListReveal` | `items`, `numbered?`, `stagger?` | Rows that appear one after another, `stagger` frames apart (default 10); 7 rows at most. |
-| `Countdown` | `seconds` (0.001 to 99), `label?`, `doneLabel?` | A ring with the seconds left; `doneLabel` (default `Go`) replaces the number at zero, and `label` fades out there. |
-| `CallToAction` | `label`, `url?` | A button-shaped call to action with an optional URL line. |
-| `ProgressBar` | `position?`, `height?`, `color?`, `markers?`, `theme?`, `style?` | A bar that fills across the composition; `markers` are frame numbers. |
-| `BrowserFrame` | `url?`, `children?` | A browser window around its children, with the address bar. |
-| `PhoneFrame` | `children?` | A phone bezel around its children. |
-| `LaptopFrame` | `children?` | A laptop lid and base around its children. |
-| `Cursor` | `path` (`{ frame, x, y }[]`), `clicks?` (frames), `size?`, `color?` | A pointer that follows `path` and ripples at each click. |
-| `Connector` | `from`, `to`, `bend?`, `drawFrames?`, `delay?`, `color?`, `width?`, `arrow?` | A curved line between two points, drawn over `drawFrames` frames. |
-| `Watermark` | `text?` or `src?`, `corner?`, `opacity?` | A small text or image mark in a corner. |
-| `SafeArea` | `format` (`reels`, `landscape`, `square`), `guides?`, `children?` | Positions its children inside the platform's safe margins; `guides` draws the edge. |
-| `Badge` | `label`, `tone?` (`accent`, `neutral`, `success`, `warning`) | A pill label. |
-| `Milestones` | `items` (`MilestoneItem[]`), `orientation?`, `stagger?` | Dated steps in a row (6 at most) or a column (5 at most); `stagger` frames apart (default 14). |
-| `Comparison` | `before`, `after`, `labels?`, `split?` | Two elements with a wipe handle; `split` is the fraction shown on the left. |
-| `StatCard` | `value`, `label`, `prefix?`, `suffix?`, `decimals?`, `countFrames?` | A number that counts up over `countFrames` frames (default 48). |
-| `Testimonial` | `quote`, `name`, `role?`, `avatar?`, `rating?` | A review card with stars and an avatar. |
-| `SocialPost` | `name`, `handle`, `body`, `avatar?`, `image?`, `likes?`, `time?` | A post card with avatar, body text, optional image and counts. |
-| `Chat` | `messages` (`ChatMessage[]`), `interval?`, `typing?` | Messages that appear in turn after a typing indicator (frames, defaults 40 and 22). |
-| `Notification` | `title`, `body?`, `app?` | A system-style notification banner near the top. |
-| `EndScreen` | `title`, `subtitle?`, `actions?`, `logo?` | A closing title with action pills; the pills appear about 30 frames in. |
-| `LogoReveal` | `name`, `tagline?`, `markPath?` | A mark that springs in, then the name word by word; the name shrinks to fit the frame. |
-| `SplitScreen` | `left`, `right`, `ratio?` | Two panels side by side; `ratio` is the left share, 0.05 to 0.95. |
-| `PictureInPicture` | `children?`, `corner?`, `size?`, `inset?`, `aspect?` | A rounded inset; `size` is a fraction of the width (0.05 to 0.9), `inset` points from the edge. |
-| `Marquee` | `items`, `speed?`, `size?`, `weight?` | A looping row of items; `speed` is points per frame (default 4). |
-| `Spotlight` | `x`, `y`, `radius`, `dim?`, `feather?`, `children?` | Dims everything except a soft circle at `x`, `y` (frame pixels). `radius` and `feather` are points. |
-| `QrCode` | `value`, `ecc?` (`L`, `M`, `Q`, `H`), `size?`, `foreground?`, `background?`, `quietZone?` | A QR code of `value` (UTF-8) with a quiet zone of `quietZone` modules (default 4); `size` gives at least one pixel per module. |
+### Block Exports
 
-Types: `BlockBase`, `BlockTheme`, `Animatable`, `QrEcc`, `CursorPoint`, `ConnectorPoint`, `MilestoneItem`, `ChatMessage`, `SafeAreaFormat`. Each component also has a `<Name>Props` type.
+| Export | Key Props | Draws |
+|---|---|---|
+| `DEFAULT_BLOCK_THEME` | `BlockTheme` | Default fallback block palette. |
+| `BrowserFrame` | `url?, theme?: "auto" \| "dark" \| "light", children?` | Browser window with traffic lights and address bar around `children`. |
+| `PhoneFrame` | `theme?: "auto" \| "dark" \| "light", children?` | Phone bezel around `children`. |
+| `LaptopFrame` | `children?` | Laptop lid and base around `children`. |
+| `StatCard` | `value, label, prefix?, suffix?, decimals?, countFrames? = 48, kicker?, footnote?, accentRule?` | Animated KPI card; hairline editorial styling under flat themes, responsive to numeric `style.width`. |
+| `TitleCard` | `title, subtitle?, eyebrow?, align?` | Full-frame title with accent rule, eyebrow, and subtitle. |
+| `LowerThird` | `name, title?, side?` | Left or right name/role lower third. |
+| `QuoteCard` | `quote, author?, role?` | Full-frame pull quote with accent mark and attribution. |
+| `ListReveal` | `items, numbered?, stagger? = 10` | Staggered rows (7 items max). |
+| `Countdown` | `seconds` (`0.001..99`), `label?, doneLabel? = "Go"` | Ring countdown; `doneLabel` replaces numeral at 0. |
+| `CallToAction` | `label, url?` | CTA pill with optional URL line. |
+| `ProgressBar` | `position?, height?, color?, markers?, theme?, style?` | Composition progress bar (`markers`: frame numbers). |
+| `Cursor` | `path: { frame, x, y }[], clicks?: number[], size?, color?` | Animated pointer in parent box with click ripples. |
+| `Connector` | `from, to, bend?, drawFrames?, delay?, color?, width?, arrow?` | Curved connector in parent box. |
+| `Watermark` | `text? \| src?, corner?, opacity?` | Subtle corner mark. |
+| `SafeArea` | `format: "reels" \| "landscape" \| "square", guides?, children?` | Platform-safe margin container (`guides` overlays boundary lines). |
+| `Badge` | `label, tone?: "accent" \| "neutral" \| "success" \| "warning"` | Pill badge. |
+| `Milestones` | `items: MilestoneItem[], orientation?, stagger? = 14` | Dated steps (max 6 horizontal, 5 vertical). |
+| `Comparison` | `before, after, labels?, split?: Animatable<number>` | Full-frame split-wipe comparison handle. |
+| `Testimonial` | `quote, name, role?, avatar?, rating?` | Review card with stars and avatar. |
+| `SocialPost` | `name, handle, body, avatar?, image?, likes?, time?` | Social card with optional image and engagement counts. |
+| `Chat` | `messages: ChatMessage[], interval? = 40, typing? = 22` | Sequential chat bubbles with typing indicator. |
+| `Notification` | `title, body?, app?` | System notification banner near top. |
+| `EndScreen` | `title, subtitle?, actions?, logo?` | Closing title with action pills entering ~30 f in. |
+| `LogoReveal` | `name, tagline?, markPath?` | Springing mark + word-by-word fitted name. |
+| `SplitScreen` | `left, right, ratio?` (`0.05..0.95`) | Side-by-side full-frame split. |
+| `PictureInPicture` | `children?, corner?, size? (0.05..0.9), inset?, aspect?` | Rounded PiP inset. |
+| `Marquee` | `items, speed? = 4, size?, weight?` | Continuous looping marquee. |
+| `Spotlight` | `x, y, radius, dim?, feather?, children?` | Full-frame dim overlay with soft circular cutout (`x`, `y` animatable frame pixels). |
+| `Icon` | `path? \| svg?, size?, color?, strokeWidth?, filled?, drawFrames?` | 24-unit SVG path or markup (`drawFrames` traces stroke in). |
+| `QrCode` | `value, ecc?: "L"\|"M"\|"Q"\|"H", size?, foreground?, background?, quietZone? = 4` | Byte-mode QR code (versions 1–10). |
+| `qrMatrix` | `(value, ecc?) => boolean[][]` | Raw QR boolean matrix. |
 
-## Limits
+Limits: `Icon` takes `path` or `svg` (no icon library is bundled). `ListReveal` caps at 7 rows, `Milestones` at 5 vertical / 6 horizontal, `Countdown` at 99 s, `QrCode` at version 10. Place `Cursor` and `Connector` in the same parent as the targets they point at.
 
-- `Icon` takes `path` or `svg`, exactly one. No icon set is bundled: pass the path data or markup yourself.
-- `QrCode` encodes byte mode in versions 1 to 10. A value that needs more throws.
-- `ListReveal` takes 7 items at most, `Milestones` 5 in a column and 6 in a row, and `Countdown` 99 seconds at most. Longer lists run off the frame, so the block throws instead; split them across scenes.
-- `Cursor` and `Connector` take points in their parent's box, which they fill. Place them in the same parent as the elements they point at.
-- Easings and spring settings are fixed. Shape timing with `durationInFrames`, `delay`, `stagger`, `countFrames`, `interval`, `typing` and `drawFrames`.
+## 2. Code & Terminal
 
-## Example
+Tokenization runs in the renderer via syntect (`code-tokenize` kit call) over bat's two-face grammars (`ts`, `tsx`, `js`, `rust`, `python`, `go`, `json`, `css`, `html`, `sql`, `bash`, `java`, `c`, `swift`, `kotlin`, `yaml`, `toml`, `diff`; anything else is plain text). Max 500 lines; tabs expand to 4 columns. Default font is bundled `JetBrains Mono` (`charWidth: 0.6` em, ligatures enabled on Latin tokens).
 
-A lower third and a badge, with a watermark (rendered with `nsh-motion still --frame 40`):
-
-```tsx
-import { mount } from "nsh";
-import { AbsoluteFill, Badge, Composition, LowerThird, Watermark } from "nsh-motion";
-
-function Scene() {
-  return (
-    <AbsoluteFill style={{ backgroundColor: "#0b1220" }}>
-      <Badge label="NEW" tone="accent" style={{ position: "absolute", left: 96, top: 96 }} />
-      <LowerThird name="Ada Lovelace" title="Analytical engine, 1843" durationInFrames={90} />
-      <Watermark text="nsh.dev" corner="top-right" />
-    </AbsoluteFill>
-  );
-}
-
-mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationInFrames={90} component={Scene} />);
-```
-
-A browser with a click, a QR code in the corner (rendered at frames 60 and 100):
+| Export | Key Props / Signature | Notes |
+|---|---|---|
+| `CodeWindow` | `title?, theme?: CodeTheme \| "auto", badge?, status?, statusRight?, accentColor?, style?, children` | Window chrome with 3 dots, clipping children. `theme="auto"` inherits `<ThemeProvider>` border, shadow, bar, monochrome dots, and accent; optional pulsing status bar. |
+| `Code` | `source, lang?, theme? \| "auto", lineNumbers?, highlight?, activeLine?, activeLineSpan? = 1, accentColor?, focus?, diff?, fontSize?, charWidth? = 0.6, lineHeight?, fontFamily?` | All props reactive! Prefer fractional `activeLine={line()}` driven by `Easing.inOut(Easing.cubic)` so the translucent focus band and accent bar glide smoothly between lines instead of snapping `highlight`. |
+| `CodeMorph` | `steps: string[], lang?, at: number, theme?, fontSize?, ...` | LCS word-level morph between `steps` (`at` in `0..steps.length - 1`); sized to the largest step so the panel never jumps. |
+| `CodeTyping` | `source, lang?, cps? = 28, theme?, fontSize?` | Code-point typing with cursor; panel pre-sized to full source. |
+| `Terminal` | `lines: { command, output? }[], prompt? = "$", cps?, outputDelay?, pause?, theme?, fontSize?` | Types commands then prints outputs sequentially. |
+| `codeThemes` | `Record<"dark" \| "light" \| "dracula" \| "nord" \| "github" \| "monokai", CodePalette>` | Built-in code palettes. |
+| `parseCodeHighlight` | `(spec: string \| undefined, lineCount: number) => Set<number>` | Parses 1-based specs (`"3"`, `"3-5"`, `"1, 4-6"`). |
+| `useCodeTokens` | `(source: string, lang: string) => () => CodeLine[]` | Reactive token accessor (plain text in live preview). |
 
 ```tsx
-import { mount, Text, View } from "nsh";
-import { AbsoluteFill, BrowserFrame, Composition, Cursor, QrCode, useVideoConfig } from "nsh-motion";
-
-function Scene() {
-  const { width, height } = useVideoConfig();
-  return (
-    <AbsoluteFill style={{ backgroundColor: "#0b1220", alignItems: "center", justifyContent: "center" }}>
-      <BrowserFrame url="app.example.com/checkout" style={{ width: width * 0.6, height: height * 0.6 }} durationInFrames={120}>
-        <AbsoluteFill style={{ justifyContent: "center", alignItems: "center", backgroundColor: "#111c31" }}>
-          <View style={{ width: 360, height: 96, borderRadius: 48, backgroundColor: "#38bdf8", alignItems: "center", justifyContent: "center" }}>
-            <Text style={{ color: "#0b1220", fontSize: 34, fontWeight: 700 }}>Pay now</Text>
-          </View>
-        </AbsoluteFill>
-      </BrowserFrame>
-      <Cursor
-        path={[
-          { frame: 0, x: width * 0.2, y: height * 0.8 },
-          { frame: 30, x: width * 0.5, y: height * 0.55 },
-        ]}
-        clicks={[40]}
-        durationInFrames={120}
-      />
-      <QrCode value="https://nsh.dev/motion" size={240} style={{ position: "absolute", right: 96, bottom: 96 }} />
-    </AbsoluteFill>
-  );
-}
-
-mount(() => <Composition id="main" width={1920} height={1080} fps={30} durationInFrames={120} component={Scene} />);
+<CodeWindow theme="auto" title="render.tsx" badge="GPU" status="Deterministic">
+  <Code theme="auto" lang="tsx" source={SRC} lineNumbers activeLine={interpolate(frame(), [20, 80], [2, 6], { easing: Easing.inOut(Easing.cubic), extrapolateLeft: "clamp", extrapolateRight: "clamp" })} fontSize={28} />
+</CodeWindow>
 ```
 
-The full reel, `examples/features/blocks.tsx`, shows every block in 14.8 seconds at 1920 by 1080 and 30 fps.
+## 3. Measured & Kinetic Text
+
+Layout and splitting run through the renderer's own font shaping so animated glyphs land exactly where a static paragraph puts them. Every component accepts `TextFont` props (`fontFamily`, `fontSize = 48`, `fontWeight = 400`, `fontStyle`, `letterSpacing`, `lineHeight`, `textAlign`, `color`).
+
+| Export | Signature / Props | Notes |
+|---|---|---|
+| `useMeasureText` | `(options: MeasureOptions) => () => TextMeasure` | Returns `{ width, height, ascent, descent, lines }`. |
+| `measureTextUnits` | `(component, font, text, by: "line" \| "word" \| "char") => () => TextLayout` | Renderer glyph/word/line boxes. |
+| `textFit` | `(text, maxWidth, style?, overflow?: "clip" \| "ellipsis" \| string) => () => TextFitResult` | Truncates to fit one line of `maxWidth`. |
+| `useTextFit` | `({ text, maxWidth, overflow?, ...font }) => () => TextFitResult` | Object-options form of `textFit`. |
+| `breakLines` | `(text, maxWidth, style?) => () => string[]` | Wrapped line strings at `maxWidth`. |
+| `FitText` | `<FitText within max min lines? = 1>text</FitText>` | Largest font size in `[min, max]` fitting `within` on `<= lines` lines. |
+| `AnimatedText` | `<AnimatedText by? = "word" preset? = "rise" stagger? duration? = 18 delay? maxWidth? maxLines?>text</AnimatedText>` | Splits by `char`, `word`, or `line` (`textPresets`: `rise`, `fade`, `drop`, `scale`, `blur`, `wave`, `flip`, `slide`, `typewriter`, `bounce`). |
+| `textPresets` | `readonly TextPreset[]` | The 10 `AnimatedText` presets. |
+| `Typewriter` | `<Typewriter speed cursor delay maxWidth>text</Typewriter>` | Fixed-position character reveal (no layout jitter). |
+| `Counter` | `<Counter from? to durationInFrames? decimals? separators? prefix? suffix? format? easing? />` | Animated counter (`format` overrides `prefix`/`suffix`). |
+| `NumberWheel` | `<NumberWheel from? to durationInFrames? decimals? digitWidth? = 0.62 separators? = "," />` | Rolling digit wheels (`>= 0`, max `value * 10^decimals < 2^53`). **`digitWidth` is an em-multiplier in `(0, 4]` (default `0.62`), NOT pixels!** Passing `digitWidth={60}` throws. |
+| `Scramble` | `<Scramble delay? durationInFrames? charset?>text</Scramble>` | Random glyphs settling left-to-right. |
+| `OutlineText` | `<OutlineText strokeColor strokeWidth color>text</OutlineText>` | Round-join stroked text behind fill. |
+| `GradientText` | `<GradientText colors angle? shift?>text</GradientText>` | Linear gradient fill (`shift` loops in pt/frame). |
+| `HighlightText` | `<HighlightText highlight delay? stagger? duration?>text</HighlightText>` | Sweeping highlight behind each word. |
+| `UnderlineText` | `<UnderlineText lineColor thickness? offset? delay? stagger? duration?>text</UnderlineText>` | Left-to-right word underlines. |
+| `RollingText` | `<RollingText from to delay? stagger? duration? />` | Character-by-character vertical roll from `from` to `to`. |
+| `TextPath` | `<TextPath points width height progress offset?>text</TextPath>` | Characters placed along a polyline (`progress` accessor to animate; fails if text exceeds path length). |
+
+Limits: Arabic, Indic, Khmer, Myanmar, and Tibetan split by word rather than character to preserve shaping. Live preview has no renderer layout kit and falls back to ~0.56 em width estimates.
+
+## 4. TeX Maths (`Tex`, `TexWrite`, `TexMorph`)
+
+Uses RaTeX (`ratex-*`) and bundled KaTeX fonts (SIL OFL 1.1) laid out once per distinct formula in the renderer.
+
+| Export | Props / Signature | Notes |
+|---|---|---|
+| `Tex` | `<Tex size? = 96 color? = "#ffffff" display? = true align? = "center" width? texColors? style?>{"tex"}</Tex>` | Static formula. `texColors` tints single letters, digits, or Greek commands (`\\alpha`, `\\Omega`, `\\infty`, `\\partial`, `\\nabla`, `\\hbar`, `\\ell`, `\\emptyset`). Use `\\color{...}` in TeX for operators. |
+| `TexWrite` | `<TexWrite in stagger? = 4 duration? = 24 ...TexProps>{"tex"}</TexWrite>` | Draws each glyph outline then fills it. |
+| `TexMorph` | `<TexMorph steps at durationInFrames? = 30 ...TexProps />` | Morphs `>= 2` TeX strings (`at[i+1] - at[i] >= durationInFrames`); matched glyphs glide smoothly. |
+| `texLayout` | `(source, { display?, color?, texColors? }) => () => TexLayout \| null` | Reactive layout accessor (`width`, `height`, `depth`, `paths` in ems). |
+
+Types: `TexStyle`, `TexProps`, `TexWriteProps`, `TexMorphProps`, `TexLayoutOptions`, `TexPath`, `TexLayout`, `TexColors`, `TexAlign`.
+
+Limits: `color` and `texColors` must be opaque `#rgb`/`#rrggbb`/`rgb()`/`rgba()` (fade with `style.opacity`). Empty TeX, unsupported commands (e.g. `\hdashline`), or `width` narrower than the formula fail the render naming the command/position.
+
+```tsx
+<TexWrite size={140} in={10} stagger={4} texColors={{ a: "#38bdf8", b: "#fbbf24", c: "#a3e635" }}>
+  {"x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}"}
+</TexWrite>
+```
