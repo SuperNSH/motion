@@ -3773,17 +3773,13 @@ mod tests {
         let textures: Vec<Arc<crate::Texture>> = (0..140u8)
             .map(|i| Arc::new(crate::Texture::from_srgb_rgba8(1, 1, &[i, 255 - i, 128, 255]).expect("tex")))
             .collect();
-        let mut scene = Scene::default();
-        scene.environment = crate::Environment::None;
-        scene.antialias = 1;
+        let mut scene = Scene { environment: crate::Environment::None, antialias: 1, ..Scene::default() };
         scene.camera.position = Vec3::new(0.0, 0.0, 5.0);
         scene.objects = textures
             .iter()
             .enumerate()
             .map(|(i, tex)| {
-                let mut mat = Material::default();
-                mat.texture = Some(tex.clone());
-                mat.unlit = true;
+                let mat = Material { texture: Some(tex.clone()), unlit: true, ..Material::default() };
                 Object::Mesh {
                     mesh: plane.clone(),
                     matrix: Mat4::from_translation(Vec3::new(
