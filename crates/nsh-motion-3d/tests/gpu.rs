@@ -5,8 +5,8 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::gpu::{GpuRenderer, render_gpu};
 use nsh_motion_3d::{
-    AlphaMode, Environment, FontBook, Image, Light, LightKind, Material, Object, Result, Scene, Text3DOptions,
-    primitive, render, text_mesh,
+    AlphaMode, Blending, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object, Result,
+    Scene, Text3DOptions, Texture, ToneMapping, lathe_mesh, primitive, render, srgb_color, text_mesh,
 };
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -313,5 +313,240 @@ fn extreme_hdr_emissive_bloom_stays_bright_without_f16_nan_corruption() -> Resul
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn unlit_multi_maps_uv_repeat_and_vertex_colors_match_cpu_on_gpu() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut scene = Scene::default();
+    scene.environment = Environment::Studio;
+    scene.env_intensity = 0.6;
+    scene.antialias = 2;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.background = Some(Vec4::new(0.04, 0.05, 0.08, 1.0));
+    scene.camera.position = Vec3::new(0.0, 0.6, 4.2);
+    scene.camera.target = Vec3::ZERO;
+    scene.lights = vec![
+        light(LightKind::Directional, Vec3::new(2.0, 3.0, 2.5), 2.2, Vec3::ONE),
+        light(
+            LightKind::Hemisphere { ground_color: srgb_color(0.25, 0.12, 0.08) },
+            Vec3::Y,
+            0.7,
+            srgb_color(0.5, 0.75, 1.0),
+        ),
+    ];
+
+    let checker =
+        Texture::from_srgb_rgba8(2, 2, &[240, 60, 60, 255, 60, 240, 120, 255, 60, 120, 240, 255, 240, 220, 60, 255])?
+            .with_repeat(glam::Vec2::new(2.0, 3.0));
+    let emissive = Texture::from_srgb_rgba8(2, 2, &[0, 0, 0, 255, 180, 90, 20, 255, 20, 140, 220, 255, 0, 0, 0, 255])?
+        .with_repeat(glam::Vec2::new(2.0, 2.0));
+    let normal = Texture::from_linear_rgba8(
+        2,
+        2,
+        &[180, 128, 220, 255, 80, 128, 220, 255, 128, 180, 220, 255, 128, 80, 220, 255],
+    )?;
+    let metal_rough =
+        Texture::from_linear_rgba8(2, 2, &[0, 60, 230, 255, 0, 220, 20, 255, 0, 140, 180, 255, 0, 90, 80, 255])?;
+    let ao = Texture::from_linear_rgba8(
+        2,
+        2,
+        &[255, 255, 255, 255, 90, 90, 90, 255, 140, 140, 140, 255, 220, 220, 220, 255],
+    )?;
+
+    let mut pbr_maps = Material::default();
+    pbr_maps.metalness = 1.0;
+    pbr_maps.roughness = 1.0;
+    pbr_maps.emissive = Vec3::splat(0.5);
+    pbr_maps.texture = Some(Arc::new(checker));
+    pbr_maps.emissive_map = Some(Arc::new(emissive));
+    pbr_maps.normal_map = Some(Arc::new(normal));
+    pbr_maps.roughness_map = Some(Arc::new(metal_rough));
+    pbr_maps.metalness_from_roughness = true;
+    pbr_maps.ao_map = Some(Arc::new(ao));
+
+    let mut unlit = Material::default();
+    unlit.color = srgb_color(0.2, 0.8, 0.4).extend(1.0);
+    unlit.unlit = true;
+
+    let lathe_profile = [glam::Vec2::new(0.2, -0.5), glam::Vec2::new(0.5, 0.0), glam::Vec2::new(0.25, 0.5)];
+    let lathe_colors = [
+        srgb_color(1.0, 0.2, 0.2).extend(1.0),
+        srgb_color(0.2, 1.0, 0.3).extend(1.0),
+        srgb_color(0.2, 0.4, 1.0).extend(1.0),
+    ];
+    let lathe = lathe_mesh(&lathe_profile, 24, 0.0, std::f32::consts::TAU, Some(&lathe_colors))?;
+
+    let mut custom = Mesh::default();
+    custom.positions = vec![Vec3::new(-0.4, -0.35, 0.0), Vec3::new(0.4, -0.35, 0.0), Vec3::new(0.0, 0.45, 0.0)];
+    custom.normals = vec![Vec3::Z; 3];
+    custom.uvs = vec![glam::Vec2::ZERO, glam::Vec2::X, glam::Vec2::new(0.5, 1.0)];
+    custom.colors = vec![
+        srgb_color(1.0, 0.1, 0.1).extend(1.0),
+        srgb_color(0.1, 1.0, 0.1).extend(1.0),
+        srgb_color(0.1, 0.2, 1.0).extend(1.0),
+    ];
+    custom.indices = vec![0, 1, 2];
+
+    scene.objects = vec![
+        mesh("plane", &[1.3, 1.3], Mat4::from_translation(Vec3::new(-1.15, 0.0, 0.0)), pbr_maps)?,
+        mesh("box", &[0.7, 0.7, 0.7], Mat4::from_translation(Vec3::new(0.0, 0.55, 0.0)), unlit)?,
+        Object::Mesh {
+            mesh: Arc::new(lathe),
+            matrix: Mat4::from_translation(Vec3::new(1.15, 0.0, 0.0)),
+            material: material(Vec4::ONE, 0.1, 0.45),
+        },
+        Object::Mesh {
+            mesh: Arc::new(custom),
+            matrix: Mat4::from_translation(Vec3::new(0.0, -0.55, 0.2)),
+            material: material(Vec4::ONE, 0.0, 0.6),
+        },
+    ];
+
+    let cpu = render(&scene, 240, 180, 4)?;
+    let cpu1 = render(&scene, 240, 180, 1)?;
+    assert_eq!(cpu.rgba, cpu1.rgba, "CPU 1T == 4T");
+    let gpu = gpu_image(&device, &queue, &scene, 240, 180);
+    let (db, similar) = (psnr(&cpu.rgba, &gpu.rgba), ssim(&cpu.rgba, &gpu.rgba, 240, 180));
+    eprintln!("cinema maps/unlit/hemi/vcolor: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 36.0 && similar >= 0.99, "cinema parity: {db:.2} dB, SSIM {similar:.5}");
+
+    let unlit_px = &gpu.rgba[((50 * 240 + 120) * 4) as usize..][..4];
+    assert!(
+        (i32::from(unlit_px[0]) - 51).abs() <= 2
+            && (i32::from(unlit_px[1]) - 204).abs() <= 2
+            && (i32::from(unlit_px[2]) - 102).abs() <= 2,
+        "unlit box renders exact linear sRGB color unaffected by lights: {unlit_px:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn instanced_additive_and_shadow_tuning_match_cpu_and_stay_deterministic() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut scene = Scene::default();
+    scene.environment = Environment::Studio;
+    scene.env_intensity = 0.0;
+    scene.shadows = true;
+    scene.antialias = 2;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.background = Some(Vec4::new(0.05, 0.05, 0.07, 1.0));
+    scene.camera.position = Vec3::new(0.0, 2.4, 4.4);
+    scene.camera.target = Vec3::new(0.0, 0.1, 0.0);
+    let mut sun = light(LightKind::Directional, Vec3::new(2.2, 4.0, 1.8), 1.8, Vec3::ONE);
+    sun.shadow_map_size = Some(512);
+    sun.shadow_softness = 2.0;
+    sun.shadow_strength = 0.65;
+    sun.shadow_bounds = Some(4.0);
+    scene.lights = vec![sun, light(LightKind::Ambient, Vec3::ZERO, 0.15, Vec3::ONE)];
+
+    let cube = Arc::new(primitive("box", &[0.45, 0.45, 0.45])?);
+    let instances = vec![
+        Instance {
+            matrix: Mat4::from_translation(Vec3::new(-0.9, 0.45, 0.0)),
+            color: srgb_color(0.95, 0.25, 0.2).extend(1.0),
+        },
+        Instance {
+            matrix: Mat4::from_translation(Vec3::new(0.0, 0.45, 0.0)) * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)),
+            color: srgb_color(0.2, 0.9, 0.35).extend(1.0),
+        },
+        Instance {
+            matrix: Mat4::from_translation(Vec3::new(0.9, 0.45, 0.0)),
+            color: srgb_color(0.25, 0.45, 0.98).extend(1.0),
+        },
+    ];
+
+    let mut glow_mat = Material::default();
+    glow_mat.color = srgb_color(0.4, 0.3, 0.1).extend(0.6);
+    glow_mat.unlit = true;
+    glow_mat.blending = Blending::Additive;
+    glow_mat.cast_shadow = false;
+    glow_mat.receive_shadow = false;
+
+    let glow_instances = vec![
+        Instance { matrix: Mat4::from_translation(Vec3::new(-0.2, 0.5, 0.55)), color: Vec4::ONE },
+        Instance { matrix: Mat4::from_translation(Vec3::new(0.2, 0.5, 0.55)), color: Vec4::ONE },
+    ];
+
+    scene.objects = vec![
+        mesh(
+            "box",
+            &[6.0, 0.1, 6.0],
+            Mat4::from_translation(Vec3::new(0.0, -0.05, 0.0)),
+            material(Vec4::splat(0.75), 0.0, 0.85),
+        )?,
+        Object::InstancedMesh {
+            mesh: cube,
+            matrix: Mat4::IDENTITY,
+            material: material(Vec4::ONE, 0.1, 0.5),
+            instances,
+        },
+        Object::InstancedMesh {
+            mesh: Arc::new(primitive("sphere", &[0.32])?),
+            matrix: Mat4::IDENTITY,
+            material: glow_mat.clone(),
+            instances: glow_instances,
+        },
+        mesh("plane", &[0.8, 0.8], Mat4::from_translation(Vec3::new(0.0, 0.5, 0.7)), glow_mat)?,
+    ];
+
+    let cpu1 = render(&scene, 200, 150, 1)?;
+    let cpu4 = render(&scene, 200, 150, 4)?;
+    assert_eq!(cpu1.rgba, cpu4.rgba, "instanced + additive + shadow tuning CPU 1T == 4T");
+    let gpu = gpu_image(&device, &queue, &scene, 200, 150);
+    let (db, similar) = (psnr(&cpu4.rgba, &gpu.rgba), ssim(&cpu4.rgba, &gpu.rgba, 200, 150));
+    eprintln!("instanced/additive/shadow-tuning: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 35.0 && similar >= 0.99, "instanced parity: {db:.2} dB, SSIM {similar:.5}");
+
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let scene = Arc::new(scene);
+    let one = blake3::hash(&renderer.encode_and_submit(&scene, 160, 120)?.read(&device, &queue)?.rgba);
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let (r, s) = (renderer.clone(), scene.clone());
+                let (d, q) = (&device, &queue);
+                scope.spawn(move || blake3::hash(&r.encode_and_submit(&s, 160, 120).unwrap().read(d, q).unwrap().rgba))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert!(hashes.iter().all(|h| *h == one), "GPU 1T == 4T deterministic");
+    Ok(())
+}
+
+#[test]
+fn env_intensity_scales_environment_ibl_on_cpu_and_gpu() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let make = |intensity: f32| -> Result<Scene> {
+        let mut scene = Scene::default();
+        scene.environment = Environment::Studio;
+        scene.env_intensity = intensity;
+        scene.antialias = 1;
+        scene.tone_mapping = ToneMapping::Linear;
+        scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+        scene.camera.position = Vec3::new(0.0, 0.0, 3.0);
+        scene.camera.target = Vec3::ZERO;
+        scene.objects = vec![mesh("sphere", &[0.8], Mat4::IDENTITY, material(Vec4::splat(0.6), 0.2, 0.5))?];
+        Ok(scene)
+    };
+    let zero_cpu = render(&make(0.0)?, 64, 64, 1)?;
+    let zero_gpu = gpu_image(&device, &queue, &make(0.0)?, 64, 64);
+    let one_gpu = gpu_image(&device, &queue, &make(1.0)?, 64, 64);
+    let two_gpu = gpu_image(&device, &queue, &make(2.0)?, 64, 64);
+    let center = |img: &Image| img.rgba[((32 * 64 + 32) * 4) as usize];
+    assert_eq!(center(&zero_cpu), 0, "envIntensity 0 produces dark sphere on CPU");
+    assert_eq!(center(&zero_gpu), 0, "envIntensity 0 produces dark sphere on GPU");
+    assert!(center(&one_gpu) > 40, "envIntensity 1 illuminates sphere: {}", center(&one_gpu));
+    assert!(center(&two_gpu) > center(&one_gpu) + 20, "envIntensity 2 is brighter than 1");
     Ok(())
 }

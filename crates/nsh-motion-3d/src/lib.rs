@@ -18,10 +18,10 @@ pub use error::{Error, Result};
 pub use extrude::{extrusion, extrusion_beveled};
 pub use geometry::{lathe_mesh, polygon, primitive, ring, surface, tube};
 pub use gltf_model::{load as load_gltf, load_from_path as load_gltf_from_path, load_with_base as load_gltf_with_base};
-pub use json::{Assets, ModelPart, parse_scene};
+pub use json::{Assets, ModelPart, SvgEmbed, parse_scene};
 pub use render::{Image, render};
 pub use scene::{
-    AlphaMode, Bloom, Camera, Environment, Fog, Light, LightKind, Material, Mesh, Object, Scene, Texture,
-    TextureFilter, TextureWrap, ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
+    AlphaMode, Blending, Bloom, Camera, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, Scene,
+    Texture, TextureFilter, TextureWrap, ToneMapping, linear_to_srgb, srgb_color, srgb_to_linear,
 };
 pub use text3d::{FontBook, Text3DOptions, TextAlign, text_contours, text_mesh};
