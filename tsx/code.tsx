@@ -3,8 +3,11 @@ import { parseColor } from "./color-parse";
 import { ConfigContext, FrameContext } from "./host";
 import { useKit } from "./kit";
 import { styleOf, type StyleProp } from "./style";
+import { ambientStyle, contrastRatio, readableInk, useTheme, type StylePreset } from "./styles";
 
 export type CodeTheme = "dark" | "light" | "dracula" | "nord" | "github" | "monokai";
+
+export type CodeThemeName = CodeTheme | "auto";
 
 export type CodeTokenKind =
   | "plain"
@@ -110,7 +113,7 @@ type WireToken = [string, string];
 type CodeTokenization = { lines: WireToken[][] };
 
 type CodeStyle = {
-  theme?: CodeTheme;
+  theme?: CodeThemeName;
   fontSize?: number;
   charWidth?: number;
   lineHeight?: number;
@@ -194,10 +197,29 @@ function columnsOf(text: string): number {
   return columns;
 }
 
+function isDarkSurface(hex: string): boolean {
+  return contrastRatio("#ffffff", hex) > contrastRatio("#000000", hex);
+}
+
+function autoPaletteOf(style: StylePreset): CodePalette {
+  const dark = isDarkSurface(style.palette.surface);
+  const base = dark ? codeThemes.dark : codeThemes.github;
+  const chrome = dark ? style.palette.groundAlt : style.palette.ink;
+  const chromeText = readableInk(chrome, style);
+  return {
+    ...base,
+    background: style.palette.surface,
+    chrome,
+    chromeText,
+    activeLine: withAlpha(style.palette.accent, dark ? 0.16 : 0.11),
+  };
+}
+
 function paletteOf(name: string, theme: unknown): CodePalette {
   const chosen = theme ?? "dark";
+  if (chosen === "auto") return autoPaletteOf(useTheme());
   if (!isCodeTheme(chosen)) {
-    throw new Error(`${name}: theme must be one of ${Object.keys(codeThemes).join(", ")}, not ${String(chosen)}`);
+    throw new Error(`${name}: theme must be one of ${Object.keys(codeThemes).join(", ")} or auto, not ${String(chosen)}`);
   }
   return codeThemes[chosen];
 }
@@ -211,7 +233,7 @@ function layoutOf(name: string, style: CodeStyle): Layout {
   const fontSize = positive(name, "fontSize", style.fontSize ?? 26);
   const lineFactor = positive(name, "lineHeight", style.lineHeight ?? 1.5);
   const cell = positive(name, "charWidth", style.charWidth ?? DEFAULT_CELL_EM);
-  const fontFamily = style.fontFamily ?? DEFAULT_FONT_FAMILY;
+  const fontFamily = style.fontFamily ?? (style.theme === "auto" ? useTheme().typography.monoFamily : DEFAULT_FONT_FAMILY);
   return {
     palette,
     fontSize,
@@ -458,6 +480,9 @@ type ListingProps = {
   size: CodeLine[];
   lineNumbers: boolean;
   highlight: Set<number>;
+  activeLine?: number;
+  activeLineSpan?: number;
+  accentColor?: string;
   focus: boolean;
   diff: boolean;
   cursor?: number;
@@ -482,6 +507,42 @@ function Listing(props: ListingProps): JSX.Element {
   const width = pad * 2 + numberWidth + columns * unit;
   const height = pad * 2 + size.length * lineHeight;
   const nodes: JSX.Element[] = [];
+  if (props.activeLine !== undefined) {
+    if (!Number.isFinite(props.activeLine) || props.activeLine < 1) {
+      throw new Error(`Code: activeLine must be a finite number >= 1, not ${props.activeLine}`);
+    }
+    const span = props.activeLineSpan ?? 1;
+    if (!Number.isFinite(span) || span <= 0) {
+      throw new Error(`Code: activeLineSpan must be a positive number, not ${span}`);
+    }
+    const style = ambientStyle();
+    const accent = props.accentColor ?? style?.palette.accent ?? palette.keyword;
+    const bandTop = pad + (props.activeLine - 1) * lineHeight;
+    const bandHeight = span * lineHeight;
+    const tint = withAlpha(accent, isDarkSurface(palette.background) ? 0.16 : 0.11);
+    nodes.push(
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: bandTop,
+          width,
+          height: bandHeight,
+          backgroundColor: tint,
+        }}
+      />,
+      <View
+        style={{
+          position: "absolute",
+          left: 0,
+          top: bandTop,
+          width: 6,
+          height: bandHeight,
+          backgroundColor: accent,
+        }}
+      />,
+    );
+  }
   props.lines.forEach((line, index) => {
     const number = index + 1;
     const top = pad + index * lineHeight;
@@ -522,6 +583,9 @@ export type CodeProps = CodeStyle & {
   lang?: string;
   lineNumbers?: boolean;
   highlight?: string;
+  activeLine?: number;
+  activeLineSpan?: number;
+  accentColor?: string;
   focus?: boolean;
   diff?: boolean;
   style?: StyleProp;
@@ -536,6 +600,9 @@ export function Code(props: CodeProps): JSX.Element {
         const highlight = parseCodeHighlight(props.highlight, sourceLines(source).length);
         const lines = codeTokens(source, langOf("Code", props.lang));
         const lineNumbers = props.lineNumbers ?? false;
+        const activeLine = props.activeLine;
+        const activeLineSpan = props.activeLineSpan;
+        const accentColor = props.accentColor;
         const focus = props.focus ?? false;
         const diff = props.diff ?? false;
         return (
@@ -545,6 +612,9 @@ export function Code(props: CodeProps): JSX.Element {
             size={lines}
             lineNumbers={lineNumbers}
             highlight={highlight}
+            activeLine={activeLine}
+            activeLineSpan={activeLineSpan}
+            accentColor={accentColor}
             focus={focus}
             diff={diff}
           />
@@ -867,25 +937,58 @@ export function Terminal(props: TerminalProps): JSX.Element {
 
 export type CodeWindowProps = {
   title?: string;
-  theme?: CodeTheme;
+  theme?: CodeThemeName;
+  badge?: string;
+  status?: string;
+  statusRight?: string;
+  accentColor?: string;
   style?: StyleProp;
   children?: JSX.Element;
 };
 
 const TRAFFIC_LIGHTS = ["#ff5f57", "#febc2e", "#28c840"];
 
+const MONO_DOT_ALPHAS = [1, 0.6, 0.35];
+
 const TITLE_FONT_SIZE = 22;
 
 const TITLE_BAR_HEIGHT = 56;
 
+const STATUS_BAR_HEIGHT = 50;
+
 export function CodeWindow(props: CodeWindowProps): JSX.Element {
+  const frame = FrameContext();
+  const isAuto = (): boolean => props.theme === "auto";
   const palette = (): CodePalette => paletteOf("CodeWindow", props.theme);
   const title = (): string => (props.title === undefined ? "" : textOf("CodeWindow", "title", props.title));
+  const badge = (): string | undefined =>
+    props.badge === undefined ? undefined : textOf("CodeWindow", "badge", props.badge);
+  const status = (): string | undefined =>
+    props.status === undefined ? undefined : textOf("CodeWindow", "status", props.status);
+  const statusRight = (): string | undefined =>
+    props.statusRight === undefined ? undefined : textOf("CodeWindow", "statusRight", props.statusRight);
+  const hasFooter = (): boolean => status() !== undefined || statusRight() !== undefined;
+  const accent = (): string => props.accentColor ?? (isAuto() ? useTheme().palette.accent : palette().keyword);
+  const badgeInk = (): string => {
+    const bg = accent();
+    if (isAuto()) return readableInk(bg, useTheme());
+    return contrastRatio("#ffffff", bg) >= contrastRatio("#000000", bg) ? "#ffffff" : "#000000";
+  };
+  const windowChrome = (): Record<string, unknown> => {
+    if (!isAuto()) return { borderRadius: 20 };
+    const style = useTheme();
+    return {
+      borderRadius: Math.max(10, style.surface.radiusMd * 2),
+      borderWidth: Math.max(2, style.surface.borderWidth),
+      borderColor: style.palette.ink,
+      boxShadow: `10px 10px 0 ${withAlpha(style.palette.ink, 0.18)}`,
+    };
+  };
   return (
     <View
       style={{
         backgroundColor: palette().background,
-        borderRadius: 20,
+        ...windowChrome(),
         ...styleOf(props.style),
         flexDirection: "column",
         overflow: "hidden",
@@ -897,27 +1000,140 @@ export function CodeWindow(props: CodeWindowProps): JSX.Element {
           flexShrink: 0,
           flexDirection: "row",
           alignItems: "center",
-          justifyContent: "center",
+          justifyContent: badge() !== undefined || isAuto() ? "space-between" : "center",
+          paddingLeft: 24,
+          paddingRight: 24,
           backgroundColor: palette().chrome,
           overflow: "hidden",
         }}
       >
-        {TRAFFIC_LIGHTS.map((color, index) => (
-          <View
-            style={{
-              position: "absolute",
-              left: 24 + index * 26,
-              top: TITLE_BAR_HEIGHT / 2 - 8,
-              width: 16,
-              height: 16,
-              borderRadius: 8,
-              backgroundColor: color,
-            }}
-          />
-        ))}
-        <Text style={{ fontSize: TITLE_FONT_SIZE, color: palette().chromeText }}>{title()}</Text>
+        {() => {
+          const auto = isAuto();
+          const currentBadge = badge();
+          const currentTitle = title();
+          const p = palette();
+          if (!auto && currentBadge === undefined) {
+            return (
+              <>
+                {TRAFFIC_LIGHTS.map((color, index) => (
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: 24 + index * 26,
+                      top: TITLE_BAR_HEIGHT / 2 - 8,
+                      width: 16,
+                      height: 16,
+                      borderRadius: 8,
+                      backgroundColor: color,
+                    }}
+                  />
+                ))}
+                <Text style={{ fontSize: TITLE_FONT_SIZE, color: p.chromeText }}>{currentTitle}</Text>
+              </>
+            );
+          }
+          const monoFamily = auto ? useTheme().typography.monoFamily : DEFAULT_FONT_FAMILY;
+          return (
+            <>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 18 }}>
+                <View style={{ flexDirection: "row", gap: 10, alignItems: "center" }}>
+                  {MONO_DOT_ALPHAS.map((alpha, index) => (
+                    <View
+                      style={{
+                        width: 14,
+                        height: 14,
+                        borderRadius: 7,
+                        backgroundColor: auto ? p.chromeText : TRAFFIC_LIGHTS[index],
+                        opacity: auto ? alpha : 1,
+                      }}
+                    />
+                  ))}
+                </View>
+                <Text
+                  style={{
+                    fontFamily: monoFamily,
+                    fontSize: TITLE_FONT_SIZE,
+                    fontWeight: 700,
+                    color: p.chromeText,
+                  }}
+                >
+                  {currentTitle}
+                </Text>
+              </View>
+              {currentBadge !== undefined ? (
+                <View
+                  style={{
+                    backgroundColor: accent(),
+                    borderRadius: 5,
+                    paddingLeft: 14,
+                    paddingRight: 14,
+                    paddingTop: 5,
+                    paddingBottom: 5,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontFamily: monoFamily,
+                      fontSize: 18,
+                      fontWeight: 700,
+                      color: badgeInk(),
+                    }}
+                  >
+                    {currentBadge}
+                  </Text>
+                </View>
+              ) : null}
+            </>
+          );
+        }}
       </View>
       <View style={{ flexGrow: 1, flexShrink: 1, overflow: "hidden" }}>{props.children}</View>
+      {() => {
+        if (!hasFooter()) return null;
+        const p = palette();
+        const auto = isAuto();
+        const style = auto ? useTheme() : null;
+        const monoFamily = style?.typography.monoFamily ?? DEFAULT_FONT_FAMILY;
+        const pulse = 0.45 + 0.55 * Math.sin(frame.frame() * 0.26);
+        const ink = style?.palette.ink ?? p.foreground;
+        const muted = style?.palette.inkMuted ?? p.chromeText;
+        return (
+          <View
+            style={{
+              height: STATUS_BAR_HEIGHT,
+              flexShrink: 0,
+              borderTopWidth: 1.5,
+              borderColor: withAlpha(ink, 0.22),
+              paddingLeft: 24,
+              paddingRight: 24,
+              flexDirection: "row",
+              justifyContent: "space-between",
+              alignItems: "center",
+              backgroundColor: p.background,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+              <View
+                style={{
+                  width: 10,
+                  height: 10,
+                  borderRadius: 5,
+                  backgroundColor: accent(),
+                  opacity: pulse,
+                }}
+              />
+              <Text style={{ fontFamily: monoFamily, fontSize: 19, fontWeight: 700, color: ink }}>
+                {status() ?? ""}
+              </Text>
+            </View>
+            {statusRight() !== undefined ? (
+              <Text style={{ fontFamily: monoFamily, fontSize: 18, fontWeight: 400, color: muted }}>
+                {statusRight()}
+              </Text>
+            ) : null}
+          </View>
+        );
+      }}
     </View>
   );
 }

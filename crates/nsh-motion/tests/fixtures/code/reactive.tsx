@@ -4,13 +4,15 @@ import { AbsoluteFill, Code, CodeMorph, CodeTyping, CodeWindow, Composition, Ter
 const FIRST = "const total = items.reduce((a, b) => a + b, 0);\nconst ok = true;\nreturn total;";
 const SECOND = "let sum = 0;\nlet ok = 1;";
 
-type Props = { kind?: "code" | "window" | "morph" | "typing" | "terminal"; late?: boolean };
+type Props = { kind?: "code" | "activeLine" | "window" | "morph" | "typing" | "terminal"; late?: boolean };
 
 function Scene(props: Props) {
   const frame = useCurrentFrame();
   const late = () => props.late ?? frame() >= 1;
   const body = (): JSX.Element => {
     switch (props.kind ?? "code") {
+      case "activeLine":
+        return <Code source={FIRST} lang="ts" theme="dark" activeLine={late() ? 3 : 1} activeLineSpan={1} accentColor="#e83e6b" />;
       case "window":
         return (
           <CodeWindow title={late() ? "after.ts" : "before.ts"} theme={late() ? "light" : "dark"}>

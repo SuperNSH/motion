@@ -232,7 +232,7 @@ fn second_frame(kind: &str) -> Still {
 
 #[test]
 fn every_code_component_follows_props_that_change_between_frames() {
-    for kind in ["code", "window", "morph", "typing", "terminal"] {
+    for kind in ["code", "activeLine", "window", "morph", "typing", "terminal"] {
         let animated = second_frame(kind);
         let settled = still("reactive.tsx", json!({ "kind": kind, "late": true }), 1).expect("renders");
         let early = still("reactive.tsx", json!({ "kind": kind, "late": false }), 1).expect("renders");
@@ -274,4 +274,25 @@ fn a_bundled_monospace_line_draws_like_one_text_run_with_its_ligatures() {
     let text = still("mono.tsx", json!({ "mode": "text" }), 0).expect("the text renders");
     assert!(code.ink((0, 0, 640, 91), DARK_BACKGROUND) > 500, "the line is drawn");
     assert!(same_pixels(&code, &text, (20, 20, 88, 70)), "the listing's glyphs are one shaped run");
+}
+
+#[test]
+fn active_line_glides_a_smooth_highlight_and_accent_bar() {
+    let accent = [232, 62, 107];
+    let shot = listing(json!({ "activeLine": 2.5, "activeLineSpan": 1.5, "accentColor": "#e83e6b" }));
+    let start_y = PAD + (LINE_HEIGHT * 3) / 2;
+    let mid_y = start_y + LINE_HEIGHT / 2;
+    assert!(near(shot.at(2, mid_y), accent, 16), "accent bar at fractional line 2.5: {:?}", shot.at(2, mid_y));
+    assert!(!near(shot.at(2, PAD + 4), accent, 16), "line 1 has no accent bar");
+    assert!(!near(shot.at(390, mid_y), DARK_BACKGROUND, 4), "gliding highlight tints the row");
+}
+
+#[test]
+fn code_window_auto_theme_follows_theme_provider_with_badge_and_status() {
+    let shot = still("themed_window.tsx", json!({}), 0).expect("themed window renders");
+    let cobalt = [27, 58, 158];
+    let riso_pink = [232, 62, 107];
+    assert!(near(shot.at(300, 48), cobalt, 20), "titlebar inherits risograph-cobalt ink: {:?}", shot.at(300, 48));
+    assert!(shot.count_near((450, 24, 616, 84), riso_pink) > 100, "titlebar badge uses style accent");
+    assert!(shot.ink((32, 290, 600, 330), [255, 255, 255]) > 40, "bottom status bar renders");
 }

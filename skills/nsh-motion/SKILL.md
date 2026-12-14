@@ -398,7 +398,9 @@ Before the full render, every answer below must be yes:
 - Frame 0 shows the hook in words, and the last frame holds the ask with nothing still entering.
 - Content stays at least 96 points from every edge of a 1920 by 1080 frame. In a 1080 by 1920 frame, text stays inside `<SafeArea format="reels">`.
 - Body text at 1920 by 1080 is 36 points or more, captions at least 28, titles 96 or more. Text holds at least 2 seconds, plus about 0.3 seconds per word.
-- Entrances use `spring()` (damping 16 to 20) or `Easing.out(Easing.cubic)`, exits are shorter than entrances, and one thing moves at a time. Nothing visible moves linearly except tickers, counters and progress bars.
+- Entrances use `spring({ ..., config: theme.motion.enterSpring })` or `Easing.out(Easing.cubic)` at full fps (never put `posterize` on primary card or headline entrances), exits are shorter than entrances, and one thing moves at a time. Nothing visible moves linearly except tickers, counters and progress bars.
+- Holds stay gently alive after entrances settle (subtle ambient float, pulsing status dot, gliding `<Code activeLine={...} />`, ticking counter or thin progress hairline); avoid dead-frozen holds.
+- Code walkthroughs use `<CodeWindow theme="auto" badge={...} status={...}>` with `<Code theme="auto" activeLine={...} />` for smooth gliding line focus matched to `<ThemeProvider>`.
 - Every scene holds at least 1.5 seconds; transitions take 12 to 20 frames.
 - Each scene has one focal point and at most one effect (blur, glow, particles or grain).
 - No stock filler: no "Lorem ipsum", no "Welcome to", no "Revolutionary", no spinning logo without a reason, no all-`fade-up` entrances.

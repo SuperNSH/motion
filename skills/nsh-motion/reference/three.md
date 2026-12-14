@@ -9,7 +9,7 @@ Scene3D renders one picture per frame with the nsh-motion-3d crate: on the CPU r
 | `Scene3D` | `({ width, height, camera, background?, environment?, shadows?, antialias?, toneMapping?, exposure?, fog?, bloom?, children })` | One picture of its children, `width` by `height` points, drawn at the output's pixel scale. `camera` is a `Camera3D` or an accessor. While the next frame's picture is being made, the last one stays. |
 | `Mesh` | `({ geometry \| src, args?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | A primitive geometry, or a glTF model from `src`. Rotation is in degrees. |
 | `Group3D` | `({ position?, rotation?, scale?, children })` | Places its children under one transform. |
-| `Light` | `({ type, color?, intensity?, position?, target?, angle? })` | `directional`, `point`, `spot` (cone `angle` in degrees) or `ambient`. |
+| `Light` | `({ type, color?, intensity?, position?, target?, angle? })` | `directional`, `point`, `spot` (cone `angle` in degrees) or `ambient`. Point and spot lights use inverse-square attenuation (`intensity / distance²`), so at 3 to 5 units away use `intensity` around `12` to `25` for visible colored rim and fill reflections on metals. |
 | `Surface3D` | `({ fn, u?, v?, steps?, colorBy?, material?, position?, rotation?, scale? })` | A parametric surface: `fn(u, v)` returns `[x, y, z]` over `u` and `v` ranges. |
 | `Line3D` | `({ points, width?, color?, position?, rotation?, scale? })` | A flat ribbon of `width` through `points`, at least two, that faces the camera. Joints are mitred, so a sharp turn keeps the ribbon's width. |
 | `Text3D` | `({ children, size?, depth?, fontFamily?, fontWeight?, align?, position?, rotation?, scale?, material? })` | The string as extruded outlines. `children` is one string on one line. `size` is the em size, `depth` the extrusion. |
@@ -18,7 +18,7 @@ Scene3D renders one picture per frame with the nsh-motion-3d crate: on the CPU r
 | `turntable` | `(frame, durationInFrames, { radius?, height? }) => Camera3D` | A camera making one full turn in `durationInFrames`. |
 | `materials` | `Record<"chrome" \| "gold" \| "plastic" \| "matte" \| "glass", Material3D>` | Presets to pass as `material`. |
 
-Types: `Vec3`, `Camera3D` (`position`, `target`, `up?`, `fov?` in degrees, `near?`, `far?`), `Material3D` (`color`, `metalness`, `roughness`, `emissive`, `emissiveIntensity`, `opacity`, `wireframe`, `flatShading`, `map`, `shadowCatcher`), `Geometry`, `Environment3D`, `ToneMapping3D`, `Fog3D`, `Bloom3D`, `ShadowFlags3D`, `ScreenPoint`.
+Types: `Vec3`, `Camera3D` (`position`, `target`, `up?`, `fov?` in degrees, `near?`, `far?`), `Material3D` (`color`, `metalness`, `roughness`, `clearcoat`, `clearcoatRoughness`, `emissive`, `emissiveIntensity`, `opacity`, `wireframe`, `flatShading`, `map`, `shadowCatcher`), `Geometry`, `Environment3D`, `ToneMapping3D`, `Fog3D`, `Bloom3D`, `ShadowFlags3D`, `ScreenPoint`.
 
 `Surface3D` and `Text3D` take `castShadow` and `receiveShadow` too.
 
@@ -41,9 +41,11 @@ Environments: `studio`, `sunset`, `night`, `none`. `antialias` is 1, 2 or 4 samp
 
 ## Look
 
-- `toneMapping`: `"aces"` (the default), `"neutral"` (Khronos PBR Neutral, which keeps hue and saturation of colours below about 0.76) or `"linear"` (clamps, so an unlit emissive `#ff6633` draws as `#ff6633`). `exposure` (1 by default, above 0) multiplies the light before tone mapping.
+- `toneMapping`: `"aces"` (the default, Stephen Hill RRT+ODT AP1 filmic matrix), `"neutral"` (Khronos PBR Neutral, which keeps hue and saturation of colours below about 0.76) or `"linear"` (clamps, so an unlit emissive `#ff6633` draws as `#ff6633`). `exposure` (1 by default, above 0) multiplies the light before tone mapping.
+- `environment`: `"studio"` uses a dark studio room with angled rectangular softboxes, roughness-convolved IBL and multi-scattering GGX so metals keep deep dark troughs and sharp specular ribbons; `"sunset"`, `"night"` and `"none"` are also built in.
+- `material.clearcoat` (0 to 1, default 0) and `material.clearcoatRoughness` (0 to 1, default 0.08) add a glossy dielectric coat over matte, ceramic or lacquered surfaces.
 - `fog`: `{ type: "linear", near, far, color? }` or `{ type: "exp2", density, color? }`, by distance from the camera; `color` is white by default. Fog is mixed into the light before exposure and tone mapping, so its colour goes through them too. A shadow catcher is not fogged.
-- `bloom`: `{ threshold?, intensity?, radius? }`, 1, 0.6 and 0.02 by default. Light above `threshold` (after exposure) is blurred with a 33-tap Gaussian, `radius` a fraction of the picture's height, and added before tone mapping; the glow reaches transparent pixels. `material.emissiveIntensity` multiplies `emissive`, to push a surface past the threshold.
+- `bloom`: `{ threshold?, intensity?, radius? }`, 1, 0.6 and 0.02 by default. Light above `threshold` (after exposure) uses hue-preserving soft-knee extraction and a 33-tap Gaussian where `radius` is a fraction of the viewport height (keep `radius` around `0.015` to `0.04` for smooth halos), added before tone mapping; the glow reaches transparent pixels. `material.emissiveIntensity` multiplies `emissive`, to push a surface past the threshold.
 - `material.shadowCatcher` (an opacity from 0 to 1) makes a surface that draws only the shadows falling on it, in black at that opacity, and is clear where lit. It needs `shadows`. It casts no shadow and is drawn with the transparent surfaces.
 - `castShadow={false}` keeps an object out of the shadow map; `receiveShadow={false}` lights it as if unshadowed.
 

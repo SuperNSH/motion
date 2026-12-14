@@ -27,8 +27,9 @@ recolouring it.
   its spring comes to rest.
 - **Distance follows size.** Small text travels 20 to 40 points; full-frame cards travel 80 to 160. A large travel
   on small text looks like a glitch.
-- **Settle before reading.** The words must be still for most of their hold. Ambient motion (a gradient, a grain, a
-  2% scale push) may continue.
+- **Settle before reading, never freeze dead.** Primary text and cards must settle cleanly so viewers can read, while subtle continuous ambient life continues during the hold (a gently floating badge or card micro-bob, a pulsing status dot, a thin progress hairline, a ticking counter, or a smoothly gliding `Code` `activeLine`).
+- **Never put `posterize` on primary layout, card or headline entrances.** Stepping a 20-frame card entrance down to 6 values looks like 10 fps lag. Reserve `posterize` strictly for tiny decorative stamps or sticker micro-wiggles, and drive all primary entrances with full-fps `spring({ ..., config: theme.motion.enterSpring })`.
+- **Glide code focus smoothly.** For code walkthroughs, use `<CodeWindow theme="auto" badge={...} status={...}>` with `<Code theme="auto" activeLine={...} />` driven by `Easing.inOut(Easing.cubic)` instead of snapping discrete `highlight` strings in one frame.
 - **Cut on the beat.** With music, put scene changes on beats from `useBeats`; put the entrance on the beat and let
   it land 6 to 10 frames later.
 

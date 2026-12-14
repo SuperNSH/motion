@@ -42,6 +42,7 @@ const CELLS: usize = GRID * GRID;
 const CELL_FLOOR: f64 = 0.02;
 const CUT_SHARE: f64 = 0.75;
 const OVERLAP_SHARE: f32 = 0.2;
+const OVERLAP_MIN_PX: f32 = 1.25;
 const OVERLAP_OPACITY: f32 = 0.5;
 const HELD_OVERLAP_SECONDS: f64 = 0.25;
 const SAFE_MARGIN: f32 = 0.05;
@@ -1193,7 +1194,11 @@ fn overlaps(visible: &[Visible]) -> Vec<(usize, usize, Edges)> {
             }
             let shared = ab.intersect(bb);
             let smaller = ab.area().min(bb.area());
-            if smaller > 0.0 && shared.area() >= OVERLAP_SHARE * smaller {
+            if smaller > 0.0
+                && shared.right - shared.left > OVERLAP_MIN_PX
+                && shared.bottom - shared.top > OVERLAP_MIN_PX
+                && shared.area() >= OVERLAP_SHARE * smaller
+            {
                 found.push((first, first + 1 + offset, shared));
             }
         }
@@ -3212,5 +3217,22 @@ mount(() => <Composition id="scene" width={{200}} height={{100}} fps={{10}} dura
         assert!(!changed.passed());
         assert_eq!(changed.worst.map(|(frame, _)| frame), Some(0));
         assert!(out.is_file());
+    }
+
+    #[test]
+    fn a_subpixel_hinting_sliver_between_adjacent_code_tokens_is_not_an_overlap() {
+        let visible = vec![
+            Visible {
+                text: "98".to_owned(),
+                bounds: Some(Edges { left: 100.0, top: 40.0, right: 107.9, bottom: 50.0 }),
+                opacity: 1.0,
+            },
+            Visible {
+                text: "]".to_owned(),
+                bounds: Some(Edges { left: 107.0, top: 40.0, right: 110.45, bottom: 50.0 }),
+                opacity: 1.0,
+            },
+        ];
+        assert!(overlaps(&visible).is_empty(), "a 0.9px hinting sliver on a 1-char token is not a text collision");
     }
 }
