@@ -192,6 +192,8 @@ impl skia_safe::resources::ResourceProvider for SvgResourceProvider {
     }
 }
 
+const MAX_SVG_RASTER_SIDE: u32 = 8192;
+
 fn normalize_svg_image_hrefs(svg: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let Ok(text) = std::str::from_utf8(svg) else {
         return std::borrow::Cow::Borrowed(svg);
@@ -203,51 +205,122 @@ fn normalize_svg_image_hrefs(svg: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let mut out = String::with_capacity(text.len() + 64);
     let mut i = 0;
     let mut changed = false;
+    let mut root_svg_insert: Option<usize> = None;
+    let mut root_has_xmlns_xlink = false;
     while i < bytes.len() {
+        if bytes[i..].starts_with(b"<!--") {
+            let end = text[i + 4..].find("-->").map_or(bytes.len(), |pos| i + 4 + pos + 3);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            let end = text[i + 9..].find("]]>").map_or(bytes.len(), |pos| i + 9 + pos + 3);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<?") {
+            let end = text[i + 2..].find("?>").map_or(bytes.len(), |pos| i + 2 + pos + 2);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'<'
+            && root_svg_insert.is_none()
+            && i + 4 < bytes.len()
+            && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"svg")
+            && matches!(bytes[i + 4], b' ' | b'\t' | b'\n' | b'\r' | b'>')
+        {
+            let tag_end = find_tag_end(bytes, i + 4);
+            let tag = &text[i..tag_end];
+            root_svg_insert = Some(out.len() + 4);
+            root_has_xmlns_xlink = tag_has_attr(tag, b"xmlns:xlink");
+            out.push_str(tag);
+            i = tag_end;
+            continue;
+        }
         if bytes[i] == b'<'
             && i + 6 < bytes.len()
             && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"image")
             && matches!(bytes[i + 6], b' ' | b'\t' | b'\n' | b'\r' | b'/')
         {
-            let tag_start = i;
-            let mut j = i + 6;
-            let mut quote: Option<u8> = None;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if let Some(q) = quote {
-                    if b == q {
-                        quote = None;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                } else if b == b'>' {
-                    j += 1;
-                    break;
+            let tag_end = find_tag_end(bytes, i + 6);
+            let tag = &text[i..tag_end];
+            if tag_has_attr(tag, b"xlink:href") {
+                out.push_str(tag);
+            } else {
+                let rewritten = rewrite_image_tag_href(tag);
+                if rewritten != tag {
+                    changed = true;
                 }
-                j += 1;
+                out.push_str(&rewritten);
             }
-            let tag = &text[tag_start..j];
-            let rewritten = rewrite_image_tag_href(tag);
-            if rewritten != tag {
-                changed = true;
-            }
-            out.push_str(&rewritten);
-            i = j;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i = tag_end;
+            continue;
         }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     if !changed {
         return std::borrow::Cow::Borrowed(svg);
     }
-    if !out.contains("xmlns:xlink")
-        && let Some(pos) = out.find("<svg")
-    {
-        out.insert_str(pos + 4, r#" xmlns:xlink="http://www.w3.org/1999/xlink""#);
+    if !root_has_xmlns_xlink && let Some(pos) = root_svg_insert {
+        out.insert_str(pos, r#" xmlns:xlink="http://www.w3.org/1999/xlink""#);
     }
     std::borrow::Cow::Owned(out.into_bytes())
+}
+
+fn find_tag_end(bytes: &[u8], start: usize) -> usize {
+    let mut j = start;
+    let mut quote: Option<u8> = None;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return j + 1;
+        }
+        j += 1;
+    }
+    bytes.len()
+}
+
+fn tag_has_attr(tag: &str, name: &[u8]) -> bool {
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if i > 0 && matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r') && bytes[i..].starts_with(name) {
+            let mut k = i + name.len();
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\n' | b'\r') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k] == b'=' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn rewrite_image_tag_href(tag: &str) -> String {
@@ -297,8 +370,8 @@ pub fn rasterize_svg(
     fonts: &crate::fonts::FontRegistry,
     resolve_image: impl Fn(&str) -> Option<Vec<u8>> + 'static,
 ) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 {
-        return Err("SVG texture needs a width and height above 0".to_owned());
+    if width == 0 || height == 0 || width > MAX_SVG_RASTER_SIDE || height > MAX_SVG_RASTER_SIDE {
+        return Err(format!("SVG texture dimensions must be from 1 to {MAX_SVG_RASTER_SIDE}, not {width}x{height}"));
     }
     // why: Skia's SkSVGDOM parses xlink:href on <image> and ignores SVG 2 bare href.
     let normalized = normalize_svg_image_hrefs(svg);
@@ -1611,5 +1684,50 @@ mod tests {
         assert!(left[1] > 180, "embed:box painted green: {left:?}");
         assert!(right[1] > 180, "box.png painted green: {right:?}");
         assert!(white_hits > 10, "custom font text painted white: {white_hits}");
+    }
+
+    #[test]
+    fn normalize_svg_skips_comments_cdata_pis_and_duplicate_xlink_href() {
+        let input = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<!-- <svg> <image href="ignored.png"/> -->"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">"#,
+            r#"<style><![CDATA[<image href="cdata.png"/>]]></style>"#,
+            r#"<image href="dup.png" xlink:href="keep.png"/>"#,
+            r#"<image href="real.png"/>"#,
+            r#"</svg>"#,
+        );
+        let out = normalize_svg_image_hrefs(input.as_bytes());
+        let text = std::str::from_utf8(out.as_ref()).expect("utf8");
+        assert!(text.contains(r#"<!-- <svg> <image href="ignored.png"/> -->"#), "comment untouched: {text}");
+        assert!(text.contains(r#"<![CDATA[<image href="cdata.png"/>]]>"#), "CDATA untouched: {text}");
+        assert!(
+            text.contains(r#"<image href="dup.png" xlink:href="keep.png"/>"#),
+            "duplicate xlink:href skipped: {text}"
+        );
+        assert!(text.contains(r#"<image xlink:href="real.png"/>"#), "real image rewritten: {text}");
+        assert!(
+            text.contains(r#"<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg""#),
+            "xmlns:xlink inserted on real <svg> root, not inside comment: {text}"
+        );
+
+        let fake_prefix = r#"<svg_meta><svg><image href="x.png"/></svg></svg_meta>"#;
+        let out2 = normalize_svg_image_hrefs(fake_prefix.as_bytes());
+        let text2 = std::str::from_utf8(out2.as_ref()).expect("utf8");
+        assert!(text2.starts_with("<svg_meta>"), "did not corrupt <svg_meta>: {text2}");
+        assert!(
+            text2.contains(r#"<svg xmlns:xlink="http://www.w3.org/1999/xlink">"#),
+            "inserted xmlns:xlink on <svg>: {text2}"
+        );
+    }
+
+    #[test]
+    fn rasterize_svg_rejects_oversized_dimensions() {
+        let fonts = FontRegistry::new(false);
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#;
+        let wide = rasterize_svg(svg, 8193, 16, &fonts, |_| None).expect_err("width > 8192 rejected");
+        let tall = rasterize_svg(svg, 16, 8193, &fonts, |_| None).expect_err("height > 8192 rejected");
+        assert!(wide.contains("8192"), "wide error names limit: {wide}");
+        assert!(tall.contains("8192"), "tall error names limit: {tall}");
     }
 }
