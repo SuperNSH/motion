@@ -9,7 +9,7 @@ nsh-motion renders a TSX composition to MP4, MOV, WebM, GIF, WebP, APNG, or PNG/
 
 ## 1. Creative Direction & Hard Anti-Slop Bans
 
-Plan the film before writing a single line of TSX. Read `reference/design.md` for the full 10-style token matrix, typography scale, motion physics, and genre playbooks. For a new look, read Sections 7–8 there: six dissected style recipes and the 5-step art-direction workflow with a fill-in brief.
+Plan the film before writing a single line of TSX. Read `reference/design.md` for the full 10-style token matrix, typography scale, motion physics, and genre playbooks. For a new look, read Sections 7–8 there: six dissected style recipes and the 5-step art-direction workflow with a fill-in brief. To rebuild a reference video, follow Section 9 exactly: in-between frames per window, the 5-question motion forensic check, and 1:1 `[nsh | ref]` frame pairs at every transition, motion midpoint and hold. A 12/16-tile grid finds scene boundaries only; never read or match motion on one.
 
 ### Plan First
 1. **Lock the beat sheet and audio sync.** One idea per beat, concrete numbers instead of adjectives ("40 s per render" beats "blazing fast"), hook words visible on frame 0 (or within 10 frames), and a final ask held still for at least 2 s. When cutting to music or voice, pull beat times with `useBeats` or drive scene windows from `<Narration>`.
@@ -107,7 +107,7 @@ const PLINTH_TOP = 0.25;
 5. **Final render:** Always pass `--renderer gpu` when a GPU is available:
    `nsh-motion render my-video/video.tsx -o out/video.mp4 --renderer gpu`
    Alpha: `--codec prores4444 -o out/x.mov` or `--codec vp9 -o out/x.webm` (`background="transparent"`). GIF: `--scale 0.5 --fps 30` (50 fps max).
-6. **Verify output:** `nsh-motion inspect out/video.mp4` and `nsh-motion audio analyze my-video/video.tsx`.
+6. **Verify output:** `nsh-motion inspect out/video.mp4` and `nsh-motion audio analyze my-video/video.tsx`. When matching a reference, `nsh-motion diff out/video.mp4 ref.mp4` names the worst frame; judge only on individual full-res `[nsh | ref]` pairs (Section 9.6), never a 16-tile strip.
 
 ### Six Hard TSX Rules
 1. **`frame()` is an accessor, not a number.** Components execute once at mount. Call `frame()` inside JSX or inside functions JSX reads. `const f = frame()` at the top of a component freezes at frame 0 forever.
@@ -133,7 +133,7 @@ Run `nsh-motion skill <page>` or read `skills/nsh-motion/reference/<page>.md`. L
 
 | Page | Read when you need |
 |---|---|
-| `design` | Story beats, spec constants, 10-style token matrix (`STYLE_IDS`), grid/margins, typography scale, motion physics, genre playbooks, anti-slop checklist |
+| `design` | Story beats, spec constants, 10-style token matrix (`STYLE_IDS`), grid/margins, typography scale, motion physics, genre playbooks, anti-slop checklist, reverse-engineering a reference video (in-between frames per window, 5-question motion check, 1:1 frame pairs; grids are for boundaries only) |
 | `three` | 3D scenes (`Scene3D`, `Mesh`, `Text3D`, glTF), primitive axes (`torus` XZ!), resting-on-plinth `y` contact math, `EL 16°–22°` camera framing, physical lights, `projectToScreen` callouts |
 | `api` | Full index API & types, `Composition`, `Sequence`, `Loop`, `Freeze`, `series`, `transitionSeries`, `spring`, `interpolate`, `keyframes`, `useTimeline`, `Camera`, `MagicMove`/`TextMorph`, `Schema`, `batch`, `mcp`, Remotion migration |
 | `blocks` | `<BrowserFrame theme>`, `<PhoneFrame>`, hairline `<StatCard>`, `<CodeWindow>`/`<Code activeLine>`, `<Terminal>`, `<Tex>`/`<TexWrite>`, `<NumberWheel>`, `<FitText>`, `<AnimatedText>`, `<RollingText>`, all UI blocks |
