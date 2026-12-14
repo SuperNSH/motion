@@ -24,6 +24,7 @@ pub use gpu_context::{NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GPU_VIEW_FRAME, GpuViewTextures, GpuViews};
 pub use images::ImageStore;
 pub use painter::{Painter, SkiaImageContext, SkiaImageSource, TextureSource};
+pub use skia_safe::Image as SkiaImage;
 pub use text::{
     ShapedBox, ShapedLine, ShapedText, SkiaPrepared, SkiaTextEngine, SkiaTextLayout, TextShape, TextShaper,
 };

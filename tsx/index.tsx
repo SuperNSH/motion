@@ -110,6 +110,7 @@ export * from "./blocks";
 export * from "./schema";
 export * from "./lottie";
 export * from "./three";
+export * from "./runtime-shader";
 export * from "./morph";
 export * from "./tex";
 export * from "./geo";

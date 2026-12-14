@@ -2481,6 +2481,7 @@ pub(crate) struct Stepper {
     preloader: Painter,
     videos: VideoFrames,
     three: Arc<crate::three::ThreeScenes>,
+    sksl: Arc<crate::sksl::SkslShaders>,
     webgpu: crate::webgpu_views::WebGpuCanvases,
     gpu_views: Option<GpuFrames>,
     seen_images: FxHashSet<Arc<str>>,
@@ -2549,6 +2550,7 @@ impl Stepper {
         preloader.set_image_store(setup.images.clone());
         let videos = VideoFrames::new(assets.clone(), setup.decoders);
         let three = driver.three_scenes();
+        let sksl = driver.sksl_shaders();
         let mut stepper = Self {
             driver,
             scene,
@@ -2559,6 +2561,7 @@ impl Stepper {
             preloader,
             videos,
             three,
+            sksl,
             webgpu: crate::webgpu_views::WebGpuCanvases::default(),
             gpu_views: setup.gpu_views.then(GpuFrames::default),
             seen_images: FxHashSet::default(),
@@ -2651,6 +2654,7 @@ impl Stepper {
             list.set_fonts(self.fonts.version());
             crate::remote::resolve_images(&mut list)?;
             self.videos.resolve(&mut list)?;
+            self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
             self.three.resolve(&mut list)?;
             self.webgpu.resolve(&mut list)?;
             if let Some(views) = self.gpu_views.as_mut() {
@@ -2751,6 +2755,7 @@ fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
                     DisplayItem::Image(image) => {
                         image.key.starts_with(nsh_render::GPU_VIEW_FRAME)
                             || image.key.starts_with(crate::three::RESOLVED)
+                            || image.key.starts_with(crate::sksl::RESOLVED)
                             || image.key.starts_with(crate::webgpu_views::RESOLVED)
                     }
                     _ => false,
@@ -2802,6 +2807,7 @@ fn lane_painter(
     painter.set_gpu(gpu);
     painter.set_image_store(images.clone());
     painter.set_texture_source(Arc::new(KitTextures));
+    painter.set_skia_image_source(Arc::new(crate::sksl::SkslImages));
     Ok(painter)
 }
 
@@ -3549,6 +3555,8 @@ struct AudioStepper {
     studio: crate::driver::StudioInfo,
     #[cfg(test)]
     three: Arc<crate::three::ThreeScenes>,
+    #[cfg(test)]
+    sksl: Arc<crate::sksl::SkslShaders>,
     meta: CompositionMeta,
 }
 
@@ -3711,6 +3719,8 @@ fn step_audio_pass_with_engine<M: nsh_core::TextEngine + 'static>(
     let meta = driver.select(pass.composition)?;
     #[cfg(test)]
     let three = driver.three_scenes();
+    #[cfg(test)]
+    let sksl = driver.sksl_shaders();
     if bundle_may_emit_audio(bundle) {
         let frames = meta.duration_in_frames;
         match mode {
@@ -3760,6 +3770,8 @@ fn step_audio_pass_with_engine<M: nsh_core::TextEngine + 'static>(
         studio: driver.studio(),
         #[cfg(test)]
         three,
+        #[cfg(test)]
+        sksl,
         meta,
     })
 }
@@ -4364,6 +4376,49 @@ mount(<Composition id="c" component={Comp} width={320} height={180} fps={30} dur
         let clips = stepper.mix_clips();
         assert_eq!(clips.len(), 2, "collects both root and sequenced audio clips");
         assert_eq!(stepper.three.description_count(), 0, "does not serialize 3D scenes during audio pre-pass");
+    }
+
+    #[test]
+    fn audio_prepass_skips_runtime_shader_serialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("sksl-audio.tsx");
+        std::fs::write(
+            &entry,
+            r#"
+import { mount, View } from "nsh";
+import { Audio, Composition, RuntimeShader, useCurrentFrame } from "nsh-motion";
+
+function Comp() {
+  const frame = useCurrentFrame();
+  return (
+    <View style={{ width: 64, height: 64 }}>
+      <RuntimeShader
+        source="uniform float uT; vec4 main(vec2 p) { return vec4(uT, 0, 0, 1); }"
+        width={64}
+        height={64}
+        uniforms={{ uT: frame() / 10 }}
+      />
+      <Audio src="root.wav" />
+    </View>
+  );
+}
+
+mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30} durationInFrames={6} />);
+"#,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let stepper = step_audio_pass(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(stepper.mix_clips().len(), 1);
+        assert_eq!(stepper.sksl.description_count(), 0, "does not post RuntimeShader payloads during audio pre-pass");
     }
 
     #[test]

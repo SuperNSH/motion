@@ -74,26 +74,16 @@ impl VideoFrames {
         self.decoders.end_pass();
     }
 
-    fn resolve_image(&mut self, image: &mut ImageItem) -> Result<(), Error> {
-        let Some(carrier) = image.key.strip_prefix(CARRIER).map(str::to_owned) else {
-            return Ok(());
-        };
-        if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
-            image.key = Arc::from("nsh-motion-video:unseen");
-            image.pixels =
-                Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]).into(), premultiplied: false }));
-            return Ok(());
+    pub(crate) fn decode_at(&mut self, src: &str, time_s: f64) -> Result<(Arc<str>, Size, Arc<Pixels>), Error> {
+        if !time_s.is_finite() || time_s < 0.0 {
+            return Err(Error::invalid(format!("video time must be a finite number >= 0, got {time_s}")));
         }
-        let (micros, src) = parse_carrier(&carrier)?;
-        let path = resolve_media(&src, &self.assets, "video")?;
+        let path = resolve_media(src, &self.assets, "video")?;
         let probed = probe(&mut self.sources, &mut self.decoders, &mut self.resolved, &path)?;
-        let index = probed.source.frame_index((micros as f64 + 0.5) / 1e6);
+        let index = probed.source.frame_index(time_s);
         let cache_key = (path.clone(), index);
         if let Some((key, natural, pixels)) = self.resolved.get(&cache_key) {
-            image.key = Arc::clone(key);
-            image.natural_size = Some(*natural);
-            image.pixels = Some(Arc::clone(pixels));
-            return Ok(());
+            return Ok((Arc::clone(key), *natural, Arc::clone(pixels)));
         }
         let picture = self.decoders.frame(&probed.source, index)?;
         let mtime = probed.mtime.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
@@ -107,6 +97,21 @@ impl VideoFrames {
         let natural = Size::new(width as f32, height as f32);
         let pixels = Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()).into(), premultiplied: false });
         self.resolved.insert(cache_key, (Arc::clone(&key), natural, Arc::clone(&pixels)));
+        Ok((key, natural, pixels))
+    }
+
+    fn resolve_image(&mut self, image: &mut ImageItem) -> Result<(), Error> {
+        let Some(carrier) = image.key.strip_prefix(CARRIER).map(str::to_owned) else {
+            return Ok(());
+        };
+        if image.rect.width <= 0.0 || image.rect.height <= 0.0 {
+            image.key = Arc::from("nsh-motion-video:unseen");
+            image.pixels =
+                Some(Arc::new(Pixels { width: 1, height: 1, rgba: Arc::new(vec![0; 4]).into(), premultiplied: false }));
+            return Ok(());
+        }
+        let (micros, src) = parse_carrier(&carrier)?;
+        let (key, natural, pixels) = self.decode_at(&src, (micros as f64 + 0.5) / 1e6)?;
         image.key = key;
         image.natural_size = Some(natural);
         image.pixels = Some(pixels);

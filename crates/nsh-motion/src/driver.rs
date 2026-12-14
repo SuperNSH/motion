@@ -33,6 +33,8 @@ pub const CANCEL_POST: &str = "nsh-motion:cancel-render";
 pub const STUDIO_POST: &str = "nsh-motion:studio";
 pub const THREE_SCENE_POST: &str = "nsh-motion:three-scene";
 pub const THREE_SCENE_DROP: &str = "nsh-motion:three-scene-drop";
+pub const RUNTIME_SHADER_POST: &str = "nsh-motion:runtime-shader";
+pub const RUNTIME_SHADER_DROP: &str = "nsh-motion:runtime-shader-drop";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompositionMeta {
@@ -340,6 +342,32 @@ impl<M: TextEngine + 'static> Driver<M> {
                 three_drop.drop_slot(id);
             }
         });
+        let sksl = kit.sksl.clone();
+        let sksl_kit = kit.clone();
+        let sksl_state = shared.clone();
+        host.handle(RUNTIME_SHADER_POST, move |call| {
+            if sksl_kit.is_audio_pass() {
+                return;
+            }
+            let data = call.data();
+            let Some(id) = data.get("id").and_then(Value::as_str) else {
+                lock(&sksl_state).errors.push("RuntimeShader: missing shader slot id".to_owned());
+                return;
+            };
+            let Some(shader) = data.get("shader").and_then(Value::as_str) else {
+                lock(&sksl_state).errors.push("RuntimeShader: missing shader payload".to_owned());
+                return;
+            };
+            if let Err(error) = sksl.store_slot(id, shader) {
+                lock(&sksl_state).errors.push(error.to_string());
+            }
+        });
+        let sksl_drop = kit.sksl.clone();
+        host.handle(RUNTIME_SHADER_DROP, move |call| {
+            if let Some(id) = call.data().get("id").and_then(Value::as_str) {
+                sksl_drop.drop_slot(id);
+            }
+        });
 
         let mut config = EngineConfig::new(bundle.engine().clone());
         config.viewport = viewport;
@@ -445,6 +473,10 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     pub(crate) fn three_scenes(&self) -> Arc<crate::three::ThreeScenes> {
         self.kit.three.clone()
+    }
+
+    pub(crate) fn sksl_shaders(&self) -> Arc<crate::sksl::SkslShaders> {
+        self.kit.sksl.clone()
     }
 
     pub(crate) fn set_fonts(&self, fonts: Arc<nsh_render::FontRegistry>) {

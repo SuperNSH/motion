@@ -22,6 +22,7 @@ mod report;
 pub mod review;
 mod runner;
 mod skill;
+mod sksl;
 mod three;
 pub mod timespec;
 mod video;

@@ -81,6 +81,7 @@ impl SharedFonts {
 pub(crate) struct Kit {
     pub(crate) assets: Arc<AssetResolver>,
     pub(crate) three: Arc<crate::three::ThreeScenes>,
+    pub(crate) sksl: Arc<crate::sksl::SkslShaders>,
     pub(crate) fonts: OnceLock<SharedFonts>,
     pub(crate) answers: Mutex<KitAnswers>,
     audio_pass: AtomicBool,
@@ -89,10 +90,12 @@ pub(crate) struct Kit {
 impl Kit {
     pub(crate) fn register(host: &HostChannel, assets: Arc<AssetResolver>) -> Arc<Self> {
         let three = Arc::new(crate::three::ThreeScenes::new(assets.clone()));
+        let sksl = Arc::new(crate::sksl::SkslShaders::new(assets.clone()));
         let kit = Arc::new(Self {
             assets,
             fonts: OnceLock::new(),
             three,
+            sksl,
             answers: Mutex::default(),
             audio_pass: AtomicBool::new(false),
         });
@@ -116,7 +119,8 @@ impl Kit {
         three: Arc<crate::three::ThreeScenes>,
         fonts: OnceLock<SharedFonts>,
     ) -> Self {
-        Self { assets, three, fonts, answers: Mutex::default(), audio_pass: AtomicBool::new(false) }
+        let sksl = Arc::new(crate::sksl::SkslShaders::new(assets.clone()));
+        Self { assets, three, sksl, fonts, answers: Mutex::default(), audio_pass: AtomicBool::new(false) }
     }
 
     pub(crate) fn is_audio_pass(&self) -> bool {
@@ -173,7 +177,15 @@ mod tests {
     fn kit(root: &std::path::Path) -> Kit {
         let assets = Arc::new(AssetResolver::new(root, &[]).expect("resolver"));
         let three = Arc::new(ThreeScenes::new(assets.clone()));
-        Kit { assets, three, fonts: OnceLock::new(), answers: Mutex::default(), audio_pass: AtomicBool::new(false) }
+        let sksl = Arc::new(crate::sksl::SkslShaders::new(assets.clone()));
+        Kit {
+            assets,
+            three,
+            sksl,
+            fonts: OnceLock::new(),
+            answers: Mutex::default(),
+            audio_pass: AtomicBool::new(false),
+        }
     }
 
     #[test]

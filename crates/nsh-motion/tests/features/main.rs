@@ -19,6 +19,7 @@ mod parity;
 mod planes;
 mod reactivity;
 mod remote;
+mod runtime_shader;
 mod shapes;
 mod studio;
 mod styles;
