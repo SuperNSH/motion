@@ -7,6 +7,7 @@ struct Tone {
 @group(0) @binding(0) var<uniform> tone: Tone;
 @group(0) @binding(1) var radiance: texture_2d<f32>;
 @group(0) @binding(2) var glow: texture_2d<f32>;
+@group(0) @binding(3) var linear_sampler: sampler;
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
@@ -14,16 +15,28 @@ fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn aces(x: f32) -> f32 {
-    let value = max(x, 0.0);
-    return clamp((value * (2.51 * value + 0.03)) / (value * (2.43 * value + 0.59) + 0.14), 0.0, 1.0);
+fn aces(color: vec3f) -> vec3f {
+    let input = mat3x3f(
+        vec3f(0.59719, 0.07600, 0.02840),
+        vec3f(0.35458, 0.90834, 0.13383),
+        vec3f(0.04823, 0.01566, 0.83777),
+    );
+    let output = mat3x3f(
+        vec3f(1.60475, -0.10208, -0.00327),
+        vec3f(-0.53108, 1.10813, -0.07276),
+        vec3f(-0.07367, -0.00605, 1.07602),
+    );
+    let v = input * clamp(color, vec3f(0.0), vec3f(65504.0));
+    let a = v * (v + 0.0245786) - 0.000090537;
+    let b = v * (0.983729 * v + 0.432951) + 0.238081;
+    return clamp(output * (a / b), vec3f(0.0), vec3f(1.0));
 }
 
 // why: Khronos PBR Neutral keeps hue and saturation below 0.76 so brand colours survive; constants are its spec's.
 fn neutral(input: vec3f) -> vec3f {
     let start = 0.8 - 0.04;
     let desaturation = 0.15;
-    let color_in = max(input, vec3f(0.0));
+    let color_in = clamp(input, vec3f(0.0), vec3f(65504.0));
     let low = min(color_in.x, min(color_in.y, color_in.z));
     var offset = 0.04;
     if low < 0.08 {
@@ -50,37 +63,38 @@ fn tone_map(color: vec3f) -> vec3f {
             return clamp(color, vec3f(0.0), vec3f(1.0));
         }
         default: {
-            return vec3f(aces(color.x), aces(color.y), aces(color.z));
+            return aces(color);
         }
     }
 }
 
-fn to_srgb(value: f32) -> f32 {
-    let linear = clamp(value, 0.0, 1.0);
-    var encoded = linear * 12.92;
-    if linear > 0.0031308 {
-        encoded = 1.055 * pow(linear, 1.0 / 2.4) - 0.055;
-    }
+fn to_srgb3(value: vec3f) -> vec3f {
+    let linear = clamp(value, vec3f(0.0), vec3f(1.0));
+    let high = 1.055 * pow(linear, vec3f(1.0 / 2.4)) - vec3f(0.055);
+    let encoded = select(linear * 12.92, high, linear > vec3f(0.0031308));
     return round(encoded * 255.0) / 255.0;
 }
 
 @fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let factor = tone.info.y;
-    let base = vec2u(position.xy) * factor;
-    var sum = vec4f(0.0);
-    for (var y = 0u; y < factor; y++) {
-        for (var x = 0u; x < factor; x++) {
-            sum += textureLoad(radiance, base + vec2u(x, y), 0);
-        }
+    let rad_size = vec2f(textureDimensions(radiance));
+    let uv = position.xy * f32(factor) / rad_size;
+    var average: vec4f;
+    if factor == 1u {
+        average = textureLoad(radiance, vec2i(position.xy), 0);
+    } else {
+        average = textureSampleLevel(radiance, linear_sampler, uv, 0.0);
     }
-    let average = sum / f32(factor * factor);
     var light = average.xyz * tone.grade.x;
     var alpha = average.w;
     if tone.info.w != 0u {
-        let bloom = textureLoad(glow, vec2u(position.xy), 0).xyz * tone.grade.y;
+        let bloom = textureSampleLevel(glow, linear_sampler, uv, 0.0).xyz * tone.grade.y;
         light += bloom;
         alpha = clamp(alpha + max(bloom.x, max(bloom.y, bloom.z)) * (1.0 - alpha), 0.0, 1.0);
+    }
+    if alpha <= 0.0 && tone.info.x == 0u {
+        return vec4f(0.0);
     }
     var rgb = vec3f(0.0);
     if alpha > 0.0 {
@@ -95,5 +109,5 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     if alpha > 0.0 {
         straight = rgb / alpha;
     }
-    return vec4f(to_srgb(straight.x), to_srgb(straight.y), to_srgb(straight.z), round(clamp(alpha, 0.0, 1.0) * 255.0) / 255.0);
+    return vec4f(to_srgb3(straight), round(clamp(alpha, 0.0, 1.0) * 255.0) / 255.0);
 }

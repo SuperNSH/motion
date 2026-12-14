@@ -46,14 +46,23 @@ impl ShadowMap {
         if !(0.0..size).contains(&u) || !(0.0..size).contains(&v) || !(0.0..=1.0).contains(&clip.z) {
             return 1.0;
         }
-        let (x, y) = (u as i32, v as i32);
+        let px = u - 0.5;
+        let py = v - 0.5;
+        let x0 = px.floor() as i32;
+        let y0 = py.floor() as i32;
+        let fx = px - x0 as f32;
+        let fy = py - y0 as f32;
+        let wx = [1.0 - fx, 1.0, 1.0, fx];
+        let wy = [1.0 - fy, 1.0, 1.0, fy];
+        let max = SIZE as i32 - 1;
         let mut lit = 0.0;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let sx = (x + dx).clamp(0, SIZE as i32 - 1) as usize;
-                let sy = (y + dy).clamp(0, SIZE as i32 - 1) as usize;
-                if self.depth[sy * SIZE + sx] + BIAS >= clip.z {
-                    lit += 1.0;
+        for (iy, &wy) in wy.iter().enumerate() {
+            let sy = (y0 + iy as i32 - 1).clamp(0, max) as usize;
+            let row = sy * SIZE;
+            for (ix, &wx) in wx.iter().enumerate() {
+                let sx = (x0 + ix as i32 - 1).clamp(0, max) as usize;
+                if self.depth[row + sx] + BIAS >= clip.z {
+                    lit += wx * wy;
                 }
             }
         }
@@ -95,4 +104,32 @@ fn rasterize(band: &mut [f32], first_row: usize, [a, b, c]: [Vec3; 3]) {
 
 fn cross2(a: Vec3, b: Vec3) -> f32 {
     a.x * b.y - a.y * b.x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_edge_interpolates_within_a_single_texel() {
+        let blocker = [Vec3::new(-1.0, 2.0, -1.0), Vec3::new(0.0, 2.0, -1.0), Vec3::new(0.0, 2.0, 1.0)];
+        let blocker2 = [Vec3::new(-1.0, 2.0, -1.0), Vec3::new(0.0, 2.0, 1.0), Vec3::new(-1.0, 2.0, 1.0)];
+        let map = ShadowMap::build(&[blocker, blocker2], Vec3::Y, Vec3::ZERO, 4.0, 1);
+        let size = SIZE as f32;
+        let texel_world = 8.0 / size;
+        let mut samples = Vec::new();
+        for step in 0..16 {
+            let x = (step as f32 - 8.0) * texel_world * 0.25;
+            samples.push(map.factor(Vec3::new(x, 0.0, 0.0), Vec3::Y));
+        }
+        let distinct_mid: usize = samples.iter().filter(|&&v| v > 0.01 && v < 0.99).count();
+        let non_ninths = samples.iter().any(|&v| {
+            let scaled = v * 9.0;
+            (scaled - scaled.round()).abs() > 0.05
+        });
+        assert!(
+            distinct_mid >= 6 && non_ninths,
+            "shadow penumbra should interpolate sub-texel instead of snapping to k/9: {samples:?}"
+        );
+    }
 }

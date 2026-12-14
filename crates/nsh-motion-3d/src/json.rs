@@ -61,8 +61,9 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
             .collect::<Result<_>>()?;
     }
     if let Some(objects) = root.get("objects").and_then(Value::as_array) {
+        scene.objects.reserve(objects.len());
         for (index, value) in objects.iter().enumerate() {
-            scene.objects.extend(drawables(value, index, assets)?);
+            drawables(value, index, assets, &mut scene.objects)?;
         }
     }
     Ok(scene)
@@ -72,37 +73,59 @@ fn scene_error(error: Error) -> Error {
     Error::new(format!("Scene3D: {}", error.message()))
 }
 
-fn drawables(value: &Value, index: usize, assets: &mut dyn Assets) -> Result<Vec<Object>> {
+fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec<Object>) -> Result<()> {
     let fields = object(value, "object")?;
     let component = text(fields.get("component"), "object component")?;
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
     let cast = flag(fields.get("castShadow"), "castShadow", true).map_err(fail)?;
     let receive = flag(fields.get("receiveShadow"), "receiveShadow", true).map_err(fail)?;
-    let mut objects = shapes(fields, index, assets)?;
-    for object in &mut objects {
+    let start = out.len();
+    shapes(fields, component, index, assets, out)?;
+    for object in &mut out[start..] {
         if let Object::Mesh { material, .. } = object {
             material.cast_shadow &= cast;
             material.receive_shadow &= receive;
         }
     }
-    Ok(objects)
+    Ok(())
 }
 
-fn shapes(fields: &Map<String, Value>, index: usize, assets: &mut dyn Assets) -> Result<Vec<Object>> {
-    let component = text(fields.get("component"), "object component")?.to_owned();
+fn shapes(
+    fields: &Map<String, Value>,
+    component: &str,
+    index: usize,
+    assets: &mut dyn Assets,
+    out: &mut Vec<Object>,
+) -> Result<()> {
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
     let matrix = matrix(fields.get("matrix")).map_err(fail)?;
     check_transform(&matrix).map_err(fail)?;
     match text(fields.get("kind"), "object kind").map_err(fail)? {
         "mesh" => {
             let geometry_name = text(fields.get("geometry"), "geometry").map_err(fail)?;
-            let args = match fields.get("args") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(_) => numbers(fields.get("args"), "geometry args").map_err(fail)?,
+            let mut stack_args = [0.0f32; 8];
+            let heap_args: Vec<f32>;
+            let args: &[f32] = match fields.get("args") {
+                None | Some(Value::Null) => &[],
+                Some(value) => {
+                    let array = value
+                        .as_array()
+                        .ok_or_else(|| fail(Error::new("geometry args must be an array of numbers")))?;
+                    if array.len() <= stack_args.len() {
+                        for (dst, item) in stack_args.iter_mut().zip(array) {
+                            *dst = number(Some(item), "geometry args").map_err(fail)?;
+                        }
+                        &stack_args[..array.len()]
+                    } else {
+                        heap_args = numbers(Some(value), "geometry args").map_err(fail)?;
+                        &heap_args
+                    }
+                }
             };
-            let key = MeshKey::primitive(geometry_name, &args);
-            let mesh = assets.mesh(key, &mut || geometry::primitive(geometry_name, &args)).map_err(fail)?;
-            Ok(vec![Object::Mesh { mesh, matrix, material: material(fields.get("material"), assets).map_err(fail)? }])
+            let key = MeshKey::primitive(geometry_name, args);
+            let mesh = assets.mesh(key, &mut || geometry::primitive(geometry_name, args)).map_err(fail)?;
+            out.push(Object::Mesh { mesh, matrix, material: material(fields.get("material"), assets).map_err(fail)? });
+            Ok(())
         }
         "model" => {
             let src = text(fields.get("src"), "model src").map_err(fail)?;
@@ -111,14 +134,15 @@ fn shapes(fields: &Map<String, Value>, index: usize, assets: &mut dyn Assets) ->
                 None | Some(Value::Null) => None,
                 Some(_) => Some(material(fields.get("material"), assets).map_err(fail)?),
             };
-            Ok(parts
-                .iter()
-                .map(|part| Object::Mesh {
+            out.reserve(parts.len());
+            for part in parts.iter() {
+                out.push(Object::Mesh {
                     mesh: part.mesh.clone(),
                     matrix: matrix * part.matrix,
                     material: override_material.clone().unwrap_or_else(|| part.material.clone()),
-                })
-                .collect())
+                });
+            }
+            Ok(())
         }
         "extrude" => {
             let depth = positive(fields.get("depth"), "extrude depth").map_err(fail)?;
@@ -128,7 +152,8 @@ fn shapes(fields: &Map<String, Value>, index: usize, assets: &mut dyn Assets) ->
             };
             let mesh = extruded(&contours, depth, assets).map_err(fail)?;
             let material = material(fields.get("material"), assets).map_err(fail)?;
-            Ok(vec![Object::Mesh { mesh, matrix, material }])
+            out.push(Object::Mesh { mesh, matrix, material });
+            Ok(())
         }
         "surface" => {
             let columns = count(fields.get("columns"), "surface columns").map_err(fail)?;
@@ -144,7 +169,8 @@ fn shapes(fields: &Map<String, Value>, index: usize, assets: &mut dyn Assets) ->
             let mut material = material(fields.get("material"), assets).map_err(fail)?;
             material.double_sided = true;
             let mesh = geometry::surface(columns, rows, &points, colors).map_err(fail)?;
-            Ok(vec![Object::Mesh { mesh: Arc::new(mesh), matrix, material }])
+            out.push(Object::Mesh { mesh: Arc::new(mesh), matrix, material });
+            Ok(())
         }
         "line" => {
             let points = points(fields.get("points"), "line points").map_err(fail)?;
@@ -153,18 +179,20 @@ fn shapes(fields: &Map<String, Value>, index: usize, assets: &mut dyn Assets) ->
             }
             let width = positive(fields.get("width"), "line width").map_err(fail)?;
             let color = color4(fields.get("color"), "line color").map_err(fail)?;
-            Ok(vec![Object::Line { points, width, color, matrix }])
+            out.push(Object::Line { points, width, color, matrix });
+            Ok(())
         }
         "text" => {
             let content = text(fields.get("text"), "text").map_err(fail)?;
             let options = text_options(fields, assets).map_err(fail)?;
             let contours = text3d::text_contours(content, &options.0, &options.1).map_err(fail)?;
             if contours.is_empty() {
-                return Ok(Vec::new());
+                return Ok(());
             }
             let mesh = extruded(&contours, options.0.depth, assets).map_err(fail)?;
             let material = material(fields.get("material"), assets).map_err(fail)?;
-            Ok(vec![Object::Mesh { mesh, matrix, material }])
+            out.push(Object::Mesh { mesh, matrix, material });
+            Ok(())
         }
         other => Err(fail(Error::new(format!("unknown object kind \"{other}\" at object {index}")))),
     }
@@ -258,6 +286,12 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
     }
     if let Some(value) = fields.get("shadowCatcher").filter(|value| !value.is_null()) {
         material.shadow_catcher = Some(unit(Some(value), "material shadowCatcher")?);
+    }
+    if let Some(value) = fields.get("clearcoat").filter(|value| !value.is_null()) {
+        material.clearcoat = unit(Some(value), "material clearcoat")?;
+    }
+    if let Some(value) = fields.get("clearcoatRoughness").filter(|value| !value.is_null()) {
+        material.clearcoat_roughness = unit(Some(value), "material clearcoatRoughness")?;
     }
     material.wireframe = flag(fields.get("wireframe"), "material wireframe", false)?;
     material.flat_shading = flag(fields.get("flatShading"), "material flatShading", false)?;
@@ -408,12 +442,17 @@ fn antialias(value: Option<&Value>) -> Result<u32> {
 }
 
 fn matrix(value: Option<&Value>) -> Result<Mat4> {
-    let values = numbers(value, "matrix")?;
-    if values.len() != 16 {
-        return Err(Error::new(format!("a matrix needs 16 numbers, not {}", values.len())));
+    let array = value.and_then(Value::as_array).ok_or_else(|| Error::new("matrix must be an array of numbers"))?;
+    if array.len() != 16 {
+        for item in array {
+            number(Some(item), "matrix")?;
+        }
+        return Err(Error::new(format!("a matrix needs 16 numbers, not {}", array.len())));
     }
     let mut columns = [0.0f32; 16];
-    columns.copy_from_slice(&values);
+    for (dst, item) in columns.iter_mut().zip(array) {
+        *dst = number(Some(item), "matrix")?;
+    }
     Ok(Mat4::from_cols_array(&columns))
 }
 
@@ -447,27 +486,42 @@ fn numbers(value: Option<&Value>, what: &str) -> Result<Vec<f32>> {
 }
 
 fn vec3(value: Option<&Value>, what: &str) -> Result<Vec3> {
-    let values = numbers(value, what)?;
-    match values.as_slice() {
-        [x, y, z] => Ok(Vec3::new(*x, *y, *z)),
-        _ => Err(Error::new(format!("{what} needs three numbers, not {}", values.len()))),
+    let array =
+        value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array of numbers")))?;
+    if array.len() != 3 {
+        for item in array {
+            number(Some(item), what)?;
+        }
+        return Err(Error::new(format!("{what} needs three numbers, not {}", array.len())));
     }
+    Ok(Vec3::new(number(Some(&array[0]), what)?, number(Some(&array[1]), what)?, number(Some(&array[2]), what)?))
 }
 
 fn color3(value: Option<&Value>, what: &str) -> Result<Vec3> {
-    let values = numbers(value, what)?;
-    match values.as_slice() {
-        [r, g, b] => Ok(srgb_color(*r, *g, *b)),
-        _ => Err(Error::new(format!("{what} needs three sRGB numbers, not {}", values.len()))),
+    let array =
+        value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array of numbers")))?;
+    if array.len() != 3 {
+        for item in array {
+            number(Some(item), what)?;
+        }
+        return Err(Error::new(format!("{what} needs three sRGB numbers, not {}", array.len())));
     }
+    Ok(srgb_color(number(Some(&array[0]), what)?, number(Some(&array[1]), what)?, number(Some(&array[2]), what)?))
 }
 
 fn color4(value: Option<&Value>, what: &str) -> Result<Vec4> {
-    let values = numbers(value, what)?;
-    match values.as_slice() {
-        [r, g, b] => Ok(srgb_color(*r, *g, *b).extend(1.0)),
-        [r, g, b, a] => Ok(srgb_color(*r, *g, *b).extend(*a)),
-        _ => Err(Error::new(format!("{what} needs three or four sRGB numbers, not {}", values.len()))),
+    let array =
+        value.and_then(Value::as_array).ok_or_else(|| Error::new(format!("{what} must be an array of numbers")))?;
+    match array.as_slice() {
+        [r, g, b] => Ok(srgb_color(number(Some(r), what)?, number(Some(g), what)?, number(Some(b), what)?).extend(1.0)),
+        [r, g, b, a] => Ok(srgb_color(number(Some(r), what)?, number(Some(g), what)?, number(Some(b), what)?)
+            .extend(number(Some(a), what)?)),
+        _ => {
+            for item in array {
+                number(Some(item), what)?;
+            }
+            Err(Error::new(format!("{what} needs three or four sRGB numbers, not {}", array.len())))
+        }
     }
 }
 

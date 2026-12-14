@@ -1,4 +1,5 @@
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
 use glam::Vec3;
 
@@ -24,6 +25,8 @@ pub(crate) struct Surface {
     pub albedo: Vec3,
     pub metalness: f32,
     pub roughness: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
     pub emissive: Vec3,
     pub receive_shadow: bool,
 }
@@ -86,10 +89,18 @@ impl Lighting {
         let view = (eye - surface.position).normalize_or(Vec3::Z);
         let normal = surface.normal;
         let nv = normal.dot(view).max(1e-4);
-        let alpha = (surface.roughness * surface.roughness).max(1e-3);
+        let roughness = surface.roughness.clamp(0.04, 1.0);
+        let alpha = (roughness * roughness).max(1e-3);
         let alpha2 = alpha * alpha;
         let f0 = Vec3::splat(0.04).lerp(surface.albedo, surface.metalness);
         let diffuse_albedo = surface.albedo * (1.0 - surface.metalness);
+        let brdf = env_brdf(roughness, nv);
+        let ess = (brdf.x + brdf.y).clamp(1e-4, 1.0);
+        let energy_comp = Vec3::ONE + f0 * (1.0 / ess - 1.0);
+        let coat = surface.clearcoat.clamp(0.0, 1.0);
+        let coat_roughness = surface.clearcoat_roughness.clamp(0.04, 1.0);
+        let coat_alpha = (coat_roughness * coat_roughness).max(1e-3);
+        let coat_alpha2 = coat_alpha * coat_alpha;
         let mut color = Vec3::ZERO;
         for (index, light) in self.direct.iter().enumerate() {
             let Some((to_light, radiance)) = direct_terms(light, surface.position) else {
@@ -112,20 +123,36 @@ impl Lighting {
             let nh = normal.dot(half).max(0.0);
             let vh = view.dot(half).max(0.0);
             let fresnel = f0 + (Vec3::ONE - f0) * (1.0 - vh).powi(5);
-            let specular = fresnel * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
+            let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
             let diffuse = (Vec3::ONE - fresnel) * diffuse_albedo / PI;
-            color += (diffuse + specular) * radiance * (nl * visibility);
+            let mut contrib = diffuse + specular;
+            if coat > 0.0 {
+                let f_coat = (0.04 + 0.96 * (1.0 - vh).powi(5)) * coat;
+                let coat_spec = f_coat * ggx(nh, coat_alpha2) * smith(nl, nv, coat_alpha2);
+                contrib = contrib * (1.0 - f_coat) + Vec3::splat(coat_spec);
+            }
+            color += contrib * radiance * (nl * visibility);
         }
-        color += diffuse_albedo * self.ambient;
-        let diffuse_light = irradiance(&self.sh, normal) / PI;
-        let fresnel_ibl = f0 + (Vec3::splat(1.0 - surface.roughness).max(f0) - f0) * (1.0 - nv).powi(5);
-        color += (Vec3::ONE - fresnel_ibl) * diffuse_albedo * diffuse_light;
-        let reflected = 2.0 * nv * normal - view;
-        let sharp = sky(self.environment, reflected);
-        let blurred = irradiance(&self.sh, reflected) / PI;
-        let specular_ibl = sharp.lerp(blurred, surface.roughness * surface.roughness);
-        color += specular_ibl * fresnel_ibl;
-        color + surface.emissive
+        let diffuse_light = irradiance(&self.sh, normal).max(Vec3::ZERO) / PI;
+        let fss_ess = f0 * brdf.x + Vec3::splat(brdf.y);
+        let ems = 1.0 - ess;
+        let favg = f0 + (Vec3::ONE - f0) / 21.0;
+        let fms = fss_ess * favg / (Vec3::ONE - ems * favg).max(Vec3::splat(1e-4));
+        let reflected = (2.0 * nv * normal - view).normalize_or(normal);
+        let env_spec = sky(self.environment, reflected, roughness);
+        let env_blur = irradiance(&self.sh, reflected).max(Vec3::ZERO) / PI;
+        let prefiltered = env_spec.lerp(env_blur, roughness * roughness * roughness);
+        let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
+        let diffuse_ibl = (Vec3::ONE - fss_ess - fms * ems).max(Vec3::ZERO) * diffuse_albedo * diffuse_light;
+        let mut ibl = diffuse_albedo * self.ambient + diffuse_ibl + specular_ibl;
+        if coat > 0.0 {
+            let coat_brdf = env_brdf(coat_roughness, nv);
+            let coat_f = (0.04 * coat_brdf.x + coat_brdf.y) * coat;
+            let coat_env = sky(self.environment, reflected, coat_roughness);
+            let coat_prefiltered = coat_env.lerp(env_blur, coat_roughness * coat_roughness * coat_roughness);
+            ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
+        }
+        color + ibl + surface.emissive
     }
 }
 
@@ -164,21 +191,55 @@ fn smith(nl: f32, nv: f32, alpha2: f32) -> f32 {
     0.5 / (lambda_v + lambda_l).max(1e-7)
 }
 
-fn sky(environment: Environment, direction: Vec3) -> Vec3 {
+fn env_brdf(roughness: f32, nv: f32) -> glam::Vec2 {
+    let r = glam::Vec4::new(-1.0, -0.0275, -0.572, 0.022) * roughness + glam::Vec4::new(1.0, 0.0425, 1.04, -0.04);
+    let a004 = (r.x * r.x).min((-9.28 * nv).exp2()) * r.x + r.y;
+    glam::Vec2::new(-1.04 * a004 + r.z, 1.04 * a004 + r.w)
+}
+
+fn softbox(direction: Vec3, center: Vec3, ref_up: Vec3, hu: f32, hv: f32, roughness: f32) -> f32 {
+    let axis = center.normalize();
+    let facing = direction.dot(axis);
+    if facing <= 0.0 {
+        return 0.0;
+    }
+    let right = axis.cross(ref_up).normalize();
+    let up_axis = right.cross(axis);
+    let inv_f = 1.0 / facing.max(0.18);
+    let u = direction.dot(right).abs() * inv_f;
+    let v = direction.dot(up_axis).abs() * inv_f;
+    let blur = 0.045 + roughness * roughness * 1.45;
+    let su = 1.0 - smoothstep((hu - blur).max(0.0), hu + blur, u);
+    let sv = 1.0 - smoothstep((hv - blur).max(0.0), hv + blur, v);
+    let hemi = smoothstep(0.0, 0.28, facing);
+    let energy = (hu * hv) / ((hu + blur * 0.72) * (hv + blur * 0.72));
+    su * sv * hemi * energy
+}
+
+fn sky(environment: Environment, direction: Vec3, roughness: f32) -> Vec3 {
     let up = direction.y.clamp(-1.0, 1.0);
-    let lobe = |axis: Vec3, power: f32| direction.dot(axis.normalize()).max(0.0).powf(power);
+    let blur_exp = 1.0 / (1.0 + roughness * roughness * 14.0);
+    let lobe = |axis: Vec3, power: f32| {
+        let p = (power * blur_exp).max(1.0);
+        direction.dot(axis.normalize()).max(0.0).powf(p) * (p / power).sqrt()
+    };
     match environment {
         Environment::None => Vec3::ZERO,
         Environment::Studio => {
-            let base = Vec3::splat(0.05).lerp(Vec3::splat(0.3), (up + 1.0) * 0.5);
-            let ceiling = lobe(Vec3::Y, 2.0) * 0.8;
-            let key = lobe(Vec3::new(0.35, 1.0, 0.45), 5.0) * 2.4;
-            let fill = lobe(Vec3::new(-1.0, 0.25, 0.6), 8.0) * 0.9;
-            let rim = lobe(Vec3::new(0.2, 0.3, -1.0), 14.0) * 0.9;
-            base + Vec3::splat(ceiling)
-                + Vec3::new(key, key * 0.98, key * 0.95)
-                + Vec3::new(fill * 0.95, fill, fill * 1.05)
-                + Vec3::splat(rim)
+            let floor = Vec3::new(0.018, 0.019, 0.024);
+            let horizon = Vec3::new(0.095, 0.10, 0.115);
+            let ceiling = Vec3::new(0.042, 0.046, 0.058);
+            let base = if up >= 0.0 { horizon.lerp(ceiling, up.sqrt()) } else { horizon.lerp(floor, (-up).sqrt()) };
+            let key = softbox(direction, Vec3::new(-0.62, 0.72, 0.58), Vec3::Y, 0.46, 0.27, roughness);
+            let strip = softbox(direction, Vec3::new(0.98, 0.22, 0.18), Vec3::Y, 0.13, 0.68, roughness);
+            let rim = softbox(direction, Vec3::new(-0.28, 0.36, -0.96), Vec3::Y, 0.68, 0.08, roughness);
+            let warm_accent = softbox(direction, Vec3::new(0.58, -0.10, -0.78), Vec3::Y, 0.34, 0.18, roughness);
+            let overhead = softbox(direction, Vec3::Y, Vec3::Z, 0.36, 0.36, roughness);
+            base + Vec3::new(3.15, 3.12, 3.22) * key
+                + Vec3::new(2.45, 2.50, 2.65) * strip
+                + Vec3::new(1.85, 1.95, 2.15) * rim
+                + Vec3::new(1.35, 1.05, 0.72) * warm_accent
+                + Vec3::new(0.85, 0.88, 0.94) * overhead
         }
         Environment::Sunset => {
             let horizon = Vec3::new(1.0, 0.52, 0.30) * 0.55;
@@ -197,10 +258,25 @@ fn sky(environment: Environment, direction: Vec3) -> Vec3 {
 }
 
 pub(crate) fn project(environment: Environment) -> [Vec3; 9] {
+    let index = match environment {
+        Environment::Studio => 0,
+        Environment::Sunset => 1,
+        Environment::Night => 2,
+        Environment::None => return [Vec3::ZERO; 9],
+    };
+    static CACHED: OnceLock<[[Vec3; 9]; 3]> = OnceLock::new();
+    let table = CACHED.get_or_init(|| {
+        [
+            compute_project(Environment::Studio),
+            compute_project(Environment::Sunset),
+            compute_project(Environment::Night),
+        ]
+    });
+    table[index]
+}
+
+fn compute_project(environment: Environment) -> [Vec3; 9] {
     let mut coefficients = [Vec3::ZERO; 9];
-    if environment == Environment::None {
-        return coefficients;
-    }
     const COLUMNS: usize = 64;
     const ROWS: usize = 32;
     let delta = (PI / ROWS as f32) * (2.0 * PI / COLUMNS as f32);
@@ -210,7 +286,7 @@ pub(crate) fn project(environment: Environment) -> [Vec3; 9] {
             let phi = (column as f32 + 0.5) / COLUMNS as f32 * 2.0 * PI;
             let direction = Vec3::new(theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin());
             let weight = theta.sin() * delta;
-            let radiance = sky(environment, direction) * weight;
+            let radiance = sky(environment, direction, 0.0) * weight;
             for (coefficient, basis) in coefficients.iter_mut().zip(basis(direction)) {
                 *coefficient += radiance * basis;
             }

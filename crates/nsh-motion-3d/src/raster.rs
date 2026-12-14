@@ -307,6 +307,8 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
             albedo,
             metalness: material.metalness,
             roughness: material.roughness,
+            clearcoat: material.clearcoat,
+            clearcoat_roughness: material.clearcoat_roughness,
             emissive: material.emissive,
             receive_shadow: material.receive_shadow,
         };

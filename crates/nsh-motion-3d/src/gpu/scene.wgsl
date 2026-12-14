@@ -19,6 +19,7 @@ struct Frame {
     sh: array<vec4f, 9>,
     info: vec4u,
     shadow: vec4f,
+    shadow_bounds: vec4f,
     fog: vec4f,
     fog_params: vec4f,
     lights: array<Light, MAX_LIGHTS>,
@@ -30,6 +31,7 @@ struct Draw {
     color: vec4f,
     emissive: vec4f,
     surface: vec4f,
+    coat: vec4f,
     flags: vec4u,
 }
 
@@ -57,6 +59,34 @@ struct VertexOut {
     @location(4) bary: vec3f,
 }
 
+struct VertexPlainIn {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+}
+
+struct VertexOutPlain {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(perspective, centroid) world: vec3f,
+    @location(1) @interpolate(perspective, centroid) normal: vec3f,
+}
+
+struct VertexShadowCatcherIn {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(3) color: vec4f,
+}
+
+struct VertexOutShadow {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(perspective, centroid) world: vec3f,
+    @location(1) @interpolate(perspective, centroid) normal: vec3f,
+    @location(2) @interpolate(perspective, centroid) alpha: f32,
+}
+
+struct VertexShadowIn {
+    @location(0) position: vec3f,
+}
+
 fn normalize_or(value: vec3f, fallback: vec3f) -> vec3f {
     let length_squared = dot(value, value);
     if length_squared > 1e-20 && length_squared < 3.0e38 {
@@ -80,7 +110,30 @@ fn vs_main(vertex: VertexIn) -> VertexOut {
 }
 
 @vertex
-fn vs_shadow(vertex: VertexIn) -> @builtin(position) vec4f {
+fn vs_plain(vertex: VertexPlainIn) -> VertexOutPlain {
+    var out: VertexOutPlain;
+    let world = draw.model * vec4f(vertex.position, 1.0);
+    let normal_matrix = mat3x3f(draw.normal[0].xyz, draw.normal[1].xyz, draw.normal[2].xyz);
+    out.clip = frame.view_projection * world;
+    out.world = world.xyz;
+    out.normal = normalize_or(normal_matrix * vertex.normal, vec3f(0.0, 1.0, 0.0));
+    return out;
+}
+
+@vertex
+fn vs_shadow_catcher(vertex: VertexShadowCatcherIn) -> VertexOutShadow {
+    var out: VertexOutShadow;
+    let world = draw.model * vec4f(vertex.position, 1.0);
+    let normal_matrix = mat3x3f(draw.normal[0].xyz, draw.normal[1].xyz, draw.normal[2].xyz);
+    out.clip = frame.view_projection * world;
+    out.world = world.xyz;
+    out.normal = normalize_or(normal_matrix * vertex.normal, vec3f(0.0, 1.0, 0.0));
+    out.alpha = vertex.color.w;
+    return out;
+}
+
+@vertex
+fn vs_shadow(vertex: VertexShadowIn) -> @builtin(position) vec4f {
     return frame.light_view_projection * draw.model * vec4f(vertex.position, 1.0);
 }
 
@@ -89,9 +142,9 @@ fn ggx(nh: f32, alpha2: f32) -> f32 {
     return alpha2 / max(PI * denominator * denominator, 1e-7);
 }
 
-fn smith(nl: f32, nv: f32, alpha2: f32) -> f32 {
-    let lambda_v = nl * sqrt(nv * nv * (1.0 - alpha2) + alpha2);
-    let lambda_l = nv * sqrt(nl * nl * (1.0 - alpha2) + alpha2);
+fn smith_pre(nl: f32, nv: f32, nv_term: f32, alpha2: f32, one_minus_alpha2: f32) -> f32 {
+    let lambda_v = nl * nv_term;
+    let lambda_l = nv * sqrt(nl * nl * one_minus_alpha2 + alpha2);
     return 0.5 / max(lambda_v + lambda_l, 1e-7);
 }
 
@@ -100,21 +153,202 @@ fn pow5(value: f32) -> f32 {
     return squared * squared * value;
 }
 
-fn lobe(direction: vec3f, axis: vec3f, power: f32) -> f32 {
-    return pow(max(dot(direction, normalize(axis)), 0.0), power);
+fn env_brdf(roughness: f32, nv: f32) -> vec2f {
+    let r = roughness * vec4f(-1.0, -0.0275, -0.572, 0.022) + vec4f(1.0, 0.0425, 1.04, -0.04);
+    let a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    return vec2f(-1.04, 1.04) * a004 + r.zw;
 }
 
-fn sky(direction: vec3f) -> vec3f {
+fn lobe(direction: vec3f, axis: vec3f, power: f32, roughness: f32) -> f32 {
+    let blur_exp = 1.0 / (1.0 + roughness * roughness * 14.0);
+    let p = max(power * blur_exp, 1.0);
+    return pow(max(dot(direction, normalize(axis)), 0.0), p) * sqrt(p / power);
+}
+
+const KEY_AXIS: vec3f = normalize(vec3f(-0.62, 0.72, 0.58));
+const KEY_RIGHT: vec3f = normalize(cross(KEY_AXIS, vec3f(0.0, 1.0, 0.0)));
+const KEY_UP: vec3f = cross(KEY_RIGHT, KEY_AXIS);
+
+const STRIP_AXIS: vec3f = normalize(vec3f(0.98, 0.22, 0.18));
+const STRIP_RIGHT: vec3f = normalize(cross(STRIP_AXIS, vec3f(0.0, 1.0, 0.0)));
+const STRIP_UP: vec3f = cross(STRIP_RIGHT, STRIP_AXIS);
+
+const RIM_AXIS: vec3f = normalize(vec3f(-0.28, 0.36, -0.96));
+const RIM_RIGHT: vec3f = normalize(cross(RIM_AXIS, vec3f(0.0, 1.0, 0.0)));
+const RIM_UP: vec3f = cross(RIM_RIGHT, RIM_AXIS);
+
+const WARM_AXIS: vec3f = normalize(vec3f(0.58, -0.10, -0.78));
+const WARM_RIGHT: vec3f = normalize(cross(WARM_AXIS, vec3f(0.0, 1.0, 0.0)));
+const WARM_UP: vec3f = cross(WARM_RIGHT, WARM_AXIS);
+
+const OVERHEAD_AXIS: vec3f = vec3f(0.0, 1.0, 0.0);
+const OVERHEAD_RIGHT: vec3f = vec3f(1.0, 0.0, 0.0);
+const OVERHEAD_UP: vec3f = vec3f(0.0, 0.0, 1.0);
+
+fn softbox_eval(facing: f32, u: f32, v: f32, hemi: f32, hu: f32, hv: f32, blur: f32) -> f32 {
+    let hu_hi = hu + blur;
+    let hv_hi = hv + blur;
+    if u >= hu_hi || v >= hv_hi {
+        return 0.0;
+    }
+    let su = 1.0 - smoothstep(max(hu - blur, 0.0), hu_hi, u);
+    let sv = 1.0 - smoothstep(max(hv - blur, 0.0), hv_hi, v);
+    let blur_e = blur * 0.72;
+    let energy = (hu * hv) / ((hu + blur_e) * (hv + blur_e));
+    return su * sv * hemi * energy;
+}
+
+fn softbox_basis(direction: vec3f, axis: vec3f, right: vec3f, up_axis: vec3f, hu: f32, hv: f32, blur: f32) -> f32 {
+    let facing = dot(direction, axis);
+    if facing <= 0.0 {
+        return 0.0;
+    }
+    let inv_f = 1.0 / max(facing, 0.18);
+    let u = abs(dot(direction, right)) * inv_f;
+    let v = abs(dot(direction, up_axis)) * inv_f;
+    let hu_hi = hu + blur;
+    let hv_hi = hv + blur;
+    if u >= hu_hi || v >= hv_hi {
+        return 0.0;
+    }
+    let su = 1.0 - smoothstep(max(hu - blur, 0.0), hu_hi, u);
+    let sv = 1.0 - smoothstep(max(hv - blur, 0.0), hv_hi, v);
+    let hemi = smoothstep(0.0, 0.28, facing);
+    let blur_e = blur * 0.72;
+    let energy = (hu * hv) / ((hu + blur_e) * (hv + blur_e));
+    return su * sv * hemi * energy;
+}
+
+fn softbox_pair(
+    direction: vec3f,
+    axis: vec3f,
+    right: vec3f,
+    up_axis: vec3f,
+    hu: f32,
+    hv: f32,
+    blur0: f32,
+    blur1: f32,
+) -> vec2f {
+    let facing = dot(direction, axis);
+    if facing <= 0.0 {
+        return vec2f(0.0);
+    }
+    let inv_f = 1.0 / max(facing, 0.18);
+    let u = abs(dot(direction, right)) * inv_f;
+    let v = abs(dot(direction, up_axis)) * inv_f;
+    let max_b = max(blur0, blur1);
+    if u >= hu + max_b || v >= hv + max_b {
+        return vec2f(0.0);
+    }
+    let hemi = smoothstep(0.0, 0.28, facing);
+    return vec2f(
+        softbox_eval(facing, u, v, hemi, hu, hv, blur0),
+        softbox_eval(facing, u, v, hemi, hu, hv, blur1),
+    );
+}
+
+fn softbox_overhead(direction: vec3f, hu: f32, hv: f32, blur: f32) -> f32 {
+    let facing = direction.y;
+    if facing <= 0.0 {
+        return 0.0;
+    }
+    let inv_f = 1.0 / max(facing, 0.18);
+    let u = abs(direction.x) * inv_f;
+    let v = abs(direction.z) * inv_f;
+    let hu_hi = hu + blur;
+    let hv_hi = hv + blur;
+    if u >= hu_hi || v >= hv_hi {
+        return 0.0;
+    }
+    let su = 1.0 - smoothstep(max(hu - blur, 0.0), hu_hi, u);
+    let sv = 1.0 - smoothstep(max(hv - blur, 0.0), hv_hi, v);
+    let hemi = smoothstep(0.0, 0.28, facing);
+    let blur_e = blur * 0.72;
+    let energy = (hu * hv) / ((hu + blur_e) * (hv + blur_e));
+    return su * sv * hemi * energy;
+}
+
+fn softbox_overhead_pair(direction: vec3f, hu: f32, hv: f32, blur0: f32, blur1: f32) -> vec2f {
+    let facing = direction.y;
+    if facing <= 0.0 {
+        return vec2f(0.0);
+    }
+    let inv_f = 1.0 / max(facing, 0.18);
+    let u = abs(direction.x) * inv_f;
+    let v = abs(direction.z) * inv_f;
+    let max_b = max(blur0, blur1);
+    if u >= hu + max_b || v >= hv + max_b {
+        return vec2f(0.0);
+    }
+    let hemi = smoothstep(0.0, 0.28, facing);
+    return vec2f(
+        softbox_eval(facing, u, v, hemi, hu, hv, blur0),
+        softbox_eval(facing, u, v, hemi, hu, hv, blur1),
+    );
+}
+
+struct SkyPair {
+    base: vec3f,
+    coat: vec3f,
+}
+
+fn sky_pair(direction: vec3f, roughness: f32, coat_roughness: f32) -> SkyPair {
+    if frame.info.y == 0u {
+        let up = clamp(direction.y, -1.0, 1.0);
+        let floor_c = vec3f(0.018, 0.019, 0.024);
+        let horizon_c = vec3f(0.095, 0.10, 0.115);
+        let ceiling_c = vec3f(0.042, 0.046, 0.058);
+        var base = mix(horizon_c, floor_c, sqrt(max(-up, 0.0)));
+        if up >= 0.0 {
+            base = mix(horizon_c, ceiling_c, sqrt(up));
+        }
+        let b0 = 0.045 + roughness * roughness * 1.45;
+        let b1 = 0.045 + coat_roughness * coat_roughness * 1.45;
+        let key = softbox_pair(direction, KEY_AXIS, KEY_RIGHT, KEY_UP, 0.46, 0.27, b0, b1);
+        let strip = softbox_pair(direction, STRIP_AXIS, STRIP_RIGHT, STRIP_UP, 0.13, 0.68, b0, b1);
+        let rim = softbox_pair(direction, RIM_AXIS, RIM_RIGHT, RIM_UP, 0.68, 0.08, b0, b1);
+        let warm = softbox_pair(direction, WARM_AXIS, WARM_RIGHT, WARM_UP, 0.34, 0.18, b0, b1);
+        let over = softbox_overhead_pair(direction, 0.36, 0.36, b0, b1);
+        let c0 = base
+            + vec3f(3.15, 3.12, 3.22) * key.x
+            + vec3f(2.45, 2.50, 2.65) * strip.x
+            + vec3f(1.85, 1.95, 2.15) * rim.x
+            + vec3f(1.35, 1.05, 0.72) * warm.x
+            + vec3f(0.85, 0.88, 0.94) * over.x;
+        let c1 = base
+            + vec3f(3.15, 3.12, 3.22) * key.y
+            + vec3f(2.45, 2.50, 2.65) * strip.y
+            + vec3f(1.85, 1.95, 2.15) * rim.y
+            + vec3f(1.35, 1.05, 0.72) * warm.y
+            + vec3f(0.85, 0.88, 0.94) * over.y;
+        return SkyPair(c0, c1);
+    }
+    return SkyPair(sky(direction, roughness), sky(direction, coat_roughness));
+}
+
+fn sky(direction: vec3f, roughness: f32) -> vec3f {
     let up = clamp(direction.y, -1.0, 1.0);
     switch frame.info.y {
         case 0u: {
-            let base = mix(vec3f(0.05), vec3f(0.3), (up + 1.0) * 0.5);
-            let ceiling = lobe(direction, vec3f(0.0, 1.0, 0.0), 2.0) * 0.8;
-            let key = lobe(direction, vec3f(0.35, 1.0, 0.45), 5.0) * 2.4;
-            let fill = lobe(direction, vec3f(-1.0, 0.25, 0.6), 8.0) * 0.9;
-            let rim = lobe(direction, vec3f(0.2, 0.3, -1.0), 14.0) * 0.9;
-            return base + vec3f(ceiling) + vec3f(key, key * 0.98, key * 0.95)
-                + vec3f(fill * 0.95, fill, fill * 1.05) + vec3f(rim);
+            let floor_c = vec3f(0.018, 0.019, 0.024);
+            let horizon_c = vec3f(0.095, 0.10, 0.115);
+            let ceiling_c = vec3f(0.042, 0.046, 0.058);
+            var base = mix(horizon_c, floor_c, sqrt(max(-up, 0.0)));
+            if up >= 0.0 {
+                base = mix(horizon_c, ceiling_c, sqrt(up));
+            }
+            let blur = 0.045 + roughness * roughness * 1.45;
+            let key = softbox_basis(direction, KEY_AXIS, KEY_RIGHT, KEY_UP, 0.46, 0.27, blur);
+            let strip = softbox_basis(direction, STRIP_AXIS, STRIP_RIGHT, STRIP_UP, 0.13, 0.68, blur);
+            let rim = softbox_basis(direction, RIM_AXIS, RIM_RIGHT, RIM_UP, 0.68, 0.08, blur);
+            let warm_accent = softbox_basis(direction, WARM_AXIS, WARM_RIGHT, WARM_UP, 0.34, 0.18, blur);
+            let overhead = softbox_overhead(direction, 0.36, 0.36, blur);
+            return base
+                + vec3f(3.15, 3.12, 3.22) * key
+                + vec3f(2.45, 2.50, 2.65) * strip
+                + vec3f(1.85, 1.95, 2.15) * rim
+                + vec3f(1.35, 1.05, 0.72) * warm_accent
+                + vec3f(0.85, 0.88, 0.94) * overhead;
         }
         case 1u: {
             let horizon = vec3f(1.0, 0.52, 0.30) * 0.55;
@@ -124,13 +358,13 @@ fn sky(direction: vec3f) -> vec3f {
             if up >= 0.0 {
                 color = mix(horizon, zenith, pow(up, 0.6));
             }
-            return color + vec3f(1.0, 0.78, 0.5) * lobe(direction, vec3f(-0.5, 0.22, -0.8), 40.0) * 7.0;
+            return color + vec3f(1.0, 0.78, 0.5) * lobe(direction, vec3f(-0.5, 0.22, -0.8), 40.0, roughness) * 7.0;
         }
         case 2u: {
             let zenith = vec3f(0.008, 0.012, 0.03);
             let horizon = vec3f(0.03, 0.04, 0.08);
             let color = mix(horizon, zenith, sqrt(max(up, 0.0)));
-            return color + vec3f(0.7, 0.8, 1.0) * lobe(direction, vec3f(0.6, 0.7, -0.35), 60.0) * 3.0;
+            return color + vec3f(0.7, 0.8, 1.0) * lobe(direction, vec3f(0.6, 0.7, -0.35), 60.0, roughness) * 3.0;
         }
         default: {
             return vec3f(0.0);
@@ -138,16 +372,16 @@ fn sky(direction: vec3f) -> vec3f {
     }
 }
 
-fn irradiance(n: vec3f) -> vec3f {
-    let c1 = 0.429043;
-    let c2 = 0.511664;
-    let c3 = 0.743125;
-    let c4 = 0.886227;
-    let c5 = 0.247708;
-    let sh = frame.sh;
-    return c4 * sh[0].xyz + 2.0 * c2 * (sh[3].xyz * n.x + sh[1].xyz * n.y + sh[2].xyz * n.z)
-        + c1 * sh[8].xyz * (n.x * n.x - n.y * n.y) + c3 * sh[6].xyz * n.z * n.z - c5 * sh[6].xyz
-        + 2.0 * c1 * (sh[4].xyz * n.x * n.y + sh[7].xyz * n.x * n.z + sh[5].xyz * n.y * n.z);
+fn irradiance_div_pi(n: vec3f) -> vec3f {
+    return frame.sh[0].xyz
+        + frame.sh[3].xyz * n.x
+        + frame.sh[1].xyz * n.y
+        + frame.sh[2].xyz * n.z
+        + frame.sh[8].xyz * (n.x * n.x - n.y * n.y)
+        + frame.sh[6].xyz * (n.z * n.z)
+        + frame.sh[4].xyz * (n.x * n.y)
+        + frame.sh[7].xyz * (n.x * n.z)
+        + frame.sh[5].xyz * (n.y * n.z);
 }
 
 fn shadow_factor(position: vec3f, normal: vec3f) -> f32 {
@@ -156,18 +390,37 @@ fn shadow_factor(position: vec3f, normal: vec3f) -> f32 {
     let clip = frame.light_view_projection * vec4f(offset, 1.0);
     let u = (clip.x * 0.5 + 0.5) * size;
     let v = (0.5 - clip.y * 0.5) * size;
-    if u < 0.0 || u >= size || v < 0.0 || v >= size || clip.z < 0.0 || clip.z > 1.0 {
+    if u < frame.shadow_bounds.x
+        || u >= frame.shadow_bounds.z
+        || v < frame.shadow_bounds.y
+        || v >= frame.shadow_bounds.w
+        || clip.z < 0.0
+        || clip.z > 1.0
+    {
         return 1.0;
     }
-    let texel = vec2f(floor(u), floor(v));
-    var lit = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let at = clamp(texel + vec2f(f32(dx), f32(dy)), vec2f(0.0), vec2f(size - 1.0));
-            lit += textureSampleCompareLevel(shadow_map, shadow_sampler, (at + 0.5) / size, clip.z - SHADOW_BIAS);
-        }
-    }
-    return lit / 9.0;
+    let inv_size = frame.shadow.z;
+    let hi = size - 0.5;
+    let depth = clip.z - SHADOW_BIAS;
+    let px = u - 0.5;
+    let py = v - 0.5;
+    let x0 = floor(px);
+    let y0 = floor(py);
+    let fx = px - x0;
+    let fy = py - y0;
+    let w0x = 2.0 - fx;
+    let w1x = 1.0 + fx;
+    let w0y = 2.0 - fy;
+    let w1y = 1.0 + fy;
+    let u0 = clamp(x0 - 0.5 + 1.0 / w0x, 0.5, hi) * inv_size;
+    let u1 = clamp(x0 + 1.5 + fx / w1x, 0.5, hi) * inv_size;
+    let v0 = clamp(y0 - 0.5 + 1.0 / w0y, 0.5, hi) * inv_size;
+    let v1 = clamp(y0 + 1.5 + fy / w1y, 0.5, hi) * inv_size;
+    let s00 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v0), depth);
+    let s10 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u1, v0), depth);
+    let s01 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v1), depth);
+    let s11 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u1, v1), depth);
+    return ((w0x * s00 + w1x * s10) * w0y + (w0x * s01 + w1x * s11) * w1y) / 9.0;
 }
 
 fn smoothstep_clamped(edge0: f32, edge1: f32, value: f32) -> f32 {
@@ -175,13 +428,43 @@ fn smoothstep_clamped(edge0: f32, edge1: f32, value: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
-fn shade(position: vec3f, normal: vec3f, albedo: vec3f, metalness: f32, roughness: f32, emissive: vec3f, receive: bool) -> vec3f {
+fn shade(
+    position: vec3f,
+    normal: vec3f,
+    albedo: vec3f,
+    metalness: f32,
+    raw_roughness: f32,
+    coat_raw: f32,
+    coat_roughness_raw: f32,
+    emissive: vec3f,
+    receive: bool,
+) -> vec3f {
     let view = normalize_or(frame.eye.xyz - position, vec3f(0.0, 0.0, 1.0));
     let nv = max(dot(normal, view), 1e-4);
+    let roughness = clamp(raw_roughness, 0.04, 1.0);
     let alpha = max(roughness * roughness, 1e-3);
     let alpha2 = alpha * alpha;
+    let one_minus_alpha2 = 1.0 - alpha2;
+    let nv2 = nv * nv;
+    let nv_term = sqrt(nv2 * one_minus_alpha2 + alpha2);
     let f0 = mix(vec3f(0.04), albedo, metalness);
     let diffuse_albedo = albedo * (1.0 - metalness);
+    let diffuse_div_pi = diffuse_albedo * (1.0 / PI);
+    let brdf = env_brdf(roughness, nv);
+    let ess = clamp(brdf.x + brdf.y, 1e-4, 1.0);
+    let energy_comp = vec3f(1.0) + f0 * (1.0 / ess - 1.0);
+    let coat = clamp(coat_raw, 0.0, 1.0);
+    var coat_roughness = 0.04;
+    var coat_alpha2 = 1e-6;
+    var coat_one_minus_alpha2 = 1.0;
+    var coat_nv_term = nv;
+    if coat > 0.0 {
+        coat_roughness = clamp(coat_roughness_raw, 0.04, 1.0);
+        let coat_alpha = max(coat_roughness * coat_roughness, 1e-3);
+        coat_alpha2 = coat_alpha * coat_alpha;
+        coat_one_minus_alpha2 = 1.0 - coat_alpha2;
+        coat_nv_term = sqrt(nv2 * coat_one_minus_alpha2 + coat_alpha2);
+    }
     var color = vec3f(0.0);
     for (var index = 0u; index < frame.info.x; index++) {
         let light = frame.lights[index];
@@ -190,7 +473,144 @@ fn shade(position: vec3f, normal: vec3f, albedo: vec3f, metalness: f32, roughnes
         if light.kind.x > 0.5 {
             let offset = light.vector.xyz - position;
             let distance2 = max(dot(offset, offset), 1e-4);
-            to_light = offset / sqrt(distance2);
+            to_light = offset * inverseSqrt(distance2);
+            var falloff = 1.0;
+            if light.kind.y > 0.5 {
+                falloff = smoothstep_clamped(light.cone.x, light.cone.y, dot(-to_light, light.axis.xyz));
+            }
+            if falloff <= 0.0 {
+                continue;
+            }
+            radiance = radiance * (falloff / distance2);
+        }
+        let nl = dot(normal, to_light);
+        if nl <= 0.0 {
+            continue;
+        }
+        var visibility = 1.0;
+        if index == frame.info.z && receive {
+            visibility = shadow_factor(position, normal);
+        }
+        if visibility <= 0.0 {
+            continue;
+        }
+        let half_vector = normalize_or(to_light + view, vec3f(0.0));
+        let nh = max(dot(normal, half_vector), 0.0);
+        let vh = max(dot(view, half_vector), 0.0);
+        let f_pow5 = pow5(1.0 - vh);
+        let fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+        let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2));
+        let diffuse = (vec3f(1.0) - fresnel) * diffuse_div_pi;
+        var contrib = diffuse + specular;
+        if coat > 0.0 {
+            let f_coat = (0.04 + 0.96 * f_pow5) * coat;
+            let coat_spec = f_coat * ggx(nh, coat_alpha2)
+                * smith_pre(nl, nv, coat_nv_term, coat_alpha2, coat_one_minus_alpha2);
+            contrib = contrib * (1.0 - f_coat) + vec3f(coat_spec);
+        }
+        color += contrib * radiance * (nl * visibility);
+    }
+    var ibl = diffuse_albedo * frame.ambient.xyz;
+    if frame.info.y != 3u {
+        let diffuse_light = max(irradiance_div_pi(normal), vec3f(0.0));
+        let fss_ess = f0 * brdf.x + vec3f(brdf.y);
+        let ems = 1.0 - ess;
+        let favg = f0 + (vec3f(1.0) - f0) / 21.0;
+        let fms = fss_ess * favg / max(vec3f(1.0) - ems * favg, vec3f(1e-4));
+        let reflected = normalize_or(2.0 * nv * normal - view, normal);
+        let env_blur = max(irradiance_div_pi(reflected), vec3f(0.0));
+        var env_spec = vec3f(0.0);
+        var coat_env = vec3f(0.0);
+        if coat > 0.0 {
+            let pair = sky_pair(reflected, roughness, coat_roughness);
+            env_spec = pair.base;
+            coat_env = pair.coat;
+        } else {
+            env_spec = sky(reflected, roughness);
+        }
+        let prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
+        let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
+        let diffuse_ibl = max(vec3f(1.0) - fss_ess - fms * ems, vec3f(0.0)) * diffuse_albedo * diffuse_light;
+        ibl += diffuse_ibl + specular_ibl;
+        if coat > 0.0 {
+            let coat_brdf = env_brdf(coat_roughness, nv);
+            let coat_f = (0.04 * coat_brdf.x + coat_brdf.y) * coat;
+            let coat_prefiltered = mix(coat_env, env_blur, coat_roughness * coat_roughness * coat_roughness);
+            ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
+        }
+    }
+    return color + ibl + emissive;
+}
+
+fn fog_amount(distance: f32) -> f32 {
+    if frame.fog.w == 1.0 {
+        return clamp((distance - frame.fog_params.x) / max(frame.fog_params.y - frame.fog_params.x, 1e-6), 0.0, 1.0);
+    }
+    let depth = frame.fog_params.z * distance;
+    return 1.0 - exp(-depth * depth);
+}
+
+fn edge_distance(weight: f32) -> f32 {
+    let gradient = length(vec2f(dpdx(weight), dpdy(weight)));
+    return weight / max(gradient, 1e-8);
+}
+
+fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
+    var albedo = draw.color.xyz * input.color.xyz;
+    if (draw.flags.w & 1u) != 0u {
+        let uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+        let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);
+        albedo *= texel.xyz;
+    }
+    let receive = (draw.flags.w & 4u) == 0u;
+    var shaded = shade(
+        input.world,
+        normal,
+        albedo,
+        draw.surface.x,
+        draw.surface.y,
+        draw.coat.x,
+        draw.coat.y,
+        draw.emissive.xyz,
+        receive,
+    );
+    if frame.fog.w > 0.0 {
+        shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(input.world, frame.eye.xyz)));
+    }
+    return vec4f(shaded, 1.0);
+}
+
+fn shade_no_coat(
+    position: vec3f,
+    normal: vec3f,
+    albedo: vec3f,
+    metalness: f32,
+    raw_roughness: f32,
+    emissive: vec3f,
+    receive: bool,
+) -> vec3f {
+    let view = normalize_or(frame.eye.xyz - position, vec3f(0.0, 0.0, 1.0));
+    let nv = max(dot(normal, view), 1e-4);
+    let roughness = clamp(raw_roughness, 0.04, 1.0);
+    let alpha = max(roughness * roughness, 1e-3);
+    let alpha2 = alpha * alpha;
+    let one_minus_alpha2 = 1.0 - alpha2;
+    let nv_term = sqrt(nv * nv * one_minus_alpha2 + alpha2);
+    let f0 = mix(vec3f(0.04), albedo, metalness);
+    let diffuse_albedo = albedo * (1.0 - metalness);
+    let diffuse_div_pi = diffuse_albedo * (1.0 / PI);
+    let brdf = env_brdf(roughness, nv);
+    let ess = clamp(brdf.x + brdf.y, 1e-4, 1.0);
+    let energy_comp = vec3f(1.0) + f0 * (1.0 / ess - 1.0);
+    var color = vec3f(0.0);
+    for (var index = 0u; index < frame.info.x; index++) {
+        let light = frame.lights[index];
+        var to_light = light.vector.xyz;
+        var radiance = light.radiance.xyz;
+        if light.kind.x > 0.5 {
+            let offset = light.vector.xyz - position;
+            let distance2 = max(dot(offset, offset), 1e-4);
+            to_light = offset * inverseSqrt(distance2);
             var falloff = 1.0;
             if light.kind.y > 0.5 {
                 falloff = smoothstep_clamped(light.cone.x, light.cone.y, dot(-to_light, light.axis.xyz));
@@ -215,45 +635,192 @@ fn shade(position: vec3f, normal: vec3f, albedo: vec3f, metalness: f32, roughnes
         let nh = max(dot(normal, half_vector), 0.0);
         let vh = max(dot(view, half_vector), 0.0);
         let fresnel = f0 + (vec3f(1.0) - f0) * pow5(1.0 - vh);
-        let specular = fresnel * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
-        let diffuse = (vec3f(1.0) - fresnel) * diffuse_albedo / PI;
+        let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2));
+        let diffuse = (vec3f(1.0) - fresnel) * diffuse_div_pi;
         color += (diffuse + specular) * radiance * (nl * visibility);
     }
-    color += diffuse_albedo * frame.ambient.xyz;
-    let diffuse_light = irradiance(normal) / PI;
-    let fresnel_ibl = f0 + (max(vec3f(1.0 - roughness), f0) - f0) * pow5(1.0 - nv);
-    color += (vec3f(1.0) - fresnel_ibl) * diffuse_albedo * diffuse_light;
-    let reflected = 2.0 * nv * normal - view;
-    let sharp = sky(reflected);
-    let blurred = irradiance(reflected) / PI;
-    color += mix(sharp, blurred, roughness * roughness) * fresnel_ibl;
-    return color + emissive;
-}
-
-fn fog_amount(distance: f32) -> f32 {
-    if frame.fog.w == 1.0 {
-        return clamp((distance - frame.fog_params.x) / max(frame.fog_params.y - frame.fog_params.x, 1e-6), 0.0, 1.0);
+    var ibl = diffuse_albedo * frame.ambient.xyz;
+    if frame.info.y != 3u {
+        let diffuse_light = max(irradiance_div_pi(normal), vec3f(0.0));
+        let fss_ess = f0 * brdf.x + vec3f(brdf.y);
+        let ems = 1.0 - ess;
+        let favg = f0 + (vec3f(1.0) - f0) / 21.0;
+        let fms = fss_ess * favg / max(vec3f(1.0) - ems * favg, vec3f(1e-4));
+        let reflected = normalize_or(2.0 * nv * normal - view, normal);
+        let env_blur = max(irradiance_div_pi(reflected), vec3f(0.0));
+        let env_spec = sky(reflected, roughness);
+        let prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
+        let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
+        let diffuse_ibl = max(vec3f(1.0) - fss_ess - fms * ems, vec3f(0.0)) * diffuse_albedo * diffuse_light;
+        ibl += diffuse_ibl + specular_ibl;
     }
-    let depth = frame.fog_params.z * distance;
-    return 1.0 - exp(-depth * depth);
+    return color + ibl + emissive;
 }
 
-fn edge_distance(weight: f32) -> f32 {
-    let gradient = length(vec2f(dpdx(weight), dpdy(weight)));
-    return weight / max(gradient, 1e-8);
+fn shade_plain_no_coat(world: vec3f, normal: vec3f) -> vec4f {
+    let receive = (draw.flags.w & 4u) == 0u;
+    var shaded = shade_no_coat(
+        world,
+        normal,
+        draw.color.xyz,
+        draw.surface.x,
+        draw.surface.y,
+        draw.emissive.xyz,
+        receive,
+    );
+    if frame.fog.w > 0.0 {
+        shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(world, frame.eye.xyz)));
+    }
+    return vec4f(shaded, 1.0);
+}
+
+@fragment
+fn fs_plain_no_coat(input: VertexOutPlain) -> @location(0) vec4f {
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    return shade_plain_no_coat(input.world, normal);
+}
+
+@fragment
+fn fs_plain_no_coat_double(input: VertexOutPlain, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    return shade_plain_no_coat(input.world, normal);
+}
+
+fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
+    let receive = (draw.flags.w & 4u) == 0u;
+    var shaded = shade(
+        world,
+        normal,
+        draw.color.xyz,
+        draw.surface.x,
+        draw.surface.y,
+        draw.coat.x,
+        draw.coat.y,
+        draw.emissive.xyz,
+        receive,
+    );
+    if frame.fog.w > 0.0 {
+        shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(world, frame.eye.xyz)));
+    }
+    return vec4f(shaded, 1.0);
+}
+
+@fragment
+fn fs_plain(input: VertexOutPlain) -> @location(0) vec4f {
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    return shade_plain(input.world, normal);
+}
+
+@fragment
+fn fs_plain_double(input: VertexOutPlain, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    return shade_plain(input.world, normal);
+}
+
+@fragment
+fn fs_opaque(input: VertexOut) -> @location(0) vec4f {
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    return shade_opaque(input, normal);
+}
+
+@fragment
+fn fs_opaque_double(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    return shade_opaque(input, normal);
+}
+
+fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
+    var albedo = draw.color.xyz * input.color.xyz;
+    var alpha = draw.color.w * input.color.w;
+    if (draw.flags.w & 1u) != 0u {
+        let uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+        let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);
+        albedo *= texel.xyz;
+        alpha *= texel.w;
+    }
+    if alpha <= 0.0 {
+        return vec4f(0.0);
+    }
+    let receive = (draw.flags.w & 4u) == 0u;
+    var shaded = shade(
+        input.world,
+        normal,
+        albedo,
+        draw.surface.x,
+        draw.surface.y,
+        draw.coat.x,
+        draw.coat.y,
+        draw.emissive.xyz,
+        receive,
+    );
+    if frame.fog.w > 0.0 {
+        shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(input.world, frame.eye.xyz)));
+    }
+    return vec4f(shaded * alpha, alpha);
+}
+
+@fragment
+fn fs_transparent(input: VertexOut) -> @location(0) vec4f {
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    return shade_transparent(input, normal);
+}
+
+@fragment
+fn fs_transparent_double(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if front_facing == mirrored {
+        normal = -normal;
+    }
+    return shade_transparent(input, normal);
+}
+
+@fragment
+fn fs_shadow_catcher(input: VertexOutShadow, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let double_sided = draw.flags.z != 0u;
+    let mirrored = (draw.flags.w & 2u) != 0u;
+    let back = front_facing == mirrored;
+    let alpha = select(draw.color.w * input.alpha, 1.0, draw.flags.x == 1u);
+    if (back && !double_sided) || frame.info.z == NO_SHADOW || alpha <= 0.0 {
+        discard;
+    }
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if back && double_sided {
+        normal = -normal;
+    }
+    let visibility = shadow_factor(input.world, normal);
+    let darkness = draw.surface.w * (1.0 - visibility);
+    if darkness <= 0.0 {
+        discard;
+    }
+    return vec4f(0.0, 0.0, 0.0, darkness);
 }
 
 @fragment
 fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    let edges = vec3f(edge_distance(input.bary.x), edge_distance(input.bary.y), edge_distance(input.bary.z));
     let wireframe = draw.flags.y != 0u;
     let double_sided = draw.flags.z != 0u;
     let mirrored = (draw.flags.w & 2u) != 0u;
     let back = front_facing == mirrored;
-    if back && !double_sided {
-        discard;
+    if wireframe {
+        let edges = vec3f(edge_distance(input.bary.x), edge_distance(input.bary.y), edge_distance(input.bary.z));
+        if all(edges >= vec3f(1.0)) {
+            discard;
+        }
     }
-    if wireframe && all(edges >= vec3f(1.0)) {
+    if back && !double_sided {
         discard;
     }
     var albedo = draw.color.xyz * input.color.xyz;
@@ -293,7 +860,17 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
     var shaded = albedo;
     if !wireframe {
         let receive = (draw.flags.w & 4u) == 0u;
-        shaded = shade(input.world, normal, albedo, draw.surface.x, draw.surface.y, draw.emissive.xyz, receive);
+        shaded = shade(
+            input.world,
+            normal,
+            albedo,
+            draw.surface.x,
+            draw.surface.y,
+            draw.coat.x,
+            draw.coat.y,
+            draw.emissive.xyz,
+            receive,
+        );
     }
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(input.world, frame.eye.xyz)));

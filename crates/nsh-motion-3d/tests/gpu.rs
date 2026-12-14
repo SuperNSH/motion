@@ -275,3 +275,43 @@ fn the_gpu_shadow_catcher_is_dark_in_shadow_and_clear_where_lit() -> Result<()> 
     assert_eq!(at(90, 48)[3], 0, "the lit catcher is clear");
     Ok(())
 }
+
+#[test]
+fn extreme_hdr_emissive_bloom_stays_bright_without_f16_nan_corruption() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    for tone in [nsh_motion_3d::ToneMapping::Aces, nsh_motion_3d::ToneMapping::Neutral] {
+        for emissive_val in [10_000.0, 100_000.0] {
+            let mut scene = Scene::default();
+            scene.environment = Environment::None;
+            scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+            scene.tone_mapping = tone;
+            scene.exposure = 10.0;
+            let mut bloom = nsh_motion_3d::Bloom::default();
+            bloom.threshold = 1.0;
+            bloom.intensity = 0.8;
+            bloom.radius = 0.08;
+            scene.bloom = Some(bloom);
+            scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+            scene.camera.target = Vec3::ZERO;
+            let mut emissive = Material::default();
+            emissive.color = Vec4::new(0.0, 0.0, 0.0, 1.0);
+            emissive.emissive = Vec3::splat(emissive_val);
+            scene.objects = vec![mesh("sphere", &[0.5], Mat4::IDENTITY, emissive)?];
+            let image = gpu_image(&device, &queue, &scene, 96, 96);
+            let at = |x: u32, y: u32| &image.rgba[((y * 96 + x) * 4) as usize..][..4];
+            let center = at(48, 48);
+            let halo = at(64, 48);
+            assert!(
+                center[0] >= 250 && center[1] >= 250 && center[2] >= 250,
+                "center should clamp white for {tone:?} emissive={emissive_val}: {center:?}"
+            );
+            assert!(
+                halo[0] >= 200 && halo[1] >= 200 && halo[2] >= 200,
+                "bloom halo should stay bright for {tone:?} emissive={emissive_val}: {halo:?}"
+            );
+        }
+    }
+    Ok(())
+}

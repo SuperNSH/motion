@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::{
-    Assets, Bloom, Fog, Image, Material, ModelPart, Object, Result, Scene, Texture, ToneMapping, linear_to_srgb,
-    parse_scene, primitive, render, srgb_color, srgb_to_linear,
+    Assets, Bloom, Environment, Fog, Image, Material, ModelPart, Object, Result, Scene, Texture, ToneMapping,
+    linear_to_srgb, parse_scene, primitive, render, srgb_color, srgb_to_linear,
 };
 
 #[path = "support/look_scene.rs"]
@@ -201,5 +201,88 @@ fn a_scene_description_carries_the_look_settings() -> Result<()> {
     let bad = format!(r#"{{{CAMERA},"toneMapping":"filmic","objects":[]}}"#);
     let message = parse_scene(&bad, &mut NoAssets).err().map(|error| error.message().to_owned()).unwrap_or_default();
     assert!(message.contains("toneMapping") && message.contains("filmic"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn studio_environment_gives_chrome_a_high_contrast_softbox_reflection() -> Result<()> {
+    let mut scene = Scene::default();
+    scene.environment = Environment::Studio;
+    scene.camera.position = Vec3::new(0.0, 0.2, 3.2);
+    scene.camera.target = Vec3::ZERO;
+    let mut chrome = Material::default();
+    chrome.color = Vec4::new(0.85, 0.87, 0.90, 1.0);
+    chrome.metalness = 1.0;
+    chrome.roughness = 0.08;
+    scene.objects.push(Object::Mesh {
+        mesh: Arc::new(primitive("sphere", &[1.0])?),
+        matrix: Mat4::IDENTITY,
+        material: chrome,
+    });
+    let image = render(&scene, 128, 128, 2)?;
+    let mut lumas: Vec<u8> = image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[3] >= 250)
+        .map(|px| ((u16::from(px[0]) * 77 + u16::from(px[1]) * 150 + u16::from(px[2]) * 29) >> 8) as u8)
+        .collect();
+    lumas.sort_unstable();
+    let p25 = lumas[lumas.len() / 4];
+    let median = lumas[lumas.len() / 2];
+    let max_luma = *lumas.last().expect("opaque sphere pixels");
+    assert!(
+        p25 < 75 && max_luma > 225 && max_luma.saturating_sub(median) > 115,
+        "studio softboxes need deep negative fill and sharp bright strips: p25={p25} median={median} max={max_luma}"
+    );
+    Ok(())
+}
+
+#[test]
+fn clearcoat_adds_a_crisp_specular_sheen_over_a_matte_material() -> Result<()> {
+    let make = |clearcoat: f32| -> Result<Image> {
+        let mut scene = Scene::default();
+        scene.environment = Environment::Studio;
+        scene.camera.position = Vec3::new(0.0, 0.2, 3.2);
+        scene.camera.target = Vec3::ZERO;
+        scene.lights.push(sun());
+        let mut mat = Material::default();
+        mat.color = Vec4::new(0.05, 0.06, 0.08, 1.0);
+        mat.metalness = 0.0;
+        mat.roughness = 0.85;
+        mat.clearcoat = clearcoat;
+        mat.clearcoat_roughness = 0.06;
+        scene.objects.push(Object::Mesh {
+            mesh: Arc::new(primitive("sphere", &[1.0])?),
+            matrix: Mat4::IDENTITY,
+            material: mat,
+        });
+        render(&scene, 96, 96, 2)
+    };
+    let matte = make(0.0)?;
+    let coated = make(1.0)?;
+    let peak = |img: &Image| {
+        img.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] >= 250)
+            .map(|px| px[0].max(px[1]).max(px[2]))
+            .max()
+            .unwrap_or(0)
+    };
+    let matte_peak = peak(&matte);
+    let coated_peak = peak(&coated);
+    assert!(
+        coated_peak > matte_peak + 45,
+        "clearcoat should add a bright glossy reflection over matte obsidian: matte={matte_peak} coated={coated_peak}"
+    );
+    let json = format!(
+        r#"{{{CAMERA},"environment":"studio","objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","matrix":{IDENTITY},"material":{{"clearcoat":0.8,"clearcoatRoughness":0.12}}}}]}}"#
+    );
+    let parsed = parse_scene(&json, &mut NoAssets)?;
+    let Object::Mesh { material, .. } = &parsed.objects[0] else { panic!("a mesh") };
+    assert!((material.clearcoat - 0.8).abs() < 1e-6 && (material.clearcoat_roughness - 0.12).abs() < 1e-6);
     Ok(())
 }

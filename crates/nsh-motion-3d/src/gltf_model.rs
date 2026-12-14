@@ -403,6 +403,7 @@ mod tests {
         let scene = Scene {
             camera: Camera { position: Vec3::new(0.0, 0.0, 2.5), ..Camera::default() },
             environment: Environment::None,
+            tone_mapping: crate::scene::ToneMapping::Linear,
             lights: vec![Light { kind: LightKind::Ambient, intensity: 1.0, ..Light::default() }],
             antialias: 1,
             objects: parts

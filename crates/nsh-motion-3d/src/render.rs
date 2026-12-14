@@ -301,7 +301,12 @@ fn bright(pixel: [f32; 4], exposure: f32, threshold: f32) -> Vec3 {
         return Vec3::ZERO;
     }
     let straight = Vec3::new(pixel[0], pixel[1], pixel[2]) * exposure / pixel[3];
-    (straight - Vec3::splat(threshold)).max(Vec3::ZERO) * pixel[3]
+    let brightness = straight.max_element();
+    let knee = (threshold * 0.25).max(1e-4);
+    let soft_raw = (brightness - threshold + knee).clamp(0.0, 2.0 * knee);
+    let soft = soft_raw * soft_raw / (4.0 * knee);
+    let contribution = soft.max(brightness - threshold) / brightness.max(1e-4);
+    straight * contribution.max(0.0) * pixel[3]
 }
 
 fn blur_pass(source: &[Vec3], size: (u32, u32), step: f32, horizontal: bool, threads: usize) -> Vec<Vec3> {
@@ -400,12 +405,26 @@ fn compose(tiles: &[Vec<[f32; 4]>], size: (u32, u32)) -> Vec<[f32; 4]> {
     radiance
 }
 
+fn aces(color: Vec3) -> Vec3 {
+    let input = Mat3::from_cols(
+        Vec3::new(0.59719, 0.07600, 0.02840),
+        Vec3::new(0.35458, 0.90834, 0.13383),
+        Vec3::new(0.04823, 0.01566, 0.83777),
+    );
+    let output = Mat3::from_cols(
+        Vec3::new(1.60475, -0.10208, -0.00327),
+        Vec3::new(-0.53108, 1.10813, -0.07276),
+        Vec3::new(-0.07367, -0.00605, 1.07602),
+    );
+    let v = input * color.max(Vec3::ZERO);
+    let a = v * (v + Vec3::splat(0.0245786)) - Vec3::splat(0.000090537);
+    let b = v * (0.983729 * v + Vec3::splat(0.432951)) + Vec3::splat(0.238081);
+    (output * (a / b)).clamp(Vec3::ZERO, Vec3::ONE)
+}
+
 fn tone_map(tone: ToneMapping, color: Vec3) -> Vec3 {
     match tone {
-        ToneMapping::Aces => {
-            let curve = |x: f32| ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
-            color.map(|channel| curve(channel.max(0.0)))
-        }
+        ToneMapping::Aces => aces(color),
         ToneMapping::Linear => color.clamp(Vec3::ZERO, Vec3::ONE),
         ToneMapping::Neutral => neutral(color.max(Vec3::ZERO)),
     }

@@ -140,6 +140,13 @@ pub struct Texture {
     pub wrap_u: TextureWrap,
     pub wrap_v: TextureWrap,
     pub filter: TextureFilter,
+    #[cfg(feature = "gpu")]
+    pub(crate) srgb_rgba8: Option<Vec<u8>>,
+}
+
+fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
 }
 
 impl Texture {
@@ -148,6 +155,7 @@ impl Texture {
         if width == 0 || height == 0 || rgba.len() != count * 4 {
             return Err(Error::new(format!("a texture of {width}x{height} needs {} bytes of RGBA", count * 4)));
         }
+        let lut = srgb_u8_to_linear_lut();
         let mut has_alpha = false;
         let texels = rgba
             .as_chunks::<4>()
@@ -156,9 +164,9 @@ impl Texture {
             .map(|texel| {
                 has_alpha |= texel[3] < 255;
                 Vec4::new(
-                    srgb_to_linear(f32::from(texel[0]) / 255.0),
-                    srgb_to_linear(f32::from(texel[1]) / 255.0),
-                    srgb_to_linear(f32::from(texel[2]) / 255.0),
+                    lut[usize::from(texel[0])],
+                    lut[usize::from(texel[1])],
+                    lut[usize::from(texel[2])],
                     f32::from(texel[3]) / 255.0,
                 )
             })
@@ -171,6 +179,8 @@ impl Texture {
             wrap_u: TextureWrap::Repeat,
             wrap_v: TextureWrap::Repeat,
             filter: TextureFilter::Linear,
+            #[cfg(feature = "gpu")]
+            srgb_rgba8: Some(rgba.to_vec()),
         })
     }
 
@@ -213,6 +223,8 @@ pub struct Material {
     pub color: Vec4,
     pub metalness: f32,
     pub roughness: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
     pub emissive: Vec3,
     pub wireframe: bool,
     pub flat_shading: bool,
@@ -230,6 +242,8 @@ impl Default for Material {
             color: Vec4::ONE,
             metalness: 0.0,
             roughness: 0.5,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.08,
             emissive: Vec3::ZERO,
             wireframe: false,
             flat_shading: false,
@@ -420,5 +434,20 @@ mod tests {
 
         assert!(Texture::from_encoded(b"not an image").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn srgb_rgba8_lut_matches_exact_srgb_to_linear_and_roundtrips() {
+        let mut rgba = Vec::with_capacity(256 * 4);
+        for v in 0..=255u8 {
+            rgba.extend_from_slice(&[v, 255 - v, v, v]);
+        }
+        let tex = Texture::from_srgb_rgba8(256, 1, &rgba).expect("texture");
+        for v in 0..=255u8 {
+            let expected = srgb_to_linear(f32::from(v) / 255.0);
+            assert_eq!(tex.texels[usize::from(v)].x.to_bits(), expected.to_bits());
+            let back = (linear_to_srgb(expected.clamp(0.0, 1.0)) * 255.0).round() as u8;
+            assert_eq!(back, v);
+        }
     }
 }

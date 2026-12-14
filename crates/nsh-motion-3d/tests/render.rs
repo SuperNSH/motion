@@ -3,8 +3,8 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::{
     AlphaMode, Assets, Environment, FontBook, Image, Light, LightKind, Material, ModelPart, Object, Result, Scene,
-    Text3DOptions, TextAlign, Texture, TextureFilter, TextureWrap, load_gltf, parse_scene, primitive, render,
-    text_mesh,
+    Text3DOptions, TextAlign, Texture, TextureFilter, TextureWrap, ToneMapping, load_gltf, parse_scene, primitive,
+    render, text_mesh,
 };
 
 fn pixel(image: &Image, x: u32, y: u32) -> [u8; 4] {
@@ -22,6 +22,7 @@ fn ambient_light(intensity: f32) -> Light {
 fn lit_scene(objects: Vec<Object>) -> Scene {
     let mut scene = Scene::default();
     scene.environment = Environment::None;
+    scene.tone_mapping = ToneMapping::Linear;
     scene.lights = vec![ambient_light(1.0)];
     scene.antialias = 1;
     scene.objects = objects;
