@@ -104,6 +104,24 @@ struct AtlasBatch {
     tiles: HashMap<(usize, usize), AtlasTilePlacement>,
 }
 
+pub struct SkiaImageContext<'a> {
+    lane: &'a mut GpuLane,
+}
+
+impl SkiaImageContext<'_> {
+    pub fn surface(&mut self, width: i32, height: i32) -> Option<Surface> {
+        self.lane.surface((width, height))
+    }
+
+    pub fn upload_pixels(&mut self, pixels: &Arc<Pixels>) -> Option<Image> {
+        self.lane.texture(pixels, false, || pixel_image(pixels))
+    }
+}
+
+pub trait SkiaImageSource: Send + Sync {
+    fn image(&self, pixels: &Arc<Pixels>, ctx: &mut SkiaImageContext<'_>) -> Option<Result<Image, String>>;
+}
+
 pub trait TextureSource: Send + Sync {
     fn texture(&self, pixels: &Arc<Pixels>, shared: &SharedGpuContext) -> Option<Result<wgpu::Texture, String>>;
 }
@@ -134,7 +152,9 @@ pub struct Painter {
     shader_readbacks: usize,
     lane: Option<GpuLane>,
     texture_source: Option<Arc<dyn TextureSource>>,
+    skia_image_source: Option<Arc<dyn SkiaImageSource>>,
     resident: HashMap<usize, wgpu::Texture>,
+    skia_resident: HashMap<usize, Image>,
     from_pictures: Vec<FromPicture>,
     layers: LayerCache,
     layer_caching: bool,
@@ -178,7 +198,9 @@ impl Painter {
             shader_readbacks: 0,
             lane: None,
             texture_source: None,
+            skia_image_source: None,
             resident: HashMap::default(),
+            skia_resident: HashMap::default(),
             from_pictures: Vec::new(),
             layers: LayerCache::default(),
             layer_caching: true,
@@ -200,6 +222,10 @@ impl Painter {
 
     pub fn set_texture_source(&mut self, source: Arc<dyn TextureSource>) {
         self.texture_source = Some(source);
+    }
+
+    pub fn set_skia_image_source(&mut self, source: Arc<dyn SkiaImageSource>) {
+        self.skia_image_source = Some(source);
     }
 
     fn invalidate_prefix_cache(&mut self) {
@@ -506,8 +532,12 @@ impl Painter {
     // why: the list holds every Arc<Pixels> for the frame, so its address names one picture until the frame ends.
     fn load_pixels(&mut self, list: &DisplayList) -> Result<(), RenderError> {
         self.resident.clear();
-        let source = self.lane.as_ref().zip(self.texture_source.as_ref());
+        self.skia_resident.clear();
+        let texture_source = self.texture_source.as_ref();
+        let skia_source = self.skia_image_source.as_ref();
+        let lane = &mut self.lane;
         let resident = &mut self.resident;
+        let skia_resident = &mut self.skia_resident;
         let mut failure = None;
         list.visit(&mut |item| {
             let DisplayItem::Image(image) = item else {
@@ -516,12 +546,27 @@ impl Painter {
             let Some(pixels) = &image.pixels else {
                 return;
             };
-            if failure.is_some() || resident.contains_key(&pixels_key(pixels)) {
+            let key = pixels_key(pixels);
+            if failure.is_some() || resident.contains_key(&key) || skia_resident.contains_key(&key) {
                 return;
             }
-            match source.and_then(|(lane, source)| source.texture(pixels, lane.shared())) {
+            if let (Some(lane), Some(source)) = (lane.as_mut(), skia_source) {
+                let mut ctx = SkiaImageContext { lane };
+                match source.image(pixels, &mut ctx) {
+                    Some(Ok(img)) => {
+                        skia_resident.insert(key, img);
+                        return;
+                    }
+                    Some(Err(message)) => {
+                        failure = Some(RenderError::Shader { message });
+                        return;
+                    }
+                    None => {}
+                }
+            }
+            match lane.as_ref().zip(texture_source).and_then(|(lane, source)| source.texture(pixels, lane.shared())) {
                 Some(Ok(texture)) => {
-                    resident.insert(pixels_key(pixels), texture);
+                    resident.insert(key, texture);
                 }
                 Some(Err(message)) => failure = Some(RenderError::GpuRenderer { message }),
                 None => {
@@ -538,6 +583,7 @@ impl Painter {
     // why: every exit of a composition frame, failed or not, must let go of the textures it borrowed.
     fn end_lane_frame(&mut self) {
         self.resident.clear();
+        self.skia_resident.clear();
         if let Some(lane) = &mut self.lane {
             lane.flush_unflushed();
             lane.end_frame();
@@ -1602,7 +1648,11 @@ impl Painter {
             return;
         }
         let resident = item.pixels.as_ref().and_then(|pixels| {
-            let texture = self.resident.get(&pixels_key(pixels))?;
+            let key = pixels_key(pixels);
+            if let Some(image) = self.skia_resident.get(&key) {
+                return Some(image.clone());
+            }
+            let texture = self.resident.get(&key)?;
             self.lane.as_mut()?.texture_image(texture, pixels.premultiplied)
         });
         let image = match (&item.pixels, resident.clone()) {
@@ -1913,7 +1963,7 @@ fn pixels_key(pixels: &Arc<Pixels>) -> usize {
     Arc::as_ptr(pixels) as usize
 }
 
-fn pixel_image(pixels: &Pixels) -> Option<Image> {
+pub(crate) fn pixel_image(pixels: &Pixels) -> Option<Image> {
     let row_bytes = pixels.width as usize * 4;
     let bytes = pixels.rgba.load().ok()?;
     if pixels.width == 0 || pixels.height == 0 || bytes.len() != row_bytes * pixels.height as usize {

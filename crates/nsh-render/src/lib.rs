@@ -14,6 +14,7 @@ mod hash;
 mod images;
 mod layer_cache;
 mod painter;
+pub mod runtime_shader;
 mod text;
 
 pub use error::{RenderError, code};
@@ -22,7 +23,7 @@ pub use gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame};
 pub use gpu_context::{NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GPU_VIEW_FRAME, GpuViewTextures, GpuViews};
 pub use images::ImageStore;
-pub use painter::{Painter, TextureSource};
+pub use painter::{Painter, SkiaImageContext, SkiaImageSource, TextureSource};
 pub use text::{
     ShapedBox, ShapedLine, ShapedText, SkiaPrepared, SkiaTextEngine, SkiaTextLayout, TextShape, TextShaper,
 };

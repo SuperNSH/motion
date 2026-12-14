@@ -78,6 +78,12 @@ impl FontRegistry {
         self.lock()[from..to].to_vec()
     }
 
+    pub(crate) fn svg_font_mgr(&self, svg_bytes: &[u8]) -> FontMgr {
+        let mut set = FontSet::new(self.system_fonts);
+        set.sync(self, self.version());
+        set.svg_font_mgr_for(svg_bytes)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Vec<RegisteredFont>> {
         self.fonts.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
