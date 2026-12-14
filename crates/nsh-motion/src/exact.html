@@ -15,12 +15,33 @@
     <div class="brand">nsh-motion <span>studio</span></div>
     <select id="composition" class="select" aria-label="Composition" hidden></select>
     <div id="entry" class="entry"></div>
+    <div class="topbar-tools">
+      <div class="group" role="group" aria-label="Tools">
+        <button class="btn tool" type="button" id="tool-select" aria-pressed="true" title="Select, move, resize and rotate (V)"><span class="key">V</span>Select</button>
+        <button class="btn tool" type="button" id="tool-text" aria-pressed="false" title="Add text: click or drag on the canvas (T)"><span class="key">T</span>Text</button>
+        <button class="btn tool" type="button" id="tool-shape" aria-pressed="false" title="Add a shape: click or drag on the canvas (R)"><span class="key">R</span>Shape</button>
+        <button class="btn tool" type="button" id="tool-hand" aria-pressed="false" title="Pan the canvas (H)"><span class="key">H</span>Hand</button>
+        <button class="btn tool" type="button" id="tool-razor" aria-pressed="false" title="Split a Studio layer at the playhead (C)"><span class="key">C</span>Razor</button>
+      </div>
+      <div class="group" role="group" aria-label="Add">
+        <button class="btn" type="button" id="add-text" title="Add a text layer at the playhead">+ Text</button>
+        <button class="btn" type="button" id="add-shape" title="Add a shape layer at the playhead">+ Shape</button>
+        <button class="btn" type="button" id="add-badge" title="Add a badge layer at the playhead">+ Badge</button>
+      </div>
+      <div class="group" role="group" aria-label="History">
+        <button class="btn" type="button" id="undo" title="Undo (⌘Z)">Undo</button>
+        <button class="btn" type="button" id="redo" title="Redo (⇧⌘Z)">Redo</button>
+      </div>
+      <div class="group" role="group" aria-label="View">
+        <button class="btn" type="button" id="grid" aria-pressed="true" title="Snap Studio layers to the grid, the centre, the safe margins and their siblings while dragging">Grid</button>
+        <button class="btn" type="button" id="safe" aria-pressed="false" title="Action and title safe areas (G)">Safe areas</button>
+      </div>
+    </div>
     <div class="spacer"></div>
-    <button id="render-open" class="btn primary" type="button" title="Render this composition to a video in the project">Render</button>
-    <button id="render" class="btn" type="button" title="Copy the nsh-motion render command for this composition and its props">Copy render command</button>
-    <a id="still" class="btn" href="#" download>Download still</a>
-    <button id="fullscreen" class="btn wide" type="button">Full screen</button>
-    <button id="help" class="btn icon" type="button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+    <button class="btn" type="button" id="save-edits" title="Write the Studio layers to the sidecar next to the entry (⌘S)">Save<span class="dot" hidden></span></button>
+    <button class="btn" type="button" id="copy-tsx" title="Copy the Studio layers as TSX">Copy TSX</button>
+    <button class="btn primary" type="button" id="export-mp4" title="Render this composition with the Studio layers to an MP4 (⌘E)">Export MP4</button>
+    <button class="btn icon" type="button" id="help" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
   </header>
   <div class="workspace">
     <section class="preview">
@@ -31,9 +52,16 @@
           <button class="btn" type="button" data-zoom="1" aria-pressed="false">100 %</button>
           <button class="btn" type="button" data-zoom="2" aria-pressed="false">200 %</button>
         </div>
-        <button class="btn" type="button" id="checker" aria-pressed="false" title="Checkerboard behind the frame (C)">Checkerboard</button>
-        <button class="btn" type="button" id="guides" aria-pressed="false" title="Action and title safe areas (G)">Safe areas</button>
-        <button class="btn" type="button" id="pick" aria-pressed="false" title="Click the frame to select the layer under the pointer (I)">Inspect</button>
+        <div class="group" role="group" aria-label="Playback speed">
+          <button class="btn" type="button" data-rate="0.25" aria-pressed="false">0.25x</button>
+          <button class="btn" type="button" data-rate="0.5" aria-pressed="false">0.5x</button>
+          <button class="btn" type="button" data-rate="1" aria-pressed="true">1x</button>
+          <button class="btn" type="button" data-rate="2" aria-pressed="false">2x</button>
+        </div>
+        <span class="sep"></span>
+        <button class="btn" type="button" id="checker" aria-pressed="false" title="Checkerboard behind the frame (B)">Checkerboard</button>
+        <button class="btn" type="button" id="pick" aria-pressed="false" title="Click the frame to select the composition's layer under the pointer (I)">Inspect</button>
+        <button class="btn" type="button" id="fullscreen" title="Full screen (F)">Full screen</button>
         <span id="status" class="status"></span>
       </div>
       <div id="viewport" class="viewport">
@@ -41,7 +69,25 @@
           <img id="frame" alt="" hidden>
           <div class="guide guide-action"></div>
           <div class="guide guide-title"></div>
+          <div class="guide guide-reels"></div>
+          <div id="grid-overlay" class="grid-overlay"></div>
           <div id="highlight" class="highlight" hidden></div>
+          <div id="snap-guides" class="snap-guides" hidden></div>
+          <div id="rubber-band" class="rubber-band" hidden></div>
+          <div id="gizmo" class="gizmo" hidden>
+            <div class="gizmo-box" data-handle="move"></div>
+            <div class="gizmo-handle n" data-handle="n"></div>
+            <div class="gizmo-handle ne" data-handle="ne"></div>
+            <div class="gizmo-handle e" data-handle="e"></div>
+            <div class="gizmo-handle se" data-handle="se"></div>
+            <div class="gizmo-handle s" data-handle="s"></div>
+            <div class="gizmo-handle sw" data-handle="sw"></div>
+            <div class="gizmo-handle w" data-handle="w"></div>
+            <div class="gizmo-handle nw" data-handle="nw"></div>
+            <div class="gizmo-rotate" data-handle="rotate" title="Drag to rotate. Shift snaps to 15°"></div>
+            <div id="gizmo-badge" class="gizmo-badge" hidden><span></span></div>
+          </div>
+          <textarea id="inline-editor" class="inline-editor" rows="1" spellcheck="false" aria-label="Edit text" hidden></textarea>
         </div>
         <div id="empty" class="empty">Building the composition</div>
         <div id="spinner" class="spinner" hidden></div>
@@ -52,29 +98,230 @@
         </div>
       </div>
     </section>
-    <aside class="sidebar">
+    <aside id="inspector" class="sidebar">
       <div class="tabs" role="tablist">
-        <button class="tab" type="button" role="tab" id="tab-props" aria-selected="true" aria-controls="panel-props">Props</button>
+        <button class="tab" type="button" role="tab" id="tab-edit" aria-selected="true" aria-controls="panel-edit">Edit</button>
+        <button class="tab" type="button" role="tab" id="tab-props" aria-selected="false" aria-controls="panel-props">Props &amp; Theme</button>
         <button class="tab" type="button" role="tab" id="tab-layers" aria-selected="false" aria-controls="panel-layers">Layers</button>
-        <button class="tab" type="button" role="tab" id="tab-console" aria-selected="false" aria-controls="panel-console">Console <span id="console-count" class="badge"></span></button>
+        <button class="tab" type="button" role="tab" id="tab-qa" aria-selected="false" aria-controls="panel-qa">QA &amp; Export <span id="qa-count" class="badge count" hidden></span></button>
       </div>
-      <div id="panel-props" class="panel" role="tabpanel">
-        <div class="props-actions">
-          <button class="btn" type="button" id="reset">Reset</button>
-          <button class="btn" type="button" id="copy-json">Copy JSON</button>
-          <button class="btn" type="button" id="save-props" title="Write these props to a JSON file in the project">Save props</button>
+      <div class="panels">
+        <div id="panel-edit" class="panel" role="tabpanel">
+          <div id="edit-empty" class="empty-state">
+            <p>Nothing selected.</p>
+            <p class="note">Click a Studio layer on the canvas or in the timeline, or add one with + Text, + Shape or + Badge. The Text and Shape tools place a layer where you click or drag.</p>
+          </div>
+          <div id="edit-multi" class="card" hidden>
+            <p id="multi-count"></p>
+            <div class="row">
+              <button class="btn" type="button" id="multi-visible" aria-pressed="true">Visible</button>
+              <button class="btn" type="button" id="multi-lock" aria-pressed="false">Lock</button>
+              <button class="btn" type="button" id="multi-duplicate">Duplicate</button>
+              <button class="btn danger" type="button" id="multi-delete">Delete</button>
+            </div>
+          </div>
+          <div id="edit-node" class="card" hidden>
+            <div class="card-head"><span id="node-kind" class="tl-kind"></span><span id="node-label" class="card-title"></span></div>
+            <p id="node-bounds" class="mono"></p>
+            <p id="node-style" class="mono"></p>
+            <p class="note">This layer comes from the composition's TSX and is read-only here.</p>
+            <button class="btn" type="button" id="make-editable" title="Add an editable text layer with this node's bounds">+ Make editable</button>
+          </div>
+          <form id="edit-form" class="edit-form" autocomplete="off" hidden>
+            <div class="edit-head">
+              <span id="f-kind" class="tl-kind"></span>
+              <input id="f-name" type="text" maxlength="80" aria-label="Layer name" spellcheck="false">
+              <button class="btn icon" type="button" id="f-visible" aria-pressed="true" title="Show or hide the layer"></button>
+              <button class="btn icon" type="button" id="f-lock" aria-pressed="false" title="Lock or unlock the layer"></button>
+              <button class="btn icon" type="button" id="f-duplicate" title="Duplicate the layer (⌘D)"></button>
+              <button class="btn icon" type="button" id="f-delete" title="Delete the layer (⌫)"></button>
+            </div>
+            <fieldset class="edit-section" data-section="text">
+              <legend>Text</legend>
+              <textarea id="f-text" rows="3" maxlength="4000" spellcheck="false" aria-label="Text"></textarea>
+              <div class="grid2">
+                <label class="f">Font family
+                  <select id="f-fontFamily">
+                    <option>Inter</option>
+                    <option>Space Grotesk</option>
+                    <option>Newsreader</option>
+                    <option>Oswald</option>
+                    <option>JetBrains Mono</option>
+                  </select>
+                </label>
+                <label class="f">Size<input id="f-fontSize" type="number" min="1" step="1"></label>
+                <label class="f">Weight<input id="f-fontWeight" type="number" min="100" max="900" step="100"></label>
+                <label class="f">Letter spacing<input id="f-letterSpacing" type="number" min="-20" max="40" step="0.5"></label>
+                <label class="f">Line height<input id="f-lineHeight" type="number" min="0.5" max="3" step="0.05"></label>
+                <div class="f"><span class="f-label">Align</span>
+                  <div id="f-align" class="segmented" role="group" aria-label="Align">
+                    <label><input type="radio" name="f-align" value="left"><span>Left</span></label>
+                    <label><input type="radio" name="f-align" value="center"><span>Centre</span></label>
+                    <label><input type="radio" name="f-align" value="right"><span>Right</span></label>
+                  </div>
+                </div>
+              </div>
+              <div class="f"><span class="f-label">Color</span>
+                <div class="color-row"><input id="f-color" type="color" aria-label="Text color"><input id="f-color-hex" type="text" spellcheck="false" aria-label="Text color as hex"></div>
+              </div>
+            </fieldset>
+            <fieldset class="edit-section" data-section="shape">
+              <legend>Shape</legend>
+              <div id="f-shape" class="segmented wrap" role="group" aria-label="Shape">
+                <label><input type="radio" name="f-shape" value="rect"><span>Rect</span></label>
+                <label><input type="radio" name="f-shape" value="ellipse"><span>Ellipse</span></label>
+                <label><input type="radio" name="f-shape" value="triangle"><span>Triangle</span></label>
+                <label><input type="radio" name="f-shape" value="star"><span>Star</span></label>
+                <label><input type="radio" name="f-shape" value="line"><span>Line</span></label>
+                <label><input type="radio" name="f-shape" value="arrow"><span>Arrow</span></label>
+              </div>
+            </fieldset>
+            <fieldset class="edit-section" data-section="paint">
+              <legend>Fill and stroke</legend>
+              <div class="f"><span class="f-label">Fill</span>
+                <div class="color-row"><input id="f-fill" type="color" aria-label="Fill color"><input id="f-fill-hex" type="text" spellcheck="false" aria-label="Fill color as hex"><button class="btn" type="button" id="f-fill-none" aria-pressed="false">None</button></div>
+              </div>
+              <div class="f"><span class="f-label">Stroke</span>
+                <div class="color-row"><input id="f-stroke" type="color" aria-label="Stroke color"><input id="f-stroke-hex" type="text" spellcheck="false" aria-label="Stroke color as hex"><button class="btn" type="button" id="f-stroke-none" aria-pressed="true">None</button></div>
+              </div>
+              <div class="grid2">
+                <label class="f">Stroke width<input id="f-strokeWidth" type="number" min="0" max="40" step="0.5"></label>
+                <label class="f">Radius<input id="f-radius" type="number" min="0" max="400" step="1"></label>
+              </div>
+            </fieldset>
+            <fieldset class="edit-section" data-section="badge">
+              <legend>Badge</legend>
+              <label class="f">Padding<input id="f-padding" type="number" min="0" max="200" step="1"></label>
+            </fieldset>
+            <fieldset class="edit-section">
+              <legend>Shadow</legend>
+              <label class="check"><input id="f-shadow" type="checkbox"> Shadow</label>
+              <div id="f-shadow-fields" class="grid2">
+                <div class="f"><span class="f-label">Color</span>
+                  <div class="color-row"><input id="f-shadowColor" type="color" aria-label="Shadow color"><input id="f-shadowColor-hex" type="text" spellcheck="false" aria-label="Shadow color as hex"></div>
+                </div>
+                <label class="f">X<input id="f-shadowX" type="number" step="1"></label>
+                <label class="f">Y<input id="f-shadowY" type="number" step="1"></label>
+                <label class="f">Blur<input id="f-shadowBlur" type="number" min="0" max="100" step="1"></label>
+              </div>
+            </fieldset>
+            <fieldset class="edit-section">
+              <legend>Transform</legend>
+              <div class="grid2">
+                <label class="f">X<span class="kf-row"><input id="f-x" type="number" step="1"><button class="kf" type="button" id="kf-x" aria-pressed="false" title="Add or remove an X keyframe at the playhead"></button></span></label>
+                <label class="f">Y<span class="kf-row"><input id="f-y" type="number" step="1"><button class="kf" type="button" id="kf-y" aria-pressed="false" title="Add or remove a Y keyframe at the playhead"></button></span></label>
+                <label class="f">W<input id="f-width" type="number" min="1" step="1"></label>
+                <label class="f">H<input id="f-height" type="number" min="1" step="1"></label>
+                <label class="f">Rotation<span class="kf-row"><input id="f-rotation" type="number" step="1"><button class="kf" type="button" id="kf-rotation" aria-pressed="false" title="Add or remove a rotation keyframe at the playhead"></button></span></label>
+                <label class="f">Opacity<span class="kf-row"><input id="f-opacity" type="number" min="0" max="1" step="0.05"><button class="kf" type="button" id="kf-opacity" aria-pressed="false" title="Add or remove an opacity keyframe at the playhead"></button></span></label>
+                <label class="f">Scale<span class="kf-row"><input id="f-scale" type="number" min="0.05" step="0.05"><button class="kf" type="button" id="kf-scale" aria-pressed="false" title="Add or remove a scale keyframe at the playhead"></button></span></label>
+              </div>
+            </fieldset>
+            <fieldset class="edit-section">
+              <legend>Timing</legend>
+              <div class="grid2">
+                <label class="f">Start<input id="f-from" type="number" min="0" step="1"></label>
+                <label class="f">Duration<input id="f-duration" type="number" min="1" step="1"></label>
+              </div>
+            </fieldset>
+            <fieldset class="edit-section">
+              <legend>Transition</legend>
+              <div class="grid2">
+                <label class="f">In
+                  <select id="f-transitionIn">
+                    <option value="">None</option>
+                    <option value="fade">Fade</option>
+                    <option value="slideUp">Slide Up</option>
+                    <option value="slideLeft">Slide Left</option>
+                    <option value="scalePop">Scale Pop</option>
+                    <option value="blur">Blur</option>
+                    <option value="wipe">Wipe</option>
+                    <option value="circleIris">Circle Iris</option>
+                  </select>
+                </label>
+                <label class="f">Out
+                  <select id="f-transitionOut">
+                    <option value="">None</option>
+                    <option value="fade">Fade</option>
+                    <option value="slideUp">Slide Up</option>
+                    <option value="slideLeft">Slide Left</option>
+                    <option value="scalePop">Scale Pop</option>
+                    <option value="blur">Blur</option>
+                    <option value="wipe">Wipe</option>
+                    <option value="circleIris">Circle Iris</option>
+                  </select>
+                </label>
+                <label class="f">In duration<input id="f-transitionInDuration" type="number" min="1" max="240" step="1"></label>
+                <label class="f">Out duration<input id="f-transitionOutDuration" type="number" min="1" max="240" step="1"></label>
+                <label class="f">In easing
+                  <select id="f-transitionInEasing">
+                    <option value="linear">Linear</option>
+                    <option value="easeOut">Ease out</option>
+                    <option value="easeInOut">Ease in out</option>
+                    <option value="spring">Spring</option>
+                  </select>
+                </label>
+                <label class="f">Out easing
+                  <select id="f-transitionOutEasing">
+                    <option value="linear">Linear</option>
+                    <option value="easeOut">Ease out</option>
+                    <option value="easeInOut">Ease in out</option>
+                    <option value="spring">Spring</option>
+                  </select>
+                </label>
+              </div>
+            </fieldset>
+          </form>
         </div>
-        <p id="props-status" class="status"></p>
-        <form id="props-form" class="props-form" autocomplete="off"></form>
-        <p id="props-empty" class="note" hidden>This composition declares no props schema, so its props are not editable here.</p>
+        <div id="panel-props" class="panel" role="tabpanel" hidden>
+          <div class="props-actions">
+            <button class="btn" type="button" id="reset">Reset</button>
+            <button class="btn" type="button" id="copy-json">Copy JSON</button>
+            <button class="btn" type="button" id="save-props" title="Write these props to a JSON file in the project">Save props</button>
+          </div>
+          <p id="props-status" class="status"></p>
+          <div id="style-presets" class="style-presets" hidden></div>
+          <form id="props-form" class="props-form" autocomplete="off"></form>
+          <p id="props-empty" class="note" hidden>This composition declares no props schema, so its props are not editable here.</p>
+        </div>
+        <div id="panel-layers" class="panel" role="tabpanel" hidden>
+          <div class="section-head"><span>Studio layers</span><span id="studio-count" class="badge"></span></div>
+          <div id="studio-layers" class="studio-layers" role="listbox" aria-label="Studio layers, front first"></div>
+          <p id="studio-empty" class="note">No Studio layers yet. Add one with + Text, + Shape or + Badge.</p>
+          <div class="section-head"><span>Composition</span></div>
+          <p id="layers-status" class="status">Pause on a frame to see its layers.</p>
+          <div id="layers" class="layers" role="listbox" aria-label="Layers of the frame"></div>
+          <pre id="layer-detail" class="layer-detail" hidden></pre>
+        </div>
+        <div id="panel-qa" class="panel" role="tabpanel" hidden>
+          <section class="card">
+            <div class="card-head"><h3>Check</h3><span id="qa-state" class="status"></span></div>
+            <div class="row">
+              <button class="btn" type="button" id="qa-run" title="Check every frame for contrast, safe-area and caption problems">Run check</button>
+              <label class="check"><input id="qa-safe" type="checkbox" checked> Safe area</label>
+            </div>
+            <p id="qa-summary" class="note">Findings are listed by frame. Click one to seek to its frame.</p>
+            <div id="qa-findings" class="qa-findings"></div>
+          </section>
+          <section class="card">
+            <div class="card-head"><h3>Export</h3></div>
+            <div class="row">
+              <button class="btn primary" type="button" id="render-open" title="Render this composition with the Studio layers (⌘E)">Render…</button>
+              <a id="qa-download" class="btn" href="#" download hidden>Download</a>
+            </div>
+            <p id="qa-render-status" class="status wrap"></p>
+            <div class="row">
+              <button class="btn" type="button" id="render" title="Copy the nsh-motion render command for this composition and its props">Copy render command</button>
+              <a id="still" class="btn" href="#" download>Download still</a>
+            </div>
+          </section>
+        </div>
       </div>
-      <div id="panel-layers" class="panel" role="tabpanel" hidden>
-        <p id="layers-status" class="status">Pause on a frame to see its layers.</p>
-        <div id="layers" class="layers" role="listbox" aria-label="Layers of the frame"></div>
-        <pre id="layer-detail" class="layer-detail" hidden></pre>
-      </div>
-      <div id="panel-console" class="panel" role="tabpanel" hidden>
-        <pre id="console" class="console"></pre>
+      <div class="console-strip" id="console-strip">
+        <button class="tab" type="button" role="tab" id="tab-console" aria-selected="false" aria-controls="panel-console">Console <span id="console-count" class="badge"></span></button>
+        <div id="panel-console" class="panel" role="tabpanel" hidden>
+          <pre id="console" class="console"></pre>
+        </div>
       </div>
     </aside>
   </div>
@@ -82,41 +329,61 @@
     <div class="transport">
       <button class="btn" type="button" id="start" title="Jump to the start (Home)">Start</button>
       <button class="btn" type="button" id="prev" title="Previous frame (, or Left)">Prev</button>
-      <button class="btn wide" type="button" id="play" title="Play or pause (Space)">Play</button>
+      <button class="btn wide" type="button" id="play" title="Play or pause (Space). J and L shuttle, K pauses.">Play</button>
       <button class="btn" type="button" id="next" title="Next frame (. or Right)">Next</button>
       <button class="btn" type="button" id="end" title="Jump to the end (End)">End</button>
       <span class="sep"></span>
-      <button class="btn" type="button" id="loop" aria-pressed="false" title="Loop the range (L)">Loop</button>
+      <button class="btn" type="button" id="loop" aria-pressed="false" title="Loop the range (O)">Loop</button>
       <button class="btn" type="button" id="mark-in" title="Set the in point at the playhead ([)">In</button>
       <button class="btn" type="button" id="mark-out" title="Set the out point at the playhead (])">Out</button>
       <button class="btn" type="button" id="clear-marks" title="Clear the in and out points (\)">Clear</button>
       <span class="sep"></span>
-      <button class="btn" type="button" data-rate="0.25" aria-pressed="false">0.25x</button>
-      <button class="btn" type="button" data-rate="0.5" aria-pressed="false">0.5x</button>
-      <button class="btn" type="button" data-rate="1" aria-pressed="true">1x</button>
-      <button class="btn" type="button" data-rate="2" aria-pressed="false">2x</button>
-      <span class="sep"></span>
       <button class="btn" type="button" id="mute" aria-pressed="false" title="Mute the sound (M)">Sound</button>
       <input id="volume" class="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume">
       <span id="sound-status" class="status"></span>
-      <div class="readout"><span id="timecode"></span> <span id="frame-count" class="muted"></span></div>
+      <div class="readout"><span id="rate-readout" class="muted"></span> <span id="timecode"></span> <span id="frame-count" class="muted"></span></div>
     </div>
     <div class="timeline">
       <div class="tl-tools">
         <button class="btn icon" type="button" id="tl-out" aria-label="Zoom the timeline out (-)">-</button>
+        <input id="tl-zoom" class="tl-zoom" type="range" min="0" max="1" step="0.001" value="0" aria-label="Timeline zoom">
         <button class="btn icon" type="button" id="tl-in" aria-label="Zoom the timeline in (+)">+</button>
         <button class="btn" type="button" id="tl-fit">Fit</button>
         <button class="btn" type="button" id="tl-film" aria-pressed="false" title="Show thumbnails of the frames along the timeline">Filmstrip</button>
         <span class="sep"></span>
         <span id="tl-info" class="tl-info"></span>
         <span class="spacer"></span>
-        <span class="status">Drag or click the ruler to seek. Ctrl and wheel zoom.</span>
+        <span class="status">Drag or click the ruler to seek. Ctrl and wheel zooms, Alt and wheel scrolls.</span>
       </div>
       <div id="tl-scroll" class="tl-scroll">
         <div id="tl" class="tl"></div>
       </div>
     </div>
   </footer>
+  <div id="transition-popover" class="popover" hidden>
+    <div class="popover-head"><span id="tp-title">Transition</span><button class="btn icon" type="button" id="tp-close" aria-label="Close">×</button></div>
+    <label class="f">Kind
+      <select id="tp-kind">
+        <option value="fade">Fade</option>
+        <option value="slideUp">Slide Up</option>
+        <option value="slideLeft">Slide Left</option>
+        <option value="scalePop">Scale Pop</option>
+        <option value="blur">Blur</option>
+        <option value="wipe">Wipe</option>
+        <option value="circleIris">Circle Iris</option>
+      </select>
+    </label>
+    <label class="f">Duration<input id="tp-duration" type="number" min="1" max="240" step="1"></label>
+    <label class="f">Easing
+      <select id="tp-easing">
+        <option value="linear">Linear</option>
+        <option value="easeOut">Ease out</option>
+        <option value="easeInOut">Ease in out</option>
+        <option value="spring">Spring</option>
+      </select>
+    </label>
+    <div class="row"><button class="btn" type="button" id="tp-remove">Remove</button></div>
+  </div>
   <div id="render-dialog" class="dialog" hidden>
     <div class="dialog-card" role="dialog" aria-modal="true" aria-labelledby="render-title">
       <h2 id="render-title">Render</h2>
@@ -145,6 +412,7 @@
           <label><input id="render-range-marks" type="radio" name="render-range" value="marks"> <span id="render-range-label">In to out</span></label>
         </div>
       </form>
+      <p class="note">The render applies the Studio layers as they are now.</p>
       <progress id="render-progress" class="render-progress" max="1" value="0" hidden></progress>
       <p id="render-status" class="status render-note"></p>
       <div class="dialog-actions">
@@ -156,23 +424,40 @@
     </div>
   </div>
   <div id="help-dialog" class="dialog" hidden>
-    <div class="dialog-card" role="dialog" aria-modal="true" aria-labelledby="help-title">
+    <div class="dialog-card wide" role="dialog" aria-modal="true" aria-labelledby="help-title">
       <h2 id="help-title">Keyboard shortcuts</h2>
-      <dl class="keys">
-        <dt><kbd>Space</kbd></dt><dd>Play or pause</dd>
-        <dt><kbd>,</kbd> <kbd>.</kbd></dt><dd>Previous and next frame (Left and Right too)</dd>
-        <dt><kbd>&lt;</kbd> <kbd>&gt;</kbd></dt><dd>Jump one second back and forward (Shift with the arrows)</dd>
-        <dt><kbd>Home</kbd> <kbd>End</kbd></dt><dd>First and last frame</dd>
-        <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Set the in and out points at the playhead</dd>
-        <dt><kbd>\</kbd></dt><dd>Clear the in and out points</dd>
-        <dt><kbd>L</kbd></dt><dd>Loop the range</dd>
-        <dt><kbd>M</kbd></dt><dd>Mute the sound</dd>
-        <dt><kbd>F</kbd></dt><dd>Full screen</dd>
-        <dt><kbd>C</kbd> <kbd>G</kbd></dt><dd>Checkerboard and safe areas</dd>
-        <dt><kbd>I</kbd></dt><dd>Inspect: click the frame to select a layer</dd>
-        <dt><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd></dt><dd>Zoom the timeline in, out, or to fit</dd>
-        <dt><kbd>?</kbd></dt><dd>Show or hide this list</dd>
-      </dl>
+      <div class="keys-grid">
+        <dl class="keys">
+          <dt><kbd>V</kbd> <kbd>T</kbd> <kbd>R</kbd> <kbd>H</kbd> <kbd>C</kbd></dt><dd>Select, Text, Shape, Hand and Razor tools</dd>
+          <dt><kbd>Space</kbd></dt><dd>Play or pause</dd>
+          <dt><kbd>J</kbd> <kbd>K</kbd> <kbd>L</kbd></dt><dd>Shuttle: reverse, pause, forward. Press again to double the speed.</dd>
+          <dt><kbd>S</kbd></dt><dd>Split the selected Studio layer at the playhead, or stop the shuttle</dd>
+          <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Step one frame (10 with Shift)</dd>
+          <dt><kbd>,</kbd> <kbd>.</kbd></dt><dd>Previous and next frame</dd>
+          <dt><kbd>&lt;</kbd> <kbd>&gt;</kbd></dt><dd>Jump one second back and forward</dd>
+          <dt><kbd>Home</kbd> <kbd>End</kbd></dt><dd>First and last frame</dd>
+          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Set the in and out points at the playhead</dd>
+          <dt><kbd>\</kbd></dt><dd>Clear the in and out points</dd>
+          <dt><kbd>O</kbd></dt><dd>Loop the range</dd>
+          <dt><kbd>M</kbd></dt><dd>Mute the sound</dd>
+          <dt><kbd>B</kbd> <kbd>G</kbd></dt><dd>Checkerboard and safe areas</dd>
+          <dt><kbd>I</kbd></dt><dd>Inspect: click the frame to select a composition layer</dd>
+          <dt><kbd>F</kbd></dt><dd>Full screen</dd>
+          <dt><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd></dt><dd>Zoom the timeline in, out, or to fit</dd>
+          <dt><kbd>?</kbd></dt><dd>Show or hide this list</dd>
+        </dl>
+        <dl class="keys">
+          <dt><kbd>⌘Z</kbd> <kbd>⇧⌘Z</kbd></dt><dd>Undo and redo</dd>
+          <dt><kbd>⌘S</kbd></dt><dd>Save the Studio layers to the sidecar</dd>
+          <dt><kbd>⌘E</kbd></dt><dd>Export MP4</dd>
+          <dt><kbd>⌘D</kbd></dt><dd>Duplicate the selected Studio layer</dd>
+          <dt><kbd>⌫</kbd></dt><dd>Delete the selected Studio layer</dd>
+          <dt><kbd>Enter</kbd> <kbd>Esc</kbd></dt><dd>Commit or cancel the text edited on the canvas</dd>
+          <dt><kbd>Shift</kbd></dt><dd>While resizing: keep the aspect ratio. While rotating: 15° steps</dd>
+          <dt><kbd>Ctrl</kbd> + wheel</dt><dd>Zoom the timeline around the pointer</dd>
+          <dt><kbd>Alt</kbd> + wheel</dt><dd>Scroll the timeline sideways</dd>
+        </dl>
+      </div>
       <div class="dialog-actions"><button class="btn wide" type="button" id="help-close">Close</button></div>
     </div>
   </div>
