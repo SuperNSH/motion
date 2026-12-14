@@ -28,7 +28,7 @@ use crate::{
     watch::snapshot,
 };
 
-const PAGE: &str = include_str!("exact.html");
+include!(concat!(env!("OUT_DIR"), "/studio_page.rs"));
 
 const MAX_CONNECTIONS: usize = 32;
 
