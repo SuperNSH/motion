@@ -1,7 +1,7 @@
-import { Canvas, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
+import { Canvas, computed, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
 
 import { parseColor } from "./color-parse";
-import { FrameContext } from "./host";
+import { FrameContext, isAudioPass } from "./host";
 import { useKit } from "./kit";
 import { Easing } from "./math";
 import { parsePath, pathLength, subpath, type PathData } from "./path";
@@ -378,6 +378,7 @@ export function texLayout(source: string, options: TexLayoutOptions = {}): () =>
 }
 
 export function Tex(props: TexProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const component = "Tex";
   const source = sourceOf(component, props.children);
   const formula = formulaOf(component, props);
@@ -396,6 +397,7 @@ export function Tex(props: TexProps): JSX.Element {
 }
 
 export function TexWrite(props: TexWriteProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const component = "TexWrite";
   const source = sourceOf(component, props.children);
   const formula = formulaOf(component, props);
@@ -411,11 +413,13 @@ export function TexWrite(props: TexWriteProps): JSX.Element {
         if (value === null) return null;
         const stack = stackOf([value], formula);
         const inks = placeOn(value, stack, formula.placement).map((glyph) => glyphInk(glyph, 1));
+        const end = start + Math.max(0, inks.length - 1) * stagger + duration;
+        const clampedFrame = computed(() => Math.min(end, Math.max(start, frame())));
         return (
           <Canvas
             style={canvasStyle(formula, stack)}
             draw={(cx) => {
-              const now = frame();
+              const now = clampedFrame();
               inks.forEach((ink, index) => {
                 const progress = writeProgress(now, start + index * stagger, duration);
                 paintInk(cx, { ...ink, progress, writing: true }, formula.size);
@@ -429,6 +433,7 @@ export function TexWrite(props: TexWriteProps): JSX.Element {
 }
 
 export function TexMorph(props: TexMorphProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const component = "TexMorph";
   const steps = morphSteps(component, props.steps);
   const formula = formulaOf(component, props);
@@ -443,10 +448,11 @@ export function TexMorph(props: TexMorphProps): JSX.Element {
         if (values.length !== layouts.length) return null;
         const stack = stackOf(values, formula);
         const placed = values.map((value) => placeOn(value, stack, formula.placement));
+        const clampedFrame = computed(() => Math.min(at[at.length - 1] + duration, Math.max(at[0] - 1, frame())));
         return (
           <Canvas
             style={canvasStyle(formula, stack)}
-            draw={(cx) => paintInks(cx, morphInks(placed, at, duration, frame()), formula.size)}
+            draw={(cx) => paintInks(cx, morphInks(placed, at, duration, clampedFrame()), formula.size)}
           />
         );
       }}

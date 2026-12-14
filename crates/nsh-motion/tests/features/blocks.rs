@@ -293,3 +293,121 @@ fn invalid_props_fail_naming_the_block_and_the_value() {
     let icon = still("bad-icon", 0).expect_err("an icon with path and svg is refused");
     assert!(icon.to_string().contains("Icon: give exactly one of path"), "{icon}");
 }
+
+#[test]
+fn compact_stat_card_fits_numeral_without_clipping() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("stat.png");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/blocks/compact-stat.tsx");
+    let mut job = StillJob::new(entry, &out);
+    job.frame = 9;
+    render_still(&job).expect("renders compact stat");
+    let image = decode(&out);
+    let card_top = (0..image.height)
+        .find(|&y| (800..1120).any(|x| image.at(x, y)[0] > 40 || image.at(x, y)[1] > 40 || image.at(x, y)[2] > 60))
+        .expect("card renders");
+    let card_bottom = (0..image.height)
+        .rev()
+        .find(|&y| (800..1120).any(|x| image.at(x, y)[0] > 40 || image.at(x, y)[1] > 40 || image.at(x, y)[2] > 60))
+        .expect("card renders");
+    let card_height = card_bottom - card_top + 1;
+    assert!(card_height <= 192, "compact StatCard must respect height 186, got {card_height}");
+    let white_rows: Vec<u32> =
+        (card_top..=card_bottom).filter(|&y| (840..1080).any(|x| is_white(image.at(x, y)))).collect();
+    assert!(!white_rows.is_empty(), "numeral renders");
+    let numeral_height = white_rows.last().unwrap() - white_rows.first().unwrap() + 1;
+    assert!(numeral_height < 90, "numeral should fit on one line, not wrap ({numeral_height}px tall)");
+}
+
+fn still_fixture(file: &str, composition: &str, frame: u32) -> Result<Image, Error> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("still.png");
+    let mut job = StillJob::new(fixture(file), &out);
+    job.composition = Some(composition.to_owned());
+    job.frame = frame;
+    render_still(&job)?;
+    Ok(decode(&out))
+}
+
+#[test]
+fn browser_and_phone_frames_adapt_to_dark_theme_and_explicit_mode() {
+    let dark = still_fixture("browser-theme.tsx", "browser-dark", 35).expect("dark browser renders");
+    let titlebar = dark.at(950, 108);
+    assert!(
+        titlebar[0] < 35 && titlebar[1] < 45 && titlebar[2] < 65,
+        "explicit theme=dark paints dark titlebar chrome, got {titlebar:?}"
+    );
+    let url_pill = dark.at(300, 110);
+    assert!(
+        url_pill[0] < 50 && url_pill[1] < 60 && url_pill[2] < 80 && url_pill != titlebar,
+        "explicit theme=dark paints subtle dark URL pill distinct from titlebar: pill={url_pill:?} bar={titlebar:?}"
+    );
+
+    let auto_dark = still_fixture("browser-theme.tsx", "browser-auto-dark", 35).expect("auto dark browser renders");
+    let auto_dark_bar = auto_dark.at(950, 108);
+    assert!(
+        auto_dark_bar[0] < 35 && auto_dark_bar[1] < 45 && auto_dark_bar[2] < 65,
+        "BrowserFrame under kinetic-broadcast inherits dark chrome, got {auto_dark_bar:?}"
+    );
+
+    let auto_light = still_fixture("browser-theme.tsx", "browser-auto-light", 35).expect("auto light browser renders");
+    let auto_light_bar = auto_light.at(950, 108);
+    assert!(
+        auto_light_bar[0] > 210 && auto_light_bar[1] > 215 && auto_light_bar[2] > 220,
+        "BrowserFrame under editorial-folio inherits light chrome, got {auto_light_bar:?}"
+    );
+
+    let explicit_light =
+        still_fixture("browser-theme.tsx", "browser-explicit-light", 35).expect("explicit light browser renders");
+    let explicit_light_bar = explicit_light.at(950, 108);
+    assert!(
+        explicit_light_bar[0] > 210 && explicit_light_bar[1] > 215 && explicit_light_bar[2] > 220,
+        "explicit theme=light overrides dark ThemeProvider, got {explicit_light_bar:?}"
+    );
+
+    let phone_dark = still_fixture("browser-theme.tsx", "phone-dark", 35).expect("dark phone renders");
+    let phone_light = still_fixture("browser-theme.tsx", "phone-light", 35).expect("light phone renders");
+    let dark_bezel = phone_dark.at(540, 70);
+    let light_bezel = phone_light.at(540, 70);
+    assert!(
+        dark_bezel[0] < 40 && dark_bezel[1] < 45 && dark_bezel[2] < 55,
+        "PhoneFrame theme=dark paints dark bezel, got {dark_bezel:?}"
+    );
+    assert!(
+        light_bezel[0] > 190 && light_bezel[1] > 195 && light_bezel[2] > 205,
+        "PhoneFrame theme=light paints light bezel, got {light_bezel:?}"
+    );
+
+    let bad = still_fixture("browser-theme.tsx", "browser-bad-theme", 0).expect_err("invalid theme string is refused");
+    assert!(bad.to_string().contains("BrowserFrame") && bad.to_string().contains("theme"), "{bad}");
+}
+
+#[test]
+fn stat_card_is_hairline_on_editorial_and_hard_shadow_on_neobrutal() {
+    let editorial = still_fixture("stat-surface.tsx", "editorial", 35).expect("editorial stat card renders");
+    let parchment = [243u8, 237, 226];
+    for y in [420u32, 430, 445] {
+        let pixel = editorial.at(500, y);
+        assert!(
+            pixel.iter().zip(parchment).all(|(a, b)| a.abs_diff(b) <= 4),
+            "editorial StatCard must have no muddy drop shadow halo at y={y}, got {pixel:?}"
+        );
+    }
+
+    let neobrutal = still_fixture("stat-surface.tsx", "neobrutal", 35).expect("neobrutal stat card renders");
+    let below_shadow = neobrutal.at(500, 414);
+    let right_shadow = neobrutal.at(704, 300);
+    assert!(
+        below_shadow[0] < 30 && below_shadow[1] < 30 && below_shadow[2] < 30,
+        "neobrutal StatCard keeps hard bottom offset shadow, got {below_shadow:?}"
+    );
+    assert!(
+        right_shadow[0] < 30 && right_shadow[1] < 30 && right_shadow[2] < 30,
+        "neobrutal StatCard keeps hard right offset shadow, got {right_shadow:?}"
+    );
+    let outside = neobrutal.at(500, 432);
+    assert!(
+        outside[0] > 240 && outside[1] > 210 && outside[2] < 90,
+        "outside neobrutal hard shadow stays clean ground, got {outside:?}"
+    );
+}

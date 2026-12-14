@@ -354,7 +354,7 @@ fn a_font_that_is_nowhere_fails_the_render_naming_the_family_and_where_it_looked
 #[test]
 fn every_export_of_the_font_module_is_in_the_reference_page() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let page = std::fs::read_to_string(root.join("skills/nsh-motion/reference/fonts.md")).expect("the page");
+    let page = std::fs::read_to_string(root.join("skills/nsh-motion/reference/review.md")).expect("the page");
     let source = std::fs::read_to_string(root.join("tsx/fonts.ts")).expect("the module");
     for line in source.lines() {
         let Some(rest) = line.strip_prefix("export ") else { continue };

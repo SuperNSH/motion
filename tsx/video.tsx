@@ -2,7 +2,7 @@ import { effect, Image, untracked, Video as NshVideo } from "nsh";
 import type { VideoRef, ViewStyle } from "nsh";
 
 import { clipWindows, postClip, soundOf, type AudioClip, type ClipWindow, type SoundProps } from "./gain";
-import { ConfigContext, DEFAULT_CONFIG, FrameContext, isLive, postStudio, send, type FrameInfo } from "./host";
+import { ConfigContext, DEFAULT_CONFIG, FrameContext, isAudioPass, isLive, postStudio, send, type FrameInfo } from "./host";
 import { useKit } from "./kit";
 
 export type MediaInfo = {
@@ -184,7 +184,9 @@ export function Video(props: VideoProps) {
   if (!silent && !Number.isFinite(frames) && loop) {
     throw new Error("<Video>: sound with loop needs a sequence with a duration");
   }
-  const media = loop || reverse ? useMediaInfo(src) : undefined;
+  const audioPass = isAudioPass();
+  if (audioPass && silent) return null;
+  const media = loop || (!audioPass && reverse) ? useMediaInfo(src) : undefined;
   const clipEnd = (): number | undefined => {
     const duration = media?.()?.duration;
     const end = trimEnd ?? duration;
@@ -224,6 +226,7 @@ export function Video(props: VideoProps) {
       for (const window of windows) postClip(clip, window, fps, config.durationInFrames);
     }
   }
+  if (audioPass) return null;
   const localFrames = Number.isFinite(frames) ? Math.ceil(info.trimBefore + frames * info.rate) : 0;
   const elapsed = elapsedSeconds(rate, localFrames, fps, freezeAt);
   const seconds = (end: number | undefined): number =>

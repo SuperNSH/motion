@@ -1,6 +1,6 @@
-import { Text, View, type JSX } from "nsh";
+import { computed, Text, View, type JSX } from "nsh";
 import { parseColor } from "./color-parse";
-import { ConfigContext, FrameContext } from "./host";
+import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { useKit } from "./kit";
 import { styleOf, type StyleProp } from "./style";
 import { ambientStyle, contrastRatio, readableInk, useTheme, type StylePreset } from "./styles";
@@ -206,9 +206,16 @@ function autoPaletteOf(style: StylePreset): CodePalette {
   const base = dark ? codeThemes.dark : codeThemes.github;
   const chrome = dark ? style.palette.groundAlt : style.palette.ink;
   const chromeText = readableInk(chrome, style);
+  const gutter =
+    contrastRatio(style.palette.inkMuted, style.palette.surface) >= 4.5
+      ? style.palette.inkMuted
+      : readableInk(style.palette.surface, style);
+  const comment = contrastRatio(base.comment, style.palette.surface) >= 4.5 ? base.comment : gutter;
   return {
     ...base,
     background: style.palette.surface,
+    gutter,
+    comment,
     chrome,
     chromeText,
     activeLine: withAlpha(style.palette.accent, dark ? 0.16 : 0.11),
@@ -233,7 +240,8 @@ function layoutOf(name: string, style: CodeStyle): Layout {
   const fontSize = positive(name, "fontSize", style.fontSize ?? 26);
   const lineFactor = positive(name, "lineHeight", style.lineHeight ?? 1.5);
   const cell = positive(name, "charWidth", style.charWidth ?? DEFAULT_CELL_EM);
-  const fontFamily = style.fontFamily ?? (style.theme === "auto" ? useTheme().typography.monoFamily : DEFAULT_FONT_FAMILY);
+  const styleMono = style.theme === "auto" ? useTheme().typography.monoFamily : DEFAULT_FONT_FAMILY;
+  const fontFamily = style.fontFamily ?? (isBundledMonospace(styleMono) ? styleMono : DEFAULT_FONT_FAMILY);
   return {
     palette,
     fontSize,
@@ -439,7 +447,7 @@ type PanelProps = {
   layout: Layout;
   width: number;
   height: number;
-  children: JSX.Element[] | (() => JSX.Element[]);
+  children: JSX.Element | JSX.Element[] | (() => JSX.Element[]);
 };
 
 function Panel(props: PanelProps): JSX.Element {
@@ -480,13 +488,74 @@ type ListingProps = {
   size: CodeLine[];
   lineNumbers: boolean;
   highlight: Set<number>;
-  activeLine?: number;
-  activeLineSpan?: number;
-  accentColor?: string;
+  activeLine?: () => number | undefined;
+  activeLineSpan?: () => number | undefined;
+  accentColor?: () => string | undefined;
   focus: boolean;
   diff: boolean;
   cursor?: number;
 };
+
+function ActiveBand(props: {
+  layout: Layout;
+  width: number;
+  activeLine: () => number | undefined;
+  activeLineSpan: () => number | undefined;
+  accentColor: () => string | undefined;
+}): JSX.Element {
+  const { layout, width } = props;
+  const { palette, lineHeight, pad } = layout;
+  const style = ambientStyle();
+  const dark = isDarkSurface(palette.background);
+  const band = computed(() => {
+    const line = props.activeLine();
+    if (line === undefined) return null;
+    if (!Number.isFinite(line) || line < 1) {
+      throw new Error(`Code: activeLine must be a finite number >= 1, not ${line}`);
+    }
+    const span = props.activeLineSpan() ?? 1;
+    if (!Number.isFinite(span) || span <= 0) {
+      throw new Error(`Code: activeLineSpan must be a positive number, not ${span}`);
+    }
+    const accent = props.accentColor() ?? style?.palette.accent ?? palette.keyword;
+    return {
+      top: pad + (line - 1) * lineHeight,
+      height: span * lineHeight,
+      tint: withAlpha(accent, dark ? 0.16 : 0.11),
+      accent,
+    };
+  });
+  const tintStyle = () => {
+    const current = band();
+    if (current === null) return { display: "none" as const };
+    return {
+      position: "absolute" as const,
+      left: 0,
+      top: current.top,
+      width,
+      height: current.height,
+      backgroundColor: current.tint,
+    };
+  };
+  const barStyle = () => {
+    const current = band();
+    if (current === null) return { display: "none" as const };
+    return {
+      position: "absolute" as const,
+      left: 0,
+      top: current.top,
+      width: 6,
+      height: current.height,
+      backgroundColor: current.accent,
+    };
+  };
+  return (
+    <>
+      <View style={tintStyle()} />
+      <View style={barStyle()} />
+    </>
+  );
+}
 
 function lineBackground(props: ListingProps, line: CodeLine, number: number): string | null {
   const { palette } = props.layout;
@@ -507,42 +576,6 @@ function Listing(props: ListingProps): JSX.Element {
   const width = pad * 2 + numberWidth + columns * unit;
   const height = pad * 2 + size.length * lineHeight;
   const nodes: JSX.Element[] = [];
-  if (props.activeLine !== undefined) {
-    if (!Number.isFinite(props.activeLine) || props.activeLine < 1) {
-      throw new Error(`Code: activeLine must be a finite number >= 1, not ${props.activeLine}`);
-    }
-    const span = props.activeLineSpan ?? 1;
-    if (!Number.isFinite(span) || span <= 0) {
-      throw new Error(`Code: activeLineSpan must be a positive number, not ${span}`);
-    }
-    const style = ambientStyle();
-    const accent = props.accentColor ?? style?.palette.accent ?? palette.keyword;
-    const bandTop = pad + (props.activeLine - 1) * lineHeight;
-    const bandHeight = span * lineHeight;
-    const tint = withAlpha(accent, isDarkSurface(palette.background) ? 0.16 : 0.11);
-    nodes.push(
-      <View
-        style={{
-          position: "absolute",
-          left: 0,
-          top: bandTop,
-          width,
-          height: bandHeight,
-          backgroundColor: tint,
-        }}
-      />,
-      <View
-        style={{
-          position: "absolute",
-          left: 0,
-          top: bandTop,
-          width: 6,
-          height: bandHeight,
-          backgroundColor: accent,
-        }}
-      />,
-    );
-  }
   props.lines.forEach((line, index) => {
     const number = index + 1;
     const top = pad + index * lineHeight;
@@ -575,7 +608,22 @@ function Listing(props: ListingProps): JSX.Element {
     const line = props.lines[props.cursor] ?? [];
     nodes.push(Caret(layout, pad + numberWidth + columnsOf(lineText(line)) * unit, pad + props.cursor * lineHeight));
   }
-  return <Panel layout={layout} width={width} height={height}>{nodes}</Panel>;
+  return (
+    <Panel layout={layout} width={width} height={height}>
+      <>
+        {props.activeLine !== undefined ? (
+          <ActiveBand
+            layout={layout}
+            width={width}
+            activeLine={props.activeLine}
+            activeLineSpan={props.activeLineSpan ?? (() => undefined)}
+            accentColor={props.accentColor ?? (() => undefined)}
+          />
+        ) : null}
+        {nodes}
+      </>
+    </Panel>
+  );
 }
 
 export type CodeProps = CodeStyle & {
@@ -592,6 +640,10 @@ export type CodeProps = CodeStyle & {
 };
 
 export function Code(props: CodeProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
+  const activeLine = (): number | undefined => props.activeLine;
+  const activeLineSpan = (): number | undefined => props.activeLineSpan;
+  const accentColor = (): string | undefined => props.accentColor;
   return (
     <View style={styleOf(props.style)}>
       {() => {
@@ -600,9 +652,6 @@ export function Code(props: CodeProps): JSX.Element {
         const highlight = parseCodeHighlight(props.highlight, sourceLines(source).length);
         const lines = codeTokens(source, langOf("Code", props.lang));
         const lineNumbers = props.lineNumbers ?? false;
-        const activeLine = props.activeLine;
-        const activeLineSpan = props.activeLineSpan;
-        const accentColor = props.accentColor;
         const focus = props.focus ?? false;
         const diff = props.diff ?? false;
         return (
@@ -748,6 +797,7 @@ function alignmentOf(from: Word[], to: Word[]): Alignment {
 }
 
 export function CodeMorph(props: CodeMorphProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   return (
     <View style={styleOf(props.style)}>
       {() => {
@@ -794,6 +844,7 @@ export type CodeTypingProps = CodeStyle & {
 };
 
 export function CodeTyping(props: CodeTypingProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const frame = FrameContext();
   const fps = positive("CodeTyping", "fps", ConfigContext().fps);
   return (
@@ -904,6 +955,7 @@ function terminalNodes(
 }
 
 export function Terminal(props: TerminalProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const fps = positive("Terminal", "fps", ConfigContext().fps);
   const frame = FrameContext();
   return (
@@ -957,17 +1009,20 @@ const TITLE_BAR_HEIGHT = 56;
 const STATUS_BAR_HEIGHT = 50;
 
 export function CodeWindow(props: CodeWindowProps): JSX.Element {
+  if (isAudioPass()) return <View>{props.children}</View>;
   const frame = FrameContext();
-  const isAuto = (): boolean => props.theme === "auto";
+  const isAuto = computed((): boolean => props.theme === "auto");
   const palette = (): CodePalette => paletteOf("CodeWindow", props.theme);
   const title = (): string => (props.title === undefined ? "" : textOf("CodeWindow", "title", props.title));
   const badge = (): string | undefined =>
     props.badge === undefined ? undefined : textOf("CodeWindow", "badge", props.badge);
+  const hasBadge = computed((): boolean => badge() !== undefined);
   const status = (): string | undefined =>
     props.status === undefined ? undefined : textOf("CodeWindow", "status", props.status);
   const statusRight = (): string | undefined =>
     props.statusRight === undefined ? undefined : textOf("CodeWindow", "statusRight", props.statusRight);
-  const hasFooter = (): boolean => status() !== undefined || statusRight() !== undefined;
+  const hasFooter = computed((): boolean => status() !== undefined || statusRight() !== undefined);
+  const hasStatusRight = computed((): boolean => statusRight() !== undefined);
   const accent = (): string => props.accentColor ?? (isAuto() ? useTheme().palette.accent : palette().keyword);
   const badgeInk = (): string => {
     const bg = accent();
@@ -984,6 +1039,7 @@ export function CodeWindow(props: CodeWindowProps): JSX.Element {
       boxShadow: `10px 10px 0 ${withAlpha(style.palette.ink, 0.18)}`,
     };
   };
+  const dotPulse = (): number => 0.45 + 0.55 * Math.sin(frame.frame() * 0.26);
   return (
     <View
       style={{
@@ -1000,7 +1056,7 @@ export function CodeWindow(props: CodeWindowProps): JSX.Element {
           flexShrink: 0,
           flexDirection: "row",
           alignItems: "center",
-          justifyContent: badge() !== undefined || isAuto() ? "space-between" : "center",
+          justifyContent: hasBadge() || isAuto() ? "space-between" : "center",
           paddingLeft: 24,
           paddingRight: 24,
           backgroundColor: palette().chrome,
@@ -1009,10 +1065,9 @@ export function CodeWindow(props: CodeWindowProps): JSX.Element {
       >
         {() => {
           const auto = isAuto();
-          const currentBadge = badge();
-          const currentTitle = title();
+          const showBadge = hasBadge();
           const p = palette();
-          if (!auto && currentBadge === undefined) {
+          if (!auto && !showBadge) {
             return (
               <>
                 {TRAFFIC_LIGHTS.map((color, index) => (
@@ -1028,7 +1083,7 @@ export function CodeWindow(props: CodeWindowProps): JSX.Element {
                     }}
                   />
                 ))}
-                <Text style={{ fontSize: TITLE_FONT_SIZE, color: p.chromeText }}>{currentTitle}</Text>
+                <Text style={{ fontSize: TITLE_FONT_SIZE, color: p.chromeText }}>{title()}</Text>
               </>
             );
           }
@@ -1057,10 +1112,10 @@ export function CodeWindow(props: CodeWindowProps): JSX.Element {
                     color: p.chromeText,
                   }}
                 >
-                  {currentTitle}
+                  {title()}
                 </Text>
               </View>
-              {currentBadge !== undefined ? (
+              {showBadge ? (
                 <View
                   style={{
                     backgroundColor: accent(),
@@ -1079,7 +1134,7 @@ export function CodeWindow(props: CodeWindowProps): JSX.Element {
                       color: badgeInk(),
                     }}
                   >
-                    {currentBadge}
+                    {badge() ?? ""}
                   </Text>
                 </View>
               ) : null}
@@ -1094,7 +1149,6 @@ export function CodeWindow(props: CodeWindowProps): JSX.Element {
         const auto = isAuto();
         const style = auto ? useTheme() : null;
         const monoFamily = style?.typography.monoFamily ?? DEFAULT_FONT_FAMILY;
-        const pulse = 0.45 + 0.55 * Math.sin(frame.frame() * 0.26);
         const ink = style?.palette.ink ?? p.foreground;
         const muted = style?.palette.inkMuted ?? p.chromeText;
         return (
@@ -1119,14 +1173,14 @@ export function CodeWindow(props: CodeWindowProps): JSX.Element {
                   height: 10,
                   borderRadius: 5,
                   backgroundColor: accent(),
-                  opacity: pulse,
+                  opacity: dotPulse(),
                 }}
               />
               <Text style={{ fontFamily: monoFamily, fontSize: 19, fontWeight: 700, color: ink }}>
                 {status() ?? ""}
               </Text>
             </View>
-            {statusRight() !== undefined ? (
+            {hasStatusRight() ? (
               <Text style={{ fontFamily: monoFamily, fontSize: 18, fontWeight: 400, color: muted }}>
                 {statusRight()}
               </Text>

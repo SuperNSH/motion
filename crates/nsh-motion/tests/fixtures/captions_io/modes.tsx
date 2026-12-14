@@ -31,6 +31,15 @@ mount(() => [
   <Composition id="page-explicit" {...size} component={() => <Stage mode="page" preset="bold" />} />,
   <Composition id="upcoming" {...size} component={() => <Stage upcomingStyle={{ color: "#ff0000" }} />} />,
   <Composition
+    id="glass"
+    {...size}
+    component={() => (
+      <AbsoluteFill style={{ backgroundColor: "#f3ede2" }}>
+        <Captions words={WORDS} preset="glass" />
+      </AbsoluteFill>
+    )}
+  />,
+  <Composition
     id="metadata"
     {...size}
     component={() => (

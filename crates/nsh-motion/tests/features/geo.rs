@@ -115,6 +115,13 @@ fn a_highlighted_country_lands_where_its_coordinates_put_it() {
 }
 
 #[test]
+fn microstate_codes_like_singapore_highlight_cleanly() {
+    let map = still("map.tsx", Some(json!({ "highlight": { "SG": "#ff0000" } })), 0).expect("SG renders");
+    let (x, y) = map.centre(red);
+    assert!(x > 700.0 && x < 810.0 && y > 240.0 && y < 300.0, "Singapore hub sits at ({x:.0}, {y:.0})");
+}
+
+#[test]
 fn a_country_across_the_antimeridian_is_drawn_on_both_edges() {
     let image = still("antimeridian.tsx", None, 0).expect("renders");
     let columns = image.columns(red);
@@ -329,7 +336,7 @@ fn the_country_data_lists_each_code_once_within_its_size_budget() {
 #[test]
 fn every_export_of_the_geo_modules_is_in_the_reference_page() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let page = std::fs::read_to_string(root.join("skills/nsh-motion/reference/geo.md")).expect("the page");
+    let page = std::fs::read_to_string(root.join("skills/nsh-motion/reference/charts-geo.md")).expect("the page");
     for module in ["tsx/geo.tsx", "tsx/geo-data.ts"] {
         let source = std::fs::read_to_string(root.join(module)).expect("the module");
         for line in source.lines() {

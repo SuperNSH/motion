@@ -6,6 +6,8 @@ import { call, WgpuCanvasContext, WgpuOffscreenCanvas } from "../nsh-webgpu/tsx/
 import { handleOf, INTERNAL } from "../nsh-webgpu/tsx/internal/object";
 import type { CanvasRef, NativeCanvas, RNCanvasContext } from "../nsh-webgpu/tsx/types";
 
+import { isAudioPass } from "./host";
+
 export * from "../nsh-webgpu/tsx/index";
 
 export const WEBGPU_DEVICE_EVENT = "nsh-motion:webgpu-device";
@@ -134,8 +136,9 @@ const assign = (ref: CanvasProps["ref"], canvas: CanvasRef | null) => {
 };
 
 export function Canvas(props: CanvasProps): JSX.Element {
-  const contextId = call(() => WgpuCanvasContext.allocateContextId()) as number;
   const [own, rest] = split(props, ["ref", "children"]);
+  if (isAudioPass()) return <View {...rest}>{own.children}</View>;
+  const contextId = call(() => WgpuCanvasContext.allocateContextId()) as number;
   const size = signal({ width: 0, height: 0 });
   let context: OffscreenCanvasContext | null = null;
   let mounted = false;

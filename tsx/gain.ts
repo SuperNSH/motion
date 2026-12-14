@@ -97,9 +97,20 @@ function streamIndex(component: string, value: number | undefined): number {
   return index;
 }
 
+const DUCK_KEYS = Object.keys(DUCK_DEFAULTS);
+
 function duckOf(component: string, value: boolean | VoiceDuck | undefined): Required<VoiceDuck> | null {
   if (value === undefined || value === false) return null;
+  if (value !== true && (typeof value !== "object" || value === null || Array.isArray(value))) {
+    throw new Error(`${component}: duckUnderVoice must be true, false, or an options object, got ${JSON.stringify(value)}`);
+  }
   const given: VoiceDuck = value === true ? {} : value;
+  const unknown = Object.keys(given).filter((key) => !DUCK_KEYS.includes(key));
+  if (unknown.length > 0) {
+    throw new Error(
+      `${component}: unknown duckUnderVoice option ${unknown.map((k) => JSON.stringify(k)).join(", ")}; valid options are ${DUCK_KEYS.join(", ")}`,
+    );
+  }
   return {
     depthDb: checkRange(component, "duckUnderVoice.depthDb", given.depthDb ?? DUCK_DEFAULTS.depthDb, -60, 0),
     attack: checkRange(component, "duckUnderVoice.attack", given.attack ?? DUCK_DEFAULTS.attack, 0, MAX_DUCK_SECONDS),

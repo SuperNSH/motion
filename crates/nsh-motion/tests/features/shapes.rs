@@ -131,3 +131,11 @@ fn draw_on_an_svg_that_cannot_be_drawn_is_an_error() {
         .expect_err("draw cannot apply to this svg");
     assert!(error.to_string().contains("Svg: draw needs SVG that can be drawn on"), "{error}");
 }
+
+#[test]
+fn svg_follows_reactive_src_accessor() {
+    let first = still("reactive-svg.tsx", None, 0).expect("frame 0 renders");
+    let second = still("reactive-svg.tsx", None, 1).expect("frame 1 renders");
+    assert!(red(first.at(50, 50)), "frame 0 paints the red svg: {:?}", first.at(50, 50));
+    assert!(blue(second.at(50, 50)), "frame 1 paints the blue svg: {:?}", second.at(50, 50));
+}

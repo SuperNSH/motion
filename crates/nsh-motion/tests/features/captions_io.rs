@@ -224,7 +224,7 @@ fn a_cjk_cue_wider_than_a_line_wraps_inside_the_side_margins() {
 #[test]
 fn every_export_of_the_caption_modules_is_in_the_reference_page() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let page = std::fs::read_to_string(root.join("skills/nsh-motion/reference/captions.md")).expect("the page");
+    let page = std::fs::read_to_string(root.join("skills/nsh-motion/reference/audio-captions.md")).expect("the page");
     for module in ["tsx/caption-io.ts", "tsx/captions.tsx"] {
         let source = std::fs::read_to_string(root.join(module)).expect("the module");
         for line in source.lines() {
@@ -237,4 +237,29 @@ fn every_export_of_the_caption_modules_is_in_the_reference_page() {
             );
         }
     }
+}
+
+#[test]
+fn glass_preset_renders_dark_scrim_with_readable_active_word() {
+    let frame = still("captions_io/modes.tsx", "glass", 15);
+    let mut dark_scrim = 0usize;
+    let mut bright_ink = 0usize;
+    let mut neon_yellow = 0usize;
+    for y in frame.height() / 2..frame.height() {
+        for x in 0..frame.width {
+            let p = frame.pixel(x, y);
+            if p[0] < 75 && p[1] < 85 && p[2] < 105 {
+                dark_scrim += 1;
+            }
+            if p[0] > 220 && p[1] > 225 && p[2] > 235 {
+                bright_ink += 1;
+            }
+            if yellow(p) {
+                neon_yellow += 1;
+            }
+        }
+    }
+    assert!(dark_scrim > 2000, "glass preset paints a dark translucent scrim bar: {dark_scrim}");
+    assert!(bright_ink > 80, "glass preset paints crisp readable ink on the scrim: {bright_ink}");
+    assert_eq!(neon_yellow, 0, "glass preset never paints screeching neon yellow: {neon_yellow}");
 }

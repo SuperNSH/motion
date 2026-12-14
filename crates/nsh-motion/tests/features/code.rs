@@ -296,3 +296,16 @@ fn code_window_auto_theme_follows_theme_provider_with_badge_and_status() {
     assert!(shot.count_near((450, 24, 616, 84), riso_pink) > 100, "titlebar badge uses style accent");
     assert!(shot.ink((32, 290, 600, 330), [255, 255, 255]) > 40, "bottom status bar renders");
 }
+
+#[test]
+fn code_auto_theme_gutter_meets_contrast_and_glides_active_line() {
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/code/auto_contrast.tsx");
+    let mut source = nsh_motion::review::Source::new(entry);
+    source.scale = 1.0;
+    let report = nsh_motion::review::check(&source).expect("checks auto contrast");
+    let low_contrast: Vec<_> = report.findings.iter().filter(|f| f.code == "MOTION_W006").collect();
+    assert!(low_contrast.is_empty(), "auto-theme gutter must meet contrast: {low_contrast:?}");
+    let frame0 = still("auto_contrast.tsx", json!({}), 0).expect("frame 0");
+    let frame2 = still("auto_contrast.tsx", json!({}), 2).expect("frame 2");
+    assert_ne!(frame0.pixels, frame2.pixels, "gliding activeLine updates between frames");
+}

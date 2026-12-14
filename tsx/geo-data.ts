@@ -178,3 +178,30 @@ export const GEO_COUNTRY_DATA: readonly string[] = [
   "ZM|Zambia|CA4DmTlFKFIDMBMFIJGPDFDPEPFHFRKF7BPCNPBLHBHFBRPLLFBFEVCDAACHENCPDLMNQAgCqBABGEIDKCKBGIBAFKCMBIJQBMGEJQDGHIJQBBWFDNIDECUEYFIGOGCaE",
   "ZW|Zimbabwe|CAoCwT9NJCHBJEHALKPCFMAIHCVWFMFEFQWBGDGCMMSQGCCIMIQCAHSAIDGDIBKFAZBNBNEFBLDBFN",
 ];
+
+export type GeoMicrostate = {
+  readonly code: string;
+  readonly name: string;
+  readonly lon: number;
+  readonly lat: number;
+};
+
+export const GEO_MICROSTATE_DATA: readonly GeoMicrostate[] = [
+  { code: "AD", name: "Andorra", lon: 1.52, lat: 42.51 },
+  { code: "BB", name: "Barbados", lon: -59.54, lat: 13.19 },
+  { code: "BH", name: "Bahrain", lon: 50.56, lat: 26.07 },
+  { code: "BM", name: "Bermuda", lon: -64.75, lat: 32.31 },
+  { code: "GI", name: "Gibraltar", lon: -5.35, lat: 36.14 },
+  { code: "HK", name: "Hong Kong", lon: 114.17, lat: 22.32 },
+  { code: "KY", name: "Cayman Islands", lon: -81.25, lat: 19.31 },
+  { code: "LI", name: "Liechtenstein", lon: 9.55, lat: 47.17 },
+  { code: "MC", name: "Monaco", lon: 7.42, lat: 43.74 },
+  { code: "MO", name: "Macao", lon: 113.54, lat: 22.19 },
+  { code: "MT", name: "Malta", lon: 14.51, lat: 35.9 },
+  { code: "MU", name: "Mauritius", lon: 57.55, lat: -20.35 },
+  { code: "MV", name: "Maldives", lon: 73.51, lat: 4.18 },
+  { code: "SC", name: "Seychelles", lon: 55.49, lat: -4.68 },
+  { code: "SG", name: "Singapore", lon: 103.82, lat: 1.35 },
+  { code: "SM", name: "San Marino", lon: 12.46, lat: 43.94 },
+  { code: "VA", name: "Vatican City", lon: 12.45, lat: 41.9 },
+];

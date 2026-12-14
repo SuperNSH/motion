@@ -1,7 +1,7 @@
 import { Canvas, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
 
 import { useKit } from "./kit";
-import { ConfigContext, FrameContext } from "./host";
+import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { interpolateColors } from "./color";
 
 const BYTE = 255;
@@ -230,6 +230,7 @@ export type SpectrumProps = {
 const SPECTRUM_KINDS: readonly string[] = ["bars", "line", "circle", "mirror"];
 
 export function Spectrum(props: SpectrumProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const kindOf = (): SpectrumKind => {
     const kind = props.kind ?? "bars";
     if (!SPECTRUM_KINDS.includes(kind)) {
@@ -340,6 +341,7 @@ export type VolumeMeterProps = {
 const METER_HOLD_SECONDS = 0.6;
 
 export function VolumeMeter(props: VolumeMeterProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const orientation = props.orientation ?? "vertical";
   if (orientation !== "vertical" && orientation !== "horizontal") {
     throw new Error(`VolumeMeter: orientation must be vertical or horizontal, got "${orientation}"`);
@@ -435,6 +437,7 @@ type WaveformAnswer = { points: number; seconds: number; peaks: number[] };
 const NO_WAVEFORM: WaveformAnswer = { points: 0, seconds: 0, peaks: [] };
 
 export function Waveform(props: WaveformProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const points = wholeCount(props.points ?? 160, "Waveform", "points", 4096);
   const answer = useKit<WaveformAnswer>("audio-waveform", { src: props.src, points }, NO_WAVEFORM);
   return (
@@ -484,6 +487,7 @@ export type BeatPulseProps = {
 };
 
 export function BeatPulse(props: BeatPulseProps): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   const size = positive(props.size ?? 240, "BeatPulse", "size");
   const beats = useBeats(props.src);
   const frame = FrameContext().frame;

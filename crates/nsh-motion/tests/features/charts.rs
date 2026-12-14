@@ -309,3 +309,22 @@ fn a_negative_radar_value_is_refused() {
     let message = error_of(still("variants.tsx", Some(json!({ "kind": "radar" })), 0));
     assert!(message.contains("RadarChart") && message.contains("not -2"), "{message}");
 }
+
+#[test]
+fn compact_line_and_bar_charts_with_title_and_legend_fit_their_plot() {
+    let line = still("compact.tsx", Some(json!({ "kind": "line" })), 0)
+        .expect("418x272 LineChart with title and legend renders");
+    assert!(ink_pixels(&line) > 500, "compact LineChart draws its plot");
+    let bar = still("compact.tsx", Some(json!({ "kind": "bar" })), 0)
+        .expect("418x272 BarChart with title and legend renders");
+    assert!(ink_pixels(&bar) > 500, "compact BarChart draws its plot");
+    let bg = &bar.pixels[..4];
+    let height = bar.pixels.len() / 4 / bar.width;
+    let bottom_row_ink = (0..bar.width)
+        .filter(|&x| {
+            let offset = ((height - 1) * bar.width + x) * 4;
+            &bar.pixels[offset..offset + 4] != bg
+        })
+        .count();
+    assert_eq!(bottom_row_ink, 0, "compact BarChart category labels must stay inside the bottom margin");
+}

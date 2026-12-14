@@ -1,7 +1,7 @@
 use std::{path::PathBuf, process::Command};
 
 use nsh_media::{Hardware, ffmpeg_binary};
-use nsh_motion::{RenderJob, StillJob, render, render_still};
+use nsh_motion::{RenderJob, StillJob, render, render_audio, render_still};
 use nsh_render::Gpu;
 
 fn fixture(name: &str) -> PathBuf {
@@ -34,6 +34,7 @@ fn have_ffmpeg() -> bool {
     }
 }
 
+#[derive(Debug)]
 struct Still {
     width: u32,
     pixels: Vec<u8>,
@@ -445,4 +446,215 @@ fn a_lut_followed_by_a_long_colour_chain_stays_under_the_shader_size_limit() {
     }
     let frame = still("lut_long.tsx", 0).expect("renders");
     assert!(near(frame.at(50, 50), [0, 255, 255, 255], 3), "the LUT still inverts red: {:?}", frame.at(50, 50));
+}
+
+fn still_with_props(entry: &str, props: serde_json::Value, frame: u32) -> Result<Still, nsh_motion::Error> {
+    let dir = scratch("still-props");
+    let out = dir.path().join("frame.png");
+    let mut job = StillJob::new(fixture(entry), &out);
+    job.frame = frame;
+    job.props = Some(props);
+    render_still(&job)?;
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&out).expect("the still")));
+    let mut reader = decoder.read_info().expect("a PNG");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+    let info = reader.next_frame(&mut pixels).expect("pixels");
+    pixels.truncate(info.buffer_size());
+    Ok(Still { width: info.width, pixels })
+}
+
+#[test]
+fn effects_split_applies_chain_only_on_the_chosen_side_and_animates() {
+    if !have_gpu() {
+        return;
+    }
+    let right =
+        still_with_props("split.tsx", serde_json::json!({ "mode": "wgsl", "split": 0.5 }), 0).expect("wgsl split");
+    assert!(near(right.at(30, 50), [255, 0, 0, 255], 4), "left side stays raw red: {:?}", right.at(30, 50));
+    assert!(
+        right.at(170, 50)[1] > 40 && right.at(170, 50)[0] < 10,
+        "right side gets green tint: {:?}",
+        right.at(170, 50)
+    );
+
+    let left =
+        still_with_props("split.tsx", serde_json::json!({ "mode": "wgsl", "split": 0.5, "splitSide": "left" }), 0)
+            .expect("left split");
+    assert!(left.at(30, 50)[1] > 40 && left.at(30, 50)[0] < 10, "left side gets green tint: {:?}", left.at(30, 50));
+    assert!(near(left.at(170, 50), [255, 0, 0, 255], 4), "right side stays raw red: {:?}", left.at(170, 50));
+
+    let css = still_with_props("split.tsx", serde_json::json!({ "mode": "css", "split": 0.5 }), 0).expect("css split");
+    assert!(near(css.at(30, 50), [255, 0, 0, 255], 4), "css split left stays red: {:?}", css.at(30, 50));
+    assert!(near(css.at(170, 50), [0, 255, 255, 255], 4), "css split right inverts to cyan: {:?}", css.at(170, 50));
+
+    let early = still_with_props("split.tsx", serde_json::json!({ "mode": "animated" }), 2).expect("frame 2");
+    let late = still_with_props("split.tsx", serde_json::json!({ "mode": "animated" }), 8).expect("frame 8");
+    assert!(early.at(100, 50)[0] < 10, "at split=0.2, x=100 is tinted: {:?}", early.at(100, 50));
+    assert!(near(late.at(100, 50), [255, 0, 0, 255], 4), "at split=0.8, x=100 is raw: {:?}", late.at(100, 50));
+
+    let dyn_full = still_with_props("split.tsx", serde_json::json!({ "mode": "dynamic-undef" }), 1)
+        .expect("dynamic split returning undefined applies full effect");
+    assert!(
+        dyn_full.at(30, 50)[1] > 40 && dyn_full.at(30, 50)[0] < 10,
+        "undefined split applies effect everywhere: {:?}",
+        dyn_full.at(30, 50)
+    );
+
+    let seam = still_with_props("split.tsx", serde_json::json!({ "mode": "multipass-seam", "split": 0.5 }), 0)
+        .expect("multipass split renders");
+    assert!(near(seam.at(98, 50), [255, 0, 0, 255], 4), "raw side stays pure red up to seam: {:?}", seam.at(98, 50));
+    assert!(
+        near(seam.at(102, 50), [0, 255, 255, 255], 6),
+        "blur right of seam does not bleed raw red across seam: {:?}",
+        seam.at(102, 50)
+    );
+
+    let bad_split =
+        still_with_props("split.tsx", serde_json::json!({ "mode": "bad-split" }), 0).expect_err("split > 1 is refused");
+    assert!(bad_split.to_string().contains("split"), "{bad_split}");
+    let bad_side = still_with_props("split.tsx", serde_json::json!({ "mode": "bad-side" }), 0)
+        .expect_err("invalid splitSide is refused");
+    assert!(bad_side.to_string().contains("splitSide"), "{bad_side}");
+}
+
+fn still_comp(entry: &str, composition: &str, frame: u32) -> Result<Still, nsh_motion::Error> {
+    let dir = scratch("still-comp");
+    let out = dir.path().join("frame.png");
+    let mut job = StillJob::new(fixture(entry), &out);
+    job.composition = Some(composition.to_owned());
+    job.frame = frame;
+    render_still(&job)?;
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&out).expect("the still")));
+    let mut reader = decoder.read_info().expect("a PNG");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+    let info = reader.next_frame(&mut pixels).expect("pixels");
+    pixels.truncate(info.buffer_size());
+    Ok(Still { width: info.width, pixels })
+}
+
+fn write_tone_wav(path: &std::path::Path, seconds: f32) {
+    let rate = 48_000u32;
+    let count = (rate as f32 * seconds) as usize;
+    let data_bytes = (count * 2) as u32;
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(b"WAVEfmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&rate.to_le_bytes());
+    buf.extend_from_slice(&(rate * 2).to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..count {
+        let t = i as f32 / rate as f32;
+        let sample = ((t * 440.0 * std::f32::consts::TAU).sin() * 0.25 * i16::MAX as f32) as i16;
+        buf.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(path, buf).expect("writes tone wav");
+}
+
+#[test]
+fn glass_paints_crisp_specular_rim_on_dark_and_light_grounds() {
+    let dark = still_comp("glass.tsx", "dark", 0).expect("dark glass renders");
+    let ground = dark.at(20, 20);
+    let top_rim = dark.at(200, 90);
+    let interior = dark.at(200, 150);
+    assert!(
+        top_rim[0] > interior[0] + 15 && top_rim[0] > ground[0] + 20 && top_rim[0] < 165,
+        "dark Glass paints a refined luminous top specular rim: ground={ground:?} interior={interior:?} rim={top_rim:?}"
+    );
+    assert!(interior[0] < 42, "dark Glass uses a subtle frost tint instead of milky washout: interior={interior:?}");
+
+    let light = still_comp("glass.tsx", "light", 0).expect("light glass renders");
+    let light_ground = light.at(20, 20);
+    let light_rim = light.at(200, 90);
+    assert!(
+        light_rim[0] < light_ground[0],
+        "light Glass paints a crisp darker rim on light paper instead of white-on-paper: ground={light_ground:?} rim={light_rim:?}"
+    );
+}
+
+#[test]
+fn loupe_magnifies_exact_focus_region_and_skips_audio_pass() {
+    let frame = still_comp("loupe.tsx", "static", 0).expect("static Loupe renders");
+    assert!(near(frame.at(300, 120), [0, 255, 0, 255], 4), "lens center shows target green: {:?}", frame.at(300, 120));
+    assert!(
+        near(frame.at(316, 120), [0, 255, 0, 255], 4),
+        "2x magnification expands 20px target to 40px: {:?}",
+        frame.at(316, 120)
+    );
+    assert!(
+        near(frame.at(330, 120), [0, 0, 255, 255], 4),
+        "surrounding content inside lens is blue: {:?}",
+        frame.at(330, 120)
+    );
+    assert!(
+        near(frame.at(224, 44), [0, 0, 0, 255], 4),
+        "corners outside circular lens are clipped: {:?}",
+        frame.at(224, 44)
+    );
+
+    let early = still_comp("loupe.tsx", "dynamic", 0).expect("dynamic Loupe early renders");
+    let late = still_comp("loupe.tsx", "dynamic", 5).expect("dynamic Loupe late renders");
+    let late_again = still_comp("loupe.tsx", "dynamic", 5).expect("dynamic Loupe late repeats");
+    assert!(near(early.at(300, 120), [0, 255, 0, 255], 4), "early focus hits green: {:?}", early.at(300, 120));
+    assert!(near(late.at(300, 120), [255, 0, 0, 255], 4), "late focus hits red: {:?}", late.at(300, 120));
+    assert_eq!(late.pixels, late_again.pixels, "Loupe rendering is deterministic");
+
+    let bad = still_comp("loupe.tsx", "bad-zoom", 0).expect_err("zoom <= 1 is refused");
+    assert!(bad.to_string().contains("<Loupe>") && bad.to_string().contains("zoom"), "{bad}");
+
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("loupe-audio");
+    write_tone_wav(&dir.path().join("tone.wav"), 0.5);
+    let source = r##"import { mount, View } from "nsh";
+import { AbsoluteFill, Audio, Composition, Loupe } from "nsh-motion";
+
+const SIZE = { width: 320, height: 240, fps: 30, durationInFrames: 15 };
+
+mount(() => [
+  <Composition
+    id="base"
+    {...SIZE}
+    component={() => (
+      <AbsoluteFill>
+        <Audio src="tone.wav" />
+      </AbsoluteFill>
+    )}
+  />,
+  <Composition
+    id="with-loupe"
+    {...SIZE}
+    component={() => (
+      <AbsoluteFill>
+        <Audio src="tone.wav" />
+        <Loupe size={120} zoom={2} focusX={50} focusY={50} contentWidth={100} contentHeight={100}>
+          <View style={{ width: 100, height: 100 }}>
+            <Audio src="tone.wav" />
+          </View>
+        </Loupe>
+      </AbsoluteFill>
+    )}
+  />,
+]);
+"##;
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(&entry, source).expect("writes loupe audio test");
+    let base_out = dir.path().join("base.wav");
+    let loupe_out = dir.path().join("loupe.wav");
+    let mut base_job = RenderJob::new(&entry, &base_out);
+    base_job.composition = Some("base".to_owned());
+    render_audio(&base_job).expect("renders base audio");
+    let mut loupe_job = RenderJob::new(&entry, &loupe_out);
+    loupe_job.composition = Some("with-loupe".to_owned());
+    render_audio(&loupe_job).expect("renders loupe audio");
+    let base_bytes = std::fs::read(&base_out).expect("reads base wav");
+    let loupe_bytes = std::fs::read(&loupe_out).expect("reads loupe wav");
+    assert_eq!(base_bytes, loupe_bytes, "Loupe must not duplicate child Audio during isAudioPass()");
 }

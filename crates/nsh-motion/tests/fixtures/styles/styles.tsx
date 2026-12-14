@@ -81,6 +81,7 @@ for (const id of STYLE_IDS) {
   check(id + " active caption text reads on the card", contrast(caption.activeColor, caption.cardBg) >= 4.5);
   check(id + " active caption text reads in its box", contrast(caption.activeInk, caption.activeBg) >= 4.5);
   check(id + " spoken caption text reads on the card", contrast(caption.spokenColor, caption.cardBg) >= 4.5);
+  check(id + " upcoming caption text reads on the card", contrast(caption.upcomingColor, caption.cardBg) >= 4.5);
   check(id + " accent ink reads on the accent", contrast(palette.accentInk, palette.accent) >= 4.5);
   for (const text of ["ink", "inkMuted"] as const) {
     for (const back of ["ground", "surface"] as const) {

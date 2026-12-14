@@ -660,7 +660,14 @@ export function NumberWheel(props: NumberWheelProps): JSX.Element {
   const delay = atLeast(component, "delay", props.delay ?? 0, 0);
   const decimals = whole(component, "decimals", props.decimals ?? 0, 0);
   if (decimals > 20) fail(component, `decimals must be at most 20, not ${decimals}`);
-  const digitWidth = positive(component, "digitWidth", props.digitWidth ?? 0.62) * font.fontSize;
+  const rawDigitWidth = props.digitWidth ?? 0.62;
+  if (!Number.isFinite(rawDigitWidth) || rawDigitWidth <= 0 || rawDigitWidth > 4) {
+    fail(
+      component,
+      `digitWidth must be an em-multiplier between 0 and 4 (default 0.62, not pixels), not ${rawDigitWidth}`,
+    );
+  }
+  const digitWidth = rawDigitWidth * font.fontSize;
   const separators = props.separators ?? ",";
   const lineHeight = font.lineHeight > 0 ? font.lineHeight : font.fontSize * 1.2;
   const easing = props.easing ?? easeOutCubic;

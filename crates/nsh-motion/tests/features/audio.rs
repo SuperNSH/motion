@@ -483,3 +483,66 @@ fn a_quarter_speed_tape_and_a_second_stream_render_through_ffmpeg() {
     let crossings = crossings(&samples[4_800..91_200]) as f64;
     assert!((crossings - 2.0 * 440.0 * 1.8).abs() < 40.0, "1760 Hz at quarter tape speed is 440 Hz: {crossings}");
 }
+
+#[test]
+fn unknown_duck_under_voice_keys_fail_naming_valid_options() {
+    let dir = scratch("bad-duck-key");
+    tone(dir.path(), "music.wav", 440.0, 1.0);
+    write_composition(
+        dir.path(),
+        r#"<Audio src="music.wav" duckUnderVoice={{ amountDb: -10 } as Record<string, number>} />"#,
+        30,
+        None,
+    );
+    let output = dir.path().join("bad.wav");
+    let error = render_audio(&RenderJob::new(dir.path().join("video.tsx"), &output))
+        .expect_err("unknown duckUnderVoice key is refused");
+    let text = error.to_string();
+    assert!(text.contains("amountDb") && text.contains("depthDb"), "{text}");
+}
+
+#[test]
+fn audio_pass_preserves_audio_inside_visual_containers() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("audio-pass-containers");
+    tone(dir.path(), "music.wav", 440.0, 1.0);
+    let source = r##"import { mount } from "nsh";
+import { AbsoluteFill, BarChart, Captions, Code, CodeWindow, Composition, Effects, Fx, Glass, Narration, Svg, Tex, WorldMap } from "nsh-motion";
+
+const SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" fill="#ff0000"/></svg>';
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Effects chain={[Fx.tint({ color: "#00ff00", amount: 0.5 })]}>
+        <Glass>
+          <CodeWindow title="demo.tsx" theme="auto" status="ok">
+            <Narration src="music.wav" />
+            <Code source="const x = 1;" lang="tsx" theme="auto" />
+            <BarChart width={418} height={272} categories={["A", "B"]} series={[{ name: "S", values: [1, 2] }]} />
+            <WorldMap width={400} height={200} highlight={{ SG: "#ff0000" }} />
+            <Tex>{"x^2"}</Tex>
+            <Captions words={[{ text: "Hi", startMs: 0, endMs: 500 }]} />
+            <Svg src={SVG} width={50} height={50} />
+          </CodeWindow>
+        </Glass>
+      </Effects>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="main" width={640} height={360} fps={30} durationInFrames={30} component={Scene} />);
+"##;
+    std::fs::write(dir.path().join("video.tsx"), source).expect("writes composition");
+    let output = dir.path().join("out.wav");
+    render_audio(&RenderJob::new(dir.path().join("video.tsx"), &output)).expect("renders audio from inside containers");
+    let samples = mono_samples(&output);
+    let level = rms(&samples[4_800..24_000]);
+    assert!(
+        level > 0.05,
+        "audio inside Effects/Glass/CodeWindow is preserved during audio pass: rms={level}, len={}",
+        samples.len()
+    );
+}

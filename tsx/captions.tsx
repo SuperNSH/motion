@@ -1,7 +1,7 @@
 import { computed, Text, View, type JSX, type ViewStyle } from "nsh";
 
 import type { CaptionMetadata, CaptionWord } from "./caption-io";
-import { ConfigContext, FrameContext } from "./host";
+import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { ambientStyle, toCaptionTheme, type CaptionTheme, type StyleId, type StylePreset } from "./styles";
 
 export type CaptionPage = { startMs: number; endMs: number; words: CaptionWord[] };
@@ -10,7 +10,7 @@ type CaptionPageOptions = { maxWords?: number; maxGapMs?: number; maxEm?: number
 
 export type CaptionMode = "page" | "word" | "highlight" | "karaoke" | "reveal" | "pop" | "pill";
 
-export type CaptionPreset = "bold" | "clean" | "news" | "neon" | "tiktok";
+export type CaptionPreset = "bold" | "clean" | "news" | "neon" | "tiktok" | "glass";
 
 export type CaptionPlacement = "top" | "center" | "bottom";
 
@@ -56,6 +56,12 @@ type Preset = {
   chip: string;
   uppercase: boolean;
   letterSpacing: number;
+  defaultMode?: CaptionMode;
+  cardBg?: string;
+  cardBorder?: string;
+  cardShadow?: string;
+  cardRadius?: number;
+  tintUpcoming?: boolean;
 };
 
 type WordSlot = { page: CaptionPage; index: number; word: CaptionWord };
@@ -128,10 +134,29 @@ const PRESETS: Record<CaptionPreset, Preset> = {
     uppercase: false,
     letterSpacing: 0,
   },
+  glass: {
+    fontSize: 52,
+    fontWeight: 600,
+    color: "#f8fafc",
+    shadow: "none",
+    activeColor: "#7dd3fc",
+    upcomingColor: "#cbd5e1",
+    accent: "rgba(56, 189, 248, 0.24)",
+    accentText: "#ffffff",
+    chip: "rgba(10, 15, 28, 0.84)",
+    uppercase: false,
+    letterSpacing: 0,
+    defaultMode: "highlight",
+    cardBg: "rgba(10, 15, 28, 0.84)",
+    cardBorder: "rgba(255, 255, 255, 0.14)",
+    cardShadow: "0 12px 32px rgba(0, 0, 0, 0.32)",
+    cardRadius: 18,
+    tintUpcoming: true,
+  },
 };
 
 const MODES: readonly CaptionMode[] = ["page", "word", "highlight", "karaoke", "reveal", "pop", "pill"];
-const PRESET_NAMES: readonly CaptionPreset[] = ["bold", "clean", "news", "neon", "tiktok"];
+const PRESET_NAMES: readonly CaptionPreset[] = ["bold", "clean", "news", "neon", "tiktok", "glass"];
 const PLACEMENTS: readonly CaptionPlacement[] = ["top", "center", "bottom"];
 const JUSTIFY: Record<CaptionPlacement, ViewStyle["justifyContent"]> = {
   top: "flex-start",
@@ -263,6 +288,7 @@ export function startsRightToLeft(words: CaptionWord[]): boolean {
 }
 
 export function Captions(props: CaptionsProps) {
+  if (isAudioPass()) return null;
   const config = ConfigContext();
   const placement = choose(props.placement, PLACEMENTS, "bottom", "placement");
   const safeArea = props.safeArea ?? true;
@@ -301,8 +327,10 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
   const parent = FrameContext();
   const config = ConfigContext();
   const style = props.preset === undefined ? captionThemeOf(props.stylePreset) : null;
-  const mode = choose(props.mode ?? style?.mode, MODES, "page", "mode");
-  const preset = style === null ? PRESETS[choose(props.preset, PRESET_NAMES, "bold", "preset")] : presetOfStyle(style);
+  const chosenPreset = style === null ? choose(props.preset, PRESET_NAMES, "bold", "preset") : null;
+  const preset =
+    style === null ? (chosenPreset === "glass" ? glassPresetFor(ambientStyle()) : PRESETS[chosenPreset!]) : presetOfStyle(style);
+  const mode = choose(props.mode ?? style?.mode ?? preset.defaultMode, MODES, "page", "mode");
   const maxLines = props.maxLines ?? 2;
   if (!Number.isInteger(maxLines) || maxLines < 1) {
     throw new Error(`Captions: maxLines must be a whole number of at least 1; got ${maxLines}`);
@@ -356,25 +384,34 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
   const upcomingWord = (): ViewStyle => ({
     ...resting(),
     ...(style !== null && mode !== "karaoke" ? { color: style.upcomingColor } : {}),
+    ...(style === null && preset.tintUpcoming && mode !== "karaoke" ? { color: preset.upcomingColor } : {}),
     ...props.upcomingStyle,
   });
-  const radius = points(style === null ? 16 : Math.min(style.cardRadius, 60));
+  const hasCard = style !== null || preset.cardBg !== undefined;
+  const radius = points(style !== null ? Math.min(style.cardRadius, 60) : (preset.cardRadius ?? 16));
   const cardEdge: ViewStyle =
-    style === null
-      ? {}
-      : {
+    style !== null
+      ? {
           backgroundColor: style.cardBg,
           borderColor: style.cardBorder,
           borderWidth: Math.max(1, points(2)),
           ...(style.cardShadow === "none" ? {} : { boxShadow: style.cardShadow }),
-        };
+        }
+      : preset.cardBg !== undefined
+        ? {
+            backgroundColor: preset.cardBg,
+            borderColor: preset.cardBorder,
+            borderWidth: 1,
+            ...(preset.cardShadow !== undefined && preset.cardShadow !== "none" ? { boxShadow: preset.cardShadow } : {}),
+          }
+        : {};
   const box: ViewStyle = {
     paddingHorizontal: points(BOX_PADDING),
     paddingVertical: points(4),
     borderRadius: radius,
     borderCurve: "continuous",
   };
-  const chip: ViewStyle = mode === "pill" ? (style === null ? { backgroundColor: preset.chip } : cardEdge) : {};
+  const chip: ViewStyle = mode === "pill" ? (hasCard ? cardEdge : { backgroundColor: preset.chip }) : {};
   const card = (): ViewStyle => ({
     ...cardEdge,
     display: shownIndex() < 0 ? "none" : "flex",
@@ -490,7 +527,7 @@ function CaptionsPage(page: { captions: CaptionsProps; sideMargin: number }) {
       </Each>
     </View>
   );
-  return style === null || mode === "pill" ? words : <View style={card()}>{words}</View>;
+  return !hasCard || mode === "pill" ? words : <View style={card()}>{words}</View>;
 }
 
 function pointsOf(config: { width: number; height: number }): (value: number) => number {
@@ -506,6 +543,17 @@ function captionThemeOf(given: StyleId | StylePreset | undefined): CaptionTheme 
   if (given !== undefined) return toCaptionTheme(given);
   const ambient = ambientStyle();
   return ambient === null ? null : toCaptionTheme(ambient);
+}
+
+function glassPresetFor(ambient: StylePreset | null): Preset {
+  if (ambient === null) return PRESETS.glass;
+  const hex = ambient.palette.accent;
+  const r = Number.parseInt(hex.slice(1, 3), 16);
+  const g = Number.parseInt(hex.slice(3, 5), 16);
+  const b = Number.parseInt(hex.slice(5, 7), 16);
+  const luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  const alpha = luma > 0.45 ? 0.22 : 0.36;
+  return { ...PRESETS.glass, accent: `rgba(${r}, ${g}, ${b}, ${alpha})` };
 }
 
 function presetOfStyle(style: CaptionTheme): Preset {

@@ -1,9 +1,9 @@
-import { Canvas, context, Path2D, View } from "nsh";
+import { Canvas, computed, context, Path2D, View } from "nsh";
 import type { CanvasRenderingContext2D, JSX, ViewStyle } from "nsh";
-import { FrameContext } from "./host";
+import { FrameContext, isAudioPass } from "./host";
 import { mulberry32 } from "./math";
 import { ambientStyle, isStylePreset, toGeoTheme, type StylePreset } from "./styles";
-import { GEO_COUNTRY_DATA, GEO_DATA_UNIT_DEGREES } from "./geo-data";
+import { GEO_COUNTRY_DATA, GEO_DATA_UNIT_DEGREES, GEO_MICROSTATE_DATA } from "./geo-data";
 
 export type GeoTheme = {
   ink: string;
@@ -228,12 +228,12 @@ function easeOutBounce(t: number): number {
 }
 
 function progressOf(component: string, value: GeoProgress | undefined, frame: () => number, frames: number): () => number {
-  if (value === undefined) return () => easeOutCubic(clamp01(frame() / frames));
+  if (value === undefined) return computed(() => easeOutCubic(clamp01(frame() / frames)));
   if (typeof value === "number") {
     const fixed = clamp01(finiteOf(component, "progress", value));
     return () => fixed;
   }
-  return () => clamp01(finiteOf(component, "progress", value()));
+  return computed(() => clamp01(finiteOf(component, "progress", value())));
 }
 
 function colorOf(component: string, name: string, value: unknown): string {
@@ -616,7 +616,12 @@ function countries(): Country[] {
   return decoded;
 }
 
-export const countryCodes: readonly string[] = GEO_COUNTRY_DATA.map((entry) => entry.slice(0, entry.indexOf("|")));
+const MICROSTATE_BY_CODE = new Map(GEO_MICROSTATE_DATA.map((item) => [item.code, item]));
+
+export const countryCodes: readonly string[] = [
+  ...GEO_COUNTRY_DATA.map((entry) => entry.slice(0, entry.indexOf("|"))),
+  ...GEO_MICROSTATE_DATA.map((item) => item.code),
+];
 const CODE_SET = new Set<string>(countryCodes);
 
 function checkedCode(component: string, code: string): string {
@@ -625,6 +630,8 @@ function checkedCode(component: string, code: string): string {
 }
 
 export function countryName(code: string): string {
+  const microstate = MICROSTATE_BY_CODE.get(code);
+  if (microstate !== undefined) return microstate.name;
   const entry = GEO_COUNTRY_DATA.find((item) => item.startsWith(code + "|"));
   if (entry === undefined) fail("countryName", '"' + code + '" is not a country code');
   const [, name = ""] = entry.split("|");
@@ -651,7 +658,18 @@ function ringArea(ring: Ring): number {
 }
 
 function countryBox(component: string, code: string): MapBox {
-  const country = countries().find((item) => item.code === checkedCode(component, code));
+  const valid = checkedCode(component, code);
+  const microstate = MICROSTATE_BY_CODE.get(valid);
+  if (microstate !== undefined) {
+    const pad = 1.5;
+    return [
+      Math.max(-180, microstate.lon - pad),
+      Math.max(-85, microstate.lat - pad),
+      Math.min(180, microstate.lon + pad),
+      Math.min(85, microstate.lat + pad),
+    ];
+  }
+  const country = countries().find((item) => item.code === valid);
   if (country === undefined) fail(component, '"' + code + '" is not a country code');
   const solid = country.rings.filter((ring) => !ring.hole);
   const candidates = solid.length > 0 ? solid : country.rings;
@@ -987,6 +1005,28 @@ function globeGraticuleFor(setup: Setup, step: number): Path2D {
 
 type Surface = { theme: GeoTheme; fills: Map<string, string>; stroke: number; graticule: number; draw: number };
 
+function paintMicrostates(cx: CanvasRenderingContext2D, setup: Setup, surface: Surface): void {
+  if (surface.fills.size === 0 || surface.draw <= 0) return;
+  const radius = Math.max(4, Math.min(setup.width, setup.height) * 0.009);
+  for (const item of GEO_MICROSTATE_DATA) {
+    const color = surface.fills.get(item.code);
+    if (color === undefined) continue;
+    const point = pointOf(setup, item.lon, item.lat);
+    if (!point.visible) continue;
+    cx.globalAlpha = clamp01(surface.draw);
+    cx.fillStyle = color;
+    cx.beginPath();
+    cx.arc(point.x, point.y, radius, 0, Math.PI * 2);
+    cx.fill();
+    if (surface.stroke > 0) {
+      cx.strokeStyle = surface.theme.border;
+      cx.lineWidth = surface.stroke;
+      cx.stroke();
+    }
+  }
+  cx.globalAlpha = 1;
+}
+
 function paintFlat(cx: CanvasRenderingContext2D, setup: Setup, surface: Surface): void {
   cx.fillStyle = surface.theme.ocean;
   cx.fillRect(0, 0, setup.width, setup.height);
@@ -1034,6 +1074,7 @@ function paintFlat(cx: CanvasRenderingContext2D, setup: Setup, surface: Surface)
       cx.stroke(slot.stroke);
     }
   }
+  paintMicrostates(cx, setup, surface);
   cx.restore();
   cx.globalAlpha = 1;
 }
@@ -1136,6 +1177,7 @@ function paintGlobe(cx: CanvasRenderingContext2D, setup: Setup, surface: Surface
       cx.stroke(slot.stroke);
     }
   }
+  paintMicrostates(cx, setup, surface);
   cx.globalAlpha = 1;
   const shade = cx.createRadialGradient(cxp, cyp, radius * 0.5, cxp, cyp, radius);
   shade.addColorStop(0, withAlpha(surface.theme.ocean, 0));
@@ -1230,16 +1272,45 @@ export type WorldMapProps = {
   children?: unknown;
 };
 
+function sameSetup(before: Setup | undefined, after: Setup): boolean {
+  if (before === undefined) return false;
+  if (
+    before.projection !== after.projection ||
+    before.width !== after.width ||
+    before.height !== after.height ||
+    before.lon !== after.lon ||
+    before.centerV !== after.centerV ||
+    before.cos !== after.cos ||
+    before.sin !== after.sin ||
+    before.pixels !== after.pixels
+  ) {
+    return false;
+  }
+  for (let i = 0; i < 9; i++) {
+    if (before.basis[i] !== after.basis[i]) return false;
+  }
+  return true;
+}
+
 export function WorldMap(props: WorldMapProps) {
   const component = "WorldMap";
   const width = positiveOf(component, "width", props.width, 960);
   const height = positiveOf(component, "height", props.height, 540);
   const theme = resolveTheme(component, props.theme, props.colors);
   const zoom = ZoomContext();
+  const reading = (): Reading => readingOf(component, props.projection, props.center, props.rotate, props.scale);
+  if (isAudioPass()) {
+    const stub: MapView = { width, height, theme, setup: () => setupAt(component, width, height, reading(), zoom) };
+    return (
+      <View style={{ width, height }}>
+        <MapContext.Provider value={stub}>{props.children as JSX.Element}</MapContext.Provider>
+      </View>
+    );
+  }
   const frame = FrameContext().frame;
   const progress = progressOf(component, props.draw, frame, FRAMES);
-  const reading = (): Reading => readingOf(component, props.projection, props.center, props.rotate, props.scale);
-  const view: MapView = { width, height, theme, setup: () => setupAt(component, width, height, reading(), zoom) };
+  const setup = computed(() => setupAt(component, width, height, reading(), zoom), { equals: sameSetup });
+  const view: MapView = { width, height, theme, setup };
   return (
     <View style={{ width, height }}>
       <Canvas
@@ -1283,13 +1354,22 @@ export function Globe(props: GlobeProps) {
   const canvas = Math.round(size * (1 + 2 * GLOBE_PAD));
   const theme = resolveTheme(component, props.theme, props.colors);
   const zoom = ZoomContext();
-  const frame = FrameContext().frame;
-  const progress = progressOf(component, props.draw, frame, FRAMES);
   const reading = (): Reading => ({
     ...readingOf(component, "orthographic", [angleOf(component, "spin", props.spin, 0), latitudeOf(component, "tilt", angleOf(component, "tilt", props.tilt, 15))], props.rotate, props.scale),
     radius: size / 2,
   });
-  const view: MapView = { width: canvas, height: canvas, theme, setup: () => setupAt(component, canvas, canvas, reading(), zoom) };
+  if (isAudioPass()) {
+    const stub: MapView = { width: canvas, height: canvas, theme, setup: () => setupAt(component, canvas, canvas, reading(), zoom) };
+    return (
+      <View style={{ width: canvas, height: canvas }}>
+        <MapContext.Provider value={stub}>{props.children as JSX.Element}</MapContext.Provider>
+      </View>
+    );
+  }
+  const frame = FrameContext().frame;
+  const progress = progressOf(component, props.draw, frame, FRAMES);
+  const setup = computed(() => setupAt(component, canvas, canvas, reading(), zoom), { equals: sameSetup });
+  const view: MapView = { width: canvas, height: canvas, theme, setup };
   const atmosphere = props.atmosphere ?? true;
   return (
     <View style={{ width: canvas, height: canvas }}>
@@ -1430,6 +1510,7 @@ function strokePoints(cx: CanvasRenderingContext2D, points: readonly MapPoint[],
 }
 
 export function MapRoute(props: MapRouteProps) {
+  if (isAudioPass()) return null;
   const component = "MapRoute";
   const view = mapViewOf(component);
   const from = coordinateOf(component, "from", props.from);
@@ -1520,6 +1601,7 @@ function pill(cx: CanvasRenderingContext2D, x: number, y: number, width: number,
 }
 
 export function MapPin(props: MapPinProps) {
+  if (isAudioPass()) return null;
   const component = "MapPin";
   const view = mapViewOf(component);
   const at = coordinateOf(component, "at", props.at);
@@ -1528,7 +1610,7 @@ export function MapPin(props: MapPinProps) {
   const frame = FrameContext().frame;
   const drop =
     props.progress === undefined
-      ? () => easeOutBounce(clamp01((frame() - delay) / PIN_FRAMES))
+      ? computed(() => easeOutBounce(clamp01((frame() - delay) / PIN_FRAMES)))
       : progressOf(component, props.progress, frame, PIN_FRAMES);
   const color = colorOrOf(component, "color", props.color, view.theme.accents[4]);
   return (
@@ -1597,6 +1679,7 @@ export type MapLabelProps = {
 };
 
 export function MapLabel(props: MapLabelProps) {
+  if (isAudioPass()) return null;
   const component = "MapLabel";
   const view = mapViewOf(component);
   const at = coordinateOf(component, "at", props.at);
@@ -1606,7 +1689,7 @@ export function MapLabel(props: MapLabelProps) {
   const frame = FrameContext().frame;
   const shown =
     props.progress === undefined
-      ? () => easeOutCubic(clamp01((frame() - delay) / FRAMES))
+      ? computed(() => easeOutCubic(clamp01((frame() - delay) / FRAMES)))
       : progressOf(component, props.progress, frame, FRAMES);
   const color = colorOrOf(component, "color", props.color, view.theme.ink);
   return (
@@ -1654,12 +1737,13 @@ function boxOf(component: string, value: unknown): MapBox {
 }
 
 export function MapZoom(props: MapZoomProps) {
+  if (isAudioPass()) return <>{props.children as JSX.Element}</>;
   const component = "MapZoom";
   const box = typeof props.to === "string" ? countryBox(component, props.to) : boxOf(component, props.to);
   const at = nonNegativeOf(component, "at", props.at ?? 0);
   const duration = positiveOf(component, "durationInFrames", props.durationInFrames, 60);
   const frame = FrameContext().frame;
-  const state: ZoomState = { box, progress: () => easeInOutCubic(clamp01((frame() - at) / duration)) };
+  const state: ZoomState = { box, progress: computed(() => easeInOutCubic(clamp01((frame() - at) / duration))) };
   return <ZoomContext.Provider value={state}>{props.children as JSX.Element}</ZoomContext.Provider>;
 }
 
@@ -1811,6 +1895,7 @@ function fitting(contentWidth: number, contentHeight: number, width: number, hei
 }
 
 function diagramCanvas(width: number, height: number, draw: (cx: CanvasRenderingContext2D) => void): JSX.Element {
+  if (isAudioPass()) return null as unknown as JSX.Element;
   return (
     <View style={{ width, height }}>
       <Canvas style={{ width, height }} draw={(cx) => draw(cx)} />

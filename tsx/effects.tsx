@@ -1,7 +1,8 @@
-import { Canvas, Shader, ShaderEffect, View, type AnimatedNode, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
+import { Canvas, Shader, ShaderEffect, Text, View, type AnimatedNode, type CanvasRenderingContext2D, type JSX, type ViewStyle } from "nsh";
 
-import { ConfigContext, FrameContext } from "./host";
+import { ConfigContext, FrameContext, isAudioPass } from "./host";
 import { interpolate } from "./math";
+import { ambientStyle } from "./styles";
 
 type UniformInput = number | string | AnimatedNode | readonly (number | string | readonly number[])[];
 
@@ -9,9 +10,16 @@ type FieldType = "f32" | "vec2f" | "vec4f";
 
 type Field = { readonly name: string; readonly wgsl: FieldType; readonly value: UniformInput };
 
+type ShaderStep = {
+  readonly kind: "head" | "color";
+  readonly functions: string;
+  readonly fields: readonly Field[];
+  readonly alone?: true;
+};
+
 export type EffectStep =
-  | { readonly kind: "css"; readonly filter: string }
-  | { readonly kind: "head" | "color"; readonly functions: string; readonly fields: readonly Field[]; readonly alone?: true };
+  | { readonly kind: "css"; readonly filter: string; readonly splitSteps?: readonly ShaderStep[] }
+  | ShaderStep;
 
 export type Effect = { readonly steps: readonly EffectStep[] };
 
@@ -47,8 +55,8 @@ function colorList(who: string, label: string, values: readonly string[]): strin
   return values.map((value) => colorOf(who, label, value));
 }
 
-function css(filter: string): Effect {
-  return { steps: [{ kind: "css", filter }] };
+function css(filter: string, splitSteps?: readonly ShaderStep[]): Effect {
+  return { steps: [{ kind: "css", filter, splitSteps }] };
 }
 
 function wgsl(kind: "head" | "color", functions: string, fields: readonly Field[]): Effect {
@@ -110,6 +118,15 @@ fn fx_fbm(p: vec2f) -> f32 {
 const SAMPLE = String.raw`
 fn fx_sample(p: vec2f) -> vec4f {
   return sample_content(clamp(p, vec2f(0.0), vec2f(1.0)));
+}
+`;
+
+const SPLIT_SAMPLE = String.raw`
+fn fx_sample(p: vec2f) -> vec4f {
+  let eps = 0.5 / max(nsh.size.x, 1.0);
+  let min_x = select(select(0.0, min(uniforms.fx_split + eps, 1.0), uniforms.fx_split > 0.0), 0.0, uniforms.fx_split_side < 0.5);
+  let max_x = select(1.0, select(1.0, max(uniforms.fx_split - eps, 0.0), uniforms.fx_split < 1.0), uniforms.fx_split_side < 0.5);
+  return sample_content(vec2f(clamp(p.x, min_x, max_x), clamp(p.y, 0.0, 1.0)));
 }
 `;
 
@@ -334,30 +351,136 @@ function halftonePitch(size: number | undefined, spacing: number | undefined): n
   return number("Fx.halftone", spacing !== undefined ? "spacing" : "size", spacing ?? size ?? 14, 2, 1000);
 }
 
+const BLUR_H_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let r = U.radius;
+  if (r <= 0.001) {
+    return sample_content(uv);
+  }
+  let sigma = max(r * 0.5, 0.001);
+  let inv = 1.0 / (2.0 * sigma * sigma);
+  let step_x = r / 8.0 / max(nsh.size.x, 1.0);
+  var sum = vec4f(0.0);
+  var weight = 0.0;
+  for (var i = -8; i <= 8; i++) {
+    let d = f32(i) * (r / 8.0);
+    let w = exp(-d * d * inv);
+    sum += fx_premul(sample_content(uv + vec2f(f32(i) * step_x, 0.0))) * w;
+    weight += w;
+  }
+  return fx_unpremul(sum / weight);
+}
+`;
+
+const BLUR_V_WGSL = `
+fn F.run(uv: vec2f) -> vec4f {
+  let r = U.radius;
+  if (r <= 0.001) {
+    return sample_content(uv);
+  }
+  let sigma = max(r * 0.5, 0.001);
+  let inv = 1.0 / (2.0 * sigma * sigma);
+  let step_y = r / 8.0 / max(nsh.size.y, 1.0);
+  var sum = vec4f(0.0);
+  var weight = 0.0;
+  for (var i = -8; i <= 8; i++) {
+    let d = f32(i) * (r / 8.0);
+    let w = exp(-d * d * inv);
+    sum += fx_premul(sample_content(uv + vec2f(0.0, f32(i) * step_y))) * w;
+    weight += w;
+  }
+  return fx_unpremul(sum / weight);
+}
+`;
+
+const BRIGHTNESS_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  return vec4f(clamp(c.rgb * U.factor, vec3f(0.0), vec3f(1.0)), c.a);
+}
+`;
+
+const CONTRAST_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  return vec4f(clamp((c.rgb - vec3f(0.5)) * U.factor + vec3f(0.5), vec3f(0.0), vec3f(1.0)), c.a);
+}
+`;
+
+const SATURATE_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  return vec4f(clamp(mix(vec3f(fx_luma(c.rgb)), c.rgb, U.factor), vec3f(0.0), vec3f(1.0)), c.a);
+}
+`;
+
+const HUE_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let a = U.degrees * 0.017453292519943295;
+  let ca = cos(a);
+  let sa = sin(a);
+  let r = (0.213 + ca * 0.787 - sa * 0.213) * c.r + (0.715 - ca * 0.715 - sa * 0.715) * c.g + (0.072 - ca * 0.072 + sa * 0.928) * c.b;
+  let g = (0.213 - ca * 0.213 + sa * 0.143) * c.r + (0.715 + ca * 0.285 + sa * 0.140) * c.g + (0.072 - ca * 0.072 - sa * 0.283) * c.b;
+  let b = (0.213 - ca * 0.213 - sa * 0.787) * c.r + (0.715 - ca * 0.715 + sa * 0.715) * c.g + (0.072 + ca * 0.928 + sa * 0.072) * c.b;
+  return vec4f(clamp(vec3f(r, g, b), vec3f(0.0), vec3f(1.0)), c.a);
+}
+`;
+
+const GRAYSCALE_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  return vec4f(mix(c.rgb, vec3f(fx_luma(c.rgb)), U.amount), c.a);
+}
+`;
+
+const SEPIA_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  let s = vec3f(
+    dot(c.rgb, vec3f(0.393, 0.769, 0.189)),
+    dot(c.rgb, vec3f(0.349, 0.686, 0.168)),
+    dot(c.rgb, vec3f(0.272, 0.534, 0.131)),
+  );
+  return vec4f(clamp(mix(c.rgb, s, U.amount), vec3f(0.0), vec3f(1.0)), c.a);
+}
+`;
+
+const INVERT_WGSL = `
+fn F.run(c: vec4f, uv: vec2f) -> vec4f {
+  return vec4f(mix(c.rgb, vec3f(1.0) - c.rgb, U.amount), c.a);
+}
+`;
+
 export const Fx = {
   blur(radius: number = 4): Effect {
-    return css(`blur(${number("Fx.blur", "radius", radius, 0, 500)}px)`);
+    const r = number("Fx.blur", "radius", radius, 0, 500);
+    return css(`blur(${r}px)`, [
+      { kind: "head", functions: BLUR_H_WGSL, fields: [field("radius", "f32", r)] },
+      { kind: "head", functions: BLUR_V_WGSL, fields: [field("radius", "f32", r)] },
+    ]);
   },
   brightness(factor: number = 1.2): Effect {
-    return css(`brightness(${number("Fx.brightness", "factor", factor, 0, 10)})`);
+    const v = number("Fx.brightness", "factor", factor, 0, 10);
+    return css(`brightness(${v})`, [{ kind: "color", functions: BRIGHTNESS_WGSL, fields: [field("factor", "f32", v)] }]);
   },
   contrast(factor: number = 1.2): Effect {
-    return css(`contrast(${number("Fx.contrast", "factor", factor, 0, 10)})`);
+    const v = number("Fx.contrast", "factor", factor, 0, 10);
+    return css(`contrast(${v})`, [{ kind: "color", functions: CONTRAST_WGSL, fields: [field("factor", "f32", v)] }]);
   },
   saturate(factor: number = 1.4): Effect {
-    return css(`saturate(${number("Fx.saturate", "factor", factor, 0, 10)})`);
+    const v = number("Fx.saturate", "factor", factor, 0, 10);
+    return css(`saturate(${v})`, [{ kind: "color", functions: SATURATE_WGSL, fields: [field("factor", "f32", v)] }]);
   },
   hue(degrees: number = 90): Effect {
-    return css(`hue-rotate(${number("Fx.hue", "degrees", degrees, -36000, 36000)}deg)`);
+    const v = number("Fx.hue", "degrees", degrees, -36000, 36000);
+    return css(`hue-rotate(${v}deg)`, [{ kind: "color", functions: HUE_WGSL, fields: [field("degrees", "f32", v)] }]);
   },
   grayscale(amount: number = 1): Effect {
-    return css(`grayscale(${number("Fx.grayscale", "amount", amount, 0, 1)})`);
+    const v = number("Fx.grayscale", "amount", amount, 0, 1);
+    return css(`grayscale(${v})`, [{ kind: "color", functions: GRAYSCALE_WGSL, fields: [field("amount", "f32", v)] }]);
   },
   sepia(amount: number = 1): Effect {
-    return css(`sepia(${number("Fx.sepia", "amount", amount, 0, 1)})`);
+    const v = number("Fx.sepia", "amount", amount, 0, 1);
+    return css(`sepia(${v})`, [{ kind: "color", functions: SEPIA_WGSL, fields: [field("amount", "f32", v)] }]);
   },
   invert(amount: number = 1): Effect {
-    return css(`invert(${number("Fx.invert", "amount", amount, 0, 1)})`);
+    const v = number("Fx.invert", "amount", amount, 0, 1);
+    return css(`invert(${v})`, [{ kind: "color", functions: INVERT_WGSL, fields: [field("amount", "f32", v)] }]);
   },
   tint({ color = "#ff8a3d", amount = 0.6 }: { color?: string; amount?: number } = {}): Effect {
     return wgsl(
@@ -1059,11 +1182,14 @@ function isEffect(value: unknown): value is Effect {
   return typeof value === "object" && value !== null && Array.isArray((value as { steps?: unknown }).steps);
 }
 
-function stepsOf(chain: readonly Effect[]): EffectStep[] {
+function stepsOf(chain: readonly Effect[], forSplit = false): EffectStep[] {
   if (!Array.isArray(chain)) throw new Error(`<Effects>: chain must be an array of effects, got ${String(chain)}`);
   return chain.flatMap((effect, item) => {
     if (!isEffect(effect)) throw new Error(`<Effects>: chain item ${item} is not an effect; build it with Fx, such as Fx.blur(4)`);
-    return effect.steps;
+    if (!forSplit) return effect.steps;
+    return effect.steps.flatMap((step): readonly EffectStep[] =>
+      step.kind === "css" && step.splitSteps !== undefined ? step.splitSteps : [step],
+    );
   });
 }
 
@@ -1076,22 +1202,23 @@ function uniformBytes(types: readonly FieldType[]): number {
   return Math.ceil(end / 16) * 16;
 }
 
-function planPasses(steps: readonly EffectStep[]): number[][] {
+function planPasses(steps: readonly EffectStep[], hasSplit = false): number[][] {
   const plan: number[][] = [];
   let group: number[] = [];
   let types: FieldType[] = [];
   let groupIsCss = false;
   let groupAlone = false;
+  const overhead: FieldType[] = hasSplit ? ["f32", "f32", "f32", "f32"] : ["f32", "f32"];
   steps.forEach((step, index) => {
     const css = step.kind === "css";
     const stepTypes: FieldType[] = step.kind === "css" ? [] : step.fields.map((item) => item.wgsl);
-    const fits = uniformBytes([...types, ...stepTypes, "f32", "f32"]) <= UNIFORM_LIMIT;
+    const fits = uniformBytes([...types, ...stepTypes, ...overhead]) <= UNIFORM_LIMIT;
     if (group.length > 0 && (css !== groupIsCss || step.kind === "head" || !fits || groupAlone)) {
       plan.push(group);
       group = [];
       types = [];
     }
-    const bytes = uniformBytes([...types, ...stepTypes, "f32", "f32"]);
+    const bytes = uniformBytes([...types, ...stepTypes, ...overhead]);
     if (bytes > UNIFORM_LIMIT) {
       throw new Error(`<Effects>: chain step ${index} needs ${bytes} bytes of uniforms; a shader pass takes at most ${UNIFORM_LIMIT}`);
     }
@@ -1104,7 +1231,7 @@ function planPasses(steps: readonly EffectStep[]): number[][] {
   return plan;
 }
 
-function shaderPass(steps: readonly EffectStep[], indices: readonly number[]): ShaderPass {
+function shaderPass(steps: readonly EffectStep[], indices: readonly number[], hasSplit = false): ShaderPass {
   const declarations: string[] = [];
   const slots: Slot[] = [];
   let body = "";
@@ -1127,22 +1254,33 @@ function shaderPass(steps: readonly EffectStep[], indices: readonly number[]): S
   const usesRate = body.includes("uniforms.fps");
   if (usesTime) declarations.push("  frame: f32,");
   if (usesRate) declarations.push("  fps: f32,");
+  if (hasSplit) {
+    declarations.push("  fx_split: f32,");
+    declarations.push("  fx_split_side: f32,");
+  }
   const struct = declarations.length > 0 ? `struct Uniforms {\n${declarations.join("\n")}\n}\n` : "";
   const first = indices[0];
-  const lines =
-    steps[first].kind === "head" ? [`  var c = fx${first}_run(uv);`] : ["  var c = sample_content(uv);"];
+  const lines: string[] = [];
+  if (hasSplit) {
+    lines.push(
+      "  let fx_active = select(uv.x >= uniforms.fx_split, uv.x < uniforms.fx_split, uniforms.fx_split_side < 0.5);",
+      "  if (!fx_active) { return sample_content(uv); }",
+    );
+  }
+  lines.push(steps[first].kind === "head" ? `  var c = fx${first}_run(uv);` : "  var c = sample_content(uv);");
   for (const index of indices) {
     if (steps[index].kind === "color") lines.push(`  c = fx${index}_run(c, uv);`);
   }
-  const source = `${PRELUDE}\n${SAMPLE}\n${struct}${body}\nfn shade(uv: vec2f) -> vec4f {\n${lines.join("\n")}\n  return c;\n}\n`;
+  const sampler = hasSplit ? SPLIT_SAMPLE : SAMPLE;
+  const source = `${PRELUDE}\n${struct}${sampler}\n${body}\nfn shade(uv: vec2f) -> vec4f {\n${lines.join("\n")}\n  return c;\n}\n`;
   return { kind: "shader", source, slots, usesTime, usesRate };
 }
 
-function passesOf(chain: readonly Effect[], time: AnimatedNode | undefined): Pass[] {
-  const steps = stepsOf(chain);
-  return planPasses(steps).map((indices): Pass => {
+function passesOf(chain: readonly Effect[], time: AnimatedNode | undefined, hasSplit = false): Pass[] {
+  const steps = stepsOf(chain, hasSplit);
+  return planPasses(steps, hasSplit).map((indices): Pass => {
     if (steps[indices[0]].kind === "css") return { kind: "css", indices };
-    const pass = shaderPass(steps, indices);
+    const pass = shaderPass(steps, indices, hasSplit);
     if (pass.usesTime && time === undefined) {
       throw new Error("<Effects>: a time-based effect must render inside a <Composition>");
     }
@@ -1150,8 +1288,8 @@ function passesOf(chain: readonly Effect[], time: AnimatedNode | undefined): Pas
   });
 }
 
-function stepsAt(chain: readonly Effect[], count: number): EffectStep[] {
-  const steps = stepsOf(chain);
+function stepsAt(chain: readonly Effect[], count: number, hasSplit = false): EffectStep[] {
+  const steps = stepsOf(chain, hasSplit);
   if (steps.length !== count) {
     throw new Error(`<Effects>: the chain changed from ${count} to ${steps.length} steps; keep the same effects in the same order`);
   }
@@ -1171,14 +1309,35 @@ function filterOf(chain: readonly Effect[], pass: CssPass, count: number): strin
     .join(" ");
 }
 
+type SplitSpec = { readonly split: number; readonly side: number };
+
+function splitSideValue(value: EffectsSplitSide | undefined): number {
+  const side = value ?? "right";
+  if (side !== "right" && side !== "left") {
+    throw new Error(`<Effects>: splitSide must be "right" or "left", got ${JSON.stringify(value)}`);
+  }
+  return side === "left" ? 0 : 1;
+}
+
+function splitSpecOf(
+  split: number | (() => number | undefined) | undefined,
+  splitSide: EffectsSplitSide | undefined,
+): SplitSpec {
+  const side = splitSideValue(splitSide);
+  const resolved = typeof split === "function" ? split() : split;
+  if (resolved === undefined) return { split: side < 0.5 ? 1 : 0, side };
+  return { split: number("<Effects>", "split", resolved, 0, 1), side };
+}
+
 function uniformsOf(
   chain: readonly Effect[],
   pass: ShaderPass,
   time: AnimatedNode | undefined,
   fps: number,
   count: number,
+  splitSpec?: SplitSpec,
 ): Uniforms {
-  const steps = stepsAt(chain, count);
+  const steps = stepsAt(chain, count, splitSpec !== undefined);
   const uniforms: Uniforms = {};
   for (const slot of pass.slots) {
     const step = steps[slot.index];
@@ -1189,21 +1348,37 @@ function uniformsOf(
   }
   if (pass.usesTime && time !== undefined) uniforms.frame = time;
   if (pass.usesRate) uniforms.fps = fps;
+  if (splitSpec !== undefined) {
+    uniforms.fx_split = splitSpec.split;
+    uniforms.fx_split_side = splitSpec.side;
+  }
   return uniforms;
 }
 
-export type EffectsProps = { chain: readonly Effect[]; style?: ViewStyle; children?: unknown };
+export type EffectsSplitSide = "right" | "left";
+
+export type EffectsProps = {
+  chain: readonly Effect[];
+  split?: number | (() => number | undefined);
+  splitSide?: EffectsSplitSide;
+  style?: ViewStyle;
+  children?: unknown;
+};
 
 export function Effects(props: EffectsProps) {
+  if (isAudioPass()) return <View>{props.children}</View>;
   const time = FrameContext().animated;
   const fps = ConfigContext().fps;
-  const count = stepsOf(props.chain).length;
+  const hasSplit = props.split !== undefined;
+  if (props.splitSide !== undefined) splitSideValue(props.splitSide);
+  if (hasSplit) splitSpecOf(props.split, props.splitSide);
+  const count = stepsOf(props.chain, hasSplit).length;
   let content: unknown = props.children;
-  for (const pass of passesOf(props.chain, time)) {
+  for (const pass of passesOf(props.chain, time, hasSplit)) {
     content =
       pass.kind === "css"
         ? cssLayer(props, pass, count, content)
-        : shaderLayer(props, pass, count, time, fps, content);
+        : shaderLayer(props, pass, count, time, fps, hasSplit, content);
   }
   return <View style={{ ...FILL, ...props.style }}>{content}</View>;
 }
@@ -1218,10 +1393,12 @@ function shaderLayer(
   count: number,
   time: AnimatedNode | undefined,
   fps: number,
+  hasSplit: boolean,
   content: unknown,
 ): JSX.Element {
+  const splitSpec = (): SplitSpec | undefined => (hasSplit ? splitSpecOf(props.split, props.splitSide) : undefined);
   return (
-    <ShaderEffect source={pass.source} uniforms={uniformsOf(props.chain, pass, time, fps, count)} style={FILL}>
+    <ShaderEffect source={pass.source} uniforms={uniformsOf(props.chain, pass, time, fps, count, splitSpec())} style={FILL}>
       {content}
     </ShaderEffect>
   );
@@ -1238,25 +1415,196 @@ export type GlassProps = {
 };
 
 export function Glass(props: GlassProps) {
+  if (isAudioPass()) return <View>{props.children}</View>;
   return <View style={glassStyle(props)}>{props.children}</View>;
 }
 
+function isLightGround(): boolean {
+  const ambient = ambientStyle();
+  if (ambient === null) return false;
+  const hex = ambient.palette.ground;
+  const r = Number.parseInt(hex.slice(1, 3), 16);
+  const g = Number.parseInt(hex.slice(3, 5), 16);
+  const b = Number.parseInt(hex.slice(5, 7), 16);
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.5;
+}
+
 function glassStyle(props: GlassProps): ViewStyle {
-  const blur = number("<Glass>", "blur", props.blur ?? 24, 0, 200);
-  const saturate = number("<Glass>", "saturate", props.saturate ?? 1.4, 0, 10);
-  const radius = number("<Glass>", "radius", props.radius ?? 32, 0, 100000);
-  const tint = colorOf("<Glass>", "tint", props.tint ?? "rgba(255, 255, 255, 0.14)");
-  const edge = colorOf("<Glass>", "edge", props.edge ?? "rgba(255, 255, 255, 0.35)");
+  const light = isLightGround();
+  const blur = number("<Glass>", "blur", props.blur ?? 20, 0, 200);
+  const saturate = number("<Glass>", "saturate", props.saturate ?? 1.35, 0, 10);
+  const radius = number("<Glass>", "radius", props.radius ?? 24, 0, 100000);
+  const defaultTint = light ? "rgba(255, 255, 255, 0.62)" : "rgba(255, 255, 255, 0.08)";
+  const defaultEdge = light ? "rgba(15, 23, 42, 0.12)" : "rgba(255, 255, 255, 0.18)";
+  const tint = colorOf("<Glass>", "tint", props.tint ?? defaultTint);
+  const edge = colorOf("<Glass>", "edge", props.edge ?? defaultEdge);
+  const sheen = light
+    ? "linear-gradient(180deg, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0) 48%)"
+    : "linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 44%, rgba(255, 255, 255, 0) 100%)";
+  const shadow = light
+    ? "inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 12px 32px rgba(15, 23, 42, 0.1)"
+    : "inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 18px 48px rgba(0, 0, 0, 0.32)";
   return {
     borderRadius: radius,
     borderWidth: 1,
     borderColor: edge,
     backgroundColor: tint,
+    backgroundImage: sheen,
     backdropFilter: `blur(${blur}px) saturate(${saturate})`,
-    boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 24px 60px rgba(0, 0, 0, 0.28)",
+    boxShadow: shadow,
     overflow: "hidden",
     ...props.style,
   };
+}
+
+export interface LoupeProps {
+  size?: number;
+  zoom?: number;
+  focusX: number | (() => number);
+  focusY: number | (() => number);
+  contentWidth: number;
+  contentHeight: number;
+  borderColor?: string;
+  borderWidth?: number;
+  crosshair?: boolean;
+  label?: string;
+  style?: ViewStyle;
+  children?: JSX.Element;
+}
+
+export function Loupe(props: LoupeProps) {
+  if (isAudioPass()) return null;
+  const size = number("<Loupe>", "size", props.size ?? 220, 16, 10000);
+  const zoom = props.zoom ?? 2.2;
+  if (typeof zoom !== "number" || !Number.isFinite(zoom) || !(zoom > 1) || zoom > 100) {
+    throw new Error(`<Loupe>: zoom must be a finite number above 1 and at most 100, got ${String(zoom)}`);
+  }
+  const contentWidth = number("<Loupe>", "contentWidth", props.contentWidth, 1, 100000);
+  const contentHeight = number("<Loupe>", "contentHeight", props.contentHeight, 1, 100000);
+  const borderWidth = number("<Loupe>", "borderWidth", props.borderWidth ?? 3, 0, 100);
+  const borderColor = colorOf("<Loupe>", "borderColor", props.borderColor ?? "rgba(255, 255, 255, 0.85)");
+  const crosshair = props.crosshair ?? true;
+  const radius = size / 2;
+  const readFocus = (label: string, raw: number | (() => number)): number => {
+    const value = typeof raw === "function" ? raw() : raw;
+    return number("<Loupe>", label, value, -1e9, 1e9);
+  };
+  const contentStyle = (): ViewStyle => {
+    const fx = readFocus("focusX", props.focusX);
+    const fy = readFocus("focusY", props.focusY);
+    return {
+      position: "absolute",
+      left: 0,
+      top: 0,
+      width: contentWidth,
+      height: contentHeight,
+      transformOrigin: "0px 0px",
+      transform: `translate(${radius - fx * zoom}px, ${radius - fy * zoom}px) scale(${zoom})`,
+    };
+  };
+  const tickGap = 4;
+  const tickLen = 9;
+  const tickColor = "rgba(255, 255, 255, 0.65)";
+  const hasLabel = typeof props.label === "string" && props.label.trim() !== "";
+  return (
+    <View style={{ width: size, alignItems: "center", ...props.style }}>
+      <View
+        style={{
+          width: size,
+          height: size,
+          borderRadius: radius,
+          overflow: "hidden",
+          position: "relative",
+          backgroundColor: "#090d16",
+          boxShadow: "0 16px 40px rgba(0, 0, 0, 0.45)",
+        }}
+      >
+        <View style={contentStyle()}>{props.children}</View>
+        {crosshair ? (
+          <View style={FILL}>
+            <View
+              style={{
+                position: "absolute",
+                left: radius - tickGap - tickLen,
+                top: radius - 0.5,
+                width: tickLen,
+                height: 1,
+                backgroundColor: tickColor,
+              }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                left: radius + tickGap,
+                top: radius - 0.5,
+                width: tickLen,
+                height: 1,
+                backgroundColor: tickColor,
+              }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                left: radius - 0.5,
+                top: radius - tickGap - tickLen,
+                width: 1,
+                height: tickLen,
+                backgroundColor: tickColor,
+              }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                left: radius - 0.5,
+                top: radius + tickGap,
+                width: 1,
+                height: tickLen,
+                backgroundColor: tickColor,
+              }}
+            />
+          </View>
+        ) : null}
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: size,
+            height: size,
+            borderRadius: radius,
+            borderWidth,
+            borderColor,
+            boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.35)",
+          }}
+        />
+      </View>
+      {hasLabel ? (
+        <View
+          style={{
+            marginTop: 10,
+            paddingHorizontal: 12,
+            paddingVertical: 5,
+            borderRadius: 999,
+            backgroundColor: "rgba(10, 15, 28, 0.86)",
+            borderWidth: 1,
+            borderColor: "rgba(255, 255, 255, 0.16)",
+          }}
+        >
+          <Text
+            style={{
+              color: "#f8fafc",
+              fontSize: Math.max(14, Math.round(size * 0.1)),
+              fontWeight: 600,
+              letterSpacing: 1,
+              textTransform: "uppercase",
+            }}
+          >
+            {props.label}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
 }
 
 const REVEAL_KINDS = [
@@ -1347,6 +1695,7 @@ function revealMaskAt(props: RevealProps, frame: number): string {
 }
 
 export function Reveal(props: RevealProps) {
+  if (isAudioPass()) return <View>{props.children}</View>;
   const local = FrameContext();
   return (
     <View style={{ ...FILL, ...props.style, maskImage: revealMaskAt(props, local.frame()) }}>
@@ -1552,6 +1901,7 @@ function circleMask(circle: number, feather: number): string {
 }
 
 export function ClipTo(props: ClipToProps) {
+  if (isAudioPass()) return <View>{props.children}</View>;
   const given = [props.circle, props.rounded, props.path].filter((value) => value !== undefined).length;
   if (given !== 1) throw new Error(`<ClipTo>: give exactly one of circle, rounded or path, got ${given}`);
   if (props.circle !== undefined) {
@@ -1828,6 +2178,7 @@ function timeOf(who: string): AnimatedNode {
 }
 
 function FillBox(props: { source: string; uniforms: Uniforms; style?: ViewStyle }) {
+  if (isAudioPass()) return null;
   return <Shader source={props.source} uniforms={props.uniforms} style={{ ...FILL, ...props.style }} />;
 }
 
@@ -2092,6 +2443,7 @@ function particleColors(who: string, values: readonly string[] | undefined, fall
 }
 
 function ParticleLayer(props: { paint: Painter; style?: ViewStyle }) {
+  if (isAudioPass()) return null;
   const frame = FrameContext().frame;
   const fps = ConfigContext().fps;
   return (

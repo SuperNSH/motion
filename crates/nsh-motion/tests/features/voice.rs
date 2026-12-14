@@ -387,3 +387,23 @@ fn narration_passes_its_mix_options_to_its_sound() {
     assert_eq!((mix.stream_index, mix.loop_curve), (1, LoopCurve::Repeat));
     assert_eq!(mix.duck.map(|duck| duck.depth_db), Some(-6.0));
 }
+
+#[test]
+fn narration_defaults_voice_to_true_and_allows_omitting_timings() {
+    let bundle = compile(&fixture("narration-bare.tsx")).expect("compiles");
+    let mut driver =
+        Driver::start(&bundle, Size::new(Points(320.0), Points(180.0)), 1.0, ApproxTextEngine).expect("starts");
+    driver.select(Some("bare")).expect("selects bare");
+    driver.step(0).expect("steps bare");
+    let clips = driver.mix_clips();
+    assert_eq!(clips.len(), 1, "one narration clip");
+    assert!(clips[0].mix.voice, "Narration defaults voice to true");
+
+    let mut non_voice =
+        Driver::start(&bundle, Size::new(Points(320.0), Points(180.0)), 1.0, ApproxTextEngine).expect("starts");
+    non_voice.select(Some("non-voice")).expect("selects non-voice");
+    non_voice.step(0).expect("steps non-voice");
+    let non_voice_clips = non_voice.mix_clips();
+    assert_eq!(non_voice_clips.len(), 1, "one clip");
+    assert!(!non_voice_clips[0].mix.voice, "explicit voice={{false}} is respected");
+}
