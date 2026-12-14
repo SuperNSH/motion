@@ -23,8 +23,10 @@ Direct exports of `tsx/index.tsx` (re-exported from `nsh-motion`):
 | `cancelRender` | `(message: string) => void` | Aborts the render with an error message. |
 | `kitCall` | `<T>(name: string, payload?: object) => Promise<T>` | Low-level host kit RPC call. |
 | `useKit` | `<T>(name: string, payload?: object) => () => T \| null` | Reactive host kit query; resolves before the frame paints. |
+| `readGzipText` | `(assetPath: string) => Promise<string>` | Decompresses a gzipped UTF-8 asset (e.g. `.paths.gz`, confined to asset root, capped at 32 MB inflated, cached in `KitAnswers`). |
+| `useGzipText` | `(assetPath: string) => () => string \| null` | Reactive accessor wrapper around `readGzipText`; settles before frame 0. |
 | `Audio` | `<Audio src from? trimStart? trimEnd? loop? ...SoundProps />` | Places an audio clip; see `reference/audio-captions.md`. |
-| `Img` | `<Img src style? />` | Renders an imported image or `--allow-network` URL; see `reference/media-fx.md`. |
+| `Img` | `<Img src style? />` | Renders an imported image (PNG, JPEG, WebP, SVG, `.svgz`) or `--allow-network` URL; see `reference/media-fx.md`. |
 | `Video` | `<Video src trimStart? trimEnd? playbackRate? muted? loop? reverse? freezeAt? ...SoundProps />` | Decodes a video clip frame by frame; see `reference/media-fx.md`. |
 | `AnimatedImage` | `<AnimatedImage src trimStart? trimEnd? playbackRate? loop? reverse? freezeAt? />` | Plays animated `.gif`, `.webp`, or `.apng`; see `reference/media-fx.md`. |
 | `useMediaInfo` | `(src: string) => () => MediaInfo \| null` | Probes duration, dimensions, fps, and stream flags; see `reference/media-fx.md`. |

@@ -117,6 +117,15 @@ struct CachedAsset {
     pixels: Arc<Pixels>,
 }
 
+struct InputHash {
+    name: String,
+    hash: String,
+    width: u32,
+    height: u32,
+}
+
+type ResolvedChildren = (BTreeMap<String, ChildImage>, Vec<InputHash>);
+
 #[derive(Default)]
 struct State {
     descriptions: Lru<Arc<str>>,
@@ -305,7 +314,7 @@ impl SkslShaders {
         images: Option<&Value>,
         videos: &mut VideoFrames,
         fonts: &FontRegistry,
-    ) -> Result<(BTreeMap<String, ChildImage>, Vec<(String, String, u32, u32)>), Error> {
+    ) -> Result<ResolvedChildren, Error> {
         let mut children = BTreeMap::new();
         let mut hashes = Vec::new();
         let Some(value) = images else {
@@ -320,7 +329,12 @@ impl SkslShaders {
         let ordered: BTreeMap<&String, &Value> = map.iter().collect();
         for (name, spec) in ordered {
             let (child, input_hash) = self.resolve_child(name, spec, videos, fonts)?;
-            hashes.push((name.clone(), input_hash, child.pixels.width, child.pixels.height));
+            hashes.push(InputHash {
+                name: name.clone(),
+                hash: input_hash,
+                width: child.pixels.width,
+                height: child.pixels.height,
+            });
             children.insert(name.clone(), child);
         }
         Ok((children, hashes))
@@ -691,7 +705,7 @@ fn compute_combined_hash(
     logical_h: u32,
     pixel_w: u32,
     pixel_h: u32,
-    input_hashes: &[(String, String, u32, u32)],
+    input_hashes: &[InputHash],
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(payload_hash.as_bytes());
@@ -699,13 +713,13 @@ fn compute_combined_hash(
     hasher.update(&logical_h.to_le_bytes());
     hasher.update(&pixel_w.to_le_bytes());
     hasher.update(&pixel_h.to_le_bytes());
-    for (name, input_hash, w, h) in input_hashes {
-        hasher.update(&(name.len() as u64).to_le_bytes());
-        hasher.update(name.as_bytes());
-        hasher.update(&(input_hash.len() as u64).to_le_bytes());
-        hasher.update(input_hash.as_bytes());
-        hasher.update(&w.to_le_bytes());
-        hasher.update(&h.to_le_bytes());
+    for entry in input_hashes {
+        hasher.update(&(entry.name.len() as u64).to_le_bytes());
+        hasher.update(entry.name.as_bytes());
+        hasher.update(&(entry.hash.len() as u64).to_le_bytes());
+        hasher.update(entry.hash.as_bytes());
+        hasher.update(&entry.width.to_le_bytes());
+        hasher.update(&entry.height.to_le_bytes());
     }
     hasher.finalize().to_hex().to_string()
 }

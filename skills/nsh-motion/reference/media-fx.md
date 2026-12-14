@@ -9,7 +9,7 @@ Import local files (`import clip from "./assets/clip.mp4"`; `import photo from "
 | Export | Signature | Notes |
 |---|---|---|
 | `Video` | `<Video src trimStart? trimEnd? playbackRate? muted? loop? reverse? freezeAt? resizeMode? ...SoundProps style? />` | Native frame-by-frame decode (6-frame lookahead). `trimStart`/`trimEnd` in clip seconds. `playbackRate` may be a number or `(localFrame) => number` (function requires `muted` and finite `<Sequence>`). Sound is mixed unless `muted`, `reverse`, or `freezeAt`. |
-| `Img` | `<Img src style? />` | Displays an imported image or `--allow-network` URL. |
+| `Img` | `<Img src style? />` | Displays an imported image (PNG, JPEG, WebP, SVG, or gzip-compressed `.svgz` up to 32 MB inflated) or `--allow-network` URL. |
 | `AnimatedImage` | `<AnimatedImage src trimStart? trimEnd? playbackRate? loop? = true reverse? freezeAt? resizeMode? style? />` | Plays `.gif`, `.webp`, or `.apng` using per-frame delays (muted). |
 | `useMediaInfo` | `(src: string) => () => MediaInfo \| null` | Reads `{ duration, width, height, fps, hasAudio, hasVideo }` (`null` in live preview). |
 
@@ -98,7 +98,33 @@ function ShaderBackdrop() {
 - Preferred format is `rgba8unorm` (`bgra8unorm` and `-srgb` also work). Under `--renderer gpu` on macOS Metal, `rgba8unorm` textures composite zero-copy into Skia Ganesh with zero CPU readback.
 - Frames are premultiplied (write alpha `1.0` for opaque shaders). Keep all uniforms strictly functions of `frame()`.
 
-## 5. Lottie (`Lottie`, `useLottieInfo`, `getLottieInfo`)
+## 5. SkSL `<RuntimeShader>`
+
+Runs custom Skia SkSL (`vec4 main(vec2 fragCoord)`) with arbitrary named `uniform shader` image, SVG, and video frame inputs on both GPU (Metal/Vulkan Ganesh) and CPU software fallback.
+
+| Prop | Type | Notes |
+|---|---|---|
+| `source` | `string \| (() => string)` | SkSL fragment shader source (`vec4 main(vec2 fragCoord)` returning premultiplied RGBA). |
+| `width` / `height` | `number?` | Logical output size in points (defaults to composition `width` / `height`). Scaled by `--scale` with `fragCoord` staying in `0..width`, `0..height`. |
+| `uniforms` | `Record<string, number \| string \| number[] \| (() => ...)>?` | Supports `float`, `vec2/3/4`, `mat2/3/4`, `int`, `ivec2/3/4`, arrays, and CSS color strings (converted to RGBA `0..1` for `vec3`/`vec4`). |
+| `images` | `Record<string, ImageInput \| (() => ImageInput)>?` | Binds named `uniform shader` children from a path/URL/`data:` URI (`src`), inline SVG (`{ svg, width?, height? }` rasterized with bundled/loaded fonts), or exact video frame (`{ video, time }`). Options: `tile?: "clamp" \| "repeat" \| "mirror" \| "decal"`, `filter?: "linear" \| "nearest"`, `coords?: "output" \| "normalized" \| "pixels"` (default `"output"`). |
+| `style` | `StyleProp?` | Optional layout/positioning overrides. |
+
+```tsx
+<RuntimeShader
+  source={sksl}
+  width={1920}
+  height={1080}
+  uniforms={{ uTime: frame() / 30, uResolution: [1920, 1080], uColor: "#ff4a00" }}
+  images={{
+    uSource: { src: photo, tile: "clamp", filter: "linear" },
+    uMask: { svg: '<svg viewBox="0 0 512 512"><circle cx="256" cy="256" r="200" fill="#fff"/></svg>', width: 512, height: 512 },
+    uVideo: { video: clip, time: frame() / 30 },
+  }}
+/>
+```
+
+## 6. Lottie (`Lottie`, `useLottieInfo`, `getLottieInfo`)
 
 | Export | Signature | Notes |
 |---|---|---|
