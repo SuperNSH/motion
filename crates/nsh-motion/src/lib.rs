@@ -24,6 +24,7 @@ pub mod review;
 mod runner;
 mod skill;
 mod sksl;
+pub mod studio_edits;
 mod three;
 pub mod timespec;
 mod video;
@@ -42,3 +43,4 @@ pub use render::{
     Progress, RenderJob, RenderSummary, Renderer, Segments, StillJob, StillSummary, compositions, compositions_with,
     partial_path, render, render_audio, render_frames, render_still, scale_to,
 };
+pub use studio_edits::{EditDocument, Kind, Layer, MAX_UNDO, SIDECAR_FORMAT, to_tsx};

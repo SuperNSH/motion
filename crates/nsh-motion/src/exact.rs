@@ -15,20 +15,22 @@ use std::{
 
 use nsh_core::{ApproxTextEngine, Points, Size};
 use nsh_media::{Codec, DecoderKill, Frame};
-use nsh_render::FontRegistry;
+use nsh_render::{FontRegistry, SkiaTextEngine};
+use nsh_scene::display::{DisplayList, Rgba};
 use serde_json::{Value, json};
 
 use crate::{
-    AudioClip, Cancel, Driver, Error, FrameRange, MotionBlur, RenderJob,
+    AudioClip, Cancel, Driver, EditDocument, Error, FrameRange, MotionBlur, RenderJob,
     assets::AssetResolver,
     bundle::{Bundle, CompileOptions, Extensions, compile_with},
     driver::{CompositionMeta, StudioInfo},
     inspect::{self, Node},
     render::{self, FramePainter, Renderer, StepSetup, Stepped, Stepper},
+    studio_edits::{self, MAX_UNDO},
     watch::snapshot,
 };
 
-const PAGE: &str = include_str!("exact.html");
+include!(concat!(env!("OUT_DIR"), "/studio_page.rs"));
 
 const MAX_CONNECTIONS: usize = 32;
 
@@ -60,6 +62,7 @@ const JPEG_QUALITY: u8 = 85;
 const MAX_SCALE: f32 = 4.0;
 
 const MAX_PROPS: usize = 64 * 1024;
+const MAX_EDITS: usize = studio_edits::MAX_DOCUMENT_BYTES;
 const DEFAULT_WAVEFORM_BUCKETS: usize = 200;
 const MAX_WAVEFORM_BUCKETS: usize = 4096;
 const MAX_INSPECTIONS: usize = 64;
@@ -149,6 +152,7 @@ impl Server {
             .prefix("nsh-motion-exact-")
             .tempdir()
             .map_err(|error| Error::io("creating the audio directory", error))?;
+        let studio = StudioState::new(&options.entry);
         let shared = Arc::new(Shared {
             root: project_root(&options.entry),
             props_file: options.props_file,
@@ -186,6 +190,10 @@ impl Server {
             render: Arc::new(Mutex::new(RenderTask::default())),
             render_thread: Mutex::new(None),
             own_writes: Mutex::new(Vec::new()),
+            studio: Arc::new(Mutex::new(studio)),
+            edits_version: Arc::new(AtomicU64::new(0)),
+            check: Arc::new(Mutex::new(CheckTask::default())),
+            check_thread: Mutex::new(None),
         });
         let accept = {
             let shared = shared.clone();
@@ -253,6 +261,9 @@ impl Server {
         if let Some(render) = lock(&self.shared.render_thread).take() {
             join_within(render, STAGE_WAIT);
         }
+        if let Some(check) = lock(&self.shared.check_thread).take() {
+            join_within(check, STAGE_WAIT);
+        }
         lock(&self.shared.inspect_queue).take();
         self.shared.inspect_decoders.kill_all();
         if let Some(inspector) = lock(&self.shared.inspect_thread).take() {
@@ -319,6 +330,10 @@ struct Shared {
     render: Arc<Mutex<RenderTask>>,
     render_thread: Mutex<Option<JoinHandle<()>>>,
     own_writes: Mutex<Vec<PathBuf>>,
+    studio: Arc<Mutex<StudioState>>,
+    edits_version: Arc<AtomicU64>,
+    check: Arc<Mutex<CheckTask>>,
+    check_thread: Mutex<Option<JoinHandle<()>>>,
     audio_ready: Condvar,
     audio_serial: AtomicU64,
     gpu: Arc<nsh_render::Gpu>,
@@ -483,12 +498,14 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
                 stages.clear();
                 retired_audio = Some(std::mem::take(&mut state.cancel));
                 prune_before = Some(state.version);
+                // why: the sidecar is read under the published compositions, so no reply sees a build without its layers.
+                load_sidecar(shared, &state.compositions);
             }
             Err(error) => {
                 state.error = Some(ErrorInfo { code: error.code(), message: error.to_string(), frame: error_frame })
             }
         }
-        (version_message(&state).to_string(), retired_audio, prune_before)
+        (version_message(&state, shared.edits_version.load(Ordering::SeqCst)).to_string(), retired_audio, prune_before)
     };
     notify(shared, message);
     if let Some(version) = prune_before {
@@ -556,8 +573,8 @@ fn notify(shared: &Shared, message: String) {
     lock(&shared.subscribers).retain(|subscriber| subscriber.send(message.clone()).is_ok());
 }
 
-fn version_message(state: &State) -> Value {
-    json!({ "version": state.version, "error": state.error.as_ref().map(error_json) })
+fn version_message(state: &State, edits_version: u64) -> Value {
+    json!({ "version": state.version, "error": state.error.as_ref().map(error_json), "editsVersion": edits_version })
 }
 
 fn error_json(error: &ErrorInfo) -> Value {
@@ -796,26 +813,31 @@ fn read_request_body(
         Some(length) if is_body_post(head) && !head.chunked_or_expect => length,
         _ => return Err(Failure::new(400, ERR_BAD_REQUEST, "request bodies are not served")),
     };
-    if length > MAX_PROPS as u64 {
-        return Err(Failure::new(400, ERR_BAD_REQUEST, format!("props are larger than {MAX_PROPS} bytes")));
+    let limit = body_limit(path_of(&head.target));
+    if length > limit as u64 {
+        return Err(Failure::new(400, ERR_BAD_REQUEST, format!("the body is larger than {limit} bytes")));
     }
     let length = length as usize;
     let started = Instant::now();
     let mut chunk = [0u8; 4096];
     while pending.len() < length {
         if shared.stop.is_cancelled() || started.elapsed() >= IDLE {
-            return Err(Failure::new(400, ERR_BAD_REQUEST, "the props body did not arrive"));
+            return Err(Failure::new(400, ERR_BAD_REQUEST, "the body did not arrive"));
         }
         match stream.read(&mut chunk) {
-            Ok(0) => return Err(Failure::new(400, ERR_BAD_REQUEST, "the props body ended early")),
+            Ok(0) => return Err(Failure::new(400, ERR_BAD_REQUEST, "the body ended early")),
             Ok(read) => pending.extend_from_slice(&chunk[..read]),
             Err(error)
                 if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
-            Err(_) => return Err(Failure::new(400, ERR_BAD_REQUEST, "the props body could not be read")),
+            Err(_) => return Err(Failure::new(400, ERR_BAD_REQUEST, "the body could not be read")),
         }
     }
     let body: Vec<u8> = pending.drain(..length).collect();
-    String::from_utf8(body).map(Some).map_err(|_| Failure::new(400, ERR_BAD_REQUEST, "props are not UTF-8"))
+    String::from_utf8(body).map(Some).map_err(|_| Failure::new(400, ERR_BAD_REQUEST, "the body is not UTF-8"))
+}
+
+fn body_limit(path: &str) -> usize {
+    if DOCUMENT_ROUTES.contains(&path) { MAX_EDITS } else { MAX_PROPS }
 }
 
 fn refuse_and_close(stream: &mut TcpStream, failure: &Failure) {
@@ -936,7 +958,9 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
             "content-type" => head.content_type = Some(value.to_owned()),
             "content-length" => {
                 let length = value.parse::<u64>().map_err(|_| ())?;
-                head.content_length = Some(length);
+                if head.content_length.replace(length).is_some() {
+                    return Err(());
+                }
                 head.has_body |= length != 0;
             }
             "transfer-encoding" | "expect" => {
@@ -1016,9 +1040,26 @@ enum Target {
     Inspect { version: u64, composition: String, frame: u32, point: Option<(f32, f32)> },
     Selection,
     RenderStatus,
+    Edits { composition: Option<String> },
+    CheckStatus,
 }
 
-const BODY_ROUTES: [&str; 5] = ["/api/props", "/api/props/save", "/api/selection", "/api/render", "/api/render/cancel"];
+const BODY_ROUTES: [&str; 11] = [
+    "/api/props",
+    "/api/props/save",
+    "/api/selection",
+    "/api/render",
+    "/api/render/cancel",
+    "/api/edits",
+    "/api/edits/undo",
+    "/api/edits/redo",
+    "/api/edits/save",
+    "/api/edits/export-tsx",
+    "/api/check",
+];
+const EMPTY_BODY_ROUTES: [&str; 5] =
+    ["/api/edits/undo", "/api/edits/redo", "/api/edits/save", "/api/edits/export-tsx", "/api/check"];
+const DOCUMENT_ROUTES: [&str; 2] = ["/api/edits", "/api/edits/export-tsx"];
 
 fn path_of(target: &str) -> &str {
     target.split_once('?').map_or(target, |(path, _)| path)
@@ -1039,7 +1080,17 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
         "/api/state" => return Ok(Target::State),
         "/api/selection" => return Ok(Target::Selection),
         "/api/render/status" => return Ok(Target::RenderStatus),
+        "/api/edits" => {
+            return Ok(Target::Edits {
+                composition: match query_value(query, "composition") {
+                    Some(id) => Some(decode_segment(id)?),
+                    None => None,
+                },
+            });
+        }
+        "/api/check/status" => return Ok(Target::CheckStatus),
         "/api/props" => return Err(Failure::new(405, ERR_METHOD, "props are posted to /api/props, not read")),
+        "/api/check" => return Err(Failure::new(405, ERR_METHOD, "a check is posted to /api/check, not read")),
         _ => {}
     }
     let not_found = || Failure::new(404, ERR_NOT_FOUND, format!("no route for {path}"));
@@ -1225,6 +1276,7 @@ fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Sha
         let result = match body {
             Some(text) => post_body(shared, path, text),
             None if path == "/api/render/cancel" => Ok(cancel_render(shared)),
+            None if EMPTY_BODY_ROUTES.contains(&path) => post_body(shared, path, "{}"),
             None => Err(Failure::new(400, ERR_BAD_REQUEST, format!("{path} needs a JSON body"))),
         };
         return answer(stream, keep, shared, result);
@@ -1290,6 +1342,19 @@ fn body_for(target: Target, range: Option<&str>, shared: &Shared) -> Result<Body
         }
         Target::Selection => Ok(json_body(200, &json!({ "selection": lock(&shared.selection).clone() }))),
         Target::RenderStatus => Ok(json_body(200, &lock(&shared.render).json())),
+        Target::Edits { composition } => {
+            let composition = match composition {
+                Some(id) => {
+                    if composition_of(shared, &id).is_none() {
+                        return Err(Failure::new(404, ERR_NOT_FOUND, format!("no composition {id}")));
+                    }
+                    Some(id)
+                }
+                None => selected_composition(shared),
+            };
+            Ok(json_body(200, &edits_json_locked(&lock(&shared.studio), composition)))
+        }
+        Target::CheckStatus => Ok(json_body(200, &lock(&shared.check).json())),
     }
 }
 
@@ -1318,10 +1383,6 @@ fn state_json(shared: &Shared) -> Value {
             })
         })
         .collect();
-    let selected = match &shared.composition {
-        Some(id) if state.compositions.iter().any(|meta| &meta.id == id) => Some(id.clone()),
-        _ => state.compositions.first().map(|meta| meta.id.clone()),
-    };
     let (console_total, console) = crate::app_log::recent_lines();
     json!({
         "version": state.version,
@@ -1330,11 +1391,12 @@ fn state_json(shared: &Shared) -> Value {
         "systemFonts": shared.system_fonts,
         "motionBlur": shared.motion_blur.map(|blur| json!({ "samples": blur.samples, "shutterAngle": blur.shutter_angle })),
         "compositions": compositions,
-        "selected": selected,
+        "selected": selected_in(&state, shared.composition.as_deref()),
         "error": state.error.as_ref().map(error_json),
         "props": state.props.clone(),
         "consoleTotal": console_total,
         "console": console,
+        "editsVersion": shared.edits_version.load(Ordering::SeqCst),
     })
 }
 
@@ -1349,7 +1411,7 @@ fn serve_events(stream: &mut TcpStream, shared: &Shared) -> io::Result<()> {
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n")
             .as_bytes(),
     )?;
-    let current = version_message(&lock(&shared.state)).to_string();
+    let current = version_message(&lock(&shared.state), shared.edits_version.load(Ordering::SeqCst)).to_string();
     stream.write_all(format!("data: {current}\n\n").as_bytes())?;
     stream.flush()?;
     let mut last_write = Instant::now();
@@ -1502,6 +1564,8 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
             }
         }
     };
+    let studio =
+        lock(&shared.studio).documents.get(composition).map(|document| (composition.to_owned(), (**document).clone()));
     let mut task = lock(&shared.render);
     if task.running() {
         return Err(Failure::new(409, ERR_BUSY, "a render is already running"));
@@ -1519,6 +1583,7 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
     job.extensions = shared.extensions.clone();
     job.renderer = shared.renderer;
     job.encoding.draft = draft;
+    job.studio = studio;
     job.cancel = cancel.clone();
     let serial = task.serial + 1;
     remember_write(shared, &path);
@@ -1588,6 +1653,386 @@ fn cancel_render(shared: &Shared) -> Body {
 }
 
 type FileAnswer = (File, u64, Vec<(&'static str, String)>);
+
+struct HistoryEntry {
+    composition: String,
+    document: EditDocument,
+    label: Option<String>,
+    coalesce: Option<String>,
+}
+
+struct Saved {
+    version: u64,
+    path: PathBuf,
+    relative: String,
+}
+
+struct StudioState {
+    documents: BTreeMap<String, Arc<EditDocument>>,
+    version: u64,
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
+    saved: Option<Saved>,
+    error: Option<String>,
+    pending: Option<(PathBuf, String)>,
+}
+
+impl StudioState {
+    fn new(entry: &Path) -> Self {
+        let mut state = Self {
+            documents: BTreeMap::new(),
+            version: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            saved: None,
+            error: None,
+            pending: None,
+        };
+        match studio_edits::sidecar_path(entry) {
+            Ok(path) if path.is_file() => match std::fs::read_to_string(&path) {
+                Ok(text) => state.pending = Some((path, text)),
+                Err(error) => state.error = Some(format!("reading {}: {error}", path.display())),
+            },
+            Ok(_) => {}
+            Err(error) => state.error = Some(error.to_string()),
+        }
+        state
+    }
+}
+
+fn selected_composition(shared: &Shared) -> Option<String> {
+    selected_in(&lock(&shared.state), shared.composition.as_deref())
+}
+
+fn selected_in(state: &State, wanted: Option<&str>) -> Option<String> {
+    match wanted {
+        Some(id) if state.compositions.iter().any(|meta| meta.id == id) => Some(id.to_owned()),
+        _ => state.compositions.first().map(|meta| meta.id.clone()),
+    }
+}
+
+fn composition_of(shared: &Shared, composition: &str) -> Option<CompositionMeta> {
+    lock(&shared.state).compositions.iter().find(|meta| meta.id == composition).cloned()
+}
+
+fn load_sidecar(shared: &Shared, compositions: &[CompositionMeta]) {
+    let fps: BTreeMap<String, f64> = compositions.iter().map(|meta| (meta.id.clone(), meta.fps)).collect();
+    let mut studio = lock(&shared.studio);
+    let Some((path, text)) = studio.pending.take() else { return };
+    if studio.version != 0 {
+        return;
+    }
+    let saved = || {
+        relative_to_root(&shared.root, &path).map(|relative| Saved { version: 0, path: path.clone(), relative }).ok()
+    };
+    match EditDocument::read_sidecar(&text, |id| fps.get(id).copied().unwrap_or(30.0)) {
+        Ok(documents) => {
+            studio.documents = documents.into_iter().map(|(id, document)| (id, Arc::new(document))).collect();
+            studio.saved = saved();
+        }
+        Err(error) => studio.error = Some(error),
+    }
+}
+
+fn edits_json_locked(studio: &StudioState, composition: Option<String>) -> Value {
+    let document = composition
+        .as_ref()
+        .and_then(|id| studio.documents.get(id))
+        .map_or_else(|| json!({ "layers": [] }), |document| document.to_value());
+    json!({
+        "version": studio.version,
+        "composition": composition,
+        "document": document,
+        "history": {
+            "undo": studio.undo.len(),
+            "redo": studio.redo.len(),
+            "label": studio.undo.last().and_then(|entry| entry.label.clone()),
+        },
+        "saved": studio.saved.as_ref().map(|saved| json!({
+            "version": saved.version,
+            "path": saved.path.display().to_string(),
+            "relative": saved.relative,
+        })),
+        "dirty": studio.version != studio.saved.as_ref().map_or(0, |saved| saved.version),
+        "studioError": studio.error,
+    })
+}
+
+fn set_document(studio: &mut StudioState, composition: &str, document: EditDocument) {
+    if document.is_empty() {
+        studio.documents.remove(composition);
+    } else {
+        studio.documents.insert(composition.to_owned(), Arc::new(document));
+    }
+}
+
+fn bump_edits(shared: &Shared, mut studio: MutexGuard<'_, StudioState>) {
+    studio.version += 1;
+    let version = studio.version;
+    drop(studio);
+    shared.edits_version.store(version, Ordering::SeqCst);
+    lock(&shared.cache).retain(|key| key.edits == version);
+    let message = version_message(&lock(&shared.state), version).to_string();
+    notify(shared, message);
+}
+
+fn edit_failure(message: String) -> Failure {
+    Failure::new(400, ERR_BAD_REQUEST, message)
+}
+
+fn post_edit(shared: &Shared, text: &str) -> Result<Body, Failure> {
+    let bad = |message: String| edit_failure(message);
+    let request: Value = serde_json::from_str(text).map_err(|error| bad(format!("the edit is not JSON: {error}")))?;
+    let fields = request.as_object().ok_or_else(|| bad("an edit is a JSON object".to_owned()))?;
+    for key in fields.keys() {
+        if !matches!(key.as_str(), "composition" | "document" | "label" | "coalesce") {
+            return Err(bad(format!("{key} is not an edit field")));
+        }
+    }
+    let composition = request
+        .get("composition")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("an edit names its composition".to_owned()))?
+        .to_owned();
+    let meta = composition_of(shared, &composition)
+        .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")))?;
+    let document = EditDocument::from_value(
+        request.get("document").ok_or_else(|| bad("an edit carries a document".to_owned()))?,
+        meta.fps,
+    )
+    .map_err(|message| bad(format!("{message} (composition {composition})")))?;
+    let label = match request.get("label") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(label)) if label.chars().count() <= 80 => Some(label.clone()),
+        Some(_) => return Err(bad("label must be a string of at most 80 characters".to_owned())),
+    };
+    let coalesce = match request.get("coalesce") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(key)) => Some(key.clone()),
+        Some(_) => return Err(bad("coalesce must be a string".to_owned())),
+    };
+    let mut studio = lock(&shared.studio);
+    let previous = studio.documents.get(&composition).cloned();
+    if previous.as_deref() == Some(&document) || previous.is_none() && document.is_empty() {
+        return Ok(json_body(200, &edits_json_locked(&studio, Some(composition))));
+    }
+    // why: a dragged control posts many documents under one key, which must undo as a single step.
+    let coalesces = coalesce.is_some()
+        && studio.undo.last().is_some_and(|entry| entry.composition == composition && entry.coalesce == coalesce);
+    if !coalesces {
+        studio.undo.push(HistoryEntry {
+            composition: composition.clone(),
+            document: previous.map_or_else(EditDocument::default, |document| (*document).clone()),
+            label,
+            coalesce,
+        });
+        if studio.undo.len() > MAX_UNDO {
+            studio.undo.remove(0);
+        }
+    }
+    studio.redo.clear();
+    set_document(&mut studio, &composition, document);
+    bump_edits(shared, studio);
+    Ok(json_body(200, &edits_json_locked(&lock(&shared.studio), Some(composition))))
+}
+
+fn walk_history(shared: &Shared, back: bool) -> Body {
+    let current = selected_composition(shared);
+    let mut studio = lock(&shared.studio);
+    let entry = if back { studio.undo.pop() } else { studio.redo.pop() };
+    let Some(entry) = entry else {
+        return json_body(200, &edits_json_locked(&studio, current));
+    };
+    let document = studio.documents.get(&entry.composition).cloned();
+    let target = if back { &mut studio.redo } else { &mut studio.undo };
+    target.push(HistoryEntry {
+        composition: entry.composition.clone(),
+        document: document.map_or_else(EditDocument::default, |document| (*document).clone()),
+        label: entry.label.clone(),
+        coalesce: None,
+    });
+    let composition = entry.composition.clone();
+    set_document(&mut studio, &composition, entry.document);
+    bump_edits(shared, studio);
+    json_body(200, &edits_json_locked(&lock(&shared.studio), current))
+}
+
+fn save_edits(shared: &Shared) -> Result<Body, Failure> {
+    let (documents, version) = {
+        let studio = lock(&shared.studio);
+        (studio.documents.iter().map(|(id, document)| (id.clone(), (**document).clone())).collect(), studio.version)
+    };
+    let path = studio_edits::sidecar_path(&shared.entry).map_err(Failure::from)?;
+    let relative = relative_to_root(&shared.root, &path)?;
+    let path = project_path(&shared.root, &relative)?;
+    if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("nsh.json")) {
+        return Err(Failure::new(403, ERR_OUTSIDE_PROJECT, "nsh.json is the app's manifest, not a studio document"));
+    }
+    remember_write(shared, &path);
+    let mut json = serde_json::to_string_pretty(&EditDocument::sidecar_value(&documents))
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("writing the studio document: {error}")))?;
+    json.push('\n');
+    std::fs::write(&path, json)
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("writing {}: {error}", path.display())))?;
+    lock(&shared.studio).saved = Some(Saved { version, path: path.clone(), relative: relative.clone() });
+    Ok(json_body(200, &json!({ "path": path.display().to_string(), "relative": relative, "version": version })))
+}
+
+fn export_tsx(shared: &Shared, text: &str) -> Result<Body, Failure> {
+    let bad = |message: String| edit_failure(message);
+    let request: Value = serde_json::from_str(text).map_err(|error| bad(format!("the export is not JSON: {error}")))?;
+    let fields = request.as_object().ok_or_else(|| bad("the export request is a JSON object".to_owned()))?;
+    for key in fields.keys() {
+        if key != "document" {
+            return Err(bad(format!("{key} is not an export field")));
+        }
+    }
+    let composition = selected_composition(shared).ok_or_else(|| bad("no composition is selected".to_owned()))?;
+    let meta = composition_of(shared, &composition)
+        .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")))?;
+    let document = match request.get("document") {
+        None | Some(Value::Null) => lock(&shared.studio)
+            .documents
+            .get(&composition)
+            .map_or_else(EditDocument::default, |document| (**document).clone()),
+        Some(value) => EditDocument::from_value(value, meta.fps).map_err(edit_failure)?,
+    };
+    let engine = SkiaTextEngine::with_fonts(Arc::new(FontRegistry::new(shared.system_fonts))).warnings(false);
+    let tsx = studio_edits::to_tsx(&document, meta.width, meta.height, &engine);
+    Ok(json_body(200, &json!({ "tsx": tsx })))
+}
+
+#[derive(Default)]
+struct CheckTask {
+    state: &'static str,
+    composition: Option<String>,
+    frames: u32,
+    checked: Option<FrameRange>,
+    error: Option<String>,
+    findings: Vec<Value>,
+}
+
+impl CheckTask {
+    fn running(&self) -> bool {
+        self.state == "running"
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "state": if self.state.is_empty() { "idle" } else { self.state },
+            "composition": self.composition,
+            "frames": self.frames,
+            "checked": self.checked.map(|range| json!({ "start": range.start, "end": range.end })),
+            "error": self.error,
+            "findings": self.findings,
+        })
+    }
+}
+
+fn start_check(shared: &Shared, text: &str) -> Result<Body, Failure> {
+    let bad = |message: String| edit_failure(message);
+    let request: Value =
+        serde_json::from_str(text).map_err(|error| bad(format!("the check request is not JSON: {error}")))?;
+    let fields = request.as_object().ok_or_else(|| bad("the check request is a JSON object".to_owned()))?;
+    for key in fields.keys() {
+        if !matches!(key.as_str(), "composition" | "every" | "safeArea" | "captionZone") {
+            return Err(bad(format!("{key} is not a check field")));
+        }
+    }
+    let composition = match request.get("composition") {
+        None | Some(Value::Null) => selected_composition(shared),
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(_) => return Err(bad("composition must be a string".to_owned())),
+    }
+    .ok_or_else(|| bad("no composition is selected".to_owned()))?;
+    composition_of(shared, &composition)
+        .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")))?;
+    let every = match request.get("every") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            Some(text.parse::<crate::review::Every>().map_err(|message| bad(format!("every: {message}")))?)
+        }
+        Some(_) => return Err(bad("every must be a frame count such as \"1\" or a time such as \"0.5s\"".to_owned())),
+    };
+    let safe_area = match request.get("safeArea") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| bad("safeArea must be true or false".to_owned()))?,
+    };
+    let caption_zone = match request.get("captionZone") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let percent = value.as_f64().filter(|percent| percent.is_finite() && *percent > 0.0 && *percent < 100.0);
+            Some(
+                percent.ok_or_else(|| bad("captionZone is a percent above 0 and under 100".to_owned()))? as f32 / 100.0,
+            )
+        }
+    };
+    let mut task = lock(&shared.check);
+    if task.running() {
+        return Err(Failure::new(409, ERR_BUSY, "a check is already running"));
+    }
+    let mut source = crate::review::Source::new(shared.entry.clone());
+    source.composition = Some(composition.clone());
+    source.props = lock(&shared.state).props.clone();
+    source.extensions = shared.extensions.clone();
+    source.system_fonts = shared.system_fonts;
+    source.renderer = shared.renderer;
+    let options = crate::review::CheckOptions { every, safe_area, caption_zone, ..Default::default() };
+    *task = CheckTask { state: "running", composition: Some(composition), ..Default::default() };
+    let status = shared.check.clone();
+    let handle = match thread::Builder::new()
+        .name("nsh-motion-exact-check".into())
+        .stack_size(crate::render::ENGINE_STACK_BYTES)
+        .spawn(move || run_check(source, options, status))
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            *task = CheckTask::default();
+            return Err(Failure::new(500, ERR_UNAVAILABLE, format!("starting the check: {error}")));
+        }
+    };
+    let reply = task.json();
+    drop(task);
+    if let Some(old) = lock(&shared.check_thread).replace(handle) {
+        join_within(old, Duration::ZERO);
+    }
+    Ok(json_body(202, &reply))
+}
+
+fn run_check(source: crate::review::Source, options: crate::review::CheckOptions, status: Arc<Mutex<CheckTask>>) {
+    // why: the task is locked only once the check is over, so a second POST sees "running" instead of waiting.
+    let report = crate::review::check_with(&source, &options);
+    let mut task = lock(&status);
+    match report {
+        Ok(report) => {
+            let mut findings: Vec<Value> = report
+                .findings
+                .iter()
+                .map(|finding| {
+                    json!({
+                        "code": finding.code,
+                        "severity": finding.severity.as_str(),
+                        "frame": finding.frames.map(|range| range.start),
+                        "frames": finding.frames.map(|range| json!({ "start": range.start, "end": range.end })),
+                        "node": finding.node,
+                        "message": finding.message,
+                        "region": finding.region.map(|area| json!({ "x": area.x, "y": area.y, "width": area.width, "height": area.height })),
+                        "fix": finding.fix,
+                    })
+                })
+                .collect();
+            findings.sort_by_key(|finding| finding["frame"].as_u64().unwrap_or(0));
+            task.state = "done";
+            task.frames = report.frames;
+            task.checked = Some(report.checked);
+            task.findings = findings;
+        }
+        Err(error) => {
+            task.state = "failed";
+            task.error = Some(error.to_string());
+        }
+    }
+}
 
 fn serve_render_file(stream: &mut TcpStream, keep: bool, target: &str, shared: &Shared) -> io::Result<bool> {
     let query = target.split_once('?').map_or("", |(_, query)| query);
@@ -1742,6 +2187,12 @@ fn post_body(shared: &Shared, path: &str, text: &str) -> Result<Body, Failure> {
         "/api/selection" => set_selection(shared, text),
         "/api/render" => start_render(shared, text),
         "/api/render/cancel" => Ok(cancel_render(shared)),
+        "/api/edits" => post_edit(shared, text),
+        "/api/edits/undo" => Ok(walk_history(shared, true)),
+        "/api/edits/redo" => Ok(walk_history(shared, false)),
+        "/api/edits/save" => save_edits(shared),
+        "/api/edits/export-tsx" => export_tsx(shared, text),
+        "/api/check" => start_check(shared, text),
         _ => Err(Failure::new(404, ERR_NOT_FOUND, format!("no route for {path}"))),
     }
 }
@@ -2255,7 +2706,7 @@ struct FrameRequest {
 }
 
 fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, Failure> {
-    let (bundle, props, duration) = {
+    let (bundle, props, (duration, width, height)) = {
         let state = lock(&shared.state);
         if request.version != state.version {
             return Err(Failure::new(410, ERR_STALE, format!("version {} is no longer current", request.version)));
@@ -2274,7 +2725,7 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
         }
         let bundle =
             state.bundle.clone().ok_or_else(|| Failure::new(503, ERR_UNAVAILABLE, "no build has succeeded yet"))?;
-        (bundle, state.props.clone(), meta.duration_in_frames)
+        (bundle, state.props.clone(), (meta.duration_in_frames, meta.width, meta.height))
     };
     let key = FrameKey {
         version: request.version,
@@ -2282,6 +2733,7 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
         frame: request.frame,
         scale: request.scale.to_bits(),
         format: request.format,
+        edits: shared.edits_version.load(Ordering::SeqCst),
     };
     if let Some(bytes) = lock(&shared.cache).get(&key) {
         return Ok(bytes);
@@ -2289,8 +2741,14 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
     let mut attempt = 0;
     loop {
         let (reply, answer) = mpsc::sync_channel(1);
-        let (queue, id) =
-            stage_for(shared, request.version, &request.composition, bundle.clone(), props.clone(), duration)?;
+        let (queue, id) = stage_for(
+            shared,
+            request.version,
+            &request.composition,
+            bundle.clone(),
+            props.clone(),
+            (duration, width, height),
+        )?;
         match queue.send(Request { frame: request.frame, scale: request.scale, format: request.format, reply }) {
             Ok(()) => return answer.recv().map_err(|_| stage_stopped())?,
             Err(_) if attempt == 0 => {
@@ -2315,7 +2773,7 @@ fn stage_for(
     composition: &str,
     bundle: Arc<Bundle>,
     props: Option<Value>,
-    duration: u32,
+    size: (u32, u32, u32),
 ) -> Result<(Sender<Request>, u64), Failure> {
     let mut stages = lock(&shared.stages);
     if let Some(stage) = stages.get(composition) {
@@ -2333,7 +2791,8 @@ fn stage_for(
         composition: composition.to_owned(),
         props,
         version,
-        duration,
+        duration: size.0,
+        size: (size.1 as f32, size.2 as f32),
         stop: shared.stop.clone(),
         retired: retired.clone(),
         cache: shared.cache.clone(),
@@ -2343,6 +2802,8 @@ fn stage_for(
         decoders: decoders.clone(),
         system_fonts: shared.system_fonts,
         motion_blur: shared.motion_blur,
+        studio: shared.studio.clone(),
+        edits_version: shared.edits_version.clone(),
     };
     let handle = thread::Builder::new()
         .name(format!("nsh-motion-exact-stage-{composition}"))
@@ -2361,6 +2822,7 @@ struct FrameKey {
     frame: u32,
     scale: u32,
     format: Format,
+    edits: u64,
 }
 
 struct FrameCache<K: Ord + Clone> {
@@ -2524,6 +2986,9 @@ struct StageJob {
     props: Option<Value>,
     version: u64,
     duration: u32,
+    size: (f32, f32),
+    studio: Arc<Mutex<StudioState>>,
+    edits_version: Arc<AtomicU64>,
     stop: Cancel,
     retired: Cancel,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
@@ -2645,12 +3110,21 @@ impl Engine {
         self.next += 1;
         Ok(CachedStep { stepped: Arc::new(stepped), fonts: self.stepper.fonts() })
     }
+}
 
-    fn paint_and_capture(&mut self, format: Format) -> Result<(CachedStep, Vec<u8>), Error> {
-        let cached = self.step_and_capture()?;
-        let frame = self.painter.paint(&cached.stepped)?;
-        let bytes = encode(&frame, format)?;
-        Ok((cached, bytes))
+// why: the overlay is merged after the stepped cache, so an edit repaints without stepping the engine again.
+fn paint_with(painter: &mut FramePainter, stepped: &Stepped, overlay: &DisplayList) -> Result<Frame, Error> {
+    if overlay.is_empty() {
+        return painter.paint(stepped);
+    }
+    painter.paint(&stepped_with(stepped, overlay))
+}
+
+fn stepped_with(stepped: &Stepped, overlay: &DisplayList) -> Stepped {
+    Stepped {
+        key: stepped.key,
+        parts: stepped.parts.iter().map(|(list, weight)| (studio_edits::composite(list, overlay), *weight)).collect(),
+        total: stepped.total,
     }
 }
 
@@ -2674,6 +3148,10 @@ struct Worker {
     props: Option<Value>,
     version: u64,
     duration: u32,
+    size: (f32, f32),
+    studio: Arc<Mutex<StudioState>>,
+    edits_version: Arc<AtomicU64>,
+    overlay_engine: Option<(Arc<FontRegistry>, SkiaTextEngine)>,
     stop: Cancel,
     retired: Cancel,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
@@ -2703,6 +3181,10 @@ impl Worker {
             props: job.props,
             version: job.version,
             duration: job.duration,
+            size: job.size,
+            studio: job.studio,
+            edits_version: job.edits_version,
+            overlay_engine: None,
             stop: job.stop,
             retired: job.retired,
             cache: job.cache,
@@ -2744,7 +3226,38 @@ impl Worker {
     }
 
     fn key(&self, frame: u32, scale: f32, format: Format) -> FrameKey {
-        FrameKey { version: self.version, composition: self.composition.clone(), frame, scale: scale.to_bits(), format }
+        FrameKey {
+            version: self.version,
+            composition: self.composition.clone(),
+            frame,
+            scale: scale.to_bits(),
+            format,
+            edits: self.edits_version.load(Ordering::SeqCst),
+        }
+    }
+
+    fn overlay(&mut self, frame: u32, scale: f32, fonts: &Arc<FontRegistry>) -> Result<DisplayList, Error> {
+        let document = lock(&self.studio).documents.get(&self.composition).cloned();
+        let Some(document) = document else {
+            return Ok(DisplayList::new(nsh_scene::display::Size::new(0.0, 0.0), scale, Rgba::TRANSPARENT));
+        };
+        let engine = match &mut self.overlay_engine {
+            Some((registry, engine)) if Arc::ptr_eq(registry, fonts) => engine,
+            slot => &mut slot.insert((fonts.clone(), SkiaTextEngine::with_fonts(fonts.clone()).warnings(false))).1,
+        };
+        Ok(studio_edits::overlay(&document, frame, self.size.0, self.size.1, scale, engine))
+    }
+
+    fn paint_and_capture(
+        &mut self,
+        engine: &mut Engine,
+        scale: f32,
+        format: Format,
+    ) -> Result<(CachedStep, Vec<u8>), Error> {
+        let cached = engine.step_and_capture()?;
+        let overlay = self.overlay(engine.next - 1, scale, &cached.fonts)?;
+        let frame = paint_with(&mut engine.painter, &cached.stepped, &overlay)?;
+        Ok((cached, encode(&frame, format)?))
     }
 
     fn answer(
@@ -2820,7 +3333,8 @@ impl Worker {
         }
     }
 
-    fn paint_cached(&mut self, cached: &CachedStep, format: Format) -> Result<Vec<u8>, Error> {
+    fn paint_cached(&mut self, cached: &CachedStep, frame: u32, scale: f32, format: Format) -> Result<Vec<u8>, Error> {
+        let overlay = self.overlay(frame, scale, &cached.fonts)?;
         let assets = match &self.assets {
             Some(assets) => assets.clone(),
             None => {
@@ -2842,8 +3356,8 @@ impl Worker {
                 &mut slot.insert((cached.fonts.clone(), painter)).1
             }
         };
-        let frame = painter.paint(&cached.stepped)?;
-        encode(&frame, format)
+        let painted = paint_with(painter, &cached.stepped, &overlay)?;
+        encode(&painted, format)
     }
 
     fn render(
@@ -2857,7 +3371,7 @@ impl Worker {
         let scale_bits = scale.to_bits();
         if let Some(cached) = self.stepped_cache.get((frame, scale_bits)) {
             self.note_stepped_hit();
-            return Ok(self.paint_cached(&cached, format)?);
+            return Ok(self.paint_cached(&cached, frame, scale, format)?);
         }
         let is_backward = self.last.is_some_and(|last| frame < last.frame);
         let mut engine = self.take_engine(frame, scale)?;
@@ -2879,7 +3393,7 @@ impl Worker {
                 engine.skip()?;
             }
         }
-        let (cached, bytes) = engine.paint_and_capture(format)?;
+        let (cached, bytes) = self.paint_and_capture(&mut engine, scale, format)?;
         self.stepped_cache.insert((frame, scale_bits), cached);
         self.park_engine(engine);
         Ok(bytes)
@@ -2899,7 +3413,7 @@ impl Worker {
         }
         let scale_bits = last.scale.to_bits();
         if let Some(cached) = self.stepped_cache.get((frame, scale_bits)) {
-            if let Ok(bytes) = self.paint_cached(&cached, last.format) {
+            if let Ok(bytes) = self.paint_cached(&cached, frame, last.scale, last.format) {
                 lock(&self.cache).insert(key, bytes);
             }
             return;
@@ -2931,7 +3445,7 @@ impl Worker {
             self.park_engine(engine);
             return;
         }
-        match engine.paint_and_capture(last.format) {
+        match self.paint_and_capture(&mut engine, last.scale, last.format) {
             Ok((cached, bytes)) => {
                 self.stepped_cache.insert((frame, scale_bits), cached);
                 lock(&self.cache).insert(key, bytes);
@@ -3158,6 +3672,7 @@ mod tests {
         assert!(head("GET relative HTTP/1.1\r\n\r\n").is_err());
         assert!(head("GET / HTTP/1.1\r\nno colon here\r\n\r\n").is_err());
         assert!(head("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").is_err());
+        assert!(head("POST /api/edits HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n").is_err());
     }
 
     #[test]
@@ -3234,6 +3749,78 @@ mod tests {
         assert!(is_body_post(&head("POST /api/selection HTTP/1.1\r\n\r\n").unwrap()));
         assert!(!is_body_post(&head("GET /api/props HTTP/1.1\r\n\r\n").unwrap()));
         assert!(!is_body_post(&head("POST /api/state HTTP/1.1\r\n\r\n").unwrap()));
+    }
+
+    #[test]
+    fn the_edit_routes_are_body_routes_with_their_own_limits() {
+        for route in [
+            "/api/edits",
+            "/api/edits/undo",
+            "/api/edits/redo",
+            "/api/edits/save",
+            "/api/edits/export-tsx",
+            "/api/check",
+        ] {
+            let parsed =
+                head(&format!("POST {route} HTTP/1.1\r\nHost: 127.0.0.1:9\r\nContent-Length: 2\r\n\r\n")).unwrap();
+            assert!(is_body_post(&parsed), "{route}");
+        }
+        assert!(!is_body_post(&head("GET /api/edits HTTP/1.1\r\n\r\n").unwrap()));
+        assert!(!is_body_post(&head("GET /api/check/status HTTP/1.1\r\n\r\n").unwrap()));
+        assert_eq!(body_limit("/api/edits"), MAX_EDITS);
+        assert_eq!(body_limit("/api/edits/export-tsx"), MAX_EDITS);
+        assert_eq!(body_limit("/api/check"), MAX_PROPS);
+        assert_eq!(body_limit("/api/props"), MAX_PROPS);
+        assert_eq!(parse_target("/api/edits").unwrap(), Target::Edits { composition: None });
+        assert_eq!(
+            parse_target("/api/edits?composition=a%20b").unwrap(),
+            Target::Edits { composition: Some("a b".into()) }
+        );
+        assert_eq!(parse_target("/api/check/status").unwrap(), Target::CheckStatus);
+        assert_eq!(parse_target("/api/check").unwrap_err().status, 405);
+    }
+
+    #[test]
+    fn an_edit_repaints_from_the_stepped_cache_without_restarting_the_engine() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = dir.path().join("anim.tsx");
+        std::fs::write(
+            &entry,
+            r##"import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0b1220" }}>
+      <View style={{ position: "absolute", left: frame() * 4, top: 20, width: 24, height: 24, backgroundColor: "#38bdf8" }} />
+      <Text style={{ position: "absolute", left: 10, top: 60, fontSize: 18, color: "#f8fafc" }}>{`f${frame()}`}</Text>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInFrames={48} component={Scene} />);
+"##,
+        )
+        .expect("writes entry");
+        let (mut worker, _tx, rx) = test_worker(&entry, "anim", 48);
+        let before = ask_worker(&mut worker, &rx, 10, 0.5);
+        let document = EditDocument::from_value(
+            &json!({ "layers": [{ "id": "l_1", "kind": "shape", "x": 10, "y": 10, "width": 40, "height": 40, "fill": "#ff8800" }] }),
+            30.0,
+        )
+        .unwrap();
+        lock(&worker.studio).documents.insert("anim".to_owned(), Arc::new(document));
+        worker.edits_version.fetch_add(1, Ordering::SeqCst);
+        let (starts, hits) = (worker.stats.engine_starts, worker.stats.stepped_cache_hits);
+        let after = ask_worker(&mut worker, &rx, 10, 0.5);
+        assert_ne!(after, before, "the layer is painted over the frame");
+        assert_eq!(worker.stats.engine_starts, starts, "the engine is not restarted for an edit");
+        assert!(worker.stats.stepped_cache_hits > hits, "the stepped list is reused: {:?}", worker.stats);
+        assert_eq!(ask_worker(&mut worker, &rx, 10, 0.5), after, "the edited frame is stable");
+        lock(&worker.studio).documents.remove("anim");
+        worker.edits_version.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(ask_worker(&mut worker, &rx, 10, 0.5), before, "removing the layers restores the plain frame");
     }
 
     #[test]
@@ -3638,6 +4225,9 @@ mod tests {
             props: None,
             version: 1,
             duration,
+            size: (240.0, 120.0),
+            studio: Arc::new(Mutex::new(StudioState::new(entry))),
+            edits_version: Arc::new(AtomicU64::new(0)),
             stop: Cancel::new(),
             retired: Cancel::new(),
             cache: Arc::new(Mutex::new(FrameCache::new(CACHE_BYTES))),

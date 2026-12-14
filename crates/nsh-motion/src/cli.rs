@@ -10,8 +10,8 @@ use std::{
 use crate::remote::{self, RemoteAccess};
 use crate::render::draft_scale;
 use crate::{
-    Cancel, CompositionMeta, Crop, Driver, Encoding, Error, Extensions, FrameSpan, FramesJob, ImageFormat, MotionBlur,
-    Progress, RenderJob, Renderer, Segments, StillJob, audio_qa,
+    Cancel, CompositionMeta, Crop, Driver, EditDocument, Encoding, Error, Extensions, FrameSpan, FramesJob,
+    ImageFormat, MotionBlur, Progress, RenderJob, Renderer, Segments, StillJob, audio_qa,
     batch::{self, BatchJob},
     bundle::{CompileOptions, compile_with},
     capture, compositions_with, doctor,
@@ -297,6 +297,9 @@ struct RenderArgs {
     /// Writes no sound, even when the composition has audio.
     #[arg(long)]
     muted: bool,
+    /// A Studio sidecar (<entry>.studio.json) whose layers for the rendered composition paint over every frame.
+    #[arg(long, value_name = "FILE")]
+    studio: Option<PathBuf>,
     #[arg(
         long,
         value_name = "N|auto",
@@ -566,6 +569,9 @@ struct StillArgs {
     /// forces one, and gpu fails without a GPU.
     #[arg(long, value_enum, default_value = "auto")]
     renderer: RendererArg,
+    /// A Studio sidecar (<entry>.studio.json) whose layers for the still's composition paint over it.
+    #[arg(long, value_name = "FILE")]
+    studio: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -635,6 +641,9 @@ struct FramesArgs {
     quiet: bool,
     #[arg(long, help = "Print one JSON object per line: progress, then the result or an error.")]
     json: bool,
+    /// A Studio sidecar (<entry>.studio.json) whose layers for the rendered composition paint over every frame.
+    #[arg(long, value_name = "FILE")]
+    studio: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -1527,6 +1536,7 @@ fn run_render(args: RenderArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.system_fonts = args.system_fonts;
     job.encoding = encoding;
     job.segments = args.segments.unwrap_or_default();
+    job.studio = studio_document(args.studio.as_deref(), &args.entry, job.composition.as_deref(), extensions)?;
     system_fonts_note(args.system_fonts);
     if audio_only {
         let summary = render_audio(&job)?;
@@ -1615,6 +1625,7 @@ fn run_still(args: StillArgs, cancel: &Cancel, extensions: &Extensions) -> Resul
         job.system_fonts = args.system_fonts;
         job.crop = crop;
         job.renderer = args.renderer.into();
+        job.studio = studio_document(args.studio.as_deref(), &args.entry, job.composition.as_deref(), extensions)?;
         let summary = render_still(&job)?;
         let ids = if args.ids { review::overlay_ids(&source, frame, &output, view, scale)? } else { Vec::new() };
         if args.json {
@@ -1770,6 +1781,7 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     job.frame_pattern = args.frame_pattern;
     job.motion_blur = motion_blur(args.motion_blur, args.shutter)?;
     job.system_fonts = args.system_fonts;
+    job.studio = studio_document(args.studio.as_deref(), &args.entry, job.composition.as_deref(), extensions)?;
     system_fonts_note(args.system_fonts);
     let summary = with_progress(&args.quiet, args.json, |progress| render_frames(&job, progress))?;
     if args.json {
@@ -1783,6 +1795,24 @@ fn run_frames(args: FramesArgs, cancel: &Cancel, extensions: &Extensions) -> Res
     };
     out!("{} - {} {kind} frames in {:.2}s", summary.dir.display(), summary.frames, summary.elapsed.as_secs_f64());
     Ok(())
+}
+
+fn studio_document(
+    path: Option<&Path>,
+    entry: &Path,
+    composition: Option<&str>,
+    extensions: &Extensions,
+) -> Result<Option<(String, EditDocument)>, Error> {
+    let Some(path) = path else { return Ok(None) };
+    let meta = composition_meta(entry, composition, extensions)?;
+    let text =
+        std::fs::read_to_string(path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
+    let mut compositions =
+        EditDocument::read_sidecar(&text, |id| if id == meta.id { meta.fps } else { 30.0 }).map_err(Error::invalid)?;
+    let document = compositions
+        .remove(&meta.id)
+        .ok_or_else(|| Error::invalid(format!("{} has no layers for composition {:?}", path.display(), meta.id)))?;
+    Ok(Some((meta.id, document)))
 }
 
 fn review_source(

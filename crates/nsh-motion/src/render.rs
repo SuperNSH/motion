@@ -35,6 +35,7 @@ use crate::{
     driver::CompositionMeta,
     gpu_views::GpuFrames,
     kit::{KitAnswers, SharedFonts},
+    studio_edits::{self, EditDocument},
     video::VideoFrames,
 };
 
@@ -286,6 +287,7 @@ pub struct RenderJob {
     pub cache: Option<PathBuf>,
     pub null_encoder: bool,
     pub renderer: Renderer,
+    pub studio: Option<(String, EditDocument)>,
 }
 
 impl RenderJob {
@@ -316,6 +318,7 @@ impl RenderJob {
             cache: None,
             null_encoder: false,
             renderer: Renderer::Auto,
+            studio: None,
         }
     }
 }
@@ -376,6 +379,7 @@ pub struct StillJob {
     pub crop: Option<Crop>,
     pub extensions: Extensions,
     pub renderer: Renderer,
+    pub studio: Option<(String, EditDocument)>,
 }
 
 impl StillJob {
@@ -396,6 +400,7 @@ impl StillJob {
             delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
+            studio: None,
         }
     }
 }
@@ -428,6 +433,7 @@ pub struct FramesJob {
     pub delay_timeout: Duration,
     pub extensions: Extensions,
     pub renderer: Renderer,
+    pub studio: Option<(String, EditDocument)>,
 }
 
 impl FramesJob {
@@ -450,6 +456,7 @@ impl FramesJob {
             delay_timeout: DriverOptions::default().delay_timeout,
             extensions: Extensions::default(),
             renderer: Renderer::Auto,
+            studio: None,
         }
     }
 }
@@ -487,6 +494,7 @@ pub fn render(job: &RenderJob, progress: impl FnMut(Progress) + Send + 'static) 
         segments: job.segments,
         profiler: profiler.clone(),
         renderer: job.renderer,
+        studio: job.studio.clone(),
         mode: Mode::Video {
             output: job.output.clone(),
             codec: job.codec,
@@ -536,6 +544,7 @@ pub fn render_still(job: &StillJob) -> Result<StillSummary, Error> {
         segments: Segments::Off,
         profiler: Arc::new(Profiler::default()),
         renderer: job.renderer,
+        studio: job.studio.clone(),
         mode: Mode::Still { path: job.output.clone(), format: job.format, crop: job.crop },
     };
     let (outcome, _, _) = spawn(config, |_| {})?;
@@ -567,6 +576,7 @@ pub fn render_frames(job: &FramesJob, progress: impl FnMut(Progress) + Send + 's
         segments: Segments::Off,
         profiler: Arc::new(Profiler::default()),
         renderer: job.renderer,
+        studio: job.studio.clone(),
         mode: Mode::Sequence {
             dir: job.output.clone(),
             format: job.format,
@@ -683,6 +693,7 @@ struct RunConfig {
     segments: Segments,
     profiler: Arc<Profiler>,
     renderer: Renderer,
+    studio: Option<(String, EditDocument)>,
     mode: Mode,
 }
 
@@ -1142,6 +1153,18 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     let assets = stepper.assets();
     let meta = stepper.meta().clone();
     let fonts = stepper.fonts();
+    let studio = match &config.studio {
+        Some((id, document)) if id == &meta.id => {
+            Some((document, SkiaTextEngine::with_fonts(fonts.clone()).warnings(false)))
+        }
+        Some((id, _)) => {
+            return Err(Error::invalid(format!(
+                "the studio document belongs to composition {id:?}, but {} is rendered",
+                meta.id
+            )));
+        }
+        None => None,
+    };
     let range = resolve_range(config.frames, &meta)?;
     if let Mode::Sequence { every, .. } = &config.mode
         && painted_frames(range, *every) == 0
@@ -1258,9 +1281,15 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                     }
                     let font_fp = font_fingerprint(&assets, &fonts)?;
                     let pix_fmt = effective_pixel_format(*codec, alpha_background, encoding.pixel_format);
+                    let mut studio_json = Vec::new();
+                    match &config.studio {
+                        Some((_, document)) => write_canonical_json(&document.to_value(), &mut studio_json),
+                        None => studio_json.extend_from_slice(b"null"),
+                    }
                     let key_params = SegmentKeyParams {
                         bundle_bytes: &bundle_bytes,
                         props_json: &props_json,
+                        studio_json: &studio_json,
                         composition_id: &meta.id,
                         width,
                         height,
@@ -1450,9 +1479,26 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 let step_started = Instant::now();
                 let stepped = stepper.step(frame, should_paint)?;
                 profiler.add_step(step_started.elapsed());
-                let (Some(lane), Some(Stepped { key, mut parts, total })) = (lane, stepped) else {
+                let (Some(lane), Some(Stepped { mut key, mut parts, total })) = (lane, stepped) else {
                     continue;
                 };
+                if let Some((document, engine)) = &studio {
+                    let overlay = studio_edits::overlay(
+                        document,
+                        frame,
+                        meta.width as f32,
+                        meta.height as f32,
+                        config.scale,
+                        engine,
+                    );
+                    if !overlay.is_empty() {
+                        for (list, _) in parts.iter_mut() {
+                            *list = studio_edits::composite(list, &overlay);
+                        }
+                        // why: held frames are detected by this key, so it must see the overlay too.
+                        key = parts_key(parts.iter().map(|(list, _)| list.hash()), total);
+                    }
+                }
                 // why: the choice reads only this frame's lists, so a frame paints the same for any worker count.
                 let on_gpu = should_use_gpu(config.renderer, &parts, total)?;
                 let opening = !lanes.is_open(lane);
@@ -2451,6 +2497,20 @@ impl SubFrames {
     }
 }
 
+fn parts_key(hashes: impl Iterator<Item = [u8; 32]>, samples: u32) -> [u8; 32] {
+    let mut hashes = hashes;
+    let Some(first) = hashes.next() else { return [0; 32] };
+    if samples == 1 {
+        return first;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&first);
+    for hash in hashes {
+        hasher.update(&hash);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 pub(crate) struct Stepped {
     pub(crate) key: [u8; 32],
     pub(crate) parts: Vec<(DisplayList, u32)>,
@@ -2930,6 +2990,7 @@ struct SegmentCacheEntry {
 struct SegmentKeyParams<'a> {
     bundle_bytes: &'a [u8],
     props_json: &'a [u8],
+    studio_json: &'a [u8],
     composition_id: &'a str,
     width: u32,
     height: u32,
@@ -3091,6 +3152,7 @@ fn segment_cache_key(params: &SegmentKeyParams<'_>, start_frame: u32, end_frame:
     hasher.update(b"nsh-motion-segment-cache-v1");
     put_bytes(&mut hasher, params.bundle_bytes);
     put_bytes(&mut hasher, params.props_json);
+    put_bytes(&mut hasher, params.studio_json);
     put_str(&mut hasher, params.composition_id);
     hasher.update(&start_frame.to_le_bytes());
     hasher.update(&end_frame.to_le_bytes());
@@ -3342,6 +3404,7 @@ fn bundle_can_direct_seek(bundle: &Bundle) -> bool {
             || line.contains("setTimeout")
             || line.contains("setInterval")
             || line.contains("requestAnimationFrame")
+            || line.contains("registerFont")
             || line.contains("Date.now")
             || line.contains("new Date")
             || line.contains("performance.now")
@@ -4893,6 +4956,7 @@ mount(() => <Composition id="late" width={64} height={64} fps={30} durationInFra
         let base = SegmentKeyParams {
             bundle_bytes: &bytes_a,
             props_json: br#"{"a":1,"b":2}"#,
+            studio_json: b"null",
             composition_id: "comp",
             width: 1280,
             height: 720,
@@ -4926,6 +4990,56 @@ mount(() => <Composition id="late" width={64} height={64} fps={30} durationInFra
         write_canonical_json(&serde_json::json!({"b": 2, "a": 1}), &mut canonical_a);
         write_canonical_json(&serde_json::json!({"a": 1, "b": 2}), &mut canonical_b);
         assert_eq!(canonical_a, canonical_b);
+    }
+
+    #[test]
+    fn the_segment_cache_key_changes_with_the_studio_document() {
+        let bytes = deterministic_bundle_bytes(
+            &crate::bundle::compile(
+                &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render/animated.tsx"),
+            )
+            .unwrap(),
+        );
+        let base = SegmentKeyParams {
+            bundle_bytes: &bytes,
+            props_json: b"null",
+            studio_json: b"null",
+            composition_id: "animated",
+            width: 320,
+            height: 180,
+            scale: 1.0,
+            fps: 30.0,
+            codec: Codec::H264,
+            crf: None,
+            bitrate: None,
+            pixel_format: PixelFormat::Yuv420p,
+            encoding: &Encoding::default(),
+            alpha_background: false,
+            motion_blur: None,
+            extension: "mp4",
+            font_fingerprint: &[0; 32],
+        };
+        let plain = segment_cache_key(&base, 0, 11);
+        let document = crate::studio_edits::EditDocument::from_value(
+            &serde_json::json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "Hi" }] }),
+            30.0,
+        )
+        .unwrap();
+        let mut json = Vec::new();
+        write_canonical_json(&document.to_value(), &mut json);
+        let keyed = segment_cache_key(&SegmentKeyParams { studio_json: &json, ..base }, 0, 11);
+        assert_ne!(keyed, plain, "an edited render never reuses a plain segment");
+        let mut again = Vec::new();
+        write_canonical_json(&document.to_value(), &mut again);
+        assert_eq!(keyed, segment_cache_key(&SegmentKeyParams { studio_json: &again, ..base }, 0, 11));
+        let moved = crate::studio_edits::EditDocument::from_value(
+            &serde_json::json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "Hi", "x": 40 }] }),
+            30.0,
+        )
+        .unwrap();
+        let mut moved_json = Vec::new();
+        write_canonical_json(&moved.to_value(), &mut moved_json);
+        assert_ne!(keyed, segment_cache_key(&SegmentKeyParams { studio_json: &moved_json, ..base }, 0, 11));
     }
 
     #[test]
