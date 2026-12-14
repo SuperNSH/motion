@@ -240,6 +240,20 @@ Rebuilding a reference clip is a measurement job, not an inspiration job. Measur
 
 **Grids are for boundaries, never for motion.** A 12- or 16-tile contact sheet has one job: finding where beats start and end. Never read an animation, transition, clip mask or text swap off a grid, and never lay a 16-tile mosaic of the render beside one of the reference and call it matched. One tile every 1–2 s shows the holds and skips the 6–20 frames that carry the move, so every move in between collapses to "fade + translate".
 
+### 9.0 Pick a fidelity tier first
+Ask for the tier, or confirm it, before the first `ffprobe`: it fixes the crew, the frames opened per window and the acceptance bar.
+
+| Tier | Budget | Matches | Crew | Frames to open |
+|---|---|---|---|---|
+| `1` Inspired | Low | Palette, typography and pacing for a different product and copy | 1 agent | One full-res still per beat, 2–3 frames across each hero transition. No pixel-matching, no SSIM. |
+| `2` Faithful | Medium | Every beat, the type and layout, the major wipes and swaps; 0.93–0.96 SSIM on 1:1 beats | 1 orchestrator + 2–3 chunk workers (3–4 beats each) | Single frames every 4–6 frames across cuts and swaps, plus 1:1 `[nsh \| ref]` pairs at mid-transition. |
+| `3` Exact 1:1 (Per-Scene Swarm) | Max | Frame-accurate easing, hard masks, ringed wipes and match cuts that hold at 0.25x and on a single-frame step | 1 orchestrator + 1 worker per beat (`beat-01.tsx` … `beat-N.tsx`) | Single frames every 2–3 frames across its 2–4 s slice, a `--frames START-END` GPU render loop, and 1:1 `[nsh \| ref]` pairs at start, mid-motion, hold and exit. |
+
+Tier 3 is a swarm. Three rules:
+- **Orchestrator runs 9.1 once, then writes `tokens.ts` and `timeline.ts` before spawning.** `timeline.ts` holds exact `from`/`to` frame ranges and every match-cut handoff coordinate: "Beat 3 exits with an 8 px orange dot at (960, 540); Beat 4 starts from that exact dot." Workers spawn only after both files exist.
+- **Each scene worker owns one `beat-NN.tsx`.** It extracts 15–25 consecutive full-res frames for its 2–4 s window, renders only its own range (`nsh-motion render nsh.tsx --renderer gpu --frames START-END`) and iterates against the same frames of `ref.mp4`. Workers run in parallel; nobody edits another beat's file.
+- **Orchestrator mounts every beat module in `nsh.tsx` and verifies the seams.** 1:1 `[nsh | ref]` pairs at `f_cut - 4`, `f_cut` and `f_cut + 4` for every boundary, then final `check`, `audio analyze` and per-window SSIM as in 9.6.
+
 ### 9.1 Probe, then find the windows
 - **Probe:** `ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate,width,height,nb_frames,duration -of default=nw=1 ref.mp4`. Rebuild at the same fps and frame count, so frame N is the same frame in both files.
 - **Contact sheet, boundaries only:** `ffmpeg -i ref.mp4 -vf "select='not(mod(n,110))',scale=320:-1,tile=16x1" -frames:v 1 ref-strip.png` (110 = 1755 / 16). Mark the tiles where the scene changes; each one gives the half-second to search.
