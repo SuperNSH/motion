@@ -103,6 +103,16 @@ impl SharedGpuContext {
     }
 }
 
+fn context_options() -> skia_safe::gpu::ContextOptions {
+    let mut options = skia_safe::gpu::ContextOptions::new();
+    // why: Skia Ganesh's glyph atlas and path caches shift UV/mask packing between warm and cold contexts.
+    options.allow_path_mask_caching = false;
+    options.disable_distance_field_paths = true;
+    options.min_distance_field_font_size = 128.0;
+    options.glyphs_as_paths_font_size = 128.0;
+    options
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) struct Native {
     pub(crate) device: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>>,
@@ -129,7 +139,8 @@ impl Native {
                 objc2::rc::Retained::as_ptr(&self.queue).cast(),
             )
         };
-        direct_contexts::make_metal(&backend, None).ok_or_else(|| "Skia refused the Metal device".to_owned())
+        let options = context_options();
+        direct_contexts::make_metal(&backend, Some(&options)).ok_or_else(|| "Skia refused the Metal device".to_owned())
     }
 }
 
@@ -191,7 +202,9 @@ impl Native {
             )
             .build()
         };
-        direct_contexts::make_vulkan(&backend, None).ok_or_else(|| "Skia refused the Vulkan device".to_owned())
+        let options = context_options();
+        direct_contexts::make_vulkan(&backend, Some(&options))
+            .ok_or_else(|| "Skia refused the Vulkan device".to_owned())
     }
 }
 

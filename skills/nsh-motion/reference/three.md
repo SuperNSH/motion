@@ -21,6 +21,7 @@ All child props are read when the scene paints, so reactive expressions (`rotati
 | `plane` | `[w, h]` (`1, 1`) | **Vertical in XY plane, normal `+Z`!** | Floor: `rotation={[-90, 0, 0]}`, `position={[0, plinthTop, 0]}` |
 | `icosahedron` | `[r, detail]` (`1, 0`; detail `0..4`) | Centered | `plinthTop + r` |
 | `torusKnot` | `[R, minor, p, q, tube]` (`1, 0.4, 2, 3, 0.12`) | Centered in XY (`p, q` in `1..512`) | `plinthTop + R + minor + tube` |
+| `ring` | `[inner, outer, segments]` (`0.5, 1, 32`) | Flat in XY plane, normal `+Z` | Flat (`rotation={[-90, 0, 0]}`): `plinthTop` |
 
 **Common contact bugs to avoid:**
 - A `torus` without `rotation={[90, 0, 0]}` lies flat like a coaster; placing an upright `torus` at `plinthTop + tube` sinks half the ring through the plinth.
@@ -36,7 +37,7 @@ All child props are read when the scene paints, so reactive expressions (`rotati
 - **Ease camera sweeps:** Never run `turntable` or `orbit` at flat constant speed (reads as a screensaver). Pass an eased frame via `interpolate(..., Easing.inOut(Easing.cubic))` and turn `45°–150°` rather than spinning endlessly.
 
 ### Physical Lighting Calibration
-- **Key light:** One shadow-casting `<Light type="directional" intensity={2.2–2.8} position={[4, 7, 4]} />` (only the first directional light casts the 2048x2048 PCF shadow map).
+- **Key light:** One shadow-casting `<Light type="directional" intensity={2.2–2.8} position={[4, 7, 4]} />` (only the first directional light casts the PCF shadow map; default `2048x2048`, configurable via `shadowMapSize` `64..4096`).
 - **Ambient fill:** Subtle `<Light type="ambient" intensity={0.15–0.35} />` so dark studio troughs stay rich.
 - **Rim & accent point/spot lights:** Point and spot lights use **physical inverse-square attenuation** (`intensity / distance²`). At `3–4` world units from the subject, use **`intensity` `12–20`** (e.g., cool `#38bdf8` rim left-back + warm `#f59e0b` rim right-back) so colored specular highlights read cleanly on metals and clearcoat. Intensities of `1–2` at distance `4` are practically invisible (`2 / 16 = 0.125`).
 - **Tone mapping:** `"aces"` (default, filmic AP1 RRT+ODT, rich contrast on dark studio scenes), `"neutral"` (Khronos PBR Neutral, preserves brand hues on light grounds, crushes darks below `#505050`), `"linear"` (exact hex match for unlit/emissive graphics). Multiply `exposure` (default `1`) to fine-tune.
@@ -57,25 +58,38 @@ Format callouts as crisp 2-line spec badges (`TITLE` uppercase mono + `MATERIAL 
 
 | Export | Signature | Purpose |
 |---|---|---|
-| `Scene3D` | `({ width, height, camera, background?, environment?, shadows?, antialias?, toneMapping?, exposure?, fog?, bloom?, children })` | Renders its 3D children at `width x height` points (`antialias`: `1`, `2` preview, `4` final). `camera` is a `Camera3D` or `() => Camera3D`. Omit `background` for transparency over 2D layers. |
-| `Mesh` | `({ geometry \| src, args?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Primitive geometry or glTF/GLB model from `src`. `rotation` in degrees. |
+| `Scene3D` | `({ width, height, camera, background?, environment?, envIntensity?, shadows?, antialias?, toneMapping?, exposure?, fog?, bloom?, children })` | Renders its 3D children at `width x height` points (`antialias`: `1`, `2` preview, `4` final). `envIntensity` scales environment IBL (`0` disables it). Omit `background` for transparency over 2D layers. |
+| `Mesh` | `({ geometry \| src, args?, colors?, instances?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Primitive geometry or glTF/GLB model from `src`, with optional per-vertex `colors` and GPU-instanced `instances`. `rotation` in degrees. |
+| `Lathe3D` | `({ points, segments?, phiStart?, phiLength?, colors?, instances?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Revolves a 2D `[radius, y]` profile around `+Y` with optional per-ring or per-vertex `colors`. |
+| `Ring3D` | `({ innerRadius?, outerRadius?, segments?, instances?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Annulus disc in the XY plane (`+Z` normal). |
+| `Polygon3D` | `({ points, instances?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Ear-clipped 2D polygon mesh in the XY plane. |
+| `Tube3D` | `({ path, radius, tubularSegments?, radialSegments?, closed?, instances?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Parallel-transport circular tube swept along a 3D polyline `path`. |
+| `Extrude3D` | `({ contours, depth, bevelSize?, bevelSegments?, instances?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Extrudes 2D contour rings with optional rounded bevels (`bevelSize`, `bevelSegments`). |
+| `CustomMesh3D` | `({ positions, indices?, normals?, uvs?, colors?, instances?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Arbitrary indexed/non-indexed mesh with auto-computed normals if omitted and optional vertex `colors`. |
 | `Group3D` | `({ position?, rotation?, scale?, children })` | Hierarchical transform pivot (place at hinges/joints). |
-| `Light` | `({ type, color?, intensity?, position?, target?, angle? })` | `directional`, `point`, `spot` (`angle` in degrees), or `ambient`. |
+| `Light` | `({ type, color?, groundColor?, intensity?, position?, target?, angle?, shadowMapSize?, shadowSoftness?, shadowStrength?, shadowBounds? })` | `directional`, `point`, `spot` (`angle` in degrees), `ambient`, or `hemisphere` (`color` sky + `groundColor`). Per-light shadow controls apply to the shadow-casting directional light. |
 | `Surface3D` | `({ fn, u?, v?, steps?, colorBy?, material?, position?, rotation?, scale?, castShadow?, receiveShadow? })` | Parametric surface `fn(u, v) => [x, y, z]`. |
 | `Line3D` | `({ points, width?, color?, position?, rotation?, scale? })` | Camera-facing mitred ribbon through `>= 2` world points. |
-| `Text3D` | `({ children, size?, depth?, lineHeight?, align?, font?, fontFamily?, fontWeight?, fontPath?, fontSrc?, fontData?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Extruded 3D text supporting multiline strings (`\n`, `lineHeight` default `1.25`, `align`: `"left" \| "center" \| "right"`), registered families, local/asset TTF/OTF (`fontPath`/`fontSrc`), or base64/`data:` URIs (`fontData`). |
+| `Text3D` | `({ children, size?, depth?, bevelSize?, bevelSegments?, lineHeight?, align?, font?, fontFamily?, fontWeight?, fontPath?, fontSrc?, fontData?, position?, rotation?, scale?, material?, castShadow?, receiveShadow? })` | Extruded 3D text with optional bevels, multiline strings (`\n`, `lineHeight` default `1.25`, `align`: `"left" \| "center" \| "right"`), registered families, local/asset TTF/OTF (`fontPath`/`fontSrc`), or base64/`data:` URIs (`fontData`). |
 | `projectToScreen` | `(point, { camera, width, height }) => { x, y, depth }` | Projects a world point to 2D frame pixels; `depth` is `NaN` behind the camera. |
+| `pixelSize` | `(camera, worldPoint, worldDiameter, viewportHeight) => number` | Returns the projected height in viewport pixels of a `worldDiameter` span at `worldPoint` (`0` behind camera). |
+| `composeMatrix` | `({ position?, rotation?, scale? }) => number[]` | Builds a column-major 4x4 transform matrix for `instances.matrices`. |
+| `sceneDesc` | `(desc: Scene3DDesc) => Scene3DDesc` | Normalizes a nested 3D scene description (CSS colors, transforms, lights, materials) for `sceneTexture` or SVG `embeds`. |
+| `svgTexture` | `(svg, width, height, { embeds?, repeat? }?) => TextureSource3D` | Builds a rasterized SVG texture spec with optional `<image href="embed:<id>" />` embeds (disk images or nested 3D scenes) and UV `repeat`. |
+| `sceneTexture` | `(scene, width, height, { repeat? }?) => TextureSource3D` | Builds a nested 3D scene texture spec (rendered on GPU when GPU renderer is active, CPU otherwise; max depth 6). |
 | `orbit` | `(frame, { radius, height, speed, start?, target? }) => Camera3D` | Orbits `target` at `speed` radians/frame from `start` (default `0`). |
 | `turntable` | `(frame, durationInFrames, { radius?, height? }) => Camera3D` | One full `2π` turn over `durationInFrames`. |
 | `materials` | `Record<"chrome" \| "gold" \| "plastic" \| "matte" \| "glass", Material3D>` | Built-in PBR presets. |
 
-Types: `Vec3`, `Camera3D` (`position`, `target`, `up?`, `fov?`, `near?`, `far?`), `Material3D` (`color`, `metalness`, `roughness`, `clearcoat`, `clearcoatRoughness`, `emissive`, `emissiveIntensity`, `opacity`, `wireframe`, `flatShading`, `map`, `shadowCatcher`), `Geometry`, `Environment3D` (`"studio" | "sunset" | "night" | "none"`), `ToneMapping3D` (`"aces" | "neutral" | "linear"`), `Fog3D`, `Bloom3D`, `ShadowFlags3D`, `ScreenPoint`.
+Types: `Vec2`, `Vec3`, `ColorInput3D`, `Blending3D`, `Camera3D` (`position`, `target`, `up?`, `fov?`, `near?`, `far?`), `Material3D` (`color`, `metalness`, `roughness`, `clearcoat`, `clearcoatRoughness`, `emissive`, `emissiveIntensity`, `opacity`, `wireframe`, `flatShading`, `doubleSided`, `unlit`, `blending`, `map`, `emissiveMap`, `normalMap`, `roughnessMap`, `metalRoughMap`, `aoMap`, `shadowCatcher`), `TextureSource3D`, `SvgEmbed3D`, `Instances3D`, `Scene3DDesc`, `LightDesc3D`, `ObjectDesc3D`, `Geometry`, `Environment3D` (`"studio" | "sunset" | "night" | "none"`), `ToneMapping3D` (`"aces" | "neutral" | "linear"`), `Fog3D`, `Bloom3D`, `ShadowFlags3D`, `ScreenPoint`.
 
-## 4. PBR Look, Materials, Fog, Bloom & glTF
+## 4. PBR Look, Materials, Nested Textures, Fog, Bloom & glTF
 
-- **Environment IBL:** `"studio"` provides a dark studio with angled rectangular softboxes, roughness-convolved IBL, and multi-scattering GGX so metals hold deep troughs and razor highlights. Also `"sunset"`, `"night"`, `"none"`.
-- **Clearcoat:** `material.clearcoat` (`0..1`, default `0`) and `material.clearcoatRoughness` (`0..1`, default `0.08`) add a glossy dielectric coat over ceramic, lacquer, or matte pigment.
-- **Shadow catcher (for transparent 2D+3D hybrids):** `material={{ shadowCatcher: 0.4 }}` (`0..1` opacity) on a floor plane (`rotation={[-90, 0, 0]}`) draws only the shadow in black and stays completely transparent where lit. Needs `shadows` on `<Scene3D>`; casts no shadow; not affected by `fog`. Keep catcher dimensions tight around casters so the 2048px shadow map stays crisp.
+- **Environment IBL:** `"studio"` provides a dark studio with angled rectangular softboxes, roughness-convolved IBL, and multi-scattering GGX so metals hold deep troughs and razor highlights. Also `"sunset"`, `"night"`, `"none"`. Scale IBL with `envIntensity` (default `1`, `0` turns off IBL).
+- **Clearcoat, Unlit & Additive:** `material.clearcoat` (`0..1`) and `clearcoatRoughness` add a glossy coat; `unlit: true` bypasses PBR lighting for crisp UI/display screens; `blending: "additive"` adds RGB glow without writing depth.
+- **PBR multi-maps & UV repeat:** `map`, `emissiveMap`, `normalMap`, `roughnessMap` (green channel), `metalRoughMap` (glTF G=roughness, B=metalness), and `aoMap` (red channel) all accept a path/`data:` URI, `{ src, repeat }`, `svgTexture(...)`, or `sceneTexture(...)`.
+- **Nested SVG & 3D scene textures:** `svgTexture(svg, w, h, { embeds, repeat })` rasterizes SVG via Skia using all bundled and registered fonts; `<image href="embed:<id>" />` (or `<image href="<id>" />` matching `embeds` keys, plus relative asset paths) resolves embedded disk images or rendered child 3D scenes (`{ scene, width, height }`). `sceneTexture(scene, w, h)` renders a child 3D scene directly onto any material map (max nesting depth 6).
+- **Shadow catcher & tuning:** `material={{ shadowCatcher: 0.4 }}` (`0..1` opacity) on a floor plane (`rotation={[-90, 0, 0]}`) draws only the shadow in black and stays transparent where lit. Tune the first directional light's shadow map with `shadowMapSize` (`64..4096`, default `2048`), `shadowSoftness` (default `1`), `shadowStrength` (`0..1`), and `shadowBounds` (world radius).
 - **Bloom:** `bloom={{ threshold: 1, intensity: 0.6, radius: 0.02 }}` extracts bright pixels above `threshold` (after exposure) with a hue-preserving soft knee and 33-tap Gaussian (`radius` as fraction of viewport height; keep `0.015–0.04`). Glow spills cleanly onto transparent pixels. Push emissive meshes past threshold with `emissiveIntensity`.
 - **Fog:** `{ type: "linear", near, far, color? }` or `{ type: "exp2", density, color? }` (white default), applied before exposure/tone mapping.
 - **glTF & textures:** `material.map` accepts PNG, JPEG, and WebP (asset/file paths or `data:` URIs). glTF/GLB models keep base-color textures (embedded bufferViews, `data:` URIs, external URIs), sampler wrap/filter modes, `alphaMode` (`Auto`/`Opaque`/`Mask`/`Blend`), metalness, roughness, and emissive factors. Passing `material` on `<Mesh src={...} />` overrides all glTF materials.
@@ -130,7 +144,7 @@ mount(() => <Composition id="studio" width={1920} height={1080} fps={30} duratio
 
 ## 6. Limits
 
-- One 2048x2048 shadow map for the first directional light; point and spot lights do not cast shadows. Wireframe and transparent meshes do not cast shadows.
+- One shadow map for the first directional light (default `2048x2048`, configurable via `shadowMapSize` `64..4096`); point and spot lights do not cast shadows. Wireframe and transparent meshes do not cast shadows.
 - Scene description cap: 8 MiB per scene (~3 `Surface3D` grids of 256 steps); store retains the 128 most recent scenes up to 64 MiB.
 - Camera view parallel to `up` automatically falls back to `Z` (or `X`), so straight-down top views render cleanly.
 - Live preview draws an empty box for `<Scene3D>`; use `nsh-motion still` or `preview --exact` to view 3D frames.

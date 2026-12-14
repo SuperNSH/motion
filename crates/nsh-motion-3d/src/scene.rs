@@ -44,6 +44,7 @@ pub enum LightKind {
     Point,
     Spot { cone_degrees: f32 },
     Ambient,
+    Hemisphere { ground_color: Vec3 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,6 +55,10 @@ pub struct Light {
     pub intensity: f32,
     pub position: Vec3,
     pub target: Vec3,
+    pub shadow_map_size: Option<u32>,
+    pub shadow_softness: f32,
+    pub shadow_strength: f32,
+    pub shadow_bounds: Option<f32>,
 }
 
 impl Default for Light {
@@ -64,6 +69,10 @@ impl Default for Light {
             intensity: 1.0,
             position: Vec3::new(3.0, 5.0, 4.0),
             target: Vec3::ZERO,
+            shadow_map_size: None,
+            shadow_softness: 1.0,
+            shadow_strength: 1.0,
+            shadow_bounds: None,
         }
     }
 }
@@ -130,6 +139,13 @@ pub enum AlphaMode {
     Blend,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Blending {
+    #[default]
+    Normal,
+    Additive,
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Texture {
@@ -140,8 +156,9 @@ pub struct Texture {
     pub wrap_u: TextureWrap,
     pub wrap_v: TextureWrap,
     pub filter: TextureFilter,
-    #[cfg(feature = "gpu")]
-    pub(crate) srgb_rgba8: Option<Vec<u8>>,
+    pub repeat: Vec2,
+    pub linear: bool,
+    pub(crate) raw_rgba8: Option<Vec<u8>>,
 }
 
 fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
@@ -179,19 +196,93 @@ impl Texture {
             wrap_u: TextureWrap::Repeat,
             wrap_v: TextureWrap::Repeat,
             filter: TextureFilter::Linear,
-            #[cfg(feature = "gpu")]
-            srgb_rgba8: Some(rgba.to_vec()),
+            repeat: Vec2::ONE,
+            linear: false,
+            raw_rgba8: Some(rgba.to_vec()),
+        })
+    }
+
+    pub fn from_linear_rgba8(width: u32, height: u32, rgba: &[u8]) -> Result<Self> {
+        let count = width as usize * height as usize;
+        if width == 0 || height == 0 || rgba.len() != count * 4 {
+            return Err(Error::new(format!("a texture of {width}x{height} needs {} bytes of RGBA", count * 4)));
+        }
+        let mut has_alpha = false;
+        let texels = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|texel| {
+                has_alpha |= texel[3] < 255;
+                Vec4::new(
+                    f32::from(texel[0]) / 255.0,
+                    f32::from(texel[1]) / 255.0,
+                    f32::from(texel[2]) / 255.0,
+                    f32::from(texel[3]) / 255.0,
+                )
+            })
+            .collect();
+        Ok(Self {
+            width,
+            height,
+            texels,
+            has_alpha,
+            wrap_u: TextureWrap::Repeat,
+            wrap_v: TextureWrap::Repeat,
+            filter: TextureFilter::Linear,
+            repeat: Vec2::ONE,
+            linear: true,
+            raw_rgba8: Some(rgba.to_vec()),
         })
     }
 
     pub fn from_encoded(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            return decode_webp(bytes);
+        let (width, height, rgba) = decode_encoded(bytes)?;
+        Self::from_srgb_rgba8(width, height, &rgba)
+    }
+
+    pub fn from_encoded_linear(bytes: &[u8]) -> Result<Self> {
+        let (width, height, rgba) = decode_encoded(bytes)?;
+        Self::from_linear_rgba8(width, height, &rgba)
+    }
+
+    pub fn as_linear_data(&self) -> Self {
+        if self.linear {
+            return self.clone();
         }
-        let decoded = image::load_from_memory(bytes)
-            .map_err(|error| Error::new(format!("a texture is not a readable PNG, JPEG or WebP: {error}")))?;
-        let rgba = decoded.to_rgba8();
-        Self::from_srgb_rgba8(rgba.width(), rgba.height(), rgba.as_raw())
+        let mut out = if let Some(raw) = &self.raw_rgba8 {
+            Self::from_linear_rgba8(self.width, self.height, raw).expect("raw_rgba8 matches dimensions")
+        } else {
+            let texels = self
+                .texels
+                .iter()
+                .map(|t| {
+                    Vec4::new(
+                        linear_to_srgb(t.x.clamp(0.0, 1.0)),
+                        linear_to_srgb(t.y.clamp(0.0, 1.0)),
+                        linear_to_srgb(t.z.clamp(0.0, 1.0)),
+                        t.w.clamp(0.0, 1.0),
+                    )
+                })
+                .collect();
+            Self {
+                width: self.width,
+                height: self.height,
+                texels,
+                has_alpha: self.has_alpha,
+                wrap_u: self.wrap_u,
+                wrap_v: self.wrap_v,
+                filter: self.filter,
+                repeat: self.repeat,
+                linear: true,
+                raw_rgba8: None,
+            }
+        };
+        out.wrap_u = self.wrap_u;
+        out.wrap_v = self.wrap_v;
+        out.filter = self.filter;
+        out.repeat = self.repeat;
+        out
     }
 
     pub fn with_sampler(mut self, wrap_u: TextureWrap, wrap_v: TextureWrap, filter: TextureFilter) -> Self {
@@ -200,9 +291,28 @@ impl Texture {
         self.filter = filter;
         self
     }
+
+    pub fn with_repeat(mut self, repeat: Vec2) -> Self {
+        self.repeat = repeat;
+        if repeat != Vec2::ONE {
+            self.wrap_u = TextureWrap::Repeat;
+            self.wrap_v = TextureWrap::Repeat;
+        }
+        self
+    }
 }
 
-fn decode_webp(bytes: &[u8]) -> Result<Texture> {
+fn decode_encoded(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return decode_webp(bytes);
+    }
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|error| Error::new(format!("a texture is not a readable PNG, JPEG or WebP: {error}")))?;
+    let rgba = decoded.to_rgba8();
+    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+fn decode_webp(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes))
         .map_err(|error| Error::new(format!("a WebP texture is not readable: {error}")))?;
     let (width, height) = decoder.dimensions();
@@ -214,7 +324,7 @@ fn decode_webp(bytes: &[u8]) -> Result<Texture> {
     } else {
         buffer.as_chunks::<3>().0.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255]).collect()
     };
-    Texture::from_srgb_rgba8(width, height, &rgba)
+    Ok((width, height, rgba))
 }
 
 #[derive(Clone, Debug)]
@@ -229,8 +339,15 @@ pub struct Material {
     pub wireframe: bool,
     pub flat_shading: bool,
     pub double_sided: bool,
+    pub unlit: bool,
+    pub blending: Blending,
     pub alpha_mode: AlphaMode,
     pub texture: Option<Arc<Texture>>,
+    pub emissive_map: Option<Arc<Texture>>,
+    pub normal_map: Option<Arc<Texture>>,
+    pub roughness_map: Option<Arc<Texture>>,
+    pub metalness_from_roughness: bool,
+    pub ao_map: Option<Arc<Texture>>,
     pub shadow_catcher: Option<f32>,
     pub cast_shadow: bool,
     pub receive_shadow: bool,
@@ -248,8 +365,15 @@ impl Default for Material {
             wireframe: false,
             flat_shading: false,
             double_sided: false,
+            unlit: false,
+            blending: Blending::Normal,
             alpha_mode: AlphaMode::Auto,
             texture: None,
+            emissive_map: None,
+            normal_map: None,
+            roughness_map: None,
+            metalness_from_roughness: false,
+            ao_map: None,
             shadow_catcher: None,
             cast_shadow: true,
             receive_shadow: true,
@@ -259,7 +383,7 @@ impl Default for Material {
 
 impl Material {
     pub fn is_transparent(&self) -> bool {
-        if self.shadow_catcher.is_some() {
+        if self.shadow_catcher.is_some() || self.blending == Blending::Additive {
             return true;
         }
         match self.alpha_mode {
@@ -267,6 +391,13 @@ impl Material {
             AlphaMode::Blend => true,
             AlphaMode::Auto => self.color.w < 1.0 || self.texture.as_ref().is_some_and(|texture| texture.has_alpha),
         }
+    }
+
+    pub fn has_extra_maps(&self) -> bool {
+        self.emissive_map.is_some()
+            || self.normal_map.is_some()
+            || self.roughness_map.is_some()
+            || self.ao_map.is_some()
     }
 }
 
@@ -292,9 +423,22 @@ pub fn srgb_color(red: f32, green: f32, blue: f32) -> Vec3 {
     Vec3::new(srgb_to_linear(red), srgb_to_linear(green), srgb_to_linear(blue))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Instance {
+    pub matrix: Mat4,
+    pub color: Vec4,
+}
+
+impl Default for Instance {
+    fn default() -> Self {
+        Self { matrix: Mat4::IDENTITY, color: Vec4::ONE }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Object {
     Mesh { mesh: Arc<Mesh>, matrix: Mat4, material: Material },
+    InstancedMesh { mesh: Arc<Mesh>, matrix: Mat4, material: Material, instances: Vec<Instance> },
     Line { points: Vec<Vec3>, width: f32, color: Vec4, matrix: Mat4 },
 }
 
@@ -350,6 +494,7 @@ pub struct Scene {
     pub camera: Camera,
     pub background: Option<Vec4>,
     pub environment: Environment,
+    pub env_intensity: f32,
     pub lights: Vec<Light>,
     pub shadows: bool,
     pub antialias: u32,
@@ -366,6 +511,7 @@ impl Default for Scene {
             camera: Camera::default(),
             background: None,
             environment: Environment::Studio,
+            env_intensity: 1.0,
             lights: Vec::new(),
             shadows: false,
             antialias: 2,

@@ -220,6 +220,10 @@ impl Painter {
         self.lane.is_some()
     }
 
+    pub fn gpu_context(&self) -> Option<&'static SharedGpuContext> {
+        self.lane.as_ref().map(|lane| lane.shared())
+    }
+
     pub fn set_texture_source(&mut self, source: Arc<dyn TextureSource>) {
         self.texture_source = Some(source);
     }
@@ -4258,5 +4262,77 @@ mod tests {
         let mut expected = vec![0u8; 160 * 120 * 4];
         fresh.paint(&shader_scene(1), &mut expected).expect("a fresh CPU paint");
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn large_glyph_counter_on_gpu_is_bit_identical_warm_and_cold() {
+        let Some(_) = gpu_painter() else {
+            return;
+        };
+        let engine = SkiaTextEngine::new();
+        let make_text = |label: &str, font_size: f32, x: f32, y: f32| {
+            let utf16_end: u32 = label.chars().map(|c| c.len_utf16() as u32).sum();
+            let style = ResolvedTextStyle {
+                font_size: px(font_size),
+                color: nsh_core::Color::rgba(255, 255, 255, 255),
+                font_weight: 700,
+                font_family: Some(nsh_core::FontFamily::new("Inter")),
+                ..Default::default()
+            };
+            let text = AttributedText {
+                text: label.to_owned(),
+                spans: vec![TextSpan { start: 0, end: utf16_end, style }],
+                ..Default::default()
+            };
+            let prepared = engine.prepare(&text);
+            let box_size = Size::new(px(640.0), px(360.0));
+            let layout = engine.layout(&prepared, box_size);
+            DisplayItem::Text(TextItem {
+                origin: Point::new(x, y),
+                size: SceneSize::new(box_size.width.0, box_size.height.0),
+                scale: 1.0,
+                layout,
+                text: Arc::new(text),
+                color: None,
+                opacity: 1.0,
+                center_y: false,
+            })
+        };
+
+        let check = |name: &str, width: usize, height: usize, build: &dyn Fn(u32) -> DisplayList| {
+            let mut warm = gpu_painter().expect("warm gpu painter");
+            let mut cold = gpu_painter().expect("cold gpu painter");
+            let mut warm_buf = vec![0u8; width * height * 4];
+            for frame in 0..=207u32 {
+                warm.paint(&build(frame), &mut warm_buf).expect("warm paint");
+            }
+            let mut cold_buf = vec![0u8; width * height * 4];
+            cold.paint(&build(207), &mut cold_buf).expect("cold paint");
+            let diff = warm_buf.iter().zip(&cold_buf).filter(|(a, b)| a != b).count();
+            assert_eq!(diff, 0, "{name}: warm vs cold GPU frame 207 differed in {diff} bytes");
+        };
+
+        check("rotated-248", 720, 400, &|frame| {
+            let mut list = DisplayList::new(SceneSize::new(720.0, 400.0), 1.0, Rgba::new(10, 12, 18, 255));
+            let val = ((frame * 76) / 207).min(76);
+            list.push(DisplayItem::Save);
+            let mut m = nsh_scene::display::Matrix::IDENTITY;
+            let a = (frame as f32 * 0.002).sin() * 0.05;
+            m.0[0] = a.cos();
+            m.0[1] = a.sin();
+            m.0[4] = -a.sin();
+            m.0[5] = a.cos();
+            list.push(DisplayItem::Concat(m));
+            list.push(make_text(&format!("{val}"), 248.0, 60.0, 40.0));
+            list.push(DisplayItem::Restore);
+            list
+        });
+
+        check("dpr2-248", 360, 200, &|frame| {
+            let mut list = DisplayList::new(SceneSize::new(360.0, 200.0), 2.0, Rgba::new(10, 12, 18, 255));
+            let val = ((frame * 76) / 207).min(76);
+            list.push(make_text(&format!("{val}"), 248.0, 10.0, 10.0));
+            list
+        });
     }
 }

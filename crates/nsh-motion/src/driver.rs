@@ -480,10 +480,13 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     pub(crate) fn set_fonts(&self, fonts: Arc<nsh_render::FontRegistry>) {
-        let _ = self.kit.fonts.set(crate::kit::SharedFonts::from_registry(fonts));
+        let shared = crate::kit::SharedFonts::from_registry(fonts);
+        self.kit.three.set_fonts(shared.clone());
+        let _ = self.kit.fonts.set(shared);
     }
 
     pub(crate) fn set_shared_fonts(&self, fonts: crate::kit::SharedFonts) {
+        self.kit.three.set_fonts(fonts.clone());
         let _ = self.kit.fonts.set(fonts);
     }
 

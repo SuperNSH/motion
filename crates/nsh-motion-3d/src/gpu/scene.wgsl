@@ -32,6 +32,8 @@ struct Draw {
     emissive: vec4f,
     surface: vec4f,
     coat: vec4f,
+    uv_repeat_0: vec4f,
+    uv_repeat_1: vec4f,
     flags: vec4u,
 }
 
@@ -41,6 +43,14 @@ struct Draw {
 @group(1) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(1) var albedo_map: texture_2d<f32>;
 @group(1) @binding(2) var albedo_sampler: sampler;
+@group(1) @binding(3) var emissive_map: texture_2d<f32>;
+@group(1) @binding(4) var emissive_sampler: sampler;
+@group(1) @binding(5) var normal_map: texture_2d<f32>;
+@group(1) @binding(6) var normal_sampler: sampler;
+@group(1) @binding(7) var roughness_map: texture_2d<f32>;
+@group(1) @binding(8) var roughness_sampler: sampler;
+@group(1) @binding(9) var ao_map: texture_2d<f32>;
+@group(1) @binding(10) var ao_sampler: sampler;
 
 struct VertexIn {
     @location(0) position: vec3f,
@@ -48,6 +58,17 @@ struct VertexIn {
     @location(2) uv: vec2f,
     @location(3) color: vec4f,
     @location(4) bary: vec3f,
+}
+
+struct InstanceIn {
+    @location(5) m0: vec4f,
+    @location(6) m1: vec4f,
+    @location(7) m2: vec4f,
+    @location(8) m3: vec4f,
+    @location(9) n0: vec3f,
+    @location(10) n1: vec3f,
+    @location(11) n2: vec3f,
+    @location(12) color: vec4f,
 }
 
 struct VertexOut {
@@ -133,8 +154,29 @@ fn vs_shadow_catcher(vertex: VertexShadowCatcherIn) -> VertexOutShadow {
 }
 
 @vertex
+fn vs_instanced(vertex: VertexIn, inst: InstanceIn) -> VertexOut {
+    var out: VertexOut;
+    let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
+    let world = model * vec4f(vertex.position, 1.0);
+    let normal_matrix = mat3x3f(inst.n0, inst.n1, inst.n2);
+    out.clip = frame.view_projection * world;
+    out.world = world.xyz;
+    out.normal = normalize_or(normal_matrix * vertex.normal, vec3f(0.0, 1.0, 0.0));
+    out.uv = vertex.uv;
+    out.color = vertex.color * inst.color;
+    out.bary = vertex.bary;
+    return out;
+}
+
+@vertex
 fn vs_shadow(vertex: VertexShadowIn) -> @builtin(position) vec4f {
     return frame.light_view_projection * draw.model * vec4f(vertex.position, 1.0);
+}
+
+@vertex
+fn vs_shadow_instanced(vertex: VertexShadowIn, inst: InstanceIn) -> @builtin(position) vec4f {
+    let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
+    return frame.light_view_projection * model * vec4f(vertex.position, 1.0);
 }
 
 fn ggx(nh: f32, alpha2: f32) -> f32 {
@@ -386,7 +428,8 @@ fn irradiance_div_pi(n: vec3f) -> vec3f {
 
 fn shadow_factor(position: vec3f, normal: vec3f) -> f32 {
     let size = frame.shadow.y;
-    let offset = position + normal * frame.shadow.x * 1.5;
+    let softness = frame.shadow.w;
+    let offset = position + normal * frame.shadow.x * 1.5 * max(softness, 1.0);
     let clip = frame.light_view_projection * vec4f(offset, 1.0);
     let u = (clip.x * 0.5 + 0.5) * size;
     let v = (0.5 - clip.y * 0.5) * size;
@@ -412,15 +455,16 @@ fn shadow_factor(position: vec3f, normal: vec3f) -> f32 {
     let w1x = 1.0 + fx;
     let w0y = 2.0 - fy;
     let w1y = 1.0 + fy;
-    let u0 = clamp(x0 - 0.5 + 1.0 / w0x, 0.5, hi) * inv_size;
-    let u1 = clamp(x0 + 1.5 + fx / w1x, 0.5, hi) * inv_size;
-    let v0 = clamp(y0 - 0.5 + 1.0 / w0y, 0.5, hi) * inv_size;
-    let v1 = clamp(y0 + 1.5 + fy / w1y, 0.5, hi) * inv_size;
+    let u0 = clamp(u + (-1.0 - fx + 1.0 / w0x) * softness, 0.5, hi) * inv_size;
+    let u1 = clamp(u + (1.0 - fx + fx / w1x) * softness, 0.5, hi) * inv_size;
+    let v0 = clamp(v + (-1.0 - fy + 1.0 / w0y) * softness, 0.5, hi) * inv_size;
+    let v1 = clamp(v + (1.0 - fy + fy / w1y) * softness, 0.5, hi) * inv_size;
     let s00 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v0), depth);
     let s10 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u1, v0), depth);
     let s01 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u0, v1), depth);
     let s11 = textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(u1, v1), depth);
-    return ((w0x * s00 + w1x * s10) * w0y + (w0x * s01 + w1x * s11) * w1y) / 9.0;
+    let raw = ((w0x * s00 + w1x * s10) * w0y + (w0x * s01 + w1x * s11) * w1y) / 9.0;
+    return 1.0 - frame.eye.w * (1.0 - raw);
 }
 
 fn smoothstep_clamped(edge0: f32, edge1: f32, value: f32) -> f32 {
@@ -437,6 +481,7 @@ fn shade(
     coat_raw: f32,
     coat_roughness_raw: f32,
     emissive: vec3f,
+    ao: f32,
     receive: bool,
 ) -> vec3f {
     let view = normalize_or(frame.eye.xyz - position, vec3f(0.0, 0.0, 1.0));
@@ -466,8 +511,14 @@ fn shade(
         coat_nv_term = sqrt(nv2 * coat_one_minus_alpha2 + coat_alpha2);
     }
     var color = vec3f(0.0);
+    var indirect_diffuse = frame.ambient.xyz;
     for (var index = 0u; index < frame.info.x; index++) {
         let light = frame.lights[index];
+        if light.kind.x > 1.5 {
+            let weight = 0.5 * dot(normal, light.vector.xyz) + 0.5;
+            indirect_diffuse += mix(light.axis.xyz, light.radiance.xyz, weight);
+            continue;
+        }
         var to_light = light.vector.xyz;
         var radiance = light.radiance.xyz;
         if light.kind.x > 0.5 {
@@ -510,23 +561,24 @@ fn shade(
         }
         color += contrib * radiance * (nl * visibility);
     }
-    var ibl = diffuse_albedo * frame.ambient.xyz;
-    if frame.info.y != 3u {
-        let diffuse_light = max(irradiance_div_pi(normal), vec3f(0.0));
+    var ibl = diffuse_albedo * indirect_diffuse;
+    let env_scale = frame.ambient.w;
+    if frame.info.y != 3u && env_scale > 0.0 {
+        let diffuse_light = max(irradiance_div_pi(normal), vec3f(0.0)) * env_scale;
         let fss_ess = f0 * brdf.x + vec3f(brdf.y);
         let ems = 1.0 - ess;
         let favg = f0 + (vec3f(1.0) - f0) / 21.0;
         let fms = fss_ess * favg / max(vec3f(1.0) - ems * favg, vec3f(1e-4));
         let reflected = normalize_or(2.0 * nv * normal - view, normal);
-        let env_blur = max(irradiance_div_pi(reflected), vec3f(0.0));
+        let env_blur = max(irradiance_div_pi(reflected), vec3f(0.0)) * env_scale;
         var env_spec = vec3f(0.0);
         var coat_env = vec3f(0.0);
         if coat > 0.0 {
             let pair = sky_pair(reflected, roughness, coat_roughness);
-            env_spec = pair.base;
-            coat_env = pair.coat;
+            env_spec = pair.base * env_scale;
+            coat_env = pair.coat * env_scale;
         } else {
-            env_spec = sky(reflected, roughness);
+            env_spec = sky(reflected, roughness) * env_scale;
         }
         let prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
         let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
@@ -539,7 +591,7 @@ fn shade(
             ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
         }
     }
-    return color + ibl + emissive;
+    return color + ibl * ao + emissive;
 }
 
 fn fog_amount(distance: f32) -> f32 {
@@ -558,7 +610,7 @@ fn edge_distance(weight: f32) -> f32 {
 fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
     var albedo = draw.color.xyz * input.color.xyz;
     if (draw.flags.w & 1u) != 0u {
-        let uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+        let uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38)) * draw.uv_repeat_0.xy;
         let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);
         albedo *= texel.xyz;
     }
@@ -572,6 +624,7 @@ fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
         draw.coat.x,
         draw.coat.y,
         draw.emissive.xyz,
+        1.0,
         receive,
     );
     if frame.fog.w > 0.0 {
@@ -603,8 +656,14 @@ fn shade_no_coat(
     let ess = clamp(brdf.x + brdf.y, 1e-4, 1.0);
     let energy_comp = vec3f(1.0) + f0 * (1.0 / ess - 1.0);
     var color = vec3f(0.0);
+    var indirect_diffuse = frame.ambient.xyz;
     for (var index = 0u; index < frame.info.x; index++) {
         let light = frame.lights[index];
+        if light.kind.x > 1.5 {
+            let weight = 0.5 * dot(normal, light.vector.xyz) + 0.5;
+            indirect_diffuse += mix(light.axis.xyz, light.radiance.xyz, weight);
+            continue;
+        }
         var to_light = light.vector.xyz;
         var radiance = light.radiance.xyz;
         if light.kind.x > 0.5 {
@@ -639,16 +698,17 @@ fn shade_no_coat(
         let diffuse = (vec3f(1.0) - fresnel) * diffuse_div_pi;
         color += (diffuse + specular) * radiance * (nl * visibility);
     }
-    var ibl = diffuse_albedo * frame.ambient.xyz;
-    if frame.info.y != 3u {
-        let diffuse_light = max(irradiance_div_pi(normal), vec3f(0.0));
+    var ibl = diffuse_albedo * indirect_diffuse;
+    let env_scale = frame.ambient.w;
+    if frame.info.y != 3u && env_scale > 0.0 {
+        let diffuse_light = max(irradiance_div_pi(normal), vec3f(0.0)) * env_scale;
         let fss_ess = f0 * brdf.x + vec3f(brdf.y);
         let ems = 1.0 - ess;
         let favg = f0 + (vec3f(1.0) - f0) / 21.0;
         let fms = fss_ess * favg / max(vec3f(1.0) - ems * favg, vec3f(1e-4));
         let reflected = normalize_or(2.0 * nv * normal - view, normal);
-        let env_blur = max(irradiance_div_pi(reflected), vec3f(0.0));
-        let env_spec = sky(reflected, roughness);
+        let env_blur = max(irradiance_div_pi(reflected), vec3f(0.0)) * env_scale;
+        let env_spec = sky(reflected, roughness) * env_scale;
         let prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
         let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
         let diffuse_ibl = max(vec3f(1.0) - fss_ess - fms * ems, vec3f(0.0)) * diffuse_albedo * diffuse_light;
@@ -701,6 +761,7 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
         draw.coat.x,
         draw.coat.y,
         draw.emissive.xyz,
+        1.0,
         receive,
     );
     if frame.fog.w > 0.0 {
@@ -745,7 +806,7 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
     var albedo = draw.color.xyz * input.color.xyz;
     var alpha = draw.color.w * input.color.w;
     if (draw.flags.w & 1u) != 0u {
-        let uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+        let uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38)) * draw.uv_repeat_0.xy;
         let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);
         albedo *= texel.xyz;
         alpha *= texel.w;
@@ -763,6 +824,7 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
         draw.coat.x,
         draw.coat.y,
         draw.emissive.xyz,
+        1.0,
         receive,
     );
     if frame.fog.w > 0.0 {
@@ -808,8 +870,28 @@ fn fs_shadow_catcher(input: VertexOutShadow, @builtin(front_facing) front_facing
     return vec4f(0.0, 0.0, 0.0, darkness);
 }
 
+fn perturb_normal(dp1: vec3f, dp2: vec3f, duv1: vec2f, duv2: vec2f, normal: vec3f, map_sample: vec3f) -> vec3f {
+    let ts = map_sample * 2.0 - vec3f(1.0);
+    let det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if abs(det) < 1e-12 {
+        return normal;
+    }
+    let inv_det = 1.0 / det;
+    let raw_t = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
+    let raw_b = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
+    let t = normalize_or(raw_t - normal * dot(normal, raw_t), vec3f(1.0, 0.0, 0.0));
+    let sign = select(1.0, -1.0, dot(cross(normal, t), raw_b) < 0.0);
+    let b = cross(normal, t) * sign;
+    return normalize_or(t * ts.x + b * ts.y + normal * ts.z, normal);
+}
+
 @fragment
 fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let dp1 = dpdx(input.world);
+    let dp2 = dpdy(input.world);
+    let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+    let duv1 = dpdx(safe_uv);
+    let duv2 = dpdy(safe_uv);
     let wireframe = draw.flags.y != 0u;
     let double_sided = draw.flags.z != 0u;
     let mirrored = (draw.flags.w & 2u) != 0u;
@@ -826,8 +908,7 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
     var albedo = draw.color.xyz * input.color.xyz;
     var alpha = draw.color.w * input.color.w;
     if (draw.flags.w & 1u) != 0u {
-        let uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
-        let texel = textureSampleLevel(albedo_map, albedo_sampler, uv, 0.0);
+        let texel = textureSampleLevel(albedo_map, albedo_sampler, safe_uv * draw.uv_repeat_0.xy, 0.0);
         albedo *= texel.xyz;
         alpha *= texel.w;
     }
@@ -857,18 +938,43 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
         }
         return vec4f(0.0, 0.0, 0.0, darkness);
     }
+    if (draw.flags.w & 16u) != 0u {
+        return vec4f(albedo * alpha, alpha);
+    }
     var shaded = albedo;
     if !wireframe {
+        if (draw.flags.w & 64u) != 0u {
+            let n_sample = textureSampleLevel(normal_map, normal_sampler, safe_uv * draw.uv_repeat_1.xy, 0.0).xyz;
+            normal = perturb_normal(dp1, dp2, duv1, duv2, normal, n_sample);
+        }
+        var metalness = draw.surface.x;
+        var roughness = draw.surface.y;
+        if (draw.flags.w & 128u) != 0u {
+            let r_sample = textureSampleLevel(roughness_map, roughness_sampler, safe_uv * draw.uv_repeat_1.zw, 0.0);
+            roughness *= r_sample.y;
+            if (draw.flags.w & 256u) != 0u {
+                metalness *= r_sample.z;
+            }
+        }
+        var emissive = draw.emissive.xyz;
+        if (draw.flags.w & 32u) != 0u {
+            emissive *= textureSampleLevel(emissive_map, emissive_sampler, safe_uv * draw.uv_repeat_0.zw, 0.0).xyz;
+        }
+        var ao = 1.0;
+        if (draw.flags.w & 512u) != 0u {
+            ao = textureSampleLevel(ao_map, ao_sampler, safe_uv * draw.coat.zw, 0.0).x;
+        }
         let receive = (draw.flags.w & 4u) == 0u;
         shaded = shade(
             input.world,
             normal,
             albedo,
-            draw.surface.x,
-            draw.surface.y,
+            metalness,
+            roughness,
             draw.coat.x,
             draw.coat.y,
-            draw.emissive.xyz,
+            emissive,
+            ao,
             receive,
         );
     }

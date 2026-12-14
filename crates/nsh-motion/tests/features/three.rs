@@ -226,3 +226,85 @@ fn a_scene_with_fog_bloom_and_a_shadow_catcher_renders_the_same_frames_at_any_wo
     assert_eq!(one.lines().count(), 8);
     assert_eq!(one, hashes(4));
 }
+
+fn still_with_renderer(name: &str, renderer: nsh_motion::Renderer) -> Result<(usize, Vec<u8>), nsh_motion::Error> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("three.png");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(name);
+    let mut job = StillJob::new(entry, &out);
+    job.renderer = renderer;
+    render_still(&job)?;
+    let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(out).expect("the still")));
+    let mut reader = decoder.read_info().expect("a PNG");
+    let mut pixels = vec![0; reader.output_buffer_size().expect("a size")];
+    let info = reader.next_frame(&mut pixels).expect("pixels");
+    Ok((info.width as usize, pixels))
+}
+
+fn psnr(a: &[u8], b: &[u8]) -> f64 {
+    let squared: f64 = a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum();
+    let mse = squared / a.len() as f64;
+    if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() }
+}
+
+fn video_hashes(fixture: &str, composition: &str, workers: usize) -> String {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let hashes = dir.path().join("hashes.txt");
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three").join(fixture);
+    let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+    job.composition = Some(composition.to_owned());
+    job.concurrency = Some(workers);
+    job.frame_hashes = Some(hashes.clone());
+    job.hardware = nsh_media::Hardware::Software;
+    nsh_motion::render(&job, |_| {}).expect("renders");
+    std::fs::read_to_string(&hashes).expect("the hash file")
+}
+
+#[test]
+fn nested_four_level_svg_and_sub_scene_matches_cpu_and_gpu_and_stays_deterministic() {
+    let (_w, cpu) = still_with_renderer("nested.tsx", nsh_motion::Renderer::Cpu).expect("CPU renders nested");
+    let amber_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 180 && p[1] > 100 && p[2] < 80).count();
+    let green_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[1] > 160 && p[0] < 90 && p[2] < 120).count();
+    let white_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200).count();
+    assert!(amber_hits > 30, "level-4 amber SVG logo inside cube inside monitor rendered: {amber_hits}");
+    assert!(green_hits > 30, "level-2 UI SVG badge rendered: {green_hits}");
+    assert!(white_hits > 10, "level-2 UI SVG text rendered: {white_hits}");
+
+    if let Ok((_, gpu)) = still_with_renderer("nested.tsx", nsh_motion::Renderer::Gpu) {
+        let db = psnr(&cpu, &gpu);
+        assert!(db >= 34.0, "4-level nested GPU matches CPU: {db:.2} dB");
+    } else if cfg!(target_os = "macos") {
+        panic!("a Mac has a Metal GPU");
+    }
+
+    let one = video_hashes("nested.tsx", "nested-spin", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("nested.tsx", "nested-spin", 4), "nested 1T == 4T");
+}
+
+#[test]
+fn cinema_3d_features_render_with_cpu_gpu_parity_and_determinism() {
+    let (width, cpu) = still_with_renderer("cinema.tsx", nsh_motion::Renderer::Cpu).expect("CPU renders cinema");
+    let expected_px = (180.0 / (2.0 * (4.8_f64.hypot(1.4)) * (22.5_f64.to_radians()).tan())).round() as usize;
+    let marker_rows = (4..180)
+        .filter(|&y| {
+            let px = pixel_at(width, &cpu, 5, y);
+            px[1] > 220 && px[0] < 40 && px[2] > 100
+        })
+        .count();
+    assert!(
+        marker_rows.abs_diff(expected_px) <= 1,
+        "pixelSize marker height {marker_rows} matches analytical {expected_px}"
+    );
+
+    if let Ok((_, gpu)) = still_with_renderer("cinema.tsx", nsh_motion::Renderer::Gpu) {
+        let db = psnr(&cpu, &gpu);
+        assert!(db >= 34.0, "cinema 3D GPU matches CPU: {db:.2} dB");
+    } else if cfg!(target_os = "macos") {
+        panic!("a Mac has a Metal GPU");
+    }
+
+    let one = video_hashes("cinema.tsx", "cinema-spin", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("cinema.tsx", "cinema-spin", 4), "cinema 1T == 4T");
+}

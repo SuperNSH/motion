@@ -1,6 +1,6 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
-use crate::scene::{AlphaMode, Fog, Material, Texture, TextureFilter, TextureWrap};
+use crate::scene::{AlphaMode, Blending, Fog, Material, Texture, TextureFilter, TextureWrap};
 use crate::shade::{Lighting, Surface};
 
 pub(crate) const TILE: u32 = 32;
@@ -143,7 +143,9 @@ pub(crate) fn project(
                 vertices: corners.map(|corner| corner.vertex),
                 material: tri.material,
                 back: area > 0.0,
-                transparent: material.is_transparent(),
+                transparent: material.is_transparent()
+                    || (material.alpha_mode == AlphaMode::Auto
+                        && corners.iter().any(|corner| corner.vertex.color.w < 1.0)),
                 inv_area: 1.0 / area,
                 heights,
                 bounds: [min_x as u32, min_y as u32, max_x as u32, max_y as u32],
@@ -235,15 +237,20 @@ pub(crate) fn draw_tile(drawing: &Drawing, tile: Tile, bin: &[u32], depth: &mut 
                     continue;
                 };
                 let [red, green, blue, alpha] = shaded;
+                let additive = material.blending == Blending::Additive;
                 let behind = 1.0 - alpha;
                 for hit in &hits[..hit_count] {
                     let below = color[hit.slot];
-                    color[hit.slot] = [
-                        red + below[0] * behind,
-                        green + below[1] * behind,
-                        blue + below[2] * behind,
-                        alpha + below[3] * behind,
-                    ];
+                    color[hit.slot] = if additive {
+                        [red + below[0], green + below[1], blue + below[2], alpha + below[3] * behind]
+                    } else {
+                        [
+                            red + below[0] * behind,
+                            green + below[1] * behind,
+                            blue + below[2] * behind,
+                            alpha + below[3] * behind,
+                        ]
+                    };
                     if !tri.transparent {
                         depth[hit.slot] = hit.depth;
                     }
@@ -298,18 +305,41 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
         let darkness = opacity * (1.0 - drawing.lighting.shadow_visibility(world, normal));
         return (darkness > 0.0).then_some([0.0, 0.0, 0.0, darkness]);
     }
+    if material.unlit {
+        let premultiplied = albedo * alpha;
+        return Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha]);
+    }
     let mut shaded = if material.wireframe {
         albedo
     } else {
+        if let Some(normal_map) = &material.normal_map {
+            let sample = sample_texture(normal_map, uv).truncate();
+            normal = perturb_normal(tri, normal, sample);
+        }
+        let mut metalness = material.metalness;
+        let mut roughness = material.roughness;
+        if let Some(roughness_map) = &material.roughness_map {
+            let sample = sample_texture(roughness_map, uv);
+            roughness *= sample.y;
+            if material.metalness_from_roughness {
+                metalness *= sample.z;
+            }
+        }
+        let mut emissive = material.emissive;
+        if let Some(emissive_map) = &material.emissive_map {
+            emissive *= sample_texture(emissive_map, uv).truncate();
+        }
+        let ao = material.ao_map.as_ref().map_or(1.0, |ao_map| sample_texture(ao_map, uv).x);
         let surface = Surface {
             position: world,
             normal,
             albedo,
-            metalness: material.metalness,
-            roughness: material.roughness,
+            metalness,
+            roughness,
             clearcoat: material.clearcoat,
             clearcoat_roughness: material.clearcoat_roughness,
-            emissive: material.emissive,
+            emissive,
+            ao,
             receive_shadow: material.receive_shadow,
         };
         drawing.lighting.shade(&surface, drawing.eye)
@@ -319,6 +349,25 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
     }
     let premultiplied = shaded * alpha;
     Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha])
+}
+
+fn perturb_normal(tri: &ScreenTri, normal: Vec3, map_sample: Vec3) -> Vec3 {
+    let ts = map_sample * 2.0 - Vec3::ONE;
+    let dp1 = tri.vertices[1].world - tri.vertices[0].world;
+    let dp2 = tri.vertices[2].world - tri.vertices[0].world;
+    let duv1 = tri.vertices[1].uv - tri.vertices[0].uv;
+    let duv2 = tri.vertices[2].uv - tri.vertices[0].uv;
+    let det = duv1.x * duv2.y - duv1.y * duv2.x;
+    if det.abs() < 1e-12 {
+        return normal;
+    }
+    let inv_det = 1.0 / det;
+    let raw_t = (dp1 * duv2.y - dp2 * duv1.y) * inv_det;
+    let raw_b = (dp2 * duv1.x - dp1 * duv2.x) * inv_det;
+    let t = (raw_t - normal * normal.dot(raw_t)).try_normalize().unwrap_or(Vec3::X);
+    let sign = if normal.cross(t).dot(raw_b) < 0.0 { -1.0 } else { 1.0 };
+    let b = normal.cross(t) * sign;
+    (t * ts.x + b * ts.y + normal * ts.z).try_normalize().unwrap_or(normal)
 }
 
 fn wrap_nearest(coord: f32, size: u32, mode: TextureWrap) -> usize {
@@ -365,8 +414,8 @@ fn wrap_linear(coord: f32, size: u32, mode: TextureWrap) -> (usize, usize, f32) 
 }
 
 fn sample_texture(texture: &Texture, uv: Vec2) -> Vec4 {
-    let u = if uv.x.is_finite() { uv.x } else { 0.0 };
-    let v = if uv.y.is_finite() { uv.y } else { 0.0 };
+    let u = if uv.x.is_finite() { uv.x * texture.repeat.x } else { 0.0 };
+    let v = if uv.y.is_finite() { uv.y * texture.repeat.y } else { 0.0 };
     let width = texture.width as usize;
     match texture.filter {
         TextureFilter::Nearest => {

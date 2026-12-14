@@ -11,7 +11,7 @@ use crate::scene::{
     Bloom, Camera, Light, LightKind, Material, Object, Scene, ToneMapping, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
-use crate::shadow::ShadowMap;
+use crate::shadow::{DEFAULT_SIZE as DEFAULT_SHADOW_SIZE, ShadowMap};
 
 pub(crate) const MAX_SIDE: u32 = 8192;
 
@@ -51,7 +51,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
     }
     let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
-    let lighting = Lighting::new(&scene.lights, scene.environment, shadow);
+    let lighting = Lighting::new(&scene.lights, scene.environment, scene.env_intensity, shadow);
     let mut screen = raster::project(&triangles, &materials, view_projection, camera.position, (width, height));
     raster::order(&mut screen);
     let tiles_x = width.div_ceil(TILE);
@@ -91,32 +91,58 @@ pub(crate) fn camera_up(camera: &Camera) -> Vec3 {
     }
 }
 
+fn ingest_mesh(
+    mesh: &crate::scene::Mesh,
+    matrix: &Mat4,
+    material: &Material,
+    material_index: u32,
+    tint: Vec4,
+    triangles: &mut Vec<WTri>,
+) -> Result<()> {
+    check_transform(matrix)?;
+    let determinant = matrix.determinant();
+    let normal_matrix = Mat3::from_mat4(*matrix).inverse().transpose();
+    let mirrored = determinant < 0.0;
+    let world: Vec<WVertex> = (0..mesh.positions.len())
+        .map(|index| WVertex {
+            world: matrix.transform_point3(mesh.positions[index]),
+            normal: (normal_matrix * mesh.normals[index]).normalize_or(Vec3::Y),
+            uv: mesh.uvs.get(index).copied().unwrap_or(Vec2::ZERO),
+            color: mesh.colors.get(index).copied().unwrap_or(Vec4::ONE) * tint,
+        })
+        .collect();
+    let has_alpha =
+        material.alpha_mode == crate::scene::AlphaMode::Auto && (tint.w < 1.0 || mesh.colors.iter().any(|c| c.w < 1.0));
+    let casts_shadow = !material.is_transparent() && !has_alpha && !material.wireframe && material.cast_shadow;
+    for face in mesh.indices.as_chunks::<3>().0 {
+        let order = if mirrored { [face[0], face[2], face[1]] } else { [face[0], face[1], face[2]] };
+        let mut vertices = order.map(|index| world[index as usize]);
+        if material.flat_shading {
+            let normal = face_normal(vertices[0].world, vertices[1].world, vertices[2].world);
+            vertices.iter_mut().for_each(|vertex| vertex.normal = normal);
+        }
+        triangles.push(WTri { vertices, material: material_index, casts_shadow });
+    }
+    Ok(())
+}
+
 fn ingest(object: &Object, eye: Vec3, materials: &mut Vec<Material>, triangles: &mut Vec<WTri>) -> Result<()> {
     match object {
         Object::Mesh { mesh, matrix, material } => {
-            check_transform(matrix)?;
-            let determinant = matrix.determinant();
-            let normal_matrix = Mat3::from_mat4(*matrix).inverse().transpose();
             let material_index = materials.len() as u32;
             materials.push(material.clone());
-            let mirrored = determinant < 0.0;
-            let world: Vec<WVertex> = (0..mesh.positions.len())
-                .map(|index| WVertex {
-                    world: matrix.transform_point3(mesh.positions[index]),
-                    normal: (normal_matrix * mesh.normals[index]).normalize_or(Vec3::Y),
-                    uv: mesh.uvs.get(index).copied().unwrap_or(Vec2::ZERO),
-                    color: mesh.colors.get(index).copied().unwrap_or(Vec4::ONE),
-                })
-                .collect();
-            for face in mesh.indices.as_chunks::<3>().0 {
-                let order = if mirrored { [face[0], face[2], face[1]] } else { [face[0], face[1], face[2]] };
-                let mut vertices = order.map(|index| world[index as usize]);
-                if material.flat_shading {
-                    let normal = face_normal(vertices[0].world, vertices[1].world, vertices[2].world);
-                    vertices.iter_mut().for_each(|vertex| vertex.normal = normal);
-                }
-                let casts_shadow = !material.is_transparent() && !material.wireframe && material.cast_shadow;
-                triangles.push(WTri { vertices, material: material_index, casts_shadow });
+            ingest_mesh(mesh, matrix, material, material_index, Vec4::ONE, triangles)?;
+        }
+        Object::InstancedMesh { mesh, matrix, material, instances } => {
+            check_transform(matrix)?;
+            if instances.is_empty() {
+                return Ok(());
+            }
+            let material_index = materials.len() as u32;
+            materials.push(material.clone());
+            for inst in instances {
+                let combined = *matrix * inst.matrix;
+                ingest_mesh(mesh, &combined, material, material_index, inst.color, triangles)?;
             }
         }
         Object::Line { points, width, color, matrix } => {
@@ -196,18 +222,33 @@ fn shadow_map(lights: &[Light], triangles: &[WTri], materials: &[Material], thre
     if casters.is_empty() {
         return None;
     }
-    let catchers = triangles
-        .iter()
-        .filter(|tri| materials[tri.material as usize].shadow_catcher.is_some())
-        .flat_map(|tri| tri.vertices.map(|vertex| vertex.world));
-    let bounds: Vec<Vec3> = casters.iter().flatten().copied().chain(catchers).collect();
-    let (low, high) = bounds
-        .iter()
-        .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| (low.min(*point), high.max(*point)));
-    let center = (low + high) / 2.0;
-    let radius = bounds.iter().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
+    let (center, radius) = if let Some(explicit) = light.shadow_bounds {
+        (light.target, explicit.max(1e-3))
+    } else {
+        let catchers = triangles
+            .iter()
+            .filter(|tri| materials[tri.material as usize].shadow_catcher.is_some())
+            .flat_map(|tri| tri.vertices.map(|vertex| vertex.world));
+        let bounds: Vec<Vec3> = casters.iter().flatten().copied().chain(catchers).collect();
+        let (low, high) = bounds.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(low, high), point| {
+            (low.min(*point), high.max(*point))
+        });
+        let center = (low + high) / 2.0;
+        let radius = bounds.iter().map(|point| point.distance(center)).fold(0.0f32, f32::max).max(1e-3);
+        (center, radius)
+    };
     let to_light = (light.position - light.target).normalize_or(Vec3::Y);
-    Some(ShadowMap::build(&casters, to_light, center, radius, threads))
+    let size = light.shadow_map_size.map_or(DEFAULT_SHADOW_SIZE, |s| s as usize);
+    Some(ShadowMap::build(
+        &casters,
+        to_light,
+        center,
+        radius,
+        size,
+        light.shadow_softness,
+        light.shadow_strength,
+        threads,
+    ))
 }
 
 fn paint(drawing: &Drawing, bins: &[Vec<u32>], size: (u32, u32), tiles_x: u32, threads: usize) -> Vec<Vec<[f32; 4]>> {

@@ -1905,7 +1905,7 @@ fn paint_list(
     output: &FrameOutput,
     scratch: &mut Vec<u8>,
 ) -> Result<Frame, Error> {
-    crate::three::prepare_list(list)?;
+    crate::three::prepare_list(list, painter.gpu_context())?;
     let width = list.size().width.round().max(1.0) as u32;
     let height = list.size().height.round().max(1.0) as u32;
     let size = FrameSize::new(width, height);
@@ -2383,7 +2383,7 @@ fn blend(
         return Err(Error::engine("a blended frame has no sub-frames"));
     };
     for (list, _) in parts {
-        crate::three::prepare_list(list)?;
+        crate::three::prepare_list(list, painter.gpu_context())?;
     }
     #[cfg(target_os = "macos")]
     if let Some(frame) = paint_into_pixel_buffer(painter, output, |painter, surface| {
