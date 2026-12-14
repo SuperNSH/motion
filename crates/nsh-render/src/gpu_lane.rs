@@ -11,6 +11,7 @@ use crate::{
     gpu::SHARED_TEXTURE_USAGES,
     gpu_blend::{self, Batch, BlendBuffers},
     gpu_context::SharedGpuContext,
+    gpu_filter::{self, FilterAtlas, FilterTile},
     gpu_yuv::{self, YuvBuffers},
 };
 
@@ -28,6 +29,7 @@ pub(crate) struct GpuLane {
     pooled: Vec<wgpu::Texture>,
     yuv: Option<YuvBuffers>,
     blend: Option<BlendBuffers>,
+    filter_atlas: Option<FilterAtlas>,
     pub(crate) unflushed: usize,
 }
 
@@ -62,6 +64,7 @@ impl GpuLane {
             pooled: Vec::new(),
             yuv: None,
             blend: None,
+            filter_atlas: None,
             unflushed: 0,
         })
     }
@@ -312,6 +315,22 @@ impl GpuLane {
 
     pub(crate) fn blend_target(&self) -> Option<wgpu::Texture> {
         self.blend.as_ref().map(|buffers| buffers.target.clone())
+    }
+
+    pub(crate) fn max_filter_atlas_side(&self) -> u32 {
+        gpu_filter::max_atlas_side(self.shared.device())
+    }
+
+    pub(crate) fn prepare_filter_atlas(&mut self, size: (u32, u32)) -> wgpu::Texture {
+        let atlas = gpu_filter::prepare_atlas(self.shared, &mut self.filter_atlas, size);
+        let src = atlas.src_texture().clone();
+        self.recycle(&src);
+        src
+    }
+
+    pub(crate) fn run_filter_atlas(&mut self, tiles: &[FilterTile]) -> Option<wgpu::Texture> {
+        let atlas = self.filter_atlas.as_mut()?;
+        Some(gpu_filter::run(self.shared, atlas, tiles))
     }
 }
 

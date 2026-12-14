@@ -6,6 +6,7 @@ mod fonts;
 mod gpu;
 mod gpu_blend;
 mod gpu_context;
+mod gpu_filter;
 mod gpu_lane;
 mod gpu_view;
 mod gpu_yuv;
