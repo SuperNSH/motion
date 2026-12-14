@@ -156,3 +156,81 @@ const house = {
 - [ ] `<Glass>` cards sit over luminous gradients, shaders, or lit 3D — never pitch black.
 - [ ] Primary entrances use full-fps springs/eases (never `posterize`); holds retain gentle ambient life.
 - [ ] At most one visual effect per scene; zero clipped text, zero overlaps, `nsh-motion check` reports 0 errors.
+
+## 7. Dissected Production Art-Direction Recipes (6 Proven Visual Worlds)
+
+Six finished films, six repeatable systems. Every token below shipped in a real composition; copy the palette/type/motion triple, keep the structural habit, change the subject.
+
+| World | Ground / ink | Accent | Type | Signature mechanic |
+|---|---|---|---|---|
+| Botanical Editorial | `#eeeae2` paper / `#152c2b` pine | `#709542` olive, `#d2f87a` lime | Geometric sans, -10 tracking on display | One focal point per act over a persistent hairline |
+| Nested Studio Showcase | Slate `#3a4150`→`#0b0d12` / UI `#0d1117` | `#2f81f7` blue | Sans + mono, rasterized into textures | SVG → 3D → SVG → 3D monitor, slow sinusoid yaw |
+| Industrial Robotics Lab | Concrete `#c9ccd0` / obsidian `#111113` | Hazard tape, `#ff4a00` status | Mono HUD + heavy extruded display | Spotlight opener → fluorescent flicker → PBR studio |
+| Liquid Shader Showcase | Black / off-white `#fffcf2` flash | Refracted blue → amber | Sans 152 / mono 26 / serif italic 300 | SkSL hero surfaces, 1–2 s hard cuts |
+| Tactile Thermal Print | Paper `#e1e0db` / ink `#0a0907` | Vermilion `#ff2414`, amber `#ffd155` | Bold sans + serif italic + mono | Thermal scan + print grain over mixed media |
+| Obsidian Beat-Grid Launch | `#0b0b0b` / bone `#ece8e1` | `#fb6a22` safety orange | Condensed + Archivo + Plex Mono + serif | Every cut and SFX on a 132 BPM grid |
+
+### 7.1 Botanical Editorial
+- **Palette:** `#eeeae2` paper, `#152c2b` ink, `#53645e` sage, `#709542` olive, `#d2f87a` lime, `#b4bdb1` grey, `#29403d` card rows. Lime appears only on status chips and one disc.
+- **Type:** DM Sans Medium. Hero 208 pt at -10 tracking, section 108 pt at -4, body 52, labels 30, footer 28. Place text by baseline: `y - lineHeight × 0.762` (ascent 0.992 / line 1.302).
+- **Motion:** 0.8 s dissolves on `cubic-bezier(0.16, 1, 0.3, 1)`; springs `mass 1, stiffness 180, damping 20` rising 56 pt; card stagger 0.10–0.12 s.
+- **Structure:** four 6 s acts (product, data, process, close) at 30 fps. Each act gets one focal element — a 208 pt word, a 248 pt number, a 3-card row, a 2-line statement — plus an olive 34 pt dot kicker, `01 / 04` counter, and nothing else.
+- **Chrome:** 1536 pt hairline at y=945, 2 pt grey track with a 3 pt olive fill driven by elapsed/24 s. Ink cards `#152c2b` with `#29403d` inner rows; bars grey until the last one turns olive.
+
+### 7.2 Nested Studio Showcase
+- **Palette:** radial backdrop `#3a4150` at 38% cy → `#0b0d12` at 75% r. UI ground `#0d1117`, chrome `#161b22`, rails `#30363d`, accent `#2f81f7`, text `#e6edf3`, muted `#8b949e`, status `#7ee787` / `#79c0ff` / `#d2a8ff` / `#ffa657`.
+- **Type:** DM Sans Medium + JetBrains Mono, rasterized into the SVG texture. Sizes are texture pixels at 1280×800, not frame points.
+- **Stack, four levels:** logo SVG texture 256² → `Scene3D` cube (35° fov, 0.7/1.1 rad/s tumble) → composited into the UI SVG via `embeds` → one `svgTexture` on an unlit 1.68×1.05 screen plane inside the outer `Scene3D`.
+- **Monitor build:** bezel rounded box 1.84×1.2×0.09 in `#2a2d33`, `metalness 1, roughness 0.35, clearcoat 0.6`; lathe neck; box base; plane floor with `shadowCatcher: 0.55`. Key directional 2.5 at `shadowMapSize 2048`, 4× MSAA, neutral tone mapping.
+- **Motion:** camera orbits `12 · sin(0.4 t)` azimuth at 9° elevation, fov 30; body yaws `sin(t / 8 · 2π) · 52°`. The nested cube and UI progress share the same clock, so the inner render reads as live.
+- **Reuse when:** the argument is containment — a UI containing a 3D object containing a mark.
+
+### 7.3 Industrial Robotics Lab
+- **Palette:** walls `#c9ccd0`, seams `#b9bcc0`, bench `#d7d9dc`, floor paint `#f3f3f0`, hardware `#111113` with `roughness 0.2, clearcoat 1.0`, hazard tape texture, HUD ink `#1c1d20`, status `#ff4a00`, warm light `#ffd6a8`.
+- **Set:** 60×60 floor with color + normal + AO/roughness maps (tile 2.4, repeat 25), dashed reach ring r=2.05, tray outline, painted floor labels, 0.14-wide hazard strips, emissive wall strips at 2.2× level.
+- **Lighting in three acts:** black + spot at 9.5, 17° angle, dust instances in the beam → four-slice fluorescent flicker (0.06 / 0.06 / 0.08 / 0.07 / 0.14 s, levels 0 → 0.75 → 0.08 → 0.78 → 1) → steady hemisphere `#f2f4f6`/`#8a8680` + key `#fff6ea` at 2.65 with `shadowMapSize 3072`, rim `#cfe0ff`, exp2 fog 0.045, bloom 1.2/0.4/0.025.
+- **HUD:** mono only. 14 pt kicker at tracking 3, `04 / 07` counter top-right, five-line rolling terminal typed at 45 chars/s with a 2.5 Hz cursor and `#ff4a00` alerts. Reticle is projected with `projectToScreen` + `pixelSize`, drawn as four corner brackets with `PIECE 04 "m"` and `0.38 M FROM SLOT`.
+- **Sound:** music -4 dB, room -18, servos -11, plus story-cued boot, blink, lights, curious, happy, tada hits so flicker and reticle land on audio.
+
+### 7.4 Liquid Shader Showcase
+- **Palette:** black ground, warm-white `#fffcf2` flash. Each shot self-colors: chrome warm `(1, .39, .08)` / cool `(.22, .39, .78)`; glass blue vs amber; aurora blue → magenta → orange with green, purple, aqua variants.
+- **Type:** DM Sans Medium 152 pt at -6 (titles) and 174 at -7 (wordmark); JetBrains Mono 26–30 at tracking 3–4; Instrument Serif Italic 300 on the outro with three echo copies offset by -0.78 letter widths in `#fb6a22` / `#c4531c` / `#8a3712`.
+- **Shot discipline:** 41 shots in 932 frames at 30 fps. Most cuts run 3–24 frames; holds are 68 (liquid chrome), 71 (screen capture), 195 (eclipse). No crossfades — hard cuts plus `scale 1 + 3(1-p)³`, 8× push, -3° skew, 28-row glitch slices, gaussian flash.
+- **Hero surfaces:** liquid chrome raymarches 84 steps over a molten sphere with a studio env function; glass bends a flowing gradient through a lens with fresnel and chromatic offset; material cuts seven finishes (chrome, gold, carbon, pixel, ceramic, crystal, prism) from one SDF ring; aurora stacks five filament layers. The catalog shot lays rounded cards on an angled 3D plane with 16-sample shutter blur.
+- **Reuse when:** the surface is the subject and type is a caption on it.
+
+### 7.5 Tactile Thermal Print
+- **Palette:** paper `#e1e0db`, print black `#0c0c0c`, vermilion `#ff2414`, deep red `#c91c14`, amber `#ffd155`, cream `#fffbea`, ink `#0a0907`, umber `#40220f`.
+- **Surface:** one paper shader with three modes (light paper, print black, red field): fbm cloud, ±0.029 grain stepped at 24 fps, vignette. Thermal cut sweeps a hot band from y=970 downward at 134 px/frame, mixing `#ed0501` → `#ffa306` → `#fff0b3` and developing paper over frames 0.9–3.8. A 0.045 print grain sits over every non-live shot.
+- **Type:** Inter Bold 54/46/42 at -1.25 tracking, Instrument Serif Italic 35/194 for asides and the wordmark, JetBrains Mono 19/23 for captions.
+- **Mixed media:** pixel sprites from one atlas (12 slots, 32 px cells), green-keyed portrait footage through a 30° halftone screen, gzip-streamed vector ink paths (one set per frame), SVG labels and cursors, one radial stack light. Paper and grain unify them; colors do not match on purpose.
+- **Cut rhythm:** 18 shots from 48 to 76 frames, a 4-frame thermal cut, then 7 / 8 / 6 / 10-frame M-O-V-E pulses before the signature.
+
+### 7.6 Obsidian Beat-Grid Launch
+- **Palette:** two colors only — `#0b0b0b` ground and `#ece8e1` bone. `#fb6a22` orange for alarm and heat, `#8a3712` ember for shading, `#76726c` grey for dimmed HUD.
+- **Type:** Anton condensed for labels, Archivo Black for statements, IBM Plex Mono Regular/Medium/SemiBold/Bold for all HUD, Instrument Serif Italic for the closing line.
+- **Timing:** 60 fps, `BEAT = 0.454522` s (132 BPM), downbeat at 2.14851 s, 16 sections pinned between beats 32 and 240. Scene windows are `beatFrame(start) → beatFrame(end)`, so re-timing the film means editing constants, not shots.
+- **Beat mechanics:** global pump `1 + pulse(beat, 9) · 0.008`; drop flash `exp(-(beat - drop) · 7) · 0.55`; whooshes start 0.18 s before cuts; impacts and braam land on drops. HUD uses `mixBlendMode: "difference"` with corner brackets, BPM/bar, timecode, frame count, and section label.
+- **Six reusable shader modules:** contour (fbm + well → lines), develop (ordered-dither duotone with a scan edge), horizon grid, animated grain + vignette, green key + halftone, and an 80-step gyroid tunnel. Palettes arrive as `uInk` / `uHot` / `uBone` uniforms, so one shader serves several scenes.
+
+## 8. Director's 5-Step Workflow for Inventing a Fresh Art Style
+
+Never start from a blank TSX file. Start from a thesis and end at a render.
+
+1. **Moodboard and visual thesis first.** Name 2–4 references or one physical medium ("risograph on newsprint", "cleanroom robotics bay", "chrome sculpture under a strip softbox"). Write the thesis in one sentence. Before TSX, lock at most 4 colors, 2 fonts, 1 unifying surface or shader, and 1 motion feel. A fifth color or third font is a decision to cut something else.
+2. **Soundtrack and beat grid first.** Pick or build the track, pull beats, and write the cut sheet on bars: `BEAT`, `DOWNBEAT0`, section starts, scene windows derived from `beatFrame()`. Book 4–6 SFX hits — impact, whoosh, tick, riser, braam — with whooshes 0.18 s before cuts and impacts on drops. If the edit cannot name its beat, it is not cut to music.
+3. **One signature mechanic or tiny story.** Choose one: a physical metaphor (print developing), a nested screen, a mechanical reveal (flicker, arm, hatch), or one continuous camera journey. Give it a beginning, a turn or failure, and a resolution. Five generic feature cards are not a story.
+4. **Mix real assets with one or two unifying passes.** Real fonts through `loadFontFile`, real footage and stills through `<Video>` / `<Img>`, real vector paths, real textures. Then unify them with a single `RuntimeShader` grain/duotone/light pass or a single `Scene3D` with matched environment, fog, and bloom. Vary subjects, never surface treatment.
+5. **Direct in 2–3 visual passes.** Pass 1: `strip --every 1s` plus `check`, fix structure, dead frames, and margins. Pass 2: full-size stills at each beat midpoint and hold, delete clutter until one focal point remains per beat. Pass 3: scrub in Studio, then export with `--renderer gpu`. Do not polish before the structure works.
+
+### Art Direction Brief (fill before writing TSX)
+
+```md
+Thesis:     <one sentence: medium + subject + feeling>
+Palette:    ground #xxxxxx / ink #xxxxxx / accent #xxxxxx / signal #xxxxxx
+Type:       <display + tracking> / <body> / <mono or serif accent>
+Surface:    <the one shader, grain, texture, or 3D environment>
+Motion:     <ease or spring> + <signature mechanic, one only>
+Beat grid:  <BPM, downbeat, section beats, 4-6 SFX cues>
+```
+

@@ -9,7 +9,7 @@ nsh-motion renders a TSX composition to MP4, MOV, WebM, GIF, WebP, APNG, or PNG/
 
 ## 1. Creative Direction & Hard Anti-Slop Bans
 
-Plan the film before writing a single line of TSX. Read `reference/design.md` for the full 10-style token matrix, typography scale, motion physics, and genre playbooks.
+Plan the film before writing a single line of TSX. Read `reference/design.md` for the full 10-style token matrix, typography scale, motion physics, and genre playbooks. For a new look, read Sections 7–8 there: six dissected style recipes and the 5-step art-direction workflow with a fill-in brief.
 
 ### Plan First
 1. **Lock the beat sheet and audio sync.** One idea per beat, concrete numbers instead of adjectives ("40 s per render" beats "blazing fast"), hook words visible on frame 0 (or within 10 frames), and a final ask held still for at least 2 s. When cutting to music or voice, pull beat times with `useBeats` or drive scene windows from `<Narration>`.
