@@ -14,6 +14,7 @@ mod gpu_views;
 pub mod init;
 mod inspect;
 mod kit;
+mod lottie;
 mod mcp;
 pub mod preview;
 pub mod remote;

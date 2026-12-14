@@ -2995,6 +2995,7 @@ name = "nsh-render"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "base64 0.22.1",
  "blake3",
  "bytemuck",
  "flate2",
@@ -3009,6 +3010,7 @@ dependencies = [
  "objc2-metal",
  "pollster",
  "rustc-hash 2.1.4",
+ "serde_json",
  "wgpu",
 ]
 

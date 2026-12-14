@@ -31,6 +31,7 @@ const SHARED_CALLS: &[&str] = &[
     "tex-layout",
     "media-info",
     "lottie-load",
+    "lottie-info",
     "read-gzip-text",
 ];
 
@@ -82,6 +83,7 @@ pub(crate) struct Kit {
     pub(crate) assets: Arc<AssetResolver>,
     pub(crate) three: Arc<crate::three::ThreeScenes>,
     pub(crate) sksl: Arc<crate::sksl::SkslShaders>,
+    pub(crate) lottie: Arc<crate::lottie::LottieSlots>,
     pub(crate) fonts: OnceLock<SharedFonts>,
     pub(crate) answers: Mutex<KitAnswers>,
     audio_pass: AtomicBool,
@@ -91,11 +93,13 @@ impl Kit {
     pub(crate) fn register(host: &HostChannel, assets: Arc<AssetResolver>) -> Arc<Self> {
         let three = Arc::new(crate::three::ThreeScenes::new(assets.clone()));
         let sksl = Arc::new(crate::sksl::SkslShaders::new(assets.clone()));
+        let lottie = Arc::new(crate::lottie::LottieSlots::new(assets.clone()));
         let kit = Arc::new(Self {
             assets,
             fonts: OnceLock::new(),
             three,
             sksl,
+            lottie,
             answers: Mutex::default(),
             audio_pass: AtomicBool::new(false),
         });
@@ -120,7 +124,8 @@ impl Kit {
         fonts: OnceLock<SharedFonts>,
     ) -> Self {
         let sksl = Arc::new(crate::sksl::SkslShaders::new(assets.clone()));
-        Self { assets, three, sksl, fonts, answers: Mutex::default(), audio_pass: AtomicBool::new(false) }
+        let lottie = Arc::new(crate::lottie::LottieSlots::new(assets.clone()));
+        Self { assets, three, sksl, lottie, fonts, answers: Mutex::default(), audio_pass: AtomicBool::new(false) }
     }
 
     pub(crate) fn is_audio_pass(&self) -> bool {
@@ -141,6 +146,7 @@ impl Kit {
                 "three-scene" => return Ok(Value::String(String::new())),
                 "three-text" => return Ok(json!({ "outline": "", "count": 0 })),
                 "tex-layout" => return Ok(json!({ "width": 0.0, "height": 0.0, "depth": 0.0, "paths": [] })),
+                "lottie-info" => return Ok(Value::Null),
                 _ => {}
             }
         }
@@ -178,10 +184,12 @@ mod tests {
         let assets = Arc::new(AssetResolver::new(root, &[]).expect("resolver"));
         let three = Arc::new(ThreeScenes::new(assets.clone()));
         let sksl = Arc::new(crate::sksl::SkslShaders::new(assets.clone()));
+        let lottie = Arc::new(crate::lottie::LottieSlots::new(assets.clone()));
         Kit {
             assets,
             three,
             sksl,
+            lottie,
             fonts: OnceLock::new(),
             answers: Mutex::default(),
             audio_pass: AtomicBool::new(false),

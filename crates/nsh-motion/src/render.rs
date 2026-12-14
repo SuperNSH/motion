@@ -2482,6 +2482,7 @@ pub(crate) struct Stepper {
     videos: VideoFrames,
     three: Arc<crate::three::ThreeScenes>,
     sksl: Arc<crate::sksl::SkslShaders>,
+    lottie: Arc<crate::lottie::LottieSlots>,
     webgpu: crate::webgpu_views::WebGpuCanvases,
     gpu_views: Option<GpuFrames>,
     seen_images: FxHashSet<Arc<str>>,
@@ -2551,6 +2552,7 @@ impl Stepper {
         let videos = VideoFrames::new(assets.clone(), setup.decoders);
         let three = driver.three_scenes();
         let sksl = driver.sksl_shaders();
+        let lottie = driver.lottie_slots();
         let mut stepper = Self {
             driver,
             scene,
@@ -2562,6 +2564,7 @@ impl Stepper {
             videos,
             three,
             sksl,
+            lottie,
             webgpu: crate::webgpu_views::WebGpuCanvases::default(),
             gpu_views: setup.gpu_views.then(GpuFrames::default),
             seen_images: FxHashSet::default(),
@@ -2655,6 +2658,7 @@ impl Stepper {
             crate::remote::resolve_images(&mut list)?;
             self.videos.resolve(&mut list)?;
             self.sksl.resolve(&mut list, &mut self.videos, &self.fonts)?;
+            self.lottie.resolve(&mut list, output.time * self.meta.fps)?;
             self.three.resolve(&mut list)?;
             self.webgpu.resolve(&mut list)?;
             if let Some(views) = self.gpu_views.as_mut() {
@@ -2756,6 +2760,7 @@ fn gains_from_gpu(parts: &[(DisplayList, u32)], total: u32) -> bool {
                         image.key.starts_with(nsh_render::GPU_VIEW_FRAME)
                             || image.key.starts_with(crate::three::RESOLVED)
                             || image.key.starts_with(crate::sksl::RESOLVED)
+                            || image.key.starts_with(crate::lottie::RESOLVED)
                             || image.key.starts_with(crate::webgpu_views::RESOLVED)
                     }
                     _ => false,
@@ -2807,8 +2812,21 @@ fn lane_painter(
     painter.set_gpu(gpu);
     painter.set_image_store(images.clone());
     painter.set_texture_source(Arc::new(KitTextures));
-    painter.set_skia_image_source(Arc::new(crate::sksl::SkslImages));
+    painter.set_skia_image_source(Arc::new(CompositeSkiaImages));
     Ok(painter)
+}
+
+struct CompositeSkiaImages;
+
+impl nsh_render::SkiaImageSource for CompositeSkiaImages {
+    fn image(
+        &self,
+        pixels: &Arc<nsh_scene::display::Pixels>,
+        ctx: &mut nsh_render::SkiaImageContext<'_>,
+    ) -> Option<Result<nsh_render::SkiaImage, String>> {
+        nsh_render::SkiaImageSource::image(&nsh_render::lottie::LottieImages, pixels, ctx)
+            .or_else(|| nsh_render::SkiaImageSource::image(&crate::sksl::SkslImages, pixels, ctx))
+    }
 }
 
 struct KitTextures;
@@ -3557,6 +3575,8 @@ struct AudioStepper {
     three: Arc<crate::three::ThreeScenes>,
     #[cfg(test)]
     sksl: Arc<crate::sksl::SkslShaders>,
+    #[cfg(test)]
+    lottie: Arc<crate::lottie::LottieSlots>,
     meta: CompositionMeta,
 }
 
@@ -3721,6 +3741,8 @@ fn step_audio_pass_with_engine<M: nsh_core::TextEngine + 'static>(
     let three = driver.three_scenes();
     #[cfg(test)]
     let sksl = driver.sksl_shaders();
+    #[cfg(test)]
+    let lottie = driver.lottie_slots();
     if bundle_may_emit_audio(bundle) {
         let frames = meta.duration_in_frames;
         match mode {
@@ -3772,6 +3794,8 @@ fn step_audio_pass_with_engine<M: nsh_core::TextEngine + 'static>(
         three,
         #[cfg(test)]
         sksl,
+        #[cfg(test)]
+        lottie,
         meta,
     })
 }
@@ -4419,6 +4443,56 @@ mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30}
         let stepper = step_audio_pass(&bundle, pass, &Cancel::new()).expect("the pre-pass");
         assert_eq!(stepper.mix_clips().len(), 1);
         assert_eq!(stepper.sksl.description_count(), 0, "does not post RuntimeShader payloads during audio pre-pass");
+    }
+
+    #[test]
+    fn audio_prepass_skips_lottie_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("lottie-audio.tsx");
+        std::fs::write(
+            &entry,
+            r#"
+import { mount, View } from "nsh";
+import { Audio, Composition, Lottie } from "nsh-motion";
+
+const animation = {
+  v: "5.7.4", fr: 30, ip: 0, op: 6, w: 64, h: 64, ddd: 0, assets: [], markers: [],
+  layers: [{
+    ddd: 0, ind: 1, ty: 4, nm: "Dot", sr: 1, ip: 0, op: 6, st: 0, bm: 0,
+    ks: { o: { a: 0, k: 100 }, r: { a: 0, k: 0 }, p: { a: 0, k: [32, 32] }, a: { a: 0, k: [0, 0] }, s: { a: 0, k: [100, 100] } },
+    shapes: [{ ty: "gr", it: [
+      { ty: "el", p: { a: 0, k: [0, 0] }, s: { a: 0, k: [20, 20] }, d: 1 },
+      { ty: "fl", c: { a: 0, k: [1, 1, 1] }, o: { a: 0, k: 100 }, r: 1 },
+      { ty: "tr", p: { a: 0, k: [0, 0] }, a: { a: 0, k: [0, 0] }, s: { a: 0, k: [100, 100] }, r: { a: 0, k: 0 }, o: { a: 0, k: 100 }, sk: { a: 0, k: 0 }, sa: { a: 0, k: 0 } }
+    ] }],
+  }],
+};
+
+function Comp() {
+  return (
+    <View style={{ width: 64, height: 64 }}>
+      <Lottie data={animation} />
+      <Audio src="root.wav" />
+    </View>
+  );
+}
+
+mount(() => <Composition id="c" component={Comp} width={64} height={64} fps={30} durationInFrames={6} />);
+"#,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let stepper = step_audio_pass(&bundle, pass, &Cancel::new()).expect("the pre-pass");
+        assert_eq!(stepper.mix_clips().len(), 1);
+        assert_eq!(stepper.lottie.parse_count(), 0, "does not parse Lottie animations during audio pre-pass");
     }
 
     #[test]

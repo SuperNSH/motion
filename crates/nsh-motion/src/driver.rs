@@ -35,6 +35,8 @@ pub const THREE_SCENE_POST: &str = "nsh-motion:three-scene";
 pub const THREE_SCENE_DROP: &str = "nsh-motion:three-scene-drop";
 pub const RUNTIME_SHADER_POST: &str = "nsh-motion:runtime-shader";
 pub const RUNTIME_SHADER_DROP: &str = "nsh-motion:runtime-shader-drop";
+pub const LOTTIE_POST: &str = "nsh-motion:lottie";
+pub const LOTTIE_DROP: &str = "nsh-motion:lottie-drop";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompositionMeta {
@@ -368,6 +370,23 @@ impl<M: TextEngine + 'static> Driver<M> {
                 sksl_drop.drop_slot(id);
             }
         });
+        let lottie = kit.lottie.clone();
+        let lottie_kit = kit.clone();
+        let lottie_state = shared.clone();
+        host.handle(LOTTIE_POST, move |call| {
+            if lottie_kit.is_audio_pass() {
+                return;
+            }
+            if let Err(error) = lottie.update(call.data()) {
+                lock(&lottie_state).errors.push(error);
+            }
+        });
+        let lottie_drop = kit.lottie.clone();
+        host.handle(LOTTIE_DROP, move |call| {
+            if let Some(id) = call.data().get("id").and_then(Value::as_str) {
+                lottie_drop.drop_slot(id);
+            }
+        });
 
         let mut config = EngineConfig::new(bundle.engine().clone());
         config.viewport = viewport;
@@ -477,6 +496,10 @@ impl<M: TextEngine + 'static> Driver<M> {
 
     pub(crate) fn sksl_shaders(&self) -> Arc<crate::sksl::SkslShaders> {
         self.kit.sksl.clone()
+    }
+
+    pub(crate) fn lottie_slots(&self) -> Arc<crate::lottie::LottieSlots> {
+        self.kit.lottie.clone()
     }
 
     pub(crate) fn set_fonts(&self, fonts: Arc<nsh_render::FontRegistry>) {

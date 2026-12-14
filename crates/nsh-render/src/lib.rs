@@ -13,6 +13,7 @@ mod gpu_yuv;
 mod hash;
 mod images;
 mod layer_cache;
+pub mod lottie;
 mod painter;
 pub mod runtime_shader;
 mod text;
@@ -24,6 +25,9 @@ pub use gpu::{Gpu, NO_ADAPTER, Picture, RenderedFrame};
 pub use gpu_context::{NO_GANESH, QueueGuard, SharedGpuContext};
 pub use gpu_view::{GPU_VIEW_FRAME, GpuViewTextures, GpuViews};
 pub use images::ImageStore;
+pub use lottie::{
+    LottieAnimation, LottieDirection, LottieInfo, LottieMarker, LottieOptions, LottieResizeMode, LottieScene,
+};
 pub use painter::{Painter, SkiaImageContext, SkiaImageSource, TextureSource};
 pub use skia_safe::Image as SkiaImage;
 pub use text::{

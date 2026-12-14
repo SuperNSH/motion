@@ -6,22 +6,49 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 
 use super::Kit;
-use crate::render::resolve_media;
 
 pub(super) fn run(name: &str, args: &Value, kit: &Kit) -> Option<Result<Value, String>> {
-    (name == "lottie-load").then(|| load(args, kit))
+    match name {
+        "lottie-load" => Some(load(args, kit)),
+        "lottie-info" => Some(info(args, kit)),
+        _ => None,
+    }
+}
+
+fn info(args: &Value, kit: &Kit) -> Result<Value, String> {
+    let src = args["src"].as_str().ok_or("lottie-info needs a `src`")?;
+    let info = crate::lottie::read_info(src, &kit.assets)?;
+    let markers: Vec<Value> = info
+        .markers
+        .iter()
+        .map(|marker| {
+            serde_json::json!({
+                "name": marker.name,
+                "frame": marker.frame,
+                "durationInFrames": marker.duration_in_frames,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "width": info.width,
+        "height": info.height,
+        "fps": info.fps,
+        "frames": info.frames,
+        "duration": info.duration,
+        "markers": markers,
+    }))
 }
 
 fn load(args: &Value, kit: &Kit) -> Result<Value, String> {
     let src = args["src"].as_str().ok_or("lottie-load needs a `src`")?;
-    let path = resolve_media(src, &kit.assets, "Lottie").map_err(|error| error.to_string())?;
+    let path = crate::lottie::resolve_confined(src, &kit.assets, "Lottie")?;
     let mut animation = read_animation(src, &path)?;
     embed_images(&mut animation, src, kit.assets.root())?;
     Ok(animation)
 }
 
 pub(crate) fn read_animation(src: &str, path: &Path) -> Result<Value, String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("Lottie {src:?}: {error}"))?;
+    let bytes = crate::lottie::read_capped(src, path, "Lottie")?;
     if bytes.starts_with(b"PK") {
         return Err(format!(
             "Lottie {src:?} is a .lottie archive, which is not supported: unzip it and pass its animation JSON"
@@ -152,6 +179,54 @@ mod tests {
         let written = dir.path().join(".nsh-motion/lottie").join(name);
         assert_eq!(std::fs::read(&written).expect("the image"), b"\x89PNG\r\n\x1a\n");
         assert_eq!(animation["assets"][0]["u"].as_str(), Some(""));
+    }
+
+    #[test]
+    fn lottie_info_reads_fixture_metadata() {
+        let dir = fixture("bounce.json").parent().unwrap().to_path_buf();
+        let assets = crate::assets::AssetResolver::new(&dir, &[]).expect("resolver");
+        let info = crate::lottie::read_info("bounce.json", &assets).expect("info");
+        assert_eq!(info.width, 640.0);
+        assert_eq!(info.height, 360.0);
+        assert_eq!(info.fps, 30.0);
+        assert_eq!(info.frames, 120.0);
+        assert_eq!(info.duration, 4.0);
+        assert_eq!(info.markers.len(), 2);
+        assert_eq!(info.markers[0].name, "drop");
+        assert_eq!(info.markers[0].frame, 30.0);
+    }
+
+    #[test]
+    fn read_animation_enforces_the_32_mib_cap_before_reading() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("huge.json");
+        std::fs::File::create(&path).expect("the file").set_len((32 << 20) + 1).expect("sparse length");
+        let error = read_animation("huge.json", &path).expect_err("too large");
+        assert!(error.contains("limit"), "{error}");
+    }
+
+    #[test]
+    fn lottie_load_rejects_traversal_and_absolute_paths() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(dir.path().join("secret.json"), br#"{"layers": []}"#).unwrap();
+        let assets = std::sync::Arc::new(crate::assets::AssetResolver::new(&root, &[]).expect("resolver"));
+        let kit = crate::kit::Kit::for_test(
+            assets.clone(),
+            std::sync::Arc::new(crate::three::ThreeScenes::new(assets)),
+            Default::default(),
+        );
+        for bad in ["../secret.json", "/etc/hosts"] {
+            let error = super::load(&serde_json::json!({"src": bad}), &kit).expect_err(bad);
+            assert!(
+                error.contains("outside")
+                    || error.contains("escape")
+                    || error.contains("absolute")
+                    || error.contains("asset root"),
+                "{bad}: {error}"
+            );
+        }
     }
 
     #[test]
