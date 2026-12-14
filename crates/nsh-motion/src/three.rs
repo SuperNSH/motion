@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Component, Path};
 use std::sync::{
     Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak,
     atomic::{AtomicUsize, Ordering},
@@ -27,6 +28,7 @@ const MAX_RENDERED: usize = 8;
 const MAX_MESHES: usize = 256;
 const MAX_SVG_TEXTURES: usize = 64;
 const MAX_SCENE_TEXTURES: usize = 32;
+const MAX_TEXTURE_CACHE_BYTES: usize = 256 << 20;
 const MAX_NESTING_DEPTH: u8 = 6;
 const FIRST_PRUNE: usize = 16;
 
@@ -56,12 +58,19 @@ impl LazyScene {
     fn get(&self, gpu: Option<&SharedGpuContext>) -> Result<Arc<Scene>, String> {
         let cell = if gpu.is_some() { &self.parsed_gpu } else { &self.parsed_cpu };
         cell.get_or_init(|| {
-            let mut loader = SharedLoader { assets: &self.assets, gpu, depth: 0 };
+            let mut loader = SharedLoader { assets: &self.assets, gpu, depth: 0, max_subtree_depth: 0 };
             nsh_motion_3d::parse_scene(&self.description, &mut loader)
                 .map(Arc::new)
                 .map_err(|error| error.message().to_owned())
         })
         .clone()
+    }
+
+    fn get_prepared_gpu(&self) -> Result<Arc<Scene>, String> {
+        self.parsed_gpu
+            .get()
+            .ok_or_else(|| "Scene3D: GPU scene was not prepared before paint; call prepare_list first".to_owned())?
+            .clone()
     }
 }
 
@@ -132,7 +141,8 @@ impl TextureSource for ThreeTextures {
 }
 
 fn render_on_gpu(picture: &GpuPicture, shared: &SharedGpuContext) -> Result<wgpu::Texture, String> {
-    let scene = picture.scene.get(Some(shared))?;
+    // why: TextureSource::texture runs inside Painter's Vulkan queue lock, so parsing must happen earlier in prepare_list.
+    let scene = picture.scene.get_prepared_gpu()?;
     let renderer = RENDERER
         .get_or_init(|| {
             GpuRenderer::new(shared.device(), shared.queue()).map(Arc::new).map_err(|error| error.message().to_owned())
@@ -193,17 +203,59 @@ impl<V> Lru<V> {
         }
     }
 
-    fn insert(&mut self, key: String, value: V) {
+    fn insert(&mut self, key: String, value: V) -> Option<V> {
         self.clock += 1;
-        if let Some((_, used)) = self.entries.insert(key.clone(), (value, self.clock)) {
+        let replaced = self.entries.insert(key.clone(), (value, self.clock)).map(|(old, used)| {
             self.order.remove(&used);
-        }
+            old
+        });
         self.order.insert(self.clock, key);
+        replaced
     }
 
     fn pop_oldest(&mut self) -> Option<V> {
         let (_, key) = self.order.pop_first()?;
         self.entries.remove(&key).map(|(value, _)| value)
+    }
+}
+
+struct CachedTexture {
+    texture: Arc<Texture>,
+    bytes: usize,
+    subtree_depth: u8,
+}
+
+struct TextureCache {
+    lru: Lru<CachedTexture>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl TextureCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self { lru: Lru::default(), bytes: 0, max_entries, max_bytes }
+    }
+
+    fn get(&mut self, key: &str) -> Option<(Arc<Texture>, u8)> {
+        self.lru.get(key).map(|entry| (entry.texture.clone(), entry.subtree_depth))
+    }
+
+    fn insert(&mut self, key: String, texture: Arc<Texture>, subtree_depth: u8) {
+        let entry_bytes = texture.width as usize * texture.height as usize * 20;
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+        if let Some(old) = self.lru.insert(key, CachedTexture { texture, bytes: entry_bytes, subtree_depth }) {
+            self.bytes -= old.bytes;
+        }
+        self.bytes += entry_bytes;
+        while self.lru.len() > self.max_entries || self.bytes > self.max_bytes {
+            let Some(evicted) = self.lru.pop_oldest() else {
+                break;
+            };
+            self.bytes -= evicted.bytes;
+        }
     }
 }
 
@@ -215,8 +267,8 @@ struct SceneAssets {
     meshes: Mutex<MeshCache>,
     models: RwLock<HashMap<String, Arc<Vec<ModelPart>>>>,
     textures: RwLock<HashMap<String, Arc<Texture>>>,
-    svg_textures: Mutex<Lru<Arc<Texture>>>,
-    scene_textures: Mutex<Lru<Arc<Texture>>>,
+    svg_textures: Mutex<TextureCache>,
+    scene_textures: Mutex<TextureCache>,
 }
 
 impl SceneAssets {
@@ -229,8 +281,8 @@ impl SceneAssets {
             meshes: Mutex::new(MeshCache::new(MAX_MESHES)),
             models: RwLock::default(),
             textures: RwLock::default(),
-            svg_textures: Mutex::new(Lru::default()),
-            scene_textures: Mutex::new(Lru::default()),
+            svg_textures: Mutex::new(TextureCache::new(MAX_SVG_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
+            scene_textures: Mutex::new(TextureCache::new(MAX_SCENE_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
         }
     }
 
@@ -463,11 +515,53 @@ struct SharedLoader<'a> {
     assets: &'a SceneAssets,
     gpu: Option<&'a SharedGpuContext>,
     depth: u8,
+    max_subtree_depth: u8,
 }
 
 fn read(assets: &AssetResolver, src: &str) -> nsh_motion_3d::Result<Vec<u8>> {
     let path = resolve_media(src, assets, "3D asset").map_err(|error| nsh_motion_3d::Error::new(error.to_string()))?;
     std::fs::read(&path).map_err(|error| nsh_motion_3d::Error::new(format!("reading {}: {error}", path.display())))
+}
+
+fn read_confined_svg_asset(assets: &AssetResolver, href: &str) -> Option<Vec<u8>> {
+    if href.is_empty() {
+        return None;
+    }
+    let lower = href.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:") {
+        return None;
+    }
+    let rel = if lower.starts_with("asset:") {
+        let rest = &href[6..];
+        let rest = rest.strip_prefix("//").unwrap_or(rest).trim_start_matches('/');
+        if let Some(registered) = assets.files().get(rest) {
+            return std::fs::read(registered).ok();
+        }
+        rest
+    } else {
+        if let Some((scheme, _)) = href.split_once(':')
+            && scheme.len() > 1
+            && !scheme.contains('/')
+            && !scheme.contains('\\')
+        {
+            return None;
+        }
+        href
+    };
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return None;
+    }
+    let root = std::fs::canonicalize(assets.root()).ok()?;
+    let candidate = std::fs::canonicalize(root.join(rel_path)).ok()?;
+    if !candidate.starts_with(&root) {
+        return None;
+    }
+    std::fs::read(&candidate).ok()
 }
 
 fn decode_data_uri(uri: &str) -> nsh_motion_3d::Result<Vec<u8>> {
@@ -483,16 +577,20 @@ fn decode_data_uri(uri: &str) -> nsh_motion_3d::Result<Vec<u8>> {
         .map_err(|error| nsh_motion_3d::Error::new(format!("decoding data URI: {error}")))
 }
 
+fn depth_exceeded() -> nsh_motion_3d::Error {
+    nsh_motion_3d::Error::new(format!("nested 3D scene exceeds maximum nesting depth of {MAX_NESTING_DEPTH}"))
+}
+
 impl SharedLoader<'_> {
-    fn render_child_rgba(&self, scene_json: &str, width: u32, height: u32) -> nsh_motion_3d::Result<Vec<u8>> {
+    fn render_child_rgba(&self, scene_json: &str, width: u32, height: u32) -> nsh_motion_3d::Result<(Vec<u8>, u8)> {
         if self.depth >= MAX_NESTING_DEPTH {
-            return Err(nsh_motion_3d::Error::new(format!(
-                "nested 3D scene exceeds maximum nesting depth of {MAX_NESTING_DEPTH}"
-            )));
+            return Err(depth_exceeded());
         }
-        let mut child_loader = SharedLoader { assets: self.assets, gpu: self.gpu, depth: self.depth + 1 };
+        let mut child_loader =
+            SharedLoader { assets: self.assets, gpu: self.gpu, depth: self.depth + 1, max_subtree_depth: 0 };
         let child_scene = nsh_motion_3d::parse_scene(scene_json, &mut child_loader)?;
-        if let Some(shared) = self.gpu {
+        let subtree_depth = 1u8.saturating_add(child_loader.max_subtree_depth);
+        let rgba = if let Some(shared) = self.gpu {
             let renderer = RENDERER
                 .get_or_init(|| {
                     GpuRenderer::new(shared.device(), shared.queue())
@@ -506,10 +604,11 @@ impl SharedLoader<'_> {
             let gpu_image = renderer.encode_and_submit(&child_scene, width, height)?;
             let image = gpu_image.read(shared.device(), shared.queue())?;
             renderer.recycle(gpu_image.texture);
-            Ok(image.rgba)
+            image.rgba
         } else {
-            Ok(nsh_motion_3d::render(&child_scene, width, height, 1)?.rgba)
-        }
+            nsh_motion_3d::render(&child_scene, width, height, 1)?.rgba
+        };
+        Ok((rgba, subtree_depth))
     }
 }
 
@@ -573,6 +672,9 @@ impl Assets for SharedLoader<'_> {
         height: u32,
         embeds: &[(String, SvgEmbed)],
     ) -> nsh_motion_3d::Result<Arc<Texture>> {
+        if embeds.iter().any(|(_, embed)| matches!(embed, SvgEmbed::Scene { .. })) && self.depth >= MAX_NESTING_DEPTH {
+            return Err(depth_exceeded());
+        }
         let fonts = self.assets.font_registry();
         let mut hasher = blake3::Hasher::new();
         hasher.update(&[u8::from(self.gpu.is_some()), u8::from(fonts.system_fonts())]);
@@ -601,10 +703,17 @@ impl Assets for SharedLoader<'_> {
             }
         }
         let cache_key = hasher.finalize().to_hex().to_string();
-        if let Some(cached) = self.assets.svg_textures.lock().unwrap_or_else(PoisonError::into_inner).get(&cache_key) {
-            return Ok(cached.clone());
+        if let Some((cached, subtree_depth)) =
+            self.assets.svg_textures.lock().unwrap_or_else(PoisonError::into_inner).get(&cache_key)
+        {
+            if self.depth.saturating_add(subtree_depth) > MAX_NESTING_DEPTH {
+                return Err(depth_exceeded());
+            }
+            self.max_subtree_depth = self.max_subtree_depth.max(subtree_depth);
+            return Ok(cached);
         }
 
+        let mut subtree_depth = 0u8;
         let mut resolved_embeds: HashMap<String, Vec<u8>> = HashMap::with_capacity(embeds.len());
         for (name, embed) in embeds {
             let bytes = match embed {
@@ -616,7 +725,8 @@ impl Assets for SharedLoader<'_> {
                     }
                 }
                 SvgEmbed::Scene { scene_json, width: ew, height: eh } => {
-                    let rgba = self.render_child_rgba(scene_json, *ew, *eh)?;
+                    let (rgba, child_depth) = self.render_child_rgba(scene_json, *ew, *eh)?;
+                    subtree_depth = subtree_depth.max(child_depth);
                     let frame = Frame::new(FrameSize::new(*ew, *eh), rgba)
                         .map_err(|error| nsh_motion_3d::Error::new(error.to_string()))?;
                     encode_png(&frame).map_err(|error| nsh_motion_3d::Error::new(error.to_string()))?
@@ -635,23 +745,24 @@ impl Assets for SharedLoader<'_> {
             if let Some(bytes) = resolved_embeds.get(href) {
                 return Some(bytes.clone());
             }
-            if href.starts_with("data:") {
-                return None;
-            }
-            read(&resolver, href).ok()
+            read_confined_svg_asset(&resolver, href)
         })
         .map_err(nsh_motion_3d::Error::new)?;
 
         let texture = Arc::new(Texture::from_srgb_rgba8(width, height, &rgba)?);
-        let mut cache = self.assets.svg_textures.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.insert(cache_key, texture.clone());
-        while cache.len() > MAX_SVG_TEXTURES {
-            cache.pop_oldest();
-        }
+        self.max_subtree_depth = self.max_subtree_depth.max(subtree_depth);
+        self.assets.svg_textures.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            cache_key,
+            texture.clone(),
+            subtree_depth,
+        );
         Ok(texture)
     }
 
     fn scene_texture(&mut self, scene_json: &str, width: u32, height: u32) -> nsh_motion_3d::Result<Arc<Texture>> {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return Err(depth_exceeded());
+        }
         let fonts = self.assets.font_registry();
         let mut hasher = blake3::Hasher::new();
         hasher.update(&[u8::from(self.gpu.is_some()), u8::from(fonts.system_fonts())]);
@@ -660,17 +771,23 @@ impl Assets for SharedLoader<'_> {
         hasher.update(&height.to_le_bytes());
         hasher.update(scene_json.as_bytes());
         let cache_key = hasher.finalize().to_hex().to_string();
-        if let Some(cached) = self.assets.scene_textures.lock().unwrap_or_else(PoisonError::into_inner).get(&cache_key)
+        if let Some((cached, subtree_depth)) =
+            self.assets.scene_textures.lock().unwrap_or_else(PoisonError::into_inner).get(&cache_key)
         {
-            return Ok(cached.clone());
+            if self.depth.saturating_add(subtree_depth) > MAX_NESTING_DEPTH {
+                return Err(depth_exceeded());
+            }
+            self.max_subtree_depth = self.max_subtree_depth.max(subtree_depth);
+            return Ok(cached);
         }
-        let rgba = self.render_child_rgba(scene_json, width, height)?;
+        let (rgba, subtree_depth) = self.render_child_rgba(scene_json, width, height)?;
         let texture = Arc::new(Texture::from_srgb_rgba8(width, height, &rgba)?);
-        let mut cache = self.assets.scene_textures.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.insert(cache_key, texture.clone());
-        while cache.len() > MAX_SCENE_TEXTURES {
-            cache.pop_oldest();
-        }
+        self.max_subtree_depth = self.max_subtree_depth.max(subtree_depth);
+        self.assets.scene_textures.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            cache_key,
+            texture.clone(),
+            subtree_depth,
+        );
         Ok(texture)
     }
 }
@@ -818,6 +935,7 @@ mod tests {
         list.push(carrier(&hash, 64, 48, true));
         scenes.resolve(&mut list).expect("the scene resolves");
         let (mut on_gpu, mut on_cpu) = (vec![0u8; 64 * 48 * 4], vec![0u8; 64 * 48 * 4]);
+        super::prepare_list(&list, gpu.gpu_context()).expect("prepares GPU scene");
         gpu.paint(&list, &mut on_gpu).expect("a GPU paint");
         assert_eq!(scenes.cpu_renders.load(Ordering::Relaxed), 0, "the GPU painter draws the scene's GPU texture");
         Painter::new().paint(&list, &mut on_cpu).expect("a CPU paint");
@@ -840,7 +958,8 @@ mod tests {
         for n in 1..=300 {
             scenes.store_outline(outline(n));
         }
-        let mut loader = super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0 };
+        let mut loader =
+            super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
         let held = loader.outline(&first).expect("handle 0 resolves after 300 more outlines");
         assert_eq!(held[0][1], Vec2::new(1.0, 0.0));
     }
@@ -860,7 +979,8 @@ mod tests {
             )
         };
         let parse = |json: &str| {
-            let mut loader = super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0 };
+            let mut loader =
+                super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
             nsh_motion_3d::parse_scene(json, &mut loader).expect("the scene parses")
         };
         let (first, second) = (parse(&describe(0.0)), parse(&describe(1.0)));
@@ -897,7 +1017,7 @@ mod tests {
 
         let assets = Arc::new(AssetResolver::new(dir.path(), &[]).expect("resolver"));
         let scene_assets = super::SceneAssets::new(assets);
-        let mut loader = super::SharedLoader { assets: &scene_assets, gpu: None, depth: 0 };
+        let mut loader = super::SharedLoader { assets: &scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
 
         for name in ["tex.png", "tex.jpg", "tex.webp"] {
             let loaded = loader.texture(name).expect("decodes encoded texture");
@@ -1057,6 +1177,7 @@ mod tests {
         gpu.set_texture_source(Arc::new(super::ThreeTextures));
         let before_cpu = scenes.cpu_renders.load(Ordering::Relaxed);
         let mut gpu_a = vec![0u8; 96 * 96 * 4];
+        super::prepare_list(&list_a, gpu.gpu_context()).expect("prepares nested GPU scene");
         gpu.paint(&list_a, &mut gpu_a).expect("GPU paints nested scene");
         assert_eq!(
             scenes.cpu_renders.load(Ordering::Relaxed),
@@ -1093,5 +1214,120 @@ mod tests {
         let pixels = scenes.picture(&hash, 16, 16).expect("picture");
         let err = pixels.rgba.load().expect_err("depth 7 exceeds cap of 6");
         assert!(err.contains("depth"), "error names depth cap: {err}");
+    }
+
+    #[test]
+    fn cached_nested_subtree_cannot_bypass_max_depth_at_deeper_level() {
+        let (_dir, scenes) = scenes();
+        let leaf = serde_json::json!({
+            "camera": { "position": [0.0, 0.0, 3.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 45.0, "near": 0.1, "far": 100.0 },
+            "environment": "none",
+            "objects": []
+        });
+        let wrap = |child: serde_json::Value| {
+            serde_json::json!({
+                "camera": { "position": [0.0, 0.0, 3.0], "target": [0.0, 0.0, 0.0], "up": [0.0, 1.0, 0.0], "fov": 45.0, "near": 0.1, "far": 100.0 },
+                "environment": "none",
+                "objects": [{
+                    "kind": "mesh",
+                    "component": "Mesh",
+                    "geometry": "plane",
+                    "args": [1.0, 1.0],
+                    "material": { "map": { "scene": child, "width": 8, "height": 8 } }
+                }]
+            })
+        };
+        let depth_two_subtree = wrap(leaf);
+        let warm = wrap(depth_two_subtree.clone());
+        let warm_hash = stored(&scenes, &warm.to_string());
+        scenes.picture(&warm_hash, 16, 16).expect("picture").rgba.load().expect("depth 2 caches cleanly");
+
+        let mut at_cap = depth_two_subtree;
+        for _ in 0..5 {
+            at_cap = wrap(at_cap);
+        }
+        let cap_hash = stored(&scenes, &at_cap.to_string());
+        scenes.picture(&cap_hash, 16, 16).expect("picture").rgba.load().expect("total depth 6 is allowed");
+
+        let too_deep = wrap(at_cap);
+        let deep_hash = stored(&scenes, &too_deep.to_string());
+        let deep_pixels = scenes.picture(&deep_hash, 16, 16).expect("picture");
+        let err = deep_pixels
+            .rgba
+            .load()
+            .expect_err("reusing cached depth-2 subtree at outer depth 5 (total 7 > 6) must fail");
+        assert!(err.contains("depth"), "error names depth cap: {err}");
+    }
+
+    #[test]
+    fn gpu_paint_without_prepare_list_fails_instead_of_parsing_inside_queue_lock() {
+        use nsh_render::Painter;
+
+        let mut gpu = match Painter::with_gpu() {
+            Ok(painter) => painter,
+            Err(_) if !cfg!(target_os = "macos") => return,
+            Err(error) => panic!("a Mac has a Metal device: {error}"),
+        };
+        gpu.set_texture_source(Arc::new(super::ThreeTextures));
+        let (_dir, scenes) = scenes();
+        let hash = stored(&scenes, PBR_SCENE);
+        let mut list = DisplayList::new(Size::new(32.0, 24.0), 1.0, Rgba::BLACK);
+        list.push(carrier(&hash, 32, 24, true));
+        scenes.resolve(&mut list).expect("resolves");
+        let mut out = vec![0u8; 32 * 24 * 4];
+        let err =
+            gpu.paint(&list, &mut out).expect_err("unprepared GPU paint must fail instead of locking inside queue");
+        assert!(err.to_string().contains("prepare"), "error names prepare_list: {err}");
+    }
+
+    #[test]
+    fn svg_image_href_rejects_traversal_absolute_paths_and_http_urls() {
+        use nsh_media::{Frame, FrameSize, encode_png};
+        use nsh_motion_3d::Assets as _;
+
+        let outer = tempfile::tempdir().expect("outer dir");
+        let root = outer.path().join("app");
+        std::fs::create_dir_all(&root).unwrap();
+        let green = Frame::filled(FrameSize::new(4, 4), [20, 230, 40, 255]);
+        let secret_path = outer.path().join("secret.png");
+        std::fs::write(&secret_path, encode_png(&green).expect("png")).unwrap();
+        std::fs::write(root.join("ok.png"), encode_png(&green).expect("png")).unwrap();
+
+        let assets = Arc::new(AssetResolver::new(&root, &[]).expect("resolver"));
+        let scene_assets = super::SceneAssets::new(assets);
+        let mut loader = super::SharedLoader { assets: &scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+
+        for blocked in [
+            "../secret.png".to_owned(),
+            secret_path.to_string_lossy().into_owned(),
+            "/etc/hosts".to_owned(),
+            "https://example.com/a.png".to_owned(),
+        ] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="#000000"/><image href="{blocked}" x="0" y="0" width="16" height="16"/></svg>"##
+            );
+            let tex = loader.svg_texture(&svg, 16, 16, &[]).expect("renders without leaking outside file");
+            let center = tex.texels[8 * 16 + 8];
+            assert!(center.y < 0.1, "blocked href {blocked:?} must not load outside image: {center:?}");
+        }
+
+        let allowed_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="#000000"/><image href="ok.png" x="0" y="0" width="16" height="16"/></svg>"##;
+        let tex = loader.svg_texture(allowed_svg, 16, 16, &[]).expect("allowed relative path renders");
+        let center = tex.texels[8 * 16 + 8];
+        assert!(center.y > 0.5, "confined in-root ok.png renders green: {center:?}");
+    }
+
+    #[test]
+    fn texture_cache_evicts_oldest_when_byte_budget_exceeded() {
+        let mut cache = super::TextureCache::new(64, 200_000);
+        for i in 0..4u8 {
+            let rgba = vec![i; 64 * 64 * 4];
+            let tex = Arc::new(nsh_motion_3d::Texture::from_srgb_rgba8(64, 64, &rgba).expect("tex"));
+            cache.insert(format!("k{i}"), tex, 0);
+        }
+        assert!(cache.bytes <= 200_000, "bytes stayed within budget: {}", cache.bytes);
+        assert!(cache.get("k0").is_none(), "oldest texture evicted by byte budget");
+        assert!(cache.get("k1").is_none(), "second oldest evicted by byte budget");
+        assert!(cache.get("k2").is_some() && cache.get("k3").is_some(), "newest textures retained");
     }
 }
