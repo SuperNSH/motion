@@ -1505,6 +1505,23 @@ fn the_edit_routes_refuse_other_origins_and_plain_text_bodies() {
             assert_eq!(reply.json()["error"]["code"], "ERR_EXACT_CONTENT_TYPE");
         }
     }
+    for route in ["/api/edits/undo", "/api/edits/redo", "/api/edits/save", "/api/edits/export-tsx", "/api/check"] {
+        for extra in [&[][..], &[("Content-Type", "text/plain")][..]] {
+            let bodyless = post_with(port, &host, route, "", extra);
+            assert_eq!(bodyless.status, 415, "bodyless {route} {extra:?}: {}", String::from_utf8_lossy(&bodyless.body));
+            assert_eq!(bodyless.json()["error"]["code"], "ERR_EXACT_CONTENT_TYPE");
+        }
+    }
+    let oversized = raw(
+        port,
+        &format!(
+            "POST /api/edits HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            256 * 1024 + 1
+        ),
+    );
+    assert_eq!(oversized.status, 400);
+    let message = oversized.json()["error"]["message"].clone();
+    assert!(message.as_str().expect("a message").contains("larger than"), "{message}");
     assert_eq!(get(port, "/api/edits").json()["version"], 0, "nothing was applied");
     assert_eq!(get(port, "/api/check/status").json()["state"], "idle");
     let fits = format!(

@@ -253,6 +253,50 @@ fn the_cli_studio_flag_applies_the_sidecar_to_still_frames_and_render() {
     );
 }
 
+fn have_gpu() -> bool {
+    let ready = nsh_render::SharedGpuContext::get().and_then(|shared| shared.ganesh_available());
+    if cfg!(target_os = "macos") {
+        ready.expect("a Mac has a Metal device");
+        return true;
+    }
+    ready.is_ok()
+}
+
+#[test]
+fn a_gpu_render_with_a_studio_sidecar_hashes_the_same_frames_for_any_painter_count() {
+    if !have_ffmpeg() || !have_gpu() {
+        return;
+    }
+    let dir = scratch("gpu-workers");
+    let entry = dir.path().join("video.tsx");
+    std::fs::copy(fixture("render/animated.tsx"), &entry).expect("copies the fixture");
+    let document = EditDocument::from_value(&studio_document(), 30.0).expect("the document");
+    let mut compositions = std::collections::BTreeMap::new();
+    compositions.insert("animated".to_owned(), document);
+    let sidecar = dir.path().join("video.studio.json");
+    std::fs::write(&sidecar, EditDocument::sidecar_value(&compositions).to_string()).expect("writes the sidecar");
+    let render_at = |workers: usize| -> String {
+        let hashes = dir.path().join(format!("hashes-{workers}.txt"));
+        let output = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
+            .arg("render")
+            .arg(&entry)
+            .arg("-o")
+            .arg(dir.path().join(format!("out-{workers}.mp4")))
+            .args(["--renderer", "gpu", "--hardware", "software", "--concurrency", &workers.to_string(), "--studio"])
+            .arg(&sidecar)
+            .arg("--frame-hashes")
+            .arg(&hashes)
+            .output()
+            .expect("the CLI runs");
+        assert!(output.status.success(), "{} workers: {}", workers, String::from_utf8_lossy(&output.stderr));
+        std::fs::read_to_string(&hashes).expect("the frame hashes")
+    };
+    let one = render_at(1);
+    let four = render_at(4);
+    assert_eq!(one.lines().count(), 12);
+    assert_eq!(one, four, "the GPU render is bit-identical across painter counts");
+}
+
 fn framemd5(path: &Path) -> String {
     let output = Command::new(nsh_media::ffmpeg_binary())
         .args(["-v", "error", "-i"])

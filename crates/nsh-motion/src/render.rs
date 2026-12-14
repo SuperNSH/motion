@@ -3386,6 +3386,7 @@ fn bundle_can_direct_seek(bundle: &Bundle) -> bool {
             || line.contains("setTimeout")
             || line.contains("setInterval")
             || line.contains("requestAnimationFrame")
+            || line.contains("registerFont")
             || line.contains("Date.now")
             || line.contains("new Date")
             || line.contains("performance.now")

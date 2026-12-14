@@ -165,11 +165,11 @@
   border: 0; border-radius: 4px; background: var(--mark); color: #1a1200; cursor: pointer; font-size: 9px; font-weight: 700;
   letter-spacing: 0.04em; text-transform: uppercase; line-height: 1; z-index: 1;
 }
-.transition-badge.in { left: 0; border-radius: 5px 4px 4px 5px; }
-.transition-badge.out { right: 0; border-radius: 4px 5px 5px 4px; }
+.transition-badge.in { left: 8px; border-radius: 5px 4px 4px 5px; }
+.transition-badge.out { right: 8px; border-radius: 4px 5px 5px 4px; }
 .transition-badge:hover { background: #ffd08a; }
-.clip.has-in { padding-left: 22px; }
-.clip.has-out { padding-right: 22px; }
+.clip.has-in { padding-left: 30px; }
+.clip.has-out { padding-right: 30px; }
 .clip.compact .clip-name { display: none; }
 .keyframes { position: absolute; left: 0; right: 0; top: 32px; height: 22px; border-top: 1px dashed var(--line-2); }
 .keyframe-diamond {

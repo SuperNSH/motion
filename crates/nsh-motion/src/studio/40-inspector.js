@@ -11,8 +11,8 @@ const NUMBER_FIELDS = {
 };
 const KIND_FIELDS = {
   text: ["text", "fontFamily", "fontSize", "fontWeight", "letterSpacing", "lineHeight", "align", "color"],
-  shape: ["shape", "fill", "stroke", "strokeWidth", "radius"],
-  badge: ["text", "fontFamily", "fontSize", "fontWeight", "letterSpacing", "lineHeight", "align", "color", "fill", "stroke", "strokeWidth", "radius", "padding"]
+  shape: ["shape", "paint"],
+  badge: ["text", "paint", "badge"]
 };
 const CHECK_DEFAULT_SHADOW = { color: "#00000099", x: 0, y: 8, blur: 24 };
 
@@ -511,15 +511,17 @@ function setupStudioLayers() {
       const rect = row.getBoundingClientRect();
       if (row === rowDrag.row) return true;
       if (event.clientY < rect.top + rect.height / 2) {
-        target = index > rows.indexOf(rowDrag.row) ? index - 1 : index;
+        target = index;
         return false;
       }
       return true;
     });
     rowDrag.target = target;
+    const from = rows.indexOf(rowDrag.row);
+    const insertDisplay = target > from ? target - 1 : target;
     rows.forEach((row, index) => {
-      row.classList.toggle("drop-before", index === target && row !== rowDrag.row);
-      row.classList.toggle("drop-after", index === target - 1 && row !== rowDrag.row && target === rows.length - 1 && rows.indexOf(rowDrag.row) !== rows.length - 1);
+      row.classList.toggle("drop-before", insertDisplay !== from && index === target && row !== rowDrag.row);
+      row.classList.toggle("drop-after", insertDisplay !== from && target === rows.length && index === rows.length - 1 && row !== rowDrag.row);
     });
   });
   const end = () => {
@@ -601,21 +603,34 @@ function setupTransitionPopover() {
 
 const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1 };
 
-function runCheck() {
+function runCheck(waited) {
+  setTab("qa");
   const c = current();
-  if (!c) return;
+  if (!c) {
+    if (waited) {
+      const message = app.stateError ? app.stateError.message : "No composition is loaded yet";
+      setStatus(message, "bad");
+      $("qa-state").textContent = message;
+      $("qa-state").className = "status bad";
+      return;
+    }
+    $("qa-state").textContent = "Waiting for the composition";
+    $("qa-state").className = "status";
+    refreshState().then(() => runCheck(true));
+    return;
+  }
   clearTimeout(check.timer);
   const total = duration();
   const body = { composition: c.id, every: total <= 300 ? "1" : "1s", safeArea: $("qa-safe").checked, captionZone: 20 };
-  setTab("qa");
   $("qa-state").textContent = "Starting";
   $("qa-state").className = "status";
   fetch("/api/check", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body), cache: "no-store" }).then((response) => {
     return response.json().then((reply) => ({ ok: response.ok, status: response.status, body: reply }));
   }).then((reply) => {
     if (!reply.ok && reply.status !== 409) {
-      setStatus(reply.body.error ? reply.body.error.message : "The check did not start", "bad");
-      $("qa-state").textContent = reply.body.error ? reply.body.error.message : "The check did not start";
+      const message = reply.body.error ? reply.body.error.message : "The check did not start";
+      setStatus(message, "bad");
+      $("qa-state").textContent = message;
       $("qa-state").className = "status bad";
       return;
     }
@@ -623,7 +638,10 @@ function runCheck() {
     showCheck(reply.body);
     scheduleCheckPoll();
   }, (error) => {
-    setStatus(String(error), "bad");
+    const message = String(error);
+    setStatus(message, "bad");
+    $("qa-state").textContent = message;
+    $("qa-state").className = "status bad";
   });
 }
 

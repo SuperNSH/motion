@@ -33,7 +33,7 @@ function setupTools() {
   $("save-edits").addEventListener("click", saveEdits);
   $("copy-tsx").addEventListener("click", copyTsx);
   $("export-mp4").addEventListener("click", exportVideo);
-  $("qa-run").addEventListener("click", runCheck);
+  $("qa-run").addEventListener("click", () => runCheck());
   $("render-open").addEventListener("click", () => openRender());
 }
 

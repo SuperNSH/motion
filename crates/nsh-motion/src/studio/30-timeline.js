@@ -382,6 +382,7 @@ function syncClips() {
     row.classList.toggle("selected", selected);
     if (row.classList.contains("is-hidden") !== (layer.visible === false)) structureChanged = true;
     const clip = row.querySelector(".clip");
+    if (clip.classList.contains("has-in") !== !!layer.transitionIn || clip.classList.contains("has-out") !== !!layer.transitionOut) structureChanged = true;
     clip.classList.toggle("selected", selected);
     clip.classList.toggle("inactive", !layerActive(layer, app.frame));
     clip.style.left = layer.from * ppf + "px";

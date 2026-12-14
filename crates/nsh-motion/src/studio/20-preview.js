@@ -408,8 +408,17 @@ function resizeGesture(event) {
     const factor = Math.max(width / b.width, height / b.height);
     width = Math.max(1, b.width * factor);
     height = Math.max(1, b.height * factor);
-    centerX = 0;
-    centerY = 0;
+    centerX = event.altKey ? 0 : (hx * (width - b.width)) / 2;
+    centerY = event.altKey ? 0 : (hy * (height - b.height)) / 2;
+  } else if (event.altKey) {
+    if (hx !== 0) {
+      width = Math.max(1, Math.abs(lx) * 2);
+      centerX = 0;
+    }
+    if (hy !== 0) {
+      height = Math.max(1, Math.abs(ly) * 2);
+      centerY = 0;
+    }
   }
   const rr = (b.rotation * Math.PI) / 180;
   const rcos = Math.cos(rr);
@@ -418,6 +427,9 @@ function resizeGesture(event) {
   let y = cy + (centerX * rsin + centerY * rcos) * scale - height / 2;
   let guideX = null;
   let guideY = null;
+  const aspect = event.shiftKey && hx !== 0 && hy !== 0;
+  const anchorX = hx > 0 ? x : x + width;
+  const anchorY = hy > 0 ? y : y + height;
   if (!event.altKey && app.snap && Math.abs(b.rotation) < 0.5) {
     const threshold = SNAP_PX / f;
     const targets = snapTargets([g.id]);
@@ -440,6 +452,17 @@ function resizeGesture(event) {
         y = sy.value;
       }
       guideY = sy.value;
+    }
+    if (aspect && (sx || sy)) {
+      const ratio = b.width / b.height;
+      if (sx && !sy) height = Math.max(1, width / ratio);
+      else if (sy && !sx) width = Math.max(1, height * ratio);
+      else {
+        width = Math.max(width, height * ratio);
+        height = Math.max(1, width / ratio);
+      }
+      x = hx > 0 ? x : anchorX - width;
+      y = hy > 0 ? y : anchorY - height;
     }
   }
   showSnapGuides(guideX, guideY);

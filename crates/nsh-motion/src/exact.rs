@@ -958,7 +958,9 @@ fn parse_head(bytes: &[u8]) -> Result<Head, ()> {
             "content-type" => head.content_type = Some(value.to_owned()),
             "content-length" => {
                 let length = value.parse::<u64>().map_err(|_| ())?;
-                head.content_length = Some(length);
+                if head.content_length.replace(length).is_some() {
+                    return Err(());
+                }
                 head.has_body |= length != 0;
             }
             "transfer-encoding" | "expect" => {
@@ -1978,11 +1980,17 @@ fn start_check(shared: &Shared, text: &str) -> Result<Body, Failure> {
     let options = crate::review::CheckOptions { every, safe_area, caption_zone, ..Default::default() };
     *task = CheckTask { state: "running", composition: Some(composition), ..Default::default() };
     let status = shared.check.clone();
-    let handle = thread::Builder::new()
+    let handle = match thread::Builder::new()
         .name("nsh-motion-exact-check".into())
         .stack_size(crate::render::ENGINE_STACK_BYTES)
         .spawn(move || run_check(source, options, status))
-        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("starting the check: {error}")))?;
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            *task = CheckTask::default();
+            return Err(Failure::new(500, ERR_UNAVAILABLE, format!("starting the check: {error}")));
+        }
+    };
     let reply = task.json();
     drop(task);
     if let Some(old) = lock(&shared.check_thread).replace(handle) {
@@ -3664,6 +3672,7 @@ mod tests {
         assert!(head("GET relative HTTP/1.1\r\n\r\n").is_err());
         assert!(head("GET / HTTP/1.1\r\nno colon here\r\n\r\n").is_err());
         assert!(head("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n").is_err());
+        assert!(head("POST /api/edits HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n").is_err());
     }
 
     #[test]
