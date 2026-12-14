@@ -128,6 +128,7 @@ pub struct Bundle {
     pub(crate) seed: u64,
     pub(crate) code: String,
     pub(crate) extensions: Extensions,
+    pub(crate) studio: bool,
 }
 
 impl std::fmt::Debug for Bundle {
@@ -248,7 +249,16 @@ fn link(root: PathBuf, scratch: tempfile::TempDir, entry: PathBuf, options: &Com
         engine = engine.with_source_map(Arc::<str>::from(map));
     }
     let asset_root = bundled.asset_root.clone();
-    Ok(Bundle { engine, scratch, entry, asset_root, seed: options.seed, code, extensions: options.extensions.clone() })
+    Ok(Bundle {
+        engine,
+        scratch,
+        entry,
+        asset_root,
+        seed: options.seed,
+        code,
+        extensions: options.extensions.clone(),
+        studio: options.studio,
+    })
 }
 
 fn checked_fps(fps: f64) -> Result<f64, Error> {
@@ -334,6 +344,26 @@ type Modules = &'static [(&'static str, &'static str)];
 
 const MODULE_DIRS: [(&str, &[Modules]); 2] =
     [("nsh-motion", &[TSX_FILES, PLAYER_FILES, WEBGPU_SHIM, PACKAGE_META]), ("nsh-webgpu", &[WEBGPU_TSX])];
+
+pub(crate) fn is_internal_module_path(region: &str) -> bool {
+    let norm = region.replace('\\', "/");
+    let stripped = norm.strip_prefix("./").unwrap_or(&norm);
+    if stripped == "wrapper.tsx" || stripped == ".slim/nsh-motion/index.tsx" {
+        return true;
+    }
+    let cache = module_cache_name();
+    if norm.contains(&format!("/{cache}/")) || stripped.starts_with(&format!("{cache}/")) {
+        return true;
+    }
+    for (dir, groups) in MODULE_DIRS {
+        if let Some(rest) = stripped.strip_prefix(dir).and_then(|s| s.strip_prefix('/'))
+            && groups.iter().copied().flatten().any(|(name, _)| *name == rest)
+        {
+            return true;
+        }
+    }
+    false
+}
 
 fn module_cache_name() -> &'static str {
     static NAME: OnceLock<String> = OnceLock::new();

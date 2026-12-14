@@ -21,13 +21,13 @@ use nsh_core::{
 };
 use nsh_scene::display::{CanvasItem, CanvasValue, GradientStop, Rgba};
 use skia_safe::{
-    BlendMode, BlurStyle, Canvas, ClipOp, Color as SkColor, Color4f, FilterMode, ImageFilter, MaskFilter, Matrix,
-    MipmapMode, Paint, PaintCap, PaintJoin, PaintStyle as SkPaintStyle, Path, PathBuilder, PathEffect, PathFillType,
-    Point as SkPoint, Rect as SkRect, SamplingOptions, TileMode,
+    BlendMode, BlurStyle, Canvas, ClipOp, Color as SkColor, Color4f, FilterMode, FontMgr, ImageFilter, MaskFilter,
+    Matrix, MipmapMode, Paint, PaintCap, PaintJoin, PaintStyle as SkPaintStyle, Path, PathBuilder, PathEffect,
+    PathFillType, Point as SkPoint, Rect as SkRect, SamplingOptions, TileMode,
     canvas::{SaveLayerRec, SrcRectConstraint},
     color_filters,
     gradient::{Colors as GradientColors, Gradient, Interpolation, shaders},
-    image_filters,
+    image_filters, svg,
 };
 
 use crate::{
@@ -42,25 +42,120 @@ const NO_WRAP: f32 = 1.0e7;
 /// Opaque black: the default fill and stroke, and the color of gradient text's alpha mask.
 const BLACK: u32 = 0x0000_00ff;
 
-/// An SVG image: its drawing, with `currentColor` black, and its size in points.
+pub(crate) enum SvgContent {
+    Drawing(Drawing),
+    SkiaDom(Arc<[u8]>),
+}
+
 pub(crate) struct SvgImage {
-    pub(crate) drawing: Drawing,
+    pub(crate) content: SvgContent,
     pub(crate) width: f32,
     pub(crate) height: f32,
     pub(crate) encoded: usize,
 }
 
-/// Parses SVG bytes into a drawing an image is painted with.
 pub(crate) fn svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
         return Err("gzip-compressed SVG (.svgz) is not supported".to_string());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| "an SVG is not UTF-8 text".to_string())?;
-    let drawing = nsh_core::svg::drawing(text).map_err(|error| error.to_string())?;
-    let natural = drawing.fit().ok_or_else(|| "an SVG without a size".to_string())?.size;
-    // An image has no text color to inherit, so `currentColor` is black.
-    let drawing = drawing.painted(&PaintStyle::default(), Color::BLACK, Color::TRANSPARENT, &[], natural);
-    Ok(SvgImage { drawing, width: natural.width.0, height: natural.height.0, encoded: bytes.len() })
+    if !needs_skia_svg(text)
+        && let Ok(drawing) = nsh_core::svg::drawing(text)
+        && let Some(fit) = drawing.fit()
+    {
+        let natural = fit.size;
+        let drawing = drawing.painted(&PaintStyle::default(), Color::BLACK, Color::TRANSPARENT, &[], natural);
+        return Ok(SvgImage {
+            content: SvgContent::Drawing(drawing),
+            width: natural.width.0,
+            height: natural.height.0,
+            encoded: bytes.len(),
+        });
+    }
+    skia_svg_image(bytes)
+}
+
+fn needs_skia_svg(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if bytes.get(i..i + 4) == Some(b"<!--") {
+                i += 4;
+                while i + 2 < bytes.len() && &bytes[i..i + 3] != b"-->" {
+                    i += 1;
+                }
+                i += 3;
+                continue;
+            }
+            i += 1;
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b':' || bytes[i] == b'_')
+            {
+                i += 1;
+            }
+            let tag = &text[start..i];
+            let local = tag.rsplit_once(':').map_or(tag, |(_, name)| name);
+            if matches!(bytes.get(i), Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/'))
+                && (local.eq_ignore_ascii_case("filter")
+                    || local.eq_ignore_ascii_case("mask")
+                    || local.eq_ignore_ascii_case("pattern")
+                    || local.eq_ignore_ascii_case("text")
+                    || local.eq_ignore_ascii_case("image"))
+            {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn skia_svg_image(bytes: &[u8]) -> Result<SvgImage, String> {
+    let dom = svg::Dom::from_bytes(bytes, FontMgr::empty()).map_err(|_| "invalid SVG document".to_string())?;
+    let root = dom.root();
+    let intrinsic = root.intrinsic_size();
+    let (width, height) = if intrinsic.width.is_finite()
+        && intrinsic.height.is_finite()
+        && intrinsic.width > 0.0
+        && intrinsic.height > 0.0
+    {
+        (intrinsic.width, intrinsic.height)
+    } else if let Some(vb) = root.view_box()
+        && vb.width().is_finite()
+        && vb.height().is_finite()
+        && vb.width() > 0.0
+        && vb.height() > 0.0
+    {
+        (vb.width(), vb.height())
+    } else {
+        return Err("an SVG without a size".to_string());
+    };
+    Ok(SvgImage { content: SvgContent::SkiaDom(Arc::from(bytes)), width, height, encoded: bytes.len() })
+}
+
+pub(crate) fn draw_svg_content(
+    painter: &mut Painter,
+    canvas: &Canvas,
+    svg: &SvgImage,
+    root: Matrix,
+    base: Matrix,
+    pixel_ratio: f32,
+) {
+    match &svg.content {
+        SvgContent::Drawing(drawing) => replay(painter, canvas, drawing, &[], root, base, pixel_ratio, false),
+        SvgContent::SkiaDom(bytes) => {
+            if let Some(dom) = painter.svg_dom(bytes, svg.width, svg.height) {
+                canvas.save();
+                canvas.reset_matrix();
+                canvas.concat(&Matrix::concat(&root, &base));
+                dom.render(canvas);
+                canvas.restore();
+            }
+        }
+    }
 }
 
 /// Paints a canvas item: its drawing, clipped to its box, at its pixel ratio.
@@ -690,13 +785,13 @@ impl<'a> Replay<'a> {
                 // The layer is opened before the clip, so the blur is not cut at the clip's edge.
                 self.canvas.save_layer(&SaveLayerRec::default().paint(&layer));
                 self.svg_clip(clip, &shifted);
-                replay(self.painter, self.canvas, &svg.drawing, &[], self.root, shifted, self.pixel_ratio, false);
+                draw_svg_content(self.painter, self.canvas, svg, self.root, shifted, self.pixel_ratio);
                 self.canvas.restore();
                 self.canvas.restore();
             }
             self.canvas.save();
             self.svg_clip(clip, &base);
-            replay(self.painter, self.canvas, &svg.drawing, &[], self.root, base, self.pixel_ratio, false);
+            draw_svg_content(self.painter, self.canvas, svg, self.root, base, self.pixel_ratio);
             self.canvas.restore();
             if layered {
                 self.canvas.restore();

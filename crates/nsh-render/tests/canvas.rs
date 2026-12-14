@@ -1258,3 +1258,158 @@ fn an_svg_shadow_is_not_cut_at_the_clip_edge() {
     let out = render(&mut painter, &list);
     assert!(pixel(&out, 33, 10)[1] > 20, "the blur beyond the clip's edge is green: {:?}", pixel(&out, 33, 10));
 }
+
+fn svg_image_list(key: &str, svg: &str, width: f32, height: f32) -> DisplayList {
+    let mut list = DisplayList::new(nsh_scene::display::Size::new(width, height), 1.0, Rgba::BLACK);
+    list.push(DisplayItem::Image(Box::new(ImageItem {
+        rect: Rect::new(0.0, 0.0, width, height),
+        radii: Radii::default(),
+        key: Arc::from(key),
+        data: Some(Arc::from(svg.as_bytes())),
+        fit: ImageFit::Contain,
+        natural_size: None,
+        position_x: AxisPosition::CENTER,
+        position_y: AxisPosition::CENTER,
+        opacity: 1.0,
+        tint: None,
+        blur: 0.0,
+        pixels: None,
+    })));
+    list
+}
+
+fn paint_cpu_and_gpu(list: &DisplayList, side: u32) -> (Vec<u8>, Option<Vec<u8>>) {
+    let store = nsh_render::ImageStore::default();
+    let mut cpu = Painter::new();
+    cpu.set_image_store(store.clone());
+    let cpu_out = render_sized(&mut cpu, list, side);
+    let gpu_out = match Painter::with_gpu() {
+        Ok(mut gpu) => {
+            gpu.set_image_store(store);
+            Some(render_sized(&mut gpu, list, side))
+        }
+        Err(_) => None,
+    };
+    (cpu_out, gpu_out)
+}
+
+#[test]
+fn svg_filter_blur_renders_on_cpu_and_gpu() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80">
+        <defs><filter id="b"><feGaussianBlur stdDeviation="6"/></filter></defs>
+        <rect x="24" y="24" width="32" height="32" fill="#ff0000" filter="url(#b)"/>
+    </svg>"##;
+    let list = svg_image_list("memory://svg-filter-blur", svg, 80.0, 80.0);
+    let (cpu, gpu) = paint_cpu_and_gpu(&list, 80);
+    for (label, frame) in std::iter::once(("cpu", &cpu)).chain(gpu.as_ref().map(|g| ("gpu", g))) {
+        let center = pixel_in(frame, 80, 40, 40);
+        let halo = pixel_in(frame, 80, 20, 40);
+        assert!(center[0] > 180, "{label}: blurred center is red: {center:?}");
+        assert!(halo[0] > 20 && halo[0] < 230, "{label}: blur spreads outside rect: {halo:?}");
+    }
+}
+
+#[test]
+fn svg_text_renders_deterministically_with_bundled_fonts_on_cpu_and_gpu() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60">
+        <text x="10" y="44" font-family="Inter" font-size="36" fill="#ffffff">HI</text>
+    </svg>"##;
+    let list = svg_image_list("memory://svg-text", svg, 120.0, 60.0);
+    let store = nsh_render::ImageStore::default();
+    let render_once = |on_gpu: bool| -> Option<Vec<u8>> {
+        let mut painter = if on_gpu { Painter::with_gpu().ok()? } else { Painter::new() };
+        painter.set_image_store(store.clone());
+        let mut out = vec![0u8; 120 * 60 * 4];
+        painter.paint(&list, &mut out).expect("paint");
+        Some(out)
+    };
+    let cpu = render_once(false).expect("cpu");
+    let lit_cpu = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 100 && p[1] > 100 && p[2] > 100).count();
+    assert!(lit_cpu > 80, "cpu drew visible SVG text glyphs: {lit_cpu} lit pixels");
+
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let list = list.clone();
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let mut painter = Painter::new();
+                painter.set_image_store(store);
+                let mut out = vec![0u8; 120 * 60 * 4];
+                painter.paint(&list, &mut out).expect("paint");
+                out
+            })
+        })
+        .collect();
+    for handle in handles {
+        assert_eq!(handle.join().unwrap(), cpu, "parallel SVG text renders bit-identically");
+    }
+
+    if let Some(gpu) = render_once(true) {
+        let lit_gpu = gpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 100 && p[1] > 100 && p[2] > 100).count();
+        assert!(lit_gpu > 80, "gpu drew visible SVG text glyphs: {lit_gpu} lit pixels");
+        assert_eq!(render_once(true).unwrap(), gpu, "repeated GPU SVG text renders bit-identically");
+    }
+}
+
+#[test]
+fn svg_mask_and_pattern_and_style_render_on_cpu_and_gpu() {
+    let masked = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80">
+        <defs>
+            <mask id="m">
+                <rect x="0" y="0" width="40" height="80" fill="#ffffff"/>
+                <rect x="40" y="0" width="40" height="80" fill="#000000"/>
+            </mask>
+        </defs>
+        <rect x="0" y="0" width="80" height="80" fill="#ff0000" mask="url(#m)"/>
+    </svg>"##;
+    let list = svg_image_list("memory://svg-mask", masked, 80.0, 80.0);
+    let (cpu, gpu) = paint_cpu_and_gpu(&list, 80);
+    for (label, frame) in std::iter::once(("cpu", &cpu)).chain(gpu.as_ref().map(|g| ("gpu", g))) {
+        assert!(pixel_in(frame, 80, 20, 40)[0] > 200, "{label}: unmasked left half is red");
+        assert!(pixel_in(frame, 80, 60, 40)[0] < 15, "{label}: masked right half is black");
+    }
+
+    let patterned = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80">
+        <defs>
+            <pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse">
+                <rect x="0" y="0" width="10" height="10" fill="#00ff00"/>
+            </pattern>
+        </defs>
+        <rect x="0" y="0" width="80" height="80" fill="url(#p)"/>
+    </svg>"##;
+    let list = svg_image_list("memory://svg-pattern", patterned, 80.0, 80.0);
+    let (cpu, gpu) = paint_cpu_and_gpu(&list, 80);
+    for (label, frame) in std::iter::once(("cpu", &cpu)).chain(gpu.as_ref().map(|g| ("gpu", g))) {
+        assert!(pixel_in(frame, 80, 5, 5)[1] > 200, "{label}: pattern cell is green");
+        assert!(pixel_in(frame, 80, 15, 15)[1] < 15, "{label}: empty pattern cell is black");
+    }
+
+    let styled = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80">
+        <style>.accent { fill: #0000ff; }</style>
+        <rect class="accent" x="10" y="10" width="60" height="60"/>
+    </svg>"##;
+    let list = svg_image_list("memory://svg-style", styled, 80.0, 80.0);
+    let (cpu, gpu) = paint_cpu_and_gpu(&list, 80);
+    for (label, frame) in std::iter::once(("cpu", &cpu)).chain(gpu.as_ref().map(|g| ("gpu", g))) {
+        assert!(pixel_in(frame, 80, 40, 40)[2] > 200, "{label}: CSS styled rect is blue");
+    }
+}
+
+#[test]
+fn svg_text_with_system_fonts_still_uses_bundled_fonts() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="60" viewBox="0 0 160 60">
+        <text x="8" y="44" font-family="Newsreader" font-size="36" fill="#ffffff">Hi</text>
+    </svg>"##;
+    let list = svg_image_list("memory://svg-bundled-sys", svg, 160.0, 60.0);
+    let mut bundled = Painter::new();
+    bundled.set_font_registry(Arc::new(nsh_render::FontRegistry::new(false)));
+    let mut bundled_out = vec![0u8; 160 * 60 * 4];
+    bundled.paint(&list, &mut bundled_out).expect("bundled paint");
+
+    let mut system = Painter::new();
+    system.set_font_registry(Arc::new(nsh_render::FontRegistry::new(true)));
+    let mut system_out = vec![0u8; 160 * 60 * 4];
+    system.paint(&list, &mut system_out).expect("system paint");
+
+    assert_eq!(system_out, bundled_out, "--system-fonts must still render bundled SVG fonts identically");
+}

@@ -215,6 +215,7 @@ pub(crate) struct FontSet {
     // why: Skia's FontMgr is neither Send nor Sync, so each FontSet makes its own system manager.
     system_fallback: OnceCell<FontMgr>,
     fallback: OnceCell<FontCollection>,
+    svg_mgr: OnceCell<FontMgr>,
     covered: RefCell<HashMap<char, bool>>,
 }
 
@@ -240,12 +241,53 @@ impl FontSet {
             resolved: RefCell::new(HashMap::new()),
             system_fallback: OnceCell::new(),
             fallback: OnceCell::new(),
+            svg_mgr: OnceCell::new(),
             covered: RefCell::new(HashMap::new()),
         }
     }
 
     pub(crate) fn collection(&self) -> &FontCollection {
         &self.collection
+    }
+
+    pub(crate) fn svg_font_mgr_for(&self, svg_bytes: &[u8]) -> FontMgr {
+        let Some(installed) = &self.installed else {
+            return self.svg_mgr.get_or_init(|| FontMgr::from(self.svg_provider())).clone();
+        };
+        let mut prov = self.svg_provider();
+        if let Ok(text) = std::str::from_utf8(svg_bytes) {
+            for family in svg_font_families(text) {
+                if self.faces.iter().any(|(name, _)| name.eq_ignore_ascii_case(&family))
+                    || self.bundled.iter().any(|(name, _)| name.eq_ignore_ascii_case(&family))
+                {
+                    continue;
+                }
+                let mut set = installed.match_family(&family);
+                for index in 0..set.count() {
+                    if let Some(face) = set.new_typeface(index) {
+                        prov.register_typeface(face, Some(family.as_str()));
+                    }
+                }
+            }
+        }
+        FontMgr::from(prov)
+    }
+
+    fn svg_provider(&self) -> TypefaceFontProvider {
+        let mut prov = provider(&self.faces, &self.bundled);
+        for (alias, target) in [
+            ("", DEFAULT_FONT_FAMILY),
+            ("sans-serif", DEFAULT_FONT_FAMILY),
+            ("monospace", MONOSPACE_FONT_FAMILY),
+            ("serif", SERIF_FONT_FAMILY),
+        ] {
+            for (family, typeface) in &self.bundled {
+                if family.eq_ignore_ascii_case(target) {
+                    prov.register_typeface(typeface.clone(), Some(alias));
+                }
+            }
+        }
+        prov
     }
 
     pub(crate) fn fallback_collection(&self) -> &FontCollection {
@@ -301,6 +343,7 @@ impl FontSet {
         self.version = version;
         self.resolved.get_mut().clear();
         self.fallback.take();
+        self.svg_mgr.take();
         self.covered.get_mut().clear();
         self.collection = collection(&provider(&self.faces, &self.bundled), self.installed.as_ref());
         true
@@ -388,6 +431,41 @@ fn is_invisible(c: char) -> bool {
         '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
         | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}'
         | '\u{E0000}'..='\u{E0FFF}')
+}
+
+fn svg_font_families(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("font-family") {
+        rest = &rest[pos + "font-family".len()..];
+        let trimmed = rest.trim_start();
+        let value = if let Some(after_eq) = trimmed.strip_prefix('=') {
+            let after_eq = after_eq.trim_start();
+            let Some(quote) = after_eq.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+                continue;
+            };
+            let after_quote = &after_eq[1..];
+            let Some(end) = after_quote.find(quote) else {
+                continue;
+            };
+            rest = &after_quote[end + 1..];
+            &after_quote[..end]
+        } else if let Some(after_colon) = trimmed.strip_prefix(':') {
+            let end = after_colon.find([';', '"', '\'', '}', '<']).unwrap_or(after_colon.len());
+            rest = &after_colon[end..];
+            &after_colon[..end]
+        } else {
+            continue;
+        };
+        for_each_font_family(value, |family| {
+            if let FamilyName::Named(name) = family
+                && !out.iter().any(|known: &String| known.eq_ignore_ascii_case(name))
+            {
+                out.push(name.to_owned());
+            }
+        });
+    }
+    out
 }
 
 fn push_unique(families: &mut Vec<Arc<str>>, family: &Arc<str>) {

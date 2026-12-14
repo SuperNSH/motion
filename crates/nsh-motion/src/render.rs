@@ -1044,9 +1044,15 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     };
 
     let bundle_started = Instant::now();
+    let use_studio_tracks = config.frames.is_some() && !matches!(&config.mode, Mode::Video { cache: Some(_), .. });
     let bundle = Arc::new(compile_with(
         &config.entry,
-        &CompileOptions { extensions: config.extensions.clone(), fps: config.fps, ..CompileOptions::default() },
+        &CompileOptions {
+            extensions: config.extensions.clone(),
+            fps: config.fps,
+            studio: use_studio_tracks,
+            ..CompileOptions::default()
+        },
     )?);
     profiler.add_bundle(bundle_started.elapsed());
     let muted = matches!(&config.mode, Mode::Video { encoding, .. } if encoding.muted);
@@ -1123,6 +1129,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
         answers,
         Some(shared_fonts.get().clone()),
         false,
+        config.frames,
         move || cancel.is_cancelled(),
     )?;
     profiler.add_step(step_start_started.elapsed());
@@ -1428,7 +1435,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
 
         let mut last_painted: Option<([u8; 32], u32)> = None;
         let stepped = (|| -> Result<(), Error> {
-            for frame in 0..=last_step_frame {
+            for frame in stepper.start_frame()..=last_step_frame {
                 if config.cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
@@ -2481,6 +2488,7 @@ pub(crate) struct Stepper {
     meta: CompositionMeta,
     offsets: Vec<f64>,
     samples: u32,
+    start_frame: u32,
 }
 
 impl Stepper {
@@ -2489,7 +2497,7 @@ impl Stepper {
         setup: StepSetup<'_>,
         cancel: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, Error> {
-        Self::start_sharing(bundle, setup, KitAnswers::default(), None, false, cancel)
+        Self::start_sharing(bundle, setup, KitAnswers::default(), None, false, None, cancel)
     }
 
     fn start_sharing(
@@ -2498,6 +2506,7 @@ impl Stepper {
         answers: KitAnswers,
         shared_fonts: Option<Arc<FontRegistry>>,
         audio_pass: bool,
+        frames: Option<FrameSpan>,
         cancel: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self, Error> {
         let assets = AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?;
@@ -2520,6 +2529,11 @@ impl Stepper {
             driver.set_props(props.clone())?;
         }
         let meta = driver.select(setup.composition)?;
+        let start_frame = if !audio_pass && bundle.studio && bundle_can_direct_seek(bundle) {
+            resolve_range(frames, &meta)?.start
+        } else {
+            0
+        };
         let blur = (!audio_pass).then(|| setup.motion_blur.or(meta.motion_blur)).flatten();
         let samples = blur.map_or(1, |blur| blur.samples);
         let shutter = blur.map_or(0.0, |blur| blur.shutter_angle / 360.0);
@@ -2535,7 +2549,7 @@ impl Stepper {
         preloader.set_image_store(setup.images.clone());
         let videos = VideoFrames::new(assets.clone(), setup.decoders);
         let three = driver.three_scenes();
-        Ok(Self {
+        let mut stepper = Self {
             driver,
             scene,
             fonts,
@@ -2552,7 +2566,30 @@ impl Stepper {
             meta,
             offsets,
             samples,
-        })
+            start_frame,
+        };
+        if start_frame > 0 {
+            // why: nsh-core's Animator anchors timing animations on their first tick, so Composition's clock must anchor at t = 0 before jumping.
+            for batch in stepper.driver.take_pending() {
+                stepper.scene.apply(&batch);
+            }
+            let finished = stepper.scene.tick(0.0);
+            stepper.driver.report_finished(finished)?;
+            let mut cursor = 0u32;
+            while let Some(boundary) =
+                next_overlapping_sequence_start(&stepper.driver.studio().tracks, cursor, start_frame)
+            {
+                stepper.driver.seek_to(boundary);
+                stepper.step(boundary, false)?;
+                cursor = boundary;
+            }
+            stepper.driver.seek_to(start_frame);
+        }
+        Ok(stepper)
+    }
+
+    pub(crate) fn start_frame(&self) -> u32 {
+        self.start_frame
     }
 
     pub(crate) fn meta(&self) -> &CompositionMeta {
@@ -2585,7 +2622,8 @@ impl Stepper {
 
     pub(crate) fn step(&mut self, frame: u32, paint: bool) -> Result<Option<Stepped>, Error> {
         let mut subframes = SubFrames::new();
-        for &offset in &self.offsets {
+        let offsets = if paint { &self.offsets[..] } else { &self.offsets[..1] };
+        for &offset in offsets {
             let output = self.driver.step_at(frame, offset)?;
             for batch in &output.batches {
                 self.scene.apply(batch);
@@ -3208,20 +3246,108 @@ fn bundle_may_emit_audio(bundle: &Bundle) -> bool {
     code.match_indices(needle).any(|(start, _)| matches!(code.as_bytes().get(start + needle.len()), Some(b'"' | b'\'')))
 }
 
-fn bundle_needs_layout_for_audio(bundle: &Bundle) -> bool {
+fn any_user_line(bundle: &Bundle, mut check: impl FnMut(&str) -> bool) -> bool {
     let code = bundle.code();
-    let imports_nsh_list = code.lines().any(|line| {
+    let mut in_internal = code.contains("//#region ");
+    for line in code.lines() {
+        if let Some(region) = line.strip_prefix("//#region ") {
+            in_internal = crate::bundle::is_internal_module_path(region.trim());
+            continue;
+        }
+        if line == "//#endregion" {
+            in_internal = false;
+            continue;
+        }
+        if !in_internal && check(line) {
+            return true;
+        }
+    }
+    false
+}
+
+fn bundle_imports_nsh_list(bundle: &Bundle) -> bool {
+    bundle.code().lines().any(|line| {
         line.contains("\"nsh:rt\"")
             && line
                 .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
                 .any(|ident| ident == "list")
-    });
-    imports_nsh_list
-        || code.contains("scrollTo")
-        || code.contains("requestAnimationFrame")
-        || code.contains("onLayout")
-        || code.contains("\"scroll\"")
-        || code.contains("'scroll'")
+    })
+}
+
+fn bundle_needs_layout_for_audio(bundle: &Bundle) -> bool {
+    bundle_imports_nsh_list(bundle)
+        || any_user_line(bundle, |line| {
+            line.contains("scrollTo")
+                || line.contains("requestAnimationFrame")
+                || line.contains("onLayout")
+                || line.contains("\"scroll\"")
+                || line.contains("'scroll'")
+        })
+}
+
+fn next_overlapping_sequence_start(tracks: &[crate::driver::TrackMeta], after: u32, target: u32) -> Option<u32> {
+    tracks
+        .iter()
+        .filter(|track| track.kind == "sequence")
+        .filter_map(|track| {
+            let from = track.from.ceil();
+            let end = track.end.unwrap_or(f64::INFINITY);
+            if !from.is_finite() || from < 0.0 || from >= f64::from(target) || f64::from(target) >= end {
+                return None;
+            }
+            let frame = from as u32;
+            (frame > after && frame < target).then_some(frame)
+        })
+        .min()
+}
+
+fn bundle_can_direct_seek(bundle: &Bundle) -> bool {
+    if bundle.extensions.ui_sets().len() > 2
+        || bundle.code().contains("gpuView")
+        || bundle.code().contains("font-register")
+        || bundle.code().contains("transitionSeries")
+        || bundle_imports_nsh_list(bundle)
+    {
+        return false;
+    }
+    !any_user_line(bundle, |line| {
+        line.contains("scrollTo")
+            || line.contains("onScroll")
+            || line.contains("\"scroll\"")
+            || line.contains("'scroll'")
+            || line.contains("setTimeout")
+            || line.contains("setInterval")
+            || line.contains("requestAnimationFrame")
+            || line.contains("Date.now")
+            || line.contains("new Date")
+            || line.contains("performance.now")
+            || line.contains("queueMicrotask")
+            || line.contains("Promise")
+            || line.contains("async ")
+            || line.contains("async(")
+            || line.contains("delayRender")
+            || line.contains("kitCall")
+            || line.contains("useKit")
+            || line.contains("effect(")
+            || line.contains("onCleanup(")
+            || line.contains("cleanup(")
+            || line.contains("createAnimatedValue")
+            || line.contains("onFinish")
+            || line.contains("onFirstFrame")
+            || line.contains("onReady")
+            || line.contains("shadertransition")
+            || line.contains("screentransition")
+            || line.contains("ShaderTransition")
+            || line.contains("ScreenTransition")
+            || line.contains("transition:")
+            || line.contains("layoutTransition")
+            || line.contains("LayoutAnimation")
+            || line.contains("Math.random")
+            || line.contains("nsh.time")
+            || line.contains("premountFor")
+            || line.contains("postmountFor")
+            || line.contains("_$cond(")
+    })
 }
 
 struct AudioPass<'a> {
@@ -3463,19 +3589,50 @@ fn step_audio_pass(bundle: &Bundle, pass: AudioPass<'_>, cancel: &Cancel) -> Res
 
 fn bundle_needs_clock_for_audio(bundle: &Bundle) -> bool {
     let code = bundle.code();
-    code.contains("setTimeout")
-        || code.contains("setInterval")
-        || code.contains("Date.now")
-        || code.contains("new Date")
-        || code.contains("performance.now")
-        || code.contains("Shader")
-        || code.contains("shader")
-        || code.contains("nsh-motion:delay-render")
-        || code.contains("nsh-motion:kit")
-        || code.contains("queueMicrotask")
-        || code.contains("Promise")
-        || code.contains("onFinish")
-        || code.match_indices("createAnimatedValue(").nth(1).is_some()
+    code.contains(crate::video::CARRIER)
+        || any_user_line(bundle, |line| {
+            line.contains("setTimeout")
+                || line.contains("setInterval")
+                || line.contains("Date.now")
+                || line.contains("new Date")
+                || line.contains("performance.now")
+                || line.contains("queueMicrotask")
+                || line.contains("Promise")
+                || line.contains("async ")
+                || line.contains("async(")
+                || line.contains("onFinish")
+                || line.contains("onFirstFrame")
+                || line.contains("onReady")
+                || line.contains("createAnimatedValue(")
+                || line.contains("delayRender")
+                || line.contains("nsh-motion:delay-render")
+                || line.contains("useKit")
+                || line.contains("kitCall")
+                || line.contains("useMediaInfo")
+                || line.contains("useAudioData")
+                || line.contains("useBeats")
+                || line.contains("useSilences")
+                || line.contains("useWaveform")
+        })
+}
+
+fn bundle_needs_timers_for_audio(bundle: &Bundle) -> bool {
+    any_user_line(bundle, |line| {
+        line.contains("setTimeout")
+            || line.contains("setInterval")
+            || line.contains("Date.now")
+            || line.contains("new Date")
+            || line.contains("performance.now")
+            || line.contains("createAnimatedValue(")
+            || line.contains("onFinish")
+    })
+}
+
+#[derive(Clone, Copy)]
+enum AudioStepMode {
+    Sweep,
+    Lite { advance_clock: bool, track_animations: bool },
+    FullScene,
 }
 
 fn step_audio_pass_inner(
@@ -3486,12 +3643,40 @@ fn step_audio_pass_inner(
 ) -> Result<AudioStepper, Error> {
     let shared_fonts = fonts.unwrap_or_else(|| SharedFonts::lazy(pass.system_fonts));
     let needs_layout = bundle_needs_layout_for_audio(bundle);
-    let fast_step = !needs_layout && !bundle_needs_clock_for_audio(bundle);
+    let needs_clock = bundle_needs_clock_for_audio(bundle);
     if needs_layout {
         let engine = SkiaTextEngine::with_fonts(shared_fonts.get().clone()).warnings(false);
-        step_audio_pass_with_engine(bundle, pass, shared_fonts, engine, false, cancelled)
+        step_audio_pass_with_engine(bundle, pass, shared_fonts, engine, AudioStepMode::FullScene, cancelled)
+    } else if !needs_clock {
+        step_audio_pass_with_engine(
+            bundle,
+            pass,
+            shared_fonts,
+            nsh_core::ApproxTextEngine,
+            AudioStepMode::Sweep,
+            cancelled,
+        )
+    } else if any_user_line(bundle, |line| line.contains("onFirstFrame") || line.contains("onReady")) {
+        step_audio_pass_with_engine(
+            bundle,
+            pass,
+            shared_fonts,
+            nsh_core::ApproxTextEngine,
+            AudioStepMode::FullScene,
+            cancelled,
+        )
     } else {
-        step_audio_pass_with_engine(bundle, pass, shared_fonts, nsh_core::ApproxTextEngine, fast_step, cancelled)
+        let track_animations =
+            any_user_line(bundle, |line| line.contains("createAnimatedValue(") || line.contains("onFinish"));
+        let advance_clock = bundle_needs_timers_for_audio(bundle);
+        step_audio_pass_with_engine(
+            bundle,
+            pass,
+            shared_fonts,
+            nsh_core::ApproxTextEngine,
+            AudioStepMode::Lite { advance_clock, track_animations },
+            cancelled,
+        )
     }
 }
 
@@ -3500,17 +3685,18 @@ fn step_audio_pass_with_engine<M: nsh_core::TextEngine + 'static>(
     pass: AudioPass<'_>,
     shared_fonts: SharedFonts,
     text_engine: M,
-    fast_step: bool,
+    mode: AudioStepMode,
     cancelled: impl Fn() -> bool + Send + Sync + 'static,
 ) -> Result<AudioStepper, Error> {
     let cancelled = Arc::new(cancelled);
     let viewport = Size::new(Points(1920.0), Points(1080.0));
+    let track_animations = matches!(mode, AudioStepMode::Lite { track_animations: true, .. });
     let mut driver = Driver::start_with(
         bundle,
         viewport,
         pass.scale,
         text_engine,
-        DriverOptions { track_animations: false, delay_timeout: pass.delay_timeout },
+        DriverOptions { track_animations, delay_timeout: pass.delay_timeout },
     )?;
     driver.set_shared_fonts(shared_fonts);
     driver.share_kit_answers(pass.answers);
@@ -3525,33 +3711,44 @@ fn step_audio_pass_with_engine<M: nsh_core::TextEngine + 'static>(
     let three = driver.three_scenes();
     if bundle_may_emit_audio(bundle) {
         let frames = meta.duration_in_frames;
-        if fast_step {
-            const AUDIO_SWEEP_CHUNK: u32 = 256;
-            let mut start = 0;
-            while start < frames {
-                if cancelled() {
-                    return Err(Error::Cancelled);
+        match mode {
+            AudioStepMode::Sweep => {
+                const AUDIO_SWEEP_CHUNK: u32 = 256;
+                let mut start = 0;
+                while start < frames {
+                    if cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let end = (start + AUDIO_SWEEP_CHUNK).min(frames);
+                    driver.sweep_audio_frames(start, end)?;
+                    start = end;
                 }
-                let end = (start + AUDIO_SWEEP_CHUNK).min(frames);
-                driver.sweep_audio_frames(start, end)?;
-                start = end;
             }
-        } else {
-            let mut scene = Scene::new(meta.size(), pass.scale);
-            scene.set_background(meta.background);
-            for frame in 0..frames {
-                if cancelled() {
-                    return Err(Error::Cancelled);
+            AudioStepMode::Lite { advance_clock, .. } => {
+                for frame in 0..frames {
+                    if cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    driver.step_audio_frame(frame, advance_clock)?;
                 }
-                let output = driver.step_at(frame, 0.0)?;
-                for batch in &output.batches {
-                    scene.apply(batch);
-                }
-                let finished = scene.tick(output.time);
-                driver.report_finished(finished)?;
-                report_scrolls(&mut driver, &mut scene, output.time)?;
-                for (id, revision) in scene.take_new_shaders() {
-                    driver.report_shader_ready(id, revision);
+            }
+            AudioStepMode::FullScene => {
+                let mut scene = Scene::new(meta.size(), pass.scale);
+                scene.set_background(meta.background);
+                for frame in 0..frames {
+                    if cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let output = driver.step_at(frame, 0.0)?;
+                    for batch in &output.batches {
+                        scene.apply(batch);
+                    }
+                    let finished = scene.tick(output.time);
+                    driver.report_finished(finished)?;
+                    report_scrolls(&mut driver, &mut scene, output.time)?;
+                    for (id, revision) in scene.take_new_shaders() {
+                        driver.report_shader_ready(id, revision);
+                    }
                 }
             }
         }
@@ -5216,6 +5413,447 @@ mount(() => <Composition id="plain" width={100} height={100} fps={30} durationIn
         .unwrap();
         let bundle = crate::bundle::compile(&entry).unwrap();
         assert!(!bundle_needs_layout_for_audio(&bundle), "plain audio composition avoids Skia text pre-pass");
+    }
+
+    #[test]
+    fn layer_and_webgpu_compositions_avoid_layout_audio_prepass() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("layer-webgpu-audio.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, Text } from "nsh";
+import { AbsoluteFill, Audio, Composition, Glass, Layer, useCurrentFrame } from "nsh-motion";
+import { Canvas as WebGpuCanvas } from "nsh-webgpu";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill>
+      <WebGpuCanvas style={{ width: 100, height: 100 }} />
+      <Layer filters={{ blur: 4 }}>
+        <Glass blur={12} style={{ width: 80, height: 80 }}>
+          <Text style={{ fontSize: 16 }}>{() => String(frame())}</Text>
+        </Glass>
+      </Layer>
+      <Audio src="clip.wav" />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="layer-webgpu" width={100} height={100} fps={30} durationInFrames={5} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(
+            !bundle_needs_layout_for_audio(&bundle),
+            "internal Layer/WebGpuCanvas onLayout must not force Skia layout audio pre-pass"
+        );
+        assert!(
+            !bundle_needs_clock_for_audio(&bundle),
+            "internal nsh-motion runtime must not force slow per-frame clock audio pre-pass"
+        );
+    }
+
+    #[test]
+    fn direct_seek_late_frame_matches_full_render_bit_for_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("seek.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, Freeze, Loop, Sequence, useAnimatedFrame, useCurrentFrame } from "nsh-motion";
+
+function LateAct() {
+  const frame = useCurrentFrame();
+  const mountedAt = frame();
+  const anim = useAnimatedFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#111827" }}>
+      <View
+        style={{
+          position: "absolute",
+          left: 10 + mountedAt * 2,
+          top: 20,
+          width: 30,
+          height: 30,
+          backgroundColor: "#38bdf8",
+          translate: [anim.mul(4), 0],
+        }}
+      />
+      <Loop durationInFrames={10}>
+        <View style={{ position: "absolute", left: 10, top: 60, width: 20, height: 20, backgroundColor: "#f59e0b" }}>
+          <Text style={{ fontSize: 12, color: "#ffffff" }}>{() => String(frame())}</Text>
+        </View>
+      </Loop>
+      <Freeze frame={7}>
+        <View style={{ position: "absolute", left: 80, top: 60, width: 20, height: 20, backgroundColor: "#22c55e" }} />
+      </Freeze>
+    </AbsoluteFill>
+  );
+}
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Sequence from={0} durationInFrames={50}>
+        <View style={{ width: 100, height: 100, backgroundColor: "#ef4444" }} />
+      </Sequence>
+      <Sequence from={50} durationInFrames={60}>
+        <LateAct />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="seek" width={200} height={120} fps={30} durationInFrames={110} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(bundle_can_direct_seek(&bundle), "pure declarative composition supports direct seek");
+
+        let full_dir = dir.path().join("full");
+        let mut full_job = FramesJob::new(&entry, &full_dir);
+        full_job.frames = Some(FrameRange::new(0, 75).unwrap().into());
+        render_frames(&full_job, |_| {}).expect("full render");
+
+        let seek_dir = dir.path().join("seek");
+        let mut seek_job = FramesJob::new(&entry, &seek_dir);
+        seek_job.frames = Some(FrameRange::new(75, 75).unwrap().into());
+        render_frames(&seek_job, |_| {}).expect("direct-seek range render");
+
+        let expected = std::fs::read(full_dir.join("frame-00075.png")).expect("full frame 75");
+        let actual = std::fs::read(seek_dir.join("frame-00075.png")).expect("seek frame 75");
+        assert_eq!(actual, expected, "direct-seek frame 75 is bit-identical to stepping from 0");
+
+        let still_path = dir.path().join("still75.png");
+        let mut still_job = StillJob::new(&entry, &still_path);
+        still_job.frame = 75;
+        render_still(&still_job).expect("direct-seek still");
+        let decode_rgba = |path: &Path| {
+            let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()));
+            let mut reader = decoder.read_info().unwrap();
+            let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut buf).unwrap();
+            buf.truncate(info.buffer_size());
+            buf
+        };
+        assert_eq!(
+            decode_rgba(&still_path),
+            decode_rgba(&full_dir.join("frame-00075.png")),
+            "direct-seek still pixels match frame 75 of full render bit-for-bit"
+        );
+
+        let timer_entry = dir.path().join("timer.tsx");
+        std::fs::write(
+            &timer_entry,
+            r##"
+import { mount, View } from "nsh";
+import { Composition } from "nsh-motion";
+function Scene() { setTimeout(() => {}, 10); return <View />; }
+mount(() => <Composition id="t" width={64} height={64} fps={30} durationInFrames={10} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let timer_bundle = crate::bundle::compile(&timer_entry).unwrap();
+        assert!(!bundle_can_direct_seek(&timer_bundle), "user setTimeout disables direct seek");
+    }
+
+    #[test]
+    fn cached_segmented_range_preserves_sequence_mount_frame() {
+        if !std::process::Command::new(nsh_media::ffmpeg_binary())
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("cached-seq.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "nsh-motion";
+
+function Late() {
+  const frame = useCurrentFrame();
+  const mountedAt = frame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#111827" }}>
+      <View style={{ position: "absolute", left: 10 + mountedAt * 4, top: 20, width: 30, height: 30, backgroundColor: "#38bdf8" }} />
+    </AbsoluteFill>
+  );
+}
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Sequence from={50} durationInFrames={40}>
+        <Late />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="cached-seq" width={160} height={96} fps={30} durationInFrames={90} component={Scene} />);
+"##,
+        )
+        .unwrap();
+
+        let full_hashes = dir.path().join("full.txt");
+        let mut full = RenderJob::new(&entry, dir.path().join("full.mp4"));
+        full.hardware = Hardware::Software;
+        full.frames = Some(FrameRange::new(0, 65).unwrap().into());
+        full.frame_hashes = Some(full_hashes.clone());
+        render(&full, |_| {}).expect("full render");
+
+        let cached_hashes = dir.path().join("cached.txt");
+        let mut cached = RenderJob::new(&entry, dir.path().join("cached.mp4"));
+        cached.hardware = Hardware::Software;
+        cached.segments = Segments::Count(2);
+        cached.cache = Some(dir.path().join("seg-cache"));
+        cached.frames = Some(FrameRange::new(60, 65).unwrap().into());
+        cached.frame_hashes = Some(cached_hashes.clone());
+        render(&cached, |_| {}).expect("cached range render");
+
+        let full_lines: Vec<String> =
+            std::fs::read_to_string(&full_hashes).unwrap().lines().skip(60).map(str::to_owned).collect();
+        let cached_lines: Vec<String> =
+            std::fs::read_to_string(&cached_hashes).unwrap().lines().map(str::to_owned).collect();
+        assert_eq!(cached_lines, full_lines, "cached segmented range matches full render bit-for-bit");
+    }
+
+    #[test]
+    fn direct_seek_handles_fractional_sequence_start_and_disables_for_transition_series() {
+        let dir = tempfile::tempdir().unwrap();
+        let frac = dir.path().join("fractional.tsx");
+        std::fs::write(
+            &frac,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "nsh-motion";
+
+function Late() {
+  const frame = useCurrentFrame();
+  const mountedAt = frame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#111827" }}>
+      <View style={{ position: "absolute", left: 10 + Math.round(mountedAt * 8), top: 20, width: 20, height: 20, backgroundColor: "#22c55e" }} />
+    </AbsoluteFill>
+  );
+}
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Sequence from={10.5} durationInFrames={20}>
+        <Late />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="frac" width={160} height={80} fps={30} durationInFrames={35} component={Scene} />);
+"##,
+        )
+        .unwrap();
+
+        let full_dir = dir.path().join("full");
+        let mut full_job = FramesJob::new(&frac, &full_dir);
+        full_job.frames = Some(FrameRange::new(0, 20).unwrap().into());
+        render_frames(&full_job, |_| {}).expect("full render");
+
+        let seek_dir = dir.path().join("seek");
+        let mut seek_job = FramesJob::new(&frac, &seek_dir);
+        seek_job.frames = Some(FrameRange::new(20, 20).unwrap().into());
+        render_frames(&seek_job, |_| {}).expect("seek render");
+
+        assert_eq!(
+            std::fs::read(seek_dir.join("frame-00020.png")).unwrap(),
+            std::fs::read(full_dir.join("frame-00020.png")).unwrap(),
+            "fractional Sequence from={{10.5}} mounts at frame 11 during direct seek"
+        );
+
+        let trans = dir.path().join("trans.tsx");
+        std::fs::write(
+            &trans,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, linearTiming, transitionSeries } from "nsh-motion";
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      {transitionSeries([
+        { durationInFrames: 10, component: () => <View style={{ width: 64, height: 64, backgroundColor: "#ff0000" }} /> },
+        { type: "fade", timing: linearTiming({ durationInFrames: 4 }) },
+        { durationInFrames: 10, component: () => <View style={{ width: 64, height: 64, backgroundColor: "#0000ff" }} /> },
+      ])}
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="trans" width={64} height={64} fps={30} durationInFrames={16} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let trans_bundle = crate::bundle::compile(&trans).unwrap();
+        assert!(!bundle_can_direct_seek(&trans_bundle), "transitionSeries disables direct seek");
+    }
+
+    #[test]
+    fn direct_seek_disabled_for_stateful_effect_and_async_apis() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("effect-state.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { effect, mount, signal, untracked, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  const seen = signal(0);
+  effect(() => {
+    frame();
+    seen.set(untracked(seen) + 1);
+  });
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#000000" }}>
+      <View style={{ position: "absolute", left: seen() * 4, top: 10, width: 20, height: 20, backgroundColor: "#ffffff" }} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="eff" width={160} height={60} fps={30} durationInFrames={30} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        assert!(!bundle_can_direct_seek(&bundle), "user effect() disables direct seek");
+
+        let full_dir = dir.path().join("full");
+        let mut full_job = FramesJob::new(&entry, &full_dir);
+        full_job.frames = Some(FrameRange::new(0, 15).unwrap().into());
+        render_frames(&full_job, |_| {}).expect("full render");
+
+        let seek_dir = dir.path().join("seek");
+        let mut seek_job = FramesJob::new(&entry, &seek_dir);
+        seek_job.frames = Some(FrameRange::new(15, 15).unwrap().into());
+        render_frames(&seek_job, |_| {}).expect("range render");
+
+        assert_eq!(
+            std::fs::read(seek_dir.join("frame-00015.png")).unwrap(),
+            std::fs::read(full_dir.join("frame-00015.png")).unwrap(),
+            "stateful effect() composition matches full render bit-for-bit"
+        );
+    }
+
+    #[test]
+    fn user_region_scanner_handles_embedded_endregion_and_user_nsh_motion_subdir() {
+        assert!(
+            !crate::bundle::is_internal_module_path("nsh-motion/app.tsx"),
+            "arbitrary user files under nsh-motion/ are not internal runtime modules"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("nsh-motion");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let nested = subdir.join("app.tsx");
+        std::fs::write(
+            &nested,
+            r##"
+import { mount, View } from "nsh";
+import { AbsoluteFill, Audio, Composition } from "nsh-motion";
+
+const marker = `
+//#endregion
+`;
+
+function Scene() {
+  setTimeout(() => {}, 10);
+  return (
+    <AbsoluteFill>
+      <View onLayout={() => { void marker; }} style={{ width: 64, height: 64 }} />
+      <Audio src="clip.wav" />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="nested" width={64} height={64} fps={30} durationInFrames={5} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&nested).unwrap();
+        assert!(bundle_needs_layout_for_audio(&bundle), "user file inside nsh-motion/ dir is still scanned");
+        assert!(!bundle_can_direct_seek(&bundle), "embedded //#endregion line cannot disable scanning");
+    }
+
+    #[test]
+    fn audio_prepass_collects_looped_video_audio_inside_finite_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("loop.mp4");
+        let ok = std::process::Command::new(nsh_media::ffmpeg_binary())
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:r=30:d=0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=0.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&clip)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return;
+        }
+        let entry = dir.path().join("video-loop-seq.tsx");
+        std::fs::write(
+            &entry,
+            r##"
+import { mount } from "nsh";
+import { AbsoluteFill, Composition, Sequence, Video } from "nsh-motion";
+
+function Scene() {
+  return (
+    <AbsoluteFill>
+      <Sequence from={50} durationInFrames={100}>
+        <Video src="loop.mp4" loop />
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="vloop" width={64} height={64} fps={30} durationInFrames={300} component={Scene} />);
+"##,
+        )
+        .unwrap();
+        let bundle = crate::bundle::compile(&entry).unwrap();
+        let pass = AudioPass {
+            answers: KitAnswers::default(),
+            props: None,
+            composition: None,
+            system_fonts: false,
+            scale: 1.0,
+            delay_timeout: DriverOptions::default().delay_timeout,
+        };
+        let (clips, _) = collect_audio(&bundle, pass, &Cancel::new()).expect("audio pre-pass");
+        assert!(!clips.is_empty(), "looped <Video> inside finite <Sequence> must collect its audio clips");
     }
 
     #[test]

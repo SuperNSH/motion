@@ -4,7 +4,7 @@ use std::{
     f32::consts::FRAC_PI_2,
     path::Path,
     path::PathBuf,
-    sync::{Arc, Once},
+    sync::{Arc, Once, Weak},
 };
 
 use nsh_core::shader::ShaderInput;
@@ -47,6 +47,7 @@ use crate::{
 };
 
 const PARAGRAPH_CACHE_LIMIT: usize = 1024;
+const SVG_DOM_CACHE_LIMIT: usize = 64;
 const FONT_CACHE_BYTES: usize = 64 << 20;
 const RESOURCE_CACHE_BYTES: usize = 256 << 20;
 const MIN_PREFIX_LEN: usize = 4;
@@ -107,6 +108,8 @@ pub trait TextureSource: Send + Sync {
     fn texture(&self, pixels: &Arc<Pixels>, shared: &SharedGpuContext) -> Option<Result<wgpu::Texture, String>>;
 }
 
+type SvgDomEntry = (Weak<[u8]>, skia_safe::svg::Dom);
+
 pub struct Painter {
     plus_darker: Blender,
     fonts: FontSet,
@@ -114,6 +117,7 @@ pub struct Painter {
     surface: Option<Surface>,
     surface_size: (i32, i32),
     paragraphs: HashMap<u64, Paragraph>,
+    svg_doms: HashMap<(usize, u32), SvgDomEntry>,
     failed_images: HashMap<Arc<str>, String>,
     store: ImageStore,
     bounded_layers: bool,
@@ -157,6 +161,7 @@ impl Painter {
             surface: None,
             surface_size: (0, 0),
             paragraphs: HashMap::default(),
+            svg_doms: HashMap::default(),
             failed_images: HashMap::default(),
             store: ImageStore::default(),
             bounded_layers: true,
@@ -208,6 +213,7 @@ impl Painter {
         self.fonts = FontSet::new(registry.system_fonts());
         self.registry = registry;
         self.paragraphs.clear();
+        self.svg_doms.clear();
         self.invalidate_prefix_cache();
     }
 
@@ -575,6 +581,7 @@ impl Painter {
         }
         if self.fonts.sync(&self.registry, version) {
             self.paragraphs.clear();
+            self.svg_doms.clear();
         }
         self.load_pixels(list)?;
         self.pixel_ratio = list.pixel_ratio();
@@ -1186,6 +1193,7 @@ impl Painter {
                 }
                 if self.fonts.sync(&self.registry, p.font_version) {
                     self.paragraphs.clear();
+                    self.svg_doms.clear();
                 }
                 self.pixel_ratio = p.pixel_ratio;
                 self.font_version = p.font_version;
@@ -1690,11 +1698,30 @@ impl Painter {
         if layered {
             save_layer(canvas, &paint, None);
         }
-        canvas::replay(self, canvas, &svg.drawing, &[], root, base, self.pixel_ratio, false);
+        canvas::draw_svg_content(self, canvas, svg, root, base, self.pixel_ratio);
         if layered {
             canvas.restore();
         }
         canvas.restore();
+    }
+
+    pub(crate) fn svg_dom(&mut self, bytes: &Arc<[u8]>, width: f32, height: f32) -> Option<skia_safe::svg::Dom> {
+        let key = (Arc::as_ptr(bytes) as *const u8 as usize, self.font_version);
+        if let Some((held, dom)) = self.svg_doms.get(&key)
+            && held.upgrade().is_some_and(|alive| Arc::ptr_eq(&alive, bytes))
+        {
+            return Some(dom.clone());
+        }
+        let mut dom = skia_safe::svg::Dom::from_bytes(bytes, self.fonts.svg_font_mgr_for(bytes)).ok()?;
+        dom.set_container_size((width, height));
+        if self.svg_doms.len() >= SVG_DOM_CACHE_LIMIT {
+            self.svg_doms.retain(|_, (held, _)| held.strong_count() > 0);
+            if self.svg_doms.len() >= SVG_DOM_CACHE_LIMIT {
+                self.svg_doms.clear();
+            }
+        }
+        self.svg_doms.insert(key, (Arc::downgrade(bytes), dom.clone()));
+        Some(dom)
     }
 
     pub(crate) fn skip(&mut self) {

@@ -24,7 +24,7 @@ use std::{
 use serde_json::Value;
 
 use crate::{
-    FrameSize, MediaError,
+    BufferPool, FrameSize, MediaError,
     ffmpeg::{FfmpegProcess, ffmpeg_binary},
     probe::{ffprobe_binary, ffprobe_error, number, number_f64, parse_fps, text},
     util::stderr_tail,
@@ -446,6 +446,18 @@ pub struct Picture {
     width: u32,
     height: u32,
     rgba: Arc<Vec<u8>>,
+    pool: Option<BufferPool>,
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take()
+            && let Some(buffer) = Arc::get_mut(&mut self.rgba)
+            && buffer.capacity() > 0
+        {
+            pool.give(std::mem::take(buffer));
+        }
+    }
 }
 
 impl Picture {
@@ -661,6 +673,7 @@ impl Feed {
         killer: &DecoderKill,
         ahead: usize,
         generation: u64,
+        pool: BufferPool,
     ) -> Result<Self, MediaError> {
         let decoder = Decoder::open(source, start, killer, generation)?;
         let process = decoder.process.clone();
@@ -669,7 +682,7 @@ impl Feed {
         let (sender, frames) = mpsc::sync_channel(ahead);
         let worker = thread::Builder::new()
             .name("nsh-media-read-ahead".into())
-            .spawn(move || read_ahead(decoder, start, width, height, &sender, worker_killer, generation))
+            .spawn(move || read_ahead(decoder, start, width, height, &sender, worker_killer, generation, pool))
             .map_err(|error| MediaError::io("spawn the read-ahead thread", error))?;
         Ok(Self {
             process,
@@ -723,6 +736,7 @@ fn read_ahead(
     sender: &SyncSender<Frame>,
     killer: DecoderKill,
     generation: u64,
+    pool: BufferPool,
 ) {
     let frame_len = FrameSize::new(width, height).rgba_len();
     let mut index = start;
@@ -731,16 +745,20 @@ fn read_ahead(
             let _ = sender.try_send(Err(decode_cancelled()));
             return;
         }
-        let mut buffer = vec![0; frame_len];
+        let mut buffer = pool.take(frame_len);
         let frame = match decoder.read_into(&mut buffer) {
-            Ok(true) => Ok((index, Picture { width, height, rgba: Arc::new(buffer) })),
+            Ok(true) => Ok((index, Picture { width, height, rgba: Arc::new(buffer), pool: Some(pool.clone()) })),
             Ok(false) => {
+                pool.give(buffer);
                 if killer.generation() != generation {
                     let _ = sender.try_send(Err(decode_cancelled()));
                 }
                 return;
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                pool.give(buffer);
+                Err(error)
+            }
         };
         if killer.generation() != generation {
             let _ = sender.try_send(Err(decode_cancelled()));
@@ -802,14 +820,13 @@ pub struct Decoders {
     limit: usize,
     ahead: usize,
     readers: Vec<Reader>,
+    pool: BufferPool,
     stamp: u64,
     pass: u64,
     starts: u64,
 }
 
 impl Decoders {
-    /// A pool that runs at most `limit` decoders, beyond which the cap of `HARD_DECODER_CAP` applies to readers
-    /// that frames of the current pass still need; `killer` lists the processes for the render's cancel.
     pub fn new(killer: DecoderKill, limit: usize) -> Self {
         let generation = killer.generation();
         Self {
@@ -818,6 +835,7 @@ impl Decoders {
             limit: limit.max(1),
             ahead: READ_AHEAD,
             readers: Vec::new(),
+            pool: BufferPool::default(),
             stamp: 0,
             pass: 0,
             starts: 0,
@@ -993,7 +1011,7 @@ impl Decoders {
         reader.window.clear();
         reader.source = source.clone();
         reader.window_len = (window / frame_len.max(1)).clamp(MIN_WINDOW, MAX_WINDOW);
-        reader.feed = Some(Feed::open(source, start, &self.killer, ahead, self.generation)?);
+        reader.feed = Some(Feed::open(source, start, &self.killer, ahead, self.generation, self.pool.clone())?);
         self.starts += 1;
         Ok(())
     }
@@ -1167,5 +1185,20 @@ mod tests {
         let filter = clip.filter().unwrap();
         assert!(filter.starts_with("scale=in_color_matrix=bt709:in_range=tv"), "{filter}");
         assert!(filter.ends_with("scale=4:2"), "{filter}");
+    }
+
+    #[test]
+    fn dropping_a_pooled_picture_returns_its_buffer_to_the_pool() {
+        let pool = BufferPool::default();
+        let buffer = pool.take(1024);
+        let ptr = buffer.as_ptr();
+        let picture = Picture { width: 16, height: 16, rgba: Arc::new(buffer), pool: Some(pool.clone()) };
+        let clone = picture.clone();
+        drop(picture);
+        let reused_early = pool.take(1024);
+        assert_ne!(reused_early.as_ptr(), ptr, "buffer stays live while a clone exists");
+        drop(clone);
+        let reused = pool.take(1024);
+        assert_eq!(reused.as_ptr(), ptr, "dropping the last picture returns its buffer to the pool");
     }
 }

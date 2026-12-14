@@ -29,20 +29,28 @@ struct Probed {
     mtime: Option<SystemTime>,
 }
 
+type ResolvedFrame = (Arc<str>, Size, Arc<Pixels>);
+
 pub(crate) struct VideoFrames {
     assets: AssetResolver,
     decoders: Decoders,
     sources: HashMap<PathBuf, Probed>,
+    resolved: HashMap<(PathBuf, usize), ResolvedFrame>,
 }
 
 impl VideoFrames {
     pub(crate) fn new(assets: AssetResolver, killer: DecoderKill) -> Self {
-        Self { assets, decoders: Decoders::new(killer, MAX_DECODERS), sources: HashMap::new() }
+        Self {
+            assets,
+            decoders: Decoders::new(killer, MAX_DECODERS),
+            sources: HashMap::new(),
+            resolved: HashMap::new(),
+        }
     }
 
     pub(crate) fn has_audio(&mut self, src: &str) -> Result<bool, Error> {
         let path = resolve_media(src, &self.assets, "video")?;
-        Ok(probe(&mut self.sources, &mut self.decoders, &path)?.source.info().has_audio)
+        Ok(probe(&mut self.sources, &mut self.decoders, &mut self.resolved, &path)?.source.info().has_audio)
     }
 
     pub(crate) fn resolve(&mut self, list: &mut DisplayList) -> Result<(), Error> {
@@ -62,6 +70,7 @@ impl VideoFrames {
     }
 
     pub(crate) fn end_pass(&mut self) {
+        self.resolved.clear();
         self.decoders.end_pass();
     }
 
@@ -77,20 +86,30 @@ impl VideoFrames {
         }
         let (micros, src) = parse_carrier(&carrier)?;
         let path = resolve_media(&src, &self.assets, "video")?;
-        let probed = probe(&mut self.sources, &mut self.decoders, &path)?;
+        let probed = probe(&mut self.sources, &mut self.decoders, &mut self.resolved, &path)?;
         let index = probed.source.frame_index((micros as f64 + 0.5) / 1e6);
+        let cache_key = (path.clone(), index);
+        if let Some((key, natural, pixels)) = self.resolved.get(&cache_key) {
+            image.key = Arc::clone(key);
+            image.natural_size = Some(*natural);
+            image.pixels = Some(Arc::clone(pixels));
+            return Ok(());
+        }
         let picture = self.decoders.frame(&probed.source, index)?;
         let mtime = probed.mtime.and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
-        image.key = Arc::from(format!(
+        let key: Arc<str> = Arc::from(format!(
             "nsh-motion-video:{}#{index}@{}-{}",
             path.display(),
             probed.len,
             mtime.map_or(0, |time| time.as_nanos())
         ));
         let (width, height) = (picture.width(), picture.height());
-        image.natural_size = Some(Size::new(width as f32, height as f32));
-        image.pixels =
-            Some(Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()).into(), premultiplied: false }));
+        let natural = Size::new(width as f32, height as f32);
+        let pixels = Arc::new(Pixels { width, height, rgba: Arc::clone(picture.rgba()).into(), premultiplied: false });
+        self.resolved.insert(cache_key, (Arc::clone(&key), natural, Arc::clone(&pixels)));
+        image.key = key;
+        image.natural_size = Some(natural);
+        image.pixels = Some(pixels);
         Ok(())
     }
 }
@@ -98,6 +117,7 @@ impl VideoFrames {
 fn probe<'a>(
     sources: &'a mut HashMap<PathBuf, Probed>,
     decoders: &mut Decoders,
+    resolved: &mut HashMap<(PathBuf, usize), ResolvedFrame>,
     path: &Path,
 ) -> Result<&'a Probed, Error> {
     let metadata =
@@ -106,6 +126,7 @@ fn probe<'a>(
     let current = sources.get(path).is_some_and(|probed| probed.len == len && probed.mtime == mtime);
     if !current {
         decoders.forget(path);
+        resolved.retain(|(cached_path, _), _| cached_path != path);
         let source = VideoSource::open(path, &decoders.killer())?;
         sources.insert(path.to_path_buf(), Probed { source, len, mtime });
     }
@@ -263,5 +284,74 @@ mod tests {
         let mut visible = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
         visible.push(carrier_item("missing.mov", 0));
         assert!(videos.resolve(&mut visible).is_err(), "a visible item of a missing clip is an error");
+    }
+
+    #[test]
+    fn two_video_items_at_the_same_frame_share_one_pixels_arc() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(names) = clip_copies(dir.path(), 1) else {
+            return;
+        };
+        let mut videos =
+            VideoFrames::new(AssetResolver::new(dir.path(), &[]).expect("a resolver"), DecoderKill::default());
+        let mut list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+        list.push(carrier_item(&names[0], 0));
+        list.push(carrier_item(&names[0], 0));
+        videos.resolve(&mut list).unwrap();
+        let DisplayItem::Image(first) = &list.items()[0] else {
+            panic!("first image");
+        };
+        let DisplayItem::Image(second) = &list.items()[1] else {
+            panic!("second image");
+        };
+        let p1 = first.pixels.as_ref().expect("first pixels");
+        let p2 = second.pixels.as_ref().expect("second pixels");
+        assert!(Arc::ptr_eq(p1, p2), "duplicate video items on one frame share the same Pixels allocation");
+    }
+
+    #[test]
+    fn mid_pass_disk_change_evicts_cached_video_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("swap.mov");
+        let make_color = |color: &str, dur: &str, out: &Path| -> bool {
+            std::process::Command::new(nsh_media::ffmpeg_binary())
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:s=64x48:r=30:d={dur}"),
+                    "-c:v",
+                    "qtrle",
+                ])
+                .arg(out)
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        if !make_color("red", "0.2", &clip) {
+            return;
+        }
+        let mut videos =
+            VideoFrames::new(AssetResolver::new(dir.path(), &[]).expect("a resolver"), DecoderKill::default());
+        let mut first_list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+        first_list.push(carrier_item("swap.mov", 0));
+        videos.resolve(&mut first_list).unwrap();
+        let DisplayItem::Image(first) = &first_list.items()[0] else {
+            panic!("first image");
+        };
+        let red_bytes = first.pixels.as_ref().unwrap().rgba.load().unwrap().clone();
+        assert!(red_bytes[0] > 200 && red_bytes[2] < 30, "first resolve is red");
+
+        assert!(make_color("blue", "0.5", &clip));
+        let mut second_list = DisplayList::new(Size::new(64.0, 48.0), 1.0, Rgba::BLACK);
+        second_list.push(carrier_item("swap.mov", 0));
+        videos.resolve(&mut second_list).unwrap();
+        let DisplayItem::Image(second) = &second_list.items()[0] else {
+            panic!("second image");
+        };
+        let blue_bytes = second.pixels.as_ref().unwrap().rgba.load().unwrap();
+        assert!(blue_bytes[2] > 200 && blue_bytes[0] < 30, "mid-pass replaced file resolves new blue pixels");
     }
 }

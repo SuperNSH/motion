@@ -315,8 +315,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         let assets = Arc::new(AssetResolver::new(bundle.asset_root(), bundle.extensions.ui_sets())?);
         let kit = Kit::register(&host, assets.clone());
         let three = kit.three.clone();
+        let three_kit = kit.clone();
         let three_state = shared.clone();
         host.handle(THREE_SCENE_POST, move |call| {
+            if three_kit.is_audio_pass() {
+                return;
+            }
             let data = call.data();
             let Some(id) = data.get("id").and_then(Value::as_str) else {
                 lock(&three_state).errors.push("Scene3D: missing scene id".to_owned());
@@ -469,6 +473,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     pub(crate) fn set_audio_pass(&mut self, active: bool) -> Result<(), Error> {
+        self.kit.set_audio_pass(active);
         self.host.send(AUDIO_PASS_EVENT, Value::Bool(active)).map_err(Error::engine)?;
         self.settle()?;
         Ok(())
@@ -516,28 +521,30 @@ impl<M: TextEngine + 'static> Driver<M> {
             .any(|entry| matches!(entry, Entry::Pending { id: pending, .. } if pending == id))
     }
 
-    pub fn select(&mut self, id: Option<&str>) -> Result<CompositionMeta, Error> {
+    pub(crate) fn peek_meta(&mut self, id: Option<&str>) -> Result<CompositionMeta, Error> {
         if self.steps > 0 || self.selected.is_some() {
             return Err(Error::composition("the composition is already selected"));
         }
         let first = lock(&self.shared).entries.first().map(|entry| entry.id().to_owned());
         self.resolve_compositions(id.or(first.as_deref()))?;
-        let meta = {
-            let compositions = self.compositions();
-            match id {
-                Some(id) => compositions.iter().find(|c| c.id == id).cloned().ok_or_else(|| {
-                    let known: Vec<&str> = compositions.iter().map(|c| c.id.as_str()).collect();
-                    Error::composition(format!(
-                        "no composition `{id}` (registered: {})",
-                        if known.is_empty() { "none".to_owned() } else { known.join(", ") }
-                    ))
-                })?,
-                None => compositions
-                    .first()
-                    .cloned()
-                    .ok_or_else(|| Error::composition("the bundle registered no <Composition>"))?,
-            }
-        };
+        let compositions = self.compositions();
+        match id {
+            Some(id) => compositions.iter().find(|c| c.id == id).cloned().ok_or_else(|| {
+                let known: Vec<&str> = compositions.iter().map(|c| c.id.as_str()).collect();
+                Error::composition(format!(
+                    "no composition `{id}` (registered: {})",
+                    if known.is_empty() { "none".to_owned() } else { known.join(", ") }
+                ))
+            }),
+            None => compositions
+                .first()
+                .cloned()
+                .ok_or_else(|| Error::composition("the bundle registered no <Composition>")),
+        }
+    }
+
+    pub fn select(&mut self, id: Option<&str>) -> Result<CompositionMeta, Error> {
+        let meta = self.peek_meta(id)?;
         if meta.size() != self.viewport {
             self.control.resize(meta.size());
             self.viewport = meta.size();
@@ -550,6 +557,11 @@ impl<M: TextEngine + 'static> Driver<M> {
         self.settle_ready()?;
         self.tick(0.0)?;
         Ok(meta)
+    }
+
+    pub(crate) fn seek_to(&mut self, frame: u32) {
+        self.next_frame = frame;
+        self.sub_offset = 0.0;
     }
 
     pub fn step(&mut self, frame: u32) -> Result<FrameOutput, Error> {
@@ -592,6 +604,31 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         self.steps += 1;
         Ok(FrameOutput { frame, time, batches })
+    }
+
+    pub(crate) fn step_audio_frame(&mut self, frame: u32, advance_clock: bool) -> Result<(), Error> {
+        if self.selected.is_none() {
+            self.select(None)?;
+        }
+        if frame != self.next_frame {
+            return Err(Error::FrameOrder { expected: self.next_frame, got: frame });
+        }
+        let fps = self.selected.as_ref().expect("selected").fps;
+        let position = f64::from(frame);
+        let time = position / fps;
+        self.frame_now = position;
+        if advance_clock && position > 0.0 {
+            self.advance_to(position)?;
+        }
+        self.host.send(FRAME_EVENT, json!(frame)).map_err(Error::engine)?;
+        self.sink.frame_wanted.store(false, Ordering::Relaxed);
+        self.settle_ready()?;
+        self.tick(time)?;
+        self.pending.clear();
+        self.sub_offset = 0.0;
+        self.next_frame = frame + 1;
+        self.steps += 1;
+        Ok(())
     }
 
     pub fn sweep_audio_frames(&mut self, start: u32, end: u32) -> Result<(), Error> {

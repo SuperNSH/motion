@@ -174,7 +174,7 @@ mod tests {
         if with_fonts {
             let _ = fonts.set(crate::kit::SharedFonts::from_registry(Arc::new(FontRegistry::new(false))));
         }
-        Kit { assets, three, fonts, answers: Default::default() }
+        Kit::for_test(assets, three, fonts)
     }
 
     fn bounds(contours: &[Vec<f32>]) -> (f32, f32, f32, f32) {
