@@ -1,0 +1,338 @@
+import { Clipboard, effect, signal, untracked, type Signal } from "nsh";
+
+import type { PlayerState } from "./player";
+import {
+  exportStudioTsx,
+  initialStudioState,
+  reduceStudio,
+  serializeStudioSidecarText,
+  type StudioAction,
+  type StudioComp,
+  type StudioLayer,
+  type StudioMarker,
+  type StudioState,
+  type StudioTab,
+  type StudioTool,
+} from "./native-studio-state";
+
+export type LoadStatus = "idle" | "loaded" | "missing" | "error";
+export type SaveStatus = "idle" | "saving" | "saved" | "error";
+export type Mp4Status = "idle" | "rendering" | "done" | "error";
+
+export type StudioStore = {
+  state: Signal<StudioState>;
+  dispatch: (action: StudioAction) => void;
+  player: PlayerState;
+  comp: () => StudioComp | null;
+  layers: () => StudioLayer[];
+  markers: () => StudioMarker[];
+  selected: () => StudioLayer[];
+  selection: () => string[];
+  canUndo: () => boolean;
+  canRedo: () => boolean;
+  dirty: () => boolean;
+  tool: () => StudioTool;
+  zoom: () => "fit" | number;
+  pan: () => { x: number; y: number };
+  activeTab: () => StudioTab;
+  gesture: () => boolean;
+  sidecarPath: () => string | null;
+  entryPath: () => string | null;
+  binaryPath: () => string | null;
+  loadStatus: () => LoadStatus;
+  loadError: () => string | null;
+  saveStatus: () => SaveStatus;
+  saveError: () => string | null;
+  mp4Status: () => Mp4Status;
+  mp4Message: () => string | null;
+};
+
+export type StudioStoreOptions = {
+  load?: boolean;
+  read?: (path: string) => Promise<string>;
+  write?: (path: string, text: string) => Promise<void>;
+};
+
+type StudioPaths = { entry: string | null; sidecar: string | null; binary: string | null };
+type Internals = {
+  read: (path: string) => Promise<string>;
+  write: (path: string, text: string) => Promise<void>;
+  loadStatus: Signal<LoadStatus>;
+  loadError: Signal<string | null>;
+  saveStatus: Signal<SaveStatus>;
+  saveError: Signal<string | null>;
+  mp4Status: Signal<Mp4Status>;
+  mp4Message: Signal<string | null>;
+};
+
+const internals = new WeakMap<StudioStore, Internals>();
+
+function studioPaths(): StudioPaths {
+  const raw = (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio;
+  const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+  const text = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null);
+  return { entry: text(record.entry), sidecar: text(record.sidecar), binary: text(record.binary) };
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function readFile(path: string): Promise<string> {
+  const fs = await import("fs/promises");
+  return fs.readFile(path, "utf8");
+}
+
+async function writeFile(path: string, text: string): Promise<void> {
+  const fs = await import("fs/promises");
+  await fs.writeFile(path, text);
+}
+
+function project(player: PlayerState, state: StudioState): void {
+  if (state.activeCompId !== null && player.current()?.id !== state.activeCompId) player.selected.set(state.activeCompId);
+  if (state.frame !== player.frame()) player.seek(state.frame);
+  if (state.playing !== player.playing()) {
+    if (state.playing) player.play();
+    else player.pause();
+  }
+  if (state.loop !== player.loop()) player.setLoop(state.loop);
+  if (state.rate !== player.rate()) player.setRate(state.rate);
+  if (state.inFrame === null && state.outFrame === null) {
+    if (player.inPoint() !== null || player.outPoint() !== null) player.clearMarks();
+    return;
+  }
+  if (player.inPoint() !== state.inFrame) player.inPoint.set(state.inFrame);
+  if (player.outPoint() !== state.outFrame) player.outPoint.set(state.outFrame);
+}
+
+export function createStudioStore(player: PlayerState, options: StudioStoreOptions = {}): StudioStore {
+  const paths = studioPaths();
+  const state = signal<StudioState>(initialStudioState());
+  const loadStatus = signal<LoadStatus>("idle");
+  const loadError = signal<string | null>(null);
+  const saveStatus = signal<SaveStatus>("idle");
+  const saveError = signal<string | null>(null);
+  const mp4Status = signal<Mp4Status>("idle");
+  const mp4Message = signal<string | null>(null);
+
+  const dispatch = (action: StudioAction): void => {
+    const current = untracked(state);
+    const next = reduceStudio(current, action);
+    if (next !== current) state.set(next);
+  };
+
+  effect(() => {
+    const snapshot = state();
+    untracked(() => project(player, snapshot));
+  });
+
+  effect(() => {
+    const frame = player.frame();
+    const playing = player.playing();
+    const loop = player.loop();
+    const rate = player.rate();
+    const inFrame = player.inPoint();
+    const outFrame = player.outPoint();
+    const compId = player.current()?.id ?? null;
+    untracked(() => {
+      const snapshot = state();
+      const action: StudioAction = { type: "SYNC_PLAYBACK" };
+      let differs = false;
+      if (compId !== null && compId !== snapshot.activeCompId) {
+        action.compId = compId;
+        differs = true;
+      }
+      if (frame !== snapshot.frame) {
+        action.frame = frame;
+        differs = true;
+      }
+      if (playing !== snapshot.playing) {
+        action.playing = playing;
+        differs = true;
+      }
+      if (loop !== snapshot.loop) {
+        action.loop = loop;
+        differs = true;
+      }
+      if (rate !== snapshot.rate) {
+        action.rate = rate;
+        differs = true;
+      }
+      if (inFrame !== snapshot.inFrame) {
+        action.inFrame = inFrame;
+        differs = true;
+      }
+      if (outFrame !== snapshot.outFrame) {
+        action.outFrame = outFrame;
+        differs = true;
+      }
+      if (differs) dispatch(action);
+    });
+  });
+
+  effect(() => {
+    const entries = player.entries();
+    untracked(() => {
+      dispatch({
+        type: "LOAD_COMPS",
+        comps: entries.map((entry) => ({ id: entry.id, width: entry.width, height: entry.height, fps: entry.fps, duration: entry.durationInFrames })),
+      });
+    });
+  });
+
+  const store: StudioStore = {
+    state,
+    dispatch,
+    player,
+    comp: () => state().comps.find((comp) => comp.id === state().activeCompId) ?? null,
+    layers: () => documentOf(state()).layers,
+    markers: () => documentOf(state()).markers,
+    selected: () => {
+      const snapshot = state();
+      const ids = new Set(snapshot.selectedIds);
+      return (snapshot.documents[snapshot.activeCompId ?? ""]?.layers ?? []).filter((layer) => ids.has(layer.id));
+    },
+    selection: () => state().selectedIds,
+    canUndo: () => state().undoStack.length > 0,
+    canRedo: () => state().redoStack.length > 0,
+    dirty: () => state().dirty,
+    tool: () => state().tool,
+    zoom: () => state().zoom,
+    pan: () => state().pan,
+    activeTab: () => state().activeTab,
+    gesture: () => state().gesture !== null,
+    sidecarPath: () => paths.sidecar,
+    entryPath: () => paths.entry,
+    binaryPath: () => paths.binary,
+    loadStatus,
+    loadError,
+    saveStatus,
+    saveError,
+    mp4Status,
+    mp4Message,
+  };
+  internals.set(store, {
+    read: options.read ?? readFile,
+    write: options.write ?? writeFile,
+    loadStatus,
+    loadError,
+    saveStatus,
+    saveError,
+    mp4Status,
+    mp4Message,
+  });
+  if (options.load !== false && paths.sidecar !== null) void loadFrom(store, paths.sidecar);
+  return store;
+}
+
+function documentOf(state: StudioState): { layers: StudioLayer[]; markers: StudioMarker[] } {
+  return state.documents[state.activeCompId ?? ""] ?? { layers: [], markers: [] };
+}
+
+async function loadFrom(store: StudioStore, path: string): Promise<void> {
+  const io = internals.get(store);
+  if (io === undefined) return;
+  try {
+    const text = await io.read(path);
+    store.dispatch({ type: "LOAD_SIDECAR", json: text });
+    io.loadError.set(null);
+    io.loadStatus.set("loaded");
+  } catch (error) {
+    io.loadError.set(messageOf(error));
+    io.loadStatus.set((error as { code?: unknown }).code === "ENOENT" ? "missing" : "error");
+  }
+}
+
+export async function saveStudioSidecar(store: StudioStore): Promise<void> {
+  const io = internals.get(store);
+  const path = store.sidecarPath();
+  if (io === undefined) return;
+  if (path === null) {
+    io.saveError.set("the studio has no sidecar path");
+    io.saveStatus.set("error");
+    return;
+  }
+  io.saveStatus.set("saving");
+  io.saveError.set(null);
+  try {
+    await io.write(path, serializeStudioSidecarText(untracked(store.state)));
+    store.dispatch({ type: "MARK_SAVED" });
+    io.saveStatus.set("saved");
+  } catch (error) {
+    io.saveError.set(messageOf(error));
+    io.saveStatus.set("error");
+  }
+}
+
+export async function copyStudioTsx(store: StudioStore): Promise<"written" | "failed" | "requested"> {
+  try {
+    return await Clipboard.writeText(exportStudioTsx(untracked(store.state)));
+  } catch {
+    return "failed";
+  }
+}
+
+function entryDirectory(entry: string): string {
+  const cut = Math.max(entry.lastIndexOf("/"), entry.lastIndexOf("\\"));
+  return cut < 0 ? "" : entry.slice(0, cut + 1);
+}
+
+export function exportStudioMp4(store: StudioStore, outputPath: string): Promise<void> {
+  const io = internals.get(store);
+  if (io === undefined) return Promise.reject(new Error("the store is gone"));
+  io.mp4Status.set("rendering");
+  io.mp4Message.set(outputPath);
+  const entry = store.entryPath();
+  const compId = untracked(store.state).activeCompId;
+  if (entry === null || compId === null) {
+    const message = entry === null ? "the studio has no entry path" : "the studio has no active composition";
+    io.mp4Status.set("error");
+    io.mp4Message.set(message);
+    return Promise.reject(new Error(message));
+  }
+  const sidecar = store.sidecarPath() ?? "";
+  return new Promise((resolve, reject) => {
+    void (async () => {
+      try {
+        const process = await import("process");
+        const child = process.spawn(store.binaryPath() ?? "nsh-motion", ["render", entry, "--composition", compId, "--studio", sidecar, "--renderer", "gpu", "-o", outputPath], {
+          cwd: entryDirectory(entry),
+          lines: true,
+        });
+        let stderr = "";
+        child.on("stderr", (text) => {
+          stderr += `${text}\n`;
+        });
+        child.on("exit", (result) => {
+          if (result.code === 0) {
+            io.mp4Status.set("done");
+            io.mp4Message.set(outputPath);
+            resolve();
+            return;
+          }
+          const message = stderr.trim() || result.error || `nsh-motion render exited with code ${String(result.code)}`;
+          io.mp4Status.set("error");
+          io.mp4Message.set(message);
+          reject(new Error(message));
+        });
+      } catch (error) {
+        const message = messageOf(error);
+        io.mp4Status.set("error");
+        io.mp4Message.set(message);
+        reject(error);
+      }
+    })();
+  });
+}
+
+export function resetMp4Status(store: StudioStore): void {
+  const io = internals.get(store);
+  if (io === undefined) return;
+  io.mp4Status.set("idle");
+  io.mp4Message.set(null);
+}
+
+export function outputSuggestions(store: StudioStore): string[] {
+  const compId = store.state().activeCompId;
+  return store.entryPath() === null || compId === null ? [] : [`out/${compId}.mp4`];
+}
