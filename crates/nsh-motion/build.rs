@@ -27,12 +27,11 @@ fn main() {
     studio_page(&manifest.join("src"));
 }
 
-// why: the page is one HTML document, so the studio's CSS and JS are inlined at build time in name order.
 fn studio_page(src: &Path) {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("studio_page.rs");
     let page = src.join("exact.html");
     let mut html = fs::read_to_string(&page).unwrap_or_else(|error| panic!("reading {}: {error}", page.display()));
-    for (marker, extension) in [("<!-- studio:css -->", "css"), ("<!-- studio:js -->", "js")] {
+    for (close, extension) in [("</style>", "css"), ("</script>", "js")] {
         let directory = src.join("studio");
         let mut files: Vec<PathBuf> = fs::read_dir(&directory)
             .map(|entries| {
@@ -50,7 +49,7 @@ fn studio_page(src: &Path) {
             parts.push(fs::read_to_string(file).unwrap_or_else(|error| panic!("reading {}: {error}", file.display())));
         }
         println!("cargo:rerun-if-changed={}", directory.display());
-        html = html.replace(marker, &parts.join("\n"));
+        html = html.replacen(close, &format!("{}\n{close}", parts.join("\n")), 1);
     }
     fs::write(out, format!("pub(crate) const PAGE: &str = {:?};\n", html)).expect("writing the studio page");
     println!("cargo:rerun-if-changed={}", page.display());
