@@ -275,7 +275,14 @@ Opens the composition in a native window that plays it live, through `nsh run`. 
   time (or is created). The preview writes a `.gitignore` into `.nsh-motion/`, so git ignores that directory; `init` also
   lists it in the project's `.gitignore`.
 - Audible composition tracks are pre-mixed into `.nsh-motion/audio/preview-<hash>-<idx>.wav` (via ffmpeg when installed, or the built-in 48 kHz WAV mixer) and played in sync through NSH's `AudioPlayer`, with a Sound/Muted button and volume slider in the transport (0.5x–2x playback rates; outside that range audio pauses). Host-side `PreviewAudioPlayer` also supports `afplay` and `ffplay`.
-- The stage is at most 960×540 points, so the window is at most 992×800.
+- The window is the native studio: a top bar (composition picker, Fit / 50% / 100% zoom, `+ Text`, `+ Shape`, safe
+  areas), the live stage in the middle, a dock below (transport, a ruler with a scrubber, a track for the composition,
+  one per `<Sequence name>` and one per overlay layer) and a sidebar with Inspector, Layers and Composition tabs.
+  Overlay layers are drawn over the composition inside the stage, in composition pixels, selected on the stage or in
+  the Layers tab, and edited live in the Inspector (text and presets, size, colour, X/Y/W/H, opacity, start and
+  duration, visibility, duplicate, delete). They belong to the window, not to the entry. The window is at most
+  1280×800 points, the stage taking the room a 300-point sidebar, a 44-point top bar and a 236-point dock leave it;
+  a 1920×1080 entry opens at 1175×800.
 
 `nsh-motion preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform (`nsh run
 --target`) instead of a window on this desktop; without `--target` nothing changes. `--window-size` goes to the desktop

@@ -196,6 +196,12 @@ so a reload of the composition keeps it. The stage renders the selected composit
 playhead, so `<Sequence>`, `<Loop>` and `<Freeze>` run unchanged. The preview posts nothing to a host. The playhead
 arithmetic is pure (`tsx/playback.ts`).
 
+`tsx/native-studio.tsx` is the window's view: a top bar, the stage, a dock and a sidebar. The stage draws the
+composition through `CompositionStage`, then the overlay layers and the guides in a sibling view over it, all inside
+one scaled, clipped frame. Overlay layers are a signal the window owns (`createStudio`), in composition pixels and
+frames; they are not written back to the entry. `<Sequence>` adds its span to `previewSequences` (`tsx/host.ts`) while
+the app is the preview, which the dock shows as a row per sequence; a render never registers one.
+
 A render still builds its own scratch app. Its bundle carries no player code and no `nsh/base`: the player is reached
 only through the `nsh-motion/player` alias, which a render points at a copy it writes and imports only on use. `host.ts`
 and `index.tsx` gained the registry and the preview branch, which a render never runs.

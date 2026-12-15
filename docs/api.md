@@ -92,8 +92,8 @@ the same frame can differ from a render, and from one preview to the next. A com
 both computes them from the frame.
 
 `nsh-motion/player` resolves through the package's `exports`, or, in a project that ran `nsh-motion preview`, through the
-`nsh.json` aliases that preview adds. `nsh-motion preview` shows the entry's
-compositions in a window built from this component.
+`nsh.json` aliases that preview adds. `nsh-motion preview` shows the entry's compositions in the native studio window
+(`tsx/native-studio.tsx`), whose stage renders through this module's `CompositionStage`; `<Player>` is unchanged.
 
 ## Hooks
 
