@@ -9,6 +9,7 @@ mod code;
 mod data;
 mod effects;
 mod geo;
+mod glossy;
 mod kit;
 mod layer;
 mod lottie;
