@@ -51,7 +51,6 @@ const DEFAULT_STAR_POINTS: u32 = 5;
 const DEFAULT_STAR_INNER: f32 = 0.45;
 const DEFAULT_HEAD_LENGTH: f32 = 24.0;
 const DEFAULT_HEAD_ANGLE: f32 = 30.0;
-const CANVAS_PAD: f32 = 2.0;
 const CIRCLE_K: f32 = 0.5522848;
 const TAU: f32 = std::f32::consts::TAU;
 const LINE_WIDTH: f32 = 4.0;
@@ -1982,11 +1981,14 @@ fn paint_shape(list: &mut DisplayList, layer: &Layer, rect: &Rect, pr: f32) {
         layer.border().map(|(color, width)| (color.0, width))
     };
     let fill = (!shape.is_stroke()).then_some(style.fill.as_ref()).flatten().and_then(Fill::solid).map(|color| color.0);
-    let pad = stroke.map_or(CANVAS_PAD, |(_, width)| width + CANVAS_PAD);
+    let (left, top, right, bottom) = shape_extents(shape, width, height, layer);
+    let pad = stroke.map_or(0.0, |(_, width)| width);
+    let (x0, x1) = (device_pixel(rect.x + (left - pad) * pr), device_pixel(rect.x + (right + pad) * pr));
+    let (y0, y1) = (device_pixel(rect.y + (top - pad) * pr), device_pixel(rect.y + (bottom + pad) * pr));
     let canvas = DisplayItem::Canvas(Box::new(CanvasItem {
-        size: DSize::new(rect.width + pad * pr, rect.height + pad * pr),
+        size: DSize::new(x1 - x0, y1 - y0),
         pixel_ratio: pr,
-        drawing: Arc::new(shape_drawing(shape, width, height, pad, fill, stroke, layer)),
+        drawing: Arc::new(shape_drawing(shape, (pad - left, pad - top), width, height, fill, stroke, layer)),
         slots: Vec::new(),
         rtl: false,
     }));
@@ -2002,7 +2004,7 @@ fn paint_shape(list: &mut DisplayList, layer: &Layer, rect: &Rect, pr: f32) {
             }],
         });
     }
-    list.push(DisplayItem::Translate { x: rect.x - pad * pr / 2.0, y: rect.y - pad * pr / 2.0 });
+    list.push(DisplayItem::Translate { x: x0, y: y0 });
     list.push(canvas);
     if shadow.is_some() {
         list.push(DisplayItem::Restore);
@@ -2010,16 +2012,48 @@ fn paint_shape(list: &mut DisplayList, layer: &Layer, rect: &Rect, pr: f32) {
     list.push(DisplayItem::Restore);
 }
 
+// why: nsh rounds every view frame to whole device pixels, so a canvas is placed where its rounded frame lands.
+fn device_pixel(value: f32) -> f32 {
+    ((f64::from(value) * 64.0).round() / 64.0 + 0.5).floor() as f32
+}
+
+fn shape_extents(shape: Shape, width: f32, height: f32, layer: &Layer) -> (f32, f32, f32, f32) {
+    let (cx, cy) = (width / 2.0, height / 2.0);
+    match shape {
+        Shape::Rect | Shape::Ellipse | Shape::Triangle => (0.0, 0.0, width, height),
+        Shape::Star => {
+            let outer = width.min(height) / 2.0;
+            let step = 180.0 / layer.star_points as f32;
+            let mut bounds = (cx, cy, cx, cy);
+            for index in 0..layer.star_points * 2 {
+                let radius = if index % 2 == 0 { outer } else { outer * layer.star_inner };
+                let angle = (-90.0 + step * index as f32).to_radians();
+                bounds.0 = bounds.0.min(cx + radius * angle.cos());
+                bounds.1 = bounds.1.min(cy + radius * angle.sin());
+                bounds.2 = bounds.2.max(cx + radius * angle.cos());
+                bounds.3 = bounds.3.max(cy + radius * angle.sin());
+            }
+            bounds
+        }
+        Shape::Line => (0.0, cy, width, cy),
+        Shape::Arrow => {
+            let angle = layer.head_angle.to_radians();
+            let side = layer.head_length * angle.sin();
+            ((width - layer.head_length * angle.cos()).min(0.0), (cy - side).min(cy), width, (cy + side).max(cy))
+        }
+    }
+}
+
 fn shape_drawing(
     shape: Shape,
+    origin: (f32, f32),
     width: f32,
     height: f32,
-    pad: f32,
     fill: Option<u32>,
     stroke: Option<(u32, f32)>,
     layer: &Layer,
 ) -> Drawing {
-    let (ox, oy) = (pad / 2.0, pad / 2.0);
+    let (ox, oy) = origin;
     let (cx, cy) = (ox + width / 2.0, oy + height / 2.0);
     let c = |value: f32| Num::Const(value);
     let point = |x: f32, y: f32| CanvasOp::Path(PathOp::MoveTo(c(x), c(y)));
@@ -2059,7 +2093,7 @@ fn shape_drawing(
             let wing = |sign: f32| {
                 (
                     tip_x - layer.head_length * (head_angle * sign).cos(),
-                    tip_y + layer.head_length * (head_angle * sign).sin(),
+                    tip_y - layer.head_length * (head_angle * sign).sin(),
                 )
             };
             let (lx, ly) = wing(1.0);
@@ -2590,11 +2624,16 @@ fn text_jsx(layer: &Layer) -> Vec<String> {
 
 fn image_jsx(layer: &Layer) -> Vec<String> {
     let src = format!("asset:/{}", layer.src.as_deref().expect("an image source"));
-    vec![format!(
-        "<Img src={} style={{{{ width: \"100%\", height: \"100%\", objectFit: \"{}\" }}}} />",
-        serde_json::to_string(&src).expect("a source"),
-        layer.fit.name()
-    )]
+    let mut style = vec![
+        "width: \"100%\"".to_owned(),
+        "height: \"100%\"".to_owned(),
+        format!("objectFit: \"{}\"", layer.fit.name()),
+    ];
+    if layer.box_style.as_ref().and_then(|style| style.radius).is_some() {
+        let inner = layer.radius(layer.width, layer.height) - layer.border().map_or(0.0, |(_, width)| width);
+        style.push(format!("borderRadius: {}", num(inner.max(0.0))));
+    }
+    vec![format!("<Img src={} style={{{{ {} }}}} />", serde_json::to_string(&src).expect("a source"), style.join(", "))]
 }
 
 fn shape_jsx(layer: &Layer, imports: &mut BTreeSet<&'static str>) -> Vec<String> {
@@ -3657,7 +3696,7 @@ mod tests {
             "mixBlendMode: \"multiply\"",
             "filter: \"blur(2px)\"",
             "backdropFilter: \"blur(4px)\"",
-            "src=\"asset:/assets/logo.png\" style={{ width: \"100%\", height: \"100%\", objectFit: \"cover\" }} />",
+            "src=\"asset:/assets/logo.png\" style={{ width: \"100%\", height: \"100%\", objectFit: \"cover\", borderRadius: 6 }} />",
             "overflow: \"hidden\"",
             "<Arrow fill=\"none\" from={[0, 120]} to={[240, 120]} headLength={40} headAngle={20} stroke=\"#ffffff\" strokeWidth={4} cap=\"round\" join=\"round\" />",
             "<Star fill=\"#86aaff\" cx={120} cy={120} outerRadius={120} innerRadius={36} points={6} stroke=\"none\" />",
@@ -3704,6 +3743,67 @@ mod tests {
                 "Layer_Empty"
             ]
         );
+    }
+
+    #[test]
+    fn an_arrow_head_taller_than_its_box_is_painted_in_full() {
+        let (fonts, engine) = engine();
+        let doc = document(vec![json!({
+            "id": "l_1", "kind": "shape", "name": "Arrow", "shape": "arrow", "x": 0, "y": 100, "width": 200, "height": 48,
+            "stroke": "#ff8800", "strokeWidth": 4, "headLength": 60, "headAngle": 45,
+        })]);
+        let list = overlay(&doc, 0, 320.0, 200.0, 1.0, &engine, &no_images(), &[]).expect("an overlay");
+        let (x, y) = list
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Translate { x, y } => Some((*x, *y)),
+                _ => None,
+            })
+            .expect("the canvas origin");
+        assert_eq!((x, y), (-4.0, 78.0), "the frame is snapped to device pixels like nsh's layout");
+        let canvas = list
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::Canvas(canvas) => Some((canvas.size.width, canvas.size.height)),
+                _ => None,
+            })
+            .expect("a canvas");
+        assert_eq!(canvas, (208.0, 92.0), "the canvas spans the head's bounds plus the stroke width: {canvas:?}");
+        let pixels = paint(&list, &fonts);
+        let at =
+            |x: usize, y: usize| -> [u8; 4] { pixels[(y * 320 + x) * 4..(y * 320 + x) * 4 + 4].try_into().unwrap() };
+        assert_eq!(at(168, 92), [255, 136, 0, 255], "the upper wing is painted above the box");
+        assert_eq!(at(168, 156), [255, 136, 0, 255], "the lower wing is painted below the box");
+        assert_eq!(at(168, 70), [0, 0, 0, 0], "nothing is painted beyond the wing tips");
+    }
+
+    #[test]
+    fn an_image_export_rounds_the_img_inside_its_border() {
+        let (_, engine) = engine();
+        let doc = document(vec![
+            json!({ "id": "l_1", "kind": "image", "name": "Plain", "src": "assets/logo.png" }),
+            json!({ "id": "l_2", "kind": "image", "name": "Rounded", "src": "assets/logo.png", "fit": "scale-down", "radius": 8, "stroke": "#0b0d11", "strokeWidth": 2 }),
+            json!({ "id": "l_3", "kind": "image", "name": "Thick", "src": "assets/logo.png", "radius": 2, "stroke": "#0b0d11", "strokeWidth": 4 }),
+        ]);
+        let tsx = to_tsx(&doc, 320, 180, &engine);
+        let component = |name: &str| {
+            tsx.split(&format!("function Layer_{name}()")).nth(1).expect(name).split("\n}\n").next().unwrap().to_owned()
+        };
+        assert!(
+            component("Plain").contains("borderRadius: 12,")
+                && component("Plain").contains("<Img src=\"asset:/assets/logo.png\" style={{ width: \"100%\", height: \"100%\", objectFit: \"fill\", borderRadius: 12 }} />"),
+            "{}",
+            component("Plain")
+        );
+        assert!(
+            component("Rounded").contains("borderRadius: 8,")
+                && component("Rounded").contains("<Img src=\"asset:/assets/logo.png\" style={{ width: \"100%\", height: \"100%\", objectFit: \"scale-down\", borderRadius: 6 }} />"),
+            "{}",
+            component("Rounded")
+        );
+        assert!(component("Thick").contains("objectFit: \"fill\", borderRadius: 0 }}"), "{}", component("Thick"));
     }
 
     #[test]

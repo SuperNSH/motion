@@ -399,14 +399,20 @@ struct Case {
     name: &'static str,
     local: u32,
     layer: Value,
+    tight: bool,
 }
 
 fn case(name: &'static str, layer: Value) -> Case {
-    Case { name, local: 0, layer }
+    Case { name, local: 0, layer, tight: false }
 }
 
 fn at(mut case: Case, local: u32) -> Case {
     case.local = local;
+    case
+}
+
+fn tight(mut case: Case) -> Case {
+    case.tight = true;
     case
 }
 
@@ -467,10 +473,14 @@ fn parity_cases() -> Vec<Case> {
             "line default width",
             json!({ "kind": "shape", "shape": "line", "x": 20, "y": 180, "width": 120, "height": 10 }),
         ),
-        case(
+        tight(case(
             "arrow headLength 40",
             json!({ "kind": "shape", "shape": "arrow", "x": 160, "y": 180, "width": 120, "height": 10, "stroke": "#ff8800", "headLength": 40, "headAngle": 20 }),
-        ),
+        )),
+        tight(case(
+            "arrow head taller than the box",
+            json!({ "kind": "shape", "shape": "arrow", "x": 0, "y": 76, "width": 320, "height": 48, "stroke": "#ffd166", "strokeWidth": 4, "headLength": 60, "headAngle": 45 }),
+        )),
         case(
             "star six points inner 0.3",
             json!({ "kind": "shape", "shape": "star", "x": 240, "y": 100, "width": 60, "height": 50, "fill": "#f97316", "starPoints": 6, "starInner": 0.3 }),
@@ -499,6 +509,10 @@ fn parity_cases() -> Vec<Case> {
             "image stroke radius shadow",
             json!({ "kind": "image", "src": "assets/two.png", "x": 220, "y": 100, "width": 80, "height": 40, "radius": 12, "stroke": "#0b0d11", "strokeWidth": 3, "shadow": { "color": "#00000080", "x": 2, "y": 3, "blur": 4 } }),
         ),
+        tight(case(
+            "image radius 40 scale-down stroke 4",
+            json!({ "kind": "image", "src": "assets/wide.png", "x": 40, "y": 40, "width": 240, "height": 120, "fit": "scale-down", "radius": 40, "stroke": "#ffffff", "strokeWidth": 4 }),
+        )),
         at(
             case(
                 "wipe p 0.5 with rotation 30",
@@ -596,6 +610,24 @@ fn parity_project(dir: &Path, cases: &[Case]) -> PathBuf {
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header().expect("a PNG header").write_image_data(&halves).expect("PNG pixels");
+    let mut wide = vec![0u8; 320 * 180 * 4];
+    for (index, pixel) in wide.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (index % 320, index / 320);
+        let right = x >= 160;
+        let low = y >= 90;
+        let color = match (right, low) {
+            (false, false) => [255, 0, 0, 255],
+            (true, false) => [0, 200, 0, 255],
+            (false, true) => [0, 0, 255, 255],
+            (true, true) => [255, 255, 0, 255],
+        };
+        pixel.copy_from_slice(&color);
+    }
+    let mut file = std::fs::File::create(dir.join("assets/wide.png")).expect("the wide image file");
+    let mut encoder = png::Encoder::new(&mut file, 320, 180);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().expect("a PNG header").write_image_data(&wide).expect("PNG pixels");
     let module = to_tsx(&document, PARITY_WIDTH, PARITY_HEIGHT, &engine());
     std::fs::write(dir.join("studio-overlay.tsx"), &module).expect("writes the module");
     if let Some(dump) = std::env::var_os("PARITY_DUMP") {
@@ -655,20 +687,22 @@ fn edge_band(a: &[u8], b: &[u8]) -> Vec<bool> {
     let mut band = vec![false; (PARITY_WIDTH * PARITY_HEIGHT) as usize];
     for y in 0..PARITY_HEIGHT as i32 {
         for x in 0..PARITY_WIDTH as i32 {
-            let mut range = 0u8;
-            let mut low = 255u8;
+            let mut edge = false;
             for pixels in [a, b] {
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        for channel in 0..3 {
+                for channel in 0..3 {
+                    let mut high = 0u8;
+                    let mut low = 255u8;
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
                             let value = channel_at(pixels, x + dx, y + dy, channel);
-                            range = range.max(value);
+                            high = high.max(value);
                             low = low.min(value);
                         }
                     }
+                    edge |= high - low > 24;
                 }
             }
-            if range - low > 24 {
+            if edge {
                 for dy in -2..=2 {
                     for dx in -2..=2 {
                         let px = (x + dx).clamp(0, PARITY_WIDTH as i32 - 1) as u32;
@@ -690,7 +724,8 @@ fn write_png(path: &Path, pixels: &[u8]) {
     encoder.write_header().expect("a PNG header").write_image_data(pixels).expect("PNG pixels");
 }
 
-fn parity_failure(name: &str, overlay: &[u8], tsx: &[u8]) -> Option<String> {
+fn parity_failure(case: &Case, overlay: &[u8], tsx: &[u8]) -> Option<String> {
+    let name = case.name;
     if let Some(dir) = std::env::var_os("PARITY_DUMP") {
         let dir = PathBuf::from(dir);
         std::fs::create_dir_all(&dir).expect("the dump directory");
@@ -722,8 +757,9 @@ fn parity_failure(name: &str, overlay: &[u8], tsx: &[u8]) -> Option<String> {
         }
     }
     let mean = total as f64 / (PARITY_WIDTH * PARITY_HEIGHT * 3) as f64;
-    if mean > 1.5 {
-        return Some(format!("{name}: mean channel difference {mean:.3}"));
+    let limit = if case.tight { 0.1 } else { 1.5 };
+    if mean > limit {
+        return Some(format!("{name}: mean channel difference {mean:.3} over {limit}"));
     }
     (worst > 12)
         .then(|| format!("{name}: pixel {worst_at:?} differs by {worst} outside edges; offenders {offenders:?}"))
@@ -746,7 +782,7 @@ fn parity_the_overlay_and_the_exported_tsx_paint_the_same_pixels() {
         let frame = index as u32 * PARITY_SPAN + case.local;
         let tsx = decode_png(&dir.path().join("frames").join(format!("frame-{:05}.png", frame))).2;
         let overlay = overlay_pixels(dir.path(), &document, frame);
-        failures.extend(parity_failure(case.name, &overlay, &tsx));
+        failures.extend(parity_failure(case, &overlay, &tsx));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

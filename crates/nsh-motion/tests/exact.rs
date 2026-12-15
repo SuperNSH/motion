@@ -459,6 +459,42 @@ fn saved_props_land_next_to_the_entry_or_in_the_props_file_and_never_outside() {
 }
 
 #[test]
+fn a_plain_restart_loads_the_saved_props_and_a_props_flag_wins() {
+    let dir = scratch("saved-props");
+    let entry = entry_in(dir.path());
+    let (server, _) = start(&entry);
+    let saved = json!({ "title": "From the file", "count": 3 });
+    let body = json!({ "composition": COMPOSITION, "props": saved }).to_string();
+    let reply = post(server.port(), "/api/props/save", &body);
+    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    server.shutdown();
+    let file = dir.path().join("animated.props.json");
+    let before = std::fs::metadata(&file).expect("the saved file").modified().expect("a modification time");
+
+    let preview = spawn_preview(&entry);
+    let state = wait_for(preview.port, |state| state["props"] == saved);
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(get(preview.port, "/api/state").json()["props"], saved, "a plain restart loads the saved file");
+    let notes = preview.end();
+    assert!(notes.contains("note: loaded props from animated.props.json"), "{notes}");
+    assert_eq!(
+        std::fs::metadata(&file).expect("the saved file").modified().expect("a modification time"),
+        before,
+        "startup writes nothing"
+    );
+
+    let mut options = ExactOptions::new(&entry);
+    options.props = Some(json!({ "title": "From the flag" }));
+    let (server, _) = start_with(options);
+    assert_eq!(
+        get(server.port(), "/api/state").json()["props"],
+        json!({ "title": "From the flag" }),
+        "--props wins over the saved file"
+    );
+    server.shutdown();
+}
+
+#[test]
 fn a_render_request_is_refused_outside_the_project_or_out_of_shape() {
     let dir = scratch("render-refused");
     let (server, _) = start(&entry_in(dir.path()));
@@ -2283,6 +2319,39 @@ fn a_render_takes_a_preset_a_quality_and_mute_and_refuses_an_existing_output() {
 }
 
 #[test]
+fn a_render_for_a_codec_without_presets_drops_the_preset_and_the_quality() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("render-presets");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let ask = |fields: Value| {
+        let mut body = json!({ "composition": COMPOSITION, "output": "out/clip.mov", "codec": "prores4444", "frames": { "first": 0, "last": 1 } });
+        for (key, value) in fields.as_object().expect("fields") {
+            body[key] = value.clone();
+        }
+        post(port, "/api/render", &body.to_string())
+    };
+    assert_eq!(ask(json!({ "preset": "turbo" })).status, 400, "the preset is still checked");
+    assert_eq!(ask(json!({ "crf": 52 })).status, 400, "the quality is still checked");
+    assert_eq!(get(port, "/api/render/status").json()["state"], "idle", "nothing started");
+    let started = ask(json!({ "preset": "veryslow", "crf": 18 }));
+    assert_eq!(started.status, 202, "{}", String::from_utf8_lossy(&started.body));
+    let echoed = started.json();
+    assert_eq!(
+        (echoed["preset"].clone(), echoed["crf"].clone()),
+        (Value::Null, Value::Null),
+        "ProRes takes neither: {echoed}"
+    );
+    let status = wait_render(port);
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!((status["preset"].clone(), status["crf"].clone()), (Value::Null, Value::Null));
+    assert!(std::fs::metadata(dir.path().join("out/clip.mov")).expect("the render").len() > 14);
+    server.shutdown();
+}
+
+#[test]
 fn a_check_can_be_cancelled_frames_can_hide_layers_and_fonts_are_served() {
     let dir = scratch("check-cancel");
     let (server, version) = start(&long_composition(dir.path(), 3000));
@@ -2502,4 +2571,109 @@ fn recv_timeout<T>(receiver: &mpsc::Receiver<T>, what: &str) -> T {
     receiver
         .recv_timeout(Duration::from_secs(60))
         .unwrap_or_else(|error| panic!("{what} was not announced within a minute: {error}"))
+}
+
+struct Preview {
+    child: std::process::Child,
+    port: u16,
+    notes: thread::JoinHandle<String>,
+}
+
+fn spawn_preview(entry: &Path) -> Preview {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
+        .args(["preview", "--exact", "--no-open", "--renderer", "gpu", "--port", "0"])
+        .arg(entry)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the preview starts");
+    let stdout = child.stdout.take().expect("stdout");
+    let (announced, ready) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("preview: http://127.0.0.1:")
+                && let Ok(port) = rest.split(' ').next().unwrap_or("").trim_end_matches('/').parse()
+            {
+                let _ = announced.send(port);
+            }
+        }
+    });
+    let stderr = child.stderr.take().expect("stderr");
+    let notes = thread::spawn(move || {
+        let mut notes = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            notes.push_str(&line);
+            notes.push('\n');
+        }
+        notes
+    });
+    let port = recv_timeout(&ready, "the preview's address");
+    Preview { child, port, notes }
+}
+
+impl Preview {
+    fn end(mut self) -> String {
+        assert_eq!(unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGINT) }, 0);
+        let status = self.child.wait().expect("the preview ends");
+        assert!(status.success(), "a clean stop: {status}");
+        self.notes.join().expect("the stderr reader ends with the process")
+    }
+}
+
+const WARNING_ENTRY: &str = r##"import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+
+console.warn("studio warning one");
+console.warn("studio warning two");
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#101820" }}>
+      <View style={{ position: "absolute", left: frame() * 4, top: 20, width: 24, height: 24, backgroundColor: "#38bdf8" }} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="animated" width={240} height={120} fps={30} durationInFrames={48} component={Scene} />);
+"##;
+
+#[test]
+fn a_console_line_is_reported_once_per_build_version() {
+    let dir = scratch("console");
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(&entry, WARNING_ENTRY).expect("writes the entry");
+    let preview = spawn_preview(&entry);
+    let port = preview.port;
+    let state = wait_for(port, |state| state["compositions"].as_array().is_some_and(|list| !list.is_empty()));
+    assert!(state["error"].is_null(), "{state}");
+    let version = state["version"].as_u64().expect("a version");
+    let (one, two) = ("warning: studio warning one", "warning: studio warning two");
+    let console = || -> Vec<String> {
+        let state = get(port, "/api/state").json();
+        assert_eq!(state["consoleTotal"], json!(2), "two lines, however many engines ran: {state}");
+        state["console"].as_array().expect("lines").iter().map(|line| line.as_str().expect("text").to_owned()).collect()
+    };
+    assert_eq!(console(), vec![one.to_owned(), two.to_owned()], "the build's engine logs the module once");
+    let frame = |frame: u32, scale: f32, what: &str| {
+        let reply = get(port, &format!("/frame/{version}/{COMPOSITION}/{frame}.jpg?scale={scale}"));
+        assert_eq!(reply.status, 200, "{what}: {}", String::from_utf8_lossy(&reply.body));
+    };
+    for (restarts, what, frame_number, scale) in [(1, "the stage engine", 5, 0.5), (2, "a scale change", 5, 1.0)] {
+        frame(frame_number, scale, what);
+        assert_eq!(
+            console(),
+            vec![format!("{one} (x{})", restarts + 1), format!("{two} (x{})", restarts + 1)],
+            "{what} restarts an engine: counted, not repeated"
+        );
+    }
+    frame(30, 0.5, "forward");
+    frame(2, 0.5, "a backward seek");
+    assert_eq!(
+        console(),
+        vec![format!("{one} (x4)"), format!("{two} (x4)")],
+        "the backward seek's engine is counted too"
+    );
+    let notes = preview.end();
+    assert_eq!(notes.matches("studio warning one").count(), 1, "stderr keeps one line per message: {notes}");
 }

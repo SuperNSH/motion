@@ -56,6 +56,7 @@ const MAX_CHECKPOINTS: usize = 8;
 const LOOKBEHIND_FRAMES: u32 = 16;
 const CHECKPOINT_MIN_DURATION: u32 = 32;
 const CHECKPOINT_CHUNK: u32 = 8;
+const CHECKPOINT_QUIET: Duration = Duration::from_millis(150);
 
 const JPEG_QUALITY: u8 = 85;
 
@@ -201,6 +202,8 @@ impl Server {
             edits_version: Arc::new(AtomicU64::new(0)),
             check: Arc::new(Mutex::new(CheckTask::default())),
             check_thread: Mutex::new(None),
+            console: Mutex::new(Console::default()),
+            console_since: AtomicU64::new(0),
         });
         let accept = {
             let shared = shared.clone();
@@ -342,6 +345,8 @@ struct Shared {
     edits_version: Arc<AtomicU64>,
     check: Arc<Mutex<CheckTask>>,
     check_thread: Mutex<Option<JoinHandle<()>>>,
+    console: Mutex<Console>,
+    console_since: AtomicU64,
     audio_ready: Condvar,
     audio_serial: AtomicU64,
     gpu: Arc<nsh_render::Gpu>,
@@ -366,6 +371,55 @@ struct ErrorInfo {
     code: &'static str,
     message: String,
     frame: Option<Value>,
+}
+
+#[derive(Default)]
+struct Console {
+    version: u64,
+    lines: Vec<(String, u64)>,
+    consumed: u64,
+}
+
+fn console_json(shared: &Shared, version: u64) -> (u64, Vec<String>) {
+    let (total, recent) = crate::app_log::recent_lines();
+    let mut console = lock(&shared.console);
+    if console.version != version {
+        *console = Console { version, lines: Vec::new(), consumed: shared.console_since.load(Ordering::SeqCst) };
+    }
+    for text in recent_pushes(&recent, total.saturating_sub(console.consumed)) {
+        match console.lines.iter_mut().find(|(seen, _)| *seen == text) {
+            Some(entry) => entry.1 += 1,
+            None => console.lines.push((text, 1)),
+        }
+    }
+    console.consumed = total;
+    (
+        console.lines.len() as u64,
+        console
+            .lines
+            .iter()
+            .map(|(line, count)| if *count > 1 { format!("{line} (x{count})") } else { line.clone() })
+            .collect(),
+    )
+}
+
+fn recent_pushes(recent: &[String], mut count: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in recent.iter().rev() {
+        if count == 0 {
+            break;
+        }
+        let (text, repeats) = line
+            .strip_suffix(')')
+            .and_then(|body| body.rsplit_once(" (x"))
+            .and_then(|(text, repeats)| repeats.parse::<u64>().ok().map(|repeats| (text, repeats)))
+            .unwrap_or((line.as_str(), 1));
+        let take = count.min(repeats);
+        count -= take;
+        out.extend(std::iter::repeat_n(text.to_owned(), take as usize));
+    }
+    out.reverse();
+    out
 }
 
 #[derive(Clone)]
@@ -666,6 +720,7 @@ fn stage_stopped() -> Failure {
 }
 
 fn rebuild(shared: &Shared) -> Result<Built, Error> {
+    shared.console_since.store(crate::app_log::recent_lines().0, Ordering::SeqCst);
     let props = current_props(shared);
     build(&shared.entry, props.as_ref(), shared.composition.as_deref(), &shared.extensions)
 }
@@ -674,9 +729,33 @@ fn current_props(shared: &Shared) -> Option<Value> {
     lock(&shared.props).clone()
 }
 
+fn load_saved_props(shared: &Shared) {
+    if current_props(shared).is_some() {
+        return;
+    }
+    let Some(composition) = selected_composition(shared) else { return };
+    let relative = format!("{composition}.props.json");
+    let real = std::fs::canonicalize(shared.root.join(&relative)).ok().filter(|real| real.starts_with(&shared.root));
+    let Some(real) = real else { return };
+    let loaded = std::fs::read_to_string(&real)
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, error.to_string()))
+        .and_then(|text| props_from_text(&text));
+    match loaded {
+        Ok(props) => {
+            *lock(&shared.props) = Some(props);
+            publish(shared, rebuild(shared));
+            let _ = writeln!(std::io::stderr(), "note: loaded props from {relative}");
+        }
+        Err(failure) => {
+            let _ = writeln!(std::io::stderr(), "note: {relative} was not loaded: {}", failure.message);
+        }
+    }
+}
+
 fn watch_loop(shared: &Shared) {
     let mut last = snapshot(&shared.entry);
     publish(shared, rebuild(shared));
+    load_saved_props(shared);
     let mut changed: Vec<PathBuf> = Vec::new();
     let mut changed_at: Option<Instant> = None;
     while !shared.stop.is_cancelled() {
@@ -1484,7 +1563,7 @@ fn state_json(shared: &Shared) -> Value {
             })
         })
         .collect();
-    let (console_total, console) = crate::app_log::recent_lines();
+    let (console_total, console) = console_json(shared, state.version);
     json!({
         "version": state.version,
         "entry": shared.entry.display().to_string(),
@@ -1626,6 +1705,10 @@ const RENDER_PRESETS: [nsh_media::Preset; 9] = [
 ];
 const PRESET_NAMES: &str = "ultrafast, superfast, veryfast, faster, fast, medium, slow, slower or veryslow";
 
+fn takes_preset(codec: Codec) -> bool {
+    matches!(codec, Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Av1)
+}
+
 const RENDER_CODECS: [RenderCodec; 5] = [
     ("h264", Codec::H264, &["mp4", "mov", "mkv"]),
     ("hevc", Codec::Hevc, &["mp4", "mov", "mkv"]),
@@ -1691,6 +1774,7 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
             return Err(bad(format!("{name} must be true or false")));
         }
     }
+    let (preset, crf) = if takes_preset(codec) { (preset, crf) } else { (None, None) };
     let muted = field("muted").and_then(Value::as_bool).unwrap_or(false);
     let overwrite = field("overwrite").and_then(Value::as_bool).unwrap_or(false);
     let props = match field("props") {
@@ -3340,8 +3424,7 @@ fn run_stage(job: StageJob) {
             worker.prefetch_one(&requests, &mut queue);
             continue;
         }
-        if worker.checkpoint_due() {
-            worker.checkpoint_step(&requests, &mut queue);
+        if worker.build_checkpoints(&requests, &mut queue) {
             continue;
         }
         match requests.recv_timeout(IDLE_WAIT) {
@@ -3513,6 +3596,7 @@ struct Worker {
     stepped_cache: SteppedCache,
     cached_painter: Option<(Arc<FontRegistry>, FramePainter)>,
     last: Option<Wanted>,
+    answered_at: Option<Instant>,
     prefetch_next: u32,
     #[cfg(test)]
     stats: WorkerStats,
@@ -3549,6 +3633,7 @@ impl Worker {
             stepped_cache: SteppedCache::new(STEPPED_CACHE_BYTES, STEPPED_CACHE_ENTRIES),
             cached_painter: None,
             last: None,
+            answered_at: None,
             prefetch_next: 0,
             #[cfg(test)]
             stats: WorkerStats::default(),
@@ -3640,27 +3725,27 @@ impl Worker {
             format: request.format,
             hidden: request.hidden.clone(),
         });
+        self.answered_at = Some(Instant::now());
         self.prefetch_next = request.frame + 1;
         Ok(bytes)
     }
 
     fn take_engine(&mut self, frame: u32, scale: f32) -> Result<Engine, Error> {
         let scale_bits = scale.to_bits();
-        if self.engines.iter().any(|engine| engine.scale_bits != scale_bits) {
-            self.engines.clear();
-        }
-        if self.checkpoint_builder.as_ref().is_some_and(|(_, engine)| engine.scale_bits != scale_bits) {
-            self.checkpoint_builder = None;
-        }
+        self.park_builder_of_other_scale(scale_bits);
         let pool_best = self
             .engines
             .iter()
             .enumerate()
-            .filter(|(_, engine)| engine.next <= frame)
+            .filter(|(_, engine)| engine.scale_bits == scale_bits && engine.next <= frame)
             .max_by_key(|(_, engine)| engine.next)
             .map(|(index, engine)| (index, engine.next));
-        let builder_next =
-            self.checkpoint_builder.as_ref().map(|(_, engine)| engine.next).filter(|&next| next <= frame);
+        let builder_next = self
+            .checkpoint_builder
+            .as_ref()
+            .filter(|(_, engine)| engine.scale_bits == scale_bits)
+            .map(|(_, engine)| engine.next)
+            .filter(|&next| next <= frame);
         let engine = match (pool_best, builder_next) {
             (Some((_, pool_next)), Some(builder_n)) if builder_n > pool_next => {
                 self.checkpoint_builder.take().expect("builder").1
@@ -3678,12 +3763,23 @@ impl Worker {
         Ok(engine)
     }
 
+    fn park_builder_of_other_scale(&mut self, scale_bits: u32) {
+        if self.checkpoint_builder.as_ref().is_some_and(|(_, engine)| engine.scale_bits != scale_bits)
+            && let Some((_, engine)) = self.checkpoint_builder.take()
+        {
+            self.park_engine(engine);
+        }
+    }
+
     fn park_engine(&mut self, engine: Engine) {
         if engine.next >= self.duration {
             return;
         }
         let active_next = engine.next;
-        if let Some(existing) = self.engines.iter().position(|other| other.next == active_next) {
+        let scale_bits = engine.scale_bits;
+        if let Some(existing) =
+            self.engines.iter().position(|other| other.next == active_next && other.scale_bits == scale_bits)
+        {
             self.engines[existing] = engine;
             return;
         }
@@ -3833,8 +3929,20 @@ impl Worker {
         self.last.as_ref().is_some_and(|last| {
             self.duration > CHECKPOINT_MIN_DURATION
                 && (self.checkpoint_builder.is_some()
-                    || next_checkpoint_target(&self.engines, last.frame, self.duration).is_some())
+                    || next_checkpoint_target(&self.engines, last.scale.to_bits(), last.frame, self.duration).is_some())
         })
+    }
+
+    fn quiet(&self) -> bool {
+        self.answered_at.is_none_or(|at| at.elapsed() >= CHECKPOINT_QUIET)
+    }
+
+    fn build_checkpoints(&mut self, requests: &Receiver<Request>, queue: &mut Vec<Request>) -> bool {
+        if !self.checkpoint_due() || (self.checkpoint_builder.is_none() && !self.quiet()) {
+            return false;
+        }
+        self.checkpoint_step(requests, queue);
+        true
     }
 
     fn checkpoint_step(&mut self, requests: &Receiver<Request>, queue: &mut Vec<Request>) {
@@ -3843,9 +3951,7 @@ impl Worker {
             return;
         };
         let scale_bits = last.scale.to_bits();
-        if self.checkpoint_builder.as_ref().is_some_and(|(_, engine)| engine.scale_bits != scale_bits) {
-            self.checkpoint_builder = None;
-        }
+        self.park_builder_of_other_scale(scale_bits);
         let (target, mut engine) = match self.checkpoint_builder.take() {
             Some((target, engine)) => {
                 if target >= last.frame || engine.next > target {
@@ -3855,7 +3961,7 @@ impl Worker {
                 (target, engine)
             }
             None => {
-                let Some(target) = next_checkpoint_target(&self.engines, last.frame, self.duration) else {
+                let Some(target) = next_checkpoint_target(&self.engines, scale_bits, last.frame, self.duration) else {
                     return;
                 };
                 match Engine::start(self, last.scale) {
@@ -3904,8 +4010,13 @@ fn pick_eviction_index(engines: &[Engine], active_next: u32, duration: u32) -> O
         if engine.next == active_next {
             continue;
         }
-        let left = if index == 0 { 0 } else { engines[index - 1].next };
-        let right = if index + 1 == engines.len() { duration } else { engines[index + 1].next };
+        let scale_bits = engine.scale_bits;
+        let left =
+            engines[..index].iter().rev().find(|other| other.scale_bits == scale_bits).map_or(0, |other| other.next);
+        let right = engines[index + 1..]
+            .iter()
+            .find(|other| other.scale_bits == scale_bits)
+            .map_or(duration, |other| other.next);
         let gap = right.saturating_sub(left);
         if best.is_none_or(|(best_gap, _)| gap < best_gap) {
             best = Some((gap, index));
@@ -3914,14 +4025,14 @@ fn pick_eviction_index(engines: &[Engine], active_next: u32, duration: u32) -> O
     best.map(|(_, index)| index)
 }
 
-fn next_checkpoint_target(engines: &[Engine], last_frame: u32, duration: u32) -> Option<u32> {
+fn next_checkpoint_target(engines: &[Engine], scale_bits: u32, last_frame: u32, duration: u32) -> Option<u32> {
     if last_frame < CHECKPOINT_MIN_DURATION || engines.len() >= MAX_CHECKPOINTS.saturating_sub(1) {
         return None;
     }
     let stride = (duration / (MAX_CHECKPOINTS as u32 - 1)).max(CHECKPOINT_MIN_DURATION);
     let mut points = Vec::with_capacity(engines.len() + 2);
     points.push(0);
-    for engine in engines {
+    for engine in engines.iter().filter(|engine| engine.scale_bits == scale_bits) {
         if engine.next > 0 && engine.next < last_frame {
             points.push(engine.next);
         }
@@ -4684,8 +4795,91 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
     #[test]
     fn checkpoint_target_splits_largest_gap_toward_last_frame() {
         let engines = Vec::<Engine>::new();
-        assert_eq!(next_checkpoint_target(&engines, 20, 120), None);
-        assert_eq!(next_checkpoint_target(&engines, 90, 120), Some(45));
+        let half = 0.5f32.to_bits();
+        assert_eq!(next_checkpoint_target(&engines, half, 20, 120), None);
+        assert_eq!(next_checkpoint_target(&engines, half, 90, 120), Some(45));
+    }
+
+    #[test]
+    fn a_scale_change_keeps_the_other_scales_engines_parked() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = anim_entry(dir.path());
+        let (mut forward, _tx_fwd, rx_fwd) = test_worker(&entry, "anim", 48);
+        let expected: Vec<Vec<u8>> = (0..12u32).map(|frame| ask_worker(&mut forward, &rx_fwd, frame, 0.5)).collect();
+
+        let (mut worker, _tx, rx) = test_worker(&entry, "anim", 48);
+        let (half, full) = (0.5f32.to_bits(), 1.0f32.to_bits());
+        ask_worker(&mut worker, &rx, 0, 0.5);
+        assert_eq!(parked(&worker), vec![(1, half)]);
+        ask_worker(&mut worker, &rx, 10, 1.0);
+        assert_eq!(worker.stats.engine_starts, 2);
+        assert_eq!(parked(&worker), vec![(1, half), (11, full)], "the zoom drops no engine: {:?}", parked(&worker));
+        for frame in [3u32, 8, 11] {
+            let actual = ask_worker(&mut worker, &rx, frame, 0.5);
+            assert_eq!(
+                decode_rgba(&actual),
+                decode_rgba(&expected[frame as usize]),
+                "frame {frame} from the parked engine"
+            );
+            assert_eq!(actual, expected[frame as usize], "frame {frame} png");
+        }
+        assert_eq!(worker.stats.engine_starts, 2, "zooming back restarts nothing: {:?}", worker.stats);
+        assert_eq!(parked(&worker), vec![(11, full), (12, half)]);
+    }
+
+    fn parked(worker: &Worker) -> Vec<(u32, u32)> {
+        worker.engines.iter().map(|engine| (engine.next, engine.scale_bits)).collect()
+    }
+
+    #[test]
+    fn eviction_picks_the_smallest_gap_within_an_engines_own_scale() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = anim_entry(dir.path());
+        let (worker, _tx, _rx) = test_worker(&entry, "anim", 48);
+        let mut engines = Vec::new();
+        for (scale, next) in [(0.5, 10u32), (1.0, 12), (0.5, 14)] {
+            let mut engine = Engine::start(&worker, scale).expect("an engine");
+            engine.next = next;
+            engines.push(engine);
+        }
+        assert_eq!(pick_eviction_index(&engines, 14, 48), Some(0), "a lone full-scale engine spans the whole timeline");
+        engines[1].scale_bits = 0.5f32.to_bits();
+        assert_eq!(pick_eviction_index(&engines, 14, 48), Some(1), "within one scale the tightest gap goes");
+    }
+
+    #[test]
+    fn the_checkpoint_builder_starts_once_the_stage_is_quiet() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = anim_entry(dir.path());
+        let (mut worker, _tx, rx) = test_worker(&entry, "anim", 48);
+        let mut queue = Vec::new();
+        assert!(!worker.build_checkpoints(&rx, &mut queue), "nothing to checkpoint before a request");
+        ask_worker(&mut worker, &rx, 36, 0.5);
+        assert!(worker.checkpoint_due(), "a gap is open after frame 36");
+        assert!(!worker.build_checkpoints(&rx, &mut queue), "a stage that just answered is not quiet");
+        assert!(worker.checkpoint_builder.is_none() && worker.stats.engine_starts == 1, "{:?}", worker.stats);
+        worker.answered_at = Some(Instant::now() - CHECKPOINT_QUIET);
+        assert!(worker.build_checkpoints(&rx, &mut queue));
+        assert_eq!(worker.stats.engine_starts, 2, "the builder starts once the stage went quiet: {:?}", worker.stats);
+        assert!(worker.checkpoint_builder.is_some());
+        assert!(worker.build_checkpoints(&rx, &mut queue), "a builder in progress is not held back");
+        assert_eq!(worker.stats.engine_starts, 2, "the next chunk continues the same builder: {:?}", worker.stats);
+        let (target, engine) = worker.checkpoint_builder.as_ref().expect("the builder keeps going");
+        assert_eq!((*target, engine.next), (18, 16), "two chunks of eight steps from frame 0");
+    }
+
+    #[test]
+    fn recent_pushes_unfold_the_ring_oldest_first() {
+        let ring = vec!["a".to_owned(), "b (x3)".to_owned(), "a (x2)".to_owned()];
+        assert_eq!(recent_pushes(&ring, 0), Vec::<String>::new());
+        assert_eq!(recent_pushes(&ring, 2), vec!["a", "a"]);
+        assert_eq!(recent_pushes(&ring, 3), vec!["b", "a", "a"]);
+        assert_eq!(recent_pushes(&ring, 99), vec!["a", "b", "b", "b", "a", "a"], "only what the ring holds");
+        assert_eq!(
+            recent_pushes(&["cost (x40) euros".to_owned()], 1),
+            vec!["cost (x40) euros"],
+            "a message that merely looks counted stays whole"
+        );
     }
 
     fn test_worker(entry: &Path, composition: &str, duration: u32) -> (Worker, Sender<Request>, Receiver<Request>) {
