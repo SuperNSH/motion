@@ -1,0 +1,143 @@
+import { mount, Text, View, type JSX } from "nsh";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "../../../../tsx/index.tsx";
+
+import "../../../../tsx/preview.ts";
+import { previewState } from "../../../../tsx/preview.ts";
+import { setPreviewView } from "../../../../tsx/host";
+import { createStudioStore, saveStudioSidecar, type StudioStore } from "../../../../tsx/native-studio-store";
+import { StudioStage } from "../../../../tsx/native-studio-stage";
+import { ShortcutsModal, shortcutsOpen, useStudioShortcuts } from "../../../../tsx/native-studio-shortcuts";
+import { INK, LABEL, StudioButton } from "../../../../tsx/native-studio-ui";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0b1220", alignItems: "center", justifyContent: "center" }}>
+      <Text style={{ color: "#f8fafc", fontSize: 40 }}>{`scene one ${frame()}`}</Text>
+      <Sequence from={20} durationInFrames={20} name="scene-two">
+        <AbsoluteFill style={{ backgroundColor: "#1e1b4b", alignItems: "center", justifyContent: "center" }}>
+          <Text style={{ color: "#f8fafc", fontSize: 40 }}>scene two</Text>
+        </AbsoluteFill>
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+const store = createStudioStore(previewState, { load: false });
+
+function addAnimatedText(): void {
+  store.dispatch({ type: "ADD_LAYER", kind: "text" });
+  const layer = store.layers().find((item) => item.id === "layer-1");
+  if (layer === undefined) return;
+  store.dispatch({ type: "SET_KEYFRAME", id: layer.id, prop: "x", frame: 0, value: 0 });
+  store.dispatch({ type: "SET_KEYFRAME", id: layer.id, prop: "x", frame: 30, value: 200, easing: "easeOut" });
+  store.dispatch({ type: "SET_TRANSITION", id: layer.id, edge: "in", transition: { kind: "fade", duration: 10, easing: "linear" } });
+}
+
+function Controls(props: { store: StudioStore }) {
+  const store = props.store;
+  const state = store.state;
+  const seek = (frame: number) => store.dispatch({ type: "SEEK", frame });
+  const tool = (name: "select" | "text" | "shape" | "badge" | "hand" | "razor") => store.dispatch({ type: "SELECT_TOOL", tool: name });
+  const addShape = (shape: "star" | "arrow" | "ellipse" | "triangle", box: { x: number; y: number; width: number; height: number }, outline = false): void => {
+    store.dispatch({ type: "ADD_LAYER", kind: "shape" });
+    const added = store.layers().at(-1);
+    if (added === undefined) return;
+    const fill = outline ? { fill: null, stroke: "#ffffff", strokeWidth: 4 } : {};
+    store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { shape, ...box, box: fill } });
+  };
+  const button = (label: string, run: () => void, width?: number): JSX.Element => (
+    <StudioButton label={label} onPress={run} width={width}>
+      {label}
+    </StudioButton>
+  );
+  return (
+    <View style={{ gap: 6 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        {button("Jump to end", () => seek(59), 84)}
+        {button("Jump to start", () => seek(0), 84)}
+        {button("Next frame", () => seek(state().frame + 1), 80)}
+        {button("Previous frame", () => seek(state().frame - 1), 96)}
+        {button("Seek 15", () => seek(15), 60)}
+        {button("100% zoom", () => store.dispatch({ type: "SET_ZOOM", zoom: 1 }), 80)}
+        {button("Fit zoom", () => store.dispatch({ type: "SET_ZOOM", zoom: "fit" }), 70)}
+        {button("Select tool", () => tool("select"), 80)}
+        {button("Text tool", () => tool("text"), 74)}
+        {button("Shape tool", () => tool("shape"), 84)}
+        {button("Badge tool", () => tool("badge"), 84)}
+        {button("Hand tool", () => tool("hand"), 80)}
+        {button("Razor tool", () => tool("razor"), 84)}
+        {button("? Shortcuts", () => shortcutsOpen.set(true), 84)}
+      </View>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        {button("Add animated text", addAnimatedText, 120)}
+        {button("Add text layer", () => store.dispatch({ type: "ADD_LAYER", kind: "text" }), 104)}
+        {button("Add shape layer", () => store.dispatch({ type: "ADD_LAYER", kind: "shape" }), 106)}
+        {button("Add badge layer", () => store.dispatch({ type: "ADD_LAYER", kind: "badge" }), 106)}
+        {button("Lock selected", () => {
+          for (const id of store.selection()) store.dispatch({ type: "TOGGLE_LOCK", id });
+        }, 96)}
+        {button("Add star shape", () => addShape("star", { x: 16, y: 16, width: 72, height: 72 }), 104)}
+        {button("Add arrow shape", () => addShape("arrow", { x: 100, y: 112, width: 200, height: 28 }), 110)}
+        {button("Add ellipse shape", () => addShape("ellipse", { x: 212, y: 20, width: 96, height: 68 }), 116)}
+        {button("Add outlined triangle", () => addShape("triangle", { x: 20, y: 96, width: 70, height: 56 }, true), 150)}
+        {button("Save sidecar", () => {
+          void saveStudioSidecar(store);
+        }, 96)}
+      </View>
+    </View>
+  );
+}
+
+function Readout(props: { store: StudioStore }) {
+  const store = props.store;
+  const state = store.state;
+  const number = (value: number): string => String(Number(value.toFixed(3)));
+  const cell = (label: string, id: string, text: () => string): JSX.Element => (
+    <View style={{ flexDirection: "row", gap: 4, alignItems: "baseline" }}>
+      <Text style={{ ...LABEL, lineHeight: 14 }}>{label}</Text>
+      <Text testID={id} style={{ color: INK.text, fontSize: 11, lineHeight: 14, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>
+        {text()}
+      </Text>
+    </View>
+  );
+  return (
+    <View style={{ height: 50, flexDirection: "row", flexWrap: "wrap", alignContent: "flex-start", columnGap: 14, rowGap: 2 }}>
+      {cell("frame", "harness-frame", () => String(state().frame))}
+      {cell("playing", "harness-playing", () => String(state().playing))}
+      {cell("loop", "harness-loop", () => String(state().loop))}
+      {cell("in", "harness-in", () => String(state().inFrame ?? ""))}
+      {cell("out", "harness-out", () => String(state().outFrame ?? ""))}
+      {cell("markers", "harness-markers", () => store.markers().map((marker) => marker.frame).join(","))}
+      {cell("selection", "harness-selection", () => store.selection().join(","))}
+      {cell("layers", "harness-layers", () => String(store.layers().length))}
+      {cell("order", "harness-order", () => store.layers().map((layer) => layer.id).join(","))}
+      {cell("tool", "harness-tool", () => store.tool())}
+      {cell("tab", "harness-tab", () => store.activeTab())}
+      {cell("undo", "harness-undo", () => String(state().undoStack.length))}
+      {cell("redo", "harness-redo", () => String(state().redoStack.length))}
+      {cell("dirty", "harness-dirty", () => String(store.dirty()))}
+      {cell("zoom", "harness-zoom", () => String(store.zoom()))}
+      {cell("save", "harness-save", () => `${store.saveStatus()} ${store.saveError() ?? ""}`)}
+      <Each of={store.layers()} key={(layer) => layer.id}>
+        {(layer) => cell(layer().id, `harness-layer-${layer().id}`, () => [layer().x, layer().y, layer().width, layer().height, layer().rotation].map(number).join(","))}
+      </Each>
+    </View>
+  );
+}
+
+function Harness() {
+  useStudioShortcuts(store);
+  return (
+    <View style={{ flex: 1, padding: 12, gap: 8 }}>
+      <StudioStage store={store} style={{ flex: 1 }} />
+      <Readout store={store} />
+      <Controls store={store} />
+      <If when={shortcutsOpen()}>{() => <ShortcutsModal onClose={() => shortcutsOpen.set(false)} />}</If>
+    </View>
+  );
+}
+
+setPreviewView(() => <Harness />);
+
+mount(() => <Composition id="main" width={320} height={180} fps={30} durationInFrames={60} component={Scene} />);

@@ -1,0 +1,490 @@
+import { expect, open, test, type App } from "nsh/test";
+import { applyResize, arrowPath, rotationFor, shapePath, snapOffset, stagePlacement, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
+import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
+
+const COMP = { width: 320, height: 180 };
+const HANDLES = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+
+async function stage(): Promise<App> {
+  return open("./stage.tsx", { width: 1175, height: 800, platform: "macos" });
+}
+
+const text = (app: App, selector: string): string => app.accessibility(selector)?.name ?? "";
+const layer = (app: App, id: string): number[] => text(app, `id:harness-layer-layer-${id}`).split(",").map(Number);
+const near = (a: number, b: number, tolerance = 0.51): boolean => Math.abs(a - b) <= tolerance;
+const truthy = (values: boolean[]): boolean => values.every(Boolean);
+
+function caption(app: App): { tool: string; x: number; y: number } {
+  const [tool, at] = text(app, "id:stage-caption").split(" · ");
+  const [x, y] = (at ?? "").split(", ");
+  return { tool: tool ?? "", x: Number(x), y: Number(y) };
+}
+
+type Frame = { left: number; top: number; scale: number; width: number; height: number; stageWidth: number; stageHeight: number };
+
+function frame(app: App): Frame {
+  const stage = app.layout("id:stage");
+  const frame = app.layout("id:stage-frame");
+  expect(stage).not.toBeNull();
+  expect(frame).not.toBeNull();
+  return {
+    left: frame!.x - stage!.x,
+    top: frame!.y - stage!.y,
+    scale: frame!.width / COMP.width,
+    width: frame!.width,
+    height: frame!.height,
+    stageWidth: stage!.width,
+    stageHeight: stage!.height,
+  };
+}
+
+function unsupported(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "ERR_NSH_TEST_UNSUPPORTED" || (error instanceof Error && /UNSUPPORTED|unsupported here|runs headless, on/.test(error.message));
+}
+
+async function real(app: App): Promise<boolean> {
+  try {
+    await app.screenshot();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function shot(app: App, name: string): Promise<void> {
+  try {
+    await app.screenshot(`/tmp/nsh-native-pro-stage-${name}.png`);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
+  }
+}
+
+async function withShift(app: App, run: () => Promise<void>): Promise<boolean> {
+  try {
+    await app.keyboard.down("shift");
+  } catch (error) {
+    if (unsupported(error)) return false;
+    throw error;
+  }
+  try {
+    await run();
+  } finally {
+    await app.keyboard.up("shift");
+  }
+  return true;
+}
+
+async function dragAndHold(app: App, selector: string, x: number, y: number): Promise<boolean> {
+  try {
+    await app.dragAndHold(selector, { x, y });
+  } catch (error) {
+    if (unsupported(error)) return false;
+    throw error;
+  }
+  return true;
+}
+
+test("the stage renders the composition and overlays with keyframes and transitions live", async () => {
+  const app = await stage();
+  expect(app.shows("text:scene one 0")).toBe(true);
+  expect(app.count("id:overlay-layer-1")).toBe(0);
+  await app.press("label:Add animated text");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-selection")]).toEqual(["1", "layer-1"]);
+  const opacity = (): number => app.viewStyle("id:overlay-layer-1")?.effectiveOpacity ?? -1;
+  expect([frame(app).scale > 1, opacity() < 0.01]).toEqual([true, true]);
+  await app.press("label:100% zoom");
+  const f = frame(app);
+  const overlayLeft = (): number => app.layout("id:overlay-layer-1")!.x - app.layout("id:stage")!.x - f.left;
+  expect(overlayLeft()).toBeLessThan(1);
+  await app.press("label:Seek 15");
+  expect([near(overlayLeft(), 100), near(opacity(), 1, 0.001)]).toEqual([true, true]);
+  await shot(app, "animated");
+  await app.press("label:Jump to start");
+  for (let step = 0; step < 5; step++) await app.press("label:Next frame");
+  expect([text(app, "id:harness-frame"), near(opacity(), 0.5, 0.05), near(overlayLeft(), (200 * 5) / 30, 1)]).toEqual(["5", true, true]);
+});
+
+test("clicking an overlay selects it, shift extends the selection, and clicking empty stage clears it", async () => {
+  const app = await stage();
+  await app.press("label:Add animated text");
+  await app.press("label:Add badge layer");
+  await app.press("label:100% zoom");
+  expect(text(app, "id:harness-selection")).toBe("layer-2");
+  expect([app.count("id:handle-layer-2-nw"), app.count("id:handle-layer-1-nw")]).toEqual([1, 0]);
+  await app.press("id:overlay-layer-1");
+  expect(text(app, "id:harness-selection")).toBe("layer-1");
+  expect(app.accessibility("id:overlay-layer-1")?.label).toBe("Overlay Text 1");
+  const extended = await withShift(app, () => app.press("id:overlay-layer-2"));
+  if (extended) {
+    expect(text(app, "id:harness-selection")).toBe("layer-1,layer-2");
+    expect(app.count("id:gizmo-selection")).toBe(1);
+    expect(app.count("id:handle-selection-nw")).toBe(1);
+  }
+  const f = frame(app);
+  expect(f.top).toBeGreaterThan(8);
+  await app.press("id:stage", { position: { x: 4, y: 4 } });
+  expect([text(app, "id:harness-selection"), app.count("id:gizmo-selection"), app.count("id:handle-layer-2-nw")]).toEqual(["", 0, 0]);
+});
+
+test("dragging an overlay moves it by the drag distance, snaps to a guide within the margin, and undoes as one step", async () => {
+  const app = await stage();
+  await app.press("label:Add text layer");
+  await app.press("label:100% zoom");
+  const start = layer(app, "1");
+  const undo = Number(text(app, "id:harness-undo"));
+  await app.drag("id:overlay-layer-1", { x: 60 });
+  const moved = layer(app, "1");
+  expect([near(moved[0] - start[0], 60), near(moved[1], start[1]), text(app, "id:harness-undo")]).toEqual([true, true, String(undo + 1)]);
+  const held = await dragAndHold(app, "id:overlay-layer-1", -95, 0);
+  if (held) {
+    expect([app.count("id:snap-guide"), near(layer(app, "1")[0], 0)]).toEqual([2, true]);
+    await shot(app, "snap");
+    await app.drop();
+  } else {
+    await app.drag("id:overlay-layer-1", { x: -95 });
+  }
+  expect(near(layer(app, "1")[0], 0)).toBe(true);
+  expect(app.count("id:snap-guide")).toBe(0);
+  await app.keyboard.press("mod+z");
+  expect([near(layer(app, "1")[0], start[0] + 60), text(app, "id:harness-undo")]).toEqual([true, String(undo + 1)]);
+  await app.keyboard.press("mod+z");
+  expect([near(layer(app, "1")[0], start[0]), text(app, "id:harness-undo")]).toEqual([true, String(undo)]);
+});
+
+test("a selected layer shows 8 handles and a rotation handle; dragging se resizes and the rotation handle rotates", async () => {
+  const app = await stage();
+  await app.press("label:Add shape layer");
+  await app.press("label:100% zoom");
+  expect(HANDLES.map((name) => app.count(`id:handle-layer-1-${name}`))).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
+  expect(app.count("id:rotate-layer-1")).toBe(1);
+  const before = layer(app, "1");
+  await shot(app, "gizmo");
+  await app.drag("id:handle-layer-1-se", { x: 20, y: 10 });
+  const se = layer(app, "1");
+  expect(truthy([near(se[0], before[0]), near(se[1], before[1]), near(se[2], before[2] + 20), near(se[3], before[3] + 10)])).toBe(true);
+  await app.drag("id:handle-layer-1-nw", { x: 10, y: -10 });
+  const nw = layer(app, "1");
+  expect(truthy([near(nw[0], before[0] + 10), near(nw[1], before[1] - 10), near(nw[2], before[2] + 10), near(nw[3], before[3] + 20)])).toBe(true);
+  await app.drag("id:handle-layer-1-n", { x: 0, y: 400 });
+  const flat = layer(app, "1");
+  expect([near(flat[3], 1), near(flat[1] + 1, nw[1] + nw[3])]).toEqual([true, true]);
+  const centre = { x: flat[0] + flat[2] / 2, y: flat[1] + flat[3] / 2 };
+  const shifted = await withShift(app, () => app.drag("id:rotate-layer-1", { x: 40 }));
+  if (shifted) {
+    expect(layer(app, "1")[4]).toBe(60);
+    await app.keyboard.press("mod+z");
+  }
+  await app.drag("id:rotate-layer-1", { x: 40 });
+  expect(near(layer(app, "1")[4], rotationFor(centre, { x: centre.x + 40, y: flat[1] - 18 }), 1)).toBe(true);
+});
+
+test("locked layers are selectable but not draggable, and show an L badge when selected", async () => {
+  const app = await stage();
+  await app.press("label:Add text layer");
+  await app.press("label:100% zoom");
+  const before = layer(app, "1");
+  expect(app.count("id:locked-layer-1")).toBe(0);
+  await app.press("label:Lock selected");
+  expect(app.count("id:locked-layer-1")).toBe(1);
+  await app.drag("id:overlay-layer-1", { x: 50, y: 20 });
+  expect(truthy([near(layer(app, "1")[0], before[0]), near(layer(app, "1")[1], before[1])])).toBe(true);
+  await app.keyboard.press("escape");
+  expect(text(app, "id:harness-selection")).toBe("");
+  await app.press("id:overlay-layer-1");
+  expect(text(app, "id:harness-selection")).toBe("layer-1");
+  await shot(app, "locked");
+});
+
+test("the text, shape and badge tools place a layer centred at the click and return to the select tool", async () => {
+  const app = await stage();
+  await app.press("label:100% zoom");
+  const click = (x: number, y: number): Promise<void> => {
+    const current = frame(app);
+    return app.press("id:stage", { position: { x: Math.round(current.left + x), y: Math.round(current.top + y) } });
+  };
+  await app.press("label:Text tool");
+  expect(text(app, "id:harness-tool")).toBe("text");
+  await click(200, 40);
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-tool"), text(app, "id:harness-selection"), app.count("id:overlay-layer-1")]).toEqual(["1", "select", "layer-1", 1]);
+  const title = layer(app, "1");
+  expect(truthy([near(title[0], 200 - title[2] / 2, 1.5), near(title[1], 40 - title[3] / 2, 1.5)])).toBe(true);
+  await app.press("label:Shape tool");
+  await click(60, 120);
+  const rect = layer(app, "2");
+  expect([text(app, "id:harness-tool"), truthy([near(rect[0], 60 - rect[2] / 2, 1.5), near(rect[1], 120 - rect[3] / 2, 1.5)])]).toEqual(["select", true]);
+  await app.press("label:Badge tool");
+  await click(160, 150);
+  const badge = layer(app, "3");
+  expect([text(app, "id:harness-layers"), truthy([near(badge[0], 160 - badge[2] / 2, 1.5), near(badge[1], 150 - badge[3] / 2, 1.5)])]).toEqual(["3", true]);
+  await shot(app, "placed");
+});
+
+test("the stage draws every shape kind, the grid and the multi-selection box at fit zoom", async () => {
+  const app = await stage();
+  await app.press("label:Add star shape");
+  await app.press("label:Add arrow shape");
+  await app.press("label:Add ellipse shape");
+  await app.press("label:Add outlined triangle");
+  expect([text(app, "id:harness-layers"), app.count("id:overlay-layer-4"), text(app, "id:harness-zoom")]).toEqual(["4", 1, "fit"]);
+  await app.keyboard.press("g");
+  expect(app.count("id:stage-grid")).toBe(1);
+  await app.keyboard.press("mod+a");
+  expect([text(app, "id:harness-selection"), app.count("id:gizmo-selection"), app.count("id:handle-selection-se"), app.count("id:handle-layer-2-se")]).toEqual(["layer-1,layer-2,layer-3,layer-4", 1, 1, 1]);
+  await shot(app, "shapes");
+  await app.press("label:100% zoom");
+  await app.drag("id:handle-selection-se", { x: -100, y: -60 });
+  const [star, arrow, ellipse, triangle] = [layer(app, "1"), layer(app, "2"), layer(app, "3"), layer(app, "4")];
+  const kx = 192 / 292;
+  const ky = 76 / 136;
+  expect(
+    truthy([
+      near(star[0], 16),
+      near(star[1], 16),
+      near(star[2], 72 * kx),
+      near(star[3], 72 * ky),
+      near(arrow[0], 16 + 84 * kx),
+      near(arrow[1], 16 + 96 * ky),
+      near(arrow[3], 28 * ky),
+      near(ellipse[0] + ellipse[2], 308 - 100),
+      near(ellipse[1], 16 + 4 * ky),
+      near(ellipse[1] + ellipse[3], 16 + 72 * ky),
+      near(triangle[0], 16 + 4 * kx),
+      near(triangle[1] + triangle[3], 152 - 60),
+    ]),
+  ).toBe(true);
+});
+
+test("the hand tool pans the stage at 100% zoom and Fit recentres", async () => {
+  const app = await stage();
+  await app.press("label:100% zoom");
+  const before = frame(app);
+  await app.press("label:Hand tool");
+  expect(text(app, "id:harness-tool")).toBe("hand");
+  await app.drag("id:stage", { x: 60, y: 20 });
+  const after = frame(app);
+  expect([near(after.left - before.left, 60), near(after.top - before.top, 20), text(app, "id:harness-zoom")]).toEqual([true, true, "1"]);
+  await shot(app, "hand");
+  await app.press("label:Fit zoom");
+  const fit = frame(app);
+  expect(truthy([near(fit.left + fit.width / 2, fit.stageWidth / 2), near(fit.top + fit.height / 2, fit.stageHeight / 2)])).toBe(true);
+});
+
+test("the caption shows the tool and the pointer position, and a double-click opens the inspector", async () => {
+  const app = await stage();
+  await app.press("label:Add text layer");
+  await app.press("label:100% zoom");
+  await app.hover("id:stage-frame");
+  let shown = caption(app);
+  expect([shown.tool, near(shown.x, 160, 1), near(shown.y, 90, 1)]).toEqual(["Select", true, true]);
+  await app.press("label:Hand tool");
+  await app.hover("id:stage-frame");
+  shown = caption(app);
+  expect([shown.tool, near(shown.x, 160, 1), near(shown.y, 90, 1)]).toEqual(["Hand", true, true]);
+  await app.hover("id:handle-layer-1-se");
+  shown = caption(app);
+  expect([shown.tool, near(shown.x, 288, 1), near(shown.y, 101, 1)]).toEqual(["Hand", true, true]);
+  await app.keyboard.press("2");
+  expect(text(app, "id:harness-tab")).toBe("animate");
+  await app.press("label:Select tool");
+  await app.press("id:overlay-layer-1");
+  expect(text(app, "id:harness-tab")).toBe("animate");
+  await app.press("id:overlay-layer-1");
+  if (!(await real(app))) expect(text(app, "id:harness-tab")).toBe("inspector");
+});
+
+test("keyboard shortcuts switch tools, zoom and tabs", async () => {
+  const app = await stage();
+  for (const [key, tool] of [["v", "select"], ["t", "text"], ["r", "shape"], ["b", "badge"], ["h", "hand"], ["c", "razor"]]) {
+    await app.keyboard.press(key);
+    expect([key, text(app, "id:harness-tool")]).toEqual([key, tool]);
+  }
+  await app.keyboard.press("mod+0");
+  expect(text(app, "id:harness-zoom")).toBe("1");
+  await app.keyboard.press("mod+1");
+  expect(text(app, "id:harness-zoom")).toBe("0.5");
+  await app.keyboard.press("f");
+  expect(text(app, "id:harness-zoom")).toBe("fit");
+  for (const [key, tab] of [["1", "inspector"], ["2", "animate"], ["3", "layers"], ["4", "project"]]) {
+    await app.keyboard.press(key);
+    expect([key, text(app, "id:harness-tab")]).toEqual([key, tab]);
+  }
+  expect([app.count("id:stage-grid"), app.count("id:stage-safe")]).toEqual([0, 1]);
+  await app.keyboard.press("g");
+  await app.keyboard.press("s");
+  expect([app.count("id:stage-grid"), app.count("id:stage-safe")]).toEqual([1, 0]);
+  await app.keyboard.press("g");
+  await app.keyboard.press("s");
+  expect([app.count("id:stage-grid"), app.count("id:stage-safe")]).toEqual([0, 1]);
+});
+
+test("keyboard shortcuts seek, nudge, mark, loop and play", async () => {
+  const app = await stage();
+  await app.keyboard.press("end");
+  expect(text(app, "id:harness-frame")).toBe("59");
+  await app.keyboard.press("home");
+  await app.keyboard.press("right");
+  await app.keyboard.press("shift+right");
+  await app.keyboard.press("left");
+  expect(text(app, "id:harness-frame")).toBe("10");
+  await app.keyboard.press("up");
+  expect(text(app, "id:harness-frame")).toBe("10");
+  await app.keyboard.press("l");
+  expect(text(app, "id:harness-loop")).toBe("true");
+  await app.keyboard.press("space");
+  expect(text(app, "id:harness-playing")).toBe("true");
+  await app.waitUntil(() => text(app, "id:harness-frame") !== "10", { timeout: 5000 });
+  await app.keyboard.press("space");
+  expect(text(app, "id:harness-playing")).toBe("false");
+  await app.keyboard.press("l");
+  expect(text(app, "id:harness-loop")).toBe("false");
+  const at = text(app, "id:harness-frame");
+  await app.keyboard.press("i");
+  await app.keyboard.press("o");
+  expect([text(app, "id:harness-in"), text(app, "id:harness-out")]).toEqual([at, at]);
+  await app.keyboard.press("m");
+  expect(text(app, "id:harness-markers")).toBe(at);
+  await app.keyboard.press("m");
+  expect(text(app, "id:harness-markers")).toBe("");
+  await app.press("label:Add shape layer");
+  const before = layer(app, "1");
+  await app.keyboard.press("right");
+  expect([near(layer(app, "1")[0], before[0] + 1), text(app, "id:harness-frame")]).toEqual([true, at]);
+  await app.keyboard.press("shift+left");
+  await app.keyboard.press("up");
+  await app.keyboard.press("shift+down");
+  expect(truthy([near(layer(app, "1")[0], before[0] - 9), near(layer(app, "1")[1], before[1] + 9)])).toBe(true);
+});
+
+test("keyboard shortcuts undo, redo, duplicate, copy, paste, delete and select all", async () => {
+  const app = await stage();
+  await app.press("label:Add text layer");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-undo")]).toEqual(["1", "1"]);
+  await app.keyboard.press("mod+d");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-selection")]).toEqual(["2", "layer-2"]);
+  await app.keyboard.press("mod+z");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-selection"), text(app, "id:harness-redo")]).toEqual(["1", "layer-1", "1"]);
+  await app.keyboard.press("mod+shift+z");
+  expect(text(app, "id:harness-layers")).toBe("2");
+  await app.keyboard.press("mod+z");
+  await app.keyboard.press("mod+y");
+  expect(text(app, "id:harness-layers")).toBe("2");
+  await app.keyboard.press("mod+c");
+  await app.keyboard.press("mod+v");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-selection")]).toEqual(["3", "layer-3"]);
+  expect(near(layer(app, "3")[0] - layer(app, "2")[0], 16)).toBe(true);
+  await app.keyboard.press("backspace");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-selection")]).toEqual(["2", ""]);
+  await app.keyboard.press("mod+a");
+  expect(text(app, "id:harness-selection")).toBe("layer-1,layer-2");
+  await app.keyboard.press("delete");
+  expect(text(app, "id:harness-layers")).toBe("0");
+  await app.keyboard.press("t");
+  await app.keyboard.press("escape");
+  expect([text(app, "id:harness-tool"), text(app, "id:harness-selection")]).toEqual(["select", ""]);
+});
+
+test("keyboard shortcuts reorder the selected layer, and mod+s reports a missing sidecar path", async () => {
+  const app = await stage();
+  await app.press("label:Add text layer");
+  await app.press("label:Add shape layer");
+  await app.press("label:Add badge layer");
+  expect([text(app, "id:harness-order"), text(app, "id:harness-selection")]).toEqual(["layer-1,layer-2,layer-3", "layer-3"]);
+  await app.keyboard.press("[");
+  expect(text(app, "id:harness-order")).toBe("layer-1,layer-3,layer-2");
+  await app.keyboard.press("]");
+  await app.keyboard.press("]");
+  expect(text(app, "id:harness-order")).toBe("layer-1,layer-2,layer-3");
+  await app.keyboard.press("mod+s");
+  expect(text(app, "id:harness-save")).toBe("error the studio has no sidecar path");
+});
+
+test("the shortcuts modal opens with ? Shortcuts, closes with Close shortcuts and escape, and toggles with shift+/", async () => {
+  const app = await stage();
+  expect(app.count("id:shortcuts-modal")).toBe(0);
+  await app.press("label:? Shortcuts");
+  expect(app.count("id:shortcuts-modal")).toBe(1);
+  expect(app.texts()).toContain("Keyboard shortcuts");
+  await shot(app, "shortcuts");
+  await app.press("label:Close shortcuts");
+  expect(app.count("id:shortcuts-modal")).toBe(0);
+  await app.keyboard.press("shift+/");
+  expect(app.count("id:shortcuts-modal")).toBe(1);
+  await app.keyboard.press("v");
+  expect(text(app, "id:harness-tool")).toBe("select");
+  await app.keyboard.press("t");
+  expect(text(app, "id:harness-tool")).toBe("select");
+  await app.keyboard.press("shift+/");
+  expect(app.count("id:shortcuts-modal")).toBe(0);
+  await app.keyboard.press("shift+/");
+  await app.keyboard.press("escape");
+  expect(app.count("id:shortcuts-modal")).toBe(0);
+});
+
+test("wheel zoom keeps the composition point under the pointer, starts from the fitted scale and clamps", () => {
+  const box = { width: 1000, height: 600 };
+  const pan = { x: 0, y: 0 };
+  const fit = stagePlacement("fit", pan, COMP, box);
+  expect(near(fit.scale, 3.125, 1e-6) && near(fit.top, 18.75, 1e-6)).toBe(true);
+  const point = { x: 700, y: 300 };
+  const under = (zoom: "fit" | number, at: { x: number; y: number }): string => {
+    const placed = stagePlacement(zoom, at, COMP, box);
+    return `${((point.x - placed.left) / placed.scale).toFixed(4)},${((point.y - placed.top) / placed.scale).toFixed(4)}`;
+  };
+  const before = under("fit", pan);
+  const zoomed = wheelZoom("fit", pan, point, box, COMP, -200);
+  expect(near(zoomed.zoom as number, 3.75, 1e-9)).toBe(true);
+  expect(under(zoomed.zoom, zoomed.pan)).toBe(before);
+  const out = wheelZoom(zoomed.zoom, zoomed.pan, point, box, COMP, 500);
+  expect(near(out.zoom as number, 1.875, 1e-9)).toBe(true);
+  expect(under(out.zoom, out.pan)).toBe(before);
+  expect(wheelZoom(8, pan, point, box, COMP, -900).zoom).toBe(8);
+  expect(near(wheelZoom(0.05, pan, point, box, COMP, 900).zoom as number, 0.05, 1e-9)).toBe(true);
+  expect(wheelZoom("fit", pan, point, box, null, -200)).toEqual({ zoom: "fit", pan });
+  const panned = stagePlacement(1, { x: 30, y: -10 }, COMP, box);
+  expect([near(panned.left, 370), near(panned.top, 200)]).toEqual([true, true]);
+});
+
+test("applyResize anchors the opposite edge, keeps the aspect ratio with shift and never shrinks below a pixel", () => {
+  const box = { left: 10, top: 20, right: 110, bottom: 70 };
+  expect(applyResize(box, "se", 20, -10, false)).toEqual({ left: 10, top: 20, right: 130, bottom: 60 });
+  expect(applyResize(box, "nw", 20, -10, false)).toEqual({ left: 30, top: 10, right: 110, bottom: 70 });
+  expect(applyResize(box, "ne", 20, 10, false)).toEqual({ left: 10, top: 30, right: 130, bottom: 70 });
+  expect(applyResize(box, "sw", -20, 10, false)).toEqual({ left: -10, top: 20, right: 110, bottom: 80 });
+  expect(applyResize(box, "n", 0, 100, false)).toEqual({ left: 10, top: 69, right: 110, bottom: 70 });
+  expect(applyResize(box, "w", 500, 0, false)).toEqual({ left: 109, top: 20, right: 110, bottom: 70 });
+  expect(applyResize(box, "se", 50, 0, true)).toEqual({ left: 10, top: 20, right: 160, bottom: 95 });
+  expect(applyResize(box, "nw", 10, -20, true)).toEqual({ left: -30, top: 0, right: 110, bottom: 70 });
+  expect(applyResize(box, "e", -50, 0, true)).toEqual({ left: 10, top: 32.5, right: 60, bottom: 57.5 });
+  expect(applyResize(box, "s", 0, 25, true)).toEqual({ left: -15, top: 20, right: 135, bottom: 95 });
+});
+
+test("snapOffset pulls a box to the nearest guide line within the margin and reports the lines it met", () => {
+  const others = [{ left: 100, top: 50, right: 180, bottom: 90 }];
+  const snapped = snapOffset({ left: 63, top: 70, right: 263, bottom: 90 }, others, COMP);
+  expect(snapped).toEqual({ dx: -3, dy: 0, vertical: [160], horizontal: [70, 90] });
+  expect(snapOffset({ left: 30, top: 30, right: 60, bottom: 60 }, others, COMP, 0)).toEqual({ dx: 0, dy: 0, vertical: [], horizontal: [] });
+  expect(snapOffset({ left: 109, top: 181, right: 209, bottom: 231 }, others, COMP, 6)).toEqual({ dx: 1, dy: -1, vertical: [160], horizontal: [180] });
+});
+
+test("rotationFor reads degrees clockwise from the top, and the shape paths stay in their box", () => {
+  const centre = { x: 100, y: 100 };
+  expect([
+    rotationFor(centre, { x: 100, y: 50 }), rotationFor(centre, { x: 150, y: 100 }), rotationFor(centre, { x: 100, y: 150 }), rotationFor(centre, { x: 50, y: 100 }), rotationFor(centre, { x: 100, y: 0 }),
+  ]).toEqual([0, 90, 180, 270, 0]);
+  expect(arrowPath(100, 40)).toBe("M 0 20.00 L 100.00 20.00 M 79.22 8.00 L 100.00 20.00 L 79.22 32.00");
+  expect(shapePath("triangle", 100, 50)).toBe("M 50 0 L 100 50 L 0 50 Z");
+  expect(shapePath("star", 100, 100)).toBe(
+    "M 50.00 0.00 L 63.23 31.80 L 97.55 34.55 L 71.40 56.95 L 79.39 90.45 L 50.00 72.50 L 20.61 90.45 L 28.60 56.95 L 2.45 34.55 L 36.77 31.80 Z",
+  );
+  expect(shapePath("star", 100, 50)).toBe(
+    "M 50.00 0.00 L 56.61 15.90 L 73.78 17.27 L 60.70 28.48 L 64.69 45.23 L 50.00 36.25 L 35.31 45.23 L 39.30 28.48 L 26.22 17.27 L 43.39 15.90 Z",
+  );
+});
+
+test("every shortcut the modal lists is bound, every binding is listed (or is the Shift form of one), and no key is listed twice", () => {
+  const listed = SHORTCUT_HELP.flatMap((group) => group.entries.flatMap((entry) => entry.keys)).sort();
+  const covered = new Set([...listed, ...listed.map((keystroke) => `shift+${keystroke}`)]);
+  expect(boundShortcuts().every((keystroke) => covered.has(keystroke))).toBe(true);
+  expect(listed.every((keystroke) => boundShortcuts().includes(keystroke))).toBe(true);
+  expect(new Set(listed).size).toBe(listed.length);
+});

@@ -17,15 +17,51 @@ test("the studio window shows the live stage, the dock and the sidebar", async (
   expect(app.shows("text:scene one 0")).toBe(true);
   expect(app.shows("text:scene two")).toBe(false);
   expect(app.shows("text:NSH Studio")).toBe(true);
-  for (const label of ["Fit zoom", "50% zoom", "100% zoom", "Add a text layer", "Add a shape layer", "Safe areas"]) {
-    expect(app.count(`label:${label}`)).toBe(1);
+  for (const label of [
+    "Fit zoom",
+    "50% zoom",
+    "100% zoom",
+    "Add a text layer",
+    "Add a shape layer",
+    "Add a badge layer",
+    "Safe areas",
+    "Grid",
+    "Save the sidecar",
+    "Copy the overlay as TSX",
+    "Shortcuts",
+    "Undo the last edit",
+    "Redo the undone edit",
+    "Select tool",
+    "Text tool",
+    "Shape tool",
+    "Badge tool",
+    "Hand tool",
+    "Razor tool",
+    "Jump to start",
+    "Previous frame",
+    "Play",
+    "Next frame",
+    "Jump to end",
+    "Loop playback",
+    "Set in point at the playhead",
+    "Set out point at the playhead",
+    "Add a marker at the playhead",
+    "Timeline zoom",
+    "Fit the timeline",
+  ]) {
+    expect(app.count(`label:${label}`), label).toBe(1);
   }
-  for (const tab of ["Inspector tab", "Layers tab", "Composition tab"]) expect(app.count(`label:${tab}`)).toBe(1);
+  for (const tab of ["Inspector tab", "Animate tab", "Layers tab", "Project tab"]) expect(app.count(`label:${tab}`)).toBe(1);
   expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
   expect(app.shows("text:Composition")).toBe(true);
   expect(app.count("label:Sequence scene-two")).toBe(1);
   expect(app.shows("text:Select a layer to edit it")).toBe(true);
   expect(app.count("text:Title safe")).toBe(1);
+  expect(app.enabled("label:Undo the last edit")).toBe(false);
+  expect(app.enabled("label:Redo the undone edit")).toBe(false);
+  expect(app.shows("text:No sidecar yet")).toBe(true);
+  expect(app.accessibility("label:Safe areas")?.selected).toBe(true);
+  expect(app.accessibility("label:Grid")?.selected).not.toBe(true);
 });
 
 test("+ Text adds an overlay at the playhead that renders on the stage and in the timeline", async () => {
@@ -38,6 +74,8 @@ test("+ Text adds an overlay at the playhead that renders on the stage and in th
   expect(text(app, "id:start-value")).toBe("59");
   expect(text(app, "id:duration-value")).toBe("1");
   expect(app.value("id:inspector-text")).toBe("Title");
+  expect(app.enabled("label:Undo the last edit")).toBe(true);
+  expect(app.shows("text:Unsaved changes")).toBe(true);
   await app.press("label:Jump to start");
   expect(app.count("text:Title")).toBe(3);
 });
@@ -74,7 +112,7 @@ test("layers can be picked in the Layers tab, hidden, duplicated and deleted", a
   await app.press("label:Add a shape layer");
   expect(app.count("text:Title")).toBe(2);
   expect(app.count("text:rect")).toBe(2);
-  expect(app.shows("text:#4F8CFF")).toBe(true);
+  expect(app.shows("text:#86AAFF")).toBe(true);
   await app.press("label:Color #f5b541");
   expect(app.shows("text:#F5B541")).toBe(true);
   await app.press("label:Layers tab");
@@ -84,29 +122,32 @@ test("layers can be picked in the Layers tab, hidden, duplicated and deleted", a
   await app.press("label:Inspector tab");
   expect(app.value("id:inspector-text")).toBe("Title");
   await app.press("label:Layers tab");
-  await app.press("label:Visibility of Text 1");
+  await app.press("id:layer-eye-layer-1");
   expect(app.count("text:Title")).toBe(1);
-  await app.press("label:Visibility of Text 1");
+  await app.press("id:layer-eye-layer-1");
   expect(app.count("text:Title")).toBe(2);
   await app.press("label:Inspector tab");
-  expect(app.accessibility("label:Safe areas")?.checked, "the safe-areas switch is on").toBe("true");
   await app.press("label:Safe areas");
-  expect(app.accessibility("label:Safe areas")?.checked).toBe("false");
+  expect(app.accessibility("label:Safe areas")?.selected).not.toBe(true);
+  expect(app.count("text:Title safe")).toBe(0);
+  await app.press("label:Safe areas");
   await app.press("label:Layers tab");
   await app.press("label:Select layer Text 1");
   await app.press("label:Inspector tab");
+  const before = app.count("text:Title");
   await app.press("label:Duplicate layer");
-  expect(app.count("text:Title")).toBe(6);
+  expect(app.count("text:Title")).toBe(before + 2);
   await app.press("label:Layers tab");
   expect(app.count("label:Select layer Text 3")).toBe(1);
   expect(app.count("label:Select layer Text 1")).toBe(1);
+  await app.press("label:Select layer Text 3");
   await app.press("label:Inspector tab");
   await app.press("label:Delete layer");
   await app.press("label:Layers tab");
   expect(app.count("label:Select layer Text 3")).toBe(0);
   expect(app.count("label:Select layer Text 1")).toBe(1);
   expect(app.count("text:Title")).toBe(2);
-  await app.press("label:Composition tab");
+  await app.press("label:Project tab");
   expect(app.count("text:320 × 180")).toBe(1);
   expect(app.count("text:60 frames · 00:02.00")).toBe(1);
 });
@@ -134,37 +175,51 @@ test("the timeline seeks from the ruler, the scrubber and the sequence bars", as
   await app.press("label:Clear in and out points");
   await app.press("label:Playback speed 2x");
   expect(app.accessibility("label:Playback speed 2x")?.selected).toBe(true);
+  await app.press("label:Add a marker at the playhead");
+  expect(app.count("id:marker-59")).toBe(1);
+  await app.press("label:Jump to start");
+  await app.press("id:marker-59");
+  expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
 });
 
 test("overlay layers paint over the composition and are selectable on the stage", async () => {
   const app = await studio();
+  await app.press("label:100% zoom");
   await app.press("label:Add a text layer");
+  await app.press("id:overlay-layer-1");
+  expect(app.count("text:Text 1")).toBe(2);
+  expect(app.value("id:inspector-text")).toBe("Title");
   await app.press("label:Add a shape layer");
   expect(app.shows("text:scene one 0")).toBe(true);
   expect(app.count("text:Shape 2")).toBe(2);
   expect(app.count("text:Text 1")).toBe(1);
-  await app.press("label:Overlay Text 1", { position: { x: 8, y: 4 } });
+  await dragSlider(app, "id:inspector-x", "X", 0.95);
+  expect(Number(text(app, "id:x-value"))).toBeGreaterThan(280);
+  await app.press("id:overlay-layer-1");
   expect(app.count("text:Text 1")).toBe(2);
   expect(app.count("text:Shape 2")).toBe(1);
-  expect(app.value("id:inspector-text")).toBe("Title");
-  await app.press("label:Overlay Shape 2");
-  expect(app.count("text:Shape 2")).toBe(2);
-  expect(app.count("text:Text 1")).toBe(1);
+  expect(app.count("id:handle-layer-1-nw")).toBe(1);
+  expect(app.count("id:rotate-layer-1")).toBe(1);
 });
 
 test("a layer's edits repaint its overlay on the stage", async () => {
   const app = await studio();
   await app.press("label:Add a shape layer");
-  expect(app.viewStyle("id:shape-layer-1")?.backgroundColor).toMatch(/^#4f8cff/);
+  expect(app.viewStyle("id:shape-layer-1")?.backgroundColor).toMatch(/^#86aaff/);
   await app.press("label:Color #f5b541");
   expect(app.viewStyle("id:shape-layer-1")?.backgroundColor).toMatch(/^#f5b541/);
   expect(Number(text(app, "id:x-value"))).toBe(115);
   await dragSlider(app, "id:inspector-x", "X", 0.3);
   expect(Number(text(app, "id:x-value"))).toBeGreaterThan(180);
-  await app.press("label:star shape");
-  expect(app.accessibility("label:star shape")?.pressed).toBe("true");
+  await app.press("label:arrow shape");
+  expect(app.accessibility("label:arrow shape")?.selected).toBe(true);
+  expect(app.count("id:shape-layer-1")).toBe(0);
   await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
-  expect(app.viewStyle("label:Overlay Shape 1")?.effectiveOpacity).toBe(0);
+  expect(text(app, "id:opacity-value")).toBe("0.00");
+  expect(app.count("id:overlay-layer-1"), "a layer at opacity 0 paints nothing, as the render does").toBe(0);
+  await dragSlider(app, "id:inspector-opacity", "Opacity", 0.5);
+  expect(Number(text(app, "id:opacity-value"))).toBeGreaterThan(0.4);
+  expect(app.count("id:overlay-layer-1")).toBe(1);
 });
 
 test("zoom presets and safe areas change the stage", async () => {
@@ -176,4 +231,6 @@ test("zoom presets and safe areas change the stage", async () => {
   expect(app.layout("id:stage-frame")!.width).toBe(160);
   await app.press("label:Safe areas");
   expect(app.count("text:Title safe")).toBe(0);
+  await app.press("label:Grid");
+  expect(app.count("id:stage-grid")).toBe(1);
 });
