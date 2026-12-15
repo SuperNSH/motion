@@ -43,4 +43,7 @@ pub use render::{
     Progress, RenderJob, RenderSummary, Renderer, Segments, StillJob, StillSummary, compositions, compositions_with,
     partial_path, render, render_audio, render_frames, render_still, scale_to,
 };
-pub use studio_edits::{EditDocument, Kind, Layer, MAX_UNDO, SIDECAR_FORMAT, to_tsx};
+pub use studio_edits::{
+    EditDocument, ImageCache, Kind, Layer, MAX_UNDO, SIDECAR_FORMAT, bundled_font, check_images, composite, fonts,
+    measured, overlay, parse_hide, project_root, to_tsx,
+};

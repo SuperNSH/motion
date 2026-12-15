@@ -4,11 +4,15 @@ use std::{
     sync::Arc,
 };
 
+use nsh_motion::ImageCache;
 use nsh_motion::{
     EditDocument, FramesJob, RenderJob, StillJob, compile_with, render, render_frames, render_still, to_tsx,
 };
-use nsh_render::{FontRegistry, SkiaTextEngine};
+use nsh_motion::{FrameRange, Renderer, composite, overlay};
+use nsh_render::{FontRegistry, Painter, SkiaTextEngine};
+use nsh_scene::display::{DisplayItem, DisplayList, Paint, Rect, Rgba, Size as DSize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
@@ -58,8 +62,28 @@ fn studio_document() -> Value {
         { "id": "l_badge1", "kind": "badge", "name": "Tag", "text": "NEW", "x": 200, "y": 120, "padding": 12, "shadow": { "color": "#00000080", "x": 0, "y": 4, "blur": 8 } },
         { "id": "l_star01", "kind": "shape", "name": "Star", "shape": "star", "x": 220, "y": 20, "width": 70, "height": 70, "fill": "#f97316", "shadow": { "color": "#00000080", "x": 0, "y": 2, "blur": 4 } },
         { "id": "l_arrow1", "kind": "shape", "name": "Arrow", "shape": "arrow", "x": 20, "y": 160, "width": 140, "height": 20, "from": 3 },
-        { "id": "l_iris01", "kind": "shape", "name": "Iris", "shape": "ellipse", "x": 250, "y": 110, "width": 50, "height": 50, "fill": "#34d399", "from": 4, "transitionIn": { "kind": "circleIris", "duration": 4 } }
+        { "id": "l_iris01", "kind": "shape", "name": "Iris", "shape": "ellipse", "x": 250, "y": 110, "width": 50, "height": 50, "fill": "#34d399", "from": 4, "transitionIn": { "kind": "circleIris", "duration": 4 } },
+        { "id": "l_logo01", "kind": "image", "name": "Logo", "src": "assets/logo.png", "fit": "cover", "x": 120, "y": 130, "width": 64, "height": 48, "radius": 6, "from": 1,
+          "keyframes": { "x": [{ "frame": 0, "value": 120, "easing": "easeIn" }, { "frame": 8, "value": 100, "easing": "spring" }] } },
+        { "id": "l_grad01", "kind": "shape", "name": "Sheen", "shape": "rect", "x": 200, "y": 160, "width": 100, "height": 30, "blend": "screen", "from": 2,
+          "fill": { "angle": 90, "stops": [{ "at": 0, "color": "#ff000080" }, { "at": 1, "color": "#0000ff80" }] },
+          "keyframes": { "rotation": [{ "frame": 0, "value": 0 }, { "frame": 9, "value": 20 }] } }
     ] })
+}
+
+fn write_logo(dir: &Path) {
+    std::fs::create_dir_all(dir.join("assets")).expect("the assets directory");
+    let mut pixels = Vec::new();
+    for y in 0..48 {
+        for x in 0..64 {
+            pixels.extend_from_slice(&[(x * 4) as u8, (y * 5) as u8, 200, 255]);
+        }
+    }
+    let mut file = std::fs::File::create(dir.join("assets/logo.png")).expect("the logo");
+    let mut encoder = png::Encoder::new(&mut file, 64, 48);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().expect("a PNG header").write_image_data(&pixels).expect("PNG pixels");
 }
 
 fn engine() -> SkiaTextEngine {
@@ -67,6 +91,7 @@ fn engine() -> SkiaTextEngine {
 }
 
 fn overlay_project(dir: &Path, document: &Value) -> (PathBuf, EditDocument) {
+    write_logo(dir);
     let document = EditDocument::from_value(document, 30.0).expect("the document");
     let tsx = to_tsx(&document, 320, 200, &engine());
     std::fs::write(dir.join("studio-overlay.tsx"), &tsx).expect("writes the module");
@@ -99,7 +124,12 @@ fn the_exported_tsx_compiles_and_renders_over_the_composition() {
     let dir = scratch("tsx");
     let (entry, document) = overlay_project(dir.path(), &studio_document());
     let tsx = std::fs::read_to_string(dir.path().join("studio-overlay.tsx")).expect("the module");
-    assert_eq!(tsx.matches("<Sequence ").count(), 6, "{tsx}");
+    assert_eq!(tsx.matches("<Sequence ").count(), 8, "{tsx}");
+    assert!(
+        tsx.contains("Sequence, Img, Arrow, Easing, Ellipse, Star, interpolate, keyframes, useCurrentFrame } from \"nsh-motion\";")
+            && tsx.contains("backgroundImage: \"linear-gradient(90deg"),
+        "{tsx}"
+    );
     compile_with(&entry, &nsh_motion::CompileOptions::default()).expect("the exported module compiles");
     let still = |frame: u32, studio: Option<EditDocument>| {
         let output = dir.path().join(format!("still-{frame}-{}.png", studio.is_some()));
@@ -129,12 +159,18 @@ fn the_exported_tsx_compiles_and_renders_over_the_composition() {
     assert!(iris[1] > 180 && iris[0] < 120, "the iris opens on its green ellipse: {iris:?}");
     let title = pixel(320, frame5, 60, 40);
     assert_ne!(&title[..3], &[16, 24, 32], "the headline is on screen at frame 5: {title:?}");
+    let logo = pixel(320, frame5, 140, 150);
+    assert_eq!(logo[1..], [100, 200, 255], "the logo paints its own pixels through the exported Img: {logo:?}");
+    assert!((60..=100).contains(&logo[0]), "the red ramp is sampled where the eased keyframe puts the logo: {logo:?}");
+    let sheen = pixel(320, frame5, 250, 172);
+    assert_ne!(&sheen[..3], &[16, 24, 32], "the blended gradient rect is on screen at frame 5: {sheen:?}");
     let _ = document;
 }
 
 #[test]
 fn the_cli_studio_flag_applies_the_sidecar_to_still_frames_and_render() {
     let dir = scratch("cli");
+    write_logo(dir.path());
     let entry = dir.path().join("video.tsx");
     std::fs::copy(fixture("render/animated.tsx"), &entry).expect("copies the fixture");
     let document = EditDocument::from_value(&studio_document(), 30.0).expect("the document");
@@ -268,6 +304,7 @@ fn a_gpu_render_with_a_studio_sidecar_hashes_the_same_frames_for_any_painter_cou
         return;
     }
     let dir = scratch("gpu-workers");
+    write_logo(dir.path());
     let entry = dir.path().join("video.tsx");
     std::fs::copy(fixture("render/animated.tsx"), &entry).expect("copies the fixture");
     let document = EditDocument::from_value(&studio_document(), 30.0).expect("the document");
@@ -294,7 +331,35 @@ fn a_gpu_render_with_a_studio_sidecar_hashes_the_same_frames_for_any_painter_cou
     let one = render_at(1);
     let four = render_at(4);
     assert_eq!(one.lines().count(), 12);
-    assert_eq!(one, four, "the GPU render is bit-identical across painter counts");
+    assert_eq!(
+        one, four,
+        "the GPU render with an image, a gradient, a blend and keyframes is bit-identical across painter counts"
+    );
+    let plain = dir.path().join("plain.studio.json");
+    let document = EditDocument::from_value(&json!({ "layers": [] }), 30.0).expect("a document");
+    std::fs::write(
+        &plain,
+        EditDocument::sidecar_value(&BTreeMap::from([("animated".to_owned(), document)])).to_string(),
+    )
+    .expect("writes the sidecar");
+    assert_ne!(one.lines().next(), render_hashes(dir.path(), &plain, 1).lines().next(), "the layers reach the frames");
+}
+
+fn render_hashes(dir: &Path, sidecar: &Path, workers: usize) -> String {
+    let hashes = dir.join(format!("hashes-plain-{workers}.txt"));
+    let output = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
+        .arg("render")
+        .arg(dir.join("video.tsx"))
+        .arg("-o")
+        .arg(dir.join(format!("out-plain-{workers}.mp4")))
+        .args(["--renderer", "gpu", "--hardware", "software", "--concurrency", &workers.to_string(), "--studio"])
+        .arg(sidecar)
+        .arg("--frame-hashes")
+        .arg(&hashes)
+        .output()
+        .expect("the CLI runs");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    std::fs::read_to_string(&hashes).expect("the frame hashes")
 }
 
 fn framemd5(path: &Path) -> String {
@@ -323,4 +388,361 @@ fn a_studio_document_for_another_composition_is_refused_by_the_render() {
     job.frames = Some(nsh_motion::FrameRange::new(0, 1).unwrap().into());
     job.studio = Some(("other".to_owned(), EditDocument::default()));
     assert!(render_frames(&job, |_| {}).is_err());
+}
+
+const PARITY_WIDTH: u32 = 320;
+const PARITY_HEIGHT: u32 = 200;
+const PARITY_BACKGROUND: [u8; 3] = [46, 58, 72];
+const PARITY_SPAN: u32 = 8;
+
+struct Case {
+    name: &'static str,
+    local: u32,
+    layer: Value,
+}
+
+fn case(name: &'static str, layer: Value) -> Case {
+    Case { name, local: 0, layer }
+}
+
+fn at(mut case: Case, local: u32) -> Case {
+    case.local = local;
+    case
+}
+
+fn parity_cases() -> Vec<Case> {
+    vec![
+        case(
+            "text two lines centre",
+            json!({ "kind": "text", "text": "First line\nSecond line", "x": 20, "y": 20, "width": 200, "height": 90, "align": "center", "fontSize": 28 }),
+        ),
+        case(
+            "text right aligned with shadow",
+            json!({ "kind": "text", "text": "Right", "x": 100, "y": 120, "width": 200, "align": "right", "fontSize": 32, "color": "#ffd166", "shadow": { "color": "#000000aa", "x": 2, "y": 3, "blur": 4 } }),
+        ),
+        case(
+            "text maxWidth wraps",
+            json!({ "kind": "text", "text": "A line that is wrapped by a max width", "x": 20, "y": 20, "width": 300, "height": 120, "fontSize": 32, "maxWidth": 180 }),
+        ),
+        case(
+            "fontStyle italic",
+            json!({ "kind": "text", "text": "Italic", "x": 20, "y": 20, "fontSize": 36, "fontStyle": "italic" }),
+        ),
+        case(
+            "textTransform uppercase",
+            json!({ "kind": "text", "text": "shout this", "x": 20, "y": 70, "fontSize": 36, "textTransform": "uppercase" }),
+        ),
+        case(
+            "textDecoration underline",
+            json!({ "kind": "text", "text": "Underlined", "x": 20, "y": 120, "fontSize": 36, "textDecoration": "underline" }),
+        ),
+        case("empty text paints nothing", json!({ "kind": "text", "text": "", "x": 20, "y": 20 })),
+        case("badge padding 0", json!({ "kind": "badge", "text": "NEW", "x": 20, "y": 130, "padding": 0 })),
+        case("badge padding 16", json!({ "kind": "badge", "text": "Tag", "x": 20, "y": 150, "padding": 16 })),
+        case(
+            "badge maxWidth wrap",
+            json!({ "kind": "badge", "text": "A longer badge label that wraps", "x": 20, "y": 20, "padding": 12, "maxWidth": 160 }),
+        ),
+        case(
+            "rect radius clamp",
+            json!({ "kind": "shape", "shape": "rect", "x": 200, "y": 20, "width": 80, "height": 40, "radius": 60, "fill": "#34d399" }),
+        ),
+        case(
+            "rect stroke 3",
+            json!({ "kind": "shape", "shape": "rect", "x": 200, "y": 80, "width": 80, "height": 40, "fill": "#f472b6", "stroke": "#0b0d11", "strokeWidth": 3, "radius": 8 }),
+        ),
+        case(
+            "rect gradient 90deg",
+            json!({ "kind": "shape", "shape": "rect", "x": 200, "y": 20, "width": 100, "height": 60, "fill": { "angle": 90, "stops": [{ "at": 0, "color": "#ff0000" }, { "at": 1, "color": "#0000ff" }] } }),
+        ),
+        case(
+            "ellipse stroke 0 and colour",
+            json!({ "kind": "shape", "shape": "ellipse", "x": 220, "y": 140, "width": 60, "height": 40, "fill": "#86aaff", "stroke": "#ffffff", "strokeWidth": 0 }),
+        ),
+        case(
+            "line default width",
+            json!({ "kind": "shape", "shape": "line", "x": 20, "y": 180, "width": 120, "height": 10 }),
+        ),
+        case(
+            "arrow headLength 40",
+            json!({ "kind": "shape", "shape": "arrow", "x": 160, "y": 180, "width": 120, "height": 10, "stroke": "#ff8800", "headLength": 40, "headAngle": 20 }),
+        ),
+        case(
+            "star six points inner 0.3",
+            json!({ "kind": "shape", "shape": "star", "x": 240, "y": 100, "width": 60, "height": 50, "fill": "#f97316", "starPoints": 6, "starInner": 0.3 }),
+        ),
+        case(
+            "triangle",
+            json!({ "kind": "shape", "shape": "triangle", "x": 160, "y": 120, "width": 60, "height": 50, "fill": "#a3e635" }),
+        ),
+        case(
+            "blend multiply over a box",
+            json!({ "kind": "shape", "shape": "rect", "x": 20, "y": 20, "width": 100, "height": 60, "fill": "#ff6060", "blend": "multiply" }),
+        ),
+        case(
+            "blur 2 static",
+            json!({ "kind": "shape", "shape": "rect", "x": 150, "y": 100, "width": 60, "height": 60, "fill": "#ffffff", "blur": 2 }),
+        ),
+        case(
+            "image fill",
+            json!({ "kind": "image", "src": "assets/two.png", "x": 20, "y": 100, "width": 80, "height": 40 }),
+        ),
+        case(
+            "image cover",
+            json!({ "kind": "image", "src": "assets/two.png", "x": 120, "y": 100, "width": 80, "height": 40, "fit": "cover" }),
+        ),
+        case(
+            "image stroke radius shadow",
+            json!({ "kind": "image", "src": "assets/two.png", "x": 220, "y": 100, "width": 80, "height": 40, "radius": 12, "stroke": "#0b0d11", "strokeWidth": 3, "shadow": { "color": "#00000080", "x": 2, "y": 3, "blur": 4 } }),
+        ),
+        at(
+            case(
+                "wipe p 0.5 with rotation 30",
+                json!({ "kind": "shape", "shape": "rect", "x": 60, "y": 40, "width": 120, "height": 80, "fill": "#34d399", "rotation": 30, "transitionIn": { "kind": "wipe", "duration": 2, "easing": "linear" } }),
+            ),
+            1,
+        ),
+        at(
+            case(
+                "iris non-square",
+                json!({ "kind": "shape", "shape": "rect", "x": 60, "y": 40, "width": 160, "height": 60, "fill": "#34d399", "transitionIn": { "kind": "circleIris", "duration": 2, "easing": "linear" } }),
+            ),
+            1,
+        ),
+        at(
+            case(
+                "blur transition p 0.5",
+                json!({ "kind": "text", "text": "Blur", "x": 40, "y": 60, "fontSize": 48, "transitionIn": { "kind": "blur", "duration": 2, "easing": "linear" } }),
+            ),
+            1,
+        ),
+        at(
+            case(
+                "slideDown and slideRight",
+                json!({ "kind": "shape", "shape": "rect", "x": 100, "y": 60, "width": 80, "height": 40, "fill": "#f472b6", "transitionIn": { "kind": "slideDown", "duration": 4, "easing": "linear" }, "transitionOut": { "kind": "slideRight", "duration": 4, "easing": "linear" } }),
+            ),
+            3,
+        ),
+        at(
+            case(
+                "slideUp with y keyframe",
+                json!({ "kind": "shape", "shape": "rect", "x": 100, "y": 60, "width": 80, "height": 40, "fill": "#f472b6", "keyframes": { "y": [{ "frame": 0, "value": 60 }, { "frame": 7, "value": 160 }] }, "transitionIn": { "kind": "slideUp", "duration": 4, "easing": "linear" } }),
+            ),
+            1,
+        ),
+        at(
+            case(
+                "opacity keyframe and fade",
+                json!({ "kind": "shape", "shape": "rect", "x": 100, "y": 60, "width": 80, "height": 40, "fill": "#f472b6", "keyframes": { "opacity": [{ "frame": 0, "value": 1 }, { "frame": 7, "value": 0.2 }] }, "transitionOut": { "kind": "fade", "duration": 4, "easing": "linear" } }),
+            ),
+            3,
+        ),
+        at(
+            case(
+                "spring out-transition opacity clamp",
+                json!({ "kind": "shape", "shape": "rect", "x": 100, "y": 60, "width": 80, "height": 40, "fill": "#f472b6", "transitionOut": { "kind": "fade", "duration": 4, "easing": "spring" } }),
+            ),
+            6,
+        ),
+        at(
+            case(
+                "in and out clips",
+                json!({ "kind": "shape", "shape": "rect", "x": 100, "y": 60, "width": 80, "height": 40, "fill": "#f472b6", "transitionIn": { "kind": "wipe", "duration": 6, "easing": "linear" }, "transitionOut": { "kind": "wipe", "duration": 6, "easing": "linear" } }),
+            ),
+            3,
+        ),
+        at(
+            case(
+                "scalePop",
+                json!({ "kind": "shape", "shape": "rect", "x": 100, "y": 60, "width": 80, "height": 40, "fill": "#f472b6", "transitionIn": { "kind": "scalePop", "duration": 4, "easing": "linear" } }),
+            ),
+            2,
+        ),
+        case(
+            "hidden layer exported with display none",
+            json!({ "kind": "shape", "shape": "rect", "x": 100, "y": 60, "width": 80, "height": 40, "fill": "#f472b6", "visible": false }),
+        ),
+    ]
+}
+
+fn parity_layers(cases: &[Case]) -> Vec<Value> {
+    cases
+        .iter()
+        .enumerate()
+        .map(|(index, case)| {
+            let mut layer = case.layer.clone();
+            layer["id"] = json!(format!("l_{index}"));
+            layer["from"] = json!((index as u32) * PARITY_SPAN);
+            layer["duration"] = json!(PARITY_SPAN);
+            layer
+        })
+        .collect()
+}
+
+fn parity_project(dir: &Path, cases: &[Case]) -> PathBuf {
+    let document = EditDocument::from_value(&json!({ "layers": parity_layers(cases) }), 30.0).expect("the document");
+    std::fs::create_dir_all(dir.join("assets")).expect("the assets directory");
+    let mut halves = vec![0u8; 16 * 8 * 4];
+    for (index, pixel) in halves.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let red = index % 16 < 8;
+        pixel.copy_from_slice(&if red { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
+    }
+    let mut file = std::fs::File::create(dir.join("assets/two.png")).expect("the image file");
+    let mut encoder = png::Encoder::new(&mut file, 16, 8);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().expect("a PNG header").write_image_data(&halves).expect("PNG pixels");
+    let module = to_tsx(&document, PARITY_WIDTH, PARITY_HEIGHT, &engine());
+    std::fs::write(dir.join("studio-overlay.tsx"), &module).expect("writes the module");
+    if let Some(dump) = std::env::var_os("PARITY_DUMP") {
+        std::fs::write(PathBuf::from(dump).join("studio-overlay.tsx"), &module).expect("dumps the module");
+    }
+    let background = format!("#{:02x}{:02x}{:02x}", PARITY_BACKGROUND[0], PARITY_BACKGROUND[1], PARITY_BACKGROUND[2]);
+    std::fs::write(
+        dir.join("video.tsx"),
+        format!(
+            r##"import {{ mount, View }} from "nsh";
+import {{ AbsoluteFill, Composition }} from "nsh-motion";
+import {{ StudioOverlay }} from "./studio-overlay";
+
+function Scene() {{
+  return (
+    <AbsoluteFill style={{{{ backgroundColor: "{background}" }}}}>
+      <StudioOverlay />
+    </AbsoluteFill>
+  );
+}}
+
+mount(() => <Composition id="parity" width={{{PARITY_WIDTH}}} height={{{PARITY_HEIGHT}}} fps={{30}} durationInFrames={{{}}} component={{Scene}} />);
+"##,
+            cases.len() as u32 * PARITY_SPAN
+        ),
+    )
+    .expect("writes the entry");
+    dir.join("video.tsx")
+}
+
+fn overlay_pixels(dir: &Path, document: &EditDocument, frame: u32) -> Vec<u8> {
+    let fonts = Arc::new(FontRegistry::new(false));
+    let background = Rgba::new(PARITY_BACKGROUND[0], PARITY_BACKGROUND[1], PARITY_BACKGROUND[2], 255);
+    let mut base = DisplayList::new(DSize::new(PARITY_WIDTH as f32, PARITY_HEIGHT as f32), 1.0, background);
+    base.push(DisplayItem::FillRect {
+        rect: Rect::new(0.0, 0.0, PARITY_WIDTH as f32, PARITY_HEIGHT as f32),
+        paint: Paint::solid(background),
+    });
+    let overlay =
+        overlay(document, frame, PARITY_WIDTH as f32, PARITY_HEIGHT as f32, 1.0, &engine(), &ImageCache::new(dir), &[])
+            .expect("the overlay");
+    let merged = composite(&base, &overlay);
+    let mut out = vec![0; (PARITY_WIDTH * PARITY_HEIGHT * 4) as usize];
+    let mut painter = Painter::new();
+    painter.set_font_registry(fonts);
+    painter.paint(&merged, &mut out).expect("paints");
+    out
+}
+
+fn channel_at(pixels: &[u8], x: i32, y: i32, channel: usize) -> u8 {
+    let x = x.clamp(0, PARITY_WIDTH as i32 - 1) as u32;
+    let y = y.clamp(0, PARITY_HEIGHT as i32 - 1) as u32;
+    pixels[((y * PARITY_WIDTH + x) * 4) as usize + channel]
+}
+
+fn edge_band(a: &[u8], b: &[u8]) -> Vec<bool> {
+    let mut band = vec![false; (PARITY_WIDTH * PARITY_HEIGHT) as usize];
+    for y in 0..PARITY_HEIGHT as i32 {
+        for x in 0..PARITY_WIDTH as i32 {
+            let mut range = 0u8;
+            let mut low = 255u8;
+            for pixels in [a, b] {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        for channel in 0..3 {
+                            let value = channel_at(pixels, x + dx, y + dy, channel);
+                            range = range.max(value);
+                            low = low.min(value);
+                        }
+                    }
+                }
+            }
+            if range - low > 24 {
+                for dy in -2..=2 {
+                    for dx in -2..=2 {
+                        let px = (x + dx).clamp(0, PARITY_WIDTH as i32 - 1) as u32;
+                        let py = (y + dy).clamp(0, PARITY_HEIGHT as i32 - 1) as u32;
+                        band[(py * PARITY_WIDTH + px) as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    band
+}
+
+fn write_png(path: &Path, pixels: &[u8]) {
+    let mut file = std::fs::File::create(path).expect("a PNG file");
+    let mut encoder = png::Encoder::new(&mut file, PARITY_WIDTH, PARITY_HEIGHT);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().expect("a PNG header").write_image_data(pixels).expect("PNG pixels");
+}
+
+fn parity_failure(name: &str, overlay: &[u8], tsx: &[u8]) -> Option<String> {
+    if let Some(dir) = std::env::var_os("PARITY_DUMP") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("the dump directory");
+        write_png(&dir.join(format!("{}-overlay.png", name.replace(' ', "_"))), overlay);
+        write_png(&dir.join(format!("{}-tsx.png", name.replace(' ', "_"))), tsx);
+    }
+    assert_eq!(overlay.len(), tsx.len(), "{name}");
+    let band = edge_band(overlay, tsx);
+    let mut total = 0u64;
+    let mut worst = 0u8;
+    let mut worst_at = (0, 0);
+    let mut offenders = Vec::new();
+    for (index, (a, b)) in overlay.as_chunks::<4>().0.iter().zip(tsx.as_chunks::<4>().0.iter()).enumerate() {
+        for c in 0..3 {
+            let difference = u8::abs_diff(a[c], b[c]);
+            total += u64::from(difference);
+            if !band[index] && difference > worst {
+                worst = difference;
+                worst_at = ((index % PARITY_WIDTH as usize) as u32, (index / PARITY_WIDTH as usize) as u32);
+            }
+            if !band[index] && difference > 12 && offenders.len() < 8 {
+                offenders.push((
+                    (index % PARITY_WIDTH as usize) as u32,
+                    (index / PARITY_WIDTH as usize) as u32,
+                    a[..3].to_vec(),
+                    b[..3].to_vec(),
+                ));
+            }
+        }
+    }
+    let mean = total as f64 / (PARITY_WIDTH * PARITY_HEIGHT * 3) as f64;
+    if mean > 1.5 {
+        return Some(format!("{name}: mean channel difference {mean:.3}"));
+    }
+    (worst > 12)
+        .then(|| format!("{name}: pixel {worst_at:?} differs by {worst} outside edges; offenders {offenders:?}"))
+}
+
+#[test]
+fn parity_the_overlay_and_the_exported_tsx_paint_the_same_pixels() {
+    let dir = scratch("parity");
+    let cases = parity_cases();
+    let entry = parity_project(dir.path(), &cases);
+    compile_with(&entry, &nsh_motion::CompileOptions::default()).expect("the exported module compiles");
+    let mut job = FramesJob::new(&entry, dir.path().join("frames"));
+    job.frames = Some(FrameRange::new(0, cases.len() as u32 * PARITY_SPAN - 1).unwrap().into());
+    job.scale = 1.0;
+    job.renderer = Renderer::Cpu;
+    render_frames(&job, |_| {}).expect("renders the frames");
+    let document = EditDocument::from_value(&json!({ "layers": parity_layers(&cases) }), 30.0).expect("the document");
+    let mut failures = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        let frame = index as u32 * PARITY_SPAN + case.local;
+        let tsx = decode_png(&dir.path().join("frames").join(format!("frame-{:05}.png", frame))).2;
+        let overlay = overlay_pixels(dir.path(), &document, frame);
+        failures.extend(parity_failure(case.name, &overlay, &tsx));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
