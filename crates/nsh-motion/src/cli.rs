@@ -2564,7 +2564,11 @@ fn run_mcp(extensions: &Extensions) -> Result<(), Error> {
 fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<u8, Error> {
     let target = args.target.map(crate::preview::PreviewTarget::from);
     crate::preview::check(target, args.port)?;
-    let nsh = crate::preview::nsh_binary(std::env::var_os("NSH").as_deref(), std::env::var_os("PATH").as_deref())?;
+    let nsh = crate::preview::nsh_binary(
+        std::env::var_os("NSH").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).as_deref(),
+    )?;
     let (width, height) =
         compositions_with(&args.entry, extensions)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
     let prepared = crate::preview::prepare(&args.entry)?;

@@ -263,8 +263,10 @@ prints the same object as the MCP `inspect` tool.
 
 ### `nsh-motion preview <entry>`
 
-Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command comes from the
-`NSH` variable or the search path; without it the command stops and prints the install line.
+Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command is the one the
+`NSH` variable names, or the newest by `nsh --version` among `~/.local/bin`, `~/.nsh/bin` and `PATH`, in that order
+for a tie, so a Homebrew 0.4.0 no longer shadows a 0.9.0 in `~/.local/bin`. Without one, the command stops and prints
+the install line.
 
 - Play, pause, scrub, previous and next frame, jump to start and end, in and out points, loop, rates of 0.25, 0.5,
   1 and 2, and a composition picker when the entry has more than one.
@@ -272,17 +274,21 @@ Opens the composition in a native window that plays it live, through `nsh run`. 
   and out points; `l` toggles loop.
 - Saving a file reloads the window and keeps the playhead. The preview lives inside your app: `.nsh-motion/` holds
   its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
-  time (or is created). The preview writes a `.gitignore` into `.nsh-motion/`, so git ignores that directory; `init` also
-  lists it in the project's `.gitignore`.
+  time (or is created) plus the capabilities the studio's Save and Export run under: `fs` read and write `.` in the
+  app, and `process.execute` `nsh-motion`. An existing `capabilities` keeps its entries and layout and gains only the
+  missing ones. The `preview-<hash>.tsx` entry opens with `globalThis.__nshMotionStudio = { entry, sidecar, binary }`,
+  the paths of the entry, of its `<entry>.studio.json` and of `nsh-motion`. The preview writes a `.gitignore` into
+  `.nsh-motion/`, so git ignores that directory; `init` also lists it in the project's `.gitignore`.
 - Audible composition tracks are pre-mixed into `.nsh-motion/audio/preview-<hash>-<idx>.wav` (via ffmpeg when installed, or the built-in 48 kHz WAV mixer) and played in sync through NSH's `AudioPlayer`, with a Sound/Muted button and volume slider in the transport (0.5x–2x playback rates; outside that range audio pauses). Host-side `PreviewAudioPlayer` also supports `afplay` and `ffplay`.
 - The window is the native studio: a top bar (composition picker, Fit / 50% / 100% zoom, `+ Text`, `+ Shape`, safe
   areas), the live stage in the middle, a dock below (transport, a ruler with a scrubber, a track for the composition,
   one per `<Sequence name>` and one per overlay layer) and a sidebar with Inspector, Layers and Composition tabs.
   Overlay layers are drawn over the composition inside the stage, in composition pixels, selected on the stage or in
   the Layers tab, and edited live in the Inspector (text and presets, size, colour, X/Y/W/H, opacity, start and
-  duration, visibility, duplicate, delete). They belong to the window, not to the entry. The window is at most
-  1280×800 points, the stage taking the room a 300-point sidebar, a 44-point top bar and a 236-point dock leave it;
-  a 1920×1080 entry opens at 1175×800.
+  duration, visibility, duplicate, delete). They are saved to `<entry>.studio.json` beside the entry, the file
+  `render --studio` reads. The window is at most 1280×800 points, the stage taking the room a 300-point sidebar, an
+  84-point top bar and a 236-point dock leave it; a 1920×1080 entry opens at 1104×800. The sidecar takes the `easeIn`
+  easing and the `slideDown` and `slideRight` transitions beside the others.
 
 `nsh-motion preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform (`nsh run
 --target`) instead of a window on this desktop; without `--target` nothing changes. `--window-size` goes to the desktop

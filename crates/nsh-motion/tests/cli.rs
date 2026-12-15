@@ -23,6 +23,10 @@ fn scratch(name: &str) -> tempfile::TempDir {
     tempfile::Builder::new().prefix(&format!("nsh-motion-cli-{name}-")).tempdir().expect("a temp dir")
 }
 
+fn without_nsh<'a>(command: &'a mut Command, home: &Path) -> &'a mut Command {
+    command.env_remove("NSH").env("PATH", home).env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }, home)
+}
+
 fn write_composition(dir: &Path, width: u32, height: u32) -> PathBuf {
     let entry = dir.join("video.tsx");
     std::fs::write(
@@ -813,7 +817,8 @@ fn system_fonts_are_opt_in_and_say_so() {
 fn preview_without_nsh_names_the_install_command_and_the_video_alternative() {
     let dir = scratch("preview-no-nsh");
     let entry = write_composition(dir.path(), 640, 360);
-    let output = run(Command::new(binary()).arg("preview").arg(&entry).env_remove("NSH").env("PATH", dir.path()));
+    let mut command = Command::new(binary());
+    let output = run(without_nsh(command.arg("preview").arg(&entry), dir.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("not on PATH"), "{stderr}");
@@ -1124,12 +1129,8 @@ fn preview_rejects_an_unknown_target() {
 fn preview_web_target_looks_for_nsh_like_the_window_does() {
     let dir = scratch("preview-target-web");
     let entry = write_composition(dir.path(), 640, 360);
-    let output = run(Command::new(binary())
-        .arg("preview")
-        .arg(&entry)
-        .args(["--target", "web"])
-        .env_remove("NSH")
-        .env("PATH", dir.path()));
+    let mut command = Command::new(binary());
+    let output = run(without_nsh(command.arg("preview").arg(&entry).args(["--target", "web"]), dir.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("not on PATH"), "{stderr}");

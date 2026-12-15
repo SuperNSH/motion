@@ -1047,7 +1047,7 @@ fn the_preview_entry_imports_the_preview_module_before_the_entry() {
     let prepared = nsh_motion::preview::prepare(&entry).expect("prepares");
     let wrapper = std::fs::read_to_string(&prepared.entry).expect("the preview entry");
     let preview_at = wrapper.find("\"./nsh-motion/preview\"").expect("the preview import");
-    let entry_at = wrapper.find("video.tsx").expect("the entry import");
+    let entry_at = wrapper.rfind("video.tsx").expect("the entry import");
     assert!(preview_at < entry_at, "{wrapper}");
     assert!(prepared.entry.parent().unwrap().join("nsh-motion/index.tsx").is_file());
     assert!(prepared.entry.parent().unwrap().join("nsh-motion/player.tsx").is_file());
@@ -1110,7 +1110,7 @@ fn the_preview_window_shows_the_scene_and_its_controls() {
         Driver::start(&bundle, Size::new(Points(1000.0), Points(800.0)), 1.0, ApproxTextEngine).expect("starts");
     driver.select(None).expect("selects");
     let shown = step_texts(&mut driver, 0);
-    for text in ["preview scene", "00:00.00 | 0 / 10", "Play"] {
+    for text in ["preview scene", "00:00.00 · f 0 / 10", "Play"] {
         assert!(shown.iter().any(|item| item == text), "{text}: {shown:?}");
     }
 }
