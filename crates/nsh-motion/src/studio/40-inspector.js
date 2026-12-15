@@ -1,20 +1,33 @@
 const NUMBER_FIELDS = {
-  fontSize: { min: 1, max: 2000, step: 1, label: "Font" }, fontWeight: { min: 100, max: 900, step: 100, integer: true, label: "Font" },
+  fontSize: { min: 1, max: 2000, step: 1, integer: true, label: "Font" }, fontWeight: { min: 100, max: 900, step: 100, integer: true, label: "Font" },
   letterSpacing: { min: -20, max: 40, step: 0.5, label: "Font" }, lineHeight: { min: 0.5, max: 3, step: 0.05, label: "Font" },
-  strokeWidth: { min: 0, max: 40, step: 0.5, label: "Color" }, radius: { min: 0, max: 400, step: 1, label: "Color" }, padding: { min: 0, max: 200, step: 1, label: "Color" },
-  x: { min: -100000, max: 100000, step: 1, label: "Transform" }, y: { min: -100000, max: 100000, step: 1, label: "Transform" },
-  width: { min: 1, max: 100000, step: 1, label: "Transform" }, height: { min: 1, max: 100000, step: 1, label: "Transform" },
-  rotation: { min: -36000, max: 36000, step: 1, label: "Transform" }, opacity: { min: 0, max: 1, step: 0.05, label: "Transform" }, scale: { min: 0.01, max: 100, step: 0.05, label: "Transform" },
-  from: { min: 0, max: 1000000, step: 1, integer: true, label: "Timing" }, duration: { min: 1, max: 1000000, step: 1, integer: true, label: "Timing" },
-  shadowX: { min: -1000, max: 1000, step: 1, label: "Color" }, shadowY: { min: -1000, max: 1000, step: 1, label: "Color" }, shadowBlur: { min: 0, max: 100, step: 1, label: "Color" },
+  maxWidth: { min: 1, max: 100000, step: 1, integer: true, label: "Text", optional: true },
+  strokeWidth: { min: 0, max: 200, step: 0.5, label: "Color" }, radius: { min: 0, max: 400, step: 1, integer: true, label: "Color" }, padding: { min: 0, max: 400, step: 1, integer: true, label: "Badge" },
+  starPoints: { min: 3, max: 24, step: 1, integer: true, label: "Shape" }, starInner: { min: 0.05, max: 0.95, step: 0.01, label: "Shape" },
+  headLength: { min: 4, max: 120, step: 1, integer: true, label: "Shape" }, headAngle: { min: 5, max: 80, step: 1, integer: true, label: "Shape" },
+  blur: { min: 0, max: 100, step: 1, label: "Appearance" }, backdropBlur: { min: 0, max: 100, step: 1, label: "Appearance" },
+  x: { min: -100000, max: 100000, step: 1, decimals: 0, label: "Transform" }, y: { min: -100000, max: 100000, step: 1, decimals: 0, label: "Transform" },
+  width: { min: 1, max: 100000, step: 1, integer: true, label: "Transform" }, height: { min: 1, max: 100000, step: 1, integer: true, label: "Transform" },
+  rotation: { min: -36000, max: 36000, step: 1, decimals: 1, label: "Transform" }, opacity: { min: 0, max: 1, step: 0.05, label: "Transform" }, scale: { min: 0.01, max: 100, step: 0.05, label: "Transform" },
+  from: { min: 0, max: 10000000, step: 1, integer: true, label: "Timing" }, duration: { min: 1, max: 10000000, step: 1, integer: true, label: "Timing" },
+  shadowX: { min: -1000, max: 1000, step: 1, integer: true, label: "Color" }, shadowY: { min: -1000, max: 1000, step: 1, integer: true, label: "Color" }, shadowBlur: { min: 0, max: 200, step: 1, integer: true, label: "Color" },
   transitionInDuration: { min: 1, max: 240, step: 1, integer: true, label: "Transition" }, transitionOutDuration: { min: 1, max: 240, step: 1, integer: true, label: "Transition" }
 };
-const KIND_FIELDS = {
-  text: ["text", "fontFamily", "fontSize", "fontWeight", "letterSpacing", "lineHeight", "align", "color"],
-  shape: ["shape", "paint"],
-  badge: ["text", "paint", "badge"]
+const KIND_SECTIONS = {
+  text: ["text", "appearance"],
+  badge: ["text", "paint", "badge", "appearance"],
+  shape: ["shape", "paint", "appearance"],
+  image: ["image", "paint", "appearance"]
 };
 const CHECK_DEFAULT_SHADOW = { color: "#00000099", x: 0, y: 8, blur: 24 };
+const FIELD_INPUTS = {
+  text: "f-text", name: "f-name", fontFamily: "f-fontFamily", fontSize: "f-fontSize", fontWeight: "f-fontWeight", letterSpacing: "f-letterSpacing", lineHeight: "f-lineHeight",
+  align: "f-align", color: "f-color-hex", fill: "f-fill-hex", stroke: "f-stroke-hex", strokeWidth: "f-strokeWidth", radius: "f-radius", padding: "f-padding",
+  shadow: "f-shadowBlur", x: "f-x", y: "f-y", width: "f-width", height: "f-height", rotation: "f-rotation", opacity: "f-opacity", scale: "f-scale", from: "f-from", duration: "f-duration",
+  transitionIn: "f-transitionIn", transitionOut: "f-transitionOut", shape: "f-shape", blend: "f-blend", blur: "f-blur", fontStyle: "f-fontStyle", textTransform: "f-textTransform",
+  textDecoration: "f-textDecoration", maxWidth: "f-maxWidth", starPoints: "f-starPoints", starInner: "f-starInner", headLength: "f-headLength", headAngle: "f-headAngle", src: "f-src-search",
+  fit: "f-fit", backdropBlur: "f-backdropBlur", keyframes: "kf-x"
+};
 
 function renderEdit() {
   const layers = selectedLayers();
@@ -23,6 +36,7 @@ function renderEdit() {
   $("edit-empty").hidden = layers.length > 0 || !!node;
   $("edit-multi").hidden = layers.length < 2;
   $("edit-node").hidden = layers.length > 0 || !node;
+  $("copy-notice").hidden = !(studio.copiedFromTsx && studio.copiedFromTsx.size);
   form.hidden = layers.length !== 1;
   if (layers.length > 1) {
     $("multi-count").textContent = layers.length + " Studio layers selected";
@@ -41,26 +55,71 @@ function renderEdit() {
   const layer = layers[0];
   form.dataset.layerId = layer.id;
   const chip = $("f-kind");
-  chip.textContent = layer.kind === "badge" ? "BDG" : layer.kind.slice(0, 3).toUpperCase();
+  chip.textContent = layer.kind === "badge" ? "BDG" : layer.kind === "image" ? "IMG" : layer.kind.slice(0, 3).toUpperCase();
   chip.style.background = kindColor(layer.kind);
   document.querySelectorAll("#edit-form .edit-section[data-section]").forEach((section) => {
-    section.hidden = !KIND_FIELDS[layer.kind].includes(section.dataset.section);
+    section.hidden = !KIND_SECTIONS[layer.kind].includes(section.dataset.section);
   });
+  const shape = layer.shape;
+  const strokeShape = layer.kind === "shape" && isStrokeShape(shape);
+  $("f-fill-row").hidden = strokeShape || layer.kind === "image";
+  $("f-fill-label").textContent = "Fill";
+  $("f-stroke-label").textContent = strokeShape ? "Line colour" : "Stroke";
+  $("f-stroke-label").parentElement.querySelector("#f-stroke-none").hidden = strokeShape;
+  $("f-strokeWidth-label").firstChild.textContent = strokeShape ? "Line width" : "Stroke width";
+  $("f-radius-label").hidden = !(layer.kind === "badge" || layer.kind === "image" || (layer.kind === "shape" && shape === "rect"));
+  $("f-fill-gradient").hidden = !(layer.kind === "badge" || (layer.kind === "shape" && shape === "rect"));
+  $("f-star-fields").hidden = !(layer.kind === "shape" && shape === "star");
+  $("f-arrow-fields").hidden = !(layer.kind === "shape" && shape === "arrow");
+  $("f-background").hidden = layer.kind !== "text" && layer.kind !== "badge";
+  $("f-background").setAttribute("aria-pressed", String(layer.kind === "badge"));
+  $("f-background").textContent = layer.kind === "badge" ? "Background: on" : "Background: none";
+  $("f-backdrop-label").hidden = !backdropSupported(layer);
   setField("f-name", layer.name);
   setField("f-text", layer.text);
-  if (KIND_FIELDS[layer.kind].includes("text")) $("f-fontFamily").value = layer.fontFamily;
-  setNumber("f-fontSize", layer.fontSize);
-  setNumber("f-fontWeight", layer.fontWeight);
-  setNumber("f-letterSpacing", layer.letterSpacing);
-  setNumber("f-lineHeight", layer.lineHeight);
-  setRadio("f-align", layer.align);
-  setColor("f-color", layer.color);
-  if (layer.kind === "shape") setRadio("f-shape", layer.shape);
+  if (KIND_SECTIONS[layer.kind].includes("text")) {
+    $("f-fontFamily").value = layer.fontFamily;
+    setNumber("f-fontSize", layer.fontSize);
+    setNumber("f-fontWeight", layer.fontWeight);
+    setNumber("f-letterSpacing", layer.letterSpacing);
+    setNumber("f-lineHeight", layer.lineHeight);
+    $("f-fontStyle").value = layer.fontStyle || "normal";
+    $("f-textTransform").value = layer.textTransform || "none";
+    $("f-textDecoration").value = layer.textDecoration || "none";
+    setNumber("f-maxWidth", layer.maxWidth);
+    setRadio("f-align", layer.align);
+    setColor("f-color", layer.color);
+  }
+  if (layer.kind === "shape") {
+    setRadio("f-shape", shape);
+    setNumber("f-starPoints", layer.starPoints === undefined ? 5 : layer.starPoints);
+    setNumber("f-starInner", layer.starInner === undefined ? 0.45 : layer.starInner);
+    setNumber("f-headLength", layer.headLength === undefined ? 24 : layer.headLength);
+    setNumber("f-headAngle", layer.headAngle === undefined ? 30 : layer.headAngle);
+  }
+  if (layer.kind === "image") {
+    setField("f-src-search", "");
+    renderAssetList(layer.src);
+    $("f-fit").value = layer.fit || "fill";
+  }
   setOptionalColor("f-fill", layer.fill);
-  setOptionalColor("f-stroke", layer.stroke);
-  setNumber("f-strokeWidth", layer.strokeWidth);
+  const gradient = layer.fill && typeof layer.fill === "object";
+  $("f-fill-gradient").setAttribute("aria-pressed", String(gradient));
+  $("f-fill-note").hidden = !(!gradient && !layer.fill && !strokeShape && (layer.kind === "shape" && !isStrokeShape(shape)));
+  $("f-fill-note").textContent = "No fill: the shape paints nothing";
+  renderGradientEditor(layer);
+  if (strokeShape) {
+    setOptionalColor("f-stroke", layer.stroke || layer.fill || "#ffffffff");
+    setNumber("f-strokeWidth", layer.stroke ? layer.strokeWidth : lineWidth(layer));
+  } else {
+    setOptionalColor("f-stroke", layer.stroke);
+    setNumber("f-strokeWidth", layer.strokeWidth);
+  }
   setNumber("f-radius", layer.radius);
   setNumber("f-padding", layer.padding);
+  $("f-blend").value = layer.blend || "normal";
+  setNumber("f-blur", layer.blur);
+  if (backdropSupported(layer)) setNumber("f-backdropBlur", layer.backdropBlur);
   const shadow = layer.shadow;
   $("f-shadow").checked = !!shadow;
   $("f-shadow-fields").classList.toggle("disabled", !shadow);
@@ -75,22 +134,42 @@ function renderEdit() {
   setNumber("f-rotation", animatedValue(layer, "rotation", app.frame));
   setNumber("f-opacity", animatedValue(layer, "opacity", app.frame));
   setNumber("f-scale", animatedValue(layer, "scale", app.frame));
-  setNumber("f-from", layer.from);
-  setNumber("f-duration", layer.duration);
-  setTransition("In", layer.transitionIn);
-  setTransition("Out", layer.transitionOut);
+  const total = duration();
+  $("f-from").max = String(Math.max(0, total - 1));
+  $("f-duration").max = String(Math.max(1, total - layer.from));
+  setNumber("f-from", Math.min(layer.from, Math.max(0, total - 1)));
+  setNumber("f-duration", Math.min(layer.duration, Math.max(1, total - layer.from)));
+  setTransition("In", layer.transitionIn, layer.duration);
+  setTransition("Out", layer.transitionOut, layer.duration);
+  const measured = measuredSize(layer);
+  const sizeNote = $("f-size-note");
+  if (layer.kind === "badge" && measured) {
+    sizeNote.textContent = "auto (" + Math.round(measured.width) + "×" + Math.round(measured.height) + "). W and H are minimum sizes.";
+    $("f-width").min = "1";
+  } else if (layer.kind === "badge") {
+    sizeNote.textContent = "auto size. W and H are minimum sizes.";
+  } else if (layer.kind === "text" && measured) {
+    sizeNote.textContent = "The height follows the text (" + Math.round(measured.height) + " px).";
+  } else sizeNote.textContent = "";
   ANIMATED_PROPS.forEach((prop) => {
     const kfs = layer.keyframes ? layer.keyframes[prop] : null;
     const at = !!kfs && kfs.some((kf) => kf.frame === app.frame - layer.from);
     $("kf-" + prop).setAttribute("aria-pressed", String(at));
     $("kf-" + prop).title = (at ? "Remove the " : "Add a ") + prop + " keyframe at the playhead" + (kfs && kfs.length ? " (" + kfs.length + " keyframes)" : "");
   });
+  renderKfTables(layer);
   $("f-visible").setAttribute("aria-pressed", String(layer.visible !== false));
   $("f-visible").replaceChildren(svgIcon(layer.visible === false ? "eye-off" : "eye"));
   $("f-visible").title = layer.visible === false ? "Show the layer" : "Hide the layer";
   $("f-lock").setAttribute("aria-pressed", String(!!layer.locked));
   $("f-lock").replaceChildren(svgIcon(layer.locked ? "lock" : "unlock"));
   $("f-lock").title = layer.locked ? "Unlock the layer" : "Lock the layer";
+}
+
+function backdropSupported(layer) {
+  if (layer.backdropBlur > 0) return true;
+  if (app.backdropOk === false) return false;
+  return layer.kind === "badge" || (layer.kind === "shape" && layer.shape === "rect");
 }
 
 function renderNodeCard(node) {
@@ -109,14 +188,25 @@ function renderNodeCard(node) {
 function setField(id, value) {
   const input = $(id);
   if (document.activeElement === input) return;
-  if (input.value !== String(value === undefined || value === null ? "" : value)) input.value = value === undefined || value === null ? "" : String(value);
+  const text = value === undefined || value === null ? "" : String(value);
+  if (input.value !== text) input.value = text;
 }
 
 function setNumber(id, value) {
   const input = $(id);
-  if (document.activeElement === input || typeof value !== "number" || !Number.isFinite(value)) return;
-  const text = String(Math.round(value * 100) / 100);
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    if (document.activeElement !== input && input.value !== "") input.value = "";
+    return;
+  }
+  if (document.activeElement === input && !input.classList.contains("invalid")) return;
+  const spec = NUMBER_FIELDS[id.slice(2)] || {};
+  const text = String(roundTo(value, spec.decimals === undefined ? 2 : spec.decimals));
   if (input.value !== text) input.value = text;
+}
+
+function roundTo(value, decimals) {
+  const factor = Math.pow(10, decimals);
+  return Math.round(value * factor) / factor;
 }
 
 function setRadio(name, value) {
@@ -125,29 +215,40 @@ function setRadio(name, value) {
 }
 
 function hex6(color) { return /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(color || "") ? color.slice(0, 7).toLowerCase() : "#000000"; }
+function alphaOf(color) { return /^#[0-9a-fA-F]{8}$/.test(color || "") ? parseInt(color.slice(7), 16) / 255 : 1; }
+function withAlpha(color, alpha) { const base = hex6(color); return alpha >= 0.999 ? base : base + Math.round(clamp(alpha, 0, 1) * 255).toString(16).padStart(2, "0"); }
 
 function setColor(id, value) {
   $(id).value = hex6(value);
   setField(id + "-hex", value || "");
+  const alpha = $(id + "-alpha");
+  if (alpha) alpha.value = String(alphaOf(value));
 }
 
 function setOptionalColor(id, value) {
-  const on = !!value;
+  const on = !!value && typeof value !== "object";
+  const gradient = !!value && typeof value === "object";
   $(id).disabled = !on;
-  $(id).value = hex6(value);
-  setField(id + "-hex", value || "");
+  $(id).value = hex6(on ? value : gradient ? value.stops[0].color : null);
+  setField(id + "-hex", on ? value : "");
+  const alpha = $(id + "-alpha");
+  if (alpha) {
+    alpha.disabled = !on;
+    alpha.value = String(on ? alphaOf(value) : gradient ? alphaOf(value.stops[0].color) : 1);
+  }
   const noneButton = $(id + "-none");
-  noneButton.setAttribute("aria-pressed", String(!on));
-  noneButton.parentElement.classList.toggle("disabled", !on);
+  noneButton.setAttribute("aria-pressed", String(!on && !gradient));
+  noneButton.parentElement.classList.toggle("disabled", !on && !gradient);
 }
 
-function setTransition(side, transition) {
+function setTransition(side, transition, clipDuration) {
   $("f-transition" + side).value = transition ? transition.kind : "";
   const prefix = "f-transition" + side;
   setNumber(prefix + "Duration", transition ? transition.duration : 12);
-  $(prefix + "Easing").value = transition ? transition.easing : "easeOut";
+  $(prefix + "Easing").value = transition ? transition.easing || "easeOut" : "easeOut";
   $(prefix + "Duration").disabled = !transition;
   $(prefix + "Easing").disabled = !transition;
+  $(prefix + "Duration").max = String(Math.max(1, Math.min(240, transition ? clipDuration : 240)));
 }
 
 function fieldKey(input, prefix) {
@@ -158,9 +259,10 @@ function fieldKey(input, prefix) {
 function parseNumber(input, spec) {
   const raw = input.value.trim();
   const value = Number(raw);
-  if (raw === "" || !Number.isFinite(value)) return { error: "Enter a number" };
+  if (raw === "") return { error: "", empty: true };
+  if (!Number.isFinite(value)) return { error: "Enter a number" };
   if (value < spec.min || value > spec.max) return { error: "Between " + spec.min + " and " + spec.max };
-  return { value: spec.integer ? Math.round(value) : Math.round(value * 100) / 100 };
+  return { value: spec.integer ? Math.round(value) : roundTo(value, spec.decimals === undefined ? 2 : spec.decimals) };
 }
 
 function showFieldError(input, message) {
@@ -181,17 +283,31 @@ function bindNumber(id, apply) {
   const input = $(id);
   const spec = NUMBER_FIELDS[id.slice(2)];
   input.addEventListener("focus", () => { delete input.dataset.key; });
-  input.addEventListener("change", () => {
+  const commit = () => {
     const layer = primaryLayer();
     if (!layer) return;
     const parsed = parseNumber(input, spec);
+    if (parsed.empty) {
+      if (spec.optional) {
+        showFieldError(input, null);
+        studio.mutate(spec.label, (doc) => apply(doc.layers.find((item) => item.id === layer.id), undefined, doc), fieldKey(input, "prop-" + id));
+      }
+      return;
+    }
     if (parsed.error) {
       showFieldError(input, parsed.error);
       return;
     }
     showFieldError(input, null);
-    input.value = String(parsed.value);
+    if (Number(input.value) !== parsed.value) input.value = String(parsed.value);
     studio.mutate(spec.label, (doc) => apply(doc.layers.find((item) => item.id === layer.id), parsed.value, doc), fieldKey(input, "prop-" + id));
+  };
+  input.addEventListener("input", commit);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      input.blur();
+    }
   });
   input.addEventListener("blur", () => { delete input.dataset.key; });
 }
@@ -199,23 +315,37 @@ function bindNumber(id, apply) {
 function bindColor(id, apply, options) {
   const swatch = $(id);
   const hex = $(id + "-hex");
+  const alpha = $(id + "-alpha");
   const commit = (value, input) => {
     const layer = primaryLayer();
     if (!layer) return;
     studio.mutate("Color", (doc) => apply(doc.layers.find((item) => item.id === layer.id), value), fieldKey(input, "color-" + id));
     showFieldError(hex, null);
-    hex.value = value;
+    if (hex.value.toLowerCase() !== value) hex.value = value;
   };
-  swatch.addEventListener("input", () => commit(swatch.value, swatch));
+  swatch.addEventListener("input", () => commit(withAlpha(swatch.value, alpha ? Number(alpha.value) : 1), swatch));
+  swatch.addEventListener("change", () => { delete swatch.dataset.key; });
+  if (alpha) {
+    alpha.addEventListener("input", () => commit(withAlpha(hex.value, Number(alpha.value)), alpha));
+    alpha.addEventListener("change", () => { delete alpha.dataset.key; });
+  }
   hex.addEventListener("change", () => {
-    const value = hex.value.trim();
+    const value = hex.value.trim().toLowerCase();
     if (!/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(value)) {
       showFieldError(hex, "Use #RRGGBB or #RRGGBBAA");
       return;
     }
     showFieldError(hex, null);
-    commit(value.toLowerCase(), hex);
-    swatch.value = value.slice(0, 7).toLowerCase();
+    commit(value, hex);
+    swatch.value = value.slice(0, 7);
+    if (alpha) alpha.value = String(alphaOf(value));
+    delete hex.dataset.key;
+  });
+  hex.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      hex.blur();
+    }
   });
   if (options && options.none) {
     const noneButton = $(id + "-none");
@@ -227,12 +357,12 @@ function bindColor(id, apply, options) {
   }
 }
 
-function bindRadio(name, apply) {
+function bindRadio(name, apply, label) {
   document.querySelectorAll('input[name="' + name + '"]').forEach((input) => {
     input.addEventListener("change", () => {
       const layer = primaryLayer();
       if (!layer || !input.checked) return;
-      studio.mutate(name === "f-shape" ? "Shape" : "Font", (doc) => apply(doc.layers.find((item) => item.id === layer.id), input.value), studio.beginGesture("prop-" + name));
+      studio.mutate(label || "Font", (doc) => apply(doc.layers.find((item) => item.id === layer.id), input.value), studio.beginGesture("prop-" + name));
     });
   });
 }
@@ -261,13 +391,17 @@ function setTransitionPart(layer, side, field, value) {
   layer[key][field] = value;
 }
 
-function toggleKeyframe(id, prop) {
+function toggleKeyframe(id, prop, alt) {
   const layer = layerById(id);
   if (!layer) return;
   const kfs = (layer.keyframes && layer.keyframes[prop]) || [];
   const rel = app.frame - layer.from;
   const value = animatedValue(layer, prop, app.frame);
   const atPlayhead = kfs.findIndex((kf) => kf.frame === rel);
+  if (atPlayhead < 0 && (rel < 0 || rel >= layer.duration) && !alt) {
+    setStatus("Move the playhead inside " + layer.name + " to add a keyframe (Alt+click adds it at the edge)", "bad", true);
+    return;
+  }
   studio.mutate("Keyframe", (doc) => {
     const target = doc.layers.find((item) => item.id === id);
     if (!target) return;
@@ -283,7 +417,8 @@ function toggleKeyframe(id, prop) {
       const existing = list.findIndex((kf) => kf.frame === frame);
       if (existing >= 0) list[existing].value = value;
       else {
-        list.push({ frame, value, easing: "easeOut" });
+        const previous = list.filter((kf) => kf.frame < frame).pop();
+        list.push({ frame, value, easing: previous ? previous.easing || "linear" : "easeOut" });
         list.sort((a, b) => a.frame - b.frame);
       }
       target.keyframes[prop] = list;
@@ -296,6 +431,10 @@ function setupEditForm() {
   bindNumber("f-fontWeight", (layer, value) => { layer.fontWeight = value; });
   bindNumber("f-letterSpacing", (layer, value) => { layer.letterSpacing = value; });
   bindNumber("f-lineHeight", (layer, value) => { layer.lineHeight = value; });
+  bindNumber("f-maxWidth", (layer, value) => {
+    if (value === undefined) delete layer.maxWidth;
+    else layer.maxWidth = value;
+  });
   bindColor("f-color", (layer, value) => { layer.color = value; });
   bindNumber("f-strokeWidth", (layer, value) => { layer.strokeWidth = value; });
   bindNumber("f-radius", (layer, value) => { layer.radius = value; });
@@ -322,19 +461,31 @@ function setupEditForm() {
   bindNumber("f-rotation", (layer, value, doc) => setLayerProperty(doc, layer.id, "rotation", value, app.frame));
   bindNumber("f-opacity", (layer, value, doc) => setLayerProperty(doc, layer.id, "opacity", value, app.frame));
   bindNumber("f-scale", (layer, value, doc) => setLayerProperty(doc, layer.id, "scale", value, app.frame));
-  bindNumber("f-from", (layer, value) => { layer.from = value; });
-  bindNumber("f-duration", (layer, value) => { layer.duration = value; });
+  bindNumber("f-from", (layer, value) => { layer.from = Math.min(value, Math.max(0, duration() - 1)); });
+  bindNumber("f-duration", (layer, value) => { layer.duration = Math.max(1, Math.min(value, duration() - layer.from)); });
   bindTransitionFields("In");
   bindTransitionFields("Out");
   bindSelect("f-fontFamily", "Font", (layer, value) => { layer.fontFamily = value; });
+  bindSelect("f-fontStyle", "Font", (layer, value) => { layer.fontStyle = value; });
+  bindSelect("f-textTransform", "Font", (layer, value) => { layer.textTransform = value; });
+  bindSelect("f-textDecoration", "Font", (layer, value) => { layer.textDecoration = value; });
+  bindSelect("f-fit", "Image", (layer, value) => { layer.fit = value; });
+  bindSelect("f-blend", "Appearance", (layer, value) => { layer.blend = value; });
+  bindNumber("f-blur", (layer, value) => { layer.blur = value; });
+  bindNumber("f-backdropBlur", (layer, value) => { layer.backdropBlur = value; });
+  bindNumber("f-starPoints", (layer, value) => { layer.starPoints = value; });
+  bindNumber("f-starInner", (layer, value) => { layer.starInner = value; });
+  bindNumber("f-headLength", (layer, value) => { layer.headLength = value; });
+  bindNumber("f-headAngle", (layer, value) => { layer.headAngle = value; });
   bindRadio("f-align", (layer, value) => { layer.align = value; });
-  bindRadio("f-shape", (layer, value) => { layer.shape = value; });
+  bindRadio("f-shape", (layer, value) => { layer.shape = value; }, "Shape");
   const text = $("f-text");
   text.addEventListener("focus", () => { delete text.dataset.key; });
   text.addEventListener("input", () => {
     const layer = primaryLayer();
     if (!layer) return;
     const value = text.value;
+    layer.text = value;
     if (!value.length) return;
     studio.mutate("Edit Text", (doc) => {
       const target = doc.layers.find((item) => item.id === layer.id);
@@ -355,14 +506,45 @@ function setupEditForm() {
     const layer = primaryLayer();
     if (layer) toggleLayerField(layer.id, "locked", !layer.locked);
   });
-  $("f-duplicate").appendChild(svgIcon("duplicate"));
+  $("f-duplicate").replaceChildren(svgIcon("duplicate"));
   $("f-duplicate").addEventListener("click", duplicateSelection);
-  $("f-delete").appendChild(svgIcon("delete"));
+  $("f-delete").replaceChildren(svgIcon("delete"));
   $("f-delete").addEventListener("click", deleteSelection);
+  $("f-background").addEventListener("click", () => {
+    const layer = primaryLayer();
+    if (!layer) return;
+    studio.mutate(layer.kind === "badge" ? "Remove background" : "Add background", (doc) => {
+      const target = doc.layers.find((item) => item.id === layer.id);
+      if (!target) return;
+      if (target.kind === "badge") {
+        ["fill", "stroke", "strokeWidth", "radius", "padding"].forEach((key) => { delete target[key]; });
+        target.kind = "text";
+      } else {
+        Object.assign(target, { kind: "badge", fill: "#ffffff", stroke: null, strokeWidth: 0, radius: 8, padding: 16 });
+      }
+    }, studio.beginGesture("background"));
+  });
+  $("f-fill-gradient").addEventListener("click", () => {
+    const layer = primaryLayer();
+    if (!layer) return;
+    const editing = !$("gradient-editor").hidden;
+    if (editing) {
+      renderGradientEditor(layer, false);
+      return;
+    }
+    if (!layer.fill || typeof layer.fill !== "object") {
+      const base = typeof layer.fill === "string" ? layer.fill : "#86aaff";
+      studio.mutate("Color", (doc) => {
+        const target = doc.layers.find((item) => item.id === layer.id);
+        if (target) target.fill = { angle: 90, stops: [{ at: 0, color: base }, { at: 1, color: withAlpha(base, 0.2) }] };
+      }, studio.beginGesture("gradient"));
+    }
+    renderGradientEditor(layer, true);
+  });
   ANIMATED_PROPS.forEach((prop) => {
-    $("kf-" + prop).addEventListener("click", () => {
+    $("kf-" + prop).addEventListener("click", (event) => {
       const layer = primaryLayer();
-      if (layer) toggleKeyframe(layer.id, prop);
+      if (layer) toggleKeyframe(layer.id, prop, event.altKey);
     });
   });
   $("edit-form").addEventListener("submit", (event) => event.preventDefault());
@@ -371,24 +553,51 @@ function setupEditForm() {
     if (!node || !node.bounds) return;
     const b = node.bounds;
     const fontSize = Math.max(8, Math.round(Math.min(b.h * 0.7, b.w / 4)));
-    addLayer("text", { x: b.x, y: b.y, width: Math.max(1, b.w), height: Math.max(1, b.h) }, { text: node.text || node.kind, fontSize, fontWeight: node.kind === "text" ? 400 : 700 });
+    const layer = addLayer("text", { x: Math.round(b.x), y: Math.round(b.y), width: Math.max(1, Math.round(b.w)), height: Math.max(1, Math.round(b.h)) }, { text: node.text || node.kind, fontSize, fontWeight: node.kind === "text" ? 400 : 700 });
+    if (layer) {
+      if (!studio.copiedFromTsx) studio.copiedFromTsx = new Set();
+      studio.copiedFromTsx.add(layer.id);
+      $("copy-notice").hidden = false;
+      if (app.tab === "layers") renderStudioLayers();
+      syncClips();
+      setStatus("Copied as an editable layer. The original node still paints underneath.", "", true);
+    }
   });
+  setupMultiCard();
+}
+
+function setupMultiCard() {
+  const align = $("multi-align");
+  [["align-left", "Align left", "left", "Ctrl/Cmd+Shift+Left"], ["align-center-h", "Centre horizontally", "center-h", "Ctrl/Cmd+Shift+X"], ["align-right", "Align right", "right", "Ctrl/Cmd+Shift+Right"],
+    ["align-top", "Align top", "top", "Ctrl/Cmd+Shift+Up"], ["align-center-v", "Centre vertically", "center-v", "Ctrl/Cmd+Shift+Y"], ["align-bottom", "Align bottom", "bottom", "Ctrl/Cmd+Shift+Down"],
+    ["distribute-h", "Distribute horizontally (3 or more)", "h", "Ctrl/Cmd+Shift+H"], ["distribute-v", "Distribute vertically (3 or more)", "v", "Ctrl/Cmd+Shift+V"]].forEach(([icon, label, kind, keys]) => {
+    const node = iconButton("btn icon", icon, label + " (" + hintFor(keys) + ")");
+    node.addEventListener("click", () => (kind === "h" || kind === "v" ? distributeSelection(kind) : alignSelection(kind)));
+    align.appendChild(node);
+  });
+  const arrange = $("multi-arrange");
+  [["back", "Send to back (Shift+[)", "back"], ["backward", "Send backward ([)", "backward"], ["forward", "Bring forward (])", "forward"], ["front", "Bring to front (Shift+])", "front"]].forEach(([icon, title, mode]) => {
+    const node = iconButton("btn icon", icon, title);
+    node.addEventListener("click", () => arrangeSelection(mode));
+    arrange.appendChild(node);
+  });
+  $("multi-copy").addEventListener("click", copySelection);
+  $("multi-cut").addEventListener("click", cutSelection);
+  $("multi-paste").addEventListener("click", pasteClipboard);
   $("multi-visible").addEventListener("click", () => {
-    const show = selectedLayers().some((layer) => layer.visible === false);
-    const ids = selectedLayers().map((layer) => layer.id);
-    studio.mutate("Layer", (doc) => { doc.layers.forEach((layer) => { if (ids.includes(layer.id)) layer.visible = show; }); }, studio.beginGesture("multi-visible"));
+    const layers = selectedLayers();
+    showLayers(layers, layers.some((layer) => layer.visible === false));
   });
   $("multi-lock").addEventListener("click", () => {
-    const lock = !selectedLayers().every((layer) => layer.locked);
-    const ids = selectedLayers().map((layer) => layer.id);
-    studio.mutate("Layer", (doc) => { doc.layers.forEach((layer) => { if (ids.includes(layer.id)) layer.locked = lock; }); }, studio.beginGesture("multi-lock"));
+    const layers = selectedLayers();
+    lockLayers(layers, !layers.every((layer) => layer.locked));
   });
   $("multi-duplicate").addEventListener("click", duplicateSelection);
   $("multi-delete").addEventListener("click", deleteSelection);
 }
 
 function toggleLayerField(id, field, value) {
-  studio.mutate("Layer", (doc) => {
+  studio.mutate(field === "locked" ? (value ? "Lock" : "Unlock") : (value ? "Show" : "Hide"), (doc) => {
     const layer = doc.layers.find((item) => item.id === id);
     if (layer) layer[field] = value;
   }, studio.beginGesture("layer-" + field + "-" + id));
@@ -403,17 +612,18 @@ function renameLayer(id, name) {
   }, studio.beginGesture("rename"));
 }
 
-function renameInline(container, current, done) {
+function renameInline(container, current, done, options) {
   const input = element("input");
   input.type = "text";
   input.value = current;
-  input.maxLength = 80;
-  input.setAttribute("aria-label", "Layer name");
+  input.maxLength = 120;
+  input.setAttribute("aria-label", "Label");
   container.replaceChildren(input);
   input.focus();
   input.select();
   const finish = (commit) => {
-    if (commit && input.value.trim()) done(input.value.trim());
+    const value = input.value.trim();
+    if (commit && (value || (options && options.allowEmpty)) && value !== current) done(value);
     else container.textContent = current;
   };
   input.addEventListener("keydown", (event) => {
@@ -434,7 +644,7 @@ function renderStudioLayers() {
   $("studio-empty").hidden = layers.length > 0;
   $("studio-count").textContent = layers.length ? String(layers.length) : "";
   layers.forEach((layer, displayIndex) => {
-    const row = element("div", "studio-layer-row" + (layer.visible === false ? " is-hidden" : ""));
+    const row = element("div", "studio-layer-row" + (layer.visible === false ? " is-hidden" : "") + (layer.locked ? " is-locked" : ""));
     row.dataset.layerId = layer.id;
     row.setAttribute("role", "option");
     row.setAttribute("aria-selected", String(sel.ids.includes(layer.id)));
@@ -448,11 +658,13 @@ function renderStudioLayers() {
       row.classList.add("dragging");
     });
     row.appendChild(grip);
-    const kind = element("span", "row-kind", layer.kind === "badge" ? "B" : layer.kind === "text" ? "T" : "S");
+    const kind = element("span", "row-kind", layer.kind === "badge" ? "B" : layer.kind === "text" ? "T" : layer.kind === "image" ? "I" : "S");
     kind.style.background = kindColor(layer.kind);
     kind.style.color = "#0a1020";
     row.appendChild(kind);
     const name = element("span", "row-name", layer.name);
+    if (studio.copiedFromTsx && studio.copiedFromTsx.has(layer.id)) name.appendChild(element("span", "copy-badge", "copy"));
+    if (layer.locked) name.appendChild(element("span", "lock-badge", "locked"));
     row.appendChild(name);
     row.appendChild(element("span", "row-time", layer.from + "+" + layer.duration + "f"));
     const eye = iconButton("icon-btn", layer.visible === false ? "eye-off" : "eye", layer.visible === false ? "Show the layer" : "Hide the layer");
@@ -469,17 +681,21 @@ function renderStudioLayers() {
       event.stopPropagation();
       toggleLayerField(layer.id, "locked", !layer.locked);
     });
-    const duplicate = iconButton("icon-btn", "duplicate", "Duplicate the layer (⌘D)");
+    const duplicate = iconButton("icon-btn", "duplicate", "Duplicate the layer (" + hintFor(MOD + "+D") + ")");
     duplicate.setAttribute("aria-label", "Duplicate " + layer.name);
     duplicate.addEventListener("click", (event) => {
       event.stopPropagation();
       const ids = studio.duplicate([layer.id]);
       if (ids.length) selectStudio(ids, ids[0]);
     });
-    const remove = iconButton("icon-btn", "delete", "Delete the layer (⌫)");
+    const remove = iconButton("icon-btn", "delete", "Delete the layer (" + hintFor("⌫") + ")");
     remove.setAttribute("aria-label", "Delete " + layer.name);
     remove.addEventListener("click", (event) => {
       event.stopPropagation();
+      if (layer.locked) {
+        setStatus(skippedLocks(1), "bad");
+        return;
+      }
       studio.remove([layer.id]);
       selectStudio(sel.ids.filter((id) => id !== layer.id), sel.primary === layer.id ? null : sel.primary);
     });
@@ -493,6 +709,7 @@ function renderStudioLayers() {
       if (event.target.closest(".icon-btn")) return;
       renameInline(name, layer.name, (value) => renameLayer(layer.id, value));
     });
+    row.addEventListener("contextmenu", (event) => showLayerMenu(event, layer.id));
     list.appendChild(row);
   });
   const selected = list.querySelector('[aria-selected="true"]');
@@ -539,6 +756,63 @@ function setupStudioLayers() {
   };
   list.addEventListener("pointerup", end);
   list.addEventListener("pointercancel", end);
+  ["sel-all", "sel-none", "sel-invert", "sel-kind"].forEach((id) => {
+    $(id).addEventListener("click", () => {
+      if (id === "sel-all") selectAllStudio();
+      else if (id === "sel-none") selectStudio([], null);
+      else if (id === "sel-invert") invertSelection();
+      else selectSameKind();
+    });
+  });
+}
+
+function renderHistoryList() {
+  const list = $("history-list");
+  const history = studio.state ? studio.state.history : null;
+  const entries = history && Array.isArray(history.entries) ? history.entries : [];
+  const undo = history ? history.undo : 0;
+  list.textContent = "";
+  $("history-count").textContent = entries.length ? String(undo) + " / " + entries.length : "";
+  if (!entries.length) {
+    list.appendChild(element("p", "note", studio.state ? "No history yet." : "History needs a newer server."));
+    return;
+  }
+  entries.forEach((entry, index) => {
+    const row = button("", "", index < undo ? "Jump back to before this edit" : "Redo up to here");
+    row.className = "hist-row";
+    row.appendChild(element("span", "hist-index", String(index + 1)));
+    row.appendChild(element("span", "hist-label", (entry.label || "Edit") + (entry.composition && entry.composition !== app.selected ? " · " + entry.composition : "")));
+    if (index === undo - 1) row.setAttribute("aria-current", "true");
+    row.addEventListener("click", () => jumpHistory(index));
+    list.appendChild(row);
+  });
+}
+
+function jumpHistory(index) {
+  const history = studio.state ? studio.state.history : null;
+  if (!history) return;
+  const undo = history.undo;
+  const steps = index < undo ? undo - 1 - index : -(index - undo + 1);
+  const walk = (left) => {
+    if (left === 0) return;
+    historyStep(left > 0 ? "undo" : "redo", () => walk(left > 0 ? left - 1 : left + 1));
+  };
+  walk(steps);
+}
+
+function renderOrphans() {
+  const box = $("orphans");
+  const ids = studio.orphaned || [];
+  box.textContent = "";
+  $("orphans-head").hidden = !ids.length;
+  ids.forEach((id) => {
+    const row = element("div", "orphan-row");
+    row.appendChild(element("span", "orphan-id", id));
+    const remove = button("btn mini danger", "Delete unused layers", "The sidecar keeps layers for " + id + ", which no longer exists");
+    remove.addEventListener("click", () => studio.deleteCompositionLayers(id));
+    row.appendChild(remove);
+    box.appendChild(row);
+  });
 }
 
 const popover = { id: null, side: "in", field: "transitionIn", key: null };
@@ -551,13 +825,14 @@ function openTransitionPopover(layerId, side, anchor) {
   popover.side = side;
   popover.field = side === "in" ? "transitionIn" : "transitionOut";
   popover.key = studio.beginGesture("transition-" + side);
-  const transition = layer["transition" + side] || { kind: "fade", duration: 12, easing: "easeOut" };
+  const transition = layer[popover.field] || { kind: "fade", duration: 12, easing: "easeOut" };
   $("tp-title").textContent = "Transition " + side;
   $("tp-kind").value = transition.kind;
   $("tp-duration").value = String(transition.duration);
-  $("tp-easing").value = transition.easing;
+  $("tp-duration").max = String(Math.min(240, layer.duration));
+  $("tp-easing").value = transition.easing || "easeOut";
   node.hidden = false;
-  const rect = anchor.getBoundingClientRect();
+  const rect = typeof anchor.getBoundingClientRect === "function" ? anchor.getBoundingClientRect() : anchor;
   const below = rect.bottom + 8;
   const top = below + node.offsetHeight > window.innerHeight - 8 ? rect.top - node.offsetHeight - 8 : below;
   node.style.top = Math.max(8, top) + "px";
@@ -574,18 +849,22 @@ function closeTransitionPopover() {
 }
 
 function setupTransitionPopover() {
-  const update = () => {
-    const layer = layerById(popover.id);
-    if (!layer) return;
-    const duration = clamp(Math.round(Number($("tp-duration").value) || 12), 1, 240);
+  const patch = (field, value) => {
     studio.mutate("Transition", (doc) => {
       const target = doc.layers.find((item) => item.id === popover.id);
-      if (target) target[popover.field] = { kind: $("tp-kind").value, duration, easing: $("tp-easing").value };
+      if (!target) return;
+      if (!target[popover.field]) target[popover.field] = { kind: $("tp-kind").value, duration: 12, easing: $("tp-easing").value };
+      target[popover.field][field] = value;
     }, popover.key);
   };
-  $("tp-kind").addEventListener("change", update);
-  $("tp-duration").addEventListener("change", update);
-  $("tp-easing").addEventListener("change", update);
+  $("tp-kind").addEventListener("change", () => patch("kind", $("tp-kind").value));
+  $("tp-duration").addEventListener("change", () => {
+    const layer = layerById(popover.id);
+    const duration = clamp(Math.round(Number($("tp-duration").value) || 12), 1, Math.min(240, layer ? layer.duration : 240));
+    $("tp-duration").value = String(duration);
+    patch("duration", duration);
+  });
+  $("tp-easing").addEventListener("change", () => patch("easing", $("tp-easing").value));
   $("tp-remove").addEventListener("click", () => {
     studio.mutate("Transition", (doc) => {
       const target = doc.layers.find((item) => item.id === popover.id);
@@ -601,7 +880,12 @@ function setupTransitionPopover() {
   });
 }
 
-const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1 };
+const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1, expanded: {}, version: null, edits: null, liveDefault: false };
+
+function checkBody() {
+  const c = current();
+  return { composition: c.id, every: $("qa-every").value, safeArea: $("qa-safe").value !== "off", captionZone: Number($("qa-caption").value) };
+}
 
 function runCheck(waited) {
   setTab("qa");
@@ -619,12 +903,14 @@ function runCheck(waited) {
     refreshState().then(() => runCheck(true));
     return;
   }
+  if (!check.liveDefault) {
+    check.liveDefault = true;
+    $("qa-live").checked = duration() <= 900;
+  }
   clearTimeout(check.timer);
-  const total = duration();
-  const body = { composition: c.id, every: total <= 300 ? "1" : "1s", safeArea: $("qa-safe").checked, captionZone: 20 };
   $("qa-state").textContent = "Starting";
   $("qa-state").className = "status";
-  fetch("/api/check", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body), cache: "no-store" }).then((response) => {
+  fetch("/api/check", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(checkBody()), cache: "no-store" }).then((response) => {
     return response.json().then((reply) => ({ ok: response.ok, status: response.status, body: reply }));
   }).then((reply) => {
     if (!reply.ok && reply.status !== 409) {
@@ -635,6 +921,8 @@ function runCheck(waited) {
       return;
     }
     if (reply.status === 409) setStatus("A check is already running", "");
+    check.version = app.version;
+    check.edits = editsVersion();
     showCheck(reply.body);
     scheduleCheckPoll();
   }, (error) => {
@@ -643,6 +931,24 @@ function runCheck(waited) {
     $("qa-state").textContent = message;
     $("qa-state").className = "status bad";
   });
+}
+
+function cancelCheck() {
+  if (!contractReady()) {
+    setStatus("This server cannot cancel a running check", "bad");
+    return;
+  }
+  fetch("/api/check/cancel", { method: "POST", headers: JSON_HEADERS, body: "{}", cache: "no-store" }).then((response) => {
+    if (!response.ok) setStatus("This server cannot cancel a running check", "bad");
+    scheduleCheckPoll();
+  }, (error) => setStatus(String(error), "bad"));
+}
+
+function liveCheck() {
+  if (!check.liveDefault || !$("qa-live").checked || check.state === "running") return;
+  if (check.version === null) return;
+  if (check.version === app.version && check.edits === editsVersion()) return;
+  runCheck();
 }
 
 function scheduleCheckPoll() {
@@ -659,20 +965,56 @@ function pollCheck() {
 
 function showCheck(status) {
   check.state = status.state;
-  check.findings = status.findings || [];
   check.composition = status.composition;
+  if (status.state !== "running") check.findings = status.findings || [];
   const badge = $("qa-count");
   const count = check.findings.length;
-  badge.hidden = check.state !== "done" || count === 0;
-  badge.textContent = String(count);
+  badge.hidden = !(check.state === "done" && count > 0);
+  badge.textContent = count > 999 ? "999+" : String(count);
   badge.classList.toggle("has-errors", check.findings.some((finding) => finding.severity === "error"));
+  $("qa-cancel").hidden = check.state !== "running";
   const label = $("qa-state");
   label.className = "status" + (check.state === "failed" ? " bad" : check.state === "done" && count === 0 ? " ok" : "");
   if (check.state === "running") label.textContent = "Running: frame " + (status.checked ? status.checked.end : 0) + " of " + (status.frames || "?") + " (" + (check.composition || "") + ")";
-  else if (check.state === "done") label.textContent = count + (count === 1 ? " finding" : " findings") + (status.checked ? " in frames " + status.checked.start + " to " + status.checked.end : "");
+  else if (check.state === "done") label.textContent = count + (count === 1 ? " finding" : " findings") + (status.checked ? " in frames " + status.checked.start + " to " + status.checked.end : "") + (check.composition ? " · " + check.composition : "");
   else if (check.state === "failed") label.textContent = status.error || "The check failed";
+  else if (check.state === "cancelled") label.textContent = "Cancelled";
   else label.textContent = "Idle";
   renderFindings();
+}
+
+function findingCategory(finding) {
+  const text = ((finding.code || "") + " " + (finding.message || "")).toLowerCase();
+  if (/safe/.test(text)) return "safe";
+  if (/caption/.test(text)) return "caption";
+  if (/contrast/.test(text)) return "contrast";
+  return "other";
+}
+
+function groupFindings(findings) {
+  const groups = new Map();
+  findings.forEach((finding) => {
+    const key = (finding.node || "") + "\n" + (finding.message || "");
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, node: finding.node || "", message: finding.message || "", severity: finding.severity || "info", items: [] };
+      groups.set(key, group);
+    }
+    group.items.push(finding);
+  });
+  const out = Array.from(groups.values());
+  out.forEach((group) => {
+    group.first = Math.min.apply(null, group.items.map((item) => (item.frame === null || item.frame === undefined ? Infinity : item.frame)));
+    group.last = Math.max.apply(null, group.items.map((item) => (item.frame === null ? -Infinity : item.frame)));
+  });
+  out.sort((a, b) => a.first - b.first);
+  return out;
+}
+
+function filteredFindings() {
+  const severity = $("qa-severity").value;
+  const category = $("qa-category").value;
+  return check.findings.filter((finding) => (!severity || finding.severity === severity) && (!category || findingCategory(finding) === category));
 }
 
 function renderFindings() {
@@ -684,34 +1026,72 @@ function renderFindings() {
     bar.style.width = "40%";
     progress.appendChild(bar);
     list.appendChild(progress);
-    list.appendChild(element("p", "note", "Checking " + (check.composition || "") + "…"));
-    return;
+    list.appendChild(element("p", "note", "Checking " + (check.composition || "") + "… " + (check.findings.length ? "Showing the previous result until the new one lands." : "")));
   }
   if (check.state === "done" && !check.findings.length) {
     list.appendChild(element("p", "note", "No findings."));
     return;
   }
-  check.findings.forEach((finding, index) => {
-    const row = button("finding", "", "Click to seek to frame " + (finding.frame === null ? "?" : finding.frame));
-    row.classList.toggle("selected", index === check.selected);
-    const sev = element("span", "sev " + (finding.severity || "info"));
-    const body = element("span", "msg", finding.message);
-    const range = finding.frames && finding.frame !== null && finding.frames.end !== finding.frame ? " · frames " + finding.frames.start + "–" + finding.frames.end : "";
-    const where = element("span", "where", finding.frame === null ? "" : "frame " + finding.frame);
-    row.append(sev, body, where);
-    row.appendChild(element("span", "node", (finding.node || "") + range));
-    if (finding.fix) row.appendChild(element("span", "fix", "Fix: " + finding.fix));
-    row.addEventListener("click", () => {
-      check.selected = index;
-      app.qaRegion = finding.region && finding.frame !== null ? { x: finding.region.x, y: finding.region.y, w: finding.region.width, h: finding.region.height, frame: finding.frame } : null;
-      if (finding.frame !== null) {
-        pause();
-        seek(finding.frame);
-      }
+  if (check.state !== "done" && check.state !== "running" && !check.findings.length) {
+    list.appendChild(element("p", "note", "Run the check to list problems."));
+    return;
+  }
+  const groups = groupFindings(filteredFindings());
+  if (!groups.length) {
+    list.appendChild(element("p", "note", "No findings match the filters."));
+    return;
+  }
+  groups.forEach((group) => {
+    const wrap = element("div", "finding-group");
+    const expanded = !!check.expanded[group.key];
+    wrap.classList.toggle("expanded", expanded);
+    const head = button("finding", "", "Click to seek to frame " + (group.first === Infinity ? "?" : group.first) + " and toggle the frames");
+    head.appendChild(element("span", "sev " + group.severity));
+    const msg = element("span", "msg");
+    msg.appendChild(element("span", "sev-label " + group.severity, group.severity));
+    msg.appendChild(document.createTextNode(group.message));
+    head.appendChild(msg);
+    head.appendChild(element("span", "where", group.first === Infinity ? "" : "frames " + group.first + "–" + group.last));
+    head.appendChild(element("span", "node", group.node || "frame"));
+    head.appendChild(element("span", "where", group.items.length + (expanded ? " ▾" : " ▸")));
+    head.addEventListener("click", () => {
+      jumpToFinding(group.items[0]);
+      check.expanded[group.key] = !check.expanded[group.key];
       renderFindings();
     });
-    list.appendChild(row);
+    wrap.appendChild(head);
+    if (expanded) {
+      const items = element("div", "finding-item-list");
+      group.items.forEach((finding) => {
+        const row = button("finding-item", "", "Seek to frame " + finding.frame);
+        row.appendChild(element("span", "", "frame " + finding.frame));
+        if (finding.fix) row.appendChild(element("span", "", "Fix: " + finding.fix));
+        row.addEventListener("click", () => jumpToFinding(finding));
+        items.appendChild(row);
+      });
+      wrap.appendChild(items);
+    }
+    list.appendChild(wrap);
   });
+}
+
+function jumpToFinding(finding) {
+  if (!finding) return;
+  app.qaRegion = finding.region && finding.frame !== null && finding.frame !== undefined ? { x: finding.region.x, y: finding.region.y, w: finding.region.width, h: finding.region.height, frame: finding.frame } : null;
+  if (finding.frame !== null && finding.frame !== undefined) {
+    pause();
+    seek(finding.frame);
+  }
+  if (finding.node) {
+    app.pendingNodeName = finding.node;
+    setTab("layers");
+    loadLayers();
+  }
+  showHighlight();
+}
+
+function copyFindings() {
+  copyText(JSON.stringify(filteredFindings(), null, 2), (ok) => setStatus(ok ? "Findings copied as JSON" : "Could not copy the findings", ok ? "ok" : "bad"));
 }
 
 function syncEditorToFrame() {
@@ -733,8 +1113,16 @@ function escapeTopMost() {
     closeInlineEditor(false);
     return true;
   }
+  if (activeDiamond) {
+    setActiveDiamond(null);
+    return true;
+  }
   if (!$("transition-popover").hidden) {
     closeTransitionPopover();
+    return true;
+  }
+  if (!$("menu").hidden) {
+    closeMenu();
     return true;
   }
   if (!$("help-dialog").hidden) {
@@ -745,8 +1133,16 @@ function escapeTopMost() {
     closeRender();
     return true;
   }
+  if (!$("confirm-dialog").hidden) {
+    settleConfirm(false);
+    return true;
+  }
   if (hasStudioSelection()) {
     selectStudio([], null);
+    return true;
+  }
+  if (app.picking) {
+    setPicking(false);
     return true;
   }
   return false;
@@ -760,10 +1156,13 @@ function copyTsx() { studio.exportTsx(); }
 function exportVideo() {
   const comp = current();
   if (!comp) return;
-  $("render-codec").value = "h264";
-  $("render-scale").value = "1";
-  $("render-output").value = "renders/" + comp.id + "-studio.mp4";
-  app.renderFor = comp.id;
+  if (app.renderFor !== comp.id) {
+    $("render-codec").value = "h264";
+    $("render-size").value = "1";
+    $("render-custom").hidden = true;
+    $("render-output").value = "out/" + comp.id + "-studio.mp4";
+    app.renderFor = comp.id;
+  }
   openRender();
 }
 
@@ -776,44 +1175,97 @@ function withExtension(path, extension) {
 function openRender() {
   const comp = current();
   if (!comp) return;
-  const codec = $("render-codec").value;
   if (app.renderFor !== comp.id || !$("render-output").value) {
     app.renderFor = comp.id;
-    $("render-output").value = "out/" + comp.id + "." + RENDER_EXTENSIONS[codec];
+    $("render-output").value = "out/" + comp.id + "-studio." + RENDER_EXTENSIONS[$("render-codec").value];
   }
   const marked = app.inPoint !== null || app.outPoint !== null;
   const range = span();
   $("render-range-marks").disabled = !marked;
   if (!marked) document.querySelector('input[name="render-range"][value="all"]').checked = true;
-  $("render-range-label").textContent = marked ? "In to out (" + range.first + " to " + range.last + ")" : "In to out (set with [ and ])";
+  $("render-range-label").textContent = marked ? "Work area: " + range.first + " to " + range.last : "Work area (set with I and O)";
+  if (!app.renderCustom) {
+    $("render-width").value = String(comp.width);
+    $("render-height").value = String(comp.height);
+    app.renderCustom = true;
+  }
   $("render-dialog").hidden = false;
+  const status = app.renderStatus;
+  if (status && status.state !== "idle" && status.output === $("render-output").value && (!status.composition || status.composition === comp.id)) showRender(status);
+  else resetRenderStatus();
+  updateRenderFolder();
   $("render-output").focus();
   pollRender();
 }
 
+function resetRenderStatus() {
+  $("render-progress").hidden = true;
+  $("render-status").textContent = "";
+  $("render-status").className = "status render-note";
+  $("render-download").hidden = true;
+  $("render-start").disabled = false;
+  $("render-cancel").hidden = true;
+}
+
+function updateRenderFolder() {
+  const output = $("render-output").value.trim();
+  const root = app.projectRoot;
+  $("render-folder").textContent = root ? root.replace(/\/$/, "") + "/" + output : "Relative to the project folder";
+}
+
 function closeRender() { $("render-dialog").hidden = true; }
 
-function startRender() {
+function renderScale(comp) {
+  const size = $("render-size").value;
+  if (size !== "custom") return { scale: Number(size) };
+  const width = Number($("render-width").value);
+  const height = Number($("render-height").value);
+  if (!(width >= 2 && height >= 2) || width % 2 || height % 2) return { error: "Width and height must be even numbers of at least 2 pixels" };
+  const scale = width / comp.width;
+  if (Math.abs(Math.round(comp.height * scale) - height) > 1) return { error: "Keep the aspect ratio " + comp.width + ":" + comp.height + ", e.g. " + width + " × " + Math.round(comp.height * scale) };
+  return { scale: Math.round(scale * 1000) / 1000 };
+}
+
+function startRender(overwrite) {
   const comp = current();
   if (!comp) return;
   const marks = document.querySelector('input[name="render-range"]:checked').value === "marks";
   const range = span();
+  const size = renderScale(comp);
+  if (size.error) {
+    showRenderError(size.error);
+    return;
+  }
+  const quality = document.querySelector('input[name="render-quality"]:checked').value;
   const body = {
     composition: comp.id,
     output: $("render-output").value.trim(),
     codec: $("render-codec").value,
-    scale: Number($("render-scale").value),
-    draft: $("render-draft").checked,
+    scale: size.scale,
+    draft: quality === "draft",
     frames: marks ? { first: range.first, last: range.last } : null,
     props: app.values
   };
+  if ($("render-preset").value) body.preset = $("render-preset").value;
+  if (quality !== "draft") body.crf = Number(quality);
+  if ($("render-mute").checked) body.muted = true;
+  if (overwrite) body.overwrite = true;
   $("render-status").textContent = "Starting";
   $("render-status").className = "status render-note";
   fetch("/api/render", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body), cache: "no-store" }).then((response) => {
-    return response.json().then((reply) => ({ ok: response.ok, body: reply }));
+    return response.json().then((reply) => ({ ok: response.ok, status: response.status, body: reply }));
   }).then((reply) => {
     if (!reply.ok) {
-      showRenderError(reply.body.error ? reply.body.error.message : "The render did not start");
+      const code = reply.body && reply.body.error ? reply.body.error.code : "";
+      const message = reply.body && reply.body.error ? reply.body.error.message : "The render did not start";
+      if (reply.status === 409 && code === "ERR_BUSY" && !overwrite && /exists|overwrite/i.test(message)) {
+        confirmDialog("Overwrite the output?", message.replace(/^the /, "The ") + ". Overwrite it?", "Overwrite").then((ok) => {
+          if (ok) startRender(true);
+          else showRenderError("The output exists. Choose another name or overwrite it.");
+        });
+        return;
+      }
+      showRenderError(message);
       return;
     }
     showRender(reply.body);
@@ -837,6 +1289,12 @@ function pollRender() {
 }
 
 function showRender(status) {
+  app.renderStatus = status;
+  if (status.state !== "idle" && status.path && status.output && status.path.endsWith(status.output)) {
+    app.projectRoot = status.path.slice(0, status.path.length - status.output.length).replace(/\/$/, "");
+    updateRenderFolder();
+  }
+  if (status.composition && app.renderFor && status.composition !== app.renderFor) return;
   const running = status.state === "running";
   const progress = $("render-progress");
   progress.hidden = status.state === "idle";
@@ -844,10 +1302,11 @@ function showRender(status) {
   $("render-start").disabled = running;
   $("render-cancel").hidden = !running;
   const download = $("render-download");
-  download.hidden = status.state !== "done";
   const qaDownload = $("qa-download");
-  qaDownload.hidden = status.state !== "done";
-  if (status.state === "done") {
+  const done = status.state === "done";
+  download.hidden = !done;
+  qaDownload.hidden = !done;
+  if (done) {
     const href = "/api/render/file?id=" + status.id;
     const name = status.output.split("/").pop();
     download.href = href;
@@ -857,13 +1316,13 @@ function showRender(status) {
   }
   let note = "";
   if (running) note = "Rendering " + status.output + ": frame " + status.frame + " of " + status.total;
-  else if (status.state === "done") note = "Rendered " + status.output;
+  else if (done) note = "Rendered " + (status.path || status.output);
   else if (status.state === "failed") note = status.error || "The render failed";
   else if (status.state === "cancelled") note = "The render of " + status.output + " was stopped";
   $("render-status").textContent = note;
-  $("render-status").className = "status render-note" + (status.state === "failed" ? " bad" : status.state === "done" ? " ok" : "");
+  $("render-status").className = "status render-note" + (status.state === "failed" ? " bad" : done ? " ok" : "");
   $("qa-render-status").textContent = note;
-  $("qa-render-status").className = "status wrap" + (status.state === "failed" ? " bad" : status.state === "done" ? " ok" : "");
+  $("qa-render-status").className = "status wrap" + (status.state === "failed" ? " bad" : done ? " ok" : "");
 }
 
 function syncFormWithState() {
@@ -878,6 +1337,8 @@ function syncFormWithState() {
     buildStylePresets(fields);
   }
   renderStylePresets();
+  markModifiedFields();
+  applyPropsSearch();
 }
 
 function styleEnumPath(fields, path) {
@@ -886,7 +1347,7 @@ function styleEnumPath(fields, path) {
   for (const name of names) {
     const definition = fields[name];
     const next = path.concat([name]);
-    if (definition.type === "enum" && Array.isArray(definition.values) && STYLE_PRESETS.every((preset) => definition.values.includes(preset.id))) return next;
+    if (definition.type === "enum" && Array.isArray(definition.values) && definition.values.length >= 2 && /style|theme/i.test(name)) return next;
     if (definition.type === "object" && definition.fields) {
       const found = styleEnumPath(definition.fields, next);
       if (found) return found;
@@ -896,41 +1357,54 @@ function styleEnumPath(fields, path) {
 }
 
 function buildStylePresets(fields) {
-  const box = $("style-presets");
-  box.textContent = "";
+  const select = $("style-presets");
+  const wrap = $("style-presets-wrap");
+  select.textContent = "";
   const path = styleEnumPath(fields, []);
   if (!path) {
-    box.hidden = true;
+    wrap.hidden = true;
+    $("reset-theme").hidden = true;
+    delete select.dataset.path;
     return;
   }
-  box.hidden = false;
-  STYLE_PRESETS.forEach((preset) => {
-    const tile = button("style-preset", "", preset.name);
-    tile.setAttribute("aria-pressed", "false");
-    const swatch = element("div", "style-swatch");
-    swatch.style.background = preset.ground;
-    swatch.style.setProperty("--accent-sw", preset.accent);
-    tile.appendChild(swatch);
-    tile.appendChild(element("span", "style-name", preset.name));
-    tile.addEventListener("click", () => {
-      setAt(path, preset.id);
-      app.formKey = null;
-      syncFormWithState();
-      setStatus("Style: " + preset.name, "ok");
-    });
-    box.appendChild(tile);
+  wrap.hidden = false;
+  const definition = path.reduce((holder, name) => (holder && holder.fields ? holder.fields[name] : null), { fields });
+  const theme = themePaths(fields, path);
+  $("reset-theme").hidden = !theme.length;
+  $("reset-theme").dataset.paths = JSON.stringify(theme);
+  (definition.values || []).forEach((value) => {
+    const option = element("option", "", humanize(String(value)));
+    option.value = String(value);
+    select.appendChild(option);
   });
-  box.dataset.path = JSON.stringify(path);
+  select.dataset.path = JSON.stringify(path);
+  select.addEventListener("change", () => {
+    setAt(path, select.value);
+    setStatus("Style: " + humanize(select.value), "ok");
+  });
   renderStylePresets();
 }
 
 function renderStylePresets() {
-  const box = $("style-presets");
-  if (box.hidden || !box.dataset.path) return;
-  const value = valueAt(JSON.parse(box.dataset.path));
-  Array.from(box.children).forEach((tile, index) => {
-    tile.setAttribute("aria-pressed", String(STYLE_PRESETS[index].id === value));
+  const select = $("style-presets");
+  if (!select.dataset.path) return;
+  const value = valueAt(JSON.parse(select.dataset.path));
+  select.value = value === undefined ? "" : String(value);
+}
+
+function leafPaths(fields, path, out) {
+  if (!fields) return out;
+  Object.keys(fields).forEach((name) => {
+    const definition = fields[name];
+    const next = path.concat([name]);
+    if (definition.type === "object" && definition.fields) leafPaths(definition.fields, next, out);
+    else out.push(next);
   });
+  return out;
+}
+
+function themePaths(fields, stylePath) {
+  return leafPaths(fields, [], []).filter((path) => path.some((segment) => /theme/i.test(segment)) || sameJson(path, stylePath));
 }
 
 function buildForm(fields) {
@@ -957,6 +1431,8 @@ function renderFields(container, fields, path) {
 
 function fieldRow(name, definition, path) {
   const row = element("div", "field");
+  row.dataset.path = JSON.stringify(path);
+  row.dataset.name = humanize(name).toLowerCase();
   const head = element("div", "field-head");
   head.appendChild(element("span", "field-name", humanize(name)));
   head.appendChild(element("span", "field-kind", definition.type === "enum" ? "choice" : definition.multiline ? "text" : definition.type));
@@ -966,6 +1442,27 @@ function fieldRow(name, definition, path) {
   if (value === undefined) value = definition.default;
   row.appendChild(controlFor(definition, value, path));
   return row;
+}
+
+function markModifiedFields() {
+  document.querySelectorAll("#props-form .field").forEach((row) => {
+    const path = JSON.parse(row.dataset.path);
+    const value = valueAt(path);
+    const fallback = app.defaults;
+    let base = fallback;
+    for (let i = 0; i < path.length; i++) base = base && typeof base === "object" ? base[path[i]] : undefined;
+    row.classList.toggle("modified", value !== undefined && !sameJson(value, base));
+  });
+}
+
+function applyPropsSearch() {
+  const filter = ($("props-search").value || "").toLowerCase();
+  document.querySelectorAll("#props-form .field").forEach((row) => {
+    row.hidden = !!filter && row.dataset.name.indexOf(filter) < 0;
+  });
+  document.querySelectorAll("#props-form .fieldset").forEach((set) => {
+    set.hidden = !!filter && !Array.from(set.querySelectorAll(".field")).some((row) => !row.hidden);
+  });
 }
 
 function controlFor(definition, value, path) {
@@ -1005,6 +1502,11 @@ function numberControl(wrap, definition, value, commit, label) {
     number.value = slider.value;
     commit(Number(slider.value));
   });
+  number.addEventListener("input", () => {
+    const next = number.value.trim() === "" ? NaN : Number(number.value);
+    if (!Number.isFinite(next)) return;
+    commit(definition.integer ? Math.round(next) : next);
+  });
   number.addEventListener("change", () => {
     const next = number.value.trim() === "" ? NaN : Number(number.value);
     if (!Number.isFinite(next)) {
@@ -1016,6 +1518,12 @@ function numberControl(wrap, definition, value, commit, label) {
     number.value = String(bounded);
     slider.value = String(clamp(bounded, low, high));
     commit(bounded);
+  });
+  number.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      number.blur();
+    }
   });
   wrap.appendChild(slider);
   wrap.appendChild(number);
@@ -1054,24 +1562,42 @@ function colorControl(wrap, value, commit) {
   const text = typeof value === "string" ? value : "";
   const swatch = element("input");
   swatch.type = "color";
-  const hex = /^#[0-9a-fA-F]{6}$/.test(text);
+  const hex = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(text);
   swatch.disabled = !hex;
-  if (hex) swatch.value = text.toLowerCase();
+  if (hex) swatch.value = text.slice(0, 7).toLowerCase();
+  const alpha = element("input");
+  alpha.type = "range";
+  alpha.min = "0";
+  alpha.max = "1";
+  alpha.step = "0.01";
+  alpha.className = "alpha";
+  alpha.value = String(alphaOf(text));
+  alpha.title = "Alpha";
+  alpha.disabled = !hex;
   const field = element("input");
   field.type = "text";
   field.value = text;
   field.spellcheck = false;
   swatch.addEventListener("input", () => {
-    field.value = swatch.value;
-    commit(swatch.value);
+    field.value = withAlpha(swatch.value, Number(alpha.value));
+    commit(field.value);
+  });
+  alpha.addEventListener("input", () => {
+    field.value = withAlpha(swatch.value, Number(alpha.value));
+    commit(field.value);
   });
   field.addEventListener("change", () => {
     field.classList.remove("invalid");
-    if (/^#[0-9a-fA-F]{6}$/.test(field.value)) swatch.value = field.value.toLowerCase();
-    swatch.disabled = !/^#[0-9a-fA-F]{6}$/.test(field.value);
+    const value8 = /^#[0-9a-fA-F]{8}$/.test(field.value);
+    const value6 = /^#[0-9a-fA-F]{6}$/.test(field.value);
+    if (value6 || value8) swatch.value = field.value.slice(0, 7).toLowerCase();
+    swatch.disabled = !(value6 || value8);
+    alpha.disabled = !(value6 || value8);
+    if (value8) alpha.value = String(alphaOf(field.value));
     commit(field.value);
   });
   wrap.appendChild(swatch);
+  wrap.appendChild(alpha);
   wrap.appendChild(field);
   return wrap;
 }
@@ -1087,7 +1613,7 @@ function stringControl(wrap, definition, value, commit) {
   field.value = String(value);
   if (typeof definition.maxLength === "number") field.maxLength = definition.maxLength;
   field.spellcheck = false;
-  field.addEventListener("change", () => { commit(field.value); });
+  field.addEventListener("input", () => { commit(field.value); });
   wrap.appendChild(field);
   return wrap;
 }

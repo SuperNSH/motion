@@ -1,19 +1,23 @@
 "use strict";
 
 const SCALE_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
-const MAX_SCALE = 4;
 const ZOOM_LEVELS = { "0.5": 0.5, "1": 1, "2": 2 };
 const LABEL_WIDTH = 246;
 const TRACK_PADDING = 40;
 const TICK_STEPS = [1, 2, 5, 10, 15, 30, 60, 90, 150, 300, 600, 900, 1800, 3600];
 const MIN_TICK_PX = 72;
 const MAX_PX_PER_FRAME = 60;
+const MIN_PX_PER_FRAME = 0.1;
 const ZOOM_STEP = 1.5;
 const GAP_MS = 1000;
 const SUPERSEDED_MS = 50;
 const UNAVAILABLE_MS = 100;
 const UNAVAILABLE_BANNER_MS = 3000;
 const FAILED_MS = 500;
+const PREFETCH_AHEAD = 6;
+const PREFETCH_IDLE = 2;
+const MAX_FLIGHTS = 1;
+const FRAME_CACHE_LIMIT = 90;
 const PROPS_DEBOUNCE_MS = 220;
 const STATE_POLL_MS = 2000;
 const SPINNER_MS = 150;
@@ -30,26 +34,35 @@ const RENDER_EXTENSIONS = { h264: "mp4", hevc: "mp4", prores4444: "mov", gif: "g
 const DRAG_SLOP = 4;
 const SNAP_PX = 6;
 const MAX_SHUTTLE = 8;
-const TRANSITION_LABELS = { fade: "Fade", slideUp: "Slide Up", slideLeft: "Slide Left", scalePop: "Scale Pop", blur: "Blur", wipe: "Wipe", circleIris: "Circle Iris" };
+const TRANSITION_LABELS = { fade: "Fade", slideUp: "Slide Up", slideDown: "Slide Down", slideLeft: "Slide Left", slideRight: "Slide Right", scalePop: "Scale Pop", blur: "Blur", wipe: "Wipe", circleIris: "Circle Iris" };
+const EASINGS = ["linear", "easeIn", "easeOut", "easeInOut", "spring"];
 const ANIMATED_PROPS = ["x", "y", "scale", "rotation", "opacity"];
 const KEYFRAME_COLORS = { x: "var(--kf-x)", y: "var(--kf-y)", scale: "var(--kf-scale)", rotation: "var(--kf-rotation)", opacity: "var(--kf-opacity)" };
-const STYLE_PRESETS = [
-  { id: "editorial-folio", name: "Editorial Folio", ground: "#f3ede2", accent: "#9e2a1f" },
-  { id: "risograph-cobalt", name: "Risograph Cobalt", ground: "#f1ece0", accent: "#ff4f7b" },
-  { id: "atelier-bloom", name: "Atelier Bloom", ground: "#fbf1ea", accent: "#ba4d69" },
-  { id: "neobrutal-zine", name: "Neobrutal Zine", ground: "#ffe14a", accent: "#ff3b21" },
-  { id: "broadside-poster", name: "Broadside Poster", ground: "#ece3cf", accent: "#d1241a" },
-  { id: "signal-magazine", name: "Signal Magazine", ground: "#121110", accent: "#ff5b1f" },
-  { id: "swiss-precision", name: "Swiss Precision", ground: "#ffffff", accent: "#e2001a" },
-  { id: "drafting-vellum", name: "Drafting Vellum", ground: "#e9eeea", accent: "#b45224" },
-  { id: "kinetic-broadcast", name: "Kinetic Broadcast", ground: "#0d0d0f", accent: "#c8ff2e" },
-  { id: "tactile-candy", name: "Tactile Candy", ground: "#f2e8ff", accent: "#ff5fa2" },
+const BUNDLED_FAMILIES = ["Inter", "Space Grotesk", "Newsreader", "Oswald", "JetBrains Mono"];
+const GRID_SIZES = [24, 48, 96];
+const IS_MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || "");
+const MOD = IS_MAC ? "⌘" : "Ctrl";
+const HOTKEYS = [
+  { title: "Tools", rows: [["V", "Select"], ["T", "Text"], ["R", "Shape"], ["H", "Hand"], ["C", "Razor"], ["Y", "Inspect: click the frame to select a composition layer"]] },
+  { title: "Transport", rows: [["Space", "Play or pause. Hold Space and drag to pan the canvas"], ["J K L", "Shuttle reverse, pause, forward. Press again to double the speed"], [", .", "Previous and next frame"], ["< >", "Jump one second back and forward"], ["Home End", "First and last frame"]] },
+  { title: "Arrows", rows: [["← → ↑ ↓", "With a Studio layer selected: nudge 1 px. Otherwise step 1 frame"], ["Shift + arrows", "Nudge 10 px, or step 10 frames"], ["Alt + arrows", "Nudge 1 px (10 with Shift) whatever the focus"]] },
+  { title: "Marks", rows: [["I O", "Mark in and mark out at the playhead"], ["Shift+I Shift+O", "Go to the in point, to the out point"], ["\\", "Clear the marks"], ["Alt+\\", "Loop the range"]] },
+  { title: "Markers", rows: [["M", "Add a marker at the playhead, or remove the one under it"], ["Shift+M Alt+M", "Next and previous marker"], ["double-click", "Label a marker. Drag it to move; right-click or Alt+click to delete"]] },
+  { title: "Sound", rows: [["U", "Mute the sound"]] },
+  { title: "View", rows: [["B G", "Checkerboard and safe areas"], ["Shift+G", "Pixel grid"], ["N", "Snap to the grid, the centre, the safe margins and siblings"], ["F", "Full screen"], ["Shift+0 Shift+1 Shift+2", "Fit the canvas, 100 %, 200 %"], ["Ctrl/Cmd + wheel", "Zoom the canvas around the pointer"], ["pinch", "Zoom the canvas on a trackpad or touchscreen"]] },
+  { title: "Timeline zoom", rows: [["+ - 0", "Zoom the timeline in, out, or to fit"], ["Ctrl/Cmd + wheel", "Zoom the timeline around the pointer"]] },
+  { title: "Selection", rows: [["click Shift+click", "Select a layer; add or remove one from the selection"], ["drag", "Marquee on the canvas or the timeline (Shift adds to the selection)"], ["Ctrl/Cmd+A", "Select every Studio layer"], ["Shift+Ctrl/Cmd+A", "Select none"], ["Esc", "Clear the selection, close popovers, leave the current mode"]] },
+  { title: "Arrange", rows: [["] [", "Bring forward, send backward"], ["Shift+] Shift+[", "Bring to front, send to back"]] },
+  { title: "Edit", rows: [["Ctrl/Cmd+C X V", "Copy, cut, paste (16 px down and right)"], ["Ctrl/Cmd+D", "Duplicate"], ["Ctrl/Cmd+Z Shift+Ctrl/Cmd+Z Ctrl+Y", "Undo, redo, redo"], ["S", "Split the selected Studio layers at the playhead"], ["Ctrl/Cmd+S", "Save the Studio layers to the sidecar"], ["Ctrl/Cmd+E", "Open the render dialog"], ["Enter", "Edit the text of a text or badge layer"], ["Delete", "Delete the selection, or the active keyframe"]] },
+  { title: "Align (2 or more layers)", rows: [["Ctrl/Cmd+Shift+arrows", "Align left, right, top, bottom"], ["Ctrl/Cmd+Shift+X Y", "Centre horizontally, vertically"], ["Ctrl/Cmd+Shift+H V", "Distribute horizontally, vertically"]] },
+  { title: "Keyframes", rows: [["Alt+Shift+← →", "Previous and next keyframe of the primary layer"], ["click drag", "Activate a diamond; drag it to move"], ["Delete Esc", "Delete the active keyframe; clear the active diamond"]] },
+  { title: "Help", rows: [["?", "Show or hide this list"]] },
 ];
 const ICONS = {
   select: { d: "M3 2l10 7-4.5.6L6 14z", fill: true },
   text: { d: "M3 3h10v2.5h-3.75V13h-2.5V5.5H3z", fill: true },
   shape: "M2.5 2.5h11v11h-11z",
-  hand: "M5 8V3.5a1 1 0 0 1 2 0V7m0-3.5a1 1 0 0 1 2 0V7m0-2.5a1 1 0 0 1 2 0V8m0-1a1 1 0 0 1 2 0v3c0 3-2 4.5-4.5 4.5S4.5 13 3.5 11L2.3 8.6a1 1 0 0 1 1.7-1L5 9.5",
+  hand: "M5 8V3.5a1 1 0 0 1 2 0V7m0-3.5a1 1 0 0 1 2 0V7m0-2.5a1 1 0 0 1 2 0V8m0-1a1 1 0 0 1 2 0v3c0 3-2 4.5-4.5 4.5S4.5 13 3.5 11L2.3 8.6a 1 1 0 0 1 1.7-1L5 9.5",
   razor: "M4 3.5a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6 6.8l7 5.4M6 9.2l7-5.4",
   undo: "M3 6h7a3.5 3.5 0 0 1 0 7H6M3 6l3-3M3 6l3 3",
   redo: "M13 6H6a3.5 3.5 0 0 0 0 7h4M13 6l-3-3M13 6l-3 3",
@@ -64,6 +77,26 @@ const ICONS = {
   keyframe: "M8 3 13 8 8 13 3 8z",
   transition: "M8 2.5 13.5 13.5h-11z",
   check: "M3 8.5 6.5 12 13 4.5",
+  copy: "M5.5 5.5h8v8h-8zM10.5 3.5h-7a1 1 0 0 0-1 1v7",
+  cut: "M6 4.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM14 4.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM7.5 7.5 13 13.5M8.5 7.5 3 13.5",
+  paste: "M6 2.5h4v2H6zM4.5 4h-1v10h9V4h-1M6 8h4M6 10.5h4",
+  "align-left": "M2 2.5v11M5 5h7v6H5z",
+  "align-right": "M14 2.5v11M4 5h7v6H4z",
+  "align-top": "M2.5 2h11M5 5h6v7H5z",
+  "align-bottom": "M2.5 14h11M5 4h6v7H5z",
+  "align-center-h": "M8 2v12M3 5h10v6H3z",
+  "align-center-v": "M2 8h12M5 3h6v10H5z",
+  "distribute-h": "M2 3v10M14 3v10M5.5 6h5v4h-5z",
+  "distribute-v": "M3 2h10M3 14h10M6 5.5h4v5H6z",
+  forward: "M3 11h6v2.5H3zM6 6.5h6V9H6zM9 2h6v2.5H9z",
+  backward: "M3 11h6v2.5H3zM6 6.5h6V9H6zM9 2h6v2.5H9z",
+  front: "M2.5 10.5h11v3h-11zM5 5.5h8v3H5z",
+  back: "M2.5 2.5h11v3h-11zM5 8.5h8v3H5z",
+  marker: "M4 2.5h8L8 9zM8 9v5",
+  plus: "M8 3v10M3 8h10",
+  close: "M3.5 3.5l9 9M12.5 3.5l-9 9",
+  image: "M2.5 3.5h11v9h-11zM2.5 10.5l3.5-3 3 2.5 2-1.5 2.5 2",
+  fullscreen: "M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10",
 };
 
 function $(id) { return document.getElementById(id); }
@@ -133,6 +166,17 @@ function storedFlag(key, fallback) {
 function storeFlag(key, value) {
   try { sessionStorage.setItem(key, value ? "1" : "0"); } catch (error) {}
 }
+function storedValue(key, fallback) {
+  try {
+    const value = sessionStorage.getItem(key);
+    return value === null ? fallback : value;
+  } catch (error) {
+    return fallback;
+  }
+}
+function storeValue(key, value) {
+  try { sessionStorage.setItem(key, String(value)); } catch (error) {}
+}
 
 function frameAt(startFrame, elapsedMs, fps, rate) { return startFrame + Math.floor((elapsedMs * fps * rate) / 1000); }
 function mod(value, length) { return ((value % length) + length) % length; }
@@ -158,17 +202,22 @@ function playRange(inPoint, outPoint, duration) {
   const last = outPoint === null ? clampFrame(Infinity, duration) : clampFrame(outPoint, duration);
   return { first, last: Math.max(first, last) };
 }
-function timecode(frame, fps) {
+function timecode(frame, fps, mode) {
   const rate = Math.max(1, Math.round(fps));
   const count = Math.max(0, Math.floor(frame));
+  if (mode === "frames") return String(count);
+  if (mode === "ms") {
+    const total = Math.round((count / fps) * 1000);
+    return pad(Math.floor(total / 3600000)) + ":" + pad(Math.floor(total / 60000) % 60) + ":" + pad(Math.floor(total / 1000) % 60) + "." + String(total % 1000).padStart(3, "0");
+  }
   const seconds = Math.floor(count / rate);
-  return pad(Math.floor(seconds / 60)) + ":" + pad(seconds % 60) + "." + pad(count % rate);
+  return pad(Math.floor(seconds / 3600)) + ":" + pad(Math.floor(seconds / 60) % 60) + ":" + pad(seconds % 60) + ":" + pad(count % rate);
 }
 function quantizeScale(value) {
   for (let i = 0; i < SCALE_STEPS.length; i++) {
     if (SCALE_STEPS[i] >= value - 1e-9) return SCALE_STEPS[i];
   }
-  return MAX_SCALE;
+  return 4;
 }
 function niceStep(span) {
   if (span >= 100) return 1;
@@ -181,20 +230,23 @@ function humanize(name) {
 }
 
 const app = {
-  version: null, entry: "", compositions: [], selected: null, stateError: null,
+  version: null, entry: "", compositions: [], selected: null, stateError: null, fonts: BUNDLED_FAMILIES.slice(),
   serverProps: {}, defaults: {}, values: {}, pendingProps: null, propsTimer: null, propsRequest: null,
   formKey: null, tracks: [], timelineKey: null, tracksHasSound: false, waveform: null, waveformKey: null, waves: [],
   picking: false, layersKey: null, layersTree: null, layersRequest: null, selectedNode: null, pendingNodeName: null,
-  renderTimer: null, renderFor: null,
+  renderTimer: null, renderFor: null, renderStatus: null, projectRoot: null,
   filmstrip: false, thumbs: {}, thumbsKey: null, thumbQueue: [], thumbLoading: false, thumbNodes: {},
   frame: 0, playing: false, loop: false, rate: 1, inPoint: null, outPoint: null,
-  zoom: "fit", pan: { x: 0, y: 0 }, checker: false, guides: false, snap: true, muted: false, volume: 1,
+  zoom: "fit", pan: { x: 0, y: 0 }, checker: false, guides: false, snap: true, grid: false, gridSize: 24, muted: false, volume: 1,
   pxPerFrame: null, playhead: null, shade: null,
-  frameError: null, shownKey: null, inFlight: null, epoch: 0, retryAt: 0, retryTimer: null, unavailableSince: 0,
+  frameError: null, shownKey: null, flights: [], frameCache: new Map(), epoch: 0, retryAt: 0, retryTimer: null, unavailableSince: 0,
+  hideLayer: null, fontFaces: {},
   audioKey: null, soundOk: true, anchorFrame: 0, anchorTime: 0, lastTick: 0, schedule: 0,
-  console: [], consoleTotal: 0, consoleSeen: -1, tab: "edit", consoleOpen: false, consoleCount: -1, pickerKey: null,
-  urlProps: null, urlFrame: null, urlComposition: null, scrubbing: null, statusTimer: null, qaRegion: null,
-  tool: "select"
+  console: [], consoleTotal: 0, consoleSeen: -1, consoleOpen: false, consoleCleared: 0, consoleFilter: "", consoleKey: null, clientConsole: [],
+  tab: "edit", pickerKey: null, timecodeMode: "tc",
+  urlProps: null, urlFrame: null, urlComposition: null, scrubbing: null, statusTimer: null, stickyStatus: false, qaRegion: null,
+  tool: "select", spaceHeld: false, spaceArmed: false, spaceDragged: false, point: null, tsxCollapsed: false, dockHeight: null,
+  backdropOk: null
 };
 
 function current() {
@@ -220,42 +272,57 @@ function displayFactor() {
 }
 function frameScale() {
   const dpr = window.devicePixelRatio || 1;
-  return quantizeScale(Math.min(MAX_SCALE, displayFactor() * dpr));
+  return quantizeScale(Math.min(4, displayFactor() * dpr));
 }
-function frameUrl(frame, scale, format) {
+function frameUrl(frame, scale, format, hide) {
   const c = current();
-  // why: the server caches frames per edits version; the e param keeps the browser's immutable cache honest
-  return "/frame/" + app.version + "/" + encodeURIComponent(c.id) + "/" + frame + "." + format + "?scale=" + scale + "&e=" + editsVersion();
+  let url = "/frame/" + app.version + "/" + encodeURIComponent(c.id) + "/" + frame + "." + format + "?scale=" + scale + "&e=" + editsVersion();
+  if (hide) url += "&hide=" + encodeURIComponent(hide);
+  return url;
 }
 function displayFormat() {
   const c = current();
   return c && c.alpha ? "png" : "jpg";
 }
-function keyFor(frame, scale) {
+function keyFor(frame, scale, hide) {
   const c = current();
-  return app.version + "|" + (c ? c.id : "") + "|" + scale + "|" + frame + "|e" + editsVersion();
+  return app.version + "|" + (c ? c.id : "") + "|" + scale + "|" + frame + "|e" + editsVersion() + "|" + (hide || "");
 }
+function currentFrameKey() { return keyFor(app.frame, frameScale(), app.hideLayer); }
 
 function ensureFrame() {
   const c = current();
   if (!c || app.version === null) return;
+  if (!app.timelineLoaded) return;
   const scale = frameScale();
-  const key = keyFor(app.frame, scale);
-  if (app.shownKey === key) return;
-  if (Date.now() < app.retryAt) {
+  const key = currentFrameKey();
+  const entry = app.frameCache.get(key);
+  if (entry) {
+    if (app.shownKey !== key) showFrame(entry, key);
+  } else if (Date.now() < app.retryAt) {
     scheduleRetry();
-    return;
-  }
-  const flight = app.inFlight;
-  if (flight) {
-    if (flight.key === key) return;
-    if (!flight.aborted && (flight.epoch !== app.epoch || flight.version !== app.version || flight.selected !== app.selected)) {
-      flight.aborted = true;
+  } else if (!app.flights.some((flight) => flight.key === key && flight.current)) {
+    app.flights.filter((flight) => !flight.current).forEach((flight) => {
       flight.controller.abort();
-    }
-    return;
+      removeFlight(flight);
+    });
+    requestFrame(app.frame, scale, key, true);
   }
-  requestFrame(app.frame, scale, key);
+  prefetchFrames(scale);
+  updateCaching();
+}
+
+function prefetchFrames(scale) {
+  if (!app.frameCache.has(currentFrameKey()) || Date.now() < app.retryAt || app.flights.length) return;
+  const last = span().last;
+  const ahead = app.playing ? PREFETCH_AHEAD : PREFETCH_IDLE;
+  for (let i = 1; i <= ahead && app.flights.length < MAX_FLIGHTS; i++) {
+    const frame = app.frame + i;
+    if (frame > last) break;
+    const key = keyFor(frame, scale, null);
+    if (app.frameCache.has(key) || app.flights.some((flight) => flight.key === key)) continue;
+    requestFrame(frame, scale, key, false);
+  }
 }
 
 function scheduleRetry() {
@@ -266,40 +333,79 @@ function scheduleRetry() {
   }, Math.max(0, app.retryAt - Date.now()));
 }
 
-function requestFrame(frame, scale, key) {
+function removeFlight(flight) {
+  const index = app.flights.indexOf(flight);
+  if (index >= 0) app.flights.splice(index, 1);
+}
+
+function requestFrame(frame, scale, key, currentFlight, sink) {
   const controller = new AbortController();
-  const flight = { frame, key, scale, version: app.version, selected: app.selected, epoch: app.epoch, controller, aborted: false };
-  app.inFlight = flight;
-  const spinner = setTimeout(() => { $("spinner").hidden = false; }, SPINNER_MS);
-  fetch(frameUrl(frame, scale, displayFormat()), { cache: "no-store", signal: controller.signal }).then((response) => {
+  const flight = { frame, key, scale, current: currentFlight, controller, epoch: app.epoch, version: app.version, selected: app.selected, spinner: null };
+  app.flights.push(flight);
+  if (currentFlight) flight.spinner = setTimeout(() => { if (app.flights.includes(flight)) $("spinner").hidden = false; }, SPINNER_MS);
+  fetch(frameUrl(frame, scale, sink ? "jpg" : displayFormat(), currentFlight ? app.hideLayer : null), { cache: "no-store", signal: controller.signal }).then((response) => {
     if (response.status === 410) {
-      refreshState();
+      if (currentFlight) refreshState();
       return null;
     }
     if (!response.ok) {
       return response.json().catch(() => null).then((body) => {
-        frameFailed(flight, body && body.error ? body.error : { code: "HTTP " + response.status, message: response.statusText });
+        if (currentFlight) frameFailed(flight, body && body.error ? body.error : { code: "HTTP " + response.status, message: response.statusText });
         return null;
       });
     }
-    return response.blob().then((blob) => {
-      if (!flight.aborted && flight.version === app.version && flight.selected === app.selected) showFrame(blob, key);
-      return null;
-    });
+    return response.blob();
+  }).then((blob) => {
+    if (!blob) return;
+    if (sink) sink(blob);
+    else cacheFrame(key, blob);
+    if (currentFlight && !sink && flight.epoch === app.epoch && flight.version === app.version && flight.selected === app.selected && key === currentFrameKey()) {
+      const entry = app.frameCache.get(key);
+      if (entry && app.shownKey !== key) showFrame(entry, key);
+    }
   }).catch((error) => {
-    if (flight.aborted) return;
-    frameFailed(flight, { code: "NETWORK", message: String(error) });
+    if (controller.signal.aborted) return;
+    if (currentFlight) frameFailed(flight, { code: "NETWORK", message: String(error) });
   }).then(() => {
-    clearTimeout(spinner);
-    $("spinner").hidden = true;
-    if (app.inFlight === flight) app.inFlight = null;
-    renderError();
+    clearTimeout(flight.spinner);
+    const wasCurrent = flight.current;
+    removeFlight(flight);
+    if (wasCurrent && !app.flights.some((other) => other.current)) $("spinner").hidden = true;
+    if (wasCurrent) renderError();
     ensureFrame();
+    if (sink) sink.done();
   });
 }
 
+function cacheFrame(key, blob) {
+  const existing = app.frameCache.get(key);
+  if (existing) return;
+  app.frameCache.set(key, { url: URL.createObjectURL(blob) });
+  while (app.frameCache.size > FRAME_CACHE_LIMIT) {
+    const oldest = app.frameCache.keys().next().value;
+    URL.revokeObjectURL(app.frameCache.get(oldest).url);
+    app.frameCache.delete(oldest);
+  }
+}
+
+function clearFrameCache() {
+  app.frameCache.forEach((entry) => URL.revokeObjectURL(entry.url));
+  app.frameCache.clear();
+  app.flights.forEach((flight) => {
+    flight.controller.abort();
+  });
+  app.flights = [];
+  app.shownKey = null;
+  $("spinner").hidden = true;
+}
+
+function updateCaching() {
+  const pendingCurrent = app.flights.some((flight) => flight.current);
+  $("caching").hidden = !(app.flights.length > 0 && !pendingCurrent && app.shownKey === currentFrameKey());
+}
+
 function frameFailed(flight, error) {
-  if (flight.aborted || flight.version !== app.version || flight.selected !== app.selected) return;
+  if (flight.epoch !== app.epoch || flight.version !== app.version || flight.selected !== app.selected) return;
   if (error.code === "ERR_EXACT_SUPERSEDED") {
     app.retryAt = Date.now() + SUPERSEDED_MS;
     return;
@@ -319,20 +425,16 @@ function frameFailed(flight, error) {
   renderError();
 }
 
-function showFrame(blob, key) {
+function showFrame(entry, key) {
   const image = $("frame");
-  const previous = image.getAttribute("data-url");
-  const url = URL.createObjectURL(blob);
-  image.src = url;
+  image.src = entry.url;
   image.hidden = false;
-  image.setAttribute("data-url", url);
-  if (previous) URL.revokeObjectURL(previous);
   app.shownKey = key;
   app.frameError = null;
   app.unavailableSince = 0;
   renderError();
   updateStill();
-  if (editsLoaded() && studio.state.composition !== app.selected && !editsBusy()) loadEdits();
+  if (editsLoaded() && studio.state && studio.state.composition !== app.selected && !editsBusy()) loadEdits();
 }
 
 function renderError() {
@@ -395,6 +497,7 @@ function setPlaying(on) {
   }
   syncAudio();
   updateTransport();
+  updateFsTransport();
 }
 
 function play() {
@@ -447,6 +550,16 @@ function step(by) {
 function toEnd() {
   pause();
   seek(Infinity);
+}
+
+function seekToMark(which) {
+  const value = which === "in" ? app.inPoint : app.outPoint;
+  if (value === null) {
+    setStatus("No " + which + " point. Press " + (which === "in" ? "I" : "O") + " to set it.", "");
+    return;
+  }
+  pause();
+  seek(value);
 }
 
 function setRate(value) {
@@ -528,7 +641,9 @@ function syncAudio() {
 function updateReadout() {
   const total = duration();
   const c = current();
-  $("timecode").textContent = c ? timecode(app.frame, fps()) : "00:00.00";
+  const text = c ? timecode(app.frame, fps(), app.timecodeMode) : "00:00:00:00";
+  $("timecode").textContent = text;
+  $("fs-timecode").textContent = text;
   $("frame-count").textContent = c ? "frame " + app.frame + " of " + total : "";
   $("frame").alt = c ? c.id + ", frame " + app.frame : "";
 }
@@ -537,11 +652,11 @@ function updatePlayhead() {
   if (!app.playhead) return;
   const x = LABEL_WIDTH + app.frame * pxPerFrame();
   app.playhead.style.left = x + "px";
-  if (app.playing) {
-    const scroll = $("tl-scroll");
-    const visibleLeft = scroll.scrollLeft + LABEL_WIDTH;
-    const visibleRight = scroll.scrollLeft + scroll.clientWidth - 40;
-    if (x > visibleRight || x < visibleLeft) scroll.scrollLeft = x - scroll.clientWidth * 0.3;
+  const scroll = $("tl-scroll");
+  const visibleLeft = scroll.scrollLeft + LABEL_WIDTH;
+  const visibleRight = scroll.scrollLeft + scroll.clientWidth - 24;
+  if (!app.suppressPlayheadScroll && (x > visibleRight || x < visibleLeft)) {
+    scroll.scrollLeft = app.playing ? x - scroll.clientWidth * 0.3 : x < visibleLeft ? x - LABEL_WIDTH - 24 : x - scroll.clientWidth + 48;
   }
 }
 
@@ -593,19 +708,27 @@ function updateTransport() {
   updateReadout();
 }
 
+function updateFsTransport() {
+  $("fs-play").textContent = app.playing ? "Pause" : "Play";
+}
+
 function updateZoomButtons() {
   const buttons = document.querySelectorAll("[data-zoom]");
   for (let i = 0; i < buttons.length; i++) {
     const value = buttons[i].getAttribute("data-zoom");
     buttons[i].setAttribute("aria-pressed", String(String(app.zoom) === value));
   }
+  const readout = $("zoom-readout");
+  readout.textContent = app.zoom === "fit" ? "Fit" : Math.round(app.zoom * 100) + " %";
   $("checker").setAttribute("aria-pressed", String(app.checker));
   $("safe").setAttribute("aria-pressed", String(app.guides));
+  $("safe-areas").setAttribute("aria-pressed", String(app.guides));
+  $("show-grid").setAttribute("aria-pressed", String(app.grid));
   $("grid").setAttribute("aria-pressed", String(app.snap));
   const canvas = $("canvas");
   canvas.classList.toggle("checker", app.checker);
   canvas.classList.toggle("guides", app.guides);
-  canvas.classList.toggle("grid", app.snap);
+  canvas.classList.toggle("grid", app.grid);
   const c = current();
   canvas.classList.toggle("landscape", !!c && c.width > c.height);
 }
@@ -626,31 +749,52 @@ function layoutCanvas() {
   canvas.style.height = height + "px";
   canvas.style.left = (size.width - width) / 2 + app.pan.x + "px";
   canvas.style.top = (size.height - height) / 2 + app.pan.y + "px";
-  const grid = $("grid-overlay");
-  if (c.width > 0 && c.height > 0) {
-    grid.style.backgroundSize = `${(24 / c.width) * 100}% ${(24 / c.height) * 100}%`;
-  }
+  canvas.style.setProperty("--grid-size", String(app.gridSize));
+  canvas.style.setProperty("--canvas-width", String(c.width));
+  canvas.style.setProperty("--canvas-height", String(c.height));
+  drawRulers();
   layoutGizmo();
   layoutInlineEditor();
   ensureFrame();
 }
 
-function setZoom(value) {
+function setZoom(value, anchorPoint) {
+  const c = current();
+  const size = viewportSize();
+  let keep = null;
+  if (anchorPoint && c) {
+    const before = displayFactor();
+    const canvasRect = $("canvas").getBoundingClientRect();
+    const viewportRect = $("viewport").getBoundingClientRect();
+    keep = { px: anchorPoint.x, py: anchorPoint.y, cx: (anchorPoint.x - (canvasRect.left - viewportRect.left)) / before, cy: (anchorPoint.y - (canvasRect.top - viewportRect.top)) / before };
+  }
   app.zoom = value;
   if (value === "fit") app.pan = { x: 0, y: 0 };
+  else if (keep) {
+    const after = displayFactor();
+    const width = c.width * after;
+    const height = c.height * after;
+    app.pan.x = keep.px - keep.cx * after - (size.width - width) / 2;
+    app.pan.y = keep.py - keep.cy * after - (size.height - height) / 2;
+  }
   app.epoch++;
   updateZoomButtons();
   layoutCanvas();
 }
 
+function zoomCanvasBy(factor, anchorPoint) {
+  const next = clamp(displayFactor() * factor, 0.05, 16);
+  setZoom(next >= 0.995 && next <= 1.005 ? 1 : Math.round(next * 1000) / 1000, anchorPoint);
+}
+
 function buildPickers() {
   const select = $("composition");
-  const key = app.compositions.map((c) => c.id).join("\n");
+  const key = app.compositions.map((c) => c.id + "|" + c.width + "|" + c.height + "|" + c.fps + "|" + c.durationInFrames).join("\n");
   if (key === app.pickerKey) return;
   app.pickerKey = key;
   select.textContent = "";
   app.compositions.forEach((c) => {
-    const option = element("option", "", c.id);
+    const option = element("option", "", c.id + " · " + c.width + "x" + c.height + " · " + c.fps + " fps · " + c.durationInFrames + " frames");
     option.value = c.id;
     select.appendChild(option);
   });
@@ -670,24 +814,60 @@ function updateStill() {
     link.removeAttribute("href");
     return;
   }
-  link.href = frameUrl(app.frame, 1, "png");
+  link.href = frameUrl(app.frame, 1, "png", null);
   link.setAttribute("download", c.id + "-" + app.frame + ".png");
 }
 
+function consoleEntries() {
+  const lines = app.console.slice(app.consoleCleared).concat(app.clientConsole);
+  const out = [];
+  const index = new Map();
+  lines.forEach((line) => {
+    const text = String(line).replace(/\s*\(x\d+\)\s*$/, "");
+    let entry = index.get(text);
+    if (!entry) {
+      entry = { text, count: 0, error: /^error/i.test(text) };
+      index.set(text, entry);
+      out.push(entry);
+    }
+    entry.count++;
+  });
+  return out;
+}
+
 function renderConsole() {
-  if (app.consoleSeen < 0) app.consoleSeen = app.consoleTotal;
-  if (app.consoleOpen) app.consoleSeen = app.consoleTotal;
-  const unread = app.consoleTotal - app.consoleSeen;
-  $("console-count").textContent = unread > 0 && !app.consoleOpen ? String(unread) : "";
+  const entries = consoleEntries();
+  const filter = app.consoleFilter.toLowerCase();
+  const shown = filter ? entries.filter((entry) => entry.text.toLowerCase().includes(filter)) : entries;
+  if (app.consoleSeen < 0) app.consoleSeen = entries.length;
+  if (app.consoleOpen) app.consoleSeen = entries.length;
+  const unread = entries.length - app.consoleSeen;
+  const badge = $("console-count");
+  badge.hidden = !(unread > 0 && !app.consoleOpen);
+  badge.textContent = unread > 999 ? "999+" : String(unread);
+  badge.classList.toggle("has-errors", entries.some((entry) => entry.error));
   if (!app.consoleOpen) return;
   const pane = $("console");
   const scroller = pane.parentNode;
   const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 24;
-  if (app.consoleCount !== app.consoleTotal) {
-    pane.textContent = app.console.join("\n");
-    app.consoleCount = app.consoleTotal;
+  const key = JSON.stringify([filter, shown.map((entry) => [entry.text, entry.count])]);
+  if (key !== app.consoleKey) {
+    app.consoleKey = key;
+    pane.textContent = "";
+    shown.forEach((entry) => {
+      const line = element("div", entry.error ? "error-line" : "");
+      line.append(entry.text + " ");
+      if (entry.count > 1) line.appendChild(element("span", "count", "(×" + entry.count + ")"));
+      pane.appendChild(line);
+    });
+    if (!shown.length) pane.appendChild(element("div", "", filter ? "No lines match " + JSON.stringify(filter) + "." : "No lines."));
   }
   if (atBottom) scroller.scrollTop = scroller.scrollHeight;
+}
+
+function logClientError(message) {
+  app.clientConsole.push("error: " + message);
+  renderConsole();
 }
 
 function setTab(name) {
@@ -703,6 +883,8 @@ function setTab(name) {
   if (name === "layers") {
     loadLayers();
     renderStudioLayers();
+    renderHistoryList();
+    renderOrphans();
   }
   if (name === "edit") renderEdit();
 }
@@ -711,8 +893,9 @@ function setConsoleOpen(open) {
   app.consoleOpen = open;
   $("tab-console").setAttribute("aria-selected", String(open));
   $("panel-console").hidden = !open;
+  $("console-tools").hidden = !open;
   if (open) {
-    app.consoleCount = -1;
+    app.consoleKey = null;
     renderConsole();
   } else {
     renderConsole();
@@ -726,12 +909,24 @@ function inspectUrl(point) {
   return url;
 }
 
-function setStatus(text, kind) {
+function setStatus(text, kind, sticky) {
   const status = $("status");
+  if (app.stickyStatus && !sticky) return;
   status.textContent = text;
-  status.className = "status" + (kind ? " " + kind : "");
+  status.className = "status" + (kind ? " " + kind : "") + (sticky ? " sticky" : "");
+  status.title = sticky ? text + " (click to dismiss)" : text;
   clearTimeout(app.statusTimer);
-  if (text) app.statusTimer = setTimeout(() => { status.textContent = ""; status.className = "status"; }, 3200);
+  app.stickyStatus = !!(text && sticky);
+  if (text && !sticky) app.statusTimer = setTimeout(() => { status.textContent = ""; status.className = "status"; status.title = ""; }, 3200);
+}
+
+function clearStickyStatus() {
+  if (!app.stickyStatus) return;
+  clearTimeout(app.statusTimer);
+  app.stickyStatus = false;
+  $("status").textContent = "";
+  $("status").className = "status";
+  $("status").title = "";
 }
 
 function setPropsStatus(text, kind) {
@@ -770,10 +965,16 @@ function changedProps() {
   return out;
 }
 
+function sidecarPath() {
+  if (studio.state && studio.state.saved) return studio.state.saved.relative;
+  return app.entry.replace(/\.[a-z]+$/i, "") + ".studio.json";
+}
+
 function renderCommand() {
   const c = current();
   if (!c) return "";
   const parts = ["nsh-motion", "render", "--out", shellQuote(c.id + ".mp4"), "--composition", shellQuote(c.id)];
+  if (studio.state && studio.state.saved && !studio.state.dirty) parts.push("--studio", shellQuote(sidecarPath()));
   if (app.inPoint !== null || app.outPoint !== null) {
     const range = span();
     parts.push("--frames", shellQuote(range.first + "-" + range.last));
@@ -878,6 +1079,7 @@ function applyState(next) {
   app.stateError = next.error || null;
   app.console = next.console || [];
   app.consoleTotal = next.consoleTotal || 0;
+  if (Array.isArray(next.fonts) && next.fonts.length) app.fonts = BUNDLED_FAMILIES.concat(next.fonts.filter((family) => !BUNDLED_FAMILIES.includes(family)));
   const newProps = next.props || {};
   const wanted = app.pendingProps;
   if (wanted !== null && sameJson(wanted, newProps)) {
@@ -905,6 +1107,8 @@ function applyState(next) {
     app.audioKey = null;
     app.soundOk = true;
     resetLayers();
+    clearFrameCache();
+    invalidateAssets();
   }
   if (app.urlFrame !== null && current()) {
     app.frame = clampFrame(app.urlFrame, duration());
@@ -912,6 +1116,7 @@ function applyState(next) {
   }
   buildPickers();
   $("composition").value = app.selected || "";
+  updateFontPicker();
   syncValues();
   syncFormWithState();
   if (app.pendingProps === null && app.urlProps !== null) {
@@ -935,9 +1140,8 @@ function applyState(next) {
   replaceFrameUrl();
   ensureFrame();
   loadLayers();
-  // why: the server's current composition follows the frames it renders, so the edits are refetched once it caught up
   if (!editsLoaded() && current()) loadEdits();
-  if (editsLoaded() && studio.state.composition !== app.selected && !editsBusy()) loadEdits();
+  if (editsLoaded() && studio.state && studio.state.composition !== app.selected && !editsBusy()) loadEdits();
   if (typeof next.editsVersion === "number" && editsLoaded() && next.editsVersion !== editsVersion() && !editsBusy()) loadEdits();
 }
 
@@ -981,7 +1185,49 @@ function toggleFullscreen() {
 function toggleHelp() {
   const dialog = $("help-dialog");
   dialog.hidden = !dialog.hidden;
-  if (!dialog.hidden) $("help-close").focus();
+  if (!dialog.hidden) {
+    renderHelp();
+    const card = dialog.querySelector(".dialog-card");
+    card.scrollTop = 0;
+    card.scrollIntoView({ block: "start" });
+  }
+}
+
+function appendKeys(container, keys) {
+  keys.split(" ").forEach((chord, index) => {
+    if (index) container.appendChild(document.createTextNode(" "));
+    if (/^[a-z][a-z-]*$/.test(chord) && chord.length > 1) {
+      container.appendChild(element("span", "keys-word", chord));
+      return;
+    }
+    const glyphs = chord.split("+").map((part) => part === "Ctrl/Cmd" ? MOD : IS_MAC && part === "Alt" ? "⌥" : part);
+    if (IS_MAC) glyphs.forEach((glyph) => container.appendChild(element("kbd", "", glyph)));
+    else container.appendChild(element("kbd", "", glyphs.join("+")));
+  });
+}
+
+function renderHelp() {
+  const body = $("help-body");
+  body.textContent = "";
+  const total = HOTKEYS.reduce((sum, section) => sum + section.rows.length, 0);
+  let used = 0;
+  const columns = [element("div", "keys-column"), element("div", "keys-column")];
+  HOTKEYS.forEach((section) => {
+    const target = used < total / 2 ? 0 : 1;
+    used += section.rows.length;
+    const box = element("div", "keys-section");
+    box.appendChild(element("h3", "", section.title));
+    const list = element("dl", "keys");
+    section.rows.forEach(([keys, label]) => {
+      const dt = element("dt");
+      appendKeys(dt, keys);
+      list.appendChild(dt);
+      list.appendChild(element("dd", "", label));
+    });
+    box.appendChild(list);
+    columns[target].appendChild(box);
+  });
+  body.append(columns[0], columns[1]);
 }
 
 function isTextEntry(target) {
@@ -992,87 +1238,215 @@ function isTextEntry(target) {
   return false;
 }
 
+const KEY_NAMES = { Space: "Space", Comma: ",", Period: ".", BracketLeft: "[", BracketRight: "]", Backslash: "\\", Minus: "-", Equal: "+", NumpadAdd: "+", NumpadSubtract: "-", NumpadEnter: "Enter" };
+
+function baseKey(event) {
+  const code = event.code || "";
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^Numpad[0-9]$/.test(code)) return code.slice(6);
+  if (code === "Slash") return event.key === "?" ? "?" : "/";
+  return KEY_NAMES[code] || event.key;
+}
+
 function onKey(event) {
   const target = event.target;
-  if (target && target.id === "inline-editor") return;
-  if (handleModifierKey(event)) {
+  const inline = !!target && target.id === "inline-editor";
+  const guarded = isTextEntry(target) && !inline;
+  const base = baseKey(event);
+  if (base === "Space" && event.repeat) {
+    if (!guarded || inline) event.preventDefault();
+    return;
+  }
+  if (handleModifierKey(event, guarded)) {
     event.preventDefault();
     return;
   }
-  const key = event.key;
-  if (key === "Escape" && isTextEntry(target)) {
-    if (target.closest("#render-dialog") || target.closest("#help-dialog")) escapeTopMost();
+  if (inline) return;
+  if (event.key === "Escape" && isTextEntry(target)) {
+    if (target.closest("#render-dialog") || target.closest("#help-dialog") || target.closest("#confirm-dialog")) escapeTopMost();
     else target.blur();
     event.preventDefault();
     return;
   }
   if (isTextEntry(target)) return;
-  const handled = plainKey(key, event.shiftKey, target);
-  if (handled) event.preventDefault();
+  if (plainKey(event, target)) event.preventDefault();
 }
 
-function plainKey(key, shift, target) {
+function onKeyUp(event) {
+  if (baseKey(event) !== "Space" || !app.spaceArmed) return;
+  const armed = app.spaceArmed;
+  app.spaceArmed = false;
+  app.spaceHeld = false;
+  $("viewport").classList.remove("space");
+  if (armed && !app.spaceDragged) togglePlay();
+  app.spaceDragged = false;
+}
+
+function plainKey(event, target) {
+  const base = baseKey(event);
+  const shift = event.shiftKey;
+  const alt = event.altKey;
   const jump = Math.max(1, Math.round(fps()));
-  const lower = key.length === 1 ? key.toLowerCase() : key;
-  if (lower === "v") setTool("select");
-  else if (lower === "t") setTool("text");
-  else if (lower === "r") setTool("shape");
-  else if (lower === "h") setTool("hand");
-  else if (lower === "c") setTool("razor");
-  else if (lower === "s") { if (hasStudioSelection()) splitSelected(); else shuttle(0); }
-  else if (lower === "j") shuttle(-1);
-  else if (lower === "k") { pause(); setRate(1); }
-  else if (lower === "l") shuttle(1);
-  else if (lower === "b") { app.checker = !app.checker; updateZoomButtons(); }
-  else if (lower === "g") { app.guides = !app.guides; updateZoomButtons(); storeFlag("studio.safe", app.guides); }
-  else if (lower === "i") setPicking(!app.picking);
-  else if (lower === "m") toggleMute();
-  else if (lower === "o") toggleLoop();
-  else if (lower === "f") toggleFullscreen();
-  else if (key === "Delete" || key === "Backspace") deleteSelection();
-  else if (key === "Enter" && hasStudioSelection()) openInlineEditor();
-  else if (key === "Escape") { if (!escapeTopMost()) return false; }
-  else if (key === " ") {
-    if (target && (target.tagName === "BUTTON" || (target.tagName === "INPUT" && (target.type === "checkbox" || target.type === "radio")))) return false;
-    togglePlay();
-  } else if (key === "ArrowLeft") step(shift ? -10 : -1);
-  else if (key === "ArrowRight") step(shift ? 10 : 1);
-  else if (key === ",") step(-1);
-  else if (key === ".") step(1);
-  else if (key === "<") step(-jump);
-  else if (key === ">") step(jump);
-  else if (key === "Home") { pause(); seek(0); }
-  else if (key === "End") toEnd();
-  else if (key === "[") markIn();
-  else if (key === "]") markOut();
-  else if (key === "\\") clearMarks();
-  else if (key === "+" || key === "=") zoomTimeline(ZOOM_STEP);
-  else if (key === "-" || key === "_") zoomTimeline(1 / ZOOM_STEP);
-  else if (key === "0") fitTimeline();
-  else if (key === "?") toggleHelp();
-  else return false;
-  return true;
+  const buttonish = target && (target.tagName === "BUTTON" || (target.tagName === "INPUT" && (target.type === "checkbox" || target.type === "radio")));
+  switch (base) {
+    case "V": setTool("select"); return true;
+    case "T": setTool("text"); return true;
+    case "R": setTool("shape"); return true;
+    case "H": setTool("hand"); return true;
+    case "C": setTool("razor"); return true;
+    case "Y": setPicking(!app.picking); return true;
+    case "S": splitSelected(); return true;
+    case "J": shuttle(-1); return true;
+    case "K": shuttle(0); return true;
+    case "L": shuttle(1); return true;
+    case "B": app.checker = !app.checker; updateZoomButtons(); return true;
+    case "G":
+      if (shift) toggleGrid();
+      else {
+        app.guides = !app.guides;
+        storeFlag("studio.safe", app.guides);
+        updateZoomButtons();
+      }
+      return true;
+    case "N": toggleSnap(); return true;
+    case "U": toggleMute(); return true;
+    case "M":
+      if (alt) stepMarker(-1);
+      else if (shift) stepMarker(1);
+      else toggleMarkerAtPlayhead();
+      return true;
+    case "I":
+      if (shift) seekToMark("in");
+      else markIn();
+      return true;
+    case "O":
+      if (shift) seekToMark("out");
+      else markOut();
+      return true;
+    case "\\":
+      if (alt) toggleLoop();
+      else clearMarks();
+      return true;
+    case "F": toggleFullscreen(); return true;
+    case "Delete":
+    case "Backspace": deleteSelection(); return true;
+    case "Enter":
+      if (hasStudioSelection()) {
+        openInlineEditor();
+        return true;
+      }
+      return false;
+    case "Escape": return escapeTopMost();
+    case "Space":
+      if (buttonish) return false;
+      app.spaceHeld = true;
+      app.spaceArmed = true;
+      app.spaceDragged = false;
+      $("viewport").classList.add("space");
+      return true;
+    case "ArrowLeft":
+    case "ArrowRight":
+    case "ArrowUp":
+    case "ArrowDown": {
+      const by = shift ? 10 : 1;
+      if (hasStudioSelection()) {
+        nudgeSelection(base === "ArrowLeft" ? -by : base === "ArrowRight" ? by : 0, base === "ArrowUp" ? -by : base === "ArrowDown" ? by : 0);
+        return true;
+      }
+      if (base === "ArrowLeft" || base === "ArrowRight") {
+        if (document.activeElement === $("tl-scroll")) {
+          $("tl-scroll").scrollLeft += (base === "ArrowLeft" ? -1 : 1) * 60;
+          return true;
+        }
+        step(base === "ArrowLeft" ? -by : by);
+        return true;
+      }
+      return false;
+    }
+    case ",": step(shift ? -jump : -1); return true;
+    case ".": step(shift ? jump : 1); return true;
+    case "Home": pause(); seek(0); return true;
+    case "End": toEnd(); return true;
+    case "]": arrangeSelection(shift ? "front" : "forward"); return true;
+    case "[": arrangeSelection(shift ? "back" : "backward"); return true;
+    case "+": zoomTimeline(ZOOM_STEP); return true;
+    case "-": zoomTimeline(1 / ZOOM_STEP); return true;
+    case "0":
+      if (shift) setZoom("fit");
+      else fitTimeline();
+      return true;
+    case "1":
+      if (!shift) return false;
+      setZoom(1);
+      return true;
+    case "2":
+      if (!shift) return false;
+      setZoom(2);
+      return true;
+    case "?": toggleHelp(); return true;
+  }
+  return false;
 }
 
-function handleModifierKey(event) {
+function handleModifierKey(event, guarded) {
   const mod = event.metaKey || event.ctrlKey;
-  const lower = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-  if (mod) {
-    if (lower === "z") { if (event.shiftKey) redoEdits(); else undoEdits(); return true; }
-    if (lower === "y" && event.ctrlKey) { redoEdits(); return true; }
-    if (lower === "s") { saveEdits(); return true; }
-    if (lower === "e") { exportVideo(); return true; }
-    if (lower === "d") { duplicateSelection(); return true; }
+  const base = baseKey(event);
+  const shift = event.shiftKey;
+  const alt = event.altKey;
+  const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  if (!mod) {
+    if (alt && arrows[base]) {
+      if (shift) stepKeyframe(base === "ArrowLeft" ? -1 : base === "ArrowRight" ? 1 : 0);
+      else {
+        const by = shift ? 10 : 1;
+        nudgeSelection(arrows[base][0] * by, arrows[base][1] * by);
+      }
+      return true;
+    }
     return false;
   }
-  if (event.altKey && /^Arrow/.test(event.key)) {
-    const by = event.shiftKey ? 10 : 1;
-    if (event.key === "ArrowLeft") nudgeSelection(-by, 0);
-    else if (event.key === "ArrowRight") nudgeSelection(by, 0);
-    else if (event.key === "ArrowUp") nudgeSelection(0, -by);
-    else if (event.key === "ArrowDown") nudgeSelection(0, by);
-    else return false;
+  if (/^[0-9]$/.test(base) || (!shift && (base === "T" || base === "W" || base === "N"))) return false;
+  if (event.ctrlKey && !event.metaKey && shift && (base === "I" || base === "J" || base === "C")) return false;
+  if (guarded) {
+    if (base === "S") { saveEdits(); return true; }
+    if (base === "E") { exportVideo(); return true; }
+    if (base === "D") return true;
+    return false;
+  }
+  if (arrows[base] && shift) {
+    alignSelection(base === "ArrowLeft" ? "left" : base === "ArrowRight" ? "right" : base === "ArrowUp" ? "top" : "bottom");
     return true;
+  }
+  switch (base) {
+    case "Z":
+      if (shift) redoEdits();
+      else undoEdits();
+      return true;
+    case "Y":
+      if (shift) alignSelection("center-v");
+      else redoEdits();
+      return true;
+    case "S": saveEdits(); return true;
+    case "E": exportVideo(); return true;
+    case "D": duplicateSelection(); return true;
+    case "C": copySelection(); return true;
+    case "X":
+      if (shift) alignSelection("center-h");
+      else cutSelection();
+      return true;
+    case "V":
+      if (shift) distributeSelection("v");
+      else pasteClipboard();
+      return true;
+    case "A":
+      if (shift) selectStudio([], null);
+      else selectAllStudio();
+      return true;
+    case "H":
+      if (!shift) return false;
+      distributeSelection("h");
+      return true;
   }
   return false;
 }

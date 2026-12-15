@@ -1,0 +1,396 @@
+function updateFontPicker() {
+  const select = $("f-fontFamily");
+  const key = app.fonts.join("\n");
+  if (select.dataset.key === key) return;
+  select.dataset.key = key;
+  const previous = select.value;
+  select.textContent = "";
+  app.fonts.forEach((family) => {
+    const option = element("option", "", family);
+    option.value = family;
+    select.appendChild(option);
+  });
+  if (app.fonts.includes(previous)) select.value = previous;
+}
+
+function invalidateAssets() { app.assets = undefined; }
+
+function loadAssets() {
+  if (app.assetsLoading) return;
+  app.assetsLoading = true;
+  fetch("/api/assets", { cache: "no-store" }).then((response) => (response.ok ? response.json() : null)).then((reply) => {
+    app.assetsLoading = false;
+    app.assets = reply && Array.isArray(reply.images) ? reply.images : null;
+    renderAssetList();
+  }, () => {
+    app.assetsLoading = false;
+    app.assets = null;
+    renderAssetList();
+  });
+}
+
+function prettyBytes(bytes) {
+  if (!(bytes >= 0)) return "";
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + " KB";
+  return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function renderAssetList(current) {
+  const box = $("f-src-list");
+  const layer = primaryLayer();
+  if (!layer || layer.kind !== "image") return;
+  if (current === undefined) current = layer.src;
+  const filter = ($("f-src-search").value || "").toLowerCase();
+  box.textContent = "";
+  $("f-src-current").textContent = current ? "Current: " + current : "No file chosen";
+  if (!contractReady()) {
+    box.appendChild(element("div", "asset-empty", "The image list needs a newer server."));
+    return;
+  }
+  if (app.assets === undefined) {
+    box.appendChild(element("div", "asset-empty", "Loading images…"));
+    loadAssets();
+    return;
+  }
+  if (app.assets === null) {
+    box.appendChild(element("div", "asset-empty", "No images found. Add png, jpg, webp or gif files to the project, then Refresh."));
+    return;
+  }
+  const list = app.assets.filter((image) => !filter || image.path.toLowerCase().includes(filter));
+  if (!list.length) {
+    box.appendChild(element("div", "asset-empty", filter ? "No image matches " + JSON.stringify(filter) : "No images found."));
+    return;
+  }
+  list.forEach((image) => {
+    const row = element("div", "asset-row");
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", String(image.path === current));
+    row.appendChild(element("span", "path", image.path));
+    row.appendChild(element("span", "bytes", prettyBytes(image.bytes)));
+    row.title = "Use " + image.path;
+    row.addEventListener("click", () => {
+      studio.mutate("Image", (doc) => {
+        const target = doc.layers.find((item) => item.id === layer.id);
+        if (target) target.src = image.path;
+      }, studio.beginGesture("prop-f-src"));
+      renderAssetList(image.path);
+    });
+    box.appendChild(row);
+  });
+}
+
+function parseHex(color) {
+  const text = hex6(color).slice(1);
+  return [parseInt(text.slice(0, 2), 16), parseInt(text.slice(2, 4), 16), parseInt(text.slice(4, 6), 16)];
+}
+
+function sampleGradient(gradient, at) {
+  const stops = gradient.stops.slice().sort((a, b) => a.at - b.at);
+  let a = stops[0];
+  let b = stops[stops.length - 1];
+  for (let i = 0; i < stops.length - 1; i++) {
+    if (at >= stops[i].at && at <= stops[i + 1].at) {
+      a = stops[i];
+      b = stops[i + 1];
+      break;
+    }
+  }
+  const t = b.at === a.at ? 0 : (at - a.at) / (b.at - a.at);
+  const ca = parseHex(a.color);
+  const cb = parseHex(b.color);
+  const rgb = ca.map((value, index) => Math.round(value + (cb[index] - value) * t));
+  return "#" + rgb.map((value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+function gradientCss(gradient) {
+  const stops = gradient.stops.slice().sort((a, b) => a.at - b.at).map((stop) => stop.color + " " + Math.round(stop.at * 100) + "%").join(", ");
+  return "linear-gradient(" + Math.round(gradient.angle) + "deg, " + stops + ")";
+}
+
+function clampStopAt(stops, index, value) {
+  const previous = stops[index - 1];
+  const next = stops[index + 1];
+  if (!previous) return 0;
+  if (!next) return 1;
+  return clamp(value, previous.at + 0.01, next.at - 0.01);
+}
+
+function renderGradientEditor(layer, open) {
+  const box = $("gradient-editor");
+  const gradient = layer.fill && typeof layer.fill === "object" ? layer.fill : null;
+  if (!gradient) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  if (open !== undefined) box.hidden = !open;
+  if (box.hidden) return;
+  box.textContent = "";
+  const commit = (next, input) => {
+    studio.mutate("Color", (doc) => {
+      const target = doc.layers.find((item) => item.id === layer.id);
+      if (target) target.fill = next;
+    }, input ? fieldKey(input, "gradient") : studio.beginGesture("gradient"));
+  };
+  const stops = gradient.stops.slice().sort((a, b) => a.at - b.at);
+  const bar = element("div", "gradient-bar");
+  bar.style.background = gradientCss(gradient);
+  bar.title = "Click to add a colour stop here";
+  bar.addEventListener("click", (event) => {
+    const rect = bar.getBoundingClientRect();
+    const at = clamp(Math.round(((event.clientX - rect.left) / rect.width) * 100) / 100, 0.01, 0.99);
+    if (stops.some((stop) => Math.abs(stop.at - at) < 0.01)) return;
+    const next = stops.concat([{ at, color: sampleGradient(gradient, at) }]).sort((a, b) => a.at - b.at);
+    commit(Object.assign({}, gradient, { stops: next }), bar);
+  });
+  const angleRow = element("label", "f", "Angle");
+  const angle = element("input");
+  angle.type = "number";
+  angle.min = "0";
+  angle.max = "360";
+  angle.step = "1";
+  angle.value = String(Math.round(gradient.angle));
+  angle.addEventListener("input", () => commit(Object.assign({}, gradient, { angle: clamp(Math.round(Number(angle.value) || 0), 0, 360) }), angle));
+  angle.addEventListener("change", () => { delete angle.dataset.key; });
+  angleRow.appendChild(angle);
+  box.append(bar, angleRow);
+  stops.forEach((stop, index) => {
+    const row = element("div", "gradient-stop");
+    const swatch = element("input");
+    swatch.type = "color";
+    swatch.value = hex6(stop.color);
+    swatch.title = "Stop colour";
+    swatch.addEventListener("input", () => {
+      const next = stops.slice();
+      next[index] = Object.assign({}, stop, { color: withAlpha(swatch.value, alphaOf(stop.color)) });
+      commit(Object.assign({}, gradient, { stops: next }), swatch);
+    });
+    swatch.addEventListener("change", () => { delete swatch.dataset.key; });
+    const at = element("input");
+    at.type = "range";
+    at.min = "0";
+    at.max = "1";
+    at.step = "0.01";
+    at.value = String(stop.at);
+    at.title = "Stop position";
+    const label = element("span", "at", Math.round(stop.at * 100) + "%");
+    at.addEventListener("input", () => {
+      const value = Math.round(clampStopAt(stops, index, Number(at.value)) * 100) / 100;
+      label.textContent = Math.round(value * 100) + "%";
+      if (value === stop.at) return;
+      const next = stops.slice();
+      next[index] = Object.assign({}, stop, { at: value });
+      commit(Object.assign({}, gradient, { stops: next }), at);
+    });
+    at.addEventListener("change", () => { delete at.dataset.key; });
+    const remove = iconButton("btn icon", "close", "Remove this stop");
+    remove.disabled = stops.length <= 2 || index === 0 || index === stops.length - 1;
+    remove.addEventListener("click", () => commit(Object.assign({}, gradient, { stops: stops.filter((_, i) => i !== index) }), remove));
+    row.append(swatch, at, label, remove);
+    box.appendChild(row);
+  });
+  const add = button("btn mini", "Add stop", "Add a colour stop in the middle of the gradient");
+  add.disabled = stops.length >= 8;
+  add.addEventListener("click", () => {
+    let at = 0.5;
+    for (let attempt = 0; attempt < 10 && stops.some((stop) => Math.abs(stop.at - at) < 0.02); attempt++) at = Math.round((at + 0.07) * 100) / 100;
+    commit(Object.assign({}, gradient, { stops: stops.concat([{ at, color: sampleGradient(gradient, at) }]).sort((a, b) => a.at - b.at) }), add);
+  });
+  box.appendChild(add);
+}
+
+function renderKfTables(layer) {
+  const box = $("kf-tables");
+  const animated = ANIMATED_PROPS.filter((prop) => layer.keyframes && layer.keyframes[prop] && layer.keyframes[prop].length);
+  $("f-keyframes-section").hidden = !animated.length;
+  if (!animated.length) {
+    box.textContent = "";
+    box.dataset.key = "";
+    return;
+  }
+  const key = JSON.stringify(layer.keyframes) + "|" + layer.from + "|" + (activeDiamond ? activeDiamond.prop + ":" + activeDiamond.frame : "") + "|" + app.frame;
+  if (box.dataset.key === key) return;
+  box.dataset.key = key;
+  box.textContent = "";
+  const tools = element("div", "row");
+  const prev = button("btn mini", "‹ Previous keyframe", "Previous keyframe of this layer (Alt+Shift+Left)");
+  const next = button("btn mini", "Next keyframe ›", "Next keyframe of this layer (Alt+Shift+Right)");
+  prev.addEventListener("click", () => stepKeyframe(-1));
+  next.addEventListener("click", () => stepKeyframe(1));
+  tools.append(prev, next);
+  box.appendChild(tools);
+  animated.forEach((prop) => {
+    const kfs = layer.keyframes[prop];
+    const table = element("div", "kf-table");
+    const head = element("span", "kf-prop");
+    head.style.setProperty("--c", KEYFRAME_COLORS[prop]);
+    head.appendChild(element("i"));
+    head.appendChild(document.createTextNode(prop));
+    table.appendChild(head);
+    ["frame", "value", "easing", ""].forEach((label) => table.appendChild(element("span", "kf-head", label)));
+    kfs.forEach((kf, index) => {
+      const active = isActiveDiamond(layer.id, prop, index);
+      const frame = element("input");
+      frame.type = "number";
+      frame.min = "0";
+      frame.max = String(Math.max(0, duration() - 1));
+      frame.value = String(layer.from + kf.frame);
+      frame.title = "Frame (absolute)";
+      if (active) frame.classList.add("selected");
+      const activate = () => {
+        if (!isActiveDiamond(layer.id, prop, index)) setActiveDiamond({ id: layer.id, prop, frame: kf.frame });
+      };
+      frame.addEventListener("focus", activate);
+      frame.addEventListener("change", () => {
+        const rel = clamp(Math.round(Number(frame.value) || 0) - layer.from, kfs[index - 1] ? kfs[index - 1].frame + 1 : 0, kfs[index + 1] ? kfs[index + 1].frame - 1 : layer.duration - 1);
+        studio.mutate("Keyframe", (doc) => {
+          const target = doc.layers.find((item) => item.id === layer.id);
+          if (target) target.keyframes[prop][index].frame = rel;
+        }, studio.beginGesture("kf-frame"));
+        if (isActiveDiamond(layer.id, prop, index)) setActiveDiamond({ id: layer.id, prop, frame: rel });
+        pause();
+        seek(layer.from + rel);
+      });
+      const value = element("input");
+      value.type = "number";
+      value.step = "any";
+      value.value = String(Math.round(kf.value * 100) / 100);
+      if (active) value.classList.add("selected");
+      value.addEventListener("focus", activate);
+      value.addEventListener("change", () => {
+        const next = Number(value.value);
+        if (!Number.isFinite(next)) return;
+        studio.mutate("Keyframe", (doc) => {
+          const target = doc.layers.find((item) => item.id === layer.id);
+          if (target) target.keyframes[prop][index].value = next;
+        }, studio.beginGesture("kf-value"));
+      });
+      const easing = element("select");
+      EASINGS.forEach((name) => {
+        const option = element("option", "", name);
+        option.value = name;
+        easing.appendChild(option);
+      });
+      easing.value = kf.easing || "linear";
+      easing.title = "Easing into the next keyframe";
+      if (active) easing.classList.add("selected");
+      easing.addEventListener("focus", activate);
+      easing.addEventListener("change", () => {
+        studio.mutate("Keyframe", (doc) => {
+          const target = doc.layers.find((item) => item.id === layer.id);
+          if (target) target.keyframes[prop][index].easing = easing.value;
+        }, studio.beginGesture("kf-easing"));
+      });
+      const remove = iconButton("btn icon", "close", "Remove this keyframe");
+      remove.addEventListener("click", () => deleteKeyframe({ id: layer.id, prop, frame: kf.frame }));
+      table.append(frame, value, easing, remove);
+    });
+    const add = button("btn mini kf-add", "+ Keyframe at the playhead", "Add a " + prop + " keyframe at the playhead");
+    add.addEventListener("click", () => {
+      const rel = app.frame - layer.from;
+      if (kfs.some((kf) => kf.frame === rel)) {
+        setStatus("There is already a " + prop + " keyframe at the playhead", "");
+        return;
+      }
+      toggleKeyframe(layer.id, prop, false);
+    });
+    table.appendChild(add);
+    box.appendChild(table);
+  });
+}
+
+function setupLayerFields() {
+  $("f-src-search").addEventListener("input", () => renderAssetList());
+  $("f-src-refresh").addEventListener("click", () => {
+    app.assets = undefined;
+    app.assetsLoading = false;
+    renderAssetList();
+  });
+}
+
+function openMenu(anchor, items) {
+  const menu = $("menu");
+  menu.textContent = "";
+  items.forEach((item) => {
+    if (item.separator) {
+      menu.appendChild(element("hr"));
+      return;
+    }
+    if (item.title) {
+      menu.appendChild(element("div", "menu-title", item.title));
+      return;
+    }
+    const node = button("", item.label, item.title || "");
+    node.setAttribute("role", "menuitem");
+    if (item.checked !== undefined) {
+      const check = element("span", "check");
+      if (item.checked) check.appendChild(svgIcon("check", 12));
+      node.prepend(check);
+    }
+    if (item.hint) node.appendChild(element("span", "hint", item.hint));
+    if (item.danger) node.classList.add("danger");
+    node.disabled = !!item.disabled;
+    node.addEventListener("click", () => {
+      closeMenu();
+      if (item.action) item.action();
+    });
+    menu.appendChild(node);
+  });
+  menu.hidden = false;
+  const rect = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : anchor || { x: 8, y: 8 };
+  const x = rect.left !== undefined ? rect.left : rect.x;
+  const y = rect.top !== undefined ? rect.top : rect.y;
+  let left = clamp(x, 8, window.innerWidth - menu.offsetWidth - 8);
+  let top = rect.bottom !== undefined ? rect.bottom + 4 : y;
+  if (top + menu.offsetHeight > window.innerHeight - 8) top = Math.max(8, (rect.top !== undefined ? rect.top : y) - menu.offsetHeight - 4);
+  if (anchor && anchor.getBoundingClientRect && anchor.classList && anchor.classList.contains("caret")) left = clamp(rect.right - menu.offsetWidth, 8, window.innerWidth - menu.offsetWidth - 8);
+  menu.style.left = left + "px";
+  menu.style.top = top + "px";
+  const first = menu.querySelector("button:not(:disabled)");
+  if (first) first.focus();
+}
+
+function closeMenu() { $("menu").hidden = true; }
+
+let confirmResolve = null;
+
+function confirmDialog(title, message, okLabel) {
+  $("confirm-title").textContent = title;
+  $("confirm-message").textContent = message;
+  $("confirm-ok").textContent = okLabel || "OK";
+  $("confirm-dialog").hidden = false;
+  $("confirm-ok").focus();
+  return new Promise((resolve) => { confirmResolve = resolve; });
+}
+
+function settleConfirm(ok) {
+  const dialog = $("confirm-dialog");
+  if (dialog.hidden) return;
+  dialog.hidden = true;
+  const resolve = confirmResolve;
+  confirmResolve = null;
+  if (resolve) resolve(ok);
+}
+
+function setupMenus() {
+  document.addEventListener("pointerdown", (event) => {
+    if ($("menu").hidden) return;
+    if (event.target.closest("#menu")) return;
+    closeMenu();
+  });
+  document.addEventListener("keydown", (event) => {
+    if ($("menu").hidden) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const nodes = Array.from($("menu").querySelectorAll("button:not(:disabled)"));
+      const index = nodes.indexOf(document.activeElement);
+      nodes[clamp(index + (event.key === "ArrowDown" ? 1 : -1), 0, nodes.length - 1)].focus();
+    }
+  });
+  $("confirm-ok").addEventListener("click", () => settleConfirm(true));
+  $("confirm-cancel").addEventListener("click", () => settleConfirm(false));
+  $("confirm-dialog").addEventListener("click", (event) => {
+    if (event.target === $("confirm-dialog")) settleConfirm(false);
+  });
+}
