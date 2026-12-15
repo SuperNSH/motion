@@ -38,7 +38,6 @@ export type StudioStore = {
   gesture: () => boolean;
   sidecarPath: () => string | null;
   entryPath: () => string | null;
-  binaryPath: () => string | null;
   loadStatus: () => LoadStatus;
   loadError: () => string | null;
   saveStatus: () => SaveStatus;
@@ -53,7 +52,7 @@ export type StudioStoreOptions = {
   write?: (path: string, text: string) => Promise<void>;
 };
 
-type StudioPaths = { entry: string | null; sidecar: string | null; binary: string | null };
+type StudioPaths = { entry: string | null; sidecar: string | null };
 type Internals = {
   read: (path: string) => Promise<string>;
   write: (path: string, text: string) => Promise<void>;
@@ -71,7 +70,7 @@ function studioPaths(): StudioPaths {
   const raw = (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio;
   const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
   const text = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null);
-  return { entry: text(record.entry), sidecar: text(record.sidecar), binary: text(record.binary) };
+  return { entry: text(record.entry), sidecar: text(record.sidecar) };
 }
 
 function messageOf(error: unknown): string {
@@ -86,6 +85,11 @@ async function readFile(path: string): Promise<string> {
 async function writeFile(path: string, text: string): Promise<void> {
   const fs = await import("fs/promises");
   await fs.writeFile(path, text);
+}
+
+async function makeDirectory(path: string): Promise<void> {
+  const fs = await import("fs/promises");
+  await fs.mkdir(path, { recursive: true });
 }
 
 function project(player: PlayerState, state: StudioState): void {
@@ -106,7 +110,6 @@ function project(player: PlayerState, state: StudioState): void {
 }
 
 export function createStudioStore(player: PlayerState, options: StudioStoreOptions = {}): StudioStore {
-  const paths = studioPaths();
   const state = signal<StudioState>(initialStudioState());
   const loadStatus = signal<LoadStatus>("idle");
   const loadError = signal<string | null>(null);
@@ -201,9 +204,8 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
     pan: () => state().pan,
     activeTab: () => state().activeTab,
     gesture: () => state().gesture !== null,
-    sidecarPath: () => paths.sidecar,
-    entryPath: () => paths.entry,
-    binaryPath: () => paths.binary,
+    sidecarPath: () => studioPaths().sidecar,
+    entryPath: () => studioPaths().entry,
     loadStatus,
     loadError,
     saveStatus,
@@ -221,7 +223,13 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
     mp4Status,
     mp4Message,
   });
-  if (options.load !== false && paths.sidecar !== null) void loadFrom(store, paths.sidecar);
+  if (options.load !== false) {
+    // why: the dev host renders the window before the entry module's body runs, so the wrapper's paths are read in a later microtask.
+    queueMicrotask(() => {
+      const path = untracked(store.sidecarPath);
+      if (path !== null) void loadFrom(store, path);
+    });
+  }
   return store;
 }
 
@@ -294,8 +302,10 @@ export function exportStudioMp4(store: StudioStore, outputPath: string): Promise
   return new Promise((resolve, reject) => {
     void (async () => {
       try {
+        const slash = outputPath.lastIndexOf("/");
+        if (slash > 0) await makeDirectory(outputPath.slice(0, slash));
         const process = await import("process");
-        const child = process.spawn(store.binaryPath() ?? "nsh-motion", ["render", entry, "--composition", compId, "--studio", sidecar, "--renderer", "gpu", "-o", outputPath], {
+        const child = process.spawn("nsh-motion", ["render", entry, "--composition", compId, "--studio", sidecar, "--renderer", "gpu", "-o", outputPath], {
           cwd: entryDirectory(entry),
           lines: true,
         });

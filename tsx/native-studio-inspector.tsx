@@ -535,6 +535,7 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
   };
   const saveError = () => (store.saveStatus() === "error" ? (store.saveError() ?? "") : "");
   const status = () => {
+    if (store.loadStatus() === "error") return { text: "Not loaded", color: INK.rose };
     if (store.dirty()) return { text: "Unsaved changes", color: INK.amber };
     if (store.saveStatus() === "saved" || store.loadStatus() === "loaded") return { text: "Saved", color: INK.emerald };
     return { text: "No sidecar yet", color: INK.faint };
@@ -572,17 +573,20 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
       <Section title="Sidecar">
         <Text style={{ color: INK.muted, fontSize: 11, numberOfLines: 2 }}>{store.sidecarPath() ?? "No entry: this window was not opened by nsh-motion preview"}</Text>
         <Text style={{ color: status().color, fontSize: 11 }}>{status().text}</Text>
+        <If when={store.loadStatus() === "error"}>
+          {() => <Text style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>{`Not loaded: ${store.loadError() ?? "unknown error"}`}</Text>}
+        </If>
         <If when={saveError() !== ""}>
           {() => <Text style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>{saveError()}</Text>}
         </If>
         <ChipRow>
-          <StudioButton label="Save the sidecar" onPress={() => void saveStudioSidecar(store)}>
+          <StudioButton testID="project-save" label="Save the sidecar" onPress={() => void saveStudioSidecar(store)}>
             Save
           </StudioButton>
-          <StudioButton label="Copy the overlay as TSX" onPress={copy}>
+          <StudioButton testID="project-copy" label="Copy the overlay as TSX" onPress={copy}>
             Copy TSX
           </StudioButton>
-          <StudioButton label="Export an MP4 with the overlay" disabled={() => outputSuggestions(store).length === 0} onPress={exportMp4}>
+          <StudioButton testID="project-export" label="Export an MP4 with the overlay" disabled={() => outputSuggestions(store).length === 0} onPress={exportMp4}>
             Export MP4
           </StudioButton>
         </ChipRow>

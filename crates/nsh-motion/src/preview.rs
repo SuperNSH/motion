@@ -134,9 +134,6 @@ fn studio_paths_line(entry: &Path) -> Result<String, Error> {
     let mut paths = Map::new();
     paths.insert("entry".to_owned(), json!(entry.to_string_lossy()));
     paths.insert("sidecar".to_owned(), json!(sidecar.to_string_lossy()));
-    if let Ok(binary) = std::env::current_exe() {
-        paths.insert("binary".to_owned(), json!(binary.to_string_lossy()));
-    }
     Ok(format!("(globalThis as {{ __nshMotionStudio?: unknown }}).__nshMotionStudio = {};\n", Value::Object(paths)))
 }
 
@@ -1807,7 +1804,6 @@ mod tests {
         assert_eq!(paths["entry"], json!(entry.to_string_lossy()));
         let sidecar = entry.with_file_name("video.studio.json");
         assert_eq!(paths["sidecar"], json!(sidecar.to_string_lossy()));
-        assert!(Path::new(paths["binary"].as_str().expect("the nsh-motion binary")).is_file());
         assert_eq!(lines.next(), Some("import \"./nsh-motion/preview\";"), "{wrapper}");
     }
 

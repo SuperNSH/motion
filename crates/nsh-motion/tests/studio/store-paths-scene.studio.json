@@ -1,0 +1,10 @@
+{
+  "format": 1,
+  "compositions": {
+    "main": {
+      "layers": [
+        { "id": "from-sidecar", "kind": "text", "name": "From sidecar", "text": "Loaded", "x": 40, "y": 60, "fontSize": 24 }
+      ]
+    }
+  }
+}

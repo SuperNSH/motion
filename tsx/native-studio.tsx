@@ -135,6 +135,7 @@ function toolRow(store: StudioStore): JSX.Element {
 function saveStatusText(store: StudioStore): { text: string; color: string } {
   if (store.saveStatus() === "saving") return { text: "Saving…", color: INK.muted };
   if (store.saveStatus() === "error") return { text: `Not saved: ${store.saveError() ?? "unknown error"}`, color: INK.rose };
+  if (store.loadStatus() === "error") return { text: `Not loaded: ${store.loadError() ?? "unknown error"}`, color: INK.rose };
   if (store.saveStatus() === "saved") return { text: `Saved ${fileName(store.sidecarPath() ?? "")}`, color: INK.emerald };
   if (store.dirty()) return { text: "Unsaved changes", color: INK.amber };
   if (store.loadStatus() === "loaded") return { text: `Loaded ${fileName(store.sidecarPath() ?? "")}`, color: INK.muted };

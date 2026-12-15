@@ -1630,7 +1630,7 @@ function runnerPlayer(): PlayerState {
 counted("the store projects the state onto the player and mirrors the player back", async () => {
   const player = runnerPlayer();
   const store = createStudioStore(player, { load: false });
-  check([store.comp()?.id, store.sidecarPath(), store.entryPath(), store.binaryPath()]).toEqual(["reel", null, null, null]);
+  check([store.comp()?.id, store.sidecarPath(), store.entryPath()]).toEqual(["reel", null, null]);
   check(store.state().comps).toEqual([REEL, STILL]);
   store.dispatch({ type: "SEEK", frame: 30 });
   check([store.state().frame, player.frame()]).toEqual([30, 30]);
@@ -1691,14 +1691,14 @@ counted("the store projects the state onto the player and mirrors the player bac
 });
 
 counted("the store loads the sidecar, saves it and reports every status", async () => {
-  (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json", binary: "/bin/false" };
+  (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
   let written = "";
   const writes: string[] = [];
   const player = runnerPlayer();
   const loaded = createStudioStore(player, { read: async () => FIXTURE, write: async (_path, text) => { written = text; } });
   await new Promise((resolve) => setTimeout(resolve, 20));
   check([loaded.loadStatus(), loaded.loadError(), loaded.layers().length, loaded.selection()]).toEqual(["loaded", null, 6, []]);
-  check([loaded.sidecarPath(), loaded.entryPath(), loaded.binaryPath()]).toEqual(["/tmp/project/video.studio.json", "/tmp/project/video.tsx", "/bin/false"]);
+  check([loaded.sidecarPath(), loaded.entryPath()]).toEqual(["/tmp/project/video.studio.json", "/tmp/project/video.tsx"]);
   check(outputSuggestions(loaded)).toEqual(["out/reel.mp4"]);
   check(loaded.dirty()).toBe(false);
   loaded.dispatch({ type: "ADD_LAYER", kind: "text" });
