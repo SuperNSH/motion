@@ -158,6 +158,7 @@ impl Align {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Easing {
     Linear,
+    EaseIn,
     EaseOut,
     EaseInOut,
     Spring,
@@ -167,6 +168,7 @@ impl Easing {
     fn name(self) -> &'static str {
         match self {
             Self::Linear => "linear",
+            Self::EaseIn => "easeIn",
             Self::EaseOut => "easeOut",
             Self::EaseInOut => "easeInOut",
             Self::Spring => "spring",
@@ -176,6 +178,7 @@ impl Easing {
     fn parse(text: &str) -> Option<Self> {
         match text {
             "linear" => Some(Self::Linear),
+            "easeIn" => Some(Self::EaseIn),
             "easeOut" => Some(Self::EaseOut),
             "easeInOut" => Some(Self::EaseInOut),
             "spring" => Some(Self::Spring),
@@ -189,6 +192,8 @@ pub enum TransitionKind {
     Fade,
     SlideUp,
     SlideLeft,
+    SlideDown,
+    SlideRight,
     ScalePop,
     Blur,
     Wipe,
@@ -201,6 +206,8 @@ impl TransitionKind {
             Self::Fade => "fade",
             Self::SlideUp => "slideUp",
             Self::SlideLeft => "slideLeft",
+            Self::SlideDown => "slideDown",
+            Self::SlideRight => "slideRight",
             Self::ScalePop => "scalePop",
             Self::Blur => "blur",
             Self::Wipe => "wipe",
@@ -213,6 +220,8 @@ impl TransitionKind {
             "fade" => Some(Self::Fade),
             "slideUp" => Some(Self::SlideUp),
             "slideLeft" => Some(Self::SlideLeft),
+            "slideDown" => Some(Self::SlideDown),
+            "slideRight" => Some(Self::SlideRight),
             "scalePop" => Some(Self::ScalePop),
             "blur" => Some(Self::Blur),
             "wipe" => Some(Self::Wipe),
@@ -431,6 +440,7 @@ fn f32_value(number: f32) -> Value {
 pub fn ease(easing: Easing, p: f32) -> f32 {
     match easing {
         Easing::Linear => p,
+        Easing::EaseIn => p.powi(3),
         Easing::EaseOut => 1.0 - (1.0 - p).powi(3),
         Easing::EaseInOut => {
             if p < 0.5 {
@@ -793,9 +803,12 @@ fn parse_keyframes(value: &Value, at: &str) -> Result<Keyframes, String> {
                 number(fields.get("value").ok_or_else(|| format!("{at}.value is required"))?, &format!("{at}.value"))?;
             let easing = match fields.get("easing") {
                 None | Some(Value::Null) => Easing::Linear,
-                Some(value) => {
-                    enum_value(value, &format!("{at}.easing"), Easing::parse, "linear, easeOut, easeInOut or spring")?
-                }
+                Some(value) => enum_value(
+                    value,
+                    &format!("{at}.easing"),
+                    Easing::parse,
+                    "linear, easeIn, easeOut, easeInOut or spring",
+                )?,
             };
             keyframes.push(Keyframe { frame, value, easing });
         }
@@ -830,7 +843,7 @@ fn parse_transition(value: &Value, at: &str) -> Result<Option<Transition>, Strin
         fields.get("kind").ok_or_else(|| format!("{at}.kind is required"))?,
         &format!("{at}.kind"),
         TransitionKind::parse,
-        "fade, slideUp, slideLeft, scalePop, blur, wipe or circleIris",
+        "fade, slideUp, slideDown, slideLeft, slideRight, scalePop, blur, wipe or circleIris",
     )?;
     let duration = match fields.get("duration") {
         None | Some(Value::Null) => DEFAULT_TRANSITION,
@@ -845,7 +858,7 @@ fn parse_transition(value: &Value, at: &str) -> Result<Option<Transition>, Strin
     let easing = match fields.get("easing") {
         None | Some(Value::Null) => Easing::EaseOut,
         Some(value) => {
-            enum_value(value, &format!("{at}.easing"), Easing::parse, "linear, easeOut, easeInOut or spring")?
+            enum_value(value, &format!("{at}.easing"), Easing::parse, "linear, easeIn, easeOut, easeInOut or spring")?
         }
     };
     Ok(Some(Transition { kind, duration, easing }))
@@ -996,6 +1009,14 @@ pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTe
             }
             TransitionKind::SlideLeft => {
                 dx += (1.0 - p) * (width - x);
+                opacity *= (2.0 * p).min(1.0);
+            }
+            TransitionKind::SlideDown => {
+                dy -= (1.0 - p) * (y + layer.height);
+                opacity *= (2.0 * p).min(1.0);
+            }
+            TransitionKind::SlideRight => {
+                dx -= (1.0 - p) * (x + layer.width);
                 opacity *= (2.0 * p).min(1.0);
             }
             TransitionKind::ScalePop => {
@@ -1363,7 +1384,7 @@ pub fn to_tsx(document: &EditDocument, width: u32, height: u32, engine: &SkiaTex
     motion.extend(imports.iter().copied());
     out.push_str(&format!("import {{ {} }} from \"nsh-motion\";\n", motion.join(", ")));
     if imports.contains(&"Easing") {
-        out.push_str("\nconst EASE = {\n  linear: Easing.linear,\n  easeOut: Easing.out(Easing.cubic),\n  easeInOut: Easing.inOut(Easing.cubic),\n  spring: (t: number) => 1 - Math.exp(-6 * t) * Math.cos(2.5 * Math.PI * t),\n};\n");
+        out.push_str("\nconst EASE = {\n  linear: Easing.linear,\n  easeIn: Easing.in(Easing.cubic),\n  easeOut: Easing.out(Easing.cubic),\n  easeInOut: Easing.inOut(Easing.cubic),\n  spring: (t: number) => 1 - Math.exp(-6 * t) * Math.cos(2.5 * Math.PI * t),\n};\n");
     }
     out.push('\n');
     out.push_str(&body);
@@ -1427,11 +1448,19 @@ impl Component<'_> {
     }
 }
 
-fn slide(offset: &str, extent: f32, progress: &str) -> String {
+fn slide(offset: &str, edge: f32, progress: &str) -> String {
     if offset == "0" {
-        format!("(1 - {progress}) * {}", num(extent))
+        format!("(1 - {progress}) * {}", num(edge))
     } else {
-        format!("{offset} + (1 - {progress}) * ({} - {offset})", num(extent))
+        format!("{offset} + (1 - {progress}) * ({} - {offset})", num(edge))
+    }
+}
+
+fn slide_from_before(offset: &str, extent: f32, progress: &str) -> String {
+    if offset == "0" {
+        format!("-(1 - {progress}) * {}", num(extent))
+    } else {
+        format!("{offset} - (1 - {progress}) * ({offset} + {})", num(extent))
     }
 }
 
@@ -1470,6 +1499,14 @@ fn layer_component(
             }
             TransitionKind::SlideLeft => {
                 left = slide(&left, width as f32, &p);
+                factors.push(format!("Math.min(1, 2 * {p})"));
+            }
+            TransitionKind::SlideDown => {
+                top = slide_from_before(&top, layer.height, &p);
+                factors.push(format!("Math.min(1, 2 * {p})"));
+            }
+            TransitionKind::SlideRight => {
+                left = slide_from_before(&left, layer.width, &p);
                 factors.push(format!("Math.min(1, 2 * {p})"));
             }
             TransitionKind::ScalePop => {
@@ -1900,6 +1937,9 @@ mod tests {
     #[test]
     fn easing_matches_the_contract_formulas() {
         assert_eq!(ease(Easing::Linear, 0.5), 0.5);
+        assert_eq!(ease(Easing::EaseIn, 0.0), 0.0);
+        assert_eq!(ease(Easing::EaseIn, 0.5), 0.125);
+        assert_eq!(ease(Easing::EaseIn, 1.0), 1.0);
         assert_eq!(ease(Easing::EaseOut, 0.0), 0.0);
         assert_eq!(ease(Easing::EaseOut, 0.5), 0.875);
         assert_eq!(ease(Easing::EaseOut, 1.0), 1.0);
@@ -2059,6 +2099,85 @@ mod tests {
                 .unwrap()
                 .len(),
             0
+        );
+    }
+
+    const SIDECAR: &str = include_str!("../tests/fixtures/studio/studio-sidecar.json");
+
+    #[test]
+    fn the_new_easings_and_slides_parse_place_and_export() {
+        let (_, engine) = engine();
+        let compositions = EditDocument::read_sidecar(SIDECAR, |_| 30.0).expect("the shared fixture parses");
+        assert_eq!(compositions.len(), 2);
+        let reel = &compositions["reel"];
+        assert_eq!((reel.layers.len(), compositions["still"].layers.len()), (6, 1));
+        assert_eq!(
+            reel.layers[0]
+                .keyframes
+                .x
+                .iter()
+                .map(|keyframe| (keyframe.frame, keyframe.value, keyframe.easing))
+                .collect::<Vec<_>>(),
+            vec![(0, 40.0, Easing::EaseOut), (20, 120.0, Easing::EaseIn), (40, 200.0, Easing::Linear)]
+        );
+        let bar = reel.layers.iter().find(|layer| layer.id == "shape-1").expect("the bar");
+        assert_eq!(
+            bar.transition_in,
+            Some(Transition { kind: TransitionKind::SlideDown, duration: 10, easing: Easing::EaseOut })
+        );
+        assert_eq!(
+            bar.transition_out,
+            Some(Transition { kind: TransitionKind::SlideRight, duration: 10, easing: Easing::EaseOut }),
+            "a transition without an easing enters with easeOut"
+        );
+        assert_eq!(place(bar, 0, 1920.0, 1080.0, &engine), None, "a slide at p = 0 is fully transparent");
+        let five = place(bar, 5, 1920.0, 1080.0, &engine).expect("placed");
+        assert!((five.top - (500.0 - 0.125 * 524.0)).abs() < 1e-3, "{five:?}");
+        assert!((five.opacity - 0.9).abs() < 1e-6, "the slide's factor is 1 at p = 0.875: {five:?}");
+        let leaving = place(bar, 25, 1920.0, 1080.0, &engine).expect("placed");
+        assert!((leaving.left - (20.0 - 0.875 * 320.0)).abs() < 1e-3, "p is 0.125 halfway out: {leaving:?}");
+        assert!((leaving.opacity - 0.225).abs() < 1e-6, "{leaving:?}");
+        let tsx = to_tsx(reel, 1920, 1080, &engine);
+        for needle in [
+            "  easeIn: Easing.in(Easing.cubic),\n",
+            "top: 500 - (1 - enter()) * (500 + 24),",
+            "left: 20 - (1 - leave()) * (20 + 300),",
+            "opacity: 0.9 * Math.min(1, 2 * enter()) * Math.min(1, 2 * leave()),",
+        ] {
+            assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
+        }
+    }
+
+    fn keeps(stored: &Value, stated: &Value) -> bool {
+        match (stored, stated) {
+            (Value::Object(stored), Value::Object(stated)) => {
+                stated.iter().all(|(key, value)| stored.get(key).is_some_and(|stored| keeps(stored, value)))
+            }
+            (Value::Array(stored), Value::Array(stated)) => {
+                stored.len() == stated.len() && stored.iter().zip(stated).all(|(stored, stated)| keeps(stored, stated))
+            }
+            (Value::Number(stored), Value::Number(stated)) => stored.as_f64() == stated.as_f64(),
+            _ => stored == stated,
+        }
+    }
+
+    #[test]
+    fn the_shared_fixture_round_trips_through_the_sidecar() {
+        let first = EditDocument::read_sidecar(SIDECAR, |_| 30.0).expect("the shared fixture parses");
+        let again =
+            EditDocument::read_sidecar(&EditDocument::sidecar_value(&first).to_string(), |_| 30.0).expect("reads back");
+        assert_eq!(first, again);
+        let fixture: Value = serde_json::from_str(SIDECAR).expect("JSON");
+        for (id, document) in &first {
+            let stored = document.to_value()["layers"].clone();
+            let stated = &fixture["compositions"][id]["layers"];
+            assert!(keeps(&stored, stated), "{id}: what the fixture states is not all kept in {stored}");
+        }
+        let direct = EditDocument::from_value(&fixture["compositions"]["reel"], 30.0).expect("the reel document");
+        assert_eq!(
+            direct.to_value(),
+            first["reel"].to_value(),
+            "the sidecar read parses the reel as the document itself"
         );
     }
 
