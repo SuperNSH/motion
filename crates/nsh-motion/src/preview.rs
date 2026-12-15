@@ -42,7 +42,10 @@ const MIN_SEEK_SLICE_S: f64 = 0.005;
 const WAV_HEADER_LEN: usize = 44;
 
 /// The window's module, which only the preview entry imports.
-const PREVIEW_FILES: &[(&str, &str)] = &[("preview.ts", include_str!("../../../tsx/preview.ts"))];
+const PREVIEW_FILES: &[(&str, &str)] = &[
+    ("preview.ts", include_str!("../../../tsx/preview.ts")),
+    ("native-studio.tsx", include_str!("../../../tsx/native-studio.tsx")),
+];
 
 /// The aliases the user's `nsh.json` needs for the preview modules: the name and the file, from the app directory.
 const ALIASES: &[(&str, &str)] = &[
@@ -53,10 +56,14 @@ const ALIASES: &[(&str, &str)] = &[
 /// The `nsh.json` `nsh init` writes, and the one a preview creates in an app that has none.
 const TEMPLATE_CONFIG: &str = include_str!("../templates/nsh.json");
 
-/// The window's stage is at most 960x540 points, which keeps the window within 1200x800 with its controls.
-const MAX_STAGE: (f64, f64) = (960.0, 540.0);
-const CHROME_HEIGHT: u32 = 260;
-const MIN_WIDTH: u32 = 640;
+const MAX_WINDOW: (f64, f64) = (1280.0, 800.0);
+const STAGE_MARGIN: u32 = 12;
+const SIDEBAR_WIDTH: u32 = 300;
+const TOP_BAR_HEIGHT: u32 = 44;
+const DOCK_HEIGHT: u32 = 236;
+const MIN_WIDTH: u32 = 960;
+const STUDIO_WIDTH_CHROME: u32 = STAGE_MARGIN * 3 + SIDEBAR_WIDTH;
+const STUDIO_HEIGHT_CHROME: u32 = STAGE_MARGIN * 4 + TOP_BAR_HEIGHT + DOCK_HEIGHT;
 
 /// The nsh install instructions, named when `nsh` is missing.
 const INSTALL: &str = "curl -fsSL https://nsh.dev/install.sh | sh";
@@ -522,16 +529,15 @@ pub fn launch(
     Ok(Launch { program: nsh.to_path_buf(), args })
 }
 
-/// The window for a `width` x `height` composition: its frame fits `MAX_STAGE` at its aspect ratio, with the
-/// controls below it.
 pub fn window_size(width: u32, height: u32) -> (u32, u32) {
     if width == 0 || height == 0 {
         return window_size(16, 9);
     }
-    let scale = (MAX_STAGE.0 / f64::from(width)).min(MAX_STAGE.1 / f64::from(height));
-    let stage_width = (f64::from(width) * scale).round() as u32;
-    let stage_height = (f64::from(height) * scale).round() as u32;
-    (stage_width.max(MIN_WIDTH) + 32, stage_height + CHROME_HEIGHT)
+    let room = (MAX_WINDOW.0 - f64::from(STUDIO_WIDTH_CHROME), MAX_WINDOW.1 - f64::from(STUDIO_HEIGHT_CHROME));
+    let scale = (room.0 / f64::from(width)).min(room.1 / f64::from(height));
+    let frame_width = (f64::from(width) * scale).round() as u32;
+    let frame_height = (f64::from(height) * scale).round() as u32;
+    ((frame_width + STUDIO_WIDTH_CHROME).max(MIN_WIDTH), frame_height + STUDIO_HEIGHT_CHROME)
 }
 
 /// The `nsh` to run: the path in the `NSH` variable, else `nsh` (or `nsh.exe`) on the search path.
@@ -1554,18 +1560,51 @@ mod tests {
     }
 
     #[test]
-    fn the_window_keeps_the_composition_aspect_ratio_within_1200_by_800() {
-        // 1920x1080 scales to 960x540; the window adds 32 points of padding and the controls.
-        assert_eq!(window_size(1920, 1080), (992, 540 + CHROME_HEIGHT));
-        // A tall frame is limited by the height and widened to the minimum window width.
-        assert_eq!(window_size(1080, 1920), (MIN_WIDTH + 32, 540 + CHROME_HEIGHT));
-        // A small frame is scaled up to the stage limit.
-        assert_eq!(window_size(320, 180), (960 + 32, 540 + CHROME_HEIGHT));
+    fn the_window_keeps_the_composition_aspect_ratio_within_1280_by_800() {
+        assert_eq!(window_size(1920, 1080), (839 + STUDIO_WIDTH_CHROME, 800));
         assert_eq!(window_size(0, 0), window_size(16, 9));
         for (width, height) in [(1920, 1080), (1080, 1920), (3840, 2160), (100, 4000)] {
             let (w, h) = window_size(width, height);
-            assert!(w <= 1200 && h <= 800, "{width}x{height} gives {w}x{h}");
+            assert!(w <= 1280 && h <= 800, "{width}x{height} gives {w}x{h}");
+            assert!(w >= MIN_WIDTH, "{width}x{height} gives {w}x{h}");
         }
+    }
+
+    #[test]
+    fn the_window_reserves_the_studio_chrome_around_the_stage() {
+        let room = (1280 - STUDIO_WIDTH_CHROME, 800 - STUDIO_HEIGHT_CHROME);
+        let (_, wide_h) = window_size(2560, 1080);
+        assert_eq!(
+            wide_h - STUDIO_HEIGHT_CHROME,
+            (f64::from(room.0) * 1080.0 / 2560.0).round() as u32,
+            "an ultrawide frame fills the stage's width"
+        );
+        let (tall_w, tall_h) = window_size(1080, 1920);
+        assert_eq!(tall_h, 800, "a tall frame is limited by the stage's height");
+        assert_eq!(tall_w, MIN_WIDTH, "a tall frame gets the minimum window width");
+        assert_eq!(window_size(320, 180), window_size(1920, 1080), "a small frame is scaled up to the room");
+    }
+
+    #[test]
+    fn prepare_writes_the_studio_module_next_to_the_preview_module() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = bundle::canonical(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
+        let entry = root.join("video.tsx");
+        std::fs::write(
+            &entry,
+            "import { mount } from \"nsh\";\n\
+             import { AbsoluteFill, Composition, Text } from \"nsh-motion\";\n\
+             function Scene() { return <AbsoluteFill><Text>hi</Text></AbsoluteFill>; }\n\
+             mount(() => <Composition id=\"main\" width={320} height={180} fps={30} durationInFrames={15} component={Scene} />);\n",
+        )
+        .unwrap();
+        let prepared = prepare(&entry).expect("prepares");
+        let modules = root.join(STATE_DIR).join(MODULE_DIR);
+        let studio = std::fs::read_to_string(modules.join("native-studio.tsx")).expect("the studio module is written");
+        assert!(studio.contains("export function NativeStudio"), "{studio}");
+        let preview = std::fs::read_to_string(modules.join("preview.ts")).expect("the preview module is written");
+        assert!(preview.contains("\"./native-studio\""), "the window shows the studio: {preview}");
+        assert!(prepared.entry.is_file());
     }
 
     #[test]
