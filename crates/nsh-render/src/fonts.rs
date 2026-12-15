@@ -29,6 +29,25 @@ const BUNDLED: [(&str, &[u8]); 11] = [
     ("Space Grotesk", include_bytes!("../fonts/SpaceGrotesk-700.ttf")),
 ];
 
+const BUNDLED_FILES: [&str; 11] = [
+    "Inter-Regular.ttf",
+    "Inter-SemiBold.ttf",
+    "Inter-Bold.ttf",
+    "JetBrainsMono-400.ttf",
+    "JetBrainsMono-700.ttf",
+    "Newsreader-400.ttf",
+    "Newsreader-400-Italic.ttf",
+    "Newsreader-600.ttf",
+    "Oswald-700.ttf",
+    "SpaceGrotesk-500.ttf",
+    "SpaceGrotesk-700.ttf",
+];
+
+/// The bundled font files as `(file name, bytes)`, for a preview that registers them with its host.
+pub fn bundled_font_files() -> impl Iterator<Item = (&'static str, &'static [u8])> {
+    BUNDLED_FILES.iter().zip(BUNDLED.iter()).map(|(name, (_, bytes))| (*name, *bytes))
+}
+
 #[derive(Clone)]
 pub(crate) struct RegisteredFont {
     pub(crate) family: Arc<str>,

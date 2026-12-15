@@ -2577,8 +2577,11 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     }
     let window = crate::preview::window_size(width, height);
     let launch = crate::preview::launch(&nsh, &prepared.entry, target, window, args.port)?;
+    let binary_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let child_path = crate::preview::child_path(std::env::var_os("PATH").as_deref(), binary_dir.as_deref());
     let mut child = Process::new(&launch.program)
         .args(&launch.args)
+        .env("PATH", child_path)
         .env_remove(crate::runner::RUNNER_ENV)
         .spawn()
         .map_err(|error| Error::io(format!("starting {}", nsh.display()), error))?;

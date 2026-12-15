@@ -1666,7 +1666,8 @@ fn text_jsx(layer: &Layer) -> Vec<String> {
     if text.letter_spacing != 0.0 {
         props.push(format!("letterSpacing: {}", num(text.letter_spacing)));
     }
-    props.push(format!("lineHeight: \"{}\"", num(text.line_height)));
+    let line_height = (text.font_size * text.line_height * 100.0).round() / 100.0;
+    props.push(format!("lineHeight: {}", num(line_height)));
     props.push(format!("textAlign: \"{}\"", text.align.name()));
     props.push(format!("color: \"{}\"", text.color.hex()));
     if let Some(shadow) = layer.shadow.filter(|_| layer.kind == Kind::Text) {
@@ -2214,7 +2215,7 @@ mod tests {
             "borderWidth: 2,",
             "borderColor: \"#ff8800\",",
             "boxShadow: \"0px 4px 8px #00000040\"",
-            "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
+            "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
             "export function StudioOverlay()",
         ] {
             assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");

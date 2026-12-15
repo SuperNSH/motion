@@ -276,8 +276,11 @@ the install line.
   its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
   time (or is created) plus the capabilities the studio and the preview run under: `fs` read and write `.` in the
   app, `process.execute` `nsh-motion`, and `clipboard` and `audio` (declaring any capability drops the rest). An existing `capabilities` keeps its entries and layout and gains only the
-  missing ones. The `preview-<hash>.tsx` entry opens with `globalThis.__nshMotionStudio = { entry, sidecar }`, the
-  paths of the entry and of its `<entry>.studio.json`. The preview writes a `.gitignore` into
+  missing ones. The `preview-<hash>.tsx` entry opens with `globalThis.__nshMotionStudioPaths = { entry, sidecar, fontsDir }`,
+  the paths of the entry, of its `<entry>.studio.json` and of `.nsh-motion/fonts/`, where the preview writes the renderer's
+  bundled fonts (Inter, JetBrains Mono, Newsreader, Oswald, Space Grotesk) for the studio to register, so the stage sets text in
+  the fonts the render uses. The `nsh run` child gets the directory of the running `nsh-motion` first in `PATH`, so Export MP4
+  finds `nsh-motion` by name however the preview was launched. The preview writes a `.gitignore` into
   `.nsh-motion/`, so git ignores that directory; `init` also lists it in the project's `.gitignore`.
 - Audible composition tracks are pre-mixed into `.nsh-motion/audio/preview-<hash>-<idx>.wav` (via ffmpeg when installed, or the built-in 48 kHz WAV mixer) and played in sync through NSH's `AudioPlayer`, with a Sound/Muted button and volume slider in the transport (0.5x–2x playback rates; outside that range audio pauses). Host-side `PreviewAudioPlayer` also supports `afplay` and `ffplay`.
 - The window is the native studio. A two-row top bar holds the composition picker, Undo and Redo, Fit / 50% / 100%

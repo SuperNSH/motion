@@ -34,6 +34,7 @@ const STATE_DIR: &str = ".nsh-motion";
 /// The directory of the modules inside `STATE_DIR`, which the aliases name.
 const MODULE_DIR: &str = "nsh-motion";
 const AUDIO_DIR: &str = "audio";
+const FONTS_DIR: &str = "fonts";
 const PREVIEW_AUDIO_PREFIX: &str = "preview-audio-";
 const AUDIO_POST_MARKER: &str = "\"nsh-motion:audio\"";
 const MIX_RATE: u32 = 48_000;
@@ -106,9 +107,13 @@ pub fn prepare(entry: &Path) -> Result<Prepared, Error> {
     write_files(&modules, bundle::TSX_FILES)?;
     write_files(&modules, bundle::PLAYER_FILES)?;
     write_files(&modules, PREVIEW_FILES)?;
+    let fonts = state.join(FONTS_DIR);
+    for (name, bytes) in nsh_render::bundled_font_files() {
+        write_bytes(&fonts.join(name), bytes)?;
+    }
     let stem = entry_stem(&app, &entry);
     let audio_module = prepare_entry_audio(&state, &entry, &stem)?;
-    let header = studio_paths_line(&entry)?;
+    let header = studio_paths_line(&entry, &fonts)?;
     let wrapper = match &audio_module {
         Some(module) => format!(
             "{header}import \"./{MODULE_DIR}/preview\";\nimport \"./{module}\";\nimport {};\n",
@@ -129,12 +134,16 @@ fn entry_stem(app: &Path, entry: &Path) -> String {
     digest[..8].to_owned()
 }
 
-fn studio_paths_line(entry: &Path) -> Result<String, Error> {
+fn studio_paths_line(entry: &Path, fonts_dir: &Path) -> Result<String, Error> {
     let sidecar = studio_edits::sidecar_path(entry)?;
     let mut paths = Map::new();
     paths.insert("entry".to_owned(), json!(entry.to_string_lossy()));
     paths.insert("sidecar".to_owned(), json!(sidecar.to_string_lossy()));
-    Ok(format!("(globalThis as {{ __nshMotionStudio?: unknown }}).__nshMotionStudio = {};\n", Value::Object(paths)))
+    paths.insert("fontsDir".to_owned(), json!(fonts_dir.to_string_lossy()));
+    Ok(format!(
+        "(globalThis as {{ __nshMotionStudioPaths?: unknown }}).__nshMotionStudioPaths = {};\n",
+        Value::Object(paths)
+    ))
 }
 
 /// Adds what the preview and the studio need to the app's `nsh.json`, creating the file from the template when there is
@@ -737,6 +746,26 @@ fn version_in(text: &str) -> Option<(u64, u64, u64)> {
         let mut at = start;
         Some((dotted(&mut at)?, dotted(&mut at)?, number(&mut at)?))
     })
+}
+
+/// The `PATH` the preview's `nsh run` child gets: the directory of the `nsh-motion` running the preview goes first, unless
+/// the search path already has it, so the studio's Export MP4 (`nsh-motion` by name, the form `nsh.json` grants) finds it
+/// however the preview was launched.
+pub fn child_path(search_path: Option<&std::ffi::OsStr>, binary_dir: Option<&Path>) -> std::ffi::OsString {
+    let mut dirs = Vec::new();
+    if let Some(dir) = binary_dir.filter(|dir| dir.is_dir()) {
+        let canonical = bundle::canonical(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let present = search_path.is_some_and(|search| {
+            std::env::split_paths(search).any(|entry| bundle::canonical(&entry).is_ok_and(|entry| entry == canonical))
+        });
+        if !present {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Some(search) = search_path {
+        dirs.extend(std::env::split_paths(search));
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1795,7 +1824,7 @@ mod tests {
         let mut lines = wrapper.lines();
         let first = lines.next().expect("the wrapper's first line");
         let Some(paths) = first
-            .strip_prefix("(globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio = ")
+            .strip_prefix("(globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = ")
             .and_then(|rest| rest.strip_suffix(';'))
         else {
             panic!("the wrapper does not tell the studio where it runs: {wrapper}");
@@ -1804,6 +1833,28 @@ mod tests {
         assert_eq!(paths["entry"], json!(entry.to_string_lossy()));
         let sidecar = entry.with_file_name("video.studio.json");
         assert_eq!(paths["sidecar"], json!(sidecar.to_string_lossy()));
+        let fonts = root.join(STATE_DIR).join(FONTS_DIR);
+        assert_eq!(paths["fontsDir"], json!(fonts.to_string_lossy()), "the wrapper names the fonts directory");
+        let written: Vec<String> = std::fs::read_dir(&fonts)
+            .expect("the fonts directory")
+            .map(|entry| entry.expect("a font").file_name().to_string_lossy().into_owned())
+            .collect();
+        let bundled: Vec<String> = nsh_render::bundled_font_files().map(|(name, _)| name.to_owned()).collect();
+        assert_eq!(written.len(), bundled.len(), "every bundled font is written: {written:?}");
+        let before: Vec<_> = nsh_render::bundled_font_files()
+            .map(|(name, bytes)| {
+                let path = fonts.join(name);
+                assert_eq!(std::fs::read(&path).expect("the font file"), bytes, "{name} is the renderer's font");
+                std::fs::metadata(&path).expect("the font file").modified().expect("a modification time")
+            })
+            .collect();
+        prepare(&entry).expect("prepares again");
+        let after: Vec<_> = nsh_render::bundled_font_files()
+            .map(|(name, _)| {
+                std::fs::metadata(fonts.join(name)).expect("the font file").modified().expect("a modification time")
+            })
+            .collect();
+        assert_eq!(before, after, "an unchanged font is not rewritten");
         assert_eq!(lines.next(), Some("import \"./nsh-motion/preview\";"), "{wrapper}");
     }
 
@@ -1842,6 +1893,24 @@ mod tests {
     #[cfg(unix)]
     fn search_path(dirs: &[impl AsRef<std::ffi::OsStr>]) -> std::ffi::OsString {
         std::env::join_paths(dirs).expect("a search path")
+    }
+
+    #[test]
+    fn the_child_path_puts_the_binary_directory_first_unless_it_is_already_there() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let binary_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&binary_dir).expect("the bin dir");
+        let plain = std::env::join_paths([Path::new("/a"), Path::new("/b")]).expect("a search path");
+        let parts: Vec<PathBuf> = std::env::split_paths(&child_path(Some(&plain), Some(&binary_dir))).collect();
+        assert_eq!(parts[..2], [binary_dir.clone(), PathBuf::from("/a")], "{}", parts[0].display());
+        let already = std::env::join_paths([Path::new("/a"), &binary_dir]).expect("a search path");
+        assert_eq!(child_path(Some(&already), Some(&binary_dir)), already, "an existing entry is not duplicated");
+        assert_eq!(child_path(Some(&plain), None), plain);
+        assert_eq!(
+            child_path(Some(&plain), Some(&dir.path().join("missing"))),
+            plain,
+            "a directory without the binary changes nothing"
+        );
     }
 
     #[cfg(unix)]
