@@ -519,7 +519,7 @@ function checkedProps(entry: CompositionEntry): { props: Record<string, unknown>
 }
 
 /** A composition rendered at `frame`: its clock follows the playhead, and its frame reads the playhead. */
-function CompositionStage(props: { entry: CompositionEntry; frame: () => number }) {
+export function CompositionStage(props: { entry: CompositionEntry; frame: () => number }) {
   const entry = props.entry;
   // The clock is set, never timed: a scrub or a step moves it at once, as a tick moves it while playing.
   const clock = createAnimatedValue(props.frame());

@@ -160,6 +160,26 @@ export function isPreview(): boolean {
   return previewing;
 }
 
+export type SequenceEntry = {
+  name: string | null;
+  from: number;
+  end: number | null;
+  depth: number;
+};
+
+const sequences = signal<SequenceEntry[]>([]);
+
+export const previewSequences = sequences;
+
+export function registerSequence(entry: SequenceEntry): void {
+  sequences.set([...untracked(() => sequences()), entry]);
+}
+
+export function unregisterSequence(entry: SequenceEntry): void {
+  const list = untracked(() => sequences());
+  if (list.includes(entry)) sequences.set(list.filter((item) => item !== entry));
+}
+
 /** Sets the view the preview window shows, which the owning composition renders. */
 export function setPreviewView(view: () => unknown): void {
   previewView = view;

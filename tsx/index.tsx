@@ -16,13 +16,16 @@ import {
   previewWindowView,
   propsOverride,
   registerComposition,
+  registerSequence,
   resolveRequest,
   rootFrame,
   selectedComposition,
   send,
   type FrameInfo,
+  type SequenceEntry,
   unregisterComposition,
   type VideoConfig,
+  unregisterSequence,
 } from "./host";
 import { clipWindows, postClip, soundOf, type AudioClip, type SoundProps } from "./gain";
 import { seedMathRandom } from "./math";
@@ -437,6 +440,11 @@ export function Sequence(props: SequenceProps) {
   const held = premountFor > 0 || postmountFor > 0;
   const depth = (parent.depth ?? 0) + 1;
   postStudio({ kind: "sequence", name: props.name ?? null, from: start, end: Number.isFinite(end) ? end : null, depth });
+  if (isPreview()) {
+    const entry: SequenceEntry = { name: props.name ?? null, from: start, end: Number.isFinite(end) ? end : null, depth };
+    registerSequence(entry);
+    cleanup(() => unregisterSequence(entry));
+  }
   const info: FrameInfo = {
     frame: held ? () => Math.min(lastLocal, Math.max(trimBefore, raw())) : raw,
     start,
