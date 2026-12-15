@@ -249,10 +249,23 @@ Ask for the tier, or confirm it, before the first `ffprobe`: it fixes the crew, 
 | `2` Faithful | Medium | Every beat, the type and layout, the major wipes and swaps; 0.93–0.96 SSIM on 1:1 beats | 1 orchestrator + 2–3 chunk workers (3–4 beats each) | Single frames every 4–6 frames across cuts and swaps, plus 1:1 `[nsh \| ref]` pairs at mid-transition. |
 | `3` Exact 1:1 (Per-Scene Swarm) | Max | Frame-accurate easing, hard masks, ringed wipes and match cuts that hold at 0.25x and on a single-frame step | 1 orchestrator + 1 worker per beat (`beat-01.tsx` … `beat-N.tsx`) | Single frames every 2–3 frames across its 2–4 s slice, a `--frames START-END` GPU render loop, and 1:1 `[nsh \| ref]` pairs at start, mid-motion, hold and exit. |
 
-Tier 3 is a swarm. Three rules:
+Tier 3 is a swarm. Four rules:
 - **Orchestrator runs 9.1 once, then writes `tokens.ts` and `timeline.ts` before spawning.** `timeline.ts` holds exact `from`/`to` frame ranges and every match-cut handoff coordinate: "Beat 3 exits with an 8 px orange dot at (960, 540); Beat 4 starts from that exact dot." Workers spawn only after both files exist.
 - **Each scene worker owns one `beat-NN.tsx`.** It extracts 15–25 consecutive full-res frames for its 2–4 s window, renders only its own range (`nsh-motion render nsh.tsx --renderer gpu --frames START-END`) and iterates against the same frames of `ref.mp4`. Workers run in parallel; nobody edits another beat's file.
 - **Orchestrator mounts every beat module in `nsh.tsx` and verifies the seams.** 1:1 `[nsh | ref]` pairs at `f_cut - 4`, `f_cut` and `f_cut + 4` for every boundary, then final `check`, `audio analyze` and per-window SSIM as in 9.6.
+- **Look-Dev Visual Gate before the swarm fans out.** Build one hero object and one mid-transition frame at 1:1 full res first — the glossy icon, the liquid morph, the ringed wipe — open both PNGs yourself, and only spawn parallel beat workers once those two frames genuinely read as the intended material. A swarm multiplies whatever the look-dev frame gets wrong, budget included.
+
+### Medium routing
+Every visual element belongs to one medium. Pick it before writing TSX; the wrong medium is the most expensive mistake in the whole job, because it survives timing and easing fixes.
+
+| Element | Medium | Never |
+|---|---|---|
+| Type, labels, HUD, captions | Native `Text`/`View`, `<GlassPill>`, `<BlurRevealText>` | Traced glyph outlines, blurred screenshots of text |
+| Glossy 3D icon, badge, liquid morph | `<GlossyJelly>` / `<GooeyMorph>` for inflated analytic glass; `<Scene3D>` with PBR materials when real light, contact shadow or camera parallax is on screen | Layered CSS blurs, an `<Img>` cut-out pretending to be 3D |
+| Flat logo, glyph, silhouette, map | Clean smooth cubic-Bezier `<Svg>` or a `<Path>` from the vector source | Staircase polygon `<ClipTo path>` traced off a raster frame |
+| Photograph, film still, rendered plate | An explicit high-res `<Img>` asset (or `<Video>` for motion) at 1.5–2x its on-screen size | Re-drawing it in vector primitives to "save" an import |
+
+Tracing a flat vector from a reference is legitimate when the source is vector-shaped; tracing a photograph, or rebuilding a 3D object out of clip paths, is not. When the reference itself is the asset (a screen recording, a product photo), say so in the sheet and use the asset.
 
 ### 9.1 Probe, then find the windows
 - **Probe:** `ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate,width,height,nb_frames,duration -of default=nw=1 ref.mp4`. Rebuild at the same fps and frame count, so frame N is the same frame in both files.
@@ -285,7 +298,16 @@ Fill the 6-line brief in Section 8 from the stills: sample the palette, measure 
 Every transition and intra-beat animation gets its own row with its frame range and the five answers from 9.3. Name the trickiest shot; it sets the budget. In the promo, ten of eleven beats were 1:1 and the 1.5 s keycap opener was the approximation.
 
 ### 9.5 Build one module per beat, pinned to the sheet
-Each scene is its own component with `from` and `duration` taken from the sheet's frame ranges; scene constants sit at the top of the file next to `FPS`, so a re-time edits numbers, not shots. Prefer native `Text`, `View`, `Svg`, `RuntimeShader`, `Scene3D`, `Effects` over imported footage; a surface that exists only in the reference (a ripple-ring card, a dot matrix) is a SkSL shader with uniforms, not a PNG. Build the mechanic the sheet names: a clipped slot is an `overflow: "hidden"` `View` around the rolling span, not a fade; a ringed iris is a `View` disc with `borderWidth` or a `<ClipTo circle>` over the incoming scene, not a crossfade; a match cut is one element keyframed across the cut, not two entrances.
+Each scene is its own component with `from` and `duration` taken from the sheet's frame ranges; scene constants sit at the top of the file next to `FPS`, so a re-time edits numbers, not shots. Build every element in the medium 9.0 routed it to: type and HUD in native `Text`/`View` with `<GlassPill>` and `<BlurRevealText>`; a glossy 3D or liquid object in `<GlossyJelly>`/`<GooeyMorph>` (analytic inflated glass) or `<Scene3D>` (real lights, contact shadow, parallax); a flat logo or silhouette as a smooth cubic-Bezier `<Svg>`; a photograph or rendered plate as an explicit high-res `<Img>`. A surface that exists only in the reference (a ripple-ring card, a dot matrix) is a `<RuntimeShader>` SkSL shader with uniforms, not a PNG. Build the mechanic the sheet names: a clipped slot is an `overflow: "hidden"` `View` around the rolling span, not a fade; a ringed iris is a `View` disc with `borderWidth` or a `<ClipTo circle>` over the incoming scene, not a crossfade; a match cut is one element keyframed across the cut, not two entrances.
+
+**Visual craft gate — no SSIM-gaming.** A high similarity score never outranks what a 1:1 frame shows. These have been used to lift SSIM and every one of them is a defect:
+- a dot-matrix or pixel-grid dump standing in for a gradient, a blur, a glyph or a 3D surface;
+- a jagged staircase `<ClipTo path>` polygon traced off a raster silhouette instead of a clean cubic-Bezier or `<GlossyJelly>`;
+- a blocky blur dissolve (5–7 quantized opacity steps, or coarse per-cell blur) standing in for a continuous liquid morph;
+- a still frame parked through a move the reference animates, timed so the average score stays high;
+- a downscaled or re-encoded copy of the reference comped in as a "render".
+
+If a beat only matches by those tricks, it is unbuilt. Rebuild it in the medium from 9.0, then measure again.
 
 ### 9.6 Verify 1:1, window by window
 Render with `--renderer gpu`, then never judge fidelity from a 16-tile strip. `strip` keeps its Section 8 job (structure, dead frames, margins); matching is done on single frames.
@@ -293,3 +315,4 @@ Render with `--renderer gpu`, then never judge fidelity from a 16-tile strip. `s
 2. **One pair per image, full res:** `ffmpeg -ss 1.5 -i out/video.mp4 -ss 1.5 -i ref.mp4 -frames:v 1 -filter_complex "[0:v][1:v]hstack" out/pair-0090.png` (`-ss` is `frame / fps`). Extract these at `f_cut - 4`, `f_cut` and `f_cut + 4` for every transition; at the midpoint of every intra-beat motion (slot roll, avatar fly, wipe, odometer, dot wave); and at each beat's settled hold.
 3. **Open every pair, one by one,** and answer the five questions from 9.3 against the render. Fix every mechanic mismatch (a fade where the reference clips, a missing rim, a prefix that moves) before touching timing or easing. Then play both files in a synced dual player at 0.25x (0.15x inside a transition) and single-frame step each window until the move starts, lands and settles on the same frame. A spring that settles 4 frames late, a dissolve that runs 12 frames instead of 6, or a match cut that lands a frame early is invisible at 1x and obvious at a frame step.
 4. **Numbers, per window:** `nsh-motion check nsh.tsx` at 0 errors (read every warning, keep only the intentional ones such as ghosted odometer digits and roll overlaps, report the count). `nsh-motion audio analyze nsh.tsx` for integrated LUFS, true peak and clipped samples (the reference track used as-is measured −14.7 LUFS, −0.86 dBTP, 0 clipped). Per-window SSIM at the reference's resolution: `ffmpeg -i out/video.mp4 -i ref.mp4 -lavfi "[0:v]scale=640:360[a];[a][1:v]ssim=stats_file=ssim.log" -f null -`, averaged per 2 s window (120 frames) and reported in three groups: transitions, UI/text beats, and 3D/DOF approximations. The single `All:` figure hides the story: in the promo, flat text, UI and logo beats sat at 0.90–0.96, shader surfaces at 0.85–0.86, the keycap opener at 0.77 and the dot ripple at 0.56. Judge 1:1 beats against 0.90, approximations by eye, and name the lowest windows in the report.
+5. **Never trade a visible artifact for a score.** SSIM is a regression check on work already cleared by eye at 1:1, not a target to optimise. Dot dumps, staircase clip paths, quantized blur dissolves and parked stills all raise the number while wrecking the frame; a window that needs one of them is a window whose medium is wrong (9.0), not a window whose score needs lifting. Re-check the hero object and one transition frame at 1:1 whenever a "fix" moves SSIM by more than a point — a jump that large is usually an artifact, not an improvement.

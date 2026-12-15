@@ -157,6 +157,24 @@ Pure-frame motion between explicit states (`easing` defaults to `"spring"`, stif
 - **`nsh-motion doctor [--json]`:** Checks `ffmpeg`, `ffprobe`, encoders, native encoder, fonts, GPU adapter, painter count, speech, and transcription tools.
 - **`nsh-motion mcp`:** JSON-RPC 2.0 stdio server exposing `compositions`, `still`, `render`, `strip`, `check`, `diff`, `inspect`, `audio_analyze`, `audio_at`, `doctor`, and `skill` (paths constrained to cwd).
 
+## Glossy, Glass & Reveal Primitives
+
+Star-exported from `tsx/glossy.tsx`; full props in `reference/media-fx.md` Section 7.
+
+| Export | Signature | Notes |
+|---|---|---|
+| `<GlossyJelly>` | `kind? shapes? colors? colorMode? colorAngle? squash? rotation? scale? bevel? gloss? rim? glow? smoothness? opacity? width? height? style?` | Analytic SkSL 3D jelly: SDF silhouette and gradient turned into an inflated dome with a crisp key specular, soft fill, Fresnel rim, inner translucency and ambient halo. 11 built-in kinds plus up to 4 primitives blended by a smooth minimum. |
+| `<GooeyMorph>` | `from to progress gooiness? fromColors? toColors? fromColorMode? toColorMode? ...` | Liquid-glass morph between two `JellyShape` values; `0.5` is one translucent liquid bridge, not a pixel dissolve. |
+| `<GlassPill>` | `theme? tint? edge? blur? radius? width? height? paddingX? gap? rimColor? rimIntensity? shadow? style?` | Frosted capsule HUD with a hairline border, top sheen and a coloured top-rim bleed cast by the glossy icon hovering above it. |
+| `<BlurRevealText>` | `text progress mode? maxBlur? driftX? driftY? spread? style?` | Left-to-right staggered de-blur, fade and drift; measured once so nothing jitters. |
+| `jellyShapeKinds` | `readonly JellyShapeKind[]` | `circle`, `roundedBox`, `squircle`, `ring`, `pin`, `sparkle`, `capsule`, `heart`, `bag`, `doc`, `envelope`. |
+
+Types: `GlossyJellyProps`, `GooeyMorphProps`, `GlassPillProps`, `BlurRevealTextProps`, `JellyShape`, `JellyShapeKind`, `JellyPrimitive`, `JellyColorMode`.
+
+- **Reactivity:** every animated prop is `T | (() => T)`. Read it inside the accessor (`progress={() => frame() / 30}`); a hoisted `const p = frame() / 30` freezes at frame 0, because components execute once at mount.
+- **Audio pass:** the three shader and reveal primitives skip their visual work there, and `<GlassPill>` still mounts its children, so audio inside a pill is preserved.
+- **Placement:** each jelly canvas defaults to the composition size. Wrap it in a positioned `<View>` with an explicit `width`/`height` box; the shape is normalised to that box's short side.
+
 ## Remotion Migration Notes
 
 | Remotion | nsh-motion |

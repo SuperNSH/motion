@@ -1,6 +1,6 @@
 # Media, Effects, Vector Shapes, WebGPU & Lottie
 
-Video clips, animated images, CSS/WGSL effect chains, frosted glass, circular zoom loupes, layer mattes, SVG/path geometry, headless `nsh-webgpu` `<Canvas>`, and Lottie playback. Every output is deterministic and pure in the composition frame.
+Video clips, animated images, CSS/WGSL effect chains, frosted glass, circular zoom loupes, layer mattes, SVG/path geometry, headless `nsh-webgpu` `<Canvas>`, Lottie playback, and the analytic glossy 3D jelly, liquid morph, glass HUD pill and blur-reveal type primitives. Every output is deterministic and pure in the composition frame.
 
 ## 1. Video, Images & Animated Images
 
@@ -133,3 +133,42 @@ Runs custom Skia SkSL (`vec4 main(vec2 fragCoord)`) with arbitrary named `unifor
 | `getLottieInfo` | `(data: LottieData) => LottieInfo` | Reads header/markers synchronously from imported JSON. |
 
 Supports shape layers, paths, trim paths, repeaters, gradients, parenting, precomps, images, plain text, masks, and track mattes. Refuses expressions, 3D layers, non-normal blend modes, AE effects/layer styles, and `.lottie` archives (unzip to JSON first).
+
+## 7. Glossy 3D Jelly, Liquid Morph, Glass HUD & Blur Reveal
+
+Analytic, deterministic SkSL primitives that read as inflated glass instead of flat 2D blur: a true SDF heightfield with smooth normals, a studio key plus fill specular, Fresnel rim, inner translucency and an ambient halo. Every animated prop takes `T | (() => T)`, so read it inside the arrow — `progress={() => frame() / 30}` — never as a hoisted constant. All four skip their shader or text work during the audio pass; `<GlassPill>` still mounts its children there.
+
+| Export | Signature | Notes |
+|---|---|---|
+| `GlossyJelly` | `<GlossyJelly kind? = "circle" shapes? colors? colorMode? = "gradient" colorAngle? squash? rotation? scale? bevel? = 0.34 gloss? = 1 rim? = 1 glow? = 0.45 smoothness? = 0.18 opacity? width? height? style? />` | Inflated 3D jelly. `kind` is one of `jellyShapeKinds` (**`"circle"`, `"roundedBox"`, `"squircle"`, `"ring"`, `"pin"`, `"sparkle"`, `"capsule"`, `"heart"`, `"bag"`, `"doc"`, `"envelope"`**). `shapes` composes up to 4 primitives (`{ kind, x?, y?, size? }`) with a polynomial smooth minimum, `smoothness` (`0..2`) being its blend radius. `colorMode` is `"solid" \| "gradient" \| "polar" \| "iridescent"` over 1–4 `colors`. `squash` is `[x, y]` soft-body stretch, `rotation` degrees, `bevel` (`0.05..2`) the cushion depth, `gloss`/`rim`/`glow` (`0..4`) the clearcoat, Fresnel rim and halo energy. Draws into a `width` x `height` SkSL canvas that defaults to the composition size — put it in a `<View>` with an explicit box. |
+| `GooeyMorph` | `<GooeyMorph from to progress gooiness? = 1 fromColors? toColors? fromColorMode? toColorMode? colorAngle? squash? rotation? scale? bevel? gloss? rim? glow? smoothness? opacity? width? height? style? />` | Liquid-glass morph between two `JellyShape` values (`"pin"` or `{ kind, shapes }`) driven by `progress` (`0..1`). SDF morph plus a gooiness-weighted smooth-minimum union, a mid-transition bulge, short squash and a pentagonal surface wobble, so `0` is razor-sharp `from`, `0.5` is one translucent liquid bridge, and `1` is razor-sharp `to`. Palette and color mode blend per pixel, so specular and rim stay continuous. |
+| `GlassPill` | `<GlassPill theme? = "auto" tint? edge? blur? = 22 radius? width? height? = 84 paddingX? gap? = 12 rimColor? rimIntensity? = 0.8 shadow? = 1 style?>children</GlassPill>` | Frosted capsule HUD: backdrop blur and saturation, hairline border, directional top sheen, inner top specular hairline and a blurred **top-rim light bleed** — `rimColor`/`rimIntensity` are the colour a glossy icon hovering above casts onto the glass rim. `theme="auto"` reads `useTheme()` ground luminance. `width`/`height`/`radius` are reactive, so the pill can grow into new copy. Children mount in the audio pass, so audio inside a pill is never dropped. |
+| `BlurRevealText` | `<BlurRevealText text progress mode? = "word" maxBlur? = 10 driftX? = 0 driftY? = 6 spread? = 0.55 style? />` | Directional left-to-right reveal: each word (or `mode="char"`) de-blurs, fades and drifts into place on a staggered window, earlier units locking crisp while trailing ones still move. Units are measured once through the `text-units` kit and absolutely positioned, so there is zero layout jitter. `spread` (`0..0.95`) is the share of `progress` spent staggering, `style` is the full `<Text>` typography. |
+
+```tsx
+<View style={{ position: "absolute", left: 540 - 260, top: 150, width: 520, height: 520 }}>
+  <GlossyJelly
+    kind="pin"
+    width={520}
+    height={520}
+    colorMode="polar"
+    colors={["#ffe9a8", "#ffb340", "#c2410c"]}
+    glow={0.55}
+    squash={() => [1 + 0.04 * Math.sin(frame() / 8), 1 - 0.04 * Math.sin(frame() / 8)]}
+  />
+</View>
+
+<GlassPill theme="dark" width={660} height={120} rimColor="#22c55e" rimIntensity={1.15}>
+  <BlurRevealText
+    text="Planning your route"
+    progress={() => interpolate(frame(), [0, 24], [0, 1], { extrapolateRight: "clamp" })}
+    style={{ fontSize: 46, fontWeight: 700, color: "#f8fafc" }}
+  />
+</GlassPill>
+
+<GooeyMorph from="pin" to="bag" progress={() => frame() / 30} gooiness={1} width={520} height={520} />
+```
+
+- **Route the medium first.** A glossy 3D icon, badge or liquid morph is `GlossyJelly`/`GooeyMorph`; a real object with real light is `<Scene3D>`; a flat logo or silhouette is a clean cubic-Bezier `<Svg>`; a photograph is an explicit high-res `<Img>` asset. Never fake a 3D icon out of clip paths or stacked blurs, and never fake type with traced outlines.
+- **Canvas size is the art direction.** The jelly fills its box from a normalised `[-1, 1]` square, so a square `width`/`height` keeps the silhouette round; a wider box plus `squash` is what reads as soft-body weight.
+- **`glow` is the floating cue.** Keep it near `0.5` over a dark ground and drop it to `0` when the object sits on a lit surface; the halo multiplies the palette, so it never turns grey.
