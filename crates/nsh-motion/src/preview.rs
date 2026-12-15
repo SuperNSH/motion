@@ -235,8 +235,13 @@ fn plan(config: &Map<String, Value>) -> Result<Plan, String> {
     if !add.is_empty() {
         grants.insert("resolve".to_owned(), json!({ "alias": Value::Object(add) }));
     }
-    // why: nsh denies undeclared file writes and subprocesses; the studio saves the sidecar and spawns nsh-motion render.
-    let capabilities = json!({ "fs": { "read": ["."], "write": ["."] }, "process": { "execute": ["nsh-motion"] } });
+    // why: nsh denies undeclared file writes, subprocesses, the clipboard and audio, and declaring any capability drops the rest; the studio saves the sidecar, spawns nsh-motion render and copies TSX, and the preview plays audio.
+    let capabilities = json!({
+        "clipboard": true,
+        "audio": true,
+        "fs": { "read": ["."], "write": ["."] },
+        "process": { "execute": ["nsh-motion"] }
+    });
     if let Some(lacking) = lacking(config.get("capabilities"), &capabilities) {
         grants.insert("capabilities".to_owned(), lacking);
     }
@@ -1967,7 +1972,7 @@ mod tests {
 
     #[test]
     fn aliases_already_in_place_change_nothing() {
-        let text = r#"{"resolve": {"alias": {"nsh-motion": "./.nsh-motion/nsh-motion/index.tsx", "nsh-motion/player": "./.nsh-motion/nsh-motion/player.tsx"}}, "capabilities": {"fs": {"read": ["."], "write": ["."]}, "process": {"execute": ["nsh-motion"]}}}"#;
+        let text = r#"{"resolve": {"alias": {"nsh-motion": "./.nsh-motion/nsh-motion/index.tsx", "nsh-motion/player": "./.nsh-motion/nsh-motion/player.tsx"}}, "capabilities": {"clipboard": true, "audio": true, "fs": {"read": ["."], "write": ["."]}, "process": {"execute": ["nsh-motion"]}}}"#;
         assert_eq!(config_updated(text), Ok(None));
     }
 
@@ -1985,7 +1990,7 @@ mod tests {
     }
 
     fn studio_capabilities() -> Value {
-        json!({ "fs": { "read": ["."], "write": ["."] }, "process": { "execute": ["nsh-motion"] } })
+        json!({ "clipboard": true, "audio": true, "fs": { "read": ["."], "write": ["."] }, "process": { "execute": ["nsh-motion"] } })
     }
 
     #[test]
@@ -2028,13 +2033,17 @@ mod tests {
         let out = std::fs::read_to_string(&path).unwrap();
         let value: Value = serde_json::from_str(&out).expect("JSON");
         assert_eq!(value["capabilities"]["clipboard"], true);
+        assert_eq!(
+            value["capabilities"]["audio"], true,
+            "declaring capabilities drops the undeclared ones, so audio is granted too"
+        );
         assert_eq!(value["capabilities"]["fs"]["read"], json!(["./assets", "."]));
         assert_eq!(value["capabilities"]["fs"]["write"], json!(["."]));
         assert_eq!(value["capabilities"]["process"]["execute"], json!(["nsh-motion"]));
         assert!(
             out.ends_with(
                 "  \"capabilities\": {\n    \"clipboard\": true,\n    \"fs\": {\n      \"read\": [\"./assets\", \".\"],\n      \
-                 \"write\": [\".\"]\n    },\n    \"process\": {\n      \"execute\": [\"nsh-motion\"]\n    }\n  }\n}\n"
+                 \"write\": [\".\"]\n    },\n    \"audio\": true,\n    \"process\": {\n      \"execute\": [\"nsh-motion\"]\n    }\n  }\n}\n"
             ),
             "{out}"
         );
@@ -2055,6 +2064,7 @@ mod tests {
   },
   "capabilities": {
     "clipboard": true,
+    "audio": true,
     "fs": { "read": [".", "./assets"], "write": ["."] },
     "process": { "execute": ["nsh-motion", "git"] }
   }

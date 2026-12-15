@@ -274,8 +274,8 @@ the install line.
   and out points; `l` toggles loop.
 - Saving a file reloads the window and keeps the playhead. The preview lives inside your app: `.nsh-motion/` holds
   its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
-  time (or is created) plus the capabilities the studio's Save and Export run under: `fs` read and write `.` in the
-  app, and `process.execute` `nsh-motion`. An existing `capabilities` keeps its entries and layout and gains only the
+  time (or is created) plus the capabilities the studio and the preview run under: `fs` read and write `.` in the
+  app, `process.execute` `nsh-motion`, and `clipboard` and `audio` (declaring any capability drops the rest). An existing `capabilities` keeps its entries and layout and gains only the
   missing ones. The `preview-<hash>.tsx` entry opens with `globalThis.__nshMotionStudio = { entry, sidecar, binary }`,
   the paths of the entry, of its `<entry>.studio.json` and of `nsh-motion`. The preview writes a `.gitignore` into
   `.nsh-motion/`, so git ignores that directory; `init` also lists it in the project's `.gitignore`.
