@@ -5,7 +5,7 @@ import "../../../../tsx/preview.ts";
 import { previewState } from "../../../../tsx/preview.ts";
 import { setPreviewView } from "../../../../tsx/host";
 import { createStudioStore, saveStudioSidecar, type StudioStore } from "../../../../tsx/native-studio-store";
-import { StudioStage } from "../../../../tsx/native-studio-stage";
+import { StudioStage, loadStudioFonts } from "../../../../tsx/native-studio-stage";
 import { ShortcutsModal, shortcutsOpen, useStudioShortcuts } from "../../../../tsx/native-studio-shortcuts";
 import { INK, LABEL, StudioButton } from "../../../../tsx/native-studio-ui";
 
@@ -39,12 +39,32 @@ function Controls(props: { store: StudioStore }) {
   const state = store.state;
   const seek = (frame: number) => store.dispatch({ type: "SEEK", frame });
   const tool = (name: "select" | "text" | "shape" | "badge" | "hand" | "razor") => store.dispatch({ type: "SELECT_TOOL", tool: name });
-  const addShape = (shape: "star" | "arrow" | "ellipse" | "triangle", box: { x: number; y: number; width: number; height: number }, outline = false): void => {
+  const addShape = (shape: "star" | "arrow" | "ellipse" | "triangle" | "line", box: { x: number; y: number; width: number; height: number }, outline = false, shadow = false): void => {
     store.dispatch({ type: "ADD_LAYER", kind: "shape" });
     const added = store.layers().at(-1);
     if (added === undefined) return;
     const fill = outline ? { fill: null, stroke: "#ffffff", strokeWidth: 4 } : {};
-    store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { shape, ...box, box: fill } });
+    const drop = shadow ? { shadow: { color: "#000000", x: 2, y: 3, blur: 4 } } : {};
+    store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { shape, ...box, box: fill, ...drop } });
+  };
+  const paths = (fontsDir: string | undefined): void => {
+    (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = fontsDir === undefined ? {} : { fontsDir };
+    loadStudioFonts();
+  };
+  const FAKE_FONTS = ".nsh-motion/fonts-qa";
+  const fakeFonts = (write: boolean): void => {
+    void (async () => {
+      const fs = await import("fs/promises");
+      if (write) {
+        await fs.mkdir(FAKE_FONTS, { recursive: true });
+        await fs.writeFile(`${FAKE_FONTS}/Fake.ttf`, new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        paths(FAKE_FONTS);
+        return;
+      }
+      await fs.unlink(`${FAKE_FONTS}/Fake.ttf`);
+      await fs.rmdir(FAKE_FONTS);
+      paths(undefined);
+    })().catch(() => paths(write ? FAKE_FONTS : undefined));
   };
   const button = (label: string, run: () => void, width?: number): JSX.Element => (
     <StudioButton label={label} onPress={run} width={width}>
@@ -78,9 +98,15 @@ function Controls(props: { store: StudioStore }) {
           for (const id of store.selection()) store.dispatch({ type: "TOGGLE_LOCK", id });
         }, 96)}
         {button("Add star shape", () => addShape("star", { x: 16, y: 16, width: 72, height: 72 }), 104)}
+        {button("Add centred star", () => addShape("star", { x: 124, y: 54, width: 72, height: 72 }), 116)}
         {button("Add arrow shape", () => addShape("arrow", { x: 100, y: 112, width: 200, height: 28 }), 110)}
         {button("Add ellipse shape", () => addShape("ellipse", { x: 212, y: 20, width: 96, height: 68 }), 116)}
         {button("Add outlined triangle", () => addShape("triangle", { x: 20, y: 96, width: 70, height: 56 }, true), 150)}
+        {button("Add line with shadow", () => addShape("line", { x: 40, y: 100, width: 240, height: 28 }, false, true), 140)}
+        {button("Hide layer 1", () => store.dispatch({ type: "TOGGLE_VISIBLE", id: "layer-1" }), 96)}
+        {button("Use no fonts dir", () => paths(undefined), 110)}
+        {button("Use fake fonts dir", () => fakeFonts(true), 120)}
+        {button("Remove fake fonts dir", () => fakeFonts(false), 140)}
         {button("Save sidecar", () => {
           void saveStudioSidecar(store);
         }, 96)}

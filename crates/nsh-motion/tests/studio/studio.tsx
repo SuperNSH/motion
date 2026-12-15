@@ -1,7 +1,11 @@
-import { mount, Text } from "nsh";
+import { mount, Text, View } from "nsh";
 import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "../../../../tsx/index.tsx";
 
 import "../../../../tsx/preview.ts";
+import { previewState } from "../../../../tsx/preview.ts";
+import { setPreviewView } from "../../../../tsx/host";
+import { NativeStudio } from "../../../../tsx/native-studio";
+import { StudioButton } from "../../../../tsx/native-studio-ui";
 
 function Scene() {
   const frame = useCurrentFrame();
@@ -16,5 +20,29 @@ function Scene() {
     </AbsoluteFill>
   );
 }
+
+const SIDECAR = ".nsh-motion/studio-save.studio.json";
+
+function setPaths(sidecar: string | undefined): void {
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = sidecar === undefined ? {} : { sidecar };
+}
+
+function Harness() {
+  return (
+    <View style={{ flex: 1 }}>
+      <NativeStudio state={previewState} />
+      <View style={{ flexDirection: "row", padding: 6, gap: 6 }}>
+        <StudioButton label="Point the sidecar at a file" onPress={() => void import("fs/promises").then((fs) => fs.mkdir(".nsh-motion", { recursive: true })).then(() => setPaths(SIDECAR)).catch(() => setPaths(SIDECAR))}>
+          sidecar
+        </StudioButton>
+        <StudioButton label="Remove the sidecar" onPress={() => void import("fs/promises").then((fs) => fs.unlink(SIDECAR)).then(() => setPaths(undefined)).catch(() => setPaths(undefined))}>
+          remove
+        </StudioButton>
+      </View>
+    </View>
+  );
+}
+
+setPreviewView(() => <Harness />);
 
 mount(() => <Composition id="main" width={320} height={180} fps={30} durationInFrames={60} component={Scene} />);

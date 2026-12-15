@@ -4,7 +4,7 @@ import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "../../../.
 
 import "../../../../tsx/preview.ts";
 import { setPreviewView } from "../../../../tsx/host";
-import { copyStudioTsx, createStudioStore, saveStudioSidecar, type StudioStore } from "../../../../tsx/native-studio-store";
+import { copyStudioTsx, createStudioStore, resetMp4Status, saveStudioSidecar, type StudioStore } from "../../../../tsx/native-studio-store";
 import { previewState } from "../../../../tsx/preview.ts";
 import { CompositionStage } from "../../../../tsx/player.tsx";
 import { StudioSidebar } from "../../../../tsx/native-studio-inspector";
@@ -63,13 +63,27 @@ function styleLine(store: StudioStore, id: string): string {
   ].join("|");
 }
 
-function Controls(props: { store: StudioStore }) {
+function Controls(props: { store: StudioStore; fixtures?: boolean }) {
   const store = props.store;
   const button = (label: string, run: () => void): JSX.Element => (
     <Button accessibilityLabel={label} onPress={run} style={{ height: 28, paddingHorizontal: 10 }}>
       <Text style={{ fontSize: 12 }}>{label}</Text>
     </Button>
   );
+  if (props.fixtures === true) {
+    return (
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignContent: "flex-start" }}>
+        {button("Seek 15", () => store.dispatch({ type: "SEEK", frame: 15 }))}
+        {button("Keyframe x 0 to 300", () => store.dispatch({ type: "UPDATE_LAYER", id: "layer-1", patch: { keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 30, value: 300, easing: "linear" }] } } }))}
+        {button("Long transition in", () => store.dispatch({ type: "SET_TRANSITION", id: "layer-1", edge: "in", transition: { kind: "fade", duration: 180, easing: "easeOut" } }))}
+        {button("Set export paths", () => {
+          (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = EXPORT_PATHS;
+        })}
+        {button("Fail saves", () => failSaves.set(!failSaves()))}
+        {button("Reset mp4 status", () => resetMp4Status(store))}
+      </View>
+    );
+  }
   return (
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignContent: "flex-start" }}>
       {button("Select tool", () => store.dispatch({ type: "SELECT_TOOL", tool: "select" }))}
@@ -107,7 +121,10 @@ function Controls(props: { store: StudioStore }) {
 }
 
 const saveStatus = signal("");
+const saveLog = signal("");
+const failSaves = signal(false);
 const copyStatus = signal("");
+const EXPORT_PATHS = { entry: "/tmp/nsp-inspector/scene.tsx", sidecar: "/tmp/nsp-inspector/scene.studio.json" };
 
 function Readout(props: { store: StudioStore }) {
   const store = props.store;
@@ -136,6 +153,10 @@ function Readout(props: { store: StudioStore }) {
       {readout("harness-out", () => String(state().outFrame ?? ""))}
       {readout("harness-markers", () => store.markers().map((marker) => marker.frame).join(","))}
       {readout("harness-save", () => saveStatus())}
+      {readout("harness-save-log", () => saveLog())}
+      {readout("harness-fail-saves", () => String(failSaves()))}
+      {readout("harness-mp4", () => `${store.mp4Status()}|${store.mp4Message() ?? ""}`)}
+      {readout("harness-save-status", () => store.saveStatus())}
       {readout("harness-copy", () => copyStatus())}
       {readout("harness-layer-1", () => layerLine(store, "layer-1"))}
       {readout("harness-layer-2", () => layerLine(store, "layer-2"))}
@@ -149,7 +170,14 @@ function Readout(props: { store: StudioStore }) {
 }
 
 function Harness() {
-  const store = createStudioStore(previewState, { load: false });
+  const store = createStudioStore(previewState, {
+    load: false,
+    write: async (_path, body) => {
+      if (failSaves()) throw new Error("disk full");
+      const main = (JSON.parse(body).compositions as Record<string, { layers: { text?: string }[] }>).main;
+      saveLog.set(`${store.mp4Status()}:${(main?.layers ?? []).map((layer) => layer.text ?? "-").join(",")}`);
+    },
+  });
   const entry = previewState.current();
   return (
     <View style={{ flex: 1, flexDirection: "row" }}>
@@ -158,6 +186,7 @@ function Harness() {
           {entry === undefined ? null : <CompositionStage entry={entry} frame={previewState.frame} />}
         </View>
         <Controls store={store} />
+        <Controls store={store} fixtures />
       </View>
       <Readout store={store} />
       <StudioSidebar store={store} />

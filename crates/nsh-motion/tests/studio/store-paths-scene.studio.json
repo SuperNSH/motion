@@ -3,7 +3,34 @@
   "compositions": {
     "main": {
       "layers": [
-        { "id": "from-sidecar", "kind": "text", "name": "From sidecar", "text": "Loaded", "x": 40, "y": 60, "fontSize": 24 }
+        {
+          "id": "from-sidecar",
+          "kind": "text",
+          "name": "From sidecar",
+          "visible": true,
+          "locked": false,
+          "from": 0,
+          "duration": 30,
+          "x": 40,
+          "y": 60,
+          "width": 320,
+          "height": 80,
+          "rotation": 0,
+          "opacity": 1,
+          "scale": 1,
+          "shadow": null,
+          "keyframes": {},
+          "transitionIn": null,
+          "transitionOut": null,
+          "text": "Loaded",
+          "fontFamily": "Inter",
+          "fontSize": 24,
+          "fontWeight": 700,
+          "letterSpacing": 0,
+          "lineHeight": 1.2,
+          "align": "left",
+          "color": "#ffffff"
+        }
       ]
     }
   }

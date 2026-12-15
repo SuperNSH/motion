@@ -96,7 +96,7 @@ export const SHORTCUT_HELP: ShortcutGroup[] = [
     title: "Playback",
     entries: [
       { keys: ["space"], text: "Play or pause" },
-      { keys: ["left", "right"], text: "Step a frame, Shift 10" },
+      { keys: ["left", "right"], text: "Step a frame (nudge the selection), Shift 10" },
       { keys: ["home", "end"], text: "Start or end" },
       { keys: ["i", "o"], text: "In or out point" },
       { keys: ["m"], text: "Marker at the playhead" },

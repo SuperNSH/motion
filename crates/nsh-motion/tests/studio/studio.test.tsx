@@ -1,10 +1,22 @@
 import { expect, open, test, type App } from "nsh/test";
+import { saveStatusText } from "../../../../tsx/native-studio.tsx";
+import type { StudioStore } from "../../../../tsx/native-studio-store.ts";
+import { INK } from "../../../../tsx/native-studio-ui.tsx";
 
 async function studio(): Promise<App> {
   return open("./studio.tsx", { width: 1175, height: 800, platform: "macos" });
 }
 
 const text = (app: App, selector: string): string => app.accessibility(selector)?.name ?? "";
+
+async function onRealHost(app: App): Promise<boolean> {
+  try {
+    await app.screenshot();
+    return true;
+  } catch (error) {
+    return /real platform/i.test(error instanceof Error ? error.message : String(error)) ? false : true;
+  }
+}
 
 async function dragSlider(app: App, track: string, label: string, fraction: number): Promise<void> {
   const box = app.layout(track);
@@ -60,6 +72,7 @@ test("the studio window shows the live stage, the dock and the sidebar", async (
   expect(app.enabled("label:Undo the last edit")).toBe(false);
   expect(app.enabled("label:Redo the undone edit")).toBe(false);
   expect(app.shows("text:No sidecar yet")).toBe(true);
+  expect(text(app, "id:stage-fonts")).toBe("Fonts: system fallback (no fonts directory was published)");
   expect(app.accessibility("label:Safe areas")?.selected).toBe(true);
   expect(app.accessibility("label:Grid")?.selected).not.toBe(true);
 });
@@ -233,4 +246,29 @@ test("zoom presets and safe areas change the stage", async () => {
   expect(app.count("text:Title safe")).toBe(0);
   await app.press("label:Grid");
   expect(app.count("id:stage-grid")).toBe(1);
+});
+
+test("the top bar reports unsaved edits over an earlier save", async () => {
+  const app = await studio();
+  await app.press("label:Add a text layer");
+  expect(app.shows("text:Unsaved changes")).toBe(true);
+  if (!(await onRealHost(app))) return;
+  await app.press("label:Point the sidecar at a file");
+  await app.press("label:Save the sidecar");
+  await app.waitUntil(() => app.shows("text:Saved studio-save.studio.json"), { timeout: 5000 });
+  await app.press("label:Add a shape layer");
+  expect([app.shows("text:Unsaved changes"), app.shows("text:Saved studio-save.studio.json")]).toEqual([true, false]);
+  await app.press("label:Remove the sidecar");
+});
+
+test("saveStatusText orders saving, save errors, load errors, dirty, saved, loaded and idle", () => {
+  const store = (patch: Partial<Record<"saveStatus" | "saveError" | "loadStatus" | "loadError" | "dirty" | "sidecarPath", () => unknown>>): StudioStore =>
+    ({ saveStatus: () => "idle", saveError: () => null, loadStatus: () => "idle", loadError: () => null, dirty: () => false, sidecarPath: () => "/tmp/reel.studio.json", ...patch }) as unknown as StudioStore;
+  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true }))).toEqual({ text: "Unsaved changes", color: INK.amber });
+  expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded" }))).toEqual({ text: "Saved reel.studio.json", color: INK.emerald });
+  expect(saveStatusText(store({ saveStatus: () => "saving", dirty: () => true }))).toEqual({ text: "Saving…", color: INK.muted });
+  expect(saveStatusText(store({ saveStatus: () => "error", saveError: () => "disk full", dirty: () => true }))).toEqual({ text: "Not saved: disk full", color: INK.rose });
+  expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", dirty: () => true }))).toEqual({ text: "Not loaded: bad json", color: INK.rose });
+  expect(saveStatusText(store({ loadStatus: () => "loaded" }))).toEqual({ text: "Loaded reel.studio.json", color: INK.muted });
+  expect(saveStatusText(store({}))).toEqual({ text: "No sidecar yet", color: INK.faint });
 });

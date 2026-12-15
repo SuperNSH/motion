@@ -8,13 +8,18 @@ checks the same properties after every transition.
 
 ## Running TLC
 
-From this directory, with TLC2 20261215 (rev 5e4bb0c) or later:
+From the repository root, with TLC2 20261215.015602 (rev: 5e4bb0c) or later (`tlc` below is
+`java -cp tla2tools.jar tlc2.TLC`). Two configurations cover one module:
 
 ```
-timeout 150 java -cp tla2tools.jar tlc2.TLC -config native_studio.cfg native_studio.tla -workers 4
+timeout 600 tlc -config docs/specs/native_studio.cfg docs/specs/native_studio.tla -workers 4 -nowarning
+timeout 600 tlc -config docs/specs/native_studio_full.cfg docs/specs/native_studio.tla -simulate num=40 -depth 100 -workers 1 -nowarning
 ```
 
-`timeout` matters: the model is finite but wide, and an unbounded run goes on for a long time.
+The first is the exhaustive breadth-first check of the small model; the second is a random simulation of
+40 traces, up to 100 steps each, through the full model. `timeout` matters for the first: the state graph is
+finite but wide (see Result), and an unbounded run goes on for a long time. TLC writes a `states/` directory
+where it runs; delete it afterwards.
 
 ## What the model covers
 
@@ -32,16 +37,25 @@ A mutating action pushes the pre-step snapshot onto `undo` only when no gesture 
 gesture has not pushed yet (`Mutation`); a gesture therefore produces one undo step. `Push` drops the
 oldest snapshot past `MaxUndo`.
 
+`dirty` is not written by any action: `saved` is `NoSaved` until `MarkSaved` or `LoadSidecar` records the
+documents, and `Next` derives `dirty'` from `docs'` and `saved'`. `ClipTo` only filters keyframes to the
+kept range: every keyframe value in the model is 0, so the value a real cut bakes at its boundary cannot be
+told from the hold, and that property is the TypeScript checker's.
+
 ## The model bound
 
 `CONSTRAINT Constraint` keeps the state graph finite and small: at most `MaxLayers` layers over both
 compositions, one marker, one snapshot in `undo` and `redo` together, at most four issued ids, a
 clipboard of at most one layer, one keyframe entry, one transition, at most two "non-default" layer
 attributes plus keyframes and transitions together, a frame of at most 1 with at most one transport or
-view setting changed, and the view fixed. The constants are `MaxFrames = 4`, `MaxLayers = 2`,
-`MaxUndo = 1`, `Ids = {a, b, c, d}`. These bounds are a property of the model, not of the
-implementation; the TypeScript checker explores the full contract (six frames, two compositions, 256
-layers, every parameter domain) instead.
+view setting changed, and the view fixed. `native_studio.cfg` sets `MaxFrames = 2`, `MaxLayers = 2`,
+`MaxUndo = 1`, `Ids = {"a", "b", "c"}` and `Model = "small"`; `native_studio_full.cfg` sets `MaxFrames = 4`, `Ids = {"a", "b", "c", "d"}`
+and `Model = "full"`. `Model = "small"` narrows the domains (one
+rotation beyond 0, linear easing, the `x` property, the left edge, the up direction, the fade transition)
+and tightens the constraint (a selection of at most one layer, an empty clipboard, no markers, split pieces
+of different lengths, one gesture push, rate 1, a budget of one). These bounds are a property of the model,
+not of the implementation; the TypeScript checker explores the full contract (six frames, two compositions,
+256 layers, every parameter domain) instead.
 
 ## Invariants
 
@@ -68,25 +82,38 @@ layers, every parameter domain) instead.
    small; `state.test.tsx` proves the property over the real JSON (parse, re-serialise, and
    `evalLayerAtFrame` equality over every frame).
 10. `GesturePushed`: a gesture pushes at most one snapshot (the gesture record counts its pushes).
+11. `DirtyDerived`: `dirty = DirtyOf(docs, saved)`, true iff some document holds a layer or a marker while
+    nothing is saved, and iff `docs # saved` afterwards. An undo back to the saved documents cleans, a
+    redo dirties, and a selection never dirties.
 
 ## Result
 
-With this configuration TLC does not finish in 150 s. Its last bounded run (the command above, alarm at
-150 s) had found 217,518 distinct states with 208,989 still queued and no invariant or property
-violated in what it explored:
+Both runs below were taken on the final module (TLC2 20261215.015602, 2026-12-16 03:35–03:45).
+
+Exhaustive breadth-first search of the small model (`native_studio.cfg`, 6 workers, alarm at 600 s): it does
+not exhaust the graph in ten minutes. Every state it reached satisfied all eleven properties; the last
+progress line before the alarm was
 
 ```
-Finished computing initial states: 2 distinct states generated at 2026-12-16 01:23:33.
-Progress(5) at 2026-12-16 01:23:36: 15,707 states generated (15,707 s/min), 7,786 distinct states found (7,786 ds/min), 7,509 states left on queue.
-Progress(6) at 2026-12-16 01:24:36: 348,757 states generated (333,050 s/min), 124,678 distinct states found (116,892 ds/min), 119,691 states left on queue.
-Progress(6) at 2026-12-16 01:25:36: 648,124 states generated (299,367 s/min), 217,518 distinct states found (92,840 ds/min), 208,989 states left on queue.
+Progress(10) at 2026-12-16 03:44:57: 6,980,655 states generated (698,792 s/min), 536,170 distinct states found (41,194 ds/min), 399,465 states left on queue.
 ```
 
-So the spec has no completed "Model checking completed" run; what is established is narrower. Each of the
-ten properties was seen to fail once on a mutated copy of the module (TLC reports `Invariant X is
-violated`, or `Action property X is violated` for the two step properties, within seconds), so TLC does
-check all ten on every state and transition it generates. The full-contract evidence is the
-TypeScript checker below.
+No `Invariant … is violated` or `Action property … is violated` line appeared. The graph is wide because the
+state carries its own undo snapshot, so every combination of a document, a selection, a transport setting, a
+gesture and a snapshot of each is a distinct state; the bound above keeps it finite, not small.
+
+Random simulation of the full model (`native_studio_full.cfg`, 40 traces of up to 100 steps, one worker):
+
+```
+The number of states generated: 187566
+Finished in 02min 09s at (2026-12-16 03:38:03)
+```
+
+No property was violated on any of the 187,566 states. Each of the eleven properties was also seen to fail
+once on a mutated copy of the module (`DirtyDerived` on a copy whose `Next` leaves `dirty` alone; TLC reports
+`Invariant X is violated`, or `Action property X is violated` for the two step properties, within seconds), so
+TLC does check all eleven on every state and transition it generates. The full-contract evidence is the
+TypeScript checker below, which runs the real reducer.
 
 ## The executable mirror
 
@@ -94,16 +121,20 @@ TypeScript checker below.
 cd crates/nsh-motion/tests/studio && nsh test state.test.tsx
 ```
 
-runs 40 tests: the reducer rules one by one (no-op cases return the same object), the fixture parse,
+runs 48 tests: the reducer rules one by one (no-op cases return the same object), the fixture parse,
 serialisation and TSX export, the store against a real `createPlayer` and against the harness app, and
 the model checker: a breadth-first explorer over a six-frame, two-composition domain plus a random
 walker seeded with 20261215 that applies every action type (locked layers, boundary frames, empty and
 multi selections, split-then-undo-then-redo chains, 30% undo/redo steps, paste with empty and full
 clipboards, markers, keyframes at 0 and `duration`, transitions, drag gestures). After every transition
-it checks the invariants above plus the behavioural forms: `UNDO` of a mutation restores the pushed
-snapshot exactly and `REDO` restores the mutation, a mutation after `UNDO` empties `redo`, locked layers
-are untouched except through the exempt actions, splits conserve their clip, and the sidecar round trip
-re-evaluates every layer identically. It prints
+it checks the invariants above (including `dirty === derived` and the type of `saved`) plus the
+behavioural forms: `UNDO` of a mutation restores the pushed snapshot exactly and `REDO` restores the
+mutation, a mutation after `UNDO` empties `redo`, locked layers are untouched except through the exempt
+actions, splits conserve their clip, the sidecar round trip re-evaluates every layer identically, and
+after every `SPLIT_CLIP_AT`, `TRIM_CLIP_START` and `TRIM_CLIP_END` each keyframed property of a piece
+evaluates as the original layer did at every integer frame of the piece when its keys are linear (within
+1e-9), and otherwise at the original keyframes and at the cut, where the two pieces of a split meet. It
+prints
 
 ```
 TLA_MODEL_CHECKER transitions=<N> bfs=<n1> random=<n2> actions=<per-type counts JSON>

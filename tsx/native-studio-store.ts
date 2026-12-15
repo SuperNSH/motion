@@ -67,7 +67,7 @@ type Internals = {
 const internals = new WeakMap<StudioStore, Internals>();
 
 function studioPaths(): StudioPaths {
-  const raw = (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio;
+  const raw = (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths;
   const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
   const text = (value: unknown): string | null => (typeof value === "string" && value.length > 0 ? value : null);
   return { entry: text(record.entry), sidecar: text(record.sidecar) };
@@ -75,6 +75,17 @@ function studioPaths(): StudioPaths {
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+export function mp4StatusText(status: Mp4Status, message: string | null): string | null {
+  if (status === "idle" || message === null) return null;
+  if (status === "rendering") return `Rendering ${message}`;
+  if (status === "done") return `Exported ${message}`;
+  return `Export failed: ${message}`;
+}
+
+function pristine(state: StudioState): boolean {
+  return !state.dirty && state.nextId === 1 && state.selectedIds.length === 0 && state.undoStack.length === 0 && state.redoStack.length === 0;
 }
 
 async function readFile(path: string): Promise<string> {
@@ -224,11 +235,15 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
     mp4Message,
   });
   if (options.load !== false) {
-    // why: the dev host renders the window before the entry module's body runs, so the wrapper's paths are read in a later microtask.
-    queueMicrotask(() => {
-      const path = untracked(store.sidecarPath);
-      if (path !== null) void loadFrom(store, path);
-    });
+    const path = store.sidecarPath();
+    if (path !== null) void loadFrom(store, path);
+    else {
+      // why: the dev host renders the window before the entry module's body runs, so the wrapper's paths are read in a later microtask.
+      queueMicrotask(() => {
+        const late = store.sidecarPath();
+        if (late !== null) void loadFrom(store, late);
+      });
+    }
   }
   return store;
 }
@@ -242,6 +257,11 @@ async function loadFrom(store: StudioStore, path: string): Promise<void> {
   if (io === undefined) return;
   try {
     const text = await io.read(path);
+    if (!pristine(untracked(store.state))) {
+      io.loadError.set(`edits began before ${path} loaded; save and reopen to merge it`);
+      io.loadStatus.set("error");
+      return;
+    }
     store.dispatch({ type: "LOAD_SIDECAR", json: text });
     io.loadError.set(null);
     io.loadStatus.set("loaded");

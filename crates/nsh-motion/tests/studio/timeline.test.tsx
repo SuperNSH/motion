@@ -246,3 +246,48 @@ test("a split clip keeps its transition and keyframe badges", async () => {
   expect(app.accessibility("id:keyframes-layer-1")?.label).toBe("Keyframes of Text 1: x 1");
   await shot(app, "timeline-split");
 });
+
+test("a lane's press, razor and trim only consider that row's clip, and the ruler seeks above clips", async () => {
+  const app = await timeline();
+  await app.press("label:Add sidecar stack");
+  expect(text(app, "id:harness-names")).toBe("Title,Bar,Star,Arrow");
+  const ruler = app.layout("id:ruler")!;
+  const x = (frame: number): number => Math.round((frame / 60) * ruler.width);
+  const centre = (id: string): Promise<void> => app.press(`id:clip-${id}`, { position: { x: x(30), y: 12 } });
+  await centre("layer-2");
+  expect(text(app, "id:harness-selection")).toBe("layer-2");
+  await centre("layer-3");
+  expect(text(app, "id:harness-selection")).toBe("layer-3");
+  await app.press("label:Razor tool");
+  await centre("layer-1");
+  expect([from(app, "1"), span(app, "1"), from(app, "5"), span(app, "5"), text(app, "id:harness-names"), text(app, "id:harness-selection")]).toEqual([0, 30, 30, 30, "Title,Title 2,Bar,Star,Arrow", "layer-5"]);
+  expect([from(app, "4"), span(app, "4")]).toEqual([20, 20]);
+  await app.press("label:Select tool");
+  await app.drag("id:clip-layer-2-end", { x: -100 });
+  const frames = (px: number): number => Math.round((px / ruler.width) * 60);
+  expect([from(app, "2"), span(app, "2"), text(app, "id:harness-selection")]).toEqual([10, 40 - frames(100), "layer-2"]);
+  expect([from(app, "1"), span(app, "1"), from(app, "3"), span(app, "3")]).toEqual([0, 30, 0, 60]);
+  for (const y of [4, 10, 16, 19]) {
+    await app.press("id:ruler", { position: { x: x(45), y } });
+    expect([y, text(app, "id:harness-frame"), text(app, "id:harness-selection")]).toEqual([y, "45", "layer-2"]);
+  }
+  await shot(app, "lanes");
+});
+
+test("a locked clip can be selected in the timeline but not moved, and the Out button highlights", async () => {
+  const app = await timeline();
+  await app.press("label:Add text layer");
+  await app.press("label:Lock layer 1");
+  await app.press("label:Clear selection");
+  expect([layer(app, "1").includes("l:1"), text(app, "id:harness-selection")]).toEqual([true, ""]);
+  await app.press("id:clip-layer-1", { position: { x: 100, y: 12 } });
+  expect(text(app, "id:harness-selection")).toBe("layer-1");
+  const undo = text(app, "id:harness-undo");
+  await app.drag("id:clip-layer-1", { x: 40 });
+  expect([from(app, "1"), text(app, "id:harness-undo")]).toEqual([0, undo]);
+  await app.press("label:Seek 30");
+  await app.press("label:Set out point at the playhead");
+  expect([text(app, "id:harness-out"), app.accessibility("label:Set out point at the playhead")?.selected]).toEqual(["30", true]);
+  await app.press("label:Clear marks");
+  expect(app.accessibility("label:Set out point at the playhead")?.selected).not.toBe(true);
+});

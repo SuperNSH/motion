@@ -1,12 +1,14 @@
-import { Scroll, Text, View, signal, type Signal } from "nsh";
+import { Scroll, Text, View, effect, signal, untracked, type JSX, type Signal } from "nsh";
 import { Input } from "nsh/base";
 
 import { previewSequences } from "./host";
 import { timecode } from "./playback";
-import { copyStudioTsx, exportStudioMp4, outputSuggestions, saveStudioSidecar, type StudioStore } from "./native-studio-store";
+import { copyStudioTsx, exportStudioMp4, mp4StatusText, outputSuggestions, saveStudioSidecar, type Mp4Status, type StudioStore } from "./native-studio-store";
 import {
   DEFAULT_TRANSITION,
   exportStudioTsx,
+  MAX_TRANSITION,
+  sample,
   STUDIO_FONT_FAMILIES,
   type KeyframeProp,
   type StudioAlign,
@@ -61,6 +63,8 @@ const TEXT_STYLE = { color: INK.text, fontSize: 12 } as const;
 const CARD_STYLE = { gap: 6, padding: 8, borderRadius: 6, backgroundColor: INK.card } as const;
 const ROW_STYLE = { flexDirection: "row", alignItems: "center", gap: 8, padding: 8, borderRadius: 6, backgroundColor: INK.card, cursor: "pointer" } as const;
 const PREVIEW_LINES = 40;
+const TAB_CONTENT = { padding: 12, gap: 14 } as const;
+const MP4_COLOR: Record<Mp4Status, string> = { idle: INK.muted, rendering: INK.muted, done: INK.emerald, error: INK.rose };
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -74,26 +78,48 @@ function only<T>(items: T[]): T[] {
   return items.length === 1 ? items : [];
 }
 
+function TabScroll(props: { children: JSX.Element }) {
+  return (
+    <Scroll style={{ flex: 1 }} contentStyle={TAB_CONTENT}>
+      {props.children}
+    </Scroll>
+  );
+}
+
 export function StudioSidebar(props: { store: StudioStore }) {
   const store = props.store;
   const copyStatus = signal("");
   return (
     <View style={{ ...PANEL_STYLE, width: 300, overflow: "hidden" }}>
       <StudioTabs tabs={TABS} active={store.activeTab} onSelect={(tab) => store.dispatch({ type: "SET_TAB", tab })} />
-      <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 14 }}>
-        <If when={store.activeTab() === "inspector"}>
-          {() => <InspectorTab store={store} />}
-        </If>
-        <If when={store.activeTab() === "animate"}>
-          {() => <AnimateTab store={store} />}
-        </If>
-        <If when={store.activeTab() === "layers"}>
-          {() => <LayersTab store={store} />}
-        </If>
-        <If when={store.activeTab() === "project"}>
-          {() => <ProjectTab store={store} copyStatus={copyStatus} />}
-        </If>
-      </Scroll>
+      <If when={store.activeTab() === "inspector"}>
+        {() => (
+          <TabScroll>
+            <InspectorTab store={store} />
+          </TabScroll>
+        )}
+      </If>
+      <If when={store.activeTab() === "animate"}>
+        {() => (
+          <TabScroll>
+            <AnimateTab store={store} />
+          </TabScroll>
+        )}
+      </If>
+      <If when={store.activeTab() === "layers"}>
+        {() => (
+          <TabScroll>
+            <LayersTab store={store} />
+          </TabScroll>
+        )}
+      </If>
+      <If when={store.activeTab() === "project"}>
+        {() => (
+          <TabScroll>
+            <ProjectTab store={store} copyStatus={copyStatus} />
+          </TabScroll>
+        )}
+      </If>
     </View>
   );
 }
@@ -176,6 +202,25 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
   const rounded = () => l().kind === "badge" || l().shape === "rect";
   const color = () => (l().kind === "shape" ? (l().box?.fill ?? "#000000") : (l().text?.color ?? "#ffffff"));
   const applyColor = (swatch: string) => patch(l().kind === "shape" ? { box: { fill: swatch } } : { text: { color: swatch } });
+  const nameDraft = signal(l().name);
+  const textDraft = signal(l().text?.text ?? "");
+  const restoreDrafts = (): void => {
+    nameDraft.set(l().name);
+    textDraft.set(l().text?.text ?? "");
+  };
+  // why: nsh re-runs an effect for every signal it reads, so the drafts are read untracked or a cleared field would refill at once.
+  effect(() => {
+    const name = l().name;
+    untracked(() => {
+      if (nameDraft() !== name) nameDraft.set(name);
+    });
+  });
+  effect(() => {
+    const text = l().text?.text;
+    untracked(() => {
+      if (text !== undefined && textDraft() !== text) textDraft.set(text);
+    });
+  });
   return (
     <>
       <Row style={{ gap: 8 }}>
@@ -183,11 +228,15 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
         <Input
           testID="inspector-name"
           accessibilityLabel="Layer name"
-          value={l().name}
+          value={nameDraft()}
+          maxLength={80}
           style={{ ...INPUT_STYLE, flex: 1, height: 28, minWidth: 0 }}
           onChange={(e) => {
-            if (e.value.length >= 1) patch({ name: e.value });
+            nameDraft.set(e.value);
+            if (e.value !== "") patch({ name: e.value });
           }}
+          onBlur={restoreDrafts}
+          onSubmit={restoreDrafts}
         />
         <StudioSwitch label="Layer visible" checked={() => l().visible} onChange={(visible) => patch({ visible })} />
       </Row>
@@ -210,12 +259,16 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             <Input
               testID="inspector-text"
               accessibilityLabel="Layer text"
-              value={l().text?.text ?? ""}
+              value={textDraft()}
               placeholder="Text"
+              maxLength={4000}
               style={INPUT_STYLE}
               onChange={(e) => {
+                textDraft.set(e.value);
                 if (e.value !== "") patch({ text: { text: e.value } });
               }}
+              onBlur={restoreDrafts}
+              onSubmit={restoreDrafts}
             />
             <ChipRow>
               {TEXT_PRESETS.map(([title, preset]) => (
@@ -357,15 +410,16 @@ function KeyframeCard(props: { store: StudioStore; layer: () => StudioLayer; pro
   const prop = props.prop;
   const list = () => l().keyframes[prop] ?? [];
   const at = () => clamp(Math.round(store.state().frame - l().from), 0, l().duration);
+  const sampled = () => sample(list(), at(), l()[prop]);
   const toggle = () => {
     const frame = at();
     if (list().some((keyframe) => keyframe.frame === frame)) store.dispatch({ type: "DELETE_KEYFRAME", id: l().id, prop, frame });
-    else store.dispatch({ type: "SET_KEYFRAME", id: l().id, prop, frame, value: l()[prop] });
+    else store.dispatch({ type: "SET_KEYFRAME", id: l().id, prop, frame, value: sampled() });
   };
   return (
     <View style={CARD_STYLE}>
       <Row style={{ justifyContent: "space-between" }}>
-        <Text style={{ color: INK.text, fontSize: 12, fontWeight: 600, ...TABULAR }}>{`${prop} ${formatNumber(l()[prop])}`}</Text>
+        <Text style={{ color: INK.text, fontSize: 12, fontWeight: 600, ...TABULAR }}>{`${prop} ${formatNumber(sampled())}`}</Text>
         <StudioButton label={`Toggle keyframe on ${prop}`} selected={() => list().some((keyframe) => keyframe.frame === at())} onPress={toggle}>
           {`Keyframe ${prop}`}
         </StudioButton>
@@ -416,7 +470,7 @@ function TransitionCard(props: { store: StudioStore; layer: () => StudioLayer; e
       <If when={current() !== null}>
         {() => (
           <>
-            <Field id={`${edge}-duration`} label={`${title} length`} min={1} max={60} step={1} value={() => current()?.duration ?? DEFAULT_TRANSITION} onChange={(duration) => change({ duration: Math.round(duration) })} />
+            <Field id={`${edge}-duration`} label={`${title} length`} min={1} max={MAX_TRANSITION} step={1} value={() => current()?.duration ?? DEFAULT_TRANSITION} onChange={(duration) => change({ duration: Math.round(duration) })} />
             <ChipRow>
               {EASINGS.map((easing) => (
                 <StudioButton label={`${title} easing ${easing}`} selected={() => current()?.easing === easing} onPress={() => change({ easing })}>
@@ -528,11 +582,8 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
   const duration = () => store.comp()?.duration ?? 0;
   const tsx = () => exportStudioTsx(store.state());
   const preview = () => tsx().split("\n").slice(0, PREVIEW_LINES).join("\n");
-  const mp4Line = () => {
-    const message = store.mp4Message();
-    if (store.mp4Status() === "idle" || message === null) return "";
-    return store.mp4Status() === "rendering" ? `Rendering ${message}` : message;
-  };
+  const mp4Line = () => mp4StatusText(store.mp4Status(), store.mp4Message());
+  const exportError = signal("");
   const saveError = () => (store.saveStatus() === "error" ? (store.saveError() ?? "") : "");
   const status = () => {
     if (store.loadStatus() === "error") return { text: "Not loaded", color: INK.rose };
@@ -546,7 +597,15 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
   };
   const exportMp4 = () => {
     const target = outputSuggestions(store)[0];
-    if (target !== undefined) void exportStudioMp4(store, target).catch(() => {});
+    if (target === undefined) return;
+    exportError.set("");
+    void saveStudioSidecar(store).then(() => {
+      if (store.saveStatus() === "error") {
+        exportError.set(`Export needs the sidecar: ${store.saveError() ?? "unknown error"}`);
+        return;
+      }
+      return exportStudioMp4(store, target).catch(() => {});
+    });
   };
   return (
     <>
@@ -591,8 +650,19 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
           </StudioButton>
         </ChipRow>
         <Text style={{ color: INK.muted, fontSize: 11, numberOfLines: 1 }}>{props.copyStatus()}</Text>
-        <If when={mp4Line() !== ""}>
-          {() => <Text style={{ color: INK.muted, fontSize: 11, numberOfLines: 3 }}>{mp4Line()}</Text>}
+        <If when={mp4Line() !== null}>
+          {() => (
+            <Text testID="project-mp4" style={{ color: MP4_COLOR[store.mp4Status()], fontSize: 11, numberOfLines: 3 }}>
+              {mp4Line()}
+            </Text>
+          )}
+        </If>
+        <If when={exportError() !== ""}>
+          {() => (
+            <Text testID="project-export-error" style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>
+              {exportError()}
+            </Text>
+          )}
         </If>
       </Section>
       <Section title="TSX preview">

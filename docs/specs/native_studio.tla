@@ -1,7 +1,7 @@
 ---- MODULE native_studio ----
 EXTENDS Reals, Sequences, FiniteSets, TLC
 
-CONSTANT MaxFrames, MaxLayers, MaxUndo, Ids
+CONSTANT MaxFrames, MaxLayers, MaxUndo, Ids, Model
 
 Kinds == {"text"}
 Tools == {"select", "hand"}
@@ -24,12 +24,13 @@ Positions == {0, 1}
 Sizes == {1}
 Opacities == {0, 1}
 Values == {0}
-Rotations == {0, 90, 360}
-Easings == {"linear", "spring"}
-Props == {"x", "opacity"}
-Edges == {"left", "top"}
-Directions == {"up", "front"}
-Transitions == {"fade", "slideUp"}
+Small == Model = "small"
+Rotations == IF Small THEN {0, 90} ELSE {0, 90, 360}
+Easings == IF Small THEN {"linear"} ELSE {"linear", "spring"}
+Props == IF Small THEN {"x"} ELSE {"x", "opacity"}
+Edges == IF Small THEN {"left"} ELSE {"left", "top"}
+Directions == IF Small THEN {"up"} ELSE {"up", "front"}
+Transitions == IF Small THEN {"fade"} ELSE {"fade", "slideUp"}
 TransitionDurations == {1}
 Keyframes == {[frame |-> f, value |-> v, easing |-> e] : f \in 0..MaxFrames, v \in Values, e \in Easings}
 EmptyKeyframes == [p \in Props |-> <<>>]
@@ -38,6 +39,7 @@ MissingLayer == [id |-> "none", kind |-> "text", locked |-> FALSE, visible |-> T
                   x |-> 0, y |-> 0, w |-> 1, h |-> 1, rotation |-> 0, opacity |-> 1,
                   keyframes |-> EmptyKeyframes, transitionIn |-> NoTransition, transitionOut |-> NoTransition]
 MissingSnapshot == [comp |-> "none", layers |-> <<>>, selected |-> {}, markers |-> <<>>]
+NoSaved == [none |-> TRUE]
 TransitionRecs == {NoTransition} \union {[kind |-> k, duration |-> d, easing |-> e] : k \in Transitions, d \in TransitionDurations, e \in Easings}
 Markers == {[frame |-> f, label |-> l] : f \in Frames, l \in Labels}
 Zooms == {0, 1}
@@ -89,13 +91,13 @@ ClipKf(kf, lo, hi) == [p \in Props |-> ClipTo(kf[p], lo, hi)]
 NormalizeRotation(r) == IF r <= -360 THEN 360 ELSE IF r < 0 THEN r + 360 ELSE IF r >= 360 THEN 360 ELSE r
 
 VARIABLES comps, active, docs, selected, frame, playing, loop, rate, inFrame, outFrame, tool, zoom, pan,
-          clipboard, undo, redo, dirty, nextId, gesture, lastSplit
+          clipboard, undo, redo, dirty, saved, nextId, gesture, lastSplit
 
 vars == <<comps, active, docs, selected, frame, playing, loop, rate, inFrame, outFrame, tool, zoom, pan,
-          clipboard, undo, redo, dirty, nextId, gesture, lastSplit>>
+          clipboard, undo, redo, dirty, saved, nextId, gesture, lastSplit>>
 Transport == <<frame, playing, loop, rate, inFrame, outFrame>>
 View == <<tool, zoom, pan>>
-Core == <<active, docs, selected, clipboard, undo, redo, dirty, nextId, gesture>>
+Core == <<active, docs, selected, clipboard, undo, redo, saved, nextId, gesture>>
 
 Pick == [comp |-> active, layers |-> docs[active].layers, selected |-> selected, markers |-> docs[active].markers]
 
@@ -115,6 +117,8 @@ MarkersOk(ms) == \A i \in 1..Len(ms) : ms[i].frame \in Frames /\ ms[i].label \in
              /\ \A a, b \in 1..Len(ms) : a < b => ms[a].frame < ms[b].frame
 IsSnapshot(s) == s.comp \in Comps /\ \A l \in LayerSet(s.layers) : IsLayer(l)
                  /\ s.selected \in SUBSET Ids /\ s.markers \in Seq(Markers)
+IsSaved(s) == IF s = NoSaved THEN TRUE ELSE (DOMAIN s) = Comps /\ \A cid \in Comps : (DOMAIN s[cid]) = {"layers", "markers"} /\ IsDoc(s[cid])
+DirtyOf(d, s) == IF s = NoSaved THEN \E cid \in Comps : d[cid].layers # <<>> \/ d[cid].markers # <<>> ELSE d # s
 IsSplit(r) == (DOMAIN r) = {"recorded", "orig", "left", "right"} /\ r.recorded \in BOOLEAN
           /\ (~r.recorded \/ (IsLayer(r.orig) /\ IsLayer(r.left) /\ IsLayer(r.right)))
 NoSplit == [recorded |-> FALSE, orig |-> MissingLayer, left |-> MissingLayer, right |-> MissingLayer]
@@ -147,7 +151,7 @@ TypeOK ==
   /\ \A l \in LayerSet(clipboard) : IsLayer(l)
   /\ \A s \in AllSnapshots : IsSnapshot(s)
   /\ Len(undo) <= MaxUndo /\ Len(redo) <= MaxUndo
-  /\ dirty \in BOOLEAN /\ nextId \in 1..Cardinality(Ids) + 1 /\ gesture \in Gesture
+  /\ dirty \in BOOLEAN /\ IsSaved(saved) /\ nextId \in 1..Cardinality(Ids) + 1 /\ gesture \in Gesture
   /\ Ids = {IdOrder[i] : i \in 1..Cardinality(Ids)}
   /\ IsSplit(lastSplit)
   /\ \A cid \in Comps : \A l \in LayerSet(docs[cid].layers) : Rank(l.id) < nextId
@@ -166,10 +170,11 @@ ClipSplitConservation ==
      /\ lastSplit.left.id # lastSplit.right.id
 
 GesturePushed == ~gesture.active \/ gesture.pushes <= 1
+DirtyDerived == dirty = DirtyOf(docs, saved)
 
 AllKeyframeEntries == UNION {UNION {UNION { {<<cid, l.id, p, i>> : i \in 1..Len(l.keyframes[p])} : p \in Props} : l \in LayerSet(docs[cid].layers)} : cid \in Comps}
 AllTransitionEntries == UNION {UNION {{<<cid, l.id, t>> : t \in {u \in {l.transitionIn, l.transitionOut} : u # NoTransition}} : l \in LayerSet(docs[cid].layers)} : cid \in Comps}
-NonDefaultIn(ls) == {m \in LayerSet(ls) : m.x # 0 \/ m.y # 0 \/ m.locked \/ ~m.visible \/ m.rotation # 0 \/ m.opacity # 1}
+NonDefaultIn(ls) == {m \in LayerSet(ls) : m.from # 0 \/ m.duration # 1 \/ m.x # 0 \/ m.y # 0 \/ m.locked \/ ~m.visible \/ m.rotation # 0 \/ m.opacity # 1}
 NonDefaultLayers == UNION { {<<cid, l.id>> : l \in NonDefaultIn(docs[cid].layers)} : cid \in Comps }
 TransportFlags == (IF tool = "hand" THEN 1 ELSE 0) + (IF zoom = 1 THEN 1 ELSE 0) + (IF pan.x = 1 THEN 1 ELSE 0)
                 + (IF playing THEN 1 ELSE 0) + (IF loop THEN 1 ELSE 0) + (IF rate = 2 THEN 1 ELSE 0)
@@ -189,18 +194,21 @@ Constraint ==
   /\ frame + TransportFlags <= 1
   /\ tool = "select" /\ zoom = 0 /\ pan = [x |-> 0, y |-> 0]
   /\ Cardinality(AllKeyframeEntries) + Cardinality(AllTransitionEntries) + Cardinality(NonDefaultLayers)
-    + Cardinality(HiddenNonDefault) <= 2
+    + Cardinality(HiddenNonDefault) <= (IF Small THEN 1 ELSE 2)
+  /\ ~Small \/ ((Cardinality(selected) <= 1 /\ Len(clipboard) = 0 /\ MarkerCount = 0)
+                      /\ (~lastSplit.recorded \/ lastSplit.left.duration # lastSplit.right.duration)
+                      /\ gesture.pushes <= 1 /\ rate = 1)
 
 MutatePush ==
   /\ undo' = Push(undo, Pick)
   /\ redo' = <<>>
+  /\ saved' = saved
   /\ gesture' = (IF gesture.active THEN [gesture EXCEPT !.pushed = TRUE, !.pushes = @ + 1] ELSE GestureNone)
-  /\ dirty' = TRUE
 MutateCoalesce ==
   /\ undo' = undo
   /\ redo' = redo
   /\ gesture' = gesture
-  /\ dirty' = TRUE
+  /\ saved' = saved
 Mutation == IF (~gesture.active \/ ~gesture.pushed) THEN MutatePush ELSE MutateCoalesce
 
 SelectTool(t) == t \in Tools /\ tool' = t /\ UNCHANGED <<Transport, Core, zoom, pan>> /\ lastSplit' = NoSplit
@@ -209,12 +217,12 @@ SetPan(p) == p \in Pans \union {[x |-> 99, y |-> 0]} /\ pan' = (IF p \in Pans TH
 SelectLayer(id, extend) ==
   /\ id \in Ids /\ extend \in BOOLEAN /\ FindLayer(docs[active].layers, id) # MissingLayer
   /\ selected' = (IF extend THEN (IF id \in selected THEN selected \ {id} ELSE selected \union {id}) ELSE {id})
-  /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, dirty, nextId, gesture>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, saved, nextId, gesture>> /\ lastSplit' = NoSplit
 ToggleSelectLayer(id) ==
   /\ id \in Ids /\ FindLayer(docs[active].layers, id) # MissingLayer
   /\ selected' = IF id \in selected THEN selected \ {id} ELSE selected \union {id}
-  /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, dirty, nextId, gesture>> /\ lastSplit' = NoSplit
-ClearSelection == selected' = {} /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, dirty, nextId, gesture>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, saved, nextId, gesture>> /\ lastSplit' = NoSplit
+ClearSelection == selected' = {} /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, saved, nextId, gesture>> /\ lastSplit' = NoSplit
 
 AddLayer(kind, at) ==
   /\ kind \in Kinds /\ at \in Positions \X Positions
@@ -254,7 +262,7 @@ DeleteSelected ==
 CopySelected ==
   /\ LET IsTarget(L) == L \in Targets(docs[active].layers, selected)
      IN clipboard' = Filter(docs[active].layers, IsTarget)
-  /\ UNCHANGED <<Transport, View, active, docs, selected, undo, redo, dirty, nextId, gesture>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, docs, selected, undo, redo, saved, nextId, gesture>> /\ lastSplit' = NoSplit
 
 FreshCopies(sources, first) ==
   LET Copy(i, L) == [L EXCEPT !.id = FreshId(first + i - 1), !.x = Min(L.x + 1, 1), !.y = Min(L.y + 1, 1), !.locked = FALSE]
@@ -512,9 +520,8 @@ Undo ==
         /\ active' = snap.comp
         /\ docs' = [docs EXCEPT ![snap.comp] = [layers |-> snap.layers, markers |-> snap.markers]]
         /\ selected' = snap.selected
-  /\ dirty' = TRUE
   /\ gesture' = GestureNone
-  /\ UNCHANGED <<Transport, View, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, clipboard, nextId, saved>> /\ lastSplit' = NoSplit
 
 Redo ==
   /\ redo # <<>>
@@ -524,9 +531,8 @@ Redo ==
         /\ active' = snap.comp
         /\ docs' = [docs EXCEPT ![snap.comp] = [layers |-> snap.layers, markers |-> snap.markers]]
         /\ selected' = snap.selected
-  /\ dirty' = TRUE
   /\ gesture' = GestureNone
-  /\ UNCHANGED <<Transport, View, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, clipboard, nextId, saved>> /\ lastSplit' = NoSplit
 
 SwitchComp(cid) ==
   /\ cid \in Comps /\ cid # active
@@ -535,23 +541,23 @@ SwitchComp(cid) ==
   /\ frame' = Min(frame, CompFrames(cid) - 1)
   /\ inFrame' = (IF (inFrame # NoFrame /\ inFrame >= CompFrames(cid)) THEN CompFrames(cid) - 1 ELSE inFrame)
   /\ outFrame' = (IF (outFrame # NoFrame /\ outFrame >= CompFrames(cid)) THEN CompFrames(cid) - 1 ELSE outFrame)
-  /\ UNCHANGED <<playing, loop, rate, View, docs, clipboard, nextId, dirty>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<playing, loop, rate, View, docs, clipboard, nextId, saved>> /\ lastSplit' = NoSplit
 
 LoadSidecar ==
   /\ docs' = ParseAll(SerializeAll(docs))
-  /\ selected' = {} /\ undo' = <<>> /\ redo' = <<>> /\ dirty' = FALSE /\ gesture' = GestureNone
+  /\ selected' = {} /\ undo' = <<>> /\ redo' = <<>> /\ saved' = docs' /\ gesture' = GestureNone
   /\ nextId' = MaxRankInUse + 1
   /\ UNCHANGED <<Transport, View, active, clipboard>> /\ lastSplit' = NoSplit
 
-MarkSaved == dirty' = FALSE /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, nextId, gesture>> /\ lastSplit' = NoSplit
+MarkSaved == saved' = docs /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, nextId, gesture>> /\ lastSplit' = NoSplit
 BeginGesture ==
   /\ (~gesture.active \/ gesture.pushed)
   /\ gesture' = [active |-> TRUE, pushed |-> FALSE, pushes |-> 0]
-  /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, dirty, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, saved, nextId>> /\ lastSplit' = NoSplit
 EndGesture ==
   /\ gesture.active
   /\ gesture' = GestureNone
-  /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, dirty, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, saved, nextId>> /\ lastSplit' = NoSplit
 
 AnyAddLayer == \E kind \in Kinds : AddLayer(kind, <<0, 0>>)
 AnyUpdateLayer == \E id \in Ids : \E f \in PatchFields : \E v \in PatchValues(f) : UpdateLayer(id, f, v)
@@ -602,13 +608,11 @@ MutationConsistency ==
   IF (~gesture.active \/ ~gesture.pushed)
   THEN /\ undo' = Push(undo, Pick)
        /\ redo' = <<>>
-       /\ dirty'
        /\ (~gesture.active \/ gesture'.pushed)
   ELSE /\ undo' = undo
        /\ redo' = redo
-       /\ dirty'
-UndoRestores == undo' = Front(undo) /\ redo' = Push(redo, Pick) /\ PickOf(active', docs'[active'].layers, selected', docs'[active'].markers) = Top(undo) /\ ~gesture'.active /\ dirty'
-RedoRestores == redo' = Front(redo) /\ undo' = Push(undo, Pick) /\ PickOf(active', docs'[active'].layers, selected', docs'[active'].markers) = Top(redo) /\ ~gesture'.active /\ dirty'
+UndoRestores == undo' = Front(undo) /\ redo' = Push(redo, Pick) /\ PickOf(active', docs'[active'].layers, selected', docs'[active'].markers) = Top(undo) /\ ~gesture'.active
+RedoRestores == redo' = Front(redo) /\ undo' = Push(undo, Pick) /\ PickOf(active', docs'[active'].layers, selected', docs'[active'].markers) = Top(redo) /\ ~gesture'.active
 ResetClears == undo' = <<>> /\ redo' = <<>> /\ selected' = {} /\ ~gesture'.active
 UndoRedoExactInverse ==
   [][    (MutatingStep /\ MutationConsistency)
@@ -626,7 +630,7 @@ Step ==
   \/ AnyAddMarker \/ AnyDeleteMarker \/ AnySeek \/ SetIn \/ SetOut \/ ClearMarks \/ TogglePlay \/ AnySetRate
   \/ AnySetZoom \/ AnySetPan \/ Undo \/ Redo \/ ResetStep \/ MarkSaved \/ BeginGesture \/ EndGesture
 
-Next == Step /\ comps' = comps
+Next == Step /\ comps' = comps /\ dirty' = DirtyOf(docs', saved')
 
 
 Init ==
@@ -637,7 +641,7 @@ Init ==
   /\ frame = 0 /\ playing = FALSE /\ loop = FALSE /\ rate = 1
   /\ inFrame = NoFrame /\ outFrame = NoFrame
   /\ tool = "select" /\ zoom = 0 /\ pan = [x |-> 0, y |-> 0]
-  /\ clipboard = <<>> /\ undo = <<>> /\ redo = <<>> /\ dirty = FALSE
+  /\ clipboard = <<>> /\ undo = <<>> /\ redo = <<>> /\ dirty = FALSE /\ saved = NoSaved
   /\ nextId = 1 /\ gesture = GestureNone /\ lastSplit = NoSplit
 
 Spec == Init /\ [][Next]_vars

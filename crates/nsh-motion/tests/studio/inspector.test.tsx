@@ -216,8 +216,9 @@ test("the Animate tab toggles, eases and deletes keyframes and sets transitions"
   const x = Number(text(app, "id:x-value"));
   expect(x).toBeGreaterThanOrEqual(199);
   await app.press("label:Animate tab");
+  expect([app.shows("text:x 32"), app.shows(`text:x ${x}`)]).toEqual([true, false]);
   await app.press("label:Toggle keyframe on x");
-  expect([has(app, "1", "kf:x=2,y=0"), app.shows(`text:20 → ${x}`)]).toEqual([true, true]);
+  expect([has(app, "1", "kf:x=2,y=0"), app.shows("text:20 → 32")]).toEqual([true, true]);
   await app.press("label:Delete keyframe x at 0");
   expect([has(app, "1", "kf:x=1,y=0"), app.count("label:Delete keyframe x at 0")]).toEqual([true, 0]);
   expect(has(app, "1", "in:null")).toBe(true);
@@ -305,4 +306,94 @@ test("the Project tab shows the composition, the sidecar status, the TSX preview
   await app.press("label:Loop the preview");
   expect([checked(app, "Loop the preview"), text(app, "id:harness-loop")]).toEqual([true, "true"]);
   await shot(app, "project");
+});
+
+test("the text and name fields keep a draft: clearing then typing replaces the text, and an empty draft restores the layer's text on blur", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.clear("id:inspector-text");
+  await app.type("id:inspector-text", "Hello QA");
+  expect([app.value("id:inspector-text"), styleField(app, "1", "text")]).toEqual(["Hello QA", "Hello QA"]);
+  await app.clear("id:inspector-text");
+  expect([app.value("id:inspector-text"), styleField(app, "1", "text")]).toEqual(["", "Hello QA"]);
+  await app.type("id:inspector-text", "Title again");
+  expect([app.value("id:inspector-text"), styleField(app, "1", "text")]).toEqual(["Title again", "Title again"]);
+  await app.clear("id:inspector-text");
+  await app.submit("id:inspector-text");
+  expect([app.value("id:inspector-text"), styleField(app, "1", "text")]).toEqual(["Title again", "Title again"]);
+  await app.clear("id:inspector-name");
+  await app.type("id:inspector-name", "Hero");
+  expect([app.value("id:inspector-name"), styleField(app, "1", "name")]).toEqual(["Hero", "Hero"]);
+  await app.clear("id:inspector-name");
+  expect([app.value("id:inspector-name"), styleField(app, "1", "name")]).toEqual(["", "Hero"]);
+  await app.type("id:inspector-name", "Villain");
+  expect(styleField(app, "1", "name")).toBe("Villain");
+  await app.clear("id:inspector-name");
+  await app.submit("id:inspector-name");
+  expect([app.value("id:inspector-name"), styleField(app, "1", "name")]).toEqual(["Villain", "Villain"]);
+  for (let step = 0; step < 7; step++) await app.press("label:Undo");
+  expect([app.value("id:inspector-name"), styleField(app, "1", "name")]).toEqual(["Hero", "Hero"]);
+});
+
+test("the Animate tab shows the sampled value at the playhead and stores it when a keyframe is added", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Keyframe x 0 to 300");
+  await app.press("label:Seek 15");
+  await app.press("label:Animate tab");
+  expect([app.shows("text:Frame 15 · local 15"), app.shows("text:x 150")]).toEqual([true, true]);
+  await app.press("label:Toggle keyframe on x");
+  expect([has(app, "1", "kf:x=3,y=0"), app.shows("text:15 → 150")]).toEqual([true, true]);
+});
+
+test("each sidebar tab scrolls on its own, so a switch starts at the top", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  const tabs = app.layout("id:tab-inspector")!;
+  const top = tabs.y + tabs.height;
+  await app.press("label:Animate tab");
+  await app.scroll("label:Transition out fade", 400);
+  await app.press("label:Inspector tab");
+  const name = app.layout("id:inspector-name");
+  expect(name, "the name field is on screen").not.toBeNull();
+  expect([name!.clipped, name!.hidden, name!.y >= top, name!.y + name!.height <= 800]).toEqual([false, false, true, true]);
+  await app.scroll("label:Caption preset", 400);
+  await app.press("label:Animate tab");
+  const header = app.layout("text:Frame 0 · local 0");
+  expect(header, "the Animate tab starts at its top").not.toBeNull();
+  expect([header!.clipped, header!.y >= top]).toEqual([false, true]);
+});
+
+test("the transition length field spans MAX_TRANSITION", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Long transition in");
+  await app.press("label:Animate tab");
+  expect([text(app, "id:in-duration-value"), has(app, "1", "in:fade 180 easeOut")]).toEqual(["180", true]);
+  await dragSlider(app, "id:inspector-in-duration", "In length", 0.5);
+  expect([text(app, "id:in-duration-value"), has(app, "1", "in:fade 240 easeOut")]).toEqual(["240", true]);
+  await dragSlider(app, "id:inspector-in-duration", "In length", -1);
+  expect([text(app, "id:in-duration-value"), has(app, "1", "in:fade 1 easeOut")]).toEqual(["1", true]);
+});
+
+test("Export MP4 saves the sidecar first, refuses to spawn after a failed save and reports the export in words", async () => {
+  const app = await sidebar();
+  await app.press("label:Set export paths");
+  await app.press("label:Add text layer");
+  await app.clear("id:inspector-text");
+  await app.type("id:inspector-text", "Exported edit");
+  await app.press("label:Project tab");
+  expect([app.texts().some((t) => t === "/tmp/nsp-inspector/scene.studio.json"), app.enabled("label:Export an MP4 with the overlay")]).toEqual([true, true]);
+  await app.press("id:project-export");
+  await app.waitUntil(() => text(app, "id:harness-mp4").startsWith("error|"), { timeout: 5000 });
+  expect([text(app, "id:harness-save-log"), text(app, "id:harness-save-status")]).toEqual(["idle:Exported edit", "saved"]);
+  const failed = text(app, "id:project-mp4");
+  expect(failed.startsWith("Export failed: ") && failed.length > "Export failed: ".length + 3, failed).toBe(true);
+  expect(app.spanStyle(`text:${failed}`).color).toBe("#fb7185ff");
+  await app.press("label:Reset mp4 status");
+  await app.press("label:Fail saves");
+  await app.press("id:project-export");
+  await app.waitUntil(() => text(app, "id:project-export-error") !== "", { timeout: 5000 });
+  expect([text(app, "id:project-export-error"), app.spanStyle("text:Export needs the sidecar: disk full").color]).toEqual(["Export needs the sidecar: disk full", "#fb7185ff"]);
+  expect([app.count("id:project-mp4"), text(app, "id:harness-mp4"), text(app, "id:harness-save-status")]).toEqual([0, "idle|", "error"]);
 });

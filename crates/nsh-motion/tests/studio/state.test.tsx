@@ -4,6 +4,7 @@ import {
   copyStudioTsx,
   createStudioStore,
   exportStudioMp4,
+  mp4StatusText,
   outputSuggestions,
   resetMp4Status,
   saveStudioSidecar,
@@ -195,10 +196,12 @@ const REEL: S.StudioComp = { id: "reel", width: 1920, height: 1080, fps: 30, dur
 const STILL: S.StudioComp = { id: "still", width: 1920, height: 1080, fps: 30, duration: 60 };
 
 function studio(overrides: Partial<S.StudioState> = {}): S.StudioState {
+  const documents = overrides.documents ?? { reel: { layers: [], markers: [] }, still: { layers: [], markers: [] } };
   return S.initialStudioState({
     comps: [REEL, STILL],
     activeCompId: "reel",
-    documents: { reel: { layers: [], markers: [] }, still: { layers: [], markers: [] } },
+    documents,
+    saved: documents,
     ...overrides,
   });
 }
@@ -343,6 +346,8 @@ function checkInvariants(state: S.StudioState, label: string): void {
     if (suffix >= state.nextId) fail(`structural: nextId ${state.nextId} reuses layer-${suffix}`);
   }
   if (state.gesture !== null && typeof state.gesture.pushed !== "boolean") fail("TypeOK: gesture");
+  if (state.saved !== null && (typeof state.saved !== "object" || Object.values(state.saved).some((doc) => !Array.isArray(doc?.layers) || !Array.isArray(doc?.markers)))) fail("TypeOK: saved");
+  if (state.dirty !== derivedDirty(state)) fail("DirtyDerived: dirty does not match the documents against the saved ones");
 
   function comp_duration(id: string): number {
     return state.comps.find((comp) => comp.id === id)?.duration ?? 0;
@@ -370,6 +375,17 @@ const isId = (id: string): boolean => id.length >= 1 && id.length <= 64 && Array
 const pick = (state: S.StudioState): string => json([layersOf(state).map(layerJson), state.selectedIds, markersOf(state)]);
 const snapshotJson = (snapshot: S.StudioSnapshot): string => json([snapshot.layers.map(layerJson), snapshot.selectedIds, snapshot.markers]);
 const top = (stack: S.StudioSnapshot[]): S.StudioSnapshot | undefined => stack[stack.length - 1];
+
+function derivedDirty(state: S.StudioState): boolean {
+  const empty = { layers: [] as S.StudioLayer[], markers: [] as S.StudioMarker[] };
+  if (state.saved === null) return Object.values(state.documents).some((doc) => doc.layers.length > 0 || doc.markers.length > 0);
+  for (const id of new Set([...Object.keys(state.documents), ...Object.keys(state.saved)])) {
+    const doc = state.documents[id] ?? empty;
+    const saved = state.saved[id] ?? empty;
+    if (json(doc.layers.map(layerJson)) !== json(saved.layers.map(layerJson)) || json(doc.markers) !== json(saved.markers)) return true;
+  }
+  return false;
+}
 
 function verifyLocked(before: S.StudioState, action: S.StudioAction, after: S.StudioState, label: string): void {
   if (after === before) return;
@@ -411,6 +427,37 @@ function verifySplit(before: S.StudioState, action: S.StudioAction, after: S.Stu
     left.transitionIn?.kind === original.transitionIn?.kind &&
     right.transitionOut?.kind === original.transitionOut?.kind;
   if (!ok) throw new Error(`${label}: ClipSplitConservation failed`);
+}
+
+function verifyCurve(before: S.StudioState, action: S.StudioAction, after: S.StudioState, label: string): void {
+  const original = layersOf(before).find((layer) => layer.id === action.id);
+  if (original === undefined) throw new Error(`${label}: the cut layer is gone`);
+  const split = action.type === "SPLIT_CLIP_AT";
+  const pieces = layersOf(after).filter((layer) => layer.id === action.id || (split && layer.id === `layer-${before.nextId}`));
+  if (pieces.length === 0) throw new Error(`${label}: the cut produced no piece`);
+  const cut = split ? pieces[pieces.length - 1].from : action.type === "TRIM_CLIP_START" ? pieces[0].from : pieces[0].from + pieces[0].duration;
+  const value = (layer: S.StudioLayer, prop: S.KeyframeProp, frame: number): number => S.sample(layer.keyframes[prop], frame - layer.from, layer[prop]);
+  for (const prop of PROPS) {
+    const keys = original.keyframes[prop];
+    if (keys === undefined) continue;
+    const linear = keys.every((keyframe) => keyframe.easing === "linear");
+    for (const piece of pieces) {
+      const frames = new Set<number>([cut]);
+      if (linear) {
+        for (let frame = piece.from; frame < piece.from + piece.duration; frame++) frames.add(frame);
+      } else {
+        for (const keyframe of keys) {
+          const frame = keyframe.frame + original.from;
+          if (frame >= piece.from && frame < piece.from + piece.duration) frames.add(frame);
+        }
+      }
+      for (const frame of frames) {
+        if (Math.abs(value(piece, prop, frame) - value(original, prop, frame)) > 1e-9) {
+          throw new Error(`${label}: ${linear ? "ClipKeepsCurve" : "ClipKeepsKeys"} ${prop} of ${piece.id} at frame ${frame}: ${value(piece, prop, frame)} vs ${value(original, prop, frame)}`);
+        }
+      }
+    }
+  }
 }
 
 function verifyRoundTrip(state: S.StudioState, label: string): void {
@@ -495,6 +542,7 @@ function step(walk: Walk, before: S.StudioState, action: S.StudioAction): S.Stud
   checkInvariants(after, label);
   if (after === before) return after;
   verifyLocked(before, action, after, label);
+  if (action.type === "SPLIT_CLIP_AT" || action.type === "TRIM_CLIP_START" || action.type === "TRIM_CLIP_END") verifyCurve(before, action, after, label);
   if (action.type === "SPLIT_CLIP_AT") {
     walk.splits += 1;
     verifySplit(before, action, after, label);
@@ -712,7 +760,7 @@ const GENERATORS: Gen[] = [
 
 const breathe = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
-counted("TLA_MODEL_CHECKER: every transition keeps all nine invariants", async () => {
+counted("TLA_MODEL_CHECKER: every transition keeps every invariant", async () => {
   const walk: Walk = { counts: {}, transitions: 0, gestures: 0, pushes: 0, splits: 0, undoAfterUndo: 0 };
   const seen = new Set<string>();
   let queue: S.StudioState[] = [];
@@ -794,7 +842,7 @@ counted("initialStudioState, isStudioAction and isUndoable", () => {
   check(state).toEqual({
     comps: [], activeCompId: null, documents: {}, tool: "select", selectedIds: [], frame: 0, playing: false, loop: false, rate: 1,
     inFrame: null, outFrame: null, zoom: "fit", pan: { x: 0, y: 0 }, safeAreas: true, grid: false, activeTab: "inspector",
-    clipboard: [], undoStack: [], redoStack: [], dirty: false, nextId: 1, gesture: null,
+    clipboard: [], undoStack: [], redoStack: [], dirty: false, saved: null, nextId: 1, gesture: null,
   });
   check(S.isStudioAction({ type: "SEEK", frame: 3 })).toBe(true);
   check(S.isStudioAction({ type: "SEEK", frame: Number.NaN })).toBe(true);
@@ -893,7 +941,7 @@ counted("UPDATE_LAYER clamps every field, skips locked and missing layers and me
   const badShadow = S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { shadow: { color: "purple", x: 1, y: 2, blur: 3 } } });
   check(layersOf(badShadow)[0].shadow).toBeNull();
   const shrunk = layersOf(S.reduceStudio(withLayers([layer("a", "text", { keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 15, value: 1, easing: "linear" }] } })]), { type: "UPDATE_LAYER", id: "a", patch: { duration: 10 } }))[0];
-  check(shrunk.keyframes).toEqual({ x: [{ frame: 0, value: 0, easing: "linear" }] });
+  check(shrunk.keyframes).toEqual({ x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 10, value: 10 / 15, easing: "linear" }] });
   const huePatch = { y: [{ frame: 3, value: 2, easing: "spring" }, { frame: 1, value: 1, easing: "bounce" as S.StudioEasing }, { frame: 1, value: 5 } as unknown as S.Keyframe], hue: [] } as unknown as S.StudioKeyframes;
   const replaced = layersOf(S.reduceStudio(withLayers([shrunk]), { type: "UPDATE_LAYER", id: "a", patch: { keyframes: huePatch } }))[0];
   check(replaced.keyframes).toEqual({ y: [{ frame: 1, value: 5, easing: "linear" }, { frame: 3, value: 2, easing: "spring" }] });
@@ -1045,7 +1093,7 @@ counted("SPLIT_CLIP_AT conserves the clip and divides keyframes and transitions"
   const next = S.reduceStudio(base, { type: "SPLIT_CLIP_AT", id: "a", frame: 30 });
   check(layersOf(next).map((item) => [item.id, item.name, item.from, item.duration])).toEqual([["z", "z", 0, 20], ["a", "Clip", 10, 20], ["layer-9", "Clip 2", 30, 10], ["q", "q", 0, 20]]);
   const [left, right] = [layersOf(next)[1], layersOf(next)[2]];
-  check(left.keyframes).toEqual({ x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 20, value: 40, easing: "easeOut" }] });
+  check(left.keyframes).toEqual({ x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 20, value: 40, easing: "easeOut" }], opacity: [{ frame: 20, value: 0.5, easing: "linear" }] });
   check(right.keyframes).toEqual({ x: [{ frame: 0, value: 40, easing: "easeOut" }, { frame: 10, value: 60, easing: "linear" }], opacity: [{ frame: 5, value: 0.5, easing: "linear" }] });
   check([left.transitionIn, left.transitionOut, right.transitionIn, right.transitionOut]).toEqual([
     { kind: "fade", duration: 5, easing: "linear" }, null, null, { kind: "wipe", duration: 6, easing: "spring" },
@@ -1069,14 +1117,14 @@ counted("TRIM_CLIP_START, TRIM_CLIP_END and MOVE_CLIP clamp and keep keyframes i
   const base = withLayers([source, layer("b", "shape", { locked: true, from: 10, duration: 30 })]);
   const start = layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_START", id: "a", from: 20 }))[0];
   check([start.from, start.duration]).toEqual([20, 20]);
-  check(start.keyframes).toEqual({ x: [{ frame: 0, value: 1, easing: "linear" }, { frame: 19, value: 2, easing: "linear" }] });
+  check(start.keyframes).toEqual({ x: [{ frame: 0, value: 1, easing: "linear" }, { frame: 19, value: 2, easing: "linear" }], y: [{ frame: 20, value: 9, easing: "linear" }] });
   check(layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_START", id: "a", from: 500 }))[0]).toMatchObject({ from: 39, duration: 1 });
   check(layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_START", id: "a", from: -5 }))[0]).toMatchObject({ from: 0, duration: 40 });
   check(S.reduceStudio(base, { type: "TRIM_CLIP_START", id: "a", from: 10 })).toBe(base);
   check(S.reduceStudio(base, { type: "TRIM_CLIP_START", id: "b", from: 20 })).toBe(base);
   const end = layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 25 }))[0];
   check([end.from, end.duration]).toEqual([10, 15]);
-  check(end.keyframes).toEqual({ x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 10, value: 1, easing: "linear" }] });
+  check(end.keyframes).toEqual({ x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 10, value: 1, easing: "linear" }, { frame: 15, value: 1 + 5 / 19, easing: "linear" }], y: [{ frame: 15, value: 9, easing: "linear" }] });
   check(layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 500 }))[0]).toMatchObject({ from: 10, duration: 110 });
   check(layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 0 }))[0]).toMatchObject({ from: 10, duration: 1 });
   check(S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 40 })).toBe(base);
@@ -1086,6 +1134,49 @@ counted("TRIM_CLIP_START, TRIM_CLIP_END and MOVE_CLIP clamp and keep keyframes i
   check(layersOf(S.reduceStudio(base, { type: "MOVE_CLIP", id: "a", from: -3 }))[0].from).toBe(0);
   check(S.reduceStudio(base, { type: "MOVE_CLIP", id: "a", from: 10 })).toBe(base);
   check(S.reduceStudio(base, { type: "MOVE_CLIP", id: "b", from: 10 })).toBe(base);
+});
+
+counted("split and trim bake the sampled value at the cut so both pieces keep animating; between a baked and an original key the eased curve is re-parameterised from the cut", () => {
+  const linear = layer("a", "shape", { duration: 30, keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 30, value: 300, easing: "linear" }] } });
+  const xAt = (piece: S.StudioLayer, frame: number): number => S.sample(piece.keyframes.x, frame - piece.from, piece.x);
+  const [left, right] = layersOf(S.reduceStudio(withLayers([linear]), { type: "SPLIT_CLIP_AT", id: "a", frame: 15 }));
+  check(left.keyframes.x).toEqual([{ frame: 0, value: 0, easing: "linear" }, { frame: 15, value: 150, easing: "linear" }]);
+  check(right.keyframes.x).toEqual([{ frame: 0, value: 150, easing: "linear" }, { frame: 15, value: 300, easing: "linear" }]);
+  check([0, 7, 14].map((frame) => xAt(left, frame))).toEqual([0, 70, 140]);
+  check([15, 22, 30].map((frame) => xAt(right, frame))).toEqual([150, 220, 300]);
+  const start = layersOf(S.reduceStudio(withLayers([linear]), { type: "TRIM_CLIP_START", id: "a", from: 10 }))[0];
+  check([start.from, start.duration, start.keyframes.x]).toEqual([10, 20, [{ frame: 0, value: 100, easing: "linear" }, { frame: 20, value: 300, easing: "linear" }]]);
+  check(xAt(start, 10)).toBe(100);
+  const end = layersOf(S.reduceStudio(withLayers([linear]), { type: "TRIM_CLIP_END", id: "a", end: 20 }))[0];
+  check([end.duration, end.keyframes.x]).toEqual([20, [{ frame: 0, value: 0, easing: "linear" }, { frame: 20, value: 200, easing: "linear" }]]);
+  check(xAt(end, 19)).toBe(190);
+  const shorter = layersOf(S.reduceStudio(withLayers([linear]), { type: "UPDATE_LAYER", id: "a", patch: { duration: 12 } }))[0];
+  check([shorter.duration, shorter.keyframes.x![1]]).toEqual([12, { frame: 12, value: 120, easing: "linear" }]);
+  const eased = layer("e", "shape", { from: 5, duration: 30, keyframes: { x: [{ frame: 0, value: 0, easing: "easeIn" }, { frame: 30, value: 300, easing: "linear" }], opacity: [{ frame: 10, value: 0.5, easing: "linear" }] } });
+  const [eLeft, eRight] = layersOf(S.reduceStudio(withLayers([eased]), { type: "SPLIT_CLIP_AT", id: "e", frame: 20 }));
+  const cutValue = 300 * S.ease("easeIn", 0.5);
+  check([eLeft.keyframes.x![1], eRight.keyframes.x![0]]).toEqual([
+    { frame: 15, value: cutValue, easing: "linear" },
+    { frame: 0, value: cutValue, easing: "easeIn" },
+  ]);
+  check(xAt(eLeft, 20)).toBe(xAt(eRight, 20));
+  check([eLeft.keyframes.opacity, eRight.keyframes.opacity]).toEqual([[{ frame: 10, value: 0.5, easing: "linear" }], [{ frame: 0, value: 0.5, easing: "linear" }]]);
+  for (const frame of [20, 35]) expectClose(xAt(eRight, frame), xAt(eased, frame), `eased right at ${frame}`);
+  check(Math.abs(xAt(eRight, 27) - xAt(eased, 27))).toBeGreaterThan(1);
+  const held = layer("h", "shape", { duration: 40, keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 10, value: 100, easing: "linear" }] } });
+  const [hLeft, hRight] = layersOf(S.reduceStudio(withLayers([held]), { type: "SPLIT_CLIP_AT", id: "h", frame: 20 }));
+  check(hLeft.keyframes.x).toEqual([{ frame: 0, value: 0, easing: "linear" }, { frame: 10, value: 100, easing: "linear" }]);
+  check(hRight.keyframes.x).toEqual([{ frame: 0, value: 100, easing: "linear" }]);
+  const untouched = layersOf(S.reduceStudio(withLayers([held]), { type: "UPDATE_LAYER", id: "h", patch: { x: 7 } }))[0];
+  check(untouched.keyframes.x).toEqual(held.keyframes.x);
+  const late = layer("l", "shape", { duration: 40, keyframes: { x: [{ frame: 20, value: 50, easing: "linear" }, { frame: 30, value: 80, easing: "linear" }] } });
+  const [lLeft, lRight] = layersOf(S.reduceStudio(withLayers([late]), { type: "SPLIT_CLIP_AT", id: "l", frame: 15 }));
+  check(lLeft.keyframes.x).toEqual([{ frame: 15, value: 50, easing: "linear" }]);
+  check(lRight.keyframes.x).toEqual([{ frame: 5, value: 50, easing: "linear" }, { frame: 15, value: 80, easing: "linear" }]);
+  const capped = layer("c", "shape", { duration: 80, keyframes: { x: Array.from({ length: S.MAX_KEYFRAMES }, (_, i) => ({ frame: i, value: i, easing: "linear" as const })) } });
+  const [cappedLeft, cappedRight] = layersOf(S.reduceStudio(withLayers([capped]), { type: "SPLIT_CLIP_AT", id: "c", frame: 40 }));
+  check([cappedLeft.keyframes.x!.length, cappedLeft.keyframes.x!.at(-1), cappedRight.keyframes.x![0]]).toEqual([41, { frame: 40, value: 40, easing: "linear" }, { frame: 0, value: 40, easing: "linear" }]);
+  check(layersOf(S.reduceStudio(S.reduceStudio(withLayers([capped]), { type: "TRIM_CLIP_START", id: "c", from: 30 }), { type: "TRIM_CLIP_END", id: "c", end: 32 }))[0].keyframes.x!.length).toBe(3);
 });
 
 counted("SET_KEYFRAME, DELETE_KEYFRAME and SET_KEYFRAME_EASING keep each property sorted and unique", () => {
@@ -1142,15 +1233,31 @@ counted("SET_TRANSITION validates the transition and stores null", () => {
 counted("ADD_MARKER toggles at a frame and DELETE_MARKER removes by frame", () => {
   const seeked = S.reduceStudio(studio(), { type: "SEEK", frame: 44 });
   const first = S.reduceStudio(S.reduceStudio(seeked, { type: "ADD_MARKER", frame: 300, label: "End" }), { type: "ADD_MARKER", frame: -5 });
-  check(markersOf(first)).toEqual([{ frame: 0, label: "Marker 2" }, { frame: 119, label: "End" }]);
+  check(markersOf(first)).toEqual([{ frame: 0, label: "Marker 1" }, { frame: 119, label: "End" }]);
   check([first.dirty, first.undoStack.length, first.frame]).toEqual([true, 2, 44]);
   const toggled = S.reduceStudio(first, { type: "ADD_MARKER", frame: 119 });
-  check(markersOf(toggled)).toEqual([{ frame: 0, label: "Marker 2" }]);
+  check(markersOf(toggled)).toEqual([{ frame: 0, label: "Marker 1" }]);
   const third = S.reduceStudio(first, { type: "ADD_MARKER", frame: 44, label: "  " });
-  check(markersOf(third)).toEqual([{ frame: 0, label: "Marker 2" }, { frame: 44, label: "Marker 3" }, { frame: 119, label: "End" }]);
-  check(markersOf(S.reduceStudio(third, { type: "DELETE_MARKER", frame: 44 }))).toEqual([{ frame: 0, label: "Marker 2" }, { frame: 119, label: "End" }]);
+  check(markersOf(third)).toEqual([{ frame: 0, label: "Marker 1" }, { frame: 44, label: "Marker 2" }, { frame: 119, label: "End" }]);
+  check(markersOf(S.reduceStudio(third, { type: "DELETE_MARKER", frame: 44 }))).toEqual([{ frame: 0, label: "Marker 1" }, { frame: 119, label: "End" }]);
   check(S.reduceStudio(third, { type: "DELETE_MARKER", frame: 45 })).toBe(third);
   check(S.reduceStudio(S.initialStudioState(), { type: "ADD_MARKER", frame: 3 })).toEqual(S.initialStudioState());
+});
+
+counted("ADD_MARKER numbers a default label past the largest existing one, so a deleted marker's label is not reused", () => {
+  let state = studio();
+  for (const frame of [5, 15, 25]) state = S.reduceStudio(state, { type: "ADD_MARKER", frame });
+  check(markersOf(state).map((marker) => marker.label)).toEqual(["Marker 1", "Marker 2", "Marker 3"]);
+  state = S.reduceStudio(S.reduceStudio(state, { type: "DELETE_MARKER", frame: 5 }), { type: "ADD_MARKER", frame: 35 });
+  check(markersOf(state).map((marker) => marker.label)).toEqual(["Marker 2", "Marker 3", "Marker 4"]);
+  state = S.reduceStudio(S.reduceStudio(S.reduceStudio(state, { type: "DELETE_MARKER", frame: 35 }), { type: "DELETE_MARKER", frame: 25 }), { type: "ADD_MARKER", frame: 45 });
+  check(markersOf(state).map((marker) => marker.label)).toEqual(["Marker 2", "Marker 3"]);
+  const custom = S.reduceStudio(S.reduceStudio(studio(), { type: "ADD_MARKER", frame: 5, label: "Marker 7" }), { type: "ADD_MARKER", frame: 15 });
+  check(markersOf(custom).map((marker) => marker.label)).toEqual(["Marker 7", "Marker 8"]);
+  const plain = S.reduceStudio(S.reduceStudio(S.reduceStudio(studio(), { type: "ADD_MARKER", frame: 5, label: "Marker" }), { type: "ADD_MARKER", frame: 15, label: "Markers 3" }), { type: "ADD_MARKER", frame: 25 });
+  check(markersOf(plain).map((marker) => marker.label)).toEqual(["Marker", "Markers 3", "Marker 1"]);
+  const reused = S.reduceStudio(S.reduceStudio(studio(), { type: "ADD_MARKER", frame: 5, label: "Marker 12" }), { type: "ADD_MARKER", frame: 119 });
+  check(markersOf(S.reduceStudio(S.reduceStudio(reused, { type: "DELETE_MARKER", frame: 5 }), { type: "ADD_MARKER", frame: 5 })).map((marker) => marker.label)).toEqual(["Marker 14", "Marker 13"]);
 });
 
 counted("SEEK clamps, SET_IN and SET_OUT mirror clampMarks, CLEAR_MARKS clears", () => {
@@ -1261,6 +1368,20 @@ counted("SWITCH_COMP resets the selection and the stacks; LOAD_COMPS adds docume
   check(S.reduceStudio(S.initialStudioState(), { type: "LOAD_COMPS", comps: [] })).toEqual(S.initialStudioState());
 });
 
+counted("SWITCH_COMP to the active composition is the same state: selection, stacks, gesture and dirty stay", () => {
+  const base = withLayers([layer("a"), layer("b")], { selectedIds: ["a"] });
+  const edited = S.reduceStudio(base, { type: "MOVE_SELECTED", dx: 3, dy: 0 });
+  const undone = S.reduceStudio(S.reduceStudio(edited, { type: "SET_KEYFRAME", id: "a", prop: "x", frame: 2, value: 9 }), { type: "UNDO" });
+  check([undone.selectedIds, undone.undoStack.length, undone.redoStack.length, undone.dirty]).toEqual([["a"], 1, 1, true]);
+  check(S.reduceStudio(undone, { type: "SWITCH_COMP", id: "reel" })).toBe(undone);
+  const gesturing = S.reduceStudio(undone, { type: "BEGIN_GESTURE" });
+  check(S.reduceStudio(gesturing, { type: "SWITCH_COMP", id: "reel" })).toBe(gesturing);
+  const away = S.reduceStudio(undone, { type: "SWITCH_COMP", id: "still" });
+  check([away.activeCompId, away.selectedIds, away.undoStack, away.redoStack]).toEqual(["still", [], [], []]);
+  check(S.reduceStudio(away, { type: "SWITCH_COMP", id: "still" })).toBe(away);
+  check(S.reduceStudio(undone, { type: "SWITCH_COMP", id: "ghost" })).toBe(undone);
+});
+
 counted("LOAD_SIDECAR fills the comps that the sidecar names, clears the stacks and sets nextId", () => {
   const base = S.reduceStudio(S.reduceStudio(studio({ frame: 20 }), { type: "ADD_LAYER", kind: "text" }), { type: "MARK_SAVED" });
   check(base.dirty).toBe(false);
@@ -1272,6 +1393,43 @@ counted("LOAD_SIDECAR fills the comps that the sidecar names, clears the stacks 
   check(() => S.reduceStudio(studio(), { type: "LOAD_SIDECAR", json: "{ not json" })).toThrow("the sidecar is not JSON");
   const dirty = S.reduceStudio(S.reduceStudio(loaded, { type: "ADD_LAYER", kind: "text" }), { type: "MARK_SAVED" });
   check([dirty.dirty, layersOf(dirty)[6].id]).toEqual([false, "layer-1"]);
+});
+
+counted("dirty is derived from the saved documents: an undo back to them cleans, a redo dirties, a selection never dirties", () => {
+  const origin = studio();
+  const added = S.reduceStudio(origin, { type: "ADD_LAYER", kind: "text" });
+  const undone = S.reduceStudio(added, { type: "UNDO" });
+  check(undone.dirty).toBe(false);
+  check([added.dirty, added.saved, undone.saved]).toEqual([true, origin.documents, origin.documents]);
+  check(S.reduceStudio(undone, { type: "REDO" }).dirty).toBe(true);
+  const fresh = S.reduceStudio(smallState(), { type: "LOAD_COMPS", comps: [MAIN, SECOND] });
+  check([fresh.dirty, fresh.saved]).toEqual([false, null]);
+  const keyed = S.reduceStudio(fresh, { type: "ADD_LAYER", kind: "text" });
+  check([keyed.dirty, keyed.saved]).toEqual([true, null]);
+  check(S.reduceStudio(keyed, { type: "UNDO" }).dirty).toBe(false);
+  const flagged = S.reduceStudio(fresh, { type: "ADD_MARKER", frame: 1 });
+  const flagUndone = S.reduceStudio(flagged, { type: "UNDO" });
+  check([flagged.dirty, flagUndone.dirty, flagUndone.saved, S.reduceStudio(flagUndone, { type: "REDO" }).dirty]).toEqual([true, false, null, true]);
+  const saved = S.reduceStudio(added, { type: "MARK_SAVED" });
+  check([saved.dirty, saved.saved]).toEqual([false, saved.documents]);
+  check(S.reduceStudio(saved, { type: "MARK_SAVED" })).toBe(saved);
+  const moved = S.reduceStudio(saved, { type: "MOVE_SELECTED", dx: 10, dy: 0 });
+  check([moved.dirty, moved.saved]).toEqual([true, saved.documents]);
+  const back = S.reduceStudio(moved, { type: "UNDO" });
+  check([back.dirty, back.undoStack.length, back.redoStack.length]).toEqual([false, 1, 1]);
+  check([S.reduceStudio(back, { type: "REDO" }).dirty, S.reduceStudio(S.reduceStudio(back, { type: "UNDO" }), { type: "UNDO" }).dirty]).toEqual([true, true]);
+  const returned = S.reduceStudio(moved, { type: "MOVE_SELECTED", dx: -10, dy: 0 });
+  check([returned.dirty, returned.undoStack.length]).toEqual([false, 3]);
+  const selected = S.reduceStudio(saved, { type: "SELECT_LAYER", id: "layer-1" });
+  check([selected.dirty, S.reduceStudio(selected, { type: "CLEAR_SELECTION" }).dirty]).toEqual([false, false]);
+  const marked = S.reduceStudio(selected, { type: "ADD_MARKER", frame: 3 });
+  check([marked.dirty, S.reduceStudio(S.reduceStudio(marked, { type: "MARK_SAVED" }), { type: "DELETE_MARKER", frame: 3 }).dirty]).toEqual([true, true]);
+  const reloaded = S.reduceStudio(S.reduceStudio(marked, { type: "MOVE_SELECTED", dx: 1, dy: 0 }), { type: "LOAD_SIDECAR", json: EMPTY_SIDECAR });
+  check([reloaded.dirty, reloaded.saved]).toEqual([false, reloaded.documents]);
+  check(S.reduceStudio(S.reduceStudio(reloaded, { type: "ADD_LAYER", kind: "badge" }), { type: "UNDO" }).dirty).toBe(false);
+  for (const action of [{ type: "SEEK", frame: 9 }, { type: "SET_TAB", tab: "layers" }, { type: "TOGGLE_LOOP" }, { type: "SET_ZOOM", zoom: 2 }, { type: "BEGIN_GESTURE" }, { type: "END_GESTURE" }] as S.StudioAction[]) {
+    check(S.reduceStudio(moved, action).dirty).toBe(true);
+  }
 });
 
 counted("SYNC_PLAYBACK applies only the fields it is given and follows the player's composition", () => {
@@ -1557,15 +1715,15 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
     "borderColor: \"#00000040\",",
     "boxShadow: \"2px 3px 4px #00000080\",",
     "padding: 12,",
-    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"NEW\"}</Text>",
+    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"NEW\"}</Text>",
     "const irisEnter = () => enter() * Math.hypot(60, 60);",
     "clipPath: `inset(${60 - irisEnter()}px ${60 - irisEnter()}px ${60 - irisEnter()}px ${60 - irisEnter()}px round ${irisEnter()}px)`",
     "filter: `blur((1 - leave()) * 24px)`",
     "<Star fill=\"#34d399\" cx={60} cy={60} outerRadius={60} innerRadius={27} points={5} stroke=\"none\" />",
     "<Arrow fill=\"none\" from={[0, 10]} to={[200, 10]} stroke=\"#a78bfa\" strokeWidth={4} cap=\"round\" join=\"round\" />",
     "clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`",
-    "<Text style={{ fontSize: 64, fontFamily: \"Space Grotesk\", fontWeight: 700, letterSpacing: -1, lineHeight: \"1.1\", textAlign: \"left\", color: \"#ffffff\" }}>{\"Reel\"}</Text>",
-    "<Text style={{ fontSize: 24, fontFamily: \"JetBrains Mono\", fontWeight: 500, lineHeight: \"1.2\", textAlign: \"left\", color: \"#ffffff\" }}>{\"nsh\"}</Text>",
+    "<Text style={{ fontSize: 64, fontFamily: \"Space Grotesk\", fontWeight: 700, letterSpacing: -1, lineHeight: 70.4, textAlign: \"left\", color: \"#ffffff\" }}>{\"Reel\"}</Text>",
+    "<Text style={{ fontSize: 24, fontFamily: \"JetBrains Mono\", fontWeight: 500, lineHeight: 28.8, textAlign: \"left\", color: \"#ffffff\" }}>{\"nsh\"}</Text>",
     "<Sequence from={0} durationInFrames={40} name={\"Title\"}>",
     "<Sequence from={5} durationInFrames={30} name={\"Badge\"}>",
     "<Sequence from={10} durationInFrames={30} name={\"Bar\"}>",
@@ -1612,14 +1770,24 @@ counted("exportStudioTsx names odd ids, drops hidden layers and emits shadows fo
     "borderColor: \"#ff8800\",",
     "boxShadow: \"0px 4px 8px #00000040\"",
     "textShadow: \"2px 3px 6px #000000aa\"",
-    "<Text style={{ fontSize: 48, fontFamily: \"Inter\", fontWeight: 700, lineHeight: \"1.2\", textAlign: \"left\", color: \"#ffffff\", textShadow: \"2px 3px 6px #000000aa\" }}>{\"Hi\\nthere\"}</Text>",
-    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
+    "<Text style={{ fontSize: 48, fontFamily: \"Inter\", fontWeight: 700, lineHeight: 57.6, textAlign: \"left\", color: \"#ffffff\", textShadow: \"2px 3px 6px #000000aa\" }}>{\"Hi\\nthere\"}</Text>",
+    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
     "export function StudioOverlay()",
   ]) {
     check(tsx).toContain(needle);
   }
   check(tsx).not.toContain("Hidden");
   check(tsx).not.toContain("Layer_l_4");
+});
+
+counted("exportStudioTsx writes lineHeight in points as a number", () => {
+  const tsx = S.exportStudioTsx(fixtureState());
+  check(tsx).not.toContain('lineHeight: "');
+  check(tsx).toContain("fontSize: 64, fontFamily: \"Space Grotesk\", fontWeight: 700, letterSpacing: -1, lineHeight: 70.4,");
+  check(tsx).toContain("fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24,");
+  check(tsx).toContain("fontSize: 24, fontFamily: \"JetBrains Mono\", fontWeight: 500, lineHeight: 28.8,");
+  const odd = withLayers([layer("t", "text", { text: { ...S.defaultLayer("text", "rect", 30).text!, fontSize: 33, lineHeight: 1.15 } })]);
+  check(S.exportStudioTsx(odd)).toContain("lineHeight: 37.95,");
 });
 
 function runnerPlayer(): PlayerState {
@@ -1691,7 +1859,7 @@ counted("the store projects the state onto the player and mirrors the player bac
 });
 
 counted("the store loads the sidecar, saves it and reports every status", async () => {
-  (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
   let written = "";
   const writes: string[] = [];
   const player = runnerPlayer();
@@ -1724,15 +1892,36 @@ counted("the store loads the sidecar, saves it and reports every status", async 
   const reloaded = createStudioStore(runnerPlayer(), { read: async () => written });
   await new Promise((resolve) => setTimeout(resolve, 20));
   check([reloaded.loadStatus(), reloaded.layers().length, reloaded.state().nextId]).toEqual(["loaded", 7, 2]);
-  (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio = undefined;
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
   const bare = createStudioStore(runnerPlayer(), { read: async () => FIXTURE });
   await new Promise((resolve) => setTimeout(resolve, 20));
   check([bare.loadStatus(), bare.sidecarPath()]).toEqual(["idle", null]);
   check(["written", "failed", "requested"]).toContain(await copyStudioTsx(loaded));
 });
 
+counted("a sidecar that loads after an edit never wipes the edit", async () => {
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
+  const store = createStudioStore(runnerPlayer(), { read: async () => FIXTURE });
+  store.dispatch({ type: "ADD_LAYER", kind: "text" });
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check([store.layers().length, store.layers()[0].id, store.state().undoStack.length, store.dirty()]).toEqual([1, "layer-1", 1, true]);
+  check([store.loadStatus(), store.loadError()]).toEqual(["error", "edits began before /tmp/project/video.studio.json loaded; save and reopen to merge it"]);
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
+});
+
+counted("a store created with a known sidecar path starts reading it at once", async () => {
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+  let reads = 0;
+  const store = createStudioStore(runnerPlayer(), { read: async () => { reads += 1; return FIXTURE; } });
+  check(reads).toBe(1);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check([store.loadStatus(), store.layers().length, store.dirty()]).toEqual(["loaded", 6, false]);
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
+});
+
 counted("exportStudioMp4 reports rendering, done or error and resets", async () => {
-  (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
   const store = createStudioStore(runnerPlayer(), { load: false });
   check([store.mp4Status(), store.mp4Message()]).toEqual(["idle", null]);
   store.dispatch({ type: "ADD_LAYER", kind: "text" });
@@ -1742,11 +1931,20 @@ counted("exportStudioMp4 reports rendering, done or error and resets", async () 
   check(store.mp4Message()!.length).toBeGreaterThan(3);
   resetMp4Status(store);
   check([store.mp4Status(), store.mp4Message()]).toEqual(["idle", null]);
-  (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio = undefined;
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
   const noEntry = createStudioStore(runnerPlayer(), { load: false });
   check(outputSuggestions(noEntry)).toEqual([]);
   await check(exportStudioMp4(noEntry, "/tmp/x.mp4")).rejects.toThrow("no entry path");
   check(noEntry.mp4Status()).toBe("error");
+});
+
+counted("mp4StatusText names each export status in words", () => {
+  check([mp4StatusText("idle", null), mp4StatusText("idle", "/tmp/a.mp4"), mp4StatusText("rendering", null), mp4StatusText("error", null)]).toEqual([null, null, null, null]);
+  check([mp4StatusText("rendering", "/tmp/a.mp4"), mp4StatusText("done", "/tmp/a.mp4"), mp4StatusText("error", "nsh-motion render exited with code 1")]).toEqual([
+    "Rendering /tmp/a.mp4",
+    "Exported /tmp/a.mp4",
+    "Export failed: nsh-motion render exited with code 1",
+  ]);
 });
 
 async function harness(options: Record<string, unknown>): Promise<App> {

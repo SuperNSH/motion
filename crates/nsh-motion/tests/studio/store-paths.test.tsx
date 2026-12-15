@@ -33,6 +33,6 @@ test("the studio reads the wrapper's paths after the entry module has run, loads
       { timeout: 240_000 },
     );
     const line = texts().find((t) => (t.includes("out/main.mp4") && !t.startsWith("Rendering ")) || t.includes("nsh-motion: ")) ?? "";
-    expect(line, "the export runs nsh-motion by the granted name, creates out/ and reports the file").toBe("out/main.mp4");
+    expect(line, "the export runs nsh-motion by the granted name, creates out/ and reports the file").toBe("Exported out/main.mp4");
   }
 }, 300_000);

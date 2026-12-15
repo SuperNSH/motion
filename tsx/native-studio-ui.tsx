@@ -77,7 +77,7 @@ function buttonStyle(on: boolean, off: boolean, tone: ButtonTone, width: number 
   };
 }
 
-function buttonTextStyle(on: boolean, off: boolean, tone: ButtonTone): ViewStyle {
+function buttonTextStyle(on: boolean, off: boolean, tone: ButtonTone): TextStyle {
   const color = off ? INK.faint : on || tone === "accent" ? INK.text : tone === "danger" ? INK.rose : INK.muted;
   return { color, fontSize: STUDIO_FONT_SIZE, fontWeight: 600 };
 }
@@ -224,7 +224,6 @@ export function StudioTabs<T extends string>(props: { tabs: [T, string][]; activ
     <Tabs style={{ flexDirection: "row", borderBottomWidth: 1, borderBottomColor: INK.border }} indicatorStyle={{ height: 2, backgroundColor: INK.blue, marginBottom: -1 }}>
       {props.tabs.map(([id, title]) => (
         <Tab
-          key={id}
           testID={`tab-${id}`}
           accessibilityLabel={`${title} tab`}
           selected={props.active() === id}

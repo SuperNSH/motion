@@ -3,7 +3,7 @@ import { Text, View, type JSX } from "nsh";
 import type { PlayerState } from "./player";
 import { copyStudioTsx, createStudioStore, saveStudioSidecar, type StudioStore } from "./native-studio-store";
 import type { StudioKind, StudioTool } from "./native-studio-state";
-import { StudioStage } from "./native-studio-stage";
+import { StudioStage, loadStudioFonts } from "./native-studio-stage";
 import { ShortcutsModal, shortcutsOpen, useStudioShortcuts } from "./native-studio-shortcuts";
 import { StudioTimeline } from "./native-studio-timeline";
 import { StudioSidebar } from "./native-studio-inspector";
@@ -25,6 +25,7 @@ const QUICK_ADD: [StudioKind, string][] = [
 ];
 
 const stores = new WeakMap<PlayerState, StudioStore>();
+let fontsLoaded = false;
 
 export function nativeStudioWindow(state: PlayerState): () => JSX.Element {
   return () => <NativeStudio state={state} />;
@@ -37,6 +38,11 @@ export function NativeStudio(props: { state: PlayerState }) {
     stores.set(props.state, store);
   }
   useStudioShortcuts(store);
+  if (!fontsLoaded) {
+    fontsLoaded = true;
+    // why: the dev host renders the window before the entry module's body publishes the fonts directory, so it is read in a later microtask.
+    queueMicrotask(loadStudioFonts);
+  }
   return (
     <View style={{ flex: 1, backgroundColor: INK.bg, padding: 12, gap: 10 }}>
       {() => topBar(store)}
@@ -61,7 +67,6 @@ function topBar(store: StudioStore): JSX.Element {
       <Spacer width={4} />
       {player.entries().map((entry) => (
         <StudioButton
-          key={entry.id}
           label={`Show composition ${entry.id}`}
           selected={() => player.current()?.id === entry.id}
           onPress={() => store.dispatch({ type: "SWITCH_COMP", id: entry.id })}
@@ -113,13 +118,13 @@ function toolRow(store: StudioStore): JSX.Element {
   return (
     <Row style={{ height: 32 }} gap={6}>
       {TOOLS.map(([tool, name, key]) => (
-        <StudioButton key={tool} label={`${name} tool`} selected={() => s.tool === tool} onPress={() => store.dispatch({ type: "SELECT_TOOL", tool })}>
+        <StudioButton label={`${name} tool`} selected={() => s.tool === tool} onPress={() => store.dispatch({ type: "SELECT_TOOL", tool })}>
           {`${key} ${name}`}
         </StudioButton>
       ))}
       <Spacer />
       {QUICK_ADD.map(([kind, name]) => (
-        <StudioButton key={kind} label={`Add a ${kind} layer`} onPress={() => store.dispatch({ type: "ADD_LAYER", kind })}>
+        <StudioButton label={`Add a ${kind} layer`} onPress={() => store.dispatch({ type: "ADD_LAYER", kind })}>
           {`+ ${name}`}
         </StudioButton>
       ))}
@@ -132,12 +137,12 @@ function toolRow(store: StudioStore): JSX.Element {
   );
 }
 
-function saveStatusText(store: StudioStore): { text: string; color: string } {
+export function saveStatusText(store: StudioStore): { text: string; color: string } {
   if (store.saveStatus() === "saving") return { text: "Saving…", color: INK.muted };
   if (store.saveStatus() === "error") return { text: `Not saved: ${store.saveError() ?? "unknown error"}`, color: INK.rose };
   if (store.loadStatus() === "error") return { text: `Not loaded: ${store.loadError() ?? "unknown error"}`, color: INK.rose };
-  if (store.saveStatus() === "saved") return { text: `Saved ${fileName(store.sidecarPath() ?? "")}`, color: INK.emerald };
   if (store.dirty()) return { text: "Unsaved changes", color: INK.amber };
+  if (store.saveStatus() === "saved") return { text: `Saved ${fileName(store.sidecarPath() ?? "")}`, color: INK.emerald };
   if (store.loadStatus() === "loaded") return { text: `Loaded ${fileName(store.sidecarPath() ?? "")}`, color: INK.muted };
   return { text: "No sidecar yet", color: INK.faint };
 }

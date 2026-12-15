@@ -26,7 +26,7 @@ function Scene() {
 
 const params = host.params as { sidecar?: unknown; entry?: unknown };
 if (typeof params.sidecar === "string" || typeof params.entry === "string") {
-  (globalThis as { __nshMotionStudio?: unknown }).__nshMotionStudio = { sidecar: params.sidecar, entry: params.entry };
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { sidecar: params.sidecar, entry: params.entry };
 }
 
 function Harness() {

@@ -1,4 +1,4 @@
-import { Text, View, effect, signal, untracked, type GestureResponderEvent, type MouseEvent, type PinchEvent, type PressEvent, type TextStyle, type ViewStyle, type WheelEvent } from "nsh";
+import { Text, View, effect, registerFont, signal, untracked, type GestureResponderEvent, type MouseEvent, type PinchEvent, type PressEvent, type TextStyle, type ViewRef, type ViewStyle, type WheelEvent } from "nsh";
 
 import { fitStage } from "./playback";
 import { CompositionStage } from "./player";
@@ -29,6 +29,8 @@ export type Grip = Handle | "rotate";
 export type SnapGuides = { vertical: number[]; horizontal: number[] };
 export type Snap = { dx: number; dy: number } & SnapGuides;
 export type Gizmo = { id: string | null; placed: PlacedLayer };
+type FontRegistration = { registered: string[]; failed: string[] };
+type FontsStatus = { ok: true; registered: number } | { ok: false; reason: string };
 type Cursor = NonNullable<ViewStyle["cursor"]>;
 
 const ZOOM_MIN = 0.05;
@@ -63,6 +65,50 @@ const NO_GUIDES: SnapGuides = { vertical: [], horizontal: [] };
 const GRID_LINES = [1 / 3, 2 / 3].flatMap((at) => [{ vertical: true, at }, { vertical: false, at }]);
 const FILL: ViewStyle = { position: "absolute", left: 0, top: 0, right: 0, bottom: 0 };
 const CAPTION_STYLE: ViewStyle = { position: "absolute", left: 8, bottom: 6, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#090b10cc", pointerEvents: "none" };
+const FONTS_PILL_STYLE: ViewStyle = { position: "absolute", right: 8, bottom: 6, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: "#090b10cc", pointerEvents: "none" };
+
+export const fontsStatus = signal<FontsStatus | null>(null);
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function stagePoint(event: { position: Point; pagePosition: Point }, origin: Point | null): Point {
+  // why: a press reports its position in the pressed view (a child inside the scaled frame on the macOS host), while pagePosition is always in the root view.
+  return origin === null ? { x: event.position.x, y: event.position.y } : { x: event.pagePosition.x - origin.x, y: event.pagePosition.y - origin.y };
+}
+
+export async function registerStudioFonts(dir: string): Promise<FontRegistration> {
+  const fs = await import("fs/promises");
+  const names = (await fs.readdir(dir)).filter((name) => name.endsWith(".ttf"));
+  const out: FontRegistration = { registered: [], failed: [] };
+  for (const name of names) {
+    try {
+      const { family } = await registerFont(await fs.readFile(`${dir}/${name}`));
+      out.registered.push(family);
+    } catch (error) {
+      out.failed.push(`${name}: ${messageOf(error)}`);
+    }
+  }
+  return out;
+}
+
+export function loadStudioFonts(): void {
+  const record = (globalThis as { __nshMotionStudioPaths?: { fontsDir?: unknown } }).__nshMotionStudioPaths;
+  const dir = record?.fontsDir;
+  if (typeof dir !== "string" || dir.length === 0) {
+    fontsStatus.set({ ok: false, reason: "no fonts directory was published" });
+    return;
+  }
+  void registerStudioFonts(dir).then(
+    (result) => {
+      if (result.failed.length > 0) fontsStatus.set({ ok: false, reason: result.failed.join(", ") });
+      else if (result.registered.length === 0) fontsStatus.set({ ok: false, reason: `no .ttf in ${dir}` });
+      else fontsStatus.set({ ok: true, registered: result.registered.length });
+    },
+    (error: unknown) => fontsStatus.set({ ok: false, reason: messageOf(error) }),
+  );
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -327,6 +373,20 @@ function lineStyle(box: StudioBoxStyle): { color: string; width: number } {
   return { color: box.stroke ?? box.fill ?? INK.white, width: stroked ? box.strokeWidth : LINE_WIDTH };
 }
 
+export function lineBarStyle(layer: StudioLayer): ViewStyle {
+  const line = lineStyle(layer.box as StudioBoxStyle);
+  return {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    top: layer.height / 2 - line.width / 2,
+    height: line.width,
+    borderRadius: line.width / 2,
+    backgroundColor: line.color,
+    filter: layer.shadow === null ? undefined : `drop-shadow(${shadowCss(layer.shadow)})`,
+  };
+}
+
 function paintOf(box: StudioBoxStyle): PathPaint {
   return { fill: box.fill ?? "none", stroke: box.stroke ?? "none", strokeWidth: box.stroke !== null && box.strokeWidth > 0 ? box.strokeWidth : 0 };
 }
@@ -397,19 +457,7 @@ export function OverlayBody(props: { layer: StudioLayer }) {
         {() => <Ellipse cx={layer().width / 2} cy={layer().height / 2} radiusX={layer().width / 2} radiusY={layer().height / 2} {...paintOf(box())} />}
       </If>
       <If when={layer().kind === "shape" && shape() === "line"}>
-        {() => (
-          <View
-            style={{
-              position: "absolute",
-              left: 0,
-              right: 0,
-              top: layer().height / 2 - line().width / 2,
-              height: line().width,
-              borderRadius: line().width / 2,
-              backgroundColor: line().color,
-            }}
-          />
-        )}
+        {() => <View testID={`line-${layer().id}`} style={lineBarStyle(layer())} />}
       </If>
       <If when={layer().kind === "shape" && shape() === "arrow"}>
         {() => <Path d={arrowPath(layer().width, layer().height)} stroke={line().color} strokeWidth={line().width} cap="round" join="round" fill="none" style={{ filter: layer().shadow === null ? undefined : `drop-shadow(${shadowCss(layer().shadow)})` }} />}
@@ -669,7 +717,6 @@ function SnapLines(props: { guides: () => SnapGuides; scale: () => number; width
 type Drag = {
   mode: "none" | "move" | "resize" | "rotate" | "pan";
   start: Point;
-  origin: Point;
   moved: boolean;
   done: boolean;
   handle: Handle;
@@ -698,6 +745,21 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     return current === undefined ? [] : [current];
   };
   const placed = (): StagePlacement => stagePlacement(state().zoom, state().pan, size(), box());
+  let stageNode: ViewRef | null = null;
+  let stageOrigin: Point | null = null;
+  let measured = false;
+  const measureOrigin = (): void => {
+    stageNode?.measure().then(
+      (at) => {
+        if (at === null) return;
+        measured = true;
+        stageOrigin = at.pagePosition;
+      },
+      () => {},
+    );
+  };
+  const fromPage = (page: Point, fallback: Point): Point => stagePoint({ position: fallback, pagePosition: page }, stageOrigin);
+  const local = (event: { position: Point; pagePosition: Point }): Point => fromPage(event.pagePosition, event.position);
   const toComp = (at: Point): Point => {
     const current = placed();
     return { x: (at.x - BORDER - current.left) / current.scale, y: (at.y - BORDER - current.top) / current.scale };
@@ -720,11 +782,11 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     });
   });
   const begin = (e: PressEvent): void => {
-    const start = { x: e.position.x, y: e.position.y };
+    measureOrigin();
+    const start = local(e);
     const base: Drag = {
       mode: "none",
       start,
-      origin: { x: e.pagePosition.x - e.position.x, y: e.pagePosition.y - e.position.y },
       moved: false,
       done: false,
       handle: "se",
@@ -784,6 +846,14 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     const layer = hitTestLayer(store.layers(), player.frame(), comp, toComp(current.start));
     if (layer !== null && layer.kind !== "shape") store.dispatch({ type: "SET_TAB", tab: "inspector" });
   };
+  const panTo = (x: number, y: number): void => {
+    if (state().zoom === "fit") {
+      const scale = placed().scale;
+      if (!(scale > 0)) return;
+      store.dispatch({ type: "SET_ZOOM", zoom: scale });
+    }
+    store.dispatch({ type: "SET_PAN", x, y });
+  };
   const moveTo = (at: Point, alt: boolean, shift: boolean): void => {
     const current = drag;
     if (current === null || current.done || current.mode === "none") return;
@@ -798,7 +868,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
       if (current.mode !== "pan") store.dispatch({ type: "BEGIN_GESTURE" });
     }
     if (current.mode === "pan") {
-      store.dispatch({ type: "SET_PAN", x: current.pan.x + dx, y: current.pan.y + dy });
+      panTo(current.pan.x + dx, current.pan.y + dy);
       return;
     }
     const comp = size();
@@ -808,7 +878,8 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     if (current.mode === "move" && current.union !== null) {
       const moved = translate(current.union, x, y);
       const dragged = new Set(Object.keys(current.boxes));
-      const snap = alt ? { dx: 0, dy: 0, ...NO_GUIDES } : snapOffset(moved, store.layers().filter((layer) => !dragged.has(layer.id)).map(layerBox), comp);
+      const guideBoxes = store.layers().filter((layer) => !dragged.has(layer.id) && placedAt(layer, player.frame(), comp) !== null).map(layerBox);
+      const snap = alt ? { dx: 0, dy: 0, ...NO_GUIDES } : snapOffset(moved, guideBoxes, comp);
       guides.set({ vertical: snap.vertical, horizontal: snap.horizontal });
       const next = { x: x + snap.dx, y: y + snap.dy };
       const step = { x: next.x - current.last.x, y: next.y - current.last.y };
@@ -836,19 +907,19 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     guides.set(NO_GUIDES);
     if (drag.moved) store.dispatch({ type: "END_GESTURE" });
   };
-  const local = (page: Point): Point => ({ x: page.x - (drag?.origin.x ?? 0), y: page.y - (drag?.origin.y ?? 0) });
   const mouseMove = (e: MouseEvent): void => {
     if (drag !== null && !drag.done) {
       if (e.pressedButton === null) {
         release();
         return;
       }
-      moveTo(local(e.pagePosition), e.modifiers.alt, e.modifiers.shift);
+      moveTo(local(e), e.modifiers.alt, e.modifiers.shift);
       return;
     }
-    hover.set({ x: e.position.x, y: e.position.y });
+    if (!measured) stageOrigin = { x: e.pagePosition.x - e.position.x, y: e.pagePosition.y - e.position.y };
+    hover.set(local(e));
   };
-  const touchMove = (e: GestureResponderEvent): void => moveTo(local({ x: e.pageX, y: e.pageY }), e.modifiers.alt, e.modifiers.shift);
+  const touchMove = (e: GestureResponderEvent): void => moveTo(fromPage({ x: e.pageX, y: e.pageY }, { x: e.locationX, y: e.locationY }), e.modifiers.alt, e.modifiers.shift);
   const zoomBy = (at: Point, deltaY: number): void => {
     const comp = size();
     if (comp === null) return;
@@ -858,14 +929,18 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
   };
   const wheel = (e: WheelEvent): void => {
     const lines = e.deltaMode === "lines" ? WHEEL_LINE : 1;
+    const at = local(e);
     if (e.modifiers.control) {
-      zoomBy({ x: e.position.x - BORDER, y: e.position.y - BORDER }, e.delta.y * lines);
+      zoomBy({ x: at.x - BORDER, y: at.y - BORDER }, e.delta.y * lines);
       return;
     }
     const pan = state().pan;
-    store.dispatch({ type: "SET_PAN", x: pan.x - e.delta.x * lines, y: pan.y - e.delta.y * lines });
+    panTo(pan.x - e.delta.x * lines, pan.y - e.delta.y * lines);
   };
-  const pinch = (e: PinchEvent): void => zoomBy({ x: e.position.x - BORDER, y: e.position.y - BORDER }, -e.delta / WHEEL_ZOOM);
+  const pinch = (e: PinchEvent): void => {
+    const at = local(e);
+    zoomBy({ x: at.x - BORDER, y: at.y - BORDER }, -e.delta / WHEEL_ZOOM);
+  };
   const cursor = (): Cursor => {
     const tool = store.tool();
     if (tool === "hand") return active() ? "grabbing" : "grab";
@@ -884,7 +959,13 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     <View
       testID="stage"
       style={{ ...props.style, backgroundColor: INK.bg, borderRadius: 10, borderWidth: BORDER, borderColor: INK.border, overflow: "hidden", cursor: cursor() }}
-      onLayout={({ bounds }) => box.set({ width: bounds.size.width - 2 * BORDER, height: bounds.size.height - 2 * BORDER })}
+      ref={(node) => {
+        stageNode = node;
+      }}
+      onLayout={({ bounds }) => {
+        box.set({ width: bounds.size.width - 2 * BORDER, height: bounds.size.height - 2 * BORDER });
+        measureOrigin();
+      }}
       onPressDown={begin}
       onPress={click}
       onMouseMove={mouseMove}
@@ -927,6 +1008,15 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
             <Text style={{ color: INK.muted, fontSize: 10, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>
               {`${TOOL_NAMES[store.tool()]} · ${Math.round(point.x)}, ${Math.round(point.y)}`}
             </Text>
+          </View>
+        );
+      }}
+      {() => {
+        const status = fontsStatus();
+        if (status === null || status.ok) return null;
+        return (
+          <View testID="stage-fonts" style={FONTS_PILL_STYLE}>
+            <Text style={{ color: INK.rose, fontSize: 10, numberOfLines: 1 }}>{`Fonts: system fallback (${status.reason})`}</Text>
           </View>
         );
       }}

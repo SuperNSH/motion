@@ -111,6 +111,7 @@ export type StudioTab = "inspector" | "animate" | "layers" | "project";
 export type StudioAlignEdge = "left" | "centerH" | "right" | "top" | "centerV" | "bottom";
 export type StudioComp = { id: string; width: number; height: number; fps: number; duration: number };
 export type StudioDocument = { layers: StudioLayer[]; markers: StudioMarker[] };
+export type StudioDocuments = Record<string, StudioDocument>;
 export type StudioSnapshot = { compId: string; layers: StudioLayer[]; selectedIds: string[]; markers: StudioMarker[] };
 export type StudioGesture = { pushed: boolean };
 export type StudioState = {
@@ -134,6 +135,7 @@ export type StudioState = {
   undoStack: StudioSnapshot[];
   redoStack: StudioSnapshot[];
   dirty: boolean;
+  saved: StudioDocuments | null;
   nextId: number;
   gesture: StudioGesture | null;
 };
@@ -226,6 +228,7 @@ export function initialStudioState(overrides: Partial<StudioState> = {}): Studio
     undoStack: [],
     redoStack: [],
     dirty: false,
+    saved: null,
     nextId: 1,
     gesture: null,
     ...overrides,
@@ -473,9 +476,31 @@ function sameLayers(a: readonly StudioLayer[], b: readonly StudioLayer[]): boole
   return a === b || (a.length === b.length && a.every((layer, index) => layerEquals(layer, b[index])));
 }
 
+function sameMarkers(a: readonly StudioMarker[], b: readonly StudioMarker[]): boolean {
+  return a === b || (a.length === b.length && a.every((marker, index) => marker.frame === b[index].frame && marker.label === b[index].label));
+}
+
+function documentsEqual(a: StudioDocuments, b: StudioDocuments): boolean {
+  for (const id of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const x = a[id] ?? EMPTY_DOCUMENT;
+    const y = b[id] ?? EMPTY_DOCUMENT;
+    if (!sameLayers(x.layers, y.layers) || !sameMarkers(x.markers, y.markers)) return false;
+  }
+  return true;
+}
+
+function documentsDirty(state: StudioState): boolean {
+  if (state.saved !== null) return !documentsEqual(state.documents, state.saved);
+  return Object.values(state.documents).some((doc) => doc.layers.length > 0 || doc.markers.length > 0);
+}
+
 function sameKeyframes(a: StudioKeyframes, b: StudioKeyframes): boolean {
   const keys = KEYFRAME_PROPS.filter((prop) => a[prop] !== undefined || b[prop] !== undefined);
-  return keys.every((prop) => sameList(a[prop] ?? NO_KEYFRAMES, b[prop] ?? NO_KEYFRAMES));
+  return keys.every((prop) => {
+    const x = a[prop] ?? NO_KEYFRAMES;
+    const y = b[prop] ?? NO_KEYFRAMES;
+    return x.length === y.length && x.every((keyframe, index) => keyframe.frame === y[index].frame && keyframe.value === y[index].value && keyframe.easing === y[index].easing);
+  });
 }
 
 function sameTransition(a: StudioTransition | null, b: StudioTransition | null): boolean {
@@ -614,7 +639,6 @@ function commit(
     selectedIds,
     undoStack: pushSnapshot ? push(state.undoStack, snapshotOf(state, doc)) : state.undoStack,
     redoStack: pushSnapshot ? [] : state.redoStack,
-    dirty: true,
     gesture: pushSnapshot && state.gesture !== null ? { pushed: true } : state.gesture,
   };
 }
@@ -627,7 +651,6 @@ function restore(state: StudioState, snapshot: StudioSnapshot, undoStack: Studio
     selectedIds: snapshot.selectedIds,
     undoStack,
     redoStack,
-    dirty: true,
     gesture: null,
   };
 }
@@ -813,7 +836,7 @@ function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: number):
     }
   }
   const keyframes = isRecord(patch.keyframes) ? normalizeKeyframes(patch.keyframes) : layer.keyframes;
-  const clipped = clipKeyframes(keyframes, 0, duration);
+  const clipped = clipAllKeyframes(keyframes, 0, duration, 0);
   if (!sameKeyframes(layer.keyframes, clipped)) changes.keyframes = clipped;
   for (const edge of ["transitionIn", "transitionOut"] as const) {
     const transition = normalizeTransition(patch[edge]);
@@ -823,11 +846,39 @@ function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: number):
   return withLayer(layer, changes as Partial<StudioLayer>);
 }
 
-function clipKeyframes(keyframes: StudioKeyframes, start: number, end: number): StudioKeyframes {
+function clipKeyframes(list: readonly Keyframe[], lo: number, hi: number, shift: number): Keyframe[] {
+  const kept = list.filter((keyframe) => keyframe.frame >= lo && keyframe.frame <= hi);
+  const first = kept[0];
+  const last = kept[kept.length - 1];
+  const atLo = sample(list, lo, 0);
+  const atHi = sample(list, hi, 0);
+  const out: Keyframe[] = [];
+  if (list.some((keyframe) => keyframe.frame < lo) && first?.frame !== lo && (first === undefined || atLo !== first.value)) {
+    out.push({ frame: lo, value: atLo, easing: segmentEasing(list, lo) });
+  }
+  out.push(...kept);
+  if (list.some((keyframe) => keyframe.frame > hi) && last?.frame !== hi && (last === undefined || atHi !== last.value)) {
+    out.push({ frame: hi, value: atHi, easing: "linear" });
+  }
+  return shift === 0 ? out : out.map((keyframe) => ({ ...keyframe, frame: keyframe.frame - shift }));
+}
+
+function segmentEasing(list: readonly Keyframe[], frame: number): StudioEasing {
+  let easing = list[0].easing;
+  for (const keyframe of list) {
+    if (keyframe.frame > frame) break;
+    easing = keyframe.easing;
+  }
+  return easing;
+}
+
+function clipAllKeyframes(keyframes: StudioKeyframes, lo: number, hi: number, shift: number): StudioKeyframes {
   const out: StudioKeyframes = {};
   for (const prop of KEYFRAME_PROPS) {
-    const list = (keyframes[prop] ?? []).filter((keyframe) => keyframe.frame >= start && keyframe.frame <= end).map((keyframe) => ({ ...keyframe, frame: keyframe.frame - start }));
-    if (list.length > 0) out[prop] = list;
+    const list = keyframes[prop];
+    if (list === undefined) continue;
+    const clipped = clipKeyframes(list, lo, hi, shift);
+    if (clipped.length > 0) out[prop] = clipped;
   }
   return out;
 }
@@ -838,7 +889,7 @@ function splitLayer(layers: StudioLayer[], layer: StudioLayer, frame: number, ne
   if (layers.length >= MAX_LAYERS || layer.locked || !Number.isInteger(frame) || !(from < frame && frame < end)) return null;
   const leftDuration = frame - from;
   const index = layers.indexOf(layer);
-  const left: StudioLayer = { ...layer, duration: leftDuration, transitionOut: null, keyframes: clipKeyframes(layer.keyframes, 0, leftDuration) };
+  const left: StudioLayer = { ...layer, duration: leftDuration, transitionOut: null, keyframes: clipAllKeyframes(layer.keyframes, 0, leftDuration, 0) };
   const right: StudioLayer = {
     ...cloneLayer(layer),
     id: `layer-${nextId}`,
@@ -846,7 +897,7 @@ function splitLayer(layers: StudioLayer[], layer: StudioLayer, frame: number, ne
     from: frame,
     duration: end - frame,
     transitionIn: null,
-    keyframes: clipKeyframes(layer.keyframes, leftDuration, end - from),
+    keyframes: clipAllKeyframes(layer.keyframes, leftDuration, layer.duration, leftDuration),
   };
   return [...layers.slice(0, index + 1), right, ...layers.slice(index + 1)].map((item) => (item === layer ? left : item));
 }
@@ -904,6 +955,12 @@ export function reduceStudio(state: StudioState, action: StudioAction): StudioSt
     const problem = record !== null && spec !== null ? payloadProblem(record, spec) : null;
     throw new Error(problem === null ? `unknown studio action "${type}"` : `invalid studio action "${type}": ${problem}`);
   }
+  const next = step(state, action);
+  const dirty = documentsDirty(next);
+  return dirty === next.dirty ? next : { ...next, dirty };
+}
+
+function step(state: StudioState, action: StudioAction): StudioState {
   const comp = activeComp(state);
   const doc = documentOf(state);
   const total = comp?.duration ?? 0;
@@ -999,7 +1056,7 @@ export function reduceStudio(state: StudioState, action: StudioAction): StudioSt
           if (layer.locked) return layer;
           const from = clamp(Math.round(action.from), 0, end(layer) - 1);
           if (from === layer.from) return layer;
-          return withLayer(layer, { from, duration: end(layer) - from, keyframes: clipKeyframes(layer.keyframes, from - layer.from, layer.duration) });
+          return withLayer(layer, { from, duration: end(layer) - from, keyframes: clipAllKeyframes(layer.keyframes, from - layer.from, layer.duration, from - layer.from) });
         }),
       );
     }
@@ -1010,7 +1067,7 @@ export function reduceStudio(state: StudioState, action: StudioAction): StudioSt
           if (layer.locked) return layer;
           const until = clamp(Math.round(action.end), layer.from + 1, Math.max(layer.from + 1, total));
           if (until === layer.from + layer.duration) return layer;
-          return withLayer(layer, { duration: until - layer.from, keyframes: clipKeyframes(layer.keyframes, 0, until - layer.from) });
+          return withLayer(layer, { duration: until - layer.from, keyframes: clipAllKeyframes(layer.keyframes, 0, until - layer.from, 0) });
         }),
       );
     }
@@ -1088,7 +1145,7 @@ export function reduceStudio(state: StudioState, action: StudioAction): StudioSt
       const frame = clampFrame(action.frame, total);
       const existing = doc.markers.findIndex((marker) => marker.frame === frame);
       if (existing >= 0) return commit(state, (layers) => layers, undefined, doc.markers.filter((_, index) => index !== existing));
-      const label = typeof action.label === "string" && action.label.trim().length > 0 ? [...action.label].slice(0, 80).join("") : `Marker ${doc.markers.length + 1}`;
+      const label = typeof action.label === "string" && action.label.trim().length > 0 ? [...action.label].slice(0, 80).join("") : `Marker ${nextMarkerNumber(doc.markers)}`;
       const markers = [...doc.markers, { frame, label }].sort((a, b) => a.frame - b.frame);
       return commit(state, (layers) => layers, undefined, markers);
     }
@@ -1148,9 +1205,8 @@ export function reduceStudio(state: StudioState, action: StudioAction): StudioSt
       return restore(state, snapshot, push(state.undoStack, snapshotOf(state, doc)), state.redoStack.slice(0, -1));
     }
     case "SWITCH_COMP": {
-      if (!state.comps.some((item) => item.id === action.id)) return state;
-      const changed = state.activeCompId !== action.id || ids.length > 0 || state.undoStack.length > 0 || state.redoStack.length > 0 || state.gesture !== null;
-      return changed ? withActiveComp(state, action.id, state.comps.find((item) => item.id === action.id) ?? null, true) : state;
+      if (state.activeCompId === action.id || !state.comps.some((item) => item.id === action.id)) return state;
+      return withActiveComp(state, action.id, state.comps.find((item) => item.id === action.id) ?? null, true);
     }
     case "LOAD_SIDECAR": {
       const parsed = parseStudioSidecar(action.json, (id) => state.comps.find((item) => item.id === id)?.fps ?? 30);
@@ -1164,10 +1220,10 @@ export function reduceStudio(state: StudioState, action: StudioAction): StudioSt
           if (match !== null) highest = Math.max(highest, Number(match[1]));
         }
       }
-      return { ...state, documents, undoStack: [], redoStack: [], selectedIds: [], dirty: false, gesture: null, nextId: Math.max(1, highest + 1) };
+      return { ...state, documents, saved: documents, undoStack: [], redoStack: [], selectedIds: [], gesture: null, nextId: Math.max(1, highest + 1) };
     }
     case "MARK_SAVED":
-      return apply(state, { dirty: false });
+      return state.saved !== null && documentsEqual(state.documents, state.saved) ? state : apply(state, { saved: state.documents });
     case "SYNC_PLAYBACK": {
       const compId = action.compId === undefined ? state.activeCompId : state.comps.some((item) => item.id === action.compId) ? action.compId : state.activeCompId;
       const target = state.comps.find((item) => item.id === compId) ?? null;
@@ -1206,6 +1262,15 @@ export function reduceStudio(state: StudioState, action: StudioAction): StudioSt
     case "END_GESTURE":
       return apply(state, { gesture: null });
   }
+}
+
+function nextMarkerNumber(markers: readonly StudioMarker[]): number {
+  let highest = 0;
+  for (const marker of markers) {
+    const match = /^Marker (\d+)$/.exec(marker.label);
+    if (match !== null) highest = Math.max(highest, Number(match[1]));
+  }
+  return highest + 1;
 }
 
 function withActiveComp(state: StudioState, compId: string | null, comp: StudioComp | null, switched: boolean): StudioState {
@@ -1833,7 +1898,7 @@ function textJsx(layer: StudioLayer): string {
   const text = layer.text as StudioTextStyle;
   const props = [`fontSize: ${num(text.fontSize)}`, `fontFamily: ${JSON.stringify(text.fontFamily)}`, `fontWeight: ${text.fontWeight}`];
   if (text.letterSpacing !== 0) props.push(`letterSpacing: ${num(text.letterSpacing)}`);
-  props.push(`lineHeight: "${num(text.lineHeight)}"`);
+  props.push(`lineHeight: ${num(Math.round(text.fontSize * text.lineHeight * 100) / 100)}`);
   props.push(`textAlign: "${text.align}"`);
   props.push(`color: "${text.color}"`);
   if (layer.shadow !== null && layer.kind === "text") props.push(`textShadow: "${shadowCss(layer.shadow)}"`);

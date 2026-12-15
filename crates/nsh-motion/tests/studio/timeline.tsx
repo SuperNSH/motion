@@ -55,6 +55,12 @@ function Readout(props: { store: StudioStore }) {
     </Text>
   );
   const first = (id: string) => store.layers().find((item) => item.id === id);
+  const addNamed = (name: string, kind: "text" | "shape" | "badge", shape: "rect" | "star" | "arrow" | undefined, from: number, duration: number): void => {
+    store.dispatch(shape === undefined ? { type: "ADD_LAYER", kind } : { type: "ADD_LAYER", kind, shape });
+    const added = store.layers().at(-1);
+    if (added === undefined) return;
+    store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { name, from, duration } });
+  };
   return (
     <View style={{ gap: 6 }}>
       <View style={{ flexDirection: "row", gap: 12 }}>
@@ -71,6 +77,13 @@ function Readout(props: { store: StudioStore }) {
           {button("Add text layer", () => store.dispatch({ type: "ADD_LAYER", kind: "text" }))}
           {button("Add shape layer", () => store.dispatch({ type: "ADD_LAYER", kind: "shape" }))}
           {button("Add badge layer", () => store.dispatch({ type: "ADD_LAYER", kind: "badge" }))}
+          {button("Add sidecar stack", () => {
+            addNamed("Title", "text", undefined, 0, 60);
+            addNamed("Bar", "shape", "rect", 10, 40);
+            addNamed("Star", "shape", "star", 0, 60);
+            addNamed("Arrow", "shape", "arrow", 20, 20);
+          })}
+          {button("Clear marks", () => store.dispatch({ type: "CLEAR_MARKS" }))}
           {button("Copy selected", () => store.dispatch({ type: "COPY_SELECTED" }))}
           {button("Paste", () => store.dispatch({ type: "PASTE_CLIPBOARD" }))}
           {button("Undo", () => store.dispatch({ type: "UNDO" }))}
@@ -104,9 +117,10 @@ function Readout(props: { store: StudioStore }) {
       {readout("harness-in", () => String(state().inFrame ?? ""))}
       {readout("harness-out", () => String(state().outFrame ?? ""))}
       {readout("harness-markers", () => store.markers().map((marker) => marker.frame).join(","))}
-      {readout("harness-layer-1", () => layerLine(store, "layer-1"))}
-      {readout("harness-layer-2", () => layerLine(store, "layer-2"))}
-      {readout("harness-layer-3", () => layerLine(store, "layer-3"))}
+      <Each of={store.layers()} key={(layer) => layer.id}>
+        {(layer) => readout(`harness-layer-${layer().id.slice("layer-".length)}`, () => layerLine(store, layer().id))}
+      </Each>
+      {readout("harness-names", () => store.layers().map((layer) => layer.name).join(","))}
     </View>
   );
 }

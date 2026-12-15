@@ -1,5 +1,5 @@
 import { Scroll, Text, View, effect, signal, untracked, type GestureResponderEvent, type JSX, type MouseEvent, type PressEvent, type Signal, type ViewStyle } from "nsh";
-import { Slider } from "nsh/base";
+import { Slider, type ScrollbarTheme } from "nsh/base";
 
 import { previewSequences } from "./host";
 import { clampFrame, PLAYBACK_RATES, timecode } from "./playback";
@@ -10,10 +10,10 @@ import { INK, LABEL, PANEL_STYLE, StudioButton, StudioSlider, TABULAR, TRACK_HEI
 export const TIMELINE_GUTTER = 120;
 export type TimelineView = { start: number; span: number };
 export type ClipSpan = { from: number; duration: number };
-type DragMode = "scrub" | "pan" | "razor" | "move" | "trim-start" | "trim-end";
+type DragMode = "scrub" | "pan" | "razor" | "locked" | "move" | "trim-start" | "trim-end";
 type Drag = { mode: DragMode; id: string; startX: number; pageOrigin: number; clip: ClipSpan; viewStart: number; moved: boolean; done: boolean };
 type LaneHandlers = {
-  onPressDown: (e: PressEvent) => void;
+  onPressDown: (e: PressEvent, lane: StudioLayer | undefined, scrub: boolean) => void;
   onPress: (e: PressEvent) => void;
   onTouchMove: (e: GestureResponderEvent) => void;
   onMouseMove: (e: MouseEvent) => void;
@@ -43,6 +43,7 @@ const FILL_STYLE = { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 
 const SLOT_STYLE = { width: 18, height: TRACK_HEIGHT, alignItems: "center", justifyContent: "center", cursor: "pointer" } as const;
 const LABEL_STYLE = { color: INK.muted, fontSize: 11, numberOfLines: 1 } as const;
 const LANE_STYLE: ViewStyle = { flex: 1, height: TRACK_HEIGHT, borderRadius: 4, backgroundColor: INK.card, position: "relative", overflow: "hidden" };
+const TRACKS_SCROLLBAR: ScrollbarTheme = { mode: "always", vertical: { style: { position: "absolute", top: 0, bottom: 0, right: 0, width: 8, padding: 2 }, thumbStyle: { borderRadius: 2, backgroundColor: INK.muted } } };
 const SCRUB_TRACK: ViewStyle = { height: 14, justifyContent: "center", backgroundColor: "transparent" };
 
 function clamp(value: number, min: number, max: number): number {
@@ -51,6 +52,10 @@ function clamp(value: number, min: number, max: number): number {
 
 export function clipX(frame: number, laneWidth: number, view: TimelineView): number {
   return laneWidth > 0 && view.span > 0 ? ((frame - view.start) / view.span) * laneWidth : 0;
+}
+
+function clipHit(layer: StudioLayer, x: number, laneWidth: number, view: TimelineView): boolean {
+  return x >= clipX(layer.from, laneWidth, view) - 1 && x <= clipX(layer.from + layer.duration, laneWidth, view) + 1;
 }
 
 export function frameAtX(x: number, laneWidth: number, view: TimelineView): number {
@@ -179,45 +184,36 @@ export function StudioTimeline(props: { store: StudioStore }) {
     for (const seq of previewSequences()) out.push(seq.from, seq.end ?? duration());
     return out;
   };
-  const clipAt = (x: number): StudioLayer | undefined => {
-    const layers = store.layers();
-    const width = laneWidth();
-    const current = view();
-    for (let index = layers.length - 1; index >= 0; index--) {
-      const layer = layers[index];
-      if (x >= clipX(layer.from, width, current) - 1 && x <= clipX(layer.from + layer.duration, width, current) + 1) return layer;
-    }
-    return undefined;
-  };
-
   let drag: Drag | null = null;
-  const begin = (e: PressEvent, scrub: boolean): void => {
+  const begin = (e: PressEvent, lane: StudioLayer | undefined, scrub: boolean): void => {
     if (store.gesture()) store.dispatch({ type: "END_GESTURE" });
-    const idle: Drag = { mode: "move", id: "", startX: e.position.x, pageOrigin: e.pagePosition.x - e.position.x, clip: { from: 0, duration: 0 }, viewStart: 0, moved: false, done: false };
-    const tool = store.tool();
-    if (tool === "hand" || e.modifiers.alt) {
+    const idle: Drag = { mode: "scrub", id: "", startX: e.position.x, pageOrigin: e.pagePosition.x - e.position.x, clip: { from: 0, duration: 0 }, viewStart: 0, moved: false, done: false };
+    if (store.tool() === "hand" || e.modifiers.alt) {
       drag = { ...idle, mode: "pan", viewStart: view().start };
       return;
     }
-    const target = clipAt(e.position.x);
-    if (target === undefined) {
-      drag = scrub ? { ...idle, mode: "scrub" } : null;
-      return;
-    }
-    if (tool === "razor") {
-      drag = { ...idle, mode: "razor", id: target.id };
-      return;
-    }
-    if (target.locked) {
-      drag = null;
+    if (scrub) {
+      drag = idle;
       return;
     }
     const width = laneWidth();
     const current = view();
-    const left = clipX(target.from, width, current);
-    const right = clipX(target.from + target.duration, width, current);
+    if (lane === undefined || !clipHit(lane, e.position.x, width, current)) {
+      drag = null;
+      return;
+    }
+    if (store.tool() === "razor") {
+      drag = { ...idle, mode: "razor", id: lane.id };
+      return;
+    }
+    if (lane.locked) {
+      drag = { ...idle, mode: "locked", id: lane.id };
+      return;
+    }
+    const left = clipX(lane.from, width, current);
+    const right = clipX(lane.from + lane.duration, width, current);
     const mode: DragMode = e.position.x - left <= EDGE ? "trim-start" : right - e.position.x <= EDGE ? "trim-end" : "move";
-    drag = { ...idle, mode, id: target.id, clip: { from: target.from, duration: target.duration } };
+    drag = { ...idle, mode, id: lane.id, clip: { from: lane.from, duration: lane.duration } };
   };
   const seekAt = (x: number) => store.dispatch({ type: "SEEK", frame: clampFrame(frameAtX(x, laneWidth(), view()), duration()) });
   const moveTo = (x: number, alt: boolean): void => {
@@ -233,7 +229,7 @@ export function StudioTimeline(props: { store: StudioStore }) {
       seekAt(x);
       return;
     }
-    if (drag.mode === "razor") return;
+    if (drag.mode === "razor" || drag.mode === "locked") return;
     if (!drag.moved) {
       if (!store.selection().includes(drag.id)) store.dispatch({ type: "SELECT_LAYER", id: drag.id });
       store.dispatch({ type: "BEGIN_GESTURE" });
@@ -266,7 +262,7 @@ export function StudioTimeline(props: { store: StudioStore }) {
   };
   const touchX = (e: GestureResponderEvent): number => e.pageX - (drag?.pageOrigin ?? 0);
   const laneHandlers: LaneHandlers = {
-    onPressDown: (e) => begin(e, false),
+    onPressDown: begin,
     onPress: click,
     onTouchMove: (e) => moveTo(touchX(e), e.modifiers.alt),
     onMouseMove: (e) => {
@@ -276,7 +272,6 @@ export function StudioTimeline(props: { store: StudioStore }) {
     onMouseUp: release,
     onTouchEnd: release,
   };
-  const rulerHandlers: LaneHandlers = { ...laneHandlers, onPressDown: (e) => begin(e, true) };
   const trackHandlers: TrackHandlers = {
     onTouchMove: (e) => moveTo(touchX(e), e.modifiers.alt),
     onMouseMove: (e) => {
@@ -291,7 +286,7 @@ export function StudioTimeline(props: { store: StudioStore }) {
     <View style={{ ...PANEL_STYLE, height: DOCK_HEIGHT, padding: 12, gap: 8 }}>
       <Transport store={store} view={view} duration={duration} onZoom={(value) => view.set(zoomView(value, frame(), laneWidth(), view(), duration()))} onFit={() => view.set(fitView(duration()))} />
       <View style={{ position: "relative", gap: 2 }}>
-        <Ruler store={store} laneWidth={laneWidth} view={view} duration={duration} fps={fps} handlers={rulerHandlers} />
+        <Ruler store={store} laneWidth={laneWidth} view={view} duration={duration} fps={fps} handlers={laneHandlers} />
         <Tracks store={store} laneWidth={laneWidth} view={view} duration={duration} laneHandlers={laneHandlers} trackHandlers={trackHandlers} />
         <View testID="playhead" style={{ pointerEvents: "none", position: "absolute", left: TIMELINE_GUTTER + clipX(frame(), laneWidth(), view()) - 1, top: 0, bottom: 0, width: 2, backgroundColor: INK.text }} />
       </View>
@@ -340,7 +335,7 @@ function Transport(props: { store: StudioStore; view: () => TimelineView; durati
       <StudioButton label="Set in point at the playhead" selected={() => state().inFrame !== null} onPress={() => store.dispatch({ type: "SET_IN" })} width={36}>
         In
       </StudioButton>
-      <StudioButton label="Set out point at the playhead" onPress={() => store.dispatch({ type: "SET_OUT" })} width={40}>
+      <StudioButton label="Set out point at the playhead" selected={() => state().outFrame !== null} onPress={() => store.dispatch({ type: "SET_OUT" })} width={40}>
         Out
       </StudioButton>
       <If when={marked()}>
@@ -407,7 +402,7 @@ function Ruler(props: { store: StudioStore; laneWidth: Signal<number>; view: () 
         testID="ruler"
         style={{ flex: 1, position: "relative", cursor: store.tool() === "hand" ? "grab" : "pointer" }}
         onLayout={({ bounds }) => width.set(bounds.size.width)}
-        onPressDown={props.handlers.onPressDown}
+        onPressDown={(e) => props.handlers.onPressDown(e, undefined, true)}
         onPress={props.handlers.onPress}
         onTouchMove={props.handlers.onTouchMove}
         onMouseMove={props.handlers.onMouseMove}
@@ -465,6 +460,7 @@ function Tracks(props: { store: StudioStore; laneWidth: () => number; view: () =
     <Scroll
       style={{ height: TRACKS_HEIGHT }}
       contentStyle={{ gap: 2 }}
+      scrollbar={TRACKS_SCROLLBAR}
       onTouchMove={props.trackHandlers.onTouchMove}
       onMouseMove={props.trackHandlers.onMouseMove}
       onMouseUp={props.trackHandlers.onMouseUp}
@@ -495,7 +491,7 @@ function Tracks(props: { store: StudioStore; laneWidth: () => number; view: () =
       <Each of={store.layers()} key={(layer) => layer.id}>
         {(layer) => (
           <TrackRow gutter={<LayerGutter store={store} layer={layer} />}>
-            <View testID={`lane-${layer().id}`} style={FILL_STYLE} onPressDown={props.laneHandlers.onPressDown} onPress={props.laneHandlers.onPress} onTouchMove={props.laneHandlers.onTouchMove} onMouseMove={props.laneHandlers.onMouseMove} onMouseUp={props.laneHandlers.onMouseUp} onTouchEnd={props.laneHandlers.onTouchEnd}>
+            <View testID={`lane-${layer().id}`} style={FILL_STYLE} onPressDown={(e) => props.laneHandlers.onPressDown(e, layer(), false)} onPress={props.laneHandlers.onPress} onTouchMove={props.laneHandlers.onTouchMove} onMouseMove={props.laneHandlers.onMouseMove} onMouseUp={props.laneHandlers.onMouseUp} onTouchEnd={props.laneHandlers.onTouchEnd}>
               <LayerClip layer={layer} selected={() => store.selection().includes(layer().id)} laneWidth={props.laneWidth} view={props.view} />
             </View>
           </TrackRow>

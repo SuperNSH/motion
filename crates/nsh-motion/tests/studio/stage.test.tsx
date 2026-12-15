@@ -1,5 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
-import { applyResize, arrowPath, rotationFor, shapePath, snapOffset, stagePlacement, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
+import { applyResize, arrowPath, lineBarStyle, rotationFor, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
+import { defaultLayer } from "../../../../tsx/native-studio-state.ts";
 import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 
 const COMP = { width: 320, height: 180 };
@@ -102,6 +103,23 @@ test("the stage renders the composition and overlays with keyframes and transiti
   await app.press("label:Jump to start");
   for (let step = 0; step < 5; step++) await app.press("label:Next frame");
   expect([text(app, "id:harness-frame"), near(opacity(), 0.5, 0.05), near(overlayLeft(), (200 * 5) / 30, 1)]).toEqual(["5", true, true]);
+});
+
+test("at Fit zoom a press over a shape maps to its composition point and a drag moves it by its composition distance", async () => {
+  const app = await stage();
+  await app.press("label:Add centred star");
+  const current = frame(app);
+  const centre = (): { x: number; y: number } => ({ x: Math.round(current.left + current.width / 2), y: Math.round(current.top + current.height / 2) });
+  await app.drag("id:stage", { x: 0, y: 30 });
+  const star = layer(app, "1");
+  expect([text(app, "id:harness-selection"), near(star[0], 124), near(star[1] - 54, Math.round(30 / current.scale))]).toEqual(["layer-1", true, true]);
+  await app.keyboard.press("mod+z");
+  expect(near(layer(app, "1")[1], 54)).toBe(true);
+  await app.press("label:Text tool");
+  await app.press("id:stage", { position: centre() });
+  const title = layer(app, "2");
+  expect([text(app, "id:harness-tool"), truthy([near(title[0] + title[2] / 2, COMP.width / 2, 2), near(title[1] + title[3] / 2, COMP.height / 2, 2)])]).toEqual(["select", true]);
+  await shot(app, "fit-press");
 });
 
 test("clicking an overlay selects it, shift extends the selection, and clicking empty stage clears it", async () => {
@@ -267,6 +285,57 @@ test("the hand tool pans the stage at 100% zoom and Fit recentres", async () => 
   await app.press("label:Fit zoom");
   const fit = frame(app);
   expect(truthy([near(fit.left + fit.width / 2, fit.stageWidth / 2), near(fit.top + fit.height / 2, fit.stageHeight / 2)])).toBe(true);
+});
+
+test("the hand tool pans from Fit by pinning the fitted scale as a numeric zoom, and Fit recentres", async () => {
+  const app = await stage();
+  const before = frame(app);
+  expect(text(app, "id:harness-zoom")).toBe("fit");
+  await app.press("label:Hand tool");
+  await app.drag("id:stage", { x: 80, y: 30 });
+  const after = frame(app);
+  expect([near(after.left - before.left, 80), near(after.top - before.top, 30), near(after.scale, before.scale, 1e-9)]).toEqual([true, true, true]);
+  expect(text(app, "id:harness-zoom")).not.toBe("fit");
+  await shot(app, "hand-fit");
+  await app.press("label:Fit zoom");
+  const fit = frame(app);
+  expect([text(app, "id:harness-zoom"), near(fit.left, before.left), near(fit.top, before.top)]).toEqual(["fit", true, true]);
+});
+
+test("snapping ignores a hidden layer's edges", async () => {
+  const app = await stage();
+  await app.press("label:Add star shape");
+  await app.press("label:Hide layer 1");
+  await app.press("label:Add shape layer");
+  await app.press("label:100% zoom");
+  expect(app.count("id:overlay-layer-1")).toBe(0);
+  await app.drag("id:overlay-layer-2", { x: -22 });
+  const rect = layer(app, "2");
+  expect([near(rect[0], 93.2), near(rect[1], 54), app.count("id:snap-guide")]).toEqual([true, true, 0]);
+});
+
+test("a line shape draws its shadow, a press maps from the page position, and the help names the selection nudge", async () => {
+  const app = await stage();
+  await app.press("label:Add line with shadow");
+  expect([app.count("id:line-layer-1"), lineBarStyle({ ...defaultLayer("shape", "line", 30), shadow: { color: "#000000", x: 2, y: 3, blur: 4 } }).filter, lineBarStyle(defaultLayer("shape", "line", 30)).filter]).toEqual([1, "drop-shadow(2px 3px 4px #000000)", undefined]);
+  const press = { position: { x: 60, y: 60 }, pagePosition: { x: 588, y: 302 } };
+  expect([stagePoint(press, { x: 12, y: 12 }), stagePoint(press, null)]).toEqual([{ x: 576, y: 290 }, { x: 60, y: 60 }]);
+  await app.press("label:? Shortcuts");
+  expect([app.texts().includes("Step a frame (nudge the selection), Shift 10"), app.texts().some((t) => t.startsWith("Deselect"))]).toEqual([true, true]);
+});
+
+test("the stage says why it falls back to the system font, and never throws", async () => {
+  const app = await stage();
+  expect(app.count("id:stage-fonts")).toBe(0);
+  await app.press("label:Use no fonts dir");
+  expect(text(app, "id:stage-fonts")).toBe("Fonts: system fallback (no fonts directory was published)");
+  await app.press("label:Use fake fonts dir");
+  const pill = text(app, "id:stage-fonts");
+  if (pill === "") expect(await real(app), "only a host with a filesystem can register the fake font").toBe(true);
+  else expect(pill.startsWith("Fonts: system fallback (") && !pill.includes("no fonts directory")).toBe(true);
+  await shot(app, "fonts");
+  await app.press("label:Remove fake fonts dir");
+  expect(text(app, "id:stage-fonts")).toBe("Fonts: system fallback (no fonts directory was published)");
 });
 
 test("the caption shows the tool and the pointer position, and a double-click opens the inspector", async () => {
