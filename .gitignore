@@ -6,3 +6,4 @@ examples/*/out/
 spikes/*/target
 spikes/*/out
 .nsh-motion/
+.nsh/
