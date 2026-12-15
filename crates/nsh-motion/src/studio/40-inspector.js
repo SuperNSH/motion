@@ -486,7 +486,6 @@ function setupEditForm() {
     if (!layer) return;
     const value = text.value;
     layer.text = value;
-    if (!value.length) return;
     studio.mutate("Edit Text", (doc) => {
       const target = doc.layers.find((item) => item.id === layer.id);
       if (target) target.text = value;
@@ -685,8 +684,7 @@ function renderStudioLayers() {
     duplicate.setAttribute("aria-label", "Duplicate " + layer.name);
     duplicate.addEventListener("click", (event) => {
       event.stopPropagation();
-      const ids = studio.duplicate([layer.id]);
-      if (ids.length) selectStudio(ids, ids[0]);
+      duplicateUnlocked([layer], true);
     });
     const remove = iconButton("icon-btn", "delete", "Delete the layer (" + hintFor("⌫") + ")");
     remove.setAttribute("aria-label", "Delete " + layer.name);
@@ -771,31 +769,43 @@ function renderHistoryList() {
   const history = studio.state ? studio.state.history : null;
   const entries = history && Array.isArray(history.entries) ? history.entries : [];
   const undo = history ? history.undo : 0;
+  const redo = history ? history.redo : 0;
+  const rows = historyRows(history, entries, undo, redo);
   list.textContent = "";
-  $("history-count").textContent = entries.length ? String(undo) + " / " + entries.length : "";
-  if (!entries.length) {
+  $("history-count").textContent = rows.length ? undo + " / " + rows.length : "";
+  if (!rows.length) {
     list.appendChild(element("p", "note", studio.state ? "No history yet." : "History needs a newer server."));
     return;
   }
-  entries.forEach((entry, index) => {
-    const row = button("", "", index < undo ? "Jump back to before this edit" : "Redo up to here");
-    row.className = "hist-row";
-    row.appendChild(element("span", "hist-index", String(index + 1)));
-    row.appendChild(element("span", "hist-label", (entry.label || "Edit") + (entry.composition && entry.composition !== app.selected ? " · " + entry.composition : "")));
-    if (index === undo - 1) row.setAttribute("aria-current", "true");
-    row.addEventListener("click", () => jumpHistory(index));
-    list.appendChild(row);
+  rows.forEach((row, index) => {
+    const node = button("hist-row" + (row.redo ? " redo" : ""), "", row.redo ? "Redo " + (undo + redo - index) + " steps to after this edit" : index === undo - 1 ? "The current state" : "Undo " + (undo - 1 - index) + " steps to after this edit");
+    node.appendChild(element("span", "hist-index", String(index + 1)));
+    if (row.redo) node.appendChild(element("span", "hist-mark", "↻"));
+    node.appendChild(element("span", "hist-label", (row.label || "Edit") + (row.composition && row.composition !== app.selected ? " · " + row.composition : "")));
+    if (index === undo - 1) node.setAttribute("aria-current", "true");
+    node.addEventListener("click", () => jumpHistory(index));
+    list.appendChild(node);
   });
+}
+
+function historyRows(history, entries, undo, redo) {
+  const labeled = history && Array.isArray(history.redoEntries) ? history.redoEntries.slice(-redo) : [];
+  const unlabeled = redo - labeled.length;
+  const redoRows = [];
+  for (let i = 0; i < unlabeled; i++) redoRows.push({ redo: true, label: i === unlabeled - 1 && !labeled.length ? (history.redoLabel || "Redo") : "Redo" });
+  labeled.forEach((entry) => redoRows.push({ redo: true, label: entry.label || "Redo", composition: entry.composition }));
+  return entries.map((entry) => ({ label: entry.label, composition: entry.composition })).concat(redoRows);
 }
 
 function jumpHistory(index) {
   const history = studio.state ? studio.state.history : null;
   if (!history) return;
   const undo = history.undo;
-  const steps = index < undo ? undo - 1 - index : -(index - undo + 1);
+  const steps = index < undo ? undo - 1 - index : history.redo - (index - undo);
+  const direction = index < undo ? "undo" : "redo";
   const walk = (left) => {
-    if (left === 0) return;
-    historyStep(left > 0 ? "undo" : "redo", () => walk(left > 0 ? left - 1 : left + 1));
+    if (left <= 0) return;
+    historyStep(direction, (ok) => { if (ok) walk(left - 1); });
   };
   walk(steps);
 }
@@ -843,7 +853,7 @@ function closeTransitionPopover() {
   const node = $("transition-popover");
   if (node.hidden) return;
   node.hidden = true;
-  studio.endGesture(popover.key, "Transition");
+  studio.endGesture(popover.key);
   popover.key = null;
   popover.id = null;
 }
@@ -880,11 +890,17 @@ function setupTransitionPopover() {
   });
 }
 
-const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1, expanded: {}, version: null, edits: null, liveDefault: false };
+const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1, expanded: {}, version: null, edits: null, liveKey: null };
 
 function checkBody() {
   const c = current();
   return { composition: c.id, every: $("qa-every").value, safeArea: $("qa-safe").value !== "off", captionZone: Number($("qa-caption").value) };
+}
+
+function applyLiveDefault(composition) {
+  if (check.liveKey === composition) return;
+  check.liveKey = composition;
+  $("qa-live").checked = duration() <= 900;
 }
 
 function runCheck(waited) {
@@ -902,10 +918,6 @@ function runCheck(waited) {
     $("qa-state").className = "status";
     refreshState().then(() => runCheck(true));
     return;
-  }
-  if (!check.liveDefault) {
-    check.liveDefault = true;
-    $("qa-live").checked = duration() <= 900;
   }
   clearTimeout(check.timer);
   $("qa-state").textContent = "Starting";
@@ -945,7 +957,7 @@ function cancelCheck() {
 }
 
 function liveCheck() {
-  if (!check.liveDefault || !$("qa-live").checked || check.state === "running") return;
+  if (!$("qa-live").checked || check.state === "running") return;
   if (check.version === null) return;
   if (check.version === app.version && check.edits === editsVersion()) return;
   runCheck();
@@ -1250,6 +1262,11 @@ function startRender(overwrite) {
   if (quality !== "draft") body.crf = Number(quality);
   if ($("render-mute").checked) body.muted = true;
   if (overwrite) body.overwrite = true;
+  const status = app.renderStatus;
+  if (!overwrite && status && status.state === "done" && status.output === body.output) {
+    confirmOverwrite("The output " + body.output + " exists from the last render");
+    return;
+  }
   $("render-status").textContent = "Starting";
   $("render-status").className = "status render-note";
   fetch("/api/render", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body), cache: "no-store" }).then((response) => {
@@ -1258,11 +1275,8 @@ function startRender(overwrite) {
     if (!reply.ok) {
       const code = reply.body && reply.body.error ? reply.body.error.code : "";
       const message = reply.body && reply.body.error ? reply.body.error.message : "The render did not start";
-      if (reply.status === 409 && code === "ERR_BUSY" && !overwrite && /exists|overwrite/i.test(message)) {
-        confirmDialog("Overwrite the output?", message.replace(/^the /, "The ") + ". Overwrite it?", "Overwrite").then((ok) => {
-          if (ok) startRender(true);
-          else showRenderError("The output exists. Choose another name or overwrite it.");
-        });
+      if (reply.status === 409 && (code === "ERR_EXACT_BUSY" || code === "ERR_BUSY") && !overwrite && /exists|overwrite/i.test(message)) {
+        confirmOverwrite(message.replace(/^the /, "The "));
         return;
       }
       showRenderError(message);
@@ -1271,6 +1285,13 @@ function startRender(overwrite) {
     showRender(reply.body);
     pollRender();
   }, (error) => { showRenderError(String(error)); });
+}
+
+function confirmOverwrite(message) {
+  confirmDialog("Overwrite the output?", message + ". Overwrite it?", "Overwrite").then((ok) => {
+    if (ok) startRender(true);
+    else showRenderError("The output exists. Choose another name or overwrite it.");
+  });
 }
 
 function showRenderError(message) {

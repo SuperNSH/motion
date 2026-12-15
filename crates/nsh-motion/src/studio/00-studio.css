@@ -75,7 +75,7 @@ svg { display: block; flex: none; }
 }
 .select {
   height: 28px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--panel-2);
-  padding: 0 8px; max-width: 240px; min-width: 0; text-overflow: ellipsis;
+  padding: 0 8px; max-width: 300px; min-width: 0; text-overflow: ellipsis;
 }
 .status { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .status.wrap { white-space: normal; }
@@ -109,8 +109,12 @@ svg { display: block; flex: none; }
 .viewport.space.dragging, .viewport.hand.dragging { cursor: grabbing; }
 .viewport.picking, .viewport.picking.dragging { cursor: crosshair; }
 .viewport.drawing { cursor: crosshair; }
-.viewport:fullscreen { background: #000; }
-.viewport:fullscreen .guide, .viewport:fullscreen .grid-overlay, .viewport:fullscreen .ruler, .viewport:fullscreen .ruler-corner { display: none !important; }
+.app:fullscreen { grid-template-rows: minmax(0, 1fr); background: #000; }
+.app:fullscreen > .topbar, .app:fullscreen > .dock-splitter, .app:fullscreen > .dock, .app:fullscreen .toolbar, .app:fullscreen .sidebar { display: none; }
+.app:fullscreen .workspace { grid-template-columns: minmax(0, 1fr); }
+.app:fullscreen .preview { border-right: 0; }
+.app:fullscreen .viewport { background: #000; }
+.app:fullscreen .guide, .app:fullscreen .grid-overlay, .app:fullscreen .ruler, .app:fullscreen .ruler-corner { display: none !important; }
 .ruler { position: absolute; z-index: 3; pointer-events: none; background: var(--panel); }
 .ruler-x { left: var(--ruler); top: 0; right: 0; height: var(--ruler); border-bottom: 1px solid var(--line); }
 .ruler-y { top: var(--ruler); left: 0; bottom: 0; width: var(--ruler); border-right: 1px solid var(--line); }
@@ -155,7 +159,7 @@ svg { display: block; flex: none; }
   padding: 8px 10px; background: rgba(10, 12, 16, 0.88); border: 1px solid var(--line-2); border-radius: 12px; z-index: 12;
   opacity: 0; transition: opacity 0.25s; pointer-events: none;
 }
-.viewport:fullscreen .fs-transport.show { opacity: 1; pointer-events: auto; }
+.app:fullscreen .fs-transport.show { opacity: 1; pointer-events: auto; }
 .mono-light { font: 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--muted); padding: 0 6px; font-variant-numeric: tabular-nums; }
 .error {
   position: absolute; left: 14px; right: 14px; top: calc(var(--ruler) + 14px); max-height: 70%; overflow: hidden;
@@ -177,9 +181,9 @@ svg { display: block; flex: none; }
 .sidebar { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--panel); }
 .tabs { display: flex; height: 40px; border-bottom: 1px solid var(--line); flex: none; }
 .tab {
-  flex: 1; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted);
+  flex: 1 1 auto; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted);
   cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 4px; white-space: nowrap;
-  font-size: 12px; padding: 0 4px; min-width: 0; overflow: hidden;
+  font-size: 12px; padding: 0 6px; min-width: 0; overflow: hidden;
 }
 .tab:hover { color: var(--text); }
 .tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }

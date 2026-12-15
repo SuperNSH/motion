@@ -17,14 +17,14 @@ const studio = {
   clipboard: null,
   lastAddedId: null,
   copiedFromTsx: null,
-  lastCoalesce: null,
-  lastLabel: null
+  lastPost: null
 };
 
 function editsVersion() { return studio.state ? studio.state.version : 0; }
 function contractReady() { return !!(studio.state && studio.state.history && Array.isArray(studio.state.history.entries)); }
 function editsLoaded() { return studio.state !== null; }
 function editsBusy() { return !!studio.inflight || !!studio.pending || studio.scheduled; }
+function lastGestureKey() { return studio.pending ? studio.pending.coalesce : studio.lastPost ? studio.lastPost.coalesce : null; }
 
 function newLayerId() {
   let id = "";
@@ -161,9 +161,9 @@ function duplicateLayers(ids) {
   return created;
 }
 
-function removeLayers(ids) {
+function removeLayers(ids, label) {
   if (!ids.length) return;
-  studio.mutate("Delete", (doc) => { doc.layers = doc.layers.filter((layer) => !ids.includes(layer.id)); }, studio.beginGesture("delete"));
+  studio.mutate(label, (doc) => { doc.layers = doc.layers.filter((layer) => !ids.includes(layer.id)); }, studio.beginGesture(label === "Cut" ? "cut" : "delete"));
 }
 
 function splitLayerDocument(id, frame) {
@@ -254,7 +254,7 @@ studio.endGesture = (key) => {
   if (key) flushEdits();
 };
 studio.duplicate = (ids) => duplicateLayers(ids);
-studio.remove = (ids) => removeLayers(ids);
+studio.remove = (ids, label) => removeLayers(ids, label || "Delete");
 studio.split = (id, frame) => splitLayerDocument(id, frame);
 studio.reorder = (id, index) => reorderLayer(id, index);
 studio.undo = () => historyStep("undo");
@@ -331,8 +331,7 @@ function postEdits() {
   }
   const controller = new AbortController();
   studio.inflight = { controller, coalesce: pending.coalesce, payload };
-  studio.lastCoalesce = pending.coalesce;
-  studio.lastLabel = pending.label;
+  studio.lastPost = { label: pending.label, coalesce: pending.coalesce };
   fetch("/api/edits", { method: "POST", headers: JSON_HEADERS, body: payload, cache: "no-store", signal: controller.signal }).then((response) => {
     return response.json().then((body) => ({ ok: response.ok, status: response.status, body }));
   }).then((reply) => {
@@ -341,7 +340,7 @@ function postEdits() {
       rollbackEdits(reply.body && reply.body.error ? reply.body.error.message : "The edit was refused (" + reply.status + ")", JSON.parse(payload).document);
       return;
     }
-    applyEdits(reply.body, !studio.pending && !studio.scheduled);
+    applyEdits(reply.body, !studio.pending && !studio.scheduled, true);
     if (studio.pending && !studio.scheduled) postEdits();
   }, (error) => {
     if (studio.inflight && studio.inflight.controller === controller) studio.inflight = null;
@@ -353,6 +352,7 @@ function postEdits() {
 function rollbackEdits(message, refused) {
   studio.pending = null;
   studio.scheduled = false;
+  studio.lastPost = null;
   if (studio.state) {
     const confirmed = studio.state.document ? studio.state.document.layers : [];
     const byId = new Map(confirmed.map((layer) => [layer.id, layer]));
@@ -400,10 +400,11 @@ function markRefusedField(message, refused) {
 }
 
 function applyMeasured() {
-  if (!studio.measured) return;
-  const textSized = TEXT_LABELS.includes(studio.lastLabel);
+  if (!studio.measured || !studio.lastPost) return;
+  const textSized = TEXT_LABELS.includes(studio.lastPost.label);
   const changes = [];
   studio.doc.layers.forEach((layer) => {
+    if (locallySized(layer)) return;
     const measured = studio.measured[layer.id];
     if (!measured || !(measured.width > 0) || !(measured.height > 0)) return;
     if (layer.kind === "badge" && (Math.round(measured.width) !== layer.width || Math.round(measured.height) !== layer.height)) changes.push({ layer, width: Math.round(measured.width), height: Math.round(measured.height) });
@@ -418,14 +419,15 @@ function applyMeasured() {
         target.height = height;
       }
     });
-  }, studio.lastCoalesce || studio.gestureKey("auto-size"));
+  }, studio.lastPost.coalesce || studio.gestureKey("auto-size"));
 }
 
-function applyEdits(state, replace) {
+function applyEdits(state, replace, posted) {
   const previousVersion = editsVersion();
   studio.state = state;
   studio.measured = state.measured && typeof state.measured === "object" ? state.measured : {};
   studio.orphaned = Array.isArray(state.orphaned) ? state.orphaned : [];
+  if (!posted) studio.lastPost = null;
   if (replace || !studio.doc.layers.length) {
     studio.doc = copyObject(state.document || { layers: [] });
   } else {

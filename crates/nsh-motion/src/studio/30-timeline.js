@@ -215,6 +215,7 @@ function relayoutTimeline() {
   updateZoomSlider();
   drawWaves();
   app.suppressPlayheadScroll = false;
+  applyDockHeight();
 }
 
 function updateZoomSlider() {
@@ -269,6 +270,7 @@ function tsxHeadRow(count) {
     storeFlag("studio.tsx-collapsed", app.tsxCollapsed);
     $("tl").classList.toggle("tsx-collapsed", app.tsxCollapsed);
     label.classList.toggle("collapsed", app.tsxCollapsed);
+    applyDockHeight();
   });
   label.classList.toggle("collapsed", app.tsxCollapsed);
   row.appendChild(label);
@@ -700,10 +702,7 @@ function setupTimeline() {
   }, { passive: false });
   $("tl-zoom").addEventListener("input", (event) => {
     const t = Number(event.currentTarget.value);
-    const fit = fitPixels();
-    const next = MIN_PX_PER_FRAME * Math.pow(MAX_PX_PER_FRAME / MIN_PX_PER_FRAME, t);
-    app.pxPerFrame = Math.abs(next - fit) <= fit * 0.02 ? null : clamp(next, MIN_PX_PER_FRAME, MAX_PX_PER_FRAME);
-    relayoutTimeline();
+    zoomTimelineTo(MIN_PX_PER_FRAME * Math.pow(MAX_PX_PER_FRAME / MIN_PX_PER_FRAME, t));
   });
 }
 
@@ -879,15 +878,15 @@ function clipEnd(event) {
   tl.querySelectorAll(".drop-before, .drop-after").forEach((node) => node.classList.remove("drop-before", "drop-after"));
   showTimelineGuide(null);
   if (g.kind === "transition") {
-    studio.endGesture(g.key, "Transition");
+    studio.endGesture(g.key);
   } else if (g.kind === "trim") {
-    studio.endGesture(g.key, g.side === "in" ? "Trim start" : "Trim end");
-  } else if (g.mode === "reorder") {
-    if (g.reordered) studio.reorder(g.ids[0], studio.doc.layers.length - 1 - g.insertDisplay);
-  } else if (g.mode === "move") {
-    studio.endGesture(g.key, "Move");
-  } else {
-    studio.endGesture(g.key, "Move");
+    studio.endGesture(g.key);
+  } else if (g.kind === "clip") {
+    if (g.mode === "reorder") {
+      if (g.reordered) studio.reorder(g.ids[0], studio.doc.layers.length - 1 - g.insertDisplay);
+    } else {
+      studio.endGesture(g.key);
+    }
   }
   syncClips();
 }
@@ -908,10 +907,12 @@ function diamondMove(event) {
   const frame = clamp(absolute - layer.from, previous ? previous.frame + 1 : 0, next ? next.frame - 1 : layer.duration - 1);
   if (kfs[g.index].frame === frame) return;
   const value = kfs[g.index].value;
+  const active = isActiveDiamond(g.id, g.prop, g.index);
   studio.mutate("Keyframe", (doc) => {
     const target = doc.layers.find((item) => item.id === g.id);
     if (target) target.keyframes[g.prop][g.index].frame = frame;
   }, g.key);
+  if (active) activeDiamond = { id: g.id, prop: g.prop, frame };
   const lane = tl.querySelector('.kf-lane[data-prop="' + g.prop + '"]');
   const nodes = lane ? Array.from(lane.querySelectorAll(".keyframe-diamond")) : [];
   const sorted = kfs.slice().sort((a, b) => a.frame - b.frame);
@@ -961,7 +962,7 @@ function diamondEnd(event) {
     const node = lane && Array.from(lane.querySelectorAll(".keyframe-diamond")).find((diamond) => diamond.classList.contains("active"));
     if (node) openKfPopover(node);
   } else {
-    studio.endGesture(g.key, "Keyframe");
+    studio.endGesture(g.key);
     syncClips();
   }
 }
@@ -995,7 +996,7 @@ function closeKfPopover() {
   const node = $("kp-popover");
   if (node.hidden) return;
   node.hidden = true;
-  studio.endGesture(kfPopover.key, "Keyframe");
+  studio.endGesture(kfPopover.key);
   kfPopover.key = null;
 }
 
@@ -1165,7 +1166,7 @@ function markerEnd(event) {
   markerGesture = null;
   const tl = $("tl");
   if (tl.hasPointerCapture && tl.hasPointerCapture(event.pointerId)) tl.releasePointerCapture(event.pointerId);
-  if (g.moved) studio.endGesture(g.key, "Move marker");
+  if (g.moved) studio.endGesture(g.key);
 }
 
 function toggleMarkerAtPlayhead() {
@@ -1262,6 +1263,7 @@ function syncClips() {
     updateStudioRow(row, layer);
   });
   syncMarkers();
+  applyDockHeight();
 }
 
 function loadTimeline() {
@@ -1307,9 +1309,9 @@ function loadTimeline() {
     app.defaults = merged(schemaDefaults(c), timeline.defaults || {});
     syncValues();
     syncFormWithState();
+    applyLiveDefault(c.id);
     updateTransport();
     renderTimeline();
-    applyDockHeight();
     ensureFrame();
   }, () => {
     if (app.timelineKey === key) app.timelineKey = null;
@@ -1346,9 +1348,13 @@ function loadWaveform() {
 }
 
 function zoomTimeline(factor, anchor) {
+  zoomTimelineTo(pxPerFrame() * factor, anchor);
+}
+
+function zoomTimelineTo(target, anchor) {
   const before = pxPerFrame();
   const fit = fitPixels();
-  const next = clamp(before * factor, MIN_PX_PER_FRAME, MAX_PX_PER_FRAME);
+  const next = clamp(target, MIN_PX_PER_FRAME, MAX_PX_PER_FRAME);
   app.pxPerFrame = Math.abs(next - fit) <= fit * 0.02 ? null : next;
   const scroll = $("tl-scroll");
   const anchorFrame = anchor ? anchor.frame : app.frame;

@@ -34,11 +34,17 @@ function animatedValue(layer, prop, frame) {
 }
 
 function measuredSize(layer) {
+  if (locallySized(layer)) return { width: layer.width, height: layer.height };
   const measured = studio.measured ? studio.measured[layer.id] : null;
   if (!measured || !(measured.width > 0) || !(measured.height > 0)) return null;
   if (layer.kind === "badge") return measured;
   if (layer.kind === "text") return { width: layer.width, height: measured.height };
   return null;
+}
+
+function locallySized(layer) {
+  const area = $("inline-editor");
+  return !area.hidden && area.dataset.layerId === layer.id;
 }
 
 function layerBox(layer, frame) {
@@ -434,7 +440,7 @@ function endCanvasGesture() {
   if (viewport.hasPointerCapture && viewport.hasPointerCapture(gesture.pointerId)) viewport.releasePointerCapture(gesture.pointerId);
   hideSnapGuides();
   $("rubber-band").hidden = true;
-  if (gesture.key) studio.endGesture(gesture.key, gesture.label);
+  if (gesture.key) studio.endGesture(gesture.key);
   $("gizmo-badge").hidden = true;
   layoutGizmo();
 }
@@ -746,13 +752,20 @@ function nudgeSelection(dx, dy) {
   }, key);
 }
 
-function duplicateSelection() {
-  const layers = selectedLayers();
+function duplicateSelection() { duplicateUnlocked(selectedLayers()); }
+
+function duplicateUnlocked(layers, keepTab) {
   if (!layers.length) return;
-  const ids = studio.duplicate(layers.map((layer) => layer.id));
+  const unlocked = layers.filter((layer) => !layer.locked);
+  if (!unlocked.length) {
+    setStatus(skippedLocks(layers.length), "bad");
+    return;
+  }
+  if (layers.length > unlocked.length) setStatus(skippedLocks(layers.length - unlocked.length), "");
+  const ids = studio.duplicate(unlocked.map((layer) => layer.id));
   if (ids.length) {
     selectStudio(ids, ids[ids.length - 1]);
-    setTab("edit");
+    if (!keepTab) setTab("edit");
   }
 }
 
@@ -816,7 +829,7 @@ function cutSelection() {
   }
   studio.clipboard = cuttable.map((layer) => copyObject(layer));
   const ids = new Set(cuttable.map((layer) => layer.id));
-  studio.remove(Array.from(ids));
+  studio.remove(Array.from(ids), "Cut");
   selectStudio(sel.ids.filter((id) => !ids.has(id)), ids.has(sel.primary) ? null : sel.primary);
   setStatus("Cut " + cuttable.length + " layer" + (cuttable.length === 1 ? "" : "s"), "ok");
 }
@@ -918,6 +931,7 @@ function distributeSelection(axis) {
       setLayerProperty(doc, item.layer.id, horizontal ? "x" : "y", Math.round(first + step * index - item.size / 2), app.frame);
     });
   }, studio.beginGesture("distribute"));
+  setStatus("Distributed " + movable.length + " layers " + (horizontal ? "horizontally" : "vertically"), "ok");
 }
 
 const ARRANGE_LABELS = { forward: "Bring forward", backward: "Send backward", front: "Bring to front", back: "Send to back" };
@@ -952,10 +966,13 @@ function openInlineEditor(id) {
   if (!sel.ids.includes(layer.id)) selectStudio([layer.id], layer.id);
   if (app.playing) pause();
   const area = $("inline-editor");
+  const fresh = layer.id === studio.lastAddedId && !!lastGestureKey();
   area.dataset.layerId = layer.id;
+  area.dataset.original = layer.text;
+  area.dataset.sizes = JSON.stringify([layer.width, layer.height]);
+  area.dataset.key = fresh ? lastGestureKey() : studio.beginGesture("edit-text");
   area.value = layer.text;
   area.hidden = false;
-  area.dataset.key = studio.beginGesture("edit-text");
   app.hideLayer = layer.id;
   app.shownKey = null;
   ensureFontFace(layer.fontFamily);
@@ -1001,6 +1018,7 @@ function layoutInlineEditor() {
   area.style.letterSpacing = layer.letterSpacing * f + "px";
   area.style.lineHeight = layer.fontSize * layer.lineHeight * f + "px";
   area.style.textAlign = layer.align;
+  area.style.whiteSpace = layer.kind === "badge" && !layer.maxWidth ? "pre" : "pre-wrap";
   area.style.color = layer.color ? layer.color.slice(0, 7) : "#ffffff";
   area.style.background = layer.kind === "badge" && layer.fill ? layer.fill : "transparent";
   area.style.borderRadius = (layer.radius || 0) * f + "px";
@@ -1024,41 +1042,85 @@ function closeInlineEditor(commit) {
   const id = area.dataset.layerId;
   const key = area.dataset.key;
   const original = area.dataset.original;
-  const empty = area.value.length === 0;
+  const sizes = JSON.parse(area.dataset.sizes);
+  const text = area.value;
   const fresh = id === studio.lastAddedId;
+  const layer = layerById(id);
   area.hidden = true;
   area.value = "";
   delete area.dataset.layerId;
   delete area.dataset.key;
   delete area.dataset.original;
+  delete area.dataset.sizes;
   app.hideLayer = null;
-  if ((!commit || empty) && id && original !== undefined) {
-    studio.mutate("Edit Text", (doc) => {
-      const layer = doc.layers.find((item) => item.id === id);
-      if (layer) layer.text = original;
-    }, key);
+  if (layer && !commit && text !== original) {
+    layer.text = original;
+    layer.width = sizes[0];
+    layer.height = sizes[1];
   }
-  if (fresh && (!commit || empty)) {
-    if (commit || original !== undefined) studio.endGesture(key, "Edit Text");
-    studio.lastAddedId = null;
-    studio.remove([id]);
-    selectStudio(sel.ids.filter((other) => other !== id), sel.primary === id ? null : sel.primary);
-    setStatus("Layer removed", "");
-  } else {
-    if (commit || original !== undefined) studio.endGesture(key, "Edit Text");
-    if (commit && id) nameFromText(id);
-    studio.lastAddedId = null;
+  if (fresh && (!commit || !text.length)) {
+    if (layer) {
+      studio.remove([id]);
+      selectStudio(sel.ids.filter((other) => other !== id), sel.primary === id ? null : sel.primary);
+      setStatus("Layer removed", "");
+    }
+  } else if (layer && commit && text !== original) {
+    commitInlineText(layer, text, key);
   }
+  studio.lastAddedId = null;
   layoutGizmo();
   ensureFrame();
 }
 
-function nameFromText(id) {
-  const layer = layerById(id);
-  if (!layer || layer.name !== layer.kind.charAt(0).toUpperCase() + layer.kind.slice(1)) return;
-  const firstLine = (layer.text || "").split("\n")[0].trim();
-  if (!firstLine) return;
-  renameLayer(id, firstLine.slice(0, 24));
+function commitInlineText(layer, text, key) {
+  studio.mutate("Edit Text", (doc) => {
+    const target = doc.layers.find((item) => item.id === layer.id);
+    if (!target) return;
+    target.text = text;
+    const defaultName = target.kind.charAt(0).toUpperCase() + target.kind.slice(1);
+    const firstLine = text.split("\n")[0].trim();
+    if (target.name === defaultName && firstLine) target.name = firstLine.slice(0, 24);
+  }, key);
+}
+
+let measureContext = null;
+
+function estimateTextSize(layer, text) {
+  if (!measureContext) measureContext = document.createElement("canvas").getContext("2d");
+  const family = layer.fontFamily || "Inter";
+  measureContext.font = (layer.fontStyle || "normal") + " " + layer.fontWeight + " " + layer.fontSize + 'px "' + family + '", system-ui, sans-serif';
+  measureContext.letterSpacing = (layer.letterSpacing || 0) + "px";
+  const transform = layer.textTransform || "none";
+  const show = (line) => transform === "uppercase" ? line.toUpperCase() : transform === "lowercase" ? line.toLowerCase() : transform === "capitalize" ? line.replace(/(^|\s)(\S)/g, (m, a, b) => a + b.toUpperCase()) : line;
+  const padding = layer.kind === "badge" ? layer.padding || 0 : 0;
+  const limit = layer.maxWidth ? layer.maxWidth - 2 * padding : layer.kind === "badge" ? Infinity : layer.width;
+  let lines = 0;
+  let widest = 0;
+  text.split("\n").forEach((paragraph) => {
+    const shown = show(paragraph);
+    const width = measureContext.measureText(shown).width;
+    if (shown.length && limit < width && /\s/.test(shown)) {
+      const words = shown.split(/(\s+)/);
+      let line = "";
+      const flush = () => {
+        lines++;
+        widest = Math.max(widest, measureContext.measureText(line).width);
+        line = "";
+      };
+      words.forEach((word) => {
+        if (line && measureContext.measureText(line + word).width > limit) flush();
+        line += word;
+      });
+      flush();
+    } else {
+      lines++;
+      widest = Math.max(widest, width);
+    }
+  });
+  lines = Math.max(1, lines);
+  const height = Math.round(lines * layer.fontSize * layer.lineHeight + 2 * padding);
+  if (layer.kind !== "badge") return { width: layer.width, height };
+  return { width: Math.round(layer.maxWidth ? Math.min(layer.maxWidth, Math.max(layer.width, widest + 2 * padding)) : Math.max(layer.width, widest + 2 * padding)), height: Math.max(layer.height, height) };
 }
 
 function setupInlineEditor() {
@@ -1066,16 +1128,17 @@ function setupInlineEditor() {
   area.maxLength = 4000;
   area.addEventListener("input", () => {
     if (area.hidden) return;
-    const id = area.dataset.layerId;
-    if (area.dataset.original === undefined) area.dataset.original = layerById(id) ? layerById(id).text : "";
-    const text = area.value;
-    const layer = layerById(id);
-    if (layer) layer.text = text;
-    if (!text.length) return;
-    studio.mutate("Edit Text", (doc) => {
-      const target = doc.layers.find((item) => item.id === id);
-      if (target) target.text = text;
-    }, area.dataset.key);
+    const layer = layerById(area.dataset.layerId);
+    if (!layer) return;
+    layer.text = area.value;
+    const sizes = JSON.parse(area.dataset.sizes);
+    const base = Object.assign({}, layer, { width: sizes[0], height: sizes[1] });
+    const size = estimateTextSize(base, layer.text);
+    layer.width = size.width;
+    layer.height = size.height;
+    layoutInlineEditor();
+    layoutGizmo();
+    if (app.tab === "edit") renderEdit();
   });
   area.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {

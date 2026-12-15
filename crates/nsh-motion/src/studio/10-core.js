@@ -1,6 +1,7 @@
 "use strict";
 
-const SCALE_STEPS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4];
+const MAX_FRAME_SCALE = 1;
+const SCALE_STEPS = [0.25, 0.5, 0.75, 1];
 const ZOOM_LEVELS = { "0.5": 0.5, "1": 1, "2": 2 };
 const LABEL_WIDTH = 246;
 const TRACK_PADDING = 40;
@@ -45,7 +46,7 @@ const MOD = IS_MAC ? "⌘" : "Ctrl";
 const HOTKEYS = [
   { title: "Tools", rows: [["V", "Select"], ["T", "Text"], ["R", "Shape"], ["H", "Hand"], ["C", "Razor"], ["Y", "Inspect: click the frame to select a composition layer"]] },
   { title: "Transport", rows: [["Space", "Play or pause. Hold Space and drag to pan the canvas"], ["J K L", "Shuttle reverse, pause, forward. Press again to double the speed"], [", .", "Previous and next frame"], ["< >", "Jump one second back and forward"], ["Home End", "First and last frame"]] },
-  { title: "Arrows", rows: [["← → ↑ ↓", "With a Studio layer selected: nudge 1 px. Otherwise step 1 frame"], ["Shift + arrows", "Nudge 10 px, or step 10 frames"], ["Alt + arrows", "Nudge 1 px (10 with Shift) whatever the focus"]] },
+  { title: "Arrows", rows: [["← → ↑ ↓", "With a Studio layer selected: nudge 1 px. Otherwise step 1 frame"], ["Shift + arrows", "Nudge 10 px, or step 10 frames"], ["Alt + arrows", "Nudge 1 px whatever the focus"], ["Alt+Shift+↑ ↓", "Nudge 10 px (Alt+Shift+← → steps keyframes)"]] },
   { title: "Marks", rows: [["I O", "Mark in and mark out at the playhead"], ["Shift+I Shift+O", "Go to the in point, to the out point"], ["\\", "Clear the marks"], ["Alt+\\", "Loop the range"]] },
   { title: "Markers", rows: [["M", "Add a marker at the playhead, or remove the one under it"], ["Shift+M Alt+M", "Next and previous marker"], ["double-click", "Label a marker. Drag it to move; right-click or Alt+click to delete"]] },
   { title: "Sound", rows: [["U", "Mute the sound"]] },
@@ -61,6 +62,7 @@ const HOTKEYS = [
 const ICONS = {
   select: { d: "M3 2l10 7-4.5.6L6 14z", fill: true },
   text: { d: "M3 3h10v2.5h-3.75V13h-2.5V5.5H3z", fill: true },
+  badge: { d: "M4.5 4.5h7a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-7a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2z", fill: true },
   shape: "M2.5 2.5h11v11h-11z",
   hand: "M5 8V3.5a1 1 0 0 1 2 0V7m0-3.5a1 1 0 0 1 2 0V7m0-2.5a1 1 0 0 1 2 0V8m0-1a1 1 0 0 1 2 0v3c0 3-2 4.5-4.5 4.5S4.5 13 3.5 11L2.3 8.6a 1 1 0 0 1 1.7-1L5 9.5",
   razor: "M4 3.5a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 5a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM6 6.8l7 5.4M6 9.2l7-5.4",
@@ -217,7 +219,7 @@ function quantizeScale(value) {
   for (let i = 0; i < SCALE_STEPS.length; i++) {
     if (SCALE_STEPS[i] >= value - 1e-9) return SCALE_STEPS[i];
   }
-  return 4;
+  return MAX_FRAME_SCALE;
 }
 function niceStep(span) {
   if (span >= 100) return 1;
@@ -272,7 +274,7 @@ function displayFactor() {
 }
 function frameScale() {
   const dpr = window.devicePixelRatio || 1;
-  return quantizeScale(Math.min(4, displayFactor() * dpr));
+  return quantizeScale(Math.min(MAX_FRAME_SCALE, displayFactor() * dpr));
 }
 function frameUrl(frame, scale, format, hide) {
   const c = current();
@@ -301,12 +303,15 @@ function ensureFrame() {
     if (app.shownKey !== key) showFrame(entry, key);
   } else if (Date.now() < app.retryAt) {
     scheduleRetry();
-  } else if (!app.flights.some((flight) => flight.key === key && flight.current)) {
-    app.flights.filter((flight) => !flight.current).forEach((flight) => {
+  } else if (!app.flights.some((flight) => flight.key === key)) {
+    app.flights.slice().forEach((flight) => {
       flight.controller.abort();
       removeFlight(flight);
     });
     requestFrame(app.frame, scale, key, true);
+  } else {
+    const shared = app.flights.find((flight) => flight.key === key);
+    if (shared) promoteFlight(shared);
   }
   prefetchFrames(scale);
   updateCaching();
@@ -338,28 +343,40 @@ function removeFlight(flight) {
   if (index >= 0) app.flights.splice(index, 1);
 }
 
+function promoteFlight(flight) {
+  flight.current = true;
+  if (!flight.spinner) flight.spinner = setTimeout(() => { if (app.flights.includes(flight)) $("spinner").hidden = false; }, SPINNER_MS);
+}
+
 function requestFrame(frame, scale, key, currentFlight, sink) {
+  const url = frameUrl(frame, scale, sink ? "jpg" : displayFormat(), currentFlight ? app.hideLayer : null);
+  const existing = app.flights.find((flight) => flight.url === url);
+  if (existing) {
+    if (currentFlight) promoteFlight(existing);
+    if (sink) existing.sinks.push(sink);
+    return;
+  }
   const controller = new AbortController();
-  const flight = { frame, key, scale, current: currentFlight, controller, epoch: app.epoch, version: app.version, selected: app.selected, spinner: null };
+  const flight = { frame, key, url, scale, current: currentFlight, controller, epoch: app.epoch, version: app.version, selected: app.selected, spinner: null, sinks: sink ? [sink] : [] };
   app.flights.push(flight);
   if (currentFlight) flight.spinner = setTimeout(() => { if (app.flights.includes(flight)) $("spinner").hidden = false; }, SPINNER_MS);
-  fetch(frameUrl(frame, scale, sink ? "jpg" : displayFormat(), currentFlight ? app.hideLayer : null), { cache: "no-store", signal: controller.signal }).then((response) => {
-    if (response.status === 410) {
-      if (currentFlight) refreshState();
-      return null;
-    }
-    if (!response.ok) {
-      return response.json().catch(() => null).then((body) => {
-        if (currentFlight) frameFailed(flight, body && body.error ? body.error : { code: "HTTP " + response.status, message: response.statusText });
+  fetch(url, { cache: "no-store", signal: controller.signal }).then((response) => {
+    if (response.ok) return response.blob();
+    return response.json().catch(() => null).then((body) => {
+      const error = body && body.error ? body.error : { code: "HTTP " + response.status, message: response.statusText };
+      logFrameRefusal(response.status, error, url);
+      if (response.status === 410) {
+        if (currentFlight) refreshState();
         return null;
-      });
-    }
-    return response.blob();
+      }
+      if (currentFlight) frameFailed(flight, error);
+      return null;
+    });
   }).then((blob) => {
     if (!blob) return;
-    if (sink) sink(blob);
-    else cacheFrame(key, blob);
-    if (currentFlight && !sink && flight.epoch === app.epoch && flight.version === app.version && flight.selected === app.selected && key === currentFrameKey()) {
+    flight.sinks.forEach((sink) => sink(blob));
+    if (!flight.sinks.length) cacheFrame(key, blob);
+    if (flight.epoch === app.epoch && flight.version === app.version && flight.selected === app.selected && key === currentFrameKey()) {
       const entry = app.frameCache.get(key);
       if (entry && app.shownKey !== key) showFrame(entry, key);
     }
@@ -373,8 +390,13 @@ function requestFrame(frame, scale, key, currentFlight, sink) {
     if (wasCurrent && !app.flights.some((other) => other.current)) $("spinner").hidden = true;
     if (wasCurrent) renderError();
     ensureFrame();
-    if (sink) sink.done();
+    flight.sinks.forEach((sink) => sink.done());
   });
+}
+
+function logFrameRefusal(status, error, url) {
+  app.clientConsole.push("frame request refused: " + status + " " + (error && error.code ? error.code : "") + " " + url);
+  renderConsole();
 }
 
 function cacheFrame(key, blob) {
@@ -794,7 +816,7 @@ function buildPickers() {
   app.pickerKey = key;
   select.textContent = "";
   app.compositions.forEach((c) => {
-    const option = element("option", "", c.id + " · " + c.width + "x" + c.height + " · " + c.fps + " fps · " + c.durationInFrames + " frames");
+    const option = element("option", "", c.id + " · " + c.width + "×" + c.height + " · " + c.fps + " fps · " + c.durationInFrames + " f");
     option.value = c.id;
     select.appendChild(option);
   });
@@ -823,14 +845,15 @@ function consoleEntries() {
   const out = [];
   const index = new Map();
   lines.forEach((line) => {
-    const text = String(line).replace(/\s*\(x\d+\)\s*$/, "");
+    const match = /^(.*?)\s*\(x(\d+)\)\s*$/.exec(String(line));
+    const text = match ? match[1] : String(line);
     let entry = index.get(text);
     if (!entry) {
       entry = { text, count: 0, error: /^error/i.test(text) };
       index.set(text, entry);
       out.push(entry);
     }
-    entry.count++;
+    entry.count += match ? Number(match[2]) : 1;
   });
   return out;
 }
@@ -1175,10 +1198,11 @@ function connect() {
 }
 
 function toggleFullscreen() {
+  const appRoot = document.querySelector(".app");
   if (document.fullscreenElement) {
     document.exitFullscreen();
   } else {
-    $("viewport").requestFullscreen().catch(() => {});
+    appRoot.requestFullscreen().catch(() => {});
   }
 }
 
@@ -1263,6 +1287,7 @@ function onKey(event) {
     return;
   }
   if (inline) return;
+  if (event.key === "Escape" && document.fullscreenElement) document.exitFullscreen();
   if (event.key === "Escape" && isTextEntry(target)) {
     if (target.closest("#render-dialog") || target.closest("#help-dialog") || target.closest("#confirm-dialog")) escapeTopMost();
     else target.blur();
@@ -1355,8 +1380,9 @@ function plainKey(event, target) {
         return true;
       }
       if (base === "ArrowLeft" || base === "ArrowRight") {
-        if (document.activeElement === $("tl-scroll")) {
-          $("tl-scroll").scrollLeft += (base === "ArrowLeft" ? -1 : 1) * 60;
+        const scroll = $("tl-scroll");
+        if (target === scroll && scroll.matches(":focus-visible") && scroll.scrollWidth > scroll.clientWidth + 1) {
+          scroll.scrollLeft += (base === "ArrowLeft" ? -1 : 1) * 60;
           return true;
         }
         step(base === "ArrowLeft" ? -by : by);
@@ -1397,7 +1423,7 @@ function handleModifierKey(event, guarded) {
   const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
   if (!mod) {
     if (alt && arrows[base]) {
-      if (shift) stepKeyframe(base === "ArrowLeft" ? -1 : base === "ArrowRight" ? 1 : 0);
+      if (shift && (base === "ArrowLeft" || base === "ArrowRight")) stepKeyframe(base === "ArrowLeft" ? -1 : 1);
       else {
         const by = shift ? 10 : 1;
         nudgeSelection(arrows[base][0] * by, arrows[base][1] * by);

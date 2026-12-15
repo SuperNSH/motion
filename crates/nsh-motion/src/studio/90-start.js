@@ -39,7 +39,7 @@ function setupTools() {
   });
   $("add-text").prepend(svgIcon("text"));
   $("add-shape").prepend(svgIcon("shape"));
-  $("add-badge").prepend(svgIcon("text"));
+  $("add-badge").prepend(svgIcon("badge"));
   $("copy-tsx").prepend(svgIcon("copy"));
   $("undo").prepend(svgIcon("undo"));
   $("redo").prepend(svgIcon("redo"));
@@ -138,6 +138,7 @@ function setupControls() {
     closeInlineEditor(true);
     app.defaults = schemaDefaults(app.compositions.find((item) => item.id === app.selected));
     app.formKey = null;
+    app.dockPinned = false;
     syncValues();
     syncFormWithState();
     loadEdits();
@@ -303,9 +304,10 @@ function setupDock() {
     splitter.classList.add("dragging");
     const move = (e) => {
       app.dockHeight = Math.round(clamp(startHeight + (startY - e.clientY), 120, window.innerHeight - 240));
-      applyDockHeight();
+      document.documentElement.style.setProperty("--dock", app.dockHeight + "px");
     };
     const up = () => {
+      app.dockPinned = true;
       splitter.classList.remove("dragging");
       storeValue("studio.dock", app.dockHeight);
       splitter.removeEventListener("pointermove", move);
@@ -319,9 +321,19 @@ function setupDock() {
   });
 }
 
+function timelineContentHeight() {
+  const tl = $("tl");
+  const scroll = $("tl-scroll");
+  let height = $("timeline").querySelector(".tl-tools").offsetHeight;
+  tl.querySelectorAll(".tl-ruler, .tl-row").forEach((node) => { height += node.offsetHeight; });
+  if (tl.offsetWidth > scroll.clientWidth) height += scroll.offsetHeight - scroll.clientHeight;
+  return height;
+}
+
 function applyDockHeight() {
   const fallback = app.tracks.length ? "clamp(200px, 34vh, 340px)" : "clamp(150px, 26vh, 260px)";
-  document.documentElement.style.setProperty("--dock", app.dockHeight ? app.dockHeight + "px" : fallback);
+  const wanted = app.dockHeight ? app.dockHeight + "px" : fallback;
+  document.documentElement.style.setProperty("--dock", app.dockPinned ? wanted : "min(" + wanted + ", max(120px, " + timelineContentHeight() + "px))");
 }
 
 function start() {
@@ -333,7 +345,9 @@ function start() {
   app.tsxCollapsed = storedFlag("studio.tsx-collapsed", false);
   const dock = Number(storedValue("studio.dock", 0));
   app.dockHeight = dock >= 120 ? dock : null;
+  app.dockPinned = false;
   app.timecodeMode = storedValue("studio.timecode", "tc");
+  if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(20000);
   applyDockHeight();
   setupTools();
   setupControls();
