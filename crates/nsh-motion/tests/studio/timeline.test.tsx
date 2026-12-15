@@ -1,0 +1,248 @@
+import { expect, open, test, type App } from "nsh/test";
+
+async function timeline(): Promise<App> {
+  return open("./timeline.tsx", { width: 1175, height: 800, platform: "macos" });
+}
+
+const text = (app: App, selector: string): string => app.accessibility(selector)?.name ?? "";
+const layer = (app: App, id: string): string[] => text(app, `id:harness-layer-${id}`).split(" | ");
+const from = (app: App, id: string): number => Number(layer(app, id)[0].split(",")[0]);
+const span = (app: App, id: string): number => Number(layer(app, id)[0].split(",")[1]);
+const near = (a: number, b: number): boolean => Math.abs(a - b) < 2;
+
+async function shot(app: App, name: string): Promise<void> {
+  try {
+    await app.screenshot(`/tmp/nsh-native-pro-${name}.png`);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
+  }
+}
+
+async function dragSlider(app: App, track: string, label: string, fraction: number): Promise<void> {
+  const box = app.layout(track);
+  expect(box).not.toBeNull();
+  await app.drag(`label:${label}`, { x: Math.round((box?.width ?? 0) * fraction) });
+}
+
+test("the transport seeks, steps, plays, loops, rates and marks the timeline", async () => {
+  const app = await timeline();
+  expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
+  for (const label of [
+    "Jump to start", "Previous frame", "Play", "Next frame", "Jump to end", "Loop playback",
+    "Playback speed 0.25x", "Playback speed 0.5x", "Playback speed 1x", "Playback speed 2x",
+    "Set in point at the playhead", "Set out point at the playhead", "Add a marker at the playhead",
+    "Fit the timeline", "Timeline zoom",
+  ]) {
+    expect(app.count(`label:${label}`), label).toBe(1);
+  }
+  expect(app.count("label:Clear in and out points")).toBe(0);
+  await app.press("label:Jump to end");
+  expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
+  await app.press("label:Next frame");
+  expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
+  await app.press("label:Previous frame");
+  expect(text(app, "id:timecode")).toBe("00:01.28 · f 58 / 60");
+  await app.press("label:Jump to start");
+  expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
+  await app.press("label:Loop playback");
+  expect(app.accessibility("label:Loop playback")?.selected).toBe(true);
+  await app.press("label:Play");
+  expect([text(app, "id:harness-playing"), app.count("label:Pause"), app.accessibility("label:Pause")?.selected]).toEqual(["true", 1, true]);
+  await app.press("label:Pause");
+  expect([text(app, "id:harness-playing"), app.count("label:Play")]).toEqual(["false", 1]);
+  expect(app.accessibility("label:Play")?.selected).not.toBe(true);
+  await app.press("label:Playback speed 2x");
+  expect(app.accessibility("label:Playback speed 2x")?.selected).toBe(true);
+  expect(app.accessibility("label:Playback speed 1x")?.selected).not.toBe(true);
+  await app.press("label:Seek 30");
+  await app.press("label:Set in point at the playhead");
+  expect([text(app, "id:harness-in"), app.accessibility("label:Set in point at the playhead")?.selected]).toEqual(["30", true]);
+  await app.press("label:Seek 40");
+  await app.press("label:Set out point at the playhead");
+  expect(text(app, "id:harness-out")).toBe("40");
+  expect(app.count("label:Clear in and out points")).toBe(1);
+  await app.press("label:Add a marker at the playhead");
+  expect(text(app, "id:harness-markers")).toBe("40");
+  await shot(app, "timeline");
+  await app.press("label:Clear in and out points");
+  expect([text(app, "id:harness-in"), text(app, "id:harness-out"), app.count("label:Clear in and out points")]).toEqual(["", "", 0]);
+});
+
+test("the ruler seeks on a press and on a drag, and the scrubber scrubs", async () => {
+  const app = await timeline();
+  const ruler = app.layout("id:ruler");
+  expect(ruler).not.toBeNull();
+  await app.press("id:ruler", { position: { x: Math.round(ruler!.width * 0.5), y: 5 } });
+  expect(text(app, "id:timecode")).toBe("00:01.00 · f 30 / 60");
+  const playhead = app.layout("id:playhead");
+  expect(near(playhead!.x + 1, ruler!.x + ruler!.width / 2)).toBe(true);
+  await app.press("label:Jump to end");
+  expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
+  await dragSlider(app, "id:scrub", "Scrub the playhead", -1);
+  expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
+  await app.press("id:ruler", { position: { x: Math.round(ruler!.width * 0.25), y: 5 } });
+  expect(text(app, "id:harness-frame")).toBe("15");
+  await app.drag("id:ruler", { x: 200 });
+  expect(Number(text(app, "id:harness-frame"))).toBe(30 + Math.round((200 / ruler!.width) * 60));
+});
+
+test("the composition and sequence rows show, and a sequence bar seeks to its start", async () => {
+  const app = await timeline();
+  expect(app.shows("text:Composition")).toBe(true);
+  expect(app.shows("text:main · 60 frames")).toBe(true);
+  expect(app.shows("text:scene-two")).toBe(true);
+  expect(app.count("label:Sequence scene-two")).toBe(1);
+  const ruler = app.layout("id:ruler")!;
+  const bar = app.layout("label:Sequence scene-two")!;
+  expect(near(bar.x, ruler.x + ruler.width / 3)).toBe(true);
+  expect(near(bar.width, ruler.width / 3)).toBe(true);
+  expect(near(app.layout("label:Composition track")!.width, ruler.width)).toBe(true);
+  await app.press("label:Sequence scene-two");
+  expect(text(app, "id:timecode")).toBe("00:00.20 · f 20 / 60");
+});
+
+test("a layer clip spans its frames and moves, trims and undoes as one gesture", async () => {
+  const app = await timeline();
+  await app.press("label:Add text layer");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-selection")]).toEqual(["1", "layer-1"]);
+  const ruler = app.layout("id:ruler")!;
+  const full = app.layout("id:clip-layer-1")!;
+  expect(near(full.x, ruler.x) && near(full.width, ruler.width)).toBe(true);
+  await app.press("label:Seek 30");
+  await app.press("label:Add shape layer");
+  const half = app.layout("id:clip-layer-2")!;
+  expect(near(half.x, ruler.x + ruler.width / 2) && near(half.width, ruler.width / 2)).toBe(true);
+  expect(layer(app, "2")[0].startsWith("30,30,")).toBe(true);
+  const frames = (px: number): number => Math.round((px / ruler.width) * 60);
+  await app.drag("id:clip-layer-2-end", { x: -200 });
+  expect([from(app, "2"), span(app, "2")]).toEqual([30, 30 - frames(200)]);
+  await app.drag("id:clip-layer-2", { x: 40 });
+  expect([from(app, "2"), span(app, "2"), text(app, "id:harness-undo")]).toEqual([30 + frames(40), 30 - frames(200), "4"]);
+  await app.drag("id:clip-layer-2-start", { x: 30 });
+  const end = 30 + frames(40) + 30 - frames(200);
+  expect([from(app, "2"), from(app, "2") + span(app, "2"), text(app, "id:harness-undo")]).toEqual([30 + frames(40) + frames(30), end, "5"]);
+  await app.press("label:Undo");
+  expect([from(app, "2"), span(app, "2")]).toEqual([30 + frames(40), 30 - frames(200)]);
+  await app.drag("id:clip-layer-2", { x: -400 });
+  expect([from(app, "2"), span(app, "2")]).toEqual([30 + frames(40) - frames(400), 30 - frames(200)]);
+});
+
+test("the razor tool splits a clip at the press and selects the right half", async () => {
+  const app = await timeline();
+  await app.press("label:Add text layer");
+  await app.press("label:Razor tool");
+  expect(text(app, "id:harness-tool")).toBe("razor");
+  const clip = app.layout("id:clip-layer-1")!;
+  await app.press("id:clip-layer-1", { position: { x: Math.round(clip.width / 3), y: 12 } });
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-selection")]).toEqual(["2", "layer-2"]);
+  expect([from(app, "1"), span(app, "1"), from(app, "2"), span(app, "2")]).toEqual([0, 20, 20, 40]);
+  expect(app.count("id:clip-layer-1")).toBe(1);
+  expect(app.count("id:clip-layer-2")).toBe(1);
+});
+
+test("the gutter toggles a layer's visibility and lock, and a locked clip refuses the razor", async () => {
+  const app = await timeline();
+  await app.press("label:Add text layer");
+  expect(layer(app, "1")).toContain("v:1");
+  expect(layer(app, "1")).toContain("l:0");
+  await app.press("label:Visibility of Text 1");
+  expect(layer(app, "1")).toContain("v:0");
+  expect(app.count("label:Lock Text 1")).toBe(1);
+  await app.press("label:Lock Text 1");
+  expect(layer(app, "1")).toContain("l:1");
+  expect(app.count("label:Unlock Text 1")).toBe(1);
+  await app.press("label:Razor tool");
+  await app.press("id:clip-layer-1", { position: { x: 100, y: 12 } });
+  expect(text(app, "id:harness-layers")).toBe("1");
+  await app.press("label:Select tool");
+  await app.drag("id:clip-layer-1", { x: 40 });
+  expect(from(app, "1")).toBe(0);
+});
+
+test("markers show as flags that seek, and a deleted marker goes", async () => {
+  const app = await timeline();
+  await app.press("label:Seek 30");
+  await app.press("label:Add a marker at the playhead");
+  expect([text(app, "id:harness-markers"), app.count("id:marker-30")]).toEqual(["30", 1]);
+  expect(app.accessibility("id:marker-30")?.label).toBe("Marker 30 Marker 1");
+  const ruler = app.layout("id:ruler")!;
+  expect(near(app.layout("id:marker-30")!.x + 4, ruler.x + ruler.width / 2)).toBe(true);
+  await app.press("label:Jump to start");
+  await app.press("id:marker-30");
+  expect(text(app, "id:timecode")).toBe("00:01.00 · f 30 / 60");
+  await app.press("label:Delete marker 30");
+  expect([text(app, "id:harness-markers"), app.count("id:marker-30")]).toEqual(["", 0]);
+});
+
+test("the zoom slider zooms around the playhead, Fit resets, and the playhead stays in view", async () => {
+  const app = await timeline();
+  const ruler = app.layout("id:ruler")!;
+  expect(near(app.layout("label:Composition track")!.width, ruler.width)).toBe(true);
+  await dragSlider(app, "id:timeline-zoom", "Timeline zoom", 1);
+  const zoomed = app.layout("label:Composition track")!;
+  expect(zoomed.width).toBeGreaterThan(ruler.width * 5);
+  await app.press("label:Add text layer");
+  expect(app.layout("id:clip-layer-1")!.width).toBeGreaterThan(ruler.width * 5);
+  expect(near(app.layout("id:playhead")!.x, ruler.x)).toBe(true);
+  await app.press("label:Jump to end");
+  const playhead = app.layout("id:playhead")!;
+  expect(playhead.x).toBeGreaterThan(ruler.x);
+  expect(playhead.x + 2).toBeLessThan(ruler.x + ruler.width);
+  await app.press("label:Fit the timeline");
+  const fit = app.layout("id:clip-layer-1")!;
+  expect(near(fit.width, ruler.width)).toBe(true);
+  await app.press("label:Jump to start");
+  expect(near(app.layout("id:playhead")!.x + 1, ruler.x)).toBe(true);
+});
+
+test("transition and keyframe badges show on the clip", async () => {
+  const app = await timeline();
+  await app.press("label:Add text layer");
+  expect(app.accessibility("id:keyframes-layer-1")?.label).toBe("No keyframes on Text 1");
+  expect(app.count("label:Transition in fade 10f")).toBe(0);
+  await app.press("label:Add fade in");
+  expect(layer(app, "1")).toContain("in:fade 10 easeOut");
+  expect(app.count("label:Transition in fade 10f")).toBe(1);
+  await app.press("label:Keyframe x");
+  await app.press("label:Keyframe opacity");
+  expect(layer(app, "1")).toContain("kf:x=1,y=0,scale=0,rotation=0,opacity=1");
+  expect(app.accessibility("id:keyframes-layer-1")?.label).toBe("Keyframes of Text 1: x 1, opacity 1");
+  const ruler = app.layout("id:ruler")!;
+  const strip = app.layout("label:Transition in fade 10f")!;
+  expect(near(strip.x, ruler.x) && near(strip.width, (10 / 60) * ruler.width)).toBe(true);
+});
+
+test("the hand tool pans the view by dragging the ruler, and Fit brings it back", async () => {
+  const app = await timeline();
+  const ruler = app.layout("id:ruler")!;
+  await dragSlider(app, "id:timeline-zoom", "Timeline zoom", 1);
+  const zoomed = app.layout("label:Composition track")!;
+  expect(near(zoomed.x, ruler.x) && zoomed.width > ruler.width * 5).toBe(true);
+  await app.press("label:Hand tool");
+  expect(text(app, "id:harness-tool")).toBe("hand");
+  await app.drag("id:ruler", { x: -300 });
+  const panned = app.layout("label:Composition track")!;
+  expect(near(panned.x - ruler.x, -300)).toBe(true);
+  expect(near(panned.width, zoomed.width)).toBe(true);
+  expect(text(app, "id:harness-frame")).toBe("0");
+  await app.press("label:Fit the timeline");
+  const fit = app.layout("label:Composition track")!;
+  expect(near(fit.x, ruler.x) && near(fit.width, ruler.width)).toBe(true);
+});
+
+test("a split clip keeps its transition and keyframe badges", async () => {
+  const app = await timeline();
+  await app.press("label:Add text layer");
+  await app.press("label:Add fade in");
+  await app.press("label:Keyframe x");
+  await app.press("label:Razor tool");
+  const clip = app.layout("id:clip-layer-1")!;
+  await app.press("id:clip-layer-1", { position: { x: Math.round(clip.width / 2), y: 12 } });
+  expect(text(app, "id:harness-layers")).toBe("2");
+  await app.press("label:Select tool");
+  await app.press("label:Add slide up out");
+  expect([layer(app, "1"), layer(app, "2")].join("\n")).toContain("out:slideUp 8 easeIn");
+  expect([app.count("label:Transition in fade 10f"), app.count("label:Transition out slideUp 8f"), app.count("id:keyframes-layer-1"), app.count("id:keyframes-layer-2")]).toEqual([1, 1, 1, 1]);
+  expect(app.accessibility("id:keyframes-layer-1")?.label).toBe("Keyframes of Text 1: x 1");
+  await shot(app, "timeline-split");
+});

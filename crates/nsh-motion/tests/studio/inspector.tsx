@@ -1,0 +1,170 @@
+import { mount, signal, Text, View, type JSX } from "nsh";
+import { Button } from "nsh/base";
+import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "../../../../tsx/index.tsx";
+
+import "../../../../tsx/preview.ts";
+import { setPreviewView } from "../../../../tsx/host";
+import { copyStudioTsx, createStudioStore, saveStudioSidecar, type StudioStore } from "../../../../tsx/native-studio-store";
+import { previewState } from "../../../../tsx/preview.ts";
+import { CompositionStage } from "../../../../tsx/player.tsx";
+import { StudioSidebar } from "../../../../tsx/native-studio-inspector";
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#0b1220", alignItems: "center", justifyContent: "center" }}>
+      <Text style={{ color: "#f8fafc", fontSize: 40 }}>{`scene one ${frame()}`}</Text>
+      <Sequence from={20} durationInFrames={20} name="scene-two">
+        <AbsoluteFill style={{ backgroundColor: "#1e1b4b", alignItems: "center", justifyContent: "center" }}>
+          <Text style={{ color: "#f8fafc", fontSize: 40 }}>scene two</Text>
+        </AbsoluteFill>
+      </Sequence>
+    </AbsoluteFill>
+  );
+}
+
+function layerLine(store: StudioStore, id: string): string {
+  const layer = store.layers().find((item) => item.id === id);
+  if (layer === undefined) return "";
+  const keys = (prop: "x" | "y" | "scale" | "rotation" | "opacity"): string => `${prop}=${layer.keyframes[prop]?.length ?? 0}`;
+  const transition = (t: typeof layer.transitionIn): string => (t === null ? "null" : `${t.kind} ${t.duration} ${t.easing}`);
+  return [
+    `${layer.from},${layer.duration},${layer.x},${layer.y},${layer.width},${layer.height},${layer.rotation},${layer.scale},${layer.opacity}`,
+    `v:${layer.visible ? 1 : 0}`,
+    `l:${layer.locked ? 1 : 0}`,
+    `shadow:${layer.shadow === null ? 0 : 1}`,
+    `kf:${keys("x")},${keys("y")},${keys("scale")},${keys("rotation")},${keys("opacity")}`,
+    `in:${transition(layer.transitionIn)}`,
+    `out:${transition(layer.transitionOut)}`,
+  ].join(" | ");
+}
+
+function styleLine(store: StudioStore, id: string): string {
+  const layer = store.layers().find((item) => item.id === id);
+  if (layer === undefined) return "";
+  const t = layer.text;
+  const b = layer.box;
+  return [
+    `name:${layer.name}`,
+    `text:${t?.text ?? "-"}`,
+    `font:${t?.fontFamily ?? "-"}`,
+    `size:${t?.fontSize ?? "-"}`,
+    `weight:${t?.fontWeight ?? "-"}`,
+    `track:${t?.letterSpacing ?? "-"}`,
+    `lead:${t?.lineHeight ?? "-"}`,
+    `align:${t?.align ?? "-"}`,
+    `color:${t?.color ?? "-"}`,
+    `shape:${layer.shape ?? "-"}`,
+    `fill:${b?.fill ?? "null"}`,
+    `stroke:${b?.stroke ?? "null"}`,
+    `strokeW:${b?.strokeWidth ?? "-"}`,
+    `radius:${b == null ? "-" : b.radius === null ? "null" : b.radius}`,
+    `pad:${layer.padding ?? "-"}`,
+  ].join("|");
+}
+
+function Controls(props: { store: StudioStore }) {
+  const store = props.store;
+  const button = (label: string, run: () => void): JSX.Element => (
+    <Button accessibilityLabel={label} onPress={run} style={{ height: 28, paddingHorizontal: 10 }}>
+      <Text style={{ fontSize: 12 }}>{label}</Text>
+    </Button>
+  );
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignContent: "flex-start" }}>
+      {button("Select tool", () => store.dispatch({ type: "SELECT_TOOL", tool: "select" }))}
+      {button("Razor tool", () => store.dispatch({ type: "SELECT_TOOL", tool: "razor" }))}
+      {button("Hand tool", () => store.dispatch({ type: "SELECT_TOOL", tool: "hand" }))}
+      {button("Seek 20", () => store.dispatch({ type: "SEEK", frame: 20 }))}
+      {button("Seek 30", () => store.dispatch({ type: "SEEK", frame: 30 }))}
+      {button("Jump to end", () => store.dispatch({ type: "SEEK", frame: 59 }))}
+      {button("Jump to start", () => store.dispatch({ type: "SEEK", frame: 0 }))}
+      {button("Next frame", () => store.dispatch({ type: "SEEK", frame: store.state().frame + 1 }))}
+      {button("Previous frame", () => store.dispatch({ type: "SEEK", frame: store.state().frame - 1 }))}
+      {button("Lock layer 1", () => store.dispatch({ type: "TOGGLE_LOCK", id: "layer-1" }))}
+      {button("Add text layer", () => store.dispatch({ type: "ADD_LAYER", kind: "text" }))}
+      {button("Add shape layer", () => store.dispatch({ type: "ADD_LAYER", kind: "shape" }))}
+      {button("Add badge layer", () => store.dispatch({ type: "ADD_LAYER", kind: "badge" }))}
+      {button("Copy selected", () => store.dispatch({ type: "COPY_SELECTED" }))}
+      {button("Paste", () => store.dispatch({ type: "PASTE_CLIPBOARD" }))}
+      {button("Undo", () => store.dispatch({ type: "UNDO" }))}
+      {button("Redo", () => store.dispatch({ type: "REDO" }))}
+      {button("Select all", () => {
+        store.dispatch({ type: "CLEAR_SELECTION" });
+        for (const layer of store.layers()) store.dispatch({ type: "SELECT_LAYER", id: layer.id, extend: true });
+      })}
+      {button("Save sidecar", () => {
+        void saveStudioSidecar(store).then(
+          () => saveStatus.set(`saved`),
+          (error: unknown) => saveStatus.set(`error: ${error instanceof Error ? error.message : String(error)}`),
+        );
+      })}
+      {button("Copy TSX", () => {
+        void copyStudioTsx(store).then((result) => copyStatus.set(result));
+      })}
+    </View>
+  );
+}
+
+const saveStatus = signal("");
+const copyStatus = signal("");
+
+function Readout(props: { store: StudioStore }) {
+  const store = props.store;
+  const state = store.state;
+  const readout = (id: string, text: () => string): JSX.Element => (
+    <Text testID={id} style={{ fontSize: 10, numberOfLines: 1 }}>
+      {text()}
+    </Text>
+  );
+  return (
+    <View style={{ width: 200, gap: 2 }}>
+      {readout("harness-frame", () => String(state().frame))}
+      {readout("harness-playing", () => String(state().playing))}
+      {readout("harness-loop", () => String(state().loop))}
+      {readout("harness-safe", () => String(state().safeAreas))}
+      {readout("harness-grid", () => String(state().grid))}
+      {readout("harness-selection", () => store.selection().join(","))}
+      {readout("harness-layers", () => String(store.layers().length))}
+      {readout("harness-order", () => store.layers().map((layer) => layer.id).join(","))}
+      {readout("harness-tool", () => store.tool())}
+      {readout("harness-undo", () => String(store.state().undoStack.length))}
+      {readout("harness-redo", () => String(store.state().redoStack.length))}
+      {readout("harness-dirty", () => String(store.dirty()))}
+      {readout("harness-tab", () => store.activeTab())}
+      {readout("harness-in", () => String(state().inFrame ?? ""))}
+      {readout("harness-out", () => String(state().outFrame ?? ""))}
+      {readout("harness-markers", () => store.markers().map((marker) => marker.frame).join(","))}
+      {readout("harness-save", () => saveStatus())}
+      {readout("harness-copy", () => copyStatus())}
+      {readout("harness-layer-1", () => layerLine(store, "layer-1"))}
+      {readout("harness-layer-2", () => layerLine(store, "layer-2"))}
+      {readout("harness-layer-3", () => layerLine(store, "layer-3"))}
+      {readout("harness-layer-4", () => layerLine(store, "layer-4"))}
+      {readout("harness-style-1", () => styleLine(store, "layer-1"))}
+      {readout("harness-style-2", () => styleLine(store, "layer-2"))}
+      {readout("harness-style-3", () => styleLine(store, "layer-3"))}
+    </View>
+  );
+}
+
+function Harness() {
+  const store = createStudioStore(previewState, { load: false });
+  const entry = previewState.current();
+  return (
+    <View style={{ flex: 1, flexDirection: "row" }}>
+      <View style={{ flex: 1, padding: 12, gap: 12 }}>
+        <View style={{ width: 320, height: 180, overflow: "hidden" }}>
+          {entry === undefined ? null : <CompositionStage entry={entry} frame={previewState.frame} />}
+        </View>
+        <Controls store={store} />
+      </View>
+      <Readout store={store} />
+      <StudioSidebar store={store} />
+    </View>
+  );
+}
+
+setPreviewView(() => <Harness />);
+
+mount(() => <Composition id="main" width={320} height={180} fps={30} durationInFrames={60} component={Scene} />);

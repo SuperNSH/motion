@@ -1,0 +1,308 @@
+import { expect, open, test, type App } from "nsh/test";
+
+async function sidebar(): Promise<App> {
+  return open("./inspector.tsx", { width: 1175, height: 800, platform: "macos" });
+}
+
+const text = (app: App, selector: string): string => app.accessibility(selector)?.name ?? "";
+const layer = (app: App, id: string): string[] => text(app, `id:harness-layer-${id}`).split(" | ");
+const style = (app: App, id: string): string[] => text(app, `id:harness-style-${id}`).split("|");
+const numbers = (app: App, id: string): number[] => layer(app, id)[0].split(",").map(Number);
+const styleField = (app: App, id: string, key: string): string => style(app, id).find((field) => field.startsWith(`${key}:`))?.slice(key.length + 1) ?? "";
+const selected = (app: App, label: string): boolean => app.accessibility(`label:${label}`)?.selected === true;
+const has = (app: App, id: string, needle: string): boolean => text(app, `id:harness-layer-${id}`).includes(needle);
+const checked = (app: App, label: string): boolean => app.accessibility(`label:${label}`)?.checked === "true";
+
+async function dragSlider(app: App, track: string, label: string, fraction: number): Promise<void> {
+  const box = app.layout(track);
+  expect(box).not.toBeNull();
+  await app.drag(`label:${label}`, { x: Math.round((box?.width ?? 0) * fraction) });
+}
+
+async function shot(app: App, name: string): Promise<void> {
+  try {
+    await app.screenshot(`/tmp/nsh-native-pro-${name}.png`);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
+  }
+}
+
+test("the sidebar switches tabs and an empty inspector asks for a layer", async () => {
+  const app = await sidebar();
+  for (const [label, id] of [
+    ["Inspector tab", "tab-inspector"],
+    ["Animate tab", "tab-animate"],
+    ["Layers tab", "tab-layers"],
+    ["Project tab", "tab-project"],
+  ]) {
+    expect([app.count(`label:${label}`), app.count(`id:${id}`)], label).toEqual([1, 1]);
+  }
+  expect([text(app, "id:harness-tab"), app.shows("text:Select a layer to edit it"), app.accessibility("label:Inspector tab")?.selected]).toEqual(["inspector", true, true]);
+  await app.press("label:Animate tab");
+  expect([text(app, "id:harness-tab"), app.shows("text:Select a layer to animate it")]).toEqual(["animate", true]);
+  await app.press("label:Layers tab");
+  expect(text(app, "id:harness-tab")).toBe("layers");
+  await app.press("label:Project tab");
+  expect(text(app, "id:harness-tab")).toBe("project");
+  await app.press("id:tab-inspector");
+  expect(text(app, "id:harness-tab")).toBe("inspector");
+  expect(app.accessibility("label:Project tab")?.selected).not.toBe(true);
+});
+
+test("the inspector edits a text layer's text, preset, size, position, timing, opacity and visibility", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-selection"), text(app, "id:harness-tab")]).toEqual(["1", "layer-1", "inspector"]);
+  expect([app.value("id:inspector-name"), app.value("id:inspector-text"), text(app, "id:font-size-value"), text(app, "id:x-value"), text(app, "id:start-value"), text(app, "id:duration-value")]).toEqual(["Text 1", "Title", "16", "32", "0", "60"]);
+  await app.clear("id:inspector-text");
+  await app.type("id:inspector-text", "Hello studio");
+  expect([app.value("id:inspector-text"), styleField(app, "1", "text")]).toEqual(["Hello studio", "Hello studio"]);
+  await dragSlider(app, "id:inspector-font-size", "Size", 0.5);
+  expect(Number(text(app, "id:font-size-value"))).toBeGreaterThan(30);
+  expect(Number(styleField(app, "1", "size"))).toBe(Number(text(app, "id:font-size-value")));
+  await app.press("label:Subtitle preset");
+  expect([styleField(app, "1", "size"), styleField(app, "1", "weight")]).toEqual(["11", "500"]);
+  await app.press("label:Title preset");
+  expect(styleField(app, "1", "weight")).toBe("700");
+  await app.press("label:Font Oswald");
+  expect([styleField(app, "1", "font"), selected(app, "Font Oswald")]).toEqual(["Oswald", true]);
+  await app.press("label:Weight 300");
+  expect(styleField(app, "1", "weight")).toBe("300");
+  await dragSlider(app, "id:inspector-letter-spacing", "Tracking", 0.5);
+  expect(Number(text(app, "id:letter-spacing-value"))).toBeGreaterThanOrEqual(2);
+  await app.press("label:Align text center");
+  expect([styleField(app, "1", "align"), selected(app, "Align text center")]).toEqual(["center", true]);
+  await app.press("label:Color #f5b541");
+  expect([app.shows("text:#F5B541"), styleField(app, "1", "color")]).toEqual([true, "#f5b541"]);
+  expect(text(app, "id:x-value")).toBe("32");
+  await dragSlider(app, "id:inspector-x", "X", 0.4);
+  expect(Number(text(app, "id:x-value"))).toBeGreaterThanOrEqual(150);
+  expect(numbers(app, "1")[2]).toBe(Number(text(app, "id:x-value")));
+  await dragSlider(app, "id:inspector-start", "Start", 0.5);
+  const start = Number(text(app, "id:start-value"));
+  expect(start).toBeGreaterThanOrEqual(28);
+  expect(start).toBeLessThanOrEqual(31);
+  expect([numbers(app, "1")[0], numbers(app, "1")[1]]).toEqual([start, 60 - start]);
+  await dragSlider(app, "id:inspector-duration", "Duration", -1);
+  expect([text(app, "id:duration-value"), numbers(app, "1")[1]]).toEqual(["1", 1]);
+  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
+  expect([text(app, "id:opacity-value"), numbers(app, "1")[8]]).toEqual(["0.00", 0]);
+  expect(checked(app, "Layer visible")).toBe(true);
+  await app.press("label:Layer visible");
+  expect(checked(app, "Layer visible")).toBe(false);
+  expect(has(app, "1", "v:0")).toBe(true);
+  expect(text(app, "id:harness-dirty")).toBe("true");
+  await shot(app, "inspector");
+});
+
+test("shape chips, fill, stroke, radius, badge padding, shadow, rotation, scale, lock and the name edit the layer", async () => {
+  const app = await sidebar();
+  await app.press("label:Add shape layer");
+  expect([selected(app, "rect shape"), styleField(app, "1", "shape"), styleField(app, "1", "fill"), text(app, "id:stroke-value"), text(app, "id:radius-value")]).toEqual([true, "rect", "#86aaff", "2", "7"]);
+  expect(app.count("id:radius-value")).toBe(1);
+  await app.press("label:arrow shape");
+  expect([selected(app, "arrow shape"), selected(app, "rect shape"), styleField(app, "1", "shape"), app.count("id:radius-value")]).toEqual([true, false, "arrow", 0]);
+  await app.press("label:rect shape");
+  expect([app.count("id:radius-value"), text(app, "id:radius-value")]).toEqual([1, "0"]);
+  expect(checked(app, "Shape filled")).toBe(true);
+  await app.press("label:Shape filled");
+  expect([checked(app, "Shape filled"), styleField(app, "1", "fill")]).toEqual([false, "null"]);
+  await app.press("label:Shape filled");
+  expect(styleField(app, "1", "fill")).toBe("#86aaff");
+  expect(text(app, "id:stroke-value")).toBe("2");
+  await dragSlider(app, "id:inspector-stroke", "Stroke", 0.5);
+  expect(Number(text(app, "id:stroke-value"))).toBeGreaterThanOrEqual(19);
+  expect(styleField(app, "1", "strokeW")).toBe(text(app, "id:stroke-value"));
+  await dragSlider(app, "id:inspector-radius", "Radius", -1);
+  expect(text(app, "id:radius-value")).toBe("0");
+  await app.press("label:Color #f5b541");
+  expect(styleField(app, "1", "fill")).toBe("#f5b541");
+  expect(checked(app, "Layer shadow")).toBe(false);
+  expect(app.count("id:shadow-x-value")).toBe(0);
+  await app.press("label:Layer shadow");
+  expect(checked(app, "Layer shadow")).toBe(true);
+  expect(has(app, "1", "shadow:1")).toBe(true);
+  expect([text(app, "id:shadow-y-value"), text(app, "id:shadow-blur-value")]).toEqual(["4", "12"]);
+
+  await dragSlider(app, "id:inspector-rotation", "Rotate", 0.5);
+  expect([text(app, "id:rotation-value"), numbers(app, "1")[6]]).toEqual(["180", 180]);
+  await dragSlider(app, "id:inspector-scale", "Scale", -1);
+  expect([text(app, "id:scale-value"), numbers(app, "1")[7]]).toEqual(["0.1", 0.1]);
+  await dragSlider(app, "id:inspector-w", "W", 0.25);
+  expect(Number(text(app, "id:w-value"))).toBeGreaterThan(150);
+  expect(checked(app, "Lock layer")).toBe(false);
+  await app.press("label:Lock layer");
+  expect(checked(app, "Unlock layer")).toBe(true);
+  expect(has(app, "1", "l:1")).toBe(true);
+  await app.press("label:Unlock layer");
+  expect(has(app, "1", "l:0")).toBe(true);
+  await app.clear("id:inspector-name");
+  await app.type("id:inspector-name", "Hero");
+  expect(styleField(app, "1", "name")).toBe("Hero");
+  await app.press("label:Layers tab");
+  expect(app.count("label:Select layer Hero")).toBe(1);
+  await app.press("label:Layers: add badge");
+  expect([text(app, "id:harness-selection"), styleField(app, "2", "pad"), styleField(app, "2", "shape")]).toEqual(["layer-2", "16", "-"]);
+  await dragSlider(app, "id:inspector-padding", "Padding", -1);
+  expect(text(app, "id:padding-value")).toBe("0");
+  expect(styleField(app, "2", "text")).toBe("Badge");
+});
+
+test("the multi-selection header aligns, duplicates and deletes every selected layer", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Add shape layer");
+  await app.press("label:Select all");
+  expect(text(app, "id:harness-selection")).toBe("layer-1,layer-2");
+  expect(app.shows("text:2 layers selected")).toBe(true);
+  for (const label of ["Align left", "Align center horizontally", "Align right", "Align top", "Align center vertically", "Align bottom", "Duplicate layer", "Delete layer"]) {
+    expect(app.count(`label:${label}`), label).toBe(1);
+  }
+  expect(app.count("id:inspector-x")).toBe(0);
+  const box = (): { left: number; right: number; top: number; bottom: number } => {
+    const all = [numbers(app, "1"), numbers(app, "2")];
+    return {
+      left: Math.min(...all.map((n) => n[2])),
+      right: Math.max(...all.map((n) => n[2] + n[4])),
+      top: Math.min(...all.map((n) => n[3])),
+      bottom: Math.max(...all.map((n) => n[3] + n[5])),
+    };
+  };
+  const before = box();
+  await app.press("label:Align left");
+  expect([numbers(app, "1")[2], numbers(app, "2")[2]]).toEqual([before.left, before.left]);
+  await app.press("label:Align bottom");
+  for (const id of ["1", "2"]) {
+    const n = numbers(app, id);
+    expect(n[3] + n[5]).toBe(before.bottom);
+  }
+  await app.press("label:Align center vertically");
+  for (const id of ["1", "2"]) {
+    const n = numbers(app, id);
+    expect(Math.abs(n[3] + n[5] / 2 - (before.top + before.bottom) / 2)).toBeLessThan(0.001);
+  }
+  await app.press("label:Align center horizontally");
+  for (const id of ["1", "2"]) {
+    const n = numbers(app, id);
+    expect(Math.abs(n[2] + n[4] / 2 - (before.left + before.right) / 2)).toBeLessThan(0.001);
+  }
+  await app.press("label:Align right");
+  for (const id of ["1", "2"]) expect(numbers(app, id)[2] + numbers(app, id)[4]).toBe(before.right);
+  await app.press("label:Align top");
+  for (const id of ["1", "2"]) expect(numbers(app, id)[3]).toBe(before.top);
+  await app.press("label:Duplicate layer");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-selection")]).toEqual(["4", "layer-3,layer-4"]);
+  await app.press("label:Delete layer");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-selection"), app.shows("text:Select a layer to edit it")]).toEqual(["2", "", true]);
+  await app.press("label:Undo");
+  expect(text(app, "id:harness-layers")).toBe("4");
+});
+
+test("the Animate tab toggles, eases and deletes keyframes and sets transitions", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Animate tab");
+  expect(app.shows("text:Frame 0 · local 0")).toBe(true);
+  expect(layer(app, "1").join(" | ")).toContain("kf:x=0,y=0,scale=0,rotation=0,opacity=0");
+  await app.press("label:Toggle keyframe on x");
+  expect([has(app, "1", "kf:x=1,y=0"), app.shows("text:0 → 32"), app.count("text:1 keys"), app.count("text:0 keys")]).toEqual([true, true, 1, 4]);
+  await app.press("label:Easing of x at 0 easeIn");
+  expect([selected(app, "Easing of x at 0 easeIn"), selected(app, "Easing of x at 0 linear")]).toEqual([true, false]);
+  await shot(app, "animate");
+  await app.press("label:Seek 20");
+  expect(app.shows("text:Frame 20 · local 20")).toBe(true);
+  await app.press("label:Inspector tab");
+  await dragSlider(app, "id:inspector-x", "X", 0.525);
+  const x = Number(text(app, "id:x-value"));
+  expect(x).toBeGreaterThanOrEqual(199);
+  await app.press("label:Animate tab");
+  await app.press("label:Toggle keyframe on x");
+  expect([has(app, "1", "kf:x=2,y=0"), app.shows(`text:20 → ${x}`)]).toEqual([true, true]);
+  await app.press("label:Delete keyframe x at 0");
+  expect([has(app, "1", "kf:x=1,y=0"), app.count("label:Delete keyframe x at 0")]).toEqual([true, 0]);
+  expect(has(app, "1", "in:null")).toBe(true);
+  await app.press("label:Transition in slideUp");
+  expect([has(app, "1", "in:slideUp 12 easeOut"), selected(app, "Transition in slideUp"), app.count("label:In length")]).toEqual([true, true, 1]);
+  expect(text(app, "id:in-duration-value")).toBe("12");
+  await dragSlider(app, "id:inspector-in-duration", "In length", 0.5);
+  const duration = Number(text(app, "id:in-duration-value"));
+  expect(duration).toBeGreaterThanOrEqual(40);
+  await app.press("label:In easing spring");
+  expect(has(app, "1", `in:slideUp ${duration} spring`)).toBe(true);
+  await app.press("label:Transition out fade");
+  expect(has(app, "1", "out:fade 12 easeOut")).toBe(true);
+  await app.press("label:No transition in");
+  expect([has(app, "1", "in:null"), app.count("label:In length")]).toEqual([true, 0]);
+  await app.press("label:Transition in slideUp");
+  await shot(app, "animate-transitions");
+});
+
+test("the Layers tab lists layers topmost first and reorders, toggles and deletes them", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Add shape layer");
+  await app.press("label:Add badge layer");
+  await app.press("label:Layers tab");
+  expect(app.shows("text:Overlay layers · 3")).toBe(true);
+  expect(app.shows("text:0 · 60 frames")).toBe(true);
+  const row = (name: string): number => app.layout(`label:Select layer ${name}`)!.y;
+  expect(row("Badge 3")).toBeLessThan(row("Shape 2"));
+  expect(row("Shape 2")).toBeLessThan(row("Text 1"));
+  for (const label of ["Layers: add text", "Layers: add shape", "Layers: add badge", "Seek to sequence scene-two"]) {
+    expect(app.count(`label:${label}`), label).toBe(1);
+  }
+  expect(app.count("label:Bring Badge 3 forward")).toBe(1);
+  expect(app.count("label:Bring Text 1 forward")).toBe(0);
+  await app.press("label:Send Badge 3 backward");
+  expect(text(app, "id:harness-order")).toBe("layer-1,layer-3,layer-2");
+  await app.press("label:Select layer Text 1");
+  expect(text(app, "id:harness-selection")).toBe("layer-1");
+  await app.press("label:Bring Text 1 forward");
+  expect(text(app, "id:harness-order")).toBe("layer-3,layer-1,layer-2");
+  await app.press("label:Send Text 1 backward");
+  expect(text(app, "id:harness-order")).toBe("layer-1,layer-3,layer-2");
+  await app.press("label:Send Text 1 backward");
+  expect(text(app, "id:harness-order")).toBe("layer-1,layer-3,layer-2");
+  await app.press("label:Bring Text 1 to front");
+  expect(text(app, "id:harness-order")).toBe("layer-3,layer-2,layer-1");
+  await app.press("label:Send Text 1 to back");
+  expect(text(app, "id:harness-order")).toBe("layer-1,layer-3,layer-2");
+  await app.press("label:Lock Text 1");
+  expect([has(app, "1", "l:1"), app.count("label:Unlock Text 1")]).toEqual([true, 1]);
+  await app.press("label:Unlock Text 1");
+  await app.press("label:Visibility of Text 1");
+  expect(has(app, "1", "v:0")).toBe(true);
+  await app.press("label:Seek to sequence scene-two");
+  expect(text(app, "id:harness-frame")).toBe("20");
+  await shot(app, "layers");
+  await app.press("label:Inspector tab");
+  await app.press("label:Delete layer");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-order")]).toEqual(["2", "layer-3,layer-2"]);
+});
+
+test("the Project tab shows the composition, the sidecar status, the TSX preview and the preview switches", async () => {
+  const app = await sidebar();
+  await app.press("label:Project tab");
+  expect([app.shows("text:320 × 180"), app.shows("text:30 fps"), app.shows("text:60 frames · 00:02.00")]).toEqual([true, true, true]);
+  expect([app.count("label:Show composition main"), app.accessibility("label:Show composition main")?.selected]).toEqual([1, true]);
+  expect(app.shows("text:No entry: this window was not opened by nsh-motion preview")).toBe(true);
+  expect([app.shows("text:No sidecar yet"), app.shows("text:Unsaved changes"), app.shows("text:Saved")]).toEqual([true, false, false]);
+  await app.press("label:Save the sidecar");
+  expect([app.shows("text:the studio has no sidecar path"), app.shows("text:Unsaved changes")]).toEqual([true, false]);
+  await app.press("label:Layers tab");
+  await app.press("label:Layers: add text");
+  await app.press("label:Project tab");
+  expect(app.shows("text:Unsaved changes")).toBe(true);
+  expect(app.accessibility("id:tsx-preview")?.name).toContain('import { Text, View } from "nsh";');
+  expect(app.accessibility("id:tsx-preview")?.name).toContain("export function StudioOverlay");
+  await app.press("label:Copy the overlay as TSX");
+  expect([app.clipboard()?.includes("export function StudioOverlay"), app.texts().filter((t) => t.startsWith("Copied ")).length]).toEqual([true, 1]);
+  expect(checked(app, "Safe guides")).toBe(true);
+  await app.press("label:Safe guides");
+  expect([checked(app, "Safe guides"), text(app, "id:harness-safe")]).toEqual([false, "false"]);
+  await app.press("label:Background grid");
+  expect([checked(app, "Background grid"), text(app, "id:harness-grid")]).toEqual([true, "true"]);
+  await app.press("label:Loop the preview");
+  expect([checked(app, "Loop the preview"), text(app, "id:harness-loop")]).toEqual([true, "true"]);
+  await shot(app, "project");
+});

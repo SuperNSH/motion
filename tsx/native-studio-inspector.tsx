@@ -1,0 +1,617 @@
+import { Scroll, Text, View, signal, type Signal } from "nsh";
+import { Input } from "nsh/base";
+
+import { previewSequences } from "./host";
+import { timecode } from "./playback";
+import { copyStudioTsx, exportStudioMp4, outputSuggestions, saveStudioSidecar, type StudioStore } from "./native-studio-store";
+import {
+  DEFAULT_TRANSITION,
+  exportStudioTsx,
+  STUDIO_FONT_FAMILIES,
+  type KeyframeProp,
+  type StudioAlign,
+  type StudioAlignEdge,
+  type StudioEasing,
+  type StudioKind,
+  type StudioLayer,
+  type StudioLayerPatch,
+  type StudioShape,
+  type StudioTab,
+  type StudioTransition,
+  type TransitionKind,
+} from "./native-studio-state";
+import { LayerEye, LayerLock } from "./native-studio-timeline";
+import { ChipRow, Dot, Field, INK, INPUT_STYLE, LABEL, MUTED, PANEL_STYLE, Row, Section, StudioButton, StudioSwitch, StudioTabs, TABULAR } from "./native-studio-ui";
+
+type FrameSize = { width: number; height: number };
+
+const SWATCHES = ["#ffffff", "#0b1220", "#4f8cff", "#34d399", "#f5b541", "#fb7185", "#a78bfa", "#2dd4bf", "#f97316", "#94a3b8"];
+const SHAPES: readonly StudioShape[] = ["rect", "ellipse", "triangle", "star", "line", "arrow"];
+const WEIGHTS = [300, 400, 500, 600, 700, 800];
+const ALIGNS: readonly StudioAlign[] = ["left", "center", "right"];
+const EASINGS: readonly StudioEasing[] = ["linear", "easeIn", "easeOut", "easeInOut", "spring"];
+const TRANSITIONS: readonly TransitionKind[] = ["fade", "slideUp", "slideDown", "slideLeft", "slideRight", "scalePop", "blur", "wipe", "circleIris"];
+const KEYFRAME_PROPS: readonly KeyframeProp[] = ["x", "y", "scale", "rotation", "opacity"];
+const ALIGNMENTS: readonly (readonly [StudioAlignEdge, string, string])[] = [
+  ["left", "Align left", "Left"],
+  ["centerH", "Align center horizontally", "Center H"],
+  ["right", "Align right", "Right"],
+  ["top", "Align top", "Top"],
+  ["centerV", "Align center vertically", "Center V"],
+  ["bottom", "Align bottom", "Bottom"],
+];
+const TABS: [StudioTab, string][] = [
+  ["inspector", "Inspector"],
+  ["animate", "Animate"],
+  ["layers", "Layers"],
+  ["project", "Project"],
+];
+const KIND_COLORS: Record<StudioKind, string> = { text: INK.amber, shape: INK.violet, badge: INK.emerald };
+const TEXT_PRESETS: [string, (size: FrameSize) => StudioLayerPatch][] = [
+  ["Title", (size) => ({ text: { fontSize: Math.round(size.height / 11), fontWeight: 700 }, y: size.height * 0.44, height: size.height * 0.12 })],
+  ["Subtitle", (size) => ({ text: { fontSize: Math.round(size.height / 16), fontWeight: 500 }, y: size.height * 0.57, height: size.height * 0.08 })],
+  ["Caption", (size) => ({ text: { fontSize: Math.round(size.height / 22), fontWeight: 400 }, y: size.height * 0.88, height: size.height * 0.06 })],
+  ["Watermark", (size) => ({ text: { fontSize: Math.round(size.height / 26), fontWeight: 600 }, x: size.width * 0.8, y: size.height * 0.06, width: size.width * 0.16, height: size.height * 0.07 })],
+];
+const DEFAULT_SHADOW = { color: "#00000080", x: 0, y: 4, blur: 12 };
+const FALLBACK_TRANSITION: StudioTransition = { kind: "fade", duration: DEFAULT_TRANSITION, easing: "easeOut" };
+const DEFAULT_FILL = "#86aaff";
+const LAST_FILL = new WeakMap<StudioStore, Map<string, string>>();
+const TEXT_STYLE = { color: INK.text, fontSize: 12 } as const;
+const CARD_STYLE = { gap: 6, padding: 8, borderRadius: 6, backgroundColor: INK.card } as const;
+const ROW_STYLE = { flexDirection: "row", alignItems: "center", gap: 8, padding: 8, borderRadius: 6, backgroundColor: INK.card, cursor: "pointer" } as const;
+const PREVIEW_LINES = 40;
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function formatNumber(value: number): string {
+  return String(Math.round(value * 100) / 100);
+}
+
+function only<T>(items: T[]): T[] {
+  return items.length === 1 ? items : [];
+}
+
+export function StudioSidebar(props: { store: StudioStore }) {
+  const store = props.store;
+  const copyStatus = signal("");
+  return (
+    <View style={{ ...PANEL_STYLE, width: 300, overflow: "hidden" }}>
+      <StudioTabs tabs={TABS} active={store.activeTab} onSelect={(tab) => store.dispatch({ type: "SET_TAB", tab })} />
+      <Scroll style={{ flex: 1 }} contentStyle={{ padding: 12, gap: 14 }}>
+        <If when={store.activeTab() === "inspector"}>
+          {() => <InspectorTab store={store} />}
+        </If>
+        <If when={store.activeTab() === "animate"}>
+          {() => <AnimateTab store={store} />}
+        </If>
+        <If when={store.activeTab() === "layers"}>
+          {() => <LayersTab store={store} />}
+        </If>
+        <If when={store.activeTab() === "project"}>
+          {() => <ProjectTab store={store} copyStatus={copyStatus} />}
+        </If>
+      </Scroll>
+    </View>
+  );
+}
+
+function AlignBar(props: { store: StudioStore }) {
+  return (
+    <ChipRow>
+      {ALIGNMENTS.map(([edge, label, title]) => (
+        <StudioButton label={label} onPress={() => props.store.dispatch({ type: "ALIGN_SELECTED", edge })}>
+          {title}
+        </StudioButton>
+      ))}
+    </ChipRow>
+  );
+}
+
+function InspectorTab(props: { store: StudioStore }) {
+  const store = props.store;
+  const count = () => store.selected().length;
+  const single = () => only(store.selected());
+  return (
+    <>
+      <If when={count() === 0}>{() => <Text style={MUTED}>Select a layer to edit it</Text>}</If>
+      <If when={count() > 1}>{() => <MultiSelection store={store} />}</If>
+      <Each of={single()} key={(layer) => layer.id}>
+        {(layer) => <SingleLayer store={store} layer={layer} />}
+      </Each>
+    </>
+  );
+}
+
+function MultiSelection(props: { store: StudioStore }) {
+  const store = props.store;
+  return (
+    <>
+      <Text style={{ color: INK.text, fontSize: 14, fontWeight: 700 }}>{`${store.selected().length} layers selected`}</Text>
+      <AlignBar store={store} />
+      <ChipRow>
+        <StudioButton label="Duplicate layer" onPress={() => store.dispatch({ type: "DUPLICATE_SELECTED" })}>
+          Duplicate
+        </StudioButton>
+        <StudioButton label="Delete layer" tone="danger" onPress={() => store.dispatch({ type: "DELETE_SELECTED" })}>
+          Delete
+        </StudioButton>
+      </ChipRow>
+    </>
+  );
+}
+
+function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
+  const store = props.store;
+  const l = props.layer;
+  const comp = () => store.comp();
+  const size = () => ({ width: comp()?.width ?? 0, height: comp()?.height ?? 0 });
+  const total = () => comp()?.duration ?? 1;
+  const patch = (changes: StudioLayerPatch) => store.dispatch({ type: "UPDATE_LAYER", id: l().id, patch: changes });
+  const lastFill = (): Map<string, string> => {
+    let fills = LAST_FILL.get(store);
+    if (fills === undefined) {
+      fills = new Map();
+      LAST_FILL.set(store, fills);
+    }
+    return fills;
+  };
+  const toggleFill = () => {
+    const fill = l().box?.fill ?? null;
+    if (fill !== null) {
+      lastFill().set(l().id, fill);
+      patch({ box: { fill: null } });
+    } else {
+      patch({ box: { fill: lastFill().get(l().id) ?? DEFAULT_FILL } });
+    }
+  };
+  const toggleShadow = (on: boolean) => patch({ shadow: on ? { ...DEFAULT_SHADOW } : null });
+  const setLocked = (locked: boolean) => {
+    if (locked !== l().locked) store.dispatch({ type: "TOGGLE_LOCK", id: l().id });
+  };
+  const styled = () => l().text !== null;
+  const boxed = () => l().box !== null;
+  const rounded = () => l().kind === "badge" || l().shape === "rect";
+  const color = () => (l().kind === "shape" ? (l().box?.fill ?? "#000000") : (l().text?.color ?? "#ffffff"));
+  const applyColor = (swatch: string) => patch(l().kind === "shape" ? { box: { fill: swatch } } : { text: { color: swatch } });
+  return (
+    <>
+      <Row style={{ gap: 8 }}>
+        <Dot color={KIND_COLORS[l().kind]} />
+        <Input
+          testID="inspector-name"
+          accessibilityLabel="Layer name"
+          value={l().name}
+          style={{ ...INPUT_STYLE, flex: 1, height: 28, minWidth: 0 }}
+          onChange={(e) => {
+            if (e.value.length >= 1) patch({ name: e.value });
+          }}
+        />
+        <StudioSwitch label="Layer visible" checked={() => l().visible} onChange={(visible) => patch({ visible })} />
+      </Row>
+      <ChipRow>
+        <StudioButton label="Duplicate layer" onPress={() => store.dispatch({ type: "DUPLICATE_SELECTED" })}>
+          Duplicate
+        </StudioButton>
+        <StudioButton label="Delete layer" tone="danger" onPress={() => store.dispatch({ type: "DELETE_SELECTED" })}>
+          Delete
+        </StudioButton>
+      </ChipRow>
+      <SwitchRow label="Lock" switchLabel={l().locked ? "Unlock layer" : "Lock layer"} checked={() => l().locked} onChange={setLocked} />
+      <Section title="Timing">
+        <Field id="start" label="Start" min={0} max={total() - 1} step={1} value={() => l().from} onChange={(from) => patch({ from: Math.round(from) })} />
+        <Field id="duration" label="Duration" min={1} max={total() - l().from} step={1} value={() => l().duration} onChange={(duration) => patch({ duration: Math.round(duration) })} />
+      </Section>
+      <If when={styled()}>
+        {() => (
+          <Section title="Text">
+            <Input
+              testID="inspector-text"
+              accessibilityLabel="Layer text"
+              value={l().text?.text ?? ""}
+              placeholder="Text"
+              style={INPUT_STYLE}
+              onChange={(e) => {
+                if (e.value !== "") patch({ text: { text: e.value } });
+              }}
+            />
+            <ChipRow>
+              {TEXT_PRESETS.map(([title, preset]) => (
+                <StudioButton label={`${title} preset`} onPress={() => patch(preset(size()))}>
+                  {title}
+                </StudioButton>
+              ))}
+            </ChipRow>
+            <ChipRow>
+              {STUDIO_FONT_FAMILIES.map((family) => (
+                <StudioButton label={`Font ${family}`} selected={() => l().text?.fontFamily === family} onPress={() => patch({ text: { fontFamily: family } })}>
+                  {family}
+                </StudioButton>
+              ))}
+            </ChipRow>
+            <Field id="font-size" label="Size" min={6} max={Math.round(size().height / 3)} step={1} value={() => l().text?.fontSize ?? 12} onChange={(fontSize) => patch({ text: { fontSize: Math.round(fontSize) } })} />
+            <ChipRow>
+              {WEIGHTS.map((weight) => (
+                <StudioButton label={`Weight ${weight}`} selected={() => l().text?.fontWeight === weight} onPress={() => patch({ text: { fontWeight: weight } })}>
+                  {String(weight)}
+                </StudioButton>
+              ))}
+            </ChipRow>
+            <Field id="letter-spacing" label="Tracking" min={-5} max={10} step={0.5} value={() => l().text?.letterSpacing ?? 0} onChange={(letterSpacing) => patch({ text: { letterSpacing } })} />
+            <Field id="line-height" label="Leading" min={0.5} max={3} step={0.05} value={() => l().text?.lineHeight ?? 1} onChange={(lineHeight) => patch({ text: { lineHeight } })} />
+            <ChipRow>
+              {ALIGNS.map((align) => (
+                <StudioButton label={`Align text ${align}`} selected={() => l().text?.align === align} onPress={() => patch({ text: { align } })}>
+                  {align}
+                </StudioButton>
+              ))}
+            </ChipRow>
+          </Section>
+        )}
+      </If>
+      <If when={boxed()}>
+        {() => (
+          <Section title="Shape">
+            <If when={l().kind === "shape"}>
+              {() => (
+                <ChipRow>
+                  {SHAPES.map((shape) => (
+                    <StudioButton label={`${shape} shape`} selected={() => l().shape === shape} onPress={() => patch({ shape })}>
+                      {shape}
+                    </StudioButton>
+                  ))}
+                </ChipRow>
+              )}
+            </If>
+            <SwitchRow label="Filled" switchLabel="Shape filled" checked={() => (l().box?.fill ?? null) !== null} onChange={toggleFill} />
+            <Field id="stroke" label="Stroke" min={0} max={40} step={1} value={() => l().box?.strokeWidth ?? 0} onChange={(strokeWidth) => patch({ box: { strokeWidth: Math.round(strokeWidth) } })} />
+            <If when={rounded()}>
+              {() => <Field id="radius" label="Radius" min={0} max={Math.round(Math.min(l().width, l().height) / 2)} step={1} value={() => l().box?.radius ?? 0} onChange={(radius) => patch({ box: { radius: Math.round(radius) } })} />}
+            </If>
+          </Section>
+        )}
+      </If>
+      <If when={l().kind === "badge"}>
+        {() => (
+          <Section title="Badge">
+            <Field id="padding" label="Padding" min={0} max={200} step={1} value={() => l().padding ?? 0} onChange={(padding) => patch({ padding: Math.round(padding) })} />
+          </Section>
+        )}
+      </If>
+      <Section title="Color">
+        <ChipRow>
+          {SWATCHES.map((swatch) => (
+            <View
+              accessibilityLabel={`Color ${swatch}`}
+              role="button"
+              onPress={() => applyColor(swatch)}
+              style={{ width: 20, height: 20, borderRadius: 10, backgroundColor: swatch, borderWidth: 2, borderColor: color() === swatch ? INK.text : INK.border, cursor: "pointer" }}
+            />
+          ))}
+        </ChipRow>
+        <Text style={{ color: INK.muted, fontSize: 11, ...TABULAR }}>{color().toUpperCase()}</Text>
+      </Section>
+      <Section title="Shadow">
+        <SwitchRow label="Enabled" switchLabel="Layer shadow" checked={() => l().shadow !== null} onChange={toggleShadow} />
+        <If when={l().shadow !== null}>
+          {() => (
+            <>
+              <Field id="shadow-x" label="X offset" min={-50} max={50} step={1} value={() => l().shadow?.x ?? 0} onChange={(x) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), x: Math.round(x) } })} />
+              <Field id="shadow-y" label="Y offset" min={-50} max={50} step={1} value={() => l().shadow?.y ?? 0} onChange={(y) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), y: Math.round(y) } })} />
+              <Field id="shadow-blur" label="Blur" min={0} max={100} step={1} value={() => l().shadow?.blur ?? 0} onChange={(blur) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), blur: Math.round(blur) } })} />
+            </>
+          )}
+        </If>
+      </Section>
+      <Section title="Transform">
+        <Field id="x" label="X" min={0} max={Math.round(size().width)} step={1} value={() => Math.round(l().x)} onChange={(x) => patch({ x: Math.round(x) })} />
+        <Field id="y" label="Y" min={0} max={Math.round(size().height)} step={1} value={() => Math.round(l().y)} onChange={(y) => patch({ y: Math.round(y) })} />
+        <Field id="w" label="W" min={8} max={Math.round(size().width)} step={1} value={() => Math.round(l().width)} onChange={(width) => patch({ width: Math.round(width) })} />
+        <Field id="h" label="H" min={8} max={Math.round(size().height)} step={1} value={() => Math.round(l().height)} onChange={(height) => patch({ height: Math.round(height) })} />
+        <Field id="rotation" label="Rotate" min={-180} max={180} step={1} value={() => Math.round(l().rotation)} onChange={(rotation) => patch({ rotation: Math.round(rotation) })} />
+        <Field id="scale" label="Scale" min={0.1} max={3} step={0.01} value={() => l().scale} format={formatNumber} onChange={(scale) => patch({ scale })} />
+        <Field id="opacity" label="Opacity" min={0} max={1} step={0.01} value={() => l().opacity} format={(value) => value.toFixed(2)} onChange={(opacity) => patch({ opacity })} />
+      </Section>
+    </>
+  );
+}
+
+function AnimateTab(props: { store: StudioStore }) {
+  const store = props.store;
+  return (
+    <>
+      <If when={store.selected().length === 0}>{() => <Text style={MUTED}>Select a layer to animate it</Text>}</If>
+      <Each of={only(store.selected())} key={(layer) => layer.id}>
+        {(layer) => <AnimateLayer store={store} layer={layer} />}
+      </Each>
+    </>
+  );
+}
+
+function AnimateLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
+  const store = props.store;
+  const l = props.layer;
+  const local = () => store.state().frame - l().from;
+  return (
+    <>
+      <Text style={{ color: INK.muted, fontSize: 11, ...TABULAR }}>{`Frame ${store.state().frame} · local ${local()}`}</Text>
+      <Section title="Keyframes">
+        {KEYFRAME_PROPS.map((prop) => (
+          <KeyframeCard store={store} layer={l} prop={prop} />
+        ))}
+      </Section>
+      <Section title="Transitions">
+        <TransitionCard store={store} layer={l} edge="in" />
+        <TransitionCard store={store} layer={l} edge="out" />
+      </Section>
+      <Text style={{ color: INK.faint, fontSize: 11 }}>Keyframes live on the layer's own clock: frame 0 is its start.</Text>
+    </>
+  );
+}
+
+function KeyframeCard(props: { store: StudioStore; layer: () => StudioLayer; prop: KeyframeProp }) {
+  const store = props.store;
+  const l = props.layer;
+  const prop = props.prop;
+  const list = () => l().keyframes[prop] ?? [];
+  const at = () => clamp(Math.round(store.state().frame - l().from), 0, l().duration);
+  const toggle = () => {
+    const frame = at();
+    if (list().some((keyframe) => keyframe.frame === frame)) store.dispatch({ type: "DELETE_KEYFRAME", id: l().id, prop, frame });
+    else store.dispatch({ type: "SET_KEYFRAME", id: l().id, prop, frame, value: l()[prop] });
+  };
+  return (
+    <View style={CARD_STYLE}>
+      <Row style={{ justifyContent: "space-between" }}>
+        <Text style={{ color: INK.text, fontSize: 12, fontWeight: 600, ...TABULAR }}>{`${prop} ${formatNumber(l()[prop])}`}</Text>
+        <StudioButton label={`Toggle keyframe on ${prop}`} selected={() => list().some((keyframe) => keyframe.frame === at())} onPress={toggle}>
+          {`Keyframe ${prop}`}
+        </StudioButton>
+      </Row>
+      <Text style={{ color: INK.faint, fontSize: 11 }}>{`${list().length} keys`}</Text>
+      {list().map((keyframe) => (
+        <View style={{ gap: 4 }}>
+          <Row style={{ justifyContent: "space-between" }}>
+            <Text style={{ color: INK.text, fontSize: 11, ...TABULAR }}>{`${keyframe.frame} → ${formatNumber(keyframe.value)}`}</Text>
+            <StudioButton label={`Delete keyframe ${prop} at ${keyframe.frame}`} tone="danger" onPress={() => store.dispatch({ type: "DELETE_KEYFRAME", id: l().id, prop, frame: keyframe.frame })}>
+              Delete
+            </StudioButton>
+          </Row>
+          <ChipRow>
+            {EASINGS.map((easing) => (
+              <StudioButton label={`Easing of ${prop} at ${keyframe.frame} ${easing}`} selected={() => keyframe.easing === easing} onPress={() => store.dispatch({ type: "SET_KEYFRAME_EASING", id: l().id, prop, frame: keyframe.frame, easing })}>
+                {easing}
+              </StudioButton>
+            ))}
+          </ChipRow>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+function TransitionCard(props: { store: StudioStore; layer: () => StudioLayer; edge: "in" | "out" }) {
+  const store = props.store;
+  const l = props.layer;
+  const edge = props.edge;
+  const title = edge === "in" ? "In" : "Out";
+  const current = () => (edge === "in" ? l().transitionIn : l().transitionOut);
+  const set = (transition: StudioTransition | null) => store.dispatch({ type: "SET_TRANSITION", id: l().id, edge, transition });
+  const change = (changes: Partial<StudioTransition>) => set({ ...FALLBACK_TRANSITION, ...current(), ...changes });
+  return (
+    <View style={CARD_STYLE}>
+      <Text style={LABEL}>{title}</Text>
+      <ChipRow>
+        <StudioButton label={`No transition ${edge}`} selected={() => current() === null} onPress={() => set(null)}>
+          None
+        </StudioButton>
+        {TRANSITIONS.map((kind) => (
+          <StudioButton label={`Transition ${edge} ${kind}`} selected={() => current()?.kind === kind} onPress={() => change({ kind })}>
+            {kind}
+          </StudioButton>
+        ))}
+      </ChipRow>
+      <If when={current() !== null}>
+        {() => (
+          <>
+            <Field id={`${edge}-duration`} label={`${title} length`} min={1} max={60} step={1} value={() => current()?.duration ?? DEFAULT_TRANSITION} onChange={(duration) => change({ duration: Math.round(duration) })} />
+            <ChipRow>
+              {EASINGS.map((easing) => (
+                <StudioButton label={`${title} easing ${easing}`} selected={() => current()?.easing === easing} onPress={() => change({ easing })}>
+                  {easing}
+                </StudioButton>
+              ))}
+            </ChipRow>
+          </>
+        )}
+      </If>
+    </View>
+  );
+}
+
+function LayersTab(props: { store: StudioStore }) {
+  const store = props.store;
+  const layers = () => store.layers();
+  const topmost = () => layers().slice().reverse();
+  return (
+    <>
+      <ChipRow>
+        <StudioButton label="Layers: add text" onPress={() => store.dispatch({ type: "ADD_LAYER", kind: "text" })}>
+          + Text
+        </StudioButton>
+        <StudioButton label="Layers: add shape" onPress={() => store.dispatch({ type: "ADD_LAYER", kind: "shape" })}>
+          + Shape
+        </StudioButton>
+        <StudioButton label="Layers: add badge" onPress={() => store.dispatch({ type: "ADD_LAYER", kind: "badge" })}>
+          + Badge
+        </StudioButton>
+      </ChipRow>
+      <Section title={`Overlay layers · ${layers().length}`}>
+        <If when={store.selection().length > 0}>{() => <AlignBar store={store} />}</If>
+        <If when={layers().length === 0}>{() => <Text style={MUTED}>No overlay layers yet</Text>}</If>
+        <Each of={topmost()} key={(layer) => layer.id}>
+          {(layer) => <LayerRow store={store} layer={layer} />}
+        </Each>
+      </Section>
+      <Section title="Sequences">
+        <If when={previewSequences().length === 0}>{() => <Text style={MUTED}>No named sequences in this composition</Text>}</If>
+        <Each of={previewSequences()} key={(seq, index) => `${seq.name ?? "sequence"}-${index}`}>
+          {(seq, index) => (
+            <View
+              accessibilityLabel={`Seek to sequence ${seq().name ?? index() + 1}`}
+              role="button"
+              onPress={() => store.dispatch({ type: "SEEK", frame: seq().from })}
+              style={ROW_STYLE}
+            >
+              <Dot color={INK.teal} />
+              <Text style={{ flex: 1, color: INK.text, fontSize: 12, numberOfLines: 1 }}>{seq().name ?? `Sequence ${index() + 1}`}</Text>
+              <Text style={{ color: INK.muted, fontSize: 10, ...TABULAR }}>{`${seq().from} → ${seq().end ?? "end"}`}</Text>
+            </View>
+          )}
+        </Each>
+      </Section>
+    </>
+  );
+}
+
+function LayerRow(props: { store: StudioStore; layer: () => StudioLayer }) {
+  const store = props.store;
+  const l = props.layer;
+  const selected = () => store.selection().includes(l().id);
+  const reorder = (dir: "up" | "down" | "front" | "back") => store.dispatch({ type: "REORDER_LAYER", id: l().id, dir });
+  return (
+    <View style={{ gap: 4 }}>
+      <Row style={{ gap: 0 }}>
+        <View
+          accessibilityLabel={`Select layer ${l().name}`}
+          role="button"
+          onPress={(e) => store.dispatch({ type: "SELECT_LAYER", id: l().id, extend: e.modifiers.shift })}
+          style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, padding: 6, borderRadius: 6, backgroundColor: selected() ? INK.blueSoft : INK.card, cursor: "pointer" }}
+        >
+          <Dot color={KIND_COLORS[l().kind]} />
+          <View style={{ flex: 1 }}>
+            <Text style={{ color: INK.text, fontSize: 12, fontWeight: 600, numberOfLines: 1 }}>{l().name}</Text>
+            <Text style={{ color: INK.muted, fontSize: 10, ...TABULAR }}>{`${l().from} · ${l().duration} frames`}</Text>
+          </View>
+        </View>
+        <LayerEye store={store} layer={l} testPrefix="layer-eye" />
+        <LayerLock store={store} layer={l} testPrefix="layer-lock" />
+      </Row>
+      <If when={selected()}>
+        {() => (
+          <ChipRow>
+            <StudioButton label={`Bring ${l().name} forward`} onPress={() => reorder("up")}>
+              Move up
+            </StudioButton>
+            <StudioButton label={`Send ${l().name} backward`} onPress={() => reorder("down")}>
+              Move down
+            </StudioButton>
+            <StudioButton label={`Bring ${l().name} to front`} onPress={() => reorder("front")}>
+              To front
+            </StudioButton>
+            <StudioButton label={`Send ${l().name} to back`} onPress={() => reorder("back")}>
+              To back
+            </StudioButton>
+          </ChipRow>
+        )}
+      </If>
+    </View>
+  );
+}
+
+function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
+  const store = props.store;
+  const player = store.player;
+  const entry = () => player.current();
+  const duration = () => store.comp()?.duration ?? 0;
+  const tsx = () => exportStudioTsx(store.state());
+  const preview = () => tsx().split("\n").slice(0, PREVIEW_LINES).join("\n");
+  const mp4Line = () => {
+    const message = store.mp4Message();
+    if (store.mp4Status() === "idle" || message === null) return "";
+    return store.mp4Status() === "rendering" ? `Rendering ${message}` : message;
+  };
+  const saveError = () => (store.saveStatus() === "error" ? (store.saveError() ?? "") : "");
+  const status = () => {
+    if (store.dirty()) return { text: "Unsaved changes", color: INK.amber };
+    if (store.saveStatus() === "saved" || store.loadStatus() === "loaded") return { text: "Saved", color: INK.emerald };
+    return { text: "No sidecar yet", color: INK.faint };
+  };
+  const copy = () => {
+    const text = tsx();
+    void copyStudioTsx(store).then((result) => props.copyStatus.set(result === "failed" ? "Clipboard refused" : `Copied ${text.length} chars`));
+  };
+  const exportMp4 = () => {
+    const target = outputSuggestions(store)[0];
+    if (target !== undefined) void exportStudioMp4(store, target).catch(() => {});
+  };
+  return (
+    <>
+      <Section title="Composition">
+        <ChipRow>
+          <Each of={player.entries()} key={(item) => item.id}>
+            {(item) => (
+              <StudioButton label={`Show composition ${item().id}`} selected={() => store.state().activeCompId === item().id} onPress={() => store.dispatch({ type: "SWITCH_COMP", id: item().id })}>
+                {item().id}
+              </StudioButton>
+            )}
+          </Each>
+        </ChipRow>
+      </Section>
+      <Section title="Frame">
+        <Text style={TEXT_STYLE}>{`${entry()?.width ?? 0} × ${entry()?.height ?? 0}`}</Text>
+        <Text style={TEXT_STYLE}>{`${player.fps()} fps`}</Text>
+        <Text style={{ ...TEXT_STYLE, ...TABULAR }}>{`${duration()} frames · ${timecode(duration(), player.fps())}`}</Text>
+        <Row>
+          <View style={{ width: 14, height: 14, borderRadius: 3, backgroundColor: entry()?.background ?? "#000000", borderWidth: 1, borderColor: INK.border }} />
+          <Text style={{ color: INK.muted, fontSize: 11 }}>{entry()?.background ?? "default"}</Text>
+        </Row>
+      </Section>
+      <Section title="Sidecar">
+        <Text style={{ color: INK.muted, fontSize: 11, numberOfLines: 2 }}>{store.sidecarPath() ?? "No entry: this window was not opened by nsh-motion preview"}</Text>
+        <Text style={{ color: status().color, fontSize: 11 }}>{status().text}</Text>
+        <If when={saveError() !== ""}>
+          {() => <Text style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>{saveError()}</Text>}
+        </If>
+        <ChipRow>
+          <StudioButton label="Save the sidecar" onPress={() => void saveStudioSidecar(store)}>
+            Save
+          </StudioButton>
+          <StudioButton label="Copy the overlay as TSX" onPress={copy}>
+            Copy TSX
+          </StudioButton>
+          <StudioButton label="Export an MP4 with the overlay" disabled={() => outputSuggestions(store).length === 0} onPress={exportMp4}>
+            Export MP4
+          </StudioButton>
+        </ChipRow>
+        <Text style={{ color: INK.muted, fontSize: 11, numberOfLines: 1 }}>{props.copyStatus()}</Text>
+        <If when={mp4Line() !== ""}>
+          {() => <Text style={{ color: INK.muted, fontSize: 11, numberOfLines: 3 }}>{mp4Line()}</Text>}
+        </If>
+      </Section>
+      <Section title="TSX preview">
+        <Scroll style={{ maxHeight: 160, borderRadius: 6, backgroundColor: INK.card }} contentStyle={{ padding: 8 }}>
+          <Text testID="tsx-preview" style={{ color: INK.muted, fontFamily: "JetBrains Mono", fontSize: 10 }}>
+            {preview()}
+          </Text>
+        </Scroll>
+      </Section>
+      <Section title="Preview">
+        <SwitchRow label="Loop the preview" checked={() => store.state().loop} onChange={(on) => { if (on !== store.state().loop) store.dispatch({ type: "TOGGLE_LOOP" }); }} />
+        <SwitchRow label="Safe guides" checked={() => store.state().safeAreas} onChange={() => store.dispatch({ type: "TOGGLE_SAFE" })} />
+        <SwitchRow label="Background grid" checked={() => store.state().grid} onChange={() => store.dispatch({ type: "TOGGLE_GRID" })} />
+      </Section>
+    </>
+  );
+}
+
+function SwitchRow(props: { label: string; switchLabel?: string; checked: () => boolean; onChange: (on: boolean) => void }) {
+  return (
+    <Row style={{ justifyContent: "space-between" }}>
+      <Text style={{ color: INK.text, fontSize: 12, flexShrink: 1, numberOfLines: 1 }}>{props.label}</Text>
+      <StudioSwitch label={props.switchLabel ?? props.label} checked={props.checked} onChange={props.onChange} />
+    </Row>
+  );
+}
