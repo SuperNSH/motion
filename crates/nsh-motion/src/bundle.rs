@@ -44,6 +44,7 @@ pub(crate) const TSX_FILES: &[(&str, &str)] = &[
     ("lottie.tsx", include_str!("../../../tsx/lottie.tsx")),
     ("three.tsx", include_str!("../../../tsx/three.tsx")),
     ("runtime-shader.tsx", include_str!("../../../tsx/runtime-shader.tsx")),
+    ("glossy.tsx", include_str!("../../../tsx/glossy.tsx")),
     ("morph.tsx", include_str!("../../../tsx/morph.tsx")),
     ("tex.tsx", include_str!("../../../tsx/tex.tsx")),
     ("geo.tsx", include_str!("../../../tsx/geo.tsx")),
