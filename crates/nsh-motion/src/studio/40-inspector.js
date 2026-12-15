@@ -890,7 +890,7 @@ function setupTransitionPopover() {
   });
 }
 
-const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1, expanded: {}, version: null, edits: null, liveKey: null };
+const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1, expanded: {}, pair: null, liveKey: null };
 
 function checkBody() {
   const c = current();
@@ -900,11 +900,18 @@ function checkBody() {
 function applyLiveDefault(composition) {
   if (check.liveKey === composition) return;
   check.liveKey = composition;
+  check.pair = null;
   $("qa-live").checked = duration() <= 900;
 }
 
+function versionPair() { return app.version + "|" + editsVersion(); }
+
 function runCheck(waited) {
   setTab("qa");
+  startCheck(waited);
+}
+
+function startCheck(waited) {
   const c = current();
   if (!c) {
     if (waited) {
@@ -916,7 +923,7 @@ function runCheck(waited) {
     }
     $("qa-state").textContent = "Waiting for the composition";
     $("qa-state").className = "status";
-    refreshState().then(() => runCheck(true));
+    refreshState().then(() => startCheck(true));
     return;
   }
   clearTimeout(check.timer);
@@ -933,8 +940,7 @@ function runCheck(waited) {
       return;
     }
     if (reply.status === 409) setStatus("A check is already running", "");
-    check.version = app.version;
-    check.edits = editsVersion();
+    check.pair = versionPair();
     showCheck(reply.body);
     scheduleCheckPoll();
   }, (error) => {
@@ -957,10 +963,13 @@ function cancelCheck() {
 }
 
 function liveCheck() {
-  if (!$("qa-live").checked || check.state === "running") return;
-  if (check.version === null) return;
-  if (check.version === app.version && check.edits === editsVersion()) return;
-  runCheck();
+  if (!$("qa-live").checked || check.state === "running" || !editsLoaded()) return;
+  const pair = versionPair();
+  if (check.pair === null) {
+    check.pair = pair;
+    return;
+  }
+  if (check.pair !== pair) startCheck();
 }
 
 function scheduleCheckPoll() {
@@ -976,6 +985,7 @@ function pollCheck() {
 }
 
 function showCheck(status) {
+  const wasRunning = check.state === "running";
   check.state = status.state;
   check.composition = status.composition;
   if (status.state !== "running") check.findings = status.findings || [];
@@ -993,6 +1003,7 @@ function showCheck(status) {
   else if (check.state === "cancelled") label.textContent = "Cancelled";
   else label.textContent = "Idle";
   renderFindings();
+  if (wasRunning && check.state !== "running") liveCheck();
 }
 
 function findingCategory(finding) {
@@ -1175,7 +1186,28 @@ function exportVideo() {
     $("render-output").value = "out/" + comp.id + "-studio.mp4";
     app.renderFor = comp.id;
   }
+  syncRenderCodec();
   openRender();
+}
+
+const CRF_CODECS = ["h264", "hevc"];
+
+function qualityChoice() { return document.querySelector('input[name="render-quality"]:checked'); }
+
+function syncRenderCodec() {
+  const crf = CRF_CODECS.indexOf($("render-codec").value) >= 0;
+  const preset = $("render-preset");
+  preset.disabled = !crf;
+  if (!crf) preset.value = "";
+  const choice = qualityChoice();
+  document.querySelectorAll('input[name="render-quality"]').forEach((input) => {
+    const isCrf = input.value !== "draft" && input.value !== "default";
+    input.disabled = isCrf && !crf;
+    input.parentElement.hidden = input.value === "default" && crf;
+    if (isCrf && input.checked) app.renderCrf = input.value;
+  });
+  if (!crf && choice && choice.value !== "default" && choice.value !== "draft") document.querySelector('input[name="render-quality"][value="default"]').checked = true;
+  if (crf && choice && choice.value === "default") document.querySelector('input[name="render-quality"][value="' + (app.renderCrf || "23") + '"]').checked = true;
 }
 
 function withExtension(path, extension) {
@@ -1201,6 +1233,7 @@ function openRender() {
     $("render-height").value = String(comp.height);
     app.renderCustom = true;
   }
+  if ($("render-dialog").hidden) app.renderFocus = document.activeElement;
   $("render-dialog").hidden = false;
   const status = app.renderStatus;
   if (status && status.state !== "idle" && status.output === $("render-output").value && (!status.composition || status.composition === comp.id)) showRender(status);
@@ -1225,7 +1258,18 @@ function updateRenderFolder() {
   $("render-folder").textContent = root ? root.replace(/\/$/, "") + "/" + output : "Relative to the project folder";
 }
 
-function closeRender() { $("render-dialog").hidden = true; }
+function closeRender() {
+  const dialog = $("render-dialog");
+  dialog.hidden = true;
+  restoreFocus(dialog, app.renderFocus);
+  app.renderFocus = null;
+}
+
+function restoreFocus(dialog, previous) {
+  if (!dialog.contains(document.activeElement)) return;
+  if (previous && previous.isConnected && isTextEntry(previous)) previous.focus();
+  else document.activeElement.blur();
+}
 
 function renderScale(comp) {
   const size = $("render-size").value;
@@ -1248,7 +1292,7 @@ function startRender(overwrite) {
     showRenderError(size.error);
     return;
   }
-  const quality = document.querySelector('input[name="render-quality"]:checked').value;
+  const quality = qualityChoice().value;
   const body = {
     composition: comp.id,
     output: $("render-output").value.trim(),
@@ -1259,7 +1303,7 @@ function startRender(overwrite) {
     props: app.values
   };
   if ($("render-preset").value) body.preset = $("render-preset").value;
-  if (quality !== "draft") body.crf = Number(quality);
+  if (quality !== "draft" && quality !== "default") body.crf = Number(quality);
   if ($("render-mute").checked) body.muted = true;
   if (overwrite) body.overwrite = true;
   const status = app.renderStatus;
@@ -1276,7 +1320,7 @@ function startRender(overwrite) {
       const code = reply.body && reply.body.error ? reply.body.error.code : "";
       const message = reply.body && reply.body.error ? reply.body.error.message : "The render did not start";
       if (reply.status === 409 && (code === "ERR_EXACT_BUSY" || code === "ERR_BUSY") && !overwrite && /exists|overwrite/i.test(message)) {
-        confirmOverwrite(message.replace(/^the /, "The "));
+        confirmOverwrite("The output " + body.output + " exists");
         return;
       }
       showRenderError(message);
@@ -1285,6 +1329,14 @@ function startRender(overwrite) {
     showRender(reply.body);
     pollRender();
   }, (error) => { showRenderError(String(error)); });
+}
+
+function markCodecMissing(codec, message) {
+  const option = document.querySelector('#render-codec option[value="' + codec + '"]');
+  if (!option || !/has no \S+ encoder/.test(message)) return;
+  option.disabled = true;
+  option.textContent = option.textContent.replace(/ \(.*$/, "") + " (no encoder on this server)";
+  option.title = message;
 }
 
 function confirmOverwrite(message) {
@@ -1311,6 +1363,7 @@ function pollRender() {
 
 function showRender(status) {
   app.renderStatus = status;
+  if (status.state === "failed") markCodecMissing(status.codec, String(status.error || ""));
   if (status.state !== "idle" && status.path && status.output && status.path.endsWith(status.output)) {
     app.projectRoot = status.path.slice(0, status.path.length - status.output.length).replace(/\/$/, "");
     updateRenderFolder();

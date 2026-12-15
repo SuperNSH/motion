@@ -190,6 +190,7 @@ function setupControls() {
   });
   $("render-codec").addEventListener("change", () => {
     $("render-output").value = withExtension($("render-output").value.trim() || "out/render", RENDER_EXTENSIONS[$("render-codec").value]);
+    syncRenderCodec();
     resetRenderStatus();
   });
   $("render-size").addEventListener("change", () => {
@@ -222,6 +223,7 @@ function setupControls() {
   });
   $("help").addEventListener("click", toggleHelp);
   $("help-close").addEventListener("click", toggleHelp);
+  setupHelpScroll();
   $("help-dialog").addEventListener("click", (event) => {
     if (event.target === $("help-dialog")) toggleHelp();
   });
@@ -245,14 +247,13 @@ function setupControls() {
   $("console-clear").addEventListener("click", () => {
     app.consoleCleared = app.console.length;
     app.clientConsole = [];
-    app.consoleSeen = 0;
     app.consoleKey = null;
     renderConsole();
   });
   ["qa-every", "qa-safe", "qa-caption", "qa-live"].forEach((id) => {
     $(id).addEventListener("change", () => {
       if (id === "qa-live" && !$("qa-live").checked) return;
-      if (check.version !== null && check.state !== "running") runCheck();
+      if (check.pair !== null && check.state !== "running") runCheck();
     });
   });
   $("qa-severity").addEventListener("change", renderFindings);

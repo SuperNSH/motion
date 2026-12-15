@@ -207,11 +207,19 @@ function renderKfTables(layer) {
   if (!animated.length) {
     box.textContent = "";
     box.dataset.key = "";
+    box.dataset.structure = "";
     return;
   }
-  const key = JSON.stringify(layer.keyframes) + "|" + layer.from + "|" + (activeDiamond ? activeDiamond.prop + ":" + activeDiamond.frame : "") + "|" + app.frame;
+  const structure = animated.map((prop) => prop + layer.keyframes[prop].length).join(",");
+  const key = structure + "|" + JSON.stringify(layer.keyframes) + "|" + layer.from + "|" + (activeDiamond ? activeDiamond.prop + ":" + activeDiamond.frame : "") + "|" + app.frame;
   if (box.dataset.key === key) return;
+  const focus = document.activeElement;
+  if (box.dataset.structure === structure && isTextEntry(focus) && box.contains(focus)) {
+    syncKfRows(layer, focus);
+    return;
+  }
   box.dataset.key = key;
+  box.dataset.structure = structure;
   box.textContent = "";
   const tools = element("div", "row");
   const prev = button("btn mini", "‹ Previous keyframe", "Previous keyframe of this layer (Alt+Shift+Left)");
@@ -223,6 +231,7 @@ function renderKfTables(layer) {
   animated.forEach((prop) => {
     const kfs = layer.keyframes[prop];
     const table = element("div", "kf-table");
+    table.dataset.prop = prop;
     const head = element("span", "kf-prop");
     head.style.setProperty("--c", KEYFRAME_COLORS[prop]);
     head.appendChild(element("i"));
@@ -237,6 +246,8 @@ function renderKfTables(layer) {
       frame.max = String(Math.max(0, duration() - 1));
       frame.value = String(layer.from + kf.frame);
       frame.title = "Frame (absolute)";
+      frame.dataset.row = String(index);
+      frame.dataset.field = "frame";
       if (active) frame.classList.add("selected");
       const activate = () => {
         if (!isActiveDiamond(layer.id, prop, index)) setActiveDiamond({ id: layer.id, prop, frame: kf.frame });
@@ -244,6 +255,7 @@ function renderKfTables(layer) {
       frame.addEventListener("focus", activate);
       frame.addEventListener("change", () => {
         const rel = clamp(Math.round(Number(frame.value) || 0) - layer.from, kfs[index - 1] ? kfs[index - 1].frame + 1 : 0, kfs[index + 1] ? kfs[index + 1].frame - 1 : layer.duration - 1);
+        frame.value = String(layer.from + rel);
         studio.mutate("Keyframe", (doc) => {
           const target = doc.layers.find((item) => item.id === layer.id);
           if (target) target.keyframes[prop][index].frame = rel;
@@ -256,6 +268,8 @@ function renderKfTables(layer) {
       value.type = "number";
       value.step = "any";
       value.value = String(Math.round(kf.value * 100) / 100);
+      value.dataset.row = String(index);
+      value.dataset.field = "value";
       if (active) value.classList.add("selected");
       value.addEventListener("focus", activate);
       value.addEventListener("change", () => {
@@ -274,6 +288,8 @@ function renderKfTables(layer) {
       });
       easing.value = kf.easing || "linear";
       easing.title = "Easing into the next keyframe";
+      easing.dataset.row = String(index);
+      easing.dataset.field = "easing";
       if (active) easing.classList.add("selected");
       easing.addEventListener("focus", activate);
       easing.addEventListener("change", () => {
@@ -297,6 +313,21 @@ function renderKfTables(layer) {
     });
     table.appendChild(add);
     box.appendChild(table);
+  });
+}
+
+function syncKfRows(layer, focus) {
+  $("kf-tables").querySelectorAll(".kf-table").forEach((table) => {
+    const prop = table.dataset.prop;
+    table.querySelectorAll("[data-row]").forEach((node) => {
+      const index = Number(node.dataset.row);
+      const kf = layer.keyframes[prop][index];
+      node.classList.toggle("selected", isActiveDiamond(layer.id, prop, index));
+      if (node === focus || !kf) return;
+      if (node.dataset.field === "frame") node.value = String(layer.from + kf.frame);
+      else if (node.dataset.field === "value") node.value = String(Math.round(kf.value * 100) / 100);
+      else node.value = kf.easing || "linear";
+    });
   });
 }
 
@@ -368,6 +399,7 @@ function settleConfirm(ok) {
   const dialog = $("confirm-dialog");
   if (dialog.hidden) return;
   dialog.hidden = true;
+  if (dialog.contains(document.activeElement) && !$("render-dialog").contains(document.activeElement)) document.activeElement.blur();
   const resolve = confirmResolve;
   confirmResolve = null;
   if (resolve) resolve(ok);

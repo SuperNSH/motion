@@ -17,7 +17,6 @@ const UNAVAILABLE_BANNER_MS = 3000;
 const FAILED_MS = 500;
 const PREFETCH_AHEAD = 6;
 const PREFETCH_IDLE = 2;
-const MAX_FLIGHTS = 1;
 const FRAME_CACHE_LIMIT = 90;
 const PROPS_DEBOUNCE_MS = 220;
 const STATE_POLL_MS = 2000;
@@ -34,6 +33,7 @@ const JSON_HEADERS = { "Content-Type": "application/json" };
 const RENDER_EXTENSIONS = { h264: "mp4", hevc: "mp4", prores4444: "mov", gif: "gif", webp: "webp" };
 const DRAG_SLOP = 4;
 const SNAP_PX = 6;
+const INLINE_DOCUMENT_KEYS = ["Z", "Y", "S", "E", "D"];
 const MAX_SHUTTLE = 8;
 const TRANSITION_LABELS = { fade: "Fade", slideUp: "Slide Up", slideDown: "Slide Down", slideLeft: "Slide Left", slideRight: "Slide Right", scalePop: "Scale Pop", blur: "Blur", wipe: "Wipe", circleIris: "Circle Iris" };
 const EASINGS = ["linear", "easeIn", "easeOut", "easeInOut", "spring"];
@@ -236,7 +236,7 @@ const app = {
   serverProps: {}, defaults: {}, values: {}, pendingProps: null, propsTimer: null, propsRequest: null,
   formKey: null, tracks: [], timelineKey: null, tracksHasSound: false, waveform: null, waveformKey: null, waves: [],
   picking: false, layersKey: null, layersTree: null, layersRequest: null, selectedNode: null, pendingNodeName: null,
-  renderTimer: null, renderFor: null, renderStatus: null, projectRoot: null,
+  renderTimer: null, renderFor: null, renderStatus: null, projectRoot: null, renderFocus: null, renderCrf: null, propsSource: null,
   filmstrip: false, thumbs: {}, thumbsKey: null, thumbQueue: [], thumbLoading: false, thumbNodes: {},
   frame: 0, playing: false, loop: false, rate: 1, inPoint: null, outPoint: null,
   zoom: "fit", pan: { x: 0, y: 0 }, checker: false, guides: false, snap: true, grid: false, gridSize: 24, muted: false, volume: 1,
@@ -244,7 +244,7 @@ const app = {
   frameError: null, shownKey: null, flights: [], frameCache: new Map(), epoch: 0, retryAt: 0, retryTimer: null, unavailableSince: 0,
   hideLayer: null, fontFaces: {},
   audioKey: null, soundOk: true, anchorFrame: 0, anchorTime: 0, lastTick: 0, schedule: 0,
-  console: [], consoleTotal: 0, consoleSeen: -1, consoleOpen: false, consoleCleared: 0, consoleFilter: "", consoleKey: null, clientConsole: [],
+  console: [], consoleTotal: 0, consoleSeenTexts: new Set(), consoleOpen: false, consoleCleared: 0, consoleFilter: "", consoleKey: null, clientConsole: [],
   tab: "edit", pickerKey: null, timecodeMode: "tc",
   urlProps: null, urlFrame: null, urlComposition: null, scrubbing: null, statusTimer: null, stickyStatus: false, qaRegion: null,
   tool: "select", spaceHeld: false, spaceArmed: false, spaceDragged: false, point: null, tsxCollapsed: false, dockHeight: null,
@@ -304,10 +304,7 @@ function ensureFrame() {
   } else if (Date.now() < app.retryAt) {
     scheduleRetry();
   } else if (!app.flights.some((flight) => flight.key === key)) {
-    app.flights.slice().forEach((flight) => {
-      flight.controller.abort();
-      removeFlight(flight);
-    });
+    abortFlights(app.flights.slice());
     requestFrame(app.frame, scale, key, true);
   } else {
     const shared = app.flights.find((flight) => flight.key === key);
@@ -317,16 +314,27 @@ function ensureFrame() {
   updateCaching();
 }
 
+function abortFlights(flights) {
+  flights.forEach((flight) => {
+    flight.controller.abort();
+    removeFlight(flight);
+  });
+}
+
 function prefetchFrames(scale) {
-  if (!app.frameCache.has(currentFrameKey()) || Date.now() < app.retryAt || app.flights.length) return;
+  if (Date.now() < app.retryAt) return;
   const last = span().last;
   const ahead = app.playing ? PREFETCH_AHEAD : PREFETCH_IDLE;
-  for (let i = 1; i <= ahead && app.flights.length < MAX_FLIGHTS; i++) {
+  abortFlights(app.flights.filter((flight) => !flight.current && !flight.sinks.length && (flight.frame <= app.frame || flight.frame > app.frame + ahead)));
+  // why: the preview server paints only the newest queued frame request and refuses the older ones with 503 ERR_EXACT_SUPERSEDED, so a second frame request in flight aborts the one being painted.
+  if (app.flights.length) return;
+  for (let i = 1; i <= ahead; i++) {
     const frame = app.frame + i;
     if (frame > last) break;
     const key = keyFor(frame, scale, null);
-    if (app.frameCache.has(key) || app.flights.some((flight) => flight.key === key)) continue;
+    if (app.frameCache.has(key)) continue;
     requestFrame(frame, scale, key, false);
+    return;
   }
 }
 
@@ -862,9 +870,8 @@ function renderConsole() {
   const entries = consoleEntries();
   const filter = app.consoleFilter.toLowerCase();
   const shown = filter ? entries.filter((entry) => entry.text.toLowerCase().includes(filter)) : entries;
-  if (app.consoleSeen < 0) app.consoleSeen = entries.length;
-  if (app.consoleOpen) app.consoleSeen = entries.length;
-  const unread = entries.length - app.consoleSeen;
+  if (app.consoleOpen) entries.forEach((entry) => app.consoleSeenTexts.add(entry.text));
+  const unread = entries.filter((entry) => !app.consoleSeenTexts.has(entry.text)).length;
   const badge = $("console-count");
   badge.hidden = !(unread > 0 && !app.consoleOpen);
   badge.textContent = unread > 999 ? "999+" : String(unread);
@@ -1080,7 +1087,7 @@ function saveProps() {
       setPropsStatus(reply.body.error ? reply.body.error.message : "The props were not saved", "bad");
       return;
     }
-    setPropsStatus("Saved to " + reply.body.path, "ok");
+    setPropsStatus("Saved " + reply.body.relative + "; a restarted preview loads it", "ok");
     $("props-status").title = reply.body.path;
   }, (error) => {
     setPropsStatus(String(error), "bad");
@@ -1112,6 +1119,10 @@ function applyState(next) {
     setPropsStatus("The build with these props failed", "bad");
   }
   app.serverProps = newProps;
+  if (typeof next.propsSource === "string" && next.propsSource && next.propsSource !== app.propsSource) {
+    app.propsSource = next.propsSource;
+    if (app.pendingProps === null) setPropsStatus("Loaded props from " + next.propsSource, "ok");
+  }
   const stillThere = app.compositions.some((c) => c.id === app.selected);
   if (!stillThere) {
     app.epoch++;
@@ -1157,6 +1168,7 @@ function applyState(next) {
   updateMarks();
   renderError();
   renderConsole();
+  liveCheck();
   $("empty").hidden = app.shownKey !== null || !!app.stateError || !!app.frameError;
   loadTimeline();
   layoutCanvas();
@@ -1211,10 +1223,52 @@ function toggleHelp() {
   dialog.hidden = !dialog.hidden;
   if (!dialog.hidden) {
     renderHelp();
-    const card = dialog.querySelector(".dialog-card");
-    card.scrollTop = 0;
-    card.scrollIntoView({ block: "start" });
+    const body = $("help-body");
+    body.scrollTop = 0;
+    layoutHelpScroll();
+    dialog.querySelector(".dialog-card").scrollIntoView({ block: "start" });
   }
+}
+
+function layoutHelpScroll() {
+  const body = $("help-body");
+  const track = $("help-scroll");
+  if ($("help-dialog").hidden) return;
+  const bodyRect = body.getBoundingClientRect();
+  const range = body.scrollHeight - body.clientHeight;
+  track.hidden = range <= 0;
+  if (range <= 0) return;
+  track.style.top = bodyRect.top - track.parentElement.getBoundingClientRect().top + "px";
+  track.style.height = bodyRect.height + "px";
+  const height = Math.max(24, (bodyRect.height * body.clientHeight) / body.scrollHeight);
+  track.firstChild.style.height = height + "px";
+  track.firstChild.style.top = ((body.scrollTop / range) * (bodyRect.height - height)) + "px";
+}
+
+function setupHelpScroll() {
+  const body = $("help-body");
+  const track = $("help-scroll");
+  body.addEventListener("scroll", layoutHelpScroll);
+  window.addEventListener("resize", layoutHelpScroll);
+  track.addEventListener("pointerdown", (event) => {
+    const rect = track.getBoundingClientRect();
+    const thumb = track.firstChild.getBoundingClientRect();
+    const range = body.scrollHeight - body.clientHeight;
+    const offset = event.clientY < thumb.top || event.clientY > thumb.bottom ? thumb.height / 2 : event.clientY - thumb.top;
+    const drag = (e) => { body.scrollTop = clamp((e.clientY - rect.top - offset) / (rect.height - thumb.height), 0, 1) * range; };
+    const up = () => {
+      track.classList.remove("dragging");
+      track.removeEventListener("pointermove", drag);
+      track.removeEventListener("pointerup", up);
+      track.removeEventListener("pointercancel", up);
+    };
+    track.setPointerCapture(event.pointerId);
+    track.classList.add("dragging");
+    drag(event);
+    track.addEventListener("pointermove", drag);
+    track.addEventListener("pointerup", up);
+    track.addEventListener("pointercancel", up);
+  });
 }
 
 function appendKeys(container, keys) {
@@ -1233,12 +1287,7 @@ function appendKeys(container, keys) {
 function renderHelp() {
   const body = $("help-body");
   body.textContent = "";
-  const total = HOTKEYS.reduce((sum, section) => sum + section.rows.length, 0);
-  let used = 0;
-  const columns = [element("div", "keys-column"), element("div", "keys-column")];
   HOTKEYS.forEach((section) => {
-    const target = used < total / 2 ? 0 : 1;
-    used += section.rows.length;
     const box = element("div", "keys-section");
     box.appendChild(element("h3", "", section.title));
     const list = element("dl", "keys");
@@ -1249,9 +1298,8 @@ function renderHelp() {
       list.appendChild(element("dd", "", label));
     });
     box.appendChild(list);
-    columns[target].appendChild(box);
+    body.appendChild(box);
   });
-  body.append(columns[0], columns[1]);
 }
 
 function isTextEntry(target) {
@@ -1282,7 +1330,7 @@ function onKey(event) {
     if (!guarded || inline) event.preventDefault();
     return;
   }
-  if (handleModifierKey(event, guarded)) {
+  if (handleModifierKey(event, guarded, inline)) {
     event.preventDefault();
     return;
   }
@@ -1357,11 +1405,9 @@ function plainKey(event, target) {
     case "Delete":
     case "Backspace": deleteSelection(); return true;
     case "Enter":
-      if (hasStudioSelection()) {
-        openInlineEditor();
-        return true;
-      }
-      return false;
+      if (!hasStudioSelection()) return false;
+      if (!openInlineEditor()) setStatus("Select a text or badge layer to edit its text", "");
+      return true;
     case "Escape": return escapeTopMost();
     case "Space":
       if (buttonish) return false;
@@ -1379,16 +1425,15 @@ function plainKey(event, target) {
         nudgeSelection(base === "ArrowLeft" ? -by : base === "ArrowRight" ? by : 0, base === "ArrowUp" ? -by : base === "ArrowDown" ? by : 0);
         return true;
       }
-      if (base === "ArrowLeft" || base === "ArrowRight") {
-        const scroll = $("tl-scroll");
-        if (target === scroll && scroll.matches(":focus-visible") && scroll.scrollWidth > scroll.clientWidth + 1) {
-          scroll.scrollLeft += (base === "ArrowLeft" ? -1 : 1) * 60;
-          return true;
-        }
-        step(base === "ArrowLeft" ? -by : by);
+      const scroll = $("tl-scroll");
+      const scrollFocus = target === scroll && scroll.matches(":focus-visible");
+      if (scrollFocus && (base === "ArrowLeft" || base === "ArrowRight") && scroll.scrollWidth > scroll.clientWidth + 1) {
+        scroll.scrollLeft += (base === "ArrowLeft" ? -1 : 1) * 60;
         return true;
       }
-      return false;
+      if (scrollFocus && scroll.scrollHeight > scroll.clientHeight + 1) return false;
+      step(base === "ArrowLeft" || base === "ArrowUp" ? -by : by);
+      return true;
     }
     case ",": step(shift ? -jump : -1); return true;
     case ".": step(shift ? jump : 1); return true;
@@ -1415,12 +1460,13 @@ function plainKey(event, target) {
   return false;
 }
 
-function handleModifierKey(event, guarded) {
+function handleModifierKey(event, guarded, inline) {
   const mod = event.metaKey || event.ctrlKey;
   const base = baseKey(event);
   const shift = event.shiftKey;
   const alt = event.altKey;
   const arrows = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  if (inline && (!mod || INLINE_DOCUMENT_KEYS.indexOf(base) < 0 || (shift && base === "Y"))) return false;
   if (!mod) {
     if (alt && arrows[base]) {
       if (shift && (base === "ArrowLeft" || base === "ArrowRight")) stepKeyframe(base === "ArrowLeft" ? -1 : 1);
@@ -1440,7 +1486,8 @@ function handleModifierKey(event, guarded) {
     if (base === "D") return true;
     return false;
   }
-  if (arrows[base] && shift) {
+  if (inline && base === "D") return true;
+  if (!inline && arrows[base] && shift) {
     alignSelection(base === "ArrowLeft" ? "left" : base === "ArrowRight" ? "right" : base === "ArrowUp" ? "top" : "bottom");
     return true;
   }

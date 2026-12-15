@@ -179,6 +179,12 @@
 .tl-row.studio.drop-before::before { top: -1px; }
 .tl-row.studio.drop-after::after { bottom: -1px; }
 .tl-row.studio.dragging .clip { opacity: 0.6; }
+.clip .clip-lock { display: none; color: var(--mark); margin-right: 4px; }
+.tl-row.studio.is-locked .clip-lock { display: block; }
+.tl-row.studio.is-locked .clip { cursor: default; background: rgba(240, 184, 106, 0.08); box-shadow: inset 0 0 0 1px rgba(240, 184, 106, 0.55); }
+.tl-row.studio.is-locked .clip.selected { background: rgba(240, 184, 106, 0.18); box-shadow: inset 0 0 0 1.5px var(--mark); }
+.tl-row.studio.is-locked .clip-handle { cursor: default; }
+.tl-row.studio.is-locked .tl-label .icon-btn[aria-pressed="true"] { color: var(--mark); }
 .clip {
   position: absolute; top: 4px; height: 22px; border-radius: 5px; background: var(--select-soft); color: var(--text); font-size: 11px;
   box-shadow: inset 0 0 0 1px rgba(134, 170, 255, 0.5); cursor: grab; display: flex; align-items: center; justify-content: center;

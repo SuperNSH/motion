@@ -158,7 +158,7 @@ function renderTimeline() {
   studio.doc.layers.slice().reverse().forEach((layer) => tl.appendChild(studioRow(layer)));
   const composition = app.tracks.filter((track) => track.sound !== true);
   const audio = app.tracks.filter((track) => track.sound === true);
-  tl.appendChild(tsxHeadRow(composition.length + audio.length));
+  if (composition.length + audio.length) tl.appendChild(tsxHeadRow(composition.length + audio.length));
   composition.forEach((track, index) => tl.appendChild(trackRow(track, index, composition)));
   audio.forEach((track, index) => tl.appendChild(trackRow(track, index, audio)));
   tl.classList.toggle("tsx-collapsed", app.tsxCollapsed);
@@ -337,6 +337,7 @@ function studioRow(layer) {
   const lane = element("div", "tl-track");
   const clip = element("div", "clip");
   clip.dataset.layerId = layer.id;
+  clip.appendChild(svgIcon("lock", 10)).classList.add("clip-lock");
   clip.appendChild(element("span", "clip-name", layer.name));
   clip.appendChild(handle("in", layer));
   clip.appendChild(handle("out", layer));
@@ -351,7 +352,8 @@ function studioRow(layer) {
     if (event.shiftKey) {
       if (!sel.ids.includes(layer.id)) toggleStudioInSelection(layer.id);
     } else if (!sel.ids.includes(layer.id)) selectStudio([layer.id], layer.id, { reveal: false });
-    const ids = sel.ids.includes(layer.id) ? sel.ids.slice() : [layer.id];
+    const ids = movableClipIds(sel.ids.includes(layer.id) ? sel.ids.slice() : [layer.id]);
+    if (!ids.length) return;
     clipGesture = { kind: "clip", mode: null, ids, origins: originsOf(ids), x: event.clientX, y: event.clientY, pointerId: event.pointerId, key: studio.beginGesture("clip-move") };
     $("tl").setPointerCapture(event.pointerId);
     markDragging(ids, true);
@@ -367,8 +369,15 @@ function studioRow(layer) {
 function originsOf(ids) {
   return ids.map((id) => {
     const layer = layerById(id);
-    return layer ? { id, from: layer.from, duration: layer.duration } : null;
+    return layer ? { id, from: layer.from, duration: layer.duration, layer: copyObject(layer) } : null;
   }).filter(Boolean);
+}
+
+function movableClipIds(ids) {
+  const movable = ids.filter((id) => { const layer = layerById(id); return layer && !layer.locked; });
+  const skipped = ids.length - movable.length;
+  if (skipped) setStatus(skippedLocks(skipped), movable.length ? "" : "bad");
+  return movable;
 }
 
 function markDragging(ids, on) {
@@ -383,6 +392,7 @@ function updateStudioRow(row, layer) {
   const ppf = pxPerFrame();
   row.classList.toggle("selected", selected);
   row.classList.toggle("is-hidden", layer.visible === false);
+  row.classList.toggle("is-locked", !!layer.locked);
   const kind = row.querySelector(".tl-kind");
   if (kind.textContent !== kindLabel(layer)) {
     kind.textContent = kindLabel(layer);
@@ -436,7 +446,8 @@ function handle(side, layer) {
     event.stopPropagation();
     pause();
     if (!sel.ids.includes(layer.id)) selectStudio([layer.id], layer.id, { reveal: false });
-    const ids = sel.ids.includes(layer.id) ? sel.ids.slice() : [layer.id];
+    const ids = movableClipIds(sel.ids.includes(layer.id) ? sel.ids.slice() : [layer.id]);
+    if (!ids.length) return;
     clipGesture = { kind: "trim", side, ids, origins: originsOf(ids), x: event.clientX, pointerId: event.pointerId, key: studio.beginGesture("trim-" + side) };
     $("tl").setPointerCapture(event.pointerId);
     node.classList.add("dragging");
@@ -489,7 +500,11 @@ function makeBadge(layerId, side) {
 
 function startTransitionDrag(event, layerId, side) {
   const layer = layerById(layerId);
-  if (!layer || layer.locked) return;
+  if (!layer) return;
+  if (layer.locked) {
+    setStatus(skippedLocks(1), "bad");
+    return;
+  }
   const transition = side === "in" ? layer.transitionIn : layer.transitionOut;
   clipGesture = { kind: "transition", id: layerId, side, x: event.clientX, base: transition.duration, pointerId: event.pointerId, key: studio.gestureKey("transition-" + side) };
   $("tl").setPointerCapture(event.pointerId);
@@ -500,17 +515,20 @@ function transitionMove(event) {
   const layer = layerById(g.id);
   if (!layer) return;
   const ppf = pxPerFrame();
-  const raw = Math.round((event.clientX - g.x) / ppf) * (g.side === "in" ? 1 : -1);
-  let duration = clamp(g.base + raw, 1, Math.min(240, layer.duration));
+  const raw = ((event.clientX - g.x) / ppf) * (g.side === "in" ? 1 : -1);
+  const limit = Math.min(240, layer.duration);
+  let duration = clamp(g.base + raw, 1, limit);
   let guideFrame = null;
   if (app.snap && !event.altKey) {
     const edge = g.side === "in" ? layer.from + duration : layer.from + layer.duration - duration;
     const hit = nearestTarget(snapCandidates(layer.id), edge, SNAP_PX / ppf);
     if (hit) {
-      duration = clamp(g.side === "in" ? hit.value - layer.from : layer.from + layer.duration - hit.value, 1, Math.min(240, layer.duration));
-      guideFrame = hit.value;
+      const snapped = clamp(g.side === "in" ? hit.value - layer.from : layer.from + layer.duration - hit.value, 1, limit);
+      if (snapped === hit.value - (g.side === "in" ? layer.from : layer.from + layer.duration)) guideFrame = hit.value;
+      duration = snapped;
     }
   }
+  duration = Math.round(duration);
   showTimelineGuide(guideFrame);
   studio.mutate("Transition", (doc) => {
     const target = doc.layers.find((item) => item.id === g.id);
@@ -567,7 +585,11 @@ function syncKeyframeLanes(row, layer) {
           event.stopPropagation();
           pause();
           const target = layerById(layer.id);
-          if (!target || target.locked) return;
+          if (!target) return;
+          if (target.locked) {
+            setStatus(skippedLocks(1), "bad");
+            return;
+          }
           const index = Number(diamond.dataset.index);
           diamondGesture = { id: layer.id, prop, index, key: studio.beginGesture("kf-" + prop), x: event.clientX, pointerId: event.pointerId, moved: false };
           $("tl").setPointerCapture(event.pointerId);
@@ -689,9 +711,9 @@ function setupTimeline() {
     }
     if (!event.ctrlKey && !event.metaKey) return;
     event.preventDefault();
-    const rect = tl.getBoundingClientRect();
     const scroll = $("tl-scroll");
-    zoomPending = { factor: event.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP, frame: (scroll.scrollLeft + event.clientX - rect.left - LABEL_WIDTH) / pxPerFrame(), x: event.clientX - rect.left };
+    const scrollRect = scroll.getBoundingClientRect();
+    zoomPending = { factor: event.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP, frame: (scroll.scrollLeft + event.clientX - scrollRect.left - LABEL_WIDTH) / pxPerFrame(), x: event.clientX - scrollRect.left };
     if (!zoomFrame) {
       zoomFrame = requestAnimationFrame(() => {
         zoomFrame = 0;
@@ -744,25 +766,25 @@ function clipMove(event) {
     return;
   }
   const total = duration();
-  const raw = Math.round(dx / ppf);
-  const minDelta = -Math.min.apply(null, g.origins.map((origin) => origin.from));
-  const maxDelta = event.altKey ? Infinity : Math.min.apply(null, g.origins.map((origin) => total - (origin.from + origin.duration)));
-  let delta = clamp(raw, Math.min(0, minDelta), Math.max(0, maxDelta));
+  const low = Math.min(0, -Math.min.apply(null, g.origins.map((origin) => origin.from)));
+  const high = Math.max(0, event.altKey ? Infinity : Math.min.apply(null, g.origins.map((origin) => total - (origin.from + origin.duration))));
+  let delta = clamp(dx / ppf, low, high);
   let guideFrame = null;
+  const primary = g.origins[g.origins.length - 1];
   if (app.snap && !event.altKey) {
-    const primary = g.origins[g.origins.length - 1];
     const candidates = snapCandidates(primary.id);
-    const threshold = SNAP_PX / ppf;
     let best = null;
     [primary.from + delta, primary.from + primary.duration + delta].forEach((edge) => {
-      const hit = nearestTarget(candidates, edge, threshold);
+      const hit = nearestTarget(candidates, edge, SNAP_PX / ppf);
       if (hit && (!best || hit.distance < best.distance)) best = { delta: hit.value - edge, distance: hit.distance, frame: hit.value };
     });
     if (best) {
-      delta = clamp(delta + best.delta, Math.min(0, minDelta), Math.max(0, maxDelta));
-      guideFrame = best.frame;
+      const snapped = clamp(delta + best.delta, low, high);
+      if (snapped === delta + best.delta) guideFrame = best.frame;
+      delta = snapped;
     }
   }
+  delta = Math.round(delta);
   showTimelineGuide(guideFrame);
   const shift = delta;
   studio.mutate("Move", (doc) => {
@@ -777,29 +799,23 @@ function trimMove(event) {
   const g = clipGesture;
   const ppf = pxPerFrame();
   const total = duration();
-  const raw = Math.round((event.clientX - g.x) / ppf);
   const alt = event.altKey;
-  let d;
-  if (g.side === "in") {
-    const earliest = -Math.min.apply(null, g.origins.map((origin) => origin.from));
-    const shortest = Math.min.apply(null, g.origins.map((origin) => origin.duration - 1));
-    d = clamp(raw, Math.min(0, earliest), shortest);
-  } else {
-    const shortest = -Math.min.apply(null, g.origins.map((origin) => origin.duration - 1));
-    const latest = alt ? Infinity : Math.min.apply(null, g.origins.map((origin) => total - (origin.from + origin.duration)));
-    d = clamp(raw, shortest, Math.max(0, latest));
-  }
+  const shortest = Math.min.apply(null, g.origins.map((origin) => origin.duration - 1));
+  const low = g.side === "in" ? Math.min(0, -Math.min.apply(null, g.origins.map((origin) => origin.from))) : -shortest;
+  const high = g.side === "in" ? shortest : Math.max(0, alt ? Infinity : Math.min.apply(null, g.origins.map((origin) => total - (origin.from + origin.duration))));
+  let d = clamp((event.clientX - g.x) / ppf, low, high);
   let guideFrame = null;
+  const primary = g.origins[g.origins.length - 1];
+  const base = g.side === "in" ? primary.from : primary.from + primary.duration;
   if (app.snap && !alt) {
-    const primary = g.origins[g.origins.length - 1];
-    const edge = g.side === "in" ? primary.from + d : primary.from + primary.duration + d;
-    const hit = nearestTarget(snapCandidates(primary.id), edge, SNAP_PX / ppf);
+    const hit = nearestTarget(snapCandidates(primary.id), base + d, SNAP_PX / ppf);
     if (hit) {
-      const shift = hit.value - edge;
-      d = g.side === "in" ? clamp(d + shift, Math.min(0, -Math.min.apply(null, g.origins.map((origin) => origin.from))), Math.min.apply(null, g.origins.map((origin) => origin.duration - 1))) : clamp(d + shift, -Math.min.apply(null, g.origins.map((origin) => origin.duration - 1)), Math.max(0, alt ? Infinity : latestBound(g.origins, total)));
-      guideFrame = hit.value;
+      const snapped = clamp(hit.value - base, low, high);
+      if (snapped === hit.value - base) guideFrame = hit.value;
+      d = snapped;
     }
   }
+  d = Math.round(d);
   showTimelineGuide(guideFrame);
   const shift = d;
   studio.mutate(g.side === "in" ? "Trim start" : "Trim end", (doc) => {
@@ -807,38 +823,34 @@ function trimMove(event) {
       const target = doc.layers.find((item) => item.id === origin.id);
       if (!target) return;
       if (g.side === "in") {
-        shiftKeyframes(target, shift);
-        target.from = origin.from + shift;
-        target.duration = origin.duration - shift;
+        trimInFrom(target, origin.layer, shift);
       } else {
         target.duration = origin.duration + shift;
-        dropKeyframesFrom(target, target.duration);
+        target.keyframes = origin.layer.keyframes ? dropKeyframesFrom(origin.layer.keyframes, target.duration) : origin.layer.keyframes;
       }
     });
   }, g.key);
 }
 
-function latestBound(origins, total) {
-  return Math.max(0, Math.min.apply(null, origins.map((origin) => total - (origin.from + origin.duration))));
-}
-
-function shiftKeyframes(layer, delta) {
-  if (!layer.keyframes) return;
-  Object.keys(layer.keyframes).forEach((prop) => {
-    layer[prop] = animatedValue(layer, prop, layer.from + delta);
-    const moved = layer.keyframes[prop].map((kf) => Object.assign({}, kf, { frame: kf.frame - delta })).filter((kf) => kf.frame >= 0).sort((a, b) => a.frame - b.frame);
-    if (moved.length) layer.keyframes[prop] = moved;
-    else delete layer.keyframes[prop];
+function trimInFrom(target, origin, shift) {
+  target.from = origin.from + shift;
+  target.duration = origin.duration - shift;
+  if (!origin.keyframes) return;
+  target.keyframes = {};
+  Object.keys(origin.keyframes).forEach((prop) => {
+    target[prop] = animatedValue(origin, prop, origin.from + shift);
+    const moved = origin.keyframes[prop].map((kf) => Object.assign({}, kf, { frame: kf.frame - shift })).filter((kf) => kf.frame >= 0).sort((a, b) => a.frame - b.frame);
+    if (moved.length) target.keyframes[prop] = moved;
   });
 }
 
-function dropKeyframesFrom(layer, duration) {
-  if (!layer.keyframes) return;
-  Object.keys(layer.keyframes).forEach((prop) => {
-    const kept = layer.keyframes[prop].filter((kf) => kf.frame < duration);
-    if (kept.length) layer.keyframes[prop] = kept;
-    else delete layer.keyframes[prop];
+function dropKeyframesFrom(keyframes, duration) {
+  const out = {};
+  Object.keys(keyframes).forEach((prop) => {
+    const kept = keyframes[prop].filter((kf) => kf.frame < duration);
+    if (kept.length) out[prop] = kept;
   });
+  return out;
 }
 
 function reorderFollow(event) {

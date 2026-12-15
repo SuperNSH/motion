@@ -791,19 +791,27 @@ function splitSelected() {
   const layers = primaryLayer() ? selectedLayers() : [];
   if (!layers.length) return;
   let split = 0;
-  let skipped = null;
+  let locked = 0;
+  let outside = null;
   layers.forEach((layer) => {
-    if (app.frame > layer.from && app.frame < layer.from + layer.duration) {
+    if (layer.locked) locked++;
+    else if (app.frame > layer.from && app.frame < layer.from + layer.duration) {
       if (studio.split(layer.id, app.frame)) split++;
-    } else if (!skipped || layer.id === sel.primary) skipped = layer;
+    } else if (!outside || layer.id === sel.primary) outside = layer;
   });
-  if (!split && skipped) setStatus("The playhead is outside " + skipped.name, "bad");
-  else if (split) setStatus("Split " + split + " layer" + (split === 1 ? "" : "s") + " at frame " + app.frame, "ok");
+  const skipped = locked ? "; " + skippedLocks(locked) : "";
+  if (split) setStatus("Split " + split + " layer" + (split === 1 ? "" : "s") + " at frame " + app.frame + skipped, "ok");
+  else if (locked && !outside) setStatus(skippedLocks(locked), "bad");
+  else if (outside) setStatus("The playhead is outside " + outside.name + skipped, "bad");
 }
 
 function splitLayer(id, frame) {
   const layer = layerById(id);
   if (!layer) return;
+  if (layer.locked) {
+    setStatus(skippedLocks(1), "bad");
+    return;
+  }
   if (frame <= layer.from || frame >= layer.from + layer.duration) {
     setStatus("The playhead is outside " + layer.name, "bad");
     return;
@@ -962,7 +970,11 @@ function inlineEditing() { return !$("inline-editor").hidden; }
 
 function openInlineEditor(id) {
   const layer = id ? layerById(id) : primaryLayer();
-  if (!layer || (layer.kind !== "text" && layer.kind !== "badge") || layer.locked) return;
+  if (!layer || (layer.kind !== "text" && layer.kind !== "badge")) return false;
+  if (layer.locked) {
+    setStatus("Unlock " + layer.name + " to edit its text", "");
+    return false;
+  }
   if (!sel.ids.includes(layer.id)) selectStudio([layer.id], layer.id);
   if (app.playing) pause();
   const area = $("inline-editor");
@@ -980,6 +992,7 @@ function openInlineEditor(id) {
   area.focus();
   area.select();
   ensureFrame();
+  return true;
 }
 
 function ensureFontFace(family) {

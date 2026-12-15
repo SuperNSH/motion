@@ -172,7 +172,7 @@ function splitLayerDocument(id, frame) {
   const cut = frame - source.from;
   const right = copyObject(source);
   right.id = newLayerId();
-  right.name = (source.name + " 2").slice(0, 80);
+  right.name = uniqueName(studio.doc, source.name.replace(/ \d+$/, "")).slice(0, 80);
   right.from = frame;
   right.duration = source.from + source.duration - frame;
   right.transitionIn = null;
