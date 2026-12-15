@@ -1725,7 +1725,7 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
     }
     let path = project_path(&shared.root, output)?;
     if path.exists() && !overwrite {
-        return Err(Failure::new(409, ERR_BUSY, "the output exists; pass overwrite"));
+        return Err(Failure::new(409, ERR_BUSY, "the output exists; send overwrite: true to replace it"));
     }
     let cancel = Cancel::new();
     let mut job = RenderJob::new(&shared.entry, &path);
@@ -1959,11 +1959,11 @@ fn edits_json(shared: &Shared, composition: Option<String>) -> Value {
     let studio = lock(&shared.studio);
     let orphaned: Vec<&String> = studio.documents.keys().filter(|id| !known.contains(*id)).collect();
     let history = composition.as_ref().and_then(|id| studio.history.get(id));
-    let entries: Vec<Value> = history
-        .map(|history| {
-            history.undo.iter().map(|entry| json!({ "label": entry.label, "composition": composition })).collect()
-        })
-        .unwrap_or_default();
+    let stack = |entries: &[HistoryEntry]| -> Vec<Value> {
+        entries.iter().map(|entry| json!({ "label": entry.label, "composition": composition })).collect()
+    };
+    let entries = history.map_or_else(Vec::new, |history| stack(&history.undo));
+    let redo_entries = history.map_or_else(Vec::new, |history| stack(&history.redo));
     let measured: BTreeMap<String, Value> = composition
         .as_ref()
         .and_then(|id| studio.documents.get(id))
@@ -1994,6 +1994,7 @@ fn edits_json(shared: &Shared, composition: Option<String>) -> Value {
             "label": history.and_then(|history| history.undo.last()).and_then(|entry| entry.label.clone()),
             "redoLabel": history.and_then(|history| history.redo.last()).and_then(|entry| entry.label.clone()),
             "entries": entries,
+            "redoEntries": redo_entries,
         },
         "saved": studio.saved.as_ref().map(|saved| json!({
             "version": saved.version,
@@ -3297,6 +3298,12 @@ struct Request {
     reply: SyncSender<Result<Arc<Vec<u8>>, Failure>>,
 }
 
+impl Request {
+    fn wants(&self, frame: u32, scale_bits: u32, format: Format, hidden: &Arc<str>) -> bool {
+        self.frame == frame && self.scale.to_bits() == scale_bits && self.format == format && self.hidden == *hidden
+    }
+}
+
 struct StageJob {
     bundle: Arc<Bundle>,
     composition: String,
@@ -3326,13 +3333,7 @@ fn run_stage(job: StageJob) {
     let requests = worker.requests.take().expect("stage requests");
     let mut queue: Vec<Request> = Vec::new();
     while !worker.halted() {
-        queue.extend(requests.try_iter());
-        if let Some(request) = queue.pop() {
-            for older in queue.drain(..) {
-                let _ = older.reply.send(Err(Failure::new(503, ERR_SUPERSEDED, "a newer frame was asked for")));
-            }
-            let answer = worker.answer(&request, &requests, &mut queue);
-            let _ = request.reply.send(answer);
+        if serve_queued(&mut worker, &requests, &mut queue) {
             continue;
         }
         if worker.prefetch_due() {
@@ -3349,6 +3350,27 @@ fn run_stage(job: StageJob) {
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
+}
+
+fn serve_queued(worker: &mut Worker, requests: &Receiver<Request>, queue: &mut Vec<Request>) -> bool {
+    queue.extend(requests.try_iter());
+    let Some(request) = queue.pop() else {
+        return false;
+    };
+    let mut twins = Vec::new();
+    for older in queue.drain(..) {
+        if older.wants(request.frame, request.scale.to_bits(), request.format, &request.hidden) {
+            twins.push(older);
+        } else {
+            let _ = older.reply.send(Err(Failure::new(503, ERR_SUPERSEDED, "a newer frame was asked for")));
+        }
+    }
+    let answer = worker.answer(&request, requests, queue);
+    let _ = request.reply.send(answer.clone());
+    for twin in twins {
+        let _ = twin.reply.send(answer.clone());
+    }
+    true
 }
 
 #[derive(Clone)]
@@ -3728,7 +3750,7 @@ impl Worker {
         let capture_from = if is_backward { frame.saturating_sub(LOOKBEHIND_FRAMES) } else { frame };
         while engine.next < frame {
             queue.extend(requests.try_iter());
-            if !queue.is_empty() {
+            if queue.iter().any(|pending| !pending.wants(frame, scale_bits, format, hidden)) {
                 self.park_engine(engine);
                 return Err(Failure::new(503, ERR_SUPERSEDED, "a newer frame was asked for"));
             }
@@ -3916,7 +3938,7 @@ fn next_checkpoint_target(engines: &[Engine], last_frame: u32, duration: u32) ->
     (target > left && target < right).then_some(target)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Failure {
     status: u16,
     code: &'static str,
@@ -4711,10 +4733,8 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
         (info.width, info.height, buffer)
     }
 
-    #[test]
-    fn backward_seek_produces_bit_identical_pixels_to_forward_playback() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let entry = dir.path().join("anim.tsx");
+    fn anim_entry(dir: &Path) -> PathBuf {
+        let entry = dir.join("anim.tsx");
         std::fs::write(
             &entry,
             r##"import { mount, Text, View } from "nsh";
@@ -4734,6 +4754,13 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
 "##,
         )
         .expect("writes entry");
+        entry
+    }
+
+    #[test]
+    fn backward_seek_produces_bit_identical_pixels_to_forward_playback() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = anim_entry(dir.path());
 
         let (mut forward, _tx_fwd, rx_fwd) = test_worker(&entry, "anim", 48);
         let mut expected = Vec::with_capacity(48);
@@ -4804,5 +4831,62 @@ mount(() => (
             assert_eq!(actual, expected[frame as usize], "blurred png {frame}");
         }
         assert!(seeker.stats.stepped_cache_hits >= 5, "{:?}", seeker.stats);
+    }
+
+    fn answered(receiver: &Receiver<Result<Arc<Vec<u8>>, Failure>>) -> Result<Arc<Vec<u8>>, Failure> {
+        receiver.recv_timeout(Duration::from_secs(60)).expect("an answer within a minute")
+    }
+
+    #[test]
+    fn an_identical_frame_request_joins_the_one_in_flight_instead_of_a_503() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = anim_entry(dir.path());
+        let (mut worker, tx, rx) = test_worker(&entry, "anim", 48);
+        let queued = |frame: u32| {
+            let (reply, answer) = mpsc::sync_channel(1);
+            tx.send(Request { frame, scale: 0.5, format: Format::Png, hidden: Arc::from(""), reply })
+                .expect("the stage is alive");
+            answer
+        };
+        let mut queue = Vec::new();
+        let warm = queued(0);
+        assert!(serve_queued(&mut worker, &rx, &mut queue));
+        assert!(answered(&warm).is_ok() && queue.is_empty(), "frame 0 is answered");
+        assert!(!serve_queued(&mut worker, &rx, &mut queue), "nothing queued is nothing served");
+
+        let (first, twin) = (queued(40), queued(40));
+        assert!(serve_queued(&mut worker, &rx, &mut queue));
+        let (first, twin) = (answered(&first), answered(&twin));
+        assert!(first.is_ok() && twin.is_ok(), "two requests for one frame are both served: {first:?} {twin:?}");
+        let first = first.unwrap();
+        assert_eq!(first.as_slice(), twin.unwrap().as_slice());
+        assert!(queue.is_empty(), "the twin was answered, not superseded");
+        assert_eq!(ask_worker(&mut worker, &rx, 40, 0.5), first.as_slice(), "the served bytes are frame 40's");
+
+        let mid_render = queued(44);
+        let (reply, _answer) = mpsc::sync_channel(1);
+        let request = Request { frame: 44, scale: 0.5, format: Format::Png, hidden: Arc::from(""), reply };
+        let served = worker.answer(&request, &rx, &mut queue);
+        assert!(served.is_ok(), "a twin arriving while the frame is being painted does not supersede it: {served:?}");
+        assert_eq!(queue.len(), 1, "the twin waits for the frame");
+        assert!(serve_queued(&mut worker, &rx, &mut queue));
+        let joined = answered(&mid_render);
+        assert!(joined.is_ok(), "{joined:?} vs {served:?}");
+        assert_eq!(joined.unwrap().as_slice(), served.unwrap().as_slice());
+        assert!(queue.is_empty());
+
+        let newer = queued(46);
+        let (reply, _answer) = mpsc::sync_channel(1);
+        let request = Request { frame: 47, scale: 0.5, format: Format::Png, hidden: Arc::from(""), reply };
+        let superseded = worker.answer(&request, &rx, &mut queue);
+        assert_eq!(
+            superseded.as_ref().err().map(|failure| failure.code),
+            Some(ERR_SUPERSEDED),
+            "another frame still supersedes a long seek: {superseded:?}"
+        );
+        assert_eq!(queue.len(), 1);
+        assert!(serve_queued(&mut worker, &rx, &mut queue));
+        assert!(answered(&newer).is_ok(), "the newer frame is answered");
+        assert_eq!(decode_rgba(&ask_worker(&mut worker, &rx, 45, 0.5)).0, 120, "the stage still paints afterwards");
     }
 }

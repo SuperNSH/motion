@@ -1040,7 +1040,7 @@ impl Layer {
                     layer.text.as_mut().expect("a text-bearing kind").color = color_value(value, &field)?
                 }
                 ("fill", _) if boxed(kind) => {
-                    fill = if value.is_null() { None } else { Some(Fill::parse(value, &field)?) }
+                    fill = Some(if value.is_null() { None } else { Some(Fill::parse(value, &field)?) });
                 }
                 ("stroke", _) if kind.has_box() => {
                     layer.box_style.as_mut().expect("a box-bearing kind").stroke =
@@ -1050,12 +1050,16 @@ impl Layer {
                     layer.box_style.as_mut().expect("a box-bearing kind").stroke_width =
                         ranged(value, &field, 0.0, 200.0)?
                 }
-                ("radius", _) if kind.has_box() => radius = Some(ranged(value, &field, 0.0, 400.0)?),
+                ("radius", _) if kind.has_box() => {
+                    radius = Some(if value.is_null() { 0.0 } else { ranged(value, &field, 0.0, 400.0)? });
+                }
                 ("shape", Kind::Shape) => {
                     layer.shape =
                         Some(enum_value(value, &field, Shape::parse, "rect, ellipse, triangle, star, line or arrow")?)
                 }
-                ("padding", Kind::Badge) => layer.padding = Some(ranged(value, &field, 0.0, 400.0)?),
+                ("padding", Kind::Badge) => {
+                    layer.padding = Some(if value.is_null() { 0.0 } else { ranged(value, &field, 0.0, 400.0)? });
+                }
                 ("shadow", _) => {
                     layer.shadow = parse_shadow(value, &field)?;
                     if let Some(shadow) = layer.shadow
@@ -1091,12 +1095,12 @@ impl Layer {
             return Err(format!("{at}.keyframes.{property}[{index}].frame is beyond the layer's duration"));
         }
         let rounds = kind.rounds_box() || layer.shape == Some(Shape::Rect);
-        let gradient = matches!(fill, Some(Fill::Gradient(_)));
+        let gradient = matches!(fill, Some(Some(Fill::Gradient(_))));
         if gradient && !rounds {
             return Err(format!("{at}.fill gradients are for rect and badge"));
         }
         if let Some(style) = layer.box_style.as_mut() {
-            if fill.is_some() {
+            if let Some(fill) = fill {
                 style.fill = fill;
             }
             style.radius = if rounds { radius.or(style.radius) } else { None };
@@ -3440,6 +3444,70 @@ mod tests {
         let backdrop = list.items().iter().position(|item| matches!(item, DisplayItem::BackdropFilter { .. })).unwrap();
         let alpha = list.items().iter().position(|item| matches!(item, DisplayItem::SaveLayerBlend { .. })).unwrap();
         assert!(backdrop < alpha, "the backdrop is drawn outside the blend layer");
+    }
+
+    #[test]
+    fn a_null_fill_stroke_radius_or_padding_clears_the_default_and_round_trips() {
+        let (fonts, engine) = engine();
+        let doc = document(vec![
+            json!({ "id": "l_1", "kind": "shape", "name": "Outlined", "shape": "rect", "x": 10, "y": 10, "width": 40, "height": 20, "fill": null, "stroke": "#0b0d11", "strokeWidth": 3, "radius": null }),
+            json!({ "id": "l_2", "kind": "badge", "name": "Tag", "text": "NEW", "x": 10, "y": 40, "fill": null, "padding": null, "radius": null }),
+            json!({ "id": "l_3", "kind": "shape", "name": "Bare", "shape": "rect", "x": 10, "y": 60, "width": 40, "height": 20, "fill": null, "stroke": null, "shadow": null, "transitionIn": null }),
+            json!({ "id": "l_4", "kind": "shape", "name": "Shadowed", "shape": "rect", "x": 60, "y": 10, "width": 40, "height": 20, "fill": null, "shadow": { "color": "#00000080", "x": 2, "y": 3, "blur": 4 } }),
+            json!({ "id": "l_5", "kind": "shape", "name": "Ring", "shape": "ellipse", "x": 120, "y": 10, "width": 40, "height": 20, "fill": null, "stroke": "#ff8800", "strokeWidth": 2 }),
+        ]);
+        let outlined = &doc.layers[0];
+        let outlined_box = outlined.box_style.as_ref().unwrap();
+        assert!(outlined_box.fill.is_none(), "null clears the fill");
+        assert_eq!((outlined_box.stroke, outlined_box.radius), (Some(Color(0x0b0d11ff)), Some(0.0)));
+        assert_eq!(outlined.to_value()["fill"], Value::Null, "a cleared fill is written as null");
+        assert_eq!(outlined.to_value()["radius"], 0, "a null radius is no radius");
+        let tag = &doc.layers[1];
+        assert_eq!(tag.box_style.as_ref().unwrap().fill, None, "a badge loses its plate");
+        assert_eq!(tag.padding, Some(0.0), "a null padding is 0");
+        assert_eq!((tag.to_value()["fill"].clone(), tag.to_value()["padding"].clone()), (Value::Null, json!(0)));
+        let bare = &doc.layers[2];
+        assert!(bare.box_style.as_ref().unwrap().fill.is_none() && bare.box_style.as_ref().unwrap().stroke.is_none());
+        assert!(bare.shadow.is_none() && bare.transition_in.is_none() && bare.transition_out.is_none());
+        assert_eq!((bare.to_value()["fill"].clone(), bare.to_value()["stroke"].clone()), (Value::Null, Value::Null));
+        assert_eq!(EditDocument::from_value(&doc.to_value(), 30.0).unwrap(), doc, "the cleared fields round-trip");
+        assert!(
+            EditDocument::from_value(
+                &json!({ "layers": [{ "id": "l_1", "kind": "text", "keyframes": { "x": null } }] }),
+                30.0
+            )
+            .is_err(),
+            "a null keyframe list stays refused"
+        );
+
+        let list = overlay_of(&doc, 0, 1.0, &engine);
+        let kinds = kinds(&list);
+        for kind in ["stroke", "shadow", "text", "canvas"] {
+            assert!(kinds.contains(&kind), "{kind} is painted without a fill: {kinds:?}");
+        }
+        assert!(!kinds.contains(&"fill-rrect") && !kinds.contains(&"fill-rect"), "nothing is filled: {kinds:?}");
+        let pixels = paint(&list, &fonts);
+        let at =
+            |x: usize, y: usize| -> [u8; 4] { pixels[(y * 200 + x) * 4..(y * 200 + x) * 4 + 4].try_into().unwrap() };
+        assert_eq!(at(29, 19), [0, 0, 0, 0], "the outlined rect's centre is left to the composition");
+        assert_eq!(at(11, 19), [0x0b, 0x0d, 0x11, 255], "its 3 pt stroke is painted");
+        assert_eq!(at(29, 69), [0, 0, 0, 0], "a rect with no fill and no stroke paints nothing");
+        assert_eq!(at(79, 19)[3], 128, "a rect with no fill still paints its shadow: {:?}", at(79, 19));
+        assert_eq!(at(139, 19), [0, 0, 0, 0], "the ring's centre is left to the composition");
+        assert_eq!(at(120, 20), [255, 136, 0, 255], "the ring's 2 pt stroke is painted: {:?}", at(120, 20));
+
+        let tsx = to_tsx(&doc, 320, 180, &engine);
+        let component = |name: &str| {
+            tsx.split(&format!("function Layer_{name}()")).nth(1).expect(name).split("\n}\n").next().unwrap().to_owned()
+        };
+        let outlined = component("Outlined");
+        assert!(outlined.contains("borderWidth: 3,") && outlined.contains("borderColor: \"#0b0d11\","), "{outlined}");
+        assert!(outlined.contains("borderRadius: 0,"), "{outlined}");
+        assert!(!outlined.contains("backgroundColor") && !outlined.contains("backgroundImage"), "{outlined}");
+        let tag = component("Tag");
+        assert!(tag.contains("<Text") && tag.contains("padding: 0,") && !tag.contains("backgroundColor"), "{tag}");
+        assert!(!component("Bare").contains("backgroundColor") && !component("Shadowed").contains("backgroundColor"));
+        assert!(component("Ring").contains("<Ellipse fill=\"none\""), "{}", component("Ring"));
     }
 
     #[test]

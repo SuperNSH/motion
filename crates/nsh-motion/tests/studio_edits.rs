@@ -452,6 +452,10 @@ fn parity_cases() -> Vec<Case> {
             json!({ "kind": "shape", "shape": "rect", "x": 200, "y": 80, "width": 80, "height": 40, "fill": "#f472b6", "stroke": "#0b0d11", "strokeWidth": 3, "radius": 8 }),
         ),
         case(
+            "rect fill null stroke 3",
+            json!({ "kind": "shape", "shape": "rect", "x": 200, "y": 80, "width": 80, "height": 40, "fill": null, "stroke": "#0b0d11", "strokeWidth": 3, "radius": 8 }),
+        ),
+        case(
             "rect gradient 90deg",
             json!({ "kind": "shape", "shape": "rect", "x": 200, "y": 20, "width": 100, "height": 60, "fill": { "angle": 90, "stops": [{ "at": 0, "color": "#ff0000" }, { "at": 1, "color": "#0000ff" }] } }),
         ),

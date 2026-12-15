@@ -1022,7 +1022,7 @@ fn edits_start_empty_and_walk_their_history() {
             "version": 0,
             "composition": COMPOSITION,
             "document": { "layers": [] },
-            "history": { "undo": 0, "redo": 0, "label": null, "redoLabel": null, "entries": [] },
+            "history": { "undo": 0, "redo": 0, "label": null, "redoLabel": null, "entries": [], "redoEntries": [] },
             "saved": null,
             "dirty": false,
             "studioError": null,
@@ -1036,7 +1036,7 @@ fn edits_start_empty_and_walk_their_history() {
     assert_eq!(first.status, 200, "{}", String::from_utf8_lossy(&first.body));
     let state = first.json();
     assert_eq!(state["version"], 1);
-    assert_eq!(state["history"], history(1, 0, Some("Add Headline"), None, &["Add Headline"]));
+    assert_eq!(state["history"], history(1, 0, Some("Add Headline"), None, &["Add Headline"], &[]));
     assert_eq!(state["dirty"], true);
     assert_eq!(
         state["measured"]["l_cccc3333"],
@@ -1068,7 +1068,7 @@ fn edits_start_empty_and_walk_their_history() {
     assert_eq!(coalesced.json()["version"], 3);
     assert_eq!(
         coalesced.json()["history"],
-        history(2, 0, Some("Move Headline"), None, &["Add Headline", "Move Headline"]),
+        history(2, 0, Some("Move Headline"), None, &["Add Headline", "Move Headline"], &[]),
         "one undo point per gesture"
     );
     let mut other = dragged_again.clone();
@@ -1076,7 +1076,7 @@ fn edits_start_empty_and_walk_their_history() {
     let separate = post_edit(port, COMPOSITION, &other, r#"{ "label": "Turn Box", "coalesce": "rotate:l_bbbb2222" }"#);
     assert_eq!(
         separate.json()["history"],
-        history(3, 0, Some("Turn Box"), None, &["Add Headline", "Move Headline", "Turn Box"])
+        history(3, 0, Some("Turn Box"), None, &["Add Headline", "Move Headline", "Turn Box"], &[])
     );
 
     let undone = post(port, "/api/edits/undo", "{}");
@@ -1090,7 +1090,7 @@ fn edits_start_empty_and_walk_their_history() {
     let redone = post(port, "/api/edits/redo", "{}");
     assert_eq!(
         redone.json()["history"],
-        history(3, 0, Some("Turn Box"), None, &["Add Headline", "Move Headline", "Turn Box"])
+        history(3, 0, Some("Turn Box"), None, &["Add Headline", "Move Headline", "Turn Box"], &[])
     );
     assert_eq!(redone.json()["document"]["layers"][1]["rotation"], 25);
     assert_eq!(redone.json()["version"], 6);
@@ -1098,14 +1098,14 @@ fn edits_start_empty_and_walk_their_history() {
     assert_eq!(undo_to_redo["version"], 7);
     assert_eq!(
         undo_to_redo["history"],
-        history(2, 1, Some("Move Headline"), Some("Turn Box"), &["Add Headline", "Move Headline"]),
-        "redoLabel names the redo"
+        history(2, 1, Some("Move Headline"), Some("Turn Box"), &["Add Headline", "Move Headline"], &["Turn Box"]),
+        "redoLabel names the redo and the redo stack is listed oldest first"
     );
     let redo_by_name = post(port, "/api/edits/redo", &json!({ "composition": COMPOSITION }).to_string());
     assert_eq!(redo_by_name.json()["version"], 8);
     assert_eq!(
         redo_by_name.json()["history"],
-        history(3, 0, Some("Turn Box"), None, &["Add Headline", "Move Headline", "Turn Box"])
+        history(3, 0, Some("Turn Box"), None, &["Add Headline", "Move Headline", "Turn Box"], &[])
     );
     assert_eq!(redo_by_name.json()["document"]["layers"][1]["rotation"], 25);
     for version in 9..=11 {
@@ -1165,13 +1165,21 @@ fn edits_start_empty_and_walk_their_history() {
     server.shutdown();
 }
 
-fn history(undo: u64, redo: u64, label: Option<&str>, redo_label: Option<&str>, entries: &[&str]) -> Value {
+fn history(
+    undo: u64,
+    redo: u64,
+    label: Option<&str>,
+    redo_label: Option<&str>,
+    entries: &[&str],
+    redo_entries: &[&str],
+) -> Value {
     json!({
         "undo": undo,
         "redo": redo,
         "label": label,
         "redoLabel": redo_label,
         "entries": entries.iter().map(|label| json!({ "label": label, "composition": COMPOSITION })).collect::<Vec<_>>(),
+        "redoEntries": redo_entries.iter().map(|label| json!({ "label": label, "composition": COMPOSITION })).collect::<Vec<_>>(),
     })
 }
 
@@ -1652,6 +1660,7 @@ fn the_edits_query_selects_a_composition_and_the_history_is_per_composition() {
     assert_eq!(undone["history"]["redo"], 1);
     assert_eq!(undone["history"]["redoLabel"], "Move the second");
     assert_eq!(undone["history"]["entries"], json!([{ "label": "Edit the second", "composition": ids[1] }]));
+    assert_eq!(undone["history"]["redoEntries"], json!([{ "label": "Move the second", "composition": ids[1] }]));
     assert_eq!(
         get(port, &format!("/api/edits?composition={}", ids[0])).json()["history"]["undo"],
         1,
@@ -1665,6 +1674,7 @@ fn the_edits_query_selects_a_composition_and_the_history_is_per_composition() {
     assert_eq!(redone["document"]["layers"][0]["x"], 40);
     assert_eq!(redone["history"]["redo"], 0);
     assert_eq!(redone["history"]["redoLabel"], Value::Null);
+    assert_eq!(redone["history"]["redoEntries"], json!([]), "a taken redo leaves the list");
     let selected_undo = post(port, "/api/edits/undo", "{}").json();
     assert_eq!(selected_undo["composition"], ids[0], "without a name the server's selection is walked");
     assert_eq!(selected_undo["document"], json!({ "layers": [] }));
@@ -1699,6 +1709,38 @@ fn the_edits_query_selects_a_composition_and_the_history_is_per_composition() {
     );
     assert_eq!(named_document.status, 200);
     assert!(named_document.json()["tsx"].as_str().expect("the module").contains("Draft"));
+    server.shutdown();
+}
+
+#[test]
+fn the_history_lists_the_redo_stack_oldest_first_with_the_next_redo_last() {
+    let dir = scratch("edits-redo-entries");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let layer = |text: &str| json!({ "layers": [{ "id": "l_1", "kind": "text", "text": text }] });
+    for text in ["One", "Two", "Three"] {
+        let reply = post_edit(port, COMPOSITION, &layer(text), &json!({ "label": format!("Edit {text}") }).to_string());
+        assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    }
+    let state = get(port, "/api/edits").json();
+    assert_eq!(state["history"]["entries"].as_array().expect("entries").len(), 3);
+    assert_eq!(state["history"]["redoEntries"], json!([]), "nothing to redo, nothing listed");
+    for _ in 0..2 {
+        assert_eq!(post(port, "/api/edits/undo", "{}").status, 200);
+    }
+    let history = get(port, "/api/edits").json()["history"].clone();
+    let entries = history["entries"].as_array().expect("entries");
+    let redo = history["redoEntries"].as_array().expect("the redo stack is listed");
+    assert_eq!(entries.len(), 1, "one undo step is left: {history}");
+    assert_eq!(redo.len(), 2, "two redos are listed: {history}");
+    assert_eq!((history["undo"].clone(), history["redo"].clone()), (json!(1), json!(2)));
+    assert_eq!(redo[1]["label"], history["redoLabel"], "the last listed redo is the next one");
+    assert_eq!(redo[1]["label"], "Edit Two");
+    assert_eq!(redo[0]["label"], "Edit Three", "the stack is listed oldest first");
+    assert_eq!(redo[1]["composition"], COMPOSITION);
+    let redone = post(port, "/api/edits/redo", "{}").json();
+    assert_eq!(redone["document"]["layers"][0]["text"], "Two");
+    assert_eq!(redone["history"]["redoEntries"], json!([{ "label": "Edit Three", "composition": COMPOSITION }]));
     server.shutdown();
 }
 
@@ -1805,6 +1847,78 @@ fn an_image_layer_is_confined_to_the_project_and_paints() {
     let error = state["studioError"].as_str().expect("an error");
     assert!(error.contains("layers[0].src") && error.contains("assets/logo.png"), "{error}");
     assert!(state["saved"].is_null());
+    server.shutdown();
+}
+
+#[test]
+fn a_null_fill_clears_the_shape_and_reads_back_as_null() {
+    let dir = scratch("edits-null-fill");
+    let entry = entry_in(dir.path());
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let url = format!("/frame/{version}/{COMPOSITION}/5.png?scale=1");
+    let base = decode_png(&get(port, &url).body);
+    let centre = |pixels: &[u8]| pixel(320, pixels, 250, 130);
+    assert_eq!(centre(&base.2), [16, 24, 32, 255], "the card's spot is the composition's background");
+    let card = |fill: Option<&str>, stroke: Option<&str>| {
+        let mut layer = json!({ "id": "l_1", "kind": "shape", "name": "Card", "shape": "rect", "x": 200, "y": 100, "width": 100, "height": 60, "radius": null, "fill": fill });
+        if let Some(stroke) = stroke {
+            layer["stroke"] = json!(stroke);
+            layer["strokeWidth"] = json!(3);
+        }
+        json!({ "layers": [layer] })
+    };
+    let painted = post_edit(port, COMPOSITION, &card(Some("#ff0000"), None), r#"{ "label": "Paint the card" }"#);
+    assert_eq!(painted.status, 200, "{}", String::from_utf8_lossy(&painted.body));
+    let layer = &painted.json()["document"]["layers"][0];
+    assert_eq!(
+        (layer["fill"].clone(), layer["radius"].clone(), layer["stroke"].clone()),
+        (json!("#ff0000"), json!(0), Value::Null)
+    );
+    let red = decode_png(&get(port, &url).body);
+    assert_eq!(centre(&red.2), [255, 0, 0, 255], "the card is painted");
+    let cleared = post_edit(port, COMPOSITION, &card(None, None), r#"{ "label": "Clear the fill" }"#);
+    assert_eq!(cleared.status, 200, "{}", String::from_utf8_lossy(&cleared.body));
+    let layer = &cleared.json()["document"]["layers"][0];
+    assert_eq!(layer["fill"], Value::Null, "a null fill reads back as null, not the default colour: {layer}");
+    assert_eq!(layer["radius"], 0, "a null radius is no radius");
+    assert_eq!(layer["stroke"], Value::Null, "a null stroke reads back as null");
+    let frame = decode_png(&get(port, &url).body);
+    assert_eq!(centre(&frame.2), centre(&base.2), "the cleared card leaves the composition's pixel, not #86aaff");
+    assert_eq!(frame, base, "a rect with no fill, stroke or shadow paints nothing");
+    let outlined = post_edit(port, COMPOSITION, &card(None, Some("#00ff00")), r#"{ "label": "Outline the card" }"#);
+    assert_eq!(outlined.status, 200, "{}", String::from_utf8_lossy(&outlined.body));
+    assert_eq!(outlined.json()["document"]["layers"][0]["fill"], Value::Null);
+    let outlined_frame = decode_png(&get(port, &url).body);
+    assert_eq!(centre(&outlined_frame.2), centre(&base.2), "the outlined card's centre is the composition");
+    assert_eq!(pixel(320, &outlined_frame.2, 201, 130), [0, 255, 0, 255], "its 3 px stroke is painted");
+    assert_eq!(
+        outlined_frame,
+        studio_still(&entry, &outlined.json()["document"], 5),
+        "the preview is the render's picture with the stroke-only card"
+    );
+    let badge = post_edit(
+        port,
+        COMPOSITION,
+        &json!({ "layers": [{ "id": "l_2", "kind": "badge", "text": "NEW", "x": 40, "y": 130, "fill": null, "padding": null, "stroke": "#00ff00", "strokeWidth": 3 }] }),
+        r#"{ "label": "Outline the badge" }"#,
+    );
+    let layer = &badge.json()["document"]["layers"][0];
+    assert_eq!(
+        (layer["fill"].clone(), layer["padding"].clone()),
+        (Value::Null, json!(0)),
+        "a badge loses its plate: {layer}"
+    );
+    let frame = decode_png(&get(port, &url).body);
+    assert_eq!(pixel(320, &frame.2, 41, 150), [0, 255, 0, 255], "the badge's stroke is painted");
+    assert_eq!(
+        frame,
+        studio_still(&entry, &badge.json()["document"], 5),
+        "the stroke-only badge is the render's picture"
+    );
+    let undone = post(port, "/api/edits/undo", "{}").json();
+    assert_eq!(undone["document"]["layers"][0]["fill"], Value::Null, "undo restores the cleared fill, not the default");
+    assert_eq!(decode_png(&get(port, &url).body), outlined_frame, "the undone frame is the stroke-only card again");
     server.shutdown();
 }
 
@@ -2131,9 +2245,11 @@ fn a_render_takes_a_preset_a_quality_and_mute_and_refuses_an_existing_output() {
     std::fs::write(dir.path().join("out/clip.mp4"), b"an old render").expect("an existing output");
     let refused = ask(json!({ "preset": "veryfast", "crf": 23, "muted": true }));
     assert_eq!(refused.status, 409, "{}", String::from_utf8_lossy(&refused.body));
-    assert_eq!(refused.json()["error"]["code"], "ERR_EXACT_BUSY");
-    assert!(
-        refused.json()["error"]["message"].as_str().expect("a message").contains("the output exists; pass overwrite")
+    assert_eq!(refused.json()["error"]["code"], "ERR_EXACT_BUSY", "the code the client matches to offer an overwrite");
+    assert_eq!(
+        refused.json()["error"]["message"],
+        "the output exists; send overwrite: true to replace it",
+        "the message says what to do"
     );
     assert_eq!(
         std::fs::read(dir.path().join("out/clip.mp4")).unwrap(),
