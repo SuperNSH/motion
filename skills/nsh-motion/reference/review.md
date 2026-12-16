@@ -116,8 +116,8 @@ Five OFL families ship inside `nsh-render` and render identically offline on eve
 - **Markers:** `M` = add a marker at the playhead, or remove the one under it, `Shift+M` `Alt+M` = next and previous marker, double-click = label; drag moves one, right-click or `Alt`+click deletes it.
 - **Sound:** `U` = mute.
 - **View:** `B` `G` = checkerboard and safe areas, `Shift+G` = pixel grid, `N` = snap, `F` = full screen, hold `Space` and drag = pan the canvas, `Shift+0` `Shift+1` `Shift+2` = fit, 100 %, 200 %, `Ctrl/Cmd` + wheel = zoom the canvas around the pointer, pinch = zoom.
-- **Timeline zoom:** `+` `-` `0` = zoom in, out, to fit; `Ctrl/Cmd` + wheel = zoom around the pointer.
-- **Selection:** click = select, `Shift`+click = add or remove, drag = marquee on the canvas or the timeline (Shift adds), `Ctrl/Cmd+A` = every Studio layer, `Shift+Ctrl/Cmd+A` = none, `Esc` = clear the selection, close popovers, leave the mode.
+- **Timeline zoom:** `+` or `=` `-` `0` = zoom in, out, to fit; `Ctrl/Cmd` + wheel = zoom around the pointer; a click on the markers lane adds a marker at that frame.
+- **Selection:** click = select, `Shift`+click = add or remove, drag = marquee on the canvas (`Shift`+drag on the timeline; a plain drag there scrubs), `Ctrl/Cmd+A` = every Studio layer, `Shift+Ctrl/Cmd+A` = none, `Esc` = clear the selection, close popovers, leave the mode.
 - **Arrange:** `]` `[` = bring forward, send backward, `Shift+]` `Shift+[` = bring to front, send to back.
 - **Edit:** `Ctrl/Cmd+C` `X` `V` = copy, cut, paste (16 px down and right), `Ctrl/Cmd+D` = duplicate, `Ctrl/Cmd+Z` `Shift+Ctrl/Cmd+Z` `Ctrl+Y` = undo, redo, redo, `S` = split the selected Studio layers at the playhead, `Ctrl/Cmd+S` = save the Studio layers to the sidecar, `Ctrl/Cmd+E` = open the render dialog, `Enter` = edit the text of a text or badge layer, `Delete` `Backspace` = delete the selection, or the active keyframe.
 - **Align (2 or more layers):** `Ctrl/Cmd+Shift+arrows` = align left, right, top, bottom, `Ctrl/Cmd+Shift+X` `Y` = centre horizontally, vertically, `Ctrl/Cmd+Shift+H` `V` = distribute horizontally, vertically.
