@@ -851,7 +851,7 @@ function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: number, 
     duration = Math.min(finite(patch.duration) ? Math.max(1, Math.round(patch.duration)) : layer.duration, total - from);
     if (duration !== layer.duration && comp !== null) {
       const inWindow = layer.transitionIn === null ? 0 : transitionWindow(layer.transitionIn, layer.duration);
-      base = pieceOf(layer, 0, duration, { from, duration, transitionIn: inWindow > duration ? null : layer.transitionIn, transitionOut: null }, comp, { in: "keep", out: "keep" });
+      base = pieceOf(layer, 0, duration, { from, duration, transitionIn: inWindow > duration ? null : layer.transitionIn, transitionOut: duration < layer.duration ? null : layer.transitionOut }, comp, { in: "keep", out: "keep" });
     }
     changes.from = from;
     changes.duration = duration;
@@ -958,6 +958,12 @@ function clipAllKeyframes(keyframes: StudioKeyframes, lo: number, hi: number, sh
   return out;
 }
 
+function cutTo(layer: StudioLayer, duration: number): Partial<StudioLayer> {
+  if (duration >= layer.duration) return {};
+  const fits = (transition: StudioTransition | null): StudioTransition | null => (transition === null || transitionWindow(transition, layer.duration) <= duration ? transition : null);
+  return { keyframes: clipAllKeyframes(layer.keyframes, 0, duration, 0), transitionIn: fits(layer.transitionIn), transitionOut: fits(layer.transitionOut) };
+}
+
 function splitLayer(layers: StudioLayer[], layer: StudioLayer, frame: number, nextId: number, comp: { width: number; height: number }): StudioLayer[] | null {
   const from = layer.from;
   const end = from + layer.duration;
@@ -986,14 +992,39 @@ function toggleMembership(selected: readonly string[], id: string): string[] {
   return selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id];
 }
 
+export function rotatedBounds(placed: PlacedLayer): { left: number; top: number; right: number; bottom: number } {
+  const radians = (placed.rotation * Math.PI) / 180;
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  const halfWidth = (placed.width * placed.scale) / 2;
+  const halfHeight = (placed.height * placed.scale) / 2;
+  const reachX = Math.abs(halfWidth * cos) + Math.abs(halfHeight * sin);
+  const reachY = Math.abs(halfWidth * sin) + Math.abs(halfHeight * cos);
+  const centreX = placed.left + placed.width / 2;
+  const centreY = placed.top + placed.height / 2;
+  return { left: centreX - reachX, top: centreY - reachY, right: centreX + reachX, bottom: centreY + reachY };
+}
+
 function drawnBoxOf(layer: StudioLayer, frame: number): { left: number; top: number; right: number; bottom: number; width: number; height: number } {
-  const local = frame - layer.from;
-  const scale = sample(layer.keyframes.scale, local, layer.scale);
-  const x = sample(layer.keyframes.x, local, layer.x);
-  const y = sample(layer.keyframes.y, local, layer.y);
-  const width = layer.width * scale;
-  const height = layer.height * scale;
-  return { left: x + (layer.width - width) / 2, top: y + (layer.height - height) / 2, right: x + (layer.width + width) / 2, bottom: y + (layer.height + height) / 2, width, height };
+  const box = rotatedBounds(samplePlaced(layer, frame));
+  return { ...box, width: box.right - box.left, height: box.bottom - box.top };
+}
+
+function samplePlaced(layer: StudioLayer, frame: number): PlacedLayer {
+  const local = clamp(Math.round(frame - layer.from), 0, layer.duration);
+  return {
+    local,
+    left: sample(layer.keyframes.x, local, layer.x),
+    top: sample(layer.keyframes.y, local, layer.y),
+    width: layer.width,
+    height: layer.height,
+    rotation: sample(layer.keyframes.rotation, local, layer.rotation),
+    scale: sample(layer.keyframes.scale, local, layer.scale),
+    opacity: 1,
+    blur: 0,
+    wipe: null,
+    iris: null,
+  };
 }
 
 function alignLayers(layers: StudioLayer[], targets: StudioLayer[], edge: StudioAlignEdge, width: number, height: number, frame: number): StudioLayer[] {
@@ -1009,8 +1040,14 @@ function alignLayers(layers: StudioLayer[], targets: StudioLayer[], edge: Studio
           bottom: Math.max(...boxes.map((item) => item.bottom)),
         };
   const size = (layer: StudioLayer): { width: number; height: number } => drawn.get(layer.id) ?? { width: layer.width, height: layer.height };
-  const xFor = (layer: StudioLayer, drawnLeft: number): number => drawnLeft - (layer.width - size(layer).width) / 2;
-  const yFor = (layer: StudioLayer, drawnTop: number): number => drawnTop - (layer.height - size(layer).height) / 2;
+  const xFor = (layer: StudioLayer, drawnLeft: number): number => {
+    const box = drawn.get(layer.id);
+    return (box === undefined ? layer.x : sample(layer.keyframes.x, frame - layer.from, layer.x) + (drawnLeft - box.left));
+  };
+  const yFor = (layer: StudioLayer, drawnTop: number): number => {
+    const box = drawn.get(layer.id);
+    return box === undefined ? layer.y : sample(layer.keyframes.y, frame - layer.from, layer.y) + (drawnTop - box.top);
+  };
   return layers.map((layer) => {
     if (!drawn.has(layer.id) || layer.locked) return layer;
     const local = frame - layer.from;
@@ -1083,7 +1120,9 @@ function step(state: StudioState, action: StudioAction): StudioState {
         let name = `${cap(source.kind)} ${n}`;
         while (used.has(name)) name = `${cap(source.kind)} ${Number(name.slice(name.lastIndexOf(" ") + 1)) + 1}`;
         used.add(name);
-        const copy: StudioLayer = { ...cloneLayer(source), id: `layer-${n}`, name, x: source.x + offset, y: source.y + offset, locked: false };
+        const from = clamp(source.from, 0, Math.max(0, total - 1));
+        const duration = Math.min(source.duration, Math.max(1, total - from));
+        const copy: StudioLayer = { ...cloneLayer(source), ...cutTo(source, duration), id: `layer-${n}`, name, from, duration, x: source.x + offset, y: source.y + offset, locked: false };
         const shifted = (list: readonly Keyframe[] | undefined): Keyframe[] | undefined => list?.map((keyframe) => ({ ...keyframe, value: keyframe.value + offset }));
         copy.keyframes = { ...copy.keyframes, x: shifted(copy.keyframes.x), y: shifted(copy.keyframes.y) };
         n += 1;
@@ -1120,9 +1159,16 @@ function step(state: StudioState, action: StudioAction): StudioState {
         replaceLayer(layers, action.id, (layer) => {
           if (layer.locked) return layer;
           const local = state.frame - layer.from;
-          const moved = (layer.keyframes.x?.length ?? 0) === 0 && x === layer.x ? layer : setAnimated(layer, "x", x, local);
-          const placed = (layer.keyframes.y?.length ?? 0) === 0 && y === layer.y ? moved : setAnimated(moved, "y", y, local);
-          return withLayer(placed, { width: Math.max(1, width), height: Math.max(1, height) });
+          const scale = sample(layer.keyframes.scale, local, layer.scale);
+          const drawnWidth = Math.max(1, width);
+          const drawnHeight = Math.max(1, height);
+          const baseWidth = Math.max(1, drawnWidth / scale);
+          const baseHeight = Math.max(1, drawnHeight / scale);
+          const baseX = x - (baseWidth - drawnWidth) / 2;
+          const baseY = y - (baseHeight - drawnHeight) / 2;
+          const moved = (layer.keyframes.x?.length ?? 0) === 0 && baseX === layer.x ? layer : setAnimated(layer, "x", baseX, local);
+          const placed = (layer.keyframes.y?.length ?? 0) === 0 && baseY === layer.y ? moved : setAnimated(moved, "y", baseY, local);
+          return withLayer(placed, { width: baseWidth, height: baseHeight });
         }),
       );
     }
@@ -1134,7 +1180,7 @@ function step(state: StudioState, action: StudioAction): StudioState {
           const local = state.frame - layer.from;
           const current = sample(layer.keyframes.rotation, local, layer.rotation);
           const target = normalizeRotation(action.rotation);
-          const delta = ((target - current + 540) % 360) - 180;
+          const delta = ((((target - current + 540) % 360) + 360) % 360) - 180;
           return setAnimated(layer, "rotation", current + delta, local);
         }),
       );
@@ -1190,7 +1236,7 @@ function step(state: StudioState, action: StudioAction): StudioState {
           if (until === layer.from + layer.duration) return layer;
           const kept = until - layer.from;
           const inWindow = layer.transitionIn === null ? 0 : transitionWindow(layer.transitionIn, layer.duration);
-          return pieceOf(layer, 0, kept, { duration: kept, transitionIn: inWindow > kept ? null : layer.transitionIn, transitionOut: null }, comp, { in: "keep", out: "keep" });
+          return pieceOf(layer, 0, kept, { duration: kept, transitionIn: inWindow > kept ? null : layer.transitionIn, transitionOut: kept < layer.duration ? null : layer.transitionOut }, comp, { in: "keep", out: "keep" });
         }),
       );
     }
@@ -2291,7 +2337,7 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
   const scaled = scale !== "1" || scales.length > 0 ? [`scale(${literal(`${scale}${scaleFactor}`)})`] : [];
   const transform = [...rotate, ...scaled];
   if (transform.length > 0) style.push(`transform: \`${transform.join(" ")}\``);
-  if (blurs.length > 0) style.push(`filter: \`blur(${blurs.join(" + ")}px)\``);
+  if (blurs.length > 0) style.push(`filter: \`blur(\${${blurs.join(" + ")}}px)\``);
   const outerClip = clipIn ?? clipOut;
   if (outerClip !== null) style.push(`clipPath: ${outerClip}`);
   const innerClip = clipIn !== null ? clipOut : null;
