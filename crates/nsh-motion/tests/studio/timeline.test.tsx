@@ -1,4 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
+const SCROLLBAR_ROOM = 8;
 
 async function timeline(): Promise<App> {
   return open("./timeline.tsx", { width: 1175, height: 860, platform: "macos" });
@@ -72,18 +73,18 @@ test("the ruler seeks on a press and on a drag, and the scrubber scrubs", async 
   const app = await timeline();
   const ruler = app.layout("id:ruler");
   expect(ruler).not.toBeNull();
-  await app.press("id:ruler", { position: { x: Math.round(ruler!.width * 0.5), y: 5 } });
+  await app.press("id:ruler", { position: { x: Math.round((ruler!.width - SCROLLBAR_ROOM) * 0.5), y: 5 } });
   expect(text(app, "id:timecode")).toBe("00:01.00 · f 30 / 60");
   const playhead = app.layout("id:playhead");
-  expect(near(playhead!.x + 1, ruler!.x + ruler!.width / 2)).toBe(true);
+  expect(near(playhead!.x + 1, ruler!.x + (ruler!.width - SCROLLBAR_ROOM) / 2)).toBe(true);
   await app.press("label:Jump to end");
   expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
   await dragSlider(app, "id:scrub", "Scrub the playhead", -1);
   expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
-  await app.press("id:ruler", { position: { x: Math.round(ruler!.width * 0.25), y: 5 } });
+  await app.press("id:ruler", { position: { x: Math.round((ruler!.width - SCROLLBAR_ROOM) * 0.25), y: 5 } });
   expect(text(app, "id:harness-frame")).toBe("15");
   await app.drag("id:ruler", { x: 200 });
-  expect(Number(text(app, "id:harness-frame"))).toBe(30 + Math.round((200 / ruler!.width) * 60));
+  expect(Number(text(app, "id:harness-frame"))).toBe(30 + Math.round((200 / (ruler!.width - SCROLLBAR_ROOM)) * 60));
 });
 
 test("the composition and sequence rows show, and a sequence bar seeks to its start", async () => {
@@ -94,9 +95,9 @@ test("the composition and sequence rows show, and a sequence bar seeks to its st
   expect(app.count("label:Sequence scene-two")).toBe(1);
   const ruler = app.layout("id:ruler")!;
   const bar = app.layout("label:Sequence scene-two")!;
-  expect(near(bar.x, ruler.x + ruler.width / 3)).toBe(true);
-  expect(near(bar.width, ruler.width / 3)).toBe(true);
-  expect(near(app.layout("label:Composition track")!.width, ruler.width)).toBe(true);
+  expect(near(bar.x, ruler.x + (ruler.width - SCROLLBAR_ROOM) / 3)).toBe(true);
+  expect(near(bar.width, (ruler.width - SCROLLBAR_ROOM) / 3)).toBe(true);
+  expect(near(app.layout("label:Composition track")!.width, (ruler.width - SCROLLBAR_ROOM))).toBe(true);
   await app.press("label:Sequence scene-two");
   expect(text(app, "id:timecode")).toBe("00:00.20 · f 20 / 60");
 });
@@ -107,13 +108,13 @@ test("a layer clip spans its frames and moves, trims and undoes as one gesture",
   expect([text(app, "id:harness-layers"), text(app, "id:harness-selection")]).toEqual(["1", "layer-1"]);
   const ruler = app.layout("id:ruler")!;
   const full = app.layout("id:clip-layer-1")!;
-  expect(near(full.x, ruler.x) && near(full.width, ruler.width)).toBe(true);
+  expect(near(full.x, ruler.x) && near(full.width, (ruler.width - SCROLLBAR_ROOM))).toBe(true);
   await app.press("label:Seek 30");
   await app.press("label:Add shape layer");
   const half = app.layout("id:clip-layer-2")!;
-  expect(near(half.x, ruler.x + ruler.width / 2) && near(half.width, ruler.width / 2)).toBe(true);
+  expect(near(half.x, ruler.x + (ruler.width - SCROLLBAR_ROOM) / 2) && near(half.width, (ruler.width - SCROLLBAR_ROOM) / 2)).toBe(true);
   expect(layer(app, "2")[0].startsWith("30,30,")).toBe(true);
-  const frames = (px: number): number => Math.round((px / ruler.width) * 60);
+  const frames = (px: number): number => Math.round((px / (ruler.width - SCROLLBAR_ROOM)) * 60);
   await app.drag("id:clip-layer-2-end", { x: -200 });
   expect([from(app, "2"), span(app, "2")]).toEqual([30, 30 - frames(200)]);
   await app.drag("id:clip-layer-2", { x: 40 });
@@ -125,6 +126,19 @@ test("a layer clip spans its frames and moves, trims and undoes as one gesture",
   expect([from(app, "2"), span(app, "2")]).toEqual([30 + frames(40), 30 - frames(200)]);
   await app.drag("id:clip-layer-2", { x: -400 });
   expect([from(app, "2"), span(app, "2")]).toEqual([30 + frames(40) - frames(400), 30 - frames(200)]);
+});
+
+test("a clip that reaches the end of the composition is end-trimmable: the scrollbar thumb covers no part of the lane", async () => {
+  const app = await timeline();
+  await app.press("label:Add shape layer");
+  const ruler = app.layout("id:ruler")!;
+  const end = app.layout("id:clip-layer-1-end");
+  expect(end).not.toBeNull();
+  expect(near(end!.x + end!.width, ruler.x + ruler.width - SCROLLBAR_ROOM, 1.5)).toBe(true);
+  const frames = (px: number): number => Math.round((px / (ruler.width - SCROLLBAR_ROOM)) * 60);
+  await app.drag("id:clip-layer-1-end", { x: -120 });
+  expect([from(app, "1"), span(app, "1")]).toEqual([0, 60 - frames(120)]);
+  expect(text(app, "id:harness-selection")).toBe("layer-1");
 });
 
 test("the razor tool splits a clip at the press and selects the right half", async () => {
@@ -166,7 +180,7 @@ test("markers show as flags that seek, and a deleted marker goes", async () => {
   expect([text(app, "id:harness-markers"), app.count("id:marker-30")]).toEqual(["30", 1]);
   expect(app.accessibility("id:marker-30")?.label).toBe("Marker 30 Marker 1");
   const ruler = app.layout("id:ruler")!;
-  expect(near(app.layout("id:marker-30")!.x + 4, ruler.x + ruler.width / 2)).toBe(true);
+  expect(near(app.layout("id:marker-30")!.x + 4, ruler.x + (ruler.width - SCROLLBAR_ROOM) / 2)).toBe(true);
   await app.press("label:Jump to start");
   await app.press("id:marker-30");
   expect(text(app, "id:timecode")).toBe("00:01.00 · f 30 / 60");
@@ -177,20 +191,20 @@ test("markers show as flags that seek, and a deleted marker goes", async () => {
 test("the zoom slider zooms around the playhead, Fit resets, and the playhead stays in view", async () => {
   const app = await timeline();
   const ruler = app.layout("id:ruler")!;
-  expect(near(app.layout("label:Composition track")!.width, ruler.width)).toBe(true);
+  expect(near(app.layout("label:Composition track")!.width, (ruler.width - SCROLLBAR_ROOM))).toBe(true);
   await dragSlider(app, "id:timeline-zoom", "Timeline zoom", 1);
   const zoomed = app.layout("label:Composition track")!;
-  expect(zoomed.width).toBeGreaterThan(ruler.width * 5);
+  expect(zoomed.width).toBeGreaterThan((ruler.width - SCROLLBAR_ROOM) * 5);
   await app.press("label:Add text layer");
-  expect(app.layout("id:clip-layer-1")!.width).toBeGreaterThan(ruler.width * 5);
+  expect(app.layout("id:clip-layer-1")!.width).toBeGreaterThan((ruler.width - SCROLLBAR_ROOM) * 5);
   expect(near(app.layout("id:playhead")!.x, ruler.x)).toBe(true);
   await app.press("label:Jump to end");
   const playhead = app.layout("id:playhead")!;
   expect(playhead.x).toBeGreaterThan(ruler.x);
-  expect(playhead.x + 2).toBeLessThan(ruler.x + ruler.width);
+  expect(playhead.x + 2).toBeLessThan(ruler.x + (ruler.width - SCROLLBAR_ROOM));
   await app.press("label:Fit the timeline");
   const fit = app.layout("id:clip-layer-1")!;
-  expect(near(fit.width, ruler.width)).toBe(true);
+  expect(near(fit.width, (ruler.width - SCROLLBAR_ROOM))).toBe(true);
   await app.press("label:Jump to start");
   expect(near(app.layout("id:playhead")!.x + 1, ruler.x)).toBe(true);
 });
@@ -209,7 +223,7 @@ test("transition and keyframe badges show on the clip", async () => {
   expect(app.accessibility("id:keyframes-layer-1")?.label).toBe("Keyframes of Text 1: x 1, opacity 1");
   const ruler = app.layout("id:ruler")!;
   const strip = app.layout("label:Transition in fade 10f")!;
-  expect(near(strip.x, ruler.x) && near(strip.width, (10 / 60) * ruler.width)).toBe(true);
+  expect(near(strip.x, ruler.x) && near(strip.width, (10 / 60) * (ruler.width - SCROLLBAR_ROOM))).toBe(true);
 });
 
 test("the hand tool pans the view by dragging the ruler, and Fit brings it back", async () => {
@@ -217,7 +231,7 @@ test("the hand tool pans the view by dragging the ruler, and Fit brings it back"
   const ruler = app.layout("id:ruler")!;
   await dragSlider(app, "id:timeline-zoom", "Timeline zoom", 1);
   const zoomed = app.layout("label:Composition track")!;
-  expect(near(zoomed.x, ruler.x) && zoomed.width > ruler.width * 5).toBe(true);
+  expect(near(zoomed.x, ruler.x) && zoomed.width > (ruler.width - SCROLLBAR_ROOM) * 5).toBe(true);
   await app.press("label:Hand tool");
   expect(text(app, "id:harness-tool")).toBe("hand");
   await app.drag("id:ruler", { x: -300 });
@@ -227,7 +241,7 @@ test("the hand tool pans the view by dragging the ruler, and Fit brings it back"
   expect(text(app, "id:harness-frame")).toBe("0");
   await app.press("label:Fit the timeline");
   const fit = app.layout("label:Composition track")!;
-  expect(near(fit.x, ruler.x) && near(fit.width, ruler.width)).toBe(true);
+  expect(near(fit.x, ruler.x) && near(fit.width, (ruler.width - SCROLLBAR_ROOM))).toBe(true);
 });
 
 test("a split clip keeps its transition and keyframe badges", async () => {
@@ -252,7 +266,7 @@ test("a lane's press, razor and trim only consider that row's clip, and the rule
   await app.press("label:Add sidecar stack");
   expect(text(app, "id:harness-names")).toBe("Title,Bar,Star,Arrow");
   const ruler = app.layout("id:ruler")!;
-  const x = (frame: number): number => Math.round((frame / 60) * ruler.width);
+  const x = (frame: number): number => Math.round((frame / 60) * (ruler.width - SCROLLBAR_ROOM));
   const centre = (id: string): Promise<void> => app.press(`id:clip-${id}`, { position: { x: x(30), y: 12 } });
   await centre("layer-2");
   expect(text(app, "id:harness-selection")).toBe("layer-2");
@@ -264,7 +278,7 @@ test("a lane's press, razor and trim only consider that row's clip, and the rule
   expect([from(app, "4"), span(app, "4")]).toEqual([20, 20]);
   await app.press("label:Select tool");
   await app.drag("id:clip-layer-2-end", { x: -100 });
-  const frames = (px: number): number => Math.round((px / ruler.width) * 60);
+  const frames = (px: number): number => Math.round((px / (ruler.width - SCROLLBAR_ROOM)) * 60);
   expect([from(app, "2"), span(app, "2"), text(app, "id:harness-selection")]).toEqual([10, 40 - frames(100), "layer-2"]);
   expect([from(app, "1"), span(app, "1"), from(app, "3"), span(app, "3")]).toEqual([0, 30, 0, 60]);
   for (const y of [4, 10, 16, 19]) {

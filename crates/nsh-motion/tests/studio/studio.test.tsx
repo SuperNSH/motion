@@ -1,4 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
+const SCROLLBAR_ROOM = 8;
 import { saveStatusText } from "../../../../tsx/native-studio.tsx";
 import type { StudioStore } from "../../../../tsx/native-studio-store.ts";
 import { INK } from "../../../../tsx/native-studio-ui.tsx";
@@ -177,7 +178,7 @@ test("the timeline seeks from the ruler, the scrubber and the sequence bars", as
   const app = await studio();
   const ruler = app.layout("id:ruler");
   expect(ruler).not.toBeNull();
-  await app.press("id:ruler", { position: { x: Math.round(ruler!.width * 0.5), y: 5 } });
+  await app.press("id:ruler", { position: { x: Math.round((ruler!.width - SCROLLBAR_ROOM) * 0.5), y: 5 } });
   expect(text(app, "id:timecode")).toBe("00:01.00 · f 30 / 60");
   expect(app.shows("text:scene two")).toBe(true);
   await app.press("label:Sequence scene-two");

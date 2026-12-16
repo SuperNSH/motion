@@ -128,6 +128,7 @@ export type StudioState = {
   rate: number;
   inFrame: number | null;
   outFrame: number | null;
+  marksByComp: Record<string, { in: number | null; out: number | null }>;
   zoom: "fit" | number;
   pan: { x: number; y: number };
   safeAreas: boolean;
@@ -222,6 +223,7 @@ export function initialStudioState(overrides: Partial<StudioState> = {}): Studio
     rate: 1,
     inFrame: null,
     outFrame: null,
+    marksByComp: {},
     zoom: "fit",
     pan: { x: 0, y: 0 },
     safeAreas: true,
@@ -837,23 +839,29 @@ function mergeBox(base: StudioBoxStyle, patch: Partial<StudioBoxStyle>, boxed: b
   return sameRecord(base, next) ? base : next;
 }
 
-function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: number, frame: number): StudioLayer {
+function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: number, frame: number, comp: StudioComp | null): StudioLayer {
   if (layer.locked) return layer;
   const changes: Record<string, unknown> = {};
   if (typeof patch.name === "string" && patch.name.length > 0) changes.name = [...patch.name].slice(0, 80).join("");
   if (typeof patch.visible === "boolean") changes.visible = patch.visible;
   let duration = layer.duration;
+  let base = layer;
   if ((patch.from !== undefined || patch.duration !== undefined) && total >= 1) {
     const from = finite(patch.from) ? clamp(Math.round(patch.from), 0, total - 1) : layer.from;
     duration = Math.min(finite(patch.duration) ? Math.max(1, Math.round(patch.duration)) : layer.duration, total - from);
+    if (duration !== layer.duration && comp !== null) {
+      const inWindow = layer.transitionIn === null ? 0 : transitionWindow(layer.transitionIn, layer.duration);
+      base = pieceOf(layer, 0, duration, { from, duration, transitionIn: inWindow > duration ? null : layer.transitionIn, transitionOut: null }, comp, { in: "keep", out: "keep" });
+    }
     changes.from = from;
     changes.duration = duration;
   }
-  let edited: StudioLayer = isRecord(patch.keyframes) ? { ...layer, keyframes: normalizeKeyframes(patch.keyframes) } : layer;
-  for (const key of ["x", "y", "rotation"] as const) if (finite(patch[key])) edited = setAnimated(edited, key, patch[key], frame - layer.from);
-  if (finite(patch.opacity)) edited = setAnimated(edited, "opacity", clamp(patch.opacity, 0, 1), frame - layer.from);
-  if (finite(patch.scale) && patch.scale > 0) edited = setAnimated(edited, "scale", patch.scale, frame - layer.from);
-  for (const key of KEYFRAME_PROPS) if (edited[key] !== layer[key]) changes[key] = edited[key];
+  const local = frame - (base.from as number);
+  let edited: StudioLayer = isRecord(patch.keyframes) ? { ...base, keyframes: normalizeKeyframes(patch.keyframes) } : base;
+  for (const key of ["x", "y", "rotation"] as const) if (finite(patch[key])) edited = setAnimated(edited, key, patch[key], local);
+  if (finite(patch.opacity)) edited = setAnimated(edited, "opacity", clamp(patch.opacity, 0, 1), local);
+  if (finite(patch.scale) && patch.scale > 0) edited = setAnimated(edited, "scale", patch.scale, local);
+  for (const key of KEYFRAME_PROPS) if (edited[key] !== base[key]) changes[key] = edited[key];
   for (const key of ["width", "height"] as const) if (finite(patch[key])) changes[key] = Math.max(1, patch[key]);
   if (isRecord(patch.text) && layer.text !== null) {
     const text = mergeText(layer.text, patch.text as Partial<StudioTextStyle>);
@@ -873,9 +881,15 @@ function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: number, 
       changes.shadow = { color, x: finite(patch.shadow.x) ? patch.shadow.x : 0, y: finite(patch.shadow.y) ? patch.shadow.y : 0, blur: clamp(finite(patch.shadow.blur) ? patch.shadow.blur : 0, 0, 100) };
     }
   }
-  const keyframes = edited.keyframes;
-  const clipped = clipAllKeyframes(keyframes, 0, duration, 0);
-  if (!sameKeyframes(layer.keyframes, clipped)) changes.keyframes = clipped;
+  if (base !== layer) {
+    if (!sameKeyframes(layer.keyframes, base.keyframes)) changes.keyframes = base.keyframes;
+    if (base.transitionIn !== layer.transitionIn) changes.transitionIn = base.transitionIn;
+    if (base.transitionOut !== layer.transitionOut) changes.transitionOut = base.transitionOut;
+  }
+  if (edited !== base) {
+    const clipped = clipAllKeyframes(edited.keyframes, 0, duration, 0);
+    if (!sameKeyframes(base.keyframes, clipped)) changes.keyframes = clipped;
+  }
   for (const edge of ["transitionIn", "transitionOut"] as const) {
     const transition = normalizeTransition(patch[edge]);
     if (transition === undefined) continue;
@@ -972,33 +986,47 @@ function toggleMembership(selected: readonly string[], id: string): string[] {
   return selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id];
 }
 
+function drawnBoxOf(layer: StudioLayer, frame: number): { left: number; top: number; right: number; bottom: number; width: number; height: number } {
+  const local = frame - layer.from;
+  const scale = sample(layer.keyframes.scale, local, layer.scale);
+  const x = sample(layer.keyframes.x, local, layer.x);
+  const y = sample(layer.keyframes.y, local, layer.y);
+  const width = layer.width * scale;
+  const height = layer.height * scale;
+  return { left: x + (layer.width - width) / 2, top: y + (layer.height - height) / 2, right: x + (layer.width + width) / 2, bottom: y + (layer.height + height) / 2, width, height };
+}
+
 function alignLayers(layers: StudioLayer[], targets: StudioLayer[], edge: StudioAlignEdge, width: number, height: number, frame: number): StudioLayer[] {
+  const drawn = new Map(targets.map((layer) => [layer.id, drawnBoxOf(layer, frame)]));
+  const boxes = [...drawn.values()];
   const box =
     targets.length === 1
       ? { left: 0, top: 0, right: width, bottom: height }
       : {
-          left: Math.min(...targets.map((layer) => layer.x)),
-          top: Math.min(...targets.map((layer) => layer.y)),
-          right: Math.max(...targets.map((layer) => layer.x + layer.width)),
-          bottom: Math.max(...targets.map((layer) => layer.y + layer.height)),
+          left: Math.min(...boxes.map((item) => item.left)),
+          top: Math.min(...boxes.map((item) => item.top)),
+          right: Math.max(...boxes.map((item) => item.right)),
+          bottom: Math.max(...boxes.map((item) => item.bottom)),
         };
-  const byId = new Map(targets.map((layer) => [layer.id, layer]));
+  const size = (layer: StudioLayer): { width: number; height: number } => drawn.get(layer.id) ?? { width: layer.width, height: layer.height };
+  const xFor = (layer: StudioLayer, drawnLeft: number): number => drawnLeft - (layer.width - size(layer).width) / 2;
+  const yFor = (layer: StudioLayer, drawnTop: number): number => drawnTop - (layer.height - size(layer).height) / 2;
   return layers.map((layer) => {
-    if (!byId.has(layer.id) || layer.locked) return layer;
+    if (!drawn.has(layer.id) || layer.locked) return layer;
     const local = frame - layer.from;
     switch (edge) {
       case "left":
-        return setAnimated(layer, "x", box.left, local);
+        return setAnimated(layer, "x", xFor(layer, box.left), local);
       case "centerH":
-        return setAnimated(layer, "x", box.left + (box.right - box.left) / 2 - layer.width / 2, local);
+        return setAnimated(layer, "x", xFor(layer, box.left + (box.right - box.left) / 2 - size(layer).width / 2), local);
       case "right":
-        return setAnimated(layer, "x", box.right - layer.width, local);
+        return setAnimated(layer, "x", xFor(layer, box.right - size(layer).width), local);
       case "top":
-        return setAnimated(layer, "y", box.top, local);
+        return setAnimated(layer, "y", yFor(layer, box.top), local);
       case "centerV":
-        return setAnimated(layer, "y", box.top + (box.bottom - box.top) / 2 - layer.height / 2, local);
+        return setAnimated(layer, "y", yFor(layer, box.top + (box.bottom - box.top) / 2 - size(layer).height / 2), local);
       case "bottom":
-        return setAnimated(layer, "y", box.bottom - layer.height, local);
+        return setAnimated(layer, "y", yFor(layer, box.bottom - size(layer).height), local);
     }
   });
 }
@@ -1037,7 +1065,7 @@ function step(state: StudioState, action: StudioAction): StudioState {
       return commit(state, (layers) => [...layers, layer], [layer.id], undefined, { nextId: state.nextId + 1, activeTab: "inspector" });
     }
     case "UPDATE_LAYER":
-      return commit(state, (layers) => replaceLayer(layers, action.id, (layer) => applyPatch(layer, action.patch, total, state.frame)));
+      return commit(state, (layers) => replaceLayer(layers, action.id, (layer) => applyPatch(layer, action.patch, total, state.frame, comp)));
     case "DELETE_SELECTED": {
       const doomed = new Set(selectedUnlocked(doc.layers, ids).map((layer) => layer.id));
       if (doomed.size === 0) return state;
@@ -1050,8 +1078,12 @@ function step(state: StudioState, action: StudioAction): StudioState {
       if (sources.length === 0 || room <= 0) return state;
       let n = state.nextId;
       const offset = COPY_OFFSET * (state.copies + 1);
+      const used = new Set(doc.layers.map((layer) => layer.name));
       const copies = sources.slice(0, room).map((source) => {
-        const copy: StudioLayer = { ...cloneLayer(source), id: `layer-${n}`, name: `${cap(source.kind)} ${n}`, x: source.x + offset, y: source.y + offset, locked: false };
+        let name = `${cap(source.kind)} ${n}`;
+        while (used.has(name)) name = `${cap(source.kind)} ${Number(name.slice(name.lastIndexOf(" ") + 1)) + 1}`;
+        used.add(name);
+        const copy: StudioLayer = { ...cloneLayer(source), id: `layer-${n}`, name, x: source.x + offset, y: source.y + offset, locked: false };
         const shifted = (list: readonly Keyframe[] | undefined): Keyframe[] | undefined => list?.map((keyframe) => ({ ...keyframe, value: keyframe.value + offset }));
         copy.keyframes = { ...copy.keyframes, x: shifted(copy.keyframes.x), y: shifted(copy.keyframes.y) };
         n += 1;
@@ -1087,14 +1119,25 @@ function step(state: StudioState, action: StudioAction): StudioState {
       return commit(state, (layers) =>
         replaceLayer(layers, action.id, (layer) => {
           if (layer.locked) return layer;
-          const moved = x === layer.x ? layer : setAnimated(layer, "x", x, state.frame - layer.from);
-          return withLayer(y === layer.y ? moved : setAnimated(moved, "y", y, state.frame - layer.from), { width: Math.max(1, width), height: Math.max(1, height) });
+          const local = state.frame - layer.from;
+          const moved = (layer.keyframes.x?.length ?? 0) === 0 && x === layer.x ? layer : setAnimated(layer, "x", x, local);
+          const placed = (layer.keyframes.y?.length ?? 0) === 0 && y === layer.y ? moved : setAnimated(moved, "y", y, local);
+          return withLayer(placed, { width: Math.max(1, width), height: Math.max(1, height) });
         }),
       );
     }
     case "ROTATE_LAYER": {
       if (!finite(action.rotation)) return state;
-      return commit(state, (layers) => replaceLayer(layers, action.id, (layer) => (layer.locked ? layer : setAnimated(layer, "rotation", normalizeRotation(action.rotation), state.frame - layer.from))));
+      return commit(state, (layers) =>
+        replaceLayer(layers, action.id, (layer) => {
+          if (layer.locked) return layer;
+          const local = state.frame - layer.from;
+          const current = sample(layer.keyframes.rotation, local, layer.rotation);
+          const target = normalizeRotation(action.rotation);
+          const delta = ((target - current + 540) % 360) - 180;
+          return setAnimated(layer, "rotation", current + delta, local);
+        }),
+      );
     }
     case "ALIGN_SELECTED": {
       if (comp === null || !EDGES.includes(action.edge)) return state;
@@ -1304,7 +1347,12 @@ function step(state: StudioState, action: StudioAction): StudioState {
       const switched = compId !== state.activeCompId;
       const length = target?.duration ?? 0;
       const frame = action.frame !== undefined ? clampFrame(action.frame, length) : switched ? clampFrame(state.frame, length) : state.frame;
-      const marks = clampMarks(action.inFrame !== undefined ? action.inFrame : state.inFrame, action.outFrame !== undefined ? action.outFrame : state.outFrame, length);
+      const remembered = switched && compId !== null ? switchMarks(state, compId, length) : null;
+      const marks = clampMarks(
+        action.inFrame !== undefined ? action.inFrame : remembered === null ? state.inFrame : remembered.inFrame,
+        action.outFrame !== undefined ? action.outFrame : remembered === null ? state.outFrame : remembered.outFrame,
+        length,
+      );
       const marksChanged = switched || action.inFrame !== undefined || action.outFrame !== undefined;
       const rate = action.rate !== undefined && PLAYBACK_RATES.includes(action.rate) ? action.rate : state.rate;
       return apply(state, {
@@ -1319,6 +1367,7 @@ function step(state: StudioState, action: StudioAction): StudioState {
         undoStack: switched ? [] : state.undoStack,
         redoStack: switched ? [] : state.redoStack,
         gesture: switched ? null : state.gesture,
+        marksByComp: remembered === null ? state.marksByComp : remembered.marksByComp,
       });
     }
     case "LOAD_COMPS": {
@@ -1347,14 +1396,22 @@ function nextMarkerNumber(markers: readonly StudioMarker[]): number {
   return highest + 1;
 }
 
+function switchMarks(state: StudioState, compId: string, duration: number): { inFrame: number | null; outFrame: number | null; marksByComp: Record<string, { in: number | null; out: number | null }> } {
+  const marksByComp = state.activeCompId === null ? state.marksByComp : { ...state.marksByComp, [state.activeCompId]: { in: state.inFrame, out: state.outFrame } };
+  const remembered = marksByComp[compId] ?? { in: state.inFrame, out: state.outFrame };
+  const marks = clampMarks(remembered.in, remembered.out, duration);
+  return { inFrame: marks.inPoint, outFrame: marks.outPoint, marksByComp };
+}
+
 function withActiveComp(state: StudioState, compId: string | null, comp: StudioComp | null, switched: boolean): StudioState {
-  const marks = clampMarks(state.inFrame, state.outFrame, comp?.duration ?? 0);
+  const marks = switched && compId !== null ? switchMarks(state, compId, comp?.duration ?? 0) : null;
   return {
     ...state,
     activeCompId: compId,
     frame: switched ? clampFrame(state.frame, comp?.duration ?? 0) : state.frame,
-    inFrame: switched ? marks.inPoint : state.inFrame,
-    outFrame: switched ? marks.outPoint : state.outFrame,
+    inFrame: marks === null ? state.inFrame : marks.inFrame,
+    outFrame: marks === null ? state.outFrame : marks.outFrame,
+    marksByComp: marks === null ? state.marksByComp : marks.marksByComp,
     selectedIds: switched ? [] : state.selectedIds,
     undoStack: switched ? [] : state.undoStack,
     redoStack: switched ? [] : state.redoStack,

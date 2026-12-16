@@ -402,6 +402,19 @@ test("a locked layer's inspector controls are disabled while its lock and visibi
   expect(app.enabled("id:layer-lock-layer-1")).toBe(true);
 });
 
+test("the Duration field bakes a transition the shorter clip would re-time", async () => {
+  const app = await sidebar();
+  await app.press("label:Add shape layer");
+  await app.press("label:Animate tab");
+  await app.press("label:Transition in fade");
+  expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
+  await app.press("label:Inspector tab");
+  await dragSlider(app, "id:inspector-duration", "Duration", -1);
+  expect([text(app, "id:duration-value"), has(app, "1", "in:null"), has(app, "1", "rotation=0,opacity=2")]).toEqual(["1", true, true]);
+  await app.press("label:Undo");
+  expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
+});
+
 test("Export MP4 is disabled without an entry and while a render runs", () => {
   expect(exportDisabled({ mp4Status: () => "idle" }, [])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "idle" }, ["out/main.mp4"])).toBe(false);

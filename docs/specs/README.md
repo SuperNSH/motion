@@ -46,7 +46,9 @@ alone because it is not part of a snapshot.
 documents, and `Next` derives `dirty'` from `docs'` and `saved'`. `ClipTo` only filters keyframes to the
 kept range: every keyframe value in the model is 0, so the value a real cut resamples at its boundary cannot
 be told from the hold, and that property is the TypeScript checker's. So is the rule that an edit of an
-animated property writes the keyframe at the playhead (`UpdateLayer` in the model writes the field only).
+animated property writes the keyframe at the playhead (`UpdateLayer` in the model writes the field only), and
+the memory of in and out points per composition (`marksByComp` in the TypeScript state): the model's
+compositions share one length, so a mark never needs remembering there.
 
 ## Limitations of the reducer, by design
 

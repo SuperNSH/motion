@@ -260,6 +260,8 @@ function checkInvariants(state: S.StudioState, label: string): void {
   if (state.inFrame !== null && !(Number.isInteger(state.inFrame) && state.inFrame >= 0 && (total < 1 || state.inFrame < total))) fail("TypeOK: inFrame");
   if (state.outFrame !== null && !(Number.isInteger(state.outFrame) && state.outFrame >= 0 && (total < 1 || state.outFrame < total))) fail("TypeOK: outFrame");
   if (state.inFrame !== null && state.outFrame !== null && state.inFrame > state.outFrame) fail("TypeOK: inFrame after outFrame");
+  const mark = (value: unknown): boolean => value === null || (Number.isInteger(value) && (value as number) >= 0);
+  if (Object.values(state.marksByComp).some((marks) => typeof marks !== "object" || marks === null || !mark(marks.in) || !mark(marks.out))) fail("TypeOK: marksByComp");
   for (const comp of state.comps) {
     if (!(isText(comp.id) && comp.width > 0 && comp.height > 0 && comp.fps > 0 && Number.isInteger(comp.duration) && comp.duration >= 1)) fail(`TypeOK: comp ${comp.id}`);
     const doc = state.documents[comp.id];
@@ -906,7 +908,7 @@ counted("initialStudioState, isStudioAction and isUndoable", () => {
   const state = S.initialStudioState();
   check(state).toEqual({
     comps: [], activeCompId: null, documents: {}, tool: "select", selectedIds: [], frame: 0, playing: false, loop: false, rate: 1,
-    inFrame: null, outFrame: null, zoom: "fit", pan: { x: 0, y: 0 }, safeAreas: true, grid: false, activeTab: "inspector",
+    inFrame: null, outFrame: null, marksByComp: {}, zoom: "fit", pan: { x: 0, y: 0 }, safeAreas: true, grid: false, activeTab: "inspector",
     clipboard: [], undoStack: [], redoStack: [], dirty: false, saved: null, nextId: 1, gesture: null, copies: 0,
   });
   check(S.isStudioAction({ type: "SEEK", frame: 3 })).toBe(true);
@@ -1198,9 +1200,12 @@ counted("RESIZE_LAYER clamps to one and ROTATE_LAYER normalises to (-360, 360]",
   check(S.reduceStudio(resized, { type: "RESIZE_LAYER", id: "b", x: 5, y: 6, width: 10, height: 10 })).toBe(resized);
   check(S.reduceStudio(resized, { type: "RESIZE_LAYER", id: "a", x: Number.NaN, y: 6, width: 10, height: 10 })).toBe(resized);
   check(S.reduceStudio(resized, { type: "RESIZE_LAYER", id: "a", x: 5, y: 6, width: 1, height: 1 })).toBe(resized);
-  for (const [rotation, expected] of [[0, 0], [361, 1], [-361, 359], [360, 360], [-360, 360], [720, 360], [-90, 270], [45.5, 45.5]] as const) {
+  for (const [rotation, expected] of [[0, 0], [361, 1], [-361, -1], [360, 0], [-360, 0], [720, 0], [-90, -90], [45.5, 45.5], [270, -90]] as const) {
     check(layersOf(S.reduceStudio(base, { type: "ROTATE_LAYER", id: "a", rotation }))[0].rotation).toBe(expected);
   }
+  const turned = withLayers([layer("r", "shape", { duration: 40, keyframes: { rotation: [{ frame: 0, value: 350, easing: "linear" }] } })], { frame: 10, selectedIds: ["r"] });
+  const spun = layersOf(S.reduceStudio(turned, { type: "ROTATE_LAYER", id: "r", rotation: 10 }));
+  check([spun[0].keyframes.rotation, S.evalLayerAtFrame(spun[0], 5, REEL)?.rotation]).toEqual([[{ frame: 0, value: 350, easing: "linear" }, { frame: 10, value: 370, easing: "linear" }], 360]);
   check(S.reduceStudio(base, { type: "ROTATE_LAYER", id: "b", rotation: 10 })).toBe(base);
 });
 
@@ -1422,6 +1427,71 @@ counted("duplicate and paste offset a keyframed copy by 16 px at every frame", (
   }
   const pasted = layersOf(S.reduceStudio(S.reduceStudio(base, { type: "COPY_SELECTED" }), { type: "PASTE_CLIPBOARD" }))[1];
   expectClose((S.evalLayerAtFrame(pasted, 30, REEL)?.left ?? Number.NaN) - (S.evalLayerAtFrame(layersOf(base)[0], 30, REEL)?.left ?? Number.NaN), 16, "paste at 30");
+});
+
+counted("the Start and Duration fields bake a transition the shorter clip would re-time, and keep keyframes local to the clip", () => {
+  const fade = layer("a", "shape", { duration: 60, transitionIn: { kind: "fade", duration: 12, easing: "easeOut" } });
+  const base = withLayers([fade]);
+  const before = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(base)[0], frame, REEL)?.opacity;
+  const shorter = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { duration: 5 } }))[0];
+  check(shorter.transitionIn).toBeNull();
+  for (const frame of [0, 2, 4]) expectClose(S.evalLayerAtFrame(shorter, frame, REEL)?.opacity ?? 0, before(frame) ?? 0, `shorter ${frame}`);
+  const kept = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { duration: 12 } }))[0];
+  check(kept.transitionIn).toEqual({ kind: "fade", duration: 12, easing: "easeOut" });
+  const out = layer("b", "shape", { duration: 60, transitionOut: { kind: "fade", duration: 20, easing: "linear" } });
+  const outBase = withLayers([out]);
+  const outBefore = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(outBase)[0], frame, REEL)?.opacity ?? 0;
+  const late = layersOf(S.reduceStudio(outBase, { type: "UPDATE_LAYER", id: "b", patch: { duration: 50 } }))[0];
+  check(late.transitionOut).toBeNull();
+  for (const frame of [0, 40, 45, 49]) expectClose(S.evalLayerAtFrame(late, frame, REEL)?.opacity ?? 0, outBefore(frame), `late ${frame}`);
+  const early = layersOf(S.reduceStudio(outBase, { type: "UPDATE_LAYER", id: "b", patch: { duration: 10 } }))[0];
+  check([early.transitionOut, S.evalLayerAtFrame(early, 9, REEL)?.opacity]).toEqual([null, 1]);
+  const keyed = layer("c", "text", { duration: 60, keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 30, value: 300, easing: "linear" }] } });
+  const moved = layersOf(S.reduceStudio(withLayers([keyed]), { type: "UPDATE_LAYER", id: "c", patch: { from: 20 } }))[0];
+  check([moved.from, moved.duration, moved.keyframes.x]).toEqual([20, 60, keyed.keyframes.x]);
+});
+
+counted("align reads the drawn box of a scaled or keyframed layer", () => {
+  const scaled = layer("a", "shape", { x: 1080, width: 240, height: 240, scale: 0.5 });
+  const other = layer("b", "shape", { x: 280, width: 240, height: 240 });
+  const base = withLayers([scaled, other], { selectedIds: ["a", "b"] });
+  const aligned = layersOf(S.reduceStudio(base, { type: "ALIGN_SELECTED", edge: "right" }));
+  check([aligned[0].x, aligned[1].x]).toEqual([1080, 1020]);
+  const drawnRight = (item: S.StudioLayer): number => {
+    const placed = S.evalLayerAtFrame(item, 0, REEL);
+    return placed === null ? Number.NaN : placed.left + placed.width / 2 + (placed.width * placed.scale) / 2;
+  };
+  check([drawnRight(aligned[0]), drawnRight(aligned[1])]).toEqual([1260, 1260]);
+  const keyedA = layer("k", "shape", { x: 480, width: 240, height: 240, duration: 60, keyframes: { x: [{ frame: 0, value: 480, easing: "linear" }, { frame: 30, value: 500, easing: "linear" }] } });
+  const keyedB = layer("q", "shape", { x: 880, width: 240, height: 240, duration: 60 });
+  const left = layersOf(S.reduceStudio(withLayers([keyedA, keyedB], { frame: 30, selectedIds: ["k", "q"] }), { type: "ALIGN_SELECTED", edge: "left" }));
+  check([S.evalLayerAtFrame(left[0], 30, REEL)?.left, left[1].x, left[0].keyframes.x?.[1]?.value]).toEqual([500, 500, 500]);
+});
+
+counted("in and out points are remembered per composition and restored on the way back", () => {
+  const marked = S.reduceStudio(S.reduceStudio(withLayers([], { frame: 100 }), { type: "SET_IN" }), { type: "SET_OUT" });
+  check([marked.inFrame, marked.outFrame]).toEqual([100, 100]);
+  const onStill = S.reduceStudio(marked, { type: "SWITCH_COMP", id: "still" });
+  check([onStill.inFrame, onStill.outFrame, onStill.marksByComp.reel]).toEqual([59, 59, { in: 100, out: 100 }]);
+  const back = S.reduceStudio(S.reduceStudio(onStill, { type: "SET_IN" }), { type: "SWITCH_COMP", id: "reel" });
+  check([back.inFrame, back.outFrame, back.marksByComp.still]).toEqual([100, 100, { in: 59, out: 59 }]);
+  const again = S.reduceStudio(back, { type: "SWITCH_COMP", id: "still" });
+  check([again.inFrame, again.outFrame]).toEqual([59, 59]);
+  const cleared = S.reduceStudio(S.reduceStudio(marked, { type: "CLEAR_MARKS" }), { type: "SWITCH_COMP", id: "still" });
+  check([cleared.inFrame, cleared.outFrame]).toEqual([null, null]);
+});
+
+counted("a resize writes the animated x or y even when the edge lands on the base value, and copy names never collide", () => {
+  const keyed = layer("a", "shape", { x: 480, width: 240, height: 240, duration: 60, keyframes: { x: [{ frame: 0, value: 480, easing: "linear" }, { frame: 20, value: 400, easing: "linear" }] } });
+  const resized = layersOf(S.reduceStudio(withLayers([keyed], { frame: 20 }), { type: "RESIZE_LAYER", id: "a", x: 480, y: 0, width: 200, height: 240 }))[0];
+  check([resized.width, resized.keyframes.x?.[1]?.value, S.evalLayerAtFrame(resized, 20, REEL)?.left]).toEqual([200, 480, 480]);
+  const plain = layer("b", "shape", { x: 480, width: 240, height: 240 });
+  const untouched = S.reduceStudio(withLayers([plain]), { type: "RESIZE_LAYER", id: "b", x: 480, y: 0, width: 200, height: 240 });
+  check(layersOf(untouched)[0].keyframes).toEqual({});
+  check(layersOf(untouched)[0].width).toBe(200);
+  const named = withLayers([layer("a", "shape", { name: "Shape 2" })], { selectedIds: ["a"], nextId: 2 });
+  const copies = layersOf(S.reduceStudio(S.reduceStudio(S.reduceStudio(named, { type: "DUPLICATE_SELECTED" }), { type: "COPY_SELECTED" }), { type: "PASTE_CLIPBOARD" }));
+  check(copies.map((item) => item.name)).toEqual(["Shape 2", "Shape 3", "Shape 4"]);
 });
 
 counted("split names stay unique", () => {

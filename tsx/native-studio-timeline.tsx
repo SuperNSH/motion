@@ -49,7 +49,8 @@ const FILL_STYLE = { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 
 const SLOT_STYLE = { width: 18, height: TRACK_HEIGHT, alignItems: "center", justifyContent: "center", cursor: "pointer" } as const;
 const LABEL_STYLE = { color: INK.muted, fontSize: 11, numberOfLines: 1 } as const;
 const LANE_STYLE: ViewStyle = { flex: 1, height: TRACK_HEIGHT, borderRadius: 4, backgroundColor: INK.card, position: "relative", overflow: "hidden" };
-const TRACKS_SCROLLBAR: ScrollbarTheme = { mode: "always", vertical: { style: { position: "absolute", top: 0, bottom: 0, right: 0, width: 8, padding: 2 }, thumbStyle: { borderRadius: 2, backgroundColor: INK.muted } } };
+const SCROLLBAR_ROOM = 8;
+const TRACKS_SCROLLBAR: ScrollbarTheme = { mode: "always", vertical: { style: { position: "absolute", top: 0, bottom: 0, right: 0, width: SCROLLBAR_ROOM, padding: 2 }, thumbStyle: { borderRadius: 2, backgroundColor: INK.muted } } };
 const SCRUB_TRACK: ViewStyle = { height: 14, justifyContent: "center", backgroundColor: "transparent" };
 const TRANSPORT_ROW: ViewStyle = { height: TRANSPORT_ROW_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6 };
 
@@ -411,8 +412,8 @@ function Ruler(props: { store: StudioStore; laneWidth: Signal<number>; view: () 
       </View>
       <View
         testID="ruler"
-        style={{ flex: 1, position: "relative", cursor: store.tool() === "hand" ? "grab" : "pointer" }}
-        onLayout={({ bounds }) => width.set(bounds.size.width)}
+        style={{ flex: 1, position: "relative", paddingRight: SCROLLBAR_ROOM, cursor: store.tool() === "hand" ? "grab" : "pointer" }}
+        onLayout={({ bounds }) => width.set(Math.max(0, bounds.size.width - SCROLLBAR_ROOM))}
         onPressDown={(e) => props.handlers.onPressDown(e, undefined, true)}
         onPress={props.handlers.onPress}
         onTouchMove={props.handlers.onTouchMove}
@@ -442,7 +443,6 @@ function Ruler(props: { store: StudioStore; laneWidth: Signal<number>; view: () 
             >
               <View style={{ width: 7, height: 5, backgroundColor: INK.rose, borderTopRightRadius: 3, borderBottomRightRadius: 3 }} />
               <View style={{ width: 1.5, height: 29, backgroundColor: INK.rose, opacity: 0.6 }} />
-              <View style={{ width: 2, height: 13, backgroundColor: INK.rose }} />
             </View>
           )}
         </Each>
@@ -472,7 +472,7 @@ function Tracks(props: { store: StudioStore; laneWidth: () => number; view: () =
     <Scroll
       testID="tracks"
       style={{ height: TRACKS_HEIGHT }}
-      contentStyle={{ gap: TRACK_GAP }}
+      contentStyle={{ gap: TRACK_GAP, paddingRight: SCROLLBAR_ROOM }}
       scrollbar={TRACKS_SCROLLBAR}
       onTouchMove={props.trackHandlers.onTouchMove}
       onMouseMove={props.trackHandlers.onMouseMove}
