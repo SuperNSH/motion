@@ -131,7 +131,7 @@ export const SHORTCUT_HELP: ShortcutGroup[] = [
       { keys: ["f"], text: "Fit the stage" },
       { keys: ["mod+0"], text: "Zoom to 100%" },
       { keys: ["mod+1"], text: "Zoom to 50%" },
-      { keys: ["1", "2", "3", "4"], text: "Inspector to Project" },
+      { keys: ["1", "2", "3", "4"], text: "Style to Project" },
       { keys: ["g"], text: "Grid" },
       { keys: ["s"], text: "Safe areas" },
       { keys: ["shift+/"], text: "This window" },

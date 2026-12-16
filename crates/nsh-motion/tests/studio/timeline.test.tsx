@@ -432,6 +432,22 @@ test("Split at playhead splits the selected clip under the playhead as one undo 
   expect(app.enabled("label:Split at playhead"), "the last frame is inside the clip").toBe(true);
 });
 
+test("Split at playhead is disabled for a locked clip under the playhead, by the button and by mod+shift+k, and comes back once unlocked", async () => {
+  const app = await timeline();
+  await app.press("label:Seek 30");
+  await app.press("label:Add text layer");
+  await app.press("label:Seek 40");
+  expect([text(app, "id:harness-selection"), app.enabled("label:Split at playhead")]).toEqual(["layer-1", true]);
+  await app.press("label:Lock layer 1");
+  const undo = text(app, "id:harness-undo");
+  expect([layer(app, "1").includes("l:1"), text(app, "id:harness-selection"), app.enabled("label:Split at playhead")]).toEqual([true, "layer-1", false]);
+  await expect(app.press("label:Split at playhead")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+  await app.keyboard.press("mod+shift+k");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-undo")], "nothing splits").toEqual(["1", undo]);
+  await app.press("label:Unlock Text 1");
+  expect([text(app, "id:harness-selection"), app.enabled("label:Split at playhead")]).toEqual(["layer-1", true]);
+});
+
 test("the first transport row stays one line at 960 wide with the marks and Split showing", async () => {
   for (const width of [1175, 960]) {
     const app = await open("./timeline.tsx", { width, height: 860, platform: "macos" });

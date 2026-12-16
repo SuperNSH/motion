@@ -216,8 +216,9 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
   const styled = () => l().text !== null;
   const boxed = () => l().box !== null;
   const rounded = () => l().kind === "badge" || l().shape === "rect";
-  const color = () => (l().kind === "shape" ? (l().box?.fill ?? "#000000") : (l().text?.color ?? "#ffffff"));
-  const applyColor = (swatch: string) => patch(l().kind === "shape" ? { box: { fill: swatch } } : { text: { color: swatch } });
+  const stroked = () => l().kind === "shape" && (l().shape === "line" || l().shape === "arrow");
+  const color = () => (stroked() ? (l().box?.stroke ?? l().box?.fill ?? "#000000") : l().kind === "shape" ? (l().box?.fill ?? "#000000") : (l().text?.color ?? "#ffffff"));
+  const applyColor = (swatch: string) => patch(stroked() ? { box: { stroke: swatch } } : l().kind === "shape" ? { box: { fill: swatch } } : { text: { color: swatch } });
   const nameDraft = signal(l().name);
   const textDraft = signal(l().text?.text ?? "");
   const restoreDrafts = (): void => {

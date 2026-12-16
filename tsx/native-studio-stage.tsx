@@ -372,7 +372,7 @@ function translatePoint(point: Point, x: number, y: number): Point {
 }
 
 function groupGizmo(picked: readonly { layer: StudioLayer; placed: PlacedLayer }[]): Gizmo[] {
-  const union = selectionBounds(picked.map((item) => layerBounds(item.placed)));
+  const union = selectionBounds(picked.map((item) => rotatedBounds(item.placed)));
   const group: Gizmo[] =
     picked.length > 1 && union !== null
       ? [{ id: null, placed: { local: 0, left: union.left, top: union.top, width: union.right - union.left, height: union.bottom - union.top, rotation: 0, scale: 1, opacity: 1, blur: 0, wipe: null, iris: null } }]
@@ -380,12 +380,18 @@ function groupGizmo(picked: readonly { layer: StudioLayer; placed: PlacedLayer }
   return [...group, ...picked.map((item) => ({ id: item.layer.id, placed: item.placed }))];
 }
 
-function clipOf(placed: PlacedLayer): string | undefined {
+export function clipOf(placed: PlacedLayer): string | undefined {
   if (placed.wipe !== null) return `inset(0 ${fixed((1 - placed.wipe) * 100)}% 0 0)`;
   if (placed.iris !== null) {
-    const horizontal = fixed(placed.width / 2 - placed.iris);
-    const vertical = fixed(placed.height / 2 - placed.iris);
-    return `inset(${vertical}px ${horizontal}px ${vertical}px ${horizontal}px round ${fixed(placed.iris)}px)`;
+    const plain = (value: number): string => String(Number(value.toFixed(2)));
+    const [halfW, halfH] = [placed.width / 2, placed.height / 2];
+    const r = Math.max(0, placed.iris);
+    const m = Math.min(halfW, halfH);
+    const full = Math.hypot(halfW, halfH);
+    const round = r <= m ? r : Math.max(0, (m * (full - r)) / (full - m));
+    const vertical = plain(halfH - Math.min(halfH, r));
+    const horizontal = plain(halfW - Math.min(halfW, r));
+    return `inset(${vertical}px ${horizontal}px ${vertical}px ${horizontal}px round ${plain(round)}px)`;
   }
   return undefined;
 }
@@ -702,7 +708,7 @@ export function SelectionGizmo(props: { store: StudioStore; frame: () => number;
   };
   const group = (): LayerBounds[] => {
     const items = picks();
-    return items.length > 1 ? items.map((item) => layerBounds(item.placed)) : [];
+    return items.length > 1 ? items.map((item) => rotatedBounds(item.placed)) : [];
   };
   return (
     <>

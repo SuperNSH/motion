@@ -1166,6 +1166,41 @@ fn circle(rect: Rect, radius: f32) -> ClipShape {
     }
 }
 
+fn iris_corner(smaller: f32, full: f32, radius: f32) -> f32 {
+    (smaller * (full - radius) / (full - smaller)).max(0.0)
+}
+
+fn iris_shape(rect: Rect, radius: f32) -> ClipShape {
+    let radius = radius.max(0.0);
+    let (half_w, half_h) = (rect.width / 2.0, rect.height / 2.0);
+    let smaller = half_w.min(half_h);
+    if radius <= smaller {
+        return circle(rect, radius);
+    }
+    let corner = iris_corner(smaller, half_w.hypot(half_h), radius);
+    let (reach_w, reach_h) = (half_w.min(radius), half_h.min(radius));
+    let (x0, y0, x1, y1) =
+        (rect.x + half_w - reach_w, rect.y + half_h - reach_h, rect.x + half_w + reach_w, rect.y + half_h + reach_h);
+    let k = CIRCLE_K * corner;
+    let point = |x: f32, y: f32| Point::new(x, y);
+    ClipShape {
+        segments: vec![
+            ClipSegment::Move(point(x0 + corner, y0)),
+            ClipSegment::Line(point(x1 - corner, y0)),
+            ClipSegment::Cubic([point(x1 - corner + k, y0), point(x1, y0 + corner - k), point(x1, y0 + corner)]),
+            ClipSegment::Line(point(x1, y1 - corner)),
+            ClipSegment::Cubic([point(x1, y1 - corner + k), point(x1 - corner + k, y1), point(x1 - corner, y1)]),
+            ClipSegment::Line(point(x0 + corner, y1)),
+            ClipSegment::Cubic([point(x0 + corner - k, y1), point(x0, y1 - corner + k), point(x0, y1 - corner)]),
+            ClipSegment::Line(point(x0, y0 + corner)),
+            ClipSegment::Cubic([point(x0, y0 + corner - k), point(x0 + corner - k, y0), point(x0 + corner, y0)]),
+            ClipSegment::Close,
+        ],
+        even_odd: false,
+        anti_alias: true,
+    }
+}
+
 fn paint_layer(list: &mut DisplayList, layer: &Layer, placed: &Placed, pr: f32, engine: &SkiaTextEngine) {
     let rect = Rect::new(placed.left * pr, placed.top * pr, placed.width * pr, placed.height * pr);
     let mut opened = 0usize;
@@ -1186,7 +1221,7 @@ fn paint_layer(list: &mut DisplayList, layer: &Layer, placed: &Placed, pr: f32, 
         list.push(DisplayItem::ClipRect(Rect::new(rect.x, rect.y, rect.width * p, rect.height)));
     }
     if let Some(radius) = placed.iris {
-        list.push(DisplayItem::ClipPath { shape: circle(rect, radius * pr) });
+        list.push(DisplayItem::ClipPath { shape: iris_shape(rect, radius * pr) });
     }
     match layer.kind {
         Kind::Text => {
@@ -1536,9 +1571,17 @@ fn layer_component(layer: &Layer, name: &str, width: u32, height: u32, imports: 
                 let iris = format!("iris{}", if out { "Leave" } else { "Enter" });
                 let (half_w, half_h) = (num(layer.width / 2.0), num(layer.height / 2.0));
                 code.consts.push_str(&format!("  const {iris} = () => {p} * Math.hypot({half_w}, {half_h});\n"));
+                let smaller = if half_w == half_h { half_w.clone() } else { format!("Math.min({half_w}, {half_h})") };
+                code.consts.push_str(&format!(
+                    "  const {iris}Round = () => {{ const r = {iris}(); const m = {smaller}; return Math.max(0, r <= m ? r : (m * (Math.hypot({half_w}, {half_h}) - r)) / (Math.hypot({half_w}, {half_h}) - m)); }};\n"
+                ));
+                let inset = |half: &str| format!("{half} - Math.min({half}, {iris}())");
                 let clip = format!(
-                    "`inset(${{{} - {iris}()}}px ${{{} - {iris}()}}px ${{{} - {iris}()}}px ${{{} - {iris}()}}px round ${{{iris}()}}px)`",
-                    half_w, half_w, half_h, half_h
+                    "`inset(${{{}}}px ${{{}}}px ${{{}}}px ${{{}}}px round ${{{iris}Round()}}px)`",
+                    inset(&half_h),
+                    inset(&half_w),
+                    inset(&half_h),
+                    inset(&half_w)
                 );
                 if out { clip_out = Some(clip) } else { clip_in = Some(clip) }
             }
@@ -2091,6 +2134,110 @@ mod tests {
             assert!(kinds.contains(&kind), "{kind} is painted: {kinds:?}");
         }
         assert!(!kinds.contains(&"other"), "{kinds:?}");
+    }
+
+    fn bounds(shape: &ClipShape) -> [f32; 4] {
+        let mut points = Vec::new();
+        for segment in &shape.segments {
+            match segment {
+                ClipSegment::Move(at) | ClipSegment::Line(at) => points.push(*at),
+                ClipSegment::Cubic([a, b, c]) => points.extend([*a, *b, *c]),
+                ClipSegment::Close => {}
+            }
+        }
+        let xs = points.iter().map(|point| point.x);
+        let ys = points.iter().map(|point| point.y);
+        [
+            xs.clone().fold(f32::MAX, f32::min),
+            ys.clone().fold(f32::MAX, f32::min),
+            xs.fold(f32::MIN, f32::max),
+            ys.fold(f32::MIN, f32::max),
+        ]
+    }
+
+    fn iris_clip(layer: &Layer, iris: f32, engine: &SkiaTextEngine) -> ClipShape {
+        let mut placed = place(layer, 0, 1000.0, 1000.0, engine).expect("placed");
+        placed.iris = Some(iris);
+        let mut list = DisplayList::new(DSize::new(1000.0, 1000.0), 1.0, Rgba::TRANSPARENT);
+        paint_layer(&mut list, layer, &placed, 1.0, engine);
+        list.items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::ClipPath { shape } => Some(shape.clone()),
+                _ => None,
+            })
+            .expect("the iris clips")
+    }
+
+    fn corner(shape: &ClipShape) -> f32 {
+        match shape.segments.first() {
+            Some(ClipSegment::Move(at)) => at.x - bounds(shape)[0],
+            first => panic!("the outline does not start on the top edge: {first:?}"),
+        }
+    }
+
+    #[test]
+    fn the_iris_clip_is_the_centred_rounded_rect_the_export_writes() {
+        let (_, engine) = engine();
+        let plate = document(vec![
+            json!({ "id": "l_1", "kind": "shape", "shape": "rect", "x": 100, "y": 50, "width": 180, "height": 40 }),
+        ]);
+        let wide_shape = iris_clip(&plate.layers[0], 48.6, &engine);
+        let wide = bounds(&wide_shape);
+        assert!((wide[2] - wide[0] - 97.2).abs() < 1e-3 && (wide[3] - wide[1] - 40.0).abs() < 1e-3, "{wide:?}");
+        assert!(
+            ((wide[0] + wide[2]) / 2.0 - 190.0).abs() < 1e-3 && ((wide[1] + wide[3]) / 2.0 - 70.0).abs() < 1e-3,
+            "{wide:?}"
+        );
+        assert!((corner(&wide_shape) - 12.077).abs() < 1e-3, "{}", corner(&wide_shape));
+        let small = bounds(&iris_clip(&plate.layers[0], 12.0, &engine));
+        assert!((small[2] - small[0] - 24.0).abs() < 1e-3 && (small[3] - small[1] - 24.0).abs() < 1e-3, "{small:?}");
+        let square = document(vec![
+            json!({ "id": "l_2", "kind": "shape", "shape": "rect", "x": 0, "y": 0, "width": 120, "height": 120 }),
+        ]);
+        let full_shape = iris_clip(&square.layers[0], 82.1, &engine);
+        let full = bounds(&full_shape);
+        assert!((full[2] - full[0] - 120.0).abs() < 1e-3 && (full[3] - full[1] - 120.0).abs() < 1e-3, "{full:?}");
+        assert!((corner(&full_shape) - 6.646).abs() < 1e-3, "{}", corner(&full_shape));
+        let circle = bounds(&iris_clip(&square.layers[0], 30.0, &engine));
+        assert!(
+            (circle[2] - circle[0] - 60.0).abs() < 1e-3 && (circle[3] - circle[1] - 60.0).abs() < 1e-3,
+            "{circle:?}"
+        );
+        for iris in [92.195_45_f32, 100.5] {
+            let whole_shape = iris_clip(&plate.layers[0], iris, &engine);
+            let whole = bounds(&whole_shape);
+            assert!(
+                (whole[2] - whole[0] - 180.0).abs() < 1e-3 && (whole[3] - whole[1] - 40.0).abs() < 1e-3,
+                "{whole:?} at {iris}"
+            );
+            assert_eq!(corner(&whole_shape), 0.0, "at {iris}");
+        }
+        let gone = bounds(&iris_clip(&plate.layers[0], -8.3, &engine));
+        assert!((gone[2] - gone[0]).abs() < 1e-3 && (gone[3] - gone[1]).abs() < 1e-3, "{gone:?}");
+    }
+
+    #[test]
+    fn the_iris_export_rounds_by_the_smaller_half_falling_to_zero() {
+        let mut reel = EditDocument::read_sidecar(SIDECAR, |_| 30.0)
+            .expect("the shared fixture parses")
+            .remove("reel")
+            .expect("the reel");
+        let badge = json!({ "layers": [
+            { "id": "iris-badge", "kind": "badge", "name": "Iris badge", "text": "Iris badge", "x": 870, "y": 196, "width": 180, "height": 40, "duration": 60,
+              "transitionOut": { "kind": "circleIris", "duration": 10, "easing": "linear" } }
+        ] });
+        reel.layers.extend(EditDocument::from_value(&badge, 30.0).expect("the badge").layers);
+        let tsx = to_tsx(&reel, 1920, 1080);
+        for needle in [
+            "const irisLeave = () => leave() * Math.hypot(90, 20);\n",
+            "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(90, 20); return Math.max(0, r <= m ? r : (m * (Math.hypot(90, 20) - r)) / (Math.hypot(90, 20) - m)); };\n",
+            "clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${90 - Math.min(90, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${90 - Math.min(90, irisLeave())}px round ${irisLeaveRound()}px)`",
+            "const irisEnterRound = () => { const r = irisEnter(); const m = 60; return Math.max(0, r <= m ? r : (m * (Math.hypot(60, 60) - r)) / (Math.hypot(60, 60) - m)); };\n",
+            "clipPath: `inset(${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px round ${irisEnterRound()}px)`",
+        ] {
+            assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
+        }
     }
 
     #[test]

@@ -958,10 +958,14 @@ function clipAllKeyframes(keyframes: StudioKeyframes, lo: number, hi: number, sh
   return out;
 }
 
-function cutTo(layer: StudioLayer, duration: number): Partial<StudioLayer> {
+function cutTo(layer: StudioLayer, duration: number, comp: StudioComp | null): Partial<StudioLayer> {
   if (duration >= layer.duration) return {};
-  const fits = (transition: StudioTransition | null): StudioTransition | null => (transition === null || transitionWindow(transition, layer.duration) <= duration ? transition : null);
-  return { keyframes: clipAllKeyframes(layer.keyframes, 0, duration, 0), transitionIn: fits(layer.transitionIn), transitionOut: fits(layer.transitionOut) };
+  if (comp === null) {
+    const fits = (transition: StudioTransition | null): StudioTransition | null => (transition === null || transitionWindow(transition, layer.duration) <= duration ? transition : null);
+    return { keyframes: clipAllKeyframes(layer.keyframes, 0, duration, 0), transitionIn: fits(layer.transitionIn), transitionOut: fits(layer.transitionOut) };
+  }
+  const inWindow = layer.transitionIn === null ? 0 : transitionWindow(layer.transitionIn, layer.duration);
+  return pieceOf(layer, 0, duration, { duration, transitionIn: inWindow > duration ? null : layer.transitionIn, transitionOut: null }, comp, { in: "keep", out: "keep" });
 }
 
 function splitLayer(layers: StudioLayer[], layer: StudioLayer, frame: number, nextId: number, comp: { width: number; height: number }): StudioLayer[] | null {
@@ -1122,9 +1126,12 @@ function step(state: StudioState, action: StudioAction): StudioState {
         used.add(name);
         const from = clamp(source.from, 0, Math.max(0, total - 1));
         const duration = Math.min(source.duration, Math.max(1, total - from));
-        const copy: StudioLayer = { ...cloneLayer(source), ...cutTo(source, duration), id: `layer-${n}`, name, from, duration, x: source.x + offset, y: source.y + offset, locked: false };
-        const shifted = (list: readonly Keyframe[] | undefined): Keyframe[] | undefined => list?.map((keyframe) => ({ ...keyframe, value: keyframe.value + offset }));
-        copy.keyframes = { ...copy.keyframes, x: shifted(copy.keyframes.x), y: shifted(copy.keyframes.y) };
+        const copy: StudioLayer = { ...cloneLayer(source), ...cutTo(source, duration, comp), id: `layer-${n}`, name, from, duration, x: source.x + offset, y: source.y + offset, locked: false };
+        const shifted = (prop: "x" | "y"): StudioKeyframes => {
+          const list = copy.keyframes[prop];
+          return list === undefined ? {} : { [prop]: list.map((keyframe) => ({ ...keyframe, value: keyframe.value + offset })) };
+        };
+        copy.keyframes = { ...copy.keyframes, ...shifted("x"), ...shifted("y") };
         n += 1;
         return copy;
       });
@@ -2319,7 +2326,10 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
         const halfW = num(layer.width / 2);
         const halfH = num(layer.height / 2);
         consts.push(`  const ${iris} = () => ${p} * Math.hypot(${halfW}, ${halfH});\n`);
-        const clip = "`inset(${" + halfW + " - " + iris + "()}px ${" + halfW + " - " + iris + "()}px ${" + halfH + " - " + iris + "()}px ${" + halfH + " - " + iris + "()}px round ${" + iris + "()}px)`";
+        const smaller = halfW === halfH ? halfW : `Math.min(${halfW}, ${halfH})`;
+        consts.push(`  const ${iris}Round = () => { const r = ${iris}(); const m = ${smaller}; return Math.max(0, r <= m ? r : (m * (Math.hypot(${halfW}, ${halfH}) - r)) / (Math.hypot(${halfW}, ${halfH}) - m)); };\n`);
+        const inset = (half: string): string => `${half} - Math.min(${half}, ${iris}())`;
+        const clip = "`inset(${" + inset(halfH) + "}px ${" + inset(halfW) + "}px ${" + inset(halfH) + "}px ${" + inset(halfW) + "}px round ${" + iris + "Round()}px)`";
         if (out) clipOut = clip;
         else clipIn = clip;
         break;

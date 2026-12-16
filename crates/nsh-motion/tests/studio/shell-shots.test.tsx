@@ -126,7 +126,7 @@ test("at 960 wide the dock fits, a long title wraps and a badge aligns its text,
   await shot(app, "/tmp/nsh-native-pro-fix3-wrap.png");
   await app.press("label:Add a badge layer");
   await app.press("label:Align text left");
-  expect(app.layout("id:overlay-badge-label-layer-2")!.width, "the pill pads by round(180 * 0.013) = 2 a side").toBe(180 - 2 * 2);
+  expect(app.layout("id:overlay-badge-label-layer-2")!.width, "the pill pads by 4 a side of its 33-pt box").toBe(33 - 2 * 4);
   await app.wait(200);
   await shot(app, "/tmp/nsh-native-pro-fix3-badge-align.png");
 });
@@ -182,4 +182,19 @@ test("the ruler at Fit with In 10 and Out 45, then zoomed in, on a real host", a
   await app.drag("label:Timeline zoom", { x: Math.round(zoom.width / 2) });
   await app.wait(200);
   await shot(app, "/tmp/nsh-native-pro-ui5-ruler-100.png");
+});
+
+test("the Pill and the Arrow presets at 320x180, and the shortcuts overlay, on a real host", async () => {
+  const app = await open("./studio.tsx", { width: 1280, height: 800, platform: "macos" });
+  await seek(app, 10);
+  await app.press("label:Add a badge layer");
+  await app.press("label:Add an Arrow");
+  await seek(app, 24);
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-ui6-presets-320.png");
+  await app.press("label:Shortcuts");
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-ui6-shortcuts.png");
+  await app.press("label:Close shortcuts");
+  expect(app.count("id:shortcuts-modal")).toBe(0);
 });

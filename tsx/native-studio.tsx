@@ -3,7 +3,7 @@ import { Button } from "nsh/base";
 
 import type { PlayerState } from "./player";
 import { copyStudioTsx, createStudioStore, saveStudioSidecar, type StudioStore } from "./native-studio-store";
-import type { StudioAction, StudioComp, StudioLayer, StudioLayerPatch, StudioTool, StudioTransition } from "./native-studio-state";
+import { ARROW_HEAD, type StudioAction, type StudioComp, type StudioLayer, type StudioLayerPatch, type StudioTool, type StudioTransition } from "./native-studio-state";
 import { StudioStage, loadStudioFonts } from "./native-studio-stage";
 import { ShortcutsModal, shortcutsOpen, useStudioShortcuts } from "./native-studio-shortcuts";
 import { StudioTimeline } from "./native-studio-timeline";
@@ -26,6 +26,7 @@ const THIRD_IN: StudioTransition = { kind: "slideRight", duration: 10, easing: "
 const PILL_IN: StudioTransition = { kind: "scalePop", duration: 12, easing: "spring" };
 
 type AddPreset = { label: string; title: string; add: (store: StudioStore, comp: StudioComp) => void };
+type CompSize = { width: number; height: number };
 
 const ADD_PRESETS: AddPreset[] = [
   { label: "Add a text layer", title: "Title", add: addTitle },
@@ -172,7 +173,7 @@ function addLayer(store: StudioStore, action: Extract<StudioAction, { type: "ADD
   return store.layers().find((layer) => layer.id === id);
 }
 
-function place(comp: StudioComp, x: number, y: number, width: number, height: number): StudioLayerPatch {
+function place(comp: CompSize, x: number, y: number, width: number, height: number): StudioLayerPatch {
   return { x: Math.min(Math.max(0, x), comp.width - width), y: Math.min(Math.max(0, y), comp.height - height), width, height };
 }
 
@@ -240,32 +241,55 @@ function addLowerThird(store: StudioStore, comp: StudioComp): void {
   store.dispatch({ type: "SELECT_LAYER", id: bar.id, extend: true });
 }
 
+export function pillMetrics(comp: CompSize): { x: number; y: number; width: number; height: number; fontSize: number; padding: number; radius: number } {
+  const fontSize = Math.max(10, Math.round(comp.height * 0.028));
+  const padding = Math.max(4, Math.round(comp.height * 0.013));
+  // why: Inter's N, E and W advance 0.80, 0.60 and 1.00 em, so NEW needs 2.4 em of label; the extra tenth keeps the W off the edge.
+  const width = Math.round(fontSize * 2.5 + 2 * padding);
+  const height = Math.round(fontSize * 1.5 + 2 * padding);
+  return { ...place(comp, Math.round(comp.width / 2 - width / 2), Math.round(comp.height * 0.2 - height / 2), width, height), fontSize, padding, radius: height / 2 };
+}
+
+export function arrowMetrics(comp: CompSize): { x: number; y: number; width: number; height: number; strokeWidth: number } {
+  const width = Math.round(comp.width * 0.15);
+  const strokeWidth = Math.max(3, Math.round(comp.height / 135));
+  const height = ARROW_HEAD + strokeWidth;
+  return { ...place(comp, Math.round(comp.width / 2 - width / 2), Math.round(comp.height / 2 - height / 2), width, height), strokeWidth };
+}
+
 function addPill(store: StudioStore, comp: StudioComp): void {
-  const layer = addLayer(store, { type: "ADD_LAYER", kind: "badge", at: { x: comp.width / 2, y: Math.round(comp.height * 0.2) } });
+  const layer = addLayer(store, { type: "ADD_LAYER", kind: "badge" });
   if (layer === undefined) return;
+  const pill = pillMetrics(comp);
   store.dispatch({
     type: "UPDATE_LAYER",
     id: layer.id,
     patch: {
-      text: { text: "NEW", fontWeight: 800, color: "#06281c", fontSize: Math.round(comp.height * 0.028) },
-      box: { fill: "#34d399", stroke: null },
-      padding: Math.round(comp.height * 0.013),
+      x: pill.x,
+      y: pill.y,
+      width: pill.width,
+      height: pill.height,
+      text: { text: "NEW", fontWeight: 800, color: "#06281c", fontSize: pill.fontSize },
+      box: { fill: "#34d399", stroke: null, radius: pill.radius },
+      padding: pill.padding,
       transitionIn: fits(layer, PILL_IN),
     },
   });
 }
 
 function addArrow(store: StudioStore, comp: StudioComp): void {
-  const width = Math.round(comp.width * 0.15);
-  const height = Math.round(comp.width * 0.06);
   const layer = addLayer(store, { type: "ADD_LAYER", kind: "shape", shape: "arrow" });
   if (layer === undefined) return;
+  const arrow = arrowMetrics(comp);
   store.dispatch({
     type: "UPDATE_LAYER",
     id: layer.id,
     patch: {
-      ...place(comp, Math.round(comp.width / 2 - width / 2), Math.round(comp.height / 2 - height / 2), width, height),
-      box: { fill: null, stroke: "#a78bfa", strokeWidth: Math.max(3, Math.round(comp.height / 135)) },
+      x: arrow.x,
+      y: arrow.y,
+      width: arrow.width,
+      height: arrow.height,
+      box: { fill: null, stroke: "#a78bfa", strokeWidth: arrow.strokeWidth },
     },
   });
 }

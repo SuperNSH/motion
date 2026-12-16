@@ -163,13 +163,13 @@ export function snapMove(from: number, duration: number, edges: readonly number[
   return start !== from ? start : snapFrame(from + duration, edges, laneWidth, view, alt) - duration;
 }
 
-export function playheadX(frame: number, laneWidth: number, view: TimelineView): number {
+function playheadX(frame: number, laneWidth: number, view: TimelineView): number {
   return Math.round(clipX(frame, laneWidth, view));
 }
 
 function splitTargetsAtPlayhead(store: StudioStore): string[] {
   const frame = store.state().frame;
-  return store.selected().filter((layer) => frame > layer.from && frame < layer.from + layer.duration).map((layer) => layer.id);
+  return store.selected().filter((layer) => !layer.locked && frame > layer.from && frame < layer.from + layer.duration).map((layer) => layer.id);
 }
 
 export function splitAtPlayhead(store: StudioStore): void {

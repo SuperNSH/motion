@@ -84,6 +84,16 @@ async function ui4Shot(app: App, name: string): Promise<void> {
   }
 }
 
+async function ui6Shot(app: App, name: string): Promise<boolean> {
+  try {
+    await app.screenshot(`/tmp/nsh-native-pro-ui6-${name}.png`);
+    return true;
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
+    return false;
+  }
+}
+
 const close = (point: { x: number; y: number }, x: number, y: number): boolean => near(point.x, x, 1e-9) && near(point.y, y, 1e-9);
 const closeBox = (box: { left: number; top: number; right: number; bottom: number }, left: number, top: number, right: number, bottom: number): boolean =>
   [box.left, box.top, box.right, box.bottom].every((value, index) => near(value, [left, top, right, bottom][index], 1e-9));
@@ -710,6 +720,28 @@ test("resizing a keyframed layer from its w handle keeps the drawn position, and
   const title = app.layout("id:overlay-layer-2");
   expect(union).not.toBeNull();
   expect([near(union!.x, Math.min(shape!.x, title!.x), 0.51), near(union!.x + union!.width, Math.max(shape!.x + shape!.width, title!.x + title!.width), 0.51)]).toEqual([true, true]);
+});
+
+test("the group gizmo encloses a rotated member's drawn box, with its handles on that box", async () => {
+  const app = await stage();
+  await app.press("label:100% zoom");
+  await app.press("label:Add rotated rect");
+  await app.press("label:Add shape layer");
+  await app.keyboard.press("mod+a");
+  expect(text(app, "id:harness-selection")).toBe("layer-1,layer-2");
+  expect([layer(app, "1"), layer(app, "2").slice(0, 4)]).toEqual([[80, 50, 160, 80, 90], [115.2, 54, 89.6, 72]]);
+  const frameBox = app.layout("id:stage-frame")!;
+  const union = app.layout("id:gizmo-selection");
+  const shape = app.layout("id:gizmo-layer-2");
+  expect([union, shape].every((box) => box !== null)).toBe(true);
+  expect([near(union!.x, shape!.x, 1), near(union!.x + union!.width, shape!.x + shape!.width, 1)], "the union spans the shape's own box horizontally").toEqual([true, true]);
+  expect([union!.y - frameBox.y, union!.y + union!.height - frameBox.y], "and the rotated rect's drawn height, 10 to 170, not its base box's 50 to 130").toEqual([10, 170]);
+  const centre = (name: string): number[] => {
+    const handle = app.layout(`id:handle-selection-${name}`)!;
+    return [handle.x + handle.width / 2, handle.y + handle.height / 2];
+  };
+  expect([centre("nw"), centre("se")].flat().map((value, index) => near(value, [union!.x, union!.y, union!.x + union!.width, union!.y + union!.height][index], 2)), "the handles sit on that box's corners (the layout reports whole points)").toEqual([true, true, true, true]);
+  await ui6Shot(app, "group-rotated");
 });
 
 test("snapping reads the drawn box of a keyframed guide and of the dragged layer", async () => {

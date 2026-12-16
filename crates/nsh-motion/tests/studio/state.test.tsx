@@ -12,6 +12,7 @@ import {
 } from "../../../../tsx/native-studio-store.ts";
 import { PLAYBACK_RATES } from "../../../../tsx/playback.ts";
 import * as S from "../../../../tsx/native-studio-state.ts";
+import { clipOf } from "../../../../tsx/native-studio-stage.tsx";
 
 let checks = 0;
 function check(value: unknown): ReturnType<typeof expect> {
@@ -1604,7 +1605,65 @@ counted("a pasted clip lands inside the composition, with its keyframes and tran
   const fitted = layer("f", "shape", { from: 0, duration: 60, transitionIn: { kind: "wipe", duration: 6, easing: "linear" }, transitionOut: { kind: "blur", duration: 8, easing: "linear" } });
   const fittedCopied = S.reduceStudio(withLayers([fitted], { comps: [REEL, STILL, tiny], selectedIds: ["f"] }), { type: "COPY_SELECTED" });
   const inTinyWhole = layersOf(S.reduceStudio(S.reduceStudio(fittedCopied, { type: "SWITCH_COMP", id: "tiny" }), { type: "PASTE_CLIPBOARD" }))[0];
-  check([inTinyWhole.from, inTinyWhole.duration, inTinyWhole.transitionIn, inTinyWhole.transitionOut, inTinyWhole.keyframes.x, inTinyWhole.keyframes.y]).toEqual([0, 30, { kind: "wipe", duration: 6, easing: "linear" }, { kind: "blur", duration: 8, easing: "linear" }, undefined, undefined]);
+  check([inTinyWhole.from, inTinyWhole.duration, inTinyWhole.transitionIn, inTinyWhole.transitionOut, Object.keys(inTinyWhole.keyframes)]).toEqual([0, 30, { kind: "wipe", duration: 6, easing: "linear" }, null, []]);
+});
+
+counted("a clip pasted into a shorter composition is cut like TRIM_CLIP_END, so every kept frame draws as the source's", () => {
+  const short: S.StudioComp = { id: "short", width: 1920, height: 1080, fps: 30, duration: 30 };
+  const comp = { width: 1920, height: 1080 };
+  const pasteInto = (source: S.StudioLayer): S.StudioLayer => {
+    const copied = S.reduceStudio(withLayers([source], { comps: [REEL, STILL, short], selectedIds: [source.id] }), { type: "COPY_SELECTED" });
+    return layersOf(S.reduceStudio(S.reduceStudio(copied, { type: "SWITCH_COMP", id: "short" }), { type: "PASTE_CLIPBOARD" }))[0];
+  };
+  const drawsLikeTheSource = (piece: S.StudioLayer, source: S.StudioLayer, label: string): void => {
+    check([piece.from, piece.from + piece.duration]).toEqual([source.from, Math.min(source.from + source.duration, short.duration)]);
+    for (let frame = piece.from; frame < piece.from + piece.duration; frame++) {
+      const a = S.evalLayerAtFrame(piece, frame, comp);
+      const b = S.evalLayerAtFrame(source, frame, comp);
+      if (a === null || b === null) {
+        if ((a === null) !== (b === null)) throw new Error(`${label}: drawn at ${frame}: ${a === null} vs ${b === null}`);
+        continue;
+      }
+      for (const key of ["scale", "rotation", "opacity", "blur", "wipe", "iris"] as const) {
+        const x = a[key] as number | null;
+        const y = b[key] as number | null;
+        if (x === null || y === null ? x !== y : Math.abs(x - y) > 1e-9) throw new Error(`${label}: ${key} at ${frame}: ${x} vs ${y}`);
+      }
+      if (Math.abs(a.left - b.left - 16) > 1e-9 || Math.abs(a.top - b.top - 16) > 1e-9) throw new Error(`${label}: place at ${frame}`);
+    }
+  };
+  const at = (item: S.StudioLayer, frame: number): number[] => {
+    const placed = S.evalLayerAtFrame(item, frame, comp);
+    return placed === null ? [Number.NaN] : [placed.opacity, placed.blur];
+  };
+  const star = layer("star", "shape", { shape: "star", width: 120, height: 120, duration: 60, transitionOut: { kind: "blur", duration: 10, easing: "linear" } });
+  const starPiece = pasteInto(star);
+  check([starPiece.from, starPiece.duration, starPiece.transitionOut, Object.keys(starPiece.keyframes)]).toEqual([0, 30, null, []]);
+  check([20, 24, 28, 29].map((frame) => at(starPiece, frame))).toEqual([[1, 0], [1, 0], [1, 0], [1, 0]]);
+  drawsLikeTheSource(starPiece, star, "star");
+  const title = layer("title", "text", { duration: 40, transitionOut: { kind: "fade", duration: 8, easing: "easeInOut" } });
+  const titlePiece = pasteInto(title);
+  check([titlePiece.duration, titlePiece.transitionOut, Object.keys(titlePiece.keyframes)]).toEqual([30, null, []]);
+  check([24, 28, 29].map((frame) => at(titlePiece, frame))).toEqual([[1, 0], [1, 0], [1, 0]]);
+  drawsLikeTheSource(titlePiece, title, "title");
+  const keyed = { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 40, value: 500, easing: "linear" }] };
+  const clip = layer("clip", "shape", { from: 10, duration: 40, y: 324, keyframes: keyed, transitionOut: { kind: "slideUp", duration: 12, easing: "linear" } });
+  const clipPiece = pasteInto(clip);
+  check([clipPiece.from, clipPiece.duration, clipPiece.transitionOut, Object.keys(clipPiece.keyframes)]).toEqual([10, 20, null, ["x"]]);
+  check(clipPiece.keyframes.x?.map((keyframe) => [keyframe.frame, keyframe.value])).toEqual(Array.from({ length: 21 }, (_, frame) => [frame, 116 + 10 * frame]));
+  check([20, 25, 29].map((frame) => S.evalLayerAtFrame(clipPiece, frame, comp)?.top)).toEqual([340, 340, 340]);
+  drawsLikeTheSource(clipPiece, clip, "clip");
+  const straddle = layer("straddle", "shape", { from: 10, duration: 40, y: 324, keyframes: keyed, transitionOut: { kind: "slideUp", duration: 22, easing: "linear" } });
+  const straddlePiece = pasteInto(straddle);
+  check([straddlePiece.from, straddlePiece.duration, straddlePiece.transitionOut, Object.keys(straddlePiece.keyframes)]).toEqual([10, 20, null, ["x", "y", "opacity"]]);
+  check([straddlePiece.keyframes.y?.map((keyframe) => keyframe.frame), straddlePiece.keyframes.opacity?.map((keyframe) => keyframe.value)]).toEqual([[18, 19, 20], [1, 1, 1]]);
+  drawsLikeTheSource(straddlePiece, straddle, "straddle");
+  const fitted = layer("fitted", "shape", { from: 0, duration: 30, transitionIn: { kind: "wipe", duration: 6, easing: "linear" }, transitionOut: { kind: "blur", duration: 8, easing: "linear" } });
+  const fittedPiece = pasteInto(fitted);
+  check([fittedPiece.from, fittedPiece.duration, fittedPiece.transitionIn, fittedPiece.transitionOut, Object.keys(fittedPiece.keyframes)]).toEqual([0, 30, { kind: "wipe", duration: 6, easing: "linear" }, { kind: "blur", duration: 8, easing: "linear" }, []]);
+  drawsLikeTheSource(fittedPiece, fitted, "fitted");
+  check([S.reduceStudio(withLayers([layer("plain")], { comps: [REEL, STILL, short], selectedIds: ["plain"] }), { type: "DUPLICATE_SELECTED" }).documents.reel.layers[1].keyframes, Object.keys(pasteInto(layer("plain")).keyframes)]).toEqual([{}, []]);
+  check(Object.keys(pasteInto(layer("yonly", "shape", { keyframes: { y: [{ frame: 0, value: 5, easing: "linear" }] } })).keyframes)).toEqual(["y"]);
 });
 
 counted("split names stay unique", () => {
@@ -2264,7 +2323,8 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
     "alignItems: \"center\",\n        justifyContent: \"center\",",
     "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\", flexShrink: 0 }}>{\"NEW\"}</Text>",
     "const irisEnter = () => enter() * Math.hypot(60, 60);",
-    "clipPath: `inset(${60 - irisEnter()}px ${60 - irisEnter()}px ${60 - irisEnter()}px ${60 - irisEnter()}px round ${irisEnter()}px)`",
+    "const irisEnterRound = () => { const r = irisEnter(); const m = 60; return Math.max(0, r <= m ? r : (m * (Math.hypot(60, 60) - r)) / (Math.hypot(60, 60) - m)); };",
+    "clipPath: `inset(${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px round ${irisEnterRound()}px)`",
     "filter: `blur(${(1 - leave()) * 24}px)`",
     "<Star fill=\"#34d399\" cx={60} cy={60} outerRadius={60} innerRadius={27} points={5} stroke=\"none\" />",
     "<Arrow fill=\"none\" from={[0, 10]} to={[200, 10]} stroke=\"#a78bfa\" strokeWidth={4} cap=\"round\" join=\"round\" />",
@@ -2280,6 +2340,27 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
     check(tsx).toContain(needle);
   }
   check(tsx.match(/<Sequence /g)?.length).toBe(6);
+  const irisBadge: S.StudioLayer = {
+    ...S.defaultLayer("badge", "rect", 30),
+    id: "iris-badge",
+    name: "Iris badge",
+    text: { ...(S.defaultLayer("badge", "rect", 30).text as S.StudioTextStyle), text: "Iris badge" },
+    x: 870,
+    y: 196,
+    width: 180,
+    height: 40,
+    duration: 60,
+    transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
+  };
+  const reel = fixtureState().documents.reel;
+  const withBadge = S.exportStudioTsx(studio({ documents: { reel: { layers: [...reel.layers, irisBadge], markers: [] }, still: fixtureState().documents.still } }));
+  for (const needle of [
+    "const irisLeave = () => leave() * Math.hypot(90, 20);",
+    "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(90, 20); return Math.max(0, r <= m ? r : (m * (Math.hypot(90, 20) - r)) / (Math.hypot(90, 20) - m)); };",
+    "clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${90 - Math.min(90, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${90 - Math.min(90, irisLeave())}px round ${irisLeaveRound()}px)`",
+  ]) {
+    check(withBadge).toContain(needle);
+  }
   const component = (source: string, name: string): string => {
     const start = source.indexOf(`function ${name}()`);
     if (start < 0) throw new Error(`${name} is not exported`);
@@ -2299,6 +2380,18 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
   check(still).not.toContain("EASE");
   check(S.exportStudioTsx(studio())).toBe("export function StudioOverlay() {\n  return null;\n}\n");
   check(S.exportStudioTsx(state, "ghost")).toBe(S.EMPTY_OVERLAY_TSX);
+});
+
+counted("the stage's iris clip is continuous at both ends of the window: the exact circle to the smaller half, then the clamped box with a radius that falls to 0", () => {
+  const placed = (width: number, height: number, iris: number): S.PlacedLayer => ({ local: 0, left: 0, top: 0, width, height, rotation: 0, scale: 1, opacity: 1, blur: 0, wipe: null, iris });
+  check(clipOf(placed(180, 40, 48.6))).toBe("inset(0px 41.4px 0px 41.4px round 12.08px)");
+  check(clipOf(placed(180, 40, 12))).toBe("inset(8px 78px 8px 78px round 12px)");
+  check(clipOf(placed(180, 40, 92.19544457292888))).toBe("inset(0px 0px 0px 0px round 0px)");
+  check(clipOf(placed(40, 180, 30))).toBe("inset(60px 0px 60px 0px round 17.23px)");
+  check(clipOf(placed(120, 120, 82.1))).toBe("inset(0px 0px 0px 0px round 6.65px)");
+  check(clipOf(placed(120, 120, 30))).toBe("inset(30px 30px 30px 30px round 30px)");
+  check(clipOf(placed(120, 120, 100.5))).toBe("inset(0px 0px 0px 0px round 0px)");
+  check(clipOf(placed(180, 40, -8.3))).toBe("inset(20px 90px 20px 90px round 0px)");
 });
 
 counted("exportStudioTsx names odd ids, drops hidden layers and emits shadows for text and shapes", () => {

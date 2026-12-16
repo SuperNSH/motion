@@ -562,6 +562,48 @@ test("the keyframe value field shows a rounded value in a field wide enough, and
   expect(app.shows("text:x 60.5")).toBe(true);
 });
 
+test("a keyframe value typed with more than two decimals reads back rounded once committed, while the stored value keeps what was typed", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Keyframe x 0 to 300");
+  await app.press("label:Motion tab");
+  await app.clear("id:keyframe-value-x-30");
+  await app.type("id:keyframe-value-x-30", "0.30000000000000004");
+  expect(app.value("id:keyframe-value-x-30")).toBe("0.30000000000000004");
+  await app.submit("id:keyframe-value-x-30");
+  expect([app.value("id:keyframe-value-x-30"), has(app, "1", "kf:x=2,y=0")]).toEqual(["0.3", true]);
+  await app.press("label:Seek 30");
+  expect([app.shows("text:x 0.3"), has(app, "1", "eval:0.30000000000000004,")], "the header rounds, the key keeps the typed value").toEqual([true, true]);
+  await app.clear("id:keyframe-value-x-30");
+  await app.type("id:keyframe-value-x-30", "1.23456");
+  await app.submit("id:keyframe-value-x-30");
+  expect([app.value("id:keyframe-value-x-30"), has(app, "1", "eval:1.23456,")]).toEqual(["1.23", true]);
+});
+
+test("the Color section recolours the stroke a line or an arrow draws with, and keeps editing the fill of every other shape", async () => {
+  const app = await sidebar();
+  await app.press("label:Add shape layer");
+  await app.press("label:arrow shape");
+  expect([app.shows("text:#86AAFF"), styleField(app, "1", "stroke"), styleField(app, "1", "fill")], "an unfilled-stroke arrow reads the colour it draws with").toEqual([true, "null", "#86aaff"]);
+  await app.press("label:Color #fb7185");
+  expect([app.shows("text:#FB7185"), styleField(app, "1", "stroke"), styleField(app, "1", "fill")]).toEqual([true, "#fb7185", "#86aaff"]);
+  await app.press("label:line shape");
+  await app.press("label:Color #34d399");
+  expect([app.shows("text:#34D399"), styleField(app, "1", "stroke"), styleField(app, "1", "fill")]).toEqual([true, "#34d399", "#86aaff"]);
+  await app.press("label:rect shape");
+  await app.press("label:Color #f5b541");
+  expect([app.shows("text:#F5B541"), styleField(app, "1", "stroke"), styleField(app, "1", "fill")], "a rect edits its fill").toEqual([true, "#34d399", "#f5b541"]);
+  await app.press("label:ellipse shape");
+  await app.press("label:Color #2dd4bf");
+  expect([styleField(app, "1", "stroke"), styleField(app, "1", "fill")]).toEqual(["#34d399", "#2dd4bf"]);
+  await app.press("label:star shape");
+  await app.press("label:Color #a78bfa");
+  expect([styleField(app, "1", "stroke"), styleField(app, "1", "fill")]).toEqual(["#34d399", "#a78bfa"]);
+  await app.press("label:triangle shape");
+  await app.press("label:Color #f97316");
+  expect([styleField(app, "1", "stroke"), styleField(app, "1", "fill")]).toEqual(["#34d399", "#f97316"]);
+});
+
 test("the Layers tab keeps the align icons and a selected layer's reorder icons on one row each", async () => {
   const app = await sidebar();
   await app.press("label:Add text layer");

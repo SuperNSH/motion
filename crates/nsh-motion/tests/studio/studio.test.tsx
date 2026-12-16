@@ -1,6 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
 const SCROLLBAR_ROOM = 8;
-import { saveStatusText } from "../../../../tsx/native-studio.tsx";
+import { arrowMetrics, pillMetrics, saveStatusText } from "../../../../tsx/native-studio.tsx";
 import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 import type { StudioStore } from "../../../../tsx/native-studio-store.ts";
 import { INK } from "../../../../tsx/native-studio-ui.tsx";
@@ -199,14 +199,28 @@ test("Add a badge layer drops a green pill above the centre with a pop as one un
   await app.press("label:Add a badge layer");
   expect([app.count("id:clip-layer-1"), app.value("id:inspector-name")]).toEqual([1, "Badge 1"]);
   expect(app.value("id:inspector-text")).toBe("NEW");
-  expect([...box(app), insideComp(app), num(app, "padding")]).toEqual([70, 16, 180, 40, true, 2]);
+  expect([...box(app), insideComp(app), num(app, "padding"), num(app, "radius")]).toEqual([144, 25, 33, 23, true, 4, 11.5]);
+  expect(app.layout("id:overlay-layer-1")!.width, "no box over 40 % of the width").toBeLessThanOrEqual(FRAME_WIDTH * 0.4);
   await seekFrame(app, 20);
   expect(app.count("id:overlay-badge-label-layer-1"), "the pill shows once its pop is done").toBe(1);
-  expect([num(app, "font-size"), selected(app, "Weight 800"), app.shows("text:#06281C"), app.count("label:Transition in scalePop 12f")]).toEqual([5, true, true, 1]);
+  expect([num(app, "font-size"), selected(app, "Weight 800"), app.shows("text:#06281C"), app.count("label:Transition in scalePop 12f")]).toEqual([10, true, true, 1]);
   await app.press("label:Project tab");
   const tsx = text(app, "id:tsx-preview");
-  expect([tsx.includes('backgroundColor: "#34d399"'), tsx.includes("padding: 2")], "the pill's fill and padding in the exported TSX").toEqual([true, true]);
+  expect([tsx.includes('backgroundColor: "#34d399"'), tsx.includes("padding: 4"), tsx.includes("borderRadius: 11.5")], "the pill's fill, padding and radius in the exported TSX").toEqual([true, true, true]);
   await undoRevertsTheWholePreset(app, 1);
+});
+
+test("the Pill and the Arrow presets size from the composition: a 1080p pill hugs its text, a small composition keeps both proportionate", () => {
+  const hd = pillMetrics({ width: 1920, height: 1080 });
+  expect([hd.width, hd.height, hd.fontSize, hd.padding, hd.radius]).toEqual([103, 73, 30, 14, 36.5]);
+  expect([hd.x + hd.width / 2, hd.y + hd.height / 2]).toEqual([960.5, 216.5]);
+  expect(hd.width).toBeLessThanOrEqual(1920 * 0.1);
+  const small = pillMetrics({ width: 320, height: 180 });
+  expect([small.x, small.y, small.width, small.height, small.fontSize, small.padding, small.radius]).toEqual([144, 25, 33, 23, 10, 4, 11.5]);
+  expect(small.width).toBeLessThanOrEqual(320 * 0.4);
+  const arrow = arrowMetrics({ width: 1920, height: 1080 });
+  expect([arrow.x, arrow.y, arrow.width, arrow.height, arrow.strokeWidth]).toEqual([816, 524, 288, 32, 8]);
+  expect(arrowMetrics({ width: 320, height: 180 })).toEqual({ x: 136, y: 77, width: 48, height: 27, strokeWidth: 3 });
 });
 
 test("Add an Arrow drops a violet outlined arrow across the centre as one undo step", async () => {
@@ -214,12 +228,35 @@ test("Add an Arrow drops a violet outlined arrow across the centre as one undo s
   await seekFrame(app, 10);
   await app.press("label:Add an Arrow");
   expect([app.count("id:clip-layer-1"), app.count("id:shape-layer-1"), app.count("id:overlay-text-layer-1"), selected(app, "arrow shape")]).toEqual([1, 0, 0, true]);
-  expect([...box(app), insideComp(app), num(app, "stroke"), selected(app, "Shape filled")]).toEqual([136, 81, 48, 19, true, 3, false]);
+  expect([...box(app), insideComp(app), num(app, "stroke"), selected(app, "Shape filled")]).toEqual([136, 77, 48, 27, true, 3, false]);
+  expect(text(app, "id:h-value"), "the box hugs the 24-pt head and its stroke").toBe("27");
   expect(app.count("label:Transition in fade 10f")).toBe(0);
   await app.press("label:Project tab");
   const tsx = text(app, "id:tsx-preview");
   expect([tsx.includes('stroke="#a78bfa"'), tsx.includes("strokeWidth={3}")], "the arrow's stroke in the exported TSX").toEqual([true, true]);
   await undoRevertsTheWholePreset(app, 1);
+});
+
+test("the Arrow preset recolours: the Color section reads and edits the stroke a line or arrow draws with", async () => {
+  const app = await studio();
+  await seekFrame(app, 24);
+  await app.press("label:Add an Arrow");
+  expect([app.shows("text:#A78BFA"), app.shows("text:#000000"), app.accessibility("label:Shape filled")?.checked], "the readout is the stroke the arrow draws with").toEqual([true, false, "false"]);
+  const real = await onRealHost(app);
+  if (real) await app.screenshot("/tmp/nsh-native-pro-ui6-arrow-colour-before.png");
+  await app.press("label:Color #fb7185");
+  expect([app.shows("text:#FB7185"), app.accessibility("label:Shape filled")?.checked, app.shows("text:#A78BFA")]).toEqual([true, "false", false]);
+  await app.press("label:Project tab");
+  const tsx = text(app, "id:tsx-preview");
+  expect([tsx.includes('stroke="#fb7185"'), tsx.includes('stroke="#a78bfa"'), tsx.includes('fill="none"')], "the exported arrow draws the new stroke").toEqual([true, false, true]);
+  if (real) {
+    await app.press("label:Style tab");
+    await app.wait(200);
+    await app.screenshot("/tmp/nsh-native-pro-ui6-arrow-colour-after.png");
+  }
+  await app.press("label:Style tab");
+  await app.press("label:Color #a78bfa");
+  expect([app.shows("text:#A78BFA"), app.accessibility("label:Shape filled")?.checked]).toEqual([true, "false"]);
 });
 
 test("a preset whose fade does not fit the remaining frames keeps no transition", async () => {
@@ -502,4 +539,13 @@ test("the shortcuts overlay lists every binding once, in its four groups", () =>
   expect([...listed].sort(), "every binding is listed and every listed key is bound").toEqual(boundShortcuts().sort());
   expect(new Set(listed).size).toBe(listed.length);
   expect(SHORTCUT_HELP.flatMap((group) => group.entries).find((entry) => entry.text === "Split at playhead")?.keys).toEqual(["mod+shift+k"]);
+});
+
+test("the shortcuts overlay names the tabs as the sidebar does: Style to Project, never Inspector", async () => {
+  const app = await studio();
+  await app.keyboard.press("shift+/");
+  expect(app.count("id:shortcuts-modal")).toBe(1);
+  const texts = app.texts();
+  expect([texts.includes("Style to Project"), texts.some((t) => t.startsWith("Inspector to"))]).toEqual([true, false]);
+  for (const tab of ["Style", "Motion", "Layers", "Project"]) expect(app.count(`label:${tab} tab`), tab).toBe(1);
 });

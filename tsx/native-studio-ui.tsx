@@ -234,6 +234,7 @@ export function NumberField(props: { id: string; label: string; name?: string; v
       if (Number(untracked(draft)) !== current) draft.set(displayNumber(current));
     });
   });
+  const reseed = (): void => draft.set(displayNumber(props.value()));
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6, ...disabled(props.disabled ?? false) }}>
       <Text style={{ width: 52, color: INK.muted, fontSize: 11, numberOfLines: 1, ...TABULAR }}>{props.label}</Text>
@@ -247,11 +248,13 @@ export function NumberField(props: { id: string; label: string; name?: string; v
           draft.set(e.value);
           const parsed = Number(e.value);
           if (e.value.trim() === "" || !Number.isFinite(parsed)) return;
-          let next = props.integer ? Math.round(parsed) : Math.round(parsed * 100) / 100;
+          let next = props.integer ? Math.round(parsed) : parsed;
           if (props.min !== undefined) next = Math.max(props.min, next);
           if (props.max !== undefined) next = Math.min(props.max, next);
           props.onChange(next);
         }}
+        onBlur={reseed}
+        onSubmit={reseed}
       />
     </View>
   );
