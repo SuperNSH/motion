@@ -108,8 +108,22 @@ Five OFL families ship inside `nsh-render` and render identically offline on eve
 
 ## 5. LAN Studio & Embedded Player
 
-- **`nsh-motion preview --exact ENTRY [--host 0.0.0.0] [--port N] [--no-open] [--system-fonts] [--motion-blur N]`:** Serves exact renderer frames, interactive `<Sequence name>` + audio/video timeline, waveform, filmstrip, schema-generated props form, layer inspector (`i`), console tab, and in-browser export over HTTP (zero external requests). Use `--host 0.0.0.0` to inspect on phones/tablets over LAN (anyone on the LAN can trigger renders/save props).
-- **Keys:** `space` play/pause, `,`/`.` or arrows step 1 f (`shift` + arrows = 1 s), `[`/`]`/`\` in/out range, `l` loop, `m` mute, `c` checkerboard, `g` safe areas, `i` layer inspect, `+`/`-`/`0` zoom.
+- **`nsh-motion preview --exact ENTRY [--host 0.0.0.0] [--port N] [--no-open] [--system-fonts] [--motion-blur N]`:** Serves exact renderer frames, interactive `<Sequence name>` + audio/video timeline with Studio layer clips, waveform, filmstrip, schema-generated props form, layer inspect (`Y`), console tab, and in-browser export over HTTP (zero external requests). The inspector has Edit, Props & Theme, Layers and QA & Export tabs; `?` lists the keys. Use `--host 0.0.0.0` to inspect on phones/tablets over LAN (anyone on the LAN can trigger renders/save props).
+- **Tools:** `V` = select, `T` = text, `R` = shape, `H` = hand, `C` = razor, `Y` = inspect (click the frame to select a composition layer).
+- **Transport:** `Space` = play or pause, `J` `K` `L` = shuttle reverse, pause, forward (press again to double the speed), `,` `.` = previous and next frame, `<` `>` = one second back and forward, `Home` `End` = first and last frame.
+- **Arrows:** `←` `→` `↑` `↓` = nudge 1 px with a Studio layer selected, otherwise step 1 frame; `Shift` + arrows = nudge 10 px or step 10 frames; `Alt` + arrows = nudge 1 px whatever the focus; `Alt+Shift+↑` `↓` = nudge 10 px (`Alt+Shift+←` `→` steps keyframes).
+- **Marks:** `I` `O` = mark in and mark out, `Shift+I` `Shift+O` = go to the in point, to the out point, `\` = clear the marks, `Alt+\` = loop the range.
+- **Markers:** `M` = add a marker at the playhead, or remove the one under it, `Shift+M` `Alt+M` = next and previous marker, double-click = label; drag moves one, right-click or `Alt`+click deletes it.
+- **Sound:** `U` = mute.
+- **View:** `B` `G` = checkerboard and safe areas, `Shift+G` = pixel grid, `N` = snap, `F` = full screen, hold `Space` and drag = pan the canvas, `Shift+0` `Shift+1` `Shift+2` = fit, 100 %, 200 %, `Ctrl/Cmd` + wheel = zoom the canvas around the pointer, pinch = zoom.
+- **Timeline zoom:** `+` `-` `0` = zoom in, out, to fit; `Ctrl/Cmd` + wheel = zoom around the pointer.
+- **Selection:** click = select, `Shift`+click = add or remove, drag = marquee on the canvas or the timeline (Shift adds), `Ctrl/Cmd+A` = every Studio layer, `Shift+Ctrl/Cmd+A` = none, `Esc` = clear the selection, close popovers, leave the mode.
+- **Arrange:** `]` `[` = bring forward, send backward, `Shift+]` `Shift+[` = bring to front, send to back.
+- **Edit:** `Ctrl/Cmd+C` `X` `V` = copy, cut, paste (16 px down and right), `Ctrl/Cmd+D` = duplicate, `Ctrl/Cmd+Z` `Shift+Ctrl/Cmd+Z` `Ctrl+Y` = undo, redo, redo, `S` = split the selected Studio layers at the playhead, `Ctrl/Cmd+S` = save the Studio layers to the sidecar, `Ctrl/Cmd+E` = open the render dialog, `Enter` = edit the text of a text or badge layer, `Delete` `Backspace` = delete the selection, or the active keyframe.
+- **Align (2 or more layers):** `Ctrl/Cmd+Shift+arrows` = align left, right, top, bottom, `Ctrl/Cmd+Shift+X` `Y` = centre horizontally, vertically, `Ctrl/Cmd+Shift+H` `V` = distribute horizontally, vertically.
+- **Keyframes:** `Alt+Shift+←` `→` = previous and next keyframe of the primary layer, click = activate a diamond, drag = move it, `Delete` `Esc` = delete the active keyframe, clear the active diamond.
+- **Help:** `?` = show or hide the key list.
+- **Studio layers:** The top bar's Text, Shape, Badge and Image buttons add layers over the composition: text, badge, rect, ellipse, triangle, star, line, arrow or an image from the project, with presets (Title, Subtitle, Caption, Lower third, Pill; Card, Glass card, Ellipse, Arrow, Line, Logo). Each takes keyframes on x, y, scale, rotation and opacity (linear, easeIn, easeOut, easeInOut, spring), in and out transitions, blend, blur and shadow. `Ctrl/Cmd+S` saves them to `<entry>.studio.json`; `nsh-motion render|still|frames <entry> --studio <entry>.studio.json` paints them, and Copy TSX bakes them into a TSX module (`StudioOverlay`).
 - **Embedded player (`nsh-motion/player`):** `<Player component width height fps durationInFrames controller? inputProps? inFrame? outFrame? loop? clickToPlay? spaceKey? onFrame? onEnded? />`, `<Thumbnail frame ... />`, and `createPlayerController()`.
 
 ## 6. Templates (`nsh-motion init`)
