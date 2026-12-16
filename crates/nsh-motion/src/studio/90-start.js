@@ -5,7 +5,7 @@ function setupTools() {
     node.addEventListener("click", () => setTool(tool));
   });
   $("add-text").addEventListener("click", () => {
-    const layer = addLayer("text", null);
+    const layer = addLayer("text", null, null, true);
     if (layer) openInlineEditor(layer.id);
   });
   $("add-text-menu").addEventListener("click", (event) => {
@@ -18,7 +18,7 @@ function setupTools() {
     openMenu($("add-shape-menu"), presetMenuItems("shape"));
   });
   $("add-badge").addEventListener("click", () => {
-    const layer = addLayer("badge", null);
+    const layer = addLayer("badge", null, null, true);
     if (layer) openInlineEditor(layer.id);
   });
   $("topbar-more").addEventListener("click", (event) => {
@@ -210,7 +210,8 @@ function setupControls() {
   });
   $("fullscreen").addEventListener("click", toggleFullscreen);
   document.addEventListener("fullscreenchange", () => {
-    $("fullscreen").textContent = document.fullscreenElement ? "Exit full screen" : "Full screen";
+    $("fullscreen").title = document.fullscreenElement ? "Exit full screen (F or Esc)" : "Full screen (F)";
+    $("fullscreen").setAttribute("aria-label", document.fullscreenElement ? "Exit full screen" : "Full screen");
     if (!document.fullscreenElement) $("fs-transport").classList.remove("show");
     layoutCanvas();
   });
@@ -253,7 +254,12 @@ function setupControls() {
   ["qa-every", "qa-safe", "qa-caption", "qa-live"].forEach((id) => {
     $(id).addEventListener("change", () => {
       if (id === "qa-live" && !$("qa-live").checked) return;
-      if (check.pair !== null && check.state !== "running") runCheck();
+      if (check.pair === null) return;
+      if (checkBusy()) {
+        check.rerun = true;
+        return;
+      }
+      runCheck();
     });
   });
   $("qa-severity").addEventListener("change", renderFindings);
@@ -303,17 +309,22 @@ function setupDock() {
     const startHeight = $("timeline").getBoundingClientRect().height;
     splitter.setPointerCapture(event.pointerId);
     splitter.classList.add("dragging");
+    const wasPinned = app.dockPinned;
+    let moved = false;
     const move = (e) => {
+      moved = true;
+      app.dockPinned = true;
       app.dockHeight = Math.round(clamp(startHeight + (startY - e.clientY), 120, window.innerHeight - 240));
       document.documentElement.style.setProperty("--dock", app.dockHeight + "px");
     };
     const up = () => {
-      app.dockPinned = true;
+      if (!moved) app.dockPinned = wasPinned;
       splitter.classList.remove("dragging");
       storeValue("studio.dock", app.dockHeight);
       splitter.removeEventListener("pointermove", move);
       splitter.removeEventListener("pointerup", up);
       splitter.removeEventListener("pointercancel", up);
+      applyDockHeight();
       layoutCanvas();
     };
     splitter.addEventListener("pointermove", move);
@@ -334,7 +345,8 @@ function timelineContentHeight() {
 function applyDockHeight() {
   const fallback = app.tracks.length ? "clamp(200px, 34vh, 340px)" : "clamp(150px, 26vh, 260px)";
   const wanted = app.dockHeight ? app.dockHeight + "px" : fallback;
-  document.documentElement.style.setProperty("--dock", app.dockPinned ? wanted : "min(" + wanted + ", max(120px, " + timelineContentHeight() + "px))");
+  const pinned = app.dockPinned && app.dockHeight !== null;
+  document.documentElement.style.setProperty("--dock", pinned ? wanted : "min(" + wanted + ", max(120px, " + timelineContentHeight() + "px))");
 }
 
 function start() {

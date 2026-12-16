@@ -1,7 +1,7 @@
 const MAX_EDITS_BYTES = 2 * 1024 * 1024 - 4096;
 const NUDGE_RESET_MS = 500;
 const WIRE_DEFAULTS = { blend: "normal", blur: 0, backdropBlur: 0, fontStyle: "normal", textTransform: "none", textDecoration: "none", starPoints: 5, starInner: 0.45, headLength: 24, headAngle: 30, fit: "fill" };
-const TEXT_LABELS = ["Edit Text", "Font", "Text", "Badge"];
+const TEXT_LABELS = ["Edit Text", "Font", "Text", "Badge", "Add background", "Remove background"];
 
 const studio = {
   state: null,
@@ -15,7 +15,7 @@ const studio = {
   measured: {},
   orphaned: [],
   clipboard: null,
-  lastAddedId: null,
+  provisional: null,
   copiedFromTsx: null,
   lastPost: null
 };
@@ -24,7 +24,6 @@ function editsVersion() { return studio.state ? studio.state.version : 0; }
 function contractReady() { return !!(studio.state && studio.state.history && Array.isArray(studio.state.history.entries)); }
 function editsLoaded() { return studio.state !== null; }
 function editsBusy() { return !!studio.inflight || !!studio.pending || studio.scheduled; }
-function lastGestureKey() { return studio.pending ? studio.pending.coalesce : studio.lastPost ? studio.lastPost.coalesce : null; }
 
 function newLayerId() {
   let id = "";
@@ -54,7 +53,7 @@ function defaultLayer(kind, box) {
   return Object.assign(base, text, { text: "Badge", fontSize: 20, fontWeight: 600, align: "center", color: "#0b0d11", fill: "#ffffff", stroke: null, strokeWidth: 0, radius: 8, padding: 16 });
 }
 
-function addLayer(kind, box, extra) {
+function addLayer(kind, box, extra, edit) {
   const c = current();
   if (!c) return null;
   const rect = box || { x: (c.width - defaultSize(kind).width) / 2, y: (c.height - defaultSize(kind).height) / 2, width: defaultSize(kind).width, height: defaultSize(kind).height };
@@ -67,11 +66,22 @@ function addLayer(kind, box, extra) {
     setStatus("This server does not accept image layers", "bad", true);
     return null;
   }
-  studio.lastAddedId = layer.id;
-  studio.mutate("Add " + layer.name, (doc) => { doc.layers.push(layer); }, studio.beginGesture("add"));
+  if (edit) {
+    studio.doc.layers.push(layer);
+    studio.provisional = { id: layer.id, label: "Add " + layer.name, key: studio.beginGesture("add") };
+    afterEdit();
+  } else {
+    studio.mutate("Add " + layer.name, (doc) => { doc.layers.push(layer); }, studio.beginGesture("add"));
+  }
   selectStudio([layer.id], layer.id);
   setTab("edit");
   return layer;
+}
+
+function discardProvisionalLayer(id) {
+  studio.doc.layers = studio.doc.layers.filter((layer) => layer.id !== id);
+  selectStudio(sel.ids.filter((other) => other !== id), sel.primary === id ? null : sel.primary);
+  afterEdit();
 }
 
 const ADD_PRESETS = {
@@ -123,7 +133,7 @@ function addPreset(group, preset) {
     });
     return;
   }
-  const layer = addLayer(preset.kind, preset.box(c), preset.fields(c));
+  const layer = addLayer(preset.kind, preset.box(c), preset.fields(c), preset.edit);
   if (layer && preset.edit) openInlineEditor(layer.id);
 }
 
@@ -161,9 +171,13 @@ function duplicateLayers(ids) {
   return created;
 }
 
+function deletedLabel(layers) { return layers.length === 1 ? "Deleted " + layers[0].name : "Deleted " + layers.length + " layers"; }
+
 function removeLayers(ids, label) {
   if (!ids.length) return;
+  const layers = ids.map(layerById).filter(Boolean);
   studio.mutate(label, (doc) => { doc.layers = doc.layers.filter((layer) => !ids.includes(layer.id)); }, studio.beginGesture(label === "Cut" ? "cut" : "delete"));
+  if (label === "Delete") setStatus(deletedLabel(layers), "ok");
 }
 
 function splitLayerDocument(id, frame) {
@@ -239,6 +253,14 @@ studio.gestureKey = (prefix) => {
   return key;
 };
 studio.mutate = (label, mutate, coalesce) => {
+  if (studio.provisional) {
+    const pending = studio.provisional;
+    studio.provisional = null;
+    if (layerById(pending.id)) {
+      studio.pending = { label: pending.label, coalesce: pending.key };
+      postEdits();
+    }
+  }
   mutate(studio.doc);
   studio.pending = { label, coalesce: coalesce || null };
   if (!studio.scheduled) {
@@ -365,7 +387,7 @@ function rollbackEdits(message, refused) {
     const confirmedMarkers = (studio.state.document && studio.state.document.markers) || [];
     if (refused.markers && !sameJson(refused.markers, confirmedMarkers)) studio.doc.markers = copyObject(confirmedMarkers);
   }
-  if (studio.lastAddedId && !layerById(studio.lastAddedId)) studio.lastAddedId = null;
+  if (studio.provisional && !layerById(studio.provisional.id)) studio.provisional = null;
   const ids = new Set(studio.doc.layers.map((layer) => layer.id));
   if (sel.ids.some((id) => !ids.has(id))) selectStudio(sel.ids.filter((id) => ids.has(id)), ids.has(sel.primary) ? sel.primary : null);
   if (activeDiamond && !layerById(activeDiamond.id)) setActiveDiamond(null);

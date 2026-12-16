@@ -129,12 +129,12 @@
 .gradient-stop input[type="range"] { accent-color: var(--accent); margin: 0; }
 .gradient-stop .at { font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--muted); text-align: right; }
 .gradient-stop .btn.icon { width: 22px; height: 22px; }
-.kf-table { display: grid; grid-template-columns: 22px 70px 1fr 92px 24px; gap: 4px 6px; align-items: center; margin-bottom: 6px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--sunken); }
+.kf-table { display: grid; grid-template-columns: 64px minmax(0, 1fr) 92px 24px; gap: 4px 6px; align-items: center; margin-bottom: 6px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--sunken); }
 .kf-table .kf-head { color: var(--faint); font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; }
-.kf-table .kf-prop { display: inline-flex; align-items: center; gap: 4px; color: var(--text); font-size: 11px; font-weight: 600; }
+.kf-table .kf-prop { grid-column: 1 / -1; display: inline-flex; align-items: center; gap: 4px; color: var(--text); font-size: 11px; font-weight: 600; }
 .kf-table .kf-prop i { width: 8px; height: 8px; transform: rotate(45deg); background: var(--c); border-radius: 1px; }
 .kf-table input[type="number"], .kf-table select { height: 22px; border-radius: 5px; border: 1px solid var(--line-2); background: var(--panel-2); padding: 0 5px; min-width: 0; width: 100%; font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; color: var(--text); color-scheme: dark; }
-.kf-table tr.selected, .kf-table .selected input, .kf-table .selected select { border-color: var(--select); }
+.kf-table input.selected, .kf-table select.selected { border-color: var(--select); }
 .kf-table .btn.icon { width: 22px; height: 22px; }
 .kf-table .kf-add { grid-column: 1 / -1; justify-self: start; height: 22px; font-size: 11px; padding: 0 8px; }
 .studio-layers { display: flex; flex-direction: column; gap: 2px; }

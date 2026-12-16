@@ -492,12 +492,11 @@ function startPinch(event) {
   const points = Array.from(POINTERS.values());
   const a = points[0];
   const b = points[1];
-  const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
   if (canvasGesture) {
     endCanvasGesture();
     canvasGesture = null;
   }
-  beginCanvasGesture("pinch", { pointerId: event.pointerId, key: null, startDist: Math.hypot(a.x - b.x, a.y - b.y), startZoom: displayFactor(), mid });
+  beginCanvasGesture("pinch", { pointerId: event.pointerId, key: null, startDist: Math.hypot(a.x - b.x, a.y - b.y), startZoom: displayFactor() });
 }
 
 function drawRubberBand(a, b) {
@@ -713,7 +712,7 @@ function finishCreate() {
   }
   const round = (value) => roundPoints(value, false, g.alt);
   box = { x: round(box.x), y: round(box.y), width: round(box.width), height: round(box.height) };
-  const layer = addLayer(g.layerKind, box);
+  const layer = addLayer(g.layerKind, box, null, g.layerKind === "text");
   setTool("select");
   if (layer && g.layerKind === "text") openInlineEditor(layer.id);
 }
@@ -781,9 +780,10 @@ function deleteSelection() {
     setStatus(skippedLocks(layers.length), "bad");
     return;
   }
-  if (layers.length > removable.length) setStatus(skippedLocks(layers.length - removable.length), "");
+  const skipped = layers.length - removable.length;
   const removed = new Set(removable.map((layer) => layer.id));
   studio.remove(Array.from(removed));
+  if (skipped) setStatus(skippedLocks(skipped) + "; " + deletedLabel(removable), "");
   selectStudio(sel.ids.filter((id) => !removed.has(id)), removed.has(sel.primary) ? null : sel.primary);
 }
 
@@ -978,11 +978,11 @@ function openInlineEditor(id) {
   if (!sel.ids.includes(layer.id)) selectStudio([layer.id], layer.id);
   if (app.playing) pause();
   const area = $("inline-editor");
-  const fresh = layer.id === studio.lastAddedId && !!lastGestureKey();
+  const fresh = !!studio.provisional && studio.provisional.id === layer.id;
   area.dataset.layerId = layer.id;
   area.dataset.original = layer.text;
   area.dataset.sizes = JSON.stringify([layer.width, layer.height]);
-  area.dataset.key = fresh ? lastGestureKey() : studio.beginGesture("edit-text");
+  area.dataset.key = fresh ? studio.provisional.key : studio.beginGesture("edit-text");
   area.value = layer.text;
   area.hidden = false;
   app.hideLayer = layer.id;
@@ -1057,8 +1057,9 @@ function closeInlineEditor(commit) {
   const original = area.dataset.original;
   const sizes = JSON.parse(area.dataset.sizes);
   const text = area.value;
-  const fresh = id === studio.lastAddedId;
+  const provisional = studio.provisional && studio.provisional.id === id ? studio.provisional : null;
   const layer = layerById(id);
+  studio.provisional = null;
   area.hidden = true;
   area.value = "";
   delete area.dataset.layerId;
@@ -1071,22 +1072,20 @@ function closeInlineEditor(commit) {
     layer.width = sizes[0];
     layer.height = sizes[1];
   }
-  if (fresh && (!commit || !text.length)) {
-    if (layer) {
-      studio.remove([id]);
-      selectStudio(sel.ids.filter((other) => other !== id), sel.primary === id ? null : sel.primary);
-      setStatus("Layer removed", "");
-    }
+  if (provisional && (!commit || !text.length)) {
+    discardProvisionalLayer(provisional.id);
+    setStatus("Layer removed", "");
+  } else if (provisional && layer) {
+    commitInlineText(layer, text, provisional.key, provisional.label);
   } else if (layer && commit && text !== original) {
-    commitInlineText(layer, text, key);
+    commitInlineText(layer, text, key, "Edit Text");
   }
-  studio.lastAddedId = null;
   layoutGizmo();
   ensureFrame();
 }
 
-function commitInlineText(layer, text, key) {
-  studio.mutate("Edit Text", (doc) => {
+function commitInlineText(layer, text, key, label) {
+  studio.mutate(label, (doc) => {
     const target = doc.layers.find((item) => item.id === layer.id);
     if (!target) return;
     target.text = text;
@@ -1192,7 +1191,7 @@ function loadLayers(point) {
   const c = current();
   if (!c || app.version === null || (!point && !layersWanted())) return;
   const key = app.version + "|" + c.id + "|" + app.frame;
-  if (!point && app.layersKey === key) return;
+  if (!point && app.layersKey === key && app.pendingNodeName === null) return;
   if (app.layersRequest) app.layersRequest.abort();
   const controller = new AbortController();
   app.layersRequest = controller;
@@ -1226,10 +1225,19 @@ function loadLayers(point) {
 
 function findNodeForTrack(name) {
   const nodes = app.layersTree ? app.layersTree.nodes : [];
-  const byText = nodes.find((node) => node.text === name);
-  if (byText) return byText.id;
-  const groups = nodes.filter((node) => node.kind === "group" && node.depth === 1);
-  return groups.length ? groups[0].id : null;
+  const whole = nodes.find((node) => node.text === name);
+  if (whole) return whole.id;
+  const parts = String(name).split(" / ").map((part) => part.trim()).filter(Boolean);
+  for (let i = 0; i < parts.length; i++) {
+    const exact = nodes.find((node) => node.text === parts[i]);
+    if (exact) return exact.id;
+  }
+  for (let i = 0; i < parts.length; i++) {
+    const prefix = parts[i].replace(/…$/, "");
+    const partial = nodes.find((node) => node.text && node.text.startsWith(prefix));
+    if (partial) return partial.id;
+  }
+  return null;
 }
 
 function selectTrackNode(name) {
@@ -1479,6 +1487,12 @@ function setupPreview() {
     const handle = event.target.closest("[data-handle]");
     if (app.tool === "select" && handle && hasStudioSelection()) {
       const name = handle.dataset.handle;
+      if (name === "move" && event.shiftKey) {
+        const own = layerById($("gizmo").dataset.layerId);
+        const hit = own && pointInLayer(own, point.x, point.y, app.frame) ? own : hitLayer(point);
+        if (hit) toggleStudioInSelection(hit.id);
+        return;
+      }
       if (name === "rotate") startRotate(event);
       else if (name === "move") startMove(event, primaryLayer());
       else startResize(event, name);
@@ -1498,8 +1512,10 @@ function setupPreview() {
     }
     const hit = hitLayer(point);
     if (hit) {
-      if (event.shiftKey) toggleStudioInSelection(hit.id);
-      else if (!sel.ids.includes(hit.id)) selectStudio([hit.id], hit.id);
+      if (event.shiftKey) {
+        toggleStudioInSelection(hit.id);
+        if (!sel.ids.includes(hit.id)) return;
+      } else if (!sel.ids.includes(hit.id)) selectStudio([hit.id], hit.id);
       startMove(event, hit);
       return;
     }
@@ -1517,7 +1533,13 @@ function setupPreview() {
       const points = Array.from(POINTERS.values());
       if (points.length < 2) return;
       const dist = Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
-      const mid = { x: (points[0].x + points[1].x) / 2 - viewport.getBoundingClientRect().left, y: (points[0].y + points[1].y) / 2 - viewport.getBoundingClientRect().top };
+      if (g.startDist < 1) {
+        if (dist < 1) return;
+        g.startDist = dist;
+        g.startZoom = displayFactor();
+      }
+      const rect = viewport.getBoundingClientRect();
+      const mid = { x: (points[0].x + points[1].x) / 2 - rect.left, y: (points[0].y + points[1].y) / 2 - rect.top };
       setZoom(clamp(g.startZoom * (dist / g.startDist), 0.05, 16), mid);
       return;
     }
@@ -1550,6 +1572,9 @@ function setupPreview() {
   };
   viewport.addEventListener("pointerup", end);
   viewport.addEventListener("pointercancel", end);
+  const forget = (event) => { POINTERS.delete(event.pointerId); };
+  window.addEventListener("pointerup", forget);
+  window.addEventListener("pointercancel", forget);
   viewport.addEventListener("pointerleave", () => { if (!canvasGesture) $("pointer-readout").textContent = ""; });
   viewport.addEventListener("dblclick", (event) => {
     if (event.target.closest("#inline-editor") || app.picking || app.tool !== "select") return;

@@ -254,7 +254,12 @@ function renderKfTables(layer) {
       };
       frame.addEventListener("focus", activate);
       frame.addEventListener("change", () => {
-        const rel = clamp(Math.round(Number(frame.value) || 0) - layer.from, kfs[index - 1] ? kfs[index - 1].frame + 1 : 0, kfs[index + 1] ? kfs[index + 1].frame - 1 : layer.duration - 1);
+        const typed = Number(frame.value);
+        if (!frame.value.trim() || !Number.isFinite(typed)) {
+          frame.value = String(layer.from + kf.frame);
+          return;
+        }
+        const rel = clamp(Math.round(typed) - layer.from, kfs[index - 1] ? kfs[index - 1].frame + 1 : 0, kfs[index + 1] ? kfs[index + 1].frame - 1 : layer.duration - 1);
         frame.value = String(layer.from + rel);
         studio.mutate("Keyframe", (doc) => {
           const target = doc.layers.find((item) => item.id === layer.id);
@@ -274,7 +279,10 @@ function renderKfTables(layer) {
       value.addEventListener("focus", activate);
       value.addEventListener("change", () => {
         const next = Number(value.value);
-        if (!Number.isFinite(next)) return;
+        if (!value.value.trim() || !Number.isFinite(next)) {
+          value.value = String(Math.round(kf.value * 100) / 100);
+          return;
+        }
         studio.mutate("Keyframe", (doc) => {
           const target = doc.layers.find((item) => item.id === layer.id);
           if (target) target.keyframes[prop][index].value = next;

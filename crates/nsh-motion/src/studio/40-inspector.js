@@ -135,10 +135,10 @@ function renderEdit() {
   setNumber("f-opacity", animatedValue(layer, "opacity", app.frame));
   setNumber("f-scale", animatedValue(layer, "scale", app.frame));
   const total = duration();
-  $("f-from").max = String(Math.max(0, total - 1));
+  $("f-from").max = String(Math.max(layer.from, Math.max(0, total - layer.duration)));
   $("f-duration").max = String(Math.max(1, total - layer.from));
-  setNumber("f-from", Math.min(layer.from, Math.max(0, total - 1)));
-  setNumber("f-duration", Math.min(layer.duration, Math.max(1, total - layer.from)));
+  setNumber("f-from", layer.from);
+  setNumber("f-duration", layer.duration);
   setTransition("In", layer.transitionIn, layer.duration);
   setTransition("Out", layer.transitionOut, layer.duration);
   const measured = measuredSize(layer);
@@ -290,7 +290,7 @@ function bindNumber(id, apply) {
     if (parsed.empty) {
       if (spec.optional) {
         showFieldError(input, null);
-        studio.mutate(spec.label, (doc) => apply(doc.layers.find((item) => item.id === layer.id), undefined, doc), fieldKey(input, "prop-" + id));
+        studio.mutate(spec.label, (doc) => apply(doc.layers.find((item) => item.id === layer.id), undefined, doc, input), fieldKey(input, "prop-" + id));
       }
       return;
     }
@@ -300,17 +300,23 @@ function bindNumber(id, apply) {
     }
     showFieldError(input, null);
     if (Number(input.value) !== parsed.value) input.value = String(parsed.value);
-    studio.mutate(spec.label, (doc) => apply(doc.layers.find((item) => item.id === layer.id), parsed.value, doc), fieldKey(input, "prop-" + id));
+    studio.mutate(spec.label, (doc) => apply(doc.layers.find((item) => item.id === layer.id), parsed.value, doc, input), fieldKey(input, "prop-" + id));
   };
   input.addEventListener("input", commit);
   input.addEventListener("keydown", (event) => {
+    input.dataset.alt = event.altKey ? "1" : "0";
     if (event.key === "Enter") {
       event.preventDefault();
       input.blur();
     }
   });
-  input.addEventListener("blur", () => { delete input.dataset.key; });
+  input.addEventListener("keyup", () => { delete input.dataset.alt; });
+  input.addEventListener("mousedown", (event) => { input.dataset.alt = event.altKey ? "1" : "0"; });
+  input.addEventListener("mouseup", () => { delete input.dataset.alt; });
+  input.addEventListener("blur", () => { delete input.dataset.key; delete input.dataset.alt; });
 }
+
+function altHeld(input) { return input.dataset.alt === "1"; }
 
 function bindColor(id, apply, options) {
   const swatch = $(id);
@@ -461,8 +467,14 @@ function setupEditForm() {
   bindNumber("f-rotation", (layer, value, doc) => setLayerProperty(doc, layer.id, "rotation", value, app.frame));
   bindNumber("f-opacity", (layer, value, doc) => setLayerProperty(doc, layer.id, "opacity", value, app.frame));
   bindNumber("f-scale", (layer, value, doc) => setLayerProperty(doc, layer.id, "scale", value, app.frame));
-  bindNumber("f-from", (layer, value) => { layer.from = Math.min(value, Math.max(0, duration() - 1)); });
-  bindNumber("f-duration", (layer, value) => { layer.duration = Math.max(1, Math.min(value, duration() - layer.from)); });
+  bindNumber("f-from", (layer, value, doc, input) => {
+    layer.from = Math.min(value, altHeld(input) ? Infinity : Math.max(0, duration() - layer.duration));
+    input.value = String(layer.from);
+  });
+  bindNumber("f-duration", (layer, value, doc, input) => {
+    layer.duration = Math.max(1, altHeld(input) ? value : Math.min(value, duration() - layer.from));
+    input.value = String(layer.duration);
+  });
   bindTransitionFields("In");
   bindTransitionFields("Out");
   bindSelect("f-fontFamily", "Font", (layer, value) => { layer.fontFamily = value; });
@@ -890,7 +902,10 @@ function setupTransitionPopover() {
   });
 }
 
-const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1, expanded: {}, pair: null, liveKey: null };
+const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1, expanded: {}, pair: null, liveKey: null, serial: 0, rerun: false };
+const ADOPTED_CHECK = "adopted";
+
+function checkBusy() { return check.state === "running" || check.state === "starting"; }
 
 function checkBody() {
   const c = current();
@@ -926,29 +941,40 @@ function startCheck(waited) {
     refreshState().then(() => startCheck(true));
     return;
   }
+  if (checkBusy()) return;
   clearTimeout(check.timer);
-  $("qa-state").textContent = "Starting";
-  $("qa-state").className = "status";
+  const startedWith = versionPair();
+  const serial = ++check.serial;
+  showCheck({ state: "starting", composition: c.id });
   fetch("/api/check", { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(checkBody()), cache: "no-store" }).then((response) => {
     return response.json().then((reply) => ({ ok: response.ok, status: response.status, body: reply }));
   }).then((reply) => {
+    if (serial !== check.serial) return;
     if (!reply.ok && reply.status !== 409) {
-      const message = reply.body.error ? reply.body.error.message : "The check did not start";
-      setStatus(message, "bad");
-      $("qa-state").textContent = message;
-      $("qa-state").className = "status bad";
+      checkStartFailed(reply.body.error ? reply.body.error.message : "The check did not start");
       return;
     }
-    if (reply.status === 409) setStatus("A check is already running", "");
-    check.pair = versionPair();
+    if (reply.status === 409) {
+      check.pair = ADOPTED_CHECK;
+      pollCheck();
+      return;
+    }
+    check.pair = startedWith;
     showCheck(reply.body);
     scheduleCheckPoll();
   }, (error) => {
-    const message = String(error);
-    setStatus(message, "bad");
-    $("qa-state").textContent = message;
-    $("qa-state").className = "status bad";
+    if (serial === check.serial) checkStartFailed(String(error));
   });
+}
+
+function checkStartFailed(message) {
+  setStatus(message, "bad");
+  check.state = "idle";
+  check.pair = versionPair();
+  $("qa-state").textContent = message;
+  $("qa-state").className = "status bad";
+  $("qa-cancel").hidden = true;
+  $("qa-run").disabled = false;
 }
 
 function cancelCheck() {
@@ -957,13 +983,14 @@ function cancelCheck() {
     return;
   }
   fetch("/api/check/cancel", { method: "POST", headers: JSON_HEADERS, body: "{}", cache: "no-store" }).then((response) => {
+    check.rerun = false;
     if (!response.ok) setStatus("This server cannot cancel a running check", "bad");
     scheduleCheckPoll();
   }, (error) => setStatus(String(error), "bad"));
 }
 
 function liveCheck() {
-  if (!$("qa-live").checked || check.state === "running" || !editsLoaded()) return;
+  if (!$("qa-live").checked || checkBusy() || !editsLoaded()) return;
   const pair = versionPair();
   if (check.pair === null) {
     check.pair = pair;
@@ -978,32 +1005,42 @@ function scheduleCheckPoll() {
 }
 
 function pollCheck() {
+  const serial = check.serial;
   fetch("/api/check/status", { cache: "no-store" }).then((response) => response.json()).then((status) => {
+    if (serial !== check.serial) return;
     showCheck(status);
-    if (status.state === "running") scheduleCheckPoll();
+    if (check.state === "running") scheduleCheckPoll();
   }, () => {});
 }
 
 function showCheck(status) {
-  const wasRunning = check.state === "running";
+  const wasBusy = checkBusy();
   check.state = status.state;
-  check.composition = status.composition;
-  if (status.state !== "running") check.findings = status.findings || [];
+  check.composition = status.composition || null;
+  if (status.state !== "running" && status.state !== "starting") check.findings = status.findings || [];
+  const busy = checkBusy();
   const badge = $("qa-count");
   const count = check.findings.length;
   badge.hidden = !(check.state === "done" && count > 0);
   badge.textContent = count > 999 ? "999+" : String(count);
   badge.classList.toggle("has-errors", check.findings.some((finding) => finding.severity === "error"));
-  $("qa-cancel").hidden = check.state !== "running";
+  $("qa-cancel").hidden = !busy;
+  $("qa-run").disabled = busy;
   const label = $("qa-state");
   label.className = "status" + (check.state === "failed" ? " bad" : check.state === "done" && count === 0 ? " ok" : "");
   if (check.state === "running") label.textContent = "Running: frame " + (status.checked ? status.checked.end : 0) + " of " + (status.frames || "?") + " (" + (check.composition || "") + ")";
+  else if (check.state === "starting") label.textContent = "Starting";
   else if (check.state === "done") label.textContent = count + (count === 1 ? " finding" : " findings") + (status.checked ? " in frames " + status.checked.start + " to " + status.checked.end : "") + (check.composition ? " · " + check.composition : "");
   else if (check.state === "failed") label.textContent = status.error || "The check failed";
   else if (check.state === "cancelled") label.textContent = "Cancelled";
   else label.textContent = "Idle";
   renderFindings();
-  if (wasRunning && check.state !== "running") liveCheck();
+  if (wasBusy && !busy) {
+    if (check.rerun) {
+      check.rerun = false;
+      startCheck();
+    } else liveCheck();
+  }
 }
 
 function findingCategory(finding) {
@@ -1042,8 +1079,9 @@ function filteredFindings() {
 
 function renderFindings() {
   const list = $("qa-findings");
+  const busy = checkBusy();
   list.textContent = "";
-  if (check.state === "running") {
+  if (busy) {
     const progress = element("div", "qa-progress");
     const bar = element("i");
     bar.style.width = "40%";
@@ -1055,7 +1093,7 @@ function renderFindings() {
     list.appendChild(element("p", "note", "No findings."));
     return;
   }
-  if (check.state !== "done" && check.state !== "running" && !check.findings.length) {
+  if (!busy && check.state !== "done" && !check.findings.length) {
     list.appendChild(element("p", "note", "Run the check to list problems."));
     return;
   }

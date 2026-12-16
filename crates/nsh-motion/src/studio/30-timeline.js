@@ -34,6 +34,7 @@ function filmstripRow(ppf, total) {
     const next = index + 1 < frames.length ? frames[index + 1] : total;
     const image = element("img", "tl-thumb");
     image.alt = "frame " + frame;
+    image.draggable = false;
     image.style.left = frame * ppf + "px";
     image.style.width = Math.max(4, (next - frame) * ppf - 2) + "px";
     if (app.thumbs[frame]) image.src = app.thumbs[frame];
@@ -591,6 +592,8 @@ function syncKeyframeLanes(row, layer) {
             return;
           }
           const index = Number(diamond.dataset.index);
+          closeKfPopover();
+          setActiveDiamond({ id: layer.id, prop, frame: target.keyframes[prop][index].frame });
           diamondGesture = { id: layer.id, prop, index, key: studio.beginGesture("kf-" + prop), x: event.clientX, pointerId: event.pointerId, moved: false };
           $("tl").setPointerCapture(event.pointerId);
         });
@@ -735,10 +738,16 @@ function finishTimelineMarquee() {
   if (tl.hasPointerCapture && tl.hasPointerCapture(tlMarquee.pointerId)) tl.releasePointerCapture(tlMarquee.pointerId);
   tlMarquee = null;
   const hits = [];
+  let locked = 0;
   document.querySelectorAll(".clip").forEach((clip) => {
     const rect = clip.getBoundingClientRect();
-    if (rect.left < band.right && rect.right > band.left && rect.top < band.bottom && rect.bottom > band.top) hits.push(clip.dataset.layerId);
+    if (!(rect.left < band.right && rect.right > band.left && rect.top < band.bottom && rect.bottom > band.top)) return;
+    const layer = layerById(clip.dataset.layerId);
+    if (!layer) return;
+    if (layer.locked) locked++;
+    else hits.push(layer.id);
   });
+  if (locked) setStatus(skippedLocks(locked), hits.length ? "" : "bad");
   selectStudio(hits, hits[hits.length - 1] || null, { reveal: false });
 }
 
@@ -1149,9 +1158,12 @@ function syncMarkers(force) {
       markerGesture = { frame: marker.frame, pointerId: event.pointerId, key: studio.gestureKey("marker-move"), moved: false, startX: event.clientX };
       $("tl").setPointerCapture(event.pointerId);
     });
-    node.addEventListener("dblclick", (event) => {
-      event.stopPropagation();
-      if (markerGesture) markerEnd(event);
+    node.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      if (event.detail < 2) return;
+      const g = markerGesture;
+      markerGesture = null;
+      if (g && $("tl").hasPointerCapture(g.pointerId)) $("tl").releasePointerCapture(g.pointerId);
       renameInline(label, marker.label || "", (value) => labelMarker(marker.frame, value), { allowEmpty: true });
     });
     node.addEventListener("contextmenu", (event) => {

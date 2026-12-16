@@ -33,6 +33,7 @@ const JSON_HEADERS = { "Content-Type": "application/json" };
 const RENDER_EXTENSIONS = { h264: "mp4", hevc: "mp4", prores4444: "mov", gif: "gif", webp: "webp" };
 const DRAG_SLOP = 4;
 const SNAP_PX = 6;
+const PAN_MARGIN = 80;
 const INLINE_DOCUMENT_KEYS = ["Z", "Y", "S", "E", "D"];
 const MAX_SHUTTLE = 8;
 const TRANSITION_LABELS = { fade: "Fade", slideUp: "Slide Up", slideDown: "Slide Down", slideLeft: "Slide Left", slideRight: "Slide Right", scalePop: "Scale Pop", blur: "Blur", wipe: "Wipe", circleIris: "Circle Iris" };
@@ -236,7 +237,7 @@ const app = {
   serverProps: {}, defaults: {}, values: {}, pendingProps: null, propsTimer: null, propsRequest: null,
   formKey: null, tracks: [], timelineKey: null, tracksHasSound: false, waveform: null, waveformKey: null, waves: [],
   picking: false, layersKey: null, layersTree: null, layersRequest: null, selectedNode: null, pendingNodeName: null,
-  renderTimer: null, renderFor: null, renderStatus: null, projectRoot: null, renderFocus: null, renderCrf: null, propsSource: null,
+  renderTimer: null, renderFor: null, renderStatus: null, projectRoot: null, renderFocus: null, renderCrf: null, propsSource: null, propsSourceShown: false,
   filmstrip: false, thumbs: {}, thumbsKey: null, thumbQueue: [], thumbLoading: false, thumbNodes: {},
   frame: 0, playing: false, loop: false, rate: 1, inPoint: null, outPoint: null,
   zoom: "fit", pan: { x: 0, y: 0 }, checker: false, guides: false, snap: true, grid: false, gridSize: 24, muted: false, volume: 1,
@@ -267,7 +268,7 @@ function viewportSize() {
 function displayFactor() {
   const c = current();
   if (!c) return 1;
-  if (app.zoom !== "fit") return app.zoom;
+  if (app.zoom !== "fit") return Number.isFinite(app.zoom) ? app.zoom : 1;
   const size = viewportSize();
   if (!(size.width > 0 && size.height > 0)) return 1;
   return Math.min(size.width / c.width, size.height / c.height);
@@ -771,8 +772,8 @@ function layoutCanvas() {
   const factor = displayFactor();
   const width = c.width * factor;
   const height = c.height * factor;
-  const limitX = Math.max(0, (width - size.width) / 2);
-  const limitY = Math.max(0, (height - size.height) / 2);
+  const limitX = app.zoom === "fit" ? 0 : Math.max(0, (width + size.width) / 2 - PAN_MARGIN);
+  const limitY = app.zoom === "fit" ? 0 : Math.max(0, (height + size.height) / 2 - PAN_MARGIN);
   app.pan.x = clamp(app.pan.x, -limitX, limitX);
   app.pan.y = clamp(app.pan.y, -limitY, limitY);
   canvas.style.width = width + "px";
@@ -791,6 +792,7 @@ function layoutCanvas() {
 function setZoom(value, anchorPoint) {
   const c = current();
   const size = viewportSize();
+  if (value !== "fit" && !Number.isFinite(value)) return;
   let keep = null;
   if (anchorPoint && c) {
     const before = displayFactor();
@@ -1121,7 +1123,11 @@ function applyState(next) {
   app.serverProps = newProps;
   if (typeof next.propsSource === "string" && next.propsSource && next.propsSource !== app.propsSource) {
     app.propsSource = next.propsSource;
-    if (app.pendingProps === null) setPropsStatus("Loaded props from " + next.propsSource, "ok");
+    app.propsSourceShown = false;
+  }
+  if (app.propsSource && !app.propsSourceShown && app.pendingProps === null) {
+    app.propsSourceShown = true;
+    setPropsStatus("Loaded props from " + app.propsSource, "ok");
   }
   const stillThere = app.compositions.some((c) => c.id === app.selected);
   if (!stillThere) {
