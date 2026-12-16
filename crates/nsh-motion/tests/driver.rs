@@ -1110,7 +1110,7 @@ fn the_preview_window_shows_the_scene_and_its_controls() {
         Driver::start(&bundle, Size::new(Points(1000.0), Points(800.0)), 1.0, ApproxTextEngine).expect("starts");
     driver.select(None).expect("selects");
     let shown = step_texts(&mut driver, 0);
-    for text in ["preview scene", "00:00.00 | 0 / 10", "Play"] {
+    for text in ["preview scene", "00:00.00 · f 0 / 10", "Play"] {
         assert!(shown.iter().any(|item| item == text), "{text}: {shown:?}");
     }
 }
