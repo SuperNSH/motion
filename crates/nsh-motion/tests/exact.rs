@@ -1,5 +1,5 @@
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
     process::Command,
@@ -983,21 +983,80 @@ fn the_waveform_of_the_mixed_audio_is_normalised_buckets_over_its_duration() {
     server.shutdown();
 }
 
+fn keep_alive_get(stream: &mut TcpStream, port: u16, path: &str) {
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
+        .expect("writes the request");
+}
+
+fn read_response(stream: &mut TcpStream) -> Reply {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let split = loop {
+        if let Some(at) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break at + 4;
+        }
+        let read = stream.read(&mut chunk).expect("reads the response");
+        assert!(read > 0, "the connection closed before a response head: {:?}", String::from_utf8_lossy(&bytes));
+        bytes.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&bytes[..split]).into_owned();
+    let len = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim().parse::<usize>().expect("a content length"))
+        .expect("a content-length header");
+    while bytes.len() < split + len {
+        let read = stream.read(&mut chunk).expect("reads the body");
+        assert!(read > 0, "the body ended early");
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    parse_reply(&bytes[..split + len])
+}
+
 #[test]
-fn a_newer_frame_supersedes_a_long_seek_and_both_end_quickly() {
+fn a_superseded_frame_request_closes_its_connection_instead_of_a_503() {
     let dir = scratch("seek");
     let entry = long_composition(dir.path(), 30000);
     let (server, version) = start(&entry);
     let port = server.port();
-    let started = Instant::now();
-    let far = thread::spawn(move || get(port, &format!("/frame/{version}/{COMPOSITION}/29000.png?scale=0.5")));
-    thread::sleep(Duration::from_millis(200));
-    let near = get(port, &format!("/frame/{version}/{COMPOSITION}/3.png?scale=0.5"));
-    assert_eq!(near.status, 200, "{}", String::from_utf8_lossy(&near.body));
-    let far = far.join().expect("the far request thread");
-    assert_eq!(far.status, 503);
-    assert_eq!(far.json()["error"]["code"], "ERR_EXACT_SUPERSEDED");
-    assert!(started.elapsed() < Duration::from_secs(5), "both ended in {:?}", started.elapsed());
+    let far = format!("/frame/{version}/{COMPOSITION}/29000.png?scale=0.5");
+    for (round, reused, near_frame) in [(0, false, 3u32), (1, true, 43)] {
+        let started = Instant::now();
+        let mut older = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+        older.set_read_timeout(Some(Duration::from_secs(20))).expect("a read timeout");
+        if reused {
+            keep_alive_get(&mut older, port, "/api/state");
+            assert_eq!(read_response(&mut older).status, 200, "the keep-alive connection served a request first");
+        }
+        keep_alive_get(&mut older, port, &far);
+        older.set_read_timeout(Some(Duration::from_secs(5))).expect("a read timeout");
+        let abandoned = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match older.read(&mut chunk) {
+                    Ok(0) => break bytes,
+                    Ok(read) => bytes.extend_from_slice(&chunk[..read]),
+                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        panic!("the superseded connection stayed open after {:?}", String::from_utf8_lossy(&bytes))
+                    }
+                    Err(error) => panic!("reading the superseded connection: {error}"),
+                }
+            }
+        });
+        thread::sleep(Duration::from_millis(200));
+        let near = get(port, &format!("/frame/{version}/{COMPOSITION}/{near_frame}.png?scale=0.5"));
+        assert_eq!(near.status, 200, "round {round}: {}", String::from_utf8_lossy(&near.body));
+        let bytes = abandoned.join().expect("the far request's thread");
+        assert!(
+            bytes.is_empty(),
+            "round {round}: the superseded connection received {:?}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(started.elapsed() < Duration::from_secs(5), "round {round}: both ended in {:?}", started.elapsed());
+    }
     server.shutdown();
 }
 

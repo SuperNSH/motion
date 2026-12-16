@@ -76,7 +76,6 @@ const ERR_FRAME_RANGE: &str = "ERR_EXACT_FRAME_RANGE";
 const ERR_NO_AUDIO: &str = "ERR_EXACT_NO_AUDIO";
 const ERR_RANGE: &str = "ERR_EXACT_RANGE";
 const ERR_STALE: &str = "ERR_EXACT_STALE_VERSION";
-const ERR_SUPERSEDED: &str = "ERR_EXACT_SUPERSEDED";
 const ERR_UNAVAILABLE: &str = "ERR_EXACT_UNAVAILABLE";
 const ERR_HEAD_TOO_LARGE: &str = "ERR_EXACT_HEAD_TOO_LARGE";
 const ERR_FORBIDDEN_SITE: &str = "ERR_EXACT_FORBIDDEN_SITE";
@@ -1432,8 +1431,42 @@ fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Sha
     if path_of(&head.target) == "/api/render/file" {
         return serve_render_file(stream, keep, &head.target, shared);
     }
-    let result = parse_target(&head.target).and_then(|target| body_for(target, head.range.as_deref(), shared));
-    answer(stream, keep, shared, result)
+    match parse_target(&head.target) {
+        Ok(Target::Frame { version, composition, frame, scale, format, hidden }) => {
+            serve_frame(stream, keep, shared, &FrameRequest { version, composition, frame, scale, format, hidden })
+        }
+        other => answer(stream, keep, shared, other.and_then(|target| body_for(target, head.range.as_deref(), shared))),
+    }
+}
+
+fn serve_frame(stream: &mut TcpStream, keep: bool, shared: &Shared, request: &FrameRequest) -> io::Result<bool> {
+    let content_type = match request.format {
+        Format::Png => "image/png",
+        Format::Jpeg => "image/jpeg",
+    };
+    match frame_bytes(shared, request) {
+        Reply::Frame(data) => answer(
+            stream,
+            keep,
+            shared,
+            Ok(Body {
+                status: 200,
+                headers: vec![
+                    ("Content-Type", content_type.into()),
+                    ("Cache-Control", "max-age=3600, immutable".into()),
+                ],
+                data,
+            }),
+        ),
+        Reply::Refused(failure) => answer(stream, keep, shared, Err(failure)),
+        Reply::Superseded => abandon(stream),
+    }
+}
+
+fn abandon(stream: &mut TcpStream) -> io::Result<bool> {
+    // why: Chrome keeps the socket of an aborted fetch open for a moment under load, so a status line written here reaches it as a stray 503.
+    let _ = stream.shutdown(Shutdown::Both);
+    Ok(false)
 }
 
 fn answer(stream: &mut TcpStream, keep: bool, shared: &Shared, result: Result<Body, Failure>) -> io::Result<bool> {
@@ -1454,21 +1487,7 @@ fn body_for(target: Target, range: Option<&str>, shared: &Shared) -> Result<Body
     match target {
         Target::Page => Ok(text_body("text/html; charset=utf-8", PAGE.as_bytes().to_vec())),
         Target::State => Ok(text_body("application/json", state_json(shared).to_string().into_bytes())),
-        Target::Frame { version, composition, frame, scale, format, hidden } => {
-            let data = frame_bytes(shared, &FrameRequest { version, composition, frame, scale, format, hidden })?;
-            let content_type = match format {
-                Format::Png => "image/png",
-                Format::Jpeg => "image/jpeg",
-            };
-            Ok(Body {
-                status: 200,
-                headers: vec![
-                    ("Content-Type", content_type.into()),
-                    ("Cache-Control", "max-age=3600, immutable".into()),
-                ],
-                data,
-            })
-        }
+        Target::Frame { .. } => unreachable!("respond serves frames with the connection in hand"),
         Target::Timeline { version, composition } => timeline_body(shared, version, &composition),
         Target::Audio { version, composition, format } => audio_body(shared, version, &composition, format, range),
         Target::Waveform { version, composition, buckets } => waveform_body(shared, version, &composition, buckets),
@@ -3117,27 +3136,10 @@ struct FrameRequest {
     hidden: Vec<String>,
 }
 
-fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, Failure> {
-    let (bundle, props, (duration, width, height)) = {
-        let state = lock(&shared.state);
-        if request.version != state.version {
-            return Err(Failure::new(410, ERR_STALE, format!("version {} is no longer current", request.version)));
-        }
-        let meta = state
-            .compositions
-            .iter()
-            .find(|meta| meta.id == request.composition)
-            .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {}", request.composition)))?;
-        if request.frame >= meta.duration_in_frames {
-            return Err(Failure::new(
-                404,
-                ERR_FRAME_RANGE,
-                format!("frame {} is outside the {} frames of {}", request.frame, meta.duration_in_frames, meta.id),
-            ));
-        }
-        let bundle =
-            state.bundle.clone().ok_or_else(|| Failure::new(503, ERR_UNAVAILABLE, "no build has succeeded yet"))?;
-        (bundle, state.props.clone(), (meta.duration_in_frames, meta.width, meta.height))
+fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Reply {
+    let source = match frame_source(shared, request) {
+        Ok(source) => source,
+        Err(failure) => return Reply::Refused(failure),
     };
     let key = FrameKey {
         version: request.version,
@@ -3149,20 +3151,23 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
         hidden: Arc::from(request.hidden.join(",").as_str()),
     };
     if let Some(bytes) = lock(&shared.cache).get(&key) {
-        return Ok(bytes);
+        return Reply::Frame(bytes);
     }
     let hidden = key.hidden.clone();
     let mut attempt = 0;
     loop {
         let (reply, answer) = mpsc::sync_channel(1);
-        let (queue, id) = stage_for(
+        let (queue, id) = match stage_for(
             shared,
             request.version,
             &request.composition,
-            bundle.clone(),
-            props.clone(),
-            (duration, width, height),
-        )?;
+            source.bundle.clone(),
+            source.props.clone(),
+            (source.duration, source.size.0, source.size.1),
+        ) {
+            Ok(stage) => stage,
+            Err(failure) => return Reply::Refused(failure),
+        };
         match queue.send(Request {
             frame: request.frame,
             scale: request.scale,
@@ -3170,14 +3175,48 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
             hidden: hidden.clone(),
             reply,
         }) {
-            Ok(()) => return answer.recv().map_err(|_| stage_stopped())?,
+            Ok(()) => return answer.recv().unwrap_or_else(|_| Reply::Refused(stage_stopped())),
             Err(_) if attempt == 0 => {
                 remove_stage(shared, &request.composition, id);
                 attempt += 1;
             }
-            Err(_) => return Err(stage_stopped()),
+            Err(_) => return Reply::Refused(stage_stopped()),
         }
     }
+}
+
+struct FrameSource {
+    bundle: Arc<Bundle>,
+    props: Option<Value>,
+    duration: u32,
+    size: (u32, u32),
+}
+
+fn frame_source(shared: &Shared, request: &FrameRequest) -> Result<FrameSource, Failure> {
+    let state = lock(&shared.state);
+    if request.version != state.version {
+        return Err(stale(request.version));
+    }
+    let meta = state
+        .compositions
+        .iter()
+        .find(|meta| meta.id == request.composition)
+        .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {}", request.composition)))?;
+    if request.frame >= meta.duration_in_frames {
+        return Err(Failure::new(
+            404,
+            ERR_FRAME_RANGE,
+            format!("frame {} is outside the {} frames of {}", request.frame, meta.duration_in_frames, meta.id),
+        ));
+    }
+    let bundle =
+        state.bundle.clone().ok_or_else(|| Failure::new(503, ERR_UNAVAILABLE, "no build has succeeded yet"))?;
+    Ok(FrameSource {
+        bundle,
+        props: state.props.clone(),
+        duration: meta.duration_in_frames,
+        size: (meta.width, meta.height),
+    })
 }
 
 fn remove_stage(shared: &Shared, composition: &str, id: u64) {
@@ -3400,12 +3439,19 @@ fn stepped_bytes(stepped: &Stepped) -> usize {
     total
 }
 
+#[derive(Clone, Debug)]
+enum Reply {
+    Frame(Arc<Vec<u8>>),
+    Refused(Failure),
+    Superseded,
+}
+
 struct Request {
     frame: u32,
     scale: f32,
     format: Format,
     hidden: Arc<str>,
-    reply: SyncSender<Result<Arc<Vec<u8>>, Failure>>,
+    reply: SyncSender<Reply>,
 }
 
 impl Request {
@@ -3471,7 +3517,7 @@ fn serve_queued(worker: &mut Worker, requests: &Receiver<Request>, queue: &mut V
         if older.wants(request.frame, request.scale.to_bits(), request.format, &request.hidden) {
             twins.push(older);
         } else {
-            let _ = older.reply.send(Err(Failure::new(503, ERR_SUPERSEDED, "a newer frame was asked for")));
+            let _ = older.reply.send(Reply::Superseded);
         }
     }
     let answer = worker.answer(&request, requests, queue);
@@ -3729,21 +3775,16 @@ impl Worker {
         Ok((cached, encode(&frame, format)?))
     }
 
-    fn answer(
-        &mut self,
-        request: &Request,
-        requests: &Receiver<Request>,
-        queue: &mut Vec<Request>,
-    ) -> Result<Arc<Vec<u8>>, Failure> {
+    fn answer(&mut self, request: &Request, requests: &Receiver<Request>, queue: &mut Vec<Request>) -> Reply {
         let key = self.key(request.frame, request.scale, request.format, &request.hidden);
         let cached = lock(&self.cache).get(&key);
         let bytes = match cached {
             Some(bytes) => bytes,
-            None => {
-                let encoded =
-                    self.render(request.frame, request.scale, request.format, &request.hidden, requests, queue)?;
-                lock(&self.cache).insert(key, encoded)
-            }
+            None => match self.render(request.frame, request.scale, request.format, &request.hidden, requests, queue) {
+                Ok(Some(encoded)) => lock(&self.cache).insert(key, encoded),
+                Ok(None) => return Reply::Superseded,
+                Err(failure) => return Reply::Refused(failure),
+            },
         };
         self.last = Some(Wanted {
             frame: request.frame,
@@ -3753,7 +3794,7 @@ impl Worker {
         });
         self.answered_at = Some(Instant::now());
         self.prefetch_next = request.frame + 1;
-        Ok(bytes)
+        Reply::Frame(bytes)
     }
 
     fn take_engine(&mut self, frame: u32, scale: f32) -> Result<Engine, Error> {
@@ -3861,11 +3902,11 @@ impl Worker {
         hidden: &Arc<str>,
         requests: &Receiver<Request>,
         queue: &mut Vec<Request>,
-    ) -> Result<Vec<u8>, Failure> {
+    ) -> Result<Option<Vec<u8>>, Failure> {
         let scale_bits = scale.to_bits();
         if let Some(cached) = self.stepped_cache.get((frame, scale_bits)) {
             self.note_stepped_hit();
-            return Ok(self.paint_cached(&cached, frame, scale, format, hidden)?);
+            return Ok(Some(self.paint_cached(&cached, frame, scale, format, hidden)?));
         }
         let is_backward = self.last.as_ref().is_some_and(|last| frame < last.frame);
         let mut engine = self.take_engine(frame, scale)?;
@@ -3874,7 +3915,7 @@ impl Worker {
             queue.extend(requests.try_iter());
             if queue.iter().any(|pending| !pending.wants(frame, scale_bits, format, hidden)) {
                 self.park_engine(engine);
-                return Err(Failure::new(503, ERR_SUPERSEDED, "a newer frame was asked for"));
+                return Ok(None);
             }
             if self.halted() {
                 return Err(Failure::new(503, ERR_UNAVAILABLE, "the preview stopped"));
@@ -3890,7 +3931,7 @@ impl Worker {
         let (cached, bytes) = self.paint_and_capture(&mut engine, scale, format, hidden)?;
         self.stepped_cache.insert((frame, scale_bits), cached);
         self.park_engine(engine);
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     fn prefetch_due(&self) -> bool {
@@ -4942,7 +4983,14 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
         let (reply, _answer) = mpsc::sync_channel(1);
         let req = Request { frame, scale, format: Format::Png, hidden: Arc::from(""), reply };
         let mut queue = Vec::new();
-        worker.answer(&req, rx, &mut queue).expect("renders frame").to_vec()
+        served(worker.answer(&req, rx, &mut queue)).to_vec()
+    }
+
+    fn served(reply: Reply) -> Arc<Vec<u8>> {
+        match reply {
+            Reply::Frame(bytes) => bytes,
+            reply => panic!("not a frame: {reply:?}"),
+        }
     }
 
     fn decode_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
@@ -5053,7 +5101,7 @@ mount(() => (
         assert!(seeker.stats.stepped_cache_hits >= 5, "{:?}", seeker.stats);
     }
 
-    fn answered(receiver: &Receiver<Result<Arc<Vec<u8>>, Failure>>) -> Result<Arc<Vec<u8>>, Failure> {
+    fn answered(receiver: &Receiver<Reply>) -> Reply {
         receiver.recv_timeout(Duration::from_secs(60)).expect("an answer within a minute")
     }
 
@@ -5071,42 +5119,34 @@ mount(() => (
         let mut queue = Vec::new();
         let warm = queued(0);
         assert!(serve_queued(&mut worker, &rx, &mut queue));
-        assert!(answered(&warm).is_ok() && queue.is_empty(), "frame 0 is answered");
+        served(answered(&warm));
+        assert!(queue.is_empty(), "frame 0 is answered");
         assert!(!serve_queued(&mut worker, &rx, &mut queue), "nothing queued is nothing served");
 
         let (first, twin) = (queued(40), queued(40));
         assert!(serve_queued(&mut worker, &rx, &mut queue));
-        let (first, twin) = (answered(&first), answered(&twin));
-        assert!(first.is_ok() && twin.is_ok(), "two requests for one frame are both served: {first:?} {twin:?}");
-        let first = first.unwrap();
-        assert_eq!(first.as_slice(), twin.unwrap().as_slice());
+        let (first, twin) = (served(answered(&first)), served(answered(&twin)));
+        assert_eq!(first.as_slice(), twin.as_slice(), "two requests for one frame are both served");
         assert!(queue.is_empty(), "the twin was answered, not superseded");
         assert_eq!(ask_worker(&mut worker, &rx, 40, 0.5), first.as_slice(), "the served bytes are frame 40's");
 
         let mid_render = queued(44);
         let (reply, _answer) = mpsc::sync_channel(1);
         let request = Request { frame: 44, scale: 0.5, format: Format::Png, hidden: Arc::from(""), reply };
-        let served = worker.answer(&request, &rx, &mut queue);
-        assert!(served.is_ok(), "a twin arriving while the frame is being painted does not supersede it: {served:?}");
-        assert_eq!(queue.len(), 1, "the twin waits for the frame");
+        let painted = worker.answer(&request, &rx, &mut queue);
+        assert_eq!(queue.len(), 1, "a twin arriving while the frame is being painted waits for it: {painted:?}");
         assert!(serve_queued(&mut worker, &rx, &mut queue));
-        let joined = answered(&mid_render);
-        assert!(joined.is_ok(), "{joined:?} vs {served:?}");
-        assert_eq!(joined.unwrap().as_slice(), served.unwrap().as_slice());
+        assert_eq!(served(answered(&mid_render)).as_slice(), served(painted).as_slice());
         assert!(queue.is_empty());
 
         let newer = queued(46);
         let (reply, _answer) = mpsc::sync_channel(1);
         let request = Request { frame: 47, scale: 0.5, format: Format::Png, hidden: Arc::from(""), reply };
         let superseded = worker.answer(&request, &rx, &mut queue);
-        assert_eq!(
-            superseded.as_ref().err().map(|failure| failure.code),
-            Some(ERR_SUPERSEDED),
-            "another frame still supersedes a long seek: {superseded:?}"
-        );
+        assert!(matches!(superseded, Reply::Superseded), "another frame still supersedes a long seek: {superseded:?}");
         assert_eq!(queue.len(), 1);
         assert!(serve_queued(&mut worker, &rx, &mut queue));
-        assert!(answered(&newer).is_ok(), "the newer frame is answered");
+        served(answered(&newer));
         assert_eq!(decode_rgba(&ask_worker(&mut worker, &rx, 45, 0.5)).0, 120, "the stage still paints afterwards");
     }
 }
