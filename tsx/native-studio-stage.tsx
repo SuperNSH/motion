@@ -11,6 +11,7 @@ import {
   STAR_INNER,
   evalLayerAtFrame,
   layerBounds,
+  rotatedBounds,
   selectionBounds,
   type LayerBounds,
   type PlacedLayer,
@@ -359,7 +360,7 @@ function layerBox(layer: StudioLayer): LayerBounds {
 
 function drawnBox(layer: StudioLayer, frame: number, comp: Box): LayerBounds {
   const placed = placedAt(layer, frame, comp);
-  return placed === null ? layerBox(layer) : layerBounds(placed);
+  return placed === null ? layerBox(layer) : rotatedBounds(placed);
 }
 
 function translate(box: LayerBounds, dx: number, dy: number): LayerBounds {
@@ -583,7 +584,6 @@ function LayerGizmo(props: { layer: () => StudioLayer; placed: () => PlacedLayer
       backgroundColor: INK.white,
       borderWidth: unit(),
       borderColor: INK.blue,
-      borderRadius: unit(),
       pointerEvents: "none",
       cursor: HANDLE_CURSORS[name],
     };
@@ -760,10 +760,10 @@ function SnapLines(props: { guides: () => SnapGuides; scale: () => number; width
   return (
     <>
       {props.guides().vertical.map((x) => (
-        <View testID="snap-guide" style={{ pointerEvents: "none", position: "absolute", left: inset(x, props.width), top: 0, width: hair(), height: props.height, backgroundColor: INK.emerald }} />
+        <View testID="snap-guide" style={{ pointerEvents: "none", position: "absolute", left: inset(x, props.width), top: 0, width: hair(), height: props.height, backgroundColor: INK.blue }} />
       ))}
       {props.guides().horizontal.map((y) => (
-        <View testID="snap-guide" style={{ pointerEvents: "none", position: "absolute", top: inset(y, props.height), left: 0, height: hair(), width: props.width, backgroundColor: INK.emerald }} />
+        <View testID="snap-guide" style={{ pointerEvents: "none", position: "absolute", top: inset(y, props.height), left: 0, height: hair(), width: props.width, backgroundColor: INK.blue }} />
       ))}
     </>
   );
@@ -1015,7 +1015,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
   return (
     <View
       testID="stage"
-      style={{ ...props.style, backgroundColor: INK.bg, borderRadius: 10, borderWidth: BORDER, borderColor: INK.border, overflow: "hidden", cursor: cursor() }}
+      style={{ ...props.style, backgroundColor: INK.stage, borderRadius: 10, borderWidth: BORDER, borderColor: INK.stageBorder, overflow: "hidden", cursor: cursor() }}
       onLayout={({ bounds }) => box.set({ width: bounds.size.width - 2 * BORDER, height: bounds.size.height - 2 * BORDER })}
       onPressDown={begin}
       onPress={click}

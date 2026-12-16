@@ -76,6 +76,14 @@ async function fix3Shot(app: App, name: string): Promise<void> {
   }
 }
 
+async function ui4Shot(app: App, name: string): Promise<void> {
+  try {
+    await app.screenshot(`/tmp/nsh-native-pro-ui4-${name}.png`);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
+  }
+}
+
 const close = (point: { x: number; y: number }, x: number, y: number): boolean => near(point.x, x, 1e-9) && near(point.y, y, 1e-9);
 const closeBox = (box: { left: number; top: number; right: number; bottom: number }, left: number, top: number, right: number, bottom: number): boolean =>
   [box.left, box.top, box.right, box.bottom].every((value, index) => near(value, [left, top, right, bottom][index], 1e-9));
@@ -341,7 +349,7 @@ test("a line shape draws its shadow, a press maps from the page position, and th
   const press = { position: { x: 60, y: 60 }, pagePosition: { x: 588, y: 302 } };
   expect([stagePoint(press, { x: 12, y: 12 }), stagePoint(press, null)]).toEqual([{ x: 576, y: 290 }, { x: 60, y: 60 }]);
   await app.press("label:? Shortcuts");
-  expect([app.texts().includes("Step a frame (nudge the selection), Shift 10"), app.texts().some((t) => t.startsWith("Deselect"))]).toEqual([true, true]);
+  expect([app.texts().includes("Step a frame, or nudge the selection"), app.texts().includes("Step 10 frames, or nudge 10 px"), app.texts().some((t) => t.startsWith("Deselect"))]).toEqual([true, true, true]);
 });
 
 test("the stage says why it falls back to the system font, and never throws", async () => {
@@ -507,6 +515,35 @@ test("the shortcuts modal opens with ? Shortcuts, closes with Close shortcuts an
   await app.keyboard.press("shift+/");
   await app.keyboard.press("escape");
   expect(app.count("id:shortcuts-modal")).toBe(0);
+});
+
+test("a rotated layer snaps by its drawn edges, not its base box", async () => {
+  const app = await stage();
+  await app.press("label:100% zoom");
+  await app.press("label:Add rotated bar");
+  await app.press("label:Add guide square");
+  await app.press("id:overlay-layer-1");
+  expect(text(app, "id:harness-selection")).toBe("layer-1");
+  const held = await dragAndHold(app, "id:overlay-layer-1", -65, 0);
+  if (held) {
+    expect([app.count("id:snap-guide"), app.viewStyle("id:snap-guide")?.backgroundColor, near(layer(app, "1")[0], -50)]).toEqual([1, "#4f8cffff", true]);
+    await app.drop();
+  } else {
+    await app.drag("id:overlay-layer-1", { x: -65 });
+  }
+  expect([near(layer(app, "1")[0], -50), app.count("id:snap-guide")]).toEqual([true, 0]);
+});
+
+test("a rotated selected layer screenshots at 1280 by 800 with its eight handles", async () => {
+  const app = await open("./stage.tsx", { width: 1280, height: 800, platform: "macos" });
+  await app.press("label:100% zoom");
+  await app.press("label:Add rotated rect");
+  await app.press("id:overlay-layer-1");
+  expect(text(app, "id:harness-selection")).toBe("layer-1");
+  expect(HANDLES.map((name) => app.count(`id:handle-layer-1-${name}`))).toEqual([1, 1, 1, 1, 1, 1, 1, 1]);
+  const handle = app.layout("id:handle-layer-1-se")!;
+  expect([near(handle.width, 7, 0.51), near(handle.height, 7, 0.51)]).toEqual([true, true]);
+  await ui4Shot(app, "stage");
 });
 
 test("wheel zoom keeps the composition point under the pointer, starts from the fitted scale and clamps", () => {

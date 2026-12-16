@@ -1,6 +1,7 @@
 import { Text, View, effect, keymap, signal } from "nsh";
 
 import { saveStudioSidecar, type StudioStore } from "./native-studio-store";
+import { splitAtPlayhead } from "./native-studio-timeline";
 import { INK, Kbd, LABEL, StudioButton } from "./native-studio-ui";
 
 export const shortcutsOpen = signal(false);
@@ -50,6 +51,7 @@ const SHORTCUTS: Record<string, Run> = {
   "mod+z": (store) => store.dispatch({ type: "UNDO" }),
   "mod+shift+z": (store) => store.dispatch({ type: "REDO" }),
   "mod+y": (store) => store.dispatch({ type: "REDO" }),
+  "mod+shift+k": (store) => splitAtPlayhead(store),
   "mod+d": (store) => store.dispatch({ type: "DUPLICATE_SELECTED" }),
   "mod+c": (store) => store.dispatch({ type: "COPY_SELECTED" }),
   "mod+v": (store) => store.dispatch({ type: "PASTE_CLIPBOARD" }),
@@ -96,7 +98,8 @@ export const SHORTCUT_HELP: ShortcutGroup[] = [
     title: "Playback",
     entries: [
       { keys: ["space"], text: "Play or pause" },
-      { keys: ["left", "right"], text: "Step a frame (nudge the selection), Shift 10" },
+      { keys: ["left", "right"], text: "Step a frame, or nudge the selection" },
+      { keys: ["shift+left", "shift+right"], text: "Step 10 frames, or nudge 10 px" },
       { keys: ["home", "end"], text: "Start or end" },
       { keys: ["i", "o"], text: "In or out point" },
       { keys: ["m"], text: "Marker at the playhead" },
@@ -108,12 +111,14 @@ export const SHORTCUT_HELP: ShortcutGroup[] = [
     entries: [
       { keys: ["mod+z"], text: "Undo" },
       { keys: ["mod+shift+z", "mod+y"], text: "Redo" },
+      { keys: ["mod+shift+k"], text: "Split at playhead" },
       { keys: ["mod+d"], text: "Duplicate" },
       { keys: ["mod+c"], text: "Copy" },
       { keys: ["mod+v"], text: "Paste" },
       { keys: ["backspace", "delete"], text: "Delete" },
       { keys: ["mod+a"], text: "Select every layer" },
-      { keys: ["up", "down"], text: "Nudge, Shift 10" },
+      { keys: ["up", "down"], text: "Nudge 1 px" },
+      { keys: ["shift+up", "shift+down"], text: "Nudge 10 px" },
       { keys: ["["], text: "Send backward" },
       { keys: ["]"], text: "Bring forward" },
       { keys: ["mod+s"], text: "Save the sidecar" },

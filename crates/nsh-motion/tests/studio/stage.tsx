@@ -136,6 +136,8 @@ function Controls(props: { store: StudioStore }) {
         {button("Remove fake fonts dir", () => fakeFonts(false), 140)}
         {button("Add rotated rect", () => addRect({ x: 80, y: 50, width: 160, height: 80 }, 90), 116)}
         {button("Add rotated square", () => addRect({ x: 100, y: 30, width: 120, height: 120 }, 90), 140)}
+        {button("Add rotated bar", () => addRect({ x: 10, y: 50, width: 400, height: 100 }, 90), 120)}
+        {button("Add guide square", () => addRect({ x: 60, y: 20, width: 40, height: 40 }, 0), 132)}
         {button("Add sliding title", addSlidingTitle, 124)}
         {button("Add long title", addLongTitle, 104)}
         {button("Add left badge", () => addAlignedBadge("left"), 100)}

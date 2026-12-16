@@ -18,7 +18,7 @@ test("the integrated studio shell screenshots on a real host", async () => {
   await app.press("label:Add a badge layer");
   await app.press("label:Layers tab");
   await app.press("label:Select layer Shape 2");
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   await app.press("label:Transition in slideDown");
   await app.press("label:Toggle keyframe on x");
   await app.press("label:Sequence scene-two");
@@ -28,7 +28,7 @@ test("the integrated studio shell screenshots on a real host", async () => {
   await app.wait(200);
   await shot(app, "/tmp/nsh-native-pro-shell-animate.png");
   await app.press("label:Sequence scene-two");
-  await app.press("label:Inspector tab");
+  await app.press("label:Style tab");
   await app.press("label:100% zoom");
   await app.press("id:overlay-layer-2");
   await app.wait(200);
@@ -104,6 +104,13 @@ test("at 960 wide the dock fits, a long title wraps and a badge aligns its text,
   const transport = app.layout("id:transport")!;
   const timecode = app.layout("id:timecode")!;
   expect(timecode.x + timecode.width).toBeLessThanOrEqual(transport.x + transport.width);
+  expect(timecode.x + timecode.width, "the timecode ends inside the window").toBeLessThanOrEqual(960 - 12);
+  const row = app.layout("id:transport-buttons")!;
+  for (const label of ["Jump to start", "Set out point at the playhead", "Split at playhead", "Add a marker at the playhead"]) {
+    const at = app.layout(`label:${label}`)!;
+    expect([at.y >= row.y - 1, at.y + at.height <= row.y + row.height + 1], `${label} on the row's one line`).toEqual([true, true]);
+    expect(at.x + at.width, `${label} inside the window`).toBeLessThanOrEqual(960 - 12);
+  }
   await app.wait(200);
   await shot(app, "/tmp/nsh-native-pro-fix3-dock-960.png");
   await app.press("label:100% zoom");
@@ -119,7 +126,7 @@ test("at 960 wide the dock fits, a long title wraps and a badge aligns its text,
   await shot(app, "/tmp/nsh-native-pro-fix3-wrap.png");
   await app.press("label:Add a badge layer");
   await app.press("label:Align text left");
-  expect(app.layout("id:overlay-badge-label-layer-2")!.width).toBe(180 - 32);
+  expect(app.layout("id:overlay-badge-label-layer-2")!.width, "the pill pads by round(180 * 0.013) = 2 a side").toBe(180 - 2 * 2);
   await app.wait(200);
   await shot(app, "/tmp/nsh-native-pro-fix3-badge-align.png");
 });
@@ -128,4 +135,51 @@ test("the dock fits a 1175-wide window on a real host", async () => {
   const app = await open("./studio.tsx", { width: 1175, height: 800, platform: "macos" });
   await app.wait(200);
   await shot(app, "/tmp/nsh-native-pro-fix3-dock-1175.png");
+});
+
+const SCROLLBAR_ROOM = 8;
+
+async function seek(app: App, frame: number): Promise<void> {
+  const ruler = app.layout("id:ruler")!;
+  await app.press("id:ruler", { position: { x: Math.round(((ruler.width - SCROLLBAR_ROOM) * frame) / 60), y: 5 } });
+}
+
+test("the Title, the lower third and the arrow at frame 10, the Layers tab, the Title's fades and the shortcuts overlay, on a real host", async () => {
+  const app = await open("./studio.tsx", { width: 1280, height: 800, platform: "macos" });
+  await seek(app, 10);
+  await app.press("label:Add a text layer");
+  await app.press("label:Add a Lower third");
+  await seek(app, 24);
+  await app.press("label:Layers tab");
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-final-layers.png");
+  await seek(app, 10);
+  await app.press("label:Add an Arrow");
+  await seek(app, 24);
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-final-main.png");
+  await app.press("label:Shortcuts");
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-final-shortcuts.png");
+  await app.press("label:Close shortcuts");
+  await app.press("label:Layers tab");
+  await app.press("label:Select layer Text 1");
+  await app.press("label:Motion tab");
+  await app.scroll("label:Transition in fade", 470);
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-final-animate.png");
+});
+
+test("the ruler at Fit with In 10 and Out 45, then zoomed in, on a real host", async () => {
+  const app = await open("./studio.tsx", { width: 1280, height: 800, platform: "macos" });
+  await seek(app, 10);
+  await app.press("label:Set in point at the playhead");
+  await seek(app, 45);
+  await app.press("label:Set out point at the playhead");
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-ui5-inout.png");
+  const zoom = app.layout("id:timeline-zoom")!;
+  await app.drag("label:Timeline zoom", { x: Math.round(zoom.width / 2) });
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-ui5-ruler-100.png");
 });

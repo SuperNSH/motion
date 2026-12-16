@@ -1,6 +1,7 @@
 import { expect, open, test, type App } from "nsh/test";
 const SCROLLBAR_ROOM = 8;
 import { saveStatusText } from "../../../../tsx/native-studio.tsx";
+import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 import type { StudioStore } from "../../../../tsx/native-studio-store.ts";
 import { INK } from "../../../../tsx/native-studio-ui.tsx";
 import { shapeKey } from "../../../../tsx/native-studio-stage.tsx";
@@ -31,6 +32,37 @@ async function dragSlider(app: App, track: string, label: string, fraction: numb
 }
 
 const AUDIO_ROW_WIDTH = 44 + 72 + 6 * 2;
+const FRAME_WIDTH = 320;
+const FRAME_HEIGHT = 180;
+const FRAMES = 60;
+
+async function seekFrame(app: App, frame: number): Promise<void> {
+  const ruler = app.layout("id:ruler")!;
+  await app.press("id:ruler", { position: { x: Math.round(((ruler.width - SCROLLBAR_ROOM) * frame) / FRAMES), y: 5 } });
+  expect(text(app, "id:timecode")).toBe(`00:0${Math.floor(frame / 30)}.${String(frame % 30).padStart(2, "0")} · f ${frame} / ${FRAMES}`);
+}
+
+const num = (app: App, id: string): number => Number(text(app, `id:${id}-value`));
+const selected = (app: App, label: string): boolean | undefined => app.accessibility(`label:${label}`)?.selected;
+
+function box(app: App): number[] {
+  return [num(app, "x"), num(app, "y"), num(app, "w"), num(app, "h")];
+}
+
+function insideComp(app: App): boolean {
+  const [x, y, w, h] = box(app);
+  return x >= 0 && y >= 0 && x + w <= FRAME_WIDTH && y + h <= FRAME_HEIGHT;
+}
+
+async function undoRevertsTheWholePreset(app: App, clips: number): Promise<void> {
+  for (let index = 1; index <= clips; index++) expect(app.count(`id:clip-layer-${index}`)).toBe(1);
+  expect(app.enabled("label:Undo the last edit")).toBe(true);
+  await app.press("label:Undo the last edit");
+  for (let index = 1; index <= clips; index++) expect(app.count(`id:clip-layer-${index}`), `clip ${index} after one undo`).toBe(0);
+  expect([app.enabled("label:Undo the last edit"), app.enabled("label:Redo the undone edit")], "the preset was the only undo step").toEqual([false, true]);
+  await app.press("label:Redo the undone edit");
+  expect(app.count("id:clip-layer-1")).toBe(1);
+}
 
 test("the studio window shows the live stage, the dock and the sidebar", async () => {
   const app = await studio();
@@ -44,6 +76,10 @@ test("the studio window shows the live stage, the dock and the sidebar", async (
     "Add a text layer",
     "Add a shape layer",
     "Add a badge layer",
+    "Add a Subtitle",
+    "Add a Lower third",
+    "Add an Arrow",
+    "Split at playhead",
     "Safe areas",
     "Grid",
     "Save the sidecar",
@@ -71,7 +107,7 @@ test("the studio window shows the live stage, the dock and the sidebar", async (
   ]) {
     expect(app.count(`label:${label}`), label).toBe(1);
   }
-  for (const tab of ["Inspector tab", "Animate tab", "Layers tab", "Project tab"]) expect(app.count(`label:${tab}`)).toBe(1);
+  for (const tab of ["Style tab", "Motion tab", "Layers tab", "Project tab"]) expect(app.count(`label:${tab}`)).toBe(1);
   expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
   expect(app.shows("text:Composition")).toBe(true);
   expect(app.count("label:Sequence scene-two")).toBe(1);
@@ -90,15 +126,107 @@ test("+ Text adds an overlay at the playhead that renders on the stage and in th
   await app.press("label:Jump to end");
   expect(text(app, "id:timecode")).toBe("00:01.29 · f 59 / 60");
   await app.press("label:Add a text layer");
-  expect(app.count("text:Title")).toBe(4);
-  expect(app.count("label:Layer Text 1")).toBe(1);
+  expect([app.count("id:overlay-text-layer-1"), app.count("label:Layer Text 1")], "on the stage and in the timeline").toEqual([1, 1]);
   expect(text(app, "id:start-value")).toBe("59");
   expect(text(app, "id:duration-value")).toBe("1");
   expect(app.value("id:inspector-text")).toBe("Title");
   expect(app.enabled("label:Undo the last edit")).toBe(true);
   expect(app.shows("text:Unsaved changes")).toBe(true);
   await app.press("label:Jump to start");
-  expect(app.count("text:Title")).toBe(3);
+  expect([app.count("id:overlay-text-layer-1"), app.count("label:Layer Text 1")], "the clip starts at frame 59").toEqual([0, 1]);
+});
+
+test("Add a Title drops a bold centred title at the playhead, with fades, as one undo step", async () => {
+  const app = await studio();
+  await seekFrame(app, 10);
+  await app.press("label:Add a text layer");
+  expect([app.count("id:clip-layer-1"), app.count("id:overlay-text-layer-1"), app.count("id:shape-layer-1"), app.value("id:inspector-name")]).toEqual([1, 1, 0, "Text 1"]);
+  expect(app.value("id:inspector-text")).toBe("Title");
+  expect([...box(app), insideComp(app), num(app, "font-size"), num(app, "start"), num(app, "duration")]).toEqual([32, 72, 256, 20, true, 16, 10, 50]);
+  expect([selected(app, "Weight 800"), selected(app, "Align text center"), app.shows("text:#FFFFFF")], "weight, alignment and colour").toEqual([true, true, true]);
+  expect([app.count("label:Transition in fade 10f"), app.count("label:Transition out fade 8f")]).toEqual([1, 1]);
+  await app.press("label:Motion tab");
+  expect([selected(app, "Transition in fade"), text(app, "id:in-duration-value"), selected(app, "In easing easeOut")]).toEqual([true, "10", true]);
+  expect([selected(app, "Transition out fade"), text(app, "id:out-duration-value"), selected(app, "Out easing easeIn")]).toEqual([true, "8", true]);
+  await seekFrame(app, 0);
+  expect(app.count("id:overlay-text-layer-1"), "the clip starts at frame 10").toBe(0);
+  await seekFrame(app, 20);
+  expect(app.count("id:overlay-text-layer-1"), "the clip shows once its fade is done").toBe(1);
+  await undoRevertsTheWholePreset(app, 1);
+});
+
+test("Add a Subtitle drops a lighter line under the title as one undo step", async () => {
+  const app = await studio();
+  await seekFrame(app, 10);
+  await app.press("label:Add a Subtitle");
+  expect([app.count("id:clip-layer-1"), app.count("id:overlay-text-layer-1"), app.value("id:inspector-text")]).toEqual([1, 1, "Subtitle"]);
+  expect([...box(app), insideComp(app), num(app, "font-size"), num(app, "start")]).toEqual([32, 94, 256, 14, true, 10, 10]);
+  expect([selected(app, "Weight 500"), selected(app, "Align text center"), app.shows("text:#CBD5E1")]).toEqual([true, true, true]);
+  expect([app.count("label:Transition in fade 10f"), app.count("label:Transition out fade 8f")]).toEqual([1, 0]);
+  await undoRevertsTheWholePreset(app, 1);
+});
+
+test("Add a Lower third drops a bar and a centred name, both selected, as one undo step", async () => {
+  const app = await studio();
+  await seekFrame(app, 10);
+  await app.press("label:Add a Lower third");
+  expect([app.count("id:clip-layer-1"), app.count("id:clip-layer-2"), app.count("id:clip-layer-3"), app.count("text:2 layers selected"), app.count("label:Transition in slideRight 10f")]).toEqual([1, 1, 0, 1, 2]);
+  await seekFrame(app, 20);
+  expect([app.count("id:overlay-text-layer-2"), app.count("id:shape-layer-1")]).toEqual([1, 1]);
+  const bar = app.viewStyle("id:shape-layer-1")!;
+  expect([bar.backgroundColor?.toLowerCase().startsWith("#4f8cff"), bar.borderTopLeftRadius ?? 6], "the bar's fill and radius").toEqual([true, 6]);
+  await app.press("label:Layers tab");
+  expect([app.count("label:Select layer Shape 1"), app.count("label:Select layer Text 2"), app.count("label:Bring Shape 1 forward"), app.count("label:Bring Text 2 forward")], "both selected").toEqual([1, 1, 1, 1]);
+  await app.press("label:Select layer Shape 1");
+  await app.press("label:Style tab");
+  expect([...box(app), insideComp(app), num(app, "start"), num(app, "duration"), num(app, "radius"), app.shows("text:#4F8CFF")]).toEqual([16, 144, 109, 24, true, 10, 50, 6, true]);
+  await app.press("label:Layers tab");
+  await app.press("label:Select layer Text 2");
+  await app.press("label:Style tab");
+  expect(app.value("id:inspector-text")).toBe("Your name");
+  expect([...box(app), insideComp(app), num(app, "font-size"), num(app, "line-height")]).toEqual([23, 150, 95, 13, true, 11, 1.2]);
+  expect([selected(app, "Weight 700"), selected(app, "Align text left"), app.shows("text:#0B0D11")]).toEqual([true, true, true]);
+  await app.press("label:Layers tab");
+  await app.press("label:Select layer Shape 1");
+  await app.press("label:Motion tab");
+  expect([selected(app, "Transition in slideRight"), text(app, "id:in-duration-value"), selected(app, "In easing easeOut")]).toEqual([true, "10", true]);
+  await undoRevertsTheWholePreset(app, 2);
+});
+
+test("Add a badge layer drops a green pill above the centre with a pop as one undo step", async () => {
+  const app = await studio();
+  await seekFrame(app, 10);
+  await app.press("label:Add a badge layer");
+  expect([app.count("id:clip-layer-1"), app.value("id:inspector-name")]).toEqual([1, "Badge 1"]);
+  expect(app.value("id:inspector-text")).toBe("NEW");
+  expect([...box(app), insideComp(app), num(app, "padding")]).toEqual([70, 16, 180, 40, true, 2]);
+  await seekFrame(app, 20);
+  expect(app.count("id:overlay-badge-label-layer-1"), "the pill shows once its pop is done").toBe(1);
+  expect([num(app, "font-size"), selected(app, "Weight 800"), app.shows("text:#06281C"), app.count("label:Transition in scalePop 12f")]).toEqual([5, true, true, 1]);
+  await app.press("label:Project tab");
+  const tsx = text(app, "id:tsx-preview");
+  expect([tsx.includes('backgroundColor: "#34d399"'), tsx.includes("padding: 2")], "the pill's fill and padding in the exported TSX").toEqual([true, true]);
+  await undoRevertsTheWholePreset(app, 1);
+});
+
+test("Add an Arrow drops a violet outlined arrow across the centre as one undo step", async () => {
+  const app = await studio();
+  await seekFrame(app, 10);
+  await app.press("label:Add an Arrow");
+  expect([app.count("id:clip-layer-1"), app.count("id:shape-layer-1"), app.count("id:overlay-text-layer-1"), selected(app, "arrow shape")]).toEqual([1, 0, 0, true]);
+  expect([...box(app), insideComp(app), num(app, "stroke"), selected(app, "Shape filled")]).toEqual([136, 81, 48, 19, true, 3, false]);
+  expect(app.count("label:Transition in fade 10f")).toBe(0);
+  await app.press("label:Project tab");
+  const tsx = text(app, "id:tsx-preview");
+  expect([tsx.includes('stroke="#a78bfa"'), tsx.includes("strokeWidth={3}")], "the arrow's stroke in the exported TSX").toEqual([true, true]);
+  await undoRevertsTheWholePreset(app, 1);
+});
+
+test("a preset whose fade does not fit the remaining frames keeps no transition", async () => {
+  const app = await studio();
+  await app.press("label:Jump to end");
+  await app.press("label:Add a text layer");
+  expect([num(app, "start"), num(app, "duration"), app.count("label:Transition in fade 10f"), app.count("id:overlay-text-layer-1")]).toEqual([59, 1, 0, 1]);
 });
 
 test("the inspector edits the selected layer's text, size, position and timing live", async () => {
@@ -108,13 +236,13 @@ test("the inspector edits the selected layer's text, size, position and timing l
   await app.type("id:inspector-text", "Hello studio");
   expect(app.count("text:Hello studio")).toBe(3);
   expect(text(app, "id:font-size-value")).toBe("16");
-  await dragSlider(app, "id:inspector-font-size", "Size", 0.5);
+  await dragSlider(app, "id:inspector-font-size", "Font size", 0.5);
   expect(Number(text(app, "id:font-size-value"))).toBeGreaterThan(30);
   expect(text(app, "id:x-value")).toBe("32");
   await dragSlider(app, "id:inspector-x", "X", 0.2);
   expect(Number(text(app, "id:x-value"))).toBeGreaterThanOrEqual(200);
   expect(Number(text(app, "id:x-value"))).toBeLessThan(320 - 60);
-  await dragSlider(app, "id:inspector-start", "Start", 0.5);
+  await dragSlider(app, "id:inspector-start", "Start f", 0.5);
   const start = Number(text(app, "id:start-value"));
   expect(start).toBeGreaterThanOrEqual(28);
   expect(start).toBeLessThanOrEqual(31);
@@ -122,8 +250,8 @@ test("the inspector edits the selected layer's text, size, position and timing l
   expect(app.count("text:Hello studio")).toBe(2);
   await app.press("label:Jump to end");
   expect(app.count("text:Hello studio")).toBe(3);
-  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
-  expect(text(app, "id:opacity-value")).toBe("0.00");
+  await dragSlider(app, "id:inspector-opacity", "Opacity %", -1);
+  expect(text(app, "id:opacity-value")).toBe("0");
   await app.press("label:Layer visible");
   expect(app.count("text:Hello studio")).toBe(2);
 });
@@ -132,7 +260,7 @@ test("layers can be picked in the Layers tab, hidden, duplicated and deleted", a
   const app = await studio();
   await app.press("label:Add a text layer");
   await app.press("label:Add a shape layer");
-  expect(app.count("text:Title")).toBe(2);
+  expect(app.count("text:Title")).toBe(3);
   expect(app.count("text:rect")).toBe(2);
   expect(app.shows("text:#86AAFF")).toBe(true);
   await app.press("label:Color #f5b541");
@@ -141,21 +269,21 @@ test("layers can be picked in the Layers tab, hidden, duplicated and deleted", a
   expect(app.count("label:Select layer Text 1")).toBe(1);
   expect(app.count("label:Select layer Shape 2")).toBe(1);
   await app.press("label:Select layer Text 1");
-  await app.press("label:Inspector tab");
+  await app.press("label:Style tab");
   expect(app.value("id:inspector-text")).toBe("Title");
   await app.press("label:Layers tab");
   await app.press("id:layer-eye-layer-1");
-  expect(app.count("text:Title")).toBe(1);
-  await app.press("id:layer-eye-layer-1");
   expect(app.count("text:Title")).toBe(2);
-  await app.press("label:Inspector tab");
+  await app.press("id:layer-eye-layer-1");
+  expect(app.count("text:Title")).toBe(3);
+  await app.press("label:Style tab");
   await app.press("label:Safe areas");
   expect(app.accessibility("label:Safe areas")?.selected).not.toBe(true);
   expect(app.count("text:Title safe")).toBe(0);
   await app.press("label:Safe areas");
   await app.press("label:Layers tab");
   await app.press("label:Select layer Text 1");
-  await app.press("label:Inspector tab");
+  await app.press("label:Style tab");
   const before = app.count("text:Title");
   await app.press("label:Duplicate layer");
   expect(app.count("text:Title")).toBe(before + 2);
@@ -163,12 +291,12 @@ test("layers can be picked in the Layers tab, hidden, duplicated and deleted", a
   expect(app.count("label:Select layer Text 3")).toBe(1);
   expect(app.count("label:Select layer Text 1")).toBe(1);
   await app.press("label:Select layer Text 3");
-  await app.press("label:Inspector tab");
+  await app.press("label:Style tab");
   await app.press("label:Delete layer");
   await app.press("label:Layers tab");
   expect(app.count("label:Select layer Text 3")).toBe(0);
   expect(app.count("label:Select layer Text 1")).toBe(1);
-  expect(app.count("text:Title")).toBe(2);
+  expect(app.count("text:Title")).toBe(3);
   await app.press("label:Project tab");
   expect(app.count("text:320 × 180")).toBe(1);
   expect(app.count("text:60 frames · 00:02.00")).toBe(1);
@@ -237,11 +365,11 @@ test("a layer's edits repaint its overlay on the stage", async () => {
   await app.press("label:arrow shape");
   expect(app.accessibility("label:arrow shape")?.selected).toBe(true);
   expect(app.count("id:shape-layer-1")).toBe(0);
-  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
-  expect(text(app, "id:opacity-value")).toBe("0.00");
+  await dragSlider(app, "id:inspector-opacity", "Opacity %", -1);
+  expect(text(app, "id:opacity-value")).toBe("0");
   expect(app.count("id:overlay-layer-1"), "a layer at opacity 0 paints nothing, as the render does").toBe(0);
-  await dragSlider(app, "id:inspector-opacity", "Opacity", 0.5);
-  expect(Number(text(app, "id:opacity-value"))).toBeGreaterThan(0.4);
+  await dragSlider(app, "id:inspector-opacity", "Opacity %", 0.5);
+  expect(Number(text(app, "id:opacity-value"))).toBeGreaterThan(40);
   expect(app.count("id:overlay-layer-1")).toBe(1);
 });
 
@@ -298,7 +426,7 @@ test("an ellipse, triangle or star remounts its canvas when its fill or stroke c
   await app.press("label:star shape");
   await app.press("label:Color #a78bfa");
   expect([app.count(`id:${mount("star", "#a78bfa")}`), app.count(`id:${mount("triangle", "#f5b541")}`)]).toEqual([1, 0]);
-  await dragSlider(app, "id:inspector-stroke", "Stroke", 0.25);
+  await dragSlider(app, "id:inspector-stroke", "Stroke width", 0.25);
   const stroke = Number(text(app, "id:stroke-value"));
   expect(stroke).toBeGreaterThan(0);
   expect([app.count(`id:${mount("star", "#a78bfa", stroke)}`), app.count(`id:${mount("star", "#a78bfa")}`)]).toEqual([1, 0]);
@@ -333,6 +461,18 @@ test("the dock keeps the timecode inside the window at 1175 and 960 wide", async
   }
 });
 
+test("the Add strip leaves the save status room for a loaded file name at 1280, 1015 and 960 wide", async () => {
+  for (const width of [1280, 1015, 960]) {
+    const app = await open("./studio.tsx", { width, height: 800, platform: "macos" });
+    const strip = app.layout("id:add-strip")!;
+    const status = app.layout("id:save-status")!;
+    expect([strip.hidden, strip.clipped, status.hidden, status.clipped]).toEqual([false, false, false, false]);
+    expect(strip.x + strip.width, `${width}: the strip ends before the status`).toBeLessThan(status.x);
+    expect(status.x + status.width, `${width}: the status ends inside the window`).toBeLessThanOrEqual(width - 12);
+    expect(width - 12 - (strip.x + strip.width), `${width}: room for a loaded file name`).toBeGreaterThanOrEqual(128);
+  }
+});
+
 test("escape closes the shortcuts modal and keeps the selection", async () => {
   const app = await studio();
   await app.press("label:Add a text layer");
@@ -341,4 +481,25 @@ test("escape closes the shortcuts modal and keeps the selection", async () => {
   expect(app.count("id:shortcuts-modal")).toBe(1);
   await app.keyboard.press("escape");
   expect([app.count("id:shortcuts-modal"), app.value("id:inspector-name"), app.accessibility("label:Select tool")?.selected]).toEqual([0, "Text 1", true]);
+});
+
+test("mod+shift+k splits the selected clip at the playhead, and does nothing on a clip's edge", async () => {
+  const app = await studio();
+  await seekFrame(app, 10);
+  await app.press("label:Add a text layer");
+  await app.keyboard.press("mod+shift+k");
+  expect([app.count("id:clip-layer-1"), app.count("id:clip-layer-2")], "the playhead is on the clip's first frame").toEqual([1, 0]);
+  await seekFrame(app, 30);
+  await app.keyboard.press("mod+shift+k");
+  expect([app.count("id:clip-layer-1"), app.count("id:clip-layer-2"), app.value("id:inspector-name"), app.enabled("label:Undo the last edit")]).toEqual([1, 1, "Text 2", true]);
+  await app.press("label:Undo the last edit");
+  expect(app.count("id:clip-layer-2")).toBe(0);
+});
+
+test("the shortcuts overlay lists every binding once, in its four groups", () => {
+  const listed = SHORTCUT_HELP.flatMap((group) => group.entries).flatMap((entry) => entry.keys);
+  expect(SHORTCUT_HELP.map((group) => group.title)).toEqual(["Tools", "Playback", "Editing", "View"]);
+  expect([...listed].sort(), "every binding is listed and every listed key is bound").toEqual(boundShortcuts().sort());
+  expect(new Set(listed).size).toBe(listed.length);
+  expect(SHORTCUT_HELP.flatMap((group) => group.entries).find((entry) => entry.text === "Split at playhead")?.keys).toEqual(["mod+shift+k"]);
 });

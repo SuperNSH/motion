@@ -20,10 +20,16 @@ export const INK = {
   cyan: "#22d3ee",
   rose: "#fb7185",
   white: "#ffffff",
+  stage: "#0b0d11",
+  stageBorder: "#1f2533",
 } as const;
 
 export const STUDIO_FONT_SIZE = 12;
 export const TRACK_HEIGHT = 24;
+const ICON_SIZE = 28;
+const NUMBER_WIDTH = 96;
+const FIELD_LABEL_WIDTH = 80;
+const FIELD_VALUE_WIDTH = 44;
 
 export const LABEL: TextStyle = { color: INK.muted, fontSize: 11, fontWeight: 600, letterSpacing: 0.4 };
 export const MUTED: TextStyle = { color: INK.muted, fontSize: STUDIO_FONT_SIZE };
@@ -48,6 +54,15 @@ export function disabled(is: boolean): ViewStyle {
   return is ? { opacity: 0.38 } : {};
 }
 
+export function displayNumber(value: number): string {
+  const rounded = Math.round(value * 100) / 100;
+  return rounded === 0 ? "0" : String(rounded);
+}
+
+export function percent(value: number): string {
+  return displayNumber(value * 100);
+}
+
 type ButtonTone = "default" | "accent" | "danger";
 
 function buttonOn(props: { selected?: () => boolean }): boolean {
@@ -58,14 +73,12 @@ function buttonOff(props: { disabled?: () => boolean }): boolean {
   return props.disabled?.() ?? false;
 }
 
-function buttonStyle(on: boolean, off: boolean, tone: ButtonTone, width: number | undefined): ViewStyle {
+function buttonStyle(on: boolean, off: boolean, tone: ButtonTone, width: number | undefined, square: boolean): ViewStyle {
   const border = on || tone === "accent" ? INK.blue : tone === "danger" ? INK.rose : INK.border;
   const background = on || tone === "accent" ? INK.blueSoft : INK.card;
+  const box: ViewStyle = square ? { width: ICON_SIZE, height: ICON_SIZE, paddingLeft: 0, paddingRight: 0 } : { minWidth: width, height: 28, paddingLeft: 10, paddingRight: 10 };
   return {
-    minWidth: width,
-    height: 28,
-    paddingLeft: 10,
-    paddingRight: 10,
+    ...box,
     borderRadius: 6,
     borderWidth: 1,
     borderColor: border,
@@ -76,7 +89,8 @@ function buttonStyle(on: boolean, off: boolean, tone: ButtonTone, width: number 
   };
 }
 
-function buttonTextStyle(on: boolean, off: boolean, tone: ButtonTone): TextStyle {
+function buttonTextStyle(on: boolean, off: boolean, tone: ButtonTone, square: boolean): TextStyle {
+  if (square) return { color: INK.text, fontSize: 14, fontWeight: 500 };
   const color = off ? INK.faint : on || tone === "accent" ? INK.text : tone === "danger" ? INK.rose : INK.muted;
   return { color, fontSize: STUDIO_FONT_SIZE, fontWeight: 600 };
 }
@@ -89,9 +103,11 @@ export function StudioButton(props: {
   testID?: string;
   children: string;
   width?: number;
+  square?: boolean;
   tone?: ButtonTone;
 }) {
   const tone = props.tone ?? "default";
+  const square = props.square === true;
   return (
     <Button
       testID={props.testID}
@@ -100,9 +116,9 @@ export function StudioButton(props: {
       selected={buttonOn(props)}
       disabled={buttonOff(props)}
       onPress={props.onPress}
-      style={buttonStyle(buttonOn(props), buttonOff(props), tone, props.width)}
+      style={buttonStyle(buttonOn(props), buttonOff(props), tone, props.width, square)}
     >
-      <Text style={buttonTextStyle(buttonOn(props), buttonOff(props), tone)}>{props.children}</Text>
+      <Text style={buttonTextStyle(buttonOn(props), buttonOff(props), tone, square)}>{props.children}</Text>
     </Button>
   );
 }
@@ -201,32 +217,32 @@ export function Field(props: {
 } & DragHandlers) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, ...disabled(props.disabled ?? false) }}>
-      <Text style={{ width: 56, color: INK.muted, fontSize: 11 }}>{props.label}</Text>
+      <Text style={{ width: FIELD_LABEL_WIDTH, color: INK.muted, fontSize: 11, numberOfLines: 1 }}>{props.label}</Text>
       <StudioSlider testID={`inspector-${props.id}`} label={props.label} style={{ flex: 1 }} min={props.min} max={props.max} step={props.step} value={props.value} onChange={props.onChange} onDragStart={props.onDragStart} onDragEnd={props.onDragEnd} disabled={props.disabled ?? false} />
-      <View testID={`${props.id}-value`} style={{ width: 48, alignItems: "flex-end" }}>
-        <Text style={{ color: INK.text, fontSize: 11, ...TABULAR }}>{(props.format ?? String)(props.value())}</Text>
+      <View testID={`${props.id}-value`} style={{ width: FIELD_VALUE_WIDTH, alignItems: "flex-end" }}>
+        <Text style={{ color: INK.text, fontSize: 11, ...TABULAR }}>{(props.format ?? displayNumber)(props.value())}</Text>
       </View>
     </View>
   );
 }
 
-export function NumberField(props: { id: string; label: string; value: () => number; onChange: (value: number) => void; width?: number; min?: number; max?: number; integer?: boolean; disabled?: boolean }) {
-  const draft = signal(String(props.value()));
+export function NumberField(props: { id: string; label: string; name?: string; value: () => number; onChange: (value: number) => void; width?: number; min?: number; max?: number; integer?: boolean; disabled?: boolean }) {
+  const draft = signal(displayNumber(props.value()));
   effect(() => {
     const current = props.value();
     untracked(() => {
-      if (Number(untracked(draft)) !== current) draft.set(String(current));
+      if (Number(untracked(draft)) !== current) draft.set(displayNumber(current));
     });
   });
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 6, ...disabled(props.disabled ?? false) }}>
-      <Text style={{ width: 52, color: INK.muted, fontSize: 11, numberOfLines: 1 }}>{props.label}</Text>
+      <Text style={{ width: 52, color: INK.muted, fontSize: 11, numberOfLines: 1, ...TABULAR }}>{props.label}</Text>
       <Input
         testID={props.id}
-        accessibilityLabel={props.label}
+        accessibilityLabel={props.name ?? props.label}
         disabled={props.disabled ?? false}
         value={draft()}
-        style={{ ...INPUT_STYLE, width: props.width ?? 72, height: 26, paddingHorizontal: 8, fontSize: 12, ...TABULAR }}
+        style={{ ...INPUT_STYLE, width: props.width ?? NUMBER_WIDTH, height: 26, paddingHorizontal: 8, fontSize: 12, ...TABULAR }}
         onChange={(e) => {
           draft.set(e.value);
           const parsed = Number(e.value);
@@ -256,7 +272,7 @@ export function StudioTabs<T extends string>(props: { tabs: [T, string][]; activ
           onPress={() => props.onSelect(id)}
           style={{ flex: 1, paddingVertical: 10, alignItems: "center" }}
         >
-          <Text style={{ color: props.active() === id ? INK.text : INK.muted, fontSize: STUDIO_FONT_SIZE, fontWeight: 600 }}>{title}</Text>
+          <Text style={{ color: props.active() === id ? INK.text : INK.muted, fontSize: STUDIO_FONT_SIZE, fontWeight: props.active() === id ? 700 : 600 }}>{title}</Text>
         </Tab>
       ))}
     </Tabs>

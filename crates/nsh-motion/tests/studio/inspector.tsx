@@ -80,6 +80,7 @@ function Controls(props: { store: StudioStore; fixtures?: boolean }) {
         {button("Seek 15", () => store.dispatch({ type: "SEEK", frame: 15 }))}
         {button("Keyframe x 0 to 300", () => store.dispatch({ type: "UPDATE_LAYER", id: "layer-1", patch: { keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 30, value: 300, easing: "linear" }] } } }))}
         {button("Keyframe x 32 to 100", () => store.dispatch({ type: "UPDATE_LAYER", id: "layer-1", patch: { keyframes: { x: [{ frame: 0, value: 32, easing: "linear" }, { frame: 30, value: 100, easing: "linear" }] } } }))}
+        {button("Noisy keyframe", () => store.dispatch({ type: "SET_KEYFRAME", id: "layer-1", prop: "x", frame: 30, value: 51.41000000000001 }))}
         {button("Long mp4 failure", () => failedStore.set({ ...store, mp4Status: () => "error", mp4Message: () => LONG_FAILURE }))}
         {button("Long transition in", () => store.dispatch({ type: "SET_TRANSITION", id: "layer-1", edge: "in", transition: { kind: "fade", duration: 180, easing: "easeOut" } }))}
         {button("Set export paths", () => {

@@ -42,6 +42,7 @@ const VOLUME_WIDTH = 72;
 const TIMECODE_WIDTH = 150;
 const CLIP_TEXT = "#0b0d12";
 const TICK_LABEL_WIDTH = 56;
+const MINOR_TICK_PX = 8;
 const RULER_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1500, 3000, 6000];
 const KEYFRAME_PROPS: readonly KeyframeProp[] = ["x", "y", "scale", "rotation", "opacity"];
 const KEYFRAME_COLORS: Record<KeyframeProp, string> = { x: INK.blue, y: INK.violet, scale: INK.emerald, rotation: INK.amber, opacity: INK.rose };
@@ -53,6 +54,10 @@ const SCROLLBAR_ROOM = 8;
 const TRACKS_SCROLLBAR: ScrollbarTheme = { mode: "always", vertical: { style: { position: "absolute", top: 0, bottom: 0, right: 0, width: SCROLLBAR_ROOM, padding: 2 }, thumbStyle: { borderRadius: 2, backgroundColor: INK.muted } } };
 const SCRUB_TRACK: ViewStyle = { height: 14, justifyContent: "center", backgroundColor: "transparent" };
 const TRANSPORT_ROW: ViewStyle = { height: TRANSPORT_ROW_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6 };
+const PLAYHEAD_WIDTH = 1;
+const PLAYHEAD_HEAD = 7;
+const GRIP_STYLE: ViewStyle = { position: "absolute", top: 0, bottom: 0, width: 3, backgroundColor: "#00000055" };
+const MARK_BRACKET: ViewStyle = { position: "absolute", bottom: 0, width: 1, height: 8, backgroundColor: INK.amber, pointerEvents: "none" };
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -73,6 +78,26 @@ export function frameAtX(x: number, laneWidth: number, view: TimelineView): numb
 export function rulerStep(span: number, width: number): number {
   const frameWidth = span > 0 && width > 0 ? width / span : 0;
   return RULER_STEPS.find((step) => step * frameWidth >= 64) ?? RULER_STEPS[RULER_STEPS.length - 1];
+}
+
+export function rulerLabels(view: TimelineView, laneWidth: number, step: number): number[] {
+  const out: number[] = [];
+  for (let f = Math.ceil(view.start / step) * step; f <= view.start + view.span && out.length < 400; f += step) {
+    const x = clipX(f, laneWidth, view);
+    if (x > 0 && x + TICK_LABEL_WIDTH > laneWidth) break;
+    out.push(f);
+  }
+  return out;
+}
+
+export function rulerMinorTicks(view: TimelineView, laneWidth: number, labels: readonly number[]): number[] {
+  if (laneWidth <= 0 || view.span <= 0 || laneWidth / view.span < MINOR_TICK_PX) return [];
+  const majors = new Set(labels);
+  const out: number[] = [];
+  for (let f = Math.max(0, Math.ceil(view.start)); f < view.start + view.span && out.length < 400; f++) {
+    if (!majors.has(f)) out.push(f);
+  }
+  return out;
 }
 
 export function timecodeLabel(frame: number, fps: number, duration: number): string {
@@ -138,6 +163,24 @@ export function snapMove(from: number, duration: number, edges: readonly number[
   return start !== from ? start : snapFrame(from + duration, edges, laneWidth, view, alt) - duration;
 }
 
+export function playheadX(frame: number, laneWidth: number, view: TimelineView): number {
+  return Math.round(clipX(frame, laneWidth, view));
+}
+
+function splitTargetsAtPlayhead(store: StudioStore): string[] {
+  const frame = store.state().frame;
+  return store.selected().filter((layer) => frame > layer.from && frame < layer.from + layer.duration).map((layer) => layer.id);
+}
+
+export function splitAtPlayhead(store: StudioStore): void {
+  const targets = splitTargetsAtPlayhead(store);
+  if (targets.length === 0) return;
+  if (store.gesture()) store.dispatch({ type: "END_GESTURE" });
+  store.dispatch({ type: "BEGIN_GESTURE" });
+  for (const id of targets) store.dispatch({ type: "SPLIT_CLIP_AT", id, frame: store.state().frame });
+  store.dispatch({ type: "END_GESTURE" });
+}
+
 function clipColor(kind: StudioLayer["kind"]): string {
   return kind === "text" ? INK.amber : kind === "shape" ? INK.violet : INK.emerald;
 }
@@ -165,6 +208,7 @@ export function StudioTimeline(props: { store: StudioStore }) {
   const view = signal<TimelineView>(fitView(duration()));
   const frame = () => state().frame;
   const fps = () => store.comp()?.fps ?? 30;
+  const playheadLeft = () => TIMELINE_GUTTER + playheadX(frame(), laneWidth(), view());
 
   let keyed = compKey();
   effect(() => {
@@ -296,7 +340,24 @@ export function StudioTimeline(props: { store: StudioStore }) {
       <View style={{ position: "relative", gap: 2 }}>
         <Ruler store={store} laneWidth={laneWidth} view={view} duration={duration} fps={fps} handlers={laneHandlers} />
         <Tracks store={store} laneWidth={laneWidth} view={view} duration={duration} laneHandlers={laneHandlers} trackHandlers={trackHandlers} />
-        <View testID="playhead" style={{ pointerEvents: "none", position: "absolute", left: TIMELINE_GUTTER + clipX(frame(), laneWidth(), view()) - 1, top: 0, bottom: 0, width: 2, backgroundColor: INK.text }} />
+        <View testID="playhead" style={{ pointerEvents: "none", position: "absolute", left: playheadLeft(), top: 0, bottom: 0, width: PLAYHEAD_WIDTH, backgroundColor: INK.blue }} />
+        <View
+          testID="playhead-head"
+          style={{
+            pointerEvents: "none",
+            position: "absolute",
+            left: playheadLeft() - PLAYHEAD_HEAD / 2,
+            top: 0,
+            width: 0,
+            height: 0,
+            borderLeftWidth: PLAYHEAD_HEAD / 2,
+            borderRightWidth: PLAYHEAD_HEAD / 2,
+            borderTopWidth: PLAYHEAD_HEAD,
+            borderLeftColor: "transparent",
+            borderRightColor: "transparent",
+            borderTopColor: INK.blue,
+          }}
+        />
       </View>
     </View>
   );
@@ -354,6 +415,9 @@ function Transport(props: { store: StudioStore; view: () => TimelineView; durati
             </StudioButton>
           )}
         </If>
+        <StudioButton label="Split at playhead" disabled={() => splitTargetsAtPlayhead(store).length === 0} onPress={() => splitAtPlayhead(store)}>
+          ✂ Split
+        </StudioButton>
         <StudioButton label="Add a marker at the playhead" onPress={() => store.dispatch({ type: "ADD_MARKER", frame: state().frame })}>
           + Marker
         </StudioButton>
@@ -391,20 +455,9 @@ function Ruler(props: { store: StudioStore; laneWidth: Signal<number>; view: () 
   const width = props.laneWidth;
   const view = props.view;
   const step = () => rulerStep(view().span, width());
-  const ticks = () => {
-    const current = view();
-    const lane = width();
-    const out: number[] = [];
-    for (let f = Math.ceil(current.start / step()) * step(); f <= current.start + current.span && out.length < 400; f += step()) {
-      const x = clipX(f, lane, current);
-      if (x > 0 && x + TICK_LABEL_WIDTH > lane) break;
-      out.push(f);
-    }
-    return out;
-  };
-  const first = () => state().inFrame ?? 0;
-  const last = () => state().outFrame ?? props.duration() - 1;
-  const marked = () => state().inFrame !== null || state().outFrame !== null;
+  const labels = () => rulerLabels(view(), width(), step());
+  const minors = () => rulerMinorTicks(view(), width(), labels());
+  const range = () => (state().inFrame === null && state().outFrame === null ? null : { from: state().inFrame ?? 0, to: state().outFrame ?? props.duration() });
   return (
     <View style={{ flexDirection: "row", height: RULER_HEIGHT }}>
       <View style={{ width: TIMELINE_GUTTER, justifyContent: "center" }}>
@@ -421,13 +474,13 @@ function Ruler(props: { store: StudioStore; laneWidth: Signal<number>; view: () 
         onMouseUp={props.handlers.onMouseUp}
         onTouchEnd={props.handlers.onTouchEnd}
       >
-        <If when={marked()}>
-          {() => <View style={{ pointerEvents: "none", position: "absolute", left: clipX(first(), width(), view()), width: Math.max(2, clipX(last(), width(), view()) - clipX(first(), width(), view())), top: 0, bottom: 0, backgroundColor: INK.blueSoft }} />}
-        </If>
-        {ticks().map((f) => (
+        {minors().map((f) => (
+          <View testID={`ruler-tick-${f}`} style={{ pointerEvents: "none", position: "absolute", left: clipX(f, width(), view()), top: 0, width: 1, height: 3, backgroundColor: INK.faint }} />
+        ))}
+        {labels().map((f) => (
           <View style={{ pointerEvents: "none", position: "absolute", left: clipX(f, width(), view()), top: 0, width: TICK_LABEL_WIDTH, height: 20 }}>
-            <View style={{ position: "absolute", left: 0, top: 0, width: 1, height: 5, backgroundColor: INK.faint }} />
-            <Text style={{ position: "absolute", left: 4, top: 6, width: 50, color: INK.muted, fontSize: 10, fontVariant: ["tabular-nums"], numberOfLines: 1 }}>
+            <View style={{ position: "absolute", left: 0, top: 0, width: 1, height: 6, backgroundColor: INK.muted }} />
+            <Text testID={`ruler-label-${f}`} style={{ position: "absolute", left: 4, top: 6, width: 50, color: INK.muted, fontSize: 10, ...TABULAR, numberOfLines: 1 }}>
               {timecode(f, props.fps())}
             </Text>
           </View>
@@ -458,8 +511,17 @@ function Ruler(props: { store: StudioStore; laneWidth: Signal<number>; view: () 
           trackStyle={SCRUB_TRACK}
           indicatorStyle={{ height: 2, borderRadius: 1, backgroundColor: INK.faint }}
           rangeStyle={{ height: 2, borderRadius: 1, backgroundColor: INK.blue }}
-          thumbStyle={{ width: 10, height: 10, borderRadius: 5, backgroundColor: INK.text }}
+          thumbStyle={{ width: 10, height: 10, borderRadius: 5, backgroundColor: "transparent" }}
         />
+        <If when={range()}>
+          {(r) => (
+            <>
+              <View testID="inout-range" style={{ pointerEvents: "none", position: "absolute", left: clipX(r().from, width(), view()), width: Math.max(1, clipX(r().to, width(), view()) - clipX(r().from, width(), view())), bottom: 0, height: 3, backgroundColor: INK.amber }} />
+              <View testID="inout-start" style={{ ...MARK_BRACKET, left: clipX(r().from, width(), view()) }} />
+              <View testID="inout-end" style={{ ...MARK_BRACKET, left: clipX(r().to, width(), view()) - 1 }} />
+            </>
+          )}
+        </If>
       </View>
     </View>
   );
@@ -472,7 +534,7 @@ function Tracks(props: { store: StudioStore; laneWidth: () => number; view: () =
     <Scroll
       testID="tracks"
       style={{ height: TRACKS_HEIGHT }}
-      contentStyle={{ gap: TRACK_GAP, paddingRight: SCROLLBAR_ROOM }}
+      contentStyle={{ gap: TRACK_GAP }}
       scrollbar={TRACKS_SCROLLBAR}
       onTouchMove={props.trackHandlers.onTouchMove}
       onMouseMove={props.trackHandlers.onMouseMove}
@@ -516,7 +578,7 @@ function Tracks(props: { store: StudioStore; laneWidth: () => number; view: () =
 
 function TrackRow(props: { gutter: JSX.Element; children?: JSX.Element }) {
   return (
-    <View style={{ flexDirection: "row", height: TRACK_HEIGHT, alignItems: "center" }}>
+    <View style={{ flexDirection: "row", height: TRACK_HEIGHT, alignItems: "center", paddingRight: SCROLLBAR_ROOM }}>
       <View style={{ width: TIMELINE_GUTTER, height: TRACK_HEIGHT, flexDirection: "row", alignItems: "center", paddingRight: 6 }}>{props.gutter}</View>
       <View style={LANE_STYLE}>{props.children}</View>
     </View>
@@ -597,9 +659,9 @@ export function LayerClip(props: { layer: () => StudioLayer; selected: () => boo
         top: 0,
         bottom: 0,
         borderRadius: 3,
-        backgroundColor: props.selected() ? INK.text : color(),
+        backgroundColor: color(),
         borderWidth: 1,
-        borderColor: props.selected() ? INK.blue : `${color()}cc`,
+        borderColor: `${color()}cc`,
         opacity: layer().visible ? 1 : 0.55,
         overflow: "hidden",
         cursor: "grab",
@@ -607,10 +669,19 @@ export function LayerClip(props: { layer: () => StudioLayer; selected: () => boo
     >
       <TransitionStrip edge="in" transition={() => layer().transitionIn} clipDuration={() => layer().duration} laneWidth={props.laneWidth} view={props.view} />
       <TransitionStrip edge="out" transition={() => layer().transitionOut} clipDuration={() => layer().duration} laneWidth={props.laneWidth} view={props.view} />
-      <View style={{ position: "absolute", left: 5, right: 5, top: TRANSITION_HEIGHT, height: TRACK_HEIGHT - TRANSITION_HEIGHT * 2, justifyContent: "center" }}>
-        <Text style={{ color: props.selected() ? INK.bg : CLIP_TEXT, fontSize: 10, fontWeight: 700, lineHeight: 12, numberOfLines: 1 }}>{clipLabel(layer())}</Text>
+      <View style={{ position: "absolute", left: 8, right: 8, top: TRANSITION_HEIGHT, height: TRACK_HEIGHT - TRANSITION_HEIGHT * 2, justifyContent: "center" }}>
+        <Text style={{ color: CLIP_TEXT, fontSize: 10, fontWeight: 700, lineHeight: 12, numberOfLines: 1 }}>{clipLabel(layer())}</Text>
       </View>
       <KeyframeStrip layer={layer} laneWidth={props.laneWidth} view={props.view} />
+      <If when={props.selected()}>
+        {() => (
+          <>
+            <View testID={`clip-${layer().id}-ring`} style={{ pointerEvents: "none", position: "absolute", left: 0, top: 0, right: 0, bottom: 0, borderWidth: 2, borderColor: INK.white, borderRadius: 2 }} />
+            <View testID={`clip-${layer().id}-grip-start`} style={{ ...GRIP_STYLE, left: 2 }} />
+            <View testID={`clip-${layer().id}-grip-end`} style={{ ...GRIP_STYLE, right: 2 }} />
+          </>
+        )}
+      </If>
       <View testID={`clip-${layer().id}-start`} style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: EDGE, cursor: "ew-resize" }} />
       <View testID={`clip-${layer().id}-end`} style={{ position: "absolute", right: 0, top: 0, bottom: 0, width: EDGE, cursor: "ew-resize" }} />
     </View>

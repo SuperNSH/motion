@@ -1,9 +1,12 @@
 import { expect, open, test, type App } from "nsh/test";
 import { exportDisabled } from "../../../../tsx/native-studio-inspector";
+import { displayNumber } from "../../../../tsx/native-studio-ui";
 
 async function sidebar(): Promise<App> {
   return open("./inspector.tsx", { width: 1175, height: 800, platform: "macos" });
 }
+
+const SHOT_ERROR = "needs a real platform";
 
 const text = (app: App, selector: string): string => app.accessibility(selector)?.name ?? "";
 const layer = (app: App, id: string): string[] => text(app, `id:harness-layer-${id}`).split(" | ");
@@ -24,22 +27,30 @@ async function shot(app: App, name: string): Promise<void> {
   try {
     await app.screenshot(`/tmp/nsh-native-pro-${name}.png`);
   } catch (error) {
-    if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
+    if (!(error instanceof Error) || !error.message.includes(SHOT_ERROR)) throw error;
+  }
+}
+
+async function ui4Shot(app: App, name: string): Promise<void> {
+  try {
+    await app.screenshot(`/tmp/nsh-native-pro-ui4-${name}.png`);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes(SHOT_ERROR)) throw error;
   }
 }
 
 test("the sidebar switches tabs and an empty inspector asks for a layer", async () => {
   const app = await sidebar();
   for (const [label, id] of [
-    ["Inspector tab", "tab-inspector"],
-    ["Animate tab", "tab-animate"],
+    ["Style tab", "tab-inspector"],
+    ["Motion tab", "tab-animate"],
     ["Layers tab", "tab-layers"],
     ["Project tab", "tab-project"],
   ]) {
     expect([app.count(`label:${label}`), app.count(`id:${id}`)], label).toEqual([1, 1]);
   }
-  expect([text(app, "id:harness-tab"), app.shows("text:Select a layer to edit it"), app.accessibility("label:Inspector tab")?.selected]).toEqual(["inspector", true, true]);
-  await app.press("label:Animate tab");
+  expect([text(app, "id:harness-tab"), app.shows("text:Select a layer to edit it"), app.accessibility("label:Style tab")?.selected]).toEqual(["inspector", true, true]);
+  await app.press("label:Motion tab");
   expect([text(app, "id:harness-tab"), app.shows("text:Select a layer to animate it")]).toEqual(["animate", true]);
   await app.press("label:Layers tab");
   expect(text(app, "id:harness-tab")).toBe("layers");
@@ -58,7 +69,7 @@ test("the inspector edits a text layer's text, preset, size, position, timing, o
   await app.clear("id:inspector-text");
   await app.type("id:inspector-text", "Hello studio");
   expect([app.value("id:inspector-text"), styleField(app, "1", "text")]).toEqual(["Hello studio", "Hello studio"]);
-  await dragSlider(app, "id:inspector-font-size", "Size", 0.5);
+  await dragSlider(app, "id:inspector-font-size", "Font size", 0.5);
   expect(Number(text(app, "id:font-size-value"))).toBeGreaterThan(30);
   expect(Number(styleField(app, "1", "size"))).toBe(Number(text(app, "id:font-size-value")));
   await app.press("label:Subtitle preset");
@@ -69,7 +80,7 @@ test("the inspector edits a text layer's text, preset, size, position, timing, o
   expect([styleField(app, "1", "font"), selected(app, "Font Oswald")]).toEqual(["Oswald", true]);
   await app.press("label:Weight 300");
   expect(styleField(app, "1", "weight")).toBe("300");
-  await dragSlider(app, "id:inspector-letter-spacing", "Tracking", 0.5);
+  await dragSlider(app, "id:inspector-letter-spacing", "Letter spacing", 0.5);
   expect(Number(text(app, "id:letter-spacing-value"))).toBeGreaterThanOrEqual(2);
   await app.press("label:Align text center");
   expect([styleField(app, "1", "align"), selected(app, "Align text center")]).toEqual(["center", true]);
@@ -79,15 +90,15 @@ test("the inspector edits a text layer's text, preset, size, position, timing, o
   await dragSlider(app, "id:inspector-x", "X", 0.4);
   expect(Number(text(app, "id:x-value"))).toBeGreaterThanOrEqual(150);
   expect(numbers(app, "1")[2]).toBe(Number(text(app, "id:x-value")));
-  await dragSlider(app, "id:inspector-start", "Start", 0.5);
+  await dragSlider(app, "id:inspector-start", "Start f", 0.5);
   const start = Number(text(app, "id:start-value"));
   expect(start).toBeGreaterThanOrEqual(28);
   expect(start).toBeLessThanOrEqual(31);
   expect([numbers(app, "1")[0], numbers(app, "1")[1]]).toEqual([start, 60 - start]);
-  await dragSlider(app, "id:inspector-duration", "Duration", -1);
+  await dragSlider(app, "id:inspector-duration", "Duration f", -1);
   expect([text(app, "id:duration-value"), numbers(app, "1")[1]]).toEqual(["1", 1]);
-  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
-  expect([text(app, "id:opacity-value"), numbers(app, "1")[8]]).toEqual(["0.00", 0]);
+  await dragSlider(app, "id:inspector-opacity", "Opacity %", -1);
+  expect([text(app, "id:opacity-value"), numbers(app, "1")[8]]).toEqual(["0", 0]);
   expect(checked(app, "Layer visible")).toBe(true);
   await app.press("label:Layer visible");
   expect(checked(app, "Layer visible")).toBe(false);
@@ -111,10 +122,10 @@ test("shape chips, fill, stroke, radius, badge padding, shadow, rotation, scale,
   await app.press("label:Shape filled");
   expect(styleField(app, "1", "fill")).toBe("#86aaff");
   expect(text(app, "id:stroke-value")).toBe("2");
-  await dragSlider(app, "id:inspector-stroke", "Stroke", 0.5);
+  await dragSlider(app, "id:inspector-stroke", "Stroke width", 0.5);
   expect(Number(text(app, "id:stroke-value"))).toBeGreaterThanOrEqual(19);
   expect(styleField(app, "1", "strokeW")).toBe(text(app, "id:stroke-value"));
-  await dragSlider(app, "id:inspector-radius", "Radius", -1);
+  await dragSlider(app, "id:inspector-radius", "Corner radius", -1);
   expect(text(app, "id:radius-value")).toBe("0");
   await app.press("label:Color #f5b541");
   expect(styleField(app, "1", "fill")).toBe("#f5b541");
@@ -125,11 +136,11 @@ test("shape chips, fill, stroke, radius, badge padding, shadow, rotation, scale,
   expect(has(app, "1", "shadow:1")).toBe(true);
   expect([text(app, "id:shadow-y-value"), text(app, "id:shadow-blur-value")]).toEqual(["4", "12"]);
 
-  await dragSlider(app, "id:inspector-rotation", "Rotate", 0.25);
-  expect(Math.abs(Number(text(app, "id:rotation-value")) - 180)).toBeLessThanOrEqual(2);
-  expect(Math.abs(numbers(app, "1")[6] - 180)).toBeLessThanOrEqual(2);
-  await dragSlider(app, "id:inspector-scale", "Scale", -1);
-  expect([text(app, "id:scale-value"), numbers(app, "1")[7]]).toEqual(["0.1", 0.1]);
+  await dragSlider(app, "id:inspector-rotation", "Rotate °", 0.25);
+  expect(Math.abs(Number(text(app, "id:rotation-value")) - 180)).toBeLessThanOrEqual(4);
+  expect(Math.abs(numbers(app, "1")[6] - 180)).toBeLessThanOrEqual(4);
+  await dragSlider(app, "id:inspector-scale", "Scale %", -1);
+  expect([text(app, "id:scale-value"), numbers(app, "1")[7]]).toEqual(["10", 0.1]);
   await dragSlider(app, "id:inspector-w", "W", 0.25);
   expect(Number(text(app, "id:w-value"))).toBeGreaterThan(150);
   expect(checked(app, "Lock layer")).toBe(false);
@@ -200,10 +211,10 @@ test("the multi-selection header aligns, duplicates and deletes every selected l
   expect(text(app, "id:harness-layers")).toBe("4");
 });
 
-test("the Animate tab toggles, eases and deletes keyframes and sets transitions", async () => {
+test("the Motion tab toggles, eases and deletes keyframes and sets transitions", async () => {
   const app = await sidebar();
   await app.press("label:Add text layer");
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   expect(app.shows("text:Frame 0 · local 0")).toBe(true);
   expect(layer(app, "1").join(" | ")).toContain("kf:x=0,y=0,scale=0,rotation=0,opacity=0");
   await app.press("label:Toggle keyframe on x");
@@ -213,11 +224,11 @@ test("the Animate tab toggles, eases and deletes keyframes and sets transitions"
   await shot(app, "animate");
   await app.press("label:Seek 20");
   expect(app.shows("text:Frame 20 · local 20")).toBe(true);
-  await app.press("label:Inspector tab");
+  await app.press("label:Style tab");
   await dragSlider(app, "id:inspector-x", "X", 0.525);
   const x = Number(text(app, "id:x-value"));
   expect(x).toBeGreaterThanOrEqual(199);
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   expect([app.shows(`text:x ${x}`), has(app, "1", "kf:x=2,y=0"), app.value("id:keyframe-value-x-20")]).toEqual([true, true, String(x)]);
   await app.press("label:Delete keyframe x at 0");
   expect([has(app, "1", "kf:x=1,y=0"), app.count("label:Delete keyframe x at 0")]).toEqual([true, 0]);
@@ -276,7 +287,7 @@ test("the Layers tab lists layers topmost first and reorders, toggles and delete
   await app.press("label:Seek to sequence scene-two");
   expect(text(app, "id:harness-frame")).toBe("20");
   await shot(app, "layers");
-  await app.press("label:Inspector tab");
+  await app.press("label:Style tab");
   await app.press("label:Delete layer");
   expect([text(app, "id:harness-layers"), text(app, "id:harness-order")]).toEqual(["2", "layer-3,layer-2"]);
 });
@@ -335,22 +346,22 @@ test("the text and name fields keep a draft: clearing then typing replaces the t
   expect([app.value("id:inspector-name"), styleField(app, "1", "name")]).toEqual(["Hero", "Hero"]);
 });
 
-test("the Animate tab shows the sampled value at the playhead and stores it when a keyframe is added", async () => {
+test("the Motion tab shows the sampled value at the playhead and stores it when a keyframe is added", async () => {
   const app = await sidebar();
   await app.press("label:Add text layer");
   await app.press("label:Keyframe x 0 to 300");
   await app.press("label:Seek 15");
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   expect([app.shows("text:Frame 15 · local 15"), app.shows("text:x 150")]).toEqual([true, true]);
   await app.press("label:Toggle keyframe on x");
-  expect([has(app, "1", "kf:x=3,y=0"), app.shows("text:15 →"), app.value("id:keyframe-value-x-15")]).toEqual([true, true, "150"]);
+  expect([has(app, "1", "kf:x=3,y=0"), app.shows("text:f15 →"), app.value("id:keyframe-value-x-15")]).toEqual([true, true, "150"]);
 });
 
 test("a keyframe's value can be edited and a property un-animated; edits on an animated property write the keyframe at the playhead", async () => {
   const app = await sidebar();
   await app.press("label:Add text layer");
   await app.press("label:Keyframe x 0 to 300");
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   expect(app.value("id:keyframe-value-x-0")).toBe("0");
   expect(app.value("id:keyframe-value-x-30")).toBe("300");
   await app.clear("id:keyframe-value-x-30");
@@ -359,15 +370,15 @@ test("a keyframe's value can be edited and a property un-animated; edits on an a
   expect([app.value("id:keyframe-value-x-30"), has(app, "1", "kf:x=2,y=0")]).toEqual(["900", true]);
   await app.press("label:Seek 15");
   expect(app.shows("text:x 450")).toBe(true);
-  await app.press("label:Inspector tab");
+  await app.press("label:Style tab");
   await dragSlider(app, "id:inspector-x", "X", 0.1);
   const x = Number(text(app, "id:x-value"));
   expect(x).toBeGreaterThan(0);
   expect(has(app, "1", "kf:x=3,y=0")).toBe(true);
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   expect(app.shows(`text:x ${x}`)).toBe(true);
   await app.press("label:Keyframe x 0 to 300");
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   expect(has(app, "1", "kf:x=2,y=0")).toBe(true);
   const undoBefore = Number(text(app, "id:harness-undo"));
   await app.press("label:Remove keyframes on x");
@@ -405,11 +416,11 @@ test("a locked layer's inspector controls are disabled while its lock and visibi
 test("the Duration field bakes a transition the shorter clip would re-time", async () => {
   const app = await sidebar();
   await app.press("label:Add shape layer");
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   await app.press("label:Transition in fade");
   expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
-  await app.press("label:Inspector tab");
-  await dragSlider(app, "id:inspector-duration", "Duration", -1);
+  await app.press("label:Style tab");
+  await dragSlider(app, "id:inspector-duration", "Duration f", -1);
   expect([text(app, "id:duration-value"), has(app, "1", "in:null"), has(app, "1", "rotation=0,opacity=2")]).toEqual(["1", true, true]);
   await app.press("label:Undo");
   expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
@@ -428,16 +439,16 @@ test("each sidebar tab scrolls on its own, so a switch starts at the top", async
   await app.press("label:Add text layer");
   const tabs = app.layout("id:tab-inspector")!;
   const top = tabs.y + tabs.height;
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   await app.scroll("label:Transition out fade", 400);
-  await app.press("label:Inspector tab");
+  await app.press("label:Style tab");
   const name = app.layout("id:inspector-name");
   expect(name, "the name field is on screen").not.toBeNull();
   expect([name!.clipped, name!.hidden, name!.y >= top, name!.y + name!.height <= 800]).toEqual([false, false, true, true]);
   await app.scroll("label:Caption preset", 400);
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   const header = app.layout("text:Frame 0 · local 0");
-  expect(header, "the Animate tab starts at its top").not.toBeNull();
+  expect(header, "the Motion tab starts at its top").not.toBeNull();
   expect([header!.clipped, header!.y >= top]).toEqual([false, true]);
 });
 
@@ -445,7 +456,7 @@ test("the transition length field spans MAX_TRANSITION", async () => {
   const app = await sidebar();
   await app.press("label:Add text layer");
   await app.press("label:Long transition in");
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   expect([text(app, "id:in-duration-value"), has(app, "1", "in:fade 180 easeOut")]).toEqual(["180", true]);
   await dragSlider(app, "id:inspector-in-duration", "In length", 0.5);
   expect([text(app, "id:in-duration-value"), has(app, "1", "in:fade 240 easeOut")]).toEqual(["240", true]);
@@ -495,7 +506,7 @@ test("one drag of an inspector slider is one undo step", async () => {
   expect([Number(text(app, "id:harness-undo")), text(app, "id:harness-dirty")]).toEqual([undo + 1, "true"]);
   await app.press("label:Undo");
   expect([text(app, "id:x-value"), Number(text(app, "id:harness-undo"))]).toEqual(["32", undo]);
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   await app.press("label:Transition in slideUp");
   const before = Number(text(app, "id:harness-undo"));
   await dragSlider(app, "id:inspector-in-duration", "In length", 0.5);
@@ -512,8 +523,90 @@ test("the Transform fields read a keyframed property at the playhead", async () 
   expect([text(app, "id:x-value"), text(app, "id:y-value")]).toEqual(["32", "79"]);
   await app.press("label:Seek 30");
   expect([text(app, "id:x-value"), text(app, "id:w-value"), numbers(app, "1")[2]]).toEqual(["100", "256", 32]);
-  await app.press("label:Animate tab");
+  await app.press("label:Motion tab");
   expect(app.shows("text:x 100")).toBe(true);
   await app.press("label:Seek 15");
   expect(app.shows("text:x 66")).toBe(true);
+});
+
+test("a locked layer's Motion tab controls are disabled, and pressing one changes nothing", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Keyframe x 0 to 300");
+  await app.press("label:Long transition in");
+  await app.press("label:Lock layer");
+  await app.press("label:Motion tab");
+  for (const label of ["Toggle keyframe on x", "Remove keyframes on x", "Delete keyframe x at 0", "Easing of x at 0 easeIn", "Transition in fade", "No transition in", "Transition out fade", "In easing spring"]) {
+    expect(app.enabled(`label:${label}`), label).toBe(false);
+  }
+  expect([app.enabled("id:keyframe-value-x-30"), app.enabled("id:inspector-in-duration")]).toEqual([false, false]);
+  await expect(app.press("label:Transition in slideUp")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+  expect([has(app, "1", "in:fade 180 easeOut"), has(app, "1", "kf:x=2,y=0")]).toEqual([true, true]);
+  await app.press("label:Style tab");
+  await app.press("label:Unlock layer");
+  await app.press("label:Motion tab");
+  expect([app.enabled("label:Transition in slideUp"), app.enabled("id:keyframe-value-x-30")]).toEqual([true, true]);
+});
+
+test("the keyframe value field shows a rounded value in a field wide enough, and keeps the stored value until it is edited", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Noisy keyframe");
+  await app.press("label:Motion tab");
+  expect([app.value("id:keyframe-value-x-30"), has(app, "1", "51.41000000000001"), app.layout("id:keyframe-value-x-30")?.width]).toEqual(["51.41", true, 96]);
+  await app.clear("id:keyframe-value-x-30");
+  await app.type("id:keyframe-value-x-30", "60.5");
+  await app.submit("id:keyframe-value-x-30");
+  expect([app.value("id:keyframe-value-x-30"), has(app, "1", "kf:x=1,y=0"), has(app, "1", "eval:60.5,")]).toEqual(["60.5", true, true]);
+  await app.press("label:Seek 30");
+  expect(app.shows("text:x 60.5")).toBe(true);
+});
+
+test("the Layers tab keeps the align icons and a selected layer's reorder icons on one row each", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Layers tab");
+  const tops = (labels: string[]): number[] => labels.map((label) => app.layout(`label:${label}`)!.y);
+  const align = tops(["Align left", "Align center horizontally", "Align right", "Align top", "Align center vertically", "Align bottom"]);
+  const reorder = tops(["Bring Text 1 forward", "Send Text 1 backward", "Bring Text 1 to front", "Send Text 1 to back"]);
+  expect([new Set(align).size, new Set(reorder).size]).toEqual([1, 1]);
+  expect(Math.max(...align)).toBeLessThan(Math.min(...reorder));
+  const sizes = ["Align left", "Align bottom", "Bring Text 1 forward", "Send Text 1 to back"].map((label) => {
+    const box = app.layout(`label:${label}`)!;
+    return [box.width, box.height];
+  });
+  expect(sizes).toEqual([[28, 28], [28, 28], [28, 28], [28, 28]]);
+  expect([app.texts().includes("Left"), app.texts().includes("Move up"), app.texts().includes("To front")]).toEqual([false, false, false]);
+  const rowOpacity = (): number => app.viewStyle("label:Select layer Text 1")?.opacity ?? -1;
+  expect(rowOpacity()).toBe(1);
+  await app.press("label:Visibility of Text 1");
+  expect(Math.abs(rowOpacity() - 0.55)).toBeLessThan(1e-6);
+  await app.press("label:Lock Text 1");
+  expect(app.spanStyle("text:▣").color).toBe("#f5b541ff");
+});
+
+test("displayNumber rounds to two decimals, drops trailing zeros and never shows a negative zero", () => {
+  expect([51.41000000000001, 0.1 + 0.2, 120, -0, 1.005, -1536.5, 0.155, 2.5].map(displayNumber)).toEqual(["51.41", "0.3", "120", "0", "1", "-1536.5", "0.16", "2.5"]);
+});
+
+test("the Style, Layers and locked Motion tabs screenshot at 1280 by 800", async () => {
+  const app = await open("./inspector.tsx", { width: 1280, height: 800, platform: "macos" });
+  await app.press("label:Add text layer");
+  await app.press("label:Layer shadow");
+  await ui4Shot(app, "style");
+  await app.scroll("label:Color #f5b541", 600);
+  await ui4Shot(app, "style-transform");
+  const rotate = app.layout("label:Rotate °");
+  expect(rotate, "the Rotate field is on screen").not.toBeNull();
+  expect(rotate!.clipped).toBe(false);
+  await app.press("label:Style tab");
+  await app.press("label:Add shape layer");
+  await app.press("label:Layers tab");
+  await app.press("label:Visibility of Text 1");
+  await app.press("label:Lock Text 1");
+  await ui4Shot(app, "layers");
+  await app.press("label:Lock Shape 2");
+  await app.press("label:Motion tab");
+  await ui4Shot(app, "motion-locked");
+  expect(app.enabled("label:Toggle keyframe on x")).toBe(false);
 });

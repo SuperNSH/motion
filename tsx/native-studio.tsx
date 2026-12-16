@@ -1,13 +1,14 @@
 import { Text, View, type JSX } from "nsh";
+import { Button } from "nsh/base";
 
 import type { PlayerState } from "./player";
 import { copyStudioTsx, createStudioStore, saveStudioSidecar, type StudioStore } from "./native-studio-store";
-import type { StudioKind, StudioTool } from "./native-studio-state";
+import type { StudioAction, StudioComp, StudioLayer, StudioLayerPatch, StudioTool, StudioTransition } from "./native-studio-state";
 import { StudioStage, loadStudioFonts } from "./native-studio-stage";
 import { ShortcutsModal, shortcutsOpen, useStudioShortcuts } from "./native-studio-shortcuts";
 import { StudioTimeline } from "./native-studio-timeline";
 import { StudioSidebar } from "./native-studio-inspector";
-import { INK, Row, Spacer, StudioButton, TABULAR } from "./native-studio-ui";
+import { INK, LABEL, Row, Spacer, STUDIO_FONT_SIZE, StudioButton, TABULAR } from "./native-studio-ui";
 
 const TOOLS: [StudioTool, string, string][] = [
   ["select", "Select", "V"],
@@ -18,10 +19,21 @@ const TOOLS: [StudioTool, string, string][] = [
   ["razor", "Razor", "C"],
 ];
 
-const QUICK_ADD: [StudioKind, string][] = [
-  ["text", "Text"],
-  ["shape", "Shape"],
-  ["badge", "Badge"],
+const TITLE_IN: StudioTransition = { kind: "fade", duration: 10, easing: "easeOut" };
+const TITLE_OUT: StudioTransition = { kind: "fade", duration: 8, easing: "easeIn" };
+const SUBTITLE_IN: StudioTransition = { kind: "fade", duration: 10, easing: "easeOut" };
+const THIRD_IN: StudioTransition = { kind: "slideRight", duration: 10, easing: "easeOut" };
+const PILL_IN: StudioTransition = { kind: "scalePop", duration: 12, easing: "spring" };
+
+type AddPreset = { label: string; title: string; add: (store: StudioStore, comp: StudioComp) => void };
+
+const ADD_PRESETS: AddPreset[] = [
+  { label: "Add a text layer", title: "Title", add: addTitle },
+  { label: "Add a Subtitle", title: "Subtitle", add: addSubtitle },
+  { label: "Add a Lower third", title: "Lower third", add: addLowerThird },
+  { label: "Add a badge layer", title: "Pill", add: addPill },
+  { label: "Add a shape layer", title: "Shape", add: (store) => addLayer(store, { type: "ADD_LAYER", kind: "shape" }) },
+  { label: "Add an Arrow", title: "Arrow", add: addArrow },
 ];
 
 const stores = new WeakMap<PlayerState, StudioStore>();
@@ -76,10 +88,10 @@ function topBar(store: StudioStore): JSX.Element {
       ))}
       <View style={{ flex: 1 }} />
       <StudioButton label="Undo the last edit" disabled={() => s.undoStack.length === 0} onPress={() => store.dispatch({ type: "UNDO" })} width={64}>
-        Undo
+        ↶ Undo
       </StudioButton>
       <StudioButton label="Redo the undone edit" disabled={() => s.redoStack.length === 0} onPress={() => store.dispatch({ type: "REDO" })} width={64}>
-        Redo
+        ↷ Redo
       </StudioButton>
       <Spacer />
       <StudioButton label="Fit zoom" selected={() => s.zoom === "fit"} onPress={() => store.dispatch({ type: "SET_ZOOM", zoom: "fit" })}>
@@ -122,12 +134,20 @@ function toolRow(store: StudioStore): JSX.Element {
           {`${key} ${name}`}
         </StudioButton>
       ))}
-      <Spacer />
-      {QUICK_ADD.map(([kind, name]) => (
-        <StudioButton label={`Add a ${kind} layer`} onPress={() => store.dispatch({ type: "ADD_LAYER", kind })}>
-          {`+ ${name}`}
-        </StudioButton>
-      ))}
+      <View testID="add-strip" style={{ flexDirection: "row", alignItems: "center", gap: 6, marginLeft: 4, flexShrink: 0 }}>
+        <Text style={LABEL}>Add</Text>
+        <View style={{ flexDirection: "row", height: 28, borderWidth: 1, borderColor: INK.border, borderRadius: 6, backgroundColor: INK.card }}>
+          {ADD_PRESETS.map((preset, index) => (
+            <Button
+              accessibilityLabel={preset.label}
+              onPress={() => runPreset(store, preset.add)}
+              style={{ paddingHorizontal: 6, height: 26, justifyContent: "center", borderLeftWidth: index === 0 ? 0 : 1, borderLeftColor: INK.border }}
+            >
+              <Text style={{ color: INK.muted, fontSize: STUDIO_FONT_SIZE, fontWeight: 600 }}>{preset.title}</Text>
+            </Button>
+          ))}
+        </View>
+      </View>
       <View style={{ flex: 1, alignItems: "flex-end" }}>
         <Text testID="save-status" style={{ color: status.color, fontSize: 11, ...TABULAR, numberOfLines: 1 }}>
           {status.text}
@@ -135,6 +155,119 @@ function toolRow(store: StudioStore): JSX.Element {
       </View>
     </Row>
   );
+}
+
+function runPreset(store: StudioStore, add: (store: StudioStore, comp: StudioComp) => void): void {
+  const comp = store.comp();
+  if (comp === null) return;
+  if (store.gesture()) store.dispatch({ type: "END_GESTURE" });
+  store.dispatch({ type: "BEGIN_GESTURE" });
+  add(store, comp);
+  store.dispatch({ type: "END_GESTURE" });
+}
+
+function addLayer(store: StudioStore, action: Extract<StudioAction, { type: "ADD_LAYER" }>): StudioLayer | undefined {
+  const id = `layer-${store.state().nextId}`;
+  store.dispatch(action);
+  return store.layers().find((layer) => layer.id === id);
+}
+
+function place(comp: StudioComp, x: number, y: number, width: number, height: number): StudioLayerPatch {
+  return { x: Math.min(Math.max(0, x), comp.width - width), y: Math.min(Math.max(0, y), comp.height - height), width, height };
+}
+
+function fits(layer: StudioLayer, transition: StudioTransition): StudioTransition | null {
+  return layer.duration >= transition.duration ? transition : null;
+}
+
+function addTitle(store: StudioStore, comp: StudioComp): void {
+  const fontSize = Math.max(12, Math.round(comp.height * 0.088));
+  const layer = addLayer(store, { type: "ADD_LAYER", kind: "text" });
+  if (layer === undefined) return;
+  store.dispatch({
+    type: "UPDATE_LAYER",
+    id: layer.id,
+    patch: {
+      text: { text: "Title", fontSize, fontWeight: 800, color: "#ffffff", align: "center" },
+      ...place(comp, Math.round(comp.width * 0.1), Math.round(comp.height * 0.4), Math.round(comp.width * 0.8), Math.round(fontSize * 1.25)),
+      transitionIn: fits(layer, TITLE_IN),
+      transitionOut: fits(layer, TITLE_OUT),
+    },
+  });
+}
+
+function addSubtitle(store: StudioStore, comp: StudioComp): void {
+  const fontSize = Math.max(10, Math.round(comp.height * 0.04));
+  const layer = addLayer(store, { type: "ADD_LAYER", kind: "text" });
+  if (layer === undefined) return;
+  store.dispatch({
+    type: "UPDATE_LAYER",
+    id: layer.id,
+    patch: {
+      text: { text: "Subtitle", fontSize, fontWeight: 500, color: "#cbd5e1", align: "center" },
+      ...place(comp, Math.round(comp.width * 0.1), Math.round(comp.height * 0.52), Math.round(comp.width * 0.8), Math.round(fontSize * 1.4)),
+      transitionIn: fits(layer, SUBTITLE_IN),
+    },
+  });
+}
+
+function addLowerThird(store: StudioStore, comp: StudioComp): void {
+  const barHeight = Math.max(24, Math.round(comp.height * 0.065));
+  const barWidth = Math.round(comp.width * 0.34);
+  const barX = Math.round(comp.width * 0.05);
+  const barY = Math.round(comp.height * 0.8);
+  const inset = Math.round(barHeight * 0.3);
+  const fontSize = Math.round(barHeight * 0.45);
+  const lineHeight = Math.round(fontSize * 1.2);
+  const bar = addLayer(store, { type: "ADD_LAYER", kind: "shape", shape: "rect" });
+  if (bar === undefined) return;
+  store.dispatch({
+    type: "UPDATE_LAYER",
+    id: bar.id,
+    patch: { box: { fill: "#4f8cff", stroke: null, radius: 6 }, ...place(comp, barX, barY, barWidth, barHeight), transitionIn: fits(bar, THIRD_IN) },
+  });
+  const text = addLayer(store, { type: "ADD_LAYER", kind: "text" });
+  if (text === undefined) return;
+  store.dispatch({
+    type: "UPDATE_LAYER",
+    id: text.id,
+    patch: {
+      text: { text: "Your name", fontSize, fontWeight: 700, color: "#0b0d11", align: "left" },
+      ...place(comp, barX + inset, barY + Math.round((barHeight - lineHeight) / 2), barWidth - 2 * inset, lineHeight),
+      transitionIn: fits(text, THIRD_IN),
+    },
+  });
+  store.dispatch({ type: "SELECT_LAYER", id: bar.id, extend: true });
+}
+
+function addPill(store: StudioStore, comp: StudioComp): void {
+  const layer = addLayer(store, { type: "ADD_LAYER", kind: "badge", at: { x: comp.width / 2, y: Math.round(comp.height * 0.2) } });
+  if (layer === undefined) return;
+  store.dispatch({
+    type: "UPDATE_LAYER",
+    id: layer.id,
+    patch: {
+      text: { text: "NEW", fontWeight: 800, color: "#06281c", fontSize: Math.round(comp.height * 0.028) },
+      box: { fill: "#34d399", stroke: null },
+      padding: Math.round(comp.height * 0.013),
+      transitionIn: fits(layer, PILL_IN),
+    },
+  });
+}
+
+function addArrow(store: StudioStore, comp: StudioComp): void {
+  const width = Math.round(comp.width * 0.15);
+  const height = Math.round(comp.width * 0.06);
+  const layer = addLayer(store, { type: "ADD_LAYER", kind: "shape", shape: "arrow" });
+  if (layer === undefined) return;
+  store.dispatch({
+    type: "UPDATE_LAYER",
+    id: layer.id,
+    patch: {
+      ...place(comp, Math.round(comp.width / 2 - width / 2), Math.round(comp.height / 2 - height / 2), width, height),
+      box: { fill: null, stroke: "#a78bfa", strokeWidth: Math.max(3, Math.round(comp.height / 135)) },
+    },
+  });
 }
 
 export function saveStatusText(store: StudioStore): { text: string; color: string } {
