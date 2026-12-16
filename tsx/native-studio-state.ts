@@ -556,7 +556,7 @@ function cloneKeyframes(keyframes: StudioKeyframes): StudioKeyframes {
   return out;
 }
 
-function upsertKeyframe(list: readonly Keyframe[], frame: number, value: number, easing: StudioEasing): Keyframe[] | null {
+function upsertKeyframe(list: Keyframe[], frame: number, value: number, easing: StudioEasing): Keyframe[] | null {
   const others = list.filter((keyframe) => keyframe.frame !== frame);
   if (others.length >= MAX_KEYFRAMES) return null;
   const current = list.find((keyframe) => keyframe.frame === frame);
@@ -1047,6 +1047,8 @@ function step(state: StudioState, action: StudioAction): StudioState {
       let n = state.nextId;
       const copies = sources.slice(0, room).map((source) => {
         const copy: StudioLayer = { ...cloneLayer(source), id: `layer-${n}`, x: source.x + 16, y: source.y + 16, locked: false };
+        const shifted = (list: readonly Keyframe[] | undefined): Keyframe[] | undefined => list?.map((keyframe) => ({ ...keyframe, value: keyframe.value + 16 }));
+        copy.keyframes = { ...copy.keyframes, x: shifted(copy.keyframes.x), y: shifted(copy.keyframes.y) };
         const named = action.type === "DUPLICATE_SELECTED" ? { ...copy, name: `${cap(copy.kind)} ${n}` } : copy;
         n += 1;
         return named;
@@ -1113,13 +1115,13 @@ function step(state: StudioState, action: StudioAction): StudioState {
       return commit(state, (layers) => replaceLayer(layers, action.id, (layer) => withLayer(layer, { locked: !layer.locked })));
     case "SPLIT_CLIP_AT": {
       const layer = doc.layers.find((item) => item.id === action.id);
-      if (layer === undefined) return state;
+      if (layer === undefined || comp === null) return state;
       const next = splitLayer(doc.layers, layer, action.frame, state.nextId, comp);
       if (next === null) return state;
       return commit(state, () => next, [`layer-${state.nextId}`], undefined, { nextId: state.nextId + 1 });
     }
     case "TRIM_CLIP_START": {
-      if (!finite(action.from)) return state;
+      if (!finite(action.from) || comp === null) return state;
       const end = (layer: StudioLayer) => layer.from + layer.duration;
       return commit(state, (layers) =>
         replaceLayer(layers, action.id, (layer) => {
@@ -1464,7 +1466,9 @@ export function evalLayerAtFrame(layer: StudioLayer, frame: number, comp: { widt
   };
 }
 
-const BAKEABLE: Partial<Record<TransitionKind, KeyframeProp[]>> = {
+type BakeableProp = "x" | "y" | "scale" | "opacity";
+
+const BAKEABLE: Partial<Record<TransitionKind, BakeableProp[]>> = {
   fade: ["opacity"],
   slideUp: ["y", "opacity"],
   slideDown: ["y", "opacity"],
@@ -1479,13 +1483,19 @@ function transitionWindow(transition: StudioTransition, duration: number): numbe
 
 function bakeTransition(layer: StudioLayer, edge: "in" | "out", from: number, to: number, comp: { width: number; height: number }): Partial<Record<KeyframeProp, Keyframe[]>> | null {
   const transition = edge === "in" ? layer.transitionIn : layer.transitionOut;
-  if (transition === null || !(to > from) || to - from > MAX_KEYFRAMES) return null;
+  if (transition === null || !(to > from)) return null;
   const props = BAKEABLE[transition.kind];
   if (props === undefined) return null;
+  const last = Math.min(to, layer.duration);
+  const stride = Math.max(1, Math.ceil((last - from + 1) / MAX_KEYFRAMES));
+  const frames: number[] = [];
+  for (let local = from; local < last; local += stride) frames.push(local);
+  frames.push(last);
   const out: Partial<Record<KeyframeProp, Keyframe[]>> = {};
-  for (const prop of props) out[prop] = [];
-  for (let local = from; local < to; local++) {
-    const p = transitionProgress(transition, local, layer.duration, edge === "out");
+  for (const prop of props as BakeableProp[]) out[prop] = [];
+  for (const local of frames) {
+    // why: at the window's last frame the progress is past 1 and reads as null, but the piece must still settle there.
+    const p = transitionProgress(transition, local, layer.duration, edge === "out") ?? (local === last ? 1 : null);
     if (p === null) continue;
     const values = applyTransition(transition.kind, p, sampleValues(layer, local), layer, comp);
     for (const prop of props) out[prop]?.push({ frame: local, value: prop === "opacity" ? clamp(values.opacity, 0, 1) : values[prop], easing: "linear" });
@@ -1498,7 +1508,7 @@ function mergeBaked(keyframes: StudioKeyframes, baked: Partial<Record<KeyframePr
   for (const prop of KEYFRAME_PROPS) {
     const list = baked[prop];
     if (list === undefined || list.length === 0) continue;
-    const kept = (out[prop] ?? []).filter((keyframe) => keyframe.frame < from - shift || keyframe.frame >= to - shift);
+    const kept = (out[prop] ?? []).filter((keyframe) => keyframe.frame < from - shift || keyframe.frame > to - shift);
     out[prop] = [...kept, ...list.map((keyframe) => ({ ...keyframe, frame: keyframe.frame - shift }))].sort((a, b) => a.frame - b.frame);
   }
   return out;

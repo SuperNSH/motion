@@ -240,13 +240,13 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
           onBlur={restoreDrafts}
           onSubmit={restoreDrafts}
         />
-        <StudioSwitch label="Layer visible" checked={() => l().visible} onChange={(visible) => patch({ visible })} />
+        <StudioSwitch label="Layer visible" checked={() => l().visible} onChange={() => store.dispatch({ type: "TOGGLE_VISIBLE", id: l().id })} />
       </Row>
       <ChipRow>
-        <StudioButton label="Duplicate layer" onPress={() => store.dispatch({ type: "DUPLICATE_SELECTED" })}>
+        <StudioButton label="Duplicate layer" disabled={locked} onPress={() => store.dispatch({ type: "DUPLICATE_SELECTED" })}>
           Duplicate
         </StudioButton>
-        <StudioButton label="Delete layer" tone="danger" onPress={() => store.dispatch({ type: "DELETE_SELECTED" })}>
+        <StudioButton label="Delete layer" tone="danger" disabled={locked} onPress={() => store.dispatch({ type: "DELETE_SELECTED" })}>
           Delete
         </StudioButton>
       </ChipRow>
@@ -275,14 +275,14 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             />
             <ChipRow>
               {TEXT_PRESETS.map(([title, preset]) => (
-                <StudioButton label={`${title} preset`} onPress={() => patch(preset(size()))}>
+                <StudioButton disabled={() => locked()} label={`${title} preset`} onPress={() => patch(preset(size()))}>
                   {title}
                 </StudioButton>
               ))}
             </ChipRow>
             <ChipRow>
               {STUDIO_FONT_FAMILIES.map((family) => (
-                <StudioButton label={`Font ${family}`} selected={() => l().text?.fontFamily === family} onPress={() => patch({ text: { fontFamily: family } })}>
+                <StudioButton disabled={() => locked()} label={`Font ${family}`} selected={() => l().text?.fontFamily === family} onPress={() => patch({ text: { fontFamily: family } })}>
                   {family}
                 </StudioButton>
               ))}
@@ -290,7 +290,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             <Field id="font-size" label="Size" min={6} max={Math.round(size().height / 3)} step={1} value={() => l().text?.fontSize ?? 12} onChange={(fontSize) => patch({ text: { fontSize: Math.round(fontSize) } })}  disabled={locked()} />
             <ChipRow>
               {WEIGHTS.map((weight) => (
-                <StudioButton label={`Weight ${weight}`} selected={() => l().text?.fontWeight === weight} onPress={() => patch({ text: { fontWeight: weight } })}>
+                <StudioButton disabled={() => locked()} label={`Weight ${weight}`} selected={() => l().text?.fontWeight === weight} onPress={() => patch({ text: { fontWeight: weight } })}>
                   {String(weight)}
                 </StudioButton>
               ))}
@@ -299,7 +299,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             <Field id="line-height" label="Leading" min={0.5} max={3} step={0.05} value={() => l().text?.lineHeight ?? 1} onChange={(lineHeight) => patch({ text: { lineHeight } })}  disabled={locked()} />
             <ChipRow>
               {ALIGNS.map((align) => (
-                <StudioButton label={`Align text ${align}`} selected={() => l().text?.align === align} onPress={() => patch({ text: { align } })}>
+                <StudioButton disabled={() => locked()} label={`Align text ${align}`} selected={() => l().text?.align === align} onPress={() => patch({ text: { align } })}>
                   {align}
                 </StudioButton>
               ))}
@@ -314,14 +314,14 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
               {() => (
                 <ChipRow>
                   {SHAPES.map((shape) => (
-                    <StudioButton label={`${shape} shape`} selected={() => l().shape === shape} onPress={() => patch({ shape })}>
+                    <StudioButton disabled={() => locked()} label={`${shape} shape`} selected={() => l().shape === shape} onPress={() => patch({ shape })}>
                       {shape}
                     </StudioButton>
                   ))}
                 </ChipRow>
               )}
             </If>
-            <SwitchRow label="Filled" switchLabel="Shape filled" checked={() => (l().box?.fill ?? null) !== null} onChange={toggleFill} />
+            <SwitchRow label="Filled" switchLabel="Shape filled" checked={() => (l().box?.fill ?? null) !== null} onChange={toggleFill} disabled={locked()} />
             <Field id="stroke" label="Stroke" min={0} max={40} step={1} value={() => l().box?.strokeWidth ?? 0} onChange={(strokeWidth) => patch({ box: { strokeWidth: Math.round(strokeWidth) } })}  disabled={locked()} />
             <If when={rounded()}>
               {() => <Field id="radius" label="Radius" min={0} max={Math.round(Math.min(l().width, l().height) / 2)} step={1} value={() => l().box?.radius ?? 0} onChange={(radius) => patch({ box: { radius: Math.round(radius) } })}  disabled={locked()} />}
@@ -341,8 +341,11 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
           {SWATCHES.map((swatch) => (
             <View
               accessibilityLabel={`Color ${swatch}`}
+              accessibilityState={{ disabled: locked() || undefined }}
               role="button"
-              onPress={() => applyColor(swatch)}
+              onPress={() => {
+                if (!locked()) applyColor(swatch);
+              }}
               style={{ width: 20, height: 20, borderRadius: 10, backgroundColor: swatch, borderWidth: 2, borderColor: color() === swatch ? INK.text : INK.border, cursor: "pointer" }}
             />
           ))}
@@ -350,7 +353,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
         <Text style={{ color: INK.muted, fontSize: 11, ...TABULAR }}>{color().toUpperCase()}</Text>
       </Section>
       <Section title="Shadow">
-        <SwitchRow label="Enabled" switchLabel="Layer shadow" checked={() => l().shadow !== null} onChange={toggleShadow} />
+        <SwitchRow label="Enabled" switchLabel="Layer shadow" checked={() => l().shadow !== null} onChange={toggleShadow} disabled={locked()} />
         <If when={l().shadow !== null}>
           {() => (
             <>
@@ -432,7 +435,15 @@ function KeyframeCard(props: { store: StudioStore; layer: () => StudioLayer; pro
         {() => (
           <>
             <Text style={{ color: INK.faint, fontSize: 11 }}>Edits write a keyframe at the playhead.</Text>
-            <StudioButton label={`Remove keyframes on ${prop}`} tone="danger" onPress={() => list().forEach((keyframe) => store.dispatch({ type: "DELETE_KEYFRAME", id: l().id, prop, frame: keyframe.frame }))}>
+            <StudioButton
+              label={`Remove keyframes on ${prop}`}
+              tone="danger"
+              onPress={() => {
+                store.dispatch({ type: "BEGIN_GESTURE" });
+                list().forEach((keyframe) => store.dispatch({ type: "DELETE_KEYFRAME", id: l().id, prop, frame: keyframe.frame }));
+                store.dispatch({ type: "END_GESTURE" });
+              }}
+            >
               {`Remove keyframes on ${prop}`}
             </StudioButton>
           </>
@@ -598,6 +609,10 @@ function LayerRow(props: { store: StudioStore; layer: () => StudioLayer }) {
   );
 }
 
+export function exportDisabled(store: Pick<StudioStore, "mp4Status">, suggestions: readonly string[]): boolean {
+  return suggestions.length === 0 || store.mp4Status() === "rendering";
+}
+
 function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
   const store = props.store;
   const player = store.player;
@@ -668,7 +683,7 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
           <StudioButton testID="project-copy" label="Copy the overlay as TSX" onPress={copy}>
             Copy TSX
           </StudioButton>
-          <StudioButton testID="project-export" label="Export an MP4 with the overlay" disabled={() => outputSuggestions(store).length === 0} onPress={exportMp4}>
+          <StudioButton testID="project-export" label="Export an MP4 with the overlay" disabled={() => exportDisabled(store, outputSuggestions(store))} onPress={exportMp4}>
             Export MP4
           </StudioButton>
         </ChipRow>
@@ -704,11 +719,11 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
   );
 }
 
-function SwitchRow(props: { label: string; switchLabel?: string; checked: () => boolean; onChange: (on: boolean) => void }) {
+function SwitchRow(props: { label: string; switchLabel?: string; checked: () => boolean; onChange: (on: boolean) => void; disabled?: boolean }) {
   return (
     <Row style={{ justifyContent: "space-between" }}>
       <Text style={{ color: INK.text, fontSize: 12, flexShrink: 1, numberOfLines: 1 }}>{props.label}</Text>
-      <StudioSwitch label={props.switchLabel ?? props.label} checked={props.checked} onChange={props.onChange} />
+      <StudioSwitch label={props.switchLabel ?? props.label} checked={props.checked} onChange={props.onChange} disabled={props.disabled ?? false} />
     </Row>
   );
 }

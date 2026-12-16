@@ -650,6 +650,23 @@ test("a click on one layer of a multi-selection narrows the selection to it, whi
   ]);
 });
 
+test("resizing a keyframed layer from its w handle keeps the drawn position, and the group gizmo encloses the drawn boxes", async () => {
+  const app = await stage();
+  await app.press("label:100% zoom");
+  await app.press("label:Add shape layer");
+  await app.press("label:Add sliding title");
+  await app.press("label:Seek 30");
+  await app.drag("id:handle-layer-2-w", { x: 40 });
+  expect([layer(app, "2")[0], layer(app, "2")[2]]).toEqual([140, 60]);
+  expect(near(app.layout("id:overlay-layer-2")!.x - app.layout("id:overlay-layer-1")!.x, layer(app, "2")[0] - layer(app, "1")[0], 0.51)).toBe(true);
+  await app.keyboard.press("mod+a");
+  const union = app.layout("id:gizmo-selection");
+  const shape = app.layout("id:overlay-layer-1");
+  const title = app.layout("id:overlay-layer-2");
+  expect(union).not.toBeNull();
+  expect([near(union!.x, Math.min(shape!.x, title!.x), 0.51), near(union!.x + union!.width, Math.max(shape!.x + shape!.width, title!.x + title!.width), 0.51)]).toEqual([true, true]);
+});
+
 test("snapping reads the drawn box of a keyframed guide and of the dragged layer", async () => {
   const app = await stage();
   await app.press("label:100% zoom");

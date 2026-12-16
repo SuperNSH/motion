@@ -1280,6 +1280,38 @@ counted("a split inside a transition window bakes the transition into keyframes"
   check([layersOf(wipeSplit)[0].transitionIn?.kind, layersOf(wipeSplit)[0].keyframes.opacity]).toEqual(["wipe", undefined]);
 });
 
+counted("a baked transition settles at its last frame, and a long bakeable transition is baked with at most 64 samples", () => {
+  const fade = layer("a", "text", { duration: 60, transitionIn: { kind: "fade", duration: 20, easing: "linear" } });
+  const base = withLayers([fade]);
+  const opacityBefore = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(base)[0], frame, REEL)?.opacity;
+  const split = S.reduceStudio(base, { type: "SPLIT_CLIP_AT", id: "a", frame: 10 });
+  const right = layersOf(split)[1];
+  for (const frame of [10, 15, 19, 20, 21, 59]) expectClose(S.evalLayerAtFrame(right, frame, REEL)?.opacity ?? Number.NaN, opacityBefore(frame) ?? Number.NaN, `fade right ${frame}`);
+  const trimmed = layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_START", id: "a", from: 10 }))[0];
+  for (const frame of [10, 19, 20, 59]) expectClose(S.evalLayerAtFrame(trimmed, frame, REEL)?.opacity ?? Number.NaN, opacityBefore(frame) ?? Number.NaN, `fade trimmed ${frame}`);
+  const slide = layer("b", "text", { duration: 60, transitionIn: { kind: "slideUp", duration: 20, easing: "easeOut" } });
+  const slideBase = withLayers([slide]);
+  const slideTrimmed = layersOf(S.reduceStudio(slideBase, { type: "TRIM_CLIP_START", id: "b", from: 10 }))[0];
+  for (const frame of [10, 19, 20, 59]) expectClose(S.evalLayerAtFrame(slideTrimmed, frame, REEL)?.top ?? Number.NaN, S.evalLayerAtFrame(layersOf(slideBase)[0], frame, REEL)?.top ?? Number.NaN, `slide trimmed ${frame}`);
+  const long = layer("c", "text", { duration: 200, transitionIn: { kind: "fade", duration: 100, easing: "linear" } });
+  const longBase = withLayers([long]);
+  const longTrimmed = layersOf(S.reduceStudio(longBase, { type: "TRIM_CLIP_START", id: "c", from: 20 }))[0];
+  check([longTrimmed.transitionIn, (longTrimmed.keyframes.opacity?.length ?? 0) <= S.MAX_KEYFRAMES]).toEqual([null, true]);
+  for (const frame of [20, 70, 119, 120, 199]) expectClose(S.evalLayerAtFrame(longTrimmed, frame, REEL)?.opacity ?? Number.NaN, S.evalLayerAtFrame(layersOf(longBase)[0], frame, REEL)?.opacity ?? Number.NaN, `long fade ${frame}`);
+});
+
+counted("duplicate and paste offset a keyframed copy by 16 px at every frame", () => {
+  const keyed = layer("a", "shape", { duration: 60, keyframes: { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 60, value: 700, easing: "linear" }] } });
+  const base = withLayers([keyed], { selectedIds: ["a"] });
+  const copy = layersOf(S.reduceStudio(base, { type: "DUPLICATE_SELECTED" }))[1];
+  for (const frame of [0, 30, 59]) {
+    const original = S.evalLayerAtFrame(layersOf(base)[0], frame, REEL)?.left ?? Number.NaN;
+    expectClose((S.evalLayerAtFrame(copy, frame, REEL)?.left ?? Number.NaN) - original, 16, `duplicate at ${frame}`);
+  }
+  const pasted = layersOf(S.reduceStudio(S.reduceStudio(base, { type: "COPY_SELECTED" }), { type: "PASTE_CLIPBOARD" }))[1];
+  expectClose((S.evalLayerAtFrame(pasted, 30, REEL)?.left ?? Number.NaN) - (S.evalLayerAtFrame(layersOf(base)[0], 30, REEL)?.left ?? Number.NaN), 16, "paste at 30");
+});
+
 counted("split names stay unique", () => {
   const base = withLayers([layer("a", "text", { name: "A", duration: 40 })], { nextId: 2 });
   const once = S.reduceStudio(base, { type: "SPLIT_CLIP_AT", id: "a", frame: 20 });

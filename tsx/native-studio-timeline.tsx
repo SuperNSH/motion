@@ -427,9 +427,10 @@ function Ruler(props: { store: StudioStore; laneWidth: Signal<number>; view: () 
               accessibilityLabel={`Marker ${marker().frame} ${marker().label}`}
               role="button"
               onPress={(e) => store.dispatch(e.modifiers.alt ? { type: "DELETE_MARKER", frame: marker().frame } : { type: "SEEK", frame: marker().frame })}
-              style={{ position: "absolute", left: clipX(marker().frame, width(), view()) - MARKER_WIDTH / 2, top: 0, width: MARKER_WIDTH, height: 20, alignItems: "center", cursor: "pointer" }}
+              style={{ position: "absolute", left: clipX(marker().frame, width(), view()) - MARKER_WIDTH / 2, top: 0, width: MARKER_WIDTH, height: 34, alignItems: "center", cursor: "pointer" }}
             >
-              <View style={{ width: 7, height: 7, backgroundColor: INK.rose, borderTopRightRadius: 4, borderBottomRightRadius: 4 }} />
+              <View style={{ width: 7, height: 5, backgroundColor: INK.rose, borderTopRightRadius: 3, borderBottomRightRadius: 3 }} />
+              <View style={{ width: 1.5, height: 29, backgroundColor: INK.rose, opacity: 0.6 }} />
               <View style={{ width: 2, height: 13, backgroundColor: INK.rose }} />
             </View>
           )}

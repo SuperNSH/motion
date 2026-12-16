@@ -1,4 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
+import { exportDisabled } from "../../../../tsx/native-studio-inspector";
 
 async function sidebar(): Promise<App> {
   return open("./inspector.tsx", { width: 1175, height: 800, platform: "macos" });
@@ -365,8 +366,14 @@ test("a keyframe's value can be edited and a property un-animated; edits on an a
   expect(has(app, "1", "kf:x=3,y=0")).toBe(true);
   await app.press("label:Animate tab");
   expect(app.shows(`text:x ${x}`)).toBe(true);
+  await app.press("label:Keyframe x 0 to 300");
+  await app.press("label:Animate tab");
+  expect(has(app, "1", "kf:x=2,y=0")).toBe(true);
+  const undoBefore = Number(text(app, "id:harness-undo"));
   await app.press("label:Remove keyframes on x");
-  expect([has(app, "1", "kf:x=0,y=0"), app.count("id:keyframe-value-x-0"), app.count("label:Remove keyframes on x")]).toEqual([true, 0, 0]);
+  expect([has(app, "1", "kf:x=0,y=0"), app.count("id:keyframe-value-x-0"), app.count("label:Remove keyframes on x"), Number(text(app, "id:harness-undo"))]).toEqual([true, 0, 0, undoBefore + 1]);
+  await app.press("label:Undo");
+  expect(has(app, "1", "kf:x=2,y=0")).toBe(true);
 });
 
 test("a locked layer's inspector controls are disabled while its lock and visibility switches work, and its reorder buttons too", async () => {
@@ -378,7 +385,13 @@ test("a locked layer's inspector controls are disabled while its lock and visibi
   expect(app.enabled("id:inspector-name")).toBe(false);
   expect(app.enabled("id:inspector-start")).toBe(false);
   expect(app.enabled("id:inspector-opacity")).toBe(false);
+  for (const label of ["Shape filled", "Layer shadow", "Color #f5b541", "Title preset", "Font Inter", "Weight 700", "Align text center", "Duplicate layer", "Delete layer", "Remove keyframes on x"]) {
+    if (app.count(`label:${label}`) > 0) expect(app.enabled(`label:${label}`), label).toBe(false);
+  }
   expect(app.enabled("label:Layer visible")).toBe(true);
+  await app.press("label:Layer visible");
+  expect(app.accessibility("label:Layer visible")?.checked, "visibility works on a locked layer").toBe("false");
+  await app.press("label:Layer visible");
   await app.press("label:Unlock layer");
   expect(app.enabled("id:inspector-x")).toBe(true);
   await app.press("label:Layers tab");
@@ -387,6 +400,14 @@ test("a locked layer's inspector controls are disabled while its lock and visibi
   expect(app.enabled("label:Bring Text 1 forward")).toBe(false);
   expect(app.enabled("label:Send Text 1 to back")).toBe(false);
   expect(app.enabled("id:layer-lock-layer-1")).toBe(true);
+});
+
+test("Export MP4 is disabled without an entry and while a render runs", () => {
+  expect(exportDisabled({ mp4Status: () => "idle" }, [])).toBe(true);
+  expect(exportDisabled({ mp4Status: () => "idle" }, ["out/main.mp4"])).toBe(false);
+  expect(exportDisabled({ mp4Status: () => "rendering" }, ["out/main.mp4"])).toBe(true);
+  expect(exportDisabled({ mp4Status: () => "done" }, ["out/main.mp4"])).toBe(false);
+  expect(exportDisabled({ mp4Status: () => "error" }, ["out/main.mp4"])).toBe(false);
 });
 
 test("each sidebar tab scrolls on its own, so a switch starts at the top", async () => {

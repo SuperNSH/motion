@@ -371,7 +371,7 @@ function translatePoint(point: Point, x: number, y: number): Point {
 }
 
 function groupGizmo(picked: readonly { layer: StudioLayer; placed: PlacedLayer }[]): Gizmo[] {
-  const union = selectionBounds(picked.map((item) => layerBox(item.layer)));
+  const union = selectionBounds(picked.map((item) => layerBounds(item.placed)));
   const group: Gizmo[] =
     picked.length > 1 && union !== null
       ? [{ id: null, placed: { local: 0, left: union.left, top: union.top, width: union.right - union.left, height: union.bottom - union.top, rotation: 0, scale: 1, opacity: 1, blur: 0, wipe: null, iris: null } }]
@@ -697,7 +697,7 @@ export function SelectionGizmo(props: { store: StudioStore; frame: () => number;
   };
   const group = (): LayerBounds[] => {
     const items = picks();
-    return items.length > 1 ? items.map((item) => layerBox(item.layer)) : [];
+    return items.length > 1 ? items.map((item) => layerBounds(item.placed)) : [];
   };
   return (
     <>
@@ -858,7 +858,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
         return;
       }
       const targets = grip.id === null ? selection : selection.filter((item) => item.layer.id === grip.id);
-      const boxes = Object.fromEntries(targets.map((item) => [item.layer.id, layerBox(item.layer)]));
+      const boxes = Object.fromEntries(targets.map((item) => [item.layer.id, layerBounds(item.placed)]));
       const rotation = selection.find((item) => item.layer.id === grip.id)?.placed.rotation ?? 0;
       drag = { ...base, mode: "resize", handle: grip.handle, target: grip.id, boxes, union: selectionBounds(Object.values(boxes)), rotation };
       return;

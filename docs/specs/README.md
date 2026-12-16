@@ -12,7 +12,7 @@ From the repository root, with TLC2 20261215.015602 (rev: 5e4bb0c) or later (`tl
 `java -cp tla2tools.jar tlc2.TLC`). Two configurations cover one module:
 
 ```
-timeout 600 tlc -config docs/specs/native_studio.cfg docs/specs/native_studio.tla -workers 4 -nowarning
+timeout 600 tlc -config docs/specs/native_studio.cfg docs/specs/native_studio.tla -workers 6 -nowarning
 timeout 600 tlc -config docs/specs/native_studio_full.cfg docs/specs/native_studio.tla -simulate num=40 -depth 100 -workers 1 -nowarning
 ```
 
@@ -50,8 +50,10 @@ animated property writes the keyframe at the playhead (`UpdateLayer` in the mode
   one keyframe at the boundary instead and the eased curve is re-parameterised from there.
 - A split or trim inside a transition window bakes the transition into per-frame keyframes for the kinds
   that map onto keyframable properties (fade, the four slides, scalePop) and drops it on the piece that
-  loses it. `blur`, `wipe` and `circleIris` have no keyframe equivalent: the piece that keeps such a
-  transition inside a shortened clip replays it over the shorter window.
+  loses it; a window longer than `MAX_KEYFRAMES` is baked with at most 64 evenly spaced samples, exact for
+  a linear easing and a polyline approximation otherwise. `blur`, `wipe` and `circleIris` have no keyframe
+  equivalent: the piece that keeps such a transition inside a shortened clip replays it over the shorter
+  window.
 - Markers are not part of sidecar format 1, so Save and Export leave them out.
 
 ## The model bound
@@ -102,7 +104,7 @@ not of the implementation; the TypeScript checker explores the full contract (si
 
 Both runs below were taken on the final module (TLC2 20261215.015602, 2026-12-16 03:35–03:45).
 
-Exhaustive breadth-first search of the small model (`native_studio.cfg`, 6 workers, alarm at 600 s): it does
+Exhaustive breadth-first search of the small model (`native_studio.cfg`, `-workers 6`, alarm at 600 s): it does
 not exhaust the graph in ten minutes. Every state it reached satisfied all eleven properties; the last
 progress line before the alarm was
 
@@ -133,7 +135,7 @@ TypeScript checker below, which runs the real reducer.
 cd crates/nsh-motion/tests/studio && nsh test state.test.tsx
 ```
 
-runs 48 tests: the reducer rules one by one (no-op cases return the same object), the fixture parse,
+runs 58 tests: the reducer rules one by one (no-op cases return the same object), the fixture parse,
 serialisation and TSX export, the store against a real `createPlayer` and against the harness app, and
 the model checker: a breadth-first explorer over a six-frame, two-composition domain plus a random
 walker seeded with 20261215 that applies every action type (locked layers, boundary frames, empty and

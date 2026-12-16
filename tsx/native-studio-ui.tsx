@@ -23,7 +23,6 @@ export const INK = {
 } as const;
 
 export const STUDIO_FONT_SIZE = 12;
-export const GUTTER = 96;
 export const TRACK_HEIGHT = 24;
 
 export const LABEL: TextStyle = { color: INK.muted, fontSize: 11, fontWeight: 600, letterSpacing: 0.4 };
