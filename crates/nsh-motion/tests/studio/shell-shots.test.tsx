@@ -98,3 +98,34 @@ test("a recoloured ellipse and a narrowed multi-selection show on a real host", 
   await app.wait(200);
   await shot(app, "/tmp/nsh-native-pro-fix2-multiselect-narrow.png");
 });
+
+test("at 960 wide the dock fits, a long title wraps and a badge aligns its text, on a real host", async () => {
+  const app = await open("./studio.tsx", { width: 960, height: 800, platform: "macos" });
+  const transport = app.layout("id:transport")!;
+  const timecode = app.layout("id:timecode")!;
+  expect(timecode.x + timecode.width).toBeLessThanOrEqual(transport.x + transport.width);
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-fix3-dock-960.png");
+  await app.press("label:100% zoom");
+  await app.press("label:Text tool");
+  const stage = app.layout("id:stage")!;
+  const frame = app.layout("id:stage-frame")!;
+  await app.press("id:stage", { position: { x: Math.round(frame.x - stage.x + 160), y: Math.round(frame.y - stage.y + 110) } });
+  await app.clear("id:inspector-text");
+  await app.type("id:inspector-text", "Hello round four wrapped on the stage");
+  const text = app.layout("id:overlay-text-layer-1")!;
+  expect(text.height).toBeGreaterThan(app.layout("id:overlay-layer-1")!.height);
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-fix3-wrap.png");
+  await app.press("label:Add a badge layer");
+  await app.press("label:Align text left");
+  expect(app.layout("id:overlay-badge-label-layer-2")!.width).toBe(180 - 32);
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-fix3-badge-align.png");
+});
+
+test("the dock fits a 1175-wide window on a real host", async () => {
+  const app = await open("./studio.tsx", { width: 1175, height: 800, platform: "macos" });
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-fix3-dock-1175.png");
+});

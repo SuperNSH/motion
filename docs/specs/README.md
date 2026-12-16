@@ -37,6 +37,11 @@ A mutating action pushes the pre-step snapshot onto `undo` only when no gesture 
 gesture has not pushed yet (`Mutation`); a gesture therefore produces one undo step. `Push` drops the
 oldest snapshot past `MaxUndo`.
 
+`copies` counts the copies already made from the current clipboard: `DuplicateSelected` and `PasteClipboard`
+offset each copy by `copies + 1` (clamped to the model's positions, as the old fixed offset was) and add
+one to the count, `CopySelected` and `LoadSidecar` reset it, and `Undo`, `Redo` and `SwitchComp` leave it
+alone because it is not part of a snapshot.
+
 `dirty` is not written by any action: `saved` is `NoSaved` until `MarkSaved` or `LoadSidecar` records the
 documents, and `Next` derives `dirty'` from `docs'` and `saved'`. `ClipTo` only filters keyframes to the
 kept range: every keyframe value in the model is 0, so the value a real cut resamples at its boundary cannot
@@ -51,16 +56,19 @@ animated property writes the keyframe at the playhead (`UpdateLayer` in the mode
 - A split or trim inside a transition window bakes the transition into per-frame keyframes for the kinds
   that map onto keyframable properties (fade, the four slides, scalePop) and drops it on the piece that
   loses it; a window longer than `MAX_KEYFRAMES` is baked with at most 64 evenly spaced samples, exact for
-  a linear easing and a polyline approximation otherwise. `blur`, `wipe` and `circleIris` have no keyframe
-  equivalent: the piece that keeps such a transition inside a shortened clip replays it over the shorter
-  window.
+  a linear easing and a polyline approximation otherwise. A trim that leaves the clip shorter than a
+  transition's window bakes that transition over the frames the clip keeps, so it is never replayed over
+  the shorter window. A baked `scalePop` clamps its scale samples at 1e-6, the smallest value the sidecar
+  accepts, because a spring pop overshoots below 0 as it leaves (those frames are at opacity 0 anyway).
+  `blur`, `wipe` and `circleIris` have no keyframe equivalent: the piece that keeps such a transition inside
+  a shortened clip replays it over the shorter window.
 - Markers are not part of sidecar format 1, so Save and Export leave them out.
 
 ## The model bound
 
 `CONSTRAINT Constraint` keeps the state graph finite and small: at most `MaxLayers` layers over both
 compositions, one marker, one snapshot in `undo` and `redo` together, at most four issued ids, a
-clipboard of at most one layer, one keyframe entry, one transition, at most two "non-default" layer
+clipboard of at most one layer, a copy count of at most 2, one keyframe entry, one transition, at most two "non-default" layer
 attributes plus keyframes and transitions together, a frame of at most 1 with at most one transport or
 view setting changed, and the view fixed. `native_studio.cfg` sets `MaxFrames = 2`, `MaxLayers = 2`,
 `MaxUndo = 1`, `Ids = {"a", "b", "c"}` and `Model = "small"`; `native_studio_full.cfg` sets `MaxFrames = 4`, `Ids = {"a", "b", "c", "d"}`
@@ -102,14 +110,14 @@ not of the implementation; the TypeScript checker explores the full contract (si
 
 ## Result
 
-Both runs below were taken on the final module (TLC2 20261215.015602, 2026-12-16 03:35–03:45).
+Both runs below were taken on the final module (TLC2 20261215.015602, 2026-12-16 09:52–10:02).
 
 Exhaustive breadth-first search of the small model (`native_studio.cfg`, `-workers 6`, alarm at 600 s): it does
 not exhaust the graph in ten minutes. Every state it reached satisfied all eleven properties; the last
 progress line before the alarm was
 
 ```
-Progress(10) at 2026-12-16 03:44:57: 6,980,655 states generated (698,792 s/min), 536,170 distinct states found (41,194 ds/min), 399,465 states left on queue.
+Progress(10) at 2026-12-16 10:01:57: 4,120,400 states generated (538,504 s/min), 349,663 distinct states found (46,622 ds/min), 263,393 states left on queue.
 ```
 
 No `Invariant … is violated` or `Action property … is violated` line appeared. The graph is wide because the
@@ -119,11 +127,11 @@ gesture and a snapshot of each is a distinct state; the bound above keeps it fin
 Random simulation of the full model (`native_studio_full.cfg`, 40 traces of up to 100 steps, one worker):
 
 ```
-The number of states generated: 187566
-Finished in 02min 09s at (2026-12-16 03:38:03)
+The number of states generated: 192266
+Finished in 04min 34s at (2026-12-16 09:57:28)
 ```
 
-No property was violated on any of the 187,566 states. Each of the eleven properties was also seen to fail
+No property was violated on any of the 192,266 states. Each of the eleven properties was also seen to fail
 once on a mutated copy of the module (`DirtyDerived` on a copy whose `Next` leaves `dirty` alone; TLC reports
 `Invariant X is violated`, or `Action property X is violated` for the two step properties, within seconds), so
 TLC does check all eleven on every state and transition it generates. The full-contract evidence is the
@@ -135,7 +143,7 @@ TypeScript checker below, which runs the real reducer.
 cd crates/nsh-motion/tests/studio && nsh test state.test.tsx
 ```
 
-runs 58 tests: the reducer rules one by one (no-op cases return the same object), the fixture parse,
+runs its tests: the reducer rules one by one (no-op cases return the same object), the fixture parse,
 serialisation and TSX export, the store against a real `createPlayer` and against the harness app, and
 the model checker: a breadth-first explorer over a six-frame, two-composition domain plus a random
 walker seeded with 20261215 that applies every action type (locked layers, boundary frames, empty and
@@ -147,8 +155,9 @@ mutation, a mutation after `UNDO` empties `redo`, locked layers are untouched ex
 actions, splits conserve their clip, the sidecar round trip re-evaluates every layer identically, and
 after every `SPLIT_CLIP_AT`, `TRIM_CLIP_START` and `TRIM_CLIP_END` each keyframed property of a piece
 evaluates as the original layer did at every integer frame of the piece when its keys are linear (within
-1e-9), and otherwise at the original keyframes and at the cut, where the two pieces of a split meet. It
-prints
+1e-9), and otherwise at the original keyframes and at the cut, where the two pieces of a split meet; once
+a cut has baked a transition into a piece, the placed piece (left, top, scale, rotation, opacity) is held
+to the original's at every frame where the original is drawn. It prints
 
 ```
 TLA_MODEL_CHECKER transitions=<N> bfs=<n1> random=<n2> actions=<per-type counts JSON>

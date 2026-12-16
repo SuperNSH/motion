@@ -17,6 +17,8 @@ export const SNAP_MARGIN = 6;
 export const NUDGE = 1;
 export const NUDGE_BIG = 10;
 export const DEFAULT_LAYER_DURATION = 90;
+const BAKED_SCALE_FLOOR = 1e-6;
+const COPY_OFFSET = 16;
 
 const LINE_WIDTH = 4;
 const LINE_COLOR = "#ffffff";
@@ -138,6 +140,7 @@ export type StudioState = {
   saved: StudioDocuments | null;
   nextId: number;
   gesture: StudioGesture | null;
+  copies: number;
 };
 export type StudioAction =
   | { type: "SELECT_TOOL"; tool: StudioTool }
@@ -231,6 +234,7 @@ export function initialStudioState(overrides: Partial<StudioState> = {}): Studio
     saved: null,
     nextId: 1,
     gesture: null,
+    copies: 0,
     ...overrides,
   };
 }
@@ -1045,19 +1049,19 @@ function step(state: StudioState, action: StudioAction): StudioState {
       const room = MAX_LAYERS - doc.layers.length;
       if (sources.length === 0 || room <= 0) return state;
       let n = state.nextId;
+      const offset = COPY_OFFSET * (state.copies + 1);
       const copies = sources.slice(0, room).map((source) => {
-        const copy: StudioLayer = { ...cloneLayer(source), id: `layer-${n}`, x: source.x + 16, y: source.y + 16, locked: false };
-        const shifted = (list: readonly Keyframe[] | undefined): Keyframe[] | undefined => list?.map((keyframe) => ({ ...keyframe, value: keyframe.value + 16 }));
+        const copy: StudioLayer = { ...cloneLayer(source), id: `layer-${n}`, name: `${cap(source.kind)} ${n}`, x: source.x + offset, y: source.y + offset, locked: false };
+        const shifted = (list: readonly Keyframe[] | undefined): Keyframe[] | undefined => list?.map((keyframe) => ({ ...keyframe, value: keyframe.value + offset }));
         copy.keyframes = { ...copy.keyframes, x: shifted(copy.keyframes.x), y: shifted(copy.keyframes.y) };
-        const named = action.type === "DUPLICATE_SELECTED" ? { ...copy, name: `${cap(copy.kind)} ${n}` } : copy;
         n += 1;
-        return named;
+        return copy;
       });
-      return commit(state, (layers) => [...layers, ...copies], copies.map((copy) => copy.id), undefined, { nextId: n });
+      return commit(state, (layers) => [...layers, ...copies], copies.map((copy) => copy.id), undefined, { nextId: n, copies: state.copies + 1 });
     }
     case "COPY_SELECTED": {
       const sources = selectedUnlocked(doc.layers, ids).map(cloneLayer);
-      return sameLayers(state.clipboard, sources) ? state : { ...state, clipboard: sources };
+      return apply(state, { clipboard: sameLayers(state.clipboard, sources) ? state.clipboard : sources, copies: 0 });
     }
     case "SELECT_LAYER":
       if (!doc.layers.some((layer) => layer.id === action.id)) return state;
@@ -1128,7 +1132,9 @@ function step(state: StudioState, action: StudioAction): StudioState {
           if (layer.locked) return layer;
           const from = clamp(Math.round(action.from), 0, end(layer) - 1);
           if (from === layer.from) return layer;
-          return pieceOf(layer, from - layer.from, layer.duration, { from, duration: end(layer) - from, transitionIn: null }, comp, { in: "keep", out: "drop" });
+          const duration = end(layer) - from;
+          const outWindow = layer.transitionOut === null ? 0 : transitionWindow(layer.transitionOut, layer.duration);
+          return pieceOf(layer, from - layer.from, layer.duration, { from, duration, transitionIn: null, transitionOut: outWindow > duration ? null : layer.transitionOut }, comp, { in: "keep", out: "keep" });
         }),
       );
     }
@@ -1140,7 +1146,8 @@ function step(state: StudioState, action: StudioAction): StudioState {
           const until = clamp(Math.round(action.end), layer.from + 1, Math.max(layer.from + 1, total));
           if (until === layer.from + layer.duration) return layer;
           const kept = until - layer.from;
-          return pieceOf(layer, 0, kept, { duration: kept, transitionOut: null }, comp, { in: "drop", out: "keep" });
+          const inWindow = layer.transitionIn === null ? 0 : transitionWindow(layer.transitionIn, layer.duration);
+          return pieceOf(layer, 0, kept, { duration: kept, transitionIn: inWindow > kept ? null : layer.transitionIn, transitionOut: null }, comp, { in: "keep", out: "keep" });
         }),
       );
     }
@@ -1287,7 +1294,7 @@ function step(state: StudioState, action: StudioAction): StudioState {
           if (match !== null) highest = Math.max(highest, Number(match[1]));
         }
       }
-      return { ...state, documents, saved: documents, undoStack: [], redoStack: [], selectedIds: [], gesture: null, nextId: Math.max(1, highest + 1) };
+      return { ...state, documents, saved: documents, undoStack: [], redoStack: [], selectedIds: [], gesture: null, copies: 0, nextId: Math.max(1, highest + 1) };
     }
     case "MARK_SAVED":
       return state.saved !== null && documentsEqual(state.documents, state.saved) ? state : apply(state, { saved: state.documents });
@@ -1498,9 +1505,15 @@ function bakeTransition(layer: StudioLayer, edge: "in" | "out", from: number, to
     const p = transitionProgress(transition, local, layer.duration, edge === "out") ?? (local === last ? 1 : null);
     if (p === null) continue;
     const values = applyTransition(transition.kind, p, sampleValues(layer, local), layer, comp);
-    for (const prop of props) out[prop]?.push({ frame: local, value: prop === "opacity" ? clamp(values.opacity, 0, 1) : values[prop], easing: "linear" });
+    for (const prop of props) out[prop]?.push({ frame: local, value: bakedValue(prop, values), easing: "linear" });
   }
   return out;
+}
+
+function bakedValue(prop: BakeableProp, values: SampledValues): number {
+  if (prop === "opacity") return clamp(values.opacity, 0, 1);
+  // why: the sidecar refuses scale keyframes at or below 0, and the frames a spring pop goes negative are already at opacity 0.
+  return prop === "scale" ? Math.max(values.scale, BAKED_SCALE_FLOOR) : values[prop];
 }
 
 function mergeBaked(keyframes: StudioKeyframes, baked: Partial<Record<KeyframeProp, Keyframe[]>>, from: number, to: number, shift: number): StudioKeyframes {
@@ -2038,6 +2051,10 @@ function componentName(id: string, taken: string[]): string {
   return name;
 }
 
+function alignItems(align: StudioAlign): string {
+  return align === "left" ? "flex-start" : align === "right" ? "flex-end" : "center";
+}
+
 function textJsx(layer: StudioLayer): string {
   const text = layer.text as StudioTextStyle;
   const props = [`fontSize: ${num(text.fontSize)}`, `fontFamily: ${JSON.stringify(text.fontFamily)}`, `fontWeight: ${text.fontWeight}`];
@@ -2045,6 +2062,7 @@ function textJsx(layer: StudioLayer): string {
   props.push(`lineHeight: ${num(Math.round(text.fontSize * text.lineHeight * 100) / 100)}`);
   props.push(`textAlign: "${text.align}"`);
   props.push(`color: "${text.color}"`);
+  if (layer.kind === "badge") props.push("flexShrink: 0");
   if (layer.shadow !== null && layer.kind === "text") props.push(`textShadow: "${shadowCss(layer.shadow)}"`);
   return `<Text style={{ ${props.join(", ")} }}>{${JSON.stringify(text.text)}}</Text>`;
 }
@@ -2101,8 +2119,11 @@ function layerJsx(layer: StudioLayer, indent: string, style: string[], innerClip
     }
     if (layer.shadow !== null) props.push(`boxShadow: "${shadowCss(layer.shadow)}"`);
   }
-  if (layer.kind === "badge") props.push(`padding: ${num(layer.padding ?? 0)}`);
-  if (layer.kind !== "shape") props.push('justifyContent: "center"');
+  if (layer.kind === "badge") {
+    const text = layer.text as StudioTextStyle;
+    props.push(`padding: ${num(layer.padding ?? 0)}`, `alignItems: "${alignItems(text.align)}"`, 'justifyContent: "center"');
+  }
+  if (layer.kind === "text") props.push('justifyContent: "flex-start"');
   const children = layer.kind === "shape" ? (rect ? null : [shapeJsx(layer, imports)]) : [textJsx(layer)];
   let out = `${indent}<View\n${indent}  style={{\n`;
   for (const prop of props) out += `${indent}    ${prop},\n`;
@@ -2202,7 +2223,8 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
       }
     }
   }
-  const style = [`position: "absolute"`, `left: ${left}`, `top: ${top}`, `width: ${num(layer.width)}`, `height: ${num(layer.height)}`];
+  const box = layer.kind === "badge" ? [`minWidth: ${num(layer.width)}`, `minHeight: ${num(layer.height)}`] : [`width: ${num(layer.width)}`, `height: ${num(layer.height)}`];
+  const style = [`position: "absolute"`, `left: ${left}`, `top: ${top}`, ...box];
   const opacityParts: string[] = [];
   if (opacity !== "1" || factors.length === 0) opacityParts.push(opacity);
   opacityParts.push(...factors);

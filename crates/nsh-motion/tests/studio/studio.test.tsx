@@ -29,6 +29,8 @@ async function dragSlider(app: App, track: string, label: string, fraction: numb
   await app.drag(`label:${label}`, { x: Math.round((box?.width ?? 0) * fraction) });
 }
 
+const AUDIO_ROW_WIDTH = 44 + 72 + 6 * 2;
+
 test("the studio window shows the live stage, the dock and the sidebar", async () => {
   const app = await studio();
   expect(app.shows("text:scene one 0")).toBe(true);
@@ -314,4 +316,28 @@ test("a click on one layer of a multi-selection selects only it", async () => {
   const frame = app.layout("id:stage-frame")!;
   await app.press("id:stage", { position: { x: Math.round(frame.x - stage.x + 160), y: Math.round(frame.y - stage.y + 115) } });
   expect([app.count("text:2 layers selected"), app.value("id:inspector-name"), app.count("id:handle-layer-1-nw"), app.count("id:handle-layer-2-nw")]).toEqual([0, "Shape 1", 1, 0]);
+});
+
+test("the dock keeps the timecode inside the window at 1175 and 960 wide", async () => {
+  for (const width of [1175, 960]) {
+    const app = await open("./studio.tsx", { width, height: 800, platform: "macos" });
+    expect([app.count("label:Mute sound"), app.count("label:Unmute sound")], `${width}: the fixture has no audio`).toEqual([0, 0]);
+    const transport = app.layout("id:transport")!;
+    const timecode = app.layout("id:timecode")!;
+    expect(text(app, "id:timecode")).toBe("00:00.00 · f 0 / 60");
+    expect(timecode.x + timecode.width, `${width} wide`).toBeLessThanOrEqual(width - 12);
+    expect(timecode.x + timecode.width, `${width}: flush with the dock's content`).toBeLessThanOrEqual(transport.x + transport.width);
+    expect(timecode.x + AUDIO_ROW_WIDTH, `${width}: room for the sound controls`).toBeLessThanOrEqual(transport.x + transport.width);
+    expect([timecode.hidden, timecode.clipped]).toEqual([false, false]);
+  }
+});
+
+test("escape closes the shortcuts modal and keeps the selection", async () => {
+  const app = await studio();
+  await app.press("label:Add a text layer");
+  expect([app.value("id:inspector-name"), app.accessibility("label:Select tool")?.selected]).toEqual(["Text 1", true]);
+  await app.keyboard.press("shift+/");
+  expect(app.count("id:shortcuts-modal")).toBe(1);
+  await app.keyboard.press("escape");
+  expect([app.count("id:shortcuts-modal"), app.value("id:inspector-name"), app.accessibility("label:Select tool")?.selected]).toEqual([0, "Text 1", true]);
 });

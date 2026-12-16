@@ -445,6 +445,10 @@ function fillOf(box: StudioBoxStyle): string {
   return box.fill ?? "transparent";
 }
 
+export function badgeItemAlign(align: StudioTextStyle["align"]): ViewStyle["alignItems"] {
+  return align === "left" ? "flex-start" : align === "right" ? "flex-end" : "center";
+}
+
 function outlineOf(box: StudioBoxStyle): ViewStyle {
   if (box.stroke === null || box.strokeWidth <= 0) return {};
   return { borderWidth: box.strokeWidth, borderColor: box.stroke };
@@ -460,7 +464,7 @@ export function OverlayBody(props: { layer: StudioLayer }) {
     <>
       <If when={layer().kind === "text"}>
         {() => (
-          <Text style={{ width: "100%", height: "100%", textAlignVertical: "center", ...textStyle(text(), layer().shadow === null ? undefined : shadowCss(layer().shadow), text().align), numberOfLines: 1 }}>
+          <Text testID={`overlay-text-${layer().id}`} style={{ width: "100%", textAlignVertical: "top", ...textStyle(text(), layer().shadow === null ? undefined : shadowCss(layer().shadow), text().align) }}>
             {text().text}
           </Text>
         )}
@@ -476,11 +480,11 @@ export function OverlayBody(props: { layer: StudioLayer }) {
               borderRadius: radiusOf(layer()),
               padding: layer().padding ?? 0,
               boxShadow: shadowCss(layer().shadow),
-              alignItems: "center",
+              alignItems: badgeItemAlign(text().align),
               justifyContent: "center",
             }}
           >
-            <Text style={{ ...textStyle(text(), undefined, text().align), numberOfLines: 1 }}>
+            <Text testID={`overlay-badge-label-${layer().id}`} style={{ width: "100%", ...textStyle(text(), undefined, text().align), numberOfLines: 1 }}>
               {text().text}
             </Text>
           </View>
@@ -549,6 +553,7 @@ function OverlayRow(props: { layer: () => StudioLayer; frame: () => number; size
             transformOrigin: "center",
             filter: p().blur > 0 ? `blur(${fixed(p().blur)}px)` : undefined,
             clipPath: clipOf(p()),
+            justifyContent: "flex-start",
             pointerEvents: "none",
           }}
         >

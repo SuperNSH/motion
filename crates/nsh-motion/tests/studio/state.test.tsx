@@ -346,6 +346,7 @@ function checkInvariants(state: S.StudioState, label: string): void {
     if (suffix >= state.nextId) fail(`structural: nextId ${state.nextId} reuses layer-${suffix}`);
   }
   if (state.gesture !== null && typeof state.gesture.pushed !== "boolean") fail("TypeOK: gesture");
+  if (!Number.isInteger(state.copies) || state.copies < 0) fail("TypeOK: copies");
   if (state.saved !== null && (typeof state.saved !== "object" || Object.values(state.saved).some((doc) => !Array.isArray(doc?.layers) || !Array.isArray(doc?.markers)))) fail("TypeOK: saved");
   if (state.dirty !== derivedDirty(state)) fail("DirtyDerived: dirty does not match the documents against the saved ones");
 
@@ -429,9 +430,17 @@ function verifySplit(before: S.StudioState, action: S.StudioAction, after: S.Stu
   if (!ok) throw new Error(`${label}: ClipSplitConservation failed`);
 }
 
-function verifyCurve(before: S.StudioState, action: S.StudioAction, after: S.StudioState, label: string): void {
+const BAKED_BY: Partial<Record<S.TransitionKind, S.KeyframeProp[]>> = { fade: ["opacity"], slideUp: ["y", "opacity"], slideDown: ["y", "opacity"], slideLeft: ["x", "opacity"], slideRight: ["x", "opacity"], scalePop: ["scale", "opacity"] };
+
+function bakedInto(piece: S.StudioLayer, original: S.StudioLayer): boolean {
+  return (["transitionIn", "transitionOut"] as const).some((edge) => original[edge] !== null && piece[edge] === null && (BAKED_BY[original[edge]!.kind]?.length ?? 0) > 0);
+}
+
+function verifyCurve(walk: Walk, before: S.StudioState, action: S.StudioAction, after: S.StudioState, label: string): void {
   const original = layersOf(before).find((layer) => layer.id === action.id);
   if (original === undefined) throw new Error(`${label}: the cut layer is gone`);
+  const comp = before.comps.find((item) => item.id === before.activeCompId);
+  if (comp === undefined) throw new Error(`${label}: no active composition`);
   const split = action.type === "SPLIT_CLIP_AT";
   const pieces = layersOf(after).filter((layer) => layer.id === action.id || (split && layer.id === `layer-${before.nextId}`));
   if (pieces.length === 0) throw new Error(`${label}: the cut produced no piece`);
@@ -452,7 +461,17 @@ function verifyCurve(before: S.StudioState, action: S.StudioAction, after: S.Stu
         }
       }
       for (const frame of frames) {
-        if (Math.abs(value(piece, prop, frame) - value(original, prop, frame)) > 1e-9) {
+        if (bakedInto(piece, original)) {
+          walk.baked += 1;
+          if (frame < piece.from || frame >= piece.from + piece.duration) continue;
+          const a = S.evalLayerAtFrame(piece, frame, comp);
+          const b = S.evalLayerAtFrame(original, frame, comp);
+          if (b === null) continue;
+          if (a === null) throw new Error(`${label}: ClipKeepsBaked: ${piece.id} is not drawn at frame ${frame} where the original is`);
+          for (const key of ["left", "top", "scale", "rotation", "opacity"] as const) {
+            if (Math.abs(a[key] - b[key]) > 1e-9) throw new Error(`${label}: ClipKeepsBaked ${key} of ${piece.id} at frame ${frame}: ${a[key]} vs ${b[key]}`);
+          }
+        } else if (Math.abs(value(piece, prop, frame) - value(original, prop, frame)) > 1e-9) {
           throw new Error(`${label}: ${linear ? "ClipKeepsCurve" : "ClipKeepsKeys"} ${prop} of ${piece.id} at frame ${frame}: ${value(piece, prop, frame)} vs ${value(original, prop, frame)}`);
         }
       }
@@ -485,7 +504,7 @@ function verifyRoundTrip(state: S.StudioState, label: string): void {
 
 const animated = (layer: S.StudioLayer): boolean => layer.transitionIn !== null || layer.transitionOut !== null || Object.keys(layer.keyframes).length > 0;
 
-type Walk = { counts: Record<string, number>; transitions: number; gestures: number; pushes: number; splits: number; undoAfterUndo: number };
+type Walk = { counts: Record<string, number>; transitions: number; gestures: number; pushes: number; splits: number; baked: number; undoAfterUndo: number };
 
 function verifyUndoRedo(walk: Walk, before: S.StudioState, action: S.StudioAction, after: S.StudioState, label: string): void {
   if (after === before) {
@@ -578,7 +597,7 @@ function step(walk: Walk, before: S.StudioState, action: S.StudioAction): S.Stud
   if (after === before) return after;
   verifyLocked(before, action, after, label);
   verifyAnimatedEdit(before, action, after, label);
-  if (action.type === "SPLIT_CLIP_AT" || action.type === "TRIM_CLIP_START" || action.type === "TRIM_CLIP_END") verifyCurve(before, action, after, label);
+  if (action.type === "SPLIT_CLIP_AT" || action.type === "TRIM_CLIP_START" || action.type === "TRIM_CLIP_END") verifyCurve(walk, before, action, after, label);
   if (action.type === "SPLIT_CLIP_AT") {
     walk.splits += 1;
     verifySplit(before, action, after, label);
@@ -806,7 +825,7 @@ const GENERATORS: Gen[] = [
 const breathe = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 
 counted("TLA_MODEL_CHECKER: every transition keeps every invariant", async () => {
-  const walk: Walk = { counts: {}, transitions: 0, gestures: 0, pushes: 0, splits: 0, undoAfterUndo: 0 };
+  const walk: Walk = { counts: {}, transitions: 0, gestures: 0, pushes: 0, splits: 0, baked: 0, undoAfterUndo: 0 };
   const seen = new Set<string>();
   let queue: S.StudioState[] = [];
   const enqueue = (state: S.StudioState): void => {
@@ -876,10 +895,11 @@ counted("TLA_MODEL_CHECKER: every transition keeps every invariant", async () =>
   check(types).toEqual([...GENERATORS.map((gen) => gen.type), "UNDO", "REDO"].sort());
   check(walk.transitions).toBeGreaterThanOrEqual(50000);
   check(walk.splits).toBeGreaterThan(20);
+  check(walk.baked).toBeGreaterThan(20);
   check(walk.gestures).toBeGreaterThan(100);
   check(walk.undoAfterUndo).toBeGreaterThan(20);
   console.log(`TLA_MODEL_CHECKER transitions=${walk.transitions} bfs=${bfs} random=${random} actions=${json(walk.counts)}`);
-  console.log(`TLA_MODEL_CHECKER gestures=${walk.gestures} pushes=${walk.pushes} splits=${walk.splits} redo_cleared_after_undo=${walk.undoAfterUndo}`);
+  console.log(`TLA_MODEL_CHECKER gestures=${walk.gestures} pushes=${walk.pushes} splits=${walk.splits} baked=${walk.baked} redo_cleared_after_undo=${walk.undoAfterUndo}`);
 });
 
 counted("initialStudioState, isStudioAction and isUndoable", () => {
@@ -887,7 +907,7 @@ counted("initialStudioState, isStudioAction and isUndoable", () => {
   check(state).toEqual({
     comps: [], activeCompId: null, documents: {}, tool: "select", selectedIds: [], frame: 0, playing: false, loop: false, rate: 1,
     inFrame: null, outFrame: null, zoom: "fit", pan: { x: 0, y: 0 }, safeAreas: true, grid: false, activeTab: "inspector",
-    clipboard: [], undoStack: [], redoStack: [], dirty: false, saved: null, nextId: 1, gesture: null,
+    clipboard: [], undoStack: [], redoStack: [], dirty: false, saved: null, nextId: 1, gesture: null, copies: 0,
   });
   check(S.isStudioAction({ type: "SEEK", frame: 3 })).toBe(true);
   check(S.isStudioAction({ type: "SEEK", frame: Number.NaN })).toBe(true);
@@ -1071,12 +1091,52 @@ counted("COPY_SELECTED fills the clipboard without undo and PASTE_CLIPBOARD appe
   check(S.reduceStudio(copied, { type: "COPY_SELECTED" })).toBe(copied);
   check(S.reduceStudio(base, { type: "PASTE_CLIPBOARD" })).toBe(base);
   const pasted = S.reduceStudio(copied, { type: "PASTE_CLIPBOARD" });
-  check(layersOf(pasted).map((item) => [item.id, item.name, item.x])).toEqual([["a", "a", 0], ["b", "b", 0], ["layer-1", "a", 16]]);
+  check(layersOf(pasted).map((item) => [item.id, item.name, item.x])).toEqual([["a", "a", 0], ["b", "b", 0], ["layer-1", "Text 1", 16]]);
   check([pasted.selectedIds, pasted.dirty, pasted.nextId, pasted.undoStack.length]).toEqual([["layer-1"], true, 2, 1]);
   const twice = S.reduceStudio(pasted, { type: "PASTE_CLIPBOARD" });
-  check(layersOf(twice).map((item) => item.id)).toEqual(["a", "b", "layer-1", "layer-2"]);
+  check(layersOf(twice).map((item) => [item.id, item.name, item.x])).toEqual([["a", "a", 0], ["b", "b", 0], ["layer-1", "Text 1", 16], ["layer-2", "Text 2", 32]]);
   copied.clipboard[0].name = "mutated";
-  check([layersOf(copied)[0].name, layersOf(S.reduceStudio(copied, { type: "PASTE_CLIPBOARD" }))[2].name]).toEqual(["a", "mutated"]);
+  check([layersOf(copied)[0].name, layersOf(S.reduceStudio(copied, { type: "PASTE_CLIPBOARD" }))[2].name]).toEqual(["a", "Text 1"]);
+  const mixed = withLayers([layer("s", "shape", { name: "Shape 1" }), layer("p", "badge", { name: "Pill" })], { selectedIds: ["s", "p"], nextId: 5 });
+  const mixedPasted = layersOf(S.reduceStudio(S.reduceStudio(mixed, { type: "COPY_SELECTED" }), { type: "PASTE_CLIPBOARD" }));
+  check(mixedPasted.map((item) => [item.id, item.name])).toEqual([["s", "Shape 1"], ["p", "Pill"], ["layer-5", "Shape 5"], ["layer-6", "Badge 6"]]);
+});
+
+counted("pasting or duplicating again stacks each copy 16 px past the last, and copying resets the stack", () => {
+  const keyed = layer("a", "shape", { x: 100, y: 50, duration: 60, keyframes: { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 60, value: 300, easing: "linear" }] } });
+  const base = withLayers([keyed], { selectedIds: ["a"] });
+  check(base.copies).toBe(0);
+  const pasted = S.reduceStudio(S.reduceStudio(base, { type: "COPY_SELECTED" }), { type: "PASTE_CLIPBOARD" });
+  const twice = S.reduceStudio(pasted, { type: "PASTE_CLIPBOARD" });
+  check(layersOf(twice).map((item) => [item.id, item.x, item.y, item.keyframes.x?.[0].value, item.keyframes.x?.[1].value])).toEqual([
+    ["a", 100, 50, 100, 300],
+    ["layer-1", 116, 66, 116, 316],
+    ["layer-2", 132, 82, 132, 332],
+  ]);
+  check([pasted.copies, twice.copies]).toEqual([1, 2]);
+  expectClose((S.evalLayerAtFrame(layersOf(twice)[1], 30, REEL)?.left ?? Number.NaN) - (S.evalLayerAtFrame(layersOf(twice)[0], 30, REEL)?.left ?? Number.NaN), 16, "the first paste draws 16 px right at 30");
+  expectClose((S.evalLayerAtFrame(layersOf(twice)[2], 30, REEL)?.left ?? Number.NaN) - (S.evalLayerAtFrame(layersOf(twice)[0], 30, REEL)?.left ?? Number.NaN), 32, "the second paste draws 32 px right at 30");
+  const recopied = S.reduceStudio(S.reduceStudio(twice, { type: "SELECT_LAYER", id: "a" }), { type: "COPY_SELECTED" });
+  check(recopied.copies).toBe(0);
+  const third = layersOf(S.reduceStudio(recopied, { type: "PASTE_CLIPBOARD" }));
+  check([third[3].id, third[3].x, third[3].y]).toEqual(["layer-3", 116, 66]);
+  const undone = S.reduceStudio(S.reduceStudio(S.reduceStudio(base, { type: "COPY_SELECTED" }), { type: "PASTE_CLIPBOARD" }), { type: "UNDO" });
+  check([undone.copies, layersOf(undone).length]).toEqual([1, 1]);
+  check(S.reduceStudio(undone, { type: "COPY_SELECTED" }).copies).toBe(0);
+  const once = S.reduceStudio(base, { type: "DUPLICATE_SELECTED" });
+  const twiceDup = S.reduceStudio(S.reduceStudio(once, { type: "SELECT_LAYER", id: "a" }), { type: "DUPLICATE_SELECTED" });
+  check(layersOf(twiceDup).map((item) => [item.id, item.x, item.y])).toEqual([["a", 100, 50], ["layer-1", 116, 66], ["layer-2", 132, 82]]);
+  const copyOfCopy = layersOf(S.reduceStudio(once, { type: "DUPLICATE_SELECTED" }))[2];
+  check([copyOfCopy.id, copyOfCopy.x, copyOfCopy.y]).toEqual(["layer-2", 148, 98]);
+  const loaded = S.reduceStudio({ ...twice, copies: 3 }, { type: "LOAD_SIDECAR", json: FIXTURE });
+  check(loaded.copies).toBe(0);
+  check(S.reduceStudio({ ...twice, copies: 3 }, { type: "SEEK", frame: 4 }).copies).toBe(3);
+  check(S.reduceStudio(twice, { type: "COPY_SELECTED" }).copies).toBe(0);
+  const copiedOnce = S.reduceStudio(base, { type: "COPY_SELECTED" });
+  check(S.reduceStudio(copiedOnce, { type: "COPY_SELECTED" })).toBe(copiedOnce);
+  const pastedEmpty = S.reduceStudio(twice, { type: "DELETE_SELECTED" });
+  const afterDelete = S.reduceStudio(pastedEmpty, { type: "PASTE_CLIPBOARD" });
+  check([layersOf(pastedEmpty).map((item) => item.id), afterDelete.copies, layersOf(afterDelete)[2]]).toEqual([["a", "layer-1"], 3, { ...layersOf(afterDelete)[2], id: "layer-3", x: 148, y: 98 }]);
 });
 
 counted("SELECT_LAYER, TOGGLE_SELECT_LAYER and CLEAR_SELECTION manage the selection without undo", () => {
@@ -1298,6 +1358,58 @@ counted("a baked transition settles at its last frame, and a long bakeable trans
   const longTrimmed = layersOf(S.reduceStudio(longBase, { type: "TRIM_CLIP_START", id: "c", from: 20 }))[0];
   check([longTrimmed.transitionIn, (longTrimmed.keyframes.opacity?.length ?? 0) <= S.MAX_KEYFRAMES]).toEqual([null, true]);
   for (const frame of [20, 70, 119, 120, 199]) expectClose(S.evalLayerAtFrame(longTrimmed, frame, REEL)?.opacity ?? Number.NaN, S.evalLayerAtFrame(layersOf(longBase)[0], frame, REEL)?.opacity ?? Number.NaN, `long fade ${frame}`);
+});
+
+counted("a trim that shortens a clip below its transition window bakes the transition instead of re-timing it", () => {
+  const fadeIn = layer("a", "shape", { duration: 20, transitionIn: { kind: "fade", duration: 12, easing: "easeOut" } });
+  const base = withLayers([fadeIn]);
+  const opacityBefore = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(base)[0], frame, REEL)?.opacity;
+  const trimmed = layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 5 }))[0];
+  check([trimmed.duration, trimmed.transitionIn]).toEqual([5, null]);
+  for (const frame of [1, 2, 4]) expectClose(S.evalLayerAtFrame(trimmed, frame, REEL)?.opacity ?? Number.NaN, opacityBefore(frame) ?? Number.NaN, `fade-in trimmed ${frame}`);
+  expectClose(S.evalLayerAtFrame(trimmed, 2, REEL)?.opacity ?? Number.NaN, 1 - (1 - 2 / 12) ** 3, "fade-in trimmed to 5 keeps opacity 0.421 at frame 2");
+  const kept = layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 12 }))[0];
+  check([kept.duration, kept.transitionIn, kept.keyframes]).toEqual([12, { kind: "fade", duration: 12, easing: "easeOut" }, {}]);
+  for (const frame of [1, 2, 4, 11]) expectClose(S.evalLayerAtFrame(kept, frame, REEL)?.opacity ?? Number.NaN, opacityBefore(frame) ?? Number.NaN, `fade-in kept ${frame}`);
+  const fadeOut = layer("b", "shape", { duration: 60, transitionOut: { kind: "fade", duration: 20, easing: "linear" } });
+  const outBase = withLayers([fadeOut]);
+  const outBefore = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(outBase)[0], frame, REEL)?.opacity;
+  const startTrimmed = layersOf(S.reduceStudio(outBase, { type: "TRIM_CLIP_START", id: "b", from: 50 }))[0];
+  check([startTrimmed.from, startTrimmed.duration, startTrimmed.transitionOut]).toEqual([50, 10, null]);
+  for (const frame of [50, 55, 59]) expectClose(S.evalLayerAtFrame(startTrimmed, frame, REEL)?.opacity ?? Number.NaN, outBefore(frame) ?? Number.NaN, `fade-out trimmed ${frame}`);
+  check([S.evalLayerAtFrame(startTrimmed, 55, REEL)?.opacity, S.evalLayerAtFrame(startTrimmed, 59, REEL)?.opacity]).toEqual([0.25, 0.050000000000000044]);
+  const startKept = layersOf(S.reduceStudio(outBase, { type: "TRIM_CLIP_START", id: "b", from: 30 }))[0];
+  check([startKept.duration, startKept.transitionOut, startKept.keyframes]).toEqual([30, { kind: "fade", duration: 20, easing: "linear" }, {}]);
+  for (const frame of [30, 50, 55, 59]) expectClose(S.evalLayerAtFrame(startKept, frame, REEL)?.opacity ?? Number.NaN, outBefore(frame) ?? Number.NaN, `fade-out kept ${frame}`);
+  const slid = layer("c", "shape", { duration: 30, transitionIn: { kind: "slideUp", duration: 20, easing: "easeOut" } });
+  const slideBase = withLayers([slid]);
+  const slideTrimmed = layersOf(S.reduceStudio(slideBase, { type: "TRIM_CLIP_END", id: "c", end: 8 }))[0];
+  check([slideTrimmed.transitionIn, Object.keys(slideTrimmed.keyframes).sort()]).toEqual([null, ["opacity", "y"]]);
+  for (const frame of [0, 3, 7]) {
+    const original = S.evalLayerAtFrame(layersOf(slideBase)[0], frame, REEL);
+    const baked = S.evalLayerAtFrame(slideTrimmed, frame, REEL);
+    if (original === null || baked === null) {
+      check(original).toBe(baked);
+      continue;
+    }
+    expectClose(baked.top, original.top, `slide trimmed top ${frame}`);
+    expectClose(baked.opacity, original.opacity, `slide trimmed opacity ${frame}`);
+  }
+  const popped = layer("p", "shape", { duration: 12, scale: 2, transitionOut: { kind: "scalePop", duration: 8, easing: "spring" } });
+  const popTrimmed = layersOf(S.reduceStudio(withLayers([popped]), { type: "TRIM_CLIP_START", id: "p", from: 5 }))[0];
+  check([popTrimmed.duration, popTrimmed.transitionOut, Object.keys(popTrimmed.keyframes).sort()]).toEqual([7, null, ["opacity", "scale"]]);
+  const popBase = withLayers([popped]);
+  for (let frame = 5; frame < 12; frame++) {
+    const original = S.evalLayerAtFrame(layersOf(popBase)[0], frame, REEL);
+    const baked = S.evalLayerAtFrame(popTrimmed, frame, REEL);
+    if (original === null || original.opacity <= 0) {
+      check(baked === null || baked.opacity <= 0).toBe(true);
+      continue;
+    }
+    expectClose(baked?.scale ?? Number.NaN, original.scale, `pop trimmed scale ${frame}`);
+  }
+  check(popTrimmed.keyframes.scale?.every((keyframe) => keyframe.value > 0)).toBe(true);
+  check(S.parseStudioSidecarText(S.serializeStudioSidecarText(withLayers([popTrimmed])), fpsOf).reel.layers[0].keyframes.scale).toEqual(popTrimmed.keyframes.scale);
 });
 
 counted("duplicate and paste offset a keyframed copy by 16 px at every frame", () => {
@@ -1965,7 +2077,9 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
     "borderColor: \"#00000040\",",
     "boxShadow: \"2px 3px 4px #00000080\",",
     "padding: 12,",
-    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"NEW\"}</Text>",
+    "minWidth: 120,\n        minHeight: 40,",
+    "alignItems: \"center\",\n        justifyContent: \"center\",",
+    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\", flexShrink: 0 }}>{\"NEW\"}</Text>",
     "const irisEnter = () => enter() * Math.hypot(60, 60);",
     "clipPath: `inset(${60 - irisEnter()}px ${60 - irisEnter()}px ${60 - irisEnter()}px ${60 - irisEnter()}px round ${irisEnter()}px)`",
     "filter: `blur((1 - leave()) * 24px)`",
@@ -1983,6 +2097,18 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
     check(tsx).toContain(needle);
   }
   check(tsx.match(/<Sequence /g)?.length).toBe(6);
+  const component = (source: string, name: string): string => {
+    const start = source.indexOf(`function ${name}()`);
+    if (start < 0) throw new Error(`${name} is not exported`);
+    const end = source.indexOf("\nfunction ", start + 1);
+    return source.slice(start, end < 0 ? undefined : end);
+  };
+  for (const name of ["Layer_title", "Layer_watermark"]) {
+    check(component(tsx, name)).toContain('justifyContent: "flex-start",');
+    check(component(tsx, name)).not.toContain('justifyContent: "center"');
+  }
+  check(component(tsx, "Layer_badge_1")).not.toMatch(/\n    (width|height): /);
+  check(component(tsx, "Layer_shape_1")).not.toContain("justifyContent");
   const still = S.exportStudioTsx(state, "still");
   check(still).toContain('import { View } from "nsh";');
   check(still).toContain('import { AbsoluteFill, Sequence, Ellipse } from "nsh-motion";');
@@ -1997,11 +2123,12 @@ counted("exportStudioTsx names odd ids, drops hidden layers and emits shadows fo
     layer("l_ab12", "text", { from: 3, x: 10, name: "Headline", shadow: { color: "#000000aa", x: 2, y: 3, blur: 6 }, text: { ...S.defaultLayer("text", "rect", 30).text!, text: "Hi\nthere" }, keyframes: { x: [{ frame: 0, value: 10, easing: "easeOut" }, { frame: 24, value: 110, easing: "linear" }] }, transitionIn: { kind: "slideUp", duration: 12, easing: "spring" } }),
     layer("9l", "shape", { shape: "star", scale: 1.5, shadow: { color: "#00000080", x: 2, y: 3, blur: 4 }, keyframes: { rotation: [{ frame: 0, value: 0, easing: "linear" }, { frame: 30, value: 360, easing: "spring" }] } }),
     layer("l_ab12", "badge", { text: { ...S.defaultLayer("badge", "rect", 30).text!, text: "New" }, box: { fill: "#ffffff", stroke: "#ff8800", strokeWidth: 2, radius: 8 }, shadow: { color: "#00000040", x: 0, y: 4, blur: 8 } }),
+    layer("l_5", "badge", { text: { ...S.defaultLayer("badge", "rect", 30).text!, text: "Left", align: "left" } }),
     layer("l_4", "text", { name: "Hidden", visible: false, text: { ...S.defaultLayer("text", "rect", 30).text!, text: "Hidden" } }),
   ]);
   base.documents.reel.layers[2].id = "l-ab12";
   const tsx = S.exportStudioTsx({ ...base, comps: [{ ...REEL, width: 320, height: 180 }] });
-  check(tsx.match(/<Sequence /g)?.length).toBe(3);
+  check(tsx.match(/<Sequence /g)?.length).toBe(4);
   for (const needle of [
     "function Layer_l_ab12()",
     "function Layer_n9l()",
@@ -2021,13 +2148,18 @@ counted("exportStudioTsx names odd ids, drops hidden layers and emits shadows fo
     "boxShadow: \"0px 4px 8px #00000040\"",
     "textShadow: \"2px 3px 6px #000000aa\"",
     "<Text style={{ fontSize: 48, fontFamily: \"Inter\", fontWeight: 700, lineHeight: 57.6, textAlign: \"left\", color: \"#ffffff\", textShadow: \"2px 3px 6px #000000aa\" }}>{\"Hi\\nthere\"}</Text>",
-    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
+    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\", flexShrink: 0 }}>{\"New\"}</Text>",
+    "minWidth: 360,\n        minHeight: 56,",
+    "alignItems: \"center\",\n        justifyContent: \"center\",",
+    "textAlign: \"left\", color: \"#0b0d11\", flexShrink: 0 }}>{\"Left\"}</Text>",
     "export function StudioOverlay()",
   ]) {
     check(tsx).toContain(needle);
   }
+  check(tsx).toContain("padding: 16,\n        alignItems: \"flex-start\",\n        justifyContent: \"center\",");
   check(tsx).not.toContain("Hidden");
   check(tsx).not.toContain("Layer_l_4");
+  check(S.exportStudioTsx(withLayers([layer("r", "badge", { text: { ...S.defaultLayer("badge", "rect", 30).text!, align: "right" } })]))).toContain('alignItems: "flex-end",');
 });
 
 counted("exportStudioTsx writes lineHeight in points as a number", () => {

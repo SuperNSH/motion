@@ -79,6 +79,8 @@ function Controls(props: { store: StudioStore; fixtures?: boolean }) {
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignContent: "flex-start" }}>
         {button("Seek 15", () => store.dispatch({ type: "SEEK", frame: 15 }))}
         {button("Keyframe x 0 to 300", () => store.dispatch({ type: "UPDATE_LAYER", id: "layer-1", patch: { keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 30, value: 300, easing: "linear" }] } } }))}
+        {button("Keyframe x 32 to 100", () => store.dispatch({ type: "UPDATE_LAYER", id: "layer-1", patch: { keyframes: { x: [{ frame: 0, value: 32, easing: "linear" }, { frame: 30, value: 100, easing: "linear" }] } } }))}
+        {button("Long mp4 failure", () => failedStore.set({ ...store, mp4Status: () => "error", mp4Message: () => LONG_FAILURE }))}
         {button("Long transition in", () => store.dispatch({ type: "SET_TRANSITION", id: "layer-1", edge: "in", transition: { kind: "fade", duration: 180, easing: "easeOut" } }))}
         {button("Set export paths", () => {
           (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = EXPORT_PATHS;
@@ -128,7 +130,9 @@ const saveStatus = signal("");
 const saveLog = signal("");
 const failSaves = signal(false);
 const copyStatus = signal("");
+const failedStore = signal<StudioStore | null>(null);
 const EXPORT_PATHS = { entry: "/tmp/nsp-inspector/scene.tsx", sidecar: "/tmp/nsp-inspector/scene.studio.json" };
+const LONG_FAILURE = `nsh-motion: ERR_MOTION_INVALID: ${EXPORT_PATHS.entry} registers no composition named main; the sidecar ${EXPORT_PATHS.sidecar} names it, so point the entry at the composition's module or rename the composition the sidecar animates`;
 
 function Readout(props: { store: StudioStore }) {
   const store = props.store;
@@ -193,7 +197,8 @@ function Harness() {
         <Controls store={store} fixtures />
       </View>
       <Readout store={store} />
-      <StudioSidebar store={store} />
+      <If when={failedStore() === null}>{() => <StudioSidebar store={store} />}</If>
+      <If when={failedStore()}>{(failed) => <StudioSidebar store={failed()} />}</If>
     </View>
   );
 }

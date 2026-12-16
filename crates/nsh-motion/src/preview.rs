@@ -70,7 +70,7 @@ const MAX_WINDOW: (f64, f64) = (1280.0, 800.0);
 const STAGE_MARGIN: u32 = 12;
 const SIDEBAR_WIDTH: u32 = 300;
 const TOP_BAR_HEIGHT: u32 = 84;
-const DOCK_HEIGHT: u32 = 236;
+const DOCK_HEIGHT: u32 = 286;
 const MIN_WIDTH: u32 = 960;
 const STUDIO_WIDTH_CHROME: u32 = STAGE_MARGIN * 3 + SIDEBAR_WIDTH;
 const STUDIO_HEIGHT_CHROME: u32 = STAGE_MARGIN * 4 + TOP_BAR_HEIGHT + DOCK_HEIGHT;
@@ -1760,8 +1760,8 @@ mod tests {
     #[test]
     fn the_window_keeps_the_composition_aspect_ratio_within_1280_by_800() {
         let room = (1280 - STUDIO_WIDTH_CHROME, 800 - STUDIO_HEIGHT_CHROME);
-        assert_eq!(window_size(1920, 1080), (768 + STUDIO_WIDTH_CHROME, 800));
-        assert_eq!(room.1 * 1920 / 1080, 768, "a 16:9 frame fills the stage's height");
+        assert_eq!(window_size(1920, 1080), (679 + STUDIO_WIDTH_CHROME, 800));
+        assert_eq!((f64::from(room.1) * 1920.0 / 1080.0).round() as u32, 679, "a 16:9 frame fills the stage's height");
         assert_eq!(window_size(0, 0), window_size(16, 9));
         for (width, height) in [(1920, 1080), (1080, 1920), (3840, 2160), (100, 4000)] {
             let (w, h) = window_size(width, height);
@@ -1773,10 +1773,10 @@ mod tests {
     #[test]
     fn the_window_reserves_the_studio_chrome_around_the_stage() {
         let room = (1280 - STUDIO_WIDTH_CHROME, 800 - STUDIO_HEIGHT_CHROME);
-        let (_, wide_h) = window_size(2560, 1080);
+        let (_, wide_h) = window_size(3840, 1080);
         assert_eq!(
             wide_h - STUDIO_HEIGHT_CHROME,
-            (f64::from(room.0) * 1080.0 / 2560.0).round() as u32,
+            (f64::from(room.0) * 1080.0 / 3840.0).round() as u32,
             "an ultrawide frame fills the stage's width"
         );
         let (tall_w, tall_h) = window_size(1080, 1920);

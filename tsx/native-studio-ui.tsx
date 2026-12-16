@@ -141,6 +141,8 @@ export function Section(props: { title: string; children?: JSX.Element; right?: 
   );
 }
 
+export type DragHandlers = { onDragStart?: () => void; onDragEnd?: () => void };
+
 export function StudioSlider(props: {
   testID?: string;
   label: string;
@@ -152,7 +154,8 @@ export function StudioSlider(props: {
   onChange: (value: number) => void;
   thumbStyle?: ViewStyle;
   disabled?: boolean;
-}) {
+} & DragHandlers) {
+  let dragging = false;
   return (
     <Slider
       testID={props.testID}
@@ -165,7 +168,17 @@ export function StudioSlider(props: {
       disabled={props.disabled ?? false}
       onChange={(e) => {
         if (props.disabled === true) return;
+        // why: nsh's Slider reports no drag start, so the first change of a press opens the gesture.
+        if (!dragging) {
+          dragging = true;
+          props.onDragStart?.();
+        }
         props.onChange(e.value as number);
+      }}
+      onChangeEnd={() => {
+        if (!dragging) return;
+        dragging = false;
+        props.onDragEnd?.();
       }}
       trackStyle={TRACK_STYLE}
       indicatorStyle={INDICATOR_STYLE}
@@ -185,11 +198,11 @@ export function Field(props: {
   format?: (value: number) => string;
   onChange: (value: number) => void;
   disabled?: boolean;
-}) {
+} & DragHandlers) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, ...disabled(props.disabled ?? false) }}>
       <Text style={{ width: 56, color: INK.muted, fontSize: 11 }}>{props.label}</Text>
-      <StudioSlider testID={`inspector-${props.id}`} label={props.label} style={{ flex: 1 }} min={props.min} max={props.max} step={props.step} value={props.value} onChange={props.onChange} disabled={props.disabled ?? false} />
+      <StudioSlider testID={`inspector-${props.id}`} label={props.label} style={{ flex: 1 }} min={props.min} max={props.max} step={props.step} value={props.value} onChange={props.onChange} onDragStart={props.onDragStart} onDragEnd={props.onDragEnd} disabled={props.disabled ?? false} />
       <View testID={`${props.id}-value`} style={{ width: 48, alignItems: "flex-end" }}>
         <Text style={{ color: INK.text, fontSize: 11, ...TABULAR }}>{(props.format ?? String)(props.value())}</Text>
       </View>

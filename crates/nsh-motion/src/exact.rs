@@ -1897,8 +1897,7 @@ fn export_tsx(shared: &Shared, text: &str) -> Result<Body, Failure> {
             .map_or_else(EditDocument::default, |document| (**document).clone()),
         Some(value) => EditDocument::from_value(value, meta.fps).map_err(edit_failure)?,
     };
-    let engine = SkiaTextEngine::with_fonts(Arc::new(FontRegistry::new(shared.system_fonts))).warnings(false);
-    let tsx = studio_edits::to_tsx(&document, meta.width, meta.height, &engine);
+    let tsx = studio_edits::to_tsx(&document, meta.width, meta.height);
     Ok(json_body(200, &json!({ "tsx": tsx })))
 }
 

@@ -1,5 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
-import { applyResize, arrowPath, gizmoPoints, hitTestLayer, inverseRotate, lineBarStyle, resizeRotated, rotationFor, rotatePoint, shapeKey, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
+import { applyResize, arrowPath, badgeItemAlign, gizmoPoints, hitTestLayer, inverseRotate, lineBarStyle, resizeRotated, rotationFor, rotatePoint, shapeKey, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
 import { defaultLayer } from "../../../../tsx/native-studio-state.ts";
 import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 
@@ -63,6 +63,14 @@ async function shot(app: App, name: string): Promise<void> {
 async function fixShot(app: App, name: string): Promise<void> {
   try {
     await app.screenshot(`/tmp/nsh-native-pro-fix2-${name}.png`);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
+  }
+}
+
+async function fix3Shot(app: App, name: string): Promise<void> {
+  try {
+    await app.screenshot(`/tmp/nsh-native-pro-fix3-${name}.png`);
   } catch (error) {
     if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
   }
@@ -704,4 +712,48 @@ test("the snap margin is 6 stage points: 12 composition pixels at 50% and 6 at 1
   await app.press("label:100% zoom");
   await app.drag("id:stage", { x: -74 });
   expect(near(layer(app, "2")[0], 41.2)).toBe(true);
+});
+
+test("a long title wraps onto several lines from the top of its box, as the render draws it", async () => {
+  const app = await stage();
+  await app.press("label:Add long title");
+  await app.press("label:100% zoom");
+  const box = app.layout("id:overlay-layer-1")!;
+  const text = app.layout("id:overlay-text-layer-1");
+  expect(text, "the overlay's text is a view of its own").not.toBeNull();
+  expect(text!.height).toBeGreaterThan(box.height);
+  expect(text!.height).toBeGreaterThanOrEqual(3 * 16 * 1.2 - 0.01);
+  expect([text!.x, text!.y, text!.width]).toEqual([box.x, box.y, box.width]);
+  await app.press("label:Add text layer");
+  const short = app.layout("id:overlay-text-layer-2")!;
+  expect([near(short.height, 16 * 1.2, 1), short.y]).toEqual([true, app.layout("id:overlay-layer-2")!.y]);
+  await fix3Shot(app, "stage-wrap");
+});
+
+test("a badge's label spans its pill so the layer's text alignment applies", async () => {
+  const app = await stage();
+  await app.press("label:100% zoom");
+  await app.press("label:Add left badge");
+  const pill = app.layout("id:overlay-layer-1")!;
+  const label = app.layout("id:overlay-badge-label-layer-1");
+  expect(label, "the badge's label is a view of its own").not.toBeNull();
+  expect([pill.width, label!.width]).toEqual([180, 180 - 32]);
+  expect(label!.x).toBe(pill.x + 16);
+  await app.press("label:Add right badge");
+  const right = app.layout("id:overlay-badge-label-layer-2");
+  expect(right!.width).toBe(180 - 32);
+  expect(["left", "center", "right"].map((align) => badgeItemAlign(align as "left" | "center" | "right"))).toEqual(["flex-start", "center", "flex-end"]);
+  await fix3Shot(app, "stage-badge-align");
+});
+
+test("escape closes the shortcuts modal and keeps the selection and the tool", async () => {
+  const app = await stage();
+  await app.press("label:Add text layer");
+  expect([text(app, "id:harness-selection"), text(app, "id:harness-tool")]).toEqual(["layer-1", "select"]);
+  await app.keyboard.press("shift+/");
+  expect(app.count("id:shortcuts-modal")).toBe(1);
+  await app.keyboard.press("escape");
+  expect([app.count("id:shortcuts-modal"), text(app, "id:harness-selection"), text(app, "id:harness-tool")]).toEqual([0, "layer-1", "select"]);
+  await app.keyboard.press("escape");
+  expect(text(app, "id:harness-selection")).toBe("");
 });

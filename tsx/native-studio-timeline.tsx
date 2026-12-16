@@ -22,10 +22,14 @@ type LaneHandlers = {
 };
 type TrackHandlers = Omit<LaneHandlers, "onPressDown" | "onPress">;
 
-const DOCK_HEIGHT = 236;
-const TRANSPORT_HEIGHT = 30;
+const DOCK_HEIGHT = 286;
+const TRANSPORT_ROW_HEIGHT = 26;
+const TRANSPORT_GAP = 8;
+const TRANSPORT_HEIGHT = TRANSPORT_ROW_HEIGHT * 2 + TRANSPORT_GAP;
 const RULER_HEIGHT = 34;
-const TRACKS_HEIGHT = 136;
+const TRACK_HEIGHTS = 6;
+const TRACK_GAP = 2;
+const TRACKS_HEIGHT = TRACK_HEIGHTS * (TRACK_HEIGHT + TRACK_GAP);
 const EDGE = 6;
 const SNAP_PX = 4;
 const TRANSITION_HEIGHT = 4;
@@ -34,6 +38,8 @@ const KEYFRAME_LANE = 2;
 const DIAMOND = 4;
 const MARKER_WIDTH = 8;
 const ZOOM_WIDTH = 96;
+const VOLUME_WIDTH = 72;
+const TIMECODE_WIDTH = 150;
 const CLIP_TEXT = "#0b0d12";
 const TICK_LABEL_WIDTH = 56;
 const RULER_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1500, 3000, 6000];
@@ -45,6 +51,7 @@ const LABEL_STYLE = { color: INK.muted, fontSize: 11, numberOfLines: 1 } as cons
 const LANE_STYLE: ViewStyle = { flex: 1, height: TRACK_HEIGHT, borderRadius: 4, backgroundColor: INK.card, position: "relative", overflow: "hidden" };
 const TRACKS_SCROLLBAR: ScrollbarTheme = { mode: "always", vertical: { style: { position: "absolute", top: 0, bottom: 0, right: 0, width: 8, padding: 2 }, thumbStyle: { borderRadius: 2, backgroundColor: INK.muted } } };
 const SCRUB_TRACK: ViewStyle = { height: 14, justifyContent: "center", backgroundColor: "transparent" };
+const TRANSPORT_ROW: ViewStyle = { height: TRANSPORT_ROW_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6 };
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -306,68 +313,72 @@ function Transport(props: { store: StudioStore; view: () => TimelineView; durati
     store.dispatch({ type: "SEEK", frame: state().frame + by });
   };
   return (
-    <View style={{ height: TRANSPORT_HEIGHT, flexDirection: "row", alignItems: "center", gap: 6 }}>
-      <StudioButton label="Jump to start" onPress={() => store.dispatch({ type: "SEEK", frame: 0 })} width={56}>
-        Start
-      </StudioButton>
-      <StudioButton label="Previous frame" onPress={() => step(-1)} width={40}>
-        -1f
-      </StudioButton>
-      <StudioButton label={playing() ? "Pause" : "Play"} selected={playing} onPress={() => store.dispatch({ type: "TOGGLE_PLAY" })} width={56}>
-        {playing() ? "Pause" : "Play"}
-      </StudioButton>
-      <StudioButton label="Next frame" onPress={() => step(1)} width={40}>
-        +1f
-      </StudioButton>
-      <StudioButton label="Jump to end" onPress={() => store.dispatch({ type: "SEEK", frame: props.duration() - 1 })} width={48}>
-        End
-      </StudioButton>
-      <View style={{ width: 4 }} />
-      <StudioButton label="Loop playback" selected={() => state().loop} onPress={() => store.dispatch({ type: "TOGGLE_LOOP" })} width={52}>
-        Loop
-      </StudioButton>
-      {PLAYBACK_RATES.map((value) => (
-        <StudioButton label={`Playback speed ${value}x`} selected={() => state().rate === value} onPress={() => store.dispatch({ type: "SET_RATE", rate: value })} width={44}>
-          {`${value}x`}
+    <View testID="transport" style={{ height: TRANSPORT_HEIGHT, gap: TRANSPORT_GAP }}>
+      <View testID="transport-buttons" style={TRANSPORT_ROW}>
+        <StudioButton label="Jump to start" onPress={() => store.dispatch({ type: "SEEK", frame: 0 })} width={56}>
+          Start
         </StudioButton>
-      ))}
-      <View style={{ width: 4 }} />
-      <StudioButton label="Set in point at the playhead" selected={() => state().inFrame !== null} onPress={() => store.dispatch({ type: "SET_IN" })} width={36}>
-        In
-      </StudioButton>
-      <StudioButton label="Set out point at the playhead" selected={() => state().outFrame !== null} onPress={() => store.dispatch({ type: "SET_OUT" })} width={40}>
-        Out
-      </StudioButton>
-      <If when={marked()}>
-        {() => (
-          <StudioButton label="Clear in and out points" onPress={() => store.dispatch({ type: "CLEAR_MARKS" })} width={44}>
-            Clear
+        <StudioButton label="Previous frame" onPress={() => step(-1)} width={40}>
+          -1f
+        </StudioButton>
+        <StudioButton label={playing() ? "Pause" : "Play"} selected={playing} onPress={() => store.dispatch({ type: "TOGGLE_PLAY" })} width={56}>
+          {playing() ? "Pause" : "Play"}
+        </StudioButton>
+        <StudioButton label="Next frame" onPress={() => step(1)} width={40}>
+          +1f
+        </StudioButton>
+        <StudioButton label="Jump to end" onPress={() => store.dispatch({ type: "SEEK", frame: props.duration() - 1 })} width={48}>
+          End
+        </StudioButton>
+        <View style={{ width: 4 }} />
+        <StudioButton label="Loop playback" selected={() => state().loop} onPress={() => store.dispatch({ type: "TOGGLE_LOOP" })} width={52}>
+          Loop
+        </StudioButton>
+        {PLAYBACK_RATES.map((value) => (
+          <StudioButton label={`Playback speed ${value}x`} selected={() => state().rate === value} onPress={() => store.dispatch({ type: "SET_RATE", rate: value })} width={44}>
+            {`${value}x`}
           </StudioButton>
-        )}
-      </If>
-      <StudioButton label="Add a marker at the playhead" onPress={() => store.dispatch({ type: "ADD_MARKER", frame: state().frame })}>
-        + Marker
-      </StudioButton>
-      <View style={{ flex: 1 }} />
-      <StudioSlider testID="timeline-zoom" label="Timeline zoom" style={{ width: ZOOM_WIDTH }} min={0} max={1} step={0.01} value={() => zoomValue(props.view(), props.duration())} onChange={props.onZoom} />
-      <StudioButton label="Fit the timeline" testID="timeline-fit" onPress={props.onFit}>
-        Fit
-      </StudioButton>
-      <If when={player.hasAudio()}>
-        {() => (
-          <>
-            <StudioButton label={muted() ? "Unmute sound" : "Mute sound"} selected={muted} onPress={() => player.toggleMute()} width={44}>
-              {muted() ? "Muted" : "Sound"}
+        ))}
+        <View style={{ width: 4 }} />
+        <StudioButton label="Set in point at the playhead" selected={() => state().inFrame !== null} onPress={() => store.dispatch({ type: "SET_IN" })} width={36}>
+          In
+        </StudioButton>
+        <StudioButton label="Set out point at the playhead" selected={() => state().outFrame !== null} onPress={() => store.dispatch({ type: "SET_OUT" })} width={40}>
+          Out
+        </StudioButton>
+        <If when={marked()}>
+          {() => (
+            <StudioButton label="Clear in and out points" onPress={() => store.dispatch({ type: "CLEAR_MARKS" })} width={44}>
+              Clear
             </StudioButton>
-            <StudioSlider label="Audio volume" style={{ width: 72 }} min={0} max={1} step={0.05} value={() => (muted() ? 0 : player.volume())} onChange={(level) => {
-              if (player.muted() && level > 0) player.setMuted(false);
-              player.setVolume(level);
-            }} />
-          </>
-        )}
-      </If>
-      <View testID="timecode" style={{ minWidth: 150, alignItems: "flex-end" }}>
-        <Text style={{ color: INK.text, fontSize: 13, fontWeight: 600, ...TABULAR }}>{timecodeLabel(state().frame, player.fps(), props.duration())}</Text>
+          )}
+        </If>
+        <StudioButton label="Add a marker at the playhead" onPress={() => store.dispatch({ type: "ADD_MARKER", frame: state().frame })}>
+          + Marker
+        </StudioButton>
+      </View>
+      <View testID="transport-options" style={TRANSPORT_ROW}>
+        <View testID="transport-spacer" style={{ flex: 1 }} />
+        <StudioSlider testID="timeline-zoom" label="Timeline zoom" style={{ width: ZOOM_WIDTH }} min={0} max={1} step={0.01} value={() => zoomValue(props.view(), props.duration())} onChange={props.onZoom} />
+        <StudioButton label="Fit the timeline" testID="timeline-fit" onPress={props.onFit}>
+          Fit
+        </StudioButton>
+        <If when={player.hasAudio()}>
+          {() => (
+            <>
+              <StudioButton label={muted() ? "Unmute sound" : "Mute sound"} selected={muted} onPress={() => player.toggleMute()} width={44}>
+                {muted() ? "Muted" : "Sound"}
+              </StudioButton>
+              <StudioSlider label="Audio volume" style={{ width: VOLUME_WIDTH }} min={0} max={1} step={0.05} value={() => (muted() ? 0 : player.volume())} onChange={(level) => {
+                if (player.muted() && level > 0) player.setMuted(false);
+                player.setVolume(level);
+              }} />
+            </>
+          )}
+        </If>
+        <View testID="timecode" style={{ minWidth: TIMECODE_WIDTH, flexShrink: 0, alignItems: "flex-end" }}>
+          <Text style={{ color: INK.text, fontSize: 13, fontWeight: 600, ...TABULAR }}>{timecodeLabel(state().frame, player.fps(), props.duration())}</Text>
+        </View>
       </View>
     </View>
   );
@@ -459,8 +470,9 @@ function Tracks(props: { store: StudioStore; laneWidth: () => number; view: () =
   const comp = () => store.comp();
   return (
     <Scroll
+      testID="tracks"
       style={{ height: TRACKS_HEIGHT }}
-      contentStyle={{ gap: 2 }}
+      contentStyle={{ gap: TRACK_GAP }}
       scrollbar={TRACKS_SCROLLBAR}
       onTouchMove={props.trackHandlers.onTouchMove}
       onMouseMove={props.trackHandlers.onMouseMove}

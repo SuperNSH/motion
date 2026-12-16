@@ -23,7 +23,7 @@ import {
   type TransitionKind,
 } from "./native-studio-state";
 import { LayerEye, LayerLock } from "./native-studio-timeline";
-import { ChipRow, Dot, Field, INK, INPUT_STYLE, LABEL, MUTED, NumberField, PANEL_STYLE, Row, Section, StudioButton, StudioSwitch, StudioTabs, TABULAR } from "./native-studio-ui";
+import { ChipRow, Dot, Field, INK, INPUT_STYLE, LABEL, MUTED, NumberField, PANEL_STYLE, Row, Section, StudioButton, StudioSwitch, StudioTabs, TABULAR, type DragHandlers } from "./native-studio-ui";
 
 type FrameSize = { width: number; height: number };
 
@@ -63,6 +63,7 @@ const TEXT_STYLE = { color: INK.text, fontSize: 12 } as const;
 const CARD_STYLE = { gap: 6, padding: 8, borderRadius: 6, backgroundColor: INK.card } as const;
 const ROW_STYLE = { flexDirection: "row", alignItems: "center", gap: 8, padding: 8, borderRadius: 6, backgroundColor: INK.card, cursor: "pointer" } as const;
 const PREVIEW_LINES = 40;
+const FAILURE_LINES = 8;
 const TAB_CONTENT = { padding: 12, gap: 14 } as const;
 const MP4_COLOR: Record<Mp4Status, string> = { idle: INK.muted, rendering: INK.muted, done: INK.emerald, error: INK.rose };
 
@@ -76,6 +77,15 @@ function formatNumber(value: number): string {
 
 function only<T>(items: T[]): T[] {
   return items.length === 1 ? items : [];
+}
+
+function dragGesture(store: StudioStore): DragHandlers {
+  return {
+    onDragStart: () => {
+      if (!store.gesture()) store.dispatch({ type: "BEGIN_GESTURE" });
+    },
+    onDragEnd: () => store.dispatch({ type: "END_GESTURE" }),
+  };
 }
 
 function TabScroll(props: { children: JSX.Element }) {
@@ -176,6 +186,9 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
   const size = () => ({ width: comp()?.width ?? 0, height: comp()?.height ?? 0 });
   const total = () => comp()?.duration ?? 1;
   const patch = (changes: StudioLayerPatch) => store.dispatch({ type: "UPDATE_LAYER", id: l().id, patch: changes });
+  const drag = dragGesture(store);
+  const local = () => clamp(store.state().frame - l().from, 0, l().duration);
+  const at = (prop: KeyframeProp): number => sample(l().keyframes[prop], local(), l()[prop]);
   const lastFill = (): Map<string, string> => {
     let fills = LAST_FILL.get(store);
     if (fills === undefined) {
@@ -252,8 +265,8 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
       </ChipRow>
       <SwitchRow label="Lock" switchLabel={l().locked ? "Unlock layer" : "Lock layer"} checked={() => l().locked} onChange={setLocked} />
       <Section title="Timing">
-        <Field id="start" label="Start" min={0} max={total() - 1} step={1} value={() => l().from} onChange={(from) => patch({ from: Math.round(from) })}  disabled={locked()} />
-        <Field id="duration" label="Duration" min={1} max={total() - l().from} step={1} value={() => l().duration} onChange={(duration) => patch({ duration: Math.round(duration) })}  disabled={locked()} />
+        <Field {...drag} id="start" label="Start" min={0} max={total() - 1} step={1} value={() => l().from} onChange={(from) => patch({ from: Math.round(from) })}  disabled={locked()} />
+        <Field {...drag} id="duration" label="Duration" min={1} max={total() - l().from} step={1} value={() => l().duration} onChange={(duration) => patch({ duration: Math.round(duration) })}  disabled={locked()} />
       </Section>
       <If when={styled()}>
         {() => (
@@ -287,7 +300,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
                 </StudioButton>
               ))}
             </ChipRow>
-            <Field id="font-size" label="Size" min={6} max={Math.round(size().height / 3)} step={1} value={() => l().text?.fontSize ?? 12} onChange={(fontSize) => patch({ text: { fontSize: Math.round(fontSize) } })}  disabled={locked()} />
+            <Field {...drag} id="font-size" label="Size" min={6} max={Math.round(size().height / 3)} step={1} value={() => l().text?.fontSize ?? 12} onChange={(fontSize) => patch({ text: { fontSize: Math.round(fontSize) } })}  disabled={locked()} />
             <ChipRow>
               {WEIGHTS.map((weight) => (
                 <StudioButton disabled={() => locked()} label={`Weight ${weight}`} selected={() => l().text?.fontWeight === weight} onPress={() => patch({ text: { fontWeight: weight } })}>
@@ -295,8 +308,8 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
                 </StudioButton>
               ))}
             </ChipRow>
-            <Field id="letter-spacing" label="Tracking" min={-5} max={10} step={0.5} value={() => l().text?.letterSpacing ?? 0} onChange={(letterSpacing) => patch({ text: { letterSpacing } })}  disabled={locked()} />
-            <Field id="line-height" label="Leading" min={0.5} max={3} step={0.05} value={() => l().text?.lineHeight ?? 1} onChange={(lineHeight) => patch({ text: { lineHeight } })}  disabled={locked()} />
+            <Field {...drag} id="letter-spacing" label="Tracking" min={-5} max={10} step={0.5} value={() => l().text?.letterSpacing ?? 0} onChange={(letterSpacing) => patch({ text: { letterSpacing } })}  disabled={locked()} />
+            <Field {...drag} id="line-height" label="Leading" min={0.5} max={3} step={0.05} value={() => l().text?.lineHeight ?? 1} onChange={(lineHeight) => patch({ text: { lineHeight } })}  disabled={locked()} />
             <ChipRow>
               {ALIGNS.map((align) => (
                 <StudioButton disabled={() => locked()} label={`Align text ${align}`} selected={() => l().text?.align === align} onPress={() => patch({ text: { align } })}>
@@ -322,9 +335,9 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
               )}
             </If>
             <SwitchRow label="Filled" switchLabel="Shape filled" checked={() => (l().box?.fill ?? null) !== null} onChange={toggleFill} disabled={locked()} />
-            <Field id="stroke" label="Stroke" min={0} max={40} step={1} value={() => l().box?.strokeWidth ?? 0} onChange={(strokeWidth) => patch({ box: { strokeWidth: Math.round(strokeWidth) } })}  disabled={locked()} />
+            <Field {...drag} id="stroke" label="Stroke" min={0} max={40} step={1} value={() => l().box?.strokeWidth ?? 0} onChange={(strokeWidth) => patch({ box: { strokeWidth: Math.round(strokeWidth) } })}  disabled={locked()} />
             <If when={rounded()}>
-              {() => <Field id="radius" label="Radius" min={0} max={Math.round(Math.min(l().width, l().height) / 2)} step={1} value={() => l().box?.radius ?? 0} onChange={(radius) => patch({ box: { radius: Math.round(radius) } })}  disabled={locked()} />}
+              {() => <Field {...drag} id="radius" label="Radius" min={0} max={Math.round(Math.min(l().width, l().height) / 2)} step={1} value={() => l().box?.radius ?? 0} onChange={(radius) => patch({ box: { radius: Math.round(radius) } })}  disabled={locked()} />}
             </If>
           </Section>
         )}
@@ -332,7 +345,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
       <If when={l().kind === "badge"}>
         {() => (
           <Section title="Badge">
-            <Field id="padding" label="Padding" min={0} max={200} step={1} value={() => l().padding ?? 0} onChange={(padding) => patch({ padding: Math.round(padding) })}  disabled={locked()} />
+            <Field {...drag} id="padding" label="Padding" min={0} max={200} step={1} value={() => l().padding ?? 0} onChange={(padding) => patch({ padding: Math.round(padding) })}  disabled={locked()} />
           </Section>
         )}
       </If>
@@ -357,21 +370,21 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
         <If when={l().shadow !== null}>
           {() => (
             <>
-              <Field id="shadow-x" label="X offset" min={-50} max={50} step={1} value={() => l().shadow?.x ?? 0} onChange={(x) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), x: Math.round(x) } })}  disabled={locked()} />
-              <Field id="shadow-y" label="Y offset" min={-50} max={50} step={1} value={() => l().shadow?.y ?? 0} onChange={(y) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), y: Math.round(y) } })}  disabled={locked()} />
-              <Field id="shadow-blur" label="Blur" min={0} max={100} step={1} value={() => l().shadow?.blur ?? 0} onChange={(blur) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), blur: Math.round(blur) } })}  disabled={locked()} />
+              <Field {...drag} id="shadow-x" label="X offset" min={-50} max={50} step={1} value={() => l().shadow?.x ?? 0} onChange={(x) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), x: Math.round(x) } })}  disabled={locked()} />
+              <Field {...drag} id="shadow-y" label="Y offset" min={-50} max={50} step={1} value={() => l().shadow?.y ?? 0} onChange={(y) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), y: Math.round(y) } })}  disabled={locked()} />
+              <Field {...drag} id="shadow-blur" label="Blur" min={0} max={100} step={1} value={() => l().shadow?.blur ?? 0} onChange={(blur) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), blur: Math.round(blur) } })}  disabled={locked()} />
             </>
           )}
         </If>
       </Section>
       <Section title="Transform">
-        <Field id="x" label="X" min={-Math.round(size().width)} max={Math.round(size().width) * 2} step={1} value={() => Math.round(l().x)} onChange={(x) => patch({ x: Math.round(x) })} disabled={locked()} />
-        <Field id="y" label="Y" min={-Math.round(size().height)} max={Math.round(size().height) * 2} step={1} value={() => Math.round(l().y)} onChange={(y) => patch({ y: Math.round(y) })} disabled={locked()} />
-        <Field id="w" label="W" min={8} max={Math.round(size().width)} step={1} value={() => Math.round(l().width)} onChange={(width) => patch({ width: Math.round(width) })}  disabled={locked()} />
-        <Field id="h" label="H" min={8} max={Math.round(size().height)} step={1} value={() => Math.round(l().height)} onChange={(height) => patch({ height: Math.round(height) })}  disabled={locked()} />
-        <Field id="rotation" label="Rotate" min={-360} max={360} step={1} value={() => Math.round(l().rotation)} onChange={(rotation) => patch({ rotation: Math.round(rotation) })} disabled={locked()} />
-        <Field id="scale" label="Scale" min={0.1} max={3} step={0.01} value={() => l().scale} format={formatNumber} onChange={(scale) => patch({ scale })}  disabled={locked()} />
-        <Field id="opacity" label="Opacity" min={0} max={1} step={0.01} value={() => l().opacity} format={(value) => value.toFixed(2)} onChange={(opacity) => patch({ opacity })}  disabled={locked()} />
+        <Field {...drag} id="x" label="X" min={-Math.round(size().width)} max={Math.round(size().width) * 2} step={1} value={() => Math.round(at("x"))} onChange={(x) => patch({ x: Math.round(x) })} disabled={locked()} />
+        <Field {...drag} id="y" label="Y" min={-Math.round(size().height)} max={Math.round(size().height) * 2} step={1} value={() => Math.round(at("y"))} onChange={(y) => patch({ y: Math.round(y) })} disabled={locked()} />
+        <Field {...drag} id="w" label="W" min={8} max={Math.round(size().width)} step={1} value={() => Math.round(l().width)} onChange={(width) => patch({ width: Math.round(width) })}  disabled={locked()} />
+        <Field {...drag} id="h" label="H" min={8} max={Math.round(size().height)} step={1} value={() => Math.round(l().height)} onChange={(height) => patch({ height: Math.round(height) })}  disabled={locked()} />
+        <Field {...drag} id="rotation" label="Rotate" min={-360} max={360} step={1} value={() => Math.round(at("rotation"))} onChange={(rotation) => patch({ rotation: Math.round(rotation) })} disabled={locked()} />
+        <Field {...drag} id="scale" label="Scale" min={0.1} max={3} step={0.01} value={() => at("scale")} format={formatNumber} onChange={(scale) => patch({ scale })}  disabled={locked()} />
+        <Field {...drag} id="opacity" label="Opacity" min={0} max={1} step={0.01} value={() => at("opacity")} format={(value) => value.toFixed(2)} onChange={(opacity) => patch({ opacity })}  disabled={locked()} />
       </Section>
     </>
   );
@@ -504,7 +517,7 @@ function TransitionCard(props: { store: StudioStore; layer: () => StudioLayer; e
       <If when={current() !== null}>
         {() => (
           <>
-            <Field id={`${edge}-duration`} label={`${title} length`} min={1} max={MAX_TRANSITION} step={1} value={() => current()?.duration ?? DEFAULT_TRANSITION} onChange={(duration) => change({ duration: Math.round(duration) })} />
+            <Field {...dragGesture(store)} id={`${edge}-duration`} label={`${title} length`} min={1} max={MAX_TRANSITION} step={1} value={() => current()?.duration ?? DEFAULT_TRANSITION} onChange={(duration) => change({ duration: Math.round(duration) })} />
             <ChipRow>
               {EASINGS.map((easing) => (
                 <StudioButton label={`${title} easing ${easing}`} selected={() => current()?.easing === easing} onPress={() => change({ easing })}>
@@ -690,14 +703,14 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
         <Text style={{ color: INK.muted, fontSize: 11, numberOfLines: 1 }}>{props.copyStatus()}</Text>
         <If when={mp4Line() !== null}>
           {() => (
-            <Text testID="project-mp4" style={{ color: MP4_COLOR[store.mp4Status()], fontSize: 11, numberOfLines: 3 }}>
+            <Text testID="project-mp4" style={{ color: MP4_COLOR[store.mp4Status()], fontSize: 11, numberOfLines: FAILURE_LINES }}>
               {mp4Line()}
             </Text>
           )}
         </If>
         <If when={exportError() !== ""}>
           {() => (
-            <Text testID="project-export-error" style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>
+            <Text testID="project-export-error" style={{ color: INK.rose, fontSize: 11, numberOfLines: FAILURE_LINES }}>
               {exportError()}
             </Text>
           )}

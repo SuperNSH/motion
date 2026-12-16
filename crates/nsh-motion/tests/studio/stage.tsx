@@ -53,6 +53,18 @@ function Controls(props: { store: StudioStore }) {
     if (added === undefined) return;
     store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { ...box, rotation, box: { radius: 0 } } });
   };
+  const addLongTitle = (): void => {
+    store.dispatch({ type: "ADD_LAYER", kind: "text" });
+    const added = store.layers().at(-1);
+    if (added === undefined) return;
+    store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { x: 32, y: 60, width: 60, height: 20, text: { text: "Hello round four" } } });
+  };
+  const addAlignedBadge = (align: "left" | "center" | "right"): void => {
+    store.dispatch({ type: "ADD_LAYER", kind: "badge" });
+    const added = store.layers().at(-1);
+    if (added === undefined) return;
+    store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { text: { align } } });
+  };
   const addSlidingTitle = (): void => {
     store.dispatch({ type: "ADD_LAYER", kind: "text" });
     const added = store.layers().at(-1);
@@ -125,6 +137,9 @@ function Controls(props: { store: StudioStore }) {
         {button("Add rotated rect", () => addRect({ x: 80, y: 50, width: 160, height: 80 }, 90), 116)}
         {button("Add rotated square", () => addRect({ x: 100, y: 30, width: 120, height: 120 }, 90), 140)}
         {button("Add sliding title", addSlidingTitle, 124)}
+        {button("Add long title", addLongTitle, 104)}
+        {button("Add left badge", () => addAlignedBadge("left"), 100)}
+        {button("Add right badge", () => addAlignedBadge("right"), 108)}
         {button("Save sidecar", () => {
           void saveStudioSidecar(store);
         }, 96)}

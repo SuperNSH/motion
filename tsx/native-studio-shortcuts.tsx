@@ -1,4 +1,4 @@
-import { Text, View, keymap, signal } from "nsh";
+import { Text, View, effect, keymap, signal } from "nsh";
 
 import { saveStudioSidecar, type StudioStore } from "./native-studio-store";
 import { INK, Kbd, LABEL, StudioButton } from "./native-studio-ui";
@@ -144,7 +144,10 @@ function runShortcut(store: StudioStore, keystroke: string): void {
 }
 
 export function useStudioShortcuts(store: StudioStore): void {
-  for (const keystroke of Object.keys(SHORTCUTS)) keymap.bind(keystroke, () => runShortcut(store, keystroke), { when: "notEditing" });
+  for (const keystroke of Object.keys(SHORTCUTS)) {
+    if (keystroke !== "escape") keymap.bind(keystroke, () => runShortcut(store, keystroke), { when: "notEditing" });
+  }
+  effect(() => (shortcutsOpen() ? undefined : keymap.bind("escape", () => runShortcut(store, "escape"), { when: "notEditing" })));
 }
 
 function ShortcutList(props: { group: ShortcutGroup }) {

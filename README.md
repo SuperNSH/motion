@@ -293,8 +293,9 @@ the install line.
   evaluated at the playhead; layers are selected by click (Shift extends), moved and resized with the 8-handle gizmo,
   rotated from its stem, snapped to the stage centre, edges and the other layers (Alt bypasses), placed by a click with
   the Text, Shape or Badge tool, and panned with the Hand tool; Ctrl-wheel zooms around the pointer. The dock holds the
-  transport (in and out points, loop, rates, markers, a timeline zoom with Fit), a ruler with the work area and
-  clickable markers, and a track per composition, `<Sequence name>` and overlay layer with eye and lock toggles: a clip
+  transport in two rows (Start, steps, Play, End, Loop, rates, in and out points, markers; then the timeline zoom with Fit,
+  sound when the composition has audio, and the timecode, which never leaves the window at any width from 960 up), a ruler
+  with the work area and clickable markers, and a track per composition, `<Sequence name>` and overlay layer with eye and lock toggles: a clip
   drags to move, its edges trim, the Razor tool splits at the click, transition strips (amber in, cyan out) and
   per-property keyframe diamonds show on the clip. The sidebar has Inspector (text and presets, fonts, weight,
   tracking, leading, shape, fill, stroke, radius, padding, shadow, transform, timing), Animate (keyframes per property
@@ -303,7 +304,7 @@ the install line.
   saved to `<entry>.studio.json` beside the entry, the file `render --studio` reads; Export MP4 runs `nsh-motion
   render --studio --renderer gpu` into `out/<composition>.mp4` beside the entry. Every edit is one undo step, drags
   included. The window is at most 1280×800 points, the stage taking the room a 300-point sidebar, an 84-point top bar
-  and a 236-point dock leave it; a 1920×1080 entry opens at 1104×800. The sidecar takes the `easeIn` easing and the
+  and a 286-point dock (two transport rows, six track rows) leave it; a 1920×1080 entry opens at 1015×800. The sidecar takes the `easeIn` easing and the
   `slideDown` and `slideRight` transitions beside the others. The state machine is `tsx/native-studio-state.ts`
   (pure), modelled in `docs/specs/native_studio.tla` and checked after every transition by
   `crates/nsh-motion/tests/studio/state.test.tsx`.

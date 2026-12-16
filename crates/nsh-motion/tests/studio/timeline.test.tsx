@@ -1,7 +1,7 @@
 import { expect, open, test, type App } from "nsh/test";
 
 async function timeline(): Promise<App> {
-  return open("./timeline.tsx", { width: 1175, height: 800, platform: "macos" });
+  return open("./timeline.tsx", { width: 1175, height: 860, platform: "macos" });
 }
 
 const text = (app: App, selector: string): string => app.accessibility(selector)?.name ?? "";
@@ -290,4 +290,43 @@ test("a locked clip can be selected in the timeline but not moved, and the Out b
   expect([text(app, "id:harness-out"), app.accessibility("label:Set out point at the playhead")?.selected]).toEqual(["30", true]);
   await app.press("label:Clear marks");
   expect(app.accessibility("label:Set out point at the playhead")?.selected).not.toBe(true);
+});
+
+test("the timecode stays inside the dock at 1175 and 960 wide", async () => {
+  for (const width of [1175, 960]) {
+    const app = await open("./timeline.tsx", { width, height: 860, platform: "macos" });
+    const transport = app.layout("id:transport")!;
+    const timecode = app.layout("id:timecode")!;
+    expect(timecode.x + timecode.width, `${width} wide`).toBeLessThanOrEqual(width - 13);
+    expect(timecode.x + timecode.width, `${width}: flush with the transport`).toBeLessThanOrEqual(transport.x + transport.width);
+    expect([timecode.hidden, timecode.clipped]).toEqual([false, false]);
+  }
+});
+
+test("the transport is two rows: the buttons above, the zoom, Fit and the timecode below", async () => {
+  const app = await timeline();
+  const buttons = app.layout("id:transport-buttons")!;
+  const options = app.layout("id:transport-options")!;
+  const timecode = app.layout("id:timecode")!;
+  expect([buttons.height, options.height, options.y - (buttons.y + buttons.height)]).toEqual([26, 26, 8]);
+  for (const label of ["Jump to start", "Previous frame", "Play", "Next frame", "Jump to end", "Loop playback", "Playback speed 1x", "Set in point at the playhead", "Set out point at the playhead", "Add a marker at the playhead"]) {
+    const at = app.layout(`label:${label}`)!;
+    expect([at.y >= buttons.y - 1, at.y + at.height <= buttons.y + buttons.height + 1], label).toEqual([true, true]);
+  }
+  for (const selector of ["id:timeline-zoom", "label:Fit the timeline", "id:timecode"]) {
+    const at = app.layout(selector)!;
+    expect(at.y >= options.y - 1 && at.y + at.height <= options.y + options.height + 1, selector).toBe(true);
+  }
+  expect(timecode.x).toBeGreaterThan(app.layout("label:Fit the timeline")!.x + app.layout("label:Fit the timeline")!.width);
+});
+
+test("six track rows show in full, so no lane is cut at the dock's border", async () => {
+  const app = await timeline();
+  await app.press("label:Add sidecar stack");
+  expect(text(app, "id:harness-names")).toBe("Title,Bar,Star,Arrow");
+  for (const id of ["layer-1", "layer-2", "layer-3", "layer-4"]) {
+    const lane = app.layout(`id:lane-${id}`)!;
+    expect([lane.clipped, lane.height], id).toEqual([false, 24]);
+  }
+  expect(app.layout("id:lane-layer-4")!.y + 24).toBeLessThanOrEqual(app.layout("id:tracks")!.y + app.layout("id:tracks")!.height);
 });

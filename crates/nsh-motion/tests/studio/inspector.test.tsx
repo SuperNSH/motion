@@ -461,3 +461,46 @@ test("Export MP4 saves the sidecar first, refuses to spawn after a failed save a
   expect([text(app, "id:project-export-error"), app.spanStyle("text:Export needs the sidecar: disk full").color]).toEqual(["Export needs the sidecar: disk full", "#fb7185ff"]);
   expect([app.count("id:project-mp4"), text(app, "id:harness-mp4"), text(app, "id:harness-save-status")]).toEqual([0, "idle|", "error"]);
 });
+
+test("a long export failure shows at least its first 160 characters", async () => {
+  const app = await sidebar();
+  await app.press("label:Project tab");
+  await app.press("label:Long mp4 failure");
+  const message = text(app, "id:project-mp4");
+  expect(message.startsWith("Export failed: ") && message.length >= 200, message).toBe(true);
+  const box = app.layout("id:project-mp4")!;
+  expect(box.height, `${message.length} characters in ${JSON.stringify(box)}`).toBeGreaterThanOrEqual(54);
+});
+
+test("one drag of an inspector slider is one undo step", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  const undo = Number(text(app, "id:harness-undo"));
+  await dragSlider(app, "id:inspector-x", "X", 0.1);
+  const dragged = Number(text(app, "id:x-value"));
+  expect(dragged).toBeGreaterThan(32);
+  expect([Number(text(app, "id:harness-undo")), text(app, "id:harness-dirty")]).toEqual([undo + 1, "true"]);
+  await app.press("label:Undo");
+  expect([text(app, "id:x-value"), Number(text(app, "id:harness-undo"))]).toEqual(["32", undo]);
+  await app.press("label:Animate tab");
+  await app.press("label:Transition in slideUp");
+  const before = Number(text(app, "id:harness-undo"));
+  await dragSlider(app, "id:inspector-in-duration", "In length", 0.5);
+  expect(Number(text(app, "id:in-duration-value"))).toBeGreaterThanOrEqual(40);
+  expect(Number(text(app, "id:harness-undo"))).toBe(before + 1);
+  await app.press("label:Undo");
+  expect([text(app, "id:in-duration-value"), Number(text(app, "id:harness-undo"))]).toEqual(["12", before]);
+});
+
+test("the Transform fields read a keyframed property at the playhead", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Keyframe x 32 to 100");
+  expect([text(app, "id:x-value"), text(app, "id:y-value")]).toEqual(["32", "79"]);
+  await app.press("label:Seek 30");
+  expect([text(app, "id:x-value"), text(app, "id:w-value"), numbers(app, "1")[2]]).toEqual(["100", "256", 32]);
+  await app.press("label:Animate tab");
+  expect(app.shows("text:x 100")).toBe(true);
+  await app.press("label:Seek 15");
+  expect(app.shows("text:x 66")).toBe(true);
+});

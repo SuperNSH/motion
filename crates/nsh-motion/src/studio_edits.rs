@@ -153,6 +153,14 @@ impl Align {
             Self::Right => TextAlign::Right,
         }
     }
+
+    fn flex_align(self) -> &'static str {
+        match self {
+            Self::Left => "flex-start",
+            Self::Center => "center",
+            Self::Right => "flex-end",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1054,13 +1062,19 @@ pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTe
     })
 }
 
+fn badge_inset(layer: &Layer) -> f32 {
+    let border =
+        layer.box_style.as_ref().map_or(0.0, |style| if style.stroke.is_some() { style.stroke_width } else { 0.0 });
+    layer.padding.unwrap_or(0.0) + border
+}
+
 pub fn badge_size(layer: &Layer, engine: &SkiaTextEngine) -> (f32, f32) {
-    let padding = layer.padding.unwrap_or(0.0);
     let Some(text) = &layer.text else { return (layer.width, layer.height) };
+    let inset = badge_inset(layer);
     let attributed = attributed(text, &text.text, None);
     let prepared = engine.prepare(&attributed);
     let measured = engine.measure(&prepared, None);
-    (layer.width.max(measured.width.0 + 2.0 * padding), layer.height.max(measured.height.0 + 2.0 * padding))
+    (layer.width.max(measured.width.0 + 2.0 * inset), layer.height.max(measured.height.0 + 2.0 * inset))
 }
 
 fn attributed(style: &TextStyle, text: &str, shadow: Option<Shadow>) -> AttributedText {
@@ -1107,7 +1121,7 @@ fn text_item(
         text: Arc::new(attributed),
         color: Some(style.color.rgba()),
         opacity: 1.0,
-        center_y: true,
+        center_y: false,
     }
 }
 
@@ -1238,7 +1252,7 @@ fn paint_badge(list: &mut DisplayList, layer: &Layer, rect: &Rect, pr: f32, engi
     let stroke = style.stroke.filter(|_| style.stroke_width > 0.0).map(|color| (color, style.stroke_width * pr));
     paint_box(list, *rect, layer.radius(rect.width, rect.height), style.fill, stroke, scaled_shadow(layer, pr));
     let text = layer.text.as_ref().expect("a badge text");
-    let inner = rect.inset(layer.padding.unwrap_or(0.0) * pr);
+    let inner = rect.inset(badge_inset(layer) * pr);
     list.push(DisplayItem::Text(text_item(text, &text.text, inner, pr, engine, None)));
 }
 
@@ -1357,7 +1371,7 @@ fn shape_drawing(
     Drawing { ops, ..Default::default() }
 }
 
-pub fn to_tsx(document: &EditDocument, width: u32, height: u32, engine: &SkiaTextEngine) -> String {
+pub fn to_tsx(document: &EditDocument, width: u32, height: u32) -> String {
     let layers: Vec<&Layer> = document.layers.iter().filter(|layer| layer.visible).collect();
     if layers.is_empty() {
         return "export function StudioOverlay() {\n  return null;\n}\n".to_owned();
@@ -1375,7 +1389,7 @@ pub fn to_tsx(document: &EditDocument, width: u32, height: u32, engine: &SkiaTex
             name.push('_');
         }
         uses_text |= layer.kind.has_text();
-        body.push_str(&layer_component(layer, &name, width, height, engine, &mut imports));
+        body.push_str(&layer_component(layer, &name, width, height, &mut imports));
         names.push(name);
     }
     let mut out = String::new();
@@ -1468,14 +1482,7 @@ fn num(value: f32) -> String {
     if value == 0.0 { "0".to_owned() } else { format!("{value}") }
 }
 
-fn layer_component(
-    layer: &Layer,
-    name: &str,
-    width: u32,
-    height: u32,
-    engine: &SkiaTextEngine,
-    imports: &mut BTreeSet<&'static str>,
-) -> String {
+fn layer_component(layer: &Layer, name: &str, width: u32, height: u32, imports: &mut BTreeSet<&'static str>) -> String {
     let mut code = Component { layer, imports, consts: String::new(), needs_frame: false };
     let x = code.value("x", layer.x);
     let y = code.value("y", layer.y);
@@ -1537,16 +1544,14 @@ fn layer_component(
             }
         }
     }
-    let (box_width, box_height) = match layer.kind {
-        Kind::Badge => badge_size(layer, engine),
-        _ => (layer.width, layer.height),
-    };
+    let (width_key, height_key) =
+        if layer.kind == Kind::Badge { ("minWidth", "minHeight") } else { ("width", "height") };
     let mut style = vec![
         "position: \"absolute\"".to_owned(),
         format!("left: {left}"),
         format!("top: {top}"),
-        format!("width: {}", num(box_width)),
-        format!("height: {}", num(box_height)),
+        format!("{width_key}: {}", num(layer.width)),
+        format!("{height_key}: {}", num(layer.height)),
     ];
     let mut opacity_parts = Vec::new();
     if opacity != "1" || factors.is_empty() {
@@ -1613,10 +1618,13 @@ fn layer_jsx(
         }
     }
     if layer.kind == Kind::Badge {
+        let align = layer.text.as_ref().expect("a badge text").align.flex_align();
         props.push(format!("padding: {}", num(layer.padding.unwrap_or(0.0))));
-    }
-    if layer.kind != Kind::Shape {
+        props.push(format!("alignItems: \"{align}\""));
         props.push("justifyContent: \"center\"".to_owned());
+    }
+    if layer.kind == Kind::Text {
+        props.push("justifyContent: \"flex-start\"".to_owned());
     }
     let children = match layer.kind {
         Kind::Text | Kind::Badge => Some(text_jsx(layer)),
@@ -1670,6 +1678,9 @@ fn text_jsx(layer: &Layer) -> Vec<String> {
     props.push(format!("lineHeight: {}", num(line_height)));
     props.push(format!("textAlign: \"{}\"", text.align.name()));
     props.push(format!("color: \"{}\"", text.color.hex()));
+    if layer.kind == Kind::Badge {
+        props.push("flexShrink: 0".to_owned());
+    }
     if let Some(shadow) = layer.shadow.filter(|_| layer.kind == Kind::Text) {
         props.push(format!("textShadow: \"{}\"", shadow_css(shadow)));
     }
@@ -2138,7 +2149,7 @@ mod tests {
         let leaving = place(bar, 25, 1920.0, 1080.0, &engine).expect("placed");
         assert!((leaving.left - (20.0 - 0.875 * 320.0)).abs() < 1e-3, "p is 0.125 halfway out: {leaving:?}");
         assert!((leaving.opacity - 0.225).abs() < 1e-6, "{leaving:?}");
-        let tsx = to_tsx(reel, 1920, 1080, &engine);
+        let tsx = to_tsx(reel, 1920, 1080);
         for needle in [
             "  easeIn: Easing.in(Easing.cubic),\n",
             "top: 500 - (1 - enter()) * (500 + 24),",
@@ -2182,9 +2193,118 @@ mod tests {
         );
     }
 
+    const FIDELITY_SCENE: &str = r##"import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+OVERLAY_IMPORT
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#101820" }}>
+      <View style={{ position: "absolute", left: frame() * 8, top: 900, width: 40, height: 40, backgroundColor: "#38bdf8" }} />
+      <Text style={{ position: "absolute", left: 1500, top: 1000, fontSize: 28, color: "#f8fafc" }}>{`frame ${frame()}`}</Text>
+OVERLAY_LINE
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="reel" width={1920} height={1080} fps={30} durationInFrames={60} component={Scene} />);
+"##;
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let squared: f64 = a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum();
+        let mse = squared / a.len() as f64;
+        if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() }
+    }
+
+    fn luma_at(width: usize, pixels: &[u8], x: usize, y: usize) -> u8 {
+        let at = (y * width + x) * 4;
+        (0.299 * f64::from(pixels[at]) + 0.587 * f64::from(pixels[at + 1]) + 0.114 * f64::from(pixels[at + 2])) as u8
+    }
+
+    fn dark_pixels(width: usize, pixels: &[u8], x0: usize, x1: usize, y0: usize, y1: usize) -> usize {
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma_at(width, pixels, x, y) < 128)
+            .count()
+    }
+
+    fn fidelity_still(entry: &Path, dir: &Path, frame: u32, studio: Option<&EditDocument>) -> (usize, Vec<u8>) {
+        let output =
+            dir.join(format!("{}-{frame}.png", entry.file_stem().and_then(|stem| stem.to_str()).unwrap_or("still")));
+        let mut job = crate::StillJob::new(entry, &output);
+        job.frame = frame;
+        job.scale = 1.0;
+        job.studio = studio.map(|document| ("reel".to_owned(), document.clone()));
+        crate::render_still(&job).expect("renders the still");
+        let bytes = std::fs::read(&output).expect("the PNG");
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&bytes)).read_info().expect("a PNG header");
+        let mut buffer = vec![0; reader.output_buffer_size().expect("a buffer size")];
+        let info = reader.next_frame(&mut buffer).expect("PNG pixels");
+        buffer.truncate(info.buffer_size());
+        (info.width as usize, buffer)
+    }
+
+    #[test]
+    fn the_exported_tsx_reproduces_the_studio_render_of_the_fixture_with_a_wide_and_a_left_aligned_badge() {
+        let dir = tempfile::Builder::new().prefix("nsh-motion-studio-fidelity-").tempdir().expect("a temp dir");
+        let mut reel = EditDocument::read_sidecar(SIDECAR, |_| 30.0)
+            .expect("the shared fixture parses")
+            .remove("reel")
+            .expect("the reel");
+        let extra = json!({ "layers": [
+            { "id": "wide", "kind": "badge", "name": "Wide", "text": "A BADGE WHOSE TEXT IS MUCH WIDER THAN ITS BOX", "x": 60, "y": 760, "width": 120, "height": 40, "align": "left", "from": 0, "duration": 60 },
+            { "id": "left", "kind": "badge", "name": "Left", "text": "LEFT ALIGNED", "x": 60, "y": 860, "width": 360, "height": 56, "align": "left", "from": 0, "duration": 60 }
+        ] });
+        reel.layers.extend(EditDocument::from_value(&extra, 30.0).expect("the extra badges").layers);
+        let base = dir.path().join("base.tsx");
+        let check = dir.path().join("check.tsx");
+        let plain = FIDELITY_SCENE.replace("OVERLAY_IMPORT\n", "").replace("OVERLAY_LINE\n", "");
+        std::fs::write(&base, &plain).expect("writes the base entry");
+        let exported = FIDELITY_SCENE
+            .replace("OVERLAY_IMPORT", "import { StudioOverlay } from \"./studio-overlay\";")
+            .replace("OVERLAY_LINE", "<StudioOverlay />");
+        std::fs::write(&check, exported).expect("writes the export entry");
+        std::fs::write(dir.path().join("studio-overlay.tsx"), to_tsx(&reel, 1920, 1080)).expect("writes the module");
+        let mut worst = f64::INFINITY;
+        for frame in [0, 3, 12, 25, 45, 58] {
+            let (width, rendered) = fidelity_still(&base, dir.path(), frame, Some(&reel));
+            let (other, exported) = fidelity_still(&check, dir.path(), frame, None);
+            assert_eq!((width, other), (1920, 1920));
+            let db = psnr(&rendered, &exported);
+            worst = worst.min(db);
+            assert!(db > 40.0, "frame {frame}: {db:.2} dB between the studio render and the exported TSX");
+        }
+        eprintln!("FIDELITY_PSNR min={worst:.2} dB over frames 0, 3, 12, 25, 45, 58 at 1920x1080");
+        let (width, rendered) = fidelity_still(&base, dir.path(), 25, Some(&reel));
+        let (_, exported) = fidelity_still(&check, dir.path(), 25, None);
+        let pill_rows = |pixels: &[u8]| {
+            let rows: Vec<usize> = (0..120).filter(|&y| luma_at(width, pixels, 305, y) > 100).collect();
+            (rows[0], rows[rows.len() - 1])
+        };
+        for (name, pixels) in [("render", &rendered), ("export", &exported)] {
+            assert_eq!(
+                luma_at(width, pixels, 300, 765),
+                255,
+                "{name}: the wide badge's pill grows past its 120 px box"
+            );
+            assert_eq!(luma_at(width, pixels, 100, 765), 255, "{name}: the pill's top padding is white");
+            let (left, right) =
+                (dark_pixels(width, pixels, 76, 185, 870, 906), dark_pixels(width, pixels, 295, 404, 870, 906));
+            assert!(
+                left > 50 && right == 0,
+                "{name}: LEFT ALIGNED sits at the pill's left edge: {left} dark pixels left, {right} right"
+            );
+        }
+        assert_eq!(
+            pill_rows(&rendered),
+            pill_rows(&exported),
+            "the bordered NEW badge is as tall in the render as in the export"
+        );
+        assert_eq!(pill_rows(&exported), (20, 69), "the export grows the badge to its text, padding and border");
+    }
+
     #[test]
     fn the_tsx_export_names_each_layer_and_its_keyframes() {
-        let (_, engine) = engine();
         let doc = document(vec![
             json!({
                 "id": "l_ab12", "kind": "text", "name": "Headline", "text": "Hi\nthere", "from": 3, "x": 10,
@@ -2194,10 +2314,11 @@ mod tests {
             json!({ "id": "9l", "kind": "shape", "shape": "star", "scale": 1.5, "shadow": { "color": "#00000080", "x": 2, "y": 3, "blur": 4 },
                      "keyframes": { "rotation": [{ "frame": 0, "value": 0 }, { "frame": 30, "value": 360, "easing": "spring" }] } }),
             json!({ "id": "l_3", "kind": "badge", "text": "New", "stroke": "#ff8800", "strokeWidth": 2, "shadow": { "color": "#00000040", "x": 0, "y": 4, "blur": 8 } }),
+            json!({ "id": "l_5", "kind": "badge", "text": "Left", "align": "left", "x": 10 }),
             json!({ "id": "l_4", "kind": "text", "text": "Hidden", "visible": false }),
         ]);
-        let tsx = to_tsx(&doc, 320, 180, &engine);
-        assert_eq!(tsx.matches("<Sequence ").count(), 3, "{tsx}");
+        let tsx = to_tsx(&doc, 320, 180);
+        assert_eq!(tsx.matches("<Sequence ").count(), 4, "{tsx}");
         for needle in [
             "function Layer_l_ab12()",
             "function Layer_n9l()",
@@ -2215,13 +2336,30 @@ mod tests {
             "borderWidth: 2,",
             "borderColor: \"#ff8800\",",
             "boxShadow: \"0px 4px 8px #00000040\"",
-            "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
+            "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\", flexShrink: 0 }}>{\"New\"}</Text>",
+            "minWidth: 360,\n        minHeight: 56,",
+            "padding: 16,\n        alignItems: \"center\",\n        justifyContent: \"center\",",
             "export function StudioOverlay()",
         ] {
             assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
         }
+        let component = |name: &str| {
+            let start = tsx.find(&format!("function {name}()")).expect("a component");
+            let end = tsx[start + 1..].find("\nfunction ").map_or(tsx.len(), |offset| start + 1 + offset);
+            &tsx[start..end]
+        };
+        assert!(
+            component("Layer_l_5")
+                .contains("padding: 16,\n        alignItems: \"flex-start\",\n        justifyContent: \"center\","),
+            "{}",
+            component("Layer_l_5")
+        );
+        let headline = component("Layer_l_ab12");
+        assert!(headline.contains("justifyContent: \"flex-start\","), "{headline}");
+        assert!(!headline.contains("justifyContent: \"center\""), "a text layer is anchored at the top: {headline}");
+        assert!(!component("Layer_n9l").contains("justifyContent"), "a shape has no content to justify");
         assert!(!tsx.contains("Hidden"));
-        let empty = to_tsx(&EditDocument::default(), 320, 180, &engine);
+        let empty = to_tsx(&EditDocument::default(), 320, 180);
         assert!(empty.contains("return null;") && !empty.contains("import"));
     }
 }

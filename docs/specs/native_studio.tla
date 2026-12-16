@@ -91,10 +91,10 @@ ClipKf(kf, lo, hi) == [p \in Props |-> ClipTo(kf[p], lo, hi)]
 NormalizeRotation(r) == IF r <= -360 THEN 360 ELSE IF r < 0 THEN r + 360 ELSE IF r >= 360 THEN 360 ELSE r
 
 VARIABLES comps, active, docs, selected, frame, playing, loop, rate, inFrame, outFrame, tool, zoom, pan,
-          clipboard, undo, redo, dirty, saved, nextId, gesture, lastSplit
+          clipboard, undo, redo, dirty, saved, nextId, gesture, copies, lastSplit
 
 vars == <<comps, active, docs, selected, frame, playing, loop, rate, inFrame, outFrame, tool, zoom, pan,
-          clipboard, undo, redo, dirty, saved, nextId, gesture, lastSplit>>
+          clipboard, undo, redo, dirty, saved, nextId, gesture, copies, lastSplit>>
 Transport == <<frame, playing, loop, rate, inFrame, outFrame>>
 View == <<tool, zoom, pan>>
 Core == <<active, docs, selected, clipboard, undo, redo, saved, nextId, gesture>>
@@ -152,6 +152,7 @@ TypeOK ==
   /\ \A s \in AllSnapshots : IsSnapshot(s)
   /\ Len(undo) <= MaxUndo /\ Len(redo) <= MaxUndo
   /\ dirty \in BOOLEAN /\ IsSaved(saved) /\ nextId \in 1..Cardinality(Ids) + 1 /\ gesture \in Gesture
+  /\ copies \in Nat
   /\ Ids = {IdOrder[i] : i \in 1..Cardinality(Ids)}
   /\ IsSplit(lastSplit)
   /\ \A cid \in Comps : \A l \in LayerSet(docs[cid].layers) : Rank(l.id) < nextId
@@ -189,6 +190,7 @@ Constraint ==
   /\ frame <= MaxFrames - 1 /\ Len(undo) + Len(redo) <= 1
   /\ nextId <= 4
   /\ Len(clipboard) <= 1
+  /\ copies <= 2
   /\ Cardinality(AllKeyframeEntries) <= 1
   /\ Cardinality(AllTransitionEntries) <= 1
   /\ frame + TransportFlags <= 1
@@ -211,18 +213,18 @@ MutateCoalesce ==
   /\ saved' = saved
 Mutation == IF (~gesture.active \/ ~gesture.pushed) THEN MutatePush ELSE MutateCoalesce
 
-SelectTool(t) == t \in Tools /\ tool' = t /\ UNCHANGED <<Transport, Core, zoom, pan>> /\ lastSplit' = NoSplit
-SetZoom(z) == z \in Zooms \union {99} /\ zoom' = (IF z \in Zooms THEN z ELSE zoom) /\ UNCHANGED <<Transport, Core, tool, pan>> /\ lastSplit' = NoSplit
-SetPan(p) == p \in Pans \union {[x |-> 99, y |-> 0]} /\ pan' = (IF p \in Pans THEN p ELSE pan) /\ UNCHANGED <<Transport, Core, tool, zoom>> /\ lastSplit' = NoSplit
+SelectTool(t) == t \in Tools /\ tool' = t /\ UNCHANGED <<Transport, Core, zoom, pan, copies>> /\ lastSplit' = NoSplit
+SetZoom(z) == z \in Zooms \union {99} /\ zoom' = (IF z \in Zooms THEN z ELSE zoom) /\ UNCHANGED <<Transport, Core, tool, pan, copies>> /\ lastSplit' = NoSplit
+SetPan(p) == p \in Pans \union {[x |-> 99, y |-> 0]} /\ pan' = (IF p \in Pans THEN p ELSE pan) /\ UNCHANGED <<Transport, Core, tool, zoom, copies>> /\ lastSplit' = NoSplit
 SelectLayer(id, extend) ==
   /\ id \in Ids /\ extend \in BOOLEAN /\ FindLayer(docs[active].layers, id) # MissingLayer
   /\ selected' = (IF extend THEN (IF id \in selected THEN selected \ {id} ELSE selected \union {id}) ELSE {id})
-  /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, saved, nextId, gesture>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, saved, nextId, gesture, copies>> /\ lastSplit' = NoSplit
 ToggleSelectLayer(id) ==
   /\ id \in Ids /\ FindLayer(docs[active].layers, id) # MissingLayer
   /\ selected' = IF id \in selected THEN selected \ {id} ELSE selected \union {id}
-  /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, saved, nextId, gesture>> /\ lastSplit' = NoSplit
-ClearSelection == selected' = {} /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, saved, nextId, gesture>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, saved, nextId, gesture, copies>> /\ lastSplit' = NoSplit
+ClearSelection == selected' = {} /\ UNCHANGED <<Transport, View, active, docs, clipboard, undo, redo, saved, nextId, gesture, copies>> /\ lastSplit' = NoSplit
 
 AddLayer(kind, at) ==
   /\ kind \in Kinds /\ at \in Positions \X Positions
@@ -234,7 +236,7 @@ AddLayer(kind, at) ==
         /\ selected' = {l.id}
         /\ nextId' = nextId + 1
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, clipboard>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, clipboard, copies>> /\ lastSplit' = NoSplit
 
 PatchFields == {"x", "opacity", "duration"}
 PatchValues(f) == CASE f = "x" -> Positions [] f = "opacity" -> Opacities [] f = "duration" -> {1, MaxFrames} [] OTHER -> {}
@@ -249,7 +251,7 @@ UpdateLayer(id, f, v) ==
      IN l # MissingLayer /\ ~l.locked /\ Patched(l) # l
         /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 DeleteSelected ==
   /\ LET doomed == {l.id : l \in Targets(docs[active].layers, selected)}
@@ -257,38 +259,41 @@ DeleteSelected ==
      IN doomed # {} /\ docs' = [docs EXCEPT ![active].layers = Filter(@, Kept)]
   /\ selected' = {}
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 CopySelected ==
   /\ LET IsTarget(L) == L \in Targets(docs[active].layers, selected)
      IN clipboard' = Filter(docs[active].layers, IsTarget)
+  /\ copies' = 0
   /\ UNCHANGED <<Transport, View, active, docs, selected, undo, redo, saved, nextId, gesture>> /\ lastSplit' = NoSplit
 
-FreshCopies(sources, first) ==
-  LET Copy(i, L) == [L EXCEPT !.id = FreshId(first + i - 1), !.x = Min(L.x + 1, 1), !.y = Min(L.y + 1, 1), !.locked = FALSE]
+FreshCopies(sources, first, n) ==
+  LET Copy(i, L) == [L EXCEPT !.id = FreshId(first + i - 1), !.x = Min(L.x + n, 1), !.y = Min(L.y + n, 1), !.locked = FALSE]
   IN MapIndex(sources, Copy)
 
 DuplicateSelected ==
   /\ LET IsTarget(L) == L \in Targets(docs[active].layers, selected)
          sources == Filter(docs[active].layers, IsTarget)
-         copies == FreshCopies(sources, nextId)
+         made == FreshCopies(sources, nextId, copies + 1)
      IN Len(sources) > 0
-        /\ Len(docs[active].layers) + Len(copies) <= MaxLayers
-        /\ nextId + Len(copies) <= Cardinality(Ids) + 1
-        /\ docs' = [docs EXCEPT ![active].layers = @ \o copies]
-        /\ selected' = IdsOf(copies)
-        /\ nextId' = nextId + Len(copies)
+        /\ Len(docs[active].layers) + Len(made) <= MaxLayers
+        /\ nextId + Len(made) <= Cardinality(Ids) + 1
+        /\ docs' = [docs EXCEPT ![active].layers = @ \o made]
+        /\ selected' = IdsOf(made)
+        /\ nextId' = nextId + Len(made)
+        /\ copies' = copies + 1
   /\ Mutation
   /\ UNCHANGED <<Transport, View, active, clipboard>> /\ lastSplit' = NoSplit
 
 PasteClipboard ==
-  /\ LET copies == FreshCopies(clipboard, nextId)
+  /\ LET made == FreshCopies(clipboard, nextId, copies + 1)
      IN Len(clipboard) > 0
-        /\ Len(docs[active].layers) + Len(copies) <= MaxLayers
-        /\ nextId + Len(copies) <= Cardinality(Ids) + 1
-        /\ docs' = [docs EXCEPT ![active].layers = @ \o copies]
-        /\ selected' = IdsOf(copies)
-        /\ nextId' = nextId + Len(copies)
+        /\ Len(docs[active].layers) + Len(made) <= MaxLayers
+        /\ nextId + Len(made) <= Cardinality(Ids) + 1
+        /\ docs' = [docs EXCEPT ![active].layers = @ \o made]
+        /\ selected' = IdsOf(made)
+        /\ nextId' = nextId + Len(made)
+        /\ copies' = copies + 1
   /\ Mutation
   /\ UNCHANGED <<Transport, View, active, clipboard>> /\ lastSplit' = NoSplit
 
@@ -303,14 +308,14 @@ MoveSelected(dx, dy) ==
   /\ ShiftTargets(dx, dy) # docs[active].layers
   /\ docs' = [docs EXCEPT ![active].layers = ShiftTargets(dx, dy)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 NudgeSelected(d) ==
   /\ d \in {1}
   /\ ShiftTargets(d, 0) # docs[active].layers
   /\ docs' = [docs EXCEPT ![active].layers = ShiftTargets(d, 0)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 ResizeLayer(id, x, y, w, h) ==
   /\ id \in Ids
@@ -322,7 +327,7 @@ ResizeLayer(id, x, y, w, h) ==
      IN l # MissingLayer /\ ~l.locked /\ (l.x # x \/ l.y # y \/ l.w # w \/ l.h # h)
         /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 RotateLayer(id, r) ==
   /\ id \in Ids /\ r \in {90}
@@ -332,7 +337,7 @@ RotateLayer(id, r) ==
      IN l # MissingLayer /\ ~l.locked /\ NormalizeRotation(r) # l.rotation
         /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 MinOf(S) == CHOOSE v \in S : \A q \in S : v <= q
 MaxOf(S) == CHOOSE v \in S : \A q \in S : q <= v
@@ -358,7 +363,7 @@ AlignSelected(edge) ==
         /\ aligned # docs[active].layers
         /\ docs' = [docs EXCEPT ![active].layers = aligned]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 ReorderLayer(id, dir) ==
   /\ id \in Ids /\ dir \in Directions
@@ -370,21 +375,21 @@ ReorderLayer(id, dir) ==
      IN FindLayer(ls, id) # MissingLayer /\ ~FindLayer(ls, id).locked /\ target # i
         /\ docs' = [docs EXCEPT ![active].layers = Insert(rest, target, ls[i])]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 ToggleVisible(id) ==
   /\ id \in Ids
   /\ LET Edited(L) == IF L.id = id THEN [L EXCEPT !.visible = ~L.visible] ELSE L
      IN FindLayer(docs[active].layers, id) # MissingLayer /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 ToggleLock(id) ==
   /\ id \in Ids
   /\ LET Edited(L) == IF L.id = id THEN [L EXCEPT !.locked = ~L.locked] ELSE L
      IN FindLayer(docs[active].layers, id) # MissingLayer /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 SplitClipAt(id, f) ==
   /\ id \in Ids /\ f \in {1, 2}
@@ -400,7 +405,7 @@ SplitClipAt(id, f) ==
         /\ nextId' = nextId + 1
         /\ lastSplit' = [recorded |-> TRUE, orig |-> l, left |-> left, right |-> right]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, clipboard>>
+  /\ UNCHANGED <<Transport, View, active, clipboard, copies>>
 
 TrimClipStart(id, nf) ==
   /\ id \in Ids /\ nf \in {0, 1}
@@ -410,7 +415,7 @@ TrimClipStart(id, nf) ==
      IN l # MissingLayer /\ ~l.locked /\ nf # l.from /\ nf < l.from + l.duration
         /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 TrimClipEnd(id, e) ==
   /\ id \in Ids /\ e \in {1, MaxFrames}
@@ -420,7 +425,7 @@ TrimClipEnd(id, e) ==
      IN l # MissingLayer /\ ~l.locked /\ e > l.from /\ e # l.from + l.duration
         /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 MoveClip(id, nf) ==
   /\ id \in Ids /\ nf \in {0, 1}
@@ -430,7 +435,7 @@ MoveClip(id, nf) ==
      IN l # MissingLayer /\ ~l.locked /\ nf # l.from /\ nf + l.duration <= MaxFrames
         /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 WithKeyframes(l, p, list) == [l EXCEPT !.keyframes = [l.keyframes EXCEPT ![p] = list]]
 SetKeyframe(id, p, f, v, e) ==
@@ -442,7 +447,7 @@ SetKeyframe(id, p, f, v, e) ==
      IN l # MissingLayer /\ ~l.locked /\ f \in KeyframeFrames /\ list # l.keyframes[p]
         /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 DeleteKeyframe(id, p, f) ==
   /\ id \in Ids /\ p \in Props /\ f \in Frames
@@ -453,7 +458,7 @@ DeleteKeyframe(id, p, f) ==
      IN l # MissingLayer /\ ~l.locked /\ Len(list) # Len(l.keyframes[p])
         /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 SetKeyframeEasing(id, p, f, e) ==
   /\ id \in Ids /\ p \in Props /\ f \in Frames /\ e \in Easings
@@ -464,7 +469,7 @@ SetKeyframeEasing(id, p, f, e) ==
      IN l # MissingLayer /\ ~l.locked /\ list # l.keyframes[p]
         /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 SetTransition(id, edge, t) ==
   /\ id \in Ids /\ edge \in {"in", "out"} /\ t \in TransitionRecs
@@ -474,7 +479,7 @@ SetTransition(id, edge, t) ==
      IN l # MissingLayer /\ ~l.locked /\ l[field] # t
         /\ docs' = [docs EXCEPT ![active].layers = Map(@, Edited)]
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 MarkerRemove(f) ==
   LET Others(M) == M.frame # f
@@ -486,31 +491,31 @@ AddMarker(f, lbl) ==
      THEN docs' = MarkerRemove(f)
      ELSE (Len(docs[active].markers) < 2 /\ docs' = MarkerAdd(f, lbl)))
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
 DeleteMarker(f) ==
   /\ f \in Frames
   /\ \E m \in 1..Len(docs[active].markers) : docs[active].markers[m].frame = f
   /\ docs' = MarkerRemove(f)
   /\ Mutation
-  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, selected, clipboard, nextId, copies>> /\ lastSplit' = NoSplit
 
-Seek(f) == f \in Frames /\ frame' = f /\ UNCHANGED <<playing, loop, rate, inFrame, outFrame, View, Core>> /\ lastSplit' = NoSplit
+Seek(f) == f \in Frames /\ frame' = f /\ UNCHANGED <<playing, loop, rate, inFrame, outFrame, View, Core, copies>> /\ lastSplit' = NoSplit
 SetIn ==
   /\ inFrame' = frame
   /\ outFrame' = (IF outFrame # NoFrame /\ outFrame < frame THEN frame ELSE outFrame)
-  /\ UNCHANGED <<frame, playing, loop, rate, View, Core>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<frame, playing, loop, rate, View, Core, copies>> /\ lastSplit' = NoSplit
 SetOut ==
   /\ outFrame' = frame
   /\ inFrame' = (IF inFrame # NoFrame /\ inFrame > frame THEN frame ELSE inFrame)
-  /\ UNCHANGED <<frame, playing, loop, rate, View, Core>> /\ lastSplit' = NoSplit
-ClearMarks == inFrame' = NoFrame /\ outFrame' = NoFrame /\ UNCHANGED <<frame, playing, loop, rate, View, Core>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<frame, playing, loop, rate, View, Core, copies>> /\ lastSplit' = NoSplit
+ClearMarks == inFrame' = NoFrame /\ outFrame' = NoFrame /\ UNCHANGED <<frame, playing, loop, rate, View, Core, copies>> /\ lastSplit' = NoSplit
 TogglePlay ==
   /\ playing' = ~playing
   /\ frame' = (IF (~playing /\ ~loop /\ frame >= (IF outFrame # NoFrame THEN outFrame ELSE MaxFrames - 1))
               THEN (IF inFrame # NoFrame THEN inFrame ELSE 0) ELSE frame)
-  /\ UNCHANGED <<loop, rate, inFrame, outFrame, View, Core>> /\ lastSplit' = NoSplit
-SetRate(r) == r \in Rates \union {3} /\ rate' = (IF r \in Rates THEN r ELSE rate) /\ UNCHANGED <<frame, playing, loop, inFrame, outFrame, View, Core>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<loop, rate, inFrame, outFrame, View, Core, copies>> /\ lastSplit' = NoSplit
+SetRate(r) == r \in Rates \union {3} /\ rate' = (IF r \in Rates THEN r ELSE rate) /\ UNCHANGED <<frame, playing, loop, inFrame, outFrame, View, Core, copies>> /\ lastSplit' = NoSplit
 
 Undo ==
   /\ undo # <<>>
@@ -521,7 +526,7 @@ Undo ==
         /\ docs' = [docs EXCEPT ![snap.comp] = [layers |-> snap.layers, markers |-> snap.markers]]
         /\ selected' = snap.selected
   /\ gesture' = GestureNone
-  /\ UNCHANGED <<Transport, View, clipboard, nextId, saved>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, clipboard, nextId, saved, copies>> /\ lastSplit' = NoSplit
 
 Redo ==
   /\ redo # <<>>
@@ -532,7 +537,7 @@ Redo ==
         /\ docs' = [docs EXCEPT ![snap.comp] = [layers |-> snap.layers, markers |-> snap.markers]]
         /\ selected' = snap.selected
   /\ gesture' = GestureNone
-  /\ UNCHANGED <<Transport, View, clipboard, nextId, saved>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, clipboard, nextId, saved, copies>> /\ lastSplit' = NoSplit
 
 SwitchComp(cid) ==
   /\ cid \in Comps /\ cid # active
@@ -541,23 +546,23 @@ SwitchComp(cid) ==
   /\ frame' = Min(frame, CompFrames(cid) - 1)
   /\ inFrame' = (IF (inFrame # NoFrame /\ inFrame >= CompFrames(cid)) THEN CompFrames(cid) - 1 ELSE inFrame)
   /\ outFrame' = (IF (outFrame # NoFrame /\ outFrame >= CompFrames(cid)) THEN CompFrames(cid) - 1 ELSE outFrame)
-  /\ UNCHANGED <<playing, loop, rate, View, docs, clipboard, nextId, saved>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<playing, loop, rate, View, docs, clipboard, nextId, saved, copies>> /\ lastSplit' = NoSplit
 
 LoadSidecar ==
   /\ docs' = ParseAll(SerializeAll(docs))
-  /\ selected' = {} /\ undo' = <<>> /\ redo' = <<>> /\ saved' = docs' /\ gesture' = GestureNone
+  /\ selected' = {} /\ undo' = <<>> /\ redo' = <<>> /\ saved' = docs' /\ gesture' = GestureNone /\ copies' = 0
   /\ nextId' = MaxRankInUse + 1
   /\ UNCHANGED <<Transport, View, active, clipboard>> /\ lastSplit' = NoSplit
 
-MarkSaved == saved' = docs /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, nextId, gesture>> /\ lastSplit' = NoSplit
+MarkSaved == saved' = docs /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, nextId, gesture, copies>> /\ lastSplit' = NoSplit
 BeginGesture ==
   /\ (~gesture.active \/ gesture.pushed)
   /\ gesture' = [active |-> TRUE, pushed |-> FALSE, pushes |-> 0]
-  /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, saved, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, saved, nextId, copies>> /\ lastSplit' = NoSplit
 EndGesture ==
   /\ gesture.active
   /\ gesture' = GestureNone
-  /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, saved, nextId>> /\ lastSplit' = NoSplit
+  /\ UNCHANGED <<Transport, View, active, docs, selected, clipboard, undo, redo, saved, nextId, copies>> /\ lastSplit' = NoSplit
 
 AnyAddLayer == \E kind \in Kinds : AddLayer(kind, <<0, 0>>)
 AnyUpdateLayer == \E id \in Ids : \E f \in PatchFields : \E v \in PatchValues(f) : UpdateLayer(id, f, v)
@@ -642,7 +647,7 @@ Init ==
   /\ inFrame = NoFrame /\ outFrame = NoFrame
   /\ tool = "select" /\ zoom = 0 /\ pan = [x |-> 0, y |-> 0]
   /\ clipboard = <<>> /\ undo = <<>> /\ redo = <<>> /\ dirty = FALSE /\ saved = NoSaved
-  /\ nextId = 1 /\ gesture = GestureNone /\ lastSplit = NoSplit
+  /\ nextId = 1 /\ gesture = GestureNone /\ copies = 0 /\ lastSplit = NoSplit
 
 Spec == Init /\ [][Next]_vars
 ====
