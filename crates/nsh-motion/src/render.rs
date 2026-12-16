@@ -4024,13 +4024,17 @@ pub fn scale_to(
 ) -> Result<f32, Error> {
     let metas = compositions_with(entry, extensions)?;
     let meta = find_composition(&metas, entry, composition)?;
-    if u64::from(width) * u64::from(meta.height) != u64::from(height) * u64::from(meta.width) {
-        return Err(Error::invalid(format!(
+    size_scale(width, height, meta).ok_or_else(|| {
+        Error::invalid(format!(
             "--size {width}x{height} has different proportions from the composition's {}x{}; give a size with the same proportions, or use --scale",
             meta.width, meta.height
-        )));
-    }
-    Ok(width as f32 / meta.width as f32)
+        ))
+    })
+}
+
+pub(crate) fn size_scale(width: u32, height: u32, meta: &CompositionMeta) -> Option<f32> {
+    (u64::from(width) * u64::from(meta.height) == u64::from(height) * u64::from(meta.width))
+        .then(|| width as f32 / meta.width as f32)
 }
 
 pub(crate) fn draft_scale(

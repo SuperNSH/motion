@@ -19,6 +19,8 @@ use nsh_scene::display::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::render::Stepped;
+
 pub const MAX_LAYERS: usize = 1024;
 pub const MAX_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_UNDO: usize = 100;
@@ -1548,6 +1550,14 @@ pub fn composite(list: &DisplayList, overlay: &DisplayList) -> DisplayList {
     merged
 }
 
+pub(crate) fn stepped_with(stepped: &Stepped, overlay: &DisplayList) -> Stepped {
+    Stepped {
+        key: stepped.key,
+        parts: stepped.parts.iter().map(|(list, weight)| (composite(list, overlay), *weight)).collect(),
+        total: stepped.total,
+    }
+}
+
 pub fn overlay(
     document: &EditDocument,
     frame: u32,
@@ -1559,6 +1569,25 @@ pub fn overlay(
     hidden: &[String],
 ) -> Result<DisplayList, String> {
     let mut list = DisplayList::new(DSize::new(width * scale, height * scale), scale, Rgba::TRANSPARENT);
+    overlay_each(document, frame, width, height, scale, engine, images, hidden, |_, part| {
+        for item in part.items() {
+            list.push(item.clone());
+        }
+    })?;
+    Ok(list)
+}
+
+pub(crate) fn overlay_each(
+    document: &EditDocument,
+    frame: u32,
+    width: f32,
+    height: f32,
+    scale: f32,
+    engine: &SkiaTextEngine,
+    images: &ImageCache,
+    hidden: &[String],
+    mut visit: impl FnMut(&str, DisplayList),
+) -> Result<(), String> {
     for layer in &document.layers {
         if hidden.contains(&layer.id) || empty_text(layer) {
             continue;
@@ -1568,9 +1597,11 @@ pub fn overlay(
             continue;
         }
         let Some(placed) = place(layer, local, width, height, engine) else { continue };
+        let mut list = DisplayList::new(DSize::new(width * scale, height * scale), scale, Rgba::TRANSPARENT);
         paint_layer(&mut list, layer, &placed, scale, engine, images)?;
+        visit(&layer.name, list);
     }
-    Ok(list)
+    Ok(())
 }
 
 fn empty_text(layer: &Layer) -> bool {

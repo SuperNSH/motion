@@ -805,7 +805,7 @@ fn next_event(reader: &mut BufReader<TcpStream>, wanted: impl Fn(&Value) -> bool
                     }
                 }
             }
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(error) => panic!("reading the event stream: {error}"),
         }
     }
@@ -1016,7 +1016,7 @@ fn read_response(stream: &mut TcpStream) -> Reply {
 }
 
 #[test]
-fn a_superseded_frame_request_closes_its_connection_instead_of_a_503() {
+fn a_superseded_frame_request_gets_a_204_and_its_connection_stays_usable() {
     let dir = scratch("seek");
     let entry = long_composition(dir.path(), 30000);
     let (server, version) = start(&entry);
@@ -1031,30 +1031,18 @@ fn a_superseded_frame_request_closes_its_connection_instead_of_a_503() {
             assert_eq!(read_response(&mut older).status, 200, "the keep-alive connection served a request first");
         }
         keep_alive_get(&mut older, port, &far);
-        older.set_read_timeout(Some(Duration::from_secs(5))).expect("a read timeout");
-        let abandoned = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                match older.read(&mut chunk) {
-                    Ok(0) => break bytes,
-                    Ok(read) => bytes.extend_from_slice(&chunk[..read]),
-                    Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                        panic!("the superseded connection stayed open after {:?}", String::from_utf8_lossy(&bytes))
-                    }
-                    Err(error) => panic!("reading the superseded connection: {error}"),
-                }
-            }
-        });
         thread::sleep(Duration::from_millis(200));
         let near = get(port, &format!("/frame/{version}/{COMPOSITION}/{near_frame}.png?scale=0.5"));
         assert_eq!(near.status, 200, "round {round}: {}", String::from_utf8_lossy(&near.body));
-        let bytes = abandoned.join().expect("the far request's thread");
-        assert!(
-            bytes.is_empty(),
-            "round {round}: the superseded connection received {:?}",
-            String::from_utf8_lossy(&bytes)
-        );
+        older.set_read_timeout(Some(Duration::from_secs(5))).expect("a read timeout");
+        let superseded = read_response(&mut older);
+        assert_eq!(superseded.status, 204, "round {round}: {:?}", String::from_utf8_lossy(&superseded.body));
+        assert!(superseded.body.is_empty(), "round {round}: the 204 carries a body");
+        assert_eq!(superseded.header("connection"), Some("keep-alive"), "round {round}");
+        keep_alive_get(&mut older, port, "/api/state");
+        let after = read_response(&mut older);
+        assert_eq!(after.status, 200, "round {round}: the connection still answers after the 204");
+        assert!(after.json()["version"].is_u64(), "round {round}: {}", String::from_utf8_lossy(&after.body));
         assert!(started.elapsed() < Duration::from_secs(5), "round {round}: both ended in {:?}", started.elapsed());
     }
     server.shutdown();
@@ -1769,6 +1757,74 @@ fn a_check_runs_in_the_background_and_reports_its_findings() {
     server.shutdown();
 }
 
+fn wait_check(port: u16) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let status = get(port, "/api/check/status").json();
+        if status["state"] != "running" {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "the check did not end within two minutes: {status}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn finding_nodes(status: &Value) -> Vec<(&str, Value)> {
+    status["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|finding| (finding["code"].as_str().expect("a code"), finding["node"].clone()))
+        .collect()
+}
+
+#[test]
+fn a_check_reports_studio_layers_by_name() {
+    let dir = scratch("check-studio");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let run = |safe_area: bool| {
+        let started = post(
+            port,
+            "/api/check",
+            &json!({ "composition": COMPOSITION, "safeArea": safe_area, "captionZone": 20 }).to_string(),
+        );
+        assert_eq!(started.status, 202, "{}", String::from_utf8_lossy(&started.body));
+        let status = wait_check(port);
+        assert_eq!(status["state"], "done", "{status}");
+        status
+    };
+    let plain = run(true);
+    assert!(
+        !finding_nodes(&plain).iter().any(|(code, node)| *code == "MOTION_W014" || node == "Lower third"),
+        "the composition alone has nothing in the caption zone and no Lower third: {plain}"
+    );
+
+    let badge = json!({ "layers": [
+        { "id": "l_lower3rd", "kind": "badge", "name": "Lower third", "text": "Hello", "x": 16, "y": 150 }
+    ] });
+    assert_eq!(post_edit(port, COMPOSITION, &badge, "{}").status, 200);
+    let edited = run(true);
+    let findings = finding_nodes(&edited);
+    for code in ["MOTION_W014", "MOTION_W013"] {
+        assert!(findings.contains(&(code, json!("Lower third"))), "{code} names the badge layer: {edited}");
+    }
+    let finding = edited["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|finding| finding["code"].as_str() == Some("MOTION_W014"))
+        .expect("the caption-zone finding");
+    assert_eq!(&finding["frames"], &json!({ "start": 0, "end": 11 }), "the badge spans the composition");
+    let region = &finding["region"];
+    assert_eq!(
+        region,
+        &json!({ "x": 32, "y": 166, "width": 328, "height": 24 }),
+        "the region is the badge's text in composition pixels: {finding}"
+    );
+    server.shutdown();
+}
+
 #[test]
 fn the_edit_routes_refuse_other_origins_and_plain_text_bodies() {
     let dir = scratch("edits-csrf");
@@ -2010,6 +2066,53 @@ fn wait_render(port: u16) -> Value {
         assert!(Instant::now() < deadline, "the render did not end within two minutes: {status}");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn a_render_size_in_pixels_sets_the_scale_at_full_precision() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("render-size");
+    let entry = dir.path().join("video.tsx");
+    let source = std::fs::read_to_string(fixture("render/animated.tsx")).expect("the fixture");
+    std::fs::write(&entry, source.replace("width={320} height={180}", "width={1920} height={1080}"))
+        .expect("writes the composition");
+    let (server, _) = start(&entry);
+    let port = server.port();
+    let ask = |fields: Value| {
+        let mut body = json!({ "composition": COMPOSITION, "output": "out.mp4", "codec": "h264", "frames": { "first": 0, "last": 3 } });
+        for (key, value) in fields.as_object().expect("fields") {
+            body[key] = value.clone();
+        }
+        let reply = post(port, "/api/render", &body.to_string());
+        (reply.status, reply.json(), String::from_utf8_lossy(&reply.body).into_owned())
+    };
+    for (fields, expected) in [
+        (json!({ "width": 1280 }), "width and height"),
+        (json!({ "width": 1280, "height": 720, "scale": 0.5 }), "scale"),
+        (json!({ "width": 1281, "height": 720 }), "even"),
+        (json!({ "width": 1280, "height": 8 }), "16 to 7680"),
+        (json!({ "width": 12800, "height": 7200 }), "16 to 7680"),
+        (json!({ "width": 1280, "height": 722 }), "proportions"),
+    ] {
+        let (status, reply, body) = ask(fields.clone());
+        assert_eq!(status, 400, "{fields}: {body}");
+        let message = reply["error"]["message"].as_str().expect("a message");
+        assert!(message.contains(expected), "{fields}: {message}");
+    }
+    assert_eq!(get(port, "/api/render/status").json()["state"], "idle", "nothing started");
+
+    let (status, started, body) = ask(json!({ "width": 1280, "height": 720 }));
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(started["scale"], json!(1280.0f32 / 1920.0), "the scale is not rounded: {started}");
+    let status = wait_render(port);
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["scale"], json!(1280.0f32 / 1920.0), "{status}");
+    let info = nsh_media::probe(dir.path().join("out.mp4")).expect("probes the rendered file");
+    assert_eq!((info.width, info.height), (1280, 720), "{}x{}", info.width, info.height);
+    assert_eq!(info.frames, 4);
+    server.shutdown();
 }
 
 #[test]

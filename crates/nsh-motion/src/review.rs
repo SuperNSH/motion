@@ -10,8 +10,8 @@ use std::{
 
 use nsh_core::TextAlign;
 use nsh_media::{DecoderKill, Decoders, Frame, FrameSize, VideoSource, decode_mono, media_info, write_png};
-use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextLayout};
-use nsh_scene::display::{Affine, DisplayItem, DisplayList, Rect, Rgba, TextItem};
+use nsh_render::{FontRegistry, Gpu, ImageStore, SkiaTextEngine, SkiaTextLayout};
+use nsh_scene::display::{Affine, DisplayItem, DisplayList, Rect, Rgba, Size, TextItem};
 use serde_json::Value;
 
 use crate::{
@@ -23,6 +23,7 @@ use crate::{
         FramePainter, MAX_CONCURRENCY, RenderJob, RenderSummary, Renderer, StepSetup, Stepper, left_out,
         render as render_video, resolve_media,
     },
+    studio_edits::{self, EditDocument, ImageCache},
     timespec::{Loader, TimeList, TimeRange, Timeline},
 };
 
@@ -112,6 +113,7 @@ pub struct Source {
     pub system_fonts: bool,
     pub delay_timeout: Duration,
     pub fps: Option<f64>,
+    pub studio: Option<(String, EditDocument)>,
 }
 
 impl Source {
@@ -126,6 +128,7 @@ impl Source {
             system_fonts: false,
             delay_timeout: DriverOptions::default().delay_timeout,
             fps: None,
+            studio: None,
         }
     }
 }
@@ -498,7 +501,8 @@ pub fn check_with(source: &Source, options: &CheckOptions) -> Result<CheckReport
             ledger.note(index, Note::error(E_NOT_FINITE, message).detail(what.to_owned()));
         }
         let unit = meta_width / captured.list.size().width;
-        let visible = check_text(&captured.list, &image, &mut text, &mut ledger, index, zones, unit);
+        let visible =
+            check_text(captured.places, captured.list.size(), &image, &mut text, &mut ledger, index, zones, unit);
         overlap_findings(&visible, &mut ledger, index);
         reading.see(index, &visible);
         previous = Some(image);
@@ -1036,12 +1040,20 @@ struct Zones {
 
 struct Visible {
     text: String,
+    node: Option<String>,
     opacity: f32,
     bounds: Option<Edges>,
 }
 
+impl Visible {
+    fn node(&self) -> String {
+        self.node.clone().unwrap_or_else(|| node_name(&self.text))
+    }
+}
+
 fn check_text(
-    list: &DisplayList,
+    places: Vec<TextPlace>,
+    canvas: Size,
     image: &Frame,
     text: &mut TextChecker,
     ledger: &mut Ledger,
@@ -1049,15 +1061,14 @@ fn check_text(
     zones: Zones,
     unit: f32,
 ) -> Vec<Visible> {
-    let canvas = list.size();
     let pixels = image.size();
     let scale = (pixels.width as f32 / canvas.width, pixels.height as f32 / canvas.height);
     let mut visible = Vec::new();
-    for place in text_places(list) {
+    for place in places {
         if place.opacity < VISIBLE_OPACITY || place.text.trim().is_empty() {
             continue;
         }
-        let node = node_name(&place.text);
+        let node = place.node();
         let frame_edges = Edges { left: 0.0, top: 0.0, right: canvas.width, bottom: canvas.height };
         let on_canvas = place.bounds.map(|bounds| place.clip.map_or(bounds, |clip| bounds.intersect(clip)));
         let in_frame = on_canvas.is_none_or(|edges| edges.intersect(frame_edges).area() > 0.0);
@@ -1067,7 +1078,12 @@ fn check_text(
             .map(|bounds| place.clip.map_or(bounds, |clip| bounds.intersect(clip)))
             .map(|edges| edges.scaled(unit));
         if in_frame {
-            visible.push(Visible { text: place.text.clone(), opacity: place.opacity, bounds: shown_ink.or(shown) });
+            visible.push(Visible {
+                text: place.text.clone(),
+                node: place.node.clone(),
+                opacity: place.opacity,
+                bounds: shown_ink.or(shown),
+            });
         }
         if place.size < SMALL_TEXT_SHARE * canvas.height {
             let message = format!(
@@ -1208,7 +1224,7 @@ fn overlaps(visible: &[Visible]) -> Vec<(usize, usize, Edges)> {
 
 fn overlap_findings(visible: &[Visible], ledger: &mut Ledger, frame: u32) {
     for (first, second, shared) in overlaps(visible) {
-        let mut names = [node_name(&visible[first].text), node_name(&visible[second].text)];
+        let mut names = [visible[first].node(), visible[second].node()];
         names.sort();
         let message = format!("text {:?} overlaps text {:?}", names[0], names[1]);
         ledger.note(frame, Note::warning(W_OVERLAP, message).node(names.join(" / ")).region(Some(shared)));
@@ -1240,11 +1256,12 @@ struct Reading {
     closed: Vec<(String, Shown)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Shown {
     start: u32,
     end: u32,
     bounds: Option<Edges>,
+    node: Option<String>,
 }
 
 impl Reading {
@@ -1261,6 +1278,7 @@ impl Reading {
                 start: frame,
                 end: frame,
                 bounds: seen.bounds,
+                node: seen.node.clone(),
             });
         }
     }
@@ -1303,7 +1321,7 @@ impl Reading {
                         Some(FrameRange { start: shown.start, end: shown.end }),
                         message,
                     )
-                    .with_node(node_name(text))
+                    .with_node(shown.node.clone().unwrap_or_else(|| node_name(text)))
                     .with_region(shown.bounds.map(edges_crop))
                     .with_fix(format!(
                         "keep it on screen for at least {} frames, or cut it to fewer words",
@@ -1624,6 +1642,7 @@ impl Pose {
 
 struct TextPlace {
     text: String,
+    node: Option<String>,
     color: Option<Rgba>,
     opacity: f32,
     size: f32,
@@ -1633,7 +1652,11 @@ struct TextPlace {
 }
 
 impl TextPlace {
-    fn new(item: &TextItem, pose: Pose) -> Self {
+    fn node(&self) -> String {
+        self.node.clone().unwrap_or_else(|| node_name(&self.text))
+    }
+
+    fn new(item: &TextItem, pose: Pose, node: Option<String>) -> Self {
         let color = text_color(item);
         let bounds = pose
             .exact
@@ -1642,6 +1665,7 @@ impl TextPlace {
         let font_size = text_font_size(item);
         Self {
             text: item.text.text.clone(),
+            node,
             color,
             opacity: item.opacity * pose.alpha,
             size: font_size * pose.xf.vertical_scale(),
@@ -1706,11 +1730,11 @@ pub(crate) fn text_font_size(item: &TextItem) -> f32 {
     item.text.spans.iter().map(|span| span.style.font_size.0).fold(0.0, f32::max)
 }
 
-fn text_places(list: &DisplayList) -> Vec<TextPlace> {
+fn text_places(list: &DisplayList, node: Option<&str>) -> Vec<TextPlace> {
     let mut places = Vec::new();
     placed(list, |item, pose| {
         if let DisplayItem::Text(text) = item {
-            places.push(TextPlace::new(text, pose));
+            places.push(TextPlace::new(text, pose, node.map(str::to_owned)));
         }
     });
     places
@@ -1890,6 +1914,13 @@ fn is_black(image: &Frame) -> bool {
 struct Captured {
     image: Frame,
     list: DisplayList,
+    places: Vec<TextPlace>,
+}
+
+struct StudioLayers {
+    document: EditDocument,
+    engine: SkiaTextEngine,
+    images: ImageCache,
 }
 
 struct Session {
@@ -1897,6 +1928,8 @@ struct Session {
     painter: FramePainter,
     fonts: Arc<FontRegistry>,
     meta: CompositionMeta,
+    scale: f32,
+    studio: Option<StudioLayers>,
 }
 
 impl Session {
@@ -1929,7 +1962,26 @@ impl Session {
         let meta = stepper.meta().clone();
         let fonts = stepper.fonts();
         let painter = FramePainter::new(&stepper.assets(), fonts.clone(), gpu, images, source.renderer);
-        Ok(Self { stepper, painter, fonts, meta })
+        let studio = match &source.studio {
+            Some((id, document)) if id == &meta.id => {
+                let root = studio_edits::project_root(&source.entry);
+                studio_edits::check_images(document, &root)
+                    .map_err(|message| Error::invalid(format!("the studio document of {id}: {message}")))?;
+                Some(StudioLayers {
+                    document: document.clone(),
+                    engine: SkiaTextEngine::with_fonts(fonts.clone()).warnings(false),
+                    images: ImageCache::new(root),
+                })
+            }
+            Some((id, _)) => {
+                return Err(Error::invalid(format!(
+                    "the studio document belongs to composition {id:?}, but {} is checked",
+                    meta.id
+                )));
+            }
+            None => None,
+        };
+        Ok(Self { stepper, painter, fonts, meta, scale: source.scale, studio })
     }
 
     fn total(&self) -> u32 {
@@ -1967,15 +2019,46 @@ impl Session {
             .ok_or_else(|| Error::engine(format!("frame {frame} has no display list")))
     }
 
+    fn overlay(&self, frame: u32, canvas: Size, places: &mut Vec<TextPlace>) -> Result<DisplayList, Error> {
+        let mut overlay = DisplayList::new(canvas, self.scale, Rgba::TRANSPARENT);
+        let Some(studio) = &self.studio else {
+            return Ok(overlay);
+        };
+        studio_edits::overlay_each(
+            &studio.document,
+            frame,
+            self.meta.width as f32,
+            self.meta.height as f32,
+            self.scale,
+            &studio.engine,
+            &studio.images,
+            &[],
+            |name, part| {
+                places.extend(text_places(&part, Some(name)));
+                for item in part.items() {
+                    overlay.push(item.clone());
+                }
+            },
+        )
+        .map_err(Error::invalid)?;
+        Ok(overlay)
+    }
+
     fn capture(&mut self, index: u32) -> Result<Captured, Error> {
         let Some(stepped) = self.stepper.step(index, true)? else {
             return Err(Error::engine(format!("frame {index} was stepped without a display list")));
         };
+        let Some((list, _)) = stepped.parts.first() else {
+            return Err(Error::engine(format!("frame {index} has no display list")));
+        };
+        let mut places = text_places(list, None);
+        let overlay = self.overlay(index, list.size(), &mut places)?;
+        let stepped = if overlay.is_empty() { stepped } else { studio_edits::stepped_with(&stepped, &overlay) };
         let image = self.painter.paint(&stepped)?;
         let Some((list, _)) = stepped.parts.into_iter().next() else {
             return Err(Error::engine(format!("frame {index} has no display list")));
         };
-        Ok(Captured { image, list })
+        Ok(Captured { image, list, places })
     }
 }
 
@@ -2639,7 +2722,7 @@ mount(() => <Composition id="moving" width={120} height={60} fps={30} durationIn
     }
 
     fn shown(text: &str, opacity: f32, left: f32, top: f32, right: f32, bottom: f32) -> Visible {
-        Visible { text: text.to_owned(), opacity, bounds: Some(Edges { left, top, right, bottom }) }
+        Visible { text: text.to_owned(), node: None, opacity, bounds: Some(Edges { left, top, right, bottom }) }
     }
 
     #[test]
@@ -3224,11 +3307,13 @@ mount(() => <Composition id="scene" width={{200}} height={{100}} fps={{10}} dura
         let visible = vec![
             Visible {
                 text: "98".to_owned(),
+                node: None,
                 bounds: Some(Edges { left: 100.0, top: 40.0, right: 107.9, bottom: 50.0 }),
                 opacity: 1.0,
             },
             Visible {
                 text: "]".to_owned(),
+                node: None,
                 bounds: Some(Edges { left: 107.0, top: 40.0, right: 110.45, bottom: 50.0 }),
                 opacity: 1.0,
             },

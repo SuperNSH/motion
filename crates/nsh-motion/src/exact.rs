@@ -61,6 +61,8 @@ const CHECKPOINT_QUIET: Duration = Duration::from_millis(150);
 const JPEG_QUALITY: u8 = 85;
 
 const MAX_SCALE: f32 = 4.0;
+const MIN_FRAME_SIDE: u32 = 16;
+const MAX_FRAME_SIDE: u32 = 7680;
 
 const MAX_PROPS: usize = 64 * 1024;
 const MAX_EDITS: usize = studio_edits::MAX_DOCUMENT_BYTES;
@@ -1459,14 +1461,14 @@ fn serve_frame(stream: &mut TcpStream, keep: bool, shared: &Shared, request: &Fr
             }),
         ),
         Reply::Refused(failure) => answer(stream, keep, shared, Err(failure)),
-        Reply::Superseded => abandon(stream),
+        // why: Chrome logs a connection closed without a response as net::ERR_EMPTY_RESPONSE, but never logs a 2xx.
+        Reply::Superseded => answer(
+            stream,
+            keep,
+            shared,
+            Ok(Body { status: 204, headers: vec![("Cache-Control", "no-store".into())], data: Arc::default() }),
+        ),
     }
-}
-
-fn abandon(stream: &mut TcpStream) -> io::Result<bool> {
-    // why: Chrome keeps the socket of an aborted fetch open for a moment under load, so a status line written here reaches it as a stray 503.
-    let _ = stream.shutdown(Shutdown::Both);
-    Ok(false)
 }
 
 fn answer(stream: &mut TcpStream, keep: bool, shared: &Shared, result: Result<Body, Failure>) -> io::Result<bool> {
@@ -1685,6 +1687,7 @@ struct RenderTask {
     preset: Option<&'static str>,
     crf: Option<u8>,
     muted: bool,
+    scale: Option<f32>,
     frame: u32,
     total: u32,
     output: String,
@@ -1706,6 +1709,7 @@ impl RenderTask {
             "preset": self.preset,
             "crf": self.crf,
             "muted": self.muted,
+            "scale": self.scale,
             "frame": self.frame,
             "total": self.total,
             "output": self.output,
@@ -1760,13 +1764,33 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
     if !extension.as_deref().is_some_and(|ext| extensions.contains(&ext)) {
         return Err(bad(format!("a {codec_name} render is written as .{}", extensions.join(", ."))));
     }
+    let size = match (field("width"), field("height")) {
+        (None, None) => None,
+        (Some(width), Some(height)) => {
+            let pixel = |value: &Value, name: &str| {
+                value
+                    .as_u64()
+                    .and_then(|side| u32::try_from(side).ok())
+                    .filter(|side| side % 2 == 0 && (MIN_FRAME_SIDE..=MAX_FRAME_SIDE).contains(side))
+                    .ok_or_else(|| {
+                        bad(format!(
+                            "{name} must be an even number of pixels from {MIN_FRAME_SIDE} to {MAX_FRAME_SIDE}"
+                        ))
+                    })
+            };
+            Some((pixel(width, "width")?, pixel(height, "height")?))
+        }
+        _ => return Err(bad("a render sends width and height together, or neither".into())),
+    };
     let scale = match field("scale") {
-        None => 1.0,
-        Some(value) => value
-            .as_f64()
-            .map(|scale| scale as f32)
-            .filter(|scale| scale.is_finite() && *scale > 0.0 && *scale <= MAX_SCALE)
-            .ok_or_else(|| bad(format!("scale must be above 0 and at most {MAX_SCALE}")))?,
+        None => None,
+        Some(value) => Some(
+            value
+                .as_f64()
+                .map(|scale| scale as f32)
+                .filter(|scale| scale.is_finite() && *scale > 0.0 && *scale <= MAX_SCALE)
+                .ok_or_else(|| bad(format!("scale must be above 0 and at most {MAX_SCALE}")))?,
+        ),
     };
     let draft = field("draft").and_then(Value::as_bool).unwrap_or(false);
     let preset = match field("preset") {
@@ -1807,12 +1831,24 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
         Some(_) => return Err(bad("the render's props must be a JSON object".into())),
         None => lock(&shared.state).props.clone(),
     };
-    let duration = lock(&shared.state)
+    let meta = lock(&shared.state)
         .compositions
         .iter()
         .find(|meta| meta.id == composition)
-        .map(|meta| meta.duration_in_frames)
+        .cloned()
         .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")))?;
+    let duration = meta.duration_in_frames;
+    let scale = match (scale, size) {
+        (None, None) => 1.0,
+        (Some(scale), None) => scale,
+        (Some(_), Some(_)) => return Err(bad("a render sends scale, or width and height, not both".into())),
+        (None, Some((width, height))) => render::size_scale(width, height, &meta).ok_or_else(|| {
+            bad(format!(
+                "{width}x{height} has different proportions from the composition's {}x{}; send a size with the same proportions, or send scale",
+                meta.width, meta.height
+            ))
+        })?,
+    };
     let frames = match field("frames") {
         None => None,
         Some(range) => {
@@ -1868,6 +1904,7 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
         preset: preset.map(nsh_media::Preset::name),
         crf,
         muted,
+        scale: Some(scale),
         frame: 0,
         total: frames.map_or(duration, FrameRange::count),
         output: output.to_owned(),
@@ -2408,6 +2445,8 @@ fn start_check(shared: &Shared, text: &str) -> Result<Body, Failure> {
     source.extensions = shared.extensions.clone();
     source.system_fonts = shared.system_fonts;
     source.renderer = shared.renderer;
+    source.studio =
+        lock(&shared.studio).documents.get(&composition).map(|document| (composition.clone(), (**document).clone()));
     let options = crate::review::CheckOptions { every, safe_area, caption_zone, ..Default::default() };
     *task = CheckTask { serial, state: "running", composition: Some(composition), ..Default::default() };
     let status = shared.check.clone();
@@ -3615,15 +3654,7 @@ fn paint_with(painter: &mut FramePainter, stepped: &Stepped, overlay: &DisplayLi
     if overlay.is_empty() {
         return painter.paint(stepped);
     }
-    painter.paint(&stepped_with(stepped, overlay))
-}
-
-fn stepped_with(stepped: &Stepped, overlay: &DisplayList) -> Stepped {
-    Stepped {
-        key: stepped.key,
-        parts: stepped.parts.iter().map(|(list, weight)| (studio_edits::composite(list, overlay), *weight)).collect(),
-        total: stepped.total,
-    }
+    painter.paint(&studio_edits::stepped_with(stepped, overlay))
 }
 
 fn encode(frame: &Frame, format: Format) -> Result<Vec<u8>, Error> {
@@ -4187,6 +4218,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         202 => "Accepted",
+        204 => "No Content",
         206 => "Partial Content",
         400 => "Bad Request",
         403 => "Forbidden",
