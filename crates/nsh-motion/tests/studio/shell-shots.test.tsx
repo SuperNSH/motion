@@ -48,7 +48,7 @@ test("the shell places, pans and selects lanes at Fit zoom on a real host", asyn
   const centre = { x: Math.round(frame.x - stage.x + frame.width / 2), y: Math.round(frame.y - stage.y + frame.height / 2) };
   await app.press("label:Text tool");
   await app.press("id:stage", { position: centre });
-  expect([text(app, "id:x-value"), text(app, "id:y-value")]).toEqual(["32", "79"]);
+  expect([text(app, "id:x-value"), text(app, "id:y-value")]).toEqual(["80", "80"]);
   await app.wait(200);
   await shot(app, "/tmp/nsh-native-pro-fix-fit-placement.png");
   await app.press("label:Hand tool");
@@ -75,4 +75,26 @@ test("the shell places, pans and selects lanes at Fit zoom on a real host", asyn
   await app.wait(200);
   await shot(app, "/tmp/nsh-native-pro-fix-shortcuts.png");
   await app.press("label:Close shortcuts");
+});
+
+test("a recoloured ellipse and a narrowed multi-selection show on a real host", async () => {
+  const app = await open("./studio.tsx", { width: 1175, height: 800, platform: "macos" });
+  await app.press("label:Add a shape layer");
+  await app.press("label:ellipse shape");
+  await app.press("label:100% zoom");
+  await app.press("label:Color #34d399");
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-fix2-ellipse-recolor.png");
+  await app.press("label:Add a text layer");
+  await app.press("label:Add a badge layer");
+  await app.keyboard.press("mod+a");
+  expect(app.count("text:3 layers selected")).toBe(1);
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-fix2-multiselect.png");
+  const stage = app.layout("id:stage")!;
+  const frame = app.layout("id:stage-frame")!;
+  await app.press("id:stage", { position: { x: Math.round(frame.x - stage.x + 160), y: Math.round(frame.y - stage.y + 110) } });
+  expect([app.count("text:3 layers selected"), app.value("id:inspector-name")]).toEqual([0, "Shape 1"]);
+  await app.wait(200);
+  await shot(app, "/tmp/nsh-native-pro-fix2-multiselect-narrow.png");
 });

@@ -7,6 +7,7 @@ import { setPreviewView } from "../../../../tsx/host";
 import { copyStudioTsx, createStudioStore, resetMp4Status, saveStudioSidecar, type StudioStore } from "../../../../tsx/native-studio-store";
 import { previewState } from "../../../../tsx/preview.ts";
 import { CompositionStage } from "../../../../tsx/player.tsx";
+import { evalLayerAtFrame } from "../../../../tsx/native-studio-state";
 import { StudioSidebar } from "../../../../tsx/native-studio-inspector";
 
 function Scene() {
@@ -28,6 +29,8 @@ function layerLine(store: StudioStore, id: string): string {
   if (layer === undefined) return "";
   const keys = (prop: "x" | "y" | "scale" | "rotation" | "opacity"): string => `${prop}=${layer.keyframes[prop]?.length ?? 0}`;
   const transition = (t: typeof layer.transitionIn): string => (t === null ? "null" : `${t.kind} ${t.duration} ${t.easing}`);
+  const comp = store.comp();
+  const placed = comp === null ? null : evalLayerAtFrame(layer, store.state().frame, comp);
   return [
     `${layer.from},${layer.duration},${layer.x},${layer.y},${layer.width},${layer.height},${layer.rotation},${layer.scale},${layer.opacity}`,
     `v:${layer.visible ? 1 : 0}`,
@@ -36,6 +39,7 @@ function layerLine(store: StudioStore, id: string): string {
     `kf:${keys("x")},${keys("y")},${keys("scale")},${keys("rotation")},${keys("opacity")}`,
     `in:${transition(layer.transitionIn)}`,
     `out:${transition(layer.transitionOut)}`,
+    `eval:${placed === null ? "-" : [placed.left, placed.top, placed.scale, placed.rotation, placed.opacity].join(",")}`,
   ].join(" | ");
 }
 

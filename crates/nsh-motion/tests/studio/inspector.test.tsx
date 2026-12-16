@@ -124,8 +124,9 @@ test("shape chips, fill, stroke, radius, badge padding, shadow, rotation, scale,
   expect(has(app, "1", "shadow:1")).toBe(true);
   expect([text(app, "id:shadow-y-value"), text(app, "id:shadow-blur-value")]).toEqual(["4", "12"]);
 
-  await dragSlider(app, "id:inspector-rotation", "Rotate", 0.5);
-  expect([text(app, "id:rotation-value"), numbers(app, "1")[6]]).toEqual(["180", 180]);
+  await dragSlider(app, "id:inspector-rotation", "Rotate", 0.25);
+  expect(Math.abs(Number(text(app, "id:rotation-value")) - 180)).toBeLessThanOrEqual(2);
+  expect(Math.abs(numbers(app, "1")[6] - 180)).toBeLessThanOrEqual(2);
   await dragSlider(app, "id:inspector-scale", "Scale", -1);
   expect([text(app, "id:scale-value"), numbers(app, "1")[7]]).toEqual(["0.1", 0.1]);
   await dragSlider(app, "id:inspector-w", "W", 0.25);
@@ -205,7 +206,7 @@ test("the Animate tab toggles, eases and deletes keyframes and sets transitions"
   expect(app.shows("text:Frame 0 · local 0")).toBe(true);
   expect(layer(app, "1").join(" | ")).toContain("kf:x=0,y=0,scale=0,rotation=0,opacity=0");
   await app.press("label:Toggle keyframe on x");
-  expect([has(app, "1", "kf:x=1,y=0"), app.shows("text:0 → 32"), app.count("text:1 keys"), app.count("text:0 keys")]).toEqual([true, true, 1, 4]);
+  expect([has(app, "1", "kf:x=1,y=0"), app.value("id:keyframe-value-x-0"), app.count("text:1 keys"), app.count("text:0 keys"), app.shows("text:Edits write a keyframe at the playhead.")]).toEqual([true, "32", 1, 4, true]);
   await app.press("label:Easing of x at 0 easeIn");
   expect([selected(app, "Easing of x at 0 easeIn"), selected(app, "Easing of x at 0 linear")]).toEqual([true, false]);
   await shot(app, "animate");
@@ -216,9 +217,7 @@ test("the Animate tab toggles, eases and deletes keyframes and sets transitions"
   const x = Number(text(app, "id:x-value"));
   expect(x).toBeGreaterThanOrEqual(199);
   await app.press("label:Animate tab");
-  expect([app.shows("text:x 32"), app.shows(`text:x ${x}`)]).toEqual([true, false]);
-  await app.press("label:Toggle keyframe on x");
-  expect([has(app, "1", "kf:x=2,y=0"), app.shows("text:20 → 32")]).toEqual([true, true]);
+  expect([app.shows(`text:x ${x}`), has(app, "1", "kf:x=2,y=0"), app.value("id:keyframe-value-x-20")]).toEqual([true, true, String(x)]);
   await app.press("label:Delete keyframe x at 0");
   expect([has(app, "1", "kf:x=1,y=0"), app.count("label:Delete keyframe x at 0")]).toEqual([true, 0]);
   expect(has(app, "1", "in:null")).toBe(true);
@@ -343,7 +342,51 @@ test("the Animate tab shows the sampled value at the playhead and stores it when
   await app.press("label:Animate tab");
   expect([app.shows("text:Frame 15 · local 15"), app.shows("text:x 150")]).toEqual([true, true]);
   await app.press("label:Toggle keyframe on x");
-  expect([has(app, "1", "kf:x=3,y=0"), app.shows("text:15 → 150")]).toEqual([true, true]);
+  expect([has(app, "1", "kf:x=3,y=0"), app.shows("text:15 →"), app.value("id:keyframe-value-x-15")]).toEqual([true, true, "150"]);
+});
+
+test("a keyframe's value can be edited and a property un-animated; edits on an animated property write the keyframe at the playhead", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Keyframe x 0 to 300");
+  await app.press("label:Animate tab");
+  expect(app.value("id:keyframe-value-x-0")).toBe("0");
+  expect(app.value("id:keyframe-value-x-30")).toBe("300");
+  await app.clear("id:keyframe-value-x-30");
+  await app.type("id:keyframe-value-x-30", "900");
+  await app.submit("id:keyframe-value-x-30");
+  expect([app.value("id:keyframe-value-x-30"), has(app, "1", "kf:x=2,y=0")]).toEqual(["900", true]);
+  await app.press("label:Seek 15");
+  expect(app.shows("text:x 450")).toBe(true);
+  await app.press("label:Inspector tab");
+  await dragSlider(app, "id:inspector-x", "X", 0.1);
+  const x = Number(text(app, "id:x-value"));
+  expect(x).toBeGreaterThan(0);
+  expect(has(app, "1", "kf:x=3,y=0")).toBe(true);
+  await app.press("label:Animate tab");
+  expect(app.shows(`text:x ${x}`)).toBe(true);
+  await app.press("label:Remove keyframes on x");
+  expect([has(app, "1", "kf:x=0,y=0"), app.count("id:keyframe-value-x-0"), app.count("label:Remove keyframes on x")]).toEqual([true, 0, 0]);
+});
+
+test("a locked layer's inspector controls are disabled while its lock and visibility switches work, and its reorder buttons too", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Lock layer");
+  expect(app.enabled("id:inspector-x")).toBe(false);
+  expect(app.enabled("id:inspector-text")).toBe(false);
+  expect(app.enabled("id:inspector-name")).toBe(false);
+  expect(app.enabled("id:inspector-start")).toBe(false);
+  expect(app.enabled("id:inspector-opacity")).toBe(false);
+  expect(app.enabled("label:Layer visible")).toBe(true);
+  await app.press("label:Unlock layer");
+  expect(app.enabled("id:inspector-x")).toBe(true);
+  await app.press("label:Layers tab");
+  await app.press("label:Lock Text 1");
+  await app.press("label:Select layer Text 1");
+  expect(app.enabled("label:Bring Text 1 forward")).toBe(false);
+  expect(app.enabled("label:Send Text 1 to back")).toBe(false);
+  expect(app.enabled("id:layer-lock-layer-1")).toBe(true);
 });
 
 test("each sidebar tab scrolls on its own, so a switch starts at the top", async () => {

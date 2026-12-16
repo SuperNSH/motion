@@ -748,9 +748,8 @@ fn version_in(text: &str) -> Option<(u64, u64, u64)> {
     })
 }
 
-/// The `PATH` the preview's `nsh run` child gets: the directory of the `nsh-motion` running the preview goes first, unless
-/// the search path already has it, so the studio's Export MP4 (`nsh-motion` by name, the form `nsh.json` grants) finds it
-/// however the preview was launched.
+/// The `PATH` the preview's `nsh run` child gets: the running `nsh-motion`'s directory first unless the search path already
+/// has it, so the studio's Export MP4 (`nsh-motion` by name, the form `nsh.json` grants) finds it however the preview was launched.
 pub fn child_path(search_path: Option<&std::ffi::OsStr>, binary_dir: Option<&Path>) -> std::ffi::OsString {
     let mut dirs = Vec::new();
     if let Some(dir) = binary_dir.filter(|dir| dir.is_dir()) {

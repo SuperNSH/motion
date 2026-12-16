@@ -1,4 +1,4 @@
-import { Text, View, effect, registerFont, signal, untracked, type GestureResponderEvent, type MouseEvent, type PinchEvent, type PressEvent, type TextStyle, type ViewRef, type ViewStyle, type WheelEvent } from "nsh";
+import { Text, View, effect, registerFont, signal, untracked, type GestureResponderEvent, type MouseEvent, type PinchEvent, type PressEvent, type TextStyle, type ViewStyle, type WheelEvent } from "nsh";
 
 import { fitStage } from "./playback";
 import { CompositionStage } from "./player";
@@ -74,7 +74,7 @@ function messageOf(error: unknown): string {
 }
 
 export function stagePoint(event: { position: Point; pagePosition: Point }, origin: Point | null): Point {
-  // why: a press reports its position in the pressed view (a child inside the scaled frame on the macOS host), while pagePosition is always in the root view.
+  // why: a move over a child reports its position in that child, so once a press has fixed the stage's page origin every point comes from pagePosition.
   return origin === null ? { x: event.position.x, y: event.position.y } : { x: event.pagePosition.x - origin.x, y: event.pagePosition.y - origin.y };
 }
 
@@ -279,22 +279,47 @@ export function placedAt(layer: StudioLayer, frame: number, comp: Box): PlacedLa
   return evalLayerAtFrame(layer, frame, comp) ?? evalLayerAtFrame(layer, frame + FADE_EPSILON, comp);
 }
 
+export function rotatePoint(point: Point, centre: Point, degrees: number): Point {
+  const radians = (degrees * Math.PI) / 180;
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  const x = point.x - centre.x;
+  const y = point.y - centre.y;
+  return { x: centre.x + x * cos - y * sin, y: centre.y + x * sin + y * cos };
+}
+
+export function inverseRotate(point: Point, centre: Point, degrees: number): Point {
+  return rotatePoint(point, centre, -degrees);
+}
+
+function centreOf(box: LayerBounds): Point {
+  return { x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2 };
+}
+
+export function resizeRotated(box: LayerBounds, handle: Handle, dx: number, dy: number, rotation: number, shift: boolean): LayerBounds {
+  const centre = centreOf(box);
+  if (rotation % 360 === 0) return applyResize(box, handle, dx, dy, shift);
+  const local = inverseRotate({ x: centre.x + dx, y: centre.y + dy }, centre, rotation);
+  const resized = applyResize(box, handle, local.x - centre.x, local.y - centre.y, shift);
+  const drawn = rotatePoint(centreOf(resized), centre, rotation);
+  return translate(resized, drawn.x - centreOf(resized).x, drawn.y - centreOf(resized).y);
+}
+
 export function hitTestLayer(layers: readonly StudioLayer[], frame: number, comp: Box, point: Point): StudioLayer | null {
   for (let index = layers.length - 1; index >= 0; index--) {
     const placed = placedAt(layers[index], frame, comp);
     if (placed === null) continue;
     const box = layerBounds(placed);
-    if (point.x >= box.left && point.x <= box.right && point.y >= box.top && point.y <= box.bottom) return layers[index];
+    // why: cos and sin leave a 1e-16 residue at whole turns, enough to miss a press exactly on an unrotated edge.
+    const local = placed.rotation % 360 === 0 ? point : inverseRotate(point, centreOf(box), placed.rotation);
+    if (local.x >= box.left && local.x <= box.right && local.y >= box.top && local.y <= box.bottom) return layers[index];
   }
   return null;
 }
 
 export function gizmoPoints(placed: PlacedLayer, scale: number): { centre: Point; handles: Record<Handle, Point>; rotate: Point } {
   const centre = { x: placed.left + placed.width / 2, y: placed.top + placed.height / 2 };
-  const radians = (placed.rotation * Math.PI) / 180;
-  const cos = Math.cos(radians);
-  const sin = Math.sin(radians);
-  const at = (x: number, y: number): Point => ({ x: centre.x + (x * cos - y * sin) * placed.scale, y: centre.y + (x * sin + y * cos) * placed.scale });
+  const at = (x: number, y: number): Point => rotatePoint({ x: centre.x + x * placed.scale, y: centre.y + y * placed.scale }, centre, placed.rotation);
   const halfWidth = placed.width / 2;
   const halfHeight = placed.height / 2;
   return {
@@ -330,6 +355,11 @@ export function handleAt(targets: readonly Gizmo[], point: Point, scale: number)
 
 function layerBox(layer: StudioLayer): LayerBounds {
   return { left: layer.x, top: layer.y, right: layer.x + layer.width, bottom: layer.y + layer.height };
+}
+
+function drawnBox(layer: StudioLayer, frame: number, comp: Box): LayerBounds {
+  const placed = placedAt(layer, frame, comp);
+  return placed === null ? layerBox(layer) : layerBounds(placed);
 }
 
 function translate(box: LayerBounds, dx: number, dy: number): LayerBounds {
@@ -389,6 +419,12 @@ export function lineBarStyle(layer: StudioLayer): ViewStyle {
 
 function paintOf(box: StudioBoxStyle): PathPaint {
   return { fill: box.fill ?? "none", stroke: box.stroke ?? "none", strokeWidth: box.stroke !== null && box.strokeWidth > 0 ? box.strokeWidth : 0 };
+}
+
+export function shapeKey(layer: StudioLayer): string {
+  const box = layer.box as StudioBoxStyle;
+  const color = (value: string | null): string => (value === null ? "none" : value.replace("#", ""));
+  return [layer.id, layer.shape, color(box.fill), color(box.stroke), Math.round(box.strokeWidth * 100), Math.round(layer.width * 100), Math.round(layer.height * 100)].join("-");
 }
 
 function textStyle(text: StudioTextStyle, shadow: string | undefined, align: StudioTextStyle["align"]): TextStyle {
@@ -454,7 +490,15 @@ export function OverlayBody(props: { layer: StudioLayer }) {
         {() => <View testID={`shape-${layer().id}`} style={{ width: "100%", height: "100%", backgroundColor: fillOf(box()), ...outlineOf(box()), borderRadius: radiusOf(layer()), boxShadow: shadowCss(layer().shadow) }} />}
       </If>
       <If when={layer().kind === "shape" && shape() === "ellipse"}>
-        {() => <Ellipse cx={layer().width / 2} cy={layer().height / 2} radiusX={layer().width / 2} radiusY={layer().height / 2} {...paintOf(box())} />}
+        {() => (
+          <Each of={[shapeKey(layer())]} key={(key) => key}>
+            {(key) => (
+              <View testID={`shape-mount-${key()}`} accessibilityLabel={`mount ${key()}`} style={{ width: "100%", height: "100%" }}>
+                <Ellipse cx={layer().width / 2} cy={layer().height / 2} radiusX={layer().width / 2} radiusY={layer().height / 2} {...paintOf(box())} />
+              </View>
+            )}
+          </Each>
+        )}
       </If>
       <If when={layer().kind === "shape" && shape() === "line"}>
         {() => <View testID={`line-${layer().id}`} style={lineBarStyle(layer())} />}
@@ -464,11 +508,17 @@ export function OverlayBody(props: { layer: StudioLayer }) {
       </If>
       <If when={layer().kind === "shape" && (shape() === "triangle" || shape() === "star")}>
         {() => (
-          <Path
-            d={shapePath(shape() as "triangle" | "star", layer().width, layer().height)}
-            {...paintOf(box())}
-            style={{ filter: layer().shadow === null ? undefined : `drop-shadow(${shadowCss(layer().shadow)})` }}
-          />
+          <Each of={[shapeKey(layer())]} key={(key) => key}>
+            {(key) => (
+              <View testID={`shape-mount-${key()}`} style={{ width: "100%", height: "100%" }}>
+                <Path
+                  d={shapePath(shape() as "triangle" | "star", layer().width, layer().height)}
+                  {...paintOf(box())}
+                  style={{ filter: layer().shadow === null ? undefined : `drop-shadow(${shadowCss(layer().shadow)})` }}
+                />
+              </View>
+            )}
+          </Each>
         )}
       </If>
     </>
@@ -529,7 +579,7 @@ function LayerGizmo(props: { layer: () => StudioLayer; placed: () => PlacedLayer
       borderWidth: unit(),
       borderColor: INK.blue,
       borderRadius: unit(),
-      pointerEvents: "auto",
+      pointerEvents: "none",
       cursor: HANDLE_CURSORS[name],
     };
   };
@@ -567,7 +617,7 @@ function LayerGizmo(props: { layer: () => StudioLayer; placed: () => PlacedLayer
                 backgroundColor: INK.white,
                 borderWidth: unit(),
                 borderColor: INK.blue,
-                pointerEvents: "auto",
+                pointerEvents: "none",
                 cursor: "grab",
               }}
             />
@@ -623,7 +673,7 @@ function GroupGizmo(props: { boxes: () => LayerBounds[]; scale: () => number }) 
                 borderWidth: hair(),
                 borderColor: INK.blue,
                 borderRadius: 1 / props.scale(),
-                pointerEvents: "auto",
+                pointerEvents: "none",
                 cursor: HANDLE_CURSORS[name],
               }}
             />
@@ -717,10 +767,13 @@ function SnapLines(props: { guides: () => SnapGuides; scale: () => number; width
 type Drag = {
   mode: "none" | "move" | "resize" | "rotate" | "pan";
   start: Point;
+  startPage: Point;
   moved: boolean;
   done: boolean;
   handle: Handle;
   target: string | null;
+  member: string | null;
+  rotation: number;
   boxes: Record<string, LayerBounds>;
   union: LayerBounds | null;
   pan: Point;
@@ -745,21 +798,11 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     return current === undefined ? [] : [current];
   };
   const placed = (): StagePlacement => stagePlacement(state().zoom, state().pan, size(), box());
-  let stageNode: ViewRef | null = null;
   let stageOrigin: Point | null = null;
-  let measured = false;
-  const measureOrigin = (): void => {
-    stageNode?.measure().then(
-      (at) => {
-        if (at === null) return;
-        measured = true;
-        stageOrigin = at.pagePosition;
-      },
-      () => {},
-    );
+  const local = (event: { position: Point; pagePosition: Point }): Point => stagePoint(event, stageOrigin);
+  const pageOrigin = (event: { position: Point; pagePosition: Point }): void => {
+    stageOrigin = { x: event.pagePosition.x - event.position.x, y: event.pagePosition.y - event.position.y };
   };
-  const fromPage = (page: Point, fallback: Point): Point => stagePoint({ position: fallback, pagePosition: page }, stageOrigin);
-  const local = (event: { position: Point; pagePosition: Point }): Point => fromPage(event.pagePosition, event.position);
   const toComp = (at: Point): Point => {
     const current = placed();
     return { x: (at.x - BORDER - current.left) / current.scale, y: (at.y - BORDER - current.top) / current.scale };
@@ -782,15 +825,18 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     });
   });
   const begin = (e: PressEvent): void => {
-    measureOrigin();
+    pageOrigin(e);
     const start = local(e);
     const base: Drag = {
       mode: "none",
       start,
+      startPage: e.pagePosition,
       moved: false,
       done: false,
       handle: "se",
       target: null,
+      member: null,
+      rotation: 0,
       boxes: {},
       union: null,
       pan: state().pan,
@@ -813,20 +859,24 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
       }
       const targets = grip.id === null ? selection : selection.filter((item) => item.layer.id === grip.id);
       const boxes = Object.fromEntries(targets.map((item) => [item.layer.id, layerBox(item.layer)]));
-      drag = { ...base, mode: "resize", handle: grip.handle, target: grip.id, boxes, union: selectionBounds(Object.values(boxes)) };
+      const rotation = selection.find((item) => item.layer.id === grip.id)?.placed.rotation ?? 0;
+      drag = { ...base, mode: "resize", handle: grip.handle, target: grip.id, boxes, union: selectionBounds(Object.values(boxes)), rotation };
       return;
     }
     const comp = size();
-    const layer = comp === null ? null : hitTestLayer(store.layers(), player.frame(), comp, toComp(start));
+    if (comp === null) return;
+    const layer = hitTestLayer(store.layers(), player.frame(), comp, toComp(start));
     if (layer === null) {
       if (store.selection().length > 0) store.dispatch({ type: "CLEAR_SELECTION" });
       return;
     }
-    if (!store.selection().includes(layer.id)) store.dispatch(e.modifiers.shift ? { type: "TOGGLE_SELECT_LAYER", id: layer.id } : { type: "SELECT_LAYER", id: layer.id });
+    const member = store.selection().includes(layer.id);
+    if (!member) store.dispatch(e.modifiers.shift ? { type: "TOGGLE_SELECT_LAYER", id: layer.id } : { type: "SELECT_LAYER", id: layer.id });
+    drag = { ...base, member: member ? layer.id : null };
     const moving = store.selected().filter((item) => !item.locked);
     if (moving.length > 0) {
-      const boxes = Object.fromEntries(moving.map((item) => [item.id, layerBox(item)]));
-      drag = { ...base, mode: "move", boxes, union: selectionBounds(Object.values(boxes)) };
+      const boxes = Object.fromEntries(moving.map((item) => [item.id, drawnBox(item, player.frame(), comp)]));
+      drag = { ...drag, mode: "move", boxes, union: selectionBounds(Object.values(boxes)) };
     }
   };
   const click = (e: PressEvent): void => {
@@ -842,7 +892,9 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
       store.dispatch({ type: "SELECT_TOOL", tool: "select" });
       return;
     }
-    if (tool !== "select" || e.clickCount !== 2) return;
+    if (tool !== "select") return;
+    if (current.member !== null) store.dispatch(e.modifiers.shift ? { type: "TOGGLE_SELECT_LAYER", id: current.member } : { type: "SELECT_LAYER", id: current.member });
+    if (e.clickCount !== 2) return;
     const layer = hitTestLayer(store.layers(), player.frame(), comp, toComp(current.start));
     if (layer !== null && layer.kind !== "shape") store.dispatch({ type: "SET_TAB", tab: "inspector" });
   };
@@ -854,13 +906,13 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     }
     store.dispatch({ type: "SET_PAN", x, y });
   };
-  const moveTo = (at: Point, alt: boolean, shift: boolean): void => {
+  const moveTo = (page: Point, at: Point, alt: boolean, shift: boolean): void => {
     const current = drag;
     if (current === null || current.done || current.mode === "none") return;
     const placement = placed();
     if (!(placement.scale > 0)) return;
-    const dx = at.x - current.start.x;
-    const dy = at.y - current.start.y;
+    const dx = (page.x - current.startPage.x) / placement.scale;
+    const dy = (page.y - current.startPage.y) / placement.scale;
     if (!current.moved) {
       if (dx === 0 && dy === 0) return;
       current.moved = true;
@@ -868,18 +920,18 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
       if (current.mode !== "pan") store.dispatch({ type: "BEGIN_GESTURE" });
     }
     if (current.mode === "pan") {
-      panTo(current.pan.x + dx, current.pan.y + dy);
+      panTo(current.pan.x + page.x - current.startPage.x, current.pan.y + page.y - current.startPage.y);
       return;
     }
     const comp = size();
     if (comp === null) return;
-    const x = Math.round(dx / placement.scale);
-    const y = Math.round(dy / placement.scale);
+    const x = Math.round(dx);
+    const y = Math.round(dy);
     if (current.mode === "move" && current.union !== null) {
       const moved = translate(current.union, x, y);
       const dragged = new Set(Object.keys(current.boxes));
-      const guideBoxes = store.layers().filter((layer) => !dragged.has(layer.id) && placedAt(layer, player.frame(), comp) !== null).map(layerBox);
-      const snap = alt ? { dx: 0, dy: 0, ...NO_GUIDES } : snapOffset(moved, guideBoxes, comp);
+      const guideBoxes = store.layers().filter((layer) => !dragged.has(layer.id) && placedAt(layer, player.frame(), comp) !== null).map((layer) => drawnBox(layer, player.frame(), comp));
+      const snap = alt ? { dx: 0, dy: 0, ...NO_GUIDES } : snapOffset(moved, guideBoxes, comp, SNAP_MARGIN / placement.scale);
       guides.set({ vertical: snap.vertical, horizontal: snap.horizontal });
       const next = { x: x + snap.dx, y: y + snap.dy };
       const step = { x: next.x - current.last.x, y: next.y - current.last.y };
@@ -888,15 +940,15 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
       return;
     }
     if (current.mode === "resize" && current.union !== null) {
-      const next = current.target === null ? resizeGroup(current.boxes, current.union, current.handle, x, y, shift) : { [current.target]: applyResize(current.union, current.handle, x, y, shift) };
+      const next = current.target === null ? resizeGroup(current.boxes, current.union, current.handle, x, y, shift) : { [current.target]: resizeRotated(current.union, current.handle, x, y, current.rotation, shift) };
       for (const [id, box] of Object.entries(next)) store.dispatch({ type: "RESIZE_LAYER", id, x: box.left, y: box.top, width: box.right - box.left, height: box.bottom - box.top });
       return;
     }
     if (current.mode === "rotate" && current.target !== null) {
       const layer = store.layers().find((item) => item.id === current.target);
       if (layer === undefined) return;
-      const box = layerBox(layer);
-      const rotation = rotationFor({ x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2 }, toComp(at));
+      const drawn = placedAt(layer, player.frame(), comp);
+      const rotation = rotationFor(centreOf(drawn === null ? layerBox(layer) : layerBounds(drawn)), toComp(at));
       store.dispatch({ type: "ROTATE_LAYER", id: layer.id, rotation: shift ? Math.round(rotation / ROTATE_SNAP) * ROTATE_SNAP : rotation });
     }
   };
@@ -913,13 +965,13 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
         release();
         return;
       }
-      moveTo(local(e), e.modifiers.alt, e.modifiers.shift);
+      moveTo(e.pagePosition, local(e), e.modifiers.alt, e.modifiers.shift);
       return;
     }
-    if (!measured) stageOrigin = { x: e.pagePosition.x - e.position.x, y: e.pagePosition.y - e.position.y };
     hover.set(local(e));
   };
-  const touchMove = (e: GestureResponderEvent): void => moveTo(fromPage({ x: e.pageX, y: e.pageY }, { x: e.locationX, y: e.locationY }), e.modifiers.alt, e.modifiers.shift);
+  const touchMove = (e: GestureResponderEvent): void =>
+    moveTo({ x: e.pageX, y: e.pageY }, stagePoint({ position: { x: e.locationX, y: e.locationY }, pagePosition: { x: e.pageX, y: e.pageY } }, stageOrigin), e.modifiers.alt, e.modifiers.shift);
   const zoomBy = (at: Point, deltaY: number): void => {
     const comp = size();
     if (comp === null) return;
@@ -959,13 +1011,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     <View
       testID="stage"
       style={{ ...props.style, backgroundColor: INK.bg, borderRadius: 10, borderWidth: BORDER, borderColor: INK.border, overflow: "hidden", cursor: cursor() }}
-      ref={(node) => {
-        stageNode = node;
-      }}
-      onLayout={({ bounds }) => {
-        box.set({ width: bounds.size.width - 2 * BORDER, height: bounds.size.height - 2 * BORDER });
-        measureOrigin();
-      }}
+      onLayout={({ bounds }) => box.set({ width: bounds.size.width - 2 * BORDER, height: bounds.size.height - 2 * BORDER })}
       onPressDown={begin}
       onPress={click}
       onMouseMove={mouseMove}
@@ -979,14 +1025,14 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
     >
       <If when={entry() !== undefined} else={<Text style={{ position: "absolute", left: 12, top: 12, color: INK.muted, fontSize: 12 }}>No composition registered</Text>}>
         {() => (
-          <View testID="stage-frame" style={{ position: "absolute", left: placed().left, top: placed().top, width: placed().width, height: placed().height, overflow: "hidden", backgroundColor: entry()?.background ?? "#000000" }}>
+          <View testID="stage-frame" style={{ position: "absolute", left: placed().left, top: placed().top, width: placed().width, height: placed().height, overflow: "hidden", backgroundColor: entry()?.background ?? "#000000", pointerEvents: "none" }}>
             <View style={{ width: size()?.width, height: size()?.height, transform: `scale(${placed().scale})`, transformOrigin: "top left", overflow: "hidden" }}>
               <View style={{ ...FILL, pointerEvents: "none" }}>
                 <Each of={stages()} key={(item) => item.id}>
                   {(item) => <CompositionStage entry={item()} frame={player.frame} />}
                 </Each>
               </View>
-              <View style={{ ...FILL, pointerEvents: "box-none" }}>
+              <View style={{ ...FILL, pointerEvents: "none" }}>
                 <Each of={store.layers()} key={(layer) => layer.id}>
                   {(layer) => <OverlayRow layer={layer} frame={player.frame} size={size} />}
                 </Each>

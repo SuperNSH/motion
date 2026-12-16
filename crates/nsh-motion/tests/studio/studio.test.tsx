@@ -2,6 +2,8 @@ import { expect, open, test, type App } from "nsh/test";
 import { saveStatusText } from "../../../../tsx/native-studio.tsx";
 import type { StudioStore } from "../../../../tsx/native-studio-store.ts";
 import { INK } from "../../../../tsx/native-studio-ui.tsx";
+import { shapeKey } from "../../../../tsx/native-studio-stage.tsx";
+import { defaultLayer } from "../../../../tsx/native-studio-state.ts";
 
 async function studio(): Promise<App> {
   return open("./studio.tsx", { width: 1175, height: 800, platform: "macos" });
@@ -17,6 +19,9 @@ async function onRealHost(app: App): Promise<boolean> {
     return /real platform/i.test(error instanceof Error ? error.message : String(error)) ? false : true;
   }
 }
+
+const mount = (shape: "ellipse" | "triangle" | "star", fill: string | null, strokeWidth = 2): string =>
+  `shape-mount-${shapeKey({ ...defaultLayer("shape", shape, 30), id: "layer-1", width: 89.6, height: 72, box: { fill, stroke: null, strokeWidth, radius: null } })}`;
 
 async function dragSlider(app: App, track: string, label: string, fraction: number): Promise<void> {
   const box = app.layout(track);
@@ -103,8 +108,9 @@ test("the inspector edits the selected layer's text, size, position and timing l
   await dragSlider(app, "id:inspector-font-size", "Size", 0.5);
   expect(Number(text(app, "id:font-size-value"))).toBeGreaterThan(30);
   expect(text(app, "id:x-value")).toBe("32");
-  await dragSlider(app, "id:inspector-x", "X", 0.4);
-  expect(Number(text(app, "id:x-value"))).toBeGreaterThanOrEqual(150);
+  await dragSlider(app, "id:inspector-x", "X", 0.2);
+  expect(Number(text(app, "id:x-value"))).toBeGreaterThanOrEqual(200);
+  expect(Number(text(app, "id:x-value"))).toBeLessThan(320 - 60);
   await dragSlider(app, "id:inspector-start", "Start", 0.5);
   const start = Number(text(app, "id:start-value"));
   expect(start).toBeGreaterThanOrEqual(28);
@@ -222,8 +228,9 @@ test("a layer's edits repaint its overlay on the stage", async () => {
   await app.press("label:Color #f5b541");
   expect(app.viewStyle("id:shape-layer-1")?.backgroundColor).toMatch(/^#f5b541/);
   expect(Number(text(app, "id:x-value"))).toBe(115);
-  await dragSlider(app, "id:inspector-x", "X", 0.3);
+  await dragSlider(app, "id:inspector-x", "X", 0.1);
   expect(Number(text(app, "id:x-value"))).toBeGreaterThan(180);
+  expect(Number(text(app, "id:x-value"))).toBeLessThan(320 - 90);
   await app.press("label:arrow shape");
   expect(app.accessibility("label:arrow shape")?.selected).toBe(true);
   expect(app.count("id:shape-layer-1")).toBe(0);
@@ -271,4 +278,40 @@ test("saveStatusText orders saving, save errors, load errors, dirty, saved, load
   expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", dirty: () => true }))).toEqual({ text: "Not loaded: bad json", color: INK.rose });
   expect(saveStatusText(store({ loadStatus: () => "loaded" }))).toEqual({ text: "Loaded reel.studio.json", color: INK.muted });
   expect(saveStatusText(store({}))).toEqual({ text: "No sidecar yet", color: INK.faint });
+});
+
+test("an ellipse, triangle or star remounts its canvas when its fill or stroke changes", async () => {
+  const app = await studio();
+  await app.press("label:Add a shape layer");
+  expect(app.count("id:shape-layer-1")).toBe(1);
+  await app.press("label:ellipse shape");
+  expect([app.count("id:shape-layer-1"), app.count(`id:${mount("ellipse", "#86aaff")}`)]).toEqual([0, 1]);
+  await app.press("label:Color #34d399");
+  expect(app.shows("text:#34D399")).toBe(true);
+  expect([app.count(`id:${mount("ellipse", "#34d399")}`), app.count(`id:${mount("ellipse", "#86aaff")}`)]).toEqual([1, 0]);
+  await app.press("label:triangle shape");
+  await app.press("label:Color #f5b541");
+  expect([app.count(`id:${mount("triangle", "#f5b541")}`), app.count(`id:${mount("ellipse", "#34d399")}`)]).toEqual([1, 0]);
+  await app.press("label:star shape");
+  await app.press("label:Color #a78bfa");
+  expect([app.count(`id:${mount("star", "#a78bfa")}`), app.count(`id:${mount("triangle", "#f5b541")}`)]).toEqual([1, 0]);
+  await dragSlider(app, "id:inspector-stroke", "Stroke", 0.25);
+  const stroke = Number(text(app, "id:stroke-value"));
+  expect(stroke).toBeGreaterThan(0);
+  expect([app.count(`id:${mount("star", "#a78bfa", stroke)}`), app.count(`id:${mount("star", "#a78bfa")}`)]).toEqual([1, 0]);
+  await app.press("label:Shape filled");
+  expect([app.count(`id:${mount("star", null, stroke)}`), app.count(`id:${mount("star", "#a78bfa", stroke)}`)]).toEqual([1, 0]);
+});
+
+test("a click on one layer of a multi-selection selects only it", async () => {
+  const app = await studio();
+  await app.press("label:100% zoom");
+  await app.press("label:Add a shape layer");
+  await app.press("label:Add a text layer");
+  await app.keyboard.press("mod+a");
+  expect(app.count("text:2 layers selected")).toBe(1);
+  const stage = app.layout("id:stage")!;
+  const frame = app.layout("id:stage-frame")!;
+  await app.press("id:stage", { position: { x: Math.round(frame.x - stage.x + 160), y: Math.round(frame.y - stage.y + 115) } });
+  expect([app.count("text:2 layers selected"), app.value("id:inspector-name"), app.count("id:handle-layer-1-nw"), app.count("id:handle-layer-2-nw")]).toEqual([0, "Shape 1", 1, 0]);
 });

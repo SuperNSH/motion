@@ -1,4 +1,4 @@
-import { Text, View, type JSX, type TextStyle, type ViewStyle } from "nsh";
+import { Text, View, effect, signal, untracked, type JSX, type TextStyle, type ViewStyle } from "nsh";
 import { Button, Input, Slider, Switch, Tab, Tabs } from "nsh/base";
 
 export const INK = {
@@ -152,6 +152,7 @@ export function StudioSlider(props: {
   value: () => number;
   onChange: (value: number) => void;
   thumbStyle?: ViewStyle;
+  disabled?: boolean;
 }) {
   return (
     <Slider
@@ -162,7 +163,11 @@ export function StudioSlider(props: {
       max={props.max}
       step={props.step}
       value={props.value()}
-      onChange={(e) => props.onChange(e.value as number)}
+      disabled={props.disabled ?? false}
+      onChange={(e) => {
+        if (props.disabled === true) return;
+        props.onChange(e.value as number);
+      }}
       trackStyle={TRACK_STYLE}
       indicatorStyle={INDICATOR_STYLE}
       rangeStyle={RANGE_STYLE}
@@ -185,7 +190,7 @@ export function Field(props: {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8, ...disabled(props.disabled ?? false) }}>
       <Text style={{ width: 56, color: INK.muted, fontSize: 11 }}>{props.label}</Text>
-      <StudioSlider testID={`inspector-${props.id}`} label={props.label} style={{ flex: 1 }} min={props.min} max={props.max} step={props.step} value={props.value} onChange={props.onChange} />
+      <StudioSlider testID={`inspector-${props.id}`} label={props.label} style={{ flex: 1 }} min={props.min} max={props.max} step={props.step} value={props.value} onChange={props.onChange} disabled={props.disabled ?? false} />
       <View testID={`${props.id}-value`} style={{ width: 48, alignItems: "flex-end" }}>
         <Text style={{ color: INK.text, fontSize: 11, ...TABULAR }}>{(props.format ?? String)(props.value())}</Text>
       </View>
@@ -193,19 +198,28 @@ export function Field(props: {
   );
 }
 
-export function NumberField(props: { id: string; label: string; value: () => number; onChange: (value: number) => void; width?: number; min?: number; max?: number; integer?: boolean }) {
+export function NumberField(props: { id: string; label: string; value: () => number; onChange: (value: number) => void; width?: number; min?: number; max?: number; integer?: boolean; disabled?: boolean }) {
+  const draft = signal(String(props.value()));
+  effect(() => {
+    const current = props.value();
+    untracked(() => {
+      if (Number(untracked(draft)) !== current) draft.set(String(current));
+    });
+  });
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-      <Text style={{ width: 52, color: INK.muted, fontSize: 11 }}>{props.label}</Text>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, ...disabled(props.disabled ?? false) }}>
+      <Text style={{ width: 52, color: INK.muted, fontSize: 11, numberOfLines: 1 }}>{props.label}</Text>
       <Input
         testID={props.id}
         accessibilityLabel={props.label}
-        value={String(props.value())}
+        disabled={props.disabled ?? false}
+        value={draft()}
         style={{ ...INPUT_STYLE, width: props.width ?? 72, height: 26, paddingHorizontal: 8, fontSize: 12, ...TABULAR }}
         onChange={(e) => {
+          draft.set(e.value);
           const parsed = Number(e.value);
           if (e.value.trim() === "" || !Number.isFinite(parsed)) return;
-          let next = props.integer ? Math.round(parsed) : parsed;
+          let next = props.integer ? Math.round(parsed) : Math.round(parsed * 100) / 100;
           if (props.min !== undefined) next = Math.max(props.min, next);
           if (props.max !== undefined) next = Math.min(props.max, next);
           props.onChange(next);

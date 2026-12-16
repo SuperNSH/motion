@@ -39,8 +39,20 @@ oldest snapshot past `MaxUndo`.
 
 `dirty` is not written by any action: `saved` is `NoSaved` until `MarkSaved` or `LoadSidecar` records the
 documents, and `Next` derives `dirty'` from `docs'` and `saved'`. `ClipTo` only filters keyframes to the
-kept range: every keyframe value in the model is 0, so the value a real cut bakes at its boundary cannot be
-told from the hold, and that property is the TypeScript checker's.
+kept range: every keyframe value in the model is 0, so the value a real cut resamples at its boundary cannot
+be told from the hold, and that property is the TypeScript checker's. So is the rule that an edit of an
+animated property writes the keyframe at the playhead (`UpdateLayer` in the model writes the field only).
+
+## Limitations of the reducer, by design
+
+- A split or trim resamples every integer frame of the keyframe segments that cross the cut, so both pieces
+  evaluate exactly as the original did; when a piece has more frames than `MAX_KEYFRAMES` (64) the cut bakes
+  one keyframe at the boundary instead and the eased curve is re-parameterised from there.
+- A split or trim inside a transition window bakes the transition into per-frame keyframes for the kinds
+  that map onto keyframable properties (fade, the four slides, scalePop) and drops it on the piece that
+  loses it. `blur`, `wipe` and `circleIris` have no keyframe equivalent: the piece that keeps such a
+  transition inside a shortened clip replays it over the shorter window.
+- Markers are not part of sidecar format 1, so Save and Export leave them out.
 
 ## The model bound
 

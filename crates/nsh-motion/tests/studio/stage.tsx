@@ -47,6 +47,20 @@ function Controls(props: { store: StudioStore }) {
     const drop = shadow ? { shadow: { color: "#000000", x: 2, y: 3, blur: 4 } } : {};
     store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { shape, ...box, box: fill, ...drop } });
   };
+  const addRect = (box: { x: number; y: number; width: number; height: number }, rotation: number): void => {
+    store.dispatch({ type: "ADD_LAYER", kind: "shape" });
+    const added = store.layers().at(-1);
+    if (added === undefined) return;
+    store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { ...box, rotation, box: { radius: 0 } } });
+  };
+  const addSlidingTitle = (): void => {
+    store.dispatch({ type: "ADD_LAYER", kind: "text" });
+    const added = store.layers().at(-1);
+    if (added === undefined) return;
+    store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { y: 60, width: 100, height: 20, text: { text: "Guide" } } });
+    store.dispatch({ type: "SET_KEYFRAME", id: added.id, prop: "x", frame: 0, value: 32 });
+    store.dispatch({ type: "SET_KEYFRAME", id: added.id, prop: "x", frame: 30, value: 100 });
+  };
   const paths = (fontsDir: string | undefined): void => {
     (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = fontsDir === undefined ? {} : { fontsDir };
     loadStudioFonts();
@@ -79,6 +93,7 @@ function Controls(props: { store: StudioStore }) {
         {button("Next frame", () => seek(state().frame + 1), 80)}
         {button("Previous frame", () => seek(state().frame - 1), 96)}
         {button("Seek 15", () => seek(15), 60)}
+        {button("Seek 30", () => seek(30), 60)}
         {button("100% zoom", () => store.dispatch({ type: "SET_ZOOM", zoom: 1 }), 80)}
         {button("Fit zoom", () => store.dispatch({ type: "SET_ZOOM", zoom: "fit" }), 70)}
         {button("Select tool", () => tool("select"), 80)}
@@ -107,6 +122,9 @@ function Controls(props: { store: StudioStore }) {
         {button("Use no fonts dir", () => paths(undefined), 110)}
         {button("Use fake fonts dir", () => fakeFonts(true), 120)}
         {button("Remove fake fonts dir", () => fakeFonts(false), 140)}
+        {button("Add rotated rect", () => addRect({ x: 80, y: 50, width: 160, height: 80 }, 90), 116)}
+        {button("Add rotated square", () => addRect({ x: 100, y: 30, width: 120, height: 120 }, 90), 140)}
+        {button("Add sliding title", addSlidingTitle, 124)}
         {button("Save sidecar", () => {
           void saveStudioSidecar(store);
         }, 96)}

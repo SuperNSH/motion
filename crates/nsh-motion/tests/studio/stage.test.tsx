@@ -1,5 +1,5 @@
 import { expect, open, test, type App } from "nsh/test";
-import { applyResize, arrowPath, lineBarStyle, rotationFor, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
+import { applyResize, arrowPath, gizmoPoints, hitTestLayer, inverseRotate, lineBarStyle, resizeRotated, rotationFor, rotatePoint, shapeKey, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
 import { defaultLayer } from "../../../../tsx/native-studio-state.ts";
 import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 
@@ -59,6 +59,18 @@ async function shot(app: App, name: string): Promise<void> {
     if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
   }
 }
+
+async function fixShot(app: App, name: string): Promise<void> {
+  try {
+    await app.screenshot(`/tmp/nsh-native-pro-fix2-${name}.png`);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
+  }
+}
+
+const close = (point: { x: number; y: number }, x: number, y: number): boolean => near(point.x, x, 1e-9) && near(point.y, y, 1e-9);
+const closeBox = (box: { left: number; top: number; right: number; bottom: number }, left: number, top: number, right: number, bottom: number): boolean =>
+  [box.left, box.top, box.right, box.bottom].every((value, index) => near(value, [left, top, right, bottom][index], 1e-9));
 
 async function withShift(app: App, run: () => Promise<void>): Promise<boolean> {
   try {
@@ -550,10 +562,129 @@ test("rotationFor reads degrees clockwise from the top, and the shape paths stay
   );
 });
 
+test("the shape mount key carries every value the canvas reads", () => {
+  const layer = { ...defaultLayer("shape", "ellipse", 30), id: "layer-1", width: 89.6, height: 72, box: { fill: "#86aaff", stroke: null, strokeWidth: 2, radius: null } };
+  expect(shapeKey(layer)).toBe("layer-1-ellipse-86aaff-none-200-8960-7200");
+  expect(new Set([shapeKey({ ...layer, box: { ...layer.box, fill: "#34d399" } }), shapeKey({ ...layer, box: { ...layer.box, stroke: "#ffffff", strokeWidth: 4 } }), shapeKey({ ...layer, width: 90 }), shapeKey({ ...layer, shape: "star" }), shapeKey(layer)]).size).toBe(5);
+});
+
 test("every shortcut the modal lists is bound, every binding is listed (or is the Shift form of one), and no key is listed twice", () => {
   const listed = SHORTCUT_HELP.flatMap((group) => group.entries.flatMap((entry) => entry.keys)).sort();
   const covered = new Set([...listed, ...listed.map((keystroke) => `shift+${keystroke}`)]);
   expect(boundShortcuts().every((keystroke) => covered.has(keystroke))).toBe(true);
   expect(listed.every((keystroke) => boundShortcuts().includes(keystroke))).toBe(true);
   expect(new Set(listed).size).toBe(listed.length);
+});
+
+test("rotatePoint turns a point about a centre clockwise, and inverseRotate undoes it", () => {
+  const centre = { x: 100, y: 100 };
+  const turned = rotatePoint({ x: 110, y: 100 }, centre, 90);
+  expect([close(turned, 100, 110), close(inverseRotate(turned, centre, 90), 110, 100), close(rotatePoint({ x: 110, y: 100 }, centre, 0), 110, 100)]).toEqual([true, true, true]);
+  const tilted = inverseRotate({ x: 150, y: 80 }, centre, 30);
+  expect(close(rotatePoint(tilted, centre, 30), 150, 80)).toBe(true);
+});
+
+test("a 90-degree layer is hit in its drawn box, and its handles and resize follow its own axes", () => {
+  const box = { left: -20, top: 40, right: 220, bottom: 160 };
+  const placed = { local: 0, left: box.left, top: box.top, width: 240, height: 120, rotation: 90, scale: 1, opacity: 1, blur: 0, wipe: null, iris: null };
+  const rect = { ...defaultLayer("shape", "rect", 30), ...placed, id: "layer-1", x: box.left, y: box.top };
+  const hit = (point: { x: number; y: number }, rotation = 90): string | null => hitTestLayer([{ ...rect, rotation }], 0, COMP, point)?.id ?? null;
+  expect([hit({ x: 200, y: 100 }), hit({ x: 30, y: 100 }), hit({ x: 100, y: 200 }), hit({ x: 100, y: 215 }), hit({ x: 150, y: 100 })]).toEqual([null, null, "layer-1", "layer-1", "layer-1"]);
+  expect([hit({ x: 220, y: 100 }, 0), hit({ x: 220.5, y: 100 }, 0), hit({ x: -20, y: 40 }, 0)]).toEqual(["layer-1", null, "layer-1"]);
+  const points = gizmoPoints(placed, 1);
+  expect([
+    close(points.centre, 100, 100),
+    close(points.handles.e, 100, 220),
+    close(points.handles.n, 160, 100),
+    close(points.handles.w, 100, -20),
+    close(points.handles.s, 40, 100),
+    close(points.handles.ne, 160, 220),
+    close(points.handles.sw, 40, -20),
+    close(points.rotate, 178, 100),
+  ]).toEqual([true, true, true, true, true, true, true, true]);
+  const shrunk = resizeRotated(box, "e", 0, -40, 90, false);
+  expect([closeBox(shrunk, 0, 20, 200, 140), closeBox(resizeRotated(box, "e", -40, 0, 180, false), -60, 40, 220, 160)]).toEqual([true, true]);
+  expect([resizeRotated(box, "e", -40, 0, 0, false), resizeRotated(box, "e", -40, 0, 360, false)]).toEqual([applyResize(box, "e", -40, 0, false), applyResize(box, "e", -40, 0, false)]);
+});
+
+test("a rotated layer is hit in its drawn box on the stage, and a corner drag resizes it along its own axes", async () => {
+  const app = await stage();
+  await app.press("label:100% zoom");
+  await app.press("label:Add rotated rect");
+  const f = frame(app);
+  const press = (x: number, y: number): Promise<void> => app.press("id:stage", { position: { x: Math.round(f.left + x), y: Math.round(f.top + y) } });
+  await press(100, 90);
+  expect([text(app, "id:harness-selection"), app.count("id:gizmo-layer-1")]).toEqual(["", 0]);
+  await press(160, 30);
+  expect([text(app, "id:harness-selection"), app.count("id:gizmo-layer-1")]).toEqual(["layer-1", 1]);
+  await fixShot(app, "rotated-handles");
+  await app.press("label:Add rotated square");
+  await app.drag("id:handle-layer-2-sw", { x: -40 });
+  expect(layer(app, "2").map((value) => Number(value.toFixed(6)))).toEqual([80, 10, 120, 160, 90]);
+  await fixShot(app, "rotated-resize");
+});
+
+test("a click on one layer of a multi-selection narrows the selection to it, while a drag moves them all", async () => {
+  const app = await stage();
+  await app.press("label:100% zoom");
+  await app.press("label:Add star shape");
+  await app.press("label:Add ellipse shape");
+  await app.press("label:Add arrow shape");
+  await app.keyboard.press("mod+a");
+  expect(text(app, "id:harness-selection")).toBe("layer-1,layer-2,layer-3");
+  await app.press("id:overlay-layer-1");
+  expect([text(app, "id:harness-selection"), app.count("id:gizmo-selection"), app.count("id:handle-layer-1-nw")]).toEqual(["layer-1", 0, 1]);
+  await app.keyboard.press("mod+a");
+  expect(text(app, "id:harness-selection")).toBe("layer-1,layer-2,layer-3");
+  await app.drag("id:overlay-layer-1", { x: 20, y: 20 });
+  expect([text(app, "id:harness-selection"), layer(app, "1"), layer(app, "2"), layer(app, "3").slice(0, 2)]).toEqual([
+    "layer-1,layer-2,layer-3",
+    [36, 36, 72, 72, 0],
+    [232, 40, 96, 68, 0],
+    [120, 132],
+  ]);
+  await app.keyboard.press("mod+z");
+  expect([layer(app, "1"), layer(app, "3").slice(0, 2)]).toEqual([
+    [16, 16, 72, 72, 0],
+    [100, 112],
+  ]);
+});
+
+test("snapping reads the drawn box of a keyframed guide and of the dragged layer", async () => {
+  const app = await stage();
+  await app.press("label:100% zoom");
+  await app.press("label:Add shape layer");
+  await app.press("label:Add sliding title");
+  await app.press("label:Seek 30");
+  expect(layer(app, "2").slice(0, 2)).toEqual([32, 60]);
+  expect(near(app.layout("id:overlay-layer-2")!.x - app.layout("id:overlay-layer-1")!.x, 100 - 115.2, 0.51)).toBe(true);
+  const held = await dragAndHold(app, "id:overlay-layer-1", -20, 0);
+  if (held) {
+    expect([app.count("id:snap-guide"), text(app, "id:harness-selection")]).toEqual([2, "layer-1"]);
+    await fixShot(app, "snap-drawn-edge");
+    await app.drop();
+  } else {
+    await app.drag("id:overlay-layer-1", { x: -20 });
+  }
+  expect(layer(app, "1")[0]).toBe(100);
+  expect(app.count("id:snap-guide")).toBe(0);
+  await app.drag("id:overlay-layer-2", { x: -1 });
+  expect([layer(app, "2").slice(0, 2), near(app.layout("id:overlay-layer-2")!.x - app.layout("id:overlay-layer-1")!.x, 100 - 100, 0.51)]).toEqual([[32, 54], true]);
+  await app.drag("id:rotate-layer-2", { x: 40 });
+  expect(near(layer(app, "2")[4], rotationFor({ x: 150, y: 64 }, { x: 190, y: 36 }), 0.6)).toBe(true);
+});
+
+test("the snap margin is 6 stage points: 12 composition pixels at 50% and 6 at 100%", async () => {
+  const app = await stage();
+  await app.press("label:Add text layer");
+  await app.press("label:Add shape layer");
+  await app.keyboard.press("mod+1");
+  expect(text(app, "id:harness-zoom")).toBe("0.5");
+  await app.drag("id:stage", { x: -37 });
+  expect([layer(app, "2")[0], text(app, "id:harness-selection")]).toEqual([32, "layer-2"]);
+  await app.keyboard.press("mod+z");
+  expect(near(layer(app, "2")[0], 115.2)).toBe(true);
+  await app.press("label:100% zoom");
+  await app.drag("id:stage", { x: -74 });
+  expect(near(layer(app, "2")[0], 41.2)).toBe(true);
 });
