@@ -1113,8 +1113,11 @@ function setupKfPopover() {
     const layer = layerById(activeDiamond.id);
     const kfs = layer.keyframes[activeDiamond.prop];
     const index = kfs.findIndex((kf) => kf.frame === activeDiamond.frame);
-    const frame = clamp(Math.round(Number(event.currentTarget.value) || 0) - layer.from, index > 0 ? kfs[index - 1].frame + 1 : 0, index < kfs.length - 1 ? kfs[index + 1].frame - 1 : layer.duration - 1);
+    const typed = Math.round(Number(event.currentTarget.value) || 0);
+    const frame = clamp(typed - layer.from, index > 0 ? kfs[index - 1].frame + 1 : 0, index < kfs.length - 1 ? kfs[index + 1].frame - 1 : layer.duration - 1);
     event.currentTarget.value = String(layer.from + frame);
+    const note = keyframeFrameNote(layer, typed, layer.from + frame, kfs[index - 1], kfs[index + 1]);
+    if (note) setStatus(note, "");
     if (frame !== activeDiamond.frame) updateActiveKeyframe({ frame });
   });
   $("kp-value").addEventListener("change", (event) => {
@@ -1146,7 +1149,7 @@ function markersRow() {
   const row = element("div", "tl-row markers");
   const label = element("div", "tl-label");
   label.appendChild(element("span", "name", "Markers"));
-  label.title = "M adds a marker at the playhead. Drag a marker to move it, double-click to label it, right-click or Alt+click to delete it.";
+  label.title = "M adds a marker at the playhead; click the lane to add one at that frame. Drag a marker to move it, double-click to label it, right-click or Alt+click to delete it.";
   row.appendChild(label);
   const lane = element("div", "tl-track");
   lane.addEventListener("pointerdown", (event) => {
@@ -1240,7 +1243,7 @@ function addMarker(frame) {
   studio.mutate("Add marker", (doc) => {
     doc.markers = markersOf(doc).concat([{ frame, label: "" }]).sort((a, b) => a.frame - b.frame);
   }, studio.beginGesture("marker-add"));
-  setStatus("Marker at frame " + frame + " (M again removes it)", "ok");
+  setStatus("Marker at frame " + frame + (frame === app.frame ? " (M again removes it)" : ". Right-click or Alt+click it to remove it"), "ok");
 }
 
 function removeMarker(frame) {

@@ -312,7 +312,7 @@
                 <label class="f" id="f-backdrop-label" hidden>Backdrop blur<input id="f-backdropBlur" type="number" min="0" max="100" step="1"></label>
               </div>
             </fieldset>
-            <fieldset class="edit-section">
+            <fieldset class="edit-section" data-section="shadow">
               <legend>Shadow</legend>
               <label class="check"><input id="f-shadow" type="checkbox"> Shadow</label>
               <div id="f-shadow-fields" class="grid2">
@@ -324,7 +324,7 @@
                 <label class="f">Blur<input id="f-shadowBlur" type="number" min="0" max="200" step="1"></label>
               </div>
             </fieldset>
-            <fieldset class="edit-section">
+            <fieldset class="edit-section" data-section="transform">
               <legend>Transform</legend>
               <div class="grid2">
                 <label class="f">X<span class="kf-row"><input id="f-x" type="number" step="1"><button class="kf" type="button" id="kf-x" aria-pressed="false" title="Add or remove an X keyframe at the playhead"></button></span></label>
@@ -337,14 +337,14 @@
               </div>
               <span id="f-size-note" class="field-note"></span>
             </fieldset>
-            <fieldset class="edit-section">
+            <fieldset class="edit-section" data-section="timing">
               <legend>Timing</legend>
               <div class="grid2">
                 <label class="f">Start<input id="f-from" type="number" min="0" step="1"></label>
                 <label class="f">Duration<input id="f-duration" type="number" min="1" step="1"></label>
               </div>
             </fieldset>
-            <fieldset class="edit-section">
+            <fieldset class="edit-section" data-section="transition">
               <legend>Transition</legend>
               <div class="grid2">
                 <label class="f">In
@@ -397,7 +397,7 @@
                 </label>
               </div>
             </fieldset>
-            <fieldset class="edit-section" id="f-keyframes-section" hidden>
+            <fieldset class="edit-section" data-section="keyframes" id="f-keyframes-section" hidden>
               <legend>Keyframes</legend>
               <div id="kf-tables"></div>
             </fieldset>
@@ -687,7 +687,6 @@
     <div class="dialog-card wide" role="dialog" aria-modal="true" aria-labelledby="help-title">
       <h2 id="help-title">Keyboard shortcuts</h2>
       <div id="help-body"></div>
-      <div id="help-scroll" class="help-scroll" aria-hidden="true"><i></i></div>
       <div class="dialog-actions"><button class="btn wide" type="button" id="help-close">Close</button></div>
     </div>
   </div>

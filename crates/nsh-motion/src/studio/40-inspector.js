@@ -19,6 +19,7 @@ const KIND_SECTIONS = {
   shape: ["shape", "paint", "appearance"],
   image: ["image", "paint", "appearance"]
 };
+const KIND_SECTION_NAMES = ["text", "image", "shape", "paint", "badge", "appearance"];
 const CHECK_DEFAULT_SHADOW = { color: "#00000099", x: 0, y: 8, blur: 24 };
 const FIELD_INPUTS = {
   text: "f-text", name: "f-name", fontFamily: "f-fontFamily", fontSize: "f-fontSize", fontWeight: "f-fontWeight", letterSpacing: "f-letterSpacing", lineHeight: "f-lineHeight",
@@ -60,11 +61,12 @@ function renderEdit() {
     setField("f-src-search", "");
   }
   form.dataset.layerId = layer.id;
+  form.dataset.kind = layer.kind;
   const chip = $("f-kind");
   chip.textContent = layer.kind === "badge" ? "BDG" : layer.kind === "image" ? "IMG" : layer.kind.slice(0, 3).toUpperCase();
   chip.style.background = kindColor(layer.kind);
-  document.querySelectorAll("#edit-form .edit-section[data-section]").forEach((section) => {
-    section.hidden = !KIND_SECTIONS[layer.kind].includes(section.dataset.section);
+  KIND_SECTION_NAMES.forEach((name) => {
+    $("edit-form").querySelector('.edit-section[data-section="' + name + '"]').hidden = !KIND_SECTIONS[layer.kind].includes(name);
   });
   const shape = layer.shape;
   const strokeShape = layer.kind === "shape" && isStrokeShape(shape);
@@ -197,16 +199,32 @@ function setField(id, value) {
   if (input.value !== text) input.value = text;
 }
 
+let syncFocusedNumbers = false;
+
+function withFocusedSync(edit) {
+  syncFocusedNumbers = true;
+  try {
+    edit();
+  } finally {
+    syncFocusedNumbers = false;
+  }
+}
+
 function setNumber(id, value) {
   const input = $(id);
   if (typeof value !== "number" || !Number.isFinite(value)) {
     if (document.activeElement !== input && input.value !== "") input.value = "";
     return;
   }
-  if (document.activeElement === input && !input.classList.contains("invalid")) return;
+  const focused = document.activeElement === input;
+  if (focused && (!syncFocusedNumbers || input.classList.contains("invalid"))) return;
   const spec = NUMBER_FIELDS[id.slice(2)] || {};
   const text = String(roundTo(value, spec.decimals === undefined ? 2 : spec.decimals));
-  if (input.value !== text) input.value = text;
+  if (input.value === text) return;
+  const start = input.selectionStart;
+  const end = input.selectionEnd;
+  input.value = text;
+  if (focused && start !== null) input.setSelectionRange(Math.min(start, text.length), Math.min(end, text.length));
 }
 
 function roundTo(value, decimals) {
@@ -219,7 +237,7 @@ function setRadio(name, value) {
   inputs.forEach((input) => { input.checked = input.value === value; });
 }
 
-function hex6(color) { return /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(color || "") ? color.slice(0, 7).toLowerCase() : "#000000"; }
+function hex6(color) { return HEX_COLOR.test(color || "") ? color.slice(0, 7).toLowerCase() : "#000000"; }
 function alphaOf(color) { return /^#[0-9a-fA-F]{8}$/.test(color || "") ? parseInt(color.slice(7), 16) / 255 : 1; }
 function withAlpha(color, alpha) { const base = hex6(color); return alpha >= 0.999 ? base : base + Math.round(clamp(alpha, 0, 1) * 255).toString(16).padStart(2, "0"); }
 
@@ -345,7 +363,7 @@ function bindColor(id, apply, options) {
   }
   hex.addEventListener("change", () => {
     const value = hex.value.trim().toLowerCase();
-    if (!/^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(value)) {
+    if (!HEX_COLOR.test(value)) {
       showFieldError(hex, "Use #RRGGBB or #RRGGBBAA");
       return;
     }
@@ -467,7 +485,7 @@ function setupEditForm() {
     const layer = primaryLayer();
     if (!layer) return;
     const on = event.currentTarget.checked;
-    studio.mutate("Color", (doc) => {
+    studio.mutate(on ? "Shadow on" : "Shadow off", (doc) => {
       const target = doc.layers.find((item) => item.id === layer.id);
       if (target) target.shadow = on ? Object.assign({}, CHECK_DEFAULT_SHADOW) : null;
     }, studio.beginGesture("prop-f-shadow"));

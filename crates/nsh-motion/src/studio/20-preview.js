@@ -49,12 +49,42 @@ function locallySized(layer) {
   return !area.hidden && area.dataset.layerId === layer.id;
 }
 
+const BACK_TENSION = 1.70158;
+
+function transitionProgress(transition, local, clipDuration, out) {
+  const window = Math.min(transition.duration, clipDuration);
+  const start = out ? clipDuration - window : 0;
+  if (local < start || local - start >= window) return null;
+  const q = (local - start) / window;
+  return out ? 1 - easing(transition.easing || "easeOut", q) : easing(transition.easing || "easeOut", q);
+}
+
 function layerBox(layer, frame) {
   const measured = layer.kind === "badge" ? measuredSize(layer) : null;
+  const width = measured ? measured.width : layer.width;
+  const height = measured ? measured.height : layer.height;
+  const x = animatedValue(layer, "x", frame);
+  const y = animatedValue(layer, "y", frame);
+  let dx = 0;
+  let dy = 0;
+  let scale = animatedValue(layer, "scale", frame) || 1;
+  const c = current();
+  const local = frame - layer.from;
+  [[layer.transitionIn, false], [layer.transitionOut, true]].forEach(([transition, out]) => {
+    const p = transition && c ? transitionProgress(transition, local, layer.duration, out) : null;
+    if (p === null) return;
+    if (transition.kind === "slideUp") dy += (1 - p) * (c.height - y);
+    else if (transition.kind === "slideDown") dy -= (1 - p) * (y + height);
+    else if (transition.kind === "slideLeft") dx += (1 - p) * (c.width - x);
+    else if (transition.kind === "slideRight") dx -= (1 - p) * (x + width);
+    else if (transition.kind === "scalePop") {
+      const u = p - 1;
+      scale *= 1 + (BACK_TENSION + 1) * u * u * u + BACK_TENSION * u * u;
+    }
+  });
   return {
-    x: animatedValue(layer, "x", frame), y: animatedValue(layer, "y", frame),
-    width: measured ? measured.width : layer.width, height: measured ? measured.height : layer.height,
-    rotation: animatedValue(layer, "rotation", frame) || 0, scale: animatedValue(layer, "scale", frame) || 1,
+    x: x + dx, y: y + dy, width, height,
+    rotation: animatedValue(layer, "rotation", frame) || 0, scale,
     opacity: animatedValue(layer, "opacity", frame)
   };
 }
@@ -755,12 +785,14 @@ function nudgeSelection(dx, dy) {
   }
   if (layers.length > movable.length) setStatus(skippedLocks(layers.length - movable.length), "");
   const key = studio.gestureKey("nudge");
-  studio.mutate("Move", (doc) => {
-    movable.forEach((layer) => {
-      setLayerProperty(doc, layer.id, "x", Math.round(animatedValue(layer, "x", app.frame) + dx), app.frame);
-      setLayerProperty(doc, layer.id, "y", Math.round(animatedValue(layer, "y", app.frame) + dy), app.frame);
-    });
-  }, key);
+  withFocusedSync(() => {
+    studio.mutate("Move", (doc) => {
+      movable.forEach((layer) => {
+        setLayerProperty(doc, layer.id, "x", Math.round(animatedValue(layer, "x", app.frame) + dx), app.frame);
+        setLayerProperty(doc, layer.id, "y", Math.round(animatedValue(layer, "y", app.frame) + dy), app.frame);
+      });
+    }, key);
+  });
 }
 
 function duplicateSelection() { duplicateUnlocked(selectedLayers()); }
@@ -939,16 +971,27 @@ function distributeSelection(axis) {
     return;
   }
   const horizontal = axis === "h";
-  const centres = movable.map((layer) => {
+  const boxes = movable.map((layer) => {
     const b = layerBox(layer, app.frame);
-    return { layer, centre: horizontal ? b.x + b.width / 2 : b.y + b.height / 2, size: horizontal ? b.width : b.height };
-  }).sort((a, b) => a.centre - b.centre);
-  const first = centres[0].centre;
-  const step = (centres[centres.length - 1].centre - first) / (centres.length - 1);
+    const w = b.width * b.scale;
+    const h = b.height * b.scale;
+    const inset = horizontal ? (b.width - w) / 2 : (b.height - h) / 2;
+    const base = horizontal ? b.x : b.y;
+    return { layer, inset, lead: base + inset, size: horizontal ? w : h };
+  }).sort((a, b) => a.lead - b.lead);
+  const first = boxes[0];
+  const last = boxes[boxes.length - 1];
+  const middle = boxes.slice(1, -1);
+  const gap = (last.lead - first.lead - first.size - middle.reduce((sum, item) => sum + item.size, 0)) / (boxes.length - 1);
+  if (!(gap > 0)) {
+    setStatus("Distribute needs room between the outer layers; nothing moved", "");
+    return;
+  }
   studio.mutate(horizontal ? "Distribute horizontally" : "Distribute vertically", (doc) => {
-    centres.forEach((item, index) => {
-      if (index === 0 || index === centres.length - 1) return;
-      setLayerProperty(doc, item.layer.id, horizontal ? "x" : "y", Math.round(first + step * index - item.size / 2), app.frame);
+    let cursor = first.lead + first.size + gap;
+    middle.forEach((item) => {
+      setLayerProperty(doc, item.layer.id, horizontal ? "x" : "y", Math.round(cursor - item.inset), app.frame);
+      cursor += item.size + gap;
     });
   }, studio.beginGesture("distribute"));
   setStatus("Distributed " + movable.length + " layers " + (horizontal ? "horizontally" : "vertically"), "ok");
@@ -968,12 +1011,16 @@ function arrangeSelection(mode) {
       else doc.layers.unshift.apply(doc.layers, moved);
       return;
     }
+    const occupied = new Set(indexes);
+    const step = mode === "forward" ? 1 : -1;
     indexes.slice().sort((a, b) => (mode === "forward" ? b - a : a - b)).forEach((index) => {
-      const other = mode === "forward" ? index + 1 : index - 1;
-      if (other < 0 || other >= doc.layers.length || indexes.includes(other)) return;
+      const other = index + step;
+      if (other < 0 || other >= doc.layers.length || occupied.has(other)) return;
       const layer = doc.layers[index];
       doc.layers[index] = doc.layers[other];
       doc.layers[other] = layer;
+      occupied.delete(index);
+      occupied.add(other);
     });
   }, studio.beginGesture("arrange"));
 }
@@ -1477,7 +1524,7 @@ function showLayers(layers, show) {
   studio.mutate(show ? "Show" : "Hide", (doc) => { doc.layers.forEach((layer) => { if (ids.includes(layer.id)) layer.visible = show; }); }, studio.beginGesture("visible"));
 }
 
-function hintFor(keys) { return IS_MAC ? keys : keys.replace("⌘", "Ctrl").replace("⌥", "Alt+"); }
+function hintFor(keys) { return keys.split(" ").map(keyChord).join(" "); }
 
 function setupPreview() {
   const viewport = $("viewport");

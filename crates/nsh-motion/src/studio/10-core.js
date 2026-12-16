@@ -47,13 +47,13 @@ const MOD = IS_MAC ? "⌘" : "Ctrl";
 const HOTKEYS = [
   { title: "Tools", rows: [["V", "Select"], ["T", "Text"], ["R", "Shape"], ["H", "Hand"], ["C", "Razor"], ["Y", "Inspect: click the frame to select a composition layer"]] },
   { title: "Transport", rows: [["Space", "Play or pause"], ["J K L", "Shuttle reverse, pause, forward. Press again to double the speed"], [", .", "Previous and next frame"], ["< >", "Jump one second back and forward"], ["Home End", "First and last frame"]] },
-  { title: "Arrows", rows: [["← → ↑ ↓", "With a Studio layer selected: nudge 1 px. Otherwise step 1 frame"], ["Shift + arrows", "Nudge 10 px, or step 10 frames"], ["Alt + arrows", "Nudge 1 px whatever the focus"], ["Alt+Shift+↑ ↓", "Nudge 10 px (Alt+Shift+← → steps keyframes)"]] },
+  { title: "Arrows", rows: [["← → ↑ ↓", "With a Studio layer selected: nudge 1 px. Otherwise step 1 frame"], ["Shift+arrows", "Nudge 10 px, or step 10 frames"], ["Alt+arrows", "Nudge 1 px whatever the focus"], ["Alt+Shift+↑ ↓", "Nudge 10 px (Alt+Shift+← → steps keyframes)"]] },
   { title: "Marks", rows: [["I O", "Mark in and mark out at the playhead"], ["Shift+I Shift+O", "Go to the in point, to the out point"], ["\\", "Clear the marks"], ["Alt+\\", "Loop the range"]] },
-  { title: "Markers", rows: [["M", "Add a marker at the playhead, or remove the one under it"], ["Shift+M Alt+M", "Next and previous marker"], ["double-click", "Label a marker. Drag it to move; right-click or Alt+click to delete"]] },
+  { title: "Markers", rows: [["M", "Add a marker at the playhead, or remove the one under it"], ["click", "The markers lane: add a marker at that frame"], ["Shift+M Alt+M", "Next and previous marker"], ["double-click", "Label a marker. Drag it to move; right-click or Alt+click to delete"]] },
   { title: "Sound", rows: [["U", "Mute the sound"]] },
   { title: "View", rows: [["B G", "Checkerboard and safe areas"], ["Shift+G", "Pixel grid"], ["N", "Snap to the grid, the centre, the safe margins and siblings"], ["F", "Full screen"], ["Space", "Hold Space and drag to pan the canvas"], ["Shift+0 Shift+1 Shift+2", "Fit the canvas, 100 %, 200 %"], ["Ctrl/Cmd + wheel", "Zoom the canvas around the pointer"], ["pinch", "Zoom the canvas on a trackpad or touchscreen"]] },
-  { title: "Timeline zoom", rows: [["+ - 0", "Zoom the timeline in, out, or to fit"], ["Ctrl/Cmd + wheel", "Zoom the timeline around the pointer"]] },
-  { title: "Selection", rows: [["click Shift+click", "Select a layer; add or remove one from the selection"], ["drag", "Marquee on the canvas or the timeline (Shift adds to the selection)"], ["Ctrl/Cmd+A", "Select every Studio layer"], ["Shift+Ctrl/Cmd+A", "Select none"], ["Esc", "Clear the selection, close popovers, leave the current mode"]] },
+  { title: "Timeline zoom", rows: [["+ = - 0", "Zoom the timeline in (+ or =), out (-), or to fit (0)"], ["Ctrl/Cmd + wheel", "Zoom the timeline around the pointer"]] },
+  { title: "Selection", rows: [["click Shift+click", "Select a layer; add or remove one from the selection"], ["drag", "Marquee on the canvas; Shift+drag marquees the timeline (drag alone scrubs)"], ["Ctrl/Cmd+A", "Select every Studio layer"], ["Shift+Ctrl/Cmd+A", "Select none"], ["Esc", "Clear the selection, close popovers, leave the current mode"]] },
   { title: "Arrange", rows: [["] [", "Bring forward, send backward"], ["Shift+] Shift+[", "Bring to front, send to back"]] },
   { title: "Edit", rows: [["Ctrl/Cmd+C X V", "Copy, cut, paste (16 px down and right)"], ["Ctrl/Cmd+D", "Duplicate"], ["Ctrl/Cmd+Z Shift+Ctrl/Cmd+Z Ctrl+Y", "Undo, redo, redo"], ["S", "Split the selected Studio layers at the playhead"], ["Ctrl/Cmd+S", "Save the Studio layers to the sidecar"], ["Ctrl/Cmd+E", "Open the render dialog"], ["Enter", "Edit the text of a text or badge layer"], ["Delete Backspace", "Delete the selection, or the active keyframe"]] },
   { title: "Align (2 or more layers)", rows: [["Ctrl/Cmd+Shift+arrows", "Align left, right, top, bottom"], ["Ctrl/Cmd+Shift+X Y", "Centre horizontally, vertically"], ["Ctrl/Cmd+Shift+H V", "Distribute horizontally, vertically"]] },
@@ -1002,7 +1002,10 @@ function changedProps() {
 }
 
 function sidecarPath() {
-  if (studio.state && studio.state.saved) return studio.state.saved.relative;
+  if (studio.state && studio.state.saved) {
+    const slash = app.entry.lastIndexOf("/");
+    return (slash < 0 ? "" : app.entry.slice(0, slash + 1)) + studio.state.saved.relative;
+  }
   return app.entry.replace(/\.[a-z]+$/i, "") + ".studio.json";
 }
 
@@ -1233,9 +1236,7 @@ function toggleHelp() {
   if (!dialog.hidden) {
     app.helpFocus = document.activeElement;
     renderHelp();
-    const body = $("help-body");
-    body.scrollTop = 0;
-    layoutHelpScroll();
+    $("help-body").scrollTop = 0;
     dialog.querySelector(".dialog-card").scrollIntoView({ block: "start" });
     $("help-close").focus();
   } else if (app.helpFocus && app.helpFocus.isConnected) {
@@ -1258,47 +1259,6 @@ function trapTab(event, dialog) {
   event.preventDefault();
 }
 
-function layoutHelpScroll() {
-  const body = $("help-body");
-  const track = $("help-scroll");
-  if ($("help-dialog").hidden) return;
-  const bodyRect = body.getBoundingClientRect();
-  const range = body.scrollHeight - body.clientHeight;
-  track.hidden = range <= 0;
-  if (range <= 0) return;
-  track.style.top = bodyRect.top - track.parentElement.getBoundingClientRect().top + "px";
-  track.style.height = bodyRect.height + "px";
-  const height = Math.max(24, (bodyRect.height * body.clientHeight) / body.scrollHeight);
-  track.firstChild.style.height = height + "px";
-  track.firstChild.style.top = ((body.scrollTop / range) * (bodyRect.height - height)) + "px";
-}
-
-function setupHelpScroll() {
-  const body = $("help-body");
-  const track = $("help-scroll");
-  body.addEventListener("scroll", layoutHelpScroll);
-  window.addEventListener("resize", layoutHelpScroll);
-  track.addEventListener("pointerdown", (event) => {
-    const rect = track.getBoundingClientRect();
-    const thumb = track.firstChild.getBoundingClientRect();
-    const range = body.scrollHeight - body.clientHeight;
-    const offset = event.clientY < thumb.top || event.clientY > thumb.bottom ? thumb.height / 2 : event.clientY - thumb.top;
-    const drag = (e) => { body.scrollTop = clamp((e.clientY - rect.top - offset) / (rect.height - thumb.height), 0, 1) * range; };
-    const up = () => {
-      track.classList.remove("dragging");
-      track.removeEventListener("pointermove", drag);
-      track.removeEventListener("pointerup", up);
-      track.removeEventListener("pointercancel", up);
-    };
-    track.setPointerCapture(event.pointerId);
-    track.classList.add("dragging");
-    drag(event);
-    track.addEventListener("pointermove", drag);
-    track.addEventListener("pointerup", up);
-    track.addEventListener("pointercancel", up);
-  });
-}
-
 function appendKeys(container, keys) {
   keys.split(" ").forEach((chord, index) => {
     if (index) container.appendChild(document.createTextNode(" "));
@@ -1306,10 +1266,16 @@ function appendKeys(container, keys) {
       container.appendChild(element("span", "keys-word", chord));
       return;
     }
-    const glyphs = chord.split("+").map((part) => part === "Ctrl/Cmd" ? MOD : IS_MAC && part === "Alt" ? "⌥" : part);
-    if (IS_MAC) glyphs.forEach((glyph) => container.appendChild(element("kbd", "", glyph)));
-    else container.appendChild(element("kbd", "", glyphs.join("+")));
+    container.appendChild(element("kbd", "", keyChord(chord)));
   });
+}
+
+const MAC_GLYPHS = { "Ctrl/Cmd": "⌘", Ctrl: "⌃", Alt: "⌥", Shift: "⇧", arrows: "←→↑↓", Left: "←", Right: "→", Up: "↑", Down: "↓" };
+
+function keyChord(chord) {
+  const parts = chord === "+" ? [chord] : chord.split("+");
+  if (IS_MAC) return parts.map((part) => MAC_GLYPHS[part] || part).join("");
+  return parts.map((part) => (part === "Ctrl/Cmd" ? "Ctrl" : part === "arrows" ? "←→↑↓" : part)).join("+");
 }
 
 function renderHelp() {

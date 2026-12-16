@@ -228,6 +228,39 @@ fn the_top_bar_keeps_quick_add_one_click_away() {
 }
 
 #[test]
+fn the_studio_page_carries_the_round_7_fixes() {
+    let dir = scratch("round-7");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    for hook in [
+        "occupied.has(other)",
+        "max-height: 35%",
+        "min-height: 48px",
+        "slice(0, slash + 1)) + studio.state.saved.relative",
+        "function withFocusedSync",
+        "Stop alpha",
+        "Stop colour as #RRGGBBAA",
+        "would pass the keyframe at",
+        "Distribute needs room between the outer layers",
+        "column-fill: auto",
+        "break-after: avoid",
+        "function keyChord",
+        "Shift+drag marquees the timeline",
+        "markers lane: add a marker at that frame",
+        "+ = - 0",
+        "Right-click or Alt+click it to remove it",
+        "Shadow on",
+        "#add-group .btn:not(.caret)::before",
+        "data-section=\"transform\"",
+        "function transitionProgress",
+    ] {
+        assert!(html.contains(hook), "the page needs {hook}");
+    }
+    assert!(!html.contains("help-scroll"), "the help sheet scrolls with an ordinary scrollbar");
+    server.shutdown();
+}
+
+#[test]
 fn frame_five_is_the_render_still_of_frame_five() {
     let dir = scratch("frame");
     let entry = entry_in(dir.path());

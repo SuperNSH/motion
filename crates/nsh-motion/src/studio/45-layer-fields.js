@@ -123,6 +123,8 @@ function gradientFill(id) {
   return layer && layer.fill && typeof layer.fill === "object" ? layer.fill : null;
 }
 
+const HEX_COLOR = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/;
+
 function syncGradientEditor() {
   const box = $("gradient-editor");
   const layer = primaryLayer();
@@ -136,9 +138,12 @@ function syncGradientEditor() {
   box.querySelectorAll(".gradient-stop").forEach((row, index) => {
     const stop = stops[index];
     const swatch = row.querySelector('input[type="color"]');
-    const at = row.querySelector('input[type="range"]');
+    const [at, alpha] = row.querySelectorAll('input[type="range"]');
+    const hex = row.querySelector("input.hex");
     if (active !== swatch) swatch.value = hex6(stop.color);
     if (active !== at) at.value = String(stop.at);
+    if (active !== alpha) alpha.value = String(alphaOf(stop.color));
+    if (active !== hex && hex.value !== stop.color) hex.value = stop.color;
     row.querySelector(".at").textContent = Math.round(stop.at * 100) + "%";
     row.querySelector("button").disabled = stops.length <= 2 || index === 0 || index === stops.length - 1;
   });
@@ -201,15 +206,17 @@ function renderGradientEditor(layer, open) {
   box.append(bar, angleRow);
   stops.forEach((stop, index) => {
     const row = element("div", "gradient-stop");
+    const stopColor = (color, input) => edit((fill) => {
+      const stops = sortedStops(fill);
+      const next = stops.slice();
+      next[index] = Object.assign({}, stops[index], { color });
+      return { stops: next };
+    }, input);
     const swatch = element("input");
     swatch.type = "color";
     swatch.title = "Stop colour";
-    swatch.addEventListener("input", () => edit((fill) => {
-      const stops = sortedStops(fill);
-      const next = stops.slice();
-      next[index] = Object.assign({}, stops[index], { color: withAlpha(swatch.value, alphaOf(stops[index].color)) });
-      return { stops: next };
-    }, swatch));
+    swatch.setAttribute("aria-label", "Stop colour");
+    swatch.addEventListener("input", () => stopColor(swatch.value, swatch));
     swatch.addEventListener("change", () => { delete swatch.dataset.key; });
     const at = element("input");
     at.type = "range";
@@ -217,6 +224,7 @@ function renderGradientEditor(layer, open) {
     at.max = "1";
     at.step = "0.01";
     at.title = "Stop position";
+    at.setAttribute("aria-label", "Stop position");
     at.addEventListener("input", () => edit((fill) => {
       const stops = sortedStops(fill);
       const value = Math.round(clampStopAt(stops, index, Number(at.value)) * 100) / 100;
@@ -232,9 +240,45 @@ function renderGradientEditor(layer, open) {
       if (stop) at.value = String(stop.at);
     });
     const label = element("span", "at");
+    const alpha = element("input");
+    alpha.type = "range";
+    alpha.min = "0";
+    alpha.max = "1";
+    alpha.step = "0.01";
+    alpha.title = "Stop alpha";
+    alpha.setAttribute("aria-label", "Stop alpha");
+    alpha.addEventListener("input", () => {
+      const fill = gradientFill(id);
+      const stop = fill && sortedStops(fill)[index];
+      if (stop) stopColor(withAlpha(stop.color, Number(alpha.value)), alpha);
+    });
+    alpha.addEventListener("change", () => { delete alpha.dataset.key; });
+    const hex = element("input");
+    hex.type = "text";
+    hex.className = "hex";
+    hex.spellcheck = false;
+    hex.setAttribute("aria-label", "Stop colour as #RRGGBBAA");
+    hex.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        hex.blur();
+      }
+    });
+    hex.addEventListener("change", () => {
+      const value = hex.value.trim().toLowerCase();
+      if (!HEX_COLOR.test(value)) {
+        hex.classList.add("invalid");
+        setStatus(JSON.stringify(hex.value.trim()) + " is not a #RRGGBB or #RRGGBBAA colour; the stop was not changed", "bad");
+        return;
+      }
+      hex.classList.remove("invalid");
+      stopColor(value, hex);
+      hex.value = value;
+      delete hex.dataset.key;
+    });
     const remove = iconButton("btn icon", "close", "Remove this stop");
     remove.addEventListener("click", () => edit((fill) => ({ stops: sortedStops(fill).filter((_, i) => i !== index) }), remove));
-    row.append(swatch, at, label, remove);
+    row.append(swatch, at, label, alpha, hex, remove);
     box.appendChild(row);
   });
   const add = button("btn mini gradient-add", "Add stop", "Add a colour stop in the middle of the gradient");
@@ -247,6 +291,17 @@ function renderGradientEditor(layer, open) {
   box.appendChild(add);
   syncGradientEditor();
   if (keepAddFocus) add.focus();
+}
+
+function keyframeFrameNote(layer, typed, settled, previous, next) {
+  if (typed === settled) return "";
+  const last = layer.from + layer.duration - 1;
+  const previousFrame = previous ? layer.from + previous.frame : null;
+  const nextFrame = next ? layer.from + next.frame : null;
+  if (typed > last && !(nextFrame && nextFrame <= last)) return "Frame " + typed + " is beyond " + layer.name + " (ends at " + last + "); set to " + last;
+  if (typed < layer.from && !(previousFrame && previousFrame >= layer.from)) return "Frame " + typed + " is before " + layer.name + " (starts at " + layer.from + "); set to " + layer.from;
+  const blocker = typed > settled ? nextFrame : previousFrame;
+  return "Frame " + typed + " would pass the keyframe at " + blocker + "; set to " + settled;
 }
 
 function renderKfTables(layer) {
@@ -310,6 +365,8 @@ function renderKfTables(layer) {
         }
         const rel = clamp(Math.round(typed) - layer.from, kfs[index - 1] ? kfs[index - 1].frame + 1 : 0, kfs[index + 1] ? kfs[index + 1].frame - 1 : layer.duration - 1);
         frame.value = String(layer.from + rel);
+        const note = keyframeFrameNote(layer, Math.round(typed), layer.from + rel, kfs[index - 1], kfs[index + 1]);
+        if (note) setStatus(note, "");
         studio.mutate("Keyframe", (doc) => {
           const target = doc.layers.find((item) => item.id === layer.id);
           if (target) target.keyframes[prop][index].frame = rel;

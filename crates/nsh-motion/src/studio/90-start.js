@@ -231,7 +231,6 @@ function setupControls() {
   });
   $("help").addEventListener("click", toggleHelp);
   $("help-close").addEventListener("click", toggleHelp);
-  setupHelpScroll();
   $("help-dialog").addEventListener("click", (event) => {
     if (event.target === $("help-dialog")) toggleHelp();
   });
