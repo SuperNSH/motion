@@ -39,6 +39,7 @@ function renderEdit() {
   $("copy-notice").hidden = !(studio.copiedFromTsx && studio.copiedFromTsx.size);
   form.hidden = layers.length !== 1;
   if (layers.length > 1) {
+    clearFieldErrors();
     $("multi-count").textContent = layers.length + " Studio layers selected";
     const allVisible = layers.every((layer) => layer.visible !== false);
     const anyLocked = layers.some((layer) => layer.locked);
@@ -49,11 +50,15 @@ function renderEdit() {
     return;
   }
   if (layers.length !== 1) {
+    clearFieldErrors();
     if (node) renderNodeCard(node);
     return;
   }
   const layer = layers[0];
-  if (form.dataset.layerId !== layer.id) clearFieldErrors();
+  if (form.dataset.layerId !== layer.id) {
+    clearFieldErrors();
+    setField("f-src-search", "");
+  }
   form.dataset.layerId = layer.id;
   const chip = $("f-kind");
   chip.textContent = layer.kind === "badge" ? "BDG" : layer.kind === "image" ? "IMG" : layer.kind.slice(0, 3).toUpperCase();
@@ -99,8 +104,7 @@ function renderEdit() {
     setNumber("f-headAngle", layer.headAngle === undefined ? 30 : layer.headAngle);
   }
   if (layer.kind === "image") {
-    setField("f-src-search", "");
-    renderAssetList(layer.src);
+    if (!app.playing) renderAssetList(layer.src);
     $("f-fit").value = layer.fit || "fill";
   }
   setOptionalColor("f-fill", layer.fill);
@@ -145,7 +149,7 @@ function renderEdit() {
   const measured = measuredSize(layer);
   const sizeNote = $("f-size-note");
   if (layer.kind === "badge" && measured) {
-    sizeNote.textContent = "auto (" + Math.round(measured.width) + "×" + Math.round(measured.height) + "). W and H are minimum sizes.";
+    sizeNote.textContent = "auto (" + Math.round(measured.width) + "×" + Math.round(measured.height) + ")" + (layer.maxWidth ? ": wraps at Max width" : "") + ". W and H are minimum sizes.";
     $("f-width").min = "1";
   } else if (layer.kind === "badge") {
     sizeNote.textContent = "auto size. W and H are minimum sizes.";
@@ -158,7 +162,7 @@ function renderEdit() {
     $("kf-" + prop).setAttribute("aria-pressed", String(at));
     $("kf-" + prop).title = (at ? "Remove the " : "Add a ") + prop + " keyframe at the playhead" + (kfs && kfs.length ? " (" + kfs.length + " keyframes)" : "");
   });
-  renderKfTables(layer);
+  if (!app.playing) renderKfTables(layer);
   $("f-visible").setAttribute("aria-pressed", String(layer.visible !== false));
   $("f-visible").replaceChildren(svgIcon(layer.visible === false ? "eye-off" : "eye"));
   $("f-visible").title = layer.visible === false ? "Show the layer" : "Hide the layer";
@@ -391,7 +395,11 @@ function bindTransitionFields(side) {
     if (!kind) layer["transition" + side] = null;
     else layer["transition" + side] = Object.assign({ duration: 12, easing: "easeOut" }, layer["transition" + side] || {}, { kind });
   });
-  bindNumber(prefix + "Duration", (layer, value) => { setTransitionPart(layer, side, "duration", value); });
+  bindNumber(prefix + "Duration", (layer, value, doc, input) => {
+    const duration = Math.min(value, layer.duration);
+    setTransitionPart(layer, side, "duration", duration);
+    input.value = String(duration);
+  });
   bindSelect(prefix + "Easing", "Transition", (layer, value) => { setTransitionPart(layer, side, "easing", value); });
 }
 
@@ -494,7 +502,13 @@ function setupEditForm() {
   bindNumber("f-headLength", (layer, value) => { layer.headLength = value; });
   bindNumber("f-headAngle", (layer, value) => { layer.headAngle = value; });
   bindRadio("f-align", (layer, value) => { layer.align = value; });
-  bindRadio("f-shape", (layer, value) => { layer.shape = value; }, "Shape");
+  bindRadio("f-shape", (layer, value) => {
+    layer.shape = value;
+    const stops = value !== "rect" && layer.fill && typeof layer.fill === "object" ? sortedStops(layer.fill) : [];
+    if (!stops.length) return;
+    layer.fill = stops[0].color;
+    setStatus("Gradients are for Rect and Badge; the fill is now " + hex6(stops[0].color), "ok");
+  }, "Shape");
   const text = $("f-text");
   text.addEventListener("focus", () => { delete text.dataset.key; });
   text.addEventListener("input", () => {
@@ -654,6 +668,10 @@ let rowDrag = null;
 
 function renderStudioLayers() {
   const list = $("studio-layers");
+  const active = document.activeElement;
+  const focusedRow = list.contains(active) ? active.closest(".studio-layer-row") : null;
+  const action = focusedRow ? Array.from(focusedRow.querySelectorAll(".icon-btn")).indexOf(active) : -1;
+  const focus = action >= 0 ? { id: focusedRow.dataset.layerId, action } : null;
   list.textContent = "";
   const layers = studio.doc.layers.slice().reverse();
   $("studio-empty").hidden = layers.length > 0;
@@ -728,6 +746,11 @@ function renderStudioLayers() {
   });
   const selected = list.querySelector('[aria-selected="true"]');
   if (selected && !rowDrag) selected.scrollIntoView({ block: "nearest" });
+  if (focus) {
+    const row = list.querySelector('.studio-layer-row[data-layer-id="' + focus.id + '"]');
+    const button = row && row.querySelectorAll(".icon-btn")[focus.action];
+    if (button) button.focus();
+  }
 }
 
 function setupStudioLayers() {
@@ -794,7 +817,7 @@ function renderHistoryList() {
     return;
   }
   rows.forEach((row, index) => {
-    const node = button("hist-row" + (row.redo ? " redo" : ""), "", row.redo ? "Redo " + (undo + redo - index) + " steps to after this edit" : index === undo - 1 ? "The current state" : "Undo " + (undo - 1 - index) + " steps to after this edit");
+    const node = button("hist-row" + (row.redo ? " redo" : ""), "", row.redo ? "Redo " + (index - undo + 1) + (index - undo ? " steps" : " step") + " to after this edit" : index === undo - 1 ? "The current state" : "Undo " + (undo - 1 - index) + " steps to after this edit");
     node.appendChild(element("span", "hist-index", String(index + 1)));
     if (row.redo) node.appendChild(element("span", "hist-mark", "↻"));
     node.appendChild(element("span", "hist-label", (row.label || "Edit") + (row.composition && row.composition !== app.selected ? " · " + row.composition : "")));
@@ -807,9 +830,8 @@ function renderHistoryList() {
 function historyRows(history, entries, undo, redo) {
   const labeled = history && Array.isArray(history.redoEntries) ? history.redoEntries.slice(-redo) : [];
   const unlabeled = redo - labeled.length;
-  const redoRows = [];
+  const redoRows = labeled.slice().reverse().map((entry) => ({ redo: true, label: entry.label || "Redo", composition: entry.composition }));
   for (let i = 0; i < unlabeled; i++) redoRows.push({ redo: true, label: i === unlabeled - 1 && !labeled.length ? (history.redoLabel || "Redo") : "Redo" });
-  labeled.forEach((entry) => redoRows.push({ redo: true, label: entry.label || "Redo", composition: entry.composition }));
   return entries.map((entry) => ({ label: entry.label, composition: entry.composition })).concat(redoRows);
 }
 
@@ -817,11 +839,12 @@ function jumpHistory(index) {
   const history = studio.state ? studio.state.history : null;
   if (!history) return;
   const undo = history.undo;
-  const steps = index < undo ? undo - 1 - index : history.redo - (index - undo);
+  const steps = index < undo ? undo - 1 - index : index - undo + 1;
   const direction = index < undo ? "undo" : "redo";
+  const composition = current().id;
   const walk = (left) => {
-    if (left <= 0) return;
-    historyStep(direction, (ok) => { if (ok) walk(left - 1); });
+    if (left <= 0 || current().id !== composition) return;
+    historyStep(direction, (ok) => { if (ok) walk(left - 1); }, composition);
   };
   walk(steps);
 }
@@ -862,7 +885,7 @@ function openTransitionPopover(layerId, side, anchor) {
   const below = rect.bottom + 8;
   const top = below + node.offsetHeight > window.innerHeight - 8 ? rect.top - node.offsetHeight - 8 : below;
   node.style.top = Math.max(8, top) + "px";
-  node.style.left = clamp(rect.left + rect.width / 2 - 115, 8, window.innerWidth - node.offsetWidth - 8) + "px";
+  node.style.left = clamp(rect.left + rect.width / 2 - node.offsetWidth / 2, 8, window.innerWidth - node.offsetWidth - 8) + "px";
 }
 
 function closeTransitionPopover() {
@@ -906,7 +929,7 @@ function setupTransitionPopover() {
   });
 }
 
-const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1, expanded: {}, pair: null, liveKey: null, serial: 0, rerun: false };
+const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1, expanded: {}, pair: null, liveKey: null, serial: 0, rerun: false, pollFailures: 0 };
 const ADOPTED_CHECK = "adopted";
 
 function checkBusy() { return check.state === "running" || check.state === "starting"; }
@@ -1010,11 +1033,33 @@ function scheduleCheckPoll() {
 
 function pollCheck() {
   const serial = check.serial;
-  fetch("/api/check/status", { cache: "no-store" }).then((response) => response.json()).then((status) => {
+  fetch("/api/check/status", { cache: "no-store" }).then((response) => {
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    return response.json();
+  }).then((status) => {
+    check.pollFailures = 0;
     if (serial !== check.serial) return;
     showCheck(status);
     if (check.state === "running") scheduleCheckPoll();
-  }, () => {});
+  }, () => {
+    check.pollFailures++;
+    check.timer = setTimeout(pollCheck, Math.min(500 * Math.pow(2, check.pollFailures), 8000));
+  });
+}
+
+function pollRender() {
+  clearTimeout(app.renderTimer);
+  fetch("/api/render/status", { cache: "no-store" }).then((response) => {
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    return response.json();
+  }).then((status) => {
+    app.renderPollFailures = 0;
+    showRender(status);
+    if (status.state === "running") app.renderTimer = setTimeout(pollRender, RENDER_POLL_MS);
+  }, () => {
+    app.renderPollFailures = (app.renderPollFailures || 0) + 1;
+    if (app.renderStatus && app.renderStatus.state === "running") app.renderTimer = setTimeout(pollRender, Math.min(400 * Math.pow(2, app.renderPollFailures), 8000));
+  });
 }
 
 function showCheck(status) {
@@ -1074,28 +1119,38 @@ function varyingDigitsLabel(items) {
   return shape.map((part, index) => (index % 2 === 0 || tokens.every((parts) => parts[index] === part)) ? part : "N").join("");
 }
 
+function findingFrames(finding) {
+  if (finding.frame === null || finding.frame === undefined) return { first: Infinity, last: -Infinity };
+  const range = finding.frames && typeof finding.frames.start === "number" ? finding.frames : null;
+  return { first: range ? range.start : finding.frame, last: range ? range.end : finding.frame };
+}
+
 function groupFindings(findings) {
   const groups = [];
   findings.forEach((finding) => {
     const base = (finding.code || "") + "\n" + (finding.message || "") + "\n" + digitFree(finding.node);
     const label = finding.node || "";
-    let group = groups.find((candidate) => candidate.base === base && (candidate.anchor === label || samePlace(candidate.region, finding.region)));
+    let group = groups.find((candidate) => candidate.base === base && (candidate.anchor === label || samePlace(candidate.lastRegion, finding.region)));
     if (!group) {
       let key = base;
       for (let copy = 2; groups.some((candidate) => candidate.key === key); copy++) key = base + "\n" + copy;
-      group = { base, key, anchor: label, node: label, region: finding.region, message: finding.message || "", severity: finding.severity || "info", items: [] };
+      group = { base, key, anchor: label, node: label, region: finding.region, lastRegion: finding.region, message: finding.message || "", severity: finding.severity || "info", items: [] };
       groups.push(group);
     }
     group.items.push(finding);
+    group.lastRegion = finding.region || group.lastRegion;
   });
   groups.forEach((group) => {
     group.node = varyingDigitsLabel(group.items);
-    group.first = Math.min.apply(null, group.items.map((item) => (item.frame === null || item.frame === undefined ? Infinity : item.frame)));
-    group.last = Math.max.apply(null, group.items.map((item) => (item.frame === null ? -Infinity : item.frame)));
+    const spans = group.items.map(findingFrames);
+    group.first = Math.min.apply(null, spans.map((span) => span.first));
+    group.last = Math.max.apply(null, spans.map((span) => span.last));
+    group.count = spans.reduce((total, span) => total + Math.max(0, span.last - span.first + 1), 0);
   });
   groups.sort((a, b) => a.first - b.first);
   return groups;
 }
+
 
 function filteredFindings() {
   const severity = $("qa-severity").value;
@@ -1120,7 +1175,7 @@ function renderFindings() {
     return;
   }
   if (!busy && check.state !== "done" && !check.findings.length) {
-    list.appendChild(element("p", "note", "Run the check to list problems."));
+    list.appendChild(element("p", "note", "Run the check to list problems. Findings are grouped by node and problem; click one to seek to its frame and highlight the node."));
     return;
   }
   const groups = groupFindings(filteredFindings());
@@ -1140,7 +1195,7 @@ function renderFindings() {
     head.appendChild(msg);
     head.appendChild(element("span", "where", group.first === Infinity ? "" : "frames " + group.first + "–" + group.last));
     head.appendChild(element("span", "node", group.node || "frame"));
-    head.appendChild(element("span", "count", group.items.length + (expanded ? " ▾" : " ▸")));
+    head.appendChild(element("span", "count", group.count + (expanded ? " ▾" : " ▸")));
     head.addEventListener("click", () => {
       jumpToFinding(group.items[0]);
       check.expanded[group.key] = !check.expanded[group.key];
@@ -1150,8 +1205,9 @@ function renderFindings() {
     if (expanded) {
       const items = element("div", "finding-item-list");
       group.items.forEach((finding) => {
-        const row = button("finding-item", "", "Seek to frame " + finding.frame);
-        row.appendChild(element("span", "", "frame " + finding.frame));
+        const span = findingFrames(finding);
+        const row = button("finding-item", "", "Seek to frame " + span.first);
+        row.appendChild(element("span", "", span.first === span.last ? "frame " + span.first : "frames " + span.first + "–" + span.last));
         if (finding.fix) row.appendChild(element("span", "", "Fix: " + finding.fix));
         row.addEventListener("click", () => jumpToFinding(finding));
         items.appendChild(row);
@@ -1162,22 +1218,21 @@ function renderFindings() {
   });
 }
 
-function jumpToFinding(finding) {
+function jumpToFinding(finding, frame) {
   if (!finding) return;
-  const hasFrame = finding.frame !== null && finding.frame !== undefined;
-  const region = finding.region && hasFrame ? { x: finding.region.x, y: finding.region.y, w: finding.region.width, h: finding.region.height, frame: finding.frame } : null;
+  const target = frame === undefined ? finding.frame : frame;
+  const hasFrame = target !== null && target !== undefined;
+  const region = finding.region && hasFrame ? { x: finding.region.x, y: finding.region.y, w: finding.region.width, h: finding.region.height, frame: target } : null;
   if (hasFrame) {
     pause();
-    seek(finding.frame);
+    seek(target);
   }
   const layer = finding.node ? studio.doc.layers.find((item) => item.name === finding.node) : null;
-  if (layer) {
+  if (layer) selectStudio([layer.id], layer.id);
+  else if (finding.node) app.pendingNodeName = finding.node;
+  if (!region && finding.node) {
     setTab("layers");
-    selectStudio([layer.id], layer.id);
-  } else if (finding.node) {
-    app.pendingNodeName = finding.node;
-    setTab("layers");
-    loadLayers();
+    if (!layer) loadLayers();
   }
   app.qaRegion = region;
   showHighlight();
@@ -1251,6 +1306,9 @@ function exportVideo() {
     $("render-size").value = "1";
     $("render-custom").hidden = true;
     $("render-output").value = "out/" + comp.id + "-studio.mp4";
+    $("render-width").value = String(comp.width);
+    $("render-height").value = String(comp.height);
+    app.renderCustom = true;
     app.renderFor = comp.id;
   }
   syncRenderCodec();
@@ -1446,14 +1504,6 @@ function showRenderError(message) {
   $("qa-render-status").className = "status wrap bad";
 }
 
-function pollRender() {
-  clearTimeout(app.renderTimer);
-  fetch("/api/render/status", { cache: "no-store" }).then((response) => response.json()).then((status) => {
-    showRender(status);
-    if (status.state === "running") app.renderTimer = setTimeout(pollRender, RENDER_POLL_MS);
-  }, () => {});
-}
-
 function showRender(status) {
   app.renderStatus = status;
   if (status.state === "failed") markCodecMissing(status.codec, String(status.error || ""));
@@ -1502,11 +1552,17 @@ function syncFormWithState() {
     app.formKey = key;
     app.propsError = null;
     buildForm(fields);
-    buildStylePresets(fields);
+    syncThemeReset(fields);
   }
-  renderStylePresets();
+  refreshFormControls();
   markModifiedFields();
   applyPropsSearch();
+}
+
+function refreshFormControls() {
+  document.querySelectorAll("#props-form .field").forEach((row) => {
+    if (row.sync) row.sync(valueAt(JSON.parse(row.dataset.path)));
+  });
 }
 
 function styleEnumPath(fields, path) {
@@ -1524,40 +1580,11 @@ function styleEnumPath(fields, path) {
   return null;
 }
 
-function buildStylePresets(fields) {
-  const select = $("style-presets");
-  const wrap = $("style-presets-wrap");
-  select.textContent = "";
+function syncThemeReset(fields) {
   const path = styleEnumPath(fields, []);
-  if (!path) {
-    wrap.hidden = true;
-    $("reset-theme").hidden = true;
-    delete select.dataset.path;
-    return;
-  }
-  wrap.hidden = false;
-  const definition = path.reduce((holder, name) => (holder && holder.fields ? holder.fields[name] : null), { fields });
-  const theme = themePaths(fields, path);
+  const theme = path ? themePaths(fields, path) : [];
   $("reset-theme").hidden = !theme.length;
   $("reset-theme").dataset.paths = JSON.stringify(theme);
-  (definition.values || []).forEach((value) => {
-    const option = element("option", "", humanize(String(value)));
-    option.value = String(value);
-    select.appendChild(option);
-  });
-  select.dataset.path = JSON.stringify(path);
-  select.addEventListener("change", () => {
-    setAt(path, select.value);
-    setStatus("Style: " + humanize(select.value), "ok");
-  });
-  renderStylePresets();
-}
-
-function renderStylePresets() {
-  const select = $("style-presets");
-  if (!select.dataset.path) return;
-  const value = valueAt(JSON.parse(select.dataset.path));
-  select.value = value === undefined ? "" : String(value);
 }
 
 function leafPaths(fields, path, out) {
@@ -1608,7 +1635,9 @@ function fieldRow(name, definition, path) {
   if (definition.description) row.appendChild(element("p", "field-note", definition.description));
   let value = valueAt(path);
   if (value === undefined) value = definition.default;
-  row.appendChild(controlFor(definition, value, path));
+  const control = controlFor(definition, value, path, humanize(name));
+  row.sync = control.sync;
+  row.appendChild(control.node);
   return row;
 }
 
@@ -1633,17 +1662,17 @@ function applyPropsSearch() {
   });
 }
 
-function controlFor(definition, value, path) {
+function controlFor(definition, value, path, label) {
   const wrap = element("div", "control");
   const commit = (next) => { setAt(path, next); };
   switch (definition.type) {
-    case "number": return numberControl(wrap, definition, value === undefined ? 0 : value, commit, humanize(path[path.length - 1]));
-    case "boolean": return booleanControl(wrap, value === true, commit);
-    case "enum": return enumControl(wrap, definition, value, commit);
-    case "color": return colorControl(wrap, value, commit, humanize(path[path.length - 1]));
-    case "string": return stringControl(wrap, definition, value === undefined ? "" : value, commit);
-    case "array": return arrayControl(definition, Array.isArray(value) ? value : [], commit);
-    default: return jsonControl(wrap, value === undefined ? null : value, commit);
+    case "number": return numberControl(wrap, definition, value === undefined ? 0 : value, commit, label);
+    case "boolean": return booleanControl(wrap, value === true, commit, label);
+    case "enum": return enumControl(wrap, definition, value, commit, label);
+    case "color": return colorControl(wrap, value, commit, label);
+    case "string": return stringControl(wrap, definition, value === undefined ? "" : value, commit, label);
+    case "array": return arrayControl(definition, Array.isArray(value) ? value : [], commit, label);
+    default: return jsonControl(wrap, value === undefined ? null : value, commit, label);
   }
 }
 
@@ -1666,6 +1695,7 @@ function numberControl(wrap, definition, value, commit, label) {
   if (typeof definition.min === "number") number.min = String(definition.min);
   if (typeof definition.max === "number") number.max = String(definition.max);
   number.value = String(value);
+  number.setAttribute("aria-label", label);
   slider.addEventListener("input", () => {
     number.value = slider.value;
     commit(Number(slider.value));
@@ -1693,37 +1723,56 @@ function numberControl(wrap, definition, value, commit, label) {
       number.blur();
     }
   });
+  const sync = (next) => {
+    if (typeof next !== "number" || !Number.isFinite(next)) return;
+    low = Math.min(low, next);
+    high = Math.max(high, next);
+    slider.min = String(low);
+    slider.max = String(high);
+    if (document.activeElement !== slider) slider.value = String(next);
+    if (document.activeElement !== number && number.value !== String(next)) number.value = String(next);
+  };
   wrap.appendChild(slider);
   wrap.appendChild(number);
-  return wrap;
+  return { node: wrap, sync };
 }
 
-function booleanControl(wrap, value, commit) {
+function booleanControl(wrap, value, commit, label) {
   const box = element("input");
   box.type = "checkbox";
   box.checked = value;
+  box.setAttribute("aria-label", label);
   const state = element("span", "value", value ? "on" : "off");
   box.addEventListener("change", () => {
     state.textContent = box.checked ? "on" : "off";
     commit(box.checked);
   });
+  const sync = (next) => {
+    box.checked = next === true;
+    state.textContent = box.checked ? "on" : "off";
+  };
   wrap.appendChild(box);
   wrap.appendChild(state);
-  return wrap;
+  return { node: wrap, sync };
 }
 
-function enumControl(wrap, definition, value, commit) {
+function enumControl(wrap, definition, value, commit, label) {
   const select = element("select");
+  select.setAttribute("aria-label", label);
   const options = Array.isArray(definition.values) ? definition.values : [];
   options.forEach((option) => {
-    const node = element("option", "", String(option));
+    const node = element("option", "", humanize(String(option)));
     node.value = String(option);
     select.appendChild(node);
   });
   select.value = options.indexOf(value) >= 0 ? String(value) : String(options[0]);
   select.addEventListener("change", () => { commit(select.value); });
+  const sync = (next) => {
+    const text = next === undefined ? "" : String(next);
+    if (Array.from(select.options).some((option) => option.value === text)) select.value = text;
+  };
   wrap.appendChild(select);
-  return wrap;
+  return { node: wrap, sync };
 }
 
 const CSS_NAMED_COLORS = new Set("transparent aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen".split(" "));
@@ -1847,6 +1896,7 @@ function colorControl(wrap, value, commit, label) {
   const text = typeof value === "string" ? value : "";
   const swatch = element("input");
   swatch.type = "color";
+  swatch.setAttribute("aria-label", label);
   const hex = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(text);
   swatch.disabled = !hex;
   if (hex) swatch.value = text.slice(0, 7).toLowerCase();
@@ -1858,11 +1908,22 @@ function colorControl(wrap, value, commit, label) {
   alpha.className = "alpha";
   alpha.value = String(alphaOf(text));
   alpha.title = "Alpha";
+  alpha.setAttribute("aria-label", label + " alpha");
   alpha.disabled = !hex;
   const field = element("input");
   field.type = "text";
   field.value = text;
   field.spellcheck = false;
+  field.setAttribute("aria-label", label);
+  const show = (next) => {
+    const value8 = /^#[0-9a-fA-F]{8}$/.test(next);
+    const hex = /^#[0-9a-fA-F]{6}$/.test(next) || value8;
+    swatch.disabled = !hex;
+    alpha.disabled = !hex;
+    if (hex) swatch.value = next.slice(0, 7).toLowerCase();
+    if (document.activeElement !== alpha) alpha.value = String(value8 ? alphaOf(next) : 1);
+    if (document.activeElement !== field && field.value !== next) field.value = next;
+  };
   swatch.addEventListener("input", () => {
     field.value = withAlpha(swatch.value, Number(alpha.value));
     commit(field.value);
@@ -1879,22 +1940,18 @@ function colorControl(wrap, value, commit, label) {
       return;
     }
     showFieldError(field, null);
-    const value8 = /^#[0-9a-fA-F]{8}$/.test(value);
-    const value6 = /^#[0-9a-fA-F]{6}$/.test(value);
-    swatch.disabled = !(value6 || value8);
-    alpha.disabled = !(value6 || value8);
-    if (value6 || value8) swatch.value = value.slice(0, 7).toLowerCase();
-    if (value8) alpha.value = String(alphaOf(value));
+    show(value);
     commit(value);
   });
   wrap.appendChild(swatch);
   wrap.appendChild(alpha);
   wrap.appendChild(field);
-  return wrap;
+  return { node: wrap, sync: show };
 }
 
-function stringControl(wrap, definition, value, commit) {
+function stringControl(wrap, definition, value, commit, label) {
   const field = element(definition.multiline ? "textarea" : "input");
+  field.setAttribute("aria-label", label);
   if (definition.multiline) {
     field.className = "prose";
     field.rows = typeof definition.rows === "number" ? definition.rows : 4;
@@ -1905,11 +1962,15 @@ function stringControl(wrap, definition, value, commit) {
   if (typeof definition.maxLength === "number") field.maxLength = definition.maxLength;
   field.spellcheck = false;
   field.addEventListener("input", () => { commit(field.value); });
+  const sync = (next) => {
+    const text = next === undefined ? "" : String(next);
+    if (document.activeElement !== field && field.value !== text) field.value = text;
+  };
   wrap.appendChild(field);
-  return wrap;
+  return { node: wrap, sync };
 }
 
-function arrayControl(definition, items, commit) {
+function arrayControl(definition, items, commit, label) {
   const list = element("div", "list");
   const itemDefinition = definition.items || { type: "string" };
   const maxItems = typeof definition.maxItems === "number" ? definition.maxItems : Infinity;
@@ -1922,10 +1983,12 @@ function arrayControl(definition, items, commit) {
     list.textContent = "";
     current.forEach((item, index) => {
       const line = element("div", "list-item");
-      line.appendChild(itemEditor(itemDefinition, item, (next) => {
+      const editor = itemEditor(itemDefinition, item, (next) => {
         current[index] = next;
         commit(current.slice());
-      }));
+      });
+      editor.setAttribute("aria-label", label + " item " + (index + 1));
+      line.appendChild(editor);
       const remove = element("button", "btn icon", "x");
       remove.type = "button";
       remove.setAttribute("aria-label", "Remove item " + (index + 1));
@@ -1948,7 +2011,12 @@ function arrayControl(definition, items, commit) {
   draw();
   const wrap = element("div", "control");
   wrap.appendChild(list);
-  return wrap;
+  const sync = (next) => {
+    if (!Array.isArray(next) || list.contains(document.activeElement)) return;
+    current.splice(0, current.length, ...next);
+    draw();
+  };
+  return { node: wrap, sync };
 }
 
 function defaultItem(definition) {
@@ -1994,8 +2062,9 @@ function itemEditor(definition, item, commit) {
   return area;
 }
 
-function jsonControl(wrap, value, commit) {
+function jsonControl(wrap, value, commit, label) {
   const area = element("textarea");
+  area.setAttribute("aria-label", label);
   area.value = JSON.stringify(value, null, 2);
   area.spellcheck = false;
   area.addEventListener("change", () => {
@@ -2006,6 +2075,9 @@ function jsonControl(wrap, value, commit) {
       area.classList.add("invalid");
     }
   });
+  const sync = (next) => {
+    if (document.activeElement !== area) area.value = JSON.stringify(next === undefined ? null : next, null, 2);
+  };
   wrap.appendChild(area);
-  return wrap;
+  return { node: wrap, sync };
 }

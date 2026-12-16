@@ -1,7 +1,6 @@
 const MAX_EDITS_BYTES = 2 * 1024 * 1024 - 4096;
 const NUDGE_RESET_MS = 500;
 const WIRE_DEFAULTS = { blend: "normal", blur: 0, backdropBlur: 0, fontStyle: "normal", textTransform: "none", textDecoration: "none", starPoints: 5, starInner: 0.45, headLength: 24, headAngle: 30, fit: "fill" };
-const TEXT_LABELS = ["Edit Text", "Font", "Text", "Badge", "Add background", "Remove background"];
 const refusedFields = new Set();
 
 const studio = {
@@ -12,13 +11,14 @@ const studio = {
   pending: null,
   scheduled: false,
   nudges: new Map(),
-  loading: false,
   measured: {},
   orphaned: [],
   clipboard: null,
   provisional: null,
   copiedFromTsx: null,
-  lastPost: null
+  lastPost: null,
+  docComposition: null,
+  load: null
 };
 
 function editsVersion() { return studio.state ? studio.state.version : 0; }
@@ -38,9 +38,10 @@ function newLayerId() {
 }
 
 function defaultLayer(kind, box) {
+  const frames = Math.max(1, Math.round(fps()));
   const base = {
     id: newLayerId(), kind, name: kind.charAt(0).toUpperCase() + kind.slice(1), visible: true, locked: false,
-    from: app.frame, duration: Math.max(1, Math.round(fps())), x: box.x, y: box.y, width: box.width, height: box.height,
+    from: Math.min(app.frame, Math.max(0, duration() - frames)), duration: frames, x: box.x, y: box.y, width: box.width, height: box.height,
     rotation: 0, opacity: 1, scale: 1, shadow: null, keyframes: {}, transitionIn: null, transitionOut: null
   };
   if (kind === "shape") {
@@ -142,6 +143,26 @@ function presetMenuItems(group) {
   return ADD_PRESETS[group].map((preset) => ({ label: preset.label, disabled: preset.image && app.imageOk === false, action: () => addPreset(group, preset) }));
 }
 
+function addImageLayer() {
+  if (!contractReady()) {
+    setStatus("Image layers need a newer server", "bad", true);
+    return;
+  }
+  if (app.imageOk === false) {
+    setStatus("This server does not accept image layers", "bad", true);
+    return;
+  }
+  const c = current();
+  if (!c) return;
+  const box = { x: Math.round(c.width / 2) - 240, y: Math.round(c.height / 2) - 135, width: 480, height: 270 };
+  withImages((images) => {
+    const src = images[0] ? images[0].path : "";
+    const layer = addLayer("image", box, { src, fit: "contain" }, !src);
+    if (!layer) return;
+    setStatus(src ? layer.name + " uses " + src + ". Pick another file in the inspector." : "No images in the project yet. Add png, jpg, webp or gif files next to the entry, then Refresh the list.", src ? "ok" : "");
+  });
+}
+
 function cloneLayer(layer, id, doc) {
   const copy = copyObject(layer);
   copy.id = id;
@@ -236,9 +257,13 @@ function wireLayer(layer) {
 }
 
 function wireDocument(doc) {
-  const out = { layers: doc.layers.map(wireLayer) };
+  const out = { layers: doc.layers.filter((layer) => !isImagePlaceholder(layer)).map(wireLayer) };
   if (doc.markers && doc.markers.length) out.markers = doc.markers;
   return out;
+}
+
+function isImagePlaceholder(layer) {
+  return !!layer && layer.kind === "image" && !layer.src && !!studio.provisional && studio.provisional.id === layer.id;
 }
 
 studio.beginGesture = (prefix) => prefix + ":" + (++studio.serial);
@@ -258,12 +283,12 @@ studio.mutate = (label, mutate, coalesce) => {
     const pending = studio.provisional;
     studio.provisional = null;
     if (layerById(pending.id)) {
-      studio.pending = { label: pending.label, coalesce: pending.key };
+      studio.pending = { label: pending.label, coalesce: pending.key, composition: studio.docComposition };
       postEdits();
     }
   }
   mutate(studio.doc);
-  studio.pending = { label, coalesce: coalesce || null };
+  studio.pending = { label, coalesce: coalesce || null, composition: studio.docComposition };
   if (!studio.scheduled) {
     studio.scheduled = true;
     requestAnimationFrame(() => {
@@ -340,16 +365,30 @@ function flushEdits() {
   }
 }
 
+function editPayload(pending, composition, doc) {
+  return JSON.stringify({ composition, document: wireDocument(doc), label: pending.label, coalesce: pending.coalesce });
+}
+
+function detachEdits() {
+  flushEdits();
+  if (studio.pending && studio.docComposition) studio.pending.payload = editPayload(studio.pending, studio.docComposition, studio.doc);
+  studio.doc = { layers: [], markers: [] };
+  studio.docComposition = null;
+}
+
 function postEdits() {
   if (studio.inflight) return;
   const pending = studio.pending;
   if (!pending) return;
-  const c = current();
-  if (!c) return;
+  const composition = pending.composition || studio.docComposition;
+  if (!composition) {
+    loadEdits();
+    return;
+  }
   studio.pending = null;
-  const payload = JSON.stringify({ composition: c.id, document: wireDocument(studio.doc), label: pending.label, coalesce: pending.coalesce });
+  const payload = pending.payload || editPayload(pending, composition, studio.doc);
   if (payload.length > MAX_EDITS_BYTES) {
-    setStatus("The document is too large to send (" + Math.round(payload.length / 1024) + " KB)", "bad", true);
+    rollbackEdits("The document is too large to send (" + Math.round(payload.length / 1024) + " KB)", JSON.parse(payload).document);
     return;
   }
   const controller = new AbortController();
@@ -393,10 +432,10 @@ function rollbackEdits(message, refused) {
   if (sel.ids.some((id) => !ids.has(id))) selectStudio(sel.ids.filter((id) => ids.has(id)), ids.has(sel.primary) ? sel.primary : null);
   if (activeDiamond && !layerById(activeDiamond.id)) setActiveDiamond(null);
   detectRefusedFeature(message);
-  markRefusedField(message, refused);
   setStatus(message, "bad", true);
   logClientError(message);
   afterEdit();
+  markRefusedField(message, refused);
 }
 
 function detectRefusedFeature(message) {
@@ -409,13 +448,21 @@ function detectFeatures(document) {
 }
 
 function markRefusedField(message, refused) {
-  const match = /layers\[(\d+)\]\.([A-Za-z]+)/.exec(message);
+  const match = /layers\[(\d+)\]\.keyframes\.([A-Za-z]+)(?:\[(\d+)\])?(?:\.([A-Za-z]+))?|layers\[(\d+)\]\.([A-Za-z]+)/.exec(message);
   if (!match || !refused) return;
-  const layer = refused.layers[Number(match[1])];
+  const layer = refused.layers[Number(match[1] || match[5])];
   if (!layer) return;
-  const field = $(FIELD_INPUTS[match[2]] || "f-" + match[2]);
-  if (!field || sel.primary !== layer.id) return;
-  const input = field.tagName === "INPUT" ? field : field.querySelector("input") || field;
+  let input;
+  if (match[2]) {
+    const table = document.querySelector('.kf-table[data-prop="' + match[2] + '"]');
+    if (!table) return;
+    const field = match[4] || "value";
+    input = table.querySelector('[data-field="' + field + '"][data-row="' + (match[3] || "0") + '"]') || table.querySelector('[data-field="' + field + '"]');
+  } else {
+    const field = $(FIELD_INPUTS[match[6]] || "f-" + match[6]);
+    input = field && (field.tagName === "INPUT" ? field : field.querySelector("input") || field);
+  }
+  if (!input || sel.primary !== layer.id) return;
   showFieldError(input, message);
   refusedFields.add(input);
   setTab("edit");
@@ -434,14 +481,13 @@ function clearFieldErrors() {
 
 function applyMeasured() {
   if (!studio.measured || !studio.lastPost) return;
-  const textSized = TEXT_LABELS.includes(studio.lastPost.label);
   const changes = [];
   studio.doc.layers.forEach((layer) => {
     if (locallySized(layer)) return;
     const measured = studio.measured[layer.id];
     if (!measured || !(measured.width > 0) || !(measured.height > 0)) return;
     if (layer.kind === "badge" && (Math.round(measured.width) !== layer.width || Math.round(measured.height) !== layer.height)) changes.push({ layer, width: Math.round(measured.width), height: Math.round(measured.height) });
-    else if (layer.kind === "text" && textSized && Math.round(measured.height) !== layer.height) changes.push({ layer, width: layer.width, height: Math.round(measured.height) });
+    else if (layer.kind === "text" && Math.round(measured.height) !== layer.height) changes.push({ layer, width: layer.width, height: Math.round(measured.height) });
   });
   if (!changes.length) return;
   studio.mutate("Auto size", (doc) => {
@@ -456,8 +502,14 @@ function applyMeasured() {
 }
 
 function applyEdits(state, replace, posted) {
+  if (posted && state.composition !== app.selected) {
+    loadEdits();
+    if (studio.pending && !studio.inflight && !studio.scheduled) postEdits();
+    return;
+  }
   const previousVersion = editsVersion();
   studio.state = state;
+  studio.docComposition = state.composition;
   studio.measured = state.measured && typeof state.measured === "object" ? state.measured : {};
   studio.orphaned = Array.isArray(state.orphaned) ? state.orphaned : [];
   if (!posted) studio.lastPost = null;
@@ -483,6 +535,7 @@ function applyEdits(state, replace, posted) {
   ensureFrame();
   applyMeasured();
   afterEdit();
+  if (studio.pending && !studio.inflight && !studio.scheduled) postEdits();
   renderHistoryList();
   renderOrphans();
   liveCheck();
@@ -506,14 +559,15 @@ function updateSaveDot() {
   $("save-edits").querySelector(".dot").hidden = !studio.state || !studio.state.dirty;
 }
 
-function historyStep(direction, done) {
+function historyStep(direction, done, composition) {
   closeInlineEditor(true);
   setActiveDiamond(null);
   closeTransitionPopover();
   whenEditsIdle(() => {
     const c = current();
     if (!c) return;
-    fetch("/api/edits/" + direction, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(contractReady() ? { composition: c.id } : {}), cache: "no-store" }).then((response) => {
+    const pinned = composition || c.id;
+    fetch("/api/edits/" + direction, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(contractReady() ? { composition: pinned } : {}), cache: "no-store" }).then((response) => {
       return response.json().then((body) => ({ ok: response.ok, body }));
     }).then((reply) => {
       if (!reply.ok) {
@@ -538,14 +592,20 @@ function historyStep(direction, done) {
 
 function loadEdits() {
   const c = current();
-  if (!c || studio.loading) return Promise.resolve();
-  studio.loading = true;
-  return fetch("/api/edits?composition=" + encodeURIComponent(c.id), { cache: "no-store" }).then((response) => response.json()).then((state) => {
-    studio.loading = false;
+  if (!c) return Promise.resolve();
+  if (studio.load) {
+    if (studio.load.composition === c.id) return studio.load.promise;
+    studio.load.controller.abort();
+  }
+  const controller = new AbortController();
+  const promise = fetch("/api/edits?composition=" + encodeURIComponent(c.id), { cache: "no-store", signal: controller.signal }).then((response) => response.json()).then((state) => {
+    if (studio.load && studio.load.controller === controller) studio.load = null;
     if (state && typeof state.version === "number" && state.composition === c.id) applyEdits(state, true);
   }, () => {
-    studio.loading = false;
+    if (studio.load && studio.load.controller === controller) studio.load = null;
   });
+  studio.load = { composition: c.id, controller, promise };
+  return promise;
 }
 
 function afterEdit() {

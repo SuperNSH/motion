@@ -16,11 +16,11 @@
     <div id="entry" class="entry"></div>
     <div class="topbar-tools">
       <div class="group" role="group" aria-label="Tools">
-        <button class="btn tool" type="button" id="tool-select" aria-pressed="true" title="Select, move, resize and rotate (V)"><span class="key">V</span>Select</button>
-        <button class="btn tool" type="button" id="tool-text" aria-pressed="false" title="Add text: click or drag on the canvas (T)"><span class="key">T</span>Text</button>
-        <button class="btn tool" type="button" id="tool-shape" aria-pressed="false" title="Add a shape: click or drag on the canvas (R)"><span class="key">R</span>Shape</button>
-        <button class="btn tool" type="button" id="tool-hand" aria-pressed="false" title="Pan the canvas (H), or hold Space and drag"><span class="key">H</span>Hand</button>
-        <button class="btn tool" type="button" id="tool-razor" aria-pressed="false" title="Split a Studio layer at the playhead (C)"><span class="key">C</span>Razor</button>
+        <button class="btn tool" type="button" id="tool-select" aria-pressed="true" title="Select, move, resize and rotate (V)"><span class="key">V</span><span class="tool-label">Select</span></button>
+        <button class="btn tool" type="button" id="tool-text" aria-pressed="false" title="Add text: click or drag on the canvas (T)"><span class="key">T</span><span class="tool-label">Text</span></button>
+        <button class="btn tool" type="button" id="tool-shape" aria-pressed="false" title="Add a shape: click or drag on the canvas (R)"><span class="key">R</span><span class="tool-label">Shape</span></button>
+        <button class="btn tool" type="button" id="tool-hand" aria-pressed="false" title="Pan the canvas (H), or hold Space and drag"><span class="key">H</span><span class="tool-label">Hand</span></button>
+        <button class="btn tool" type="button" id="tool-razor" aria-pressed="false" title="Split a Studio layer at the playhead (C)"><span class="key">C</span><span class="tool-label">Razor</span></button>
       </div>
       <div class="group" role="group" aria-label="Add" id="add-group">
         <div class="split">
@@ -32,6 +32,7 @@
           <button class="btn icon caret" type="button" id="add-shape-menu" aria-label="Shape presets" title="Card, glass card, arrow, line, logo">▾</button>
         </div>
         <button class="btn" type="button" id="add-badge" title="Add a badge layer at the playhead"><span class="label">Badge</span></button>
+        <button class="btn" type="button" id="add-image" title="Add an image layer with the first image of the project, or pick one"><span class="label">Image</span></button>
       </div>
       <div class="group" role="group" aria-label="History">
         <button class="btn" type="button" id="undo" title="Undo (⌘Z)"><span class="label">Undo</span></button>
@@ -50,7 +51,7 @@
     <button class="btn" type="button" id="copy-tsx" title="Copy the Studio layers as TSX"><span class="label">Copy TSX</span></button>
     <button class="btn primary" type="button" id="export-mp4" title="Render this composition with the Studio layers to an MP4 (⌘E)">Export MP4</button>
     <button class="btn icon" type="button" id="help" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
-    <button class="btn icon" type="button" id="topbar-more" aria-label="More actions" aria-haspopup="menu" title="Add a layer, save or copy the TSX">…</button>
+    <button class="btn icon" type="button" id="topbar-more" aria-label="More actions" aria-haspopup="menu" title="Save or copy the TSX">…</button>
   </header>
   <div class="workspace">
     <section class="preview">
@@ -137,7 +138,8 @@
         <div id="panel-edit" class="panel" role="tabpanel">
           <div id="edit-empty" class="empty-state">
             <p>Nothing selected.</p>
-            <p class="note">Click a Studio layer on the canvas or in the timeline, or add one with + Text, + Shape or + Badge. The Text and Shape tools place a layer where you click or drag.</p>
+            <p class="note">Click a Studio layer on the canvas or in the timeline, or add one with + Text, + Shape, + Badge or + Image. The Text and Shape tools place a layer where you click or drag.</p>
+            <p id="edit-shortcuts" class="note shortcuts"></p>
           </div>
           <p id="copy-notice" class="notice" hidden>The original node still paints underneath; hide it in the TSX to see only this layer.</p>
           <div id="edit-multi" class="card" hidden>
@@ -411,9 +413,6 @@
             <button class="btn" type="button" id="save-props" title="Write these props to a JSON file in the project">Save props</button>
           </div>
           <p id="props-status" class="status"></p>
-          <label class="f" id="style-presets-wrap" hidden>Style preset
-            <select id="style-presets"></select>
-          </label>
           <form id="props-form" class="props-form" autocomplete="off"></form>
           <p id="props-empty" class="note" hidden>This composition declares no props schema, so its props are not editable here.</p>
         </div>
@@ -442,10 +441,10 @@
           </div>
         </div>
         <div id="panel-qa" class="panel" role="tabpanel" hidden>
-          <section class="card">
+          <section class="card qa-check">
             <div class="card-head"><h3>Check</h3><span id="qa-state" class="status"></span></div>
-            <div class="grid2 qa-options">
-              <label class="f">Every
+            <div class="qa-options">
+              <label class="f inline">Every
                 <select id="qa-every">
                   <option value="1">Frame</option>
                   <option value="2">2 frames</option>
@@ -453,7 +452,8 @@
                   <option value="1s">Second</option>
                 </select>
               </label>
-              <label class="f">Safe area
+              <label class="f inline" title="Captions must stay inside this share of the frame height">Caption zone %<input id="qa-caption" type="number" min="1" max="99" step="1" value="20"></label>
+              <label class="f inline">Safe area
                 <select id="qa-safe">
                   <option value="off">Off</option>
                   <option value="action">Action</option>
@@ -461,12 +461,13 @@
                   <option value="both" selected>Action and title</option>
                 </select>
               </label>
-              <label class="f" title="Captions must stay inside this share of the frame height">Caption zone %<input id="qa-caption" type="number" min="1" max="99" step="1" value="20"></label>
               <label class="check"><input id="qa-live" type="checkbox"> Live</label>
             </div>
             <div class="row">
               <button class="btn" type="button" id="qa-run" title="Check frames for contrast, safe-area and caption problems">Run check</button>
               <button class="btn" type="button" id="qa-cancel" hidden>Cancel</button>
+              <span class="spacer"></span>
+              <button class="btn" type="button" id="qa-copy" title="Copy the findings as JSON">Copy as JSON</button>
             </div>
             <div class="row qa-tools">
               <select id="qa-severity" class="select" aria-label="Severity filter">
@@ -482,23 +483,18 @@
                 <option value="contrast">Contrast</option>
                 <option value="other">Other</option>
               </select>
-              <span class="spacer"></span>
-              <button class="btn" type="button" id="qa-copy" title="Copy the findings as JSON">Copy as JSON</button>
             </div>
-            <p class="note">Findings are grouped by node and problem. Click one to seek to its frame and highlight the node.</p>
-            <div id="qa-findings" class="qa-findings"></div>
+            <div id="qa-findings" class="qa-findings" title="Findings are grouped by node and problem. Click one to seek to its frame and highlight the node."></div>
           </section>
-          <section class="card">
+          <section class="card qa-export">
             <div class="card-head"><h3>Export</h3></div>
             <div class="row">
               <button class="btn primary" type="button" id="render-open" title="Render this composition with the Studio layers (⌘E)">Render…</button>
               <a id="qa-download" class="btn" href="#" download hidden>Download</a>
+              <button class="btn" type="button" id="render" title="Copy the nsh-motion render command for this composition, its props and its Studio sidecar">Copy command</button>
+              <a id="still" class="btn" href="#" download title="Download this frame as a PNG still">Still</a>
             </div>
             <p id="qa-render-status" class="status wrap"></p>
-            <div class="row">
-              <button class="btn" type="button" id="render" title="Copy the nsh-motion render command for this composition, its props and its Studio sidecar">Copy render command</button>
-              <a id="still" class="btn" href="#" download>Download still</a>
-            </div>
           </section>
         </div>
       </div>
@@ -518,13 +514,13 @@
       </div>
     </aside>
   </div>
-  <div id="dock-splitter" class="dock-splitter" role="separator" aria-orientation="horizontal" aria-label="Resize the timeline" title="Drag to resize the timeline"></div>
+  <div id="dock-splitter" class="dock-splitter" role="separator" aria-orientation="horizontal" aria-label="Resize the timeline" tabindex="0" title="Drag or use the up and down arrows to resize the timeline"></div>
   <footer class="dock" id="dock">
     <div class="transport">
       <button class="btn" type="button" id="start" title="Jump to the start (Home)">Start</button>
-      <button class="btn" type="button" id="prev" title="Previous frame (, or Left)">Prev</button>
+      <button class="btn" type="button" id="prev" title="Previous frame (,)">Prev</button>
       <button class="btn wide" type="button" id="play" title="Play or pause (Space). J and L shuttle, K pauses.">Play</button>
-      <button class="btn" type="button" id="next" title="Next frame (. or Right)">Next</button>
+      <button class="btn" type="button" id="next" title="Next frame (.)">Next</button>
       <button class="btn" type="button" id="end" title="Jump to the end (End)">End</button>
       <span class="sep"></span>
       <button class="btn" type="button" id="loop" aria-pressed="false" title="Loop the range (Alt+\)">Loop</button>

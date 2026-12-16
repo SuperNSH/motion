@@ -1605,7 +1605,7 @@ pub(crate) fn overlay_each(
 }
 
 fn empty_text(layer: &Layer) -> bool {
-    layer.kind == Kind::Text && layer.text.as_ref().is_none_or(|text| text.text.is_empty())
+    layer.kind.has_text() && layer.text.as_ref().is_none_or(|text| text.text.is_empty())
 }
 
 pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTextEngine) -> Option<Placed> {
@@ -2463,7 +2463,7 @@ fn layer_jsx(
     let mut box_props = Vec::new();
     let shape = layer.shape.unwrap_or(Shape::Rect);
     let rect = layer.kind == Kind::Shape && shape == Shape::Rect;
-    if rect || layer.kind == Kind::Badge {
+    if rect || (layer.kind == Kind::Badge && !empty_text(layer)) {
         let style = layer.box_style.as_ref().expect("a box");
         match style.fill.as_ref() {
             Some(Fill::Solid(color)) => box_props.push(format!("backgroundColor: \"{}\"", color.hex())),
@@ -2489,7 +2489,7 @@ fn layer_jsx(
                 .push(format!("backdropFilter: \"blur({}px)\"", num(layer.backdrop_blur * CSS_BLUR_RADIUS_PER_SIGMA)));
         }
     }
-    if layer.kind == Kind::Badge {
+    if layer.kind == Kind::Badge && !empty_text(layer) {
         box_props.push(format!("padding: {}", num(layer.padding.unwrap_or(0.0))));
         if let Some(max_width) = layer.text.as_ref().and_then(|text| text.max_width) {
             box_props.push(format!("maxWidth: {}", num(max_width)));
@@ -3203,6 +3203,30 @@ mod tests {
         ] {
             assert_eq!(parse_hide(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_badge_with_empty_text_paints_nothing_in_the_overlay_and_the_tsx() {
+        let (fonts, engine) = engine();
+        let doc = document(vec![
+            json!({ "id": "l_1", "kind": "badge", "name": "Hollow", "text": "" }),
+            json!({ "id": "l_2", "kind": "badge", "name": "Label", "text": "NEW" }),
+        ]);
+        let both = overlay_of(&doc, 0, 1.0, &engine);
+        let painted: Vec<&str> = kinds(&both).into_iter().filter(|kind| !matches!(*kind, "save" | "restore")).collect();
+        assert_eq!(painted, ["fill-rrect", "text"], "only the badge with text paints");
+        let labelled = document(vec![json!({ "id": "l_2", "kind": "badge", "name": "Label", "text": "NEW" })]);
+        assert_eq!(
+            paint(&both, &fonts),
+            paint(&overlay_of(&labelled, 0, 1.0, &engine), &fonts),
+            "the empty badge leaves no box"
+        );
+        let tsx = to_tsx(&doc, 320, 180, &engine);
+        let hollow = tsx.split("function Layer_Hollow").nth(1).unwrap().split("function Layer_Label").next().unwrap();
+        assert!(
+            hollow.contains(r#"{""}"#) && !hollow.contains("backgroundColor") && !hollow.contains("padding"),
+            "{hollow}"
+        );
     }
 
     #[test]

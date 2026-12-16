@@ -119,6 +119,10 @@ function pointInLayer(layer, px, py, frame) {
   return inBox;
 }
 
+function layersUnder(point) {
+  return studio.doc.layers.some((layer) => layer.visible !== false && pointInLayer(layer, point.x, point.y, app.frame));
+}
+
 function lineWidth(layer) { return layer.stroke && layer.strokeWidth > 0 ? layer.strokeWidth : 4; }
 function headLength(layer) { return layer.headLength === undefined ? 24 : layer.headLength; }
 
@@ -203,6 +207,12 @@ function selectStudio(ids, primary, options) {
   const reveal = !options || options.reveal !== false;
   sel.ids = ids.filter((id) => layerById(id));
   sel.primary = primary && sel.ids.includes(primary) ? primary : sel.ids[sel.ids.length - 1] || null;
+  const placeholder = studio.provisional ? layerById(studio.provisional.id) : null;
+  if (isImagePlaceholder(placeholder) && !sel.ids.includes(placeholder.id)) {
+    studio.provisional = null;
+    discardProvisionalLayer(placeholder.id);
+    return;
+  }
   if (!sel.ids.length) setActiveDiamond(null);
   if (sel.ids.length) {
     app.selectedNode = null;
@@ -1033,6 +1043,8 @@ function layoutInlineEditor() {
   area.style.letterSpacing = layer.letterSpacing * f + "px";
   area.style.lineHeight = layer.fontSize * layer.lineHeight * f + "px";
   area.style.textAlign = layer.align;
+  area.style.textTransform = layer.textTransform || "none";
+  area.style.textDecoration = layer.textDecoration || "none";
   area.style.whiteSpace = layer.kind === "badge" && !layer.maxWidth ? "pre" : "pre-wrap";
   area.style.color = layer.color ? layer.color.slice(0, 7) : "#ffffff";
   area.style.background = layer.kind === "badge" && layer.fill ? layer.fill : "transparent";
@@ -1583,7 +1595,7 @@ function setupPreview() {
     const point = canvasPoint(event);
     const hit = pointInCanvas(point) ? hitLayer(point) : null;
     if (hit && (hit.kind === "text" || hit.kind === "badge")) openInlineEditor(hit.id);
-    else if (!hit) setZoom("fit");
+    else if (!pointInCanvas(point) || !layersUnder(point)) setZoom("fit");
   });
   viewport.addEventListener("contextmenu", (event) => {
     if (app.picking || event.target.closest("#inline-editor")) return;

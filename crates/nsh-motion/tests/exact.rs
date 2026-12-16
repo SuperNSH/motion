@@ -217,6 +217,17 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
 }
 
 #[test]
+fn the_top_bar_keeps_quick_add_one_click_away() {
+    let dir = scratch("top-bar");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    for hook in ["id=\"add-text\"", "id=\"add-shape\"", "id=\"add-badge\"", "id=\"add-image\""] {
+        assert!(html.contains(hook), "quick add needs {hook}");
+    }
+    server.shutdown();
+}
+
+#[test]
 fn frame_five_is_the_render_still_of_frame_five() {
     let dir = scratch("frame");
     let entry = entry_in(dir.path());

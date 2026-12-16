@@ -21,18 +21,10 @@ function setupTools() {
     const layer = addLayer("badge", null, null, true);
     if (layer) openInlineEditor(layer.id);
   });
+  $("add-image").addEventListener("click", addImageLayer);
   $("topbar-more").addEventListener("click", (event) => {
     event.stopPropagation();
     openMenu($("topbar-more"), [
-      { title: "Add text" },
-      { label: "Text", action: () => $("add-text").click() },
-      ...ADD_PRESETS.text.map((preset) => ({ label: preset.label, action: () => addPreset("text", preset) })),
-      { title: "Add shape" },
-      { label: "Rect", action: () => addLayer("shape", null) },
-      ...ADD_PRESETS.shape.map((preset) => ({ label: preset.label, disabled: preset.image && app.imageOk === false, action: () => addPreset("shape", preset) })),
-      { title: "Layers" },
-      { label: "Badge", action: () => $("add-badge").click() },
-      { separator: true },
       { label: "Save", hint: hintFor(MOD + "+S"), action: saveEdits },
       { label: "Copy TSX", action: copyTsx }
     ]);
@@ -40,6 +32,7 @@ function setupTools() {
   $("add-text").prepend(svgIcon("text"));
   $("add-shape").prepend(svgIcon("shape"));
   $("add-badge").prepend(svgIcon("badge"));
+  $("add-image").prepend(svgIcon("image"));
   $("copy-tsx").prepend(svgIcon("copy"));
   $("undo").prepend(svgIcon("undo"));
   $("redo").prepend(svgIcon("redo"));
@@ -123,6 +116,9 @@ function setupControls() {
   $("tl-film").addEventListener("click", toggleFilmstrip);
   $("composition").addEventListener("change", (event) => {
     pause();
+    closeInlineEditor(true);
+    closeTransitionPopover();
+    detachEdits();
     app.epoch++;
     app.selected = event.currentTarget.value;
     app.pan = { x: 0, y: 0 };
@@ -132,10 +128,8 @@ function setupControls() {
     app.hideLayer = null;
     resetLayers();
     setActiveDiamond(null);
-    closeTransitionPopover();
     closeMenu();
     selectStudio([], null);
-    closeInlineEditor(true);
     app.defaults = schemaDefaults(app.compositions.find((item) => item.id === app.selected));
     app.formKey = null;
     app.dockPinned = false;
@@ -165,7 +159,6 @@ function setupControls() {
     confirmDialog("Reset every prop?", "All props go back to their defaults. This cannot be undone.", "Reset").then((ok) => {
       if (!ok) return;
       app.values = copyObject(app.defaults);
-      app.formKey = null;
       app.serverProps = {};
       syncFormWithState();
       app.pendingProps = copyObject(app.values);
@@ -181,6 +174,7 @@ function setupControls() {
       path.forEach((key) => { fallback = fallback && typeof fallback === "object" ? fallback[key] : undefined; });
       if (fallback !== undefined) setAt(path, copyObject(fallback));
     });
+    syncFormWithState();
     setStatus("Theme reset to defaults", "ok");
   });
   $("render-close").addEventListener("click", closeRender);
@@ -298,6 +292,7 @@ function setupControls() {
     head.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
+        event.stopPropagation();
         toggle();
       }
     });
@@ -316,10 +311,21 @@ function setupControls() {
 
 function setupDock() {
   const splitter = $("dock-splitter");
+  splitter.addEventListener("keydown", (event) => {
+    if (!/^Arrow(Up|Down|Left|Right)$/.test(event.key)) return;
+    event.preventDefault();
+    const by = (event.shiftKey ? 40 : 10) * (event.key === "ArrowUp" || event.key === "ArrowLeft" ? 1 : -1);
+    app.dockPinned = true;
+    app.dockHeight = Math.round(clamp(timelineHeight() + by, 120, window.innerHeight - 240));
+    document.documentElement.style.setProperty("--dock", app.dockHeight + "px");
+    storeValue("studio.dock", app.dockHeight);
+    applyDockHeight();
+    layoutCanvas();
+  });
   splitter.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
     const startY = event.clientY;
-    const startHeight = $("timeline").getBoundingClientRect().height;
+    const startHeight = timelineHeight();
     splitter.setPointerCapture(event.pointerId);
     splitter.classList.add("dragging");
     const wasPinned = app.dockPinned;
@@ -344,6 +350,10 @@ function setupDock() {
     splitter.addEventListener("pointerup", up);
     splitter.addEventListener("pointercancel", up);
   });
+}
+
+function timelineHeight() {
+  return $("timeline").getBoundingClientRect().height;
 }
 
 function timelineContentHeight() {
@@ -373,6 +383,7 @@ function start() {
   app.dockHeight = dock >= 120 ? dock : null;
   app.dockPinned = false;
   app.timecodeMode = storedValue("studio.timecode", "tc");
+  $("edit-shortcuts").textContent = "T adds text · R adds a shape · " + MOD + "+E exports";
   if (performance.setResourceTimingBufferSize) performance.setResourceTimingBufferSize(20000);
   applyDockHeight();
   setupTools();
@@ -393,9 +404,15 @@ function start() {
   setConsoleOpen(storedFlag("studio.console", false));
   document.addEventListener("keydown", onKey);
   document.addEventListener("keyup", onKeyUp);
+  window.addEventListener("blur", () => {
+    app.spaceHeld = false;
+    app.spaceArmed = false;
+    $("viewport").classList.remove("space");
+  });
   setInterval(() => { if (!document.hidden) refreshState(); }, STATE_POLL_MS);
   refreshState().then(connect, connect);
   loadEdits();
+  pollCheck();
 }
 
 start();

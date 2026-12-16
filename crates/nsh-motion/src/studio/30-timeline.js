@@ -272,6 +272,7 @@ function tsxHeadRow(count) {
     $("tl").classList.toggle("tsx-collapsed", app.tsxCollapsed);
     label.classList.toggle("collapsed", app.tsxCollapsed);
     applyDockHeight();
+    drawWaves();
   });
   label.classList.toggle("collapsed", app.tsxCollapsed);
   row.appendChild(label);
@@ -424,6 +425,7 @@ function updateStudioRow(row, layer) {
   const clip = row.querySelector(".clip");
   clip.classList.toggle("selected", selected);
   clip.classList.toggle("inactive", !layerActive(layer, app.frame));
+  clip.style.setProperty("--kind", kindColor(layer.kind));
   clip.style.left = layer.from * ppf + "px";
   clip.style.width = Math.max(4, layer.duration * ppf) + "px";
   clip.title = layer.name + ": frames " + layer.from + " to " + (layer.from + layer.duration - 1) + (layer.locked ? " (locked)" : "");
@@ -434,9 +436,25 @@ function updateStudioRow(row, layer) {
   syncKeyframeLanes(row, layer);
 }
 
+const BADGE_FALLBACK_WIDTH = 126;
+const CLIP_PADDING = 10;
+const BADGE_GAP = 20;
+const MIN_NAME_ROOM = 48;
+
 function fitClipName(clip) {
-  const badges = clip.querySelectorAll(".transition-badge").length;
-  clip.classList.toggle("compact", clip.clientWidth < 80 + badges * 56);
+  const layer = layerById(clip.dataset.layerId);
+  const badges = Array.from(clip.querySelectorAll(".transition-badge"));
+  const laidOut = clip.clientWidth > 0;
+  const width = (badge) => (laidOut ? badge.offsetWidth : BADGE_FALLBACK_WIDTH);
+  const side = (name) => badges.find((badge) => badge.classList.contains(name));
+  const inBadge = side("in");
+  const outBadge = side("out");
+  const left = inBadge ? width(inBadge) + BADGE_GAP : CLIP_PADDING;
+  const right = outBadge ? width(outBadge) + BADGE_GAP : CLIP_PADDING;
+  clip.style.paddingLeft = inBadge ? left + "px" : "";
+  clip.style.paddingRight = outBadge ? right + "px" : "";
+  const total = laidOut ? clip.clientWidth : layer ? Math.max(4, layer.duration * pxPerFrame()) : 0;
+  clip.classList.toggle("compact", total - left - right < MIN_NAME_ROOM);
 }
 
 function handle(side, layer) {

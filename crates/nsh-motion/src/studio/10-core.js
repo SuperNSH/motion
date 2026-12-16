@@ -46,16 +46,16 @@ const IS_MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || "");
 const MOD = IS_MAC ? "⌘" : "Ctrl";
 const HOTKEYS = [
   { title: "Tools", rows: [["V", "Select"], ["T", "Text"], ["R", "Shape"], ["H", "Hand"], ["C", "Razor"], ["Y", "Inspect: click the frame to select a composition layer"]] },
-  { title: "Transport", rows: [["Space", "Play or pause. Hold Space and drag to pan the canvas"], ["J K L", "Shuttle reverse, pause, forward. Press again to double the speed"], [", .", "Previous and next frame"], ["< >", "Jump one second back and forward"], ["Home End", "First and last frame"]] },
+  { title: "Transport", rows: [["Space", "Play or pause"], ["J K L", "Shuttle reverse, pause, forward. Press again to double the speed"], [", .", "Previous and next frame"], ["< >", "Jump one second back and forward"], ["Home End", "First and last frame"]] },
   { title: "Arrows", rows: [["← → ↑ ↓", "With a Studio layer selected: nudge 1 px. Otherwise step 1 frame"], ["Shift + arrows", "Nudge 10 px, or step 10 frames"], ["Alt + arrows", "Nudge 1 px whatever the focus"], ["Alt+Shift+↑ ↓", "Nudge 10 px (Alt+Shift+← → steps keyframes)"]] },
   { title: "Marks", rows: [["I O", "Mark in and mark out at the playhead"], ["Shift+I Shift+O", "Go to the in point, to the out point"], ["\\", "Clear the marks"], ["Alt+\\", "Loop the range"]] },
   { title: "Markers", rows: [["M", "Add a marker at the playhead, or remove the one under it"], ["Shift+M Alt+M", "Next and previous marker"], ["double-click", "Label a marker. Drag it to move; right-click or Alt+click to delete"]] },
   { title: "Sound", rows: [["U", "Mute the sound"]] },
-  { title: "View", rows: [["B G", "Checkerboard and safe areas"], ["Shift+G", "Pixel grid"], ["N", "Snap to the grid, the centre, the safe margins and siblings"], ["F", "Full screen"], ["Shift+0 Shift+1 Shift+2", "Fit the canvas, 100 %, 200 %"], ["Ctrl/Cmd + wheel", "Zoom the canvas around the pointer"], ["pinch", "Zoom the canvas on a trackpad or touchscreen"]] },
+  { title: "View", rows: [["B G", "Checkerboard and safe areas"], ["Shift+G", "Pixel grid"], ["N", "Snap to the grid, the centre, the safe margins and siblings"], ["F", "Full screen"], ["Space", "Hold Space and drag to pan the canvas"], ["Shift+0 Shift+1 Shift+2", "Fit the canvas, 100 %, 200 %"], ["Ctrl/Cmd + wheel", "Zoom the canvas around the pointer"], ["pinch", "Zoom the canvas on a trackpad or touchscreen"]] },
   { title: "Timeline zoom", rows: [["+ - 0", "Zoom the timeline in, out, or to fit"], ["Ctrl/Cmd + wheel", "Zoom the timeline around the pointer"]] },
   { title: "Selection", rows: [["click Shift+click", "Select a layer; add or remove one from the selection"], ["drag", "Marquee on the canvas or the timeline (Shift adds to the selection)"], ["Ctrl/Cmd+A", "Select every Studio layer"], ["Shift+Ctrl/Cmd+A", "Select none"], ["Esc", "Clear the selection, close popovers, leave the current mode"]] },
   { title: "Arrange", rows: [["] [", "Bring forward, send backward"], ["Shift+] Shift+[", "Bring to front, send to back"]] },
-  { title: "Edit", rows: [["Ctrl/Cmd+C X V", "Copy, cut, paste (16 px down and right)"], ["Ctrl/Cmd+D", "Duplicate"], ["Ctrl/Cmd+Z Shift+Ctrl/Cmd+Z Ctrl+Y", "Undo, redo, redo"], ["S", "Split the selected Studio layers at the playhead"], ["Ctrl/Cmd+S", "Save the Studio layers to the sidecar"], ["Ctrl/Cmd+E", "Open the render dialog"], ["Enter", "Edit the text of a text or badge layer"], ["Delete", "Delete the selection, or the active keyframe"]] },
+  { title: "Edit", rows: [["Ctrl/Cmd+C X V", "Copy, cut, paste (16 px down and right)"], ["Ctrl/Cmd+D", "Duplicate"], ["Ctrl/Cmd+Z Shift+Ctrl/Cmd+Z Ctrl+Y", "Undo, redo, redo"], ["S", "Split the selected Studio layers at the playhead"], ["Ctrl/Cmd+S", "Save the Studio layers to the sidecar"], ["Ctrl/Cmd+E", "Open the render dialog"], ["Enter", "Edit the text of a text or badge layer"], ["Delete Backspace", "Delete the selection, or the active keyframe"]] },
   { title: "Align (2 or more layers)", rows: [["Ctrl/Cmd+Shift+arrows", "Align left, right, top, bottom"], ["Ctrl/Cmd+Shift+X Y", "Centre horizontally, vertically"], ["Ctrl/Cmd+Shift+H V", "Distribute horizontally, vertically"]] },
   { title: "Keyframes", rows: [["Alt+Shift+← →", "Previous and next keyframe of the primary layer"], ["click drag", "Activate a diamond; drag it to move"], ["Delete Esc", "Delete the active keyframe; clear the active diamond"]] },
   { title: "Help", rows: [["?", "Show or hide this list"]] },
@@ -245,11 +245,11 @@ const app = {
   frameError: null, shownKey: null, flights: [], frameCache: new Map(), epoch: 0, retryAt: 0, retryTimer: null, unavailableSince: 0,
   hideLayer: null, fontFaces: {},
   audioKey: null, soundOk: true, anchorFrame: 0, anchorTime: 0, lastTick: 0, schedule: 0,
-  console: [], consoleTotal: 0, consoleSeenTexts: new Set(), consoleOpen: false, consoleCleared: 0, consoleFilter: "", consoleKey: null, clientConsole: [],
+  console: [], consoleSeenTexts: new Set(), consoleOpen: false, consoleCleared: 0, consoleFilter: "", consoleKey: null, clientConsole: [],
   tab: "edit", pickerKey: null, timecodeMode: "tc",
   urlProps: null, urlFrame: null, urlComposition: null, scrubbing: null, statusTimer: null, stickyStatus: false, qaRegion: null,
   tool: "select", spaceHeld: false, spaceArmed: false, spaceDragged: false, point: null, tsxCollapsed: false, dockHeight: null,
-  backdropOk: null, propsError: null
+  backdropOk: null, propsError: null, helpFocus: null
 };
 
 function current() {
@@ -527,6 +527,7 @@ function setPlaying(on) {
   if (!on) {
     app.schedule++;
     loadLayers();
+    if (app.tab === "edit") renderEdit();
   }
   syncAudio();
   updateTransport();
@@ -688,6 +689,7 @@ function updatePlayhead() {
   const scroll = $("tl-scroll");
   const visibleLeft = scroll.scrollLeft + LABEL_WIDTH;
   const visibleRight = scroll.scrollLeft + scroll.clientWidth - 24;
+  if (!(scroll.clientWidth > 0)) return;
   if (!app.suppressPlayheadScroll && (x > visibleRight || x < visibleLeft)) {
     scroll.scrollLeft = app.playing ? x - scroll.clientWidth * 0.3 : x < visibleLeft ? x - LABEL_WIDTH - 24 : x - scroll.clientWidth + 48;
   }
@@ -1112,7 +1114,6 @@ function applyState(next) {
   app.compositions = next.compositions || [];
   app.stateError = next.error || null;
   app.console = next.console || [];
-  app.consoleTotal = next.consoleTotal || 0;
   if (Array.isArray(next.fonts) && next.fonts.length) app.fonts = BUNDLED_FAMILIES.concat(next.fonts.filter((family) => !BUNDLED_FAMILIES.includes(family)));
   const newProps = next.props || {};
   const wanted = app.pendingProps;
@@ -1230,12 +1231,31 @@ function toggleHelp() {
   const dialog = $("help-dialog");
   dialog.hidden = !dialog.hidden;
   if (!dialog.hidden) {
+    app.helpFocus = document.activeElement;
     renderHelp();
     const body = $("help-body");
     body.scrollTop = 0;
     layoutHelpScroll();
     dialog.querySelector(".dialog-card").scrollIntoView({ block: "start" });
+    $("help-close").focus();
+  } else if (app.helpFocus && app.helpFocus.isConnected) {
+    app.helpFocus.focus();
+    app.helpFocus = null;
   }
+}
+
+function focusables(dialog) {
+  return Array.from(dialog.querySelectorAll("button, a[href], input, select, textarea, [tabindex]:not([tabindex=\"-1\"])")).filter((node) => !node.disabled && node.offsetParent !== null);
+}
+
+function trapTab(event, dialog) {
+  const nodes = focusables(dialog);
+  if (!nodes.length) return;
+  const index = nodes.indexOf(document.activeElement);
+  if (event.shiftKey && index <= 0) nodes[nodes.length - 1].focus();
+  else if (!event.shiftKey && index === nodes.length - 1) nodes[0].focus();
+  else return;
+  event.preventDefault();
 }
 
 function layoutHelpScroll() {
@@ -1335,10 +1355,14 @@ function onKey(event) {
   const guarded = isTextEntry(target) && !inline;
   const base = baseKey(event);
   if (base === "Space" && event.repeat) {
-    if (!guarded || inline) event.preventDefault();
+    if (!isTextEntry(target)) event.preventDefault();
     return;
   }
-  if (event.key === "Escape" && document.fullscreenElement) document.exitFullscreen();
+  if (event.key === "Escape" && document.fullscreenElement) {
+    document.exitFullscreen();
+    event.preventDefault();
+    return;
+  }
   if (!$("menu").hidden) {
     event.preventDefault();
     if (base === "Escape") closeMenu();
@@ -1352,6 +1376,8 @@ function onKey(event) {
     if (base === "Escape") {
       closeTopMostModal();
       event.preventDefault();
+    } else if (base === "Tab") {
+      trapTab(event, $(modal));
     } else if (base === "?" && modal === "help-dialog" && !guarded) {
       toggleHelp();
       event.preventDefault();
@@ -1359,7 +1385,7 @@ function onKey(event) {
       if (base === "S") saveEdits();
       else exportVideo();
       event.preventDefault();
-    } else if (!inside) event.preventDefault();
+    } else if (!inside && base !== "F5" && !event.metaKey && !event.ctrlKey) event.preventDefault();
     return;
   }
   if (handleModifierKey(event, guarded, inline)) {
@@ -1435,7 +1461,7 @@ function plainKey(event, target) {
     case "Delete":
     case "Backspace": deleteSelection(); return true;
     case "Enter":
-      if (!hasStudioSelection()) return false;
+      if (!hasStudioSelection() || (target && target.closest("button, a, [role=button], [role=option]"))) return false;
       if (!openInlineEditor()) setStatus("Select a text or badge layer to edit its text", "");
       return true;
     case "Escape": return escapeTopMost();
