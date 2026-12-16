@@ -427,6 +427,11 @@ function clearRefusedFields() {
   refusedFields.clear();
 }
 
+function clearFieldErrors() {
+  refusedFields.clear();
+  $("edit-form").querySelectorAll(".invalid").forEach((input) => showFieldError(input, null));
+}
+
 function applyMeasured() {
   if (!studio.measured || !studio.lastPost) return;
   const textSized = TEXT_LABELS.includes(studio.lastPost.label);

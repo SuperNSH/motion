@@ -314,7 +314,7 @@
               <legend>Shadow</legend>
               <label class="check"><input id="f-shadow" type="checkbox"> Shadow</label>
               <div id="f-shadow-fields" class="grid2">
-                <div class="f"><span class="f-label">Color</span>
+                <div class="f span2"><span class="f-label">Color</span>
                   <div class="color-row"><input id="f-shadowColor" type="color" aria-label="Shadow color"><input id="f-shadowColor-alpha" class="alpha" type="range" min="0" max="1" step="0.01" aria-label="Shadow alpha"><input id="f-shadowColor-hex" type="text" spellcheck="false" aria-label="Shadow color as #RRGGBBAA"></div>
                 </div>
                 <label class="f">X<input id="f-shadowX" type="number" step="1"></label>
@@ -642,18 +642,21 @@
           <label><input type="radio" name="render-quality" value="draft"> Draft</label>
         </div>
         <label for="render-size">Size</label>
-        <div class="row">
-          <select id="render-size">
-            <option value="1">Full size</option>
-            <option value="0.5">Half size</option>
-            <option value="0.25">Quarter size</option>
-            <option value="custom">Custom…</option>
-          </select>
-          <span id="render-custom" class="row" hidden>
-            <input id="render-width" type="number" min="2" step="2" aria-label="Width in pixels" title="Width in pixels, an even number">
-            <span>×</span>
-            <input id="render-height" type="number" min="2" step="2" aria-label="Height in pixels" title="Height in pixels, an even number">
-          </span>
+        <div class="stack">
+          <div class="row">
+            <select id="render-size">
+              <option value="1">Full size</option>
+              <option value="0.5">Half size</option>
+              <option value="0.25">Quarter size</option>
+              <option value="custom">Custom…</option>
+            </select>
+            <span id="render-custom" class="row" hidden>
+              <input id="render-width" type="number" min="2" step="2" aria-label="Width in pixels" title="Width in pixels, an even number">
+              <span>×</span>
+              <input id="render-height" type="number" min="2" step="2" aria-label="Height in pixels" title="Height in pixels, an even number">
+            </span>
+          </div>
+          <span id="render-size-label" class="field-note" aria-live="polite"></span>
         </div>
         <span>Audio</span>
         <div class="choices"><label class="check"><input id="render-mute" type="checkbox"> Mute audio</label></div>

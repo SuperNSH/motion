@@ -988,18 +988,23 @@ function diamondEnd(event) {
   }
 }
 
-function openKfPopover(anchorNode) {
-  const node = $("kp-popover");
+function fillKfPopover() {
   const layer = activeDiamond ? layerById(activeDiamond.id) : null;
   const kf = layer && activeDiamond ? findKeyframe(layer, activeDiamond) : null;
-  if (!kf) return;
-  kfPopover.key = studio.beginGesture("kf-edit");
+  if (!kf) return false;
   $("kp-title").textContent = activeDiamond.prop + " keyframe";
   $("kp-frame").value = String(layer.from + kf.frame);
   $("kp-frame").min = "0";
   $("kp-frame").max = String(duration() - 1);
   $("kp-value").value = String(Math.round(kf.value * 100) / 100);
   $("kp-easing").value = kf.easing || "linear";
+  return true;
+}
+
+function openKfPopover(anchorNode) {
+  const node = $("kp-popover");
+  if (!fillKfPopover()) return;
+  kfPopover.key = studio.beginGesture("kf-edit");
   node.hidden = false;
   const rect = anchorNode.getBoundingClientRect();
   const above = rect.top - node.offsetHeight - 10;
@@ -1079,6 +1084,10 @@ function stepKeyframe(direction) {
   setActiveDiamond({ id: layer.id, prop, frame: rel });
   pause();
   seek(next);
+  if (!$("kp-popover").hidden) {
+    if (fillKfPopover()) kfPopover.key = studio.beginGesture("kf-edit");
+    else closeKfPopover();
+  }
 }
 
 function setupKfPopover() {

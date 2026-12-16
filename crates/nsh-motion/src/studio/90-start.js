@@ -195,6 +195,19 @@ function setupControls() {
   });
   $("render-size").addEventListener("change", () => {
     $("render-custom").hidden = $("render-size").value !== "custom";
+    syncRenderSizeLabel();
+  });
+  ["width", "height"].forEach((side) => {
+    const input = $("render-" + side);
+    input.addEventListener("input", () => {
+      deriveRenderSize(side);
+      syncRenderSizeLabel();
+    });
+    input.addEventListener("change", () => {
+      const value = Number(input.value);
+      if (value > 0) input.value = String(Math.round(value));
+      syncRenderSizeLabel();
+    });
   });
   $("render-output").addEventListener("input", () => {
     const status = app.renderStatus;

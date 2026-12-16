@@ -249,7 +249,7 @@ const app = {
   tab: "edit", pickerKey: null, timecodeMode: "tc",
   urlProps: null, urlFrame: null, urlComposition: null, scrubbing: null, statusTimer: null, stickyStatus: false, qaRegion: null,
   tool: "select", spaceHeld: false, spaceArmed: false, spaceDragged: false, point: null, tsxCollapsed: false, dockHeight: null,
-  backdropOk: null
+  backdropOk: null, propsError: null
 };
 
 function current() {
@@ -370,6 +370,10 @@ function requestFrame(frame, scale, key, currentFlight, sink) {
   app.flights.push(flight);
   if (currentFlight) flight.spinner = setTimeout(() => { if (app.flights.includes(flight)) $("spinner").hidden = false; }, SPINNER_MS);
   fetch(url, { cache: "no-store", signal: controller.signal }).then((response) => {
+    if (response.status === 204) {
+      app.retryAt = Date.now() + SUPERSEDED_MS;
+      return null;
+    }
     if (response.ok) return response.blob();
     return response.json().catch(() => null).then((body) => {
       if (controller.signal.aborted) return null;
@@ -438,10 +442,6 @@ function updateCaching() {
 
 function frameFailed(flight, error) {
   if (flight.epoch !== app.epoch || flight.version !== app.version || flight.selected !== app.selected) return;
-  if (error.code === "ERR_EXACT_SUPERSEDED") {
-    app.retryAt = Date.now() + SUPERSEDED_MS;
-    return;
-  }
   if (error.code === "ERR_EXACT_UNAVAILABLE") {
     const now = Date.now();
     if (!app.unavailableSince) app.unavailableSince = now;
@@ -474,6 +474,7 @@ function renderError() {
   $("error").hidden = !error;
   $("error-code").textContent = error ? error.code : "";
   $("error-message").textContent = error ? error.message : "";
+  markPropsError(error);
   renderCodeFrame(error && error.frame ? error.frame : null);
   $("empty").hidden = app.shownKey !== null || !!error;
 }
@@ -1350,6 +1351,9 @@ function onKey(event) {
     const passes = inside && guarded && (event.metaKey || event.ctrlKey) && (base === "S" || base === "E");
     if (base === "Escape") {
       closeTopMostModal();
+      event.preventDefault();
+    } else if (base === "?" && modal === "help-dialog" && !guarded) {
+      toggleHelp();
       event.preventDefault();
     } else if (passes) {
       if (base === "S") saveEdits();

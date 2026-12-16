@@ -229,6 +229,7 @@ svg { display: block; flex: none; }
 .field.modified .field-name::after { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--mark); margin-left: 6px; vertical-align: middle; }
 .field-kind { color: var(--faint); font-size: 11px; white-space: nowrap; }
 .field-note { color: var(--muted); font-size: 12px; margin: 0; }
+.field > .field-error { color: var(--danger); font-size: 11px; margin: 0; }
 .control { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .control input[type="range"] { flex: 1; min-width: 80px; accent-color: var(--accent); }
 .control input[type="number"] { width: 84px; height: 28px; border-radius: 6px; border: 1px solid var(--line-2); background: var(--sunken); padding: 0 8px; }

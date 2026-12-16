@@ -53,7 +53,7 @@ function renderEdit() {
     return;
   }
   const layer = layers[0];
-  if (form.dataset.layerId !== layer.id) clearRefusedFields();
+  if (form.dataset.layerId !== layer.id) clearFieldErrors();
   form.dataset.layerId = layer.id;
   const chip = $("f-kind");
   chip.textContent = layer.kind === "badge" ? "BDG" : layer.kind === "image" ? "IMG" : layer.kind.slice(0, 3).toUpperCase();
@@ -268,7 +268,7 @@ function parseNumber(input, spec) {
 
 function showFieldError(input, message) {
   input.classList.toggle("invalid", !!message);
-  const field = input.closest(".f") || input.parentElement;
+  const field = input.closest(".f") || input.closest(".field") || input.parentElement;
   let note = field.querySelector('.field-error[data-for="' + input.id + '"]');
   if (message) {
     if (!note) {
@@ -313,7 +313,11 @@ function bindNumberInput(input, spec, apply, prefix) {
   input.addEventListener("keyup", () => { delete input.dataset.alt; });
   input.addEventListener("mousedown", (event) => { input.dataset.alt = event.altKey ? "1" : "0"; });
   input.addEventListener("mouseup", () => { delete input.dataset.alt; });
-  input.addEventListener("blur", () => { delete input.dataset.key; delete input.dataset.alt; });
+  input.addEventListener("blur", () => {
+    delete input.dataset.key;
+    delete input.dataset.alt;
+    if (!input.classList.contains("invalid")) renderEdit();
+  });
 }
 
 function altHeld(input) { return input.dataset.alt === "1"; }
@@ -1051,24 +1055,46 @@ function findingCategory(finding) {
   return "other";
 }
 
+function digitFree(text) { return String(text || "").replace(/\d+/g, "#"); }
+
+function samePlace(a, b) {
+  if (!a || !b) return true;
+  const width = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const height = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  if (width <= 0 || height <= 0) return false;
+  return width * height >= 0.5 * Math.min(a.width * a.height, b.width * b.height);
+}
+
+function varyingDigitsLabel(items) {
+  const first = items[0].node || "";
+  const tokens = items.map((item) => String(item.node || "").split(/(\d+)/));
+  const shape = tokens[0];
+  const sameShape = tokens.every((parts) => parts.length === shape.length && parts.every((part, index) => index % 2 === 1 || part === shape[index]));
+  if (!sameShape) return first;
+  return shape.map((part, index) => (index % 2 === 0 || tokens.every((parts) => parts[index] === part)) ? part : "N").join("");
+}
+
 function groupFindings(findings) {
-  const groups = new Map();
+  const groups = [];
   findings.forEach((finding) => {
-    const key = (finding.node || "") + "\n" + (finding.message || "");
-    let group = groups.get(key);
+    const base = (finding.code || "") + "\n" + (finding.message || "") + "\n" + digitFree(finding.node);
+    const label = finding.node || "";
+    let group = groups.find((candidate) => candidate.base === base && (candidate.anchor === label || samePlace(candidate.region, finding.region)));
     if (!group) {
-      group = { key, node: finding.node || "", message: finding.message || "", severity: finding.severity || "info", items: [] };
-      groups.set(key, group);
+      let key = base;
+      for (let copy = 2; groups.some((candidate) => candidate.key === key); copy++) key = base + "\n" + copy;
+      group = { base, key, anchor: label, node: label, region: finding.region, message: finding.message || "", severity: finding.severity || "info", items: [] };
+      groups.push(group);
     }
     group.items.push(finding);
   });
-  const out = Array.from(groups.values());
-  out.forEach((group) => {
+  groups.forEach((group) => {
+    group.node = varyingDigitsLabel(group.items);
     group.first = Math.min.apply(null, group.items.map((item) => (item.frame === null || item.frame === undefined ? Infinity : item.frame)));
     group.last = Math.max.apply(null, group.items.map((item) => (item.frame === null ? -Infinity : item.frame)));
   });
-  out.sort((a, b) => a.first - b.first);
-  return out;
+  groups.sort((a, b) => a.first - b.first);
+  return groups;
 }
 
 function filteredFindings() {
@@ -1114,7 +1140,7 @@ function renderFindings() {
     head.appendChild(msg);
     head.appendChild(element("span", "where", group.first === Infinity ? "" : "frames " + group.first + "–" + group.last));
     head.appendChild(element("span", "node", group.node || "frame"));
-    head.appendChild(element("span", "where", group.items.length + (expanded ? " ▾" : " ▸")));
+    head.appendChild(element("span", "count", group.items.length + (expanded ? " ▾" : " ▸")));
     head.addEventListener("click", () => {
       jumpToFinding(group.items[0]);
       check.expanded[group.key] = !check.expanded[group.key];
@@ -1138,16 +1164,22 @@ function renderFindings() {
 
 function jumpToFinding(finding) {
   if (!finding) return;
-  app.qaRegion = finding.region && finding.frame !== null && finding.frame !== undefined ? { x: finding.region.x, y: finding.region.y, w: finding.region.width, h: finding.region.height, frame: finding.frame } : null;
-  if (finding.frame !== null && finding.frame !== undefined) {
+  const hasFrame = finding.frame !== null && finding.frame !== undefined;
+  const region = finding.region && hasFrame ? { x: finding.region.x, y: finding.region.y, w: finding.region.width, h: finding.region.height, frame: finding.frame } : null;
+  if (hasFrame) {
     pause();
     seek(finding.frame);
   }
-  if (finding.node) {
+  const layer = finding.node ? studio.doc.layers.find((item) => item.name === finding.node) : null;
+  if (layer) {
+    setTab("layers");
+    selectStudio([layer.id], layer.id);
+  } else if (finding.node) {
     app.pendingNodeName = finding.node;
     setTab("layers");
     loadLayers();
   }
+  app.qaRegion = region;
   showHighlight();
 }
 
@@ -1268,6 +1300,7 @@ function openRender() {
     $("render-height").value = String(comp.height);
     app.renderCustom = true;
   }
+  syncRenderSizeLabel();
   if ($("render-dialog").hidden) app.renderFocus = document.activeElement;
   $("render-dialog").hidden = false;
   const status = app.renderStatus;
@@ -1306,15 +1339,37 @@ function restoreFocus(dialog, previous) {
   else document.activeElement.blur();
 }
 
-function renderScale(comp) {
-  const size = $("render-size").value;
-  if (size !== "custom") return { scale: Number(size) };
+function renderSize(comp) {
+  const choice = $("render-size").value;
+  if (choice !== "custom") {
+    const scale = Number(choice);
+    return { scale, width: Math.round(comp.width * scale), height: Math.round(comp.height * scale) };
+  }
   const width = Number($("render-width").value);
   const height = Number($("render-height").value);
-  if (!(width >= 2 && height >= 2) || width % 2 || height % 2) return { error: "Width and height must be even numbers of at least 2 pixels" };
-  const scale = width / comp.width;
-  if (Math.abs(Math.round(comp.height * scale) - height) > 1) return { error: "Keep the aspect ratio " + comp.width + ":" + comp.height + ", e.g. " + width + " × " + Math.round(comp.height * scale) };
-  return { scale: Math.round(scale * 1000) / 1000 };
+  const size = { width, height };
+  if (!(width >= 2 && height >= 2) || width % 2 || height % 2) size.error = "Width and height must be even numbers of at least 2 pixels";
+  else if (Math.abs(Math.round((width * comp.height) / comp.width) - height) > 1) size.error = "Keep the aspect ratio " + comp.width + ":" + comp.height + ", e.g. " + width + " × " + Math.round((width * comp.height) / comp.width);
+  return size;
+}
+
+function syncRenderSizeLabel() {
+  const comp = current();
+  const size = comp ? renderSize(comp) : { width: NaN, height: NaN };
+  const known = Number.isFinite(size.width) && Number.isFinite(size.height);
+  $("render-size-label").textContent = known ? Math.round(size.width) + " x " + Math.round(size.height) : "";
+}
+
+function deriveRenderSize(changed) {
+  const comp = current();
+  if (!comp || $("render-size").value !== "custom") return;
+  const width = $("render-width");
+  const height = $("render-height");
+  const typed = Number((changed === "width" ? width : height).value);
+  if (!(typed > 0)) return;
+  const other = changed === "width" ? height : width;
+  const ratio = changed === "width" ? comp.height / comp.width : comp.width / comp.height;
+  other.value = String(Math.max(1, Math.round(typed * ratio)));
 }
 
 function startRender(overwrite) {
@@ -1322,7 +1377,7 @@ function startRender(overwrite) {
   if (!comp) return;
   const marks = document.querySelector('input[name="render-range"]:checked').value === "marks";
   const range = span();
-  const size = renderScale(comp);
+  const size = renderSize(comp);
   if (size.error) {
     showRenderError(size.error);
     return;
@@ -1332,11 +1387,14 @@ function startRender(overwrite) {
     composition: comp.id,
     output: $("render-output").value.trim(),
     codec: $("render-codec").value,
-    scale: size.scale,
     draft: quality === "draft",
     frames: marks ? { first: range.first, last: range.last } : null,
     props: app.values
   };
+  if (size.scale === undefined) {
+    body.width = size.width;
+    body.height = size.height;
+  } else body.scale = size.scale;
   if ($("render-preset").value) body.preset = $("render-preset").value;
   if (quality !== "draft" && quality !== "default") body.crf = Number(quality);
   if ($("render-mute").checked) body.muted = true;
@@ -1442,6 +1500,7 @@ function syncFormWithState() {
   $("props-empty").hidden = fields !== null;
   if (key !== app.formKey) {
     app.formKey = key;
+    app.propsError = null;
     buildForm(fields);
     buildStylePresets(fields);
   }
@@ -1581,7 +1640,7 @@ function controlFor(definition, value, path) {
     case "number": return numberControl(wrap, definition, value === undefined ? 0 : value, commit, humanize(path[path.length - 1]));
     case "boolean": return booleanControl(wrap, value === true, commit);
     case "enum": return enumControl(wrap, definition, value, commit);
-    case "color": return colorControl(wrap, value, commit);
+    case "color": return colorControl(wrap, value, commit, humanize(path[path.length - 1]));
     case "string": return stringControl(wrap, definition, value === undefined ? "" : value, commit);
     case "array": return arrayControl(definition, Array.isArray(value) ? value : [], commit);
     default: return jsonControl(wrap, value === undefined ? null : value, commit);
@@ -1667,7 +1726,124 @@ function enumControl(wrap, definition, value, commit) {
   return wrap;
 }
 
-function colorControl(wrap, value, commit) {
+const CSS_NAMED_COLORS = new Set("transparent aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen".split(" "));
+const CSS_COLOR_FUNCTIONS = new Set(["rgb", "rgba", "hsl", "hsla", "oklab", "oklch", "color-mix"]);
+const CSS_MIX_SPACES = new Set(["srgb", "srgb-linear", "xyz", "xyz-d65", "xyz-d50", "oklab", "oklch", "hsl"]);
+const CSS_HUE_SPACES = new Set(["oklch", "hsl"]);
+const CSS_HUE_METHODS = new Set(["shorter", "longer", "increasing", "decreasing"]);
+const CSS_NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+const CSS_HUE_UNIT = /(?:deg|grad|rad|turn)$/;
+
+function cssNumber(text) { return CSS_NUMBER.test(text) && Number.isFinite(Math.fround(Number(text))); }
+function cssNumberOrPercent(text) { return cssNumber(text.endsWith("%") ? text.slice(0, -1) : text); }
+function cssHue(text) { return cssNumber(text.replace(CSS_HUE_UNIT, "")); }
+function cssPercent(text) { return text.endsWith("%") && cssNumber(text.slice(0, -1)) && Number(text.slice(0, -1)) >= 0 && Number(text.slice(0, -1)) <= 100; }
+
+function cssTopLevelParts(text) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index];
+    if (character === "(") depth++;
+    else if (character === ")" && --depth < 0) return null;
+    else if (character === "," && depth === 0) {
+      parts.push(text.slice(start, index).trim());
+      start = index + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  parts.push(text.slice(start).trim());
+  return parts;
+}
+
+function cssWords(text) {
+  const words = [];
+  let depth = 0;
+  let start = -1;
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index];
+    if (character === "(") {
+      depth++;
+      if (start === -1) start = index;
+    } else if (character === ")") depth--;
+    else if (depth === 0 && /\s/.test(character)) {
+      if (start !== -1) words.push(text.slice(start, index));
+      start = -1;
+    } else if (start === -1) start = index;
+  }
+  if (start !== -1) words.push(text.slice(start));
+  return words;
+}
+
+function cssChannels(args) {
+  const slash = args.indexOf("/");
+  const main = slash === -1 ? args : args.slice(0, slash);
+  const alpha = slash === -1 ? undefined : args.slice(slash + 1).trim();
+  const parts = main.includes(",") ? main.split(",").map((part) => part.trim()) : main.split(/\s+/).filter((part) => part !== "");
+  if (parts.length === 3 && (alpha === undefined || cssNumberOrPercent(alpha))) return parts;
+  if (parts.length === 4 && alpha === undefined && cssNumberOrPercent(parts[3])) return parts.slice(0, 3);
+  return null;
+}
+
+function cssMixPart(text) {
+  const words = cssWords(text);
+  let percent;
+  let color = words[0];
+  if (words.length === 2) {
+    const percentWord = words[0].endsWith("%") ? words[0] : words[1];
+    color = percentWord === words[0] ? words[1] : words[0];
+    if (!cssPercent(percentWord)) return null;
+    percent = Number(percentWord.slice(0, -1));
+  } else if (words.length !== 1) return null;
+  return isCssColor(color) ? { percent } : null;
+}
+
+function isColorMix(args) {
+  const parts = cssTopLevelParts(args);
+  if (!parts || parts.length !== 3) return false;
+  const method = parts[0].trim().toLowerCase().split(/\s+/).filter((word) => word !== "");
+  if (method.length < 2 || method[0] !== "in" || !CSS_MIX_SPACES.has(method[1])) return false;
+  const rest = method.slice(2);
+  if (rest.length !== 0 && !(rest.length === 2 && CSS_HUE_SPACES.has(method[1]) && CSS_HUE_METHODS.has(rest[0]) && rest[1] === "hue")) return false;
+  const first = cssMixPart(parts[1]);
+  const second = cssMixPart(parts[2]);
+  if (!first || !second) return false;
+  return first.percent === undefined || second.percent === undefined || first.percent + second.percent > 0;
+}
+
+function isCssColor(value) {
+  const text = value.trim();
+  if (/^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(text) || CSS_NAMED_COLORS.has(text.toLowerCase())) return true;
+  const open = text.indexOf("(");
+  if (open === -1 || !text.endsWith(")")) return false;
+  const name = text.slice(0, open).trim().toLowerCase();
+  if (!CSS_COLOR_FUNCTIONS.has(name)) return false;
+  const args = text.slice(open + 1, -1);
+  if (name === "color-mix") return isColorMix(args);
+  const channels = cssChannels(args);
+  if (!channels) return false;
+  if (name === "hsl" || name === "hsla") return cssHue(channels[0]) && cssNumberOrPercent(channels[1]) && cssNumberOrPercent(channels[2]);
+  if (name === "oklch") return cssNumberOrPercent(channels[0]) && cssNumberOrPercent(channels[1]) && cssHue(channels[2]);
+  return channels.every(cssNumberOrPercent);
+}
+
+function markPropsError(error) {
+  const message = error && error.message ? String(error.message) : "";
+  if (message === (app.propsError ? app.propsError.message : "")) return;
+  if (app.propsError) showFieldError(app.propsError.input, null);
+  app.propsError = null;
+  const match = /\bprops(\.[A-Za-z_$][\w$]*)+(?=\s)/.exec(message);
+  if (!match) return;
+  const path = JSON.stringify(match[1].split(".").slice(1));
+  const row = Array.from(document.querySelectorAll("#props-form .field")).find((node) => node.dataset.path === path);
+  const input = row && row.querySelector('.control input[type="text"], .control input[type="number"], .control select, .control textarea');
+  if (!input) return;
+  app.propsError = { message, input };
+  showFieldError(input, message.replace(/^ERR_[A-Z_]+: /, "").replace(/^Composition "[^"]*": /, ""));
+}
+
+function colorControl(wrap, value, commit, label) {
   const text = typeof value === "string" ? value : "";
   const swatch = element("input");
   swatch.type = "color";
@@ -1696,14 +1872,20 @@ function colorControl(wrap, value, commit) {
     commit(field.value);
   });
   field.addEventListener("change", () => {
-    field.classList.remove("invalid");
-    const value8 = /^#[0-9a-fA-F]{8}$/.test(field.value);
-    const value6 = /^#[0-9a-fA-F]{6}$/.test(field.value);
-    if (value6 || value8) swatch.value = field.value.slice(0, 7).toLowerCase();
+    const value = field.value.trim();
+    if (!isCssColor(value)) {
+      showFieldError(field, "Use a CSS colour such as #38bdf8, rgb(56 189 248) or tomato");
+      setPropsStatus(label + " is not a CSS colour; it was not applied", "bad");
+      return;
+    }
+    showFieldError(field, null);
+    const value8 = /^#[0-9a-fA-F]{8}$/.test(value);
+    const value6 = /^#[0-9a-fA-F]{6}$/.test(value);
     swatch.disabled = !(value6 || value8);
     alpha.disabled = !(value6 || value8);
-    if (value8) alpha.value = String(alphaOf(field.value));
-    commit(field.value);
+    if (value6 || value8) swatch.value = value.slice(0, 7).toLowerCase();
+    if (value8) alpha.value = String(alphaOf(value));
+    commit(value);
   });
   wrap.appendChild(swatch);
   wrap.appendChild(alpha);
