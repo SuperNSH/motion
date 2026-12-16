@@ -5,7 +5,7 @@ const NUMBER_FIELDS = {
   strokeWidth: { min: 0, max: 200, step: 0.5, label: "Color" }, radius: { min: 0, max: 400, step: 1, integer: true, label: "Color" }, padding: { min: 0, max: 400, step: 1, integer: true, label: "Badge" },
   starPoints: { min: 3, max: 24, step: 1, integer: true, label: "Shape" }, starInner: { min: 0.05, max: 0.95, step: 0.01, label: "Shape" },
   headLength: { min: 4, max: 120, step: 1, integer: true, label: "Shape" }, headAngle: { min: 5, max: 80, step: 1, integer: true, label: "Shape" },
-  blur: { min: 0, max: 100, step: 1, label: "Appearance" }, backdropBlur: { min: 0, max: 100, step: 1, label: "Appearance" },
+  blur: { min: 0, max: 100, step: 1, label: "Appearance" }, backdropBlur: { min: 0, max: 100, step: 1, label: "Appearance" }, gradientAngle: { min: 0, max: 360, step: 1, integer: true, label: "Color" },
   x: { min: -100000, max: 100000, step: 1, decimals: 0, label: "Transform" }, y: { min: -100000, max: 100000, step: 1, decimals: 0, label: "Transform" },
   width: { min: 1, max: 100000, step: 1, integer: true, label: "Transform" }, height: { min: 1, max: 100000, step: 1, integer: true, label: "Transform" },
   rotation: { min: -36000, max: 36000, step: 1, decimals: 1, label: "Transform" }, opacity: { min: 0, max: 1, step: 0.05, label: "Transform" }, scale: { min: 0.01, max: 100, step: 0.05, label: "Transform" },
@@ -53,6 +53,7 @@ function renderEdit() {
     return;
   }
   const layer = layers[0];
+  if (form.dataset.layerId !== layer.id) clearRefusedFields();
   form.dataset.layerId = layer.id;
   const chip = $("f-kind");
   chip.textContent = layer.kind === "badge" ? "BDG" : layer.kind === "image" ? "IMG" : layer.kind.slice(0, 3).toUpperCase();
@@ -267,11 +268,13 @@ function parseNumber(input, spec) {
 
 function showFieldError(input, message) {
   input.classList.toggle("invalid", !!message);
-  let note = input.parentElement.querySelector(".field-error");
+  const field = input.closest(".f") || input.parentElement;
+  let note = field.querySelector('.field-error[data-for="' + input.id + '"]');
   if (message) {
     if (!note) {
       note = element("span", "field-error");
-      input.parentElement.appendChild(note);
+      note.dataset.for = input.id;
+      field.appendChild(note);
     }
     note.textContent = message;
   } else if (note) {
@@ -280,27 +283,24 @@ function showFieldError(input, message) {
 }
 
 function bindNumber(id, apply) {
-  const input = $(id);
-  const spec = NUMBER_FIELDS[id.slice(2)];
+  bindNumberInput($(id), NUMBER_FIELDS[id.slice(2)], apply, "prop-" + id);
+}
+
+function bindNumberInput(input, spec, apply, prefix) {
   input.addEventListener("focus", () => { delete input.dataset.key; });
   const commit = () => {
     const layer = primaryLayer();
     if (!layer) return;
     const parsed = parseNumber(input, spec);
-    if (parsed.empty) {
-      if (spec.optional) {
-        showFieldError(input, null);
-        studio.mutate(spec.label, (doc) => apply(doc.layers.find((item) => item.id === layer.id), undefined, doc, input), fieldKey(input, "prop-" + id));
-      }
-      return;
-    }
+    if (parsed.empty && !spec.optional) return;
     if (parsed.error) {
       showFieldError(input, parsed.error);
       return;
     }
     showFieldError(input, null);
-    if (Number(input.value) !== parsed.value) input.value = String(parsed.value);
-    studio.mutate(spec.label, (doc) => apply(doc.layers.find((item) => item.id === layer.id), parsed.value, doc, input), fieldKey(input, "prop-" + id));
+    const value = parsed.empty ? undefined : parsed.value;
+    if (!parsed.empty && Number(input.value) !== value) input.value = String(value);
+    studio.mutate(spec.label, (doc) => apply(doc.layers.find((item) => item.id === layer.id), value, doc, input), fieldKey(input, prefix));
   };
   input.addEventListener("input", commit);
   input.addEventListener("keydown", (event) => {
@@ -1182,22 +1182,6 @@ function escapeTopMost() {
     closeTransitionPopover();
     return true;
   }
-  if (!$("menu").hidden) {
-    closeMenu();
-    return true;
-  }
-  if (!$("help-dialog").hidden) {
-    toggleHelp();
-    return true;
-  }
-  if (!$("render-dialog").hidden) {
-    closeRender();
-    return true;
-  }
-  if (!$("confirm-dialog").hidden) {
-    settleConfirm(false);
-    return true;
-  }
   if (hasStudioSelection()) {
     selectStudio([], null);
     return true;
@@ -1207,6 +1191,19 @@ function escapeTopMost() {
     return true;
   }
   return false;
+}
+
+const MODAL_DIALOGS = ["help-dialog", "confirm-dialog", "render-dialog"];
+
+function openModalDialog() {
+  return MODAL_DIALOGS.find((id) => !$(id).hidden) || null;
+}
+
+function closeTopMostModal() {
+  const id = openModalDialog();
+  if (id === "help-dialog") toggleHelp();
+  else if (id === "confirm-dialog") settleConfirm(false);
+  else if (id === "render-dialog") closeRender();
 }
 
 function undoEdits() { studio.undo(); }

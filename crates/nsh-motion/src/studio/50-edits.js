@@ -2,6 +2,7 @@ const MAX_EDITS_BYTES = 2 * 1024 * 1024 - 4096;
 const NUDGE_RESET_MS = 500;
 const WIRE_DEFAULTS = { blend: "normal", blur: 0, backdropBlur: 0, fontStyle: "normal", textTransform: "none", textDecoration: "none", starPoints: 5, starInner: 0.45, headLength: 24, headAngle: 30, fit: "fill" };
 const TEXT_LABELS = ["Edit Text", "Font", "Text", "Badge", "Add background", "Remove background"];
+const refusedFields = new Set();
 
 const studio = {
   state: null,
@@ -412,13 +413,18 @@ function markRefusedField(message, refused) {
   if (!match || !refused) return;
   const layer = refused.layers[Number(match[1])];
   if (!layer) return;
-  const input = $(FIELD_INPUTS[match[2]] || "f-" + match[2]);
-  if (!input) return;
-  if (sel.primary === layer.id) {
-    showFieldError(input.tagName === "INPUT" ? input : input.querySelector("input") || input, message);
-    setTab("edit");
-    if (input.scrollIntoView) input.scrollIntoView({ block: "center" });
-  }
+  const field = $(FIELD_INPUTS[match[2]] || "f-" + match[2]);
+  if (!field || sel.primary !== layer.id) return;
+  const input = field.tagName === "INPUT" ? field : field.querySelector("input") || field;
+  showFieldError(input, message);
+  refusedFields.add(input);
+  setTab("edit");
+  if (input.scrollIntoView) input.scrollIntoView({ block: "center" });
+}
+
+function clearRefusedFields() {
+  refusedFields.forEach((input) => showFieldError(input, null));
+  refusedFields.clear();
 }
 
 function applyMeasured() {
@@ -467,6 +473,7 @@ function applyEdits(state, replace, posted) {
   updateHistory();
   updateSaveDot();
   clearStickyStatus();
+  if (posted) clearRefusedFields();
   if (state.studioError) setStatus(state.studioError, "bad", true);
   ensureFrame();
   applyMeasured();

@@ -116,88 +116,137 @@ function clampStopAt(stops, index, value) {
   return clamp(value, previous.at + 0.01, next.at - 0.01);
 }
 
+function sortedStops(gradient) { return gradient.stops.slice().sort((a, b) => a.at - b.at); }
+
+function gradientFill(id) {
+  const layer = layerById(id);
+  return layer && layer.fill && typeof layer.fill === "object" ? layer.fill : null;
+}
+
+function syncGradientEditor() {
+  const box = $("gradient-editor");
+  const layer = primaryLayer();
+  const gradient = layer ? gradientFill(layer.id) : null;
+  if (!gradient) return;
+  const stops = sortedStops(gradient);
+  const active = document.activeElement;
+  box.querySelector(".gradient-bar").style.background = gradientCss(gradient);
+  const angle = $("f-gradientAngle");
+  if (active !== angle) angle.value = String(Math.round(gradient.angle));
+  box.querySelectorAll(".gradient-stop").forEach((row, index) => {
+    const stop = stops[index];
+    const swatch = row.querySelector('input[type="color"]');
+    const at = row.querySelector('input[type="range"]');
+    if (active !== swatch) swatch.value = hex6(stop.color);
+    if (active !== at) at.value = String(stop.at);
+    row.querySelector(".at").textContent = Math.round(stop.at * 100) + "%";
+    row.querySelector("button").disabled = stops.length <= 2 || index === 0 || index === stops.length - 1;
+  });
+  box.querySelector(".gradient-add").disabled = stops.length >= 8;
+}
+
 function renderGradientEditor(layer, open) {
   const box = $("gradient-editor");
-  const gradient = layer.fill && typeof layer.fill === "object" ? layer.fill : null;
+  const gradient = gradientFill(layer.id);
   if (!gradient) {
     box.hidden = true;
     box.textContent = "";
+    box.dataset.structure = "";
     return;
   }
   if (open !== undefined) box.hidden = !open;
   if (box.hidden) return;
+  const stops = sortedStops(gradient);
+  const structure = layer.id + ":" + stops.length;
+  if (box.dataset.structure === structure) {
+    syncGradientEditor();
+    return;
+  }
+  const keepAddFocus = box.querySelector(".gradient-add") === document.activeElement;
+  box.dataset.structure = structure;
   box.textContent = "";
+  const id = layer.id;
   const commit = (next, input) => {
     studio.mutate("Color", (doc) => {
-      const target = doc.layers.find((item) => item.id === layer.id);
+      const target = doc.layers.find((item) => item.id === id);
       if (target) target.fill = next;
     }, input ? fieldKey(input, "gradient") : studio.beginGesture("gradient"));
   };
-  const stops = gradient.stops.slice().sort((a, b) => a.at - b.at);
+  const edit = (change, input) => {
+    const fill = gradientFill(id);
+    if (!fill) return;
+    const changed = change(fill);
+    if (changed) commit(Object.assign({}, fill, changed), input);
+  };
   const bar = element("div", "gradient-bar");
-  bar.style.background = gradientCss(gradient);
   bar.title = "Click to add a colour stop here";
   bar.addEventListener("click", (event) => {
     const rect = bar.getBoundingClientRect();
     const at = clamp(Math.round(((event.clientX - rect.left) / rect.width) * 100) / 100, 0.01, 0.99);
-    if (stops.some((stop) => Math.abs(stop.at - at) < 0.01)) return;
-    const next = stops.concat([{ at, color: sampleGradient(gradient, at) }]).sort((a, b) => a.at - b.at);
-    commit(Object.assign({}, gradient, { stops: next }), bar);
+    edit((fill) => {
+      const stops = sortedStops(fill);
+      if (stops.some((stop) => Math.abs(stop.at - at) < 0.01)) return null;
+      return { stops: stops.concat([{ at, color: sampleGradient(fill, at) }]).sort((a, b) => a.at - b.at) };
+    }, bar);
   });
   const angleRow = element("label", "f", "Angle");
   const angle = element("input");
+  angle.id = "f-gradientAngle";
   angle.type = "number";
   angle.min = "0";
   angle.max = "360";
   angle.step = "1";
-  angle.value = String(Math.round(gradient.angle));
-  angle.addEventListener("input", () => commit(Object.assign({}, gradient, { angle: clamp(Math.round(Number(angle.value) || 0), 0, 360) }), angle));
-  angle.addEventListener("change", () => { delete angle.dataset.key; });
+  bindNumberInput(angle, NUMBER_FIELDS.gradientAngle, (target, value) => { target.fill = Object.assign({}, target.fill, { angle: value }); }, "gradient-angle");
   angleRow.appendChild(angle);
   box.append(bar, angleRow);
   stops.forEach((stop, index) => {
     const row = element("div", "gradient-stop");
     const swatch = element("input");
     swatch.type = "color";
-    swatch.value = hex6(stop.color);
     swatch.title = "Stop colour";
-    swatch.addEventListener("input", () => {
+    swatch.addEventListener("input", () => edit((fill) => {
+      const stops = sortedStops(fill);
       const next = stops.slice();
-      next[index] = Object.assign({}, stop, { color: withAlpha(swatch.value, alphaOf(stop.color)) });
-      commit(Object.assign({}, gradient, { stops: next }), swatch);
-    });
+      next[index] = Object.assign({}, stops[index], { color: withAlpha(swatch.value, alphaOf(stops[index].color)) });
+      return { stops: next };
+    }, swatch));
     swatch.addEventListener("change", () => { delete swatch.dataset.key; });
     const at = element("input");
     at.type = "range";
     at.min = "0";
     at.max = "1";
     at.step = "0.01";
-    at.value = String(stop.at);
     at.title = "Stop position";
-    const label = element("span", "at", Math.round(stop.at * 100) + "%");
-    at.addEventListener("input", () => {
+    at.addEventListener("input", () => edit((fill) => {
+      const stops = sortedStops(fill);
       const value = Math.round(clampStopAt(stops, index, Number(at.value)) * 100) / 100;
-      label.textContent = Math.round(value * 100) + "%";
-      if (value === stop.at) return;
+      if (value === stops[index].at) return null;
       const next = stops.slice();
-      next[index] = Object.assign({}, stop, { at: value });
-      commit(Object.assign({}, gradient, { stops: next }), at);
+      next[index] = Object.assign({}, stops[index], { at: value });
+      return { stops: next };
+    }, at));
+    at.addEventListener("change", () => {
+      delete at.dataset.key;
+      const fill = gradientFill(id);
+      const stop = fill && sortedStops(fill)[index];
+      if (stop) at.value = String(stop.at);
     });
-    at.addEventListener("change", () => { delete at.dataset.key; });
+    const label = element("span", "at");
     const remove = iconButton("btn icon", "close", "Remove this stop");
-    remove.disabled = stops.length <= 2 || index === 0 || index === stops.length - 1;
-    remove.addEventListener("click", () => commit(Object.assign({}, gradient, { stops: stops.filter((_, i) => i !== index) }), remove));
+    remove.addEventListener("click", () => edit((fill) => ({ stops: sortedStops(fill).filter((_, i) => i !== index) }), remove));
     row.append(swatch, at, label, remove);
     box.appendChild(row);
   });
-  const add = button("btn mini", "Add stop", "Add a colour stop in the middle of the gradient");
-  add.disabled = stops.length >= 8;
-  add.addEventListener("click", () => {
+  const add = button("btn mini gradient-add", "Add stop", "Add a colour stop in the middle of the gradient");
+  add.addEventListener("click", () => edit((fill) => {
+    const stops = sortedStops(fill);
     let at = 0.5;
     for (let attempt = 0; attempt < 10 && stops.some((stop) => Math.abs(stop.at - at) < 0.02); attempt++) at = Math.round((at + 0.07) * 100) / 100;
-    commit(Object.assign({}, gradient, { stops: stops.concat([{ at, color: sampleGradient(gradient, at) }]).sort((a, b) => a.at - b.at) }), add);
-  });
+    return { stops: stops.concat([{ at, color: sampleGradient(fill, at) }]).sort((a, b) => a.at - b.at) };
+  }, add));
   box.appendChild(add);
+  syncGradientEditor();
+  if (keepAddFocus) add.focus();
 }
 
 function renderKfTables(layer) {
@@ -210,7 +259,7 @@ function renderKfTables(layer) {
     box.dataset.structure = "";
     return;
   }
-  const structure = animated.map((prop) => prop + layer.keyframes[prop].length).join(",");
+  const structure = layer.id + ":" + animated.map((prop) => prop + layer.keyframes[prop].length).join(",");
   const key = structure + "|" + JSON.stringify(layer.keyframes) + "|" + layer.from + "|" + (activeDiamond ? activeDiamond.prop + ":" + activeDiamond.frame : "") + "|" + app.frame;
   if (box.dataset.key === key) return;
   const focus = document.activeElement;
@@ -390,7 +439,21 @@ function openMenu(anchor, items) {
   if (first) first.focus();
 }
 
-function closeMenu() { $("menu").hidden = true; }
+function closeMenu() {
+  const menu = $("menu");
+  if (menu.contains(document.activeElement)) document.activeElement.blur();
+  menu.hidden = true;
+}
+
+function menuKey(base) {
+  const nodes = Array.from($("menu").querySelectorAll("button:not(:disabled)"));
+  const index = nodes.indexOf(document.activeElement);
+  if (base === "ArrowDown" || base === "ArrowUp") {
+    if (nodes.length) nodes[clamp(index + (base === "ArrowDown" ? 1 : -1), 0, nodes.length - 1)].focus();
+    return;
+  }
+  if ((base === "Enter" || base === "Space") && index >= 0) nodes[index].click();
+}
 
 let confirmResolve = null;
 
@@ -407,7 +470,10 @@ function settleConfirm(ok) {
   const dialog = $("confirm-dialog");
   if (dialog.hidden) return;
   dialog.hidden = true;
-  if (dialog.contains(document.activeElement) && !$("render-dialog").contains(document.activeElement)) document.activeElement.blur();
+  if (dialog.contains(document.activeElement)) {
+    if ($("render-dialog").hidden) document.activeElement.blur();
+    else $("render-output").focus();
+  }
   const resolve = confirmResolve;
   confirmResolve = null;
   if (resolve) resolve(ok);
@@ -418,15 +484,6 @@ function setupMenus() {
     if ($("menu").hidden) return;
     if (event.target.closest("#menu")) return;
     closeMenu();
-  });
-  document.addEventListener("keydown", (event) => {
-    if ($("menu").hidden) return;
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      const nodes = Array.from($("menu").querySelectorAll("button:not(:disabled)"));
-      const index = nodes.indexOf(document.activeElement);
-      nodes[clamp(index + (event.key === "ArrowDown" ? 1 : -1), 0, nodes.length - 1)].focus();
-    }
   });
   $("confirm-ok").addEventListener("click", () => settleConfirm(true));
   $("confirm-cancel").addEventListener("click", () => settleConfirm(false));

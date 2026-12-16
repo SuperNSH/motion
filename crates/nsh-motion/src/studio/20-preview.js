@@ -1,5 +1,7 @@
 const sel = { ids: [], primary: null };
 let canvasGesture = null;
+let canvasZoomFrame = 0;
+let canvasZoomPending = null;
 const POINTERS = new Map();
 
 function layerById(id) { return studio.doc.layers.find((layer) => layer.id === id) || null; }
@@ -1595,7 +1597,15 @@ function setupPreview() {
   viewport.addEventListener("wheel", (event) => {
     event.preventDefault();
     if (event.ctrlKey || event.metaKey) {
-      zoomCanvasBy(Math.exp(-event.deltaY * 0.002), viewportPoint(event));
+      canvasZoomPending = { factor: (canvasZoomPending ? canvasZoomPending.factor : 1) * Math.exp(-event.deltaY * 0.002), point: viewportPoint(event) };
+      if (!canvasZoomFrame) {
+        canvasZoomFrame = requestAnimationFrame(() => {
+          canvasZoomFrame = 0;
+          const pending = canvasZoomPending;
+          canvasZoomPending = null;
+          zoomCanvasBy(pending.factor, pending.point);
+        });
+      }
       return;
     }
     if (event.shiftKey) app.pan.x -= event.deltaY + event.deltaX;

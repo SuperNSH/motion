@@ -327,7 +327,7 @@ function prefetchFrames(scale) {
   const last = span().last;
   const ahead = app.playing ? PREFETCH_AHEAD : PREFETCH_IDLE;
   abortFlights(app.flights.filter((flight) => !flight.current && !flight.sinks.length && (flight.frame <= app.frame || flight.frame > app.frame + ahead)));
-  // why: the preview server paints only the newest queued frame request and refuses the older ones with 503 ERR_EXACT_SUPERSEDED, so a second frame request in flight aborts the one being painted.
+  // why: the preview server paints only the newest queued frame request and drops the older ones, so a second frame request in flight aborts the one being painted.
   if (app.flights.length) return;
   for (let i = 1; i <= ahead; i++) {
     const frame = app.frame + i;
@@ -372,6 +372,7 @@ function requestFrame(frame, scale, key, currentFlight, sink) {
   fetch(url, { cache: "no-store", signal: controller.signal }).then((response) => {
     if (response.ok) return response.blob();
     return response.json().catch(() => null).then((body) => {
+      if (controller.signal.aborted) return null;
       const error = body && body.error ? body.error : { code: "HTTP " + response.status, message: response.statusText };
       logFrameRefusal(response.status, error, url);
       if (response.status === 410) {
@@ -1336,15 +1337,34 @@ function onKey(event) {
     if (!guarded || inline) event.preventDefault();
     return;
   }
+  if (event.key === "Escape" && document.fullscreenElement) document.exitFullscreen();
+  if (!$("menu").hidden) {
+    event.preventDefault();
+    if (base === "Escape") closeMenu();
+    else menuKey(base);
+    return;
+  }
+  const modal = openModalDialog();
+  if (modal) {
+    const inside = !!target && !!target.closest && !!target.closest("#" + modal);
+    const passes = inside && guarded && (event.metaKey || event.ctrlKey) && (base === "S" || base === "E");
+    if (base === "Escape") {
+      closeTopMostModal();
+      event.preventDefault();
+    } else if (passes) {
+      if (base === "S") saveEdits();
+      else exportVideo();
+      event.preventDefault();
+    } else if (!inside) event.preventDefault();
+    return;
+  }
   if (handleModifierKey(event, guarded, inline)) {
     event.preventDefault();
     return;
   }
   if (inline) return;
-  if (event.key === "Escape" && document.fullscreenElement) document.exitFullscreen();
   if (event.key === "Escape" && isTextEntry(target)) {
-    if (target.closest("#render-dialog") || target.closest("#help-dialog") || target.closest("#confirm-dialog")) escapeTopMost();
-    else target.blur();
+    target.blur();
     event.preventDefault();
     return;
   }
