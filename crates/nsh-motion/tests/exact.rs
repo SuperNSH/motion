@@ -471,7 +471,7 @@ fn a_plain_restart_loads_the_saved_props_and_a_props_flag_wins() {
     let file = dir.path().join("animated.props.json");
     let before = std::fs::metadata(&file).expect("the saved file").modified().expect("a modification time");
 
-    let preview = spawn_preview(&entry);
+    let preview = spawn_preview(&entry, &[]);
     let state = wait_for(preview.port, |state| state["props"] == saved);
     assert!(state["error"].is_null(), "{state}");
     assert_eq!(get(preview.port, "/api/state").json()["props"], saved, "a plain restart loads the saved file");
@@ -491,7 +491,57 @@ fn a_plain_restart_loads_the_saved_props_and_a_props_flag_wins() {
         json!({ "title": "From the flag" }),
         "--props wins over the saved file"
     );
+    assert_eq!(get(server.port(), "/api/state").json()["propsSource"], Value::Null, "inline props name no file");
     server.shutdown();
+}
+
+#[test]
+fn the_state_names_the_file_the_props_were_loaded_from() {
+    let dir = scratch("props-source");
+    let entry = entry_in(dir.path());
+    let (server, _) = start(&entry);
+    let state = get(server.port(), "/api/state").json();
+    assert_eq!(
+        (state["props"].clone(), state["propsSource"].clone()),
+        (Value::Null, Value::Null),
+        "nothing loaded names no file: {state}"
+    );
+    server.shutdown();
+
+    let saved = json!({ "title": "From the file", "count": 3 });
+    let (server, _) = start(&entry);
+    let body = json!({ "composition": COMPOSITION, "props": saved }).to_string();
+    let reply = post(server.port(), "/api/props/save", &body);
+    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    server.shutdown();
+
+    let preview = spawn_preview(&entry, &[]);
+    let state = wait_for(preview.port, |state| state["props"] == saved);
+    assert_eq!(state["propsSource"], "animated.props.json", "the auto-loaded file is named: {state}");
+    preview.end();
+
+    let inside = format!("@{}", dir.path().join("animated.props.json").display());
+    let preview = spawn_preview(&entry, &["--props", &inside]);
+    let state = wait_for(preview.port, |state| state["compositions"].as_array().is_some_and(|list| !list.is_empty()));
+    assert_eq!(
+        (state["props"].clone(), state["propsSource"].clone()),
+        (saved.clone(), json!("animated.props.json")),
+        "a --props file inside the project is named relative to it: {state}"
+    );
+    preview.end();
+
+    let elsewhere = scratch("props-source-outside");
+    let outside = elsewhere.path().join("props.json");
+    std::fs::write(&outside, saved.to_string()).expect("writes the props");
+    let typed = format!("@{}", outside.display());
+    let preview = spawn_preview(&entry, &["--props", &typed]);
+    let state = wait_for(preview.port, |state| state["props"] == saved);
+    assert_eq!(
+        state["propsSource"],
+        outside.display().to_string(),
+        "a file outside the project is named as typed: {state}"
+    );
+    preview.end();
 }
 
 #[test]
@@ -1332,6 +1382,99 @@ fn saving_writes_the_sidecar_without_a_rebuild_and_a_new_server_loads_it() {
     assert_eq!(state["document"], json!({ "layers": [] }));
     assert!(state["studioError"].as_str().is_some_and(|error| error.contains("sidecar")), "{state}");
     assert!(state["saved"].is_null());
+    server.shutdown();
+}
+
+#[test]
+fn dirty_reports_unsaved_documents_not_the_edit_count() {
+    let dir = scratch("edits-dirty");
+    let entry = entry_in(dir.path());
+    let (server, _) = start(&entry);
+    let port = server.port();
+    let marker = json!({ "layers": [], "markers": [{ "frame": 60, "label": "Intro" }] });
+    let added = post_edit(port, COMPOSITION, &marker, r#"{ "label": "Add marker" }"#);
+    assert_eq!((added.json()["version"].as_u64(), added.json()["dirty"].as_bool()), (Some(1), Some(true)));
+    let undone = post(port, "/api/edits/undo", "{}").json();
+    assert_eq!(undone["document"], json!({ "layers": [] }), "the marker is gone");
+    assert_eq!(undone["history"]["redo"], 1, "the undo is on the redo stack");
+    assert_eq!(undone["dirty"], false, "the document equals the never-saved empty one: {undone}");
+    let redone = post(port, "/api/edits/redo", "{}").json();
+    assert_eq!((redone["dirty"].as_bool(), redone["document"]["markers"][0]["frame"].as_u64()), (Some(true), Some(60)));
+    let cleared = post_edit(port, COMPOSITION, &json!({ "layers": [] }), r#"{ "label": "Delete marker" }"#);
+    assert_eq!(
+        (cleared.json()["version"].as_u64(), cleared.json()["dirty"].as_bool()),
+        (Some(4), Some(false)),
+        "an empty document is nothing to save"
+    );
+    assert_eq!(get(port, "/api/edits").json()["dirty"], false);
+
+    let again = post_edit(port, COMPOSITION, &marker, r#"{ "label": "Add marker" }"#);
+    assert_eq!((again.json()["version"].as_u64(), again.json()["dirty"].as_bool()), (Some(5), Some(true)));
+    let saved = post(port, "/api/edits/save", "{}");
+    assert_eq!(saved.status, 200, "{}", String::from_utf8_lossy(&saved.body));
+    let state = get(port, "/api/edits").json();
+    assert_eq!((state["dirty"].as_bool(), state["saved"]["version"].as_u64()), (Some(false), Some(5)));
+    let mut moved = marker.clone();
+    moved["markers"][0]["frame"] = json!(90);
+    let edited = post_edit(port, COMPOSITION, &moved, r#"{ "label": "Move marker" }"#);
+    assert_eq!(edited.json()["dirty"], true);
+    let undone = post(port, "/api/edits/undo", "{}").json();
+    assert_eq!(
+        (undone["document"].clone(), undone["dirty"].as_bool()),
+        (marker.clone(), Some(false)),
+        "the saved marker is back: {undone}"
+    );
+    assert_eq!(post(port, "/api/edits/redo", "{}").json()["dirty"], true);
+    server.shutdown();
+
+    let (server, _) = start(&entry);
+    let port = server.port();
+    let loaded = get(port, "/api/edits").json();
+    assert_eq!(
+        (loaded["document"].clone(), loaded["dirty"].as_bool()),
+        (marker.clone(), Some(false)),
+        "the sidecar loads clean"
+    );
+    let edited = post_edit(port, COMPOSITION, &edit_document(), r#"{ "label": "Add layers" }"#);
+    assert_eq!(edited.json()["dirty"], true);
+    let undone = post(port, "/api/edits/undo", "{}").json();
+    assert_eq!(
+        (undone["document"].clone(), undone["dirty"].as_bool()),
+        (marker.clone(), Some(false)),
+        "back at the saved document: {undone}"
+    );
+    let mut relabelled = marker.clone();
+    relabelled["markers"][0]["label"] = json!("Cut");
+    let same_frame = post_edit(port, COMPOSITION, &relabelled, r#"{ "label": "Label marker" }"#);
+    assert_eq!(same_frame.json()["dirty"], true, "a label is part of the saved document");
+    assert_eq!(post(port, "/api/edits/undo", "{}").json()["dirty"], false);
+    server.shutdown();
+}
+
+#[test]
+fn unsaved_work_in_any_composition_keeps_the_dirty_flag_on() {
+    let dir = scratch("edits-dirty-multi");
+    let entry = dir.path().join("multi.tsx");
+    std::fs::copy(fixture("multi.tsx"), &entry).expect("copies the fixture");
+    let (server, _) = start(&entry);
+    let port = server.port();
+    let first = json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "First" }] });
+    assert_eq!(get(port, "/api/edits?composition=second").json()["dirty"], false);
+    let edited = post_edit(port, "first", &first, r#"{ "label": "Edit the first" }"#);
+    assert_eq!(edited.json()["dirty"], true);
+    assert_eq!(
+        get(port, "/api/edits?composition=second").json()["dirty"],
+        true,
+        "another composition's reply still reports the first's unsaved layers"
+    );
+    assert_eq!(post(port, "/api/edits/save", "{}").status, 200);
+    assert_eq!(get(port, "/api/edits?composition=second").json()["dirty"], false);
+    assert_eq!(post(port, "/api/edits/undo", &json!({ "composition": "first" }).to_string()).status, 200);
+    assert_eq!(
+        get(port, "/api/edits?composition=first").json()["dirty"],
+        true,
+        "undoing past the saved document is unsaved work"
+    );
     server.shutdown();
 }
 
@@ -2579,9 +2722,10 @@ struct Preview {
     notes: thread::JoinHandle<String>,
 }
 
-fn spawn_preview(entry: &Path) -> Preview {
+fn spawn_preview(entry: &Path, args: &[&str]) -> Preview {
     let mut child = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
         .args(["preview", "--exact", "--no-open", "--renderer", "gpu", "--port", "0"])
+        .args(args)
         .arg(entry)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -2643,7 +2787,7 @@ fn a_console_line_is_reported_once_per_build_version() {
     let dir = scratch("console");
     let entry = dir.path().join("video.tsx");
     std::fs::write(&entry, WARNING_ENTRY).expect("writes the entry");
-    let preview = spawn_preview(&entry);
+    let preview = spawn_preview(&entry, &[]);
     let port = preview.port;
     let state = wait_for(port, |state| state["compositions"].as_array().is_some_and(|list| !list.is_empty()));
     assert!(state["error"].is_null(), "{state}");

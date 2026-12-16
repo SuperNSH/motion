@@ -160,9 +160,12 @@ impl Server {
             .tempdir()
             .map_err(|error| Error::io("creating the audio directory", error))?;
         let studio = StudioState::new(&options.entry);
+        let root = studio_edits::project_root(&options.entry);
+        let props_source = options.props_file.as_deref().map(|file| props_source_name(&root, file));
         let shared = Arc::new(Shared {
-            root: studio_edits::project_root(&options.entry),
+            root,
             props_file: options.props_file,
+            props_source: Mutex::new(props_source),
             entry: options.entry,
             composition: options.composition,
             props: Mutex::new(options.props),
@@ -314,6 +317,7 @@ fn start_version() -> u64 {
 struct Shared {
     root: PathBuf,
     props_file: Option<PathBuf>,
+    props_source: Mutex<Option<String>>,
     entry: PathBuf,
     composition: Option<String>,
     props: Mutex<Option<Value>>,
@@ -743,6 +747,7 @@ fn load_saved_props(shared: &Shared) {
     match loaded {
         Ok(props) => {
             *lock(&shared.props) = Some(props);
+            *lock(&shared.props_source) = Some(relative.clone());
             publish(shared, rebuild(shared));
             let _ = writeln!(std::io::stderr(), "note: loaded props from {relative}");
         }
@@ -1574,6 +1579,7 @@ fn state_json(shared: &Shared) -> Value {
         "selected": selected_in(&state, shared.composition.as_deref()),
         "error": state.error.as_ref().map(error_json),
         "props": state.props.clone(),
+        "propsSource": lock(&shared.props_source).clone(),
         "consoleTotal": console_total,
         "console": console,
         "editsVersion": shared.edits_version.load(Ordering::SeqCst),
@@ -1968,8 +1974,17 @@ struct StudioState {
     history: BTreeMap<String, CompositionHistory>,
     version: u64,
     saved: Option<Saved>,
+    saved_documents: BTreeMap<String, Value>,
     error: Option<String>,
     pending: Option<(PathBuf, String)>,
+}
+
+fn saved_snapshot<'a>(documents: impl IntoIterator<Item = (&'a String, &'a EditDocument)>) -> BTreeMap<String, Value> {
+    documents
+        .into_iter()
+        .filter(|(_, document)| !document.is_empty())
+        .map(|(id, document)| (id.clone(), document.to_value()))
+        .collect()
 }
 
 impl StudioState {
@@ -1984,6 +1999,10 @@ impl StudioState {
             Err(error) => state.error = Some(error.to_string()),
         }
         state
+    }
+
+    fn dirty(&self) -> bool {
+        saved_snapshot(self.documents.iter().map(|(id, document)| (id, document.as_ref()))) != self.saved_documents
     }
 }
 
@@ -2017,6 +2036,7 @@ fn load_sidecar(shared: &Shared, compositions: &[CompositionMeta]) {
         .and_then(|documents| check_sidecar_images(&documents, &root))
     {
         Ok(documents) => {
+            studio.saved_documents = saved_snapshot(documents.iter());
             studio.documents = documents.into_iter().map(|(id, document)| (id, Arc::new(document))).collect();
             studio.saved = saved();
         }
@@ -2085,7 +2105,7 @@ fn edits_json(shared: &Shared, composition: Option<String>) -> Value {
             "path": saved.path.display().to_string(),
             "relative": saved.relative,
         })),
-        "dirty": studio.version != studio.saved.as_ref().map_or(0, |saved| saved.version),
+        "dirty": studio.dirty(),
         "studioError": studio.error,
         "orphaned": orphaned,
         "measured": measured,
@@ -2262,7 +2282,9 @@ fn save_edits(shared: &Shared) -> Result<Body, Failure> {
     json.push('\n');
     std::fs::write(&path, json)
         .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("writing {}: {error}", path.display())))?;
-    lock(&shared.studio).saved = Some(Saved { version, path: path.clone(), relative: relative.clone() });
+    let mut studio = lock(&shared.studio);
+    studio.saved = Some(Saved { version, path: path.clone(), relative: relative.clone() });
+    studio.saved_documents = saved_snapshot(documents.iter());
     Ok(json_body(200, &json!({ "path": path.display().to_string(), "relative": relative, "version": version })))
 }
 
@@ -2498,6 +2520,10 @@ fn relative_to_root(root: &Path, file: &Path) -> Result<String, Failure> {
     real.extend(rest.into_iter().rev());
     let relative = real.strip_prefix(root).map_err(|_| outside())?;
     relative.to_str().map(|text| text.replace('\\', "/")).ok_or_else(outside)
+}
+
+fn props_source_name(root: &Path, file: &Path) -> String {
+    relative_to_root(root, file).unwrap_or_else(|_| file.display().to_string().replace('\\', "/"))
 }
 
 fn save_props(shared: &Shared, text: &str) -> Result<Body, Failure> {
