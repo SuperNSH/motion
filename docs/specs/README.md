@@ -64,6 +64,8 @@ compositions share one length, so a mark never needs remembering there.
   accepts, because a spring pop overshoots below 0 as it leaves (those frames are at opacity 0 anyway).
   `blur`, `wipe` and `circleIris` have no keyframe equivalent: the piece that keeps such a transition inside
   a shortened clip replays it over the shorter window.
+- A paste or duplicate into a shorter composition cuts the copy like a trim of its end: a transition whose window
+  lies beyond the cut is dropped and one that straddles it is baked, so the frames the copy keeps draw as the source did.
 - Markers are not part of sidecar format 1, so Save and Export leave them out.
 
 ## The model bound

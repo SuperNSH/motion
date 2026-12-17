@@ -161,7 +161,7 @@ function toolRow(store: StudioStore): JSX.Element {
 function runPreset(store: StudioStore, add: (store: StudioStore, comp: StudioComp) => void): void {
   const comp = store.comp();
   if (comp === null) return;
-  if (store.gesture()) store.dispatch({ type: "END_GESTURE" });
+  store.endGesture();
   store.dispatch({ type: "BEGIN_GESTURE" });
   add(store, comp);
   store.dispatch({ type: "END_GESTURE" });

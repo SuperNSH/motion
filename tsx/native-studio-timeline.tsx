@@ -368,6 +368,7 @@ function Transport(props: { store: StudioStore; view: () => TimelineView; durati
   const state = store.state;
   const player = store.player;
   const playing = () => state().playing;
+  const flagged = () => store.markers().some((marker) => marker.frame === state().frame);
   const marked = () => state().inFrame !== null || state().outFrame !== null;
   const muted = () => player.muted();
   const step = (by: number) => {
@@ -418,8 +419,8 @@ function Transport(props: { store: StudioStore; view: () => TimelineView; durati
         <StudioButton label="Split at playhead" disabled={() => splitTargetsAtPlayhead(store).length === 0} onPress={() => splitAtPlayhead(store)}>
           ✂ Split
         </StudioButton>
-        <StudioButton label="Add a marker at the playhead" onPress={() => { store.endGesture(); store.dispatch({ type: "ADD_MARKER", frame: state().frame }); }}>
-          + Marker
+        <StudioButton label={flagged() ? "Remove the marker at the playhead" : "Add a marker at the playhead"} onPress={() => { store.endGesture(); store.dispatch({ type: "ADD_MARKER", frame: state().frame }); }}>
+          {flagged() ? "− Marker" : "+ Marker"}
         </StudioButton>
       </View>
       <View testID="transport-options" style={TRANSPORT_ROW}>
@@ -491,7 +492,10 @@ function Ruler(props: { store: StudioStore; laneWidth: Signal<number>; view: () 
               testID={`marker-${marker().frame}`}
               accessibilityLabel={`Marker ${marker().frame} ${marker().label}`}
               role="button"
-              onPress={(e) => store.dispatch(e.modifiers.alt ? { type: "DELETE_MARKER", frame: marker().frame } : { type: "SEEK", frame: marker().frame })}
+              onPress={(e) => {
+                if (e.modifiers.alt) store.endGesture();
+                store.dispatch(e.modifiers.alt ? { type: "DELETE_MARKER", frame: marker().frame } : { type: "SEEK", frame: marker().frame });
+              }}
               style={{ position: "absolute", left: clipX(marker().frame, width(), view()) - MARKER_WIDTH / 2, top: 0, width: MARKER_WIDTH, height: 34, alignItems: "center", cursor: "pointer" }}
             >
               <View style={{ width: 7, height: 5, backgroundColor: INK.rose, borderTopRightRadius: 3, borderBottomRightRadius: 3 }} />

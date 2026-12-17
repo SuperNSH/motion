@@ -558,6 +558,8 @@ test("the shortcuts overlay lists every binding once, in its four groups", () =>
   expect([...listed].sort(), "every binding is listed and every listed key is bound").toEqual(boundShortcuts().sort());
   expect(new Set(listed).size).toBe(listed.length);
   expect(SHORTCUT_HELP.flatMap((group) => group.entries).find((entry) => entry.text === "Split at playhead")?.keys).toEqual(["mod+shift+k"]);
+  expect(SHORTCUT_HELP.flatMap((group) => group.entries).find((entry) => entry.text === "⌥-click a marker: delete it")?.keys).toEqual([]);
+  expect(SHORTCUT_HELP.flatMap((group) => group.entries).find((entry) => entry.keys.includes("m"))?.text).toBe("Marker at the playhead (toggles)");
 });
 
 test("the shortcuts overlay names the tabs as the sidebar does: Style to Project, never Inspector", async () => {

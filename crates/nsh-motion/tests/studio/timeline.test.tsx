@@ -480,6 +480,25 @@ test("a text-typing session left open swallows neither + Marker, the gutter's ey
   expect([has(app, "1", "text:Title"), text(app, "id:harness-undo")]).toEqual([true, String(undo - 1)]);
 });
 
+test("the marker flag's alt-press is its own undo step under a text-typing session left open, and the + Marker button says it toggles", async () => {
+  const app = await timeline();
+  await app.press("label:Add text layer");
+  await app.press("label:Leave a text-typing gesture open");
+  const undo = Number(text(app, "id:harness-undo"));
+  await app.press("label:Seek 30");
+  await app.press("label:Add a marker at the playhead");
+  expect([app.count("id:marker-30"), text(app, "id:harness-undo")]).toEqual([1, String(undo + 1)]);
+  expect([app.count("label:Remove the marker at the playhead"), app.count("label:Add a marker at the playhead")]).toEqual([1, 0]);
+  await app.keyboard.down("alt");
+  await app.press("id:marker-30");
+  await app.keyboard.up("alt");
+  expect([app.count("id:marker-30"), text(app, "id:harness-undo")]).toEqual([0, String(undo + 2)]);
+  await app.press("label:Undo");
+  expect([app.count("id:marker-30"), has(app, "1", "text:abc"), text(app, "id:harness-undo")], "the marker returns, the text stays").toEqual([1, true, String(undo + 1)]);
+  await app.press("label:Remove the marker at the playhead");
+  expect([app.count("id:marker-30"), app.count("label:Add a marker at the playhead")]).toEqual([0, 1]);
+});
+
 test("the first transport row stays one line at 960 wide with the marks and Split showing", async () => {
   for (const width of [1175, 960]) {
     const app = await open("./timeline.tsx", { width, height: 860, platform: "macos" });

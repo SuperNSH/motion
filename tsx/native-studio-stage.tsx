@@ -880,7 +880,7 @@ export function StudioStage(props: { store: StudioStore; style?: ViewStyle }) {
       pan: state().pan,
       last: { x: 0, y: 0 },
     };
-    if (store.gesture()) store.dispatch({ type: "END_GESTURE" });
+    store.endGesture();
     const tool = store.tool();
     if (tool === "hand") {
       drag = { ...base, mode: "pan" };
