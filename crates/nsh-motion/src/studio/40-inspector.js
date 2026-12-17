@@ -677,8 +677,8 @@ function renameInline(container, current, done, options) {
   input.select();
   const finish = (commit) => {
     const value = input.value.trim();
+    container.textContent = current;
     if (commit && (value || (options && options.allowEmpty)) && value !== current) done(value);
-    else container.textContent = current;
   };
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter") { event.preventDefault(); input.blur(); }

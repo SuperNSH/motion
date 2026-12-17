@@ -346,6 +346,29 @@ fn the_studio_page_carries_the_round_9_fixes() {
 }
 
 #[test]
+fn the_studio_page_carries_the_round_12_fixes() {
+    let dir = scratch("round-12");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hooks = [
+        "const live = layerById(layer.id); if (live) renameInline(name, live.name, (value) => renameLayer(live.id, value));",
+        "if (live) toggleLayerField(live.id, \"visible\", live.visible === false);",
+        "if (live) toggleLayerField(live.id, \"locked\", !live.locked);",
+        "const title = layer.name + \": double-click to rename\"; if (nameNode.title !== title) nameNode.title = title;",
+        "container.textContent = current; if (commit && (value || (options && options.allowEmpty)) && value !== current) done(value);",
+    ];
+    let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
+    assert!(missing.is_empty(), "the page needs {missing:?}");
+    assert_eq!(
+        flat.matches("renameInline(name, layer.name, (value) => renameLayer(layer.id, value));").count(),
+        1,
+        "only the Layers tab, which rebuilds its rows, renames from the name captured at row creation"
+    );
+    server.shutdown();
+}
+
+#[test]
 fn frame_five_is_the_render_still_of_frame_five() {
     let dir = scratch("frame");
     let entry = entry_in(dir.path());

@@ -315,12 +315,14 @@ function studioRow(layer) {
   const eye = iconButton("icon-btn", "eye", "");
   eye.addEventListener("click", (event) => {
     event.stopPropagation();
-    toggleLayerField(layer.id, "visible", layer.visible === false);
+    const live = layerById(layer.id);
+    if (live) toggleLayerField(live.id, "visible", live.visible === false);
   });
   const lock = iconButton("icon-btn", "unlock", "");
   lock.addEventListener("click", (event) => {
     event.stopPropagation();
-    toggleLayerField(layer.id, "locked", !layer.locked);
+    const live = layerById(layer.id);
+    if (live) toggleLayerField(live.id, "locked", !live.locked);
   });
   label.append(eye, lock);
   label.addEventListener("click", (event) => {
@@ -332,7 +334,8 @@ function studioRow(layer) {
   label.addEventListener("dblclick", (event) => {
     if (event.target.closest(".icon-btn")) return;
     event.stopPropagation();
-    renameInline(name, layer.name, (value) => renameLayer(layer.id, value));
+    const live = layerById(layer.id);
+    if (live) renameInline(name, live.name, (value) => renameLayer(live.id, value));
   });
   label.addEventListener("contextmenu", (event) => showLayerMenu(event, layer.id));
   row.appendChild(label);
@@ -405,6 +408,8 @@ function updateStudioRow(row, layer) {
   if (nameNode && !nameNode.querySelector("input")) {
     const label = layer.name + (studio.copiedFromTsx && studio.copiedFromTsx.has(layer.id) ? "  (copy)" : "");
     if (nameNode.textContent !== label) nameNode.textContent = label;
+    const title = layer.name + ": double-click to rename";
+    if (nameNode.title !== title) nameNode.title = title;
   }
   const time = row.querySelector(".tl-label .time");
   if (time) time.textContent = (layer.from / fps()).toFixed(2) + "s · " + layer.duration + "f";
