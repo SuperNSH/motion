@@ -21,6 +21,7 @@ import {
   type LayerBounds,
   type PlacedLayer,
   type StudioBoxStyle,
+  type StudioFill,
   type StudioLayer,
   type StudioTextStyle,
   type StudioTool,
@@ -515,13 +516,17 @@ export function OverlayBody(props: { layer: StudioLayer }) {
   const box = () => layer().box as StudioBoxStyle;
   const shape = () => layer().shape ?? "rect";
   const line = () => lineStyle(box());
+  const textWidth = (): "100%" | number => {
+    const max = text().maxWidth;
+    return max === null ? "100%" : Math.min(layer().width, max);
+  };
   return (
     <>
       <If when={layer().kind === "text"}>
         {() => (
           <Text
             testID={`overlay-text-${layer().id}`}
-            style={{ width: text().maxWidth === null ? "100%" : Math.min(layer().width, text().maxWidth), textAlignVertical: "top", ...textStyle(text(), layer().shadow === null ? undefined : shadowCss(layer().shadow), text().align) }}
+            style={{ width: textWidth(), textAlignVertical: "top", ...textStyle(text(), layer().shadow === null ? undefined : shadowCss(layer().shadow), text().align) }}
           >
             {text().text}
           </Text>
