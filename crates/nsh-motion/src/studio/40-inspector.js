@@ -662,7 +662,7 @@ function renameLayer(id, name) {
   if (!layer || !name || name === layer.name) return;
   studio.mutate("Rename", (doc) => {
     const target = doc.layers.find((item) => item.id === id);
-    if (target) target.name = name.slice(0, 80);
+    if (target) target.name = uniqueName(doc, name, target.id);
   }, studio.beginGesture("rename"));
 }
 

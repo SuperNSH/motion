@@ -177,6 +177,11 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     let html = String::from_utf8_lossy(&page.body);
     assert!(html.contains("<!doctype html>"));
     assert!(html.contains("definition.multiline"), "multiline strings get a textarea");
+    assert!(
+        html.contains("if (target) target.name = uniqueName(doc, name, target.id);")
+            && html.contains("stem.slice(0, 80 - tail.length) + tail"),
+        "a rename never collides with another layer's name"
+    );
     for hook in [
         "function resetLayers",
         "track.sound === true",
