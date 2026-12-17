@@ -361,6 +361,7 @@ fn the_studio_page_carries_the_round_12_fixes() {
         "const capped = (tail) => Array.from(stem).slice(0, 80 - tail.length).join(\"\") + tail;",
         "if (layer) { clearStickyStatus(); setStatus(\"Logo uses \" + images[0].path + \". Pick another file in the inspector.\", \"ok\"); }",
         "if (!layer) return; clearStickyStatus(); setStatus(src ?",
+        "if (value && value !== layer.name) renameLayer(layer.id, value); else name.value = layer.name;",
     ];
     let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
     assert!(missing.is_empty(), "the page needs {missing:?}");

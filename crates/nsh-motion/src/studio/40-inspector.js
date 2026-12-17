@@ -549,7 +549,10 @@ function setupEditForm() {
   const name = $("f-name");
   name.addEventListener("change", () => {
     const layer = primaryLayer();
-    if (layer) renameLayer(layer.id, name.value.trim() || layer.name);
+    if (!layer) return;
+    const value = name.value.trim();
+    if (value && value !== layer.name) renameLayer(layer.id, value);
+    else name.value = layer.name;
   });
   $("f-visible").addEventListener("click", () => {
     const layer = primaryLayer();
