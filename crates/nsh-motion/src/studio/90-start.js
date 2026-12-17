@@ -271,11 +271,6 @@ function setupControls() {
   $("qa-severity").addEventListener("change", renderFindings);
   $("qa-category").addEventListener("change", renderFindings);
   $("qa-copy").addEventListener("click", copyFindings);
-  $("qa-options-toggle").addEventListener("click", () => {
-    qaOptions.expanded = !qaOptions.expanded;
-    storeFlag("studio.qa-options", qaOptions.expanded);
-    syncQaCompact();
-  });
   ["studio", "history", "tree"].forEach((name) => {
     const head = $(name + "-head");
     const body = name === "history" ? $("history-list") : $(name + "-body");
@@ -410,7 +405,6 @@ function start() {
   setupInlineEditor();
   setupTimeline();
   setupPreview();
-  if (window.ResizeObserver) new ResizeObserver(syncQaCompact).observe(document.querySelector("#panel-qa .qa-check"));
   updateTransport();
   updateZoomButtons();
   setTool("select");

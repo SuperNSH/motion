@@ -182,6 +182,13 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
             && html.contains("stem.slice(0, 80 - tail.length) + tail"),
         "a rename never collides with another layer's name"
     );
+    assert!(
+        html.contains("#panel-qa { display: flex; flex-direction: column; gap: 8px; overflow: auto;")
+            && html.contains("#panel-qa > .qa-check { flex: 1 0 auto; }")
+            && html.contains("min-height: 140px;")
+            && html.contains(".qa-progress { flex: none; height: 4px;"),
+        "the QA panel scrolls as a whole and keeps a finding card and its progress bar visible"
+    );
     for hook in [
         "function resetLayers",
         "track.sound === true",
@@ -240,7 +247,7 @@ fn the_studio_page_carries_the_round_7_fixes() {
     for hook in [
         "occupied.has(other)",
         "max-height: 30%",
-        "min-height: 48px",
+        "min-height: 140px",
         "slice(0, slash + 1)) + studio.state.saved.relative",
         "function withFocusedSync",
         "Stop alpha",
@@ -288,9 +295,6 @@ fn the_studio_page_carries_the_round_8_fixes() {
         "label: \"Inner radius\"",
         "label: \"Head angle\"",
         "class=\"field-hint\"",
-        "id=\"qa-options-toggle\"",
-        "function syncQaCompact",
-        ".qa-check.compact:not(.expanded) .qa-options",
         "max-height: 30%",
         "[data-kind=\"image\"] [data-section=\"transform\"]",
         "id=\"f-src-choose\"",

@@ -1179,21 +1179,7 @@ function filteredFindings() {
   return check.findings.filter((finding) => (!severity || finding.severity === severity) && (!category || findingCategory(finding) === category));
 }
 
-const QA_COMPACT_HEIGHT = 170;
-const qaOptions = { expanded: storedFlag("studio.qa-options", false) };
-
-function syncQaCompact() {
-  const card = document.querySelector("#panel-qa .qa-check");
-  const toggle = $("qa-options-toggle");
-  const compact = card.clientHeight > 0 && card.clientHeight < QA_COMPACT_HEIGHT;
-  card.classList.toggle("compact", compact);
-  card.classList.toggle("expanded", compact && qaOptions.expanded);
-  toggle.hidden = !compact;
-  toggle.setAttribute("aria-expanded", String(compact && qaOptions.expanded));
-}
-
 function renderFindings() {
-  syncQaCompact();
   const list = $("qa-findings");
   const busy = checkBusy();
   list.textContent = "";

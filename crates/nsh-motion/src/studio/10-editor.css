@@ -286,14 +286,12 @@
 .popover.narrow { width: 210px; }
 .popover-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; }
 .popover-head .btn { height: 24px; width: 24px; }
-#panel-qa { display: flex; flex-direction: column; gap: 8px; overflow: hidden; padding-bottom: 12px; }
-#panel-qa > .card { min-height: 0; margin: 0; padding: 8px 10px; gap: 6px; }
-#panel-qa > .qa-check { flex: 1 1 0; min-height: 0; overflow: auto; }
+#panel-qa { display: flex; flex-direction: column; gap: 8px; overflow: auto; padding-bottom: 12px; }
+#panel-qa > .card { margin: 0; padding: 8px 10px; gap: 6px; }
+#panel-qa > .qa-check { flex: 1 0 auto; }
 #panel-qa > .qa-export { flex: none; }
 #panel-qa .card-head { flex: none; }
 #panel-qa .card-head > .status { flex: 1 1 auto; min-width: 0; }
-#qa-options-toggle { flex: none; }
-.qa-check.compact:not(.expanded) .qa-options, .qa-check.compact:not(.expanded) .qa-tools { display: none; }
 .qa-options { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
 .qa-options .f.inline { flex-direction: row; align-items: center; gap: 6px; white-space: nowrap; }
 .qa-options .f.inline select, .qa-options .f.inline input { width: auto; min-width: 0; }
@@ -302,7 +300,7 @@
 .qa-options #qa-caption { width: 52px; }
 .qa-options .check { white-space: nowrap; margin-left: auto; }
 .qa-tools select { height: 24px; font-size: 11px; max-width: 140px; }
-.qa-findings { display: flex; flex-direction: column; gap: 4px; flex: 1 1 0; min-height: 48px; overflow: auto; padding-right: 2px; }
+.qa-findings { display: flex; flex-direction: column; gap: 4px; flex: 1 1 0; min-height: 140px; overflow: auto; padding-right: 2px; }
 .finding {
   display: grid; grid-template-columns: 14px minmax(0, 1fr) auto auto; gap: 3px 8px; align-items: start; padding: 7px 8px; border-radius: 6px;
   background: var(--sunken); cursor: pointer; text-align: left; border: 1px solid transparent; width: 100%; color: inherit;
@@ -324,7 +322,7 @@
 .finding-item > span:first-child { white-space: nowrap; flex: none; }
 .finding-item:hover { background: var(--raise); color: var(--text); }
 .finding-item-list { display: flex; flex-direction: column; gap: 2px; padding-left: 22px; }
-.qa-progress { height: 4px; border-radius: 2px; background: var(--raise); overflow: hidden; }
+.qa-progress { flex: none; height: 4px; border-radius: 2px; background: var(--raise); overflow: hidden; }
 .qa-progress i { display: block; height: 100%; background: var(--accent); width: 0; }
 .kf-tooltip { position: fixed; z-index: 35; padding: 3px 8px; border-radius: 5px; background: var(--panel-2); border: 1px solid var(--line-2); color: var(--text); font: 11px ui-monospace, "SF Mono", Menlo, Consolas, monospace; pointer-events: none; white-space: nowrap; }
 .hist-row { display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border-radius: 5px; border: 0; background: none; color: var(--muted); cursor: pointer; text-align: left; font-size: 12px; width: 100%; min-width: 0; }
