@@ -446,10 +446,6 @@ function activeComp(state: StudioState): StudioComp | null {
   return state.comps.find((comp) => comp.id === state.activeCompId) ?? null;
 }
 
-function totalOf(state: StudioState): number {
-  return activeComp(state)?.duration ?? 0;
-}
-
 function documentOf(state: StudioState): StudioDocument {
   const id = state.activeCompId;
   return (id !== null && state.documents[id]) || EMPTY_DOCUMENT;

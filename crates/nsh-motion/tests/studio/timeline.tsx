@@ -8,6 +8,7 @@ import { createStudioStore, type StudioStore } from "../../../../tsx/native-stud
 import { previewState } from "../../../../tsx/preview.ts";
 import { CompositionStage } from "../../../../tsx/player.tsx";
 import { StudioTimeline } from "../../../../tsx/native-studio-timeline";
+import { useStudioShortcuts } from "../../../../tsx/native-studio-shortcuts";
 
 function Scene() {
   const frame = useCurrentFrame();
@@ -36,6 +37,7 @@ function layerLine(store: StudioStore, id: string): string {
     `kf:${keys("x")},${keys("y")},${keys("scale")},${keys("rotation")},${keys("opacity")}`,
     `in:${transition(layer.transitionIn)}`,
     `out:${transition(layer.transitionOut)}`,
+    `text:${layer.text?.text ?? "-"}`,
   ].join(" | ");
 }
 
@@ -102,6 +104,10 @@ function Readout(props: { store: StudioStore }) {
             const layer = first("layer-1");
             if (layer !== undefined) store.dispatch({ type: "SET_KEYFRAME", id: layer.id, prop: "opacity", frame: state().frame - layer.from, value: layer.opacity });
           })}
+          {button("Leave a text-typing gesture open", () => {
+            store.dispatch({ type: "BEGIN_GESTURE" });
+            store.dispatch({ type: "UPDATE_LAYER", id: "layer-1", patch: { text: { text: "abc" } } });
+          })}
         </View>
       </View>
       {readout("harness-frame", () => String(state().frame))}
@@ -127,6 +133,7 @@ function Readout(props: { store: StudioStore }) {
 
 function Harness() {
   const store = createStudioStore(previewState, { load: false });
+  useStudioShortcuts(store);
   return (
     <View style={{ flex: 1, padding: 12, justifyContent: "flex-end" }}>
       <Readout store={store} />

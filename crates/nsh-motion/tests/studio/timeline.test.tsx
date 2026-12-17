@@ -11,6 +11,7 @@ const layer = (app: App, id: string): string[] => text(app, `id:harness-layer-${
 const from = (app: App, id: string): number => Number(layer(app, id)[0].split(",")[0]);
 const span = (app: App, id: string): number => Number(layer(app, id)[0].split(",")[1]);
 const near = (a: number, b: number): boolean => Math.abs(a - b) < 2;
+const has = (app: App, id: string, needle: string): boolean => text(app, `id:harness-layer-${id}`).includes(needle);
 
 async function shot(app: App, name: string): Promise<void> {
   try {
@@ -446,6 +447,37 @@ test("Split at playhead is disabled for a locked clip under the playhead, by the
   expect([text(app, "id:harness-layers"), text(app, "id:harness-undo")], "nothing splits").toEqual(["1", undo]);
   await app.press("label:Unlock Text 1");
   expect([text(app, "id:harness-selection"), app.enabled("label:Split at playhead")]).toEqual(["layer-1", true]);
+});
+
+test("a text-typing session left open swallows neither + Marker, the gutter's eye and lock, nor the mod+d and backspace shortcuts: each is one undo step that reverts only itself", async () => {
+  const app = await timeline();
+  await app.press("label:Add text layer");
+  await app.press("label:Leave a text-typing gesture open");
+  const undo = Number(text(app, "id:harness-undo"));
+  expect([has(app, "1", "text:abc"), undo]).toEqual([true, 2]);
+  await app.press("label:Seek 30");
+  await app.press("label:Add a marker at the playhead");
+  expect([text(app, "id:harness-markers"), text(app, "id:harness-undo")]).toEqual(["30", String(undo + 1)]);
+  await app.press("label:Undo");
+  expect([text(app, "id:harness-markers"), has(app, "1", "text:abc"), text(app, "id:harness-undo")], "the marker goes, the text stays").toEqual(["", true, String(undo)]);
+  await app.press("label:Visibility of Text 1");
+  expect([has(app, "1", "v:0"), text(app, "id:harness-undo")]).toEqual([true, String(undo + 1)]);
+  await app.press("label:Undo");
+  expect([has(app, "1", "v:1"), has(app, "1", "text:abc"), text(app, "id:harness-undo")]).toEqual([true, true, String(undo)]);
+  await app.press("label:Lock Text 1");
+  expect([has(app, "1", "l:1"), text(app, "id:harness-undo")]).toEqual([true, String(undo + 1)]);
+  await app.press("label:Undo");
+  expect([has(app, "1", "l:0"), has(app, "1", "text:abc"), text(app, "id:harness-undo")]).toEqual([true, true, String(undo)]);
+  await app.keyboard.press("mod+d");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-undo")]).toEqual(["2", String(undo + 1)]);
+  await app.press("label:Undo");
+  expect([text(app, "id:harness-layers"), has(app, "1", "text:abc"), text(app, "id:harness-undo")]).toEqual(["1", true, String(undo)]);
+  await app.keyboard.press("backspace");
+  expect([text(app, "id:harness-layers"), text(app, "id:harness-undo")]).toEqual(["0", String(undo + 1)]);
+  await app.press("label:Undo");
+  expect([text(app, "id:harness-layers"), has(app, "1", "text:abc"), text(app, "id:harness-undo")]).toEqual(["1", true, String(undo)]);
+  await app.press("label:Undo");
+  expect([has(app, "1", "text:Title"), text(app, "id:harness-undo")]).toEqual([true, String(undo - 1)]);
 });
 
 test("the first transport row stays one line at 960 wide with the marks and Split showing", async () => {

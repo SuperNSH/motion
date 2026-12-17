@@ -597,6 +597,75 @@ test("a gesture another editor left open ends at the Inspector's next chip, typi
   expect([text(app, "id:x-value"), styleField(app, "1", "weight"), text(app, "id:harness-undo")]).toEqual(["32", "300", String(undo + 3)]);
 });
 
+test("a keyframe value typed into the Motion tab is one undo step whatever its length, and the edit after it is its own step", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Motion tab");
+  await app.press("label:Toggle keyframe on x");
+  const undo = Number(text(app, "id:harness-undo"));
+  expect([app.value("id:keyframe-value-x-0"), undo]).toEqual(["32", 2]);
+  await app.clear("id:keyframe-value-x-0");
+  await app.type("id:keyframe-value-x-0", "120");
+  expect([app.value("id:keyframe-value-x-0"), has(app, "1", "kf:x=1,y=0"), text(app, "id:harness-undo")], "three digits, one step").toEqual(["120", true, String(undo + 1)]);
+  await app.press("label:Undo");
+  expect([app.value("id:keyframe-value-x-0"), has(app, "1", "kf:x=1,y=0"), text(app, "id:harness-undo")], "one undo restores the value and keeps the key").toEqual(["32", true, String(undo)]);
+  await app.press("label:Redo");
+  expect(app.value("id:keyframe-value-x-0")).toBe("120");
+  await app.press("label:Easing of x at 0 easeIn");
+  expect(text(app, "id:harness-undo")).toBe(String(undo + 2));
+  await app.press("label:Undo");
+  expect([app.value("id:keyframe-value-x-0"), selected(app, "Easing of x at 0 linear"), text(app, "id:harness-undo")]).toEqual(["120", true, String(undo + 1)]);
+});
+
+test("a keyframe value typed while the text field's session is left open is its own undo step: Enter ends it, and one undo reverts only the keyframe", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Motion tab");
+  await app.press("label:Toggle keyframe on y");
+  await app.press("label:Style tab");
+  await app.clear("id:inspector-text");
+  await app.type("id:inspector-text", "abc");
+  const undo = Number(text(app, "id:harness-undo"));
+  expect([styleField(app, "1", "text"), undo]).toEqual(["abc", 3]);
+  await app.press("label:Motion tab");
+  await app.clear("id:keyframe-value-y-0");
+  await app.type("id:keyframe-value-y-0", "77");
+  await app.submit("id:keyframe-value-y-0");
+  expect([app.value("id:keyframe-value-y-0"), has(app, "1", ",y=1,"), text(app, "id:harness-undo")]).toEqual(["77", true, String(undo + 1)]);
+  await app.press("label:Undo");
+  expect([app.value("id:keyframe-value-y-0"), styleField(app, "1", "text"), has(app, "1", ",y=1,"), text(app, "id:harness-undo")], "one undo reverts only the keyframe").toEqual(["79.2", "abc", true, String(undo)]);
+  await app.press("label:Undo");
+  expect([styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual(["Title", String(undo - 1)]);
+});
+
+test("a text-typing session left open swallows neither the Layers tab's reorder icons, its eye nor its lock: each is one undo step that reverts only itself", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Add shape layer");
+  await app.press("label:Layers tab");
+  await app.press("label:Select layer Text 1");
+  await app.press("label:Style tab");
+  await app.clear("id:inspector-text");
+  await app.type("id:inspector-text", "abc");
+  const undo = Number(text(app, "id:harness-undo"));
+  expect([styleField(app, "1", "text"), text(app, "id:harness-selection"), undo]).toEqual(["abc", "layer-1", 3]);
+  await app.press("label:Layers tab");
+  await app.press("label:Bring Text 1 forward");
+  expect([text(app, "id:harness-order"), text(app, "id:harness-undo")]).toEqual(["layer-2,layer-1", String(undo + 1)]);
+  await app.press("label:Undo");
+  expect([text(app, "id:harness-order"), styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual(["layer-1,layer-2", "abc", String(undo)]);
+  await app.press("label:Visibility of Text 1");
+  expect([has(app, "1", "v:0"), text(app, "id:harness-undo")]).toEqual([true, String(undo + 1)]);
+  await app.press("label:Undo");
+  expect([has(app, "1", "v:1"), styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual([true, "abc", String(undo)]);
+  await app.press("label:Lock Text 1");
+  expect([has(app, "1", "l:1"), text(app, "id:harness-undo")]).toEqual([true, String(undo + 1)]);
+  await app.press("label:Undo");
+  expect([has(app, "1", "l:0"), styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual([true, "abc", String(undo)]);
+  await app.press("label:Undo");
+  expect([styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual(["Title", String(undo - 1)]);
+});
+
 test("the Transform fields read a keyframed property at the playhead", async () => {
   const app = await sidebar();
   await app.press("label:Add text layer");

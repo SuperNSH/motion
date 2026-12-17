@@ -36,6 +36,7 @@ export type StudioStore = {
   pan: () => { x: number; y: number };
   activeTab: () => StudioTab;
   gesture: () => boolean;
+  endGesture: () => void;
   sidecarPath: () => string | null;
   entryPath: () => string | null;
   loadStatus: () => LoadStatus;
@@ -215,6 +216,7 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
     pan: () => state().pan,
     activeTab: () => state().activeTab,
     gesture: () => state().gesture !== null,
+    endGesture: () => dispatch({ type: "END_GESTURE" }),
     sidecarPath: () => studioPaths().sidecar,
     entryPath: () => studioPaths().entry,
     loadStatus,

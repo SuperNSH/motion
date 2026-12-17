@@ -145,6 +145,7 @@ export function boundShortcuts(): string[] {
 
 function runShortcut(store: StudioStore, keystroke: string): void {
   if (shortcutsOpen() && keystroke !== "shift+/") return;
+  store.endGesture();
   SHORTCUTS[keystroke]?.(store);
 }
 

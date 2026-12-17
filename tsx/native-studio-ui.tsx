@@ -226,7 +226,9 @@ export function Field(props: {
   );
 }
 
-export function NumberField(props: { id: string; label: string; name?: string; value: () => number; onChange: (value: number) => void; width?: number; min?: number; max?: number; integer?: boolean; disabled?: boolean }) {
+export type Typing = { onFocus: () => void; onChange: () => void; onSubmit: () => void };
+
+export function NumberField(props: { id: string; label: string; name?: string; value: () => number; onChange: (value: number) => void; width?: number; min?: number; max?: number; integer?: boolean; disabled?: boolean; typing?: Typing }) {
   const draft = signal(displayNumber(props.value()));
   effect(() => {
     const current = props.value();
@@ -244,7 +246,9 @@ export function NumberField(props: { id: string; label: string; name?: string; v
         disabled={props.disabled ?? false}
         value={draft()}
         style={{ ...INPUT_STYLE, width: props.width ?? NUMBER_WIDTH, height: 26, paddingHorizontal: 8, fontSize: 12, ...TABULAR }}
+        onFocus={props.typing?.onFocus}
         onChange={(e) => {
+          props.typing?.onChange();
           draft.set(e.value);
           const parsed = Number(e.value);
           if (e.value.trim() === "" || !Number.isFinite(parsed)) return;
@@ -253,8 +257,12 @@ export function NumberField(props: { id: string; label: string; name?: string; v
           if (props.max !== undefined) next = Math.min(props.max, next);
           props.onChange(next);
         }}
+        // why: a dispatch from an Input's blur re-renders the thunk child under the pointer and nsh drops that press, so a blur ends no session.
         onBlur={reseed}
-        onSubmit={reseed}
+        onSubmit={() => {
+          props.typing?.onSubmit();
+          reseed();
+        }}
       />
     </View>
   );

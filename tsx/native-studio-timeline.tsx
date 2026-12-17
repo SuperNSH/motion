@@ -175,7 +175,7 @@ function splitTargetsAtPlayhead(store: StudioStore): string[] {
 export function splitAtPlayhead(store: StudioStore): void {
   const targets = splitTargetsAtPlayhead(store);
   if (targets.length === 0) return;
-  if (store.gesture()) store.dispatch({ type: "END_GESTURE" });
+  store.endGesture();
   store.dispatch({ type: "BEGIN_GESTURE" });
   for (const id of targets) store.dispatch({ type: "SPLIT_CLIP_AT", id, frame: store.state().frame });
   store.dispatch({ type: "END_GESTURE" });
@@ -238,7 +238,7 @@ export function StudioTimeline(props: { store: StudioStore }) {
   };
   let drag: Drag | null = null;
   const begin = (e: PressEvent, lane: StudioLayer | undefined, scrub: boolean): void => {
-    if (store.gesture()) store.dispatch({ type: "END_GESTURE" });
+    store.endGesture();
     const idle: Drag = { mode: "scrub", id: "", startX: e.position.x, pageOrigin: e.pagePosition.x - e.position.x, clip: { from: 0, duration: 0 }, viewStart: 0, moved: false, done: false };
     if (store.tool() === "hand" || e.modifiers.alt) {
       drag = { ...idle, mode: "pan", viewStart: view().start };
@@ -418,7 +418,7 @@ function Transport(props: { store: StudioStore; view: () => TimelineView; durati
         <StudioButton label="Split at playhead" disabled={() => splitTargetsAtPlayhead(store).length === 0} onPress={() => splitAtPlayhead(store)}>
           ✂ Split
         </StudioButton>
-        <StudioButton label="Add a marker at the playhead" onPress={() => store.dispatch({ type: "ADD_MARKER", frame: state().frame })}>
+        <StudioButton label="Add a marker at the playhead" onPress={() => { store.endGesture(); store.dispatch({ type: "ADD_MARKER", frame: state().frame }); }}>
           + Marker
         </StudioButton>
       </View>
@@ -587,8 +587,12 @@ function TrackRow(props: { gutter: JSX.Element; children?: JSX.Element }) {
 
 export function LayerEye(props: { store: StudioStore; layer: () => StudioLayer; testPrefix?: string }) {
   const layer = props.layer;
+  const toggle = (): void => {
+    props.store.endGesture();
+    props.store.dispatch({ type: "TOGGLE_VISIBLE", id: layer().id });
+  };
   return (
-    <View testID={`${props.testPrefix ?? "eye"}-${layer().id}`} accessibilityLabel={`Visibility of ${layer().name}`} role="button" onPress={() => props.store.dispatch({ type: "TOGGLE_VISIBLE", id: layer().id })} style={SLOT_STYLE}>
+    <View testID={`${props.testPrefix ?? "eye"}-${layer().id}`} accessibilityLabel={`Visibility of ${layer().name}`} role="button" onPress={toggle} style={SLOT_STYLE}>
       <Text style={{ color: layer().visible ? INK.text : INK.faint, fontSize: 12, lineHeight: 14 }}>{layer().visible ? "◉" : "○"}</Text>
     </View>
   );
@@ -596,8 +600,12 @@ export function LayerEye(props: { store: StudioStore; layer: () => StudioLayer; 
 
 export function LayerLock(props: { store: StudioStore; layer: () => StudioLayer; testPrefix?: string }) {
   const layer = props.layer;
+  const toggle = (): void => {
+    props.store.endGesture();
+    props.store.dispatch({ type: "TOGGLE_LOCK", id: layer().id });
+  };
   return (
-    <View testID={`${props.testPrefix ?? "lock"}-${layer().id}`} accessibilityLabel={layer().locked ? `Unlock ${layer().name}` : `Lock ${layer().name}`} role="button" onPress={() => props.store.dispatch({ type: "TOGGLE_LOCK", id: layer().id })} style={SLOT_STYLE}>
+    <View testID={`${props.testPrefix ?? "lock"}-${layer().id}`} accessibilityLabel={layer().locked ? `Unlock ${layer().name}` : `Lock ${layer().name}`} role="button" onPress={toggle} style={SLOT_STYLE}>
       <Text style={{ color: layer().locked ? INK.amber : INK.faint, fontSize: 12, lineHeight: 14 }}>{layer().locked ? "▣" : "□"}</Text>
     </View>
   );

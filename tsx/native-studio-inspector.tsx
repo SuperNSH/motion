@@ -23,7 +23,7 @@ import {
   type TransitionKind,
 } from "./native-studio-state";
 import { LayerEye, LayerLock } from "./native-studio-timeline";
-import { ChipRow, Dot, Field, INK, INPUT_STYLE, LABEL, MUTED, NumberField, PANEL_STYLE, Row, Section, StudioButton, StudioSwitch, StudioTabs, TABULAR, displayNumber, percent, type DragHandlers } from "./native-studio-ui";
+import { ChipRow, Dot, Field, INK, INPUT_STYLE, LABEL, MUTED, NumberField, PANEL_STYLE, Row, Section, StudioButton, StudioSwitch, StudioTabs, TABULAR, displayNumber, percent, type DragHandlers, type Typing } from "./native-studio-ui";
 
 type FrameSize = { width: number; height: number };
 
@@ -81,39 +81,31 @@ function only<T>(items: T[]): T[] {
   return items.length === 1 ? items : [];
 }
 
-function endGesture(store: StudioStore): void {
-  if (store.gesture()) store.dispatch({ type: "END_GESTURE" });
-}
-
 function tap(store: StudioStore, run: () => void): void {
-  endGesture(store);
+  store.endGesture();
   run();
 }
 
 function dragGesture(store: StudioStore): DragHandlers {
   return {
     onDragStart: () => {
-      endGesture(store);
+      store.endGesture();
       store.dispatch({ type: "BEGIN_GESTURE" });
     },
     onDragEnd: () => store.dispatch({ type: "END_GESTURE" }),
   };
 }
 
-type Typing = { onFocus: () => void; onChange: () => void };
-
 function typingGesture(store: StudioStore): Typing {
-  let open = false;
-  const begin = (): void => {
-    endGesture(store);
-    store.dispatch({ type: "BEGIN_GESTURE" });
-    open = true;
-  };
   return {
-    onFocus: begin,
-    onChange: () => {
-      if (!open || store.gesture() === null) begin();
+    onFocus: () => {
+      store.endGesture();
+      store.dispatch({ type: "BEGIN_GESTURE" });
     },
+    onChange: () => {
+      if (!store.gesture()) store.dispatch({ type: "BEGIN_GESTURE" });
+    },
+    onSubmit: () => store.endGesture(),
   };
 }
 
@@ -255,7 +247,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
     textDraft.set(l().text?.text ?? "");
   };
   const submit = (): void => {
-    endGesture(store);
+    store.endGesture();
     restoreDrafts();
   };
   // why: nsh re-runs an effect for every signal it reads, so the drafts are read untracked or a cleared field would refill at once.
@@ -288,6 +280,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             nameDraft.set(e.value);
             if (e.value !== "") patch({ name: e.value });
           }}
+          // why: a dispatch from an Input's blur re-renders the thunk child under the pointer and nsh drops that press, so a blur ends no session.
           onBlur={restoreDrafts}
           onSubmit={submit}
         />
@@ -475,6 +468,7 @@ function KeyframeCard(props: { store: StudioStore; layer: () => StudioLayer; pro
   const list = () => l().keyframes[prop] ?? [];
   const at = () => clamp(Math.round(store.state().frame - l().from), 0, l().duration);
   const sampled = () => sample(list(), at(), l()[prop]);
+  const valueTyping = typingGesture(store);
   const toggle = () => {
     const frame = at();
     if (list().some((keyframe) => keyframe.frame === frame)) store.dispatch({ type: "DELETE_KEYFRAME", id: l().id, prop, frame });
@@ -522,6 +516,7 @@ function KeyframeCard(props: { store: StudioStore; layer: () => StudioLayer; pro
                 min={prop === "opacity" ? 0 : prop === "scale" ? 0.01 : undefined}
                 max={prop === "opacity" ? 1 : undefined}
                 disabled={locked()}
+                typing={valueTyping}
                 onChange={(value) => store.dispatch({ type: "SET_KEYFRAME", id: l().id, prop, frame: keyframe().frame, value, easing: keyframe().easing })}
               />
               <StudioButton label={`Delete keyframe ${prop} at ${keyframe().frame}`} tone="danger" disabled={locked} onPress={() => tap(store, () => store.dispatch({ type: "DELETE_KEYFRAME", id: l().id, prop, frame: keyframe().frame }))}>
@@ -654,7 +649,7 @@ function LayerRow(props: { store: StudioStore; layer: () => StudioLayer }) {
         {() => (
           <Row gap={4}>
             {REORDERS.map(([dir, glyph, label]) => (
-              <StudioButton label={label(l().name)} square disabled={() => l().locked} onPress={() => reorder(dir)}>
+              <StudioButton label={label(l().name)} square disabled={() => l().locked} onPress={() => tap(store, () => reorder(dir))}>
                 {glyph}
               </StudioButton>
             ))}
