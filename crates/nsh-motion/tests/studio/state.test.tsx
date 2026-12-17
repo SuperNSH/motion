@@ -591,7 +591,16 @@ function verifyAnimatedEdit(before: S.StudioState, action: S.StudioAction, after
   }
 }
 
-function step(walk: Walk, before: S.StudioState, action: S.StudioAction): S.StudioState {
+const CHUNK_MS = 250;
+
+type Pace = { resumedAt: number };
+
+async function step(walk: Walk, pace: Pace, before: S.StudioState, action: S.StudioAction): Promise<S.StudioState> {
+  // why: the engine stops any JS call that runs 2000 ms; a yield per N transitions stretches with machine load, one per elapsed time does not.
+  if (Date.now() - pace.resumedAt >= CHUNK_MS) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    pace.resumedAt = Date.now();
+  }
   const label = `${action.type} #${walk.transitions}`;
   const after = S.reduceStudio(before, action);
   walk.transitions += 1;
@@ -825,10 +834,9 @@ const GENERATORS: Gen[] = [
   { type: "END_GESTURE", make: () => ({ type: "END_GESTURE" }) },
 ];
 
-const breathe = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
-
 counted("TLA_MODEL_CHECKER: every transition keeps every invariant", async () => {
   const walk: Walk = { counts: {}, transitions: 0, gestures: 0, pushes: 0, splits: 0, baked: 0, undoAfterUndo: 0 };
+  const pace: Pace = { resumedAt: Date.now() };
   const seen = new Set<string>();
   let queue: S.StudioState[] = [];
   const enqueue = (state: S.StudioState): void => {
@@ -838,57 +846,55 @@ counted("TLA_MODEL_CHECKER: every transition keeps every invariant", async () =>
     queue.push(state);
   };
   const bfsRng = mulberry32(1);
-  let current = step(walk, smallState(), { type: "LOAD_COMPS", comps: [MAIN, SECOND] });
+  let current = await step(walk, pace, smallState(), { type: "LOAD_COMPS", comps: [MAIN, SECOND] });
   enqueue(current);
   const bfsBudget = 12000;
   while (queue.length > 0 && walk.transitions < bfsBudget) {
-    if (walk.transitions % 2000 < 102) await breathe();
     current = queue.shift()!;
     for (let round = 0; round < 2; round++) {
       for (const gen of GENERATORS) {
         if (walk.transitions >= bfsBudget) break;
         const action = gen.make(current, bfsRng);
-        const next = step(walk, current, action);
+        const next = await step(walk, pace, current, action);
         enqueue(next);
       }
-      if (current.undoStack.length > 0) enqueue(step(walk, current, { type: "UNDO" }));
-      if (current.redoStack.length > 0) enqueue(step(walk, current, { type: "REDO" }));
+      if (current.undoStack.length > 0) enqueue(await step(walk, pace, current, { type: "UNDO" }));
+      if (current.redoStack.length > 0) enqueue(await step(walk, pace, current, { type: "REDO" }));
     }
   }
   const bfs = walk.transitions;
   const rng = mulberry32(20261215);
-  let state = step(walk, smallState(), { type: "LOAD_COMPS", comps: [MAIN, SECOND] });
+  let state = await step(walk, pace, smallState(), { type: "LOAD_COMPS", comps: [MAIN, SECOND] });
   const randomBudget = 50000;
   while (walk.transitions - bfs < randomBudget) {
-    if (walk.transitions % 2000 === 0) await breathe();
     const roll = rng();
     if (roll < 0.15) {
-      state = step(walk, state, { type: "UNDO" });
+      state = await step(walk, pace, state, { type: "UNDO" });
     } else if (roll < 0.3) {
-      state = step(walk, state, { type: "REDO" });
+      state = await step(walk, pace, state, { type: "REDO" });
     } else if (roll < 0.38 && state.gesture === null) {
       walk.gestures += 1;
       const before = state;
       const moves = 1 + Math.floor(rng() * 5);
-      state = step(walk, state, { type: "BEGIN_GESTURE" });
+      state = await step(walk, pace, state, { type: "BEGIN_GESTURE" });
       let changed = false;
       for (let i = 0; i < moves; i++) {
         const previous = state;
-        state = step(walk, state, { type: "MOVE_SELECTED", dx: Math.round(rng() * 9) - 4, dy: Math.round(rng() * 9) - 4 });
+        state = await step(walk, pace, state, { type: "MOVE_SELECTED", dx: Math.round(rng() * 9) - 4, dy: Math.round(rng() * 9) - 4 });
         changed = changed || state !== previous;
       }
-      if (state.gesture !== null) state = step(walk, state, { type: "END_GESTURE" });
+      if (state.gesture !== null) state = await step(walk, pace, state, { type: "END_GESTURE" });
       const grew = state.undoStack.length - before.undoStack.length;
       const expected = changed ? 1 : 0;
       const restored = pick(S.reduceStudio(state, { type: "UNDO" })) === pick(before);
       if (grew !== expected || (expected === 1 && !restored)) {
         throw new Error(`gesture #${walk.gestures} pushed ${grew} snapshots (expected ${expected}) and UNDO ${restored ? "did" : "did not"} restore the pre-gesture state`);
       }
-      if (grew === 1) state = step(walk, state, { type: "UNDO" });
+      if (grew === 1) state = await step(walk, pace, state, { type: "UNDO" });
       if (pick(state) !== pick(before)) throw new Error(`gesture #${walk.gestures}: the walk did not return to the pre-gesture state`);
     } else {
       const gen = GENERATORS[Math.floor(rng() * GENERATORS.length) % GENERATORS.length];
-      state = step(walk, state, gen.make(state, rng));
+      state = await step(walk, pace, state, gen.make(state, rng));
     }
   }
   const random = walk.transitions - bfs;
