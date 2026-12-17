@@ -270,10 +270,12 @@ the install line.
 - Play, pause, scrub, previous and next frame, jump to start and end, in and out points, loop, rates of 0.25, 0.5,
   1 and 2, and a composition picker when the entry has more than one.
 - Keys: Space plays or pauses; Left and Right step a frame (Shift: ten), or nudge the selected layers by a pixel
-  (Shift: ten) when there is a selection; Home and End; `i` and `o` set the in and out points; `l` toggles loop; the
-  studio adds `v` `t` `r` `b` `h` `c` for the tools, `m` for a marker, `Cmd/Ctrl+Z` and `Cmd/Ctrl+Shift+Z` for undo and
-  redo, `Cmd/Ctrl+D`, `C`, `V`, `A`, `S`, `Cmd/Ctrl+Shift+K` to split at the playhead, `[` `]` to reorder, `1`–`4` for
-  the sidebar tabs, `f` Fit, `g` grid, `s` safe areas, and `?` (`Shift+/`) for the shortcuts overlay.
+  (Shift: ten) when there is a selection; Up and Down nudge the selected layers by a pixel (Shift: ten); Home and End;
+  `i` and `o` set the in and out points; `l` toggles loop; the studio adds `v` `t` `r` `b` `h` `c` for the tools, `m` for
+  a marker, `Cmd/Ctrl+Z` for undo and `Cmd/Ctrl+Shift+Z` or `Cmd/Ctrl+Y` for redo, `Cmd/Ctrl+D`, `C`, `V`, `A`, `S`,
+  `Cmd/Ctrl+Shift+K` to split at the playhead, `Backspace` or `Delete` to delete the selection, `Escape` to deselect and
+  pick the Select tool, `[` `]` to reorder, `1`–`4` for the sidebar tabs, `f` Fit, `Cmd/Ctrl+0` and `Cmd/Ctrl+1` to
+  zoom to 100% and 50%, `g` grid, `s` safe areas, and `?` (`Shift+/`) for the shortcuts overlay.
 - Saving a file reloads the window and keeps the playhead. The preview lives inside your app: `.nsh-motion/` holds
   its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
   time (or is created) plus the capabilities the studio and the preview run under: `fs` read and write `.` in the
