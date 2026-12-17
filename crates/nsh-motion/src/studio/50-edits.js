@@ -132,7 +132,7 @@ function addPreset(group, preset) {
         return;
       }
       const layer = addLayer("image", preset.box(c), Object.assign(preset.fields(c), { src: images[0].path }));
-      if (layer) setStatus("Logo uses " + images[0].path + ". Pick another file in the inspector.", "");
+      if (layer) setStatus("Logo uses " + images[0].path + ". Pick another file in the inspector.", "ok");
     });
     return;
   }
