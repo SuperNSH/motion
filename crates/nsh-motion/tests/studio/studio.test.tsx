@@ -228,7 +228,7 @@ test("Add an Arrow drops a violet outlined arrow across the centre as one undo s
   await seekFrame(app, 10);
   await app.press("label:Add an Arrow");
   expect([app.count("id:clip-layer-1"), app.count("id:shape-layer-1"), app.count("id:overlay-text-layer-1"), selected(app, "arrow shape")]).toEqual([1, 0, 0, true]);
-  expect([...box(app), insideComp(app), num(app, "stroke"), selected(app, "Shape filled")]).toEqual([136, 77, 48, 27, true, 3, false]);
+  expect([...box(app), insideComp(app), num(app, "stroke"), app.count("label:Shape filled")], "a stroked arrow has no fill to toggle").toEqual([136, 77, 48, 27, true, 3, 0]);
   expect(text(app, "id:h-value"), "the box hugs the 24-pt head and its stroke").toBe("27");
   expect(app.count("label:Transition in fade 10f")).toBe(0);
   await app.press("label:Project tab");
@@ -241,11 +241,16 @@ test("the Arrow preset recolours: the Color section reads and edits the stroke a
   const app = await studio();
   await seekFrame(app, 24);
   await app.press("label:Add an Arrow");
-  expect([app.shows("text:#A78BFA"), app.shows("text:#000000"), app.accessibility("label:Shape filled")?.checked], "the readout is the stroke the arrow draws with").toEqual([true, false, "false"]);
+  expect([app.shows("text:#A78BFA"), app.shows("text:#000000"), app.count("label:Shape filled")], "the readout is the stroke the arrow draws with").toEqual([true, false, 0]);
   const real = await onRealHost(app);
-  if (real) await app.screenshot("/tmp/nsh-native-pro-ui6-arrow-colour-before.png");
+  if (real) {
+    await app.screenshot("/tmp/nsh-native-pro-ui6-arrow-colour-before.png");
+    await app.press("label:Style tab");
+    await app.wait(200);
+    await app.screenshot("/tmp/nsh-native-pro-ui7-arrow-no-filled.png");
+  }
   await app.press("label:Color #fb7185");
-  expect([app.shows("text:#FB7185"), app.accessibility("label:Shape filled")?.checked, app.shows("text:#A78BFA")]).toEqual([true, "false", false]);
+  expect([app.shows("text:#FB7185"), app.count("label:Shape filled"), app.shows("text:#A78BFA")]).toEqual([true, 0, false]);
   await app.press("label:Project tab");
   const tsx = text(app, "id:tsx-preview");
   expect([tsx.includes('stroke="#fb7185"'), tsx.includes('stroke="#a78bfa"'), tsx.includes('fill="none"')], "the exported arrow draws the new stroke").toEqual([true, false, true]);
@@ -256,7 +261,7 @@ test("the Arrow preset recolours: the Color section reads and edits the stroke a
   }
   await app.press("label:Style tab");
   await app.press("label:Color #a78bfa");
-  expect([app.shows("text:#A78BFA"), app.accessibility("label:Shape filled")?.checked]).toEqual([true, "false"]);
+  expect([app.shows("text:#A78BFA"), app.count("label:Shape filled")]).toEqual([true, 0]);
 });
 
 test("a preset whose fade does not fit the remaining frames keeps no transition", async () => {

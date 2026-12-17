@@ -2215,38 +2215,60 @@ function shapeJsx(layer: StudioLayer, imports: Set<string>): string {
   return `<${shapeTag(shape)} ${props.join(" ")} />`;
 }
 
-function layerJsx(layer: StudioLayer, indent: string, style: string[], innerClip: string | null, imports: Set<string>): string {
-  const props = [...style];
-  const shape = layer.shape ?? "rect";
-  const rect = layer.kind === "shape" && shape === "rect";
-  const box = layer.box as StudioBoxStyle | null;
-  if ((rect || layer.kind === "badge") && box !== null) {
-    if (box.fill !== null) props.push(`backgroundColor: "${box.fill}"`);
-    if (box.radius !== null) props.push(`borderRadius: ${num(effectiveRadius(layer))}`);
-    if (box.stroke !== null && box.strokeWidth > 0) {
-      props.push(`borderWidth: ${num(box.strokeWidth)}`);
-      props.push(`borderColor: "${box.stroke}"`);
-    }
-    if (layer.shadow !== null) props.push(`boxShadow: "${shadowCss(layer.shadow)}"`);
-  }
-  if (layer.kind === "badge") {
-    const text = layer.text as StudioTextStyle;
-    props.push(`padding: ${num(layer.padding ?? 0)}`, `alignItems: "${alignItems(text.align)}"`, 'justifyContent: "center"');
-  }
-  if (layer.kind === "text") props.push('justifyContent: "flex-start"');
-  const children = layer.kind === "shape" ? (rect ? null : [shapeJsx(layer, imports)]) : [textJsx(layer)];
+function viewJsx(indent: string, props: string[], children: string[] | null): string {
   let out = `${indent}<View\n${indent}  style={{\n`;
   for (const prop of props) out += `${indent}    ${prop},\n`;
   out += `${indent}  }}\n${indent}`;
   if (children === null) return `${out}/>\n`;
   out += ">\n";
-  const inner = `${indent}  `;
-  const clip = innerClip === null ? "" : `${inner}<View style={{ position: "absolute", left: 0, top: 0, width: "100%", height: "100%", clipPath: ${innerClip} }}>\n`;
-  out += clip;
-  const bodyIndent = innerClip === null ? inner : `${inner}  `;
-  for (const child of children) out += `${bodyIndent}${child}\n`;
-  if (innerClip !== null) out += `${inner}</View>\n`;
+  for (const child of children) out += `${indent}  ${child}\n`;
   return `${out}${indent}</View>\n`;
+}
+
+function layerJsx(layer: StudioLayer, indent: string, placement: string[], box: string[], effects: string[], innerClip: string | null, imports: Set<string>): string {
+  const badge = layer.kind === "badge";
+  const shape = layer.shape ?? "rect";
+  const rect = layer.kind === "shape" && shape === "rect";
+  const styled = layer.box as StudioBoxStyle | null;
+  const boxProps: string[] = [];
+  if ((rect || badge) && styled !== null) {
+    if (styled.fill !== null) boxProps.push(`backgroundColor: "${styled.fill}"`);
+    if (styled.radius !== null) boxProps.push(`borderRadius: ${num(effectiveRadius(layer))}`);
+    if (styled.stroke !== null && styled.strokeWidth > 0) {
+      boxProps.push(`borderWidth: ${num(styled.strokeWidth)}`);
+      boxProps.push(`borderColor: "${styled.stroke}"`);
+    }
+    if (layer.shadow !== null) boxProps.push(`boxShadow: "${shadowCss(layer.shadow)}"`);
+  }
+  const content: string[] = [];
+  if (badge) {
+    const text = layer.text as StudioTextStyle;
+    content.push(`padding: ${num(layer.padding ?? 0)}`, `alignItems: "${alignItems(text.align)}"`, 'justifyContent: "center"');
+  }
+  if (layer.kind === "text") content.push('justifyContent: "flex-start"');
+  const props = [...placement, ...box, ...effects, ...boxProps, ...content];
+  const inner = `${indent}  `;
+  if (badge && innerClip !== null) {
+    const plate = viewJsx(`${inner}  `, [...box, ...boxProps, ...content], [textJsx(layer)]);
+    return viewJsx(indent, [...placement, ...effects], [`<View style={{ clipPath: ${innerClip} }}>\n${plate}${inner}</View>`]);
+  }
+  const cover = `position: "absolute", left: 0, top: 0, width: "100%", height: "100%"`;
+  const boxed = rect && innerClip !== null;
+  const children =
+    layer.kind === "shape"
+      ? rect
+        ? boxed
+          ? [`<View style={{ ${cover}, ${boxProps.join(", ")} }} />`]
+          : null
+        : [shapeJsx(layer, imports)]
+      : [textJsx(layer)];
+  if (innerClip === null) return viewJsx(indent, props, children);
+  const wrapped = (children ?? []).map((child) => `${inner}  ${child}`);
+  return viewJsx(
+    indent,
+    boxed ? [...placement, ...box, ...effects] : props,
+    [`<View style={{ ${cover}, clipPath: ${innerClip} }}>\n${wrapped.join("\n")}\n${inner}</View>`],
+  );
 }
 
 function layerComponent(layer: StudioLayer, name: string, width: number, height: number, imports: Set<string>): string {
@@ -2337,25 +2359,26 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
     }
   }
   const box = layer.kind === "badge" ? [`minWidth: ${num(layer.width)}`, `minHeight: ${num(layer.height)}`] : [`width: ${num(layer.width)}`, `height: ${num(layer.height)}`];
-  const style = [`position: "absolute"`, `left: ${left}`, `top: ${top}`, ...box];
+  const placement = [`position: "absolute"`, `left: ${left}`, `top: ${top}`];
+  const effects: string[] = [];
   const opacityParts: string[] = [];
   if (opacity !== "1" || factors.length === 0) opacityParts.push(opacity);
   opacityParts.push(...factors);
-  if (opacityParts.some((part) => part !== "1")) style.push(`opacity: ${opacityParts.join(" * ")}`);
+  if (opacityParts.some((part) => part !== "1")) effects.push(`opacity: ${opacityParts.join(" * ")}`);
   const rotate = rotation !== "0" ? [`rotate(${literal(rotation)}deg)`] : [];
   const scaleFactor = scales.length === 0 ? "" : ` * ${scales.join(" * ")}`;
   const scaled = scale !== "1" || scales.length > 0 ? [`scale(${literal(`${scale}${scaleFactor}`)})`] : [];
   const transform = [...rotate, ...scaled];
-  if (transform.length > 0) style.push(`transform: \`${transform.join(" ")}\``);
-  if (blurs.length > 0) style.push(`filter: \`blur(\${${blurs.join(" + ")}}px)\``);
+  if (transform.length > 0) effects.push(`transform: \`${transform.join(" ")}\``);
+  if (blurs.length > 0) effects.push(`filter: \`blur(\${${blurs.join(" + ")}}px)\``);
   const outerClip = clipIn ?? clipOut;
-  if (outerClip !== null) style.push(`clipPath: ${outerClip}`);
+  if (outerClip !== null) effects.push(`clipPath: ${outerClip}`);
   const innerClip = clipIn !== null ? clipOut : null;
   let out = `function ${name}() {\n`;
   if (needsFrame) out += "  const frame = useCurrentFrame();\n";
   out += consts.join("");
   out += "  return (\n";
-  out += layerJsx(layer, TSX_INDENT, style, innerClip, imports);
+  out += layerJsx(layer, TSX_INDENT, placement, box, effects, innerClip, imports);
   out += "  );\n}\n\n";
   return out;
 }

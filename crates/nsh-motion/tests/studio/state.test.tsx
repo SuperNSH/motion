@@ -2373,6 +2373,72 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
   }
   check(component(tsx, "Layer_badge_1")).not.toMatch(/\n    (width|height): /);
   check(component(tsx, "Layer_shape_1")).not.toContain("justifyContent");
+  const clipRect: S.StudioLayer = {
+    ...S.defaultLayer("shape", "rect", 30),
+    id: "clip-rect",
+    name: "Clip rect",
+    x: 300,
+    y: 300,
+    width: 400,
+    height: 300,
+    duration: 15,
+    box: { fill: "#86aaff", stroke: null, strokeWidth: 0, radius: 0 },
+    transitionIn: { kind: "wipe", duration: 10, easing: "linear" },
+    transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
+  };
+  const both = component(S.exportStudioTsx(withLayers([clipRect])), "Layer_clip_rect");
+  check(both.match(/clipPath:/g)?.length).toBe(2);
+  check(both.match(/<View/g)?.length).toBe(3);
+  for (const needle of [
+    "const enter = () => interpolate(frame(), [0, 10], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });",
+    "const leave = () => 1 - interpolate(frame(), [5, 15], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });",
+    "const irisLeave = () => leave() * Math.hypot(200, 150);",
+    "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(200, 150); return Math.max(0, r <= m ? r : (m * (Math.hypot(200, 150) - r)) / (Math.hypot(200, 150) - m)); };",
+    "        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px ${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", backgroundColor: \"#86aaff\", borderRadius: 0 }} />\n      </View>\n    </View>\n",
+  ]) {
+    check(both).toContain(needle);
+  }
+  const wiped = component(S.exportStudioTsx(withLayers([{ ...clipRect, transitionOut: null }])), "Layer_clip_rect");
+  check(wiped.match(/clipPath:/g)?.length).toBe(1);
+  check(wiped).toContain("        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n        backgroundColor: \"#86aaff\",\n        borderRadius: 0,\n      }}\n    />\n");
+  check(wiped).not.toContain("irisLeave");
+  const irised = component(S.exportStudioTsx(withLayers([{ ...clipRect, transitionIn: null }])), "Layer_clip_rect");
+  check(irised.match(/clipPath:/g)?.length).toBe(1);
+  check(irised).toContain("        clipPath: `inset(${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px ${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px round ${irisLeaveRound()}px)`,\n        backgroundColor: \"#86aaff\",\n        borderRadius: 0,\n      }}\n    />\n");
+  check(irised).not.toContain("const enter");
+  const clipBadge: S.StudioLayer = {
+    ...S.defaultLayer("badge", "rect", 30),
+    id: "clip-badge",
+    name: "Clip badge",
+    x: 300,
+    y: 700,
+    width: 120,
+    height: 40,
+    duration: 15,
+    text: { ...(S.defaultLayer("badge", "rect", 30).text as S.StudioTextStyle), text: "Both" },
+    box: { fill: "#f5b541", stroke: "#00000040", strokeWidth: 1, radius: 8 },
+    padding: 12,
+    shadow: { color: "#00000080", x: 2, y: 3, blur: 4 },
+    transitionIn: { kind: "wipe", duration: 10, easing: "linear" },
+    transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
+  };
+  const bothBadge = component(S.exportStudioTsx(withLayers([clipBadge])), "Layer_clip_badge");
+  check(bothBadge.match(/<View/g)?.length).toBe(3);
+  check(bothBadge.match(/clipPath:/g)?.length).toBe(2);
+  const tagOrder = ["clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`", "clipPath: `inset(${20 - Math.min(20, irisLeave())}px", 'backgroundColor: "#f5b541"', "<Text "].map((needle) => bothBadge.indexOf(needle));
+  check(tagOrder.every((at, index) => at >= 0 && (index === 0 || at > tagOrder[index - 1]))).toBe(true);
+  for (const needle of [
+    "        position: \"absolute\",\n        left: 300,\n        top: 700,\n        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View\n          style={{\n            minWidth: 120,\n            minHeight: 40,\n            backgroundColor: \"#f5b541\",\n            borderRadius: 8,\n            borderWidth: 1,\n            borderColor: \"#00000040\",\n            boxShadow: \"2px 3px 4px #00000080\",\n            padding: 12,\n            alignItems: \"center\",\n            justifyContent: \"center\",\n          }}\n        >\n          <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\", flexShrink: 0 }}>{\"Both\"}</Text>\n        </View>\n      </View>\n    </View>\n",
+    "const irisLeave = () => leave() * Math.hypot(60, 20);",
+  ]) {
+    check(bothBadge).toContain(needle);
+  }
+  const singleBadge = component(S.exportStudioTsx(withLayers([{ ...clipBadge, transitionOut: null }])), "Layer_clip_badge");
+  check(singleBadge.match(/clipPath:/g)?.length).toBe(1);
+  check(singleBadge.match(/<View/g)?.length).toBe(1);
+  check(singleBadge).toContain(
+    "        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n        backgroundColor: \"#f5b541\",\n        borderRadius: 8,\n        borderWidth: 1,\n        borderColor: \"#00000040\",\n        boxShadow: \"2px 3px 4px #00000080\",\n        padding: 12,\n",
+  );
   const still = S.exportStudioTsx(state, "still");
   check(still).toContain('import { View } from "nsh";');
   check(still).toContain('import { AbsoluteFill, Sequence, Ellipse } from "nsh-motion";');

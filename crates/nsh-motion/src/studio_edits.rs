@@ -1167,20 +1167,28 @@ fn circle(rect: Rect, radius: f32) -> ClipShape {
 }
 
 fn iris_corner(smaller: f32, full: f32, radius: f32) -> f32 {
-    (smaller * (full - radius) / (full - smaller)).max(0.0)
+    if radius <= smaller { radius } else { (smaller * (full - radius) / (full - smaller)).max(0.0) }
 }
 
-fn iris_shape(rect: Rect, radius: f32) -> ClipShape {
+fn iris_shape(rect: Rect, stored: DSize, radius: f32) -> ClipShape {
     let radius = radius.max(0.0);
-    let (half_w, half_h) = (rect.width / 2.0, rect.height / 2.0);
+    let (half_w, half_h) = (stored.width / 2.0, stored.height / 2.0);
     let smaller = half_w.min(half_h);
-    if radius <= smaller {
+    let (reach_w, reach_h) = (half_w.min(radius), half_h.min(radius));
+    if radius <= smaller && (rect.width, rect.height) == (stored.width, stored.height) {
         return circle(rect, radius);
     }
     let corner = iris_corner(smaller, half_w.hypot(half_h), radius);
-    let (reach_w, reach_h) = (half_w.min(radius), half_h.min(radius));
-    let (x0, y0, x1, y1) =
-        (rect.x + half_w - reach_w, rect.y + half_h - reach_h, rect.x + half_w + reach_w, rect.y + half_h + reach_h);
+    rounded_box(
+        rect.x + half_w - reach_w,
+        rect.y + half_h - reach_h,
+        rect.x + (rect.width - half_w) + reach_w,
+        rect.y + (rect.height - half_h) + reach_h,
+        corner,
+    )
+}
+
+fn rounded_box(x0: f32, y0: f32, x1: f32, y1: f32, corner: f32) -> ClipShape {
     let k = CIRCLE_K * corner;
     let point = |x: f32, y: f32| Point::new(x, y);
     ClipShape {
@@ -1217,11 +1225,21 @@ fn paint_layer(list: &mut DisplayList, layer: &Layer, placed: &Placed, pr: f32, 
     if !matrix.is_identity() {
         list.push(DisplayItem::Concat(matrix));
     }
+    let clipped = |kind: TransitionKind| {
+        [&layer.transition_in, &layer.transition_out]
+            .iter()
+            .any(|transition| transition.as_ref().is_some_and(|t| t.kind == kind))
+    };
     if let Some(p) = placed.wipe {
         list.push(DisplayItem::ClipRect(Rect::new(rect.x, rect.y, rect.width * p, rect.height)));
+    } else if clipped(TransitionKind::Wipe) {
+        list.push(DisplayItem::ClipRect(rect));
     }
     if let Some(radius) = placed.iris {
-        list.push(DisplayItem::ClipPath { shape: iris_shape(rect, radius * pr) });
+        let stored = DSize::new(layer.width * pr, layer.height * pr);
+        list.push(DisplayItem::ClipPath { shape: iris_shape(rect, stored, radius * pr) });
+    } else if clipped(TransitionKind::CircleIris) {
+        list.push(DisplayItem::ClipRect(rect));
     }
     match layer.kind {
         Kind::Text => {
@@ -1589,20 +1607,16 @@ fn layer_component(layer: &Layer, name: &str, width: u32, height: u32, imports: 
     }
     let (width_key, height_key) =
         if layer.kind == Kind::Badge { ("minWidth", "minHeight") } else { ("width", "height") };
-    let mut style = vec![
-        "position: \"absolute\"".to_owned(),
-        format!("left: {left}"),
-        format!("top: {top}"),
-        format!("{width_key}: {}", num(layer.width)),
-        format!("{height_key}: {}", num(layer.height)),
-    ];
+    let placement = vec!["position: \"absolute\"".to_owned(), format!("left: {left}"), format!("top: {top}")];
+    let sizing = vec![format!("{width_key}: {}", num(layer.width)), format!("{height_key}: {}", num(layer.height))];
+    let mut effects = Vec::new();
     let mut opacity_parts = Vec::new();
     if opacity != "1" || factors.is_empty() {
         opacity_parts.push(opacity.clone());
     }
     opacity_parts.extend(factors);
     if opacity_parts.iter().any(|part| part != "1") {
-        style.push(format!("opacity: {}", opacity_parts.join(" * ")));
+        effects.push(format!("opacity: {}", opacity_parts.join(" * ")));
     }
     let literal = |expression: &str| {
         let bare = expression.starts_with(['-', '.']) || expression.starts_with(|c: char| c.is_ascii_digit());
@@ -1614,13 +1628,13 @@ fn layer_component(layer: &Layer, name: &str, width: u32, height: u32, imports: 
         (scale != "1" || !scales.is_empty()).then(|| format!("scale({})", literal(&format!("{scale}{scale_factor}"))));
     let parts: Vec<String> = rotate.into_iter().chain(scaled).collect();
     if !parts.is_empty() {
-        style.push(format!("transform: `{}`", parts.join(" ")));
+        effects.push(format!("transform: `{}`", parts.join(" ")));
     }
     if !blurs.is_empty() {
-        style.push(format!("filter: `blur(${{{}}}px)`", blurs.join(" + ")));
+        effects.push(format!("filter: `blur(${{{}}}px)`", blurs.join(" + ")));
     }
     if let Some(clip) = clip_in.clone().or(clip_out.clone()) {
-        style.push(format!("clipPath: {clip}"));
+        effects.push(format!("clipPath: {clip}"));
     }
     let inner_clip = clip_out.filter(|_| clip_in.is_some());
     let mut out = format!("function {name}() {{\n");
@@ -1629,57 +1643,18 @@ fn layer_component(layer: &Layer, name: &str, width: u32, height: u32, imports: 
     }
     out.push_str(&code.consts);
     out.push_str("  return (\n");
-    out.push_str(&layer_jsx(layer, TSX_INDENT, &style, inner_clip, imports));
+    out.push_str(&layer_jsx(layer, TSX_INDENT, &placement, &sizing, &effects, inner_clip, imports));
     out.push_str("  );\n}\n\n");
     out
 }
 
-fn layer_jsx(
-    layer: &Layer,
-    indent: &str,
-    style: &[String],
-    inner_clip: Option<String>,
-    imports: &mut BTreeSet<&'static str>,
-) -> String {
-    let mut props = style.to_vec();
-    let shape = layer.shape.unwrap_or(Shape::Rect);
-    let rect = layer.kind == Kind::Shape && shape == Shape::Rect;
-    if rect || layer.kind == Kind::Badge {
-        let style = layer.box_style.as_ref().expect("a box");
-        if let Some(fill) = style.fill {
-            props.push(format!("backgroundColor: \"{}\"", fill.hex()));
-        }
-        if style.radius.is_some() {
-            props.push(format!("borderRadius: {}", num(layer.radius(layer.width, layer.height))));
-        }
-        if let Some((width, color)) = border(layer) {
-            props.push(format!("borderWidth: {width}"));
-            props.push(format!("borderColor: \"{color}\""));
-        }
-        if let Some(shadow) = layer.shadow {
-            props.push(format!("boxShadow: \"{}\"", shadow_css(shadow)));
-        }
-    }
-    if layer.kind == Kind::Badge {
-        let align = layer.text.as_ref().expect("a badge text").align.flex_align();
-        props.push(format!("padding: {}", num(layer.padding.unwrap_or(0.0))));
-        props.push(format!("alignItems: \"{align}\""));
-        props.push("justifyContent: \"center\"".to_owned());
-    }
-    if layer.kind == Kind::Text {
-        props.push("justifyContent: \"flex-start\"".to_owned());
-    }
-    let children = match layer.kind {
-        Kind::Text | Kind::Badge => Some(text_jsx(layer)),
-        Kind::Shape if rect => None,
-        Kind::Shape => Some(shape_jsx(layer, imports)),
-    };
+fn view_jsx(indent: &str, props: &[String], children: Option<Vec<String>>) -> String {
     let mut out = String::new();
     out.push_str(indent);
     out.push_str("<View\n");
     out.push_str(indent);
     out.push_str("  style={{\n");
-    for prop in &props {
+    for prop in props {
         out.push_str(&format!("{indent}    {prop},\n"));
     }
     out.push_str(indent);
@@ -1690,21 +1665,83 @@ fn layer_jsx(
         return out;
     };
     out.push_str(">\n");
-    let inner = format!("{indent}  ");
-    let clip = inner_clip.map(|clip| {
-        format!("{inner}<View style={{{{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: {clip} }}}}>\n")
-    });
-    out.push_str(clip.as_deref().unwrap_or_default());
-    let body_indent = if clip.is_some() { format!("{inner}  ") } else { inner.clone() };
     for child in children {
-        out.push_str(&format!("{body_indent}{child}\n"));
-    }
-    if clip.is_some() {
-        out.push_str(&format!("{inner}</View>\n"));
+        out.push_str(&format!("{indent}  {child}\n"));
     }
     out.push_str(indent);
     out.push_str("</View>\n");
     out
+}
+
+fn layer_jsx(
+    layer: &Layer,
+    indent: &str,
+    placement: &[String],
+    sizing: &[String],
+    effects: &[String],
+    inner_clip: Option<String>,
+    imports: &mut BTreeSet<&'static str>,
+) -> String {
+    let badge = layer.kind == Kind::Badge;
+    let shape = layer.shape.unwrap_or(Shape::Rect);
+    let rect = layer.kind == Kind::Shape && shape == Shape::Rect;
+    let mut box_props = Vec::new();
+    if rect || badge {
+        let style = layer.box_style.as_ref().expect("a box");
+        if let Some(fill) = style.fill {
+            box_props.push(format!("backgroundColor: \"{}\"", fill.hex()));
+        }
+        if style.radius.is_some() {
+            box_props.push(format!("borderRadius: {}", num(layer.radius(layer.width, layer.height))));
+        }
+        if let Some((width, color)) = border(layer) {
+            box_props.push(format!("borderWidth: {width}"));
+            box_props.push(format!("borderColor: \"{color}\""));
+        }
+        if let Some(shadow) = layer.shadow {
+            box_props.push(format!("boxShadow: \"{}\"", shadow_css(shadow)));
+        }
+    }
+    let mut content = Vec::new();
+    if badge {
+        let align = layer.text.as_ref().expect("a badge text").align.flex_align();
+        content.push(format!("padding: {}", num(layer.padding.unwrap_or(0.0))));
+        content.push(format!("alignItems: \"{align}\""));
+        content.push("justifyContent: \"center\"".to_owned());
+    }
+    if layer.kind == Kind::Text {
+        content.push("justifyContent: \"flex-start\"".to_owned());
+    }
+    let props = [placement, sizing, effects, &box_props, &content].concat();
+    let inner = format!("{indent}  ");
+    if let Some(clip) = inner_clip.as_ref().filter(|_| badge) {
+        let plate = view_jsx(&format!("{inner}  "), &[sizing, &box_props, &content].concat(), Some(text_jsx(layer)));
+        return view_jsx(
+            indent,
+            &[placement, effects].concat(),
+            Some(vec![format!("<View style={{{{ clipPath: {clip} }}}}>\n{plate}{inner}</View>")]),
+        );
+    }
+    let cover = "position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\"";
+    let boxed = rect && inner_clip.is_some();
+    let children = match layer.kind {
+        Kind::Text => Some(text_jsx(layer)),
+        Kind::Badge => Some(text_jsx(layer)),
+        Kind::Shape if rect => {
+            boxed.then(|| vec![format!("<View style={{{{ {cover}, {} }}}} />", box_props.join(", "))])
+        }
+        Kind::Shape => Some(shape_jsx(layer, imports)),
+    };
+    let Some(clip) = inner_clip else {
+        return view_jsx(indent, &props, children);
+    };
+    let wrapped =
+        children.unwrap_or_default().iter().map(|child| format!("{inner}  {child}")).collect::<Vec<_>>().join("\n");
+    view_jsx(
+        indent,
+        &if boxed { [placement, sizing, effects].concat() } else { props },
+        Some(vec![format!("<View style={{{{ {cover}, clipPath: {clip} }}}}>\n{wrapped}\n{inner}</View>")]),
+    )
 }
 
 fn text_jsx(layer: &Layer) -> Vec<String> {
@@ -2215,6 +2252,229 @@ mod tests {
         }
         let gone = bounds(&iris_clip(&plate.layers[0], -8.3, &engine));
         assert!((gone[2] - gone[0]).abs() < 1e-3 && (gone[3] - gone[1]).abs() < 1e-3, "{gone:?}");
+    }
+
+    #[test]
+    fn the_iris_clip_on_a_badge_grown_past_its_box_insets_the_drawn_box_by_the_stored_halves() {
+        let (_, engine) = engine();
+        let badge = document(vec![json!({
+            "id": "l_1", "kind": "badge", "text": "Iris badge", "fontSize": 30, "fontWeight": 800, "color": "#06281c",
+            "x": 870, "y": 196, "width": 180, "height": 40, "padding": 14, "radius": 8, "fill": "#34d399"
+        })]);
+        let layer = &badge.layers[0];
+        assert_eq!(badge_size(layer, &engine), (180.0, 64.0), "the text grows the stored 180x40 box");
+        let grown_shape = iris_clip(layer, 23.0, &engine);
+        let grown = bounds(&grown_shape);
+        assert!((grown[2] - grown[0] - 46.0).abs() < 1e-3 && (grown[3] - grown[1] - 64.0).abs() < 1e-3, "{grown:?}");
+        assert!(
+            ((grown[0] + grown[2]) / 2.0 - 960.0).abs() < 1e-3 && ((grown[1] + grown[3]) / 2.0 - 228.0).abs() < 1e-3,
+            "{grown:?}"
+        );
+        assert!((corner(&grown_shape) - 19.169).abs() < 1e-2, "{}", corner(&grown_shape));
+        let plate = document(vec![
+            json!({ "id": "l_2", "kind": "shape", "shape": "rect", "x": 870, "y": 196, "width": 180, "height": 40 }),
+        ]);
+        let plate_shape = iris_clip(&plate.layers[0], 23.0, &engine);
+        let whole = bounds(&plate_shape);
+        assert!((whole[2] - whole[0] - 46.0).abs() < 1e-3 && (whole[3] - whole[1] - 40.0).abs() < 1e-3, "{whole:?}");
+        assert!((corner(&plate_shape) - 19.169).abs() < 1e-2, "{}", corner(&plate_shape));
+        assert_eq!(
+            iris_clip(&plate.layers[0], 12.0, &engine).segments.first(),
+            Some(&ClipSegment::Move(Point::new(972.0, 216.0))),
+            "an ungrown box keeps its circle while r stays within the smaller half"
+        );
+        let pill = DSize::new(103.0, 73.0);
+        let (wide_shape, tall_shape) = (
+            iris_shape(Rect::new(100.0, 850.0, 160.0, 73.0), pill, 18.9),
+            iris_shape(Rect::new(100.0, 850.0, 160.0, 73.0), pill, 44.1),
+        );
+        let (wide, tall) = (bounds(&wide_shape), bounds(&tall_shape));
+        assert!((wide[2] - wide[0] - 94.8).abs() < 1e-3 && (wide[3] - wide[1] - 37.8).abs() < 1e-3, "{wide:?}");
+        assert!(
+            (corner(&wide_shape) - 18.9).abs() < 1e-3,
+            "the radius stays r while r is within the smaller half: {}",
+            corner(&wide_shape)
+        );
+        assert!((tall[2] - tall[0] - 145.2).abs() < 1e-3 && (tall[3] - tall[1] - 73.0).abs() < 1e-3, "{tall:?}");
+        assert!((corner(&tall_shape) - 26.08).abs() < 1e-2, "{}", corner(&tall_shape));
+    }
+
+    #[test]
+    fn a_rect_with_a_clip_on_both_edges_exports_the_nested_clips_around_its_box() {
+        let rect = json!({
+            "id": "clip-rect", "kind": "shape", "shape": "rect", "x": 300, "y": 300, "width": 400, "height": 300, "duration": 15,
+            "fill": "#86aaff", "stroke": null, "radius": 0,
+            "transitionIn": { "kind": "wipe", "duration": 10, "easing": "linear" },
+            "transitionOut": { "kind": "circleIris", "duration": 10, "easing": "linear" }
+        });
+        let tsx = to_tsx(&document(vec![rect.clone()]), 1920, 1080);
+        assert_eq!(tsx.matches("clipPath:").count(), 2, "{tsx}");
+        for needle in [
+            "const enter = () => interpolate(frame(), [0, 10], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });\n",
+            "const leave = () => 1 - interpolate(frame(), [5, 15], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });\n",
+            "const irisLeave = () => leave() * Math.hypot(200, 150);\n",
+            "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(200, 150); return Math.max(0, r <= m ? r : (m * (Math.hypot(200, 150) - r)) / (Math.hypot(200, 150) - m)); };\n",
+            "        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px ${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", backgroundColor: \"#86aaff\", borderRadius: 0 }} />\n      </View>\n    </View>\n",
+        ] {
+            assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
+        }
+        assert_eq!(tsx.matches("<View").count(), 3, "{tsx}");
+        let mut wiped = rect.clone();
+        wiped["transitionOut"] = Value::Null;
+        let tsx = to_tsx(&document(vec![wiped]), 1920, 1080);
+        assert_eq!(tsx.matches("clipPath:").count(), 1, "{tsx}");
+        assert!(
+            tsx.contains("        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n        backgroundColor: \"#86aaff\",\n        borderRadius: 0,\n      }}\n    />\n"),
+            "{tsx}"
+        );
+        assert!(!tsx.contains("irisLeave"), "{tsx}");
+        let mut irised = rect;
+        irised["transitionIn"] = Value::Null;
+        let tsx = to_tsx(&document(vec![irised]), 1920, 1080);
+        assert_eq!(tsx.matches("clipPath:").count(), 1, "{tsx}");
+        assert!(
+            tsx.contains("        clipPath: `inset(${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px ${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px round ${irisLeaveRound()}px)`,\n        backgroundColor: \"#86aaff\",\n        borderRadius: 0,\n      }}\n    />\n"),
+            "{tsx}"
+        );
+        assert!(!tsx.contains("const enter"), "{tsx}");
+    }
+
+    #[test]
+    fn a_badge_with_a_clip_on_both_edges_exports_its_cover_under_both_clips_before_the_text() {
+        let badge = json!({
+            "id": "clip-badge", "kind": "badge", "text": "Both", "x": 300, "y": 700, "width": 120, "height": 40, "duration": 15,
+            "fill": "#f5b541", "stroke": "#00000040", "strokeWidth": 1, "radius": 8, "padding": 12, "shadow": { "color": "#00000080", "x": 2, "y": 3, "blur": 4 },
+            "transitionIn": { "kind": "wipe", "duration": 10, "easing": "linear" },
+            "transitionOut": { "kind": "circleIris", "duration": 10, "easing": "linear" }
+        });
+        let tsx = to_tsx(&document(vec![badge.clone()]), 1920, 1080);
+        assert_eq!(tsx.matches("<View").count(), 3, "{tsx}");
+        assert_eq!(tsx.matches("clipPath:").count(), 2, "{tsx}");
+        let tag_order = [
+            "clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`",
+            "clipPath: `inset(${20 - Math.min(20, irisLeave())}px",
+            "backgroundColor: \"#f5b541\"",
+            "<Text ",
+        ]
+        .map(|needle| tsx.find(needle).expect("a tag"));
+        assert!(tag_order.windows(2).all(|pair| pair[0] < pair[1]), "{tag_order:?}\n{tsx}");
+        for needle in [
+            "        position: \"absolute\",\n        left: 300,\n        top: 700,\n        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View\n          style={{\n            minWidth: 120,\n            minHeight: 40,\n            backgroundColor: \"#f5b541\",\n            borderRadius: 8,\n            borderWidth: 1,\n            borderColor: \"#00000040\",\n            boxShadow: \"2px 3px 4px #00000080\",\n            padding: 12,\n            alignItems: \"center\",\n            justifyContent: \"center\",\n          }}\n        >\n          <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\", flexShrink: 0 }}>{\"Both\"}</Text>\n        </View>\n      </View>\n    </View>\n",
+            "const irisLeave = () => leave() * Math.hypot(60, 20);\n",
+        ] {
+            assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
+        }
+        let mut single = badge;
+        single["transitionOut"] = Value::Null;
+        let tsx = to_tsx(&document(vec![single]), 1920, 1080);
+        assert_eq!(tsx.matches("<View").count(), 1, "{tsx}");
+        assert_eq!(tsx.matches("clipPath:").count(), 1, "{tsx}");
+        assert!(
+            tsx.contains("        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n        backgroundColor: \"#f5b541\",\n        borderRadius: 8,\n        borderWidth: 1,\n        borderColor: \"#00000040\",\n        boxShadow: \"2px 3px 4px #00000080\",\n        padding: 12,\n"),
+            "{tsx}"
+        );
+        assert!(!tsx.contains("irisLeave"), "{tsx}");
+    }
+
+    #[test]
+    fn a_stroke_layer_with_a_clip_transition_is_clipped_to_its_box_outside_the_window_like_the_export() {
+        let (fonts, engine) = engine();
+        let doc = document(vec![
+            json!({ "id": "l_1", "kind": "shape", "shape": "arrow", "x": 50, "y": 30, "width": 288, "height": 32, "duration": 40, "fill": null, "stroke": "#a78bfa", "strokeWidth": 8,
+                     "transitionOut": { "kind": "circleIris", "duration": 10, "easing": "linear" } }),
+            json!({ "id": "l_2", "kind": "shape", "shape": "line", "x": 50, "y": 80, "width": 200, "height": 20, "duration": 40, "fill": null, "stroke": "#a78bfa", "strokeWidth": 4,
+                     "transitionIn": { "kind": "wipe", "duration": 10, "easing": "linear" } }),
+        ]);
+        let plain = document(vec![
+            json!({ "id": "l_3", "kind": "shape", "shape": "arrow", "x": 50, "y": 30, "width": 288, "height": 32, "duration": 40, "fill": null, "stroke": "#a78bfa", "strokeWidth": 8 }),
+        ]);
+        let ink_columns = |list: &DisplayList, (y0, y1): (usize, usize)| -> (usize, usize) {
+            let width = list.size().width as usize;
+            let pixels = paint(list, &fonts);
+            let columns: Vec<usize> =
+                (0..width).filter(|&x| (y0..y1).any(|y| pixels[(y * width + x) * 4 + 3] > 32)).collect();
+            (*columns.first().expect("ink"), *columns.last().expect("ink"))
+        };
+        let before = overlay(&doc, 15, 400.0, 120.0, 1.0, &engine);
+        assert_eq!(ink_columns(&before, (30, 62)), (50, 337), "the arrow is flush with its box before its iris window");
+        assert_eq!(ink_columns(&before, (80, 100)), (50, 249), "the line is flush with its box after its wipe window");
+        let unclipped = overlay(&plain, 15, 400.0, 120.0, 1.0, &engine);
+        assert_eq!(
+            ink_columns(&unclipped, (30, 62)),
+            (46, 341),
+            "without a clip transition the round caps overhang as the Path does"
+        );
+        let clips: Vec<Rect> = before
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::ClipRect(rect) => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clips, vec![Rect::new(50.0, 30.0, 288.0, 32.0), Rect::new(50.0, 80.0, 200.0, 20.0)], "{clips:?}");
+    }
+
+    #[test]
+    fn the_stroke_path_keeps_the_path_geometry_the_exported_line_and_arrow_draw() {
+        let points = |shape: Shape| -> Vec<(f32, f32)> {
+            let drawing = shape_drawing(shape, 200.0, 20.0, 6.0, None, Some((0xa78bfa, 4.0)));
+            drawing
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    CanvasOp::Path(PathOp::MoveTo(Num::Const(x), Num::Const(y)))
+                    | CanvasOp::Path(PathOp::LineTo(Num::Const(x), Num::Const(y))) => Some((*x - 3.0, *y - 3.0)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(points(Shape::Line), vec![(0.0, 10.0), (200.0, 10.0)]);
+        let arrow = points(Shape::Arrow);
+        let (back, half) = (ARROW_HEAD * ARROW_ANGLE.cos(), ARROW_HEAD * ARROW_ANGLE.sin());
+        for (point, expected) in arrow.iter().zip([
+            (0.0, 10.0),
+            (200.0, 10.0),
+            (200.0 - back, 10.0 + half),
+            (200.0, 10.0),
+            (200.0 - back, 10.0 - half),
+        ]) {
+            assert!((point.0 - expected.0).abs() < 1e-4 && (point.1 - expected.1).abs() < 1e-4, "{arrow:?}");
+        }
+        assert_eq!(arrow.len(), 5, "{arrow:?}");
+    }
+
+    #[test]
+    fn an_ungrown_box_keeps_yesterday_iris_clip_bit_for_bit() {
+        let yesterday = |rect: Rect, radius: f32| {
+            let radius = radius.max(0.0);
+            let (half_w, half_h) = (rect.width / 2.0, rect.height / 2.0);
+            let smaller = half_w.min(half_h);
+            if radius <= smaller {
+                return circle(rect, radius);
+            }
+            let full = half_w.hypot(half_h);
+            let (reach_w, reach_h) = (half_w.min(radius), half_h.min(radius));
+            rounded_box(
+                rect.x + half_w - reach_w,
+                rect.y + half_h - reach_h,
+                rect.x + half_w + reach_w,
+                rect.y + half_h + reach_h,
+                (smaller * (full - radius) / (full - smaller)).max(0.0),
+            )
+        };
+        for (x, y, w, h) in [
+            (870.0, 196.0, 180.0, 40.0),
+            (800.0, 100.0, 120.0, 120.0),
+            (70.3, 51.41, 103.0, 73.0),
+            (-5.5, 300.25, 1536.0, 130.0),
+            (0.0, 0.0, 40.0, 180.0),
+        ] {
+            for radius in [-8.3, 0.0, 1.84, 12.0, 19.19, 23.0, 36.5, 48.6, 63.06, 82.1, 92.195, 100.5, 169.7, 849.4] {
+                let rect = Rect::new(x, y, w, h);
+                assert_eq!(iris_shape(rect, DSize::new(w, h), radius), yesterday(rect, radius), "{rect:?} at {radius}");
+            }
+        }
     }
 
     #[test]

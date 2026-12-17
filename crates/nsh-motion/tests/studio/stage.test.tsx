@@ -1,6 +1,6 @@
 import { expect, open, test, type App } from "nsh/test";
-import { applyResize, arrowPath, badgeItemAlign, gizmoPoints, hitTestLayer, inverseRotate, lineBarStyle, resizeRotated, rotationFor, rotatePoint, shapeKey, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
-import { defaultLayer } from "../../../../tsx/native-studio-state.ts";
+import { applyResize, arrowPath, badgeItemAlign, edgeClip, gizmoPoints, hitTestLayer, inverseRotate, lineBarStyle, resizeRotated, rotationFor, rotatePoint, shapeKey, shapePath, snapOffset, stagePlacement, stagePoint, wheelZoom } from "../../../../tsx/native-studio-stage.tsx";
+import { defaultLayer, evalLayerAtFrame, type StudioLayer, type StudioTransition } from "../../../../tsx/native-studio-state.ts";
 import { SHORTCUT_HELP, boundShortcuts } from "../../../../tsx/native-studio-shortcuts.tsx";
 
 const COMP = { width: 320, height: 180 };
@@ -91,6 +91,22 @@ async function ui6Shot(app: App, name: string): Promise<boolean> {
   } catch (error) {
     if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
     return false;
+  }
+}
+
+async function ui7Shot(app: App, name: string): Promise<void> {
+  try {
+    await app.screenshot(`/tmp/nsh-native-pro-ui7-${name}.png`);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
+  }
+}
+
+async function ui8Shot(app: App, name: string): Promise<void> {
+  try {
+    await app.screenshot(`/tmp/nsh-native-pro-ui8-${name}.png`);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes("needs a real platform")) throw error;
   }
 }
 
@@ -799,20 +815,161 @@ test("a long title wraps onto several lines from the top of its box, as the rend
   await fix3Shot(app, "stage-wrap");
 });
 
-test("a badge's label spans its pill so the layer's text alignment applies", async () => {
+test("a badge's label is sized to its text, and the layer's text alignment places it inside the pill", async () => {
   const app = await stage();
   await app.press("label:100% zoom");
   await app.press("label:Add left badge");
   const pill = app.layout("id:overlay-layer-1")!;
   const label = app.layout("id:overlay-badge-label-layer-1");
   expect(label, "the badge's label is a view of its own").not.toBeNull();
-  expect([pill.width, label!.width]).toEqual([180, 180 - 32]);
-  expect(label!.x).toBe(pill.x + 16);
+  expect([pill.width, pill.height, label!.x, label!.width < 180 - 32], "a short label keeps the pill at its stored width; its height is the line plus the padding").toEqual([180, 20 * 1.2 + 32, pill.x + 16, true]);
   await app.press("label:Add right badge");
-  const right = app.layout("id:overlay-badge-label-layer-2");
-  expect(right!.width).toBe(180 - 32);
+  const right = app.layout("id:overlay-badge-label-layer-2")!;
+  const pill2 = app.layout("id:overlay-layer-2")!;
+  expect(near(right.x + right.width, pill2.x + 180 - 16, 0.51), "right-aligned ends at the padding edge").toBe(true);
+  await app.press("label:Add badge layer");
+  const centre = app.layout("id:overlay-badge-label-layer-3")!;
+  const pill3 = app.layout("id:overlay-layer-3")!;
+  expect(near(centre.x + centre.width / 2, pill3.x + 90, 0.51), "centred about the pill's middle").toBe(true);
   expect(["left", "center", "right"].map((align) => badgeItemAlign(align as "left" | "center" | "right"))).toEqual(["flex-start", "center", "flex-end"]);
   await fix3Shot(app, "stage-badge-align");
+});
+
+test("a badge whose text does not fit its stored box grows to the text on the stage, as the export grows it, with its gizmo on the stored box", async () => {
+  const app = await stage();
+  await app.press("label:Add grown badge");
+  expect([layer(app, "1").slice(0, 4), text(app, "id:harness-zoom")]).toEqual([[100, 50, 103, 73], "fit"]);
+  const row = (): { x: number; y: number; width: number; height: number } => app.layout("id:overlay-layer-1")!;
+  const label = app.layout("id:overlay-badge-label-layer-1");
+  expect(label, "the badge's label is a view of its own").not.toBeNull();
+  expect([row().width > 103, row().height >= 73, label!.width > 103 - 2 * 14], "at Fit the body is wider than its stored 103: the text is whole, not ellipsised").toEqual([true, true, true]);
+  await ui7Shot(app, "grown-badge-fit");
+  await app.press("label:100% zoom");
+  const grown = row();
+  const gizmo = app.layout("id:gizmo-layer-1");
+  expect([near(grown.width, label!.width + 28, 0.51), grown.height >= 73, near(gizmo!.width, 103, 0.51), near(gizmo!.height, 73, 0.51), gizmo!.x, gizmo!.y]).toEqual([true, true, true, true, grown.x, grown.y]);
+  await app.press("id:overlay-layer-1");
+  expect([text(app, "id:harness-selection"), app.count("id:handle-layer-1-nw")]).toEqual(["layer-1", 1]);
+  await ui7Shot(app, "grown-badge");
+});
+
+test("the stage clips a grown badge's grown box with the export's iris insets, from the stored halves", async () => {
+  const app = await stage();
+  await app.press("label:Add grown iris badge");
+  await app.press("label:100% zoom");
+  const badge: StudioLayer = {
+    ...defaultLayer("badge", "rect", 30),
+    id: "layer-1",
+    x: 100,
+    y: 50,
+    width: 103,
+    height: 73,
+    padding: 14,
+    duration: 15,
+    text: { ...defaultLayer("badge", "rect", 30).text!, text: "Iris badge", fontSize: 30, fontWeight: 600 },
+    transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
+  };
+  const clipsAt = (frame: number): (string | undefined)[] => {
+    const placed = evalLayerAtFrame(badge, frame, COMP)!;
+    return [edgeClip(badge, placed, "in"), edgeClip(badge, placed, "out")];
+  };
+  const row = (): { x: number; y: number; width: number; height: number } => app.layout("id:overlay-layer-1")!;
+  expect([clipsAt(0), app.count("id:overlay-clip-out-layer-1"), app.count("id:overlay-clip-in-layer-1"), app.layout("id:overlay-clip-out-layer-1")], "before the out window: the out wrapper on the grown box, clipped to its full extent").toEqual([
+    [undefined, "inset(0px 0px 0px 0px round 0px)"],
+    1,
+    0,
+    row(),
+  ]);
+  for (let step = 0; step < 11; step++) await app.press("label:Next frame");
+  expect(text(app, "id:harness-frame")).toBe("11");
+  expect(clipsAt(11)).toEqual([undefined, "inset(11.25px 26.25px 11.25px 26.25px round 25.25px)"]);
+  const clip = app.layout("id:overlay-clip-out-layer-1");
+  const body = app.layout("id:overlay-badge-layer-1");
+  expect([app.count("id:overlay-clip-out-layer-1"), app.count("id:overlay-clip-in-layer-1"), clip, body]).toEqual([1, 0, row(), row()]);
+  expect(row().width).toBeGreaterThan(103);
+  await ui7Shot(app, "grown-badge-iris");
+  await app.press("label:Jump to start");
+  expect([app.count("id:overlay-clip-out-layer-1"), app.count("id:overlay-layer-1")]).toEqual([1, 1]);
+});
+
+test("the stage nests a layer's in and out clips as the export does: the in clip outer, a wrapper on every frame of a clip that has that transition", async () => {
+  const app = await stage();
+  await app.press("label:100% zoom");
+  await app.press("label:Add shape layer");
+  expect([app.count("id:overlay-clip-in-layer-1"), app.count("id:overlay-clip-out-layer-1"), app.count("id:overlay-layer-1")], "no clip, no wrapper").toEqual([0, 0, 1]);
+  await app.press("label:Add wipe-in rect");
+  expect([app.count("id:overlay-layer-2"), app.count("id:overlay-clip-in-layer-2"), app.count("id:overlay-clip-out-layer-2")], "an in clip alone: one wrapper, no out wrapper").toEqual([1, 1, 0]);
+  await app.press("label:Add two-clip rect");
+  for (let step = 0; step < 7; step++) await app.press("label:Next frame");
+  expect(text(app, "id:harness-frame")).toBe("7");
+  const rect: StudioLayer = {
+    ...defaultLayer("shape", "rect", 30),
+    id: "layer-3",
+    x: 0,
+    y: 0,
+    width: 400,
+    height: 300,
+    duration: 15,
+    transitionIn: { kind: "wipe", duration: 10, easing: "linear" },
+    transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
+  };
+  const placed = evalLayerAtFrame(rect, 7, COMP)!;
+  expect([edgeClip(rect, placed, "in"), edgeClip(rect, placed, "out")]).toEqual(["inset(0 30.00% 0 0)", "inset(0px 0px 0px 0px round 75px)"]);
+  const row = app.layout("id:overlay-layer-3");
+  expect([app.count("id:overlay-clip-in-layer-3"), app.count("id:overlay-clip-out-layer-3"), app.layout("id:overlay-clip-in-layer-3"), app.layout("id:overlay-clip-out-layer-3")], "both wrappers, each the row's own box").toEqual([1, 1, row, row]);
+  await ui7Shot(app, "two-clips");
+  for (let step = 0; step < 5; step++) await app.press("label:Next frame");
+  expect(text(app, "id:harness-frame")).toBe("12");
+  const wipeRect: StudioLayer = { ...defaultLayer("shape", "rect", 30), id: "layer-2", x: 100, y: 45, width: 120, height: 90, duration: 60, transitionIn: { kind: "wipe", duration: 10, easing: "linear" } };
+  const wipeRow = app.layout("id:overlay-layer-2");
+  expect([edgeClip(wipeRect, evalLayerAtFrame(wipeRect, 12, COMP)!, "in"), app.count("id:overlay-clip-in-layer-2"), app.layout("id:overlay-clip-in-layer-2")], "past its in window the rect keeps its in wrapper, clipped to the full box").toEqual(["inset(0 0% 0 0)", 1, wipeRow]);
+});
+
+test("a stroke layer with a clip transition is clipped to its box on every frame of its clip, as the export clips it: an arrow's round caps sit flush with its box before its iris window", async () => {
+  const app = await stage();
+  await app.press("label:100% zoom");
+  await app.press("label:Add plain arrow");
+  await app.press("label:Add iris arrow");
+  const arrow = (id: string, transitionOut: StudioTransition | null): StudioLayer => ({ ...defaultLayer("shape", "arrow", 30), id, x: 40, y: 20, width: 240, height: 32, duration: 20, transitionOut });
+  const plain = arrow("layer-1", null);
+  const caps = arrow("layer-2", { kind: "circleIris", duration: 10, easing: "linear" });
+  const outClip = (layer: StudioLayer, frame: number): string | undefined => edgeClip(layer, evalLayerAtFrame(layer, frame, COMP)!, "out");
+  const row = app.layout("id:overlay-layer-2");
+  expect([outClip(plain, 2), app.count("id:overlay-clip-out-layer-1")], "the same arrow without a transition has no wrapper").toEqual([undefined, 0]);
+  expect([outClip(caps, 2), app.count("id:overlay-clip-in-layer-2"), app.layout("id:overlay-clip-out-layer-2")], "before the window: the full-box iris string on the row's box").toEqual(["inset(0px 0px 0px 0px round 0px)", 0, row]);
+  for (let step = 0; step < 2; step++) await app.press("label:Next frame");
+  expect(text(app, "id:harness-frame")).toBe("2");
+  await app.press("id:overlay-layer-2");
+  expect([text(app, "id:harness-selection"), app.layout("id:gizmo-layer-2"), app.count("id:overlay-clip-out-layer-2")]).toEqual(["layer-2", row, 1]);
+  await ui8Shot(app, "caps-flush");
+  for (let step = 0; step < 13; step++) await app.press("label:Next frame");
+  expect(text(app, "id:harness-frame")).toBe("15");
+  expect([outClip(caps, 15), app.count("id:overlay-clip-out-layer-2")], "inside the window: the iris insets as before").toEqual(["inset(0px 59.47px 0px 59.47px round 9.22px)", 1]);
+  await ui8Shot(app, "caps-iris");
+});
+
+test("edgeClip derives each edge's clip from its own transition: a wipe or an iris on either edge, the full box outside its window, and both when the kinds match", () => {
+  const base = defaultLayer("shape", "rect", 30);
+  const wipe: StudioTransition = { kind: "wipe", duration: 10, easing: "linear" };
+  const iris: StudioTransition = { kind: "circleIris", duration: 10, easing: "linear" };
+  const clips = (patch: Partial<StudioLayer>, frame: number): (string | undefined)[] => {
+    const layer = { ...base, id: "layer-1", duration: 60, ...patch };
+    const placed = evalLayerAtFrame(layer, frame, COMP)!;
+    return [edgeClip(layer, placed, "in"), edgeClip(layer, placed, "out")];
+  };
+  expect(clips({}, 7)).toEqual([undefined, undefined]);
+  expect(clips({ transitionIn: wipe }, 5)).toEqual(["inset(0 50.00% 0 0)", undefined]);
+  expect(clips({ transitionIn: wipe }, 12), "past the in window").toEqual(["inset(0 0% 0 0)", undefined]);
+  expect(clips({ transitionIn: wipe }, 59)).toEqual(["inset(0 0% 0 0)", undefined]);
+  expect(clips({ transitionOut: wipe, duration: 15 }, 0), "before the out window").toEqual([undefined, "inset(0 0% 0 0)"]);
+  expect(clips({ transitionOut: wipe, duration: 15 }, 7)).toEqual([undefined, "inset(0 20.00% 0 0)"]);
+  expect(clips({ transitionIn: iris, width: 180, height: 40 }, 5)).toEqual(["inset(0px 43.9px 0px 43.9px round 12.77px)", undefined]);
+  expect(clips({ transitionIn: iris, width: 180, height: 40 }, 12), "past the in window").toEqual(["inset(0px 0px 0px 0px round 0px)", undefined]);
+  expect(clips({ transitionIn: wipe, transitionOut: iris, duration: 15, width: 400, height: 300 }, 3)).toEqual(["inset(0 70.00% 0 0)", "inset(0px 0px 0px 0px round 0px)"]);
+  expect(clips({ transitionIn: wipe, transitionOut: iris, duration: 15, width: 400, height: 300 }, 7)).toEqual(["inset(0 30.00% 0 0)", "inset(0px 0px 0px 0px round 75px)"]);
+  expect(clips({ transitionIn: wipe, transitionOut: iris, duration: 15, width: 400, height: 300 }, 12)).toEqual(["inset(0 0% 0 0)", "inset(75px 125px 75px 125px round 75px)"]);
+  expect(clips({ transitionIn: wipe, transitionOut: wipe, duration: 15 }, 7), "the same kind on both edges keeps each edge's own progress").toEqual(["inset(0 30.00% 0 0)", "inset(0 20.00% 0 0)"]);
+  expect(clips({ transitionIn: { kind: "fade", duration: 10, easing: "linear" }, transitionOut: { kind: "blur", duration: 10, easing: "linear" }, duration: 15 }, 7)).toEqual([undefined, undefined]);
 });
 
 test("escape closes the shortcuts modal and keeps the selection and the tool", async () => {

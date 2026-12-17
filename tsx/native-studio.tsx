@@ -173,7 +173,7 @@ function addLayer(store: StudioStore, action: Extract<StudioAction, { type: "ADD
   return store.layers().find((layer) => layer.id === id);
 }
 
-function place(comp: CompSize, x: number, y: number, width: number, height: number): StudioLayerPatch {
+function place(comp: CompSize, x: number, y: number, width: number, height: number): Required<Pick<StudioLayerPatch, "x" | "y" | "width" | "height">> {
   return { x: Math.min(Math.max(0, x), comp.width - width), y: Math.min(Math.max(0, y), comp.height - height), width, height };
 }
 

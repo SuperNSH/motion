@@ -126,7 +126,8 @@ test("at 960 wide the dock fits, a long title wraps and a badge aligns its text,
   await shot(app, "/tmp/nsh-native-pro-fix3-wrap.png");
   await app.press("label:Add a badge layer");
   await app.press("label:Align text left");
-  expect(app.layout("id:overlay-badge-label-layer-2")!.width, "the pill pads by 4 a side of its 33-pt box").toBe(33 - 2 * 4);
+  const label = app.layout("id:overlay-badge-label-layer-2")!;
+  expect([label.x - app.layout("id:overlay-layer-2")!.x, label.width <= 33 - 2 * 4], "the pill keeps its 33-pt box and the left-aligned label starts at its padding").toEqual([4, true]);
   await app.wait(200);
   await shot(app, "/tmp/nsh-native-pro-fix3-badge-align.png");
 });

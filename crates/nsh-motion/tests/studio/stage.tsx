@@ -65,6 +65,51 @@ function Controls(props: { store: StudioStore }) {
     if (added === undefined) return;
     store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { text: { align } } });
   };
+  const addGrownBadge = (iris: boolean): void => {
+    store.dispatch({ type: "ADD_LAYER", kind: "badge" });
+    const added = store.layers().at(-1);
+    if (added === undefined) return;
+    store.dispatch({
+      type: "UPDATE_LAYER",
+      id: added.id,
+      patch: {
+        x: 100,
+        y: 50,
+        width: 103,
+        height: 73,
+        padding: 14,
+        duration: 15,
+        text: { text: "Iris badge", fontSize: 30, fontWeight: 600 },
+        box: { fill: "#34d399", stroke: null, radius: 36.5 },
+        ...(iris ? { transitionOut: { kind: "circleIris", duration: 10, easing: "linear" } } : {}),
+      },
+    });
+  };
+  const addClipRect = (box: { x: number; y: number; width: number; height: number }, duration: number, transitionIn: { kind: "wipe"; duration: 10; easing: "linear" } | null, transitionOut: { kind: "circleIris"; duration: 10; easing: "linear" } | null): void => {
+    store.dispatch({ type: "ADD_LAYER", kind: "shape", shape: "rect" });
+    const added = store.layers().at(-1);
+    if (added === undefined) return;
+    store.dispatch({ type: "UPDATE_LAYER", id: added.id, patch: { ...box, duration, box: { fill: "#f5b541", stroke: null, strokeWidth: 0, radius: 0 }, transitionIn, transitionOut } });
+  };
+  const addCapsArrow = (y: number, iris: boolean): void => {
+    store.dispatch({ type: "ADD_LAYER", kind: "shape" });
+    const added = store.layers().at(-1);
+    if (added === undefined) return;
+    store.dispatch({
+      type: "UPDATE_LAYER",
+      id: added.id,
+      patch: {
+        shape: "arrow",
+        x: 40,
+        y,
+        width: 240,
+        height: 32,
+        duration: 20,
+        box: { fill: null, stroke: "#ffffff", strokeWidth: 8, radius: 0 },
+        ...(iris ? { transitionOut: { kind: "circleIris", duration: 10, easing: "linear" } } : {}),
+      },
+    });
+  };
   const addSlidingTitle = (): void => {
     store.dispatch({ type: "ADD_LAYER", kind: "text" });
     const added = store.layers().at(-1);
@@ -142,6 +187,12 @@ function Controls(props: { store: StudioStore }) {
         {button("Add long title", addLongTitle, 104)}
         {button("Add left badge", () => addAlignedBadge("left"), 100)}
         {button("Add right badge", () => addAlignedBadge("right"), 108)}
+        {button("Add grown badge", () => addGrownBadge(false), 120)}
+        {button("Add grown iris badge", () => addGrownBadge(true), 140)}
+        {button("Add two-clip rect", () => addClipRect({ x: 0, y: 0, width: 400, height: 300 }, 15, { kind: "wipe", duration: 10, easing: "linear" }, { kind: "circleIris", duration: 10, easing: "linear" }), 130)}
+        {button("Add wipe-in rect", () => addClipRect({ x: 100, y: 45, width: 120, height: 90 }, 60, { kind: "wipe", duration: 10, easing: "linear" }, null), 120)}
+        {button("Add plain arrow", () => addCapsArrow(128, false), 112)}
+        {button("Add iris arrow", () => addCapsArrow(20, true), 112)}
         {button("Save sidecar", () => {
           void saveStudioSidecar(store);
         }, 96)}

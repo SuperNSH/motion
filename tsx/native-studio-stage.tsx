@@ -1,4 +1,4 @@
-import { Text, View, effect, registerFont, signal, untracked, type GestureResponderEvent, type MouseEvent, type PinchEvent, type PressEvent, type TextStyle, type ViewStyle, type WheelEvent } from "nsh";
+import { Text, View, effect, registerFont, signal, untracked, type GestureResponderEvent, type JSX, type MouseEvent, type PinchEvent, type PressEvent, type TextStyle, type ViewStyle, type WheelEvent } from "nsh";
 
 import { fitStage } from "./playback";
 import { CompositionStage } from "./player";
@@ -10,6 +10,7 @@ import {
   SNAP_MARGIN,
   STAR_INNER,
   evalLayerAtFrame,
+  transitionProgress,
   layerBounds,
   rotatedBounds,
   selectionBounds,
@@ -396,6 +397,17 @@ export function clipOf(placed: PlacedLayer): string | undefined {
   return undefined;
 }
 
+const FULL_BOX_CLIP: Record<"wipe" | "circleIris", string> = { wipe: "inset(0 0% 0 0)", circleIris: "inset(0px 0px 0px 0px round 0px)" };
+
+export function edgeClip(layer: StudioLayer, placed: PlacedLayer, edge: "in" | "out"): string | undefined {
+  const transition = edge === "in" ? layer.transitionIn : layer.transitionOut;
+  if (transition === null || (transition.kind !== "wipe" && transition.kind !== "circleIris")) return undefined;
+  const p = transitionProgress(transition, placed.local, layer.duration, edge === "out");
+  // why: the export's clamped interpolate keeps the clipPath on every frame of the clip, so the MP4 cuts a stroke's round caps flush with the box outside the window.
+  if (p === null) return FULL_BOX_CLIP[transition.kind];
+  return clipOf({ ...placed, wipe: transition.kind === "wipe" ? p : null, iris: transition.kind === "circleIris" ? p * Math.hypot(placed.width / 2, placed.height / 2) : null });
+}
+
 function shadowCss(shadow: StudioLayer["shadow"]): string | undefined {
   return shadow === null ? undefined : `${shadow.x}px ${shadow.y}px ${shadow.blur}px ${shadow.color}`;
 }
@@ -479,9 +491,10 @@ export function OverlayBody(props: { layer: StudioLayer }) {
       <If when={layer().kind === "badge"}>
         {() => (
           <View
+            testID={`overlay-badge-${layer().id}`}
             style={{
-              minWidth: "100%",
-              minHeight: "100%",
+              minWidth: layer().width,
+              minHeight: layer().height,
               backgroundColor: fillOf(box()),
               ...outlineOf(box()),
               borderRadius: radiusOf(layer()),
@@ -491,7 +504,7 @@ export function OverlayBody(props: { layer: StudioLayer }) {
               justifyContent: "center",
             }}
           >
-            <Text testID={`overlay-badge-label-${layer().id}`} style={{ width: "100%", ...textStyle(text(), undefined, text().align), numberOfLines: 1 }}>
+            <Text testID={`overlay-badge-label-${layer().id}`} style={{ ...textStyle(text(), undefined, text().align), flexShrink: 0 }}>
               {text().text}
             </Text>
           </View>
@@ -536,6 +549,18 @@ export function OverlayBody(props: { layer: StudioLayer }) {
   );
 }
 
+function ClipWrapper(props: { testID: string; path: () => string | undefined; children: JSX.Element }) {
+  return (
+    <If when={props.path() !== undefined} else={props.children}>
+      {() => (
+        <View testID={props.testID} style={{ width: "100%", height: "100%", clipPath: props.path() }}>
+          {props.children}
+        </View>
+      )}
+    </If>
+  );
+}
+
 function OverlayRow(props: { layer: () => StudioLayer; frame: () => number; size: () => Box | null }) {
   const layer = () => props.layer();
   const placed = () => {
@@ -553,18 +578,20 @@ function OverlayRow(props: { layer: () => StudioLayer; frame: () => number; size
             position: "absolute",
             left: p().left,
             top: p().top,
-            width: p().width,
-            height: p().height,
+            ...(layer().kind === "badge" ? {} : { width: p().width, height: p().height }),
             opacity: p().opacity,
             transform: p().rotation === 0 && p().scale === 1 ? undefined : `rotate(${p().rotation}deg) scale(${p().scale})`,
             transformOrigin: "center",
             filter: p().blur > 0 ? `blur(${fixed(p().blur)}px)` : undefined,
-            clipPath: clipOf(p()),
             justifyContent: "flex-start",
             pointerEvents: "none",
           }}
         >
-          <OverlayBody layer={layer()} />
+          <ClipWrapper testID={`overlay-clip-in-${layer().id}`} path={() => edgeClip(layer(), p(), "in")}>
+            <ClipWrapper testID={`overlay-clip-out-${layer().id}`} path={() => edgeClip(layer(), p(), "out")}>
+              <OverlayBody layer={layer()} />
+            </ClipWrapper>
+          </ClipWrapper>
         </View>
       )}
     </If>

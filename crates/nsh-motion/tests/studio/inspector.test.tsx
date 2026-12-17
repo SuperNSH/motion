@@ -249,6 +249,22 @@ test("the Motion tab toggles, eases and deletes keyframes and sets transitions",
   await shot(app, "animate-transitions");
 });
 
+test("the Filled switch hides for a line or an arrow, which draw a stroke and no fill, and shows for every other shape and a badge", async () => {
+  const app = await sidebar();
+  await app.press("label:Add shape layer");
+  expect(app.count("label:Shape filled")).toBe(1);
+  await app.press("label:arrow shape");
+  expect([app.count("label:Shape filled"), app.count("label:Stroke width"), styleField(app, "1", "fill")], "an arrow keeps its stroke width and its stored fill").toEqual([0, 1, "#86aaff"]);
+  await app.press("label:line shape");
+  expect(app.count("label:Shape filled")).toBe(0);
+  for (const shape of ["rect", "ellipse", "triangle", "star"]) {
+    await app.press(`label:${shape} shape`);
+    expect(app.count("label:Shape filled"), shape).toBe(1);
+  }
+  await app.press("label:Add badge layer");
+  expect(app.count("label:Shape filled")).toBe(1);
+});
+
 test("the Layers tab lists layers topmost first and reorders, toggles and deletes them", async () => {
   const app = await sidebar();
   await app.press("label:Add text layer");
