@@ -292,7 +292,8 @@ the install line.
   Badge, `H` Hand, `C` Razor) and the Add strip (Title, Subtitle, Lower third, Pill, Shape, Arrow: one click drops a
   styled layer at the playhead, one undo step removes it), beside the sidecar status. The stage shows the composition
   live with the overlay layers drawn over it in composition pixels, their keyframes, easings and in/out transitions
-  evaluated at the playhead; layers are selected by click (Shift extends), moved and resized with the 8-handle gizmo,
+  evaluated at the playhead, images by their project path and fit, gradient fills, blend modes, blur and backdrop blur
+  included; layers are selected by click (Shift extends), moved and resized with the 8-handle gizmo,
   rotated from its stem, snapped by their drawn edges (scaled or rotated) to the stage centre, edges and the other
   layers (Alt bypasses), placed by a click with the Text, Shape or Badge tool, and panned with the Hand tool;
   Ctrl-wheel zooms around the pointer. The dock holds the transport in two rows (Start, steps, Play, End, Loop, rates,
@@ -300,17 +301,24 @@ the install line.
   audio, and the tabular timecode, which never leaves the window at any width from 960 up), a ruler with the amber
   in/out range and clickable markers (`+ Marker` and `M` toggle one at the playhead, Alt-click deletes one), and a
   track per composition, `<Sequence name>` and overlay layer with eye and lock toggles, clips colour-coded by kind
-  (text amber, shapes violet, badges green, sequences teal): a clip drags to move, its edges trim, the Razor tool or
+  (text amber, shapes violet, badges green, images mint, sequences teal): a clip drags to move, its edges trim, the Razor tool or
   Split splits at the playhead, transition strips (amber in, cyan out) and per-property keyframe diamonds show on the
-  clip. The sidebar has Style (text and presets, fonts, weight, tracking, leading, shape, fill, or the stroke a line
-  or arrow draws with, radius, padding, shadow, transform, timing), Motion (keyframes per property with easings, in
-  and out transitions, every control disabled for a locked layer), Layers (topmost first: reorder, lock, hide, align)
-  and Project (composition, frame metadata, sidecar path and status, Save, Copy TSX, Export MP4, a TSX preview,
-  preview toggles). Layers are saved to `<entry>.studio.json` beside the entry, the file `render --studio` reads;
-  Export MP4 runs `nsh-motion render --studio --renderer gpu` into `out/<composition>.mp4` beside the entry. The
-  stage, that painter and the copied TSX draw a layer the same way (a badge grown to its text, one clip formula per
-  transition edge on both edges of a clip, a line's or arrow's caps flush with the box under a clip transition) and
-  differ only in anti-aliasing. Every edit is one undo step: a drag, a preset, a split, or a typing session in any
+  clip. The sidebar has Style (text and presets, fonts, weight, style, transform, decoration and max width, shape,
+  fill, or the stroke a line or arrow draws with, radius, padding, shadow, transform, timing, an image's file and
+  fit, then blend, blur and backdrop blur), Motion (keyframes per property with easings, in and out transitions,
+  every control disabled for a locked layer), Layers (topmost first: reorder, lock, hide, align) and Project
+  (composition, frame metadata, sidecar path and status, Save, Copy TSX, Export MP4, a TSX preview, preview
+  toggles). A gradient fill is the one field the window shows but does not edit: it reads as a gradient with its
+  angle and stops, and "Use a colour instead" or any swatch replaces it. Layers and markers are saved to
+  `<entry>.studio.json` beside the entry, the file `render --studio` reads, under the same limits as the browser
+  Studio's (1024 layers, 512 keyframes per property, keyframes inside the clip, 2 MiB); a sidecar the browser Studio
+  wrote opens as it is (images, gradients, blend, blur, backdrop blur, text style, markers) and Save keeps every
+  field. While a sidecar fails to load, Save and Export MP4 are off and the status line says so, so the file that
+  could not be read is never written over; Copy TSX still works. Export MP4 runs `nsh-motion render --studio --renderer gpu` into
+  `out/<composition>.mp4` beside the entry. The stage, that painter and the copied TSX draw a layer the same way (a
+  badge grown to its text, one clip formula per transition edge on both edges of a clip, a line's or arrow's caps
+  flush with the box under a clip transition, an image clipped to its box and border, a gradient's angle and stops,
+  a layer's blur added to its blur transition) and differ only in anti-aliasing. Every edit is one undo step: a drag, a preset, a split, or a typing session in any
   text field (Enter or the next edit ends it). The window is at most 1280×800 points, the stage taking the room a
   300-point sidebar, an 84-point top bar and a 286-point dock (two transport rows, six track rows) leave it; a
   1920×1080 entry opens at 1015×800. The sidecar takes the `easeIn` easing and the `slideDown` and `slideRight`
