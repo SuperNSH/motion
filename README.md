@@ -314,7 +314,9 @@ the install line.
   Studio's (1024 layers, 512 keyframes per property, keyframes inside the clip, 2 MiB); a sidecar the browser Studio
   wrote opens as it is (images, gradients, blend, blur, backdrop blur, text style, markers) and Save keeps every
   field. While a sidecar fails to load, Save and Export MP4 are off and the status line says so, so the file that
-  could not be read is never written over; Copy TSX still works. Export MP4 runs `nsh-motion render --studio --renderer gpu` into
+  could not be read is never written over; Copy TSX still works. A sidecar past 2 MiB, counted in UTF-8 bytes, fails
+  to load the same way, and Save refuses an edit that would push the sidecar past it: nothing is written, and the
+  status line says so. Export MP4 runs `nsh-motion render --studio --renderer gpu` into
   `out/<composition>.mp4` beside the entry. The stage, that painter and the copied TSX draw a layer the same way (a
   badge grown to its text, one clip formula per transition edge on both edges of a clip, a line's or arrow's caps
   flush with the box under a clip transition, an image clipped to its box and border, a gradient's angle and stops,

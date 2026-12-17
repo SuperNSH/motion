@@ -66,11 +66,6 @@ const TOOLS: readonly StudioTool[] = ["select", "text", "shape", "badge", "hand"
 const TABS: readonly StudioTab[] = ["inspector", "animate", "layers", "project"];
 const EDGES: readonly StudioAlignEdge[] = ["left", "centerH", "right", "top", "centerV", "bottom"];
 const DIRECTIONS: readonly ("up" | "down" | "front" | "back")[] = ["up", "down", "front", "back"];
-const UNDOABLE: readonly StudioAction["type"][] = [
-  "ADD_LAYER", "UPDATE_LAYER", "DELETE_SELECTED", "DUPLICATE_SELECTED", "PASTE_CLIPBOARD", "MOVE_SELECTED", "RESIZE_LAYER", "ROTATE_LAYER",
-  "NUDGE_SELECTED", "ALIGN_SELECTED", "REORDER_LAYER", "TOGGLE_VISIBLE", "TOGGLE_LOCK", "SPLIT_CLIP_AT", "TRIM_CLIP_START", "TRIM_CLIP_END",
-  "MOVE_CLIP", "SET_KEYFRAME", "DELETE_KEYFRAME", "SET_KEYFRAME_EASING", "SET_TRANSITION", "ADD_MARKER", "DELETE_MARKER",
-];
 const EMPTY_DOCUMENT: StudioDocument = { layers: [], markers: [] };
 const NO_KEYFRAMES: readonly Keyframe[] = [];
 
@@ -427,10 +422,6 @@ export function isStudioAction(value: unknown): value is StudioAction {
   if (!isRecord(value) || typeof value.type !== "string") return false;
   const fields = (ACTION_FIELDS as Record<string, { required: [string, FieldKind][]; optional: [string, FieldKind][] }>)[value.type];
   return fields !== undefined && payloadProblem(value, fields) === null;
-}
-
-export function isUndoable(action: StudioAction): boolean {
-  return UNDOABLE.includes(action.type);
 }
 
 function finite(value: unknown): value is number {
@@ -1995,20 +1986,6 @@ export function serializeStudioSidecarText(state: StudioState, compIds?: readonl
   return `${JSON.stringify(serializeStudioSidecar(state, compIds), null, 2)}\n`;
 }
 
-function sortKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortKeys);
-  if (isRecord(value)) {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value).sort()) out[key] = sortKeys(value[key]);
-    return out;
-  }
-  return value;
-}
-
-export function canonicalSidecarJson(state: StudioState, compIds?: readonly string[]): string {
-  return JSON.stringify(sortKeys(serializeStudioSidecar(state, compIds)));
-}
-
 function utf8Length(text: string): number {
   let bytes = 0;
   for (const char of text) {
@@ -2016,6 +1993,12 @@ function utf8Length(text: string): number {
     bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
   }
   return bytes;
+}
+
+// why: Rust reads the sidecar as UTF-8 bytes and NSH's JS has no TextEncoder, so bytes are summed per code point, iterated like the codec's other length limits.
+export function sidecarTooLarge(text: string): string | null {
+  const bytes = utf8Length(text);
+  return bytes > MAX_DOCUMENT_BYTES ? `the sidecar is ${bytes} bytes; the limit is ${MAX_DOCUMENT_BYTES}` : null;
 }
 
 class SidecarError extends Error {
@@ -2447,7 +2430,7 @@ export function parseStudioDocument(value: unknown, fps: number): StudioDocument
 }
 
 export function parseStudioSidecar(json: unknown, fpsOf: (id: string) => number): Record<string, StudioDocument> {
-  const value = typeof json === "string" ? parseJson(json, "the sidecar is not JSON") : json;
+  const value = typeof json === "string" ? parseSidecarText(json) : json;
   const fields = objectAt(value, "sidecar");
   if (fields.format !== SIDECAR_FORMAT) fail(`the sidecar's format must be ${SIDECAR_FORMAT}`);
   const compositions = fields.compositions;
@@ -2472,9 +2455,10 @@ function parseJson(text: string, message: string): unknown {
   }
 }
 
-export function parseStudioSidecarText(text: string, fpsOf: (id: string) => number): Record<string, StudioDocument> {
-  if (utf8Length(text) > MAX_DOCUMENT_BYTES) fail(`the document is larger than ${MAX_DOCUMENT_BYTES} bytes`);
-  return parseStudioSidecar(text, fpsOf);
+function parseSidecarText(text: string): unknown {
+  const tooLarge = sidecarTooLarge(text);
+  if (tooLarge !== null) fail(tooLarge);
+  return parseJson(text, "the sidecar is not JSON");
 }
 
 function num(value: number): string {

@@ -4,7 +4,7 @@ import { AbsoluteFill, Composition, Sequence, useCurrentFrame } from "../../../.
 
 import "../../../../tsx/preview.ts";
 import { setPreviewView } from "../../../../tsx/host";
-import { copyStudioTsx, createStudioStore, resetMp4Status, saveStudioSidecar, type StudioStore } from "../../../../tsx/native-studio-store";
+import { copyStudioTsx, createStudioStore, saveStudioSidecar, type StudioStore } from "../../../../tsx/native-studio-store";
 import { previewState } from "../../../../tsx/preview.ts";
 import { CompositionStage } from "../../../../tsx/player.tsx";
 import { evalLayerAtFrame } from "../../../../tsx/native-studio-state";
@@ -97,7 +97,6 @@ function Controls(props: { store: StudioStore; fixtures?: boolean }) {
           (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = EXPORT_PATHS;
         })}
         {button("Fail saves", () => failSaves.set(!failSaves()))}
-        {button("Reset mp4 status", () => resetMp4Status(store))}
         {button("Leave a gesture open", () => {
           const weight = store.layers().find((item) => item.id === "layer-1")?.text?.fontWeight;
           store.dispatch({ type: "BEGIN_GESTURE" });

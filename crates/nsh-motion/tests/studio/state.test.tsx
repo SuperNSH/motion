@@ -6,13 +6,13 @@ import {
   exportStudioMp4,
   mp4StatusText,
   outputSuggestions,
-  resetMp4Status,
   saveStudioSidecar,
   type StudioStore,
 } from "../../../../tsx/native-studio-store.ts";
 import { PLAYBACK_RATES } from "../../../../tsx/playback.ts";
 import * as S from "../../../../tsx/native-studio-state.ts";
 import { clipOf } from "../../../../tsx/native-studio-stage.tsx";
+import { isUndoable } from "./undoable.ts";
 import parity from "../fixtures/studio/export-parity.studio.json";
 import golden from "../fixtures/studio/export-parity.golden.json";
 
@@ -225,7 +225,7 @@ const layersOf = (state: S.StudioState): S.StudioLayer[] => state.documents[stat
 const markersOf = (state: S.StudioState): S.StudioMarker[] => state.documents[state.activeCompId ?? ""]?.markers ?? [];
 
 function fixtureState(): S.StudioState {
-  const parsed = S.parseStudioSidecarText(FIXTURE, fpsOf);
+  const parsed = S.parseStudioSidecar(FIXTURE, fpsOf);
   return studio({ documents: { reel: parsed.reel, still: parsed.still } });
 }
 
@@ -605,12 +605,12 @@ type Walk = { counts: Record<string, number>; transitions: number; gestures: num
 
 function verifyUndoRedo(walk: Walk, before: S.StudioState, action: S.StudioAction, after: S.StudioState, label: string): void {
   if (after === before) {
-    if (S.isUndoable(action) || action.type === "UNDO" || action.type === "REDO") {
+    if (isUndoable(action) || action.type === "UNDO" || action.type === "REDO") {
       if (after.undoStack !== before.undoStack || after.redoStack !== before.redoStack) throw new Error(`${label}: a no-op moved the stacks`);
     }
     return;
   }
-  if (S.isUndoable(action)) {
+  if (isUndoable(action)) {
     const pushed = before.gesture === null || !before.gesture.pushed;
     const pushedSnapshot = top(after.undoStack);
     if (pushedSnapshot === undefined) throw new Error(`${label}: a mutation pushed nothing`);
@@ -948,6 +948,7 @@ async function settle(pace: Pace): Promise<void> {
   pace.resumedAt = Date.now();
 }
 
+// why: nsh fails a test at 30 s unless it names its own limit, and this walk takes 26–30 s on a loaded machine.
 counted("TLA_MODEL_CHECKER: every transition keeps every invariant", async () => {
   const walk: Walk = { counts: {}, transitions: 0, gestures: 0, pushes: 0, splits: 0, baked: 0, undoAfterUndo: 0 };
   const seen = new Set<string>();
@@ -1023,9 +1024,9 @@ counted("TLA_MODEL_CHECKER: every transition keeps every invariant", async () =>
   check(walk.undoAfterUndo).toBeGreaterThan(20);
   console.log(`TLA_MODEL_CHECKER transitions=${walk.transitions} bfs=${bfs} random=${random} actions=${json(walk.counts)}`);
   console.log(`TLA_MODEL_CHECKER gestures=${walk.gestures} pushes=${walk.pushes} splits=${walk.splits} baked=${walk.baked} redo_cleared_after_undo=${walk.undoAfterUndo}`);
-});
+}, 240_000);
 
-counted("initialStudioState, isStudioAction and isUndoable", () => {
+counted("initialStudioState and isStudioAction", () => {
   const state = S.initialStudioState();
   check(state).toEqual({
     comps: [], activeCompId: null, documents: {}, tool: "select", selectedIds: [], frame: 0, playing: false, loop: false, rate: 1,
@@ -1041,9 +1042,6 @@ counted("initialStudioState, isStudioAction and isUndoable", () => {
   check(S.isStudioAction({ type: "SET_TRANSITION", id: "a", edge: "in", transition: null })).toBe(true);
   check(S.isStudioAction({ type: "SET_TRANSITION", id: "a", edge: "in", transition: "fade" })).toBe(false);
   check(S.isStudioAction({ type: "LOAD_SIDECAR", json: 5 })).toBe(true);
-  const undoable: S.StudioAction["type"][] = ["ADD_LAYER", "UPDATE_LAYER", "DELETE_SELECTED", "DUPLICATE_SELECTED", "PASTE_CLIPBOARD", "MOVE_SELECTED", "RESIZE_LAYER", "ROTATE_LAYER", "NUDGE_SELECTED", "ALIGN_SELECTED", "REORDER_LAYER", "TOGGLE_VISIBLE", "TOGGLE_LOCK", "SPLIT_CLIP_AT", "TRIM_CLIP_START", "TRIM_CLIP_END", "MOVE_CLIP", "SET_KEYFRAME", "DELETE_KEYFRAME", "SET_KEYFRAME_EASING", "SET_TRANSITION", "ADD_MARKER", "DELETE_MARKER"];
-  for (const gen of GENERATORS) check(S.isUndoable(gen.make(studio(), mulberry32(3)))).toBe(undoable.includes(gen.type));
-  check(undoable.length).toBe(23);
 });
 
 counted("SELECT_TOOL switches tools and ignores unknown ones", () => {
@@ -1179,7 +1177,7 @@ counted("a rect that came back from another shape serialises its square corners,
   const back = layersOf(S.reduceStudio(S.reduceStudio(S.reduceStudio(studio(), { type: "ADD_LAYER", kind: "shape", shape: "rect" }), { type: "UPDATE_LAYER", id: "layer-1", patch: { shape: "ellipse" } }), { type: "UPDATE_LAYER", id: "layer-1", patch: { shape: "rect" } }))[0];
   check([back.shape, back.box?.radius]).toEqual(["rect", null]);
   const text = S.serializeStudioSidecarText(withLayers([back]));
-  const reloaded = S.parseStudioSidecarText(text, fpsOf).reel.layers[0];
+  const reloaded = S.parseStudioSidecar(text, fpsOf).reel.layers[0];
   check([S.serializeLayer(back).radius, reloaded.box?.radius, json(S.serializeLayer(reloaded))]).toEqual([0, 0, json(S.serializeLayer(back))]);
   check(S.serializeStudioSidecarText(withLayers([layer("star", "shape", { shape: "star", box: { fill: "#86aaff", stroke: null, strokeWidth: 0, radius: null } })]))).not.toContain("radius");
 });
@@ -1536,7 +1534,7 @@ counted("a trim that shortens a clip below its transition window bakes the trans
     expectClose(baked?.scale ?? Number.NaN, original.scale, `pop trimmed scale ${frame}`);
   }
   check(popTrimmed.keyframes.scale?.every((keyframe) => keyframe.value > 0)).toBe(true);
-  check(S.parseStudioSidecarText(S.serializeStudioSidecarText(withLayers([popTrimmed])), fpsOf).reel.layers[0].keyframes.scale).toEqual(popTrimmed.keyframes.scale);
+  check(S.parseStudioSidecar(S.serializeStudioSidecarText(withLayers([popTrimmed])), fpsOf).reel.layers[0].keyframes.scale).toEqual(popTrimmed.keyframes.scale);
 });
 
 counted("duplicate and paste offset a keyframed copy by 16 px at every frame", () => {
@@ -2299,7 +2297,7 @@ counted("evalLayerAtFrame places the fixture layers as computed by hand", () => 
 });
 
 counted("the fixture parses, round-trips through the sidecar and serialises to its canonical form", () => {
-  const parsed = S.parseStudioSidecarText(FIXTURE, fpsOf);
+  const parsed = S.parseStudioSidecar(FIXTURE, fpsOf);
   check(Object.keys(parsed)).toEqual(["reel", "still"]);
   check(parsed.reel.layers.map((item) => item.id)).toEqual(["title", "badge-1", "shape-1", "star", "arrow", "watermark"]);
   check(parsed.reel.layers[0].keyframes.x).toEqual([
@@ -2317,13 +2315,13 @@ counted("the fixture parses, round-trips through the sidecar and serialises to i
   check(parsed.reel.markers).toEqual([{ frame: 12, label: "Intro" }, { frame: 50, label: "" }]);
   check(parsed.still.layers[0]).toMatchObject({ id: "pill", shape: "ellipse", duration: 30, box: { fill: "#86aaff", stroke: null, strokeWidth: 0, radius: null } });
   const state = fixtureState();
-  const canonical = S.canonicalSidecarJson(state);
+  const canonical = json(S.serializeStudioSidecar(state));
   const text = S.serializeStudioSidecarText(state);
   check(text.endsWith("}\n")).toBe(true);
   check(text).toBe(`${JSON.stringify(S.serializeStudioSidecar(state), null, 2)}\n`);
-  const reparsed = S.parseStudioSidecarText(text, fpsOf);
-  check(S.canonicalSidecarJson(studio({ documents: { reel: reparsed.reel, still: reparsed.still } }))).toBe(canonical);
-  check(S.canonicalSidecarJson(studio({ documents: { reel: parsed.reel, still: parsed.still } }))).toBe(canonical);
+  const reparsed = S.parseStudioSidecar(text, fpsOf);
+  check(json(S.serializeStudioSidecar(studio({ documents: { reel: reparsed.reel, still: reparsed.still } })))).toBe(canonical);
+  check(json(S.serializeStudioSidecar(studio({ documents: { reel: parsed.reel, still: parsed.still } })))).toBe(canonical);
   check(S.parseStudioSidecar(JSON.parse(FIXTURE), fpsOf)).toEqual(parsed);
   check(S.parseStudioSidecar(FIXTURE, fpsOf)).toEqual(parsed);
   const object = S.serializeStudioSidecar(state);
@@ -2472,8 +2470,8 @@ counted("parse rejects every violation naming the field, as Rust does", () => {
   check(() => S.parseStudioSidecar([], fpsOf)).toThrow("sidecar must be a JSON object");
   check(() => S.parseStudioSidecar("{", fpsOf)).toThrow("the sidecar is not JSON");
   check(() => S.parseStudioSidecar({ format: 1, compositions: { reel: { layers: [{ id: "x", kind: "nope" }] } } }, fpsOf)).toThrow('reel: layers[0].kind must be text, shape, badge or image, got "nope"');
-  check(() => S.parseStudioSidecarText("x".repeat(S.MAX_DOCUMENT_BYTES + 1), fpsOf)).toThrow(`the document is larger than ${S.MAX_DOCUMENT_BYTES} bytes`);
-  check(S.parseStudioSidecarText('{"format":1,"compositions":{}}', fpsOf)).toEqual({});
+  check(() => S.parseStudioSidecar("x".repeat(S.MAX_DOCUMENT_BYTES + 1), fpsOf)).toThrow(`the sidecar is ${S.MAX_DOCUMENT_BYTES + 1} bytes; the limit is ${S.MAX_DOCUMENT_BYTES}`);
+  check(S.parseStudioSidecar('{"format":1,"compositions":{}}', fpsOf)).toEqual({});
   check(S.parseStudioSidecar({ format: 1, extra: true, compositions: {} }, fpsOf)).toEqual({});
   check(S.parseStudioDocument({ layers: [{ id: "a", kind: "text", text: "hi", keyframes: { x: [{ frame: 3, value: 1 }, { frame: 1, value: 0 }] } }] }, 30).layers[0].keyframes.x).toEqual([{ frame: 1, value: 0, easing: "linear" }, { frame: 3, value: 1, easing: "linear" }]);
   check(S.parseStudioDocument({ layers: [{ id: "a", kind: "text", text: "hi", shadow: { color: "#000000" }, transitionIn: { kind: "wipe" }, transitionOut: null }] }, 30).layers[0]).toMatchObject({ shadow: { color: "#000000", x: 0, y: 0, blur: 0 }, transitionIn: { kind: "wipe", duration: 12, easing: "easeOut" }, transitionOut: null });
@@ -2543,7 +2541,7 @@ counted("markers survive Save and come back sorted, with or without a label", ()
   check(edited.documents.reel.markers).toEqual([{ frame: 10, label: "" }, { frame: 30, label: "M".repeat(120) }]);
   check(edited.dirty).toBe(true);
   const saved = S.reduceStudio(edited, { type: "MARK_SAVED" });
-  check(S.parseStudioSidecarText(S.serializeStudioSidecarText(saved), fpsOf).reel.markers).toEqual([{ frame: 10, label: "" }, { frame: 30, label: "M".repeat(120) }]);
+  check(S.parseStudioSidecar(S.serializeStudioSidecarText(saved), fpsOf).reel.markers).toEqual([{ frame: 10, label: "" }, { frame: 30, label: "M".repeat(120) }]);
   check(S.reduceStudio(saved, { type: "DELETE_MARKER", frame: 10 }).dirty).toBe(true);
 });
 
@@ -2563,7 +2561,7 @@ counted("a split inside a scalePop window bakes scale keyframes the sidecar acce
     }
   }
   check(pieces[0].keyframes.scale?.[0]).toEqual({ frame: 0, value: S.MIN_SCALE, easing: "linear" });
-  check(S.parseStudioSidecarText(S.serializeStudioSidecarText(state), fpsOf).main.layers.map((layer) => layer.keyframes)).toEqual(pieces.map((piece) => piece.keyframes));
+  check(S.parseStudioSidecar(S.serializeStudioSidecarText(state), fpsOf).main.layers.map((layer) => layer.keyframes)).toEqual(pieces.map((piece) => piece.keyframes));
   check(before.transitionIn).toEqual({ kind: "scalePop", duration: 8, easing: "spring" });
 });
 
@@ -2586,7 +2584,7 @@ counted("a keyframe at or past the clip's end lands on its last frame, and cuts 
   }
   check([left.keyframes.opacity?.at(-1)?.frame, right.keyframes.opacity?.at(-1)?.frame, trimmed.keyframes.opacity?.at(-1)?.frame, endTrim.keyframes.opacity?.map((keyframe) => keyframe.frame)]).toEqual([11, 7, 9, [0, 1, 2, 3, 4]]);
   const pieces = [left, { ...right, id: "r" }, { ...trimmed, id: "t" }, endTrim];
-  check(S.parseStudioSidecarText(S.serializeStudioSidecarText(withLayers(pieces)), fpsOf).reel.layers.map((layer) => layer.keyframes)).toEqual(pieces.map((piece) => piece.keyframes));
+  check(S.parseStudioSidecar(S.serializeStudioSidecarText(withLayers(pieces)), fpsOf).reel.layers.map((layer) => layer.keyframes)).toEqual(pieces.map((piece) => piece.keyframes));
   check(S.evalLayerAtFrame(trimmed, 19, REEL)?.opacity).toBe(S.evalLayerAtFrame(fadeOut, 19, REEL)?.opacity);
   const wild = layer("w", "text", { duration: 10, keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }] } });
   const patched = layersOf(S.reduceStudio(withLayers([wild]), { type: "UPDATE_LAYER", id: "w", patch: { keyframes: { x: [{ frame: 3, value: 1 }, { frame: 10, value: 2 }, { frame: 40, value: 3 }], scale: [{ frame: 0, value: 0.001 }, { frame: 1, value: 500 }, { frame: 2, value: 2 }] } } }))[0];
@@ -2596,7 +2594,7 @@ counted("a keyframe at or past the clip's end lands on its last frame, and cuts 
   check(S.reduceStudio(withLayers([wild]), { type: "SET_KEYFRAME", id: "w", prop: "scale", frame: 1, value: 0.01 }).documents.reel.layers[0].keyframes.scale).toEqual([{ frame: 1, value: 0.01, easing: "linear" }]);
   const clamped = layersOf(S.reduceStudio(withLayers([layer("c", "shape")]), { type: "UPDATE_LAYER", id: "c", patch: { x: 5e6, y: -5e6, rotation: 1e6, scale: 500, opacity: 3 } }))[0];
   check([clamped.x, clamped.y, clamped.rotation, clamped.scale, clamped.opacity]).toEqual([S.MAX_COORDINATE, -S.MAX_COORDINATE, S.MAX_ROTATION, S.MAX_SCALE, 1]);
-  check(S.parseStudioSidecarText(S.serializeStudioSidecarText(withLayers([clamped])), fpsOf).reel.layers[0]).toMatchObject({ x: S.MAX_COORDINATE, rotation: S.MAX_ROTATION, scale: S.MAX_SCALE });
+  check(S.parseStudioSidecar(S.serializeStudioSidecarText(withLayers([clamped])), fpsOf).reel.layers[0]).toMatchObject({ x: S.MAX_COORDINATE, rotation: S.MAX_ROTATION, scale: S.MAX_SCALE });
 });
 
 counted("UPDATE_LAYER accepts the superset fields inside Rust's ranges and refuses an image layer without a source", () => {
@@ -2629,7 +2627,7 @@ counted("UPDATE_LAYER accepts the superset fields inside Rust's ranges and refus
 const PARITY_COMP: S.StudioComp = { id: "main", width: 320, height: 180, fps: 30, duration: 60 };
 
 function parityState(): S.StudioState {
-  const documents = S.parseStudioSidecarText(JSON.stringify(parity), () => 30);
+  const documents = S.parseStudioSidecar(JSON.stringify(parity), () => 30);
   return S.initialStudioState({ comps: [PARITY_COMP], activeCompId: "main", documents, saved: documents });
 }
 
@@ -2966,7 +2964,7 @@ counted("the store loads the sidecar, saves it and reports every status", async 
   check([loaded.dirty(), loaded.layers().length, loaded.layers()[6].id]).toEqual([true, 7, "layer-1"]);
   await saveStudioSidecar(loaded);
   check([loaded.saveStatus(), loaded.saveError(), loaded.dirty()]).toEqual(["saved", null, false]);
-  check(S.parseStudioSidecarText(written, fpsOf).reel.layers.length).toBe(7);
+  check(S.parseStudioSidecar(written, fpsOf).reel.layers.length).toBe(7);
   const failing = createStudioStore(runnerPlayer(), { read: async () => FIXTURE, write: async () => { throw Object.assign(new Error("disk full"), { code: "ENOSPC" }); } });
   await Promise.resolve();
   failing.dispatch({ type: "ADD_MARKER", frame: 2 });
@@ -3029,6 +3027,68 @@ counted("Save after a failed load writes nothing and says why, while a missing s
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
 });
 
+const bulkSidecar = (count: number, fill: string): string => JSON.stringify({ format: 1, compositions: { reel: { layers: Array.from({ length: count }, (_, index) => ({ ...WEB_TEXT, id: `l_${index}`, text: fill.repeat(4000) })) } } });
+
+// why: the serialized sidecar is ASCII, so its UTF-16 length is its UTF-8 byte count without going through the codec's counter.
+const savedBytes = (store: StudioStore): number => S.serializeStudioSidecarText(store.state()).length;
+
+counted("a sidecar past MAX_DOCUMENT_BYTES fails to load by its UTF-8 size, so Save and Export stay off and nothing is written", async () => {
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+  const writes: string[] = [];
+  const ascii = bulkSidecar(520, "x");
+  const euro = bulkSidecar(175, "€");
+  check([ascii.length > S.MAX_DOCUMENT_BYTES, euro.length < S.MAX_DOCUMENT_BYTES]).toEqual([true, true]);
+  const opens = (text: string): StudioStore => createStudioStore(runnerPlayer(), { read: async () => text, write: async (_path, body) => { writes.push(body); } });
+  const huge = opens(ascii);
+  // why: "€" is one UTF-16 unit and three UTF-8 bytes, so a UTF-16 count would let this file through.
+  const wide = opens(euro);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check([huge.loadStatus(), huge.layers().length, huge.dirty()]).toEqual(["error", 0, false]);
+  check(huge.loadError()).toBe(`the sidecar is ${ascii.length} bytes; the limit is 2097152`);
+  check([wide.loadStatus(), wide.loadError()]).toEqual(["error", `the sidecar is ${euro.length + 2 * 175 * 4000} bytes; the limit is 2097152`]);
+  huge.dispatch({ type: "ADD_LAYER", kind: "text" });
+  await saveStudioSidecar(huge);
+  check([writes.length, huge.saveStatus(), huge.dirty(), huge.layers().length]).toEqual([0, "error", true, 1]);
+  check(huge.saveError()).toBe(`the sidecar could not be loaded, so it was left unchanged (the sidecar is ${ascii.length} bytes; the limit is 2097152)`);
+  check(await copyStudioTsx(huge)).not.toBe("failed");
+  const fits = opens(bulkSidecar(440, "x"));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check([fits.loadStatus(), fits.layers().length, savedBytes(fits) < S.MAX_DOCUMENT_BYTES]).toEqual(["loaded", 440, true]);
+  await saveStudioSidecar(fits);
+  check([writes.length, fits.saveStatus(), fits.saveError()]).toEqual([1, "saved", null]);
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
+});
+
+counted("an edit that pushes the sidecar past MAX_DOCUMENT_BYTES is refused on Save: nothing written, the document still dirty, and Undo lets it save again", async () => {
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+  const writes: string[] = [];
+  const store = createStudioStore(runnerPlayer(), { read: async () => bulkSidecar(440, "x"), write: async (_path, body) => { writes.push(body); } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check([store.loadStatus(), savedBytes(store) < S.MAX_DOCUMENT_BYTES]).toEqual(["loaded", true]);
+  let added = 0;
+  while (savedBytes(store) <= S.MAX_DOCUMENT_BYTES && added < 80) {
+    store.dispatch({ type: "ADD_LAYER", kind: "text" });
+    added += 1;
+  }
+  const size = savedBytes(store);
+  check([added > 0, size > S.MAX_DOCUMENT_BYTES]).toEqual([true, true]);
+  await saveStudioSidecar(store);
+  check([writes.length, store.saveStatus(), store.dirty(), store.layers().length]).toEqual([0, "error", true, 440 + added]);
+  check(store.saveError()).toBe(`the sidecar is ${size} bytes; the limit is 2097152`);
+  for (let i = 0; i < added; i++) store.dispatch({ type: "UNDO" });
+  check(savedBytes(store) < S.MAX_DOCUMENT_BYTES).toBe(true);
+  await saveStudioSidecar(store);
+  check([writes.length, store.saveStatus(), store.saveError(), store.dirty()]).toEqual([1, "saved", null, false]);
+  // why: a compact file under the limit can re-serialize past it, since Save writes the pretty-printed form.
+  const wide = createStudioStore(runnerPlayer(), { read: async () => bulkSidecar(450, "x"), write: async (_path, body) => { writes.push(body); } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check([wide.loadStatus(), wide.dirty(), savedBytes(wide) > S.MAX_DOCUMENT_BYTES]).toEqual(["loaded", false, true]);
+  await saveStudioSidecar(wide);
+  check([writes.length, wide.saveStatus(), wide.dirty()]).toEqual([1, "error", false]);
+  check(wide.saveError()).toBe(`the sidecar is ${savedBytes(wide)} bytes; the limit is 2097152`);
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
+});
+
 counted("a store created with a known sidecar path starts reading it at once", async () => {
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
   let reads = 0;
@@ -3039,7 +3099,7 @@ counted("a store created with a known sidecar path starts reading it at once", a
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
 });
 
-counted("exportStudioMp4 reports rendering, done or error and resets", async () => {
+counted("exportStudioMp4 reports an export that fails as an error with its reason", async () => {
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
   const store = createStudioStore(runnerPlayer(), { load: false });
   check([store.mp4Status(), store.mp4Message()]).toEqual(["idle", null]);
@@ -3048,8 +3108,6 @@ counted("exportStudioMp4 reports rendering, done or error and resets", async () 
   check(store.mp4Status()).toBe("error");
   check(store.mp4Message()).not.toBeNull();
   check(store.mp4Message()!.length).toBeGreaterThan(3);
-  resetMp4Status(store);
-  check([store.mp4Status(), store.mp4Message()]).toEqual(["idle", null]);
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
   const noEntry = createStudioStore(runnerPlayer(), { load: false });
   check(outputSuggestions(noEntry)).toEqual([]);
@@ -3118,8 +3176,6 @@ counted("the harness app binds the store to the preview player", async () => {
   await app.press("label:Export mp4");
   check(text(app, "id:state-mp4-status")).toBe("error");
   check(text(app, "id:state-mp4-message")!.length).toBeGreaterThan(3);
-  await app.press("label:Reset mp4 status");
-  check(text(app, "id:state-mp4-status")).toBe("idle");
   await app.press("label:Add a shape layer");
   check([text(app, "id:state-layers"), text(app, "id:state-selected")]).toEqual(["2", "layer-2"]);
 });

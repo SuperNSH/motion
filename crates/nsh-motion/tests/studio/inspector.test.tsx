@@ -605,12 +605,12 @@ test("Export MP4 saves the sidecar first, refuses to spawn after a failed save a
   const failed = text(app, "id:project-mp4");
   expect(failed.startsWith("Export failed: ") && failed.length > "Export failed: ".length + 3, failed).toBe(true);
   expect(app.spanStyle(`text:${failed}`).color).toBe("#fb7185ff");
-  await app.press("label:Reset mp4 status");
+  const failedStatus = text(app, "id:harness-mp4");
   await app.press("label:Fail saves");
   await app.press("id:project-export");
   await app.waitUntil(() => text(app, "id:project-export-error") !== "", { timeout: 5000 });
   expect([text(app, "id:project-export-error"), app.spanStyle("text:Export needs the sidecar: disk full").color]).toEqual(["Export needs the sidecar: disk full", "#fb7185ff"]);
-  expect([app.count("id:project-mp4"), text(app, "id:harness-mp4"), text(app, "id:harness-save-status")]).toEqual([0, "idle|", "error"]);
+  expect([app.count("id:project-mp4"), text(app, "id:harness-mp4"), text(app, "id:harness-save-status")]).toEqual([1, failedStatus, "error"]);
 });
 
 test("a long export failure shows at least its first 160 characters", async () => {
