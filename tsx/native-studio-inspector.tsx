@@ -81,12 +81,39 @@ function only<T>(items: T[]): T[] {
   return items.length === 1 ? items : [];
 }
 
+function endGesture(store: StudioStore): void {
+  if (store.gesture()) store.dispatch({ type: "END_GESTURE" });
+}
+
+function tap(store: StudioStore, run: () => void): void {
+  endGesture(store);
+  run();
+}
+
 function dragGesture(store: StudioStore): DragHandlers {
   return {
     onDragStart: () => {
-      if (!store.gesture()) store.dispatch({ type: "BEGIN_GESTURE" });
+      endGesture(store);
+      store.dispatch({ type: "BEGIN_GESTURE" });
     },
     onDragEnd: () => store.dispatch({ type: "END_GESTURE" }),
+  };
+}
+
+type Typing = { onFocus: () => void; onChange: () => void };
+
+function typingGesture(store: StudioStore): Typing {
+  let open = false;
+  const begin = (): void => {
+    endGesture(store);
+    store.dispatch({ type: "BEGIN_GESTURE" });
+    open = true;
+  };
+  return {
+    onFocus: begin,
+    onChange: () => {
+      if (!open || store.gesture() === null) begin();
+    },
   };
 }
 
@@ -140,7 +167,7 @@ function AlignBar(props: { store: StudioStore }) {
   return (
     <Row gap={4}>
       {ALIGNMENTS.map(([edge, label, glyph]) => (
-        <StudioButton label={label} square onPress={() => props.store.dispatch({ type: "ALIGN_SELECTED", edge })}>
+        <StudioButton label={label} square onPress={() => tap(props.store, () => props.store.dispatch({ type: "ALIGN_SELECTED", edge }))}>
           {glyph}
         </StudioButton>
       ))}
@@ -170,10 +197,10 @@ function MultiSelection(props: { store: StudioStore }) {
       <Text style={{ color: INK.text, fontSize: 14, fontWeight: 700 }}>{`${store.selected().length} layers selected`}</Text>
       <AlignBar store={store} />
       <ChipRow>
-        <StudioButton label="Duplicate layer" onPress={() => store.dispatch({ type: "DUPLICATE_SELECTED" })}>
+        <StudioButton label="Duplicate layer" onPress={() => tap(store, () => store.dispatch({ type: "DUPLICATE_SELECTED" }))}>
           Duplicate
         </StudioButton>
-        <StudioButton label="Delete layer" tone="danger" onPress={() => store.dispatch({ type: "DELETE_SELECTED" })}>
+        <StudioButton label="Delete layer" tone="danger" onPress={() => tap(store, () => store.dispatch({ type: "DELETE_SELECTED" }))}>
           Delete
         </StudioButton>
       </ChipRow>
@@ -189,6 +216,8 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
   const total = () => comp()?.duration ?? 1;
   const patch = (changes: StudioLayerPatch) => store.dispatch({ type: "UPDATE_LAYER", id: l().id, patch: changes });
   const drag = dragGesture(store);
+  const nameTyping = typingGesture(store);
+  const textTyping = typingGesture(store);
   const local = () => clamp(store.state().frame - l().from, 0, l().duration);
   const at = (prop: KeyframeProp): number => sample(l().keyframes[prop], local(), l()[prop]);
   const lastFill = (): Map<string, string> => {
@@ -225,6 +254,10 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
     nameDraft.set(l().name);
     textDraft.set(l().text?.text ?? "");
   };
+  const submit = (): void => {
+    endGesture(store);
+    restoreDrafts();
+  };
   // why: nsh re-runs an effect for every signal it reads, so the drafts are read untracked or a cleared field would refill at once.
   effect(() => {
     const name = l().name;
@@ -249,24 +282,26 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
           value={nameDraft()}
           maxLength={80}
           style={{ ...INPUT_STYLE, flex: 1, height: 28, minWidth: 0 }}
+          onFocus={nameTyping.onFocus}
           onChange={(e) => {
+            nameTyping.onChange();
             nameDraft.set(e.value);
             if (e.value !== "") patch({ name: e.value });
           }}
           onBlur={restoreDrafts}
-          onSubmit={restoreDrafts}
+          onSubmit={submit}
         />
-        <StudioSwitch label="Layer visible" checked={() => l().visible} onChange={() => store.dispatch({ type: "TOGGLE_VISIBLE", id: l().id })} />
+        <StudioSwitch label="Layer visible" checked={() => l().visible} onChange={() => tap(store, () => store.dispatch({ type: "TOGGLE_VISIBLE", id: l().id }))} />
       </Row>
       <ChipRow>
-        <StudioButton label="Duplicate layer" disabled={locked} onPress={() => store.dispatch({ type: "DUPLICATE_SELECTED" })}>
+        <StudioButton label="Duplicate layer" disabled={locked} onPress={() => tap(store, () => store.dispatch({ type: "DUPLICATE_SELECTED" }))}>
           Duplicate
         </StudioButton>
-        <StudioButton label="Delete layer" tone="danger" disabled={locked} onPress={() => store.dispatch({ type: "DELETE_SELECTED" })}>
+        <StudioButton label="Delete layer" tone="danger" disabled={locked} onPress={() => tap(store, () => store.dispatch({ type: "DELETE_SELECTED" }))}>
           Delete
         </StudioButton>
       </ChipRow>
-      <SwitchRow label="Lock" switchLabel={l().locked ? "Unlock layer" : "Lock layer"} checked={() => l().locked} onChange={setLocked} />
+      <SwitchRow label="Lock" switchLabel={l().locked ? "Unlock layer" : "Lock layer"} checked={() => l().locked} onChange={(locked) => tap(store, () => setLocked(locked))} />
       <Section title="Timing">
         <Field {...drag} id="start" label="Start f" min={0} max={total() - 1} step={1} value={() => l().from} onChange={(from) => patch({ from: Math.round(from) })}  disabled={locked()} />
         <Field {...drag} id="duration" label="Duration f" min={1} max={total() - l().from} step={1} value={() => l().duration} onChange={(duration) => patch({ duration: Math.round(duration) })}  disabled={locked()} />
@@ -282,23 +317,25 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
               placeholder="Text"
               maxLength={4000}
               style={INPUT_STYLE}
+              onFocus={textTyping.onFocus}
               onChange={(e) => {
+                textTyping.onChange();
                 textDraft.set(e.value);
                 if (e.value !== "") patch({ text: { text: e.value } });
               }}
               onBlur={restoreDrafts}
-              onSubmit={restoreDrafts}
+              onSubmit={submit}
             />
             <ChipRow>
               {TEXT_PRESETS.map(([title, preset]) => (
-                <StudioButton disabled={() => locked()} label={`${title} preset`} onPress={() => patch(preset(size()))}>
+                <StudioButton disabled={() => locked()} label={`${title} preset`} onPress={() => tap(store, () => patch(preset(size())))}>
                   {title}
                 </StudioButton>
               ))}
             </ChipRow>
             <ChipRow>
               {STUDIO_FONT_FAMILIES.map((family) => (
-                <StudioButton disabled={() => locked()} label={`Font ${family}`} selected={() => l().text?.fontFamily === family} onPress={() => patch({ text: { fontFamily: family } })}>
+                <StudioButton disabled={() => locked()} label={`Font ${family}`} selected={() => l().text?.fontFamily === family} onPress={() => tap(store, () => patch({ text: { fontFamily: family } }))}>
                   {family}
                 </StudioButton>
               ))}
@@ -306,7 +343,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             <Field {...drag} id="font-size" label="Font size" min={6} max={Math.round(size().height / 3)} step={1} value={() => l().text?.fontSize ?? 12} onChange={(fontSize) => patch({ text: { fontSize: Math.round(fontSize) } })}  disabled={locked()} />
             <ChipRow>
               {WEIGHTS.map((weight) => (
-                <StudioButton disabled={() => locked()} label={`Weight ${weight}`} selected={() => l().text?.fontWeight === weight} onPress={() => patch({ text: { fontWeight: weight } })}>
+                <StudioButton disabled={() => locked()} label={`Weight ${weight}`} selected={() => l().text?.fontWeight === weight} onPress={() => tap(store, () => patch({ text: { fontWeight: weight } }))}>
                   {String(weight)}
                 </StudioButton>
               ))}
@@ -315,7 +352,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             <Field {...drag} id="line-height" label="Line height" min={0.5} max={3} step={0.05} value={() => l().text?.lineHeight ?? 1} onChange={(lineHeight) => patch({ text: { lineHeight } })}  disabled={locked()} />
             <ChipRow>
               {ALIGNS.map((align) => (
-                <StudioButton disabled={() => locked()} label={`Align text ${align}`} selected={() => l().text?.align === align} onPress={() => patch({ text: { align } })}>
+                <StudioButton disabled={() => locked()} label={`Align text ${align}`} selected={() => l().text?.align === align} onPress={() => tap(store, () => patch({ text: { align } }))}>
                   {`${align[0].toUpperCase()}${align.slice(1)}`}
                 </StudioButton>
               ))}
@@ -330,7 +367,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
               {() => (
                 <ChipRow>
                   {SHAPES.map((shape) => (
-                    <StudioButton disabled={() => locked()} label={`${shape} shape`} selected={() => l().shape === shape} onPress={() => patch({ shape })}>
+                    <StudioButton disabled={() => locked()} label={`${shape} shape`} selected={() => l().shape === shape} onPress={() => tap(store, () => patch({ shape }))}>
                       {shape}
                     </StudioButton>
                   ))}
@@ -338,7 +375,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
               )}
             </If>
             <If when={!stroked()}>
-              {() => <SwitchRow label="Filled" switchLabel="Shape filled" checked={() => (l().box?.fill ?? null) !== null} onChange={toggleFill} disabled={locked()} />}
+              {() => <SwitchRow label="Filled" switchLabel="Shape filled" checked={() => (l().box?.fill ?? null) !== null} onChange={() => tap(store, toggleFill)} disabled={locked()} />}
             </If>
             <Field {...drag} id="stroke" label="Stroke width" min={0} max={40} step={1} value={() => l().box?.strokeWidth ?? 0} onChange={(strokeWidth) => patch({ box: { strokeWidth: Math.round(strokeWidth) } })}  disabled={locked()} />
             <If when={rounded()}>
@@ -362,7 +399,9 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
               accessibilityState={{ disabled: locked() || undefined }}
               role="button"
               onPress={() => {
-                if (!locked()) applyColor(swatch);
+                tap(store, () => {
+                  if (!locked()) applyColor(swatch);
+                });
               }}
               style={{ width: 20, height: 20, borderRadius: 10, backgroundColor: swatch, borderWidth: 2, borderColor: color() === swatch ? INK.text : INK.border, cursor: "pointer" }}
             />
@@ -371,7 +410,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
         <Text style={{ color: INK.muted, fontSize: 11, ...TABULAR }}>{color().toUpperCase()}</Text>
       </Section>
       <Section title="Shadow">
-        <SwitchRow label="Enabled" switchLabel="Layer shadow" checked={() => l().shadow !== null} onChange={toggleShadow} disabled={locked()} />
+        <SwitchRow label="Enabled" switchLabel="Layer shadow" checked={() => l().shadow !== null} onChange={(on) => tap(store, () => toggleShadow(on))} disabled={locked()} />
         <If when={l().shadow !== null}>
           {() => (
             <>
@@ -445,7 +484,7 @@ function KeyframeCard(props: { store: StudioStore; layer: () => StudioLayer; pro
     <View style={CARD_STYLE}>
       <Row style={{ justifyContent: "space-between" }}>
         <Text style={{ color: INK.text, fontSize: 12, fontWeight: 600, ...TABULAR }}>{`${prop} ${displayNumber(sampled())}`}</Text>
-        <StudioButton label={`Toggle keyframe on ${prop}`} selected={() => list().some((keyframe) => keyframe.frame === at())} disabled={locked} onPress={toggle}>
+        <StudioButton label={`Toggle keyframe on ${prop}`} selected={() => list().some((keyframe) => keyframe.frame === at())} disabled={locked} onPress={() => tap(store, toggle)}>
           {`Keyframe ${prop}`}
         </StudioButton>
       </Row>
@@ -458,11 +497,13 @@ function KeyframeCard(props: { store: StudioStore; layer: () => StudioLayer; pro
               label={`Remove keyframes on ${prop}`}
               tone="danger"
               disabled={locked}
-              onPress={() => {
-                store.dispatch({ type: "BEGIN_GESTURE" });
-                list().forEach((keyframe) => store.dispatch({ type: "DELETE_KEYFRAME", id: l().id, prop, frame: keyframe.frame }));
-                store.dispatch({ type: "END_GESTURE" });
-              }}
+              onPress={() =>
+                tap(store, () => {
+                  store.dispatch({ type: "BEGIN_GESTURE" });
+                  list().forEach((keyframe) => store.dispatch({ type: "DELETE_KEYFRAME", id: l().id, prop, frame: keyframe.frame }));
+                  store.dispatch({ type: "END_GESTURE" });
+                })
+              }
             >
               {`Remove keyframes on ${prop}`}
             </StudioButton>
@@ -483,13 +524,13 @@ function KeyframeCard(props: { store: StudioStore; layer: () => StudioLayer; pro
                 disabled={locked()}
                 onChange={(value) => store.dispatch({ type: "SET_KEYFRAME", id: l().id, prop, frame: keyframe().frame, value, easing: keyframe().easing })}
               />
-              <StudioButton label={`Delete keyframe ${prop} at ${keyframe().frame}`} tone="danger" disabled={locked} onPress={() => store.dispatch({ type: "DELETE_KEYFRAME", id: l().id, prop, frame: keyframe().frame })}>
+              <StudioButton label={`Delete keyframe ${prop} at ${keyframe().frame}`} tone="danger" disabled={locked} onPress={() => tap(store, () => store.dispatch({ type: "DELETE_KEYFRAME", id: l().id, prop, frame: keyframe().frame }))}>
                 Delete
               </StudioButton>
             </Row>
             <ChipRow>
               {EASINGS.map((easing) => (
-                <StudioButton label={`Easing of ${prop} at ${keyframe().frame} ${easing}`} selected={() => keyframe().easing === easing} disabled={locked} onPress={() => store.dispatch({ type: "SET_KEYFRAME_EASING", id: l().id, prop, frame: keyframe().frame, easing })}>
+                <StudioButton label={`Easing of ${prop} at ${keyframe().frame} ${easing}`} selected={() => keyframe().easing === easing} disabled={locked} onPress={() => tap(store, () => store.dispatch({ type: "SET_KEYFRAME_EASING", id: l().id, prop, frame: keyframe().frame, easing }))}>
                   {easing}
                 </StudioButton>
               ))}
@@ -514,11 +555,11 @@ function TransitionCard(props: { store: StudioStore; layer: () => StudioLayer; e
     <View style={CARD_STYLE}>
       <Text style={LABEL}>{title}</Text>
       <ChipRow>
-        <StudioButton label={`No transition ${edge}`} selected={() => current() === null} disabled={locked} onPress={() => set(null)}>
+        <StudioButton label={`No transition ${edge}`} selected={() => current() === null} disabled={locked} onPress={() => tap(store, () => set(null))}>
           None
         </StudioButton>
         {TRANSITIONS.map((kind) => (
-          <StudioButton label={`Transition ${edge} ${kind}`} selected={() => current()?.kind === kind} disabled={locked} onPress={() => change({ kind })}>
+          <StudioButton label={`Transition ${edge} ${kind}`} selected={() => current()?.kind === kind} disabled={locked} onPress={() => tap(store, () => change({ kind }))}>
             {kind}
           </StudioButton>
         ))}
@@ -529,7 +570,7 @@ function TransitionCard(props: { store: StudioStore; layer: () => StudioLayer; e
             <Field {...dragGesture(store)} id={`${edge}-duration`} label={`${title} length`} min={1} max={MAX_TRANSITION} step={1} value={() => current()?.duration ?? DEFAULT_TRANSITION} onChange={(duration) => change({ duration: Math.round(duration) })} disabled={locked()} />
             <ChipRow>
               {EASINGS.map((easing) => (
-                <StudioButton label={`${title} easing ${easing}`} selected={() => current()?.easing === easing} disabled={locked} onPress={() => change({ easing })}>
+                <StudioButton label={`${title} easing ${easing}`} selected={() => current()?.easing === easing} disabled={locked} onPress={() => tap(store, () => change({ easing }))}>
                   {easing}
                 </StudioButton>
               ))}
@@ -548,13 +589,13 @@ function LayersTab(props: { store: StudioStore }) {
   return (
     <>
       <ChipRow>
-        <StudioButton label="Layers: add text" onPress={() => store.dispatch({ type: "ADD_LAYER", kind: "text" })}>
+        <StudioButton label="Layers: add text" onPress={() => tap(store, () => store.dispatch({ type: "ADD_LAYER", kind: "text" }))}>
           + Text
         </StudioButton>
-        <StudioButton label="Layers: add shape" onPress={() => store.dispatch({ type: "ADD_LAYER", kind: "shape" })}>
+        <StudioButton label="Layers: add shape" onPress={() => tap(store, () => store.dispatch({ type: "ADD_LAYER", kind: "shape" }))}>
           + Shape
         </StudioButton>
-        <StudioButton label="Layers: add badge" onPress={() => store.dispatch({ type: "ADD_LAYER", kind: "badge" })}>
+        <StudioButton label="Layers: add badge" onPress={() => tap(store, () => store.dispatch({ type: "ADD_LAYER", kind: "badge" }))}>
           + Badge
         </StudioButton>
       </ChipRow>

@@ -88,6 +88,11 @@ function Controls(props: { store: StudioStore; fixtures?: boolean }) {
         })}
         {button("Fail saves", () => failSaves.set(!failSaves()))}
         {button("Reset mp4 status", () => resetMp4Status(store))}
+        {button("Leave a gesture open", () => {
+          const weight = store.layers().find((item) => item.id === "layer-1")?.text?.fontWeight;
+          store.dispatch({ type: "BEGIN_GESTURE" });
+          store.dispatch({ type: "UPDATE_LAYER", id: "layer-1", patch: { text: { fontWeight: weight === 300 ? 600 : 300 } } });
+        })}
       </View>
     );
   }

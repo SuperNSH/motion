@@ -210,6 +210,20 @@ test("Add a badge layer drops a green pill above the centre with a pop as one un
   await undoRevertsTheWholePreset(app, 1);
 });
 
+test("a label typed into the Inspector is one undo step in the studio: Add a badge layer, type a ten-character label, undo once and the label is NEW again", async () => {
+  const app = await studio();
+  await seekFrame(app, 10);
+  await app.press("label:Add a badge layer");
+  expect([app.value("id:inspector-name"), app.value("id:inspector-text")]).toEqual(["Badge 1", "NEW"]);
+  await app.clear("id:inspector-text");
+  await app.type("id:inspector-text", "Iris badge");
+  expect(app.value("id:inspector-text")).toBe("Iris badge");
+  await app.press("label:Undo the last edit");
+  expect([app.value("id:inspector-text"), app.enabled("label:Undo the last edit"), app.enabled("label:Redo the undone edit")], "one undo reverts the label and leaves the preset").toEqual(["NEW", true, true]);
+  await app.press("label:Redo the undone edit");
+  expect(app.value("id:inspector-text")).toBe("Iris badge");
+});
+
 test("the Pill and the Arrow presets size from the composition: a 1080p pill hugs its text, a small composition keeps both proportionate", () => {
   const hd = pillMetrics({ width: 1920, height: 1080 });
   expect([hd.width, hd.height, hd.fontSize, hd.padding, hd.radius]).toEqual([103, 73, 30, 14, 36.5]);

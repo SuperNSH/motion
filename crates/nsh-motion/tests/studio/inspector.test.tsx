@@ -358,8 +358,10 @@ test("the text and name fields keep a draft: clearing then typing replaces the t
   await app.clear("id:inspector-name");
   await app.submit("id:inspector-name");
   expect([app.value("id:inspector-name"), styleField(app, "1", "name")]).toEqual(["Villain", "Villain"]);
-  for (let step = 0; step < 7; step++) await app.press("label:Undo");
-  expect([app.value("id:inspector-name"), styleField(app, "1", "name")]).toEqual(["Hero", "Hero"]);
+  await app.press("label:Undo");
+  expect([app.value("id:inspector-name"), styleField(app, "1", "name"), styleField(app, "1", "text")]).toEqual(["Text 1", "Text 1", "Title again"]);
+  await app.press("label:Undo");
+  expect([app.value("id:inspector-text"), styleField(app, "1", "text")]).toEqual(["Title", "Title"]);
 });
 
 test("the Motion tab shows the sampled value at the playhead and stores it when a keyframe is added", async () => {
@@ -530,6 +532,69 @@ test("one drag of an inspector slider is one undo step", async () => {
   expect(Number(text(app, "id:harness-undo"))).toBe(before + 1);
   await app.press("label:Undo");
   expect([text(app, "id:in-duration-value"), Number(text(app, "id:harness-undo"))]).toEqual(["12", before]);
+});
+
+test("a typing session on the text field is one undo step whatever its length, and so is one on the name field", async () => {
+  const app = await sidebar();
+  await app.press("label:Add badge layer");
+  const undo = Number(text(app, "id:harness-undo"));
+  await app.clear("id:inspector-text");
+  await app.type("id:inspector-text", "Iris badge");
+  expect([app.value("id:inspector-text"), styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual(["Iris badge", "Iris badge", String(undo + 1)]);
+  await app.press("label:Undo");
+  expect([app.value("id:inspector-text"), styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual(["Badge", "Badge", String(undo)]);
+  await app.press("label:Redo");
+  expect(styleField(app, "1", "text")).toBe("Iris badge");
+  await app.clear("id:inspector-name");
+  await app.type("id:inspector-name", "Lower third");
+  expect([app.value("id:inspector-name"), styleField(app, "1", "name"), text(app, "id:harness-undo")]).toEqual(["Lower third", "Lower third", String(undo + 2)]);
+  await app.press("label:Undo");
+  expect([app.value("id:inspector-name"), styleField(app, "1", "name"), styleField(app, "1", "text")]).toEqual(["Badge 1", "Badge 1", "Iris badge"]);
+});
+
+test("a typing session ends on submit, and one left without a blur swallows neither the next chip nor a slider drag", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  const undo = Number(text(app, "id:harness-undo"));
+  await app.clear("id:inspector-text");
+  await app.type("id:inspector-text", "Iris badge");
+  await app.submit("id:inspector-text");
+  expect([styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual(["Iris badge", String(undo + 1)]);
+  await app.press("label:Weight 300");
+  expect(text(app, "id:harness-undo")).toBe(String(undo + 2));
+  await app.press("label:Undo");
+  expect([styleField(app, "1", "weight"), styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual(["700", "Iris badge", String(undo + 1)]);
+  await app.type("id:inspector-text", " again");
+  expect([styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual(["Iris badge again", String(undo + 2)]);
+  await dragSlider(app, "id:inspector-x", "X", 0.4);
+  expect([Number(text(app, "id:x-value")) > 150, text(app, "id:harness-undo")]).toEqual([true, String(undo + 3)]);
+  await app.press("label:Undo");
+  expect([text(app, "id:x-value"), styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual(["32", "Iris badge again", String(undo + 2)]);
+});
+
+test("a gesture another editor left open ends at the Inspector's next chip, typing session or drag, each its own undo step", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  const undo = Number(text(app, "id:harness-undo"));
+  await app.press("label:Leave a gesture open");
+  expect([styleField(app, "1", "weight"), text(app, "id:harness-undo")]).toEqual(["300", String(undo + 1)]);
+  await app.press("label:Weight 500");
+  expect(text(app, "id:harness-undo")).toBe(String(undo + 2));
+  await app.press("label:Undo");
+  expect([styleField(app, "1", "weight"), text(app, "id:harness-undo")]).toEqual(["300", String(undo + 1)]);
+  await app.press("label:Leave a gesture open");
+  expect([styleField(app, "1", "weight"), text(app, "id:harness-undo")]).toEqual(["600", String(undo + 2)]);
+  await app.clear("id:inspector-text");
+  await app.type("id:inspector-text", "Iris badge");
+  expect([styleField(app, "1", "text"), text(app, "id:harness-undo")]).toEqual(["Iris badge", String(undo + 3)]);
+  await app.press("label:Undo");
+  expect([styleField(app, "1", "text"), styleField(app, "1", "weight"), text(app, "id:harness-undo")]).toEqual(["Title", "600", String(undo + 2)]);
+  await app.press("label:Leave a gesture open");
+  expect([styleField(app, "1", "weight"), text(app, "id:harness-undo")]).toEqual(["300", String(undo + 3)]);
+  await dragSlider(app, "id:inspector-x", "X", 0.4);
+  expect([Number(text(app, "id:x-value")) > 150, text(app, "id:harness-undo")]).toEqual([true, String(undo + 4)]);
+  await app.press("label:Undo");
+  expect([text(app, "id:x-value"), styleField(app, "1", "weight"), text(app, "id:harness-undo")]).toEqual(["32", "300", String(undo + 3)]);
 });
 
 test("the Transform fields read a keyframed property at the playhead", async () => {

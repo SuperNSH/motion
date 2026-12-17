@@ -500,8 +500,10 @@ pub struct Placed {
     pub scale: f32,
     pub opacity: f32,
     pub blur: f32,
-    pub wipe: Option<f32>,
-    pub iris: Option<f32>,
+    pub wipe_in: Option<f32>,
+    pub wipe_out: Option<f32>,
+    pub iris_in: Option<f32>,
+    pub iris_out: Option<f32>,
 }
 
 impl Layer {
@@ -1005,7 +1007,7 @@ pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTe
     let rotation = sample(&layer.keyframes.rotation, local, layer.rotation);
     let mut opacity = sample(&layer.keyframes.opacity, local, layer.opacity);
     let (mut dx, mut dy, mut blur) = (0.0, 0.0, 0.0);
-    let (mut wipe, mut iris) = (None, None);
+    let (mut wipe_in, mut wipe_out, mut iris_in, mut iris_out) = (None, None, None, None);
     for (transition, out) in [(&layer.transition_in, false), (&layer.transition_out, true)] {
         let Some(transition) = transition else { continue };
         let Some(p) = transition_progress(transition, local, layer.duration, out) else { continue };
@@ -1036,8 +1038,17 @@ pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTe
                 blur += (1.0 - p) * BLUR_SIGMA;
                 opacity *= (1.5 * p).min(1.0);
             }
-            TransitionKind::Wipe => wipe = Some(p),
-            TransitionKind::CircleIris => iris = Some(p * (layer.width / 2.0).hypot(layer.height / 2.0)),
+            TransitionKind::Wipe => {
+                if out {
+                    wipe_out = Some(p)
+                } else {
+                    wipe_in = Some(p)
+                }
+            }
+            TransitionKind::CircleIris => {
+                let radius = p * (layer.width / 2.0).hypot(layer.height / 2.0);
+                if out { iris_out = Some(radius) } else { iris_in = Some(radius) }
+            }
         }
     }
     let (width, height) = match layer.kind {
@@ -1045,7 +1056,7 @@ pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTe
         _ => (layer.width, layer.height),
     };
     // why: a wipe or iris at p = 0 clips to nothing, so the layer is left out rather than drawn empty.
-    if wipe == Some(0.0) || iris == Some(0.0) || opacity <= 0.0 {
+    if [wipe_in, wipe_out, iris_in, iris_out].contains(&Some(0.0)) || opacity <= 0.0 {
         return None;
     }
     Some(Placed {
@@ -1057,8 +1068,10 @@ pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTe
         scale,
         opacity: opacity.clamp(0.0, 1.0),
         blur: blur.max(0.0),
-        wipe,
-        iris,
+        wipe_in,
+        wipe_out,
+        iris_in,
+        iris_out,
     })
 }
 
@@ -1225,21 +1238,20 @@ fn paint_layer(list: &mut DisplayList, layer: &Layer, placed: &Placed, pr: f32, 
     if !matrix.is_identity() {
         list.push(DisplayItem::Concat(matrix));
     }
-    let clipped = |kind: TransitionKind| {
-        [&layer.transition_in, &layer.transition_out]
-            .iter()
-            .any(|transition| transition.as_ref().is_some_and(|t| t.kind == kind))
-    };
-    if let Some(p) = placed.wipe {
-        list.push(DisplayItem::ClipRect(Rect::new(rect.x, rect.y, rect.width * p, rect.height)));
-    } else if clipped(TransitionKind::Wipe) {
-        list.push(DisplayItem::ClipRect(rect));
-    }
-    if let Some(radius) = placed.iris {
-        let stored = DSize::new(layer.width * pr, layer.height * pr);
-        list.push(DisplayItem::ClipPath { shape: iris_shape(rect, stored, radius * pr) });
-    } else if clipped(TransitionKind::CircleIris) {
-        list.push(DisplayItem::ClipRect(rect));
+    let stored = DSize::new(layer.width * pr, layer.height * pr);
+    let edges = [
+        (&layer.transition_in, placed.wipe_in, placed.iris_in),
+        (&layer.transition_out, placed.wipe_out, placed.iris_out),
+    ];
+    for (transition, wipe, radius) in edges {
+        let clips =
+            transition.as_ref().is_some_and(|t| matches!(t.kind, TransitionKind::Wipe | TransitionKind::CircleIris));
+        match (wipe, radius) {
+            (Some(p), _) => list.push(DisplayItem::ClipRect(Rect::new(rect.x, rect.y, rect.width * p, rect.height))),
+            (_, Some(radius)) => list.push(DisplayItem::ClipPath { shape: iris_shape(rect, stored, radius * pr) }),
+            _ if clips => list.push(DisplayItem::ClipRect(rect)),
+            _ => {}
+        }
     }
     match layer.kind {
         Kind::Text => {
@@ -2194,7 +2206,7 @@ mod tests {
 
     fn iris_clip(layer: &Layer, iris: f32, engine: &SkiaTextEngine) -> ClipShape {
         let mut placed = place(layer, 0, 1000.0, 1000.0, engine).expect("placed");
-        placed.iris = Some(iris);
+        placed.iris_out = Some(iris);
         let mut list = DisplayList::new(DSize::new(1000.0, 1000.0), 1.0, Rgba::TRANSPARENT);
         paint_layer(&mut list, layer, &placed, 1.0, engine);
         list.items()
@@ -2374,6 +2386,182 @@ mod tests {
             "{tsx}"
         );
         assert!(!tsx.contains("irisLeave"), "{tsx}");
+    }
+
+    #[derive(Debug)]
+    enum Clip {
+        Rect(Rect),
+        Path(ClipShape),
+    }
+
+    fn clips(layer: &Layer, local: u32, engine: &SkiaTextEngine) -> Vec<Clip> {
+        let mut list = DisplayList::new(DSize::new(1000.0, 1000.0), 1.0, Rgba::TRANSPARENT);
+        let placed = place(layer, local, 1000.0, 1000.0, engine).expect("placed");
+        paint_layer(&mut list, layer, &placed, 1.0, engine);
+        list.items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::ClipRect(rect) => Some(Clip::Rect(*rect)),
+                DisplayItem::ClipPath { shape } => Some(Clip::Path(shape.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn outline(clip: &Clip) -> ([f32; 4], f32) {
+        match clip {
+            Clip::Rect(rect) => ([rect.x, rect.y, rect.x + rect.width, rect.y + rect.height], 0.0),
+            Clip::Path(shape) => {
+                let bounds = bounds(shape);
+                let Some(ClipSegment::Move(at)) = shape.segments.first() else {
+                    panic!("the outline starts with a move: {shape:?}")
+                };
+                let radius = if at.y == bounds[1] { at.x - bounds[0] } else { (bounds[2] - bounds[0]) / 2.0 };
+                (bounds, radius)
+            }
+        }
+    }
+
+    fn close(a: ([f32; 4], f32), b: ([f32; 4], f32)) -> bool {
+        a.0.iter().zip(b.0).all(|(x, y)| (x - y).abs() < 1e-3) && (a.1 - b.1).abs() < 1e-3
+    }
+
+    fn exported(kind: TransitionKind, p: f32, rect: Rect) -> ([f32; 4], f32) {
+        match kind {
+            TransitionKind::Wipe => ([rect.x, rect.y, rect.x + rect.width * p, rect.y + rect.height], 0.0),
+            TransitionKind::CircleIris => {
+                let (half_w, half_h) = (rect.width / 2.0, rect.height / 2.0);
+                let (smaller, full) = (half_w.min(half_h), half_w.hypot(half_h));
+                let radius = p * full;
+                let inset = |half: f32| half - half.min(radius);
+                let round =
+                    if radius <= smaller { radius } else { (smaller * (full - radius) / (full - smaller)).max(0.0) };
+                (
+                    [
+                        rect.x + inset(half_w),
+                        rect.y + inset(half_h),
+                        rect.x + rect.width - inset(half_w),
+                        rect.y + rect.height - inset(half_h),
+                    ],
+                    round,
+                )
+            }
+            _ => panic!("only a wipe or an iris clips"),
+        }
+    }
+
+    fn both_edges(in_kind: &str, out_kind: &str, window: u32) -> EditDocument {
+        document(vec![json!({
+            "id": "same", "kind": "shape", "shape": "rect", "x": 700, "y": 700, "width": 300, "height": 200, "duration": 15,
+            "fill": "#2dd4bf", "stroke": null, "radius": 0,
+            "transitionIn": { "kind": in_kind, "duration": window, "easing": "linear" },
+            "transitionOut": { "kind": out_kind, "duration": window, "easing": "linear" }
+        })])
+    }
+
+    fn assert_paints_the_exported_clips(layer: &Layer, window: u32, shapes: [&str; 3], engine: &SkiaTextEngine) {
+        let rect = Rect::new(700.0, 700.0, 300.0, 200.0);
+        let kind = |out: bool| {
+            if out { &layer.transition_out } else { &layer.transition_in }.as_ref().expect("the transition").kind
+        };
+        let enter = |local: u32| (local as f32 / window as f32).min(1.0);
+        let leave = |local: u32| 1.0 - local.saturating_sub(15 - window) as f32 / window as f32;
+        for (local, shapes) in [5, 7, 12].into_iter().zip(shapes) {
+            let painted = clips(layer, local, engine);
+            assert_eq!(painted.len(), 2, "frame {local}: {painted:?}");
+            let drawn: String = painted
+                .iter()
+                .map(|clip| match clip {
+                    Clip::Rect(_) => 'r',
+                    Clip::Path(_) => 'p',
+                })
+                .collect();
+            assert_eq!(drawn, shapes, "frame {local}");
+            for (clip, expected) in painted
+                .iter()
+                .zip([exported(kind(false), enter(local), rect), exported(kind(true), leave(local), rect)])
+            {
+                let painted = outline(clip);
+                assert!(
+                    close(painted, expected),
+                    "frame {local}: {clip:?} reads {painted:?}; the export's inset reads {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_painter_pushes_each_edge_own_clip_when_the_same_kind_sits_on_both_edges() {
+        let (_, engine) = engine();
+        for (in_kind, out_kind, window, shapes) in [
+            ("wipe", "wipe", 9, ["rr", "rr", "rr"]),
+            ("circleIris", "circleIris", 10, ["pp", "pp", "rp"]),
+            ("wipe", "circleIris", 10, ["rp", "rp", "rp"]),
+        ] {
+            let doc = both_edges(in_kind, out_kind, window);
+            assert_paints_the_exported_clips(&doc.layers[0], window, shapes, &engine);
+        }
+        let wipes = &both_edges("wipe", "wipe", 9).layers[0];
+        let wiped = |p: f32| ([700.0, 700.0, 700.0 + 300.0 * p, 900.0], 0.0);
+        let full_box = ([700.0, 700.0, 1000.0, 900.0], 0.0);
+        for (local, expected) in [
+            (5, [wiped(5.0 / 9.0), full_box]),
+            (7, [wiped(7.0 / 9.0), wiped(1.0 - 1.0 / 9.0)]),
+            (12, [full_box, wiped(1.0 - 6.0 / 9.0)]),
+        ] {
+            let painted: Vec<([f32; 4], f32)> = clips(wipes, local, &engine).iter().map(outline).collect();
+            assert!(painted.iter().zip(expected).all(|(a, b)| close(*a, b)), "frame {local}: {painted:?}");
+        }
+        let irises = &both_edges("circleIris", "circleIris", 10).layers[0];
+        let full = 150.0_f32.hypot(100.0);
+        let disc = |p: f32| ([850.0 - p * full, 800.0 - p * full, 850.0 + p * full, 800.0 + p * full], p * full);
+        let at_five: Vec<([f32; 4], f32)> = clips(irises, 5, &engine).iter().map(outline).collect();
+        assert!(
+            close(at_five[0], disc(0.5)),
+            "frame 5: the in iris is a circle of r = p_in * hypot(150, 100): {at_five:?}"
+        );
+        assert!(close(at_five[1], full_box), "frame 5: the out edge's full box before its window: {at_five:?}");
+        let at_seven: Vec<([f32; 4], f32)> = clips(irises, 7, &engine).iter().map(outline).collect();
+        let rounded = |p: f32| {
+            let r = p * full;
+            ([850.0 - r, 700.0, 850.0 + r, 900.0], 100.0 * (full - r) / (full - 100.0))
+        };
+        assert!(
+            at_seven.iter().zip([rounded(0.7), rounded(0.8)]).all(|(a, b)| close(*a, b)),
+            "frame 7: two irises of their own radius, both inside the box: {at_seven:?}"
+        );
+    }
+
+    #[test]
+    fn a_rect_with_the_same_clip_kind_on_both_edges_exports_two_nested_clips_the_painter_matches() {
+        let (_, engine) = engine();
+        let wipes = to_tsx(&both_edges("wipe", "wipe", 9), 1920, 1080);
+        assert_eq!(wipes.matches("clipPath:").count(), 2, "{wipes}");
+        for needle in [
+            "const enter = () => interpolate(frame(), [0, 9], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });\n",
+            "const leave = () => 1 - interpolate(frame(), [6, 15], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });\n",
+            "        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(0 ${(1 - leave()) * 100}% 0 0)` }}>\n",
+        ] {
+            assert!(wipes.contains(needle), "{needle:?} is missing from\n{wipes}");
+        }
+        assert_eq!(wipes.matches("<View").count(), 3, "{wipes}");
+        let irises = to_tsx(&both_edges("circleIris", "circleIris", 9), 1920, 1080);
+        assert_eq!(irises.matches("clipPath:").count(), 2, "{irises}");
+        for needle in [
+            "const irisEnter = () => enter() * Math.hypot(150, 100);\n",
+            "const irisEnterRound = () => { const r = irisEnter(); const m = Math.min(150, 100); return Math.max(0, r <= m ? r : (m * (Math.hypot(150, 100) - r)) / (Math.hypot(150, 100) - m)); };\n",
+            "const irisLeave = () => leave() * Math.hypot(150, 100);\n",
+            "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(150, 100); return Math.max(0, r <= m ? r : (m * (Math.hypot(150, 100) - r)) / (Math.hypot(150, 100) - m)); };\n",
+            "        clipPath: `inset(${100 - Math.min(100, irisEnter())}px ${150 - Math.min(150, irisEnter())}px ${100 - Math.min(100, irisEnter())}px ${150 - Math.min(150, irisEnter())}px round ${irisEnterRound()}px)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(${100 - Math.min(100, irisLeave())}px ${150 - Math.min(150, irisLeave())}px ${100 - Math.min(100, irisLeave())}px ${150 - Math.min(150, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n",
+        ] {
+            assert!(irises.contains(needle), "{needle:?} is missing from\n{irises}");
+        }
+        assert_eq!(irises.matches("<View").count(), 3, "{irises}");
+        for (in_kind, out_kind, shapes) in
+            [("wipe", "wipe", ["rr", "rr", "rr"]), ("circleIris", "circleIris", ["pr", "pp", "rp"])]
+        {
+            assert_paints_the_exported_clips(&both_edges(in_kind, out_kind, 9).layers[0], 9, shapes, &engine);
+        }
     }
 
     #[test]
