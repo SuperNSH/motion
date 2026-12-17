@@ -260,7 +260,7 @@ async function loadFrom(store: StudioStore, path: string): Promise<void> {
   try {
     const text = await io.read(path);
     if (!pristine(untracked(store.state))) {
-      io.loadError.set(`edits began before ${path} loaded; save and reopen to merge it`);
+      io.loadError.set(`edits began before ${path} loaded, so it was not read; reopen to merge it`);
       io.loadStatus.set("error");
       return;
     }
@@ -273,12 +273,20 @@ async function loadFrom(store: StudioStore, path: string): Promise<void> {
   }
 }
 
+const UNSAVED_SIDECAR = "the sidecar could not be loaded, so it was left unchanged";
+
 export async function saveStudioSidecar(store: StudioStore): Promise<void> {
   const io = internals.get(store);
   const path = store.sidecarPath();
   if (io === undefined) return;
   if (path === null) {
     io.saveError.set("the studio has no sidecar path");
+    io.saveStatus.set("error");
+    return;
+  }
+  // why: a sidecar that failed to load may hold layers this window cannot show, so writing over it would erase them.
+  if (untracked(store.loadStatus) === "error") {
+    io.saveError.set(`${UNSAVED_SIDECAR} (${untracked(store.loadError) ?? "unknown error"})`);
     io.saveStatus.set("error");
     return;
   }

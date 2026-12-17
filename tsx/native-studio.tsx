@@ -112,7 +112,7 @@ function topBar(store: StudioStore): JSX.Element {
         Safe
       </StudioButton>
       <Spacer />
-      <StudioButton label="Save the sidecar" tone="accent" onPress={() => void saveStudioSidecar(store)} width={56}>
+      <StudioButton testID="top-save" label="Save the sidecar" tone="accent" disabled={() => store.loadStatus() === "error"} onPress={() => void saveStudioSidecar(store)} width={56}>
         Save
       </StudioButton>
       <StudioButton label="Copy the overlay as TSX" onPress={() => void copyStudioTsx(store)}>
@@ -297,7 +297,7 @@ function addArrow(store: StudioStore, comp: StudioComp): void {
 export function saveStatusText(store: StudioStore): { text: string; color: string } {
   if (store.saveStatus() === "saving") return { text: "Saving…", color: INK.muted };
   if (store.saveStatus() === "error") return { text: `Not saved: ${store.saveError() ?? "unknown error"}`, color: INK.rose };
-  if (store.loadStatus() === "error") return { text: `Not loaded: ${store.loadError() ?? "unknown error"}`, color: INK.rose };
+  if (store.loadStatus() === "error") return { text: `Not loaded: ${store.loadError() ?? "unknown error"}. The file was left unchanged; Save and Export are off until it loads.`, color: INK.rose };
   if (store.dirty()) return { text: "Unsaved changes", color: INK.amber };
   if (store.saveStatus() === "saved") return { text: `Saved ${fileName(store.sidecarPath() ?? "")}`, color: INK.emerald };
   if (store.loadStatus() === "loaded") return { text: `Loaded ${fileName(store.sidecarPath() ?? "")}`, color: INK.muted };

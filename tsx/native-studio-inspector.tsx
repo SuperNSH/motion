@@ -7,8 +7,12 @@ import { copyStudioTsx, exportStudioMp4, mp4StatusText, outputSuggestions, saveS
 import {
   DEFAULT_TRANSITION,
   exportStudioTsx,
+  MAX_PADDING,
+  MAX_SHADOW_BLUR,
+  MAX_STROKE_WIDTH,
   MAX_TRANSITION,
   sample,
+  solidFill,
   STUDIO_FONT_FAMILIES,
   type KeyframeProp,
   type StudioAlign,
@@ -54,7 +58,7 @@ const TABS: [StudioTab, string][] = [
   ["layers", "Layers"],
   ["project", "Project"],
 ];
-const KIND_COLORS: Record<StudioKind, string> = { text: INK.amber, shape: INK.violet, badge: INK.emerald };
+const KIND_COLORS: Record<StudioKind, string> = { text: INK.amber, shape: INK.violet, badge: INK.emerald, image: INK.image };
 const TEXT_PRESETS: [string, (size: FrameSize) => StudioLayerPatch][] = [
   ["Title", (size) => ({ text: { fontSize: Math.round(size.height / 11), fontWeight: 700 }, y: size.height * 0.44, height: size.height * 0.12 })],
   ["Subtitle", (size) => ({ text: { fontSize: Math.round(size.height / 16), fontWeight: 500 }, y: size.height * 0.57, height: size.height * 0.08 })],
@@ -210,7 +214,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
   const drag = dragGesture(store);
   const nameTyping = typingGesture(store);
   const textTyping = typingGesture(store);
-  const local = () => clamp(store.state().frame - l().from, 0, l().duration);
+  const local = () => clamp(store.state().frame - l().from, 0, l().duration - 1);
   const at = (prop: KeyframeProp): number => sample(l().keyframes[prop], local(), l()[prop]);
   const lastFill = (): Map<string, string> => {
     let fills = LAST_FILL.get(store);
@@ -223,7 +227,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
   const toggleFill = () => {
     const fill = l().box?.fill ?? null;
     if (fill !== null) {
-      lastFill().set(l().id, fill);
+      if (typeof fill === "string") lastFill().set(l().id, fill);
       patch({ box: { fill: null } });
     } else {
       patch({ box: { fill: lastFill().get(l().id) ?? DEFAULT_FILL } });
@@ -238,7 +242,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
   const boxed = () => l().box !== null;
   const rounded = () => l().kind === "badge" || l().shape === "rect";
   const stroked = () => l().kind === "shape" && (l().shape === "line" || l().shape === "arrow");
-  const color = () => (stroked() ? (l().box?.stroke ?? l().box?.fill ?? "#000000") : l().kind === "shape" ? (l().box?.fill ?? "#000000") : (l().text?.color ?? "#ffffff"));
+  const color = () => (stroked() ? (l().box?.stroke ?? solidFill(l().box?.fill) ?? "#000000") : l().kind === "shape" ? (solidFill(l().box?.fill) ?? "#000000") : (l().text?.color ?? "#ffffff"));
   const applyColor = (swatch: string) => patch(stroked() ? { box: { stroke: swatch } } : l().kind === "shape" ? { box: { fill: swatch } } : { text: { color: swatch } });
   const nameDraft = signal(l().name);
   const textDraft = signal(l().text?.text ?? "");
@@ -370,7 +374,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             <If when={!stroked()}>
               {() => <SwitchRow label="Filled" switchLabel="Shape filled" checked={() => (l().box?.fill ?? null) !== null} onChange={() => tap(store, toggleFill)} disabled={locked()} />}
             </If>
-            <Field {...drag} id="stroke" label="Stroke width" min={0} max={40} step={1} value={() => l().box?.strokeWidth ?? 0} onChange={(strokeWidth) => patch({ box: { strokeWidth: Math.round(strokeWidth) } })}  disabled={locked()} />
+            <Field {...drag} id="stroke" label="Stroke width" min={0} max={MAX_STROKE_WIDTH} step={1} value={() => l().box?.strokeWidth ?? 0} onChange={(strokeWidth) => patch({ box: { strokeWidth: Math.round(strokeWidth) } })}  disabled={locked()} />
             <If when={rounded()}>
               {() => <Field {...drag} id="radius" label="Corner radius" min={0} max={Math.round(Math.min(l().width, l().height) / 2)} step={1} value={() => l().box?.radius ?? 0} onChange={(radius) => patch({ box: { radius: Math.round(radius) } })}  disabled={locked()} />}
             </If>
@@ -380,7 +384,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
       <If when={l().kind === "badge"}>
         {() => (
           <Section title="Badge">
-            <Field {...drag} id="padding" label="Padding" min={0} max={200} step={1} value={() => l().padding ?? 0} onChange={(padding) => patch({ padding: Math.round(padding) })}  disabled={locked()} />
+            <Field {...drag} id="padding" label="Padding" min={0} max={MAX_PADDING} step={1} value={() => l().padding ?? 0} onChange={(padding) => patch({ padding: Math.round(padding) })}  disabled={locked()} />
           </Section>
         )}
       </If>
@@ -409,7 +413,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             <>
               <Field {...drag} id="shadow-x" label="X offset" min={-50} max={50} step={1} value={() => l().shadow?.x ?? 0} onChange={(x) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), x: Math.round(x) } })}  disabled={locked()} />
               <Field {...drag} id="shadow-y" label="Y offset" min={-50} max={50} step={1} value={() => l().shadow?.y ?? 0} onChange={(y) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), y: Math.round(y) } })}  disabled={locked()} />
-              <Field {...drag} id="shadow-blur" label="Blur" min={0} max={100} step={1} value={() => l().shadow?.blur ?? 0} onChange={(blur) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), blur: Math.round(blur) } })}  disabled={locked()} />
+              <Field {...drag} id="shadow-blur" label="Blur" min={0} max={MAX_SHADOW_BLUR} step={1} value={() => l().shadow?.blur ?? 0} onChange={(blur) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), blur: Math.round(blur) } })}  disabled={locked()} />
             </>
           )}
         </If>
@@ -466,7 +470,7 @@ function KeyframeCard(props: { store: StudioStore; layer: () => StudioLayer; pro
   const prop = props.prop;
   const locked = () => l().locked;
   const list = () => l().keyframes[prop] ?? [];
-  const at = () => clamp(Math.round(store.state().frame - l().from), 0, l().duration);
+  const at = () => clamp(Math.round(store.state().frame - l().from), 0, l().duration - 1);
   const sampled = () => sample(list(), at(), l()[prop]);
   const valueTyping = typingGesture(store);
   const toggle = () => {
@@ -660,8 +664,8 @@ function LayerRow(props: { store: StudioStore; layer: () => StudioLayer }) {
   );
 }
 
-export function exportDisabled(store: Pick<StudioStore, "mp4Status">, suggestions: readonly string[]): boolean {
-  return suggestions.length === 0 || store.mp4Status() === "rendering";
+export function exportDisabled(store: Pick<StudioStore, "mp4Status"> & Partial<Pick<StudioStore, "loadStatus">>, suggestions: readonly string[]): boolean {
+  return suggestions.length === 0 || store.mp4Status() === "rendering" || store.loadStatus?.() === "error";
 }
 
 function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
@@ -680,6 +684,7 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
     if (store.saveStatus() === "saved" || store.loadStatus() === "loaded") return { text: "Saved", color: INK.emerald };
     return { text: "No sidecar yet", color: INK.faint };
   };
+  const unloadable = store.loadStatus() === "error";
   const copy = () => {
     const text = tsx();
     void copyStudioTsx(store).then((result) => props.copyStatus.set(result === "failed" ? "Clipboard refused" : `Copied ${text.length} chars`));
@@ -722,13 +727,13 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
         <Text style={{ color: INK.muted, fontSize: 11, numberOfLines: 2 }}>{store.sidecarPath() ?? "No entry: this window was not opened by nsh-motion preview"}</Text>
         <Text style={{ color: status().color, fontSize: 11 }}>{status().text}</Text>
         <If when={store.loadStatus() === "error"}>
-          {() => <Text style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>{`Not loaded: ${store.loadError() ?? "unknown error"}`}</Text>}
+          {() => <Text style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>{`Not loaded: ${store.loadError() ?? "unknown error"}. The file was left unchanged; Save and Export are off until it loads.`}</Text>}
         </If>
         <If when={saveError() !== ""}>
           {() => <Text style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>{saveError()}</Text>}
         </If>
         <ChipRow>
-          <StudioButton testID="project-save" label="Save the sidecar" onPress={() => void saveStudioSidecar(store)}>
+          <StudioButton testID="project-save" label="Save the sidecar" disabled={() => unloadable} onPress={() => void saveStudioSidecar(store)}>
             Save
           </StudioButton>
           <StudioButton testID="project-copy" label="Copy the overlay as TSX" onPress={copy}>

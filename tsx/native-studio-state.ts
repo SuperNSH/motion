@@ -1,29 +1,61 @@
 import { clampFrame, clampMarks, PLAYBACK_RATES } from "./playback";
 
-export const MAX_LAYERS = 256;
+// why: every limit here is the one crates/nsh-motion/src/studio_edits.rs reads a sidecar with, so Save never writes a file it refuses.
+export const MAX_LAYERS = 1024;
 export const MAX_UNDO = 100;
-export const MAX_KEYFRAMES = 64;
+export const MAX_KEYFRAMES = 512;
 export const MAX_TRANSITION = 240;
 export const DEFAULT_TRANSITION = 12;
 export const SIDECAR_FORMAT = 1;
-export const MAX_DOCUMENT_BYTES = 262144;
+export const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024;
+export const MAX_MARKER_LABEL = 120;
+export const MAX_COORDINATE = 100_000;
+export const MAX_ROTATION = 36_000;
+export const MAX_FRAMES = 10_000_000;
+export const MAX_IMAGE_SRC = 512;
+export const MAX_BLUR = 100;
+export const MAX_SHADOW_BLUR = 200;
+export const MAX_STROKE_WIDTH = 200;
+export const MAX_PADDING = 400;
+export const MAX_RADIUS = 400;
+export const MAX_TEXT_LENGTH = 4000;
+export const MAX_FONT_FAMILY_LENGTH = 40;
+export const MAX_FONT_SIZE = 2000;
+export const MAX_LETTER_SPACING = 40;
+export const MAX_TEXT_WIDTH = 100_000;
+export const MIN_SCALE = 0.01;
+export const MAX_SCALE = 100;
+export const MIN_STAR_POINTS = 3;
+export const MAX_STAR_POINTS = 24;
+export const MIN_STAR_INNER = 0.05;
+export const MAX_STAR_INNER = 0.95;
+export const MIN_HEAD_LENGTH = 4;
+export const MAX_HEAD_LENGTH = 120;
+export const MIN_HEAD_ANGLE = 5;
+export const MAX_HEAD_ANGLE = 80;
 export const BLUR_SIGMA = 24;
 export const BACK_TENSION = 1.70158;
 export const STAR_INNER = 0.45;
 export const ARROW_HEAD = 24;
 export const ARROW_ANGLE = Math.PI / 6;
 export const STUDIO_FONT_FAMILIES = ["Inter", "Space Grotesk", "Newsreader", "Oswald", "JetBrains Mono"];
+export const BLEND_MODES = ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-darker", "plus-lighter"] as const;
+export const FITS = ["fill", "cover", "contain", "none", "scale-down"] as const;
+export const FONT_STYLES = ["normal", "italic"] as const;
+export const TEXT_TRANSFORMS = ["none", "uppercase", "lowercase", "capitalize"] as const;
+export const DECORATIONS = ["none", "underline", "line-through"] as const;
 export const SNAP_MARGIN = 6;
 export const NUDGE = 1;
 export const NUDGE_BIG = 10;
 export const DEFAULT_LAYER_DURATION = 90;
-const BAKED_SCALE_FLOOR = 1e-6;
+// why: the sidecar refuses a scale keyframe below 0.01, and the frames a spring pop dips under it are already at opacity 0.
+const BAKED_SCALE_FLOOR = MIN_SCALE;
 const COPY_OFFSET = 16;
 
 const LINE_WIDTH = 4;
 const LINE_COLOR = "#ffffff";
 const TSX_INDENT = "    ";
-const KINDS: readonly StudioKind[] = ["text", "shape", "badge"];
+const KINDS: readonly StudioKind[] = ["text", "shape", "badge", "image"];
 const SHAPES: readonly StudioShape[] = ["rect", "ellipse", "triangle", "star", "line", "arrow"];
 const ALIGNMENTS: readonly StudioAlign[] = ["left", "center", "right"];
 const EASINGS: readonly StudioEasing[] = ["linear", "easeIn", "easeOut", "easeInOut", "spring"];
@@ -42,7 +74,7 @@ const EMPTY_DOCUMENT: StudioDocument = { layers: [], markers: [] };
 const NO_KEYFRAMES: readonly Keyframe[] = [];
 
 export type StudioTool = "select" | "text" | "shape" | "badge" | "hand" | "razor";
-export type StudioKind = "text" | "shape" | "badge";
+export type StudioKind = "text" | "shape" | "badge" | "image";
 export type StudioShape = "rect" | "ellipse" | "triangle" | "star" | "line" | "arrow";
 export type StudioAlign = "left" | "center" | "right";
 export type StudioEasing = "linear" | "easeIn" | "easeOut" | "easeInOut" | "spring";
@@ -52,6 +84,14 @@ export type Keyframe = { frame: number; value: number; easing: StudioEasing };
 export type StudioKeyframes = Partial<Record<KeyframeProp, Keyframe[]>>;
 export type StudioTransition = { kind: TransitionKind; duration: number; easing: StudioEasing };
 export type StudioShadow = { color: string; x: number; y: number; blur: number };
+export type StudioBlendMode = (typeof BLEND_MODES)[number];
+export type StudioFit = (typeof FITS)[number];
+export type StudioFontStyle = (typeof FONT_STYLES)[number];
+export type StudioTextTransform = (typeof TEXT_TRANSFORMS)[number];
+export type StudioTextDecoration = (typeof DECORATIONS)[number];
+export type StudioGradientStop = { at: number; color: string };
+export type StudioGradient = { angle: number; stops: StudioGradientStop[] };
+export type StudioFill = string | StudioGradient | null;
 export type StudioTextStyle = {
   text: string;
   fontFamily: string;
@@ -61,8 +101,12 @@ export type StudioTextStyle = {
   lineHeight: number;
   align: StudioAlign;
   color: string;
+  fontStyle: StudioFontStyle;
+  textTransform: StudioTextTransform;
+  textDecoration: StudioTextDecoration;
+  maxWidth: number | null;
 };
-export type StudioBoxStyle = { fill: string | null; stroke: string | null; strokeWidth: number; radius: number | null };
+export type StudioBoxStyle = { fill: StudioFill; stroke: string | null; strokeWidth: number; radius: number | null };
 export type StudioLayer = {
   id: string;
   kind: StudioKind;
@@ -78,6 +122,15 @@ export type StudioLayer = {
   rotation: number;
   opacity: number;
   scale: number;
+  blend: StudioBlendMode;
+  blur: number;
+  backdropBlur: number;
+  src: string | null;
+  fit: StudioFit;
+  starPoints: number;
+  starInner: number;
+  headLength: number;
+  headAngle: number;
   text: StudioTextStyle | null;
   box: StudioBoxStyle | null;
   shape: StudioShape | null;
@@ -99,6 +152,15 @@ export type StudioLayerPatch = {
   rotation?: number;
   opacity?: number;
   scale?: number;
+  blend?: StudioBlendMode;
+  blur?: number;
+  backdropBlur?: number;
+  src?: string;
+  fit?: StudioFit;
+  starPoints?: number;
+  starInner?: number;
+  headLength?: number;
+  headAngle?: number;
   text?: Partial<StudioTextStyle>;
   box?: Partial<StudioBoxStyle>;
   shape?: StudioShape;
@@ -398,6 +460,51 @@ function isAlign(value: unknown): value is StudioAlign {
   return ALIGNMENTS.includes(value as StudioAlign);
 }
 
+function isBlend(value: unknown): value is StudioBlendMode {
+  return BLEND_MODES.includes(value as StudioBlendMode);
+}
+
+function isFit(value: unknown): value is StudioFit {
+  return FITS.includes(value as StudioFit);
+}
+
+function isFontStyle(value: unknown): value is StudioFontStyle {
+  return FONT_STYLES.includes(value as StudioFontStyle);
+}
+
+function isTextTransform(value: unknown): value is StudioTextTransform {
+  return TEXT_TRANSFORMS.includes(value as StudioTextTransform);
+}
+
+function isDecoration(value: unknown): value is StudioTextDecoration {
+  return DECORATIONS.includes(value as StudioTextDecoration);
+}
+
+function isGradient(value: unknown): value is StudioGradient {
+  return isRecord(value) && finite(value.angle) && Array.isArray(value.stops);
+}
+
+function isPrintableText(text: string): boolean {
+  for (const char of text) {
+    const code = char.charCodeAt(0);
+    if (code < 32 || (code >= 127 && code <= 159)) return false;
+  }
+  return true;
+}
+
+const IMAGE_EXTENSIONS: readonly string[] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
+
+function isImageName(name: string): boolean {
+  const dot = name.lastIndexOf(".");
+  return dot >= 0 && IMAGE_EXTENSIONS.includes(name.slice(dot + 1).toLowerCase());
+}
+
+function isProjectImagePath(src: string): boolean {
+  if (src.startsWith("/") || src.includes("\\") || src.includes(":")) return false;
+  const segments = src.split("/");
+  return segments.every((segment) => segment !== "" && segment !== "." && segment !== "..") && isImageName(src);
+}
+
 function isKeyframeProp(value: unknown): value is KeyframeProp {
   return KEYFRAME_PROPS.includes(value as KeyframeProp);
 }
@@ -509,6 +616,16 @@ function sameTransition(a: StudioTransition | null, b: StudioTransition | null):
   return a === b || (a !== null && b !== null && a.kind === b.kind && a.duration === b.duration && a.easing === b.easing);
 }
 
+function sameFill(a: StudioFill, b: StudioFill): boolean {
+  if (a === b) return true;
+  if (!isGradient(a) || !isGradient(b)) return false;
+  return a.angle === b.angle && a.stops.length === b.stops.length && a.stops.every((stop, index) => stop.at === b.stops[index].at && stop.color === b.stops[index].color);
+}
+
+function sameBox(a: StudioBoxStyle, b: StudioBoxStyle): boolean {
+  return a === b || (sameFill(a.fill, b.fill) && a.stroke === b.stroke && a.strokeWidth === b.strokeWidth && a.radius === b.radius);
+}
+
 function layerEquals(a: StudioLayer, b: StudioLayer): boolean {
   return (
     a === b ||
@@ -526,8 +643,17 @@ function layerEquals(a: StudioLayer, b: StudioLayer): boolean {
       a.rotation === b.rotation &&
       a.opacity === b.opacity &&
       a.scale === b.scale &&
+      a.blend === b.blend &&
+      a.blur === b.blur &&
+      a.backdropBlur === b.backdropBlur &&
+      a.src === b.src &&
+      a.fit === b.fit &&
+      a.starPoints === b.starPoints &&
+      a.starInner === b.starInner &&
+      a.headLength === b.headLength &&
+      a.headAngle === b.headAngle &&
       (a.text === b.text || (a.text !== null && b.text !== null && sameRecord(a.text, b.text))) &&
-      (a.box === b.box || (a.box !== null && b.box !== null && sameRecord(a.box, b.box))) &&
+      (a.box === b.box || (a.box !== null && b.box !== null && sameBox(a.box, b.box))) &&
       a.shape === b.shape &&
       a.padding === b.padding &&
       (a.shadow === b.shadow || (a.shadow !== null && b.shadow !== null && sameRecord(a.shadow, b.shadow))) &&
@@ -537,11 +663,15 @@ function layerEquals(a: StudioLayer, b: StudioLayer): boolean {
   );
 }
 
+function cloneGradient(gradient: StudioGradient): StudioGradient {
+  return { angle: gradient.angle, stops: gradient.stops.map((stop) => ({ at: stop.at, color: stop.color })) };
+}
+
 function cloneLayer(layer: StudioLayer): StudioLayer {
   return {
     ...layer,
     text: layer.text === null ? null : { ...layer.text },
-    box: layer.box === null ? null : { ...layer.box },
+    box: layer.box === null ? null : { ...layer.box, fill: isGradient(layer.box.fill) ? cloneGradient(layer.box.fill) : layer.box.fill },
     shadow: layer.shadow === null ? null : { ...layer.shadow },
     keyframes: cloneKeyframes(layer.keyframes),
     transitionIn: layer.transitionIn === null ? null : { ...layer.transitionIn },
@@ -568,17 +698,33 @@ function upsertKeyframe(list: Keyframe[], frame: number, value: number, easing: 
   return index < 0 ? [...others, entry] : [...others.slice(0, index), entry, ...others.slice(index)];
 }
 
+function animatedValue(prop: KeyframeProp, value: number): number {
+  switch (prop) {
+    case "x":
+    case "y":
+      return clamp(value, -MAX_COORDINATE, MAX_COORDINATE);
+    case "rotation":
+      return clamp(value, -MAX_ROTATION, MAX_ROTATION);
+    case "scale":
+      return clamp(value, MIN_SCALE, MAX_SCALE);
+    case "opacity":
+      return clamp(value, 0, 1);
+  }
+}
+
 export function setAnimated(layer: StudioLayer, prop: KeyframeProp, value: number, localFrame: number): StudioLayer {
+  const bounded = animatedValue(prop, value);
   const list = layer.keyframes[prop];
-  if (list === undefined || list.length === 0) return withLayer(layer, { [prop]: value } as Partial<StudioLayer>);
-  const frame = clamp(Math.round(localFrame), 0, layer.duration);
-  const merged = upsertKeyframe(list, frame, value, list.find((keyframe) => keyframe.frame === frame)?.easing ?? "linear");
+  if (list === undefined || list.length === 0) return withLayer(layer, { [prop]: bounded } as Partial<StudioLayer>);
+  // why: a keyframe on the clip's last frame is the farthest the sidecar accepts, so a playhead past the end lands there.
+  const frame = clamp(Math.round(localFrame), 0, layer.duration - 1);
+  const merged = upsertKeyframe(list, frame, bounded, list.find((keyframe) => keyframe.frame === frame)?.easing ?? "linear");
   if (merged === null) return layer;
-  return withLayer(layer, { [prop]: value, keyframes: merged === list ? layer.keyframes : { ...layer.keyframes, [prop]: merged } } as Partial<StudioLayer>);
+  return withLayer(layer, { [prop]: bounded, keyframes: merged === list ? layer.keyframes : { ...layer.keyframes, [prop]: merged } } as Partial<StudioLayer>);
 }
 
 function valueAt(layer: StudioLayer, prop: KeyframeProp, frame: number): number {
-  return sample(layer.keyframes[prop], clamp(Math.round(frame) - layer.from, 0, layer.duration), layer[prop]);
+  return sample(layer.keyframes[prop], clamp(Math.round(frame) - layer.from, 0, layer.duration - 1), layer[prop]);
 }
 
 function withLayer<L extends object>(layer: L, changes: Partial<L>): L {
@@ -686,12 +832,23 @@ function cap(value: string): string {
 
 export function defaultLayer(kind: StudioKind, shape: StudioShape, fps: number): StudioLayer {
   const text =
-    kind === "text"
-      ? { text: "Text", fontFamily: "Inter", fontSize: 48, fontWeight: 700, letterSpacing: 0, lineHeight: 1.2, align: "left" as const, color: "#ffffff" }
-      : kind === "badge"
-        ? { text: "Badge", fontFamily: "Inter", fontSize: 20, fontWeight: 600, letterSpacing: 0, lineHeight: 1.2, align: "center" as const, color: "#0b0d11" }
-        : null;
-  const box = kind === "text" ? null : { fill: kind === "badge" ? "#ffffff" : "#86aaff", stroke: null, strokeWidth: 0, radius: kind === "badge" ? 8 : 12 };
+    kind === "text" || kind === "badge"
+      ? {
+          text: kind === "badge" ? "Badge" : "Text",
+          fontFamily: "Inter",
+          fontSize: kind === "text" ? 48 : 20,
+          fontWeight: kind === "text" ? 700 : 600,
+          letterSpacing: 0,
+          lineHeight: 1.2,
+          align: kind === "text" ? ("left" as const) : ("center" as const),
+          color: kind === "text" ? "#ffffff" : "#0b0d11",
+          fontStyle: "normal" as const,
+          textTransform: "none" as const,
+          textDecoration: "none" as const,
+          maxWidth: null,
+        }
+      : null;
+  const box = kind === "text" ? null : { fill: (kind === "shape" || kind === "badge" ? (kind === "badge" ? "#ffffff" : "#86aaff") : null) as StudioFill, stroke: null, strokeWidth: 0, radius: kind === "badge" ? 8 : 12 };
   return {
     id: "",
     kind,
@@ -702,11 +859,20 @@ export function defaultLayer(kind: StudioKind, shape: StudioShape, fps: number):
     duration: Math.max(1, Math.round(fps)),
     x: 0,
     y: 0,
-    width: kind === "text" ? 320 : kind === "shape" ? 240 : 360,
-    height: kind === "text" ? 80 : kind === "shape" ? 240 : 56,
+    width: kind === "text" ? 320 : kind === "badge" ? 360 : 240,
+    height: kind === "text" ? 80 : kind === "badge" ? 56 : 240,
     rotation: 0,
     opacity: 1,
     scale: 1,
+    blend: "normal",
+    blur: 0,
+    backdropBlur: 0,
+    src: null,
+    fit: "fill",
+    starPoints: 5,
+    starInner: STAR_INNER,
+    headLength: ARROW_HEAD,
+    headAngle: 30,
     text,
     box,
     shape: kind === "shape" ? shape : null,
@@ -777,8 +943,8 @@ function normalizeKeyframes(input: unknown): StudioKeyframes {
     const list: Keyframe[] = [];
     for (const entry of raw) {
       if (!isRecord(entry) || !Number.isInteger(entry.frame) || (entry.frame as number) < 0 || !finite(entry.value)) continue;
+      if (prop === "scale" && (entry.value < MIN_SCALE || entry.value > MAX_SCALE)) continue;
       const value = prop === "opacity" ? clamp(entry.value, 0, 1) : entry.value;
-      if (prop === "scale" && value <= 0) continue;
       const easing = isEasing(entry.easing) ? entry.easing : "linear";
       const frame = entry.frame as number;
       const existing = list.findIndex((keyframe) => keyframe.frame === frame);
@@ -803,35 +969,47 @@ function normalizeTransition(input: unknown): StudioTransition | null | undefine
 
 function mergeText(base: StudioTextStyle, patch: Partial<StudioTextStyle>): StudioTextStyle {
   const next: StudioTextStyle = { ...base };
-  if (typeof patch.text === "string" && patch.text.length > 0) next.text = [...patch.text].slice(0, 4000).join("");
-  if (typeof patch.fontFamily === "string" && STUDIO_FONT_FAMILIES.includes(patch.fontFamily)) next.fontFamily = patch.fontFamily;
-  if (finite(patch.fontSize)) next.fontSize = Math.max(1, patch.fontSize);
+  if (typeof patch.text === "string" && patch.text.length > 0) next.text = [...patch.text].slice(0, MAX_TEXT_LENGTH).join("");
+  if (typeof patch.fontFamily === "string") {
+    const family = [...patch.fontFamily];
+    if (family.length >= 1 && family.length <= MAX_FONT_FAMILY_LENGTH && isPrintableText(patch.fontFamily)) next.fontFamily = patch.fontFamily;
+  }
+  if (finite(patch.fontSize)) next.fontSize = clamp(patch.fontSize, 1, MAX_FONT_SIZE);
   if (finite(patch.fontWeight)) next.fontWeight = clamp(Math.round(patch.fontWeight / 100) * 100, 100, 900);
-  if (finite(patch.letterSpacing)) next.letterSpacing = clamp(patch.letterSpacing, -20, 40);
+  if (finite(patch.letterSpacing)) next.letterSpacing = clamp(patch.letterSpacing, -20, MAX_LETTER_SPACING);
   if (finite(patch.lineHeight)) next.lineHeight = clamp(patch.lineHeight, 0.5, 3);
   if (isAlign(patch.align)) next.align = patch.align;
   if (typeof patch.color === "string") {
     const color = normalizeColor(patch.color);
     if (color !== null) next.color = color;
   }
+  if (isFontStyle(patch.fontStyle)) next.fontStyle = patch.fontStyle;
+  if (isTextTransform(patch.textTransform)) next.textTransform = patch.textTransform;
+  if (isDecoration(patch.textDecoration)) next.textDecoration = patch.textDecoration;
+  if (finite(patch.maxWidth)) next.maxWidth = clamp(patch.maxWidth, 1, MAX_TEXT_WIDTH);
   return sameRecord(base, next) ? base : next;
 }
 
-function mergeBox(base: StudioBoxStyle, patch: Partial<StudioBoxStyle>, boxed: boolean): StudioBoxStyle {
-  const next: StudioBoxStyle = { ...base };
-  if (patch.fill === null) next.fill = null;
-  else if (typeof patch.fill === "string") {
-    const color = normalizeColor(patch.fill);
-    if (color !== null) next.fill = color;
-  }
+// why: the sidecar reads a fill on a shape or badge only, and a gradient on a rect or badge only, so anything else keeps what it had.
+function mergeFill(current: StudioFill, patch: StudioFill | undefined, fills: boolean, rounds: boolean): StudioFill {
+  if (patch === undefined || !fills) return current;
+  if (patch === null) return null;
+  if (typeof patch === "string") return normalizeColor(patch) ?? current;
+  if (!rounds) return current;
+  const gradient = gradientFrom(patch);
+  return gradient === null || sameFill(current, gradient) ? current : gradient;
+}
+
+function mergeBox(base: StudioBoxStyle, patch: Partial<StudioBoxStyle>, fills: boolean, rounds: boolean): StudioBoxStyle {
+  const next: StudioBoxStyle = { ...base, fill: mergeFill(base.fill, patch.fill, fills, rounds) };
   if (patch.stroke === null) next.stroke = null;
   else if (typeof patch.stroke === "string") {
     const color = normalizeColor(patch.stroke);
     if (color !== null) next.stroke = color;
   }
-  if (finite(patch.strokeWidth)) next.strokeWidth = clamp(patch.strokeWidth, 0, 40);
-  if (finite(patch.radius)) next.radius = clamp(patch.radius, 0, 400);
-  if (!boxed && next.radius !== null) next.radius = null;
+  if (finite(patch.strokeWidth)) next.strokeWidth = clamp(patch.strokeWidth, 0, MAX_STROKE_WIDTH);
+  if (finite(patch.radius)) next.radius = clamp(patch.radius, 0, MAX_RADIUS);
+  if (!rounds && next.radius !== null) next.radius = null;
   return sameRecord(base, next) ? base : next;
 }
 
@@ -855,8 +1033,8 @@ function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: number, 
   const local = frame - (base.from as number);
   let edited: StudioLayer = isRecord(patch.keyframes) ? { ...base, keyframes: normalizeKeyframes(patch.keyframes) } : base;
   for (const key of ["x", "y", "rotation"] as const) if (finite(patch[key])) edited = setAnimated(edited, key, patch[key], local);
-  if (finite(patch.opacity)) edited = setAnimated(edited, "opacity", clamp(patch.opacity, 0, 1), local);
-  if (finite(patch.scale) && patch.scale > 0) edited = setAnimated(edited, "scale", patch.scale, local);
+  if (finite(patch.opacity)) edited = setAnimated(edited, "opacity", patch.opacity, local);
+  if (finite(patch.scale) && patch.scale >= MIN_SCALE) edited = setAnimated(edited, "scale", patch.scale, local);
   for (const key of KEYFRAME_PROPS) if (edited[key] !== base[key]) changes[key] = edited[key];
   for (const key of ["width", "height"] as const) if (finite(patch[key])) changes[key] = Math.max(1, patch[key]);
   if (isRecord(patch.text) && layer.text !== null) {
@@ -865,16 +1043,31 @@ function applyPatch(layer: StudioLayer, patch: StudioLayerPatch, total: number, 
   }
   const shape = layer.kind === "shape" ? (isShape(patch.shape) ? patch.shape : (layer.shape ?? "rect")) : null;
   if (shape !== null && shape !== layer.shape) changes.shape = shape;
+  if (isBlend(patch.blend)) changes.blend = patch.blend;
+  if (finite(patch.blur)) changes.blur = clamp(patch.blur, 0, MAX_BLUR);
+  if (finite(patch.backdropBlur)) changes.backdropBlur = clamp(patch.backdropBlur, 0, MAX_BLUR);
+  if (layer.kind !== "badge" && shape !== "rect" && (changes.backdropBlur !== undefined || layer.backdropBlur !== 0)) changes.backdropBlur = 0;
+  if (layer.kind === "image") {
+    if (typeof patch.src === "string" && [...patch.src].length <= MAX_IMAGE_SRC && isPrintableText(patch.src) && isProjectImagePath(patch.src)) changes.src = patch.src;
+    if (isFit(patch.fit)) changes.fit = patch.fit;
+  }
+  if (layer.kind === "shape") {
+    if (finite(patch.starPoints)) changes.starPoints = clamp(Math.round(patch.starPoints), MIN_STAR_POINTS, MAX_STAR_POINTS);
+    if (finite(patch.starInner)) changes.starInner = clamp(patch.starInner, MIN_STAR_INNER, MAX_STAR_INNER);
+    if (finite(patch.headLength)) changes.headLength = clamp(patch.headLength, MIN_HEAD_LENGTH, MAX_HEAD_LENGTH);
+    if (finite(patch.headAngle)) changes.headAngle = clamp(patch.headAngle, MIN_HEAD_ANGLE, MAX_HEAD_ANGLE);
+  }
   let box = layer.box;
-  if (isRecord(patch.box) && box !== null) box = mergeBox(box, patch.box as Partial<StudioBoxStyle>, layer.kind === "badge" || shape === "rect");
-  if (box !== null && layer.kind !== "badge" && shape !== "rect" && box.radius !== null) box = { ...box, radius: null };
+  if (isRecord(patch.box) && box !== null) box = mergeBox(box, patch.box as Partial<StudioBoxStyle>, layer.kind === "shape" || layer.kind === "badge", layer.kind === "badge" || layer.kind === "image" || shape === "rect");
+  if (box !== null && layer.kind !== "badge" && layer.kind !== "image" && shape !== "rect" && box.radius !== null) box = { ...box, radius: null };
+  if (box !== null && shape !== "rect" && layer.kind === "shape" && isGradient(box.fill)) box = { ...box, fill: null };
   if (box !== layer.box) changes.box = box;
-  if (finite(patch.padding) && layer.padding !== null) changes.padding = clamp(patch.padding, 0, 200);
+  if (finite(patch.padding) && layer.padding !== null) changes.padding = clamp(patch.padding, 0, MAX_PADDING);
   if (patch.shadow === null) changes.shadow = null;
   else if (isRecord(patch.shadow) && typeof patch.shadow.color === "string") {
     const color = normalizeColor(patch.shadow.color);
     if (color !== null) {
-      changes.shadow = { color, x: finite(patch.shadow.x) ? patch.shadow.x : 0, y: finite(patch.shadow.y) ? patch.shadow.y : 0, blur: clamp(finite(patch.shadow.blur) ? patch.shadow.blur : 0, 0, 100) };
+      changes.shadow = { color, x: finite(patch.shadow.x) ? clamp(patch.shadow.x, -MAX_COORDINATE, MAX_COORDINATE) : 0, y: finite(patch.shadow.y) ? clamp(patch.shadow.y, -MAX_COORDINATE, MAX_COORDINATE) : 0, blur: clamp(finite(patch.shadow.blur) ? patch.shadow.blur : 0, 0, MAX_SHADOW_BLUR) };
     }
   }
   if (base !== layer) {
@@ -911,26 +1104,27 @@ function bakeKeyframes(list: readonly Keyframe[], lo: number, hi: number): Keyfr
   return out;
 }
 
+// why: hi is the piece's end, so no keyframe lands on it: the sidecar refuses a keyframe on or past a clip's duration.
 function clipKeyframes(list: readonly Keyframe[], lo: number, hi: number, shift: number): Keyframe[] {
   if (list.length === 0) return [];
-  const kept = list.filter((keyframe) => keyframe.frame >= lo && keyframe.frame <= hi);
+  const kept = list.filter((keyframe) => keyframe.frame >= lo && keyframe.frame < hi);
   const first = kept[0];
   const last = kept[kept.length - 1];
   const before = list.some((keyframe) => keyframe.frame < lo);
-  const after = list.some((keyframe) => keyframe.frame > hi);
+  const after = list.some((keyframe) => keyframe.frame >= hi);
   const resampled: Keyframe[] = [];
   const resample = (from: number, to: number): void => {
     for (let frame = from; frame <= to; frame++) resampled.push({ frame, value: sample(list, frame, 0), easing: "linear" });
   };
   if (kept.length === 0) {
-    if (before && after) resample(lo, hi);
+    if (before && after) resample(lo, hi - 1);
     else resampled.push({ frame: lo, value: sample(list, lo, 0), easing: "linear" });
   } else {
     if (before) resample(lo, first.frame - 1);
     resampled.push(...kept);
-    if (after) resample(last.frame + 1, hi);
+    if (after) resample(last.frame + 1, hi - 1);
   }
-  const out = resampled.length <= MAX_KEYFRAMES ? resampled : bakeKeyframes(list, lo, hi);
+  const out = resampled.length <= MAX_KEYFRAMES ? resampled : bakeKeyframes(list, lo, hi - 1);
   return shift === 0 ? out : out.map((keyframe) => ({ ...keyframe, frame: keyframe.frame - shift }));
 }
 
@@ -1097,7 +1291,8 @@ function step(state: StudioState, action: StudioAction): StudioState {
     case "SELECT_TOOL":
       return TOOLS.includes(action.tool) ? apply(state, { tool: action.tool }) : state;
     case "ADD_LAYER": {
-      if (comp === null || doc.layers.length >= MAX_LAYERS || !isKind(action.kind)) return state;
+      // why: an image layer needs a project image for its source, which no tool in this window picks yet.
+      if (comp === null || doc.layers.length >= MAX_LAYERS || !isKind(action.kind) || action.kind === "image") return state;
       const layer = newLayer(state, comp, action.kind, isShape(action.shape) ? action.shape : "rect", action.at);
       return commit(state, (layers) => [...layers, layer], [layer.id], undefined, { nextId: state.nextId + 1, activeTab: "inspector" });
     }
@@ -1255,12 +1450,12 @@ function step(state: StudioState, action: StudioAction): StudioState {
     }
     case "SET_KEYFRAME": {
       const { prop, value, easing } = action;
-      if (!isKeyframeProp(prop) || !finite(value) || !finite(action.frame) || (easing !== undefined && !isEasing(easing)) || (prop === "scale" && value <= 0)) return state;
+      if (!isKeyframeProp(prop) || !finite(value) || !finite(action.frame) || (easing !== undefined && !isEasing(easing)) || (prop === "scale" && (value < MIN_SCALE || value > MAX_SCALE))) return state;
       const nextEasing = easing ?? "linear";
       return commit(state, (layers) =>
         replaceLayer(layers, action.id, (layer) => {
           if (layer.locked) return layer;
-          const frame = clamp(Math.round(action.frame), 0, layer.duration);
+          const frame = clamp(Math.round(action.frame), 0, layer.duration - 1);
           const merged = upsertKeyframe(layer.keyframes[prop] ?? [], frame, prop === "opacity" ? clamp(value, 0, 1) : value, nextEasing);
           if (merged === null || merged === (layer.keyframes[prop] ?? [])) return layer;
           return withLayer(layer, { keyframes: { ...layer.keyframes, [prop]: merged } });
@@ -1311,7 +1506,8 @@ function step(state: StudioState, action: StudioAction): StudioState {
       const frame = clampFrame(action.frame, total);
       const existing = doc.markers.findIndex((marker) => marker.frame === frame);
       if (existing >= 0) return commit(state, (layers) => layers, undefined, doc.markers.filter((_, index) => index !== existing));
-      const label = typeof action.label === "string" && action.label.trim().length > 0 ? [...action.label].slice(0, 80).join("") : `Marker ${nextMarkerNumber(doc.markers)}`;
+      const given = typeof action.label === "string" ? [...action.label].slice(0, MAX_MARKER_LABEL).join("") : "";
+      const label = given.trim().length > 0 && isPrintableText(given) ? given : `Marker ${nextMarkerNumber(doc.markers)}`;
       const markers = [...doc.markers, { frame, label }].sort((a, b) => a.frame - b.frame);
       return commit(state, (layers) => layers, undefined, markers);
     }
@@ -1379,9 +1575,9 @@ function step(state: StudioState, action: StudioAction): StudioState {
       const documents: Record<string, StudioDocument> = {};
       let highest = 0;
       for (const item of state.comps) {
-        const layers = parsed[item.id]?.layers ?? [];
-        documents[item.id] = { layers, markers: [] };
-        for (const layer of layers) {
+        const parsedDocument = parsed[item.id];
+        documents[item.id] = { layers: parsedDocument?.layers ?? [], markers: parsedDocument?.markers ?? [] };
+        for (const layer of documents[item.id].layers) {
           const match = /^layer-(\d+)$/.exec(layer.id);
           if (match !== null) highest = Math.max(highest, Number(match[1]));
         }
@@ -1594,12 +1790,13 @@ function transitionWindow(transition: StudioTransition, duration: number): numbe
   return Math.min(transition.duration, duration);
 }
 
-function bakeTransition(layer: StudioLayer, edge: "in" | "out", from: number, to: number, comp: { width: number; height: number }): Partial<Record<KeyframeProp, Keyframe[]>> | null {
+function bakeTransition(layer: StudioLayer, edge: "in" | "out", from: number, to: number, end: number, comp: { width: number; height: number }): Partial<Record<KeyframeProp, Keyframe[]>> | null {
   const transition = edge === "in" ? layer.transitionIn : layer.transitionOut;
   if (transition === null || !(to > from)) return null;
   const props = BAKEABLE[transition.kind];
   if (props === undefined) return null;
-  const last = Math.min(to, layer.duration);
+  // why: the piece ends at end, and a keyframe there would sit on its duration, so the bake stops one frame short.
+  const last = Math.min(to, end - 1);
   const stride = Math.max(1, Math.ceil((last - from + 1) / MAX_KEYFRAMES));
   const frames: number[] = [];
   for (let local = from; local < last; local += stride) frames.push(local);
@@ -1644,13 +1841,13 @@ function pieceOf(
   let out: StudioLayer = { ...cloneLayer(layer), ...changes, keyframes: clipAllKeyframes(layer.keyframes, lo, hi, lo) };
   if (changes.transitionIn === null && layer.transitionIn !== null) {
     const to = Math.min(hi, transitionWindow(layer.transitionIn, layer.duration));
-    const baked = bakeTransition(layer, "in", lo, to, comp);
+    const baked = bakeTransition(layer, "in", lo, to, hi, comp);
     if (baked !== null) out = { ...out, keyframes: mergeBaked(out.keyframes, baked, lo, to, lo) };
     else if (unbakeable.in === "keep" && to > lo) out = { ...out, transitionIn: layer.transitionIn };
   }
   if (changes.transitionOut === null && layer.transitionOut !== null) {
     const start = Math.max(lo, layer.duration - transitionWindow(layer.transitionOut, layer.duration));
-    const baked = bakeTransition(layer, "out", start, hi, comp);
+    const baked = bakeTransition(layer, "out", start, hi, hi, comp);
     if (baked !== null) out = { ...out, keyframes: mergeBaked(out.keyframes, baked, start, hi, lo) };
     else if (unbakeable.out === "keep" && start < hi) out = { ...out, transitionOut: layer.transitionOut };
   }
@@ -1688,9 +1885,19 @@ function plainNumber(value: number): number {
   return Object.is(value, -0) ? 0 : value;
 }
 
+export function solidFill(fill: StudioFill | undefined): string | null {
+  return typeof fill === "string" ? fill : null;
+}
+
 function storedColor(color: string): string {
   const parsed = parseColor(color);
   return parsed === null ? color : hexColor(parsed);
+}
+
+function storedFill(fill: StudioFill): unknown {
+  if (fill === null) return null;
+  if (typeof fill === "string") return storedColor(fill);
+  return { angle: plainNumber(fill.angle), stops: fill.stops.map((stop) => ({ at: plainNumber(stop.at), color: storedColor(stop.color) })) };
 }
 
 export function serializeLayer(layer: StudioLayer): Record<string, unknown> {
@@ -1717,6 +1924,9 @@ export function serializeLayer(layer: StudioLayer): Record<string, unknown> {
     transitionIn: layer.transitionIn === null ? null : { kind: layer.transitionIn.kind, duration: layer.transitionIn.duration, easing: layer.transitionIn.easing },
     transitionOut: layer.transitionOut === null ? null : { kind: layer.transitionOut.kind, duration: layer.transitionOut.duration, easing: layer.transitionOut.easing },
   };
+  if (layer.blend !== "normal") out.blend = layer.blend;
+  if (layer.blur > 0) out.blur = plainNumber(layer.blur);
+  if (layer.backdropBlur > 0) out.backdropBlur = plainNumber(layer.backdropBlur);
   if (layer.text !== null) {
     out.text = layer.text.text;
     out.fontFamily = layer.text.fontFamily;
@@ -1726,16 +1936,33 @@ export function serializeLayer(layer: StudioLayer): Record<string, unknown> {
     out.lineHeight = plainNumber(layer.text.lineHeight);
     out.align = layer.text.align;
     out.color = storedColor(layer.text.color);
+    if (layer.text.fontStyle !== "normal") out.fontStyle = layer.text.fontStyle;
+    if (layer.text.textTransform !== "none") out.textTransform = layer.text.textTransform;
+    if (layer.text.textDecoration !== "none") out.textDecoration = layer.text.textDecoration;
+    if (layer.text.maxWidth !== null) out.maxWidth = plainNumber(layer.text.maxWidth);
   }
   if (layer.box !== null) {
-    out.fill = layer.box.fill === null ? null : storedColor(layer.box.fill);
+    out.fill = storedFill(layer.box.fill);
     out.stroke = layer.box.stroke === null ? null : storedColor(layer.box.stroke);
     out.strokeWidth = plainNumber(layer.box.strokeWidth);
-    const radius = layer.box.radius ?? (layer.kind === "badge" || layer.shape === "rect" ? 0 : null);
+    const radius = layer.box.radius ?? (layer.kind === "badge" || layer.kind === "image" || layer.shape === "rect" ? 0 : null);
     if (radius !== null) out.radius = plainNumber(radius);
   }
-  if (layer.shape !== null) out.shape = layer.shape;
+  if (layer.shape !== null) {
+    out.shape = layer.shape;
+    if (layer.shape === "star") {
+      out.starPoints = layer.starPoints;
+      out.starInner = plainNumber(layer.starInner);
+    } else if (layer.shape === "arrow") {
+      out.headLength = plainNumber(layer.headLength);
+      out.headAngle = plainNumber(layer.headAngle);
+    }
+  }
   if (layer.padding !== null) out.padding = plainNumber(layer.padding);
+  if (layer.src !== null) {
+    out.src = layer.src;
+    out.fit = layer.fit;
+  }
   return out;
 }
 
@@ -1749,13 +1976,15 @@ function serializeKeyframes(keyframes: StudioKeyframes): Record<string, unknown>
   return out;
 }
 
-export function serializeDocument(document: StudioDocument): { layers: Record<string, unknown>[] } {
-  return { layers: document.layers.map(serializeLayer) };
+export function serializeDocument(document: StudioDocument): { layers: Record<string, unknown>[]; markers?: Record<string, unknown>[] } {
+  const out: { layers: Record<string, unknown>[]; markers?: Record<string, unknown>[] } = { layers: document.layers.map(serializeLayer) };
+  if (document.markers.length > 0) out.markers = document.markers.map((marker) => ({ frame: marker.frame, label: marker.label }));
+  return out;
 }
 
-export function serializeStudioSidecar(state: StudioState, compIds?: readonly string[]): { format: number; compositions: Record<string, { layers: Record<string, unknown>[] }> } {
+export function serializeStudioSidecar(state: StudioState, compIds?: readonly string[]): { format: number; compositions: Record<string, { layers: Record<string, unknown>[]; markers?: Record<string, unknown>[] }> } {
   const ids = [...new Set(compIds ?? state.comps.map((comp) => comp.id))].sort();
-  const compositions: Record<string, { layers: Record<string, unknown>[] }> = {};
+  const compositions: Record<string, { layers: Record<string, unknown>[]; markers?: Record<string, unknown>[] }> = {};
   for (const id of ids) compositions[id] = serializeDocument(state.documents[id] ?? EMPTY_DOCUMENT);
   return { format: SIDECAR_FORMAT, compositions };
 }
@@ -1869,18 +2098,70 @@ function enumAt<T extends string>(value: unknown, at: string, options: readonly 
   return value as T;
 }
 
+function framesAt(value: unknown, at: string): number {
+  const frames = unsignedAt(value, at);
+  if (frames > MAX_FRAMES) fail(`${at} must be at most ${MAX_FRAMES}, got ${frames}`);
+  return frames;
+}
+
+function printableAt(value: unknown, at: string, min: number, max: number): string {
+  const text = textAt(value, at, min, max);
+  if (!isPrintableText(text)) fail(`${at} must hold printable characters only`);
+  return text;
+}
+
+const IMAGE_NAMES = "a project-relative POSIX path to a png, jpg, jpeg, webp, gif or bmp file";
+
+function imageSrcAt(value: unknown, at: string): string {
+  const path = printableAt(value, at, 1, MAX_IMAGE_SRC);
+  if (!isProjectImagePath(path)) fail(`${at} must be ${IMAGE_NAMES}, got ${quoted(path)}`);
+  return path;
+}
+
+function parseGradientAt(value: unknown, at: string): StudioGradient {
+  const fields = objectAt(value, at);
+  noUnknown(fields, ["angle", "stops"], at);
+  if (fields.angle === undefined) fail(`${at}.angle is required`);
+  const angle = rangedAt(fields.angle, `${at}.angle`, 0, 360);
+  const stops = fields.stops;
+  if (!Array.isArray(stops)) fail(`${at}.stops must be an array of 2 to 8 stops`);
+  if (stops.length < 2 || stops.length > 8) fail(`${at}.stops must hold 2 to 8 stops, got ${stops.length}`);
+  const parsed: StudioGradientStop[] = [];
+  stops.forEach((stop, index) => {
+    const here = `${at}.stops[${index}]`;
+    const item = objectAt(stop, here);
+    noUnknown(item, ["at", "color"], here);
+    if (item.at === undefined) fail(`${here}.at is required`);
+    if (item.color === undefined) fail(`${here}.color is required`);
+    parsed.push({ at: rangedAt(item.at, `${here}.at`, 0, 1), color: hexColor(colorAt(item.color, `${here}.color`)) });
+  });
+  if (parsed[0].at !== 0 || parsed[parsed.length - 1].at !== 1) fail(`${at}.stops must start at 0 and end at 1`);
+  if (parsed.some((stop, index) => index > 0 && parsed[index - 1].at >= stop.at)) fail(`${at}.stops must increase from 0 to 1`);
+  return { angle, stops: parsed };
+}
+
+function gradientFrom(value: unknown): StudioGradient | null {
+  if (!isGradient(value)) return null;
+  try {
+    return parseGradientAt(value, "fill");
+  } catch (error) {
+    if (error instanceof SidecarError) return null;
+    throw error;
+  }
+}
+
 function parseShadow(value: unknown, at: string): StudioShadow | null {
   if (value === null) return null;
   const fields = objectAt(value, at);
   noUnknown(fields, ["color", "x", "y", "blur"], at);
   const coordinate = (name: string): number => {
     const item = fields[name];
-    return item === undefined || item === null ? 0 : numberAt(item, `${at}.${name}`);
+    return item === undefined || item === null ? 0 : rangedAt(item, `${at}.${name}`, -MAX_COORDINATE, MAX_COORDINATE);
   };
   const color = fields.color;
   if (color === undefined) fail(`${at}.color is required`);
   const shadow: StudioShadow = { color: hexColor(colorAt(color, `${at}.color`)), x: coordinate("x"), y: coordinate("y"), blur: coordinate("blur") };
-  if (shadow.blur < 0 || shadow.blur > 100) fail(`${at}.blur must be between 0 and 100, got ${plainNumber(shadow.blur)}`);
+  if (shadow.blur < 0 || shadow.blur > MAX_SHADOW_BLUR) fail(`${at}.blur must be between 0 and ${MAX_SHADOW_BLUR}, got ${plainNumber(shadow.blur)}`);
   return shadow;
 }
 
@@ -1901,7 +2182,7 @@ function parseKeyframes(value: unknown, at: string): StudioKeyframes {
       if (item.frame === undefined) fail(`${here}.frame is required`);
       if (item.value === undefined) fail(`${here}.value is required`);
       list.push({
-        frame: unsignedAt(item.frame, `${here}.frame`),
+        frame: framesAt(item.frame, `${here}.frame`),
         value: numberAt(item.value, `${here}.value`),
         easing: item.easing === undefined || item.easing === null ? "linear" : enumAt(item.easing, `${here}.easing`, EASINGS, EASING_NAMES),
       });
@@ -1909,7 +2190,7 @@ function parseKeyframes(value: unknown, at: string): StudioKeyframes {
     list.sort((a, b) => a.frame - b.frame);
     if (list.some((keyframe, index) => index > 0 && list[index - 1].frame === keyframe.frame)) fail(`${field} holds two keyframes at one frame`);
     if (key === "opacity" && list.some((keyframe) => keyframe.value < 0 || keyframe.value > 1)) fail(`${field} values must be between 0 and 1`);
-    if (key === "scale" && list.some((keyframe) => keyframe.value <= 0)) fail(`${field} values must be above 0`);
+    if (key === "scale" && list.some((keyframe) => keyframe.value < MIN_SCALE || keyframe.value > MAX_SCALE)) fail(`${field} values must be between ${MIN_SCALE} and ${MAX_SCALE}`);
     out[key as KeyframeProp] = list;
   }
   return out;
@@ -1933,15 +2214,20 @@ function parseTransition(value: unknown, at: string): StudioTransition | null {
 function parseLayer(value: unknown, at: string, fps: number): StudioLayer {
   const fields = objectAt(value, at);
   const kindValue = fields.kind;
-  if (typeof kindValue !== "string") fail(`${at}.kind must be text, shape or badge`);
-  if (!isKind(kindValue)) fail(`${at}.kind must be text, shape or badge, got ${quoted(kindValue)}`);
-  const layer = defaultLayer(kindValue, "rect", fps);
-  const styled = kindValue !== "shape";
-  const boxed = kindValue !== "text";
+  if (typeof kindValue !== "string") fail(`${at}.kind must be text, shape, badge or image`);
+  if (!isKind(kindValue)) fail(`${at}.kind must be text, shape, badge or image, got ${quoted(kindValue)}`);
+  const kind = kindValue;
+  const layer = defaultLayer(kind, "rect", fps);
+  const styled = kind === "text" || kind === "badge";
+  const boxed = kind === "shape" || kind === "badge";
+  const hasBox = kind !== "text";
+  const text = layer.text as StudioTextStyle | null;
+  const box = layer.box as StudioBoxStyle | null;
   let keyframes: StudioKeyframes | null = null;
   let transitionIn: StudioTransition | null = null;
   let transitionOut: StudioTransition | null = null;
-  let radius: number | null = null;
+  let radius: number | undefined;
+  let fill: StudioFill | undefined;
   let id = "";
   for (const key of Object.keys(fields)) {
     const value = fields[key];
@@ -1963,17 +2249,17 @@ function parseLayer(value: unknown, at: string, fps: number): StudioLayer {
         layer.locked = booleanAt(value, field);
         break;
       case "from":
-        layer.from = unsignedAt(value, field);
+        layer.from = framesAt(value, field);
         break;
       case "duration":
-        layer.duration = unsignedAt(value, field);
+        layer.duration = framesAt(value, field);
         if (layer.duration < 1) fail(`${field} must be at least 1`);
         break;
       case "x":
-        layer.x = numberAt(value, field);
+        layer.x = rangedAt(value, field, -MAX_COORDINATE, MAX_COORDINATE);
         break;
       case "y":
-        layer.y = numberAt(value, field);
+        layer.y = rangedAt(value, field, -MAX_COORDINATE, MAX_COORDINATE);
         break;
       case "width":
         layer.width = positiveAt(value, field);
@@ -1982,63 +2268,102 @@ function parseLayer(value: unknown, at: string, fps: number): StudioLayer {
         layer.height = positiveAt(value, field);
         break;
       case "rotation":
-        layer.rotation = numberAt(value, field);
+        layer.rotation = rangedAt(value, field, -MAX_ROTATION, MAX_ROTATION);
         break;
       case "opacity":
         layer.opacity = rangedAt(value, field, 0, 1);
         break;
       case "scale":
-        layer.scale = positiveAt(value, field);
+        layer.scale = rangedAt(value, field, MIN_SCALE, MAX_SCALE);
+        break;
+      case "blend":
+        layer.blend = enumAt(value, field, BLEND_MODES, "a CSS mix-blend-mode name");
+        break;
+      case "blur":
+        layer.blur = rangedAt(value, field, 0, MAX_BLUR);
+        break;
+      case "backdropBlur":
+        if (boxed) layer.backdropBlur = rangedAt(value, field, 0, MAX_BLUR);
+        break;
+      case "src":
+        if (kind === "image") layer.src = imageSrcAt(value, field);
+        break;
+      case "fit":
+        if (kind === "image") layer.fit = enumAt(value, field, FITS, "fill, cover, contain, none or scale-down");
+        break;
+      case "starPoints": {
+        if (kind !== "shape") break;
+        const points = unsignedAt(value, field);
+        if (points < MIN_STAR_POINTS || points > MAX_STAR_POINTS) fail(`${field} must be ${MIN_STAR_POINTS} to ${MAX_STAR_POINTS}, got ${points}`);
+        layer.starPoints = points;
+        break;
+      }
+      case "starInner":
+        if (kind === "shape") layer.starInner = rangedAt(value, field, MIN_STAR_INNER, MAX_STAR_INNER);
+        break;
+      case "headLength":
+        if (kind === "shape") layer.headLength = rangedAt(value, field, MIN_HEAD_LENGTH, MAX_HEAD_LENGTH);
+        break;
+      case "headAngle":
+        if (kind === "shape") layer.headAngle = rangedAt(value, field, MIN_HEAD_ANGLE, MAX_HEAD_ANGLE);
         break;
       case "text":
-        if (styled) (layer.text as StudioTextStyle).text = textAt(value, field, 1, 4000);
+        if (styled) (text as StudioTextStyle).text = textAt(value, field, 0, MAX_TEXT_LENGTH);
         break;
       case "fontFamily":
-        if (styled) {
-          const family = textAt(value, field, 1, 40);
-          if (!STUDIO_FONT_FAMILIES.includes(family)) fail(`${field} must be one of ${STUDIO_FONT_FAMILIES.join(", ")}`);
-          (layer.text as StudioTextStyle).fontFamily = family;
-        }
+        if (styled) (text as StudioTextStyle).fontFamily = printableAt(value, field, 1, MAX_FONT_FAMILY_LENGTH);
+        break;
+      case "fontStyle":
+        if (styled) (text as StudioTextStyle).fontStyle = enumAt(value, field, FONT_STYLES, "normal or italic");
+        break;
+      case "textTransform":
+        if (styled) (text as StudioTextStyle).textTransform = enumAt(value, field, TEXT_TRANSFORMS, "none, uppercase, lowercase or capitalize");
+        break;
+      case "textDecoration":
+        if (styled) (text as StudioTextStyle).textDecoration = enumAt(value, field, DECORATIONS, "none, underline or line-through");
+        break;
+      case "maxWidth":
+        if (styled) (text as StudioTextStyle).maxWidth = rangedAt(value, field, 1, MAX_TEXT_WIDTH);
         break;
       case "fontSize":
-        if (styled) (layer.text as StudioTextStyle).fontSize = positiveAt(value, field);
+        if (styled) (text as StudioTextStyle).fontSize = rangedAt(value, field, 1, MAX_FONT_SIZE);
         break;
-      case "fontWeight":
-        if (styled) {
-          const weight = unsignedAt(value, field);
-          if (weight < 100 || weight > 900 || weight % 100 !== 0) fail(`${field} must be 100 to 900 in steps of 100, got ${weight}`);
-          (layer.text as StudioTextStyle).fontWeight = weight;
-        }
+      case "fontWeight": {
+        if (!styled) break;
+        const weight = unsignedAt(value, field);
+        if (weight < 100 || weight > 900 || weight % 100 !== 0) fail(`${field} must be 100 to 900 in steps of 100, got ${weight}`);
+        (text as StudioTextStyle).fontWeight = weight;
         break;
+      }
       case "letterSpacing":
-        if (styled) (layer.text as StudioTextStyle).letterSpacing = rangedAt(value, field, -20, 40);
+        if (styled) (text as StudioTextStyle).letterSpacing = rangedAt(value, field, -20, MAX_LETTER_SPACING);
         break;
       case "lineHeight":
-        if (styled) (layer.text as StudioTextStyle).lineHeight = rangedAt(value, field, 0.5, 3);
+        if (styled) (text as StudioTextStyle).lineHeight = rangedAt(value, field, 0.5, 3);
         break;
       case "align":
-        if (styled) (layer.text as StudioTextStyle).align = enumAt(value, field, ALIGNMENTS, "left, center or right");
+        if (styled) (text as StudioTextStyle).align = enumAt(value, field, ALIGNMENTS, "left, center or right");
         break;
       case "color":
-        if (styled) (layer.text as StudioTextStyle).color = hexColor(colorAt(value, field));
+        if (styled) (text as StudioTextStyle).color = hexColor(colorAt(value, field));
         break;
       case "fill":
-        if (boxed) (layer.box as StudioBoxStyle).fill = optionalColorAt(value, field);
+        if (boxed) fill = value === null ? null : typeof value === "string" ? hexColor(colorAt(value, field)) : parseGradientAt(value, field);
         break;
       case "stroke":
-        if (boxed) (layer.box as StudioBoxStyle).stroke = optionalColorAt(value, field);
+        if (hasBox) (box as StudioBoxStyle).stroke = optionalColorAt(value, field);
         break;
       case "strokeWidth":
-        if (boxed) (layer.box as StudioBoxStyle).strokeWidth = rangedAt(value, field, 0, 40);
+        if (hasBox) (box as StudioBoxStyle).strokeWidth = rangedAt(value, field, 0, MAX_STROKE_WIDTH);
         break;
       case "radius":
-        if (boxed) radius = rangedAt(value, field, 0, 400);
+        if (hasBox) radius = value === null ? 0 : rangedAt(value, field, 0, MAX_RADIUS);
         break;
       case "shape":
-        if (kindValue === "shape") layer.shape = enumAt(value, field, SHAPES, SHAPE_NAMES);
+        if (kind === "shape") layer.shape = enumAt(value, field, SHAPES, SHAPE_NAMES);
         break;
       case "padding":
-        if (kindValue === "badge") layer.padding = rangedAt(value, field, 0, 200);
+        if (kind === "badge") layer.padding = value === null ? 0 : rangedAt(value, field, 0, MAX_PADDING);
         break;
       case "shadow":
         layer.shadow = parseShadow(value, field);
@@ -2057,17 +2382,52 @@ function parseLayer(value: unknown, at: string, fps: number): StudioLayer {
     }
   }
   if (id.length === 0) fail(`${at}.id is required`);
-  if (layer.box !== null) layer.box = { ...layer.box, radius: kindValue === "badge" || layer.shape === "rect" ? (radius ?? layer.box.radius) : null };
+  if (kind === "image" && layer.src === null) fail(`${at}.src is required on an image layer`);
   layer.id = id;
   layer.keyframes = keyframes ?? {};
   layer.transitionIn = transitionIn;
   layer.transitionOut = transitionOut;
+  for (const prop of KEYFRAME_PROPS) {
+    const list = layer.keyframes[prop];
+    const index = list?.findIndex((keyframe) => keyframe.frame >= layer.duration) ?? -1;
+    if (index >= 0) fail(`${at}.keyframes.${prop}[${index}].frame is beyond the layer's duration`);
+  }
+  const rounds = kind === "badge" || kind === "image" || layer.shape === "rect";
+  if (fill !== undefined && isGradient(fill) && !rounds) fail(`${at}.fill gradients are for rect and badge`);
+  if (box !== null) {
+    if (fill !== undefined) box.fill = fill;
+    box.radius = rounds ? (radius ?? box.radius) : null;
+  }
+  if (!rounds) layer.backdropBlur = 0;
   return layer;
+}
+
+function parseMarker(value: unknown, at: string): StudioMarker {
+  const fields = objectAt(value, at);
+  noUnknown(fields, ["frame", "label"], at);
+  if (fields.frame === undefined) fail(`${at}.frame is required`);
+  const label = fields.label;
+  if (label !== undefined && label !== null) {
+    const text = textAt(label, `${at}.label`, 0, MAX_MARKER_LABEL);
+    if (!isPrintableText(text)) fail(`${at}.label must hold no control characters`);
+    return { frame: framesAt(fields.frame, `${at}.frame`), label: text };
+  }
+  return { frame: framesAt(fields.frame, `${at}.frame`), label: "" };
+}
+
+function parseMarkers(value: unknown, at: string): StudioMarker[] {
+  if (!Array.isArray(value)) fail(`${at} must be an array of markers`);
+  if (value.length > MAX_LAYERS) fail(`${at} holds more than ${MAX_LAYERS} markers`);
+  const markers = value.map((entry, index) => parseMarker(entry, `${at}[${index}]`));
+  markers.sort((a, b) => a.frame - b.frame);
+  const pair = markers.findIndex((marker, index) => index > 0 && markers[index - 1].frame === marker.frame);
+  if (pair >= 0) fail(`${at}[${pair}] is on the frame of ${at}[${pair - 1}]`);
+  return markers;
 }
 
 export function parseStudioDocument(value: unknown, fps: number): StudioDocument {
   const fields = objectAt(value, "document");
-  noUnknown(fields, ["layers"], "document");
+  noUnknown(fields, ["layers", "markers"], "document");
   const raw = fields.layers;
   const layers = raw === undefined || raw === null ? [] : raw;
   if (!Array.isArray(layers)) fail("document.layers must be an array");
@@ -2079,7 +2439,9 @@ export function parseStudioDocument(value: unknown, fps: number): StudioDocument
     ids.add(layer.id);
     return layer;
   });
-  return { layers: parsed, markers: [] };
+  const rawMarkers = fields.markers;
+  const markers = rawMarkers === undefined || rawMarkers === null ? [] : parseMarkers(rawMarkers, "document.markers");
+  return { layers: parsed, markers };
 }
 
 export function parseStudioSidecar(json: unknown, fpsOf: (id: string) => number): Record<string, StudioDocument> {
@@ -2136,9 +2498,19 @@ function shapeTag(shape: StudioShape): string {
 
 function strokeLine(layer: StudioLayer): { color: string; width: number } {
   const box = layer.box as StudioBoxStyle;
-  const color = box.stroke ?? box.fill ?? LINE_COLOR;
+  const color = box.stroke ?? solidFill(box.fill) ?? LINE_COLOR;
   const width = box.stroke !== null && box.strokeWidth > 0 ? box.strokeWidth : LINE_WIDTH;
   return { color, width };
+}
+
+export function gradientCss(gradient: StudioGradient): string {
+  const stops = gradient.stops.map((stop) => `${stop.color} ${num(stop.at * 100)}%`).join(", ");
+  return `linear-gradient(${num(gradient.angle)}deg, ${stops})`;
+}
+
+function fillProp(fill: StudioFill): string | null {
+  if (fill === null) return null;
+  return typeof fill === "string" ? `backgroundColor: "${fill}"` : `backgroundImage: "${gradientCss(fill)}"`;
 }
 
 function effectiveRadius(layer: StudioLayer): number {
@@ -2178,7 +2550,7 @@ function shapeJsx(layer: StudioLayer, imports: Set<string>): string {
   imports.add(shapeTag(shape));
   const box = layer.box as StudioBoxStyle;
   const strokeShape = shape === "line" || shape === "arrow";
-  const fill = strokeShape || box.fill === null ? "none" : box.fill;
+  const fill = strokeShape ? "none" : (solidFill(box.fill) ?? "none");
   const stroke = strokeShape ? strokeLine(layer).color : box.stroke ?? "none";
   const strokeWidth = strokeShape ? strokeLine(layer).width : box.stroke !== null ? box.strokeWidth : 0;
   const halfW = num(layer.width / 2);
@@ -2228,7 +2600,8 @@ function layerJsx(layer: StudioLayer, indent: string, placement: string[], box: 
   const styled = layer.box as StudioBoxStyle | null;
   const boxProps: string[] = [];
   if ((rect || badge) && styled !== null) {
-    if (styled.fill !== null) boxProps.push(`backgroundColor: "${styled.fill}"`);
+    const fill = fillProp(styled.fill);
+    if (fill !== null) boxProps.push(fill);
     if (styled.radius !== null) boxProps.push(`borderRadius: ${num(effectiveRadius(layer))}`);
     if (styled.stroke !== null && styled.strokeWidth > 0) {
       boxProps.push(`borderWidth: ${num(styled.strokeWidth)}`);

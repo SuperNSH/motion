@@ -439,17 +439,36 @@ test("the Duration field bakes a transition the shorter clip would re-time", asy
   expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
   await app.press("label:Style tab");
   await dragSlider(app, "id:inspector-duration", "Duration f", -1);
-  expect([text(app, "id:duration-value"), has(app, "1", "in:null"), has(app, "1", "rotation=0,opacity=2")]).toEqual(["1", true, true]);
+  expect([text(app, "id:duration-value"), has(app, "1", "in:null"), has(app, "1", "rotation=0,opacity=1")]).toEqual(["1", true, true]);
   await app.press("label:Undo");
   expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
 });
 
-test("Export MP4 is disabled without an entry and while a render runs", () => {
+test("Export MP4 is disabled without an entry, while a render runs and while the sidecar fails to load", () => {
   expect(exportDisabled({ mp4Status: () => "idle" }, [])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "idle" }, ["out/main.mp4"])).toBe(false);
   expect(exportDisabled({ mp4Status: () => "rendering" }, ["out/main.mp4"])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "done" }, ["out/main.mp4"])).toBe(false);
   expect(exportDisabled({ mp4Status: () => "error" }, ["out/main.mp4"])).toBe(false);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "error" }, ["out/main.mp4"])).toBe(true);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "missing" }, ["out/main.mp4"])).toBe(false);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "loaded" }, ["out/main.mp4"])).toBe(false);
+});
+
+test("while the sidecar fails to load, Save and Export MP4 are off and Copy TSX stays on, and the window says why", async () => {
+  const app = await sidebar();
+  await app.press("label:Break the sidecar");
+  await app.waitUntil(() => text(app, "id:harness-broken-load") === "error", { timeout: 5000 });
+  expect(text(app, "id:harness-broken-load-error")).toBe('main: layers[0].kind must be text, shape, badge or image, got "sticker"');
+  await app.press("label:Project tab");
+  expect([app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy")]).toEqual([false, false, true]);
+  expect([app.shows("text:Not loaded"), app.shows('text:Not loaded: main: layers[0].kind must be text, shape, badge or image, got "sticker". The file was left unchanged; Save and Export are off until it loads.')]).toEqual([true, true]);
+  await app.press("id:project-copy");
+  expect(app.texts().filter((t) => t.startsWith("Copied ")).length).toBe(1);
+  await app.press("label:Break the sidecar");
+  await app.waitUntil(() => text(app, "id:harness-broken-load") === "", { timeout: 5000 });
+  await app.press("label:Project tab");
+  expect([app.enabled("id:project-save"), app.enabled("id:project-copy"), app.shows("text:Not loaded")]).toEqual([true, true, false]);
 });
 
 test("each sidebar tab scrolls on its own, so a switch starts at the top", async () => {

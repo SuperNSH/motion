@@ -60,7 +60,7 @@ const FIXTURE = `{
             "x": [
               { "frame": 0, "value": 40, "easing": "easeOut" },
               { "frame": 20, "value": 120, "easing": "easeIn" },
-              { "frame": 40, "value": 200 }
+              { "frame": 39, "value": 200 }
             ],
             "opacity": [
               { "frame": 0, "value": 0 },
@@ -114,7 +114,7 @@ const FIXTURE = `{
           "strokeWidth": 0,
           "radius": 6,
           "shape": "rect",
-          "keyframes": { "rotation": [{ "frame": 0, "value": 0 }, { "frame": 30, "value": 45, "easing": "easeInOut" }] },
+          "keyframes": { "rotation": [{ "frame": 0, "value": 0 }, { "frame": 29, "value": 45, "easing": "easeInOut" }] },
           "transitionIn": { "kind": "slideDown", "duration": 10, "easing": "easeOut" },
           "transitionOut": { "kind": "slideRight", "duration": 10 }
         },
@@ -170,6 +170,10 @@ const FIXTURE = `{
           "align": "left",
           "color": "#ffffff"
         }
+      ],
+      "markers": [
+        { "frame": 12, "label": "Intro" },
+        { "frame": 50 }
       ]
     },
     "still": {
@@ -221,6 +225,78 @@ const markersOf = (state: S.StudioState): S.StudioMarker[] => state.documents[st
 function fixtureState(): S.StudioState {
   const parsed = S.parseStudioSidecarText(FIXTURE, fpsOf);
   return studio({ documents: { reel: parsed.reel, still: parsed.still } });
+}
+
+const GRADIENT = { angle: 90, stops: [{ at: 0, color: "#000000" }, { at: 1, color: "#ffffff" }] };
+const WEB_COMMON = { visible: true, locked: false, from: 0, duration: 30, x: 10, y: 10, width: 120, height: 60, rotation: 0, opacity: 1, scale: 1, shadow: null, keyframes: {}, transitionIn: null, transitionOut: null };
+const WEB_TEXT: Record<string, unknown> = { id: "l_text01", kind: "text", name: "Headline", ...WEB_COMMON, text: "Studio title", fontFamily: "Inter", fontSize: 36, fontWeight: 700, letterSpacing: 0, lineHeight: 1.2, align: "left", color: "#ffd166" };
+const WEB_RECT: Record<string, unknown> = { id: "l_rect01", kind: "shape", name: "Plate", ...WEB_COMMON, shape: "rect", fill: "#86aaff", stroke: null, strokeWidth: 0, radius: 12 };
+const WEB_IMAGE: Record<string, unknown> = { id: "l_logo01", kind: "image", name: "Logo", ...WEB_COMMON, width: 64, height: 48, fill: null, stroke: null, strokeWidth: 0, radius: 12, src: "assets/logo.png", fit: "cover" };
+const WEB_BADGE: Record<string, unknown> = { id: "l_badge1", kind: "badge", name: "Tag", ...WEB_COMMON, text: "NEW", fontFamily: "Inter", fontSize: 20, fontWeight: 600, letterSpacing: 0, lineHeight: 1.2, align: "center", color: "#0b0d11", fill: "#ffffff", stroke: null, strokeWidth: 0, radius: 8, padding: 12 };
+const webRamp = (count: number): Record<string, unknown>[] => Array.from({ length: count }, (_, index) => ({ frame: index, value: index, easing: "linear" }));
+const WEB_CASES: [string, Record<string, unknown>][] = [
+  ["control (text + badge + rect, no superset fields)", { layers: [WEB_TEXT, WEB_BADGE, WEB_RECT] }],
+  ["one marker", { layers: [WEB_TEXT], markers: [{ frame: 10, label: "Intro" }] }],
+  ["kind image", { layers: [WEB_TEXT, WEB_IMAGE] }],
+  ["blend", { layers: [WEB_TEXT, { ...WEB_RECT, blend: "screen" }] }],
+  ["blur", { layers: [WEB_TEXT, { ...WEB_RECT, blur: 2 }] }],
+  ["backdropBlur", { layers: [WEB_TEXT, { ...WEB_RECT, backdropBlur: 4 }] }],
+  ["gradient fill", { layers: [WEB_TEXT, { ...WEB_RECT, fill: { angle: 90, stops: [{ at: 0, color: "#ff000080" }, { at: 1, color: "#0000ff80" }] } }] }],
+  ["star points", { layers: [WEB_TEXT, { ...WEB_RECT, shape: "star", starPoints: 6, starInner: 0.3, radius: undefined }] }],
+  ["arrow head", { layers: [WEB_TEXT, { ...WEB_RECT, shape: "arrow", headLength: 40, headAngle: 20, stroke: "#ff8800", strokeWidth: 3, radius: undefined }] }],
+  ["fontStyle italic", { layers: [{ ...WEB_TEXT, fontStyle: "italic" }] }],
+  ["textTransform uppercase", { layers: [{ ...WEB_TEXT, textTransform: "uppercase" }] }],
+  ["textDecoration underline", { layers: [{ ...WEB_TEXT, textDecoration: "underline" }] }],
+  ["maxWidth", { layers: [{ ...WEB_TEXT, maxWidth: 300 }] }],
+  ["empty text", { layers: [{ ...WEB_TEXT, text: "" }] }],
+  ["fontFamily Comic Sans", { layers: [{ ...WEB_TEXT, fontFamily: "Comic Sans" }] }],
+  ["strokeWidth 60 (Rust max 200)", { layers: [{ ...WEB_RECT, stroke: "#000000", strokeWidth: 60 }] }],
+  ["padding 300 (Rust max 400)", { layers: [{ ...WEB_BADGE, padding: 300 }] }],
+  ["shadow blur 150 (Rust max 200)", { layers: [{ ...WEB_RECT, shadow: { color: "#00000080", x: 0, y: 4, blur: 150 } }] }],
+  ["100 keyframes on x (Rust max 512)", { layers: [{ ...WEB_TEXT, duration: 100, keyframes: { x: webRamp(100) } }] }],
+  ["hidden layer", { layers: [{ ...WEB_TEXT, visible: false }] }],
+  ["locked layer", { layers: [{ ...WEB_TEXT, locked: true }] }],
+];
+const FAMILY_40 = "Custom Family Name That Is Exactly 40 Chars".slice(0, 40);
+const LABEL_120 = "L".repeat(120);
+const WEB_RICH = {
+  format: 1,
+  compositions: {
+    reel: {
+      layers: [
+        { id: "headline", kind: "text", name: "Headline", visible: true, locked: false, from: 0, duration: 600, x: -100000, y: 100000, width: 320, height: 80, rotation: 36000, opacity: 1, scale: 100,
+          shadow: { color: "#abcdef80", x: -100000, y: 100000, blur: 200 },
+          keyframes: { x: webRamp(512), scale: [{ frame: 0, value: 0.01, easing: "linear" }, { frame: 599, value: 100, easing: "spring" }], opacity: [{ frame: 0, value: 0, easing: "linear" }, { frame: 599, value: 1, easing: "easeInOut" }] },
+          transitionIn: { kind: "scalePop", duration: 240, easing: "spring" }, transitionOut: null, blend: "plus-lighter", blur: 100,
+          text: "é".repeat(2000) + "a".repeat(2000), fontFamily: FAMILY_40, fontSize: 2000, fontWeight: 900, letterSpacing: 40, lineHeight: 3, align: "right", color: "#abcdef80", fontStyle: "italic", textTransform: "capitalize", textDecoration: "line-through", maxWidth: 100000 },
+        { id: "plate", kind: "shape", name: "Plate", visible: false, locked: true, from: 10000000, duration: 1, x: 0, y: 0, width: 240, height: 240, rotation: 0, opacity: 0, scale: 0.01,
+          shadow: null, keyframes: {}, transitionIn: null, transitionOut: { kind: "wipe", duration: 1, easing: "linear" }, backdropBlur: 100,
+          fill: { angle: 360, stops: [{ at: 0, color: "#ff000080" }, { at: 0.5, color: "#00ff00" }, { at: 1, color: "#0000ff" }] }, stroke: "#000000", strokeWidth: 200, radius: 400, shape: "rect" },
+        { id: "burst", kind: "shape", name: "Burst", visible: true, locked: false, from: 0, duration: 30, x: 10, y: 10, width: 120, height: 60, rotation: 0, opacity: 1, scale: 1,
+          shadow: null, keyframes: {}, transitionIn: null, transitionOut: null, blend: "color-dodge",
+          fill: null, stroke: null, strokeWidth: 0, shape: "star", starPoints: 24, starInner: 0.95 },
+        { id: "pointer", kind: "shape", name: "Pointer", visible: true, locked: false, from: 0, duration: 30, x: 10, y: 10, width: 120, height: 60, rotation: 0, opacity: 1, scale: 1,
+          shadow: null, keyframes: {}, transitionIn: null, transitionOut: null, blur: 0.5,
+          fill: "#ff8800", stroke: "#ff8800", strokeWidth: 4, shape: "arrow", headLength: 120, headAngle: 80 },
+        { id: "tag", kind: "badge", name: "Tag", visible: true, locked: false, from: 0, duration: 30, x: 10, y: 10, width: 120, height: 60, rotation: 0, opacity: 1, scale: 1,
+          shadow: { color: "#000000", x: 0, y: 0, blur: 200 }, keyframes: {}, transitionIn: { kind: "circleIris", duration: 240, easing: "easeOut" }, transitionOut: { kind: "fade", duration: 240, easing: "linear" }, blend: "multiply", blur: 1.5, backdropBlur: 4,
+          text: "", fontFamily: "Inter", fontSize: 1, fontWeight: 100, letterSpacing: -20, lineHeight: 0.5, align: "center", color: "#0b0d11", textTransform: "lowercase", textDecoration: "underline",
+          fill: { angle: 0, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, stroke: null, strokeWidth: 0, radius: 0, padding: 400 },
+        { id: "logo", kind: "image", name: "Logo", visible: true, locked: false, from: 5, duration: 30, x: 10, y: 10, width: 64, height: 48, rotation: 0, opacity: 1, scale: 1,
+          shadow: { color: "#ffffff40", x: 2, y: -2, blur: 0 }, keyframes: {}, transitionIn: null, transitionOut: null, blend: "screen",
+          fill: null, stroke: "#ffffff40", strokeWidth: 2, radius: 12, src: "assets/Logo.PNG", fit: "scale-down" },
+      ],
+      markers: [{ frame: 0, label: "" }, { frame: 12, label: "Intro" }, { frame: 10000000, label: LABEL_120 }],
+    },
+  },
+};
+
+function sidecarOf(document: unknown): string {
+  return `${JSON.stringify({ format: 1, compositions: { reel: document } }, null, 2)}\n`;
+}
+
+function stateOf(sidecar: unknown): S.StudioState {
+  return S.initialStudioState({ comps: [REEL], activeCompId: "reel", documents: S.parseStudioSidecar(sidecar, fpsOf) });
 }
 
 function throws(action: unknown, needle: string): void {
@@ -276,46 +352,58 @@ function checkInvariants(state: S.StudioState, label: string): void {
       const at = `${id}.${layer.id}`;
       if (ids.has(layer.id)) fail(`UniqueLayerIds: ${layer.id} twice in ${id}`);
       ids.add(layer.id);
-      if (!["text", "shape", "badge"].includes(layer.kind)) fail(`TypeOK: ${at} kind`);
+      if (!["text", "shape", "badge", "image"].includes(layer.kind)) fail(`TypeOK: ${at} kind`);
       if (!isId(layer.id)) fail(`TypeOK: ${at} id`);
       if (!isText(layer.name) || [...layer.name].length > 80) fail(`TypeOK: ${at} name`);
       if (!Number.isInteger(layer.from) || layer.from < 0) fail(`TypeOK: ${at} from`);
       if (!Number.isInteger(layer.duration) || layer.duration < 1) fail(`TypeOK: ${at} duration`);
       if (!(layer.width >= 1 && layer.height >= 1)) fail(`TypeOK: ${at} size`);
+      if (!(layer.x >= -S.MAX_COORDINATE && layer.x <= S.MAX_COORDINATE && layer.y >= -S.MAX_COORDINATE && layer.y <= S.MAX_COORDINATE)) fail(`TypeOK: ${at} place`);
+      if (!(layer.rotation >= -S.MAX_ROTATION && layer.rotation <= S.MAX_ROTATION)) fail(`TypeOK: ${at} rotation`);
       if (!(layer.opacity >= 0 && layer.opacity <= 1)) fail(`TypeOK: ${at} opacity`);
-      if (!(layer.scale > 0)) fail(`TypeOK: ${at} scale`);
-      if ((layer.kind !== "shape") !== (layer.text !== null)) fail(`TypeOK: ${at} text presence`);
+      if (!(layer.scale >= S.MIN_SCALE && layer.scale <= S.MAX_SCALE)) fail(`TypeOK: ${at} scale`);
+      if (!S.BLEND_MODES.includes(layer.blend) || !(layer.blur >= 0 && layer.blur <= S.MAX_BLUR) || !(layer.backdropBlur >= 0 && layer.backdropBlur <= S.MAX_BLUR)) fail(`TypeOK: ${at} appearance`);
+      const rounds = layer.kind === "badge" || layer.kind === "image" || layer.shape === "rect";
+      if (layer.backdropBlur > 0 && !(layer.kind === "badge" || layer.shape === "rect")) fail(`TypeOK: ${at} backdropBlur on a ${layer.shape}`);
+      if ((layer.kind !== "shape" && layer.kind !== "image") !== (layer.text !== null)) fail(`TypeOK: ${at} text presence`);
       if ((layer.kind !== "text") !== (layer.box !== null)) fail(`TypeOK: ${at} box presence`);
       if ((layer.kind === "shape") !== (layer.shape !== null)) fail(`TypeOK: ${at} shape presence`);
       if ((layer.kind === "badge") !== (layer.padding !== null)) fail(`TypeOK: ${at} padding presence`);
+      if ((layer.kind === "image") !== (layer.src !== null)) fail(`TypeOK: ${at} src presence`);
+      if (layer.src !== null && !isImageSrc(layer.src)) fail(`TypeOK: ${at} src`);
+      if (!S.FITS.includes(layer.fit)) fail(`TypeOK: ${at} fit`);
+      if (!(Number.isInteger(layer.starPoints) && layer.starPoints >= S.MIN_STAR_POINTS && layer.starPoints <= S.MAX_STAR_POINTS && layer.starInner >= S.MIN_STAR_INNER && layer.starInner <= S.MAX_STAR_INNER && layer.headLength >= S.MIN_HEAD_LENGTH && layer.headLength <= S.MAX_HEAD_LENGTH && layer.headAngle >= S.MIN_HEAD_ANGLE && layer.headAngle <= S.MAX_HEAD_ANGLE)) fail(`TypeOK: ${at} star/arrow`);
       if (layer.text !== null) {
         const text = layer.text;
-        if (!isText(text.text) || [...text.text].length > 4000) fail(`TypeOK: ${at} text`);
-        if (!S.STUDIO_FONT_FAMILIES.includes(text.fontFamily)) fail(`TypeOK: ${at} fontFamily`);
-        if (!(text.fontSize >= 1) || text.fontWeight < 100 || text.fontWeight > 900 || text.fontWeight % 100 !== 0) fail(`TypeOK: ${at} fontSize/weight`);
-        if (!(text.letterSpacing >= -20 && text.letterSpacing <= 40 && text.lineHeight >= 0.5 && text.lineHeight <= 3)) fail(`TypeOK: ${at} spacing`);
+        if (typeof text.text !== "string" || [...text.text].length > S.MAX_TEXT_LENGTH) fail(`TypeOK: ${at} text`);
+        if (!isPrintable(text.fontFamily) || [...text.fontFamily].length > S.MAX_FONT_FAMILY_LENGTH) fail(`TypeOK: ${at} fontFamily`);
+        if (!(text.fontSize >= 1 && text.fontSize <= S.MAX_FONT_SIZE) || text.fontWeight < 100 || text.fontWeight > 900 || text.fontWeight % 100 !== 0) fail(`TypeOK: ${at} fontSize/weight`);
+        if (!(text.letterSpacing >= -20 && text.letterSpacing <= S.MAX_LETTER_SPACING && text.lineHeight >= 0.5 && text.lineHeight <= 3)) fail(`TypeOK: ${at} spacing`);
         if (!["left", "center", "right"].includes(text.align) || !isColor(text.color)) fail(`TypeOK: ${at} align/color`);
+        if (!S.FONT_STYLES.includes(text.fontStyle) || !S.TEXT_TRANSFORMS.includes(text.textTransform) || !S.DECORATIONS.includes(text.textDecoration)) fail(`TypeOK: ${at} text style`);
+        if (text.maxWidth !== null && !(text.maxWidth >= 1 && text.maxWidth <= S.MAX_TEXT_WIDTH)) fail(`TypeOK: ${at} maxWidth`);
       }
       if (layer.box !== null) {
         const box = layer.box;
-        if (!(box.strokeWidth >= 0 && box.strokeWidth <= 40)) fail(`TypeOK: ${at} strokeWidth`);
-        if (box.radius !== null && !(box.radius >= 0 && box.radius <= 400)) fail(`TypeOK: ${at} radius`);
-        if (box.radius !== null && layer.kind !== "badge" && layer.shape !== "rect") fail(`TypeOK: ${at} radius on a ${layer.shape}`);
-        if ((box.fill !== null && !isColor(box.fill)) || (box.stroke !== null && !isColor(box.stroke))) fail(`TypeOK: ${at} colors`);
+        if (!(box.strokeWidth >= 0 && box.strokeWidth <= S.MAX_STROKE_WIDTH)) fail(`TypeOK: ${at} strokeWidth`);
+        if (box.radius !== null && !(box.radius >= 0 && box.radius <= S.MAX_RADIUS)) fail(`TypeOK: ${at} radius`);
+        if (box.radius !== null && layer.kind !== "badge" && layer.kind !== "image" && layer.shape !== "rect") fail(`TypeOK: ${at} radius on a ${layer.shape}`);
+        if ((box.fill !== null && !isFill(box.fill)) || (box.stroke !== null && !isColor(box.stroke))) fail(`TypeOK: ${at} colors`);
+        if (box.fill !== null && typeof box.fill !== "string" && !rounds) fail(`TypeOK: ${at} gradient on a ${layer.shape}`);
       }
-      if (layer.padding !== null && !(layer.padding >= 0 && layer.padding <= 200)) fail(`TypeOK: ${at} padding`);
-      if (layer.shadow !== null && !(layer.shadow.blur >= 0 && layer.shadow.blur <= 100 && isColor(layer.shadow.color))) fail(`TypeOK: ${at} shadow`);
+      if (layer.padding !== null && !(layer.padding >= 0 && layer.padding <= S.MAX_PADDING)) fail(`TypeOK: ${at} padding`);
+      if (layer.shadow !== null && (!(layer.shadow.blur >= 0 && layer.shadow.blur <= S.MAX_SHADOW_BLUR) || !isColor(layer.shadow.color) || !(layer.shadow.x >= -S.MAX_COORDINATE && layer.shadow.x <= S.MAX_COORDINATE && layer.shadow.y >= -S.MAX_COORDINATE && layer.shadow.y <= S.MAX_COORDINATE))) fail(`TypeOK: ${at} shadow`);
       for (const prop of ["x", "y", "scale", "rotation", "opacity"] as const) {
         const list = layer.keyframes[prop];
         if (list === undefined) continue;
         if (list.length < 1 || list.length > S.MAX_KEYFRAMES) fail(`KeyframesSortedUnique: ${at}.${prop} holds ${list.length}`);
         list.forEach((keyframe, index) => {
-          if (!Number.isInteger(keyframe.frame) || keyframe.frame < 0 || keyframe.frame > layer.duration) fail(`KeyframesSortedUnique: ${at}.${prop}[${index}] frame ${keyframe.frame} outside 0..${layer.duration}`);
+          if (!Number.isInteger(keyframe.frame) || keyframe.frame < 0 || keyframe.frame >= layer.duration) fail(`KeyframesSortedUnique: ${at}.${prop}[${index}] frame ${keyframe.frame} outside 0..${layer.duration - 1}`);
           if (index > 0 && list[index - 1].frame >= keyframe.frame) fail(`KeyframesSortedUnique: ${at}.${prop} not strictly increasing`);
           if (!Number.isFinite(keyframe.value)) fail(`TypeOK: ${at}.${prop}[${index}] value`);
           if (!["linear", "easeIn", "easeOut", "easeInOut", "spring"].includes(keyframe.easing)) fail(`TypeOK: ${at}.${prop}[${index}] easing`);
           if (prop === "opacity" && !(keyframe.value >= 0 && keyframe.value <= 1)) fail(`TypeOK: ${at}.${prop}[${index}] opacity range`);
-          if (prop === "scale" && !(keyframe.value > 0)) fail(`TypeOK: ${at}.${prop}[${index}] scale range`);
+          if (prop === "scale" && !(keyframe.value >= S.MIN_SCALE && keyframe.value <= S.MAX_SCALE)) fail(`TypeOK: ${at}.${prop}[${index}] scale range`);
         });
       }
       for (const transition of [layer.transitionIn, layer.transitionOut]) {
@@ -331,7 +419,7 @@ function checkInvariants(state: S.StudioState, label: string): void {
       if (!Number.isInteger(marker.frame) || marker.frame < 0 || marker.frame >= comp_duration(id)) fail(`MarkersValidUnique: ${id} marker frame ${marker.frame}`);
       if (seen.has(marker.frame)) fail(`MarkersValidUnique: ${id} marker ${marker.frame} twice`);
       if (marker.frame < previous) fail(`MarkersValidUnique: ${id} markers unsorted`);
-      if (!isText(marker.label) || [...marker.label].length > 80) fail(`MarkersValidUnique: ${id} marker label`);
+      if (typeof marker.label !== "string" || [...marker.label].length > S.MAX_MARKER_LABEL || !isPrintable(marker.label)) fail(`MarkersValidUnique: ${id} marker label`);
       seen.add(marker.frame);
       previous = marker.frame;
     }
@@ -375,6 +463,10 @@ const layerJson = (layer: S.StudioLayer): string => {
   return text;
 };
 const isColor = (text: string): boolean => S.parseColor(text) !== null;
+const isPrintable = (text: string): boolean => !Array.from(text).some((char) => { const code = char.charCodeAt(0); return code < 32 || (code >= 127 && code <= 159); });
+const isFill = (fill: unknown): boolean =>
+  typeof fill === "string" ? isColor(fill) : typeof fill === "object" && fill !== null && typeof (fill as S.StudioGradient).angle === "number" && Array.isArray((fill as S.StudioGradient).stops);
+const isImageSrc = (src: string): boolean => src.length <= S.MAX_IMAGE_SRC && !/^\//.test(src) && !/[\\:]/.test(src) && src.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..") && /\.(png|jpe?g|webp|gif|bmp)$/i.test(src);
 const isId = (id: string): boolean => id.length >= 1 && id.length <= 64 && Array.from(id).every((char) => char.charCodeAt(0) === 45 || char.charCodeAt(0) === 95 || (char.charCodeAt(0) >= 48 && char.charCodeAt(0) <= 57) || (char.charCodeAt(0) >= 65 && char.charCodeAt(0) <= 90) || (char.charCodeAt(0) >= 97 && char.charCodeAt(0) <= 122));
 const pick = (state: S.StudioState): string => json([layersOf(state).map(layerJson), state.selectedIds, markersOf(state)]);
 const snapshotJson = (snapshot: S.StudioSnapshot): string => json([snapshot.layers.map(layerJson), snapshot.selectedIds, snapshot.markers]);
@@ -474,7 +566,7 @@ function verifyCurve(walk: Walk, before: S.StudioState, action: S.StudioAction, 
           for (const key of ["left", "top", "scale", "rotation", "opacity"] as const) {
             if (Math.abs(a[key] - b[key]) > 1e-9) throw new Error(`${label}: ClipKeepsBaked ${key} of ${piece.id} at frame ${frame}: ${a[key]} vs ${b[key]}`);
           }
-        } else if (Math.abs(value(piece, prop, frame) - value(original, prop, frame)) > 1e-9) {
+        } else if (frame >= piece.from && frame < piece.from + piece.duration && Math.abs(value(piece, prop, frame) - value(original, prop, frame)) > 1e-9) {
           throw new Error(`${label}: ${linear ? "ClipKeepsCurve" : "ClipKeepsKeys"} ${prop} of ${piece.id} at frame ${frame}: ${value(piece, prop, frame)} vs ${value(original, prop, frame)}`);
         }
       }
@@ -627,11 +719,16 @@ const EMPTY_SIDECAR = '{"format":1,"compositions":{}}';
 const SMALL_SIDECAR = JSON.stringify({
   format: 1,
   compositions: {
-    main: { layers: [
-      { id: "layer-7", kind: "text", text: "Hi", from: 1, duration: 4, keyframes: { x: [{ frame: 0, value: 0, easing: "easeIn" }, { frame: 3, value: 9 }] }, transitionIn: { kind: "slideDown", duration: 2 } },
-      { id: "title", kind: "shape", shape: "star", width: 20, height: 20, locked: true, shadow: { color: "#00000080", blur: 2 }, transitionOut: { kind: "circleIris", duration: 3, easing: "spring" } },
-    ] },
-    second: { layers: [{ id: "badge-3", kind: "badge", text: "Go", duration: 2, from: 2 }] },
+    main: {
+      layers: [
+        { id: "layer-7", kind: "text", text: "Hi", from: 1, duration: 4, keyframes: { x: [{ frame: 0, value: 0, easing: "easeIn" }, { frame: 3, value: 9 }] }, transitionIn: { kind: "slideDown", duration: 2 } },
+        { id: "title", kind: "shape", shape: "star", width: 20, height: 20, locked: true, shadow: { color: "#00000080", blur: 2 }, transitionOut: { kind: "circleIris", duration: 3, easing: "spring" } },
+        { id: "layer-9", kind: "image", src: "assets/logo.png", fit: "cover", from: 1, duration: 4, x: 4, y: 4, width: 8, height: 8, radius: 2, blend: "screen", blur: 1, transitionIn: { kind: "fade", duration: 2 } },
+        { id: "layer-10", kind: "shape", shape: "rect", from: 0, duration: 6, x: 0, y: 0, width: 6, height: 6, fill: { angle: 45, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, backdropBlur: 2, starPoints: 7, text: "", keyframes: { scale: [{ frame: 0, value: 0.5, easing: "spring" }, { frame: 5, value: 1 }] } },
+      ],
+      markers: [{ frame: 2, label: "Intro" }, { frame: 5 }],
+    },
+    second: { layers: [{ id: "badge-3", kind: "badge", text: "Go", duration: 2, from: 2, fontFamily: "Comic Sans", fontStyle: "italic", textTransform: "uppercase", textDecoration: "underline", maxWidth: 40 }], markers: [{ frame: 1, label: "Second" }] },
   },
 });
 
@@ -727,18 +824,32 @@ function patch(rng: () => number): S.StudioLayerPatch {
     if (rng() < 0.4) record.lineHeight = wildNumber(rng);
     if (rng() < 0.4) record.align = rng() < 0.8 ? pickFrom(rng, ["left", "center", "right"]) : "justify";
     if (rng() < 0.4) record.color = rng() < 0.7 ? "#AABBCC80" : "red";
-    if (rng() < 0.4) record.fontFamily = rng() < 0.7 ? pickFrom(rng, S.STUDIO_FONT_FAMILIES) : "Comic Sans";
+    if (rng() < 0.4) record.fontFamily = rng() < 0.5 ? pickFrom(rng, S.STUDIO_FONT_FAMILIES) : rng() < 0.5 ? "Comic Sans" : rng() < 0.5 ? "x".repeat(41) : "bad\nfamily";
+    if (rng() < 0.4) record.fontStyle = rng() < 0.8 ? pickFrom(rng, S.FONT_STYLES) : "oblique";
+    if (rng() < 0.4) record.textTransform = rng() < 0.8 ? pickFrom(rng, S.TEXT_TRANSFORMS) : "title";
+    if (rng() < 0.4) record.textDecoration = rng() < 0.8 ? pickFrom(rng, S.DECORATIONS) : "blink";
+    if (rng() < 0.4) record.maxWidth = wildNumber(rng);
     return record;
   });
   maybe("box", () => {
     const record: Record<string, unknown> = {};
-    if (rng() < 0.6) record.fill = rng() < 0.4 ? null : rng() < 0.8 ? "#86AAFF" : "blue";
+    const fill = rng();
+    if (fill < 0.6) record.fill = fill < 0.2 ? null : fill < 0.4 ? "#86AAFF" : fill < 0.5 ? { angle: 90, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] } : fill < 0.55 ? { angle: 400, stops: [] } : "blue";
     if (rng() < 0.5) record.stroke = rng() < 0.4 ? null : "#00000040";
     if (rng() < 0.5) record.strokeWidth = wildNumber(rng);
     if (rng() < 0.5) record.radius = wildNumber(rng);
     return record;
   });
   maybe("shape", () => pickFrom(rng, SHAPES));
+  maybe("blend", () => (rng() < 0.8 ? pickFrom(rng, S.BLEND_MODES) : "dodge"));
+  maybe("blur", () => wildNumber(rng));
+  maybe("backdropBlur", () => wildNumber(rng));
+  maybe("src", () => (rng() < 0.5 ? "img/Logo.PNG" : rng() < 0.5 ? "/etc/x.png" : "x.svg"));
+  maybe("fit", () => (rng() < 0.8 ? pickFrom(rng, S.FITS) : "stretch"));
+  maybe("starPoints", () => wildNumber(rng));
+  maybe("starInner", () => wildNumber(rng));
+  maybe("headLength", () => wildNumber(rng));
+  maybe("headAngle", () => wildNumber(rng));
   maybe("padding", () => wildNumber(rng));
   maybe("shadow", () => {
     if (rng() < 0.3) return null;
@@ -826,6 +937,14 @@ const GENERATORS: Gen[] = [
 ];
 
 const breathe = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+// why: nsh stops a JS call that runs past 2000 ms, so the walk yields by elapsed time; a transition count lets a loaded machine outrun the budget.
+const CHUNK_MS = 250;
+type Pace = { resumedAt: number };
+async function settle(pace: Pace): Promise<void> {
+  if (Date.now() - pace.resumedAt < CHUNK_MS) return;
+  await breathe();
+  pace.resumedAt = Date.now();
+}
 
 counted("TLA_MODEL_CHECKER: every transition keeps every invariant", async () => {
   const walk: Walk = { counts: {}, transitions: 0, gestures: 0, pushes: 0, splits: 0, baked: 0, undoAfterUndo: 0 };
@@ -837,22 +956,22 @@ counted("TLA_MODEL_CHECKER: every transition keeps every invariant", async () =>
     seen.add(key);
     queue.push(state);
   };
+  const pace: Pace = { resumedAt: Date.now() };
+  const advance = (before: S.StudioState, action: S.StudioAction): Promise<S.StudioState> => settle(pace).then(() => step(walk, before, action));
   const bfsRng = mulberry32(1);
   let current = step(walk, smallState(), { type: "LOAD_COMPS", comps: [MAIN, SECOND] });
   enqueue(current);
   const bfsBudget = 12000;
   while (queue.length > 0 && walk.transitions < bfsBudget) {
-    if (walk.transitions % 2000 < 102) await breathe();
     current = queue.shift()!;
     for (let round = 0; round < 2; round++) {
       for (const gen of GENERATORS) {
         if (walk.transitions >= bfsBudget) break;
         const action = gen.make(current, bfsRng);
-        const next = step(walk, current, action);
-        enqueue(next);
+        enqueue(await advance(current, action));
       }
-      if (current.undoStack.length > 0) enqueue(step(walk, current, { type: "UNDO" }));
-      if (current.redoStack.length > 0) enqueue(step(walk, current, { type: "REDO" }));
+      if (current.undoStack.length > 0) enqueue(await advance(current, { type: "UNDO" }));
+      if (current.redoStack.length > 0) enqueue(await advance(current, { type: "REDO" }));
     }
   }
   const bfs = walk.transitions;
@@ -860,35 +979,34 @@ counted("TLA_MODEL_CHECKER: every transition keeps every invariant", async () =>
   let state = step(walk, smallState(), { type: "LOAD_COMPS", comps: [MAIN, SECOND] });
   const randomBudget = 50000;
   while (walk.transitions - bfs < randomBudget) {
-    if (walk.transitions % 2000 === 0) await breathe();
     const roll = rng();
     if (roll < 0.15) {
-      state = step(walk, state, { type: "UNDO" });
+      state = await advance(state, { type: "UNDO" });
     } else if (roll < 0.3) {
-      state = step(walk, state, { type: "REDO" });
+      state = await advance(state, { type: "REDO" });
     } else if (roll < 0.38 && state.gesture === null) {
       walk.gestures += 1;
       const before = state;
       const moves = 1 + Math.floor(rng() * 5);
-      state = step(walk, state, { type: "BEGIN_GESTURE" });
+      state = await advance(state, { type: "BEGIN_GESTURE" });
       let changed = false;
       for (let i = 0; i < moves; i++) {
         const previous = state;
-        state = step(walk, state, { type: "MOVE_SELECTED", dx: Math.round(rng() * 9) - 4, dy: Math.round(rng() * 9) - 4 });
+        state = await advance(state, { type: "MOVE_SELECTED", dx: Math.round(rng() * 9) - 4, dy: Math.round(rng() * 9) - 4 });
         changed = changed || state !== previous;
       }
-      if (state.gesture !== null) state = step(walk, state, { type: "END_GESTURE" });
+      if (state.gesture !== null) state = await advance(state, { type: "END_GESTURE" });
       const grew = state.undoStack.length - before.undoStack.length;
       const expected = changed ? 1 : 0;
       const restored = pick(S.reduceStudio(state, { type: "UNDO" })) === pick(before);
       if (grew !== expected || (expected === 1 && !restored)) {
         throw new Error(`gesture #${walk.gestures} pushed ${grew} snapshots (expected ${expected}) and UNDO ${restored ? "did" : "did not"} restore the pre-gesture state`);
       }
-      if (grew === 1) state = step(walk, state, { type: "UNDO" });
+      if (grew === 1) state = await advance(state, { type: "UNDO" });
       if (pick(state) !== pick(before)) throw new Error(`gesture #${walk.gestures}: the walk did not return to the pre-gesture state`);
     } else {
       const gen = GENERATORS[Math.floor(rng() * GENERATORS.length) % GENERATORS.length];
-      state = step(walk, state, gen.make(state, rng));
+      state = await advance(state, gen.make(state, rng));
     }
   }
   const random = walk.transitions - bfs;
@@ -993,8 +1111,8 @@ counted("UPDATE_LAYER clamps every field, skips locked and missing layers and me
   check(S.reduceStudio(next, { type: "UPDATE_LAYER", id: "d", patch: { x: 99 } })).toBe(next);
   check(S.reduceStudio(next, { type: "UPDATE_LAYER", id: "ghost", patch: { x: 99 } })).toBe(next);
   check(S.reduceStudio(next, { type: "UPDATE_LAYER", id: "a", patch: { x: a.x, opacity: a.opacity, text: { color: a.text?.color } } })).toBe(next);
-  const shaped = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "b", patch: { shape: "ellipse", box: { radius: 30, fill: "red", strokeWidth: 41 } } }))[1];
-  check(shaped.box).toEqual({ fill: "#86aaff", stroke: null, strokeWidth: 40, radius: null });
+  const shaped = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "b", patch: { shape: "ellipse", box: { radius: 30, fill: "red", strokeWidth: 500 } } }))[1];
+  check(shaped.box).toEqual({ fill: "#86aaff", stroke: null, strokeWidth: S.MAX_STROKE_WIDTH, radius: null });
   check(shaped.shape).toBe("ellipse");
   const backToRect = layersOf(S.reduceStudio(withLayers([shaped]), { type: "UPDATE_LAYER", id: "b", patch: { shape: "rect" } }))[0];
   check([backToRect.shape, backToRect.box?.radius]).toEqual(["rect", null]);
@@ -1003,13 +1121,13 @@ counted("UPDATE_LAYER clamps every field, skips locked and missing layers and me
   const rounded = layersOf(S.reduceStudio(withLayers([backToRect]), { type: "UPDATE_LAYER", id: "b", patch: { box: { radius: 12.6 } } }))[0];
   check(rounded.box?.radius).toBe(12.6);
   const padded = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "c", patch: { padding: 500, shadow: { color: "#000000", x: 1, y: 2, blur: 400 } } }))[2];
-  check([padded.padding, padded.shadow]).toEqual([200, { color: "#000000", x: 1, y: 2, blur: 100 }]);
+  check([padded.padding, padded.shadow]).toEqual([S.MAX_PADDING, { color: "#000000", x: 1, y: 2, blur: S.MAX_SHADOW_BLUR }]);
   const textPad = layersOf(S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { padding: 10 } }))[0];
   check(textPad.padding).toBeNull();
   const badShadow = S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { shadow: { color: "purple", x: 1, y: 2, blur: 3 } } });
   check(layersOf(badShadow)[0].shadow).toBeNull();
   const shrunk = layersOf(S.reduceStudio(withLayers([layer("a", "text", { keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 15, value: 1, easing: "linear" }] } })]), { type: "UPDATE_LAYER", id: "a", patch: { duration: 10 } }))[0];
-  check(shrunk.keyframes).toEqual({ x: Array.from({ length: 11 }, (_, f) => ({ frame: f, value: f / 15, easing: "linear" })) });
+  check(shrunk.keyframes).toEqual({ x: Array.from({ length: 10 }, (_, f) => ({ frame: f, value: f / 15, easing: "linear" })) });
   const huePatch = { y: [{ frame: 3, value: 2, easing: "spring" }, { frame: 1, value: 1, easing: "bounce" as S.StudioEasing }, { frame: 1, value: 5 } as unknown as S.Keyframe], hue: [] } as unknown as S.StudioKeyframes;
   const replaced = layersOf(S.reduceStudio(withLayers([shrunk]), { type: "UPDATE_LAYER", id: "a", patch: { keyframes: huePatch } }))[0];
   check(replaced.keyframes).toEqual({ y: [{ frame: 1, value: 5, easing: "linear" }, { frame: 3, value: 2, easing: "spring" }] });
@@ -1029,7 +1147,7 @@ counted("editing an animated property writes the keyframe at the playhead", () =
   const onKey = S.reduceStudio(S.reduceStudio(edited, { type: "SEEK", frame: 30 }), { type: "UPDATE_LAYER", id: "a", patch: { x: 400 } });
   check([layersOf(onKey)[0].keyframes.x, layersOf(onKey)[0].x, xAt(onKey, 30)]).toEqual([[{ frame: 0, value: 0, easing: "linear" }, { frame: 15, value: 200, easing: "linear" }, { frame: 30, value: 400, easing: "easeInOut" }], 400, 400]);
   const after = layersOf(S.reduceStudio(S.reduceStudio(withLayers([keyed]), { type: "SEEK", frame: 119 }), { type: "UPDATE_LAYER", id: "a", patch: { x: 7 } }))[0];
-  check([after.keyframes.x!.at(-1), after.keyframes.x!.length]).toEqual([{ frame: 40, value: 7, easing: "linear" }, 3]);
+  check([after.keyframes.x!.at(-1), after.keyframes.x!.length]).toEqual([{ frame: 39, value: 7, easing: "linear" }, 3]);
   check(S.reduceStudio(edited, { type: "UPDATE_LAYER", id: "a", patch: { x: 200 } })).toBe(edited);
   const plain = layersOf(S.reduceStudio(withLayers([layer("p")]), { type: "UPDATE_LAYER", id: "p", patch: { x: 50 } }))[0];
   check([plain.x, plain.keyframes]).toEqual([50, {}]);
@@ -1042,7 +1160,7 @@ counted("editing an animated property writes the keyframe at the playhead", () =
   check([nudged.keyframes.x![1], xAt(withLayers([nudged]), 30)]).toEqual([{ frame: 30, value: 310, easing: "easeInOut" }, 310]);
   const resized = layersOf(S.reduceStudio(S.reduceStudio(withLayers([keyed], { selectedIds: ["a"] }), { type: "SEEK", frame: 15 }), { type: "RESIZE_LAYER", id: "a", x: 20, y: 30, width: 100, height: 50 }))[0];
   check([resized.keyframes.x![1], resized.y, resized.keyframes.y, resized.width, resized.height]).toEqual([{ frame: 15, value: 20, easing: "linear" }, 30, undefined, 100, 50]);
-  const spun = layer("r", "shape", { duration: 40, keyframes: { rotation: [{ frame: 0, value: 0, easing: "linear" }, { frame: 40, value: 90, easing: "spring" }] } });
+  const spun = layer("r", "shape", { duration: 41, keyframes: { rotation: [{ frame: 0, value: 0, easing: "linear" }, { frame: 40, value: 90, easing: "spring" }] } });
   const rotated = layersOf(S.reduceStudio(S.reduceStudio(withLayers([spun]), { type: "SEEK", frame: 20 }), { type: "ROTATE_LAYER", id: "r", rotation: 380 }))[0];
   check([rotated.keyframes.rotation![1], rotated.rotation, S.evalLayerAtFrame(rotated, 20, comp)?.rotation]).toEqual([{ frame: 20, value: 20, easing: "linear" }, 20, 20]);
   const aligned = layersOf(S.reduceStudio(S.reduceStudio(withLayers([keyed], { selectedIds: ["a"] }), { type: "SEEK", frame: 10 }), { type: "ALIGN_SELECTED", edge: "right" }))[0];
@@ -1050,8 +1168,8 @@ counted("editing an animated property writes the keyframe at the playhead", () =
   const helper = S.setAnimated(keyed, "x", 75, 9.6);
   check([helper.x, helper.keyframes.x![1]]).toEqual([75, { frame: 10, value: 75, easing: "linear" }]);
   check([S.setAnimated(layer("p"), "x", 5, 3).x, S.setAnimated(layer("p"), "x", 5, 3).keyframes]).toEqual([5, {}]);
-  const full = layer("f", "shape", { duration: 200, keyframes: { x: Array.from({ length: S.MAX_KEYFRAMES }, (_, i) => ({ frame: i, value: i, easing: "linear" as const })) } });
-  check(S.setAnimated(full, "x", 9, 150)).toBe(full);
+  const full = layer("f", "shape", { duration: 600, keyframes: { x: Array.from({ length: S.MAX_KEYFRAMES }, (_, i) => ({ frame: i, value: i, easing: "linear" as const })) } });
+  check(S.setAnimated(full, "x", 9, 550)).toBe(full);
   check(S.setAnimated(full, "x", 9, 30).keyframes.x![30]).toEqual({ frame: 30, value: 9, easing: "linear" });
 });
 
@@ -1106,7 +1224,7 @@ counted("COPY_SELECTED fills the clipboard without undo and PASTE_CLIPBOARD appe
 });
 
 counted("pasting or duplicating again stacks each copy 16 px past the last, and copying resets the stack", () => {
-  const keyed = layer("a", "shape", { x: 100, y: 50, duration: 60, keyframes: { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 60, value: 300, easing: "linear" }] } });
+  const keyed = layer("a", "shape", { x: 100, y: 50, duration: 60, keyframes: { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 59, value: 300, easing: "linear" }] } });
   const base = withLayers([keyed], { selectedIds: ["a"] });
   check(base.copies).toBe(0);
   const pasted = S.reduceStudio(S.reduceStudio(base, { type: "COPY_SELECTED" }), { type: "PASTE_CLIPBOARD" });
@@ -1291,7 +1409,7 @@ counted("editing an animated property writes the keyframe at the playhead", () =
 counted("split and trim resample eased keyframes exactly at every frame", () => {
   const source = layer("a", "text", {
     duration: 60,
-    keyframes: { x: [{ frame: 0, value: 100, easing: "easeInOut" }, { frame: 60, value: 500, easing: "linear" }] },
+    keyframes: { x: [{ frame: 0, value: 100, easing: "easeInOut" }, { frame: 59, value: 500, easing: "linear" }] },
   });
   const base = withLayers([source]);
   const before = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(base)[0], frame, REEL)?.left;
@@ -1304,10 +1422,11 @@ counted("split and trim resample eased keyframes exactly at every frame", () => 
   for (let frame = 15; frame < 60; frame++) expectClose(S.evalLayerAtFrame(layersOf(trimStart)[0], frame, REEL)?.left ?? Number.NaN, before(frame) ?? Number.NaN, `trim start ${frame}`);
   const trimEnd = S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 45 });
   for (let frame = 0; frame < 45; frame++) expectClose(S.evalLayerAtFrame(layersOf(trimEnd)[0], frame, REEL)?.left ?? Number.NaN, before(frame) ?? Number.NaN, `trim end ${frame}`);
-  const long = withLayers([layer("b", "text", { duration: 200, keyframes: { x: [{ frame: 0, value: 0, easing: "easeOut" }, { frame: 200, value: 400, easing: "linear" }] } })]);
-  const cutLong = S.reduceStudio(long, { type: "SPLIT_CLIP_AT", id: "b", frame: 100 });
+  const long = withLayers([layer("b", "text", { duration: 1200, keyframes: { x: [{ frame: 0, value: 0, easing: "easeOut" }, { frame: 1199, value: 400, easing: "linear" }] } })]);
+  const cutLong = S.reduceStudio(long, { type: "SPLIT_CLIP_AT", id: "b", frame: 600 });
+  check([layersOf(cutLong)[0].keyframes.x?.length, layersOf(cutLong)[1].keyframes.x?.length]).toEqual([2, 2]);
   check(layersOf(cutLong)[0].keyframes.x?.length).toBeLessThanOrEqual(S.MAX_KEYFRAMES);
-  expectClose(S.evalLayerAtFrame(layersOf(cutLong)[1], 100, REEL)?.left ?? Number.NaN, S.evalLayerAtFrame(layersOf(long)[0], 100, REEL)?.left ?? Number.NaN, "a segment too long to resample is still continuous at the cut");
+  expectClose(S.evalLayerAtFrame(layersOf(cutLong)[1], 600, REEL)?.left ?? Number.NaN, S.evalLayerAtFrame(layersOf(long)[0], 600, REEL)?.left ?? Number.NaN, "a segment too long to resample is still continuous at the cut");
 });
 
 counted("a split inside a transition window bakes the transition into keyframes", () => {
@@ -1346,7 +1465,7 @@ counted("a split inside a transition window bakes the transition into keyframes"
   check([layersOf(wipeSplit)[0].transitionIn?.kind, layersOf(wipeSplit)[0].keyframes.opacity]).toEqual(["wipe", undefined]);
 });
 
-counted("a baked transition settles at its last frame, and a long bakeable transition is baked with at most 64 samples", () => {
+counted("a baked transition settles at its last frame, and a long bakeable transition is baked with at most MAX_KEYFRAMES samples", () => {
   const fade = layer("a", "text", { duration: 60, transitionIn: { kind: "fade", duration: 20, easing: "linear" } });
   const base = withLayers([fade]);
   const opacityBefore = (frame: number): number | undefined => S.evalLayerAtFrame(layersOf(base)[0], frame, REEL)?.opacity;
@@ -1419,7 +1538,7 @@ counted("a trim that shortens a clip below its transition window bakes the trans
 });
 
 counted("duplicate and paste offset a keyframed copy by 16 px at every frame", () => {
-  const keyed = layer("a", "shape", { duration: 60, keyframes: { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 60, value: 700, easing: "linear" }] } });
+  const keyed = layer("a", "shape", { duration: 60, keyframes: { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 59, value: 700, easing: "linear" }] } });
   const base = withLayers([keyed], { selectedIds: ["a"] });
   const copy = layersOf(S.reduceStudio(base, { type: "DUPLICATE_SELECTED" }))[1];
   for (const frame of [0, 30, 59]) {
@@ -1524,7 +1643,7 @@ counted("extending a clip keeps its out transition at the new end, and shortenin
   const trimmed = layersOf(extended)[0];
   check([trimmed.duration, trimmed.transitionOut]).toEqual([60, fadeOut]);
   const to56 = layersOf(S.reduceStudio(extended, { type: "TRIM_CLIP_END", id: "a", end: 56 }))[0];
-  check([to56.duration, to56.transitionOut, to56.keyframes.opacity?.map((keyframe) => [keyframe.frame, keyframe.value])]).toEqual([56, null, [[52, 1], [53, 0.875], [54, 0.75], [55, 0.625], [56, 0.5]]]);
+  check([to56.duration, to56.transitionOut, to56.keyframes.opacity?.map((keyframe) => [keyframe.frame, keyframe.value])]).toEqual([56, null, [[52, 1], [53, 0.875], [54, 0.75], [55, 0.625]]]);
   const to20 = layersOf(S.reduceStudio(extended, { type: "TRIM_CLIP_END", id: "a", end: 20 }))[0];
   check([to20.duration, to20.transitionOut, to20.keyframes.opacity, S.evalLayerAtFrame(to20, 19, REEL)?.opacity]).toEqual([20, null, undefined, 1]);
   const slide = layer("s", "shape", { y: 324, duration: 30, transitionOut: { kind: "slideUp", duration: 8, easing: "linear" } });
@@ -1598,7 +1717,7 @@ counted("a pasted clip lands inside the composition, with its keyframes and tran
   const keyedCopied = S.reduceStudio(withLayers([keyed], { comps: [REEL, STILL, tiny], selectedIds: ["k"] }), { type: "COPY_SELECTED" });
   const pasted = layersOf(S.reduceStudio(S.reduceStudio(keyedCopied, { type: "SWITCH_COMP", id: "tiny" }), { type: "PASTE_CLIPBOARD" }))[0];
   const frames = pasted.keyframes.x?.map((keyframe) => keyframe.frame) ?? [];
-  check([pasted.from, pasted.duration, frames, new Set(frames).size === frames.length, frames.every((frame) => frame <= 11)]).toEqual([19, 11, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], true, true]);
+  check([pasted.from, pasted.duration, frames, new Set(frames).size === frames.length, frames.every((frame) => frame < 11)]).toEqual([19, 11, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], true, true]);
   check([pasted.transitionIn, pasted.transitionOut]).toEqual([{ kind: "fade", duration: 4, easing: "easeOut" }, null]);
   const left = (item: S.StudioLayer, frame: number): number => S.evalLayerAtFrame(item, frame, comp)?.left ?? Number.NaN;
   check([1, 5, 10].map((local) => left(pasted, 19 + local) - left(keyed, 19 + local))).toEqual([16, 16, 16]);
@@ -1646,17 +1765,17 @@ counted("a clip pasted into a shorter composition is cut like TRIM_CLIP_END, so 
   check([titlePiece.duration, titlePiece.transitionOut, Object.keys(titlePiece.keyframes)]).toEqual([30, null, []]);
   check([24, 28, 29].map((frame) => at(titlePiece, frame))).toEqual([[1, 0], [1, 0], [1, 0]]);
   drawsLikeTheSource(titlePiece, title, "title");
-  const keyed = { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 40, value: 500, easing: "linear" }] };
-  const clip = layer("clip", "shape", { from: 10, duration: 40, y: 324, keyframes: keyed, transitionOut: { kind: "slideUp", duration: 12, easing: "linear" } });
+  const keyed = { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 39, value: 500, easing: "linear" }] };
+  const clip = layer("clip", "shape", { from: 10, duration: 41, y: 324, keyframes: { x: [{ frame: 0, value: 100, easing: "linear" }, { frame: 40, value: 500, easing: "linear" }] }, transitionOut: { kind: "slideUp", duration: 12, easing: "linear" } });
   const clipPiece = pasteInto(clip);
   check([clipPiece.from, clipPiece.duration, clipPiece.transitionOut, Object.keys(clipPiece.keyframes)]).toEqual([10, 20, null, ["x"]]);
-  check(clipPiece.keyframes.x?.map((keyframe) => [keyframe.frame, keyframe.value])).toEqual(Array.from({ length: 21 }, (_, frame) => [frame, 116 + 10 * frame]));
+  check(clipPiece.keyframes.x?.map((keyframe) => [keyframe.frame, keyframe.value])).toEqual(Array.from({ length: 20 }, (_, frame) => [frame, 116 + 10 * frame]));
   check([20, 25, 29].map((frame) => S.evalLayerAtFrame(clipPiece, frame, comp)?.top)).toEqual([340, 340, 340]);
   drawsLikeTheSource(clipPiece, clip, "clip");
   const straddle = layer("straddle", "shape", { from: 10, duration: 40, y: 324, keyframes: keyed, transitionOut: { kind: "slideUp", duration: 22, easing: "linear" } });
   const straddlePiece = pasteInto(straddle);
   check([straddlePiece.from, straddlePiece.duration, straddlePiece.transitionOut, Object.keys(straddlePiece.keyframes)]).toEqual([10, 20, null, ["x", "y", "opacity"]]);
-  check([straddlePiece.keyframes.y?.map((keyframe) => keyframe.frame), straddlePiece.keyframes.opacity?.map((keyframe) => keyframe.value)]).toEqual([[18, 19, 20], [1, 1, 1]]);
+  check([straddlePiece.keyframes.y?.map((keyframe) => keyframe.frame), straddlePiece.keyframes.opacity?.map((keyframe) => keyframe.value)]).toEqual([[18, 19], [1, 1]]);
   drawsLikeTheSource(straddlePiece, straddle, "straddle");
   const fitted = layer("fitted", "shape", { from: 0, duration: 30, transitionIn: { kind: "wipe", duration: 6, easing: "linear" }, transitionOut: { kind: "blur", duration: 8, easing: "linear" } });
   const fittedPiece = pasteInto(fitted);
@@ -1683,14 +1802,14 @@ counted("SPLIT_CLIP_AT conserves the clip and divides keyframes and transitions"
     name: "Clip",
     transitionIn: { kind: "fade", duration: 5, easing: "linear" },
     transitionOut: { kind: "wipe", duration: 6, easing: "spring" },
-    keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 20, value: 40, easing: "easeOut" }, { frame: 30, value: 60, easing: "linear" }], opacity: [{ frame: 25, value: 0.5, easing: "linear" }] },
+    keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 20, value: 40, easing: "easeOut" }, { frame: 29, value: 58, easing: "linear" }], opacity: [{ frame: 25, value: 0.5, easing: "linear" }] },
   });
   const base = withLayers([layer("z"), source, layer("q")], { nextId: 9 });
   const next = S.reduceStudio(base, { type: "SPLIT_CLIP_AT", id: "a", frame: 30 });
   check(layersOf(next).map((item) => [item.id, item.name, item.from, item.duration])).toEqual([["z", "z", 0, 20], ["a", "Clip", 10, 20], ["layer-9", "Clip 2", 30, 10], ["q", "q", 0, 20]]);
   const [left, right] = [layersOf(next)[1], layersOf(next)[2]];
-  check(left.keyframes).toEqual({ x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 20, value: 40, easing: "easeOut" }], opacity: [{ frame: 0, value: 0.5, easing: "linear" }] });
-  check(right.keyframes).toEqual({ x: [{ frame: 0, value: 40, easing: "easeOut" }, { frame: 10, value: 60, easing: "linear" }], opacity: [{ frame: 5, value: 0.5, easing: "linear" }] });
+  check(left.keyframes).toEqual({ x: Array.from({ length: 20 }, (_, frame) => ({ frame, value: 2 * frame, easing: "linear" })), opacity: [{ frame: 0, value: 0.5, easing: "linear" }] });
+  check(right.keyframes).toEqual({ x: [{ frame: 0, value: 40, easing: "easeOut" }, { frame: 9, value: 58, easing: "linear" }], opacity: [{ frame: 5, value: 0.5, easing: "linear" }] });
   check([left.transitionIn, left.transitionOut, right.transitionIn, right.transitionOut]).toEqual([
     { kind: "fade", duration: 5, easing: "linear" }, null, null, { kind: "wipe", duration: 6, easing: "spring" },
   ]);
@@ -1721,7 +1840,7 @@ counted("TRIM_CLIP_START, TRIM_CLIP_END and MOVE_CLIP clamp and keep keyframes i
   const end = layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 25 }))[0];
   check([end.from, end.duration]).toEqual([10, 15]);
   check(end.keyframes).toEqual({
-    x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 10, value: 1, easing: "linear" }, ...Array.from({ length: 5 }, (_, i) => ({ frame: 11 + i, value: 1 + (i + 1) / 19, easing: "linear" as const }))],
+    x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 10, value: 1, easing: "linear" }, ...Array.from({ length: 4 }, (_, i) => ({ frame: 11 + i, value: 1 + (i + 1) / 19, easing: "linear" as const }))],
     y: [{ frame: 0, value: 9, easing: "linear" }],
   });
   check(layersOf(S.reduceStudio(base, { type: "TRIM_CLIP_END", id: "a", end: 500 }))[0]).toMatchObject({ from: 10, duration: 110 });
@@ -1736,7 +1855,7 @@ counted("TRIM_CLIP_START, TRIM_CLIP_END and MOVE_CLIP clamp and keep keyframes i
 });
 
 counted("split and trim resample every frame of the cut segments so both pieces keep animating exactly; a segment too long to resample bakes the cut value", () => {
-  const linear = layer("a", "shape", { duration: 30, keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 30, value: 300, easing: "linear" }] } });
+  const linear = layer("a", "shape", { duration: 31, keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }, { frame: 30, value: 300, easing: "linear" }] } });
   const xAt = (piece: S.StudioLayer, frame: number): number => S.sample(piece.keyframes.x, frame - piece.from, piece.x);
   const [left, right] = layersOf(S.reduceStudio(withLayers([linear]), { type: "SPLIT_CLIP_AT", id: "a", frame: 15 }));
   const ramp = (from: number, count: number, step: number): S.Keyframe[] => Array.from({ length: count }, (_, f) => ({ frame: f, value: from + f * step, easing: "linear" as const }));
@@ -1744,23 +1863,23 @@ counted("split and trim resample every frame of the cut segments so both pieces 
     if (list === undefined || list.length !== expected.length) return false;
     return list.every((keyframe, index) => keyframe.frame === expected[index].frame && keyframe.easing === "linear" && Math.abs(keyframe.value - expected[index].value) < 1e-9);
   };
-  check(matchesRamp(left.keyframes.x, ramp(0, 16, 10))).toBe(true);
+  check(matchesRamp(left.keyframes.x, ramp(0, 15, 10))).toBe(true);
   check(matchesRamp(right.keyframes.x, ramp(150, 16, 10))).toBe(true);
   for (const [frame, value] of [[0, 0], [7, 70], [14, 140]] as const) expectClose(xAt(left, frame), value, `left ${frame}`);
   for (const [frame, value] of [[15, 150], [22, 220], [30, 300]] as const) expectClose(xAt(right, frame), value, `right ${frame}`);
   const start = layersOf(S.reduceStudio(withLayers([linear]), { type: "TRIM_CLIP_START", id: "a", from: 10 }))[0];
-  check([start.from, start.duration, matchesRamp(start.keyframes.x, ramp(100, 21, 10))]).toEqual([10, 20, true]);
+  check([start.from, start.duration, matchesRamp(start.keyframes.x, ramp(100, 21, 10))]).toEqual([10, 21, true]);
   check(xAt(start, 10)).toBe(100);
   const end = layersOf(S.reduceStudio(withLayers([linear]), { type: "TRIM_CLIP_END", id: "a", end: 20 }))[0];
-  check([end.duration, matchesRamp(end.keyframes.x, ramp(0, 21, 10))]).toEqual([20, true]);
+  check([end.duration, matchesRamp(end.keyframes.x, ramp(0, 20, 10))]).toEqual([20, true]);
   check(xAt(end, 19)).toBe(190);
   const shorter = layersOf(S.reduceStudio(withLayers([linear]), { type: "UPDATE_LAYER", id: "a", patch: { duration: 12 } }))[0];
   check([shorter.duration, shorter.keyframes.x![1]]).toEqual([12, { frame: 1, value: 10, easing: "linear" }]);
-  const eased = layer("e", "shape", { from: 5, duration: 30, keyframes: { x: [{ frame: 0, value: 0, easing: "easeIn" }, { frame: 30, value: 300, easing: "linear" }], opacity: [{ frame: 10, value: 0.5, easing: "linear" }] } });
+  const eased = layer("e", "shape", { from: 5, duration: 31, keyframes: { x: [{ frame: 0, value: 0, easing: "easeIn" }, { frame: 30, value: 300, easing: "linear" }], opacity: [{ frame: 10, value: 0.5, easing: "linear" }] } });
   const [eLeft, eRight] = layersOf(S.reduceStudio(withLayers([eased]), { type: "SPLIT_CLIP_AT", id: "e", frame: 20 }));
   const cutValue = 300 * S.ease("easeIn", 0.5);
   check([eLeft.keyframes.x!.at(-1), eRight.keyframes.x![0]]).toEqual([
-    { frame: 15, value: cutValue, easing: "linear" },
+    { frame: 14, value: 300 * S.ease("easeIn", 14 / 30), easing: "linear" },
     { frame: 0, value: cutValue, easing: "linear" },
   ]);
   check(xAt(eRight, 20)).toBe(cutValue);
@@ -1777,10 +1896,10 @@ counted("split and trim resample every frame of the cut segments so both pieces 
   const [lLeft, lRight] = layersOf(S.reduceStudio(withLayers([late]), { type: "SPLIT_CLIP_AT", id: "l", frame: 15 }));
   check(lLeft.keyframes.x).toEqual([{ frame: 0, value: 50, easing: "linear" }]);
   check(lRight.keyframes.x).toEqual([{ frame: 5, value: 50, easing: "linear" }, { frame: 15, value: 80, easing: "linear" }]);
-  const capped = layer("c", "shape", { duration: 80, keyframes: { x: Array.from({ length: S.MAX_KEYFRAMES }, (_, i) => ({ frame: i, value: i, easing: "linear" as const })) } });
+  const capped = layer("c", "shape", { duration: 600, keyframes: { x: Array.from({ length: S.MAX_KEYFRAMES }, (_, i) => ({ frame: i, value: i, easing: "linear" as const })) } });
   const [cappedLeft, cappedRight] = layersOf(S.reduceStudio(withLayers([capped]), { type: "SPLIT_CLIP_AT", id: "c", frame: 40 }));
-  check([cappedLeft.keyframes.x!.length, cappedLeft.keyframes.x!.at(-1), cappedRight.keyframes.x![0]]).toEqual([41, { frame: 40, value: 40, easing: "linear" }, { frame: 0, value: 40, easing: "linear" }]);
-  check(layersOf(S.reduceStudio(S.reduceStudio(withLayers([capped]), { type: "TRIM_CLIP_START", id: "c", from: 30 }), { type: "TRIM_CLIP_END", id: "c", end: 32 }))[0].keyframes.x!.length).toBe(3);
+  check([cappedLeft.keyframes.x!.length, cappedLeft.keyframes.x!.at(-1), cappedRight.keyframes.x![0]]).toEqual([40, { frame: 39, value: 39, easing: "linear" }, { frame: 0, value: 40, easing: "linear" }]);
+  check(layersOf(S.reduceStudio(S.reduceStudio(withLayers([capped]), { type: "TRIM_CLIP_START", id: "c", from: 30 }), { type: "TRIM_CLIP_END", id: "c", end: 32 }))[0].keyframes.x!.length).toBe(2);
 });
 
 counted("SET_KEYFRAME, DELETE_KEYFRAME and SET_KEYFRAME_EASING keep each property sorted and unique", () => {
@@ -1792,15 +1911,18 @@ counted("SET_KEYFRAME, DELETE_KEYFRAME and SET_KEYFRAME_EASING keep each propert
   check([third.dirty, third.undoStack.length]).toEqual([true, 3]);
   check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "x", frame: 15, value: 50, easing: "spring" })).toBe(third);
   const clamped = layersOf(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "opacity", frame: 99, value: 4 }))[0];
-  check(clamped.keyframes.opacity).toEqual([{ frame: 20, value: 1, easing: "linear" }]);
+  check(clamped.keyframes.opacity).toEqual([{ frame: 19, value: 1, easing: "linear" }]);
   check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "scale", frame: 1, value: 0 })).toBe(third);
+  check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "scale", frame: 1, value: 0.009 })).toBe(third);
+  check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "scale", frame: 1, value: 101 })).toBe(third);
   check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "x", frame: Number.NaN, value: 1 })).toBe(third);
   check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "a", prop: "hue" as S.KeyframeProp, frame: 1, value: 1 })).toBe(third);
   check(S.reduceStudio(third, { type: "SET_KEYFRAME", id: "b", prop: "x", frame: 1, value: 1 })).toBe(third);
-  let capped = withLayers([layer("a", "text", { duration: 120 })]);
-  for (let i = 0; i < 80; i++) capped = S.reduceStudio(capped, { type: "SET_KEYFRAME", id: "a", prop: "y", frame: i, value: i });
+  let capped = withLayers([layer("a", "text", { duration: 1000 })]);
+  for (let i = 0; i < S.MAX_KEYFRAMES; i++) capped = S.reduceStudio(capped, { type: "SET_KEYFRAME", id: "a", prop: "y", frame: i, value: i });
   const cappedY = layersOf(capped)[0].keyframes.y!;
   check([cappedY.length, cappedY[cappedY.length - 1].frame]).toEqual([S.MAX_KEYFRAMES, S.MAX_KEYFRAMES - 1]);
+  check(S.reduceStudio(capped, { type: "SET_KEYFRAME", id: "a", prop: "y", frame: 5000, value: 1 })).toBe(capped);
   const eased = layersOf(S.reduceStudio(third, { type: "SET_KEYFRAME_EASING", id: "a", prop: "x", frame: 3, easing: "easeOut" }))[0];
   check(eased.keyframes.x?.[0].easing).toBe("easeOut");
   check(S.reduceStudio(third, { type: "SET_KEYFRAME_EASING", id: "a", prop: "x", frame: 4, easing: "easeOut" })).toBe(third);
@@ -1990,7 +2112,7 @@ counted("LOAD_SIDECAR fills the comps that the sidecar names, clears the stacks 
   const base = S.reduceStudio(S.reduceStudio(studio({ frame: 20 }), { type: "ADD_LAYER", kind: "text" }), { type: "MARK_SAVED" });
   check(base.dirty).toBe(false);
   const loaded = S.reduceStudio(base, { type: "LOAD_SIDECAR", json: FIXTURE });
-  check([loaded.documents.reel.layers.length, loaded.documents.still.layers.length, loaded.documents.reel.markers]).toEqual([6, 1, []]);
+  check([loaded.documents.reel.layers.length, loaded.documents.still.layers.length, loaded.documents.reel.markers]).toEqual([6, 1, [{ frame: 12, label: "Intro" }, { frame: 50, label: "" }]]);
   check([loaded.selectedIds, loaded.undoStack, loaded.redoStack, loaded.dirty, loaded.nextId, loaded.frame]).toEqual([[], [], [], false, 1, 20]);
   const partial = S.reduceStudio(studio(), { type: "LOAD_SIDECAR", json: { format: 1, compositions: { still: { layers: [{ id: "layer-41", kind: "badge", text: "X" }] } } } });
   check([partial.documents.still.layers[0].id, partial.documents.reel.layers.length, partial.nextId]).toEqual(["layer-41", 0, 42]);
@@ -2132,17 +2254,18 @@ counted("evalLayerAtFrame places the fixture layers as computed by hand", () => 
   expectClose(title5.opacity, 0.5, "title 5 opacity");
   const title20 = at("title", 20)!;
   check([title20.left, title20.top, title20.opacity]).toEqual([120, 60, 1]);
-  const title39 = at("title", 39)!;
-  expectClose(title39.left, 188.59, "title 39 left");
-  expectClose(title39.top, 60, "title 39 top");
-  expectClose(title39.opacity, 0.0078125, "title 39 opacity");
+  const title38 = at("title", 38)!;
+  expectClose(title38.left, 120 + 80 * (18 / 19) ** 3, "title 38 left");
+  expectClose(at("title", 39)!.left, 200, "title 39 rests on its last keyframe");
+  expectClose(title38.top, 60, "title 38 top");
+  expectClose(title38.opacity, 0.5 ** 3 / 2, "title 38 opacity");
   check(at("title", 0)).toBeNull();
   check(at("title", 40)).toBeNull();
   check(at("title", -1)).toBeNull();
   const bar5 = at("shape-1", 15)!;
   expectClose(bar5.top, 500 - 0.125 * 524, "bar slides in from above");
   expectClose(bar5.left, 20, "bar left");
-  expectClose(bar5.rotation, 7.5, "bar rotation");
+  expectClose(bar5.rotation, (45 * 5) / 29, "bar rotation");
   expectClose(bar5.opacity, 0.9, "bar opacity");
   const bar25 = at("shape-1", 35)!;
   expectClose(bar25.left, 20 - 0.875 * 320, "bar leaves to the left");
@@ -2180,16 +2303,16 @@ counted("the fixture parses, round-trips through the sidecar and serialises to i
   check(parsed.reel.layers[0].keyframes.x).toEqual([
     { frame: 0, value: 40, easing: "easeOut" },
     { frame: 20, value: 120, easing: "easeIn" },
-    { frame: 40, value: 200, easing: "linear" },
+    { frame: 39, value: 200, easing: "linear" },
   ]);
   check(parsed.reel.layers[2].transitionIn).toEqual({ kind: "slideDown", duration: 10, easing: "easeOut" });
   check(parsed.reel.layers[2].transitionOut).toEqual({ kind: "slideRight", duration: 10, easing: "easeOut" });
-  check(parsed.reel.layers[0].text).toEqual({ text: "Reel", fontFamily: "Space Grotesk", fontSize: 64, fontWeight: 700, letterSpacing: -1, lineHeight: 1.1, align: "left", color: "#ffffff" });
+  check(parsed.reel.layers[0].text).toEqual({ text: "Reel", fontFamily: "Space Grotesk", fontSize: 64, fontWeight: 700, letterSpacing: -1, lineHeight: 1.1, align: "left", color: "#ffffff", fontStyle: "normal", textTransform: "none", textDecoration: "none", maxWidth: null });
   check(parsed.reel.layers[0].shadow).toBeNull();
   check(parsed.reel.layers[3].box).toEqual({ fill: "#34d399", stroke: null, strokeWidth: 0, radius: null });
   check(parsed.reel.layers[4].box).toMatchObject({ stroke: "#a78bfa", strokeWidth: 4 });
   check(parsed.reel.layers[5]).toMatchObject({ locked: true, opacity: 0.6, text: { fontWeight: 500 } });
-  check(parsed.reel.markers).toEqual([]);
+  check(parsed.reel.markers).toEqual([{ frame: 12, label: "Intro" }, { frame: 50, label: "" }]);
   check(parsed.still.layers[0]).toMatchObject({ id: "pill", shape: "ellipse", duration: 30, box: { fill: "#86aaff", stroke: null, strokeWidth: 0, radius: null } });
   const state = fixtureState();
   const canonical = S.canonicalSidecarJson(state);
@@ -2204,6 +2327,10 @@ counted("the fixture parses, round-trips through the sidecar and serialises to i
   const object = S.serializeStudioSidecar(state);
   check(object.format).toBe(1);
   check(Object.keys(object.compositions)).toEqual(["reel", "still"]);
+  check(object.compositions.reel.markers).toEqual([{ frame: 12, label: "Intro" }, { frame: 50, label: "" }]);
+  check(Object.keys(object.compositions.still)).toEqual(["layers"]);
+  check(Object.keys(JSON.parse(text).compositions.reel)).toEqual(["layers", "markers"]);
+  check(markersOf(S.reduceStudio(studio(), { type: "LOAD_SIDECAR", json: text }))).toEqual(parsed.reel.markers);
   check(json(S.serializeLayer(parsed.reel.layers[0]))).toBe(json(S.serializeLayer(reparsed.reel.layers[0])));
   const title = S.serializeLayer(parsed.reel.layers[0]);
   check(Object.keys(title)).toEqual(["id", "kind", "name", "visible", "locked", "from", "duration", "x", "y", "width", "height", "rotation", "opacity", "scale", "shadow", "keyframes", "transitionIn", "transitionOut", "text", "fontFamily", "fontSize", "fontWeight", "letterSpacing", "lineHeight", "align", "color"]);
@@ -2224,47 +2351,93 @@ counted("parse rejects every violation naming the field, as Rust does", () => {
     [{ layers: {} }, "document.layers"],
     [[], "document must be a JSON object"],
     [{ layers: [{ id: "l_1", kind: "text", colour: "#fff" }] }, "layers[0].colour is not a layer field"],
-    [{ layers: [{ id: "l_1", kind: "label" }] }, 'layers[0].kind must be text, shape or badge, got "label"'],
-    [{ layers: [{ id: "l_1" }] }, "layers[0].kind must be text, shape or badge"],
+    [{ layers: [{ id: "l_1", kind: "label" }] }, 'layers[0].kind must be text, shape, badge or image, got "label"'],
+    [{ layers: [{ id: "l_1" }] }, "layers[0].kind must be text, shape, badge or image"],
     [{ layers: [{ kind: "text" }] }, "layers[0].id is required"],
     [{ layers: [{ id: "bad id!", kind: "text" }] }, "layers[0].id may use letters, digits, _ and - only"],
     [{ layers: [{ id: "l_1", kind: "text" }, { id: "l_1", kind: "shape", shape: "rect" }] }, 'layers[1].id "l_1" is used by an earlier layer'],
     [{ layers: [{ id: "l_1", kind: "text", opacity: 1.5 }] }, "layers[0].opacity must be between 0 and 1, got 1.5"],
     [{ layers: [{ id: "l_1", kind: "text", opacity: -0.1 }] }, "layers[0].opacity must be between 0 and 1, got -0.1"],
-    [{ layers: [{ id: "l_1", kind: "text", scale: 0 }] }, "layers[0].scale must be above 0, got 0"],
+    [{ layers: [{ id: "l_1", kind: "text", scale: 0 }] }, "layers[0].scale must be between 0.01 and 100, got 0"],
+    [{ layers: [{ id: "l_1", kind: "text", scale: 100.5 }] }, "layers[0].scale must be between 0.01 and 100, got 100.5"],
     [{ layers: [{ id: "l_1", kind: "text", width: 0 }] }, "layers[0].width must be above 0, got 0"],
     [{ layers: [{ id: "l_1", kind: "text", x: 1e39 }] }, "layers[0].x must be a finite number"],
     [{ layers: [{ id: "l_1", kind: "text", x: null }] }, "layers[0].x must be a number"],
     [{ layers: [{ id: "l_1", kind: "text", y: "12" }] }, "layers[0].y must be a number"],
+    [{ layers: [{ id: "l_1", kind: "text", x: 100001 }] }, "layers[0].x must be between -100000 and 100000, got 100001"],
+    [{ layers: [{ id: "l_1", kind: "text", rotation: 36001 }] }, "layers[0].rotation must be between -36000 and 36000, got 36001"],
     [{ layers: [{ id: "l_1", kind: "text", duration: 0 }] }, "layers[0].duration must be at least 1"],
     [{ layers: [{ id: "l_1", kind: "text", from: -1 }] }, "layers[0].from must be a whole number"],
     [{ layers: [{ id: "l_1", kind: "text", from: 1.5 }] }, "layers[0].from must be a whole number"],
+    [{ layers: [{ id: "l_1", kind: "text", from: 10000001 }] }, "layers[0].from must be at most 10000000, got 10000001"],
     [{ layers: [{ id: "l_1", kind: "text", fontWeight: 650 }] }, "layers[0].fontWeight must be 100 to 900 in steps of 100, got 650"],
     [{ layers: [{ id: "l_1", kind: "text", fontWeight: 50 }] }, "layers[0].fontWeight must be 100 to 900 in steps of 100, got 50"],
-    [{ layers: [{ id: "l_1", kind: "text", fontFamily: "Comic Sans" }] }, "layers[0].fontFamily must be one of Inter, Space Grotesk, Newsreader, Oswald, JetBrains Mono"],
-    [{ layers: [{ id: "l_1", kind: "text", fontSize: 0 }] }, "layers[0].fontSize must be above 0, got 0"],
+    [{ layers: [{ id: "l_1", kind: "text", fontFamily: "x".repeat(41) }] }, "layers[0].fontFamily must be 1 to 40 characters, got 41"],
+    [{ layers: [{ id: "l_1", kind: "text", fontFamily: "Comic\nSans" }] }, "layers[0].fontFamily must hold printable characters only"],
+    [{ layers: [{ id: "l_1", kind: "text", fontSize: 0 }] }, "layers[0].fontSize must be between 1 and 2000, got 0"],
+    [{ layers: [{ id: "l_1", kind: "text", fontSize: 2001 }] }, "layers[0].fontSize must be between 1 and 2000, got 2001"],
     [{ layers: [{ id: "l_1", kind: "text", letterSpacing: 41 }] }, "layers[0].letterSpacing must be between -20 and 40, got 41"],
     [{ layers: [{ id: "l_1", kind: "text", lineHeight: 0.4 }] }, "layers[0].lineHeight must be between 0.5 and 3, got 0.4"],
     [{ layers: [{ id: "l_1", kind: "text", align: "justify" }] }, 'layers[0].align must be one of left, center or right, got "justify"'],
     [{ layers: [{ id: "l_1", kind: "text", color: "#fff" }] }, 'layers[0].color must be #RRGGBB or #RRGGBBAA, got "#fff"'],
-    [{ layers: [{ id: "l_1", kind: "text", text: "" }] }, "layers[0].text must be 1 to 4000 characters, got 0"],
+    [{ layers: [{ id: "l_1", kind: "text", fontStyle: "oblique" }] }, 'layers[0].fontStyle must be one of normal or italic, got "oblique"'],
+    [{ layers: [{ id: "l_1", kind: "text", textTransform: "small-caps" }] }, 'layers[0].textTransform must be one of none, uppercase, lowercase or capitalize, got "small-caps"'],
+    [{ layers: [{ id: "l_1", kind: "text", textDecoration: "overline" }] }, 'layers[0].textDecoration must be one of none, underline or line-through, got "overline"'],
+    [{ layers: [{ id: "l_1", kind: "text", maxWidth: 0 }] }, "layers[0].maxWidth must be between 1 and 100000, got 0"],
     [{ layers: [{ id: "l_1", kind: "text", visible: "yes" }] }, "layers[0].visible must be true or false"],
     [{ layers: [{ id: "l_1", kind: "shape", shape: "hexagon" }] }, 'layers[0].shape must be one of rect, ellipse, triangle, star, line or arrow, got "hexagon"'],
-    [{ layers: [{ id: "l_1", kind: "shape", strokeWidth: 41 }] }, "layers[0].strokeWidth must be between 0 and 40, got 41"],
-    [{ layers: [{ id: "l_1", kind: "badge", padding: 201 }] }, "layers[0].padding must be between 0 and 200, got 201"],
+    [{ layers: [{ id: "l_1", kind: "shape", strokeWidth: 201 }] }, "layers[0].strokeWidth must be between 0 and 200, got 201"],
+    [{ layers: [{ id: "l_1", kind: "badge", padding: 401 }] }, "layers[0].padding must be between 0 and 400, got 401"],
     [{ layers: [{ id: "l_1", kind: "shape", radius: 401 }] }, "layers[0].radius must be between 0 and 400, got 401"],
     [{ layers: [{ id: "l_1", kind: "shape", fill: "red" }] }, 'layers[0].fill must be #RRGGBB or #RRGGBBAA, got "red"'],
-    [{ layers: [{ id: "l_1", kind: "shape", shadow: { color: "#000000", blur: 101 } }] }, "layers[0].shadow.blur must be between 0 and 100, got 101"],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: 5 }] }, "layers[0].fill must be a JSON object"],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: { stops: GRADIENT.stops } }] }, "layers[0].fill.angle is required"],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: { ...GRADIENT, angle: 361 } }] }, "layers[0].fill.angle must be between 0 and 360, got 361"],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: { ...GRADIENT, extra: 1 } }] }, "layers[0].fill.extra is not a studio document field"],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: { ...GRADIENT, stops: "x" } }] }, "layers[0].fill.stops must be an array of 2 to 8 stops"],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: { ...GRADIENT, stops: GRADIENT.stops.slice(0, 1) } }] }, "layers[0].fill.stops must hold 2 to 8 stops, got 1"],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: { ...GRADIENT, stops: Array.from({ length: 9 }, (_, i) => ({ at: i / 8, color: "#000000" })) } }] }, "layers[0].fill.stops must hold 2 to 8 stops, got 9"],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: { ...GRADIENT, stops: [{ at: 0.1, color: "#000000" }, { at: 1, color: "#ffffff" }] } }] }, "layers[0].fill.stops must start at 0 and end at 1"],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: { ...GRADIENT, stops: [{ at: 0, color: "#000000" }, { at: 0.5, color: "#ffffff" }, { at: 0.5, color: "#ffffff" }, { at: 1, color: "#000000" }] } }] }, "layers[0].fill.stops must increase from 0 to 1"],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: { ...GRADIENT, stops: [{ at: 0, color: "#000000" }, { at: 1, color: "#fff" }] } }] }, 'layers[0].fill.stops[1].color must be #RRGGBB or #RRGGBBAA, got "#fff"'],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: { ...GRADIENT, stops: [{ at: 0, color: "#000000" }, { color: "#ffffff" }] } }] }, "layers[0].fill.stops[1].at is required"],
+    [{ layers: [{ id: "l_1", kind: "shape", fill: { ...GRADIENT, stops: [{ at: 0, color: "#000000" }, { at: 1, color: "#ffffff", opacity: 1 }] } }] }, "layers[0].fill.stops[1].opacity is not a studio document field"],
+    [{ layers: [{ id: "l_1", kind: "shape", shape: "ellipse", fill: GRADIENT }] }, "layers[0].fill gradients are for rect and badge"],
+    [{ layers: [{ id: "l_1", kind: "shape", shape: "star", starPoints: 2 }] }, "layers[0].starPoints must be 3 to 24, got 2"],
+    [{ layers: [{ id: "l_1", kind: "shape", shape: "star", starPoints: 25 }] }, "layers[0].starPoints must be 3 to 24, got 25"],
+    [{ layers: [{ id: "l_1", kind: "shape", shape: "star", starPoints: 2.5 }] }, "layers[0].starPoints must be a whole number"],
+    [{ layers: [{ id: "l_1", kind: "shape", shape: "star", starInner: 0.04 }] }, "layers[0].starInner must be between 0.05 and 0.95, got 0.04"],
+    [{ layers: [{ id: "l_1", kind: "shape", shape: "arrow", headLength: 3 }] }, "layers[0].headLength must be between 4 and 120, got 3"],
+    [{ layers: [{ id: "l_1", kind: "shape", shape: "arrow", headAngle: 81 }] }, "layers[0].headAngle must be between 5 and 80, got 81"],
+    [{ layers: [{ id: "l_1", kind: "shape", blend: "dodge" }] }, 'layers[0].blend must be one of a CSS mix-blend-mode name, got "dodge"'],
+    [{ layers: [{ id: "l_1", kind: "shape", blur: 101 }] }, "layers[0].blur must be between 0 and 100, got 101"],
+    [{ layers: [{ id: "l_1", kind: "shape", backdropBlur: 101 }] }, "layers[0].backdropBlur must be between 0 and 100, got 101"],
+    [{ layers: [{ id: "l_1", kind: "image", src: "/abs/logo.png" }] }, 'layers[0].src must be a project-relative POSIX path to a png, jpg, jpeg, webp, gif or bmp file, got "/abs/logo.png"'],
+    [{ layers: [{ id: "l_1", kind: "image", src: "assets/logo.svg" }] }, 'layers[0].src must be a project-relative POSIX path to a png, jpg, jpeg, webp, gif or bmp file, got "assets/logo.svg"'],
+    [{ layers: [{ id: "l_1", kind: "image", src: "assets/../logo.png" }] }, 'layers[0].src must be a project-relative POSIX path to a png, jpg, jpeg, webp, gif or bmp file, got "assets/../logo.png"'],
+    [{ layers: [{ id: "l_1", kind: "image", src: "assets//logo.png" }] }, 'layers[0].src must be a project-relative POSIX path to a png, jpg, jpeg, webp, gif or bmp file, got "assets//logo.png"'],
+    [{ layers: [{ id: "l_1", kind: "image", src: "C:\\logo.png" }] }, 'layers[0].src must be a project-relative POSIX path to a png, jpg, jpeg, webp, gif or bmp file, got "C:\\\\logo.png"'],
+    [{ layers: [{ id: "l_1", kind: "image", src: "logo" }] }, 'layers[0].src must be a project-relative POSIX path to a png, jpg, jpeg, webp, gif or bmp file, got "logo"'],
+    [{ layers: [{ id: "l_1", kind: "image", src: "a".repeat(513) + ".png" }] }, "layers[0].src must be 1 to 512 characters, got 517"],
+    [{ layers: [{ id: "l_1", kind: "image", fit: "stretch" }] }, 'layers[0].fit must be one of fill, cover, contain, none or scale-down, got "stretch"'],
+    [{ layers: [{ id: "l_1", kind: "image" }] }, "layers[0].src is required on an image layer"],
+    [{ layers: [{ id: "l_1", kind: "shape", shadow: { color: "#000000", blur: 201 } }] }, "layers[0].shadow.blur must be between 0 and 200, got 201"],
     [{ layers: [{ id: "l_1", kind: "shape", shadow: { color: "#000000", spread: 1 } }] }, "layers[0].shadow.spread is not a studio document field"],
     [{ layers: [{ id: "l_1", kind: "shape", shadow: { x: 1 } }] }, "layers[0].shadow.color is required"],
     [{ layers: [{ id: "l_1", kind: "shape", shadow: 5 }] }, "layers[0].shadow must be a JSON object"],
     [{ layers: [{ id: "l_1", kind: "text", keyframes: { x: [{ frame: 0, value: 0 }, { frame: 0, value: 1 }] } }] }, "layers[0].keyframes.x holds two keyframes at one frame"],
-    [{ layers: [{ id: "l_1", kind: "text", keyframes: { x: [] } }] }, "layers[0].keyframes.x must hold 1 to 64 keyframes, got 0"],
+    [{ layers: [{ id: "l_1", kind: "text", keyframes: { x: [] } }] }, "layers[0].keyframes.x must hold 1 to 512 keyframes, got 0"],
+    [{ layers: [{ id: "l_1", kind: "text", keyframes: { x: Array.from({ length: 513 }, (_, i) => ({ frame: i, value: i })) } }] }, "layers[0].keyframes.x must hold 1 to 512 keyframes, got 513"],
+    [{ layers: [{ id: "l_1", kind: "text", keyframes: { x: [{ frame: 10000001, value: 0 }] } }] }, "layers[0].keyframes.x[0].frame must be at most 10000000, got 10000001"],
+    [{ layers: [{ id: "l_1", kind: "text", text: "x", keyframes: { x: [{ frame: 30, value: 0 }] } }] }, "layers[0].keyframes.x[0].frame is beyond the layer's duration"],
+    [{ layers: [{ id: "l_1", kind: "text", text: "x", duration: 20, keyframes: { opacity: [{ frame: 0, value: 0 }, { frame: 20, value: 1 }] } }] }, "layers[0].keyframes.opacity[1].frame is beyond the layer's duration"],
     [{ layers: [{ id: "l_1", kind: "text", keyframes: { left: [] } }] }, "layers[0].keyframes.left is not a keyframed property"],
     [{ layers: [{ id: "l_1", kind: "text", keyframes: { x: [{ frame: 0 }] } }] }, "layers[0].keyframes.x[0].value is required"],
     [{ layers: [{ id: "l_1", kind: "text", keyframes: { x: [{ frame: 0, value: 1, ease: "spring" }] } }] }, "layers[0].keyframes.x[0].ease is not a studio document field"],
     [{ layers: [{ id: "l_1", kind: "text", keyframes: { opacity: [{ frame: 0, value: 2 }] } }] }, "layers[0].keyframes.opacity values must be between 0 and 1"],
-    [{ layers: [{ id: "l_1", kind: "text", keyframes: { scale: [{ frame: 0, value: -1 }] } }] }, "layers[0].keyframes.scale values must be above 0"],
+    [{ layers: [{ id: "l_1", kind: "text", keyframes: { scale: [{ frame: 0, value: -1 }] } }] }, "layers[0].keyframes.scale values must be between 0.01 and 100"],
+    [{ layers: [{ id: "l_1", kind: "text", keyframes: { scale: [{ frame: 0, value: 0.009 }] } }] }, "layers[0].keyframes.scale values must be between 0.01 and 100"],
+    [{ layers: [{ id: "l_1", kind: "text", keyframes: { scale: [{ frame: 0, value: 100.5 }] } }] }, "layers[0].keyframes.scale values must be between 0.01 and 100"],
     [{ layers: [{ id: "l_1", kind: "text", keyframes: { x: [{ frame: 0, value: 0, easing: "bounce" }] } }] }, 'layers[0].keyframes.x[0].easing must be one of linear, easeIn, easeOut, easeInOut or spring, got "bounce"'],
     [{ layers: [{ id: "l_1", kind: "text", keyframes: null }] }, "layers[0].keyframes must be a JSON object"],
     [{ layers: [{ id: "l_1", kind: "text", transitionIn: { kind: "zoom" } }] }, 'layers[0].transitionIn.kind must be one of fade, slideUp, slideDown, slideLeft, slideRight, scalePop, blur, wipe or circleIris, got "zoom"'],
@@ -2274,22 +2447,181 @@ counted("parse rejects every violation naming the field, as Rust does", () => {
     [{ layers: [{ id: "l_1", kind: "text", transitionIn: "fade" }] }, "layers[0].transitionIn must be a JSON object"],
     [{ layers: [{ id: "l_1", kind: "text", transitionOut: { duration: 4 } }] }, "layers[0].transitionOut.kind is required"],
     [{ layers: [{ id: "l_1", kind: "text", transitionOut: { kind: "wipe", easing: "snap" } }] }, 'layers[0].transitionOut.easing must be one of linear, easeIn, easeOut, easeInOut or spring, got "snap"'],
-    [{ layers: Array.from({ length: 257 }, (_, i) => ({ id: `l_${i}`, kind: "text", text: "x" })) }, "document.layers holds more than 256 layers"],
+    [{ layers: [], markers: 5 }, "document.markers must be an array of markers"],
+    [{ layers: [], markers: {} }, "document.markers must be an array of markers"],
+    [{ layers: [], markers: [5] }, "document.markers[0] must be a JSON object"],
+    [{ layers: [], markers: [{ label: "x" }] }, "document.markers[0].frame is required"],
+    [{ layers: [], markers: [{ frame: 1.5 }] }, "document.markers[0].frame must be a whole number"],
+    [{ layers: [], markers: [{ frame: 1, extra: 1 }] }, "document.markers[0].extra is not a studio document field"],
+    [{ layers: [], markers: [{ frame: 1, label: 5 }] }, "document.markers[0].label must be a string"],
+    [{ layers: [], markers: [{ frame: 1, label: "x".repeat(121) }] }, "document.markers[0].label must be 0 to 120 characters, got 121"],
+    [{ layers: [], markers: [{ frame: 1, label: "a\tb" }] }, "document.markers[0].label must hold no control characters"],
+    [{ layers: [], markers: [{ frame: 3 }, { frame: 3 }] }, "document.markers[1] is on the frame of document.markers[0]"],
+    [{ layers: [], markers: [{ frame: 9 }, { frame: 3 }, { frame: 9 }] }, "document.markers[2] is on the frame of document.markers[1]"],
+    [{ layers: [], markers: Array.from({ length: 1025 }, (_, i) => ({ frame: i })) }, "document.markers holds more than 1024 markers"],
+    [{ layers: Array.from({ length: 1025 }, (_, i) => ({ id: `l_${i}`, kind: "text", text: "x" })) }, "document.layers holds more than 1024 layers"],
   ];
   for (const [document, needle] of cases) rejects(document, needle);
-  check(cases.length).toBeGreaterThanOrEqual(25);
+  check(cases.length).toBeGreaterThanOrEqual(100);
   check(() => S.parseStudioSidecar({ format: 2, compositions: {} }, fpsOf)).toThrow("the sidecar's format must be 1");
   check(() => S.parseStudioSidecar({ compositions: {} }, fpsOf)).toThrow("the sidecar's format must be 1");
   check(() => S.parseStudioSidecar({ format: 1 }, fpsOf)).toThrow("the sidecar names no compositions");
   check(() => S.parseStudioSidecar({ format: 1, compositions: [] }, fpsOf)).toThrow("the sidecar names no compositions");
   check(() => S.parseStudioSidecar([], fpsOf)).toThrow("sidecar must be a JSON object");
   check(() => S.parseStudioSidecar("{", fpsOf)).toThrow("the sidecar is not JSON");
-  check(() => S.parseStudioSidecar({ format: 1, compositions: { reel: { layers: [{ id: "x", kind: "nope" }] } } }, fpsOf)).toThrow('reel: layers[0].kind must be text, shape or badge, got "nope"');
+  check(() => S.parseStudioSidecar({ format: 1, compositions: { reel: { layers: [{ id: "x", kind: "nope" }] } } }, fpsOf)).toThrow('reel: layers[0].kind must be text, shape, badge or image, got "nope"');
   check(() => S.parseStudioSidecarText("x".repeat(S.MAX_DOCUMENT_BYTES + 1), fpsOf)).toThrow(`the document is larger than ${S.MAX_DOCUMENT_BYTES} bytes`);
   check(S.parseStudioSidecarText('{"format":1,"compositions":{}}', fpsOf)).toEqual({});
   check(S.parseStudioSidecar({ format: 1, extra: true, compositions: {} }, fpsOf)).toEqual({});
   check(S.parseStudioDocument({ layers: [{ id: "a", kind: "text", text: "hi", keyframes: { x: [{ frame: 3, value: 1 }, { frame: 1, value: 0 }] } }] }, 30).layers[0].keyframes.x).toEqual([{ frame: 1, value: 0, easing: "linear" }, { frame: 3, value: 1, easing: "linear" }]);
   check(S.parseStudioDocument({ layers: [{ id: "a", kind: "text", text: "hi", shadow: { color: "#000000" }, transitionIn: { kind: "wipe" }, transitionOut: null }] }, 30).layers[0]).toMatchObject({ shadow: { color: "#000000", x: 0, y: 0, blur: 0 }, transitionIn: { kind: "wipe", duration: 12, easing: "easeOut" }, transitionOut: null });
+  check(S.parseStudioDocument({ markers: [{ frame: 9, label: "Last" }, { frame: 3 }] }, 30).markers).toEqual([{ frame: 3, label: "" }, { frame: 9, label: "Last" }]);
+  check(S.parseStudioDocument({ layers: null, markers: null }, 30)).toEqual({ layers: [], markers: [] });
+  const full = S.parseStudioDocument({ layers: Array.from({ length: 1024 }, (_, i) => ({ id: `l_${i}`, kind: "text", text: "x" })), markers: Array.from({ length: 1024 }, (_, i) => ({ frame: i })) }, 30);
+  check([full.layers.length, full.markers.length]).toEqual([1024, 1024]);
+  check(S.parseStudioDocument({ layers: [{ id: "a", kind: "text", text: "" }] }, 30).layers[0].text?.text).toBe("");
+});
+
+counted("the sidecar limits mirror studio_edits.rs", () => {
+  // why: these are the constants crates/nsh-motion/src/studio_edits.rs reads a sidecar with, so Save must write inside every one of them.
+  check([S.MAX_LAYERS, S.MAX_UNDO, S.MAX_KEYFRAMES, S.MAX_TRANSITION, S.DEFAULT_TRANSITION, S.SIDECAR_FORMAT, S.MAX_DOCUMENT_BYTES, S.MAX_MARKER_LABEL]).toEqual([1024, 100, 512, 240, 12, 1, 2097152, 120]);
+  check([S.MAX_COORDINATE, S.MAX_ROTATION, S.MAX_FRAMES, S.MAX_IMAGE_SRC, S.MIN_SCALE, S.MAX_SCALE, S.MAX_BLUR, S.MAX_SHADOW_BLUR]).toEqual([100000, 36000, 10000000, 512, 0.01, 100, 100, 200]);
+  check([S.MAX_STROKE_WIDTH, S.MAX_PADDING, S.MAX_RADIUS, S.MAX_TEXT_LENGTH, S.MAX_FONT_FAMILY_LENGTH, S.MAX_FONT_SIZE, S.MAX_LETTER_SPACING, S.MAX_TEXT_WIDTH]).toEqual([200, 400, 400, 4000, 40, 2000, 40, 100000]);
+  check([S.MIN_STAR_POINTS, S.MAX_STAR_POINTS, S.MIN_STAR_INNER, S.MAX_STAR_INNER, S.MIN_HEAD_LENGTH, S.MAX_HEAD_LENGTH, S.MIN_HEAD_ANGLE, S.MAX_HEAD_ANGLE]).toEqual([3, 24, 0.05, 0.95, 4, 120, 5, 80]);
+  check(S.BLEND_MODES).toEqual(["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-darker", "plus-lighter"]);
+  check([S.FITS, S.FONT_STYLES, S.TEXT_TRANSFORMS, S.DECORATIONS]).toEqual([
+    ["fill", "cover", "contain", "none", "scale-down"],
+    ["normal", "italic"],
+    ["none", "uppercase", "lowercase", "capitalize"],
+    ["none", "underline", "line-through"],
+  ]);
+  check(S.STUDIO_FONT_FAMILIES).toEqual(["Inter", "Space Grotesk", "Newsreader", "Oswald", "JetBrains Mono"]);
+  check(FAMILY_40.length).toBe(40);
+});
+
+counted("every sidecar the Web Studio writes loads and serialises back unchanged", () => {
+  for (const [label, document] of WEB_CASES) {
+    let again: unknown;
+    try {
+      again = JSON.parse(json(S.serializeStudioSidecar(stateOf(sidecarOf(document)))));
+      check(again).toEqual(JSON.parse(sidecarOf(document)));
+    } catch (error) {
+      throw new Error(`${label}: ${(error as Error).message}`);
+    }
+  }
+  check(WEB_CASES.length).toBe(21);
+  const rich = stateOf(WEB_RICH);
+  check([rich.documents.reel.layers.length, rich.documents.reel.markers.length]).toEqual([6, 3]);
+  check(json(S.serializeStudioSidecar(rich))).toBe(json(WEB_RICH));
+  const [headline, plate, burst, pointer, tag, logo] = rich.documents.reel.layers;
+  check(headline).toMatchObject({ kind: "text", blend: "plus-lighter", blur: 100, backdropBlur: 0, x: -100000, rotation: 36000, scale: 100, shadow: { x: -100000, blur: 200 }, text: { fontFamily: FAMILY_40, fontSize: 2000, fontStyle: "italic", textTransform: "capitalize", textDecoration: "line-through", maxWidth: 100000, color: "#abcdef80" }, keyframes: { scale: [{ frame: 0, value: 0.01, easing: "linear" }, { frame: 599, value: 100, easing: "spring" }] } });
+  check([...headline.text!.text].length).toBe(4000);
+  check(headline.keyframes.x?.length).toBe(S.MAX_KEYFRAMES);
+  check(plate).toMatchObject({ kind: "shape", backdropBlur: 100, from: S.MAX_FRAMES, box: { fill: { angle: 360, stops: [{ at: 0, color: "#ff000080" }, { at: 0.5, color: "#00ff00" }, { at: 1, color: "#0000ff" }] }, stroke: "#000000", strokeWidth: 200, radius: 400 }, starPoints: 5, headLength: 24 });
+  check([burst.shape, burst.starPoints, burst.starInner, burst.box?.radius, burst.blend]).toEqual(["star", 24, 0.95, null, "color-dodge"]);
+  check([pointer.shape, pointer.headLength, pointer.headAngle, pointer.blur]).toEqual(["arrow", 120, 80, 0.5]);
+  check(tag).toMatchObject({ kind: "badge", blend: "multiply", blur: 1.5, backdropBlur: 4, padding: 400, box: { fill: { angle: 0, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, radius: 0 }, text: { text: "", fontSize: 1, fontWeight: 100, letterSpacing: -20, lineHeight: 0.5, textTransform: "lowercase", textDecoration: "underline" }, shadow: { blur: 200 } });
+  check(logo).toMatchObject({ kind: "image", src: "assets/Logo.PNG", fit: "scale-down", blend: "screen", box: { fill: null, stroke: "#ffffff40", strokeWidth: 2, radius: 12 } });
+  check(Object.keys(S.serializeLayer(burst))).toEqual(["id", "kind", "name", "visible", "locked", "from", "duration", "x", "y", "width", "height", "rotation", "opacity", "scale", "shadow", "keyframes", "transitionIn", "transitionOut", "blend", "fill", "stroke", "strokeWidth", "shape", "starPoints", "starInner"]);
+  check(Object.keys(S.serializeLayer(logo))).toEqual(["id", "kind", "name", "visible", "locked", "from", "duration", "x", "y", "width", "height", "rotation", "opacity", "scale", "shadow", "keyframes", "transitionIn", "transitionOut", "blend", "fill", "stroke", "strokeWidth", "radius", "src", "fit"]);
+  check(Object.keys(S.serializeLayer(headline))).toEqual(["id", "kind", "name", "visible", "locked", "from", "duration", "x", "y", "width", "height", "rotation", "opacity", "scale", "shadow", "keyframes", "transitionIn", "transitionOut", "blend", "blur", "text", "fontFamily", "fontSize", "fontWeight", "letterSpacing", "lineHeight", "align", "color", "fontStyle", "textTransform", "textDecoration", "maxWidth"]);
+  check(S.serializeStudioSidecarText(S.initialStudioState({ comps: [REEL], activeCompId: "reel", documents: S.parseStudioSidecar(sidecarOf({ layers: [{ ...WEB_RECT, shape: "ellipse", blend: "normal", blur: 0, backdropBlur: 7 }], markers: [{ frame: 3, label: "a\u00e9" }] }), fpsOf) }))).not.toMatch(/"blend"|"blur"|"backdropBlur"|"radius"/);
+  const defaults = S.defaultLayer("image", "rect", 30);
+  check(defaults).toMatchObject({ kind: "image", name: "Image", width: 240, height: 240, blend: "normal", blur: 0, backdropBlur: 0, src: null, fit: "fill", starPoints: 5, starInner: 0.45, headLength: 24, headAngle: 30, box: { fill: null, stroke: null, strokeWidth: 0, radius: 12 }, text: null, padding: null });
+  check(S.defaultLayer("badge", "rect", 30).text).toEqual({ text: "Badge", fontFamily: "Inter", fontSize: 20, fontWeight: 600, letterSpacing: 0, lineHeight: 1.2, align: "center", color: "#0b0d11", fontStyle: "normal", textTransform: "none", textDecoration: "none", maxWidth: null });
+});
+
+counted("markers survive Save and come back sorted, with or without a label", () => {
+  const loaded = stateOf(sidecarOf({ layers: [WEB_TEXT], markers: [{ frame: 40, label: "Outro" }, { frame: 10 }] }));
+  check(loaded.documents.reel.markers).toEqual([{ frame: 10, label: "" }, { frame: 40, label: "Outro" }]);
+  const text = S.serializeStudioSidecarText(loaded);
+  check(JSON.parse(text).compositions.reel.markers).toEqual([{ frame: 10, label: "" }, { frame: 40, label: "Outro" }]);
+  check(JSON.parse(S.serializeStudioSidecarText(stateOf(sidecarOf({ layers: [WEB_TEXT] })))).compositions.reel).toEqual({ layers: [WEB_TEXT] });
+  const edited = S.reduceStudio(S.reduceStudio(S.reduceStudio(loaded, { type: "SEEK", frame: 30 }), { type: "ADD_MARKER", frame: 30, label: "M".repeat(130) }), { type: "DELETE_MARKER", frame: 40 });
+  check(edited.documents.reel.markers).toEqual([{ frame: 10, label: "" }, { frame: 30, label: "M".repeat(120) }]);
+  check(edited.dirty).toBe(true);
+  const saved = S.reduceStudio(edited, { type: "MARK_SAVED" });
+  check(S.parseStudioSidecarText(S.serializeStudioSidecarText(saved), fpsOf).reel.markers).toEqual([{ frame: 10, label: "" }, { frame: 30, label: "M".repeat(120) }]);
+  check(S.reduceStudio(saved, { type: "DELETE_MARKER", frame: 10 }).dirty).toBe(true);
+});
+
+counted("a split inside a scalePop window bakes scale keyframes the sidecar accepts", () => {
+  let state = S.initialStudioState({ comps: [MAIN], activeCompId: "main", documents: { main: { layers: [], markers: [] } } });
+  state = S.reduceStudio(state, { type: "ADD_LAYER", kind: "badge" });
+  state = S.reduceStudio(state, { type: "UPDATE_LAYER", id: "layer-1", patch: { transitionIn: { kind: "scalePop", duration: 8, easing: "spring" }, scale: 0.5 } });
+  const before = layersOf(state)[0];
+  state = S.reduceStudio(state, { type: "SPLIT_CLIP_AT", id: "layer-1", frame: 3 });
+  const pieces = state.documents.main.layers;
+  check(pieces.map((piece) => [piece.from, piece.duration])).toEqual([[0, 3], [3, 3]]);
+  for (const piece of pieces) {
+    for (const [prop, list] of Object.entries(piece.keyframes)) {
+      for (const keyframe of list) {
+        check([keyframe.frame >= 0, keyframe.frame < piece.duration, prop === "scale" ? keyframe.value >= S.MIN_SCALE && keyframe.value <= S.MAX_SCALE : true]).toEqual([true, true, true]);
+      }
+    }
+  }
+  check(pieces[0].keyframes.scale?.[0]).toEqual({ frame: 0, value: S.MIN_SCALE, easing: "linear" });
+  check(S.parseStudioSidecarText(S.serializeStudioSidecarText(state), fpsOf).main.layers.map((layer) => layer.keyframes)).toEqual(pieces.map((piece) => piece.keyframes));
+  check(before.transitionIn).toEqual({ kind: "scalePop", duration: 8, easing: "spring" });
+});
+
+counted("a keyframe at or past the clip's end lands on its last frame, and cuts keep every keyframe inside the clip", () => {
+  const keyed = layersOf(S.reduceStudio(withLayers([layer("a", "text", { duration: 20 })]), { type: "SET_KEYFRAME", id: "a", prop: "x", frame: 99, value: 4 }))[0];
+  check(keyed.keyframes.x).toEqual([{ frame: 19, value: 4, easing: "linear" }]);
+  const animated = layer("b", "text", { duration: 40, keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }] } });
+  const late = layersOf(S.reduceStudio(S.reduceStudio(withLayers([animated]), { type: "SEEK", frame: 119 }), { type: "UPDATE_LAYER", id: "b", patch: { x: 7 } }))[0];
+  check([late.keyframes.x!.at(-1), late.x]).toEqual([{ frame: 39, value: 7, easing: "linear" }, 7]);
+  const nudged = layersOf(S.reduceStudio(S.reduceStudio(withLayers([animated], { selectedIds: ["b"] }), { type: "SEEK", frame: 80 }), { type: "NUDGE_SELECTED", dx: 3, dy: 0 }))[0];
+  check(nudged.keyframes.x!.at(-1)?.frame).toBe(39);
+  check(S.setAnimated(animated, "y", 5, 100).keyframes.y).toBeUndefined();
+  check(S.setAnimated({ ...animated, keyframes: { ...animated.keyframes, y: [{ frame: 0, value: 0, easing: "linear" }] } }, "y", 5, 100).keyframes.y?.at(-1)?.frame).toBe(39);
+  const fadeOut = layer("f", "shape", { duration: 20, transitionOut: { kind: "fade", duration: 12, easing: "easeOut" } });
+  const [left, right] = layersOf(S.reduceStudio(withLayers([fadeOut]), { type: "SPLIT_CLIP_AT", id: "f", frame: 12 }));
+  const trimmed = layersOf(S.reduceStudio(withLayers([fadeOut]), { type: "TRIM_CLIP_START", id: "f", from: 10 }))[0];
+  const endTrim = layersOf(S.reduceStudio(withLayers([layer("i", "shape", { duration: 20, transitionIn: { kind: "fade", duration: 12, easing: "easeOut" } })]), { type: "TRIM_CLIP_END", id: "i", end: 5 }))[0];
+  for (const piece of [left, right, trimmed, endTrim]) {
+    check(Object.values(piece.keyframes).flat().every((keyframe) => Number.isInteger(keyframe.frame) && keyframe.frame >= 0 && keyframe.frame < piece.duration)).toBe(true);
+  }
+  check([left.keyframes.opacity?.at(-1)?.frame, right.keyframes.opacity?.at(-1)?.frame, trimmed.keyframes.opacity?.at(-1)?.frame, endTrim.keyframes.opacity?.map((keyframe) => keyframe.frame)]).toEqual([11, 7, 9, [0, 1, 2, 3, 4]]);
+  const pieces = [left, { ...right, id: "r" }, { ...trimmed, id: "t" }, endTrim];
+  check(S.parseStudioSidecarText(S.serializeStudioSidecarText(withLayers(pieces)), fpsOf).reel.layers.map((layer) => layer.keyframes)).toEqual(pieces.map((piece) => piece.keyframes));
+  check(S.evalLayerAtFrame(trimmed, 19, REEL)?.opacity).toBe(S.evalLayerAtFrame(fadeOut, 19, REEL)?.opacity);
+  const wild = layer("w", "text", { duration: 10, keyframes: { x: [{ frame: 0, value: 0, easing: "linear" }] } });
+  const patched = layersOf(S.reduceStudio(withLayers([wild]), { type: "UPDATE_LAYER", id: "w", patch: { keyframes: { x: [{ frame: 3, value: 1 }, { frame: 10, value: 2 }, { frame: 40, value: 3 }], scale: [{ frame: 0, value: 0.001 }, { frame: 1, value: 500 }, { frame: 2, value: 2 }] } } }))[0];
+  check([patched.keyframes.x?.map((keyframe) => keyframe.frame), patched.keyframes.scale]).toEqual([[3, 4, 5, 6, 7, 8, 9], [{ frame: 2, value: 2, easing: "linear" }]]);
+  check(S.reduceStudio(withLayers([wild]), { type: "SET_KEYFRAME", id: "w", prop: "scale", frame: 1, value: 0.009 }).documents.reel.layers[0].keyframes.scale).toBeUndefined();
+  check(S.reduceStudio(withLayers([wild]), { type: "SET_KEYFRAME", id: "w", prop: "scale", frame: 1, value: 101 }).documents.reel.layers[0].keyframes.scale).toBeUndefined();
+  check(S.reduceStudio(withLayers([wild]), { type: "SET_KEYFRAME", id: "w", prop: "scale", frame: 1, value: 0.01 }).documents.reel.layers[0].keyframes.scale).toEqual([{ frame: 1, value: 0.01, easing: "linear" }]);
+  const clamped = layersOf(S.reduceStudio(withLayers([layer("c", "shape")]), { type: "UPDATE_LAYER", id: "c", patch: { x: 5e6, y: -5e6, rotation: 1e6, scale: 500, opacity: 3 } }))[0];
+  check([clamped.x, clamped.y, clamped.rotation, clamped.scale, clamped.opacity]).toEqual([S.MAX_COORDINATE, -S.MAX_COORDINATE, S.MAX_ROTATION, S.MAX_SCALE, 1]);
+  check(S.parseStudioSidecarText(S.serializeStudioSidecarText(withLayers([clamped])), fpsOf).reel.layers[0]).toMatchObject({ x: S.MAX_COORDINATE, rotation: S.MAX_ROTATION, scale: S.MAX_SCALE });
+});
+
+counted("UPDATE_LAYER accepts the superset fields inside Rust's ranges and refuses an image layer without a source", () => {
+  const base = withLayers([layer("a", "shape"), layer("b", "badge"), layer("c", "text"), layer("d", "image", { src: "assets/d.png" })]);
+  const next = S.reduceStudio(base, { type: "UPDATE_LAYER", id: "a", patch: { blend: "multiply", blur: 400, backdropBlur: 12.5, starPoints: 40, starInner: 0.01, headAngle: 1, shape: "star", box: { fill: { angle: 90, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, strokeWidth: 500 } } });
+  const a = layersOf(next)[0];
+  check(a).toMatchObject({ blend: "multiply", blur: S.MAX_BLUR, backdropBlur: 0, starPoints: S.MAX_STAR_POINTS, starInner: S.MIN_STAR_INNER, headAngle: S.MIN_HEAD_ANGLE, headLength: 24, box: { strokeWidth: S.MAX_STROKE_WIDTH, fill: "#86aaff" } });
+  check([layersOf(next)[1], layersOf(next)[2], layersOf(next)[3]]).toEqual([base.documents.reel.layers[1], base.documents.reel.layers[2], base.documents.reel.layers[3]]);
+  const b = layersOf(S.reduceStudio(withLayers([layer("b", "badge")]), { type: "UPDATE_LAYER", id: "b", patch: { backdropBlur: 4, blend: "dodge", padding: 500, shadow: { color: "#000000", x: 5e5, blur: 300 }, box: { fill: { angle: 90, stops: [{ at: 0, color: "#FF0000" }, { at: 1, color: "#0000ff" }] } } } }))[0];
+  check(b).toMatchObject({ backdropBlur: 4, blend: "normal", padding: S.MAX_PADDING, shadow: { color: "#000000", x: S.MAX_COORDINATE, y: 0, blur: S.MAX_SHADOW_BLUR }, box: { fill: { angle: 90, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, radius: 8 } });
+  const lost = layersOf(S.reduceStudio(withLayers([layer("g", "shape", { box: { fill: { angle: 45, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, stroke: null, strokeWidth: 0, radius: 4 } })]), { type: "UPDATE_LAYER", id: "g", patch: { shape: "ellipse" } }))[0];
+  check([lost.shape, lost.box]).toEqual(["ellipse", { fill: null, stroke: null, strokeWidth: 0, radius: null }]);
+  const c = layersOf(S.reduceStudio(withLayers([layer("c", "text")]), { type: "UPDATE_LAYER", id: "c", patch: { text: { fontFamily: "Comic Sans", fontStyle: "italic", textTransform: "uppercase", textDecoration: "line-through", maxWidth: 2e5, fontSize: 3000 } } }))[0];
+  check(c.text).toMatchObject({ fontFamily: "Comic Sans", fontStyle: "italic", textTransform: "uppercase", textDecoration: "line-through", maxWidth: S.MAX_TEXT_WIDTH, fontSize: S.MAX_FONT_SIZE });
+  const kept = layersOf(S.reduceStudio(withLayers([layer("c", "text")]), { type: "UPDATE_LAYER", id: "c", patch: { text: { fontFamily: "x".repeat(41), fontStyle: "oblique", textTransform: "title", textDecoration: "blink", maxWidth: 0 } } }))[0];
+  check(kept.text).toMatchObject({ fontFamily: "Inter", fontStyle: "normal", textTransform: "none", textDecoration: "none", maxWidth: 1 });
+  const d = layersOf(S.reduceStudio(withLayers([layer("d", "image", { src: "assets/d.png" })]), { type: "UPDATE_LAYER", id: "d", patch: { fit: "contain", src: "/etc/passwd", backdropBlur: 3, box: { fill: "#ff0000", radius: 3 } } }))[0];
+  check([d.fit, d.src, d.backdropBlur, d.box]).toEqual(["contain", "assets/d.png", 0, { fill: null, stroke: null, strokeWidth: 0, radius: 3 }]);
+  check(layersOf(S.reduceStudio(withLayers([layer("d", "image", { src: "assets/d.png" })]), { type: "UPDATE_LAYER", id: "d", patch: { src: "img/Logo.JPEG" } }))[0].src).toBe("img/Logo.JPEG");
+  check(layersOf(S.reduceStudio(withLayers([layer("a", "shape")]), { type: "UPDATE_LAYER", id: "a", patch: { src: "img/a.png", fit: "cover" } }))[0]).toMatchObject({ src: null, fit: "fill" });
+  const squashed = layersOf(S.reduceStudio(withLayers([layer("a", "shape", { backdropBlur: 4, starPoints: 6 })]), { type: "UPDATE_LAYER", id: "a", patch: { shape: "ellipse" } }))[0];
+  check([squashed.shape, squashed.backdropBlur, squashed.starPoints]).toEqual(["ellipse", 0, 6]);
+  check(S.reduceStudio(withLayers([layer("t", "text")]), { type: "UPDATE_LAYER", id: "t", patch: { starPoints: 8, src: "a.png" } }).documents.reel.layers[0]).toMatchObject({ starPoints: 5, src: null });
+  const empty = studio();
+  check(S.reduceStudio(empty, { type: "ADD_LAYER", kind: "image" })).toBe(empty);
+  const copied = layersOf(S.reduceStudio(withLayers([layer("d", "image", { src: "assets/d.png", fit: "cover" })], { selectedIds: ["d"] }), { type: "DUPLICATE_SELECTED" }))[1];
+  check([copied.kind, copied.src, copied.fit, copied.name]).toEqual(["image", "assets/d.png", "cover", "Image 1"]);
 });
 
 counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
@@ -2300,7 +2632,7 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
   for (const name of ["Layer_title", "Layer_badge_1", "Layer_shape_1", "Layer_star", "Layer_arrow", "Layer_watermark"]) check(tsx).toContain(`function ${name}()`);
   for (const needle of [
     "  easeIn: Easing.in(Easing.cubic),\n",
-    "const xAt = keyframes([{ at: 0, value: 40, easing: EASE.easeOut }, { at: 20, value: 120, easing: EASE.easeIn }, { at: 40, value: 200 }]);",
+    "const xAt = keyframes([{ at: 0, value: 40, easing: EASE.easeOut }, { at: 20, value: 120, easing: EASE.easeIn }, { at: 39, value: 200 }]);",
     "const opacityAt = keyframes([{ at: 0, value: 0 }, { at: 10, value: 1, easing: EASE.easeInOut }]);",
     "const enter = () => interpolate(frame(), [0, 10], [0, 1], { easing: EASE.easeOut, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });",
     "const leave = () => 1 - interpolate(frame(), [32, 40], [0, 1], { easing: EASE.easeInOut, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });",
@@ -2625,12 +2957,38 @@ counted("the store loads the sidecar, saves it and reports every status", async 
 
 counted("a sidecar that loads after an edit never wipes the edit", async () => {
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
-  const store = createStudioStore(runnerPlayer(), { read: async () => FIXTURE });
+  let writes = 0;
+  const store = createStudioStore(runnerPlayer(), { read: async () => FIXTURE, write: async () => { writes += 1; } });
   store.dispatch({ type: "ADD_LAYER", kind: "text" });
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
   await new Promise((resolve) => setTimeout(resolve, 20));
   check([store.layers().length, store.layers()[0].id, store.state().undoStack.length, store.dirty()]).toEqual([1, "layer-1", 1, true]);
-  check([store.loadStatus(), store.loadError()]).toEqual(["error", "edits began before /tmp/project/video.studio.json loaded; save and reopen to merge it"]);
+  check([store.loadStatus(), store.loadError()]).toEqual(["error", "edits began before /tmp/project/video.studio.json loaded, so it was not read; reopen to merge it"]);
+  await saveStudioSidecar(store);
+  check([writes, store.saveStatus(), store.dirty(), store.layers().length]).toEqual([0, "error", true, 1]);
+  check(store.saveError()).toBe("the sidecar could not be loaded, so it was left unchanged (edits began before /tmp/project/video.studio.json loaded, so it was not read; reopen to merge it)");
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
+});
+
+counted("Save after a failed load writes nothing and says why, while a missing sidecar still saves", async () => {
+  (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = { entry: "/tmp/project/video.tsx", sidecar: "/tmp/project/video.studio.json" };
+  const writes: string[] = [];
+  const broken = createStudioStore(runnerPlayer(), { read: async () => sidecarOf({ layers: [{ ...WEB_TEXT, fontSize: "big" }] }), write: async (_path, text) => { writes.push(text); } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  check([broken.loadStatus(), broken.layers().length, broken.dirty()]).toEqual(["error", 0, false]);
+  await saveStudioSidecar(broken);
+  check([writes.length, broken.saveStatus(), broken.dirty()]).toEqual([0, "error", false]);
+  check(broken.saveError()).toBe("the sidecar could not be loaded, so it was left unchanged (reel: layers[0].fontSize must be a number)");
+  broken.dispatch({ type: "ADD_LAYER", kind: "text" });
+  broken.dispatch({ type: "ADD_MARKER", frame: 4 });
+  await saveStudioSidecar(broken);
+  check([writes.length, broken.saveStatus(), broken.saveError(), broken.dirty(), broken.layers().length, broken.markers().length]).toEqual([0, "error", "the sidecar could not be loaded, so it was left unchanged (reel: layers[0].fontSize must be a number)", true, 1, 1]);
+  check(await copyStudioTsx(broken)).not.toBe("failed");
+  const missing = createStudioStore(runnerPlayer(), { read: async () => { throw Object.assign(new Error("no file"), { code: "ENOENT" }); }, write: async (_path, text) => { writes.push(text); } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  missing.dispatch({ type: "ADD_LAYER", kind: "text" });
+  await saveStudioSidecar(missing);
+  check([writes.length, missing.saveStatus(), missing.loadStatus()]).toEqual([1, "saved", "missing"]);
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = undefined;
 });
 

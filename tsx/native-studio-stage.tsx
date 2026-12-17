@@ -10,10 +10,12 @@ import {
   SNAP_MARGIN,
   STAR_INNER,
   evalLayerAtFrame,
+  gradientCss,
   transitionProgress,
   layerBounds,
   rotatedBounds,
   selectionBounds,
+  solidFill,
   type LayerBounds,
   type PlacedLayer,
   type StudioBoxStyle,
@@ -419,7 +421,7 @@ function radiusOf(layer: StudioLayer): number {
 
 function lineStyle(box: StudioBoxStyle): { color: string; width: number } {
   const stroked = box.stroke !== null && box.strokeWidth > 0;
-  return { color: box.stroke ?? box.fill ?? INK.white, width: stroked ? box.strokeWidth : LINE_WIDTH };
+  return { color: box.stroke ?? solidFill(box.fill) ?? INK.white, width: stroked ? box.strokeWidth : LINE_WIDTH };
 }
 
 export function lineBarStyle(layer: StudioLayer): ViewStyle {
@@ -437,12 +439,12 @@ export function lineBarStyle(layer: StudioLayer): ViewStyle {
 }
 
 function paintOf(box: StudioBoxStyle): PathPaint {
-  return { fill: box.fill ?? "none", stroke: box.stroke ?? "none", strokeWidth: box.stroke !== null && box.strokeWidth > 0 ? box.strokeWidth : 0 };
+  return { fill: solidFill(box.fill) ?? "none", stroke: box.stroke ?? "none", strokeWidth: box.stroke !== null && box.strokeWidth > 0 ? box.strokeWidth : 0 };
 }
 
 export function shapeKey(layer: StudioLayer): string {
   const box = layer.box as StudioBoxStyle;
-  const color = (value: string | null): string => (value === null ? "none" : value.replace("#", ""));
+  const color = (value: StudioFill | null): string => (value === null ? "none" : typeof value === "string" ? value.replace("#", "") : gradientCss(value));
   return [layer.id, layer.shape, color(box.fill), color(box.stroke), Math.round(box.strokeWidth * 100), Math.round(layer.width * 100), Math.round(layer.height * 100)].join("-");
 }
 
@@ -460,8 +462,9 @@ function textStyle(text: StudioTextStyle, shadow: string | undefined, align: Stu
   };
 }
 
-function fillOf(box: StudioBoxStyle): string {
-  return box.fill ?? "transparent";
+function fillStyle(box: StudioBoxStyle): ViewStyle {
+  if (box.fill === null) return {};
+  return typeof box.fill === "string" ? { backgroundColor: box.fill } : { backgroundImage: gradientCss(box.fill) };
 }
 
 export function badgeItemAlign(align: StudioTextStyle["align"]): ViewStyle["alignItems"] {
@@ -495,7 +498,7 @@ export function OverlayBody(props: { layer: StudioLayer }) {
             style={{
               minWidth: layer().width,
               minHeight: layer().height,
-              backgroundColor: fillOf(box()),
+              ...fillStyle(box()),
               ...outlineOf(box()),
               borderRadius: radiusOf(layer()),
               padding: layer().padding ?? 0,
@@ -511,7 +514,7 @@ export function OverlayBody(props: { layer: StudioLayer }) {
         )}
       </If>
       <If when={layer().kind === "shape" && shape() === "rect"}>
-        {() => <View testID={`shape-${layer().id}`} style={{ width: "100%", height: "100%", backgroundColor: fillOf(box()), ...outlineOf(box()), borderRadius: radiusOf(layer()), boxShadow: shadowCss(layer().shadow) }} />}
+        {() => <View testID={`shape-${layer().id}`} style={{ width: "100%", height: "100%", ...fillStyle(box()), ...outlineOf(box()), borderRadius: radiusOf(layer()), boxShadow: shadowCss(layer().shadow) }} />}
       </If>
       <If when={layer().kind === "shape" && shape() === "ellipse"}>
         {() => (
