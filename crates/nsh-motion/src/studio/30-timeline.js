@@ -202,7 +202,7 @@ function relayoutTimeline() {
     clip.style.width = Math.max(4, layer.duration * ppf) + "px";
     fitClipName(clip);
     row.querySelectorAll(".keyframe-diamond").forEach((node) => {
-      node.style.left = (layer.from + Number(node.getAttribute("frame"))) * ppf + "px";
+      node.style.left = diamondLeft(layer, Number(node.getAttribute("frame")), ppf);
     });
   });
   tl.querySelectorAll(".tl-bar.from-tsx, .tl-bar.snd").forEach((bar) => {
@@ -571,6 +571,10 @@ function snapCandidates(excludeId) {
   return candidates;
 }
 
+function diamondLeft(layer, frame, ppf) {
+  return Math.max(5.5 * Math.SQRT2, (layer.from + frame) * ppf) + "px";
+}
+
 function syncKeyframeLanes(row, layer) {
   const container = row.querySelector(".keyframes");
   const selected = sel.ids.includes(layer.id);
@@ -621,7 +625,7 @@ function syncKeyframeLanes(row, layer) {
       }
       diamond.dataset.index = String(index);
       diamond.setAttribute("frame", String(kf.frame));
-      diamond.style.left = (layer.from + kf.frame) * pxPerFrame() + "px";
+      diamond.style.left = diamondLeft(layer, kf.frame, pxPerFrame());
       diamond.style.setProperty("--kf", KEYFRAME_COLORS[prop]);
       diamond.classList.toggle("on-playhead", kf.frame + layer.from === app.frame);
       diamond.classList.toggle("active", isActiveDiamond(layer.id, prop, index));
@@ -961,7 +965,7 @@ function diamondMove(event) {
     const kf = sorted[index];
     if (!kf) return;
     node.setAttribute("frame", String(kf.frame));
-    node.style.left = (layer.from + kf.frame) * ppf + "px";
+    node.style.left = diamondLeft(layer, kf.frame, ppf);
     node.classList.toggle("on-playhead", kf.frame + layer.from === app.frame);
   });
   showKfTooltip(event, g.prop, value, layer.from + frame);
@@ -1171,7 +1175,7 @@ function syncMarkers(force) {
   markers().forEach((marker) => {
     const node = element("div", "marker" + (marker.frame === app.frame ? " active" : ""));
     node.dataset.frame = String(marker.frame);
-    node.style.left = marker.frame * ppf + "px";
+    node.style.left = Math.max(6, marker.frame * ppf) + "px";
     node.title = (marker.label ? marker.label + " · " : "") + "frame " + marker.frame;
     const label = element("span", "marker-label", marker.label || "");
     node.appendChild(label);

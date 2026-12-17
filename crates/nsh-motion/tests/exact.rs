@@ -189,6 +189,11 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
             && html.contains(".qa-progress { flex: none; height: 4px;"),
         "the QA panel scrolls as a whole and keeps a finding card and its progress bar visible"
     );
+    assert!(
+        html.contains("node.style.left = Math.max(6, marker.frame * ppf) + \"px\";")
+            && html.contains("return Math.max(5.5 * Math.SQRT2, (layer.from + frame) * ppf) + \"px\";"),
+        "a marker or keyframe at frame 0 stays clear of the label column"
+    );
     for hook in [
         "function resetLayers",
         "track.sound === true",
