@@ -921,8 +921,8 @@ function pasteClipboard() {
   }
 }
 
-function uniqueName(doc, base) {
-  const names = new Set(doc.layers.map((layer) => layer.name));
+function uniqueName(doc, base, exceptId) {
+  const names = new Set(doc.layers.filter((layer) => layer.id !== exceptId).map((layer) => layer.name));
   if (!names.has(base)) return base;
   for (let n = 2; n < 1000; n++) {
     if (!names.has(base + " " + n)) return base + " " + n;
@@ -1138,7 +1138,7 @@ function closeInlineEditor(commit) {
     discardProvisionalLayer(provisional.id);
     setStatus("Layer removed", "");
   } else if (provisional && layer) {
-    commitInlineText(layer, text, provisional.key, provisional.label);
+    commitInlineText(layer, text, provisional.key, provisional.label, true);
   } else if (layer && commit && text !== original) {
     commitInlineText(layer, text, key, "Edit Text");
   }
@@ -1146,14 +1146,14 @@ function closeInlineEditor(commit) {
   ensureFrame();
 }
 
-function commitInlineText(layer, text, key, label) {
+function commitInlineText(layer, text, key, label, fresh) {
   studio.mutate(label, (doc) => {
     const target = doc.layers.find((item) => item.id === layer.id);
     if (!target) return;
     target.text = text;
     const defaultName = target.kind.charAt(0).toUpperCase() + target.kind.slice(1);
     const firstLine = text.split("\n")[0].trim();
-    if (target.name === defaultName && firstLine) target.name = firstLine.slice(0, 24);
+    if (firstLine && (fresh || target.name === defaultName)) target.name = uniqueName(doc, firstLine.slice(0, 24), target.id);
   }, key);
 }
 

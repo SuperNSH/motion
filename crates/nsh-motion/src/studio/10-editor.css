@@ -210,28 +210,29 @@
 .tl-row.studio.dragging .clip { opacity: 0.6; }
 .clip .clip-lock { display: none; color: var(--mark); margin-right: 4px; }
 .tl-row.studio.is-locked .clip-lock { display: block; }
-.tl-row.studio.is-locked .clip { cursor: default; background: rgba(240, 184, 106, 0.08); box-shadow: inset 0 0 0 1px rgba(240, 184, 106, 0.55); }
-.tl-row.studio.is-locked .clip.selected { background: rgba(240, 184, 106, 0.18); box-shadow: inset 0 0 0 1.5px var(--mark); }
+.tl-row.studio.is-locked .clip { cursor: default; background: rgba(240, 184, 106, 0.08); --ring: inset 0 0 0 1px rgba(240, 184, 106, 0.55); }
+.tl-row.studio.is-locked .clip.selected { background: rgba(240, 184, 106, 0.18); --ring: inset 0 0 0 1.5px var(--mark); }
 .tl-row.studio.is-locked .clip-handle { cursor: default; }
 .tl-row.studio.is-locked .tl-label .icon-btn[aria-pressed="true"] { color: var(--mark); }
 .clip {
   --kind: var(--vid);
+  --cap: inset 3px 0 0 var(--kind);
+  --ring: inset 0 0 0 1px color-mix(in srgb, var(--kind) 45%, transparent);
   position: absolute; top: 4px; height: 22px; border-radius: 5px; color: var(--text); font-size: 11px;
-  background: color-mix(in srgb, var(--kind) 18%, var(--panel)); border-left: 3px solid var(--kind);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--kind) 45%, transparent); cursor: grab; display: flex; align-items: center; justify-content: center;
-  padding: 0 10px 0 7px; min-width: 4px;
+  background: color-mix(in srgb, var(--kind) 18%, var(--panel)); box-shadow: var(--cap), var(--ring);
+  cursor: grab; display: flex; align-items: center; justify-content: center; padding: 0 10px; min-width: 4px;
 }
-.clip:hover { box-shadow: inset 0 0 0 1px var(--select); }
-.clip.selected { background: color-mix(in srgb, var(--kind) 30%, var(--panel)); box-shadow: inset 0 0 0 1.5px var(--select); }
+.clip:hover { --ring: inset 0 0 0 1px var(--select); }
+.clip.selected { background: color-mix(in srgb, var(--kind) 30%, var(--panel)); --ring: inset 0 0 0 1.5px var(--select); }
 .clip.inactive { background: color-mix(in srgb, var(--kind) 8%, var(--panel)); }
-.clip.dragging { cursor: grabbing; box-shadow: inset 0 0 0 1.5px var(--select), 0 8px 24px rgba(0, 0, 0, 0.5); z-index: 2; }
+.clip.dragging { cursor: grabbing; box-shadow: var(--cap), var(--ring), 0 8px 24px rgba(0, 0, 0, 0.5); z-index: 2; }
 .clip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; min-width: 0; }
 .clip-handle { position: absolute; top: 0; bottom: 0; width: 8px; cursor: ew-resize; opacity: 0; }
 .clip:hover .clip-handle, .clip.selected .clip-handle, .clip.dragging .clip-handle { opacity: 1; }
 .clip-handle.in { left: 0; }
 .clip-handle.out { right: 0; }
 .clip-handle::after { content: ""; position: absolute; top: 5px; bottom: 5px; width: 3px; border-radius: 2px; background: var(--select); }
-.clip-handle.in::after { left: 4px; }
+.clip-handle.in::after { left: 3px; }
 .clip-handle.out::after { right: 2px; }
 .clip-handle:hover::after, .clip-handle.dragging::after { background: var(--accent-2); }
 .transition-badge {
@@ -266,7 +267,7 @@
 .tl-snap-guide { position: absolute; top: 44px; bottom: 0; width: 1px; margin-left: -0.5px; background: var(--snap); z-index: 4; pointer-events: none; }
 #tl.razor .clip, #tl.razor .clip-handle { cursor: crosshair; }
 .viewport.razor #canvas { cursor: crosshair; }
-.tl-row.markers { height: 22px; background: var(--panel-2); }
+.tl-row.markers { position: sticky; top: 44px; z-index: 3; height: 22px; background: var(--panel-2); }
 .tl-row.markers .tl-label { cursor: default; color: var(--faint); font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; background: var(--panel-2); }
 .tl-row.markers .tl-track { cursor: copy; }
 .marker { position: absolute; top: 3px; width: 12px; height: 12px; margin-left: -6px; cursor: ew-resize; }

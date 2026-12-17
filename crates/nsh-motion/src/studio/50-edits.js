@@ -60,6 +60,7 @@ function addLayer(kind, box, extra, edit) {
   if (!c) return null;
   const rect = box || { x: (c.width - defaultSize(kind).width) / 2, y: (c.height - defaultSize(kind).height) / 2, width: defaultSize(kind).width, height: defaultSize(kind).height };
   const layer = Object.assign(defaultLayer(kind, rect), extra || {});
+  layer.name = uniqueName(studio.doc, layer.name);
   if (!editsLoaded()) {
     setStatus("The Studio layers are not available on this server", "bad");
     return null;
@@ -180,15 +181,13 @@ function cloneLayer(layer, id, doc) {
 function duplicateLayers(ids) {
   const created = [];
   studio.mutate("Duplicate", (doc) => {
-    const insertions = [];
     ids.forEach((id) => {
       const index = doc.layers.findIndex((layer) => layer.id === id);
       if (index < 0) return;
       const copy = cloneLayer(doc.layers[index], newLayerId(), doc);
-      insertions.push({ index, copy });
+      doc.layers.splice(index + 1, 0, copy);
       created.push(copy.id);
     });
-    insertions.sort((a, b) => b.index - a.index).forEach(({ index, copy }) => doc.layers.splice(index + 1, 0, copy));
   }, studio.beginGesture("duplicate"));
   return created;
 }
