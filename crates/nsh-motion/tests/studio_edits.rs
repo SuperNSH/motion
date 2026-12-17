@@ -10,9 +10,9 @@ use nsh_motion::{
 use nsh_motion::{FrameRange, Renderer, composite, overlay};
 use nsh_render::{FontRegistry, Painter, SkiaTextEngine};
 use nsh_scene::display::{DisplayItem, DisplayList, Paint, Rect, Rgba, Size as DSize};
-use std::sync::Arc;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
