@@ -88,6 +88,9 @@ const FIT_CAPTIONS: Record<StudioFit, string> = { fill: "Fill (stretch)", cover:
 const STYLE_CAPTIONS: Record<StudioFontStyle, string> = { normal: "Normal", italic: "Italic" };
 const TRANSFORM_CAPTIONS: Record<StudioTextTransform, string> = { none: "None", uppercase: "UPPERCASE", lowercase: "lowercase", capitalize: "Capitalize" };
 const DECORATION_CAPTIONS: Record<StudioTextDecoration, string> = { none: "None", underline: "Underline", "line-through": "Line through" };
+// why: the browser page's words for the same identifiers (exact.html's selects and TRANSITION_LABELS), so both studios name a transition or easing alike.
+const TRANSITION_CAPTIONS: Record<TransitionKind, string> = { fade: "Fade", slideUp: "Slide Up", slideDown: "Slide Down", slideLeft: "Slide Left", slideRight: "Slide Right", scalePop: "Scale Pop", blur: "Blur", wipe: "Wipe", circleIris: "Circle Iris" };
+const EASING_CAPTIONS: Record<StudioEasing, string> = { linear: "Linear", easeIn: "Ease in", easeOut: "Ease out", easeInOut: "Ease in out", spring: "Spring" };
 const DEFAULT_SHADOW = { color: "#00000080", x: 0, y: 4, blur: 12 };
 const FALLBACK_TRANSITION: StudioTransition = { kind: "fade", duration: DEFAULT_TRANSITION, easing: "easeOut" };
 const DEFAULT_FILL = "#86aaff";
@@ -639,7 +642,7 @@ function KeyframeCard(props: { store: StudioStore; layer: () => StudioLayer; pro
             <ChipRow>
               {EASINGS.map((easing) => (
                 <StudioButton label={`Easing of ${prop} at ${keyframe().frame} ${easing}`} selected={() => keyframe().easing === easing} disabled={locked} onPress={() => tap(store, () => store.dispatch({ type: "SET_KEYFRAME_EASING", id: l().id, prop, frame: keyframe().frame, easing }))}>
-                  {easing}
+                  {EASING_CAPTIONS[easing]}
                 </StudioButton>
               ))}
             </ChipRow>
@@ -668,7 +671,7 @@ function TransitionCard(props: { store: StudioStore; layer: () => StudioLayer; e
         </StudioButton>
         {TRANSITIONS.map((kind) => (
           <StudioButton label={`Transition ${edge} ${kind}`} selected={() => current()?.kind === kind} disabled={locked} onPress={() => tap(store, () => change({ kind }))}>
-            {kind}
+            {TRANSITION_CAPTIONS[kind]}
           </StudioButton>
         ))}
       </ChipRow>
@@ -679,7 +682,7 @@ function TransitionCard(props: { store: StudioStore; layer: () => StudioLayer; e
             <ChipRow>
               {EASINGS.map((easing) => (
                 <StudioButton label={`${title} easing ${easing}`} selected={() => current()?.easing === easing} disabled={locked} onPress={() => tap(store, () => change({ easing }))}>
-                  {easing}
+                  {EASING_CAPTIONS[easing]}
                 </StudioButton>
               ))}
             </ChipRow>

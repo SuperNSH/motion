@@ -249,6 +249,23 @@ test("the Motion tab toggles, eases and deletes keyframes and sets transitions",
   await shot(app, "animate-transitions");
 });
 
+test("the Motion chips caption transitions and easings with the browser page's words and keep the identifiers in their labels", async () => {
+  const app = await sidebar();
+  await app.press("label:Add text layer");
+  await app.press("label:Motion tab");
+  await app.press("label:Toggle keyframe on x");
+  await app.press("label:Transition in slideUp");
+  const shown = app.texts();
+  for (const caption of ["Fade", "Slide Up", "Slide Down", "Slide Left", "Slide Right", "Scale Pop", "Blur", "Wipe", "Circle Iris", "Linear", "Ease in", "Ease out", "Ease in out", "Spring"]) {
+    expect(shown.includes(caption), caption).toBe(true);
+  }
+  expect(shown.filter((caption) => /^(fade|slideUp|slideDown|slideLeft|slideRight|scalePop|blur|wipe|circleIris|linear|easeIn|easeOut|easeInOut|spring)$/.test(caption))).toEqual([]);
+  expect([app.count("label:Transition in slideUp"), app.count("label:Transition out circleIris"), app.count("label:Easing of x at 0 easeInOut"), app.count("label:In easing spring"), app.count("label:In easing easeOut")]).toEqual([1, 1, 1, 1, 1]);
+  await app.press("label:Easing of x at 0 easeInOut");
+  await app.press("label:In easing spring");
+  expect([selected(app, "Easing of x at 0 easeInOut"), selected(app, "Easing of x at 0 linear"), has(app, "1", "in:slideUp 12 spring")]).toEqual([true, false, true]);
+});
+
 test("the Filled switch hides for a line or an arrow, which draw a stroke and no fill, and shows for every other shape and a badge", async () => {
   const app = await sidebar();
   await app.press("label:Add shape layer");
