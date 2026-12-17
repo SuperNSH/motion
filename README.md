@@ -304,10 +304,10 @@ the install line.
   (text amber, shapes violet, badges green, images mint, sequences teal): a clip drags to move, its edges trim, the Razor tool or
   Split splits at the playhead, transition strips (amber in, cyan out) and per-property keyframe diamonds show on the
   clip. The sidebar has Style (text and presets, fonts, weight, style, transform, decoration and max width, shape,
-  fill, or the stroke a line or arrow draws with, radius, padding, shadow, transform, timing, an image's file and
-  fit, then blend, blur and backdrop blur), Motion (keyframes per property with easings, in and out transitions,
-  every control disabled for a locked layer), Layers (topmost first: reorder, lock, hide, align) and Project
-  (composition, frame metadata, sidecar path and status, Save, Copy TSX, Export MP4, a TSX preview, preview
+  fill, or the stroke a line or arrow draws with, radius, padding, shadow, transform, timing, an image's file, fit,
+  radius and stroke, then blend, blur and backdrop blur), Motion (keyframes per property with easings, in and out
+  transitions, every control disabled for a locked layer), Layers (topmost first: reorder, lock, hide, align) and
+  Project (composition, frame metadata, sidecar path and status, Save, Copy TSX, Export MP4, a TSX preview, preview
   toggles). A gradient fill is the one field the window shows but does not edit: it reads as a gradient with its
   angle and stops, and "Use a colour instead" or any swatch replaces it. Layers and markers are saved to
   `<entry>.studio.json` beside the entry, the file `render --studio` reads, under the same limits as the browser

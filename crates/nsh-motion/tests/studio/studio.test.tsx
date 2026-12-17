@@ -292,13 +292,13 @@ test("the inspector edits the selected layer's text, size, position and timing l
   await app.type("id:inspector-text", "Hello studio");
   expect(app.count("text:Hello studio")).toBe(3);
   expect(text(app, "id:font-size-value")).toBe("16");
-  await dragSlider(app, "id:inspector-font-size", "Font size", 0.5);
+  await dragSlider(app, "id:inspector-font-size", "Size", 0.5);
   expect(Number(text(app, "id:font-size-value"))).toBeGreaterThan(30);
   expect(text(app, "id:x-value")).toBe("32");
   await dragSlider(app, "id:inspector-x", "X", 0.2);
   expect(Number(text(app, "id:x-value"))).toBeGreaterThanOrEqual(200);
   expect(Number(text(app, "id:x-value"))).toBeLessThan(320 - 60);
-  await dragSlider(app, "id:inspector-start", "Start f", 0.5);
+  await dragSlider(app, "id:inspector-start", "Start", 0.5);
   const start = Number(text(app, "id:start-value"));
   expect(start).toBeGreaterThanOrEqual(28);
   expect(start).toBeLessThanOrEqual(31);

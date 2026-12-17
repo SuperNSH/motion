@@ -103,6 +103,8 @@ function Controls(props: { store: StudioStore; fixtures?: boolean }) {
           store.dispatch({ type: "UPDATE_LAYER", id: "layer-1", patch: { text: { fontWeight: weight === 300 ? 600 : 300 } } });
         })}
         {button("Break the sidecar", () => brokenStore.set(brokenStore() === null ? makeBrokenStore() : null))}
+        {button("Hold a broken sidecar read", () => heldStore.set(makeBrokenStore(() => new Promise<string>((resolve) => { settleRead = () => resolve(BROKEN_SIDECAR); }))))}
+        {button("Settle the held sidecar read", () => settleRead?.())}
         {button("Load the superset sidecar", () => store.dispatch({ type: "LOAD_SIDECAR", json: JSON.stringify(superset) }))}
       </View>
     );
@@ -149,13 +151,15 @@ const failSaves = signal(false);
 const copyStatus = signal("");
 const failedStore = signal<StudioStore | null>(null);
 const brokenStore = signal<StudioStore | null>(null);
+const heldStore = signal<StudioStore | null>(null);
+let settleRead: (() => void) | null = null;
 const EXPORT_PATHS = { entry: "/tmp/nsp-inspector/scene.tsx", sidecar: "/tmp/nsp-inspector/scene.studio.json" };
 const BROKEN_SIDECAR = JSON.stringify({ format: 1, compositions: { main: { layers: [{ id: "l_1", kind: "sticker" }] } } });
 
-function makeBrokenStore(): StudioStore {
+function makeBrokenStore(read: (path: string) => Promise<string> = async () => BROKEN_SIDECAR): StudioStore {
   const paths = (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths;
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = EXPORT_PATHS;
-  const store = createStudioStore(previewState, { read: async () => BROKEN_SIDECAR, write: async () => {} });
+  const store = createStudioStore(previewState, { read, write: async () => {} });
   (globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = paths;
   return store;
 }
@@ -195,6 +199,8 @@ function Readout(props: { store: StudioStore }) {
       {readout("harness-copy", () => copyStatus())}
       {readout("harness-broken-load", () => brokenStore()?.loadStatus() ?? "")}
       {readout("harness-broken-load-error", () => brokenStore()?.loadError() ?? "")}
+      {readout("harness-held-load", () => heldStore()?.loadStatus() ?? "")}
+      {readout("harness-held-load-error", () => heldStore()?.loadError() ?? "")}
       {readout("harness-layer-1", () => layerLine(store, "layer-1"))}
       {readout("harness-layer-2", () => layerLine(store, "layer-2"))}
       {readout("harness-layer-3", () => layerLine(store, "layer-3"))}
@@ -230,9 +236,10 @@ function Harness() {
         <Controls store={store} fixtures />
       </View>
       <Readout store={store} />
-      <If when={failedStore() === null && brokenStore() === null}>{() => <StudioSidebar store={store} />}</If>
+      <If when={failedStore() === null && brokenStore() === null && heldStore() === null}>{() => <StudioSidebar store={store} />}</If>
       <If when={failedStore()}>{(failed) => <StudioSidebar store={failed()} />}</If>
       <If when={brokenStore()}>{(broken) => <StudioSidebar store={broken()} />}</If>
+      <If when={heldStore()}>{(held) => <StudioSidebar store={held()} />}</If>
     </View>
   );
 }
