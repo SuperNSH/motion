@@ -263,26 +263,58 @@ prints the same object as the MCP `inspect` tool.
 
 ### `nsh-motion preview <entry>`
 
-Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command comes from the
-`NSH` variable or the search path; without it the command stops and prints the install line.
+Opens the composition in a native window that plays it live, through `nsh run`. The `nsh` command is the one the
+`NSH` variable names, or the newest by `nsh --version` among `~/.local/bin`, `~/.nsh/bin` and `PATH`, in that order
+for a tie, so a Homebrew 0.4.0 no longer shadows a 0.9.0 in `~/.local/bin`. Without one, the command stops and prints
+the install line.
 
 - Play, pause, scrub, previous and next frame, jump to start and end, in and out points, loop, rates of 0.25, 0.5,
   1 and 2, and a composition picker when the entry has more than one.
-- Keys: Space plays or pauses; Left and Right step a frame, Shift with them ten; Home and End; `i` and `o` set the in
-  and out points; `l` toggles loop.
+- Keys: Space plays or pauses; Left and Right step a frame (Shift: ten), or nudge the selected layers by a pixel
+  (Shift: ten) when there is a selection; Home and End; `i` and `o` set the in and out points; `l` toggles loop; the
+  studio adds `v` `t` `r` `b` `h` `c` for the tools, `m` for a marker, `Cmd/Ctrl+Z` and `Cmd/Ctrl+Shift+Z` for undo and
+  redo, `Cmd/Ctrl+D`, `C`, `V`, `A`, `S`, `Cmd/Ctrl+Shift+K` to split at the playhead, `[` `]` to reorder, `1`–`4` for
+  the sidebar tabs, `f` Fit, `g` grid, `s` safe areas, and `?` (`Shift+/`) for the shortcuts overlay.
 - Saving a file reloads the window and keeps the playhead. The preview lives inside your app: `.nsh-motion/` holds
   its modules and one `preview-<hash>.tsx` entry per preview, and the app's `nsh.json` gets two aliases the first
-  time (or is created). The preview writes a `.gitignore` into `.nsh-motion/`, so git ignores that directory; `init` also
-  lists it in the project's `.gitignore`.
+  time (or is created) plus the capabilities the studio and the preview run under: `fs` read and write `.` in the
+  app, `process.execute` `nsh-motion`, and `clipboard` and `audio` (declaring any capability drops the rest). An existing `capabilities` keeps its entries and layout and gains only the
+  missing ones. The `preview-<hash>.tsx` entry opens with `globalThis.__nshMotionStudioPaths = { entry, sidecar, fontsDir }`,
+  the paths of the entry, of its `<entry>.studio.json` and of `.nsh-motion/fonts/`, where the preview writes the renderer's
+  bundled fonts (Inter, JetBrains Mono, Newsreader, Oswald, Space Grotesk) for the studio to register, so the stage sets text in
+  the fonts the render uses. The `nsh run` child gets the directory of the running `nsh-motion` first in `PATH`, so Export MP4
+  finds `nsh-motion` by name however the preview was launched. The preview writes a `.gitignore` into
+  `.nsh-motion/`, so git ignores that directory; `init` also lists it in the project's `.gitignore`.
 - Audible composition tracks are pre-mixed into `.nsh-motion/audio/preview-<hash>-<idx>.wav` (via ffmpeg when installed, or the built-in 48 kHz WAV mixer) and played in sync through NSH's `AudioPlayer`, with a Sound/Muted button and volume slider in the transport (0.5x–2x playback rates; outside that range audio pauses). Host-side `PreviewAudioPlayer` also supports `afplay` and `ffplay`.
-- The window is the native studio: a top bar (composition picker, Fit / 50% / 100% zoom, `+ Text`, `+ Shape`, safe
-  areas), the live stage in the middle, a dock below (transport, a ruler with a scrubber, a track for the composition,
-  one per `<Sequence name>` and one per overlay layer) and a sidebar with Inspector, Layers and Composition tabs.
-  Overlay layers are drawn over the composition inside the stage, in composition pixels, selected on the stage or in
-  the Layers tab, and edited live in the Inspector (text and presets, size, colour, X/Y/W/H, opacity, start and
-  duration, visibility, duplicate, delete). They belong to the window, not to the entry. The window is at most
-  1280×800 points, the stage taking the room a 300-point sidebar, a 44-point top bar and a 236-point dock leave it;
-  a 1920×1080 entry opens at 1175×800.
+- The window is the native studio. A two-row top bar holds the composition picker, Undo and Redo, Fit / 50% / 100%
+  zoom, Grid, Safe, Save, Copy TSX and the shortcuts overlay, then the tools (`V` Select, `T` Text, `R` Shape, `B`
+  Badge, `H` Hand, `C` Razor) and the Add strip (Title, Subtitle, Lower third, Pill, Shape, Arrow: one click drops a
+  styled layer at the playhead, one undo step removes it), beside the sidecar status. The stage shows the composition
+  live with the overlay layers drawn over it in composition pixels, their keyframes, easings and in/out transitions
+  evaluated at the playhead; layers are selected by click (Shift extends), moved and resized with the 8-handle gizmo,
+  rotated from its stem, snapped by their drawn edges (scaled or rotated) to the stage centre, edges and the other
+  layers (Alt bypasses), placed by a click with the Text, Shape or Badge tool, and panned with the Hand tool;
+  Ctrl-wheel zooms around the pointer. The dock holds the transport in two rows (Start, steps, Play, End, Loop, rates,
+  in and out points, Split at the playhead, markers; then the timeline zoom with Fit, sound when the composition has
+  audio, and the tabular timecode, which never leaves the window at any width from 960 up), a ruler with the amber
+  in/out range and clickable markers (`+ Marker` and `M` toggle one at the playhead, Alt-click deletes one), and a
+  track per composition, `<Sequence name>` and overlay layer with eye and lock toggles, clips colour-coded by kind
+  (text amber, shapes violet, badges green, sequences teal): a clip drags to move, its edges trim, the Razor tool or
+  Split splits at the playhead, transition strips (amber in, cyan out) and per-property keyframe diamonds show on the
+  clip. The sidebar has Style (text and presets, fonts, weight, tracking, leading, shape, fill, or the stroke a line
+  or arrow draws with, radius, padding, shadow, transform, timing), Motion (keyframes per property with easings, in
+  and out transitions, every control disabled for a locked layer), Layers (topmost first: reorder, lock, hide, align)
+  and Project (composition, frame metadata, sidecar path and status, Save, Copy TSX, Export MP4, a TSX preview,
+  preview toggles). Layers are saved to `<entry>.studio.json` beside the entry, the file `render --studio` reads;
+  Export MP4 runs `nsh-motion render --studio --renderer gpu` into `out/<composition>.mp4` beside the entry. The
+  stage, that painter and the copied TSX draw a layer the same way (a badge grown to its text, one clip formula per
+  transition edge on both edges of a clip, a line's or arrow's caps flush with the box under a clip transition) and
+  differ only in anti-aliasing. Every edit is one undo step: a drag, a preset, a split, or a typing session in any
+  text field (Enter or the next edit ends it). The window is at most 1280×800 points, the stage taking the room a
+  300-point sidebar, an 84-point top bar and a 286-point dock (two transport rows, six track rows) leave it; a
+  1920×1080 entry opens at 1015×800. The sidecar takes the `easeIn` easing and the `slideDown` and `slideRight`
+  transitions beside the others. The state machine is `tsx/native-studio-state.ts` (pure), modelled in
+  `docs/specs/native_studio.tla` and checked after every transition by `crates/nsh-motion/tests/studio/state.test.tsx`.
 
 `nsh-motion preview <entry> --target <macos|linux|windows|web>` opens the preview in NSH's host for that platform (`nsh run
 --target`) instead of a window on this desktop; without `--target` nothing changes. `--window-size` goes to the desktop

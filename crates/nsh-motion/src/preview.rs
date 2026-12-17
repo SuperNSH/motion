@@ -3,12 +3,14 @@
 //! assets, theme, locales, packages and hot reload work as they do for the app.
 //!
 //! In the app directory:
-//! - `nsh.json`: the user's, with the `nsh-motion` and `nsh-motion/player` aliases added once (or created).
+//! - `nsh.json`: the user's, with the `nsh-motion` and `nsh-motion/player` aliases and the studio's `capabilities` added
+//!   once (or created).
 //! - `.nsh-motion/nsh-motion/`: the authoring modules, the player and `preview.ts`.
-//! - `.nsh-motion/preview-<8 hex digits>.tsx`: the entry `nsh run` opens; it imports the preview module, then the entry.
+//! - `.nsh-motion/preview-<8 hex digits>.tsx`: the entry `nsh run` opens; it names the studio's paths on `globalThis`,
+//!   imports the preview module, then the entry.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::File,
     io::Read,
@@ -24,7 +26,7 @@ use crate::{
     AudioClip, Cancel, Driver, Error,
     assets::AssetResolver,
     bundle::{self, Bundle},
-    render,
+    render, studio_edits,
 };
 
 /// The directory, inside the app, that holds the preview's files.
@@ -32,6 +34,7 @@ const STATE_DIR: &str = ".nsh-motion";
 /// The directory of the modules inside `STATE_DIR`, which the aliases name.
 const MODULE_DIR: &str = "nsh-motion";
 const AUDIO_DIR: &str = "audio";
+const FONTS_DIR: &str = "fonts";
 const PREVIEW_AUDIO_PREFIX: &str = "preview-audio-";
 const AUDIO_POST_MARKER: &str = "\"nsh-motion:audio\"";
 const MIX_RATE: u32 = 48_000;
@@ -41,10 +44,17 @@ const MAX_RATE: f64 = 2.0;
 const MIN_SEEK_SLICE_S: f64 = 0.005;
 const WAV_HEADER_LEN: usize = 44;
 
-/// The window's module, which only the preview entry imports.
+/// The window's modules, which only the preview entry imports.
 const PREVIEW_FILES: &[(&str, &str)] = &[
     ("preview.ts", include_str!("../../../tsx/preview.ts")),
     ("native-studio.tsx", include_str!("../../../tsx/native-studio.tsx")),
+    ("native-studio-state.ts", include_str!("../../../tsx/native-studio-state.ts")),
+    ("native-studio-store.ts", include_str!("../../../tsx/native-studio-store.ts")),
+    ("native-studio-ui.tsx", include_str!("../../../tsx/native-studio-ui.tsx")),
+    ("native-studio-stage.tsx", include_str!("../../../tsx/native-studio-stage.tsx")),
+    ("native-studio-shortcuts.tsx", include_str!("../../../tsx/native-studio-shortcuts.tsx")),
+    ("native-studio-timeline.tsx", include_str!("../../../tsx/native-studio-timeline.tsx")),
+    ("native-studio-inspector.tsx", include_str!("../../../tsx/native-studio-inspector.tsx")),
 ];
 
 /// The aliases the user's `nsh.json` needs for the preview modules: the name and the file, from the app directory.
@@ -59,8 +69,8 @@ const TEMPLATE_CONFIG: &str = include_str!("../templates/nsh.json");
 const MAX_WINDOW: (f64, f64) = (1280.0, 800.0);
 const STAGE_MARGIN: u32 = 12;
 const SIDEBAR_WIDTH: u32 = 300;
-const TOP_BAR_HEIGHT: u32 = 44;
-const DOCK_HEIGHT: u32 = 236;
+const TOP_BAR_HEIGHT: u32 = 84;
+const DOCK_HEIGHT: u32 = 286;
 const MIN_WIDTH: u32 = 960;
 const STUDIO_WIDTH_CHROME: u32 = STAGE_MARGIN * 3 + SIDEBAR_WIDTH;
 const STUDIO_HEIGHT_CHROME: u32 = STAGE_MARGIN * 4 + TOP_BAR_HEIGHT + DOCK_HEIGHT;
@@ -97,14 +107,21 @@ pub fn prepare(entry: &Path) -> Result<Prepared, Error> {
     write_files(&modules, bundle::TSX_FILES)?;
     write_files(&modules, bundle::PLAYER_FILES)?;
     write_files(&modules, PREVIEW_FILES)?;
+    let fonts = state.join(FONTS_DIR);
+    for (name, bytes) in nsh_render::bundled_font_files() {
+        write_bytes(&fonts.join(name), bytes)?;
+    }
     let stem = entry_stem(&app, &entry);
     let audio_module = prepare_entry_audio(&state, &entry, &stem)?;
+    let header = studio_paths_line(&entry, &fonts)?;
     let wrapper = match &audio_module {
         Some(module) => format!(
-            "import \"./{MODULE_DIR}/preview\";\nimport \"./{module}\";\nimport {};\n",
+            "{header}import \"./{MODULE_DIR}/preview\";\nimport \"./{module}\";\nimport {};\n",
             bundle::import_literal(&state, &entry)
         ),
-        None => format!("import \"./{MODULE_DIR}/preview\";\nimport {};\n", bundle::import_literal(&state, &entry)),
+        None => {
+            format!("{header}import \"./{MODULE_DIR}/preview\";\nimport {};\n", bundle::import_literal(&state, &entry))
+        }
     };
     let file = state.join(format!("preview-{stem}.tsx"));
     write_text(&file, &wrapper)?;
@@ -117,25 +134,47 @@ fn entry_stem(app: &Path, entry: &Path) -> String {
     digest[..8].to_owned()
 }
 
-/// Adds the preview aliases to the app's `nsh.json`, creating the file from the template when there is none. Returns
-/// the notice for what it did, or none when nothing changed.
+fn studio_paths_line(entry: &Path, fonts_dir: &Path) -> Result<String, Error> {
+    let sidecar = studio_edits::sidecar_path(entry)?;
+    let mut paths = Map::new();
+    paths.insert("entry".to_owned(), json!(entry.to_string_lossy()));
+    paths.insert("sidecar".to_owned(), json!(sidecar.to_string_lossy()));
+    paths.insert("fontsDir".to_owned(), json!(fonts_dir.to_string_lossy()));
+    Ok(format!(
+        "(globalThis as {{ __nshMotionStudioPaths?: unknown }}).__nshMotionStudioPaths = {};\n",
+        Value::Object(paths)
+    ))
+}
+
+/// Adds what the preview and the studio need to the app's `nsh.json`, creating the file from the template when there is
+/// none. Returns the notice for what it did, or none when nothing changed.
 fn ensure_config(path: &Path) -> Result<Option<String>, Error> {
     let name = path.display().to_string();
     match nsh_bundler::app_dir::read(path) {
         Ok(text) => {
-            let Some(updated) = config_with_aliases(&text).map_err(|why| Error::invalid(format!("{name}: {why}")))?
+            let Some((updated, changes)) =
+                config_updated(&text).map_err(|why| Error::invalid(format!("{name}: {why}")))?
             else {
                 return Ok(None);
             };
             write_atomic(path, &updated)?;
-            Ok(Some(format!(
-                "nsh-motion: added the nsh-motion and nsh-motion/player aliases to {name}, which the preview window imports through"
-            )))
+            let mut lines = Vec::new();
+            if changes.aliases {
+                lines.push(format!(
+                    "nsh-motion: added the nsh-motion and nsh-motion/player aliases to {name}, which the preview window imports through"
+                ));
+            }
+            if changes.capabilities {
+                lines.push(format!(
+                    "{name}: added capabilities.fs read/write in the app and process.execute nsh-motion for the studio's Save and Export"
+                ));
+            }
+            Ok(Some(lines.join("\n")))
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             write_atomic(path, TEMPLATE_CONFIG)?;
             Ok(Some(format!(
-                "nsh-motion: created {name} with the nsh-motion aliases, which the preview window imports through"
+                "nsh-motion: created {name} with the nsh-motion aliases, which the preview window imports through, and the capabilities the studio's Save and Export run under"
             )))
         }
         Err(error) => Err(Error::io(format!("reading {name}"), error)),
@@ -155,11 +194,18 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), Error> {
     })
 }
 
-/// What the preview needs from an app's aliases: the ones to add, and the ones under `./.nsh-motion/` to point at
-/// their current target (the preview owns that directory, and a later version may have moved its files).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Changes {
+    aliases: bool,
+    capabilities: bool,
+}
+
+/// What the preview and the studio need from an app's `nsh.json`: the members to add, as the objects that lack them
+/// (`resolve.alias` for the preview modules, `capabilities` for the studio), and the aliases under `./.nsh-motion/`
+/// to point at their current target (the preview owns that directory, and a later version may have moved its files).
 #[derive(Debug, PartialEq, Eq)]
 struct Plan {
-    add: Vec<(&'static str, &'static str)>,
+    grants: Map<String, Value>,
     replace: Vec<(&'static str, &'static str)>,
 }
 
@@ -175,11 +221,13 @@ fn plan(config: &Map<String, Value>) -> Result<Plan, String> {
         },
         Some(_) => return Err("\"resolve\" is not an object".to_owned()),
     };
-    let mut add = Vec::new();
+    let mut add = Map::new();
     let mut replace = Vec::new();
     for &(name, target) in ALIASES {
         match alias.and_then(|map| map.get(name)) {
-            None => add.push((name, target)),
+            None => {
+                add.insert(name.to_owned(), json!(target));
+            }
             Some(Value::String(current)) if current == target => {}
             Some(Value::String(current)) if current.starts_with("./.nsh-motion/") => replace.push((name, target)),
             Some(other) => {
@@ -189,16 +237,68 @@ fn plan(config: &Map<String, Value>) -> Result<Plan, String> {
             }
         }
     }
-    Ok(Plan { add, replace })
+    let mut grants = Map::new();
+    if !add.is_empty() {
+        grants.insert("resolve".to_owned(), json!({ "alias": Value::Object(add) }));
+    }
+    // why: nsh denies undeclared file writes, subprocesses, the clipboard and audio, and declaring any capability drops the rest; the studio saves the sidecar, spawns nsh-motion render and copies TSX, and the preview plays audio.
+    let capabilities = json!({
+        "clipboard": true,
+        "audio": true,
+        "fs": { "read": ["."], "write": ["."] },
+        "process": { "execute": ["nsh-motion"] }
+    });
+    if let Some(lacking) = lacking(config.get("capabilities"), &capabilities) {
+        grants.insert("capabilities".to_owned(), lacking);
+    }
+    Ok(Plan { grants, replace })
+}
+
+fn lacking(have: Option<&Value>, wanted: &Value) -> Option<Value> {
+    match have {
+        None | Some(Value::Null) => Some(wanted.clone()),
+        Some(Value::Object(have)) => match wanted {
+            Value::Object(wanted) => {
+                let lacking: Map<String, Value> = wanted
+                    .iter()
+                    .filter_map(|(key, wanted)| lacking(have.get(key), wanted).map(|part| (key.clone(), part)))
+                    .collect();
+                (!lacking.is_empty()).then_some(Value::Object(lacking))
+            }
+            _ => None,
+        },
+        Some(Value::Array(have)) => match wanted {
+            Value::Array(wanted) => {
+                let lacking: Vec<Value> = wanted.iter().filter(|item| !have.contains(item)).cloned().collect();
+                (!lacking.is_empty()).then_some(Value::Array(lacking))
+            }
+            _ => None,
+        },
+        Some(_) => None,
+    }
 }
 
 /// Applies `plan` to a parsed config (the shape `plan` checked).
 fn apply(config: &mut Map<String, Value>, plan: &Plan) {
+    merge(config, &plan.grants);
     let resolve =
         config.entry("resolve").or_insert_with(|| json!({})).as_object_mut().expect("the plan checked resolve");
     let alias = resolve.entry("alias").or_insert_with(|| json!({})).as_object_mut().expect("the plan checked alias");
-    for &(name, target) in plan.add.iter().chain(&plan.replace) {
+    for &(name, target) in &plan.replace {
         alias.insert(name.to_owned(), json!(target));
+    }
+}
+
+fn merge(config: &mut Map<String, Value>, grants: &Map<String, Value>) {
+    for (key, grant) in grants {
+        let have = config.entry(key.clone()).or_insert(Value::Null);
+        if have.is_null() {
+            *have = grant.clone();
+        } else if let (Value::Object(have), Value::Object(grant)) = (&mut *have, grant) {
+            merge(have, grant);
+        } else if let (Value::Array(have), Value::Array(lacking)) = (&mut *have, grant) {
+            have.extend(lacking.iter().cloned());
+        }
     }
 }
 
@@ -320,23 +420,37 @@ fn json_str(text: &str) -> String {
     serde_json::to_string(text).expect("a string is JSON")
 }
 
-/// The alias entries, separated by commas and line breaks at `indent`; the first line is the caller's to indent.
-fn entries_body(entries: &[(&str, &str)], indent: &str, eol: &str) -> String {
-    let lines: Vec<String> =
-        entries.iter().map(|(name, target)| format!("{}: {}", json_str(name), json_str(target))).collect();
-    lines.join(&format!(",{eol}{indent}"))
+fn json_text(value: &Value, indent: &str, unit: &str, eol: &str) -> String {
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            let inner = format!("{indent}{unit}");
+            let members: Vec<String> = map
+                .iter()
+                .map(|(key, value)| format!("{}: {}", json_str(key), json_text(value, &inner, unit, eol)))
+                .collect();
+            format!("{{{eol}{inner}{}{eol}{indent}}}", members.join(&format!(",{eol}{inner}")))
+        }
+        Value::Array(items) if !items.is_empty() => {
+            format!("[{}]", items.iter().map(|item| json_text(item, indent, unit, eol)).collect::<Vec<_>>().join(", "))
+        }
+        other => other.to_string(),
+    }
 }
 
-/// The `alias` member, its key at `key_indent`, holding `entries`.
-fn alias_member(key_indent: &str, unit: &str, eol: &str, entries: &[(&str, &str)]) -> String {
-    let inner = format!("{key_indent}{unit}");
-    format!("\"alias\": {{{eol}{inner}{}{eol}{key_indent}}}", entries_body(entries, &inner, eol))
-}
-
-/// The `resolve` member, its key at `key_indent`, holding an alias map with `entries`.
-fn resolve_member(key_indent: &str, unit: &str, eol: &str, entries: &[(&str, &str)]) -> String {
-    let inner = format!("{key_indent}{unit}");
-    format!("\"resolve\": {{{eol}{inner}{}{eol}{key_indent}}}", alias_member(&inner, unit, eol, entries))
+fn array_edit(text: &str, start: usize, end: usize, lacking: &[Value], eol: &str) -> Option<(usize, usize, String)> {
+    let (bytes, close) = (text.as_bytes(), end.checked_sub(1)?);
+    if bytes.get(start) != Some(&b'[') || bytes.get(close) != Some(&b']') {
+        return None;
+    }
+    let body = lacking.iter().map(|item| item.to_string()).collect::<Vec<_>>().join(", ");
+    let last = start + 1 + text[start + 1..close].trim_end().len();
+    if last == start + 1 {
+        Some((start, end, format!("[{body}]")))
+    } else if text[start..close].contains('\n') {
+        Some((close, close, format!(",{eol}{}{body}", line_indent(text, last - 1))))
+    } else {
+        Some((close, close, format!(", {body}")))
+    }
 }
 
 /// The edit that adds `body` (members at `child`) to the object opened at `open` and closed at `close`: after its
@@ -356,6 +470,42 @@ fn add_member(
     }
 }
 
+fn grant_edits(
+    text: &str,
+    open: usize,
+    close: usize,
+    entries: &[Member],
+    grants: &Map<String, Value>,
+    owner: &str,
+    unit: &str,
+    eol: &str,
+    edits: &mut Vec<(usize, usize, String)>,
+) -> Option<()> {
+    let (bytes, child, mut added) = (text.as_bytes(), format!("{owner}{unit}"), Vec::new());
+    for (key, grant) in grants {
+        let Some(member) = entries.iter().find(|member| member.key == key.as_str()) else {
+            added.push(format!("{}: {}", json_str(key), json_text(grant, &child, unit, eol)));
+            continue;
+        };
+        let (start, end) = member.value;
+        let indent = line_indent(text, member.key_at);
+        match (bytes.get(start), grant) {
+            (Some(b'n'), _) => edits.push((start, end, json_text(grant, &indent, unit, eol))),
+            (Some(b'{'), Value::Object(inner)) => {
+                let (inner_members, inner_close) = members(text, start)?;
+                grant_edits(text, start, inner_close, &inner_members, inner, &indent, unit, eol, edits)?;
+            }
+            (Some(b'['), Value::Array(lacking)) => edits.push(array_edit(text, start, end, lacking, eol)?),
+            _ => return None,
+        }
+    }
+    if !added.is_empty() {
+        let body = added.join(&format!(",{eol}{child}"));
+        edits.push(add_member(open, close, entries, &child, &body, owner, eol));
+    }
+    Some(())
+}
+
 /// The text of `text` with the plan's edits made in place, so the rest of the file stays byte for byte. None when
 /// the scanner does not follow the file's structure.
 fn edited(text: &str, plan: &Plan) -> Option<String> {
@@ -367,46 +517,16 @@ fn edited(text: &str, plan: &Plan) -> Option<String> {
     let (root, close) = members(text, open)?;
     let eol = line_ending(text);
     let unit = indent_unit(text);
-    let root_indent = line_indent(text, open);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    match root.iter().find(|member| member.key == "resolve") {
-        None => {
-            let child = format!("{root_indent}{unit}");
-            let body = resolve_member(&child, &unit, eol, &plan.add);
-            edits.push(add_member(open, close, &root, &child, &body, &root_indent, eol));
-        }
-        Some(resolve) => {
-            let resolve_at = resolve.value.0;
-            if *bytes.get(resolve_at)? != b'{' {
-                return None;
-            }
-            let (inner, inner_close) = members(text, resolve_at)?;
-            let key_indent = line_indent(text, resolve.key_at);
-            match inner.iter().find(|member| member.key == "alias") {
-                None => {
-                    let child = format!("{key_indent}{unit}");
-                    let body = alias_member(&child, &unit, eol, &plan.add);
-                    edits.push(add_member(resolve_at, inner_close, &inner, &child, &body, &key_indent, eol));
-                }
-                Some(alias) => {
-                    let alias_at = alias.value.0;
-                    if *bytes.get(alias_at)? != b'{' {
-                        return None;
-                    }
-                    let (entries, entries_close) = members(text, alias_at)?;
-                    let alias_indent = line_indent(text, alias.key_at);
-                    let child = format!("{alias_indent}{unit}");
-                    for entry in &entries {
-                        if let Some((_, target)) = plan.replace.iter().find(|(name, _)| *name == entry.key) {
-                            edits.push((entry.value.0, entry.value.1, json_str(target)));
-                        }
-                    }
-                    if !plan.add.is_empty() {
-                        let body = entries_body(&plan.add, &child, eol);
-                        edits.push(add_member(alias_at, entries_close, &entries, &child, &body, &alias_indent, eol));
-                    }
-                }
-            }
+    grant_edits(text, open, close, &root, &plan.grants, &line_indent(text, open), &unit, eol, &mut edits)?;
+    if !plan.replace.is_empty() {
+        let resolve = root.iter().find(|member| member.key == "resolve")?;
+        let (inner, _) = members(text, resolve.value.0)?;
+        let alias = inner.iter().find(|member| member.key == "alias")?;
+        let (entries, _) = members(text, alias.value.0)?;
+        for &(name, target) in &plan.replace {
+            let entry = entries.iter().find(|entry| entry.key == name)?;
+            edits.push((entry.value.0, entry.value.1, json_str(target)));
         }
     }
     // From the end, so each position still names the text it was found in.
@@ -418,28 +538,32 @@ fn edited(text: &str, plan: &Plan) -> Option<String> {
     Some(out)
 }
 
-/// The `nsh.json` text with the preview aliases in place, or `None` when it has them already. The edit is text
-/// insertion, so the file keeps its own layout; it is kept only when it reads back as the config with the aliases.
-/// Otherwise the config is written back re-serialised (two-space indent, final newline). An alias that names another
-/// file is an error, and the user's mapping is not overwritten.
-fn config_with_aliases(text: &str) -> Result<Option<String>, String> {
+/// The `nsh.json` text with the preview aliases and the studio's capabilities in place, and what was added; `None`
+/// when it has them already. The edit is text insertion, so the file keeps its own layout; it is kept only when it
+/// reads back as the config with the plan applied. Otherwise the config is written back re-serialised (two-space
+/// indent, final newline). An alias that names another file is an error, and the user's mapping is not overwritten.
+fn config_updated(text: &str) -> Result<Option<(String, Changes)>, String> {
     let original = match serde_json::from_str::<Value>(text).map_err(|e| format!("not valid JSON: {e}"))? {
         Value::Object(map) => map,
         _ => return Err("the file is not a JSON object".to_owned()),
     };
     let plan = plan(&original)?;
-    if plan.add.is_empty() && plan.replace.is_empty() {
+    if plan.grants.is_empty() && plan.replace.is_empty() {
         return Ok(None);
     }
+    let changes = Changes {
+        aliases: plan.grants.contains_key("resolve") || !plan.replace.is_empty(),
+        capabilities: plan.grants.contains_key("capabilities"),
+    };
     let mut expected = original;
     apply(&mut expected, &plan);
     if let Some(edited) = edited(text, &plan)
         && serde_json::from_str::<Value>(&edited).ok() == Some(Value::Object(expected.clone()))
     {
-        return Ok(Some(edited));
+        return Ok(Some((edited, changes)));
     }
     let out = serde_json::to_string_pretty(&Value::Object(expected)).map_err(|e| e.to_string())?;
-    Ok(Some(format!("{out}\n")))
+    Ok(Some((format!("{out}\n"), changes)))
 }
 
 /// Writes each named file of `files` into `dir` when its content differs.
@@ -540,10 +664,12 @@ pub fn window_size(width: u32, height: u32) -> (u32, u32) {
     ((frame_width + STUDIO_WIDTH_CHROME).max(MIN_WIDTH), frame_height + STUDIO_HEIGHT_CHROME)
 }
 
-/// The `nsh` to run: the path in the `NSH` variable, else `nsh` (or `nsh.exe`) on the search path.
+/// The `nsh` to run: the path in the `NSH` variable, else the one with the highest `--version` among `~/.local/bin`,
+/// `~/.nsh/bin` and the search path, in that order for a tie.
 pub fn nsh_binary(
     nsh_variable: Option<&std::ffi::OsStr>,
     search_path: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf, Error> {
     if let Some(value) = nsh_variable.filter(|value| !value.is_empty()) {
         let path = PathBuf::from(value);
@@ -553,20 +679,92 @@ pub fn nsh_binary(
         return Err(Error::invalid(format!("NSH is set to {}, which is not a file", path.display())));
     }
     let names: &[&str] = if cfg!(windows) { &["nsh.exe", "nsh"] } else { &["nsh"] };
+    let mut dirs = Vec::new();
+    if let Some(home) = home.filter(|home| !home.is_empty()) {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".nsh/bin"));
+    }
     if let Some(search) = search_path {
-        for dir in std::env::split_paths(search) {
-            for name in names {
-                let candidate = dir.join(name);
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
+        dirs.extend(std::env::split_paths(search));
+    }
+    let mut seen = BTreeSet::new();
+    let mut newest: Option<((u64, u64, u64), PathBuf)> = None;
+    for dir in &dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if !candidate.is_file() {
+                continue;
+            }
+            let canonical = bundle::canonical(&candidate).unwrap_or_else(|_| candidate.clone());
+            if !seen.insert(canonical) {
+                continue;
+            }
+            let version = version_of(&candidate);
+            if newest.as_ref().is_none_or(|(best, _)| version > *best) {
+                newest = Some((version, candidate));
             }
         }
     }
-    Err(Error::invalid(format!(
-        "the preview runs the nsh command, which is not on PATH. Install it with `{INSTALL}`, or set NSH to its path. \
-         To render a half-scale MP4 without it, use `nsh-motion preview --video <entry>`."
-    )))
+    newest.map(|(_, path)| path).ok_or_else(|| {
+        Error::invalid(format!(
+            "the preview runs the nsh command, which is not on PATH. Install it with `{INSTALL}`, or set NSH to its path. \
+             To render a half-scale MP4 without it, use `nsh-motion preview --video <entry>`."
+        ))
+    })
+}
+
+fn version_of(candidate: &Path) -> (u64, u64, u64) {
+    let Ok(output) = std::process::Command::new(candidate).arg("--version").output() else {
+        return (0, 0, 0);
+    };
+    version_in(&String::from_utf8_lossy(&[output.stdout, output.stderr].concat())).unwrap_or((0, 0, 0))
+}
+
+fn version_in(text: &str) -> Option<(u64, u64, u64)> {
+    let bytes = text.as_bytes();
+    let number = |at: &mut usize| -> Option<u64> {
+        let start = *at;
+        while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+            *at += 1;
+        }
+        if *at == start {
+            return None;
+        }
+        bytes[start..*at]
+            .iter()
+            .try_fold(0_u64, |value, digit| value.checked_mul(10)?.checked_add(u64::from(digit - b'0')))
+    };
+    let dotted = |at: &mut usize| -> Option<u64> {
+        let value = number(at)?;
+        (*bytes.get(*at)? == b'.').then(|| {
+            *at += 1;
+            value
+        })
+    };
+    (0..bytes.len()).find_map(|start| {
+        let mut at = start;
+        Some((dotted(&mut at)?, dotted(&mut at)?, number(&mut at)?))
+    })
+}
+
+/// The `PATH` the preview's `nsh run` child gets: the running `nsh-motion`'s directory first unless the search path already
+/// has it, so the studio's Export MP4 (`nsh-motion` by name, the form `nsh.json` grants) finds it however the preview was launched.
+pub fn child_path(search_path: Option<&std::ffi::OsStr>, binary_dir: Option<&Path>) -> std::ffi::OsString {
+    let mut dirs = Vec::new();
+    if let Some(dir) = binary_dir.filter(|dir| dir.is_dir()) {
+        let canonical = bundle::canonical(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let present = search_path.is_some_and(|search| {
+            std::env::split_paths(search).any(|entry| bundle::canonical(&entry).is_ok_and(|entry| entry == canonical))
+        });
+        if !present {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Some(search) = search_path {
+        dirs.extend(std::env::split_paths(search));
+    }
+    std::env::join_paths(dirs).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1561,7 +1759,9 @@ mod tests {
 
     #[test]
     fn the_window_keeps_the_composition_aspect_ratio_within_1280_by_800() {
-        assert_eq!(window_size(1920, 1080), (839 + STUDIO_WIDTH_CHROME, 800));
+        let room = (1280 - STUDIO_WIDTH_CHROME, 800 - STUDIO_HEIGHT_CHROME);
+        assert_eq!(window_size(1920, 1080), (679 + STUDIO_WIDTH_CHROME, 800));
+        assert_eq!((f64::from(room.1) * 1920.0 / 1080.0).round() as u32, 679, "a 16:9 frame fills the stage's height");
         assert_eq!(window_size(0, 0), window_size(16, 9));
         for (width, height) in [(1920, 1080), (1080, 1920), (3840, 2160), (100, 4000)] {
             let (w, h) = window_size(width, height);
@@ -1573,10 +1773,10 @@ mod tests {
     #[test]
     fn the_window_reserves_the_studio_chrome_around_the_stage() {
         let room = (1280 - STUDIO_WIDTH_CHROME, 800 - STUDIO_HEIGHT_CHROME);
-        let (_, wide_h) = window_size(2560, 1080);
+        let (_, wide_h) = window_size(3840, 1080);
         assert_eq!(
             wide_h - STUDIO_HEIGHT_CHROME,
-            (f64::from(room.0) * 1080.0 / 2560.0).round() as u32,
+            (f64::from(room.0) * 1080.0 / 3840.0).round() as u32,
             "an ultrawide frame fills the stage's width"
         );
         let (tall_w, tall_h) = window_size(1080, 1920);
@@ -1602,9 +1802,59 @@ mod tests {
         let modules = root.join(STATE_DIR).join(MODULE_DIR);
         let studio = std::fs::read_to_string(modules.join("native-studio.tsx")).expect("the studio module is written");
         assert!(studio.contains("export function NativeStudio"), "{studio}");
+        for name in [
+            "native-studio-state.ts",
+            "native-studio-store.ts",
+            "native-studio-ui.tsx",
+            "native-studio-stage.tsx",
+            "native-studio-shortcuts.tsx",
+            "native-studio-timeline.tsx",
+            "native-studio-inspector.tsx",
+        ] {
+            assert!(
+                std::fs::read_to_string(modules.join(name)).is_ok_and(|text| !text.is_empty()),
+                "{name} is written into the modules"
+            );
+        }
         let preview = std::fs::read_to_string(modules.join("preview.ts")).expect("the preview module is written");
         assert!(preview.contains("\"./native-studio\""), "the window shows the studio: {preview}");
         assert!(prepared.entry.is_file());
+        let wrapper = std::fs::read_to_string(&prepared.entry).expect("the wrapper");
+        let mut lines = wrapper.lines();
+        let first = lines.next().expect("the wrapper's first line");
+        let Some(paths) = first
+            .strip_prefix("(globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths = ")
+            .and_then(|rest| rest.strip_suffix(';'))
+        else {
+            panic!("the wrapper does not tell the studio where it runs: {wrapper}");
+        };
+        let paths: Value = serde_json::from_str(paths).expect("the studio's paths are JSON");
+        assert_eq!(paths["entry"], json!(entry.to_string_lossy()));
+        let sidecar = entry.with_file_name("video.studio.json");
+        assert_eq!(paths["sidecar"], json!(sidecar.to_string_lossy()));
+        let fonts = root.join(STATE_DIR).join(FONTS_DIR);
+        assert_eq!(paths["fontsDir"], json!(fonts.to_string_lossy()), "the wrapper names the fonts directory");
+        let written: Vec<String> = std::fs::read_dir(&fonts)
+            .expect("the fonts directory")
+            .map(|entry| entry.expect("a font").file_name().to_string_lossy().into_owned())
+            .collect();
+        let bundled: Vec<String> = nsh_render::bundled_font_files().map(|(name, _)| name.to_owned()).collect();
+        assert_eq!(written.len(), bundled.len(), "every bundled font is written: {written:?}");
+        let before: Vec<_> = nsh_render::bundled_font_files()
+            .map(|(name, bytes)| {
+                let path = fonts.join(name);
+                assert_eq!(std::fs::read(&path).expect("the font file"), bytes, "{name} is the renderer's font");
+                std::fs::metadata(&path).expect("the font file").modified().expect("a modification time")
+            })
+            .collect();
+        prepare(&entry).expect("prepares again");
+        let after: Vec<_> = nsh_render::bundled_font_files()
+            .map(|(name, _)| {
+                std::fs::metadata(fonts.join(name)).expect("the font file").modified().expect("a modification time")
+            })
+            .collect();
+        assert_eq!(before, after, "an unchanged font is not rewritten");
+        assert_eq!(lines.next(), Some("import \"./nsh-motion/preview\";"), "{wrapper}");
     }
 
     #[test]
@@ -1612,19 +1862,104 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temp dir");
         let tool = dir.path().join("nsh");
         std::fs::write(&tool, "").expect("writes");
-        assert_eq!(nsh_binary(Some(tool.as_os_str()), None).expect("found"), tool);
-        assert_eq!(nsh_binary(None, Some(dir.path().as_os_str())).expect("found"), tool);
+        assert_eq!(nsh_binary(Some(tool.as_os_str()), None, None).expect("found"), tool);
+        assert_eq!(nsh_binary(None, Some(dir.path().as_os_str()), None).expect("found"), tool);
         let missing = dir.path().join("elsewhere");
-        assert!(nsh_binary(Some(missing.as_os_str()), Some(dir.path().as_os_str())).is_err());
+        assert!(nsh_binary(Some(missing.as_os_str()), Some(dir.path().as_os_str()), None).is_err());
     }
 
     #[test]
     fn a_missing_nsh_names_the_install_command_and_the_video_alternative() {
         let empty = tempfile::tempdir().expect("a temp dir");
-        let message = nsh_binary(None, Some(empty.path().as_os_str())).expect_err("not found").to_string();
+        let message = nsh_binary(None, Some(empty.path().as_os_str()), Some(empty.path().as_os_str()))
+            .expect_err("not found")
+            .to_string();
         assert!(message.contains("not on PATH"), "{message}");
         assert!(message.contains(INSTALL), "{message}");
         assert!(message.contains("nsh-motion preview --video"), "{message}");
+    }
+
+    #[cfg(unix)]
+    fn fake_nsh(dir: &Path, version: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).expect("the bin dir");
+        let file = dir.join("nsh");
+        std::fs::write(&file, format!("#!/bin/sh\necho \"nsh {version}\"\n")).expect("writes");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        file
+    }
+
+    #[cfg(unix)]
+    fn search_path(dirs: &[impl AsRef<std::ffi::OsStr>]) -> std::ffi::OsString {
+        std::env::join_paths(dirs).expect("a search path")
+    }
+
+    #[test]
+    fn the_child_path_puts_the_binary_directory_first_unless_it_is_already_there() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let binary_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&binary_dir).expect("the bin dir");
+        let plain = std::env::join_paths([Path::new("/a"), Path::new("/b")]).expect("a search path");
+        let parts: Vec<PathBuf> = std::env::split_paths(&child_path(Some(&plain), Some(&binary_dir))).collect();
+        assert_eq!(parts[..2], [binary_dir.clone(), PathBuf::from("/a")], "{}", parts[0].display());
+        let already = std::env::join_paths([Path::new("/a"), &binary_dir]).expect("a search path");
+        assert_eq!(child_path(Some(&already), Some(&binary_dir)), already, "an existing entry is not duplicated");
+        assert_eq!(child_path(Some(&plain), None), plain);
+        assert_eq!(
+            child_path(Some(&plain), Some(&dir.path().join("missing"))),
+            plain,
+            "a directory without the binary changes nothing"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_modern_nsh_wins_over_an_older_one_earlier_on_the_path() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let (old, new, home) = (root.path().join("old"), root.path().join("new"), root.path().join("home"));
+        let older = fake_nsh(&old, "0.4.0 (e626a8d)");
+        let modern = fake_nsh(&new, "0.9.0 (24aaed6)");
+        std::fs::create_dir_all(&home).expect("a home without nsh");
+        let found =
+            nsh_binary(None, Some(search_path(&[&old, &new]).as_os_str()), Some(home.as_os_str())).expect("found");
+        assert_eq!(found, modern, "the older one is {older:?}");
+        std::fs::remove_file(&modern).expect("removes");
+        assert_eq!(nsh_binary(None, Some(search_path(&[&old, &new]).as_os_str()), None).expect("found"), older);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_home_nsh_is_preferred_before_the_search_path() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let (path, home) = (root.path().join("path"), root.path().join("home"));
+        fake_nsh(&path, "0.4.0 (e626a8d)");
+        let installed = fake_nsh(&home.join(".local/bin"), "0.9.0 (24aaed6)");
+        let look_up = |path: &Path| {
+            nsh_binary(None, Some(search_path(&[path]).as_os_str()), Some(home.as_os_str())).expect("found")
+        };
+        assert_eq!(look_up(&path), installed);
+        std::fs::remove_file(&installed).expect("removes the first home candidate");
+        let release = fake_nsh(&home.join(".nsh/bin"), "0.9.0 (24aaed6)");
+        assert_eq!(look_up(&path), release, "~/.nsh/bin is the second home candidate");
+        fake_nsh(&path, "0.9.0 (24aaed6)");
+        assert_eq!(look_up(&path), release, "a tie keeps the earlier candidate");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unrunnable_candidate_scores_zero_and_is_still_a_fallback() {
+        let root = tempfile::tempdir().expect("a temp dir");
+        let (broken, new, home) = (root.path().join("broken"), root.path().join("new"), root.path().join("home"));
+        std::fs::create_dir_all(&broken).expect("the broken dir");
+        let unrunnable = broken.join("nsh");
+        std::fs::write(&unrunnable, "not a program").expect("writes");
+        let modern = fake_nsh(&new, "0.9.0 (24aaed6)");
+        std::fs::create_dir_all(&home).expect("a home without nsh");
+        let look_up = |dirs: &[&Path]| {
+            nsh_binary(None, Some(search_path(dirs).as_os_str()), Some(home.as_os_str())).expect("found")
+        };
+        assert_eq!(look_up(&[&broken, &new]), modern);
+        assert_eq!(look_up(&[&broken]), unrunnable, "a candidate that cannot run is still the only one");
     }
 
     #[test]
@@ -1673,7 +2008,7 @@ mod tests {
 
     #[test]
     fn the_aliases_are_added_when_resolve_is_missing() {
-        let text = config_with_aliases("{\n  \"nsh\": \">=0.9.0\"\n}\n").expect("ok").expect("changed");
+        let text = config_updated("{\n  \"nsh\": \">=0.9.0\"\n}\n").expect("ok").expect("changed").0;
         assert!(text.ends_with("}\n"), "{text:?}");
         assert!(text.starts_with("{\n  \"nsh\": \">=0.9.0\",\n  \"resolve\": {"), "{text}");
         assert_eq!(aliases(&text)["nsh-motion"], "./.nsh-motion/nsh-motion/index.tsx");
@@ -1683,9 +2018,10 @@ mod tests {
     #[test]
     fn existing_keys_and_aliases_keep_their_order() {
         let text =
-            config_with_aliases("{\"zeta\": 1, \"resolve\": {\"alias\": {\"@lib\": \"./lib/x.ts\"}}, \"alpha\": true}")
+            config_updated("{\"zeta\": 1, \"resolve\": {\"alias\": {\"@lib\": \"./lib/x.ts\"}}, \"alpha\": true}")
                 .expect("ok")
-                .expect("changed");
+                .expect("changed")
+                .0;
         let places = ["\"zeta\"", "\"resolve\"", "\"@lib\"", "\"nsh-motion\"", "\"alpha\""]
             .map(|key| text.find(key).unwrap_or_else(|| panic!("{key} is missing from {text}")));
         assert!(places.is_sorted(), "{text}");
@@ -1693,42 +2029,121 @@ mod tests {
 
     #[test]
     fn an_alias_that_names_another_file_is_a_conflict_and_nothing_is_written() {
-        let error = config_with_aliases("{\"resolve\": {\"alias\": {\"nsh-motion\": \"./mine/index.ts\"}}}")
+        let error = config_updated("{\"resolve\": {\"alias\": {\"nsh-motion\": \"./mine/index.ts\"}}}")
             .expect_err("a conflict");
         assert!(error.contains("\"nsh-motion\"") && error.contains("./mine/index.ts"), "{error}");
     }
 
     #[test]
     fn aliases_already_in_place_change_nothing() {
-        let text = "{\"resolve\": {\"alias\": {\"nsh-motion\": \"./.nsh-motion/nsh-motion/index.tsx\", \"nsh-motion/player\": \"./.nsh-motion/nsh-motion/player.tsx\"}}}";
-        assert_eq!(config_with_aliases(text), Ok(None));
+        let text = r#"{"resolve": {"alias": {"nsh-motion": "./.nsh-motion/nsh-motion/index.tsx", "nsh-motion/player": "./.nsh-motion/nsh-motion/player.tsx"}}, "capabilities": {"clipboard": true, "audio": true, "fs": {"read": ["."], "write": ["."]}, "process": {"execute": ["nsh-motion"]}}}"#;
+        assert_eq!(config_updated(text), Ok(None));
     }
 
     #[test]
     fn invalid_json_and_a_non_object_resolve_are_reported() {
-        assert!(config_with_aliases("{ nope").expect_err("invalid").contains("not valid JSON"));
-        assert!(config_with_aliases("{\"resolve\": 3}").expect_err("not an object").contains("resolve"));
+        assert!(config_updated("{ nope").expect_err("invalid").contains("not valid JSON"));
+        assert!(config_updated("{\"resolve\": 3}").expect_err("not an object").contains("resolve"));
     }
 
     #[test]
-    fn the_init_template_ships_the_preview_aliases() {
-        assert_eq!(config_with_aliases(TEMPLATE_CONFIG), Ok(None));
+    fn the_init_template_ships_the_preview_aliases_and_the_studio_capabilities() {
+        assert_eq!(config_updated(TEMPLATE_CONFIG), Ok(None));
+        let template: Value = serde_json::from_str(TEMPLATE_CONFIG).expect("JSON");
+        assert_eq!(template["capabilities"], studio_capabilities());
     }
 
-    const INDEX: &str = "./.nsh-motion/nsh-motion/index.tsx";
-    const PLAYER: &str = "./.nsh-motion/nsh-motion/player.tsx";
+    fn studio_capabilities() -> Value {
+        json!({ "clipboard": true, "audio": true, "fs": { "read": ["."], "write": ["."] }, "process": { "execute": ["nsh-motion"] } })
+    }
 
-    /// The two-space layout of a file with `"nsh": ">=0.9.0"` and the aliases added, for re-indenting in the tests.
-    const TWO_SPACES: &str = r#"{
+    #[test]
+    fn a_config_without_capabilities_gains_the_studio_grants() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("nsh.json");
+        std::fs::write(&path, "{\n  \"nsh\": \">=0.9.0\"\n}\n").unwrap();
+        let notice = ensure_config(&path).expect("updates the config").expect("something was added");
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("JSON");
+        assert_eq!(value["capabilities"], studio_capabilities());
+        assert!(notice.contains("capabilities"), "{notice}");
+    }
+
+    #[test]
+    fn a_config_with_capabilities_keeps_its_own_and_gains_the_missing_roots() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("nsh.json");
+        std::fs::write(
+            &path,
+            r#"{
   "nsh": ">=0.9.0",
   "resolve": {
     "alias": {
       "nsh-motion": "./.nsh-motion/nsh-motion/index.tsx",
       "nsh-motion/player": "./.nsh-motion/nsh-motion/player.tsx"
     }
+  },
+  "capabilities": {
+    "clipboard": true,
+    "fs": {
+      "read": ["./assets"]
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let notice = ensure_config(&path).expect("updates the config").expect("the roots are added");
+        assert!(notice.contains("capabilities"), "{notice}");
+        let out = std::fs::read_to_string(&path).unwrap();
+        let value: Value = serde_json::from_str(&out).expect("JSON");
+        assert_eq!(value["capabilities"]["clipboard"], true);
+        assert_eq!(
+            value["capabilities"]["audio"], true,
+            "declaring capabilities drops the undeclared ones, so audio is granted too"
+        );
+        assert_eq!(value["capabilities"]["fs"]["read"], json!(["./assets", "."]));
+        assert_eq!(value["capabilities"]["fs"]["write"], json!(["."]));
+        assert_eq!(value["capabilities"]["process"]["execute"], json!(["nsh-motion"]));
+        assert!(
+            out.ends_with(
+                "  \"capabilities\": {\n    \"clipboard\": true,\n    \"fs\": {\n      \"read\": [\"./assets\", \".\"],\n      \
+                 \"write\": [\".\"]\n    },\n    \"audio\": true,\n    \"process\": {\n      \"execute\": [\"nsh-motion\"]\n    }\n  }\n}\n"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn capabilities_already_in_place_change_nothing() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let path = dir.path().join("nsh.json");
+        let text = r#"{
+  "nsh": ">=0.9.0",
+  "entry": "video.tsx",
+  "resolve": {
+    "alias": {
+      "nsh-motion": "./.nsh-motion/nsh-motion/index.tsx",
+      "nsh-motion/player": "./.nsh-motion/nsh-motion/player.tsx"
+    }
+  },
+  "capabilities": {
+    "clipboard": true,
+    "audio": true,
+    "fs": { "read": [".", "./assets"], "write": ["."] },
+    "process": { "execute": ["nsh-motion", "git"] }
   }
 }
 "#;
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(ensure_config(&path).expect("reads the config"), None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    const INDEX: &str = "./.nsh-motion/nsh-motion/index.tsx";
+    const PLAYER: &str = "./.nsh-motion/nsh-motion/player.tsx";
+
+    /// The two-space layout of a file with `"nsh": ">=0.9.0"` and the aliases and capabilities added, for re-indenting in the tests.
+    const TWO_SPACES: &str = TEMPLATE_CONFIG;
 
     /// `TWO_SPACES` with each level indented by `unit` instead of two spaces.
     fn reindent(unit: &str) -> String {
@@ -1745,27 +2160,27 @@ mod tests {
 
     #[test]
     fn two_space_files_gain_the_aliases_in_place() {
-        let out = config_with_aliases("{\n  \"nsh\": \">=0.9.0\"\n}\n").expect("ok").expect("changed");
+        let out = config_updated("{\n  \"nsh\": \">=0.9.0\"\n}\n").expect("ok").expect("changed").0;
         assert_eq!(out, TWO_SPACES);
     }
 
     #[test]
     fn four_space_and_tab_files_keep_their_indent_unit() {
-        let four = config_with_aliases("{\n    \"nsh\": \">=0.9.0\"\n}\n").expect("ok").expect("changed");
+        let four = config_updated("{\n    \"nsh\": \">=0.9.0\"\n}\n").expect("ok").expect("changed").0;
         assert_eq!(four, reindent("    "));
-        let tabs = config_with_aliases("{\n\t\"nsh\": \">=0.9.0\"\n}\n").expect("ok").expect("changed");
+        let tabs = config_updated("{\n\t\"nsh\": \">=0.9.0\"\n}\n").expect("ok").expect("changed").0;
         assert_eq!(tabs, reindent("\t"));
     }
 
     #[test]
     fn crlf_files_keep_their_line_endings() {
-        let out = config_with_aliases("{\r\n  \"nsh\": \">=0.9.0\"\r\n}\r\n").expect("ok").expect("changed");
+        let out = config_updated("{\r\n  \"nsh\": \">=0.9.0\"\r\n}\r\n").expect("ok").expect("changed").0;
         assert_eq!(out, TWO_SPACES.replace('\n', "\r\n"));
     }
 
     #[test]
     fn a_one_line_file_gains_the_aliases_and_still_parses() {
-        let out = config_with_aliases("{\"nsh\":\">=0.9.0\"}").expect("ok").expect("changed");
+        let out = config_updated("{\"nsh\":\">=0.9.0\"}").expect("ok").expect("changed").0;
         assert!(out.starts_with("{\"nsh\":\">=0.9.0\",\n"), "{out}");
         let value: Value = serde_json::from_str(&out).expect("JSON");
         assert_eq!(value["resolve"]["alias"]["nsh-motion"], INDEX);
@@ -1774,20 +2189,19 @@ mod tests {
 
     #[test]
     fn an_empty_object_gains_the_resolve_member() {
-        let out = config_with_aliases("{}").expect("ok").expect("changed");
+        let out = config_updated("{}").expect("ok").expect("changed").0;
         assert_eq!(out, TWO_SPACES.replace("  \"nsh\": \">=0.9.0\",\n", "").trim_end_matches('\n'));
     }
 
     #[test]
     fn an_empty_alias_map_and_a_populated_one_keep_their_entries() {
-        let empty =
-            config_with_aliases("{\n  \"resolve\": {\n    \"alias\": {}\n  }\n}\n").expect("ok").expect("changed");
+        let empty = config_updated("{\n  \"resolve\": {\n    \"alias\": {}\n  }\n}\n").expect("ok").expect("changed").0;
         assert_eq!(empty, TWO_SPACES.replace("  \"nsh\": \">=0.9.0\",\n", ""));
-        let populated = config_with_aliases(
-            "{\n  \"resolve\": {\n    \"alias\": {\n      \"@lib\": \"./lib/x.ts\"\n    }\n  }\n}\n",
-        )
-        .expect("ok")
-        .expect("changed");
+        let populated =
+            config_updated("{\n  \"resolve\": {\n    \"alias\": {\n      \"@lib\": \"./lib/x.ts\"\n    }\n  }\n}\n")
+                .expect("ok")
+                .expect("changed")
+                .0;
         assert!(
             populated.contains(
                 "      \"@lib\": \"./lib/x.ts\",\n      \"nsh-motion\": \"./.nsh-motion/nsh-motion/index.tsx\",\n"
@@ -1801,9 +2215,8 @@ mod tests {
 
     #[test]
     fn a_resolve_without_an_alias_map_gains_one_after_its_members() {
-        let out = config_with_aliases("{\n  \"resolve\": {\n    \"theme\": \"x.json\"\n  }\n}\n")
-            .expect("ok")
-            .expect("changed");
+        let out =
+            config_updated("{\n  \"resolve\": {\n    \"theme\": \"x.json\"\n  }\n}\n").expect("ok").expect("changed").0;
         assert!(out.contains("    \"theme\": \"x.json\",\n    \"alias\": {\n      \"nsh-motion\""), "{out}");
         let value: Value = serde_json::from_str(&out).expect("JSON");
         assert_eq!(value["resolve"]["theme"], "x.json");
@@ -1817,7 +2230,7 @@ mod tests {
   "nsh": ">=0.9.0"
 }
 "#;
-        let out = config_with_aliases(input).expect("ok").expect("changed");
+        let out = config_updated(input).expect("ok").expect("changed").0;
         assert!(
             out.starts_with(
                 r#"{
@@ -1834,9 +2247,10 @@ mod tests {
 
     #[test]
     fn an_alias_under_the_preview_directory_is_moved_to_the_current_path() {
-        let out = config_with_aliases(r#"{"resolve": {"alias": {"nsh-motion": "./.nsh-motion/old/index.tsx"}}}"#)
+        let out = config_updated(r#"{"resolve": {"alias": {"nsh-motion": "./.nsh-motion/old/index.tsx"}}}"#)
             .expect("ok")
-            .expect("changed");
+            .expect("changed")
+            .0;
         let value: Value = serde_json::from_str(&out).expect("JSON");
         assert_eq!(value["resolve"]["alias"]["nsh-motion"], INDEX);
         assert_eq!(value["resolve"]["alias"]["nsh-motion/player"], PLAYER);
@@ -1844,7 +2258,7 @@ mod tests {
 
     #[test]
     fn a_root_that_is_not_an_object_is_an_error() {
-        assert!(config_with_aliases("[]").expect_err("not an object").contains("JSON object"));
+        assert!(config_updated("[]").expect_err("not an object").contains("JSON object"));
     }
 
     fn clip(start_s: f64, end_s: Option<f64>, volume: f64) -> AudioClip {
@@ -2142,7 +2556,8 @@ mod tests {
         let wrapper = std::fs::read_to_string(&first.entry).expect("wrapper");
         let preview_at = wrapper.find("\"./nsh-motion/preview\"").expect("preview import");
         let audio_at = wrapper.find("\"./preview-audio-").expect("audio module import");
-        let entry_at = wrapper.find("video.tsx").expect("entry import");
+        let entry_at = wrapper.rfind("import ").expect("the entry import, the wrapper's last line");
+        assert!(wrapper[entry_at..].contains("video.tsx"), "{wrapper}");
         assert!(preview_at < audio_at && audio_at < entry_at, "{wrapper}");
 
         let wavs: Vec<_> = std::fs::read_dir(root.join(".nsh-motion").join("audio"))

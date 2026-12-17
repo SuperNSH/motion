@@ -153,11 +153,20 @@ impl Align {
             Self::Right => TextAlign::Right,
         }
     }
+
+    fn flex_align(self) -> &'static str {
+        match self {
+            Self::Left => "flex-start",
+            Self::Center => "center",
+            Self::Right => "flex-end",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Easing {
     Linear,
+    EaseIn,
     EaseOut,
     EaseInOut,
     Spring,
@@ -167,6 +176,7 @@ impl Easing {
     fn name(self) -> &'static str {
         match self {
             Self::Linear => "linear",
+            Self::EaseIn => "easeIn",
             Self::EaseOut => "easeOut",
             Self::EaseInOut => "easeInOut",
             Self::Spring => "spring",
@@ -176,6 +186,7 @@ impl Easing {
     fn parse(text: &str) -> Option<Self> {
         match text {
             "linear" => Some(Self::Linear),
+            "easeIn" => Some(Self::EaseIn),
             "easeOut" => Some(Self::EaseOut),
             "easeInOut" => Some(Self::EaseInOut),
             "spring" => Some(Self::Spring),
@@ -189,6 +200,8 @@ pub enum TransitionKind {
     Fade,
     SlideUp,
     SlideLeft,
+    SlideDown,
+    SlideRight,
     ScalePop,
     Blur,
     Wipe,
@@ -201,6 +214,8 @@ impl TransitionKind {
             Self::Fade => "fade",
             Self::SlideUp => "slideUp",
             Self::SlideLeft => "slideLeft",
+            Self::SlideDown => "slideDown",
+            Self::SlideRight => "slideRight",
             Self::ScalePop => "scalePop",
             Self::Blur => "blur",
             Self::Wipe => "wipe",
@@ -213,6 +228,8 @@ impl TransitionKind {
             "fade" => Some(Self::Fade),
             "slideUp" => Some(Self::SlideUp),
             "slideLeft" => Some(Self::SlideLeft),
+            "slideDown" => Some(Self::SlideDown),
+            "slideRight" => Some(Self::SlideRight),
             "scalePop" => Some(Self::ScalePop),
             "blur" => Some(Self::Blur),
             "wipe" => Some(Self::Wipe),
@@ -431,6 +448,7 @@ fn f32_value(number: f32) -> Value {
 pub fn ease(easing: Easing, p: f32) -> f32 {
     match easing {
         Easing::Linear => p,
+        Easing::EaseIn => p.powi(3),
         Easing::EaseOut => 1.0 - (1.0 - p).powi(3),
         Easing::EaseInOut => {
             if p < 0.5 {
@@ -482,8 +500,10 @@ pub struct Placed {
     pub scale: f32,
     pub opacity: f32,
     pub blur: f32,
-    pub wipe: Option<f32>,
-    pub iris: Option<f32>,
+    pub wipe_in: Option<f32>,
+    pub wipe_out: Option<f32>,
+    pub iris_in: Option<f32>,
+    pub iris_out: Option<f32>,
 }
 
 impl Layer {
@@ -793,9 +813,12 @@ fn parse_keyframes(value: &Value, at: &str) -> Result<Keyframes, String> {
                 number(fields.get("value").ok_or_else(|| format!("{at}.value is required"))?, &format!("{at}.value"))?;
             let easing = match fields.get("easing") {
                 None | Some(Value::Null) => Easing::Linear,
-                Some(value) => {
-                    enum_value(value, &format!("{at}.easing"), Easing::parse, "linear, easeOut, easeInOut or spring")?
-                }
+                Some(value) => enum_value(
+                    value,
+                    &format!("{at}.easing"),
+                    Easing::parse,
+                    "linear, easeIn, easeOut, easeInOut or spring",
+                )?,
             };
             keyframes.push(Keyframe { frame, value, easing });
         }
@@ -830,7 +853,7 @@ fn parse_transition(value: &Value, at: &str) -> Result<Option<Transition>, Strin
         fields.get("kind").ok_or_else(|| format!("{at}.kind is required"))?,
         &format!("{at}.kind"),
         TransitionKind::parse,
-        "fade, slideUp, slideLeft, scalePop, blur, wipe or circleIris",
+        "fade, slideUp, slideDown, slideLeft, slideRight, scalePop, blur, wipe or circleIris",
     )?;
     let duration = match fields.get("duration") {
         None | Some(Value::Null) => DEFAULT_TRANSITION,
@@ -845,7 +868,7 @@ fn parse_transition(value: &Value, at: &str) -> Result<Option<Transition>, Strin
     let easing = match fields.get("easing") {
         None | Some(Value::Null) => Easing::EaseOut,
         Some(value) => {
-            enum_value(value, &format!("{at}.easing"), Easing::parse, "linear, easeOut, easeInOut or spring")?
+            enum_value(value, &format!("{at}.easing"), Easing::parse, "linear, easeIn, easeOut, easeInOut or spring")?
         }
     };
     Ok(Some(Transition { kind, duration, easing }))
@@ -984,7 +1007,7 @@ pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTe
     let rotation = sample(&layer.keyframes.rotation, local, layer.rotation);
     let mut opacity = sample(&layer.keyframes.opacity, local, layer.opacity);
     let (mut dx, mut dy, mut blur) = (0.0, 0.0, 0.0);
-    let (mut wipe, mut iris) = (None, None);
+    let (mut wipe_in, mut wipe_out, mut iris_in, mut iris_out) = (None, None, None, None);
     for (transition, out) in [(&layer.transition_in, false), (&layer.transition_out, true)] {
         let Some(transition) = transition else { continue };
         let Some(p) = transition_progress(transition, local, layer.duration, out) else { continue };
@@ -998,6 +1021,14 @@ pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTe
                 dx += (1.0 - p) * (width - x);
                 opacity *= (2.0 * p).min(1.0);
             }
+            TransitionKind::SlideDown => {
+                dy -= (1.0 - p) * (y + layer.height);
+                opacity *= (2.0 * p).min(1.0);
+            }
+            TransitionKind::SlideRight => {
+                dx -= (1.0 - p) * (x + layer.width);
+                opacity *= (2.0 * p).min(1.0);
+            }
             TransitionKind::ScalePop => {
                 let u = p - 1.0;
                 scale *= 1.0 + (BACK_TENSION + 1.0) * u * u * u + BACK_TENSION * u * u;
@@ -1007,8 +1038,17 @@ pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTe
                 blur += (1.0 - p) * BLUR_SIGMA;
                 opacity *= (1.5 * p).min(1.0);
             }
-            TransitionKind::Wipe => wipe = Some(p),
-            TransitionKind::CircleIris => iris = Some(p * (layer.width / 2.0).hypot(layer.height / 2.0)),
+            TransitionKind::Wipe => {
+                if out {
+                    wipe_out = Some(p)
+                } else {
+                    wipe_in = Some(p)
+                }
+            }
+            TransitionKind::CircleIris => {
+                let radius = p * (layer.width / 2.0).hypot(layer.height / 2.0);
+                if out { iris_out = Some(radius) } else { iris_in = Some(radius) }
+            }
         }
     }
     let (width, height) = match layer.kind {
@@ -1016,7 +1056,7 @@ pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTe
         _ => (layer.width, layer.height),
     };
     // why: a wipe or iris at p = 0 clips to nothing, so the layer is left out rather than drawn empty.
-    if wipe == Some(0.0) || iris == Some(0.0) || opacity <= 0.0 {
+    if [wipe_in, wipe_out, iris_in, iris_out].contains(&Some(0.0)) || opacity <= 0.0 {
         return None;
     }
     Some(Placed {
@@ -1028,18 +1068,26 @@ pub fn place(layer: &Layer, local: u32, width: f32, height: f32, engine: &SkiaTe
         scale,
         opacity: opacity.clamp(0.0, 1.0),
         blur: blur.max(0.0),
-        wipe,
-        iris,
+        wipe_in,
+        wipe_out,
+        iris_in,
+        iris_out,
     })
 }
 
+fn badge_inset(layer: &Layer) -> f32 {
+    let border =
+        layer.box_style.as_ref().map_or(0.0, |style| if style.stroke.is_some() { style.stroke_width } else { 0.0 });
+    layer.padding.unwrap_or(0.0) + border
+}
+
 pub fn badge_size(layer: &Layer, engine: &SkiaTextEngine) -> (f32, f32) {
-    let padding = layer.padding.unwrap_or(0.0);
     let Some(text) = &layer.text else { return (layer.width, layer.height) };
+    let inset = badge_inset(layer);
     let attributed = attributed(text, &text.text, None);
     let prepared = engine.prepare(&attributed);
     let measured = engine.measure(&prepared, None);
-    (layer.width.max(measured.width.0 + 2.0 * padding), layer.height.max(measured.height.0 + 2.0 * padding))
+    (layer.width.max(measured.width.0 + 2.0 * inset), layer.height.max(measured.height.0 + 2.0 * inset))
 }
 
 fn attributed(style: &TextStyle, text: &str, shadow: Option<Shadow>) -> AttributedText {
@@ -1086,7 +1134,7 @@ fn text_item(
         text: Arc::new(attributed),
         color: Some(style.color.rgba()),
         opacity: 1.0,
-        center_y: true,
+        center_y: false,
     }
 }
 
@@ -1131,6 +1179,49 @@ fn circle(rect: Rect, radius: f32) -> ClipShape {
     }
 }
 
+fn iris_corner(smaller: f32, full: f32, radius: f32) -> f32 {
+    if radius <= smaller { radius } else { (smaller * (full - radius) / (full - smaller)).max(0.0) }
+}
+
+fn iris_shape(rect: Rect, stored: DSize, radius: f32) -> ClipShape {
+    let radius = radius.max(0.0);
+    let (half_w, half_h) = (stored.width / 2.0, stored.height / 2.0);
+    let smaller = half_w.min(half_h);
+    let (reach_w, reach_h) = (half_w.min(radius), half_h.min(radius));
+    if radius <= smaller && (rect.width, rect.height) == (stored.width, stored.height) {
+        return circle(rect, radius);
+    }
+    let corner = iris_corner(smaller, half_w.hypot(half_h), radius);
+    rounded_box(
+        rect.x + half_w - reach_w,
+        rect.y + half_h - reach_h,
+        rect.x + (rect.width - half_w) + reach_w,
+        rect.y + (rect.height - half_h) + reach_h,
+        corner,
+    )
+}
+
+fn rounded_box(x0: f32, y0: f32, x1: f32, y1: f32, corner: f32) -> ClipShape {
+    let k = CIRCLE_K * corner;
+    let point = |x: f32, y: f32| Point::new(x, y);
+    ClipShape {
+        segments: vec![
+            ClipSegment::Move(point(x0 + corner, y0)),
+            ClipSegment::Line(point(x1 - corner, y0)),
+            ClipSegment::Cubic([point(x1 - corner + k, y0), point(x1, y0 + corner - k), point(x1, y0 + corner)]),
+            ClipSegment::Line(point(x1, y1 - corner)),
+            ClipSegment::Cubic([point(x1, y1 - corner + k), point(x1 - corner + k, y1), point(x1 - corner, y1)]),
+            ClipSegment::Line(point(x0 + corner, y1)),
+            ClipSegment::Cubic([point(x0 + corner - k, y1), point(x0, y1 - corner + k), point(x0, y1 - corner)]),
+            ClipSegment::Line(point(x0, y0 + corner)),
+            ClipSegment::Cubic([point(x0, y0 + corner - k), point(x0 + corner - k, y0), point(x0 + corner, y0)]),
+            ClipSegment::Close,
+        ],
+        even_odd: false,
+        anti_alias: true,
+    }
+}
+
 fn paint_layer(list: &mut DisplayList, layer: &Layer, placed: &Placed, pr: f32, engine: &SkiaTextEngine) {
     let rect = Rect::new(placed.left * pr, placed.top * pr, placed.width * pr, placed.height * pr);
     let mut opened = 0usize;
@@ -1147,11 +1238,20 @@ fn paint_layer(list: &mut DisplayList, layer: &Layer, placed: &Placed, pr: f32, 
     if !matrix.is_identity() {
         list.push(DisplayItem::Concat(matrix));
     }
-    if let Some(p) = placed.wipe {
-        list.push(DisplayItem::ClipRect(Rect::new(rect.x, rect.y, rect.width * p, rect.height)));
-    }
-    if let Some(radius) = placed.iris {
-        list.push(DisplayItem::ClipPath { shape: circle(rect, radius * pr) });
+    let stored = DSize::new(layer.width * pr, layer.height * pr);
+    let edges = [
+        (&layer.transition_in, placed.wipe_in, placed.iris_in),
+        (&layer.transition_out, placed.wipe_out, placed.iris_out),
+    ];
+    for (transition, wipe, radius) in edges {
+        let clips =
+            transition.as_ref().is_some_and(|t| matches!(t.kind, TransitionKind::Wipe | TransitionKind::CircleIris));
+        match (wipe, radius) {
+            (Some(p), _) => list.push(DisplayItem::ClipRect(Rect::new(rect.x, rect.y, rect.width * p, rect.height))),
+            (_, Some(radius)) => list.push(DisplayItem::ClipPath { shape: iris_shape(rect, stored, radius * pr) }),
+            _ if clips => list.push(DisplayItem::ClipRect(rect)),
+            _ => {}
+        }
     }
     match layer.kind {
         Kind::Text => {
@@ -1217,7 +1317,7 @@ fn paint_badge(list: &mut DisplayList, layer: &Layer, rect: &Rect, pr: f32, engi
     let stroke = style.stroke.filter(|_| style.stroke_width > 0.0).map(|color| (color, style.stroke_width * pr));
     paint_box(list, *rect, layer.radius(rect.width, rect.height), style.fill, stroke, scaled_shadow(layer, pr));
     let text = layer.text.as_ref().expect("a badge text");
-    let inner = rect.inset(layer.padding.unwrap_or(0.0) * pr);
+    let inner = rect.inset(badge_inset(layer) * pr);
     list.push(DisplayItem::Text(text_item(text, &text.text, inner, pr, engine, None)));
 }
 
@@ -1336,7 +1436,7 @@ fn shape_drawing(
     Drawing { ops, ..Default::default() }
 }
 
-pub fn to_tsx(document: &EditDocument, width: u32, height: u32, engine: &SkiaTextEngine) -> String {
+pub fn to_tsx(document: &EditDocument, width: u32, height: u32) -> String {
     let layers: Vec<&Layer> = document.layers.iter().filter(|layer| layer.visible).collect();
     if layers.is_empty() {
         return "export function StudioOverlay() {\n  return null;\n}\n".to_owned();
@@ -1354,7 +1454,7 @@ pub fn to_tsx(document: &EditDocument, width: u32, height: u32, engine: &SkiaTex
             name.push('_');
         }
         uses_text |= layer.kind.has_text();
-        body.push_str(&layer_component(layer, &name, width, height, engine, &mut imports));
+        body.push_str(&layer_component(layer, &name, width, height, &mut imports));
         names.push(name);
     }
     let mut out = String::new();
@@ -1363,7 +1463,7 @@ pub fn to_tsx(document: &EditDocument, width: u32, height: u32, engine: &SkiaTex
     motion.extend(imports.iter().copied());
     out.push_str(&format!("import {{ {} }} from \"nsh-motion\";\n", motion.join(", ")));
     if imports.contains(&"Easing") {
-        out.push_str("\nconst EASE = {\n  linear: Easing.linear,\n  easeOut: Easing.out(Easing.cubic),\n  easeInOut: Easing.inOut(Easing.cubic),\n  spring: (t: number) => 1 - Math.exp(-6 * t) * Math.cos(2.5 * Math.PI * t),\n};\n");
+        out.push_str("\nconst EASE = {\n  linear: Easing.linear,\n  easeIn: Easing.in(Easing.cubic),\n  easeOut: Easing.out(Easing.cubic),\n  easeInOut: Easing.inOut(Easing.cubic),\n  spring: (t: number) => 1 - Math.exp(-6 * t) * Math.cos(2.5 * Math.PI * t),\n};\n");
     }
     out.push('\n');
     out.push_str(&body);
@@ -1427,11 +1527,19 @@ impl Component<'_> {
     }
 }
 
-fn slide(offset: &str, extent: f32, progress: &str) -> String {
+fn slide(offset: &str, edge: f32, progress: &str) -> String {
     if offset == "0" {
-        format!("(1 - {progress}) * {}", num(extent))
+        format!("(1 - {progress}) * {}", num(edge))
     } else {
-        format!("{offset} + (1 - {progress}) * ({} - {offset})", num(extent))
+        format!("{offset} + (1 - {progress}) * ({} - {offset})", num(edge))
+    }
+}
+
+fn slide_from_before(offset: &str, extent: f32, progress: &str) -> String {
+    if offset == "0" {
+        format!("-(1 - {progress}) * {}", num(extent))
+    } else {
+        format!("{offset} - (1 - {progress}) * ({offset} + {})", num(extent))
     }
 }
 
@@ -1439,14 +1547,7 @@ fn num(value: f32) -> String {
     if value == 0.0 { "0".to_owned() } else { format!("{value}") }
 }
 
-fn layer_component(
-    layer: &Layer,
-    name: &str,
-    width: u32,
-    height: u32,
-    engine: &SkiaTextEngine,
-    imports: &mut BTreeSet<&'static str>,
-) -> String {
+fn layer_component(layer: &Layer, name: &str, width: u32, height: u32, imports: &mut BTreeSet<&'static str>) -> String {
     let mut code = Component { layer, imports, consts: String::new(), needs_frame: false };
     let x = code.value("x", layer.x);
     let y = code.value("y", layer.y);
@@ -1472,6 +1573,14 @@ fn layer_component(
                 left = slide(&left, width as f32, &p);
                 factors.push(format!("Math.min(1, 2 * {p})"));
             }
+            TransitionKind::SlideDown => {
+                top = slide_from_before(&top, layer.height, &p);
+                factors.push(format!("Math.min(1, 2 * {p})"));
+            }
+            TransitionKind::SlideRight => {
+                left = slide_from_before(&left, layer.width, &p);
+                factors.push(format!("Math.min(1, 2 * {p})"));
+            }
             TransitionKind::ScalePop => {
                 let pop = format!("pop{}", if out { "Leave" } else { "Enter" });
                 code.consts.push_str(&format!(
@@ -1492,32 +1601,34 @@ fn layer_component(
                 let iris = format!("iris{}", if out { "Leave" } else { "Enter" });
                 let (half_w, half_h) = (num(layer.width / 2.0), num(layer.height / 2.0));
                 code.consts.push_str(&format!("  const {iris} = () => {p} * Math.hypot({half_w}, {half_h});\n"));
+                let smaller = if half_w == half_h { half_w.clone() } else { format!("Math.min({half_w}, {half_h})") };
+                code.consts.push_str(&format!(
+                    "  const {iris}Round = () => {{ const r = {iris}(); const m = {smaller}; return Math.max(0, r <= m ? r : (m * (Math.hypot({half_w}, {half_h}) - r)) / (Math.hypot({half_w}, {half_h}) - m)); }};\n"
+                ));
+                let inset = |half: &str| format!("{half} - Math.min({half}, {iris}())");
                 let clip = format!(
-                    "`inset(${{{} - {iris}()}}px ${{{} - {iris}()}}px ${{{} - {iris}()}}px ${{{} - {iris}()}}px round ${{{iris}()}}px)`",
-                    half_w, half_w, half_h, half_h
+                    "`inset(${{{}}}px ${{{}}}px ${{{}}}px ${{{}}}px round ${{{iris}Round()}}px)`",
+                    inset(&half_h),
+                    inset(&half_w),
+                    inset(&half_h),
+                    inset(&half_w)
                 );
                 if out { clip_out = Some(clip) } else { clip_in = Some(clip) }
             }
         }
     }
-    let (box_width, box_height) = match layer.kind {
-        Kind::Badge => badge_size(layer, engine),
-        _ => (layer.width, layer.height),
-    };
-    let mut style = vec![
-        "position: \"absolute\"".to_owned(),
-        format!("left: {left}"),
-        format!("top: {top}"),
-        format!("width: {}", num(box_width)),
-        format!("height: {}", num(box_height)),
-    ];
+    let (width_key, height_key) =
+        if layer.kind == Kind::Badge { ("minWidth", "minHeight") } else { ("width", "height") };
+    let placement = vec!["position: \"absolute\"".to_owned(), format!("left: {left}"), format!("top: {top}")];
+    let sizing = vec![format!("{width_key}: {}", num(layer.width)), format!("{height_key}: {}", num(layer.height))];
+    let mut effects = Vec::new();
     let mut opacity_parts = Vec::new();
     if opacity != "1" || factors.is_empty() {
         opacity_parts.push(opacity.clone());
     }
     opacity_parts.extend(factors);
     if opacity_parts.iter().any(|part| part != "1") {
-        style.push(format!("opacity: {}", opacity_parts.join(" * ")));
+        effects.push(format!("opacity: {}", opacity_parts.join(" * ")));
     }
     let literal = |expression: &str| {
         let bare = expression.starts_with(['-', '.']) || expression.starts_with(|c: char| c.is_ascii_digit());
@@ -1529,13 +1640,13 @@ fn layer_component(
         (scale != "1" || !scales.is_empty()).then(|| format!("scale({})", literal(&format!("{scale}{scale_factor}"))));
     let parts: Vec<String> = rotate.into_iter().chain(scaled).collect();
     if !parts.is_empty() {
-        style.push(format!("transform: `{}`", parts.join(" ")));
+        effects.push(format!("transform: `{}`", parts.join(" ")));
     }
     if !blurs.is_empty() {
-        style.push(format!("filter: `blur(${{{}}}px)`", blurs.join(" + ")));
+        effects.push(format!("filter: `blur(${{{}}}px)`", blurs.join(" + ")));
     }
     if let Some(clip) = clip_in.clone().or(clip_out.clone()) {
-        style.push(format!("clipPath: {clip}"));
+        effects.push(format!("clipPath: {clip}"));
     }
     let inner_clip = clip_out.filter(|_| clip_in.is_some());
     let mut out = format!("function {name}() {{\n");
@@ -1544,54 +1655,18 @@ fn layer_component(
     }
     out.push_str(&code.consts);
     out.push_str("  return (\n");
-    out.push_str(&layer_jsx(layer, TSX_INDENT, &style, inner_clip, imports));
+    out.push_str(&layer_jsx(layer, TSX_INDENT, &placement, &sizing, &effects, inner_clip, imports));
     out.push_str("  );\n}\n\n");
     out
 }
 
-fn layer_jsx(
-    layer: &Layer,
-    indent: &str,
-    style: &[String],
-    inner_clip: Option<String>,
-    imports: &mut BTreeSet<&'static str>,
-) -> String {
-    let mut props = style.to_vec();
-    let shape = layer.shape.unwrap_or(Shape::Rect);
-    let rect = layer.kind == Kind::Shape && shape == Shape::Rect;
-    if rect || layer.kind == Kind::Badge {
-        let style = layer.box_style.as_ref().expect("a box");
-        if let Some(fill) = style.fill {
-            props.push(format!("backgroundColor: \"{}\"", fill.hex()));
-        }
-        if style.radius.is_some() {
-            props.push(format!("borderRadius: {}", num(layer.radius(layer.width, layer.height))));
-        }
-        if let Some((width, color)) = border(layer) {
-            props.push(format!("borderWidth: {width}"));
-            props.push(format!("borderColor: \"{color}\""));
-        }
-        if let Some(shadow) = layer.shadow {
-            props.push(format!("boxShadow: \"{}\"", shadow_css(shadow)));
-        }
-    }
-    if layer.kind == Kind::Badge {
-        props.push(format!("padding: {}", num(layer.padding.unwrap_or(0.0))));
-    }
-    if layer.kind != Kind::Shape {
-        props.push("justifyContent: \"center\"".to_owned());
-    }
-    let children = match layer.kind {
-        Kind::Text | Kind::Badge => Some(text_jsx(layer)),
-        Kind::Shape if rect => None,
-        Kind::Shape => Some(shape_jsx(layer, imports)),
-    };
+fn view_jsx(indent: &str, props: &[String], children: Option<Vec<String>>) -> String {
     let mut out = String::new();
     out.push_str(indent);
     out.push_str("<View\n");
     out.push_str(indent);
     out.push_str("  style={{\n");
-    for prop in &props {
+    for prop in props {
         out.push_str(&format!("{indent}    {prop},\n"));
     }
     out.push_str(indent);
@@ -1602,21 +1677,83 @@ fn layer_jsx(
         return out;
     };
     out.push_str(">\n");
-    let inner = format!("{indent}  ");
-    let clip = inner_clip.map(|clip| {
-        format!("{inner}<View style={{{{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: {clip} }}}}>\n")
-    });
-    out.push_str(clip.as_deref().unwrap_or_default());
-    let body_indent = if clip.is_some() { format!("{inner}  ") } else { inner.clone() };
     for child in children {
-        out.push_str(&format!("{body_indent}{child}\n"));
-    }
-    if clip.is_some() {
-        out.push_str(&format!("{inner}</View>\n"));
+        out.push_str(&format!("{indent}  {child}\n"));
     }
     out.push_str(indent);
     out.push_str("</View>\n");
     out
+}
+
+fn layer_jsx(
+    layer: &Layer,
+    indent: &str,
+    placement: &[String],
+    sizing: &[String],
+    effects: &[String],
+    inner_clip: Option<String>,
+    imports: &mut BTreeSet<&'static str>,
+) -> String {
+    let badge = layer.kind == Kind::Badge;
+    let shape = layer.shape.unwrap_or(Shape::Rect);
+    let rect = layer.kind == Kind::Shape && shape == Shape::Rect;
+    let mut box_props = Vec::new();
+    if rect || badge {
+        let style = layer.box_style.as_ref().expect("a box");
+        if let Some(fill) = style.fill {
+            box_props.push(format!("backgroundColor: \"{}\"", fill.hex()));
+        }
+        if style.radius.is_some() {
+            box_props.push(format!("borderRadius: {}", num(layer.radius(layer.width, layer.height))));
+        }
+        if let Some((width, color)) = border(layer) {
+            box_props.push(format!("borderWidth: {width}"));
+            box_props.push(format!("borderColor: \"{color}\""));
+        }
+        if let Some(shadow) = layer.shadow {
+            box_props.push(format!("boxShadow: \"{}\"", shadow_css(shadow)));
+        }
+    }
+    let mut content = Vec::new();
+    if badge {
+        let align = layer.text.as_ref().expect("a badge text").align.flex_align();
+        content.push(format!("padding: {}", num(layer.padding.unwrap_or(0.0))));
+        content.push(format!("alignItems: \"{align}\""));
+        content.push("justifyContent: \"center\"".to_owned());
+    }
+    if layer.kind == Kind::Text {
+        content.push("justifyContent: \"flex-start\"".to_owned());
+    }
+    let props = [placement, sizing, effects, &box_props, &content].concat();
+    let inner = format!("{indent}  ");
+    if let Some(clip) = inner_clip.as_ref().filter(|_| badge) {
+        let plate = view_jsx(&format!("{inner}  "), &[sizing, &box_props, &content].concat(), Some(text_jsx(layer)));
+        return view_jsx(
+            indent,
+            &[placement, effects].concat(),
+            Some(vec![format!("<View style={{{{ clipPath: {clip} }}}}>\n{plate}{inner}</View>")]),
+        );
+    }
+    let cover = "position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\"";
+    let boxed = rect && inner_clip.is_some();
+    let children = match layer.kind {
+        Kind::Text => Some(text_jsx(layer)),
+        Kind::Badge => Some(text_jsx(layer)),
+        Kind::Shape if rect => {
+            boxed.then(|| vec![format!("<View style={{{{ {cover}, {} }}}} />", box_props.join(", "))])
+        }
+        Kind::Shape => Some(shape_jsx(layer, imports)),
+    };
+    let Some(clip) = inner_clip else {
+        return view_jsx(indent, &props, children);
+    };
+    let wrapped =
+        children.unwrap_or_default().iter().map(|child| format!("{inner}  {child}")).collect::<Vec<_>>().join("\n");
+    view_jsx(
+        indent,
+        &if boxed { [placement, sizing, effects].concat() } else { props },
+        Some(vec![format!("<View style={{{{ {cover}, clipPath: {clip} }}}}>\n{wrapped}\n{inner}</View>")]),
+    )
 }
 
 fn text_jsx(layer: &Layer) -> Vec<String> {
@@ -1629,9 +1766,13 @@ fn text_jsx(layer: &Layer) -> Vec<String> {
     if text.letter_spacing != 0.0 {
         props.push(format!("letterSpacing: {}", num(text.letter_spacing)));
     }
-    props.push(format!("lineHeight: \"{}\"", num(text.line_height)));
+    let line_height = (text.font_size * text.line_height * 100.0).round() / 100.0;
+    props.push(format!("lineHeight: {}", num(line_height)));
     props.push(format!("textAlign: \"{}\"", text.align.name()));
     props.push(format!("color: \"{}\"", text.color.hex()));
+    if layer.kind == Kind::Badge {
+        props.push("flexShrink: 0".to_owned());
+    }
     if let Some(shadow) = layer.shadow.filter(|_| layer.kind == Kind::Text) {
         props.push(format!("textShadow: \"{}\"", shadow_css(shadow)));
     }
@@ -1900,6 +2041,9 @@ mod tests {
     #[test]
     fn easing_matches_the_contract_formulas() {
         assert_eq!(ease(Easing::Linear, 0.5), 0.5);
+        assert_eq!(ease(Easing::EaseIn, 0.0), 0.0);
+        assert_eq!(ease(Easing::EaseIn, 0.5), 0.125);
+        assert_eq!(ease(Easing::EaseIn, 1.0), 1.0);
         assert_eq!(ease(Easing::EaseOut, 0.0), 0.0);
         assert_eq!(ease(Easing::EaseOut, 0.5), 0.875);
         assert_eq!(ease(Easing::EaseOut, 1.0), 1.0);
@@ -2041,6 +2185,509 @@ mod tests {
         assert!(!kinds.contains(&"other"), "{kinds:?}");
     }
 
+    fn bounds(shape: &ClipShape) -> [f32; 4] {
+        let mut points = Vec::new();
+        for segment in &shape.segments {
+            match segment {
+                ClipSegment::Move(at) | ClipSegment::Line(at) => points.push(*at),
+                ClipSegment::Cubic([a, b, c]) => points.extend([*a, *b, *c]),
+                ClipSegment::Close => {}
+            }
+        }
+        let xs = points.iter().map(|point| point.x);
+        let ys = points.iter().map(|point| point.y);
+        [
+            xs.clone().fold(f32::MAX, f32::min),
+            ys.clone().fold(f32::MAX, f32::min),
+            xs.fold(f32::MIN, f32::max),
+            ys.fold(f32::MIN, f32::max),
+        ]
+    }
+
+    fn iris_clip(layer: &Layer, iris: f32, engine: &SkiaTextEngine) -> ClipShape {
+        let mut placed = place(layer, 0, 1000.0, 1000.0, engine).expect("placed");
+        placed.iris_out = Some(iris);
+        let mut list = DisplayList::new(DSize::new(1000.0, 1000.0), 1.0, Rgba::TRANSPARENT);
+        paint_layer(&mut list, layer, &placed, 1.0, engine);
+        list.items()
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::ClipPath { shape } => Some(shape.clone()),
+                _ => None,
+            })
+            .expect("the iris clips")
+    }
+
+    fn corner(shape: &ClipShape) -> f32 {
+        match shape.segments.first() {
+            Some(ClipSegment::Move(at)) => at.x - bounds(shape)[0],
+            first => panic!("the outline does not start on the top edge: {first:?}"),
+        }
+    }
+
+    #[test]
+    fn the_iris_clip_is_the_centred_rounded_rect_the_export_writes() {
+        let (_, engine) = engine();
+        let plate = document(vec![
+            json!({ "id": "l_1", "kind": "shape", "shape": "rect", "x": 100, "y": 50, "width": 180, "height": 40 }),
+        ]);
+        let wide_shape = iris_clip(&plate.layers[0], 48.6, &engine);
+        let wide = bounds(&wide_shape);
+        assert!((wide[2] - wide[0] - 97.2).abs() < 1e-3 && (wide[3] - wide[1] - 40.0).abs() < 1e-3, "{wide:?}");
+        assert!(
+            ((wide[0] + wide[2]) / 2.0 - 190.0).abs() < 1e-3 && ((wide[1] + wide[3]) / 2.0 - 70.0).abs() < 1e-3,
+            "{wide:?}"
+        );
+        assert!((corner(&wide_shape) - 12.077).abs() < 1e-3, "{}", corner(&wide_shape));
+        let small = bounds(&iris_clip(&plate.layers[0], 12.0, &engine));
+        assert!((small[2] - small[0] - 24.0).abs() < 1e-3 && (small[3] - small[1] - 24.0).abs() < 1e-3, "{small:?}");
+        let square = document(vec![
+            json!({ "id": "l_2", "kind": "shape", "shape": "rect", "x": 0, "y": 0, "width": 120, "height": 120 }),
+        ]);
+        let full_shape = iris_clip(&square.layers[0], 82.1, &engine);
+        let full = bounds(&full_shape);
+        assert!((full[2] - full[0] - 120.0).abs() < 1e-3 && (full[3] - full[1] - 120.0).abs() < 1e-3, "{full:?}");
+        assert!((corner(&full_shape) - 6.646).abs() < 1e-3, "{}", corner(&full_shape));
+        let circle = bounds(&iris_clip(&square.layers[0], 30.0, &engine));
+        assert!(
+            (circle[2] - circle[0] - 60.0).abs() < 1e-3 && (circle[3] - circle[1] - 60.0).abs() < 1e-3,
+            "{circle:?}"
+        );
+        for iris in [92.195_45_f32, 100.5] {
+            let whole_shape = iris_clip(&plate.layers[0], iris, &engine);
+            let whole = bounds(&whole_shape);
+            assert!(
+                (whole[2] - whole[0] - 180.0).abs() < 1e-3 && (whole[3] - whole[1] - 40.0).abs() < 1e-3,
+                "{whole:?} at {iris}"
+            );
+            assert_eq!(corner(&whole_shape), 0.0, "at {iris}");
+        }
+        let gone = bounds(&iris_clip(&plate.layers[0], -8.3, &engine));
+        assert!((gone[2] - gone[0]).abs() < 1e-3 && (gone[3] - gone[1]).abs() < 1e-3, "{gone:?}");
+    }
+
+    #[test]
+    fn the_iris_clip_on_a_badge_grown_past_its_box_insets_the_drawn_box_by_the_stored_halves() {
+        let (_, engine) = engine();
+        let badge = document(vec![json!({
+            "id": "l_1", "kind": "badge", "text": "Iris badge", "fontSize": 30, "fontWeight": 800, "color": "#06281c",
+            "x": 870, "y": 196, "width": 180, "height": 40, "padding": 14, "radius": 8, "fill": "#34d399"
+        })]);
+        let layer = &badge.layers[0];
+        assert_eq!(badge_size(layer, &engine), (180.0, 64.0), "the text grows the stored 180x40 box");
+        let grown_shape = iris_clip(layer, 23.0, &engine);
+        let grown = bounds(&grown_shape);
+        assert!((grown[2] - grown[0] - 46.0).abs() < 1e-3 && (grown[3] - grown[1] - 64.0).abs() < 1e-3, "{grown:?}");
+        assert!(
+            ((grown[0] + grown[2]) / 2.0 - 960.0).abs() < 1e-3 && ((grown[1] + grown[3]) / 2.0 - 228.0).abs() < 1e-3,
+            "{grown:?}"
+        );
+        assert!((corner(&grown_shape) - 19.169).abs() < 1e-2, "{}", corner(&grown_shape));
+        let plate = document(vec![
+            json!({ "id": "l_2", "kind": "shape", "shape": "rect", "x": 870, "y": 196, "width": 180, "height": 40 }),
+        ]);
+        let plate_shape = iris_clip(&plate.layers[0], 23.0, &engine);
+        let whole = bounds(&plate_shape);
+        assert!((whole[2] - whole[0] - 46.0).abs() < 1e-3 && (whole[3] - whole[1] - 40.0).abs() < 1e-3, "{whole:?}");
+        assert!((corner(&plate_shape) - 19.169).abs() < 1e-2, "{}", corner(&plate_shape));
+        assert_eq!(
+            iris_clip(&plate.layers[0], 12.0, &engine).segments.first(),
+            Some(&ClipSegment::Move(Point::new(972.0, 216.0))),
+            "an ungrown box keeps its circle while r stays within the smaller half"
+        );
+        let pill = DSize::new(103.0, 73.0);
+        let (wide_shape, tall_shape) = (
+            iris_shape(Rect::new(100.0, 850.0, 160.0, 73.0), pill, 18.9),
+            iris_shape(Rect::new(100.0, 850.0, 160.0, 73.0), pill, 44.1),
+        );
+        let (wide, tall) = (bounds(&wide_shape), bounds(&tall_shape));
+        assert!((wide[2] - wide[0] - 94.8).abs() < 1e-3 && (wide[3] - wide[1] - 37.8).abs() < 1e-3, "{wide:?}");
+        assert!(
+            (corner(&wide_shape) - 18.9).abs() < 1e-3,
+            "the radius stays r while r is within the smaller half: {}",
+            corner(&wide_shape)
+        );
+        assert!((tall[2] - tall[0] - 145.2).abs() < 1e-3 && (tall[3] - tall[1] - 73.0).abs() < 1e-3, "{tall:?}");
+        assert!((corner(&tall_shape) - 26.08).abs() < 1e-2, "{}", corner(&tall_shape));
+    }
+
+    #[test]
+    fn a_rect_with_a_clip_on_both_edges_exports_the_nested_clips_around_its_box() {
+        let rect = json!({
+            "id": "clip-rect", "kind": "shape", "shape": "rect", "x": 300, "y": 300, "width": 400, "height": 300, "duration": 15,
+            "fill": "#86aaff", "stroke": null, "radius": 0,
+            "transitionIn": { "kind": "wipe", "duration": 10, "easing": "linear" },
+            "transitionOut": { "kind": "circleIris", "duration": 10, "easing": "linear" }
+        });
+        let tsx = to_tsx(&document(vec![rect.clone()]), 1920, 1080);
+        assert_eq!(tsx.matches("clipPath:").count(), 2, "{tsx}");
+        for needle in [
+            "const enter = () => interpolate(frame(), [0, 10], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });\n",
+            "const leave = () => 1 - interpolate(frame(), [5, 15], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });\n",
+            "const irisLeave = () => leave() * Math.hypot(200, 150);\n",
+            "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(200, 150); return Math.max(0, r <= m ? r : (m * (Math.hypot(200, 150) - r)) / (Math.hypot(200, 150) - m)); };\n",
+            "        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px ${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", backgroundColor: \"#86aaff\", borderRadius: 0 }} />\n      </View>\n    </View>\n",
+        ] {
+            assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
+        }
+        assert_eq!(tsx.matches("<View").count(), 3, "{tsx}");
+        let mut wiped = rect.clone();
+        wiped["transitionOut"] = Value::Null;
+        let tsx = to_tsx(&document(vec![wiped]), 1920, 1080);
+        assert_eq!(tsx.matches("clipPath:").count(), 1, "{tsx}");
+        assert!(
+            tsx.contains("        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n        backgroundColor: \"#86aaff\",\n        borderRadius: 0,\n      }}\n    />\n"),
+            "{tsx}"
+        );
+        assert!(!tsx.contains("irisLeave"), "{tsx}");
+        let mut irised = rect;
+        irised["transitionIn"] = Value::Null;
+        let tsx = to_tsx(&document(vec![irised]), 1920, 1080);
+        assert_eq!(tsx.matches("clipPath:").count(), 1, "{tsx}");
+        assert!(
+            tsx.contains("        clipPath: `inset(${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px ${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px round ${irisLeaveRound()}px)`,\n        backgroundColor: \"#86aaff\",\n        borderRadius: 0,\n      }}\n    />\n"),
+            "{tsx}"
+        );
+        assert!(!tsx.contains("const enter"), "{tsx}");
+    }
+
+    #[test]
+    fn a_badge_with_a_clip_on_both_edges_exports_its_cover_under_both_clips_before_the_text() {
+        let badge = json!({
+            "id": "clip-badge", "kind": "badge", "text": "Both", "x": 300, "y": 700, "width": 120, "height": 40, "duration": 15,
+            "fill": "#f5b541", "stroke": "#00000040", "strokeWidth": 1, "radius": 8, "padding": 12, "shadow": { "color": "#00000080", "x": 2, "y": 3, "blur": 4 },
+            "transitionIn": { "kind": "wipe", "duration": 10, "easing": "linear" },
+            "transitionOut": { "kind": "circleIris", "duration": 10, "easing": "linear" }
+        });
+        let tsx = to_tsx(&document(vec![badge.clone()]), 1920, 1080);
+        assert_eq!(tsx.matches("<View").count(), 3, "{tsx}");
+        assert_eq!(tsx.matches("clipPath:").count(), 2, "{tsx}");
+        let tag_order = [
+            "clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`",
+            "clipPath: `inset(${20 - Math.min(20, irisLeave())}px",
+            "backgroundColor: \"#f5b541\"",
+            "<Text ",
+        ]
+        .map(|needle| tsx.find(needle).expect("a tag"));
+        assert!(tag_order.windows(2).all(|pair| pair[0] < pair[1]), "{tag_order:?}\n{tsx}");
+        for needle in [
+            "        position: \"absolute\",\n        left: 300,\n        top: 700,\n        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View\n          style={{\n            minWidth: 120,\n            minHeight: 40,\n            backgroundColor: \"#f5b541\",\n            borderRadius: 8,\n            borderWidth: 1,\n            borderColor: \"#00000040\",\n            boxShadow: \"2px 3px 4px #00000080\",\n            padding: 12,\n            alignItems: \"center\",\n            justifyContent: \"center\",\n          }}\n        >\n          <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\", flexShrink: 0 }}>{\"Both\"}</Text>\n        </View>\n      </View>\n    </View>\n",
+            "const irisLeave = () => leave() * Math.hypot(60, 20);\n",
+        ] {
+            assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
+        }
+        let mut single = badge;
+        single["transitionOut"] = Value::Null;
+        let tsx = to_tsx(&document(vec![single]), 1920, 1080);
+        assert_eq!(tsx.matches("<View").count(), 1, "{tsx}");
+        assert_eq!(tsx.matches("clipPath:").count(), 1, "{tsx}");
+        assert!(
+            tsx.contains("        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n        backgroundColor: \"#f5b541\",\n        borderRadius: 8,\n        borderWidth: 1,\n        borderColor: \"#00000040\",\n        boxShadow: \"2px 3px 4px #00000080\",\n        padding: 12,\n"),
+            "{tsx}"
+        );
+        assert!(!tsx.contains("irisLeave"), "{tsx}");
+    }
+
+    #[derive(Debug)]
+    enum Clip {
+        Rect(Rect),
+        Path(ClipShape),
+    }
+
+    fn clips(layer: &Layer, local: u32, engine: &SkiaTextEngine) -> Vec<Clip> {
+        let mut list = DisplayList::new(DSize::new(1000.0, 1000.0), 1.0, Rgba::TRANSPARENT);
+        let placed = place(layer, local, 1000.0, 1000.0, engine).expect("placed");
+        paint_layer(&mut list, layer, &placed, 1.0, engine);
+        list.items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::ClipRect(rect) => Some(Clip::Rect(*rect)),
+                DisplayItem::ClipPath { shape } => Some(Clip::Path(shape.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn outline(clip: &Clip) -> ([f32; 4], f32) {
+        match clip {
+            Clip::Rect(rect) => ([rect.x, rect.y, rect.x + rect.width, rect.y + rect.height], 0.0),
+            Clip::Path(shape) => {
+                let bounds = bounds(shape);
+                let Some(ClipSegment::Move(at)) = shape.segments.first() else {
+                    panic!("the outline starts with a move: {shape:?}")
+                };
+                let radius = if at.y == bounds[1] { at.x - bounds[0] } else { (bounds[2] - bounds[0]) / 2.0 };
+                (bounds, radius)
+            }
+        }
+    }
+
+    fn close(a: ([f32; 4], f32), b: ([f32; 4], f32)) -> bool {
+        a.0.iter().zip(b.0).all(|(x, y)| (x - y).abs() < 1e-3) && (a.1 - b.1).abs() < 1e-3
+    }
+
+    fn exported(kind: TransitionKind, p: f32, rect: Rect) -> ([f32; 4], f32) {
+        match kind {
+            TransitionKind::Wipe => ([rect.x, rect.y, rect.x + rect.width * p, rect.y + rect.height], 0.0),
+            TransitionKind::CircleIris => {
+                let (half_w, half_h) = (rect.width / 2.0, rect.height / 2.0);
+                let (smaller, full) = (half_w.min(half_h), half_w.hypot(half_h));
+                let radius = p * full;
+                let inset = |half: f32| half - half.min(radius);
+                let round =
+                    if radius <= smaller { radius } else { (smaller * (full - radius) / (full - smaller)).max(0.0) };
+                (
+                    [
+                        rect.x + inset(half_w),
+                        rect.y + inset(half_h),
+                        rect.x + rect.width - inset(half_w),
+                        rect.y + rect.height - inset(half_h),
+                    ],
+                    round,
+                )
+            }
+            _ => panic!("only a wipe or an iris clips"),
+        }
+    }
+
+    fn both_edges(in_kind: &str, out_kind: &str, window: u32) -> EditDocument {
+        document(vec![json!({
+            "id": "same", "kind": "shape", "shape": "rect", "x": 700, "y": 700, "width": 300, "height": 200, "duration": 15,
+            "fill": "#2dd4bf", "stroke": null, "radius": 0,
+            "transitionIn": { "kind": in_kind, "duration": window, "easing": "linear" },
+            "transitionOut": { "kind": out_kind, "duration": window, "easing": "linear" }
+        })])
+    }
+
+    fn assert_paints_the_exported_clips(layer: &Layer, window: u32, shapes: [&str; 3], engine: &SkiaTextEngine) {
+        let rect = Rect::new(700.0, 700.0, 300.0, 200.0);
+        let kind = |out: bool| {
+            if out { &layer.transition_out } else { &layer.transition_in }.as_ref().expect("the transition").kind
+        };
+        let enter = |local: u32| (local as f32 / window as f32).min(1.0);
+        let leave = |local: u32| 1.0 - local.saturating_sub(15 - window) as f32 / window as f32;
+        for (local, shapes) in [5, 7, 12].into_iter().zip(shapes) {
+            let painted = clips(layer, local, engine);
+            assert_eq!(painted.len(), 2, "frame {local}: {painted:?}");
+            let drawn: String = painted
+                .iter()
+                .map(|clip| match clip {
+                    Clip::Rect(_) => 'r',
+                    Clip::Path(_) => 'p',
+                })
+                .collect();
+            assert_eq!(drawn, shapes, "frame {local}");
+            for (clip, expected) in painted
+                .iter()
+                .zip([exported(kind(false), enter(local), rect), exported(kind(true), leave(local), rect)])
+            {
+                let painted = outline(clip);
+                assert!(
+                    close(painted, expected),
+                    "frame {local}: {clip:?} reads {painted:?}; the export's inset reads {expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_painter_pushes_each_edge_own_clip_when_the_same_kind_sits_on_both_edges() {
+        let (_, engine) = engine();
+        for (in_kind, out_kind, window, shapes) in [
+            ("wipe", "wipe", 9, ["rr", "rr", "rr"]),
+            ("circleIris", "circleIris", 10, ["pp", "pp", "rp"]),
+            ("wipe", "circleIris", 10, ["rp", "rp", "rp"]),
+        ] {
+            let doc = both_edges(in_kind, out_kind, window);
+            assert_paints_the_exported_clips(&doc.layers[0], window, shapes, &engine);
+        }
+        let wipes = &both_edges("wipe", "wipe", 9).layers[0];
+        let wiped = |p: f32| ([700.0, 700.0, 700.0 + 300.0 * p, 900.0], 0.0);
+        let full_box = ([700.0, 700.0, 1000.0, 900.0], 0.0);
+        for (local, expected) in [
+            (5, [wiped(5.0 / 9.0), full_box]),
+            (7, [wiped(7.0 / 9.0), wiped(1.0 - 1.0 / 9.0)]),
+            (12, [full_box, wiped(1.0 - 6.0 / 9.0)]),
+        ] {
+            let painted: Vec<([f32; 4], f32)> = clips(wipes, local, &engine).iter().map(outline).collect();
+            assert!(painted.iter().zip(expected).all(|(a, b)| close(*a, b)), "frame {local}: {painted:?}");
+        }
+        let irises = &both_edges("circleIris", "circleIris", 10).layers[0];
+        let full = 150.0_f32.hypot(100.0);
+        let disc = |p: f32| ([850.0 - p * full, 800.0 - p * full, 850.0 + p * full, 800.0 + p * full], p * full);
+        let at_five: Vec<([f32; 4], f32)> = clips(irises, 5, &engine).iter().map(outline).collect();
+        assert!(
+            close(at_five[0], disc(0.5)),
+            "frame 5: the in iris is a circle of r = p_in * hypot(150, 100): {at_five:?}"
+        );
+        assert!(close(at_five[1], full_box), "frame 5: the out edge's full box before its window: {at_five:?}");
+        let at_seven: Vec<([f32; 4], f32)> = clips(irises, 7, &engine).iter().map(outline).collect();
+        let rounded = |p: f32| {
+            let r = p * full;
+            ([850.0 - r, 700.0, 850.0 + r, 900.0], 100.0 * (full - r) / (full - 100.0))
+        };
+        assert!(
+            at_seven.iter().zip([rounded(0.7), rounded(0.8)]).all(|(a, b)| close(*a, b)),
+            "frame 7: two irises of their own radius, both inside the box: {at_seven:?}"
+        );
+    }
+
+    #[test]
+    fn a_rect_with_the_same_clip_kind_on_both_edges_exports_two_nested_clips_the_painter_matches() {
+        let (_, engine) = engine();
+        let wipes = to_tsx(&both_edges("wipe", "wipe", 9), 1920, 1080);
+        assert_eq!(wipes.matches("clipPath:").count(), 2, "{wipes}");
+        for needle in [
+            "const enter = () => interpolate(frame(), [0, 9], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });\n",
+            "const leave = () => 1 - interpolate(frame(), [6, 15], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });\n",
+            "        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(0 ${(1 - leave()) * 100}% 0 0)` }}>\n",
+        ] {
+            assert!(wipes.contains(needle), "{needle:?} is missing from\n{wipes}");
+        }
+        assert_eq!(wipes.matches("<View").count(), 3, "{wipes}");
+        let irises = to_tsx(&both_edges("circleIris", "circleIris", 9), 1920, 1080);
+        assert_eq!(irises.matches("clipPath:").count(), 2, "{irises}");
+        for needle in [
+            "const irisEnter = () => enter() * Math.hypot(150, 100);\n",
+            "const irisEnterRound = () => { const r = irisEnter(); const m = Math.min(150, 100); return Math.max(0, r <= m ? r : (m * (Math.hypot(150, 100) - r)) / (Math.hypot(150, 100) - m)); };\n",
+            "const irisLeave = () => leave() * Math.hypot(150, 100);\n",
+            "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(150, 100); return Math.max(0, r <= m ? r : (m * (Math.hypot(150, 100) - r)) / (Math.hypot(150, 100) - m)); };\n",
+            "        clipPath: `inset(${100 - Math.min(100, irisEnter())}px ${150 - Math.min(150, irisEnter())}px ${100 - Math.min(100, irisEnter())}px ${150 - Math.min(150, irisEnter())}px round ${irisEnterRound()}px)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(${100 - Math.min(100, irisLeave())}px ${150 - Math.min(150, irisLeave())}px ${100 - Math.min(100, irisLeave())}px ${150 - Math.min(150, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n",
+        ] {
+            assert!(irises.contains(needle), "{needle:?} is missing from\n{irises}");
+        }
+        assert_eq!(irises.matches("<View").count(), 3, "{irises}");
+        for (in_kind, out_kind, shapes) in
+            [("wipe", "wipe", ["rr", "rr", "rr"]), ("circleIris", "circleIris", ["pr", "pp", "rp"])]
+        {
+            assert_paints_the_exported_clips(&both_edges(in_kind, out_kind, 9).layers[0], 9, shapes, &engine);
+        }
+    }
+
+    #[test]
+    fn a_stroke_layer_with_a_clip_transition_is_clipped_to_its_box_outside_the_window_like_the_export() {
+        let (fonts, engine) = engine();
+        let doc = document(vec![
+            json!({ "id": "l_1", "kind": "shape", "shape": "arrow", "x": 50, "y": 30, "width": 288, "height": 32, "duration": 40, "fill": null, "stroke": "#a78bfa", "strokeWidth": 8,
+                     "transitionOut": { "kind": "circleIris", "duration": 10, "easing": "linear" } }),
+            json!({ "id": "l_2", "kind": "shape", "shape": "line", "x": 50, "y": 80, "width": 200, "height": 20, "duration": 40, "fill": null, "stroke": "#a78bfa", "strokeWidth": 4,
+                     "transitionIn": { "kind": "wipe", "duration": 10, "easing": "linear" } }),
+        ]);
+        let plain = document(vec![
+            json!({ "id": "l_3", "kind": "shape", "shape": "arrow", "x": 50, "y": 30, "width": 288, "height": 32, "duration": 40, "fill": null, "stroke": "#a78bfa", "strokeWidth": 8 }),
+        ]);
+        let ink_columns = |list: &DisplayList, (y0, y1): (usize, usize)| -> (usize, usize) {
+            let width = list.size().width as usize;
+            let pixels = paint(list, &fonts);
+            let columns: Vec<usize> =
+                (0..width).filter(|&x| (y0..y1).any(|y| pixels[(y * width + x) * 4 + 3] > 32)).collect();
+            (*columns.first().expect("ink"), *columns.last().expect("ink"))
+        };
+        let before = overlay(&doc, 15, 400.0, 120.0, 1.0, &engine);
+        assert_eq!(ink_columns(&before, (30, 62)), (50, 337), "the arrow is flush with its box before its iris window");
+        assert_eq!(ink_columns(&before, (80, 100)), (50, 249), "the line is flush with its box after its wipe window");
+        let unclipped = overlay(&plain, 15, 400.0, 120.0, 1.0, &engine);
+        assert_eq!(
+            ink_columns(&unclipped, (30, 62)),
+            (46, 341),
+            "without a clip transition the round caps overhang as the Path does"
+        );
+        let clips: Vec<Rect> = before
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::ClipRect(rect) => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clips, vec![Rect::new(50.0, 30.0, 288.0, 32.0), Rect::new(50.0, 80.0, 200.0, 20.0)], "{clips:?}");
+    }
+
+    #[test]
+    fn the_stroke_path_keeps_the_path_geometry_the_exported_line_and_arrow_draw() {
+        let points = |shape: Shape| -> Vec<(f32, f32)> {
+            let drawing = shape_drawing(shape, 200.0, 20.0, 6.0, None, Some((0xa78bfa, 4.0)));
+            drawing
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    CanvasOp::Path(PathOp::MoveTo(Num::Const(x), Num::Const(y)))
+                    | CanvasOp::Path(PathOp::LineTo(Num::Const(x), Num::Const(y))) => Some((*x - 3.0, *y - 3.0)),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(points(Shape::Line), vec![(0.0, 10.0), (200.0, 10.0)]);
+        let arrow = points(Shape::Arrow);
+        let (back, half) = (ARROW_HEAD * ARROW_ANGLE.cos(), ARROW_HEAD * ARROW_ANGLE.sin());
+        for (point, expected) in arrow.iter().zip([
+            (0.0, 10.0),
+            (200.0, 10.0),
+            (200.0 - back, 10.0 + half),
+            (200.0, 10.0),
+            (200.0 - back, 10.0 - half),
+        ]) {
+            assert!((point.0 - expected.0).abs() < 1e-4 && (point.1 - expected.1).abs() < 1e-4, "{arrow:?}");
+        }
+        assert_eq!(arrow.len(), 5, "{arrow:?}");
+    }
+
+    #[test]
+    fn an_ungrown_box_keeps_yesterday_iris_clip_bit_for_bit() {
+        let yesterday = |rect: Rect, radius: f32| {
+            let radius = radius.max(0.0);
+            let (half_w, half_h) = (rect.width / 2.0, rect.height / 2.0);
+            let smaller = half_w.min(half_h);
+            if radius <= smaller {
+                return circle(rect, radius);
+            }
+            let full = half_w.hypot(half_h);
+            let (reach_w, reach_h) = (half_w.min(radius), half_h.min(radius));
+            rounded_box(
+                rect.x + half_w - reach_w,
+                rect.y + half_h - reach_h,
+                rect.x + half_w + reach_w,
+                rect.y + half_h + reach_h,
+                (smaller * (full - radius) / (full - smaller)).max(0.0),
+            )
+        };
+        for (x, y, w, h) in [
+            (870.0, 196.0, 180.0, 40.0),
+            (800.0, 100.0, 120.0, 120.0),
+            (70.3, 51.41, 103.0, 73.0),
+            (-5.5, 300.25, 1536.0, 130.0),
+            (0.0, 0.0, 40.0, 180.0),
+        ] {
+            for radius in [-8.3, 0.0, 1.84, 12.0, 19.19, 23.0, 36.5, 48.6, 63.06, 82.1, 92.195, 100.5, 169.7, 849.4] {
+                let rect = Rect::new(x, y, w, h);
+                assert_eq!(iris_shape(rect, DSize::new(w, h), radius), yesterday(rect, radius), "{rect:?} at {radius}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_iris_export_rounds_by_the_smaller_half_falling_to_zero() {
+        let mut reel = EditDocument::read_sidecar(SIDECAR, |_| 30.0)
+            .expect("the shared fixture parses")
+            .remove("reel")
+            .expect("the reel");
+        let badge = json!({ "layers": [
+            { "id": "iris-badge", "kind": "badge", "name": "Iris badge", "text": "Iris badge", "x": 870, "y": 196, "width": 180, "height": 40, "duration": 60,
+              "transitionOut": { "kind": "circleIris", "duration": 10, "easing": "linear" } }
+        ] });
+        reel.layers.extend(EditDocument::from_value(&badge, 30.0).expect("the badge").layers);
+        let tsx = to_tsx(&reel, 1920, 1080);
+        for needle in [
+            "const irisLeave = () => leave() * Math.hypot(90, 20);\n",
+            "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(90, 20); return Math.max(0, r <= m ? r : (m * (Math.hypot(90, 20) - r)) / (Math.hypot(90, 20) - m)); };\n",
+            "clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${90 - Math.min(90, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${90 - Math.min(90, irisLeave())}px round ${irisLeaveRound()}px)`",
+            "const irisEnterRound = () => { const r = irisEnter(); const m = 60; return Math.max(0, r <= m ? r : (m * (Math.hypot(60, 60) - r)) / (Math.hypot(60, 60) - m)); };\n",
+            "clipPath: `inset(${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px round ${irisEnterRound()}px)`",
+        ] {
+            assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
+        }
+    }
+
     #[test]
     fn the_sidecar_round_trips_every_composition() {
         let first = document(vec![layer("text", "l_1")]);
@@ -2062,9 +2709,197 @@ mod tests {
         );
     }
 
+    const SIDECAR: &str = include_str!("../tests/fixtures/studio/studio-sidecar.json");
+
+    #[test]
+    fn the_new_easings_and_slides_parse_place_and_export() {
+        let (_, engine) = engine();
+        let compositions = EditDocument::read_sidecar(SIDECAR, |_| 30.0).expect("the shared fixture parses");
+        assert_eq!(compositions.len(), 2);
+        let reel = &compositions["reel"];
+        assert_eq!((reel.layers.len(), compositions["still"].layers.len()), (6, 1));
+        assert_eq!(
+            reel.layers[0]
+                .keyframes
+                .x
+                .iter()
+                .map(|keyframe| (keyframe.frame, keyframe.value, keyframe.easing))
+                .collect::<Vec<_>>(),
+            vec![(0, 40.0, Easing::EaseOut), (20, 120.0, Easing::EaseIn), (40, 200.0, Easing::Linear)]
+        );
+        let bar = reel.layers.iter().find(|layer| layer.id == "shape-1").expect("the bar");
+        assert_eq!(
+            bar.transition_in,
+            Some(Transition { kind: TransitionKind::SlideDown, duration: 10, easing: Easing::EaseOut })
+        );
+        assert_eq!(
+            bar.transition_out,
+            Some(Transition { kind: TransitionKind::SlideRight, duration: 10, easing: Easing::EaseOut }),
+            "a transition without an easing enters with easeOut"
+        );
+        assert_eq!(place(bar, 0, 1920.0, 1080.0, &engine), None, "a slide at p = 0 is fully transparent");
+        let five = place(bar, 5, 1920.0, 1080.0, &engine).expect("placed");
+        assert!((five.top - (500.0 - 0.125 * 524.0)).abs() < 1e-3, "{five:?}");
+        assert!((five.opacity - 0.9).abs() < 1e-6, "the slide's factor is 1 at p = 0.875: {five:?}");
+        let leaving = place(bar, 25, 1920.0, 1080.0, &engine).expect("placed");
+        assert!((leaving.left - (20.0 - 0.875 * 320.0)).abs() < 1e-3, "p is 0.125 halfway out: {leaving:?}");
+        assert!((leaving.opacity - 0.225).abs() < 1e-6, "{leaving:?}");
+        let tsx = to_tsx(reel, 1920, 1080);
+        for needle in [
+            "  easeIn: Easing.in(Easing.cubic),\n",
+            "top: 500 - (1 - enter()) * (500 + 24),",
+            "left: 20 - (1 - leave()) * (20 + 300),",
+            "opacity: 0.9 * Math.min(1, 2 * enter()) * Math.min(1, 2 * leave()),",
+        ] {
+            assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
+        }
+    }
+
+    fn keeps(stored: &Value, stated: &Value) -> bool {
+        match (stored, stated) {
+            (Value::Object(stored), Value::Object(stated)) => {
+                stated.iter().all(|(key, value)| stored.get(key).is_some_and(|stored| keeps(stored, value)))
+            }
+            (Value::Array(stored), Value::Array(stated)) => {
+                stored.len() == stated.len() && stored.iter().zip(stated).all(|(stored, stated)| keeps(stored, stated))
+            }
+            (Value::Number(stored), Value::Number(stated)) => stored.as_f64() == stated.as_f64(),
+            _ => stored == stated,
+        }
+    }
+
+    #[test]
+    fn the_shared_fixture_round_trips_through_the_sidecar() {
+        let first = EditDocument::read_sidecar(SIDECAR, |_| 30.0).expect("the shared fixture parses");
+        let again =
+            EditDocument::read_sidecar(&EditDocument::sidecar_value(&first).to_string(), |_| 30.0).expect("reads back");
+        assert_eq!(first, again);
+        let fixture: Value = serde_json::from_str(SIDECAR).expect("JSON");
+        for (id, document) in &first {
+            let stored = document.to_value()["layers"].clone();
+            let stated = &fixture["compositions"][id]["layers"];
+            assert!(keeps(&stored, stated), "{id}: what the fixture states is not all kept in {stored}");
+        }
+        let direct = EditDocument::from_value(&fixture["compositions"]["reel"], 30.0).expect("the reel document");
+        assert_eq!(
+            direct.to_value(),
+            first["reel"].to_value(),
+            "the sidecar read parses the reel as the document itself"
+        );
+    }
+
+    const FIDELITY_SCENE: &str = r##"import { mount, Text, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+OVERLAY_IMPORT
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#101820" }}>
+      <View style={{ position: "absolute", left: frame() * 8, top: 900, width: 40, height: 40, backgroundColor: "#38bdf8" }} />
+      <Text style={{ position: "absolute", left: 1500, top: 1000, fontSize: 28, color: "#f8fafc" }}>{`frame ${frame()}`}</Text>
+OVERLAY_LINE
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="reel" width={1920} height={1080} fps={30} durationInFrames={60} component={Scene} />);
+"##;
+
+    fn psnr(a: &[u8], b: &[u8]) -> f64 {
+        let squared: f64 = a.iter().zip(b).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum();
+        let mse = squared / a.len() as f64;
+        if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() }
+    }
+
+    fn luma_at(width: usize, pixels: &[u8], x: usize, y: usize) -> u8 {
+        let at = (y * width + x) * 4;
+        (0.299 * f64::from(pixels[at]) + 0.587 * f64::from(pixels[at + 1]) + 0.114 * f64::from(pixels[at + 2])) as u8
+    }
+
+    fn dark_pixels(width: usize, pixels: &[u8], x0: usize, x1: usize, y0: usize, y1: usize) -> usize {
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .filter(|&(x, y)| luma_at(width, pixels, x, y) < 128)
+            .count()
+    }
+
+    fn fidelity_still(entry: &Path, dir: &Path, frame: u32, studio: Option<&EditDocument>) -> (usize, Vec<u8>) {
+        let output =
+            dir.join(format!("{}-{frame}.png", entry.file_stem().and_then(|stem| stem.to_str()).unwrap_or("still")));
+        let mut job = crate::StillJob::new(entry, &output);
+        job.frame = frame;
+        job.scale = 1.0;
+        job.studio = studio.map(|document| ("reel".to_owned(), document.clone()));
+        crate::render_still(&job).expect("renders the still");
+        let bytes = std::fs::read(&output).expect("the PNG");
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&bytes)).read_info().expect("a PNG header");
+        let mut buffer = vec![0; reader.output_buffer_size().expect("a buffer size")];
+        let info = reader.next_frame(&mut buffer).expect("PNG pixels");
+        buffer.truncate(info.buffer_size());
+        (info.width as usize, buffer)
+    }
+
+    #[test]
+    fn the_exported_tsx_reproduces_the_studio_render_of_the_fixture_with_a_wide_and_a_left_aligned_badge() {
+        let dir = tempfile::Builder::new().prefix("nsh-motion-studio-fidelity-").tempdir().expect("a temp dir");
+        let mut reel = EditDocument::read_sidecar(SIDECAR, |_| 30.0)
+            .expect("the shared fixture parses")
+            .remove("reel")
+            .expect("the reel");
+        let extra = json!({ "layers": [
+            { "id": "wide", "kind": "badge", "name": "Wide", "text": "A BADGE WHOSE TEXT IS MUCH WIDER THAN ITS BOX", "x": 60, "y": 760, "width": 120, "height": 40, "align": "left", "from": 0, "duration": 60 },
+            { "id": "left", "kind": "badge", "name": "Left", "text": "LEFT ALIGNED", "x": 60, "y": 860, "width": 360, "height": 56, "align": "left", "from": 0, "duration": 60 }
+        ] });
+        reel.layers.extend(EditDocument::from_value(&extra, 30.0).expect("the extra badges").layers);
+        let base = dir.path().join("base.tsx");
+        let check = dir.path().join("check.tsx");
+        let plain = FIDELITY_SCENE.replace("OVERLAY_IMPORT\n", "").replace("OVERLAY_LINE\n", "");
+        std::fs::write(&base, &plain).expect("writes the base entry");
+        let exported = FIDELITY_SCENE
+            .replace("OVERLAY_IMPORT", "import { StudioOverlay } from \"./studio-overlay\";")
+            .replace("OVERLAY_LINE", "<StudioOverlay />");
+        std::fs::write(&check, exported).expect("writes the export entry");
+        std::fs::write(dir.path().join("studio-overlay.tsx"), to_tsx(&reel, 1920, 1080)).expect("writes the module");
+        let mut worst = f64::INFINITY;
+        for frame in [0, 3, 12, 25, 45, 58] {
+            let (width, rendered) = fidelity_still(&base, dir.path(), frame, Some(&reel));
+            let (other, exported) = fidelity_still(&check, dir.path(), frame, None);
+            assert_eq!((width, other), (1920, 1920));
+            let db = psnr(&rendered, &exported);
+            worst = worst.min(db);
+            assert!(db > 40.0, "frame {frame}: {db:.2} dB between the studio render and the exported TSX");
+        }
+        eprintln!("FIDELITY_PSNR min={worst:.2} dB over frames 0, 3, 12, 25, 45, 58 at 1920x1080");
+        let (width, rendered) = fidelity_still(&base, dir.path(), 25, Some(&reel));
+        let (_, exported) = fidelity_still(&check, dir.path(), 25, None);
+        let pill_rows = |pixels: &[u8]| {
+            let rows: Vec<usize> = (0..120).filter(|&y| luma_at(width, pixels, 305, y) > 100).collect();
+            (rows[0], rows[rows.len() - 1])
+        };
+        for (name, pixels) in [("render", &rendered), ("export", &exported)] {
+            assert_eq!(
+                luma_at(width, pixels, 300, 765),
+                255,
+                "{name}: the wide badge's pill grows past its 120 px box"
+            );
+            assert_eq!(luma_at(width, pixels, 100, 765), 255, "{name}: the pill's top padding is white");
+            let (left, right) =
+                (dark_pixels(width, pixels, 76, 185, 870, 906), dark_pixels(width, pixels, 295, 404, 870, 906));
+            assert!(
+                left > 50 && right == 0,
+                "{name}: LEFT ALIGNED sits at the pill's left edge: {left} dark pixels left, {right} right"
+            );
+        }
+        assert_eq!(
+            pill_rows(&rendered),
+            pill_rows(&exported),
+            "the bordered NEW badge is as tall in the render as in the export"
+        );
+        assert_eq!(pill_rows(&exported), (20, 69), "the export grows the badge to its text, padding and border");
+    }
+
     #[test]
     fn the_tsx_export_names_each_layer_and_its_keyframes() {
-        let (_, engine) = engine();
         let doc = document(vec![
             json!({
                 "id": "l_ab12", "kind": "text", "name": "Headline", "text": "Hi\nthere", "from": 3, "x": 10,
@@ -2074,10 +2909,11 @@ mod tests {
             json!({ "id": "9l", "kind": "shape", "shape": "star", "scale": 1.5, "shadow": { "color": "#00000080", "x": 2, "y": 3, "blur": 4 },
                      "keyframes": { "rotation": [{ "frame": 0, "value": 0 }, { "frame": 30, "value": 360, "easing": "spring" }] } }),
             json!({ "id": "l_3", "kind": "badge", "text": "New", "stroke": "#ff8800", "strokeWidth": 2, "shadow": { "color": "#00000040", "x": 0, "y": 4, "blur": 8 } }),
+            json!({ "id": "l_5", "kind": "badge", "text": "Left", "align": "left", "x": 10 }),
             json!({ "id": "l_4", "kind": "text", "text": "Hidden", "visible": false }),
         ]);
-        let tsx = to_tsx(&doc, 320, 180, &engine);
-        assert_eq!(tsx.matches("<Sequence ").count(), 3, "{tsx}");
+        let tsx = to_tsx(&doc, 320, 180);
+        assert_eq!(tsx.matches("<Sequence ").count(), 4, "{tsx}");
         for needle in [
             "function Layer_l_ab12()",
             "function Layer_n9l()",
@@ -2095,13 +2931,30 @@ mod tests {
             "borderWidth: 2,",
             "borderColor: \"#ff8800\",",
             "boxShadow: \"0px 4px 8px #00000040\"",
-            "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
+            "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\", flexShrink: 0 }}>{\"New\"}</Text>",
+            "minWidth: 360,\n        minHeight: 56,",
+            "padding: 16,\n        alignItems: \"center\",\n        justifyContent: \"center\",",
             "export function StudioOverlay()",
         ] {
             assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
         }
+        let component = |name: &str| {
+            let start = tsx.find(&format!("function {name}()")).expect("a component");
+            let end = tsx[start + 1..].find("\nfunction ").map_or(tsx.len(), |offset| start + 1 + offset);
+            &tsx[start..end]
+        };
+        assert!(
+            component("Layer_l_5")
+                .contains("padding: 16,\n        alignItems: \"flex-start\",\n        justifyContent: \"center\","),
+            "{}",
+            component("Layer_l_5")
+        );
+        let headline = component("Layer_l_ab12");
+        assert!(headline.contains("justifyContent: \"flex-start\","), "{headline}");
+        assert!(!headline.contains("justifyContent: \"center\""), "a text layer is anchored at the top: {headline}");
+        assert!(!component("Layer_n9l").contains("justifyContent"), "a shape has no content to justify");
         assert!(!tsx.contains("Hidden"));
-        let empty = to_tsx(&EditDocument::default(), 320, 180, &engine);
+        let empty = to_tsx(&EditDocument::default(), 320, 180);
         assert!(empty.contains("return null;") && !empty.contains("import"));
     }
 }

@@ -1,13 +1,11 @@
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
 };
 
 use nsh_motion::{
     EditDocument, FramesJob, RenderJob, StillJob, compile_with, render, render_frames, render_still, to_tsx,
 };
-use nsh_render::{FontRegistry, SkiaTextEngine};
 use serde_json::{Value, json};
 
 fn fixture(name: &str) -> PathBuf {
@@ -62,13 +60,9 @@ fn studio_document() -> Value {
     ] })
 }
 
-fn engine() -> SkiaTextEngine {
-    SkiaTextEngine::with_fonts(Arc::new(FontRegistry::new(false))).warnings(false)
-}
-
 fn overlay_project(dir: &Path, document: &Value) -> (PathBuf, EditDocument) {
     let document = EditDocument::from_value(document, 30.0).expect("the document");
-    let tsx = to_tsx(&document, 320, 200, &engine());
+    let tsx = to_tsx(&document, 320, 200);
     std::fs::write(dir.join("studio-overlay.tsx"), &tsx).expect("writes the module");
     std::fs::write(
         dir.join("video.tsx"),

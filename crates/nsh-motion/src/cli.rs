@@ -2564,7 +2564,11 @@ fn run_mcp(extensions: &Extensions) -> Result<(), Error> {
 fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<u8, Error> {
     let target = args.target.map(crate::preview::PreviewTarget::from);
     crate::preview::check(target, args.port)?;
-    let nsh = crate::preview::nsh_binary(std::env::var_os("NSH").as_deref(), std::env::var_os("PATH").as_deref())?;
+    let nsh = crate::preview::nsh_binary(
+        std::env::var_os("NSH").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).as_deref(),
+    )?;
     let (width, height) =
         compositions_with(&args.entry, extensions)?.first().map_or((1920, 1080), |meta| (meta.width, meta.height));
     let prepared = crate::preview::prepare(&args.entry)?;
@@ -2573,8 +2577,11 @@ fn run_player(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Re
     }
     let window = crate::preview::window_size(width, height);
     let launch = crate::preview::launch(&nsh, &prepared.entry, target, window, args.port)?;
+    let binary_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let child_path = crate::preview::child_path(std::env::var_os("PATH").as_deref(), binary_dir.as_deref());
     let mut child = Process::new(&launch.program)
         .args(&launch.args)
+        .env("PATH", child_path)
         .env_remove(crate::runner::RUNNER_ENV)
         .spawn()
         .map_err(|error| Error::io(format!("starting {}", nsh.display()), error))?;
