@@ -14,14 +14,14 @@ repository = "https://github.com/SuperNSH/motion"
 [workspace.dependencies]
 # why: vendored until rust-skia#1405 and #1406 are released; see docs/plans/upstream-switches.md.
 skia-safe = { package = "nsh-skia-safe", version = "=0.158.0", features = ["textlayout", "svg", "webp"] }
-# why: pinned to a main commit with longbridge/nsh#5775 (wgpu 30) until it ships on crates.io; see docs/plans/upstream-switches.md.
-nsh-base = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-bundler = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-core = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73", features = ["svg"] }
-nsh-engine = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-gpu = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-js = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-webgpu = { git = "https://github.com/SuperNSH/webgpu", rev = "568900e", default-features = false }
+# why: exact, so a newer NSH does not change the build; nsh-webgpu's requirement must accept this version (docs/plans/upstream-switches.md).
+nsh-base = { version = "=0.10.0" }
+nsh-bundler = { version = "=0.10.0" }
+nsh-core = { version = "=0.10.0", features = ["svg"] }
+nsh-engine = { version = "=0.10.0" }
+nsh-gpu = { version = "=0.10.0" }
+nsh-js = { version = "=0.10.0" }
+nsh-webgpu = { git = "https://github.com/SuperNSH/webgpu", rev = "0d21e254b0f0e5d2b3b2034464aa11958d07ff73", default-features = false }
 base64 = "0.22"
 blake3 = "1"
 flate2 = "1"
@@ -68,10 +68,6 @@ rustc-hash = "2"
 mimalloc = { version = "0.1.52", default-features = false }
 bytemuck = "1"
 
-# why: nsh-webgpu asks crates.io for nsh-core 0.9.0; this keeps one copy, the pinned commit's.
-[patch.crates-io]
-nsh-core = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
-nsh-macros = { git = "https://github.com/longbridge/nsh", rev = "797cd0d73" }
 
 [workspace.lints.clippy]
 too_many_arguments = "allow"

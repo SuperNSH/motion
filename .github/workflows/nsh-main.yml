@@ -1,9 +1,9 @@
 name: NSH main
 
 # Nightly: does this repository still build against the current NSH main? Not a required check.
-# NSH's crates are pinned to a longbridge/nsh commit by git; this run patches that source, and the
-# [patch.crates-io] entries nsh-webgpu needs, to a checkout of main. A version bump on main that
-# nsh-webgpu's requirement does not accept fails this run.
+# NSH's crates are pinned to crates.io versions; this run rewrites the pins to the checkout's versions
+# and patches crates.io to a checkout of main. A version on main that nsh-webgpu's requirement does
+# not accept fails this run.
 on:
   schedule:
     - cron: "17 4 * * *"
@@ -51,24 +51,34 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          url="https://github.com/longbridge/nsh"
           section() { awk -v want="$1" '/^\[/ { in_section = ($0 == want) } in_section' Cargo.toml; }
-          crates="$(section '[workspace.dependencies]' | grep -E "^nsh-[a-z0-9-]+ = \{ git = \"$url\"" | sed -E 's/^(nsh-[a-z0-9-]+) .*/\1/')"
+          crates="$(section '[workspace.dependencies]' | grep -E '^nsh-[a-z0-9-]+ = [{] version = "=' | sed -E 's/^(nsh-[a-z0-9-]+) .*/\1/')"
           if [ -z "$crates" ]; then
-            echo "no NSH crates pinned to $url in [workspace.dependencies]" >&2
+            echo "no NSH crates pinned to crates.io versions in [workspace.dependencies]" >&2
             exit 1
           fi
-          for crate in $crates $(section '[patch.crates-io]' | grep -oE '^nsh-[a-z0-9-]+' || true); do
+          for crate in $crates; do
             if [ ! -f "../nsh/crates/$crate/Cargo.toml" ]; then
               echo "$crate is missing from the NSH checkout" >&2
               exit 1
             fi
           done
-          # A patch cannot point through another patch, so the crates.io entries go to the checkout directly.
-          sed -i -E "/^\[patch\.crates-io\]/,/^\[/s#^(nsh-[a-z0-9-]+) = \{ git = \"$url\", rev = \"[^\"]*\" \}#\1 = { path = \"../nsh/crates/\1\" }#" Cargo.toml
+          # A patch only applies where its version satisfies the requirement, so the pins take the checkout's versions.
+          versions="$(cargo metadata --no-deps --format-version 1 --manifest-path ../nsh/Cargo.toml |
+            jq -j '.packages[] | " \(.name)=\(.version)"')"
+          for crate in $crates; do
+            version="${versions#*" $crate="}"
+            if [[ "$version" == "$versions" ]]; then
+              echo "$crate has no version in the NSH checkout" >&2
+              exit 1
+            fi
+            version="${version%% *}"
+            sed -E "/^\[workspace\.dependencies\]/,/^\[/s#^($crate = [{] version = )\"=[^\"]+\"#\1\"=$version\"#" Cargo.toml > Cargo.toml.new
+            mv Cargo.toml.new Cargo.toml
+          done
           {
             echo ""
-            echo "[patch.\"$url\"]"
+            echo "[patch.crates-io]"
             for crate in $crates; do
               echo "$crate = { path = \"../nsh/crates/$crate\" }"
             done

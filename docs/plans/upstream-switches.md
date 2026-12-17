@@ -22,30 +22,22 @@ When a skia-safe release contains both:
 3. Run `just check`, `just test` and `cargo clippy -p nsh-render --all-targets --target x86_64-unknown-linux-gnu`, which
    checks the Vulkan code from a Mac.
 
-## NSH from a git commit
+## nsh-webgpu from a git commit
 
-Today the NSH crates (`nsh-base`, `nsh-bundler`, `nsh-core`, `nsh-engine`, `nsh-gpu`, `nsh-js`) come from
-`longbridge/nsh` at commit `797cd0d73` by git (`Cargo.toml`), not from crates.io. That commit has
-[longbridge/nsh#5775](https://github.com/longbridge/nsh/pull/5775) (wgpu and naga 30) and
-[longbridge/nsh#5772](https://github.com/longbridge/nsh/pull/5772) (Linux `requestAnimationFrame` on map and unmap). The
-crates still say version 0.9.0, the same as the crates.io release, which is on wgpu 29.
+Today `nsh-webgpu` comes from `SuperNSH/webgpu` at commit `0d21e254` by git (`Cargo.toml`), not from crates.io. The crates.io
+release (0.2.0) requires nsh-core 0.9.0 and wgpu 29; that commit requires nsh-core 0.10.0, the version the NSH crates are
+pinned to (`=0.10.0`, crates.io), so `Cargo.lock` holds one copy of each NSH crate with no `[patch.crates-io]`.
 
-The pin carries two workarounds:
-
-- `nsh-webgpu` asks crates.io for `nsh-core` 0.9.0. The root `[patch.crates-io]` sends `nsh-core` and `nsh-macros` to the
-  same commit, so `Cargo.lock` holds one copy of each NSH crate.
-- An app's Rust crates ask crates.io for NSH crates too. The runner nsh-motion generates for them
-  (`crates/nsh-motion/src/runner.rs`) patches crates.io's NSH crates to every git pin of the checkout's `Cargo.toml`.
+`nsh-webgpu`'s requirement picks its nsh-core: a `[patch.crates-io]` entry only applies where its version satisfies the
+dependent's requirement, and cargo refuses one that points back at crates.io, so nothing in this repo can move
+`nsh-webgpu` onto a nsh-core it does not ask for. The runner nsh-motion generates for an app's Rust crates
+(`crates/nsh-motion/src/runner.rs`) still forwards every `longbridge/nsh` git pin of the checkout's `Cargo.toml` to those
+crates; today there is none, so it patches nothing.
 
 With wgpu 30 in nsh-gpu, GPU views draw on `SharedGpuContext`, the device Skia Ganesh, shaders, Scene3D and WebGPU
-canvases use. The GPU painter borrows a view's texture, and only a CPU painter reads a frame back. The wgpu 29 device
-(`ViewsDevice`) and its readback on every shown frame are gone.
+canvases use. The GPU painter borrows a view's texture, and only a CPU painter reads a frame back.
 
-When an NSH release on crates.io has #5775:
+When a nsh-webgpu release on crates.io requires nsh-core 0.10.0:
 
-1. Pin the NSH crates to that version exactly (`=x.y.z`) in `[workspace.dependencies]`, and update the version named in
-   `AGENTS.md` and `README.md`.
-2. Drop `[patch.crates-io]` if `nsh-webgpu`'s requirement accepts the release; the runner then patches nothing.
-3. Restore the crates.io form of the patch step in `.github/workflows/nsh-main.yml` (`[patch.crates-io]` to the checkout's
-   paths, with the pins rewritten to the checkout's version).
-4. Confirm `cargo tree -i nsh-core` shows one copy and `cargo tree -i wgpu@29` finds nothing.
+1. Pin it to that version exactly (`=x.y.z`) in `[workspace.dependencies]` and drop the git rev.
+2. Confirm `cargo tree -i nsh-core` shows one copy and `cargo tree -i wgpu@29` finds nothing.
