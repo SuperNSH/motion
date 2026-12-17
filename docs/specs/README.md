@@ -44,8 +44,9 @@ alone because it is not part of a snapshot.
 
 `dirty` is not written by any action: `saved` is `NoSaved` until `MarkSaved` or `LoadSidecar` records the
 documents, and `Next` derives `dirty'` from `docs'` and `saved'`. `ClipTo` only filters keyframes to the
-kept range: every keyframe value in the model is 0, so the value a real cut resamples at its boundary cannot
-be told from the hold, and that property is the TypeScript checker's. So is the rule that an edit of an
+kept range, its end exclusive as the TypeScript `clipKeyframes`: every keyframe value in the model is 0, so
+the value a real cut resamples at its boundary cannot be told from the hold, and that property is the
+TypeScript checker's. So is the rule that an edit of an
 animated property writes the keyframe at the playhead (`UpdateLayer` in the model writes the field only), and
 the memory of in and out points per composition (`marksByComp` in the TypeScript state): the model's
 compositions share one length, so a mark never needs remembering there.
@@ -53,20 +54,20 @@ compositions share one length, so a mark never needs remembering there.
 ## Limitations of the reducer, by design
 
 - A split or trim resamples every integer frame of the keyframe segments that cross the cut, so both pieces
-  evaluate exactly as the original did; when a piece has more frames than `MAX_KEYFRAMES` (64) the cut bakes
+  evaluate exactly as the original did; when a piece has more frames than `MAX_KEYFRAMES` (512) the cut bakes
   one keyframe at the boundary instead and the eased curve is re-parameterised from there.
 - A split or trim inside a transition window bakes the transition into per-frame keyframes for the kinds
   that map onto keyframable properties (fade, the four slides, scalePop) and drops it on the piece that
-  loses it; a window longer than `MAX_KEYFRAMES` is baked with at most 64 evenly spaced samples, exact for
+  loses it; a window longer than `MAX_KEYFRAMES` is baked with at most 512 evenly spaced samples, exact for
   a linear easing and a polyline approximation otherwise. A trim that leaves the clip shorter than a
   transition's window bakes that transition over the frames the clip keeps, so it is never replayed over
-  the shorter window. A baked `scalePop` clamps its scale samples at 1e-6, the smallest value the sidecar
-  accepts, because a spring pop overshoots below 0 as it leaves (those frames are at opacity 0 anyway).
+  the shorter window. A baked `scalePop` clamps its scale samples at 0.01, the smallest value the sidecar
+  accepts, because a spring pop overshoots below 0 as it leaves (those frames are at opacity 0 anyway). No cut,
+  keyframe or bake writes a keyframe on or past the clip's last frame, where the sidecar refuses it.
   `blur`, `wipe` and `circleIris` have no keyframe equivalent: the piece that keeps such a transition inside
   a shortened clip replays it over the shorter window.
 - A paste or duplicate into a shorter composition cuts the copy like a trim of its end: a transition whose window
   lies beyond the cut is dropped and one that straddles it is baked, so the frames the copy keeps draw as the source did.
-- Markers are not part of sidecar format 1, so Save and Export leave them out.
 
 ## The model bound
 
@@ -81,7 +82,7 @@ rotation beyond 0, linear easing, the `x` property, the left edge, the up direct
 and tightens the constraint (a selection of at most one layer, an empty clipboard, no markers, split pieces
 of different lengths, one gesture push, rate 1, a budget of one). These bounds are a property of the model,
 not of the implementation; the TypeScript checker explores the full contract (six frames, two compositions,
-256 layers, every parameter domain) instead.
+1024 layers, every parameter domain) instead.
 
 ## Invariants
 
@@ -98,13 +99,14 @@ not of the implementation; the TypeScript checker explores the full contract (si
    `Redo` is the mirror; a reset step empties both stacks; any other step leaves them alone. Also a
    `[][step]_vars` safety property.
 6. `KeyframesSortedUnique`: each property's keyframes are strictly increasing by frame and lie within
-   `0..duration`.
+   `0..duration - 1`; `SetKeyframe` clamps its frame into that range and every cut keeps only keyframes inside
+   the piece.
 7. `ClipSplitConservation`: the two pieces of the last split start where the original started, meet at
    the split frame, add up to the original duration, last at least one frame each and have distinct ids
    (`lastSplit` is set by `SplitClipAt` and cleared by the next step, so this is a state predicate).
 8. `MarkersValidUnique`: markers are in frame order with distinct frames inside the composition.
-9. `SidecarRoundTrip`: `Parse(Serialize(docs))` reproduces every composition's layers, with the sidecar
-   dropping markers and empty keyframe lists. The identity-level `Serialize`/`Parse` keep the model
+9. `SidecarRoundTrip`: `Parse(Serialize(docs))` reproduces every composition's layers and markers; only
+   empty keyframe lists are left out of the sidecar. The identity-level `Serialize`/`Parse` keep the model
    small; `state.test.tsx` proves the property over the real JSON (parse, re-serialise, and
    `evalLayerAtFrame` equality over every frame).
 10. `GesturePushed`: a gesture pushes at most one snapshot (the gesture record counts its pushes).
@@ -114,14 +116,15 @@ not of the implementation; the TypeScript checker explores the full contract (si
 
 ## Result
 
-Both runs below were taken on the final module (TLC2 20261215.015602, 2026-12-16 09:52–10:02).
+Both runs below were taken on the final module (TLC2 2026.12.15.015602, rev: 5e4bb0c, 2026-12-18 01:48–01:58),
+from a scratch copy of the module and the two configurations, with the two commands above.
 
 Exhaustive breadth-first search of the small model (`native_studio.cfg`, `-workers 6`, alarm at 600 s): it does
 not exhaust the graph in ten minutes. Every state it reached satisfied all eleven properties; the last
 progress line before the alarm was
 
 ```
-Progress(10) at 2026-12-16 10:01:57: 4,120,400 states generated (538,504 s/min), 349,663 distinct states found (46,622 ds/min), 263,393 states left on queue.
+Progress(10) at 2026-12-18 01:57:08: 3,799,392 states generated (402,737 s/min), 320,164 distinct states found (34,032 ds/min), 240,692 states left on queue.
 ```
 
 No `Invariant … is violated` or `Action property … is violated` line appeared. The graph is wide because the
@@ -131,15 +134,19 @@ gesture and a snapshot of each is a distinct state; the bound above keeps it fin
 Random simulation of the full model (`native_studio_full.cfg`, 40 traces of up to 100 steps, one worker):
 
 ```
-The number of states generated: 192266
-Finished in 04min 34s at (2026-12-16 09:57:28)
+The number of states generated: 183457
+Finished in 04min 15s at (2026-12-18 01:52:20)
 ```
 
-No property was violated on any of the 192,266 states. Each of the eleven properties was also seen to fail
-once on a mutated copy of the module (`DirtyDerived` on a copy whose `Next` leaves `dirty` alone; TLC reports
-`Invariant X is violated`, or `Action property X is violated` for the two step properties, within seconds), so
-TLC does check all eleven on every state and transition it generates. The full-contract evidence is the
-TypeScript checker below, which runs the real reducer.
+No property was violated on any of the 183,457 states. The two properties this revision tightened were each
+seen to fail on a copy of the module that still had the previous actions (`Parse` resetting markers,
+`SetKeyframe` clamping to `duration`, `ClipTo` keeping its end frame), under the full model's simulation:
+`Error: Invariant SidecarRoundTrip is violated.` after 10 states, and `Error: Invariant
+KeyframesSortedUnique is violated.` after 4,452. On 2026-12-16 each of the eleven properties was seen to fail
+once on a mutated copy of the then-current module (`DirtyDerived` on a copy whose `Next` leaves `dirty` alone;
+TLC reports `Invariant X is violated`, or `Action property X is violated` for the two step properties, within
+seconds), so TLC does check all eleven on every state and transition it generates. The full-contract evidence is
+the TypeScript checker below, which runs the real reducer.
 
 ## The executable mirror
 
@@ -152,7 +159,7 @@ serialisation and TSX export, the store against a real `createPlayer` and agains
 the model checker: a breadth-first explorer over a six-frame, two-composition domain plus a random
 walker seeded with 20261215 that applies every action type (locked layers, boundary frames, empty and
 multi selections, split-then-undo-then-redo chains, 30% undo/redo steps, paste with empty and full
-clipboards, markers, keyframes at 0 and `duration`, transitions, drag gestures). After every transition
+clipboards, markers, keyframes at 0 and `duration - 1`, transitions, drag gestures). After every transition
 it checks the invariants above (including `dirty === derived` and the type of `saved`) plus the
 behavioural forms: `UNDO` of a mutation restores the pushed snapshot exactly and `REDO` restores the
 mutation, a mutation after `UNDO` empties `redo`, locked layers are untouched except through the exempt
