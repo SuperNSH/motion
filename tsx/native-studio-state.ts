@@ -2478,15 +2478,39 @@ export function parseStudioSidecarText(text: string, fpsOf: (id: string) => numb
 }
 
 function num(value: number): string {
-  return value === 0 ? "0" : String(value);
+  const single = Math.fround(value);
+  if (single === 0) return "0";
+  for (let precision = 1; precision <= 9; precision += 1) {
+    const text = single.toPrecision(precision);
+    if (Math.fround(Number(text)) === single) return positional(text);
+  }
+  return positional(single.toPrecision(9));
+}
+
+// why: Rust prints every sidecar number as an f32 in positional notation, and Copy TSX is that export.
+function positional(text: string): string {
+  const at = text.indexOf("e");
+  if (at < 0) return text;
+  const sign = text.startsWith("-") ? "-" : "";
+  const [base, exponent] = text.slice(sign.length).split("e");
+  const [whole, fraction = ""] = base.split(".");
+  const digits = whole + fraction;
+  const point = whole.length + Number(exponent);
+  if (point <= 0) return `${sign}0.${"0".repeat(-point)}${digits}`;
+  if (point >= digits.length) return `${sign}${digits}${"0".repeat(point - digits.length)}`;
+  return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
+function clamp01(expression: string): string {
+  return `Math.max(0, Math.min(1, ${expression}))`;
 }
 
 function slide(offset: string, extent: number, progress: string): string {
   return offset === "0" ? `(1 - ${progress}) * ${num(extent)}` : `${offset} + (1 - ${progress}) * (${num(extent)} - ${offset})`;
 }
 
-function slideFromBefore(offset: string, extent: number, progress: string): string {
-  return offset === "0" ? `-(1 - ${progress}) * ${num(extent)}` : `${offset} - (1 - ${progress}) * (${offset} + ${num(extent)})`;
+function slideBack(offset: string, extent: string, progress: string): string {
+  return offset === "0" ? `-(1 - ${progress}) * ${extent}` : `${offset} - (1 - ${progress}) * (${offset} + ${extent})`;
 }
 
 function literal(expression: string): string {
@@ -2506,13 +2530,8 @@ function strokeLine(layer: StudioLayer): { color: string; width: number } {
 }
 
 export function gradientCss(gradient: StudioGradient): string {
-  const stops = gradient.stops.map((stop) => `${stop.color} ${num(stop.at * 100)}%`).join(", ");
+  const stops = gradient.stops.map((stop) => `${stop.color} ${num(Math.fround(stop.at) * 100)}%`).join(", ");
   return `linear-gradient(${num(gradient.angle)}deg, ${stops})`;
-}
-
-function fillProp(fill: StudioFill): string | null {
-  if (fill === null) return null;
-  return typeof fill === "string" ? `backgroundColor: "${fill}"` : `backgroundImage: "${gradientCss(fill)}"`;
 }
 
 function effectiveRadius(layer: StudioLayer): number {
@@ -2524,15 +2543,15 @@ function shadowCss(shadow: StudioShadow): string {
   return `${num(shadow.x)}px ${num(shadow.y)}px ${num(shadow.blur)}px ${shadow.color}`;
 }
 
-function componentName(id: string, taken: string[]): string {
-  let name = `Layer_${id.replace(/-/g, "_")}`;
-  if (name.startsWith("Layer__") || /^[0-9]/.test(name.charAt(6))) name = `Layer_n${name.slice(6)}`;
-  while (taken.includes(name)) name += "_";
-  return name;
-}
-
-function alignItems(align: StudioAlign): string {
-  return align === "left" ? "flex-start" : align === "right" ? "flex-end" : "center";
+function componentNames(layers: readonly StudioLayer[]): string[] {
+  const names: string[] = [];
+  for (const layer of layers) {
+    const stem = layer.name.replace(/[^a-zA-Z0-9]/gu, "_").replace(/_+$/, "") || "Unnamed";
+    let name = `Layer_${stem}`;
+    for (let suffix = 2; names.includes(name); suffix += 1) name = `Layer_${stem}_${suffix}`;
+    names.push(name);
+  }
+  return names;
 }
 
 function textJsx(layer: StudioLayer): string {
@@ -2542,10 +2561,9 @@ function textJsx(layer: StudioLayer): string {
   if (text.textTransform !== "none") props.push(`textTransform: "${text.textTransform}"`);
   if (text.textDecoration !== "none") props.push(`textDecorationLine: "${text.textDecoration}"`);
   if (text.letterSpacing !== 0) props.push(`letterSpacing: ${num(text.letterSpacing)}`);
-  props.push(`lineHeight: ${num(Math.round(text.fontSize * text.lineHeight * 100) / 100)}`);
+  props.push(`lineHeight: "${num(text.lineHeight)}"`);
   props.push(`textAlign: "${text.align}"`);
   props.push(`color: "${text.color}"`);
-  if (layer.kind === "badge") props.push("flexShrink: 0");
   if (layer.shadow !== null && layer.kind === "text") props.push(`textShadow: "${shadowCss(layer.shadow)}"`);
   return `<Text style={{ ${props.join(", ")} }}>{${JSON.stringify(text.text)}}</Text>`;
 }
@@ -2569,7 +2587,7 @@ function shapeJsx(layer: StudioLayer, imports: Set<string>): string {
       break;
     case "star": {
       const outer = Math.min(layer.width, layer.height) / 2;
-      props = [`cx={${halfW}} cy={${halfH}} outerRadius={${num(outer)}} innerRadius={${num(outer * STAR_INNER)}} points={5}`];
+      props = [`cx={${halfW}} cy={${halfH}} outerRadius={${num(outer)}} innerRadius={${num(Math.fround(outer) * Math.fround(layer.starInner))}}`, `points={${layer.starPoints}}`];
       break;
     }
     case "line":
@@ -2579,9 +2597,10 @@ function shapeJsx(layer: StudioLayer, imports: Set<string>): string {
     default:
       props = [`x={0} y={0} width={${fullW}} height={${fullH}}`];
   }
+  if (shape === "arrow") props.push(`headLength={${num(layer.headLength)}} headAngle={${num(layer.headAngle)}}`);
   props.unshift(`fill="${fill}"`);
-  props.push(`stroke="${stroke}"`);
-  if (strokeWidth > 0) props.push(`strokeWidth={${num(strokeWidth)}}`);
+  if (strokeWidth > 0) props.push(`stroke="${stroke}"`, `strokeWidth={${num(strokeWidth)}}`);
+  else props.push('stroke="none"');
   if (strokeShape) props.push('cap="round"');
   if (shape === "arrow") props.push('join="round"');
   if (layer.shadow !== null) props.push(`style={{ filter: "drop-shadow(${shadowCss(layer.shadow)})" }}`);
@@ -2596,79 +2615,124 @@ function imageJsx(layer: StudioLayer): string {
   return `<Img src=${JSON.stringify(`asset:/${layer.src ?? ""}`)} style={{ ${style.join(", ")} }} />`;
 }
 
+type TsxClip = { kind: "wipe"; expression: string } | { kind: "iris"; name: string };
+type Offset = { constant: number; terms: [plus: boolean, term: string][] };
+
+const offset = (constant: number, ...terms: [plus: boolean, term: string][]): Offset => ({ constant, terms });
+const sum = (a: Offset, b: Offset): Offset => ({ constant: a.constant + b.constant, terms: [...a.terms, ...b.terms] });
+
+function placed(origin: Offset): string {
+  let out = origin.constant === 0 && origin.terms.length > 0 ? "" : num(origin.constant);
+  origin.terms.forEach(([plus, term], index) => {
+    out += index > 0 || origin.constant !== 0 ? (plus ? " + " : " - ") : plus ? "" : "-";
+    out += term;
+  });
+  return out;
+}
+
+function boxProps(layer: StudioLayer): string[] {
+  const props: string[] = [];
+  const styled = layer.box as StudioBoxStyle | null;
+  const labelled = layer.kind === "badge" && layer.text !== null && layer.text.text !== "";
+  if (styled !== null) {
+    const border = styled.stroke !== null && styled.strokeWidth > 0 ? [`borderWidth: ${num(styled.strokeWidth)}`, `borderColor: "${styled.stroke}"`] : [];
+    if ((layer.kind === "shape" && layer.shape === "rect") || labelled) {
+      if (typeof styled.fill === "string") props.push(`backgroundColor: "${styled.fill}"`);
+      else if (styled.fill !== null) props.push(`backgroundImage: "${gradientCss(styled.fill)}"`);
+      if (styled.radius !== null) props.push(`borderRadius: ${num(effectiveRadius(layer))}`);
+      props.push(...border);
+      if (layer.shadow !== null) props.push(`boxShadow: "${shadowCss(layer.shadow)}"`);
+      if (layer.backdropBlur > 0) props.push(`backdropFilter: "blur(${num(layer.backdropBlur * CSS_BLUR_RADIUS_PER_SIGMA)}px)"`);
+    }
+    if (labelled) {
+      props.push(`padding: ${num(layer.padding ?? 0)}`);
+      if (layer.text?.maxWidth != null) props.push(`maxWidth: ${num(layer.text.maxWidth)}`);
+    }
+    if (layer.kind === "image") {
+      props.push('overflow: "hidden"');
+      if (styled.radius !== null) props.push(`borderRadius: ${num(effectiveRadius(layer))}`);
+      props.push(...border);
+      if (layer.shadow !== null) props.push(`boxShadow: "${shadowCss(layer.shadow)}"`);
+    }
+  }
+  if (layer.kind !== "shape") props.push('justifyContent: "center"');
+  return props;
+}
+
 function viewJsx(indent: string, props: string[], children: string[] | null): string {
-  let out = `${indent}<View\n${indent}  style={{\n`;
+  let out = `<View\n${indent}  style={{\n`;
   for (const prop of props) out += `${indent}    ${prop},\n`;
   out += `${indent}  }}\n${indent}`;
-  if (children === null) return `${out}/>\n`;
+  if (children === null) return `${out}/>`;
   out += ">\n";
   for (const child of children) out += `${indent}  ${child}\n`;
+  return `${out}${indent}</View>`;
+}
+
+function layerJsx(layer: StudioLayer, indent: string, frame: string[], clips: TsxClip[], imports: Set<string>, width: number, height: number): string {
+  const props = boxProps(layer);
+  const rect = layer.kind === "shape" && layer.shape === "rect";
+  const children = layer.kind === "shape" ? (rect ? [] : [shapeJsx(layer, imports)]) : layer.kind === "image" ? [imageJsx(layer)] : [textJsx(layer)];
+  let out = `${indent}<View\n${indent}  style={{\n`;
+  for (const prop of clips.length === 0 ? [...frame, ...props] : frame) out += `${indent}    ${prop},\n`;
+  out += `${indent}  }}\n${indent}`;
+  if (children.length === 0 && clips.length === 0) return `${out}/>\n`;
+  out += ">\n";
+  let origin = [offset(0), offset(0)];
+  let level = indent;
+  for (const clip of clips) {
+    const inner = `${level}  `;
+    if (clip.kind === "wipe") {
+      out += `${inner}<View style={{ position: "absolute", left: ${placed(origin[0])}, top: ${placed(origin[1])}, width: ${num(width)}, height: ${num(height)}, clipPath: ${clip.expression} }}>\n`;
+      origin = [offset(0), offset(0)];
+    } else {
+      const call = `${clip.name}()`;
+      const back = offset(0, [false, call]);
+      const left = sum(sum(origin[0], offset(width / 2)), back);
+      const top = sum(sum(origin[1], offset(height / 2)), back);
+      out += `${inner}<View style={{ position: "absolute", left: ${placed(left)}, top: ${placed(top)}, borderRadius: ${call}, width: ${call} * 2, height: ${call} * 2, overflow: "hidden" }}>\n`;
+      origin = [offset(-(width / 2), [true, call]), offset(-(height / 2), [true, call])];
+    }
+    level = `${inner}  `;
+  }
+  const inner = `${level}  `;
+  if (clips.length === 0) {
+    for (const child of children) out += `${inner}${child}\n`;
+  } else {
+    const content = ['position: "absolute"', `left: ${placed(origin[0])}`, `top: ${placed(origin[1])}`, `width: ${num(width)}`, `height: ${num(height)}`, ...props];
+    out += `${inner}<View\n${inner}  style={{`;
+    if (content.length === 0) out += "}}\n";
+    else {
+      out += "\n";
+      for (const prop of content) out += `${inner}    ${prop},\n`;
+      out += `${inner}  }}\n`;
+    }
+    if (children.length === 0) out += `${inner}/>\n`;
+    else {
+      out += `${inner}>\n`;
+      for (const child of children) out += `${inner}  ${child}\n`;
+      out += `${inner}</View>\n`;
+    }
+    for (let depth = clips.length; depth > 0; depth -= 1) {
+      level = level.slice(2);
+      out += `${level}</View>\n`;
+    }
+  }
   return `${out}${indent}</View>\n`;
 }
 
-function layerJsx(layer: StudioLayer, indent: string, placement: string[], box: string[], effects: string[], innerClip: string | null, imports: Set<string>): string {
-  const badge = layer.kind === "badge";
-  const shape = layer.shape ?? "rect";
-  const rect = layer.kind === "shape" && shape === "rect";
-  const styled = layer.box as StudioBoxStyle | null;
-  const boxProps: string[] = [];
-  if ((rect || badge) && styled !== null) {
-    const fill = fillProp(styled.fill);
-    if (fill !== null) boxProps.push(fill);
-    if (styled.radius !== null) boxProps.push(`borderRadius: ${num(effectiveRadius(layer))}`);
-    if (styled.stroke !== null && styled.strokeWidth > 0) {
-      boxProps.push(`borderWidth: ${num(styled.strokeWidth)}`);
-      boxProps.push(`borderColor: "${styled.stroke}"`);
-    }
-    if (layer.shadow !== null) boxProps.push(`boxShadow: "${shadowCss(layer.shadow)}"`);
-    if (layer.backdropBlur > 0) boxProps.push(`backdropFilter: "blur(${num(layer.backdropBlur * CSS_BLUR_RADIUS_PER_SIGMA)}px)"`);
-  }
-  if (layer.kind === "image" && styled !== null) {
-    boxProps.push('overflow: "hidden"');
-    if (styled.radius !== null) boxProps.push(`borderRadius: ${num(effectiveRadius(layer))}`);
-    if (styled.stroke !== null && styled.strokeWidth > 0) {
-      boxProps.push(`borderWidth: ${num(styled.strokeWidth)}`);
-      boxProps.push(`borderColor: "${styled.stroke}"`);
-    }
-    if (layer.shadow !== null) boxProps.push(`boxShadow: "${shadowCss(layer.shadow)}"`);
-  }
-  const content: string[] = [];
-  if (badge) {
-    const text = layer.text as StudioTextStyle;
-    content.push(`padding: ${num(layer.padding ?? 0)}`);
-    if (text.maxWidth !== null) content.push(`maxWidth: ${num(text.maxWidth)}`);
-    content.push(`alignItems: "${alignItems(text.align)}"`, 'justifyContent: "center"');
-  }
-  if (layer.kind === "image") content.push('justifyContent: "center"');
-  if (layer.kind === "text") content.push('justifyContent: "flex-start"');
-  const props = [...placement, ...box, ...effects, ...boxProps, ...content];
+// why: only the painter measures a badge, so the copied TSX grows its plate by layout inside the frame view and clips with the stage's formula from the stored halves.
+function badgeJsx(layer: StudioLayer, indent: string, frame: string[], innerClip: string | null): string {
   const inner = `${indent}  `;
-  if (badge && innerClip !== null) {
-    const plate = viewJsx(`${inner}  `, [...box, ...boxProps, ...content], [textJsx(layer)]);
-    return viewJsx(indent, [...placement, ...effects], [`<View style={{ clipPath: ${innerClip} }}>\n${plate}${inner}</View>`]);
-  }
-  const cover = `position: "absolute", left: 0, top: 0, width: "100%", height: "100%"`;
-  const boxed = rect && innerClip !== null;
-  const children =
-    layer.kind === "shape"
-      ? rect
-        ? boxed
-          ? [`<View style={{ ${cover}, ${boxProps.join(", ")} }} />`]
-          : null
-        : [shapeJsx(layer, imports)]
-      : layer.kind === "image"
-        ? [imageJsx(layer)]
-        : [textJsx(layer)];
-  if (innerClip === null) return viewJsx(indent, props, children);
-  const wrapped = (children ?? []).map((child) => `${inner}  ${child}`);
-  return viewJsx(
-    indent,
-    boxed ? [...placement, ...box, ...effects] : props,
-    [`<View style={{ ${cover}, clipPath: ${innerClip} }}>\n${wrapped.join("\n")}\n${inner}</View>`],
-  );
+  const deep = innerClip === null ? inner : `${inner}  `;
+  const plate = viewJsx(deep, [`minWidth: ${num(layer.width)}`, `minHeight: ${num(layer.height)}`, ...boxProps(layer)], [textJsx(layer)]);
+  const cover = 'position: "absolute", left: 0, top: 0, width: "100%", height: "100%"';
+  const child = innerClip === null ? plate : `<View style={{ ${cover}, clipPath: ${innerClip} }}>\n${deep}${plate}\n${inner}</View>`;
+  return `${indent}${viewJsx(indent, frame, [child])}\n`;
 }
 
 function layerComponent(layer: StudioLayer, name: string, width: number, height: number, imports: Set<string>): string {
+  const badge = layer.kind === "badge";
   const consts: string[] = [];
   let needsFrame = false;
   const value = (prop: KeyframeProp, fallback: number): string => {
@@ -2698,8 +2762,13 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
   const factors: string[] = [];
   const scales: string[] = [];
   const blurs: string[] = [];
+  const clips: TsxClip[] = [];
   let clipIn: string | null = null;
   let clipOut: string | null = null;
+  const clip = (out: boolean, text: string): void => {
+    if (out) clipOut = text;
+    else clipIn = text;
+  };
   for (const [transition, out] of [[layer.transitionIn, false], [layer.transitionOut, true]] as const) {
     if (transition === null) continue;
     const p = progress(transition, out);
@@ -2709,81 +2778,81 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
         break;
       case "slideUp":
         top = slide(top, height, p);
-        factors.push(`Math.min(1, 2 * ${p})`);
+        factors.push(clamp01(`2 * ${p}`));
         break;
       case "slideDown":
-        top = slideFromBefore(top, layer.height, p);
-        factors.push(`Math.min(1, 2 * ${p})`);
+        top = slideBack(top, num(layer.height), p);
+        factors.push(clamp01(`2 * ${p}`));
         break;
       case "slideLeft":
         left = slide(left, width, p);
-        factors.push(`Math.min(1, 2 * ${p})`);
+        factors.push(clamp01(`2 * ${p}`));
         break;
       case "slideRight":
-        left = slideFromBefore(left, layer.width, p);
-        factors.push(`Math.min(1, 2 * ${p})`);
+        left = slideBack(left, num(layer.width), p);
+        factors.push(clamp01(`2 * ${p}`));
         break;
       case "scalePop": {
         const pop = `pop${out ? "Leave" : "Enter"}`;
         consts.push(`  const ${pop} = () => 1 + 2.70158 * Math.pow(${p} - 1, 3) + 1.70158 * Math.pow(${p} - 1, 2);\n`);
         scales.push(`${pop}()`);
-        factors.push(`Math.min(1, 2.5 * ${p})`);
+        factors.push(clamp01(`2.5 * ${p}`));
         break;
       }
       case "blur":
-        blurs.push(`(1 - ${p}) * ${num(BLUR_SIGMA)}`);
-        factors.push(`Math.min(1, 1.5 * ${p})`);
+        blurs.push(`(1 - ${p}) * ${num(BLUR_SIGMA * CSS_BLUR_RADIUS_PER_SIGMA)}`);
+        factors.push(clamp01(`1.5 * ${p}`));
         break;
-      case "wipe": {
-        const clip = "`inset(0 ${(1 - " + p + ") * 100}% 0 0)`";
-        if (out) clipOut = clip;
-        else clipIn = clip;
+      case "wipe":
+        if (badge) clip(out, "`inset(0 ${(1 - " + p + ") * 100}% 0 0)`");
+        else clips.push({ kind: "wipe", expression: "`inset(0 ${(1 - " + p + ") * 100}% 0 0)`" });
         break;
-      }
       case "circleIris": {
         const iris = `iris${out ? "Leave" : "Enter"}`;
         const halfW = num(layer.width / 2);
         const halfH = num(layer.height / 2);
         consts.push(`  const ${iris} = () => ${p} * Math.hypot(${halfW}, ${halfH});\n`);
+        if (!badge) {
+          clips.push({ kind: "iris", name: iris });
+          break;
+        }
         const smaller = halfW === halfH ? halfW : `Math.min(${halfW}, ${halfH})`;
         consts.push(`  const ${iris}Round = () => { const r = ${iris}(); const m = ${smaller}; return Math.max(0, r <= m ? r : (m * (Math.hypot(${halfW}, ${halfH}) - r)) / (Math.hypot(${halfW}, ${halfH}) - m)); };\n`);
         const inset = (half: string): string => `${half} - Math.min(${half}, ${iris}())`;
-        const clip = "`inset(${" + inset(halfH) + "}px ${" + inset(halfW) + "}px ${" + inset(halfH) + "}px ${" + inset(halfW) + "}px round ${" + iris + "Round()}px)`";
-        if (out) clipOut = clip;
-        else clipIn = clip;
+        clip(out, "`inset(${" + inset(halfH) + "}px ${" + inset(halfW) + "}px ${" + inset(halfH) + "}px ${" + inset(halfW) + "}px round ${" + iris + "Round()}px)`");
         break;
       }
     }
   }
-  const wrap = layer.kind === "text" ? layer.text?.maxWidth ?? null : null;
+  const maxWidth = layer.kind === "text" ? layer.text?.maxWidth ?? null : null;
   const box =
-    layer.kind === "badge"
-      ? [`minWidth: ${num(layer.width)}`, `minHeight: ${num(layer.height)}`]
-      : [`width: ${num(wrap === null ? layer.width : Math.min(layer.width, wrap))}`, `height: ${num(layer.height)}`];
-  const placement = [`position: "absolute"`, `left: ${left}`, `top: ${top}`];
-  const effects: string[] = [];
+    badge ? [] : [`width: ${num(maxWidth === null ? layer.width : Math.min(layer.width, maxWidth))}`, `height: ${num(layer.height)}`];
+  const style = ["position: \"absolute\"", ...(layer.visible ? [] : ["display: \"none\""]), `left: ${left}`, `top: ${top}`, ...box];
   const opacityParts: string[] = [];
   if (opacity !== "1" || factors.length === 0) opacityParts.push(opacity);
   opacityParts.push(...factors);
-  if (opacityParts.some((part) => part !== "1")) effects.push(`opacity: ${opacityParts.join(" * ")}`);
+  if (opacityParts.some((part) => part !== "1")) style.push(`opacity: ${opacityParts.join(" * ")}`);
   const rotate = rotation !== "0" ? [`rotate(${literal(rotation)}deg)`] : [];
   const scaleFactor = scales.length === 0 ? "" : ` * ${scales.join(" * ")}`;
   const scaled = scale !== "1" || scales.length > 0 ? [`scale(${literal(`${scale}${scaleFactor}`)})`] : [];
   const transform = [...rotate, ...scaled];
-  if (transform.length > 0) effects.push(`transform: \`${transform.join(" ")}\``);
+  if (transform.length > 0) style.push(`transform: \`${transform.join(" ")}\``);
   const blurTerms = [...(layer.blur > 0 ? [num(layer.blur * CSS_BLUR_RADIUS_PER_SIGMA)] : []), ...blurs];
   if (blurTerms.length > 0) {
-    effects.push(blurTerms.every((term) => !term.includes("(")) ? `filter: "blur(${blurTerms.join(" + ")}px)"` : `filter: \`blur(\${${blurTerms.join(" + ")}}px)\``);
+    style.push(blurTerms.every((term) => !term.includes("(")) ? `filter: "blur(${blurTerms.join(" + ")}px)"` : `filter: \`blur(\${${blurTerms.join(" + ")}}px)\``);
   }
-  if (layer.blend !== "normal") effects.push(`mixBlendMode: "${layer.blend}"`);
-  const outerClip = clipIn ?? clipOut;
-  if (outerClip !== null) effects.push(`clipPath: ${outerClip}`);
-  const innerClip = clipIn !== null ? clipOut : null;
+  if (layer.blend !== "normal") style.push(`mixBlendMode: "${layer.blend}"`);
   let out = `function ${name}() {\n`;
   if (needsFrame) out += "  const frame = useCurrentFrame();\n";
   out += consts.join("");
   out += "  return (\n";
-  out += layerJsx(layer, TSX_INDENT, placement, box, effects, innerClip, imports);
+  if (badge) {
+    const outer = clipIn ?? clipOut;
+    if (outer !== null) style.push(`clipPath: ${outer}`);
+    out += badgeJsx(layer, TSX_INDENT, style, clipIn !== null ? clipOut : null);
+  } else {
+    out += layerJsx(layer, TSX_INDENT, style, clips, imports, layer.width, layer.height);
+  }
   out += "  );\n}\n\n";
   return out;
 }
@@ -2793,23 +2862,22 @@ export const EMPTY_OVERLAY_TSX = "export function StudioOverlay() {\n  return nu
 export function exportStudioTsx(state: StudioState, compName?: string): string {
   const comp = compName === undefined ? activeComp(state) : (state.comps.find((item) => item.id === compName) ?? null);
   const doc = comp === null ? EMPTY_DOCUMENT : (state.documents[comp.id] ?? EMPTY_DOCUMENT);
-  const layers = doc.layers.filter((layer) => layer.visible);
+  const layers = doc.layers;
   if (layers.length === 0) return EMPTY_OVERLAY_TSX;
   const width = comp?.width ?? 0;
   const height = comp?.height ?? 0;
   const imports = new Set<string>();
-  const names: string[] = [];
-  const usesText = layers.some((layer) => layer.kind !== "shape" && layer.kind !== "image");
-  if (layers.some((layer) => layer.kind === "image")) imports.add("Img");
+  const names = componentNames(layers);
+  const usesText = layers.some((layer) => layer.kind === "text" || layer.kind === "badge");
+  const usesImage = layers.some((layer) => layer.kind === "image");
   let body = "";
-  for (const layer of layers) {
-    const name = componentName(layer.id, names);
-    body += layerComponent(layer, name, width, height, imports);
-    names.push(name);
-  }
+  layers.forEach((layer, index) => {
+    body += layerComponent(layer, names[index], width, height, imports);
+  });
+  const motion = ["AbsoluteFill", "Sequence", ...(usesImage ? ["Img"] : []), ...[...imports].sort()];
   let out = `import { ${usesText ? "Text, View" : "View"} } from "nsh";\n`;
-  out += `import { ${["AbsoluteFill", "Sequence", ...[...imports].sort()].join(", ")} } from "nsh-motion";\n`;
-  if (body.includes("EASE.")) {
+  out += `import { ${motion.join(", ")} } from "nsh-motion";\n`;
+  if (imports.has("Easing")) {
     out += "\nconst EASE = {\n  linear: Easing.linear,\n  easeIn: Easing.in(Easing.cubic),\n  easeOut: Easing.out(Easing.cubic),\n  easeInOut: Easing.inOut(Easing.cubic),\n  spring: (t: number) => 1 - Math.exp(-6 * t) * Math.cos(2.5 * Math.PI * t),\n};\n";
   }
   out += "\n";

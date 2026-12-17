@@ -13,6 +13,8 @@ import {
 import { PLAYBACK_RATES } from "../../../../tsx/playback.ts";
 import * as S from "../../../../tsx/native-studio-state.ts";
 import { clipOf } from "../../../../tsx/native-studio-stage.tsx";
+import parity from "../fixtures/studio/export-parity.studio.json";
+import golden from "../fixtures/studio/export-parity.golden.json";
 
 let checks = 0;
 function check(value: unknown): ReturnType<typeof expect> {
@@ -2624,12 +2626,26 @@ counted("UPDATE_LAYER accepts the superset fields inside Rust's ranges and refus
   check([copied.kind, copied.src, copied.fit, copied.name]).toEqual(["image", "assets/d.png", "cover", "Image 1"]);
 });
 
+const PARITY_COMP: S.StudioComp = { id: "main", width: 320, height: 180, fps: 30, duration: 60 };
+
+function parityState(): S.StudioState {
+  const documents = S.parseStudioSidecarText(JSON.stringify(parity), () => 30);
+  return S.initialStudioState({ comps: [PARITY_COMP], activeCompId: "main", documents, saved: documents });
+}
+
+counted("exportStudioTsx is byte for byte the Rust export of the parity fixture", () => {
+  const state = parityState();
+  check(S.exportStudioTsx(state)).toBe(golden.tsx);
+  check(S.exportStudioTsx(state, "main")).toBe(golden.tsx);
+  check(S.exportStudioTsx({ ...state, activeCompId: null }, "main")).toBe(golden.tsx);
+});
+
 counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
   const state = fixtureState();
   const tsx = S.exportStudioTsx(state);
   check(tsx).toContain('import { Text, View } from "nsh";');
   check(tsx).toContain('import { AbsoluteFill, Sequence, Arrow, Easing, Star, interpolate, keyframes, useCurrentFrame } from "nsh-motion";');
-  for (const name of ["Layer_title", "Layer_badge_1", "Layer_shape_1", "Layer_star", "Layer_arrow", "Layer_watermark"]) check(tsx).toContain(`function ${name}()`);
+  for (const name of ["Layer_Title", "Layer_Badge", "Layer_Bar", "Layer_Star", "Layer_Arrow", "Layer_Watermark"]) check(tsx).toContain(`function ${name}()`);
   for (const needle of [
     "  easeIn: Easing.in(Easing.cubic),\n",
     "const xAt = keyframes([{ at: 0, value: 40, easing: EASE.easeOut }, { at: 20, value: 120, easing: EASE.easeIn }, { at: 39, value: 200 }]);",
@@ -2637,74 +2653,73 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
     "const enter = () => interpolate(frame(), [0, 10], [0, 1], { easing: EASE.easeOut, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });",
     "const leave = () => 1 - interpolate(frame(), [32, 40], [0, 1], { easing: EASE.easeInOut, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });",
     "top: 60 + (1 - enter()) * (1080 - 60),",
-    "opacity: opacityAt(frame()) * Math.min(1, 2 * enter()) * leave(),",
+    "opacity: opacityAt(frame()) * Math.max(0, Math.min(1, 2 * enter())) * leave(),",
     "top: 500 - (1 - enter()) * (500 + 24),",
     "left: 20 - (1 - leave()) * (20 + 300),",
-    "opacity: 0.9 * Math.min(1, 2 * enter()) * Math.min(1, 2 * leave()),",
+    "opacity: 0.9 * Math.max(0, Math.min(1, 2 * enter())) * Math.max(0, Math.min(1, 2 * leave())),",
     "transform: `rotate(${rotationAt(frame())}deg)`",
     "const popEnter = () => 1 + 2.70158 * Math.pow(enter() - 1, 3) + 1.70158 * Math.pow(enter() - 1, 2);",
     "transform: `scale(${scaleAt(frame()) * popEnter()})`",
     "const scaleAt = keyframes([{ at: 0, value: 0.8, easing: EASE.spring }, { at: 12, value: 1 }]);",
-    "backgroundColor: \"#f5b541\",",
-    "borderRadius: 8,",
-    "borderWidth: 1,",
-    "borderColor: \"#00000040\",",
-    "boxShadow: \"2px 3px 4px #00000080\",",
-    "padding: 12,",
-    "minWidth: 120,\n        minHeight: 40,",
-    "alignItems: \"center\",\n        justifyContent: \"center\",",
-    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\", flexShrink: 0 }}>{\"NEW\"}</Text>",
+    "          minWidth: 120,\n          minHeight: 40,\n          backgroundColor: \"#f5b541\",\n          borderRadius: 8,\n          borderWidth: 1,\n          borderColor: \"#00000040\",\n          boxShadow: \"2px 3px 4px #00000080\",\n          padding: 12,\n          justifyContent: \"center\",\n        }}\n      >\n        <Text ",
+    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"NEW\"}</Text>",
     "const irisEnter = () => enter() * Math.hypot(60, 60);",
-    "const irisEnterRound = () => { const r = irisEnter(); const m = 60; return Math.max(0, r <= m ? r : (m * (Math.hypot(60, 60) - r)) / (Math.hypot(60, 60) - m)); };",
-    "clipPath: `inset(${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px ${60 - Math.min(60, irisEnter())}px round ${irisEnterRound()}px)`",
+    "<View style={{ position: \"absolute\", left: 60 - irisEnter(), top: 60 - irisEnter(), borderRadius: irisEnter(), width: irisEnter() * 2, height: irisEnter() * 2, overflow: \"hidden\" }}>",
+    "left: -60 + irisEnter(),\n              top: -60 + irisEnter(),\n              width: 120,\n              height: 120,",
     "filter: `blur(${(1 - leave()) * 24}px)`",
     "<Star fill=\"#34d399\" cx={60} cy={60} outerRadius={60} innerRadius={27} points={5} stroke=\"none\" />",
-    "<Arrow fill=\"none\" from={[0, 10]} to={[200, 10]} stroke=\"#a78bfa\" strokeWidth={4} cap=\"round\" join=\"round\" />",
+    "<Arrow fill=\"none\" from={[0, 10]} to={[200, 10]} headLength={24} headAngle={30} stroke=\"#a78bfa\" strokeWidth={4} cap=\"round\" join=\"round\" />",
     "clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`",
-    "<Text style={{ fontSize: 64, fontFamily: \"Space Grotesk\", fontWeight: 700, letterSpacing: -1, lineHeight: 70.4, textAlign: \"left\", color: \"#ffffff\" }}>{\"Reel\"}</Text>",
-    "<Text style={{ fontSize: 24, fontFamily: \"JetBrains Mono\", fontWeight: 500, lineHeight: 28.8, textAlign: \"left\", color: \"#ffffff\" }}>{\"nsh\"}</Text>",
+    "<Text style={{ fontSize: 64, fontFamily: \"Space Grotesk\", fontWeight: 700, letterSpacing: -1, lineHeight: \"1.1\", textAlign: \"left\", color: \"#ffffff\" }}>{\"Reel\"}</Text>",
+    "<Text style={{ fontSize: 24, fontFamily: \"JetBrains Mono\", fontWeight: 500, lineHeight: \"1.2\", textAlign: \"left\", color: \"#ffffff\" }}>{\"nsh\"}</Text>",
+    "        opacity: 0.6,\n",
     "<Sequence from={0} durationInFrames={40} name={\"Title\"}>",
     "<Sequence from={5} durationInFrames={30} name={\"Badge\"}>",
     "<Sequence from={10} durationInFrames={30} name={\"Bar\"}>",
     "<Sequence from={20} durationInFrames={20} name={\"Arrow\"}>",
-    "export function StudioOverlay()",
+    "export function StudioOverlay",
   ]) {
     check(tsx).toContain(needle);
   }
   check(tsx.match(/<Sequence /g)?.length).toBe(6);
-  const irisBadge: S.StudioLayer = {
-    ...S.defaultLayer("badge", "rect", 30),
-    id: "iris-badge",
-    name: "Iris badge",
-    text: { ...(S.defaultLayer("badge", "rect", 30).text as S.StudioTextStyle), text: "Iris badge" },
-    x: 870,
-    y: 196,
-    width: 180,
-    height: 40,
-    duration: 60,
-    transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
-  };
-  const reel = fixtureState().documents.reel;
-  const withBadge = S.exportStudioTsx(studio({ documents: { reel: { layers: [...reel.layers, irisBadge], markers: [] }, still: fixtureState().documents.still } }));
-  for (const needle of [
-    "const irisLeave = () => leave() * Math.hypot(90, 20);",
-    "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(90, 20); return Math.max(0, r <= m ? r : (m * (Math.hypot(90, 20) - r)) / (Math.hypot(90, 20) - m)); };",
-    "clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${90 - Math.min(90, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${90 - Math.min(90, irisLeave())}px round ${irisLeaveRound()}px)`",
-  ]) {
-    check(withBadge).toContain(needle);
-  }
   const component = (source: string, name: string): string => {
     const start = source.indexOf(`function ${name}()`);
     if (start < 0) throw new Error(`${name} is not exported`);
     const end = source.indexOf("\nfunction ", start + 1);
     return source.slice(start, end < 0 ? undefined : end);
   };
-  for (const name of ["Layer_title", "Layer_watermark"]) {
-    check(component(tsx, name)).toContain('justifyContent: "flex-start",');
-    check(component(tsx, name)).not.toContain('justifyContent: "center"');
-  }
-  check(component(tsx, "Layer_badge_1")).not.toMatch(/\n    (width|height): /);
-  check(component(tsx, "Layer_shape_1")).not.toContain("justifyContent");
+  for (const name of ["Layer_Title", "Layer_Watermark"]) check(component(tsx, name)).toContain('justifyContent: "center",');
+  check(component(tsx, "Layer_Bar")).not.toContain("justifyContent");
+  const badge = component(tsx, "Layer_Badge");
+  check(badge.match(/<View/g)?.length).toBe(2);
+  check([badge.includes("\n        width:"), badge.includes("\n        height:")]).toEqual([false, false]);
+  check([tsx.includes("alignItems"), tsx.includes("flexShrink")]).toEqual([false, false]);
+  check([component(tsx, "Layer_Star").match(/<View/g)?.length, component(tsx, "Layer_Star").includes("clipPath")]).toEqual([3, false]);
+  check([component(tsx, "Layer_Arrow").match(/<View/g)?.length, component(tsx, "Layer_Arrow").match(/clipPath:/g)?.length]).toEqual([3, 1]);
+  const still = S.exportStudioTsx(state, "still");
+  check(still).toContain('import { View } from "nsh";');
+  check(still).toContain('import { AbsoluteFill, Sequence, Ellipse } from "nsh-motion";');
+  check(still).toContain("<Ellipse fill=\"#86aaff\" cx={30} cy={15} radiusX={30} radiusY={15} stroke=\"none\" />");
+  check(still).not.toContain("EASE");
+  check(S.exportStudioTsx(studio())).toBe("export function StudioOverlay() {\n  return null;\n}\n");
+  check(S.exportStudioTsx(state, "ghost")).toBe(S.EMPTY_OVERLAY_TSX);
+  const hiddenOnly = S.exportStudioTsx(withLayers([layer("h", "text", { visible: false })]));
+  check([hiddenOnly.includes('display: "none",'), hiddenOnly.match(/<Sequence /g)?.length]).toEqual([true, 1]);
+});
+
+counted("the stage's iris clip is continuous at both ends of the window: the exact circle to the smaller half, then the clamped box with a radius that falls to 0", () => {
+  const placed = (width: number, height: number, iris: number): S.PlacedLayer => ({ local: 0, left: 0, top: 0, width, height, rotation: 0, scale: 1, opacity: 1, blur: 0, wipe: null, iris });
+  check(clipOf(placed(180, 40, 48.6))).toBe("inset(0px 41.4px 0px 41.4px round 12.08px)");
+  check(clipOf(placed(180, 40, 12))).toBe("inset(8px 78px 8px 78px round 12px)");
+  check(clipOf(placed(180, 40, 92.19544457292888))).toBe("inset(0px 0px 0px 0px round 0px)");
+  check(clipOf(placed(40, 180, 30))).toBe("inset(60px 0px 60px 0px round 17.23px)");
+  check(clipOf(placed(120, 120, 82.1))).toBe("inset(0px 0px 0px 0px round 6.65px)");
+  check(clipOf(placed(120, 120, 30))).toBe("inset(30px 30px 30px 30px round 30px)");
+  check(clipOf(placed(120, 120, 100.5))).toBe("inset(0px 0px 0px 0px round 0px)");
+  check(clipOf(placed(180, 40, -8.3))).toBe("inset(20px 90px 20px 90px round 0px)");
+});
+
+counted("exportStudioTsx nests a layer's two clips as the Rust export does, writes an empty badge bare, and emits EASE for a linear keyframe alone", () => {
   const clipRect: S.StudioLayer = {
     ...S.defaultLayer("shape", "rect", 30),
     id: "clip-rect",
@@ -2718,26 +2733,28 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
     transitionIn: { kind: "wipe", duration: 10, easing: "linear" },
     transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
   };
-  const both = component(S.exportStudioTsx(withLayers([clipRect])), "Layer_clip_rect");
-  check(both.match(/clipPath:/g)?.length).toBe(2);
-  check(both.match(/<View/g)?.length).toBe(3);
+  const component = (source: string, name: string): string => {
+    const start = source.indexOf(`function ${name}()`);
+    if (start < 0) throw new Error(`${name} is not exported`);
+    const end = source.indexOf("\nfunction ", start + 1);
+    return source.slice(start, end < 0 ? undefined : end);
+  };
+  const both = component(S.exportStudioTsx(withLayers([clipRect])), "Layer_Clip_rect");
+  check(both.match(/<View/g)?.length).toBe(4);
   for (const needle of [
     "const enter = () => interpolate(frame(), [0, 10], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });",
     "const leave = () => 1 - interpolate(frame(), [5, 15], [0, 1], { easing: EASE.linear, extrapolateLeft: \"clamp\", extrapolateRight: \"clamp\" });",
     "const irisLeave = () => leave() * Math.hypot(200, 150);",
-    "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(200, 150); return Math.max(0, r <= m ? r : (m * (Math.hypot(200, 150) - r)) / (Math.hypot(200, 150) - m)); };",
-    "        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px ${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", backgroundColor: \"#86aaff\", borderRadius: 0 }} />\n      </View>\n    </View>\n",
+    "        left: 300,\n        top: 300,\n        width: 400,\n        height: 300,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: 400, height: 300, clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)` }}>\n          <View style={{ position: \"absolute\", left: 200 - irisLeave(), top: 150 - irisLeave(), borderRadius: irisLeave(), width: irisLeave() * 2, height: irisLeave() * 2, overflow: \"hidden\" }}>\n              <View\n                style={{\n                  position: \"absolute\",\n                  left: -200 + irisLeave(),\n                  top: -150 + irisLeave(),\n                  width: 400,\n                  height: 300,\n                  backgroundColor: \"#86aaff\",\n                  borderRadius: 0,\n                }}\n              />\n          </View>\n        </View>\n    </View>\n",
   ]) {
     check(both).toContain(needle);
   }
-  const wiped = component(S.exportStudioTsx(withLayers([{ ...clipRect, transitionOut: null }])), "Layer_clip_rect");
-  check(wiped.match(/clipPath:/g)?.length).toBe(1);
-  check(wiped).toContain("        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n        backgroundColor: \"#86aaff\",\n        borderRadius: 0,\n      }}\n    />\n");
-  check(wiped).not.toContain("irisLeave");
-  const irised = component(S.exportStudioTsx(withLayers([{ ...clipRect, transitionIn: null }])), "Layer_clip_rect");
-  check(irised.match(/clipPath:/g)?.length).toBe(1);
-  check(irised).toContain("        clipPath: `inset(${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px ${150 - Math.min(150, irisLeave())}px ${200 - Math.min(200, irisLeave())}px round ${irisLeaveRound()}px)`,\n        backgroundColor: \"#86aaff\",\n        borderRadius: 0,\n      }}\n    />\n");
-  check(irised).not.toContain("const enter");
+  const wiped = component(S.exportStudioTsx(withLayers([{ ...clipRect, transitionOut: null }])), "Layer_Clip_rect");
+  check([wiped.match(/<View/g)?.length, wiped.match(/clipPath:/g)?.length, wiped.includes("irisLeave")]).toEqual([3, 1, false]);
+  check(wiped).toContain("      <View style={{ position: \"absolute\", left: 0, top: 0, width: 400, height: 300, clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)` }}>\n          <View\n            style={{\n              position: \"absolute\",\n              left: 0,\n              top: 0,\n              width: 400,\n              height: 300,\n              backgroundColor: \"#86aaff\",\n              borderRadius: 0,\n            }}\n          />\n      </View>\n    </View>\n");
+  const irised = component(S.exportStudioTsx(withLayers([{ ...clipRect, transitionIn: null }])), "Layer_Clip_rect");
+  check([irised.match(/<View/g)?.length, irised.includes("clipPath"), irised.includes("const enter")]).toEqual([3, false, false]);
+  check(irised).toContain("      <View style={{ position: \"absolute\", left: 200 - irisLeave(), top: 150 - irisLeave(), borderRadius: irisLeave(), width: irisLeave() * 2, height: irisLeave() * 2, overflow: \"hidden\" }}>\n          <View\n            style={{\n              position: \"absolute\",\n              left: -200 + irisLeave(),\n");
   const clipBadge: S.StudioLayer = {
     ...S.defaultLayer("badge", "rect", 30),
     id: "clip-badge",
@@ -2754,96 +2771,75 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
     transitionIn: { kind: "wipe", duration: 10, easing: "linear" },
     transitionOut: { kind: "circleIris", duration: 10, easing: "linear" },
   };
-  const bothBadge = component(S.exportStudioTsx(withLayers([clipBadge])), "Layer_clip_badge");
-  check(bothBadge.match(/<View/g)?.length).toBe(3);
-  check(bothBadge.match(/clipPath:/g)?.length).toBe(2);
-  const tagOrder = ["clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`", "clipPath: `inset(${20 - Math.min(20, irisLeave())}px", 'backgroundColor: "#f5b541"', "<Text "].map((needle) => bothBadge.indexOf(needle));
-  check(tagOrder.every((at, index) => at >= 0 && (index === 0 || at > tagOrder[index - 1]))).toBe(true);
+  const bothBadge = component(S.exportStudioTsx(withLayers([clipBadge])), "Layer_Clip_badge");
+  check([bothBadge.match(/<View/g)?.length, bothBadge.match(/clipPath:/g)?.length]).toEqual([3, 2]);
   for (const needle of [
-    "        position: \"absolute\",\n        left: 300,\n        top: 700,\n        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View\n          style={{\n            minWidth: 120,\n            minHeight: 40,\n            backgroundColor: \"#f5b541\",\n            borderRadius: 8,\n            borderWidth: 1,\n            borderColor: \"#00000040\",\n            boxShadow: \"2px 3px 4px #00000080\",\n            padding: 12,\n            alignItems: \"center\",\n            justifyContent: \"center\",\n          }}\n        >\n          <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\", flexShrink: 0 }}>{\"Both\"}</Text>\n        </View>\n      </View>\n    </View>\n",
     "const irisLeave = () => leave() * Math.hypot(60, 20);",
+    "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(60, 20); return Math.max(0, r <= m ? r : (m * (Math.hypot(60, 20) - r)) / (Math.hypot(60, 20) - m)); };",
+    "        left: 300,\n        top: 700,\n        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View\n          style={{\n            minWidth: 120,\n            minHeight: 40,\n            backgroundColor: \"#f5b541\",\n            borderRadius: 8,\n            borderWidth: 1,\n            borderColor: \"#00000040\",\n            boxShadow: \"2px 3px 4px #00000080\",\n            padding: 12,\n            justifyContent: \"center\",\n          }}\n        >\n          <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"Both\"}</Text>\n        </View>\n      </View>\n    </View>\n",
   ]) {
     check(bothBadge).toContain(needle);
   }
-  const singleBadge = component(S.exportStudioTsx(withLayers([{ ...clipBadge, transitionOut: null }])), "Layer_clip_badge");
-  check(singleBadge.match(/clipPath:/g)?.length).toBe(1);
-  check(singleBadge.match(/<View/g)?.length).toBe(1);
-  check(singleBadge).toContain(
-    "        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n        backgroundColor: \"#f5b541\",\n        borderRadius: 8,\n        borderWidth: 1,\n        borderColor: \"#00000040\",\n        boxShadow: \"2px 3px 4px #00000080\",\n        padding: 12,\n",
-  );
-  const still = S.exportStudioTsx(state, "still");
-  check(still).toContain('import { View } from "nsh";');
-  check(still).toContain('import { AbsoluteFill, Sequence, Ellipse } from "nsh-motion";');
-  check(still).toContain("<Ellipse fill=\"#86aaff\" cx={30} cy={15} radiusX={30} radiusY={15} stroke=\"none\" />");
-  check(still).not.toContain("EASE");
-  check(S.exportStudioTsx(studio())).toBe("export function StudioOverlay() {\n  return null;\n}\n");
-  check(S.exportStudioTsx(state, "ghost")).toBe(S.EMPTY_OVERLAY_TSX);
+  const singleBadge = component(S.exportStudioTsx(withLayers([{ ...clipBadge, transitionOut: null }])), "Layer_Clip_badge");
+  check([singleBadge.match(/<View/g)?.length, singleBadge.match(/clipPath:/g)?.length]).toEqual([2, 1]);
+  check(singleBadge).toContain("        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View\n        style={{\n          minWidth: 120,\n");
+  const hollow = component(S.exportStudioTsx(withLayers([{ ...clipBadge, id: "hollow", name: "Hollow", text: { ...(clipBadge.text as S.StudioTextStyle), text: "" }, transitionIn: null, transitionOut: null }])), "Layer_Hollow");
+  check(hollow).toContain("        top: 700,\n      }}\n    >\n      <View\n        style={{\n          minWidth: 120,\n          minHeight: 40,\n          justifyContent: \"center\",\n        }}\n      >\n        <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"\"}</Text>\n");
+  check([hollow.includes("backgroundColor"), hollow.includes("padding"), hollow.includes("const frame")]).toEqual([false, false, false]);
+  const linear = S.exportStudioTsx(withLayers([layer("lin", "text", { keyframes: { x: [{ frame: 0, value: 1, easing: "linear" }] } })]));
+  check([linear.includes("const EASE = {"), linear.includes("left: xAt(frame())"), linear.includes("EASE.")]).toEqual([true, true, false]);
+  check(linear).toContain('import { AbsoluteFill, Sequence, Easing, keyframes, useCurrentFrame } from "nsh-motion";');
 });
 
-counted("the stage's iris clip is continuous at both ends of the window: the exact circle to the smaller half, then the clamped box with a radius that falls to 0", () => {
-  const placed = (width: number, height: number, iris: number): S.PlacedLayer => ({ local: 0, left: 0, top: 0, width, height, rotation: 0, scale: 1, opacity: 1, blur: 0, wipe: null, iris });
-  check(clipOf(placed(180, 40, 48.6))).toBe("inset(0px 41.4px 0px 41.4px round 12.08px)");
-  check(clipOf(placed(180, 40, 12))).toBe("inset(8px 78px 8px 78px round 12px)");
-  check(clipOf(placed(180, 40, 92.19544457292888))).toBe("inset(0px 0px 0px 0px round 0px)");
-  check(clipOf(placed(40, 180, 30))).toBe("inset(60px 0px 60px 0px round 17.23px)");
-  check(clipOf(placed(120, 120, 82.1))).toBe("inset(0px 0px 0px 0px round 6.65px)");
-  check(clipOf(placed(120, 120, 30))).toBe("inset(30px 30px 30px 30px round 30px)");
-  check(clipOf(placed(120, 120, 100.5))).toBe("inset(0px 0px 0px 0px round 0px)");
-  check(clipOf(placed(180, 40, -8.3))).toBe("inset(20px 90px 20px 90px round 0px)");
-});
-
-counted("exportStudioTsx names odd ids, drops hidden layers and emits shadows for text and shapes", () => {
+counted("exportStudioTsx names components from the layer names, keeps hidden layers switched off and emits shadows for text and shapes", () => {
   const base = withLayers([
     layer("l_ab12", "text", { from: 3, x: 10, name: "Headline", shadow: { color: "#000000aa", x: 2, y: 3, blur: 6 }, text: { ...S.defaultLayer("text", "rect", 30).text!, text: "Hi\nthere" }, keyframes: { x: [{ frame: 0, value: 10, easing: "easeOut" }, { frame: 24, value: 110, easing: "linear" }] }, transitionIn: { kind: "slideUp", duration: 12, easing: "spring" } }),
     layer("9l", "shape", { shape: "star", scale: 1.5, shadow: { color: "#00000080", x: 2, y: 3, blur: 4 }, keyframes: { rotation: [{ frame: 0, value: 0, easing: "linear" }, { frame: 30, value: 360, easing: "spring" }] } }),
     layer("l_ab12", "badge", { text: { ...S.defaultLayer("badge", "rect", 30).text!, text: "New" }, box: { fill: "#ffffff", stroke: "#ff8800", strokeWidth: 2, radius: 8 }, shadow: { color: "#00000040", x: 0, y: 4, blur: 8 } }),
     layer("l_5", "badge", { text: { ...S.defaultLayer("badge", "rect", 30).text!, text: "Left", align: "left" } }),
     layer("l_4", "text", { name: "Hidden", visible: false, text: { ...S.defaultLayer("text", "rect", 30).text!, text: "Hidden" } }),
+    layer("l_6", "shape", { name: "My Box!", shape: "arrow", headLength: 40, headAngle: 20, stroke: "#ff8800", strokeWidth: 3 }),
+    layer("l_7", "shape", { name: "My Box", shape: "star", starPoints: 6, starInner: 0.3 }),
+    layer("l_8", "text", { name: "///", text: { ...S.defaultLayer("text", "rect", 30).text!, text: "x", fontSize: 33, lineHeight: 1.15, letterSpacing: 0.1 } }),
+    layer("l_9", "text", { name: "😀 emoji", text: { ...S.defaultLayer("text", "rect", 30).text!, text: "y" } }),
+    layer("l_10", "text", { x: 0.1, width: 1e-7, height: 16777217, text: { ...S.defaultLayer("text", "rect", 30).text!, text: "z" } }),
   ]);
   base.documents.reel.layers[2].id = "l-ab12";
   const tsx = S.exportStudioTsx({ ...base, comps: [{ ...REEL, width: 320, height: 180 }] });
-  check(tsx.match(/<Sequence /g)?.length).toBe(4);
+  check(tsx.match(/<Sequence /g)?.length).toBe(10);
+  for (const name of ["Layer_Headline", "Layer_9l", "Layer_l_ab12", "Layer_l_5", "Layer_Hidden", "Layer_My_Box", "Layer_My_Box_2", "Layer_Unnamed", "Layer___emoji", "Layer_l_10"]) check(tsx).toContain(`function ${name}()`);
   for (const needle of [
-    "function Layer_l_ab12()",
-    "function Layer_n9l()",
-    "function Layer_l_ab12_()",
     'import { Text, View } from "nsh";',
-    'import { AbsoluteFill, Sequence, Easing, Star, interpolate, keyframes, useCurrentFrame } from "nsh-motion";',
+    'import { AbsoluteFill, Sequence, Arrow, Easing, Star, interpolate, keyframes, useCurrentFrame } from "nsh-motion";',
     "const xAt = keyframes([{ at: 0, value: 10, easing: EASE.easeOut }, { at: 24, value: 110 }]);",
     "left: xAt(frame())",
     "top: (1 - enter()) * 180,",
-    "opacity: Math.min(1, 2 * enter()),",
+    "opacity: Math.max(0, Math.min(1, 2 * enter())),",
     "<Sequence from={3} durationInFrames={20} name={\"Headline\"}>",
     "transform: `rotate(${rotationAt(frame())}deg) scale(1.5)`",
     "const rotationAt = keyframes([{ at: 0, value: 0 }, { at: 30, value: 360, easing: EASE.spring }]);",
     "<Star fill=\"#86aaff\" cx={120} cy={120} outerRadius={120} innerRadius={54} points={5} stroke=\"none\" style={{ filter: \"drop-shadow(2px 3px 4px #00000080)\" }} />",
+    "<Arrow fill=\"none\" from={[0, 120]} to={[240, 120]} headLength={40} headAngle={20} stroke=\"#86aaff\" strokeWidth={4} cap=\"round\" join=\"round\" />",
+    "<Star fill=\"#86aaff\" cx={120} cy={120} outerRadius={120} innerRadius={36} points={6} stroke=\"none\" />",
     "borderWidth: 2,",
     "borderColor: \"#ff8800\",",
     "boxShadow: \"0px 4px 8px #00000040\"",
     "textShadow: \"2px 3px 6px #000000aa\"",
-    "<Text style={{ fontSize: 48, fontFamily: \"Inter\", fontWeight: 700, lineHeight: 57.6, textAlign: \"left\", color: \"#ffffff\", textShadow: \"2px 3px 6px #000000aa\" }}>{\"Hi\\nthere\"}</Text>",
-    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\", flexShrink: 0 }}>{\"New\"}</Text>",
-    "minWidth: 360,\n        minHeight: 56,",
-    "alignItems: \"center\",\n        justifyContent: \"center\",",
-    "textAlign: \"left\", color: \"#0b0d11\", flexShrink: 0 }}>{\"Left\"}</Text>",
-    "export function StudioOverlay()",
+    "<Text style={{ fontSize: 48, fontFamily: \"Inter\", fontWeight: 700, lineHeight: \"1.2\", textAlign: \"left\", color: \"#ffffff\", textShadow: \"2px 3px 6px #000000aa\" }}>{\"Hi\\nthere\"}</Text>",
+    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
+    "          minWidth: 360,\n          minHeight: 56,\n          backgroundColor: \"#ffffff\",\n          borderRadius: 8,\n",
+    "          padding: 16,\n          justifyContent: \"center\",\n        }}\n      >\n        <Text ",
+    "textAlign: \"left\", color: \"#0b0d11\" }}>{\"Left\"}</Text>",
+    "        display: \"none\",\n        left: 0,\n",
+    "<Text style={{ fontSize: 33, fontFamily: \"Inter\", fontWeight: 700, letterSpacing: 0.1, lineHeight: \"1.15\", textAlign: \"left\", color: \"#ffffff\" }}>{\"x\"}</Text>",
+    "        left: 0.1,\n        top: 0,\n        width: 0.0000001,\n        height: 16777216,\n",
+    "export function StudioOverlay",
   ]) {
     check(tsx).toContain(needle);
   }
-  check(tsx).toContain("padding: 16,\n        alignItems: \"flex-start\",\n        justifyContent: \"center\",");
-  check(tsx).not.toContain("Hidden");
   check(tsx).not.toContain("Layer_l_4");
-  check(S.exportStudioTsx(withLayers([layer("r", "badge", { text: { ...S.defaultLayer("badge", "rect", 30).text!, align: "right" } })]))).toContain('alignItems: "flex-end",');
-});
-
-counted("exportStudioTsx writes lineHeight in points as a number", () => {
-  const tsx = S.exportStudioTsx(fixtureState());
-  check(tsx).not.toContain('lineHeight: "');
-  check(tsx).toContain("fontSize: 64, fontFamily: \"Space Grotesk\", fontWeight: 700, letterSpacing: -1, lineHeight: 70.4,");
-  check(tsx).toContain("fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24,");
-  check(tsx).toContain("fontSize: 24, fontFamily: \"JetBrains Mono\", fontWeight: 500, lineHeight: 28.8,");
-  const odd = withLayers([layer("t", "text", { text: { ...S.defaultLayer("text", "rect", 30).text!, fontSize: 33, lineHeight: 1.15 } })]);
-  check(S.exportStudioTsx(odd)).toContain("lineHeight: 37.95,");
+  check(tsx).not.toContain("Layer_Layer");
+  check([tsx.includes("alignItems"), tsx.includes("flexShrink")]).toEqual([false, false]);
 });
 
 function runnerPlayer(): PlayerState {
@@ -2859,7 +2855,7 @@ counted("exportStudioTsx carries the superset fields the way Rust's layer_compon
   const tsx = S.exportStudioTsx(stateOf(sidecarOf({ layers: [logo, glass, { ...WEB_TEXT, id: "soft", blur: 3 }, note, tag] })));
   for (const needle of [
     'import { Text, View } from "nsh";',
-    'import { AbsoluteFill, Sequence, Easing, Img, interpolate, useCurrentFrame } from "nsh-motion";',
+    'import { AbsoluteFill, Sequence, Img, Easing, interpolate, useCurrentFrame } from "nsh-motion";',
     "mixBlendMode: \"screen\",",
     "mixBlendMode: \"multiply\",",
     "filter: \"blur(3px)\",",

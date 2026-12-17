@@ -785,3 +785,14 @@ fn parity_the_overlay_and_the_exported_tsx_paint_the_same_pixels() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn the_parity_fixture_exports_to_the_golden_tsx_byte_for_byte() {
+    let text = std::fs::read_to_string(fixture("studio/export-parity.studio.json")).expect("the sidecar");
+    let documents = EditDocument::read_sidecar(&text, |_| 30.0).expect("the documents");
+    let golden = include_str!("fixtures/studio/export-parity.tsx");
+    assert_eq!(to_tsx(&documents["main"], 320, 180, &engine()), golden);
+    let mirror: Value = serde_json::from_str(include_str!("fixtures/studio/export-parity.golden.json"))
+        .expect("the headless test's copy of the golden");
+    assert_eq!(mirror["tsx"], golden, "export-parity.golden.json is the .tsx as the headless suite imports it");
+}

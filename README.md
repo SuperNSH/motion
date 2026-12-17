@@ -318,7 +318,12 @@ the install line.
   `out/<composition>.mp4` beside the entry. The stage, that painter and the copied TSX draw a layer the same way (a
   badge grown to its text, one clip formula per transition edge on both edges of a clip, a line's or arrow's caps
   flush with the box under a clip transition, an image clipped to its box and border, a gradient's angle and stops,
-  a layer's blur added to its blur transition) and differ only in anti-aliasing. Every edit is one undo step: a drag, a preset, a split, or a typing session in any
+  a layer's blur added to its blur transition) and differ only in anti-aliasing, except a badge's slide: the painter
+  measures the grown plate and slides over it, the stage and the copied TSX grow the plate by layout and slide over the
+  stored box. Copy TSX writes what the Rust `to_tsx` writes for the same sidecar, byte for byte
+  (`crates/nsh-motion/tests/fixtures/studio/export-parity.tsx` is both exporters' output for `export-parity.studio.json`),
+  except a badge, whose plate it grows by layout (`minWidth`/`minHeight`) where the Rust export writes the measured size.
+  Every edit is one undo step: a drag, a preset, a split, or a typing session in any
   text field (Enter or the next edit ends it). The window is at most 1280×800 points, the stage taking the room a
   300-point sidebar, an 84-point top bar and a 286-point dock (two transport rows, six track rows) leave it; a
   1920×1080 entry opens at 1015×800. The sidecar takes the `easeIn` easing and the `slideDown` and `slideRight`

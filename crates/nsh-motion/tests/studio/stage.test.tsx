@@ -835,7 +835,7 @@ test("the snap margin is 6 stage points: 12 composition pixels at 50% and 6 at 1
   expect(near(layer(app, "2")[0], 41.2)).toBe(true);
 });
 
-test("a long title wraps onto several lines from the top of its box, as the render draws it", async () => {
+test("a long title wraps onto several lines centred on its box, as the painter centres the text block", async () => {
   const app = await stage();
   await app.press("label:Add long title");
   await app.press("label:100% zoom");
@@ -844,10 +844,11 @@ test("a long title wraps onto several lines from the top of its box, as the rend
   expect(text, "the overlay's text is a view of its own").not.toBeNull();
   expect(text!.height).toBeGreaterThan(box.height);
   expect(text!.height).toBeGreaterThanOrEqual(3 * 16 * 1.2 - 0.01);
-  expect([text!.x, text!.y, text!.width]).toEqual([box.x, box.y, box.width]);
+  expect([text!.x, text!.width, near(text!.y + text!.height / 2, box.y + box.height / 2)], "the block's middle sits on the box's middle, so it overflows above and below alike").toEqual([box.x, box.width, true]);
   await app.press("label:Add text layer");
+  const row = app.layout("id:overlay-layer-2")!;
   const short = app.layout("id:overlay-text-layer-2")!;
-  expect([near(short.height, 16 * 1.2, 1), short.y]).toEqual([true, app.layout("id:overlay-layer-2")!.y]);
+  expect([near(short.height, 16 * 1.2, 1), near(short.y + short.height / 2, row.y + row.height / 2), short.y - row.y], "a one-line title sits about (box − line) / 2 = 1.2 below the top, snapped to the pixel grid").toEqual([true, true, 1]);
   await fix3Shot(app, "stage-wrap");
 });
 

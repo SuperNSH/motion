@@ -631,7 +631,7 @@ function OverlayRow(props: { layer: () => StudioLayer; frame: () => number; size
             transform: p().rotation === 0 && p().scale === 1 ? undefined : `rotate(${p().rotation}deg) scale(${p().scale})`,
             transformOrigin: "center",
             ...appearanceStyle(layer(), p().blur),
-            justifyContent: "flex-start",
+            justifyContent: "center",
             pointerEvents: "none",
           }}
         >
