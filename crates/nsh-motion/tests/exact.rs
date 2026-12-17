@@ -299,6 +299,33 @@ fn the_studio_page_carries_the_round_8_fixes() {
 }
 
 #[test]
+fn the_studio_page_carries_the_round_9_fixes() {
+    let dir = scratch("round-9");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    for hook in [
+        "if (app.picking) setPicking(false);",
+        "if (on && app.tool !== \"select\") setTool(\"select\");",
+        "toggleStudioInSelection(layer.id); if (!sel.ids.includes(layer.id)) return;",
+        "if (!hit && sel.ids.length > 1) { startMarquee(event); return; }",
+        "if (currentFlight && response.headers.get(\"Retry-After\") !== null) refreshState();",
+        ".viewport.razor #canvas { cursor: crosshair; }",
+    ] {
+        assert!(flat.contains(hook), "the page needs {hook}");
+    }
+    assert!(
+        !flat.contains("if (!sel.ids.includes(layer.id)) toggleStudioInSelection(layer.id);"),
+        "Shift+click on a selected clip removes it from the selection"
+    );
+    assert!(
+        !flat.contains("if (response.status === 410) { if (currentFlight) refreshState(); return null; }"),
+        "the frame route answers a stale version with the 204 the superseded retry already handles"
+    );
+    server.shutdown();
+}
+
+#[test]
 fn frame_five_is_the_render_still_of_frame_five() {
     let dir = scratch("frame");
     let entry = entry_in(dir.path());
@@ -863,8 +890,9 @@ fn a_frame_of_an_old_version_is_gone() {
     let dir = scratch("gone");
     let (server, version) = start(&entry_in(dir.path()));
     let reply = get(server.port(), &format!("/frame/{}/{COMPOSITION}/1.png?scale=0.5", version - 1));
-    assert_eq!(reply.status, 410);
-    assert_eq!(reply.json()["error"]["code"], "ERR_EXACT_STALE_VERSION");
+    assert_eq!(reply.status, 204, "{}", String::from_utf8_lossy(&reply.body));
+    assert_eq!(reply.header("retry-after"), Some("1"), "{:?}", reply.headers);
+    assert!(reply.body.is_empty(), "the 204 carries no body");
     server.shutdown();
 }
 
@@ -924,11 +952,9 @@ fn a_saved_source_rebuilds_at_once_and_a_broken_one_keeps_the_frames() {
     let rebuilt = next_event(&mut reader, |value| value["version"] == rebuilt_version);
     assert!(rebuilt["error"].is_null());
     assert_eq!(get(port, "/api/state").json()["version"], rebuilt_version);
-    assert_eq!(
-        get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=0.5")).status,
-        410,
-        "the old version is gone"
-    );
+    let gone = get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=0.5"));
+    assert_eq!(gone.status, 204, "the old version is gone: {}", String::from_utf8_lossy(&gone.body));
+    assert_eq!(gone.header("retry-after"), Some("1"), "the page retries at once");
     let rebuilt_frame = get(port, &format!("/frame/{rebuilt_version}/{COMPOSITION}/5.png?scale=0.5"));
     assert_eq!(rebuilt_frame.status, 200);
     assert_eq!(decode_png(&rebuilt_frame.body), still(&entry, 5, 0.5));
@@ -1127,6 +1153,37 @@ fn a_superseded_frame_request_gets_a_204_and_its_connection_stays_usable() {
         assert!(after.json()["version"].is_u64(), "round {round}: {}", String::from_utf8_lossy(&after.body));
         assert!(started.elapsed() < Duration::from_secs(5), "round {round}: both ended in {:?}", started.elapsed());
     }
+    server.shutdown();
+}
+
+#[test]
+fn a_frame_request_cut_by_a_rebuild_gets_a_204_and_the_new_version_answers() {
+    let dir = scratch("rebuild-cut");
+    let entry = long_composition(dir.path(), 30000);
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+    stream.set_read_timeout(Some(Duration::from_secs(20))).expect("a read timeout");
+    keep_alive_get(&mut stream, port, &format!("/frame/{version}/{COMPOSITION}/20000.png?scale=0.5"));
+    thread::sleep(Duration::from_millis(300));
+    let source = std::fs::read_to_string(&entry).expect("the long composition");
+    std::fs::write(&entry, format!("{source}\n// saved\n")).expect("saves the source");
+    let started = Instant::now();
+    let cut = read_response(&mut stream);
+    assert_eq!(
+        cut.status,
+        204,
+        "a request retired by the rebuild is retried, not refused: {}",
+        String::from_utf8_lossy(&cut.body)
+    );
+    assert_eq!(cut.header("retry-after"), Some("1"), "{:?}", cut.headers);
+    assert!(cut.body.is_empty(), "the 204 carries no body");
+    assert!(started.elapsed() < Duration::from_secs(5), "the retired seek ended in {:?}", started.elapsed());
+    let rebuilt = wait_for(port, |state| state["version"].as_u64().is_some_and(|current| current > version));
+    let fresh = format!("/frame/{}/{COMPOSITION}/5.png?scale=0.5", rebuilt["version"].as_u64().expect("a version"));
+    assert_eq!(get(port, &fresh).status, 200);
+    keep_alive_get(&mut stream, port, "/api/state");
+    assert_eq!(read_response(&mut stream).status, 200, "the connection still answers after the 204");
     server.shutdown();
 }
 

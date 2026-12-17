@@ -352,7 +352,8 @@ function studioRow(layer) {
     }
     pause();
     if (event.shiftKey) {
-      if (!sel.ids.includes(layer.id)) toggleStudioInSelection(layer.id);
+      toggleStudioInSelection(layer.id);
+      if (!sel.ids.includes(layer.id)) return;
     } else if (!sel.ids.includes(layer.id)) selectStudio([layer.id], layer.id, { reveal: false });
     const ids = movableClipIds(sel.ids.includes(layer.id) ? sel.ids.slice() : [layer.id]);
     if (!ids.length) return;

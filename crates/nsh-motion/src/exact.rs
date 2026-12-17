@@ -1449,6 +1449,7 @@ fn serve_frame(stream: &mut TcpStream, keep: bool, shared: &Shared, request: &Fr
         Format::Png => "image/png",
         Format::Jpeg => "image/jpeg",
     };
+    // why: Chrome logs a frame with no response or a non-2xx status as a console error, so both answer 204.
     match frame_bytes(shared, request) {
         Reply::Frame(data) => answer(
             stream,
@@ -1463,8 +1464,17 @@ fn serve_frame(stream: &mut TcpStream, keep: bool, shared: &Shared, request: &Fr
                 data,
             }),
         ),
+        Reply::Refused(failure) if cut_by_rebuild(shared, &failure) => answer(
+            stream,
+            keep,
+            shared,
+            Ok(Body {
+                status: 204,
+                headers: vec![("Cache-Control", "no-store".into()), ("Retry-After", "1".into())],
+                data: Arc::default(),
+            }),
+        ),
         Reply::Refused(failure) => answer(stream, keep, shared, Err(failure)),
-        // why: Chrome logs a connection closed without a response as net::ERR_EMPTY_RESPONSE, but never logs a 2xx.
         Reply::Superseded => answer(
             stream,
             keep,
@@ -1472,6 +1482,10 @@ fn serve_frame(stream: &mut TcpStream, keep: bool, shared: &Shared, request: &Fr
             Ok(Body { status: 204, headers: vec![("Cache-Control", "no-store".into())], data: Arc::default() }),
         ),
     }
+}
+
+fn cut_by_rebuild(shared: &Shared, failure: &Failure) -> bool {
+    !shared.stop.is_cancelled() && matches!(failure.status, 410 | 503)
 }
 
 fn answer(stream: &mut TcpStream, keep: bool, shared: &Shared, result: Result<Body, Failure>) -> io::Result<bool> {

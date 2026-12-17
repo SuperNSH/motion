@@ -265,6 +265,7 @@
 .tl-row.studio.selected .tl-track, .tl-row.studio.selected .keyframes { cursor: default; }
 .tl-snap-guide { position: absolute; top: 44px; bottom: 0; width: 1px; margin-left: -0.5px; background: var(--snap); z-index: 4; pointer-events: none; }
 #tl.razor .clip, #tl.razor .clip-handle { cursor: crosshair; }
+.viewport.razor #canvas { cursor: crosshair; }
 .tl-row.markers { height: 22px; background: var(--panel-2); }
 .tl-row.markers .tl-label { cursor: default; color: var(--faint); font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; background: var(--panel-2); }
 .tl-row.markers .tl-track { cursor: copy; }

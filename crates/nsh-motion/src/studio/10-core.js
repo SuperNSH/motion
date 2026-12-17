@@ -371,6 +371,7 @@ function requestFrame(frame, scale, key, currentFlight, sink) {
   if (currentFlight) flight.spinner = setTimeout(() => { if (app.flights.includes(flight)) $("spinner").hidden = false; }, SPINNER_MS);
   fetch(url, { cache: "no-store", signal: controller.signal }).then((response) => {
     if (response.status === 204) {
+      if (currentFlight && response.headers.get("Retry-After") !== null) refreshState();
       app.retryAt = Date.now() + SUPERSEDED_MS;
       return null;
     }
@@ -379,10 +380,6 @@ function requestFrame(frame, scale, key, currentFlight, sink) {
       if (controller.signal.aborted) return null;
       const error = body && body.error ? body.error : { code: "HTTP " + response.status, message: response.statusText };
       logFrameRefusal(response.status, error, url);
-      if (response.status === 410) {
-        if (currentFlight) refreshState();
-        return null;
-      }
       if (currentFlight) frameFailed(flight, error);
       return null;
     });

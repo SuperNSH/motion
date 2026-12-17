@@ -290,6 +290,7 @@ function selectSameKind() {
 }
 
 function setTool(name) {
+  if (app.picking) setPicking(false);
   app.tool = name;
   ["select", "text", "shape", "hand", "razor"].forEach((tool) => {
     $("tool-" + tool).setAttribute("aria-pressed", String(tool === name));
@@ -1378,6 +1379,7 @@ function postSelection(node) {
 }
 
 function setPicking(on) {
+  if (on && app.tool !== "select") setTool("select");
   app.picking = on;
   $("pick").setAttribute("aria-pressed", String(on));
   $("viewport").classList.toggle("picking", on);
@@ -1550,6 +1552,10 @@ function setupPreview() {
       const name = handle.dataset.handle;
       if (name === "move") {
         const hit = hitLayer(point);
+        if (!hit && sel.ids.length > 1) {
+          startMarquee(event);
+          return;
+        }
         if (event.shiftKey) {
           const target = hit || primaryLayer();
           if (target) toggleStudioInSelection(target.id);
