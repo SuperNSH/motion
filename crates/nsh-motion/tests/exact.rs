@@ -359,6 +359,8 @@ fn the_studio_page_carries_the_round_12_fixes() {
         "container.textContent = current; if (commit && (value || (options && options.allowEmpty)) && value !== current) done(value);",
         "const stem = Array.from(base).slice(0, 80).join(\"\");",
         "const capped = (tail) => Array.from(stem).slice(0, 80 - tail.length).join(\"\") + tail;",
+        "if (layer) { clearStickyStatus(); setStatus(\"Logo uses \" + images[0].path + \". Pick another file in the inspector.\", \"ok\"); }",
+        "if (!layer) return; clearStickyStatus(); setStatus(src ?",
     ];
     let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
     assert!(missing.is_empty(), "the page needs {missing:?}");

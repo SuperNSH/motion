@@ -132,7 +132,10 @@ function addPreset(group, preset) {
         return;
       }
       const layer = addLayer("image", preset.box(c), Object.assign(preset.fields(c), { src: images[0].path }));
-      if (layer) setStatus("Logo uses " + images[0].path + ". Pick another file in the inspector.", "ok");
+      if (layer) {
+        clearStickyStatus();
+        setStatus("Logo uses " + images[0].path + ". Pick another file in the inspector.", "ok");
+      }
     });
     return;
   }
@@ -160,6 +163,7 @@ function addImageLayer() {
     const src = images[0] ? images[0].path : "";
     const layer = addLayer("image", box, { src, fit: "contain" }, !src);
     if (!layer) return;
+    clearStickyStatus();
     setStatus(src ? layer.name + " uses " + src + ". Pick another file in the inspector." : "No images in the project yet. Add png, jpg, webp or gif files next to the entry, then Refresh the list.", src ? "ok" : "");
   });
 }
