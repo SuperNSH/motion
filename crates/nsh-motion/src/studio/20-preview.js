@@ -923,8 +923,8 @@ function pasteClipboard() {
 
 function uniqueName(doc, base, exceptId) {
   const names = new Set(doc.layers.filter((layer) => layer.id !== exceptId).map((layer) => layer.name));
-  const stem = base.slice(0, 80);
-  const capped = (tail) => stem.slice(0, 80 - tail.length) + tail;
+  const stem = Array.from(base).slice(0, 80).join("");
+  const capped = (tail) => Array.from(stem).slice(0, 80 - tail.length).join("") + tail;
   if (!names.has(stem)) return stem;
   for (let n = 2; n < 1000; n++) {
     const name = capped(" " + n);

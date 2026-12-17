@@ -179,7 +179,7 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     assert!(html.contains("definition.multiline"), "multiline strings get a textarea");
     assert!(
         html.contains("if (target) target.name = uniqueName(doc, name, target.id);")
-            && html.contains("stem.slice(0, 80 - tail.length) + tail"),
+            && html.contains("Array.from(stem).slice(0, 80 - tail.length).join(\"\") + tail"),
         "a rename never collides with another layer's name"
     );
     assert!(
@@ -357,6 +357,8 @@ fn the_studio_page_carries_the_round_12_fixes() {
         "if (live) toggleLayerField(live.id, \"locked\", !live.locked);",
         "const title = layer.name + \": double-click to rename\"; if (nameNode.title !== title) nameNode.title = title;",
         "container.textContent = current; if (commit && (value || (options && options.allowEmpty)) && value !== current) done(value);",
+        "const stem = Array.from(base).slice(0, 80).join(\"\");",
+        "const capped = (tail) => Array.from(stem).slice(0, 80 - tail.length).join(\"\") + tail;",
     ];
     let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
     assert!(missing.is_empty(), "the page needs {missing:?}");
@@ -365,6 +367,7 @@ fn the_studio_page_carries_the_round_12_fixes() {
         1,
         "only the Layers tab, which rebuilds its rows, renames from the name captured at row creation"
     );
+    assert!(!flat.contains("base.slice(0, 80)"), "a name is capped at code points, never inside a surrogate pair");
     server.shutdown();
 }
 
