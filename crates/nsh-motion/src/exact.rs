@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
@@ -26,7 +26,7 @@ use crate::{
     driver::{CompositionMeta, StudioInfo},
     inspect::{self, Node},
     render::{self, FramePainter, Renderer, StepSetup, Stepped, Stepper},
-    studio_edits::{self, MAX_UNDO},
+    studio_edits::{self, ImageCache, MAX_UNDO},
     watch::snapshot,
 };
 
@@ -56,10 +56,13 @@ const MAX_CHECKPOINTS: usize = 8;
 const LOOKBEHIND_FRAMES: u32 = 16;
 const CHECKPOINT_MIN_DURATION: u32 = 32;
 const CHECKPOINT_CHUNK: u32 = 8;
+const CHECKPOINT_QUIET: Duration = Duration::from_millis(150);
 
 const JPEG_QUALITY: u8 = 85;
 
 const MAX_SCALE: f32 = 4.0;
+const MIN_FRAME_SIDE: u32 = 16;
+const MAX_FRAME_SIDE: u32 = 7680;
 
 const MAX_PROPS: usize = 64 * 1024;
 const MAX_EDITS: usize = studio_edits::MAX_DOCUMENT_BYTES;
@@ -75,14 +78,19 @@ const ERR_FRAME_RANGE: &str = "ERR_EXACT_FRAME_RANGE";
 const ERR_NO_AUDIO: &str = "ERR_EXACT_NO_AUDIO";
 const ERR_RANGE: &str = "ERR_EXACT_RANGE";
 const ERR_STALE: &str = "ERR_EXACT_STALE_VERSION";
-const ERR_SUPERSEDED: &str = "ERR_EXACT_SUPERSEDED";
 const ERR_UNAVAILABLE: &str = "ERR_EXACT_UNAVAILABLE";
 const ERR_HEAD_TOO_LARGE: &str = "ERR_EXACT_HEAD_TOO_LARGE";
 const ERR_FORBIDDEN_SITE: &str = "ERR_EXACT_FORBIDDEN_SITE";
 const ERR_OUTSIDE_PROJECT: &str = "ERR_EXACT_OUTSIDE_PROJECT";
 const ERR_BUSY: &str = "ERR_EXACT_BUSY";
 const ERR_CONTENT_TYPE: &str = "ERR_EXACT_CONTENT_TYPE";
-const RECENT_WRITES: usize = 8;
+const OWN_WRITE_WINDOW: Duration = Duration::from_secs(10);
+const MAX_COALESCE: usize = 80;
+const MAX_ASSETS: usize = 500;
+const MAX_ASSET_DEPTH: usize = 6;
+
+const ASSET_SKIP: [&str; 5] = ["node_modules", ".git", "target", "out", ".nsh-motion"];
+const ASSET_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
 const SECURITY_HEADERS: &str =
     "Cross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
@@ -153,9 +161,14 @@ impl Server {
             .tempdir()
             .map_err(|error| Error::io("creating the audio directory", error))?;
         let studio = StudioState::new(&options.entry);
+        let root = studio_edits::project_root(&options.entry);
+        let props_source = options.props_file.as_deref().map(|file| props_source_name(&root, file));
+        let images = ImageCache::new(&root);
         let shared = Arc::new(Shared {
-            root: project_root(&options.entry),
+            root,
+            images,
             props_file: options.props_file,
+            props_source: Mutex::new(props_source),
             entry: options.entry,
             composition: options.composition,
             props: Mutex::new(options.props),
@@ -185,15 +198,18 @@ impl Server {
             inspect_queue: Mutex::new(None),
             inspect_thread: Mutex::new(None),
             inspect_decoders: DecoderGroup::default(),
-            inspections: Mutex::new(BTreeMap::new()),
+            inspections: Mutex::new(Inspections::default()),
             selection: Mutex::new(Value::Null),
             render: Arc::new(Mutex::new(RenderTask::default())),
             render_thread: Mutex::new(None),
             own_writes: Mutex::new(Vec::new()),
+            fonts: Arc::new(Mutex::new(None)),
             studio: Arc::new(Mutex::new(studio)),
             edits_version: Arc::new(AtomicU64::new(0)),
             check: Arc::new(Mutex::new(CheckTask::default())),
             check_thread: Mutex::new(None),
+            console: Mutex::new(Console::default()),
+            console_since: AtomicU64::new(0),
         });
         let accept = {
             let shared = shared.clone();
@@ -303,7 +319,9 @@ fn start_version() -> u64 {
 
 struct Shared {
     root: PathBuf,
+    images: ImageCache,
     props_file: Option<PathBuf>,
+    props_source: Mutex<Option<String>>,
     entry: PathBuf,
     composition: Option<String>,
     props: Mutex<Option<Value>>,
@@ -325,15 +343,18 @@ struct Shared {
     inspect_queue: Mutex<Option<Sender<InspectJob>>>,
     inspect_thread: Mutex<Option<JoinHandle<()>>>,
     inspect_decoders: DecoderGroup,
-    inspections: Mutex<BTreeMap<FrameOf, Arc<Vec<Node>>>>,
+    inspections: Mutex<Inspections>,
     selection: Mutex<Value>,
     render: Arc<Mutex<RenderTask>>,
     render_thread: Mutex<Option<JoinHandle<()>>>,
-    own_writes: Mutex<Vec<PathBuf>>,
+    own_writes: Mutex<Vec<(PathBuf, Instant)>>,
+    fonts: Arc<Mutex<Option<Arc<FontRegistry>>>>,
     studio: Arc<Mutex<StudioState>>,
     edits_version: Arc<AtomicU64>,
     check: Arc<Mutex<CheckTask>>,
     check_thread: Mutex<Option<JoinHandle<()>>>,
+    console: Mutex<Console>,
+    console_since: AtomicU64,
     audio_ready: Condvar,
     audio_serial: AtomicU64,
     gpu: Arc<nsh_render::Gpu>,
@@ -358,6 +379,55 @@ struct ErrorInfo {
     code: &'static str,
     message: String,
     frame: Option<Value>,
+}
+
+#[derive(Default)]
+struct Console {
+    version: u64,
+    lines: Vec<(String, u64)>,
+    consumed: u64,
+}
+
+fn console_json(shared: &Shared, version: u64) -> (u64, Vec<String>) {
+    let (total, recent) = crate::app_log::recent_lines();
+    let mut console = lock(&shared.console);
+    if console.version != version {
+        *console = Console { version, lines: Vec::new(), consumed: shared.console_since.load(Ordering::SeqCst) };
+    }
+    for text in recent_pushes(&recent, total.saturating_sub(console.consumed)) {
+        match console.lines.iter_mut().find(|(seen, _)| *seen == text) {
+            Some(entry) => entry.1 += 1,
+            None => console.lines.push((text, 1)),
+        }
+    }
+    console.consumed = total;
+    (
+        console.lines.len() as u64,
+        console
+            .lines
+            .iter()
+            .map(|(line, count)| if *count > 1 { format!("{line} (x{count})") } else { line.clone() })
+            .collect(),
+    )
+}
+
+fn recent_pushes(recent: &[String], mut count: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in recent.iter().rev() {
+        if count == 0 {
+            break;
+        }
+        let (text, repeats) = line
+            .strip_suffix(')')
+            .and_then(|body| body.rsplit_once(" (x"))
+            .and_then(|(text, repeats)| repeats.parse::<u64>().ok().map(|repeats| (text, repeats)))
+            .unwrap_or((line.as_str(), 1));
+        let take = count.min(repeats);
+        count -= take;
+        out.extend(std::iter::repeat_n(text.to_owned(), take as usize));
+    }
+    out.reverse();
+    out
 }
 
 #[derive(Clone)]
@@ -498,7 +568,6 @@ fn publish(shared: &Shared, built: Result<Built, Error>) {
                 stages.clear();
                 retired_audio = Some(std::mem::take(&mut state.cancel));
                 prune_before = Some(state.version);
-                // why: the sidecar is read under the published compositions, so no reply sees a build without its layers.
                 load_sidecar(shared, &state.compositions);
             }
             Err(error) => {
@@ -659,6 +728,7 @@ fn stage_stopped() -> Failure {
 }
 
 fn rebuild(shared: &Shared) -> Result<Built, Error> {
+    shared.console_since.store(crate::app_log::recent_lines().0, Ordering::SeqCst);
     let props = current_props(shared);
     build(&shared.entry, props.as_ref(), shared.composition.as_deref(), &shared.extensions)
 }
@@ -667,9 +737,34 @@ fn current_props(shared: &Shared) -> Option<Value> {
     lock(&shared.props).clone()
 }
 
+fn load_saved_props(shared: &Shared) {
+    if current_props(shared).is_some() {
+        return;
+    }
+    let Some(composition) = selected_composition(shared) else { return };
+    let relative = format!("{composition}.props.json");
+    let real = std::fs::canonicalize(shared.root.join(&relative)).ok().filter(|real| real.starts_with(&shared.root));
+    let Some(real) = real else { return };
+    let loaded = std::fs::read_to_string(&real)
+        .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, error.to_string()))
+        .and_then(|text| props_from_text(&text));
+    match loaded {
+        Ok(props) => {
+            *lock(&shared.props) = Some(props);
+            *lock(&shared.props_source) = Some(relative.clone());
+            publish(shared, rebuild(shared));
+            let _ = writeln!(std::io::stderr(), "note: loaded props from {relative}");
+        }
+        Err(failure) => {
+            let _ = writeln!(std::io::stderr(), "note: {relative} was not loaded: {}", failure.message);
+        }
+    }
+}
+
 fn watch_loop(shared: &Shared) {
     let mut last = snapshot(&shared.entry);
     publish(shared, rebuild(shared));
+    load_saved_props(shared);
     let mut changed: Vec<PathBuf> = Vec::new();
     let mut changed_at: Option<Instant> = None;
     while !shared.stop.is_cancelled() {
@@ -706,18 +801,18 @@ fn watch_loop(shared: &Shared) {
 
 fn remember_write(shared: &Shared, path: &Path) {
     let mut writes = lock(&shared.own_writes);
-    writes.retain(|written| written != path);
-    if writes.len() >= RECENT_WRITES {
-        writes.remove(0);
-    }
-    writes.push(path.to_path_buf());
+    writes.retain(|(written, at)| written != path && at.elapsed() < OWN_WRITE_WINDOW);
+    writes.push((path.to_path_buf(), Instant::now()));
 }
 
 fn is_own_write(shared: &Shared, path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
     let directory = |path: &Path| path.parent().and_then(|parent| parent.canonicalize().ok());
     let place = directory(path);
-    lock(&shared.own_writes).iter().any(|written| {
+    lock(&shared.own_writes).iter().any(|(written, at)| {
+        if at.elapsed() >= OWN_WRITE_WINDOW {
+            return false;
+        }
         let stem = written.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
         let named = Some(name) == written.file_name().and_then(|name| name.to_str())
             || (!stem.is_empty() && name.starts_with(&format!("{stem}.partial-")));
@@ -758,8 +853,10 @@ impl Drop for Slot {
 
 fn refuse(mut stream: TcpStream) {
     if stream.set_nonblocking(false).is_ok() {
-        let failure = Failure::new(503, ERR_UNAVAILABLE, "too many connections");
-        let _ = send_failure(&mut stream, false, &failure);
+        let _ = refuse_and_close(
+            &mut stream,
+            &Failure { retry_after: true, ..Failure::new(503, ERR_UNAVAILABLE, "too many connections") },
+        );
     }
 }
 
@@ -778,14 +875,14 @@ fn serve_connection(mut stream: TcpStream, shared: &Shared) {
             Ok(Some(head)) => head,
             Ok(None) => return,
             Err(failure) => {
-                refuse_and_close(&mut stream, &failure);
+                let _ = refuse_and_close(&mut stream, &failure);
                 return;
             }
         };
         let body = match read_request_body(&mut stream, &mut pending, &head, shared) {
             Ok(body) => body,
             Err(failure) => {
-                refuse_and_close(&mut stream, &failure);
+                let _ = refuse_and_close(&mut stream, &failure);
                 return;
             }
         };
@@ -811,7 +908,13 @@ fn read_request_body(
     }
     let length = match head.content_length {
         Some(length) if is_body_post(head) && !head.chunked_or_expect => length,
-        _ => return Err(Failure::new(400, ERR_BAD_REQUEST, "request bodies are not served")),
+        _ => {
+            return Err(Failure::new(
+                400,
+                ERR_BAD_REQUEST,
+                "send a Content-Length body without Expect or Transfer-Encoding",
+            ));
+        }
     };
     let limit = body_limit(path_of(&head.target));
     if length > limit as u64 {
@@ -840,8 +943,8 @@ fn body_limit(path: &str) -> usize {
     if DOCUMENT_ROUTES.contains(&path) { MAX_EDITS } else { MAX_PROPS }
 }
 
-fn refuse_and_close(stream: &mut TcpStream, failure: &Failure) {
-    let _ = send_failure(stream, false, failure);
+fn refuse_and_close(stream: &mut TcpStream, failure: &Failure) -> io::Result<()> {
+    send_failure(stream, false, failure)?;
     // why: a socket closed with unread request bytes sends a reset that can cut the answer off before the client reads it.
     let _ = stream.shutdown(Shutdown::Write);
     let deadline = Instant::now() + DRAIN;
@@ -856,6 +959,7 @@ fn refuse_and_close(stream: &mut TcpStream, failure: &Failure) {
             Err(_) => break,
         }
     }
+    Ok(())
 }
 
 fn read_head(
@@ -1009,8 +1113,29 @@ fn host_allowed(host: Option<&str>, port: u16, lan: bool) -> bool {
 fn origin_allowed(origin: Option<&str>, host: Option<&str>) -> bool {
     let Some(origin) = origin else { return true };
     let origin = origin.trim().to_ascii_lowercase();
-    let named = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"));
-    named.is_some_and(|named| host.is_some_and(|host| named.trim_end_matches('/') == host.trim().to_ascii_lowercase()))
+    let (default, named) = match (origin.strip_prefix("http://"), origin.strip_prefix("https://")) {
+        (Some(named), _) => (80, named),
+        (None, Some(named)) => (443, named),
+        _ => return false,
+    };
+    let Some(host) = host else { return false };
+    authority(named, default).zip(authority(host, 80)).is_some_and(|(origin, host)| origin == host)
+}
+
+fn authority(text: &str, default_port: u16) -> Option<(String, u16)> {
+    let text = text.trim().trim_end_matches('/');
+    let (name, port) = match text.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((name, "")) => (name, default_port),
+            Some((name, tail)) => (name, tail.strip_prefix(':')?.parse().ok()?),
+            None => return None,
+        },
+        None => match text.rsplit_once(':') {
+            Some((name, text)) => (name, text.parse().ok()?),
+            None => (text, default_port),
+        },
+    };
+    Some((name.to_ascii_lowercase(), port))
 }
 
 fn is_json(content_type: Option<&str>) -> bool {
@@ -1034,7 +1159,7 @@ enum Target {
     Page,
     State,
     Timeline { version: u64, composition: String },
-    Frame { version: u64, composition: String, frame: u32, scale: f32, format: Format },
+    Frame { version: u64, composition: String, frame: u32, scale: f32, format: Format, hidden: Vec<String> },
     Audio { version: u64, composition: String, format: AudioFormat },
     Waveform { version: u64, composition: String, buckets: usize },
     Inspect { version: u64, composition: String, frame: u32, point: Option<(f32, f32)> },
@@ -1042,9 +1167,11 @@ enum Target {
     RenderStatus,
     Edits { composition: Option<String> },
     CheckStatus,
+    Assets,
+    Font(String),
 }
 
-const BODY_ROUTES: [&str; 11] = [
+const BODY_ROUTES: [&str; 12] = [
     "/api/props",
     "/api/props/save",
     "/api/selection",
@@ -1056,9 +1183,16 @@ const BODY_ROUTES: [&str; 11] = [
     "/api/edits/save",
     "/api/edits/export-tsx",
     "/api/check",
+    "/api/check/cancel",
 ];
-const EMPTY_BODY_ROUTES: [&str; 5] =
-    ["/api/edits/undo", "/api/edits/redo", "/api/edits/save", "/api/edits/export-tsx", "/api/check"];
+const EMPTY_BODY_ROUTES: [&str; 6] = [
+    "/api/edits/undo",
+    "/api/edits/redo",
+    "/api/edits/save",
+    "/api/edits/export-tsx",
+    "/api/check",
+    "/api/check/cancel",
+];
 const DOCUMENT_ROUTES: [&str; 2] = ["/api/edits", "/api/edits/export-tsx"];
 
 fn path_of(target: &str) -> &str {
@@ -1089,6 +1223,7 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
             });
         }
         "/api/check/status" => return Ok(Target::CheckStatus),
+        "/api/assets" => return Ok(Target::Assets),
         "/api/props" => return Err(Failure::new(405, ERR_METHOD, "props are posted to /api/props, not read")),
         "/api/check" => return Err(Failure::new(405, ERR_METHOD, "a check is posted to /api/check, not read")),
         _ => {}
@@ -1121,12 +1256,15 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
                     return Err(Failure::new(400, ERR_BAD_REQUEST, format!("format must be png or jpeg, not {other}")));
                 }
             };
+            let hidden = studio_edits::parse_hide(query)
+                .ok_or_else(|| Failure::new(400, ERR_BAD_REQUEST, "hide must list up to 16 layer ids"))?;
             Ok(Target::Frame {
                 version: parse_version(version)?,
                 composition: decode_segment(composition)?,
                 frame,
                 scale,
                 format,
+                hidden,
             })
         }
         ["", "api", "inspect", version, composition, frame] => {
@@ -1180,6 +1318,7 @@ fn parse_target(target: &str) -> Result<Target, Failure> {
         ["", "api", "timeline", version, composition] => {
             Ok(Target::Timeline { version: parse_version(version)?, composition: decode_segment(composition)? })
         }
+        ["", "api", "fonts", family] if !family.is_empty() => Ok(Target::Font(decode_segment(family)?)),
         ["", "audio", version, file] => {
             let (id, format) = match (file.strip_suffix(".m4a"), file.strip_suffix(".wav")) {
                 (Some(id), _) => (id, AudioFormat::M4a),
@@ -1297,8 +1436,56 @@ fn respond(stream: &mut TcpStream, head: &Head, body: Option<&str>, shared: &Sha
     if path_of(&head.target) == "/api/render/file" {
         return serve_render_file(stream, keep, &head.target, shared);
     }
-    let result = parse_target(&head.target).and_then(|target| body_for(target, head.range.as_deref(), shared));
-    answer(stream, keep, shared, result)
+    match parse_target(&head.target) {
+        Ok(Target::Frame { version, composition, frame, scale, format, hidden }) => {
+            serve_frame(stream, keep, shared, &FrameRequest { version, composition, frame, scale, format, hidden })
+        }
+        other => answer(stream, keep, shared, other.and_then(|target| body_for(target, head.range.as_deref(), shared))),
+    }
+}
+
+fn serve_frame(stream: &mut TcpStream, keep: bool, shared: &Shared, request: &FrameRequest) -> io::Result<bool> {
+    let content_type = match request.format {
+        Format::Png => "image/png",
+        Format::Jpeg => "image/jpeg",
+    };
+    // why: Chrome logs a frame with no response or a non-2xx status as a console error, so both answer 204.
+    match frame_bytes(shared, request) {
+        Reply::Frame(data) => answer(
+            stream,
+            keep,
+            shared,
+            Ok(Body {
+                status: 200,
+                headers: vec![
+                    ("Content-Type", content_type.into()),
+                    ("Cache-Control", "max-age=3600, immutable".into()),
+                ],
+                data,
+            }),
+        ),
+        Reply::Refused(failure) if cut_by_rebuild(shared, &failure) => answer(
+            stream,
+            keep,
+            shared,
+            Ok(Body {
+                status: 204,
+                headers: vec![("Cache-Control", "no-store".into()), ("Retry-After", "1".into())],
+                data: Arc::default(),
+            }),
+        ),
+        Reply::Refused(failure) => answer(stream, keep, shared, Err(failure)),
+        Reply::Superseded => answer(
+            stream,
+            keep,
+            shared,
+            Ok(Body { status: 204, headers: vec![("Cache-Control", "no-store".into())], data: Arc::default() }),
+        ),
+    }
+}
+
+fn cut_by_rebuild(shared: &Shared, failure: &Failure) -> bool {
+    !shared.stop.is_cancelled() && matches!(failure.status, 410 | 503)
 }
 
 fn answer(stream: &mut TcpStream, keep: bool, shared: &Shared, result: Result<Body, Failure>) -> io::Result<bool> {
@@ -1319,21 +1506,7 @@ fn body_for(target: Target, range: Option<&str>, shared: &Shared) -> Result<Body
     match target {
         Target::Page => Ok(text_body("text/html; charset=utf-8", PAGE.as_bytes().to_vec())),
         Target::State => Ok(text_body("application/json", state_json(shared).to_string().into_bytes())),
-        Target::Frame { version, composition, frame, scale, format } => {
-            let data = frame_bytes(shared, &FrameRequest { version, composition, frame, scale, format })?;
-            let content_type = match format {
-                Format::Png => "image/png",
-                Format::Jpeg => "image/jpeg",
-            };
-            Ok(Body {
-                status: 200,
-                headers: vec![
-                    ("Content-Type", content_type.into()),
-                    ("Cache-Control", "max-age=3600, immutable".into()),
-                ],
-                data,
-            })
-        }
+        Target::Frame { .. } => unreachable!("respond serves frames with the connection in hand"),
         Target::Timeline { version, composition } => timeline_body(shared, version, &composition),
         Target::Audio { version, composition, format } => audio_body(shared, version, &composition, format, range),
         Target::Waveform { version, composition, buckets } => waveform_body(shared, version, &composition, buckets),
@@ -1352,10 +1525,60 @@ fn body_for(target: Target, range: Option<&str>, shared: &Shared) -> Result<Body
                 }
                 None => selected_composition(shared),
             };
-            Ok(json_body(200, &edits_json_locked(&lock(&shared.studio), composition)))
+            Ok(json_body(200, &edits_json(shared, composition)))
         }
         Target::CheckStatus => Ok(json_body(200, &lock(&shared.check).json())),
+        Target::Assets => Ok(json_body(200, &assets_json(&shared.root))),
+        Target::Font(family) => match studio_edits::bundled_font(&family) {
+            Some(bytes) => Ok(Body {
+                status: 200,
+                headers: vec![
+                    ("Content-Type", "font/ttf".into()),
+                    ("Cache-Control", format!("max-age=3600, immutable, version={}", lock(&shared.state).version)),
+                ],
+                data: Arc::new(bytes.to_vec()),
+            }),
+            None => Err(Failure::new(404, ERR_NOT_FOUND, format!("no bundled font named {family}"))),
+        },
     }
+}
+
+fn assets_json(root: &Path) -> Value {
+    let mut images = Vec::new();
+    let mut queue = vec![(root.to_path_buf(), 0usize)];
+    while let Some((directory, depth)) = queue.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.starts_with('.') || ASSET_SKIP.contains(&name) || kind.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if kind.is_dir() {
+                if depth < MAX_ASSET_DEPTH {
+                    queue.push((path, depth + 1));
+                }
+            } else if is_image_name(name)
+                && let Ok(metadata) = entry.metadata()
+            {
+                images.push(json!({ "path": relative_posix(&path, root), "bytes": metadata.len() }));
+            }
+        }
+    }
+    images.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    images.truncate(MAX_ASSETS);
+    json!({ "images": images })
+}
+
+fn is_image_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, extension)| ASSET_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
+}
+
+fn relative_posix(path: &Path, root: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
 fn text_body(content_type: &str, data: Vec<u8>) -> Body {
@@ -1383,7 +1606,7 @@ fn state_json(shared: &Shared) -> Value {
             })
         })
         .collect();
-    let (console_total, console) = crate::app_log::recent_lines();
+    let (console_total, console) = console_json(shared, state.version);
     json!({
         "version": state.version,
         "entry": shared.entry.display().to_string(),
@@ -1394,9 +1617,11 @@ fn state_json(shared: &Shared) -> Value {
         "selected": selected_in(&state, shared.composition.as_deref()),
         "error": state.error.as_ref().map(error_json),
         "props": state.props.clone(),
+        "propsSource": lock(&shared.props_source).clone(),
         "consoleTotal": console_total,
         "console": console,
         "editsVersion": shared.edits_version.load(Ordering::SeqCst),
+        "fonts": studio_edits::fonts(),
     })
 }
 
@@ -1476,6 +1701,10 @@ struct RenderTask {
     serial: u64,
     state: &'static str,
     codec: &'static str,
+    preset: Option<&'static str>,
+    crf: Option<u8>,
+    muted: bool,
+    scale: Option<f32>,
     frame: u32,
     total: u32,
     output: String,
@@ -1494,6 +1723,10 @@ impl RenderTask {
             "id": self.serial,
             "state": if self.state.is_empty() { "idle" } else { self.state },
             "codec": self.codec,
+            "preset": self.preset,
+            "crf": self.crf,
+            "muted": self.muted,
+            "scale": self.scale,
             "frame": self.frame,
             "total": self.total,
             "output": self.output,
@@ -1504,6 +1737,23 @@ impl RenderTask {
 }
 
 type RenderCodec = (&'static str, Codec, &'static [&'static str]);
+
+const RENDER_PRESETS: [nsh_media::Preset; 9] = [
+    nsh_media::Preset::UltraFast,
+    nsh_media::Preset::SuperFast,
+    nsh_media::Preset::VeryFast,
+    nsh_media::Preset::Faster,
+    nsh_media::Preset::Fast,
+    nsh_media::Preset::Medium,
+    nsh_media::Preset::Slow,
+    nsh_media::Preset::Slower,
+    nsh_media::Preset::VerySlow,
+];
+const PRESET_NAMES: &str = "ultrafast, superfast, veryfast, faster, fast, medium, slow, slower or veryslow";
+
+fn takes_preset(codec: Codec) -> bool {
+    matches!(codec, Codec::H264 | Codec::Hevc | Codec::Vp9 | Codec::Av1)
+}
 
 const RENDER_CODECS: [RenderCodec; 5] = [
     ("h264", Codec::H264, &["mp4", "mov", "mkv"]),
@@ -1531,26 +1781,91 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
     if !extension.as_deref().is_some_and(|ext| extensions.contains(&ext)) {
         return Err(bad(format!("a {codec_name} render is written as .{}", extensions.join(", ."))));
     }
+    let size = match (field("width"), field("height")) {
+        (None, None) => None,
+        (Some(width), Some(height)) => {
+            let pixel = |value: &Value, name: &str| {
+                value
+                    .as_u64()
+                    .and_then(|side| u32::try_from(side).ok())
+                    .filter(|side| side % 2 == 0 && (MIN_FRAME_SIDE..=MAX_FRAME_SIDE).contains(side))
+                    .ok_or_else(|| {
+                        bad(format!(
+                            "{name} must be an even number of pixels from {MIN_FRAME_SIDE} to {MAX_FRAME_SIDE}"
+                        ))
+                    })
+            };
+            Some((pixel(width, "width")?, pixel(height, "height")?))
+        }
+        _ => return Err(bad("a render sends width and height together, or neither".into())),
+    };
     let scale = match field("scale") {
-        None => 1.0,
-        Some(value) => value
-            .as_f64()
-            .map(|scale| scale as f32)
-            .filter(|scale| scale.is_finite() && *scale > 0.0 && *scale <= MAX_SCALE)
-            .ok_or_else(|| bad(format!("scale must be above 0 and at most {MAX_SCALE}")))?,
+        None => None,
+        Some(value) => Some(
+            value
+                .as_f64()
+                .map(|scale| scale as f32)
+                .filter(|scale| scale.is_finite() && *scale > 0.0 && *scale <= MAX_SCALE)
+                .ok_or_else(|| bad(format!("scale must be above 0 and at most {MAX_SCALE}")))?,
+        ),
     };
     let draft = field("draft").and_then(Value::as_bool).unwrap_or(false);
+    let preset = match field("preset") {
+        None => None,
+        Some(value) => {
+            let name = value.as_str().ok_or_else(|| bad(format!("preset must be {PRESET_NAMES}")))?;
+            Some(
+                RENDER_PRESETS
+                    .iter()
+                    .copied()
+                    .find(|preset| preset.name() == name)
+                    .ok_or_else(|| bad(format!("preset must be {PRESET_NAMES}, not {name}")))?,
+            )
+        }
+    };
+    let crf = match field("crf") {
+        None => None,
+        Some(value) => Some(
+            u8::try_from(
+                value
+                    .as_u64()
+                    .filter(|crf| *crf <= 51)
+                    .ok_or_else(|| bad("crf must be a whole number from 0 to 51".to_owned()))?,
+            )
+            .expect("at most 51"),
+        ),
+    };
+    for name in ["muted", "overwrite"] {
+        if field(name).is_some_and(|value| !value.is_boolean()) {
+            return Err(bad(format!("{name} must be true or false")));
+        }
+    }
+    let (preset, crf) = if takes_preset(codec) { (preset, crf) } else { (None, None) };
+    let muted = field("muted").and_then(Value::as_bool).unwrap_or(false);
+    let overwrite = field("overwrite").and_then(Value::as_bool).unwrap_or(false);
     let props = match field("props") {
         Some(props) if props.is_object() => Some(props.clone()),
         Some(_) => return Err(bad("the render's props must be a JSON object".into())),
         None => lock(&shared.state).props.clone(),
     };
-    let duration = lock(&shared.state)
+    let meta = lock(&shared.state)
         .compositions
         .iter()
         .find(|meta| meta.id == composition)
-        .map(|meta| meta.duration_in_frames)
+        .cloned()
         .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")))?;
+    let duration = meta.duration_in_frames;
+    let scale = match (scale, size) {
+        (None, None) => 1.0,
+        (Some(scale), None) => scale,
+        (Some(_), Some(_)) => return Err(bad("a render sends scale, or width and height, not both".into())),
+        (None, Some((width, height))) => render::size_scale(width, height, &meta).ok_or_else(|| {
+            bad(format!(
+                "{width}x{height} has different proportions from the composition's {}x{}; send a size with the same proportions, or send scale",
+                meta.width, meta.height
+            ))
+        })?,
+    };
     let frames = match field("frames") {
         None => None,
         Some(range) => {
@@ -1571,6 +1886,9 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
         return Err(Failure::new(409, ERR_BUSY, "a render is already running"));
     }
     let path = project_path(&shared.root, output)?;
+    if path.exists() && !overwrite {
+        return Err(Failure::new(409, ERR_BUSY, "the output exists; send overwrite: true to replace it"));
+    }
     let cancel = Cancel::new();
     let mut job = RenderJob::new(&shared.entry, &path);
     job.composition = Some(composition.to_owned());
@@ -1582,7 +1900,10 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
     job.system_fonts = shared.system_fonts;
     job.extensions = shared.extensions.clone();
     job.renderer = shared.renderer;
+    job.crf = crf;
     job.encoding.draft = draft;
+    job.encoding.preset = preset;
+    job.encoding.muted = muted;
     job.studio = studio;
     job.cancel = cancel.clone();
     let serial = task.serial + 1;
@@ -1597,6 +1918,10 @@ fn start_render(shared: &Shared, text: &str) -> Result<Body, Failure> {
         serial,
         state: "running",
         codec: codec_name,
+        preset: preset.map(nsh_media::Preset::name),
+        crf,
+        muted,
+        scale: Some(scale),
         frame: 0,
         total: frames.map_or(duration, FrameRange::count),
         output: output.to_owned(),
@@ -1652,10 +1977,59 @@ fn cancel_render(shared: &Shared) -> Body {
     json_body(202, &task.json())
 }
 
+fn cancel_check(shared: &Shared) -> Body {
+    let mut task = lock(&shared.check);
+    if task.running() {
+        task.serial += 1;
+        task.state = "cancelled";
+    }
+    json_body(202, &task.json())
+}
+
 type FileAnswer = (File, u64, Vec<(&'static str, String)>);
 
+#[derive(Default)]
+struct Inspections {
+    clock: u64,
+    frames: BTreeMap<FrameOf, (Arc<Vec<Node>>, u64)>,
+}
+
+impl Inspections {
+    fn get(&mut self, key: &FrameOf) -> Option<Arc<Vec<Node>>> {
+        let (nodes, stamp) = self.frames.get_mut(key)?;
+        self.clock += 1;
+        *stamp = self.clock;
+        Some(nodes.clone())
+    }
+
+    fn insert(&mut self, key: FrameOf, nodes: Arc<Vec<Node>>) {
+        if self.frames.len() >= MAX_INSPECTIONS && !self.frames.contains_key(&key) {
+            let oldest = self.frames.iter().min_by_key(|(_, (_, stamp))| *stamp).map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.frames.remove(&oldest);
+            }
+        }
+        self.clock += 1;
+        self.frames.insert(key, (nodes, self.clock));
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+    }
+}
+
+fn with_text_engine<T>(shared: &Shared, measure: impl FnOnce(&SkiaTextEngine) -> T) -> T {
+    let fonts = lock(&shared.fonts).clone().unwrap_or_else(|| Arc::new(FontRegistry::new(shared.system_fonts)));
+    measure(&SkiaTextEngine::with_fonts(fonts).warnings(false))
+}
+
+#[derive(Default)]
+struct CompositionHistory {
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
+}
+
 struct HistoryEntry {
-    composition: String,
     document: EditDocument,
     label: Option<String>,
     coalesce: Option<String>,
@@ -1667,27 +2041,28 @@ struct Saved {
     relative: String,
 }
 
+#[derive(Default)]
 struct StudioState {
     documents: BTreeMap<String, Arc<EditDocument>>,
+    history: BTreeMap<String, CompositionHistory>,
     version: u64,
-    undo: Vec<HistoryEntry>,
-    redo: Vec<HistoryEntry>,
     saved: Option<Saved>,
+    saved_documents: BTreeMap<String, Value>,
     error: Option<String>,
     pending: Option<(PathBuf, String)>,
 }
 
+fn saved_snapshot<'a>(documents: impl IntoIterator<Item = (&'a String, &'a EditDocument)>) -> BTreeMap<String, Value> {
+    documents
+        .into_iter()
+        .filter(|(_, document)| !document.is_empty())
+        .map(|(id, document)| (id.clone(), document.to_value()))
+        .collect()
+}
+
 impl StudioState {
     fn new(entry: &Path) -> Self {
-        let mut state = Self {
-            documents: BTreeMap::new(),
-            version: 0,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            saved: None,
-            error: None,
-            pending: None,
-        };
+        let mut state = Self::default();
         match studio_edits::sidecar_path(entry) {
             Ok(path) if path.is_file() => match std::fs::read_to_string(&path) {
                 Ok(text) => state.pending = Some((path, text)),
@@ -1697,6 +2072,10 @@ impl StudioState {
             Err(error) => state.error = Some(error.to_string()),
         }
         state
+    }
+
+    fn dirty(&self) -> bool {
+        saved_snapshot(self.documents.iter().map(|(id, document)| (id, document.as_ref()))) != self.saved_documents
     }
 }
 
@@ -1725,8 +2104,12 @@ fn load_sidecar(shared: &Shared, compositions: &[CompositionMeta]) {
     let saved = || {
         relative_to_root(&shared.root, &path).map(|relative| Saved { version: 0, path: path.clone(), relative }).ok()
     };
-    match EditDocument::read_sidecar(&text, |id| fps.get(id).copied().unwrap_or(30.0)) {
+    let root = studio_edits::project_root(&shared.entry);
+    match EditDocument::read_sidecar(&text, |id| fps.get(id).copied().unwrap_or(30.0))
+        .and_then(|documents| check_sidecar_images(&documents, &root))
+    {
         Ok(documents) => {
+            studio.saved_documents = saved_snapshot(documents.iter());
             studio.documents = documents.into_iter().map(|(id, document)| (id, Arc::new(document))).collect();
             studio.saved = saved();
         }
@@ -1734,28 +2117,103 @@ fn load_sidecar(shared: &Shared, compositions: &[CompositionMeta]) {
     }
 }
 
-fn edits_json_locked(studio: &StudioState, composition: Option<String>) -> Value {
+fn check_sidecar_images(
+    documents: &BTreeMap<String, EditDocument>,
+    root: &Path,
+) -> Result<BTreeMap<String, EditDocument>, String> {
+    for (id, document) in documents {
+        studio_edits::check_images(document, root).map_err(|error| format!("{id}: {error}"))?;
+    }
+    Ok(documents.clone())
+}
+
+fn history_of<'a>(studio: &'a mut StudioState, composition: &str) -> &'a mut CompositionHistory {
+    studio.history.entry(composition.to_owned()).or_default()
+}
+
+fn edits_json(shared: &Shared, composition: Option<String>) -> Value {
+    let known: BTreeSet<String> = lock(&shared.state).compositions.iter().map(|meta| meta.id.clone()).collect();
+    let studio = lock(&shared.studio);
+    let orphaned: Vec<&String> = studio.documents.keys().filter(|id| !known.contains(*id)).collect();
+    let history = composition.as_ref().and_then(|id| studio.history.get(id));
+    let stack = |entries: &[HistoryEntry]| -> Vec<Value> {
+        entries.iter().map(|entry| json!({ "label": entry.label, "composition": composition })).collect()
+    };
+    let entries = history.map_or_else(Vec::new, |history| stack(&history.undo));
+    let redo_entries = history.map_or_else(Vec::new, |history| stack(&history.redo));
+    let measured: BTreeMap<String, Value> = composition
+        .as_ref()
+        .and_then(|id| studio.documents.get(id))
+        .map(|document| {
+            let sizes = with_text_engine(shared, |engine| studio_edits::measured(document, engine));
+            sizes
+                .iter()
+                .map(|(id, (width, height))| {
+                    (
+                        id.clone(),
+                        json!({ "width": (width * 100.0).round() / 100.0, "height": (height * 100.0).round() / 100.0 }),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let document = composition
         .as_ref()
         .and_then(|id| studio.documents.get(id))
         .map_or_else(|| json!({ "layers": [] }), |document| document.to_value());
+    let studio_error = studio.error.clone().or_else(|| {
+        composition
+            .as_ref()
+            .and_then(|id| studio.documents.get(id))
+            .and_then(|document| studio_edits::missing_images(document, &shared.images).into_iter().next())
+            .map(|missing| missing.message)
+    });
     json!({
         "version": studio.version,
         "composition": composition,
         "document": document,
         "history": {
-            "undo": studio.undo.len(),
-            "redo": studio.redo.len(),
-            "label": studio.undo.last().and_then(|entry| entry.label.clone()),
+            "undo": history.map_or(0, |history| history.undo.len()),
+            "redo": history.map_or(0, |history| history.redo.len()),
+            "label": history.and_then(|history| history.undo.last()).and_then(|entry| entry.label.clone()),
+            "redoLabel": history.and_then(|history| history.redo.last()).and_then(|entry| entry.label.clone()),
+            "entries": entries,
+            "redoEntries": redo_entries,
         },
         "saved": studio.saved.as_ref().map(|saved| json!({
             "version": saved.version,
             "path": saved.path.display().to_string(),
             "relative": saved.relative,
         })),
-        "dirty": studio.version != studio.saved.as_ref().map_or(0, |saved| saved.version),
-        "studioError": studio.error,
+        "dirty": studio.dirty(),
+        "studioError": studio_error,
+        "orphaned": orphaned,
+        "measured": measured,
     })
+}
+
+fn requested_composition(shared: &Shared, request: &Value) -> Result<String, Failure> {
+    let bad = |message: String| edit_failure(message);
+    let composition = match request.get("composition") {
+        None | Some(Value::Null) => selected_composition(shared),
+        Some(Value::String(id)) => Some(id.clone()),
+        Some(_) => return Err(bad("composition must be a string".into())),
+    }
+    .ok_or_else(|| bad("no composition is selected".into()))?;
+    if composition_of(shared, &composition).is_none() {
+        return Err(Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")));
+    }
+    Ok(composition)
+}
+
+fn json_request(text: &str, what: &str) -> Result<Value, Failure> {
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(text)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| edit_failure(format!("{what} is a JSON object")))
 }
 
 fn set_document(studio: &mut StudioState, composition: &str, document: EditDocument) {
@@ -1794,13 +2252,17 @@ fn post_edit(shared: &Shared, text: &str) -> Result<Body, Failure> {
         .and_then(Value::as_str)
         .ok_or_else(|| bad("an edit names its composition".to_owned()))?
         .to_owned();
-    let meta = composition_of(shared, &composition)
-        .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")))?;
+    let meta = composition_of(shared, &composition);
     let document = EditDocument::from_value(
         request.get("document").ok_or_else(|| bad("an edit carries a document".to_owned()))?,
-        meta.fps,
+        meta.as_ref().map_or(30.0, |meta| meta.fps),
     )
     .map_err(|message| bad(format!("{message} (composition {composition})")))?;
+    studio_edits::check_images(&document, &shared.root)
+        .map_err(|message| bad(format!("{message} (composition {composition})")))?;
+    if meta.is_none() {
+        return forget_orphan(shared, &composition, document);
+    }
     let label = match request.get("label") {
         None | Some(Value::Null) => None,
         Some(Value::String(label)) if label.chars().count() <= 80 => Some(label.clone()),
@@ -1808,53 +2270,79 @@ fn post_edit(shared: &Shared, text: &str) -> Result<Body, Failure> {
     };
     let coalesce = match request.get("coalesce") {
         None | Some(Value::Null) => None,
-        Some(Value::String(key)) => Some(key.clone()),
+        Some(Value::String(key)) if key.chars().count() <= MAX_COALESCE => Some(key.clone()),
+        Some(Value::String(_)) => {
+            return Err(bad(format!("coalesce must be a string of at most {MAX_COALESCE} characters")));
+        }
         Some(_) => return Err(bad("coalesce must be a string".to_owned())),
     };
     let mut studio = lock(&shared.studio);
     let previous = studio.documents.get(&composition).cloned();
     if previous.as_deref() == Some(&document) || previous.is_none() && document.is_empty() {
-        return Ok(json_body(200, &edits_json_locked(&studio, Some(composition))));
+        drop(studio);
+        return Ok(json_body(200, &edits_json(shared, Some(composition))));
     }
-    // why: a dragged control posts many documents under one key, which must undo as a single step.
     let coalesces = coalesce.is_some()
-        && studio.undo.last().is_some_and(|entry| entry.composition == composition && entry.coalesce == coalesce);
+        && history_of(&mut studio, &composition).undo.last().is_some_and(|entry| entry.coalesce == coalesce);
     if !coalesces {
-        studio.undo.push(HistoryEntry {
-            composition: composition.clone(),
+        let history = history_of(&mut studio, &composition);
+        history.undo.push(HistoryEntry {
             document: previous.map_or_else(EditDocument::default, |document| (*document).clone()),
             label,
             coalesce,
         });
-        if studio.undo.len() > MAX_UNDO {
-            studio.undo.remove(0);
+        if history.undo.len() > MAX_UNDO {
+            history.undo.remove(0);
         }
     }
-    studio.redo.clear();
+    history_of(&mut studio, &composition).redo.clear();
     set_document(&mut studio, &composition, document);
     bump_edits(shared, studio);
-    Ok(json_body(200, &edits_json_locked(&lock(&shared.studio), Some(composition))))
+    Ok(json_body(200, &edits_json(shared, Some(composition))))
 }
 
-fn walk_history(shared: &Shared, back: bool) -> Body {
-    let current = selected_composition(shared);
+fn forget_orphan(shared: &Shared, composition: &str, document: EditDocument) -> Result<Body, Failure> {
+    if !document.is_empty() {
+        return Err(Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")));
+    }
     let mut studio = lock(&shared.studio);
-    let entry = if back { studio.undo.pop() } else { studio.redo.pop() };
+    if studio.documents.remove(composition).is_some() {
+        bump_edits(shared, studio);
+    } else {
+        drop(studio);
+    }
+    Ok(json_body(200, &edits_json(shared, Some(composition.to_owned()))))
+}
+
+fn walk_history(shared: &Shared, back: bool, text: &str) -> Result<Body, Failure> {
+    let request = json_request(text, "an undo or redo")?;
+    for key in request.as_object().expect("an object").keys() {
+        if key != "composition" {
+            return Err(edit_failure(format!("{key} is not a field of an undo or redo")));
+        }
+    }
+    let composition = requested_composition(shared, &request)?;
+    let mut studio = lock(&shared.studio);
+    let entry = { history_of(&mut studio, &composition).undo_or_redo(back).pop() };
     let Some(entry) = entry else {
-        return json_body(200, &edits_json_locked(&studio, current));
+        drop(studio);
+        return Ok(json_body(200, &edits_json(shared, Some(composition))));
     };
-    let document = studio.documents.get(&entry.composition).cloned();
-    let target = if back { &mut studio.redo } else { &mut studio.undo };
-    target.push(HistoryEntry {
-        composition: entry.composition.clone(),
-        document: document.map_or_else(EditDocument::default, |document| (*document).clone()),
-        label: entry.label.clone(),
+    let document = studio.documents.get(&composition).map(|document| (**document).clone());
+    history_of(&mut studio, &composition).undo_or_redo(!back).push(HistoryEntry {
+        document: document.unwrap_or_default(),
+        label: entry.label,
         coalesce: None,
     });
-    let composition = entry.composition.clone();
     set_document(&mut studio, &composition, entry.document);
     bump_edits(shared, studio);
-    json_body(200, &edits_json_locked(&lock(&shared.studio), current))
+    Ok(json_body(200, &edits_json(shared, Some(composition))))
+}
+
+impl CompositionHistory {
+    fn undo_or_redo(&mut self, back: bool) -> &mut Vec<HistoryEntry> {
+        if back { &mut self.undo } else { &mut self.redo }
+    }
 }
 
 fn save_edits(shared: &Shared) -> Result<Body, Failure> {
@@ -1874,22 +2362,25 @@ fn save_edits(shared: &Shared) -> Result<Body, Failure> {
     json.push('\n');
     std::fs::write(&path, json)
         .map_err(|error| Failure::new(500, ERR_UNAVAILABLE, format!("writing {}: {error}", path.display())))?;
-    lock(&shared.studio).saved = Some(Saved { version, path: path.clone(), relative: relative.clone() });
+    let mut studio = lock(&shared.studio);
+    studio.saved = Some(Saved { version, path: path.clone(), relative: relative.clone() });
+    studio.saved_documents = saved_snapshot(documents.iter());
     Ok(json_body(200, &json!({ "path": path.display().to_string(), "relative": relative, "version": version })))
 }
 
 fn export_tsx(shared: &Shared, text: &str) -> Result<Body, Failure> {
     let bad = |message: String| edit_failure(message);
     let request: Value = serde_json::from_str(text).map_err(|error| bad(format!("the export is not JSON: {error}")))?;
-    let fields = request.as_object().ok_or_else(|| bad("the export request is a JSON object".to_owned()))?;
-    for key in fields.keys() {
-        if key != "document" {
+    if !request.is_object() {
+        return Err(bad("the export request is a JSON object".to_owned()));
+    }
+    for key in request.as_object().expect("an object").keys() {
+        if !matches!(key.as_str(), "composition" | "document") {
             return Err(bad(format!("{key} is not an export field")));
         }
     }
-    let composition = selected_composition(shared).ok_or_else(|| bad("no composition is selected".to_owned()))?;
-    let meta = composition_of(shared, &composition)
-        .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {composition}")))?;
+    let composition = requested_composition(shared, &request)?;
+    let meta = composition_of(shared, &composition).expect("a known composition");
     let document = match request.get("document") {
         None | Some(Value::Null) => lock(&shared.studio)
             .documents
@@ -1897,12 +2388,13 @@ fn export_tsx(shared: &Shared, text: &str) -> Result<Body, Failure> {
             .map_or_else(EditDocument::default, |document| (**document).clone()),
         Some(value) => EditDocument::from_value(value, meta.fps).map_err(edit_failure)?,
     };
-    let tsx = studio_edits::to_tsx(&document, meta.width, meta.height);
+    let tsx = with_text_engine(shared, |engine| studio_edits::to_tsx(&document, meta.width, meta.height, engine));
     Ok(json_body(200, &json!({ "tsx": tsx })))
 }
 
 #[derive(Default)]
 struct CheckTask {
+    serial: u64,
     state: &'static str,
     composition: Option<String>,
     frames: u32,
@@ -1970,19 +2462,22 @@ fn start_check(shared: &Shared, text: &str) -> Result<Body, Failure> {
     if task.running() {
         return Err(Failure::new(409, ERR_BUSY, "a check is already running"));
     }
+    let serial = task.serial + 1;
     let mut source = crate::review::Source::new(shared.entry.clone());
     source.composition = Some(composition.clone());
     source.props = lock(&shared.state).props.clone();
     source.extensions = shared.extensions.clone();
     source.system_fonts = shared.system_fonts;
     source.renderer = shared.renderer;
+    source.studio =
+        lock(&shared.studio).documents.get(&composition).map(|document| (composition.clone(), (**document).clone()));
     let options = crate::review::CheckOptions { every, safe_area, caption_zone, ..Default::default() };
-    *task = CheckTask { state: "running", composition: Some(composition), ..Default::default() };
+    *task = CheckTask { serial, state: "running", composition: Some(composition), ..Default::default() };
     let status = shared.check.clone();
     let handle = match thread::Builder::new()
         .name("nsh-motion-exact-check".into())
         .stack_size(crate::render::ENGINE_STACK_BYTES)
-        .spawn(move || run_check(source, options, status))
+        .spawn(move || run_check(source, options, status, serial))
     {
         Ok(handle) => handle,
         Err(error) => {
@@ -1998,10 +2493,17 @@ fn start_check(shared: &Shared, text: &str) -> Result<Body, Failure> {
     Ok(json_body(202, &reply))
 }
 
-fn run_check(source: crate::review::Source, options: crate::review::CheckOptions, status: Arc<Mutex<CheckTask>>) {
-    // why: the task is locked only once the check is over, so a second POST sees "running" instead of waiting.
+fn run_check(
+    source: crate::review::Source,
+    options: crate::review::CheckOptions,
+    status: Arc<Mutex<CheckTask>>,
+    serial: u64,
+) {
     let report = crate::review::check_with(&source, &options);
     let mut task = lock(&status);
+    if task.serial != serial {
+        return;
+    }
     match report {
         Ok(report) => {
             let mut findings: Vec<Value> = report
@@ -2081,15 +2583,6 @@ fn render_file(shared: &Shared, id: Option<&str>) -> Result<FileAnswer, Failure>
     Ok((file, len, headers))
 }
 
-fn project_root(entry: &Path) -> PathBuf {
-    let directory = if entry.is_dir() {
-        entry
-    } else {
-        entry.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
-    };
-    directory.canonicalize().unwrap_or_else(|_| directory.to_path_buf())
-}
-
 fn relative_to_root(root: &Path, file: &Path) -> Result<String, Failure> {
     let outside = || {
         Failure::new(403, ERR_OUTSIDE_PROJECT, format!("{} is outside the project {}", file.display(), root.display()))
@@ -2109,6 +2602,10 @@ fn relative_to_root(root: &Path, file: &Path) -> Result<String, Failure> {
     real.extend(rest.into_iter().rev());
     let relative = real.strip_prefix(root).map_err(|_| outside())?;
     relative.to_str().map(|text| text.replace('\\', "/")).ok_or_else(outside)
+}
+
+fn props_source_name(root: &Path, file: &Path) -> String {
+    relative_to_root(root, file).unwrap_or_else(|_| file.display().to_string().replace('\\', "/"))
 }
 
 fn save_props(shared: &Shared, text: &str) -> Result<Body, Failure> {
@@ -2187,11 +2684,12 @@ fn post_body(shared: &Shared, path: &str, text: &str) -> Result<Body, Failure> {
         "/api/render" => start_render(shared, text),
         "/api/render/cancel" => Ok(cancel_render(shared)),
         "/api/edits" => post_edit(shared, text),
-        "/api/edits/undo" => Ok(walk_history(shared, true)),
-        "/api/edits/redo" => Ok(walk_history(shared, false)),
+        "/api/edits/undo" => walk_history(shared, true, text),
+        "/api/edits/redo" => walk_history(shared, false, text),
         "/api/edits/save" => save_edits(shared),
         "/api/edits/export-tsx" => export_tsx(shared, text),
         "/api/check" => start_check(shared, text),
+        "/api/check/cancel" => Ok(cancel_check(shared)),
         _ => Err(Failure::new(404, ERR_NOT_FOUND, format!("no route for {path}"))),
     }
 }
@@ -2303,17 +2801,13 @@ fn inspect_body(
         ));
     }
     let key = (version, composition.to_owned(), frame);
-    let cached = lock(&shared.inspections).get(&key).cloned();
+    let cached = lock(&shared.inspections).get(&key);
     let nodes = match cached {
         Some(nodes) => nodes,
         None => {
             let nodes = Arc::new(inspect_frame(shared, version, composition, frame, build)?);
             if is_current(shared, version) {
-                let mut inspections = lock(&shared.inspections);
-                if inspections.len() >= MAX_INSPECTIONS {
-                    inspections.clear();
-                }
-                inspections.insert(key, nodes.clone());
+                lock(&shared.inspections).insert(key, nodes.clone());
             }
             nodes
         }
@@ -2702,30 +3196,15 @@ struct FrameRequest {
     frame: u32,
     scale: f32,
     format: Format,
+    hidden: Vec<String>,
 }
 
-fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, Failure> {
-    let (bundle, props, (duration, width, height)) = {
-        let state = lock(&shared.state);
-        if request.version != state.version {
-            return Err(Failure::new(410, ERR_STALE, format!("version {} is no longer current", request.version)));
-        }
-        let meta = state
-            .compositions
-            .iter()
-            .find(|meta| meta.id == request.composition)
-            .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {}", request.composition)))?;
-        if request.frame >= meta.duration_in_frames {
-            return Err(Failure::new(
-                404,
-                ERR_FRAME_RANGE,
-                format!("frame {} is outside the {} frames of {}", request.frame, meta.duration_in_frames, meta.id),
-            ));
-        }
-        let bundle =
-            state.bundle.clone().ok_or_else(|| Failure::new(503, ERR_UNAVAILABLE, "no build has succeeded yet"))?;
-        (bundle, state.props.clone(), (meta.duration_in_frames, meta.width, meta.height))
+fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Reply {
+    let source = match frame_source(shared, request) {
+        Ok(source) => source,
+        Err(failure) => return Reply::Refused(failure),
     };
+    let hidden = frame_hidden(shared, &request.composition, &request.hidden);
     let key = FrameKey {
         version: request.version,
         composition: request.composition.clone(),
@@ -2733,30 +3212,86 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Result<Arc<Vec<u8>>, 
         scale: request.scale.to_bits(),
         format: request.format,
         edits: shared.edits_version.load(Ordering::SeqCst),
+        hidden: Arc::from(hidden.join(",").as_str()),
     };
     if let Some(bytes) = lock(&shared.cache).get(&key) {
-        return Ok(bytes);
+        return Reply::Frame(bytes);
     }
+    let hidden = key.hidden.clone();
     let mut attempt = 0;
     loop {
         let (reply, answer) = mpsc::sync_channel(1);
-        let (queue, id) = stage_for(
+        let (queue, id) = match stage_for(
             shared,
             request.version,
             &request.composition,
-            bundle.clone(),
-            props.clone(),
-            (duration, width, height),
-        )?;
-        match queue.send(Request { frame: request.frame, scale: request.scale, format: request.format, reply }) {
-            Ok(()) => return answer.recv().map_err(|_| stage_stopped())?,
+            source.bundle.clone(),
+            source.props.clone(),
+            (source.duration, source.size.0, source.size.1),
+        ) {
+            Ok(stage) => stage,
+            Err(failure) => return Reply::Refused(failure),
+        };
+        match queue.send(Request {
+            frame: request.frame,
+            scale: request.scale,
+            format: request.format,
+            hidden: hidden.clone(),
+            reply,
+        }) {
+            Ok(()) => return answer.recv().unwrap_or_else(|_| Reply::Refused(stage_stopped())),
             Err(_) if attempt == 0 => {
                 remove_stage(shared, &request.composition, id);
                 attempt += 1;
             }
-            Err(_) => return Err(stage_stopped()),
+            Err(_) => return Reply::Refused(stage_stopped()),
         }
     }
+}
+
+struct FrameSource {
+    bundle: Arc<Bundle>,
+    props: Option<Value>,
+    duration: u32,
+    size: (u32, u32),
+}
+
+fn frame_hidden(shared: &Shared, composition: &str, hidden: &[String]) -> Vec<String> {
+    let document = lock(&shared.studio).documents.get(composition).cloned();
+    let mut ids = hidden.to_vec();
+    if let Some(document) = document {
+        ids.extend(studio_edits::missing_images(&document, &shared.images).into_iter().map(|missing| missing.id));
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+fn frame_source(shared: &Shared, request: &FrameRequest) -> Result<FrameSource, Failure> {
+    let state = lock(&shared.state);
+    if request.version != state.version {
+        return Err(stale(request.version));
+    }
+    let meta = state
+        .compositions
+        .iter()
+        .find(|meta| meta.id == request.composition)
+        .ok_or_else(|| Failure::new(404, ERR_NOT_FOUND, format!("no composition {}", request.composition)))?;
+    if request.frame >= meta.duration_in_frames {
+        return Err(Failure::new(
+            404,
+            ERR_FRAME_RANGE,
+            format!("frame {} is outside the {} frames of {}", request.frame, meta.duration_in_frames, meta.id),
+        ));
+    }
+    let bundle =
+        state.bundle.clone().ok_or_else(|| Failure::new(503, ERR_UNAVAILABLE, "no build has succeeded yet"))?;
+    Ok(FrameSource {
+        bundle,
+        props: state.props.clone(),
+        duration: meta.duration_in_frames,
+        size: (meta.width, meta.height),
+    })
 }
 
 fn remove_stage(shared: &Shared, composition: &str, id: u64) {
@@ -2801,8 +3336,10 @@ fn stage_for(
         decoders: decoders.clone(),
         system_fonts: shared.system_fonts,
         motion_blur: shared.motion_blur,
+        root: shared.root.clone(),
         studio: shared.studio.clone(),
         edits_version: shared.edits_version.clone(),
+        fonts: shared.fonts.clone(),
     };
     let handle = thread::Builder::new()
         .name(format!("nsh-motion-exact-stage-{composition}"))
@@ -2822,6 +3359,11 @@ struct FrameKey {
     scale: u32,
     format: Format,
     edits: u64,
+    hidden: Arc<str>,
+}
+
+fn hidden_ids(hidden: &str) -> Vec<String> {
+    if hidden.is_empty() { Vec::new() } else { hidden.split(',').map(str::to_owned).collect() }
 }
 
 struct FrameCache<K: Ord + Clone> {
@@ -2972,11 +3514,25 @@ fn stepped_bytes(stepped: &Stepped) -> usize {
     total
 }
 
+#[derive(Clone, Debug)]
+enum Reply {
+    Frame(Arc<Vec<u8>>),
+    Refused(Failure),
+    Superseded,
+}
+
 struct Request {
     frame: u32,
     scale: f32,
     format: Format,
-    reply: SyncSender<Result<Arc<Vec<u8>>, Failure>>,
+    hidden: Arc<str>,
+    reply: SyncSender<Reply>,
+}
+
+impl Request {
+    fn wants(&self, frame: u32, scale_bits: u32, format: Format, hidden: &Arc<str>) -> bool {
+        self.frame == frame && self.scale.to_bits() == scale_bits && self.format == format && self.hidden == *hidden
+    }
 }
 
 struct StageJob {
@@ -2986,8 +3542,10 @@ struct StageJob {
     version: u64,
     duration: u32,
     size: (f32, f32),
+    root: PathBuf,
     studio: Arc<Mutex<StudioState>>,
     edits_version: Arc<AtomicU64>,
+    fonts: Arc<Mutex<Option<Arc<FontRegistry>>>>,
     stop: Cancel,
     retired: Cancel,
     cache: Arc<Mutex<FrameCache<FrameKey>>>,
@@ -3006,21 +3564,14 @@ fn run_stage(job: StageJob) {
     let requests = worker.requests.take().expect("stage requests");
     let mut queue: Vec<Request> = Vec::new();
     while !worker.halted() {
-        queue.extend(requests.try_iter());
-        if let Some(request) = queue.pop() {
-            for older in queue.drain(..) {
-                let _ = older.reply.send(Err(Failure::new(503, ERR_SUPERSEDED, "a newer frame was asked for")));
-            }
-            let answer = worker.answer(&request, &requests, &mut queue);
-            let _ = request.reply.send(answer);
+        if serve_queued(&mut worker, &requests, &mut queue) {
             continue;
         }
         if worker.prefetch_due() {
             worker.prefetch_one(&requests, &mut queue);
             continue;
         }
-        if worker.checkpoint_due() {
-            worker.checkpoint_step(&requests, &mut queue);
+        if worker.build_checkpoints(&requests, &mut queue) {
             continue;
         }
         match requests.recv_timeout(IDLE_WAIT) {
@@ -3031,11 +3582,33 @@ fn run_stage(job: StageJob) {
     }
 }
 
-#[derive(Clone, Copy)]
+fn serve_queued(worker: &mut Worker, requests: &Receiver<Request>, queue: &mut Vec<Request>) -> bool {
+    queue.extend(requests.try_iter());
+    let Some(request) = queue.pop() else {
+        return false;
+    };
+    let mut twins = Vec::new();
+    for older in queue.drain(..) {
+        if older.wants(request.frame, request.scale.to_bits(), request.format, &request.hidden) {
+            twins.push(older);
+        } else {
+            let _ = older.reply.send(Reply::Superseded);
+        }
+    }
+    let answer = worker.answer(&request, requests, queue);
+    let _ = request.reply.send(answer.clone());
+    for twin in twins {
+        let _ = twin.reply.send(answer.clone());
+    }
+    true
+}
+
+#[derive(Clone)]
 struct Wanted {
     frame: u32,
     scale: f32,
     format: Format,
+    hidden: Arc<str>,
 }
 
 struct Engine {
@@ -3077,13 +3650,15 @@ impl Engine {
             },
             move || stop.is_cancelled() || retired.is_cancelled(),
         )?;
+        let fonts = stepper.fonts();
         let painter = FramePainter::new(
             &stepper.assets(),
-            stepper.fonts(),
+            fonts.clone(),
             worker.gpu.clone(),
             worker.images.clone(),
             worker.renderer,
         );
+        *lock(&worker.fonts) = Some(fonts);
         Ok(Self {
             scale_bits: scale.to_bits(),
             stepper,
@@ -3111,20 +3686,11 @@ impl Engine {
     }
 }
 
-// why: the overlay is merged after the stepped cache, so an edit repaints without stepping the engine again.
 fn paint_with(painter: &mut FramePainter, stepped: &Stepped, overlay: &DisplayList) -> Result<Frame, Error> {
     if overlay.is_empty() {
         return painter.paint(stepped);
     }
-    painter.paint(&stepped_with(stepped, overlay))
-}
-
-fn stepped_with(stepped: &Stepped, overlay: &DisplayList) -> Stepped {
-    Stepped {
-        key: stepped.key,
-        parts: stepped.parts.iter().map(|(list, weight)| (studio_edits::composite(list, overlay), *weight)).collect(),
-        total: stepped.total,
-    }
+    painter.paint(&studio_edits::stepped_with(stepped, overlay))
 }
 
 fn encode(frame: &Frame, format: Format) -> Result<Vec<u8>, Error> {
@@ -3150,6 +3716,8 @@ struct Worker {
     size: (f32, f32),
     studio: Arc<Mutex<StudioState>>,
     edits_version: Arc<AtomicU64>,
+    fonts: Arc<Mutex<Option<Arc<FontRegistry>>>>,
+    sources: ImageCache,
     overlay_engine: Option<(Arc<FontRegistry>, SkiaTextEngine)>,
     stop: Cancel,
     retired: Cancel,
@@ -3167,6 +3735,7 @@ struct Worker {
     stepped_cache: SteppedCache,
     cached_painter: Option<(Arc<FontRegistry>, FramePainter)>,
     last: Option<Wanted>,
+    answered_at: Option<Instant>,
     prefetch_next: u32,
     #[cfg(test)]
     stats: WorkerStats,
@@ -3174,6 +3743,7 @@ struct Worker {
 
 impl Worker {
     fn new(job: StageJob) -> Self {
+        let sources = ImageCache::new(&job.root);
         Self {
             bundle: job.bundle,
             composition: job.composition,
@@ -3183,6 +3753,8 @@ impl Worker {
             size: job.size,
             studio: job.studio,
             edits_version: job.edits_version,
+            fonts: job.fonts,
+            sources,
             overlay_engine: None,
             stop: job.stop,
             retired: job.retired,
@@ -3200,6 +3772,7 @@ impl Worker {
             stepped_cache: SteppedCache::new(STEPPED_CACHE_BYTES, STEPPED_CACHE_ENTRIES),
             cached_painter: None,
             last: None,
+            answered_at: None,
             prefetch_next: 0,
             #[cfg(test)]
             stats: WorkerStats::default(),
@@ -3224,7 +3797,7 @@ impl Worker {
         self.stop.is_cancelled() || self.retired.is_cancelled()
     }
 
-    fn key(&self, frame: u32, scale: f32, format: Format) -> FrameKey {
+    fn key(&self, frame: u32, scale: f32, format: Format, hidden: &Arc<str>) -> FrameKey {
         FrameKey {
             version: self.version,
             composition: self.composition.clone(),
@@ -3232,10 +3805,17 @@ impl Worker {
             scale: scale.to_bits(),
             format,
             edits: self.edits_version.load(Ordering::SeqCst),
+            hidden: hidden.clone(),
         }
     }
 
-    fn overlay(&mut self, frame: u32, scale: f32, fonts: &Arc<FontRegistry>) -> Result<DisplayList, Error> {
+    fn overlay(
+        &mut self,
+        frame: u32,
+        scale: f32,
+        fonts: &Arc<FontRegistry>,
+        hidden: &Arc<str>,
+    ) -> Result<DisplayList, Error> {
         let document = lock(&self.studio).documents.get(&self.composition).cloned();
         let Some(document) = document else {
             return Ok(DisplayList::new(nsh_scene::display::Size::new(0.0, 0.0), scale, Rgba::TRANSPARENT));
@@ -3244,7 +3824,10 @@ impl Worker {
             Some((registry, engine)) if Arc::ptr_eq(registry, fonts) => engine,
             slot => &mut slot.insert((fonts.clone(), SkiaTextEngine::with_fonts(fonts.clone()).warnings(false))).1,
         };
-        Ok(studio_edits::overlay(&document, frame, self.size.0, self.size.1, scale, engine))
+        let mut hidden = hidden_ids(hidden);
+        hidden.extend(studio_edits::missing_images(&document, &self.sources).into_iter().map(|missing| missing.id));
+        studio_edits::overlay(&document, frame, self.size.0, self.size.1, scale, engine, &self.sources, &hidden)
+            .map_err(Error::invalid)
     }
 
     fn paint_and_capture(
@@ -3252,50 +3835,52 @@ impl Worker {
         engine: &mut Engine,
         scale: f32,
         format: Format,
+        hidden: &Arc<str>,
     ) -> Result<(CachedStep, Vec<u8>), Error> {
         let cached = engine.step_and_capture()?;
-        let overlay = self.overlay(engine.next - 1, scale, &cached.fonts)?;
+        let overlay = self.overlay(engine.next - 1, scale, &cached.fonts, hidden)?;
         let frame = paint_with(&mut engine.painter, &cached.stepped, &overlay)?;
         Ok((cached, encode(&frame, format)?))
     }
 
-    fn answer(
-        &mut self,
-        request: &Request,
-        requests: &Receiver<Request>,
-        queue: &mut Vec<Request>,
-    ) -> Result<Arc<Vec<u8>>, Failure> {
-        let key = self.key(request.frame, request.scale, request.format);
+    fn answer(&mut self, request: &Request, requests: &Receiver<Request>, queue: &mut Vec<Request>) -> Reply {
+        let key = self.key(request.frame, request.scale, request.format, &request.hidden);
         let cached = lock(&self.cache).get(&key);
         let bytes = match cached {
             Some(bytes) => bytes,
-            None => {
-                let encoded = self.render(request.frame, request.scale, request.format, requests, queue)?;
-                lock(&self.cache).insert(key, encoded)
-            }
+            None => match self.render(request.frame, request.scale, request.format, &request.hidden, requests, queue) {
+                Ok(Some(encoded)) => lock(&self.cache).insert(key, encoded),
+                Ok(None) => return Reply::Superseded,
+                Err(failure) => return Reply::Refused(failure),
+            },
         };
-        self.last = Some(Wanted { frame: request.frame, scale: request.scale, format: request.format });
+        self.last = Some(Wanted {
+            frame: request.frame,
+            scale: request.scale,
+            format: request.format,
+            hidden: request.hidden.clone(),
+        });
+        self.answered_at = Some(Instant::now());
         self.prefetch_next = request.frame + 1;
-        Ok(bytes)
+        Reply::Frame(bytes)
     }
 
     fn take_engine(&mut self, frame: u32, scale: f32) -> Result<Engine, Error> {
         let scale_bits = scale.to_bits();
-        if self.engines.iter().any(|engine| engine.scale_bits != scale_bits) {
-            self.engines.clear();
-        }
-        if self.checkpoint_builder.as_ref().is_some_and(|(_, engine)| engine.scale_bits != scale_bits) {
-            self.checkpoint_builder = None;
-        }
+        self.park_builder_of_other_scale(scale_bits);
         let pool_best = self
             .engines
             .iter()
             .enumerate()
-            .filter(|(_, engine)| engine.next <= frame)
+            .filter(|(_, engine)| engine.scale_bits == scale_bits && engine.next <= frame)
             .max_by_key(|(_, engine)| engine.next)
             .map(|(index, engine)| (index, engine.next));
-        let builder_next =
-            self.checkpoint_builder.as_ref().map(|(_, engine)| engine.next).filter(|&next| next <= frame);
+        let builder_next = self
+            .checkpoint_builder
+            .as_ref()
+            .filter(|(_, engine)| engine.scale_bits == scale_bits)
+            .map(|(_, engine)| engine.next)
+            .filter(|&next| next <= frame);
         let engine = match (pool_best, builder_next) {
             (Some((_, pool_next)), Some(builder_n)) if builder_n > pool_next => {
                 self.checkpoint_builder.take().expect("builder").1
@@ -3313,12 +3898,23 @@ impl Worker {
         Ok(engine)
     }
 
+    fn park_builder_of_other_scale(&mut self, scale_bits: u32) {
+        if self.checkpoint_builder.as_ref().is_some_and(|(_, engine)| engine.scale_bits != scale_bits)
+            && let Some((_, engine)) = self.checkpoint_builder.take()
+        {
+            self.park_engine(engine);
+        }
+    }
+
     fn park_engine(&mut self, engine: Engine) {
         if engine.next >= self.duration {
             return;
         }
         let active_next = engine.next;
-        if let Some(existing) = self.engines.iter().position(|other| other.next == active_next) {
+        let scale_bits = engine.scale_bits;
+        if let Some(existing) =
+            self.engines.iter().position(|other| other.next == active_next && other.scale_bits == scale_bits)
+        {
             self.engines[existing] = engine;
             return;
         }
@@ -3332,8 +3928,15 @@ impl Worker {
         }
     }
 
-    fn paint_cached(&mut self, cached: &CachedStep, frame: u32, scale: f32, format: Format) -> Result<Vec<u8>, Error> {
-        let overlay = self.overlay(frame, scale, &cached.fonts)?;
+    fn paint_cached(
+        &mut self,
+        cached: &CachedStep,
+        frame: u32,
+        scale: f32,
+        format: Format,
+        hidden: &Arc<str>,
+    ) -> Result<Vec<u8>, Error> {
+        let overlay = self.overlay(frame, scale, &cached.fonts, hidden)?;
         let assets = match &self.assets {
             Some(assets) => assets.clone(),
             None => {
@@ -3364,22 +3967,23 @@ impl Worker {
         frame: u32,
         scale: f32,
         format: Format,
+        hidden: &Arc<str>,
         requests: &Receiver<Request>,
         queue: &mut Vec<Request>,
-    ) -> Result<Vec<u8>, Failure> {
+    ) -> Result<Option<Vec<u8>>, Failure> {
         let scale_bits = scale.to_bits();
         if let Some(cached) = self.stepped_cache.get((frame, scale_bits)) {
             self.note_stepped_hit();
-            return Ok(self.paint_cached(&cached, frame, scale, format)?);
+            return Ok(Some(self.paint_cached(&cached, frame, scale, format, hidden)?));
         }
-        let is_backward = self.last.is_some_and(|last| frame < last.frame);
+        let is_backward = self.last.as_ref().is_some_and(|last| frame < last.frame);
         let mut engine = self.take_engine(frame, scale)?;
         let capture_from = if is_backward { frame.saturating_sub(LOOKBEHIND_FRAMES) } else { frame };
         while engine.next < frame {
             queue.extend(requests.try_iter());
-            if !queue.is_empty() {
+            if queue.iter().any(|pending| !pending.wants(frame, scale_bits, format, hidden)) {
                 self.park_engine(engine);
-                return Err(Failure::new(503, ERR_SUPERSEDED, "a newer frame was asked for"));
+                return Ok(None);
             }
             if self.halted() {
                 return Err(Failure::new(503, ERR_UNAVAILABLE, "the preview stopped"));
@@ -3392,27 +3996,29 @@ impl Worker {
                 engine.skip()?;
             }
         }
-        let (cached, bytes) = self.paint_and_capture(&mut engine, scale, format)?;
+        let (cached, bytes) = self.paint_and_capture(&mut engine, scale, format, hidden)?;
         self.stepped_cache.insert((frame, scale_bits), cached);
         self.park_engine(engine);
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     fn prefetch_due(&self) -> bool {
-        self.last.is_some_and(|last| self.prefetch_next <= last.frame + PREFETCH && self.prefetch_next < self.duration)
+        self.last
+            .as_ref()
+            .is_some_and(|last| self.prefetch_next <= last.frame + PREFETCH && self.prefetch_next < self.duration)
     }
 
     fn prefetch_one(&mut self, requests: &Receiver<Request>, queue: &mut Vec<Request>) {
-        let Some(last) = self.last else { return };
+        let Some(last) = self.last.clone() else { return };
         let frame = self.prefetch_next;
         self.prefetch_next += 1;
-        let key = self.key(frame, last.scale, last.format);
+        let key = self.key(frame, last.scale, last.format, &last.hidden);
         if lock(&self.cache).contains(&key) {
             return;
         }
         let scale_bits = last.scale.to_bits();
         if let Some(cached) = self.stepped_cache.get((frame, scale_bits)) {
-            if let Ok(bytes) = self.paint_cached(&cached, frame, last.scale, last.format) {
+            if let Ok(bytes) = self.paint_cached(&cached, frame, last.scale, last.format, &last.hidden) {
                 lock(&self.cache).insert(key, bytes);
             }
             return;
@@ -3444,7 +4050,7 @@ impl Worker {
             self.park_engine(engine);
             return;
         }
-        match self.paint_and_capture(&mut engine, last.scale, last.format) {
+        match self.paint_and_capture(&mut engine, last.scale, last.format, &last.hidden) {
             Ok((cached, bytes)) => {
                 self.stepped_cache.insert((frame, scale_bits), cached);
                 lock(&self.cache).insert(key, bytes);
@@ -3455,22 +4061,32 @@ impl Worker {
     }
 
     fn checkpoint_due(&self) -> bool {
-        self.last.is_some_and(|last| {
+        self.last.as_ref().is_some_and(|last| {
             self.duration > CHECKPOINT_MIN_DURATION
                 && (self.checkpoint_builder.is_some()
-                    || next_checkpoint_target(&self.engines, last.frame, self.duration).is_some())
+                    || next_checkpoint_target(&self.engines, last.scale.to_bits(), last.frame, self.duration).is_some())
         })
     }
 
+    fn quiet(&self) -> bool {
+        self.answered_at.is_none_or(|at| at.elapsed() >= CHECKPOINT_QUIET)
+    }
+
+    fn build_checkpoints(&mut self, requests: &Receiver<Request>, queue: &mut Vec<Request>) -> bool {
+        if !self.checkpoint_due() || (self.checkpoint_builder.is_none() && !self.quiet()) {
+            return false;
+        }
+        self.checkpoint_step(requests, queue);
+        true
+    }
+
     fn checkpoint_step(&mut self, requests: &Receiver<Request>, queue: &mut Vec<Request>) {
-        let Some(last) = self.last else {
+        let Some(last) = self.last.clone() else {
             self.checkpoint_builder = None;
             return;
         };
         let scale_bits = last.scale.to_bits();
-        if self.checkpoint_builder.as_ref().is_some_and(|(_, engine)| engine.scale_bits != scale_bits) {
-            self.checkpoint_builder = None;
-        }
+        self.park_builder_of_other_scale(scale_bits);
         let (target, mut engine) = match self.checkpoint_builder.take() {
             Some((target, engine)) => {
                 if target >= last.frame || engine.next > target {
@@ -3480,7 +4096,7 @@ impl Worker {
                 (target, engine)
             }
             None => {
-                let Some(target) = next_checkpoint_target(&self.engines, last.frame, self.duration) else {
+                let Some(target) = next_checkpoint_target(&self.engines, scale_bits, last.frame, self.duration) else {
                     return;
                 };
                 match Engine::start(self, last.scale) {
@@ -3529,8 +4145,13 @@ fn pick_eviction_index(engines: &[Engine], active_next: u32, duration: u32) -> O
         if engine.next == active_next {
             continue;
         }
-        let left = if index == 0 { 0 } else { engines[index - 1].next };
-        let right = if index + 1 == engines.len() { duration } else { engines[index + 1].next };
+        let scale_bits = engine.scale_bits;
+        let left =
+            engines[..index].iter().rev().find(|other| other.scale_bits == scale_bits).map_or(0, |other| other.next);
+        let right = engines[index + 1..]
+            .iter()
+            .find(|other| other.scale_bits == scale_bits)
+            .map_or(duration, |other| other.next);
         let gap = right.saturating_sub(left);
         if best.is_none_or(|(best_gap, _)| gap < best_gap) {
             best = Some((gap, index));
@@ -3539,14 +4160,14 @@ fn pick_eviction_index(engines: &[Engine], active_next: u32, duration: u32) -> O
     best.map(|(_, index)| index)
 }
 
-fn next_checkpoint_target(engines: &[Engine], last_frame: u32, duration: u32) -> Option<u32> {
+fn next_checkpoint_target(engines: &[Engine], scale_bits: u32, last_frame: u32, duration: u32) -> Option<u32> {
     if last_frame < CHECKPOINT_MIN_DURATION || engines.len() >= MAX_CHECKPOINTS.saturating_sub(1) {
         return None;
     }
     let stride = (duration / (MAX_CHECKPOINTS as u32 - 1)).max(CHECKPOINT_MIN_DURATION);
     let mut points = Vec::with_capacity(engines.len() + 2);
     points.push(0);
-    for engine in engines {
+    for engine in engines.iter().filter(|engine| engine.scale_bits == scale_bits) {
         if engine.next > 0 && engine.next < last_frame {
             points.push(engine.next);
         }
@@ -3563,38 +4184,52 @@ fn next_checkpoint_target(engines: &[Engine], last_frame: u32, duration: u32) ->
     (target > left && target < right).then_some(target)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Failure {
     status: u16,
     code: &'static str,
     message: String,
     content_range: Option<String>,
+    retry_after: bool,
     frame: Option<Box<Value>>,
 }
 
 impl Failure {
     fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
-        Self { status, code, message: message.into(), content_range: None, frame: None }
+        Self { status, code, message: message.into(), content_range: None, retry_after: false, frame: None }
     }
 }
 
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         let status = if matches!(error, Error::Cancelled) { 503 } else { 500 };
-        Self { status, code: error.code(), message: error.to_string(), content_range: None, frame: None }
+        Self {
+            status,
+            code: error.code(),
+            message: error.to_string(),
+            content_range: None,
+            retry_after: false,
+            frame: None,
+        }
     }
 }
 
-fn send_failure(stream: &mut impl Write, keep: bool, failure: &Failure) -> io::Result<()> {
-    let body = json!({
+fn failure_body(failure: &Failure) -> String {
+    json!({
         "error": { "code": failure.code, "message": failure.message, "frame": failure.frame.as_deref().unwrap_or(&Value::Null) }
     })
-    .to_string();
+    .to_string()
+}
+
+fn send_failure(stream: &mut impl Write, keep: bool, failure: &Failure) -> io::Result<()> {
     let mut headers = vec![("Content-Type", "application/json"), ("Cache-Control", "no-store")];
     if let Some(range) = &failure.content_range {
         headers.push(("Content-Range", range.as_str()));
     }
-    send(stream, keep, failure.status, &headers, body.as_bytes())
+    if failure.retry_after {
+        headers.push(("Retry-After", "1"));
+    }
+    send(stream, keep, failure.status, &headers, failure_body(failure).as_bytes())
 }
 
 fn send(stream: &mut impl Write, keep: bool, status: u16, headers: &[(&str, &str)], body: &[u8]) -> io::Result<()> {
@@ -3620,6 +4255,7 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         202 => "Accepted",
+        204 => "No Content",
         206 => "Partial Content",
         400 => "Bad Request",
         403 => "Forbidden",
@@ -3759,6 +4395,7 @@ mod tests {
             "/api/edits/save",
             "/api/edits/export-tsx",
             "/api/check",
+            "/api/check/cancel",
         ] {
             let parsed =
                 head(&format!("POST {route} HTTP/1.1\r\nHost: 127.0.0.1:9\r\nContent-Length: 2\r\n\r\n")).unwrap();
@@ -3777,6 +4414,9 @@ mod tests {
         );
         assert_eq!(parse_target("/api/check/status").unwrap(), Target::CheckStatus);
         assert_eq!(parse_target("/api/check").unwrap_err().status, 405);
+        assert_eq!(parse_target("/api/assets").unwrap(), Target::Assets);
+        assert_eq!(parse_target("/api/fonts/JetBrains%20Mono").unwrap(), Target::Font("JetBrains Mono".into()));
+        assert_eq!(parse_target("/api/fonts/").unwrap_err().status, 404);
     }
 
     #[test]
@@ -3907,6 +4547,14 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
         assert!(!origin_allowed(Some("http://evil.example"), Some("127.0.0.1:9")));
         assert!(!origin_allowed(Some("null"), Some("127.0.0.1:9")));
         assert!(!origin_allowed(Some("http://127.0.0.1:10"), Some("127.0.0.1:9")));
+        assert!(!origin_allowed(Some("http://127.0.0.1:9"), None), "a request without a Host has no origin to match");
+        assert!(origin_allowed(Some("http://h"), Some("h:80")), "http's default port is 80");
+        assert!(origin_allowed(Some("http://h:80"), Some("h")), "both ways");
+        assert!(origin_allowed(Some("https://h"), Some("h:443")), "https's default port is 443");
+        assert!(origin_allowed(Some("https://h:443"), Some("h:443")));
+        assert!(!origin_allowed(Some("https://h"), Some("h:80")));
+        assert!(!origin_allowed(Some("http://h"), Some("h:443")));
+        assert!(origin_allowed(Some("http://H"), Some("h:80")), "names are case-insensitive");
         assert!(!is_json(Some("text/plain")) && !is_json(None) && !is_json(Some("application/jsonp")));
         assert!(is_json(Some("application/json;charset=utf-8")));
     }
@@ -3948,16 +4596,63 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
         assert_eq!(parse_target("/api/state").unwrap(), Target::State);
         assert_eq!(
             parse_target("/frame/3/Main%20Scene/5.jpg?scale=0.25").unwrap(),
-            Target::Frame { version: 3, composition: "Main Scene".into(), frame: 5, scale: 0.25, format: Format::Jpeg }
+            Target::Frame {
+                version: 3,
+                composition: "Main Scene".into(),
+                frame: 5,
+                scale: 0.25,
+                format: Format::Jpeg,
+                hidden: vec![]
+            }
         );
         assert_eq!(
             parse_target("/frame/3/a%2Fb/5.png").unwrap(),
-            Target::Frame { version: 3, composition: "a/b".into(), frame: 5, scale: 1.0, format: Format::Png }
+            Target::Frame {
+                version: 3,
+                composition: "a/b".into(),
+                frame: 5,
+                scale: 1.0,
+                format: Format::Png,
+                hidden: vec![]
+            }
         );
         assert_eq!(
             parse_target("/frame/3/a/5.jpg?format=png").unwrap(),
-            Target::Frame { version: 3, composition: "a".into(), frame: 5, scale: 1.0, format: Format::Png }
+            Target::Frame {
+                version: 3,
+                composition: "a".into(),
+                frame: 5,
+                scale: 1.0,
+                format: Format::Png,
+                hidden: vec![]
+            }
         );
+        assert_eq!(
+            parse_target("/frame/3/a/5.png?scale=0.5&hide=l_2,l_1&hide=l_3").unwrap(),
+            Target::Frame {
+                version: 3,
+                composition: "a".into(),
+                frame: 5,
+                scale: 0.5,
+                format: Format::Png,
+                hidden: vec!["l_1".into(), "l_2".into()]
+            },
+            "the first hide wins and the ids are sorted"
+        );
+        assert_eq!(
+            parse_target("/frame/3/a/5.png?hide=").unwrap(),
+            parse_target("/frame/3/a/5.png?scale=1").unwrap(),
+            "an empty hide hides nothing"
+        );
+        for bad in [
+            "l_1,l_2,l_3,l_4,l_5,l_6,l_7,l_8,l_9,l_10,l_11,l_12,l_13,l_14,l_15,l_16,l_17",
+            "l_1,",
+            "bad id",
+            "x%20y",
+            "l_1;l_2",
+        ] {
+            assert_eq!(parse_target(&format!("/frame/3/a/5.png?hide={bad}")).unwrap_err().status, 400, "hide={bad}");
+        }
         assert_eq!(
             parse_target("/audio/3/a.m4a").unwrap(),
             Target::Audio { version: 3, composition: "a".into(), format: AudioFormat::M4a }
@@ -3991,6 +4686,32 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
         assert_eq!(parse_range(Some("items=0-5"), 1000), Ok(None));
         assert_eq!(parse_range(Some("bytes=x-y"), 1000), Ok(None));
         assert_eq!(parse_range(None, 1000), Ok(None));
+    }
+
+    #[test]
+    fn the_inspection_cache_evicts_the_least_recently_used_frame() {
+        let mut cache = Inspections::default();
+        let nodes = || Arc::new(Vec::new());
+        for frame in 0..MAX_INSPECTIONS as u32 {
+            cache.insert((1, "a".into(), frame), nodes());
+        }
+        assert!(cache.get(&(1, "a".into(), 3)).is_some(), "frame 3 is read again");
+        cache.insert((1, "a".into(), MAX_INSPECTIONS as u32), nodes());
+        assert_eq!(cache.frames.len(), MAX_INSPECTIONS);
+        assert!(cache.frames.contains_key(&(1, "a".into(), 3)), "a recently read frame stays");
+        assert!(!cache.frames.contains_key(&(1, "a".into(), 0)), "the least recently used frame goes");
+        assert!(cache.frames.contains_key(&(1, "a".into(), MAX_INSPECTIONS as u32)));
+        for frame in 1..=(MAX_INSPECTIONS as u32 / 2) {
+            cache.insert((1, "a".into(), MAX_INSPECTIONS as u32 + frame), nodes());
+        }
+        assert!(cache.get(&(1, "a".into(), 3)).is_some(), "frame 3 is read again half-way through");
+        for frame in (MAX_INSPECTIONS as u32 / 2 + 1)..MAX_INSPECTIONS as u32 {
+            cache.insert((1, "a".into(), MAX_INSPECTIONS as u32 + frame), nodes());
+        }
+        assert!(cache.frames.contains_key(&(1, "a".into(), 3)), "a frame read during the turn outlives it");
+        assert!(!cache.frames.contains_key(&(1, "a".into(), MAX_INSPECTIONS as u32)), "frames from before the read go");
+        cache.clear();
+        assert!(cache.frames.is_empty());
     }
 
     #[test]
@@ -4210,8 +4931,91 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
     #[test]
     fn checkpoint_target_splits_largest_gap_toward_last_frame() {
         let engines = Vec::<Engine>::new();
-        assert_eq!(next_checkpoint_target(&engines, 20, 120), None);
-        assert_eq!(next_checkpoint_target(&engines, 90, 120), Some(45));
+        let half = 0.5f32.to_bits();
+        assert_eq!(next_checkpoint_target(&engines, half, 20, 120), None);
+        assert_eq!(next_checkpoint_target(&engines, half, 90, 120), Some(45));
+    }
+
+    #[test]
+    fn a_scale_change_keeps_the_other_scales_engines_parked() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = anim_entry(dir.path());
+        let (mut forward, _tx_fwd, rx_fwd) = test_worker(&entry, "anim", 48);
+        let expected: Vec<Vec<u8>> = (0..12u32).map(|frame| ask_worker(&mut forward, &rx_fwd, frame, 0.5)).collect();
+
+        let (mut worker, _tx, rx) = test_worker(&entry, "anim", 48);
+        let (half, full) = (0.5f32.to_bits(), 1.0f32.to_bits());
+        ask_worker(&mut worker, &rx, 0, 0.5);
+        assert_eq!(parked(&worker), vec![(1, half)]);
+        ask_worker(&mut worker, &rx, 10, 1.0);
+        assert_eq!(worker.stats.engine_starts, 2);
+        assert_eq!(parked(&worker), vec![(1, half), (11, full)], "the zoom drops no engine: {:?}", parked(&worker));
+        for frame in [3u32, 8, 11] {
+            let actual = ask_worker(&mut worker, &rx, frame, 0.5);
+            assert_eq!(
+                decode_rgba(&actual),
+                decode_rgba(&expected[frame as usize]),
+                "frame {frame} from the parked engine"
+            );
+            assert_eq!(actual, expected[frame as usize], "frame {frame} png");
+        }
+        assert_eq!(worker.stats.engine_starts, 2, "zooming back restarts nothing: {:?}", worker.stats);
+        assert_eq!(parked(&worker), vec![(11, full), (12, half)]);
+    }
+
+    fn parked(worker: &Worker) -> Vec<(u32, u32)> {
+        worker.engines.iter().map(|engine| (engine.next, engine.scale_bits)).collect()
+    }
+
+    #[test]
+    fn eviction_picks_the_smallest_gap_within_an_engines_own_scale() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = anim_entry(dir.path());
+        let (worker, _tx, _rx) = test_worker(&entry, "anim", 48);
+        let mut engines = Vec::new();
+        for (scale, next) in [(0.5, 10u32), (1.0, 12), (0.5, 14)] {
+            let mut engine = Engine::start(&worker, scale).expect("an engine");
+            engine.next = next;
+            engines.push(engine);
+        }
+        assert_eq!(pick_eviction_index(&engines, 14, 48), Some(0), "a lone full-scale engine spans the whole timeline");
+        engines[1].scale_bits = 0.5f32.to_bits();
+        assert_eq!(pick_eviction_index(&engines, 14, 48), Some(1), "within one scale the tightest gap goes");
+    }
+
+    #[test]
+    fn the_checkpoint_builder_starts_once_the_stage_is_quiet() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = anim_entry(dir.path());
+        let (mut worker, _tx, rx) = test_worker(&entry, "anim", 48);
+        let mut queue = Vec::new();
+        assert!(!worker.build_checkpoints(&rx, &mut queue), "nothing to checkpoint before a request");
+        ask_worker(&mut worker, &rx, 36, 0.5);
+        assert!(worker.checkpoint_due(), "a gap is open after frame 36");
+        assert!(!worker.build_checkpoints(&rx, &mut queue), "a stage that just answered is not quiet");
+        assert!(worker.checkpoint_builder.is_none() && worker.stats.engine_starts == 1, "{:?}", worker.stats);
+        worker.answered_at = Some(Instant::now() - CHECKPOINT_QUIET);
+        assert!(worker.build_checkpoints(&rx, &mut queue));
+        assert_eq!(worker.stats.engine_starts, 2, "the builder starts once the stage went quiet: {:?}", worker.stats);
+        assert!(worker.checkpoint_builder.is_some());
+        assert!(worker.build_checkpoints(&rx, &mut queue), "a builder in progress is not held back");
+        assert_eq!(worker.stats.engine_starts, 2, "the next chunk continues the same builder: {:?}", worker.stats);
+        let (target, engine) = worker.checkpoint_builder.as_ref().expect("the builder keeps going");
+        assert_eq!((*target, engine.next), (18, 16), "two chunks of eight steps from frame 0");
+    }
+
+    #[test]
+    fn recent_pushes_unfold_the_ring_oldest_first() {
+        let ring = vec!["a".to_owned(), "b (x3)".to_owned(), "a (x2)".to_owned()];
+        assert_eq!(recent_pushes(&ring, 0), Vec::<String>::new());
+        assert_eq!(recent_pushes(&ring, 2), vec!["a", "a"]);
+        assert_eq!(recent_pushes(&ring, 3), vec!["b", "a", "a"]);
+        assert_eq!(recent_pushes(&ring, 99), vec!["a", "b", "b", "b", "a", "a"], "only what the ring holds");
+        assert_eq!(
+            recent_pushes(&["cost (x40) euros".to_owned()], 1),
+            vec!["cost (x40) euros"],
+            "a message that merely looks counted stays whole"
+        );
     }
 
     fn test_worker(entry: &Path, composition: &str, duration: u32) -> (Worker, Sender<Request>, Receiver<Request>) {
@@ -4225,8 +5029,10 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
             version: 1,
             duration,
             size: (240.0, 120.0),
+            root: entry.parent().expect("a directory").to_path_buf(),
             studio: Arc::new(Mutex::new(StudioState::new(entry))),
             edits_version: Arc::new(AtomicU64::new(0)),
+            fonts: Arc::new(Mutex::new(None)),
             stop: Cancel::new(),
             retired: Cancel::new(),
             cache: Arc::new(Mutex::new(FrameCache::new(CACHE_BYTES))),
@@ -4244,9 +5050,16 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
 
     fn ask_worker(worker: &mut Worker, rx: &Receiver<Request>, frame: u32, scale: f32) -> Vec<u8> {
         let (reply, _answer) = mpsc::sync_channel(1);
-        let req = Request { frame, scale, format: Format::Png, reply };
+        let req = Request { frame, scale, format: Format::Png, hidden: Arc::from(""), reply };
         let mut queue = Vec::new();
-        worker.answer(&req, rx, &mut queue).expect("renders frame").to_vec()
+        served(worker.answer(&req, rx, &mut queue)).to_vec()
+    }
+
+    fn served(reply: Reply) -> Arc<Vec<u8>> {
+        match reply {
+            Reply::Frame(bytes) => bytes,
+            reply => panic!("not a frame: {reply:?}"),
+        }
     }
 
     fn decode_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
@@ -4257,10 +5070,8 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
         (info.width, info.height, buffer)
     }
 
-    #[test]
-    fn backward_seek_produces_bit_identical_pixels_to_forward_playback() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let entry = dir.path().join("anim.tsx");
+    fn anim_entry(dir: &Path) -> PathBuf {
+        let entry = dir.join("anim.tsx");
         std::fs::write(
             &entry,
             r##"import { mount, Text, View } from "nsh";
@@ -4280,6 +5091,13 @@ mount(() => <Composition id="anim" width={240} height={120} fps={30} durationInF
 "##,
         )
         .expect("writes entry");
+        entry
+    }
+
+    #[test]
+    fn backward_seek_produces_bit_identical_pixels_to_forward_playback() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = anim_entry(dir.path());
 
         let (mut forward, _tx_fwd, rx_fwd) = test_worker(&entry, "anim", 48);
         let mut expected = Vec::with_capacity(48);
@@ -4350,5 +5168,54 @@ mount(() => (
             assert_eq!(actual, expected[frame as usize], "blurred png {frame}");
         }
         assert!(seeker.stats.stepped_cache_hits >= 5, "{:?}", seeker.stats);
+    }
+
+    fn answered(receiver: &Receiver<Reply>) -> Reply {
+        receiver.recv_timeout(Duration::from_secs(60)).expect("an answer within a minute")
+    }
+
+    #[test]
+    fn an_identical_frame_request_joins_the_one_in_flight_instead_of_a_503() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let entry = anim_entry(dir.path());
+        let (mut worker, tx, rx) = test_worker(&entry, "anim", 48);
+        let queued = |frame: u32| {
+            let (reply, answer) = mpsc::sync_channel(1);
+            tx.send(Request { frame, scale: 0.5, format: Format::Png, hidden: Arc::from(""), reply })
+                .expect("the stage is alive");
+            answer
+        };
+        let mut queue = Vec::new();
+        let warm = queued(0);
+        assert!(serve_queued(&mut worker, &rx, &mut queue));
+        served(answered(&warm));
+        assert!(queue.is_empty(), "frame 0 is answered");
+        assert!(!serve_queued(&mut worker, &rx, &mut queue), "nothing queued is nothing served");
+
+        let (first, twin) = (queued(40), queued(40));
+        assert!(serve_queued(&mut worker, &rx, &mut queue));
+        let (first, twin) = (served(answered(&first)), served(answered(&twin)));
+        assert_eq!(first.as_slice(), twin.as_slice(), "two requests for one frame are both served");
+        assert!(queue.is_empty(), "the twin was answered, not superseded");
+        assert_eq!(ask_worker(&mut worker, &rx, 40, 0.5), first.as_slice(), "the served bytes are frame 40's");
+
+        let mid_render = queued(44);
+        let (reply, _answer) = mpsc::sync_channel(1);
+        let request = Request { frame: 44, scale: 0.5, format: Format::Png, hidden: Arc::from(""), reply };
+        let painted = worker.answer(&request, &rx, &mut queue);
+        assert_eq!(queue.len(), 1, "a twin arriving while the frame is being painted waits for it: {painted:?}");
+        assert!(serve_queued(&mut worker, &rx, &mut queue));
+        assert_eq!(served(answered(&mid_render)).as_slice(), served(painted).as_slice());
+        assert!(queue.is_empty());
+
+        let newer = queued(46);
+        let (reply, _answer) = mpsc::sync_channel(1);
+        let request = Request { frame: 47, scale: 0.5, format: Format::Png, hidden: Arc::from(""), reply };
+        let superseded = worker.answer(&request, &rx, &mut queue);
+        assert!(matches!(superseded, Reply::Superseded), "another frame still supersedes a long seek: {superseded:?}");
+        assert_eq!(queue.len(), 1);
+        assert!(serve_queued(&mut worker, &rx, &mut queue));
+        served(answered(&newer));
+        assert_eq!(decode_rgba(&ask_worker(&mut worker, &rx, 45, 0.5)).0, 120, "the stage still paints afterwards");
     }
 }

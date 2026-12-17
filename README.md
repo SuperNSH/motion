@@ -341,7 +341,26 @@ above can differ slightly. It needs no `nsh` binary.
 - Saving a source file rebuilds it (after 100 ms without changes) and keeps the playhead. A failed build shows its code
   and message over the last good frames.
 - The page has the window's controls: play, scrub, steps, in and out points, loop, rates, a composition picker and a
-  scale picker (25, 50, 100 %). The keys are the window's.
+  zoom picker (Fit, 50, 100, 200 %). `?` opens the page's own key list.
+- The page is also a Studio editor. The top bar's tools are Select (`V`), Text (`T`), Shape (`R`), Hand (`H`) and Razor
+  (`C`); its Text, Shape, Badge and Image buttons add Studio layers (text, badge, rect, ellipse, triangle, star, line,
+  arrow, and images from the project), and the Text and Shape menus hold presets: Title, Subtitle, Caption, Lower third,
+  Pill, and Card, Glass card, Ellipse, Arrow, Line, Logo. A selected layer gets an 8-handle gizmo on the canvas, and
+  `Enter` edits a text or badge layer in place. The Edit tab has its fields: fill, stroke and gradient (rect and badge),
+  blend, blur, backdrop blur, shadow, transform, timing, keyframes with five easings, and in and out transitions (fade,
+  slides, scale pop, blur, wipe, circle iris).
+- Studio layers are clips in the timeline, above the TSX tracks and tinted by kind: drag to move, drag between rows to
+  reorder, drag an edge to trim, `S` or the razor splits at the playhead, with snapping, markers (`M`), keyframe lanes
+  and transition badges. The inspector's tabs are Edit, Props & Theme, Layers (the Studio layers, a history list and the
+  paused frame's display list) and QA & Export.
+- Every edit is posted to `/api/edits`, which keeps a document per composition and holds its undo and redo stacks
+  (`/api/edits/undo`, `/api/edits/redo`). Save writes them to `<entry>.studio.json` next to the entry; `render`, `still`
+  and `frames` paint those layers when given `--studio <entry>.studio.json`. Copy TSX puts the same layers on the
+  clipboard as a TSX module. The QA & Export tab's check paints with the Studio layers, and its render dialog goes
+  through the same document.
+- The server refuses a request whose Host, Origin or `Sec-Fetch-Site` names another site (403), a POST that is not
+  JSON (415), a body over 2 MiB on the edit routes or 64 KB on the others (400, before it is read), and an image source
+  (400) or output path (403) outside the project. A frame request that a newer one supersedes, or that a rebuild leaves on an old version or a retired stage, is answered with 204 and `Retry-After`.
 - Frames are JPEG (quality 85), or PNG for a composition with a translucent background. `?format=png` asks for PNG.
 - The server accepts only the Host names `127.0.0.1` and `localhost` on its port, and sends no CORS headers.
   `--host 0.0.0.0` (or a LAN address) serves the network: it prints the LAN URL too and also accepts an IP address as
@@ -350,7 +369,7 @@ above can differ slightly. It needs no `nsh` binary.
   and the studio's renders the way `render` paints with the same flags.
 - Sound bars in the timeline draw the mixed audio's waveform (`/api/waveform`), and Filmstrip shows twelve thumbnails
   painted at 0.15 scale along the ruler.
-- The Layers tab lists the display list of the paused frame (`/api/inspect`). Inspect (`I`) turns a click on the
+- The Layers tab lists the display list of the paused frame (`/api/inspect`). Inspect (`Y`) turns a click on the
   frame into a pick: the last-painted layer under the pointer is highlighted, listed, and posted to `/api/selection`,
   where a tool can read it with a GET.
 - Save props writes the form's props as JSON to `<entry dir>/<composition>.props.json`, or to the `--props @file`
@@ -417,19 +436,18 @@ does not take is a usage error (exit 2). Other failures exit 1, and an interrupt
 
 | code | status | when |
 |---|---|---|
-| `ERR_EXACT_BAD_REQUEST` | 400 | a malformed request, a body on a route that takes none, props that are not a JSON object of 64 KB or less, a `format` other than png or jpeg, a bucket count outside 1 to 4096, or a render request with a codec, extension, scale or frame range it cannot take |
-| `ERR_EXACT_METHOD` | 405 | a method the route does not take: only GET, and POST to `/api/props`, `/api/props/save`, `/api/selection`, `/api/render` and `/api/render/cancel`, are served |
+| `ERR_EXACT_BAD_REQUEST` | 400 | a malformed request, a body on a route that takes none or none on a route that needs one, a body over its route's limit (64 KB; 2 MiB on `/api/edits` and `/api/edits/export-tsx`), props that are not a JSON object, a Studio document or check request that does not parse, a `format` other than png or jpeg, a `hide` list that is not up to 16 layer ids, a bucket count outside 1 to 4096, or a render request with a codec, extension, size, scale or frame range it cannot take |
+| `ERR_EXACT_METHOD` | 405 | a method the route does not take: only GET, and POST to `/api/props`, `/api/props/save`, `/api/selection`, `/api/render`, `/api/render/cancel`, `/api/edits`, `/api/edits/undo`, `/api/edits/redo`, `/api/edits/save`, `/api/edits/export-tsx`, `/api/check` and `/api/check/cancel`, are served |
 | `ERR_EXACT_FORBIDDEN_HOST` | 403 | the Host header is not `127.0.0.1` or `localhost`, or, with `--host` on the network, an IP address |
 | `ERR_EXACT_OUTSIDE_PROJECT` | 403 | a render output or a props file is outside the entry's directory |
-| `ERR_EXACT_BUSY` | 409 | a render is already running |
+| `ERR_EXACT_BUSY` | 409 | a render or a check is already running, or the render output exists and the request did not pass `overwrite` |
 | `ERR_EXACT_CONTENT_TYPE` | 415 | a POST is not sent as `application/json` |
 | `ERR_EXACT_FORBIDDEN_SITE` | 403 | the request comes from another site, or its Origin header names another host |
 | `ERR_EXACT_NOT_FOUND` | 404 | no route, composition or version |
 | `ERR_EXACT_FRAME_RANGE` | 404 | the frame is outside the composition |
 | `ERR_EXACT_NO_AUDIO` | 404 | the composition has no audio |
 | `ERR_EXACT_RANGE` | 416 | the requested audio range cannot be served |
-| `ERR_EXACT_STALE_VERSION` | 410 | the version is no longer current, or `/api/render/file?id=` names a render that is not the latest |
-| `ERR_EXACT_SUPERSEDED` | 503 | a newer frame was asked for |
+| `ERR_EXACT_STALE_VERSION` | 410 | the version is no longer current on a route other than the frame route (a frame answers 204), or `/api/render/file?id=` names a render that is not the latest |
 | `ERR_EXACT_UNAVAILABLE` | 503 or 500 | the stage stopped, no build has succeeded, too many connections, or a read or start failed |
 | `ERR_EXACT_HEAD_TOO_LARGE` | 431 | the request head is larger than 8 KB |
 

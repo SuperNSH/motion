@@ -35,7 +35,7 @@ use crate::{
     driver::CompositionMeta,
     gpu_views::GpuFrames,
     kit::{KitAnswers, SharedFonts},
-    studio_edits::{self, EditDocument},
+    studio_edits::{self, EditDocument, ImageCache},
     video::VideoFrames,
 };
 
@@ -1155,7 +1155,11 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
     let fonts = stepper.fonts();
     let studio = match &config.studio {
         Some((id, document)) if id == &meta.id => {
-            Some((document, SkiaTextEngine::with_fonts(fonts.clone()).warnings(false)))
+            let root = studio_edits::project_root(&config.entry);
+            studio_edits::check_images(document, &root)
+                .map_err(|message| Error::invalid(format!("the studio document of {id}: {message}")))?;
+            let images = ImageCache::new(root);
+            Some((document, SkiaTextEngine::with_fonts(fonts.clone()).warnings(false), images))
         }
         Some((id, _)) => {
             return Err(Error::invalid(format!(
@@ -1482,7 +1486,7 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                 let (Some(lane), Some(Stepped { mut key, mut parts, total })) = (lane, stepped) else {
                     continue;
                 };
-                if let Some((document, engine)) = &studio {
+                if let Some((document, engine, images)) = &studio {
                     let overlay = studio_edits::overlay(
                         document,
                         frame,
@@ -1490,16 +1494,17 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                         meta.height as f32,
                         config.scale,
                         engine,
-                    );
+                        images,
+                        &[],
+                    )
+                    .map_err(Error::invalid)?;
                     if !overlay.is_empty() {
                         for (list, _) in parts.iter_mut() {
                             *list = studio_edits::composite(list, &overlay);
                         }
-                        // why: held frames are detected by this key, so it must see the overlay too.
                         key = parts_key(parts.iter().map(|(list, _)| list.hash()), total);
                     }
                 }
-                // why: the choice reads only this frame's lists, so a frame paints the same for any worker count.
                 let on_gpu = should_use_gpu(config.renderer, &parts, total)?;
                 let opening = !lanes.is_open(lane);
                 if opening {
@@ -4019,13 +4024,17 @@ pub fn scale_to(
 ) -> Result<f32, Error> {
     let metas = compositions_with(entry, extensions)?;
     let meta = find_composition(&metas, entry, composition)?;
-    if u64::from(width) * u64::from(meta.height) != u64::from(height) * u64::from(meta.width) {
-        return Err(Error::invalid(format!(
+    size_scale(width, height, meta).ok_or_else(|| {
+        Error::invalid(format!(
             "--size {width}x{height} has different proportions from the composition's {}x{}; give a size with the same proportions, or use --scale",
             meta.width, meta.height
-        )));
-    }
-    Ok(width as f32 / meta.width as f32)
+        ))
+    })
+}
+
+pub(crate) fn size_scale(width: u32, height: u32, meta: &CompositionMeta) -> Option<f32> {
+    (u64::from(width) * u64::from(meta.height) == u64::from(height) * u64::from(meta.width))
+        .then(|| width as f32 / meta.width as f32)
 }
 
 pub(crate) fn draft_scale(

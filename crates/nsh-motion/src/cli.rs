@@ -2639,7 +2639,7 @@ fn run_exact(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Res
         std::thread::sleep(Duration::from_millis(100));
     }
     server.shutdown();
-    Err(Error::Cancelled)
+    Ok(())
 }
 
 fn run_preview(args: PreviewArgs, cancel: &Cancel, extensions: &Extensions) -> Result<(), Error> {

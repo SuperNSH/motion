@@ -1,8 +1,9 @@
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
     process::Command,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -212,6 +213,115 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     assert_eq!(composition["height"], 180);
     assert_eq!(composition["durationInFrames"], 12);
     assert_eq!(composition["alpha"], false);
+    server.shutdown();
+}
+
+#[test]
+fn the_top_bar_keeps_quick_add_one_click_away() {
+    let dir = scratch("top-bar");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    for hook in ["id=\"add-text\"", "id=\"add-shape\"", "id=\"add-badge\"", "id=\"add-image\""] {
+        assert!(html.contains(hook), "quick add needs {hook}");
+    }
+    server.shutdown();
+}
+
+#[test]
+fn the_studio_page_carries_the_round_7_fixes() {
+    let dir = scratch("round-7");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    for hook in [
+        "occupied.has(other)",
+        "max-height: 30%",
+        "min-height: 48px",
+        "slice(0, slash + 1)) + studio.state.saved.relative",
+        "function withFocusedSync",
+        "Stop alpha",
+        "Stop colour as #RRGGBBAA",
+        "would pass the keyframe at",
+        "Distribute needs room between the outer layers",
+        "column-fill: auto",
+        "break-after: avoid",
+        "function keyChord",
+        "Shift+drag marquees the timeline",
+        "markers lane: add a marker at that frame",
+        "+ = - 0",
+        "Right-click or Alt+click it to remove it",
+        "Shadow on",
+        "#add-group .btn:not(.caret)::before",
+        "data-section=\"transform\"",
+        "function transitionProgress",
+    ] {
+        assert!(html.contains(hook), "the page needs {hook}");
+    }
+    assert!(!html.contains("help-scroll"), "the help sheet scrolls with an ordinary scrollbar");
+    server.shutdown();
+}
+
+#[test]
+fn the_studio_page_carries_the_round_8_fixes() {
+    let dir = scratch("round-8");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    for hook in [
+        "const target = hit || primaryLayer();",
+        "function pollStudioError",
+        "function markStudioError",
+        " · no longer exists",
+        "is gone; pick another file",
+        "function closeOnOutsidePointerdown",
+        "}, true);",
+        "splitter.blur();",
+        "aria-valuenow",
+        "label: \"Shadow\"",
+        "label: \"Radius\"",
+        "label: \"Stroke\"",
+        "label: \"Gradient angle\"",
+        "label: \"Padding\"",
+        "label: \"Inner radius\"",
+        "label: \"Head angle\"",
+        "class=\"field-hint\"",
+        "id=\"qa-options-toggle\"",
+        "function syncQaCompact",
+        ".qa-check.compact:not(.expanded) .qa-options",
+        "max-height: 30%",
+        "[data-kind=\"image\"] [data-section=\"transform\"]",
+        "id=\"f-src-choose\"",
+        "id=\"f-src-picker\"",
+    ] {
+        assert!(html.contains(hook), "the page needs {hook}");
+    }
+    assert!(!html.contains("label: \"Color\""), "no number field is recorded as a colour any more");
+    assert!(!html.contains("f-fill-note\" class=\"field-error\""), "the no-fill note is informational");
+    server.shutdown();
+}
+
+#[test]
+fn the_studio_page_carries_the_round_9_fixes() {
+    let dir = scratch("round-9");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    for hook in [
+        "if (app.picking) setPicking(false);",
+        "if (on && app.tool !== \"select\") setTool(\"select\");",
+        "toggleStudioInSelection(layer.id); if (!sel.ids.includes(layer.id)) return;",
+        "if (!hit && sel.ids.length > 1) { startMarquee(event); return; }",
+        "if (currentFlight && response.headers.get(\"Retry-After\") !== null) refreshState();",
+        ".viewport.razor #canvas { cursor: crosshair; }",
+    ] {
+        assert!(flat.contains(hook), "the page needs {hook}");
+    }
+    assert!(
+        !flat.contains("if (!sel.ids.includes(layer.id)) toggleStudioInSelection(layer.id);"),
+        "Shift+click on a selected clip removes it from the selection"
+    );
+    assert!(
+        !flat.contains("if (response.status === 410) { if (currentFlight) refreshState(); return null; }"),
+        "the frame route answers a stale version with the 204 the superseded retry already handles"
+    );
     server.shutdown();
 }
 
@@ -458,6 +568,92 @@ fn saved_props_land_next_to_the_entry_or_in_the_props_file_and_never_outside() {
 }
 
 #[test]
+fn a_plain_restart_loads_the_saved_props_and_a_props_flag_wins() {
+    let dir = scratch("saved-props");
+    let entry = entry_in(dir.path());
+    let (server, _) = start(&entry);
+    let saved = json!({ "title": "From the file", "count": 3 });
+    let body = json!({ "composition": COMPOSITION, "props": saved }).to_string();
+    let reply = post(server.port(), "/api/props/save", &body);
+    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    server.shutdown();
+    let file = dir.path().join("animated.props.json");
+    let before = std::fs::metadata(&file).expect("the saved file").modified().expect("a modification time");
+
+    let preview = spawn_preview(&entry, &[]);
+    let state = wait_for(preview.port, |state| state["props"] == saved);
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(get(preview.port, "/api/state").json()["props"], saved, "a plain restart loads the saved file");
+    let notes = preview.end();
+    assert!(notes.contains("note: loaded props from animated.props.json"), "{notes}");
+    assert_eq!(
+        std::fs::metadata(&file).expect("the saved file").modified().expect("a modification time"),
+        before,
+        "startup writes nothing"
+    );
+
+    let mut options = ExactOptions::new(&entry);
+    options.props = Some(json!({ "title": "From the flag" }));
+    let (server, _) = start_with(options);
+    assert_eq!(
+        get(server.port(), "/api/state").json()["props"],
+        json!({ "title": "From the flag" }),
+        "--props wins over the saved file"
+    );
+    assert_eq!(get(server.port(), "/api/state").json()["propsSource"], Value::Null, "inline props name no file");
+    server.shutdown();
+}
+
+#[test]
+fn the_state_names_the_file_the_props_were_loaded_from() {
+    let dir = scratch("props-source");
+    let entry = entry_in(dir.path());
+    let (server, _) = start(&entry);
+    let state = get(server.port(), "/api/state").json();
+    assert_eq!(
+        (state["props"].clone(), state["propsSource"].clone()),
+        (Value::Null, Value::Null),
+        "nothing loaded names no file: {state}"
+    );
+    server.shutdown();
+
+    let saved = json!({ "title": "From the file", "count": 3 });
+    let (server, _) = start(&entry);
+    let body = json!({ "composition": COMPOSITION, "props": saved }).to_string();
+    let reply = post(server.port(), "/api/props/save", &body);
+    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    server.shutdown();
+
+    let preview = spawn_preview(&entry, &[]);
+    let state = wait_for(preview.port, |state| state["props"] == saved);
+    assert_eq!(state["propsSource"], "animated.props.json", "the auto-loaded file is named: {state}");
+    preview.end();
+
+    let inside = format!("@{}", dir.path().join("animated.props.json").display());
+    let preview = spawn_preview(&entry, &["--props", &inside]);
+    let state = wait_for(preview.port, |state| state["compositions"].as_array().is_some_and(|list| !list.is_empty()));
+    assert_eq!(
+        (state["props"].clone(), state["propsSource"].clone()),
+        (saved.clone(), json!("animated.props.json")),
+        "a --props file inside the project is named relative to it: {state}"
+    );
+    preview.end();
+
+    let elsewhere = scratch("props-source-outside");
+    let outside = elsewhere.path().join("props.json");
+    std::fs::write(&outside, saved.to_string()).expect("writes the props");
+    let typed = format!("@{}", outside.display());
+    let preview = spawn_preview(&entry, &["--props", &typed]);
+    let state = wait_for(preview.port, |state| state["props"] == saved);
+    assert_eq!(
+        state["propsSource"],
+        outside.display().to_string(),
+        "a file outside the project is named as typed: {state}"
+    );
+    preview.end();
+}
+
+#[test]
 fn a_render_request_is_refused_outside_the_project_or_out_of_shape() {
     let dir = scratch("render-refused");
     let (server, _) = start(&entry_in(dir.path()));
@@ -694,8 +890,9 @@ fn a_frame_of_an_old_version_is_gone() {
     let dir = scratch("gone");
     let (server, version) = start(&entry_in(dir.path()));
     let reply = get(server.port(), &format!("/frame/{}/{COMPOSITION}/1.png?scale=0.5", version - 1));
-    assert_eq!(reply.status, 410);
-    assert_eq!(reply.json()["error"]["code"], "ERR_EXACT_STALE_VERSION");
+    assert_eq!(reply.status, 204, "{}", String::from_utf8_lossy(&reply.body));
+    assert_eq!(reply.header("retry-after"), Some("1"), "{:?}", reply.headers);
+    assert!(reply.body.is_empty(), "the 204 carries no body");
     server.shutdown();
 }
 
@@ -718,7 +915,7 @@ fn next_event(reader: &mut BufReader<TcpStream>, wanted: impl Fn(&Value) -> bool
                     }
                 }
             }
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(error) => panic!("reading the event stream: {error}"),
         }
     }
@@ -755,11 +952,9 @@ fn a_saved_source_rebuilds_at_once_and_a_broken_one_keeps_the_frames() {
     let rebuilt = next_event(&mut reader, |value| value["version"] == rebuilt_version);
     assert!(rebuilt["error"].is_null());
     assert_eq!(get(port, "/api/state").json()["version"], rebuilt_version);
-    assert_eq!(
-        get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=0.5")).status,
-        410,
-        "the old version is gone"
-    );
+    let gone = get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=0.5"));
+    assert_eq!(gone.status, 204, "the old version is gone: {}", String::from_utf8_lossy(&gone.body));
+    assert_eq!(gone.header("retry-after"), Some("1"), "the page retries at once");
     let rebuilt_frame = get(port, &format!("/frame/{rebuilt_version}/{COMPOSITION}/5.png?scale=0.5"));
     assert_eq!(rebuilt_frame.status, 200);
     assert_eq!(decode_png(&rebuilt_frame.body), still(&entry, 5, 0.5));
@@ -896,21 +1091,99 @@ fn the_waveform_of_the_mixed_audio_is_normalised_buckets_over_its_duration() {
     server.shutdown();
 }
 
+fn keep_alive_get(stream: &mut TcpStream, port: u16, path: &str) {
+    stream
+        .write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
+        .expect("writes the request");
+}
+
+fn read_response(stream: &mut TcpStream) -> Reply {
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let split = loop {
+        if let Some(at) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            break at + 4;
+        }
+        let read = stream.read(&mut chunk).expect("reads the response");
+        assert!(read > 0, "the connection closed before a response head: {:?}", String::from_utf8_lossy(&bytes));
+        bytes.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8_lossy(&bytes[..split]).into_owned();
+    let len = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim().parse::<usize>().expect("a content length"))
+        .expect("a content-length header");
+    while bytes.len() < split + len {
+        let read = stream.read(&mut chunk).expect("reads the body");
+        assert!(read > 0, "the body ended early");
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    parse_reply(&bytes[..split + len])
+}
+
 #[test]
-fn a_newer_frame_supersedes_a_long_seek_and_both_end_quickly() {
+fn a_superseded_frame_request_gets_a_204_and_its_connection_stays_usable() {
     let dir = scratch("seek");
     let entry = long_composition(dir.path(), 30000);
     let (server, version) = start(&entry);
     let port = server.port();
+    let far = format!("/frame/{version}/{COMPOSITION}/29000.png?scale=0.5");
+    for (round, reused, near_frame) in [(0, false, 3u32), (1, true, 43)] {
+        let started = Instant::now();
+        let mut older = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+        older.set_read_timeout(Some(Duration::from_secs(20))).expect("a read timeout");
+        if reused {
+            keep_alive_get(&mut older, port, "/api/state");
+            assert_eq!(read_response(&mut older).status, 200, "the keep-alive connection served a request first");
+        }
+        keep_alive_get(&mut older, port, &far);
+        thread::sleep(Duration::from_millis(200));
+        let near = get(port, &format!("/frame/{version}/{COMPOSITION}/{near_frame}.png?scale=0.5"));
+        assert_eq!(near.status, 200, "round {round}: {}", String::from_utf8_lossy(&near.body));
+        older.set_read_timeout(Some(Duration::from_secs(5))).expect("a read timeout");
+        let superseded = read_response(&mut older);
+        assert_eq!(superseded.status, 204, "round {round}: {:?}", String::from_utf8_lossy(&superseded.body));
+        assert!(superseded.body.is_empty(), "round {round}: the 204 carries a body");
+        assert_eq!(superseded.header("connection"), Some("keep-alive"), "round {round}");
+        keep_alive_get(&mut older, port, "/api/state");
+        let after = read_response(&mut older);
+        assert_eq!(after.status, 200, "round {round}: the connection still answers after the 204");
+        assert!(after.json()["version"].is_u64(), "round {round}: {}", String::from_utf8_lossy(&after.body));
+        assert!(started.elapsed() < Duration::from_secs(5), "round {round}: both ended in {:?}", started.elapsed());
+    }
+    server.shutdown();
+}
+
+#[test]
+fn a_frame_request_cut_by_a_rebuild_gets_a_204_and_the_new_version_answers() {
+    let dir = scratch("rebuild-cut");
+    let entry = long_composition(dir.path(), 30000);
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+    stream.set_read_timeout(Some(Duration::from_secs(20))).expect("a read timeout");
+    keep_alive_get(&mut stream, port, &format!("/frame/{version}/{COMPOSITION}/20000.png?scale=0.5"));
+    thread::sleep(Duration::from_millis(300));
+    let source = std::fs::read_to_string(&entry).expect("the long composition");
+    std::fs::write(&entry, format!("{source}\n// saved\n")).expect("saves the source");
     let started = Instant::now();
-    let far = thread::spawn(move || get(port, &format!("/frame/{version}/{COMPOSITION}/29000.png?scale=0.5")));
-    thread::sleep(Duration::from_millis(200));
-    let near = get(port, &format!("/frame/{version}/{COMPOSITION}/3.png?scale=0.5"));
-    assert_eq!(near.status, 200, "{}", String::from_utf8_lossy(&near.body));
-    let far = far.join().expect("the far request thread");
-    assert_eq!(far.status, 503);
-    assert_eq!(far.json()["error"]["code"], "ERR_EXACT_SUPERSEDED");
-    assert!(started.elapsed() < Duration::from_secs(5), "both ended in {:?}", started.elapsed());
+    let cut = read_response(&mut stream);
+    assert_eq!(
+        cut.status,
+        204,
+        "a request retired by the rebuild is retried, not refused: {}",
+        String::from_utf8_lossy(&cut.body)
+    );
+    assert_eq!(cut.header("retry-after"), Some("1"), "{:?}", cut.headers);
+    assert!(cut.body.is_empty(), "the 204 carries no body");
+    assert!(started.elapsed() < Duration::from_secs(5), "the retired seek ended in {:?}", started.elapsed());
+    let rebuilt = wait_for(port, |state| state["version"].as_u64().is_some_and(|current| current > version));
+    let fresh = format!("/frame/{}/{COMPOSITION}/5.png?scale=0.5", rebuilt["version"].as_u64().expect("a version"));
+    assert_eq!(get(port, &fresh).status, 200);
+    keep_alive_get(&mut stream, port, "/api/state");
+    assert_eq!(read_response(&mut stream).status, 200, "the connection still answers after the 204");
     server.shutdown();
 }
 
@@ -1021,10 +1294,12 @@ fn edits_start_empty_and_walk_their_history() {
             "version": 0,
             "composition": COMPOSITION,
             "document": { "layers": [] },
-            "history": { "undo": 0, "redo": 0, "label": null },
+            "history": { "undo": 0, "redo": 0, "label": null, "redoLabel": null, "entries": [], "redoEntries": [] },
             "saved": null,
             "dirty": false,
-            "studioError": null
+            "studioError": null,
+            "orphaned": [],
+            "measured": {}
         })
     );
     assert_eq!(get(port, "/api/state").json()["editsVersion"], 0);
@@ -1033,8 +1308,15 @@ fn edits_start_empty_and_walk_their_history() {
     assert_eq!(first.status, 200, "{}", String::from_utf8_lossy(&first.body));
     let state = first.json();
     assert_eq!(state["version"], 1);
-    assert_eq!(state["history"], json!({ "undo": 1, "redo": 0, "label": "Add Headline" }));
+    assert_eq!(state["history"], history(1, 0, Some("Add Headline"), None, &["Add Headline"], &[]));
     assert_eq!(state["dirty"], true);
+    assert_eq!(
+        state["measured"]["l_cccc3333"],
+        json!({ "width": 360.0, "height": 56.0 }),
+        "the badge is measured: {}",
+        state["measured"]
+    );
+    assert!(state["measured"]["l_bbbb2222"].is_null(), "shapes are not measured");
     let headline = &state["document"]["layers"][0];
     assert_eq!(headline["duration"], 30, "defaults are filled in: {headline}");
     assert_eq!(headline["fontFamily"], "Inter");
@@ -1058,13 +1340,16 @@ fn edits_start_empty_and_walk_their_history() {
     assert_eq!(coalesced.json()["version"], 3);
     assert_eq!(
         coalesced.json()["history"],
-        json!({ "undo": 2, "redo": 0, "label": "Move Headline" }),
+        history(2, 0, Some("Move Headline"), None, &["Add Headline", "Move Headline"], &[]),
         "one undo point per gesture"
     );
     let mut other = dragged_again.clone();
     other["layers"][1]["rotation"] = json!(25);
     let separate = post_edit(port, COMPOSITION, &other, r#"{ "label": "Turn Box", "coalesce": "rotate:l_bbbb2222" }"#);
-    assert_eq!(separate.json()["history"], json!({ "undo": 3, "redo": 0, "label": "Turn Box" }));
+    assert_eq!(
+        separate.json()["history"],
+        history(3, 0, Some("Turn Box"), None, &["Add Headline", "Move Headline", "Turn Box"], &[])
+    );
 
     let undone = post(port, "/api/edits/undo", "{}");
     assert_eq!(undone.status, 200);
@@ -1075,13 +1360,30 @@ fn edits_start_empty_and_walk_their_history() {
     );
     assert_eq!(state["document"]["layers"][1]["rotation"], 10, "the box is back where it was");
     let redone = post(port, "/api/edits/redo", "{}");
-    assert_eq!(redone.json()["history"], json!({ "undo": 3, "redo": 0, "label": "Turn Box" }));
+    assert_eq!(
+        redone.json()["history"],
+        history(3, 0, Some("Turn Box"), None, &["Add Headline", "Move Headline", "Turn Box"], &[])
+    );
     assert_eq!(redone.json()["document"]["layers"][1]["rotation"], 25);
     assert_eq!(redone.json()["version"], 6);
-    for version in 7..=9 {
+    let undo_to_redo = post(port, "/api/edits/undo", "{}").json();
+    assert_eq!(undo_to_redo["version"], 7);
+    assert_eq!(
+        undo_to_redo["history"],
+        history(2, 1, Some("Move Headline"), Some("Turn Box"), &["Add Headline", "Move Headline"], &["Turn Box"]),
+        "redoLabel names the redo and the redo stack is listed oldest first"
+    );
+    let redo_by_name = post(port, "/api/edits/redo", &json!({ "composition": COMPOSITION }).to_string());
+    assert_eq!(redo_by_name.json()["version"], 8);
+    assert_eq!(
+        redo_by_name.json()["history"],
+        history(3, 0, Some("Turn Box"), None, &["Add Headline", "Move Headline", "Turn Box"], &[])
+    );
+    assert_eq!(redo_by_name.json()["document"]["layers"][1]["rotation"], 25);
+    for version in 9..=11 {
         let undone = post(port, "/api/edits/undo", "{}").json();
-        assert_eq!(undone["version"], version);
-        assert_eq!(undone["history"]["undo"], 9 - version);
+        assert_eq!(undone["version"], version, "{}", undone);
+        assert_eq!(undone["history"]["undo"], 11 - version);
     }
     let empty = post(port, "/api/edits/undo", "{}").json();
     assert_eq!(empty["document"], json!({ "layers": [] }));
@@ -1089,15 +1391,16 @@ fn edits_start_empty_and_walk_their_history() {
     let exhausted = post(port, "/api/edits/undo", "{}").json();
     assert_eq!(
         (exhausted["version"].as_u64(), exhausted["history"]["undo"].as_u64()),
-        (Some(9), Some(0)),
+        (Some(11), Some(0)),
         "nothing to undo changes nothing"
     );
     let bodyless =
         post_with(port, &format!("127.0.0.1:{port}"), "/api/edits/redo", "", &[("Content-Type", "application/json")]);
     assert_eq!(bodyless.status, 200, "an empty body counts as {{}}");
-    assert_eq!(bodyless.json()["history"]["redo"], 2);
-    assert_eq!(get(port, "/api/edits").json()["version"], 10);
-    assert_eq!(get(port, "/api/state").json()["editsVersion"], 10);
+    assert_eq!(bodyless.json()["history"]["redo"], 2, "one of three redos is taken");
+    assert_eq!(bodyless.json()["history"]["undo"], 1);
+    assert_eq!(get(port, "/api/edits").json()["version"], 12);
+    assert_eq!(get(port, "/api/state").json()["editsVersion"], 12);
 
     for (document, field) in [
         (json!({ "layers": [{ "id": "l_1", "kind": "text", "opacity": 1.5 }] }), "layers[0].opacity"),
@@ -1130,8 +1433,26 @@ fn edits_start_empty_and_walk_their_history() {
         post(port, "/api/edits", r#"{"composition": "animated", "document": {"layers": []}, "colour": 1}"#).status,
         400
     );
-    assert_eq!(get(port, "/api/edits").json()["version"], 10, "refused edits change nothing");
+    assert_eq!(get(port, "/api/edits").json()["version"], 12, "refused edits change nothing");
     server.shutdown();
+}
+
+fn history(
+    undo: u64,
+    redo: u64,
+    label: Option<&str>,
+    redo_label: Option<&str>,
+    entries: &[&str],
+    redo_entries: &[&str],
+) -> Value {
+    json!({
+        "undo": undo,
+        "redo": redo,
+        "label": label,
+        "redoLabel": redo_label,
+        "entries": entries.iter().map(|label| json!({ "label": label, "composition": COMPOSITION })).collect::<Vec<_>>(),
+        "redoEntries": redo_entries.iter().map(|label| json!({ "label": label, "composition": COMPOSITION })).collect::<Vec<_>>(),
+    })
 }
 
 #[test]
@@ -1251,6 +1572,99 @@ fn saving_writes_the_sidecar_without_a_rebuild_and_a_new_server_loads_it() {
 }
 
 #[test]
+fn dirty_reports_unsaved_documents_not_the_edit_count() {
+    let dir = scratch("edits-dirty");
+    let entry = entry_in(dir.path());
+    let (server, _) = start(&entry);
+    let port = server.port();
+    let marker = json!({ "layers": [], "markers": [{ "frame": 60, "label": "Intro" }] });
+    let added = post_edit(port, COMPOSITION, &marker, r#"{ "label": "Add marker" }"#);
+    assert_eq!((added.json()["version"].as_u64(), added.json()["dirty"].as_bool()), (Some(1), Some(true)));
+    let undone = post(port, "/api/edits/undo", "{}").json();
+    assert_eq!(undone["document"], json!({ "layers": [] }), "the marker is gone");
+    assert_eq!(undone["history"]["redo"], 1, "the undo is on the redo stack");
+    assert_eq!(undone["dirty"], false, "the document equals the never-saved empty one: {undone}");
+    let redone = post(port, "/api/edits/redo", "{}").json();
+    assert_eq!((redone["dirty"].as_bool(), redone["document"]["markers"][0]["frame"].as_u64()), (Some(true), Some(60)));
+    let cleared = post_edit(port, COMPOSITION, &json!({ "layers": [] }), r#"{ "label": "Delete marker" }"#);
+    assert_eq!(
+        (cleared.json()["version"].as_u64(), cleared.json()["dirty"].as_bool()),
+        (Some(4), Some(false)),
+        "an empty document is nothing to save"
+    );
+    assert_eq!(get(port, "/api/edits").json()["dirty"], false);
+
+    let again = post_edit(port, COMPOSITION, &marker, r#"{ "label": "Add marker" }"#);
+    assert_eq!((again.json()["version"].as_u64(), again.json()["dirty"].as_bool()), (Some(5), Some(true)));
+    let saved = post(port, "/api/edits/save", "{}");
+    assert_eq!(saved.status, 200, "{}", String::from_utf8_lossy(&saved.body));
+    let state = get(port, "/api/edits").json();
+    assert_eq!((state["dirty"].as_bool(), state["saved"]["version"].as_u64()), (Some(false), Some(5)));
+    let mut moved = marker.clone();
+    moved["markers"][0]["frame"] = json!(90);
+    let edited = post_edit(port, COMPOSITION, &moved, r#"{ "label": "Move marker" }"#);
+    assert_eq!(edited.json()["dirty"], true);
+    let undone = post(port, "/api/edits/undo", "{}").json();
+    assert_eq!(
+        (undone["document"].clone(), undone["dirty"].as_bool()),
+        (marker.clone(), Some(false)),
+        "the saved marker is back: {undone}"
+    );
+    assert_eq!(post(port, "/api/edits/redo", "{}").json()["dirty"], true);
+    server.shutdown();
+
+    let (server, _) = start(&entry);
+    let port = server.port();
+    let loaded = get(port, "/api/edits").json();
+    assert_eq!(
+        (loaded["document"].clone(), loaded["dirty"].as_bool()),
+        (marker.clone(), Some(false)),
+        "the sidecar loads clean"
+    );
+    let edited = post_edit(port, COMPOSITION, &edit_document(), r#"{ "label": "Add layers" }"#);
+    assert_eq!(edited.json()["dirty"], true);
+    let undone = post(port, "/api/edits/undo", "{}").json();
+    assert_eq!(
+        (undone["document"].clone(), undone["dirty"].as_bool()),
+        (marker.clone(), Some(false)),
+        "back at the saved document: {undone}"
+    );
+    let mut relabelled = marker.clone();
+    relabelled["markers"][0]["label"] = json!("Cut");
+    let same_frame = post_edit(port, COMPOSITION, &relabelled, r#"{ "label": "Label marker" }"#);
+    assert_eq!(same_frame.json()["dirty"], true, "a label is part of the saved document");
+    assert_eq!(post(port, "/api/edits/undo", "{}").json()["dirty"], false);
+    server.shutdown();
+}
+
+#[test]
+fn unsaved_work_in_any_composition_keeps_the_dirty_flag_on() {
+    let dir = scratch("edits-dirty-multi");
+    let entry = dir.path().join("multi.tsx");
+    std::fs::copy(fixture("multi.tsx"), &entry).expect("copies the fixture");
+    let (server, _) = start(&entry);
+    let port = server.port();
+    let first = json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "First" }] });
+    assert_eq!(get(port, "/api/edits?composition=second").json()["dirty"], false);
+    let edited = post_edit(port, "first", &first, r#"{ "label": "Edit the first" }"#);
+    assert_eq!(edited.json()["dirty"], true);
+    assert_eq!(
+        get(port, "/api/edits?composition=second").json()["dirty"],
+        true,
+        "another composition's reply still reports the first's unsaved layers"
+    );
+    assert_eq!(post(port, "/api/edits/save", "{}").status, 200);
+    assert_eq!(get(port, "/api/edits?composition=second").json()["dirty"], false);
+    assert_eq!(post(port, "/api/edits/undo", &json!({ "composition": "first" }).to_string()).status, 200);
+    assert_eq!(
+        get(port, "/api/edits?composition=first").json()["dirty"],
+        true,
+        "undoing past the saved document is unsaved work"
+    );
+    server.shutdown();
+}
+
+#[test]
 fn the_sidecar_name_comes_from_the_entry_and_never_from_the_request() {
     let dir = scratch("edits-name");
     let entry = entry_in(dir.path());
@@ -1294,7 +1708,11 @@ fn export_tsx_returns_a_module_with_a_sequence_per_layer() {
     assert_eq!(hidden.status, 200);
     let hidden = hidden.json();
     let tsx = hidden["tsx"].as_str().expect("the module");
-    assert_eq!(tsx.matches("<Sequence ").count(), 1, "{tsx}");
+    assert_eq!(tsx.matches("<Sequence ").count(), 2, "a hidden layer is exported switched off: {tsx}");
+    assert!(
+        tsx.contains("display: \"none\"") && tsx.contains("function Layer_Text()") && !tsx.contains("Layer_l_2"),
+        "{tsx}"
+    );
     assert!(tsx.contains("justifyContent"), "{tsx}");
     let bad = post(
         port,
@@ -1478,6 +1896,74 @@ fn a_check_runs_in_the_background_and_reports_its_findings() {
     server.shutdown();
 }
 
+fn wait_check(port: u16) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let status = get(port, "/api/check/status").json();
+        if status["state"] != "running" {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "the check did not end within two minutes: {status}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn finding_nodes(status: &Value) -> Vec<(&str, Value)> {
+    status["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|finding| (finding["code"].as_str().expect("a code"), finding["node"].clone()))
+        .collect()
+}
+
+#[test]
+fn a_check_reports_studio_layers_by_name() {
+    let dir = scratch("check-studio");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let run = |safe_area: bool| {
+        let started = post(
+            port,
+            "/api/check",
+            &json!({ "composition": COMPOSITION, "safeArea": safe_area, "captionZone": 20 }).to_string(),
+        );
+        assert_eq!(started.status, 202, "{}", String::from_utf8_lossy(&started.body));
+        let status = wait_check(port);
+        assert_eq!(status["state"], "done", "{status}");
+        status
+    };
+    let plain = run(true);
+    assert!(
+        !finding_nodes(&plain).iter().any(|(code, node)| *code == "MOTION_W014" || node == "Lower third"),
+        "the composition alone has nothing in the caption zone and no Lower third: {plain}"
+    );
+
+    let badge = json!({ "layers": [
+        { "id": "l_lower3rd", "kind": "badge", "name": "Lower third", "text": "Hello", "x": 16, "y": 150 }
+    ] });
+    assert_eq!(post_edit(port, COMPOSITION, &badge, "{}").status, 200);
+    let edited = run(true);
+    let findings = finding_nodes(&edited);
+    for code in ["MOTION_W014", "MOTION_W013"] {
+        assert!(findings.contains(&(code, json!("Lower third"))), "{code} names the badge layer: {edited}");
+    }
+    let finding = edited["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|finding| finding["code"].as_str() == Some("MOTION_W014"))
+        .expect("the caption-zone finding");
+    assert_eq!(&finding["frames"], &json!({ "start": 0, "end": 11 }), "the badge spans the composition");
+    let region = &finding["region"];
+    assert_eq!(
+        region,
+        &json!({ "x": 32, "y": 166, "width": 328, "height": 24 }),
+        "the region is the badge's text in composition pixels: {finding}"
+    );
+    server.shutdown();
+}
+
 #[test]
 fn the_edit_routes_refuse_other_origins_and_plain_text_bodies() {
     let dir = scratch("edits-csrf");
@@ -1512,18 +1998,34 @@ fn the_edit_routes_refuse_other_origins_and_plain_text_bodies() {
             assert_eq!(bodyless.json()["error"]["code"], "ERR_EXACT_CONTENT_TYPE");
         }
     }
+    let limit = 2 * 1024 * 1024;
     let oversized = raw(
         port,
         &format!(
             "POST /api/edits HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            256 * 1024 + 1
+            limit + 1
         ),
     );
-    assert_eq!(oversized.status, 400);
+    assert_eq!(oversized.status, 400, "the cap is read from the head before the body");
     let message = oversized.json()["error"]["message"].clone();
-    assert!(message.as_str().expect("a message").contains("larger than"), "{message}");
+    assert!(message.as_str().expect("a message").contains(&format!("larger than {limit}")), "{message}");
+    let props_cap = raw(
+        port,
+        &format!(
+            "POST /api/props HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            limit
+        ),
+    );
+    assert_eq!(props_cap.status, 400, "props keep their own cap");
+    let expected = post_with(port, &host, "/api/edits", "", &[json, ("Expect", "100-continue")]);
+    assert_eq!(expected.status, 400);
+    assert_eq!(expected.json()["error"]["message"], "send a Content-Length body without Expect or Transfer-Encoding");
+    let long_key = post_edit(port, COMPOSITION, &edit_document(), &json!({ "coalesce": "k".repeat(81) }).to_string());
+    assert_eq!(long_key.status, 400, "a coalesce key is at most 80 characters");
     assert_eq!(get(port, "/api/edits").json()["version"], 0, "nothing was applied");
     assert_eq!(get(port, "/api/check/status").json()["state"], "idle");
+    let long_key = post_edit(port, COMPOSITION, &edit_document(), &json!({ "coalesce": "k".repeat(80) }).to_string());
+    assert_eq!(long_key.status, 200, "an 80-character key is accepted");
     let fits = format!(
         r#"{{"composition": "animated", "document": {{"layers": [{{"id": "l_1", "kind": "text", "text": "{}"}}]}}}}"#,
         "a".repeat(100 * 1024)
@@ -1539,7 +2041,7 @@ fn the_edit_routes_refuse_other_origins_and_plain_text_bodies() {
 }
 
 #[test]
-fn the_edits_query_selects_a_composition_and_the_history_is_shared() {
+fn the_edits_query_selects_a_composition_and_the_history_is_per_composition() {
     let dir = scratch("edits-query");
     let entry = dir.path().join("multi.tsx");
     std::fs::copy(fixture("multi.tsx"), &entry).expect("copies the fixture");
@@ -1554,39 +2056,1126 @@ fn the_edits_query_selects_a_composition_and_the_history_is_shared() {
     assert!(ids.len() >= 2, "{ids:?}");
     let selected = get(port, "/api/edits").json();
     assert_eq!(selected["composition"], ids[0], "without a query the selected composition is described");
-    let document = json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "Second" }] });
-    let edited = post_edit(port, &ids[1], &document, r#"{ "label": "Edit the second" }"#);
-    assert_eq!(edited.status, 200, "{}", String::from_utf8_lossy(&edited.body));
-    assert_eq!(edited.json()["composition"], ids[1]);
-    let second = get(port, &format!("/api/edits?composition={}", ids[1])).json();
-    assert_eq!(second["composition"], ids[1]);
-    assert_eq!(second["document"]["layers"][0]["text"], "Second");
-    assert_eq!(second["history"], json!({ "undo": 1, "redo": 0, "label": "Edit the second" }));
-    let first = get(port, &format!("/api/edits?composition={}", ids[0])).json();
-    assert_eq!(first["composition"], ids[0]);
-    assert_eq!(first["document"], json!({ "layers": [] }), "the first composition has no layers");
-    assert_eq!(first["history"]["undo"], 1, "the history is shared across compositions");
+    let second = json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "Second" }] });
+    let first = json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "First" }] });
+    let edit = |composition: &str, document: &Value, label: &str| {
+        let reply = post_edit(port, composition, document, &json!({ "label": label }).to_string());
+        assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+        reply.json()
+    };
+    let edited = edit(&ids[1], &second, "Edit the second");
+    assert_eq!(edited["composition"], ids[1]);
+    let state = get(port, &format!("/api/edits?composition={}", ids[1])).json();
+    assert_eq!(state["composition"], ids[1]);
+    assert_eq!(state["document"]["layers"][0]["text"], "Second");
+    assert_eq!(state["history"]["undo"], 1);
+    assert_eq!(state["history"]["label"], "Edit the second");
+    let first_state = get(port, &format!("/api/edits?composition={}", ids[0])).json();
+    assert_eq!(first_state["composition"], ids[0]);
+    assert_eq!(first_state["document"], json!({ "layers": [] }), "the first composition has no layers");
+    assert_eq!(first_state["history"]["undo"], 0, "the history is kept per composition");
     assert_eq!(
         get(port, &format!("/api/edits?composition={}", ids[1])).body,
-        second.to_string().as_bytes(),
+        state.to_string().as_bytes(),
         "a repeated read is stable"
     );
     let unknown = get(port, "/api/edits?composition=nope");
     assert_eq!(unknown.status, 404);
     assert_eq!(unknown.json()["error"]["code"], "ERR_EXACT_NOT_FOUND");
-    let undone = post(port, "/api/edits/undo", "{}").json();
+
+    edit(&ids[0], &first, "Edit the first");
+    let moved = json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "Second, moved", "x": 40 }] });
+    edit(&ids[1], &moved, "Move the second");
+    let undone = post(port, "/api/edits/undo", &json!({ "composition": ids[1] }).to_string()).json();
+    assert_eq!(undone["composition"], ids[1], "the undo names the composition it walked");
+    assert_eq!(undone["document"]["layers"][0]["text"], "Second", "the move on the second is undone");
+    assert_eq!(undone["history"]["undo"], 1);
+    assert_eq!(undone["history"]["redo"], 1);
+    assert_eq!(undone["history"]["redoLabel"], "Move the second");
+    assert_eq!(undone["history"]["entries"], json!([{ "label": "Edit the second", "composition": ids[1] }]));
+    assert_eq!(undone["history"]["redoEntries"], json!([{ "label": "Move the second", "composition": ids[1] }]));
     assert_eq!(
-        (
-            undone["composition"].as_str(),
-            undone["document"]["layers"].as_array().is_some_and(|layers| layers.is_empty())
-        ),
-        (Some(ids[0].as_str()), true),
-        "the reply describes the selected composition"
+        get(port, &format!("/api/edits?composition={}", ids[0])).json()["history"]["undo"],
+        1,
+        "the first composition's history is untouched"
     );
     assert_eq!(
-        get(port, &format!("/api/edits?composition={}", ids[1])).json()["document"],
-        json!({ "layers": [] }),
-        "the second composition's edit was undone"
+        get(port, &format!("/api/edits?composition={}", ids[0])).json()["document"]["layers"][0]["text"],
+        "First"
+    );
+    let redone = post(port, "/api/edits/redo", &json!({ "composition": ids[1] }).to_string()).json();
+    assert_eq!(redone["document"]["layers"][0]["x"], 40);
+    assert_eq!(redone["history"]["redo"], 0);
+    assert_eq!(redone["history"]["redoLabel"], Value::Null);
+    assert_eq!(redone["history"]["redoEntries"], json!([]), "a taken redo leaves the list");
+    let selected_undo = post(port, "/api/edits/undo", "{}").json();
+    assert_eq!(selected_undo["composition"], ids[0], "without a name the server's selection is walked");
+    assert_eq!(selected_undo["document"], json!({ "layers": [] }));
+    for route in ["/api/edits/undo", "/api/edits/redo"] {
+        let missing = post(port, route, &json!({ "composition": "nope" }).to_string());
+        assert_eq!(missing.status, 404, "{route} names an unknown composition");
+        let typed = post(port, route, r#"{"composition": 3}"#);
+        assert_eq!(typed.status, 400, "{route} takes a string");
+        assert_eq!(post(port, route, "[1]").status, 400, "{route} takes an object");
+        assert_eq!(post(port, route, r#"{"extra": 1}"#).status, 400, "{route} refuses other fields");
+    }
+    assert_eq!(get(port, &format!("/api/edits?composition={}", ids[0])).json()["history"]["undo"], 0);
+
+    let exported = post(port, "/api/edits/export-tsx", &json!({ "composition": ids[1] }).to_string()).json();
+    let tsx = exported["tsx"].as_str().expect("the module");
+    assert!(
+        tsx.contains("{\"Second, moved\"}") && !tsx.contains("First"),
+        "the export names the composition it was asked for: {tsx}"
+    );
+    let selected_export = post(port, "/api/edits/export-tsx", "{}").json();
+    assert!(
+        selected_export["tsx"].as_str().expect("the module").contains("return null;"),
+        "the server's selection has no layers"
+    );
+    let missing = post(port, "/api/edits/export-tsx", &json!({ "composition": "nope" }).to_string());
+    assert_eq!(missing.status, 404);
+    let named_document = post(
+        port,
+        "/api/edits/export-tsx",
+        &json!({ "composition": ids[0], "document": { "layers": [{ "id": "l_1", "kind": "text", "text": "Draft" }] } })
+            .to_string(),
+    );
+    assert_eq!(named_document.status, 200);
+    assert!(named_document.json()["tsx"].as_str().expect("the module").contains("Draft"));
+    server.shutdown();
+}
+
+#[test]
+fn the_history_lists_the_redo_stack_oldest_first_with_the_next_redo_last() {
+    let dir = scratch("edits-redo-entries");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let layer = |text: &str| json!({ "layers": [{ "id": "l_1", "kind": "text", "text": text }] });
+    for text in ["One", "Two", "Three"] {
+        let reply = post_edit(port, COMPOSITION, &layer(text), &json!({ "label": format!("Edit {text}") }).to_string());
+        assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    }
+    let state = get(port, "/api/edits").json();
+    assert_eq!(state["history"]["entries"].as_array().expect("entries").len(), 3);
+    assert_eq!(state["history"]["redoEntries"], json!([]), "nothing to redo, nothing listed");
+    for _ in 0..2 {
+        assert_eq!(post(port, "/api/edits/undo", "{}").status, 200);
+    }
+    let history = get(port, "/api/edits").json()["history"].clone();
+    let entries = history["entries"].as_array().expect("entries");
+    let redo = history["redoEntries"].as_array().expect("the redo stack is listed");
+    assert_eq!(entries.len(), 1, "one undo step is left: {history}");
+    assert_eq!(redo.len(), 2, "two redos are listed: {history}");
+    assert_eq!((history["undo"].clone(), history["redo"].clone()), (json!(1), json!(2)));
+    assert_eq!(redo[1]["label"], history["redoLabel"], "the last listed redo is the next one");
+    assert_eq!(redo[1]["label"], "Edit Two");
+    assert_eq!(redo[0]["label"], "Edit Three", "the stack is listed oldest first");
+    assert_eq!(redo[1]["composition"], COMPOSITION);
+    let redone = post(port, "/api/edits/redo", "{}").json();
+    assert_eq!(redone["document"]["layers"][0]["text"], "Two");
+    assert_eq!(redone["history"]["redoEntries"], json!([{ "label": "Edit Three", "composition": COMPOSITION }]));
+    server.shutdown();
+}
+
+fn pixel(width: u32, pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
+    let at = ((y * width + x) * 4) as usize;
+    pixels[at..at + 4].try_into().expect("four bytes")
+}
+
+fn tiny_png() -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, 4, 4);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut pixels = Vec::new();
+    for index in 0..16 {
+        pixels.extend_from_slice(&if index % 4 < 2 { [255, 0, 255, 255] } else { [0, 255, 0, 255] });
+    }
+    encoder.write_header().expect("a PNG header").write_image_data(&pixels).expect("PNG pixels");
+    out
+}
+
+fn wait_render(port: u16) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let status = get(port, "/api/render/status").json();
+        if status["state"] != "running" {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "the render did not end within two minutes: {status}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_render_size_in_pixels_sets_the_scale_at_full_precision() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("render-size");
+    let entry = dir.path().join("video.tsx");
+    let source = std::fs::read_to_string(fixture("render/animated.tsx")).expect("the fixture");
+    std::fs::write(&entry, source.replace("width={320} height={180}", "width={1920} height={1080}"))
+        .expect("writes the composition");
+    let (server, _) = start(&entry);
+    let port = server.port();
+    let ask = |fields: Value| {
+        let mut body = json!({ "composition": COMPOSITION, "output": "out.mp4", "codec": "h264", "frames": { "first": 0, "last": 3 } });
+        for (key, value) in fields.as_object().expect("fields") {
+            body[key] = value.clone();
+        }
+        let reply = post(port, "/api/render", &body.to_string());
+        (reply.status, reply.json(), String::from_utf8_lossy(&reply.body).into_owned())
+    };
+    for (fields, expected) in [
+        (json!({ "width": 1280 }), "width and height"),
+        (json!({ "width": 1280, "height": 720, "scale": 0.5 }), "scale"),
+        (json!({ "width": 1281, "height": 720 }), "even"),
+        (json!({ "width": 1280, "height": 8 }), "16 to 7680"),
+        (json!({ "width": 12800, "height": 7200 }), "16 to 7680"),
+        (json!({ "width": 1280, "height": 722 }), "proportions"),
+    ] {
+        let (status, reply, body) = ask(fields.clone());
+        assert_eq!(status, 400, "{fields}: {body}");
+        let message = reply["error"]["message"].as_str().expect("a message");
+        assert!(message.contains(expected), "{fields}: {message}");
+    }
+    assert_eq!(get(port, "/api/render/status").json()["state"], "idle", "nothing started");
+
+    let (status, started, body) = ask(json!({ "width": 1280, "height": 720 }));
+    assert_eq!(status, 202, "{body}");
+    assert_eq!(started["scale"], json!(1280.0f32 / 1920.0), "the scale is not rounded: {started}");
+    let status = wait_render(port);
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(status["scale"], json!(1280.0f32 / 1920.0), "{status}");
+    let info = nsh_media::probe(dir.path().join("out.mp4")).expect("probes the rendered file");
+    assert_eq!((info.width, info.height), (1280, 720), "{}x{}", info.width, info.height);
+    assert_eq!(info.frames, 4);
+    server.shutdown();
+}
+
+#[test]
+fn an_image_layer_is_confined_to_the_project_and_paints() {
+    let dir = scratch("edits-image");
+    let entry = entry_in(dir.path());
+    let assets = dir.path().join("assets");
+    std::fs::create_dir_all(&assets).expect("the assets directory");
+    std::fs::write(assets.join("logo.png"), tiny_png()).expect("the logo");
+    std::fs::write(assets.join("notes.txt"), b"not an image").expect("a text file");
+    let outside = tempfile::tempdir().expect("another temp dir");
+    std::fs::write(outside.path().join("secret.png"), tiny_png()).expect("a secret");
+    std::os::unix::fs::symlink(outside.path().join("secret.png"), assets.join("link.png")).expect("a link outside");
+    std::os::unix::fs::symlink(assets.join("logo.png"), assets.join("inside.png")).expect("a link inside");
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let url = format!("/frame/{version}/{COMPOSITION}/5.png?scale=1");
+    let base = decode_png(&get(port, &url).body);
+    let logo = |src: &str| json!({ "layers": [{ "id": "l_1", "kind": "image", "src": src, "x": 10, "y": 10, "width": 40, "height": 20 }] });
+    for src in [
+        "../logo.png",
+        "/etc/logo.png",
+        "assets/logo.png/",
+        "assets/../../logo.png",
+        "https://evil.example/logo.png",
+        "assets/notes.txt",
+    ] {
+        let reply = post_edit(port, COMPOSITION, &logo(src), "{}");
+        assert_eq!(reply.status, 400, "{src}: {}", String::from_utf8_lossy(&reply.body));
+        let message = reply.json()["error"]["message"].as_str().expect("a message").to_owned();
+        assert!(message.contains("layers[0].src must be a project-relative POSIX path"), "{src}: {message}");
+    }
+    for src in ["assets/missing.png", "assets/link.png"] {
+        let reply = post_edit(port, COMPOSITION, &logo(src), "{}");
+        assert_eq!(reply.status, 400, "{src}: {}", String::from_utf8_lossy(&reply.body));
+        let message = reply.json()["error"]["message"].as_str().expect("a message").to_owned();
+        assert!(message.contains("layers[0].src names no image in the project"), "{src}: {message}");
+        assert!(message.contains(src), "{src}: {message}");
+    }
+    assert_eq!(get(port, "/api/edits").json()["version"], 0, "refused images change nothing");
+    let inside = post_edit(port, COMPOSITION, &logo("assets/inside.png"), "{}");
+    assert_eq!(
+        inside.status,
+        200,
+        "a link that stays inside the project is read: {}",
+        String::from_utf8_lossy(&inside.body)
+    );
+    let added = post_edit(port, COMPOSITION, &logo("assets/logo.png"), r#"{ "label": "Add logo" }"#);
+    assert_eq!(added.status, 200, "{}", String::from_utf8_lossy(&added.body));
+    let frame = get(port, &url);
+    assert_eq!(frame.status, 200, "{}", String::from_utf8_lossy(&frame.body));
+    let frame = decode_png(&frame.body);
+    assert_eq!(pixel(320, &frame.2, 15, 12), [255, 0, 255, 255], "the logo's magenta stripe is painted");
+    assert_ne!(frame, base, "the image paints over the composition");
+    let document = added.json()["document"].clone();
+    assert_eq!(frame, studio_still(&entry, &document, 5), "the preview is the render's picture with the image");
+    let saved = post(port, "/api/edits/save", "{}");
+    assert_eq!(saved.status, 200);
+    server.shutdown();
+
+    let (server, loaded) = start(&entry);
+    let port = server.port();
+    let state = get(port, "/api/edits").json();
+    assert_eq!(state["document"], document, "the image layer is loaded from the sidecar");
+    assert!(state["studioError"].is_null(), "{state}");
+    assert_eq!(decode_png(&get(port, &format!("/frame/{loaded}/{COMPOSITION}/5.png?scale=1")).body), frame);
+    server.shutdown();
+
+    std::fs::remove_file(assets.join("logo.png")).expect("the logo goes away");
+    let (server, _) = start(&entry);
+    let state = get(server.port(), "/api/edits").json();
+    assert_eq!(state["document"], json!({ "layers": [] }), "a sidecar with a missing image loads nothing: {state}");
+    let error = state["studioError"].as_str().expect("an error");
+    assert!(error.contains("layers[0].src") && error.contains("assets/logo.png"), "{error}");
+    assert!(state["saved"].is_null());
+    server.shutdown();
+}
+
+#[test]
+fn an_image_file_that_vanishes_hides_its_layer_in_the_preview_and_is_reported() {
+    let dir = scratch("edits-vanished-image");
+    let entry = entry_in(dir.path());
+    let assets = dir.path().join("assets");
+    std::fs::create_dir_all(&assets).expect("the assets directory");
+    let png = tiny_png();
+    std::fs::write(assets.join("logo.png"), &png).expect("the logo");
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let url =
+        |version: u64, frame: u32, query: &str| format!("/frame/{version}/{COMPOSITION}/{frame}.png?scale=1{query}");
+    let frame = |version: u64, frame: u32, query: &str| {
+        let reply = get(port, &url(version, frame, query));
+        assert_eq!(reply.status, 200, "frame {frame}{query}: {}", String::from_utf8_lossy(&reply.body));
+        decode_png(&reply.body)
+    };
+    let rebuilt = |before: u64| {
+        wait_for(port, |state| state["version"].as_u64().is_some_and(|version| version != before))["version"]
+            .as_u64()
+            .expect("a version")
+    };
+    let logo = json!({ "layers": [
+        { "id": "l_1", "kind": "image", "src": "assets/logo.png", "x": 10, "y": 10, "width": 40, "height": 20 },
+        { "id": "l_2", "kind": "shape", "shape": "rect", "x": 100, "y": 100, "width": 40, "height": 40, "fill": "#ff8800" }
+    ] });
+    assert_eq!(post_edit(port, COMPOSITION, &logo, r#"{ "label": "Add logo" }"#).status, 200);
+    assert_eq!(pixel(320, &frame(version, 5, "").2, 15, 12), [255, 0, 255, 255], "the logo is painted");
+
+    std::fs::remove_file(assets.join("logo.png")).expect("the logo goes away");
+    let version = rebuilt(version);
+    let state = get(port, "/api/edits").json();
+    let error = state["studioError"].as_str().expect("the missing file is reported");
+    assert!(error.contains("layers[0].src names no image in the project: assets/logo.png"), "{error}");
+    for frame_number in [5, 6] {
+        assert_eq!(
+            frame(version, frame_number, ""),
+            frame(version, frame_number, "&hide=l_1"),
+            "frame {frame_number} paints as if the logo were hidden"
+        );
+    }
+    let without = frame(version, 6, "");
+    assert_ne!(pixel(320, &without.2, 15, 12), [255, 0, 255, 255], "nothing is painted where the logo was");
+    assert_eq!(pixel(320, &without.2, 120, 120), [255, 136, 0, 255], "the other layers still paint");
+    assert_eq!(post(port, "/api/check", &json!({ "composition": COMPOSITION }).to_string()).status, 202);
+    let check = wait_check(port);
+    assert_eq!(check["state"], "failed", "a check still fails loudly: {check}");
+    assert!(check["error"].as_str().unwrap_or("").contains("layers[0].src names no image in the project"), "{check}");
+
+    std::fs::write(assets.join("logo.png"), &png).expect("the logo is back");
+    let version = rebuilt(version);
+    let state = get(port, "/api/edits").json();
+    assert!(state["studioError"].is_null(), "the error clears when the file is back: {state}");
+    assert_eq!(pixel(320, &frame(version, 7, "").2, 15, 12), [255, 0, 255, 255], "the image paints again");
+    server.shutdown();
+}
+
+#[test]
+fn a_null_fill_clears_the_shape_and_reads_back_as_null() {
+    let dir = scratch("edits-null-fill");
+    let entry = entry_in(dir.path());
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let url = format!("/frame/{version}/{COMPOSITION}/5.png?scale=1");
+    let base = decode_png(&get(port, &url).body);
+    let centre = |pixels: &[u8]| pixel(320, pixels, 250, 130);
+    assert_eq!(centre(&base.2), [16, 24, 32, 255], "the card's spot is the composition's background");
+    let card = |fill: Option<&str>, stroke: Option<&str>| {
+        let mut layer = json!({ "id": "l_1", "kind": "shape", "name": "Card", "shape": "rect", "x": 200, "y": 100, "width": 100, "height": 60, "radius": null, "fill": fill });
+        if let Some(stroke) = stroke {
+            layer["stroke"] = json!(stroke);
+            layer["strokeWidth"] = json!(3);
+        }
+        json!({ "layers": [layer] })
+    };
+    let painted = post_edit(port, COMPOSITION, &card(Some("#ff0000"), None), r#"{ "label": "Paint the card" }"#);
+    assert_eq!(painted.status, 200, "{}", String::from_utf8_lossy(&painted.body));
+    let layer = &painted.json()["document"]["layers"][0];
+    assert_eq!(
+        (layer["fill"].clone(), layer["radius"].clone(), layer["stroke"].clone()),
+        (json!("#ff0000"), json!(0), Value::Null)
+    );
+    let red = decode_png(&get(port, &url).body);
+    assert_eq!(centre(&red.2), [255, 0, 0, 255], "the card is painted");
+    let cleared = post_edit(port, COMPOSITION, &card(None, None), r#"{ "label": "Clear the fill" }"#);
+    assert_eq!(cleared.status, 200, "{}", String::from_utf8_lossy(&cleared.body));
+    let layer = &cleared.json()["document"]["layers"][0];
+    assert_eq!(layer["fill"], Value::Null, "a null fill reads back as null, not the default colour: {layer}");
+    assert_eq!(layer["radius"], 0, "a null radius is no radius");
+    assert_eq!(layer["stroke"], Value::Null, "a null stroke reads back as null");
+    let frame = decode_png(&get(port, &url).body);
+    assert_eq!(centre(&frame.2), centre(&base.2), "the cleared card leaves the composition's pixel, not #86aaff");
+    assert_eq!(frame, base, "a rect with no fill, stroke or shadow paints nothing");
+    let outlined = post_edit(port, COMPOSITION, &card(None, Some("#00ff00")), r#"{ "label": "Outline the card" }"#);
+    assert_eq!(outlined.status, 200, "{}", String::from_utf8_lossy(&outlined.body));
+    assert_eq!(outlined.json()["document"]["layers"][0]["fill"], Value::Null);
+    let outlined_frame = decode_png(&get(port, &url).body);
+    assert_eq!(centre(&outlined_frame.2), centre(&base.2), "the outlined card's centre is the composition");
+    assert_eq!(pixel(320, &outlined_frame.2, 201, 130), [0, 255, 0, 255], "its 3 px stroke is painted");
+    assert_eq!(
+        outlined_frame,
+        studio_still(&entry, &outlined.json()["document"], 5),
+        "the preview is the render's picture with the stroke-only card"
+    );
+    let badge = post_edit(
+        port,
+        COMPOSITION,
+        &json!({ "layers": [{ "id": "l_2", "kind": "badge", "text": "NEW", "x": 40, "y": 130, "fill": null, "padding": null, "stroke": "#00ff00", "strokeWidth": 3 }] }),
+        r#"{ "label": "Outline the badge" }"#,
+    );
+    let layer = &badge.json()["document"]["layers"][0];
+    assert_eq!(
+        (layer["fill"].clone(), layer["padding"].clone()),
+        (Value::Null, json!(0)),
+        "a badge loses its plate: {layer}"
+    );
+    let frame = decode_png(&get(port, &url).body);
+    assert_eq!(pixel(320, &frame.2, 41, 150), [0, 255, 0, 255], "the badge's stroke is painted");
+    assert_eq!(
+        frame,
+        studio_still(&entry, &badge.json()["document"], 5),
+        "the stroke-only badge is the render's picture"
+    );
+    let undone = post(port, "/api/edits/undo", "{}").json();
+    assert_eq!(undone["document"]["layers"][0]["fill"], Value::Null, "undo restores the cleared fill, not the default");
+    assert_eq!(decode_png(&get(port, &url).body), outlined_frame, "the undone frame is the stroke-only card again");
+    server.shutdown();
+}
+
+#[test]
+fn markers_ride_the_edits_the_history_and_the_sidecar() {
+    let dir = scratch("edits-markers");
+    let entry = entry_in(dir.path());
+    let (server, _) = start(&entry);
+    let port = server.port();
+    let markers = json!([{ "frame": 5, "label": "Intro" }, { "frame": 40, "label": "Outro" }]);
+    let with_markers = json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "Hi" }], "markers": [{ "frame": 40, "label": "Outro" }, { "frame": 5, "label": "Intro" }] });
+    let edited = post_edit(port, COMPOSITION, &with_markers, r#"{ "label": "Add marker" }"#);
+    assert_eq!(edited.status, 200, "{}", String::from_utf8_lossy(&edited.body));
+    assert_eq!(edited.json()["document"]["markers"], markers, "markers are sorted by frame");
+    let only_markers = post_edit(
+        port,
+        COMPOSITION,
+        &json!({ "layers": [], "markers": [{ "frame": 3 }] }),
+        r#"{ "label": "Add marker" }"#,
+    );
+    assert_eq!(only_markers.json()["version"], 2, "markers alone make a document");
+    assert_eq!(only_markers.json()["document"], json!({ "layers": [], "markers": [{ "frame": 3, "label": "" }] }));
+    assert_eq!(only_markers.json()["history"]["label"], "Add marker");
+    let same = post_edit(port, COMPOSITION, &json!({ "layers": [], "markers": [{ "frame": 3, "label": "" }] }), "{}");
+    assert_eq!(same.json()["version"], 2, "the same markers change nothing");
+    for (document, field) in [
+        (
+            json!({ "layers": [], "markers": [{ "frame": 1 }, { "frame": 1 }] }),
+            "markers[1] is on the frame of document.markers[0]",
+        ),
+        (json!({ "layers": [], "markers": [{ "frame": 1, "label": "bad\u{1}" }] }), "markers[0].label"),
+        (json!({ "layers": [], "markers": [{ "frame": 1, "colour": "#fff" }] }), "markers[0].colour"),
+        (json!({ "layers": [], "markers": "none" }), "document.markers"),
+    ] {
+        let reply = post_edit(port, COMPOSITION, &document, "{}");
+        assert_eq!(reply.status, 400, "{document}");
+        let message = reply.json()["error"]["message"].as_str().expect("a message").to_owned();
+        assert!(message.contains(field), "{message} does not name {field}");
+    }
+    let undone = post(port, "/api/edits/undo", "{}").json();
+    assert_eq!(undone["document"]["markers"], markers, "undo restores the markers");
+    let removed = post_edit(
+        port,
+        COMPOSITION,
+        &json!({ "layers": [{ "id": "l_1", "kind": "text", "text": "Hi" }], "markers": [] }),
+        r#"{ "label": "Delete marker" }"#,
+    );
+    assert!(
+        removed.json()["document"].get("markers").is_none(),
+        "no markers, no field: {}",
+        removed.json()["document"]
+    );
+    assert_eq!(removed.json()["document"]["layers"].as_array().expect("layers").len(), 1);
+    let saved = post(port, "/api/edits/save", "{}");
+    assert_eq!(saved.status, 200);
+    let sidecar: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("video.studio.json")).expect("the sidecar"))
+            .expect("JSON");
+    assert!(sidecar["compositions"][COMPOSITION].get("markers").is_none(), "{sidecar}");
+    let saved = post_edit(port, COMPOSITION, &with_markers, "{}");
+    assert_eq!(saved.json()["version"], 5);
+    assert_eq!(post(port, "/api/edits/save", "{}").status, 200);
+    server.shutdown();
+    let (server, _) = start(&entry);
+    let state = get(server.port(), "/api/edits").json();
+    assert_eq!(state["document"]["markers"], markers, "the markers are loaded from the sidecar");
+    assert!(state["studioError"].is_null(), "{state}");
+    server.shutdown();
+}
+
+#[test]
+fn the_document_limits_are_enforced_on_the_route() {
+    let dir = scratch("edits-limits");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let many: Vec<Value> = (0..1024).map(|index| json!({ "id": format!("l_{index}"), "kind": "shape" })).collect();
+    let accepted = post_edit(port, COMPOSITION, &json!({ "layers": many }), "{}");
+    assert_eq!(accepted.status, 200, "{}", String::from_utf8_lossy(&accepted.body));
+    assert_eq!(accepted.json()["document"]["layers"].as_array().expect("layers").len(), 1024);
+    let too_many: Vec<Value> = (0..1025).map(|index| json!({ "id": format!("l_{index}"), "kind": "shape" })).collect();
+    let refused = post_edit(port, COMPOSITION, &json!({ "layers": too_many }), "{}");
+    assert_eq!(refused.status, 400);
+    assert!(refused.json()["error"]["message"].as_str().expect("a message").contains("more than 1024 layers"));
+    let at_bounds = post_edit(
+        port,
+        COMPOSITION,
+        &json!({ "layers": [
+        { "id": "l_1", "kind": "badge", "text": "", "strokeWidth": 200, "padding": 400, "fontSize": 2000, "shadow": { "color": "#000000", "blur": 200 }, "x": -100000, "y": 100000, "rotation": -36000, "scale": 100, "fontFamily": "Comic Sans", "duration": 10_000_000 },
+        { "id": "l_2", "kind": "shape", "shape": "star", "starPoints": 24, "starInner": 0.05 },
+        { "id": "l_3", "kind": "shape", "shape": "arrow", "headLength": 120, "headAngle": 80 },
+        { "id": "l_4", "kind": "text", "text": "a".repeat(4000), "blur": 100, "blend": "plus-lighter", "keyframes": { "x": [{ "frame": 29, "value": 1 }] } }
+    ] }),
+        "{}",
+    );
+    assert_eq!(at_bounds.status, 200, "{}", String::from_utf8_lossy(&at_bounds.body));
+    for (layer, field) in [
+        (json!({ "id": "l_1", "kind": "text", "x": 100_001 }), "layers[0].x"),
+        (json!({ "id": "l_1", "kind": "text", "y": -100_001 }), "layers[0].y"),
+        (json!({ "id": "l_1", "kind": "text", "rotation": 36_001 }), "layers[0].rotation"),
+        (json!({ "id": "l_1", "kind": "text", "scale": 0.001 }), "layers[0].scale"),
+        (json!({ "id": "l_1", "kind": "text", "duration": 10_000_001 }), "layers[0].duration"),
+        (json!({ "id": "l_1", "kind": "text", "fontFamily": "bad\nfamily" }), "layers[0].fontFamily"),
+        (json!({ "id": "l_1", "kind": "text", "fontSize": 2001 }), "layers[0].fontSize"),
+        (json!({ "id": "l_1", "kind": "text", "maxWidth": 0 }), "layers[0].maxWidth"),
+        (json!({ "id": "l_1", "kind": "text", "fontStyle": "oblique" }), "layers[0].fontStyle"),
+        (json!({ "id": "l_1", "kind": "text", "textTransform": "title" }), "layers[0].textTransform"),
+        (json!({ "id": "l_1", "kind": "text", "textDecoration": "blink" }), "layers[0].textDecoration"),
+        (json!({ "id": "l_1", "kind": "text", "text": "a".repeat(4001) }), "layers[0].text"),
+        (
+            json!({ "id": "l_1", "kind": "text", "duration": 5, "keyframes": { "x": [{ "frame": 0, "value": 0 }, { "frame": 5, "value": 1 }] } }),
+            "layers[0].keyframes.x[1].frame is beyond the layer's duration",
+        ),
+        (
+            json!({ "id": "l_1", "kind": "text", "keyframes": { "x": [{ "frame": 0, "value": 0, "easing": "snap" }] } }),
+            "layers[0].keyframes.x[0].easing",
+        ),
+        (
+            json!({ "id": "l_1", "kind": "text", "transitionIn": { "kind": "slideDiagonal" } }),
+            "layers[0].transitionIn.kind",
+        ),
+        (json!({ "id": "l_1", "kind": "shape", "strokeWidth": 201 }), "layers[0].strokeWidth"),
+        (json!({ "id": "l_1", "kind": "badge", "padding": 401 }), "layers[0].padding"),
+        (
+            json!({ "id": "l_1", "kind": "shape", "shadow": { "color": "#000000", "blur": 201 } }),
+            "layers[0].shadow.blur",
+        ),
+        (json!({ "id": "l_1", "kind": "shape", "blend": "divide" }), "layers[0].blend"),
+        (json!({ "id": "l_1", "kind": "shape", "blur": 101 }), "layers[0].blur"),
+        (json!({ "id": "l_1", "kind": "shape", "backdropBlur": 101 }), "layers[0].backdropBlur"),
+        (json!({ "id": "l_1", "kind": "shape", "starPoints": 25 }), "layers[0].starPoints"),
+        (json!({ "id": "l_1", "kind": "shape", "starInner": 0.96 }), "layers[0].starInner"),
+        (json!({ "id": "l_1", "kind": "shape", "headLength": 121 }), "layers[0].headLength"),
+        (json!({ "id": "l_1", "kind": "shape", "headAngle": 4 }), "layers[0].headAngle"),
+        (
+            json!({ "id": "l_1", "kind": "shape", "fill": { "angle": 90, "stops": [{ "at": 0, "color": "#ff0000" }] } }),
+            "layers[0].fill.stops",
+        ),
+        (
+            json!({ "id": "l_1", "kind": "shape", "fill": { "angle": 90, "stops": [{ "at": 0.1, "color": "#ff0000" }, { "at": 1, "color": "#0000ff" }] } }),
+            "layers[0].fill.stops",
+        ),
+        (
+            json!({ "id": "l_1", "kind": "shape", "shape": "ellipse", "fill": { "angle": 90, "stops": [{ "at": 0, "color": "#ff0000" }, { "at": 1, "color": "#0000ff" }] } }),
+            "layers[0].fill gradients are for rect and badge",
+        ),
+        (json!({ "id": "l_1", "kind": "image", "src": "../x.png" }), "layers[0].src"),
+        (json!({ "id": "l_1", "kind": "image", "src": "assets/x.png", "fit": "stretch" }), "layers[0].fit"),
+    ] {
+        let reply = post_edit(port, COMPOSITION, &json!({ "layers": [layer] }), "{}");
+        assert_eq!(reply.status, 400, "{layer}");
+        let message = reply.json()["error"]["message"].as_str().expect("a message").to_owned();
+        assert!(message.contains(field), "{layer}: {message} does not name {field}");
+    }
+    let new_enums = post_edit(
+        port,
+        COMPOSITION,
+        &json!({ "layers": [
+        { "id": "l_1", "kind": "shape", "shape": "rect", "fill": { "angle": 0, "stops": [{ "at": 0, "color": "#ff0000" }, { "at": 1, "color": "#0000ff" }] }, "blend": "multiply", "backdropBlur": 4,
+          "keyframes": { "x": [{ "frame": 0, "value": 0, "easing": "easeIn" }, { "frame": 10, "value": 100, "easing": "easeIn" }] },
+          "transitionIn": { "kind": "slideDown", "duration": 6, "easing": "easeIn" }, "transitionOut": { "kind": "slideRight", "duration": 6 } }
+    ] }),
+        "{}",
+    );
+    assert_eq!(new_enums.status, 200, "{}", String::from_utf8_lossy(&new_enums.body));
+    let stored = new_enums.json()["document"]["layers"][0].clone();
+    assert_eq!(stored["keyframes"]["x"][1]["easing"], "easeIn");
+    assert_eq!(stored["transitionIn"]["kind"], "slideDown");
+    assert_eq!(stored["transitionOut"]["kind"], "slideRight");
+    assert_eq!(stored["blend"], "multiply");
+    assert_eq!(stored["fill"]["stops"][1]["color"], "#0000ff");
+    server.shutdown();
+}
+
+#[test]
+fn the_state_lists_fonts_and_the_edits_reply_measures_and_reports_orphans() {
+    let dir = scratch("edits-reply");
+    let entry = entry_in(dir.path());
+    let sidecar = json!({ "format": 1, "compositions": { "gone": { "layers": [{ "id": "l_g", "kind": "text", "text": "Old" }] } } });
+    std::fs::write(dir.path().join("video.studio.json"), sidecar.to_string()).expect("writes the sidecar");
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let state = get(port, "/api/state").json();
+    assert_eq!(
+        state["fonts"],
+        json!(["Inter", "JetBrains Mono", "Newsreader", "Oswald", "Space Grotesk"]),
+        "{}",
+        state
+    );
+    let edits = get(port, "/api/edits").json();
+    assert_eq!(edits["orphaned"], json!(["gone"]), "a sidecar composition without a composition is orphaned: {edits}");
+    assert_eq!(edits["measured"], json!({}));
+    let document = json!({ "layers": [
+        { "id": "l_s", "kind": "shape", "shape": "rect" },
+        { "id": "l_t", "kind": "text", "text": "First\nSecond", "width": 300, "fontSize": 40 },
+        { "id": "l_b", "kind": "badge", "text": "NEW", "x": 16, "y": 100, "padding": 20 }
+    ] });
+    let edited = post_edit(port, COMPOSITION, &document, "{}");
+    let measured = edited.json()["measured"].clone();
+    let badge = &measured["l_b"];
+    assert!(
+        badge["width"].as_f64().is_some_and(|width| width >= 360.0)
+            && badge["height"].as_f64().is_some_and(|height| height > 60.0),
+        "{measured}"
+    );
+    assert!(
+        measured["l_t"]["height"].as_f64().is_some_and(|height| height > 80.0),
+        "two 40 px lines are taller than the 80 pt box: {measured}"
+    );
+    assert!(measured["l_s"].is_null(), "shapes are not measured: {measured}");
+    let still = studio_still(&entry, &edited.json()["document"], 5);
+    let bottom = (100.0 + badge["height"].as_f64().expect("a height")).round() as u32;
+    let column = 16 + 8 + 2;
+    let rows: Vec<u32> = (90..180u32).filter(|y| pixel(320, &still.2, column, *y) == [255, 255, 255, 255]).collect();
+    if rows.is_empty() {
+        let mut whites = Vec::new();
+        for y in 0..180u32 {
+            for x in 0..320u32 {
+                if pixel(320, &still.2, x, y) == [255, 255, 255, 255] {
+                    whites.push((x, y));
+                }
+            }
+        }
+        panic!("no plate at column {column}; white pixels span {whites:?}");
+    }
+    assert_eq!(
+        (rows.first().copied(), rows.last().copied()),
+        (Some(100), Some(bottom - 1)),
+        "the measured height is the painted plate's: {rows:?}"
+    );
+    assert_eq!(get(port, &format!("/api/edits?composition={COMPOSITION}")).json()["measured"], measured);
+    let cleared = post_edit(port, COMPOSITION, &json!({ "layers": [] }), "{}");
+    assert_eq!(cleared.json()["orphaned"], json!(["gone"]), "the orphan stays stored until it is deleted");
+    let kept =
+        post_edit(port, "gone", &json!({ "layers": [{ "id": "l_g", "kind": "text", "text": "Still here" }] }), "{}");
+    assert_eq!(kept.status, 404, "an unknown composition takes no layers");
+    let deleted = post_edit(port, "gone", &json!({ "layers": [] }), r#"{ "label": "Delete unused layers" }"#);
+    assert_eq!(deleted.status, 200, "{}", String::from_utf8_lossy(&deleted.body));
+    assert_eq!(deleted.json()["orphaned"], json!([]));
+    assert_eq!(deleted.json()["composition"], "gone");
+    assert_eq!(deleted.json()["document"], json!({ "layers": [] }));
+    assert_eq!(get(port, "/api/edits").json()["orphaned"], json!([]));
+    let again = post_edit(port, "gone", &json!({ "layers": [] }), "{}");
+    assert_eq!(again.status, 200, "an empty document for a composition that never existed changes nothing");
+    assert_eq!(again.json()["version"], deleted.json()["version"]);
+    let _ = version;
+    server.shutdown();
+}
+
+#[test]
+fn the_assets_route_lists_project_images_and_refuses_a_forged_host() {
+    let dir = scratch("assets");
+    let entry = entry_in(dir.path());
+    let png = tiny_png();
+    for path in [
+        "assets/logo.png",
+        "assets/one/two/three/four/five/six.png",
+        "assets/one/two/three/four/five/six/seven/too-deep.png",
+        "node_modules/x.png",
+        ".git/x.png",
+        "out/x.png",
+        "target/x.png",
+        ".nsh-motion/x.png",
+        "assets/.hidden.png",
+        "assets/notes.txt",
+        "assets/PHOTO.JPG",
+    ] {
+        let path = dir.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("a directory");
+        std::fs::write(&path, &png).expect("a file");
+    }
+    std::os::unix::fs::symlink(dir.path().join("assets/logo.png"), dir.path().join("assets/link.png")).expect("a link");
+    let (server, _) = start(&entry);
+    let port = server.port();
+    let reply = get(port, "/api/assets");
+    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    assert_eq!(reply.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        reply.json(),
+        json!({ "images": [
+            { "path": "assets/PHOTO.JPG", "bytes": png.len() },
+            { "path": "assets/logo.png", "bytes": png.len() },
+            { "path": "assets/one/two/three/four/five/six.png", "bytes": png.len() }
+        ] }),
+        "images only, six levels deep, no links, no skipped directories, sorted by path"
+    );
+    assert_eq!(request(port, "evil.example", "/api/assets", &[]).status, 403);
+    assert_eq!(
+        request(port, &format!("127.0.0.1:{port}"), "/api/assets", &[("Sec-Fetch-Site", "cross-site")]).status,
+        403
     );
     server.shutdown();
+}
+
+#[test]
+fn a_render_takes_a_preset_a_quality_and_mute_and_refuses_an_existing_output() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("render-options");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let ask = |fields: Value| {
+        let mut body = json!({ "composition": COMPOSITION, "output": "out/clip.mp4", "codec": "h264", "frames": { "first": 0, "last": 1 } });
+        for (key, value) in fields.as_object().expect("fields") {
+            body[key] = value.clone();
+        }
+        post(port, "/api/render", &body.to_string())
+    };
+    for (fields, message) in [
+        (json!({ "preset": "turbo" }), "preset must be"),
+        (json!({ "preset": 7 }), "preset must be"),
+        (json!({ "crf": 52 }), "crf must be a whole number from 0 to 51"),
+        (json!({ "crf": -1 }), "crf must be a whole number from 0 to 51"),
+        (json!({ "crf": 23.5 }), "crf must be a whole number from 0 to 51"),
+        (json!({ "muted": "yes" }), "muted must be true or false"),
+        (json!({ "overwrite": 1 }), "overwrite must be true or false"),
+    ] {
+        let reply = ask(fields.clone());
+        assert_eq!(reply.status, 400, "{fields}: {}", String::from_utf8_lossy(&reply.body));
+        assert!(reply.json()["error"]["message"].as_str().expect("a message").contains(message), "{fields}");
+    }
+    assert_eq!(get(port, "/api/render/status").json()["state"], "idle", "nothing started");
+    std::fs::create_dir_all(dir.path().join("out")).expect("the output directory");
+    std::fs::write(dir.path().join("out/clip.mp4"), b"an old render").expect("an existing output");
+    let refused = ask(json!({ "preset": "veryfast", "crf": 23, "muted": true }));
+    assert_eq!(refused.status, 409, "{}", String::from_utf8_lossy(&refused.body));
+    assert_eq!(refused.json()["error"]["code"], "ERR_EXACT_BUSY", "the code the client matches to offer an overwrite");
+    assert_eq!(
+        refused.json()["error"]["message"],
+        "the output exists; send overwrite: true to replace it",
+        "the message says what to do"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("out/clip.mp4")).unwrap(),
+        b"an old render",
+        "a refused render leaves the file alone"
+    );
+    let started = ask(json!({ "preset": "veryfast", "crf": 23, "muted": true, "overwrite": true }));
+    assert_eq!(started.status, 202, "{}", String::from_utf8_lossy(&started.body));
+    let echoed = started.json();
+    assert_eq!(
+        (echoed["preset"].as_str(), echoed["crf"].as_u64(), echoed["muted"].as_bool()),
+        (Some("veryfast"), Some(23), Some(true))
+    );
+    let status = wait_render(port);
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!(
+        (status["preset"].as_str(), status["crf"].as_u64(), status["muted"].as_bool()),
+        (Some("veryfast"), Some(23), Some(true))
+    );
+    assert!(std::fs::metadata(dir.path().join("out/clip.mp4")).unwrap().len() > 14, "the output was overwritten");
+    let defaults = ask(json!({ "output": "out/plain.mp4" }));
+    assert_eq!(defaults.status, 202);
+    let status = wait_render(port);
+    assert_eq!(
+        (status["preset"].clone(), status["crf"].clone(), status["muted"].clone()),
+        (Value::Null, Value::Null, json!(false)),
+        "the defaults are echoed as absent: {status}"
+    );
+    assert_eq!(get(port, "/api/render/status").json()["preset"], Value::Null);
+    server.shutdown();
+}
+
+#[test]
+fn a_render_for_a_codec_without_presets_drops_the_preset_and_the_quality() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("render-presets");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let ask = |fields: Value| {
+        let mut body = json!({ "composition": COMPOSITION, "output": "out/clip.mov", "codec": "prores4444", "frames": { "first": 0, "last": 1 } });
+        for (key, value) in fields.as_object().expect("fields") {
+            body[key] = value.clone();
+        }
+        post(port, "/api/render", &body.to_string())
+    };
+    assert_eq!(ask(json!({ "preset": "turbo" })).status, 400, "the preset is still checked");
+    assert_eq!(ask(json!({ "crf": 52 })).status, 400, "the quality is still checked");
+    assert_eq!(get(port, "/api/render/status").json()["state"], "idle", "nothing started");
+    let started = ask(json!({ "preset": "veryslow", "crf": 18 }));
+    assert_eq!(started.status, 202, "{}", String::from_utf8_lossy(&started.body));
+    let echoed = started.json();
+    assert_eq!(
+        (echoed["preset"].clone(), echoed["crf"].clone()),
+        (Value::Null, Value::Null),
+        "ProRes takes neither: {echoed}"
+    );
+    let status = wait_render(port);
+    assert_eq!(status["state"], "done", "{status}");
+    assert_eq!((status["preset"].clone(), status["crf"].clone()), (Value::Null, Value::Null));
+    assert!(std::fs::metadata(dir.path().join("out/clip.mov")).expect("the render").len() > 14);
+    server.shutdown();
+}
+
+#[test]
+fn a_check_can_be_cancelled_frames_can_hide_layers_and_fonts_are_served() {
+    let dir = scratch("check-cancel");
+    let (server, version) = start(&long_composition(dir.path(), 3000));
+    let port = server.port();
+    let started = post(port, "/api/check", &json!({ "composition": COMPOSITION, "every": "1" }).to_string());
+    assert_eq!(started.status, 202, "{}", String::from_utf8_lossy(&started.body));
+    assert_eq!(started.json()["state"], "running");
+    let cancelled = post(port, "/api/check/cancel", "{}");
+    assert_eq!(cancelled.status, 202, "{}", String::from_utf8_lossy(&cancelled.body));
+    assert_eq!(cancelled.json()["state"], "cancelled");
+    assert_eq!(get(port, "/api/check/status").json()["state"], "cancelled");
+    let again = post(port, "/api/check", &json!({ "every": "10" }).to_string());
+    assert_eq!(again.status, 202, "a new check starts after a cancel: {}", String::from_utf8_lossy(&again.body));
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let status = get(port, "/api/check/status").json();
+        if status["state"] == "done" {
+            assert!(status["error"].is_null(), "{status}");
+            break;
+        }
+        assert_ne!(status["state"], "failed", "{status}");
+        assert!(Instant::now() < deadline, "the check did not end within two minutes: {status}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        post(port, "/api/check/cancel", "{}").json()["state"],
+        "done",
+        "cancelling an idle check changes nothing"
+    );
+
+    let two = json!({ "layers": [
+        { "id": "l_1", "kind": "shape", "shape": "rect", "x": 10, "y": 10, "width": 40, "height": 40, "fill": "#ff00ff" },
+        { "id": "l_2", "kind": "shape", "shape": "rect", "x": 200, "y": 100, "width": 40, "height": 40, "fill": "#00ffff" }
+    ] });
+    assert_eq!(post_edit(port, COMPOSITION, &two, "{}").status, 200);
+    let plain = get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=1")).body;
+    let hidden = get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=1&hide=l_1"));
+    assert_eq!(hidden.status, 200, "{}", String::from_utf8_lossy(&hidden.body));
+    assert_eq!(hidden.header("cache-control"), Some("max-age=3600, immutable"));
+    let pixels = decode_png(&hidden.body);
+    assert_eq!(pixel(320, &pixels.2, 30, 30), [16, 24, 32, 255], "the hidden layer is absent");
+    assert_eq!(pixel(320, &pixels.2, 220, 120), [0, 255, 255, 255], "the other layer is painted");
+    assert_eq!(pixel(320, &decode_png(&plain).2, 30, 30), [255, 0, 255, 255], "the unhidden frame paints it");
+    assert_eq!(
+        get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=1")).body,
+        plain,
+        "the unhidden frame is still cached"
+    );
+    let one = json!({ "layers": [{ "id": "l_2", "kind": "shape", "shape": "rect", "x": 200, "y": 100, "width": 40, "height": 40, "fill": "#00ffff" }] });
+    assert_eq!(post_edit(port, COMPOSITION, &one, "{}").status, 200);
+    let only = get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=1"));
+    assert_eq!(decode_png(&only.body), pixels, "hiding a layer paints exactly what removing it paints");
+    assert_eq!(post_edit(port, COMPOSITION, &two, "{}").status, 200);
+    assert_eq!(
+        decode_png(&get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=1&hide=l_1,l_2")).body),
+        still(&entry_in(dir.path()), 5, 1.0),
+        "every layer hidden is the plain frame"
+    );
+    for bad in ["l_1,", "bad id", "l_1;l_2", "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q"] {
+        let reply = get(port, &format!("/frame/{version}/{COMPOSITION}/5.png?scale=1&hide={bad}"));
+        assert_eq!(reply.status, 400, "hide={bad}: {}", String::from_utf8_lossy(&reply.body));
+        assert_eq!(reply.json()["error"]["code"], "ERR_EXACT_BAD_REQUEST");
+    }
+
+    let inter = get(port, "/api/fonts/Inter");
+    assert_eq!(inter.status, 200);
+    assert_eq!(inter.header("content-type"), Some("font/ttf"));
+    assert!(
+        inter.header("cache-control").is_some_and(|value| value.starts_with("max-age=3600, immutable")),
+        "{:?}",
+        inter.headers
+    );
+    assert_eq!(&inter.body[..4], &[0x00, 0x01, 0x00, 0x00], "a TrueType signature");
+    assert!(inter.body.len() > 100_000);
+    assert_eq!(get(port, "/api/fonts/JetBrains%20Mono").status, 200);
+    assert_eq!(get(port, "/api/fonts/Nope").status, 404);
+    assert_eq!(get(port, "/api/fonts/").status, 404);
+    assert_eq!(request(port, "evil.example", "/api/fonts/Inter", &[]).status, 403);
+    assert_eq!(
+        request(port, &format!("127.0.0.1:{port}"), "/api/fonts/Inter", &[("Sec-Fetch-Site", "cross-site")]).status,
+        403
+    );
+    server.shutdown();
+}
+
+#[test]
+fn a_full_connection_cap_is_refused_with_retry_after() {
+    let dir = scratch("cap");
+    let (server, _) = start(&entry_in(dir.path()));
+    let port = server.port();
+    let mut held = Vec::new();
+    for _ in 0..32 {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+        stream
+            .write_all(format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n").as_bytes())
+            .expect("writes a partial head");
+        held.push(stream);
+    }
+    thread::sleep(Duration::from_millis(400));
+    let refused = get(port, "/api/state");
+    assert_eq!(refused.status, 503, "{}", String::from_utf8_lossy(&refused.body));
+    assert_eq!(refused.json()["error"]["code"], "ERR_EXACT_UNAVAILABLE");
+    assert_eq!(refused.header("retry-after"), Some("1"), "the client learns when to come back: {:?}", refused.headers);
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let reply = get(port, "/api/state");
+        if reply.status == 200 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the freed slots were not reused: {}", reply.status);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let origin = format!("http://127.0.0.1:{port}");
+    assert_eq!(
+        post_with(
+            port,
+            &format!("127.0.0.1:{port}"),
+            "/api/selection",
+            "null",
+            &[("Content-Type", "application/json"), ("Origin", origin.as_str())]
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        post_with(
+            port,
+            &format!("127.0.0.1:{port}"),
+            "/api/selection",
+            "null",
+            &[("Content-Type", "application/json"), ("Origin", "http://127.0.0.1")]
+        )
+        .status,
+        403,
+        "an origin without a port means 80, not this port"
+    );
+    server.shutdown();
+}
+
+#[test]
+fn nine_own_writes_are_all_remembered_when_the_oldest_goes_away() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("own-writes");
+    let entry = entry_in(dir.path());
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let started = Instant::now();
+    for index in 0..9 {
+        let body = json!({ "composition": COMPOSITION, "output": format!("out/clip-{index}.mp4"), "codec": "h264", "frames": { "first": 0, "last": 0 } });
+        let reply = post(port, "/api/render", &body.to_string());
+        assert_eq!(reply.status, 202, "{}", String::from_utf8_lossy(&reply.body));
+        let status = wait_render(port);
+        assert_eq!(status["state"], "done", "{status}");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(9),
+        "nine one-frame renders took {:?}, too slow to test the window",
+        started.elapsed()
+    );
+    std::fs::remove_file(dir.path().join("out/clip-0.mp4")).expect("the oldest own write goes away");
+    thread::sleep(Duration::from_millis(300));
+    assert_no_rebuild(port, version, "removing the oldest of nine own writes");
+    let edited = post_edit(port, COMPOSITION, &edit_document(), "{}");
+    assert_eq!(edited.status, 200);
+    assert_eq!(post(port, "/api/edits/save", "{}").status, 200);
+    assert_no_rebuild(port, version, "saving the sidecar after nine own writes");
+    server.shutdown();
+}
+
+#[test]
+fn ctrl_c_ends_the_exact_preview_with_a_clean_exit() {
+    let dir = scratch("ctrl-c");
+    let entry = entry_in(dir.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
+        .args(["preview", "--exact", "--no-open", "--renderer", "gpu", "--port", "0"])
+        .arg(&entry)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the preview starts");
+    let stdout = child.stdout.take().expect("stdout");
+    let (announced, ready) = mpsc::channel();
+    let address = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("preview: http://127.0.0.1:") {
+                let port = rest.split(' ').next().unwrap_or("").trim_end_matches('/').parse().expect("a port");
+                let _ = announced.send(port);
+            }
+        }
+    });
+    let stderr = child.stderr.take().expect("stderr");
+    let reader = thread::spawn(move || {
+        let mut notes = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            notes.push_str(&line);
+            notes.push('\n');
+        }
+        notes
+    });
+    let port = recv_timeout(&ready, "the preview's address");
+    let state = wait_for(port, |state| state["compositions"].as_array().is_some_and(|list| !list.is_empty()));
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) }, 0);
+    let output = child.wait_with_output().expect("the preview ends");
+    assert!(output.status.success(), "a clean Ctrl-C exits 0: {}", output.status);
+    let text = reader.join().expect("the stderr reader ends with the process");
+    assert!(address.join().is_ok());
+    assert!(text.contains("interrupting"), "the first press is noted: {text}");
+    assert!(!text.contains("interrupted"), "no error line after a clean stop: {text}");
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the listener is closed");
+}
+
+fn recv_timeout<T>(receiver: &mpsc::Receiver<T>, what: &str) -> T {
+    receiver
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap_or_else(|error| panic!("{what} was not announced within a minute: {error}"))
+}
+
+struct Preview {
+    child: std::process::Child,
+    port: u16,
+    notes: thread::JoinHandle<String>,
+}
+
+fn spawn_preview(entry: &Path, args: &[&str]) -> Preview {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
+        .args(["preview", "--exact", "--no-open", "--renderer", "gpu", "--port", "0"])
+        .args(args)
+        .arg(entry)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the preview starts");
+    let stdout = child.stdout.take().expect("stdout");
+    let (announced, ready) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("preview: http://127.0.0.1:")
+                && let Ok(port) = rest.split(' ').next().unwrap_or("").trim_end_matches('/').parse()
+            {
+                let _ = announced.send(port);
+            }
+        }
+    });
+    let stderr = child.stderr.take().expect("stderr");
+    let notes = thread::spawn(move || {
+        let mut notes = String::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            notes.push_str(&line);
+            notes.push('\n');
+        }
+        notes
+    });
+    let port = recv_timeout(&ready, "the preview's address");
+    Preview { child, port, notes }
+}
+
+impl Preview {
+    fn end(mut self) -> String {
+        assert_eq!(unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGINT) }, 0);
+        let status = self.child.wait().expect("the preview ends");
+        assert!(status.success(), "a clean stop: {status}");
+        self.notes.join().expect("the stderr reader ends with the process")
+    }
+}
+
+const WARNING_ENTRY: &str = r##"import { mount, View } from "nsh";
+import { AbsoluteFill, Composition, useCurrentFrame } from "nsh-motion";
+
+console.warn("studio warning one");
+console.warn("studio warning two");
+
+function Scene() {
+  const frame = useCurrentFrame();
+  return (
+    <AbsoluteFill style={{ backgroundColor: "#101820" }}>
+      <View style={{ position: "absolute", left: frame() * 4, top: 20, width: 24, height: 24, backgroundColor: "#38bdf8" }} />
+    </AbsoluteFill>
+  );
+}
+
+mount(() => <Composition id="animated" width={240} height={120} fps={30} durationInFrames={48} component={Scene} />);
+"##;
+
+#[test]
+fn a_console_line_is_reported_once_per_build_version() {
+    let dir = scratch("console");
+    let entry = dir.path().join("video.tsx");
+    std::fs::write(&entry, WARNING_ENTRY).expect("writes the entry");
+    let preview = spawn_preview(&entry, &[]);
+    let port = preview.port;
+    let state = wait_for(port, |state| state["compositions"].as_array().is_some_and(|list| !list.is_empty()));
+    assert!(state["error"].is_null(), "{state}");
+    let version = state["version"].as_u64().expect("a version");
+    let (one, two) = ("warning: studio warning one", "warning: studio warning two");
+    let console = || -> Vec<String> {
+        let state = get(port, "/api/state").json();
+        assert_eq!(state["consoleTotal"], json!(2), "two lines, however many engines ran: {state}");
+        state["console"].as_array().expect("lines").iter().map(|line| line.as_str().expect("text").to_owned()).collect()
+    };
+    assert_eq!(console(), vec![one.to_owned(), two.to_owned()], "the build's engine logs the module once");
+    let frame = |frame: u32, scale: f32, what: &str| {
+        let reply = get(port, &format!("/frame/{version}/{COMPOSITION}/{frame}.jpg?scale={scale}"));
+        assert_eq!(reply.status, 200, "{what}: {}", String::from_utf8_lossy(&reply.body));
+    };
+    for (restarts, what, frame_number, scale) in [(1, "the stage engine", 5, 0.5), (2, "a scale change", 5, 1.0)] {
+        frame(frame_number, scale, what);
+        assert_eq!(
+            console(),
+            vec![format!("{one} (x{})", restarts + 1), format!("{two} (x{})", restarts + 1)],
+            "{what} restarts an engine: counted, not repeated"
+        );
+    }
+    frame(30, 0.5, "forward");
+    frame(2, 0.5, "a backward seek");
+    assert_eq!(
+        console(),
+        vec![format!("{one} (x4)"), format!("{two} (x4)")],
+        "the backward seek's engine is counted too"
+    );
+    let notes = preview.end();
+    assert_eq!(notes.matches("studio warning one").count(), 1, "stderr keeps one line per message: {notes}");
 }
