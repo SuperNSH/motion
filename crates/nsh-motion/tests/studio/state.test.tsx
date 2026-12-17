@@ -2851,6 +2851,47 @@ function runnerPlayer(): PlayerState {
   return createPlayer({ entries: () => entries });
 }
 
+counted("exportStudioTsx carries the superset fields the way Rust's layer_component writes them", () => {
+  const logo: Record<string, unknown> = { ...WEB_IMAGE, id: "logo", blend: "screen", shadow: { color: "#00000080", x: 0, y: 4, blur: 8 }, strokeWidth: 2, stroke: "#ffffff40", radius: 6, transitionIn: { kind: "blur", duration: 10, easing: "linear" } };
+  const glass: Record<string, unknown> = { ...WEB_RECT, id: "glass", blend: "multiply", blur: 2, backdropBlur: 4, fill: { angle: 90, stops: [{ at: 0, color: "#ff0000" }, { at: 1, color: "#0000ff" }] }, transitionIn: { kind: "blur", duration: 10, easing: "linear" } };
+  const note: Record<string, unknown> = { ...WEB_TEXT, id: "note", width: 200, fontStyle: "italic", textTransform: "uppercase", textDecoration: "line-through", maxWidth: 100 };
+  const tag: Record<string, unknown> = { ...WEB_BADGE, id: "tag", backdropBlur: 3, fill: { angle: 0, stops: [{ at: 0, color: "#ff000080" }, { at: 1, color: "#0000ff" }] }, maxWidth: 40 };
+  const tsx = S.exportStudioTsx(stateOf(sidecarOf({ layers: [logo, glass, { ...WEB_TEXT, id: "soft", blur: 3 }, note, tag] })));
+  for (const needle of [
+    'import { Text, View } from "nsh";',
+    'import { AbsoluteFill, Sequence, Easing, Img, interpolate, useCurrentFrame } from "nsh-motion";',
+    "mixBlendMode: \"screen\",",
+    "mixBlendMode: \"multiply\",",
+    "filter: \"blur(3px)\",",
+    "filter: `blur(${2 + (1 - enter()) * 24}px)`",
+    "backdropFilter: \"blur(4px)\",",
+    "backdropFilter: \"blur(3px)\",",
+    "backgroundImage: \"linear-gradient(90deg, #ff0000 0%, #0000ff 100%)\",",
+    "backgroundImage: \"linear-gradient(0deg, #ff000080 0%, #0000ff 100%)\",",
+    'overflow: "hidden",',
+    "borderRadius: 6,",
+    "borderWidth: 2,",
+    'borderColor: "#ffffff40",',
+    'boxShadow: "0px 4px 8px #00000080",',
+    '<Img src="asset:/assets/logo.png" style={{ width: "100%", height: "100%", objectFit: "cover", borderRadius: 4 }} />',
+    'fontStyle: "italic", ',
+    'textTransform: "uppercase", ',
+    'textDecorationLine: "line-through", ',
+    "width: 100,",
+    "maxWidth: 40,",
+    "padding: 12,",
+  ]) {
+    check(tsx).toContain(needle);
+  }
+  check(tsx).not.toContain("width: 200,");
+  const plain = S.exportStudioTsx(stateOf(sidecarOf({ layers: [WEB_TEXT, { ...WEB_RECT, id: "plain" }] })));
+  check([plain.includes("mixBlendMode"), plain.includes("backdropFilter"), plain.includes("backgroundImage"), plain.includes("filter:"), plain.includes("fontStyle"), plain.includes("<Img")]).toEqual([false, false, false, false, false, false]);
+  const onlyTransitionBlur = S.exportStudioTsx(stateOf(sidecarOf({ layers: [{ ...WEB_RECT, id: "wiped", transitionIn: { kind: "blur", duration: 6, easing: "linear" } }] })));
+  check(onlyTransitionBlur).toContain("filter: `blur(${(1 - enter()) * 24}px)`");
+  const noImage = S.exportStudioTsx(stateOf(sidecarOf({ layers: [WEB_TEXT] })));
+  check(noImage).not.toContain("Img");
+});
+
 counted("the store projects the state onto the player and mirrors the player back", async () => {
   const player = runnerPlayer();
   const store = createStudioStore(player, { load: false });

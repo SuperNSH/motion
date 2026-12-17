@@ -8,6 +8,7 @@ import { createStudioStore, saveStudioSidecar, type StudioStore } from "../../..
 import { StudioStage, loadStudioFonts } from "../../../../tsx/native-studio-stage";
 import { ShortcutsModal, shortcutsOpen, useStudioShortcuts } from "../../../../tsx/native-studio-shortcuts";
 import { INK, LABEL, StudioButton } from "../../../../tsx/native-studio-ui";
+import superset from "../fixtures/studio/superset-sidecar.json";
 
 function Scene() {
   const frame = useCurrentFrame();
@@ -196,6 +197,7 @@ function Controls(props: { store: StudioStore }) {
         {button("Save sidecar", () => {
           void saveStudioSidecar(store);
         }, 96)}
+        {button("Load the superset sidecar", () => store.dispatch({ type: "LOAD_SIDECAR", json: JSON.stringify(superset) }), 180)}
       </View>
     </View>
   );

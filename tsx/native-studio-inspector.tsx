@@ -5,24 +5,38 @@ import { previewSequences } from "./host";
 import { timecode } from "./playback";
 import { copyStudioTsx, exportStudioMp4, mp4StatusText, outputSuggestions, saveStudioSidecar, type Mp4Status, type StudioStore } from "./native-studio-store";
 import {
+  BLEND_MODES,
   DEFAULT_TRANSITION,
+  DECORATIONS,
   exportStudioTsx,
+  FITS,
+  FONT_STYLES,
+  isProjectImagePath,
+  MAX_BLUR,
   MAX_PADDING,
   MAX_SHADOW_BLUR,
   MAX_STROKE_WIDTH,
+  MAX_TEXT_WIDTH,
   MAX_TRANSITION,
   sample,
-  solidFill,
+  TEXT_TRANSFORMS,
   STUDIO_FONT_FAMILIES,
   type KeyframeProp,
   type StudioAlign,
   type StudioAlignEdge,
+  type StudioBlendMode,
   type StudioEasing,
+  type StudioFill,
+  type StudioFit,
+  type StudioFontStyle,
+  type StudioGradient,
   type StudioKind,
   type StudioLayer,
   type StudioLayerPatch,
   type StudioShape,
   type StudioTab,
+  type StudioTextDecoration,
+  type StudioTextTransform,
   type StudioTransition,
   type TransitionKind,
 } from "./native-studio-state";
@@ -65,6 +79,15 @@ const TEXT_PRESETS: [string, (size: FrameSize) => StudioLayerPatch][] = [
   ["Caption", (size) => ({ text: { fontSize: Math.round(size.height / 22), fontWeight: 400 }, y: size.height * 0.88, height: size.height * 0.06 })],
   ["Watermark", (size) => ({ text: { fontSize: Math.round(size.height / 26), fontWeight: 600 }, x: size.width * 0.8, y: size.height * 0.06, width: size.width * 0.16, height: size.height * 0.07 })],
 ];
+const BLEND_CAPTIONS: Record<StudioBlendMode, string> = {
+  normal: "Normal", multiply: "Multiply", screen: "Screen", overlay: "Overlay", darken: "Darken", lighten: "Lighten", "color-dodge": "Color dodge", "color-burn": "Color burn",
+  "hard-light": "Hard light", "soft-light": "Soft light", difference: "Difference", exclusion: "Exclusion", hue: "Hue", saturation: "Saturation", color: "Color", luminosity: "Luminosity",
+  "plus-darker": "Plus darker", "plus-lighter": "Plus lighter",
+};
+const FIT_CAPTIONS: Record<StudioFit, string> = { fill: "Fill (stretch)", cover: "Cover (crop)", contain: "Contain (letterbox)", none: "None (natural size)", "scale-down": "Scale down" };
+const STYLE_CAPTIONS: Record<StudioFontStyle, string> = { normal: "Normal", italic: "Italic" };
+const TRANSFORM_CAPTIONS: Record<StudioTextTransform, string> = { none: "None", uppercase: "UPPERCASE", lowercase: "lowercase", capitalize: "Capitalize" };
+const DECORATION_CAPTIONS: Record<StudioTextDecoration, string> = { none: "None", underline: "Underline", "line-through": "Line through" };
 const DEFAULT_SHADOW = { color: "#00000080", x: 0, y: 4, blur: 12 };
 const FALLBACK_TRANSITION: StudioTransition = { kind: "fade", duration: DEFAULT_TRANSITION, easing: "easeOut" };
 const DEFAULT_FILL = "#86aaff";
@@ -83,6 +106,19 @@ function clamp(value: number, min: number, max: number): number {
 
 function only<T>(items: T[]): T[] {
   return items.length === 1 ? items : [];
+}
+
+function gradientOf(fill: StudioFill | undefined): StudioGradient | null {
+  return typeof fill === "object" && fill !== null ? fill : null;
+}
+
+// why: the colour section names a gradient by its first stop, as the browser Studio's colour input does.
+function shownColor(fill: StudioFill | undefined): string | null {
+  return gradientOf(fill)?.stops[0]?.color ?? (typeof fill === "string" ? fill : null);
+}
+
+function gradientLine(gradient: StudioGradient): string {
+  return `${displayNumber(gradient.angle)}° · ${gradient.stops.map((stop) => `${stop.color} ${displayNumber(stop.at * 100)}%`).join(" · ")}`;
 }
 
 function tap(store: StudioStore, run: () => void): void {
@@ -214,6 +250,7 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
   const drag = dragGesture(store);
   const nameTyping = typingGesture(store);
   const textTyping = typingGesture(store);
+  const srcTyping = typingGesture(store);
   const local = () => clamp(store.state().frame - l().from, 0, l().duration - 1);
   const at = (prop: KeyframeProp): number => sample(l().keyframes[prop], local(), l()[prop]);
   const lastFill = (): Map<string, string> => {
@@ -242,13 +279,15 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
   const boxed = () => l().box !== null;
   const rounded = () => l().kind === "badge" || l().shape === "rect";
   const stroked = () => l().kind === "shape" && (l().shape === "line" || l().shape === "arrow");
-  const color = () => (stroked() ? (l().box?.stroke ?? solidFill(l().box?.fill) ?? "#000000") : l().kind === "shape" ? (solidFill(l().box?.fill) ?? "#000000") : (l().text?.color ?? "#ffffff"));
+  const color = () => (stroked() ? (l().box?.stroke ?? shownColor(l().box?.fill) ?? "#000000") : l().kind === "shape" ? (shownColor(l().box?.fill) ?? "#000000") : (l().text?.color ?? "#ffffff"));
   const applyColor = (swatch: string) => patch(stroked() ? { box: { stroke: swatch } } : l().kind === "shape" ? { box: { fill: swatch } } : { text: { color: swatch } });
   const nameDraft = signal(l().name);
   const textDraft = signal(l().text?.text ?? "");
+  const srcDraft = signal(l().src ?? "");
   const restoreDrafts = (): void => {
     nameDraft.set(l().name);
     textDraft.set(l().text?.text ?? "");
+    srcDraft.set(l().src ?? "");
   };
   const submit = (): void => {
     store.endGesture();
@@ -265,6 +304,12 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
     const text = l().text?.text;
     untracked(() => {
       if (text !== undefined && textDraft() !== text) textDraft.set(text);
+    });
+  });
+  effect(() => {
+    const src = l().src;
+    untracked(() => {
+      if (src !== null && srcDraft() !== src) srcDraft.set(src);
     });
   });
   return (
@@ -354,6 +399,26 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
                 </StudioButton>
               ))}
             </ChipRow>
+            <ChoiceRow name="Style" options={FONT_STYLES} captions={STYLE_CAPTIONS} current={() => l().text?.fontStyle} disabled={locked} choose={(fontStyle) => tap(store, () => patch({ text: { fontStyle } }))} />
+            <ChoiceRow name="Transform" options={TEXT_TRANSFORMS} captions={TRANSFORM_CAPTIONS} current={() => l().text?.textTransform} disabled={locked} choose={(textTransform) => tap(store, () => patch({ text: { textTransform } }))} />
+            <ChoiceRow name="Decoration" options={DECORATIONS} captions={DECORATION_CAPTIONS} current={() => l().text?.textDecoration} disabled={locked} choose={(textDecoration) => tap(store, () => patch({ text: { textDecoration } }))} />
+            <Row style={{ justifyContent: "space-between" }}>
+              <NumberField
+                id="inspector-max-width"
+                label="Max width"
+                name="Max width"
+                value={() => l().text?.maxWidth ?? l().width}
+                min={1}
+                max={MAX_TEXT_WIDTH}
+                integer
+                disabled={locked()}
+                typing={textTyping}
+                onChange={(maxWidth) => patch({ text: { maxWidth } })}
+              />
+              <StudioButton label="No width limit" selected={() => l().text?.maxWidth === null} disabled={locked} onPress={() => tap(store, () => patch({ text: { maxWidth: null } }))}>
+                No limit
+              </StudioButton>
+            </Row>
           </Section>
         )}
       </If>
@@ -374,6 +439,19 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
             <If when={!stroked()}>
               {() => <SwitchRow label="Filled" switchLabel="Shape filled" checked={() => (l().box?.fill ?? null) !== null} onChange={() => tap(store, toggleFill)} disabled={locked()} />}
             </If>
+            <If when={gradientOf(l().box?.fill)}>
+              {(gradient) => (
+                <>
+                  <Row style={{ justifyContent: "space-between" }}>
+                    <Text style={{ color: INK.text, fontSize: 12 }}>Gradient</Text>
+                    <StudioButton label="Use a colour instead" disabled={locked} onPress={() => tap(store, () => patch({ box: { fill: gradient().stops[0]?.color ?? DEFAULT_FILL } }))}>
+                      Use a colour instead
+                    </StudioButton>
+                  </Row>
+                  <Text testID="inspector-gradient" style={{ color: INK.muted, fontSize: 11, ...TABULAR, numberOfLines: 2 }}>{gradientLine(gradient())}</Text>
+                </>
+              )}
+            </If>
             <Field {...drag} id="stroke" label="Stroke width" min={0} max={MAX_STROKE_WIDTH} step={1} value={() => l().box?.strokeWidth ?? 0} onChange={(strokeWidth) => patch({ box: { strokeWidth: Math.round(strokeWidth) } })}  disabled={locked()} />
             <If when={rounded()}>
               {() => <Field {...drag} id="radius" label="Corner radius" min={0} max={Math.round(Math.min(l().width, l().height) / 2)} step={1} value={() => l().box?.radius ?? 0} onChange={(radius) => patch({ box: { radius: Math.round(radius) } })}  disabled={locked()} />}
@@ -385,6 +463,30 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
         {() => (
           <Section title="Badge">
             <Field {...drag} id="padding" label="Padding" min={0} max={MAX_PADDING} step={1} value={() => l().padding ?? 0} onChange={(padding) => patch({ padding: Math.round(padding) })}  disabled={locked()} />
+          </Section>
+        )}
+      </If>
+      <If when={l().kind === "image"}>
+        {() => (
+          <Section title="Image">
+            <Input
+              testID="inspector-src"
+              accessibilityLabel="Image file"
+              disabled={locked()}
+              value={srcDraft()}
+              placeholder="assets/logo.png"
+              maxLength={512}
+              style={INPUT_STYLE}
+              onFocus={srcTyping.onFocus}
+              onChange={(e) => {
+                srcTyping.onChange();
+                srcDraft.set(e.value);
+                if (isProjectImagePath(e.value)) patch({ src: e.value });
+              }}
+              onBlur={restoreDrafts}
+              onSubmit={submit}
+            />
+            <ChoiceRow name="Fit" options={FITS} captions={FIT_CAPTIONS} current={() => l().fit} disabled={locked} choose={(fit) => tap(store, () => patch({ fit }))} />
           </Section>
         )}
       </If>
@@ -426,6 +528,13 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
         <Field {...drag} id="rotation" label="Rotate °" min={-360} max={360} step={1} value={() => Math.round(at("rotation"))} onChange={(rotation) => patch({ rotation: Math.round(rotation) })} disabled={locked()} />
         <Field {...drag} id="scale" label="Scale %" min={0.1} max={3} step={0.01} value={() => at("scale")} format={percent} onChange={(scale) => patch({ scale })}  disabled={locked()} />
         <Field {...drag} id="opacity" label="Opacity %" min={0} max={1} step={0.01} value={() => at("opacity")} format={percent} onChange={(opacity) => patch({ opacity })}  disabled={locked()} />
+      </Section>
+      <Section title="Appearance">
+        <ChoiceRow name="Blend" options={BLEND_MODES} captions={BLEND_CAPTIONS} current={() => l().blend} disabled={locked} choose={(blend) => tap(store, () => patch({ blend }))} />
+        <Field {...drag} id="blur" label="Blur" min={0} max={MAX_BLUR} step={1} value={() => l().blur} onChange={(blur) => patch({ blur: Math.round(blur) })}  disabled={locked()} />
+        <If when={rounded()}>
+          {() => <Field {...drag} id="backdrop-blur" label="Backdrop blur" min={0} max={MAX_BLUR} step={1} value={() => l().backdropBlur} onChange={(backdropBlur) => patch({ backdropBlur: Math.round(backdropBlur) })}  disabled={locked()} />}
+        </If>
       </Section>
     </>
   );
@@ -772,6 +881,18 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
         <SwitchRow label="Background grid" checked={() => store.state().grid} onChange={() => store.dispatch({ type: "TOGGLE_GRID" })} />
       </Section>
     </>
+  );
+}
+
+function ChoiceRow<T extends string>(props: { name: string; options: readonly T[]; captions: Record<T, string>; current: () => T | undefined; disabled: () => boolean; choose: (value: T) => void }) {
+  return (
+    <ChipRow>
+      {props.options.map((value) => (
+        <StudioButton disabled={props.disabled} label={`${props.name} ${value}`} selected={() => props.current() === value} onPress={() => props.choose(value)}>
+          {props.captions[value]}
+        </StudioButton>
+      ))}
+    </ChipRow>
   );
 }
 

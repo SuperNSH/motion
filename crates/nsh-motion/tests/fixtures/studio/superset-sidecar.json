@@ -1,0 +1,36 @@
+{
+  "format": 1,
+  "compositions": {
+    "main": {
+      "layers": [
+        {
+          "id": "image-1", "kind": "image", "name": "Logo", "visible": true, "locked": false, "from": 0, "duration": 30,
+          "x": 20, "y": 20, "width": 64, "height": 48, "rotation": 0, "opacity": 1, "scale": 1,
+          "shadow": { "color": "#00000080", "x": 0, "y": 4, "blur": 8 }, "keyframes": {}, "transitionIn": null, "transitionOut": null,
+          "blend": "screen", "fill": null, "stroke": "#ffffff40", "strokeWidth": 2, "radius": 6, "src": "assets/logo.png", "fit": "cover"
+        },
+        {
+          "id": "glass", "kind": "shape", "name": "Glass", "visible": true, "locked": false, "from": 0, "duration": 60,
+          "x": 100, "y": 20, "width": 80, "height": 48, "rotation": 0, "opacity": 1, "scale": 1,
+          "shadow": null, "keyframes": {}, "transitionIn": null, "transitionOut": null, "blend": "multiply", "blur": 2, "backdropBlur": 4,
+          "fill": { "angle": 90, "stops": [{ "at": 0, "color": "#ff0000" }, { "at": 1, "color": "#0000ff" }] }, "stroke": null, "strokeWidth": 0, "radius": 8, "shape": "rect"
+        },
+        {
+          "id": "note", "kind": "text", "name": "Note", "visible": true, "locked": false, "from": 0, "duration": 60,
+          "x": 20, "y": 80, "width": 200, "height": 40, "rotation": 0, "opacity": 1, "scale": 1,
+          "shadow": null, "keyframes": {}, "transitionIn": null, "transitionOut": null,
+          "text": "styled note", "fontFamily": "Inter", "fontSize": 16, "fontWeight": 600, "letterSpacing": 0, "lineHeight": 1.2, "align": "left", "color": "#ffffff",
+          "fontStyle": "italic", "textTransform": "uppercase", "textDecoration": "underline", "maxWidth": 100
+        },
+        {
+          "id": "tag", "kind": "badge", "name": "Tag", "visible": true, "locked": false, "from": 0, "duration": 60,
+          "x": 20, "y": 140, "width": 80, "height": 24, "rotation": 0, "opacity": 1, "scale": 1,
+          "shadow": null, "keyframes": {}, "transitionIn": null, "transitionOut": null, "backdropBlur": 3,
+          "text": "tag", "fontFamily": "Inter", "fontSize": 12, "fontWeight": 600, "letterSpacing": 0, "lineHeight": 1.2, "align": "center", "color": "#0b0d11",
+          "fill": { "angle": 0, "stops": [{ "at": 0, "color": "#ff0000" }, { "at": 1, "color": "#0000ff" }] }, "stroke": null, "strokeWidth": 0, "radius": 12, "padding": 8
+        }
+      ],
+      "markers": [{ "frame": 5, "label": "Intro" }]
+    }
+  }
+}

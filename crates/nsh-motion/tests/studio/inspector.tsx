@@ -9,6 +9,7 @@ import { previewState } from "../../../../tsx/preview.ts";
 import { CompositionStage } from "../../../../tsx/player.tsx";
 import { evalLayerAtFrame } from "../../../../tsx/native-studio-state";
 import { StudioSidebar } from "../../../../tsx/native-studio-inspector";
+import superset from "../fixtures/studio/superset-sidecar.json";
 
 function Scene() {
   const frame = useCurrentFrame();
@@ -64,6 +65,15 @@ function styleLine(store: StudioStore, id: string): string {
     `strokeW:${b?.strokeWidth ?? "-"}`,
     `radius:${b == null ? "-" : b.radius === null ? "null" : b.radius}`,
     `pad:${layer.padding ?? "-"}`,
+    `blend:${layer.blend}`,
+    `blur:${layer.blur}`,
+    `backdrop:${layer.backdropBlur}`,
+    `src:${layer.src ?? "-"}`,
+    `fit:${layer.fit}`,
+    `style:${t?.fontStyle ?? "-"}`,
+    `transform:${t?.textTransform ?? "-"}`,
+    `decoration:${t?.textDecoration ?? "-"}`,
+    `maxW:${t?.maxWidth ?? "-"}`,
   ].join("|");
 }
 
@@ -94,6 +104,7 @@ function Controls(props: { store: StudioStore; fixtures?: boolean }) {
           store.dispatch({ type: "UPDATE_LAYER", id: "layer-1", patch: { text: { fontWeight: weight === 300 ? 600 : 300 } } });
         })}
         {button("Break the sidecar", () => brokenStore.set(brokenStore() === null ? makeBrokenStore() : null))}
+        {button("Load the superset sidecar", () => store.dispatch({ type: "LOAD_SIDECAR", json: JSON.stringify(superset) }))}
       </View>
     );
   }
@@ -192,6 +203,10 @@ function Readout(props: { store: StudioStore }) {
       {readout("harness-style-1", () => styleLine(store, "layer-1"))}
       {readout("harness-style-2", () => styleLine(store, "layer-2"))}
       {readout("harness-style-3", () => styleLine(store, "layer-3"))}
+      {readout("harness-style-image-1", () => styleLine(store, "image-1"))}
+      {readout("harness-style-glass", () => styleLine(store, "glass"))}
+      {readout("harness-style-note", () => styleLine(store, "note"))}
+      {readout("harness-style-tag", () => styleLine(store, "tag"))}
     </View>
   );
 }

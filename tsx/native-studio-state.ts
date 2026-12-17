@@ -34,6 +34,7 @@ export const MAX_HEAD_LENGTH = 120;
 export const MIN_HEAD_ANGLE = 5;
 export const MAX_HEAD_ANGLE = 80;
 export const BLUR_SIGMA = 24;
+export const CSS_BLUR_RADIUS_PER_SIGMA = 1;
 export const BACK_TENSION = 1.70158;
 export const STAR_INNER = 0.45;
 export const ARROW_HEAD = 24;
@@ -499,7 +500,7 @@ function isImageName(name: string): boolean {
   return dot >= 0 && IMAGE_EXTENSIONS.includes(name.slice(dot + 1).toLowerCase());
 }
 
-function isProjectImagePath(src: string): boolean {
+export function isProjectImagePath(src: string): boolean {
   if (src.startsWith("/") || src.includes("\\") || src.includes(":")) return false;
   const segments = src.split("/");
   return segments.every((segment) => segment !== "" && segment !== "." && segment !== "..") && isImageName(src);
@@ -986,7 +987,8 @@ function mergeText(base: StudioTextStyle, patch: Partial<StudioTextStyle>): Stud
   if (isFontStyle(patch.fontStyle)) next.fontStyle = patch.fontStyle;
   if (isTextTransform(patch.textTransform)) next.textTransform = patch.textTransform;
   if (isDecoration(patch.textDecoration)) next.textDecoration = patch.textDecoration;
-  if (finite(patch.maxWidth)) next.maxWidth = clamp(patch.maxWidth, 1, MAX_TEXT_WIDTH);
+  if (patch.maxWidth === null) next.maxWidth = null;
+  else if (finite(patch.maxWidth)) next.maxWidth = clamp(patch.maxWidth, 1, MAX_TEXT_WIDTH);
   return sameRecord(base, next) ? base : next;
 }
 
@@ -2536,6 +2538,9 @@ function alignItems(align: StudioAlign): string {
 function textJsx(layer: StudioLayer): string {
   const text = layer.text as StudioTextStyle;
   const props = [`fontSize: ${num(text.fontSize)}`, `fontFamily: ${JSON.stringify(text.fontFamily)}`, `fontWeight: ${text.fontWeight}`];
+  if (text.fontStyle !== "normal") props.push(`fontStyle: "${text.fontStyle}"`);
+  if (text.textTransform !== "none") props.push(`textTransform: "${text.textTransform}"`);
+  if (text.textDecoration !== "none") props.push(`textDecorationLine: "${text.textDecoration}"`);
   if (text.letterSpacing !== 0) props.push(`letterSpacing: ${num(text.letterSpacing)}`);
   props.push(`lineHeight: ${num(Math.round(text.fontSize * text.lineHeight * 100) / 100)}`);
   props.push(`textAlign: "${text.align}"`);
@@ -2583,6 +2588,14 @@ function shapeJsx(layer: StudioLayer, imports: Set<string>): string {
   return `<${shapeTag(shape)} ${props.join(" ")} />`;
 }
 
+function imageJsx(layer: StudioLayer): string {
+  const box = layer.box as StudioBoxStyle;
+  const border = box.stroke !== null && box.strokeWidth > 0 ? box.strokeWidth : 0;
+  const style = ["width: \"100%\"", "height: \"100%\"", `objectFit: "${layer.fit}"`];
+  if (box.radius !== null) style.push(`borderRadius: ${num(Math.max(effectiveRadius(layer) - border, 0))}`);
+  return `<Img src=${JSON.stringify(`asset:/${layer.src ?? ""}`)} style={{ ${style.join(", ")} }} />`;
+}
+
 function viewJsx(indent: string, props: string[], children: string[] | null): string {
   let out = `${indent}<View\n${indent}  style={{\n`;
   for (const prop of props) out += `${indent}    ${prop},\n`;
@@ -2608,12 +2621,25 @@ function layerJsx(layer: StudioLayer, indent: string, placement: string[], box: 
       boxProps.push(`borderColor: "${styled.stroke}"`);
     }
     if (layer.shadow !== null) boxProps.push(`boxShadow: "${shadowCss(layer.shadow)}"`);
+    if (layer.backdropBlur > 0) boxProps.push(`backdropFilter: "blur(${num(layer.backdropBlur * CSS_BLUR_RADIUS_PER_SIGMA)}px)"`);
+  }
+  if (layer.kind === "image" && styled !== null) {
+    boxProps.push('overflow: "hidden"');
+    if (styled.radius !== null) boxProps.push(`borderRadius: ${num(effectiveRadius(layer))}`);
+    if (styled.stroke !== null && styled.strokeWidth > 0) {
+      boxProps.push(`borderWidth: ${num(styled.strokeWidth)}`);
+      boxProps.push(`borderColor: "${styled.stroke}"`);
+    }
+    if (layer.shadow !== null) boxProps.push(`boxShadow: "${shadowCss(layer.shadow)}"`);
   }
   const content: string[] = [];
   if (badge) {
     const text = layer.text as StudioTextStyle;
-    content.push(`padding: ${num(layer.padding ?? 0)}`, `alignItems: "${alignItems(text.align)}"`, 'justifyContent: "center"');
+    content.push(`padding: ${num(layer.padding ?? 0)}`);
+    if (text.maxWidth !== null) content.push(`maxWidth: ${num(text.maxWidth)}`);
+    content.push(`alignItems: "${alignItems(text.align)}"`, 'justifyContent: "center"');
   }
+  if (layer.kind === "image") content.push('justifyContent: "center"');
   if (layer.kind === "text") content.push('justifyContent: "flex-start"');
   const props = [...placement, ...box, ...effects, ...boxProps, ...content];
   const inner = `${indent}  `;
@@ -2630,7 +2656,9 @@ function layerJsx(layer: StudioLayer, indent: string, placement: string[], box: 
           ? [`<View style={{ ${cover}, ${boxProps.join(", ")} }} />`]
           : null
         : [shapeJsx(layer, imports)]
-      : [textJsx(layer)];
+      : layer.kind === "image"
+        ? [imageJsx(layer)]
+        : [textJsx(layer)];
   if (innerClip === null) return viewJsx(indent, props, children);
   const wrapped = (children ?? []).map((child) => `${inner}  ${child}`);
   return viewJsx(
@@ -2727,7 +2755,11 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
       }
     }
   }
-  const box = layer.kind === "badge" ? [`minWidth: ${num(layer.width)}`, `minHeight: ${num(layer.height)}`] : [`width: ${num(layer.width)}`, `height: ${num(layer.height)}`];
+  const wrap = layer.kind === "text" ? layer.text?.maxWidth ?? null : null;
+  const box =
+    layer.kind === "badge"
+      ? [`minWidth: ${num(layer.width)}`, `minHeight: ${num(layer.height)}`]
+      : [`width: ${num(wrap === null ? layer.width : Math.min(layer.width, wrap))}`, `height: ${num(layer.height)}`];
   const placement = [`position: "absolute"`, `left: ${left}`, `top: ${top}`];
   const effects: string[] = [];
   const opacityParts: string[] = [];
@@ -2739,7 +2771,11 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
   const scaled = scale !== "1" || scales.length > 0 ? [`scale(${literal(`${scale}${scaleFactor}`)})`] : [];
   const transform = [...rotate, ...scaled];
   if (transform.length > 0) effects.push(`transform: \`${transform.join(" ")}\``);
-  if (blurs.length > 0) effects.push(`filter: \`blur(\${${blurs.join(" + ")}}px)\``);
+  const blurTerms = [...(layer.blur > 0 ? [num(layer.blur * CSS_BLUR_RADIUS_PER_SIGMA)] : []), ...blurs];
+  if (blurTerms.length > 0) {
+    effects.push(blurTerms.every((term) => !term.includes("(")) ? `filter: "blur(${blurTerms.join(" + ")}px)"` : `filter: \`blur(\${${blurTerms.join(" + ")}}px)\``);
+  }
+  if (layer.blend !== "normal") effects.push(`mixBlendMode: "${layer.blend}"`);
   const outerClip = clipIn ?? clipOut;
   if (outerClip !== null) effects.push(`clipPath: ${outerClip}`);
   const innerClip = clipIn !== null ? clipOut : null;
@@ -2763,7 +2799,8 @@ export function exportStudioTsx(state: StudioState, compName?: string): string {
   const height = comp?.height ?? 0;
   const imports = new Set<string>();
   const names: string[] = [];
-  const usesText = layers.some((layer) => layer.kind !== "shape");
+  const usesText = layers.some((layer) => layer.kind !== "shape" && layer.kind !== "image");
+  if (layers.some((layer) => layer.kind === "image")) imports.add("Img");
   let body = "";
   for (const layer of layers) {
     const name = componentName(layer.id, names);

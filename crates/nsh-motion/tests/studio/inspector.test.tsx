@@ -471,6 +471,79 @@ test("while the sidecar fails to load, Save and Export MP4 are off and Copy TSX 
   expect([app.enabled("id:project-save"), app.enabled("id:project-copy"), app.shows("text:Not loaded")]).toEqual([true, true, false]);
 });
 
+const styleHas = (app: App, id: string, needle: string): boolean => text(app, `id:harness-style-${id}`).includes(needle);
+
+async function selectSupersetLayer(app: App, id: string, name: string): Promise<void> {
+  await app.press("label:Load the superset sidecar");
+  await app.waitUntil(() => text(app, "id:harness-selection") === "" && text(app, "id:harness-undo") === "0", { timeout: 2000 });
+  await app.press("label:Layers tab");
+  await app.press(`label:Select layer ${name}`);
+  await app.waitUntil(() => text(app, "id:harness-selection") === id, { timeout: 2000 });
+  await app.press("label:Style tab");
+  await app.waitUntil(() => app.value("id:inspector-name") === name && app.count("label:Blend normal") === 1, { timeout: 2000 });
+}
+
+test("the Style tab edits blend, blur and backdrop blur as the sidecar keeps them, shows an image's file and fit, and locks them with the layer", async () => {
+  const app = await sidebar();
+  await selectSupersetLayer(app, "glass", "Glass");
+  expect([selected(app, "Blend multiply"), text(app, "id:blur-value"), text(app, "id:backdrop-blur-value"), app.count("label:Blend plus-lighter"), app.count("label:Fit cover")]).toEqual([true, "2", "4", 1, 0]);
+  await app.press("label:Blend screen");
+  await dragSlider(app, "id:inspector-blur", "Blur", 0.5);
+  await dragSlider(app, "id:inspector-backdrop-blur", "Backdrop blur", 1);
+  const blur = styleField(app, "glass", "blur");
+  expect([styleHas(app, "glass", "blend:screen"), blur !== "" && Math.abs(Number(blur) - 50) <= 3, styleHas(app, "glass", "backdrop:100"), text(app, "id:blur-value")]).toEqual([true, true, true, blur]);
+  await app.press("label:Lock layer");
+  expect([app.enabled("label:Blend multiply"), app.enabled("label:Blend normal"), app.enabled("label:Blur"), app.enabled("label:Backdrop blur")]).toEqual([false, false, false, false]);
+  await app.press("label:Unlock layer");
+  await app.waitUntil(() => app.enabled("label:Blend multiply"), { timeout: 2000 });
+  await selectSupersetLayer(app, "image-1", "Logo");
+  expect([app.value("id:inspector-src"), selected(app, "Fit cover"), app.count("label:Backdrop blur"), app.count("label:Fit scale-down")]).toEqual(["assets/logo.png", true, 0, 1]);
+  await app.clear("id:inspector-src");
+  await app.type("id:inspector-src", "img/Logo.PNG");
+  await app.keyboard.press("Enter");
+  expect([styleHas(app, "image-1", "src:img/Logo.PNG"), app.value("id:inspector-src")]).toEqual([true, "img/Logo.PNG"]);
+  await app.clear("id:inspector-src");
+  await app.type("id:inspector-src", "/etc/passwd");
+  await app.keyboard.press("Enter");
+  expect([styleHas(app, "image-1", "src:img/Logo.PNG"), app.value("id:inspector-src")], "a path outside the project stays off the sidecar").toEqual([true, "img/Logo.PNG"]);
+  await app.press("label:Fit scale-down");
+  expect(styleHas(app, "image-1", "fit:scale-down")).toBe(true);
+  await app.press("label:Lock layer");
+  expect([app.enabled("id:inspector-src"), app.enabled("label:Fit cover")]).toEqual([false, false]);
+});
+
+test("the Style tab edits a text's style, transform, decoration and max width", async () => {
+  const app = await sidebar();
+  await selectSupersetLayer(app, "note", "Note");
+  expect([selected(app, "Style italic"), selected(app, "Transform uppercase"), app.shows("text:UPPERCASE"), selected(app, "Decoration underline"), app.value("id:inspector-max-width"), app.count("label:No width limit")]).toEqual([true, true, true, true, "100", 1]);
+  await app.press("label:Style normal");
+  await app.press("label:Transform capitalize");
+  await app.press("label:Decoration line-through");
+  await app.clear("id:inspector-max-width");
+  await app.type("id:inspector-max-width", "240");
+  await app.keyboard.press("Enter");
+  expect([styleHas(app, "note", "style:normal"), styleHas(app, "note", "transform:capitalize"), styleHas(app, "note", "decoration:line-through"), styleHas(app, "note", "maxW:240")]).toEqual([true, true, true, true]);
+  await app.press("label:No width limit");
+  expect([styleHas(app, "note", "maxW:-"), app.value("id:inspector-max-width")]).toEqual([true, "200"]);
+  await app.press("label:Lock layer");
+  expect([app.enabled("label:Style italic"), app.enabled("label:Decoration none"), app.enabled("id:inspector-max-width"), app.enabled("label:No width limit")]).toEqual([false, false, false, false]);
+});
+
+test("a gradient fill reads as one, with its angle and stops, and a colour can replace it", async () => {
+  const app = await sidebar();
+  await selectSupersetLayer(app, "glass", "Glass");
+  expect([app.shows("text:Gradient"), app.shows("text:90° · #ff0000 0% · #0000ff 100%"), app.count("label:Use a colour instead"), app.count("label:Shape filled")]).toEqual([true, true, 1, 1]);
+  expect(app.shows("text:#FF0000"), "the colour section shows the gradient's first stop").toBe(true);
+  await app.press("label:Use a colour instead");
+  expect([styleField(app, "glass", "fill"), app.shows("text:Gradient"), app.count("label:Use a colour instead")]).toEqual(["#ff0000", false, 0]);
+  await app.press("label:Color #34d399");
+  expect(styleField(app, "glass", "fill")).toBe("#34d399");
+  await selectSupersetLayer(app, "tag", "Tag");
+  expect([app.shows("text:Gradient"), app.shows("text:0° · #ff0000 0% · #0000ff 100%")]).toEqual([true, true]);
+  await app.press("label:Use a colour instead");
+  expect(styleField(app, "tag", "fill")).toBe("#ff0000");
+});
+
 test("each sidebar tab scrolls on its own, so a switch starts at the top", async () => {
   const app = await sidebar();
   await app.press("label:Add text layer");
