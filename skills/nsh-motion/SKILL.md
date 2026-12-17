@@ -135,7 +135,7 @@ Run `nsh-motion skill <page>` or read `skills/nsh-motion/reference/<page>.md`. L
 | Page | Read when you need |
 |---|---|
 | `design` | Story beats, spec constants, 10-style token matrix (`STYLE_IDS`), grid/margins, typography scale, motion physics, genre playbooks, anti-slop checklist, reverse-engineering a reference video (in-between frames per window, 5-question motion check, 1:1 frame pairs; grids are for boundaries only) |
-| `three` | 3D scenes (`Scene3D`, `Mesh`, `Text3D`, glTF), primitive axes (`torus` XZ!), resting-on-plinth `y` contact math, `EL 16°–22°` camera framing, physical lights, `projectToScreen` callouts |
+| `three` | 3D scenes (`Scene3D`, `Mesh`, `Text3D`, glTF), primitive axes (`torus` XZ!), resting-on-plinth `y` contact math, `EL 16°–22°` camera framing, physical lights, `projectToScreen` callouts; §7 external assets: Sculta CAD `.glb` + blueprint `.svg`, Baku headless Blender `.glb` + Cycles RGBA passes, glTF transmission → opacity |
 | `api` | Full index API & types, `Composition`, `Sequence`, `Loop`, `Freeze`, `series`, `transitionSeries`, `spring`, `interpolate`, `keyframes`, `useTimeline`, `Camera`, `MagicMove`/`TextMorph`, `Schema`, `batch`, `mcp`, Remotion migration |
 | `blocks` | `<BrowserFrame theme>`, `<PhoneFrame>`, hairline `<StatCard>`, `<CodeWindow>`/`<Code activeLine>`, `<Terminal>`, `<Tex>`/`<TexWrite>`, `<NumberWheel>`, `<FitText>`, `<AnimatedText>`, `<RollingText>`, all UI blocks |
 | `charts-geo` | Compact responsive `<BarChart>`, `<LineChart>`, `<AreaChart>`, `<PieChart>`, `<RaceChart>`, `<Gauge>`, `<WorldMap>` (incl. microstates `SG`/`HK`), `<Globe>`, `<MapRoute>`, `<FlowChart>`, `<Sankey>`, `<Gantt>`, diagrams |

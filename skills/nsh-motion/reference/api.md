@@ -100,6 +100,11 @@ Types: `AbsoluteFillProps`, `AnimatedImageProps`, `AnimatedNode`, `AudioProps`, 
 | `<Idle>` | `{ kind: "pulse" \| "float" \| "spin" \| "shake", period?, amount?, style?, children }` | Continuous ambient loop; give `style` width/height so `spin` pivots cleanly. |
 | `useBaked` | `(fn: (frame) => number, { from, to }) => AnimatedNode` | Samples `fn` over whole frames (max 20,000 frames, up to 512 kept stops) into a native `AnimatedNode`. |
 
+### Reactive styles
+
+- nsh-motion components take `style={() => ({ ... })}` (`StyleProp`). Raw `nsh` `View` ignores both a function style and accessor values inside a style object (`left: () => n` renders at `0`), so fade, move or grow a plain `View` by wrapping it in an `AbsoluteFill` with a function style. `<Text>` accepts a function child (`{() => String(frame())}`) even though its type says `string`.
+- `backgroundImage` parses `linear-gradient(...)` and `radial-gradient(...)` without an explicit size (`ellipse at 50% 50%`, `circle at 20% 80%`, `farthest-corner at ...`). `ellipse 1200px 700px at ...` and `circle 300px at ...` silently draw nothing; size the box and use a plain `circle` gradient.
+
 ## Generator Timeline (`makeTimeline`, `useTimeline`, `Tl`)
 
 Describe complex overlapping or racing tween choreography once in a generator; reads at any frame binary-search the precomputed track so forward/reverse seeks are identical.
