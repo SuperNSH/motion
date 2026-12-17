@@ -1408,31 +1408,10 @@ impl ImageCache {
     }
 
     pub fn load(&self, src: &str) -> Result<Arc<CachedImage>, String> {
-        if !is_image_name(src) {
-            return Err(format!("{src} is not a png, jpg, jpeg, webp, gif or bmp file"));
-        }
         let mut files = lock(&self.0);
-        let root = files.root.clone().unwrap_or_else(|| PathBuf::from("."));
-        let path = root.join(src);
-        let metadata = std::fs::metadata(&path).map_err(|error| format!("{src}: {error}"))?;
-        if !metadata.file_type().is_file() {
-            return Err(format!("{src} is not a regular file"));
-        }
-        if metadata.len() > MAX_IMAGE_BYTES {
-            return Err(format!("{src} is larger than {} MiB", MAX_IMAGE_BYTES / (1024 * 1024)));
-        }
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |since| since.as_nanos());
-        let stamp = format!("{modified}:{}", metadata.len());
+        let (path, stamp) = locate(&files.root, src)?;
         if let Some(cached) = files.files.get(src).filter(|cached| cached.stamp == stamp) {
             return Ok(cached.clone());
-        }
-        let real = std::fs::canonicalize(&path).map_err(|error| format!("{src}: {error}"))?;
-        if !real.starts_with(&root) {
-            return Err(format!("{src} leads outside the project"));
         }
         let bytes = std::fs::read(&path).map_err(|error| format!("{src}: {error}"))?;
         let size = image_size(&bytes).map(|size| (size.width.0.max(0) as u32, size.height.0.max(0) as u32));
@@ -1440,17 +1419,62 @@ impl ImageCache {
         files.files.insert(src.to_owned(), image.clone());
         Ok(image)
     }
+
+    pub fn exists(&self, src: &str) -> Result<(), String> {
+        locate(&lock(&self.0).root, src).map(|_| ())
+    }
+}
+
+fn locate(root: &Option<PathBuf>, src: &str) -> Result<(PathBuf, String), String> {
+    if !is_image_name(src) {
+        return Err(format!("{src} is not a png, jpg, jpeg, webp, gif or bmp file"));
+    }
+    let root = root.clone().unwrap_or_else(|| PathBuf::from("."));
+    let path = root.join(src);
+    let metadata = std::fs::metadata(&path).map_err(|error| format!("{src}: {error}"))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{src} is not a regular file"));
+    }
+    if metadata.len() > MAX_IMAGE_BYTES {
+        return Err(format!("{src} is larger than {} MiB", MAX_IMAGE_BYTES / (1024 * 1024)));
+    }
+    let real = std::fs::canonicalize(&path).map_err(|error| format!("{src}: {error}"))?;
+    if !real.starts_with(&root) {
+        return Err(format!("{src} leads outside the project"));
+    }
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos());
+    Ok((path, format!("{modified}:{}", metadata.len())))
+}
+
+pub struct MissingImage {
+    pub id: String,
+    pub message: String,
+}
+
+pub fn missing_images(document: &EditDocument, images: &ImageCache) -> Vec<MissingImage> {
+    document
+        .layers
+        .iter()
+        .enumerate()
+        .filter_map(|(index, layer)| {
+            if layer.kind != Kind::Image {
+                return None;
+            }
+            let src = layer.src.as_deref().expect("an image source");
+            images.exists(src).err().map(|error| MissingImage {
+                id: layer.id.clone(),
+                message: format!("layers[{index}].src names no image in the project: {error}"),
+            })
+        })
+        .collect()
 }
 
 pub fn check_images(document: &EditDocument, root: &Path) -> Result<(), String> {
-    let cache = ImageCache::new(root);
-    for (index, layer) in document.layers.iter().enumerate() {
-        if layer.kind == Kind::Image {
-            let src = layer.src.as_deref().expect("an image source");
-            cache.load(src).map_err(|error| format!("layers[{index}].src names no image in the project: {error}"))?;
-        }
-    }
-    Ok(())
+    missing_images(document, &ImageCache::new(root)).into_iter().next().map_or(Ok(()), |missing| Err(missing.message))
 }
 
 pub fn project_root(entry: &Path) -> PathBuf {
@@ -3149,6 +3173,51 @@ mod tests {
         let again = cache.load("assets/logo.png").unwrap();
         assert_ne!(again.stamp, image.stamp, "a rewritten file is read again");
         assert_eq!(again.bytes.len(), changed.len());
+    }
+
+    #[test]
+    fn a_vanished_image_is_listed_with_its_layer_and_hides_like_the_hide_list() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path().canonicalize().expect("the root");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(root.join("assets/logo.png"), tiny_png()).unwrap();
+        let (_, engine) = engine();
+        let logo = json!({ "id": "l_1", "kind": "image", "src": "assets/logo.png", "x": 10, "y": 10, "width": 40, "height": 20 });
+        let card = json!({ "id": "l_2", "kind": "shape", "shape": "rect", "x": 100, "y": 100, "width": 40, "height": 40, "fill": "#ff8800" });
+        let doc = document(vec![
+            logo.clone(),
+            card.clone(),
+            json!({ "id": "l_3", "kind": "image", "src": "assets/gone.png", "x": 60, "y": 60, "width": 40, "height": 20 }),
+        ]);
+        let cache = ImageCache::new(&root);
+        let missing = missing_images(&doc, &cache);
+        assert_eq!(missing.len(), 1, "only the vanished file is listed");
+        assert_eq!(missing[0].id, "l_3");
+        assert_eq!(
+            missing[0].message,
+            "layers[2].src names no image in the project: assets/gone.png: No such file or directory (os error 2)"
+        );
+        assert_eq!(check_images(&doc, &root), Err(missing[0].message.clone()), "render, still and check still refuse");
+        let hidden: Vec<String> = missing.iter().map(|missing| missing.id.clone()).collect();
+        let with_gone = overlay(&doc, 3, 200.0, 100.0, 1.0, &engine, &cache, &hidden).unwrap();
+        let without = overlay(&document(vec![logo, card]), 3, 200.0, 100.0, 1.0, &engine, &cache, &[]).unwrap();
+        assert_eq!(with_gone.hash(), without.hash(), "a vanished image paints as if its layer were hidden");
+        assert!(cache.exists("assets/logo.png").is_ok() && cache.exists("assets/gone.png").is_err());
+
+        std::fs::remove_file(root.join("assets/logo.png")).unwrap();
+        let missing = missing_images(&doc, &cache);
+        assert_eq!(
+            missing.iter().map(|missing| missing.id.as_str()).collect::<Vec<_>>(),
+            ["l_1", "l_3"],
+            "the first broken layer comes first"
+        );
+        assert!(
+            missing[0].message.starts_with("layers[0].src names no image in the project: assets/logo.png"),
+            "{}",
+            missing[0].message
+        );
+        std::fs::write(root.join("assets/logo.png"), tiny_png()).unwrap();
+        assert_eq!(missing_images(&doc, &cache).len(), 1, "a restored file clears its layer");
     }
 
     fn tiny_png() -> Vec<u8> {

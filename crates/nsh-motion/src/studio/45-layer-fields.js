@@ -36,14 +36,22 @@ function prettyBytes(bytes) {
   return (bytes / (1024 * 1024)).toFixed(1) + " MB";
 }
 
+function missingImageSrc() {
+  const layer = missingImageLayer();
+  return layer ? layer.src : null;
+}
+
 function renderAssetList(current) {
   const box = $("f-src-list");
   const layer = primaryLayer();
   if (!layer || layer.kind !== "image") return;
   if (current === undefined) current = layer.src;
   const filter = ($("f-src-search").value || "").toLowerCase();
+  const missing = !!current && missingImageSrc() === current;
   box.textContent = "";
-  $("f-src-current").textContent = current ? "Current: " + current : "No file chosen";
+  const line = $("f-src-current");
+  line.textContent = current ? "Current: " + current + (missing ? " · no longer exists" : "") : "No file chosen";
+  line.classList.toggle("bad", missing);
   if (!contractReady()) {
     box.appendChild(element("div", "asset-empty", "The image list needs a newer server."));
     return;
@@ -58,7 +66,16 @@ function renderAssetList(current) {
     return;
   }
   const list = app.assets.filter((image) => !filter || image.path.toLowerCase().includes(filter));
-  if (!list.length) {
+  if (missing && !list.some((image) => image.path === current) && (!filter || current.toLowerCase().includes(filter))) {
+    const row = element("div", "asset-row missing");
+    row.setAttribute("role", "option");
+    row.setAttribute("aria-selected", "true");
+    row.appendChild(element("span", "path", current));
+    row.appendChild(element("span", "bytes", "no longer exists"));
+    row.title = current + " is gone; pick another file";
+    box.appendChild(row);
+  }
+  if (!list.length && !box.childElementCount) {
     box.appendChild(element("div", "asset-empty", filter ? "No image matches " + JSON.stringify(filter) : "No images found."));
     return;
   }
@@ -452,6 +469,14 @@ function setupLayerFields() {
     app.assetsLoading = false;
     renderAssetList();
   });
+  $("f-src-choose").addEventListener("click", () => setSrcPickerOpen($("f-src-picker").hidden));
+}
+
+function setSrcPickerOpen(open) {
+  $("f-src-picker").hidden = !open;
+  $("f-src-choose").textContent = open ? "Hide" : "Choose…";
+  $("f-src-choose").setAttribute("aria-expanded", String(open));
+  if (open) $("f-src-picker").scrollIntoView({ block: "nearest" });
 }
 
 function openMenu(anchor, items) {
@@ -537,11 +562,7 @@ function settleConfirm(ok) {
 }
 
 function setupMenus() {
-  document.addEventListener("pointerdown", (event) => {
-    if ($("menu").hidden) return;
-    if (event.target.closest("#menu")) return;
-    closeMenu();
-  });
+  closeOnOutsidePointerdown(() => $("menu"), (target) => target.closest("#menu"), closeMenu);
   $("confirm-ok").addEventListener("click", () => settleConfirm(true));
   $("confirm-cancel").addEventListener("click", () => settleConfirm(false));
   $("confirm-dialog").addEventListener("click", (event) => {

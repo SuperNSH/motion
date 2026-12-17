@@ -520,6 +520,7 @@ function makeBadge(layerId, side) {
 function startTransitionDrag(event, layerId, side) {
   const layer = layerById(layerId);
   if (!layer) return;
+  closeTransitionPopover();
   if (layer.locked) {
     setStatus(skippedLocks(1), "bad");
     return;
@@ -1131,11 +1132,7 @@ function setupKfPopover() {
   $("kp-next").addEventListener("click", () => stepKeyframe(1));
   $("kp-delete").addEventListener("click", () => { if (activeDiamond) deleteKeyframe(activeDiamond); });
   $("kp-close").addEventListener("click", () => setActiveDiamond(null));
-  document.addEventListener("pointerdown", (event) => {
-    if ($("kp-popover").hidden) return;
-    if (event.target.closest("#kp-popover") || event.target.closest(".keyframe-diamond")) return;
-    setActiveDiamond(null);
-  });
+  closeOnOutsidePointerdown(() => $("kp-popover"), (target) => target.closest("#kp-popover") || target.closest(".keyframe-diamond"), () => setActiveDiamond(null));
 }
 
 function markers() { return Array.isArray(studio.doc.markers) ? studio.doc.markers : []; }

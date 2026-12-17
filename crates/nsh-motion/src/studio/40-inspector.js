@@ -2,15 +2,15 @@ const NUMBER_FIELDS = {
   fontSize: { min: 1, max: 2000, step: 1, integer: true, label: "Font" }, fontWeight: { min: 100, max: 900, step: 100, integer: true, label: "Font" },
   letterSpacing: { min: -20, max: 40, step: 0.5, label: "Font" }, lineHeight: { min: 0.5, max: 3, step: 0.05, label: "Font" },
   maxWidth: { min: 1, max: 100000, step: 1, integer: true, label: "Text", optional: true },
-  strokeWidth: { min: 0, max: 200, step: 0.5, label: "Color" }, radius: { min: 0, max: 400, step: 1, integer: true, label: "Color" }, padding: { min: 0, max: 400, step: 1, integer: true, label: "Badge" },
-  starPoints: { min: 3, max: 24, step: 1, integer: true, label: "Shape" }, starInner: { min: 0.05, max: 0.95, step: 0.01, label: "Shape" },
-  headLength: { min: 4, max: 120, step: 1, integer: true, label: "Shape" }, headAngle: { min: 5, max: 80, step: 1, integer: true, label: "Shape" },
-  blur: { min: 0, max: 100, step: 1, label: "Appearance" }, backdropBlur: { min: 0, max: 100, step: 1, label: "Appearance" }, gradientAngle: { min: 0, max: 360, step: 1, integer: true, label: "Color" },
+  strokeWidth: { min: 0, max: 200, step: 0.5, label: "Stroke" }, radius: { min: 0, max: 400, step: 1, integer: true, label: "Radius" }, padding: { min: 0, max: 400, step: 1, integer: true, label: "Padding" },
+  starPoints: { min: 3, max: 24, step: 1, integer: true, label: "Points" }, starInner: { min: 0.05, max: 0.95, step: 0.01, label: "Inner radius" },
+  headLength: { min: 4, max: 120, step: 1, integer: true, label: "Head length" }, headAngle: { min: 5, max: 80, step: 1, integer: true, label: "Head angle" },
+  blur: { min: 0, max: 100, step: 1, label: "Appearance" }, backdropBlur: { min: 0, max: 100, step: 1, label: "Appearance" }, gradientAngle: { min: 0, max: 360, step: 1, integer: true, label: "Gradient angle" },
   x: { min: -100000, max: 100000, step: 1, decimals: 0, label: "Transform" }, y: { min: -100000, max: 100000, step: 1, decimals: 0, label: "Transform" },
   width: { min: 1, max: 100000, step: 1, integer: true, label: "Transform" }, height: { min: 1, max: 100000, step: 1, integer: true, label: "Transform" },
   rotation: { min: -36000, max: 36000, step: 1, decimals: 1, label: "Transform" }, opacity: { min: 0, max: 1, step: 0.05, label: "Transform" }, scale: { min: 0.01, max: 100, step: 0.05, label: "Transform" },
   from: { min: 0, max: 10000000, step: 1, integer: true, label: "Timing" }, duration: { min: 1, max: 10000000, step: 1, integer: true, label: "Timing" },
-  shadowX: { min: -1000, max: 1000, step: 1, integer: true, label: "Color" }, shadowY: { min: -1000, max: 1000, step: 1, integer: true, label: "Color" }, shadowBlur: { min: 0, max: 200, step: 1, integer: true, label: "Color" },
+  shadowX: { min: -1000, max: 1000, step: 1, integer: true, label: "Shadow" }, shadowY: { min: -1000, max: 1000, step: 1, integer: true, label: "Shadow" }, shadowBlur: { min: 0, max: 200, step: 1, integer: true, label: "Shadow" },
   transitionInDuration: { min: 1, max: 240, step: 1, integer: true, label: "Transition" }, transitionOutDuration: { min: 1, max: 240, step: 1, integer: true, label: "Transition" }
 };
 const KIND_SECTIONS = {
@@ -41,6 +41,7 @@ function renderEdit() {
   form.hidden = layers.length !== 1;
   if (layers.length > 1) {
     clearFieldErrors();
+    form.dataset.layerId = "";
     $("multi-count").textContent = layers.length + " Studio layers selected";
     const allVisible = layers.every((layer) => layer.visible !== false);
     const anyLocked = layers.some((layer) => layer.locked);
@@ -52,11 +53,13 @@ function renderEdit() {
   }
   if (layers.length !== 1) {
     clearFieldErrors();
+    form.dataset.layerId = "";
     if (node) renderNodeCard(node);
     return;
   }
   const layer = layers[0];
-  if (form.dataset.layerId !== layer.id) {
+  const switched = form.dataset.layerId !== layer.id;
+  if (switched) {
     clearFieldErrors();
     setField("f-src-search", "");
   }
@@ -107,13 +110,14 @@ function renderEdit() {
   }
   if (layer.kind === "image") {
     if (!app.playing) renderAssetList(layer.src);
+    if (switched) setSrcPickerOpen(!layer.src);
+    markStudioError();
     $("f-fit").value = layer.fit || "fill";
   }
   setOptionalColor("f-fill", layer.fill);
   const gradient = layer.fill && typeof layer.fill === "object";
   $("f-fill-gradient").setAttribute("aria-pressed", String(gradient));
-  $("f-fill-note").hidden = !(!gradient && !layer.fill && !strokeShape && (layer.kind === "shape" && !isStrokeShape(shape)));
-  $("f-fill-note").textContent = "No fill: the shape paints nothing";
+  $("f-fill-note").hidden = !(!gradient && !strokeShape && layer.kind === "shape" && !layer.fill);
   renderGradientEditor(layer);
   if (strokeShape) {
     setOptionalColor("f-stroke", layer.stroke || layer.fill || "#ffffffff");
@@ -262,6 +266,8 @@ function setOptionalColor(id, value) {
   const noneButton = $(id + "-none");
   noneButton.setAttribute("aria-pressed", String(!on && !gradient));
   noneButton.parentElement.classList.toggle("disabled", !on && !gradient);
+  const note = $(id + "-note");
+  if (note && (on || gradient)) note.hidden = true;
 }
 
 function setTransition(side, transition, clipDuration) {
@@ -575,6 +581,7 @@ function setupEditForm() {
     const layer = primaryLayer();
     if (!layer) return;
     const editing = !$("gradient-editor").hidden;
+    $("f-fill-note").hidden = true;
     if (editing) {
       renderGradientEditor(layer, false);
       return;
@@ -940,11 +947,7 @@ function setupTransitionPopover() {
     closeTransitionPopover();
   });
   $("tp-close").addEventListener("click", closeTransitionPopover);
-  document.addEventListener("pointerdown", (event) => {
-    if ($("transition-popover").hidden) return;
-    if (event.target.closest("#transition-popover") || event.target.closest(".transition-badge")) return;
-    closeTransitionPopover();
-  });
+  closeOnOutsidePointerdown(() => $("transition-popover"), (target) => target.closest("#transition-popover") || target.closest(".transition-badge"), closeTransitionPopover);
 }
 
 const check = { state: "idle", findings: [], timer: null, composition: null, selected: -1, expanded: {}, pair: null, liveKey: null, serial: 0, rerun: false, pollFailures: 0 };
@@ -1176,7 +1179,21 @@ function filteredFindings() {
   return check.findings.filter((finding) => (!severity || finding.severity === severity) && (!category || findingCategory(finding) === category));
 }
 
+const QA_COMPACT_HEIGHT = 170;
+const qaOptions = { expanded: storedFlag("studio.qa-options", false) };
+
+function syncQaCompact() {
+  const card = document.querySelector("#panel-qa .qa-check");
+  const toggle = $("qa-options-toggle");
+  const compact = card.clientHeight > 0 && card.clientHeight < QA_COMPACT_HEIGHT;
+  card.classList.toggle("compact", compact);
+  card.classList.toggle("expanded", compact && qaOptions.expanded);
+  toggle.hidden = !compact;
+  toggle.setAttribute("aria-expanded", String(compact && qaOptions.expanded));
+}
+
 function renderFindings() {
+  syncQaCompact();
   const list = $("qa-findings");
   const busy = checkBusy();
   list.textContent = "";

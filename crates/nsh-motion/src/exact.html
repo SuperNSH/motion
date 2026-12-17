@@ -230,12 +230,15 @@
             </fieldset>
             <fieldset class="edit-section" data-section="image">
               <legend>Image</legend>
-              <div class="f"><span class="f-label">File</span>
-                <div class="search-row"><input id="f-src-search" type="search" placeholder="Search the project's images" aria-label="Search images" spellcheck="false"><button class="btn" type="button" id="f-src-refresh" title="List the images again">Refresh</button></div>
-                <div id="f-src-list" class="asset-list" role="listbox" aria-label="Images in the project"></div>
-                <p id="f-src-current" class="field-note"></p>
+              <div class="f src-field" id="f-src-field"><span class="f-label">File</span>
+                <span id="f-src-current" class="field-note src-current"></span>
+                <button class="btn" type="button" id="f-src-choose" aria-expanded="false" aria-controls="f-src-picker" title="Pick another image from the project">Choose…</button>
+                <div id="f-src-picker" class="src-picker" hidden>
+                  <div class="search-row"><input id="f-src-search" type="search" placeholder="Search the project's images" aria-label="Search images" spellcheck="false"><button class="btn" type="button" id="f-src-refresh" title="List the images again">Refresh</button></div>
+                  <div id="f-src-list" class="asset-list" role="listbox" aria-label="Images in the project"></div>
+                </div>
               </div>
-              <label class="f">Fit
+              <label class="f inline">Fit
                 <select id="f-fit">
                   <option value="fill">Fill (stretch)</option>
                   <option value="cover">Cover (crop)</option>
@@ -268,7 +271,7 @@
               <legend>Fill and stroke</legend>
               <div class="f" id="f-fill-row"><span class="f-label" id="f-fill-label">Fill</span>
                 <div class="color-row"><input id="f-fill" type="color" aria-label="Fill color"><input id="f-fill-alpha" class="alpha" type="range" min="0" max="1" step="0.01" aria-label="Fill alpha"><input id="f-fill-hex" type="text" spellcheck="false" aria-label="Fill color as #RRGGBBAA"><button class="btn" type="button" id="f-fill-none" aria-pressed="false">None</button><button class="btn" type="button" id="f-fill-gradient" aria-pressed="false" title="Edit a gradient fill">Gradient</button></div>
-                <span id="f-fill-note" class="field-error" hidden></span>
+                <span id="f-fill-note" class="field-hint" hidden>No fill: the shape paints nothing</span>
               </div>
               <div id="gradient-editor" class="gradient-editor" hidden></div>
               <div class="f" id="f-stroke-row"><span class="f-label" id="f-stroke-label">Stroke</span>
@@ -442,8 +445,8 @@
         </div>
         <div id="panel-qa" class="panel" role="tabpanel" hidden>
           <section class="card qa-check">
-            <div class="card-head"><h3>Check</h3><span id="qa-state" class="status"></span></div>
-            <div class="qa-options">
+            <div class="card-head"><h3>Check</h3><span id="qa-state" class="status"></span><button class="btn mini" type="button" id="qa-options-toggle" aria-expanded="false" aria-controls="qa-options qa-filters" title="Show or hide the check options and filters" hidden>Options</button></div>
+            <div class="qa-options" id="qa-options">
               <label class="f inline">Every
                 <select id="qa-every">
                   <option value="1">Frame</option>
@@ -469,7 +472,7 @@
               <span class="spacer"></span>
               <button class="btn" type="button" id="qa-copy" title="Copy the findings as JSON">Copy as JSON</button>
             </div>
-            <div class="row qa-tools">
+            <div class="row qa-tools" id="qa-filters">
               <select id="qa-severity" class="select" aria-label="Severity filter">
                 <option value="">All severities</option>
                 <option value="error">Errors</option>
@@ -514,7 +517,7 @@
       </div>
     </aside>
   </div>
-  <div id="dock-splitter" class="dock-splitter" role="separator" aria-orientation="horizontal" aria-label="Resize the timeline" tabindex="0" title="Drag or use the up and down arrows to resize the timeline"></div>
+  <div id="dock-splitter" class="dock-splitter" role="separator" aria-orientation="horizontal" aria-label="Resize the timeline" aria-valuemin="120" tabindex="0" title="Drag or use the up and down arrows to resize the timeline. Escape leaves the splitter."></div>
   <footer class="dock" id="dock">
     <div class="transport">
       <button class="btn" type="button" id="start" title="Jump to the start (Home)">Start</button>

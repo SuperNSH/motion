@@ -234,7 +234,7 @@ fn the_studio_page_carries_the_round_7_fixes() {
     let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
     for hook in [
         "occupied.has(other)",
-        "max-height: 35%",
+        "max-height: 30%",
         "min-height: 48px",
         "slice(0, slash + 1)) + studio.state.saved.relative",
         "function withFocusedSync",
@@ -257,6 +257,44 @@ fn the_studio_page_carries_the_round_7_fixes() {
         assert!(html.contains(hook), "the page needs {hook}");
     }
     assert!(!html.contains("help-scroll"), "the help sheet scrolls with an ordinary scrollbar");
+    server.shutdown();
+}
+
+#[test]
+fn the_studio_page_carries_the_round_8_fixes() {
+    let dir = scratch("round-8");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    for hook in [
+        "const target = hit || primaryLayer();",
+        "function pollStudioError",
+        "function markStudioError",
+        " · no longer exists",
+        "is gone; pick another file",
+        "function closeOnOutsidePointerdown",
+        "}, true);",
+        "splitter.blur();",
+        "aria-valuenow",
+        "label: \"Shadow\"",
+        "label: \"Radius\"",
+        "label: \"Stroke\"",
+        "label: \"Gradient angle\"",
+        "label: \"Padding\"",
+        "label: \"Inner radius\"",
+        "label: \"Head angle\"",
+        "class=\"field-hint\"",
+        "id=\"qa-options-toggle\"",
+        "function syncQaCompact",
+        ".qa-check.compact:not(.expanded) .qa-options",
+        "max-height: 30%",
+        "[data-kind=\"image\"] [data-section=\"transform\"]",
+        "id=\"f-src-choose\"",
+        "id=\"f-src-picker\"",
+    ] {
+        assert!(html.contains(hook), "the page needs {hook}");
+    }
+    assert!(!html.contains("label: \"Color\""), "no number field is recorded as a colour any more");
+    assert!(!html.contains("f-fill-note\" class=\"field-error\""), "the no-fill note is informational");
     server.shutdown();
 }
 
@@ -2232,6 +2270,63 @@ fn an_image_layer_is_confined_to_the_project_and_paints() {
     let error = state["studioError"].as_str().expect("an error");
     assert!(error.contains("layers[0].src") && error.contains("assets/logo.png"), "{error}");
     assert!(state["saved"].is_null());
+    server.shutdown();
+}
+
+#[test]
+fn an_image_file_that_vanishes_hides_its_layer_in_the_preview_and_is_reported() {
+    let dir = scratch("edits-vanished-image");
+    let entry = entry_in(dir.path());
+    let assets = dir.path().join("assets");
+    std::fs::create_dir_all(&assets).expect("the assets directory");
+    let png = tiny_png();
+    std::fs::write(assets.join("logo.png"), &png).expect("the logo");
+    let (server, version) = start(&entry);
+    let port = server.port();
+    let url =
+        |version: u64, frame: u32, query: &str| format!("/frame/{version}/{COMPOSITION}/{frame}.png?scale=1{query}");
+    let frame = |version: u64, frame: u32, query: &str| {
+        let reply = get(port, &url(version, frame, query));
+        assert_eq!(reply.status, 200, "frame {frame}{query}: {}", String::from_utf8_lossy(&reply.body));
+        decode_png(&reply.body)
+    };
+    let rebuilt = |before: u64| {
+        wait_for(port, |state| state["version"].as_u64().is_some_and(|version| version != before))["version"]
+            .as_u64()
+            .expect("a version")
+    };
+    let logo = json!({ "layers": [
+        { "id": "l_1", "kind": "image", "src": "assets/logo.png", "x": 10, "y": 10, "width": 40, "height": 20 },
+        { "id": "l_2", "kind": "shape", "shape": "rect", "x": 100, "y": 100, "width": 40, "height": 40, "fill": "#ff8800" }
+    ] });
+    assert_eq!(post_edit(port, COMPOSITION, &logo, r#"{ "label": "Add logo" }"#).status, 200);
+    assert_eq!(pixel(320, &frame(version, 5, "").2, 15, 12), [255, 0, 255, 255], "the logo is painted");
+
+    std::fs::remove_file(assets.join("logo.png")).expect("the logo goes away");
+    let version = rebuilt(version);
+    let state = get(port, "/api/edits").json();
+    let error = state["studioError"].as_str().expect("the missing file is reported");
+    assert!(error.contains("layers[0].src names no image in the project: assets/logo.png"), "{error}");
+    for frame_number in [5, 6] {
+        assert_eq!(
+            frame(version, frame_number, ""),
+            frame(version, frame_number, "&hide=l_1"),
+            "frame {frame_number} paints as if the logo were hidden"
+        );
+    }
+    let without = frame(version, 6, "");
+    assert_ne!(pixel(320, &without.2, 15, 12), [255, 0, 255, 255], "nothing is painted where the logo was");
+    assert_eq!(pixel(320, &without.2, 120, 120), [255, 136, 0, 255], "the other layers still paint");
+    assert_eq!(post(port, "/api/check", &json!({ "composition": COMPOSITION }).to_string()).status, 202);
+    let check = wait_check(port);
+    assert_eq!(check["state"], "failed", "a check still fails loudly: {check}");
+    assert!(check["error"].as_str().unwrap_or("").contains("layers[0].src names no image in the project"), "{check}");
+
+    std::fs::write(assets.join("logo.png"), &png).expect("the logo is back");
+    let version = rebuilt(version);
+    let state = get(port, "/api/edits").json();
+    assert!(state["studioError"].is_null(), "the error clears when the file is back: {state}");
+    assert_eq!(pixel(320, &frame(version, 7, "").2, 15, 12), [255, 0, 255, 255], "the image paints again");
     server.shutdown();
 }
 

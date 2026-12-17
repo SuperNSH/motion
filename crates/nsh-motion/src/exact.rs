@@ -163,8 +163,10 @@ impl Server {
         let studio = StudioState::new(&options.entry);
         let root = studio_edits::project_root(&options.entry);
         let props_source = options.props_file.as_deref().map(|file| props_source_name(&root, file));
+        let images = ImageCache::new(&root);
         let shared = Arc::new(Shared {
             root,
+            images,
             props_file: options.props_file,
             props_source: Mutex::new(props_source),
             entry: options.entry,
@@ -317,6 +319,7 @@ fn start_version() -> u64 {
 
 struct Shared {
     root: PathBuf,
+    images: ImageCache,
     props_file: Option<PathBuf>,
     props_source: Mutex<Option<String>>,
     entry: PathBuf,
@@ -2144,6 +2147,13 @@ fn edits_json(shared: &Shared, composition: Option<String>) -> Value {
         .as_ref()
         .and_then(|id| studio.documents.get(id))
         .map_or_else(|| json!({ "layers": [] }), |document| document.to_value());
+    let studio_error = studio.error.clone().or_else(|| {
+        composition
+            .as_ref()
+            .and_then(|id| studio.documents.get(id))
+            .and_then(|document| studio_edits::missing_images(document, &shared.images).into_iter().next())
+            .map(|missing| missing.message)
+    });
     json!({
         "version": studio.version,
         "composition": composition,
@@ -2162,7 +2172,7 @@ fn edits_json(shared: &Shared, composition: Option<String>) -> Value {
             "relative": saved.relative,
         })),
         "dirty": studio.dirty(),
-        "studioError": studio.error,
+        "studioError": studio_error,
         "orphaned": orphaned,
         "measured": measured,
     })
@@ -3180,6 +3190,7 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Reply {
         Ok(source) => source,
         Err(failure) => return Reply::Refused(failure),
     };
+    let hidden = frame_hidden(shared, &request.composition, &request.hidden);
     let key = FrameKey {
         version: request.version,
         composition: request.composition.clone(),
@@ -3187,7 +3198,7 @@ fn frame_bytes(shared: &Shared, request: &FrameRequest) -> Reply {
         scale: request.scale.to_bits(),
         format: request.format,
         edits: shared.edits_version.load(Ordering::SeqCst),
-        hidden: Arc::from(request.hidden.join(",").as_str()),
+        hidden: Arc::from(hidden.join(",").as_str()),
     };
     if let Some(bytes) = lock(&shared.cache).get(&key) {
         return Reply::Frame(bytes);
@@ -3229,6 +3240,17 @@ struct FrameSource {
     props: Option<Value>,
     duration: u32,
     size: (u32, u32),
+}
+
+fn frame_hidden(shared: &Shared, composition: &str, hidden: &[String]) -> Vec<String> {
+    let document = lock(&shared.studio).documents.get(composition).cloned();
+    let mut ids = hidden.to_vec();
+    if let Some(document) = document {
+        ids.extend(studio_edits::missing_images(&document, &shared.images).into_iter().map(|missing| missing.id));
+    }
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 fn frame_source(shared: &Shared, request: &FrameRequest) -> Result<FrameSource, Failure> {
@@ -3788,7 +3810,8 @@ impl Worker {
             Some((registry, engine)) if Arc::ptr_eq(registry, fonts) => engine,
             slot => &mut slot.insert((fonts.clone(), SkiaTextEngine::with_fonts(fonts.clone()).warnings(false))).1,
         };
-        let hidden = hidden_ids(hidden);
+        let mut hidden = hidden_ids(hidden);
+        hidden.extend(studio_edits::missing_images(&document, &self.sources).into_iter().map(|missing| missing.id));
         studio_edits::overlay(&document, frame, self.size.0, self.size.1, scale, engine, &self.sources, &hidden)
             .map_err(Error::invalid)
     }

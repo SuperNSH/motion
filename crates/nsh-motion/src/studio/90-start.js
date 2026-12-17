@@ -271,6 +271,11 @@ function setupControls() {
   $("qa-severity").addEventListener("change", renderFindings);
   $("qa-category").addEventListener("change", renderFindings);
   $("qa-copy").addEventListener("click", copyFindings);
+  $("qa-options-toggle").addEventListener("click", () => {
+    qaOptions.expanded = !qaOptions.expanded;
+    storeFlag("studio.qa-options", qaOptions.expanded);
+    syncQaCompact();
+  });
   ["studio", "history", "tree"].forEach((name) => {
     const head = $(name + "-head");
     const body = name === "history" ? $("history-list") : $(name + "-body");
@@ -310,16 +315,21 @@ function setupControls() {
 
 function setupDock() {
   const splitter = $("dock-splitter");
-  splitter.addEventListener("keydown", (event) => {
-    if (!/^Arrow(Up|Down|Left|Right)$/.test(event.key)) return;
-    event.preventDefault();
-    const by = (event.shiftKey ? 40 : 10) * (event.key === "ArrowUp" || event.key === "ArrowLeft" ? 1 : -1);
+  const resize = (by) => {
     app.dockPinned = true;
     app.dockHeight = Math.round(clamp(timelineHeight() + by, 120, window.innerHeight - 240));
     document.documentElement.style.setProperty("--dock", app.dockHeight + "px");
     storeValue("studio.dock", app.dockHeight);
     applyDockHeight();
     layoutCanvas();
+  };
+  splitter.addEventListener("keydown", (event) => {
+    if (!/^Arrow(Up|Down|Left|Right)$/.test(event.key) && event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") splitter.blur();
+    else if (event.key === "ArrowUp") resize(event.shiftKey ? 40 : 10);
+    else if (event.key === "ArrowDown") resize(event.shiftKey ? -40 : -10);
   });
   splitter.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
@@ -369,6 +379,9 @@ function applyDockHeight() {
   const wanted = app.dockHeight ? app.dockHeight + "px" : fallback;
   const pinned = app.dockPinned && app.dockHeight !== null;
   document.documentElement.style.setProperty("--dock", pinned ? wanted : "min(" + wanted + ", max(120px, " + timelineContentHeight() + "px))");
+  const splitter = $("dock-splitter");
+  splitter.setAttribute("aria-valuemax", String(Math.max(120, window.innerHeight - 240)));
+  splitter.setAttribute("aria-valuenow", String(Math.round(timelineHeight())));
 }
 
 function start() {
@@ -397,6 +410,7 @@ function start() {
   setupInlineEditor();
   setupTimeline();
   setupPreview();
+  if (window.ResizeObserver) new ResizeObserver(syncQaCompact).observe(document.querySelector("#panel-qa .qa-check"));
   updateTransport();
   updateZoomButtons();
   setTool("select");
@@ -408,7 +422,11 @@ function start() {
     app.spaceArmed = false;
     $("viewport").classList.remove("space");
   });
-  setInterval(() => { if (!document.hidden) refreshState(); }, STATE_POLL_MS);
+  setInterval(() => {
+    if (document.hidden) return;
+    refreshState();
+    pollStudioError();
+  }, STATE_POLL_MS);
   refreshState().then(connect, connect);
   loadEdits();
   pollCheck();

@@ -1548,14 +1548,21 @@ function setupPreview() {
     const handle = event.target.closest("[data-handle]");
     if (app.tool === "select" && handle && hasStudioSelection()) {
       const name = handle.dataset.handle;
-      if (name === "move" && event.shiftKey) {
-        const own = layerById($("gizmo").dataset.layerId);
-        const hit = own && pointInLayer(own, point.x, point.y, app.frame) ? own : hitLayer(point);
-        if (hit) toggleStudioInSelection(hit.id);
+      if (name === "move") {
+        const hit = hitLayer(point);
+        if (event.shiftKey) {
+          const target = hit || primaryLayer();
+          if (target) toggleStudioInSelection(target.id);
+          return;
+        }
+        if (hit && !sel.ids.includes(hit.id)) {
+          selectStudio([hit.id], hit.id);
+          return;
+        }
+        startMove(event, primaryLayer());
         return;
       }
       if (name === "rotate") startRotate(event);
-      else if (name === "move") startMove(event, primaryLayer());
       else startResize(event, name);
       return;
     }

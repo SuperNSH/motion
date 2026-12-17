@@ -469,6 +469,39 @@ function markRefusedField(message, refused) {
   if (input.scrollIntoView) input.scrollIntoView({ block: "center" });
 }
 
+function missingImageLayer() {
+  const match = studio.state && studio.state.studioError ? /^layers\[(\d+)\]\.src\b/.exec(studio.state.studioError) : null;
+  const layer = match ? studio.doc.layers[Number(match[1])] : null;
+  return layer && layer.kind === "image" ? layer : null;
+}
+
+function markStudioError() {
+  const layer = missingImageLayer();
+  if (layer && sel.primary === layer.id) showFieldError($("f-src-field"), studio.state.studioError);
+  else showFieldError($("f-src-field"), null);
+}
+
+function syncStudioError(error) {
+  const next = error || null;
+  if (!studio.state || studio.state.studioError === next) return;
+  const previous = studio.state.studioError;
+  studio.state.studioError = next;
+  if (previous && $("status").textContent === previous) clearStickyStatus();
+  if (next) setStatus(next, "bad", true);
+  clearFrameCache();
+  ensureFrame();
+  if (app.tab === "edit") renderEdit();
+}
+
+function pollStudioError() {
+  const c = current();
+  if (!c || !editsLoaded() || editsBusy() || !studio.doc.layers.some((layer) => layer.kind === "image")) return;
+  fetch("/api/edits?composition=" + encodeURIComponent(c.id), { cache: "no-store" }).then((response) => response.json()).then((state) => {
+    if (!state || state.composition !== app.selected || state.version !== editsVersion() || editsBusy()) return;
+    syncStudioError(state.studioError);
+  }, () => {});
+}
+
 function clearRefusedFields() {
   refusedFields.forEach((input) => showFieldError(input, null));
   refusedFields.clear();

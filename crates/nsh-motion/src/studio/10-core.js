@@ -1259,6 +1259,14 @@ function trapTab(event, dialog) {
   event.preventDefault();
 }
 
+function closeOnOutsidePointerdown(panel, inside, close) {
+  // why: timeline gestures stop their pointerdown from bubbling, so the closer listens in the capture phase to see it first.
+  document.addEventListener("pointerdown", (event) => {
+    if (panel().hidden || inside(event.target)) return;
+    close();
+  }, true);
+}
+
 function appendKeys(container, keys) {
   keys.split(" ").forEach((chord, index) => {
     if (index) container.appendChild(document.createTextNode(" "));

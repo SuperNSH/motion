@@ -280,7 +280,7 @@ svg { display: block; flex: none; }
 .history-list .hist-label, .orphan-row .orphan-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .orphan-row { justify-content: space-between; }
 .orphan-row .btn { height: 20px; }
-.console-strip { flex: none; border-top: 1px solid var(--line); display: flex; flex-direction: column; min-height: 30px; max-height: 35%; }
+.console-strip { flex: none; border-top: 1px solid var(--line); display: flex; flex-direction: column; min-height: 30px; max-height: 30%; }
 .console-bar { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .console-strip .tab { flex: none; height: 30px; padding: 0 12px; justify-content: flex-start; border-bottom: 0; color: var(--muted); overflow: visible; }
 .console-strip .tab[aria-selected="true"] { color: var(--text); }
