@@ -194,6 +194,12 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
             && html.contains("return Math.max(5.5 * Math.SQRT2, (layer.from + frame) * ppf) + \"px\";"),
         "a marker or keyframe at frame 0 stays clear of the label column"
     );
+    assert!(
+        html.contains("row.sync(value === undefined ? row.default : value);")
+            && html.contains("row.default = definition.default;")
+            && html.contains("app.defaults = schemaDefaults(c);"),
+        "a props field shows its schema default until a value is set"
+    );
     for hook in [
         "function resetLayers",
         "track.sound === true",

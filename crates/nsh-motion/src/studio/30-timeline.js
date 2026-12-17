@@ -1352,8 +1352,11 @@ function loadTimeline() {
     app.timelineStale = 0;
     app.timelineLoaded = true;
     if (timeline === null) {
+      app.defaults = schemaDefaults(c);
       app.tracks = [];
       app.tracksHasSound = false;
+      syncValues();
+      syncFormWithState();
       updateTransport();
       renderTimeline();
       ensureFrame();
@@ -1370,7 +1373,12 @@ function loadTimeline() {
     renderTimeline();
     ensureFrame();
   }, () => {
-    if (app.timelineKey === key) app.timelineKey = null;
+    if (app.timelineKey === key) {
+      app.timelineKey = null;
+      app.defaults = schemaDefaults(c);
+      syncValues();
+      syncFormWithState();
+    }
     app.timelineLoaded = true;
     ensureFrame();
   });

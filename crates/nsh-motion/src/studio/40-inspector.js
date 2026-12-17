@@ -1582,7 +1582,9 @@ function syncFormWithState() {
 
 function refreshFormControls() {
   document.querySelectorAll("#props-form .field").forEach((row) => {
-    if (row.sync) row.sync(valueAt(JSON.parse(row.dataset.path)));
+    if (!row.sync) return;
+    const value = valueAt(JSON.parse(row.dataset.path));
+    row.sync(value === undefined ? row.default : value);
   });
 }
 
@@ -1658,6 +1660,7 @@ function fieldRow(name, definition, path) {
   if (value === undefined) value = definition.default;
   const control = controlFor(definition, value, path, humanize(name));
   row.sync = control.sync;
+  row.default = definition.default;
   row.appendChild(control.node);
   return row;
 }
