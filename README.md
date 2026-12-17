@@ -321,7 +321,7 @@ above can differ slightly. It needs no `nsh` binary.
   through the same document.
 - The server refuses a request whose Host, Origin or `Sec-Fetch-Site` names another site (403), a POST that is not
   JSON (415), a body over 2 MiB on the edit routes or 64 KB on the others (400, before it is read), and an image source
-  (400) or output path (403) outside the project. A frame request that a newer one supersedes is answered with 204.
+  (400) or output path (403) outside the project. A frame request that a newer one supersedes, or that a rebuild leaves on an old version or a retired stage, is answered with 204 and `Retry-After`.
 - Frames are JPEG (quality 85), or PNG for a composition with a translucent background. `?format=png` asks for PNG.
 - The server accepts only the Host names `127.0.0.1` and `localhost` on its port, and sends no CORS headers.
   `--host 0.0.0.0` (or a LAN address) serves the network: it prints the LAN URL too and also accepts an IP address as
@@ -408,7 +408,7 @@ does not take is a usage error (exit 2). Other failures exit 1, and an interrupt
 | `ERR_EXACT_FRAME_RANGE` | 404 | the frame is outside the composition |
 | `ERR_EXACT_NO_AUDIO` | 404 | the composition has no audio |
 | `ERR_EXACT_RANGE` | 416 | the requested audio range cannot be served |
-| `ERR_EXACT_STALE_VERSION` | 410 | the version is no longer current, or `/api/render/file?id=` names a render that is not the latest |
+| `ERR_EXACT_STALE_VERSION` | 410 | the version is no longer current on a route other than the frame route (a frame answers 204), or `/api/render/file?id=` names a render that is not the latest |
 | `ERR_EXACT_UNAVAILABLE` | 503 or 500 | the stage stopped, no build has succeeded, too many connections, or a read or start failed |
 | `ERR_EXACT_HEAD_TOO_LARGE` | 431 | the request head is larger than 8 KB |
 

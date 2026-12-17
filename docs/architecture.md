@@ -220,12 +220,12 @@ up to 8 `Engine` checkpoints (`Stepper` + `FramePainter`), an in-memory display-
 To make backward scrubbing instantaneous without losing determinism, each stage selects the closest engine checkpoint at
 or before the requested frame, captures a 16-frame lookbehind window of display lists when seeking backwards, and while
 idle (for compositions longer than 32 frames) incrementally advances background checkpoints across gaps in 8-frame chunks.
-Of requests queued behind a stage, the newest is answered and older superseded requests receive 503 so the page can retry;
+Of requests queued behind a stage, the newest is answered and older superseded requests receive 204 so the page retries quietly;
 while idle, the stage also prefetches up to 30 frames past the last answered frame. Backward seeks produce pixels
 bit-identical to forward playback (including with motion blur).
 
 A save rebuilds on a worker after a 100 ms debounce. A successful build starts a new version and retires the stages; a failed
-one keeps the version and sets the error. Frame and audio URLs carry the version, so a stale page gets 410. The audio is
+one keeps the version and sets the error. Frame and audio URLs carry the version, so a stale page gets 410 from the audio, timeline, waveform and inspect routes; the frame route answers 204 with `Retry-After`, and the page refreshes its state. The audio is
 one file per version and composition, `.m4a` or `.wav`, made by the render's audio pass. Props are posted to `POST /api/props`
 and rebuild the composition; the console and timeline come from `/api/state` and `/api/timeline`, which only a studio build records.
 
