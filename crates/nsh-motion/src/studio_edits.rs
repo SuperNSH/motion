@@ -1860,6 +1860,7 @@ fn paint_layer(
         }
     }
     if layer.backdrop_blur > 0.0 {
+        // why: nsh-render paints BackdropFilter as a save_layer, so the group needs both restores or its Save leaks.
         list.push(DisplayItem::Save);
         list.push(DisplayItem::ClipRRect {
             rect,
@@ -1869,6 +1870,7 @@ fn paint_layer(
             filters: vec![LayerFilter::Blur { sigma: layer.backdrop_blur * pr }],
             alpha: placed.opacity,
         });
+        list.push(DisplayItem::Restore);
         list.push(DisplayItem::Restore);
     }
     if layer.blend != BlendMode::Normal {
@@ -3607,6 +3609,75 @@ mod tests {
         let backdrop = list.items().iter().position(|item| matches!(item, DisplayItem::BackdropFilter { .. })).unwrap();
         let alpha = list.items().iter().position(|item| matches!(item, DisplayItem::SaveLayerBlend { .. })).unwrap();
         assert!(backdrop < alpha, "the backdrop is drawn outside the blend layer");
+    }
+
+    fn backdrop_document() -> EditDocument {
+        document(vec![
+            json!({ "id": "l_1", "kind": "shape", "shape": "rect", "x": 20, "y": 10, "width": 80, "height": 40, "fill": "#ffffff33", "stroke": "#ffffff80", "strokeWidth": 2, "radius": 12, "rotation": 10, "scale": 1.1, "backdropBlur": 12, "shadow": { "color": "#00000080", "x": 4, "y": 6, "blur": 8 } }),
+            json!({ "id": "l_2", "kind": "badge", "text": "NEW", "x": 20, "y": 70, "padding": 8, "backdropBlur": 6, "shadow": { "color": "#ff0000", "x": 0, "y": 2, "blur": 4 } }),
+            json!({ "id": "l_3", "kind": "shape", "shape": "rect", "x": 120, "y": 10, "width": 40, "height": 40, "fill": "#ff8800", "transitionIn": { "kind": "wipe", "duration": 6 }, "opacity": 0.5, "blur": 2, "blend": "multiply", "backdropBlur": 4 }),
+        ])
+    }
+
+    #[test]
+    fn a_backdrop_blur_layer_closes_its_group_so_no_save_or_rounded_clip_leaks_into_later_items() {
+        let (_, engine) = engine();
+        let doc = backdrop_document();
+        for frame in [0, 3] {
+            let list = overlay_of(&doc, frame, 1.0, &engine);
+            let mut depth = 0usize;
+            let mut rounded: Vec<bool> = Vec::new();
+            for item in list.items() {
+                match item {
+                    DisplayItem::Save
+                    | DisplayItem::SaveLayerAlpha { .. }
+                    | DisplayItem::SaveLayerFilter { .. }
+                    | DisplayItem::SaveLayerBlend { .. }
+                    | DisplayItem::BackdropFilter { .. }
+                    | DisplayItem::SaveLayerShader { .. } => {
+                        depth += 1;
+                        rounded.push(false);
+                    }
+                    DisplayItem::Restore | DisplayItem::RestoreLayer => {
+                        depth =
+                            depth.checked_sub(1).unwrap_or_else(|| panic!("frame {frame}: a Restore closes nothing"));
+                        rounded.pop();
+                    }
+                    DisplayItem::ClipRRect { .. } => {
+                        *rounded.last_mut().expect("a clip inside an open group") = true;
+                    }
+                    DisplayItem::BoxShadow(_)
+                    | DisplayItem::StrokeRRect { .. }
+                    | DisplayItem::FillRRect { .. }
+                    | DisplayItem::FillRect { .. } => {
+                        assert!(
+                            !rounded.iter().any(|set| *set),
+                            "frame {frame}: the backdrop's rounded clip is still active at {item:?}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(depth, 0, "frame {frame}: the list ends {depth} saves deep");
+            let kinds = kinds(&list);
+            assert!(
+                kinds.contains(&"backdrop") && kinds.contains(&"clip-rrect") && kinds.contains(&"shadow"),
+                "{kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_backdrop_blur_frame_painted_after_another_frame_on_the_same_painter_is_the_fresh_frame() {
+        let (fonts, engine) = engine();
+        let doc = backdrop_document();
+        let fresh = paint(&overlay_of(&doc, 3, 1.0, &engine), &fonts);
+        let mut reused = vec![0; fresh.len()];
+        let mut painter = Painter::new();
+        painter.set_font_registry(fonts.clone());
+        painter.paint(&overlay_of(&doc, 0, 1.0, &engine), &mut reused).expect("paints frame 0");
+        painter.paint(&overlay_of(&doc, 3, 1.0, &engine), &mut reused).expect("paints frame 3");
+        assert_eq!(reused, fresh, "frame 3 after frame 0 on one painter is the frame a fresh painter makes");
     }
 
     #[test]
