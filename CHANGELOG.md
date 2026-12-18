@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- `nsh-motion-3d` & `nsh-motion`: `<Scene3D backgroundRotation={() => angle} backgroundBlurriness={() => amount}>` control the `background="environment"` sky backdrop on their own. `backgroundRotation` (radians around `+Y`) turns the backdrop while reflections and SH irradiance keep `envRotation`; omitted, it is `envRotation`, so existing scenes render bit-identically on both renderers. `backgroundBlurriness` (`0..1`, default `0`) samples the environment map's solid-angle-weighted mip chain trilinearly at `blurriness x (mip count - 1)` on the CPU (`render.rs`) and the GPU (`tone.wgsl`), orthographic cameras included; a non-finite rotation or an out-of-range blurriness fails the render naming `Scene3D`. Both props are read inside the scene emitter, so getters animate every frame. The scene JSON takes `backgroundRotation` and `backgroundBlurriness`.
 - `nsh-motion`: `preview --exact` (the web studio) is marked legacy and deprecated and is no longer maintained; native `nsh-motion preview` is the only maintained studio. `preview --exact` prints a deprecation warning to stderr on startup and marks `--exact` legacy and deprecated in `--help`.
 - Dependencies: NSH crates are bumped from 0.10.0 to 0.10.1 from crates.io (`Cargo.toml` and `examples/rust-badge/native/Cargo.toml`); `nsh-webgpu` remains at `SuperNSH/webgpu` `0d21e254`, whose `nsh-core 0.10.0` requirement accepts 0.10.1, so one copy of `nsh-core` links with no `[patch.crates-io]` and no `wgpu@29`.
 
