@@ -9,7 +9,7 @@ use base64::Engine as _;
 use glam::Vec2;
 use nsh_media::{Frame, FrameSize, encode_png};
 use nsh_motion_3d::{
-    Assets, ClipSelector, EnvMap, Mesh, MeshCache, MeshKey, ModelAsset, ModelPart, Scene, SvgEmbed, Texture,
+    Assets, ClipSelector, EnvMap, Lut3D, Mesh, MeshCache, MeshKey, ModelAsset, ModelPart, Scene, SvgEmbed, Texture,
     gpu::GpuRenderer,
 };
 use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg};
@@ -272,6 +272,7 @@ struct SceneAssets {
     animated_models: RwLock<HashMap<String, Arc<ModelAsset>>>,
     textures: RwLock<HashMap<String, Arc<Texture>>>,
     env_maps: RwLock<HashMap<String, Arc<EnvMap>>>,
+    luts: RwLock<HashMap<String, Arc<Lut3D>>>,
     svg_textures: Mutex<TextureCache>,
     scene_textures: Mutex<TextureCache>,
 }
@@ -288,6 +289,7 @@ impl SceneAssets {
             animated_models: RwLock::default(),
             textures: RwLock::default(),
             env_maps: RwLock::default(),
+            luts: RwLock::default(),
             svg_textures: Mutex::new(TextureCache::new(MAX_SVG_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
             scene_textures: Mutex::new(TextureCache::new(MAX_SCENE_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
         }
@@ -684,6 +686,21 @@ impl Assets for SharedLoader<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .entry(src.to_owned())
             .or_insert(map)
+            .clone())
+    }
+
+    fn lut(&mut self, src: &str) -> nsh_motion_3d::Result<Arc<Lut3D>> {
+        if let Some(lut) = self.assets.luts.read().unwrap_or_else(PoisonError::into_inner).get(src) {
+            return Ok(lut.clone());
+        }
+        let lut = Arc::new(Lut3D::from_bytes(&read(&self.assets.assets, src)?)?);
+        Ok(self
+            .assets
+            .luts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(src.to_owned())
+            .or_insert(lut)
             .clone())
     }
 

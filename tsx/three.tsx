@@ -95,6 +95,7 @@ export type LightDesc3D = {
   shadowMapSize?: number;
   shadowSoftness?: number;
   shadowStrength?: number;
+  shadowRadius?: number;
   shadowBounds?: number;
   castShadow?: boolean;
 };
@@ -203,6 +204,8 @@ export type PostFx3D = {
   contrast?: number;
   grain?: number;
   grainSeed?: number;
+  lut?: string | null;
+  lutIntensity?: number;
 };
 
 export type ShadowFlags3D = { castShadow?: boolean; receiveShadow?: boolean };
@@ -333,6 +336,7 @@ export type LightProps = {
   shadowMapSize?: number;
   shadowSoftness?: number;
   shadowStrength?: number;
+  shadowRadius?: number;
   shadowBounds?: number;
   castShadow?: boolean;
 };
@@ -827,6 +831,11 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (l.shadowMapSize !== undefined) out.shadowMapSize = integer("Light", "shadowMapSize", l.shadowMapSize);
     if (l.shadowSoftness !== undefined) out.shadowSoftness = finite("Light", "shadowSoftness", l.shadowSoftness);
     if (l.shadowStrength !== undefined) out.shadowStrength = finite("Light", "shadowStrength", l.shadowStrength);
+    if (l.shadowRadius !== undefined) {
+      const radius = finite("Light", "shadowRadius", l.shadowRadius);
+      if (radius < 0) throw new Error(`Light: shadowRadius must be 0 or above, got ${radius}`);
+      out.shadowRadius = radius;
+    }
     if (l.shadowBounds !== undefined) out.shadowBounds = finite("Light", "shadowBounds", l.shadowBounds);
     if (l.castShadow !== undefined) out.castShadow = boolean("Light", "castShadow", l.castShadow);
     return out;
@@ -1095,6 +1104,25 @@ function postJson(component: string, post: PostFx3D | null | undefined): Record<
           }
           return seed;
         })();
+  const lut =
+    post.lut === undefined || post.lut === null
+      ? null
+      : (() => {
+          if (typeof post.lut !== "string" || post.lut === "") {
+            throw new Error(`${component}: post lut must be a non-empty string`);
+          }
+          return post.lut;
+        })();
+  const lutIntensity =
+    post.lutIntensity === undefined || post.lutIntensity === null
+      ? null
+      : (() => {
+          const intensity = finite(component, "post lutIntensity", post.lutIntensity);
+          if (intensity < 0 || intensity > 1) {
+            throw new Error(`${component}: post lutIntensity must be from 0 to 1, got ${intensity}`);
+          }
+          return intensity;
+        })();
   return {
     vignette: optionalFinite(component, "post vignette", post.vignette),
     chromaticAberration: optionalFinite(component, "post chromaticAberration", post.chromaticAberration),
@@ -1102,6 +1130,8 @@ function postJson(component: string, post: PostFx3D | null | undefined): Record<
     contrast: optionalFinite(component, "post contrast", post.contrast),
     grain: optionalFinite(component, "post grain", post.grain),
     grainSeed,
+    lut,
+    lutIntensity,
   };
 }
 
@@ -1473,13 +1503,17 @@ export function Light(props: LightProps): null {
       const shadowMapSize = props.shadowMapSize === undefined ? null : integer(component, "shadowMapSize", props.shadowMapSize);
       const shadowSoftness = optionalFinite(component, "shadowSoftness", props.shadowSoftness);
       const shadowStrength = optionalFinite(component, "shadowStrength", props.shadowStrength);
+      const shadowRadius = optionalFinite(component, "shadowRadius", props.shadowRadius);
+      if (shadowRadius !== null && shadowRadius < 0) {
+        throw new Error(`${component}: shadowRadius must be 0 or above, got ${shadowRadius}`);
+      }
       const shadowBounds = optionalFinite(component, "shadowBounds", props.shadowBounds);
       const castShadow = props.castShadow === undefined ? null : boolean(component, "castShadow", props.castShadow);
       if (isRectArea && !dynamicWidth) staticWidth = positive(component, "width", props.width === undefined ? 1 : (props.width as number));
       if (isRectArea && !dynamicHeight) staticHeight = positive(component, "height", props.height === undefined ? 1 : (props.height as number));
       const rectStatic = isRectArea && !dynamicWidth && !dynamicHeight ? `,"width":${staticWidth},"height":${staticHeight}` : "";
       staticPrefix = `{"type":${JSON.stringify(props.type)},"color":${JSON.stringify(color)},"groundColor":${JSON.stringify(groundColor)},"intensity":${intensity},"position":`;
-      staticSuffix = `${rectStatic},"cone":${cone},"shadowMapSize":${JSON.stringify(shadowMapSize)},"shadowSoftness":${JSON.stringify(shadowSoftness)},"shadowStrength":${JSON.stringify(shadowStrength)},"shadowBounds":${JSON.stringify(shadowBounds)},"castShadow":${JSON.stringify(castShadow)}}`;
+      staticSuffix = `${rectStatic},"cone":${cone},"shadowMapSize":${JSON.stringify(shadowMapSize)},"shadowSoftness":${JSON.stringify(shadowSoftness)},"shadowStrength":${JSON.stringify(shadowStrength)},"shadowRadius":${JSON.stringify(shadowRadius)},"shadowBounds":${JSON.stringify(shadowBounds)},"castShadow":${JSON.stringify(castShadow)}}`;
       const defaultPos: Vec3 = props.type === "hemisphere" ? [0, 1, 0] : [0, 5, 0];
       if (!dynamicPosition) staticPos = props.position === undefined ? defaultPos : vec3(component, "position", props.position);
       if (!dynamicTarget) staticTarget = props.target === undefined ? [0, 0, 0] : vec3(component, "target", props.target);

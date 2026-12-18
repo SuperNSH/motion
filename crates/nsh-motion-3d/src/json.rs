@@ -11,6 +11,7 @@ use crate::error::{Error, Result};
 use crate::extrude;
 use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
+use crate::lut::Lut3D;
 use crate::scene::{
     Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR, MIN_IOR, Material, Mesh,
     Object, PostFx, Scene, Ssao, Texture, ToneMapping, check_clip_plane, check_points, check_reflector, check_sprite,
@@ -47,6 +48,10 @@ pub trait Assets {
         let bytes =
             std::fs::read(src).map_err(|error| Error::new(format!("reading environment map {src}: {error}")))?;
         EnvMap::load(&bytes).map(Arc::new)
+    }
+    fn lut(&mut self, src: &str) -> Result<Arc<Lut3D>> {
+        let bytes = std::fs::read(src).map_err(|error| Error::new(format!("post lut: reading {src}: {error}")))?;
+        Lut3D::from_bytes(&bytes).map(Arc::new)
     }
     fn font(&mut self, src: &str) -> Result<Vec<u8>> {
         std::fs::read(src).map_err(|error| Error::new(format!("reading font {src}: {error}")))
@@ -106,7 +111,7 @@ pub fn parse_scene(json: &str, assets: &mut dyn Assets) -> Result<Scene> {
         bloom: bloom(root.get("bloom")).map_err(scene_error)?,
         ssao: ssao(root.get("ssao")).map_err(scene_error)?,
         dof: dof(root.get("dof")).map_err(scene_error)?,
-        post: post(root.get("post")).map_err(scene_error)?,
+        post: post(root.get("post"), assets).map_err(scene_error)?,
         ..Scene::default()
     };
     if let Some(lights) = root.get("lights").and_then(Value::as_array) {
@@ -782,6 +787,10 @@ fn light(value: &Value) -> Result<Light> {
         Some(v) => unit(Some(v), "light shadowStrength")?,
         None => 1.0,
     };
+    let shadow_radius = match fields.get("shadowRadius").filter(|v| !v.is_null()) {
+        Some(v) => positive_or_zero(Some(v), "light shadowRadius")?,
+        None => 0.0,
+    };
     let shadow_bounds = match fields.get("shadowBounds").filter(|v| !v.is_null()) {
         Some(v) => Some(positive(Some(v), "light shadowBounds")?),
         None => None,
@@ -796,6 +805,7 @@ fn light(value: &Value) -> Result<Light> {
         shadow_map_size,
         shadow_softness,
         shadow_strength,
+        shadow_radius,
         shadow_bounds,
         cast_shadow,
     };
@@ -1358,7 +1368,7 @@ fn dof(value: Option<&Value>) -> Result<Option<Dof>> {
     Ok(Some(dof))
 }
 
-fn post(value: Option<&Value>) -> Result<Option<PostFx>> {
+fn post(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Option<PostFx>> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(None);
     };
@@ -1383,6 +1393,23 @@ fn post(value: Option<&Value>) -> Result<Option<PostFx>> {
         post.grain_seed = value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| {
             Error::new(format!("post grainSeed must be a whole number from 0 to {}, not {value}", u32::MAX))
         })?;
+    }
+    if let Some(value) = fields.get("lut").filter(|value| !value.is_null()) {
+        let src = text(Some(value), "post lut")?;
+        if src.is_empty() {
+            return Err(Error::new("post lut must not be empty"));
+        }
+        let lut = if src.starts_with("data:") {
+            let bytes = gltf_model::decode_data_uri(src)
+                .map_err(|error| Error::new(format!("post lut: {}", error.message())))?;
+            Arc::new(Lut3D::from_bytes(&bytes)?)
+        } else {
+            assets.lut(src)?
+        };
+        post.lut = Some(lut);
+    }
+    if let Some(value) = fields.get("lutIntensity").filter(|value| !value.is_null()) {
+        post.lut_intensity = unit(Some(value), "post lutIntensity")?;
     }
     Ok(Some(post))
 }
@@ -2223,6 +2250,59 @@ mod tests {
             let bad = format!(r#"{{{SCENE_HEAD},"objects":[{bad_obj}]}}"#);
             let err = parse_scene(&bad, &mut assets).expect_err(label).to_string();
             assert!(err.contains("Edges3D"), "error for {label} should name Edges3D: {err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_parses_shadow_radius_and_post_lut_with_strict_validation() -> Result<()> {
+        struct LutAssets {
+            calls: Vec<String>,
+        }
+        impl Assets for LutAssets {
+            fn model(&mut self, _src: &str) -> Result<Arc<Vec<ModelPart>>> {
+                unreachable!()
+            }
+            fn texture(&mut self, _src: &str) -> Result<Arc<Texture>> {
+                unreachable!()
+            }
+            fn lut(&mut self, src: &str) -> Result<Arc<Lut3D>> {
+                self.calls.push(src.to_owned());
+                Lut3D::parse("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").map(Arc::new)
+            }
+        }
+        let mut assets = LutAssets { calls: Vec::new() };
+        let cube = "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n";
+        let data_uri = format!("data:text/plain;base64,{}", base64::engine::general_purpose::STANDARD.encode(cube));
+        let json = format!(
+            r#"{{{SCENE_HEAD},"post":{{"lut":"{data_uri}","lutIntensity":0.5}},"lights":[{{"type":"directional","shadowRadius":0.15}}],"objects":[]}}"#
+        );
+        let scene = parse_scene(&json, &mut assets)?;
+        assert!((scene.lights[0].shadow_radius - 0.15).abs() < 1e-6);
+        let post = scene.post.expect("post");
+        assert!(post.lut.is_some());
+        assert!((post.lut_intensity - 0.5).abs() < 1e-6);
+        assert!(assets.calls.is_empty());
+
+        let asset_json = format!(r#"{{{SCENE_HEAD},"post":{{"lut":"grade.cube"}},"objects":[]}}"#);
+        let scene = parse_scene(&asset_json, &mut assets)?;
+        assert_eq!(assets.calls, vec!["grade.cube"]);
+        assert!((scene.post.expect("post").lut_intensity - 1.0).abs() < 1e-6);
+
+        let bad_radius = format!(r#"{{{SCENE_HEAD},"lights":[{{"type":"spot","shadowRadius":-0.1}}],"objects":[]}}"#);
+        let err = parse_scene(&bad_radius, &mut assets).expect_err("negative shadowRadius").to_string();
+        assert!(err.contains("Light") && err.contains("shadowRadius"), "{err}");
+
+        for bad_post in [
+            r#"{"lut":""}"#,
+            r#"{"lut":42}"#,
+            r#"{"lut":"data:text/plain,not-a-cube"}"#,
+            r#"{"lutIntensity":-0.1}"#,
+            r#"{"lutIntensity":1.2}"#,
+        ] {
+            let bad = format!(r#"{{{SCENE_HEAD},"post":{bad_post},"objects":[]}}"#);
+            let err = parse_scene(&bad, &mut assets).expect_err(bad_post).to_string();
+            assert!(err.contains("post") && err.contains("lut"), "{bad_post}: {err}");
         }
         Ok(())
     }

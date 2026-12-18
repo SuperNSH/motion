@@ -5,6 +5,7 @@ use glam::{Mat4, Vec2, Vec3, Vec4};
 
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
+use crate::lut::Lut3D;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -96,6 +97,12 @@ pub(crate) fn rect_area_basis(light: &Light) -> Result<(Vec3, Vec3, Vec3, f32, f
 
 pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
     for light in lights {
+        if !(light.shadow_radius.is_finite() && light.shadow_radius >= 0.0) {
+            return Err(Error::new(format!(
+                "Light: shadowRadius must be a finite number 0 or above, not {}",
+                light.shadow_radius
+            )));
+        }
         if matches!(light.kind, LightKind::RectArea { .. }) {
             rect_area_basis(light)?;
         }
@@ -114,6 +121,7 @@ pub struct Light {
     pub shadow_map_size: Option<u32>,
     pub shadow_softness: f32,
     pub shadow_strength: f32,
+    pub shadow_radius: f32,
     pub shadow_bounds: Option<f32>,
     pub cast_shadow: bool,
 }
@@ -129,6 +137,7 @@ impl Default for Light {
             shadow_map_size: None,
             shadow_softness: 1.0,
             shadow_strength: 1.0,
+            shadow_radius: 0.0,
             shadow_bounds: None,
             cast_shadow: true,
         }
@@ -1005,7 +1014,7 @@ impl Dof {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct PostFx {
     pub vignette: f32,
@@ -1014,11 +1023,22 @@ pub struct PostFx {
     pub contrast: f32,
     pub grain: f32,
     pub grain_seed: u32,
+    pub lut: Option<Arc<Lut3D>>,
+    pub lut_intensity: f32,
 }
 
 impl Default for PostFx {
     fn default() -> Self {
-        Self { vignette: 0.0, chromatic_aberration: 0.0, saturation: 1.0, contrast: 1.0, grain: 0.0, grain_seed: 0 }
+        Self {
+            vignette: 0.0,
+            chromatic_aberration: 0.0,
+            saturation: 1.0,
+            contrast: 1.0,
+            grain: 0.0,
+            grain_seed: 0,
+            lut: None,
+            lut_intensity: 1.0,
+        }
     }
 }
 
@@ -1054,6 +1074,15 @@ impl PostFx {
                 self.grain
             )));
         }
+        if !(self.lut_intensity.is_finite() && (0.0..=1.0).contains(&self.lut_intensity)) {
+            return Err(Error::new(format!(
+                "Scene3D: post lutIntensity must be finite and from 0 to 1, not {}",
+                self.lut_intensity
+            )));
+        }
+        if let Some(lut) = &self.lut {
+            lut.check()?;
+        }
         Ok(())
     }
 
@@ -1063,6 +1092,7 @@ impl PostFx {
             || self.saturation != 1.0
             || self.contrast != 1.0
             || self.grain > 0.0
+            || (self.lut.is_some() && self.lut_intensity > 0.0)
     }
 }
 
