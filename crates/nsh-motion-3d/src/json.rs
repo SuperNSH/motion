@@ -13,7 +13,8 @@ use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
     Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, PostFx, Scene,
-    Ssao, Texture, ToneMapping, check_clip_plane, check_points, check_transform, rect_area_basis, srgb_color,
+    Ssao, Texture, ToneMapping, check_clip_plane, check_points, check_sprite, check_transform, rect_area_basis,
+    srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -130,10 +131,11 @@ fn scene_error(error: Error) -> Error {
 fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec<Object>) -> Result<()> {
     let fields = object(value, "object")?;
     let kind_name = fields.get("kind").and_then(Value::as_str);
-    let component = fields
-        .get("component")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| if kind_name == Some("points") { "Points3D" } else { "Mesh" });
+    let component = fields.get("component").and_then(Value::as_str).unwrap_or(match kind_name {
+        Some("points") => "Points3D",
+        Some("sprite") => "Sprite3D",
+        _ => "Mesh",
+    });
     let fail = |error: Error| Error::new(format!("{component}: {}", error.message()));
     let cast = flag(fields.get("castShadow"), "castShadow", true).map_err(fail)?;
     let receive = flag(fields.get("receiveShadow"), "receiveShadow", true).map_err(fail)?;
@@ -145,7 +147,7 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
                 material.cast_shadow &= cast;
                 material.receive_shadow &= receive;
             }
-            Object::Line { .. } | Object::Points { .. } => {}
+            Object::Line { .. } | Object::Points { .. } | Object::Sprite { .. } => {}
         }
     }
     Ok(())
@@ -439,27 +441,7 @@ fn shapes(
                 Some(v) => positive(Some(v), "size").map_err(fail)?,
                 None => 0.1,
             };
-            let base_color = match fields.get("color").filter(|v| !v.is_null()) {
-                Some(v) => color4(Some(v), "color").map_err(fail)?,
-                None => Vec4::ONE,
-            };
-            let opacity = match fields.get("opacity").filter(|v| !v.is_null()) {
-                Some(v) => unit(Some(v), "opacity").map_err(fail)?,
-                None => 1.0,
-            };
-            let color = Vec4::new(base_color.x, base_color.y, base_color.z, base_color.w * opacity);
-            let size_attenuation = flag(fields.get("sizeAttenuation"), "sizeAttenuation", true).map_err(fail)?;
-            let blending = match fields.get("blending").filter(|v| !v.is_null()) {
-                None => Blending::Normal,
-                Some(v) => match text(Some(v), "blending").map_err(fail)? {
-                    "normal" => Blending::Normal,
-                    "additive" => Blending::Additive,
-                    other => {
-                        return Err(fail(Error::new(format!("blending must be normal or additive, not \"{other}\""))));
-                    }
-                },
-            };
-            let texture = texture_field(fields.get("map"), "map", false, assets).map_err(fail)?;
+            let (color, size_attenuation, blending, texture) = billboard_appearance(fields, assets).map_err(fail)?;
             check_points(&positions, &colors, &sizes, size, color, texture.as_deref(), &matrix)?;
             out.push(Object::Points {
                 positions,
@@ -469,6 +451,50 @@ fn shapes(
                 color,
                 size_attenuation,
                 blending,
+                texture,
+                matrix,
+            });
+            Ok(())
+        }
+        "sprite" => {
+            let position = match fields.get("position").filter(|v| !v.is_null()) {
+                Some(v) => vec3(Some(v), "position").map_err(fail)?,
+                None => Vec3::ZERO,
+            };
+            let size = match fields.get("size").filter(|v| !v.is_null()) {
+                Some(Value::Number(_)) => Vec2::splat(positive(fields.get("size"), "size").map_err(fail)?),
+                Some(v) => {
+                    let pair = vec2_pair(Some(v), "size").map_err(fail)?;
+                    if !(pair.x > 0.0 && pair.y > 0.0) {
+                        return Err(fail(Error::new(format!(
+                            "size must be finite numbers above 0, not ({}, {})",
+                            pair.x, pair.y
+                        ))));
+                    }
+                    pair
+                }
+                None => Vec2::ONE,
+            };
+            let center = match fields.get("center").filter(|v| !v.is_null()) {
+                Some(v) => vec2_pair(Some(v), "center").map_err(fail)?,
+                None => Vec2::splat(0.5),
+            };
+            let rotation = match fields.get("rotation").filter(|v| !v.is_null()) {
+                Some(v) => number(Some(v), "rotation").map_err(fail)?,
+                None => 0.0,
+            };
+            let depth_test = flag(fields.get("depthTest"), "depthTest", true).map_err(fail)?;
+            let (color, size_attenuation, blending, texture) = billboard_appearance(fields, assets).map_err(fail)?;
+            check_sprite(position, size, center, rotation, color, texture.as_deref(), &matrix)?;
+            out.push(Object::Sprite {
+                position,
+                size,
+                center,
+                rotation,
+                color,
+                size_attenuation,
+                blending,
+                depth_test,
                 texture,
                 matrix,
             });
@@ -502,6 +528,32 @@ fn shapes(
         }
         other => Err(fail(Error::new(format!("unknown object kind \"{other}\" at object {index}")))),
     }
+}
+
+fn billboard_appearance(
+    fields: &Map<String, Value>,
+    assets: &mut dyn Assets,
+) -> Result<(Vec4, bool, Blending, Option<Arc<Texture>>)> {
+    let base_color = match fields.get("color").filter(|v| !v.is_null()) {
+        Some(v) => color4(Some(v), "color")?,
+        None => Vec4::ONE,
+    };
+    let opacity = match fields.get("opacity").filter(|v| !v.is_null()) {
+        Some(v) => unit(Some(v), "opacity")?,
+        None => 1.0,
+    };
+    let color = Vec4::new(base_color.x, base_color.y, base_color.z, base_color.w * opacity);
+    let size_attenuation = flag(fields.get("sizeAttenuation"), "sizeAttenuation", true)?;
+    let blending = match fields.get("blending").filter(|v| !v.is_null()) {
+        None => Blending::Normal,
+        Some(v) => match text(Some(v), "blending")? {
+            "normal" => Blending::Normal,
+            "additive" => Blending::Additive,
+            other => return Err(Error::new(format!("blending must be normal or additive, not \"{other}\""))),
+        },
+    };
+    let texture = texture_field(fields.get("map"), "map", false, assets)?;
+    Ok((color, size_attenuation, blending, texture))
 }
 
 fn extruded(
@@ -1840,6 +1892,59 @@ mod tests {
             let bad = format!(r#"{{{SCENE_HEAD},"lights":[{bad_light}]}}"#);
             let err = parse_scene(&bad, &mut StubAssets).expect_err("invalid rectArea light").to_string();
             assert!(err.contains("Light"), "expected Light in error, got: {err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sprite_json_parses_defaults_and_rejects_invalid_fields() -> Result<()> {
+        let json = format!(
+            r#"{{{SCENE_HEAD},"objects":[{{"kind":"sprite"}},{{"kind":"sprite","position":[1,2,3],"size":[2,0.5],"center":[0,0],"rotation":1.5,"color":[1,0,0],"opacity":0.5,"sizeAttenuation":false,"blending":"additive","depthTest":false}}]}}"#
+        );
+        let scene = parse_scene(&json, &mut StubAssets)?;
+        assert_eq!(scene.objects.len(), 2);
+        let Object::Sprite { position, size, center, rotation, color, size_attenuation, blending, depth_test, .. } =
+            &scene.objects[0]
+        else {
+            panic!("expected Sprite");
+        };
+        assert_eq!(*position, Vec3::ZERO);
+        assert_eq!(*size, Vec2::ONE);
+        assert_eq!(*center, Vec2::splat(0.5));
+        assert_eq!(*rotation, 0.0);
+        assert_eq!(*color, Vec4::ONE);
+        assert!(*size_attenuation);
+        assert_eq!(*blending, Blending::Normal);
+        assert!(*depth_test);
+
+        let Object::Sprite { position, size, center, rotation, color, size_attenuation, blending, depth_test, .. } =
+            &scene.objects[1]
+        else {
+            panic!("expected Sprite");
+        };
+        assert_eq!(*position, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(*size, Vec2::new(2.0, 0.5));
+        assert_eq!(*center, Vec2::ZERO);
+        assert!((rotation - 1.5).abs() < 1e-6);
+        assert!((color.w - 0.5).abs() < 1e-6);
+        assert!(!*size_attenuation);
+        assert_eq!(*blending, Blending::Additive);
+        assert!(!*depth_test);
+
+        for (bad_obj, label) in [
+            (r#"{"kind":"sprite","size":0}"#, "zero size"),
+            (r#"{"kind":"sprite","size":[-1,1]}"#, "negative size"),
+            (r#"{"kind":"sprite","size":"bad"}"#, "bad size"),
+            (r#"{"kind":"sprite","center":[0]}"#, "center len"),
+            (r#"{"kind":"sprite","position":[0,1]}"#, "pos len"),
+            (r#"{"kind":"sprite","rotation":"bad"}"#, "rotation"),
+            (r#"{"kind":"sprite","opacity":2}"#, "opacity"),
+            (r#"{"kind":"sprite","depthTest":"yes"}"#, "depthTest"),
+            (r#"{"kind":"sprite","matrix":[0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}"#, "singular"),
+        ] {
+            let bad = format!(r#"{{{SCENE_HEAD},"objects":[{bad_obj}]}}"#);
+            let err = parse_scene(&bad, &mut StubAssets).expect_err(label).to_string();
+            assert!(err.contains("Sprite3D"), "error for {label} should name Sprite3D: {err}");
         }
         Ok(())
     }

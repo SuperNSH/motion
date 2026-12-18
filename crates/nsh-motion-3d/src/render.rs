@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Light, LightKind, Material, Object, PostFx, Scene, Ssao, Texture,
-    ToneMapping, check_clip_plane, check_lights, check_points, check_transform, linear_to_srgb,
+    ToneMapping, check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{DEFAULT_SIZE as DEFAULT_SHADOW_SIZE, ShadowMap};
@@ -325,6 +325,40 @@ fn ingest(
                 },
             );
         }
+        Object::Sprite {
+            position,
+            size,
+            center,
+            rotation,
+            color,
+            size_attenuation,
+            blending,
+            depth_test,
+            texture,
+            matrix,
+        } => {
+            check_sprite(*position, *size, *center, *rotation, *color, texture.as_deref(), matrix)?;
+            let material_index = materials.len() as u32;
+            materials.push(sprite_material(*color, *blending, *depth_test, texture));
+            sprite_quad(
+                camera,
+                viewport_height,
+                *position,
+                *size,
+                *center,
+                *rotation,
+                *size_attenuation,
+                matrix,
+                |vertices, sort_key| {
+                    triangles.push(WTri {
+                        vertices,
+                        material: material_index,
+                        casts_shadow: false,
+                        sort_key: Some(sort_key),
+                    });
+                },
+            );
+        }
     }
     Ok(())
 }
@@ -388,6 +422,76 @@ pub(crate) fn point_quads(
         push_tri([bl, br, tr], sort_key);
         push_tri([bl, tr, tl], sort_key);
     }
+}
+
+pub(crate) fn sprite_material(
+    color: Vec4,
+    blending: Blending,
+    depth_test: bool,
+    texture: &Option<Arc<Texture>>,
+) -> Material {
+    Material {
+        color,
+        roughness: 1.0,
+        double_sided: true,
+        unlit: true,
+        blending,
+        alpha_mode: AlphaMode::Blend,
+        texture: texture.clone(),
+        depth_test,
+        ..Material::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sprite_quad(
+    camera: &Camera,
+    viewport_height: f32,
+    position: Vec3,
+    size: Vec2,
+    center: Vec2,
+    rotation: f32,
+    size_attenuation: bool,
+    matrix: &Mat4,
+    mut push_tri: impl FnMut([WVertex; 3], f32),
+) {
+    let (forward, right, up) = camera_basis(camera);
+    let half_tan = (camera.fov_y_degrees.to_radians() * 0.5).tan();
+    let world_center = matrix.transform_point3(position);
+    let cam_depth = (world_center - camera.position).dot(forward);
+    let scale_xy = Vec2::new(matrix.x_axis.truncate().length(), matrix.y_axis.truncate().length());
+    let effective_size = size * scale_xy;
+    let world_size = if size_attenuation {
+        effective_size
+    } else if let Some(ortho_height) = camera.ortho_height {
+        effective_size * (ortho_height / viewport_height)
+    } else {
+        if cam_depth <= 0.0 {
+            return;
+        }
+        effective_size * (2.0 * cam_depth * half_tan / viewport_height)
+    };
+    let (sin_r, cos_r) = rotation.sin_cos();
+    let axis_x = right * cos_r + up * sin_r;
+    let axis_y = -right * sin_r + up * cos_r;
+    let normal = -forward;
+    let x0 = -center.x * world_size.x;
+    let x1 = (1.0 - center.x) * world_size.x;
+    let y0 = -center.y * world_size.y;
+    let y1 = (1.0 - center.y) * world_size.y;
+    let make = |lx: f32, ly: f32, uv: Vec2| WVertex {
+        world: world_center + axis_x * lx + axis_y * ly,
+        normal,
+        uv,
+        color: Vec4::ONE,
+    };
+    let bl = make(x0, y0, Vec2::new(0.0, 1.0));
+    let br = make(x1, y0, Vec2::new(1.0, 1.0));
+    let tr = make(x1, y1, Vec2::new(1.0, 0.0));
+    let tl = make(x0, y1, Vec2::new(0.0, 0.0));
+    let sort_key = cam_depth.abs() * cam_depth;
+    push_tri([bl, br, tr], sort_key);
+    push_tri([bl, tr, tl], sort_key);
 }
 
 const MITRE_MIN_COS: f32 = 0.2;
