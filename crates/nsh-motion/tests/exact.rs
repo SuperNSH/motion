@@ -468,6 +468,25 @@ fn the_studio_page_carries_the_round_15_fixes() {
 }
 
 #[test]
+fn the_studio_page_carries_the_round_16_fixes() {
+    let dir = scratch("round-16");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hooks = [
+        "src: \"f-src-field\",",
+        "input = field && (field.tagName === \"INPUT\" || match[6] === \"src\" ? field : field.querySelector(\"input\") || field);",
+    ];
+    let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
+    assert!(missing.is_empty(), "the page needs {missing:?}");
+    assert!(
+        !flat.contains("src: \"f-src-search\""),
+        "a refused src error lands on the File field's container, the one note the poll's missing-image error writes and its clear removes"
+    );
+    server.shutdown();
+}
+
+#[test]
 fn consecutive_frames_and_a_frame_behind_the_engine_match_the_stills() {
     let dir = scratch("sequence");
     let entry = entry_in(dir.path());

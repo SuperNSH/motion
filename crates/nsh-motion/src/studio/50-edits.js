@@ -475,7 +475,8 @@ function markRefusedField(message, refused) {
     input = table.querySelector('[data-field="' + field + '"][data-row="' + (match[3] || "0") + '"]') || table.querySelector('[data-field="' + field + '"]');
   } else {
     const field = $(FIELD_INPUTS[match[6]] || "f-" + match[6]);
-    input = field && (field.tagName === "INPUT" ? field : field.querySelector("input") || field);
+    // why: the poll's missing-image error keys the File field's note by the container, so a refused src error lands on the same element
+    input = field && (field.tagName === "INPUT" || match[6] === "src" ? field : field.querySelector("input") || field);
   }
   if (!input || sel.primary !== layer.id) return;
   showFieldError(input, message);

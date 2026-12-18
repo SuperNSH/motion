@@ -26,7 +26,7 @@ const FIELD_INPUTS = {
   align: "f-align", color: "f-color-hex", fill: "f-fill-hex", stroke: "f-stroke-hex", strokeWidth: "f-strokeWidth", radius: "f-radius", padding: "f-padding",
   shadow: "f-shadowBlur", x: "f-x", y: "f-y", width: "f-width", height: "f-height", rotation: "f-rotation", opacity: "f-opacity", scale: "f-scale", from: "f-from", duration: "f-duration",
   transitionIn: "f-transitionIn", transitionOut: "f-transitionOut", shape: "f-shape", blend: "f-blend", blur: "f-blur", fontStyle: "f-fontStyle", textTransform: "f-textTransform",
-  textDecoration: "f-textDecoration", maxWidth: "f-maxWidth", starPoints: "f-starPoints", starInner: "f-starInner", headLength: "f-headLength", headAngle: "f-headAngle", src: "f-src-search",
+  textDecoration: "f-textDecoration", maxWidth: "f-maxWidth", starPoints: "f-starPoints", starInner: "f-starInner", headLength: "f-headLength", headAngle: "f-headAngle", src: "f-src-field",
   fit: "f-fit", backdropBlur: "f-backdropBlur", keyframes: "kf-x"
 };
 
