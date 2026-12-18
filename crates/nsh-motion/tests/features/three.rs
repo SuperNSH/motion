@@ -917,3 +917,68 @@ fn invalid_dof_in_tsx_fails_naming_dof() {
         assert!(msg.contains("dof") && msg.contains("Scene3D"), "expected Scene3D/dof error for {mode}, got: {msg}");
     }
 }
+
+#[test]
+fn frustum_circle_helpers_and_curve_math_render_with_cpu_gpu_parity_and_determinism() {
+    let (_w, cpu) = still_with_renderer("helpers_prims.tsx", Renderer::Cpu).expect("CPU renders helpers_prims");
+    let orange_hits =
+        cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 170 && p[1] > 70 && p[1] < 160 && p[2] < 60).count();
+    let purple_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 110 && p[2] > 170 && p[1] < 110).count();
+    let teal_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[1] > 130 && p[2] > 120 && p[0] < 60).count();
+    let red_axis_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 180 && p[1] < 70 && p[2] < 70).count();
+    let green_axis_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[1] > 160 && p[0] < 80 && p[2] < 100).count();
+    let blue_axis_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[2] > 180 && p[0] < 80 && p[1] < 130).count();
+    let yellow_hits = cpu.as_chunks::<4>().0.iter().filter(|p| p[0] > 170 && p[1] > 130 && p[2] < 60).count();
+    assert!(orange_hits > 80, "frustum rendered orange pixels: {orange_hits}");
+    assert!(purple_hits > 60, "pointed frustum rendered purple pixels: {purple_hits}");
+    assert!(teal_hits > 80, "circle rendered teal pixels: {teal_hits}");
+    assert!(red_axis_hits > 10, "AxesHelper3D rendered +X red pixels: {red_axis_hits}");
+    assert!(green_axis_hits > 10, "AxesHelper3D rendered +Y green pixels: {green_axis_hits}");
+    assert!(blue_axis_hits > 10, "AxesHelper3D rendered +Z blue pixels: {blue_axis_hits}");
+    assert!(yellow_hits > 40, "cubicBezier3 tube rendered yellow pixels: {yellow_hits}");
+
+    match still_with_renderer("helpers_prims.tsx", Renderer::Gpu) {
+        Ok((_, gpu)) => {
+            let db = psnr(&cpu, &gpu);
+            eprintln!("helpers_prims GPU vs CPU: {db:.2} dB");
+            assert!(db >= 35.0, "helpers_prims GPU matches CPU: {db:.2} dB");
+        }
+        Err(_) if !cfg!(target_os = "macos") => {}
+        Err(error) => panic!("a Mac has a Metal GPU: {error}"),
+    }
+
+    let one = video_hashes("helpers_prims.tsx", "helpers-spin", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("helpers_prims.tsx", "helpers-spin", 4), "helpers_prims CPU 1T == 4T");
+
+    if cfg!(target_os = "macos") {
+        let gpu_hashes = |workers: usize| {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let hashes = dir.path().join("hashes.txt");
+            let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/helpers_prims.tsx");
+            let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+            job.composition = Some("helpers-spin".to_owned());
+            job.concurrency = Some(workers);
+            job.renderer = Renderer::Gpu;
+            job.frame_hashes = Some(hashes.clone());
+            job.hardware = nsh_media::Hardware::Software;
+            nsh_motion::render(&job, |_| {}).expect("renders");
+            std::fs::read_to_string(&hashes).expect("the hash file")
+        };
+        let gpu_one = gpu_hashes(1);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(gpu_one, gpu_hashes(4), "helpers_prims GPU 1T == 4T");
+    }
+
+    for (bad, expected) in [
+        ("grid-size", "GridHelper3D"),
+        ("grid-div", "GridHelper3D"),
+        ("axes-size", "AxesHelper3D"),
+        ("axes-width", "AxesHelper3D"),
+    ] {
+        let err = still_in("helpers_prims.tsx", Some("helpers"), Some(json!({ "bad": bad })), 0)
+            .expect_err("invalid helper prop fails")
+            .to_string();
+        assert!(err.contains(expected), "expected {expected} in error for {bad}, got: {err}");
+    }
+}
