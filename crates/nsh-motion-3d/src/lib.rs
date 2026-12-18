@@ -8,6 +8,7 @@ mod gltf_model;
 pub mod gpu;
 mod json;
 mod raster;
+mod refraction;
 mod render;
 mod scene;
 mod shade;

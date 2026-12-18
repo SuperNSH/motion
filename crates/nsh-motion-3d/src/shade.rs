@@ -55,6 +55,7 @@ pub(crate) struct Surface {
     pub emissive: Vec3,
     pub ao: f32,
     pub receive_shadow: bool,
+    pub transmission: f32,
 }
 
 pub(crate) struct Lighting {
@@ -158,6 +159,7 @@ impl Lighting {
         let alpha2 = alpha * alpha;
         let f0 = Vec3::splat(0.04).lerp(surface.albedo, surface.metalness);
         let diffuse_albedo = surface.albedo * (1.0 - surface.metalness);
+        let diffuse_scale = 1.0 - surface.transmission;
         let brdf = env_brdf(roughness, nv);
         let ess = (brdf.x + brdf.y).clamp(1e-4, 1.0);
         let energy_comp = Vec3::ONE + f0 * (1.0 / ess - 1.0);
@@ -232,7 +234,7 @@ impl Lighting {
             if !is_toon && !has_sheen {
                 let fresnel = f0 + (Vec3::ONE - f0) * f_pow5;
                 let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
-                let diffuse = (Vec3::ONE - fresnel) * diffuse_albedo / PI;
+                let diffuse = (Vec3::ONE - fresnel) * (diffuse_albedo / PI) * diffuse_scale;
                 let mut contrib = diffuse + specular;
                 if coat > 0.0 {
                     let f_coat = (0.04 + 0.96 * f_pow5) * coat;
@@ -242,7 +244,7 @@ impl Lighting {
                 color += contrib * radiance * (nl * visibility);
             } else if is_toon {
                 let toon_nl = quantize_toon(nl, toon_f);
-                let diffuse = (Vec3::ONE - f0) * (diffuse_albedo / PI) * toon_nl;
+                let diffuse = (Vec3::ONE - f0) * (diffuse_albedo / PI) * diffuse_scale * toon_nl;
                 let gloss = ((0.8 - roughness) / 0.8).clamp(0.0, 1.0);
                 let spec_edge = 1.0 - 0.04 - roughness * 0.08;
                 let cel_spec = smoothstep(spec_edge - 0.008, spec_edge + 0.008, nh) * smoothstep(0.0, 0.05, nl);
@@ -262,7 +264,7 @@ impl Lighting {
             } else {
                 let fresnel = f0 + (Vec3::ONE - f0) * f_pow5;
                 let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
-                let diffuse = (Vec3::ONE - fresnel) * diffuse_albedo / PI;
+                let diffuse = (Vec3::ONE - fresnel) * (diffuse_albedo / PI) * diffuse_scale;
                 let sheen_direct =
                     sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + 0.25 * rim_factor / PI);
                 let mut contrib = (diffuse + specular) * sheen_atten + sheen_direct;
@@ -279,7 +281,7 @@ impl Lighting {
             let weight = 0.5 * normal.dot(hemi.up) + 0.5;
             indirect_diffuse += hemi.ground.lerp(hemi.sky, weight);
         }
-        let mut ibl = diffuse_albedo * indirect_diffuse;
+        let mut ibl = diffuse_albedo * indirect_diffuse * diffuse_scale;
         let mut sheen_env = indirect_diffuse;
         let mut coat_ibl = None;
         if self.environment != Environment::None && self.env_intensity > 0.0 {
@@ -300,7 +302,8 @@ impl Lighting {
             let env_blur = irradiance(&self.sh, env_reflected).max(Vec3::ZERO) / PI * env_scale;
             let prefiltered = env_spec.lerp(env_blur, roughness * roughness * roughness);
             let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
-            let diffuse_ibl = (Vec3::ONE - fss_ess - fms * ems).max(Vec3::ZERO) * diffuse_albedo * diffuse_light;
+            let diffuse_ibl =
+                (Vec3::ONE - fss_ess - fms * ems).max(Vec3::ZERO) * diffuse_albedo * diffuse_light * diffuse_scale;
             ibl += diffuse_ibl + specular_ibl;
             if has_sheen {
                 sheen_env += diffuse_light;

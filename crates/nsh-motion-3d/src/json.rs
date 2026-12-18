@@ -12,9 +12,9 @@ use crate::extrude;
 use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
-    Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, PostFx, Scene,
-    Ssao, Texture, ToneMapping, check_clip_plane, check_points, check_sprite, check_transform, rect_area_basis,
-    srgb_color,
+    Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR, MIN_IOR, Material, Mesh,
+    Object, PostFx, Scene, Ssao, Texture, ToneMapping, check_clip_plane, check_points, check_sprite, check_transform,
+    rect_area_basis, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -834,6 +834,19 @@ fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> 
         }
         material.toon_steps = steps as u32;
     }
+    material.transmission = unit_or(fields.get("transmission"), "material transmission", 0.0)?;
+    if let Some(value) = fields.get("ior").filter(|value| !value.is_null()) {
+        material.ior = ior(Some(value))?;
+    }
+    if let Some(value) = fields.get("thickness").filter(|value| !value.is_null()) {
+        material.thickness = positive_or_zero(Some(value), "material thickness")?;
+    }
+    if let Some(value) = fields.get("attenuationColor").filter(|value| !value.is_null()) {
+        material.attenuation_color = color3(Some(value), "material attenuationColor")?;
+    }
+    if let Some(value) = fields.get("attenuationDistance").filter(|value| !value.is_null()) {
+        material.attenuation_distance = attenuation_distance(Some(value))?;
+    }
     material.wireframe = flag(fields.get("wireframe"), "material wireframe", false)?;
     material.flat_shading = flag(fields.get("flatShading"), "material flatShading", false)?;
     material.double_sided = flag(fields.get("doubleSided"), "material doubleSided", false)?;
@@ -1484,6 +1497,29 @@ fn unit_or(value: Option<&Value>, what: &str, default: f32) -> Result<f32> {
     match value {
         None | Some(Value::Null) => Ok(default),
         Some(_) => unit(value, what),
+    }
+}
+
+fn ior(value: Option<&Value>) -> Result<f32> {
+    let number = number(value, "material ior")?;
+    if (MIN_IOR..=MAX_IOR).contains(&number) {
+        Ok(number)
+    } else {
+        Err(Error::new(format!("material ior must be from 1 to 2.5, not {number}")))
+    }
+}
+
+fn attenuation_distance(value: Option<&Value>) -> Result<f32> {
+    if let Some(Value::String(word)) = value
+        && word.eq_ignore_ascii_case("infinity")
+    {
+        return Ok(f32::INFINITY);
+    }
+    let number = number(value, "material attenuationDistance")?;
+    if number > 0.0 {
+        Ok(number)
+    } else {
+        Err(Error::new(format!("material attenuationDistance must be above 0 or \"infinity\", not {number}")))
     }
 }
 

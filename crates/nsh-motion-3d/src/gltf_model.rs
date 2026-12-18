@@ -7,7 +7,7 @@ use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 
 use crate::error::{Error, Result};
 use crate::json::ModelPart;
-use crate::scene::{AlphaMode, Material, Mesh, Texture, TextureFilter, TextureWrap};
+use crate::scene::{AlphaMode, DEFAULT_IOR, Material, Mesh, Texture, TextureFilter, TextureWrap};
 
 pub fn load(bytes: &[u8]) -> Result<Vec<ModelPart>> {
     load_with_base(bytes, None)
@@ -1035,6 +1035,7 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
     let extensions = gltf_mat.extensions();
     let transmission =
         extension_factor(extension(extensions, "KHR_materials_transmission"), "transmissionFactor").unwrap_or(0.0);
+    let volume = extension(extensions, "KHR_materials_volume");
     let clearcoat = extension(extensions, "KHR_materials_clearcoat");
     let clearcoat_roughness = clearcoat.map_or(Material::default().clearcoat_roughness, |_| {
         extension_factor(clearcoat, "clearcoatRoughnessFactor").unwrap_or(0.0)
@@ -1049,11 +1050,9 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
         gltf::material::AlphaMode::Mask => AlphaMode::Mask { cutoff: gltf_mat.alpha_cutoff().unwrap_or(0.5) },
         gltf::material::AlphaMode::Blend => AlphaMode::Blend,
     };
-    // why: no refraction in the rasterizers, so transmitted light becomes backdrop showing through
-    let alpha_mode = if transmission > 0.0 { AlphaMode::Blend } else { alpha_mode };
     let metalness_from_roughness = roughness_map.is_some();
     let material = Material {
-        color: Vec4::from_array(pbr.base_color_factor()) * (1.0 - transmission),
+        color: Vec4::from_array(pbr.base_color_factor()),
         metalness: pbr.metallic_factor(),
         roughness: pbr.roughness_factor().max(0.04),
         clearcoat: extension_factor(clearcoat, "clearcoatFactor").unwrap_or(0.0),
@@ -1068,8 +1067,18 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
         roughness_map,
         metalness_from_roughness,
         ao_map,
+        transmission,
+        ior: extension_factor(extension(extensions, "KHR_materials_ior"), "ior").unwrap_or(DEFAULT_IOR),
+        thickness: volume.and_then(|volume| extension_factor(Some(volume), "thicknessFactor")).unwrap_or(0.0),
+        attenuation_color: volume.and_then(|volume| extension_color(volume, "attenuationColor")).unwrap_or(Vec3::ONE),
+        attenuation_distance: volume
+            .and_then(|volume| extension_factor(Some(volume), "attenuationDistance"))
+            .unwrap_or(f32::INFINITY),
         ..Material::default()
     };
+    material.check().map_err(|error| {
+        Error::new(format!("a model material {:?}: {}", gltf_mat.name().unwrap_or(""), error.message()))
+    })?;
     Ok((material, tex_coord))
 }
 
@@ -1082,6 +1091,15 @@ fn extension<'a>(
 
 fn extension_factor(extension: Option<&serde_json::Value>, key: &str) -> Option<f32> {
     extension?.get(key)?.as_f64().map(|value| value as f32)
+}
+
+fn extension_color(extension: &serde_json::Value, key: &str) -> Option<Vec3> {
+    let channels = extension.get(key)?.as_array()?;
+    Some(Vec3::new(
+        channels.first()?.as_f64()? as f32,
+        channels.get(1)?.as_f64()? as f32,
+        channels.get(2)?.as_f64()? as f32,
+    ))
 }
 
 fn flat_shaded(source: &Mesh) -> Result<Mesh> {
@@ -1395,20 +1413,25 @@ mod tests {
     }
 
     #[test]
-    fn gltf_transmission_and_clearcoat_extensions_map_to_blend_and_clearcoat() -> Result<()> {
+    fn gltf_transmission_ior_volume_and_clearcoat_extensions_map_to_the_material() -> Result<()> {
         let (bin, uv_offset, idx_offset, pos_len) = quad_bin();
-        let glass = r#"{"name":"BakuGlass","doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.92,0.96,1.0,1.0],"metallicFactor":0,"roughnessFactor":0.04},"extensions":{"KHR_materials_transmission":{"transmissionFactor":0.55},"KHR_materials_clearcoat":{"clearcoatFactor":0.6,"clearcoatRoughnessFactor":0.03}}}"#;
+        let glass = r#"{"name":"BakuGlass","doubleSided":true,"pbrMetallicRoughness":{"baseColorFactor":[0.92,0.96,1.0,1.0],"metallicFactor":0,"roughnessFactor":0.04},"extensions":{"KHR_materials_transmission":{"transmissionFactor":0.55},"KHR_materials_ior":{"ior":1.52},"KHR_materials_volume":{"thicknessFactor":0.4,"attenuationColor":[0.2,0.9,0.5],"attenuationDistance":0.8},"KHR_materials_clearcoat":{"clearcoatFactor":0.6,"clearcoatRoughnessFactor":0.03}}}"#;
         let json = build_gltf_json(bin.len(), None, uv_offset, idx_offset, pos_len, "", "", glass);
         let parts = load(&build_glb(&json, &bin))?;
         let material = &parts[0].material;
-        assert_eq!(material.alpha_mode, AlphaMode::Blend, "a transmissive surface lets the backdrop through");
-        assert!((material.color.w - 0.45).abs() < 1e-6, "alpha is 1 - transmissionFactor: {}", material.color.w);
-        let expected_albedo = Vec3::new(0.92, 0.96, 1.0) * 0.45;
+        assert_eq!(material.alpha_mode, AlphaMode::Opaque, "transmission does not touch the glTF alpha mode");
+        assert!((material.transmission - 0.55).abs() < 1e-6, "transmissionFactor: {}", material.transmission);
+        assert!((material.ior - 1.52).abs() < 1e-6, "KHR_materials_ior: {}", material.ior);
+        assert!((material.thickness - 0.4).abs() < 1e-6, "thicknessFactor: {}", material.thickness);
+        assert!((material.attenuation_color - Vec3::new(0.2, 0.9, 0.5)).length() < 1e-6, "attenuationColor");
+        assert!((material.attenuation_distance - 0.8).abs() < 1e-6, "attenuationDistance");
         assert!(
-            (material.color.truncate() - expected_albedo).length() < 1e-6,
-            "transmitted light is not diffusely re-emitted, so albedo scales by 1 - transmissionFactor: {:?}",
+            (material.color.truncate() - Vec3::new(0.92, 0.96, 1.0)).length() < 1e-6,
+            "the base colour is kept as the transmission tint: {:?}",
             material.color
         );
+        assert_eq!(material.color.w, 1.0, "the base alpha is kept");
+        assert!(material.is_transparent(), "a transmissive surface draws after the opaques it refracts");
         assert!((material.clearcoat - 0.6).abs() < 1e-6, "clearcoatFactor: {}", material.clearcoat);
         assert!(
             (material.clearcoat_roughness - 0.03).abs() < 1e-6,
@@ -1417,9 +1440,35 @@ mod tests {
         );
         assert_eq!(material.metalness, 0.0);
         assert!(material.double_sided);
-        let img = render_parts(parts);
-        let alpha = at(&img, 32, 20)[3];
-        assert!((112..=128).contains(&alpha), "a 55%-transmitted quad covers 45% of the backdrop: {alpha}");
+        let mut scene = scene_of(parts);
+        scene.background = Some(Vec4::new(0.0, 0.0, 1.0, 1.0));
+        let img = render::render(&scene, 64, 64, 1).expect("renders");
+        let centre = at(&img, 32, 20);
+        assert_eq!(centre[3], 255, "the backdrop shows through the glass at full alpha: {centre:?}");
+        assert!(
+            centre[0] > 150 && centre[2] < 250,
+            "the glass body is opaque and its volume tints the backdrop: {centre:?}"
+        );
+
+        let plain = r#"{"pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1]},"extensions":{}}"#;
+        let json = build_gltf_json(bin.len(), None, uv_offset, idx_offset, pos_len, "", "", plain);
+        let material = &load(&build_glb(&json, &bin))?[0].material;
+        assert_eq!((material.transmission, material.ior, material.thickness), (0.0, 1.5, 0.0), "defaults");
+        assert_eq!(material.attenuation_color, Vec3::ONE);
+        assert!(material.attenuation_distance.is_infinite());
+        Ok(())
+    }
+
+    #[test]
+    fn an_out_of_range_gltf_ior_fails_the_load_naming_the_material() -> Result<()> {
+        let (bin, uv_offset, idx_offset, pos_len) = quad_bin();
+        let glass = r#"{"name":"BakuGlass","pbrMetallicRoughness":{"baseColorFactor":[1,1,1,1]},"extensions":{"KHR_materials_transmission":{"transmissionFactor":1},"KHR_materials_ior":{"ior":0.7}}}"#;
+        let json = build_gltf_json(bin.len(), None, uv_offset, idx_offset, pos_len, "", "", glass);
+        let message = match load(&build_glb(&json, &bin)) {
+            Err(error) => error.message().to_owned(),
+            Ok(_) => panic!("ior 0.7 loads"),
+        };
+        assert!(message.contains("BakuGlass") && message.contains("ior") && message.contains("0.7"), "{message}");
         Ok(())
     }
 

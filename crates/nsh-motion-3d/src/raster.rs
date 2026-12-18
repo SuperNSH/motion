@@ -1,5 +1,6 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
+use crate::refraction::{Refraction, refractive_output};
 use crate::scene::{AlphaMode, Blending, Fog, Material, Texture, TextureFilter, TextureWrap};
 use crate::shade::{Lighting, Surface};
 
@@ -50,6 +51,7 @@ pub(crate) struct ScreenTri {
     pub(crate) material: u32,
     pub(crate) back: bool,
     pub(crate) transparent: bool,
+    pub(crate) refractive: bool,
     inv_area: f32,
     heights: [f32; 3],
     pub(crate) bounds: [u32; 4],
@@ -149,6 +151,7 @@ pub(crate) fn project(
                 transparent: material.is_transparent()
                     || (material.alpha_mode == AlphaMode::Auto
                         && corners.iter().any(|corner| corner.vertex.color.w < 1.0)),
+                refractive: material.transmission > 0.0,
                 inv_area: 1.0 / area,
                 heights,
                 bounds: [min_x as u32, min_y as u32, max_x as u32, max_y as u32],
@@ -161,9 +164,13 @@ pub(crate) fn project(
 
 pub(crate) fn order(triangles: &mut [ScreenTri]) {
     triangles.sort_by(|a, b| {
-        a.transparent
-            .cmp(&b.transparent)
-            .then_with(|| if a.transparent { b.key.total_cmp(&a.key) } else { a.key.total_cmp(&b.key) })
+        a.transparent.cmp(&b.transparent).then_with(|| {
+            if a.transparent {
+                b.refractive.cmp(&a.refractive).then_with(|| b.key.total_cmp(&a.key))
+            } else {
+                a.key.total_cmp(&b.key)
+            }
+        })
     });
 }
 
@@ -175,6 +182,12 @@ pub(crate) struct Tile {
     pub height: u32,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TileSamples {
+    pub(crate) depth: Vec<f32>,
+    pub(crate) color: Vec<[f32; 4]>,
+}
+
 pub(crate) struct Drawing<'a> {
     pub triangles: &'a [ScreenTri],
     pub materials: &'a [Material],
@@ -182,6 +195,7 @@ pub(crate) struct Drawing<'a> {
     pub eye: Vec3,
     pub samples: u32,
     pub fog: Option<Fog>,
+    pub refraction: Option<&'a Refraction>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -192,12 +206,27 @@ struct Hit {
 
 const MAX_SAMPLES: usize = 16;
 
-pub(crate) fn draw_tile(drawing: &Drawing, tile: Tile, bin: &[u32], depth: &mut [f32], color: &mut [[f32; 4]]) {
+pub(crate) fn draw_tile(
+    drawing: &Drawing,
+    tile: Tile,
+    bin: &[u32],
+    depth: &mut [f32],
+    color: &mut [[f32; 4]],
+    resume: Option<&TileSamples>,
+) {
     let samples = drawing.samples;
     let stride = (tile.width * samples) as usize;
     let count = stride * (tile.height * samples) as usize;
-    depth[..count].fill(f32::INFINITY);
-    color[..count].fill([0.0; 4]);
+    match resume {
+        Some(saved) => {
+            depth[..count].clone_from_slice(&saved.depth);
+            color[..count].clone_from_slice(&saved.color);
+        }
+        None => {
+            depth[..count].fill(f32::INFINITY);
+            color[..count].fill([0.0; 4]);
+        }
+    }
     let first_x = tile.x * samples;
     let first_y = tile.y * samples;
     let mut hits = [Hit::default(); MAX_SAMPLES];
@@ -322,6 +351,7 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
         let premultiplied = albedo * alpha;
         return Some([premultiplied.x, premultiplied.y, premultiplied.z, alpha]);
     }
+    let mut transmitted = None;
     let mut shaded = if material.wireframe {
         albedo
     } else {
@@ -343,6 +373,11 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
             emissive *= sample_texture(emissive_map, uv).truncate();
         }
         let ao = material.ao_map.as_ref().map_or(1.0, |ao_map| sample_texture(ao_map, uv).x);
+        if material.transmission > 0.0 {
+            let refraction: &Refraction =
+                drawing.refraction.expect("transmissive triangles only draw in the pass that has an opaque snapshot");
+            transmitted = Some(refraction.transmitted(material, world, normal, drawing.eye, roughness));
+        }
         let surface = Surface {
             position: world,
             normal,
@@ -358,9 +393,17 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
             emissive,
             ao,
             receive_shadow: material.receive_shadow,
+            transmission: material.transmission,
         };
         drawing.lighting.shade(&surface, drawing.eye)
     };
+    if let Some(behind) = transmitted {
+        let mut straight = shaded + material.transmission * behind.truncate() * albedo;
+        if let Some(fog) = drawing.fog {
+            straight = straight.lerp(fog.color(), fog.amount(world.distance(drawing.eye)));
+        }
+        return Some(refractive_output(straight, material.transmission, behind.w, alpha));
+    }
     if let Some(fog) = drawing.fog {
         shaded = shaded.lerp(fog.color(), fog.amount_at(drawing.eye, world));
     }

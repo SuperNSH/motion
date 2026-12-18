@@ -1476,3 +1476,69 @@ fn reactive_edges3d_renders_crisp_creases_with_cpu_gpu_parity_and_determinism() 
         assert!(err.contains("Edges3D"), "expected Edges3D in error for {bad}, got: {err}");
     }
 }
+
+fn contrast(pixels: &[u8], width: usize, bounds: (usize, usize, usize, usize)) -> u64 {
+    let (x0, y0, x1, y1) = bounds;
+    let luma = |p: &[u8; 4]| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]);
+    (y0..y1)
+        .map(|y| {
+            (x0..x1 - 1)
+                .map(|x| luma(&pixel_at(width, pixels, x, y)).abs_diff(luma(&pixel_at(width, pixels, x + 1, y))))
+                .sum::<u32>()
+        })
+        .sum::<u32>() as u64
+}
+
+fn region(pixels: &[u8], width: usize, bounds: (usize, usize, usize, usize)) -> Vec<[u8; 4]> {
+    let (x0, y0, x1, y1) = bounds;
+    (y0..y1).flat_map(|y| (x0..x1).map(move |x| pixel_at(width, pixels, x, y))).collect()
+}
+
+#[test]
+fn glass_refracts_frosts_and_tints_on_cpu_and_gpu_and_stays_deterministic() {
+    let dark = json!({ "unlitEnv": true });
+    let (width, cpu) = still_with_renderer("glass.tsx", Renderer::Cpu).expect("CPU renders the glass");
+    let (_, flat) = still_of("glass.tsx", Some(json!({ "ior": 1.0, "unlitEnv": true })), 0).expect("ior 1 renders");
+    let (_, plain) = still_of("glass.tsx", Some(dark.clone()), 0).expect("clear renders");
+    let glass = (70, 45, 170, 135);
+    let (clear, unseen) = (region(&cpu, width, glass), region(&flat, width, glass));
+    let moved = clear.iter().zip(&unseen).filter(|(a, b)| a[..3] != b[..3]).count();
+    assert!(moved > clear.len() / 6, "ior 1.5 displaces the stripes seen through the sphere: {moved}");
+    assert!(clear.iter().all(|p| p[3] == 255), "transmission 1 glass stays fully visible over the backdrop");
+    let (_, frosted) =
+        still_of("glass.tsx", Some(json!({ "unlitEnv": true, "roughness": 0.5 })), 0).expect("frosted renders");
+    let (clear_contrast, frosted_contrast) = (contrast(&plain, width, glass), contrast(&frosted, width, glass));
+    assert!(
+        frosted_contrast * 2 < clear_contrast,
+        "roughness 0.5 frosts the stripes: {frosted_contrast} vs {clear_contrast} contrast"
+    );
+    let (_, transparent) =
+        still_of("glass.tsx", Some(json!({ "clear": true })), 0).expect("a clear background renders");
+    assert_eq!(pixel_at(width, &transparent, 4, 4), [255, 0, 255, 255], "a null background leaves the View showing");
+    let lit = region(&transparent, width, glass).iter().filter(|p| p[3] > 0).count();
+    assert!(lit > clear.len() / 4, "over a null background the glass keeps its reflections: {lit}");
+
+    if let Ok((_, gpu)) = still_with_renderer("glass.tsx", Renderer::Gpu) {
+        let db = psnr(&cpu, &gpu);
+        eprintln!("glass GPU vs CPU: {db:.2} dB");
+        assert!(db >= 40.0, "glass GPU matches CPU: {db:.2} dB");
+    } else if cfg!(target_os = "macos") {
+        panic!("a Mac has a Metal GPU");
+    }
+
+    let one = video_hashes("glass.tsx", "glass-spin", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("glass.tsx", "glass-spin", 4), "glass 1T == 4T");
+    assert_ne!(one.lines().next(), one.lines().last(), "the turning backdrop moves behind the glass frame to frame");
+}
+
+#[test]
+fn glass_props_out_of_range_fail_the_render_naming_mesh_and_the_field() {
+    for (props, message) in [
+        (json!({ "ior": 0.5 }), "material ior must be from 1 to 2.5, not 0.5"),
+        (json!({ "roughness": -1 }), "material roughness must be from 0 to 1, not -1"),
+    ] {
+        let error = still_of("glass.tsx", Some(props), 0).expect_err("an error").to_string();
+        assert!(error.contains("Mesh: ") && error.contains(message), "{message}: {error}");
+    }
+}

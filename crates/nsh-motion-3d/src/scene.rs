@@ -202,6 +202,10 @@ pub enum Blending {
     Additive,
 }
 
+pub const DEFAULT_IOR: f32 = 1.5;
+pub(crate) const MIN_IOR: f32 = 1.0;
+pub(crate) const MAX_IOR: f32 = 2.5;
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Texture {
@@ -451,6 +455,11 @@ pub struct Material {
     pub clip_plane: Option<Vec4>,
     pub(crate) point_disc: bool,
     pub(crate) depth_test: bool,
+    pub transmission: f32,
+    pub ior: f32,
+    pub thickness: f32,
+    pub attenuation_color: Vec3,
+    pub attenuation_distance: f32,
 }
 
 impl Default for Material {
@@ -484,13 +493,22 @@ impl Default for Material {
             clip_plane: None,
             point_disc: false,
             depth_test: true,
+            transmission: 0.0,
+            ior: DEFAULT_IOR,
+            thickness: 0.0,
+            attenuation_color: Vec3::ONE,
+            attenuation_distance: f32::INFINITY,
         }
     }
 }
 
 impl Material {
     pub fn is_transparent(&self) -> bool {
-        if self.shadow_catcher.is_some() || self.blending == Blending::Additive || self.point_disc {
+        if self.shadow_catcher.is_some()
+            || self.blending == Blending::Additive
+            || self.point_disc
+            || self.transmission > 0.0
+        {
             return true;
         }
         match self.alpha_mode {
@@ -507,7 +525,7 @@ impl Material {
             || self.ao_map.is_some()
     }
 
-    pub(crate) fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         if !self.sheen.is_finite() || !(0.0..=1.0).contains(&self.sheen) {
             return Err(Error::new(format!("material sheen must be from 0 to 1, not {}", self.sheen)));
         }
@@ -532,6 +550,24 @@ impl Material {
         ] {
             if let Some(tex) = texture {
                 tex.check(slot)?;
+            }
+        }
+        if self.transmission != 0.0 {
+            let field = |name: &str, value: f32, range: &str, valid: bool| {
+                valid.then_some(()).ok_or_else(|| Error::new(format!("a material's {name} must be {range}, not {value}")))
+            };
+            field("transmission", self.transmission, "from 0 to 1", (0.0..=1.0).contains(&self.transmission))?;
+            field("ior", self.ior, "from 1 to 2.5", (MIN_IOR..=MAX_IOR).contains(&self.ior))?;
+            field("thickness", self.thickness, "0 or more", self.thickness.is_finite() && self.thickness >= 0.0)?;
+            field(
+                "attenuationDistance",
+                self.attenuation_distance,
+                "above 0 or infinity",
+                self.attenuation_distance == f32::INFINITY
+                    || (self.attenuation_distance.is_finite() && self.attenuation_distance > 0.0),
+            )?;
+            if !self.attenuation_color.is_finite() {
+                return Err(Error::new("a material's attenuationColor must be finite"));
             }
         }
         Ok(())

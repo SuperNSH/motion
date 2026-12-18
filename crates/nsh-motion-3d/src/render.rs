@@ -8,7 +8,8 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
-use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
+use crate::raster::{self, Drawing, TILE, Tile, TileSamples, WTri, WVertex};
+use crate::refraction::{Mip, Refraction};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Dof, Fog, Light, LightKind, Material, Object, PostFx, Scene, Ssao, Texture,
     ToneMapping, check_clip_plane, check_lights, check_points, check_sprite, check_transform, linear_to_srgb,
@@ -48,6 +49,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     let mut materials = Vec::new();
     let mut triangles = Vec::new();
     for object in &scene.objects {
+        check_material(object)?;
         ingest(object, &camera, height as f32, &mut materials, &mut triangles)?;
     }
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
@@ -82,33 +84,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     raster::order(&mut screen);
     let tiles_x = width.div_ceil(TILE);
     let tiles_y = height.div_ceil(TILE);
-    let mut bins: Vec<Vec<u32>> = vec![Vec::new(); (tiles_x * tiles_y) as usize];
-    for (index, tri) in screen.iter().enumerate() {
-        let [min_x, min_y, max_x, max_y] = tri.bounds;
-        for ty in min_y / TILE..=(max_y - 1) / TILE {
-            for tx in min_x / TILE..=(max_x - 1) / TILE {
-                bins[(ty * tiles_x + tx) as usize].push(index as u32);
-            }
-        }
-    }
-    let drawing = Drawing {
-        triangles: &screen,
-        materials: &materials,
-        lighting: &lighting,
-        eye: camera.position,
-        samples: scene.antialias,
-        fog: scene.fog.filter(Fog::is_active),
-    };
-    let capture_depth = active_ssao.is_some() || active_dof.is_some();
-    let (tiles, depth_tiles) = paint(&drawing, &bins, (width, height), tiles_x, threads, capture_depth);
-    let mut radiance = compose_tiles(&tiles, (width, height));
-    let depth = if capture_depth { Some(compose_tiles(&depth_tiles, (width, height))) } else { None };
-    if let (Some(ssao), Some(depth)) = (active_ssao, depth.as_deref()) {
-        apply_ssao(&mut radiance, depth, (width, height), projection, ssao, camera.ortho_height.is_some(), threads);
-    }
-    if let (Some(dof), Some(depth)) = (active_dof, depth.as_deref()) {
-        radiance = apply_dof(&radiance, depth, (width, height), &camera, dof, threads);
-    }
+
     let look = Look {
         tone: scene.tone_mapping,
         exposure: scene.exposure,
@@ -123,11 +99,110 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
             })
             .flatten(),
     };
+    let mut drawing = Drawing {
+        triangles: &screen,
+        materials: &materials,
+        lighting: &lighting,
+        eye: camera.position,
+        samples: scene.antialias,
+        fog: scene.fog.filter(Fog::is_active),
+        refraction: None,
+    };
+    let capture_depth = active_ssao.is_some() || active_dof.is_some();
+    let (mut radiance, depth) = match screen.iter().position(|tri| tri.transparent) {
+        Some(split) if screen[split..].iter().any(|tri| tri.refractive) => {
+            let (opaque, transparent) = screen.split_at(split);
+            drawing.triangles = opaque;
+            let painted = paint(
+                &drawing,
+                &bins(opaque, tiles_x, tiles_y),
+                (width, height),
+                tiles_x,
+                threads,
+                None,
+                true,
+                false,
+            );
+            let refraction = Refraction::new(
+                Mip {
+                    width,
+                    height,
+                    texels: snapshot(&compose_tiles(&painted.pixels, (width, height)), &look, (width, height)),
+                },
+                view_projection,
+                threads,
+            );
+            drawing.triangles = transparent;
+            drawing.refraction = Some(&refraction);
+            let overlaid = paint(
+                &drawing,
+                &bins(transparent, tiles_x, tiles_y),
+                (width, height),
+                tiles_x,
+                threads,
+                Some(&painted.samples),
+                false,
+                capture_depth,
+            );
+            let depth = if capture_depth { Some(compose_tiles(&overlaid.depths, (width, height))) } else { None };
+            (compose_tiles(&overlaid.pixels, (width, height)), depth)
+        }
+        _ => {
+            let painted = paint(
+                &drawing,
+                &bins(&screen, tiles_x, tiles_y),
+                (width, height),
+                tiles_x,
+                threads,
+                None,
+                false,
+                capture_depth,
+            );
+            let depth = if capture_depth { Some(compose_tiles(&painted.depths, (width, height))) } else { None };
+            (compose_tiles(&painted.pixels, (width, height)), depth)
+        }
+    };
+    if let (Some(ssao), Some(depth)) = (active_ssao, depth.as_deref()) {
+        apply_ssao(&mut radiance, depth, (width, height), projection, ssao, camera.ortho_height.is_some(), threads);
+    }
+    if let (Some(dof), Some(depth)) = (active_dof, depth.as_deref()) {
+        radiance = apply_dof(&radiance, depth, (width, height), &camera, dof, threads);
+    }
     let image = finish(&radiance, (width, height), look, scene.bloom, threads);
     Ok(match active_post {
         Some(post) => apply_post(&image, post, threads),
         None => image,
     })
+}
+
+fn bins(triangles: &[raster::ScreenTri], tiles_x: u32, tiles_y: u32) -> Vec<Vec<u32>> {
+    let mut bins: Vec<Vec<u32>> = vec![Vec::new(); (tiles_x * tiles_y) as usize];
+    for (index, tri) in triangles.iter().enumerate() {
+        let [min_x, min_y, max_x, max_y] = tri.bounds;
+        for ty in min_y / TILE..=(max_y - 1) / TILE {
+            for tx in min_x / TILE..=(max_x - 1) / TILE {
+                bins[(ty * tiles_x + tx) as usize].push(index as u32);
+            }
+        }
+    }
+    bins
+}
+
+fn snapshot(radiance: &[[f32; 4]], look: &Look, size: (u32, u32)) -> Vec<Vec4> {
+    radiance
+        .iter()
+        .enumerate()
+        .map(|(index, pixel)| {
+            let behind = 1.0 - pixel[3];
+            let (x, y) = (index as u32 % size.0, index as u32 / size.0);
+            let (rgb, alpha) = match (&look.sky, look.background) {
+                (Some(sky), _) => (sky.radiance(x, y, size), 1.0),
+                (None, Some(backdrop)) => (backdrop.truncate() * backdrop.w, pixel[3] + backdrop.w * behind),
+                (None, None) => (Vec3::ZERO, pixel[3]),
+            };
+            Vec4::new(pixel[0], pixel[1], pixel[2], alpha) + rgb.extend(0.0) * behind
+        })
+        .collect()
 }
 
 struct SkyBackdrop {
@@ -227,6 +302,13 @@ fn ingest_mesh(
         triangles.push(WTri { vertices, material: material_index, casts_shadow, sort_key: None });
     }
     Ok(())
+}
+
+pub(crate) fn check_material(object: &Object) -> Result<()> {
+    match object {
+        Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => material.check(),
+        Object::Line { .. } | Object::Points { .. } | Object::Sprite { .. } => Ok(()),
+    }
 }
 
 fn ingest(
@@ -567,19 +649,27 @@ fn shadow_map(lights: &[Light], triangles: &[WTri], materials: &[Material], thre
     ))
 }
 
+struct Painted {
+    pixels: Vec<Vec<[f32; 4]>>,
+    samples: Vec<TileSamples>,
+    depths: Vec<Vec<f32>>,
+}
 fn paint(
     drawing: &Drawing,
     bins: &[Vec<u32>],
     size: (u32, u32),
     tiles_x: u32,
     threads: usize,
+    prior: Option<&[TileSamples]>,
+    retain: bool,
     capture_depth: bool,
-) -> (Vec<Vec<[f32; 4]>>, Vec<Vec<f32>>) {
+) -> Painted {
     let tile_count = bins.len();
     let workers = threads.clamp(1, tile_count);
     let next = AtomicUsize::new(0);
     let samples = drawing.samples as usize;
     let mut tiles: Vec<Vec<[f32; 4]>> = vec![Vec::new(); tile_count];
+    let mut kept: Vec<TileSamples> = Vec::new();
     let mut depth_tiles: Vec<Vec<f32>> = if capture_depth { vec![Vec::new(); tile_count] } else { Vec::new() };
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
@@ -589,32 +679,51 @@ fn paint(
                     let mut depth = vec![f32::INFINITY; cells];
                     let mut color = vec![[0.0f32; 4]; cells];
                     let mut done = Vec::new();
+                    let mut retained = Vec::new();
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         if index >= tile_count {
                             break;
                         }
                         let tile = tile_rect(index, tiles_x, size);
-                        raster::draw_tile(drawing, tile, &bins[index], &mut depth, &mut color);
+                        raster::draw_tile(
+                            drawing,
+                            tile,
+                            &bins[index],
+                            &mut depth,
+                            &mut color,
+                            prior.map(|prior| &prior[index]),
+                        );
                         let tile_depth =
                             if capture_depth { resolve_tile_depth(tile, &depth, samples) } else { Vec::new() };
                         done.push((index, resolve_tile(tile, &color, samples), tile_depth));
+                        if retain {
+                            let count = (tile.width as usize * samples) * (tile.height as usize * samples);
+                            retained.push((
+                                index,
+                                TileSamples { depth: depth[..count].to_vec(), color: color[..count].to_vec() },
+                            ));
+                        }
                     }
-                    done
+                    (done, retained)
                 })
             })
             .collect();
         for handle in handles {
-            let done = handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            let (done, retained) = handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             for (index, pixels, tile_depth) in done {
                 tiles[index] = pixels;
                 if capture_depth {
                     depth_tiles[index] = tile_depth;
                 }
             }
+            for (index, samples) in retained {
+                kept.resize(kept.len().max(index + 1), TileSamples::default());
+                kept[index] = samples;
+            }
         }
     });
-    (tiles, depth_tiles)
+    Painted { pixels: tiles, samples: kept, depths: depth_tiles }
 }
 
 fn tile_rect(index: usize, tiles_x: u32, size: (u32, u32)) -> Tile {
