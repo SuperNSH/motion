@@ -429,6 +429,13 @@ fn parity_cases() -> Vec<Case> {
             "text maxWidth wraps",
             json!({ "kind": "text", "text": "A line that is wrapped by a max width", "x": 20, "y": 20, "width": 300, "height": 120, "fontSize": 32, "maxWidth": 180 }),
         ),
+        at(
+            case(
+                "text maxWidth with scale keyframes",
+                json!({ "kind": "text", "text": "Scaled and wrapped by a max width", "x": 20, "y": 20, "width": 300, "height": 120, "fontSize": 32, "maxWidth": 180, "keyframes": { "scale": [{ "frame": 0, "value": 0.5 }, { "frame": 7, "value": 1.5 }] } }),
+            ),
+            2,
+        ),
         case(
             "fontStyle italic",
             json!({ "kind": "text", "text": "Italic", "x": 20, "y": 20, "fontSize": 36, "fontStyle": "italic" }),
@@ -632,6 +639,11 @@ fn parity_project(dir: &Path, cases: &[Case]) -> PathBuf {
     if let Some(dump) = std::env::var_os("PARITY_DUMP") {
         std::fs::write(PathBuf::from(dump).join("studio-overlay.tsx"), &module).expect("dumps the module");
     }
+    parity_entry(dir, (PARITY_WIDTH, PARITY_HEIGHT), cases.len() as u32 * PARITY_SPAN)
+}
+
+fn parity_entry(dir: &Path, size: (u32, u32), frames: u32) -> PathBuf {
+    let (width, height) = size;
     let background = format!("#{:02x}{:02x}{:02x}", PARITY_BACKGROUND[0], PARITY_BACKGROUND[1], PARITY_BACKGROUND[2]);
     std::fs::write(
         dir.join("video.tsx"),
@@ -648,44 +660,43 @@ function Scene() {{
   );
 }}
 
-mount(() => <Composition id="parity" width={{{PARITY_WIDTH}}} height={{{PARITY_HEIGHT}}} fps={{30}} durationInFrames={{{}}} component={{Scene}} />);
-"##,
-            cases.len() as u32 * PARITY_SPAN
+mount(() => <Composition id="parity" width={{{width}}} height={{{height}}} fps={{30}} durationInFrames={{{frames}}} component={{Scene}} />);
+"##
         ),
     )
     .expect("writes the entry");
     dir.join("video.tsx")
 }
 
-fn overlay_pixels(dir: &Path, document: &EditDocument, frame: u32) -> Vec<u8> {
+fn overlay_pixels(dir: &Path, document: &EditDocument, frame: u32, size: (u32, u32)) -> Vec<u8> {
+    let (width, height) = size;
     let fonts = Arc::new(FontRegistry::new(false));
     let background = Rgba::new(PARITY_BACKGROUND[0], PARITY_BACKGROUND[1], PARITY_BACKGROUND[2], 255);
-    let mut base = DisplayList::new(DSize::new(PARITY_WIDTH as f32, PARITY_HEIGHT as f32), 1.0, background);
+    let mut base = DisplayList::new(DSize::new(width as f32, height as f32), 1.0, background);
     base.push(DisplayItem::FillRect {
-        rect: Rect::new(0.0, 0.0, PARITY_WIDTH as f32, PARITY_HEIGHT as f32),
+        rect: Rect::new(0.0, 0.0, width as f32, height as f32),
         paint: Paint::solid(background),
     });
-    let overlay =
-        overlay(document, frame, PARITY_WIDTH as f32, PARITY_HEIGHT as f32, 1.0, &engine(), &ImageCache::new(dir), &[])
-            .expect("the overlay");
+    let overlay = overlay(document, frame, width as f32, height as f32, 1.0, &engine(), &ImageCache::new(dir), &[])
+        .expect("the overlay");
     let merged = composite(&base, &overlay);
-    let mut out = vec![0; (PARITY_WIDTH * PARITY_HEIGHT * 4) as usize];
+    let mut out = vec![0; (width * height * 4) as usize];
     let mut painter = Painter::new();
     painter.set_font_registry(fonts);
     painter.paint(&merged, &mut out).expect("paints");
     out
 }
 
-fn channel_at(pixels: &[u8], x: i32, y: i32, channel: usize) -> u8 {
-    let x = x.clamp(0, PARITY_WIDTH as i32 - 1) as u32;
-    let y = y.clamp(0, PARITY_HEIGHT as i32 - 1) as u32;
-    pixels[((y * PARITY_WIDTH + x) * 4) as usize + channel]
+fn channel_at(size: (u32, u32), pixels: &[u8], x: i32, y: i32, channel: usize) -> u8 {
+    let x = x.clamp(0, size.0 as i32 - 1) as u32;
+    let y = y.clamp(0, size.1 as i32 - 1) as u32;
+    pixels[((y * size.0 + x) * 4) as usize + channel]
 }
 
-fn edge_band(a: &[u8], b: &[u8]) -> Vec<bool> {
-    let mut band = vec![false; (PARITY_WIDTH * PARITY_HEIGHT) as usize];
-    for y in 0..PARITY_HEIGHT as i32 {
-        for x in 0..PARITY_WIDTH as i32 {
+fn edge_band(size: (u32, u32), a: &[u8], b: &[u8]) -> Vec<bool> {
+    let mut band = vec![false; (size.0 * size.1) as usize];
+    for y in 0..size.1 as i32 {
+        for x in 0..size.0 as i32 {
             let mut edge = false;
             for pixels in [a, b] {
                 for channel in 0..3 {
@@ -693,7 +704,7 @@ fn edge_band(a: &[u8], b: &[u8]) -> Vec<bool> {
                     let mut low = 255u8;
                     for dy in -1..=1 {
                         for dx in -1..=1 {
-                            let value = channel_at(pixels, x + dx, y + dy, channel);
+                            let value = channel_at(size, pixels, x + dx, y + dy, channel);
                             high = high.max(value);
                             low = low.min(value);
                         }
@@ -704,9 +715,9 @@ fn edge_band(a: &[u8], b: &[u8]) -> Vec<bool> {
             if edge {
                 for dy in -2..=2 {
                     for dx in -2..=2 {
-                        let px = (x + dx).clamp(0, PARITY_WIDTH as i32 - 1) as u32;
-                        let py = (y + dy).clamp(0, PARITY_HEIGHT as i32 - 1) as u32;
-                        band[(py * PARITY_WIDTH + px) as usize] = true;
+                        let px = (x + dx).clamp(0, size.0 as i32 - 1) as u32;
+                        let py = (y + dy).clamp(0, size.1 as i32 - 1) as u32;
+                        band[(py * size.0 + px) as usize] = true;
                     }
                 }
             }
@@ -715,24 +726,23 @@ fn edge_band(a: &[u8], b: &[u8]) -> Vec<bool> {
     band
 }
 
-fn write_png(path: &Path, pixels: &[u8]) {
+fn write_png(size: (u32, u32), path: &Path, pixels: &[u8]) {
     let mut file = std::fs::File::create(path).expect("a PNG file");
-    let mut encoder = png::Encoder::new(&mut file, PARITY_WIDTH, PARITY_HEIGHT);
+    let mut encoder = png::Encoder::new(&mut file, size.0, size.1);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header().expect("a PNG header").write_image_data(pixels).expect("PNG pixels");
 }
 
-fn parity_failure(case: &Case, overlay: &[u8], tsx: &[u8]) -> Option<String> {
-    let name = case.name;
+fn parity_failure(name: &str, tight: bool, size: (u32, u32), overlay: &[u8], tsx: &[u8]) -> Option<String> {
     if let Some(dir) = std::env::var_os("PARITY_DUMP") {
         let dir = PathBuf::from(dir);
         std::fs::create_dir_all(&dir).expect("the dump directory");
-        write_png(&dir.join(format!("{}-overlay.png", name.replace(' ', "_"))), overlay);
-        write_png(&dir.join(format!("{}-tsx.png", name.replace(' ', "_"))), tsx);
+        write_png(size, &dir.join(format!("{}-overlay.png", name.replace(' ', "_"))), overlay);
+        write_png(size, &dir.join(format!("{}-tsx.png", name.replace(' ', "_"))), tsx);
     }
     assert_eq!(overlay.len(), tsx.len(), "{name}");
-    let band = edge_band(overlay, tsx);
+    let band = edge_band(size, overlay, tsx);
     let mut total = 0u64;
     let mut worst = 0u8;
     let mut worst_at = (0, 0);
@@ -743,20 +753,20 @@ fn parity_failure(case: &Case, overlay: &[u8], tsx: &[u8]) -> Option<String> {
             total += u64::from(difference);
             if !band[index] && difference > worst {
                 worst = difference;
-                worst_at = ((index % PARITY_WIDTH as usize) as u32, (index / PARITY_WIDTH as usize) as u32);
+                worst_at = ((index % size.0 as usize) as u32, (index / size.0 as usize) as u32);
             }
             if !band[index] && difference > 12 && offenders.len() < 8 {
                 offenders.push((
-                    (index % PARITY_WIDTH as usize) as u32,
-                    (index / PARITY_WIDTH as usize) as u32,
+                    (index % size.0 as usize) as u32,
+                    (index / size.0 as usize) as u32,
                     a[..3].to_vec(),
                     b[..3].to_vec(),
                 ));
             }
         }
     }
-    let mean = total as f64 / (PARITY_WIDTH * PARITY_HEIGHT * 3) as f64;
-    let limit = if case.tight { 0.1 } else { 1.5 };
+    let mean = total as f64 / (size.0 * size.1 * 3) as f64;
+    let limit = if tight { 0.1 } else { 1.5 };
     if mean > limit {
         return Some(format!("{name}: mean channel difference {mean:.3} over {limit}"));
     }
@@ -780,10 +790,32 @@ fn parity_the_overlay_and_the_exported_tsx_paint_the_same_pixels() {
     for (index, case) in cases.iter().enumerate() {
         let frame = index as u32 * PARITY_SPAN + case.local;
         let tsx = decode_png(&dir.path().join("frames").join(format!("frame-{:05}.png", frame))).2;
-        let overlay = overlay_pixels(dir.path(), &document, frame);
-        failures.extend(parity_failure(case, &overlay, &tsx));
+        let overlay = overlay_pixels(dir.path(), &document, frame, (PARITY_WIDTH, PARITY_HEIGHT));
+        failures.extend(parity_failure(case.name, case.tight, (PARITY_WIDTH, PARITY_HEIGHT), &overlay, &tsx));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn the_parity_fixtures_headline_at_frame_20_paints_where_the_painter_puts_it() {
+    let dir = scratch("parity-fixture");
+    let size = (320, 180);
+    let text = std::fs::read_to_string(fixture("studio/export-parity.studio.json")).expect("the sidecar");
+    let documents = EditDocument::read_sidecar(&text, |_| 30.0).expect("the documents");
+    write_logo(dir.path());
+    std::fs::write(dir.path().join("studio-overlay.tsx"), include_str!("fixtures/studio/export-parity.tsx"))
+        .expect("writes the module");
+    let entry = parity_entry(dir.path(), size, 40);
+    compile_with(&entry, &nsh_motion::CompileOptions::default()).expect("the exported module compiles");
+    let mut job = FramesJob::new(&entry, dir.path().join("frames"));
+    job.frames = Some(FrameRange::new(20, 20).unwrap().into());
+    job.scale = 1.0;
+    job.renderer = Renderer::Cpu;
+    render_frames(&job, |_| {}).expect("renders the frame");
+    let tsx = decode_png(&dir.path().join("frames").join("frame-00020.png")).2;
+    let overlay = overlay_pixels(dir.path(), &documents["main"], 20, size);
+    let failure = parity_failure("export-parity at frame 20", false, size, &overlay, &tsx);
+    assert!(failure.is_none(), "{}", failure.unwrap_or_default());
 }
 
 #[test]

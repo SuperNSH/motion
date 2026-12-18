@@ -2382,15 +2382,7 @@ fn layer_component(
     style.extend([
         format!("left: {left}"),
         format!("top: {top}"),
-        format!(
-            "width: {}",
-            num(layer
-                .text
-                .as_ref()
-                .filter(|_| layer.kind == Kind::Text)
-                .and_then(|text| text.max_width)
-                .map_or(box_width, |max| box_width.min(max)))
-        ),
+        format!("width: {}", num(box_width)),
         format!("height: {}", num(box_height)),
     ]);
     let mut opacity_parts = Vec::new();
@@ -2650,11 +2642,18 @@ fn layer_jsx(
 
 fn text_jsx(layer: &Layer) -> Vec<String> {
     let text = layer.text.as_ref().expect("a text");
-    let mut props = vec![
+    let mut props = Vec::new();
+    // why: the painter lays a text out at its max width inside the layer's own box and transforms that box.
+    if layer.kind == Kind::Text
+        && let Some(max_width) = text.max_width
+    {
+        props.push(format!("width: {}", num(layer.width.min(max_width))));
+    }
+    props.extend([
         format!("fontSize: {}", num(text.font_size)),
         format!("fontFamily: {}", serde_json::to_string(&text.font_family).expect("a family")),
         format!("fontWeight: {}", text.font_weight),
-    ];
+    ]);
     if text.style != FontStyle::Normal {
         props.push(format!("fontStyle: \"{}\"", text.style.name()));
     }
@@ -2667,7 +2666,8 @@ fn text_jsx(layer: &Layer) -> Vec<String> {
     if text.letter_spacing != 0.0 {
         props.push(format!("letterSpacing: {}", num(text.letter_spacing)));
     }
-    props.push(format!("lineHeight: \"{}\"", num(text.line_height)));
+    // why: nsh reads a numeric lineHeight as points (nsh-core's line_height_numbers_are_points), not as a multiple of the font size.
+    props.push(format!("lineHeight: {}", num(text.font_size * text.line_height)));
     props.push(format!("textAlign: \"{}\"", text.align.name()));
     props.push(format!("color: \"{}\"", text.color.hex()));
     if let Some(shadow) = layer.shadow.filter(|_| layer.kind == Kind::Text) {
@@ -3787,7 +3787,7 @@ mod tests {
             "borderWidth: 2,",
             "borderColor: \"#ff8800\",",
             "boxShadow: \"0px 4px 8px #00000040\"",
-            "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
+            "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
             "export function StudioOverlay()",
         ] {
             assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
@@ -3838,7 +3838,7 @@ mod tests {
             "filter: `blur(${3 + (1 - enter()) * 24 + (1 - leave()) * 24}px)`",
             "<View style={{ position: \"absolute\", left: 80 - irisEnter(), top: 30 - irisEnter(), borderRadius: irisEnter(), width: irisEnter() * 2, height: irisEnter() * 2, overflow: \"hidden\" }}>",
             "<View style={{ position: \"absolute\", left: -80 + irisEnter(), top: -30 + irisEnter(), width: 160, height: 60, clipPath: `inset(0 ${(1 - leave()) * 100}% 0 0)` }}>",
-            "<Text style={{ fontSize: 48, fontFamily: \"Inter\", fontWeight: 700, lineHeight: \"1.2\", textAlign: \"left\", color: \"#ffffff\" }}>{\"\"}</Text>",
+            "<Text style={{ fontSize: 48, fontFamily: \"Inter\", fontWeight: 700, lineHeight: 57.600002, textAlign: \"left\", color: \"#ffffff\" }}>{\"\"}</Text>",
         ] {
             assert!(tsx.contains(needle), "{needle:?} is missing from\n{tsx}");
         }

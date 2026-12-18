@@ -2556,12 +2556,16 @@ function componentNames(layers: readonly StudioLayer[]): string[] {
 
 function textJsx(layer: StudioLayer): string {
   const text = layer.text as StudioTextStyle;
-  const props = [`fontSize: ${num(text.fontSize)}`, `fontFamily: ${JSON.stringify(text.fontFamily)}`, `fontWeight: ${text.fontWeight}`];
+  const props: string[] = [];
+  // why: the painter lays a text out at its max width inside the layer's own box and transforms that box.
+  if (layer.kind === "text" && text.maxWidth !== null) props.push(`width: ${num(Math.min(layer.width, text.maxWidth))}`);
+  props.push(`fontSize: ${num(text.fontSize)}`, `fontFamily: ${JSON.stringify(text.fontFamily)}`, `fontWeight: ${text.fontWeight}`);
   if (text.fontStyle !== "normal") props.push(`fontStyle: "${text.fontStyle}"`);
   if (text.textTransform !== "none") props.push(`textTransform: "${text.textTransform}"`);
   if (text.textDecoration !== "none") props.push(`textDecorationLine: "${text.textDecoration}"`);
   if (text.letterSpacing !== 0) props.push(`letterSpacing: ${num(text.letterSpacing)}`);
-  props.push(`lineHeight: "${num(text.lineHeight)}"`);
+  // why: nsh reads a numeric lineHeight as points (nsh-core's line_height_numbers_are_points); f32 operands, as Rust multiplies them.
+  props.push(`lineHeight: ${num(Math.fround(text.fontSize) * Math.fround(text.lineHeight))}`);
   props.push(`textAlign: "${text.align}"`);
   props.push(`color: "${text.color}"`);
   if (layer.shadow !== null && layer.kind === "text") props.push(`textShadow: "${shadowCss(layer.shadow)}"`);
@@ -2824,9 +2828,7 @@ function layerComponent(layer: StudioLayer, name: string, width: number, height:
       }
     }
   }
-  const maxWidth = layer.kind === "text" ? layer.text?.maxWidth ?? null : null;
-  const box =
-    badge ? [] : [`width: ${num(maxWidth === null ? layer.width : Math.min(layer.width, maxWidth))}`, `height: ${num(layer.height)}`];
+  const box = badge ? [] : [`width: ${num(layer.width)}`, `height: ${num(layer.height)}`];
   const style = ["position: \"absolute\"", ...(layer.visible ? [] : ["display: \"none\""]), `left: ${left}`, `top: ${top}`, ...box];
   const opacityParts: string[] = [];
   if (opacity !== "1" || factors.length === 0) opacityParts.push(opacity);

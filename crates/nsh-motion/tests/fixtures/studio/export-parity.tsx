@@ -22,14 +22,14 @@ function Layer_Title_card() {
         position: "absolute",
         left: xAt(frame()),
         top: 20 - (1 - leave()) * (20 + 40),
-        width: 180,
+        width: 200,
         height: 40,
         opacity: opacityAt(frame()) * enter() * Math.max(0, Math.min(1, 2 * leave())),
         transform: `rotate(${rotationAt(frame())}deg)`,
         justifyContent: "center",
       }}
     >
-      <Text style={{ fontSize: 24, fontFamily: "Space Grotesk", fontWeight: 700, fontStyle: "italic", textTransform: "uppercase", textDecorationLine: "underline", letterSpacing: -0.5, lineHeight: "1.1", textAlign: "left", color: "#ffd166", textShadow: "2px 3px 4px #000000aa" }}>{"Parity check"}</Text>
+      <Text style={{ width: 180, fontSize: 24, fontFamily: "Space Grotesk", fontWeight: 700, fontStyle: "italic", textTransform: "uppercase", textDecorationLine: "underline", letterSpacing: -0.5, lineHeight: 26.400002, textAlign: "left", color: "#ffd166", textShadow: "2px 3px 4px #000000aa" }}>{"Parity check"}</Text>
     </View>
   );
 }
@@ -233,7 +233,7 @@ function Layer_Hidden_note() {
         justifyContent: "center",
       }}
     >
-      <Text style={{ fontSize: 14, fontFamily: "Inter", fontWeight: 500, lineHeight: "1.2", textAlign: "right", color: "#ffffff" }}>{"Hidden"}</Text>
+      <Text style={{ fontSize: 14, fontFamily: "Inter", fontWeight: 500, lineHeight: 16.800001, textAlign: "right", color: "#ffffff" }}>{"Hidden"}</Text>
     </View>
   );
 }

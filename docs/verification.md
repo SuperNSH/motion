@@ -336,12 +336,12 @@ Measured 2026-12-18 on `feat/native-studio-final` with nsh 0.10.0. `nsh check` t
 modules and whatever they import) with TypeScript 7's `tsc`; it says nothing about this repository on its own.
 A scratch app inside the repo root (`nsh init`'s shape, the root `nsh.json`'s `resolve.alias`, an `App.tsx`
 importing `nsh-motion`, `tests/fixtures/studio/export-parity.tsx` and every `tsx/native-studio-*` module)
-reported 120 errors: 0 in `tsx/native-studio-*` and the app, 118 in the library's own `tsx/` (15 files:
-`layer.tsx` 61, `effects.tsx` 12, `text.tsx` 7, `path.ts` 6, `blocks.tsx` 5, `captions.tsx` 5, `morph.tsx` 5,
+reported 118 errors: 0 in `tsx/native-studio-*`, the app and `export-parity.tsx` (the Copy TSX output writes
+`lineHeight` as a number of points, the form nsh's `TextStyle` type declares), and 118 in the library's own `tsx/`
+(15 files: `layer.tsx` 61, `effects.tsx` 12, `text.tsx` 7, `path.ts` 6, `blocks.tsx` 5, `captions.tsx` 5, `morph.tsx` 5,
 `animate.tsx` 3, `glossy.tsx` 3, `index.tsx` 3, `three.tsx` 3, `video.tsx` 2, `camera.tsx` 1, `noise.ts` 1,
 `player.tsx` 1), which no gate covers: nsh-motion's compiler bundles that `tsx/` without type-checking, `just
-check` is fmt and clippy, and `nsh test` bundles; and 2 in `export-parity.tsx`, the Copy TSX output, whose
-`lineHeight` is the multiplier string the Rust export writes where nsh's `TextStyle` type declares a number.
+check` is fmt and clippy, and `nsh test` bundles.
 An app that aliases `nsh-motion` to this tree's `tsx/` needs a `tsconfig.json` `compilerOptions.paths` entry
 for it (`"nsh-motion": ["../tsx/index.tsx"]`, beside the `nsh` paths of `.nsh/tsconfig.json`, which it replaces):
 on 0.10.0 `nsh check` does not feed `nsh.json`'s `resolve.alias` to `tsc`, which then fails with `TS2307 Cannot

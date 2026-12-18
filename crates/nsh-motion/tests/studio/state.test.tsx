@@ -2662,7 +2662,7 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
     "transform: `scale(${scaleAt(frame()) * popEnter()})`",
     "const scaleAt = keyframes([{ at: 0, value: 0.8, easing: EASE.spring }, { at: 12, value: 1 }]);",
     "          minWidth: 120,\n          minHeight: 40,\n          backgroundColor: \"#f5b541\",\n          borderRadius: 8,\n          borderWidth: 1,\n          borderColor: \"#00000040\",\n          boxShadow: \"2px 3px 4px #00000080\",\n          padding: 12,\n          justifyContent: \"center\",\n        }}\n      >\n        <Text ",
-    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"NEW\"}</Text>",
+    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"NEW\"}</Text>",
     "const irisEnter = () => enter() * Math.hypot(60, 60);",
     "<View style={{ position: \"absolute\", left: 60 - irisEnter(), top: 60 - irisEnter(), borderRadius: irisEnter(), width: irisEnter() * 2, height: irisEnter() * 2, overflow: \"hidden\" }}>",
     "left: -60 + irisEnter(),\n              top: -60 + irisEnter(),\n              width: 120,\n              height: 120,",
@@ -2670,8 +2670,8 @@ counted("exportStudioTsx mirrors the Rust export for the fixture", () => {
     "<Star fill=\"#34d399\" cx={60} cy={60} outerRadius={60} innerRadius={27} points={5} stroke=\"none\" />",
     "<Arrow fill=\"none\" from={[0, 10]} to={[200, 10]} headLength={24} headAngle={30} stroke=\"#a78bfa\" strokeWidth={4} cap=\"round\" join=\"round\" />",
     "clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`",
-    "<Text style={{ fontSize: 64, fontFamily: \"Space Grotesk\", fontWeight: 700, letterSpacing: -1, lineHeight: \"1.1\", textAlign: \"left\", color: \"#ffffff\" }}>{\"Reel\"}</Text>",
-    "<Text style={{ fontSize: 24, fontFamily: \"JetBrains Mono\", fontWeight: 500, lineHeight: \"1.2\", textAlign: \"left\", color: \"#ffffff\" }}>{\"nsh\"}</Text>",
+    "<Text style={{ fontSize: 64, fontFamily: \"Space Grotesk\", fontWeight: 700, letterSpacing: -1, lineHeight: 70.4, textAlign: \"left\", color: \"#ffffff\" }}>{\"Reel\"}</Text>",
+    "<Text style={{ fontSize: 24, fontFamily: \"JetBrains Mono\", fontWeight: 500, lineHeight: 28.800001, textAlign: \"left\", color: \"#ffffff\" }}>{\"nsh\"}</Text>",
     "        opacity: 0.6,\n",
     "<Sequence from={0} durationInFrames={40} name={\"Title\"}>",
     "<Sequence from={5} durationInFrames={30} name={\"Badge\"}>",
@@ -2776,7 +2776,7 @@ counted("exportStudioTsx nests a layer's two clips as the Rust export does, writ
   for (const needle of [
     "const irisLeave = () => leave() * Math.hypot(60, 20);",
     "const irisLeaveRound = () => { const r = irisLeave(); const m = Math.min(60, 20); return Math.max(0, r <= m ? r : (m * (Math.hypot(60, 20) - r)) / (Math.hypot(60, 20) - m)); };",
-    "        left: 300,\n        top: 700,\n        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View\n          style={{\n            minWidth: 120,\n            minHeight: 40,\n            backgroundColor: \"#f5b541\",\n            borderRadius: 8,\n            borderWidth: 1,\n            borderColor: \"#00000040\",\n            boxShadow: \"2px 3px 4px #00000080\",\n            padding: 12,\n            justifyContent: \"center\",\n          }}\n        >\n          <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"Both\"}</Text>\n        </View>\n      </View>\n    </View>\n",
+    "        left: 300,\n        top: 700,\n        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View style={{ position: \"absolute\", left: 0, top: 0, width: \"100%\", height: \"100%\", clipPath: `inset(${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px ${20 - Math.min(20, irisLeave())}px ${60 - Math.min(60, irisLeave())}px round ${irisLeaveRound()}px)` }}>\n        <View\n          style={{\n            minWidth: 120,\n            minHeight: 40,\n            backgroundColor: \"#f5b541\",\n            borderRadius: 8,\n            borderWidth: 1,\n            borderColor: \"#00000040\",\n            boxShadow: \"2px 3px 4px #00000080\",\n            padding: 12,\n            justifyContent: \"center\",\n          }}\n        >\n          <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"Both\"}</Text>\n        </View>\n      </View>\n    </View>\n",
   ]) {
     check(bothBadge).toContain(needle);
   }
@@ -2784,7 +2784,7 @@ counted("exportStudioTsx nests a layer's two clips as the Rust export does, writ
   check([singleBadge.match(/<View/g)?.length, singleBadge.match(/clipPath:/g)?.length]).toEqual([2, 1]);
   check(singleBadge).toContain("        clipPath: `inset(0 ${(1 - enter()) * 100}% 0 0)`,\n      }}\n    >\n      <View\n        style={{\n          minWidth: 120,\n");
   const hollow = component(S.exportStudioTsx(withLayers([{ ...clipBadge, id: "hollow", name: "Hollow", text: { ...(clipBadge.text as S.StudioTextStyle), text: "" }, transitionIn: null, transitionOut: null }])), "Layer_Hollow");
-  check(hollow).toContain("        top: 700,\n      }}\n    >\n      <View\n        style={{\n          minWidth: 120,\n          minHeight: 40,\n          justifyContent: \"center\",\n        }}\n      >\n        <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"\"}</Text>\n");
+  check(hollow).toContain("        top: 700,\n      }}\n    >\n      <View\n        style={{\n          minWidth: 120,\n          minHeight: 40,\n          justifyContent: \"center\",\n        }}\n      >\n        <Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"\"}</Text>\n");
   check([hollow.includes("backgroundColor"), hollow.includes("padding"), hollow.includes("const frame")]).toEqual([false, false, false]);
   const linear = S.exportStudioTsx(withLayers([layer("lin", "text", { keyframes: { x: [{ frame: 0, value: 1, easing: "linear" }] } })]));
   check([linear.includes("const EASE = {"), linear.includes("left: xAt(frame())"), linear.includes("EASE.")]).toEqual([true, true, false]);
@@ -2825,13 +2825,13 @@ counted("exportStudioTsx names components from the layer names, keeps hidden lay
     "borderColor: \"#ff8800\",",
     "boxShadow: \"0px 4px 8px #00000040\"",
     "textShadow: \"2px 3px 6px #000000aa\"",
-    "<Text style={{ fontSize: 48, fontFamily: \"Inter\", fontWeight: 700, lineHeight: \"1.2\", textAlign: \"left\", color: \"#ffffff\", textShadow: \"2px 3px 6px #000000aa\" }}>{\"Hi\\nthere\"}</Text>",
-    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: \"1.2\", textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
+    "<Text style={{ fontSize: 48, fontFamily: \"Inter\", fontWeight: 700, lineHeight: 57.600002, textAlign: \"left\", color: \"#ffffff\", textShadow: \"2px 3px 6px #000000aa\" }}>{\"Hi\\nthere\"}</Text>",
+    "<Text style={{ fontSize: 20, fontFamily: \"Inter\", fontWeight: 600, lineHeight: 24, textAlign: \"center\", color: \"#0b0d11\" }}>{\"New\"}</Text>",
     "          minWidth: 360,\n          minHeight: 56,\n          backgroundColor: \"#ffffff\",\n          borderRadius: 8,\n",
     "          padding: 16,\n          justifyContent: \"center\",\n        }}\n      >\n        <Text ",
     "textAlign: \"left\", color: \"#0b0d11\" }}>{\"Left\"}</Text>",
     "        display: \"none\",\n        left: 0,\n",
-    "<Text style={{ fontSize: 33, fontFamily: \"Inter\", fontWeight: 700, letterSpacing: 0.1, lineHeight: \"1.15\", textAlign: \"left\", color: \"#ffffff\" }}>{\"x\"}</Text>",
+    "<Text style={{ fontSize: 33, fontFamily: \"Inter\", fontWeight: 700, letterSpacing: 0.1, lineHeight: 37.95, textAlign: \"left\", color: \"#ffffff\" }}>{\"x\"}</Text>",
     "        left: 0.1,\n        top: 0,\n        width: 0.0000001,\n        height: 16777216,\n",
     "export function StudioOverlay",
   ]) {
@@ -2873,13 +2873,13 @@ counted("exportStudioTsx carries the superset fields the way Rust's layer_compon
     'fontStyle: "italic", ',
     'textTransform: "uppercase", ',
     'textDecorationLine: "line-through", ',
-    "width: 100,",
+    "<Text style={{ width: 100, fontSize: 36, fontFamily: \"Inter\", fontWeight: 700,",
     "maxWidth: 40,",
     "padding: 12,",
   ]) {
     check(tsx).toContain(needle);
   }
-  check(tsx).not.toContain("width: 200,");
+  check(tsx).toContain("width: 200,\n        height: 60,");
   const plain = S.exportStudioTsx(stateOf(sidecarOf({ layers: [WEB_TEXT, { ...WEB_RECT, id: "plain" }] })));
   check([plain.includes("mixBlendMode"), plain.includes("backdropFilter"), plain.includes("backgroundImage"), plain.includes("filter:"), plain.includes("fontStyle"), plain.includes("<Img")]).toEqual([false, false, false, false, false, false]);
   const onlyTransitionBlur = S.exportStudioTsx(stateOf(sidecarOf({ layers: [{ ...WEB_RECT, id: "wiped", transitionIn: { kind: "blur", duration: 6, easing: "linear" } }] })));
