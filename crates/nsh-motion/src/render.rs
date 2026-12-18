@@ -1525,8 +1525,9 @@ fn run_pass(config: RunConfig, events: Sender<Event>) -> Result<RunOutcome, Erro
                         Task::Blend { sink, index: frame, key, parts, total, on_gpu }
                     }
                 };
-                lanes.dispatch(lane, task, &failures, &config.cancel)?;
+                // why: a lane may report its frame written at once, so the total is announced before the frame is dispatched.
                 let _ = events.send(Event::Stepped { frame, total: total_to_paint });
+                lanes.dispatch(lane, task, &failures, &config.cancel)?;
             }
             Ok(())
         })();
