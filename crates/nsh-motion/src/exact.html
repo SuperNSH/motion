@@ -445,7 +445,7 @@
         </div>
         <div id="panel-qa" class="panel" role="tabpanel" hidden>
           <section class="card qa-check">
-            <div class="card-head"><h3>Check</h3><span id="qa-state" class="status"></span><button class="btn mini" type="button" id="qa-options-toggle" aria-expanded="false" aria-controls="qa-options qa-filters" title="Show or hide the check options and filters" hidden>Options</button></div>
+            <div class="card-head"><h3>Check</h3><span id="qa-state" class="status"></span></div>
             <div class="qa-options" id="qa-options">
               <label class="f inline">Every
                 <select id="qa-every">
@@ -487,6 +487,7 @@
                 <option value="other">Other</option>
               </select>
             </div>
+            <div id="qa-run-note" class="qa-run-note" hidden></div>
             <div id="qa-findings" class="qa-findings" title="Findings are grouped by node and problem. Click one to seek to its frame and highlight the node."></div>
           </section>
           <section class="card qa-export">

@@ -202,7 +202,7 @@ function relayoutTimeline() {
     clip.style.width = Math.max(4, layer.duration * ppf) + "px";
     fitClipName(clip);
     row.querySelectorAll(".keyframe-diamond").forEach((node) => {
-      node.style.left = (layer.from + Number(node.getAttribute("frame"))) * ppf + "px";
+      node.style.left = diamondLeft(layer, Number(node.getAttribute("frame")), ppf);
     });
   });
   tl.querySelectorAll(".tl-bar.from-tsx, .tl-bar.snd").forEach((bar) => {
@@ -315,12 +315,14 @@ function studioRow(layer) {
   const eye = iconButton("icon-btn", "eye", "");
   eye.addEventListener("click", (event) => {
     event.stopPropagation();
-    toggleLayerField(layer.id, "visible", layer.visible === false);
+    const live = layerById(layer.id);
+    if (live) toggleLayerField(live.id, "visible", live.visible === false);
   });
   const lock = iconButton("icon-btn", "unlock", "");
   lock.addEventListener("click", (event) => {
     event.stopPropagation();
-    toggleLayerField(layer.id, "locked", !layer.locked);
+    const live = layerById(layer.id);
+    if (live) toggleLayerField(live.id, "locked", !live.locked);
   });
   label.append(eye, lock);
   label.addEventListener("click", (event) => {
@@ -332,7 +334,8 @@ function studioRow(layer) {
   label.addEventListener("dblclick", (event) => {
     if (event.target.closest(".icon-btn")) return;
     event.stopPropagation();
-    renameInline(name, layer.name, (value) => renameLayer(layer.id, value));
+    const live = layerById(layer.id);
+    if (live) renameInline(name, live.name, (value) => renameLayer(live.id, value));
   });
   label.addEventListener("contextmenu", (event) => showLayerMenu(event, layer.id));
   row.appendChild(label);
@@ -405,6 +408,8 @@ function updateStudioRow(row, layer) {
   if (nameNode && !nameNode.querySelector("input")) {
     const label = layer.name + (studio.copiedFromTsx && studio.copiedFromTsx.has(layer.id) ? "  (copy)" : "");
     if (nameNode.textContent !== label) nameNode.textContent = label;
+    const title = layer.name + ": double-click to rename";
+    if (nameNode.title !== title) nameNode.title = title;
   }
   const time = row.querySelector(".tl-label .time");
   if (time) time.textContent = (layer.from / fps()).toFixed(2) + "s · " + layer.duration + "f";
@@ -571,6 +576,10 @@ function snapCandidates(excludeId) {
   return candidates;
 }
 
+function diamondLeft(layer, frame, ppf) {
+  return Math.max(5.5 * Math.SQRT2, (layer.from + frame) * ppf) + "px";
+}
+
 function syncKeyframeLanes(row, layer) {
   const container = row.querySelector(".keyframes");
   const selected = sel.ids.includes(layer.id);
@@ -621,7 +630,7 @@ function syncKeyframeLanes(row, layer) {
       }
       diamond.dataset.index = String(index);
       diamond.setAttribute("frame", String(kf.frame));
-      diamond.style.left = (layer.from + kf.frame) * pxPerFrame() + "px";
+      diamond.style.left = diamondLeft(layer, kf.frame, pxPerFrame());
       diamond.style.setProperty("--kf", KEYFRAME_COLORS[prop]);
       diamond.classList.toggle("on-playhead", kf.frame + layer.from === app.frame);
       diamond.classList.toggle("active", isActiveDiamond(layer.id, prop, index));
@@ -961,7 +970,7 @@ function diamondMove(event) {
     const kf = sorted[index];
     if (!kf) return;
     node.setAttribute("frame", String(kf.frame));
-    node.style.left = (layer.from + kf.frame) * ppf + "px";
+    node.style.left = diamondLeft(layer, kf.frame, ppf);
     node.classList.toggle("on-playhead", kf.frame + layer.from === app.frame);
   });
   showKfTooltip(event, g.prop, value, layer.from + frame);
@@ -1171,7 +1180,7 @@ function syncMarkers(force) {
   markers().forEach((marker) => {
     const node = element("div", "marker" + (marker.frame === app.frame ? " active" : ""));
     node.dataset.frame = String(marker.frame);
-    node.style.left = marker.frame * ppf + "px";
+    node.style.left = Math.max(6, marker.frame * ppf) + "px";
     node.title = (marker.label ? marker.label + " · " : "") + "frame " + marker.frame;
     const label = element("span", "marker-label", marker.label || "");
     node.appendChild(label);
@@ -1348,8 +1357,11 @@ function loadTimeline() {
     app.timelineStale = 0;
     app.timelineLoaded = true;
     if (timeline === null) {
+      app.defaults = schemaDefaults(c);
       app.tracks = [];
       app.tracksHasSound = false;
+      syncValues();
+      syncFormWithState();
       updateTransport();
       renderTimeline();
       ensureFrame();
@@ -1366,7 +1378,12 @@ function loadTimeline() {
     renderTimeline();
     ensureFrame();
   }, () => {
-    if (app.timelineKey === key) app.timelineKey = null;
+    if (app.timelineKey === key) {
+      app.timelineKey = null;
+      app.defaults = schemaDefaults(c);
+      syncValues();
+      syncFormWithState();
+    }
     app.timelineLoaded = true;
     ensureFrame();
   });

@@ -177,6 +177,29 @@ fn serves_the_page_and_the_state_with_the_security_headers() {
     let html = String::from_utf8_lossy(&page.body);
     assert!(html.contains("<!doctype html>"));
     assert!(html.contains("definition.multiline"), "multiline strings get a textarea");
+    assert!(
+        html.contains("if (target) target.name = uniqueName(doc, name, target.id);")
+            && html.contains("Array.from(stem).slice(0, 80 - tail.length).join(\"\") + tail"),
+        "a rename never collides with another layer's name"
+    );
+    assert!(
+        html.contains("#panel-qa { display: flex; flex-direction: column; gap: 8px; overflow: auto;")
+            && html.contains("#panel-qa > .qa-check { flex: 1 0 auto; }")
+            && html.contains("min-height: 140px;")
+            && html.contains(".qa-progress { flex: none; height: 4px;"),
+        "the QA panel scrolls as a whole and keeps a finding card and its progress bar visible"
+    );
+    assert!(
+        html.contains("node.style.left = Math.max(6, marker.frame * ppf) + \"px\";")
+            && html.contains("return Math.max(5.5 * Math.SQRT2, (layer.from + frame) * ppf) + \"px\";"),
+        "a marker or keyframe at frame 0 stays clear of the label column"
+    );
+    assert!(
+        html.contains("row.sync(value === undefined ? row.default : value);")
+            && html.contains("row.default = definition.default;")
+            && html.contains("app.defaults = schemaDefaults(c);"),
+        "a props field shows its schema default until a value is set"
+    );
     for hook in [
         "function resetLayers",
         "track.sound === true",
@@ -235,7 +258,7 @@ fn the_studio_page_carries_the_round_7_fixes() {
     for hook in [
         "occupied.has(other)",
         "max-height: 30%",
-        "min-height: 48px",
+        "min-height: 140px",
         "slice(0, slash + 1)) + studio.state.saved.relative",
         "function withFocusedSync",
         "Stop alpha",
@@ -283,9 +306,6 @@ fn the_studio_page_carries_the_round_8_fixes() {
         "label: \"Inner radius\"",
         "label: \"Head angle\"",
         "class=\"field-hint\"",
-        "id=\"qa-options-toggle\"",
-        "function syncQaCompact",
-        ".qa-check.compact:not(.expanded) .qa-options",
         "max-height: 30%",
         "[data-kind=\"image\"] [data-section=\"transform\"]",
         "id=\"f-src-choose\"",
@@ -326,6 +346,35 @@ fn the_studio_page_carries_the_round_9_fixes() {
 }
 
 #[test]
+fn the_studio_page_carries_the_round_12_fixes() {
+    let dir = scratch("round-12");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hooks = [
+        "const live = layerById(layer.id); if (live) renameInline(name, live.name, (value) => renameLayer(live.id, value));",
+        "if (live) toggleLayerField(live.id, \"visible\", live.visible === false);",
+        "if (live) toggleLayerField(live.id, \"locked\", !live.locked);",
+        "const title = layer.name + \": double-click to rename\"; if (nameNode.title !== title) nameNode.title = title;",
+        "container.textContent = current; if (commit && (value || (options && options.allowEmpty)) && value !== current) done(value);",
+        "const stem = Array.from(base).slice(0, 80).join(\"\");",
+        "const capped = (tail) => Array.from(stem).slice(0, 80 - tail.length).join(\"\") + tail;",
+        "if (layer) { clearStickyStatus(); setStatus(\"Logo uses \" + images[0].path + \". Pick another file in the inspector.\", \"ok\"); }",
+        "if (!layer) return; clearStickyStatus(); setStatus(src ?",
+        "if (value && value !== layer.name) renameLayer(layer.id, value); else name.value = layer.name;",
+    ];
+    let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
+    assert!(missing.is_empty(), "the page needs {missing:?}");
+    assert_eq!(
+        flat.matches("renameInline(name, layer.name, (value) => renameLayer(layer.id, value));").count(),
+        1,
+        "only the Layers tab, which rebuilds its rows, renames from the name captured at row creation"
+    );
+    assert!(!flat.contains("base.slice(0, 80)"), "a name is capped at code points, never inside a surrogate pair");
+    server.shutdown();
+}
+
+#[test]
 fn frame_five_is_the_render_still_of_frame_five() {
     let dir = scratch("frame");
     let entry = entry_in(dir.path());
@@ -342,6 +391,98 @@ fn frame_five_is_the_render_still_of_frame_five() {
 
     let first = decode_png(&get(port, &format!("/frame/{version}/{COMPOSITION}/0.png?scale=0.5")).body);
     assert_ne!(first.2, pixels, "the picture moves: frame 0 and frame 5 differ");
+    server.shutdown();
+}
+
+#[test]
+fn the_studio_page_carries_the_round_13_fixes() {
+    let dir = scratch("round-13");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hooks = [
+        "return !!layer && layer.kind === \"image\" && !layer.src;",
+        "const placeholders = sameComposition ? studio.doc.layers.map((layer, index) => [index, layer]).filter(([, layer]) => isImagePlaceholder(layer)) : [];",
+        "if (!studio.doc.layers.some((other) => other.id === layer.id)) studio.doc.layers.splice(index, 0, layer);",
+        "const posted = studio.doc.layers.filter((layer) => !isImagePlaceholder(layer));",
+        "const layer = match ? posted[Number(match[1])] : null;",
+        "id=\"qa-run-note\"",
+        "runNote.appendChild(progress);",
+        ".qa-run-note:not([hidden]) { flex: none; display: grid; gap: 6px; }",
+        ".finding .msg-text { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; min-width: 0; flex: 1 1 160px; }",
+        "text.title = group.message;",
+        "node.title = node.textContent;",
+    ];
+    let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
+    assert!(missing.is_empty(), "the page needs {missing:?}");
+    assert!(
+        !flat.contains("&& !!studio.provisional && studio.provisional.id === layer.id;"),
+        "an image layer with an empty src is never posted, whatever the provisional layer is"
+    );
+    server.shutdown();
+}
+
+#[test]
+fn the_studio_page_carries_the_round_14_fixes() {
+    let dir = scratch("round-14");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hooks = [
+        "const MISSING_IMAGE_ERROR = /^layers\\[(\\d+)\\]\\.src\\b/;",
+        "if (MISSING_IMAGE_ERROR.test(message)) studio.refusedStatus = message;",
+        "const gone = next === null && stickyIsStudioError();",
+        "return text === studio.refusedStatus || text.replace(/ \\(composition .*\\)$/, \"\") === studio.state.studioError;",
+        "if (previous === next && !gone) return;",
+        "showFieldError(input, null); refusedFields.delete(input); studio.refusedStatus = null;",
+        "if (app.stickyStatus && !sticky) return;",
+    ];
+    let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
+    assert!(missing.is_empty(), "the page needs {missing:?}");
+    assert!(
+        !flat.contains("if (previous && $(\"status\").textContent === previous) clearStickyStatus();"),
+        "a sticky left by a refused edit clears once the poll reports its error gone, with or without the server's composition suffix"
+    );
+    server.shutdown();
+}
+
+#[test]
+fn the_studio_page_carries_the_round_15_fixes() {
+    let dir = scratch("round-15");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hooks = [
+        "const newer = studio.pending;",
+        "if (newer) { studio.pending = newer; scheduleEdits(); }",
+        "function scheduleEdits() { if (studio.scheduled) return; studio.scheduled = true; requestAnimationFrame(() => { studio.scheduled = false; postEdits(); }); }",
+        "if (refused.markers && !sameJson(refused.markers, confirmedMarkers)) studio.doc.markers = copyObject(confirmedMarkers);",
+    ];
+    let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
+    assert!(missing.is_empty(), "the page needs {missing:?}");
+    assert!(
+        !flat.contains("function rollbackEdits(message, refused) { studio.pending = null; studio.scheduled = false;"),
+        "a rollback keeps the edit made after the refused payload was built and posts it on its own"
+    );
+    server.shutdown();
+}
+
+#[test]
+fn the_studio_page_carries_the_round_16_fixes() {
+    let dir = scratch("round-16");
+    let (server, _version) = start(&entry_in(dir.path()));
+    let html = String::from_utf8_lossy(&get(server.port(), "/").body).into_owned();
+    let flat = html.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hooks = [
+        "src: \"f-src-field\",",
+        "input = field && (field.tagName === \"INPUT\" || match[6] === \"src\" ? field : field.querySelector(\"input\") || field);",
+    ];
+    let missing: Vec<&str> = hooks.iter().copied().filter(|hook| !flat.contains(*hook)).collect();
+    assert!(missing.is_empty(), "the page needs {missing:?}");
+    assert!(
+        !flat.contains("src: \"f-src-search\""),
+        "a refused src error lands on the File field's container, the one note the poll's missing-image error writes and its clear removes"
+    );
     server.shutdown();
 }
 

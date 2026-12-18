@@ -26,7 +26,7 @@ const FIELD_INPUTS = {
   align: "f-align", color: "f-color-hex", fill: "f-fill-hex", stroke: "f-stroke-hex", strokeWidth: "f-strokeWidth", radius: "f-radius", padding: "f-padding",
   shadow: "f-shadowBlur", x: "f-x", y: "f-y", width: "f-width", height: "f-height", rotation: "f-rotation", opacity: "f-opacity", scale: "f-scale", from: "f-from", duration: "f-duration",
   transitionIn: "f-transitionIn", transitionOut: "f-transitionOut", shape: "f-shape", blend: "f-blend", blur: "f-blur", fontStyle: "f-fontStyle", textTransform: "f-textTransform",
-  textDecoration: "f-textDecoration", maxWidth: "f-maxWidth", starPoints: "f-starPoints", starInner: "f-starInner", headLength: "f-headLength", headAngle: "f-headAngle", src: "f-src-search",
+  textDecoration: "f-textDecoration", maxWidth: "f-maxWidth", starPoints: "f-starPoints", starInner: "f-starInner", headLength: "f-headLength", headAngle: "f-headAngle", src: "f-src-field",
   fit: "f-fit", backdropBlur: "f-backdropBlur", keyframes: "kf-x"
 };
 
@@ -549,7 +549,10 @@ function setupEditForm() {
   const name = $("f-name");
   name.addEventListener("change", () => {
     const layer = primaryLayer();
-    if (layer) renameLayer(layer.id, name.value.trim() || layer.name);
+    if (!layer) return;
+    const value = name.value.trim();
+    if (value && value !== layer.name) renameLayer(layer.id, value);
+    else name.value = layer.name;
   });
   $("f-visible").addEventListener("click", () => {
     const layer = primaryLayer();
@@ -662,7 +665,7 @@ function renameLayer(id, name) {
   if (!layer || !name || name === layer.name) return;
   studio.mutate("Rename", (doc) => {
     const target = doc.layers.find((item) => item.id === id);
-    if (target) target.name = name.slice(0, 80);
+    if (target) target.name = uniqueName(doc, name, target.id);
   }, studio.beginGesture("rename"));
 }
 
@@ -677,8 +680,8 @@ function renameInline(container, current, done, options) {
   input.select();
   const finish = (commit) => {
     const value = input.value.trim();
+    container.textContent = current;
     if (commit && (value || (options && options.allowEmpty)) && value !== current) done(value);
-    else container.textContent = current;
   };
   input.addEventListener("keydown", (event) => {
     if (event.key === "Enter") { event.preventDefault(); input.blur(); }
@@ -1179,31 +1182,20 @@ function filteredFindings() {
   return check.findings.filter((finding) => (!severity || finding.severity === severity) && (!category || findingCategory(finding) === category));
 }
 
-const QA_COMPACT_HEIGHT = 170;
-const qaOptions = { expanded: storedFlag("studio.qa-options", false) };
-
-function syncQaCompact() {
-  const card = document.querySelector("#panel-qa .qa-check");
-  const toggle = $("qa-options-toggle");
-  const compact = card.clientHeight > 0 && card.clientHeight < QA_COMPACT_HEIGHT;
-  card.classList.toggle("compact", compact);
-  card.classList.toggle("expanded", compact && qaOptions.expanded);
-  toggle.hidden = !compact;
-  toggle.setAttribute("aria-expanded", String(compact && qaOptions.expanded));
-}
-
 function renderFindings() {
-  syncQaCompact();
   const list = $("qa-findings");
+  const runNote = $("qa-run-note");
   const busy = checkBusy();
+  runNote.textContent = "";
+  runNote.hidden = !busy;
   list.textContent = "";
   if (busy) {
     const progress = element("div", "qa-progress");
     const bar = element("i");
     bar.style.width = "40%";
     progress.appendChild(bar);
-    list.appendChild(progress);
-    list.appendChild(element("p", "note", "Checking " + (check.composition || "") + "… " + (check.findings.length ? "Showing the previous result until the new one lands." : "")));
+    runNote.appendChild(progress);
+    runNote.appendChild(element("p", "note", "Checking " + (check.composition || "") + "… " + (check.findings.length ? "Showing the previous result until the new one lands." : "")));
   }
   if (check.state === "done" && !check.findings.length) {
     list.appendChild(element("p", "note", "No findings."));
@@ -1226,10 +1218,14 @@ function renderFindings() {
     head.appendChild(element("span", "sev " + group.severity));
     const msg = element("span", "msg");
     msg.appendChild(element("span", "sev-label " + group.severity, group.severity));
-    msg.appendChild(document.createTextNode(group.message));
+    const text = element("span", "msg-text", group.message);
+    text.title = group.message;
+    msg.appendChild(text);
     head.appendChild(msg);
     head.appendChild(element("span", "where", group.first === Infinity ? "" : "frames " + group.first + "–" + group.last));
-    head.appendChild(element("span", "node", group.node || "frame"));
+    const node = element("span", "node", group.node || "frame");
+    node.title = node.textContent;
+    head.appendChild(node);
     head.appendChild(element("span", "count", group.count + (expanded ? " ▾" : " ▸")));
     head.addEventListener("click", () => {
       jumpToFinding(group.items[0]);
@@ -1596,7 +1592,9 @@ function syncFormWithState() {
 
 function refreshFormControls() {
   document.querySelectorAll("#props-form .field").forEach((row) => {
-    if (row.sync) row.sync(valueAt(JSON.parse(row.dataset.path)));
+    if (!row.sync) return;
+    const value = valueAt(JSON.parse(row.dataset.path));
+    row.sync(value === undefined ? row.default : value);
   });
 }
 
@@ -1672,6 +1670,7 @@ function fieldRow(name, definition, path) {
   if (value === undefined) value = definition.default;
   const control = controlFor(definition, value, path, humanize(name));
   row.sync = control.sync;
+  row.default = definition.default;
   row.appendChild(control.node);
   return row;
 }

@@ -923,11 +923,14 @@ function pasteClipboard() {
 
 function uniqueName(doc, base, exceptId) {
   const names = new Set(doc.layers.filter((layer) => layer.id !== exceptId).map((layer) => layer.name));
-  if (!names.has(base)) return base;
+  const stem = Array.from(base).slice(0, 80).join("");
+  const capped = (tail) => Array.from(stem).slice(0, 80 - tail.length).join("") + tail;
+  if (!names.has(stem)) return stem;
   for (let n = 2; n < 1000; n++) {
-    if (!names.has(base + " " + n)) return base + " " + n;
+    const name = capped(" " + n);
+    if (!names.has(name)) return name;
   }
-  return base + " " + Date.now();
+  return capped(" " + Date.now());
 }
 
 const ALIGN_LABELS = { left: "Align left", right: "Align right", top: "Align top", bottom: "Align bottom", "center-h": "Centre horizontally", "center-v": "Centre vertically" };

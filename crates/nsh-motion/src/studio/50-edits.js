@@ -1,6 +1,7 @@
 const MAX_EDITS_BYTES = 2 * 1024 * 1024 - 4096;
 const NUDGE_RESET_MS = 500;
 const WIRE_DEFAULTS = { blend: "normal", blur: 0, backdropBlur: 0, fontStyle: "normal", textTransform: "none", textDecoration: "none", starPoints: 5, starInner: 0.45, headLength: 24, headAngle: 30, fit: "fill" };
+const MISSING_IMAGE_ERROR = /^layers\[(\d+)\]\.src\b/;
 const refusedFields = new Set();
 
 const studio = {
@@ -18,6 +19,7 @@ const studio = {
   copiedFromTsx: null,
   lastPost: null,
   docComposition: null,
+  refusedStatus: null,
   load: null
 };
 
@@ -132,7 +134,10 @@ function addPreset(group, preset) {
         return;
       }
       const layer = addLayer("image", preset.box(c), Object.assign(preset.fields(c), { src: images[0].path }));
-      if (layer) setStatus("Logo uses " + images[0].path + ". Pick another file in the inspector.", "");
+      if (layer) {
+        clearStickyStatus();
+        setStatus("Logo uses " + images[0].path + ". Pick another file in the inspector.", "ok");
+      }
     });
     return;
   }
@@ -160,6 +165,7 @@ function addImageLayer() {
     const src = images[0] ? images[0].path : "";
     const layer = addLayer("image", box, { src, fit: "contain" }, !src);
     if (!layer) return;
+    clearStickyStatus();
     setStatus(src ? layer.name + " uses " + src + ". Pick another file in the inspector." : "No images in the project yet. Add png, jpg, webp or gif files next to the entry, then Refresh the list.", src ? "ok" : "");
   });
 }
@@ -207,7 +213,7 @@ function splitLayerDocument(id, frame) {
   const cut = frame - source.from;
   const right = copyObject(source);
   right.id = newLayerId();
-  right.name = uniqueName(studio.doc, source.name.replace(/ \d+$/, "")).slice(0, 80);
+  right.name = uniqueName(studio.doc, source.name.replace(/ \d+$/, ""));
   right.from = frame;
   right.duration = source.from + source.duration - frame;
   right.transitionIn = null;
@@ -262,7 +268,7 @@ function wireDocument(doc) {
 }
 
 function isImagePlaceholder(layer) {
-  return !!layer && layer.kind === "image" && !layer.src && !!studio.provisional && studio.provisional.id === layer.id;
+  return !!layer && layer.kind === "image" && !layer.src;
 }
 
 studio.beginGesture = (prefix) => prefix + ":" + (++studio.serial);
@@ -288,13 +294,7 @@ studio.mutate = (label, mutate, coalesce) => {
   }
   mutate(studio.doc);
   studio.pending = { label, coalesce: coalesce || null, composition: studio.docComposition };
-  if (!studio.scheduled) {
-    studio.scheduled = true;
-    requestAnimationFrame(() => {
-      studio.scheduled = false;
-      postEdits();
-    });
-  }
+  scheduleEdits();
   afterEdit();
 };
 studio.endGesture = (key) => {
@@ -364,6 +364,15 @@ function flushEdits() {
   }
 }
 
+function scheduleEdits() {
+  if (studio.scheduled) return;
+  studio.scheduled = true;
+  requestAnimationFrame(() => {
+    studio.scheduled = false;
+    postEdits();
+  });
+}
+
 function editPayload(pending, composition, doc) {
   return JSON.stringify({ composition, document: wireDocument(doc), label: pending.label, coalesce: pending.coalesce });
 }
@@ -411,6 +420,8 @@ function postEdits() {
 }
 
 function rollbackEdits(message, refused) {
+  // why: an edit made while the refused post was in flight is not in its payload, so it gets its own post afterwards
+  const newer = studio.pending;
   studio.pending = null;
   studio.scheduled = false;
   studio.lastPost = null;
@@ -432,9 +443,14 @@ function rollbackEdits(message, refused) {
   if (activeDiamond && !layerById(activeDiamond.id)) setActiveDiamond(null);
   detectRefusedFeature(message);
   setStatus(message, "bad", true);
+  if (MISSING_IMAGE_ERROR.test(message)) studio.refusedStatus = message;
   logClientError(message);
   afterEdit();
   markRefusedField(message, refused);
+  if (newer) {
+    studio.pending = newer;
+    scheduleEdits();
+  }
 }
 
 function detectRefusedFeature(message) {
@@ -459,7 +475,8 @@ function markRefusedField(message, refused) {
     input = table.querySelector('[data-field="' + field + '"][data-row="' + (match[3] || "0") + '"]') || table.querySelector('[data-field="' + field + '"]');
   } else {
     const field = $(FIELD_INPUTS[match[6]] || "f-" + match[6]);
-    input = field && (field.tagName === "INPUT" ? field : field.querySelector("input") || field);
+    // why: the poll's missing-image error keys the File field's note by the container, so a refused src error lands on the same element
+    input = field && (field.tagName === "INPUT" || match[6] === "src" ? field : field.querySelector("input") || field);
   }
   if (!input || sel.primary !== layer.id) return;
   showFieldError(input, message);
@@ -469,8 +486,9 @@ function markRefusedField(message, refused) {
 }
 
 function missingImageLayer() {
-  const match = studio.state && studio.state.studioError ? /^layers\[(\d+)\]\.src\b/.exec(studio.state.studioError) : null;
-  const layer = match ? studio.doc.layers[Number(match[1])] : null;
+  const match = studio.state && studio.state.studioError ? MISSING_IMAGE_ERROR.exec(studio.state.studioError) : null;
+  const posted = studio.doc.layers.filter((layer) => !isImagePlaceholder(layer));
+  const layer = match ? posted[Number(match[1])] : null;
   return layer && layer.kind === "image" ? layer : null;
 }
 
@@ -480,12 +498,27 @@ function markStudioError() {
   else showFieldError($("f-src-field"), null);
 }
 
+// why: the server suffixes a refused edit's message with " (composition id)", which its polled studioError lacks
+function stickyIsStudioError() {
+  if (!app.stickyStatus) return false;
+  const text = $("status").textContent;
+  return text === studio.refusedStatus || text.replace(/ \(composition .*\)$/, "") === studio.state.studioError;
+}
+
 function syncStudioError(error) {
   const next = error || null;
-  if (!studio.state || studio.state.studioError === next) return;
+  if (!studio.state) return;
   const previous = studio.state.studioError;
+  const gone = next === null && stickyIsStudioError();
+  if (previous === next && !gone) return;
   studio.state.studioError = next;
-  if (previous && $("status").textContent === previous) clearStickyStatus();
+  if (gone) {
+    clearStickyStatus();
+    const input = $(FIELD_INPUTS.src);
+    showFieldError(input, null);
+    refusedFields.delete(input);
+    studio.refusedStatus = null;
+  }
   if (next) setStatus(next, "bad", true);
   clearFrameCache();
   ensureFrame();
@@ -540,6 +573,9 @@ function applyEdits(state, replace, posted) {
     return;
   }
   const previousVersion = editsVersion();
+  const sameComposition = studio.docComposition === state.composition;
+  // why: an image layer without a src never reaches the server, so a full reply must keep the client's placeholders
+  const placeholders = sameComposition ? studio.doc.layers.map((layer, index) => [index, layer]).filter(([, layer]) => isImagePlaceholder(layer)) : [];
   studio.state = state;
   studio.docComposition = state.composition;
   studio.measured = state.measured && typeof state.measured === "object" ? state.measured : {};
@@ -547,6 +583,9 @@ function applyEdits(state, replace, posted) {
   if (!posted) studio.lastPost = null;
   if (replace || !studio.doc.layers.length) {
     studio.doc = copyObject(state.document || { layers: [] });
+    placeholders.forEach(([index, layer]) => {
+      if (!studio.doc.layers.some((other) => other.id === layer.id)) studio.doc.layers.splice(index, 0, layer);
+    });
   } else {
     (state.document && state.document.layers ? state.document.layers : []).forEach((confirmed) => {
       const local = studio.doc.layers.find((layer) => layer.id === confirmed.id);

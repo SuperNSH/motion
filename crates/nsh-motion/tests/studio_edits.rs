@@ -344,6 +344,79 @@ fn a_gpu_render_with_a_studio_sidecar_hashes_the_same_frames_for_any_painter_cou
     assert_ne!(one.lines().next(), render_hashes(dir.path(), &plain, 1).lines().next(), "the layers reach the frames");
 }
 
+fn backdrop_document() -> Value {
+    json!({ "layers": [
+        { "id": "l_frost1", "kind": "shape", "name": "Frost", "shape": "rect", "x": 40, "y": 30, "width": 160, "height": 90, "fill": "#ffffff33", "stroke": "#ffffff80", "strokeWidth": 2, "radius": 16, "rotation": 10, "scale": 1.1, "backdropBlur": 12, "shadow": { "color": "#00000080", "x": 4, "y": 6, "blur": 8 } },
+        { "id": "l_tag002", "kind": "badge", "name": "Tag", "text": "NEW", "x": 200, "y": 120, "padding": 8, "backdropBlur": 6, "shadow": { "color": "#00000080", "x": 0, "y": 4, "blur": 8 } },
+        { "id": "l_orange3", "kind": "shape", "name": "Later", "shape": "ellipse", "x": 240, "y": 20, "width": 60, "height": 40, "fill": "#ff8800" }
+    ] })
+}
+
+#[test]
+fn a_backdrop_blur_layer_renders_the_same_frames_for_any_painter_count_and_frame_set() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = scratch("backdrop-workers");
+    let entry = dir.path().join("video.tsx");
+    std::fs::copy(fixture("render/animated.tsx"), &entry).expect("copies the fixture");
+    let document = EditDocument::from_value(&backdrop_document(), 30.0).expect("the document");
+    let sidecar = dir.path().join("video.studio.json");
+    std::fs::write(
+        &sidecar,
+        EditDocument::sidecar_value(&BTreeMap::from([("animated".to_owned(), document.clone())])).to_string(),
+    )
+    .expect("writes the sidecar");
+    let render_at = |renderer: &str, workers: usize| -> String {
+        let hashes = dir.path().join(format!("hashes-{renderer}-{workers}t.txt"));
+        let output = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
+            .arg("render")
+            .arg(&entry)
+            .arg("-o")
+            .arg(dir.path().join(format!("out-{renderer}-{workers}t.mp4")))
+            .args([
+                "--renderer",
+                renderer,
+                "--hardware",
+                "software",
+                "--concurrency",
+                &workers.to_string(),
+                "--frames",
+                "0-11",
+                "--studio",
+            ])
+            .arg(&sidecar)
+            .arg("--frame-hashes")
+            .arg(&hashes)
+            .output()
+            .expect("the CLI runs");
+        assert!(output.status.success(), "{renderer} {workers}T: {}", String::from_utf8_lossy(&output.stderr));
+        std::fs::read_to_string(&hashes).expect("the frame hashes")
+    };
+    for renderer in [Renderer::Cpu, Renderer::Gpu] {
+        if renderer == Renderer::Gpu && !have_gpu() {
+            continue;
+        }
+        let name = format!("{renderer:?}").to_lowercase();
+        let one = render_at(&name, 1);
+        let four = render_at(&name, 4);
+        assert_eq!(one.lines().count(), 12);
+        assert_eq!(one, four, "{name}: the rotated, scaled backdrop-blur layer is bit-identical across painter counts");
+        let mut alone = String::new();
+        for frame in 0..12 {
+            let output = dir.path().join(format!("alone-{name}-{frame}.png"));
+            let mut job = StillJob::new(&entry, &output);
+            job.frame = frame;
+            job.renderer = renderer;
+            job.studio = Some(("animated".to_owned(), document.clone()));
+            render_still(&job).expect("renders the still");
+            let hash = blake3::hash(&decode_png(&output).2).to_hex();
+            alone.push_str(&format!("{frame:05} {hash}\n"));
+        }
+        assert_eq!(one, alone, "{name}: a frame painted after a backdrop frame equals the frame rendered alone");
+    }
+}
+
 fn render_hashes(dir: &Path, sidecar: &Path, workers: usize) -> String {
     let hashes = dir.join(format!("hashes-plain-{workers}.txt"));
     let output = Command::new(env!("CARGO_BIN_EXE_nsh-motion"))
