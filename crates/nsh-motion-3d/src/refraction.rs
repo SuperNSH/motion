@@ -27,6 +27,19 @@ impl Refraction {
         Self { base, mips, view_projection }
     }
 
+    pub(crate) fn with_reflector_mips(base: Mip, view_projection: Mat4, build_mips: bool, threads: usize) -> Self {
+        let mips = if build_mips { mip_chain_mode(&base, true, threads) } else { Vec::new() };
+        Self { base, mips, view_projection }
+    }
+
+    pub(crate) fn project_uv(&self, position: Vec3) -> Vec2 {
+        let clip = self.view_projection * position.extend(1.0);
+        if clip.w <= 0.0 {
+            return Vec2::ZERO;
+        }
+        Vec2::new(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5).clamp(Vec2::ZERO, Vec2::ONE)
+    }
+
     pub(crate) fn max_level(&self) -> f32 {
         self.mips.len() as f32
     }
@@ -91,18 +104,27 @@ pub(crate) fn refractive_output(straight: Vec3, transmission: f32, behind_alpha:
 }
 
 pub(crate) fn mip_chain(base: &Mip, threads: usize) -> Vec<Mip> {
+    mip_chain_mode(base, false, threads)
+}
+
+fn mip_chain_mode(base: &Mip, floor_halving: bool, threads: usize) -> Vec<Mip> {
     let mut mips: Vec<Mip> = Vec::new();
     let levels = Refraction::mip_count((base.width, base.height));
     for _ in 1..levels {
         let source = mips.last().unwrap_or(base);
-        let next = downsample(source, threads);
+        let next = downsample(source, floor_halving, threads);
         mips.push(next);
     }
     mips
 }
 
-fn downsample(source: &Mip, threads: usize) -> Mip {
-    let (width, height) = (source.width.div_ceil(2), source.height.div_ceil(2));
+fn downsample(source: &Mip, floor_halving: bool, threads: usize) -> Mip {
+    // why: WebGPU mip dimensions halve with floor division max(1, size >> 1), so reflectors match GPU mips at odd sizes.
+    let (width, height) = if floor_halving {
+        ((source.width / 2).max(1), (source.height / 2).max(1))
+    } else {
+        (source.width.div_ceil(2), source.height.div_ceil(2))
+    };
     let mut texels = vec![Vec4::ZERO; width as usize * height as usize];
     let rows = height.div_ceil((threads as u32).clamp(1, height));
     let bands = texels.chunks_mut(rows as usize * width as usize);

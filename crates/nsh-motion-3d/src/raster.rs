@@ -1,6 +1,7 @@
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
 use crate::refraction::{Refraction, refractive_output};
+use crate::render::reflector_strength;
 use crate::scene::{AlphaMode, Blending, Fog, Material, Texture, TextureFilter, TextureWrap};
 use crate::shade::{Lighting, Surface};
 
@@ -14,12 +15,21 @@ pub(crate) struct WVertex {
     pub color: Vec4,
 }
 
+pub(crate) struct ReflectorTarget {
+    pub(crate) color: Vec3,
+    pub(crate) reflectivity: f32,
+    pub(crate) fresnel: f32,
+    pub(crate) roughness: f32,
+    pub(crate) snapshot: Refraction,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WTri {
     pub vertices: [WVertex; 3],
     pub material: u32,
     pub casts_shadow: bool,
     pub sort_key: Option<f32>,
+    pub reflector: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -52,6 +62,7 @@ pub(crate) struct ScreenTri {
     pub(crate) back: bool,
     pub(crate) transparent: bool,
     pub(crate) refractive: bool,
+    pub(crate) reflector: Option<usize>,
     inv_area: f32,
     heights: [f32; 3],
     pub(crate) bounds: [u32; 4],
@@ -99,6 +110,17 @@ pub(crate) fn project(
     eye: Vec3,
     size: (u32, u32),
 ) -> Vec<ScreenTri> {
+    project_with_winding(triangles, materials, view_projection, eye, size, false)
+}
+
+pub(crate) fn project_with_winding(
+    triangles: &[WTri],
+    materials: &[Material],
+    view_projection: Mat4,
+    eye: Vec3,
+    size: (u32, u32),
+    flip_winding: bool,
+) -> Vec<ScreenTri> {
     let (width, height) = (size.0 as f32, size.1 as f32);
     let mut out = Vec::new();
     for tri in triangles {
@@ -126,7 +148,8 @@ pub(crate) fn project(
             });
             let depth = [0, 1, 2].map(|k| ndc[k].z * inv_w[k]);
             let area = cross2(pixels[1] - pixels[0], pixels[2] - pixels[0]);
-            if area.abs() < 1e-9 || (area > 0.0 && !material.double_sided) {
+            let back = if flip_winding { area < 0.0 } else { area > 0.0 };
+            if area.abs() < 1e-9 || (back && !material.double_sided) {
                 continue;
             }
             let min_x = pixels.iter().fold(f32::MAX, |acc, p| acc.min(p.x)).floor().max(0.0);
@@ -147,11 +170,12 @@ pub(crate) fn project(
                 inv_w,
                 vertices: corners.map(|corner| corner.vertex),
                 material: tri.material,
-                back: area > 0.0,
+                back,
                 transparent: material.is_transparent()
                     || (material.alpha_mode == AlphaMode::Auto
                         && corners.iter().any(|corner| corner.vertex.color.w < 1.0)),
                 refractive: material.transmission > 0.0,
+                reflector: tri.reflector,
                 inv_area: 1.0 / area,
                 heights,
                 bounds: [min_x as u32, min_y as u32, max_x as u32, max_y as u32],
@@ -168,7 +192,7 @@ pub(crate) fn order(triangles: &mut [ScreenTri]) {
             if a.transparent {
                 b.refractive.cmp(&a.refractive).then_with(|| b.key.total_cmp(&a.key))
             } else {
-                a.key.total_cmp(&b.key)
+                a.reflector.is_some().cmp(&b.reflector.is_some()).then_with(|| a.key.total_cmp(&b.key))
             }
         })
     });
@@ -196,6 +220,8 @@ pub(crate) struct Drawing<'a> {
     pub samples: u32,
     pub fog: Option<Fog>,
     pub refraction: Option<&'a Refraction>,
+    pub reflect_clip: Option<Vec4>,
+    pub reflectors: &'a [ReflectorTarget],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -313,6 +339,28 @@ fn shade_pixel(drawing: &Drawing, tri: &ScreenTri, material: &Material, weights:
         && plane.truncate().dot(world) + plane.w < 0.0
     {
         return None;
+    }
+    if let Some(plane) = drawing.reflect_clip
+        && plane.truncate().dot(world) + plane.w < 0.0
+    {
+        return None;
+    }
+    if let Some(index) = tri.reflector {
+        let target = &drawing.reflectors[index];
+        let normal = normal.try_normalize().unwrap_or(Vec3::Y);
+        let view = (drawing.eye - world).normalize_or(Vec3::Z);
+        let strength = reflector_strength(target.reflectivity, target.fresnel, normal.dot(view).clamp(0.0, 1.0));
+        if strength <= 0.0 {
+            return None;
+        }
+        let uv = target.snapshot.project_uv(world);
+        let sample = target.snapshot.sample(uv, target.roughness * target.snapshot.max_level());
+        let alpha = sample.w * strength;
+        if alpha <= 0.0 {
+            return None;
+        }
+        let rgb = sample.truncate() * target.color * strength;
+        return Some([rgb.x, rgb.y, rgb.z, alpha]);
     }
     let mut albedo = material.color.truncate() * vertex_color.truncate();
     let mut alpha = material.color.w * vertex_color.w;

@@ -22,6 +22,7 @@ struct Frame {
     shadow_bounds: vec4f,
     fog: vec4f,
     fog_params: vec4f,
+    reflect_clip: vec4f,
     lights: array<Light, MAX_LIGHTS>,
 }
 
@@ -220,6 +221,14 @@ fn vs_shadow_clip_instanced(vertex: VertexShadowIn, inst: InstanceIn) -> VertexS
 
 fn clipped_by_plane(world: vec3f) -> bool {
     return (draw.flags.w & 1024u) != 0u && dot(draw.clip_plane.xyz, world) + draw.clip_plane.w < 0.0;
+}
+
+fn clipped_by_scene(world: vec3f) -> bool {
+    if clipped_by_plane(world) {
+        return true;
+    }
+    return dot(frame.reflect_clip.xyz, frame.reflect_clip.xyz) > 0.0
+        && dot(frame.reflect_clip.xyz, world) + frame.reflect_clip.w < 0.0;
 }
 
 @fragment
@@ -1415,7 +1424,7 @@ fn shade_plain_no_coat(world: vec3f, normal: vec3f) -> vec4f {
 
 @fragment
 fn fs_plain_no_coat(input: VertexOutPlain) -> @location(0) vec4f {
-    if clipped_by_plane(input.world) {
+    if clipped_by_scene(input.world) {
         discard;
     }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
@@ -1424,7 +1433,7 @@ fn fs_plain_no_coat(input: VertexOutPlain) -> @location(0) vec4f {
 
 @fragment
 fn fs_plain_no_coat_double(input: VertexOutPlain, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    if clipped_by_plane(input.world) {
+    if clipped_by_scene(input.world) {
         discard;
     }
     let mirrored = (draw.flags.w & 2u) != 0u;
@@ -1468,7 +1477,7 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
 
 @fragment
 fn fs_plain(input: VertexOutPlain) -> @location(0) vec4f {
-    if clipped_by_plane(input.world) {
+    if clipped_by_scene(input.world) {
         discard;
     }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
@@ -1477,7 +1486,7 @@ fn fs_plain(input: VertexOutPlain) -> @location(0) vec4f {
 
 @fragment
 fn fs_plain_double(input: VertexOutPlain, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    if clipped_by_plane(input.world) {
+    if clipped_by_scene(input.world) {
         discard;
     }
     let mirrored = (draw.flags.w & 2u) != 0u;
@@ -1490,7 +1499,7 @@ fn fs_plain_double(input: VertexOutPlain, @builtin(front_facing) front_facing: b
 
 @fragment
 fn fs_opaque(input: VertexOut) -> @location(0) vec4f {
-    if clipped_by_plane(input.world) {
+    if clipped_by_scene(input.world) {
         discard;
     }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
@@ -1499,7 +1508,7 @@ fn fs_opaque(input: VertexOut) -> @location(0) vec4f {
 
 @fragment
 fn fs_opaque_double(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    if clipped_by_plane(input.world) {
+    if clipped_by_scene(input.world) {
         discard;
     }
     let mirrored = (draw.flags.w & 2u) != 0u;
@@ -1555,7 +1564,7 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
 
 @fragment
 fn fs_transparent(input: VertexOut) -> @location(0) vec4f {
-    if clipped_by_plane(input.world) {
+    if clipped_by_scene(input.world) {
         discard;
     }
     let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
@@ -1564,7 +1573,7 @@ fn fs_transparent(input: VertexOut) -> @location(0) vec4f {
 
 @fragment
 fn fs_transparent_double(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    if clipped_by_plane(input.world) {
+    if clipped_by_scene(input.world) {
         discard;
     }
     let mirrored = (draw.flags.w & 2u) != 0u;
@@ -1577,7 +1586,7 @@ fn fs_transparent_double(input: VertexOut, @builtin(front_facing) front_facing: 
 
 @fragment
 fn fs_shadow_catcher(input: VertexOutShadow, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    if clipped_by_plane(input.world) {
+    if clipped_by_scene(input.world) {
         discard;
     }
     let double_sided = draw.flags.z != 0u;
@@ -1641,7 +1650,7 @@ fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
             discard;
         }
     }
-    if clipped_by_plane(input.world) {
+    if clipped_by_scene(input.world) {
         discard;
     }
     if back && !double_sided {
@@ -1792,4 +1801,25 @@ fn fs_refractive(input: VertexOut, @builtin(front_facing) front_facing: bool) ->
         return refractive_fragment(m);
     }
     return m.out;
+}
+
+@fragment
+fn fs_reflector(input: VertexOut) -> @location(0) vec4f {
+    let normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    let view = normalize_or(frame.eye.xyz - input.world, vec3f(0.0, 0.0, 1.0));
+    let nv = clamp(dot(normal, view), 0.0, 1.0);
+    let fresnel_term = pow(1.0 - nv, 5.0);
+    let strength = clamp(draw.transmission.x * (1.0 + draw.transmission.y * fresnel_term), 0.0, 1.0);
+    let clip = frame.view_projection * vec4f(input.world, 1.0);
+    if clip.w <= 0.0 || strength <= 0.0 {
+        discard;
+    }
+    let uv = clamp(vec2f(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5), vec2f(0.0), vec2f(1.0));
+    let level = draw.surface.y * (f32(textureNumLevels(transmission_map)) - 1.0);
+    let sample = textureSampleLevel(transmission_map, transmission_sampler, uv, level);
+    let alpha = sample.w * strength;
+    if alpha <= 0.0 {
+        discard;
+    }
+    return vec4f(sample.xyz * draw.color.xyz * strength, alpha);
 }

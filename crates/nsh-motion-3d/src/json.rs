@@ -13,8 +13,8 @@ use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
     Blending, Bloom, Camera, Dof, Environment, Fog, Instance, Light, LightKind, MAX_IOR, MIN_IOR, Material, Mesh,
-    Object, PostFx, Scene, Ssao, Texture, ToneMapping, check_clip_plane, check_points, check_sprite, check_transform,
-    rect_area_basis, srgb_color,
+    Object, PostFx, Scene, Ssao, Texture, ToneMapping, check_clip_plane, check_points, check_reflector, check_sprite,
+    check_transform, rect_area_basis, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -136,6 +136,7 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
     let component = fields.get("component").and_then(Value::as_str).unwrap_or(match kind_name {
         Some("points") => "Points3D",
         Some("sprite") => "Sprite3D",
+        Some("reflector") => "Reflector3D",
         Some("edges") => "Edges3D",
         _ => "Mesh",
     });
@@ -150,7 +151,7 @@ fn drawables(value: &Value, index: usize, assets: &mut dyn Assets, out: &mut Vec
                 material.cast_shadow &= cast;
                 material.receive_shadow &= receive;
             }
-            Object::Line { .. } | Object::Points { .. } | Object::Sprite { .. } => {}
+            Object::Line { .. } | Object::Points { .. } | Object::Sprite { .. } | Object::Reflector { .. } => {}
         }
     }
     Ok(())
@@ -484,6 +485,26 @@ fn shapes(
                 texture,
                 matrix,
             });
+            Ok(())
+        }
+        "reflector" => {
+            let width = match fields.get("width").filter(|v| !v.is_null()) {
+                Some(v) => positive(Some(v), "width").map_err(fail)?,
+                None => 10.0,
+            };
+            let depth = match fields.get("depth").filter(|v| !v.is_null()) {
+                Some(v) => positive(Some(v), "depth").map_err(fail)?,
+                None => 10.0,
+            };
+            let color = match fields.get("color").filter(|v| !v.is_null()) {
+                Some(v) => color3(Some(v), "color").map_err(fail)?,
+                None => Vec3::ONE,
+            };
+            let reflectivity = unit_or(fields.get("reflectivity"), "reflectivity", 0.6).map_err(fail)?;
+            let fresnel = unit_or(fields.get("fresnel"), "fresnel", 0.5).map_err(fail)?;
+            let roughness = unit_or(fields.get("roughness"), "roughness", 0.0).map_err(fail)?;
+            check_reflector(width, depth, color, reflectivity, fresnel, roughness, &matrix)?;
+            out.push(Object::Reflector { width, depth, matrix, color, reflectivity, fresnel, roughness });
             Ok(())
         }
         "edges" => {

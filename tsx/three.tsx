@@ -99,7 +99,7 @@ export type LightDesc3D = {
 };
 
 export type ObjectDesc3D = ShadowFlags3D & {
-  kind: "mesh" | "model" | "custom" | "lathe" | "ring" | "polygon" | "tube" | "extrude" | "line" | "points" | "sprite" | "edges" | "text";
+  kind: "mesh" | "model" | "custom" | "lathe" | "ring" | "polygon" | "tube" | "extrude" | "line" | "points" | "sprite" | "reflector" | "edges" | "text";
   component?: string;
   geometry?: Geometry;
   args?: number[];
@@ -138,6 +138,9 @@ export type ObjectDesc3D = ShadowFlags3D & {
   map?: TextureSource3D;
   text?: string;
   size?: number | Vec2;
+  reflectivity?: number;
+  fresnel?: number;
+  roughness?: number;
   threshold?: number;
   lineHeight?: number;
   align?: TextAlign3D;
@@ -398,6 +401,18 @@ export type Sprite3DProps = {
   blending?: Blending3D;
   depthTest?: boolean;
   map?: TextureSource3D;
+  scale?: Scale3D;
+};
+
+export type Reflector3DProps = {
+  width?: Value<number>;
+  depth?: Value<number>;
+  color?: Value<ColorInput3D>;
+  reflectivity?: Value<number>;
+  fresnel?: Value<number>;
+  roughness?: Value<number>;
+  position?: Vec3Input;
+  rotation?: Vec3Input;
   scale?: Scale3D;
 };
 
@@ -809,7 +824,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     return out;
   });
   const objects = (desc.objects ?? []).map((obj) => {
-    const label = obj.component ?? (obj.kind === "points" ? "Points3D" : obj.kind === "sprite" ? "Sprite3D" : obj.kind === "edges" ? "Edges3D" : "Mesh");
+    const label = obj.component ?? (obj.kind === "points" ? "Points3D" : obj.kind === "sprite" ? "Sprite3D" : obj.kind === "reflector" ? "Reflector3D" : obj.kind === "edges" ? "Edges3D" : "Mesh");
     const spriteRotation = obj.kind === "sprite" && typeof obj.rotation === "number";
     const mat =
       obj.matrix !== undefined
@@ -885,6 +900,9 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
           : positive(label, "size", obj.size as number);
     }
     if (obj.threshold !== undefined) out.threshold = finite(label, "threshold", obj.threshold);
+    if (obj.reflectivity !== undefined) out.reflectivity = finite(label, "reflectivity", obj.reflectivity);
+    if (obj.fresnel !== undefined) out.fresnel = finite(label, "fresnel", obj.fresnel);
+    if (obj.roughness !== undefined) out.roughness = finite(label, "roughness", obj.roughness);
     if (obj.lineHeight !== undefined) out.lineHeight = positive(label, "lineHeight", obj.lineHeight);
     if (obj.align !== undefined) out.align = obj.align;
     if (obj.fontData !== undefined) out.fontData = obj.fontData;
@@ -1695,6 +1713,44 @@ export function Sprite3D(props: Sprite3DProps): null {
         ...appearance,
         depthTest,
         matrix: multiply(world, localMatrix(component, { position: props.position, scale: props.scale })),
+      }),
+    );
+  });
+  cleanup(remove);
+  return null;
+}
+
+export function Reflector3D(props: Reflector3DProps): null {
+  const component = "Reflector3D";
+  const parent = requireParent(component, Scene3DContext());
+  const remove = parent.add((world, _lights, objects) => {
+    const width = positive(component, "width", props.width === undefined ? 10 : read(props.width));
+    const depth = positive(component, "depth", props.depth === undefined ? 10 : read(props.depth));
+    const color = props.color === undefined ? [1, 1, 1] : colorInputJson(component, read(props.color)).slice(0, 3);
+    if (color[0] < 0 || color[1] < 0 || color[2] < 0) {
+      throw new Error(`${component}: color must be finite and non-negative`);
+    }
+    const unitProp = (name: string, raw: Value<number> | undefined, fallback: number): number => {
+      const value = raw === undefined ? fallback : finite(component, name, read(raw));
+      if (value < 0 || value > 1) {
+        throw new Error(`${component}: ${name} must be from 0 to 1, got ${value}`);
+      }
+      return value;
+    };
+    const reflectivity = unitProp("reflectivity", props.reflectivity, 0.6);
+    const fresnel = unitProp("fresnel", props.fresnel, 0.5);
+    const roughness = unitProp("roughness", props.roughness, 0);
+    objects.push(
+      JSON.stringify({
+        kind: "reflector",
+        component,
+        width,
+        depth,
+        color,
+        reflectivity,
+        fresnel,
+        roughness,
+        matrix: multiply(world, localMatrix(component, props)),
       }),
     );
   });

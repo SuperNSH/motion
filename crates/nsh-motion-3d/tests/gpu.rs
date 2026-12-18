@@ -2407,3 +2407,120 @@ fn iridescence_matches_cpu_and_is_deterministic_on_gpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn reflector_matches_cpu_orientation_clip_roughness_fresnel_and_determinism() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let unlit = |c: Vec3| {
+        let mut m = Material::default();
+        m.unlit = true;
+        m.color = c.extend(1.0);
+        m
+    };
+    let build = |reflectivity: f32, fresnel: f32, roughness: f32, sky: bool| -> Result<Scene> {
+        let mut scene = Scene::default();
+        scene.camera.position = Vec3::new(0.0, 1.6, 5.5);
+        scene.camera.target = Vec3::ZERO;
+        scene.camera.fov_y_degrees = 45.0;
+        scene.environment = Environment::None;
+        scene.tone_mapping = ToneMapping::Linear;
+        scene.antialias = 1;
+        scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+        scene.objects = vec![
+            mesh("box", &[0.8, 0.6, 0.8], Mat4::from_translation(Vec3::new(-0.9, 1.4, 0.0)), unlit(Vec3::X))?,
+            mesh("box", &[0.8, 0.6, 0.8], Mat4::from_translation(Vec3::new(-0.9, 0.4, 0.0)), unlit(Vec3::Z))?,
+            mesh("box", &[0.8, 1.2, 0.8], Mat4::from_translation(Vec3::new(0.9, 0.7, 0.0)), unlit(Vec3::Y))?,
+            mesh(
+                "box",
+                &[0.8, 0.6, 0.8],
+                Mat4::from_translation(Vec3::new(0.0, -0.8, 0.0)),
+                unlit(Vec3::new(1.0, 1.0, 0.0)),
+            )?,
+            Object::Reflector {
+                width: 8.0,
+                depth: 8.0,
+                matrix: Mat4::IDENTITY,
+                color: Vec3::ONE,
+                reflectivity,
+                fresnel,
+                roughness,
+            },
+        ];
+        if sky {
+            let mut texels = vec![Vec3::new(0.05, 0.08, 0.15); 8 * 4];
+            texels[2] = Vec3::new(0.9, 0.4, 0.2);
+            texels[10] = Vec3::new(0.2, 0.8, 0.5);
+            scene.env_map = Some(Arc::new(nsh_motion_3d::EnvMap::from_texels(8, 4, texels)?));
+            scene.background_environment = true;
+            scene.background = None;
+        }
+        Ok(scene)
+    };
+    let project_px = |cam: &nsh_motion_3d::Camera, size: (u32, u32), p: Vec3| {
+        let view = Mat4::look_at_rh(cam.position, cam.target, cam.up);
+        let proj = cam.projection(size.0 as f32 / size.1 as f32);
+        let clip = proj * view * p.extend(1.0);
+        ((clip.x / clip.w * 0.5 + 0.5) * size.0 as f32, (0.5 - clip.y / clip.w * 0.5) * size.1 as f32)
+    };
+    let size = (160u32, 120u32);
+    for (reflectivity, fresnel, roughness, sky) in
+        [(1.0, 0.0, 0.0, false), (0.8, 0.5, 0.5, false), (0.7, 0.5, 0.0, true)]
+    {
+        let s = build(reflectivity, fresnel, roughness, sky)?;
+        let cpu = render(&s, size.0, size.1, 4)?;
+        let gpu = renderer.encode_and_submit(&s, size.0, size.1)?.read(&device, &queue)?;
+        let db = psnr(&cpu.rgba, &gpu.rgba);
+        let similar = ssim(&cpu.rgba, &gpu.rgba, size.0 as usize, size.1 as usize);
+        eprintln!("reflector r={reflectivity} f={fresnel} rough={roughness} sky={sky}: {db:.2} dB, SSIM {similar:.5}");
+        assert!(db >= 40.0 && similar >= 0.99, "reflector GPU vs CPU: {db:.2} dB, SSIM {similar:.5}");
+        if reflectivity == 1.0 {
+            let (rx, ry) = project_px(&s.camera, size, Vec3::new(-0.9, -1.4, 0.0));
+            let (bx, by) = project_px(&s.camera, size, Vec3::new(-0.9, -0.4, 0.0));
+            let (gx, gy) = project_px(&s.camera, size, Vec3::new(0.9, -0.7, 0.0));
+            let (yx, yy) = project_px(&s.camera, size, Vec3::new(0.0, -0.8, 0.0));
+            let red = pixel_at(&gpu, rx as usize, ry as usize);
+            let blue = pixel_at(&gpu, bx as usize, by as usize);
+            let green = pixel_at(&gpu, gx as usize, gy as usize);
+            let under = pixel_at(&gpu, yx as usize, yy as usize);
+            assert!(red[0] > 200 && red[1] < 30 && red[2] < 30, "GPU red reflection: {red:?}");
+            assert!(blue[2] > 200 && blue[0] < 30 && blue[1] < 30, "GPU blue reflection: {blue:?}");
+            assert!(green[1] > 200 && green[0] < 30 && green[2] < 30, "GPU green reflection: {green:?}");
+            assert!(under[0] < 20 && under[1] < 20 && under[2] < 20, "GPU clips below plane: {under:?}");
+        }
+    }
+
+    let mut base_no_ref = build(0.0, 0.5, 0.0, false)?;
+    let zero_ref = renderer.encode_and_submit(&base_no_ref, size.0, size.1)?.read(&device, &queue)?;
+    base_no_ref.objects.pop();
+    let plain = renderer.encode_and_submit(&base_no_ref, size.0, size.1)?.read(&device, &queue)?;
+    assert_eq!(zero_ref.rgba, plain.rgba, "GPU reflectivity=0 matches baseline bit-identically");
+
+    let renderer = Arc::new(renderer);
+    let shared = Arc::new(build(0.7, 0.5, 0.3, false)?);
+    let expected = blake3::hash(&renderer.encode_and_submit(&shared, size.0, size.1)?.read(&device, &queue)?.rgba);
+    let hashes: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        (0..4)
+            .map(|_| {
+                let (renderer, shared, device, queue) = (renderer.clone(), shared.clone(), &device, &queue);
+                scope.spawn(move || {
+                    blake3::hash(
+                        &renderer
+                            .encode_and_submit(&shared, size.0, size.1)
+                            .expect("encodes")
+                            .read(device, queue)
+                            .expect("read")
+                            .rgba,
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect()
+    });
+    assert!(hashes.iter().all(|h| *h == expected), "GPU reflector 1T == 4T deterministic");
+    Ok(())
+}
