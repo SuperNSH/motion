@@ -13,7 +13,7 @@ use crate::geometry;
 use crate::gltf_model::{self, ClipSelector};
 use crate::scene::{
     Blending, Bloom, Camera, Environment, Fog, Instance, Light, LightKind, Material, Mesh, Object, Scene, Texture,
-    ToneMapping, check_clip_plane, check_transform, srgb_color,
+    ToneMapping, check_clip_plane, check_transform, rect_area_basis, srgb_color,
 };
 use crate::text3d::{self, FontBook, Text3DOptions, TextAlign};
 
@@ -528,6 +528,16 @@ fn light(value: &Value) -> Result<Light> {
             };
             LightKind::Hemisphere { ground_color }
         }
+        "rectArea" => LightKind::RectArea {
+            width: match fields.get("width").filter(|v| !v.is_null()) {
+                Some(v) => positive(Some(v), "width")?,
+                None => 1.0,
+            },
+            height: match fields.get("height").filter(|v| !v.is_null()) {
+                Some(v) => positive(Some(v), "height")?,
+                None => 1.0,
+            },
+        },
         other => return Err(Error::new(format!("unknown light type \"{other}\""))),
     };
     let color = match fields.get("color").filter(|v| !v.is_null()) {
@@ -566,7 +576,7 @@ fn light(value: &Value) -> Result<Light> {
         Some(v) => Some(positive(Some(v), "light shadowBounds")?),
         None => None,
     };
-    Ok(Light {
+    let parsed = Light {
         kind,
         color,
         intensity,
@@ -576,7 +586,13 @@ fn light(value: &Value) -> Result<Light> {
         shadow_softness,
         shadow_strength,
         shadow_bounds,
-    })
+    };
+    if matches!(parsed.kind, LightKind::RectArea { .. }) {
+        rect_area_basis(&parsed).map_err(|error| {
+            Error::new(error.message().strip_prefix("Light: ").unwrap_or(error.message()).to_owned())
+        })?;
+    }
+    Ok(parsed)
 }
 
 fn material(value: Option<&Value>, assets: &mut dyn Assets) -> Result<Material> {
@@ -1651,6 +1667,31 @@ mod tests {
             );
             let err = parse_scene(&bad_json, &mut assets).expect_err("invalid uv transform").to_string();
             assert!(err.contains(expected), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rect_area_light_parses_defaults_and_rejects_invalid_values() -> Result<()> {
+        let json = format!(
+            r#"{{{SCENE_HEAD},"lights":[{{"type":"rectArea","position":[0,2,4],"target":[0,0,0]}},{{"type":"rectArea","width":4,"height":0.4,"position":[1,2,3],"target":[0,0,0]}}]}}"#
+        );
+        let scene = parse_scene(&json, &mut StubAssets)?;
+        assert_eq!(scene.lights.len(), 2);
+        assert!(matches!(scene.lights[0].kind, LightKind::RectArea { width, height } if width == 1.0 && height == 1.0));
+        assert!(
+            matches!(scene.lights[1].kind, LightKind::RectArea { width, height } if (width - 4.0).abs() < 1e-6 && (height - 0.4).abs() < 1e-6)
+        );
+
+        for bad_light in [
+            r#"{"type":"rectArea","width":0,"height":1,"position":[0,0,3],"target":[0,0,0]}"#,
+            r#"{"type":"rectArea","width":1,"height":-2,"position":[0,0,3],"target":[0,0,0]}"#,
+            r#"{"type":"rectArea","width":"bad","height":1,"position":[0,0,3],"target":[0,0,0]}"#,
+            r#"{"type":"rectArea","width":2,"height":2,"position":[1,2,3],"target":[1,2,3]}"#,
+        ] {
+            let bad = format!(r#"{{{SCENE_HEAD},"lights":[{bad_light}]}}"#);
+            let err = parse_scene(&bad, &mut StubAssets).expect_err("invalid rectArea light").to_string();
+            assert!(err.contains("Light"), "expected Light in error, got: {err}");
         }
         Ok(())
     }

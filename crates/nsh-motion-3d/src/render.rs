@@ -9,8 +9,8 @@ use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
-    Bloom, Camera, Light, LightKind, Material, Object, Scene, ToneMapping, check_clip_plane, check_transform,
-    linear_to_srgb,
+    Bloom, Camera, Light, LightKind, Material, Object, Scene, ToneMapping, check_clip_plane, check_lights,
+    check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{DEFAULT_SIZE as DEFAULT_SHADOW_SIZE, ShadowMap};
@@ -52,6 +52,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
         return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
     }
+    check_lights(&scene.lights)?;
     let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
     let lighting = Lighting::new(
         &scene.lights,
@@ -60,7 +61,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         scene.env_intensity,
         scene.env_rotation,
         shadow,
-    );
+    )?;
     let mut screen = raster::project(&triangles, &materials, view_projection, camera.position, (width, height));
     raster::order(&mut screen);
     let tiles_x = width.div_ceil(TILE);

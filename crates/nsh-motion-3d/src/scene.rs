@@ -60,6 +60,47 @@ pub enum LightKind {
     Spot { cone_degrees: f32 },
     Ambient,
     Hemisphere { ground_color: Vec3 },
+    RectArea { width: f32, height: f32 },
+}
+
+pub(crate) fn rect_area_basis(light: &Light) -> Result<(Vec3, Vec3, Vec3, f32, f32)> {
+    let LightKind::RectArea { width, height } = light.kind else {
+        return Err(Error::new("Light: expected rectArea"));
+    };
+    if !(width.is_finite() && width > 0.0) {
+        return Err(Error::new(format!("Light: rectArea width must be a finite number above 0, not {width}")));
+    }
+    if !(height.is_finite() && height > 0.0) {
+        return Err(Error::new(format!("Light: rectArea height must be a finite number above 0, not {height}")));
+    }
+    if !(light.position.is_finite() && light.target.is_finite()) {
+        return Err(Error::new("Light: rectArea position and target must be finite"));
+    }
+    let delta = light.target - light.position;
+    let length_squared = delta.length_squared();
+    if !length_squared.is_finite() || length_squared <= 1e-12 {
+        return Err(Error::new("Light: rectArea position and target must not coincide"));
+    }
+    let forward = delta / length_squared.sqrt();
+    let ref_up = if forward.cross(Vec3::Y).length_squared() > 1e-12 {
+        Vec3::Y
+    } else if forward.z.abs() < 0.9 {
+        Vec3::Z
+    } else {
+        Vec3::X
+    };
+    let right = forward.cross(ref_up).normalize();
+    let up = right.cross(forward).normalize();
+    Ok((right, up, forward, width * 0.5, height * 0.5))
+}
+
+pub(crate) fn check_lights(lights: &[Light]) -> Result<()> {
+    for light in lights {
+        if matches!(light.kind, LightKind::RectArea { .. }) {
+            rect_area_basis(light)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

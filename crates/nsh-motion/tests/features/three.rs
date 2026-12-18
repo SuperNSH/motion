@@ -634,3 +634,92 @@ fn reactive_texture_uv_offset_and_rotation_animate_across_frames_with_parity() {
         .to_string();
     assert!(bad_rotation.contains("rotation") && bad_rotation.contains("finite"), "{bad_rotation}");
 }
+
+#[test]
+fn rect_area_light_animates_reactively_emits_front_only_and_matches_cpu_gpu_parity() {
+    let still_rect = |composition: &str, props: Option<serde_json::Value>, frame: u32, renderer: Renderer| {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let out = dir.path().join("rect.png");
+        let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/rect_area.tsx");
+        let mut job = StillJob::new(entry, &out);
+        job.composition = Some(composition.to_owned());
+        job.props = props;
+        job.frame = frame;
+        job.renderer = renderer;
+        render_still(&job).map(|_| decode_still(&out))
+    };
+
+    let (w, wide) = still_rect("rect-spin", None, 0, Renderer::Cpu).expect("CPU frame 0 wide");
+    let (_, tall) = still_rect("rect-spin", None, 2, Renderer::Cpu).expect("CPU frame 2 tall");
+    assert_ne!(wide, tall, "switching wide vs tall rectArea changes the rendered frame");
+
+    let highlight_span = |pixels: &[u8]| -> (usize, usize) {
+        let mut min_x = usize::MAX;
+        let mut max_x = 0usize;
+        let mut min_y = usize::MAX;
+        let mut max_y = 0usize;
+        for y in 20..160 {
+            for x in 10..135 {
+                let p = pixel_at(w, pixels, x, y);
+                if p[0] > 170 && p[1] > 170 && p[2] > 170 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        (max_x.saturating_sub(min_x), max_y.saturating_sub(min_y))
+    };
+    let (wide_w, wide_h) = highlight_span(&wide);
+    let (tall_w, tall_h) = highlight_span(&tall);
+    assert!(wide_w > wide_h * 2, "wide rectArea highlight is much wider than tall: ({wide_w}, {wide_h})");
+    assert!(tall_h > tall_w * 2, "tall rectArea highlight is much taller than wide: ({tall_w}, {tall_h})");
+
+    let (_, back) = still_rect("rect-back", None, 0, Renderer::Cpu).expect("CPU back");
+    assert!(
+        back.as_chunks::<4>().0.iter().all(|p| p == &[0, 0, 0, 255]),
+        "back side of rectArea emitter receives zero light"
+    );
+
+    for bad in ["width", "height", "nanWidth", "target"] {
+        let err = still_rect("rect-invalid", Some(json!({ "bad": bad })), 0, Renderer::Cpu)
+            .expect_err("invalid rectArea light fails")
+            .to_string();
+        assert!(err.contains("Light"), "expected Light in error for {bad}, got: {err}");
+    }
+
+    if cfg!(target_os = "macos") {
+        for (frame, cpu) in [(0, &wide), (2, &tall)] {
+            let (_, gpu) = still_rect("rect-spin", None, frame, Renderer::Gpu).expect("GPU renders");
+            let db = psnr(cpu, &gpu);
+            eprintln!("tsx rectArea frame {frame} GPU vs CPU: {db:.2} dB");
+            assert!(db >= 40.0, "frame {frame} rectArea GPU matches CPU: {db:.2} dB");
+        }
+        let (_, gpu_back) = still_rect("rect-back", None, 0, Renderer::Gpu).expect("GPU back");
+        assert!(
+            gpu_back.as_chunks::<4>().0.iter().all(|p| p == &[0, 0, 0, 255]),
+            "GPU back side of rectArea emitter receives zero light"
+        );
+        let gpu_hashes = |workers: usize| {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let hashes = dir.path().join("hashes.txt");
+            let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three/rect_area.tsx");
+            let mut job = nsh_motion::RenderJob::new(entry, dir.path().join("out.mp4"));
+            job.composition = Some("rect-spin".to_owned());
+            job.concurrency = Some(workers);
+            job.renderer = Renderer::Gpu;
+            job.frame_hashes = Some(hashes.clone());
+            job.hardware = nsh_media::Hardware::Software;
+            nsh_motion::render(&job, |_| {}).expect("renders");
+            std::fs::read_to_string(&hashes).expect("the hash file")
+        };
+        let gpu_one = gpu_hashes(1);
+        assert_eq!(gpu_one.lines().count(), 4);
+        assert_eq!(gpu_one, gpu_hashes(4), "rectArea GPU 1T == 4T");
+    }
+
+    let one = video_hashes("rect_area.tsx", "rect-spin", 1);
+    assert_eq!(one.lines().count(), 4);
+    assert_eq!(one, video_hashes("rect_area.tsx", "rect-spin", 4), "rectArea CPU 1T == 4T");
+}

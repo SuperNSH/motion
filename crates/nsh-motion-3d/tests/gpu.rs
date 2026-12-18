@@ -898,3 +898,159 @@ fn texture_uv_offset_and_rotation_match_cpu_gpu_determinism_and_identity() -> Re
     assert!(render_gpu(&device, &queue, &bad_scene, 32, 32).is_err(), "GPU rejects non-finite UV offset");
     Ok(())
 }
+
+#[test]
+fn rect_area_light_matches_aspect_ratio_clearcoat_front_only_and_cpu_gpu_parity() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let make_rect_scene =
+        |kind: LightKind, position: Vec3, target: Vec3, intensity: f32, roughness: f32| -> Result<Scene> {
+            let mut scene = Scene::default();
+            scene.environment = Environment::None;
+            scene.background = Some(Vec4::new(0.0, 0.0, 0.0, 1.0));
+            scene.antialias = 1;
+            scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+            scene.camera.target = Vec3::ZERO;
+            let mut area = light(kind, position, intensity, Vec3::ONE);
+            area.target = target;
+            scene.lights = vec![area];
+            let mut coat = material(Vec4::new(0.2, 0.65, 0.95, 1.0), 0.0, 0.72);
+            coat.clearcoat = 1.0;
+            coat.clearcoat_roughness = 0.06;
+            scene.objects = vec![
+                mesh(
+                    "sphere",
+                    &[1.05],
+                    Mat4::from_translation(Vec3::new(-0.55, 0.0, 0.0)),
+                    material(Vec4::ONE, 1.0, roughness),
+                )?,
+                mesh("sphere", &[0.75], Mat4::from_translation(Vec3::new(0.95, 0.0, 0.0)), coat)?,
+            ];
+            Ok(scene)
+        };
+
+    let wide_scene = make_rect_scene(
+        LightKind::RectArea { width: 4.0, height: 0.4 },
+        Vec3::new(0.0, 0.0, 3.0),
+        Vec3::ZERO,
+        2.0,
+        0.12,
+    )?;
+    let tall_scene = make_rect_scene(
+        LightKind::RectArea { width: 0.4, height: 4.0 },
+        Vec3::new(0.0, 0.0, 3.0),
+        Vec3::ZERO,
+        2.0,
+        0.12,
+    )?;
+    let point_scene = make_rect_scene(LightKind::Point, Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, 2.0, 0.12)?;
+    let rough_scene = make_rect_scene(
+        LightKind::RectArea { width: 4.0, height: 0.4 },
+        Vec3::new(0.0, 0.0, 3.0),
+        Vec3::ZERO,
+        2.0,
+        0.75,
+    )?;
+    let overhead_scene = make_rect_scene(
+        LightKind::RectArea { width: 3.0, height: 1.0 },
+        Vec3::new(0.0, 3.5, 0.0),
+        Vec3::ZERO,
+        2.5,
+        0.15,
+    )?;
+
+    let (w, h) = (240u32, 180u32);
+    let wide_cpu1 = render(&wide_scene, w, h, 1)?;
+    let wide_cpu4 = render(&wide_scene, w, h, 4)?;
+    assert_eq!(wide_cpu1.rgba, wide_cpu4.rgba, "wide rectArea CPU 1T == 4T");
+    let wide_gpu1 = gpu_image(&device, &queue, &wide_scene, w, h);
+    let wide_gpu2 = gpu_image(&device, &queue, &wide_scene, w, h);
+    assert_eq!(wide_gpu1.rgba, wide_gpu2.rgba, "wide rectArea GPU deterministic");
+    let (wide_psnr, wide_ssim) =
+        (psnr(&wide_cpu1.rgba, &wide_gpu1.rgba), ssim(&wide_cpu1.rgba, &wide_gpu1.rgba, w as usize, h as usize));
+    eprintln!("rectArea wide parity: {wide_psnr:.2} dB, SSIM {wide_ssim:.5}");
+    assert!(wide_psnr >= 40.0 && wide_ssim >= 0.995, "wide parity: {wide_psnr:.2} dB, SSIM {wide_ssim:.5}");
+
+    let tall_cpu = render(&tall_scene, w, h, 1)?;
+    let tall_gpu = gpu_image(&device, &queue, &tall_scene, w, h);
+    let (tall_psnr, tall_ssim) =
+        (psnr(&tall_cpu.rgba, &tall_gpu.rgba), ssim(&tall_cpu.rgba, &tall_gpu.rgba, w as usize, h as usize));
+    eprintln!("rectArea tall parity: {tall_psnr:.2} dB, SSIM {tall_ssim:.5}");
+    assert!(tall_psnr >= 40.0 && tall_ssim >= 0.995, "tall parity: {tall_psnr:.2} dB, SSIM {tall_ssim:.5}");
+
+    let point_cpu = render(&point_scene, w, h, 1)?;
+    let highlight_stats = |rgba: &[u8]| -> (usize, usize, usize) {
+        let mut min_x = usize::MAX;
+        let mut max_x = 0usize;
+        let mut min_y = usize::MAX;
+        let mut max_y = 0usize;
+        let mut count = 0usize;
+        for y in 20..160 {
+            for x in 10..135 {
+                let off = (y * w as usize + x) * 4;
+                if rgba[off] > 160 && rgba[off + 1] > 160 && rgba[off + 2] > 160 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                    count += 1;
+                }
+            }
+        }
+        (max_x.saturating_sub(min_x), max_y.saturating_sub(min_y), count)
+    };
+    let (wide_dx, wide_dy, wide_n) = highlight_stats(&wide_cpu1.rgba);
+    let (tall_dx, tall_dy, tall_n) = highlight_stats(&tall_cpu.rgba);
+    let (_, _, point_n) = highlight_stats(&point_cpu.rgba);
+    assert!(wide_dx > wide_dy * 2, "wide rectArea highlight aspect ratio: ({wide_dx}, {wide_dy})");
+    assert!(tall_dy > tall_dx * 2, "tall rectArea highlight aspect ratio: ({tall_dx}, {tall_dy})");
+    assert!(
+        wide_n > point_n * 3 && tall_n > point_n * 3,
+        "rectArea highlights much broader than point: wide={wide_n}, tall={tall_n}, point={point_n}"
+    );
+
+    let rough_cpu = render(&rough_scene, w, h, 1)?;
+    let rough_gpu = gpu_image(&device, &queue, &rough_scene, w, h);
+    let (rough_psnr, rough_ssim) =
+        (psnr(&rough_cpu.rgba, &rough_gpu.rgba), ssim(&rough_cpu.rgba, &rough_gpu.rgba, w as usize, h as usize));
+    eprintln!("rectArea rough parity: {rough_psnr:.2} dB, SSIM {rough_ssim:.5}");
+    assert!(rough_psnr >= 40.0 && rough_ssim >= 0.995, "rough parity: {rough_psnr:.2} dB, SSIM {rough_ssim:.5}");
+
+    let over_cpu = render(&overhead_scene, w, h, 1)?;
+    let over_gpu = gpu_image(&device, &queue, &overhead_scene, w, h);
+    let (over_psnr, over_ssim) =
+        (psnr(&over_cpu.rgba, &over_gpu.rgba), ssim(&over_cpu.rgba, &over_gpu.rgba, w as usize, h as usize));
+    eprintln!("rectArea overhead parity: {over_psnr:.2} dB, SSIM {over_ssim:.5}");
+    assert!(over_psnr >= 40.0 && over_ssim >= 0.995, "overhead parity: {over_psnr:.2} dB, SSIM {over_ssim:.5}");
+
+    let back_scene = make_rect_scene(
+        LightKind::RectArea { width: 4.0, height: 4.0 },
+        Vec3::new(0.0, 0.0, 2.0),
+        Vec3::new(0.0, 0.0, 5.0),
+        5.0,
+        0.3,
+    )?;
+    let back_cpu = render(&back_scene, 96, 72, 1)?;
+    let back_gpu = gpu_image(&device, &queue, &back_scene, 96, 72);
+    assert!(back_cpu.rgba.as_chunks::<4>().0.iter().all(|p| p == &[0, 0, 0, 255]), "CPU back side dark");
+    assert!(back_gpu.rgba.as_chunks::<4>().0.iter().all(|p| p == &[0, 0, 0, 255]), "GPU back side dark");
+
+    for (kind, pos, tgt) in [
+        (LightKind::RectArea { width: 0.0, height: 1.0 }, Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO),
+        (LightKind::RectArea { width: 1.0, height: -0.5 }, Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO),
+        (LightKind::RectArea { width: f32::NAN, height: 1.0 }, Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO),
+        (LightKind::RectArea { width: 2.0, height: 2.0 }, Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 3.0)),
+    ] {
+        let bad = make_rect_scene(kind, pos, tgt, 1.0, 0.2)?;
+        let cpu_err = render(&bad, 32, 32, 1).expect_err("CPU rejects invalid rectArea").to_string();
+        let gpu_err = render_gpu(&device, &queue, &bad, 32, 32).expect_err("GPU rejects invalid rectArea").to_string();
+        assert!(cpu_err.contains("Light"), "{cpu_err}");
+        assert!(gpu_err.contains("Light"), "{gpu_err}");
+    }
+
+    let baseline_a = render(&pbr_scene(2)?, 160, 120, 1)?;
+    let baseline_b = render(&pbr_scene(2)?, 160, 120, 4)?;
+    assert_eq!(baseline_a.rgba, baseline_b.rgba, "baseline lighting stays deterministic");
+    Ok(())
+}
