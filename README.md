@@ -652,7 +652,7 @@ repeat held stretches via the writer; `--segments` with `--cache` reuses blake3-
 |---|---|
 | `crates/nsh-scene` | Retained view tree, display list, animation evaluation, stable hash |
 | `crates/nsh-render` | Skia text engine and painter (tight layer bounds, static-prefix snapshot cache, shared image store); wgpu for shader programs |
-| `crates/nsh-motion-3d` | PBR 3D renderer on the CPU and, with its `gpu` feature, on wgpu (PCF shadow map, MSAA, ACES tone map); glTF model loader with animation clips and skins, PNG/JPEG/WebP texture and Radiance HDR/equirectangular environment map loaders, extruded `skrifa` Text3D |
+| `crates/nsh-motion-3d` | PBR 3D renderer on the CPU and, with its `gpu` feature, on wgpu (multi-light PCF shadow maps, MSAA, ACES tone map); glTF model loader with animation clips and skins, PNG/JPEG/WebP texture and Radiance HDR/equirectangular environment map loaders, extruded `skrifa` Text3D |
 | `crates/nsh-media` | PNG/JPEG/WebP stills, SIMD NV12 and Apple NEON BGRA conversion, ffmpeg and native encoders, audio mixer, ordered writer, ffprobe |
 | `crates/nsh-motion` | TSX bundling, `<Layer>`, frame driver, render pipeline, review/studio/MCP, CLI |
 
