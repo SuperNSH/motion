@@ -66,7 +66,7 @@ export type Instances3D = {
 };
 
 export type LightDesc3D = {
-  type: "directional" | "point" | "spot" | "ambient" | "hemisphere";
+  type: "directional" | "point" | "spot" | "ambient" | "hemisphere" | "rectArea";
   color?: ColorInput3D;
   groundColor?: ColorInput3D;
   intensity?: number;
@@ -74,6 +74,8 @@ export type LightDesc3D = {
   target?: Vec3;
   angle?: number;
   cone?: number;
+  width?: number;
+  height?: number;
   shadowMapSize?: number;
   shadowSoftness?: number;
   shadowStrength?: number;
@@ -282,13 +284,15 @@ export type GroupProps = {
 };
 
 export type LightProps = {
-  type: "directional" | "point" | "spot" | "ambient" | "hemisphere";
+  type: "directional" | "point" | "spot" | "ambient" | "hemisphere" | "rectArea";
   color?: string;
   groundColor?: string;
   intensity?: number;
   position?: Vec3Input;
   target?: Vec3Input;
   angle?: number;
+  width?: Value<number>;
+  height?: Value<number>;
   shadowMapSize?: number;
   shadowSoftness?: number;
   shadowStrength?: number;
@@ -383,7 +387,7 @@ const GEOMETRIES: readonly Geometry[] = [
 ];
 const ENVIRONMENTS: readonly Environment3D[] = ["studio", "sunset", "night", "none"];
 const ALIGNS: readonly TextAlign3D[] = ["left", "center", "right"];
-const LIGHT_TYPES: readonly LightProps["type"][] = ["directional", "point", "spot", "ambient", "hemisphere"];
+const LIGHT_TYPES: readonly LightProps["type"][] = ["directional", "point", "spot", "ambient", "hemisphere", "rectArea"];
 
 function read<T>(value: Value<T>): T {
   return typeof value === "function" ? (value as () => T)() : value;
@@ -708,6 +712,15 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
       cone: finite("Light", "angle", l.cone ?? l.angle ?? 30),
     };
     if (l.groundColor !== undefined) out.groundColor = colorInputJson("Light", l.groundColor).slice(0, 3);
+    if (l.type === "rectArea") {
+      out.width = positive("Light", "width", l.width ?? 1);
+      out.height = positive("Light", "height", l.height ?? 1);
+      const pos = out.position as Vec3;
+      const tgt = out.target as Vec3;
+      if (Math.hypot(tgt[0] - pos[0], tgt[1] - pos[1], tgt[2] - pos[2]) < 1e-6) {
+        throw new Error("Light: rectArea position and target must not coincide");
+      }
+    }
     if (l.shadowMapSize !== undefined) out.shadowMapSize = integer("Light", "shadowMapSize", l.shadowMapSize);
     if (l.shadowSoftness !== undefined) out.shadowSoftness = finite("Light", "shadowSoftness", l.shadowSoftness);
     if (l.shadowStrength !== undefined) out.shadowStrength = finite("Light", "shadowStrength", l.shadowStrength);
@@ -1250,14 +1263,19 @@ export function Group3D(props: GroupProps): JSX.Element {
 export function Light(props: LightProps): null {
   const component = "Light";
   const parent = requireParent(component, Scene3DContext());
+  const isRectArea = props.type === "rectArea";
   const dynamicPosition = typeof props.position === "function";
   const dynamicTarget = typeof props.target === "function";
-  const dynamic = dynamicPosition || dynamicTarget;
+  const dynamicWidth = typeof props.width === "function";
+  const dynamicHeight = typeof props.height === "function";
+  const dynamic = dynamicPosition || dynamicTarget || (isRectArea && (dynamicWidth || dynamicHeight));
   let initialized = false;
   let staticPrefix = "";
   let staticSuffix = "";
   let staticPos: Vec3 = [0, 5, 0];
   let staticTarget: Vec3 = [0, 0, 0];
+  let staticWidth = 1;
+  let staticHeight = 1;
   let cachedWorld: Matrix | null = null;
   let cachedJson = "";
   const remove = parent.add((world, lights) => {
@@ -1271,8 +1289,11 @@ export function Light(props: LightProps): null {
       const shadowSoftness = optionalFinite(component, "shadowSoftness", props.shadowSoftness);
       const shadowStrength = optionalFinite(component, "shadowStrength", props.shadowStrength);
       const shadowBounds = optionalFinite(component, "shadowBounds", props.shadowBounds);
+      if (isRectArea && !dynamicWidth) staticWidth = positive(component, "width", props.width === undefined ? 1 : (props.width as number));
+      if (isRectArea && !dynamicHeight) staticHeight = positive(component, "height", props.height === undefined ? 1 : (props.height as number));
+      const rectStatic = isRectArea && !dynamicWidth && !dynamicHeight ? `,"width":${staticWidth},"height":${staticHeight}` : "";
       staticPrefix = `{"type":${JSON.stringify(props.type)},"color":${JSON.stringify(color)},"groundColor":${JSON.stringify(groundColor)},"intensity":${intensity},"position":`;
-      staticSuffix = `,"cone":${cone},"shadowMapSize":${JSON.stringify(shadowMapSize)},"shadowSoftness":${JSON.stringify(shadowSoftness)},"shadowStrength":${JSON.stringify(shadowStrength)},"shadowBounds":${JSON.stringify(shadowBounds)}}`;
+      staticSuffix = `${rectStatic},"cone":${cone},"shadowMapSize":${JSON.stringify(shadowMapSize)},"shadowSoftness":${JSON.stringify(shadowSoftness)},"shadowStrength":${JSON.stringify(shadowStrength)},"shadowBounds":${JSON.stringify(shadowBounds)}}`;
       const defaultPos: Vec3 = props.type === "hemisphere" ? [0, 1, 0] : [0, 5, 0];
       if (!dynamicPosition) staticPos = props.position === undefined ? defaultPos : vec3(component, "position", props.position);
       if (!dynamicTarget) staticTarget = props.target === undefined ? [0, 0, 0] : vec3(component, "target", props.target);
@@ -1283,6 +1304,9 @@ export function Light(props: LightProps): null {
         cachedWorld = world;
         const pos = world === IDENTITY ? staticPos : transformPoint(world, staticPos);
         const tgt = world === IDENTITY ? staticTarget : transformPoint(world, staticTarget);
+        if (isRectArea && Math.hypot(tgt[0] - pos[0], tgt[1] - pos[1], tgt[2] - pos[2]) < 1e-6) {
+          throw new Error(`${component}: rectArea position and target must not coincide`);
+        }
         cachedJson = `${staticPrefix}${formatVec3(pos)},"target":${formatVec3(tgt)}${staticSuffix}`;
       }
       lights.push(cachedJson);
@@ -1292,7 +1316,14 @@ export function Light(props: LightProps): null {
     const tgt = dynamicTarget ? vec3(component, "target", read(props.target)) : staticTarget;
     const wPos = world === IDENTITY ? pos : transformPoint(world, pos);
     const wTgt = world === IDENTITY ? tgt : transformPoint(world, tgt);
-    lights.push(`${staticPrefix}${formatVec3(wPos)},"target":${formatVec3(wTgt)}${staticSuffix}`);
+    if (isRectArea && Math.hypot(wTgt[0] - wPos[0], wTgt[1] - wPos[1], wTgt[2] - wPos[2]) < 1e-6) {
+      throw new Error(`${component}: rectArea position and target must not coincide`);
+    }
+    const rectDynamic =
+      isRectArea && (dynamicWidth || dynamicHeight)
+        ? `,"width":${dynamicWidth ? positive(component, "width", read(props.width) ?? 1) : staticWidth},"height":${dynamicHeight ? positive(component, "height", read(props.height) ?? 1) : staticHeight}`
+        : "";
+    lights.push(`${staticPrefix}${formatVec3(wPos)},"target":${formatVec3(wTgt)}${rectDynamic}${staticSuffix}`);
   });
   cleanup(remove);
   return null;

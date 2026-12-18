@@ -4,13 +4,26 @@ use std::sync::{Arc, OnceLock};
 use glam::Vec3;
 
 use crate::env_map::EnvMap;
-use crate::scene::{Environment, Light, LightKind};
+use crate::error::Result;
+use crate::scene::{Environment, Light, LightKind, rect_area_basis};
 use crate::shadow::ShadowMap;
+
+#[derive(Clone, Copy, Debug)]
+struct RectArea {
+    position: Vec3,
+    radiance: Vec3,
+    right: Vec3,
+    up: Vec3,
+    forward: Vec3,
+    half_width: f32,
+    half_height: f32,
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Direct {
     Sun { to_light: Vec3, radiance: Vec3 },
     Local { position: Vec3, radiance: Vec3, spot: Option<Spot> },
+    RectArea(RectArea),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,7 +75,7 @@ impl Lighting {
         env_intensity: f32,
         env_rotation: f32,
         shadow: Option<ShadowMap>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut direct = Vec::new();
         let mut hemispheres = Vec::new();
         let mut ambient = Vec3::ZERO;
@@ -92,9 +105,21 @@ impl Lighting {
                     };
                     direct.push(Direct::Local { position: light.position, radiance, spot: Some(spot) });
                 }
+                LightKind::RectArea { .. } => {
+                    let (right, up, forward, half_width, half_height) = rect_area_basis(light)?;
+                    direct.push(Direct::RectArea(RectArea {
+                        position: light.position,
+                        radiance,
+                        right,
+                        up,
+                        forward,
+                        half_width,
+                        half_height,
+                    }));
+                }
             }
         }
-        Self {
+        Ok(Self {
             direct,
             hemispheres,
             ambient,
@@ -106,7 +131,7 @@ impl Lighting {
             sh: env_map.map_or_else(|| project(environment), |map| map.sh),
             shadow_index: shadow.as_ref().and(shadow_index),
             shadow,
-        }
+        })
     }
 
     fn rotate_env(&self, d: Vec3) -> Vec3 {
@@ -138,6 +163,24 @@ impl Lighting {
         let coat_alpha2 = coat_alpha * coat_alpha;
         let mut color = Vec3::ZERO;
         for (index, light) in self.direct.iter().enumerate() {
+            if let Direct::RectArea(rect) = *light {
+                let params = ShadePoint {
+                    position: surface.position,
+                    normal,
+                    view,
+                    nv,
+                    alpha,
+                    alpha2,
+                    f0,
+                    diffuse_albedo,
+                    energy_comp,
+                    coat,
+                    coat_alpha,
+                    coat_alpha2,
+                };
+                color += shade_rect_area(rect, params);
+                continue;
+            }
             let Some((to_light, radiance)) = direct_terms(light, surface.position) else {
                 continue;
             };
@@ -222,7 +265,126 @@ fn direct_terms(light: &Direct, position: Vec3) -> Option<(Vec3, Vec3)> {
             };
             (falloff > 0.0).then(|| (to_light, radiance * (falloff / distance2)))
         }
+        Direct::RectArea(_) => None,
     }
+}
+
+struct ShadePoint {
+    position: Vec3,
+    normal: Vec3,
+    view: Vec3,
+    nv: f32,
+    alpha: f32,
+    alpha2: f32,
+    f0: Vec3,
+    diffuse_albedo: Vec3,
+    energy_comp: Vec3,
+    coat: f32,
+    coat_alpha: f32,
+    coat_alpha2: f32,
+}
+
+fn shade_rect_area(rect: RectArea, s: ShadePoint) -> Vec3 {
+    let from_light = s.position - rect.position;
+    let d_plane = from_light.dot(rect.forward);
+    if d_plane <= 1e-5 {
+        return Vec3::ZERO;
+    }
+    let eu = rect.right * rect.half_width;
+    let ev = rect.up * rect.half_height;
+    let c_rel = -from_light;
+    let corners = [c_rel - eu - ev, c_rel + eu - ev, c_rel + eu + ev, c_rel - eu + ev];
+    let heights =
+        [corners[0].dot(s.normal), corners[1].dot(s.normal), corners[2].dot(s.normal), corners[3].dot(s.normal)];
+    let max_h = heights[0].max(heights[1]).max(heights[2]).max(heights[3]);
+    if max_h <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let mut poly = [Vec3::ZERO; 5];
+    let mut poly_count = 0usize;
+    if heights[0] >= 0.0 && heights[1] >= 0.0 && heights[2] >= 0.0 && heights[3] >= 0.0 {
+        poly[0] = corners[0];
+        poly[1] = corners[1];
+        poly[2] = corners[2];
+        poly[3] = corners[3];
+        poly_count = 4;
+    } else {
+        for i in 0..4 {
+            let j = (i + 1) & 3;
+            let curr = corners[i];
+            let next = corners[j];
+            let hc = heights[i];
+            let hn = heights[j];
+            if hc >= 0.0 {
+                poly[poly_count] = curr;
+                poly_count += 1;
+            }
+            if (hc > 0.0 && hn < 0.0) || (hc < 0.0 && hn > 0.0) {
+                let t = hc / (hc - hn);
+                poly[poly_count] = curr + (next - curr) * t;
+                poly_count += 1;
+            }
+        }
+    }
+    let mut vec_irrad = Vec3::ZERO;
+    for i in 0..poly_count {
+        let j = if i + 1 == poly_count { 0 } else { i + 1 };
+        let a = poly[i].normalize_or_zero();
+        let b = poly[j].normalize_or_zero();
+        let c = a.cross(b);
+        let sin_theta = c.length();
+        let cos_theta = a.dot(b);
+        let edge = if sin_theta > 1e-6 { c * (sin_theta.atan2(cos_theta) / sin_theta) } else { c };
+        vec_irrad += edge;
+    }
+    let form_factor = (vec_irrad.dot(s.normal) * 0.5).max(0.0);
+    let to_diff = vec_irrad.normalize_or(s.normal);
+    let half_diff = (to_diff + s.view).normalize_or_zero();
+    let vh_diff = s.view.dot(half_diff).max(0.0);
+    let f_diff_pow5 = (1.0 - vh_diff).powi(5);
+    let fresnel_diff = s.f0 + (Vec3::ONE - s.f0) * f_diff_pow5;
+    let mut diffuse = (Vec3::ONE - fresnel_diff) * (s.diffuse_albedo / PI) * form_factor;
+    if s.coat > 0.0 {
+        let f_coat_diff = (0.04 + 0.96 * f_diff_pow5) * s.coat;
+        diffuse *= 1.0 - f_coat_diff;
+    }
+    let reflected = (2.0 * s.nv * s.normal - s.view).normalize_or(s.normal);
+    let r_u = reflected.dot(rect.right);
+    let r_v = reflected.dot(rect.up);
+    let r_z = reflected.dot(rect.forward);
+    let u0 = from_light.dot(rect.right);
+    let v0 = from_light.dot(rect.up);
+    let t_plane = if r_z < -1e-4 { d_plane / (-r_z) } else { (d_plane / 1e-4) * (1.0 - r_z.max(0.0)) };
+    let u = (u0 + t_plane * r_u).clamp(-rect.half_width, rect.half_width);
+    let v = (v0 + t_plane * r_v).clamp(-rect.half_height, rect.half_height);
+    let rep_offset = (rect.right * u + rect.up * v) - from_light;
+    let dist2 = rep_offset.length_squared().max(1e-4);
+    let dist = dist2.sqrt();
+    let to_light = rep_offset / dist;
+    let nl = s.normal.dot(to_light);
+    let mut specular_total = Vec3::ZERO;
+    if nl > 0.0 {
+        let cos_l = (-to_light).dot(rect.forward).max(0.0);
+        let area = 4.0 * rect.half_width * rect.half_height;
+        let solid_angle = area * cos_l / dist2;
+        let half = (to_light + s.view).normalize_or_zero();
+        let nh = s.normal.dot(half).max(0.0);
+        let vh = s.view.dot(half).max(0.0);
+        let f_pow5 = (1.0 - vh).powi(5);
+        let fresnel = s.f0 + (Vec3::ONE - s.f0) * f_pow5;
+        let radius = (area * cos_l / PI).sqrt();
+        let alpha_area = radius / (2.0 * dist * vh.max(0.1).sqrt());
+        let spec_norm = (s.alpha / (s.alpha + alpha_area)).powi(2);
+        let mut base_spec = fresnel * s.energy_comp * (ggx(nh, s.alpha2) * smith(nl, s.nv, s.alpha2) * spec_norm);
+        if s.coat > 0.0 {
+            let f_coat = (0.04 + 0.96 * f_pow5) * s.coat;
+            let coat_norm = (s.coat_alpha / (s.coat_alpha + alpha_area)).powi(2);
+            let coat_spec = f_coat * ggx(nh, s.coat_alpha2) * smith(nl, s.nv, s.coat_alpha2) * coat_norm;
+            base_spec = base_spec * (1.0 - f_coat) + Vec3::splat(coat_spec);
+        }
+        specular_total = base_spec * (solid_angle * nl);
+    }
+    (diffuse + specular_total) * rect.radiance
 }
 
 fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {

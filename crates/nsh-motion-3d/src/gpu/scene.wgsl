@@ -533,6 +533,154 @@ fn smoothstep_clamped(edge0: f32, edge1: f32, value: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
+fn shade_rect_area(
+    light: Light,
+    position: vec3f,
+    normal: vec3f,
+    view: vec3f,
+    nv: f32,
+    alpha: f32,
+    alpha2: f32,
+    one_minus_alpha2: f32,
+    nv_term: f32,
+    f0: vec3f,
+    diffuse_div_pi: vec3f,
+    energy_comp: vec3f,
+    coat: f32,
+    coat_alpha: f32,
+    coat_alpha2: f32,
+    coat_one_minus_alpha2: f32,
+    coat_nv_term: f32,
+) -> vec3f {
+    let light_pos = light.vector.xyz;
+    let right = light.axis.xyz;
+    let up = light.cone.xyz;
+    let forward = cross(up, right);
+    let half_width = light.axis.w;
+    let half_height = light.cone.w;
+    let from_light = position - light_pos;
+    let d_plane = dot(from_light, forward);
+    if d_plane <= 1e-5 {
+        return vec3f(0.0);
+    }
+    let eu = right * half_width;
+    let ev = up * half_height;
+    let c_rel = -from_light;
+    var corners = array<vec3f, 4>(
+        c_rel - eu - ev,
+        c_rel + eu - ev,
+        c_rel + eu + ev,
+        c_rel - eu + ev,
+    );
+    var heights = array<f32, 4>(
+        dot(corners[0], normal),
+        dot(corners[1], normal),
+        dot(corners[2], normal),
+        dot(corners[3], normal),
+    );
+    let max_h = max(max(heights[0], heights[1]), max(heights[2], heights[3]));
+    if max_h <= 0.0 {
+        return vec3f(0.0);
+    }
+    var poly: array<vec3f, 5>;
+    var poly_count = 0u;
+    if heights[0] >= 0.0 && heights[1] >= 0.0 && heights[2] >= 0.0 && heights[3] >= 0.0 {
+        poly[0] = corners[0];
+        poly[1] = corners[1];
+        poly[2] = corners[2];
+        poly[3] = corners[3];
+        poly_count = 4u;
+    } else {
+        for (var i = 0u; i < 4u; i++) {
+            let j = (i + 1u) & 3u;
+            let curr = corners[i];
+            let next = corners[j];
+            let hc = heights[i];
+            let hn = heights[j];
+            if hc >= 0.0 {
+                poly[poly_count] = curr;
+                poly_count += 1u;
+            }
+            if (hc > 0.0 && hn < 0.0) || (hc < 0.0 && hn > 0.0) {
+                let t = hc / (hc - hn);
+                poly[poly_count] = curr + (next - curr) * t;
+                poly_count += 1u;
+            }
+        }
+    }
+    var vec_irrad = vec3f(0.0);
+    for (var i = 0u; i < poly_count; i++) {
+        let j = select(i + 1u, 0u, i + 1u == poly_count);
+        let a = normalize_or(poly[i], vec3f(0.0));
+        let b = normalize_or(poly[j], vec3f(0.0));
+        let c = cross(a, b);
+        let s = length(c);
+        let d = dot(a, b);
+        if s > 1e-6 {
+            vec_irrad += c * (atan2(s, d) / s);
+        } else {
+            vec_irrad += c;
+        }
+    }
+    let form_factor = max(dot(vec_irrad, normal) * 0.5, 0.0);
+    let to_diff = normalize_or(vec_irrad, normal);
+    let half_diff = normalize_or(to_diff + view, vec3f(0.0));
+    let vh_diff = max(dot(view, half_diff), 0.0);
+    let f_diff_pow5 = pow5(1.0 - vh_diff);
+    let fresnel_diff = f0 + (vec3f(1.0) - f0) * f_diff_pow5;
+    var diffuse = (vec3f(1.0) - fresnel_diff) * diffuse_div_pi * form_factor;
+    if coat > 0.0 {
+        let f_coat_diff = (0.04 + 0.96 * f_diff_pow5) * coat;
+        diffuse *= 1.0 - f_coat_diff;
+    }
+    let reflected = normalize_or(2.0 * nv * normal - view, normal);
+    let r_u = dot(reflected, right);
+    let r_v = dot(reflected, up);
+    let r_z = dot(reflected, forward);
+    let u0 = dot(from_light, right);
+    let v0 = dot(from_light, up);
+    var t_plane = 0.0;
+    if r_z < -1e-4 {
+        t_plane = d_plane / (-r_z);
+    } else {
+        t_plane = (d_plane / 1e-4) * (1.0 - max(r_z, 0.0));
+    }
+    let u = clamp(u0 + t_plane * r_u, -half_width, half_width);
+    let v = clamp(v0 + t_plane * r_v, -half_height, half_height);
+    let rep_offset = (right * u + up * v) - from_light;
+    let dist2 = max(dot(rep_offset, rep_offset), 1e-4);
+    let dist = sqrt(dist2);
+    let to_light = rep_offset * inverseSqrt(dist2);
+    let nl = dot(normal, to_light);
+    var specular_total = vec3f(0.0);
+    if nl > 0.0 {
+        let cos_l = max(dot(-to_light, forward), 0.0);
+        let area = 4.0 * half_width * half_height;
+        let solid_angle = area * cos_l / dist2;
+        let half_vector = normalize_or(to_light + view, vec3f(0.0));
+        let nh = max(dot(normal, half_vector), 0.0);
+        let vh = max(dot(view, half_vector), 0.0);
+        let f_pow5 = pow5(1.0 - vh);
+        let fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
+        let radius = sqrt(area * cos_l / PI);
+        let alpha_area = radius / (2.0 * dist * sqrt(max(vh, 0.1)));
+        let norm_ratio = alpha / (alpha + alpha_area);
+        let spec_norm = norm_ratio * norm_ratio;
+        var base_spec = fresnel * energy_comp
+            * (ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2) * spec_norm);
+        if coat > 0.0 {
+            let f_coat = (0.04 + 0.96 * f_pow5) * coat;
+            let coat_ratio = coat_alpha / (coat_alpha + alpha_area);
+            let coat_norm = coat_ratio * coat_ratio;
+            let coat_spec = f_coat * ggx(nh, coat_alpha2)
+                * smith_pre(nl, nv, coat_nv_term, coat_alpha2, coat_one_minus_alpha2) * coat_norm;
+            base_spec = base_spec * (1.0 - f_coat) + vec3f(coat_spec);
+        }
+        specular_total = base_spec * (solid_angle * nl);
+    }
+    return (diffuse + specular_total) * light.radiance.xyz;
+}
+
 fn shade(
     position: vec3f,
     normal: vec3f,
@@ -561,12 +709,13 @@ fn shade(
     let energy_comp = vec3f(1.0) + f0 * (1.0 / ess - 1.0);
     let coat = clamp(coat_raw, 0.0, 1.0);
     var coat_roughness = 0.04;
+    var coat_alpha = 1e-3;
     var coat_alpha2 = 1e-6;
     var coat_one_minus_alpha2 = 1.0;
     var coat_nv_term = nv;
     if coat > 0.0 {
         coat_roughness = clamp(coat_roughness_raw, 0.04, 1.0);
-        let coat_alpha = max(coat_roughness * coat_roughness, 1e-3);
+        coat_alpha = max(coat_roughness * coat_roughness, 1e-3);
         coat_alpha2 = coat_alpha * coat_alpha;
         coat_one_minus_alpha2 = 1.0 - coat_alpha2;
         coat_nv_term = sqrt(nv2 * coat_one_minus_alpha2 + coat_alpha2);
@@ -575,6 +724,28 @@ fn shade(
     var indirect_diffuse = frame.ambient.xyz;
     for (var index = 0u; index < frame.info.x; index++) {
         let light = frame.lights[index];
+        if light.kind.x > 2.5 {
+            color += shade_rect_area(
+                light,
+                position,
+                normal,
+                view,
+                nv,
+                alpha,
+                alpha2,
+                one_minus_alpha2,
+                nv_term,
+                f0,
+                diffuse_div_pi,
+                energy_comp,
+                coat,
+                coat_alpha,
+                coat_alpha2,
+                coat_one_minus_alpha2,
+                coat_nv_term,
+            );
+            continue;
+        }
         if light.kind.x > 1.5 {
             let weight = 0.5 * dot(normal, light.vector.xyz) + 0.5;
             indirect_diffuse += mix(light.axis.xyz, light.radiance.xyz, weight);
@@ -740,6 +911,28 @@ fn shade_no_coat(
     var indirect_diffuse = frame.ambient.xyz;
     for (var index = 0u; index < frame.info.x; index++) {
         let light = frame.lights[index];
+        if light.kind.x > 2.5 {
+            color += shade_rect_area(
+                light,
+                position,
+                normal,
+                view,
+                nv,
+                alpha,
+                alpha2,
+                one_minus_alpha2,
+                nv_term,
+                f0,
+                diffuse_div_pi,
+                energy_comp,
+                0.0,
+                1e-3,
+                1e-6,
+                1.0,
+                nv,
+            );
+            continue;
+        }
         if light.kind.x > 1.5 {
             let weight = 0.5 * dot(normal, light.vector.xyz) + 0.5;
             indirect_diffuse += mix(light.axis.xyz, light.radiance.xyz, weight);

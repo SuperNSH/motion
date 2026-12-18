@@ -18,6 +18,7 @@ use crate::render::{
 use crate::scene::{
     AlphaMode, Blending, Environment, Fog, Instance, LightKind, Material, Mesh, Object, Scene, Ssao, Texture,
     TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_points, check_transform, linear_to_srgb,
+    rect_area_basis,
 };
 use crate::shade::project;
 
@@ -3660,6 +3661,14 @@ fn frame_uniform(
                 lights.vec4(radiance.extend(0.0));
                 lights.vec4((light.target - light.position).normalize_or(Vec3::NEG_Y).extend(0.0));
                 lights.f32s(&[cone.cos(), (cone * 0.8).cos(), 0.0, 0.0]);
+            }
+            LightKind::RectArea { .. } => {
+                let (right, up, _, half_width, half_height) = rect_area_basis(light)?;
+                lights.f32s(&[3.0, 0.0, 0.0, 0.0]);
+                lights.vec4(light.position.extend(1.0));
+                lights.vec4(radiance.extend(0.0));
+                lights.vec4(right.extend(half_width));
+                lights.vec4(up.extend(half_height));
             }
         }
         count += 1;

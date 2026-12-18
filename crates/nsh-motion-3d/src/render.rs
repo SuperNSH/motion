@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
 use crate::scene::{
     AlphaMode, Blending, Bloom, Camera, Light, LightKind, Material, Object, Scene, Ssao, Texture, ToneMapping,
-    check_clip_plane, check_points, check_transform, linear_to_srgb,
+    check_clip_plane, check_lights, check_points, check_transform, linear_to_srgb,
 };
 use crate::shade::Lighting;
 use crate::shadow::{DEFAULT_SIZE as DEFAULT_SHADOW_SIZE, ShadowMap};
@@ -57,6 +57,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         ssao.check()?;
     }
     let active_ssao = scene.ssao.filter(|ssao| ssao.intensity > 0.0);
+    check_lights(&scene.lights)?;
     let shadow = if scene.shadows { shadow_map(&scene.lights, &triangles, &materials, threads) } else { None };
     let lighting = Lighting::new(
         &scene.lights,
@@ -65,7 +66,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
         scene.env_intensity,
         scene.env_rotation,
         shadow,
-    );
+    )?;
     let mut screen = raster::project(&triangles, &materials, view_projection, camera.position, (width, height));
     raster::order(&mut screen);
     let tiles_x = width.div_ceil(TILE);
