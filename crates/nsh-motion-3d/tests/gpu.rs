@@ -2633,10 +2633,7 @@ fn motion_blur_matches_cpu_with_bloom_ssao_dof_post_sky_and_is_deterministic() -
     let renderer = GpuRenderer::new(&device, &queue)?;
     let size = (160u32, 120u32);
     assert!(
-        renderer
-            .encode_and_submit_scenes(&[], size.0, size.1)
-            .err()
-            .is_some_and(|e| e.message().contains("Scene3D"))
+        renderer.encode_and_submit_scenes(&[], size.0, size.1).err().is_some_and(|e| e.message().contains("Scene3D"))
     );
 
     let box_mesh = Arc::new(primitive("box", &[0.55, 0.55, 0.55])?);

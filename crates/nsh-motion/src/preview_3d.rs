@@ -153,7 +153,10 @@ impl Session {
         let parsed: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(error) => {
-                return (json!({ "id": Value::Null, "ok": false, "error": format!("Scene3D preview: invalid request JSON: {error}") }), false);
+                return (
+                    json!({ "id": Value::Null, "ok": false, "error": format!("Scene3D preview: invalid request JSON: {error}") }),
+                    false,
+                );
             }
         };
         let id = parsed.get("id").cloned().unwrap_or(Value::Null);
@@ -172,10 +175,9 @@ impl Session {
                 };
                 (reply, false)
             }
-            other => (
-                json!({ "id": id, "ok": false, "error": format!("Scene3D preview: unknown op \"{other}\"") }),
-                false,
-            ),
+            other => {
+                (json!({ "id": id, "ok": false, "error": format!("Scene3D preview: unknown op \"{other}\"") }), false)
+            }
         }
     }
 
@@ -341,20 +343,16 @@ fn write_png_atomic(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".tmp-{}-{seq}.png", std::process::id()));
     let result = (|| -> Result<(), String> {
-        let file = File::create(&tmp).map_err(|error| format!("Scene3D preview: creating {}: {error}", tmp.display()))?;
+        let file =
+            File::create(&tmp).map_err(|error| format!("Scene3D preview: creating {}: {error}", tmp.display()))?;
         let mut encoder = png::Encoder::new(file, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|error| format!("Scene3D preview: encoding PNG header: {error}"))?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|error| format!("Scene3D preview: encoding PNG pixels: {error}"))?;
-        writer
-            .finish()
-            .map_err(|error| format!("Scene3D preview: finishing PNG: {error}"))?;
+        let mut writer =
+            encoder.write_header().map_err(|error| format!("Scene3D preview: encoding PNG header: {error}"))?;
+        writer.write_image_data(rgba).map_err(|error| format!("Scene3D preview: encoding PNG pixels: {error}"))?;
+        writer.finish().map_err(|error| format!("Scene3D preview: finishing PNG: {error}"))?;
         fs::rename(&tmp, path)
             .map_err(|error| format!("Scene3D preview: renaming {} to {}: {error}", tmp.display(), path.display()))?;
         Ok(())
@@ -371,17 +369,15 @@ pub(crate) fn file_url(path: &Path) -> Result<String, String> {
     }
     let text = path.to_str().ok_or_else(|| format!("Scene3D preview: non-UTF-8 output path {}", path.display()))?;
     let mut normalized = text.replace('\\', "/");
-    let has_drive = normalized.len() >= 2
-        && normalized.as_bytes()[0].is_ascii_alphabetic()
-        && normalized.as_bytes()[1] == b':';
+    let has_drive =
+        normalized.len() >= 2 && normalized.as_bytes()[0].is_ascii_alphabetic() && normalized.as_bytes()[1] == b':';
     if !normalized.starts_with('/') {
         normalized.insert(0, '/');
     }
     let mut out = String::from("file://");
     for (index, byte) in normalized.bytes().enumerate() {
         let is_drive_colon = has_drive && index == 2 && byte == b':';
-        if is_drive_colon
-            || matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/')
+        if is_drive_colon || matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/')
         {
             out.push(byte as char);
         } else {
@@ -419,9 +415,8 @@ pub(crate) fn resolve_preview_text_objects<'a>(
         if fields.get("kind").and_then(Value::as_str) != Some("text") {
             continue;
         }
-        let has_custom_font = ["fontPath", "fontSrc", "fontData"]
-            .iter()
-            .any(|key| fields.get(*key).is_some_and(|v| !v.is_null()));
+        let has_custom_font =
+            ["fontPath", "fontSrc", "fontData"].iter().any(|key| fields.get(*key).is_some_and(|v| !v.is_null()));
         if has_custom_font {
             continue;
         }
@@ -505,30 +500,15 @@ fn outline_text_object(fields: &Map<String, Value>, assets: &SceneAssets) -> Res
     out.insert("component".to_owned(), json!("Text3D"));
     out.insert("outline".to_owned(), json!(outline));
     out.insert("depth".to_owned(), json!(depth));
-    out.insert(
-        "bevelSize".to_owned(),
-        fields.get("bevelSize").cloned().unwrap_or(Value::Null),
-    );
-    out.insert(
-        "bevelSegments".to_owned(),
-        fields.get("bevelSegments").cloned().unwrap_or(Value::Null),
-    );
+    out.insert("bevelSize".to_owned(), fields.get("bevelSize").cloned().unwrap_or(Value::Null));
+    out.insert("bevelSegments".to_owned(), fields.get("bevelSegments").cloned().unwrap_or(Value::Null));
     out.insert(
         "matrix".to_owned(),
-        fields.get("matrix").cloned().unwrap_or_else(|| json!([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1])),
+        fields.get("matrix").cloned().unwrap_or_else(|| json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])),
     );
-    out.insert(
-        "material".to_owned(),
-        fields.get("material").cloned().unwrap_or(Value::Null),
-    );
-    out.insert(
-        "castShadow".to_owned(),
-        fields.get("castShadow").cloned().unwrap_or(Value::Bool(true)),
-    );
-    out.insert(
-        "receiveShadow".to_owned(),
-        fields.get("receiveShadow").cloned().unwrap_or(Value::Bool(true)),
-    );
+    out.insert("material".to_owned(), fields.get("material").cloned().unwrap_or(Value::Null));
+    out.insert("castShadow".to_owned(), fields.get("castShadow").cloned().unwrap_or(Value::Bool(true)));
+    out.insert("receiveShadow".to_owned(), fields.get("receiveShadow").cloned().unwrap_or(Value::Bool(true)));
     Ok(Some(Value::Object(out)))
 }
 
@@ -561,23 +541,23 @@ mod tests {
             file_url(Path::new("/tmp/my project/frame 1.png")).unwrap(),
             "file:///tmp/my%20project/frame%201.png"
         );
-        assert_eq!(
-            file_url(Path::new("/tmp/café/f.png")).unwrap(),
-            "file:///tmp/caf%C3%A9/f.png"
-        );
+        assert_eq!(file_url(Path::new("/tmp/café/f.png")).unwrap(), "file:///tmp/caf%C3%A9/f.png");
         assert!(file_url(Path::new("relative/frame.png")).is_err());
     }
 
     #[test]
     fn render_writes_valid_png_caches_repeat_requests_and_recovers_after_errors() {
         let (_dir, mut session) = test_session(Renderer::Cpu, 160);
-        let (first, exit) = session.handle_line(&json!({
-            "op": "render",
-            "id": 1,
-            "width": 320,
-            "height": 180,
-            "scene": BOX_SCENE,
-        }).to_string());
+        let (first, exit) = session.handle_line(
+            &json!({
+                "op": "render",
+                "id": 1,
+                "width": 320,
+                "height": 180,
+                "scene": BOX_SCENE,
+            })
+            .to_string(),
+        );
         assert!(!exit);
         assert_eq!(first["ok"], true, "{first}");
         assert_eq!(first["id"], 1);
@@ -590,37 +570,46 @@ mod tests {
         let png_bytes = fs::read(path).expect("png exists");
         assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
 
-        let (second, _) = session.handle_line(&json!({
-            "op": "render",
-            "id": 2,
-            "width": 320,
-            "height": 180,
-            "scene": BOX_SCENE,
-        }).to_string());
+        let (second, _) = session.handle_line(
+            &json!({
+                "op": "render",
+                "id": 2,
+                "width": 320,
+                "height": 180,
+                "scene": BOX_SCENE,
+            })
+            .to_string(),
+        );
         assert_eq!(second["ok"], true);
         assert_eq!(second["cached"], true);
         assert_eq!(second["url"], first["url"]);
 
         let bad = BOX_SCENE.replace("\"box\"", "\"blob\"");
-        let (err_reply, exit) = session.handle_line(&json!({
-            "op": "render",
-            "id": 3,
-            "width": 320,
-            "height": 180,
-            "scene": bad,
-        }).to_string());
+        let (err_reply, exit) = session.handle_line(
+            &json!({
+                "op": "render",
+                "id": 3,
+                "width": 320,
+                "height": 180,
+                "scene": bad,
+            })
+            .to_string(),
+        );
         assert!(!exit);
         assert_eq!(err_reply["ok"], false);
         assert_eq!(err_reply["id"], 3);
         assert!(err_reply["error"].as_str().unwrap_or_default().contains("blob"), "{err_reply}");
 
-        let (recovered, _) = session.handle_line(&json!({
-            "op": "render",
-            "id": 4,
-            "width": 320,
-            "height": 180,
-            "scene": BOX_SCENE,
-        }).to_string());
+        let (recovered, _) = session.handle_line(
+            &json!({
+                "op": "render",
+                "id": 4,
+                "width": 320,
+                "height": 180,
+                "scene": BOX_SCENE,
+            })
+            .to_string(),
+        );
         assert_eq!(recovered["ok"], true);
     }
 
@@ -629,13 +618,16 @@ mod tests {
         let (dir, mut session) = test_session(Renderer::Cpu, 128);
         let outside = dir.path().join("outside.json");
         fs::write(&outside, BOX_SCENE).unwrap();
-        let (denied, _) = session.handle_line(&json!({
-            "op": "render",
-            "id": 1,
-            "width": 128,
-            "height": 72,
-            "sceneFile": outside,
-        }).to_string());
+        let (denied, _) = session.handle_line(
+            &json!({
+                "op": "render",
+                "id": 1,
+                "width": 128,
+                "height": 72,
+                "sceneFile": outside,
+            })
+            .to_string(),
+        );
         assert_eq!(denied["ok"], false);
         assert!(denied["error"].as_str().unwrap_or_default().contains("preview-3d"), "{denied}");
         assert!(outside.is_file(), "rejected file outside out_dir must not be deleted");
@@ -643,13 +635,16 @@ mod tests {
         let out_dir = session.ensure_out_dir().unwrap();
         let req_file = out_dir.join("req-2.json");
         fs::write(&req_file, BOX_SCENE).unwrap();
-        let (ok, _) = session.handle_line(&json!({
-            "op": "render",
-            "id": 2,
-            "width": 128,
-            "height": 72,
-            "sceneFile": req_file,
-        }).to_string());
+        let (ok, _) = session.handle_line(
+            &json!({
+                "op": "render",
+                "id": 2,
+                "width": 128,
+                "height": 72,
+                "sceneFile": req_file,
+            })
+            .to_string(),
+        );
         assert_eq!(ok["ok"], true, "{ok}");
         assert!(!req_file.exists(), "temp sceneFile is deleted after read");
     }
@@ -660,13 +655,16 @@ mod tests {
         let with_text = r#"{"camera":{"position":[0,0.4,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100},"background":[0.05,0.08,0.14,1],"environment":"studio","shadows":false,"antialias":1,"toneMapping":"aces","exposure":1,"fog":null,"bloom":null,"lights":[{"type":"directional","color":[1,1,1],"intensity":2.2,"position":[2,4,3],"target":[0,0,0]}],"objects":[{"kind":"text","component":"Text3D","text":"HI","fontFamily":"Inter","fontWeight":700,"size":0.8,"depth":0.15,"lineHeight":1.25,"align":"center","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{"color":[1,1,1,1]},"castShadow":true,"receiveShadow":true}]}"#;
         let resolved = resolve_preview_text_objects(with_text, &session.assets).expect("resolves Inter text");
         assert!(resolved.contains("\"kind\":\"extrude\""), "{resolved}");
-        let (reply, _) = session.handle_line(&json!({
-            "op": "render",
-            "id": 1,
-            "width": 160,
-            "height": 90,
-            "scene": with_text,
-        }).to_string());
+        let (reply, _) = session.handle_line(
+            &json!({
+                "op": "render",
+                "id": 1,
+                "width": 160,
+                "height": 90,
+                "scene": with_text,
+            })
+            .to_string(),
+        );
         assert_eq!(reply["ok"], true, "{reply}");
     }
 
@@ -674,13 +672,16 @@ mod tests {
     fn empty_text3d_object_renders_without_error() {
         let (_dir, mut session) = test_session(Renderer::Cpu, 128);
         let blank_text = r#"{"camera":{"position":[0,0,4],"target":[0,0,0],"up":[0,1,0],"fov":40,"near":0.1,"far":100},"background":[0.05,0.08,0.14,1],"environment":"none","shadows":false,"antialias":1,"toneMapping":"aces","exposure":1,"fog":null,"bloom":null,"lights":[],"objects":[{"kind":"text","component":"Text3D","text":"","fontFamily":"Inter","fontWeight":700,"size":0.8,"depth":0.15,"lineHeight":1.25,"align":"center","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{"color":[1,1,1,1]},"castShadow":true,"receiveShadow":true}]}"#;
-        let (reply, _) = session.handle_line(&json!({
-            "op": "render",
-            "id": 1,
-            "width": 128,
-            "height": 72,
-            "scene": blank_text,
-        }).to_string());
+        let (reply, _) = session.handle_line(
+            &json!({
+                "op": "render",
+                "id": 1,
+                "width": 128,
+                "height": 72,
+                "scene": blank_text,
+            })
+            .to_string(),
+        );
         assert_eq!(reply["ok"], true, "{reply}");
     }
 
@@ -690,13 +691,16 @@ mod tests {
         let mut urls = Vec::new();
         for index in 0..(MAX_DISK_FRAMES + 4) {
             let scene = BOX_SCENE.replace("2.4,1.8,3.6", &format!("{:.2},1.8,3.6", 2.0 + index as f32 * 0.05));
-            let (reply, _) = session.handle_line(&json!({
-                "op": "render",
-                "id": index + 1,
-                "width": 64,
-                "height": 36,
-                "scene": scene,
-            }).to_string());
+            let (reply, _) = session.handle_line(
+                &json!({
+                    "op": "render",
+                    "id": index + 1,
+                    "width": 64,
+                    "height": 36,
+                    "scene": scene,
+                })
+                .to_string(),
+            );
             assert_eq!(reply["ok"], true, "{reply}");
             urls.push(reply["url"].as_str().unwrap().to_owned());
         }
@@ -720,13 +724,16 @@ mod tests {
     #[test]
     fn auto_renderer_renders_box_scene() {
         let (_dir, mut session) = test_session(Renderer::Auto, 160);
-        let (reply, _) = session.handle_line(&json!({
-            "op": "render",
-            "id": 1,
-            "width": 320,
-            "height": 180,
-            "scene": BOX_SCENE,
-        }).to_string());
+        let (reply, _) = session.handle_line(
+            &json!({
+                "op": "render",
+                "id": 1,
+                "width": 320,
+                "height": 180,
+                "scene": BOX_SCENE,
+            })
+            .to_string(),
+        );
         assert_eq!(reply["ok"], true, "{reply}");
         let backend = reply["backend"].as_str().unwrap();
         assert!(backend == "gpu" || backend == "cpu", "{reply}");

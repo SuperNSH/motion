@@ -248,7 +248,10 @@ fn shade_custom(input: CustomInput) -> vec4f {
     let discarded = pixel(&img, 32, 46);
     assert!(top_mid[0] > 20 || top_mid[2] > 20, "double-sided transparent shader samples map: {top_mid:?}");
     assert!(top_mid[1] > 80, "background shows through alpha 0.5: {top_mid:?}");
-    assert!(discarded[1] > 220 && discarded[0] < 10 && discarded[2] < 10, "discarded region shows green: {discarded:?}");
+    assert!(
+        discarded[1] > 220 && discarded[0] < 10 && discarded[2] < 10,
+        "discarded region shows green: {discarded:?}"
+    );
 
     let inst_wgsl = "fn shade_custom(input: CustomInput) -> vec4f { return vec4f(input.color.xyz, 1.0); }";
     let mut inst_scene = base_scene();
@@ -257,7 +260,10 @@ fn shade_custom(input: CustomInput) -> vec4f {
         matrix: Mat4::IDENTITY,
         material: mat_with(ShaderMaterial::new(inst_wgsl)),
         instances: vec![
-            Instance { matrix: Mat4::from_translation(Vec3::new(-0.9, 0.0, 0.0)), color: Vec4::new(1.0, 0.0, 0.0, 1.0) },
+            Instance {
+                matrix: Mat4::from_translation(Vec3::new(-0.9, 0.0, 0.0)),
+                color: Vec4::new(1.0, 0.0, 0.0, 1.0),
+            },
             Instance { matrix: Mat4::from_translation(Vec3::new(0.9, 0.0, 0.0)), color: Vec4::new(0.0, 0.0, 1.0, 1.0) },
         ],
     });
@@ -399,9 +405,7 @@ fn cpu_renderer_rejects_shader_material_with_actionable_error() -> Result<()> {
     scene.objects.push(Object::Mesh {
         mesh: Arc::new(primitive("plane", &[1.0, 1.0])?),
         matrix: Mat4::IDENTITY,
-        material: mat_with(ShaderMaterial::new(
-            "fn shade_custom(input: CustomInput) -> vec4f { return vec4f(1.0); }",
-        )),
+        material: mat_with(ShaderMaterial::new("fn shade_custom(input: CustomInput) -> vec4f { return vec4f(1.0); }")),
     });
     let err = render(&scene, 32, 32, 1).expect_err("CPU renderer cannot execute WGSL");
     let msg = err.message();

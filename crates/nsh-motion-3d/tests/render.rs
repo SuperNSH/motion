@@ -946,10 +946,8 @@ fn render_scenes_validates_accumulates_hdr_and_is_deterministic() -> Result<()> 
     assert!(!MotionBlur::new(4, 0.0)?.is_active());
     assert!(MotionBlur::new(4, 180.0)?.is_active());
 
-    let parsed = parse_scene(
-        &format!(r#"{{{CAMERA},"environment":"none","motionBlur":{{}},"objects":[]}}"#),
-        &mut NoTextures,
-    )?;
+    let parsed =
+        parse_scene(&format!(r#"{{{CAMERA},"environment":"none","motionBlur":{{}},"objects":[]}}"#), &mut NoTextures)?;
     assert_eq!(parsed.motion_blur, Some(MotionBlur::default()));
 
     let dot_mesh = Arc::new(primitive("box", &[0.25, 0.25, 0.25])?);

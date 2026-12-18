@@ -339,7 +339,11 @@ impl SceneAssets {
 
     pub(crate) fn store_outline(&self, contours: Vec<Vec<Vec2>>) -> String {
         let id = blake3::Hash::from_bytes(nsh_motion_3d::contours_key(&contours)).to_hex().to_string();
-        self.outlines.write().unwrap_or_else(PoisonError::into_inner).entry(id.clone()).or_insert_with(|| contours.into());
+        self.outlines
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id.clone())
+            .or_insert_with(|| contours.into());
         id
     }
 

@@ -75,12 +75,8 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
         }
     }
     let center = scenes[scenes.len() / 2];
-    let final_look = Look {
-        tone: center.tone_mapping,
-        exposure: center.exposure,
-        background: center.background,
-        sky: None,
-    };
+    let final_look =
+        Look { tone: center.tone_mapping, exposure: center.exposure, background: center.background, sky: None };
     let active_post = center.post.as_ref().filter(|post| post.is_active());
     let image = finish(&accum, (width, height), final_look, center.bloom, threads);
     Ok(match active_post {
@@ -89,7 +85,12 @@ pub fn render_scenes(scenes: &[&Scene], width: u32, height: u32, threads: usize)
     })
 }
 
-fn render_radiance(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<(Vec<[f32; 4]>, Look, Option<PostFx>)> {
+fn render_radiance(
+    scene: &Scene,
+    width: u32,
+    height: u32,
+    threads: usize,
+) -> Result<(Vec<[f32; 4]>, Look, Option<PostFx>)> {
     check_image_size(width, height)?;
     if !matches!(scene.antialias, 1 | 2 | 4) {
         return Err(Error::new(format!("Scene3D: antialias must be 1, 2 or 4, not {}", scene.antialias)));
@@ -828,7 +829,8 @@ fn shadows(lights: &[Light], triangles: &[WTri], materials: &[Material], threads
         .iter()
         .filter(|tri| materials[tri.material as usize].shadow_catcher.is_some())
         .flat_map(|tri| tri.vertices.map(|vertex| vertex.world));
-    let (center, radius) = shadow::scene_bounds(casters.iter().flat_map(|(verts, _)| verts.iter().copied()).chain(catchers));
+    let (center, radius) =
+        shadow::scene_bounds(casters.iter().flat_map(|(verts, _)| verts.iter().copied()).chain(catchers));
     Ok(shadow::plan(lights, center, radius)?
         .into_iter()
         .map(|plan| LightShadow::rasterize(plan, &casters, threads))

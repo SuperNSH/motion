@@ -1297,11 +1297,7 @@ impl GpuRenderer {
                 lane.tone_group(self, target_key, None, false, dof_active, &post_radiance, &self.no_glow.clone());
             let tone_env = prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group);
             {
-                let load = if index == 0 {
-                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                } else {
-                    wgpu::LoadOp::Load
-                };
+                let load = if index == 0 { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("nsh-motion-3d accum"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2716,9 +2712,9 @@ impl GpuRenderer {
                         (held_shadow == shadow_view && held_env.as_ref() == env_view).then(|| group.clone())
                     })
                 } else {
-                    slot.frame_group_unshadowed.as_ref().and_then(|(held_env, group)| {
-                        (held_env.as_ref() == env_view).then(|| group.clone())
-                    })
+                    slot.frame_group_unshadowed
+                        .as_ref()
+                        .and_then(|(held_env, group)| (held_env.as_ref() == env_view).then(|| group.clone()))
                 };
                 if let Some(group) = cached {
                     group
@@ -2965,8 +2961,7 @@ impl GpuRenderer {
             {
                 let group =
                     lane.tone_group(self, target_key, None, false, false, &radiance_view, &self.no_glow.clone());
-                let mut pass =
-                    fullscreen_pass(encoder, "nsh-motion-3d transmission backdrop", &transmission.levels[0]);
+                let mut pass = fullscreen_pass(encoder, "nsh-motion-3d transmission backdrop", &transmission.levels[0]);
                 pass.set_pipeline(&self.backdrop_pipeline);
                 pass.set_bind_group(0, &group, &[]);
                 pass.set_bind_group(1, prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group), &[]);

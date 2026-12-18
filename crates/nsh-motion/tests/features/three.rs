@@ -2068,7 +2068,9 @@ fn scene3d_motion_blur_preserves_hdr_and_matches_cpu_gpu_deterministically() {
         assert_eq!(gpu_s1, gpu_none, "GPU samples=1 matches omitted motionBlur bit-identically");
         assert_eq!(gpu_sh0, gpu_none, "GPU shutterAngle=0 matches omitted motionBlur bit-identically");
 
-        for (mode, cpu) in [("wide", &wide), ("hdr", &hdr_blur), ("bloom", &cpu_bloom), ("sky", &cpu_sky), ("gltf", &cpu_gltf)] {
+        for (mode, cpu) in
+            [("wide", &wide), ("hdr", &hdr_blur), ("bloom", &cpu_bloom), ("sky", &cpu_sky), ("gltf", &cpu_gltf)]
+        {
             let (_, gpu) = still_mb(mode, 1, Renderer::Gpu).expect("GPU blur");
             let db = psnr(cpu, &gpu);
             assert!(db >= 40.0, "Scene3D motionBlur mode={mode} GPU matches CPU: {db:.2} dB");
@@ -2120,10 +2122,7 @@ fn reactive_shader_material_renders_validates_and_is_deterministic() {
 
     let cpu_err = still_shader("anim", 0, Renderer::Cpu).expect_err("CPU renderer rejects shader material");
     let cpu_msg = cpu_err.to_string();
-    assert!(
-        cpu_msg.contains("shader") && cpu_msg.contains("--renderer gpu"),
-        "unexpected CPU error: {cpu_msg}"
-    );
+    assert!(cpu_msg.contains("shader") && cpu_msg.contains("--renderer gpu"), "unexpected CPU error: {cpu_msg}");
 
     if cfg!(target_os = "macos") {
         let (_, f0) = still_shader("anim", 0, Renderer::Gpu).expect("GPU shader frame 0");
@@ -2160,20 +2159,20 @@ fn pcss_and_cube_lut_asset_render_with_parity_determinism_and_validation() {
         render_still(&job).map(|_| decode_still(&out))
     };
 
-    let (_, pcss_none) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "pcss-none" })), 0, Renderer::Cpu)
-        .expect("pcss none");
-    let (_, pcss_zero) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "pcss-zero" })), 0, Renderer::Cpu)
-        .expect("pcss zero");
+    let (_, pcss_none) =
+        still_pcss_lut("pcss-lut", Some(json!({ "mode": "pcss-none" })), 0, Renderer::Cpu).expect("pcss none");
+    let (_, pcss_zero) =
+        still_pcss_lut("pcss-lut", Some(json!({ "mode": "pcss-zero" })), 0, Renderer::Cpu).expect("pcss zero");
     assert_eq!(pcss_none, pcss_zero, "shadowRadius 0 matches omitted bit-identically");
 
-    let (_, lut_none) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "none" })), 0, Renderer::Cpu)
-        .expect("lut none");
-    let (_, lut_zero) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "zero" })), 0, Renderer::Cpu)
-        .expect("lut zero");
-    let (_, lut_half) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "half" })), 0, Renderer::Cpu)
-        .expect("lut half");
-    let (_, lut_full) = still_pcss_lut("pcss-lut", Some(json!({ "mode": "full" })), 0, Renderer::Cpu)
-        .expect("lut full");
+    let (_, lut_none) =
+        still_pcss_lut("pcss-lut", Some(json!({ "mode": "none" })), 0, Renderer::Cpu).expect("lut none");
+    let (_, lut_zero) =
+        still_pcss_lut("pcss-lut", Some(json!({ "mode": "zero" })), 0, Renderer::Cpu).expect("lut zero");
+    let (_, lut_half) =
+        still_pcss_lut("pcss-lut", Some(json!({ "mode": "half" })), 0, Renderer::Cpu).expect("lut half");
+    let (_, lut_full) =
+        still_pcss_lut("pcss-lut", Some(json!({ "mode": "full" })), 0, Renderer::Cpu).expect("lut full");
     assert_eq!(lut_none, lut_zero, "lutIntensity 0 matches baseline bit-identically");
     assert_ne!(lut_none, lut_full, "warm .cube LUT transforms pixels");
     assert_ne!(lut_none, lut_half, "lutIntensity 0.5 differs from baseline");

@@ -657,8 +657,11 @@ mod tests {
     #[test]
     fn pcss_works_for_perspective_spot_and_point_lights() {
         let spot_light = Light { shadow_radius: 0.25, ..spot() };
-        let spot_near =
-            LightShadow::rasterize(plan(&[spot_light], Vec3::ZERO, 4.0).expect("plan").remove(0), &occluder_at(0.15), 1);
+        let spot_near = LightShadow::rasterize(
+            plan(&[spot_light], Vec3::ZERO, 4.0).expect("plan").remove(0),
+            &occluder_at(0.15),
+            1,
+        );
         let spot_far =
             LightShadow::rasterize(plan(&[spot_light], Vec3::ZERO, 4.0).expect("plan").remove(0), &occluder_at(2.0), 1);
         let spot_near_w = penumbra_width(&spot_near, 0.8);

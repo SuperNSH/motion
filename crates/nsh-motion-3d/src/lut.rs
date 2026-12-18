@@ -59,9 +59,7 @@ impl Lut3D {
                 }
                 "LUT_3D_SIZE" => {
                     if started_data {
-                        return Err(Error::new(format!(
-                            "post lut: LUT_3D_SIZE appeared after data on line {line_no}"
-                        )));
+                        return Err(Error::new(format!("post lut: LUT_3D_SIZE appeared after data on line {line_no}")));
                     }
                     if size.is_some() {
                         return Err(Error::new(format!("post lut: duplicate LUT_3D_SIZE on line {line_no}")));
@@ -111,9 +109,7 @@ impl Lut3D {
                 }
                 first => {
                     if first.parse::<f32>().is_err() {
-                        return Err(Error::new(format!(
-                            "post lut: invalid line {line_no}: \"{line}\""
-                        )));
+                        return Err(Error::new(format!("post lut: invalid line {line_no}: \"{line}\"")));
                     }
                     let Some(lut_size) = size else {
                         return Err(Error::new(format!("post lut: data row before LUT_3D_SIZE on line {line_no}")));
@@ -227,13 +223,12 @@ fn parse_triple(words: &[&str], label: &str, line_no: usize) -> Result<Vec3> {
     if words.len() != 3 {
         return Err(Error::new(format!("post lut: {label} expects 3 numbers on line {line_no}, got {}", words.len())));
     }
-    let parse = |token: &str| {
-        token
-            .parse::<f32>()
-            .ok()
-            .filter(|value| value.is_finite())
-            .ok_or_else(|| Error::new(format!("post lut: {label} has invalid number \"{token}\" on line {line_no}")))
-    };
+    let parse =
+        |token: &str| {
+            token.parse::<f32>().ok().filter(|value| value.is_finite()).ok_or_else(|| {
+                Error::new(format!("post lut: {label} has invalid number \"{token}\" on line {line_no}"))
+            })
+        };
     Ok(Vec3::new(parse(words[0])?, parse(words[1])?, parse(words[2])?))
 }
 

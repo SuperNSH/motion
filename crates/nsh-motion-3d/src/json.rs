@@ -985,7 +985,9 @@ fn shader_uniform_value(value: &Value, what: &str) -> Result<(Vec4, ShaderUnifor
             Ok((color4(map.get("color"), what)?, ShaderUniformKind::Vec4))
         }
         Value::Array(items) => match items.as_slice() {
-            [x, y] => Ok((Vec4::new(number(Some(x), what)?, number(Some(y), what)?, 0.0, 0.0), ShaderUniformKind::Vec2)),
+            [x, y] => {
+                Ok((Vec4::new(number(Some(x), what)?, number(Some(y), what)?, 0.0, 0.0), ShaderUniformKind::Vec2))
+            }
             [x, y, z] => Ok((
                 Vec4::new(number(Some(x), what)?, number(Some(y), what)?, number(Some(z), what)?, 0.0),
                 ShaderUniformKind::Vec3,
