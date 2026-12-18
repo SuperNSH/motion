@@ -8,7 +8,9 @@ use std::sync::{
 use base64::Engine as _;
 use glam::Vec2;
 use nsh_media::{Frame, FrameSize, encode_png};
-use nsh_motion_3d::{Assets, Mesh, MeshCache, MeshKey, ModelPart, Scene, SvgEmbed, Texture, gpu::GpuRenderer};
+use nsh_motion_3d::{
+    Assets, ClipSelector, Mesh, MeshCache, MeshKey, ModelAsset, ModelPart, Scene, SvgEmbed, Texture, gpu::GpuRenderer,
+};
 use nsh_render::{FontRegistry, SharedGpuContext, TextureSource, rasterize_svg};
 use nsh_scene::{
     DisplayItem, DisplayList,
@@ -266,6 +268,7 @@ struct SceneAssets {
     outlines: RwLock<FxHashMap<String, Outline>>,
     meshes: Mutex<MeshCache>,
     models: RwLock<HashMap<String, Arc<Vec<ModelPart>>>>,
+    animated_models: RwLock<HashMap<String, Arc<ModelAsset>>>,
     textures: RwLock<HashMap<String, Arc<Texture>>>,
     svg_textures: Mutex<TextureCache>,
     scene_textures: Mutex<TextureCache>,
@@ -280,6 +283,7 @@ impl SceneAssets {
             outlines: RwLock::default(),
             meshes: Mutex::new(MeshCache::new(MAX_MESHES)),
             models: RwLock::default(),
+            animated_models: RwLock::default(),
             textures: RwLock::default(),
             svg_textures: Mutex::new(TextureCache::new(MAX_SVG_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
             scene_textures: Mutex::new(TextureCache::new(MAX_SCENE_TEXTURES, MAX_TEXTURE_CACHE_BYTES)),
@@ -626,6 +630,28 @@ impl Assets for SharedLoader<'_> {
             .entry(src.to_owned())
             .or_insert(parts)
             .clone())
+    }
+
+    fn animated_model(
+        &mut self,
+        src: &str,
+        clip: Option<ClipSelector<'_>>,
+        time: f32,
+        looping: bool,
+    ) -> nsh_motion_3d::Result<Vec<ModelPart>> {
+        if let Some(asset) = self.assets.animated_models.read().unwrap_or_else(PoisonError::into_inner).get(src) {
+            return asset.evaluate(clip, time, looping);
+        }
+        let asset = Arc::new(nsh_motion_3d::load_gltf_asset(&read(&self.assets.assets, src)?)?);
+        let asset = self
+            .assets
+            .animated_models
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(src.to_owned())
+            .or_insert(asset)
+            .clone();
+        asset.evaluate(clip, time, looping)
     }
 
     fn texture(&mut self, src: &str) -> nsh_motion_3d::Result<Arc<Texture>> {
@@ -991,6 +1017,49 @@ mod tests {
             };
             assert!(Arc::ptr_eq(left, right), "an unchanged mesh is built once");
         }
+    }
+
+    const SLIDER_GLTF: &str = include_str!("../tests/fixtures/three/slider.gltf");
+
+    #[test]
+    fn an_animated_model_is_parsed_once_and_posed_per_frame() {
+        use glam::{Mat4, Vec3};
+        use nsh_motion_3d::{Assets as _, ClipSelector, Object};
+
+        let (dir, scenes) = scenes();
+        std::fs::write(dir.path().join("slider.gltf"), SLIDER_GLTF).unwrap();
+        let mut loader =
+            super::SharedLoader { assets: &scenes.scene_assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+        let start = loader.animated_model("slider.gltf", Some(ClipSelector::Name("Slide")), 0.0, true).expect("poses");
+        let middle = loader.animated_model("slider.gltf", Some(ClipSelector::Name("Slide")), 0.5, true).expect("poses");
+        let spin = loader.animated_model("slider.gltf", Some(ClipSelector::Index(1)), 0.5, true).expect("poses");
+        let held = scenes.scene_assets.animated_models.read().unwrap();
+        assert_eq!(held.len(), 1, "the model is parsed once for every clip and time");
+        drop(held);
+        assert_eq!(start[0].matrix.transform_point3(Vec3::ZERO), Vec3::new(-1.5, 0.0, 0.0));
+        assert_eq!(middle[0].matrix, Mat4::IDENTITY, "half way through the slide the quad is home");
+        assert!(Arc::ptr_eq(&start[0].mesh, &middle[0].mesh), "a rigid pose reuses the parsed mesh");
+        assert_ne!(spin[0].matrix.transform_vector3(Vec3::X), Vec3::X, "index 1 is the Spin clip");
+        let error = loader
+            .animated_model("slider.gltf", Some(ClipSelector::Name("Nope")), 0.0, true)
+            .err()
+            .expect("no such clip")
+            .message()
+            .to_owned();
+        assert!(error.contains("\"Nope\"") && error.contains("Slide, Spin"), "{error}");
+
+        let object = r#"{"kind":"model","component":"Mesh","src":"slider.gltf","animation":"Slide","animationTime":0.5,"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}"#;
+        let json = EMPTY_SCENE.replace("\"objects\":[]", &format!("\"objects\":[{object}]"));
+        let scene = nsh_motion_3d::parse_scene(&json, &mut loader).expect("the scene parses");
+        let Object::Mesh { matrix, .. } = &scene.objects[0] else {
+            panic!("a mesh");
+        };
+        assert_eq!(*matrix, Mat4::IDENTITY, "the scene JSON poses the model through the same cache");
+        assert_eq!(
+            scenes.scene_assets.models.read().unwrap().len(),
+            0,
+            "an animated model is not loaded as a still one"
+        );
     }
 
     #[test]
