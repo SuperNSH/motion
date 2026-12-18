@@ -97,8 +97,8 @@ test("the inspector edits a text layer's text, preset, size, position, timing, o
   expect([numbers(app, "1")[0], numbers(app, "1")[1]]).toEqual([start, 60 - start]);
   await dragSlider(app, "id:inspector-duration", "Duration", -1);
   expect([text(app, "id:duration-value"), numbers(app, "1")[1]]).toEqual(["1", 1]);
-  await dragSlider(app, "id:inspector-opacity", "Opacity %", -1);
-  expect([text(app, "id:opacity-value"), numbers(app, "1")[8]]).toEqual(["0", 0]);
+  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
+  expect([text(app, "id:opacity-value"), numbers(app, "1")[8]]).toEqual(["0%", 0]);
   expect(checked(app, "Layer visible")).toBe(true);
   await app.press("label:Layer visible");
   expect(checked(app, "Layer visible")).toBe(false);
@@ -136,11 +136,11 @@ test("shape chips, fill, stroke, radius, badge padding, shadow, rotation, scale,
   expect(has(app, "1", "shadow:1")).toBe(true);
   expect([text(app, "id:shadow-y-value"), text(app, "id:shadow-blur-value")]).toEqual(["4", "12"]);
 
-  await dragSlider(app, "id:inspector-rotation", "Rotate °", 0.25);
+  await dragSlider(app, "id:inspector-rotation", "Rotation", 0.25);
   expect(Math.abs(Number(text(app, "id:rotation-value")) - 180)).toBeLessThanOrEqual(4);
   expect(Math.abs(numbers(app, "1")[6] - 180)).toBeLessThanOrEqual(4);
-  await dragSlider(app, "id:inspector-scale", "Scale %", -1);
-  expect([text(app, "id:scale-value"), numbers(app, "1")[7]]).toEqual(["10", 0.1]);
+  await dragSlider(app, "id:inspector-scale", "Scale", -1);
+  expect([text(app, "id:scale-value"), numbers(app, "1")[7]]).toEqual(["10%", 0.1]);
   await dragSlider(app, "id:inspector-w", "W", 0.25);
   expect(Number(text(app, "id:w-value"))).toBeGreaterThan(150);
   expect(checked(app, "Lock layer")).toBe(false);
@@ -461,13 +461,14 @@ test("the Duration field bakes a transition the shorter clip would re-time", asy
   expect(has(app, "1", "in:fade 12 easeOut")).toBe(true);
 });
 
-test("Export MP4 is disabled without an entry, while a render runs and while the sidecar fails to load", () => {
+test("Export MP4 is disabled without an entry, while a render runs and while the sidecar loads or fails to load", () => {
   expect(exportDisabled({ mp4Status: () => "idle" }, [])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "idle" }, ["out/main.mp4"])).toBe(false);
   expect(exportDisabled({ mp4Status: () => "rendering" }, ["out/main.mp4"])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "done" }, ["out/main.mp4"])).toBe(false);
   expect(exportDisabled({ mp4Status: () => "error" }, ["out/main.mp4"])).toBe(false);
   expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "error" }, ["out/main.mp4"])).toBe(true);
+  expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "idle" }, ["out/main.mp4"])).toBe(true);
   expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "missing" }, ["out/main.mp4"])).toBe(false);
   expect(exportDisabled({ mp4Status: () => "idle", loadStatus: () => "loaded" }, ["out/main.mp4"])).toBe(false);
 });
@@ -488,27 +489,46 @@ test("while the sidecar fails to load, Save and Export MP4 are off and Copy TSX 
   expect([app.enabled("id:project-save"), app.enabled("id:project-copy"), app.shows("text:Not loaded")]).toEqual([true, true, false]);
 });
 
-test("a sidecar that fails to load after the Project tab opened turns Save and Export off on that tab, keeps Copy TSX on and shows the sentence", async () => {
+test("a sidecar whose read is still pending keeps Save and Export off on the Project tab until it settles, keeps Copy TSX on and says it is loading", async () => {
   const app = await sidebar();
   await app.press("label:Set export paths");
   await app.press("label:Hold a broken sidecar read");
   expect([text(app, "id:harness-held-load"), app.count("id:project-save")]).toEqual(["idle", 0]);
   await app.press("label:Project tab");
-  expect([app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy"), app.shows("text:Not loaded")]).toEqual([true, true, true, false]);
+  expect([app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy"), app.shows("text:Not loaded"), app.shows("text:Loading…")]).toEqual([false, false, true, false, true]);
+  await app.press("id:project-copy");
+  expect(app.texts().filter((t) => t.startsWith("Copied ")).length).toBe(1);
   await app.press("label:Settle the held sidecar read");
   await app.waitUntil(() => text(app, "id:harness-held-load") === "error", { timeout: 5000 });
   expect(text(app, "id:harness-held-load-error")).toBe('main: layers[0].kind must be text, shape, badge or image, got "sticker"');
   expect([app.accessibility("label:Project tab")?.selected, app.count("id:project-save"), app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy")]).toEqual([true, 1, false, false, true]);
-  expect([app.shows("text:Not loaded"), app.shows('text:Not loaded: main: layers[0].kind must be text, shape, badge or image, got "sticker". The file was left unchanged; Save and Export are off until it loads.')]).toEqual([true, true]);
+  expect([app.shows("text:Not loaded"), app.shows("text:Loading…"), app.shows('text:Not loaded: main: layers[0].kind must be text, shape, badge or image, got "sticker". The file was left unchanged; Save and Export are off until it loads.')]).toEqual([true, false, true]);
 });
 
-// why: the page's own label texts (exact.html: f-fontSize, f-from, f-duration, f-radius, f-transitionInDuration and f-transitionOutDuration), which the window uses verbatim.
+// why: the page's own label texts (exact.html: f-fontSize, f-from, f-duration, f-radius, f-rotation, f-opacity, f-scale, f-shadowX, f-shadowY, f-transitionInDuration and f-transitionOutDuration), which the window uses verbatim.
 test("the inspector's field labels read the browser page's words", async () => {
   const app = await sidebar();
   await app.press("label:Add text layer");
   expect([app.count("label:Size"), app.count("label:Start"), app.count("label:Duration"), app.count("label:Font size"), app.count("label:Start f"), app.count("label:Duration f")]).toEqual([1, 1, 1, 0, 0, 0]);
   await app.press("label:Add shape layer");
   expect([app.count("label:Radius"), app.count("label:Corner radius")]).toEqual([1, 0]);
+  expect([app.count("label:Rotation"), app.count("label:Scale"), app.count("label:Opacity"), app.count("label:Rotate °"), app.count("label:Scale %"), app.count("label:Opacity %")]).toEqual([1, 1, 1, 0, 0, 0]);
+  expect([text(app, "id:scale-value"), text(app, "id:opacity-value")]).toEqual(["100%", "100%"]);
+  // why: the page groups the shadow's X and Y under its fieldset legend "Shadow", and the Transform's X and Y already answer to label:X and label:Y here, so the shadow's carry the section word.
+  await app.press("label:Layer shadow");
+  expect([app.count("label:Shadow X"), app.count("label:Shadow Y"), app.count("label:X offset"), app.count("label:Y offset"), app.count("label:X"), app.count("label:Y")]).toEqual([1, 1, 0, 0, 1, 1]);
+  const position = [text(app, "id:x-value"), text(app, "id:y-value")];
+  await dragSlider(app, "id:inspector-shadow-x", "Shadow X", 0.9);
+  await dragSlider(app, "id:inspector-shadow-y", "Shadow Y", -0.9);
+  expect([text(app, "id:shadow-x-value"), text(app, "id:shadow-y-value"), text(app, "id:x-value"), text(app, "id:y-value")]).toEqual(["50", "-50", position[0], position[1]]);
+  await dragSlider(app, "id:inspector-rotation", "Rotation", 0.25);
+  expect(Math.abs(Number(text(app, "id:rotation-value")) - 180)).toBeLessThanOrEqual(4);
+  await dragSlider(app, "id:inspector-scale", "Scale", -1);
+  expect([text(app, "id:scale-value"), numbers(app, "2")[7]]).toEqual(["10%", 0.1]);
+  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
+  expect([text(app, "id:opacity-value"), numbers(app, "2")[8]]).toEqual(["0%", 0]);
+  await dragSlider(app, "id:inspector-opacity", "Opacity", 0.5);
+  expect([Number(text(app, "id:opacity-value").replace("%", "")) > 40, numbers(app, "2")[8] > 0.4]).toEqual([true, true]);
   await app.press("label:Motion tab");
   await app.press("label:Transition in fade");
   await app.press("label:Transition out fade");
@@ -943,8 +963,8 @@ test("the Style, Layers and locked Motion tabs screenshot at 1280 by 800", async
   await ui4Shot(app, "style");
   await app.scroll("label:Color #f5b541", 600);
   await ui4Shot(app, "style-transform");
-  const rotate = app.layout("label:Rotate °");
-  expect(rotate, "the Rotate field is on screen").not.toBeNull();
+  const rotate = app.layout("label:Rotation");
+  expect(rotate, "the Rotation field is on screen").not.toBeNull();
   expect(rotate!.clipped).toBe(false);
   await app.press("label:Style tab");
   await app.press("label:Add shape layer");

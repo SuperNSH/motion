@@ -1983,7 +1983,11 @@ export function serializeStudioSidecar(state: StudioState, compIds?: readonly st
 }
 
 export function serializeStudioSidecarText(state: StudioState, compIds?: readonly string[]): string {
-  return `${JSON.stringify(serializeStudioSidecar(state, compIds), null, 2)}\n`;
+  return sidecarText(serializeStudioSidecar(state, compIds));
+}
+
+export function sidecarText(sidecar: ReturnType<typeof serializeStudioSidecar>): string {
+  return `${JSON.stringify(sidecar, null, 2)}\n`;
 }
 
 function utf8Length(text: string): number {
@@ -1995,10 +1999,19 @@ function utf8Length(text: string): number {
   return bytes;
 }
 
-// why: Rust reads the sidecar as UTF-8 bytes and NSH's JS has no TextEncoder, so bytes are summed per code point, iterated like the codec's other length limits.
-export function sidecarTooLarge(text: string): string | null {
-  const bytes = utf8Length(text);
-  return bytes > MAX_DOCUMENT_BYTES ? `the sidecar is ${bytes} bytes; the limit is ${MAX_DOCUMENT_BYTES}` : null;
+// why: the document is posted and read as UTF-8 while NSH's JS has no TextEncoder, so bytes are summed per code point, iterated like the codec's other length limits.
+function documentTooLarge(subject: string, document: unknown): string | null {
+  const bytes = utf8Length(JSON.stringify(document));
+  return bytes > MAX_DOCUMENT_BYTES ? `${subject} is ${bytes} bytes; the limit is ${MAX_DOCUMENT_BYTES}` : null;
+}
+
+// why: the browser Studio's 2 MiB is the body limit of POST /api/edits, whose body is one composition's document (50-edits.js editPayload), so it is counted per composition and never on the file.
+export function sidecarTooLarge(sidecar: ReturnType<typeof serializeStudioSidecar>): string | null {
+  for (const [id, document] of Object.entries(sidecar.compositions)) {
+    const tooLarge = documentTooLarge(`composition ${id}`, document);
+    if (tooLarge !== null) return tooLarge;
+  }
+  return null;
 }
 
 class SidecarError extends Error {
@@ -2430,7 +2443,7 @@ export function parseStudioDocument(value: unknown, fps: number): StudioDocument
 }
 
 export function parseStudioSidecar(json: unknown, fpsOf: (id: string) => number): Record<string, StudioDocument> {
-  const value = typeof json === "string" ? parseSidecarText(json) : json;
+  const value = typeof json === "string" ? parseJson(json, "the sidecar is not JSON") : json;
   const fields = objectAt(value, "sidecar");
   if (fields.format !== SIDECAR_FORMAT) fail(`the sidecar's format must be ${SIDECAR_FORMAT}`);
   const compositions = fields.compositions;
@@ -2438,6 +2451,8 @@ export function parseStudioSidecar(json: unknown, fpsOf: (id: string) => number)
   const out: Record<string, StudioDocument> = {};
   for (const id of Object.keys(compositions)) {
     try {
+      const tooLarge = documentTooLarge("the document", compositions[id]);
+      if (tooLarge !== null) fail(tooLarge);
       out[id] = parseStudioDocument(compositions[id], fpsOf(id));
     } catch (error) {
       if (error instanceof SidecarError) fail(`${id}: ${error.message}`);
@@ -2453,12 +2468,6 @@ function parseJson(text: string, message: string): unknown {
   } catch (error) {
     fail(`${message}: ${error instanceof Error ? error.message : String(error)}`);
   }
-}
-
-function parseSidecarText(text: string): unknown {
-  const tooLarge = sidecarTooLarge(text);
-  if (tooLarge !== null) fail(tooLarge);
-  return parseJson(text, "the sidecar is not JSON");
 }
 
 function num(value: number): string {

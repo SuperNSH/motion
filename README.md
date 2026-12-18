@@ -311,18 +311,19 @@ the install line.
   toggles). A gradient fill is the one field the window shows but does not edit: it reads as a gradient with its
   angle and stops, and "Use a colour instead" or any swatch replaces it. Layers and markers are saved to
   `<entry>.studio.json` beside the entry, the file `render --studio` reads, under the same limits as the browser
-  Studio's (1024 layers, 512 keyframes per property, keyframes inside the clip, 2 MiB); a sidecar the browser Studio
-  wrote opens as it is (images, gradients, blend, blur, backdrop blur, text style, markers) and Save keeps every
-  field. While a sidecar fails to load, Save and Export MP4 are off and the status line says so, so the file that
-  could not be read is never written over; Copy TSX still works. A sidecar past 2 MiB, counted in UTF-8 bytes, fails
-  to load the same way, and Save refuses an edit that would push the sidecar past it: nothing is written, and the
-  status line says so. Export MP4 runs `nsh-motion render --studio --renderer gpu` into
-  `out/<composition>.mp4` beside the entry. The stage, that painter and the copied TSX draw a layer the same way (a
-  badge grown to its text, one clip formula per transition edge on both edges of a clip, a line's or arrow's caps
-  flush with the box under a clip transition, an image clipped to its box and border, a gradient's angle and stops,
-  a layer's blur added to its blur transition) and differ only in anti-aliasing, except a badge's slide: the painter
-  measures the grown plate and slides over it, the stage and the copied TSX grow the plate by layout and slide over the
-  stored box. Copy TSX writes what the Rust `to_tsx` writes for the same sidecar, byte for byte
+  Studio's (1024 layers, 512 keyframes per property, keyframes inside the clip, 2 MiB per composition, the size of the
+  edit the browser Studio accepts); a sidecar the browser Studio wrote opens as it is (images, gradients, blend, blur,
+  backdrop blur, text style, markers) and Save keeps every field. While a sidecar is still loading or fails to load,
+  Save and Export MP4 are off and the status line says so, so the file that could not be read is never written over;
+  Copy TSX still works. A composition past 2 MiB, counted in UTF-8 bytes, fails to load the same way, and Save refuses
+  an edit that would push a composition past it: nothing is written, and the status line names the composition.
+  Export MP4 runs `nsh-motion render --studio --renderer gpu` into `out/<composition>.mp4` beside the entry. The
+  stage, that painter and the copied TSX draw a layer the same way (a badge grown to its text, one clip formula per
+  transition edge on both edges of a clip, a line's or arrow's caps flush with the box under a clip transition, an
+  image clipped to its box and border, a gradient's angle and stops, a layer's blur added to its blur transition) and
+  differ only in anti-aliasing, except a badge's slide: the painter measures the grown plate and slides over it, the
+  stage and the copied TSX grow the plate by layout and slide over the stored box.
+  Copy TSX writes what the Rust `to_tsx` writes for the same sidecar, byte for byte
   (`crates/nsh-motion/tests/fixtures/studio/export-parity.tsx` is both exporters' output for `export-parity.studio.json`),
   except a badge, whose plate it grows by layout (`minWidth`/`minHeight`) where the Rust export writes the measured size.
   Every edit is one undo step: a drag, a preset, a split, or a typing session in any

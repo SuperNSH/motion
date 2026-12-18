@@ -306,8 +306,8 @@ test("the inspector edits the selected layer's text, size, position and timing l
   expect(app.count("text:Hello studio")).toBe(2);
   await app.press("label:Jump to end");
   expect(app.count("text:Hello studio")).toBe(3);
-  await dragSlider(app, "id:inspector-opacity", "Opacity %", -1);
-  expect(text(app, "id:opacity-value")).toBe("0");
+  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
+  expect(text(app, "id:opacity-value")).toBe("0%");
   await app.press("label:Layer visible");
   expect(app.count("text:Hello studio")).toBe(2);
 });
@@ -421,11 +421,11 @@ test("a layer's edits repaint its overlay on the stage", async () => {
   await app.press("label:arrow shape");
   expect(app.accessibility("label:arrow shape")?.selected).toBe(true);
   expect(app.count("id:shape-layer-1")).toBe(0);
-  await dragSlider(app, "id:inspector-opacity", "Opacity %", -1);
-  expect(text(app, "id:opacity-value")).toBe("0");
+  await dragSlider(app, "id:inspector-opacity", "Opacity", -1);
+  expect(text(app, "id:opacity-value")).toBe("0%");
   expect(app.count("id:overlay-layer-1"), "a layer at opacity 0 paints nothing, as the render does").toBe(0);
-  await dragSlider(app, "id:inspector-opacity", "Opacity %", 0.5);
-  expect(Number(text(app, "id:opacity-value"))).toBeGreaterThan(40);
+  await dragSlider(app, "id:inspector-opacity", "Opacity", 0.5);
+  expect(Number(text(app, "id:opacity-value").replace("%", ""))).toBeGreaterThan(40);
   expect(app.count("id:overlay-layer-1")).toBe(1);
 });
 
@@ -455,9 +455,31 @@ test("the top bar reports unsaved edits over an earlier save", async () => {
   await app.press("label:Remove the sidecar");
 });
 
-test("saveStatusText orders saving, save errors, load errors, dirty, saved, loaded and idle", () => {
+test("while the sidecar's first read is pending, Save and Export MP4 are off in the top bar and on the Project tab, the status says it is loading, and nothing is written until the read settles", async () => {
+  const app = await open("./pending.tsx", { width: 1175, height: 800, platform: "macos" });
+  expect([text(app, "id:pending-load"), text(app, "id:pending-writes"), text(app, "id:save-status"), app.shows("text:No sidecar yet")]).toEqual(["idle", "0", "Loading scene.studio.json…", false]);
+  expect([app.enabled("id:top-save"), app.enabled("label:Copy the overlay as TSX")]).toEqual([false, true]);
+  await app.keyboard.press("mod+s");
+  expect([text(app, "id:pending-writes"), text(app, "id:save-status")]).toEqual(["0", "Not saved: the sidecar is still loading"]);
+  await app.press("label:Project tab");
+  expect([app.enabled("id:project-save"), app.enabled("id:project-export"), app.enabled("id:project-copy"), app.shows("text:Loading…"), app.shows("text:No sidecar yet"), app.shows("text:Not loaded")]).toEqual([false, false, true, true, false, false]);
+  await app.press("id:project-copy");
+  expect(app.texts().filter((t) => t.startsWith("Copied ")).length).toBe(1);
+  await app.press("label:Settle the sidecar read");
+  await app.waitUntil(() => text(app, "id:pending-load") === "loaded", { timeout: 5000 });
+  expect([text(app, "id:pending-layers"), text(app, "id:pending-markers"), text(app, "id:pending-writes"), text(app, "id:save-status"), app.shows("text:Loading…"), app.shows("text:No sidecar yet")]).toEqual(["original", "Keep me", "0", "Loaded scene.studio.json", false, false]);
+  expect([app.enabled("id:top-save"), app.enabled("id:project-save"), app.enabled("id:project-export")]).toEqual([true, true, true]);
+  await app.press("label:Add a text layer");
+  expect([text(app, "id:pending-layers"), text(app, "id:save-status")]).toEqual(["original,layer-1", "Unsaved changes"]);
+  await app.press("label:Project tab");
+  await app.press("id:project-save");
+  await app.waitUntil(() => text(app, "id:pending-writes") === "1", { timeout: 5000 });
+  expect([text(app, "id:pending-written"), text(app, "id:save-status"), app.shows("text:Saved")]).toEqual(["original,layer-1", "Saved scene.studio.json", true]);
+});
+
+test("saveStatusText orders saving, save errors, load errors, loading, dirty, saved, loaded and missing", () => {
   const store = (patch: Partial<Record<"saveStatus" | "saveError" | "loadStatus" | "loadError" | "dirty" | "sidecarPath", () => unknown>>): StudioStore =>
-    ({ saveStatus: () => "idle", saveError: () => null, loadStatus: () => "idle", loadError: () => null, dirty: () => false, sidecarPath: () => "/tmp/reel.studio.json", ...patch }) as unknown as StudioStore;
+    ({ saveStatus: () => "idle", saveError: () => null, loadStatus: () => "missing", loadError: () => null, dirty: () => false, sidecarPath: () => "/tmp/reel.studio.json", ...patch }) as unknown as StudioStore;
   expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded", dirty: () => true }))).toEqual({ text: "Unsaved changes", color: INK.amber });
   expect(saveStatusText(store({ saveStatus: () => "saved", loadStatus: () => "loaded" }))).toEqual({ text: "Saved reel.studio.json", color: INK.emerald });
   expect(saveStatusText(store({ saveStatus: () => "saving", dirty: () => true }))).toEqual({ text: "Saving…", color: INK.muted });
@@ -466,6 +488,8 @@ test("saveStatusText orders saving, save errors, load errors, dirty, saved, load
   expect(saveStatusText(store({ loadStatus: () => "error", loadError: () => "bad json", saveStatus: () => "error", saveError: () => "the sidecar could not be loaded, so it was left unchanged (bad json)", dirty: () => true }))).toEqual({ text: "Not saved: the sidecar could not be loaded, so it was left unchanged (bad json)", color: INK.rose });
   expect(saveStatusText(store({ loadStatus: () => "missing" }))).toEqual({ text: "No sidecar yet", color: INK.faint });
   expect(saveStatusText(store({ loadStatus: () => "loaded" }))).toEqual({ text: "Loaded reel.studio.json", color: INK.muted });
+  expect(saveStatusText(store({ loadStatus: () => "idle", dirty: () => true }))).toEqual({ text: "Loading reel.studio.json…", color: INK.muted });
+  expect(saveStatusText(store({ loadStatus: () => "idle", saveStatus: () => "error", saveError: () => "the sidecar is still loading" }))).toEqual({ text: "Not saved: the sidecar is still loading", color: INK.rose });
   expect(saveStatusText(store({}))).toEqual({ text: "No sidecar yet", color: INK.faint });
 });
 

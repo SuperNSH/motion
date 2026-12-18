@@ -3,7 +3,7 @@ import { Input } from "nsh/base";
 
 import { previewSequences } from "./host";
 import { timecode } from "./playback";
-import { copyStudioTsx, exportStudioMp4, mp4StatusText, outputSuggestions, saveStudioSidecar, type Mp4Status, type StudioStore } from "./native-studio-store";
+import { copyStudioTsx, exportStudioMp4, mp4StatusText, outputSuggestions, saveBlocked, saveStudioSidecar, type LoadStatus, type Mp4Status, type StudioStore } from "./native-studio-store";
 import {
   BLEND_MODES,
   DEFAULT_TRANSITION,
@@ -92,6 +92,7 @@ const DECORATION_CAPTIONS: Record<StudioTextDecoration, string> = { none: "None"
 const TRANSITION_CAPTIONS: Record<TransitionKind, string> = { fade: "Fade", slideUp: "Slide Up", slideDown: "Slide Down", slideLeft: "Slide Left", slideRight: "Slide Right", scalePop: "Scale Pop", blur: "Blur", wipe: "Wipe", circleIris: "Circle Iris" };
 const EASING_CAPTIONS: Record<StudioEasing, string> = { linear: "Linear", easeIn: "Ease in", easeOut: "Ease out", easeInOut: "Ease in out", spring: "Spring" };
 const DEFAULT_SHADOW = { color: "#00000080", x: 0, y: 4, blur: 12 };
+const percentWithUnit = (value: number): string => `${percent(value)}%`;
 const FALLBACK_TRANSITION: StudioTransition = { kind: "fade", duration: DEFAULT_TRANSITION, easing: "easeOut" };
 const DEFAULT_FILL = "#86aaff";
 const LAST_FILL = new WeakMap<StudioStore, Map<string, string>>();
@@ -524,8 +525,8 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
         <If when={l().shadow !== null}>
           {() => (
             <>
-              <Field {...drag} id="shadow-x" label="X offset" min={-50} max={50} step={1} value={() => l().shadow?.x ?? 0} onChange={(x) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), x: Math.round(x) } })}  disabled={locked()} />
-              <Field {...drag} id="shadow-y" label="Y offset" min={-50} max={50} step={1} value={() => l().shadow?.y ?? 0} onChange={(y) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), y: Math.round(y) } })}  disabled={locked()} />
+              <Field {...drag} id="shadow-x" label="Shadow X" min={-50} max={50} step={1} value={() => l().shadow?.x ?? 0} onChange={(x) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), x: Math.round(x) } })}  disabled={locked()} />
+              <Field {...drag} id="shadow-y" label="Shadow Y" min={-50} max={50} step={1} value={() => l().shadow?.y ?? 0} onChange={(y) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), y: Math.round(y) } })}  disabled={locked()} />
               <Field {...drag} id="shadow-blur" label="Blur" min={0} max={MAX_SHADOW_BLUR} step={1} value={() => l().shadow?.blur ?? 0} onChange={(blur) => patch({ shadow: { ...(l().shadow ?? DEFAULT_SHADOW), blur: Math.round(blur) } })}  disabled={locked()} />
             </>
           )}
@@ -536,9 +537,9 @@ function SingleLayer(props: { store: StudioStore; layer: () => StudioLayer }) {
         <Field {...drag} id="y" label="Y" min={-Math.round(size().height)} max={Math.round(size().height) * 2} step={1} value={() => Math.round(at("y"))} onChange={(y) => patch({ y: Math.round(y) })} disabled={locked()} />
         <Field {...drag} id="w" label="W" min={8} max={Math.round(size().width)} step={1} value={() => Math.round(l().width)} onChange={(width) => patch({ width: Math.round(width) })}  disabled={locked()} />
         <Field {...drag} id="h" label="H" min={8} max={Math.round(size().height)} step={1} value={() => Math.round(l().height)} onChange={(height) => patch({ height: Math.round(height) })}  disabled={locked()} />
-        <Field {...drag} id="rotation" label="Rotate °" min={-360} max={360} step={1} value={() => Math.round(at("rotation"))} onChange={(rotation) => patch({ rotation: Math.round(rotation) })} disabled={locked()} />
-        <Field {...drag} id="scale" label="Scale %" min={0.1} max={3} step={0.01} value={() => at("scale")} format={percent} onChange={(scale) => patch({ scale })}  disabled={locked()} />
-        <Field {...drag} id="opacity" label="Opacity %" min={0} max={1} step={0.01} value={() => at("opacity")} format={percent} onChange={(opacity) => patch({ opacity })}  disabled={locked()} />
+        <Field {...drag} id="rotation" label="Rotation" min={-360} max={360} step={1} value={() => Math.round(at("rotation"))} onChange={(rotation) => patch({ rotation: Math.round(rotation) })} disabled={locked()} />
+        <Field {...drag} id="scale" label="Scale" min={0.1} max={3} step={0.01} value={() => at("scale")} format={percentWithUnit} onChange={(scale) => patch({ scale })}  disabled={locked()} />
+        <Field {...drag} id="opacity" label="Opacity" min={0} max={1} step={0.01} value={() => at("opacity")} format={percentWithUnit} onChange={(opacity) => patch({ opacity })}  disabled={locked()} />
       </Section>
       <Section title="Appearance">
         <ChoiceRow name="Blend" options={BLEND_MODES} captions={BLEND_CAPTIONS} current={() => l().blend} disabled={locked} choose={(blend) => tap(store, () => patch({ blend }))} />
@@ -785,7 +786,8 @@ function LayerRow(props: { store: StudioStore; layer: () => StudioLayer }) {
 }
 
 export function exportDisabled(store: Pick<StudioStore, "mp4Status"> & Partial<Pick<StudioStore, "loadStatus">>, suggestions: readonly string[]): boolean {
-  return suggestions.length === 0 || store.mp4Status() === "rendering" || store.loadStatus?.() === "error";
+  const load: LoadStatus = store.loadStatus?.() ?? "loaded";
+  return suggestions.length === 0 || store.mp4Status() === "rendering" || saveBlocked(load);
 }
 
 function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
@@ -800,6 +802,7 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
   const saveError = () => (store.saveStatus() === "error" ? (store.saveError() ?? "") : "");
   const status = () => {
     if (store.loadStatus() === "error") return { text: "Not loaded", color: INK.rose };
+    if (store.loadStatus() === "idle") return { text: "Loading…", color: INK.muted };
     if (store.dirty()) return { text: "Unsaved changes", color: INK.amber };
     if (store.saveStatus() === "saved" || store.loadStatus() === "loaded") return { text: "Saved", color: INK.emerald };
     return { text: "No sidecar yet", color: INK.faint };
@@ -852,7 +855,7 @@ function ProjectTab(props: { store: StudioStore; copyStatus: Signal<string> }) {
           {() => <Text style={{ color: INK.rose, fontSize: 11, numberOfLines: 3 }}>{saveError()}</Text>}
         </If>
         <ChipRow>
-          <StudioButton testID="project-save" label="Save the sidecar" disabled={() => store.loadStatus() === "error"} onPress={() => void saveStudioSidecar(store)}>
+          <StudioButton testID="project-save" label="Save the sidecar" disabled={() => saveBlocked(store.loadStatus())} onPress={() => void saveStudioSidecar(store)}>
             Save
           </StudioButton>
           <StudioButton testID="project-copy" label="Copy the overlay as TSX" onPress={copy}>

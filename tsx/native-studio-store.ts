@@ -5,7 +5,8 @@ import {
   exportStudioTsx,
   initialStudioState,
   reduceStudio,
-  serializeStudioSidecarText,
+  serializeStudioSidecar,
+  sidecarText,
   sidecarTooLarge,
   type StudioAction,
   type StudioComp,
@@ -19,6 +20,10 @@ import {
 export type LoadStatus = "idle" | "loaded" | "missing" | "error";
 export type SaveStatus = "idle" | "saving" | "saved" | "error";
 export type Mp4Status = "idle" | "rendering" | "done" | "error";
+
+export function saveBlocked(status: LoadStatus): boolean {
+  return status === "idle" || status === "error";
+}
 
 export type StudioStore = {
   state: Signal<StudioState>;
@@ -124,7 +129,7 @@ function project(player: PlayerState, state: StudioState): void {
 
 export function createStudioStore(player: PlayerState, options: StudioStoreOptions = {}): StudioStore {
   const state = signal<StudioState>(initialStudioState());
-  const loadStatus = signal<LoadStatus>("idle");
+  const loadStatus = signal<LoadStatus>(options.load === false ? "missing" : "idle");
   const loadError = signal<string | null>(null);
   const saveStatus = signal<SaveStatus>("idle");
   const saveError = signal<string | null>(null);
@@ -245,6 +250,7 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
       queueMicrotask(() => {
         const late = store.sidecarPath();
         if (late !== null) void loadFrom(store, late);
+        else loadStatus.set("missing");
       });
     }
   }
@@ -254,6 +260,9 @@ export function createStudioStore(player: PlayerState, options: StudioStoreOptio
 function documentOf(state: StudioState): { layers: StudioLayer[]; markers: StudioMarker[] } {
   return state.documents[state.activeCompId ?? ""] ?? { layers: [], markers: [] };
 }
+
+const UNSAVED_SIDECAR = "the sidecar could not be loaded, so it was left unchanged";
+const STILL_LOADING = "the sidecar is still loading";
 
 async function loadFrom(store: StudioStore, path: string): Promise<void> {
   const io = internals.get(store);
@@ -271,10 +280,14 @@ async function loadFrom(store: StudioStore, path: string): Promise<void> {
   } catch (error) {
     io.loadError.set(messageOf(error));
     io.loadStatus.set((error as { code?: unknown }).code === "ENOENT" ? "missing" : "error");
+  } finally {
+    // why: a settled read retires the still-loading refusal, or the status line would keep saying it once the file is in.
+    if (untracked(io.saveError) === STILL_LOADING) {
+      io.saveStatus.set("idle");
+      io.saveError.set(null);
+    }
   }
 }
-
-const UNSAVED_SIDECAR = "the sidecar could not be loaded, so it was left unchanged";
 
 export async function saveStudioSidecar(store: StudioStore): Promise<void> {
   const io = internals.get(store);
@@ -285,24 +298,25 @@ export async function saveStudioSidecar(store: StudioStore): Promise<void> {
     io.saveStatus.set("error");
     return;
   }
-  // why: a sidecar that failed to load may hold layers this window cannot show, so writing over it would erase them.
-  if (untracked(store.loadStatus) === "error") {
-    io.saveError.set(`${UNSAVED_SIDECAR} (${untracked(store.loadError) ?? "unknown error"})`);
+  const load = untracked(io.loadStatus);
+  // why: a sidecar that failed to load may hold layers this window cannot show, and one still loading has not shown them yet, so writing over either would erase them.
+  const refused = load === "error" ? `${UNSAVED_SIDECAR} (${untracked(io.loadError) ?? "unknown error"})` : load === "idle" ? STILL_LOADING : null;
+  if (refused !== null) {
+    io.saveError.set(refused);
     io.saveStatus.set("error");
     return;
   }
   io.saveStatus.set("saving");
   io.saveError.set(null);
   try {
-    const text = serializeStudioSidecarText(untracked(store.state));
-    // why: the browser Studio posts a sidecar body of at most 2 MiB, so a larger file could be read but never edited there again.
-    const tooLarge = sidecarTooLarge(text);
+    const sidecar = serializeStudioSidecar(untracked(store.state));
+    const tooLarge = sidecarTooLarge(sidecar);
     if (tooLarge !== null) {
       io.saveError.set(tooLarge);
       io.saveStatus.set("error");
       return;
     }
-    await io.write(path, text);
+    await io.write(path, sidecarText(sidecar));
     store.dispatch({ type: "MARK_SAVED" });
     io.saveStatus.set("saved");
   } catch (error) {

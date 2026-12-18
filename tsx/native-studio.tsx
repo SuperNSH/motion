@@ -2,7 +2,7 @@ import { Text, View, type JSX } from "nsh";
 import { Button } from "nsh/base";
 
 import type { PlayerState } from "./player";
-import { copyStudioTsx, createStudioStore, saveStudioSidecar, type StudioStore } from "./native-studio-store";
+import { copyStudioTsx, createStudioStore, saveBlocked, saveStudioSidecar, type StudioStore } from "./native-studio-store";
 import { ARROW_HEAD, type StudioAction, type StudioComp, type StudioLayer, type StudioLayerPatch, type StudioTool, type StudioTransition } from "./native-studio-state";
 import { StudioStage, loadStudioFonts } from "./native-studio-stage";
 import { ShortcutsModal, shortcutsOpen, useStudioShortcuts } from "./native-studio-shortcuts";
@@ -44,8 +44,8 @@ export function nativeStudioWindow(state: PlayerState): () => JSX.Element {
   return () => <NativeStudio state={state} />;
 }
 
-export function NativeStudio(props: { state: PlayerState }) {
-  let store = stores.get(props.state);
+export function NativeStudio(props: { state: PlayerState; store?: StudioStore }) {
+  let store = props.store ?? stores.get(props.state);
   if (store === undefined) {
     store = createStudioStore(props.state);
     stores.set(props.state, store);
@@ -112,7 +112,7 @@ function topBar(store: StudioStore): JSX.Element {
         Safe
       </StudioButton>
       <Spacer />
-      <StudioButton testID="top-save" label="Save the sidecar" tone="accent" disabled={() => store.loadStatus() === "error"} onPress={() => void saveStudioSidecar(store)} width={56}>
+      <StudioButton testID="top-save" label="Save the sidecar" tone="accent" disabled={() => saveBlocked(store.loadStatus())} onPress={() => void saveStudioSidecar(store)} width={56}>
         Save
       </StudioButton>
       <StudioButton label="Copy the overlay as TSX" onPress={() => void copyStudioTsx(store)}>
@@ -298,6 +298,7 @@ export function saveStatusText(store: StudioStore): { text: string; color: strin
   if (store.saveStatus() === "saving") return { text: "Saving…", color: INK.muted };
   if (store.saveStatus() === "error") return { text: `Not saved: ${store.saveError() ?? "unknown error"}`, color: INK.rose };
   if (store.loadStatus() === "error") return { text: `Not loaded: ${store.loadError() ?? "unknown error"}. The file was left unchanged; Save and Export are off until it loads.`, color: INK.rose };
+  if (store.loadStatus() === "idle") return { text: `Loading ${fileName(store.sidecarPath() ?? "")}…`, color: INK.muted };
   if (store.dirty()) return { text: "Unsaved changes", color: INK.amber };
   if (store.saveStatus() === "saved") return { text: `Saved ${fileName(store.sidecarPath() ?? "")}`, color: INK.emerald };
   if (store.loadStatus() === "loaded") return { text: `Loaded ${fileName(store.sidecarPath() ?? "")}`, color: INK.muted };
