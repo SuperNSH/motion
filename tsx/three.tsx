@@ -38,6 +38,29 @@ export type TextureSource3D =
   | { svg: string; width: number; height: number; embeds?: Record<string, SvgEmbed3D>; repeat?: Vec2; offset?: Vec2; rotation?: number }
   | { scene: Scene3DDesc | string; width: number; height: number; repeat?: Vec2; offset?: Vec2; rotation?: number };
 
+export type ShaderUniformValue3D = number | Vec2 | Vec3 | [number, number, number, number] | string;
+
+export type ShaderMaterial3D = {
+  wgsl: string;
+  time?: number;
+  uniforms?: Record<string, ShaderUniformValue3D> | ShaderUniformValue3D[];
+  transparent?: boolean;
+};
+
+export type ShaderMaterialOptions3D = {
+  time?: number;
+  uniforms?: Record<string, ShaderUniformValue3D> | ShaderUniformValue3D[];
+  transparent?: boolean;
+  blending?: Blending3D;
+  doubleSided?: boolean;
+  map?: TextureSource3D;
+  clipPlane?: [number, number, number, number] | null;
+  wireframe?: boolean;
+  flatShading?: boolean;
+  color?: string;
+  opacity?: number;
+};
+
 export type Material3D = {
   color?: string;
   metalness?: number;
@@ -74,6 +97,7 @@ export type Material3D = {
   emissiveIntensity?: number;
   shadowCatcher?: number;
   clipPlane?: [number, number, number, number] | null;
+  shader?: ShaderMaterial3D | null;
 };
 
 export type Instances3D = {
@@ -966,6 +990,51 @@ function clipPlaneJson(component: string, value: unknown): [number, number, numb
   return [nx, ny, nz, d];
 }
 
+function shaderUniformJson(component: string, name: string, value: ShaderUniformValue3D): unknown {
+  if (typeof value === "number") return finite(component, `material shader uniform "${name}"`, value);
+  if (typeof value === "string") return { color: colorJson(component, value) };
+  if (Array.isArray(value) && value.length >= 2 && value.length <= 4) {
+    return value.map((item) => finite(component, `material shader uniform "${name}"`, item));
+  }
+  throw new Error(
+    `${component}: material shader uniform "${name}" must be a finite number, color string, or 2-4 element array`,
+  );
+}
+
+function shaderJson(component: string, shader: ShaderMaterial3D | null | undefined): Record<string, unknown> | null {
+  if (shader === undefined || shader === null) return null;
+  if (typeof shader !== "object" || Array.isArray(shader)) {
+    throw new Error(`${component}: material shader must be an object`);
+  }
+  if (typeof shader.wgsl !== "string" || shader.wgsl.trim().length === 0) {
+    throw new Error(`${component}: material shader wgsl must be a non-empty string`);
+  }
+  const time = shader.time === undefined ? 0 : finite(component, "material shader time", shader.time);
+  const transparent = shader.transparent === undefined ? false : boolean(component, "material shader transparent", shader.transparent);
+  let uniforms: Record<string, unknown> | unknown[] | null = null;
+  if (shader.uniforms !== undefined && shader.uniforms !== null) {
+    if (Array.isArray(shader.uniforms)) {
+      if (shader.uniforms.length > 16) {
+        throw new Error(`${component}: material shader accepts at most 16 uniforms, got ${shader.uniforms.length}`);
+      }
+      uniforms = shader.uniforms.map((item, i) => shaderUniformJson(component, String(i), item));
+    } else if (typeof shader.uniforms === "object") {
+      const keys = Object.keys(shader.uniforms).sort();
+      if (keys.length > 16) {
+        throw new Error(`${component}: material shader accepts at most 16 uniforms, got ${keys.length}`);
+      }
+      const out: Record<string, unknown> = {};
+      for (const key of keys) {
+        out[key] = shaderUniformJson(component, key, shader.uniforms[key]);
+      }
+      uniforms = out;
+    } else {
+      throw new Error(`${component}: material shader uniforms must be an object or array`);
+    }
+  }
+  return { wgsl: shader.wgsl, time, transparent, uniforms };
+}
+
 function materialJson(component: string, material: Material3D | null | undefined): Record<string, unknown> | null {
   if (material === undefined || material === null) return null;
   const color = material.color === undefined || material.color === null ? null : colorInputJson(component, material.color as ColorInput3D);
@@ -1012,6 +1081,7 @@ function materialJson(component: string, material: Material3D | null | undefined
     emissiveIntensity: optionalFinite(component, "material emissiveIntensity", material.emissiveIntensity),
     shadowCatcher: optionalFinite(component, "material shadowCatcher", material.shadowCatcher),
     clipPlane: clipPlaneJson(component, material.clipPlane),
+    shader: shaderJson(component, material.shader),
   };
 }
 
@@ -2832,6 +2902,26 @@ export function gridInstances(
   }
   const colors = instanceColors(component, rows * cols, options.colors);
   return colors === undefined ? { matrices } : { matrices, colors };
+}
+
+export function shaderMaterial(wgsl: string, options: ShaderMaterialOptions3D = {}): Material3D {
+  const mat: Material3D = {
+    shader: {
+      wgsl,
+      ...(options.time !== undefined ? { time: options.time } : {}),
+      ...(options.uniforms !== undefined ? { uniforms: options.uniforms } : {}),
+      ...(options.transparent !== undefined ? { transparent: options.transparent } : {}),
+    },
+  };
+  if (options.blending !== undefined) mat.blending = options.blending;
+  if (options.doubleSided !== undefined) mat.doubleSided = options.doubleSided;
+  if (options.map !== undefined) mat.map = options.map;
+  if (options.clipPlane !== undefined) mat.clipPlane = options.clipPlane;
+  if (options.wireframe !== undefined) mat.wireframe = options.wireframe;
+  if (options.flatShading !== undefined) mat.flatShading = options.flatShading;
+  if (options.color !== undefined) mat.color = options.color;
+  if (options.opacity !== undefined) mat.opacity = options.opacity;
+  return mat;
 }
 
 export const materials: Record<"chrome" | "gold" | "plastic" | "matte" | "glass", Material3D> = {

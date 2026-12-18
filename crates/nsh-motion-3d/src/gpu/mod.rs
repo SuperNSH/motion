@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex, PoisonError, RwLock, Weak, mpsc},
 };
 
@@ -18,9 +18,9 @@ use crate::render::{
     sprite_quad,
 };
 use crate::scene::{
-    AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, Material, Mesh, Object, PostFx, Scene, Ssao,
-    Texture, TextureFilter, TextureWrap, ToneMapping, check_clip_plane, check_points, check_reflector, check_sprite,
-    check_transform, linear_to_srgb, rect_area_basis,
+    AlphaMode, Blending, Dof, Environment, Fog, Instance, LightKind, MAX_SHADER_UNIFORMS, Material, Mesh, Object,
+    PostFx, Scene, ShaderMaterial, ShaderUniformKind, Ssao, Texture, TextureFilter, TextureWrap, ToneMapping,
+    check_clip_plane, check_points, check_reflector, check_sprite, check_transform, linear_to_srgb, rect_area_basis,
 };
 use crate::shade::project;
 use crate::shadow::{self, DepthBias, MAX_LAYERS};
@@ -39,6 +39,8 @@ const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 15;
 const INSTANCE_FLOATS: usize = 29;
 const DRAW_BYTES: u64 = 416;
+const SHADER_PARAMS_BYTES: u64 = 16 + 16 * MAX_SHADER_UNIFORMS as u64;
+const MAX_CUSTOM_PIPELINES: usize = 64;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
 const SSAO_BYTES: usize = 64;
@@ -167,6 +169,9 @@ pub struct GpuRenderer {
     shadow_stride: u64,
     scene_module: wgpu::ShaderModule,
     scene_layout: wgpu::PipelineLayout,
+    shader_params_layout: wgpu::BindGroupLayout,
+    custom_pipeline_layout: wgpu::PipelineLayout,
+    shader_compile: Mutex<()>,
     tone_pipeline: wgpu::RenderPipeline,
     shadow_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
@@ -207,6 +212,9 @@ enum PipelineKind {
     AdditiveInstanced,
     AdditiveNoDepth,
     ShadowCatcher,
+    CustomOpaque,
+    CustomTransparent,
+    CustomAdditive,
 }
 
 impl PipelineKind {
@@ -222,12 +230,25 @@ impl PipelineKind {
                 | Self::AdditiveInstanced
                 | Self::AdditiveNoDepth
                 | Self::ShadowCatcher
+                | Self::CustomTransparent
+                | Self::CustomAdditive
         )
     }
 
     fn sort_key(self) -> u8 {
         self as u8
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CustomPipelineKey {
+    wgsl_hash: [u8; 32],
+    samples: u32,
+    blending: Blending,
+    cull_mode: u8,
+    transparent: bool,
+    instanced: bool,
+    reflected: bool,
 }
 
 #[derive(Default)]
@@ -239,6 +260,10 @@ struct Cache {
     samplers: FxHashMap<SamplerKey, wgpu::Sampler>,
     pipelines: FxHashMap<(u32, PipelineKind), wgpu::RenderPipeline>,
     reflected_pipelines: FxHashMap<(u32, PipelineKind), wgpu::RenderPipeline>,
+    custom_pipelines: FxHashMap<CustomPipelineKey, (wgpu::RenderPipeline, u64)>,
+    custom_order: BTreeMap<u64, CustomPipelineKey>,
+    custom_clock: u64,
+    custom_pipeline_compiles: usize,
     prune_meshes_at: usize,
     prune_bounds_at: usize,
     prune_textures_at: usize,
@@ -266,6 +291,8 @@ struct Lane {
     frame_group_shadowed: Option<(Option<wgpu::TextureView>, wgpu::BindGroup)>,
     frame_group_unshadowed: Option<(Option<wgpu::TextureView>, wgpu::BindGroup)>,
     draw_buffer: Option<(wgpu::Buffer, u64)>,
+    shader_buffer: Option<(wgpu::Buffer, u64)>,
+    shader_group: Option<wgpu::BindGroup>,
     default_draw_group: Option<wgpu::BindGroup>,
     draw_groups: FxHashMap<DrawGroupKey, DrawGroupEntry>,
     frame_draw_groups: Vec<Option<wgpu::BindGroup>>,
@@ -376,6 +403,7 @@ struct PreparedDraw {
     casts_shadow: bool,
     clipped: bool,
     draw_offset: u32,
+    custom: Option<(usize, u32)>,
     camera_dist_sq: f32,
 }
 
@@ -391,6 +419,7 @@ struct PreparedFrame {
     world_floats: Vec<f32>,
     instance_floats: Vec<f32>,
     draw_bytes: Vec<u8>,
+    shader_bytes: Vec<u8>,
     frame_bytes: [u8; FRAME_BYTES],
     frame_write_len: usize,
     shadow: Option<ShadowSet>,
@@ -404,6 +433,8 @@ struct PreparedFrame {
     post: Option<[u8; POST_BYTES]>,
     pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
     reflect_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
+    custom_pipelines: Vec<wgpu::RenderPipeline>,
+    custom_reflect_pipelines: Vec<Option<wgpu::RenderPipeline>>,
 }
 
 #[derive(Clone, Copy)]
@@ -587,6 +618,10 @@ impl GpuRenderer {
             label: Some("nsh-motion-3d transmission"),
             entries: &[entry(0, fragment, filtered), entry(1, fragment, filtering_sampler)],
         });
+        let shader_params_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nsh-motion-3d custom shader"),
+            entries: &[entry(0, fragment, uniform(true))],
+        });
         let mip_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nsh-motion-3d transmission mip"),
             entries: &[entry(0, fragment, filtered)],
@@ -637,6 +672,7 @@ impl GpuRenderer {
             })
         };
         let scene_layout = layout(&[&frame_layout, &draw_layout]);
+        let custom_pipeline_layout = layout(&[&frame_layout, &draw_layout, &shader_params_layout]);
         let refraction_layout = layout(&[&frame_layout, &draw_layout, &transmission_layout]);
         let shadow_layout = layout(&[&shadow_frame_layout, &draw_layout]);
         let tone_pipeline_layout = layout(&[&tone_layout, &tone_env_layout]);
@@ -1125,6 +1161,9 @@ impl GpuRenderer {
             shadow_clip_instanced_pipeline,
             scene_module,
             scene_layout,
+            shader_params_layout,
+            custom_pipeline_layout,
+            shader_compile: Mutex::new(()),
             tone_pipeline,
             shadow_sampler,
             linear_sampler,
@@ -1143,6 +1182,11 @@ impl GpuRenderer {
             shadow_stride: SHADOW_LAYER_BYTES
                 .next_multiple_of(u64::from(device.limits().min_uniform_buffer_offset_alignment)),
         }
+    }
+
+    pub fn custom_pipeline_stats(&self) -> (usize, usize) {
+        let cache = self.cache_read();
+        (cache.custom_pipelines.len(), cache.custom_pipeline_compiles)
     }
 
     pub fn encode_and_submit(&self, scene: &Scene, width: u32, height: u32) -> Result<GpuImage> {
@@ -1407,6 +1451,8 @@ impl GpuRenderer {
         scene.objects.iter().try_for_each(check_material)?;
         let alignment =
             DRAW_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
+        let shader_alignment =
+            SHADER_PARAMS_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
         let mut opaque_world: Vec<WorldTriangle> = Vec::new();
         let mut transparent_world: Vec<WorldTriangle> = Vec::new();
         let mut world_materials: Vec<Material> = Vec::new();
@@ -1414,8 +1460,12 @@ impl GpuRenderer {
         let mut has_casters = false;
         let mut draws: Vec<PreparedDraw> = Vec::with_capacity(scene.objects.len());
         let mut draw_bytes: Vec<u8> = Vec::with_capacity(scene.objects.len() * alignment as usize);
+        let mut shader_bytes: Vec<u8> = Vec::new();
         let mut instance_floats: Vec<f32> = Vec::new();
         let mut pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline> = FxHashMap::default();
+        let mut custom_map: FxHashMap<CustomPipelineKey, usize> = FxHashMap::default();
+        let mut custom_pipelines: Vec<wgpu::RenderPipeline> = Vec::new();
+        let mut custom_shaders: Vec<(CustomPipelineKey, &ShaderMaterial)> = Vec::new();
         let has_normal_transparent = scene_has_normal_transparent(scene);
         let mut cache_hit_all = true;
         {
@@ -1473,13 +1523,46 @@ impl GpuRenderer {
                             cache_hit_all = false;
                             break;
                         };
-                        if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pipeline) {
-                            let Some(pipe) = cache.pipelines.get(&(samples, pipeline)).cloned() else {
+                        let custom = if let Some(shader) = &material.shader {
+                            let key = custom_pipeline_key(
+                                shader,
+                                samples,
+                                material.blending,
+                                material.double_sided,
+                                mirrored,
+                                false,
+                                false,
+                                false,
+                            );
+                            let Some(idx) = lookup_custom_cached(
+                                &cache,
+                                key,
+                                shader,
+                                &mut custom_map,
+                                &mut custom_pipelines,
+                                &mut custom_shaders,
+                            ) else {
                                 cache_hit_all = false;
                                 break;
                             };
-                            slot.insert(pipe);
-                        }
+                            let offset = push_custom_params(
+                                &mut shader_bytes,
+                                shader,
+                                false,
+                                material.blending,
+                                shader_alignment,
+                            );
+                            Some((idx, offset))
+                        } else {
+                            if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pipeline) {
+                                let Some(pipe) = cache.pipelines.get(&(samples, pipeline)).cloned() else {
+                                    cache_hit_all = false;
+                                    break;
+                                };
+                                slot.insert(pipe);
+                            }
+                            None
+                        };
                         let draw_offset = draw_bytes.len() as u32;
                         push_draw(&mut draw_bytes, material, matrix, mirrored, alignment);
                         draws.push(PreparedDraw {
@@ -1490,6 +1573,7 @@ impl GpuRenderer {
                             casts_shadow,
                             clipped: material.clip_plane.is_some(),
                             draw_offset,
+                            custom,
                             camera_dist_sq,
                         });
                     }
@@ -1531,18 +1615,82 @@ impl GpuRenderer {
                             cache_hit_all = false;
                             break;
                         };
-                        let pipeline = if material.blending == Blending::Additive {
+                        let pipeline = if material.shader.is_some() {
+                            if material.blending == Blending::Additive {
+                                PipelineKind::CustomAdditive
+                            } else {
+                                PipelineKind::CustomOpaque
+                            }
+                        } else if material.blending == Blending::Additive {
                             PipelineKind::AdditiveInstanced
                         } else {
                             PipelineKind::OpaqueInstanced
                         };
-                        if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pipeline) {
-                            let Some(pipe) = cache.pipelines.get(&(samples, pipeline)).cloned() else {
+                        let custom_batch = if let Some(shader) = &material.shader {
+                            let transparent = material.is_transparent();
+                            let (mut has_normal, mut has_mirrored) = (false, false);
+                            for inst in instances {
+                                let combined = *matrix * inst.matrix;
+                                check_transform(&combined)?;
+                                if combined.determinant() < 0.0 {
+                                    has_mirrored = true;
+                                } else {
+                                    has_normal = true;
+                                }
+                            }
+                            let offset = push_custom_params(
+                                &mut shader_bytes,
+                                shader,
+                                transparent,
+                                material.blending,
+                                shader_alignment,
+                            );
+                            let mut pair = [None, None];
+                            let mut missed = false;
+                            for (slot, (needed, mirrored)) in
+                                [(has_normal, false), (has_mirrored, true)].into_iter().enumerate()
+                            {
+                                if !needed {
+                                    continue;
+                                }
+                                let key = custom_pipeline_key(
+                                    shader,
+                                    samples,
+                                    material.blending,
+                                    material.double_sided,
+                                    mirrored,
+                                    transparent,
+                                    true,
+                                    false,
+                                );
+                                let Some(idx) = lookup_custom_cached(
+                                    &cache,
+                                    key,
+                                    shader,
+                                    &mut custom_map,
+                                    &mut custom_pipelines,
+                                    &mut custom_shaders,
+                                ) else {
+                                    missed = true;
+                                    break;
+                                };
+                                pair[slot] = Some((idx, offset));
+                            }
+                            if missed {
                                 cache_hit_all = false;
                                 break;
-                            };
-                            slot.insert(pipe);
-                        }
+                            }
+                            Some(pair)
+                        } else {
+                            if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pipeline) {
+                                let Some(pipe) = cache.pipelines.get(&(samples, pipeline)).cloned() else {
+                                    cache_hit_all = false;
+                                    break;
+                                };
+                                slot.insert(pipe);
+                            }
+                            None
+                        };
                         push_instanced_draws(
                             geometry,
                             matrix,
@@ -1550,6 +1698,7 @@ impl GpuRenderer {
                             instances,
                             maps,
                             pipeline,
+                            custom_batch,
                             casts_shadow,
                             scene.shadows,
                             alignment,
@@ -1587,6 +1736,10 @@ impl GpuRenderer {
         if !cache_hit_all {
             draws.clear();
             draw_bytes.clear();
+            shader_bytes.clear();
+            custom_map.clear();
+            custom_pipelines.clear();
+            custom_shaders.clear();
             instance_floats.clear();
             shadow_boxes.clear();
             has_casters = false;
@@ -1636,7 +1789,38 @@ impl GpuRenderer {
                         );
                         let camera_dist_sq = draw_dist_sq(geometry.local_bounds, matrix, camera.position);
                         let maps = cache.draw_maps(&self.device, &self.queue, material);
-                        pipelines.entry(pipeline).or_insert_with(|| cache.pipeline(self, samples, pipeline));
+                        let custom = if let Some(shader) = &material.shader {
+                            let key = custom_pipeline_key(
+                                shader,
+                                samples,
+                                material.blending,
+                                material.double_sided,
+                                mirrored,
+                                false,
+                                false,
+                                false,
+                            );
+                            let idx = resolve_custom_pipeline(
+                                self,
+                                &mut cache,
+                                key,
+                                shader,
+                                &mut custom_map,
+                                &mut custom_pipelines,
+                                &mut custom_shaders,
+                            )?;
+                            let offset = push_custom_params(
+                                &mut shader_bytes,
+                                shader,
+                                false,
+                                material.blending,
+                                shader_alignment,
+                            );
+                            Some((idx, offset))
+                        } else {
+                            pipelines.entry(pipeline).or_insert_with(|| cache.pipeline(self, samples, pipeline));
+                            None
+                        };
                         let draw_offset = draw_bytes.len() as u32;
                         push_draw(&mut draw_bytes, material, matrix, mirrored, alignment);
                         draws.push(PreparedDraw {
@@ -1647,6 +1831,7 @@ impl GpuRenderer {
                             casts_shadow,
                             clipped: material.clip_plane.is_some(),
                             draw_offset,
+                            custom,
                             camera_dist_sq,
                         });
                     }
@@ -1676,12 +1861,69 @@ impl GpuRenderer {
                         };
                         let geometry = cache.geometry(&self.device, mesh, shape);
                         let maps = cache.draw_maps(&self.device, &self.queue, material);
-                        let pipeline = if material.blending == Blending::Additive {
+                        let pipeline = if material.shader.is_some() {
+                            if material.blending == Blending::Additive {
+                                PipelineKind::CustomAdditive
+                            } else {
+                                PipelineKind::CustomOpaque
+                            }
+                        } else if material.blending == Blending::Additive {
                             PipelineKind::AdditiveInstanced
                         } else {
                             PipelineKind::OpaqueInstanced
                         };
-                        pipelines.entry(pipeline).or_insert_with(|| cache.pipeline(self, samples, pipeline));
+                        let custom_batch = if let Some(shader) = &material.shader {
+                            let transparent = material.is_transparent();
+                            let (mut has_normal, mut has_mirrored) = (false, false);
+                            for inst in instances {
+                                let combined = *matrix * inst.matrix;
+                                check_transform(&combined)?;
+                                if combined.determinant() < 0.0 {
+                                    has_mirrored = true;
+                                } else {
+                                    has_normal = true;
+                                }
+                            }
+                            let offset = push_custom_params(
+                                &mut shader_bytes,
+                                shader,
+                                transparent,
+                                material.blending,
+                                shader_alignment,
+                            );
+                            let mut pair = [None, None];
+                            for (slot, (needed, mirrored)) in
+                                [(has_normal, false), (has_mirrored, true)].into_iter().enumerate()
+                            {
+                                if !needed {
+                                    continue;
+                                }
+                                let key = custom_pipeline_key(
+                                    shader,
+                                    samples,
+                                    material.blending,
+                                    material.double_sided,
+                                    mirrored,
+                                    transparent,
+                                    true,
+                                    false,
+                                );
+                                let idx = resolve_custom_pipeline(
+                                    self,
+                                    &mut cache,
+                                    key,
+                                    shader,
+                                    &mut custom_map,
+                                    &mut custom_pipelines,
+                                    &mut custom_shaders,
+                                )?;
+                                pair[slot] = Some((idx, offset));
+                            }
+                            Some(pair)
+                        } else {
+                            pipelines.entry(pipeline).or_insert_with(|| cache.pipeline(self, samples, pipeline));
+                            None
+                        };
                         push_instanced_draws(
                             geometry,
                             matrix,
@@ -1689,6 +1931,7 @@ impl GpuRenderer {
                             instances,
                             maps,
                             pipeline,
+                            custom_batch,
                             casts_shadow,
                             scene.shadows,
                             alignment,
@@ -1850,6 +2093,8 @@ impl GpuRenderer {
             let mut world_hit_all = true;
             let base_draws = draws.len();
             let base_draw_bytes = draw_bytes.len();
+            let base_shader_bytes = shader_bytes.len();
+            let base_custom_len = custom_shaders.len();
             {
                 let cache = self.cache_read();
                 for &(material_idx, ref range, transparent) in &world_runs {
@@ -1859,13 +2104,41 @@ impl GpuRenderer {
                         world_hit_all = false;
                         break;
                     };
-                    if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pipeline) {
-                        let Some(pipe) = cache.pipelines.get(&(samples, pipeline)).cloned() else {
+                    let custom = if let Some(shader) = &mat.shader {
+                        let key = custom_pipeline_key(
+                            shader,
+                            samples,
+                            mat.blending,
+                            mat.double_sided,
+                            false,
+                            transparent,
+                            false,
+                            false,
+                        );
+                        let Some(idx) = lookup_custom_cached(
+                            &cache,
+                            key,
+                            shader,
+                            &mut custom_map,
+                            &mut custom_pipelines,
+                            &mut custom_shaders,
+                        ) else {
                             world_hit_all = false;
                             break;
                         };
-                        slot.insert(pipe);
-                    }
+                        let offset =
+                            push_custom_params(&mut shader_bytes, shader, transparent, mat.blending, shader_alignment);
+                        Some((idx, offset))
+                    } else {
+                        if let std::collections::hash_map::Entry::Vacant(slot) = pipelines.entry(pipeline) {
+                            let Some(pipe) = cache.pipelines.get(&(samples, pipeline)).cloned() else {
+                                world_hit_all = false;
+                                break;
+                            };
+                            slot.insert(pipe);
+                        }
+                        None
+                    };
                     let draw_offset = draw_bytes.len() as u32;
                     push_draw(&mut draw_bytes, mat, &Mat4::IDENTITY, false, alignment);
                     draws.push(PreparedDraw {
@@ -1876,6 +2149,7 @@ impl GpuRenderer {
                         casts_shadow: false,
                         clipped: mat.clip_plane.is_some(),
                         draw_offset,
+                        custom,
                         camera_dist_sq: f32::INFINITY,
                     });
                 }
@@ -1883,12 +2157,42 @@ impl GpuRenderer {
             if !world_hit_all {
                 draws.truncate(base_draws);
                 draw_bytes.truncate(base_draw_bytes);
+                shader_bytes.truncate(base_shader_bytes);
+                custom_pipelines.truncate(base_custom_len);
+                custom_shaders.truncate(base_custom_len);
+                custom_map.retain(|_, &mut idx| idx < base_custom_len);
                 let mut cache = self.cache_write();
                 for (material_idx, range, transparent) in world_runs {
                     let mat = &world_materials[material_idx];
                     let pipeline = pipeline_kind(mat, false, false, true, transparent);
                     let maps = cache.draw_maps(&self.device, &self.queue, mat);
-                    pipelines.entry(pipeline).or_insert_with(|| cache.pipeline(self, samples, pipeline));
+                    let custom = if let Some(shader) = &mat.shader {
+                        let key = custom_pipeline_key(
+                            shader,
+                            samples,
+                            mat.blending,
+                            mat.double_sided,
+                            false,
+                            transparent,
+                            false,
+                            false,
+                        );
+                        let idx = resolve_custom_pipeline(
+                            self,
+                            &mut cache,
+                            key,
+                            shader,
+                            &mut custom_map,
+                            &mut custom_pipelines,
+                            &mut custom_shaders,
+                        )?;
+                        let offset =
+                            push_custom_params(&mut shader_bytes, shader, transparent, mat.blending, shader_alignment);
+                        Some((idx, offset))
+                    } else {
+                        pipelines.entry(pipeline).or_insert_with(|| cache.pipeline(self, samples, pipeline));
+                        None
+                    };
                     let draw_offset = draw_bytes.len() as u32;
                     push_draw(&mut draw_bytes, mat, &Mat4::IDENTITY, false, alignment);
                     draws.push(PreparedDraw {
@@ -1899,6 +2203,7 @@ impl GpuRenderer {
                         casts_shadow: false,
                         clipped: mat.clip_plane.is_some(),
                         draw_offset,
+                        custom,
                         camera_dist_sq: f32::INFINITY,
                     });
                 }
@@ -1940,6 +2245,7 @@ impl GpuRenderer {
             frame_uniform_with(scene, view_projection, scene.camera.position, Vec4::ZERO, shadow.as_ref())?;
         let mut reflectors: Vec<PreparedReflector> = Vec::with_capacity(reflector_quads.len());
         let mut reflect_pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline> = FxHashMap::default();
+        let mut custom_reflect_pipelines: Vec<Option<wgpu::RenderPipeline>> = vec![None; custom_pipelines.len()];
         if !reflector_quads.is_empty() {
             let (forward, right, up) = camera_basis(&scene.camera);
             let mut cache = self.cache_write();
@@ -1951,6 +2257,15 @@ impl GpuRenderer {
                     draw.pipeline,
                     PipelineKind::Refractive | PipelineKind::ShadowCatcher | PipelineKind::Reflector
                 ) {
+                    continue;
+                }
+                if let Some((idx, _)) = draw.custom {
+                    if custom_reflect_pipelines[idx].is_none() {
+                        let (key, shader) = custom_shaders[idx];
+                        let reflected_key = CustomPipelineKey { reflected: true, ..key };
+                        let pipe = cache.custom_pipeline(self, reflected_key, shader)?;
+                        custom_reflect_pipelines[idx] = Some(pipe);
+                    }
                     continue;
                 }
                 reflect_pipelines
@@ -1990,6 +2305,7 @@ impl GpuRenderer {
                         casts_shadow: false,
                         clipped: false,
                         draw_offset,
+                        custom: None,
                         camera_dist_sq: f32::INFINITY,
                     },
                     frame_bytes: r_frame_bytes,
@@ -2016,6 +2332,7 @@ impl GpuRenderer {
             world_floats,
             instance_floats,
             draw_bytes,
+            shader_bytes,
             frame_bytes,
             frame_write_len,
             shadow,
@@ -2029,6 +2346,8 @@ impl GpuRenderer {
             post,
             pipelines,
             reflect_pipelines,
+            custom_pipelines,
+            custom_reflect_pipelines,
         })
     }
 
@@ -2218,6 +2537,12 @@ impl GpuRenderer {
             let draw_buffer = lane.draw_buffer(&self.device, prepared.draw_bytes.len() as u64).clone();
             self.queue.write_buffer(&draw_buffer, 0, &prepared.draw_bytes);
         }
+        let shader_group = (!prepared.shader_bytes.is_empty()).then(|| {
+            let (buffer, group) =
+                lane.shader_buffer(&self.device, &self.shader_params_layout, prepared.shader_bytes.len() as u64);
+            self.queue.write_buffer(buffer, 0, &prepared.shader_bytes);
+            group.clone()
+        });
         let world_buffer = (!prepared.world_floats.is_empty()).then(|| {
             let bytes = bytemuck::cast_slice(&prepared.world_floats);
             let buffer = lane.world_buffer(&self.device, bytes.len() as u64).clone();
@@ -2409,6 +2734,7 @@ impl GpuRenderer {
                 if let Some(default_group) = &default_group {
                     for transparent in [false, true] {
                         let mut active: Option<PipelineKind> = None;
+                        let mut active_custom: Option<usize> = None;
                         let mut bound_mesh: Option<usize> = None;
                         for (draw, group) in prepared.draws.iter().zip(&draw_groups) {
                             if draw.pipeline.is_transparent() != transparent
@@ -2419,9 +2745,22 @@ impl GpuRenderer {
                             {
                                 continue;
                             }
-                            if active != Some(draw.pipeline) {
+                            if let Some((idx, shader_offset)) = draw.custom {
+                                if active_custom != Some(idx) {
+                                    let pipe = prepared.custom_reflect_pipelines[idx]
+                                        .as_ref()
+                                        .expect("reflected custom pipeline");
+                                    pass.set_pipeline(pipe);
+                                    active_custom = Some(idx);
+                                    active = None;
+                                }
+                                if let Some(sg) = shader_group.as_ref() {
+                                    pass.set_bind_group(2, sg, &[shader_offset]);
+                                }
+                            } else if active != Some(draw.pipeline) {
                                 pass.set_pipeline(&prepared.reflect_pipelines[&draw.pipeline]);
                                 active = Some(draw.pipeline);
+                                active_custom = None;
                             }
                             let bind_group = group.as_ref().unwrap_or(default_group);
                             record(
@@ -2535,14 +2874,25 @@ impl GpuRenderer {
                         break;
                     }
                     let mut active: Option<PipelineKind> = None;
+                    let mut active_custom: Option<usize> = None;
                     let mut bound_mesh: Option<usize> = None;
                     for (draw, group) in prepared.draws.iter().zip(&draw_groups) {
                         if draw.pipeline.is_transparent() != transparent {
                             continue;
                         }
-                        if active != Some(draw.pipeline) {
+                        if let Some((idx, shader_offset)) = draw.custom {
+                            if active_custom != Some(idx) {
+                                pass.set_pipeline(&prepared.custom_pipelines[idx]);
+                                active_custom = Some(idx);
+                                active = None;
+                            }
+                            if let Some(sg) = shader_group.as_ref() {
+                                pass.set_bind_group(2, sg, &[shader_offset]);
+                            }
+                        } else if active != Some(draw.pipeline) {
                             pass.set_pipeline(&prepared.pipelines[&draw.pipeline]);
                             active = Some(draw.pipeline);
+                            active_custom = None;
                         }
                         let bind_group = group.as_ref().unwrap_or(default_group);
                         record(
@@ -2600,14 +2950,25 @@ impl GpuRenderer {
             pass.set_bind_group(0, &frame_group, &[]);
             if let Some(default_group) = &default_group {
                 let mut active: Option<PipelineKind> = None;
+                let mut active_custom: Option<usize> = None;
                 let mut bound_mesh: Option<usize> = None;
                 for (draw, group) in prepared.draws.iter().zip(&draw_groups) {
                     if !draw.pipeline.is_transparent() {
                         continue;
                     }
-                    if active != Some(draw.pipeline) {
+                    if let Some((idx, shader_offset)) = draw.custom {
+                        if active_custom != Some(idx) {
+                            pass.set_pipeline(&prepared.custom_pipelines[idx]);
+                            active_custom = Some(idx);
+                            active = None;
+                        }
+                        if let Some(sg) = shader_group.as_ref() {
+                            pass.set_bind_group(2, sg, &[shader_offset]);
+                        }
+                    } else if active != Some(draw.pipeline) {
                         pass.set_pipeline(&prepared.pipelines[&draw.pipeline]);
                         active = Some(draw.pipeline);
+                        active_custom = None;
                     }
                     if draw.pipeline == PipelineKind::Refractive {
                         pass.set_bind_group(2, &transmission.group, &[]);
@@ -2731,18 +3092,7 @@ impl GpuRenderer {
     }
 
     fn scene_pipeline(&self, samples: u32, kind: PipelineKind, reflected: bool) -> wgpu::RenderPipeline {
-        let additive_blend = Some(wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-        });
+        let additive_blend = Some(additive_blend_state());
         let (vs_entry, v_layout, instanced, fs_entry, cull_mode, depth_write, blend) = match kind {
             PipelineKind::OpaquePlainNoCoatBack => {
                 ("vs_plain", plain_vertex_layout(), false, "fs_plain_no_coat", Some(wgpu::Face::Back), true, None)
@@ -2839,6 +3189,9 @@ impl GpuRenderer {
                 false,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
+            PipelineKind::CustomOpaque | PipelineKind::CustomTransparent | PipelineKind::CustomAdditive => {
+                unreachable!("custom shader materials compile their own pipeline")
+            }
         };
         let depth_test = !matches!(kind, PipelineKind::TransparentNoDepth | PipelineKind::AdditiveNoDepth);
         let buffers_single = [Some(v_layout.clone())];
@@ -2879,6 +3232,471 @@ impl GpuRenderer {
             cache: None,
         })
     }
+
+    fn compile_custom_pipeline(&self, wgsl: &str, key: CustomPipelineKey) -> Result<wgpu::RenderPipeline> {
+        // why: wgpu validation error scopes on one device must not interleave across threads.
+        let _guard = self.shader_compile.lock().unwrap_or_else(PoisonError::into_inner);
+        let module_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nsh-motion-3d custom material"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
+        });
+        if let Some(error) = pollster::block_on(module_scope.pop()) {
+            return Err(Error::new(format!("Material: custom shader failed to compile: {error}")));
+        }
+        let cull_mode = match key.cull_mode {
+            0 => None,
+            1 => Some(wgpu::Face::Back),
+            _ => Some(wgpu::Face::Front),
+        };
+        let blend = match key.blending {
+            Blending::Additive => Some(additive_blend_state()),
+            Blending::Normal if key.transparent => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            Blending::Normal => None,
+        };
+        let depth_write = !key.transparent && key.blending != Blending::Additive;
+        let single_layout = [Some(vertex_layout())];
+        let instanced_layout = [Some(vertex_layout()), Some(instance_vertex_layout())];
+        let (vs_entry, buffers): (&str, &[Option<wgpu::VertexBufferLayout<'_>>]) =
+            if key.instanced { ("nsh_vs_instanced", &instanced_layout) } else { ("nsh_vs_main", &single_layout) };
+        let pipe_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nsh-motion-3d custom material"),
+            layout: Some(&self.custom_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some(vs_entry),
+                compilation_options: Default::default(),
+                buffers,
+            },
+            primitive: wgpu::PrimitiveState {
+                front_face: if key.reflected { wgpu::FrontFace::Cw } else { wgpu::FrontFace::Ccw },
+                cull_mode,
+                ..Default::default()
+            },
+            depth_stencil: Some(depth_state(depth_write, true)),
+            multisample: wgpu::MultisampleState { count: key.samples, ..Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("nsh_fs_custom"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: RADIANCE,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        if let Some(error) = pollster::block_on(pipe_scope.pop()) {
+            return Err(Error::new(format!("Material: custom shader pipeline rejected: {error}")));
+        }
+        Ok(pipeline)
+    }
+}
+
+fn additive_blend_state() -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
+    }
+}
+
+fn custom_pipeline_key(
+    shader: &ShaderMaterial,
+    samples: u32,
+    blending: Blending,
+    double_sided: bool,
+    mirrored: bool,
+    transparent: bool,
+    instanced: bool,
+    reflected: bool,
+) -> CustomPipelineKey {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(shader.wgsl.len() as u64).to_le_bytes());
+    hasher.update(shader.wgsl.as_bytes());
+    hasher.update(&(shader.uniform_layout.len() as u64).to_le_bytes());
+    for (name, kind) in &shader.uniform_layout {
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&[match kind {
+            ShaderUniformKind::Float => 0,
+            ShaderUniformKind::Vec2 => 1,
+            ShaderUniformKind::Vec3 => 2,
+            ShaderUniformKind::Vec4 => 3,
+        }]);
+    }
+    let cull_mode = if double_sided {
+        0
+    } else if mirrored {
+        2
+    } else {
+        1
+    };
+    CustomPipelineKey {
+        wgsl_hash: *hasher.finalize().as_bytes(),
+        samples,
+        blending,
+        cull_mode,
+        transparent,
+        instanced,
+        reflected,
+    }
+}
+
+fn push_custom_params(
+    bytes: &mut Vec<u8>,
+    shader: &ShaderMaterial,
+    transparent: bool,
+    blending: Blending,
+    alignment: u64,
+) -> u32 {
+    let start = bytes.len();
+    let stride = alignment as usize;
+    bytes.resize(start + stride, 0);
+    let mut out = SliceBytes::new(&mut bytes[start..start + stride]);
+    let mode = if blending == Blending::Additive {
+        2.0
+    } else if transparent {
+        1.0
+    } else {
+        0.0
+    };
+    out.f32s(&[shader.time, mode, 0.0, 0.0]);
+    for slot in &shader.uniforms {
+        out.vec4(*slot);
+    }
+    start as u32
+}
+
+fn lookup_custom_cached<'a>(
+    cache: &Cache,
+    key: CustomPipelineKey,
+    shader: &'a ShaderMaterial,
+    custom_map: &mut FxHashMap<CustomPipelineKey, usize>,
+    custom_pipelines: &mut Vec<wgpu::RenderPipeline>,
+    custom_shaders: &mut Vec<(CustomPipelineKey, &'a ShaderMaterial)>,
+) -> Option<usize> {
+    if let Some(&idx) = custom_map.get(&key) {
+        return Some(idx);
+    }
+    let pipe = cache.get_custom_pipeline(&key)?;
+    let idx = custom_pipelines.len();
+    custom_pipelines.push(pipe);
+    custom_shaders.push((key, shader));
+    custom_map.insert(key, idx);
+    Some(idx)
+}
+
+fn resolve_custom_pipeline<'a>(
+    renderer: &GpuRenderer,
+    cache: &mut Cache,
+    key: CustomPipelineKey,
+    shader: &'a ShaderMaterial,
+    custom_map: &mut FxHashMap<CustomPipelineKey, usize>,
+    custom_pipelines: &mut Vec<wgpu::RenderPipeline>,
+    custom_shaders: &mut Vec<(CustomPipelineKey, &'a ShaderMaterial)>,
+) -> Result<usize> {
+    if let Some(&idx) = custom_map.get(&key) {
+        return Ok(idx);
+    }
+    let pipe = cache.custom_pipeline(renderer, key, shader)?;
+    let idx = custom_pipelines.len();
+    custom_pipelines.push(pipe);
+    custom_shaders.push((key, shader));
+    custom_map.insert(key, idx);
+    Ok(idx)
+}
+
+fn compose_custom_wgsl(shader: &ShaderMaterial) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(shader.wgsl.len() + 3072);
+    out.push_str(
+        r#"struct nsh_Frame {
+    view_projection: mat4x4f,
+    eye: vec4f,
+    ambient: vec4f,
+    sh: array<vec4f, 9>,
+    info: vec4u,
+    fog: vec4f,
+    fog_params: vec4f,
+    reflect_clip: vec4f,
+}
+
+struct nsh_Draw {
+    model: mat4x4f,
+    normal: mat4x4f,
+    color: vec4f,
+    emissive: vec4f,
+    surface: vec4f,
+    coat: vec4f,
+    sheen: vec4f,
+    iridescence: vec4f,
+    uv_repeat_0: vec4f,
+    uv_repeat_1: vec4f,
+    uv_xform_albedo: vec4f,
+    uv_xform_emissive: vec4f,
+    uv_xform_normal: vec4f,
+    uv_xform_roughness: vec4f,
+    uv_xform_ao: vec4f,
+    flags: vec4u,
+    clip_plane: vec4f,
+    transmission: vec4f,
+    attenuation: vec4f,
+    aniso: vec4f,
+}
+
+@group(0) @binding(0) var<uniform> nsh_frame: nsh_Frame;
+@group(1) @binding(0) var<uniform> nsh_draw: nsh_Draw;
+@group(1) @binding(1) var nsh_albedo_map: texture_2d<f32>;
+@group(1) @binding(2) var nsh_albedo_sampler: sampler;
+"#,
+    );
+    if shader.uniform_layout.is_empty() {
+        out.push_str(
+            r#"struct nsh_Params {
+    clock: vec4f,
+    u: array<vec4f, 16>,
+}
+"#,
+        );
+    } else {
+        out.push_str("struct nsh_CustomUniforms {\n");
+        for (slot, (name, kind)) in shader.uniform_layout.iter().enumerate() {
+            match kind {
+                ShaderUniformKind::Float => {
+                    let _ = writeln!(
+                        out,
+                        "    {name}: f32,\n    nsh_pad_{slot}_0: f32,\n    nsh_pad_{slot}_1: f32,\n    nsh_pad_{slot}_2: f32,"
+                    );
+                }
+                ShaderUniformKind::Vec2 => {
+                    let _ = writeln!(out, "    {name}: vec2f,\n    nsh_pad_{slot}_0: f32,\n    nsh_pad_{slot}_1: f32,");
+                }
+                ShaderUniformKind::Vec3 => {
+                    let _ = writeln!(out, "    {name}: vec3f,\n    nsh_pad_{slot}_0: f32,");
+                }
+                ShaderUniformKind::Vec4 => {
+                    let _ = writeln!(out, "    {name}: vec4f,");
+                }
+            }
+        }
+        out.push_str(
+            r#"}
+struct nsh_Params {
+    clock: vec4f,
+    u: nsh_CustomUniforms,
+}
+"#,
+        );
+    }
+    out.push_str(
+        r#"@group(2) @binding(0) var<uniform> params: nsh_Params;
+
+struct CustomInput {
+    world: vec3f,
+    normal: vec3f,
+    uv: vec2f,
+    color: vec4f,
+    view_dir: vec3f,
+    time: f32,
+    eye: vec3f,
+    front_facing: bool,
+}
+
+struct nsh_VertexIn {
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
+    @location(3) color: vec4f,
+    @location(4) bary: vec3f,
+}
+
+struct nsh_InstanceIn {
+    @location(5) m0: vec4f,
+    @location(6) m1: vec4f,
+    @location(7) m2: vec4f,
+    @location(8) m3: vec4f,
+    @location(9) n0: vec3f,
+    @location(10) n1: vec3f,
+    @location(11) n2: vec3f,
+    @location(12) color: vec4f,
+}
+
+struct nsh_VertexOut {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(perspective, centroid) world: vec3f,
+    @location(1) @interpolate(perspective, centroid) normal: vec3f,
+    @location(2) @interpolate(perspective, centroid) uv: vec2f,
+    @location(3) @interpolate(perspective, centroid) color: vec4f,
+    @location(4) bary: vec3f,
+}
+
+fn normalize_or(value: vec3f, fallback: vec3f) -> vec3f {
+    let length_squared = dot(value, value);
+    if length_squared > 1e-20 && length_squared < 3.0e38 {
+        return value * inverseSqrt(length_squared);
+    }
+    return fallback;
+}
+
+fn nsh_transform_uv(safe_uv: vec2f, repeat: vec2f, xform: vec4f) -> vec2f {
+    let scaled = safe_uv * repeat;
+    if xform.x == 0.0 && xform.y == 0.0 && xform.z == 1.0 && xform.w == 0.0 {
+        return scaled;
+    }
+    return vec2f(
+        scaled.x * xform.z - scaled.y * xform.w + xform.x,
+        scaled.x * xform.w + scaled.y * xform.z + xform.y,
+    );
+}
+
+fn sample_map(uv: vec2f) -> vec4f {
+    if (nsh_draw.flags.w & 1u) == 0u {
+        return vec4f(1.0);
+    }
+    let safe_uv = select(vec2f(0.0), uv, uv == uv & abs(uv) < vec2f(3.0e38));
+    let mapped = nsh_transform_uv(safe_uv, nsh_draw.uv_repeat_0.xy, nsh_draw.uv_xform_albedo);
+    return textureSampleLevel(nsh_albedo_map, nsh_albedo_sampler, mapped, 0.0);
+}
+
+fn nsh_clipped_by_scene(world: vec3f) -> bool {
+    if (nsh_draw.flags.w & 1024u) != 0u && dot(nsh_draw.clip_plane.xyz, world) + nsh_draw.clip_plane.w < 0.0 {
+        return true;
+    }
+    return dot(nsh_frame.reflect_clip.xyz, nsh_frame.reflect_clip.xyz) > 0.0
+        && dot(nsh_frame.reflect_clip.xyz, world) + nsh_frame.reflect_clip.w < 0.0;
+}
+
+fn nsh_fog_amount(world: vec3f) -> f32 {
+    let d = distance(world, nsh_frame.eye.xyz);
+    if nsh_frame.fog.w == 1.0 {
+        return clamp((d - nsh_frame.fog_params.x) / max(nsh_frame.fog_params.y - nsh_frame.fog_params.x, 1e-6), 0.0, 1.0);
+    }
+    if nsh_frame.fog.w == 2.0 {
+        let depth = nsh_frame.fog_params.z * d;
+        return 1.0 - exp(-depth * depth);
+    }
+    let density = nsh_frame.fog_params.x;
+    if density <= 0.0 || d <= 0.0 {
+        return 0.0;
+    }
+    let base_y = nsh_frame.fog_params.y;
+    let falloff = nsh_frame.fog_params.z;
+    let min_h = clamp(falloff * (min(nsh_frame.eye.y, world.y) - base_y), -60.0, 60.0);
+    let abs_k = falloff * abs(world.y - nsh_frame.eye.y);
+    var factor = 1.0 - 0.5 * abs_k;
+    if abs_k >= 1e-4 {
+        factor = (1.0 - exp(-min(abs_k, 60.0))) / abs_k;
+    }
+    let optical = max(density * d * exp(-min_h) * factor, 0.0);
+    return clamp(1.0 - exp(-optical), 0.0, 1.0);
+}
+
+fn nsh_edge_distance(weight: f32) -> f32 {
+    let gradient = length(vec2f(dpdx(weight), dpdy(weight)));
+    return weight / max(gradient, 1e-8);
+}
+
+@vertex
+fn nsh_vs_main(vertex: nsh_VertexIn) -> nsh_VertexOut {
+    var out: nsh_VertexOut;
+    let world = nsh_draw.model * vec4f(vertex.position, 1.0);
+    let normal_matrix = mat3x3f(nsh_draw.normal[0].xyz, nsh_draw.normal[1].xyz, nsh_draw.normal[2].xyz);
+    out.clip = nsh_frame.view_projection * world;
+    out.world = world.xyz;
+    out.normal = normalize_or(normal_matrix * vertex.normal, vec3f(0.0, 1.0, 0.0));
+    out.uv = vertex.uv;
+    out.color = vertex.color;
+    out.bary = vertex.bary;
+    return out;
+}
+
+@vertex
+fn nsh_vs_instanced(vertex: nsh_VertexIn, inst: nsh_InstanceIn) -> nsh_VertexOut {
+    var out: nsh_VertexOut;
+    let model = mat4x4f(inst.m0, inst.m1, inst.m2, inst.m3);
+    let world = model * vec4f(vertex.position, 1.0);
+    let normal_matrix = mat3x3f(inst.n0, inst.n1, inst.n2);
+    out.clip = nsh_frame.view_projection * world;
+    out.world = world.xyz;
+    out.normal = normalize_or(normal_matrix * vertex.normal, vec3f(0.0, 1.0, 0.0));
+    out.uv = vertex.uv;
+    out.color = vertex.color * inst.color;
+    out.bary = vertex.bary;
+    return out;
+}
+
+"#,
+    );
+    out.push_str(&shader.wgsl);
+    out.push_str(
+        r#"
+
+@fragment
+fn nsh_fs_custom(input: nsh_VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let wireframe = nsh_draw.flags.y != 0u;
+    if wireframe {
+        let edges = vec3f(
+            nsh_edge_distance(input.bary.x),
+            nsh_edge_distance(input.bary.y),
+            nsh_edge_distance(input.bary.z),
+        );
+        if all(edges >= vec3f(1.0)) {
+            discard;
+        }
+    }
+    if nsh_clipped_by_scene(input.world) {
+        discard;
+    }
+    let double_sided = nsh_draw.flags.z != 0u;
+    let mirrored = (nsh_draw.flags.w & 2u) != 0u;
+    let back = front_facing == mirrored;
+    if back && !double_sided {
+        discard;
+    }
+    var normal = normalize_or(input.normal, vec3f(0.0, 1.0, 0.0));
+    if back && double_sided {
+        normal = -normal;
+    }
+    let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
+    let view_dir = normalize_or(nsh_frame.eye.xyz - input.world, vec3f(0.0, 0.0, 1.0));
+    let ci = CustomInput(
+        input.world,
+        normal,
+        safe_uv,
+        nsh_draw.color * input.color,
+        view_dir,
+        params.clock.x,
+        nsh_frame.eye.xyz,
+        !back,
+    );
+    let out = shade_custom(ci);
+    var rgb = out.xyz;
+    if nsh_frame.fog.w > 0.0 {
+        rgb = mix(rgb, nsh_frame.fog.xyz, nsh_fog_amount(input.world));
+    }
+    if params.clock.y == 0.0 {
+        return vec4f(rgb, 1.0);
+    }
+    let alpha = clamp(out.w, 0.0, 1.0);
+    if alpha <= 0.0 {
+        return vec4f(0.0);
+    }
+    return vec4f(rgb * alpha, alpha);
+}
+"#,
+    );
+    out
 }
 
 impl Lane {
@@ -3353,6 +4171,39 @@ impl Lane {
             self.draw_groups.clear();
         }
         &self.draw_buffer.as_ref().expect("draw buffer created").0
+    }
+
+    fn shader_buffer(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        needed: u64,
+    ) -> (&wgpu::Buffer, &wgpu::BindGroup) {
+        let grows = self.shader_buffer.as_ref().is_none_or(|(_, cap)| *cap < needed);
+        if grows {
+            let cap = needed.max(SHADER_PARAMS_BYTES * 8).next_power_of_two();
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nsh-motion-3d custom shaders"),
+                size: cap,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nsh-motion-3d custom shader"),
+                layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(SHADER_PARAMS_BYTES),
+                    }),
+                }],
+            });
+            self.shader_buffer = Some((buffer, cap));
+            self.shader_group = Some(group);
+        }
+        (&self.shader_buffer.as_ref().expect("shader buffer").0, self.shader_group.as_ref().expect("shader group"))
     }
 
     fn default_group(
@@ -3878,6 +4729,39 @@ impl Cache {
             .or_insert_with(|| renderer.scene_pipeline(samples, kind, true))
             .clone()
     }
+
+    fn get_custom_pipeline(&self, key: &CustomPipelineKey) -> Option<wgpu::RenderPipeline> {
+        self.custom_pipelines.get(key).map(|(pipe, _)| pipe.clone())
+    }
+
+    fn custom_pipeline(
+        &mut self,
+        renderer: &GpuRenderer,
+        key: CustomPipelineKey,
+        shader: &ShaderMaterial,
+    ) -> Result<wgpu::RenderPipeline> {
+        if let Some((_, used)) = self.custom_pipelines.get_mut(&key) {
+            self.custom_clock += 1;
+            let old = *used;
+            *used = self.custom_clock;
+            self.custom_order.remove(&old);
+            self.custom_order.insert(self.custom_clock, key);
+            return Ok(self.custom_pipelines[&key].0.clone());
+        }
+        let wgsl = compose_custom_wgsl(shader);
+        let pipe = renderer.compile_custom_pipeline(&wgsl, key)?;
+        self.custom_pipeline_compiles += 1;
+        while self.custom_pipelines.len() >= MAX_CUSTOM_PIPELINES {
+            let Some((_, oldest)) = self.custom_order.pop_first() else {
+                break;
+            };
+            self.custom_pipelines.remove(&oldest);
+        }
+        self.custom_clock += 1;
+        self.custom_order.insert(self.custom_clock, key);
+        self.custom_pipelines.insert(key, (pipe.clone(), self.custom_clock));
+        Ok(pipe)
+    }
 }
 
 fn build_snapshot_cache(renderer: &GpuRenderer, size: (u32, u32), levels: u32) -> TransmissionCache {
@@ -4273,6 +5157,7 @@ fn push_instanced_draws(
     instances: &[Instance],
     maps: DrawMaps,
     pipeline: PipelineKind,
+    custom_batch: Option<[Option<(usize, u32)>; 2]>,
     casts_shadow: bool,
     shadows: bool,
     alignment: u64,
@@ -4303,7 +5188,7 @@ fn push_instanced_draws(
     let count = geometry.count;
     let batches: [(bool, Vec<(Mat4, Vec4)>); 2] = [(false, normal_insts), (true, mirrored_insts)];
     let mut maps_opt = Some(maps);
-    for (mirrored, batch) in batches {
+    for (batch_idx, (mirrored, batch)) in batches.into_iter().enumerate() {
         if batch.is_empty() {
             continue;
         }
@@ -4334,6 +5219,7 @@ fn push_instanced_draws(
             casts_shadow,
             clipped: material.clip_plane.is_some(),
             draw_offset,
+            custom: custom_batch.and_then(|pair| pair[batch_idx]),
             camera_dist_sq: 0.0,
         });
     }
@@ -4422,6 +5308,15 @@ fn pipeline_kind(
     has_vertex_color: bool,
     transparent: bool,
 ) -> PipelineKind {
+    if material.shader.is_some() {
+        return if material.blending == Blending::Additive {
+            PipelineKind::CustomAdditive
+        } else if transparent {
+            PipelineKind::CustomTransparent
+        } else {
+            PipelineKind::CustomOpaque
+        };
+    }
     if !material.depth_test {
         return if material.blending == Blending::Additive {
             PipelineKind::AdditiveNoDepth
@@ -4558,6 +5453,7 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.thickness.to_bits() == b.thickness.to_bits()
         && a.attenuation_color.to_array().map(f32::to_bits) == b.attenuation_color.to_array().map(f32::to_bits)
         && a.attenuation_distance.to_bits() == b.attenuation_distance.to_bits()
+        && a.shader == b.shader
 }
 
 fn check_mesh_object(matrix: &Mat4, material: &Material) -> Result<()> {

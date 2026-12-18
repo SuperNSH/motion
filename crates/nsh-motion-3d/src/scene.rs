@@ -207,6 +207,273 @@ pub enum Blending {
 pub const DEFAULT_IOR: f32 = 1.5;
 pub(crate) const MIN_IOR: f32 = 1.0;
 pub(crate) const MAX_IOR: f32 = 2.5;
+pub const MAX_SHADER_BYTES: usize = 32 * 1024;
+pub const MAX_SHADER_UNIFORMS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShaderUniformKind {
+    Float,
+    Vec2,
+    Vec3,
+    Vec4,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShaderMaterial {
+    pub wgsl: Arc<str>,
+    pub time: f32,
+    pub uniforms: [Vec4; MAX_SHADER_UNIFORMS],
+    pub uniform_layout: Vec<(String, ShaderUniformKind)>,
+    pub transparent: bool,
+}
+
+impl PartialEq for ShaderMaterial {
+    fn eq(&self, other: &Self) -> bool {
+        self.wgsl.as_ref() == other.wgsl.as_ref()
+            && self.time.to_bits() == other.time.to_bits()
+            && self.transparent == other.transparent
+            && self.uniform_layout == other.uniform_layout
+            && self
+                .uniforms
+                .iter()
+                .zip(&other.uniforms)
+                .all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits))
+    }
+}
+
+impl ShaderMaterial {
+    pub fn new(wgsl: impl Into<Arc<str>>) -> Self {
+        Self {
+            wgsl: wgsl.into(),
+            time: 0.0,
+            uniforms: [Vec4::ZERO; MAX_SHADER_UNIFORMS],
+            uniform_layout: Vec::new(),
+            transparent: false,
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.wgsl.trim().is_empty() {
+            return Err(Error::new("material shader wgsl must not be empty"));
+        }
+        if self.wgsl.len() > MAX_SHADER_BYTES {
+            return Err(Error::new(format!(
+                "material shader wgsl is {} bytes; limit is {MAX_SHADER_BYTES} bytes",
+                self.wgsl.len()
+            )));
+        }
+        if !self.time.is_finite() {
+            return Err(Error::new(format!("material shader time must be a finite number, not {}", self.time)));
+        }
+        for (index, slot) in self.uniforms.iter().enumerate() {
+            if !slot.is_finite() {
+                return Err(Error::new(format!("material shader uniform[{index}] must be finite numbers")));
+            }
+        }
+        if self.uniform_layout.len() > MAX_SHADER_UNIFORMS {
+            return Err(Error::new(format!(
+                "material shader accepts at most {MAX_SHADER_UNIFORMS} uniforms, not {}",
+                self.uniform_layout.len()
+            )));
+        }
+        for (index, (name, _)) in self.uniform_layout.iter().enumerate() {
+            check_shader_uniform_name(name)?;
+            if self.uniform_layout[..index].iter().any(|(prev, _)| prev == name) {
+                return Err(Error::new(format!("material shader duplicate uniform \"{name}\"")));
+            }
+        }
+        validate_wgsl_source(&self.wgsl)
+    }
+}
+
+fn check_shader_uniform_name(name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    let valid_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let valid_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if bytes.is_empty() || bytes.len() > 64 || !valid_start(bytes[0]) || !bytes[1..].iter().all(|&b| valid_cont(b)) {
+        return Err(Error::new(format!("material shader uniform name \"{name}\" is not a valid WGSL identifier")));
+    }
+    if name.starts_with("nsh_") || name.starts_with("__") {
+        return Err(Error::new(format!("material shader uniform name \"{name}\" uses a reserved prefix")));
+    }
+    const RESERVED: &[&str] = &[
+        "alias",
+        "array",
+        "bool",
+        "break",
+        "case",
+        "const",
+        "const_assert",
+        "continue",
+        "continuing",
+        "default",
+        "diagnostic",
+        "discard",
+        "else",
+        "enable",
+        "f16",
+        "f32",
+        "false",
+        "filter",
+        "fn",
+        "for",
+        "from",
+        "i32",
+        "if",
+        "let",
+        "loop",
+        "mat2x2",
+        "mat2x2f",
+        "mat2x3",
+        "mat2x3f",
+        "mat2x4",
+        "mat2x4f",
+        "mat3x2",
+        "mat3x2f",
+        "mat3x3",
+        "mat3x3f",
+        "mat3x4",
+        "mat3x4f",
+        "mat4x2",
+        "mat4x2f",
+        "mat4x3",
+        "mat4x3f",
+        "mat4x4",
+        "mat4x4f",
+        "meta",
+        "override",
+        "ptr",
+        "ref",
+        "requires",
+        "return",
+        "sampler",
+        "self",
+        "struct",
+        "switch",
+        "target",
+        "true",
+        "type",
+        "u32",
+        "var",
+        "vec2",
+        "vec2f",
+        "vec2h",
+        "vec2i",
+        "vec2u",
+        "vec3",
+        "vec3f",
+        "vec3h",
+        "vec3i",
+        "vec3u",
+        "vec4",
+        "vec4f",
+        "vec4h",
+        "vec4i",
+        "vec4u",
+        "while",
+    ];
+    if RESERVED.contains(&name) {
+        return Err(Error::new(format!("material shader uniform name \"{name}\" is reserved in WGSL")));
+    }
+    Ok(())
+}
+
+fn strip_wgsl_comments(source: &str) -> Vec<u8> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut block_depth = 0u32;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                out.extend_from_slice(b"  ");
+                i += 2;
+            } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                out.extend_from_slice(b"  ");
+                i += 2;
+            } else {
+                out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            out.extend_from_slice(b"  ");
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn validate_wgsl_source(source: &str) -> Result<()> {
+    let clean = strip_wgsl_comments(source);
+    let mut i = 0;
+    let mut prev_fn = false;
+    let mut prev_dot = false;
+    let mut has_entry = false;
+    while i < clean.len() {
+        let b = clean[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'.' {
+            prev_dot = true;
+            prev_fn = false;
+            i += 1;
+            continue;
+        }
+        if b == b'@' {
+            i += 1;
+            while i < clean.len() && clean[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let start = i;
+            while i < clean.len() && (clean[i].is_ascii_alphanumeric() || clean[i] == b'_') {
+                i += 1;
+            }
+            let attr = std::str::from_utf8(&clean[start..i]).unwrap_or("");
+            if matches!(attr, "group" | "binding" | "vertex" | "fragment" | "compute" | "workgroup_size") {
+                return Err(Error::new(format!("material shader must not declare @{attr}")));
+            }
+            prev_fn = false;
+            prev_dot = false;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < clean.len() && (clean[i].is_ascii_alphanumeric() || clean[i] == b'_') {
+                i += 1;
+            }
+            let ident = std::str::from_utf8(&clean[start..i]).unwrap_or("");
+            if !prev_dot && matches!(ident, "enable" | "diagnostic" | "requires") {
+                return Err(Error::new(format!("material shader must not use directive \"{ident}\"")));
+            }
+            if prev_fn && ident == "shade_custom" {
+                has_entry = true;
+            }
+            prev_fn = !prev_dot && ident == "fn";
+            prev_dot = false;
+            continue;
+        }
+        prev_fn = false;
+        prev_dot = false;
+        i += 1;
+    }
+    if !has_entry {
+        return Err(Error::new("material shader must define fn shade_custom(input: CustomInput) -> vec4f"));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -467,6 +734,7 @@ pub struct Material {
     pub thickness: f32,
     pub attenuation_color: Vec3,
     pub attenuation_distance: f32,
+    pub shader: Option<ShaderMaterial>,
 }
 
 impl Default for Material {
@@ -510,6 +778,7 @@ impl Default for Material {
             thickness: 0.0,
             attenuation_color: Vec3::ONE,
             attenuation_distance: f32::INFINITY,
+            shader: None,
         }
     }
 }
@@ -520,6 +789,7 @@ impl Material {
             || self.blending == Blending::Additive
             || self.point_disc
             || self.transmission > 0.0
+            || self.shader.as_ref().is_some_and(|shader| shader.transparent)
         {
             return true;
         }
@@ -607,6 +877,9 @@ impl Material {
             if !self.attenuation_color.is_finite() {
                 return Err(Error::new("a material's attenuationColor must be finite"));
             }
+        }
+        if let Some(shader) = &self.shader {
+            shader.check()?;
         }
         Ok(())
     }
