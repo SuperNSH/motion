@@ -25,7 +25,7 @@ Each area has a page in [skills/nsh-motion/reference](skills/nsh-motion/referenc
 | Captions and voice | seven caption modes, SRT, VTT, Whisper and ElevenLabs input, speech synthesis and transcription with local tools ([captions](skills/nsh-motion/reference/audio-captions.md), [voice](skills/nsh-motion/reference/audio-captions.md)) |
 | Shapes and morphs | SVG paths, hand-drawn marks, shared-element and text morphs ([shapes](skills/nsh-motion/reference/media-fx.md), [morph](skills/nsh-motion/reference/api.md)) |
 | Charts, maps and diagrams | animated charts, a world map and globe, flow, org, Sankey and Gantt diagrams ([charts](skills/nsh-motion/reference/charts-geo.md), [geo](skills/nsh-motion/reference/charts-geo.md)) |
-| 3D, Lottie and maths | lit 3D scenes with glTF models and extruded text, Lottie files, TeX formulas ([three](skills/nsh-motion/reference/three.md), [lottie](skills/nsh-motion/reference/media-fx.md), [tex](skills/nsh-motion/reference/blocks.md)) |
+| 3D, Lottie and maths | lit 3D scenes with glTF models (animation clips and skins included) and extruded text, Lottie files, TeX formulas ([three](skills/nsh-motion/reference/three.md), [lottie](skills/nsh-motion/reference/media-fx.md), [tex](skills/nsh-motion/reference/blocks.md)) |
 | Effects and transitions | `<Layer>` compositing, filters, WGSL effects, masks, particles, transitions and a camera ([effects](skills/nsh-motion/reference/media-fx.md), [transitions](skills/nsh-motion/reference/api.md)) |
 | Media | video clips with speed, reverse and loop, animated images, mixing, spectrum and beat analysis, remote files and Google Fonts ([video](skills/nsh-motion/reference/media-fx.md), [audio](skills/nsh-motion/reference/audio-captions.md), [fonts](skills/nsh-motion/reference/review.md)) |
 | Output | H.264, HEVC, ProRes, VP9, AV1, GIF, WebP, APNG, audio only, stills and sequences ([output](skills/nsh-motion/reference/review.md)) |
@@ -651,7 +651,7 @@ repeat held stretches via the writer; `--segments` with `--cache` reuses blake3-
 |---|---|
 | `crates/nsh-scene` | Retained view tree, display list, animation evaluation, stable hash |
 | `crates/nsh-render` | Skia text engine and painter (tight layer bounds, static-prefix snapshot cache, shared image store); wgpu for shader programs |
-| `crates/nsh-motion-3d` | PBR 3D renderer on the CPU and, with its `gpu` feature, on wgpu (PCF shadow map, MSAA, ACES tone map); glTF model and PNG/JPEG/WebP texture loader, extruded `skrifa` Text3D |
+| `crates/nsh-motion-3d` | PBR 3D renderer on the CPU and, with its `gpu` feature, on wgpu (PCF shadow map, MSAA, ACES tone map); glTF model loader with animation clips and skins, PNG/JPEG/WebP texture loader, extruded `skrifa` Text3D |
 | `crates/nsh-media` | PNG/JPEG/WebP stills, SIMD NV12 and Apple NEON BGRA conversion, ffmpeg and native encoders, audio mixer, ordered writer, ffprobe |
 | `crates/nsh-motion` | TSX bundling, `<Layer>`, frame driver, render pipeline, review/studio/MCP, CLI |
 
