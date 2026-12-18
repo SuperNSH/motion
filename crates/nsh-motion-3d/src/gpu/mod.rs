@@ -11,8 +11,10 @@ use wgpu::util::DeviceExt;
 
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
+use crate::refraction::{Refraction, attenuation_ratio};
 use crate::render::{
-    BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, face_normal, line_vertex, polyline_sides,
+    BLOOM_TAPS, Image, MAX_SIDE, bloom_weights, camera_basis, camera_up, check_material, face_normal, line_vertex,
+    polyline_sides,
 };
 use crate::scene::{
     AlphaMode, Blending, Environment, Fog, Instance, LightKind, Material, Mesh, Object, Scene, Texture, TextureFilter,
@@ -28,7 +30,7 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 15;
 const INSTANCE_FLOATS: usize = 29;
-const DRAW_BYTES: u64 = 240;
+const DRAW_BYTES: u64 = 272;
 const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 5 + 80 * MAX_LIGHTS;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
@@ -124,6 +126,11 @@ pub struct GpuRenderer {
     tone_layout: wgpu::BindGroupLayout,
     tone_env_layout: wgpu::BindGroupLayout,
     bloom_layout: wgpu::BindGroupLayout,
+    transmission_layout: wgpu::BindGroupLayout,
+    refraction_layout: wgpu::PipelineLayout,
+    mip_layout: wgpu::BindGroupLayout,
+    mip_pipeline: wgpu::RenderPipeline,
+    backdrop_pipeline: wgpu::RenderPipeline,
     down_bright: Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>,
     glow_format: wgpu::TextureFormat,
     bright_pipeline: wgpu::RenderPipeline,
@@ -136,6 +143,7 @@ pub struct GpuRenderer {
     shadow_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
     env_sampler: wgpu::Sampler,
+    transmission_sampler: wgpu::Sampler,
     white: wgpu::TextureView,
     flat_normal: wgpu::TextureView,
     unshadowed: wgpu::TextureView,
@@ -161,6 +169,7 @@ enum PipelineKind {
     OpaqueDouble,
     OpaqueInstanced,
     AlphaTest,
+    Refractive,
     Transparent,
     TransparentBack,
     TransparentDouble,
@@ -173,7 +182,8 @@ impl PipelineKind {
     fn is_transparent(self) -> bool {
         matches!(
             self,
-            Self::Transparent
+            Self::Refractive
+                | Self::Transparent
                 | Self::TransparentBack
                 | Self::TransparentDouble
                 | Self::Additive
@@ -227,6 +237,7 @@ struct Lane {
     bloom_buffers: Option<[wgpu::Buffer; 3]>,
     down_bright_buffer: Option<wgpu::Buffer>,
     bloom_groups: FxHashMap<BloomGroupKey, [wgpu::BindGroup; 3]>,
+    transmission: Option<TransmissionCache>,
     down_bright_groups: FxHashMap<(u32, u32, u32), wgpu::BindGroup>,
     blur_storage_groups: FxHashMap<(u32, u32), [wgpu::BindGroup; 2]>,
     tone_buffer: Option<wgpu::Buffer>,
@@ -238,6 +249,14 @@ struct Targets {
     radiance: wgpu::TextureView,
     multisampled: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
+}
+
+#[derive(Clone)]
+struct TransmissionCache {
+    size: (u32, u32),
+    levels: Vec<wgpu::TextureView>,
+    group: wgpu::BindGroup,
+    mip_groups: Vec<wgpu::BindGroup>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -300,6 +319,7 @@ struct PreparedFrame {
     shadow_size: Option<u32>,
     env: Option<GpuEnv>,
     bloom: Option<PreparedBloom>,
+    refraction_levels: Option<u32>,
     tone_bytes: [u8; TONE_BYTES],
     pipelines: FxHashMap<PipelineKind, wgpu::RenderPipeline>,
 }
@@ -407,6 +427,14 @@ impl GpuRenderer {
                 entry(2, fragment, filtering_sampler),
             ],
         });
+        let transmission_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nsh-motion-3d transmission"),
+            entries: &[entry(0, fragment, filtered), entry(1, fragment, filtering_sampler)],
+        });
+        let mip_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nsh-motion-3d transmission mip"),
+            entries: &[entry(0, fragment, filtered)],
+        });
         let glow_format = if device.features().contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
             wgpu::TextureFormat::Rg11b10Ufloat
         } else {
@@ -424,6 +452,10 @@ impl GpuRenderer {
             label: Some("nsh-motion-3d bloom"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("bloom.wgsl"))),
         });
+        let mip_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nsh-motion-3d transmission mip"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("refraction.wgsl"))),
+        });
         let layout = |groups: &[&wgpu::BindGroupLayout]| {
             let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().copied().map(Some).collect();
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -433,9 +465,11 @@ impl GpuRenderer {
             })
         };
         let scene_layout = layout(&[&frame_layout, &draw_layout]);
+        let refraction_layout = layout(&[&frame_layout, &draw_layout, &transmission_layout]);
         let shadow_layout = layout(&[&shadow_frame_layout, &draw_layout]);
         let tone_pipeline_layout = layout(&[&tone_layout, &tone_env_layout]);
         let bloom_pipeline_layout = layout(&[&bloom_layout]);
+        let mip_pipeline_layout = layout(&[&mip_layout]);
         let down_bright = (device.limits().max_storage_textures_per_shader_stage >= 2).then(|| {
             let compute = wgpu::ShaderStages::COMPUTE;
             let storage_rgba16 = wgpu::BindingType::StorageTexture {
@@ -497,6 +531,35 @@ impl GpuRenderer {
         };
         let bright_pipeline = bloom_pipeline("fs_bright");
         let blur_pipeline = bloom_pipeline("fs_blur");
+        let fullscreen = |module: &wgpu::ShaderModule, entry_point: &str, pipeline_layout, format| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("nsh-motion-3d fullscreen"),
+                layout: Some(pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let mip_pipeline = fullscreen(&mip_module, "fs_mip", &mip_pipeline_layout, RADIANCE);
+        let backdrop_pipeline = fullscreen(&tone_module, "fs_backdrop", &tone_pipeline_layout, RADIANCE);
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("nsh-motion-3d shadow"),
             layout: Some(&shadow_layout),
@@ -569,6 +632,15 @@ impl GpuRenderer {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let transmission_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nsh-motion-3d transmission"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let env_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -654,6 +726,11 @@ impl GpuRenderer {
             tone_layout,
             tone_env_layout,
             bloom_layout,
+            transmission_layout,
+            refraction_layout,
+            mip_layout,
+            mip_pipeline,
+            backdrop_pipeline,
             down_bright,
             glow_format,
             bright_pipeline,
@@ -666,6 +743,7 @@ impl GpuRenderer {
             shadow_sampler,
             linear_sampler,
             env_sampler,
+            transmission_sampler,
             white: white.create_view(&Default::default()),
             flat_normal: flat_normal.create_view(&Default::default()),
             unshadowed: depth_target(device, "nsh-motion-3d unshadowed", 1, 1, 1, true),
@@ -764,6 +842,7 @@ impl GpuRenderer {
         if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
             return Err(Error::new(format!("Scene3D: exposure must be above 0, not {}", scene.exposure)));
         }
+        scene.objects.iter().try_for_each(check_material)?;
         let alignment =
             DRAW_BYTES.next_multiple_of(u64::from(self.device.limits().min_uniform_buffer_offset_alignment));
         let mut opaque_world: Vec<WorldTriangle> = Vec::new();
@@ -1116,7 +1195,9 @@ impl GpuRenderer {
         if !transparent_world.is_empty() {
             let mut order: Vec<(f32, u32)> =
                 transparent_world.iter().enumerate().map(|(i, tri)| (tri.key, i as u32)).collect();
-            order.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let refractive =
+                |index: u32| world_materials[transparent_world[index as usize].material].transmission > 0.0;
+            order.sort_by(|a, b| refractive(b.1).cmp(&refractive(a.1)).then_with(|| b.0.total_cmp(&a.0)));
             for (_, idx) in order {
                 let triangle = &transparent_world[idx as usize];
                 let start = (world_floats.len() / VERTEX_FLOATS) as u32;
@@ -1210,6 +1291,10 @@ impl GpuRenderer {
         });
         let tone_factor = if bloom.as_ref().is_some_and(|b| b.down_bright_bytes.is_some()) { 1 } else { factor };
         let tone_bytes = tone_uniform(scene, tone_factor, scene.bloom.map(|bloom| bloom.intensity), (width, height));
+        let refraction_levels = draws
+            .iter()
+            .any(|draw| draw.pipeline == PipelineKind::Refractive)
+            .then(|| Refraction::mip_count((width, height)));
         Ok(PreparedFrame {
             draws,
             world_floats,
@@ -1220,6 +1305,7 @@ impl GpuRenderer {
             shadow_size,
             env,
             bloom,
+            refraction_levels,
             tone_bytes,
             pipelines,
         })
@@ -1236,6 +1322,8 @@ impl GpuRenderer {
     ) -> (GpuImage, wgpu::CommandBuffer) {
         let frame_buffer = lane.frame_buffer(&self.device).clone();
         self.queue.write_buffer(&frame_buffer, 0, &prepared.frame_bytes[..prepared.frame_write_len]);
+        let tone_buffer = lane.tone_buffer(&self.device).clone();
+        self.queue.write_buffer(&tone_buffer, 0, &prepared.tone_bytes);
         if !prepared.draw_bytes.is_empty() {
             let draw_buffer = lane.draw_buffer(&self.device, prepared.draw_bytes.len() as u64).clone();
             self.queue.write_buffer(&draw_buffer, 0, &prepared.draw_bytes);
@@ -1326,8 +1414,10 @@ impl GpuRenderer {
         }
         let target_key = (width * factor, height * factor, samples);
         let Targets { radiance: radiance_view, multisampled, depth, .. } = lane.targets(&self.device, target_key);
+        let refracts = prepared.refraction_levels.is_some();
         {
             let (view, resolve_target, store) = match &multisampled {
+                Some(view) if refracts => (view, Some(&radiance_view), wgpu::StoreOp::Store),
                 Some(view) => (view, Some(&radiance_view), wgpu::StoreOp::Discard),
                 None => (&radiance_view, None, wgpu::StoreOp::Store),
             };
@@ -1341,7 +1431,10 @@ impl GpuRenderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: if refracts { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                    }),
                     stencil_ops: None,
                 }),
                 timestamp_writes: None,
@@ -1351,6 +1444,9 @@ impl GpuRenderer {
             pass.set_bind_group(0, &frame_group, &[]);
             if let Some(default_group) = &default_group {
                 for transparent in [false, true] {
+                    if transparent && refracts {
+                        break;
+                    }
                     let mut active: Option<PipelineKind> = None;
                     let mut bound_mesh: Option<usize> = None;
                     for (draw, group) in prepared.draws.iter().zip(&draw_groups) {
@@ -1372,6 +1468,72 @@ impl GpuRenderer {
                             &mut bound_mesh,
                         );
                     }
+                }
+            }
+        }
+        if let Some(levels) = prepared.refraction_levels {
+            let transmission = lane.transmission(self, (width, height), levels);
+            {
+                let group = lane.tone_group(self, target_key, None, false, &radiance_view, &self.no_glow.clone());
+                let mut pass =
+                    fullscreen_pass(&mut encoder, "nsh-motion-3d transmission backdrop", &transmission.levels[0]);
+                pass.set_pipeline(&self.backdrop_pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.set_bind_group(1, prepared.env.as_ref().map_or(&self.env_dummy_group, |env| &env.tone_group), &[]);
+                pass.draw(0..3, 0..1);
+            }
+            for (target, group) in transmission.levels.iter().skip(1).zip(&transmission.mip_groups) {
+                let mut pass = fullscreen_pass(&mut encoder, "nsh-motion-3d transmission mip", target);
+                pass.set_pipeline(&self.mip_pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let (view, resolve_target, store) = match &multisampled {
+                Some(view) => (view, Some(&radiance_view), wgpu::StoreOp::Discard),
+                None => (&radiance_view, None, wgpu::StoreOp::Store),
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("nsh-motion-3d transmission"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &frame_group, &[]);
+            if let Some(default_group) = &default_group {
+                let mut active: Option<PipelineKind> = None;
+                let mut bound_mesh: Option<usize> = None;
+                for (draw, group) in prepared.draws.iter().zip(&draw_groups) {
+                    if !draw.pipeline.is_transparent() {
+                        continue;
+                    }
+                    if active != Some(draw.pipeline) {
+                        pass.set_pipeline(&prepared.pipelines[&draw.pipeline]);
+                        active = Some(draw.pipeline);
+                    }
+                    if draw.pipeline == PipelineKind::Refractive {
+                        pass.set_bind_group(2, &transmission.group, &[]);
+                    }
+                    let bind_group = group.as_ref().unwrap_or(default_group);
+                    record(
+                        &mut pass,
+                        draw,
+                        bind_group,
+                        world_buffer.as_ref(),
+                        instance_buffer.as_ref(),
+                        draw.draw_offset,
+                        &mut bound_mesh,
+                    );
                 }
             }
         }
@@ -1464,8 +1626,6 @@ impl GpuRenderer {
             }
         });
         {
-            let tone_buffer = lane.tone_buffer(&self.device).clone();
-            self.queue.write_buffer(&tone_buffer, 0, &prepared.tone_bytes);
             let (glow_key, glow_view) = match glow_size_and_view {
                 Some((size, view)) => (Some(size), view),
                 None => (None, self.no_glow.clone()),
@@ -1547,6 +1707,15 @@ impl GpuRenderer {
                 true,
                 Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             ),
+            PipelineKind::Refractive => (
+                "vs_main",
+                vertex_layout(),
+                false,
+                "fs_refractive",
+                None,
+                false,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            ),
             PipelineKind::Transparent => (
                 "vs_main",
                 vertex_layout(),
@@ -1594,7 +1763,7 @@ impl GpuRenderer {
             if instanced { &buffers_instanced } else { &buffers_single };
         self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("nsh-motion-3d scene"),
-            layout: Some(&self.scene_layout),
+            layout: Some(if kind == PipelineKind::Refractive { &self.refraction_layout } else { &self.scene_layout }),
             vertex: wgpu::VertexState {
                 module: &self.scene_module,
                 entry_point: Some(vs_entry),
@@ -1652,6 +1821,65 @@ impl Lane {
                 })
             })
             .clone()
+    }
+
+    fn transmission(&mut self, renderer: &GpuRenderer, size: (u32, u32), levels: u32) -> TransmissionCache {
+        if let Some(cached) = &self.transmission
+            && cached.size == size
+            && cached.levels.len() == levels as usize
+        {
+            return cached.clone();
+        }
+        let texture = renderer.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nsh-motion-3d transmission"),
+            size: extent(size.0, size.1),
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: RADIANCE,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let level_view = |level: u32| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("nsh-motion-3d transmission level"),
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let views: Vec<wgpu::TextureView> = (0..levels).map(level_view).collect();
+        let group = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nsh-motion-3d transmission"),
+            layout: &renderer.transmission_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&renderer.transmission_sampler),
+                },
+            ],
+        });
+        let mip_groups: Vec<wgpu::BindGroup> = views
+            .iter()
+            .take(views.len().saturating_sub(1))
+            .map(|source| {
+                renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("nsh-motion-3d transmission mip"),
+                    layout: &renderer.mip_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(source),
+                    }],
+                })
+            })
+            .collect();
+        let cached = TransmissionCache { size, levels: views, group, mip_groups };
+        self.transmission = Some(cached.clone());
+        cached
     }
 
     fn down_rad(&mut self, device: &wgpu::Device, (width, height): (u32, u32)) -> wgpu::TextureView {
@@ -2405,6 +2633,30 @@ fn record(
     }
 }
 
+fn fullscreen_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    label: &str,
+    target: &wgpu::TextureView,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                // SAFETY: fullscreen triangle writes every pixel with blend disabled.
+                load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
 fn address(wrap: TextureWrap) -> wgpu::AddressMode {
     match wrap {
         TextureWrap::Repeat => wgpu::AddressMode::Repeat,
@@ -2701,6 +2953,9 @@ fn pipeline_kind(
         {
             return PipelineKind::ShadowCatcher;
         }
+        if material.transmission > 0.0 {
+            return PipelineKind::Refractive;
+        }
         if !material.wireframe
             && !material.unlit
             && !material.has_extra_maps()
@@ -2795,6 +3050,11 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.shadow_catcher.map(f32::to_bits) == b.shadow_catcher.map(f32::to_bits)
         && a.cast_shadow == b.cast_shadow
         && a.receive_shadow == b.receive_shadow
+        && a.transmission.to_bits() == b.transmission.to_bits()
+        && a.ior.to_bits() == b.ior.to_bits()
+        && a.thickness.to_bits() == b.thickness.to_bits()
+        && a.attenuation_color.to_array().map(f32::to_bits) == b.attenuation_color.to_array().map(f32::to_bits)
+        && a.attenuation_distance.to_bits() == b.attenuation_distance.to_bits()
 }
 
 fn intern_material(materials: &mut Vec<Material>, material: &Material) -> usize {
@@ -3140,6 +3400,13 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (u32::from(material.metalness_from_roughness) << 8)
         | (u32::from(material.ao_map.is_some()) << 9);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
+    draw.f32s(&[
+        material.transmission,
+        material.ior,
+        material.thickness,
+        attenuation_ratio(material.attenuation_distance),
+    ]);
+    draw.f32s(&[material.attenuation_color.x, material.attenuation_color.y, material.attenuation_color.z, 0.0]);
 }
 
 fn frame_uniform(

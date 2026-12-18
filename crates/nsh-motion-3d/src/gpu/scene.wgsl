@@ -35,6 +35,8 @@ struct Draw {
     uv_repeat_0: vec4f,
     uv_repeat_1: vec4f,
     flags: vec4u,
+    transmission: vec4f,
+    attenuation: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -53,6 +55,8 @@ struct Draw {
 @group(1) @binding(8) var roughness_sampler: sampler;
 @group(1) @binding(9) var ao_map: texture_2d<f32>;
 @group(1) @binding(10) var ao_sampler: sampler;
+@group(2) @binding(0) var transmission_map: texture_2d<f32>;
+@group(2) @binding(1) var transmission_sampler: sampler;
 
 struct VertexIn {
     @location(0) position: vec3f,
@@ -503,6 +507,7 @@ fn shade(
     emissive: vec3f,
     ao: f32,
     receive: bool,
+    transmission: f32,
 ) -> vec3f {
     let view = normalize_or(frame.eye.xyz - position, vec3f(0.0, 0.0, 1.0));
     let nv = max(dot(normal, view), 1e-4);
@@ -515,6 +520,7 @@ fn shade(
     let f0 = mix(vec3f(0.04), albedo, metalness);
     let diffuse_albedo = albedo * (1.0 - metalness);
     let diffuse_div_pi = diffuse_albedo * (1.0 / PI);
+    let diffuse_scale = 1.0 - transmission;
     let brdf = env_brdf(roughness, nv);
     let ess = clamp(brdf.x + brdf.y, 1e-4, 1.0);
     let energy_comp = vec3f(1.0) + f0 * (1.0 / ess - 1.0);
@@ -571,7 +577,7 @@ fn shade(
         let f_pow5 = pow5(1.0 - vh);
         let fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
         let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2));
-        let diffuse = (vec3f(1.0) - fresnel) * diffuse_div_pi;
+        let diffuse = (vec3f(1.0) - fresnel) * diffuse_div_pi * diffuse_scale;
         var contrib = diffuse + specular;
         if coat > 0.0 {
             let f_coat = (0.04 + 0.96 * f_pow5) * coat;
@@ -581,7 +587,7 @@ fn shade(
         }
         color += contrib * radiance * (nl * visibility);
     }
-    var ibl = diffuse_albedo * indirect_diffuse;
+    var ibl = diffuse_albedo * indirect_diffuse * diffuse_scale;
     let env_scale = frame.ambient.w;
     if frame.info.y != 3u && env_scale > 0.0 {
         let env_normal = rotate_env(normal);
@@ -604,7 +610,7 @@ fn shade(
         }
         let prefiltered = mix(env_spec, env_blur, roughness * roughness * roughness);
         let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
-        let diffuse_ibl = max(vec3f(1.0) - fss_ess - fms * ems, vec3f(0.0)) * diffuse_albedo * diffuse_light;
+        let diffuse_ibl = max(vec3f(1.0) - fss_ess - fms * ems, vec3f(0.0)) * diffuse_albedo * diffuse_light * diffuse_scale;
         ibl += diffuse_ibl + specular_ibl;
         if coat > 0.0 {
             let coat_brdf = env_brdf(coat_roughness, nv);
@@ -654,6 +660,7 @@ fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
         draw.emissive.xyz,
         1.0,
         receive,
+        0.0,
     );
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(input.world, frame.eye.xyz)));
@@ -793,6 +800,7 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
         draw.emissive.xyz,
         1.0,
         receive,
+        0.0,
     );
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(world, frame.eye.xyz)));
@@ -856,6 +864,7 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
         draw.emissive.xyz,
         1.0,
         receive,
+        0.0,
     );
     if frame.fog.w > 0.0 {
         shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(input.world, frame.eye.xyz)));
@@ -915,8 +924,18 @@ fn perturb_normal(dp1: vec3f, dp2: vec3f, duv1: vec2f, duv2: vec2f, normal: vec3
     return normalize_or(t * ts.x + b * ts.y + normal * ts.z, normal);
 }
 
-@fragment
-fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+struct ShadedMain {
+    out: vec4f,
+    world: vec3f,
+    normal: vec3f,
+    albedo: vec3f,
+    shaded: vec3f,
+    alpha: f32,
+    roughness: f32,
+    refractive: bool,
+}
+
+fn shade_main(input: VertexOut, front_facing: bool) -> ShadedMain {
     let dp1 = dpdx(input.world);
     let dp2 = dpdy(input.world);
     let safe_uv = select(vec2f(0.0), input.uv, input.uv == input.uv & abs(input.uv) < vec2f(3.0e38));
@@ -966,19 +985,20 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
         if darkness <= 0.0 {
             discard;
         }
-        return vec4f(0.0, 0.0, 0.0, darkness);
+        return ShadedMain(vec4f(0.0, 0.0, 0.0, darkness), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false);
     }
     if (draw.flags.w & 16u) != 0u {
-        return vec4f(albedo * alpha, alpha);
+        return ShadedMain(vec4f(albedo * alpha, alpha), input.world, normal, albedo, vec3f(0.0), alpha, 0.0, false);
     }
     var shaded = albedo;
+    var roughness = 0.0;
     if !wireframe {
         if (draw.flags.w & 64u) != 0u {
             let n_sample = textureSampleLevel(normal_map, normal_sampler, safe_uv * draw.uv_repeat_1.xy, 0.0).xyz;
             normal = perturb_normal(dp1, dp2, duv1, duv2, normal, n_sample);
         }
         var metalness = draw.surface.x;
-        var roughness = draw.surface.y;
+        roughness = draw.surface.y;
         if (draw.flags.w & 128u) != 0u {
             let r_sample = textureSampleLevel(roughness_map, roughness_sampler, safe_uv * draw.uv_repeat_1.zw, 0.0);
             roughness *= r_sample.y;
@@ -1006,10 +1026,57 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
             emissive,
             ao,
             receive,
+            draw.transmission.x,
         );
     }
+    var fogged = shaded;
     if frame.fog.w > 0.0 {
-        shaded = mix(shaded, frame.fog.xyz, fog_amount(distance(input.world, frame.eye.xyz)));
+        fogged = mix(shaded, frame.fog.xyz, fog_amount(distance(input.world, frame.eye.xyz)));
     }
-    return vec4f(shaded * alpha, alpha);
+    return ShadedMain(
+        vec4f(fogged * alpha, alpha),
+        input.world,
+        normal,
+        albedo,
+        shaded,
+        alpha,
+        roughness,
+        draw.transmission.x > 0.0 && !wireframe,
+    );
+}
+
+fn refractive_fragment(m: ShadedMain) -> vec4f {
+    let view = normalize_or(frame.eye.xyz - m.world, vec3f(0.0, 0.0, 1.0));
+    let facing = select(-m.normal, m.normal, dot(m.normal, view) >= 0.0);
+    let exit = m.world + refract(-view, facing, 1.0 / draw.transmission.y) * draw.transmission.z;
+    var clip = frame.view_projection * vec4f(exit, 1.0);
+    if clip.w <= 0.0 {
+        clip = frame.view_projection * vec4f(m.world, 1.0);
+    }
+    let uv = clamp(vec2f(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5), vec2f(0.0), vec2f(1.0));
+    let level = m.roughness * (f32(textureNumLevels(transmission_map)) - 1.0);
+    let behind = textureSampleLevel(transmission_map, transmission_sampler, uv, level);
+    let tint = exp(log(max(draw.attenuation.xyz, vec3f(1e-4))) * (draw.transmission.z * draw.transmission.w)) * m.albedo;
+    let transmission = draw.transmission.x;
+    var straight = m.shaded + transmission * behind.xyz * tint;
+    if frame.fog.w > 0.0 {
+        straight = mix(straight, frame.fog.xyz, fog_amount(distance(m.world, frame.eye.xyz)));
+    }
+    let coverage = 1.0 - transmission * (1.0 - behind.w);
+    let glow = clamp(max(straight.x, max(straight.y, straight.z)), 0.0, 1.0) * (1.0 - coverage);
+    return vec4f(straight * m.alpha, m.alpha * (coverage + glow));
+}
+
+@fragment
+fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    return shade_main(input, front_facing).out;
+}
+
+@fragment
+fn fs_refractive(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    let m = shade_main(input, front_facing);
+    if m.refractive {
+        return refractive_fragment(m);
+    }
+    return m.out;
 }

@@ -38,6 +38,7 @@ pub(crate) struct Surface {
     pub emissive: Vec3,
     pub ao: f32,
     pub receive_shadow: bool,
+    pub transmission: f32,
 }
 
 pub(crate) struct Lighting {
@@ -129,6 +130,7 @@ impl Lighting {
         let alpha2 = alpha * alpha;
         let f0 = Vec3::splat(0.04).lerp(surface.albedo, surface.metalness);
         let diffuse_albedo = surface.albedo * (1.0 - surface.metalness);
+        let diffuse_scale = 1.0 - surface.transmission;
         let brdf = env_brdf(roughness, nv);
         let ess = (brdf.x + brdf.y).clamp(1e-4, 1.0);
         let energy_comp = Vec3::ONE + f0 * (1.0 / ess - 1.0);
@@ -159,7 +161,7 @@ impl Lighting {
             let vh = view.dot(half).max(0.0);
             let fresnel = f0 + (Vec3::ONE - f0) * (1.0 - vh).powi(5);
             let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith(nl, nv, alpha2));
-            let diffuse = (Vec3::ONE - fresnel) * diffuse_albedo / PI;
+            let diffuse = (Vec3::ONE - fresnel) * diffuse_albedo * diffuse_scale / PI;
             let mut contrib = diffuse + specular;
             if coat > 0.0 {
                 let f_coat = (0.04 + 0.96 * (1.0 - vh).powi(5)) * coat;
@@ -173,7 +175,7 @@ impl Lighting {
             let weight = 0.5 * normal.dot(hemi.up) + 0.5;
             indirect_diffuse += hemi.ground.lerp(hemi.sky, weight);
         }
-        let mut ibl = diffuse_albedo * indirect_diffuse;
+        let mut ibl = diffuse_albedo * indirect_diffuse * diffuse_scale;
         if self.environment != Environment::None && self.env_intensity > 0.0 {
             let env_scale = self.env_intensity;
             let env_normal = self.rotate_env(normal);
@@ -192,7 +194,8 @@ impl Lighting {
             let env_blur = irradiance(&self.sh, env_reflected).max(Vec3::ZERO) / PI * env_scale;
             let prefiltered = env_spec.lerp(env_blur, roughness * roughness * roughness);
             let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
-            let diffuse_ibl = (Vec3::ONE - fss_ess - fms * ems).max(Vec3::ZERO) * diffuse_albedo * diffuse_light;
+            let diffuse_ibl =
+                (Vec3::ONE - fss_ess - fms * ems).max(Vec3::ZERO) * diffuse_albedo * diffuse_light * diffuse_scale;
             ibl += diffuse_ibl + specular_ibl;
             if coat > 0.0 {
                 let coat_brdf = env_brdf(coat_roughness, nv);

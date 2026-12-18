@@ -6,7 +6,8 @@ use glam::{Mat4, Vec3, Vec4};
 use nsh_motion_3d::gpu::{GpuRenderer, render_gpu};
 use nsh_motion_3d::{
     AlphaMode, Blending, Environment, FontBook, Image, Instance, Light, LightKind, Material, Mesh, Object, Result,
-    Scene, Text3DOptions, Texture, ToneMapping, lathe_mesh, primitive, render, srgb_color, text_mesh,
+    Scene, Text3DOptions, Texture, TextureFilter, TextureWrap, ToneMapping, lathe_mesh, primitive, render, srgb_color,
+    text_mesh,
 };
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -648,5 +649,128 @@ fn instanced_shadow_catcher_expands_shadow_bounds_on_gpu() -> Result<()> {
     assert!(db >= 35.0, "instanced shadow catcher matches CPU: {db:.2} dB");
     let shadow_hits = gpu.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 120 && p[0] < 10).count();
     assert!(shadow_hits > 10, "instanced catcher draws cast shadow at shallow angle: {shadow_hits}");
+    Ok(())
+}
+
+fn pixel_at(image: &Image, x: usize, y: usize) -> [u8; 4] {
+    let offset = (y * image.width as usize + x) * 4;
+    image.rgba[offset..offset + 4].try_into().expect("pixel")
+}
+
+fn stripes() -> Result<Texture> {
+    let mut texels = Vec::new();
+    for _ in 0..8 {
+        for x in 0..64 {
+            let value = if (x / 8) % 2 == 0 { 255 } else { 0 };
+            texels.extend_from_slice(&[value, value, value, 255]);
+        }
+    }
+    Ok(Texture::from_srgb_rgba8(64, 8, &texels)?.with_sampler(
+        TextureWrap::ClampToEdge,
+        TextureWrap::ClampToEdge,
+        TextureFilter::Linear,
+    ))
+}
+
+fn glass_scene(antialias: u32, roughness: f32, backdrop: Option<Vec4>, sky: bool) -> Result<Scene> {
+    let mut scene = Scene::default();
+    scene.environment = Environment::Studio;
+    scene.antialias = antialias;
+    scene.background = backdrop;
+    scene.camera.position = Vec3::new(0.0, 0.0, 4.0);
+    let mut striped = material(Vec4::ONE, 0.0, 0.5);
+    striped.unlit = true;
+    striped.texture = Some(Arc::new(stripes()?));
+    let mut glass = material(Vec4::new(0.6, 1.0, 0.8, 1.0), 0.0, roughness);
+    glass.transmission = 1.0;
+    glass.ior = 1.5;
+    glass.thickness = 0.4;
+    glass.attenuation_color = Vec3::new(0.3, 1.0, 0.6);
+    glass.attenuation_distance = 0.8;
+    glass.clearcoat = 0.5;
+    let mut red = material(Vec4::new(1.0, 0.0, 0.0, 0.5), 0.0, 0.5);
+    red.unlit = true;
+    scene.objects = vec![
+        mesh("plane", &[8.0, 6.0], Mat4::from_translation(Vec3::new(0.0, 0.0, -2.0)), striped)?,
+        mesh("sphere", &[0.9], Mat4::IDENTITY, glass)?,
+        mesh("plane", &[0.3, 0.3], Mat4::from_translation(Vec3::new(0.0, 0.0, 1.3)), red)?,
+    ];
+    if sky {
+        let mut texels = vec![Vec3::splat(0.05); 8 * 4];
+        texels[2] = Vec3::new(30.0, 20.0, 10.0);
+        texels[9] = Vec3::new(2.0, 6.0, 1.0);
+        scene.env_map = Some(Arc::new(nsh_motion_3d::EnvMap::from_texels(8, 4, texels)?));
+        scene.background_environment = true;
+        scene.background = None;
+    }
+    Ok(scene)
+}
+
+#[test]
+fn refractive_glass_matches_the_cpu_and_repeats_bit_identically_at_every_antialias() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    for antialias in [1, 2, 4] {
+        for (roughness, backdrop, sky) in [
+            (0.0, None, false),
+            (0.0, Some(Vec4::new(0.1, 0.2, 0.9, 1.0)), false),
+            (0.5, None, false),
+            (0.2, None, true),
+        ] {
+            let scene = glass_scene(antialias, roughness, backdrop, sky)?;
+            let cpu = render(&scene, 320, 240, 4)?;
+            let first = renderer.encode_and_submit(&scene, 320, 240).expect("encodes").read(&device, &queue)?;
+            let again = renderer.encode_and_submit(&scene, 320, 240).expect("encodes").read(&device, &queue)?;
+            assert_eq!(first.rgba, again.rgba, "antialias {antialias}: a repeated GPU frame is bit-identical");
+            let (db, similar) = (psnr(&cpu.rgba, &first.rgba), ssim(&cpu.rgba, &first.rgba, 320, 240));
+            eprintln!("glass antialias {antialias} roughness {roughness}: {db:.2} dB, SSIM {similar:.5}");
+            let (least_db, least_ssim) = if antialias == 1 { (45.0, 0.995) } else { (34.0, 0.99) };
+            assert!(
+                db >= least_db && similar >= least_ssim,
+                "antialias {antialias} roughness {roughness} backdrop {backdrop:?} sky {sky}: {db:.2} dB, SSIM {similar:.5}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refractive_gpu_frame_refracts_blurs_and_tints_like_the_cpu() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let renderer = GpuRenderer::new(&device, &queue)?;
+    let frame = |scene: &Scene| {
+        renderer.encode_and_submit(scene, 160, 120).expect("encodes").read(&device, &queue).expect("read")
+    };
+    let clear = frame(&glass_scene(1, 0.0, None, false)?);
+    let mut flat = glass_scene(1, 0.0, None, false)?;
+    if let Object::Mesh { material, .. } = &mut flat.objects[1] {
+        material.ior = 1.0;
+    }
+    let unseen = frame(&flat);
+    let (mut moved, mut visible, mut greys) = (0, 0, 0);
+    let frosted = frame(&glass_scene(1, 0.5, None, false)?);
+    for y in 40..80 {
+        for x in 50..110 {
+            let (a, b) = (pixel_at(&clear, x, y), pixel_at(&unseen, x, y));
+            moved += usize::from(a[..3] != b[..3]);
+            visible += usize::from(a[3] == 255);
+            let p = pixel_at(&frosted, x, y);
+            greys += usize::from(p[0] != 0 && p[0] != 255);
+        }
+    }
+    assert!(moved > 2400 / 8, "ior 1.5 displaces the stripes on the GPU: {moved}");
+    assert_eq!(visible, 2400, "clear glass over an opaque backdrop stays fully visible");
+    assert!(greys > 2400 / 2, "roughness 0.5 frosts the refracted stripes: {greys}");
+    let mut white = glass_scene(1, 0.0, Some(Vec4::ONE), false)?;
+    white.tone_mapping = ToneMapping::Linear;
+    white.objects.remove(0);
+    white.objects.pop();
+    let tinted = frame(&white);
+    let c = pixel_at(&tinted, 80, 60);
+    assert!(c[1] > c[2] && c[2] > c[0] && c[3] == 255, "the volume tints the white backdrop: {c:?}");
     Ok(())
 }

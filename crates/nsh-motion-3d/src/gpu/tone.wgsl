@@ -91,17 +91,59 @@ fn to_srgb3(value: vec3f) -> vec3f {
     return round(encoded * 255.0) / 255.0;
 }
 
+fn resolved_pixel(position: vec4f) -> vec4f {
+    if tone.info.y == 1u {
+        return textureLoad(radiance, vec2i(position.xy), 0);
+    }
+    let uv = position.xy * f32(tone.info.y) / vec2f(textureDimensions(radiance));
+    return textureSampleLevel(radiance, linear_sampler, uv, 0.0);
+}
+
+fn sky_radiance(uv: vec2f) -> vec3f {
+    let ndc = vec2f(uv.x, 1.0 - uv.y) * 2.0 - 1.0;
+    var direction = tone.forward.xyz;
+    if tone.up.w == 0.0 {
+        let side = tone.right.xyz * (ndc.x * tone.forward.w) + tone.up.xyz * (ndc.y * tone.right.w);
+        direction = normalize_or(tone.forward.xyz + side, tone.forward.xyz);
+    }
+    let rotated = vec3f(
+        direction.x * tone.env.x - direction.z * tone.env.y,
+        direction.y,
+        direction.x * tone.env.y + direction.z * tone.env.x,
+    );
+    let sky_uv = vec2f(
+        atan2(rotated.z, rotated.x) * (1.0 / (2.0 * PI)) + 0.5,
+        acos(clamp(rotated.y, -1.0, 1.0)) * (1.0 / PI),
+    );
+    return textureSampleLevel(env_map, env_sampler, sky_uv, 0.0).xyz * tone.env.z;
+}
+
+fn backdrop_pixel(position: vec4f) -> vec4f {
+    let average = resolved_pixel(position);
+    var rgb = average.xyz;
+    var alpha = average.w;
+    if tone.info.x == 1u {
+        let behind = 1.0 - alpha;
+        rgb += tone.background.xyz * tone.background.w * behind;
+        alpha += tone.background.w * behind;
+    } else if tone.info.x == 2u {
+        rgb += sky_radiance(position.xy * f32(tone.info.y) / vec2f(textureDimensions(radiance))) * (1.0 - alpha);
+        alpha = 1.0;
+    }
+    return vec4f(rgb, alpha);
+}
+
+@fragment
+fn fs_backdrop(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    return backdrop_pixel(position);
+}
+
 @fragment
 fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let factor = tone.info.y;
     let rad_size = vec2f(textureDimensions(radiance));
     let uv = position.xy * f32(factor) / rad_size;
-    var average: vec4f;
-    if factor == 1u {
-        average = textureLoad(radiance, vec2i(position.xy), 0);
-    } else {
-        average = textureSampleLevel(radiance, linear_sampler, uv, 0.0);
-    }
+    let average = resolved_pixel(position);
     var light = average.xyz * tone.grade.x;
     var alpha = average.w;
     if tone.info.w != 0u {
@@ -121,23 +163,7 @@ fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
         rgb += tone.background.xyz * tone.background.w * behind;
         alpha += tone.background.w * behind;
     } else if tone.info.x == 2u {
-        let ndc = vec2f(uv.x, 1.0 - uv.y) * 2.0 - 1.0;
-        var direction = tone.forward.xyz;
-        if tone.up.w == 0.0 {
-            let side = tone.right.xyz * (ndc.x * tone.forward.w) + tone.up.xyz * (ndc.y * tone.right.w);
-            direction = normalize_or(tone.forward.xyz + side, tone.forward.xyz);
-        }
-        let rotated = vec3f(
-            direction.x * tone.env.x - direction.z * tone.env.y,
-            direction.y,
-            direction.x * tone.env.y + direction.z * tone.env.x,
-        );
-        let sky_uv = vec2f(
-            atan2(rotated.z, rotated.x) * (1.0 / (2.0 * PI)) + 0.5,
-            acos(clamp(rotated.y, -1.0, 1.0)) * (1.0 / PI),
-        );
-        let radiance = textureSampleLevel(env_map, env_sampler, sky_uv, 0.0).xyz * tone.env.z * tone.grade.x;
-        rgb += tone_map(radiance) * (1.0 - alpha);
+        rgb += tone_map(sky_radiance(uv) * tone.grade.x) * (1.0 - alpha);
         alpha = 1.0;
     }
     var straight = vec3f(0.0);

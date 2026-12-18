@@ -7,7 +7,8 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use crate::env_map::EnvMap;
 use crate::error::{Error, Result};
-use crate::raster::{self, Drawing, TILE, Tile, WTri, WVertex};
+use crate::raster::{self, Drawing, TILE, Tile, TileSamples, WTri, WVertex};
+use crate::refraction::{Mip, Refraction};
 use crate::scene::{
     Bloom, Camera, Light, LightKind, Material, Object, Scene, ToneMapping, check_transform, linear_to_srgb,
 };
@@ -46,6 +47,7 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     let mut materials = Vec::new();
     let mut triangles = Vec::new();
     for object in &scene.objects {
+        check_material(object)?;
         ingest(object, camera.position, &mut materials, &mut triangles)?;
     }
     if !(scene.exposure.is_finite() && scene.exposure > 0.0) {
@@ -64,25 +66,6 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
     raster::order(&mut screen);
     let tiles_x = width.div_ceil(TILE);
     let tiles_y = height.div_ceil(TILE);
-    let mut bins: Vec<Vec<u32>> = vec![Vec::new(); (tiles_x * tiles_y) as usize];
-    for (index, tri) in screen.iter().enumerate() {
-        let [min_x, min_y, max_x, max_y] = tri.bounds;
-        for ty in min_y / TILE..=(max_y - 1) / TILE {
-            for tx in min_x / TILE..=(max_x - 1) / TILE {
-                bins[(ty * tiles_x + tx) as usize].push(index as u32);
-            }
-        }
-    }
-    let drawing = Drawing {
-        triangles: &screen,
-        materials: &materials,
-        lighting: &lighting,
-        eye: camera.position,
-        samples: scene.antialias,
-        fog: scene.fog,
-    };
-    let tiles = paint(&drawing, &bins, (width, height), tiles_x, threads);
-    let radiance = compose(&tiles, (width, height));
     let look = Look {
         tone: scene.tone_mapping,
         exposure: scene.exposure,
@@ -97,7 +80,79 @@ pub fn render(scene: &Scene, width: u32, height: u32, threads: usize) -> Result<
             })
             .flatten(),
     };
+    let mut drawing = Drawing {
+        triangles: &screen,
+        materials: &materials,
+        lighting: &lighting,
+        eye: camera.position,
+        samples: scene.antialias,
+        fog: scene.fog,
+        refraction: None,
+    };
+    let radiance = match screen.iter().position(|tri| tri.transparent) {
+        Some(split) if screen[split..].iter().any(|tri| tri.refractive) => {
+            let (opaque, transparent) = screen.split_at(split);
+            drawing.triangles = opaque;
+            let painted =
+                paint(&drawing, &bins(opaque, tiles_x, tiles_y), (width, height), tiles_x, threads, None, true);
+            let refraction = Refraction::new(
+                Mip {
+                    width,
+                    height,
+                    texels: snapshot(&compose(&painted.pixels, (width, height)), &look, (width, height)),
+                },
+                view_projection,
+                threads,
+            );
+            drawing.triangles = transparent;
+            drawing.refraction = Some(&refraction);
+            let overlaid = paint(
+                &drawing,
+                &bins(transparent, tiles_x, tiles_y),
+                (width, height),
+                tiles_x,
+                threads,
+                Some(&painted.samples),
+                false,
+            );
+            compose(&overlaid.pixels, (width, height))
+        }
+        _ => {
+            let bins = bins(&screen, tiles_x, tiles_y);
+            compose(&paint(&drawing, &bins, (width, height), tiles_x, threads, None, false).pixels, (width, height))
+        }
+    };
     Ok(finish(&radiance, (width, height), look, scene.bloom, threads))
+}
+
+fn bins(triangles: &[raster::ScreenTri], tiles_x: u32, tiles_y: u32) -> Vec<Vec<u32>> {
+    let mut bins: Vec<Vec<u32>> = vec![Vec::new(); (tiles_x * tiles_y) as usize];
+    for (index, tri) in triangles.iter().enumerate() {
+        let [min_x, min_y, max_x, max_y] = tri.bounds;
+        for ty in min_y / TILE..=(max_y - 1) / TILE {
+            for tx in min_x / TILE..=(max_x - 1) / TILE {
+                bins[(ty * tiles_x + tx) as usize].push(index as u32);
+            }
+        }
+    }
+    bins
+}
+
+fn snapshot(radiance: &[[f32; 4]], look: &Look, size: (u32, u32)) -> Vec<Vec4> {
+    radiance
+        .iter()
+        .enumerate()
+        .map(|(index, pixel)| {
+            let behind = 1.0 - pixel[3];
+            let (x, y) = (index as u32 % size.0, index as u32 / size.0);
+            let (rgb, alpha) = match (&look.sky, look.background) {
+                (Some(sky), _) => (sky.radiance(x, y, size), 1.0),
+                (None, Some(backdrop)) => (backdrop.truncate() * backdrop.w, pixel[3] + backdrop.w * behind),
+                (None, None) => (Vec3::ZERO, pixel[3]),
+            };
+            Vec4::new(pixel[0], pixel[1], pixel[2], alpha) + rgb.extend(0.0) * behind
+        })
+        .collect()
 }
 
 struct SkyBackdrop {
@@ -197,6 +252,13 @@ fn ingest_mesh(
         triangles.push(WTri { vertices, material: material_index, casts_shadow });
     }
     Ok(())
+}
+
+pub(crate) fn check_material(object: &Object) -> Result<()> {
+    match object {
+        Object::Mesh { material, .. } | Object::InstancedMesh { material, .. } => material.check(),
+        Object::Line { .. } => Ok(()),
+    }
 }
 
 fn ingest(object: &Object, eye: Vec3, materials: &mut Vec<Material>, triangles: &mut Vec<WTri>) -> Result<()> {
@@ -324,12 +386,26 @@ fn shadow_map(lights: &[Light], triangles: &[WTri], materials: &[Material], thre
     ))
 }
 
-fn paint(drawing: &Drawing, bins: &[Vec<u32>], size: (u32, u32), tiles_x: u32, threads: usize) -> Vec<Vec<[f32; 4]>> {
+struct Painted {
+    pixels: Vec<Vec<[f32; 4]>>,
+    samples: Vec<TileSamples>,
+}
+
+fn paint(
+    drawing: &Drawing,
+    bins: &[Vec<u32>],
+    size: (u32, u32),
+    tiles_x: u32,
+    threads: usize,
+    prior: Option<&[TileSamples]>,
+    retain: bool,
+) -> Painted {
     let tile_count = bins.len();
     let workers = threads.clamp(1, tile_count);
     let next = AtomicUsize::new(0);
     let samples = drawing.samples as usize;
     let mut tiles: Vec<Vec<[f32; 4]>> = vec![Vec::new(); tile_count];
+    let mut kept: Vec<TileSamples> = Vec::new();
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
@@ -338,27 +414,46 @@ fn paint(drawing: &Drawing, bins: &[Vec<u32>], size: (u32, u32), tiles_x: u32, t
                     let mut depth = vec![f32::INFINITY; cells];
                     let mut color = vec![[0.0f32; 4]; cells];
                     let mut done = Vec::new();
+                    let mut retained = Vec::new();
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         if index >= tile_count {
                             break;
                         }
                         let tile = tile_rect(index, tiles_x, size);
-                        raster::draw_tile(drawing, tile, &bins[index], &mut depth, &mut color);
+                        raster::draw_tile(
+                            drawing,
+                            tile,
+                            &bins[index],
+                            &mut depth,
+                            &mut color,
+                            prior.map(|prior| &prior[index]),
+                        );
                         done.push((index, resolve_tile(tile, &color, samples)));
+                        if retain {
+                            let count = (tile.width as usize * samples) * (tile.height as usize * samples);
+                            retained.push((
+                                index,
+                                TileSamples { depth: depth[..count].to_vec(), color: color[..count].to_vec() },
+                            ));
+                        }
                     }
-                    done
+                    (done, retained)
                 })
             })
             .collect();
         for handle in handles {
-            let done = handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            let (done, retained) = handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             for (index, pixels) in done {
                 tiles[index] = pixels;
             }
+            for (index, samples) in retained {
+                kept.resize(kept.len().max(index + 1), TileSamples::default());
+                kept[index] = samples;
+            }
         }
     });
-    tiles
+    Painted { pixels: tiles, samples: kept }
 }
 
 fn tile_rect(index: usize, tiles_x: u32, size: (u32, u32)) -> Tile {

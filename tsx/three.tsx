@@ -39,6 +39,11 @@ export type Material3D = {
   roughness?: number;
   clearcoat?: number;
   clearcoatRoughness?: number;
+  transmission?: number;
+  ior?: number;
+  thickness?: number;
+  attenuationColor?: ColorInput3D;
+  attenuationDistance?: number | "infinity";
   emissive?: string;
   opacity?: number;
   wireframe?: boolean;
@@ -760,12 +765,22 @@ function materialJson(component: string, material: Material3D | null | undefined
   if (material === undefined || material === null) return null;
   const color = material.color === undefined || material.color === null ? null : colorInputJson(component, material.color as ColorInput3D);
   const emissive = material.emissive === undefined || material.emissive === null ? null : colorInputJson(component, material.emissive as ColorInput3D);
+  const attenuationColor =
+    material.attenuationColor === undefined || material.attenuationColor === null
+      ? null
+      : colorInputJson(component, material.attenuationColor as ColorInput3D).slice(0, 3);
   return {
     color,
     metalness: optionalFinite(component, "material metalness", material.metalness),
     roughness: optionalFinite(component, "material roughness", material.roughness),
     clearcoat: optionalFinite(component, "material clearcoat", material.clearcoat),
     clearcoatRoughness: optionalFinite(component, "material clearcoatRoughness", material.clearcoatRoughness),
+    transmission: optionalFinite(component, "material transmission", material.transmission),
+    ior: optionalFinite(component, "material ior", material.ior),
+    thickness: optionalFinite(component, "material thickness", material.thickness),
+    attenuationColor,
+    attenuationDistance:
+      material.attenuationDistance === "infinity" ? "infinity" : optionalFinite(component, "material attenuationDistance", material.attenuationDistance),
     emissive: emissive === null ? null : emissive.slice(0, 3),
     opacity: optionalFinite(component, "material opacity", material.opacity),
     wireframe: material.wireframe ?? false,
