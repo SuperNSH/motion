@@ -30,7 +30,7 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 15;
 const INSTANCE_FLOATS: usize = 29;
-const DRAW_BYTES: u64 = 352;
+const DRAW_BYTES: u64 = 368;
 const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 5 + 80 * MAX_LIGHTS;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
@@ -3519,7 +3519,8 @@ fn pipeline_kind(
         return PipelineKind::AlphaTest;
     }
     let plain = material.texture.is_none() && !has_vertex_color;
-    let no_coat = material.clearcoat <= 0.0 && material.sheen <= 0.0 && material.toon_steps == 0;
+    let no_coat =
+        material.clearcoat <= 0.0 && material.sheen <= 0.0 && material.toon_steps == 0 && material.anisotropy <= 0.0;
     if material.double_sided {
         if plain && no_coat {
             PipelineKind::OpaquePlainNoCoatDouble
@@ -3585,6 +3586,8 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.sheen_color.to_array().map(f32::to_bits) == b.sheen_color.to_array().map(f32::to_bits)
         && a.sheen_roughness.to_bits() == b.sheen_roughness.to_bits()
         && a.toon_steps == b.toon_steps
+        && a.anisotropy.to_bits() == b.anisotropy.to_bits()
+        && a.anisotropy_rotation.to_bits() == b.anisotropy_rotation.to_bits()
         && a.emissive.to_array().map(f32::to_bits) == b.emissive.to_array().map(f32::to_bits)
         && a.wireframe == b.wireframe
         && a.flat_shading == b.flat_shading
@@ -3970,6 +3973,9 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | ((material.toon_steps & 31) << 12);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
     draw.vec4(material.clip_plane.map_or(Vec4::ZERO, |plane| plane / plane.truncate().length()));
+    let (aniso_sin, aniso_cos) =
+        if material.anisotropy > 0.0 { material.anisotropy_rotation.sin_cos() } else { (0.0, 1.0) };
+    draw.f32s(&[material.anisotropy, aniso_cos, aniso_sin, 0.0]);
 }
 
 fn frame_uniform(

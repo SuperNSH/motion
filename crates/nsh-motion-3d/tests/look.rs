@@ -971,3 +971,88 @@ fn sheen_and_toon_reject_invalid_values_and_parse_json() -> Result<()> {
     check_bad(|m| m.toon_steps = 99, "toonSteps");
     Ok(())
 }
+
+fn wing_luma_mean(image: &Image, horizontal: bool) -> f64 {
+    let cx = image.width / 2;
+    let cy = image.height / 2;
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for d in 18u32..=34 {
+        for sign in [-1i32, 1i32] {
+            let (x, y) = if horizontal {
+                ((cx as i32 + sign * d as i32) as u32, cy)
+            } else {
+                (cx, (cy as i32 + sign * d as i32) as u32)
+            };
+            let p = pixel(image, x, y);
+            sum += 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+            count += 1;
+        }
+    }
+    sum / count as f64
+}
+
+#[test]
+fn anisotropy_stretches_specular_and_rotates_90_degrees_from_json() -> Result<()> {
+    let make_json = |extra: &str| {
+        format!(
+            r#"{{{CAMERA},"environment":"none","toneMapping":"linear","background":[0,0,0,1],"lights":[{{"type":"directional","color":[1,1,1],"intensity":2.5,"position":[0,0,4],"target":[0,0,0]}}],"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[1.0],"matrix":{IDENTITY},"material":{{"color":[0.85,0.86,0.88],"metalness":1.0,"roughness":0.25{extra}}}}}]}}"#
+        )
+    };
+    let iso = render(&parse_scene(&make_json(""), &mut NoAssets)?, 160, 160, 1)?;
+    let rot0_scene = parse_scene(&make_json(r#","anisotropy":0.85,"anisotropyRotation":0.0"#), &mut NoAssets)?;
+    let rot90_scene = parse_scene(&make_json(r#","anisotropy":0.85,"anisotropyRotation":1.5707963"#), &mut NoAssets)?;
+    let rot0 = render(&rot0_scene, 160, 160, 1)?;
+    let rot0_4t = render(&rot0_scene, 160, 160, 4)?;
+    assert_eq!(rot0.rgba, rot0_4t.rgba, "CPU anisotropy 1T == 4T");
+    let rot90 = render(&rot90_scene, 160, 160, 1)?;
+
+    let iso_h = wing_luma_mean(&iso, true);
+    let iso_v = wing_luma_mean(&iso, false);
+    assert!((iso_h - iso_v).abs() < 3.0, "isotropic highlight is symmetric: h={iso_h:.2} v={iso_v:.2}");
+
+    let r0_h = wing_luma_mean(&rot0, true);
+    let r0_v = wing_luma_mean(&rot0, false);
+    assert!(r0_h > r0_v + 40.0, "anisotropy rot=0 stretches horizontally: h={r0_h:.2} v={r0_v:.2}");
+
+    let r90_h = wing_luma_mean(&rot90, true);
+    let r90_v = wing_luma_mean(&rot90, false);
+    assert!(r90_v > r90_h + 40.0, "anisotropy rot=pi/2 stretches vertically: h={r90_h:.2} v={r90_v:.2}");
+    assert!((r0_h - r90_v).abs() < 4.0 && (r0_v - r90_h).abs() < 4.0, "rotation swaps axes symmetrically");
+
+    let zero =
+        render(&parse_scene(&make_json(r#","anisotropy":0.0,"anisotropyRotation":1.2"#), &mut NoAssets)?, 160, 160, 1)?;
+    assert_eq!(iso.rgba, zero.rgba, "anisotropy=0 matches baseline bit-identically");
+
+    for (mat_json, expected_key) in [
+        (r#""anisotropy":1.5"#, "anisotropy"),
+        (r#""anisotropy":-0.1"#, "anisotropy"),
+        (r#""anisotropy":"bad""#, "anisotropy"),
+        (r#""anisotropyRotation":"bad""#, "anisotropyRotation"),
+    ] {
+        let bad = format!(
+            r#"{{{CAMERA},"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","matrix":{IDENTITY},"material":{{{mat_json}}}}}]}}"#
+        );
+        let msg = parse_scene(&bad, &mut NoAssets).expect_err("invalid anisotropy JSON").to_string();
+        assert!(msg.contains(expected_key), "expected {expected_key} in {msg}");
+    }
+
+    let check_bad = |mutate: fn(&mut Material), needle: &str| {
+        let mut mat = Material::default();
+        mutate(&mut mat);
+        let mut s = dark_scene(vec![Object::Mesh {
+            mesh: Arc::new(primitive("sphere", &[0.5]).expect("sphere")),
+            matrix: Mat4::IDENTITY,
+            material: mat,
+        }]);
+        s.camera.position = Vec3::new(0.0, 0.0, 3.0);
+        let msg = render(&s, 32, 32, 1).expect_err("invalid Material struct must fail").to_string();
+        assert!(msg.contains(needle), "expected {needle} in {msg}");
+    };
+    check_bad(|m| m.anisotropy = 1.5, "anisotropy");
+    check_bad(|m| m.anisotropy = -0.1, "anisotropy");
+    check_bad(|m| m.anisotropy = f32::NAN, "anisotropy");
+    check_bad(|m| m.anisotropy_rotation = f32::INFINITY, "anisotropyRotation");
+    check_bad(|m| m.anisotropy_rotation = f32::NAN, "anisotropyRotation");
+    Ok(())
+}

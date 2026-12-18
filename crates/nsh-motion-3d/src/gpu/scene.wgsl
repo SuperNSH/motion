@@ -42,6 +42,7 @@ struct Draw {
     uv_xform_ao: vec4f,
     flags: vec4u,
     clip_plane: vec4f,
+    aniso: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -231,6 +232,25 @@ fn ggx(nh: f32, alpha2: f32) -> f32 {
 fn smith_pre(nl: f32, nv: f32, nv_term: f32, alpha2: f32, one_minus_alpha2: f32) -> f32 {
     let lambda_v = nl * nv_term;
     let lambda_l = nv * sqrt(nl * nl * one_minus_alpha2 + alpha2);
+    return 0.5 / max(lambda_v + lambda_l, 1e-7);
+}
+
+fn ggx_aniso(at: f32, ab: f32, th: f32, bh: f32, nh: f32) -> f32 {
+    let a2 = at * ab;
+    let vx = ab * th;
+    let vy = at * bh;
+    let vz = a2 * nh;
+    let v2 = vx * vx + vy * vy + vz * vz;
+    if v2 <= 1e-20 || a2 <= 0.0 {
+        return 0.0;
+    }
+    let w = v2 / a2;
+    return a2 / max(PI * w * w, 1e-7);
+}
+
+fn smith_aniso(at: f32, ab: f32, tv: f32, bv: f32, tl: f32, bl: f32, nv: f32, nl: f32) -> f32 {
+    let lambda_v = nl * length(vec3f(at * tv, ab * bv, nv));
+    let lambda_l = nv * length(vec3f(at * tl, ab * bl, nl));
     return 0.5 / max(lambda_v + lambda_l, 1e-7);
 }
 
@@ -578,6 +598,13 @@ fn shade_rect_area(
     rim_factor: f32,
     sheen_atten: f32,
     toon_steps: u32,
+    has_aniso: bool,
+    at: f32,
+    ab: f32,
+    tangent: vec3f,
+    bitangent: vec3f,
+    tv: f32,
+    bv: f32,
 ) -> vec3f {
     let light_pos = light.vector.xyz;
     let right = light.axis.xyz;
@@ -705,8 +732,12 @@ fn shade_rect_area(
             let alpha_area = radius / (2.0 * dist * sqrt(max(vh, 0.1)));
             let norm_ratio = alpha / (alpha + alpha_area);
             let spec_norm = norm_ratio * norm_ratio;
-            var base_spec = fresnel * energy_comp
-                * (ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2) * spec_norm);
+            var ndf_vis = ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2);
+            if has_aniso {
+                ndf_vis = ggx_aniso(at, ab, dot(tangent, half_vector), dot(bitangent, half_vector), nh)
+                    * smith_aniso(at, ab, tv, bv, dot(tangent, to_light), dot(bitangent, to_light), nv, nl);
+            }
+            var base_spec = fresnel * energy_comp * (ndf_vis * spec_norm);
             if coat > 0.0 {
                 let f_coat = (0.04 + 0.96 * f_pow5) * coat;
                 let coat_ratio = coat_alpha / (coat_alpha + alpha_area);
@@ -742,8 +773,12 @@ fn shade_rect_area(
             let alpha_area = radius / (2.0 * dist * sqrt(max(vh, 0.1)));
             let norm_ratio = alpha / (alpha + alpha_area);
             let spec_norm = norm_ratio * norm_ratio;
-            var base_spec = fresnel * energy_comp
-                * (ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2) * spec_norm);
+            var ndf_vis = ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2);
+            if has_aniso {
+                ndf_vis = ggx_aniso(at, ab, dot(tangent, half_vector), dot(bitangent, half_vector), nh)
+                    * smith_aniso(at, ab, tv, bv, dot(tangent, to_light), dot(bitangent, to_light), nv, nl);
+            }
+            var base_spec = fresnel * energy_comp * (ndf_vis * spec_norm);
             base_spec = base_spec * sheen_atten
                 + sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv));
             if coat > 0.0 {
@@ -772,6 +807,9 @@ fn shade(
     sheen_color_raw: vec3f,
     sheen_roughness_raw: f32,
     toon_steps: u32,
+    anisotropy_raw: f32,
+    aniso_cos: f32,
+    aniso_sin: f32,
     emissive: vec3f,
     ao: f32,
     receive: bool,
@@ -820,6 +858,25 @@ fn shade(
     }
     let is_toon = toon_steps >= 2u;
     let toon_f = f32(toon_steps);
+    let anisotropy = clamp(anisotropy_raw, 0.0, 1.0);
+    let has_aniso = anisotropy > 0.0;
+    var at = alpha;
+    var ab = alpha;
+    var tangent = vec3f(1.0, 0.0, 0.0);
+    var bitangent = vec3f(0.0, 1.0, 0.0);
+    var tv = 0.0;
+    var bv = 0.0;
+    if has_aniso {
+        let ref_up = select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(normal.y) > 0.99);
+        let t0 = normalize_or(cross(ref_up, normal), vec3f(1.0, 0.0, 0.0));
+        let b0 = cross(normal, t0);
+        tangent = t0 * aniso_cos + b0 * aniso_sin;
+        bitangent = -t0 * aniso_sin + b0 * aniso_cos;
+        at = max(mix(alpha, 1.0, anisotropy * anisotropy), 0.001);
+        ab = max(alpha, 0.001);
+        tv = dot(tangent, view);
+        bv = dot(bitangent, view);
+    }
     var color = vec3f(0.0);
     var indirect_diffuse = frame.ambient.xyz;
     for (var index = 0u; index < frame.info.x; index++) {
@@ -852,6 +909,13 @@ fn shade(
                 rim_factor,
                 sheen_atten,
                 toon_steps,
+                has_aniso,
+                at,
+                ab,
+                tangent,
+                bitangent,
+                tv,
+                bv,
             );
             continue;
         }
@@ -892,7 +956,12 @@ fn shade(
         let f_pow5 = pow5(1.0 - vh);
         if !is_toon && !has_sheen {
             let fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
-            let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2));
+            var ndf_vis = ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2);
+            if has_aniso {
+                ndf_vis = ggx_aniso(at, ab, dot(tangent, half_vector), dot(bitangent, half_vector), nh)
+                    * smith_aniso(at, ab, tv, bv, dot(tangent, to_light), dot(bitangent, to_light), nv, nl);
+            }
+            let specular = fresnel * energy_comp * ndf_vis;
             let diffuse = (vec3f(1.0) - fresnel) * diffuse_div_pi;
             var contrib = diffuse + specular;
             if coat > 0.0 {
@@ -923,7 +992,12 @@ fn shade(
             color += contrib * radiance * visibility;
         } else {
             let fresnel = f0 + (vec3f(1.0) - f0) * f_pow5;
-            let specular = fresnel * energy_comp * (ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2));
+            var ndf_vis = ggx(nh, alpha2) * smith_pre(nl, nv, nv_term, alpha2, one_minus_alpha2);
+            if has_aniso {
+                ndf_vis = ggx_aniso(at, ab, dot(tangent, half_vector), dot(bitangent, half_vector), nh)
+                    * smith_aniso(at, ab, tv, bv, dot(tangent, to_light), dot(bitangent, to_light), nv, nl);
+            }
+            let specular = fresnel * energy_comp * ndf_vis;
             let diffuse = (vec3f(1.0) - fresnel) * diffuse_div_pi;
             let sheen_direct = sheen_tint * (charlie_d(nh, sheen_inv_alpha) * sheen_vis(nl, nv) + 0.25 * rim_factor / PI);
             var contrib = (diffuse + specular) * sheen_atten + sheen_direct;
@@ -982,7 +1056,7 @@ fn shade(
         ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
     }
     let out = color + ibl * ao + emissive;
-    if has_sheen || is_toon {
+    if has_sheen || is_toon || has_aniso {
         return max(out, vec3f(0.0));
     }
     return out;
@@ -1039,6 +1113,9 @@ fn shade_opaque(input: VertexOut, normal: vec3f) -> vec4f {
         draw.sheen.xyz,
         draw.emissive.w,
         (draw.flags.w >> 12u) & 31u,
+        draw.aniso.x,
+        draw.aniso.y,
+        draw.aniso.z,
         draw.emissive.xyz,
         1.0,
         receive,
@@ -1103,6 +1180,13 @@ fn shade_no_coat(
                 0.0,
                 1.0,
                 0u,
+                false,
+                alpha,
+                alpha,
+                vec3f(1.0, 0.0, 0.0),
+                vec3f(0.0, 1.0, 0.0),
+                0.0,
+                0.0,
             );
             continue;
         }
@@ -1219,6 +1303,9 @@ fn shade_plain(world: vec3f, normal: vec3f) -> vec4f {
         draw.sheen.xyz,
         draw.emissive.w,
         (draw.flags.w >> 12u) & 31u,
+        draw.aniso.x,
+        draw.aniso.y,
+        draw.aniso.z,
         draw.emissive.xyz,
         1.0,
         receive,
@@ -1299,6 +1386,9 @@ fn shade_transparent(input: VertexOut, normal: vec3f) -> vec4f {
         draw.sheen.xyz,
         draw.emissive.w,
         (draw.flags.w >> 12u) & 31u,
+        draw.aniso.x,
+        draw.aniso.y,
+        draw.aniso.z,
         draw.emissive.xyz,
         1.0,
         receive,
@@ -1475,6 +1565,9 @@ fn fs_main(input: VertexOut, @builtin(front_facing) front_facing: bool) -> @loca
             draw.sheen.xyz,
             draw.emissive.w,
             (draw.flags.w >> 12u) & 31u,
+            draw.aniso.x,
+            draw.aniso.y,
+            draw.aniso.z,
             emissive,
             ao,
             receive,

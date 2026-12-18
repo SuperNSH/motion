@@ -48,6 +48,8 @@ export type Material3D = {
   sheenColor?: ColorInput3D;
   sheenRoughness?: number;
   toonSteps?: number;
+  anisotropy?: number;
+  anisotropyRotation?: number;
   emissive?: string;
   opacity?: number;
   wireframe?: boolean;
@@ -923,6 +925,8 @@ function materialJson(component: string, material: Material3D | null | undefined
     sheenColor: sheenColor === null ? null : sheenColor.slice(0, 3),
     sheenRoughness: optionalFinite(component, "material sheenRoughness", material.sheenRoughness),
     toonSteps: optionalFinite(component, "material toonSteps", material.toonSteps),
+    anisotropy: optionalFinite(component, "material anisotropy", material.anisotropy),
+    anisotropyRotation: optionalFinite(component, "material anisotropyRotation", material.anisotropyRotation),
     emissive: emissive === null ? null : emissive.slice(0, 3),
     opacity: optionalFinite(component, "material opacity", material.opacity),
     wireframe: material.wireframe ?? false,
