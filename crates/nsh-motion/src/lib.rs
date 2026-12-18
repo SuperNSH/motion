@@ -17,6 +17,7 @@ mod kit;
 mod lottie;
 mod mcp;
 pub mod preview;
+mod preview_3d;
 pub mod remote;
 pub mod render;
 mod report;

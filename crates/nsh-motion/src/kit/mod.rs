@@ -18,7 +18,7 @@ mod lottie;
 mod media;
 mod tex;
 mod text;
-mod three;
+pub(crate) mod three;
 
 const KIT_CALL: &str = "nsh-motion:kit";
 

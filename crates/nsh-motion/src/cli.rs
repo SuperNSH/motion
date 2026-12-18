@@ -104,6 +104,8 @@ enum Cmd {
     /// Open the native studio window for an entry; with --video, render a half-scale MP4 and open it; with --exact
     /// (legacy, deprecated, no longer maintained), serve the web studio in the browser.
     Preview(PreviewArgs),
+    #[command(hide = true, name = "preview-3d")]
+    Preview3d(Preview3dArgs),
     /// Print the compositions and what the first frames commit.
     Dev(DevArgs),
     /// Print the guide that teaches an AI coding agent to make videos.
@@ -861,6 +863,18 @@ struct PreviewArgs {
 }
 
 #[derive(Args)]
+struct Preview3dArgs {
+    #[arg(long)]
+    entry: PathBuf,
+    #[arg(long)]
+    out_dir: PathBuf,
+    #[arg(long, default_value_t = crate::preview_3d::DEFAULT_MAX_SIDE, value_parser = clap::value_parser!(u32).range(1..=4096))]
+    max_side: u32,
+    #[arg(long, value_enum, default_value = "auto")]
+    renderer: RendererArg,
+}
+
+#[derive(Args)]
 struct DevArgs {
     /// The TSX entry.
     entry: PathBuf,
@@ -1243,6 +1257,7 @@ fn command_json(command: &Cmd) -> bool {
         | Cmd::Bench(_)
         | Cmd::Init { .. }
         | Cmd::Preview(_)
+        | Cmd::Preview3d(_)
         | Cmd::Dev(_)
         | Cmd::Skill(_)
         | Cmd::Voice(_)
@@ -1264,6 +1279,7 @@ fn entry_of(command: &Cmd) -> Option<&Path> {
         Cmd::Batch(args) => Some(&args.entry),
         Cmd::Dev(args) => Some(&args.entry),
         Cmd::Preview(args) => Some(&args.entry),
+        Cmd::Preview3d(args) => Some(&args.entry),
         Cmd::Audio { command: AudioCmd::Analyze(args) } if audio_qa::is_entry(&args.input) => Some(&args.input),
         Cmd::Audio { command: AudioCmd::At(args) } => Some(&args.entry),
         Cmd::Timeline(args) => Some(&args.entry),
@@ -1344,6 +1360,13 @@ fn dispatch(command: Cmd, cancel: &Cancel, extensions: &Extensions) -> Result<Ex
         Cmd::Timeline(args) => run_timeline(args, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Capture(args) => run_capture(args).map(|()| ExitCode::SUCCESS),
         Cmd::Preview(args) => run_preview(args, cancel, extensions).map(|()| ExitCode::SUCCESS),
+        Cmd::Preview3d(args) => crate::preview_3d::run(crate::preview_3d::Preview3dConfig {
+            entry: args.entry,
+            out_dir: args.out_dir,
+            max_side: args.max_side,
+            renderer: args.renderer.into(),
+        })
+        .map(|()| ExitCode::SUCCESS),
         Cmd::Dev(args) => run_dev(args, extensions).map(|()| ExitCode::SUCCESS),
         Cmd::Skill(args) => run_skill(args).map(|()| ExitCode::SUCCESS),
         Cmd::Batch(args) => run_batch(args, cancel, extensions).map(|()| ExitCode::SUCCESS),

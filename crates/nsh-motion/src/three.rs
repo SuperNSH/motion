@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
 use std::path::{Component, Path};
 use std::sync::{
     Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock, Weak,
@@ -19,14 +20,14 @@ use nsh_scene::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::{Error, assets::AssetResolver, kit::SharedFonts, render::resolve_media};
+use crate::{Error, assets::AssetResolver, kit::SharedFonts, render::Renderer, render::resolve_media};
 
 pub(crate) const CARRIER: &str = "asset:/.nsh-motion-3d/";
 pub(crate) const RESOLVED: &str = "nsh-motion-3d:";
 
 const MAX_DESCRIPTIONS: usize = 128;
 const MAX_DESCRIPTION_BYTES: usize = 64 << 20;
-const MAX_SCENE_BYTES: usize = 8 << 20;
+pub(crate) const MAX_SCENE_BYTES: usize = 8 << 20;
 const MAX_RENDERED: usize = 8;
 const MAX_MESHES: usize = 256;
 const MAX_SVG_TEXTURES: usize = 64;
@@ -262,7 +263,7 @@ impl TextureCache {
     }
 }
 
-struct SceneAssets {
+pub(crate) struct SceneAssets {
     assets: Arc<AssetResolver>,
     fonts: OnceLock<SharedFonts>,
     fallback_fonts: OnceLock<Arc<FontRegistry>>,
@@ -277,7 +278,7 @@ struct SceneAssets {
 }
 
 impl SceneAssets {
-    fn new(assets: Arc<AssetResolver>) -> Self {
+    pub(crate) fn new(assets: Arc<AssetResolver>) -> Self {
         Self {
             assets,
             fonts: OnceLock::new(),
@@ -293,12 +294,85 @@ impl SceneAssets {
         }
     }
 
-    fn font_registry(&self) -> &Arc<FontRegistry> {
+    pub(crate) fn set_fonts(&self, fonts: SharedFonts) {
+        let _ = self.fonts.set(fonts);
+    }
+
+    pub(crate) fn store_outline(&self, contours: Vec<Vec<Vec2>>) -> String {
+        let id = blake3::Hash::from_bytes(nsh_motion_3d::contours_key(&contours)).to_hex().to_string();
+        self.outlines.write().unwrap_or_else(PoisonError::into_inner).entry(id.clone()).or_insert_with(|| contours.into());
+        id
+    }
+
+    pub(crate) fn font_registry(&self) -> &Arc<FontRegistry> {
         match self.fonts.get() {
             Some(shared) => shared.get(),
             None => self.fallback_fonts.get_or_init(|| Arc::new(FontRegistry::new(false))),
         }
     }
+}
+
+pub(crate) fn render_preview_rgba(
+    assets: &SceneAssets,
+    scene_json: &str,
+    width: u32,
+    height: u32,
+    mode: Renderer,
+) -> Result<(Vec<u8>, &'static str), String> {
+    if mode != Renderer::Cpu {
+        match SharedGpuContext::get() {
+            Ok(shared) => match RENDERER.get_or_init(|| {
+                GpuRenderer::new(shared.device(), shared.queue())
+                    .map(Arc::new)
+                    .map_err(|error| error.message().to_owned())
+            }) {
+                Ok(renderer) => {
+                    let mut loader = SharedLoader { assets, gpu: Some(shared), depth: 0, max_subtree_depth: 0 };
+                    let scene = nsh_motion_3d::parse_scene(scene_json, &mut loader)
+                        .map_err(|error| error.message().to_owned())?;
+                    // why: the encode lock is taken inside the queue lock, never the other way, so Vulkan workers cannot deadlock.
+                    let gpu_result = {
+                        let _queue = shared.lock_queue();
+                        renderer.encode_and_submit(&scene, width, height).and_then(|gpu_image| {
+                            let read = gpu_image.read(shared.device(), shared.queue());
+                            renderer.recycle(gpu_image.texture);
+                            read
+                        })
+                    };
+                    match gpu_result {
+                        Ok(image) => return Ok((image.rgba, "gpu")),
+                        Err(error) if mode == Renderer::Gpu => return Err(error.message().to_owned()),
+                        Err(error) => {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "nsh-motion preview-3d: GPU render failed ({}), falling back to CPU",
+                                error.message()
+                            );
+                        }
+                    }
+                }
+                Err(error) if mode == Renderer::Gpu => return Err(error.clone()),
+                Err(error) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "nsh-motion preview-3d: GPU renderer unavailable ({error}), falling back to CPU"
+                    );
+                }
+            },
+            Err(error) if mode == Renderer::Gpu => return Err(error),
+            Err(error) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "nsh-motion preview-3d: GPU context unavailable ({error}), falling back to CPU"
+                );
+            }
+        }
+    }
+    let mut loader = SharedLoader { assets, gpu: None, depth: 0, max_subtree_depth: 0 };
+    let scene = nsh_motion_3d::parse_scene(scene_json, &mut loader).map_err(|error| error.message().to_owned())?;
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let image = nsh_motion_3d::render(&scene, width, height, cores).map_err(|error| error.message().to_owned())?;
+    Ok((image.rgba, "cpu"))
 }
 
 pub(crate) struct ThreeScenes {
@@ -372,15 +446,8 @@ impl ThreeScenes {
     }
 
     pub(crate) fn store_outline(&self, contours: Vec<Vec<Vec2>>) -> String {
-        let id = blake3::Hash::from_bytes(nsh_motion_3d::contours_key(&contours)).to_hex().to_string();
         // why: JS keeps a mounted Text3D's handle, so an outline stays until the ThreeScenes of its render drops.
-        self.scene_assets
-            .outlines
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(id.clone())
-            .or_insert_with(|| contours.into());
-        id
+        self.scene_assets.store_outline(contours)
     }
 
     #[cfg(test)]
