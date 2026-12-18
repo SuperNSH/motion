@@ -289,3 +289,104 @@ fn multiline_text3d_mesh_renders_and_supports_custom_registered_fonts() -> Resul
     assert!(upper && lower, "both lines of custom font Text3D render");
     Ok(())
 }
+
+#[test]
+fn clip_plane_cuts_half_sphere_and_reveals_double_sided_interior() -> Result<()> {
+    let mut mat = Material::default();
+    mat.color = RED;
+    mat.double_sided = true;
+    mat.clip_plane = Some(Vec4::new(0.0, -1.0, 0.0, 0.0));
+    let mut scene = lit_scene(vec![Object::Mesh {
+        mesh: Arc::new(primitive("sphere", &[1.0])?),
+        matrix: Mat4::IDENTITY,
+        material: mat,
+    }]);
+    scene.camera.position = Vec3::new(0.0, 1.4, 3.6);
+    scene.camera.target = Vec3::ZERO;
+    scene.background = Some(Vec4::new(0.0, 0.0, 1.0, 1.0));
+    let image = render(&scene, 64, 64, 1)?;
+    let upper = pixel(&image, 32, 22);
+    let interior = pixel(&image, 32, 33);
+    let lower = pixel(&image, 32, 42);
+    assert!(upper[2] > 200 && upper[0] < 20, "upper half y > 0 is clipped to blue background: {upper:?}");
+    assert!(interior[0] > 200 && interior[2] < 20, "double-sided cutaway reveals red interior: {interior:?}");
+    assert!(lower[0] > 200 && lower[2] < 20, "lower half y <= 0 stays red: {lower:?}");
+    Ok(())
+}
+
+#[test]
+fn clip_plane_removes_shadow_of_clipped_half() -> Result<()> {
+    let mut catcher = Material::default();
+    catcher.shadow_catcher = Some(0.9);
+    catcher.cast_shadow = false;
+    let mut caster = Material::default();
+    caster.color = RED;
+    caster.clip_plane = Some(Vec4::new(0.0, -1.0, 0.0, 0.4));
+    let mut sun = Light::default();
+    sun.kind = LightKind::Directional;
+    sun.position = Vec3::new(0.0, 5.0, 5.0);
+    sun.target = Vec3::ZERO;
+    sun.intensity = 2.0;
+
+    let mut scene = Scene::default();
+    scene.environment = Environment::None;
+    scene.tone_mapping = ToneMapping::Linear;
+    scene.shadows = true;
+    scene.antialias = 1;
+    scene.camera.position = Vec3::new(0.0, 5.0, 0.01);
+    scene.camera.target = Vec3::ZERO;
+    scene.lights = vec![sun, ambient_light(0.2)];
+    scene.objects = vec![
+        Object::Mesh {
+            mesh: Arc::new(primitive("box", &[0.8, 2.0, 0.8])?),
+            matrix: Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
+            material: caster,
+        },
+        Object::Mesh {
+            mesh: Arc::new(primitive("plane", &[10.0, 10.0])?),
+            matrix: Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            material: catcher,
+        },
+    ];
+    let clipped_image = render(&scene, 64, 64, 1)?;
+    let shadow_hits = clipped_image.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 50 && p[0] < 20).count();
+    assert_eq!(shadow_hits, 0, "clipped box above y=0.5 casts no ghost shadow");
+    Ok(())
+}
+
+#[test]
+fn clip_plane_none_and_null_match_baseline_bit_identically() -> Result<()> {
+    let base_json = format!(
+        r#"{{{CAMERA},"environment":"studio","shadows":true,"lights":[{{"type":"directional","color":[1,1,1],"intensity":2,"position":[2,4,3],"target":[0,0,0]}}],"antialias":2,"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[0.8],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{{"color":[0.9,0.2,0.15],"roughness":0.4}}}}]}}"#
+    );
+    let null_json = format!(
+        r#"{{{CAMERA},"environment":"studio","shadows":true,"lights":[{{"type":"directional","color":[1,1,1],"intensity":2,"position":[2,4,3],"target":[0,0,0]}}],"antialias":2,"objects":[{{"kind":"mesh","component":"Mesh","geometry":"sphere","args":[0.8],"matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{{"color":[0.9,0.2,0.15],"roughness":0.4,"clipPlane":null}}}}]}}"#
+    );
+    let base_scene = parse_scene(&base_json, &mut NoTextures)?;
+    let null_scene = parse_scene(&null_json, &mut NoTextures)?;
+    assert_eq!(base_scene.objects.len(), 1);
+    let base_img = render(&base_scene, 64, 64, 2)?;
+    let null_img = render(&null_scene, 64, 64, 2)?;
+    assert_eq!(base_img.rgba, null_img.rgba);
+    Ok(())
+}
+
+#[test]
+fn invalid_clip_plane_fails_naming_clip_plane() {
+    for bad in ["[0,0,0,1]", "[1,0,0]", "\"nope\""] {
+        let json = format!(
+            r#"{{{CAMERA},"environment":"none","objects":[{{"kind":"mesh","component":"Mesh","geometry":"box","matrix":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"material":{{"clipPlane":{bad}}}}}]}}"#
+        );
+        let msg = parse_scene(&json, &mut NoTextures).err().map(|e| e.message().to_owned()).unwrap_or_default();
+        assert!(msg.contains("clipPlane"), "expected clipPlane in error for {bad}, got: {msg}");
+    }
+    let mut mat = Material::default();
+    mat.clip_plane = Some(Vec4::new(f32::NAN, 0.0, 0.0, 0.0));
+    let scene = lit_scene(vec![Object::Mesh {
+        mesh: Arc::new(primitive("box", &[1.0, 1.0, 1.0]).expect("box")),
+        matrix: Mat4::IDENTITY,
+        material: mat,
+    }]);
+    let err = render(&scene, 16, 16, 1).expect_err("NaN clip_plane should fail");
+    assert!(err.message().contains("clipPlane"), "expected clipPlane in error: {}", err.message());
+}

@@ -650,3 +650,96 @@ fn instanced_shadow_catcher_expands_shadow_bounds_on_gpu() -> Result<()> {
     assert!(shadow_hits > 10, "instanced catcher draws cast shadow at shallow angle: {shadow_hits}");
     Ok(())
 }
+
+#[test]
+fn clip_plane_matches_cpu_and_casts_no_ghost_shadow_and_is_deterministic() -> Result<()> {
+    let Some((device, queue)) = device() else {
+        return Ok(());
+    };
+    let mut scene = Scene::default();
+    scene.environment = Environment::Studio;
+    scene.shadows = true;
+    scene.antialias = 2;
+    scene.background = Some(Vec4::new(0.05, 0.08, 0.14, 1.0));
+    scene.camera.position = Vec3::new(0.0, 1.6, 4.2);
+    scene.camera.target = Vec3::new(0.0, -0.2, 0.0);
+    scene.lights = vec![
+        light(LightKind::Directional, Vec3::new(3.0, 5.0, 3.0), 2.2, Vec3::ONE),
+        light(LightKind::Ambient, Vec3::ZERO, 0.15, Vec3::ONE),
+    ];
+
+    let mut cut_sphere = material(Vec4::new(0.95, 0.25, 0.2, 1.0), 0.1, 0.35);
+    cut_sphere.double_sided = true;
+    cut_sphere.clip_plane = Some(Vec4::new(0.0, -1.0, 0.0, 0.0));
+
+    let mut glass_cut = material(Vec4::new(0.3, 0.85, 0.95, 0.5), 0.0, 0.15);
+    glass_cut.alpha_mode = AlphaMode::Blend;
+    glass_cut.double_sided = true;
+    glass_cut.clip_plane = Some(Vec4::new(-1.0, 0.0, 0.0, 0.0));
+
+    let mut clipped_caster = material(Vec4::new(0.9, 0.8, 0.2, 1.0), 0.0, 0.5);
+    clipped_caster.clip_plane = Some(Vec4::new(0.0, -1.0, 0.0, 0.1));
+
+    let floor = material(Vec4::new(0.85, 0.85, 0.85, 1.0), 0.0, 0.85);
+
+    scene.objects = vec![
+        mesh("sphere", &[0.75], Mat4::from_translation(Vec3::new(-0.9, 0.0, 0.0)), cut_sphere)?,
+        mesh("box", &[0.8, 1.2, 0.8], Mat4::from_translation(Vec3::new(1.1, 0.8, 0.0)), clipped_caster)?,
+        mesh("sphere", &[0.5], Mat4::from_translation(Vec3::new(0.1, 0.2, 1.0)), glass_cut)?,
+        mesh("box", &[6.0, 0.1, 6.0], Mat4::from_translation(Vec3::new(0.0, -0.85, 0.0)), floor)?,
+    ];
+
+    let cpu_1 = render(&scene, 160, 120, 1)?;
+    let cpu_4 = render(&scene, 160, 120, 4)?;
+    assert_eq!(cpu_1.rgba, cpu_4.rgba, "CPU clipPlane is deterministic 1T == 4T");
+
+    let gpu = gpu_image(&device, &queue, &scene, 160, 120);
+    let bg = &gpu.rgba[0..4];
+    let clipped_top = &gpu.rgba[((42 * 160 + 48) * 4) as usize..][..4];
+    assert_eq!(clipped_top, bg, "upper half y > 0 of clipped sphere shows background on GPU");
+    let (db, similar) = (psnr(&cpu_1.rgba, &gpu.rgba), ssim(&cpu_1.rgba, &gpu.rgba, 160, 120));
+    eprintln!("clipPlane GPU vs CPU: {db:.2} dB, SSIM {similar:.5}");
+    assert!(db >= 36.0 && similar >= 0.99, "clipPlane GPU matches CPU: {db:.2} dB, SSIM {similar:.5}");
+
+    let renderer = Arc::new(GpuRenderer::new(&device, &queue)?);
+    let scene_arc = Arc::new(scene);
+    let (dev, q) = (&device, &queue);
+    let g1 = blake3::hash(&renderer.encode_and_submit(&scene_arc, 160, 120)?.read(dev, q)?.rgba);
+    let g4: Vec<blake3::Hash> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (r, s) = (renderer.clone(), scene_arc.clone());
+                scope.spawn(move || {
+                    blake3::hash(&r.encode_and_submit(&s, 160, 120).expect("ok").read(dev, q).expect("ok").rgba)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("thread")).collect()
+    });
+    assert!(g4.iter().all(|h| *h == g1), "GPU clipPlane is deterministic 1T == 4T");
+
+    let mut shadow_scene = Scene::default();
+    shadow_scene.environment = Environment::None;
+    shadow_scene.tone_mapping = ToneMapping::Linear;
+    shadow_scene.shadows = true;
+    shadow_scene.antialias = 1;
+    shadow_scene.camera.position = Vec3::new(0.0, 5.0, 0.01);
+    shadow_scene.camera.target = Vec3::ZERO;
+    shadow_scene.lights = vec![
+        light(LightKind::Directional, Vec3::new(0.0, 5.0, 5.0), 2.0, Vec3::ONE),
+        light(LightKind::Ambient, Vec3::ZERO, 0.2, Vec3::ONE),
+    ];
+    let mut catcher = Material::default();
+    catcher.shadow_catcher = Some(0.9);
+    catcher.cast_shadow = false;
+    let mut box_mat = material(Vec4::new(1.0, 0.0, 0.0, 1.0), 0.0, 0.5);
+    box_mat.clip_plane = Some(Vec4::new(0.0, -1.0, 0.0, 0.4));
+    shadow_scene.objects = vec![
+        mesh("box", &[0.8, 2.0, 0.8], Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)), box_mat)?,
+        mesh("plane", &[10.0, 10.0], Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2), catcher)?,
+    ];
+    let gpu_shadow = gpu_image(&device, &queue, &shadow_scene, 64, 64);
+    let ghost_hits = gpu_shadow.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 20).count();
+    assert_eq!(ghost_hits, 0, "clipped box casts no ghost shadow on GPU: {ghost_hits}");
+    Ok(())
+}

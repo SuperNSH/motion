@@ -16,7 +16,7 @@ use crate::render::{
 };
 use crate::scene::{
     AlphaMode, Blending, Environment, Fog, Instance, LightKind, Material, Mesh, Object, Scene, Texture, TextureFilter,
-    TextureWrap, ToneMapping, check_transform, linear_to_srgb,
+    TextureWrap, ToneMapping, check_clip_plane, check_transform, linear_to_srgb,
 };
 use crate::shade::project;
 
@@ -28,7 +28,7 @@ const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const OUTPUT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const VERTEX_FLOATS: usize = 15;
 const INSTANCE_FLOATS: usize = 29;
-const DRAW_BYTES: u64 = 240;
+const DRAW_BYTES: u64 = 256;
 const FRAME_BYTES: usize = 64 * 2 + 16 * 2 + 16 * 9 + 16 * 5 + 80 * MAX_LIGHTS;
 const BLOOM_BYTES: usize = 16 * 3 + 16 * 8;
 const DOWN_BRIGHT_BYTES: usize = 32;
@@ -130,6 +130,8 @@ pub struct GpuRenderer {
     blur_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_instanced_pipeline: wgpu::RenderPipeline,
+    shadow_clip_pipeline: wgpu::RenderPipeline,
+    shadow_clip_instanced_pipeline: wgpu::RenderPipeline,
     scene_module: wgpu::ShaderModule,
     scene_layout: wgpu::PipelineLayout,
     tone_pipeline: wgpu::RenderPipeline,
@@ -279,6 +281,7 @@ struct PreparedDraw {
     maps: DrawMaps,
     pipeline: PipelineKind,
     casts_shadow: bool,
+    clipped: bool,
     draw_offset: u32,
     camera_dist_sq: f32,
 }
@@ -529,6 +532,48 @@ impl GpuRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let shadow_clip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nsh-motion-3d shadow clip"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &scene_module,
+                entry_point: Some("vs_shadow_clip"),
+                compilation_options: Default::default(),
+                buffers: &[Some(shadow_vertex_layout())],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(depth_state(true)),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_module,
+                entry_point: Some("fs_shadow_clip"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let shadow_clip_instanced_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("nsh-motion-3d shadow clip instanced"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &scene_module,
+                entry_point: Some("vs_shadow_clip_instanced"),
+                compilation_options: Default::default(),
+                buffers: &[Some(shadow_vertex_layout()), Some(instance_vertex_layout())],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(depth_state(true)),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_module,
+                entry_point: Some("fs_shadow_clip"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let tone_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("nsh-motion-3d tone"),
             layout: Some(&tone_pipeline_layout),
@@ -660,6 +705,8 @@ impl GpuRenderer {
             blur_pipeline,
             shadow_pipeline,
             shadow_instanced_pipeline,
+            shadow_clip_pipeline,
+            shadow_clip_instanced_pipeline,
             scene_module,
             scene_layout,
             tone_pipeline,
@@ -782,7 +829,7 @@ impl GpuRenderer {
             for object in &scene.objects {
                 match object {
                     Object::Mesh { mesh, matrix, material } => {
-                        check_transform(matrix)?;
+                        check_mesh_object(matrix, material)?;
                         if mesh.indices.is_empty() {
                             continue;
                         }
@@ -847,12 +894,13 @@ impl GpuRenderer {
                             maps,
                             pipeline,
                             casts_shadow,
+                            clipped: material.clip_plane.is_some(),
                             draw_offset,
                             camera_dist_sq,
                         });
                     }
                     Object::InstancedMesh { mesh, matrix, material, instances } => {
-                        check_transform(matrix)?;
+                        check_mesh_object(matrix, material)?;
                         if mesh.indices.is_empty() || instances.is_empty() {
                             continue;
                         }
@@ -947,7 +995,7 @@ impl GpuRenderer {
             for object in &scene.objects {
                 match object {
                     Object::Mesh { mesh, matrix, material } => {
-                        check_transform(matrix)?;
+                        check_mesh_object(matrix, material)?;
                         if mesh.indices.is_empty() {
                             continue;
                         }
@@ -994,12 +1042,13 @@ impl GpuRenderer {
                             maps,
                             pipeline,
                             casts_shadow,
+                            clipped: material.clip_plane.is_some(),
                             draw_offset,
                             camera_dist_sq,
                         });
                     }
                     Object::InstancedMesh { mesh, matrix, material, instances } => {
-                        check_transform(matrix)?;
+                        check_mesh_object(matrix, material)?;
                         if mesh.indices.is_empty() || instances.is_empty() {
                             continue;
                         }
@@ -1157,6 +1206,7 @@ impl GpuRenderer {
                         maps,
                         pipeline,
                         casts_shadow: false,
+                        clipped: mat.clip_plane.is_some(),
                         draw_offset,
                         camera_dist_sq: f32::INFINITY,
                     });
@@ -1179,6 +1229,7 @@ impl GpuRenderer {
                         maps,
                         pipeline,
                         casts_shadow: false,
+                        clipped: mat.clip_plane.is_some(),
                         draw_offset,
                         camera_dist_sq: f32::INFINITY,
                     });
@@ -1299,19 +1350,20 @@ impl GpuRenderer {
             });
             pass.set_bind_group(0, &shadow_group, &[]);
             let mut bound_mesh: Option<usize> = None;
-            let mut instanced_active: Option<bool> = None;
+            let mut shadow_active: Option<(bool, bool)> = None;
             for draw in &prepared.draws {
                 if !draw.casts_shadow {
                     continue;
                 }
-                let is_instanced = matches!(draw.mesh, DrawMesh::Instanced { .. });
-                if instanced_active != Some(is_instanced) {
-                    pass.set_pipeline(if is_instanced {
-                        &self.shadow_instanced_pipeline
-                    } else {
-                        &self.shadow_pipeline
+                let key = (matches!(draw.mesh, DrawMesh::Instanced { .. }), draw.clipped);
+                if shadow_active != Some(key) {
+                    pass.set_pipeline(match key {
+                        (false, false) => &self.shadow_pipeline,
+                        (false, true) => &self.shadow_clip_pipeline,
+                        (true, false) => &self.shadow_instanced_pipeline,
+                        (true, true) => &self.shadow_clip_instanced_pipeline,
                     });
-                    instanced_active = Some(is_instanced);
+                    shadow_active = Some(key);
                 }
                 record(
                     &mut pass,
@@ -2610,6 +2662,7 @@ fn push_instanced_draws(
             maps: draw_maps,
             pipeline,
             casts_shadow,
+            clipped: material.clip_plane.is_some(),
             draw_offset,
             camera_dist_sq: 0.0,
         });
@@ -2795,6 +2848,15 @@ fn same_material(a: &Material, b: &Material) -> bool {
         && a.shadow_catcher.map(f32::to_bits) == b.shadow_catcher.map(f32::to_bits)
         && a.cast_shadow == b.cast_shadow
         && a.receive_shadow == b.receive_shadow
+        && a.clip_plane.map(|p| p.to_array().map(f32::to_bits)) == b.clip_plane.map(|p| p.to_array().map(f32::to_bits))
+}
+
+fn check_mesh_object(matrix: &Mat4, material: &Material) -> Result<()> {
+    check_transform(matrix)?;
+    if let Some(plane) = material.clip_plane {
+        check_clip_plane(plane)?;
+    }
+    Ok(())
 }
 
 fn intern_material(materials: &mut Vec<Material>, material: &Material) -> usize {
@@ -3138,8 +3200,10 @@ fn push_draw(bytes: &mut Vec<u8>, material: &Material, matrix: &Mat4, mirrored: 
         | (u32::from(material.normal_map.is_some()) << 6)
         | (u32::from(material.roughness_map.is_some()) << 7)
         | (u32::from(material.metalness_from_roughness) << 8)
-        | (u32::from(material.ao_map.is_some()) << 9);
+        | (u32::from(material.ao_map.is_some()) << 9)
+        | (u32::from(material.clip_plane.is_some()) << 10);
     draw.u32s(&[mode, u32::from(material.wireframe), u32::from(material.double_sided), bits]);
+    draw.vec4(material.clip_plane.map_or(Vec4::ZERO, |plane| plane / plane.truncate().length()));
 }
 
 fn frame_uniform(

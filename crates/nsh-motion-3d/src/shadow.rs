@@ -14,7 +14,7 @@ pub(crate) struct ShadowMap {
 
 impl ShadowMap {
     pub(crate) fn build(
-        triangles: &[[Vec3; 3]],
+        triangles: &[([Vec3; 3], Option<Vec4>)],
         to_light: Vec3,
         center: Vec3,
         radius: f32,
@@ -31,20 +31,34 @@ impl ShadowMap {
         let view_projection = projection * view;
         let mut depth = vec![f32::INFINITY; size * size];
         let size_f = size as f32;
-        let screen: Vec<[Vec3; 3]> = triangles
+        let screen: Vec<([Vec3; 3], Option<[f32; 3]>)> = triangles
             .iter()
-            .map(|tri| {
-                tri.map(|point| {
+            .filter_map(|(tri, clip_plane)| {
+                let clip_dists = match clip_plane {
+                    Some(plane) => {
+                        let normal = plane.truncate();
+                        let d = tri.map(|point| normal.dot(point) + plane.w);
+                        if d[0] < 0.0 && d[1] < 0.0 && d[2] < 0.0 {
+                            return None;
+                        }
+                        if d[0] >= 0.0 && d[1] >= 0.0 && d[2] >= 0.0 { None } else { Some(d) }
+                    }
+                    None => None,
+                };
+                let projected = tri.map(|point| {
                     let clip = view_projection * point.extend(1.0);
                     Vec3::new((clip.x * 0.5 + 0.5) * size_f, (0.5 - clip.y * 0.5) * size_f, clip.z)
-                })
+                });
+                Some((projected, clip_dists))
             })
             .collect();
         let rows = size.div_ceil(threads.clamp(1, size));
         std::thread::scope(|scope| {
             for (index, band) in depth.chunks_mut(rows * size).enumerate() {
                 let screen = &screen;
-                scope.spawn(move || screen.iter().for_each(|tri| rasterize(band, size, index * rows, *tri)));
+                scope.spawn(move || {
+                    screen.iter().for_each(|&(tri, clip_dists)| rasterize(band, size, index * rows, tri, clip_dists));
+                });
             }
         });
         Self {
@@ -128,7 +142,7 @@ impl ShadowMap {
     }
 }
 
-fn rasterize(band: &mut [f32], size: usize, first_row: usize, [a, b, c]: [Vec3; 3]) {
+fn rasterize(band: &mut [f32], size: usize, first_row: usize, [a, b, c]: [Vec3; 3], clip_dists: Option<[f32; 3]>) {
     let area = cross2(b - a, c - a);
     if area.abs() < 1e-12 {
         return;
@@ -153,8 +167,12 @@ fn rasterize(band: &mut [f32], size: usize, first_row: usize, [a, b, c]: [Vec3; 
             let w0 = (row0 - edge0.y * (px - b.x)) * scale;
             let w1 = (row1 - edge1.y * (px - c.x)) * scale;
             let w2 = 1.0 - w0 - w1;
+            let unclipped = match clip_dists {
+                Some([d0, d1, d2]) => w0 * d0 + w1 * d1 + w2 * d2 >= 0.0,
+                None => true,
+            };
             let z = w0 * a.z + w1 * b.z + w2 * c.z;
-            let nearer = (w0 >= 0.0) & (w1 >= 0.0) & (w2 >= 0.0) & (z < *cell);
+            let nearer = (w0 >= 0.0) & (w1 >= 0.0) & (w2 >= 0.0) & unclipped & (z < *cell);
             *cell = if nearer { z } else { *cell };
         }
     }
@@ -172,7 +190,8 @@ mod tests {
     fn shadow_edge_interpolates_within_a_single_texel() {
         let blocker = [Vec3::new(-1.0, 2.0, -1.0), Vec3::new(0.0, 2.0, -1.0), Vec3::new(0.0, 2.0, 1.0)];
         let blocker2 = [Vec3::new(-1.0, 2.0, -1.0), Vec3::new(0.0, 2.0, 1.0), Vec3::new(-1.0, 2.0, 1.0)];
-        let map = ShadowMap::build(&[blocker, blocker2], Vec3::Y, Vec3::ZERO, 4.0, DEFAULT_SIZE, 1.0, 1.0, 1);
+        let map =
+            ShadowMap::build(&[(blocker, None), (blocker2, None)], Vec3::Y, Vec3::ZERO, 4.0, DEFAULT_SIZE, 1.0, 1.0, 1);
         let size = DEFAULT_SIZE as f32;
         let texel_world = 8.0 / size;
         let mut samples = Vec::new();
