@@ -1,7 +1,7 @@
-import { cleanup, computed, context, effect, Image, signal, View, type JSX, type ViewStyle } from "nsh";
+import { cleanup, computed, context, effect, Image, signal, Text, View, type JSX, type ViewStyle } from "nsh";
 
 import { parseColor, type Rgba } from "./color-parse";
-import { isAudioPass, isLive, send } from "./host";
+import { isAudioPass, isLive, isPreview, send } from "./host";
 import { useKit } from "./kit";
 
 export type Vec2 = [number, number];
@@ -1130,31 +1130,356 @@ function requireParent(component: string, parent: Collector | null): Collector {
   return parent;
 }
 
-export function Scene3D(props: Scene3DProps): JSX.Element {
-  const component = "Scene3D";
-  const width = integer(component, "width", props.width);
-  const height = integer(component, "height", props.height);
-  if (width < 1 || height < 1) throw new Error(`${component}: width and height must be at least 1`);
-  const style: ViewStyle = { width, height };
-  if (isLive()) return <View style={style} />;
-  if (isAudioPass()) {
-    const noop: Collector = { add: () => () => {}, bump: () => {} };
-    return (
-      <Scene3DContext.Provider value={noop}>
-        {props.children}
-        <View style={style} />
-      </Scene3DContext.Provider>
-    );
-  }
-  const revision = signal(0);
-  let generation = 0;
-  const bump = (): void => {
-    generation += 1;
-    revision.set(generation);
+const PREVIEW_MAX_SIDE = 960;
+const PREVIEW_INLINE_LIMIT = 512 * 1024;
+const PREVIEW_CACHE_LIMIT = 48;
+
+export type Preview3dPaths = { entry: string; appDir: string; outDir: string };
+
+type PreviewChild = {
+  on: {
+    (event: "stdout" | "stderr", handler: (text: string) => void): unknown;
+    (event: "exit", handler: (result: { code: number | null; signal?: string | null; error?: string }) => void): unknown;
   };
-  const { collector: root, emitters } = collector(bump);
+  write: (text: string) => void;
+  kill: () => void;
+};
+
+export type Preview3dTransport = {
+  spawn: (paths: Preview3dPaths) => Promise<PreviewChild>;
+  writeSceneFile: (path: string, content: string) => Promise<void>;
+};
+
+type PreviewRequest = {
+  id: number;
+  slotId: string;
+  key: string;
+  json: string;
+  width: number;
+  height: number;
+  paths: Preview3dPaths;
+  cancelled: boolean;
+  onDone: (url: string) => void;
+  onError: (message: string) => void;
+};
+
+export type Preview3dClient = {
+  request: (
+    slotId: string,
+    json: string,
+    width: number,
+    height: number,
+    paths: Preview3dPaths,
+    onDone: (url: string) => void,
+    onError: (message: string) => void,
+  ) => void;
+  cancel: (slotId: string) => void;
+  dispose: () => void;
+};
+
+function stripLastSegment(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const cut = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  if (cut < 0) return "";
+  if (cut === 0) return "/";
+  return trimmed.slice(0, cut);
+}
+
+export function previewPathsFrom(raw: unknown): Preview3dPaths | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  const entry = typeof record.entry === "string" && record.entry.length > 0 ? record.entry : null;
+  if (entry === null) return null;
+  const fontsDir = typeof record.fontsDir === "string" && record.fontsDir.length > 0 ? record.fontsDir : null;
+  if (fontsDir !== null) {
+    const stateDir = stripLastSegment(fontsDir);
+    const appDir = stripLastSegment(stateDir);
+    if (stateDir.length > 0 && appDir.length > 0) {
+      return { entry, appDir, outDir: `${stateDir}/preview-3d` };
+    }
+  }
+  const appDir = stripLastSegment(entry);
+  if (appDir.length === 0) return null;
+  const base = appDir === "/" ? "" : appDir;
+  return { entry, appDir, outDir: `${base}/.nsh-motion/preview-3d` };
+}
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function previewErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isUnavailableError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+}
+
+function defaultPreviewTransport(): Preview3dTransport {
+  return {
+    spawn: async (paths) => {
+      const process = await import("process");
+      return process.spawn(
+        "nsh-motion",
+        [
+          "preview-3d",
+          "--entry",
+          paths.entry,
+          "--out-dir",
+          paths.outDir,
+          "--max-side",
+          String(PREVIEW_MAX_SIDE),
+          "--renderer",
+          "auto",
+        ],
+        { cwd: paths.appDir, stdin: "pipe", lines: true },
+      ) as unknown as PreviewChild;
+    },
+    writeSceneFile: async (path, content) => {
+      const fs = await import("fs/promises");
+      const dir = stripLastSegment(path);
+      if (dir.length > 0) await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path, content);
+    },
+  };
+}
+
+export function createPreview3dClient(transport: Preview3dTransport = defaultPreviewTransport()): Preview3dClient {
+  const cache = new Map<string, string>();
+  const pending = new Map<string, PreviewRequest>();
+  let child: PreviewChild | null = null;
+  let childPathsKey = "";
+  let starting = false;
+  let inFlight: PreviewRequest | null = null;
+  let nextId = 1;
+  let stderrTail = "";
+  let permanentError: string | null = null;
+
+  const cacheGet = (key: string): string | undefined => {
+    const hit = cache.get(key);
+    if (hit === undefined) return undefined;
+    cache.delete(key);
+    cache.set(key, hit);
+    return hit;
+  };
+
+  const cacheSet = (key: string, url: string): void => {
+    cache.delete(key);
+    cache.set(key, url);
+    while (cache.size > PREVIEW_CACHE_LIMIT) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  };
+
+  const failAll = (message: string): void => {
+    const active = inFlight;
+    inFlight = null;
+    if (active !== null && !active.cancelled) active.onError(message);
+    const queued = [...pending.values()];
+    pending.clear();
+    for (const item of queued) {
+      if (!item.cancelled) item.onError(message);
+    }
+  };
+
+  const resetChild = (): void => {
+    if (child !== null) {
+      try {
+        child.kill();
+      } catch {}
+      child = null;
+    }
+    childPathsKey = "";
+    stderrTail = "";
+  };
+
+  const handleStdout = (line: string): void => {
+    if (inFlight === null) return;
+    let reply: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(line);
+      if (typeof parsed !== "object" || parsed === null) return;
+      reply = parsed as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (reply.id !== inFlight.id) return;
+    const req = inFlight;
+    inFlight = null;
+    if (reply.ok === true && typeof reply.url === "string") {
+      cacheSet(req.key, reply.url);
+      if (!req.cancelled) req.onDone(reply.url);
+    } else if (!req.cancelled) {
+      const message = typeof reply.error === "string" ? reply.error : "Scene3D preview failed";
+      req.onError(message);
+    }
+    pump();
+  };
+
+  const ensureChild = (paths: Preview3dPaths): void => {
+    const key = `${paths.entry}\0${paths.appDir}\0${paths.outDir}`;
+    if (child !== null && childPathsKey === key) return;
+    if (starting) return;
+    if (child !== null) resetChild();
+    starting = true;
+    stderrTail = "";
+    void transport.spawn(paths).then(
+      (spawned) => {
+        starting = false;
+        child = spawned;
+        childPathsKey = key;
+        spawned.on("stderr", (text) => {
+          stderrTail = `${stderrTail}${text}\n`.slice(-1024);
+        });
+        spawned.on("stdout", handleStdout);
+        spawned.on("exit", (result) => {
+          if (child !== spawned) return;
+          const tail = stderrTail.trim();
+          child = null;
+          childPathsKey = "";
+          stderrTail = "";
+          if (inFlight !== null || pending.size > 0) {
+            const detail =
+              tail || result.error || `nsh-motion preview-3d exited with code ${String(result.code)}`;
+            failAll(`Scene3D preview unavailable: ${detail}`);
+          }
+        });
+        pump();
+      },
+      (error: unknown) => {
+        starting = false;
+        const message = `Scene3D preview unavailable: ${previewErrorMessage(error)}`;
+        if (isUnavailableError(error)) permanentError = message;
+        failAll(message);
+      },
+    );
+  };
+
+  const dispatchRequest = (req: PreviewRequest, proc: PreviewChild): void => {
+    const inline = JSON.stringify({ op: "render", id: req.id, width: req.width, height: req.height, scene: req.json });
+    if (utf8ByteLength(inline) <= PREVIEW_INLINE_LIMIT) {
+      try {
+        proc.write(`${inline}\n`);
+      } catch (error) {
+        inFlight = null;
+        if (!req.cancelled) req.onError(`Scene3D preview unavailable: ${previewErrorMessage(error)}`);
+        resetChild();
+        pump();
+      }
+      return;
+    }
+    const sceneFile = `${req.paths.outDir}/req-${req.id}.json`;
+    void transport.writeSceneFile(sceneFile, req.json).then(
+      () => {
+        if (inFlight !== req || child !== proc) return;
+        try {
+          proc.write(`${JSON.stringify({ op: "render", id: req.id, width: req.width, height: req.height, sceneFile })}\n`);
+        } catch (error) {
+          inFlight = null;
+          if (!req.cancelled) req.onError(`Scene3D preview unavailable: ${previewErrorMessage(error)}`);
+          resetChild();
+          pump();
+        }
+      },
+      (error: unknown) => {
+        if (inFlight !== req) return;
+        inFlight = null;
+        if (!req.cancelled) req.onError(`Scene3D preview failed: ${previewErrorMessage(error)}`);
+        pump();
+      },
+    );
+  };
+
+  const pump = (): void => {
+    if (inFlight !== null || pending.size === 0) return;
+    const nextEntry = pending.entries().next().value;
+    if (nextEntry === undefined) return;
+    const [slotId, req] = nextEntry;
+    pending.delete(slotId);
+    if (permanentError !== null) {
+      if (!req.cancelled) req.onError(permanentError);
+      pump();
+      return;
+    }
+    const reqKey = `${req.paths.entry}\0${req.paths.appDir}\0${req.paths.outDir}`;
+    if (child === null || childPathsKey !== reqKey) {
+      pending.set(slotId, req);
+      ensureChild(req.paths);
+      return;
+    }
+    inFlight = req;
+    dispatchRequest(req, child);
+  };
+
+  return {
+    request: (slotId, json, width, height, paths, onDone, onError) => {
+      const key = `${width}x${height}:${json}`;
+      const hit = cacheGet(key);
+      if (hit !== undefined) {
+        pending.delete(slotId);
+        onDone(hit);
+        return;
+      }
+      if (permanentError !== null) {
+        onError(permanentError);
+        return;
+      }
+      const req: PreviewRequest = {
+        id: nextId++,
+        slotId,
+        key,
+        json,
+        width,
+        height,
+        paths,
+        cancelled: false,
+        onDone,
+        onError,
+      };
+      pending.delete(slotId);
+      pending.set(slotId, req);
+      pump();
+    },
+    cancel: (slotId) => {
+      pending.delete(slotId);
+      if (inFlight !== null && inFlight.slotId === slotId) inFlight.cancelled = true;
+    },
+    dispose: () => {
+      pending.clear();
+      inFlight = null;
+      resetChild();
+    },
+  };
+}
+
+let sharedPreviewClient: Preview3dClient | null = null;
+
+function getPreviewClient(): Preview3dClient {
+  if (sharedPreviewClient === null) sharedPreviewClient = createPreview3dClient();
+  return sharedPreviewClient;
+}
+
+function createSceneDescriptor(props: Scene3DProps, emitters: Emit[], revision: () => number): () => string {
+  const component = "Scene3D";
   let staticFields: string | null = null;
-  const describe = (): string => {
+  return () => {
     void revision();
     if (staticFields === null) {
       const environment = environmentValue(component, props.environment);
@@ -1185,7 +1510,138 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects);
     return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${ssao}${dof}${post}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
-  const description = computed(describe);
+}
+
+function previewScene3D(props: Scene3DProps, width: number, height: number, style: ViewStyle): JSX.Element {
+  const revision = signal(0);
+  let generation = 0;
+  const bump = (): void => {
+    generation += 1;
+    revision.set(generation);
+  };
+  const { collector: root, emitters } = collector(bump);
+  const description = computed(createSceneDescriptor(props, emitters, revision));
+  const imageUrl = signal("");
+  const error = signal<string | null>(null);
+  const pathsReady = signal(0);
+  const slotId = `s${++nextSceneSlot}`;
+  let disposed = false;
+  let checkedLatePaths = false;
+  const client = getPreviewClient();
+  cleanup(() => {
+    disposed = true;
+    client.cancel(slotId);
+  });
+  effect(() => {
+    void pathsReady();
+    let json: string;
+    try {
+      json = description();
+    } catch (caught) {
+      error.set(previewErrorMessage(caught));
+      imageUrl.set("");
+      return;
+    }
+    const paths = previewPathsFrom((globalThis as { __nshMotionStudioPaths?: unknown }).__nshMotionStudioPaths);
+    if (paths === null) {
+      if (!checkedLatePaths) {
+        checkedLatePaths = true;
+        // why: the dev host renders the window before the entry wrapper publishes __nshMotionStudioPaths.
+        queueMicrotask(() => {
+          if (disposed) return;
+          pathsReady.set(1);
+        });
+        return;
+      }
+      error.set("Scene3D preview needs nsh-motion preview (no entry path)");
+      imageUrl.set("");
+      return;
+    }
+    client.request(
+      slotId,
+      json,
+      width,
+      height,
+      paths,
+      (url) => {
+        if (disposed) return;
+        error.set(null);
+        imageUrl.set(url);
+      },
+      (message) => {
+        if (disposed) return;
+        imageUrl.set("");
+        error.set(message);
+      },
+    );
+  });
+  const fontSize = Math.max(12, Math.round(Math.min(width, height) * 0.045));
+  const pad = Math.max(8, Math.round(Math.min(width, height) * 0.05));
+  return (
+    <Scene3DContext.Provider value={root}>
+      {props.children}
+      <View style={{ ...style, overflow: "hidden" }}>
+        {() => {
+          const message = error();
+          if (message !== null) {
+            return (
+              <View
+                testID="scene3d-preview-error"
+                style={{
+                  flex: 1,
+                  backgroundColor: "#141016",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  padding: pad,
+                }}
+              >
+                <Text style={{ color: "#fb7185", fontSize, textAlign: "center" }}>{message}</Text>
+              </View>
+            );
+          }
+          const url = imageUrl();
+          if (url === "") {
+            return (
+              <View
+                testID="scene3d-preview-loading"
+                style={{ flex: 1, backgroundColor: "#0f141c", justifyContent: "center", alignItems: "center", padding: pad }}
+              >
+                <Text style={{ color: "#94a3b8", fontSize, textAlign: "center" }}>Rendering 3D preview…</Text>
+              </View>
+            );
+          }
+          return <Image testID="scene3d-preview-image" src={url} style={{ width, height, objectFit: "fill" }} />;
+        }}
+      </View>
+    </Scene3DContext.Provider>
+  );
+}
+
+export function Scene3D(props: Scene3DProps): JSX.Element {
+  const component = "Scene3D";
+  const width = integer(component, "width", props.width);
+  const height = integer(component, "height", props.height);
+  if (width < 1 || height < 1) throw new Error(`${component}: width and height must be at least 1`);
+  const style: ViewStyle = { width, height };
+  if (isPreview()) return previewScene3D(props, width, height, style);
+  if (isLive()) return <View style={style} />;
+  if (isAudioPass()) {
+    const noop: Collector = { add: () => () => {}, bump: () => {} };
+    return (
+      <Scene3DContext.Provider value={noop}>
+        {props.children}
+        <View style={style} />
+      </Scene3DContext.Provider>
+    );
+  }
+  const revision = signal(0);
+  let generation = 0;
+  const bump = (): void => {
+    generation += 1;
+    revision.set(generation);
+  };
+  const { collector: root, emitters } = collector(bump);
+  const description = computed(createSceneDescriptor(props, emitters, revision));
   const source = signal("");
   const slotId = `s${++nextSceneSlot}`;
   let rev = 0;
@@ -1826,6 +2282,10 @@ export function Text3D(props: Text3DProps): null {
   let align: TextAlign3D = "center";
   let size = 1;
   let lineHeight = 1.25;
+  let bevelSize: number | null = null;
+  let bevelSegments: number | null = null;
+  let castShadow = true;
+  let receiveShadow = true;
   let staticSuffix = "";
   let staticMaterialJson = "";
   let staticLocal: Matrix = IDENTITY;
@@ -1868,15 +2328,27 @@ export function Text3D(props: Text3DProps): null {
       if (!ALIGNS.includes(align)) throw new Error(`${component}: align must be left, center or right, got ${align}`);
       size = positive(component, "size", props.size ?? 1);
       depth = positive(component, "depth", props.depth ?? 0.2);
-      const bevelSize = optionalFinite(component, "bevelSize", props.bevelSize);
-      const bevelSegments = props.bevelSegments === undefined ? null : integer(component, "bevelSegments", props.bevelSegments);
+      bevelSize = optionalFinite(component, "bevelSize", props.bevelSize);
+      bevelSegments = props.bevelSegments === undefined ? null : integer(component, "bevelSegments", props.bevelSegments);
       lineHeight = positive(component, "lineHeight", props.lineHeight ?? 1.25);
       const flags = shadowFlags(component, props);
-      staticSuffix = `,"bevelSize":${JSON.stringify(bevelSize)},"bevelSegments":${JSON.stringify(bevelSegments)},"castShadow":${flags.castShadow},"receiveShadow":${flags.receiveShadow}}`;
+      castShadow = flags.castShadow;
+      receiveShadow = flags.receiveShadow;
+      staticSuffix = `,"bevelSize":${JSON.stringify(bevelSize)},"bevelSegments":${JSON.stringify(bevelSegments)},"castShadow":${castShadow},"receiveShadow":${receiveShadow}}`;
       if (!dynamicMaterial) staticMaterialJson = JSON.stringify(materialJson(component, props.material as Material3D | undefined));
       if (!dynamicTransform) staticLocal = localMatrix(component, props);
-      if (!dynamicText) staticOutlineAccessor = useKit<TextOutline | null>("three-text", buildKitArgs(), null);
+      if (!dynamicText && !isPreview()) staticOutlineAccessor = useKit<TextOutline | null>("three-text", buildKitArgs(), null);
       initialized = true;
+    }
+    if (isPreview()) {
+      const kitArgs = buildKitArgs();
+      const local = dynamicTransform ? localMatrix(component, props) : staticLocal;
+      const matrix = multiply(world, local);
+      const matJson = dynamicMaterial ? JSON.stringify(materialJson(component, read(props.material))) : staticMaterialJson;
+      objects.push(
+        `{"kind":"text","component":"Text3D","text":${JSON.stringify(kitArgs.text)},"fontFamily":${JSON.stringify(kitArgs.fontFamily ?? null)},"fontWeight":${fontWeight},"fontPath":${JSON.stringify(kitArgs.fontPath ?? null)},"fontSrc":${JSON.stringify(kitArgs.fontSrc ?? null)},"fontData":${JSON.stringify(kitArgs.fontData ?? null)},"size":${size},"depth":${depth},"lineHeight":${lineHeight},"align":${JSON.stringify(align)},"matrix":${formatMatrix(matrix)},"material":${matJson}${staticSuffix}`,
+      );
+      return;
     }
     const outline =
       staticOutlineAccessor !== null
