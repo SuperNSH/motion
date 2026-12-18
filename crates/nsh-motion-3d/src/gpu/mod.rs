@@ -701,12 +701,7 @@ impl GpuRenderer {
     fn prepare(&self, scene: &Scene, (width, height): (u32, u32), samples: u32, factor: u32) -> Result<PreparedFrame> {
         let camera = scene.camera;
         let view = Mat4::look_at_rh(camera.position, camera.target, camera_up(&camera));
-        let projection = Mat4::perspective_rh(
-            camera.fov_y_degrees.to_radians(),
-            width as f32 / height as f32,
-            camera.near,
-            camera.far,
-        );
+        let projection = camera.projection(width as f32 / height as f32);
         let view_projection = projection * view;
         if !view_projection.is_finite() {
             return Err(Error::new("Scene3D: the camera has a non-finite projection"));
@@ -3071,8 +3066,14 @@ fn frame_uniform(
         2.0 * c1 * sh[7],
         c1 * sh[8],
     ];
-    for coefficient in scaled_sh {
-        frame.vec4(coefficient.extend(0.0));
+    let (env_sin, env_cos) = scene.env_rotation.sin_cos();
+    for (index, coefficient) in scaled_sh.into_iter().enumerate() {
+        let w = match index {
+            0 => env_cos,
+            1 => env_sin,
+            _ => 0.0,
+        };
+        frame.vec4(coefficient.extend(w));
     }
     let environment = match scene.environment {
         Environment::Studio => 0,

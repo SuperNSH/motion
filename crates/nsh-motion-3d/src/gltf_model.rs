@@ -39,18 +39,17 @@ pub fn load_with_base(bytes: &[u8], base: Option<&Path>) -> Result<Vec<ModelPart
     Ok(parts)
 }
 
-type SamplerKey = (usize, u8, u8, u8);
+type SamplerKey = (usize, bool, u8, u8, u8);
 
 struct TextureCache<'a> {
     buffers: &'a [gltf::buffer::Data],
     base: Option<&'a Path>,
-    decoded: HashMap<usize, Texture>,
+    decoded: HashMap<(usize, bool), Texture>,
     sampled: HashMap<SamplerKey, Arc<Texture>>,
 }
 
 impl TextureCache<'_> {
-    fn base_color_texture(&mut self, info: &gltf::texture::Info<'_>) -> Result<Arc<Texture>> {
-        let texture = info.texture();
+    fn load_texture(&mut self, texture: gltf::Texture<'_>, linear: bool) -> Result<Arc<Texture>> {
         let image = texture.source();
         let sampler = texture.sampler();
         let wrap_u = map_wrap(sampler.wrap_s());
@@ -59,16 +58,17 @@ impl TextureCache<'_> {
             Some(gltf::texture::MagFilter::Nearest) => TextureFilter::Nearest,
             _ => TextureFilter::Linear,
         };
-        let key: SamplerKey = (image.index(), wrap_u as u8, wrap_v as u8, filter as u8);
+        let key: SamplerKey = (image.index(), linear, wrap_u as u8, wrap_v as u8, filter as u8);
         if let Some(hit) = self.sampled.get(&key) {
             return Ok(hit.clone());
         }
-        let base_texture = if let Some(decoded) = self.decoded.get(&image.index()) {
+        let decode_key = (image.index(), linear);
+        let base_texture = if let Some(decoded) = self.decoded.get(&decode_key) {
             decoded.clone()
         } else {
             let bytes = read_image_bytes(&image, self.buffers, self.base)?;
-            let decoded = Texture::from_encoded(&bytes)?;
-            self.decoded.insert(image.index(), decoded.clone());
+            let decoded = if linear { Texture::from_encoded_linear(&bytes)? } else { Texture::from_encoded(&bytes)? };
+            self.decoded.insert(decode_key, decoded.clone());
             decoded
         };
         let entry = Arc::new(base_texture.with_sampler(wrap_u, wrap_v, filter));
@@ -225,8 +225,24 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
     let gltf_mat = primitive.material();
     let pbr = gltf_mat.pbr_metallic_roughness();
     let (texture, tex_coord) = match pbr.base_color_texture() {
-        Some(info) => (Some(cache.base_color_texture(&info)?), info.tex_coord()),
+        Some(info) => (Some(cache.load_texture(info.texture(), false)?), info.tex_coord()),
         None => (None, 0),
+    };
+    let roughness_map = match pbr.metallic_roughness_texture() {
+        Some(info) => Some(cache.load_texture(info.texture(), true)?),
+        None => None,
+    };
+    let normal_map = match gltf_mat.normal_texture() {
+        Some(info) => Some(cache.load_texture(info.texture(), true)?),
+        None => None,
+    };
+    let emissive_map = match gltf_mat.emissive_texture() {
+        Some(info) => Some(cache.load_texture(info.texture(), false)?),
+        None => None,
+    };
+    let ao_map = match gltf_mat.occlusion_texture() {
+        Some(info) => Some(cache.load_texture(info.texture(), true)?),
+        None => None,
     };
     let extensions = gltf_mat.extensions();
     let transmission =
@@ -235,6 +251,11 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
     let clearcoat_roughness = clearcoat.map_or(Material::default().clearcoat_roughness, |_| {
         extension_factor(clearcoat, "clearcoatRoughnessFactor").unwrap_or(0.0)
     });
+    let emissive_strength =
+        extension_factor(extension(extensions, "KHR_materials_emissive_strength"), "emissiveStrength")
+            .unwrap_or(1.0)
+            .max(0.0);
+    let unlit = extension(extensions, "KHR_materials_unlit").is_some();
     let alpha_mode = match gltf_mat.alpha_mode() {
         gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
         gltf::material::AlphaMode::Mask => AlphaMode::Mask { cutoff: gltf_mat.alpha_cutoff().unwrap_or(0.5) },
@@ -242,16 +263,23 @@ fn primitive_material(primitive: &gltf::Primitive, cache: &mut TextureCache<'_>)
     };
     // why: no refraction in the rasterizers, so transmitted light becomes backdrop showing through
     let alpha_mode = if transmission > 0.0 { AlphaMode::Blend } else { alpha_mode };
+    let metalness_from_roughness = roughness_map.is_some();
     let material = Material {
         color: Vec4::from_array(pbr.base_color_factor()) * (1.0 - transmission),
         metalness: pbr.metallic_factor(),
         roughness: pbr.roughness_factor().max(0.04),
         clearcoat: extension_factor(clearcoat, "clearcoatFactor").unwrap_or(0.0),
         clearcoat_roughness,
-        emissive: Vec3::from_array(gltf_mat.emissive_factor()),
+        emissive: Vec3::from_array(gltf_mat.emissive_factor()) * emissive_strength,
         double_sided: gltf_mat.double_sided(),
+        unlit,
         alpha_mode,
         texture,
+        emissive_map,
+        normal_map,
+        roughness_map,
+        metalness_from_roughness,
+        ao_map,
         ..Material::default()
     };
     Ok((material, tex_coord))
@@ -596,6 +624,47 @@ mod tests {
         let img = render_parts(parts);
         let alpha = at(&img, 32, 20)[3];
         assert!((112..=128).contains(&alpha), "a 55%-transmitted quad covers 45% of the backdrop: {alpha}");
+        Ok(())
+    }
+
+    #[test]
+    fn gltf_emissive_strength_and_unlit_extensions_map_to_material() -> Result<()> {
+        let (bin, uv_offset, idx_offset, pos_len) = quad_bin();
+        let neon = r#"{"name":"Neon","emissiveFactor":[0.5,1.0,0.2],"extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":4.0},"KHR_materials_unlit":{}}}"#;
+        let json = build_gltf_json(bin.len(), None, uv_offset, idx_offset, pos_len, "", "", neon);
+        let parts = load(&build_glb(&json, &bin))?;
+        let material = &parts[0].material;
+        assert!(material.unlit, "KHR_materials_unlit maps to unlit");
+        assert!((material.emissive - Vec3::new(2.0, 4.0, 0.8)).length() < 1e-6, "emissiveStrength scales emissive");
+        Ok(())
+    }
+
+    #[test]
+    fn gltf_pbr_textures_load_with_correct_color_space_and_metalness_packing() -> Result<()> {
+        let (mut bin, uv_offset, idx_offset, pos_len) = quad_bin();
+        let png = png_bytes(1, 1, &[128, 128, 255, 255]);
+        let img_offset = bin.len();
+        bin.extend_from_slice(&png);
+        let img_view = format!(r#",{{"buffer":0,"byteOffset":{img_offset},"byteLength":{}}}"#, png.len());
+        let mat = r#"{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":0}},"normalTexture":{"index":0},"emissiveTexture":{"index":0},"occlusionTexture":{"index":0}}"#;
+        let json = build_gltf_json(
+            bin.len(),
+            None,
+            uv_offset,
+            idx_offset,
+            pos_len,
+            r#"{"bufferView":3,"mimeType":"image/png"}"#,
+            &img_view,
+            mat,
+        );
+        let parts = load(&build_glb(&json, &bin))?;
+        let material = &parts[0].material;
+        assert!(material.texture.as_ref().is_some_and(|t| !t.linear), "baseColorTexture is sRGB");
+        assert!(material.emissive_map.as_ref().is_some_and(|t| !t.linear), "emissiveTexture is sRGB");
+        assert!(material.roughness_map.as_ref().is_some_and(|t| t.linear), "metallicRoughnessTexture is linear");
+        assert!(material.metalness_from_roughness, "glTF metallicRoughnessTexture enables G/B unpacking");
+        assert!(material.normal_map.as_ref().is_some_and(|t| t.linear), "normalTexture is linear");
+        assert!(material.ao_map.as_ref().is_some_and(|t| t.linear), "occlusionTexture is linear");
         Ok(())
     }
 }

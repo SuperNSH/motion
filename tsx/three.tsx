@@ -122,6 +122,7 @@ export type Scene3DDesc = {
   background?: ColorInput3D | null;
   environment?: Environment3D;
   envIntensity?: number;
+  envRotation?: number;
   shadows?: boolean;
   antialias?: 1 | 2 | 4;
   toneMapping?: ToneMapping3D;
@@ -137,6 +138,7 @@ export type Camera3D = {
   target: Vec3;
   up?: Vec3;
   fov?: number;
+  orthoHeight?: number;
   near?: number;
   far?: number;
 };
@@ -160,6 +162,7 @@ export type Scene3DProps = {
   background?: string;
   environment?: Environment3D;
   envIntensity?: number;
+  envRotation?: Value<number>;
   shadows?: boolean;
   antialias?: 1 | 2 | 4;
   toneMapping?: ToneMapping3D;
@@ -589,7 +592,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     throw new Error(`${component}: antialias must be 1, 2 or 4, got ${antialias}`);
   }
   const cam = desc.camera;
-  const camera = {
+  const camera: Record<string, unknown> = {
     position: vec3(component, "camera position", cam.position),
     target: vec3(component, "camera target", cam.target),
     up: cam.up === undefined ? [0, 1, 0] : vec3(component, "camera up", cam.up),
@@ -597,6 +600,9 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     near: finite(component, "camera near", cam.near ?? 0.1),
     far: finite(component, "camera far", cam.far ?? 100),
   };
+  if (cam.orthoHeight !== undefined) {
+    camera.orthoHeight = positive(component, "camera orthoHeight", cam.orthoHeight);
+  }
   const lights = (desc.lights ?? []).map((l) => {
     if (!LIGHT_TYPES.includes(l.type)) throw new Error(`Light: unknown type "${l.type}"`);
     const out: Record<string, unknown> = {
@@ -673,7 +679,7 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     if (obj.material !== undefined) out.material = materialJson(label, obj.material);
     return out;
   });
-  return {
+  const out: Record<string, unknown> = {
     camera,
     background: desc.background === undefined || desc.background === null ? null : colorInputJson(component, desc.background),
     environment,
@@ -687,6 +693,10 @@ function normalizeSceneDesc(desc: Scene3DDesc): Record<string, unknown> {
     lights,
     objects,
   };
+  if (desc.envRotation !== undefined) {
+    out.envRotation = finite(component, "envRotation", desc.envRotation);
+  }
+  return out;
 }
 
 function optionalFinite(component: string, prop: string, value: number | null | undefined): number | null {
@@ -818,12 +828,16 @@ export function Scene3D(props: Scene3DProps): JSX.Element {
     const camTarget = vec3(component, "camera target", camera.target);
     const camUp = camera.up === undefined ? ([0, 1, 0] as Vec3) : vec3(component, "camera up", camera.up);
     const camFov = finite(component, "camera fov", camera.fov ?? 45);
+    const camOrtho =
+      camera.orthoHeight === undefined ? "" : `,"orthoHeight":${positive(component, "camera orthoHeight", camera.orthoHeight)}`;
     const camNear = finite(component, "camera near", camera.near ?? 0.1);
     const camFar = finite(component, "camera far", camera.far ?? 100);
+    const envRotation =
+      props.envRotation === undefined ? "" : `"envRotation":${finite(component, "envRotation", read(props.envRotation))},`;
     const lights: string[] = [];
     const objects: string[] = [];
     for (let i = 0; i < emitters.length; i++) emitters[i](IDENTITY, lights, objects);
-    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov},"near":${camNear},"far":${camFar}},${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
+    return `{"camera":{"position":${formatVec3(camPos)},"target":${formatVec3(camTarget)},"up":${formatVec3(camUp)},"fov":${camFov}${camOrtho},"near":${camNear},"far":${camFar}},${envRotation}${staticFields},"lights":[${lights.join(",")}],"objects":[${objects.join(",")}]}`;
   };
   const description = computed(describe);
   const source = signal("");
@@ -1297,11 +1311,21 @@ export function projectToScreen(
   const x = dot(offset, right);
   const y = dot(offset, upward);
   const z = dot(offset, forward);
-  const fovY = ((camera.fov ?? 45) * Math.PI) / 180;
   const aspect = options.width / options.height;
-  const focal = 1 / Math.tan(fovY / 2);
   const near = camera.near ?? 0.1;
   const far = camera.far ?? 100;
+  if (camera.orthoHeight !== undefined) {
+    const orthoHeight = positive(component, "camera orthoHeight", camera.orthoHeight);
+    const halfH = orthoHeight * 0.5;
+    const halfW = halfH * aspect;
+    return {
+      x: ((x / halfW) * 0.5 + 0.5) * options.width,
+      y: (0.5 - (y / halfH) * 0.5) * options.height,
+      depth: (z - near) / (far - near),
+    };
+  }
+  const fovY = ((camera.fov ?? 45) * Math.PI) / 180;
+  const focal = 1 / Math.tan(fovY / 2);
   if (z <= 0) return { x: Number.NaN, y: Number.NaN, depth: Number.NaN };
   const clipX = (x * focal) / aspect;
   const clipY = y * focal;
@@ -1326,6 +1350,10 @@ export function pixelSize(
   const depth = dot(offset, forward);
   const diameter = finite(component, "worldDiameter", worldDiameter);
   const height = positive(component, "viewportHeight", viewportHeight);
+  if (camera.orthoHeight !== undefined) {
+    const orthoHeight = positive(component, "camera orthoHeight", camera.orthoHeight);
+    return (diameter * height) / orthoHeight;
+  }
   if (depth <= 0) return 0;
   const fovY = ((camera.fov ?? 45) * Math.PI) / 180;
   return (diameter * height) / (2 * depth * Math.tan(fovY / 2));

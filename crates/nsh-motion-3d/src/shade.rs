@@ -45,6 +45,8 @@ pub(crate) struct Lighting {
     ambient: Vec3,
     environment: Environment,
     env_intensity: f32,
+    env_cos: f32,
+    env_sin: f32,
     sh: [Vec3; 9],
     shadow_index: Option<usize>,
     shadow: Option<ShadowMap>,
@@ -55,6 +57,7 @@ impl Lighting {
         lights: &[Light],
         environment: Environment,
         env_intensity: f32,
+        env_rotation: f32,
         shadow: Option<ShadowMap>,
     ) -> Self {
         let mut direct = Vec::new();
@@ -94,10 +97,16 @@ impl Lighting {
             ambient,
             environment,
             env_intensity: env_intensity.max(0.0),
+            env_cos: env_rotation.cos(),
+            env_sin: env_rotation.sin(),
             sh: project(environment),
             shadow_index: shadow.as_ref().and(shadow_index),
             shadow,
         }
+    }
+
+    fn rotate_env(&self, d: Vec3) -> Vec3 {
+        Vec3::new(d.x * self.env_cos - d.z * self.env_sin, d.y, d.x * self.env_sin + d.z * self.env_cos)
     }
 
     pub(crate) fn shadow_visibility(&self, position: Vec3, normal: Vec3) -> f32 {
@@ -163,14 +172,16 @@ impl Lighting {
         let mut ibl = diffuse_albedo * indirect_diffuse;
         if self.environment != Environment::None && self.env_intensity > 0.0 {
             let env_scale = self.env_intensity;
-            let diffuse_light = irradiance(&self.sh, normal).max(Vec3::ZERO) / PI * env_scale;
+            let env_normal = self.rotate_env(normal);
+            let diffuse_light = irradiance(&self.sh, env_normal).max(Vec3::ZERO) / PI * env_scale;
             let fss_ess = f0 * brdf.x + Vec3::splat(brdf.y);
             let ems = 1.0 - ess;
             let favg = f0 + (Vec3::ONE - f0) / 21.0;
             let fms = fss_ess * favg / (Vec3::ONE - ems * favg).max(Vec3::splat(1e-4));
             let reflected = (2.0 * nv * normal - view).normalize_or(normal);
-            let env_spec = sky(self.environment, reflected, roughness) * env_scale;
-            let env_blur = irradiance(&self.sh, reflected).max(Vec3::ZERO) / PI * env_scale;
+            let env_reflected = self.rotate_env(reflected);
+            let env_spec = sky(self.environment, env_reflected, roughness) * env_scale;
+            let env_blur = irradiance(&self.sh, env_reflected).max(Vec3::ZERO) / PI * env_scale;
             let prefiltered = env_spec.lerp(env_blur, roughness * roughness * roughness);
             let specular_ibl = fss_ess * prefiltered + fms * ems * diffuse_light;
             let diffuse_ibl = (Vec3::ONE - fss_ess - fms * ems).max(Vec3::ZERO) * diffuse_albedo * diffuse_light;
@@ -178,7 +189,7 @@ impl Lighting {
             if coat > 0.0 {
                 let coat_brdf = env_brdf(coat_roughness, nv);
                 let coat_f = (0.04 * coat_brdf.x + coat_brdf.y) * coat;
-                let coat_env = sky(self.environment, reflected, coat_roughness) * env_scale;
+                let coat_env = sky(self.environment, env_reflected, coat_roughness) * env_scale;
                 let coat_prefiltered = coat_env.lerp(env_blur, coat_roughness * coat_roughness * coat_roughness);
                 ibl = ibl * (1.0 - coat_f) + coat_prefiltered * coat_f;
             }
